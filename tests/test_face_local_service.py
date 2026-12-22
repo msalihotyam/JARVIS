@@ -1077,7 +1077,7 @@ class VoiceCmdTests(Case):
 
     def test_unknown_outcome_job_never_restarted(self):
         svc, jobs = self.voice(("j1", "A", "unknown_outcome", False), ("j2", "B", "stop_failed", True))
-        self.assertEqual(self.say(svc, "durum"), "2 iş: 1 durdurulamadı, 1 sonucu bilinmiyor.")  # both seen
+        self.assertEqual(self.say(svc, "durum"), "Süren iş yok.")  # neither is an open state
         self.assertEqual(self.say(svc, "iptal"), vc.ASK_CANCEL.text)
         self.say(svc, "devam et")
         self.say(svc, "evet devam")
@@ -1104,7 +1104,7 @@ class VoiceCmdTests(Case):
     def test_durum_replies_without_side_effect(self):
         svc, jobs = self.voice(("j1", "Gizli", "running", True), ("j2", "B", "done", True))
         line = self.say(svc, "Durum.")
-        self.assertEqual(line, "2 iş: 1 sürüyor, 1 bitti.")
+        self.assertEqual(line, "1 iş sürüyor.")
         self.assertEqual((jobs.stops, self.asks(svc), self.brain.asked), ([], [], []))
 
     def test_yeni_konu_switches_focus(self):
@@ -1148,7 +1148,7 @@ class VoiceCmdTests(Case):
 
     def test_command_ends_a_reading_in_its_done_state(self):
         for device in (LOCAL_DEVICE, VOICE_REMOTE):
-            for words, line, stops in (("durum", "1 iş: 1 sürüyor.", []), ("duraklat", ls._VOICE_PAUSED, []),
+            for words, line, stops in (("durum", "1 iş sürüyor.", []), ("duraklat", ls._VOICE_PAUSED, []),
                                        ("evet durdur", ls._VOICE_STOPPED, ["j1"])):
                 svc, jobs, _, read, settle = self.reading(device)
                 read()  # its last chunk is synthesized: the window still plays it
@@ -1282,17 +1282,20 @@ class VoiceCmdTests(Case):
 
     @mock.patch.object(ls, "IDLE_SECONDS", 3600.0)  # no idle step rebuilds the view behind the test
     def test_job_changed_before_confirm_stops_nothing(self):
-        for after in ((), (("j1", "A", "done", True),), (("j1", "A", "unknown_outcome", True),),
-                      (("j1", "A", "running", False),), (("j2", "A", "running", True),)):
+        for after, said in (((), ls._VOICE_GONE), ((("j1", "A", "done", True),), ls._VOICE_GONE),
+                            ((("j1", "A", "unknown_outcome", False),), ls._VOICE_GONE),
+                            ((("j1", "A", "unknown_outcome", True),), ls._VOICE_FAILED),  # jobs_view refuses the view
+                            ((("j1", "A", "running", False),), ls._VOICE_GONE),
+                            ((("j2", "A", "running", True),), ls._VOICE_GONE)):
             svc, jobs = self.voice(("j1", "A", "running", True))
             self.assertEqual(self.say(svc, "iptal"), ls._VOICE_ASK_STOP)
             jobs.rows = list(after)  # the last built view still shows j1 running
-            self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_GONE, after)
+            self.assertEqual(self.say(svc, "evet durdur"), said, after)
             self.assertEqual(jobs.stops, [])
 
     @mock.patch.object(ls, "IDLE_SECONDS", 3600.0)
     def test_job_that_has_just_begun_is_counted(self):
-        for words, line in (("durum", "2 iş: 2 sürüyor."), ("iptal", vc.ASK_CANCEL.text)):
+        for words, line in (("durum", "2 iş sürüyor."), ("iptal", vc.ASK_CANCEL.text)):
             svc, jobs = self.voice(("j1", "A", "running", True))
             jobs.rows.append(("j2", "B", "running", True))  # begun after the last built view
             self.assertEqual(self.say(svc, words), line)
@@ -1312,7 +1315,7 @@ class VoiceCmdTests(Case):
         good = {"id": "j1", "title": None, "state": ls._RUNNING_LABEL, "stoppable": True}
         for bad in ({"id": "j2"}, None, 7, {**good, "state": []}):
             with mock.patch.object(svc, "_voice_jobs", return_value={"skipped": 0, "running": [bad, good], "done": []}):
-                self.assertEqual(self.say(svc, "durum"), "en az 1 iş: 1 sürüyor.", bad)
+                self.assertEqual(self.say(svc, "durum"), "en az 1 iş sürüyor.", bad)
                 self.assertEqual(self.say(svc, "iptal"), vc.ASK_CANCEL.text, bad)  # a target it cannot read: ask
             with mock.patch.object(svc, "_voice_jobs", return_value={"skipped": 0, "running": [good]}):
                 self.assertEqual(self.say(svc, "iptal"), ls._VOICE_ASK_STOP)
@@ -1330,21 +1333,32 @@ class VoiceCmdTests(Case):
 
     def test_neg_201_running_jobs_are_never_a_total_of_200(self):
         svc, jobs = self.voice(*((f"j{n}", "A", "running", n == 0) for n in range(201)))  # one Durdur in the pane
-        self.cut_pane(svc, jobs, "en az 200 iş: 200 sürüyor.")
+        self.cut_pane(svc, jobs, "en az 200 iş sürüyor.")
         del jobs.rows[200]
-        self.assertEqual(self.say(svc, "durum"), "200 iş: 200 sürüyor.")
+        self.assertEqual(self.say(svc, "durum"), "200 iş sürüyor.")
         self.assertEqual(self.say(svc, "iptal"), ls._VOICE_ASK_STOP)
+
+    def test_neg_25_finished_jobs_are_never_a_total(self):
+        done = [(f"d{n}", "B", "done", True) for n in range(25)]  # the pane shows 20 of them
+        svc, jobs = self.voice(*done)
+        self.assertEqual(self.say(svc, "durum"), "Süren iş yok.")
+        self.assertEqual(self.say(svc, "iptal"), vc.ASK_CANCEL.text)
+        jobs.rows.append(("j1", "A", "running", True))
+        self.assertEqual(self.say(svc, "durum"), "1 iş sürüyor.")
+        self.assertEqual(self.say(svc, "iptal"), ls._VOICE_ASK_STOP)
+        self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_STOPPED)
+        self.assertEqual(jobs.stops, ["j1"])
 
     def test_neg_a_malformed_job_beside_one_running_job_is_not_the_only_one(self):
         svc, jobs = self.voice(("j1", "A", "running", True))
         with mock.patch.object(ls, "build_view", with_bad_row):
-            self.cut_pane(svc, jobs, "en az 1 iş: 1 sürüyor.")
+            self.cut_pane(svc, jobs, "en az 1 iş sürüyor.")
 
     def test_neg_a_pane_without_its_skipped_count_is_not_surely_full(self):
         svc, _ = self.voice()
         row = {"id": "j1", "title": "A", "state": ls._RUNNING_LABEL, "stoppable": True}
         with mock.patch.object(svc, "_voice_jobs", return_value={"running": [row], "done": []}):
-            self.assertEqual(self.say(svc, "durum"), "en az 1 iş: 1 sürüyor.")
+            self.assertEqual(self.say(svc, "durum"), "en az 1 iş sürüyor.")
             self.assertEqual(self.say(svc, "iptal"), vc.ASK_CANCEL.text)
 
     def topics(self, *titles):
@@ -1395,9 +1409,13 @@ class VoiceCmdTests(Case):
             self.assertEqual(self.say(svc, "duraklat"), ls._VOICE_PAUSED)
         self.assertEqual(self.say(svc, "iptal"), ls._VOICE_ASK_STOP)
         with mock.patch.object(jobs, "jobs", side_effect=RuntimeError("x")):
-            self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_GONE)
+            for _ in range(2):  # nothing is known about the job: not "gone", and the question stays open
+                self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_FAILED)
         self.assertEqual(jobs.stops, [])
-        self.assertEqual(self.say(self.service(Brain()), "durum"), "Kayıtlı iş yok.")  # no job source at all
+        self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_STOPPED)  # readable again: the kept question
+        self.chat(svc, "evet durdur")
+        self.assertEqual(jobs.stops, ["j1"])
+        self.assertEqual(self.say(self.service(Brain()), "durum"), "Süren iş yok.")  # no job source at all
 
     def test_voice_rows_keep_time_order(self):
         svc, _ = self.voice()
@@ -1438,7 +1456,7 @@ class VoiceCmdTests(Case):
         self.chat(svc, "yeni")
         self.assertTrue(until(lambda: len(self.texts(svc)) == 8))
         self.assertEqual(self.texts(svc), ["eski bir", "ok:eski bir", "eski iki", "ok:eski iki",
-                                           "Kayıtlı iş yok.", vc.ASK_CANCEL.text, "yeni", "ok:yeni"])
+                                           "Süren iş yok.", vc.ASK_CANCEL.text, "yeni", "ok:yeni"])
 
     def test_command_ends_a_reading_under_the_send_lock(self):
         svc, _ = self.voice()
@@ -1460,8 +1478,8 @@ class VoiceCmdTests(Case):
         for page in range(3):  # 541 entries: the pages end at 441, 341 and 241 (the voice row itself)
             shown = [r.text for r in svc.view(VOICE_REMOTE).rows]
             if page == 2:
-                self.assertEqual(shown[(at := shown.index("Kayıtlı iş yok.")) - 1:at + 2],
-                                 ["cevap 119", "Kayıtlı iş yok.", "soru 120"])
+                self.assertEqual(shown[(at := shown.index("Süren iş yok.")) - 1:at + 2],
+                                 ["cevap 119", "Süren iş yok.", "soru 120"])
             self.assertIsInstance(svc.send({"name": "show_older"}, VOICE_REMOTE), Command)
         self.assertEqual(svc.view(VOICE_REMOTE).rows[-1].text, "cevap 119")
         for _ in range(ls._VOICE_ROWS):  # the held row must outlive the capped voice rows

@@ -11,7 +11,7 @@ view: a plain read-only mapping, read and never changed:
      "topic": str | None}                                   # a new-topic title the caller formed, or absent
 A view that is not a dict or a mappingproxy gives None. A jobs value that is not a list/tuple is no jobs. A malformed row
 (a str subclass included) is never a target and never counted. A malformed row, or a "skipped" that is missing, no whole
-number or not 0, makes the list incomplete: status then says "en az", cancel ASKs. Cancel also ASKs when an id repeats.
+number or not 0, makes the list incomplete: status then says so, cancel ASKs. Cancel also ASKs when an id repeats.
 """
 
 from dataclasses import dataclass
@@ -57,9 +57,8 @@ ASK_CANCEL = Ask("Hangi işi durdurayım? Durdurulabilir tek bir iş bulamadım.
 ASK_TOPIC = Ask("Yeni konunun adı ne olsun?")
 _MAPPINGS = (dict, type(type.__dict__))  # dict and mappingproxy: no import beyond dataclasses (allow-list)
 _TARGET_STATES = frozenset({"running"})  # stop_failed and unknown_outcome are never targets, never retried
-_STATE_TEXT = {"running": "sürüyor", "scheduled": "zamanlanmış", "stopping": "durduruluyor",
-               "stopped": "durduruldu", "stop_failed": "durdurulamadı", "done": "bitti",
-               "failed": "başarısız", "unknown_outcome": "sonucu bilinmiyor"}
+# The open states, in the order they are said; ended work is never spoken: the pane cuts it, so no count of it is sure.
+_STATE_TEXT = {"running": "sürüyor", "scheduled": "zamanlanmış", "stopping": "durduruluyor"}
 
 
 def _jobs(view):
@@ -90,14 +89,13 @@ def _cancel(view):
 
 
 def _status(view):
-    rows, least = _rows(view), "en az " if _partial(view) else ""
-    if not rows:
-        return StatusText("en az 0 iş." if least else "Kayıtlı iş yok.")
-    counts = {}
-    for r in rows:
-        label = _STATE_TEXT.get(r[2], "durumu bilinmiyor")
-        counts[label] = counts.get(label, 0) + 1
-    return StatusText(f"{least}{len(rows)} iş: " + ", ".join(f"{n} {label}" for label, n in counts.items()) + ".")
+    states, least = [r[2] for r in _rows(view)], _partial(view)
+    counts = [(states.count(state), label) for state, label in _STATE_TEXT.items() if state in states]
+    if not counts:
+        return StatusText("Süren iş görünmüyor, ama liste eksik." if least else "Süren iş yok.")
+    (first, label), *rest = counts
+    said = ", ".join([f"{first} iş {label}", *(f"{n} {text}" for n, text in rest)])
+    return StatusText(f"{'en az ' if least else ''}{said}.")
 
 
 def _topic(view):

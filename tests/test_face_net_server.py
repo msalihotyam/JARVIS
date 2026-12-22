@@ -693,9 +693,9 @@ class VoiceCmdRemoteTests(unittest.TestCase):
         _device, key = h.pair("phone")
         for say in (lambda words: self.say(h, key, words), lambda words: self.say_local(run, words)):
             jobs = self.with_jobs(run, ("j1", "Gizli", "running", True))
-            self.assertEqual(say("durum"), "1 iş: 1 sürüyor.")
+            self.assertEqual(say("durum"), "1 iş sürüyor.")
             jobs.rows.append(("j2", "B", "running", True))  # just begun: no view was built since
-            self.assertEqual(say("durum"), "2 iş: 2 sürüyor.")
+            self.assertEqual(say("durum"), "2 iş sürüyor.")
             jobs.rows.append(("j3", "C", "running", True))
             self.assertEqual(say("iptal"), voice_cmd.ASK_CANCEL.text)  # asks which one, picks none
             self.assertEqual(jobs.stops, [])
@@ -708,14 +708,52 @@ class VoiceCmdRemoteTests(unittest.TestCase):
         many = [(f"j{n}", "Gizli", "running", n == 0) for n in range(201)]  # one Durdur in the pane
         for say, chat in ((lambda words: self.say(h, key, words), lambda words: self.chat_remote(run, h, key, words)),
                           (lambda words: self.say_local(run, words), lambda words: self.chat_local(run, words))):
-            for rows, build, status in ((many, ls.build_view, "en az 200 iş: 200 sürüyor."),
-                                        (many[:1], with_bad_row, "en az 1 iş: 1 sürüyor.")):
+            for rows, build, status in ((many, ls.build_view, "en az 200 iş sürüyor."),
+                                        (many[:1], with_bad_row, "en az 1 iş sürüyor.")):
                 jobs = self.with_jobs(run, *rows)
                 with mock.patch.object(ls, "build_view", build):
                     self.assertEqual(say("durum"), status)
                     self.assertEqual(say("iptal"), vc.ASK_CANCEL.text)
                     chat("evet durdur")  # nothing was asked, so there is no yes to give
                 self.assertEqual(jobs.stops, [])
+
+    def test_finished_jobs_and_an_unreadable_confirm_on_the_built_host(self):
+        from tests.test_face_local_service import ls
+        run = self.built()
+        h = Harness(self, service=run.service)
+        _device, key = h.pair("phone")
+        for say in (lambda words: self.say(h, key, words), lambda words: self.say_local(run, words)):
+            jobs = self.with_jobs(run, *((f"d{n}", "Gizli", "done", True) for n in range(25)))
+            self.assertEqual(say("durum"), "Süren iş yok.")
+            jobs.rows.append(("j1", "Gizli", "running", True))
+            self.assertEqual(say("durum"), "1 iş sürüyor.")
+            self.assertEqual(say("iptal"), ls._VOICE_ASK_STOP)
+            with mock.patch.object(jobs, "jobs", side_effect=RuntimeError("x")):
+                self.assertEqual(say("evet durdur"), ls._VOICE_FAILED)  # not "gone": nothing was read
+            self.assertEqual(jobs.stops, [])
+            self.assertEqual(say("evet durdur"), ls._VOICE_STOPPED)
+            self.assertEqual(jobs.stops, ["j1"])
+
+    def test_topic_is_chosen_by_voice_on_the_built_host(self):
+        from tests.test_face_local_service import TITLES, Store, StoreFeed, ls, until, vc
+        run = self.built()
+        store = Store()
+        for name, value in (("_focus", store), ("_feed", StoreFeed(store))):  # the host itself wires no focus
+            self.addCleanup(setattr, run.svc, name, getattr(run.svc, name))
+            setattr(run.svc, name, value)
+        run.svc._fed_at = ls._NEVER_FED
+        run.svc._wake.set()
+        self.assertTrue(until(lambda: len((run.local_view().topics or {}).get("topics", [])) == 3))
+        h = Harness(self, service=run.service)
+        (_a, key_a), (_b, key_b) = h.pair("phone"), h.pair("nitro")
+        self.assertEqual(self.say(h, key_a, "yeni konu"), vc.ASK_TOPIC.text)
+        self.chat_remote(run, h, key_b, "beta konu")  # plain words from a device that was asked nothing
+        self.assertEqual(store.proposals, [])
+        self.assertEqual(self.say(h, key_a, "beta konu"), ls._VOICE_TOPIC)
+        self.assertEqual((store.focus.topic, len(store.proposals)), (TITLES[1], 1))
+        self.assertEqual(self.say_local(run, "yeni konu"), vc.ASK_TOPIC.text)
+        self.assertEqual(self.say_local(run, "gamma konu"), ls._VOICE_TOPIC)
+        self.assertEqual((store.focus.topic, len(store.proposals)), (TITLES[2], 2))
 
     def test_resume_asks_first_then_reaches_conveyor_control_on_the_built_host(self):
         from tests.test_face_local_service import ls

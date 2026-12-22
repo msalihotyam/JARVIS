@@ -1042,7 +1042,10 @@ class LocalService:
             if kind == "resume":  # D1: the conveyor's resume, never N6's PAUSE
                 done = self._conveyor_control(Command("conveyor_control", action="resume"), key, self._voice_shown(key))
                 return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_RESUMED)
-            item = next((i for i in (self._voice_jobs() or {}).get("running", ())
+            pane = self._voice_jobs()
+            if pane is None:  # unreadable: nothing is known about the job, so the question stays open
+                return self._voice_say(command, _VOICE_FAILED, pending, key)
+            item = next((i for i in pane.get("running", ())
                          if type(i) is dict and i.get("id") == pending[1]), None)
             if item is None or item.get("state") != _RUNNING_LABEL or item.get("stoppable") is not True:
                 return self._voice_say(command, _VOICE_GONE)  # finished, stop_failed or unknown: never (re)stopped

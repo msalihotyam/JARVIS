@@ -62,20 +62,20 @@ class NegativeTests(unittest.TestCase):
         views = [_view(one, skipped=n) for n in (1, 200, -1, None, True, False, 0.0, 1.0, "0", [])]
         views.append(MappingProxyType({"jobs": (one,)}))  # no such field at all
         for view in views:
-            self.assertEqual(vc.decide(route("durum"), view), vc.StatusText("en az 1 iş: 1 sürüyor."), view)
+            self.assertEqual(vc.decide(route("durum"), view), vc.StatusText("en az 1 iş sürüyor."), view)
             self.assertEqual(vc.decide(route("iptal"), view), vc.ASK_CANCEL, view)
-        self.assertEqual(vc.decide(route("durum"), _view(one)), vc.StatusText("1 iş: 1 sürüyor."))
+        self.assertEqual(vc.decide(route("durum"), _view(one)), vc.StatusText("1 iş sürüyor."))
         self.assertEqual(vc.decide(route("iptal"), _view(one)), vc.Confirm(vc.StopJob("j1")))
 
     def test_neg_no_row_left_of_a_cut_list_never_says_there_is_no_job(self):
         for view in (_view(skipped=1), _view(None), MappingProxyType({})):
-            self.assertEqual(vc.decide(route("durum"), view), vc.StatusText("en az 0 iş."), view)
+            self.assertEqual(vc.decide(route("durum"), view), vc.StatusText("Süren iş görünmüyor, ama liste eksik."), view)
 
     def test_neg_jobs_not_a_sequence_is_no_jobs(self):
         for jobs in ({("j1", "A", "running", True): 1}, True, 5, "j1", None):
             view = MappingProxyType({"jobs": jobs, "skipped": 0})
             self.assertEqual(vc.decide(route("iptal"), view), vc.ASK_CANCEL, repr(jobs))
-            self.assertEqual(vc.decide(route("durum"), view), vc.StatusText("Kayıtlı iş yok."), repr(jobs))
+            self.assertEqual(vc.decide(route("durum"), view), vc.StatusText("Süren iş yok."), repr(jobs))
 
     def test_neg_intent_not_a_string_returns_none(self):
         for intent in ([], {}, None, 5):  # an unhashable intent must not raise
@@ -98,7 +98,7 @@ class NegativeTests(unittest.TestCase):
         for bad in (("bad",), ["j4", "D", "running", True], ("j5", "E", "running", 1), (S("j6"), "F", "running", True),
                     ("j7", S("G"), "running", True), ("j8", "H", S("running"), True)):
             self.assertEqual(vc.decide(route("iptal"), _view(good, bad)), vc.ASK_CANCEL, repr(bad))
-            self.assertEqual(vc.decide(route("durum"), _view(good, bad)), vc.StatusText("en az 1 iş: 1 sürüyor."), repr(bad))
+            self.assertEqual(vc.decide(route("durum"), _view(good, bad)), vc.StatusText("en az 1 iş sürüyor."), repr(bad))
 
     def test_resume_needs_confirm(self):
         for text in ("devam et", "devam"):
@@ -112,10 +112,26 @@ class ActionTests(unittest.TestCase):
         rows = (("j1", "Gizli rapor", "running", True), ("j2", "B", "done", True), ("j3", "C", "done", True))
         view = _view(*rows)
         action = vc.decide(route("durum"), view)
-        self.assertEqual(action, vc.StatusText("3 iş: 1 sürüyor, 2 bitti."))
+        self.assertEqual(action, vc.StatusText("1 iş sürüyor."))
         self.assertNotIn("Gizli", action.text)
         self.assertEqual(view["jobs"], rows)
-        self.assertEqual(vc.decide(route("durum"), _view()), vc.StatusText("Kayıtlı iş yok."))
+        self.assertEqual(vc.decide(route("durum"), _view()), vc.StatusText("Süren iş yok."))
+
+    def test_status_counts_only_the_open_states(self):
+        ended = [(f"d{n}", "A", state, True) for n, state in
+                 enumerate(["done"] * 25 + ["failed", "stopped", "stop_failed", "unknown_outcome", "unknown"])]
+        run, run2 = ("j1", "A", "running", True), ("j2", "B", "running", False)
+        later, ending = ("j3", "C", "scheduled", False), ("j4", "D", "stopping", False)
+        for rows, whole in (((run, run2, later), "2 iş sürüyor, 1 zamanlanmış."), ((run,), "1 iş sürüyor."),
+                            ((ending, later, run), "1 iş sürüyor, 1 zamanlanmış, 1 durduruluyor."),
+                            ((later,), "1 iş zamanlanmış."), ((ending,), "1 iş durduruluyor.")):
+            for more in ((), ended):  # ended work changes nothing: neither a total nor a word of it
+                self.assertEqual(vc.decide(route("durum"), _view(*more, *rows)), vc.StatusText(whole), rows)
+                self.assertEqual(vc.decide(route("durum"), _view(*rows, *more, skipped=1)),
+                                 vc.StatusText("en az " + whole), rows)
+        self.assertEqual(vc.decide(route("durum"), _view(*ended)), vc.StatusText("Süren iş yok."))
+        self.assertEqual(vc.decide(route("durum"), _view(*ended, skipped=1)),
+                         vc.StatusText("Süren iş görünmüyor, ama liste eksik."))
 
     def test_cancel_single_stoppable_returns_confirm(self):
         view = _view(("j1", "A", "done", True), ("j2", "B", "running", True), ("c1", "Konveyör", "running", False))
