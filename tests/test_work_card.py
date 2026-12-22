@@ -95,7 +95,8 @@ class SnapshotTest(Case):
 
     def test_no_more_than_the_cap_is_read_into_memory(self):
         self.put(build())
-        with mock.patch.object(work_card, "open", mock.mock_open(read_data=b"x"), create=True) as opened:
+        with mock.patch.object(work_card, "open", mock.mock_open(read_data=b"x"), create=True) as opened, \
+                mock.patch.object(work_card.os, "fstat", return_value=work_card.os.lstat(self.path)):
             self.read()
         opened().read.assert_called_once_with(work_card.SNAPSHOT_CAP + 1)
 
@@ -322,6 +323,7 @@ class PathTest(Case):
             "cwd:/c/Users/dora/proj", "path:/home/someone/private.txt", "file:///home/someone/a",
             r"dirC:\Users\someone\private.txt", r"v2C:\Users\someone\private.txt", "(C:/Users/someone/a)",
             "https://h/aC:/Users/someone", "https://h/a?p=/home/someone", "http://h/home/someone",
+            "cwd:/c/Users/someone/private.txt",
         ), "[PATH]"))
 
     def test_rooted_and_drive_relative_paths_are_redacted(self):
@@ -329,23 +331,82 @@ class PathTest(Case):
             r"\Users\someone\private.txt", r"C:private\notes.txt", "C:private.txt", '"C:private.txt"', "a/b.txt",
         ), "[PATH]"))
 
+    def ends_its_line(self, paths):
+        """Nothing after the path is shown up to the line break; the next line and the words before it stay."""
+        for path in paths:
+            self.shows({
+                path: "[PATH]",
+                f"{path} and more": "[PATH]",
+                f"{path}\tand more": "[PATH]",
+                f"{path} and more\nnext line": "[PATH] next line",
+                f"saved it in {path} and more\r\nnext line": "saved it in [PATH] next line",
+            })
+
+    def test_a_drive_prefix_inside_a_word_ends_its_line(self):
+        self.ends_its_line((
+            "open(C:private.txt)", "file=C:private.txt", "x(C:Users)", "'c:Users", "a.C:x", "_C:x", "x\uff08\uff23\uff1aUsers",
+        ))
+
     def test_an_apostrophe_leaves_no_tail(self):
+        self.ends_its_line((
+            r"C:\Users\O'Brien\private.txt", "/home/O'Brien/private.txt", "/home/O'Brien",
+            "/home/someone/Bob's tax return 2026.pdf", r"C:\Users\O'Brien Smith", '"C:\\Users\\O\'Brien Smith',
+        ))
+
+    def test_every_form_of_an_absolute_path_ends_its_line(self):
+        self.ends_its_line((
+            "~/Bob's docs", r"\Users\O'Brien Smith", r"\\host\Bob's share", "(/home/O'Brien Smith", "/ x",
+            "cwd:/home/someone/Bob's tax return.pdf", "path:~/Bob's docs", "x=/Bob's tax", "file:///home/some one/x",
+            r"dirC:\Users\O'Brien Smith", "C\ua789\\Users\\O'Brien Smith", "\u2215home\u2215Bob's tax",
+            "https://h/a?p=/home/Bob's tax", "http:/Bob's tax", "~someone x", "_/x y",
+        ))
+
+    def test_a_marker_that_is_already_there_ends_its_line(self):
+        for text, want in (("[PATH] tax return", "[PATH]"), ("x [PATH]'s tax\nnext line", "x [PATH] next line")):
+            row = build(blocked=text, preview=text)
+            self.assertEqual((row["blocked"], row["preview"]), (want, want))
+
+    def test_a_relative_path_takes_only_its_own_word(self):
         self.shows({
-            r"C:\Users\O'Brien\private.txt": "[PATH]",
-            "/home/O'Brien/private.txt": "[PATH]",
-            "/home/O'Brien": "[PATH]",
+            "jarvis/foo.py updated, 12 tests": "[PATH] updated, 12 tests",
+            "tests/__pycache__/x.pyc removed": "[PATH] removed",
+            "x a/b   y  c/d   z": "x [PATH]   y  [PATH]   z",
+            r"3 of 5 in jarvis\foo.py done, C:\a b": "3 of 5 in [PATH] done, [PATH]",
+            **{f"see {word} updated, 12 tests\nnext line": "see [PATH] updated, 12 tests next line" for word in (
+                "tests/**/*.py", "src/(app)/page.tsx", "app/[id]/page.tsx", "jarvis//foo.py", "jarvis/../x.py",
+                "(jarvis/foo.py)", "http://localhost:3000", "http://example.com/a", "[docs](https://example.com/a)",
+                '"https://example.com/a"', "see:https://example.com/a",
+            )},
         })
+
+    def test_an_accent_that_folds_to_a_space_does_not_cut_a_name(self):
+        for accent in "\u00a8\u00b4\u02dc\u1fbd\u2017":
+            self.shows({
+                f"see docs/O{accent}Brien_tax.pdf and tail": "see [PATH] and tail",
+                f"/home/x/O{accent}Brien tax and tail\nnext line": "[PATH] next line",
+            })
+
+    def test_a_cut_text_with_a_marker_reads_back(self):
+        for text, start in (("/a/b c\n", "[PATH] x x"), ("a/b ", "[PATH] x x"), ("/a/b c\n/d e\n", "[PATH] [PATH] x")):
+            row = build(blocked=text + "x " * 200, preview=text + "x " * 200)
+            for name, limit in (("blocked", 120), ("preview", 280)):
+                self.assertTrue(row[name].startswith(start) and row[name].endswith(ELLIPSIS), row[name])
+                self.assertEqual(len(row[name]), limit)
+            self.put(row)
+            self.assertEqual(self.read(), row)
 
     def test_a_path_in_look_alike_characters_is_redacted(self):
         wide = "C:\\Users\\someone\\a.txt".replace("\\", "\uff3c")
         self.shows(dict.fromkeys((
             wide, wide.replace("C:", "\uff23\uff1a"), "C:\u200b\\Users\\someone", "C\u200b:a.txt",
-            *(f"x{c}home{c}someone" for c in "\u2044\u2215\u2216\u29f5\u29f8\u29f9\u2571\u2572\u27cb\u27cd"),
+            *(f"x{c}home{c}someone" for c in
+                "\u2044\u2215\u2216\u29f5\u29f8\u29f9\u2571\u2572\u27cb\u27cd\u1735\u2041\u29f6\u2afb\u2afd\u2e4a\u31d3\u31d4"
+                "\U0001d20f\U0001d23a\U0001d23b"),
             *(f"https://h/a?p={c}home{c}someone" for c in "\u2215\u2216\u29f5"),
         ), "[PATH]"))
 
     def test_links_counts_and_plain_words_stay(self):
-        for text in ("https://example.com/a/b?c=1#d", "https://example.com:8443/a"):
+        for text in ("https://example.com/a/b?c=1#d", "https://example.com:8443/a", "https://example.com/a is up, 3/5 done"):
             row = build(preview="see " + text)
             self.assertTrue(row["preview"].endswith("see " + text), row["preview"])
             self.put(row)
@@ -397,14 +458,15 @@ class PathTest(Case):
             self.assertEqual(build(blocked=text)["blocked"], "a b c")
 
     def test_a_control_character_in_front_of_the_cut_mark_is_refused(self):
-        for c in "\x0b\x0c\x1c\x1d\x1e\x1f\x85":  # str.rstrip takes these off with the spaces
-            with self.subTest(c=ascii(c)):
-                self.put({**build(), "blocked": "x" * 118 + c + ELLIPSIS})
-                self.refused(self.read(), "snapshot_broken")
+        for c in "\x0b\x0c\x1c\x1d\x1e\x1f\x85\t\n\r\xa0\u2028":  # a bare str.rstrip takes these off with the spaces
+            for body in ("x" * 118 + c, c * 119):
+                with self.subTest(c=ascii(c), body=body[:1]):
+                    self.put({**build(), "blocked": body + ELLIPSIS})
+                    self.refused(self.read(), "snapshot_broken")
 
     def test_text_that_folds_past_the_input_limit_is_held(self):
         with mock.patch.object(work_card, "build_card", side_effect=AssertionError):
-            for text in ("\ufdfa" * (INPUT_LIMIT // 4), "x" * (INPUT_LIMIT + 1)):
+            for text in ("\ufdfa" * (INPUT_LIMIT // 4), "x" * (INPUT_LIMIT + 1), "e\u0301" * (INPUT_LIMIT // 2 + 1)):
                 self.assertEqual(work_card._clean("preview", text, talk_redact.redact), SECRET_LINE)
 
     def test_a_cut_after_a_space_reads_back(self):
@@ -492,6 +554,20 @@ class FileTest(Case):
                     mock.patch.object(work_card, "open", create=True) as opened:
                 self.refused(self.read(), "snapshot_unreadable")
                 opened.assert_not_called()
+
+    def test_a_file_swapped_before_it_is_opened_is_not_read(self):
+        self.put(build())
+        other = self.folder / "other"
+        other.write_bytes(b"other")
+        there, real = work_card.os.lstat(other), work_card.os.lstat(self.path)
+        pipe = mock.Mock(st_mode=0o010666, st_file_attributes=0, st_dev=real.st_dev, st_ino=real.st_ino)
+        for opened in (there, pipe):  # a link opens another file; the same number, but no regular file
+            with self.subTest(mode=oct(opened.st_mode)), mock.patch.object(work_card.os, "fstat", return_value=opened), \
+                    mock.patch.object(work_card, "open", mock.mock_open(), create=True) as handle:
+                self.refused(self.read(), "snapshot_unreadable")
+                handle.assert_called_once()
+                handle().read.assert_not_called()
+        self.assertEqual(self.read(), build())
 
     def test_a_duplicate_key_is_refused(self):
         good = json.dumps({"run": "r1", "row": build()})

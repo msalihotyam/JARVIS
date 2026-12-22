@@ -3,10 +3,13 @@
 The work child, which owns the ledger, calls ``build_row`` and ``write_snapshot``; the service only calls
 ``read_snapshot`` and never opens the ledger. Text safety is ``job_status.build_card`` with an injected redactor
 plus the local-path marker of ``contracts``; on top, a word with a slash stays only as an https link or "3/5".
+Nobody can know where a path with spaces ends, so an absolute path takes the rest of its line with it, harmless words
+too; a relative one ("jarvis/foo.py") takes only its own word.
 Nothing here raises on bad input, and no path has a default. Not wired yet.
 
 A text with any control character except tab and line breaks is not shown, so a coloured text is hidden whole. Known
-limit: a token cut on purpose with characters that do not belong to it is not seen.
+limits: a token cut on purpose with characters that do not belong to it is not seen, nor is a drive letter glued to
+other letters ("fileC:x") or a name with spaces that has no slash and no drive.
 """
 
 from __future__ import annotations
@@ -50,10 +53,17 @@ REPLACE_WAITS = (0.01, 0.02, 0.05, 0.1, 0.2)
 # Never taken out: nobody can know what the text looked like with it, so one of these holds the whole text.
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _LOOK_ALIKES = "⁄∕∖⧵⧸⧹╱╲⟋⟍"  # of a slash; NFKC keeps them
+_LOOK_ALIKES += "\u1735\u2041\u29f6\u2afb\u2afd\u2e4a\u31d3\u31d4\U0001d20f\U0001d23a\U0001d23b"
 _SLASH = re.compile(rf"[\\/{_LOOK_ALIKES}]")
 _COUNT = re.compile(r"[0-9]+[/⁄][0-9]+")
 _HTTPS = re.compile(rf"https://[\w.-]+(?::[0-9]+)?(?:[/?#][^\s\\:{_LOOK_ALIKES}]*)?")
-_DRIVE = re.compile(r"\W*[a-z]:.", re.IGNORECASE)
+# A drive prefix, or a root ("/", "\\", "~") after leading characters that are no letters and no digits. The first slash
+# of a word is a root after any other such character too ("cwd:/home"), but not in a link ("http://h").
+_ABSOLUTE = re.compile(
+    rf"(?<![^\W_])[a-z]:\S|^(?:[\W_]*|[^\\/{_LOOK_ALIKES}]*(?<!\w)(?!(?:(?<=http:)|(?<=https:))//\w))"
+    rf"[\\/~{_LOOK_ALIKES}]",
+    re.IGNORECASE,
+)
 
 
 def _stamp(at):
@@ -63,16 +73,18 @@ def _stamp(at):
     return at.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
-def _word(match):
-    """The word itself when it cannot name a local path, else REDACTED_PATH for all of it."""
-    word = match[0]
-    if REDACTED_PATH in word:
-        stays = False
-    elif _SLASH.search(word):
-        stays = _COUNT.fullmatch(word) or _HTTPS.fullmatch(word)
-    else:
-        stays = not _DRIVE.match(word)
-    return word if stays else REDACTED_PATH
+def _line(line):
+    """One line with REDACTED_PATH for each word that can name a local path; an absolute one ends the line."""
+    out = []
+    for word in re.split(r"(\s+)", redact_local_paths(line)):
+        marked = REDACTED_PATH in word
+        if not marked and (_COUNT.fullmatch(word) or _HTTPS.fullmatch(word)):
+            out.append(word)
+        elif marked or _ABSOLUTE.search(word):
+            return "".join(out) + REDACTED_PATH
+        else:
+            out.append(REDACTED_PATH if _SLASH.search(word) else word)
+    return "".join(out)
 
 
 def _clean(name, text, redact):
@@ -90,8 +102,10 @@ def _clean(name, text, redact):
     # the path marker can take the first part of a token with it and leave the rest unseen.
     if any(card(form) == SECRET_LINE for form in (text, folded)):
         return SECRET_LINE
-    plain = unicodedata.normalize("NFKC", _canon(folded))
-    return card(re.sub(r"\S+", _word, redact_local_paths(plain)))
+    # NFKC writes some accents as a space and a mark, which would cut a name in two; each counts as an apostrophe.
+    whole = "".join("'" if " " in unicodedata.normalize("NFKC", c) and not c.isspace() else c for c in text)
+    plain = unicodedata.normalize("NFKC", _canon(unicodedata.normalize("NFKC", whole)))
+    return card("\n".join(_line(line) for line in plain.splitlines()))
 
 
 def _limit(name):
@@ -101,8 +115,10 @@ def _limit(name):
 def _stands(name, shown, redact):
     """True when ``shown`` passes ``_clean`` unchanged; our cut mark counts only at the exact limit."""
     cut = len(shown) == _limit(name) and shown.endswith(ELLIPSIS)
-    body = shown[:-1].rstrip() if cut else shown  # rstrip takes some control characters too: check before it
-    return not _CONTROL.search(shown) and _clean(name, body, redact) == body
+    body = shown[:-1].rstrip(" ") if cut else shown
+    # In a shown text the marker has already taken what it takes; the break keeps the words after it.
+    again = body.replace(REDACTED_PATH + " ", REDACTED_PATH + "\n")
+    return not _CONTROL.search(shown) and _clean(name, again, redact) == body
 
 
 def _safe(texts, redact):
@@ -231,9 +247,13 @@ def read_snapshot(path, *, run_id, job_id, now, max_age_s, redact):
             return Refused("bad_argument")
         try:
             path = Path(path)
-            if not _regular(os.lstat(path)):
+            before = os.lstat(path)
+            if not _regular(before):
                 return Refused("snapshot_unreadable")
             with open(path, "rb") as handle:
+                opened = os.fstat(handle.fileno())  # the name may be a link or another file by now
+                if not _regular(opened) or not os.path.samestat(before, opened):
+                    return Refused("snapshot_unreadable")
                 raw = handle.read(SNAPSHOT_CAP + 1)
         except FileNotFoundError:
             return Refused("no_snapshot")
