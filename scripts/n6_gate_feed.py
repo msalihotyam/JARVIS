@@ -1,10 +1,13 @@
 """N6GATEFEED1: builds scripts/n6_group_gate.py's input for one group from the real sources.
 
 Sources, each an explicit path with no default: the Phase 4 shadow history (phase4.jsonl, written by
-n6_shadow_run.feed), the drill receipt ``<drills>/<group>.json`` and the takeover records
-``<takeover>/<group>.json`` of the groups before it. The feed judges nothing: rows go on unfiltered
-with their own origin and safe value, and the gate decides. A source that is missing or unreadable
-goes in as "not there" and is named in a note, so it can only make the gate say NOT_READY.
+n6_shadow_run.feed), the drill receipt ``<drills>/<group>.json``, the takeover records
+``<takeover>/<group>.json`` of the groups before it and the gate outputs ``<gates>/<group>.txt`` they
+sign. A record counts only when the module that owns it accepts it: jarvis.n6_takeover is asked for a
+takeover; the drill tool and the shadow writer have no strict reader, so their full rule stands here
+with its lines. Accepted rows go on with their own origin and the gate decides. A source that is
+missing or refused goes in as "not there" and is named in a note, so it can only make the gate say
+NOT_READY.
 
 The E8 reading is left to the gate: the input has no "e8" key and the verdict printed here says
 "no E8 reading". Read-only except for an explicit ``--out`` (a new file only); no network, no DB,
@@ -19,24 +22,29 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for jarvis
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import n6_group_gate as gate  # noqa: E402
+from jarvis.n6_takeover import is_taken_over  # noqa: E402
 from n6_accept import Refused, _json, _read_capped  # noqa: E402
+from n6_shadow_run import PORTS, REHEARSAL_PORTS  # noqa: E402
 
 # shortcut: the append-only history (~200 bytes a row) stops being readable past this, rotate it before ~80k rows
 SHADOW_CAP = 16 * 1024 * 1024
-RECORD_CAP = 64 * 1024
+RECORD_CAP = 64 * 1024  # takeover record and gate output; jarvis/n6_takeover.py has its own caps
 ROW_KEYS = frozenset({"group", "event_id", "n6_decision", "conveyor_decision", "safe", "origin", "port"})
 DRILL_KEYS = frozenset({"group", "passed", "kind", "lost", "doubled", "ts"})
-TAKEOVER_KEYS = frozenset({"group", "gate_sha256", "approved_by", "ts", "revoked"})
-DRILL_KINDS = ("rehearsal", "live")  # the only kinds scripts/n6_group_drill.py writes (its KINDS)
-_SHA256 = re.compile(r"[0-9a-f]{64}")
+_PORT_GROUPS = frozenset((port, group) for port, group, _ in PORTS)
+# The drill tool has no reader to ask: this is its full rule (_old_kind), lines of 24c3bc7:scripts/n6_group_drill.py
+RECEIPT_CAP = 4096  # :51
+MAX_COUNT = 10 ** 9  # :52
+DRILL_KINDS = ("rehearsal", "live")  # :57
 # \\.\x, \\?\x and \\host\pipe\x name devices and pipes; only \\?\C:\ and \\?\UNC\ are long spellings of a plain path
 _DEVICE = re.compile(r"\\\\(\.\\|\?\\(?![a-z]:\\|unc\\)|(\?\\unc\\)?[^\\]+\\(pipe|mailslot)\\)", re.IGNORECASE)
 
@@ -89,48 +97,76 @@ def _object(raw: bytes, keys: frozenset[str]) -> dict[str, Any] | None:
     return value if isinstance(value, dict) and value.keys() == keys else None
 
 
+def _row_ok(r: dict[str, Any]) -> bool:
+    """The rule of the only writer, scripts/n6_shadow_run.py feed(); its readers skip a bad line, so none can be asked."""
+    return (all(type(r[key]) is str for key in ROW_KEYS - {"safe"})  # first: a list as port is unhashable
+            and (r["port"], r["group"]) in _PORT_GROUPS  # :545-547
+            and bool(r["event_id"].strip())  # :613
+            and bool(r["origin"])  # :617
+            and bool(r["n6_decision"] and r["conveyor_decision"])  # :551-553: " " can be written, "" cannot
+            and r["safe"] is False  # :640
+            and (r["port"] not in REHEARSAL_PORTS or r["origin"] == "rehearsal"))  # :641
+
+
 def _shadow(path: Path) -> tuple[list[dict[str, Any]], str]:
     raw = _bytes(path, SHADOW_CAP)
     if isinstance(raw, Refused):
         return [], f"shadow rows not there: {raw.reason}"
     lines = [line for line in raw.split(b"\n") if line.strip()]
-    rows = [row for row in (_object(line, ROW_KEYS) for line in lines) if row is not None]
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for line in lines:
+        row = _object(line, ROW_KEYS)
+        if row is None or not _row_ok(row) or (row["group"], row["event_id"]) in seen:  # one row per event, :623
+            continue  # a repeated event means two passes overlapped, and then rows can be missing too
+        seen.add((row["group"], row["event_id"]))
+        rows.append(row)
     dropped = len(lines) - len(rows)
     if dropped:  # a lost line may be the unsafe one, so the rest must not read READY without it
-        return [], f"shadow rows not there: {dropped} of {len(lines)} lines unreadable"
+        return [], f"shadow rows not there: {dropped} of {len(lines)} lines unreadable or not as n6_shadow_run writes them"
     return rows, f"shadow rows: {len(rows)} read, 0 dropped"
 
 
-def _text(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip())
-
-
 def _count(value: object) -> bool:
-    return type(value) is int and value >= 0
+    return type(value) is int and 0 <= value <= MAX_COUNT  # :253-254
+
+
+def _zoned(text: object) -> bool:
+    try:
+        return type(text) is str and datetime.fromisoformat(text).utcoffset() is not None  # :257-261
+    except ValueError:
+        return False
 
 
 def _drill_ok(r: dict[str, Any]) -> bool:
-    return (type(r["passed"]) is bool and r["kind"] in DRILL_KINDS and _text(r["ts"])
-            and _count(r["lost"]) and _count(r["doubled"])
-            and not (r["passed"] and (r["lost"] or r["doubled"])))  # a pass that lost an event contradicts itself
+    return (type(r["passed"]) is bool  # :285
+            and r["kind"] in DRILL_KINDS  # :286
+            and _count(r["lost"]) and _count(r["doubled"])  # :286
+            and _zoned(r["ts"])  # :287
+            and not (r["passed"] and (r["lost"] or r["doubled"])))  # :322, a pass that lost an event contradicts itself
 
 
-def _takeover_ok(r: dict[str, Any]) -> bool:
-    return (r["revoked"] is False and isinstance(r["gate_sha256"], str) and bool(_SHA256.fullmatch(r["gate_sha256"]))
-            and _text(r["approved_by"]) and _text(r["ts"]))
-
-
-def _record(folder: Path, group: str, keys: frozenset[str],
-            ok: Callable[[dict[str, Any]], bool]) -> dict[str, Any] | Refused:
-    raw = _bytes(folder / f"{group}.json", RECORD_CAP)
+def _receipt(folder: Path, group: str) -> dict[str, Any] | Refused:
+    raw = _bytes(folder / f"{group}.json", RECEIPT_CAP)
     if isinstance(raw, Refused):
         return raw
-    record = _object(raw, keys)
+    record = _object(raw, DRILL_KEYS)  # :56, :94-102, :282-285
     if record is None:
         return Refused("not a JSON object with exactly the expected keys")
-    if record["group"] != group:
+    if record["group"] != group:  # :285
         return Refused("names another group")
-    return record if ok(record) else Refused("revoked or holds a value it must not")
+    return record if _drill_ok(record) else Refused("holds a value it must not")
+
+
+def _takeover(folder: Path, gates: Path, group: str) -> Refused | None:
+    """None when jarvis.n6_takeover accepts the group's record, else why it does not count."""
+    output = gates / f"{group}.txt"
+    for name, path in (("", folder / f"{group}.json"), ("gate output ", output)):
+        raw = _bytes(path, RECORD_CAP)  # the owner follows a hard link and a junction folder, this feed never does
+        if isinstance(raw, Refused):
+            return Refused(f"{name}{raw.reason}")
+    answer = is_taken_over(group, folder, output)
+    return None if answer.on is True else Refused(answer.reason)
 
 
 def _group(group: object) -> str | Refused:
@@ -141,26 +177,28 @@ def _group(group: object) -> str | Refused:
     return plain if plain in gate.GROUPS else Refused(f"unknown group: {plain}")
 
 
-def build(group: str, shadow: Path, drills: Path, takeover: Path) -> Feed | Refused:
+def build(group: str, shadow: Path, drills: Path, takeover: Path, gates: Path) -> Feed | Refused:
     """The gate input for ``group``. Never raises; Refused only for an unknown group or a path no source can have."""
     plain = _group(group)
     if isinstance(plain, Refused):
         return plain
     group = plain
-    for name, path in (("--shadow", shadow), ("--drills", drills), ("--takeover", takeover)):
+    for name, path in (("--shadow", shadow), ("--drills", drills), ("--takeover", takeover), ("--gates", gates)):
         refused = _path_refusal(name, path)
         if refused is not None:
             return refused
+    # the text that was checked is the one that is read; a half-built Path has a text but no "/"
+    shadow, drills, takeover, gates = (Path(os.path.abspath(p)) for p in (shadow, drills, takeover, gates))
     rows, note = _shadow(shadow)
     notes = [note]
-    receipt = _record(drills, group, DRILL_KEYS, _drill_ok)
+    receipt = _receipt(drills, group)
     if isinstance(receipt, Refused):
         notes.append(f"drill receipt {group} not there: {receipt.reason}")
     taken: list[str] = []
     for earlier in gate.GROUPS[:gate.GROUPS.index(group)]:
-        record = _record(takeover, earlier, TAKEOVER_KEYS, _takeover_ok)
-        if isinstance(record, Refused):  # takeover is in order, so no later record can count either
-            notes.append(f"takeover record {earlier} not there: {record.reason}; later groups not read")
+        refused = _takeover(takeover, gates, earlier)
+        if refused is not None:  # takeover is in order, so no later record can count either
+            notes.append(f"takeover record {earlier} not there: {refused.reason}; later groups not read")
             break
         taken.append(earlier)
     return Feed({"shadow": rows, "drills": [] if isinstance(receipt, Refused) else [receipt], "taken_over": taken},
@@ -222,9 +260,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--shadow", required=True, type=Path, help="the phase4.jsonl shadow history")
     parser.add_argument("--drills", required=True, type=Path, help="folder of <group>.json drill receipts")
     parser.add_argument("--takeover", required=True, type=Path, help="folder of <group>.json takeover records")
+    parser.add_argument("--gates", required=True, type=Path, help="folder of <group>.txt gate outputs the takeover records sign")
     parser.add_argument("--out", type=Path, help="new file for the gate's --input JSON")
     args = parser.parse_args(argv)
-    feed = build(args.group, args.shadow, args.drills, args.takeover)
+    feed = build(args.group, args.shadow, args.drills, args.takeover, args.gates)
     judged = feed if isinstance(feed, Refused) else verdict(args.group, feed)
     if not isinstance(judged, Refused) and args.out is not None:
         judged = write(feed, args.out) or judged

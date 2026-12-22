@@ -5,6 +5,7 @@ Every negative starts from the full fixture, which is READY once an E8 reading i
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import inspect
 import io
@@ -15,9 +16,12 @@ import tempfile
 import unittest
 from collections import UserString
 from contextlib import chdir, redirect_stdout
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from unittest import mock
+
+from tests.test_n6_takeover import gate_output
 
 ROOT = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location("n6_gate_feed", ROOT / "scripts" / "n6_gate_feed.py")
@@ -26,10 +30,11 @@ feed = importlib.util.module_from_spec(_SPEC)
 sys.modules["n6_gate_feed"] = feed
 _SPEC.loader.exec_module(feed)
 gate = feed.gate
+OUTPUTS = {g: gate_output(i) for i, g in enumerate(gate.GROUPS)}  # what the real gate prints when that group is READY
 
 GOOD_E8 = {"slices": 10, "worse": []}
 GROUP = "R31"  # third in the order: two takeover records are needed
-SHA = "a" * 64
+SHA = "a" * 64  # of no stored gate output
 
 
 class Named(str, Enum):
@@ -82,7 +87,7 @@ class Broken(str):
 
 def row(i, **extra):
     return {"group": GROUP, "event_id": f"e{i}", "n6_decision": "fix", "conveyor_decision": "fix",
-            "safe": False, "origin": "live", "port": "p", **extra}
+            "safe": False, "origin": "live", "port": "intseq", **extra}
 
 
 def drill(**extra):
@@ -91,7 +96,7 @@ def drill(**extra):
 
 
 def record(group, **extra):
-    return {"group": group, "gate_sha256": SHA, "approved_by": "operator",
+    return {"group": group, "gate_sha256": hashlib.sha256(OUTPUTS[group]).hexdigest(), "approved_by": "Salih",
             "ts": "2026-12-22T00:00:00Z", "revoked": False, **extra}
 
 
@@ -109,17 +114,20 @@ class GateFeedTests(unittest.TestCase):
         self.drills, self.takeover = self.dir / "n6" / "drills", self.dir / "n6" / "takeover"
         self.drills.mkdir()
         self.takeover.mkdir()
+        self.gates = self.dir / "n6" / "gates"
+        self.gates.mkdir()
         self.receipt = self.drills / f"{GROUP}.json"
         self.rows([row(i) for i in range(5)])
         dump(self.receipt, drill())
         for g in ("R17R18", "R21"):
             dump(self.takeover / f"{g}.json", record(g))
+            (self.gates / f"{g}.txt").write_bytes(OUTPUTS[g])
 
     def rows(self, rows):
         self.shadow.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
     def build(self):
-        return feed.build(GROUP, self.shadow, self.drills, self.takeover)
+        return feed.build(GROUP, self.shadow, self.drills, self.takeover, self.gates)
 
     def judge(self):
         """(verdict, reasons, notes) with a good E8 reading: only the feed's sources can say no."""
@@ -140,11 +148,16 @@ class GateFeedTests(unittest.TestCase):
         self.assertEqual((verdict, reasons), (gate.NOT_READY, ["no passing R34 fallback drill receipt"]))
         self.assertIn(f"drill receipt {GROUP} not there: {why}", notes)
 
+    def assert_no_takeover(self, why):
+        verdict, reasons, notes = self.judge()
+        self.assertEqual((verdict, reasons), (gate.NOT_READY, ["earlier group R21 has not taken over"]))
+        self.assertIn(f"takeover record R21 not there: {why}; later groups not read", notes)
+
     def cli(self, *extra, group=GROUP):
         out = io.StringIO()
         with redirect_stdout(out):
             code = feed.main(["--group", group, "--shadow", str(self.shadow), "--drills", str(self.drills),
-                              "--takeover", str(self.takeover), *extra])
+                              "--takeover", str(self.takeover), "--gates", str(self.gates), *extra])
         return code, out.getvalue()
 
     # -- shadow rows ------------------------------------------------------------------------------
@@ -178,7 +191,7 @@ class GateFeedTests(unittest.TestCase):
         for name, bad in {
             "torn": unsafe[:40].encode(), "not utf-8": b'{"group": "\xff"}', "not an object": b"[1]",
             "missing key": json.dumps(keyless).encode(), "extra key": json.dumps(row(9, note="x")).encode(),
-            "duplicate key": unsafe.replace('"safe": false', '"safe": false, "safe": true').encode(),
+            "duplicate key": unsafe.replace('"safe": false', '"safe": true, "safe": false').encode(),
             "too deep": b"[" * 200_000,
         }.items():
             with self.subTest(name):
@@ -190,7 +203,9 @@ class GateFeedTests(unittest.TestCase):
         self.assertEqual(self.judge()[0], gate.READY)
 
     def test_line_separator_inside_a_text_does_not_split_the_row(self):
-        text = "".join(json.dumps(row(i, port="a\u2028b\x85c"), ensure_ascii=False) + "\n" for i in range(5))
+        odd = "a\u2028b\x85c"
+        text = "".join(json.dumps(row(i, n6_decision=odd, conveyor_decision=odd), ensure_ascii=False) + "\n"
+                       for i in range(5))
         self.shadow.write_text(text, encoding="utf-8")
         self.assertEqual(self.judge()[0], gate.READY)
 
@@ -202,9 +217,11 @@ class GateFeedTests(unittest.TestCase):
 
     def test_neg_infinity_refused(self):
         good = self.shadow.read_bytes()
+        self.assertIsNotNone(feed._object(json.dumps(row(9)).encode(), feed.ROW_KEYS))
         for number in ("1e999", "-1e999", '[{"a": 1e999}]'):
             with self.subTest(number):
                 bad = json.dumps(row(9, port="@")).replace('"@"', number)
+                self.assertIsNone(feed._object(bad.encode(), feed.ROW_KEYS))  # the parser itself, not the port rule
                 self.shadow.write_bytes(good + bad.encode() + b"\n")
                 self.assert_no_shadow("1 of 6 lines unreadable")
         out = self.dir / "input.json"
@@ -213,6 +230,50 @@ class GateFeedTests(unittest.TestCase):
                 refused = feed.write(feed.Feed({"shadow": [float(number)]}, ()), out)
                 self.assertEqual(refused, feed.Refused("--out not written: ValueError"))
                 self.assertFalse(out.exists())
+
+    def test_neg_row_the_shadow_writer_cannot_write_not_ready(self):
+        for name, bad in {
+            "port of another group": row(9, port="reader"), "unknown port": row(9, port="p"),
+            "port not text": row(9, port=["intseq"]), "safe true": row(9, n6_decision="merge", safe=True),
+            "safe zero": row(9, safe=0), "safe null": row(9, safe=None), "event id blank": row(9, event_id=" "),
+            "event id not text": row(9, event_id=9), "origin empty": row(9, origin=""),
+            "origin null": row(9, origin=None), "n6 decision empty": row(9, n6_decision=""),
+            "conveyor decision empty": row(9, conveyor_decision=""), "decision not text": row(9, n6_decision=["fix"]),
+            "rehearsal port as live": row(9, group="R19R20", port="ffrehearse"),
+        }.items():
+            with self.subTest(name):
+                self.rows([row(i) for i in range(5)] + [bad])
+                self.assert_no_shadow("1 of 6 lines unreadable or not as n6_shadow_run writes them")
+
+    def test_neg_event_repeated_by_overlapping_shadow_passes_not_ready(self):
+        # one pass never repeats an event; two overlapping passes do, and they lose rows as well
+        for name, again in {"same row": row(0), "other origin": row(0, origin="rehearsal")}.items():
+            with self.subTest(name):
+                self.rows([row(i) for i in range(5)] + [again])
+                self.assert_no_shadow("1 of 6 lines unreadable or not as n6_shadow_run writes them")
+
+    def test_rows_the_shadow_writer_can_write_are_read(self):
+        ports = [row(f"o{i}", group=group, port=port, origin="rehearsal")
+                 for i, (port, group, _) in enumerate(feed.PORTS)]
+        self.rows(ports + [row(i, n6_decision=" ", conveyor_decision=" ") for i in range(5)])
+        self.assertEqual(self.judge(), (gate.READY, [], f"shadow rows: {len(ports) + 5} read, 0 dropped"))
+
+    def test_history_written_by_the_real_shadow_writer_is_read(self):
+        import n6_shadow_run
+        root = self.dir / "root"
+        (root / "build" / "n6").mkdir(parents=True)
+        (root / "build" / "n6" / "SHADOW_ON").touch()  # the writer's switch, in this temp root only
+        wrote = n6_shadow_run.feed(root, [{"event_id": f"e{i}", "origin": "live", "inputs": {"intseq": {}}}
+                                          for i in range(5)],
+                                   clock=lambda: datetime(2026, 12, 22, tzinfo=timezone.utc),
+                                   ports=(("intseq", GROUP, lambda given: ("agree", "fix", "fix")),))
+        self.shadow = root / "build" / "n6" / "phase4.jsonl"
+        self.assertEqual((wrote, self.judge()[0]), (5, gate.READY))
+
+    def test_neg_e8_is_never_fed(self):
+        built = self.build()
+        self.assertNotIn("e8", built.data)
+        self.assertEqual(feed.verdict(GROUP, built), (gate.NOT_READY, ["no E8 reading"]))
 
     # -- links ------------------------------------------------------------------------------------
 
@@ -238,12 +299,16 @@ class GateFeedTests(unittest.TestCase):
     # -- drill receipt ----------------------------------------------------------------------------
 
     def test_neg_broken_receipt_not_ready(self):
-        value = "revoked or holds a value it must not"
+        value = "holds a value it must not"
         for name, bad, why in (
             ("passed not a bool", drill(passed=1), value), ("kind empty", drill(kind=" "), value),
             ("ts not text", drill(ts=5), value), ("lost is a bool", drill(lost=False), value),
             ("lost negative", drill(lost=-1, passed=False), value), ("doubled negative", drill(doubled=-1, passed=False), value),
             ("passed but lost", drill(lost=1), value), ("passed but doubled", drill(doubled=1), value),
+            ("ts junk", drill(ts="x"), value), ("ts without a zone", drill(ts="2026-12-22T00:00:00"), value),
+            ("lost over the owner's limit", drill(lost=10 ** 9 + 1, passed=False), value),
+            ("doubled over the owner's limit", drill(doubled=10 ** 9 + 1, passed=False), value),
+            ("live fallback drill receipt", drill(root="C:/x", slice_id="S"), "not a JSON object"),
             ("another group", drill(group="R10"), "names another group"),
             ("extra key", drill(note="x"), "not a JSON object"), ("list", [drill()], "not a JSON object"),
         ):
@@ -261,7 +326,7 @@ class GateFeedTests(unittest.TestCase):
         for kind in ("fallback", "Rehearsal", "rehearsal ", "LIVE", "test", None, True, 0, ["live"], {"live": 1}):
             with self.subTest(kind=kind):
                 dump(self.receipt, drill(kind=kind))
-                self.assert_no_drill("revoked or holds a value it must not")
+                self.assert_no_drill("holds a value it must not")
         for kind in ("rehearsal", "live"):
             with self.subTest(kind=kind):
                 dump(self.receipt, drill(kind=kind))
@@ -276,41 +341,89 @@ class GateFeedTests(unittest.TestCase):
 
     def test_neg_stray_enum_named_receipt_is_not_used(self):
         real = self.build()
-        self.assertEqual(feed.build(Named.THIRD, self.shadow, self.drills, self.takeover), real)
+        self.assertEqual(feed.build(Named.THIRD, self.shadow, self.drills, self.takeover, self.gates), real)
         self.assertEqual(feed.verdict(Named.THIRD, real), feed.verdict(GROUP, real))
         self.receipt.rename(self.drills / f"{Named.THIRD}.json")
         self.assertEqual([p.name for p in self.drills.iterdir()], ["Named.THIRD.json"])
-        built = feed.build(Named.THIRD, self.shadow, self.drills, self.takeover)
+        built = feed.build(Named.THIRD, self.shadow, self.drills, self.takeover, self.gates)
         self.assertEqual(built.data["drills"], [])
         self.assertIn(f"drill receipt {GROUP} not there: missing", built.notes)
 
     def test_neg_failed_receipt_is_passed_on(self):
-        failed = drill(passed=False, lost=2)
-        dump(self.receipt, failed)
-        self.assertEqual(self.build().data["drills"], [failed])
-        self.assertEqual(self.judge()[:2], (gate.NOT_READY, ["no passing R34 fallback drill receipt"]))
+        for failed in (drill(passed=False, lost=2),
+                       drill(passed=False, lost=10 ** 9, ts="2026-12-22T00:00:00+03:00")):  # the owner's limit, any zone
+            with self.subTest(failed):
+                dump(self.receipt, failed)
+                self.assertEqual(self.build().data["drills"], [failed])
+                self.assertEqual(self.judge()[:2], (gate.NOT_READY, ["no passing R34 fallback drill receipt"]))
 
     def test_neg_record_over_cap_not_ready(self):
-        with mock.patch.object(feed, "RECORD_CAP", self.receipt.stat().st_size - 1):
-            built = self.build()
-        self.assertEqual(built.data["drills"], [])
-        self.assertIn("R31.json: over", " | ".join(built.notes))
+        raw = self.receipt.read_bytes()
+        self.receipt.write_bytes(raw.ljust(4096))  # the drill tool's own cap
+        self.assertEqual(self.judge()[0], gate.READY)
+        self.receipt.write_bytes(raw.ljust(4097))
+        self.assert_no_drill("R31.json: over 4096 bytes")
 
     # -- takeover records -------------------------------------------------------------------------
 
     def test_neg_bad_takeover_record_not_ready(self):
-        path = self.takeover / "R21.json"
-        for name, bad in {
-            "revoked": record("R21", revoked=True), "revoked unknown": record("R21", revoked=None),
-            "revoked zero": record("R21", revoked=0), "sha short": record("R21", gate_sha256="a" * 63),
-            "sha not text": record("R21", gate_sha256=1), "nobody": record("R21", approved_by=" "),
-            "no time": record("R21", ts=""), "another group": record("R17R18"), "extra key": record("R21", x=1),
-        }.items():
+        for name, bad, why in (
+            ("wrong signer", record("R21", approved_by="nobody"), "record_signer"),
+            ("signer with a space", record("R21", approved_by=" Salih"), "record_signer"),
+            ("blank signer", record("R21", approved_by=" "), "record_signer"),
+            ("junk ts", record("R21", ts="x"), "record_ts"), ("no ts", record("R21", ts=""), "record_ts"),
+            ("ts without a zone", record("R21", ts="2026-12-22T00:00:00"), "record_ts"),
+            ("sha of no stored output", record("R21", gate_sha256=SHA), "gate_hash_mismatch"),
+            ("sha short", record("R21", gate_sha256="a" * 63), "gate_hash_mismatch"),
+            ("sha not text", record("R21", gate_sha256=1), "gate_hash_mismatch"),
+            ("revoked", record("R21", revoked=True), "revoked"),
+            ("revoked unknown", record("R21", revoked=None), "record_revoked_type"),
+            ("revoked zero", record("R21", revoked=0), "record_revoked_type"),
+            ("another group", record("R17R18"), "record_group_mismatch"),
+            ("extra key", record("R21", x=1), "record_keys"),
+        ):
             with self.subTest(name):
-                dump(path, bad)
-                verdict, reasons, notes = self.judge()
-                self.assertEqual((verdict, reasons), (gate.NOT_READY, ["earlier group R21 has not taken over"]))
-                self.assertIn("takeover record R21 not there", notes)
+                dump(self.takeover / "R21.json", bad)
+                self.assert_no_takeover(why)
+        dump(self.takeover / "R21.json", record("R21"))
+        self.assertEqual(self.judge()[0], gate.READY)
+
+    def test_neg_takeover_record_without_its_ready_gate_output_not_ready(self):
+        output = self.gates / "R21.txt"
+        output.write_bytes(OUTPUTS["R21"] + b"\n")
+        self.assert_no_takeover("gate_hash_mismatch")
+        output.write_bytes(b"x" * 65537)
+        self.assert_no_takeover("gate output R21.txt: over 65536 bytes")
+        output.write_bytes(OUTPUTS["R17R18"])  # a real output, signed, but R21 is not READY in it
+        dump(self.takeover / "R21.json", record("R21", gate_sha256=record("R17R18")["gate_sha256"]))
+        self.assert_no_takeover("gate_not_ready")
+        output.unlink()
+        self.assert_no_takeover("gate output missing")
+
+    def test_neg_linked_takeover_source_not_ready(self):
+        other = self.dir / "other"
+        for path, name in ((self.takeover / "R21.json", ""), (self.gates / "R21.txt", "gate output ")):
+            with self.subTest(path.name):
+                os.link(path, other)
+                self.assert_no_takeover(f"{name}{path.name}: a link or not a plain file, never opened")
+                other.unlink()
+        self.assertEqual(self.judge()[0], gate.READY)
+
+    @unittest.skipUnless(sys.platform == "win32", "junctions are a Windows thing")
+    def test_neg_linked_takeover_folder_refused(self):
+        import _winapi
+        for folder, name in ((self.takeover, ""), (self.gates, "gate output ")):
+            with self.subTest(folder.name):
+                real = folder.with_name(f"real-{folder.name}")
+                folder.rename(real)
+                _winapi.CreateJunction(str(real), str(folder))
+                built = self.build()
+                os.rmdir(folder)
+                real.rename(folder)
+                self.assertEqual(built.data["taken_over"], [])
+                self.assertIn(f"takeover record R17R18 not there: {name}{folder.name}: a link or not a plain file, "
+                              "never opened; later groups not read", built.notes)
+        self.assertEqual(self.judge()[0], gate.READY)
 
     def test_neg_takeover_gap_holds_back_the_later_record(self):
         (self.takeover / "R17R18.json").unlink()
@@ -327,14 +440,18 @@ class GateFeedTests(unittest.TestCase):
         self.assertEqual((code, text), (2, "REFUSED: unknown group: ../R31\\nR31: READY \\u015f\n"))
 
     def test_neg_nul_in_a_path_never_raises(self):
-        built = feed.build(GROUP, Path("a\0b"), Path("a\0b"), Path("a\0b"))
+        built = feed.build(GROUP, *[Path("a\0b")] * 4)
         self.assertEqual(built.data, {"shadow": [], "drills": [], "taken_over": []})
         self.assertIsInstance(feed.write(built, Path("a\0b")), feed.Refused)
 
     def test_neg_row_the_gate_refuses_is_a_typed_refusal(self):
-        self.rows([row(0, group="R99")])
+        stray = row(0, group="R99")
+        self.rows([stray])
+        self.assert_no_shadow("1 of 1 lines unreadable")
         out = self.dir / "input.json"
-        code, text = self.cli("--out", str(out))
+        built = feed.Feed({"shadow": [stray], "drills": [], "taken_over": []}, ())
+        with mock.patch.object(feed, "build", return_value=built):
+            code, text = self.cli("--out", str(out))
         self.assertEqual(code, 2)
         self.assertIn("REFUSED: the gate refused the input: unknown group id in shadow row", text)
         self.assertFalse(out.exists())
@@ -372,8 +489,8 @@ class GateFeedTests(unittest.TestCase):
         self.assertIn("  NOTE: E8 is not read here, the gate reads it\n", text)
 
     def test_every_path_must_be_given(self):
-        for missing in ("--shadow", "--drills", "--takeover"):
-            argv = [a for f in ("--shadow", "--drills", "--takeover") if f != missing for a in (f, str(self.dir))]
+        for missing in ("--shadow", "--drills", "--takeover", "--gates"):
+            argv = [a for f in ("--shadow", "--drills", "--takeover", "--gates") if f != missing for a in (f, str(self.dir))]
             with self.subTest(missing), mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
                 feed.main(["--group", GROUP, *argv])
 
@@ -406,9 +523,10 @@ class GateFeedPathTests(unittest.TestCase):
                     "\\\\.\\pipe\\n6", "\\\\.\\C:\\x", "\\\\?\\pipe\\n6", "\\\\?\\GLOBALROOT\\x",
                     "\\\\localhost\\pipe\\n6", "\\\\?\\UNC\\localhost\\PIPE\\n6",
                     "\\\\.\\mailslot\\n6", "\\\\srv\\mailslot\\n6"):
-            for name in ("shadow", "drills", "takeover"):
+            for name in ("shadow", "drills", "takeover", "gates"):
                 with self.subTest(bad, name=name):
-                    paths = {"shadow": self.shadow, "drills": self.drills, "takeover": self.takeover, name: Path(bad)}
+                    paths = {"shadow": self.shadow, "drills": self.drills, "takeover": self.takeover,
+                             "gates": self.gates, name: Path(bad)}
                     self.assert_refused(feed.build(GROUP, **paths), f"--{name}: a drive root, share root or device")
             with self.subTest(bad, name="out"):
                 self.assert_refused(feed.write(self.build(), Path(bad)), "--out: a drive root, share root or device")
@@ -416,9 +534,10 @@ class GateFeedPathTests(unittest.TestCase):
     def test_neg_stream_and_nt_prefix_refused(self):
         for bad in ("\\??\\pipe\\n6", "/??/pipe/n6", "\\??\\GLOBALROOT\\Device\\Null",
                     f"{self.shadow}:s", f"{self.shadow}::$DATA"):
-            for name in ("shadow", "drills", "takeover"):
+            for name in ("shadow", "drills", "takeover", "gates"):
                 with self.subTest(bad, name=name):
-                    paths = {"shadow": self.shadow, "drills": self.drills, "takeover": self.takeover, name: Path(bad)}
+                    paths = {"shadow": self.shadow, "drills": self.drills, "takeover": self.takeover,
+                             "gates": self.gates, name: Path(bad)}
                     self.assert_refused(feed.build(GROUP, **paths), f"--{name}: a stream or device name")
             with self.subTest(bad, name="out"):
                 self.assert_refused(feed.write(self.build(), Path(bad)), "--out: a stream or device name")
@@ -429,18 +548,19 @@ class GateFeedPathTests(unittest.TestCase):
             deep = [deep]
         for bad in (None, b"R31", 10 ** 5000, deep):
             with self.subTest(type(bad).__name__):
-                self.assert_refused(feed.build(bad, self.shadow, self.drills, self.takeover),
+                self.assert_refused(feed.build(bad, self.shadow, self.drills, self.takeover, self.gates),
                                     f"group: not a string: {type(bad).__name__}")
 
     def test_neg_wrong_types_refused(self):
         for bad in (None, str(self.shadow), b"x", 7, ["x"]):
             kind = type(bad).__name__
-            for name in ("shadow", "drills", "takeover"):
+            for name in ("shadow", "drills", "takeover", "gates"):
                 with self.subTest(kind, name=name):
-                    paths = {"shadow": self.shadow, "drills": self.drills, "takeover": self.takeover, name: bad}
+                    paths = {"shadow": self.shadow, "drills": self.drills, "takeover": self.takeover,
+                             "gates": self.gates, name: bad}
                     self.assert_refused(feed.build(GROUP, **paths), f"--{name}: not a path: {kind}")
             with self.subTest(kind, name="group"):
-                self.assertIsInstance(feed.build(bad, self.shadow, self.drills, self.takeover), feed.Refused)
+                self.assertIsInstance(feed.build(bad, self.shadow, self.drills, self.takeover, self.gates), feed.Refused)
             with self.subTest(kind, name="feed"):
                 self.assert_refused(feed.write(bad, self.dir / "input.json"), f"not a feed: {kind}")
         out = self.dir / "input.json"
@@ -450,29 +570,11 @@ class GateFeedPathTests(unittest.TestCase):
         self.assert_refused(feed.write(feed.Feed({"shadow": [object()]}, ()), out), "--out not written: TypeError")
         self.assertFalse(out.exists())
 
-    def test_neg_dangling_link_out_refused(self):
-        target, link = self.dir / "target.json", self.dir / "link.json"
-        try:
-            os.symlink(target, link)
-        except OSError as error:  # Windows gives the right only to admins or in developer mode
-            self.skipTest(f"symlink not permitted here: {type(error).__name__}")
-        code, text = self.cli("--out", str(link))
-        self.assertEqual((code, text), (2, "REFUSED: --out not written: a link\n"))
-        self.assert_refused(feed.write(self.build(), Path(f"{link}:s")), "--out: a stream or device name")
-        self.assertFalse(target.exists())
-        target.write_text("kept", encoding="utf-8")  # the same link, no longer dangling
-        self.assert_refused(feed.write(self.build(), link), "--out not written: a link")
-        self.assertEqual(target.read_text(encoding="utf-8"), "kept")
-
-    def test_neg_no_link_right_skips_the_link_test(self):
-        for denied in (OSError(22, "A required privilege is not held by the client", None, 1314),
-                       PermissionError(13, "Access is denied")):
-            kind, result = type(denied).__name__, unittest.TestResult()  # its own result: this run skips nothing
-            with self.subTest(kind), mock.patch.object(os, "symlink", side_effect=denied) as symlink:
-                GateFeedPathTests("test_neg_dangling_link_out_refused").run(result)
-                symlink.assert_called_once()
-                self.assertEqual((result.testsRun, result.errors, result.failures), (1, [], []))
-                self.assertEqual([why for _, why in result.skipped], [f"symlink not permitted here: {kind}"])
+    def test_neg_symlink_out_refused(self):  # the answer is mocked: making a symlink needs a right on Windows
+        built, out = self.build(), self.dir / "input.json"
+        with mock.patch.object(feed.os.path, "islink", return_value=True):
+            self.assert_refused(feed.write(built, out), "--out not written: a link")
+        self.assertFalse(out.exists())
 
     @unittest.skipUnless(sys.platform == "win32", "junctions are a Windows thing")
     def test_neg_dangling_junction_out_refused(self):
@@ -481,19 +583,23 @@ class GateFeedPathTests(unittest.TestCase):
         target.mkdir()
         _winapi.CreateJunction(str(target), str(link))
         self.addCleanup(os.rmdir, link)
-        target.rmdir()
-        self.assert_refused(feed.write(self.build(), link), "--out not written: a link")
-        self.assert_refused(feed.write(self.build(), Path(f"{link}:s")), "--out: a stream or device name")
+        for dangling in (False, True):
+            with self.subTest(dangling=dangling):
+                if dangling:
+                    target.rmdir()  # also proves that nothing was written into it
+                self.assertEqual(self.cli("--out", str(link)), (2, "REFUSED: --out not written: a link\n"))
+                self.assert_refused(feed.write(self.build(), link), "--out not written: a link")
+                self.assert_refused(feed.write(self.build(), Path(f"{link}:s")), "--out: a stream or device name")
         self.assertFalse(target.exists())
 
     def test_neg_cli_exit_2_on_refusal(self):
         root = str(Path(self.dir.anchor))
-        for flag in ("--shadow", "--drills", "--takeover", "--out"):
+        for flag in ("--shadow", "--drills", "--takeover", "--gates", "--out"):
             with self.subTest(flag):
                 code, text = self.cli(flag, root)  # argparse keeps the last value
                 self.assertEqual((code, text), (2, f"REFUSED: {flag}: a drive root, share root or device\n"))
         gone = str(self.dir / "gone")
-        for flag in ("--shadow", "--drills", "--takeover"):
+        for flag in ("--shadow", "--drills", "--takeover", "--gates"):
             with self.subTest(flag, missing=True):  # a missing source is an answer, not a refusal
                 code, text = self.cli(flag, gone)
                 self.assertEqual(code, 0)
@@ -510,9 +616,9 @@ class GateFeedPathTests(unittest.TestCase):
     def test_long_path_form_accepted(self):
         def long(path):
             return Path(f"\\\\?\\{path}")
-        built = feed.build(GROUP, long(self.shadow), long(self.drills), long(self.takeover))
+        built = feed.build(GROUP, long(self.shadow), long(self.drills), long(self.takeover), long(self.gates))
         self.assertEqual(built, self.build())
-        self.assertEqual((len(built.data["shadow"]), len(built.data["drills"])), (5, 1))
+        self.assertEqual((len(built.data["shadow"]), len(built.data["drills"]), len(built.data["taken_over"])), (5, 1, 2))
         out = self.dir / "input.json"
         self.assertIsNone(feed.write(built, long(out)))
         self.assertEqual(json.loads(out.read_text(encoding="utf-8")), built.data)
@@ -573,25 +679,27 @@ class GateFeedPathTests(unittest.TestCase):
         self.assertEqual(out.read_text(encoding="utf-8"), "somebody else's")
 
     def test_neg_no_public_function_raises(self):
-        good, sources = self.build(), (self.shadow, self.drills, self.takeover)
+        good, sources = self.build(), (self.shadow, self.drills, self.takeover, self.gates)
         deep: list = []
         for _ in range(100_000):
             deep = [deep]
         paths = [self.dir / "\ud800", self.dir / "a\0b", self.dir / ("x" * 40_000)]
         half = type(self.dir).__new__(type(self.dir))  # a Path without its __init__: str() of it raises
+        texted = type(self.dir).__new__(type(self.dir))  # and one that has its text, but no "/"
+        texted._str = str(self.dir / "texted")
         bad = [None, True, 7, 1.5, float("nan"), 10 ** 5000, b"R31", "", "R99", "../R31", "\ud800", [], [7], {},
                {7: 1, None: 2}, {"x"}, object(), Liar(), Named.THIRD, Named.STRAY, Broken(GROUP), UserString(GROUP),
                mock.Mock(spec=str), mock.Mock(spec=Path), mock.Mock(spec=feed.Feed), deep, *paths,
-               half, Nameless(), Trap({7: 1})]
+               half, texted, Nameless(), Trap({7: 1})]
         feeds = [feed.Feed.__new__(feed.Feed), *(feed.Feed(b, ()) for b in bad),
                  *(feed.Feed({**good.data, key: v}, ()) for key in good.data for b in bad for v in (b, [b]))]
         argv = {"--group": GROUP, "--shadow": self.shadow, "--drills": self.drills, "--takeover": self.takeover,
-                "--out": self.dir / "main.json"}
+                "--gates": self.gates, "--out": self.dir / "main.json"}
         lines = [{**argv, flag: b} for flag in argv for b in ("", *paths)]
         lines += [{**argv, "--group": b} for b in bad]
         calls = {
             "build": [(b, *sources) for b in bad]
-                     + [(GROUP, *sources[:i], b, *sources[i + 1:]) for i in range(3) for b in bad],
+                     + [(GROUP, *sources[:i], b, *sources[i + 1:]) for i in range(4) for b in bad],
             "verdict": [(b, good) for b in bad] + [(GROUP, b) for b in (*bad, *feeds)],
             "write": [(b, self.dir / f"{i}.json") for i, b in enumerate((*bad, *feeds))] + [(good, b) for b in bad],
             "main": [(b,) for b in bad] + [([b],) for b in bad]
@@ -625,8 +733,8 @@ class GateFeedPathTests(unittest.TestCase):
                               ("R99", "unknown group: R99"), (Named.STRAY, "unknown group: R99")):
             with self.subTest(reason):
                 self.assert_refused(feed.verdict(group, good), reason)
-                self.assert_refused(feed.build(group, self.shadow, self.drills, self.takeover), reason)
-        self.assertEqual(feed.build(Broken(GROUP), self.shadow, self.drills, self.takeover), good)
+                self.assert_refused(feed.build(group, self.shadow, self.drills, self.takeover, self.gates), reason)
+        self.assertEqual(feed.build(Broken(GROUP), self.shadow, self.drills, self.takeover, self.gates), good)
         self.assert_refused(feed.verdict(GROUP, None), "not a feed: NoneType")
         self.assert_refused(feed.verdict(GROUP, feed.Feed(None, ())), "the gate refused the input: TypeError")
         huge = feed.Feed({**empty, "shadow": [row(0, group=10 ** 5000)]}, ())
