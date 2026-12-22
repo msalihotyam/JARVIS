@@ -5,7 +5,7 @@ faked except in RealResultTests; the approval check there and here is Core's own
 """
 
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 import json
 import os
 from pathlib import Path
@@ -41,6 +41,16 @@ FILES = {
     "tests/test_bad.py": "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n"
                          "        self.fail('no')\n",
 }
+
+
+class Autumn(tzinfo):
+    """A zone in its repeated hour: two offsets for one wall time."""
+
+    def utcoffset(self, when):
+        return timedelta(hours=1 if when.fold else 2)
+
+    def dst(self, when):
+        return timedelta(0)
 
 
 def ran(exit_code=0, timed_out=False, truncated=False):
@@ -277,6 +287,157 @@ class RefusalTests(FinishCase):
                         got = self.finish(answer=answer, approval=lambda *_: None)
                         self.assert_refused("wrong_state", got, way[-1])
                     self.assertEqual([], self.deliveries)
+
+    def during_approval(self, act, **changes):
+        """The first caller; ``act`` is what others do while its approval is checked."""
+        todo = [act]
+
+        def approval(*_):
+            if todo:
+                todo.pop()()
+            return None
+        return self.finish(approval=approval, **changes)
+
+    def second(self, ending):
+        """Another caller ends the run that is there."""
+        if ending == "failed check":
+            self.checks.return_value = ran(1)
+        got = self.finish(answer=self.answer(rejected=(2,)) if ending == "rejected" else None,
+                          approval=lambda *_: "gone" if ending == "expired" else None)
+        self.checks.return_value = ran()
+        return got
+
+    def test_interrupted_run_ended_by_a_second_caller_is_not_resumed(self):
+        for ending in ("failed check", "rejected", "expired", "no contract"):
+            for accepts in (False, True):
+                with self.subTest(ending=ending, accepts=accepts):
+                    self.setUp()
+                    self.ready(MANUAL, **({"brief_hash": None} if ending == "no contract" else {}))
+                    self.interrupt()
+
+                    def act():
+                        self.assertIs(RunState.NEEDS_INPUT, self.second(ending).state)
+                    got = self.during_approval(act, answer=self.answer(accepted=(2,)) if accepts else None)
+                    self.assert_refused("wrong_state", got, RunState.NEEDS_INPUT)
+                    self.assertEqual([], self.deliveries)
+                    self.assertEqual("needs_input", self.payloads()[-2]["to"])  # the notice is last
+
+    def test_run_ended_and_interrupted_again_is_not_resumed(self):
+        for later in (HOUR, 0 * HOUR):  # without time between them the two interrupted runs are equal
+            with self.subTest(later=later):
+                self.setUp()
+                self.ready(MANUAL)
+                self.interrupt()
+                before = self.memory.latest_work_run("r")
+
+                def act():
+                    self.assertIs(RunState.NEEDS_INPUT, self.second("rejected").state)
+                    self.core.recover_project_runs("third", now=before.updated_at + later)
+                    self.assertEqual(not later, before == self.memory.latest_work_run("r"))
+                got = self.during_approval(act, answer=self.answer(accepted=(2,)))
+                self.assert_refused("wrong_state", got, RunState.INTERRUPTED)
+                self.assertEqual([], self.deliveries)
+
+    def test_run_ended_and_resumed_during_the_checks_is_not_delivered(self):
+        for later in (HOUR, 0 * HOUR):
+            with self.subTest(later=later):
+                self.setUp()
+                self.ready()
+                before = self.memory.latest_work_run("r")
+                self.now = before.updated_at
+
+                def act(*_, **__):
+                    self.checks.side_effect = None
+                    self.assertIs(RunState.NEEDS_INPUT, self.second("expired").state)
+                    self.core.advance_project_run(
+                        "r", RunState.ACCEPTING, boot_id="new", at=before.updated_at + later)
+                    self.assertEqual(not later, before == self.memory.latest_work_run("r"))
+                    return ran()
+                self.checks.side_effect = act
+                self.assert_refused("unavailable", self.finish())
+                self.assertEqual([], self.deliveries)
+
+    def test_interrupted_run_moved_on_by_a_second_caller_is_not_resumed(self):
+        for state, brief, end, sent in (
+                (RunState.ACCEPTING, MANUAL, RunState.ACCEPTING, 0), (RunState.ACCEPTING, BRIEF, RunState.DONE, 1),
+                (RunState.INTEGRATING, BRIEF, RunState.DONE, 1), (RunState.INTEGRATING, BRIEF, RunState.FAILED, 0)):
+            with self.subTest(state=state, end=end):
+                self.setUp()
+                self.ready(brief, to=state)
+                self.interrupt()
+                got = self.during_approval(lambda: self.assertIs(
+                    end, self.second("expired" if end is RunState.FAILED else "").state))
+                self.assertEqual("wrong_state", got.code)
+                self.assertIs(end, self.state())
+                self.assertEqual(sent, len(self.deliveries))
+
+    def move(self, *states):
+        """Another caller moves the run on without time between the moves."""
+        for state in states:
+            self.core.advance_project_run(
+                "r", state, boot_id="new", at=self.memory.latest_work_run("r").updated_at)
+
+    def test_run_rebuilt_during_the_checks_is_not_delivered(self):
+        self.ready()
+        before = self.memory.latest_work_run("r")
+        self.now = before.updated_at
+
+        def act(*_, **__):
+            self.checks.side_effect = None
+            self.move(RunState.BUILDING, RunState.ACCEPTING)
+            self.assertEqual(before, self.memory.latest_work_run("r"))
+            return ran()
+        self.checks.side_effect = act
+        self.assert_refused("unavailable", self.finish())
+        self.assertEqual([], self.deliveries)
+
+    def test_accepted_run_moved_by_another_caller_is_not_delivered(self):
+        for state in (RunState.CANCELLED, RunState.FAILED, RunState.PAUSED):
+            for when, code in (("approval", "wrong_state"), ("accepted", "wrong_state"), ("claim", "unavailable")):
+                with self.subTest(state=state, when=when):
+                    self.setUp()
+                    self.ready(to=RunState.ACCEPTING if when == "accepted" else RunState.INTEGRATING)
+                    if when == "approval":
+                        got = self.during_approval(lambda: self.move(state))
+                    elif when == "accepted":
+                        real = self.memory.append_work_run
+
+                        def append(run, **given):
+                            seq = real(run, **given)
+                            if run.state is RunState.INTEGRATING:
+                                self.move(state)
+                            return seq
+                        with mock.patch.object(self.memory, "append_work_run", append):
+                            got = self.finish()
+                    else:
+                        ticks = iter((lambda: None, lambda: self.move(state)))  # approval, then the claim
+
+                        def clock():
+                            next(ticks)()
+                            return self.now
+                        got = self.finish(clock=clock)
+                    self.assert_refused(code, got, state)
+                    self.assertEqual([], self.deliveries)
+
+    def test_run_ended_during_the_checks_does_not_wait_for_a_human(self):
+        self.ready(MANUAL)
+
+        def act(*_, **__):
+            self.checks.side_effect = None
+            self.assertIs(RunState.NEEDS_INPUT, self.second("rejected").state)
+            return ran()
+        self.checks.side_effect = act
+        self.assert_refused("wrong_state", self.finish(), RunState.NEEDS_INPUT)
+        self.assertEqual(["needs_input"], self.points())
+
+    def test_clock_in_a_repeated_hour_finishes_in_one_call(self):
+        for fold in (0, 1):
+            with self.subTest(fold=fold):
+                self.setUp()
+                self.ready()
+                self.now = datetime(2026, 12, 1, 14, 30, tzinfo=Autumn(), fold=fold)
+                self.assertIs(RunState.DONE, self.finish().state)
+                self.assertEqual(1, len(self.deliveries))
 
     def test_approval_check_without_a_verdict_moves_nothing(self):
         self.ready()

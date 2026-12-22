@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -34,13 +34,14 @@ from jarvis.clarify import ProjectBrief, brief_hash
 from jarvis.work_checks import CheckRefused, run_check
 from jarvis.work_contract import Contract, ContractItem, contract, uncovered
 from jarvis.work_ledger import (
-    EventKind, RunState, WorkEvent, WorkLedgerError, WorkRun, event_payload_json)
+    EventKind, RunState, WorkEvent, WorkLedgerError, WorkRun, advance_run, event_payload_json)
 from jarvis.work_plan import Plan, Refusal
 
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _HERE = (RunState.ACCEPTING, RunState.INTEGRATING)
 _MARK_TRIES = 5
+_CHANGED = Refusal("wrong_state", "the run changed since it was read")
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +121,7 @@ class _Call:
     delivered: Callable[[str, str], Delivered | None]
     notify: Callable[[str, str, str | None], object]
     answer: Answer | None
+    moves: int = 0  # how many moves of the run this call has read or made
 
     def finish(self) -> Finished | Refusal:
         if type(self.run_id) is not str or not _RUN_ID.fullmatch(self.run_id):
@@ -128,6 +130,7 @@ class _Call:
             return Refusal("input", "malformed answer")
         if self.core.execution_gate() is not True:
             return Refusal("policy", "execution is frozen")
+        self.moves = _moves(self.core.memory.work_events(self.run_id))  # before the run is read
         run = self.core.memory.latest_work_run(self.run_id)
         if run is None:
             return Refusal("unknown_run", "no such run")
@@ -165,7 +168,10 @@ class _Call:
 
         refused = self._approval(run)
         if run.state is RunState.INTERRUPTED:
-            run = self._move(run, state)
+            try:
+                run = self._move(run, state)
+            except WorkLedgerError:  # another caller moved or ended it during the approval check
+                return _CHANGED
         if refused is not None or problem:
             return self._stop(run, refused if refused is not None else problem)
         if run.state is RunState.INTEGRATING:
@@ -217,14 +223,18 @@ class _Call:
             return self._stop(run, refused, commit)
         waiting = tuple(item for number, item in manual.items() if number not in accepted)
         if waiting:
+            if _moves(self.core.memory.work_events(self.run_id)) != self.moves:
+                return _CHANGED
             self._tell("awaiting_acceptance", "acceptance")
             return Finished(run.state, commit=commit, waiting=waiting)
-        # Compared with the stored state in one transaction, so one of two callers gets through.
         run = self._move(run, RunState.INTEGRATING, result_commit=commit, accepted=sorted(set(accepted)))
         return self._deliver(run, commit)
 
     def _deliver(self, run: WorkRun, commit: str) -> Finished | Refusal:
         events = self.core.memory.work_events(self.run_id)
+        # The claim below takes the next number after these events, so a later move makes it fail.
+        if _moves(events) != self.moves:
+            return _CHANGED
         marks = [mark for mark in (json.loads(event.payload_json).get("delivery") for event in events)
                  if mark is not None]
         attempt = marks.count("not_delivered")
@@ -268,7 +278,8 @@ class _Call:
         return [json.loads(event.payload_json) for event in self.core.memory.work_events(self.run_id)]
 
     def _now(self, run: WorkRun) -> datetime:
-        return max(self.clock(), run.updated_at)
+        # In UTC, because a local time in a repeated hour is not equal to the stored one.
+        return max(self.clock(), run.updated_at).astimezone(timezone.utc)
 
     def _approval(self, run: WorkRun) -> str | None:
         """None for a valid approval, else the reason; any other answer raises."""
@@ -280,8 +291,20 @@ class _Call:
         return f"approval refused: {verdict}"
 
     def _move(self, run: WorkRun, to: RunState, **extra: object) -> WorkRun:
-        return self.core.advance_project_run(
-            self.run_id, to, boot_id=self.boot_id, at=self._now(run), extra=extra)
+        """Move exactly the run this call has read; raises if anyone moved it since.
+
+        The store compares it in one transaction, so one of two callers gets through.
+        Core's own move reads the run again and would take over what another caller did.
+        """
+        moved = advance_run(run, to, at=self._now(run))
+        # A run that was moved away and back can equal the one read, so the moves count too.
+        if _moves(self.core.memory.work_events(self.run_id)) != self.moves:
+            raise WorkLedgerError(_CHANGED.detail)
+        self.core.memory.append_work_run(
+            moved, event_kind=EventKind.RUN_STATE, prior=run, event_payload={
+                **extra, "from": run.state.value, "to": to.value, "boot_id": self.boot_id})
+        self.moves += 1
+        return moved
 
     def _stop(self, run: WorkRun, reason: str, commit: str = "") -> Finished:
         to = RunState.NEEDS_INPUT if run.state is RunState.ACCEPTING else RunState.FAILED
@@ -311,6 +334,10 @@ def _well_formed(answer: object) -> bool:
     return (type(answer) is Answer
             and all(type(numbers) is tuple and all(type(number) is int for number in numbers)
                     for numbers in (answer.accepted, answer.rejected)))
+
+
+def _moves(events: list[WorkEvent]) -> int:
+    return sum(event.kind in (EventKind.RUN_STATE, EventKind.INTERRUPTED) for event in events)
 
 
 def _name(item: ContractItem) -> str:
