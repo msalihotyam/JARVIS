@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_work_intake.IntakeBuildTests": 4.0,
+    "tests.test_work_intake.IntakeRefusalTests": 6.0
+  }
+}
