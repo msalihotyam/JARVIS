@@ -18,16 +18,14 @@ result's reason names the first. The rows are then read by the reader N6 itself 
 of the checked bytes; one row more or less than there are lines is a refusal.
 
 The receipt ``<receipts>/<group>.json`` is {group, passed, kind, lost, doubled, ts}, the shape
-scripts/n6_group_gate.py reads. ``rehearse`` always writes kind "rehearsal"; only ``begin_live`` and
-``record_live`` write "live". Both need an approval id and check its form, not whether the approval
-exists; the counts of ``record_live`` are the ones its caller gives.
+scripts/n6_group_gate.py reads. This tool writes kind "rehearsal" and nothing else. It knows kind "live",
+the receipt of a real hand-back, only to leave it alone: a rehearsal never replaces one.
 
 Retract first, then measure: under the lock and before the first byte of the inbox is read, the older
 receipt is replaced by one with passed False, lost 0 and doubled 0. A refusal before the retraction writes
 nothing; after it the receipt says passed False until a result replaces it. So a drill that goes wrong
-never leaves an older pass for the gate. ``begin_live`` is the same retraction for the start of a real
-hand-back. ``record_live`` is refused unless a live receipt with passed False is on disk; it cannot tell a
-begun hand-back from one that failed before.
+never leaves an older pass for the gate. An older receipt that says passed True with lost or doubled above
+0 is as unreadable as any other broken one: the drill refuses and leaves it as it is.
 
 ``<receipts>/<group>.lock`` is held from before the retraction until the result is written, so of two
 rehearsals the later receipt has the later inbox; the inbox may be neither of these two files. It is open,
@@ -35,12 +33,17 @@ not read, during the retraction and again from its one read until the result is 
 that file is never deleted or replaced (on Windows nobody can rename or delete an open inbox). Bad input
 and disk errors never raise: they are a ``Refused``. A bug in this code still raises, after the lock is
 gone; the command line exits through argparse on wrong options.
+
+A left-over lock is taken over only when it is a plain regular file; a folder or a link there is a refusal.
+Accepted limits: a power cut between the rename of a receipt and the write of its folder entry can bring the
+older receipt back, and a second local program that swaps files in the same moment can get past the checks.
 No network, no process start, no default path. CLI exit: 0 passed, 1 not passed, 2 refused.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import os
 import re
@@ -72,7 +75,7 @@ EVENT_KEYS = {"event_id", "origin", "inputs"}
 RECEIPT_KEYS = {"group", "passed", "kind", "lost", "doubled", "ts"}
 KINDS = ("rehearsal", "live")
 N6, CONVEYOR = "n6", "conveyor"
-_LINE = re.compile(rb"[\x20-\x7e]+\r?")  # what stands before the "\n" of every inbox line
+_LINE = re.compile(rb"[\x20-\x7e]+\r?\n")  # every inbox line, its end included
 _ADAPTERS = {group: (port, judge) for port, group, judge in PORTS}
 _KNOWN_PORTS = {port for port, _, _ in PORTS}
 _OPEN_FLAGS = _READ_FLAGS | getattr(os, "O_NONBLOCK", 0)  # a FIFO swapped in must not block the open
@@ -83,7 +86,6 @@ class Drill:
     receipt: dict[str, Any]
     n6: int
     conveyor: int
-    approval_id: str | None = None
     reason: str | None = None  # why nothing was replayed; not in the receipt, the gate knows its keys
 
 
@@ -156,10 +158,9 @@ def _folder(path: Any) -> tuple[Path, os.stat_result] | None:
         return None
 
 
-def _own_file(seen: os.stat_result | None, *paths: Path) -> bool:
-    """True unless the inbox (its stat; None when there is none) is surely none of ``paths``, which the
-    drill deletes or replaces."""
-    for path in paths if seen else ():
+def _own_file(seen: os.stat_result, *paths: Path) -> bool:
+    """True unless the inbox (its stat) is surely none of ``paths``, which the drill deletes or replaces."""
+    for path in paths:
         try:
             if os.path.samestat(seen, os.stat(path)):
                 return True
@@ -180,12 +181,14 @@ def _whole(row: dict[str, Any], port: str) -> bool:
         name in _KNOWN_PORTS and isinstance(given, dict) for name, given in row["inputs"].items()))
 
 
-def _bad_lines(raw: bytes, port: str) -> list[int]:
-    """The numbers of the unreadable lines: each may have been this group's event."""
-    *lines, tail = raw.split(b"\n")
-    bad = [number for number, line in enumerate(lines, 1)
-           if not _LINE.fullmatch(line) or not _whole(_object(line)[0], port)]
-    return [*bad, len(lines) + 1] if tail else bad
+def _bad_lines(raw: bytes, port: str) -> tuple[int, int]:
+    """The number of the first unreadable line and how many there are, (0, 0) for none: each may have been
+    this group's event."""
+    first = count = 0
+    for number, line in enumerate(io.BytesIO(raw), 1):  # splits at "\n" only and keeps it; no list of lines
+        if not _LINE.fullmatch(line) or not _whole(_object(line)[0], port):
+            first, count = first or number, count + 1
+    return first, count
 
 
 def _rows(path: Path) -> list[dict[str, Any]]:
@@ -333,11 +336,11 @@ def _old_receipt(group: str, target: Path) -> dict[str, Any] | None:
     old, _ = _object(_read(target, RECEIPT_MAX_BYTES) or b"")
     valid = (set(old) == RECEIPT_KEYS and old["group"] == group and type(old["passed"]) is bool
              and old["kind"] in KINDS and _count(old["lost"]) and _count(old["doubled"])
-             and _zoned(old["ts"]))
+             and _zoned(old["ts"]) and not (old["passed"] and (old["lost"] or old["doubled"])))
     return old if valid else None
 
 
-def _take_lock(lock: Path, first: os.stat_result, seen: os.stat_result | None = None) -> int | None:
+def _take_lock(lock: Path, first: os.stat_result, seen: os.stat_result) -> int | None:
     """An open handle on ``lock``, created by this call; None when it stays taken for LOCK_WAIT_S or its
     folder is no longer the one ``first`` was read from, or the lock is the inbox (its stat ``seen``)."""
     # shortcut: only Windows keeps a held lock from being deleted as left over, use flock to run elsewhere
@@ -348,11 +351,13 @@ def _take_lock(lock: Path, first: os.stat_result, seen: os.stat_result | None = 
         if _moved(lock.parent, first):  # neither create nor take over a lock in another folder
             return None
         try:
-            return os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            if not os.path.lexists(lock):  # Windows creates the missing target of a link that leads nowhere
+                return os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except (FileExistsError, PermissionError):  # Windows says the second while a delete is pending
             pass
         with contextlib.suppress(OSError):  # gone by now, or its writer still has it open
-            if (not taken_over and time.time() - os.lstat(lock).st_mtime > LOCK_STALE_S
+            left = os.lstat(lock)  # no writer of this tool leaves a folder or a link there
+            if (not taken_over and _plain(left) and time.time() - left.st_mtime > LOCK_STALE_S
                     and not _moved(lock.parent, first)):
                 if _own_file(seen, lock):
                     return None
@@ -372,7 +377,7 @@ def _take_lock(lock: Path, first: os.stat_result, seen: os.stat_result | None = 
 
 
 def _locked(group: str, place: tuple[Path, os.stat_result], work: Callable[[], Drill | Refused],
-            seen: os.stat_result | None = None) -> Drill | Refused:
+            seen: os.stat_result) -> Drill | Refused:
     """What ``work`` returns, done while this call holds the group's lock."""
     folder, first = place
     lock = folder / f"{group}.lock"
@@ -393,9 +398,8 @@ def _locked(group: str, place: tuple[Path, os.stat_result], work: Callable[[], D
         return Refused(f"receipt not written: {type(error).__name__}")
 
 
-def _publish(group: str, place: tuple[Path, os.stat_result], kind: str, counts: dict[str, int] | None,
-             now: Any, approval_id: str | None = None, seen: os.stat_result | None = None,
-             reason: str | None = None) -> Drill | Refused:
+def _publish(group: str, place: tuple[Path, os.stat_result], counts: dict[str, int] | None, now: Any,
+             seen: os.stat_result, reason: str | None = None) -> Drill | Refused:
     """Check the old receipt and replace it; only inside ``_locked``. Without ``counts`` this is the
     retraction: nothing is measured yet, so it says passed False."""
     ts = _stamp(now)
@@ -404,7 +408,7 @@ def _publish(group: str, place: tuple[Path, os.stat_result], kind: str, counts: 
     # A side that handled nothing means the group was never handed back.
     got = counts or {N6: 0, CONVEYOR: 0, "lost": 0, "doubled": 0}
     passed = got["lost"] == 0 and got["doubled"] == 0 and got[N6] > 0 and got[CONVEYOR] > 0
-    receipt = {"group": group, "passed": passed, "kind": kind, "lost": got["lost"],
+    receipt = {"group": group, "passed": passed, "kind": "rehearsal", "lost": got["lost"],
                "doubled": got["doubled"], "ts": ts}
     folder, first = place
     target = folder / f"{group}.json"
@@ -413,14 +417,12 @@ def _publish(group: str, place: tuple[Path, os.stat_result], kind: str, counts: 
     old = _old_receipt(group, target)
     if old is None:
         return Refused("the existing receipt is unreadable; it is left as it is")
-    if old.get("kind") == "live" and kind != "live":
+    if old.get("kind") == "live":
         return Refused(f"a rehearsal does not replace a live receipt (this one: {counts or 'not run'})")
-    if kind == "live" and counts and not (old.get("kind") == "live" and old["passed"] is False):
-        return Refused("no live hand-back was begun here: begin_live comes first")
     if _own_file(seen, target):
         return Refused("the receipt is the inbox now, or cannot be told apart from it")
     _write(folder, target, (json.dumps(receipt) + "\n").encode("ascii"))
-    return Drill(receipt, got[N6], got[CONVEYOR], approval_id, reason)
+    return Drill(receipt, got[N6], got[CONVEYOR], reason)
 
 
 def _rehearse(group: str, root: Any, inbox: Any, before: os.stat_result, place: tuple[Path, os.stat_result],
@@ -430,7 +432,7 @@ def _rehearse(group: str, root: Any, inbox: Any, before: os.stat_result, place: 
     with contextlib.ExitStack() as pin:  # open, not read: Windows lets nobody rename it onto the receipt
         with contextlib.suppress(OSError):
             pin.callback(_shut, os.open(inbox, _OPEN_FLAGS))
-        retracted = _publish(group, place, "rehearsal", None, now, seen=before)
+        retracted = _publish(group, place, None, now, before)
     if isinstance(retracted, Refused):
         return retracted  # the older receipt still counts, so there must be no result it could hide
     held = _hold(inbox, before, INBOX_MAX_BYTES)
@@ -439,11 +441,10 @@ def _rehearse(group: str, root: Any, inbox: Any, before: os.stat_result, place: 
     opened, raw = held
     with opened:
         port = _ADAPTERS[group][0]
-        bad = _bad_lines(raw, port)
+        first_bad, bad = _bad_lines(raw, port)
         if bad:
-            counts = {N6: 0, CONVEYOR: 0, "lost": len(bad), "doubled": 0}
-            return _publish(group, place, "rehearsal", counts, now, seen=before,
-                            reason=f"unreadable line {bad[0]}")
+            counts = {N6: 0, CONVEYOR: 0, "lost": bad, "doubled": 0}
+            return _publish(group, place, counts, now, before, f"unreadable line {first_bad}")
         work = _folder(root)  # checked again right before its use
         if work is None:
             return Refused("root is not a plain folder")
@@ -456,7 +457,7 @@ def _rehearse(group: str, root: Any, inbox: Any, before: os.stat_result, place: 
             return Refused(f"the rehearsal did not finish: {type(error).__name__}: {error}")
         if sum(counts.values()) != len(events):
             return Refused(f"the counts do not add up to {len(events)}: {counts}")
-        return _publish(group, place, "rehearsal", counts, now, seen=before)
+        return _publish(group, place, counts, now, before)
 
 
 def rehearse(group: Any, root: Any, inbox: Any, receipts: Any, now: Any) -> Drill | Refused:
@@ -473,35 +474,6 @@ def rehearse(group: Any, root: Any, inbox: Any, receipts: Any, now: Any) -> Dril
     if _own_file(before, place[0] / f"{group}.lock", place[0] / f"{group}.json"):
         return Refused("the inbox is this group's own lock or receipt, or cannot be told apart from it")
     return _locked(group, place, lambda: _rehearse(group, root, inbox, before, place, now), before)
-
-
-def _live(group: Any, receipts: Any, approval_id: Any, counts: dict[str, int] | None,
-          now: Any) -> Drill | Refused:
-    if not _known(group):
-        return Refused("unknown group")
-    if type(approval_id) is not str or not approval_id.strip():
-        return Refused("a live receipt needs an approval id")
-    place = _folder(receipts)
-    if place is None:
-        return Refused("the receipt folder is not a plain folder")
-    return _locked(group, place, lambda: _publish(group, place, "live", counts, now, approval_id))
-
-
-def begin_live(group: Any, receipts: Any, approval_id: Any, now: Any) -> Drill | Refused:
-    """Retract the group's receipt when a real hand-back starts. After a ``Refused`` the hand-back must not
-    start: an older pass may still be on disk. No caller yet."""
-    return _live(group, receipts, approval_id, None, now)
-
-
-def record_live(group: Any, receipts: Any, *, n6: Any, conveyor: Any, lost: Any, doubled: Any,
-                approval_id: Any, now: Any) -> Drill | Refused:
-    """Write the receipt of a real hand-back from its measured counts, after ``begin_live``. After a
-    ``Refused`` the receipt is the older one: a loss found after a pass was recorded needs ``begin_live``
-    again, then this. No caller yet."""
-    counts = {N6: n6, CONVEYOR: conveyor, "lost": lost, "doubled": doubled}
-    if not all(map(_count, counts.values())):
-        return Refused(f"live counts must be whole numbers from 0 to {MAX_COUNT}")
-    return _live(group, receipts, approval_id, counts, now)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

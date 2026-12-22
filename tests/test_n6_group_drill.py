@@ -120,18 +120,15 @@ class Base(unittest.TestCase):
         args = {"root": self.root, "inbox": self.inbox, "receipts": self.receipts, "now": NOW, **over}
         return drill.rehearse(group, **args)
 
-    def begin(self, group=GROUP, **over):
-        return drill.begin_live(group, **{"receipts": self.receipts, "approval_id": "AP-1", "now": NOW, **over})
+    def live_receipt(self):
+        """The receipt of a real hand-back, which this tool cannot write; its bytes."""
+        self.target.write_bytes(json.dumps({**RECEIPT, "kind": "live"}).encode("ascii"))
+        return self.target.read_bytes()
 
-    def record(self, group=GROUP, **over):
-        args = {"receipts": self.receipts, "n6": 4, "conveyor": 2, "lost": 0, "doubled": 0,
-                "approval_id": "AP-1", "now": NOW, **over}
-        return drill.record_live(group, args.pop("receipts"), **args)
-
-    def live(self, group=GROUP, **over):
-        """A whole live hand-back: begun, then recorded."""
-        begun = self.begin(group, **{key: over[key] for key in ("receipts", "approval_id", "now") if key in over})
-        return begun if isinstance(begun, drill.Refused) else self.record(group, **over)
+    def left_as_it_is(self, raw):
+        self.target.write_bytes(raw)
+        self.refused(self.run_drill(), "existing receipt is unreadable")
+        self.assertEqual(self.target.read_bytes(), raw)
 
     def link(self, place, to):
         if os.name == "nt":
@@ -212,27 +209,14 @@ class NamedTests(Base):
     def test_neg_rehearsal_not_labelled_live(self):
         self.assertEqual(self.run_drill().receipt["kind"], "rehearsal")
         self.assertEqual(self.on_disk()["kind"], "rehearsal")
-        source = (ROOT / "scripts" / "n6_group_drill.py").read_text("utf-8")
-        for name in ("begin_live(", "record_live("):
-            self.assertEqual(source.count(name), 1)  # defined, called nowhere in the tool
-
-    def test_neg_live_without_approval_id_refused(self):
-        for bad in (None, "", "  ", 7, True, ["AP-1"]):
-            for call in (self.begin, self.record):
-                with self.subTest(call.__name__, bad=bad):
-                    self.refused_empty(call(approval_id=bad), "approval id")
 
     def test_neg_unknown_group_refused(self):
         for bad in ("R99", "", "../x", None, 3, ["R21"]):
             with self.subTest(bad=bad):
                 self.refused_empty(self.run_drill(bad), "unknown group")
-                self.refused_empty(self.begin(bad), "unknown group")
-                self.refused_empty(self.record(bad), "unknown group")
 
     def test_neg_receipt_not_overwritten_by_a_worse_shape(self):
-        live = self.live()
-        self.assertEqual((live.receipt["kind"], live.receipt["passed"]), ("live", True))
-        before = self.target.read_bytes()
+        before = self.live_receipt()
         self.refused(self.run_drill(), "does not replace a live receipt")
         self.assertEqual(self.target.read_bytes(), before)
 
@@ -240,7 +224,7 @@ class NamedTests(Base):
         inbox = self.inbox.read_bytes()
         result = self.run_drill()
         self.assertEqual((result.receipt, result.n6, result.conveyor), (RECEIPT, 3, 3))
-        self.assertIsNone(result.approval_id)
+        self.assertIsNone(result.reason)
         self.assertEqual(self.on_disk(), RECEIPT)
         self.assertEqual(list(self.root.iterdir()), [])
         self.assertEqual([path.name for path in self.receipts.iterdir()], [f"{GROUP}.json"])
@@ -385,12 +369,6 @@ class NamedTests(Base):
             with self.subTest(name), mock.patch.object(drill, name, wrong):
                 self.refused_after(self.run_drill(), "do not add up to 6")
 
-    def left_as_it_is(self, raw):
-        self.target.write_bytes(raw)
-        for call in (self.run_drill, self.begin, self.record):
-            self.refused(call(), "existing receipt is unreadable")
-            self.assertEqual(self.target.read_bytes(), raw)
-
     def test_neg_utf16_receipt_refused(self):
         for encoding in ("utf-16", "utf-16-le", "utf-32", "utf-8-sig"):
             with self.subTest(encoding):
@@ -403,19 +381,9 @@ class NamedTests(Base):
                             "ts": (None, 5, "", "not a time", "2026-12-22T09:00:00")}.items():
             for bad in values:
                 with self.subTest(key=key, bad=bad):
-                    self.left_as_it_is(json.dumps({**RECEIPT, key: bad}).encode())
+                    self.left_as_it_is(json.dumps({**RECEIPT, "passed": False, key: bad}).encode())
         self.target.write_bytes(json.dumps({**RECEIPT, "passed": False, "lost": 10 ** 9}).encode())
         self.assertEqual(self.run_drill().receipt, RECEIPT)  # the largest valid one is replaced
-
-    def test_neg_huge_count_refused(self):
-        names = ("n6", "conveyor", "lost", "doubled")
-        for name in names:
-            for digits, bad in ((10, 10 ** 9 + 1), (5001, 10 ** 5000)):
-                with self.subTest(name=name, digits=digits):
-                    self.refused_empty(self.record(**{name: bad}), "whole numbers")
-        self.assertIsInstance(self.live(**dict.fromkeys(names, 10 ** 9)), drill.Drill)
-        self.assertLessEqual(self.target.stat().st_size, drill.RECEIPT_MAX_BYTES)
-        self.assertTrue(self.live().receipt["passed"])  # still a receipt this tool can read
 
     def test_neg_nan_refused(self):
         row = event("e5", {**AGREE, "n": 0})
@@ -440,28 +408,23 @@ class NamedTests(Base):
         for bad in (Name.GROUP, Text(GROUP), UserString(GROUP)):
             with self.subTest(type(bad).__name__):
                 self.refused_empty(self.run_drill(bad), "unknown group")
-                self.refused_empty(self.begin(bad), "unknown group")
-                self.refused_empty(self.record(bad), "unknown group")
 
     def test_neg_two_writers_one_wins(self):
-        read = drill._read
-        for outer, inner, kind in ((self.run_drill, self.live, "rehearsal"),
-                                   (self.live, self.run_drill, "live")):
-            self.target.write_bytes(json.dumps(RECEIPT).encode())
-            second = []
+        read, second = drill._read, []
+        self.target.write_bytes(json.dumps(RECEIPT).encode())
 
-            def read_then_second_caller(path, cap, _inner=inner, _second=second):
-                raw = read(path, cap)
-                if path == self.target and not _second:  # between the check and the replace
-                    _second.append(None)
-                    _second.append(_inner())
-                return raw
-            with self.subTest(kind), mock.patch.object(drill, "time", FakeTime()):
-                with mock.patch.object(drill, "_read", read_then_second_caller):
-                    self.assertIsInstance(outer(), drill.Drill)
-                self.refused(second[1], "is taken")
-                self.assertEqual(self.on_disk()["kind"], kind)
-                self.assertIsInstance(self.live(), drill.Drill)  # the lock is free again
+        def read_then_second_caller(path, cap):
+            raw = read(path, cap)
+            if path == self.target and not second:  # between the check and the replace
+                second.append(None)
+                second.append(self.run_drill())
+            return raw
+        with mock.patch.object(drill, "time", FakeTime()):
+            with mock.patch.object(drill, "_read", read_then_second_caller):
+                self.assertTrue(self.run_drill().receipt["passed"])
+            self.refused(second[1], "is taken")
+            self.assertEqual(self.on_disk(), RECEIPT)
+            self.assertIsInstance(self.run_drill(), drill.Drill)  # the lock is free again
 
 
 class InboxTests(Base):
@@ -547,7 +510,7 @@ class InboxTests(Base):
         line = b'{"event_id": "' + b"a" * size + b'", "origin\n'
         tracemalloc.start()
         try:
-            self.assertEqual(drill._bad_lines(line, PORT), [1])
+            self.assertEqual(drill._bad_lines(line, PORT), (1, 1))
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
@@ -589,7 +552,6 @@ class FolderAndReceiptTests(Base):
             for bad in (self.top / "none", self.inbox, None, 5.5, "a\0b"):
                 with self.subTest(name=name, bad=bad):
                     self.refused_empty(self.run_drill(**{name: bad}), why)
-        self.refused_empty(self.live(receipts=self.inbox), "receipt folder is not")
 
     def test_linked_folder_refused(self):
         real = os.lstat
@@ -645,25 +607,20 @@ class FolderAndReceiptTests(Base):
         self.swapped_during_the_replay(link=True)
 
     def test_neg_receipt_folder_swapped_while_waiting_for_the_lock(self):
-        for call in (self.run_drill, self.live):
-            lock = self.receipts / f"{GROUP}.lock"
-            lock.write_bytes(b"")
-            os.utime(lock, (1000, 1000))
-            moved = []
-            clock = FakeTime(wall=1000.0, on_sleep=lambda _m=moved: _m or _m.append(self.swap(self.receipts)))
-            with self.subTest(call.__name__), mock.patch.object(drill, "time", clock):
-                self.refused_empty(call(), "its folder was swapped")
-            self.assertEqual([p.name for p in moved[0].iterdir()], [lock.name])
-            self.receipts.rmdir()
-            moved[0].rename(self.receipts)
-            lock.unlink()
+        lock, moved = self.receipts / f"{GROUP}.lock", []
+        lock.write_bytes(b"")
+        os.utime(lock, (1000, 1000))
+        clock = FakeTime(wall=1000.0, on_sleep=lambda: moved or moved.append(self.swap(self.receipts)))
+        with mock.patch.object(drill, "time", clock):
+            self.refused_empty(self.run_drill(), "its folder was swapped")
+        self.assertEqual([p.name for p in moved[0].iterdir()], [lock.name])
 
     def test_neg_receipt_folder_swapped_right_before_the_lock_is_made(self):
         def take(lock, first, *_):
             self.swap(self.receipts)
             return os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         with mock.patch.object(drill, "_take_lock", take):
-            self.refused_empty(self.live(), "the receipt folder was swapped")
+            self.refused_empty(self.run_drill(), "the receipt folder was swapped")
 
     def swapped_right_before_the_takeover(self, link):
         real, lock, swapped = os.open, self.receipts / f"{GROUP}.lock", []
@@ -674,7 +631,7 @@ class FolderAndReceiptTests(Base):
                 self.theirs()
             return real(path, *args, **kw)
         with mock.patch.object(drill.os, "open", opened), mock.patch.object(drill, "time", FakeTime(wall=5000.0)):
-            self.refused(self.live(), "its folder was swapped")
+            self.refused(self.run_drill(), "its folder was swapped")
         self.assertEqual(len(swapped), 1)
         self.assertEqual(lock.read_bytes(), b"theirs")
 
@@ -685,15 +642,19 @@ class FolderAndReceiptTests(Base):
         self.swapped_right_before_the_takeover(link=True)
 
     def test_neg_receipt_folder_swapped_right_before_the_release(self):
-        real, swapped = os.close, []
+        real, take, held, swapped = os.close, drill._take_lock, [], []
+
+        def taken(*args):
+            held.append(take(*args))
+            return held[0]
 
         def closed(handle):
             real(handle)
-            if self.target.exists() and not swapped:
+            if handle in held and not swapped:
                 swapped.append(self.swap(self.receipts))
                 self.theirs()
-        with mock.patch.object(drill.os, "close", closed):
-            self.assertIsInstance(self.begin(), drill.Drill)
+        with mock.patch.object(drill, "_take_lock", taken), mock.patch.object(drill.os, "close", closed):
+            self.assertIsInstance(self.run_drill(), drill.Drill)
         self.assertTrue((swapped[0] / self.target.name).exists())
         self.assertEqual((self.receipts / f"{GROUP}.lock").read_bytes(), b"theirs")
 
@@ -702,7 +663,7 @@ class FolderAndReceiptTests(Base):
             here, there, above = (self.top / f"{step}-{name}" for name in ("here", "there", "above"))
             for folder in (here, there):
                 (folder / "drills").mkdir(parents=True)
-            self.assertIsInstance(self.live(receipts=there / "drills"), drill.Drill)
+            self.assertIsInstance(self.run_drill(receipts=there / "drills"), drill.Drill)
             (there / "drills" / f"{GROUP}.lock").write_bytes(b"theirs")
             before = {file.name: file.read_bytes() for file in (there / "drills").iterdir()}
             self.link(above, here)
@@ -751,7 +712,6 @@ class FolderAndReceiptTests(Base):
         for bad in (*(NOW.replace(tzinfo=zone) for zone in zones), NOW.isoformat(), None, long):
             with self.subTest(bad=bad):
                 self.refused_empty(self.run_drill(now=bad), "time zone")
-                self.refused_empty(self.live(now=bad), "time zone")
 
     def test_an_existing_receipt_that_cannot_be_read_is_left_as_it_is(self):
         good = json.dumps(RECEIPT).encode()
@@ -760,19 +720,15 @@ class FolderAndReceiptTests(Base):
                  "unknown kind": json.dumps({**RECEIPT, "kind": "real"}).encode(),
                  "over the cap": good + b" " * drill.RECEIPT_MAX_BYTES}
         for name, raw in cases.items():
-            self.target.write_bytes(raw)
-            for call in (self.run_drill, self.begin, self.record):
-                with self.subTest(name, call=call.__name__):
-                    self.refused(call(), "existing receipt is unreadable")
-                    self.assertEqual(self.target.read_bytes(), raw)
+            with self.subTest(name):
+                self.left_as_it_is(raw)
 
-    def test_the_newest_rehearsal_wins_and_live_replaces_a_rehearsal(self):
+    def test_the_newest_rehearsal_wins(self):
         self.run_drill()
         self.fill([*clean(), "{"])
         self.fails_with(lost=1, doubled=0)
-        self.assertEqual(self.live().receipt["kind"], "live")
-        self.assertFalse(self.live(lost=1).receipt["passed"])
-        self.assertEqual((self.on_disk()["kind"], self.on_disk()["lost"]), ("live", 1))
+        self.fill(clean())
+        self.assertEqual(self.run_drill().receipt, RECEIPT)
 
     def test_a_disk_error_is_a_refusal_without_leftovers(self):
         with mock.patch.object(drill, "_mark", side_effect=OSError("full")):
@@ -782,10 +738,9 @@ class FolderAndReceiptTests(Base):
         self.target.unlink()
         with mock.patch.object(drill, "_write", side_effect=OSError("full")):
             self.refused_empty(self.run_drill(), "receipt not written: OSError")
-            self.refused_empty(self.live(), "receipt not written: OSError")
         with mock.patch.object(drill, "_write", side_effect=ValueError("bad")):
             self.refused_empty(self.run_drill(), "receipt not written: ValueError")
-        self.live()
+        self.live_receipt()
         real = os.lstat
 
         def no_access(path, **kw):
@@ -796,19 +751,12 @@ class FolderAndReceiptTests(Base):
             self.refused(self.run_drill(), "existing receipt is unreadable")
         self.assertEqual(self.on_disk()["kind"], "live")
 
-    def test_live_counts_must_be_whole_numbers(self):
-        for name in ("n6", "conveyor", "lost", "doubled"):
-            for bad in (True, -1, "0", 1.0, None):
-                with self.subTest(name=name, bad=bad):
-                    self.refused_empty(self.record(**{name: bad}), "whole numbers")
-        self.refused_empty(self.record(lost=10 ** 5000), "whole numbers")
-
-    def test_live_passes_only_when_both_sides_worked_and_nothing_went_wrong(self):
-        result = self.live()
-        self.assertEqual((result.receipt["passed"], result.approval_id), (True, "AP-1"))
-        for over in ({"n6": 0}, {"conveyor": 0}, {"lost": 1}, {"doubled": 1}):
-            with self.subTest(over):
-                self.assertFalse(self.live(**over).receipt["passed"])
+    def test_passes_only_when_both_sides_worked_and_nothing_went_wrong(self):
+        good = {"n6": 3, "conveyor": 3, "lost": 0, "doubled": 0}
+        for over, passed in (({}, True), ({"n6": 0, "conveyor": 6}, False), ({"n6": 6, "conveyor": 0}, False),
+                             ({"n6": 2, "lost": 1}, False), ({"n6": 2, "doubled": 1}, False)):
+            with self.subTest(over), mock.patch.object(drill, "_play", return_value={**good, **over}):
+                self.assertIs(self.run_drill().receipt["passed"], passed)
 
     def test_an_owner_nobody_knows_is_not_handled(self):
         self.assertEqual(drill._tally(["a", "b"], {"a": ["n6"], "b": ["someone"]}),
@@ -824,21 +772,21 @@ class LockTests(Base):
         self.lock.write_bytes(b"")
         os.utime(self.lock, (1000, 1000))
 
-    def live_at(self, clock):
+    def run_at(self, clock):
         with mock.patch.object(drill, "time", clock):
-            return self.live()
+            return self.run_drill()
 
     def test_a_taken_lock_is_waited_for_two_seconds_then_refused(self):
         self.left_over()
         clock = FakeTime(wall=1057.0)  # 59 s old when the wait ends
-        self.refused(self.live_at(clock), "R19R20.lock is taken")
+        self.refused(self.run_at(clock), "R19R20.lock is taken")
         self.assertTrue(2.0 <= clock.now < 2.2, clock.now)
         self.assertEqual(list(self.receipts.iterdir()), [self.lock])
 
     def test_a_lock_released_during_the_wait_is_taken(self):
         self.left_over()
         clock = FakeTime(on_sleep=lambda: self.lock.unlink(missing_ok=True))
-        self.assertIsInstance(self.live_at(clock), drill.Drill)
+        self.assertIsInstance(self.run_at(clock), drill.Drill)
         self.assertEqual(list(self.receipts.iterdir()), [self.target])
 
     def test_a_lock_that_vanishes_before_its_age_is_read_is_taken(self):
@@ -850,13 +798,13 @@ class LockTests(Base):
                 raise FileExistsError(path)
             return real(path, *args, **kw)
         with mock.patch.object(drill.os, "open", busy_once):
-            self.assertIsInstance(self.live_at(FakeTime()), drill.Drill)
+            self.assertIsInstance(self.run_at(FakeTime()), drill.Drill)
         self.assertEqual(tries, [self.lock])
 
     def test_a_left_over_lock_is_taken_over(self):
         self.left_over()
         clock = FakeTime(wall=1061.0)
-        self.assertIsInstance(self.live_at(clock), drill.Drill)
+        self.assertIsInstance(self.run_at(clock), drill.Drill)
         self.assertEqual((clock.now, list(self.receipts.iterdir())), (0.0, [self.target]))
 
     def test_a_lock_is_taken_over_only_once(self):
@@ -869,7 +817,7 @@ class LockTests(Base):
             real(path, **kw)
             self.left_over()
         with mock.patch.object(drill.os, "unlink", another_dead_writer):
-            self.refused(self.live_at(FakeTime(wall=1061.0)), "is taken")
+            self.refused(self.run_at(FakeTime(wall=1061.0)), "is taken")
         self.assertEqual([path.name.rpartition(".")[0] for path in calls], [self.lock.name])  # moved aside first
         self.assertEqual(list(self.receipts.iterdir()), [self.lock])
 
@@ -877,24 +825,25 @@ class LockTests(Base):
         handle = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         try:
             os.utime(self.lock, (1000, 1000))
-            self.refused(self.live_at(FakeTime(wall=5000.0)), "is taken")
+            self.refused(self.run_at(FakeTime(wall=5000.0)), "is taken")
         finally:
             os.close(handle)
         self.assertEqual(list(self.receipts.iterdir()), [self.lock])
 
     def test_a_lock_that_cannot_be_created_is_refused(self):
         self.lock.mkdir()
-        self.refused(self.live_at(FakeTime()), "cannot be created")
+        self.refused(self.run_at(FakeTime()), "cannot be created")
         with mock.patch.object(drill, "_take_lock", side_effect=OSError("full")):
-            self.refused(self.live(), "receipt not written: OSError")
+            self.refused(self.run_drill(), "receipt not written: OSError")
 
     def test_the_lock_is_gone_after_a_refusal_and_after_an_error(self):
-        self.live()
+        self.live_receipt()
         self.refused(self.run_drill(), "does not replace a live receipt")
         self.assertEqual(list(self.receipts.iterdir()), [self.target])
+        self.target.unlink()
         with mock.patch.object(drill, "_write", side_effect=RuntimeError("bug")):
-            self.assertRaises(RuntimeError, self.live)
-        self.assertEqual(list(self.receipts.iterdir()), [self.target])
+            self.assertRaises(RuntimeError, self.run_drill)
+        self.assertEqual(list(self.receipts.iterdir()), [])
 
     def test_neg_inbox_that_is_the_lock_or_the_receipt_is_refused_unchanged(self):
         good = self.inbox.read_bytes()
@@ -930,9 +879,15 @@ class LockTests(Base):
         self.assertTrue(beside.exists())
 
     def test_a_lock_that_cannot_be_removed_does_not_hide_a_written_receipt(self):
-        with mock.patch.object(drill.os, "unlink", side_effect=PermissionError("scanned")):
-            self.assertIsInstance(self.begin(), drill.Drill)
-        self.assertEqual(self.on_disk()["kind"], "live")
+        real = os.unlink
+
+        def scanned(path, *args, **kw):
+            if path == self.lock:
+                raise PermissionError("scanned")
+            real(path, *args, **kw)
+        with mock.patch.object(drill.os, "unlink", scanned):
+            self.assertTrue(self.run_drill().receipt["passed"])
+        self.assertEqual(self.on_disk(), RECEIPT)
         self.assertTrue(self.lock.exists())
 
     def test_a_write_that_raises_after_it_replaced_is_refused_and_stays_safe(self):
@@ -942,10 +897,7 @@ class LockTests(Base):
             real(*args)
             raise OSError("late")
         with mock.patch.object(drill, "_write", writes_then_raises):
-            self.refused(self.live(), "receipt not written: OSError")
-        self.assertEqual(list(self.receipts.iterdir()), [self.target])
-        self.refused(self.run_drill(), "does not replace a live receipt")
-        self.assertEqual(self.on_disk()["kind"], "live")
+            self.refused_after(self.run_drill(), "receipt not written: OSError")
 
 
 class DoubtfulInboxTests(Base):
@@ -1008,7 +960,7 @@ class DoubtfulInboxTests(Base):
     def test_neg_only_printable_ascii_may_stand_in_a_line(self):
         head, tail = event("e0").encode().split(b"live")
         passed = [byte for byte in range(256)
-                  if not drill._bad_lines(head + b"li" + bytes([byte]) + b"ve" + tail + b"\n", PORT)]
+                  if drill._bad_lines(head + b"li" + bytes([byte]) + b"ve" + tail + b"\n", PORT) == (0, 0)]
         self.assertEqual(passed, [byte for byte in range(0x20, 0x7F) if byte not in b'"\\'])
 
     def test_neg_a_tail_without_its_line_end_is_unreadable(self):
@@ -1292,34 +1244,8 @@ class RetractionTests(Base):
         self.refused_after(self.run_drill(), "needs 3")
         self.assertEqual(self.gate_says()[0], gate.NOT_READY)
 
-    def test_neg_live_result_needs_a_begun_hand_back(self):
-        begun = {**RECEIPT, "passed": False, "kind": "live"}
-        self.target.unlink()
-        self.refused_empty(self.record(), "begin_live comes first")
-        for old in (RECEIPT, {**RECEIPT, "passed": False}, {**begun, "passed": True}):
-            self.older = json.dumps(old).encode("ascii")
-            self.target.write_bytes(self.older)
-            for over in ({}, {"lost": 1}):
-                with self.subTest(old=old, over=over):
-                    self.unchanged(self.record(**over), "begin_live comes first")
-        got = self.begin()
-        self.assertEqual((got.receipt, got.n6, got.conveyor, got.approval_id), (begun, 0, 0, "AP-1"))
-        self.assertEqual(self.on_disk(), begun)
-        self.assertEqual(self.gate_says()[0], gate.NOT_READY)
-        self.assertEqual(self.record().receipt, {**begun, "passed": True})
-        self.assertEqual(self.gate_says()[0], gate.READY)
-
-    def test_neg_live_hand_back_does_not_begin_while_the_receipt_is_held_open(self):
-        with open(self.target, "rb"):
-            result = self.begin()
-        if os.name == "nt":
-            self.unchanged(result, "receipt not written: PermissionError")
-        else:  # an open file can be replaced
-            self.assertFalse(self.on_disk()["passed"])
-
     def test_neg_rehearsal_leaves_an_older_live_receipt_and_reads_nothing(self):
-        self.live()
-        self.older = self.target.read_bytes()
+        self.older = self.live_receipt()
         self.fill(self.TORN)
         with self.reads() as read:
             self.unchanged(self.run_drill(), "does not replace a live receipt (this one: not run)")
@@ -1338,6 +1264,84 @@ class RetractionTests(Base):
             self.older = json.dumps({**RECEIPT, "kind": "live"}).encode("ascii")
             self.target.write_bytes(json.dumps(RECEIPT).encode("ascii"))
             self.unchanged(self.run_drill(), "does not replace a live receipt (this one: {")
+
+
+class ReviewFindingTests(Base):
+    """N6GROUPDRILL2FIX5: only rehearsals are written, only a plain file is a left-over lock, bad lines are
+    counted and not listed."""
+    def setUp(self):
+        super().setUp()
+        self.lock = self.receipts / f"{GROUP}.lock"
+
+    def test_neg_the_tool_has_no_way_to_write_a_live_receipt(self):
+        source = (ROOT / "scripts" / "n6_group_drill.py").read_text("utf-8")
+        for name in ("begin_live", "record_live", "approval"):
+            self.assertNotIn(name, source)
+        self.assertEqual([name for name in vars(drill) if "live" in name.lower()], [])
+        self.assertEqual(list(drill.Drill.__dataclass_fields__), ["receipt", "n6", "conveyor", "reason"])
+
+    def test_neg_an_old_pass_with_a_loss_is_unreadable(self):
+        for kind in drill.KINDS:
+            for over in ({"lost": 1}, {"doubled": 1}, {"lost": 10 ** 9, "doubled": 10 ** 9}):
+                with self.subTest(kind, over=over):
+                    self.left_as_it_is(json.dumps({**RECEIPT, "kind": kind, **over}).encode("ascii"))
+
+    def not_taken_over(self):
+        seen = os.lstat(self.lock)
+        with mock.patch.object(drill, "time", FakeTime(wall=seen.st_mtime + 61)):
+            self.refused(self.run_drill(), "is taken")
+        self.assertEqual(list(self.receipts.iterdir()), [self.lock])  # no receipt, nothing moved aside
+        self.assertTrue(os.path.samestat(os.lstat(self.lock), seen))
+
+    def test_neg_an_old_folder_with_the_locks_name_is_left_alone(self):
+        self.lock.mkdir()
+        self.not_taken_over()
+        (self.lock / "theirs").write_bytes(b"theirs")
+        self.not_taken_over()
+        self.assertEqual((self.lock / "theirs").read_bytes(), b"theirs")
+
+    def test_neg_an_old_link_with_the_locks_name_is_left_alone(self):
+        there = self.top / "there"
+        there.mkdir()
+        (there / "theirs").write_bytes(b"theirs")
+        self.link(self.lock, there)
+        self.addCleanup(os.unlink, self.lock)
+        self.not_taken_over()
+        self.assertEqual((there / "theirs").read_bytes(), b"theirs")
+
+    def file_link(self, to):
+        try:
+            os.symlink(to, self.lock)  # a junction cannot lead to a file
+        except OSError as error:
+            self.skipTest(f"no right to make a symlink: {error}")
+
+    def test_neg_an_old_link_to_a_plain_file_is_left_alone(self):
+        there = self.top / "there"
+        there.write_bytes(b"theirs")
+        self.file_link(there)
+        self.not_taken_over()
+        self.assertEqual(there.read_bytes(), b"theirs")
+
+    def test_neg_a_link_that_leads_nowhere_is_left_alone(self):
+        nowhere = self.top / "nowhere"
+        self.file_link(nowhere)
+        self.not_taken_over()
+        self.assertFalse(nowhere.exists())  # nor is a file made where the link leads
+
+    def test_neg_bad_lines_are_counted_without_a_list_of_them(self):
+        size = 2 ** 18
+        good = (event("e0") + "\n").encode("ascii")
+        for raw, expected in ((b"\n" * size, (1, size)), (good + b"\n" * size, (2, size)),
+                              (b"\n" * size + b"{", (1, size + 1)), (good, (0, 0)), (b"", (0, 0))):
+            tracemalloc.start()
+            try:
+                self.assertEqual(drill._bad_lines(raw, PORT), expected)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, size)  # one list entry for each line would be many times this
+        self.inbox.write_bytes(b"\n" * 1000)
+        self.assertEqual(self.fails_with(lost=1000, doubled=0).reason, "unreadable line 1")
 
 
 class CommandLineTests(Base):
@@ -1384,19 +1388,10 @@ class CommandLineTests(Base):
         class Hostile:
             def __fspath__(self):
                 raise RuntimeError("no path")
-        bad = (None, [], {}, b"x", "\0", 1.5, object(), Hostile())
-        for call, names in ((self.run_drill, ("group", "root", "inbox", "receipts", "now")),
-                            (self.begin, ("group", "receipts", "approval_id", "now")),
-                            (self.record, ("group", "receipts", "n6", "conveyor", "lost", "doubled",
-                                           "approval_id", "now"))):
-            for name in names:
-                for value in bad:
-                    if name == "approval_id" and value == "\0":
-                        continue  # a text that is not blank
-                    with self.subTest(call.__name__, name=name, value=value):
-                        result = call(**{name: value})
-                        self.assertIsInstance(result, drill.Refused)
-                        self.assertNotIn("begin_live", result.reason)  # refused for the bad value itself
+        for name in ("group", "root", "inbox", "receipts", "now"):
+            for value in (None, [], {}, b"x", "\0", 1.5, object(), Hostile()):
+                with self.subTest(name=name, value=value):
+                    self.assertIsInstance(self.run_drill(**{name: value}), drill.Refused)
         self.assertEqual([*self.root.iterdir(), *self.receipts.iterdir()], [])
 
 
