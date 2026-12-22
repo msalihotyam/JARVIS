@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from jarvis.clarify import MAX_EXAMPLES, MAX_TEXT, AcceptanceExample, ProjectBrief
-from jarvis.stage_git import _OID, StageGitError, _linked, export_commit, tree_of
+from jarvis.stage_git import _OID, _RESERVED, StageGitError, _linked, export_commit, tree_of
 from jarvis.work_checks import CHECK_TEMPLATES, CheckRefused, CheckResult, _ran_tool, _template
 from jarvis.work_regress import parse_output
 
@@ -98,6 +98,7 @@ def _write(repo: Path, done: Delivered, text: str) -> None:
     made: list[Path] = []
     try:
         tree_of(repo, done.commit)  # a bad commit is refused before anything is made
+        _outside(repo, done.folder)
         try:
             _make(work, made)
             export_commit(repo, done.commit, work / RESULT)
@@ -118,9 +119,32 @@ def _plain(value: object) -> Path:
     if type(value) is not str and not isinstance(value, Path):
         raise DeliverRefused("bad_path", "not a path")
     path = Path(value)
-    if not re.fullmatch(r"[A-Za-z]:\\[^:\0]+", str(path)) or os.path.abspath(path) != str(path):
+    if (not re.fullmatch(r"[A-Za-z]:\\[^:\0]+", str(path)) or os.path.abspath(path) != str(path)
+            or not all(_kept(part) for part in path.parts[1:])):
         raise DeliverRefused("bad_path", "a plain absolute path on a drive is needed")
     return path
+
+
+def _kept(part: str) -> bool:
+    """Whether Windows opens exactly this name; ``abspath`` only judges the end of the path."""
+    # An 8.3 short name (PROGRA~1) passes here: the realpath check in deliver() covers it.
+    return not (part.endswith((" ", ".")) or part.startswith(" ") or not part.isprintable()
+                or any(c in part for c in '<>:"|?*')
+                or part.split(".")[0].rstrip(" ").upper() in _RESERVED)
+
+
+def _outside(repo: Path, folder: Path) -> None:
+    """Refuse a ``folder`` whose nearest existing parent is ``repo`` or lies in it, by identity."""
+    for parent in folder.parents:
+        try:
+            # Without the prefix Windows drops an ending space and does not find the folder.
+            real = Path(os.path.realpath(rf"\\?\{parent}", strict=True))
+        except FileNotFoundError:
+            continue
+        if any(os.path.samefile(each, repo) for each in (real, *real.parents)):
+            raise DeliverRefused("inside_repo", "the destination lies in the repository")
+        return
+    raise FileNotFoundError(folder.anchor)
 
 
 def _exists_unlinked(folder: Path) -> bool:

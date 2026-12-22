@@ -177,6 +177,55 @@ class WorkDeliverTests(unittest.TestCase):
         self.refused("inside_repo", dest=self.repo / "teslim")
         self.refused("inside_repo", dest=str(self.repo).upper() + r"\alt\teslim")
 
+    def junction(self, name: str, target: Path) -> Path:
+        """A junction with exactly this name: only the prefix keeps an ending space or dot."""
+        link = self.out / name
+        _winapi.CreateJunction(str(target), rf"\\?\{link}")
+        self.addCleanup(os.rmdir, rf"\\?\{link}")
+        return link
+
+    def test_linked_parent_whose_name_windows_changes_is_refused(self):
+        for name in ("bag ", "bag."):
+            with self.subTest(name=name):
+                link = self.junction(name, self.repo)
+                self.refused("bad_path", dest=link / "teslim")
+                self.refused("bad_path", repo=link / "alt")
+
+    def test_name_that_windows_does_not_keep_is_refused(self):
+        for name in ("a ", "a.", " a", "a\tb", "a\u200bb", "a<b", "a>b", 'a"b', "a|b", "a?b", "a*b", "a:b",
+                     "NUL", "nul.txt", "aux .x", "Con", "PRN", "COM1", "lpt9.a.b", "CONIN$", "conout$.x"):
+            for bad in (self.out / name / "teslim", self.out / name):
+                with self.subTest(bad=bad):
+                    self.refused("bad_path", dest=bad)
+                    self.refused("bad_path", repo=bad)
+
+    def test_name_that_windows_keeps_is_accepted(self):
+        for name in ("a b", ".a", "a.b", "COM10", "nulls", "çıktı~1"):
+            with self.subTest(name=name):
+                self.assertIs(type(self.deliver(dest=self.out / name / "teslim")), Delivered)
+
+    def test_repository_is_found_by_identity_without_the_name_rule(self):
+        links = self.junction("bag ", self.repo), self.junction("alt ", self.repo / "alt")
+        with mock.patch.object(work_deliver, "_kept", lambda part: True):
+            for link in links:
+                for dest in (link / "teslim", link / "yeni" / "teslim"):
+                    with self.subTest(dest=dest):
+                        self.refused("inside_repo", dest=dest)
+
+    def test_failing_identity_walk_is_refused(self):
+        with mock.patch.object(work_deliver.os.path, "samefile", side_effect=PermissionError(13, "denied")):
+            self.refused("delivery_failed", dest=self.out / "yeni" / "teslim")
+
+    def test_identity_walk_that_finds_no_folder_is_refused(self):
+        real = os.path.realpath
+
+        def missing(path, *, strict=False):
+            if str(path).startswith("\\\\?\\"):  # only the walk asks in this form
+                raise FileNotFoundError(path)
+            return real(path)
+        with mock.patch.object(work_deliver.os.path, "realpath", missing):
+            self.refused("delivery_failed", dest=self.out / "yeni" / "teslim")
+
     # --- the delivery ---
 
     def test_folder_holds_the_result(self):
