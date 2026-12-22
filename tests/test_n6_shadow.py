@@ -849,6 +849,98 @@ class TrainReadyTests(unittest.TestCase):
     def test_neg_event_without_step_stays_pending(self) -> None:
         self.assert_pending(self.judge(self.CLREV, {"id": "INT-L"}, CLREV_L=self.PASS), "INT-L")
 
+    # N6SHADOWREADY1FIX: a train logs all its members in one comma-joined src; the newest decides.
+    GREEN: dict[str, object] = {"finished": True, "status": "GREEN"}
+    RED: dict[str, object] = {"finished": True, "status": "BLOCKED"}
+    AGREE = ("agree", ("pass", "lane finished PASS"), ("pass", "report, lane state and git head agree"))
+
+    @staticmethod
+    def train(number: int, src: str = "L,M", step: str = "TRAIN") -> dict[str, object]:
+        return {"step": step, "src": src, "id": f"T{number}"}
+
+    def assert_blocked(self, got: tuple[str, object, object], child: str) -> None:
+        block = ("block", f"chained check {child} BLOCKED")
+        self.assertEqual(got, ("agree", block, block))
+
+    def test_neg_shared_train_decides_for_every_member_place(self) -> None:
+        for src in ("L", "L,M", "M,L", "K,L,M", "A,B,C,D,E,L"):
+            with self.subTest(src):
+                events = (self.CLREV, self.READY, self.train(1, src))
+                self.assert_pending(self.judge(*events, CLREV_L=self.PASS), "T1")
+                self.assert_pending(self.judge(*events, CLREV_L=self.PASS, T1={"finished": False}), "T1")
+                self.assert_blocked(self.judge(*events, CLREV_L=self.PASS, T1=self.RED), "T1")
+                self.assertEqual(self.judge(*events, CLREV_L=self.PASS, T1=self.GREEN), self.AGREE)
+
+    def test_neg_train_waiting_for_ci_stays_pending(self) -> None:
+        waits: dict[str, object] = {"finished": True, "status": "CI_PENDING"}
+        for src in ("L", "L,M"):
+            with self.subTest(src):
+                self.assert_pending(self.judge(self.train(1, src), T1=waits), "T1")
+        self.assert_pending(self.judge({"step": "INT", "id": "INT-L"}, **{"INT-L": waits}), "INT-L")
+
+    def test_neg_train_red_on_any_status_blocks(self) -> None:
+        for status in ("DEAD", "STOP", "FAIL", "PASS", "COMPLETE", "BLOCKED"):  # all red to the conveyor
+            for src, outcome in (("L,M", "TRAIN-RED"), ("L", "TRAIN-PARKED")):
+                with self.subTest(status=status, src=src):
+                    train: dict[str, object] = {"step": "TRAIN", "src": src, "id": "INT-TRAIN1"}
+                    got = self.judge(self.READY, train, {**train, "step": outcome},
+                                     **{"INT-TRAIN1": {"finished": True, "status": status}})
+                    block = ("block", f"chained check INT-TRAIN1 {status}")
+                    self.assertEqual(got, ("agree", block, block))
+
+    def test_real_train_id_green_passes_and_ci_waits(self) -> None:
+        train: dict[str, object] = {"step": "TRAIN", "src": "L,M", "id": "INT-TRAIN1"}
+        self.assertEqual(self.judge(train, **{"INT-TRAIN1": self.GREEN}), self.AGREE)
+        waits: dict[str, object] = {"finished": True, "status": "CI_PENDING"}
+        self.assert_pending(self.judge(train, **{"INT-TRAIN1": waits}), "INT-TRAIN1")
+
+    def test_train_rule_leaves_other_children_as_before(self) -> None:
+        for child in ("CLREV_L", "INT-L", "INT-TRAINING1", "XINT-TRAIN1", "INT-TRAIN1-B"):
+            with self.subTest(child):  # a PASS check is no block, only a train must be GREEN
+                got = self.judge({"step": "INT", "id": child}, **{child: self.PASS})
+                self.assertEqual(got, self.AGREE)
+
+    def test_newest_train_decides(self) -> None:
+        for one, two in (("L", "L"), ("L,M", "L"), ("L,M,K,J", "L,M"), ("L", "M,L")):
+            for outcome in ("TRAIN-RED", "TRAIN-PARKED", "TRAIN-INVALID"):
+                with self.subTest(one=one, two=two, outcome=outcome):
+                    red = (self.READY, self.train(1, one), self.train(1, one, outcome))
+                    self.assert_blocked(self.judge(*red, T1=self.RED), "T1")
+                    events = (*red, self.READY, self.train(2, two))
+                    self.assertEqual(self.judge(*events, T1=self.RED, T2=self.GREEN), self.AGREE)
+                    landed = (*events, self.train(2, two, "TRAIN-LANDED"))
+                    self.assertEqual(self.judge(*landed, T1=self.RED, T2=self.GREEN), self.AGREE)
+
+    def test_neg_older_green_train_never_hides_the_newest(self) -> None:
+        events = (self.train(1), self.train(1, step="TRAIN-INVALID"), self.train(2, "M,L"))
+        self.assert_pending(self.judge(*events, T1=self.GREEN), "T2")
+        self.assert_pending(self.judge(*events, T1=self.GREEN, T2={"finished": False}), "T2")
+        self.assert_blocked(self.judge(*events, T1=self.GREEN, T2=self.RED), "T2")
+
+    def test_neg_green_train_never_hides_another_check(self) -> None:
+        events = (self.CDX, self.READY, self.train(1))
+        self.assert_blocked(self.judge(*events, CDX_L=self.RED, T1=self.GREEN), "CDX_L")
+        self.assert_pending(self.judge(*events, T1=self.GREEN), "CDX_L")
+        late = (self.train(1), self.CDX)  # a check chained after the train counts too
+        self.assert_blocked(self.judge(*late, CDX_L=self.RED, T1=self.GREEN), "CDX_L")
+
+    def test_train_of_other_lanes_is_no_child(self) -> None:
+        for src in ("M", "L2,M", "XL,M", "l,M", ""):
+            with self.subTest(src):
+                self.assertEqual(self.judge(self.train(1, src), T1=self.RED), self.AGREE)
+
+    def test_only_train_steps_split_the_src(self) -> None:
+        def index(**event: object) -> dict[str, list[str]]:
+            return n6_shadow.chain_index(n6_shadow.Snapshot({}, ({"event": "chain", "id": "X", **event},), {}))
+        for step in ("CLREV", None, 5, ["TRAIN"], {"TRAIN": 1}):
+            with self.subTest(step=step):
+                self.assertEqual(index(src="L,M", step=step), {"L,M": ["X"]})
+        self.assertEqual(index(src="L,M", step="TRAIN"), {"L": ["X"], "M": ["X"]})
+        for src in (None, 5, ["L"], {"L": 1}):
+            with self.subTest(src=src):
+                self.assertEqual(index(src=src, step="TRAIN"), {})
+        self.assertEqual(index(src="L,M", step="TRAIN", event="ci"), {})
+
 
 if __name__ == "__main__":
     unittest.main()
