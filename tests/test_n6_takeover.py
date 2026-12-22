@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import _winapi
 import contextlib
+import enum
 import hashlib
 import json
 import os
@@ -176,9 +177,12 @@ class GateFileTest(Base):
                 "ready_with_reason": good.replace(ready, ready + b"  REASON: few_events\n"),
                 "not_ready_without_reason": good.replace(ready, f"{FIRST}: NOT_READY\n".encode()),
                 "repeated_group": ready + good, "leading_text": b"x\n" + good, "bom": b"\xef\xbb\xbf" + good,
-                "no_last_newline": good[:-1]}
+                "no_last_newline": good[:-1],
+                "empty_reason": good.replace(b"  REASON: no E8 reading\n", b"  REASON: \n", 1),
+                "bare_cr_in_reason": good.replace(b"no E8 reading", b"no E8\rreading", 1)}
         for name, raw in rows.items():
             with self.subTest(name=name):
+                self.assertNotEqual(raw, good)
                 self.gate(FIRST, raw)
                 self.assert_off("gate_malformed")
 
@@ -274,6 +278,26 @@ class ArgumentTest(Base):
             with self.subTest(group=group):
                 got = is_taken_over(group, self.folder, self.gate_path(FIRST))
                 self.assertEqual((got.on, got.reason), (False, "unknown_group"))
+
+    def test_neg_str_subclass_reads_the_groups_own_record(self):
+        class Formats(str):
+            def __format__(self, spec):
+                return "other"
+
+        for name in (FIRST, LAST):
+            for group in (enum.Enum("G", {"X": name}, type=str).X, Formats(name)):
+                with self.subTest(name=name, kind=type(group).__name__):
+                    self.assertEqual(group, name)
+                    self.assertNotEqual(f"{group}", name)
+                    decoy = self.folder / f"{group}.json"
+                    decoy.write_bytes(self.record_path(name).read_bytes())
+                    self.record(name, revoked=True)
+                    got = is_taken_over(group, self.folder, self.gate_path(name))
+                    self.assertEqual((got.on, got.reason), (False, "revoked"))
+                    decoy.unlink()
+                    self.record(name)
+                    got = is_taken_over(group, self.folder, self.gate_path(name))
+                    self.assertEqual((got.on, got.reason), (True, "signed"))
 
     def test_neg_gate_file_of_another_name_off(self):
         other = self.gates / "ready.txt"

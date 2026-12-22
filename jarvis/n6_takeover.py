@@ -89,6 +89,7 @@ def is_taken_over(group: str, folder: Path | str, gate_file: Path | str) -> Take
     try:
         if group not in GROUPS:  # before any path is built from it
             return Takeover(False, "unknown_group")
+        group = GROUPS[GROUPS.index(group)]  # the plain str: a str Enum would name another record file
         folder, gate_file = Path(folder), Path(gate_file)
         if gate_file.stem != group:  # the earlier groups' outputs are found by this name
             return Takeover(False, "gate_file_name")
