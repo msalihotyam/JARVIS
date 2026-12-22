@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_orch_decisions.DecisionsTest": 1.27,
+  "tests.test_quarantine.StateTests": 0.467
+ }
+}
