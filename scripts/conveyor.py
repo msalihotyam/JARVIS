@@ -257,6 +257,8 @@ def night_pid(x):
 def night_born(x):  # a FILETIME creation stamp (pid_created)
     return type(x) is int and 0 < x < 2 ** 63
 N6_LIMITED_S = 300  # N6-LIMIT1: the LIMITED tick runs at most this often  # an N6 shadow runner (scripts/n6_shadow_run.py) still running after this is killed
+N6_CLAIM_MAX_BYTES = 64 * 1024  # N6CLAIMTICK1 (CK09): claim.json, claim_result.json, n6_early.json (each < 1 KiB)
+N6_LANES_MAX_BYTES = 64 * 1024 * 1024  # N6CLAIMTICK1: lanes.json was 10 MB on 22 Dec
 CLEANUP_S = 3600  # a finished lane's session is removed this long after its report was collected
 CLEANUP_PER_PASS = 5  # stop/rm calls are slow; keep one pass well under the stale-lock time
 # CONVIDLE: `claude agents` lists a finished idle background session as state "working"; early
@@ -7136,10 +7138,67 @@ class Conveyor:
         text = "".join(" " if not ch.isprintable() or _hidden_char(ch) else ch for ch in text)
         return " ".join(text.split())[-300:].strip()
 
+    def n6_mark(self):
+        """N6CLAIMTICK1: n6_early.json {"claim": [epoch, slice_id, state], "used": [kinds]} of the last
+        claim with an early start; None = not there, False = unreadable or another shape."""
+        mark = n6_json(self.base / "n6_early.json", N6_CLAIM_MAX_BYTES)
+        if mark and type(mark.get("claim")) is list and len(mark["claim"]) == 3 and type(mark.get("used")) is list:
+            return mark
+        return None if mark is None else False
+
+    def n6_early(self, claim):
+        """N6CLAIMTICK1: (key, kind) of the early tick open now; kind None = none, key None = no answered
+        claim. "answered": this claim has its answer; "finished": its started lane is finished in
+        lanes.json; "settled": a started claim is gone, so N6 may pick. An unreadable file opens nothing."""
+        mark = self.n6_mark()
+        if claim is None:
+            if mark and mark["claim"][2] == "started" and "settled" not in mark["used"]:
+                return mark["claim"], "settled"
+            return None, None
+        res = n6_json(self.root / "build" / "n6" / "claim_result.json", N6_CLAIM_MAX_BYTES)
+        if not claim or not res:
+            return None, None
+        key = [claim.get("epoch"), claim.get("slice_id"), res.get("state")]
+        if type(key[0]) is not int or type(key[1]) is not str or type(res.get("epoch")) is not int \
+                or [res["epoch"], res.get("slice_id")] != key[:2] or key[2] not in ("started", "refused"):
+            return None, None
+        used = mark["used"] if mark and mark["claim"] == key else []
+        if "answered" not in used:
+            return key, "answered"
+        if key[2] == "started" and "finished" not in used:
+            lane = (n6_json(self.state_file, N6_LANES_MAX_BYTES) or {}).get(key[1])
+            if type(lane) is dict and lane.get("finished"):
+                return key, "finished"
+        return key, None
+
+    def n6_early_take(self, key, kind):
+        """N6CLAIMTICK1: reserve one early start, read-check-write under a lock, before the tick starts and
+        never given back. False = already used, or the mark cannot be read or written: no early start."""
+        try:
+            with file_lock(self.base / "n6_early.lock"):
+                mark = self.n6_mark()
+                used = mark["used"] if mark and mark["claim"] == key else []
+                if mark is False or kind in used or (kind != "answered" and not used):
+                    return False
+                return self.write_atomic(self.base / "n6_early.json",
+                                         json.dumps({"claim": key, "used": [*used, kind]}))
+        except OSError:
+            return False
+
+    def n6_early_heal(self, claim, key):
+        """N6CLAIMTICK1: a normal tick replaces a damaged mark, else no claim would start early again. The
+        claim open now counts as used up; one whose answer cannot be read leaves the mark as it is."""
+        if self.n6_mark() is False and (claim is None or key):
+            with contextlib.suppress(OSError):
+                self.write_atomic(self.base / "n6_early.json", json.dumps(
+                    {"claim": key or [None] * 3, "used": ["answered", "finished", "settled"]}))
+
     def n6_limited(self):
         """N6-LIMIT1: one n6_limited_run tick subprocess while build/n6/LIMITED_ON exists,
         at most every N6_LIMITED_S, never under PAUSE; killed after N6_TIMEOUT_S.
-        Errors are events only: the loop runs on and the slice stays pending."""
+        Errors are events only: the loop runs on and the slice stays pending.
+        N6CLAIMTICK1: an open claim.json gets ticks with the switch off too (that tick only settles), and
+        n6_early names the starts that do not wait for N6_LIMITED_S, each reserved before the start."""
         try:
             if self.n6_lim_proc:
                 proc, started = self.n6_lim_proc
@@ -7151,11 +7210,18 @@ class Conveyor:
                 self.n6_lim_proc = None
                 if rc != 0:
                     self.event("n6_limited", error=f"killed after {N6_TIMEOUT_S}s" if rc is None else f"exit {rc}")
+                if rc is None:
+                    return  # just killed: the next call may start one
+            if (self.base / "PAUSE").exists():
                 return
-            if not n6_limited_on(self.root) or (self.base / "PAUSE").exists():
+            claim = n6_json(self.root / "build" / "n6" / "claim.json", N6_CLAIM_MAX_BYTES)
+            if claim is None and not n6_limited_on(self.root):
                 return
-            if self.n6_lim_ts is not None and self.now() - self.n6_lim_ts < N6_LIMITED_S:
-                return
+            key, kind = self.n6_early(claim)
+            if not (kind and self.n6_early_take(key, kind)):
+                if self.n6_lim_ts is not None and self.now() - self.n6_lim_ts < N6_LIMITED_S:
+                    return
+                self.n6_early_heal(claim, key)
             self.n6_lim_ts = self.now()
             if self.mgr is not None and self.mgr.lease is not None:  # FIX F1a: yield so the tick
                 with contextlib.suppress(Exception):  # can take its slice lease; lease_round waits
@@ -10251,7 +10317,7 @@ class Conveyor:
                 except Exception:
                     pass
                 try:
-                    self.n6_limited()  # N6-LIMIT1: LIMITED_ON only, at most every N6_LIMITED_S
+                    self.n6_limited()  # N6-LIMIT1: LIMITED_ON or an open claim, every N6_LIMITED_S or early
                 except Exception:
                     pass
                 try:
@@ -10320,6 +10386,20 @@ def n6_manager(path, owner):
         sys.path.append(str(ROOT))
     from jarvis import n6_lease
     return n6_lease.Manager(path, owner)
+
+
+def n6_json(path, cap):
+    """N6CLAIMTICK1 (CK09): the JSON object in a file of at most cap bytes; None = not there,
+    False = unreadable, over the cap, not UTF-8 JSON or not an object."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(cap + 1)
+        data = json.loads(raw.decode("utf-8")) if len(raw) <= cap else False
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError, MemoryError):
+        return False
+    return data if type(data) is dict else False
 
 
 def n6_limited_on(root):

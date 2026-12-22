@@ -1,0 +1,10 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_n6_claimtick.TestN6EarlyTick": 2.0,
+  "tests.test_n6_claimtick.TestN6EarlySwitchAndKeeps": 2.0,
+  "tests.test_n6_claimtick.TestN6EarlyBadFiles": 3.0,
+  "tests.test_n6_claimtick.TestN6EarlyReserve": 2.0,
+  "tests.test_n6_claimtick.TestN6LeaseHoldPasses": 2.5
+ }
+}
