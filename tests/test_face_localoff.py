@@ -19,6 +19,7 @@ from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 from jarvis.face import connect, launch, local_service, net_client, shell, view  # noqa: E402
 from tests import qml_contract  # noqa: E402
+from tests.test_face_ui_gc import own_views  # noqa: E402
 
 APP = QGuiApplication.instance() or QGuiApplication([])
 LOOPBACK = view.LOCAL_ADDRESS
@@ -128,6 +129,8 @@ class ConnectTests(unittest.TestCase):
 
 class ViewTests(unittest.TestCase):
     """Acceptance 1 and 2: which links read as service off, on an injected clock."""
+
+    setUp = own_views  # UIGC1
 
     def test_service_off_mode_shows_the_screen_with_an_unreachable_link(self):
         face = view.FaceView(connect.ServiceOffService(), Clock())

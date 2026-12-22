@@ -87,7 +87,8 @@ class PlanTests(unittest.TestCase):
             "board_view", "remaining", "topics_view", "card_view",
             "notice_view", "pair_show", "dict_bind", "draft_insert", "mic_qt", "hotkey_bind", "hotkey_msg",
             "draft_split", "speak_player", "speak_out_qt", "conv_receipts", "shot_attach",  # SHOTWIRE1: the shell imports it
-            "dictate3"))  # DICTATE3A: view.py imports it
+            "dictate3",  # DICTATE3A: view.py imports it
+            "ui_gc"))  # UIGC1: shell.py imports it
 
     def test_temp_plan_holds_only_the_allow_list(self):
         with tempfile.TemporaryDirectory() as tmp:

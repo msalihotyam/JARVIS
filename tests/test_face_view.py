@@ -18,6 +18,7 @@ from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 from jarvis.face import pair_form, port, speak_player, status_word, tokens, view  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
+from tests.test_face_ui_gc import own_views  # noqa: E402
 
 APP = QGuiApplication.instance() or QGuiApplication([])
 SOURCE = Path(view.__file__).read_text(encoding="utf-8")
@@ -1134,6 +1135,8 @@ class PairService(Script):
 
 
 class FacePairTest(unittest.TestCase):  # FACEVIEWPAIR1B acceptance 1-3, negative 1-2
+    setUp = own_views  # UIGC1
+
     def make(self, service):
         clock = Clock()
         clock.t = 1000.0
@@ -1224,6 +1227,8 @@ class FacePairTest(unittest.TestCase):  # FACEVIEWPAIR1B acceptance 1-3, negativ
 
 
 class FacePairCodeTest(unittest.TestCase):  # FACEVIEWPAIR1B acceptance 4-5, negative 3-6
+    setUp = own_views  # UIGC1
+
     def make(self, code_answer, mode="local", answer="dev-1", address="100.64.0.5"):
         self.clock = Clock()
         self.clock.t = 1000.0

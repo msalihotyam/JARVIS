@@ -184,6 +184,7 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "jarvis.face.hotkey_bind": {"jarvis.face.hotkey_bind"},
                     "PySide6.QtMultimedia": {"PySide6.QtMultimedia"},
                     "jarvis.face.shot_attach": {"jarvis.face.shot_attach"},  # SHOTWIRE1: the paired window's shooter
+                    "jarvis.face.ui_gc": {"jarvis.face.ui_gc"},  # UIGC1: the collector on the UI thread only
                     "jarvis.face.launch": {"jarvis.face.launch"},
                     "jarvis.face.tray": {"jarvis.face.tray"},  # WINTRAY2: lazy, real-app gate only
                     "jarvis.run_registry": {"jarvis.run_registry"}}  # WINCLOSE2: the shell identity record (lazy)
@@ -201,6 +202,9 @@ SHOT_ATTACH_IMPORTS = {"__future__": {"annotations"}, "dataclasses": {"dataclass
 # WINTRAY2 (Salih 21 Dec 10:48 option A): QtWidgets only in tray.py.
 # WINTRAY2B-PSFIX (Salih 22 Dec 03:27, K222): QIcon, only in tray.py, for JARVIS's own picture; no other QtGui name.
 TRAY_IMPORTS = {"PySide6.QtGui": {"QIcon"}, "PySide6.QtWidgets": {"QMenu", "QSystemTrayIcon"}}
+# UIGC1 collector: exactly what ui_gc.py imports (the collector itself, wraps and one UI-thread timer).
+UI_GC_IMPORTS = {"__future__": {"annotations"}, "functools": {"functools"}, "gc": {"gc"},
+                 "PySide6.QtCore": {"QCoreApplication", "QTimer"}}
 # SVCLAUNCH1 launcher: exactly what launch.py imports (loopback probe, own-module process start, the config loader).
 LAUNCH_IMPORTS = {"__future__": {"annotations"}, "socket": {"socket"}, "subprocess": {"subprocess"},
                   "sys": {"sys"}, "time": {"time"}, "dataclasses": {"dataclass"}, "pathlib": {"Path"},
@@ -220,6 +224,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return SHELL_PY_IMPORTS.get(module) == names or (module, names) == SHELL_PY_LAZY
     if file_name == "tray.py":  # WINTRAY2: the exact import line, nothing else
         return TRAY_IMPORTS.get(module) == names
+    if file_name == "ui_gc.py":  # UIGC1: the exact import lines, nothing else
+        return UI_GC_IMPORTS.get(module) == names
     if file_name == "view.py":  # FACEVIEW1 gap-only
         return module in VIEW_IMPORTS or (module == "jarvis.face" and names <= VIEW_FACE_NAMES)
     if file_name == "service_host.py":  # FACEHOST1 gap-only: the exact import lines, nothing else
@@ -1016,6 +1022,15 @@ class StaticTests(unittest.TestCase):
                 inside = text.replace('defaultSuffix: "md"', 'defaultSuffix: "md"\n        ' + call)
                 self.assertNotEqual(text, inside)
                 self.assertRegex(_strip_export_dialog(inside), QML_BANNED)
+
+    def test_ui_gc_import_allowance_is_exact_and_only_for_ui_gc(self) -> None:
+        for module, names in UI_GC_IMPORTS.items():
+            self.assertTrue(_import_ok("ui_gc.py", module, set(names)), module)
+        self.assertFalse(_import_ok("other.py", "gc", {"gc"}))
+        for module, names in (("os", {"os"}), ("threading", {"threading"}), ("jarvis.face", {"view"}),
+                              ("jarvis.face.port", {"Row"}), ("PySide6.QtCore", {"QTimer", "QThread"}),
+                              ("PySide6.QtCore", {"QTimer"}), ("gc", {"collect"})):
+            self.assertFalse(_import_ok("ui_gc.py", module, names), (module, names))
 
     def test_shell_py_import_allowance_is_exact_and_only_for_shell_py(self) -> None:
         for module, names in SHELL_PY_IMPORTS.items():

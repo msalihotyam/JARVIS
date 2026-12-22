@@ -1,5 +1,6 @@
 """FACEVIEWDICT1: dictation wired into FaceView; nothing on this path is ever sent."""
 
+import gc
 import os
 import pathlib
 import threading
@@ -7,12 +8,14 @@ import unittest
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+import shiboken6  # noqa: E402
 from PySide6.QtCore import QThreadPool  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 from jarvis.face import hotkey_bind, mic, port, speak_player, talk_flow  # noqa: E402
 from jarvis.face.view import FaceView  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
+from tests.test_face_ui_gc import own_views, qt_messages_of_a_worker  # noqa: E402
 
 APP = QGuiApplication.instance() or QGuiApplication([])
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -874,6 +877,25 @@ class Dictate3FixTest(unittest.TestCase):  # DICTATE3AFIX
 
 class HushTest(unittest.TestCase):  # KEYHUSH1: a talk press and Esc silence JARVIS before any dictation check
     MODES = (("local", "predator"), ("remote", "nitro"))  # Predator's own window and Nitro's
+
+    def setUp(self):
+        self.made = own_views(self)  # UIGC1: no collection on a pool thread, and the views die on this thread
+
+    def test_neg_hush_views_are_gone_before_a_worker_collects(self):
+        gc.collect()  # what the earlier classes dropped is not this test's
+        case = HushTest("test_neg_hush_views_are_gone_before_a_worker_collects")  # a test inside this one
+        case.setUp()
+        for mode, device in self.MODES:
+            case.window(mode, device).talkToggle("button")
+            self.assertFalse(gc.isenabled())  # nothing can collect on a pool thread while settle waits
+            case.settle()
+        made = case.made
+        self.assertEqual(len(made), 2)
+        case.doCleanups()
+        self.assertFalse([face for face in made if shiboken6.isValid(face)])
+        made.clear()
+        self.made.clear()  # this test's own setUp tracked them too: now they are garbage
+        self.assertEqual(qt_messages_of_a_worker(gc.collect), [])
 
     def window(self, mode="remote", device="nitro", shared=None, dictation=True, speaking=True):
         from tests import test_face_speak_bind as sb  # module alias: no TestCase rerun

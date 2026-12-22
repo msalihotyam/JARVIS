@@ -22,6 +22,7 @@ from jarvis.face import geometry, view
 import jarvis.face.connect as connect                # module level: the import guards walk the whole file
 import jarvis.face.net_client as net_client
 import jarvis.face.shot_attach as shot_attach       # SHOTWIRE1: the screenshot attach on a paired window
+import jarvis.face.ui_gc as ui_gc                   # UIGC1: the collector runs on the UI thread only
 
 QML = Path(__file__).resolve().parent / "qml" / "FaceWindow.qml"
 ROOT = Path(__file__).resolve().parents[2]          # same default root as service_host --root
@@ -566,9 +567,11 @@ def stow(app, win, tray):
     return show, made
 
 
+@ui_gc.uninstalled_after   # main's frame is gone then: the window it dropped is freed on the UI thread
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     app = QApplication.instance() or QApplication(sys.argv[:1])
+    ui_gc.install(app)
     QQuickStyle.setStyle("Basic")
     engine = QQmlApplicationEngine()
     if "--check" in argv:

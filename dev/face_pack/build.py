@@ -29,7 +29,7 @@ CLIENT_MODULES = (
     "status_word", "board_view", "remaining", "topics_view", "card_view",
     "notice_view", "pair_show", "dict_bind", "draft_insert", "mic_qt", "hotkey_bind", "hotkey_msg",
     "draft_split", "speak_player", "speak_out_qt", "conv_receipts", "shot_attach",
-    "dictate3",
+    "dictate3", "ui_gc",
 )
 TREES = ("jarvis/face/qml", "jarvis/face/fonts")
 STUBS = ("jarvis/__init__.py", "jarvis/face/__init__.py")
