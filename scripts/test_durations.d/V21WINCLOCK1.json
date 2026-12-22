@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_v21win.WindowPowerFxSourceTests": 0.1,
+  "tests.test_v21win.WindowPowerFxTests": 14.0
+ }
+}
