@@ -1,0 +1,246 @@
+"""AC9JOURNAL1: the day journal of jobs. Temp folder and an injected clock only."""
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from jarvis import day_summary, dora_screen, job_day, job_sources
+from jarvis import job_registry as jr
+
+NOON = 1_797_930_000  # 2026-12-22 12:00 at UTC+3
+DAY = 86_400
+TODAY, YESTERDAY, OLD = (f"job_day-2026-12-{d}.jsonl" for d in (22, 21, 20))
+GOOD = {"id": "a", "kind": "speech", "title": "iş", "state": "done", "started": NOON * 1000, "ended": NOON * 1000}
+
+
+def job(id="a", state="running", title="kahve listesi", start=NOON, kind="speech"):
+    ms = start * 1000
+    ended = ms + 5 if state in jr.ENDED_STATES else None
+    return jr.Job(id, kind, title, state, None, False, ms, ended)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name, "journal")
+        self.dir.mkdir()
+        self.deny = Path(tmp.name, "deny.json")
+        self.deny.write_text(json.dumps({"version": 1, "shapes": [], "words": ["zebra"]}), encoding="utf-8")
+        patcher = mock.patch.object(dora_screen, "DENY_PATH", self.deny)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def put(self, *jobs, wall=NOON):
+        for item in jobs:
+            self.assertIsNone(job_day.append(self.dir, item, wall))
+
+    def refused(self, got, reason):
+        self.assertEqual(got, jr.Refused(reason))
+
+    def raw(self, data, name=TODAY):
+        (self.dir / name).write_bytes(data)
+
+
+class ContractTests(Base):
+    def test_neg_corrupt_file_reports_unreadable_not_empty(self):
+        for name in (TODAY, YESTERDAY):
+            with self.subTest(name):
+                self.raw(b"\x00\xff garbage\n", name)
+                self.refused(job_day.load(self.dir, NOON), "unreadable")
+                (self.dir / name).unlink()
+        self.assertEqual(day_summary.summarize_at(jr.Refused("unreadable"), NOON), day_summary.REFUSED)
+
+    def test_neg_one_bad_line_closes_the_file(self):
+        self.put(job("a", "done"), job("b", "done"))
+        with open(self.dir / TODAY, "ab") as f:
+            f.write(b"{}\n")
+        self.put(job("c", "done"))
+        self.refused(job_day.load(self.dir, NOON), "unreadable")
+
+    def test_neg_unknown_never_becomes_done(self):
+        self.put(job(state="running"), job(state="unknown_outcome"), job(state="running"), job(state="done"))
+        self.assertEqual([r[1] for r in job_day.load(self.dir, NOON)], ["unknown_outcome"])
+        self.put(job("b", "running"))  # no end was ever seen: still running, never an end claim
+        self.assertEqual(job_day.load(self.dir, NOON)[1][1::2], ("running", None))
+
+    def test_neg_same_job_after_restart_counted_once(self):
+        wall = [NOON]
+        before = job_sources.make(self.dir / "state1", clock=lambda: wall[0])
+        job_id = before.begin("brain_turn", "kahve listesi", stoppable=True)
+        self.put(*before.jobs())
+        wall[0] = NOON + 60
+        after = job_sources.make(self.dir / "state2", clock=lambda: wall[0])
+        self.assertEqual(after.recovered({"in:pc:turn-1": job_id}), 1)
+        self.put(*after.jobs(), wall=wall[0])
+        rows = job_day.load(self.dir, wall[0])
+        self.assertEqual([r[1] for r in rows], ["unknown_outcome"])
+        self.assertTrue(day_summary.summarize_at(rows, wall[0]).startswith("Bugün 1 iş:"))
+
+    def test_neg_restart_after_midnight_counted_once(self):
+        self.put(job(state="running", start=NOON - DAY), wall=NOON - DAY)
+        self.put(job(state="done", start=NOON - DAY))
+        self.assertEqual(len(list(self.dir.iterdir())), 2)
+        self.assertEqual([r[1] for r in job_day.load(self.dir, NOON)], ["done"])
+
+    def test_neg_screened_title_not_written(self):
+        self.put(job(title="Zebra planı", state="done"))
+        self.assertNotIn(b"ebra", (self.dir / TODAY).read_bytes())
+        rows = job_day.load(self.dir, NOON)
+        self.assertEqual((rows[0][0], rows[0][1]), ("", "done"))
+        self.assertIn(day_summary.UNTITLED, day_summary.summarize_at(rows, NOON))
+
+    def test_neg_unreadable_deny_list_drops_the_title(self):
+        self.deny.unlink()
+        self.put(job())
+        self.assertNotIn(b"kahve", (self.dir / TODAY).read_bytes())
+
+    def test_more_than_20_jobs_all_kept(self):
+        wall = [NOON]
+        source = job_sources.make(self.dir / "state", clock=lambda: wall[0])
+        for i in range(jr.DONE_LIMIT + 5):
+            wall[0] += 1
+            job_id = source.begin("speech", f"iş {i}", stoppable=False)
+            self.put(source.jobs()[-1], wall=wall[0])
+            source.end(job_id, True)
+            self.put(source.jobs()[-1], wall=wall[0])
+        self.assertEqual(len(source.jobs()), jr.DONE_LIMIT)
+        rows = job_day.load(self.dir, wall[0])
+        self.assertEqual([r[0] for r in rows], [f"iş {i}" for i in range(jr.DONE_LIMIT + 5)])
+        self.assertEqual({r[1] for r in rows}, {"done"})
+        self.assertTrue(day_summary.summarize_at(rows, wall[0]).startswith("Bugün 25 iş: 25 "))
+
+    def test_old_days_dropped(self):
+        keep = ("notes.txt", "job_day-2026-12-20.jsonl.bak", "xjob_day-2026-12-20.jsonl", "job_day-2026-12-23.jsonl")
+        for name in keep:
+            self.raw(b"x", name)
+        self.put(job("old", "done"), wall=NOON - 2 * DAY)
+        self.put(job("mid", "done", "dün"), wall=NOON - DAY)
+        self.assertTrue((self.dir / OLD).exists())
+        self.put(job("new", "done", "bugün"))
+        self.assertEqual({p.name for p in self.dir.iterdir()}, {TODAY, YESTERDAY, *keep})
+        self.assertEqual([r[0] for r in job_day.load(self.dir, NOON)], ["dün", "bugün"])
+
+
+class GuardTests(Base):
+    def test_neg_bad_clock(self):
+        for wall in (None, "x", True, float("nan"), float("inf"), 10**30, -62_135_596_800):  # last: year 1, no yesterday
+            with self.subTest(wall):
+                self.refused(job_day.append(self.dir, job(), wall), "bad time")
+                self.refused(job_day.load(self.dir, wall), "bad time")
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_neg_bad_job(self):
+        self.refused(job_day.append(self.dir, {"id": "a"}, NOON), "not a job")
+        self.refused(job_day.append(self.dir, job(id="../x"), NOON), "bad id")
+        self.refused(job_day.append(self.dir, job(title="a\nb"), NOON), "bad title")
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_neg_bad_folder(self):
+        for folder in (None, 3, self.dir / "absent"):
+            with self.subTest(folder):
+                self.refused(job_day.append(folder, job(), NOON), "io")
+        self.refused(job_day.load(None, NOON), "io")
+        self.assertEqual(job_day.load(self.dir / "absent", NOON), [])
+
+    def test_neg_bad_lines(self):
+        good = json.dumps(GOOD).encode()
+        self.raw(good + b"\n")
+        self.assertEqual(job_day.load(self.dir, NOON), [("iş", "done", NOON * 1000, NOON * 1000)])
+        changes = ({"title": None}, {"title": 0}, {"title": []}, {"title": "a\nb"}, {"state": "finished"},
+                   {"state": []}, {"kind": "x"}, {"kind": {}}, {"id": ""}, {"started": True}, {"started": 1.5},
+                   {"started": float("nan")}, {"ended": None}, {"ended": 1}, {"extra": 1})
+        bad = [json.dumps({**GOOD, **c}).encode() for c in changes]
+        bad += [good[:-1] + b',"id":"b"}', b"[]", json.dumps(list(GOOD)).encode(), b"", b"[" * 100_000, '"ş"'.encode(), good.replace(b'"id": "a", ', b"")]
+        for line in bad:
+            with self.subTest(line[:120]):
+                self.raw(line + b"\n")
+                self.refused(job_day.load(self.dir, NOON), "unreadable")
+
+    def test_neg_torn_tail(self):
+        self.put(job())
+        data = (self.dir / TODAY).read_bytes()
+        for torn in (data[:-1], data + data[:20]):
+            with self.subTest(len(torn)):
+                self.raw(torn)
+                self.refused(job_day.load(self.dir, NOON), "unreadable")
+                self.refused(job_day.append(self.dir, job("b"), NOON), "unreadable")
+                self.assertEqual((self.dir / TODAY).read_bytes(), torn)
+
+    def test_neg_empty_file_is_named_and_the_next_append_finishes_it(self):
+        self.raw(b"")
+        self.refused(job_day.load(self.dir, NOON), "unreadable")
+        self.put(job())
+        self.assertEqual(len(job_day.load(self.dir, NOON)), 1)
+
+    def test_neg_over_cap(self):
+        self.raw(b"")
+        os.truncate(self.dir / TODAY, jr.FILE_CAP + 1)
+        self.refused(job_day.load(self.dir, NOON), "too large")
+        self.refused(job_day.append(self.dir, job(), NOON), "too large")
+        self.assertEqual((self.dir / TODAY).stat().st_size, jr.FILE_CAP + 1)
+
+    def test_neg_not_a_plain_file(self):
+        self.put(job())
+        os.link(self.dir / TODAY, self.dir / "second")
+        self.refused(job_day.append(self.dir, job("b"), NOON), "not a plain file")
+        self.refused(job_day.load(self.dir, NOON), "not a plain file")
+
+    def test_neg_short_or_failed_write_leaves_no_half_line(self):
+        self.put(job())
+        data, real = (self.dir / TODAY).read_bytes(), os.write
+
+        def short(fd, line):
+            return real(fd, line[:9])
+
+        for name, effect in (("write", short), ("fsync", OSError("disk"))):
+            with self.subTest(name), mock.patch.object(job_day.os, name, side_effect=effect):
+                self.refused(job_day.append(self.dir, job("b"), NOON), "io")
+            self.assertEqual((self.dir / TODAY).read_bytes(), data)
+        self.put(job("b"))
+        self.assertEqual(len(job_day.load(self.dir, NOON)), 2)
+
+    def test_neg_failed_drop_never_refuses_a_stored_line(self):
+        self.put(job("old"), wall=NOON - 2 * DAY)
+        with mock.patch.object(job_day.os, "unlink", side_effect=PermissionError("held")):
+            self.put(job("a"))
+        self.assertTrue((self.dir / OLD).exists())
+        self.put(job("b"))
+        self.assertFalse((self.dir / OLD).exists())
+
+    def test_neg_one_stuck_old_entry_does_not_keep_the_others(self):
+        (self.dir / "job_day-2026-12-19.jsonl").mkdir()  # unlink of a folder fails; listed before OLD
+        self.raw(b"x\n", OLD)
+        self.put(job())
+        self.assertFalse((self.dir / OLD).exists())
+
+    def test_neg_unlistable_folder_never_refuses_a_stored_line(self):
+        with mock.patch.object(job_day.os, "listdir", side_effect=PermissionError("held")):
+            self.put(job())
+        self.assertEqual(len(job_day.load(self.dir, NOON)), 1)
+
+    def test_neg_nothing_dropped_when_the_line_was_not_stored(self):
+        self.put(job("old"), wall=NOON - 2 * DAY)
+        self.raw(b"torn")
+        self.refused(job_day.append(self.dir, job(), NOON), "unreadable")
+        self.assertTrue((self.dir / OLD).exists())
+
+    def test_neg_both_sides_take_the_file_lock(self):
+        for call in (lambda: job_day.append(self.dir, job(), NOON), lambda: job_day.load(self.dir, NOON)):
+            self.put(job())
+            thread_lock_held = []
+
+            def held(fd):
+                thread_lock_held.append(job_day._LOCK.locked())
+                raise PermissionError("held")
+
+            with mock.patch.object(jr, "_lock", side_effect=held):
+                self.refused(call(), "io")
+            self.assertEqual(thread_lock_held, [True])  # one file lock, taken inside the thread lock
+
+
+if __name__ == "__main__":
+    unittest.main()

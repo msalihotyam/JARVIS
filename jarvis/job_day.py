@@ -1,0 +1,167 @@
+"""Day journal of jobs (AC9JOURNAL1).
+
+One jsonl line per job state change, one file per local day of the write; only
+today and yesterday are kept. The job list in memory holds the newest ended
+jobs only, so the day summary needs its own record. Storage only: nothing here
+starts, sends or schedules anything. No public function raises: every failure
+is a typed Refused(reason).
+"""
+
+import json
+import os
+import re
+import threading
+
+from jarvis import day_summary, dora_screen
+from jarvis import job_registry as jr
+
+Refused = jr.Refused
+_DAY_S = 86_400
+_FILE = re.compile(r"job_day-(\d{4}-\d{2}-\d{2})\.jsonl", re.ASCII)
+_KEYS = {"id", "kind", "title", "state", "started", "ended"}
+_LOCK = threading.Lock()  # threads of this process; jr._lock covers other processes
+
+
+def _days(wall):
+    """(yesterday, today) as local "YYYY-MM-DD", or None on a bad clock value."""
+    today = day_summary.local_day(wall)
+    before = None if today is None else day_summary.local_day(wall - _DAY_S)
+    return None if before is None else (before, today)
+
+
+def _path(folder, day):
+    return os.path.join(os.fspath(folder), f"job_day-{day}.jsonl")
+
+
+def append(folder, job, wall):
+    """Store the state job has now in the file of wall's local day (wall = clock seconds); None, or Refused.
+
+    shortcut: the day is the clock's, so a clock set far ahead drops both kept days; keep a day log if that happens.
+    """
+    try:
+        days = _days(wall)
+        if days is None:
+            return Refused("bad time")
+        refusal = jr._job_refusal(job)
+        if refusal:
+            return refusal
+        title = job.title if dora_screen.screen(job.title)[0] is True else ""  # an unreadable list refuses too
+        row = {"id": job.id, "kind": job.kind, "title": title, "state": job.state,
+               "started": job.started, "ended": job.ended}
+        line = json.dumps(row, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
+        with _LOCK:
+            got = _write(_path(folder, days[1]), line)
+            if got is None:
+                _drop_old(folder, days[0])
+            return got
+    except Exception:
+        return Refused("io")
+
+
+def _write(path, line):
+    fd = jr._open_plain(path, os.O_RDWR | os.O_APPEND | os.O_CREAT)
+    if isinstance(fd, Refused):
+        return fd
+    try:
+        jr._lock(fd)
+        try:
+            size = os.fstat(fd).st_size
+            if size + len(line) > jr.FILE_CAP:
+                return Refused("too large")  # never grow past the cap load() accepts
+            if size:
+                os.lseek(fd, size - 1, os.SEEK_SET)
+                if os.read(fd, 1) != b"\n":
+                    return Refused("unreadable")  # a torn tail is not repaired: load() names it too
+            stored = False
+            try:
+                if os.write(fd, line) == len(line):
+                    os.fsync(fd)
+                    stored = True
+            finally:
+                if not stored:
+                    os.ftruncate(fd, size)  # a half line would close the whole day
+            return None if stored else Refused("io")
+        finally:
+            jr._unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def _drop_old(folder, yesterday):
+    """Best effort: the line is already durable, so a failure here never refuses; the next append tries again."""
+    try:
+        for name in os.listdir(folder):
+            match = _FILE.fullmatch(name)
+            if match and match[1] < yesterday:
+                try:
+                    os.unlink(os.path.join(folder, name))
+                except OSError:
+                    continue  # one held file must not keep the other old days
+    except OSError:
+        return
+
+
+def load(folder, wall):
+    """[(title, state, started ms, ended ms | None)], one per job of yesterday and today, or Refused.
+
+    The rows fit day_summary.summarize_at. One doubtful line in either file refuses the whole read.
+    """
+    try:
+        days = _days(wall)
+        if days is None:
+            return Refused("bad time")
+        rows = {}
+        with _LOCK:
+            for day in days:
+                lines = _read(_path(folder, day))
+                if isinstance(lines, Refused):
+                    return lines
+                for line in lines:
+                    got = _row(line)
+                    if got is None:
+                        return Refused("unreadable")
+                    job_id, row = got
+                    if job_id not in rows or rows[job_id][1] != jr.UNKNOWN_OUTCOME:  # unknown is final
+                        rows[job_id] = row
+        return list(rows.values())
+    except Exception:
+        return Refused("io")
+
+
+def _read(path):
+    """The lines of one day file ([] when absent), or Refused."""
+    fd = jr._open_plain(path, os.O_RDONLY)
+    if fd is None:
+        return []
+    if isinstance(fd, Refused):
+        return fd
+    try:
+        jr._lock(fd)  # a reader without it could see a line half written
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)  # _lock moves the position
+            raw = os.read(fd, jr.FILE_CAP + 1)
+        finally:
+            jr._unlock(fd)
+    finally:
+        os.close(fd)
+    if len(raw) > jr.FILE_CAP:
+        return Refused("too large")
+    *lines, tail = raw.split(b"\n")
+    if tail or not lines:  # torn tail, or a file whose first line never arrived
+        return Refused("unreadable")
+    return lines
+
+
+def _row(line):
+    """(job id, summary row) of one stored line, or None when it is not exactly what append() writes."""
+    try:
+        value = json.loads(line.decode("ascii"), object_pairs_hook=jr._no_dupes)
+    except (ValueError, RecursionError):
+        return None  # NaN and Infinity parse to float, which no field accepts
+    if type(value) is not dict or set(value) != _KEYS:
+        return None
+    title = value["kind"] if value["title"] == "" else value["title"]  # "" = screened; the rest must be a legal title
+    job = jr.Job(value["id"], value["kind"], title, value["state"], None, False, value["started"], value["ended"])
+    if jr._job_refusal(job):
+        return None
+    return job.id, (value["title"], job.state, job.started, job.ended)
