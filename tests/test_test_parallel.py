@@ -7,6 +7,8 @@ import importlib.util
 import io
 import json
 import os
+import posixpath
+import re
 import shutil
 import sys
 import tempfile
@@ -18,6 +20,9 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "test_parallel.py"
 _SPEC = importlib.util.spec_from_file_location("test_parallel", SCRIPT)
 tp = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(tp)
+_SPEC = importlib.util.spec_from_file_location("ci_os_shadow_reader", SCRIPT.with_name("ci_os_shadow.py"))
+shadow = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(shadow)
 
 MEMORY_GB = 6.5  # this machine's observed cut: 6 slots, 12 CPUs
 
@@ -339,6 +344,26 @@ class AggregateAttemptTest(unittest.TestCase):
 
         each(self, HOSTILE_JSON + (deep_json(), "{not json", "[]") + HOSTILE_NUMBERS, check)
 
+    def test_every_reader_finds_the_files_of_the_uploaded_layout(self):
+        # CISHARDOUT1: upload-artifact roots the artifact at the least common ancestor of its paths
+        paths = shard_uploads(WorkflowArtifactNameTest.TEXT)
+        top = posixpath.commonpath([posixpath.dirname(p) for p in paths])
+        inside = [posixpath.relpath(p, top or ".") for p in paths]
+        self.assertEqual(sorted(inside), ["run-id.txt", "shard-report.json", "shard-summary.txt"])
+        for i in range(1, self.N + 1):
+            text = {"run-id.txt": "4711\n", "shard-summary.txt": "OK\n", "shard-report.json": json.dumps(self.report(i))}
+            for rel in inside:
+                path = self.root / f"ci-shard-{i}-a1" / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text[posixpath.basename(rel)], encoding="utf-8")
+        code, lines = self.run_aggregate()
+        self.assertEqual((code, lines[-1]), (0, "OK"), lines)
+        self.assertEqual(len(list(self.root.rglob("shard-summary.txt"))), self.N)  # the aggregate job's slowest list
+        self.assertEqual(len(list(self.root.glob("ci-shard-*/shard-report.json"))), self.N)  # localci_shadow.py
+        self.assertEqual(shadow.run_id(self.root), "4711")
+        results = shadow.read_run(self.root, self.NAMES)["windows"]["results"]
+        self.assertEqual({r[0] for r in results.values()}, {"pass"})
+
 
 class WorkflowArtifactNameTest(unittest.TestCase):
     """CIFLAKE1: the shard artifact carries the run attempt; nothing else in the workflow moved."""
@@ -362,8 +387,49 @@ class WorkflowArtifactNameTest(unittest.TestCase):
                        "--aggregate shards --shards 16", "cache-dependency-path: build/ci-pins.txt",
                        "name: ci-os-shadow\n"):
             self.assertIn(needle, self.TEXT)
-        import re
         self.assertEqual([int(n) for n in re.findall(r"timeout-minutes: (\d+)", self.TEXT)], [90, 30, 15, 60])
+
+
+def step_text(text, name):
+    """One workflow step, from its name to the next blank line."""
+    return text.split(f"- name: {name}\n", 1)[1].split("\n\n", 1)[0]
+
+
+def shard_uploads(text):
+    return re.findall(r"^ {12}(\S+)$", step_text(text, "Upload this shard's summary and report"), re.MULTILINE)
+
+
+class ShardOutputPlaceTest(unittest.TestCase):
+    """CISHARDOUT1: the shard step writes in build/ only; its log growing in the root turned test_engine_canary red.
+    Read as text: yaml is not installed everywhere."""
+
+    TEXT = WorkflowArtifactNameTest.TEXT
+
+    def test_no_output_of_the_shard_step_lies_outside_build(self):
+        step = step_text(self.TEXT, "Run this shard")
+        writes = re.findall(r"(?:Set-Content(?: -Encoding \w+)?|Out-File|Tee-Object|--report|[*\d]?>{1,2}) *(\S+)", step)
+        self.assertEqual(sorted(posixpath.basename(w) for w in writes),
+                         ["run-id.txt", "shard-report.json", "shard-summary.txt"])
+        named = re.findall(r"[^\s\"']+\.(?:txt|json)\b", step)  # also what is read back
+        self.assertEqual([p for p in writes + named if not posixpath.normpath(p).startswith("build/")], [])
+        self.assertLessEqual(set(named), set(writes))
+        self.assertEqual(sorted(shard_uploads(self.TEXT)), sorted(writes))
+        for path in writes:  # the directory exists before the first write
+            made = step.find(f"New-Item -ItemType Directory -Force {posixpath.dirname(path)} ")
+            self.assertTrue(0 <= made < step.index(path), path)
+
+    def test_pinned_actions_and_permissions_are_those_of_the_base(self):
+        checkout = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+        python = "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
+        upload = "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
+        download = "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c"
+        self.assertEqual(re.findall(r"\buses: (.+)", self.TEXT),
+                         [checkout, python, upload, checkout, python, download, upload, checkout, python,
+                          checkout, python, upload])
+        blocks = re.findall(r"^( *)permissions:(.*)\n((?:\1 +\S.*\n)+)", self.TEXT, re.MULTILINE)
+        self.assertEqual([(rest, body.split()) for _, rest, body in blocks], [("", ["contents:", "read"])] * 2)
+        self.assertEqual(self.TEXT.count("permissions:"), 2)
+        self.assertNotIn("secrets.", self.TEXT)
 
 
 if __name__ == "__main__":
