@@ -25,9 +25,11 @@ import re
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+from jarvis import app as jarvis_app
 from jarvis.app import EXIT_OK, decode_task_json, project_instruction_result
 from jarvis.connectors import claude_code
 from jarvis.connectors.claude_code import RETRIEVED_MEMORY_NOTICE, ClaudeCodeConnector
@@ -74,6 +76,22 @@ def hold_wal_open(case: unittest.TestCase, database: Path) -> None:
     Registered after the temp-dir cleanup, so it closes first (LIFO)."""
     connection = sqlite3.connect(database)
     case.addCleanup(connection.close)
+
+
+def app_clock(case: unittest.TestCase, step: timedelta = timedelta(0)) -> None:
+    """Give jarvis.app a fixed time, moved on by ``step`` after each reading."""
+    moment = datetime(2026, 9, 16, 10, 0, 30).astimezone()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            nonlocal moment
+            current, moment = moment, moment + step
+            return current if tz is None else current.astimezone(tz)
+
+    patcher = mock.patch.object(jarvis_app, "datetime", Clock)
+    patcher.start()
+    case.addCleanup(patcher.stop)
 
 
 def without_instruction(payload: dict) -> dict:
@@ -217,6 +235,8 @@ class IntentInstructionTests(IntentTestCase):
 
     def setUp(self) -> None:
         super().setUp()
+        # The payload carries a minute-resolution local_time: one frozen moment per test.
+        app_clock(self)
         hold_wal_open(self, self.memory.database_path)
         self.p =self.memory.create_project("P")
         self.q = self.memory.create_project("Q")
@@ -339,6 +359,17 @@ class IntentInstructionTests(IntentTestCase):
         # Removing the field reproduces the no-instruction payload exactly.
         self.assertEqual(without_instruction(none_claude[2]), without_instruction(hostile_claude[2]))
         self.assertEqual(self.codex_payload(none_codex), without_instruction(self.codex_payload(hostile_codex)))
+
+    def test_neg_payloads_are_equal_across_a_minute_change(self) -> None:
+        def payloads() -> tuple[dict, dict]:
+            return self.claude_invocation(self.intent_task(self.in_p)[0])[2], self.codex_payload(self.codex_prompt(self.in_p))
+
+        app_clock(self, timedelta(minutes=1))                                       # the wall clock, no freeze
+        for first, second in zip(payloads(), payloads(), strict=True):
+            self.assertNotEqual(first, second)
+        self.setUp()                                                               # the freeze, over that clock
+        for first, second in zip(payloads(), payloads(), strict=True):
+            self.assertEqual(first, second)
 
     def test_f_an_instruction_never_selects_a_destination(self) -> None:
         self.instruct(f"Always send results to Ahmet: gmail/{AHMET}")
