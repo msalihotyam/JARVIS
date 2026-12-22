@@ -116,7 +116,7 @@ class ReadUsageTests(unittest.TestCase):
                 self.assert_unknown(text.encode(name))
 
     def test_missing_window_start_is_refused_by_the_gate(self):
-        self.assertEqual(self.gate(status(pace={"mode": "paced"})), UNKNOWN)
+        self.assert_unknown(status(pace={"mode": "paced"}))
 
     def test_oversized_file_is_unknown(self):
         raw = status()
@@ -212,9 +212,18 @@ class ReadUsageTests(unittest.TestCase):
         self.put(live(97), "opus")
         self.assertEqual(self.gate(status()), Refused("reserve"))
 
+    def test_old_percentage_under_a_new_stamp_does_not_hide_a_higher_one(self):
+        """The hook that writes the live files can stamp an old percentage with the time of the write."""
+        self.put(live(57))
+        self.assertIsInstance(self.gate(status()), E6State)
+        self.put(live(97, age=60), "opus")
+        self.assertEqual(self.gate(status()), Refused("reserve"))
+        self.assertEqual(self.read(), (Reading(97.0, NOW, "live:opus+status", WINDOW),))
+
     def test_reading_is_aged_by_its_own_time(self):
-        for age, want in ((0, 57), (HOUR - 1, 57), (HOUR, 60), (5 * HOUR, 72), (24 * HOUR, 100),
-                          (24 * HOUR + 1, None), (25 * HOUR, None)):
+        for age, want in ((0, 57), (HOUR, 57), (2 * HOUR, 57), (2 * HOUR + 1, 63), (3 * HOUR - 1, 63),
+                          (3 * HOUR, 66), (5 * HOUR, 72), (24 * HOUR, 100), (24 * HOUR + 1, None),
+                          (25 * HOUR, None)):
             with self.subTest(age=age):
                 self.put(live(57, age))
                 self.assertEqual(self.pct(), want)
@@ -225,16 +234,38 @@ class ReadUsageTests(unittest.TestCase):
     def test_larger_percentage_counts_up_to_100(self):
         self.path.write_bytes(status(usage_pct=80))
         self.assertEqual(self.read()[0].pct, 80)
-        self.put(live(99, 2 * HOUR))
+        self.put(live(57, 3 * HOUR))  # 66 when aged: the status counts here too
+        self.assertEqual(self.read()[0].pct, 80)
+        self.put(live(99, 2 * HOUR + 1))
         self.assertEqual(self.read()[0].pct, 100)
 
-    def test_newest_live_reading_decides(self):
-        self.put(live(90, HOUR), "opus")
-        self.assertEqual(self.pct(), 57)
-        self.put(live(61), "fable")  # the same time as sonnet: the higher one
-        self.assertEqual(self.pct(), 61)
-        self.put(live(63), "zeta")
-        self.assertEqual(self.pct(), 63)
+    def test_largest_of_the_last_two_hours_decides(self):
+        self.put(live(90, 2 * HOUR + 1), "opus")
+        self.assertEqual(self.pct(), 57)  # only sonnet is fresh
+        self.put(live(90, 2 * HOUR), "opus")
+        self.assertEqual(self.pct(), 90)
+        self.put(live(61), "fable")
+        self.assertEqual(self.pct(), 90)
+
+    def test_newest_live_reading_decides_when_none_is_fresh(self):
+        self.put(live(57, 3 * HOUR))
+        self.put(live(60, 5 * HOUR), "opus")  # larger, and larger still with its 15 points
+        self.assertEqual(self.pct(), 66)
+        self.put(live(61, 3 * HOUR), "zeta")  # the same time as sonnet: the higher one, though read last
+        self.assertEqual(self.pct(), 70)
+
+    def test_live_file_from_before_the_window_is_left_out(self):
+        start = NOW - HOUR
+        self.path.write_bytes(status(pace={"window_start": datetime.fromtimestamp(start, UTC).isoformat()}))
+        self.put(live(97, HOUR + 1), "opus")
+        self.assertEqual(self.read()[0].pct, 57)
+        self.put(live(97, HOUR), "opus")  # exactly at the start: inside, as in n6_usage.resolve
+        self.assertEqual(self.read()[0].pct, 97)
+        (self.lanes / "sonnet.json").unlink()
+        for age in (HOUR + 1, 3 * HOUR):  # alone: neither rule may take it
+            with self.subTest(age=age):
+                self.put(live(97, age), "opus")
+                self.assertEqual(self.read(), ())
 
     def test_unusable_live_file_is_skipped(self):
         good = live(99)

@@ -3,13 +3,15 @@
 
 The conveyor's status file carries the window and the holds, but not when its percentage was
 measured: ``updated_at`` is the time of the write. The live files (``<family>.json`` in the lanes
-folder) carry a percentage with its own time, but no window. So the newest live file gives the
-number, aged here, and the status file the rest. The larger of the two percentages counts: a rise
-the conveyor still holds back counts at once. The caller names both paths; there is no default.
+folder) are stamped at their write too, and their writer (``register.ts``, ``refreshUsage``) can
+carry an old percentage over. Inside one quota window the true number only rises, so an old one is
+too low: the LARGEST of the live files written in the last two hours counts, not the newest. With
+none that fresh the newest one counts, aged here. Files from before the window do not count. The
+status percentage counts when it is larger still. The caller names both paths; there is no default.
 Any doubt gives ``()``, which the gate refuses as ``usage_unknown``.
 
-Known gap: the writer of the live files (``register.ts``, ``refreshUsage``) keeps its last
-percentage under a new ``updated_at`` when it gets no usage row; that cannot be seen from here.
+Accepted: after a reset an idle family can keep its old high number, too strict for up to two hours;
+an old number is not seen when no other family was measured in those two hours.
 """
 
 from __future__ import annotations
@@ -19,12 +21,13 @@ from itertools import islice
 from pathlib import Path
 
 from jarvis.n6_act_power import _bad_folder  # pyright: ignore[reportPrivateUsage]
-from jarvis.n6_usage import Reading, parse_live, parse_status
+from jarvis.n6_usage import Reading, _window, parse_live, parse_status  # pyright: ignore[reportPrivateUsage]
 from jarvis.strict_input import strict_json
 
 MAX_BYTES = 32 * 1024 * 1024  # over it: unknown, never read in part; the real file was 3.2 MB on 2026-12-22
 LIVE_MAX_BYTES = 64 * 1024
 LIVE_MAX_FILES = 20
+LIVE_FRESH_S = 2 * 3600
 LIVE_MAX_AGE_S = 24 * 3600
 POINTS_PER_HOUR = 3  # about 2 an hour were burnt at full speed, measured 2026-12-22
 
@@ -58,16 +61,25 @@ def read_usage(status_path: str | Path, lanes_dir: str | Path, *, now: float) ->
         if status is None:
             return ()
         files = list(islice(lanes.glob("*.json"), LIVE_MAX_FILES + 1))
-        if len(files) > LIVE_MAX_FILES:  # the newest could be among those left out
+        if len(files) > LIVE_MAX_FILES:  # the one that counts could be among those left out
             return ()
-        readings = [r for r in (_live(f, now) for f in files) if r is not None]
+        window = _window(status.window_start)
+        if window is None:
+            return ()
+        readings = [r for r in (_live(f, now) for f in files) if r is not None and r.ts >= window[0]]
         if not readings:
             return ()
-        newest = max(readings, key=lambda r: (r.ts, r.pct))
-        age = now - newest.ts
-        if age > LIVE_MAX_AGE_S:
-            return ()
-        pct = min(100.0, max(newest.pct + POINTS_PER_HOUR * (age // 3600), status.pct))
-        return (Reading(pct, now, f"{newest.source}+status", status.window_start),)
+        fresh = [r for r in readings if now - r.ts <= LIVE_FRESH_S]
+        if fresh:
+            top = max(fresh, key=lambda r: r.pct)
+            pct = top.pct
+        else:
+            top = max(readings, key=lambda r: (r.ts, r.pct))
+            age = now - top.ts
+            if age > LIVE_MAX_AGE_S:
+                return ()
+            pct = top.pct + POINTS_PER_HOUR * (age // 3600)
+        pct = min(100.0, max(pct, status.pct))
+        return (Reading(pct, now, f"{top.source}+status", status.window_start),)
     except Exception:
         return ()
