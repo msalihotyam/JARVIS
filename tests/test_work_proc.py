@@ -707,7 +707,10 @@ class SnapshotTest(Tmp):
         return code, job_sources.read_work_report(self.report)["end"]
 
     def row(self):
-        return work_card.read_snapshot(self.file, run_id="r", job_id="work_run-1", now=datetime.now(timezone.utc),
+        # read at the file's own write time (plus the file-time granularity), so the row's age is still checked
+        written = self.file.stat().st_mtime + 1 if self.file.is_file() else NOW.timestamp()
+        return work_card.read_snapshot(self.file, run_id="r", job_id="work_run-1",
+                                       now=datetime.fromtimestamp(written, timezone.utc),
                                        max_age_s=86400, redact=real_redact)
 
     def seen(self):
@@ -827,7 +830,7 @@ class SnapshotTest(Tmp):
         def lose():
             before.append(self.file.read_bytes())
             self.move(StepState.RUNNING)
-            later = time.time() + work_proc.DRIVER_TTL_S + 1
+            later = 4e9  # year 2096: past the expiry of any lease the child holds
             self.assertIsNotNone(n6_lease.acquire(self.leases / "r.json", "other", "r", 60.0, later))
         self.assertEqual(self.run_child(lose), (0, "done"))
         self.assertEqual(self.file.read_bytes(), before[0])
