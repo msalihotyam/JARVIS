@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_n6_act_push.AcceptanceTests": 30.0, "tests.test_n6_act_push.ClaimTests": 0.1, "tests.test_n6_act_push.NegativeTests": 90.0, "tests.test_n6_act_push.NotWiredTests": 0.3}}
+{"version": 1, "classes": {"tests.test_n6_act_push.AcceptanceTests": 30.0, "tests.test_n6_act_push.ClaimTests": 0.1, "tests.test_n6_act_push.NegativeTests": 90.0, "tests.test_n6_act_push.NotWiredTests": 0.3, "tests.test_n6_act_push.NothingToFindTests": 60.0}}
