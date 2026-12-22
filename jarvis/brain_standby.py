@@ -6,6 +6,7 @@ rest never switch (a refused or unknown outcome is never re-run elsewhere). Both
 except a standby security_stop or cancelled, which is surfaced (BRAINSTANDBY1FIX: a bait stop is never masked).
 The standby is only built at start (no ask, no session, no tokens) until a switch uses it. Never raises.
 A stop recorded during the turn before the switch returns cancelled and never starts the standby (BRAINSTANDBY1FIX2).
+drop_session drops both ports' sessions, also when it comes in the middle of a turn (BRAINTOPIC1).
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ class BrainStandby:
         self._lock = threading.Lock()  # one turn at a time across both ports: the two never run together
         cancels = [c for c in (getattr(getattr(p, "_runner", None), "cancel", None) for p in (primary, standby))
                    if callable(c)]
+        self._topic = object()  # replaced by every drop, so ask() sees a drop that came during its turn
         self._runner = _Cancel(cancels) if cancels else None  # job_sources.BrainTurns reads port._runner.cancel
 
     def __getattr__(self, name):  # dora_reason and the rest stay the primary's (a standby dora is never surfaced)
@@ -62,12 +64,24 @@ class BrainStandby:
                 pass
         return Counters(*total)
 
+    def drop_session(self):
+        """True only when both ports dropped their session; a port that raises never keeps the other's. Never raises."""
+        self._topic = object()  # first: a turn that ends during the two calls below drops again
+        done = True
+        for one in (self.primary, self.standby):
+            try:
+                done = one.drop_session() is True and done
+            except Exception:  # noqa: BLE001 - a drop never raises; False tells the caller
+                done = False
+        return done
+
     def screen(self, text):
         return self.primary.screen(text)
 
     def ask(self, packet, entry=""):
         if not self._lock.acquire(blocking=False):
             return Failure("busy", FAILURES["busy"], self.counters())
+        topic = self._topic
         try:
             if self._runner is not None:
                 self._runner.stopped.clear()  # under the turn lock: a busy ask never clears a pending stop
@@ -84,6 +98,8 @@ class BrainStandby:
                 return second
             return first
         finally:
+            if self._topic is not topic:
+                self.drop_session()  # a standby started after the drop has stored the old topic's packet
             self._lock.release()
 
     def _call(self, port, packet, entry):

@@ -182,6 +182,63 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(runner.calls[1][0], ("brain", TOOLS), bad)
 
 
+class DropTests(unittest.TestCase):
+    """BRAINTOPIC1: after drop_session() no ask resumes a session from before the drop."""
+
+    FRESH = ("brain", TOOLS)
+
+    def test_drop_during_running_turn_does_not_restore_old_session(self):
+        for before in ((), (ok(session="s-1"),)):  # a fresh and a resumed running turn
+            with self.subTest(resumed=bool(before)):
+                port, runner, _ = make(*before, lambda: port.drop_session() and ok(b"old", session="s-1"),
+                                       ok(session="s-2"), ok(session="s-2"))
+                for _step in before:
+                    port.ask("a")
+                self.assertEqual(port.ask("running").text, "old")  # the running turn still answers
+                port.ask("new topic")
+                port.ask("same topic")
+                self.assertEqual([c[0] for c in runner.calls[-2:]], [self.FRESH, ("brain", "--resume", "s-2", TOOLS)])
+
+    def test_failed_turn_after_drop_does_not_resume_old_id(self):
+        for packet, steps in (("b", (RuntimeError(),)), ("b", ((1, b"", "s-1", False),)), ("", ())):
+            with self.subTest(packet=packet, steps=steps):
+                port, runner, _ = make(ok(session="s-1"), *steps, ok())
+                port.ask("a")
+                port.drop_session()
+                self.assertIsInstance(port.ask(packet), Failure)
+                self.assertIsInstance(port.ask("c"), Reply)
+                self.assertEqual({c[0] for c in runner.calls}, {self.FRESH})
+
+    def test_next_ask_after_drop_has_no_resume_id(self):
+        port, runner, _ = make(ok(session="s-1"), ok(session="s-2"))
+        port.ask("a")
+        self.assertIs(port.drop_session(), True)
+        port.ask("b")
+        self.assertEqual(runner.calls[1][0], self.FRESH)
+
+    def test_drop_before_the_runner_starts_drops_that_turn_too(self):
+        port, runner, clock = make(ok(session="s-1"), ok())
+        dropped = []
+
+        def tick():
+            if not dropped:
+                dropped.append(port.drop_session())
+            return clock.now
+        port._clock = tick
+        port.ask("old topic")
+        port.ask("new topic")
+        self.assertEqual((dropped, runner.calls[1][0]), ([True], self.FRESH))
+
+    def test_a_drop_resets_the_count_and_is_not_a_rotation(self):
+        port, runner, _ = make(ok(b"x" * 900, session="s-1"), ok(session="s-2"), ok(), context_limit=1000)
+        port.ask("a")
+        port.drop_session()
+        port.ask("b")
+        reply = port.ask("c")
+        self.assertEqual(runner.calls[2][0], ("brain", "--resume", "s-2", TOOLS))
+        self.assertEqual(reply.counters.rotations, 0)
+
+
 class OutputTests(unittest.TestCase):
     def check_failure(self, step, code, limit=30.0):
         port, _, _ = make(step, limit=limit)

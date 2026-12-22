@@ -229,6 +229,7 @@ class BrainPort:
         self._lock = threading.Lock()
         self._session = None
         self._used = 0  # characters sent and received in the current session
+        self._topic = self._kept = object()  # current topic, and the topic the stored session belongs to
         self._turns = self._rotations = self._failures = 0
         self._seconds = 0.0
         self._deny = _UNLOADED  # loaded on the first gated ask, under the ask lock
@@ -255,6 +256,14 @@ class BrainPort:
         finally:
             self._lock.release()
 
+    def drop_session(self):
+        """BRAINTOPIC1: the next ask starts a fresh session; always True. Safe from any thread, never waits for a turn.
+
+        A turn already running finishes, but its session is not resumed: only the turn thread writes the session,
+        so this one assignment cannot be undone by it."""
+        self._topic = object()
+        return True
+
     def screen(self, text):
         """N5DORAGATE1FIX: True only when the Dora screen passes text (always while DORA_GATE is off); never raises.
 
@@ -272,6 +281,7 @@ class BrainPort:
             return False
 
     def _ask(self, packet, entry):
+        topic = self._topic  # first: a drop at any later point of this turn also drops this turn's session
         if type(packet) is not str or not packet.strip():
             raise _Bad("bad_packet")
         try:
@@ -287,6 +297,8 @@ class BrainPort:
         # Finite, above zero, not bool; "not 0 < x" refuses NaN; an int past float range is refused too.
         if type(limit) not in (int, float) or not 0 < limit <= sys.float_info.max:
             raise _Bad("bad_limit")
+        if self._kept is not topic:  # dropped since it was stored; before the rotation rule, so not a rotation
+            self._session, self._used = None, 0
         if self._session is not None:
             verdict = talk_rotate.decide(self._used, self._context_limit)
             # A refusal from the rotation rule rotates too: fail closed.
@@ -312,7 +324,7 @@ class BrainPort:
         text, needs_you, session_id, cli, outputs = result
         if type(session_id) is str and re.fullmatch(SESSION_ID, session_id, re.ASCII) is not None:
             # A resumed turn keeps its count even if the id changes, so rotation still fires.
-            self._session, self._used = session_id, used + len(packet) + len(text)
+            self._session, self._used, self._kept = session_id, used + len(packet) + len(text), topic
         return Reply(text, needs_you, self.counters(), cli, outputs)
 
     def _screen(self, packet):

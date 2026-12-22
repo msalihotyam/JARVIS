@@ -10,6 +10,7 @@ from jarvis.brain_port import FAILURES, Counters, Failure, Reply
 from jarvis.brain_standby import SWITCH_ON, BrainStandby
 from jarvis.face import local_service as ls
 from jarvis.face import net_server, port, service_config, service_host, wire
+from tests import test_brain_port as ports
 from tests.test_face_host_feed import NOW
 from tests.test_face_host_parity import Transcriber, _speaking_tts
 from tests.test_face_net_server import TAIL, FakeConn, req
@@ -235,6 +236,70 @@ class RaceTests(unittest.TestCase):
         thread.join(5)
         self.assertEqual(out[0].text, "slow-standby")
         self.assertFalse(both._lock.locked())  # released: the next turn runs
+
+
+class DropTests(unittest.TestCase):
+    """BRAINTOPIC1: a drop reaches both real ports, also from the middle of a turn."""
+
+    def test_standby_drop_reaches_both_ports(self):
+        exit_ = (1, b"", None, False)
+        primary, first, _ = ports.make(exit_, ports.ok(session="p-1"), exit_)
+        standby, second, _ = ports.make(ports.ok(session="s-1"), ports.ok())
+        both = BrainStandby(primary, standby)
+        both.ask("one")  # the standby holds s-1
+        both.ask("two")  # the primary holds p-1
+        self.assertIs(both.drop_session(), True)
+        self.assertEqual(type(both.ask("new topic")), Reply)
+        self.assertEqual((first.calls[2][0], second.calls[1][0]), (("brain", ports.TOOLS),) * 2)
+
+    def test_a_drop_while_the_primary_fails_also_drops_the_standby_session_of_that_turn(self):
+        exit_ = (1, b"", None, False)
+        primary, _, _ = ports.make(lambda: both.drop_session() and exit_, exit_)
+        standby, runner, _ = ports.make(ports.ok(b"old", session="s-1"), ports.ok())
+        both = BrainStandby(primary, standby)
+        self.assertEqual(both.ask("old topic").text, "old")  # the running turn is still completed
+        both.ask("new topic")
+        self.assertEqual(runner.calls[1][0], ("brain", ports.TOOLS))
+        self.assertFalse(both._lock.locked())
+
+    def test_race_a_turn_that_ends_inside_the_drop_calls_is_dropped_too(self):
+        exit_ = (1, b"", None, False)
+        inside, ended = threading.Event(), threading.Event()  # the timeouts only bound a hang
+
+        def fail_during_drop():
+            dropper.start()
+            inside.wait(30)
+            return exit_
+
+        primary, _, _ = ports.make(fail_during_drop, exit_)
+        standby, runner, _ = ports.make(ports.ok(b"old", session="s-1"), ports.ok())
+        real = standby.drop_session
+
+        def slow():
+            real()
+            if not inside.is_set():  # only the dropper's own call: both ports are dropped, the turn still runs
+                inside.set()
+                ended.wait(30)
+            return True
+
+        standby.drop_session = slow
+        both = BrainStandby(primary, standby)
+        dropper = threading.Thread(target=both.drop_session, daemon=True)
+        both.ask("old topic")
+        ended.set()
+        dropper.join(30)
+        both.ask("new topic")
+        self.assertEqual(runner.calls[1][0], ("brain", ports.TOOLS))
+
+    def test_a_port_that_cannot_drop_is_false_and_never_keeps_the_other(self):
+        for bad_first in (True, False):
+            for bad in (lambda: 1 / 0, lambda: None):
+                with self.subTest(bad_first=bad_first):
+                    hit, broken, good = [], FakePort(), FakePort()
+                    broken.drop_session, good.drop_session = bad, lambda: hit.append(1) or True
+                    both = BrainStandby(*((broken, good) if bad_first else (good, broken)))
+                    self.assertIs(both.drop_session(), False)
+                    self.assertEqual(hit, [1])
 
 
 class SurfaceTests(unittest.TestCase):
