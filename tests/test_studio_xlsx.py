@@ -854,6 +854,12 @@ class ManifestGateTests(unittest.TestCase):
         with mock.patch.object(studio_xlsx, "_refuse_doctype", lambda *a: None):  # the entity event alone
             self.refused(xlsx_bytes({"[Content_Types].xml": entity + content_types()}), "not_xlsx:dtd")
 
+    def test_load_refuses_a_nested_manifest_record(self):  # XLSXLOAD1FIX: the lost depth check
+        for inner in ('<Override PartName="/xl/a.xml" ContentType="application/xml"/>', "<b/>"):
+            with self.subTest(inner=inner):
+                nested = '<Default Extension="zz" ContentType="application/xml">%s</Default>' % inner
+                self.refused(xlsx_bytes({"[Content_Types].xml": content_types(nested)}), "not_xlsx:content_types")
+
     def test_load_bounds_manifest_size(self):
         with mock.patch.object(studio_xlsx, "MAX_MANIFEST", 10):
             self.refused(xlsx_bytes(), "too_large:manifest")

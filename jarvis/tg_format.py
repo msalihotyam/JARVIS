@@ -92,8 +92,10 @@ def _parse(s, room, nested):
         if ch == "`":
             run = _TICKS.match(s, i).end() - i  # no copy of the tail: linear
             if nested:  # Telegram: bold/italic may not contain code or pre
-                emit(s[i:i + run])
-                i += run
+                end = _fence_end(s, i) if run >= 3 else _code_end(s, i)
+                end = i + run if end == -1 else end
+                emit(s[i:end])  # the whole span stays literal, markup inside included
+                i = end
                 continue
             if run >= 3:
                 end = _fence_end(s, i)

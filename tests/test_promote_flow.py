@@ -163,6 +163,20 @@ class TwoWritersTest(unittest.TestCase):
         last = self.b.execute("SELECT MAX(id) FROM cmd_shape_events").fetchone()[0]
         self.assertIs(pf._ask_at(self.b, KEY, last), True)
 
+    def test_a_row_factory_without_index_access_is_false_not_a_raise(self):
+        self.a.row_factory = lambda cur, row: {d[0]: v for d, v in zip(cur.description, row)}
+        self.assertEqual([self.note_a() for _ in range(ps.N)], [False] * ps.N)
+        self.a.row_factory = None
+        self.assertEqual(ps.count_since_revoke(self.a, KEY), ps.N)
+
+    def test_a_row_factory_with_a_non_int_count_is_false_not_a_raise(self):
+        self.ok(ps.N)
+        last = self.b.execute("SELECT MAX(id) FROM cmd_shape_events").fetchone()[0]
+        self.a.row_factory = lambda cur, row: [str(v) for v in row]
+        self.assertIs(pf._ask_at(self.a, KEY, last), False)
+        self.a.row_factory = None
+        self.assertIs(pf._ask_at(self.a, KEY, last), True)
+
     def test_reset_after_our_row_cancels_the_ask(self):
         for reset in ("rejected", "approved_failed", "revoked"):
             self.ok(ps.N - 1)

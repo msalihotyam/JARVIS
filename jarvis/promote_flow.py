@@ -51,7 +51,7 @@ _STREAK_UP_TO = (
 def _ask_at(conn, key, row_id) -> bool:
     """True when our row is the Nth or later approved_ok of a streak still unbroken and the key is not promoted."""
     try:
-        row = conn.execute(_STREAK_UP_TO, (key, row_id, key)).fetchone()
+        count = conn.execute(_STREAK_UP_TO, (key, row_id, key)).fetchone()[0]  # a caller's row_factory may refuse [0]
     except Exception:
         return False
-    return row is not None and row[0] >= promote_store.N and not promote_store.is_promoted(conn, key)
+    return type(count) is int and count >= promote_store.N and not promote_store.is_promoted(conn, key)

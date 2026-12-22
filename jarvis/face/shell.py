@@ -127,7 +127,7 @@ class FileStore:
             tmp.unlink(missing_ok=True)   # a leftover, even a link, is removed and never written through
             with tmp.open("x", encoding="utf-8") as f:   # "x" = exclusive create, refuses a link planted meanwhile
                 f.write(json.dumps(_card(card)))
-            tmp.replace(path)   # atomic: a reader sees the old or the new record, never a torn one
+            tmp.replace(path)   # atomic: never a torn record; a Windows reader or handle racing it fails to the default card or drops this save, the next save retries
             # shortcut: one fixed temp name assumes one FileStore writer per root (true today); unique names if a second writer appears.
         except (OSError, ValueError):
             pass

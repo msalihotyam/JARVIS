@@ -145,7 +145,7 @@ def _seconds(raw: str | None) -> float | None:
         value = float(raw) if raw is not None else None
     except ValueError:
         return None
-    return value if value is not None and math.isfinite(value) and value >= 0 else None
+    return abs(value) if value is not None and math.isfinite(value) and value >= 0 else None  # abs: -0.0
 
 
 def _non_finite(raw: str | None) -> bool:

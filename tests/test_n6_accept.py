@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.adversarial import HOSTILE_JSON, HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each, narrow_stdout
+from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each, narrow_stdout
 
 ROOT = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location("n6_accept", ROOT / "scripts" / "n6_accept.py")
@@ -250,6 +250,16 @@ class N6AcceptRunLogTests(_Root):
         self.assertEqual([rows[k][5] for k in ("D2", "D3", "D4")], ["-", "-", "-"])
         self.assertIn("count=4 unreadable=0", total)
         self.assertIn("duration_not_measurable=3", total)
+
+    def test_hostile_numbers_never_measure(self):
+        def check(value):
+            self.notes(note("L1", "pass", marks=f" [conveyor_s={value}] [n6_s=1.0]"))
+            self.passes(pass_line(RUN_A), exit_line(RUN_A, value))
+            rows, total = self.rows()
+            cell = rows["L1"][5] if "L1" in rows else "-"  # a non-numeric marker is an unreadable row
+            self.assertRegex(cell, r"^(-|cv=\d+\.\d+ n6=1\.0)$")  # finite, never negative, never guessed
+            self.assertIn("runs=1" if type(value) is int else "runs=0", total)  # bool/float/str/None: no
+        each(self, HOSTILE_NUMBERS, check)
 
     def test_exit0_counts_only_runs_with_an_exit_line(self):
         self.notes(note("L1", "pass"))

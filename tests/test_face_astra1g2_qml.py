@@ -323,6 +323,7 @@ class CardTests(unittest.TestCase):
         self.assertEqual(DEFAULT, store.load_card())
         store.save_card(DOCKED)
         self.assertEqual(before, self.ring.read_bytes())
+        self.assertEqual(before, self.path.read_bytes())   # the link itself was not replaced either
         self.assertFalse(self.path.with_name("card.json.tmp").exists())
         with patch.object(Path, "lstat", return_value=fake_stat(0o100644, 10, 0x400)):
             self.assertEqual(DEFAULT, store.load_card())   # a junction or other reparse point

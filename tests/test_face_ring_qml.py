@@ -459,6 +459,11 @@ class RingStateTests(RingCase):
             ring.setProperty("size", side)
             pump(30)
             self.assertEqual((False, False), (ring.property("desk"), self.part(ring, "disc").isVisible()), side)
+        ring.setProperty("size", 40)  # under size_ring the disc clamps to the side
+        pump(30)
+        self.assertEqual((True, 40), (ring.property("desk"), self.part(ring, "disc").width()))
+        small = self.ring(28)  # the compact ring never draws the desk disc
+        self.assertEqual((False, False), (small.property("desk"), self.part(small, "disc").isVisible()))
 
 
 class RingNegativeTests(RingCase):

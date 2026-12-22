@@ -11,8 +11,8 @@ and message box are injectable; tests use fakes and never open, start or end a r
 A record is stale only when OpenProcess fails with ERROR_INVALID_PARAMETER or the pid has another
 creation time; any other failure (access denied, unreadable error or time, odd wait) is "belirsiz".
 
-Exit codes: 0 done, 2 argv, root or not Windows, 3 a record is invalid or belirsiz (nothing ended or
-started; after a terminate only an odd wait result gives 3), 4 a recorded
+Exit codes: 0 done, 2 argv, root or not Windows, 3 a record is invalid or belirsiz (the step that
+saw it ends or starts nothing; an earlier stop, spawn or terminate may already have run), 4 a recorded
 process is still alive after stop, 5 no live service after start, 6 the launcher or the shortcut
 script could not be started, 1 unexpected error. A non-zero exit started from a shortcut (pythonw,
 no console) also shows one message box with the last line.

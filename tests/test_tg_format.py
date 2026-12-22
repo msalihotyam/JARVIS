@@ -105,7 +105,7 @@ class TgFormatTests(unittest.TestCase):
         # every failed opener used to rescan to the end of the line (quadratic, ~16x here); 4x text
         # must cost < 6x work; both sizes are past the 100-entity cap
         units = ("_a", " _a", "(_a", "*a**", "* ", "*", "**a ", "`a", "``` _", '{"snake_key": "x_y", ',
-                 "**x " + "_a" * 40 + " x** ")
+                 "**x " + "_a" * 40 + " x** ", "**x " + "`a `` " * 20 + "x** ")
         for unit in units:
             short = unit * (2000 // len(unit) + 1)
             long = unit * (8000 // len(unit) + 1)
@@ -177,6 +177,11 @@ class TgFormatTests(unittest.TestCase):
         plain, ents = to_entities("**a `b` c**")
         self.assertEqual(plain, "a `b` c")
         self.assertEqual(ents, [ent("bold", 0, 7)])
+        self.assertEqual(to_entities("**a `*b*` c**"), ("a `*b*` c", [ent("bold", 0, 9)]))
+        self.assertEqual(to_entities("*x ```_y_``` z*"), ("x ```_y_``` z", [ent("italic", 0, 13)]))
+        # an unclosed tick or fence inside bold/italic is plain text; markup after it still counts
+        self.assertEqual(to_entities("**a ` *b* c**"), ("a ` b c", [ent("bold", 0, 7), ent("italic", 4, 1)]))
+        self.assertEqual(to_entities("*x ``` _y_ z*"), ("x ``` y z", [ent("italic", 0, 9), ent("italic", 6, 1)]))
         # a closing marker inside a code span does not close the bold
         plain, ents = to_entities("**x `y**z` w**")
         self.assertEqual(plain, "x `y**z` w")
