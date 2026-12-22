@@ -286,234 +286,107 @@ class RunTest(unittest.TestCase):
                         | {"skipped:" + r for r in ("input", "envelope", "send", "timeout", "bad_reply", "ledger")})
 
 
-OWNED_SPEC = ("GOAL: x\nOwned files:\n  scripts/a.py\n  tests/test_a.py\n  tests/test_b.py (impact)\n"
-              "  build/reports/X1.md (new)\nREPORT: build/reports/X1.md\n")
-OWNED_LINE = "Owned files: scripts/a.py, tests/test_a.py (new), build/reports/X1.md (new). Anything else -> STOP (C2).\n"
+ROW_FILES = ["scripts/a.py", "tests/test_a.py", "build/reports/X1.md"]  # a backlog row's "files" list
 LANE_NOTE = "build/reports/X1.md (lane report; gitignored, so git cannot list it)"  # the conveyor's stat line
 
 
 class OwnedCheckTest(unittest.TestCase):
-    """PRESCREENIMPACT1: check 3 lets (impact) owned files and the lane report stay unchanged; never loosens."""
+    """PRESCREENIMPACT1RLFIX3: check 3 knows the owned files from the backlog row only; its one alarm is a changed
+    file outside them."""
 
-    def _run(self, spec, stat, report="rep", reply=PASS):
-        return ps.run(spec, report, stat, "chain_verify: ok", send=FakeSend(reply), ledger=FakeLedger())
+    def _run(self, files, stat, spec="spec", report="rep", reply=PASS, tier="T1"):
+        return ps.run_tier(spec, report, stat, "chain_verify: ok", tier=tier, send=FakeSend(reply), ledger=FakeLedger(),
+                           files=files)[0]
 
-    def test_neg_changed_file_outside_owned_still_fails(self):
-        for spec in (OWNED_SPEC, OWNED_LINE):
-            got = self._run(spec, "scripts/a.py\ntests/test_a.py\nscripts/other.py\n" + LANE_NOTE)
-            self.assertEqual(got.status, "fix")
-            self.assertEqual(got.items, (("3. owned_files (deterministic)", "changed, not owned: scripts/other.py"),))
+    def test_neg_changed_file_outside_the_row_fails(self):
+        for tier in ("T1", "T2"):
+            with self.subTest(tier):
+                got = self._run(ROW_FILES, "scripts/a.py\nscripts/other.py\n" + LANE_NOTE, tier=tier)
+                self.assertEqual(got, ps.Verdict("fix", (("3. owned_files (deterministic)",
+                                                          "changed, not owned: scripts/other.py"),)))
 
-    def test_neg_unchanged_noncode_owned_without_reason_fails(self):
-        spec = OWNED_SPEC.replace("  scripts/a.py\n", "  scripts/a.py\n  docs/notes.md\n")
-        got = self._run(spec, "scripts/a.py\n" + LANE_NOTE)
+    def test_neg_alarm_also_after_the_haiku_fallback(self):
+        send = TierSend(Budget("day cap"))
+        got = ps.run_tier("s", "r", "scripts/other.py", "p", tier="T2", send=send, ledger=FakeLedger(), budget_error=Budget,
+                          files=ROW_FILES)
+        self.assertEqual([r.model for r in send.calls], [SONNET, HAIKU])
+        self.assertEqual((got[0].status, got[1]), ("fix", "day cap"))
+
+    def test_unchanged_owned_file_is_no_alarm(self):  # F1: no reason line is read, in either direction
+        for report in ("rep", "UNTOUCHED OWNED FILES: tests/test_a.py (why); x.md", "NOT UNTOUCHED OWNED: tests/test_a.py was edited",
+                       "Example: UNTOUCHED OWNED: tests/a.py - x"):
+            with self.subTest(report):
+                self.assertEqual(self._run(ROW_FILES, "scripts/a.py", report=report), ps.Verdict("pass", ()))
+        self.assertEqual(ps.owned_check(ROW_FILES, ""), [])
+        self.assertEqual(ps.owned_check(ROW_FILES + ["dev/pack/", "tests/x*.py"], "scripts/a.py"), [])
+
+    def test_neg_report_text_never_clears_a_changed_file(self):
+        got = self._run(ROW_FILES, "scripts/other.py", report="UNTOUCHED OWNED: scripts/other.py - x")
         self.assertEqual(got.status, "fix")
-        self.assertEqual(got.items[-1][1], "owned, unchanged, no UNTOUCHED OWNED line: docs/notes.md; "
-                                           "owned, unchanged, no UNTOUCHED OWNED line: tests/test_a.py")
-        reason = "UNTOUCHED OWNED: docs/notes.md - nothing to say\nUNTOUCHED OWNED: tests\\test_a.py - covered"
-        self.assertEqual(self._run(spec, "scripts/a.py", report=reason), ps.Verdict("pass", ()))
-        # a reason line for another path does not clear it
-        self.assertEqual(self._run(spec, "scripts/a.py\ntests/test_a.py", report="UNTOUCHED OWNED: x.md").status, "fix")
 
-    def test_impact_owned_unchanged_passes(self):
-        self.assertEqual(self._run(OWNED_SPEC, "scripts/a.py\ntests/test_a.py\n" + LANE_NOTE), ps.Verdict("pass", ()))
-        self.assertEqual(self._run(OWNED_SPEC, "scripts\\a.py | 3 ++-\ntests\\test_a.py | 1 +\n 2 files changed"),
-                         ps.Verdict("pass", ()))
-        self.assertEqual(ps.owned_check(OWNED_SPEC, "", "scripts/a.py\ntests/test_a.py\ntests/test_b.py"), [])
+    def test_names_without_a_known_suffix_are_owned(self):  # F2
+        names = [".gitignore", "LICENSE", "dev/n6/acceptance/SHA256SUMS", "a,b.py", "dev/(impact)/y.py"]
+        self.assertEqual(ps.owned_check(names, "\n".join(names)), [])
+        for name in names[:3]:
+            with self.subTest(name):
+                self.assertEqual(ps.owned_check(ROW_FILES, name), ["changed, not owned: " + name])
 
-    def test_own_report_path_unchanged_passes(self):
-        for spec in (OWNED_SPEC, OWNED_LINE):
-            self.assertEqual(ps.owned_check(spec, "", "scripts/a.py\ntests/test_a.py"), [])
-            self.assertEqual(ps.owned_check(spec, "", "scripts/a.py\ntests/test_a.py\n" + LANE_NOTE), [])
+    def test_prompt_text_is_not_read(self):  # F2, F3: neither to own a file nor to require one
+        spec = "Owned files: scripts/other.py, C:\\temp\\x.py, /tmp/, .gitignore (impact), a.py,b.py. Anything else -> STOP (C2).\n"
+        self.assertEqual(self._run(ROW_FILES, "scripts/a.py", spec=spec), ps.Verdict("pass", ()))
+        self.assertEqual(self._run(ROW_FILES, "scripts/other.py", spec=spec).items[-1][1], "changed, not owned: scripts/other.py")
+        self.assertEqual(self._run(None, "scripts/z.py", spec=spec), ps.Verdict("pass", ()))
 
-    def test_neg_only_an_untouched_owned_line_is_a_reason(self):  # CLREV-PS F1a
-        for line in ("FILES: scripts/a.py, tests/test_a.py", "tests/test_a.py - no change needed", "UNTOUCHED: tests/test_a.py",
-                     "OWNED: tests/test_a.py"):
-            with self.subTest(line):
-                self.assertEqual(ps.owned_check(OWNED_SPEC, line, "scripts/a.py"),
-                                 ["owned, unchanged, no UNTOUCHED OWNED line: tests/test_a.py"])
+    def test_directory_and_star_entries(self):
+        files = ["dev/pack/", "tests/test_x*.py", "docs/*"]
+        self.assertEqual(ps.owned_check(files, "dev/pack/a.py\ndev/pack/sub/LICENSE\ntests/test_x_y.py\ndocs/a.md\ndocs/b/c.md"), [])
+        self.assertEqual(ps.owned_check(files, "dev/packs/a.py\ndev/pack.py\ntests/test_y.py\nxdocs/a.md"),
+                         ["changed, not owned: dev/pack.py", "changed, not owned: dev/packs/a.py",
+                          "changed, not owned: tests/test_y.py", "changed, not owned: xdocs/a.md"])
 
-    def test_neg_other_report_needs_the_conveyor_note(self):  # CLREV-PS F1b
-        for note in ("", " | 3 +++", " (new)", " (lane report)"):
-            with self.subTest(note):
-                self.assertEqual(ps.owned_check(OWNED_LINE, "", "scripts/a.py\ntests/test_a.py\nbuild/reports/OTHER.md" + note),
-                                 ["changed, not owned: build/reports/OTHER.md"])
+    def test_neg_exact_entry_owns_only_itself(self):
+        for path in ("scripts/a.pyi", "xscripts/a.py", "scripts/a.py/b", "a.py", "scripts"):
+            with self.subTest(path):
+                self.assertEqual(ps.owned_check(["scripts/a.py"], path), ["changed, not owned: " + path])
+        # without a '*' the other glob marks are plain characters
+        for entry, path in (("docs/a[1].md", "docs/a1.md"), ("docs/a?.md", "docs/ab.md")):
+            with self.subTest(entry):
+                self.assertEqual(ps.owned_check([entry], path), ["changed, not owned: " + path])
+                self.assertEqual(ps.owned_check([entry], entry), [])
 
-    def test_neg_reason_must_name_the_whole_path(self):  # CLREV-PS F2
-        spec = "Owned files: scripts/a.py, tests/a.py, CLAUDE.md.\n"
-        missing = [f"owned, unchanged, no UNTOUCHED OWNED line: {p}" for p in ("tests/a.py", "claude.md")]
-        for named in ("jarvis/tests/a.py", "jarvis\\tests\\a.py", "tests/a.pyi", "tests/a.py.json", "xtests/a.py", "docs/CLAUDE.md",
-                      "MYCLAUDE.md", "/tests/a.py", "tests/", "none", ""):
-            with self.subTest(named):
-                self.assertEqual(ps.owned_check(spec, f"UNTOUCHED OWNED: {named} - x", "scripts/a.py"), missing)
+    def test_durations_and_reports_always_allowed(self):
+        self.assertEqual(ps.owned_check(["scripts/a.py"], "scripts/test_durations.d/X1.json\nbuild/reports/OTHER.md\n" + LANE_NOTE), [])
+        # neg: the shared durations file and look-alike folders are not
+        for path in ("scripts/test_durations.json", "scripts/test_durations.dx/X1.json", "x/build/reports/a.md"):
+            with self.subTest(path):
+                self.assertEqual(ps.owned_check(["scripts/a.py"], path), ["changed, not owned: " + path])
+                self.assertEqual(ps.owned_check([path], path), [])
 
-    def test_neg_path_in_the_why_is_no_reason(self):
-        for why in (" - same as tests/b.py", " (see tests/b.py)", ": tests/b.py covers it", " \u2014 tests/b.py", "\u2014tests/b.py",
-                    " not created, tests/b.py has it", " (see (x) tests/b.py)", " (tests/b.py covers it", " -- tests/b.py"):
-            with self.subTest(ascii(why)):
-                self.assertEqual(ps.owned_check("Owned files: tests/a.py, tests/b.py\n", "UNTOUCHED OWNED: tests/a.py" + why, ""),
-                                 ["owned, unchanged, no UNTOUCHED OWNED line: tests/b.py"])
+    def test_unusable_row_list_changes_nothing(self):  # it never guesses
+        for files in (None, [], "scripts/a.py", ("scripts/a.py",), {"scripts/a.py": 1}, ["scripts/a.py", None], [1], ["", " "], 7):
+            with self.subTest(files=files):
+                self.assertIsNone(ps.owned_check(files, "scripts/z.py"))
+                self.assertEqual(self._run(files, "scripts/z.py"), ps.Verdict("pass", ()))
+                self.assertEqual(self._run(files, "scripts/z.py", reply=FIX), ps.parse(FIX))
 
-    def test_reason_line_forms(self):
-        spec = "Owned files: tests/a.py, dev/pack/, tests/x*.py\n"
-        for named in ("tests/a.py, dev/pack/, tests/x*.py - why", "tests/a.py (why), dev/pack/* (why), tests/x*.py",
-                      "`tests\\A.py`; ./dev/pack/ and tests/x*.py: why", "tests/a.py,dev/pack/,tests/x*.py\u2014why",
-                      "** tests/a.py dev/pack/ ve tests/x*.py not created (why)", " - tests/a.py, dev/pack/, tests/x*.py."):
-            with self.subTest(ascii(named)):
-                self.assertEqual(ps.owned_check(spec, "- UNTOUCHED OWNED:" + named, ""), [])
-
-    def test_unknown_owned_list_changes_nothing(self):
-        for spec in ("spec", "Owned files: none.", "Owned files:\nscripts/a.py", SECRET):
-            self.assertIsNone(ps.owned_check(spec, "", "scripts/z.py"))
-            self.assertEqual(self._run(spec, "scripts/z.py", reply=FIX), ps.parse(FIX))
+    def test_path_spelling(self):  # backslash, case, "./", blanks, doubles; stat bars and git's summary line
+        files = [" scripts\\A.py ", "./tests/b.py", "./tests/b.py", "","docs/a[1].md"]
+        stat = "scripts/a.py | 3 ++-\nTests\\B.py | 1 +\ndocs/a[1].md\n 3 files changed, 4 insertions(+)\n\n"
+        self.assertEqual(ps.owned_check(files, stat), [])
+        self.assertEqual(ps.owned_check(files, stat + "scripts/z.py | 1 +\nscripts/z.py"), ["changed, not owned: scripts/z.py"])
 
     def test_model_items_kept_and_capped(self):
-        one = {"check": "c", "detail": "d"}
-        full = json.dumps({"status": "fix", "items": [one] * ps.MAX_ITEMS})
-        got = self._run(OWNED_SPEC, "scripts/a.py\ntests/test_a.py\nz.py", reply=full)
-        self.assertEqual(len(got.items), ps.MAX_ITEMS)
-        self.assertEqual(got.items[:-1], (("c", "d"),) * (ps.MAX_ITEMS - 1))
-        self.assertEqual(got.items[-1][0], "3. owned_files (deterministic)")
-        self.assertEqual(self._run(OWNED_SPEC, "scripts/a.py\ntests/test_a.py\nz.py", reply=FIX).items[0],
-                         ("owned_files", "tests/x.py not owned"))
-        long = "scripts/a.py\ntests/test_a.py\n" + "\n".join(f"scripts/extra_{i:03}.py" for i in range(40))
-        detail = self._run(OWNED_SPEC, long).items[-1][1]
+        full = json.dumps({"status": "fix", "items": [{"check": "c", "detail": "d"}] * ps.MAX_ITEMS})
+        got = self._run(ROW_FILES, "z.py", reply=full)
+        self.assertEqual(got.items, (("c", "d"),) * (ps.MAX_ITEMS - 1)
+                         + (("3. owned_files (deterministic)", "changed, not owned: z.py"),))
+        self.assertEqual(self._run(ROW_FILES, "z.py", reply=FIX).items[0], ("owned_files", "tests/x.py not owned"))
+        detail = self._run(ROW_FILES, "\n".join(f"scripts/extra_{i:03}.py" for i in range(40))).items[-1][1]
         self.assertTrue(len(detail) <= ps.DETAIL_MAX and detail.endswith(ps.CUT))
 
-
-# PRESCREENIMPACT1FIX: the Owned-files lines of two real fix prompts (CLREV-PRESCREENIMPACT1 F1)
-BROKER_FIX = ("Owned files: scripts/conveyor_api.py, tests/test_conveyor_api_envelopes.py (new), "
-              "scripts/test_durations.d/APIBROKER2.json (new) - they exist in your stack base 5d206f8; "
-              "build/reports/APIBROKER2FIX.md (new). Anything else -> STOP (C2). Do NOT edit scripts/test_durations.json.\n")
-REPLAY_FIX = ("Owned files: tests/test_n6_replay.py (new), build/reports/N6-REPLAY1FIX3.md (new). Stack-only grant "
-              "(do not edit): scripts/n6_replay.py (new), scripts/test_durations.json. Anything else -> STOP (C2).\n")
-
-
-class OwnedParseTest(unittest.TestCase):
-    """PRESCREENIMPACT1FIX: every path of an owned entry counts; prose and text after "Anything else" never do."""
-
-    def test_broker_fix_shape_passes(self):  # the report after a dash note is owned, not "changed, not owned"
-        stat = ("scripts/conveyor_api.py\ntests/test_conveyor_api_envelopes.py\nscripts/test_durations.d/APIBROKER2.json\n"
-                "build/reports/APIBROKER2FIX.md (lane report; gitignored, so git cannot list it)")
-        self.assertEqual(ps.owned_check(BROKER_FIX, "", stat), [])
-        self.assertEqual(ps.owned_check(BROKER_FIX, "", stat.replace("(lane report;", "|")), [])
-
-    def test_replay_fix_shape_passes(self):  # stack-grant paths may change and are never required
-        stat = "tests/test_n6_replay.py\nscripts/n6_replay.py\nscripts/test_durations.json\n"
-        self.assertEqual(ps.owned_check(REPLAY_FIX, "", stat), [])
-        self.assertEqual(ps.owned_check(REPLAY_FIX, "", "tests/test_n6_replay.py"), [])
-
-    def test_neg_text_after_anything_else_not_owned(self):
-        got = ps.owned_check(BROKER_FIX, "", "scripts/conveyor_api.py\ntests/test_conveyor_api_envelopes.py\n"
-                             "scripts/test_durations.d/APIBROKER2.json\nscripts/test_durations.json")
-        self.assertEqual(got, ["changed, not owned: scripts/test_durations.json"])
-        got = ps.owned_check(REPLAY_FIX, "", "tests/test_n6_replay.py\nscripts/other.py")
-        self.assertEqual(got, ["changed, not owned: scripts/other.py"])
-
-    def test_neg_prose_tokens_not_owned(self):
-        spec = "Owned files: scripts/a.py (e.g. jarvis.memory and/or tests.test_x, see C1/C2; sha 5d206f8).\n"
-        self.assertEqual(ps._owned(spec), ({"scripts/a.py": False}, set()))
-        self.assertEqual(ps.owned_check(spec, "", "scripts/a.py"), [])
-        self.assertIsNone(ps._owned("Owned files: none - e.g. and/or (C2).\n"))
-
-    def test_neg_absolute_path_not_owned(self):  # an absolute token is never an owned (repo-relative) path
-        for tok in ("/etc/passwd.py", "//srv/share/x.py", "\\abs\\x.py", "(`/scripts/b.py`)", ".//etc/x.py", "/tests/*.py"):
-            with self.subTest(tok):
-                spec = f"Owned files: scripts/a.py, {tok}.\n"
-                self.assertEqual(ps._owned(spec), ({"scripts/a.py": False}, set()))
-                self.assertEqual(ps.owned_check(spec, "", "scripts/a.py"), [])
-                self.assertIsNone(ps._owned(f"Owned files: {tok}\n"))
-        # it does not own the relative path of the same name either
-        self.assertEqual(ps.owned_check("Owned files: scripts/a.py, /scripts/b.py.\n", "", "scripts/a.py\nscripts/b.py"),
-                         ["changed, not owned: scripts/b.py"])
-
-    def test_neg_bare_slash_and_dot_names_not_owned(self):  # "a / b", ".py files" and "x/.hidden" name no file
-        spec = "Owned files: scripts/a.py / tests/b.py (.py and .md only, jarvis/.hidden).\n"
-        self.assertEqual(ps._owned(spec), ({"scripts/a.py": False, "tests/b.py": False}, set()))
-
-    def test_neg_whitespace_only_line_ends_the_list(self):
-        self.assertEqual(ps._owned("Owned files:\n  scripts/a.py\n  \n  scripts/b.py\n"), ({"scripts/a.py": False}, set()))
-
-    def test_neg_impact_before_any_path_marks_nothing(self):
-        spec = "Owned files: (impact) scripts/a.py\n"
-        self.assertEqual(ps._owned(spec), ({"scripts/a.py": False}, set()))
-        self.assertEqual(ps.owned_check(spec, "", ""), ["owned, unchanged, no UNTOUCHED OWNED line: scripts/a.py"])
-
-    def test_neg_non_md_file_under_reports_still_required(self):  # only a *.md there is the lane report
-        self.assertEqual(ps.owned_check("Owned files: scripts/a.py, build/reports/x.json\n", "", "scripts/a.py"),
-                         ["owned, unchanged, no UNTOUCHED OWNED line: build/reports/x.json"])
-
-    def test_glob_directory_segment(self):  # 'tests/*/*' is a glob, not the literal directory 'tests/*/'
-        spec = "Owned files: tests/*/*\n"
-        self.assertEqual(ps.owned_check(spec, "", "tests/x/y.py"), [])
-        self.assertEqual(ps.owned_check(spec, "", "tests/x/y.py\ntests/x/z/y.py"), ["changed, not owned: tests/x/z/y.py"])
-
-    def test_impact_marks_its_own_path(self):
-        spec = "Owned files: scripts/a.py, tests/test_a.py (impact) - see docs/b.md (impact); CLAUDE.md.\n"
-        self.assertEqual(ps._owned(spec)[0], {"scripts/a.py": False, "tests/test_a.py": True,
-                                              "docs/b.md": True, "claude.md": False})
-        self.assertEqual(ps.owned_check(spec, "", "scripts\\A.py\nCLAUDE.md"), [])  # backslash and case
-
-    def test_impact_mark_inside_a_longer_bracket(self):  # CLREV-PS F3
-        for note in ("(impact)", "(impact, new)", "(new, impact)", "(impact; conveyor)", "( Impact )", "(new)(impact)",
-                     "(new) (impact)", "(new; impact, conveyor)"):
-            for gap in (" ", ""):
-                with self.subTest(note + gap):
-                    spec = f"Owned files: scripts/a.py, tests/b.py{gap}{note}, tests/c.py.\n"
-                    self.assertEqual(ps._owned(spec)[0], {"scripts/a.py": False, "tests/b.py": True, "tests/c.py": False})
-
-    def test_neg_bracket_without_an_impact_item_marks_nothing(self):
-        for note in ("(new)", "(no impact)", "(no-impact)", "(impactful)", "(impact unknown)", "(not an impact, new)",
-                     "impact", "(new), impact", "(impact"):  # an unclosed bracket is no mark
-            with self.subTest(note):
-                self.assertEqual(ps._owned(f"Owned files: scripts/a.py, tests/b.py {note}\n")[0],
-                                 {"scripts/a.py": False, "tests/b.py": False})
-
-    def test_neg_bracket_inside_a_path_never_splits_it(self):  # a split "dev/(x)/y.py" would own all of dev/
-        for path in ("dev/(x)/y.py", "dev/(impact)/y.py", "docs/foo(1).md", "docs/foo(impact).md", "dev/x(impact)/y.py",
-                     "dev\\(impact)\\y.py", "dev/(impact)y.py"):
-            with self.subTest(path):
-                spec = f"Owned files: scripts/a.py, {path}\n"
-                self.assertEqual(ps._owned(spec)[0], {"scripts/a.py": False, path.replace("\\", "/"): False})
-                self.assertEqual(ps.owned_check(spec, "", f"scripts/a.py\n{path}\ndev/evil.py"), ["changed, not owned: dev/evil.py"])
-
-    def test_neg_bracket_right_after_a_slash_is_no_mark(self):  # "dev/" + a mark would own all of dev/
-        spec = "Owned files: scripts/a.py, dev/(impact)\n"
-        self.assertNotIn("dev/*", ps._owned(spec)[0])
-        self.assertIn("changed, not owned: dev/evil.py", ps.owned_check(spec, "", "scripts/a.py\ndev/evil.py"))
-
-    def test_neg_bracket_naming_a_path_marks_nothing(self):
-        self.assertEqual(ps._owned("Owned files: scripts/a.py (tests/b.py, impact)\n")[0],
-                         {"scripts/a.py": False, "tests/b.py": False})
-
-    def test_path_inside_a_bracket_is_owned(self):
-        self.assertEqual(ps._owned("Owned files: scripts/a.py (with tests/b.py, new), tests/c.py\n")[0],
-                         {"scripts/a.py": False, "tests/b.py": False, "tests/c.py": False})
-
-    def test_directory_and_glob_entries(self):
-        spec = "Owned files: dev/face_pack/, tests/test_x*.py, `./scripts/a.py`, .claude/settings.json.\n"
-        self.assertEqual(ps.owned_check(spec, "", "dev/face_pack/build.py\ntests/test_x_y.py\nscripts/a.py\n"
-                                        ".claude/settings.json"), [])
-        # neg: a glob never crosses '/', a lane-report note is no pass for a non-report path, «» quotes are stripped
-        self.assertEqual(ps.owned_check(spec, "", "dev/face_pack/build.py\ntests/test_x/evil.py\nscripts/a.py\n"
-                                        ".claude/settings.json\nscripts/evil.py (lane report; x)"),
-                         ["changed, not owned: scripts/evil.py", "changed, not owned: tests/test_x/evil.py",
-                          "owned, unchanged, no UNTOUCHED OWNED line: tests/test_x*.py"])
-        self.assertEqual(ps.owned_check("Owned files: «scripts/a.py», “tests/b.py”", "", "scripts/a.py\ntests/b.py"), [])
-        self.assertEqual(ps.owned_check(spec, "", "dev/face_qa/x.py\ntests/test_x_y.py\nscripts/a.py\n.claude/settings.json"),
-                         ["changed, not owned: dev/face_qa/x.py", "owned, unchanged, no UNTOUCHED OWNED line: dev/face_pack/*"])
-
-    def test_neg_unchanged_second_path_still_required(self):  # the fix also tightens: a dropped path was never checked
-        got = ps.owned_check(BROKER_FIX, "", "scripts/conveyor_api.py\ntests/test_conveyor_api_envelopes.py")
-        self.assertEqual(got, ["owned, unchanged, no UNTOUCHED OWNED line: scripts/test_durations.d/apibroker2.json"])
-        reason = "UNTOUCHED OWNED: scripts/test_durations.d/APIBROKER2.json - in the stack base"
-        self.assertEqual(ps.owned_check(BROKER_FIX, reason, "scripts/conveyor_api.py\ntests/test_conveyor_api_envelopes.py"), [])
-
-    def test_run_gate_verdict_on_real_shapes(self):
-        run = OwnedCheckTest._run
-        stat = "scripts/conveyor_api.py\ntests/test_conveyor_api_envelopes.py\nscripts/test_durations.d/APIBROKER2.json"
-        self.assertEqual(run(self, BROKER_FIX, stat), ps.Verdict("pass", ()))
-        self.assertEqual(run(self, REPLAY_FIX, "tests/test_n6_replay.py\nscripts/n6_replay.py"), ps.Verdict("pass", ()))
+    def test_neg_skipped_stays_skipped(self):
+        for tier in ("T1", "T2"):
+            self.assertEqual(self._run(ROW_FILES, "z.py", reply="nope", tier=tier), ps.Skipped("bad_reply"))
 
 
 class StaticTest(unittest.TestCase):
@@ -616,8 +489,8 @@ class TierTest(unittest.TestCase):
         import hashlib
         req = ps.build("spec", "rep", "stat", "pre")
         digest = hashlib.sha256(json.dumps(dataclasses.asdict(req)).encode()).hexdigest()
-        # PRESCREENIMPACT1: SYSTEM check 3 reworded (base 01ce898 was 5e35b2cf...97e72e)
-        self.assertEqual(digest, "e25e95c22c6c0ca82f93bb6786e058a6d6f8f48521ddef3446139fa4f13cc436")
+        # PRESCREENIMPACT1RLFIX3: SYSTEM check 3 reworded (base 8a8ef0d was e25e95c2...3cc436)
+        self.assertEqual(digest, "a3882184f39f761d6dd2fd230ed7baa2c09f04fc1ea85b9be15d4a6c9ce16335")
         self.assertEqual(req, ps.build("spec", "rep", "stat", "pre", ps.MODEL))
         send = FakeSend()
         ps.run("spec", "rep", "stat", "pre", send=send, ledger=FakeLedger())
@@ -767,6 +640,17 @@ class GateFallbackTest(_tc.TestPrescreenGate):  # the conveyor fixture: temp dir
                 self.gate(src, tier, {})
                 self.assertEqual(self.models, [("prescreen", HAIKU)])
         self.assertEqual(self.ev("prescreen_fallback"), [])
+
+    def test_gate_checks_the_diff_against_the_row_files(self):  # PRESCREENIMPACT1RLFIX3: the row's list, not the prompt
+        api = _tc.conveyor.conveyor_api
+        src = self.spy(api.ApiRefused("budget: day cap"))
+        for tier in ("T1", "T2"):
+            for files, want in ((["scripts/a.py"], "pass"), (["scripts/"], "pass"), (None, "pass"), (["scripts/b.py"], "fix")):
+                with self.subTest(tier=tier, files=files):
+                    ap = {}
+                    self.gate(dict(src, files=files), tier, ap)
+                    [d] = ap["prescreen"]["days"].values()
+                    self.assertEqual((d["runs"], d.get(want)), (1, 1))
 
 
 _only_new_tests(GateFallbackTest, _tc.TestPrescreenGate)
