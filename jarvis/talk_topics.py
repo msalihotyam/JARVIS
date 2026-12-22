@@ -5,13 +5,17 @@ of talk_focus.FocusState, so talk_topics_src and the service's topic switch read
 "Genel" is always the first topic. A turn that was never bound (all history before this store) is unknown:
 it belongs to no topic, not to "Genel" either. The project part of the focus lives in memory only.
 
-The file is one JSON object, written whole (.part, fsync, os.replace) before memory changes, so a
-failed write is a Refused and changes nothing. A file that cannot be read back is never written
-again: the store starts empty, works in memory and names the reason in .problem.
-A process has one store object per file. Every change locks the file (<path>.lock) and reads it again
-first, so two processes keep each other's changes and the file's current topic wins; what another process
-changed is seen here only after this object's next change. While another process holds the lock a change
-answers "busy" after about 2 s, plus 2 s for each change of this process that waits before it.
+The file is one JSON object, written whole (.part, fsync, os.replace), and it is the only truth. A change
+is one step under the locks: read the file, apply, write, and only then change what is in memory. A read
+looks at the file again whenever its size or time changed. Nothing is remembered about a failure: a file
+that cannot be read or written now is Refused("unreadable") for this one call (a read by turn key answers
+unknown), and the next call tries again. A damaged file is refused and never written. No file is an empty
+store.
+A process has one store object per file. Every change also locks the file (<path>.lock), so two processes
+keep each other's changes and the file's current topic wins. While another process holds the lock a change
+answers "busy" after about 2 s, plus 2 s for each change of this process that waits before it. A read waits
+for no lock file, but about 1 s for a changed file that another program holds open, and for a write of this
+process that waits for such a file, plus the same for each read that waits before it.
 Nothing here raises on bad input.
 """
 
@@ -28,7 +32,7 @@ from dataclasses import dataclass, replace
 
 from jarvis import talk_label, talk_topics_src
 from jarvis.talk_boundary import KEY_RE
-from jarvis.talk_focus import Action, Focus, decide
+from jarvis.talk_focus import Action, Focus, Intent, Proposal, decide
 from jarvis.talk_remaining import _retry_busy
 from jarvis.talk_tg_media_queue import _lock_writer, _unlock_writer
 
@@ -50,7 +54,7 @@ class Refused:
 
 @dataclass(frozen=True)
 class _State:
-    """One snapshot, swapped whole and never changed in place, so readers need no lock."""
+    """One snapshot, never changed in place."""
     topics: tuple = (GENEL,)
     current: int = 0
     bound: dict = None  # turn key -> topic index, oldest first
@@ -77,35 +81,39 @@ def open_store(path):
     with _STORES_LOCK:
         store = _STORES.get(key)
         if store is None:
-            got = _first(path)
-            if got == Refused("bad_path"):
-                return got
-            store = _STORES[key] = _TopicStore(path, got)
+            if _look(path) == Refused("bad_path"):
+                return Refused("bad_path")
+            store = _STORES[key] = _TopicStore(path)
         return store
 
 
 class _TopicStore:
     """Topics of one file; only open_store makes one."""
 
-    def __init__(self, path, got):
+    def __init__(self, path):
         self._path = path
         self._lock = threading.Lock()  # one writer at a time in this process; _file_lock is for the others
-        self._problem = got.reason if type(got) is Refused and got != _ABSENT else None
-        self._state = _State(bound={}) if type(got) is Refused else got
+        self._io = threading.Lock()  # one user of the file and the fields below; taken only after the lock file
+        self._seen = None  # (signature, _State) of the last good read, good only while the file has that signature
+        self._project = None
 
     @property
     def problem(self):
-        """Why the file was not used (changes then stay in memory), or None."""
-        return self._problem
+        """Why the file cannot be used right now, or None."""
+        state = self._now()
+        return state.reason if type(state) is Refused else None
 
     @property
     def topics(self):
-        """Every topic title, "Genel" first, then in the order they were opened."""
-        return self._state.topics
+        """Every topic title, "Genel" first, then in the order they were opened; or a Refused."""
+        state = self._now()
+        return state if type(state) is Refused else state.topics
 
     @property
     def focus(self):
-        return _focus(self._state)
+        """The Focus, or a Refused."""
+        state = self._now()
+        return state if type(state) is Refused else _focus(state)
 
     def open(self, title):
         """Make title the current topic, new or existing (case-insensitive): the Focus, or a Refused."""
@@ -116,11 +124,20 @@ class _TopicStore:
 
     def apply(self, proposal, projects):
         """FocusState.apply over this store: a talk_focus.Decision (ASK changes nothing), or a Refused."""
+        try:
+            # a plain copy: nothing of the caller's runs under the locks; decide takes any truthy explicit
+            asked = Proposal(proposal.intent, proposal.topic, _copied(proposal.candidates),
+                             proposal.explicit is True)
+            projects = _copied(projects)
+        except Exception:  # not a Proposal, or not a list of names in it
+            return Refused("bad_proposal")
+        if type(asked.intent) is not Intent:
+            return Refused("bad_proposal")
+
         def step(state):
             try:
-                asked = replace(proposal, explicit=proposal.explicit is True)  # decide takes any truthy value
                 decision = decide(_focus(state), asked, projects)
-            except Exception:  # not a Proposal, or an unknown intent
+            except Exception:  # no projects to look in
                 return Refused("bad_proposal")
             if decision.action is Action.ASK:
                 return state, decision
@@ -149,10 +166,14 @@ class _TopicStore:
         (its reply keys may be in it): how many went, or a Refused with nothing dropped.
 
         Let no bind run between taking that list and this call: a turn bound in between would be dropped."""
-        if (type(entries) not in (list, tuple, set, frozenset)
-                or not all(type(e) is str and KEY_RE.fullmatch(e) for e in entries)):
+        try:
+            if type(entries) not in (list, tuple, set, frozenset):
+                return Refused("bad_entries")
+            held = frozenset(entries)  # the caller's own may still grow: only the copy is looked at
+        except Exception:  # an entry without a hash, or with a hostile one
             return Refused("bad_entries")
-        held = frozenset(entries)
+        if not all(type(e) is str and KEY_RE.fullmatch(e) for e in held):
+            return Refused("bad_entries")
 
         def step(state):
             bound = {entry: topic for entry, topic in state.bound.items() if entry in held}
@@ -160,46 +181,47 @@ class _TopicStore:
         return self._change(step)
 
     def topic_of(self, entry):
-        """The title of the topic the turn key was bound to; None for a turn never bound, or a bad key."""
-        state = self._state
-        at = state.bound.get(entry) if _entry_ok(entry) else None
+        """The title of the topic the turn key was bound to; None for a turn never bound, a bad key, or a
+        file that cannot be read now."""
+        state = self._now() if _entry_ok(entry) else None
+        at = state.bound.get(entry) if type(state) is _State else None
         return None if at is None else state.topics[at]
 
     def same_topic(self, entry):
-        """True when the turn key was bound to the current topic; an unknown turn or a bad key is False."""
-        state = self._state
-        return _entry_ok(entry) and state.bound.get(entry) == state.current
+        """True when the turn key was bound to the current topic; an unknown turn, a bad key, or a file
+        that cannot be read now is False."""
+        state = self._now() if _entry_ok(entry) else None
+        return type(state) is _State and state.bound.get(entry) == state.current
+
+    def _now(self):
+        """The _State the file holds now, or a Refused."""
+        with self._io:
+            got = _load(self._path, self._seen)
+            if type(got) is Refused:
+                return got
+            self._seen = got
+            return replace(got[1], project=self._project)
 
     def _change(self, step):
-        """Run step on the newest state, save, then swap: step's answer, or a Refused with nothing changed.
-
-        step(state) answers (new state, answer) or a Refused."""
-        with self._lock:
-            if self._problem is not None:  # this file is never written: memory only
-                got = step(self._state)
+        """Run step on what the file holds now, save, then change memory: step's answer, or a Refused with
+        nothing changed. step(state) answers (new state, answer) or a Refused."""
+        with self._lock, _file_lock(self._path) as refused:
+            if refused:
+                return refused
+            with self._io:
+                saved = _load(self._path)
+                if type(saved) is Refused:
+                    return saved
+                got = step(replace(saved[1], project=self._project))
                 if type(got) is Refused:
                     return got
-                self._state, answer = got
+                new, answer = got
+                if _doc(new) != _doc(saved[1]):
+                    if not _save(self._path, _doc(new)):
+                        return Refused("unreadable")
+                    self._seen = None  # the next read takes it from the file
+                self._project = new.project
                 return answer
-            with _file_lock(self._path) as refused:
-                return refused or self._change_file(step)
-
-    def _change_file(self, step):
-        saved = _load(self._path)
-        if saved == _ABSENT:
-            saved, state = _State(bound={}), self._state  # what this object knows is written again
-        elif type(saved) is Refused:
-            return saved
-        else:
-            state = replace(saved, project=self._state.project)
-        got = step(state)
-        if type(got) is Refused:
-            return got
-        new, answer = got
-        if _doc(new) != _doc(saved) and not _save(self._path, _doc(new)):
-            return Refused("write_failed")
-        self._state = new
-        return answer
 
 
 def _focus(state):
@@ -219,6 +241,17 @@ def _opened(state, title, project):
             return Refused("too_many_topics")
         topics, keys = topics + (title,), keys + [key]
     return replace(state, topics=topics, current=keys.index(key), project=project)
+
+
+def _copied(items):
+    """A caller's names as they are now, so their owner may go on changing the list; None stays None."""
+    if items is None:
+        return None
+    len(items)  # raises on an iterator, which may have no end
+    items = tuple(items)
+    if not all(type(item) is str for item in items):
+        raise TypeError
+    return items
 
 
 def _entry_ok(entry):
@@ -248,14 +281,14 @@ def _doc(state):
 def _resolve(path):
     """One absolute name per file. A link at the end is kept as it is, so it is refused and never followed."""
     path = os.path.abspath(path)
-    if _look(path) is None:
+    if type(_look(path)) is not Refused:
         return os.path.realpath(path)
     folder, name = os.path.split(path)
     return os.path.join(os.path.realpath(folder), name)
 
 
 def _look(path):
-    """None when a plain file is at path, else why not."""
+    """What changes when the plain file at path is written (size, time, file number), or why there is none."""
     try:
         seen = os.lstat(path)
     except FileNotFoundError:
@@ -266,16 +299,7 @@ def _look(path):
         return Refused("bad_path")
     if not stat.S_ISREG(seen.st_mode) or getattr(seen, "st_file_attributes", 0) & _REPARSE:
         return Refused("not_plain_file")  # a link, junction or folder is never opened
-    return None
-
-
-def _first(path):
-    """_load for a new object: under the file lock when it can be had, as a file being replaced may not open."""
-    refused = _look(path)
-    if refused is not None:  # nothing to read, so no lock file is made
-        return refused
-    with _file_lock(path):
-        return _load(path)
+    return seen.st_size, seen.st_mtime_ns, seen.st_ino
 
 
 @contextlib.contextmanager
@@ -290,7 +314,7 @@ def _file_lock(path):
             time.sleep(LOCK_STEP_S)
         refused = None if held is not None else Refused("busy")
     except (OSError, ValueError):  # no lock file can be made there
-        refused = Refused("write_failed")
+        refused = Refused("unreadable")
     try:
         yield refused
     finally:
@@ -298,16 +322,21 @@ def _file_lock(path):
             _unlock_writer(held)
 
 
-def _load(path):
-    """The saved _State, or a Refused (_ABSENT: no file); the file is only read."""
-    refused = _look(path)
-    if refused is not None:
-        return refused
+def _load(path, seen=None):
+    """(signature, _State) of the file, or a Refused; no file is an empty store. The file is only read.
+
+    seen, an earlier answer, is given back when the file still has its signature. The signature is taken before
+    the content, so a file written in between is read again next time."""
+    mark = _look(path)
+    if mark == _ABSENT:
+        return None, _State(bound={})
+    if type(mark) is Refused:
+        return mark
+    if seen is not None and seen[0] == mark:
+        return seen
     try:
         raw = _retry_busy(lambda: _read(path))
-    except FileNotFoundError:
-        return _ABSENT
-    except OSError:
+    except OSError:  # also gone since the look: this call cannot tell what it held
         return Refused("unreadable")
     if len(raw) > MAX_BYTES:
         return Refused("too_large")
@@ -315,7 +344,9 @@ def _load(path):
         doc = json.loads(raw.decode("ascii"), object_pairs_hook=_unique)  # _save writes ASCII only
     except (ValueError, RecursionError):
         return Refused("corrupt_file")
-    return _State(tuple(doc["topics"]), doc["current"], doc["bound"]) if _valid(doc) else Refused("corrupt_file")
+    if not _valid(doc):
+        return Refused("corrupt_file")
+    return mark, _State(tuple(doc["topics"]), doc["current"], doc["bound"])
 
 
 def _read(path):
