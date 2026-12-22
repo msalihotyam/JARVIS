@@ -25,9 +25,9 @@ _RULE_CELL = re.compile(r":?-+:?")
 _PIPE = re.compile(r"\\.|\|", re.S)  # a backslash pair, or a pipe that none escapes (\| is cell text)
 # East Asian wide/fullwidth blocks plus emoji (also those Unicode calls narrow, such as U+26A0)
 _WIDE = re.compile(
-    "[\u1100-\u115f\u231a\u231b\u2329\u232a\u23cf\u23e9-\u23f3\u23f8-\u23fa\u25fd\u25fe"
+    "[\u1100-\u115f\u231a\u231b\u2329\u232a\u23cf\u23e9-\u23f3\u23f8-\u23fa\u25b6\u25c0\u25fd\u25fe"
     "\u2600-\u2604\u260e\u2611\u2614\u2615\u2618\u261d\u2620\u2622\u2623\u2626\u262a\u262e\u262f"
-    "\u2638-\u263a\u2640\u2642\u2648-\u2653\u265f\u2660\u2663\u2665\u2666\u2668\u267b\u267e\u267f"
+    "\u2630-\u263a\u2640\u2642\u2648-\u2653\u265f\u2660\u2663\u2665\u2666\u2668\u267b\u267e\u267f"
     "\u2692-\u2697\u2699\u269b\u269c\u26a0\u26a1\u26a7\u26aa\u26ab\u26b0\u26b1\u26bd\u26be\u26c4\u26c5"
     "\u26c8\u26ce\u26cf\u26d1\u26d3\u26d4\u26e9\u26ea\u26f0-\u26f5\u26f7-\u26fa\u26fd\u2702\u2705"
     "\u2708-\u270d\u270f\u2712\u2714\u2716\u271d\u2721\u2728\u2733\u2734\u2744\u2747\u274c\u274e"
@@ -36,7 +36,16 @@ _WIDE = re.compile(
     "\uff01-\uff60\uffe0-\uffe6\U00016fe0-\U00018dff\U0001aff0-\U0001b2ff\U0001f004\U0001f0cf"
     "\U0001f170\U0001f171\U0001f17e\U0001f17f\U0001f18e\U0001f191-\U0001f19a\U0001f200-\U0001f265"
     "\U0001f300-\U0001faff\U00020000-\U0003fffd]")
-_TONE = re.compile("[\U0001f3fb-\U0001f3ff]")  # skin tone, drawn on the emoji before it
+_TONE = re.compile("[\U0001f3fb-\U0001f3ff]")  # skin tone
+# Unicode's Emoji_Modifier_Base: only right after one of these is a skin tone drawn on the emoji
+_TONE_BASE = re.compile(
+    "[\u261d\u26f9\u270a-\u270d\U0001f385\U0001f3c2-\U0001f3c4\U0001f3c7\U0001f3ca-\U0001f3cc"
+    "\U0001f442\U0001f443\U0001f446-\U0001f450\U0001f466-\U0001f478\U0001f47c\U0001f481-\U0001f483"
+    "\U0001f485-\U0001f487\U0001f48f\U0001f491\U0001f4aa\U0001f574\U0001f575\U0001f57a\U0001f590"
+    "\U0001f595\U0001f596\U0001f645-\U0001f647\U0001f64b-\U0001f64f\U0001f6a3\U0001f6b4-\U0001f6b6"
+    "\U0001f6c0\U0001f6cc\U0001f90c\U0001f90f\U0001f918-\U0001f91f\U0001f926\U0001f930-\U0001f939"
+    "\U0001f93c-\U0001f93e\U0001f977\U0001f9b5\U0001f9b6\U0001f9b8\U0001f9b9\U0001f9bb"
+    "\U0001f9cd-\U0001f9cf\U0001f9d1-\U0001f9dd\U0001fac3-\U0001fac5\U0001faf0-\U0001faf8]")
 _SPACE = re.compile("[\u00a0\u2000-\u200a\u202f\u205f]")  # not "printable" for Python, one column here
 _ENCLOSING = re.compile("[\u0488\u0489\u1abe\u20dd-\u20e0\u20e2-\u20e4\ua670-\ua672]")
 # legal inside an identifier like a combining mark, but a visible character
@@ -62,8 +71,18 @@ def _code_end(s, i):
     return j + 1
 
 
-def _find_close(s, start, mark, memo):
-    """First usable closing `mark` at/after start, skipping code spans; -1 if none.
+def _ticks(s, i):
+    """(index just past the code token at the backtick i, closed?): the one rule for what is code.
+
+    A closed token is a ``` block or an inline span; otherwise it is the whole run of
+    backticks, plain text. Every pass over the text steps with it, so all agree.
+    """
+    end = _fence_end(s, i) if s.startswith("```", i) else _code_end(s, i)
+    return (_TICKS.match(s, i).end(), False) if end == -1 else (end, True)
+
+
+def _find_close(s, start, mark, memo, tables):
+    """First usable closing `mark` at/after start, skipping code spans; -1 if none before a table.
 
     The answer depends only on the position, so every position walked is
     memoised (memo: position -> answer for this s and mark); each position
@@ -75,15 +94,10 @@ def _find_close(s, start, mark, memo):
             res = memo[j]
             break
         seen.append(j)
-        if s[j] == "\n":
-            break  # emphasis never spans lines
-        if s.startswith("```", j):
-            end = _fence_end(s, j)
-            j = end if end != -1 else j + 3
-            continue
+        if s[j] == "\n" or j in tables:
+            break  # emphasis never spans lines, and never reaches into a table
         if s[j] == "`":
-            end = _code_end(s, j)
-            j = end if end != -1 else j + 1
+            j = _ticks(s, j)[0]
             continue
         if mark == "**" and s.startswith("**", j):
             while s.startswith("***", j):  # "***x***": close on the last two stars
@@ -114,13 +128,13 @@ def _is_mark(ch):
 def _width(text):
     """Display columns of text, or None when a control or format character makes that unknown."""
     total = last = 0  # last = width of the latest character that is not a mark
-    for ch in text:
+    for before, ch in zip(" " + text, text):
         if ch == "\ufe0f":  # emoji presentation: a narrow base is drawn two columns wide
             total += last == 1
             last = 2 if last else 0
         elif _is_mark(ch):
             continue
-        elif _TONE.match(ch) and last == 2:
+        elif _TONE.match(ch) and _TONE_BASE.match(before):
             continue
         elif _WIDE.match(ch):
             total, last = total + 2, 2
@@ -178,31 +192,63 @@ def table_to_pre(lines):
     return "\n".join(out).strip("\n")  # an all-empty first or last row leaves no newline at the edge
 
 
+def _block_open(s, i, eol):
+    """Index in s[i:eol] of a ``` whose block closes after eol, or -1."""
+    while (i := s.find("`", i, eol)) != -1:
+        end = _ticks(s, i)[0]
+        if end > eol:
+            return i
+        i = end
+    return -1
+
+
 def _tables(s):
-    """{start index: (end index, pre text)} of every table in s; the text is None for a refused one.
+    """{start index: (end index, pre text)} of the table text in s; None as text means literal.
 
     A table is a line, a separator line with a pipe in it, and the lines with a pipe that follow.
-    A line that opens a code block is never part of it.
+    One that is refused is literal as a whole. So are the cells left outside a code block that
+    opens in a table or closes in one: they are never parsed for markup.
     """
     lines, found = s.split("\n"), {}
-    fence = s.rfind("```")
+    count = len(lines)
+    ends, eol = [], -1
+    for line in lines:
+        eol += 1 + len(line)
+        ends.append(eol)
+    rule = ["|" in line and _is_rule(line) for line in lines] + [False]
+    rows, run = [], False  # rows[k]: line k is a table row when code blocks are ignored
+    for k, line in enumerate(lines):
+        run = "|" in line and (run or (k > 0 and rule[k]))
+        rows.append(run or rule[k + 1])
 
-    def opens_block(line, end):  # an odd marker, and a later one that closes it
-        return end < fence and line.count("```") % 2 == 1
-
-    k = pos = 0
-    while k < len(lines):
-        last, end = k + 1, pos + len(lines[k])
-        if (last < len(lines) and "|" in lines[last] and _is_rule(lines[last])
-                and not opens_block(lines[k], end)):
-            cut = False
-            while last < len(lines) and "|" in lines[last] and not cut:
-                stop = end + 1 + len(lines[last])
-                cut = opens_block(lines[last], stop)
-                if not cut:
-                    last, end = last + 1, stop
-            found[pos] = (end, None if cut else table_to_pre(lines[k:last]))
-        k, pos = last, end + 1  # a refused table is skipped whole, no part of it is retried
+    k = pos = 0  # pos: where the text outside code blocks goes on, in line k
+    broken = goes_on = False  # in a table that a code block cut; its last row had cells left
+    while k < count:
+        begin = ends[k] - len(lines[k])
+        block = _block_open(s, pos, ends[k])
+        if pos == begin and rule[k + 1] and block == -1 and not goes_on:
+            last = k + 1
+            while (last < count and "|" in lines[last]
+                   and _block_open(s, ends[last - 1] + 1, ends[last]) == -1):
+                last += 1
+            broken = last < count and "|" in lines[last]
+            # the \r of the last line belongs to the line break after the table
+            end = ends[last - 1] - lines[last - 1].endswith("\r")
+            found[pos] = (end, None if broken else table_to_pre(lines[k:last]))
+            k, pos = last, ends[last - 1] + 1
+            continue
+        stop = ends[k] if block == -1 else block
+        cells = "|" in s[pos:stop]
+        broken = "|" in lines[k] and (broken or (rows[k] and (pos > begin or cells)))
+        goes_on = broken and cells
+        if broken and stop > pos:
+            found[pos] = (stop, None)
+        if block == -1:
+            k, pos = k + 1, ends[k] + 1
+            continue
+        pos = _ticks(s, block)[0]
+        while ends[k] < pos:
+            k += 1
     return found
 
 
@@ -221,7 +267,7 @@ def _parse(s, room, nested, tables=()):
         if i in tables:
             end, body = tables[i]
             if body is None or room[0] <= 0:
-                body = s[i:end]  # refused, or no entity left: literal, never parsed for markup
+                body = s[i:end]  # literal, or no entity left: never parsed for markup
             else:
                 room[0] -= 1
                 ents.append({"type": "pre", "offset": pos, "length": _u16(body)})
@@ -230,38 +276,22 @@ def _parse(s, room, nested, tables=()):
             continue
         ch = s[i]
         if ch == "`":
-            run = _TICKS.match(s, i).end() - i  # no copy of the tail: linear
-            if nested:  # Telegram: bold/italic may not contain code or pre
-                end = _fence_end(s, i) if run >= 3 else _code_end(s, i)
-                end = i + run if end == -1 else end
-                emit(s[i:end])  # the whole span stays literal, markup inside included
-                i = end
-                continue
-            if run >= 3:
-                end = _fence_end(s, i)
-                body = s[i + 3:end - 3] if end != -1 else ""
+            end, closed = _ticks(s, i)
+            fence = s.startswith("```", i)
+            body = s[i + 3:end - 3] if fence else s[i + 1:end - 1]
+            if fence:
                 head, nl, rest = body.partition("\n")
                 if nl and _LANG.fullmatch(head):
                     body = rest  # language tag is dropped, never sent
                 if body.endswith("\n"):
                     body = body[:-1]
-                if end == -1 or not body.strip() or room[0] <= 0:
-                    emit(s[i:i + run] if end == -1 else s[i:end])
-                    i = i + run if end == -1 else end
-                    continue
-                room[0] -= 1
-                ents.append({"type": "pre", "offset": pos, "length": _u16(body)})
-                emit(body)
+            # Telegram: bold/italic may not contain code or pre, so there the span stays literal
+            if nested or not closed or room[0] <= 0 or (fence and not body.strip()):
+                emit(s[i:end])
                 i = end
                 continue
-            end = _code_end(s, i)
-            if end == -1 or room[0] <= 0:
-                emit(s[i:i + run] if end == -1 else s[i:end])
-                i = i + run if end == -1 else end
-                continue
             room[0] -= 1
-            body = s[i + 1:end - 1]
-            ents.append({"type": "code", "offset": pos, "length": _u16(body)})
+            ents.append({"type": "pre" if fence else "code", "offset": pos, "length": _u16(body)})
             emit(body)
             i = end
             continue
@@ -272,7 +302,7 @@ def _parse(s, room, nested, tables=()):
                 i += 2
                 continue
             after = i + len(mark)
-            close = _find_close(s, after, mark, memo[mark])
+            close = _find_close(s, after, mark, memo[mark], tables)
             # every check by index first: a rejected opener must not copy up to a far closer
             ok = (close > after and not s[after].isspace()
                   and not s[close - 1].isspace() and room[0] > 0

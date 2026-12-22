@@ -285,6 +285,73 @@ class TgTableTests(unittest.TestCase):
         row = head + "| ```c``` | *x* |"
         self.assertEqual(to_entities(row + "\n\n```\ny\n```"), (row + "\n\ny", [ent("pre", len(row) + 2, 1)]))
 
+    def test_neg_span_running_into_table_keeps_cells(self):
+        # a code block or an emphasis that reaches into a table never gets the cells parsed
+        for text, want in (
+                # an emphasis before backticks that close nothing, then the table
+                ("*``a`b```\n|h|\n|-|\n|*v*|w|\n```z*",
+                 ("*``ab``\n|h|\n|-|\n|*v*|w|\n```z*", [ent("code", 4, 1)])),
+                ("**``a`b```\n|h|\n|-|\n|**v**|w|\n```z**",
+                 ("**``ab``\n|h|\n|-|\n|**v**|w|\n```z**", [ent("code", 5, 1)])),
+                ("_``a`b```\n|h|\n|-|\n|_v_|w|\n```z_",
+                 ("_``ab``\n|h|\n|-|\n|_v_|w|\n```z_", [ent("code", 4, 1)])),
+                # a stray marker in the text above closes in a cell; the rest of that row is literal too
+                ("Wrap code in ``` like this:\n| Marker | Use |\n|---|---|\n| ``` | block |\n| **x** | bold |",
+                 ("Wrap code in  like this:\n| Marker | Use |\n|---|---|\n|  | block |\n| **x** | bold |",
+                  [ent("pre", 13, 41)])),
+                ("a ``` b\n|h|k|\n|-|-|\n|``` *u*|`c`|\n|_x_|y|\n\n*z*",
+                 ("a  b\n|h|k|\n|-|-|\n| *u*|`c`|\n|_x_|y|\n\nz", [ent("pre", 2, 16), ent("italic", 37, 1)])),
+                # the block closes in the header line
+                ("```\nx\n``` a | *b*\n|-|-|\n|*v*|w|", ("x a | *b*\n|-|-|\n|*v*|w|", [ent("pre", 0, 1)])),
+                # a block inside the table, with an emphasis opened in one cell and closed after it
+                ("|h|k|\n|-|-|\n|*a|```\ny\n```*|*v*|\n|**w**|z|",
+                 ("|h|k|\n|-|-|\n|*a|y*|*v*|\n|**w**|z|", [ent("pre", 16, 1)])),
+                # an emphasis before a block that closes in a row stops at the row
+                ("*p ```\n|h|\n|-|\n|```*|*v*|\n|*w*|", ("*p |h|\n|-|\n|*|*v*|\n|*w*|", [ent("pre", 3, 9)])),
+                # the block opens in the header line
+                ("|*h*|```\n|-|\n```|*v*|", ("|*h*||-||*v*|", [ent("pre", 5, 3)])),
+                # the row that closes the block has cells left: what follows is the same table
+                ("```\n|h|\n|-|\n|x|``` c|d|\n|e|\n|-|\n|*v*|",
+                 ("|h|\n|-|\n|x| c|d|\n|e|\n|-|\n|*v*|", [ent("pre", 0, 11)])),
+                # one block closes at the end of a row and the next row opens another
+                ("```\n|h|\n|-|\n|x|```\n```a|b\ny\n``` *v*|z",
+                 ("|h|\n|-|\n|x|\na|b\ny *v*|z", [ent("pre", 0, 11), ent("pre", 12, 5)]))):
+            self.assertEqual(to_entities(text), want, text)
+            self.assertIsNone(validate_entities(*want), text)
+
+    def test_neg_table_after_closing_fence_is_drawn(self):
+        # the block ends in a row of its own table; the table below it is whole
+        self.assertEqual(to_entities("```\n|a|\n|-|\n|x|```\n|h|\n|-|\n|*v*|"),
+                         ("|a|\n|-|\n|x|\nh\n-\nv", [ent("pre", 0, 11), ent("pre", 12, 5)]))
+        self.assertEqual(to_entities("```\nx\n```\n|h|\n|-|\n|*v*|"),
+                         ("x\nh\n-\nv", [ent("pre", 0, 1), ent("pre", 2, 5)]))
+
+    def test_neg_backtick_run_in_cell_counts_once(self):
+        # the ``` in "`x```" belongs to an inline span and its tail, so the next one opens the block
+        self.assertEqual(to_entities("|h|\n|-|\n|`x``` ```\ny\n```"),
+                         ("|h|\n|-|\n|`x``` y", [ent("pre", 15, 1)]))
+        self.assertEqual(to_entities("|h|\n|-|\n|*v*````\ny\n```\n*z*"),
+                         ("|h|\n|-|\n|*v*`\ny\nz", [ent("pre", 12, 3), ent("italic", 16, 1)]))
+        # the closer search and the parser agree on a run that is plain text
+        self.assertEqual(to_entities("*``b a ``*"), ("``b a ``", [ent("italic", 0, 8)]))
+
+    def test_row_ending_in_code_span_is_drawn(self):
+        self.assertEqual(to_entities("h|`k`\n-|-\n1|2"), ("h  k\n-  -\n1  2", [ent("pre", 0, 14)]))
+
+    def test_neg_tone_needs_modifier_base(self):
+        for cell in ("漢🏽", "한🏽", "✅🏽", "😀🏽", "🏽🏽"):
+            self.assertEqual(table_to_pre(table(["h"], [cell])), "h\n----\n" + cell, ascii(cell))
+            self.refused(table(["h"], [cell * 16]))
+        for cell in ("☝🏽", "👋🏿", "🤝🏻", "🫶🏼"):
+            self.assertEqual(table_to_pre(table(["h"], [cell])), "h\n--\n" + cell, ascii(cell))
+        self.assertIsNotNone(table_to_pre(table(["h"], ["👍🏽" * 16])))
+        self.refused(table(["h"], ["☰" * 17]))
+        self.refused(table(["h"], ["▶" * 17]))
+
+    def test_crlf_after_table_stays(self):
+        self.assertEqual(to_entities("*a*\r\n|h|\r\n|-|\r\n|1|\r\nnext\r\n"),
+                         ("a\r\nh\n-\n1\r\nnext\r\n", [ent("italic", 0, 1), ent("pre", 3, 5)]))
+
     def test_neg_plain_rule_is_no_table(self):
         # a dash line without a pipe is a divider: formatting goes on, and a table below it is drawn
         self.assertEqual(to_entities("*a|b*\n---\n*c|d*"), ("a|b\n---\nc|d", [ent("italic", 0, 3), ent("italic", 8, 3)]))
@@ -312,7 +379,8 @@ class TgTableTests(unittest.TestCase):
 
     def test_neg_table_scan_linear(self):
         for unit in ("| a | b |\n", "|---|---|\n", "| a |\n|---|\n", "| a |\n|---|\n| 1 |\n\n", "|", "-|", "\n",
-                     "|a|\n|-|\n| *a | `b |\n", "|a|\n|-|\n| ``` |\n", "\\", "\\|"):
+                     "|a|\n|-|\n| *a | `b |\n", "|a|\n|-|\n| ``` |\n", "\\", "\\|", "`", "```\n|a|\n|-|\n",
+                     "*``a`b```\n|h|\n|-|\n", "|a|\n|-|\n|x|```\n"):
             short, long = (unit * (size // len(unit)) for size in (2000, 8000))
             self.assertLess(work(long), 6 * work(short), unit)
 
