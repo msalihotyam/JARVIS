@@ -259,6 +259,21 @@ class E8ReaderTests(unittest.TestCase):
                 self.assertEqual(verdict, gate.NOT_READY)
                 self.assertEqual(reasons, [f"E8 window has {want} slices, needs 10"])
 
+    def test_partial_window_branch(self):
+        # fewer than 10 slices are measured as one whole set: the difference is named beside the short window
+        for n, at in ((9, 8), (9, 0), (1, 0)):
+            with self.subTest(n=n, at=at):
+                e8 = gate.e8_readings(kpi_rows(n, worse_at={at}))
+                self.assertEqual(e8, {g: {**GOOD_E8, "slices": n, "worse": ["finish_seconds"]} for g in gate.GROUPS})
+                shadow, _, drills, done = inputs()
+                self.assertEqual(gate.check(shadow, e8, drills, done)["R17R18"],
+                                 (gate.NOT_READY, [f"E8 window has {n} slices, needs 10",
+                                                   "E8 worse than conveyor: finish_seconds"]))
+        # one set, not smaller windows: a fast last slice makes up for a slow first one
+        evened = [dataclasses.replace(r, finish_seconds=30.0) if (r.slice_id, r.source) == ("s08", "n6") else r
+                  for r in kpi_rows(9, worse_at={0})]
+        self.assertEqual(gate.e8_readings(evened)["R17R18"], {**GOOD_E8, "slices": 9})
+
     def test_neg_any_worse_measure_not_ready(self):
         # slice 0 slower: only the first of the 3 rolling windows (12 slices) is worse, and that is enough
         for kpi in (kpi_rows(12, worse_at={0}), kpi_rows(10, worse_at={9})):
