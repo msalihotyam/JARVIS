@@ -434,6 +434,13 @@ def instance_lock(root):
     lock = QLockFile(str(path))
     if lock.tryLock(0):
         return lock
+    if lock.error() == QLockFile.LockError.LockFailedError:
+        try:
+            path.unlink()            # Windows deletes no open file: this works only on a crash's leftover (empty, half-written)
+        except OSError:
+            return None
+        if lock.tryLock(0):
+            return lock
     if lock.error() != QLockFile.LockError.LockFailedError:
         raise OSError(f"{path}: {lock.error().name}")
     return None
@@ -479,8 +486,9 @@ def stow(app, win, tray):
     app.setWindowIcon(icon)
     win.setIcon(icon)
     made = tray.make(app, icon, show, lambda: win.setProperty("quitNow", True))
-    app.setQuitOnLastWindowClosed(False)
-    win.setProperty("stowable", True)
+    if made.isSystemTrayAvailable():  # else nothing could bring a hidden window back
+        app.setQuitOnLastWindowClosed(False)
+        win.setProperty("stowable", True)
     return show, made
 
 

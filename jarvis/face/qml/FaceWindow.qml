@@ -40,7 +40,7 @@ Window {
     property bool quitting: false
     property bool stowable: false                         // WINTRAY2: set by the shell once its tray is up
     property bool quitNow: false                          // WINTRAY2: the tray's Kapat; the ring menu's one quit path
-    onQuitNowChanged: if (quitNow) ringItem.quitAsked()
+    onQuitNowChanged: if (quitNow) { quitNow = false; ringItem.quitAsked() }   // reset: a refused quit can be asked again
     property bool reducedMotion: t.motion_medium === 0
     property int windowMs: typeof t.motion_window === "number" ? t.motion_window : t.motion_slow
     property string notice: ""

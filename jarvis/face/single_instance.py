@@ -42,6 +42,7 @@ class _Server(QLocalServer):
             conn.setParent(None)                     # a child with a pending deleteLater crashes when the server goes
             if len(self._open) >= MAX_OPEN:
                 continue                             # its last reference goes here, and that closes it
+            conn.setReadBufferSize(READ_MAX)         # else Qt takes in whatever is sent before the first read
             timer = self.startTimer(DEADLINE_MS)
             self._open[timer] = [conn, b""]
             conn.readyRead.connect(lambda t=timer: self._read(t))
@@ -55,6 +56,8 @@ class _Server(QLocalServer):
             return
         if got == SHOW:
             self._on_show()
+            if timer not in self._open:
+                return                               # its deadline came while the window was showing itself
             conn.write(OK)
             conn.flush()
             conn.waitForBytesWritten(1000)

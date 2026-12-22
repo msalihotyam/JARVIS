@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ["QT_QPA_PLATFORM"] = "offscreen"          # never a real window, whatever the caller has set
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon  # noqa: E402
@@ -61,13 +61,18 @@ def alone(*args):
     return proc.returncode, proc.stderr
 
 
+def own_id(case):
+    """case.id() as an import of this module has it, also when the file itself is run (__main__)."""
+    return case.id().replace("__main__.", "tests.test_wintray2.", 1)
+
+
 def needs_widgets(cls):
     """cls itself on a QApplication; else the same test ids, each run in a python where this module comes first."""
     if isinstance(APP, QApplication):
         return cls
 
     def run_alone(self):
-        code, err = alone("-m", "unittest", self.id())
+        code, err = alone("-m", "unittest", own_id(self))
         self.assertEqual(0, code, err)
         self.assertRegex(err, r"(?m)^Ran 1 test in .*\n\nOK$")                 # a skip would say "OK (skipped=1)"
     names = unittest.defaultTestLoader.getTestCaseNames(cls)
@@ -183,6 +188,9 @@ class TrayTests(_Shell):
         self.addCleanup(APP.setWindowIcon, APP.windowIcon())
         APP.setWindowIcon(QIcon())                                      # a real run: nothing else sets a picture
         self.assertTrue(self.win.icon().isNull())
+        there = mock.patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True)   # offscreen has no tray
+        self.tray_there = there.start()
+        self.addCleanup(there.stop)
         self.show, self.icon, self.err = self.stow()
 
     def stow(self):
@@ -266,6 +274,21 @@ class TrayTests(_Shell):
         self.icon.contextMenu().actions()[1].trigger()
         self.assertTrue(self.win.property("quitting"))
         self.assertEqual((1, 1), (self.quits.count(), self.asked.count()))   # through the ring's quit signal
+
+    def test_neg_a_second_kapat_asks_again(self):
+        kapat = self.icon.contextMenu().actions()[1]
+        kapat.trigger()
+        self.assertFalse(self.win.property("quitNow"))                        # else a refused quit would be the last one
+        kapat.trigger()
+        self.assertEqual(2, self.asked.count())
+
+    def test_neg_no_system_tray_never_hides_the_window(self):
+        self.tray_there.return_value = False
+        self.win.setProperty("stowable", False)
+        APP.setQuitOnLastWindowClosed(True)
+        self.stow()
+        self.assertFalse(self.win.property("stowable"))                       # nothing could bring it back
+        self.assertTrue(APP.quitOnLastWindowClosed())
 
 
 class InstanceTests(unittest.TestCase):
@@ -410,6 +433,35 @@ class InstanceTests(unittest.TestCase):
         server = single_instance.listen(single_instance.name(self.tmp), lambda: None)
         self.assertIsNot(type(server), single_instance.Refused)
         self.addCleanup(server.close)
+
+    def test_neg_lock_file_nobody_holds_never_blocks_a_start(self):
+        path = self.tmp / "talk" / "state" / "face-shell.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for left in (b"", b"12", b"\0" * 40):                                 # a crash or power cut in the first write
+            with self.subTest(left=left):
+                path.write_bytes(left)
+                lock = shell.instance_lock(self.tmp)
+                self.assertIsNotNone(lock)
+                self.assertIsNone(shell.instance_lock(self.tmp))              # and it is a real lock
+                lock.unlock()
+
+    def test_neg_lock_file_between_create_and_write_is_held(self):
+        path = self.tmp / "talk" / "state" / "face-shell.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb"):                                                 # another start is about to write it
+            self.assertIsNone(shell.instance_lock(self.tmp))
+            self.assertTrue(path.exists())
+
+    def test_neg_ask_bounds_all_three_waits(self):
+        for args, wait_ms in (((), 3000), ((1234,), 1234)):
+            with self.subTest(args=args):
+                sock = mock.Mock()
+                sock.waitForReadyRead.return_value = False
+                sock.read.return_value.data.return_value = b""
+                with mock.patch.object(single_instance, "QLocalSocket", return_value=sock):
+                    self.assertFalse(single_instance.ask("pipe", *args))
+                for wait in (sock.waitForConnected, sock.waitForBytesWritten, sock.waitForReadyRead):
+                    wait.assert_called_once_with(wait_ms)
 
     def test_neg_listen_refuses_a_pipe_it_cannot_make(self):
         refused = single_instance.listen("", lambda: None)                     # no name: both listens fail
@@ -641,6 +693,24 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([mock.call(64)] * 3, sock.read.call_args_list)
         sock.readAll.assert_not_called()
 
+    def test_neg_a_client_cannot_fill_the_memory_before_a_read(self):
+        server = self.serve()
+        self.client()
+        self.until(lambda: len(server._open) == 1)
+        [(conn, _got)] = server._open.values()
+        self.assertEqual(64, conn.readBufferSize())
+
+    def test_neg_connection_that_ended_during_the_show_is_left_alone(self):
+        server, conn = self.serve(), mock.Mock()
+        conn.read.return_value.data.return_value = single_instance.SHOW
+        server._open[-1] = [conn, b""]
+        self.shown.side_effect = lambda: server._drop(-1)                     # its deadline came in a nested event loop
+        with mock.patch.object(server, "killTimer"):
+            server._read(-1)
+        self.shown.assert_called_once_with()
+        conn.write.assert_not_called()
+        conn.disconnectFromServer.assert_not_called()
+
     def test_neg_a_closed_connection_leaves_no_timer(self):
         server, conn = self.serve(), mock.Mock()
         server._open[-1] = [conn, b""]
@@ -679,10 +749,21 @@ class ServerTests(unittest.TestCase):
 
 class OrderTests(unittest.TestCase):
     def test_module_runs_after_a_qguiapplication(self):
-        code, err = alone("-c", textwrap.dedent(AFTER_GUI), self.id())
+        code, err = alone("-c", textwrap.dedent(AFTER_GUI), own_id(self))
         self.assertEqual(0, code, err)
         here = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[type(self).__module__]).countTestCases()
         self.assertEqual(f"cases {here - 1} skipped 0", err.splitlines()[-1])
+
+    def test_module_is_offscreen_whatever_the_caller_set(self):
+        code, err = alone("-c", "import os, sys; os.environ['QT_QPA_PLATFORM'] = 'minimal'; "
+                                "import tests.test_wintray2 as module; sys.exit(module.APP.platformName() != 'offscreen')")
+        self.assertEqual(0, code, err)
+
+    def test_ids_are_the_same_when_the_file_itself_is_run(self):
+        ran = mock.Mock()
+        for told in ("__main__.OrderTests.test_x", "tests.test_wintray2.OrderTests.test_x"):
+            ran.id.return_value = told
+            self.assertEqual("tests.test_wintray2.OrderTests.test_x", own_id(ran))
 
 
 def imports(path):
