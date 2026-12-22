@@ -1,5 +1,6 @@
 """AC2USAGE1: the usage file reader. TEMP files and a frozen now; no real usage file, no clock."""
 
+import contextlib
 import inspect
 import json
 import tempfile
@@ -33,14 +34,27 @@ def status(**changes):
     return json.dumps({k: v for k, v in data.items() if v is not None}, indent=2).encode()
 
 
-def live(pct=57, age=0, family="sonnet"):
-    """A real live file, measured ``age`` seconds before NOW."""
-    at = datetime.fromtimestamp(NOW - age, UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    return json.dumps({"family": family, "model": family, "effort": "high", "lane": "x",
-                       "base": "main", "cwd": "C:\\x", "worktree": "x", "branch": "x", "head": "0" * 40,
-                       "state": "busy", "busy": True, "updated_at": at, "context_pct": None,
-                       "power": {"ac": True, "pct": 100}, "paused": False, "last_auto": None,
-                       "plan_pct": None, "seven_pct": pct}).encode()
+def stamp(at):
+    return datetime.fromtimestamp(at, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def row(pct=57, age=0, **changes):
+    """A ledger row as the hook writes it (compact JSON), ended ``age`` seconds before NOW."""
+    data = {"start": stamp(NOW - age - 900), "end": stamp(NOW - age), "wall_s": 900, "lane": "X1",
+            "model": "claude-opus-5-6", "effort": "high",
+            "tokens": {"input": 63, "output": 28242, "cache_read": 1787519, "cache_creation": 458516},
+            "five_hour": {"start": None, "end": None}, "seven_day": {"start": 1, "end": pct},
+            "tool_calls": 91, "test_runs": [], "status": None}
+    return json.dumps(data | changes, separators=(",", ":")).encode()
+
+
+# Copied from build/ledger/slices.jsonl on 2026-12-22.
+REAL_ROW = (
+    b'{"start":"2026-12-22T14:59:24.829Z","end":"2026-12-22T15:13:36.104Z","wall_s":851,'
+    b'"lane":"REVEFFORT1","model":"claude-opus-5-6","effort":"medium","tokens":{"input":63,"output":28242,'
+    b'"cache_read":1787519,"cache_creation":458516},"five_hour":{"start":null,"end":null},'
+    b'"seven_day":{"start":92,"end":92},"tool_calls":91,"test_runs":[],"status":null}'
+)
 
 
 class ReadUsageTests(unittest.TestCase):
@@ -49,15 +63,15 @@ class ReadUsageTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
         self.path = root / "status.json"
-        self.lanes = root / "lanes"
-        self.lanes.mkdir()
-        self.put()
+        self.ledger = root / "slices.jsonl"
+        self.put(row())
 
-    def put(self, raw=None, name="sonnet"):
-        (self.lanes / f"{name}.json").write_bytes(live() if raw is None else raw)
+    def put(self, *rows):
+        """The whole ledger, every row with its line break."""
+        self.ledger.write_bytes(b"".join(r + b"\n" for r in rows))
 
     def read(self, now=NOW):
-        return read_usage(self.path, self.lanes, now=now)
+        return read_usage(self.path, self.ledger, now=now)
 
     def pct(self):
         """The percentage with a good status file; None when unknown."""
@@ -80,7 +94,7 @@ class ReadUsageTests(unittest.TestCase):
     def test_stale_reading_is_unknown(self):
         self.assertIsInstance(self.gate(status(), int(TS) + STATUS_FRESH_S), E6State)
         self.assert_unknown(status(), int(TS) + STATUS_FRESH_S + 1)
-        self.put(live(age=HOUR))  # the status alone is from the future
+        self.put(row(age=HOUR))  # the status alone is from the future
         self.assertIsInstance(self.gate(status(), int(TS)), E6State)
         self.assert_unknown(status(), int(TS) - 1)
 
@@ -125,38 +139,44 @@ class ReadUsageTests(unittest.TestCase):
             self.assert_unknown(raw + b" ")  # still valid JSON: only the cap refuses it
 
     def test_reads_are_bounded(self):
-        """No file is read further than one byte over its cap."""
+        """The status file: one byte over its cap. The ledger: the last 1 MiB and the byte before it."""
         self.path.write_bytes(status())
-        real, sizes = Path.open, {}
+        cap = work_usage.LEDGER_TAIL_BYTES
+        self.ledger.write_bytes(b"x" * (2 * cap) + b"\n" + row() + b"\n")
+        size = self.ledger.stat().st_size
+        real, reads = Path.open, []
 
         def spy(path, *args, **kwargs):
             fh = real(path, *args, **kwargs)
             self.addCleanup(fh.close)
             wrapped = mock.MagicMock()
-            wrapped.__enter__.return_value.read.side_effect = (
-                lambda *a: sizes.setdefault(path.name, a) and fh.read(*a))
+            inner = wrapped.__enter__.return_value
+            inner.seek.side_effect = fh.seek
+            inner.read.side_effect = lambda *a: reads.append((path.name, fh.tell(), a)) or fh.read(*a)
             return wrapped
 
         with mock.patch.object(Path, "open", spy):
             got = self.read()
-        self.assertEqual(sizes, {"status.json": (work_usage.MAX_BYTES + 1,),
-                                 "sonnet.json": (work_usage.LIVE_MAX_BYTES + 1,)})
+        self.assertEqual(reads, [("status.json", 0, (work_usage.MAX_BYTES + 1,)),
+                                 ("slices.jsonl", size - cap - 1, (cap + 1,))])
         self.assertEqual(len(got), 1)
 
     def test_paths_have_no_default(self):
         params = inspect.signature(read_usage).parameters
-        self.assertEqual(list(params), ["status_path", "lanes_dir", "now"])
+        self.assertEqual(list(params), ["status_path", "ledger_path", "now"])
         for param in params.values():
             self.assertIs(param.default, inspect.Parameter.empty)
 
     def test_bad_path_or_now_never_raises(self):
         self.path.write_bytes(status())
         self.assertEqual(len(self.read()), 1)
-        bad = (None, 0, True, b"x", "", "a\x00b", "status.json")
-        each(self, (*bad, self.lanes),
-             lambda p: self.assertEqual(read_usage(p, self.lanes, now=NOW), ()))
-        each(self, (*bad, self.path, self.lanes / "none"),
-             lambda p: self.assertEqual(read_usage(self.path, p, now=NOW), ()))
+        root = self.path.parent
+        bad = (None, 0, True, b"x", "", "a\x00b", root)
+        with contextlib.chdir(root):  # the relative names lead to the good files
+            each(self, (*bad, self.path.name),
+                 lambda p: self.assertEqual(read_usage(p, self.ledger, now=NOW), ()))
+            each(self, (*bad, self.ledger.name, self.path, root / "none"),
+                 lambda p: self.assertEqual(read_usage(self.path, p, now=NOW), ()))
         each(self, HOSTILE_NUMBERS + (None, "1", []),
              lambda n: self.assertEqual(self.read(n), ()))
 
@@ -172,24 +192,22 @@ class ReadUsageTests(unittest.TestCase):
 
         for bad in (r"\\srv\share\x", "//srv/share/x", r"\\.\C:\x", r"\\?\UNC\srv\share\x",
                     "\\\\?\\"):
-            for which in ("status", "lanes"):
-                args = [str(self.path), str(self.lanes)]
+            for which in ("status", "ledger"):
+                args = [str(self.path), str(self.ledger)]
                 index = 0 if which == "status" else 1
                 args[index] = "\\\\?\\" + args[index] if bad == "\\\\?\\" else bad
                 touched.clear()
                 with self.subTest(bad=bad, which=which), \
                         mock.patch.object(n6_act_power, "_lstat", lstat), \
-                        mock.patch.object(Path, "open", lambda p, *a: touched.append(f"open {p}")), \
-                        mock.patch.object(Path, "glob", lambda p, *a: touched.append(f"glob {p}")):
+                        mock.patch.object(Path, "open", lambda p, *a: touched.append(f"open {p}")):
                     self.assertEqual(read_usage(*args, now=NOW), ())
-                    self.assertEqual([t for t in touched if t.startswith(("\\\\", "open", "glob"))], [])
+                    self.assertEqual([t for t in touched if t.startswith(("\\\\", "open"))], [])
 
     def test_linked_path_is_refused(self):
         """A link could lead to the network. The link is simulated: making one needs rights."""
         self.path.write_bytes(status())
-        self.put(live(97), "opus")
         real = n6_act_power._lstat
-        for name, want in (("none", 97), ("status.json", None), ("lanes", None), ("opus.json", 57)):
+        for name, want in (("none", 57), ("status.json", None), ("slices.jsonl", None)):
             def lstat(path, name=name):
                 st = real(path)
                 return mock.Mock(st_mode=0o120777, st_file_attributes=0) if path.name == name else st
@@ -198,107 +216,165 @@ class ReadUsageTests(unittest.TestCase):
                 self.assertEqual(self.pct(), want)
 
     def test_fresh_reading_passes_the_gate(self):
-        self.put(live(57, age=60))  # the result carries now, not the time of the measurement
+        self.put(row(57, age=60))  # the result carries now, not the time of the measurement
         got = self.gate(status())
         self.assertEqual((type(got), got.state, got.usage_pct), (E6State, "below_line", 57.0))
-        self.assertEqual(read_usage(str(self.path), str(self.lanes), now=NOW),
-                         (Reading(57.0, NOW, "live:sonnet+status", WINDOW),))
+        self.assertEqual(read_usage(str(self.path), str(self.ledger), now=NOW),
+                         (Reading(57.0, NOW, "ledger+status", WINDOW),))
         self.assertEqual(self.gate(status(usage_pct=95)), Refused("reserve"))
 
-    def test_newer_higher_live_reading_is_refused_as_reserve(self):
+    def test_newer_higher_row_is_refused_as_reserve(self):
         """The conveyor holds a jump back and still writes 57 with a fresh updated_at."""
-        self.put(live(57, age=HOUR // 2))
+        self.put(row(57, HOUR // 2))
         self.assertIsInstance(self.gate(status()), E6State)
-        self.put(live(97), "opus")
+        self.put(row(57, HOUR // 2), row(97))
         self.assertEqual(self.gate(status()), Refused("reserve"))
 
-    def test_old_percentage_under_a_new_stamp_does_not_hide_a_higher_one(self):
-        """The hook that writes the live files can stamp an old percentage with the time of the write."""
-        self.put(live(57))
+    def test_later_rows_with_an_old_percentage_do_not_remove_a_higher_one(self):
+        """Finding F1: another session writes its carried-over 57, or no number, after the 97."""
+        self.put(row(57, 600), row(57, 400), row(57, 200), row(57))
         self.assertIsInstance(self.gate(status()), E6State)
-        self.put(live(97, age=60), "opus")
+        none = row(seven_day={"start": None, "end": None})
+        self.put(row(97, 600), row(57, 400), row(57, 200), row(57), none)
         self.assertEqual(self.gate(status()), Refused("reserve"))
-        self.assertEqual(self.read(), (Reading(97.0, NOW, "live:opus+status", WINDOW),))
+        self.assertEqual(self.read(), (Reading(97.0, NOW, "ledger+status", WINDOW),))
+
+    def test_row_up_to_a_minute_ahead_counts_as_now(self):
+        """Finding F2: a row written after the caller took its now is no doubt."""
+        self.path.write_bytes(status())
+        for ahead, counts in ((0.001, True), (30, True), (60, True), (60.001, False), (600, False)):
+            with self.subTest(ahead=ahead):
+                self.put(row(57), row(97, -ahead))
+                self.assertEqual(self.read()[0].pct, 97 if counts else 57)
+                self.put(row(97, -ahead))  # alone, and with the time of the caller
+                want = (Reading(97.0, NOW, "ledger+status", WINDOW),) if counts else ()
+                self.assertEqual(self.read(), want)
+        ahead = status(pace={"window_start": stamp(NOW + 20)})
+        self.put(row(97, -30))
+        self.assert_unknown(ahead)  # it counts as now, so it is not after a start in the future
 
     def test_reading_is_aged_by_its_own_time(self):
         for age, want in ((0, 57), (HOUR, 57), (2 * HOUR, 57), (2 * HOUR + 1, 63), (3 * HOUR - 1, 63),
                           (3 * HOUR, 66), (5 * HOUR, 72), (24 * HOUR, 100), (24 * HOUR + 1, None),
                           (25 * HOUR, None)):
             with self.subTest(age=age):
-                self.put(live(57, age))
+                self.put(row(57, age))
                 self.assertEqual(self.pct(), want)
-        self.put(live(10, 24 * HOUR))
+        self.put(row(10, 24 * HOUR))
         self.path.write_bytes(status(usage_pct=20))
         self.assertEqual(self.read()[0].pct, 82)
 
     def test_larger_percentage_counts_up_to_100(self):
         self.path.write_bytes(status(usage_pct=80))
         self.assertEqual(self.read()[0].pct, 80)
-        self.put(live(57, 3 * HOUR))  # 66 when aged: the status counts here too
+        self.put(row(57, 3 * HOUR))  # 66 when aged: the status counts here too
         self.assertEqual(self.read()[0].pct, 80)
-        self.put(live(99, 2 * HOUR + 1))
+        self.put(row(99, 2 * HOUR + 1))
         self.assertEqual(self.read()[0].pct, 100)
 
     def test_largest_of_the_last_two_hours_decides(self):
-        self.put(live(90, 2 * HOUR + 1), "opus")
-        self.assertEqual(self.pct(), 57)  # only sonnet is fresh
-        self.put(live(90, 2 * HOUR), "opus")
+        self.put(row(90, 2 * HOUR + 1), row(57))
+        self.assertEqual(self.pct(), 57)  # only the second one is fresh
+        self.put(row(90, 2 * HOUR), row(57))
         self.assertEqual(self.pct(), 90)
-        self.put(live(61), "fable")
+        self.put(row(61), row(90, 2 * HOUR), row(57))
         self.assertEqual(self.pct(), 90)
 
-    def test_newest_live_reading_decides_when_none_is_fresh(self):
-        self.put(live(57, 3 * HOUR))
-        self.put(live(60, 5 * HOUR), "opus")  # larger, and larger still with its 15 points
+    def test_newest_row_decides_when_none_is_fresh(self):
+        """The newest by its time, not by its place in the file."""
+        self.put(row(57, 3 * HOUR), row(60, 5 * HOUR))  # larger, and larger still with its 15 points
         self.assertEqual(self.pct(), 66)
-        self.put(live(61, 3 * HOUR), "zeta")  # the same time as sonnet: the higher one, though read last
-        self.assertEqual(self.pct(), 70)
+        for pair in ((57, 61), (61, 57)):  # the same time: the higher one
+            with self.subTest(pair=pair):
+                self.put(*(row(pct, 3 * HOUR) for pct in pair))
+                self.assertEqual(self.pct(), 70)
 
-    def test_live_file_from_before_the_window_is_left_out(self):
-        start = NOW - HOUR
-        self.path.write_bytes(status(pace={"window_start": datetime.fromtimestamp(start, UTC).isoformat()}))
-        self.put(live(97, HOUR + 1), "opus")
-        self.assertEqual(self.read()[0].pct, 57)
-        self.put(live(97, HOUR), "opus")  # exactly at the start: inside, as in n6_usage.resolve
-        self.assertEqual(self.read()[0].pct, 97)
-        (self.lanes / "sonnet.json").unlink()
-        for age in (HOUR + 1, 3 * HOUR):  # alone: neither rule may take it
+    def test_row_from_before_the_window_is_left_out(self):
+        for age in (HOUR, 3 * HOUR):  # neither rule may take it
             with self.subTest(age=age):
-                self.put(live(97, age), "opus")
+                self.path.write_bytes(status(pace={"window_start": stamp(NOW - age)}))
+                self.put(row(97, age + 1), row(57))
+                self.assertEqual(self.read()[0].pct, 57)
+                self.put(row(97, age + 1))
                 self.assertEqual(self.read(), ())
+                self.put(row(80, age))  # exactly at the start: inside, as in n6_usage.resolve
+                self.assertEqual(self.read()[0].pct, 80 if age == HOUR else 89)
 
-    def test_unusable_live_file_is_skipped(self):
-        good = live(99)
-        wide = good + b" " * (work_usage.LIVE_MAX_BYTES + 1 - len(good))
-        self.put(wide[:-1], "opus")
-        self.assertEqual(self.pct(), 99)  # exactly at the cap
-        (self.lanes / "folder.json").mkdir()
-        (self.lanes / "folder.json" / "deep.json").write_bytes(good)  # only files directly in the folder count
-        for name, raw in (("future", live(99, -1)), ("old family", live(99, 18 * 24 * HOUR)),
-                          ("oversized", wide), ("broken", good[:-1]), ("empty", b""),
-                          ("list", b"[]"), ("utf-16", good.decode().encode("utf-16")),
-                          ("duplicate", b'{"seven_pct": 1,' + good[1:]),
-                          ("no pct", live(None)), ("pct 101", live(101)), ("pct true", live(True))):
+    def test_start_counts_only_without_an_end(self):
+        self.put(row(seven_day={"start": 97, "end": None}))
+        self.assertEqual(self.pct(), 97)
+        self.put(row(seven_day={"start": 97, "end": 60}))
+        self.assertEqual(self.pct(), 60)
+
+    def test_unusable_row_is_skipped(self):
+        good = row(99)
+        self.put(row(57), good)
+        self.assertEqual(self.pct(), 99)
+        naive = datetime.fromtimestamp(NOW, ISTANBUL).strftime("%Y-%m-%dT%H:%M:%S")
+        for name, raw in (("half", good[:-1]), ("empty", b""), ("list", b"[]"), ("not utf-8", b"\xff" + good),
+                          ("bom", b"\xef\xbb\xbf" + good), ("deep", b"[" * 100_000),
+                          ("duplicate", b'{"tool_calls":1,' + good[1:]),
+                          ("no number", row(seven_day={"start": None, "end": None})),
+                          ("no week", row(seven_day=None)), ("week a list", row(seven_day=[99, 99])),
+                          ("pct 101", row(101)), ("pct -1", row(-1)), ("pct true", row(True)),
+                          ("pct text", row("99")), ("pct huge", row(10**400)),
+                          ("bad end, good start", row(seven_day={"start": 99, "end": "99"})),
+                          ("no time", row(99, end=None)), ("time a number", row(99, end=NOW)),
+                          ("time without a zone", row(99, end=naive)),
+                          ("time with an offset", row(99, end=naive + "+03:00")),
+                          ("time broken", row(99, end="2026-13-45T10:00:00.000Z"))):
             with self.subTest(name=name):
-                self.put(raw, "opus")
+                self.put(row(57), raw, row(56))
                 self.assertEqual(self.pct(), 57)
+                self.put(raw)  # alone: nothing else hides a number read from it
+                self.assertIsNone(self.pct())
 
-    def test_no_live_file_is_unknown(self):
+    def test_last_line_without_its_line_break_is_ignored(self):
+        """A complete row, so only the missing line break can refuse it."""
+        self.ledger.write_bytes(row(57) + b"\n" + row(97))
         self.assertEqual(self.pct(), 57)
-        (self.lanes / "sonnet.json").rename(self.lanes / "sonnet.json.tmp")
-        self.assert_unknown(status())
-
-    def test_caps_are_as_decided(self):
-        """The real status file was 3.3 MB on 2026-12-22, so a small cap would mean always unknown."""
-        self.assertEqual((work_usage.MAX_BYTES, work_usage.LIVE_MAX_BYTES, work_usage.LIVE_MAX_FILES),
-                         (32 * 1024 * 1024, 64 * 1024, 20))
-
-    def test_too_many_live_files_are_unknown(self):
-        for n in range(work_usage.LIVE_MAX_FILES - 1):
-            self.put(live(50), f"f{n}")
-        self.assertEqual(self.pct(), 57)
-        self.put(live(50), "one more")
+        self.ledger.write_bytes(row(97))
         self.assertIsNone(self.pct())
+        self.put(row(57), row(97))
+        self.assertEqual(self.pct(), 97)
+
+    def test_only_the_last_mib_is_read(self):
+        """Real rows up to the real size. The cut falls exactly before a complete row."""
+        cap = work_usage.LEDGER_TAIL_BYTES
+        first, line = row(97) + b"\n", row(57) + b"\n"
+        count, spaces = divmod(cap - len(first), len(line))
+        tail = first + b" " * spaces + line * count
+        self.assertEqual(len(tail), cap)
+        for name, before, want in (("whole file", b"", 97), ("whole first line", line, 97),
+                                   ("torn first line", b"x" * 50, 57), ("one byte", b"x", 57),
+                                   ("cut at a space", b"x ", 57)):  # what is left is valid JSON
+            with self.subTest(name=name):
+                self.ledger.write_bytes(before + tail)
+                self.assertEqual(self.pct(), want)
+        self.ledger.write_bytes(tail + line)
+        self.assertEqual(self.pct(), 57)  # the 97 now lies before the cut
+        self.ledger.write_bytes(row(97) + b"\n" + b"x" * cap + b"\n")
+        self.assertIsNone(self.pct())  # no good row in the part that is read
+
+    def test_real_row_is_read(self):
+        """The bytes of the real producer, with a status file of the same minute."""
+        now = datetime(2026, 12, 22, 15, 14, tzinfo=UTC).timestamp()
+        self.put(REAL_ROW)
+        start = "2026-12-17T22:00:00"
+        raw = status(updated_at="2026-12-22T18:13:40", pace={"window_start": start})
+        self.assertEqual(self.gate(raw, now).usage_pct, 92)
+        self.assertEqual(self.read(now), (Reading(92.0, now, "ledger+status", start),))
+
+    def test_ledger_without_a_row_is_unknown(self):
+        self.assertEqual(self.pct(), 57)
+        for raw in (b"", b"\n", b"\n\n"):
+            with self.subTest(raw=raw):
+                self.ledger.write_bytes(raw)
+                self.assert_unknown(status())
+
+    def test_limits_are_as_decided(self):
+        """The real status file was 3.3 MB on 2026-12-22, so a small cap would mean always unknown."""
+        self.assertEqual((work_usage.MAX_BYTES, work_usage.LEDGER_TAIL_BYTES), (32 * 1024 * 1024, 1024 * 1024))
 
 
 if __name__ == "__main__":
