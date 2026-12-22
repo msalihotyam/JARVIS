@@ -2155,6 +2155,16 @@ class TestPaceGovernor(TestUsageGuard):
         self.assertNotIn("salih_keep_window", cfg)
         self.assertEqual(cfg["window_start"], conveyor.iso(self.t))
 
+    def test_chain_effort_survives_a_reset(self):  # CHAINEFF1: a reset rewrites pace.json
+        self.pace(mode="paced", window_start=conveyor.iso(self.t - 6 * 86400), chain_effort={"CDX": "high"})
+        self.ledger(96)
+        self.c.pass_once()
+        self.t += 3600
+        self.ledger(56)
+        self.c.pass_once()
+        cfg = self.pace_file()
+        self.assertEqual((cfg["window_start"], cfg["chain_effort"]), (conveyor.iso(self.t), {"CDX": "high"}))
+
     def test_pace_bands_at_boundaries(self):
         for pct, want in ((52, 3), (52.1, 2), (57, 2), (57.1, 2), (62, 2), (62.1, 2), (96.9, 2)):
             self.fresh()
@@ -6628,6 +6638,14 @@ class TestAutoFix(AutopilotBase):
         self.int_lane()
         self.finish("INT9", "BLOCKED", f"FAILURE:\n  {FAILING}\n  line 367: assertFalse\n")
 
+    def test_the_rerun_of_a_max_lane_is_capped_at_xhigh(self):  # CHAINEFF1
+        with mock.patch.dict(globals(), INT_HDR=INT_HDR.replace("effort=medium", "effort=max")):
+            self.blocked_int()
+        self.finish("INT9-AFX", "PASS", "FIX COMMIT: x\n")
+        call = self.fake.bg_calls()[-1]
+        self.assertEqual(call[:7], ["--bg", "--name", "INT9-R", "--model", "sonnet", "--effort", "xhigh"])
+        self.assertTrue(call[-1].startswith("@jarvis lane=INT9-R model=sonnet effort=xhigh base=main\n"))
+
     def test_one_fix_lane_then_the_rerun(self):
         self.blocked_int()
         (ev,) = self.ev("auto_fix")
@@ -7425,6 +7443,20 @@ class TestCandidate(AutopilotBase):
         afx = (self.base / "prompts" / "auto" / "INT1-1-AFX.md").read_text(encoding="utf-8")
         self.assertIn(SHA_A, afx)
         self.assertIn("tests.test_core.TestCore.test_x", afx)
+
+    def test_the_split_of_a_max_lane_is_capped_at_xhigh(self):  # CHAINEFF1
+        self.git.failed_log = "FAIL: test_x (tests.test_core.TestCore.test_x)\n"
+        self.git.picks_log = f"@@{SHA_A} feat: core\njarvis/core.py\n\n@@{SHA_B} feat: ui\njarvis/ui.py\n"
+        with mock.patch.dict(globals(), INT_HDR=INT_HDR.replace("effort=medium", "effort=max")):
+            self.cand("INT1", SHA_B)
+        self.git.ci(SHA_B, "failure")
+        self.c.pass_once()
+        self.assertEqual(self.ev("auto_split")[0]["fixes"], ["INT1-1-AFX"])
+        s = (self.base / "prompts" / "auto" / "INT1-S.md").read_text(encoding="utf-8")
+        self.assertTrue(s.startswith("@jarvis lane=INT1-S model=sonnet effort=xhigh base=main\n"), s[:80])
+        self.finish("INT1-1-AFX", "PASS", "FIX COMMIT: x\n")
+        call = next(c for c in self.fake.bg_calls() if c[2] == "INT1-S")
+        self.assertEqual(call[5:7], ["--effort", "xhigh"])
 
     def test_unmapped_red_candidate_falls_back_to_one_fix_chain(self):
         self.git.failed_log = "ERROR: test_y (tests.test_other.T.test_y)\n"
@@ -10907,23 +10939,23 @@ class TestChain(AutopilotBase):
         self.assertEqual((m, e, r), ("sonnet", "high", "tier T1 review"))
         self.assertTrue(head.startswith("@jarvis lane=CLREV-SRC model=sonnet effort=high "), head)
         m, e, r, head = self.routed("CDX", "T1", done=("CLREV-SRC",))
-        self.assertEqual((m, e, r), ("sonnet", "high", "Codex wrapper"))
-        self.assertTrue(head.startswith("@jarvis lane=CDX-SRC model=sonnet effort=high "), head)
+        self.assertEqual((m, e, r), ("sonnet", "medium", "Codex wrapper"))
+        self.assertTrue(head.startswith("@jarvis lane=CDX-SRC model=sonnet effort=medium "), head)
 
     def test_modelroute1_t2_clrev_stays_opus_and_its_codex_wrapper_is_sonnet(self):
         m, e, r, head = self.routed("CLREV", "T2")
         self.assertEqual((m, e, r), ("opus", "high", "tier T2 review"))
         self.assertTrue(head.startswith("@jarvis lane=CLREV-SRC model=opus effort=high "), head)
         m, e, r, head = self.routed("CDX", "T2", done=("CLREV-SRC",))
-        self.assertEqual((m, e, r), ("sonnet", "high", "Codex wrapper"))
-        self.assertTrue(head.startswith("@jarvis lane=CDX-SRC model=sonnet effort=high "), head)
+        self.assertEqual((m, e, r), ("sonnet", "medium", "Codex wrapper"))
+        self.assertTrue(head.startswith("@jarvis lane=CDX-SRC model=sonnet effort=medium "), head)
 
     def test_modelroute1_table_is_tier_driven_and_int_is_unchanged(self):
         t = conveyor.CHAIN_MODELS
         self.assertEqual(set(t), {(s, x) for s in ("CLREV", "CDX", "INT") for x in ("T0", "T1", "T2")})
         self.assertEqual([t[("CLREV", x)][:2] for x in ("T0", "T1", "T2")],
                          [("sonnet", "high"), ("sonnet", "high"), ("opus", "high")])
-        self.assertEqual({t[("CDX", x)][:2] for x in ("T0", "T1", "T2")}, {("sonnet", "high")})
+        self.assertEqual({t[("CDX", x)][:2] for x in ("T0", "T1", "T2")}, {("sonnet", "medium")})
         self.assertEqual({t[("INT", x)][:2] for x in ("T0", "T1", "T2")}, {("sonnet", "medium")})
 
     def test_cdx_step_is_written_from_its_template_and_a_t2_int_records_no_exception(self):
@@ -10931,7 +10963,7 @@ class TestChain(AutopilotBase):
         self.assertIsNone(why)
         (new,) = ap["chain_slices"]
         self.assertEqual((new["id"], new["model"], new["effort"], new["files"]),
-                         ("CDX-SRC", "sonnet", "high", ["build/reports/CDX-SRC.md"]))  # MODELROUTE1
+                         ("CDX-SRC", "sonnet", "medium", ["build/reports/CDX-SRC.md"]))  # MODELROUTE1, CHAINEFF1
         self.assertIn(f"COMMIT: {self.SHA}", self.prompt("CDX-SRC").read_text(encoding="utf-8"))
         cdx = self.prompt("CDX-SRC").read_text(encoding="utf-8")
         for want in ("JARVIS_NTFY_TOPIC= codex exec", "--ignore-user-config", "CODEX RUN: rc=0 calls=<1-2>"):
@@ -13809,6 +13841,21 @@ class TestPrescreenGate(TestReviewAutoFix):
         self.assertEqual([e["id"] for e in self.ev("autofix_queued")], ["SRC-PS"])
         self.assertEqual((self.day()["runs"], self.day()["fix"]), (1, 1))
         self.assertNotIn("Run:", json.dumps(self.state()["prescreen"]))
+
+    def test_a_prescreen_fix_takes_the_fix_effort(self):  # CHAINEFF1
+        for conf, src, want, note in (({}, "max", "high", "; effort capped at high"), ({}, "medium", "medium", ""),
+                                      ({"FIX": "xhigh"}, "medium", "xhigh", "; effort from chain_effort")):
+            with self.subTest(conf=conf, src=src):
+                self.tearDown()
+                self.setUp()
+                f = self.base / "pace.json"
+                f.write_text(json.dumps({**json.loads(f.read_text(encoding="utf-8")), "chain_effort": conf}), encoding="utf-8")
+                self.screen(self.FIXV)
+                self.start(effort=src)
+                self.finish("SRC", "PASS", extra=self.PICK)
+                [new] = self.entry("SRC-PS")
+                self.assertEqual((new["effort"], new["route"]), (want, "ön tarama" + note))
+                self.assertIn(f" effort={want} ", self.prompt("SRC-PS").read_text(encoding="utf-8").split("\n", 1)[0])
 
     def test_skipped_and_raise_start_review(self):  # acceptance 2, 7; negative 1 (envelope, raise)
         for result, reason in ((conveyor.prescreen.Skipped("envelope"), "skipped:envelope"),
