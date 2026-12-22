@@ -119,6 +119,13 @@ _TC_GROUPED = re.compile(
 _SSN_PATTERN = re.compile(r"(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])")
 
 # --- phone numbers ---
+# A date after an amount or parcel number ("500.000 22.12.2026") is not the end of a phone number.
+# One separator within the date: "0212.345.10.12-14" is a number with an extension.
+_DATE_DAY, _DATE_MONTH = r"(?:0?[1-9]|[12]\d|3[01])", r"(?:0?[1-9]|1[0-2])"
+_THEN_DATE = (
+    r"\d{3}[\s./-]{1,3}" + _DATE_DAY + r"(?:\." + _DATE_MONTH + r"\.|/" + _DATE_MONTH + r"/|-" + _DATE_MONTH + r"-)"
+    r"(?:19|20)?\d{2}(?!\d)"
+)
 _PHONE_PATTERNS = (
     # TR mobile and landline: 0532 123 45 67, +90 532 123 4567, 5321234567, 0212 345 67 89
     re.compile(
@@ -128,7 +135,161 @@ _PHONE_PATTERNS = (
     re.compile(r"(?<![\w+])\+\d{1,3}[\s.-]?(?:\(\d{1,4}\)[\s.-]?)?\d{2,4}(?:[\s.-]?\d{2,4}){1,3}(?!\d)"),
     # North American: (415) 555-0132, 415-555-0132
     re.compile(r"(?<![\w(])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?!\d)"),
+    # The three patterns below add separators to the ones above and never replace them.
+    # TR with its trunk 0: any punctuation or space between the groups, mixed or
+    # doubled (the same class the subject-key normalizer folds). Not the pair
+    # "34.0522, -118.2437", the address "10.0.250.100:8080" or "0.3333333333".
+    re.compile(
+        r"(?<![\d+])(?:(?<!\d[.,])|(?=0[2-5]\d{2}(?!\d))(?!0\d{3}[,;/\s]{1,3}[-+]?\d{1,3}[.,]\d{4}))"
+        r"(?!0[.,]\d{4}|0[.,]\d{3},\s)"
+        r"0[\s./-]{0,3}\(?[2-5]\d{2}(?![\W_]{0,5}" + _THEN_DATE + r")"
+        r"[\W_]{0,5}\d{3}[\W_]{0,5}\d{2}[\W_]{0,5}\d{2}(?!\d)"
+    ),
+    # TR without the trunk 0 (532.123.45.67, +90/532/...): only space . / _ - because
+    # "500, 100, 20, 30" is a list; no operator uses 500 or 512, common in amounts
+    # and sizes. Not an amount before a time, year or date ("550.000 14.30").
+    re.compile(
+        r"(?<![\d+])(?:\+?90[\s./_-]{0,3})?\(?5(?:0[1-9]|1[013-9]|[2-9]\d)\)?"
+        r"(?!\.\d{3}\s[\s./-]?(?:[01]\d|2[0-3])[./][0-5]\d)(?!\.\d[05]0[\s/-]{1,3}(?:19|20)\d{2}(?!\d))"
+        r"(?![\s./-]{0,3}" + _THEN_DATE + r")"
+        r"[\s./_-]{0,3}\d{3}[\s./_-]{0,3}\d{2}[\s./_-]{0,3}\d{2}(?!\d|\.\d{2}(?!\d))"
+    ),
+    # international with a leading +, ten digits or more; not the signed amounts
+    # "+12.500 / -11.250" and not "+3 / 22.12.2026"
+    re.compile(
+        r"(?<![\w+])(?=\+(?:[\s./()_-]{0,4}\d){10})"
+        r"(?!\+\d{1,3}(?:\.\d{3}){1,3}\s?[/-]\s?[+-]?\d{1,3}(?:\.\d{3}){1,3}(?![.\d]))"
+        r"(?!\+\d{1,2}\s?/\s?" + _DATE_DAY + r"\." + _DATE_MONTH + r"\.(?:19|20)\d{2})"
+        r"\+\d{1,3}[\s./_-]{0,3}(?:\(\d{1,4}\)[\s./_-]{0,3})?\d{1,4}(?:[\s./_-]{0,3}\d{2,4}){1,5}(?!\d)"
+    ),
 )
+
+# A normalized subject key has lost the "+" of a foreign number and shows every
+# separator as "-": "+49 151 23456789" is stored as "49-151-23456789". A text
+# that is one key-shaped token is read as such a key, because the store checks
+# keys with the text classifier too.
+_KEY_MAX = 120  # the length cap of the key normalizer
+_KEY_SHAPE = re.compile(r"[^\W_]+(?:-[^\W_]+)*-?")
+_COUNTRY_CODE = re.compile(
+    r"1|7|2[07]|3[0-469]|4[013-9]|5[1-8]|6[0-6]|8[1246]|9[0-58]"
+    r"|2(?:1[1-368]|[2-6]\d|9[0179])|3[578]\d|42[013]|5[09]\d|6(?:[78]\d|9[0-2])"
+    r"|8(?:[08][08]|5[02356]|7[08]|8[16])|9(?:6[0-8]|7[0-7]|9[2-68])"
+)
+# Without a gap after the country code only known mobile ranges are told apart
+# from order, barcode and customer numbers.
+_COMPACT_MOBILE = re.compile(
+    r"1[2-9]\d{2}[2-9]\d{6}|79\d{9}"
+    # Egypt, not the timestamp 201012251430
+    r"|2010(?!(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d$)\d{8}|3069\d{8}|316\d{8}|324\d{8}|33[67]\d{8}|34[67]\d{8}"
+    r"|393\d{8,9}|407\d{8}|417\d{8}|436\d{8,10}|447\d{9}|467\d{8}|48[5-7]\d{8}|491[5-7]\d{8,9}"
+    r"|9665\d{8}|9715\d{8}|994[5-7]\d{8}|9955\d{8}|9725\d{8}|989\d{9}|9647\d{9}|91[6-9]\d{9}|923\d{9}"
+    r"|861[3-9]\d{9}|8210\d{8}|81[789]0\d{8}|628\d{8,10}|614\d{8}|55[1-9]\d9\d{8}"
+    r"|3519[1236]\d{7}|3538\d{8}|3598[789]\d{7}|380\d{9}"
+)
+_DAY_MONTH = (
+    r"(?:(?:0?[1-9]|[12]\d|30)-(?:0?[1-9]|1[0-2])|31-(?:0?[13578]|1[02]))"  # no 31-6: that is +31 6
+)
+_CLOCK = r"(?:[01]?\d|2[0-3])-[0-5]\d"
+_KEY_DATE = re.compile(
+    r"(?<!\d)(?:(?:19|20)\d{2}-(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])"
+    r"(?:[-tT]" + _CLOCK + r"-[0-5]\d-(?:\d{6}|\d{3}))?(?!\d)"
+    r"|" + _DAY_MONTH + r"-(?:19|20)\d{2}(?!\d)"
+    # a two-digit year only alone or before a time: "+33 6 12 34 56 78" is no date
+    r"|(?<!\d-)" + _DAY_MONTH + r"-[23]\d(?=(?:-" + _CLOCK + r"(?:-[0-5]\d)?)?(?!-?\d)))"
+)
+_KEY_ORDINARY = re.compile(
+    r"\d{1,3}(?:-\d{3}){1,2}-\d{2}"  # 34.345.678,90
+    r"|\d{1,3}(?:-\d{3})?(?:-000){2,3}"  # 34.500.000.000
+    r"|\d{1,2}-\d{4,}-\d{1,2}-\d{4,}"  # 41.0082, 28.9784
+    # 49-2026-000123, but "+44 2036 012345" is a number
+    r"|(?!44-20\d{2}-0[1-9]\d{4}$)\d{1,3}-(?:199\d|20[0-3]\d)-(?:0\d*|\d{1,5})"
+    r"|(?=(?:-?\d){13}$)97[89](?:-\d{1,7}){4}"  # ISBN
+    r"|" + _DAY_MONTH + r"-[23]\d-" + _DAY_MONTH + r"-[23]\d"  # 27.12.26 - 31.12.26
+    r"|" + _DAY_MONTH + r"-1\d-" + _CLOCK  # 20.10.19 14:30
+)
+# 47.500 - 52.500, 45.499 - 49.999
+_KEY_RANGE = re.compile(r"(\d{1,3})((?:-\d[05]0)+)-(\d{1,3})((?:-\d[05]0)+)")
+_KEY_PRICES = re.compile(r"(?!47)(\d{1,2})((?:-\d{3})+)-(\d{1,2})((?:-\d{3})+)")  # 47: +47 912 56 789
+_KEY_IP = re.compile(
+    r"(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})"
+    r"(?:-(?:\d{4,5}|80|443|110|143|389|465|587|636|99[35])|(?<=-0)-(?:[0-2]?\d|3[0-2]))?"
+)
+
+
+def _key_run_is_ordinary(run: str) -> bool:
+    if _KEY_ORDINARY.fullmatch(run):
+        return True
+    ip = _KEY_IP.fullmatch(run)
+    if ip and all(int(octet) <= 255 for octet in ip.groups()):
+        return True
+    groups = run.split("-")
+    if len(groups) == 8 and groups[:2] == groups[4:6] and all(int(octet) <= 255 for octet in groups):
+        return True  # 192.168.20.100 - 192.168.20.150
+    if len(groups) >= 5 and all(len(group) == 2 for group in groups):
+        if all(a < b for a, b in zip(groups, groups[1:], strict=False)):
+            return True  # 36, 37, 38, 39, 40
+        times = [a + b for a, b in zip(groups[::2], groups[1::2], strict=False)]
+        clock = all(time < "24" and time[2:] < "60" for time in times)
+        if len(groups) % 2 == 0 and clock and times == sorted(times):
+            return True  # 14:30-15:45, 16:00-17:15
+    prices = _KEY_PRICES.fullmatch(run)
+    if prices and len(prices[2]) == len(prices[4]):
+        low, high = sorted((int(prices[1]), int(prices[3])))
+        return high <= 3 * low
+    span = _KEY_RANGE.fullmatch(run)
+    # close together and of one size, unlike "34-600-500-100" (+34 600 500 100)
+    return bool(
+        span
+        and len(span[2]) == len(span[4])
+        and int(span[1]) <= int(span[3]) <= 3 * int(span[1])
+        and not (span[1] in ("34", "48") and len(span[3]) == 3)  # +48 600 100 200
+    )
+
+
+def _key_run_has_phone(run: str) -> bool:
+    if _key_run_is_ordinary(run):
+        return False
+    groups = run.split("-")
+    for start, code in enumerate(groups):
+        digits = ""
+        for group in groups[start:]:
+            digits += group
+            if len(digits) > 15:
+                break
+            if _COMPACT_MOBILE.fullmatch(digits):
+                return True
+        if not _COUNTRY_CODE.fullmatch(code):
+            continue
+        rest = groups[start + 1 :]
+        if rest[:1] == ["0"]:  # +49 (0)151 ...
+            rest = rest[1:]
+        # "+39 06 ..." and "+33 06 ..." are dialled with a zero, elsewhere it is no number
+        zero = r"00|0$" if code in ("31", "33", "39", "44", "49") else r"00|0\d?$"
+        if not rest or re.match(zero, rest[0]) or (code == "34" and rest[0][0] < "5"):
+            continue
+        national = ""
+        for group in rest:
+            national += group
+            if code == "1":
+                if len(rest[0]) >= 3 and re.fullmatch(r"[2-9]\d{2}[2-9]\d{6}", national):
+                    return True
+            elif code == "7":
+                if len(rest[0]) >= 3 and re.fullmatch(r"[346-9]\d{9}", national):
+                    return True
+            elif 10 <= len(code) + len(national) <= 15:
+                return True
+    return False
+
+
+def _key_has_foreign_phone(text: str) -> bool:
+    if len(text) > _KEY_MAX or not _KEY_SHAPE.fullmatch(text):
+        return False
+    runs = re.findall(r"(?<![^\W_])\d+(?:-\d+)*(?![^\W_])", _KEY_DATE.sub("x", text))
+    return any(_key_run_has_phone(run) for run in runs)
+
+
+def _has_phone(text: str) -> bool:
+    return any(p.search(text) for p in _PHONE_PATTERNS) or _key_has_foreign_phone(text)
 
 # --- precise home address ---
 _ADDRESS_PATTERNS = (
@@ -324,7 +485,7 @@ _CHECKS = (
     ("iban", "contains an IBAN", _has_iban),
     ("payment_card", "contains a payment card number", _has_card),
     ("national_id", "contains a government ID number", _has_national_id),
-    ("phone", "contains a phone number", lambda text: any(p.search(text) for p in _PHONE_PATTERNS)),
+    ("phone", "contains a phone number", _has_phone),
     ("address", "contains a precise home address", lambda text: any(p.search(text) for p in _ADDRESS_PATTERNS)),
     ("health", "contains health data", _HEALTH_PATTERN.search),
 )
@@ -383,6 +544,9 @@ def classify_subject_key(key: str) -> FilterVerdict:
     The key normalizer casefolds and turns punctuation into "-", which hides
     case- and separator-shaped secrets (ghp_..., AKIA..., "Bearer x") from
     the text filter, so the folded-away forms are checked too. Fail-closed.
+    A foreign number that lost its "+" is caught by _key_has_foreign_phone; one
+    of fewer than ten digits, or a landline without any gap, looks like an
+    ordinary number.
     ponytail: mixed-case prefixes (AIza...) and words split by stripped
     characters cannot be rebuilt from the key; only the raw key at the
     writer closes that.

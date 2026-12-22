@@ -3,7 +3,13 @@ import unittest
 from unittest import mock
 
 from jarvis import memory_filter
-from jarvis.memory_filter import MAX_CANDIDATE_CHARS, FilterVerdict, classify_candidate_text
+from jarvis.contracts import normalize_memory_subject_key
+from jarvis.memory_filter import (
+    MAX_CANDIDATE_CHARS,
+    FilterVerdict,
+    classify_candidate_text,
+    classify_subject_key,
+)
 
 # category -> (refused samples, near-miss samples that stay allowed)
 CASES = {
@@ -103,8 +109,226 @@ CASES = {
     ),
 }
 
+# E5PROOF1FIX F1: one number, every separator between its groups, also mixed and doubled.
+SEPARATED_PHONES = (
+    "0532.123.45.67",
+    "0532/123/45/67",
+    "0532-123/45.67",
+    "0532 . 123 . 45 . 67",
+    "0532--123--45--67",
+    "0532//123//45//67",
+    "0532 -- 123 -- 45 -- 67",
+    "0532  123  45  67",
+    "0532_123_45_67",
+    "0532,123,45,67",
+    "0532:123:45:67",
+    "0532\\123\\45\\67",
+    "0532\u00b7123\u00b745\u00b767",
+    "0532.123.4567",
+    "0532.1234567",
+    "(0532).123.45.67",
+    "0.532.123.45.67",
+    "532.123.45.67",
+    "532/123/45/67",
+    "+90/532/123/45/67",
+    "0090.532.123.45.67",
+    "0212.345.67.89",
+    "0212/345/67/89",
+    "0 (212) 345 67 89",
+    "532_123_45_67",
+    "532 123 45.67",
+    "90 532 123 45.67",
+    "532.123.45.67-68",
+    "0212.345.10.12-14",
+    "0212.345.10.12/13",
+    "0532.123.45.67/2012",
+    "0532.123.45.67/0533.123.45.67",
+    "\u0660\u0665\u0663\u0662.\u0661\u0662\u0663.\u0664\u0665.\u0666\u0667",
+    "+49/151/23456789",
+    "+44  20  7946  0958",
+    "+33 6 12 34 56 78",
+)
+
+# E5PROOF1FIX F2: the subject-key normalizer drops the "+" and folds every separator to "-".
+FOREIGN_PHONES = (
+    "+49 151 23456789",
+    "+49.151.23456789",
+    "+49/151/23456789",
+    "+49 (0)151 23456789",
+    "+49 (151) 23456789",
+    "+4915123456789",
+    "+49 151 234 56 789",
+    "+49 1512 345 6789",
+    "+49 30 1234560",
+    "+44 20 7946 0958",
+    "+44 2034 567890",
+    "+33 6 12 34 56 78",
+    "+33612345678",
+    "+31 6 12345678",
+    "+31 6 22 14 56 38",
+    "+34 600 500 100",
+    "+34 600 200 100",
+    "+39 312 3456789",
+    "+7 999 123 45 67",
+    "+1 415 555 0132",
+    "+994 50 123 45 67",
+    "+358 40 1234567",
+    "+91 98765 43210",
+    "0049 151 23456789",
+    # a zero after the country code
+    "+39 06 12345678",
+    "+33 06 12 34 56 78",
+    "+31 (06) 12345678",
+    # a last pair that also reads as a network size
+    "+41 79 123 45 12",
+    "+46 70 123 45 12",
+    "+90 212 244 12 12",
+    "+48 600 100 200",
+    "+44 2036 012345",
+    # no gap at all, known mobile ranges
+    "+919876543210",
+    "+8613800138000",
+    "+380501234567",
+    "+351912345678",
+    "+61412345678",
+    "+5511912345678",
+    "+201012345678",
+)
+
+# E5PROOF1FIX F3: ordinary content. Base 9da4b9a stored every row as a text and,
+# unless the row is in KEYS_REFUSED_BY_BASE, as a subject key too.
+STILL_STORED = (
+    # dates
+    "22.12.2026",
+    "2026-12-22",
+    "22/12/2026",
+    "22.12.26",
+    "1.5.2026",
+    "01.10.2026 - 31.10.2026",
+    "2026/08/27-2026/05/08",
+    "27.12.26 - 31.12.26",
+    # times and date-times
+    "14:30",
+    "14.30",
+    "22.12.2026 14:30",
+    "22.12.2026 14.30",
+    "27.12.26 14:30",
+    "20.5.26 14:30:05",
+    "2026-12-22 14:30:05",
+    "2026-12-22T14:30:05",
+    "20261222-143005",
+    "27.12.2026 09:00-18:30",
+    "18.09.2027 11.15-14.15",
+    "20.10.19 14:30",
+    "2026-12-22 09:41:27.318204",
+    "2026-12-22T09:41:27.318204",
+    "14:30-15:45, 16:00-17:15",
+    "GMT +3 / 22.12.2026 14:30",
+    "201012251430",
+    # money
+    "1.234.567,89 TL",
+    "1.234,56 TL",
+    "500.000 TL",
+    "34.345.678,90 TL",
+    "532.123.456,78 TL",
+    "$1,234,567.89",
+    "30.000-40.000 TL",
+    "47.500 - 52.500",
+    "500.000 14.30",
+    "500.000 22.12.2026",
+    "500, 100, 20, 30",
+    "550.000 - 2026",
+    "500.000/1250",
+    "+12.500 / -11.250 TL",
+    "45.499 - 49.999 TL",
+    "32.780.000 - 34.920.000 TL",
+    "34.500.000.000 TL",
+    "39.920, 32.854",
+    # versions
+    "3.12.4",
+    "6.12.0",
+    "10.2.3.4",
+    "10.0.26300.1234",
+    "90.0.4430.212",
+    "1.2.3+20261222",
+    # parcel and block, area and unit prices
+    "ada 1234 parsel 56",
+    "1234/56",
+    "ada 512 parsel 123/45",
+    "512/123 22.12.2026",
+    "120 m2",
+    "1.250 m2",
+    "45.000 TL/m2",
+    "120,5 m2 x 45.000 TL",
+    # commit prefixes, addresses and ports of machines, plain numbers
+    "9da4b9a",
+    "6f3db77772e9",
+    "192.168.1.10",
+    "127.0.0.1:8080",
+    "94.168.196.69:443",
+    "94.168.196.69 8080",
+    "10.0.250.100:8080",
+    "94.54.120.33:587",
+    "192.168.20.100 - 192.168.20.150",
+    "port 8765",
+    "784512369",
+    "1234567890",
+    "1766480400",
+    "49-2026-000123",
+    "40.9903, 29.0291",
+    "34.0522, -118.2437",
+    "512/256/64/32",
+    "36, 37, 38, 39, 40",
+    "978-605-375-123-4",
+    "978-0-13-468599-1",
+    "UTC+03:00",
+)
+KEYS_REFUSED_BY_BASE = frozenset(
+    {
+        "01.10.2026 - 31.10.2026",
+        "18.09.2027 11.15-14.15",
+        "2026/08/27-2026/05/08",
+        "94.168.196.69 8080",
+        "500.000 14.30",
+        "500.000 22.12.2026",
+        "500, 100, 20, 30",
+        "512/123 22.12.2026",
+        "550.000 - 2026",
+        "500.000/1250",
+        "10.0.250.100:8080",
+        "34.0522, -118.2437",
+        "512/256/64/32",
+    }
+)
+
 
 class CategoryTableTests(unittest.TestCase):
+    def test_phone_is_refused_with_every_separator_between_its_groups(self):
+        for number in SEPARATED_PHONES:
+            for text in (number, f"Ayşe's number is {number} for the delivery."):
+                with self.subTest(text=text):
+                    self.assertEqual(classify_candidate_text(text).category, "phone")
+
+    def test_foreign_phone_is_refused_as_a_normalized_subject_key(self):
+        for number in FOREIGN_PHONES:
+            for raw in (number, f"Ayşe {number}", f"{number} Ayşe"):
+                key = normalize_memory_subject_key(raw)
+                with self.subTest(key=key):
+                    self.assertEqual(classify_subject_key(key).category, "phone")
+                    # the store checks the key with the text classifier
+                    self.assertEqual(classify_candidate_text(key).category, "phone")
+
+    def test_ordinary_numbers_are_still_stored(self):
+        allowed = FilterVerdict(True, None, "no never-stored category matched")
+        for sample in STILL_STORED:
+            for text in (sample, f"Note about {sample} for later."):
+                with self.subTest(text=text):
+                    self.assertEqual(classify_candidate_text(text), allowed)
+            if sample not in KEYS_REFUSED_BY_BASE:
+                key = normalize_memory_subject_key(sample)
+                with self.subTest(key=key):
+                    self.assertEqual(classify_subject_key(key), allowed)
+
     def test_every_category_refuses_positives_and_allows_near_misses(self):
         for category, (positives, near_misses) in CASES.items():
             self.assertGreaterEqual(len(positives), 2, category)
@@ -167,6 +391,10 @@ class BoundedRuntimeTests(unittest.TestCase):
         "1 Abc " * 16_667,
         ".env " * 20_000,
         "şifre" * 20_000,
+        "0532." * 20_000,
+        "532 . " * 16_667,
+        "+49/151/" * 12_500,
+        "49-151-" * 14_286,
     )
 
     def test_scan_is_linear_on_100k_adversarial_strings(self):
