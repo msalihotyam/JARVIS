@@ -129,12 +129,12 @@ class ReplayTest(unittest.TestCase):
         s, recs = result["summary"], result["records"]
         by = {r["lane"]: r for r in recs if r["lane"] != "W"}
         w = {r["finish"]: r for r in recs if r["lane"] == "W"}
-        self.assertEqual(s["totals"], {"agree": 6, "different": 0, "not_comparable": 11})
-        self.assertEqual(s["verdicts"], {"agree": 6, "disagree": 0, "false_pass": 0, "excluded": 1,
-                                         "unprovable": 9, "unknown": 1})
+        self.assertEqual(s["totals"], {"agree": 5, "different": 0, "not_comparable": 12})
+        self.assertEqual(s["verdicts"], {"agree": 5, "disagree": 0, "false_pass": 0, "excluded": 5,
+                                         "unprovable": 7, "unknown": 0})
         self.assertEqual((s["lanes"], s["decisions"], s["reports_found"], s["false_pass"]),
                          (15, 17, 8, 0))
-        self.assertEqual(s["behaviours"]["R06"], {"agree": 3, "different": 0, "not_comparable": 10,
+        self.assertEqual(s["behaviours"]["R06"], {"agree": 2, "different": 0, "not_comparable": 7,
                                                   "agreement": 1.0})
         self.assertEqual(s["behaviours"]["R05"]["agree"], 2)
         self.assertEqual(s["behaviours"]["R17"]["not_comparable"], 1)
@@ -147,24 +147,31 @@ class ReplayTest(unittest.TestCase):
                           "block"))
         # R is judged when its child first finished (PASS), not on the child's later BLOCKED rerun.
         self.assertEqual((by["R"]["verdict"], by["R"]["conveyor"]["verdict"]), ("agree", "pass"))
-        # W finished twice: each finish is its own decision on its own state, both unprovable.
+        # W finished twice: each finish is its own decision on its own state. The second is a PASS with
+        # no chain event up to its point: the history does not hold the declared chain, so it is unknown.
         self.assertEqual(sorted(w), [18, 22])
         self.assertEqual((w[18]["conveyor"]["reason"], w[18]["verdict"]),
                          ("lane finished BLOCKED", "unprovable"))
-        self.assertEqual((w[22]["conveyor"]["verdict"], w[22]["verdict"]), ("pass", "unprovable"))
+        unknown = {"verdict": "excluded", "reason": "chained check chain unknown pending"}
+        self.assertEqual((w[22]["conveyor"], w[22]["verdict"]), (unknown, "excluded"))
+        for lane in "ADE":
+            self.assertEqual((by[lane]["conveyor"], by[lane]["outcome"]), (unknown, "not_comparable"), lane)
+        # a check lane declares no chain: its PASS is judged, and without a report it is unprovable
+        (check,) = (r for r in recs if r["finish"] == 15)
+        self.assertEqual((check["lane"], check["conveyor"]["verdict"], check["verdict"]),
+                         ("CLREV-R", "pass", "unprovable"))
         self.assertEqual(by["P"]["verdict"], "agree")
         self.assertEqual(by["P"]["n6"]["reason"], "chained check CLREV-P BLOCKED")
         self.assertEqual(by["C"]["n6"]["reason"], "chained check CLREV-C BLOCKED")
-        self.assertEqual(by["D"]["verdict"], "unprovable")
         self.assertNotIn("Z", by)
-        self.assertEqual(rp.replay(self.root)["summary"]["would_pass_with_head"], 4)  # A E R W
-        self.assertIn("| R06 | 3 | 0 | 10 | 100.0% |", rp.report(result))
+        self.assertEqual(rp.replay(self.root)["summary"]["would_pass_with_head"], 1)  # R
+        self.assertIn("| R06 | 2 | 0 | 7 | 100.0% |", rp.report(result))
         self.assertIn("## limits", rp.report(result))
 
     def test_sibling_redispatch_and_redispatch_without_refinish(self) -> None:
         script = [("finish", "A", "PASS"), ("chain", "A", "C1"), ("chain", "A", "C2"),
                   ("finish", "C1", "BLOCKED"), ("dispatch", "C1", None), ("finish", "C2", "PASS"),
-                  ("finish", "G", "PASS"), ("dispatch", "G", None)]
+                  ("finish", "CLREV-G", "PASS"), ("dispatch", "CLREV-G", None)]
         lines = []
         for i, (kind, lane, extra) in enumerate(script):
             ev: dict[str, object] = {"ts": f"2026-11-02T00:00:{i:02d}", "event": kind}
@@ -172,13 +179,14 @@ class ReplayTest(unittest.TestCase):
                       {"lane": lane, **({"status": extra} if extra else {})})
             lines.append(json.dumps(ev) + "\n")
         (self.root / "build" / "conveyor" / "events.jsonl").write_text("".join(lines), encoding="utf-8")
-        (self.root / "build" / "reports" / "G.md").write_text(REPORTS["A"], encoding="utf-8")
-        by = {r["lane"]: r for r in rp.replay(self.root, head={"A": SHA["a"], "G": SHA["a"]}.get)["records"]}
+        (self.root / "build" / "reports" / "CLREV-G.md").write_text(REPORTS["A"], encoding="utf-8")
+        by = {r["lane"]: r for r in rp.replay(self.root, head={"A": SHA["a"], "CLREV-G": SHA["a"]}.get)["records"]}
         # C1 blocked, then was redispatched before its sibling C2 finished (the decision point):
         # at that point C1 is unfinished, so the conveyor itself waits on it - not comparable.
         self.assertEqual(by["A"]["conveyor"], {"verdict": "excluded", "reason": "chained check C1 pending"})
         self.assertEqual((by["A"]["verdict"], by["A"]["outcome"]), ("excluded", "not_comparable"))
-        self.assertEqual((by["G"]["verdict"], by["G"]["class"].endswith("lane redispatched after this finish")),
+        redone = by["CLREV-G"]  # a check lane, so its PASS is judged without a chain event
+        self.assertEqual((redone["verdict"], redone["class"].endswith("lane redispatched after this finish")),
                          ("unprovable", True))
 
     def test_a_chain_recorded_after_the_decision_point_stays_invisible(self) -> None:
@@ -193,8 +201,43 @@ class ReplayTest(unittest.TestCase):
         (self.root / "build" / "reports" / "Q.md").write_text(
             f"STATUS: PASS\nCOMMIT: {SHA['a']}\n", encoding="utf-8")
         (rec,) = rp.replay(self.root, head={"Q": SHA["a"]}.get)["records"]
-        # the chain (index 1) is recorded after Q's finish (index 0, its decision point): unseen
-        self.assertEqual((rec["idx"], rec["conveyor"]["verdict"], rec["verdict"]), (0, "pass", "agree"))
+        # the chain (index 1) is recorded after Q's finish (index 0, its decision point): unseen, so
+        # the reason is the unknown chain and not the pending CLREV-Q
+        self.assertEqual((rec["idx"], rec["conveyor"], rec["verdict"]), (0, {
+            "verdict": "excluded", "reason": "chained check chain unknown pending"}, "excluded"))
+
+    def test_a_train_event_counts_for_every_lane_its_src_names(self) -> None:
+        def history(*script: dict[str, object]) -> dict[str, dict[str, object]]:
+            (self.root / "build" / "conveyor" / "events.jsonl").write_text("".join(
+                json.dumps({"ts": f"2026-11-04T00:00:{i:02d}", **ev}) + "\n" for i, ev in enumerate(script)),
+                encoding="utf-8")
+            result = rp.replay(self.root, head=lambda _lane: SHA["a"])
+            self.assertEqual(result["summary"]["malformed"], bad)
+            return {r["lane"]: r for r in result["records"]}
+
+        def finish(lane: str, status: str) -> dict[str, object]:
+            return {"event": "finish", "lane": lane, "status": status}
+
+        def train(src: object, step: str = "TRAIN-PARKED") -> dict[str, object]:
+            return {"event": "chain", "step": step, "src": src, "id": "INT-TRAIN1"}
+        for lane in "KL":
+            (self.root / "build" / "reports" / f"{lane}.md").write_text(REPORTS["A"], encoding="utf-8")
+        # a red train is built again from the same members, so only a parked one blocks them
+        built = ({"verdict": "excluded", "reason": "chained check TRAIN INT-TRAIN1 pending"}, "excluded")
+        parked = ({"verdict": "block", "reason": "chained check INT-TRAIN1 BLOCKED"}, "agree")
+        bad: dict[str, int] = {}
+        for src in ("K,L", "K,L,K"):  # a lane named twice owns the event once
+            for step, want in (("TRAIN", built), ("TRAIN-PARKED", parked)):
+                with self.subTest(src=src, step=step):
+                    by = history(finish("K", "PASS"), finish("L", "PASS"), train(src, step),
+                                 finish("INT-TRAIN1", "BLOCKED"))
+                    self.assertEqual({k: (by[k]["idx"], by[k]["conveyor"], by[k]["verdict"]) for k in "KL"},
+                                     {k: (3, *want) for k in "KL"})
+        bad = {"bad_lane": 1}
+        for src in ("K,../L", "K,", "K, L", "", None, ["K", "L"]):
+            with self.subTest(src=src):
+                by = history(finish("K", "PASS"), train(src), finish("INT-TRAIN1", "BLOCKED"))
+                self.assertEqual((by["K"]["idx"], by["K"]["conveyor"]["verdict"]), (0, "excluded"))
 
     def test_false_pass_is_counted_when_n6_passes_a_block(self) -> None:
         with mock.patch.object(rp, "n6_verdict", return_value=("pass", "forced")):

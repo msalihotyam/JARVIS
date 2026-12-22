@@ -2,7 +2,8 @@
 """N6-03: the shadow comparator, N6's verdict against the conveyor's for each lane, read-only.
 
 ``load`` reads one conveyor snapshot (``build/conveyor/lanes.json``, ``build/conveyor/events.jsonl``,
-``build/reports/<lane>.md``) through the REQUIRED injected reader, N6-01 sight's guarded
+``build/reports/<lane>.md``, and the slices' declared chains in ``build/conveyor/backlog.json`` and
+``build/conveyor/autopilot.json``) through the REQUIRED injected reader, N6-01 sight's guarded
 ``N6.read`` (this module stays off the app's import graph, so it never imports the root);
 it raises ``TornSnapshot`` when the state moves under it or any part does not parse. ``compare``
 then records, per lane in ``lanes.json``, agree / disagree / false_pass / excluded with a reason
@@ -12,6 +13,10 @@ caller persists the result through the N6 notes sink (``N6.note``), never under 
 The conveyor's FINAL verdict (kit: "the conveyor's final accept/block verdict") is chain-aware:
 a lane that finished PASS is a block when a chained check it started (ledger ``chain`` event,
 src == lane) finished blocked, as CDX-N6-01 overrode N6-01. N6 applies the same chain rule.
+The first ``chain`` event comes seconds after the finish, so until then a finished PASS lane waits
+when its slice declares a chain, or when its declared chain is not known; a chain the conveyor
+refused waits until the work lands. A block row says "blocked at its first finish": it stays as
+written, although the conveyor's heal() may turn that lane to PASS later.
 
 B2+: N6 says PASS only when the report's first line is ``STATUS: PASS``, the lane state is
 finished PASS, the report has exactly one 40-hex COMMIT and that sha equals the injected git
@@ -59,6 +64,9 @@ _LANE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 # N6SNAP1: the byte cap on a report N6 reads, judges and keeps under build/n6/snap/.
 SNAP_MAX_BYTES = 256 * 1024
+# the cap on each of the conveyor's two slice files (conveyor.py POLISH_READ_MAX)
+DECLARED_MAX_BYTES = 8 << 20
+_CHILD = ("CLREV-", "CDX-", "INT-")  # conveyor.py names a chained check "<step>-<src>"
 # conveyor.py ID_RE ([A-Za-z0-9_-]+) and LANE_RE together: the slice id that names a file
 _SNAP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _RESERVED = re.compile(r"(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])")
@@ -89,6 +97,8 @@ class Snapshot:
     padded: tuple[int, ...] = ()  # events.jsonl line numbers whose leading NUL fill was dropped
     unreadable: dict[str, str] = field(default_factory=dict)  # lane -> why its report did not read
     raw: dict[str, bytes] = field(default_factory=dict)  # lane -> the report bytes read (N6SNAP1)
+    # lane -> the chain its slice declares, () = none; no entry or None (two chains, a bad one) = unknown
+    declared: dict[str, tuple[str, ...] | None] = field(default_factory=dict)
 
 
 def _json(text: str, what: str) -> Any:
@@ -96,6 +106,48 @@ def _json(text: str, what: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError as error:
         raise TornSnapshot(f"{what} does not parse: {error}") from error
+
+
+def _strict(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"not JSON: {name}")
+
+
+def _declared(conveyor: Path, read: Callable[[Path], str]) -> dict[str, tuple[str, ...] | None]:
+    """Slice id -> its declared chain, from every slice the conveyor knows. A file that is not
+    there names no slice (legal for the conveyor; its lanes then wait), any other fault is torn."""
+    found: dict[str, tuple[str, ...] | None] = {}
+    for name, keys in (("backlog.json", ("slices",)), ("autopilot.json", ("slices", "chain_slices"))):
+        try:
+            text = read(conveyor / name)
+            if len(text.encode("utf-8")) > DECLARED_MAX_BYTES:
+                raise ValueError(f"over {DECLARED_MAX_BYTES} bytes")
+            data: Any = json.loads(text, object_pairs_hook=_strict, parse_constant=_no_constant)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError) as error:  # ValueError: bad utf-8 or JSON too
+            raise TornSnapshot(f"{name} does not read: {error}") from error
+        if name == "backlog.json" and isinstance(data, list):  # conveyor.py load_backlog takes both
+            data = {"slices": cast(list[Any], data)}
+        if not isinstance(data, dict) or (name == "backlog.json" and "slices" not in data):
+            raise TornSnapshot(f"{name} has no slices")
+        for key in keys:
+            rows = cast(dict[str, Any], data).get(key, [])
+            if not isinstance(rows, list) or not all(isinstance(r, dict) for r in cast(list[Any], rows)):
+                raise TornSnapshot(f"{name} {key} is not a list of objects")
+            for row in cast(list[dict[str, Any]], rows):
+                lane, steps = row.get("id"), row.get("chain", [])
+                if type(lane) is not str:
+                    continue  # it names no lane
+                chain = (tuple(cast(list[str], steps)) if isinstance(steps, list)
+                         and all(type(step) is str and step for step in cast(list[Any], steps)) else None)
+                found[lane] = chain if found.get(lane, chain) == chain else None
+    return found
 
 
 def load(root: str | os.PathLike[str], *, read: Callable[[Path], str],
@@ -157,12 +209,21 @@ def load(root: str | os.PathLike[str], *, read: Callable[[Path], str],
     events = tuple(parsed)
     if not all(isinstance(e, dict) for e in events):
         raise TornSnapshot("an events.jsonl line is not an object")
+    declared = _declared(conveyor, read)
     # ponytail: lanes.json is the re-read anchor; events.jsonl is append-only, so a late
     # append only adds evidence. Re-read it too if the ledger is ever rewritten in place.
     if read(conveyor / "lanes.json") != first:
         raise TornSnapshot("lanes.json changed while the snapshot was read")
     return Snapshot(lanes, cast(tuple[dict[str, Any], ...], events), reports, tuple(padded),
-                    unreadable, kept)
+                    unreadable, kept, declared)
+
+
+def src_lanes(event: dict[str, Any]) -> list[str]:
+    """The lanes a chain event's src names: a landing step joins the lanes it carries by commas."""
+    src = event.get("src")
+    if not isinstance(src, str):
+        return []
+    return src.split(",") if event.get("step") in _LANDING_STEPS else [src]
 
 
 def _step_is_final(snap: Snapshot, step: str, child_id: str, pushed: set[str]) -> bool:
@@ -186,22 +247,26 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
     (DETOX-N6SHADOWDIAG1: a scan per lane was O(lanes x events) and ran past the 120 s kill).
     A lane's newest landing step decides alone, also when its REBASE lane or INT took that step.
     While the step is not final the child is "<step> <id>": a lane id has no space, so that child
-    stays pending and no KPI row is written, for a row is written once and never corrected."""
+    stays pending and no KPI row is written, for a row is written once and never corrected. A
+    refused chain (its checks may be only half done) waits the same way until a landing step."""
     index: dict[str, list[str]] = {}
     newest: dict[str, tuple[str, str]] = {}  # lane -> its newest landing step and that step's id
     carried: dict[str, list[str]] = {}  # REBASE lane or INT -> the lanes whose work it carries
     pushed: set[str] = set()
+    refused: dict[str, None] = {}
     for event in snap.events:
         src, step, child_id = event.get("src"), event.get("step"), str(event.get("id"))
         if event.get("event") == "push":
             pushed.add(str(event.get("sha")))
+        if event.get("event") == "chain_refused" and isinstance(src, str):
+            refused[src] = None
         if event.get("event") != "chain" or not isinstance(src, str):
             continue
         if step not in _LANDING_STEPS:
             if newest.get(src, ("",))[0] != "TRAIN-LANDED":  # a sample review after it undoes nothing
                 index.setdefault(src, []).append(child_id)
             continue
-        lanes = [m for lane in src.split(",") for m in (lane, *carried.get(lane, []))]
+        lanes = [m for lane in src_lanes(event) for m in (lane, *carried.get(lane, []))]
         newest.update(dict.fromkeys(lanes, (str(step), child_id)))
         if not str(step).startswith("TRAIN"):
             carried[child_id] = lanes
@@ -210,6 +275,10 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
             index.setdefault(lane, []).append(child_id)
         elif not _blocked_child(snap, lane, index):  # a blocked check decides, whatever lands
             index.setdefault(lane, []).append(f"{step} {child_id}")
+    for lane in refused:
+        if (lane not in newest and snap.lanes.get(lane, {}).get("status") not in tuple(BLOCK)
+                and not _blocked_child(snap, lane, index)):
+            index.setdefault(lane, []).append("refused chain")
     return index
 
 
@@ -235,15 +304,23 @@ def _pending_child(snap: Snapshot, lane: str,
                    chains: dict[str, list[str]] | None = None) -> str | None:
     """A chain child absent from lanes.json, unfinished, waiting for its CI (the conveyor sets
     finished on CI_PENDING before the CI result) or still without a report or a readable status
-    (_LATE; for a train its own landing step decides that): the final verdict does not exist yet."""
-    for cid in _children(snap, lane, chains):
+    (_LATE; for a train its own landing step decides that): the final verdict does not exist yet.
+    So it is for a finished PASS lane with no chain event while its slice declares a chain."""
+    children = _children(snap, lane, chains)
+    for cid in children:
         child = snap.lanes.get(cid)
         if not child or child.get("finished") is not True or child.get("status") == "CI_PENDING":
             return cid
         status = child.get("status")
         if (type(status) is not str or status in _LATE) and not _TRAIN.fullmatch(cid):
             return cid
-    return None
+    state = snap.lanes.get(lane, {})
+    if children or state.get("finished") is not True or state.get("status") != "PASS":
+        return None
+    chain = () if lane.startswith(_CHILD) else snap.declared.get(lane)
+    if chain is None:
+        return "chain unknown"
+    return f"declared {chain[0]}" if chain else None
 
 
 def conveyor_verdict(snap: Snapshot, lane: str, *,

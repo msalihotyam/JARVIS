@@ -54,6 +54,7 @@ class ShadowRunTest(unittest.TestCase):
         self.lanes = {"A": {"finished": True, "status": "PASS", "started_ts": "100", "finished_ts": "160"},
                       "B": {"finished": True, "status": "BLOCKED", "started_ts": "200", "finished_ts": "230"}}
         self.write("build/conveyor/lanes.json", json.dumps(self.lanes))
+        self.write("build/conveyor/backlog.json", json.dumps({"slices": [{"id": "A"}, {"id": "B"}]}))
         self.write("build/conveyor/events.jsonl", json.dumps(
             {"event": "reader", "lane": "A", "reading": {"kind": "needs_salih", "summary": "Salih karar vermeli"}}) + "\n")
         self.write("build/reports/A.md", f"STATUS: PASS\nCOMMIT: {SHA}\n")
@@ -320,6 +321,28 @@ class ShadowRunTest(unittest.TestCase):
                 self.judge()  # one more pass adds nothing
                 got = [(r.source, r.passed) for r in rows(self.db) if r.slice_id == "A"]
                 self.assertEqual(sorted(got), [("conveyor", passed), ("n6", passed)])
+
+    def test_neg_a_pass_between_the_finish_and_the_first_chain_event_writes_no_row(self) -> None:
+        self.on()
+        self.write("build/conveyor/backlog.json", json.dumps(
+            {"slices": [{"id": "A", "chain": ["CLREV", "CDX", "INT"]}, {"id": "B"}]}))
+        self.write("build/ledger/usage.json", json.dumps(
+            {"by_lane": {lane: {"total_tokens": 1000} for lane in ("A", "B", "CLREV-A")}}))
+
+        def of_a() -> list[tuple[str, bool]]:
+            return sorted((r.source, r.passed) for r in rows(self.db) if r.slice_id == "A")
+        self.assertEqual(self.judge(), 2)  # B only: the measured gap, A finished and its review has no event yet
+        self.assertEqual(of_a(), [])
+        with (self.root / "build/conveyor/events.jsonl").open("a", encoding="utf-8") as ledger:
+            ledger.write(json.dumps({"event": "chain", "src": "A", "step": "CLREV", "id": "CLREV-A", "sha": SHA}) + "\n")
+        self.assertEqual((self.judge(), of_a()), (0, []))  # the review runs
+        self.lanes["CLREV-A"] = {"finished": True, "status": "BLOCKED", "started_ts": "300", "finished_ts": "330"}
+        self.write("build/conveyor/lanes.json", json.dumps(self.lanes))
+        self.write("build/reports/CLREV-A.md", "STATUS: BLOCKED\n")
+        self.judge()
+        only = [("conveyor", False), ("n6", False)]
+        self.assertEqual(of_a(), only)
+        self.assertEqual((self.judge(), of_a()), (0, only))
 
     def test_live_builds_the_chain_index_once_per_snapshot(self) -> None:
         self.on()
@@ -1995,6 +2018,7 @@ class SnapRunTest(unittest.TestCase):
     def test_bad_lane_id_gives_snap_bad_id_and_no_file(self) -> None:
         lanes = {**self.lanes, "A.B": self.lanes["A"]}
         self.write("build/conveyor/lanes.json", json.dumps(lanes))
+        self.write("build/conveyor/backlog.json", json.dumps({"slices": [{"id": k} for k in lanes]}))
         self.write("build/reports/A.B.md", f"STATUS: PASS\nCOMMIT: {SHA}\n")
         self.write("build/ledger/usage.json", json.dumps({"by_lane": {k: {"total_tokens": 9} for k in lanes}}))
         self.on()

@@ -41,6 +41,12 @@ class N6ShadowTests(unittest.TestCase):
         shutil.copy(FIXTURES / "lanes.json", self.conveyor / "lanes.json")
         shutil.copy(FIXTURES / "events.jsonl", self.conveyor / "events.jsonl")
         shutil.copytree(FIXTURES / "reports", self.root / "build" / "reports")
+        self.declare(*json.loads((self.conveyor / "lanes.json").read_text(encoding="utf-8")))
+
+    def declare(self, *lanes: str) -> None:
+        """backlog.json with these slices, none of which declares a chain."""
+        (self.conveyor / "backlog.json").write_text(
+            json.dumps({"slices": [{"id": lane} for lane in lanes]}), encoding="utf-8")
 
     def by_lane(self, **kwargs: object) -> dict[str, dict[str, object]]:
         result = n6_shadow.compare(self.root, clock=clock, read=guarded, **kwargs)  # type: ignore[arg-type]
@@ -238,6 +244,7 @@ class N6ShadowTests(unittest.TestCase):
         if files is not ABSENT:
             lanes["RO-1"]["files"] = files
         (self.conveyor / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
+        self.declare(*lanes)
         (self.root / "build" / "reports" / "RO-1.md").write_text(report, encoding="utf-8")
         return self.by_lane(head=lambda lane: None)["RO-1"]
 
@@ -319,6 +326,7 @@ class N6ShadowTests(unittest.TestCase):
         lanes = json.loads((self.conveyor / "lanes.json").read_text(encoding="utf-8"))
         lanes[lane] = {"finished": True, "status": "PASS", "files": [f"build/reports/{lane}.md"]}
         (self.conveyor / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
+        self.declare(*lanes)
         (self.root / "build" / "reports" / f"{lane}.md").write_text(report, encoding="utf-8")
         return self.by_lane(head=lambda lane: None)[lane]
 
@@ -383,6 +391,7 @@ class N6ShadowSnapTests(unittest.TestCase):
     """N6SNAP1 surface of jarvis/n6_shadow.py: snap_id_ok and load(read_bytes=...)."""
 
     setUp = N6ShadowTests.setUp
+    declare = N6ShadowTests.declare
 
     def report(self, lane: str = "CDX-N6-01") -> Path:
         return self.root / "build" / "reports" / f"{lane}.md"
@@ -799,10 +808,11 @@ class TrainReadyTests(unittest.TestCase):
     PASS: dict[str, object] = {"finished": True, "status": "PASS"}
 
     def judge(self, *events: dict[str, object], **children: dict[str, object]) -> tuple[str, object, object]:
-        """(compare verdict, conveyor pair, n6 pair) of the finished PASS lane L."""
+        """(compare verdict, conveyor pair, n6 pair) of the finished PASS lane L, which declares no chain."""
         row_ = {"ts": "2026-12-20T19:02:47", "event": "chain", "src": "L", "sha": self.SHA}  # the ledger's shape
         snap = n6_shadow.Snapshot({"L": self.PASS, **children}, tuple({**row_, **e} for e in events),
-                                  {"L": f"STATUS: PASS\nCOMMIT: {self.SHA}\n", **dict.fromkeys(children)})
+                                  {"L": f"STATUS: PASS\nCOMMIT: {self.SHA}\n", **dict.fromkeys(children)},
+                                  declared={"L": ()})
         read = mock.Mock(side_effect=AssertionError("read"))
         result = n6_shadow.compare("unused", clock=clock, read=read, head=lambda _l: self.SHA, snap=snap)
         row = next(r for r in result["records"] if r["lane"] == "L")
@@ -1045,6 +1055,169 @@ class TrainReadyTests(unittest.TestCase):
             with self.subTest(src=src):
                 self.assertEqual(index(src=src, step="TRAIN"), {})
         self.assertEqual(index(src="L,M", step="TRAIN", event="ci"), {})
+
+
+class DeclaredChainTests(unittest.TestCase):
+    """N6SHADOWREADY1FIX3: before its first chain event a finished PASS lane is judged by its declared chain."""
+
+    SHA, PASS, RED = TrainReadyTests.SHA, TrainReadyTests.PASS, TrainReadyTests.RED
+    FULL = ("CLREV", "CDX", "INT")
+    assert_pending, assert_blocked = TrainReadyTests.assert_pending, TrainReadyTests.assert_blocked
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.conveyor = self.root / "build" / "conveyor"
+        self.conveyor.mkdir(parents=True)
+        (self.root / "build" / "reports").mkdir()
+
+    def put(self, name: str, data: object) -> None:
+        """Write a conveyor file: raw bytes, raw text or JSON; None means the file is not there."""
+        path = self.conveyor / name
+        if data is None:
+            path.unlink(missing_ok=True)
+        else:
+            text = data if isinstance(data, (bytes, str)) else json.dumps(data)
+            path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+
+    def judge(self, backlog: object = None, autopilot: object = None, *, lane: str = "L",
+              events: tuple[dict[str, object], ...] = (), lanes: dict[str, object] | None = None,
+              read=guarded) -> tuple[str, object, object]:
+        """(compare verdict, conveyor pair, n6 pair) of `lane` through the real load()."""
+        rows = {lane: self.PASS, **(lanes or {})}
+        self.put("lanes.json", rows)
+        self.put("events.jsonl", "".join(
+            json.dumps({"ts": "2026-12-22T10:00:00", "event": "chain", "src": lane, "sha": self.SHA, **e}) + "\n"
+            for e in events))
+        self.put("backlog.json", backlog)
+        self.put("autopilot.json", autopilot)
+        for name, row in rows.items():
+            (self.root / "build" / "reports" / f"{name}.md").write_text(
+                f"STATUS: {row['status']}\nCOMMIT: {self.SHA}\n", encoding="utf-8")
+        snap = n6_shadow.load(self.root, read=read)
+        result = n6_shadow.compare(self.root, clock=clock, read=read, head=lambda _l: self.SHA, snap=snap)
+        row = next(r for r in result["records"] if r["lane"] == lane)
+        conveyor, n6 = ((row[k]["verdict"], row[k]["reason"]) for k in ("conveyor", "n6"))
+        return row["verdict"], conveyor, n6
+
+    def slices(self, *chains: object, **more: object) -> dict[str, object]:
+        return {"slices": [{"id": "L", "chain": chain} for chain in chains], **more}
+
+    def assert_passes(self, got: tuple[str, object, object]) -> None:
+        self.assertEqual(got, TrainReadyTests.AGREE)
+
+    def test_neg_states_17_and_18_differ(self) -> None:
+        for step, chain in (("CLREV", self.FULL), ("CLREV", ["CLREV"]), ("INT", ["INT"])):
+            with self.subTest(chain=chain):  # state 17: the declared next step has no event yet
+                self.assert_pending(self.judge(self.slices(chain)), f"declared {step}")
+        for row in ({"id": "L"}, {"id": "L", "chain": []}):
+            with self.subTest(row=row):  # state 18: no chain at all
+                self.assert_passes(self.judge({"slices": [row]}))
+
+    def test_neg_an_id_in_none_of_the_files_waits(self) -> None:
+        other = {"slices": [{"id": "M"}, {"id": 5}, {}]}
+        for backlog, autopilot in ((None, None), (other, None), (None, other), (other, {}), ({"slices": []}, other)):
+            with self.subTest(backlog=backlog, autopilot=autopilot):
+                self.assert_pending(self.judge(backlog, autopilot), "chain unknown")
+        snap = n6_shadow.Snapshot({"L": self.PASS}, (), {"L": f"STATUS: PASS\nCOMMIT: {self.SHA}\n"})
+        self.assertEqual(n6_shadow.conveyor_verdict(snap, "L"), ("excluded", "chained check chain unknown pending"))
+
+    def test_neg_a_generated_slice_lives_only_in_the_autopilot_file(self) -> None:
+        fix, empty = {"id": "LFIX1", "chain": list(self.FULL)}, {"slices": [{"id": "L"}]}
+        for key in ("chain_slices", "slices"):
+            with self.subTest(key):
+                self.assert_pending(self.judge(empty, {key: [fix]}, lane="LFIX1"), "declared CLREV")
+                self.assert_passes(self.judge(empty, {key: [{"id": "LFIX1"}]}, lane="LFIX1"))
+
+    def test_neg_two_different_chains_are_no_answer(self) -> None:
+        full, bare = list(self.FULL), [{"id": "L"}]
+        for backlog, autopilot in ((self.slices(full), {"slices": bare}), (self.slices(full), {"chain_slices": bare}),
+                                   (self.slices(full, ["CLREV"]), None), (self.slices([], full, []), None),
+                                   (None, {"slices": bare, "chain_slices": self.slices(full)["slices"]})):
+            with self.subTest(backlog=backlog, autopilot=autopilot):
+                self.assert_pending(self.judge(backlog, autopilot), "chain unknown")
+        self.assert_pending(self.judge(self.slices(full, full), self.slices(full)), "declared CLREV")
+        self.assert_passes(self.judge([{"id": "L"}], {"slices": bare}))  # a backlog may be a bare list
+
+    def test_neg_a_chain_that_is_no_list_of_names_makes_only_its_id_unknown(self) -> None:
+        for chain in (None, "CLREV", {}, 0, False, [""], [5], ["CLREV", None]):
+            with self.subTest(chain=chain):
+                backlog = self.slices(chain)
+                backlog["slices"].append({"id": "M"})
+                self.assert_pending(self.judge(backlog, lanes={"M": self.PASS}), "chain unknown")
+                self.assert_passes(self.judge(backlog, lane="M"))
+
+    def test_neg_a_row_archived_between_two_passes_never_passes(self) -> None:
+        self.assert_pending(self.judge(self.slices(self.FULL)), "declared CLREV")
+        self.assert_pending(self.judge({"slices": []}), "chain unknown")
+
+    def test_neg_a_torn_file_leaves_the_pass_out(self) -> None:
+        good = {"slices": [{"id": "L"}]}
+        both = ('{"slices": [{"id": "L"}', "", "5", "null", '{"slices": [], "slices": []}', '{"slices": [{"id": "L", "x": NaN}]}',
+                '{"slices": 5}', '{"slices": null}', '{"slices": {"id": "L"}}', '{"slices": [5]}',
+                '{"slices": [{"id": "L", "id": "M"}]}', b'{"slices": [{"id": "\xff"}]}', "[" * 200_000)
+        for name, texts in (("backlog.json", (*both, "{}", "[5]")),
+                            ("autopilot.json", (*both, "[]", '{"chain_slices": 5}', '{"chain_slices": ["L"]}'))):
+            for text in texts:
+                with self.subTest(name, text=text[:40]), self.assertRaisesRegex(n6_shadow.TornSnapshot, name):
+                    self.judge(**{"backlog": good, name.removesuffix(".json"): text})
+
+            def refuse(path: Path, name: str = name) -> str:
+                if path.name == name:
+                    raise PermissionError(13, "in use")
+                return guarded(path)
+            with self.subTest(name, text="in use"), self.assertRaisesRegex(n6_shadow.TornSnapshot, name):
+                self.judge(good, good, read=refuse)
+        self.assert_passes(self.judge(good, good))
+
+    def test_neg_the_cap_counts_bytes(self) -> None:
+        text = json.dumps({"slices": [{"id": "L", "title": "\u015f" * 50}]}, ensure_ascii=False)
+        size = len(text.encode("utf-8"))
+        for name in ("backlog", "autopilot"):
+            with self.subTest(name):
+                with mock.patch.object(n6_shadow, "DECLARED_MAX_BYTES", size):
+                    self.assert_passes(self.judge(**{name: text}))
+                with mock.patch.object(n6_shadow, "DECLARED_MAX_BYTES", size - 1), \
+                        self.assertRaisesRegex(n6_shadow.TornSnapshot, f"{name}.json"):
+                    self.judge(**{name: text})
+
+    def test_the_files_are_read_between_the_two_reads_of_lanes(self) -> None:
+        names: list[str] = []
+
+        def read(path: Path) -> str:
+            names.append(path.name)
+            return guarded(path)
+        good = {"slices": [{"id": "L"}]}
+        self.judge(good, good)
+        n6_shadow.load(self.root, read=read)
+        self.assertEqual([n for n in names if n.endswith(".json")],
+                         ["lanes.json", "backlog.json", "autopilot.json", "lanes.json"])
+
+    def test_child_lanes_are_judged_as_today(self) -> None:
+        for lane in ("CLREV-L", "CDX-L", "INT-L"):
+            for backlog in (None, {"slices": [{"id": lane}]}, {"slices": [{"id": lane, "chain": self.FULL}]}):
+                with self.subTest(lane, backlog=backlog):
+                    self.assertNotIn("pending", str(self.judge(backlog, lane=lane)))
+
+    def test_a_chain_event_or_an_own_block_answers_before_the_declared_chain(self) -> None:
+        declared, clrev = self.slices(self.FULL), {"step": "CLREV", "id": "CLREV-L"}
+        got = self.judge(declared, lanes={"L": self.RED})
+        self.assertEqual((got[0], got[1][0], got[2][0]), ("agree", "block", "block"))
+        self.assert_pending(self.judge(declared, events=(clrev,)), "CLREV-L")
+        self.assert_blocked(self.judge(declared, events=(clrev,), lanes={"CLREV-L": self.RED}), "CLREV-L")
+
+    def test_neg_a_refused_chain_waits_for_a_landing(self) -> None:
+        declared, refused = self.slices(self.FULL), {"event": "chain_refused", "reason": "no head"}
+        clrev, passed = {"step": "CLREV", "id": "CLREV-L"}, {"CLREV-L": self.PASS}
+        self.assert_pending(self.judge(declared, events=(refused,)), "refused chain")
+        for events in ((clrev, refused), (refused, clrev)):
+            self.assert_pending(self.judge(declared, events=events, lanes=passed), "refused chain")
+        self.assert_blocked(self.judge(declared, events=(clrev, refused), lanes={"CLREV-L": self.RED}), "CLREV-L")
+        landed = {"step": "TRAIN-LANDED", "src": "M,L", "id": "INT-TRAIN1"}
+        self.assert_passes(self.judge(declared, events=(refused, landed), lanes={"INT-TRAIN1": TrainReadyTests.GREEN}))
+        got = self.judge(declared, events=(refused,), lanes={"L": self.RED})
+        self.assertEqual((got[0], got[1][0], got[2][0]), ("agree", "block", "block"))
 
 
 if __name__ == "__main__":

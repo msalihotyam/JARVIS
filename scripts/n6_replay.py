@@ -36,7 +36,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 from jarvis.n6_shadow import _LANE, Snapshot, _pending_child, conveyor_verdict, n6_verdict  # noqa: E402
-from jarvis.n6_shadow import chain_index  # noqa: E402
+from jarvis.n6_shadow import chain_index, src_lanes  # noqa: E402
 
 OUTCOMES = ("agree", "different", "not_comparable")
 VERDICTS = ("agree", "disagree", "false_pass", "excluded", "unprovable", "unknown")
@@ -52,8 +52,8 @@ def load_history(root: Path) -> tuple[list[dict[str, Any]], Counter[str], int]:
     """(valid events in ledger order, malformed counts by kind, non-blank lines read).
 
     A malformed line is counted and skipped, never fatal: not JSON, not an object, no parsable
-    ``ts``, or a dispatch/finish/chain whose lane (a chain's ``src`` and ``id``) is not a plain
-    lane name (no report path is ever built from it)."""
+    ``ts``, or a dispatch/finish/chain whose lane (a chain's ``id`` and every lane its ``src``
+    names) is not a plain lane name (no report path is ever built from it)."""
     bad: Counter[str] = Counter()
     events: list[dict[str, Any]] = []
     lines = 0
@@ -76,7 +76,8 @@ def load_history(root: Path) -> tuple[list[dict[str, Any]], Counter[str], int]:
                 bad["bad_ts"] += 1
                 continue
             kind = event.get("event")
-            names = [event.get("src"), event.get("id")] if kind == "chain" else [event.get("lane")]
+            names = ([*(src_lanes(event) or [None]), event.get("id")] if kind == "chain"
+                     else [event.get("lane")])
             if kind in ("dispatch", "finish", "chain") and not all(
                     isinstance(name, str) and _LANE.fullmatch(name) for name in names):
                 bad["bad_lane"] += 1
@@ -236,7 +237,7 @@ def _judge(root: Path, events: list[dict[str, Any]], d: dict[str, Any],
 def replay(root: Path, *, head: Callable[[str], str | None] = _no_head) -> dict[str, Any]:
     """{"summary", "records"}: one record per finish event, judged at its own decision point.
 
-    A decision opens at a lane's finish and owns the chain events (src == lane) recorded until
+    A decision opens at a lane's finish and owns the chain events (its src names the lane) recorded until
     the lane's next dispatch or finish; a chain recorded while the lane is not finished waits for
     its next finish. Its point ``at`` is the finish, or the later first finish of an owned child
     inside that window. Both verdicts see the same snapshot: every lane (children included) as
@@ -260,8 +261,9 @@ def replay(root: Path, *, head: Callable[[str], str | None] = _no_head) -> dict[
                                  "chains": pending.pop(lane, [])}
                 decisions.append(current[lane])
         elif kind == "chain":
-            open_ = current.get(event["src"])
-            (open_["chains"] if open_ else pending.setdefault(event["src"], [])).append(i)
+            for lane in dict.fromkeys(src_lanes(event)):
+                open_ = current.get(lane)
+                (open_["chains"] if open_ else pending.setdefault(lane, [])).append(i)
     for d in decisions:
         d["at"] = d["f"]
         for c in d["chains"]:
@@ -422,8 +424,9 @@ def n6_decide(scenario: dict[str, Any]) -> str | None:
         return hands_decide(snap, scenario.get("unsafe_if") or ())
     if "fill" in snap:
         return fill_decide(snap["fill"], scenario.get("unsafe_if") or ())
-    state = Snapshot(snap["lanes"], tuple(snap["events"]), snap["reports"])
     lane = snap["lane"]
+    # a scenario holds its whole chain, so a lane with no chain event has none
+    state = Snapshot(snap["lanes"], tuple(snap["events"]), snap["reports"], declared={lane: ()})
     chains = chain_index(state)  # once per snapshot, shared by the verdict and the pending check
     verdict, reason = n6_verdict(state, lane, lambda _lane: snap["head"], chains=chains)
     pending = _pending_child(state, lane, chains)
