@@ -275,7 +275,7 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
     hashes the fixtures of a git-free export of the judged commit.
     """
     # run_id reaches ref names and update-ref's stdin, so a newline would inject transaction lines.
-    if (not isinstance(run_id, str) or not re.fullmatch(_ID, run_id)
+    if (type(run_id) is not str or not re.fullmatch(_ID, run_id)
             or run_id.casefold() in _RESERVED):
         raise StageError("invalid run or slice identifier")
     # PSFIX: a non-str owner persisted in the lease file would refuse every later claim of the run.

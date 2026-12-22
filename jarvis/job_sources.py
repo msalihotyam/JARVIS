@@ -377,6 +377,8 @@ class Dictations:
 
     def submit(self, body, source="pc"):
         # only forwards; "pc" is the inner default, so a legacy inner submit(body) keeps working
+        if type(source) is not str:
+            return Refused("bad argument")
         got = self._inner.submit(body) if source == "pc" else self._inner.submit(body, source=source)
         if not (type(got) is str and len(got) == 32 and set(got) <= set("0123456789abcdef")):
             return got  # a refusal (the sink's own id rule): no job

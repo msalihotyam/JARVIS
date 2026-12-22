@@ -347,6 +347,20 @@ class WrapperTest(Base):
         self.assertEqual(self.states("dictation"), ["failed", "failed", "failed"])
         self.assertEqual(queue.calls[-1], ("close",))
 
+    def test_str_subclass_source_refused(self):
+        class Text(str):
+            pass
+
+        calls = []
+        inner = type("Q", (), {"submit": lambda self, body, source="pc": calls.append(source) or ID1})()
+        d = src.Dictations(inner, self.sources, 16)
+        for source in (Text("pc"), Text("phone"), None, b"pc"):
+            with self.subTest(source=source):
+                self.assertEqual(d.submit(b"x", source), src.Refused("bad argument"))
+        self.assertEqual(calls, [])
+        self.assertFalse(self.sources.jobs())
+        self.assertEqual((d.submit(b"x", "phone"), calls), (ID1, ["phone"]))
+
     def test_phone_send_is_a_job_titled_by_its_method(self):
         client = Client()
         sends = src.PhoneSends(client, self.sources)

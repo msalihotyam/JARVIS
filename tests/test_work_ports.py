@@ -11,6 +11,7 @@ import tempfile
 import types
 import unittest
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from unittest import mock
 
@@ -226,6 +227,11 @@ class ScopeTests(Base):
         self.assertEqual(self.pinned(stage), "")
         with self.assertRaises(StageError):
             self.ports.tree_hash(stage)
+
+    def test_str_enum_run_id_refused(self):
+        slug = Enum("Slug", {"ONE": RUN}, type=str)  # formats as "Slug.ONE" in ref and file names
+        with self.assertRaisesRegex(StageError, "invalid run or slice identifier"):
+            self.build(run_id=slug.ONE)
 
     def test_worker_git_config_in_the_stage_never_runs(self):
         stage = self.based_stage()

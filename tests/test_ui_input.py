@@ -1,6 +1,7 @@
 """INPUT1: paced click / type / key behind an injected sender (fakes only, no real input)."""
 
 import ast
+import threading
 import unittest
 from pathlib import Path
 
@@ -346,6 +347,48 @@ class TestEvents(unittest.TestCase):
         ))
 
 
+    def test_pixel_round_trip_is_exact(self):
+        """Every pixel: the sent coordinate maps back to it, both over size - 1 and over size / 65536."""
+        for screen in ((0, 0, 1920, 1080), (-1366, -37, 1366, 768), (5, 7, 3840, 2160), (0, 0, 1, 1)):
+            left, top, width, height = screen
+            for axis, origin, size in ((0, left, width), (1, top, height)):
+                wrong = []
+                for i in range(size):
+                    rig = Rig(screen=screen)
+                    point = [left, top]
+                    point[axis] = origin + i
+                    rig.make().click(*point)
+                    sent = rig.sent[0][0][1 + axis]
+                    if sent * max(size - 1, 1) // 65535 != i or sent * size // 65536 != i:
+                        wrong.append(i)
+                with self.subTest(screen=screen, axis=axis):
+                    self.assertEqual(wrong[:5], [])
+
+    def test_two_threads_do_not_interleave_input(self):
+        actions = {"click": lambda a: a.click(1, 1), "type_text": lambda a: a.type_text("a"),
+                   "key": lambda a: a.key("enter")}
+        for name, first in actions.items():
+            with self.subTest(first=name):
+                rig, log, entered = Rig(), [], threading.Event()
+                second = threading.Thread(target=lambda: actions["key"](actor), daemon=True)
+
+                def sender(events):
+                    if not log:
+                        log.append("first in")
+                        second.start()
+                        entered.wait(0.5)  # only an unlocked second action gets in; load cannot fail a locked one
+                        log.append("first out")
+                    else:
+                        log.append("second")
+                        entered.set()
+                    return rig.sender(events)
+
+                actor = rig.make(sender=sender)
+                self.assertIsNone(first(actor))
+                second.join(10)
+                self.assertEqual(log, ["first in", "first out", "second"])
+
+
 class TestStatic(unittest.TestCase):
     NAMES = {"SendInput", "GetLastInputInfo"}
 
@@ -370,7 +413,7 @@ class TestStatic(unittest.TestCase):
         tree = ast.parse(Path(ui_input.__file__).read_text(encoding="utf-8"))
         names = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         names |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-        self.assertLessEqual(names, {"__future__", "ctypes", "dataclasses", "typing", "unicodedata"})
+        self.assertLessEqual(names, {"__future__", "ctypes", "dataclasses", "threading", "typing", "unicodedata"})
 
     def test_nothing_real_is_wired_by_default(self):
         tree = ast.parse(Path(ui_input.__file__).read_text(encoding="utf-8"))

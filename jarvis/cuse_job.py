@@ -88,6 +88,8 @@ def _no_number(text):
 
 def _read(path, prefix):
     """Strict byte-level JSON read, size-capped before parsing."""
+    if hasattr(path, "__index__"):  # int / bool: open() would take it as a file descriptor
+        raise _Stop(prefix + "read_error")
     try:
         with open(path, "rb") as fh:
             raw = fh.read(MAX_BYTES + 1)

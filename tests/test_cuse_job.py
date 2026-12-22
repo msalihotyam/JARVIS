@@ -6,6 +6,7 @@ Every load runs on temp copies of dev/cuse/jobs.json and the catalog.
 import ast
 import copy
 import dataclasses
+import io
 import json
 import shutil
 import socket
@@ -137,6 +138,27 @@ class TestFileRefusals(_Temp):
         self.assertEqual(read_jobs(self.dir / "nope.json", self.catalog), Refused("missing"))
         self.assertEqual(read_jobs(self.dir, self.catalog), Refused("read_error"))
         self.assertEqual(read_jobs(None, self.catalog), Refused("read_error"))
+
+    def test_int_and_bool_path_refused(self):
+        """open() takes an int (or any __index__ object) as a file descriptor; the loader must never pass one on."""
+        class Index:
+            def __index__(self):
+                return 0
+
+        opened = []
+
+        def spy(path, mode):
+            if hasattr(path, "__index__"):  # never touch a real descriptor, even without the guard
+                opened.append(path)
+                return io.BytesIO(b"{}")
+            return open(path, mode)
+
+        with mock.patch.object(cuse_job, "open", spy, create=True):
+            for path in (0, 1, True, False, Index()):
+                with self.subTest(path=path):
+                    self.assertEqual(read_jobs(path, self.catalog), Refused("read_error"))
+                    self.assertEqual(read_jobs(self.jobs, path), Refused("catalog_read_error"))
+        self.assertEqual(opened, [])
 
     def test_hostile_json_documents(self):
         expected = ("dup_key", "bad_type", "bad_json", "bad_json", "bad_json", "bad_json",
