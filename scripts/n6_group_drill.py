@@ -76,7 +76,8 @@ RECEIPT_KEYS = {"group", "passed", "kind", "lost", "doubled", "ts"}
 KINDS = ("rehearsal", "live")
 N6, CONVEYOR = "n6", "conveyor"
 _LINE = re.compile(rb"[\x20-\x7e]+\r?\n")  # every inbox line, its end included
-_ADAPTERS = {group: (port, judge) for port, group, judge in PORTS}
+# A rehearsal replays the rehearsal port; "ffpush" is R19R20's real-push port and would otherwise win.
+_ADAPTERS = {group: (port, judge) for port, group, judge in PORTS if port != "ffpush"}
 _KNOWN_PORTS = {port for port, _, _ in PORTS}
 _OPEN_FLAGS = _READ_FLAGS | getattr(os, "O_NONBLOCK", 0)  # a FIFO swapped in must not block the open
 

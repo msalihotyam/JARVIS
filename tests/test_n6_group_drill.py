@@ -533,7 +533,7 @@ class InboxTests(Base):
                 check(self.run_drill(), "not a readable plain file")
 
     def test_real_event_shapes_of_other_groups(self):
-        reader = {"report": "S1", "kind": "pass", "status": "PASS"}
+        reader = {"report": "S1", "kind": "blocked", "status": "BLOCKED"}  # a good status is not judged
         for group, port, inputs in (("R26", "reader", reader), ("R21", "cleanup", cleanup_inputs())):
             self.fill(clean(inputs=inputs, port=port))
             with self.subTest(group):
