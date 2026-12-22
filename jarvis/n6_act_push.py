@@ -20,6 +20,7 @@ What the caller injects into ``act``:
 from __future__ import annotations
 
 import ctypes
+import os
 import re
 import threading
 from collections.abc import Callable
@@ -36,7 +37,7 @@ GROUP = "R19R20"
 _TIMEOUT_S = 60.0
 _REAP_S = 30.0  # after the kill: only for the handles to settle
 _CAP = 16 * 1024 * 1024
-_MAX_ENTRIES = 10_000  # files and folders in one git directory; a temp repository holds far fewer
+_MAX_ENTRIES = 500_000  # files and folders in one git directory; a loose clone of this repository has about 80,000
 _RUNNING_REPO = Path(__file__).resolve().parents[1]
 _SHA = "[0-9a-f]{40}"
 _SHA_RE = re.compile(_SHA)
@@ -141,18 +142,23 @@ def _refuse_links(found: Path) -> None:
     """Refuse anything below ``found`` that git would write, or read history, through to another place."""
     folders, count = [found], 0
     for folder in folders:  # grows below
-        for path in folder.iterdir():  # raises on a folder that cannot be listed
-            count += 1
-            if count > _MAX_ENTRIES:
-                raise GitUnavailable("repository holds too many entries")
-            info = path.lstat()  # never follows the link it looks at
-            if info.st_reparse_tag:
-                raise GitUnavailable("repository holds a link")
-            if path.is_dir():
-                folders.append(path)
-            # A local clone shares object files; git never writes into one that exists.
-            elif path.relative_to(found).parts[0] != "objects" and info.st_nlink > 1:
-                raise GitUnavailable("repository holds a link")
+        with os.scandir(folder) as entries:  # raises on a folder that cannot be listed
+            for entry in entries:
+                count += 1
+                if count > _MAX_ENTRIES:
+                    raise GitUnavailable("repository holds too many entries")
+                path = folder / entry.name
+                # From the listing itself, which never follows a link: no look per object file.
+                if entry.stat(follow_symlinks=False).st_reparse_tag:
+                    raise GitUnavailable("repository holds a link")
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append(path)
+                # A local clone shares object files; git never writes into one that exists.
+                # The listing has no link count and can lag, so the few files outside objects get a look.
+                elif path.relative_to(found).parts[0] != "objects":
+                    info = path.lstat()
+                    if info.st_reparse_tag or info.st_nlink > 1:
+                        raise GitUnavailable("repository holds a link")
     if any((found / rel).exists() for rel in (".git", "info/grafts", "objects/info/alternates")):
         raise GitUnavailable("repository names a second repository or history")
 
@@ -164,9 +170,8 @@ def _git_dir(root: Path, place: Path) -> Path:
     parent folders for a cwd and try ``<place>.git`` for a remote. Paths compare by
     ``parts``: comparing Path objects folds case, and Windows can hold both names.
     """
-    # shortcut: a second process that swaps a folder between this check and git's own
-    # open is not seen (accepted by the orchestrator, 2026-12-22: it can already change
-    # what is pushed), before any process this module's caller does not trust writes there.
+    # shortcut: a folder swapped for a junction between this check and git's own open is
+    # an accepted limit (decision of 22 Dec 2026, series N6ACTPUSH1).
     real = _plain(place)
     if real.parts[:len(root.parts)] != root.parts:
         raise GitUnavailable("path is outside the temp root")

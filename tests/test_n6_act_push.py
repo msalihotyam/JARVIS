@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import struct
@@ -326,6 +327,36 @@ class NegativeTests(RepoCase):
             link_dir(place / rel, target)
             self.refused_everywhere(place, "^repository holds a link$")
 
+    def test_neg_symbolic_link_to_a_file(self) -> None:
+        target = self.outside / "s"
+        target.write_text("", encoding="utf-8")
+        for name, rel in (("s.git", "FETCH_HEAD"), ("o.git", "objects/pack/x")):  # beside and among object files
+            place = self.seeded(self.root / name)
+            try:
+                os.symlink(target, place / rel)
+            except OSError:
+                self.skipTest("no right to make a symbolic link here")
+            self.refused_everywhere(place, "^repository holds a link$")
+
+    def test_neg_link_the_listing_does_not_show(self) -> None:
+        # NTFS refreshes the listing only for the name a change went through.
+        place, other = self.seeded(self.root / "n.git"), self.outside / "other-name"
+        other.write_text("", encoding="utf-8")
+        os.link(other, place / "FETCH_HEAD")
+        api = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        api.CreateFileW.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(api.CreateFileW(str(other), 0x40000000, 7, None, 3, 0x02200000, None))
+        data = bytes.fromhex("1d0000a0" "0500" "0000" "02000000" "78")  # a WSL symbolic link to "x"
+        done = api.DeviceIoControl(handle, 0x900A4, data, len(data), None, 0, ctypes.byref(ctypes.c_ulong()), None)
+        error = ctypes.get_last_error()  # type: ignore[attr-defined]
+        api.CloseHandle(handle)
+        self.assertTrue(done, error)
+        other.unlink()
+        with os.scandir(place) as entries:
+            listed = next(e for e in entries if e.name == "FETCH_HEAD")
+        self.assertEqual(0, listed.stat(follow_symlinks=False).st_reparse_tag)
+        self.refused_everywhere(place, "^repository holds a link$")
+
     def test_neg_hard_link_shares_a_file_git_writes(self) -> None:
         for rel in ("FETCH_HEAD", "logs/refs/heads/main"):
             place, target = self.seeded(self.root / f"{rel[:4]}.git"), self.outside / rel[:4]
@@ -335,14 +366,14 @@ class NegativeTests(RepoCase):
             self.refused_everywhere(place, "^repository holds a link$")
 
     def test_neg_folder_that_cannot_be_listed(self) -> None:
-        place, real = self.seeded(self.root / "u.git"), Path.iterdir
+        place, real = self.seeded(self.root / "u.git"), os.scandir
 
-        def denied(path: Path) -> Any:
-            if path == place / "objects" / "info":
+        def denied(path: Any) -> Any:
+            if Path(path) == place / "objects" / "info":
                 raise PermissionError("denied")
             return real(path)
 
-        with mock.patch.object(Path, "iterdir", denied):
+        with mock.patch.object(os, "scandir", denied):
             self.refused_everywhere(place, "^PermissionError")
 
     def test_neg_name_that_is_equal_only_without_case(self) -> None:
@@ -695,12 +726,45 @@ class NothingToFindTests(RepoCase):
             m._plain(self.remote)
 
     def test_neg_repository_with_too_many_entries(self) -> None:
-        self.assertEqual(m._MAX_ENTRIES, 10_000)
+        self.assertEqual(m._MAX_ENTRIES, 500_000)
         count = sum(1 for _ in self.remote.rglob("*"))
         with mock.patch.object(m, "_MAX_ENTRIES", count):
             m._refuse_links(self.remote)
         with mock.patch.object(m, "_MAX_ENTRIES", count - 1):
             self.refused_everywhere(self.remote, "repository holds too many entries")
+
+    def test_many_loose_objects_pass_and_a_junction_among_them_does_not(self) -> None:
+        # The shape a local clone by path has: each loose object as a file of its own.
+        at = self.work / ".git"
+        for i in range(12_000):
+            fan = at / "objects" / f"{i % 256:02x}"
+            fan.mkdir(exist_ok=True)
+            (fan / f"{i:038x}").write_bytes(b"x")
+        self.assertGreater(sum(1 for _ in (at / "objects").rglob("*")), 12_000)
+        m._refuse_links(at)
+        self.assertEqual(temp_git(self.root)(self.work, "rev-parse", "--verify", "--quiet", f"{self.sha}^{{commit}}"),
+                         (0, self.sha))
+        link_dir(at / "objects" / "ff" / ("f" * 38), self.outside)
+        self.refused_everywhere(self.work, "^repository holds a link$")
+
+    def test_object_files_get_no_look_of_their_own(self) -> None:
+        at, looked = self.work / ".git", []
+        fan = at / "objects" / "ab"
+        fan.mkdir(exist_ok=True)
+        files = [fan / f"{i:038x}" for i in range(200)]
+        for path in files:
+            path.write_bytes(b"x")
+
+        def spy(real: Callable[..., Any]) -> Callable[..., Any]:
+            def look(path: Any, *args: Any, **kwargs: Any) -> Any:
+                looked.append(Path(path))
+                return real(path, *args, **kwargs)
+            return look
+
+        with mock.patch.object(os, "stat", spy(os.stat)), mock.patch.object(os, "lstat", spy(os.lstat)):
+            m._refuse_links(at)
+        self.assertIn(at / "HEAD", looked)  # its link count is not in the listing
+        self.assertEqual([path for path in files if path in looked], [])
 
     def test_blank_at_the_end_of_git_output_is_kept(self) -> None:
         text = " a\u00a0"
@@ -881,7 +945,7 @@ class NotWiredTests(unittest.TestCase):
     def test_module_imports_only_these(self) -> None:
         source = Path(m.__file__).read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"^\s*(?:from|import)\s+([\w.]+)", source, re.MULTILINE),
-                         ["__future__", "ctypes", "re", "threading", "collections.abc", "pathlib", "typing",
+                         ["__future__", "ctypes", "os", "re", "threading", "collections.abc", "pathlib", "typing",
                           "jarvis", "jarvis.n6_ffrehearse", "jarvis.n6_pushgate", "jarvis.trusted_exec",
                           "jarvis.work_checks"])
         self.assertIsNone(re.search(r"\bopen\(|read_bytes|read_text|write_", source))
