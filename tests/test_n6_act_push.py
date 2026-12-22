@@ -711,6 +711,16 @@ class NothingToFindTests(RepoCase):
         self.nothing_sent()  # both packed
         self.assertEqual(self.git("for-each-ref", "--format=%(refname)", cwd=self.remote), "refs/heads/MAIN\nrefs/heads/main")
 
+    def test_neg_remote_with_a_ref_folder_renamed_by_hand_is_never_called_pushed(self) -> None:
+        self.git("pack-refs", "--all", cwd=self.remote)
+        heads = self.remote / "refs" / "heads"
+        heads.rmdir()
+        other = heads.with_name("HEADS") / "other"
+        other.parent.mkdir()
+        other.write_text(self.base + "\n", encoding="utf-8", newline="\n")
+        self.assertEqual(self.act(), Act("unknown", "push outcome unknown: NotPushed", self.sha))
+        self.assertEqual((self.claims.held, self.claims.released), ({self.sha}, []))
+
     def test_neg_submodule_entry_git_is_told_to_ignore_is_still_seen(self) -> None:
         text = '[submodule "x"]\n\tpath = uv.lock\n\turl = ./x\n\tignore = all\n'
 
@@ -793,6 +803,32 @@ class NothingToFindTests(RepoCase):
             with mock.patch.object(m, "_spawn", stop(name)):
                 self.assertEqual(self.act(), want)
             self.assertEqual((self.claims.held, self.remote_main()), (held, self.base))
+
+    def test_neg_push_process_that_was_never_created_frees_the_sha(self) -> None:
+        popen, owned = subprocess.Popen, m._spawn_owned
+
+        def not_created(argv: list[str], *args: Any, **kwargs: Any) -> subprocess.Popen:
+            if "push" in argv:
+                raise FileNotFoundError("no such program")
+            return popen(argv, *args, **kwargs)
+
+        def created_then_failed(argv: list[str], env: dict[str, str], cwd: Path) -> tuple[subprocess.Popen, int]:
+            if "push" not in argv:
+                return owned(argv, env, cwd)
+            with mock.patch.object(m.owned_process, "_assign_to_job", return_value=False) as assign:
+                try:
+                    return owned(argv, env, cwd)
+                finally:
+                    assign.assert_called_once()
+
+        with mock.patch.object(subprocess, "Popen", not_created):
+            self.assertEqual(self.act(), Act("refused", "push outcome unknown: NothingSent", self.sha))
+        self.assertEqual((self.claims.held, self.claims.released, self.remote_main()), (set(), [self.sha], self.base))
+        with mock.patch.object(m, "_spawn_owned", created_then_failed):
+            self.assertEqual(self.act(), Act("unknown", "push outcome unknown: GitUnavailable", self.sha))
+        self.assertEqual((self.claims.held, self.claims.released, self.remote_main()), ({self.sha}, [self.sha], self.base))
+        self.claims = Claims()
+        self.assertEqual(self.act().outcome, "pushed")
 
     def test_neg_remote_that_does_not_show_main_gets_no_push(self) -> None:
         line = "\trefs/heads/main"
