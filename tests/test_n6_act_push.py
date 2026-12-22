@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import re
 import shlex
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -278,7 +281,7 @@ class NegativeTests(RepoCase):
         self.assertEqual((other.calls, len(self.rec.pushes())), ([], 1))
 
     def test_neg_push_refused_by_the_remote_keeps_the_claim(self) -> None:
-        self.git("config", "receive.hideRefs", "refs/heads/main", cwd=self.remote)
+        (self.remote / "refs" / "heads" / "main.lock").write_bytes(b"")
         self.assertEqual(self.act(), Act("unknown", "push refused by the remote", self.sha))
         self.assertEqual(self.remote_main(), self.base)
         self.assertEqual((self.claims.held, self.claims.released), ({self.sha}, []))
@@ -459,14 +462,25 @@ class NegativeTests(RepoCase):
         graph.chmod(0o666)
         graph.write_bytes(data)
         self.git("merge-base", "--is-ancestor", self.base, self.sha)  # plain git believes the graph
-        self.refused_and_free(self.act(), "not a fast-forward of remote main")
+        at = self.work / ".git"
+        ask = (f"--git-dir={at}", "merge-base", "--is-ancestor", self.base, self.sha)
+        self.assertEqual(m._spawn(self.root, at, ask)[0], 1)  # the pin alone already does not
+        for _form in ("one file", "a chain in a folder"):
+            with self.assertRaisesRegex(GitUnavailable, "^the source holds a commit-graph$"):
+                temp_git(self.root)(self.work, "ls-tree", "-r", "-z", self.sha)
+            self.claims = Claims()
+            self.refused_and_free(self.act(), "gate error: GitUnavailable")
+            if graph.exists():
+                graph.unlink()
+                graph.with_name("commit-graphs").mkdir()
 
     def test_neg_config_key_outside_the_closed_list(self) -> None:
         for i, (key, value) in enumerate((
                 ("receive.denyCurrentBranch", "updateInstead"), ("fetch.bundleURI", str(self.outside / "b")),
                 ("remote.origin.promisor", "true"), ("extensions.partialClone", "origin"),
                 ("include.path", str(self.outside / "c")), ("extensions.worktreeConfig", "true"),
-                ("core.hooksPath", str(self.outside)), ("remote.a/b.fetch", "x"), ("remote.origin.pushurl", "x"))):
+                ("core.hooksPath", str(self.outside)), ("remote.a/b.fetch", "x"), ("remote.origin.pushurl", "x"),
+                ("receive.hideRefs", "refs/heads/main"))):
             place = self.seeded(self.root / f"c{i}.git")
             self.git("config", key, value, cwd=place)
             self.refused_everywhere(place, "^repository config redirects a remote")
@@ -638,7 +652,9 @@ class NothingToFindTests(RepoCase):
     def test_neg_remote_that_does_not_show_the_commit_is_not_pushed(self) -> None:
         line = "\trefs/heads/main"
         for shown in ((0, self.base + line), (0, ""), (2, self.sha + line), (0, f"{self.sha}\trefs/heads/x/refs/heads/main"),
-                      (0, self.sha + line + "2"), (0, "0" + self.sha + line)):
+                      (0, self.sha + line + "2"), (0, "0" + self.sha + line),
+                      (0, f"{self.sha}{line}\n{self.base}\trefs/heads/x{line[1:]}"),
+                      (0, f"{self.base}\trefs/heads/refs/heads/main\n{self.sha}{line}")):
             with self.subTest(shown=shown), self.assertRaisesRegex(m.NotPushed, "does not show the approved commit"):
                 self.spied(self.push, {"ls-remote": shown})
         self.claims = Claims()
@@ -661,18 +677,133 @@ class NothingToFindTests(RepoCase):
                          f"{self.base} refs/heads/refs/heads/main")
 
     def test_neg_other_ref_with_the_same_ending_never_moves(self) -> None:
+        for ref in ("refs/heads/refs/heads/main", "refs/tags/refs/heads/main", "refs/heads/x/refs/heads/main",
+                    "refs/x/refs/heads/main"):
+            with self.subTest(ref=ref):
+                self.git("update-ref", ref, self.base, cwd=self.remote)
+                self.nothing_sent()
+                self.git("update-ref", "-d", ref, cwd=self.remote)
+        self.assertEqual(self.act().outcome, "pushed")
+
+    def nothing_sent(self) -> None:
+        """``act`` is refused at the look at the remote: git never pushes, no ref moves, the sha is free."""
+        before, got = self.git("for-each-ref", cwd=self.remote), []
+        self.claims = Claims()
+        seen = self.spied(lambda: got.append(self.act()))
+        self.assertEqual(got, [Act("refused", "push outcome unknown: NothingSent", self.sha)])
+        self.assertNotIn("push", [args[0] for args, _got in seen])
+        self.assertEqual((self.claims.held, self.claims.released), (set(), [self.sha]))
+        self.assertEqual(self.git("for-each-ref", cwd=self.remote), before)
+
+    def test_neg_hidden_main_does_not_send_the_push_to_another_ref(self) -> None:
         self.git("update-ref", "refs/heads/refs/heads/main", self.base, cwd=self.remote)
-        self.assertEqual(self.act(), Act("unknown", "push refused by the remote", self.sha))
-        self.assertEqual(self.remote_main(), self.base)
-        self.assertEqual(self.git("rev-parse", "refs/heads/refs/heads/main", cwd=self.remote), self.base)
+        self.git("config", "receive.hideRefs", "refs/heads/main", cwd=self.remote)
+        self.refused_and_free(self.act(), "gate error: GitUnavailable")
+        with self.assertRaises(m.NothingSent):  # without the config check too
+            m._push(self.root, self.work / ".git", self.remote, self.sha, [])
+        self.assertEqual(self.git("for-each-ref", "--format=%(objectname)", cwd=self.remote), f"{self.base}\n{self.base}")
+
+    def test_neg_ref_that_is_main_in_another_case_never_moves(self) -> None:
+        self.git("pack-refs", "--all", cwd=self.remote)
+        self.git("update-ref", "refs/heads/MAIN", self.base, cwd=self.remote)
+        self.nothing_sent()  # a loose MAIN beside a packed main
+        self.git("pack-refs", "--all", cwd=self.remote)
+        self.nothing_sent()  # both packed
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname)", cwd=self.remote), "refs/heads/MAIN\nrefs/heads/main")
+
+    def test_neg_submodule_entry_git_is_told_to_ignore_is_still_seen(self) -> None:
+        text = '[submodule "x"]\n\tpath = uv.lock\n\turl = ./x\n\tignore = all\n'
+
+        def entry() -> None:
+            self.git("update-index", "--add", "--cacheinfo", f"160000,{self.base},uv.lock")
+            self.git("commit", "-q", "-m", "entry")
+            self.sha = self.git("rev-parse", "HEAD")
+            self.pack()
+
+        def refused(where: str) -> None:
+            with self.subTest(gitmodules=where):
+                self.claims = Claims()
+                self.refused_and_free(self.act(), "path check: uv.lock: symlink or submodule mode")
+
+        entry()
+        refused("nowhere")
+        beside = self.work / ".git" / ".gitmodules"
+        beside.write_text(text, encoding="utf-8", newline="\n")
+        refused("in the git directory")
+        beside.unlink()
+        (self.work / ".gitmodules").write_text(text, encoding="utf-8", newline="\n")
+        self.git("add", ".gitmodules")
+        self.pack()
+        refused("only staged")
+        self.git("rm", "-q", "--cached", "uv.lock")
+        self.git("checkout", "-q", "-b", "mod")
+        self.git("commit", "-q", "-m", "mod")
+        self.git("rm", "-q", "--cached", ".gitmodules")
+        self.pack()
+        refused("on the branch that is HEAD")
+        (self.work / ".gitmodules").unlink()
+        self.git("checkout", "-q", "-f", "main")
+        self.base = self.commit(".gitmodules", text)
+        self.git("push", "-q", str(self.remote), "main:refs/heads/main")
+        self.pack(self.remote)
+        self.git("checkout", "-q", "-b", "cand2")
+        entry()
+        refused("on remote main already")
+
+    def test_neg_step_that_fails_before_the_push_frees_the_sha(self) -> None:
+        steps = [args[0] for args, _got in self.spied(self.push)]
+        at, real = steps.index("push"), m._spawn
+        self.assertEqual(steps[at:], ["push", "ls-remote"])
+        self.assertIn("verify-pack", steps[:at])
+        failures = (subprocess.TimeoutExpired("git", 60), OSError("no start"), GitUnavailable("git output over the cap"))
+
+        def failing(number: int, answer: tuple[int, str] | None) -> Callable[..., tuple[int, str]]:
+            count = iter(range(len(steps)))
+
+            def spawn(root: Path, cwd: Path, args: tuple[str, ...]) -> tuple[int, str]:
+                if next(count) != number:
+                    return real(root, cwd, args)
+                if answer is None:
+                    raise failures[number % 3]
+                return answer
+
+            return spawn
+
+        for number, step in enumerate(steps):
+            for answer in (None, (128, ""))[:2 if number < at else 1]:
+                self.git("update-ref", "refs/heads/main", self.base, cwd=self.remote)
+                with self.subTest(number=number, step=step, answer=answer), \
+                        mock.patch.object(m, "_spawn", failing(number, answer)), self.assertRaises(GitUnavailable) as caught:
+                    self.push()
+                self.assertIs(type(caught.exception), m.NothingSent if number < at else GitUnavailable, (number, step))
+                self.assertEqual(self.remote_main(), self.sha if number > at else self.base)
+
+        def stop(name: str) -> Callable[..., tuple[int, str]]:
+            def spawn(root: Path, cwd: Path, args: tuple[str, ...]) -> tuple[int, str]:
+                if args[1] == name:
+                    raise failures[0]
+                return real(root, cwd, args)
+
+            return spawn
+
+        self.git("update-ref", "refs/heads/main", self.base, cwd=self.remote)
+        for name, want, held in (("ls-remote", Act("refused", "push outcome unknown: NothingSent", self.sha), set()),
+                                 ("push", Act("unknown", "push outcome unknown: GitUnavailable", self.sha), {self.sha})):
+            self.claims = Claims()
+            with mock.patch.object(m, "_spawn", stop(name)):
+                self.assertEqual(self.act(), want)
+            self.assertEqual((self.claims.held, self.remote_main()), (held, self.base))
 
     def test_neg_remote_that_does_not_show_main_gets_no_push(self) -> None:
         line = "\trefs/heads/main"
         for shown in ((0, ""), (2, self.base + line), (0, f"{self.base}\trefs/heads/x/refs/heads/main"),
                       (0, self.base + line + "2"), (0, "0" + self.base + line),
-                      (0, f"{self.base}{line}\n{self.base}{line}")):
+                      (0, f"{self.base}{line}\n{self.base}{line}"), (0, f"\n{self.base}{line}"),
+                      (0, f"{self.base}{line}\n{self.base}\trefs/heads/x/refs/heads/main"),
+                      (0, f"{self.base}\trefs/heads/refs/heads/main\n{self.base}{line}")):
             with self.subTest(shown=shown):
-                self.not_started("remote has no refs/heads/main", fake={"ls-remote before": shown})
+                self.not_started("^remote does not show refs/heads/main and no other ref with that ending$",
+                                 fake={"ls-remote before": shown})
 
     def test_neg_remote_main_that_is_a_symbolic_ref(self) -> None:
         transfers = (("fetch", "--no-tags", str(self.remote), "refs/heads/main"), ("push", str(self.remote), self.spec))
@@ -694,11 +825,6 @@ class NothingToFindTests(RepoCase):
                 self.assertEqual(self.act(), Act("refused", "gate error: GitUnavailable", self.sha))
                 self.assertEqual((self.rec.pushes(), self.claims.held, self.claims.released), ([], set(), [self.sha]))
                 self.assertEqual(self.git("for-each-ref", cwd=self.remote), before)
-
-    def test_other_remote_ref_with_the_same_ending_does_not_confuse(self) -> None:
-        self.git("update-ref", "refs/heads/x/refs/heads/main", self.base, cwd=self.remote)
-        self.assertEqual(self.act().outcome, "pushed")
-        self.assertEqual(self.remote_main(), self.sha)
 
     def test_neg_folder_that_is_not_a_whole_repository_starts_no_git(self) -> None:
         outside = self.seeded(self.outside / "o.git")
@@ -858,11 +984,130 @@ class NothingToFindTests(RepoCase):
         self.git("commit", "-q", "--allow-empty", "-m", "up", cwd=clone)
         self.git("push", "-q", str(self.remote), "up:refs/heads/main", cwd=clone)
         self.base = self.remote_main()  # one object the source does not have
-        for _again in range(2):
+        for checks in (2, 0):  # before the first read and after the fetched pack; then nothing is new
             self.claims = Claims()
-            self.refused_and_free(self.act(), "not a fast-forward of remote main")
+            seen = self.spied(lambda: self.refused_and_free(self.act(), "not a fast-forward of remote main"))
+            self.assertEqual([args[0] for args, _got in seen].count("verify-pack"), checks)
             objects = self.work / ".git" / "objects"
             self.assertLessEqual({p.name for p in objects.iterdir()}, {"pack", "info"})
+
+    def packs(self) -> dict[str, Path]:
+        """The files of the one pack of the source, by ending."""
+        return {path.suffix: path for path in (self.work / ".git" / "objects" / "pack").iterdir()}
+
+    def bad_packs(self, reason: str) -> None:
+        """The source is refused for its packs before git reads an object, by the runner and by ``act``."""
+        def refused() -> None:
+            with self.assertRaisesRegex(GitUnavailable, reason):
+                temp_git(self.root)(self.work, "rev-parse", "--verify", "--quiet", f"{self.sha}^{{commit}}")
+
+        self.assertFalse(any("--verify" in args for args, _got in self.spied(refused)))
+        self.claims = Claims()
+        self.refused_and_free(self.act(), "gate error: GitUnavailable")
+
+    def test_neg_changed_index_or_pack_is_refused(self) -> None:
+        old, new = (f"x = 1\nSCHEMA_VERSION = {n}\n" for n in (10, 11))
+        self.sha = self.commit("jarvis/memory.py", new, pack=False)
+        self.git("-c", "pack.compression=0", "repack", "-adFkq")
+        ids = [self.git("rev-parse", f"{sha}:jarvis") for sha in (self.sha, self.base)]
+        files = self.packs()
+        good = {end: path.read_bytes() for end, path in files.items()}
+
+        def index_lies(data: dict[str, bytearray]) -> None:
+            table = data[".idx"]
+            count = struct.unpack_from(">I", table, 8 + 255 * 4)[0]
+            names = [table[i:i + 20].hex() for i in range(1032, 1032 + 20 * count, 20)]
+            mine, other = (1032 + 24 * count + 4 * names.index(i) for i in ids)
+            table[mine:mine + 4] = table[other:other + 4]
+
+        def pack_lies(data: dict[str, bytearray]) -> None:
+            stored = [zlib.compress(text.encode(), 0) for text in (new, old)]
+            self.assertEqual(data[".pack"].count(stored[0]), 1)
+            data[".pack"] = data[".pack"].replace(*stored)
+
+        for lie in (index_lies, pack_lies):
+            with self.subTest(lie=lie.__name__):
+                data = {end: bytearray(content) for end, content in good.items()}
+                lie(data)
+                # Every checksum is right again: the last 20 bytes, and in the other files the pack's before them.
+                for end in sorted(data, key=lambda end: end != ".pack"):
+                    if end != ".pack":
+                        data[end][-40:-20] = data[".pack"][-20:]
+                    data[end][-20:] = hashlib.sha1(data[end][:-20], usedforsecurity=False).digest()
+                    files[end].chmod(0o666)
+                    files[end].write_bytes(data[end])
+                self.assertEqual(self.git("show", f"{self.sha}:jarvis/memory.py"), old.rstrip())  # git believes it
+                self.bad_packs("^a pack of the source does not hold what its index says$")
+
+    def test_neg_swapped_pack_is_refused(self) -> None:
+        self.enterContext(mock.patch.object(self, "ct", return_value=self.ct()))  # git reads the pack for it
+        files = self.packs()
+        other = next((self.remote / "objects" / "pack").glob("*.pack"))
+        files[".pack"].chmod(0o666)
+        files[".pack"].write_bytes(other.read_bytes())
+        self.bad_packs("^a pack of the source does not hold what its index says$")
+
+    def test_neg_other_file_beside_the_packs_is_refused(self) -> None:
+        place, stem = self.work / ".git" / "objects" / "pack", self.packs()[".pack"].stem
+        self.git("multi-pack-index", "write")
+        self.assertTrue((place / "multi-pack-index").is_file())
+        self.bad_packs("^the source holds another file than packs: multi-pack-index$")
+        (place / "multi-pack-index").unlink()
+        for name in (f"{stem}.bitmap", f"{stem}.keep", f"{stem}.promisor", f"{stem}.mtimes", f"pack-{'A' * 40}.idx",
+                     f"pack-{'a' * 39}.idx", f"pack-{SHA}.IDX", f"{SHA}.idx", "tmp_pack_x"):
+            with self.subTest(name=name):
+                (place / name).write_bytes(b"")
+                self.bad_packs(f"^the source holds another file than packs: {name}$")
+                (place / name).unlink()
+        for name in ("multi-pack-index.d", f"pack-{SHA}.pack"):
+            with self.subTest(name=name):
+                (place / name).mkdir()
+                self.bad_packs(f"^the source holds another file than packs: {name}$")
+                (place / name).rmdir()
+
+    def test_neg_half_a_pack_is_refused(self) -> None:
+        for end, path in self.packs().items():
+            with self.subTest(end=end):
+                half = path.with_name(f"pack-{SHA}{end}")
+                shutil.copyfile(path, half)
+                self.bad_packs("^the source holds a pack without its index or an index without its pack$")
+                half.unlink()
+
+    def test_one_push_checks_the_packs_once(self) -> None:
+        clone, got = self.root / "clone", []
+        self.git("clone", "-q", "--no-local", "--branch", "cand", str(self.work), str(clone), cwd=self.root)
+        seen = [args[0] for args, _got in self.spied(lambda: got.append(self.act(repo=clone)))]
+        self.assertEqual(got, [Act("pushed", got[0].reason, self.sha)])
+        self.assertEqual((seen.count("verify-pack"), self.remote_main()), (1, self.sha))
+        self.assertLess(seen.index("verify-pack"), seen.index("merge-base"))
+
+    def test_packs_are_checked_again_only_when_the_listing_changed(self) -> None:
+        run, twin = temp_git(self.root), self.root / "twin"
+        ask = ("rev-parse", "--verify", "--quiet", f"{self.sha}^{{commit}}")
+        shutil.copytree(self.work, twin)  # the same names, sizes and change times
+
+        def checks(place: Path) -> int:
+            return [args[0] for args, _got in self.spied(lambda: run(place, *ask))].count("verify-pack")
+
+        def failed() -> None:
+            with self.assertRaisesRegex(GitUnavailable, "does not hold what its index says"):
+                run(self.work, *ask)
+
+        self.spied(failed, {"verify-pack": (1, "")})  # a check that failed is not remembered
+        self.assertEqual([checks(place) for place in (self.work, twin, self.work, twin)], [1, 1, 0, 0])
+        for end, path in self.packs().items():
+            with self.subTest(end=end):
+                path.chmod(0o666)
+                os.utime(path, ns=(1, path.stat().st_mtime_ns + 10**9))
+                self.assertEqual([checks(self.work), checks(self.work)], [1, 0])
+
+    def test_only_the_pack_check_gets_the_longer_limit(self) -> None:
+        for name, limit in (("verify-pack", 180.0), ("ls-tree", m._TIMEOUT_S)):
+            popen = mock.Mock(stdout=mock.Mock(read=lambda n: b""), stderr=mock.Mock(read=lambda n: b""))
+            popen.wait.return_value = 0
+            with mock.patch.object(m, "_spawn_owned", return_value=(popen, 1)), mock.patch.object(m, "owned_process"):
+                m._spawn(self.root, self.work, ("--git-dir=x", name))
+            self.assertEqual(popen.wait.call_args_list[0], mock.call(timeout=limit))
 
     def test_object_files_get_no_look_of_their_own(self) -> None:
         at, looked = self.work / ".git", []
@@ -920,12 +1165,13 @@ class ClaimTests(unittest.TestCase):
                 store.release.assert_not_called()
 
     def test_neg_store_without_claim_or_release(self) -> None:
-        store = mock.Mock(spec=["claim"])
-        for bad in (None, store):
+        store, no_release = mock.Mock(spec=["claim"]), mock.Mock(release="x")
+        for bad in (None, store, no_release, mock.Mock(claim="x")):
             got, push = self.act(bad)
             self.assertEqual(got, Act("refused", "claim_failed", SHA))
             push.assert_not_called()
-        store.claim.assert_not_called()  # never take what cannot be given back
+        for left in (store, no_release):
+            left.claim.assert_not_called()  # never take what cannot be given back
 
     def test_neg_raise_or_a_push_nobody_saw_keeps_the_claim(self) -> None:
         for verdict, reason in ((RuntimeError("x"), "push_main raised RuntimeError"),
@@ -1006,7 +1252,7 @@ class AcceptanceTests(RepoCase):
                 self.assertEqual(self.act().outcome, "pushed")
                 self.assertEqual(self.remote_main(), self.sha)
 
-    def test_plain_local_clone_as_the_repository_still_pushes(self) -> None:
+    def test_plain_local_clone_is_refused_and_a_no_local_one_pushes(self) -> None:
         self.sha = self.commit("l.txt", "l\n", pack=False)
         plain, clone = self.root / "plain", self.root / "clone"
         self.git("clone", "-q", "--branch", "cand", str(self.work), str(plain), cwd=self.root)
@@ -1080,7 +1326,8 @@ class AcceptanceTests(RepoCase):
                          {("file", "1", "/dev/null", "0", str(self.root))})
         pins = ("maintenance.auto=false", "log.showSignature=false", "push.followTags=false",
                 "push.gpgSign=false", "push.recurseSubmodules=no", "fetch.recurseSubmodules=false",
-                "fetch.unpackLimit=1", "transfer.unpackLimit=1", "core.commitGraph=false")
+                "fetch.unpackLimit=1", "transfer.unpackLimit=1", "core.commitGraph=false",
+                "pack.readReverseIndex=false")
         # HEAD is a regular file, so nothing can exist below it.
         want = [["--no-pager", *(x for pin in (*pins, f"core.hooksPath={cwd / 'HEAD' / 'none'}") for x in ("-c", pin))]
                 for cwd in cwds]
@@ -1102,7 +1349,7 @@ class AcceptanceTests(RepoCase):
         self.git("config", "core.hooksPath", folder.as_posix(), cwd=self.remote)
         ran = self.hooked(self.remote, folder)
         self.refused_and_free(self.act(), "gate error: GitUnavailable")  # the config check comes first
-        self.assertEqual(m._push(self.root, self.work / ".git", self.remote, self.sha)[0], 0)
+        self.assertEqual(m._push(self.root, self.work / ".git", self.remote, self.sha, [])[0], 0)
         self.assertEqual((self.remote_main(), ran()), (self.sha, set()))
 
 
