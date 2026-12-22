@@ -13,10 +13,12 @@ from unittest import mock
 
 from jarvis import brain_choice, brain_port, brain_standby, job_sources, run_registry, talk_tg_wire, talk_tts, tts_engine
 from jarvis.face import dictation, local_service, port, service_config, service_host, wire
+from tests import test_jarvis_ctl as ctl
 from tests.adversarial import each, narrow_stdout
 
 DEVICE = NS(device_id="a" * 16)
 REMOTE = "100.64.0.1"
+REGISTER = run_registry.register  # the real one: HostTest replaces the module attribute by a fake
 
 
 class Server:
@@ -350,15 +352,128 @@ class HostTest(unittest.TestCase):
         self.assertEqual((code, lines[-1]), (2, "start_failure: config"))
         self.assertEqual((self.run_regs, self.run_reg.call_count, self.log), ([], 0, []))
 
-    def test_lock_winner_registers_after_start(self):
+    def test_lock_winner_registers_right_after_the_lock(self):
         self.run_reg.side_effect = lambda root, kind, **_kw: (self.log.append(f"register {kind}"),
                                                              run_registry.Ok())[1]
-        code, lines = self.run_main()
+        code, lines = self.run_main(store=lambda: self.log.append("store") or object())
         self.assertEqual((code, lines[-1], self.run_reg.call_count), (0, "stopped", 1))
-        at = self.log.index("register service_host")
-        self.assertLess(self.log.index("lock"), at)
-        self.assertLess(self.log.index("loopback"), at)
+        self.assertEqual(self.log[:4], ["lock", "register service_host", "store", "service"])
         self.assertEqual(self.log.count("register service_host"), 1)
+        self.assertLess(lines.index("start: lock"), lines.index("running"))
+
+    def real_registry(self, pid=101):
+        """Real records under the temp root, for a made-up process."""
+        self.run_reg.side_effect = lambda root, kind: REGISTER(root, kind, pid=pid, create_time=1001)
+        return self.root / "build" / "run" / "service_host.json"
+
+    def test_stop_during_a_slow_start_ends_the_service(self):
+        """SVCCTL4RLFIX F1: jarvis_ctl stop runs while main is still inside a step after the lock."""
+        (self.root / "jarvis" / "face").mkdir(parents=True)  # what jarvis_ctl takes as a root
+        (self.root / "jarvis" / "face" / "launch.py").write_bytes(b"")
+        for step in ("registry", "store", "pair"):
+            with self.subTest(step=step):
+                self.log.clear()
+                record = self.real_registry()
+                record.unlink(missing_ok=True)  # each step starts without a record of its own
+                REGISTER(self.root, "watch", pid=102, create_time=1002)
+                world, codes = ctl.World({101: 1001, 102: 1002}), []
+                base = fakes([])[0][step]
+
+                def slow(*args):
+                    codes.append(ctl.C.run(["stop", "--root", str(self.root)], world.deps(), self_pid=ctl.SELF,
+                                           parent_pid=ctl.PARENT))
+                    return base(*args)
+                self.run_main(**{step: slow})
+                self.assertEqual((codes[0], sorted(world.terminated()), world.errors), (0, [101, 102], []))
+                self.assertTrue(record.is_file())  # a normal end keeps the record, as before
+
+    def test_start_that_fails_after_the_lock_leaves_no_record(self):
+        record = self.real_registry()
+        for step in ("registry", "store", "pair", "service", "loopback", "remote"):
+            for how in ("refuse", "raise"):
+                if (step, how) == ("service", "refuse"):
+                    continue  # as in the fault matrix: that part returns no refusal
+                with self.subTest(step=step, how=how):
+                    self.log.clear()
+                    self.run_reg.reset_mock()
+                    cfg = config(remote_bind=REMOTE)
+                    with mock.patch.object(service_config, "load", return_value=cfg):
+                        code, lines = self.run_main(fault=(step, how))
+                    self.assertEqual((code, self.run_reg.call_count), (2, 1), lines)
+                    self.assertFalse(record.exists())
+                    self.assertEqual(self.log[-1], "release lock")
+
+    def test_undo_runs_before_the_lock_is_released_and_only_after_a_failure(self):
+        def on_lock():
+            self.log.append("record")
+            return lambda: self.log.append("undo")
+        host, _ = self.host(fault=("loopback", "refuse"))
+        self.assertEqual(host.start(on_lock=on_lock).step, "loopback")
+        self.assertEqual(self.log[:2], ["lock", "record"])
+        self.assertLess(self.log.index("undo"), self.log.index("release lock"))
+        self.log.clear()
+        host, _ = self.host()
+        self.assertIsNone(host.start(on_lock=on_lock))
+        self.assertEqual(host.start(on_lock=on_lock), service_host.StartFailure("lock", "already_running"))
+        self.assertEqual(host.stop(2.0), "stopped")
+        self.assertEqual((self.log.count("record"), self.log.count("undo")), (1, 0))
+
+    def test_callback_or_undo_that_raises_still_releases_the_lock(self):
+        def boom():
+            raise OSError("boom")
+        host, state = self.host()
+        self.assertEqual(host.start(on_lock=boom), service_host.StartFailure("lock", "raised"))
+        self.assertEqual((self.log, state["lock"].released), (["lock", "release lock"], True))
+        host, state = self.host(fault=("store", "raise"))
+        self.assertEqual(host.start(on_lock=lambda: boom), service_host.StartFailure("local_pair", "raised"))
+        self.assertTrue(state["lock"].released)
+        for odd in (None, 7, "x"):  # no undo given back: the failure is reported as before
+            with self.subTest(odd=odd):
+                host, _ = self.host(fault=("store", "raise"))
+                self.assertEqual(host.start(on_lock=lambda: odd), service_host.StartFailure("local_pair", "raised"))
+
+    def test_undo_of_an_earlier_start_is_not_kept(self):
+        undone = []
+        host, _ = self.host(fault=("store", "raise"))
+        host.start(on_lock=lambda: lambda: undone.append(1))
+        host.start()  # no callback this time: the first undo must not run again
+        self.assertEqual(undone, [1])
+
+    def test_failed_registration_takes_nothing_away(self):
+        record = self.real_registry()
+        REGISTER(self.root, "service_host", pid=77, create_time=7)
+        before = record.read_bytes()
+        self.run_reg.side_effect = lambda root, kind: run_registry.Refused("io")
+        code, lines = self.run_main(fault=("store", "raise"))
+        self.assertEqual((code, lines[-1]), (2, "start_failure: local_pair raised"))
+        self.assertIn("run_registry: io", lines)
+        self.assertEqual(record.read_bytes(), before)
+        self.run_reg.side_effect = lambda root, kind: run_registry.Ok()  # no path: nothing to take away
+        code, lines = self.run_main(fault=("store", "raise"))
+        self.assertEqual((code, [line for line in lines if line.startswith("run_registry")]), (2, []))
+        self.assertEqual(record.read_bytes(), before)
+
+    def test_record_that_cannot_be_removed_is_said_and_the_failure_stays(self):
+        self.real_registry()
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("held")):
+            code, lines = self.run_main(fault=("store", "raise"))
+        self.assertEqual((code, lines[-2:]), (2, ["run_registry: undo", "start_failure: local_pair raised"]))
+        self.assertEqual(self.log[-1], "release lock")
+
+    def test_race_second_start_on_the_real_lock_keeps_the_winners_record(self):
+        """Both setups: a second start while the winner is still in a slow step neither writes nor deletes."""
+        record, take, seen = self.real_registry(), local_service.InstanceLock.take, []
+
+        def slow():
+            before = record.read_bytes()
+            self.run_reg.side_effect = lambda root, kind: REGISTER(root, kind, pid=202, create_time=2002)
+            seen.append(self.run_main(lock=take))
+            seen.append(record.read_bytes() == before)
+            return object()
+        code, lines = self.run_main(lock=take, store=slow)
+        self.assertEqual((code, lines[-1]), (0, "stopped"))
+        self.assertEqual((seen[0][0], seen[0][1][-1], seen[1]), (2, "start_failure: lock already_running", True))
+        self.assertEqual(run_registry.read_all(self.root).records[0].pid, 101)
 
 
 class Brain:

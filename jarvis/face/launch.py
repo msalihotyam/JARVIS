@@ -44,8 +44,6 @@ PROBE_TIMEOUT = 0.5
 FAIL = "servis başlamadı: {}"
 REASONS = ("argv", "root", "config", "spawn", "exited", "timeout", "window")
 SUPERVISE = True  # SVCWATCH1 rollback: False starts service_host directly, as in SVCLAUNCH1
-UNRECORDED = "kayıtsız servis portu tutuyor"  # SVCCTL4: the port answers, no recorded service_host holds it
-LOCK_CAP = 4096  # bytes of the service lock file read at most; its text {"pid": N, ...} is far shorter
 # trusted_exec.NO_CONSOLE_WINDOW's value, spelled here because this module's import set is pinned (tested)
 NO_CONSOLE_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -117,12 +115,11 @@ def _up(check, port) -> bool:
         return False
 
 
-def start(root, runner, clock, check, sleep, lock=None):
+def start(root, runner, clock, check, sleep):
     """LOCALOFF1: the service half of launch: probe first, start the fixed argv if down, wait for ready.
 
     Returns the loopback port once the service answers, else Refused(reason). Never raises and
-    never kills a service, neither one it found running nor one it started. SVCCTL4: lock is the service
-    lock file; this module does not know its name, and without it an unrecorded holder is not named."""
+    never kills a service, neither one it found running nor one it started."""
     try:
         try:
             config = service_config.load(str(root / "talk" / "state" / "service.json"))
@@ -132,9 +129,6 @@ def start(root, runner, clock, check, sleep, lock=None):
         if type(config) is not service_config.ServiceConfig or type(port) is not int:
             return Refused("config")
         if _up(check, port):  # probe first: a running service is used, never started twice
-            line = _holder(root, lock)
-            if line is not None:  # SVCCTL4: named only; never ended, never a second start
-                _print(line)
             return port
         service = "jarvis.face.watch" if SUPERVISE else "jarvis.face.service_host"
         proc = _start(runner, [sys.executable, "-m", service, "--root", str(root)])
@@ -150,78 +144,37 @@ def start(root, runner, clock, check, sleep, lock=None):
         return Refused("spawn")
 
 
-def launch(argv, runner, clock, check, sleep, lock=None) -> int:
+def launch(argv, runner, clock, check, sleep) -> int:
     root = parse_root(argv)
     if type(root) is Refused:
         return _fail(root.reason)
     registered = run_registry.register(root, "launch")
     if type(registered) is run_registry.Refused:
         print(f"run_registry: {registered.reason}", flush=True)
-    port = start(root, runner, clock, check, sleep, lock)
+    port = start(root, runner, clock, check, sleep)
     if type(port) is Refused:
         return _fail(port.reason)
     window = _start(runner, [sys.executable, "-m", "jarvis.face.shell"])
     return _fail("window") if type(window) is Refused else 0
 
 
-def lock_pid(lock):
-    """SVCCTL4: the pid that the service lock file names, else None. Read-only and capped: strict ASCII
-    text that starts with {"pid": <digits>; no other field is read (the lock text outlives a dead holder)."""
-    try:  # read_bytes: this module's source may spell no open or write call (tested)
-        lock = Path(lock)
-        raw = lock.read_bytes() if lock.stat().st_size <= LOCK_CAP else b""
-        text = raw.decode("ascii") if len(raw) <= LOCK_CAP else ""  # re-checked: it may grow after stat
-    except Exception:
-        return None
-    head, _, rest = text.partition('{"pid": ')
-    digits = rest.split(",", 1)[0].split("}", 1)[0]
-    if head or not digits.isdigit() or len(digits) > 10:
-        return None
-    return int(digits) or None
-
-
-def unrecorded_line(lock) -> str:
-    """SVCCTL4: the one line naming a port holder no live service_host record covers."""
-    return _line(lock_pid(lock))
-
-
-def _line(pid) -> str:
-    return UNRECORDED if pid is None else f"{UNRECORDED} (pid {pid})"
-
-
-def _holder(root, lock):
-    """SVCCTL4: the unrecorded line when the lock names a pid that no service_host record has, else None.
-    shortcut: launch has no Win32 liveness probe, so it speaks only on this positive evidence (silent
-    without a lock pid or with an unreadable registry); jarvis_ctl probes liveness."""
-    pid = lock_pid(lock)  # read once: the pid printed is the pid compared
-    recs = run_registry.read_all(root)
-    if pid is None or type(recs) is not run_registry.Records:
-        return None
-    if any(r.kind == "service_host" and r.pid == pid for r in recs.records):
-        return None
-    return _line(pid)
-
-
-def _print(line) -> None:
+def _fail(reason) -> int:
+    line = FAIL.format(reason if reason in REASONS else "spawn")
     try:
         print(line, flush=True)
     except Exception:  # a console that cannot encode "ş" / "ı" still gets the line
         try:
             print(line.encode("ascii", "replace").decode("ascii"), flush=True)
-        except Exception:  # nosec B110 - no usable stdout: the exit code still says it
+        except Exception:  # nosec B110 - no usable stdout: the exit code still says 2
             pass
-
-
-def _fail(reason) -> int:
-    _print(FAIL.format(reason if reason in REASONS else "spawn"))
     return 2
 
 
-def main(argv=None, runner=None, clock=None, check=None, sleep=None, lock=None) -> int:
+def main(argv=None, runner=None, clock=None, check=None, sleep=None) -> int:
     """0 window started, 2 refused or the service did not start; never raises."""
     try:
         return launch(sys.argv[1:] if argv is None else argv, runner or run, clock or time.monotonic,
-                      check or probe, sleep or time.sleep, lock)
+                      check or probe, sleep or time.sleep)
     except Exception:
         return _fail("spawn")
 

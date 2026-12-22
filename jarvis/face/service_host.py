@@ -5,6 +5,8 @@ step and the port's network end. Start order: LocalService's single-instance loc
 registry -> local_pair.ensure -> LocalService -> loopback server (127.0.0.1, local device set)
 -> the remote server when net.remote_bind is set (never a local device). A failed step stops
 what started, in reverse order, and returns StartFailure(step, reason).
+SVCCTL4: the identity record belongs to the lock: main's on_lock callback writes it right after the lock is
+won, before the slow steps, so a stop during the start finds this process; a failed start takes it away again.
 Telegram (K24) is built by talk_tg_wire only when telegram_live is true and telegram_chat is valid; the bot's
 secret comes from the Windows secret store through it. Off for any other reason: one line with the reason word.
 Every piece comes from parts, so tests inject fakes. Lines printed carry no keys, codes or text.
@@ -162,23 +164,33 @@ class Host:
         self._work = None  # JOBPROC1: the work-run children (job_sources.WorkRuns)
         self._servers = {}
         self._wake, self._halt = _Wake(), threading.Event()
+        self._undo = None  # SVCCTL4: takes back what on_lock wrote, for a start that fails after the lock
         self._devices = 0
         self._counts = {"phone_steps": 0, "phone_errors": 0, "phone_refusals": 0, "telegram_no_client": 0,
                         "telegram_failed": 0, "day_tick_errors": 0,
                         **{name: int(getattr(config, name, False) is True) for name in (
                             "brain_live_ignored", "telegram_live_ignored", "telegram_chat_ignored")}}
 
-    def start(self, say=None):
-        """None once everything listed above runs, else StartFailure; nothing stays half-running."""
+    def start(self, say=None, on_lock=None):
+        """None once everything listed above runs, else StartFailure; nothing stays half-running.
+
+        on_lock() runs once, right after this process has won the lock, and returns None or an undo; a start
+        that fails later calls the undo while the lock is still held, so it can never hit a successor's record."""
         with self._mutex:
             if self._running:
                 return StartFailure("lock", "already_running")
             say = say if callable(say) else (lambda _line: None)
+            self._undo = None
             try:
-                got = self._start(say)
+                got = self._start(say, on_lock)
             except Exception:
                 got = StartFailure(self._step or "config", "raised")
             if got is not None:
+                try:
+                    if callable(self._undo):
+                        self._undo()
+                except Exception:  # noqa: BLE001, S110  # nosec B110 - a broken undo never keeps the lock
+                    pass
                 self._unwind()
                 return got
             self._running = True
@@ -188,7 +200,7 @@ class Host:
         self._step = step
         say("start: " + step)
 
-    def _start(self, say):
+    def _start(self, say, on_lock=None):
         p, cfg = self._p, self._config
         if type(cfg) is not service_config.ServiceConfig:
             return StartFailure("config", "bad_config")
@@ -200,6 +212,8 @@ class Host:
         if _refused(lock):
             return StartFailure("lock", "already_running" if lock.reason == "busy" else lock.reason)
         self._lock = lock
+        if callable(on_lock):  # still the lock step: before any step that can take long
+            self._undo = on_lock()
         self._begin("registry", say)
         registry = self._registry = p["registry"](root)
         listed = registry.list()
@@ -578,6 +592,22 @@ def backoff(delay):
     return min(BACKOFF_MAX, max(BACKOFF_START, delay * 2))
 
 
+def _record(root):
+    """SVCCTL4: write this process's service_host record; only the lock winner calls it. Returns the undo,
+    or None when nothing was written. An undo that cannot delete leaves a dead pid's record: "bayat"."""
+    got = run_registry.register(root, "service_host")
+    if type(got) is not run_registry.Ok:
+        print(f"run_registry: {got.reason}", flush=True)
+        return None
+
+    def undo():
+        try:
+            Path(got.path).unlink(missing_ok=True)
+        except OSError:
+            print("run_registry: undo", flush=True)
+    return undo if got.path else None
+
+
 def main(argv=None, parts=None, quit=None) -> int:
     """Run until Ctrl+C or console close. 0 stopped, 2 start failure, 3 still running after the timeout."""
     parser = argparse.ArgumentParser(prog="python -m jarvis.face.service_host")
@@ -588,14 +618,10 @@ def main(argv=None, parts=None, quit=None) -> int:
         print("start_failure: config", flush=True)
         return 2
     host = build(root, config, parts)
-    failed = host.start(say=lambda line: print(line, flush=True))
+    failed = host.start(say=lambda line: print(line, flush=True), on_lock=lambda: _record(root))
     if failed is not None:
         print(f"start_failure: {failed.step} {failed.reason}", flush=True)
         return 2
-    # SVCCTL4: only the lock winner registers; a lost lock or a start failure never overwrites the record
-    registered = run_registry.register(root, "service_host")
-    if type(registered) is run_registry.Refused:
-        print(f"run_registry: {registered.reason}", flush=True)
     print("running", flush=True)
     quit = quit if quit is not None else threading.Event()
     old = {}

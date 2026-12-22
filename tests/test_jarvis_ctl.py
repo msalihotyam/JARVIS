@@ -6,6 +6,7 @@ Desktop; each registry lives in its own temp root. The clock and sleep are injec
 """
 import contextlib
 import dataclasses
+import inspect
 import io
 import json
 import os
@@ -471,6 +472,100 @@ class UnrecordedPortHolderTests(unittest.TestCase):
         w = World({4242: 4040})
         self.assertEqual(self.cmd("status", w), 0)
         self.assertEqual(w.lines, ["service_host 4242 canlı", "watch 102 bayat"])
+
+    def test_spawned_service_that_answers_without_a_record_is_named_not_called_down(self):
+        # SVCCTL4RLFIX F3: the spawned service won the lock and answers, its registration failed
+        for name, before in (("start", 0), ("restart", 1)):
+            for text, line in ((b'{"pid": 4242, "boot": "x"}', "kayıtsız servis portu tutuyor (pid 4242)"),
+                               (b"", "kayıtsız servis portu tutuyor")):
+                with self.subTest(name=name, text=text):
+                    self.setUp()
+                    w = World({4242: 4040})
+                    if before:
+                        rec(self.rt, "service_host", 101, 1001)
+                        w.procs[101] = [1001, True]
+                    w.on_spawn = lambda: lock(self.rt, text)
+                    deps = w.deps(port_up=lambda _port: bool(w.spawns))
+                    self.assertEqual(C.run([name, "--root", str(self.rt)], deps, self_pid=SELF, parent_pid=PARENT), 7)
+                    self.assertEqual((w.lines[-1], w.lines.count(line), len(w.spawns)), (line, 1, 1))
+                    self.assertNotIn("servis açılmadı", w.lines)
+                    self.assertEqual((w.terminated(), w.errors), ([101] if before else [], []))
+                    self.assertGreaterEqual(w.t, C.START_WAIT)  # named only at the end of the wait
+                    self.assertTrue(w.procs[4242][1])
+
+    def test_lock_file_is_a_required_parameter(self):
+        # DECISION B: the reader is handed the file and has no default; it does not look for one under root
+        for func in (C.lock_pid, C.unrecorded_line):
+            with self.subTest(func=func.__name__):
+                self.assertIs(inspect.signature(func).parameters["lock"].default, inspect.Parameter.empty)
+                with self.assertRaises(TypeError):
+                    func()
+        path = self.rt / "any.name"
+        path.write_bytes(b'{"pid": 4242}')
+        self.assertEqual((C.lock_pid(path), C.unrecorded_line(path)),
+                         (4242, "kayıtsız servis portu tutuyor (pid 4242)"))
+
+    def test_lock_text_is_strict_and_capped(self):
+        ok, path = b'{"pid": 4242}', self.rt / "x.lock"
+        for raw, pid in ((ok, 4242), (ok.ljust(C.LOCK_CAP), 4242), (ok.ljust(C.LOCK_CAP + 1), None),
+                         (b"", None), (b" " + ok, None), (b'{"boot": "x", "pid": 4242}', None),
+                         (b'{"pid": 0}', None), (b'{"pid": -1}', None), (b'{"pid": 1234567890}', 1234567890),
+                         (b'{"pid": 12345678901}', None), (ok + b"\xff", None), (ok + "ş".encode(), None),
+                         ('{"pid": ٤}'.encode(), None), (b"\xef\xbb\xbf" + ok, None)):
+            with self.subTest(raw=raw[:40], size=len(raw)):
+                path.write_bytes(raw)
+                self.assertEqual(C.lock_pid(path), pid)
+        path.write_bytes(ok)
+        self.assertEqual(C.lock_pid(str(path)), 4242)
+        for bad in (None, 7, "", "a\x00b", self.rt, self.rt / "absent"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(C.lock_pid(bad))
+
+    def test_cut_off_lock_text_names_no_pid(self):
+        # SVCCTL4RLFIX F5: without the closing sign the digits can be the first part of a longer pid
+        path = self.rt / "x.lock"
+        for raw in (b'{"pid": 4242', b'{"pid": 4242 ', b'{"pid": 4242 }', b'{"pid": 42 42}', b'{"pid": 4242\n',
+                    b'{"pid": 4242]', b'{"pid": 4242.0}', b'{"pid": 4242\x00}', b'{"pid": 42e1}', b'{"pid": ',
+                    b'{"pid": }', b'{"pid": ,'):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                self.assertEqual((C.lock_pid(path), C.unrecorded_line(path)), (None, "kayıtsız servis portu tutuyor"))
+        for raw in (b'{"pid": 4242}', b'{"pid": 4242,'):
+            path.write_bytes(raw)
+            self.assertEqual(C.lock_pid(path), 4242)
+
+    def test_lock_that_grows_or_is_big_is_read_only_to_the_cap(self):
+        # SVCCTL4RLFIX F4: no size is trusted; whatever the file holds, one byte over the cap is the most read
+        path, asked, real = self.rt / "x.lock", [], open
+        path.write_bytes(b'{"pid": 4242}'.ljust(100_000))
+
+        class Src:
+            def __init__(self, *args, **kw):
+                self.src = real(*args, **kw)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                self.src.close()
+
+            def read(self, size=-1):
+                got = self.src.read(size)
+                asked.append((size, len(got), getattr(self.src, "raw", self.src).tell()))
+                return got
+
+        with mock.patch.object(C, "open", Src, create=True):
+            self.assertIsNone(C.lock_pid(path))
+        self.assertEqual(asked, [(C.LOCK_CAP + 1,) * 3])  # the third: how far the file itself was read
+
+    def test_pid_of_a_held_real_lock_is_read(self):
+        from jarvis.face import local_service
+        held = local_service.InstanceLock.take(self.rt / "talk" / "state", "b" * 32)
+        self.assertIs(type(held), local_service.InstanceLock)
+        try:
+            self.assertEqual(C.lock_pid(self.rt / C.LOCK), os.getpid())
+        finally:
+            held.release()
 
     def test_port_down_keeps_cold_start(self):
         lock(self.rt, b'{"pid": 4242, "boot": "x"}')  # a dead holder's text survives: not evidence alone

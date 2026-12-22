@@ -16,8 +16,9 @@ saw it ends or starts nothing; an earlier stop, spawn or terminate may already h
 process is still alive after stop, 5 no live service after start, 6 the launcher or the shortcut
 script could not be started, 7 the service port answers but no live recorded service_host holds it
 (SVCCTL4: start, restart and status print "kayıtsız servis portu tutuyor (pid N)", N read from
-the service lock file, or the line without the pid; nothing is started and that process is
-never opened, signalled or ended), 1 unexpected error. A non-zero exit started from a shortcut
+the service lock file, or the line without the pid; start starts nothing when it answers
+before the start, and gives 7 instead of 5 when it answers without a record at the end of the wait;
+that process is never opened, signalled or ended), 1 unexpected error. A non-zero exit started from a shortcut
 (pythonw, no console) also shows one message box with the last line.
 """
 from __future__ import annotations
@@ -36,12 +37,15 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 from jarvis import run_registry  # noqa: E402
-from jarvis.face import launch  # noqa: E402  (SVCCTL4: the port probe and the lock's pid, read-only)
+from jarvis.face import launch  # noqa: E402  (SVCCTL4: the port probe and its config)
 
 CMDS = ("start", "stop", "restart", "status", "install-shortcuts")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-LOCK = "talk/state/local_service.lock"  # SVCCTL4: under --root; launch.py may not name it, so it is passed
+LOCK = "talk/state/local_service.lock"  # SVCCTL4: under --root; only its pid is read
+UNRECORDED = "kayıtsız servis portu tutuyor"  # SVCCTL4: the port answers, no recorded service_host holds it
+LOCK_CAP = 4096  # bytes of the service lock file read at most; its text {"pid": N, ...} is far shorter
+LOCK_PID = re.compile(r'\{"pid": ([0-9]{1,10})[,}]')  # the closing sign: a cut-off text names no pid
 START_WAIT = 20.0
 POLL = 0.5
 QUERY, TERMINATE, SYNCHRONIZE = 0x1000, 0x0001, 0x00100000  # PROCESS_QUERY_LIMITED_INFORMATION, ...
@@ -260,7 +264,8 @@ def _spawn(deps, root) -> int:
 
 
 def _poll(root, deps) -> int:
-    """A live service_host record within START_WAIT (injected clock and sleep) -> 0, else 5 (3: invalid)."""
+    """A live service_host record within START_WAIT (injected clock and sleep) -> 0, else 5 (3: invalid),
+    or 7 when the port answers by then but its holder has no record (its registration failed)."""
     deadline = deps.clock() + START_WAIT
     while True:
         recs = _records(deps, root)
@@ -273,9 +278,30 @@ def _poll(root, deps) -> int:
             _say(deps, "açıldı")
             return 0
         if deps.clock() >= deadline:
+            if _unrecorded(root, deps):
+                return 7
             _say(deps, "servis açılmadı")
             return 5
         deps.sleep(POLL)
+
+
+def lock_pid(lock):
+    """SVCCTL4: the pid that the service lock file names, else None. Read-only and capped: strict ASCII
+    text that starts with {"pid": <digits> and "," or "}"; no other field is read (the lock text outlives
+    a dead holder)."""
+    try:
+        with open(Path(lock), "rb", buffering=0) as src:  # unbuffered: a buffer would read past the cap
+            raw = src.read(LOCK_CAP + 1)  # one byte over the cap shows a file that is too big
+        found = LOCK_PID.match(raw.decode("ascii")) if len(raw) <= LOCK_CAP else None
+    except Exception:
+        return None
+    return int(found.group(1)) or None if found else None
+
+
+def unrecorded_line(lock) -> str:
+    """SVCCTL4: the one line naming a port holder no live service_host record covers."""
+    pid = lock_pid(lock)
+    return UNRECORDED if pid is None else f"{UNRECORDED} (pid {pid})"
 
 
 def _unrecorded(root, deps) -> bool:
@@ -286,7 +312,7 @@ def _unrecorded(root, deps) -> bool:
         return False
     if _call(deps.port_up or launch.probe, cfg.port) is not True:
         return False
-    _say(deps, launch.unrecorded_line(Path(root) / LOCK))
+    _say(deps, unrecorded_line(Path(root) / LOCK))
     return True
 
 
