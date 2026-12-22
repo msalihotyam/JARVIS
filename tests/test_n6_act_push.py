@@ -420,8 +420,9 @@ class NegativeTests(RepoCase):
 
     def test_neg_failed_probe_is_not_an_answer(self) -> None:
         good = (0, str(self.work / ".git"))
-        for answers, reason in (([(128, good[1])], "repository is outside"),
-                                ([good, (2, "")], "config redirects a remote")):
+        for answers, reason in (([(2, "")], "config redirects a remote"),
+                                ([(0, ""), (128, good[1])], "repository is outside"),
+                                ([(0, ""), (0, str(self.remote))], "repository is outside")):
             with self.subTest(reason=reason), mock.patch.object(m, "_spawn", side_effect=[*answers, good]), \
                     self.assertRaisesRegex(GitUnavailable, reason):
                 temp_git(self.root)(self.work, "ls-tree", "-r", "-z", self.sha)
@@ -480,6 +481,232 @@ class NegativeTests(RepoCase):
                 mock.patch.object(m, "owned_process"), mock.patch.object(m, "_REAP_S", 0.0), \
                 self.assertRaisesRegex(GitUnavailable, "did not end"):
             m._spawn(self.root, self.work, ("ls-tree", "-r", "-z", self.sha))
+
+
+class NothingToFindTests(RepoCase):
+    """Git is left nothing to look for: a ref, a second folder, a link, an include."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.spec = f"{self.sha}:refs/heads/main"
+
+    def spied(self, act_or_run: Callable[[], Any], fake: dict[str, tuple[int, str]] | None = None) -> list[Any]:
+        """Every git call made by the callable as (arguments after --git-dir, result); ``fake`` answers a subcommand."""
+        real, seen = m._spawn, []
+
+        def spawn(root: Path, cwd: Path, args: tuple[str, ...]) -> tuple[int, str]:
+            got = fake[args[1]] if fake and args[1] in fake else real(root, cwd, args)
+            seen.append((args[1:], got))
+            return got
+
+        with mock.patch.object(m, "_spawn", spawn):
+            act_or_run()
+        return seen
+
+    def push(self, sha: str | None = None) -> tuple[int, str]:
+        return temp_git(self.root)(self.work, "push", str(self.remote), f"{sha or self.sha}:refs/heads/main")
+
+    def not_started(self, reason: str, sha: str | None = None, fake: dict[str, tuple[int, str]] | None = None) -> None:
+        """The runner's push is refused for this reason, and git is never told to push."""
+        def refused() -> None:
+            with self.assertRaisesRegex(m.NotPushed, reason):
+                self.push(sha)
+
+        self.assertNotIn("push", [args[0] for args, _got in self.spied(refused, fake)])
+        self.assertEqual(self.remote_main(), self.base)
+
+    def other(self) -> str:
+        """A second commit that is also a fast-forward of remote main."""
+        self.git("checkout", "-q", "-b", "other", "main")
+        got = self.commit("o.txt", "o\n")
+        self.git("checkout", "-q", "cand")
+        return got
+
+    def test_neg_ref_named_like_a_commit_id(self) -> None:
+        other = self.other()
+        for ref in (f"refs/heads/{self.sha}", f"refs/tags/{self.sha}", f"refs/heads/{self.sha.upper()}",
+                    f"refs/heads/x/{self.sha}", f"refs/{self.sha}/x", f"refs/heads/{SHA}"):
+            with self.subTest(ref=ref):
+                self.git("update-ref", ref, other)
+                self.not_started("a ref is named like a commit id")
+                self.git("update-ref", "-d", ref)
+        self.git("update-ref", f"refs/heads/{self.sha}", other)
+        self.assertEqual(self.act(), Act("unknown", "push outcome unknown: NotPushed", self.sha))
+        self.assertEqual((self.remote_main(), self.claims.held), (self.base, {self.sha}))
+
+    def test_neg_ref_list_git_could_not_give(self) -> None:
+        self.not_started("a ref is named like a commit id", fake={"for-each-ref": (1, "")})
+
+    def test_ref_nobody_saw_does_not_win_over_the_commit(self) -> None:
+        self.git("update-ref", f"refs/heads/{self.sha}", self.other())
+        self.spied(self.push, {"for-each-ref": (0, "")})
+        self.assertEqual(self.remote_main(), self.sha)
+
+    def test_ref_file_named_like_the_whole_expression_does_not_win(self) -> None:
+        other, name = self.other(), f"refs/heads/{self.sha}^{{commit}}"
+        (self.work / ".git" / name).write_text(other + "\n", encoding="ascii", newline="\n")
+        (self.work / ".git" / "packed-refs").write_text(f"{other} {name}\n", encoding="ascii", newline="\n")
+        self.push()
+        self.assertEqual(self.remote_main(), self.sha)
+
+    def test_neg_id_that_is_not_a_commit(self) -> None:
+        self.git("tag", "-a", "v1", "-m", "v1", self.sha)
+        for sha in (self.git("rev-parse", "refs/tags/v1"), self.git("rev-parse", f"{self.sha}^{{tree}}"), SHA):
+            with self.subTest(sha=sha):
+                self.not_started("the approved sha is not a commit", sha)
+
+    def test_neg_remote_that_does_not_show_the_commit_is_not_pushed(self) -> None:
+        line = "\trefs/heads/main"
+        for shown in ((0, self.base + line), (0, ""), (2, self.sha + line), (0, f"{self.sha}\trefs/heads/x/refs/heads/main"),
+                      (0, self.sha + line + "2"), (0, "0" + self.sha + line)):
+            with self.subTest(shown=shown), self.assertRaisesRegex(m.NotPushed, "does not show the approved commit"):
+                self.spied(self.push, {"ls-remote": shown})
+        self.claims = Claims()
+        self.git("update-ref", "refs/heads/main", self.base, cwd=self.remote)
+        got: list[Act] = []
+        self.spied(lambda: got.append(self.act()), {"ls-remote": (0, "")})
+        self.assertEqual(got, [Act("unknown", "push outcome unknown: NotPushed", self.sha)])
+        self.assertEqual(self.claims.held, {self.sha})
+
+    def test_neg_push_that_moved_another_ref_is_not_pushed(self) -> None:
+        # Without a refs/heads/main git takes the ref that ends in this name for it.
+        self.git("update-ref", "refs/heads/refs/heads/main", self.base, cwd=self.remote)
+        self.git("update-ref", "-d", "refs/heads/main", cwd=self.remote)
+        self.assertEqual(self.act(), Act("unknown", "push outcome unknown: NotPushed", self.sha))
+        self.assertEqual(self.claims.held, {self.sha})
+
+    def test_neg_remote_main_that_is_a_symbolic_ref(self) -> None:
+        transfers = (("fetch", "--no-tags", str(self.remote), "refs/heads/main"), ("push", str(self.remote), self.spec))
+
+        def refused() -> None:
+            for args in transfers:
+                with self.assertRaisesRegex(GitUnavailable, "remote main is a symbolic ref"):
+                    temp_git(self.root)(self.work, *args)
+
+        self.spied(refused, {"symbolic-ref": (128, "")})  # no answer is not a no
+        for target in ("refs/heads/other", "refs/tags/v", "refs/heads/gone"):
+            with self.subTest(target=target):
+                if target != "refs/heads/gone":
+                    self.git("update-ref", target, self.base, cwd=self.remote)
+                self.git("symbolic-ref", "refs/heads/main", target, cwd=self.remote)
+                before = self.git("for-each-ref", cwd=self.remote)
+                refused()
+                self.claims = Claims()
+                self.assertEqual(self.act(), Act("refused", "gate error: GitUnavailable", self.sha))
+                self.assertEqual((self.rec.pushes(), self.claims.held, self.claims.released), ([], set(), [self.sha]))
+                self.assertEqual(self.git("for-each-ref", cwd=self.remote), before)
+
+    def test_other_remote_ref_with_the_same_ending_does_not_confuse(self) -> None:
+        self.git("update-ref", "refs/heads/x/refs/heads/main", self.base, cwd=self.remote)
+        self.assertEqual(self.act().outcome, "pushed")
+        self.assertEqual(self.remote_main(), self.sha)
+
+    def test_neg_folder_that_is_not_a_whole_repository_starts_no_git(self) -> None:
+        outside = self.seeded(self.outside / "o.git")
+        places = [self.root / "gitfile", self.root / "wt", self.work / ".git" / "worktrees" / "wt"]
+        places[0].mkdir()
+        (places[0] / ".git").write_text(f"gitdir: {outside}\n", encoding="utf-8", newline="\n")
+        self.git("worktree", "add", "-q", "--detach", str(places[1]), self.base)
+        # A name that ends in a blank strip() would remove: the sibling, not the folder itself.
+        blank = "\u00a0"
+        self.seeded(self.root / f"sibling.git{blank}")
+        for name, text in (("sibling.git", str(self.root / f"sibling.git{blank}")), ("common.git", str(outside)),
+                           ("empty.git", "")):
+            places.append(self.seeded(self.root / name))
+            (places[-1] / "commondir").write_text(text, encoding="utf-8", newline="\n")
+        for part in ("HEAD", "objects", "refs"):
+            places.append(self.seeded(self.root / f"no-{part}.git"))
+            (places[-1] / part).rename(self.outside / part)
+        places.append(self.seeded(self.root / "head-folder.git"))
+        (places[-1] / "HEAD").unlink()
+        (places[-1] / "HEAD").mkdir()
+        for place in places:
+            with mock.patch.object(m, "_spawn_owned") as spawn:
+                self.refused_everywhere(place, r"not a whole one \(a worktree checkout is not valid here\)")
+            spawn.assert_not_called()
+        self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=outside), self.base)
+
+    def test_neg_directory_git_does_not_accept_beside_a_git_junction(self) -> None:
+        place, outside = self.seeded(self.root / "plain"), self.seeded(self.outside / "o.git")
+        (place / "HEAD").write_text("junk\n", encoding="ascii")
+        link_dir(self.root / "plain.git", outside)
+        self.refused_everywhere(place, "or git does not accept it")
+        self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=outside), self.base)
+
+    def test_neg_include_in_the_config_is_never_opened(self) -> None:
+        broken = self.outside / "inc"
+        broken.write_text("[broken\n", encoding="ascii")
+        for number, section in enumerate(("include", 'includeIf "gitdir:**"')):
+            place = self.seeded(self.root / f"inc{number}.git")
+            with (place / "config").open("a", encoding="utf-8", newline="\n") as config:
+                config.write(f"[{section}]\n\tpath = {broken.as_posix()}\n")
+            seen = self.spied(lambda place=place: self.refused_everywhere(place, "config redirects a remote"))
+            # Git answers 0 for this file only while it does not open the broken one.
+            asked = [got for args, got in seen if args[0] == "config" and str(place / "config") in args]
+            self.assertEqual([(rc, "include" in keys) for rc, keys in asked], [(0, True)] * 3)
+
+    def test_neg_link_in_the_path_itself(self) -> None:
+        (self.root / "inner").mkdir()
+        self.seeded(self.root / "inner" / "r.git")
+        link_dir(self.root / "link", self.root / "inner")
+        self.refused_everywhere(self.root / "link" / "r.git", "path goes through a link")
+        link_dir(self.tmp / "root-link", self.root)
+        with self.assertRaisesRegex(GitUnavailable, "path goes through a link"):
+            temp_git(self.tmp / "root-link")(self.work, "push", str(self.remote), self.spec)
+        # Top down: the link is refused before anything behind it is looked at.
+        with self.assertRaisesRegex(GitUnavailable, "path goes through a link"):
+            m._plain(self.root / "link" / "missing")
+        # A folder that is gone after the look at its links is an error, not an answer.
+        with mock.patch.object(Path, "lstat", lambda _path: os.lstat(self.root)), self.assertRaises(FileNotFoundError):
+            m._plain(self.root / "gone")
+
+    def test_neg_name_git_would_read_as_another_folder(self) -> None:
+        # Git gets U+FFFD for half a character pair, and that name can be a link to outside.
+        place = self.root / "r\ud800.git"
+        self.seeded(self.root / "r.git").rename(place)
+        link_dir(self.root / "r\ufffd.git", self.seeded(self.outside / "o.git"))
+        with mock.patch.object(m, "_spawn_owned") as spawn:
+            self.refused_everywhere(place, "^UnicodeEncodeError$")
+        spawn.assert_not_called()
+
+    def test_neg_dead_git_link_is_named(self) -> None:
+        place, gone = self.seeded(self.root / "dead.git"), self.outside / "gone"
+        gone.mkdir()
+        link_dir(place / ".git", gone)
+        gone.rmdir()
+        self.refused_everywhere(place, "the .git entry leads to another place")
+
+    def test_neg_network_device_and_relative_names_are_refused_untouched(self) -> None:
+        full = str(self.remote)
+        reason = "not an absolute path on a local drive"
+        for name in (f"\\\\localhost\\{full[0]}${full[2:]}", "\\\\?\\" + full, "\\\\.\\" + full, "remote.git",
+                     full[2:], full[:2] + "remote.git"):
+            with self.subTest(name=name):
+                with (mock.patch.object(Path, "lstat") as lstat, mock.patch.object(Path, "resolve") as resolve,
+                      self.assertRaisesRegex(GitUnavailable, reason)):
+                    m._plain(Path(name))
+                self.assertEqual((lstat.call_count, resolve.call_count), (0, 0))
+                self.refused_everywhere(Path(name), reason)
+                with self.assertRaisesRegex(GitUnavailable, reason):
+                    temp_git(Path(name))(self.work, "push", full, self.spec)
+        # A drive letter that stands for a network folder shows it only once resolved.
+        with (mock.patch.object(Path, "resolve", lambda path, strict=False: Path("//server/share/r")),
+              self.assertRaisesRegex(GitUnavailable, reason)):
+            m._plain(self.remote)
+
+    def test_neg_repository_with_too_many_entries(self) -> None:
+        self.assertEqual(m._MAX_ENTRIES, 10_000)
+        count = sum(1 for _ in self.remote.rglob("*"))
+        with mock.patch.object(m, "_MAX_ENTRIES", count):
+            m._refuse_links(self.remote)
+        with mock.patch.object(m, "_MAX_ENTRIES", count - 1):
+            self.refused_everywhere(self.remote, "repository holds too many entries")
+
+    def test_blank_at_the_end_of_git_output_is_kept(self) -> None:
+        text = " a\u00a0"
+        sha = self.commit("n.txt", text + "\n")
+        at = self.work / ".git"
+        self.assertEqual(m._spawn(self.root, at, (f"--git-dir={at}", "show", f"{sha}:n.txt")), (0, text))
 
 
 class ClaimTests(unittest.TestCase):
@@ -594,8 +821,13 @@ class AcceptanceTests(RepoCase):
         with mock.patch.dict(os.environ, poison), mock.patch.object(m, "_spawn_owned", spy):
             self.assertEqual(run(self.work, "push", str(plain), spec)[0], 0)
         self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=plain), self.sha)
-        argv = seen[-1][0]
-        self.assertEqual(argv[-4:], [f"--git-dir={self.work / '.git'}", "push", str(plain / ".git"), spec])
+        at = f"--git-dir={self.work / '.git'}"
+        argv = next(a for a, _env in seen if "push" in a)
+        self.assertEqual(argv[-4:], [at, "push", str(plain / ".git"), f"{self.sha}^{{commit}}:refs/heads/main"])
+        self.assertEqual(seen[-1][0][-4:], [at, "ls-remote", str(plain / ".git"), "refs/heads/main"])
+        # A config is read before its repository is trusted, so from no repository at all.
+        self.assertEqual([a[a.index("config") - 1] for a, _env in seen if "config" in a],
+                         [f"--git-dir={place / 'HEAD' / 'none'}" for place in (self.work / ".git", plain / ".git")])
         self.assertEqual({k for _argv, env in seen for k in env if k.startswith("GIT_")},
                          {"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT",
                           "GIT_CEILING_DIRECTORIES", "GIT_NO_REPLACE_OBJECTS", "GIT_ALLOW_PROTOCOL"})
@@ -603,11 +835,13 @@ class AcceptanceTests(RepoCase):
     def test_repository_config_and_hooks_do_not_change_the_push(self) -> None:
         envs: list[dict[str, str]] = []
         argvs: list[list[str]] = []
+        cwds: list[Path] = []
         real = m._spawn_owned
 
         def spy(argv: list[str], env: dict[str, str], cwd: Path) -> Any:
             envs.append(env)
             argvs.append(argv)
+            cwds.append(cwd)
             return real(argv, env, cwd)
 
         self.git("tag", "-a", "v1", "-m", "v1")
@@ -615,10 +849,10 @@ class AcceptanceTests(RepoCase):
                            ("push.recurseSubmodules", "only"), ("log.showSignature", "true")):
             self.git("config", key, value)
         self.git("config", "remote.origin.url", str(self.outside))  # an ordinary named remote is fine
-        hook = self.work / ".git" / "hooks" / "pre-push"
-        hook.parent.mkdir(exist_ok=True)
-        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
-        hook.chmod(0o755)
+        for place in (self.work / ".git" / "hooks", self.root / "no-hooks"):
+            place.mkdir(exist_ok=True)
+            (place / "pre-push").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
+            (place / "pre-push").chmod(0o755)
         with mock.patch.object(m, "_spawn_owned", spy):
             self.assertEqual(self.act().outcome, "pushed")
         self.assertEqual(self.git("for-each-ref", "--format=%(refname)", cwd=self.remote), "refs/heads/main")
@@ -627,9 +861,13 @@ class AcceptanceTests(RepoCase):
                          {("file", "1", "/dev/null", "0", str(self.root))})
         pins = ("maintenance.auto=false", "log.showSignature=false", "push.followTags=false",
                 "push.gpgSign=false", "push.recurseSubmodules=no", "fetch.recurseSubmodules=false",
-                "core.commitGraph=false", f"core.hooksPath={self.root / 'no-hooks'}")
-        want = ["--no-pager", *(x for pin in pins for x in ("-c", pin))]
-        self.assertEqual([a[1:len(want) + 1] for a in argvs], [want] * len(argvs))
+                "core.commitGraph=false")
+        # HEAD is a regular file, so nothing can exist below it.
+        want = [["--no-pager", *(x for pin in (*pins, f"core.hooksPath={cwd / 'HEAD' / 'none'}") for x in ("-c", pin))]
+                for cwd in cwds]
+        self.assertEqual([a[1:len(want[0]) + 1] for a in argvs], want)
+        self.assertEqual(set(cwds), {self.work / ".git", self.remote})
+        self.assertTrue(all((cwd / "HEAD").is_file() for cwd in cwds))
 
 
 class NotWiredTests(unittest.TestCase):
