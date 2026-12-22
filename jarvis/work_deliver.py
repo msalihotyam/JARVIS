@@ -19,7 +19,7 @@ from pathlib import Path
 
 from jarvis.clarify import MAX_EXAMPLES, MAX_TEXT, AcceptanceExample, ProjectBrief
 from jarvis.stage_git import _OID, StageGitError, _linked, export_commit
-from jarvis.work_checks import CheckRefused, CheckResult, _ran_tool
+from jarvis.work_checks import CHECK_TEMPLATES, CheckRefused, CheckResult, _ran_tool, _template
 from jarvis.work_regress import parse_output
 
 __all__ = ["Delivered", "DeliverRefused", "PAGE", "RESULT", "deliver"]
@@ -27,9 +27,25 @@ __all__ = ["Delivered", "DeliverRefused", "PAGE", "RESULT", "deliver"]
 PAGE = "OZET.txt"
 RESULT = "sonuc"
 _HEADER = "JARVIS TESLİM ÖZETİ, commit "
-#: A skipped or expected-to-fail test did not show that the example works.
-_UNPROVEN = re.compile(r"\b(?:skipped|expected failures)=[1-9]|\b[1-9]\d* (?:skipped|xfailed|todo)\b"
-                       r"|^# (?:skipped|todo) [1-9]", re.MULTILINE)
+#: unittest and pytest: a skipped or expected-to-fail test did not show that the example works.
+#: pytest's "deselected" is accepted: those tests were never part of the requested run.
+_UNPROVEN = re.compile(r"\b(?:skipped|expected failures)=[1-9]|\b[1-9]\d* (?:skipped|xfailed)\b")
+_COLOUR = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+#: ``npm test``: every total line, green or not, in the order node:test, jest and vitest, mocha.
+_NPM_TOTAL = re.compile(r"^(?:# pass[ \t]+[0-9]+|[ \t]*Tests:?[ \t]+(?:[0-9]+ [a-z].*|no tests)"
+                        r"|[ \t]*[0-9]+ passing(?: \([^()\n]*\))?)[ \t]*$", re.MULTILINE)
+#: A total with at least one passed test; tests skipped beside it are accepted.
+_NPM_GREEN = re.compile(
+    r"# pass [1-9][0-9]*"
+    r"|[ \t]*Tests:[ \t]+(?:[0-9]+ [a-z]+, ){0,5}[1-9][0-9]* passed, (?:[0-9]+ [a-z]+, ){0,5}[0-9]+ total"
+    r"|[ \t]*Tests[ \t]+(?:[0-9]+ [a-z ]+ \| ){0,5}[1-9][0-9]* passed(?: \| [0-9]+ [a-z ]+){0,5} \([0-9]+\)"
+    r"|[ \t]*[1-9][0-9]* passing(?: \([^()\n]*\))?")
+#: A failure that a script hid behind exit 0, a second runner's or a workspace's included.
+_NPM_RED = re.compile(
+    r"^# (?:fail|cancelled)[ \t]+0*[1-9][0-9]*[ \t]*$"
+    r"|\b(?:Tests|Test Suites|Test Files):?[ \t]+(?:[0-9]+ [a-z ]{1,20}[,|] ?){0,5}[0-9]+ failed\b"
+    r"|^[ \t]*[0-9]+ fail(?:ed|ing)[ \t]*$|^[ \t]*(?:Type )?Errors[ \t]+[0-9]+ errors?\b|^npm (?:error|ERR!)",
+    re.MULTILINE)
 
 
 class DeliverRefused(CheckRefused):
@@ -161,7 +177,7 @@ def _page(commit: str, brief: object, checks: object, how_to_run: object) -> str
             lines.append(f"     Kontrol: {_command(requested)}")
         if result is not None:
             _match(requested, result)
-        lines.append(f"     Sonuç: {_verdict(example.manual, result)}")
+        lines.append(f"     Sonuç: {_verdict(example.manual, requested, result)}")
     lines += ["", f"Nasıl çalıştırılır ({RESULT} klasöründe; JARVIS bunu senin için başlatmadı):"]
     lines += [f"  {_line(line, 'bad_how_to_run')}" for line in how_to_run]
     return "\n".join(lines) + "\n"
@@ -189,25 +205,45 @@ def _match(requested: tuple[str, ...] | None, result: object) -> None:
         raise DeliverRefused("result_mismatch", "the result is of another command")
 
 
-def _verdict(manual: bool, result: CheckResult | None) -> str:
-    """One line in our own words; only a finished, readable, green run is called passed."""
+def _verdict(manual: bool, requested: tuple[str, ...] | None, result: CheckResult | None) -> str:
+    """One line in our own words; only a finished run that proves itself is called passed."""
     if manual:
-        return "SEN BAKACAKSIN, bu örnek elle kontrol edilir."
+        look = "SEN BAKACAKSIN, bu örnek elle kontrol edilir."
+        return look if result is None else f"{look} Kontrolün sonucu: {_verdict(False, requested, result)}"
     if result is None:
         return "ÇALIŞTIRILMADI, bu örnek kontrol edilmedi."
     if result.timed_out or result.exit_code is None:
         return "GEÇMEDİ, kontrol süresi içinde bitmedi."
     if result.exit_code != 0:
         return f"GEÇMEDİ, kontrol {result.exit_code} koduyla bitti."
-    unclear = "BELİRSİZ, kontrol bitti ama çıktısı örneğin geçtiğini göstermiyor."
-    if result.truncated:
-        return unclear
-    if result.runner is not None:
-        output = result.stdout + result.stderr
-        try:
-            parsed = parse_output(output, result.runner)
-        except ValueError:
-            return unclear
-        if not parsed.total or parsed.failed_ids or _UNPROVEN.search(output):
-            return unclear
-    return "GEÇTİ."
+    if _proven(requested, result):
+        return "GEÇTİ."
+    return "BELİRSİZ, kontrol çalıştı ama örneğin geçtiğini kanıtlamadı."
+
+
+def _proven(requested: tuple[str, ...] | None, result: CheckResult) -> bool:
+    """Whether an exit 0 is proven by a known form of the check's own output; a closed list."""
+    try:
+        prefix, args = _template(requested)
+    except CheckRefused:
+        return False
+    if result.truncated or result.runner != CHECK_TEMPLATES[prefix][1]:
+        return False
+    if prefix == ("ruff", "check"):  # its exit code is its result, unless an option changes that
+        return not any(arg.startswith(("-", "@")) for arg in args)
+    output = _COLOUR.sub("", f"{result.stdout}\n{result.stderr}")
+    if prefix == ("npm", "test"):
+        return not args and _npm_proven(re.sub(r"\r\n?", "\n", output))
+    try:
+        parsed = parse_output(output, result.runner)
+    except ValueError:
+        return False
+    return parsed.total > 0 and not parsed.failed_ids and not _UNPROVEN.search(output)
+
+
+def _npm_proven(output: str) -> bool:
+    """Exactly one total of node:test, jest, vitest or mocha, and it is green."""
+    totals = _NPM_TOTAL.findall(output)
+    if len(totals) != 1 or not _NPM_GREEN.fullmatch(totals[0]) or _NPM_RED.search(output):
+        return False
+    return not totals[0].startswith("#") or len(re.findall(r"^# fail 0$", output, re.MULTILINE)) == 1

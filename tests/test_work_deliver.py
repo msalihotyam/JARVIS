@@ -24,6 +24,14 @@ ASKED = ("python", "-m", "unittest", "tests.test_a")
 GREEN = CheckResult(argv=(r"C:\Python\python.exe", *ASKED[1:]), runner="unittest", exit_code=0,
                     duration_s=0.1, stdout="", stderr="Ran 2 tests in 0.001s\n\nOK\n",
                     truncated=False, timed_out=False)
+PYTEST = ("python", "-m", "pytest", "tests/test_a.py")
+NPM = ("npm", "test")
+RUFF = ("ruff", "check", "say.py")
+UNCLEAR = "BELİRSİZ, kontrol çalıştı ama örneğin geçtiğini kanıtlamadı."
+NODE = "# tests 2\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 5\n"
+JEST = "Test Suites: 1 passed, 1 total\nTests:       2 passed, 2 total\nTime:        0.5 s\n"
+VITEST = " Test Files  1 passed (1)\n      Tests  2 passed (2)\n   Duration  300ms\n"
+MOCHA = "  sayma\n    \u2714 bos\n    \u2714 uc\n\n\n  2 passing (5ms)\n\n"
 BRIEF = ProjectBrief(goal="Notlarımı sayan bir araç",
                      acceptance_examples=(AcceptanceExample("üç not varsa 3 yazar", check="sayı testi"),))
 RUN = ("python say.py",)
@@ -32,6 +40,16 @@ FILES = {"say.py": b"print(3)\r\n", PAGE: b"projenin kendi dosyasi\n", "alt/veri
 
 def result(**changes) -> CheckResult:
     return dataclasses.replace(GREEN, **changes)
+
+
+def npm(stdout: str = "", **changes) -> CheckResult:
+    """An ``npm test`` run as ``run_check`` returns it: no runner name, npm's own header first."""
+    return result(**{"argv": (r"C:\n\npm.cmd", "test"), "runner": None, "stderr": "",
+                     "stdout": "\n> say@1.0.0 test\n> run-tests\n\n" + stdout, **changes})
+
+
+def ruff(**changes) -> CheckResult:
+    return result(**{"argv": (r"C:\t\ruff.exe", "check", "say.py"), "runner": None, "stderr": "", **changes})
 
 
 def snapshot(root: Path) -> dict:
@@ -238,8 +256,6 @@ class WorkDeliverTests(unittest.TestCase):
         self.assertTrue(self.verdict(GREEN).startswith("GEÇTİ"))  # control
         self.assertTrue(self.verdict(None).startswith("ÇALIŞTIRILMADI"))
         self.assertTrue(self.verdict(None, None).startswith("ÇALIŞTIRILMADI"))
-        self.assertTrue(self.verdict(GREEN, manual=True).startswith("SEN BAKACAKSIN"))
-        self.assertTrue(self.verdict(None, None, manual=True).startswith("SEN BAKACAKSIN"))
 
     def test_failed_or_stopped_check_is_not_passed(self):
         self.assertTrue(self.verdict(result(exit_code=1)).startswith("GEÇMEDİ"))
@@ -248,27 +264,111 @@ class WorkDeliverTests(unittest.TestCase):
         self.assertEqual(self.verdict(result(timed_out=True)), stopped)
 
     def test_green_exit_that_proves_nothing_is_unclear(self):
-        node = "# tests 2\n# fail 0\n# duration_ms 5\n"
-        jest = "Test Suites: 1 passed, 1 total\nTests:       1 passed, 1 passed, 2 total\nTime:        0.5 s\n"
-        for control in ({"runner": "node", "stderr": "", "stdout": node}, {"runner": "jest", "stderr": jest}):
-            self.assertTrue(self.verdict(result(**control)).startswith("GEÇTİ"), control)
-        for changes in ({"truncated": True}, {"stderr": ""}, {"runner": "other"},
+        python = (GREEN.argv[0], *PYTEST[1:])
+        green = "1 passed in 0.01s\n"
+        control = result(argv=python, runner="pytest", stderr="", stdout=green)
+        self.assertEqual(self.verdict(control, PYTEST), "GEÇTİ.")
+        for stdout in ("1 passed, 1 skipped in 0.01s\n", "1 passed, 1 xfailed in 0.01s\n",
+                       "\x1b[32m1 passed\x1b[0m, \x1b[33m1 skipped\x1b[0m in 0.01s\n"):
+            with self.subTest(stdout=stdout):
+                self.assertEqual(self.verdict(dataclasses.replace(control, stdout=stdout), PYTEST), UNCLEAR)
+        for changes in ({"truncated": True}, {"stderr": ""},
                         {"stderr": "Ran 0 tests in 0.000s\n\nOK\n"},
                         {"stderr": "Ran 2 tests in 0.001s\n\nOK (skipped=2)\n"},
                         {"stderr": "Ran 2 tests in 0.001s\n\nOK (expected failures=1)\n"},
-                        {"runner": "pytest", "stderr": "", "stdout": "1 passed, 1 skipped in 0.01s\n"},
-                        {"runner": "pytest", "stderr": "", "stdout": "1 passed, 1 xfailed in 0.01s\n"},
-                        {"runner": "node", "stderr": "", "stdout": node + "# skipped 1\n"},
-                        {"runner": "node", "stderr": "", "stdout": node + "# todo 1\n"},
-                        {"runner": "jest", "stderr": jest.replace("1 passed, 1", "1 todo, 1")},
                         {"stderr": "FAIL: test_x (tests.test_a.T.test_x)\nRan 2 tests in 0.001s\n\n"
                                    "FAILED (failures=1)\n"}):
             with self.subTest(changes=changes):
-                self.assertTrue(self.verdict(result(**changes)).startswith("BELİRSİZ"))
+                self.assertEqual(self.verdict(result(**changes)), UNCLEAR)
 
-    def test_check_without_a_test_runner_goes_by_its_exit_code(self):
-        ruff = result(argv=(r"C:\t\ruff.exe", "check", "say.py"), runner=None, stderr="")
-        self.assertTrue(self.verdict(ruff, ("ruff", "check", "say.py")).startswith("GEÇTİ"))
+    def test_pytest_deselected_tests_are_accepted(self):
+        check = result(argv=(GREEN.argv[0], *PYTEST[1:]), runner="pytest", stderr="",
+                       stdout="1 passed, 9 deselected in 0.01s\n")
+        self.assertEqual(self.verdict(check, PYTEST), "GEÇTİ.")
+
+    def test_runner_that_is_not_the_one_of_the_command_is_unclear(self):
+        for check, requested in ((result(runner="other"), ASKED), (result(runner=None), ASKED),
+                                 (npm(NODE, runner="other"), NPM), (npm(NODE, runner="node"), NPM),
+                                 (npm(JEST, runner="jest"), NPM), (ruff(runner="other"), RUFF),
+                                 (result(argv=(r"C:\t\tox.exe", "run"), runner=None, stdout=NODE), ("tox", "run"))):
+            with self.subTest(argv=check.argv, runner=check.runner):
+                self.assertEqual(self.verdict(check, requested), UNCLEAR)
+
+    def test_ruff_goes_by_its_exit_code(self):
+        self.assertEqual(self.verdict(ruff(), RUFF), "GEÇTİ.")
+        self.assertEqual(self.verdict(ruff(exit_code=1), RUFF), "GEÇMEDİ, kontrol 1 koduyla bitti.")
+        self.assertEqual(self.verdict(ruff(truncated=True), RUFF), UNCLEAR)
+        for arg in ("--exit-zero", "@args.txt"):
+            with self.subTest(arg=arg):
+                self.assertEqual(self.verdict(ruff(argv=("ruff", "check", arg)), ("ruff", "check", arg)), UNCLEAR)
+
+    def test_npm_run_that_proves_itself_is_passed(self):
+        for name, check in {
+                "node": npm(NODE), "jest": npm(stderr=JEST), "vitest": npm(VITEST), "mocha": npm(MOCHA),
+                "crlf": npm(NODE.replace("\n", "\r\n")),
+                "colour": npm(VITEST.replace("Tests  2 passed", "\x1b[2mTests\x1b[22m  \x1b[1m\x1b[32m2 passed\x1b[39m")),
+                "stdout without a last newline": npm("bitti", stderr=JEST),
+                "a title like a total": npm("  Tests 2FA login\n" + MOCHA),
+                "a title like an error": npm("  Errors 404 page\n" + JEST),
+                "a title like a failure": npm("  3 failing requests are retried\n" + MOCHA),
+                "a log line like a failure": npm("# fail 3 times, then recover\n" + NODE),
+                # The series decision asks for one passed test and no failed one, no more.
+                "jest, one skipped": npm(JEST.replace("2 passed, 2", "1 skipped, 1 todo, 2 passed, 4")),
+                "vitest, one skipped": npm(VITEST.replace("2 passed (2)", "2 passed | 1 skipped (3)")),
+        }.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.verdict(check, NPM), "GEÇTİ.")
+        self.assertEqual(self.verdict(npm(NODE, exit_code=1), NPM), "GEÇMEDİ, kontrol 1 koduyla bitti.")
+
+    def test_npm_run_that_proves_nothing_is_unclear(self):
+        node0 = NODE.replace("pass 2", "pass 0")
+        for name, stdout in {
+                "empty": "", "echo stub": "tests passed\n", "truncated words": "5 passing students\n",
+                "node, zero": node0.replace("tests 2", "tests 0"),
+                "node, only skipped": node0.replace("skipped 0", "skipped 2"),
+                "node, only todo": node0.replace("todo 0", "todo 2"),
+                "node, one failed": NODE.replace("fail 0", "fail 1"),
+                "node, no fail line": NODE.replace("# fail 0\n", ""),
+                "node, cancelled": NODE.replace("cancelled 0", "cancelled 1"),
+                "jest, zero": JEST.replace("2 passed, 2", "0"),
+                "jest, only skipped": JEST.replace("2 passed, 2", "2 skipped, 2"),
+                "jest, only todo": JEST.replace("2 passed, 2", "2 todo, 2"),
+                "jest, one failed": JEST.replace("2 passed, 2", "1 failed, 1 passed, 2"),
+                "jest, suite failed": JEST.replace("1 passed, 1", "1 failed, 1 passed, 2"),
+                "jest, no total": JEST.replace(", 2 total", ""),
+                "vitest, zero": VITEST.replace("2 passed (2)", "no tests"),
+                "vitest, only skipped": VITEST.replace("2 passed (2)", "2 skipped (2)"),
+                "vitest, one failed": VITEST.replace("2 passed (2)", "1 failed | 1 passed (2)"),
+                "vitest, file failed": VITEST.replace("1 passed (1)", "1 failed | 1 passed (2)"),
+                "vitest, error outside a test": VITEST + "     Errors  1 error\n",
+                "vitest, type error": VITEST + "Type Errors  1 error\n",
+                "mocha, zero": MOCHA.replace("2 passing", "0 passing"),
+                "mocha, only pending": MOCHA.replace("2 passing (5ms)", "0 passing (5ms)\n  2 pending"),
+                "mocha, one failed": MOCHA + "  1 failing\n",
+                "two totals, one zero": NODE + MOCHA.replace("2 passing", "0 passing"),
+                "two totals, one empty": VITEST + VITEST.replace("2 passed (2)", "no tests"),
+                "two totals, both green": JEST + MOCHA,
+                "the same total twice": NODE + NODE,
+                "second runner, tape failed": JEST + "# pass  2\n# fail  1\n",
+                "second runner, playwright failed": JEST + "  1 failed\n  3 passed (5.2s)\n",
+                "second runner, workspace failed": VITEST + "web:test: Tests:       1 failed, 4 passed, 5 total\n",
+                "second script, npm error": JEST + "npm error Lifecycle script `test` failed with error:\n",
+        }.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.verdict(npm(stdout), NPM), UNCLEAR)
+        self.assertEqual(self.verdict(npm(NODE, truncated=True), NPM), UNCLEAR)
+        more = (*NPM, "--", "-t", "x")
+        self.assertEqual(self.verdict(npm(NODE, argv=(r"C:\n\npm.cmd", *more[1:])), more), UNCLEAR)
+
+    def test_manual_example_also_shows_the_outcome_of_its_check(self):
+        look = "SEN BAKACAKSIN, bu örnek elle kontrol edilir."
+        self.assertEqual(self.verdict(None, None, manual=True), look)
+        self.assertEqual(self.verdict(None, manual=True), look)
+        for check, outcome in ((npm(NODE), "GEÇTİ."), (npm(), UNCLEAR),
+                               (npm(exit_code=1), "GEÇMEDİ, kontrol 1 koduyla bitti."),
+                               (npm(timed_out=True), "GEÇMEDİ, kontrol süresi içinde bitmedi.")):
+            with self.subTest(outcome=outcome):
+                self.assertEqual(self.verdict(check, NPM, manual=True), f"{look} Kontrolün sonucu: {outcome}")
 
     def test_result_of_another_command_is_refused(self):
         self.refused("result_mismatch", checks=((None, GREEN),))
