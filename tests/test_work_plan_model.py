@@ -1,0 +1,301 @@
+"""AC7PLANMODEL1: the plan/clarify model call, driven by a fake process runner only."""
+
+import json
+import os
+import tempfile
+import unittest
+from dataclasses import fields
+from functools import partial
+from pathlib import Path
+from unittest import mock
+
+from jarvis import work_plan_model, work_planner
+from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS
+from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
+from tests import test_work_planner as planner_tests
+
+NOW = 1_800_000_000
+CONTEXT = {"brief": {"goal": "tarif saklamak"}, "project_root": "C:/x", "attempt": 1, "refusals": []}
+
+
+def reply(result, **changes):
+    return json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": result, **changes})
+
+
+class FakeRunner:
+    """Scripted child; records every start and never starts a process."""
+
+    def __init__(self, output="", codes=(0,), error=None):
+        self.text, self.codes, self.error = output, list(codes), error
+        self.starts, self.killed = [], []
+
+    def start(self, argv, cwd, env, stdin, verify_cwd):
+        verify_cwd()
+        self.starts.append({"argv": argv, "cwd": cwd, "env": env, "stdin": stdin,
+                            "listing": os.listdir(cwd), "verify": verify_cwd})
+        if self.error:
+            raise self.error
+        return "child"
+
+    def poll(self, handle):
+        code = self.codes.pop(0) if len(self.codes) > 1 else self.codes[0]
+        if isinstance(code, BaseException):
+            raise code
+        return code
+
+    def kill(self, handle):
+        self.killed.append(handle)
+
+    def output(self, handle):
+        return self.text
+
+
+class ModelCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.command = str(Path(tmp.name) / "claude.exe")
+        self.ticks = 0
+
+    def tick(self):
+        self.ticks += 1
+        return float(self.ticks)
+
+    def options(self, runner, **changes):
+        return {"runner": runner, "command": self.command, "environ": {}, "timeout_s": 5,
+                "clock": self.tick, "sleep": lambda s: None, **changes}
+
+    def ask(self, runner, context=CONTEXT, **changes):
+        return work_plan_model.plan_model(context, **self.options(runner, now=lambda: NOW + 0.9, **changes))
+
+    def propose(self, runner, kind="questions", context=None, **changes):
+        return work_plan_model.propose(kind, context or {"text": "bir uygulama", "empty": ["users"]},
+                                       **self.options(runner, **changes))
+
+    def assertCode(self, result, code):
+        self.assertIs(type(result), Refusal)
+        self.assertEqual(result.code, code)
+
+
+class RefusalTests(ModelCase):
+    def test_api_key_environment_is_refused(self):
+        for name in PROHIBITED_BILLING_ENV_VARS:
+            for spelling, value in ((name, "sk-not-real"), (name.lower(), "x"), (name, "")):
+                with self.subTest(name=spelling, value=value):
+                    runner = FakeRunner(reply("{}"))
+                    result = self.ask(runner, environ={spelling: value})
+                    self.assertCode(result, "billing_env_present")
+                    self.assertNotIn("sk-not-real", repr(result))
+                    self.assertCode(self.propose(runner, environ={spelling: value}), "billing_env_present")
+                    self.assertEqual(runner.starts, [])
+
+    def test_the_process_environment_is_checked_by_default(self):
+        runner = FakeRunner(reply("{}"))
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-not-real"}):
+            self.assertCode(self.ask(runner, environ=None), "billing_env_present")
+        self.assertEqual(runner.starts, [])
+
+    def test_write_tools_are_never_offered(self):
+        runner = FakeRunner(reply("{}"))
+        self.ask(runner)
+        self.propose(runner)
+        self.assertEqual(len(runner.starts), 2)
+        for start in runner.starts:
+            argv = start["argv"]
+            self.assertEqual(argv.count("--tools"), 1)
+            self.assertEqual(argv[argv.index("--tools") + 1], "")
+            denied = argv[argv.index("--disallowedTools") + 1].split(",")
+            self.assertLessEqual({"Bash", "Edit", "NotebookEdit", "Read", "Task", "WebFetch", "WebSearch", "Write"},
+                                 set(denied))
+            self.assertEqual(json.loads(argv[argv.index("--mcp-config") + 1]), {"mcpServers": {}})
+            for flag in ("-p", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+                         "--no-session-persistence"):
+                self.assertIn(flag, argv)
+            self.assertEqual(argv[argv.index("--max-turns") + 1], "1")
+            self.assertGreater(float(argv[argv.index("--max-budget-usd") + 1]), 0)
+            joined = " ".join(argv)
+            for flag in ("--allowedTools", "--add-dir", "--permission-mode", "dangerously", "--resume", "--continue"):
+                self.assertNotIn(flag, joined)
+
+    def test_non_json_answer_is_refused(self):
+        fenced = "```json\n{}\n```"
+        for text in ("", "Here is the plan", fenced, "{} trailing", "[]", "null", '"x"', "[" * 200_000):
+            with self.subTest(text=text[:20]):
+                self.assertCode(self.ask(FakeRunner(reply(text))), "non_json_answer")
+
+    def test_timeout_is_a_typed_failure(self):
+        # the child would finish on its own later, so a lost deadline fails here instead of hanging
+        runner = FakeRunner(reply("{}"), codes=[None] * 50 + [0])
+        self.assertCode(self.ask(runner), "model_timeout")
+        self.assertEqual(runner.killed, ["child"])
+        self.assertEqual(len(runner.starts), 1)
+        self.assertFalse(os.path.exists(runner.starts[0]["cwd"]))
+
+    def test_unusable_timeout_never_starts_a_child(self):
+        for value in (0, -1, float("nan"), float("inf"), True, "5", None):
+            with self.subTest(value=value):
+                runner = FakeRunner(reply("{}"))
+                self.assertCode(self.ask(runner, timeout_s=value), "bad_timeout")
+                self.assertEqual(runner.starts, [])
+
+    def test_command_must_be_an_absolute_path(self):
+        for value in ("claude", "bin/claude.exe", "", None, Path(self.command)):
+            with self.subTest(value=value):
+                runner = FakeRunner(reply("{}"))
+                self.assertCode(self.ask(runner, command=value), "command_not_absolute")
+                self.assertEqual(runner.starts, [])
+
+    def test_context_must_be_a_plain_json_object(self):
+        class Sub(dict):
+            pass
+
+        loop = {}
+        loop["self"] = loop
+        deep = {}
+        for _ in range(200_000):
+            deep = {"a": deep}
+        for value in (None, [], "x", Sub(a=1), {"a": object()}, {"a": float("nan")}, loop, deep):
+            with self.subTest(value=type(value).__name__):
+                runner = FakeRunner(reply("{}"))
+                self.assertCode(self.ask(runner, value), "bad_context")
+                self.assertEqual(runner.starts, [])
+
+    def test_unknown_clarify_kind_never_starts_a_child(self):
+        for kind in ("plan", "", None, ["questions"]):
+            with self.subTest(kind=kind):
+                runner = FakeRunner(reply('{"questions": []}'))
+                self.assertCode(self.propose(runner, kind), "unknown_kind")
+                self.assertEqual(runner.starts, [])
+
+    def test_oversized_output_is_refused_before_parsing(self):
+        runner = FakeRunner(reply("{}") + " " * work_plan_model.MAX_OUTPUT_CHARS)
+        with mock.patch.object(work_plan_model.ClaudeCodeConnector, "_parse_payload",
+                               side_effect=AssertionError("parsed")):
+            self.assertCode(self.ask(runner), "oversized")
+
+    def test_only_a_successful_call_counts(self):
+        good = reply("{}")
+        cases = {
+            "exit code": (good, 1), "error flag": (reply("{}", is_error=True), 0),
+            "error flag not a bool": (reply("{}", is_error=0), 0),
+            "subtype": (reply("{}", subtype="error_max_turns"), 0),
+            "result not text": (reply({}), 0), "no payload": ("not json", 0), "empty": ("", 0),
+        }
+        for name, (output, code) in cases.items():
+            with self.subTest(name):
+                self.assertCode(self.ask(FakeRunner(output, codes=[code])), "model_failed")
+
+    def test_runner_errors_are_typed_and_never_quoted(self):
+        for runner in (FakeRunner(error=OSError("secret detail")), FakeRunner(codes=[OSError("secret detail")])):
+            result = self.ask(runner)
+            self.assertEqual(result, Refusal("call_failed", "OSError"))
+            self.assertFalse(os.path.exists(runner.starts[0]["cwd"]))
+        self.assertEqual(runner.killed, ["child"])  # a failing poll never leaves the child running
+
+    def test_an_interrupt_kills_the_child_and_still_propagates(self):
+        runner = FakeRunner(codes=[KeyboardInterrupt()])
+        with self.assertRaises(KeyboardInterrupt):
+            self.ask(runner)
+        self.assertEqual(runner.killed, ["child"])
+        self.assertFalse(os.path.exists(runner.starts[0]["cwd"]))
+
+    def test_wrong_proposal_shape_is_refused(self):
+        for kind, text in (("questions", '{"values": {}}'), ("questions", '{"questions": {}}'),
+                           ("answers", '{"questions": []}'), ("correction", '{"values": {}, "x": 1}')):
+            with self.subTest(kind=kind, text=text):
+                self.assertCode(self.propose(FakeRunner(reply(text)), kind), "bad_proposal")
+
+
+class CallTests(ModelCase):
+    def test_child_runs_in_an_empty_private_directory(self):
+        runner = FakeRunner(reply("{}"))
+        self.ask(runner, environ={"PATH": "x", "OTHER_API_KEY": "sk-not-real"})
+        start = runner.starts[0]
+        self.assertEqual(start["listing"], [])
+        self.assertTrue(os.path.basename(start["cwd"]).startswith(work_plan_model.RUN_DIR_PREFIX))
+        self.assertFalse(os.path.exists(start["cwd"]))
+        with self.assertRaises(work_plan_model.WorkerRefused):  # the recheck looks at the real directory
+            start["verify"]()
+        self.assertNotIn("sk-not-real", json.dumps(start["env"]))
+
+    def test_context_goes_on_stdin_with_the_time_and_without_credentials(self):
+        runner = FakeRunner(reply("{}"))
+        secret = "sk-ant-api03-" + "A1b2C3d4" * 6
+        self.ask(runner, {**CONTEXT, "note": f"key {secret}"})
+        start = runner.starts[0]
+        prompt, _, payload = start["stdin"].rpartition("\n")
+        self.assertEqual(prompt, work_plan_model.PLAN_PROMPT)
+        payload = json.loads(payload)
+        self.assertEqual(payload["now_epoch"], NOW)
+        self.assertEqual(payload["context"]["brief"], CONTEXT["brief"])
+        self.assertNotIn(secret, start["stdin"])
+        self.assertNotIn("tarif", " ".join(start["argv"]))
+
+    def test_prompt_names_every_plan_field(self):
+        for cls in (Plan, PlanSlice, PlanCheck, PlanBudget):
+            for field in fields(cls):
+                with self.subTest(cls=cls.__name__, field=field.name):
+                    self.assertRegex(work_plan_model.PLAN_PROMPT, rf'(- {field.name}:|"{field.name}":)')
+
+    def test_valid_proposal_is_returned_as_plain_data(self):
+        question = {"slot": "users", "text": "Kim kullanacak?"}
+        for kind, text, want in (("questions", json.dumps({"questions": [question]}), [question]),
+                                 ("answers", '{"values": {"users": "ben"}}', {"users": "ben"}),
+                                 ("correction", '{"values": {}}', {})):
+            with self.subTest(kind=kind):
+                runner = FakeRunner(reply(text))
+                self.assertEqual(self.propose(runner, kind), want)
+                self.assertEqual(len(runner.starts), 1)
+                payload = json.loads(runner.starts[0]["stdin"].rpartition("\n")[2])
+                self.assertEqual(payload, {"context": {
+                    "clarify_kind": kind, "clarify": {"text": "bir uygulama", "empty": ["users"]}}})
+
+    def test_a_refused_proposal_cannot_pass_as_plain_data(self):
+        result = self.propose(FakeRunner(reply("no")))
+        with self.assertRaises(TypeError):  # what Core's clarify seam does with it
+            json.dumps(result)
+
+
+class PlannerSeamTests(ModelCase):
+    """The real ``plan_project`` around the model call."""
+
+    _p = planner_tests.PlannerTests
+    plan, brief = _p.plan, _p.brief
+
+    def setUp(self):
+        super().setUp()
+        self._p.setUp(self)
+        self.ticks = 0
+
+    def run_planner(self, runner):
+        model = partial(work_plan_model.plan_model, **self.options(runner, now=lambda: NOW))
+        brief = self.brief()
+        root, facts = work_planner.brief_facts(brief, large_forced=False)
+        return work_planner.plan_project(brief, root, facts, model)
+
+    def test_valid_answer_reaches_the_planner(self):
+        runner = FakeRunner(reply(self.plan()))
+        planned = self.run_planner(runner)
+        self.assertIs(type(planned), work_planner.Planned)
+        self.assertEqual(planned.plan_hash, Plan.from_json(self.plan()).plan_hash)
+        self.assertEqual(len(runner.starts), 1)
+        sent = json.loads(runner.starts[0]["stdin"].rpartition("\n")[2])
+        self.assertEqual(sent["context"]["project_root"], self.root)
+
+    def test_a_refusal_never_becomes_a_plan(self):
+        runner = FakeRunner(reply("no"))
+        failed = self.run_planner(runner)
+        self.assertIs(type(failed), work_planner.PlanFailed)
+        self.assertEqual([r.code for r in failed.refusals], ["model_error"])
+        self.assertEqual(len(runner.starts), work_planner.MAX_REASKS + 1)
+
+    def test_duplicate_fields_still_reach_the_strict_parser(self):
+        text = '{"goal": "x", ' + self.plan()[1:]
+        self.assertEqual(self.ask(FakeRunner(reply(text))), text)
+        failed = self.run_planner(FakeRunner(reply(text)))
+        self.assertIs(type(failed), work_planner.PlanFailed)
+        self.assertEqual([r.code for r in failed.refusals], ["schema"])
+
+
+if __name__ == "__main__":
+    unittest.main()
