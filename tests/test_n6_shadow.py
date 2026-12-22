@@ -7,6 +7,7 @@ import json
 import random
 import shutil
 import tempfile
+import tracemalloc
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
@@ -129,7 +130,7 @@ class N6ShadowTests(unittest.TestCase):
                 self.assertEqual(n6_shadow.n6_verdict(snap, "L1", lambda _l: sha),
                                  ("unknown", "chained check L1-CHK pending"), (report, child))
             done = n6_shadow.Snapshot({"L1": lane, "L1-CHK": {"status": "PASS", "finished": True}},
-                                      chain, {"L1": report})
+                                      chain, {"L1": report}, declared={"L1": ()})
             self.assertEqual(n6_shadow.n6_verdict(done, "L1", lambda _l: sha)[0], "pass", report)
             blocked = n6_shadow.Snapshot({"L1": lane, "L1-CHK": {"status": "BLOCKED", "finished": True},
                                           "L1-CHK2": {"status": "RUNNING", "finished": False}},
@@ -789,7 +790,7 @@ class ChainIndexOracleTests(unittest.TestCase):
             events.append(rng.choice([{"event": "chain", "src": src, "id": child},
                                       {"event": "ci", "src": src, "id": child},
                                       {"event": "reader", "lane": src}]))
-        snap = n6_shadow.Snapshot(lanes, tuple(events), reports)
+        snap = n6_shadow.Snapshot(lanes, tuple(events), reports, declared=dict.fromkeys(ids[:35], ()))
         chains = n6_shadow.chain_index(snap)
         seen = set()
         for lane in ids:
@@ -878,12 +879,34 @@ class TrainReadyTests(unittest.TestCase):
             with self.subTest(ci):
                 got = self.judge(first, push, {"event": "push"}, I1={**self.GREEN, "ci": ci})
                 self.assert_pending(got, "INT I1")
+        for sha in (123, 1.5, True, None, ["b"], {"b": 1}):  # a sha is text; the str() of another type proves nothing
+            for sent, candidate in ((sha, str(sha)), (str(sha), sha)):
+                with self.subTest(sent=sent, candidate=candidate):
+                    got = self.judge(first, {**push, "sha": sent}, I1={**self.GREEN, "ci": {"sha": candidate}})
+                    self.assert_pending(got, "INT I1")
 
-    def test_neg_review_chained_after_the_landing_changes_nothing(self) -> None:
-        landed = self.train(1, "L", "TRAIN-LANDED")
-        for cdx in ({}, {"CDX_L": {"finished": False}}, {"CDX_L": self.RED}, {"CDX_L": self.PASS}):
-            with self.subTest(cdx):
-                self.assertEqual(self.judge(self.READY, landed, self.CDX, T1=self.GREEN, **cdx), self.AGREE)
+    def test_neg_a_lane_named_twice_is_carried_once(self) -> None:
+        names = ["L", *(f"R{i}" for i in range(18))]
+        events = [{"step": "REBASE", "src": f"{old},{old}", "id": new} for old, new in zip(names, names[1:])]
+        snap = n6_shadow.Snapshot({}, tuple({"event": "chain", **e} for e in events), {})
+        tracemalloc.start()
+        try:
+            index = n6_shadow.chain_index(snap)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(index["L"], ["REBASE R17"])
+        self.assertLess(peak, 200_000)  # doubled at every step it is over 2 MB
+
+    def test_neg_review_chained_after_the_landing_decides(self) -> None:
+        landed = self.train(1, "M,L", "TRAIN-LANDED")
+        for self.declared in ((), ("CLREV", "INT"), ("CLREV", "CDX", "INT")):
+            for events in ((self.READY, landed, self.CDX), (self.READY, self.CDX, landed)):
+                with self.subTest(declared=self.declared, events=events):
+                    for cdx in ({}, {"CDX_L": {"finished": False}}):
+                        self.assert_pending(self.judge(*events, T1=self.GREEN, **cdx), "CDX_L")
+                    self.assert_blocked(self.judge(*events, T1=self.GREEN, CDX_L=self.RED), "CDX_L")
+                    self.assertEqual(self.judge(*events, T1=self.GREEN, CDX_L=self.PASS), self.AGREE)
 
     def test_neg_train_ready_with_unfinished_cdx_stays_pending(self) -> None:
         for name, cdx in (("unfinished", {"CDX_L": {"finished": False}}), ("absent", {})):
@@ -1149,6 +1172,25 @@ class DeclaredChainTests(unittest.TestCase):
                 self.assert_pending(self.judge(backlog, lanes={"M": self.PASS}), "chain unknown")
                 self.assert_passes(self.judge(backlog, lane="M"))
 
+    def test_neg_an_unknown_chain_waits_also_with_chain_events(self) -> None:
+        clrev, cdx = ({"step": step, "id": f"{step}-L"} for step in ("CLREV", "CDX"))
+        ready, landed, parked = ({"step": step, "src": "M,L", "id": "INT-TRAIN1"}
+                                 for step in ("TRAIN-READY", "TRAIN-LANDED", "TRAIN-PARKED"))
+        own, push = {"step": "INT", "id": "INT-L"}, {"event": "push"}
+        green = {**TrainReadyTests.GREEN, "ci": {"sha": self.SHA}}
+        passed = {"CLREV-L": self.PASS, "CDX-L": self.PASS, "INT-TRAIN1": green, "INT-L": green}
+        for backlog in (None, self.slices(self.FULL, ["CLREV"]), self.slices([], self.FULL), self.slices("CLREV")):
+            for events in ((), (clrev,), (clrev, cdx), (landed,), (clrev, cdx, ready, landed), (clrev, landed, cdx),
+                           (clrev, own, push)):
+                with self.subTest(backlog=backlog, events=events):
+                    lanes = {e["id"]: passed[e["id"]] for e in events if "id" in e}
+                    self.assert_pending(self.judge(backlog, events=events, lanes=lanes), "chain unknown")
+                    if clrev in events:  # only a blocked child decides it earlier
+                        got = self.judge(backlog, events=events, lanes={**lanes, "CLREV-L": self.RED})
+                        self.assert_blocked(got, "CLREV-L")
+            got = self.judge(backlog, events=(clrev, parked), lanes={**passed, "INT-TRAIN1": self.RED})
+            self.assert_blocked(got, "INT-TRAIN1")
+
     def test_neg_a_row_archived_between_two_passes_never_passes(self) -> None:
         self.assert_pending(self.judge(self.slices(self.FULL)), "declared chain")
         self.assert_pending(self.judge({"slices": []}), "chain unknown")
@@ -1293,6 +1335,28 @@ class WholeChainTests(unittest.TestCase):
         self.walk(("CLREV", "CDX"), *cdx, *clrev)
         self.walk(("CLREV", "CDX"), *clrev, *again[:-1], *cdx, again[-1])  # the newest run of a step decides
         self.walk(("CLREV", "CDX"), *clrev, *cdx[:-1], ("CLREV-L", self.RUNS), cdx[-1], clrev[-1])
+
+    def test_neg_a_trial_lane_passes_only_when_two_different_reviews_passed(self) -> None:
+        def mark(*moments: object, steps: tuple[str, ...], value: object) -> tuple[object, ...]:
+            return tuple({**m, "tekinc": value} if isinstance(m, dict) and m.get("step") in steps else m
+                         for m in moments)
+        full, again = ("CLREV", "CDX", "INT"), {step: self.review(step, f"{step}-L-2") for step in ("CLREV", "CDX")}
+        for first, second in (("CLREV", "CDX"), ("CDX", "CLREV")):
+            one, two, red = self.review(first), self.review(second), (f"{second}-L", self.RED)
+            for name, landing in self.landings().items():
+                with self.subTest(name, first=first):
+                    marked = mark(*one, steps=(first,), value=first)
+                    self.walk(full, *marked, *landing, *two)
+                    self.walk(full, *marked, *landing, *two[:-1], red, end="block")
+                    self.walk((first, "INT"), *marked, *landing, *again[first], *two)  # one step twice is one
+                    for value in (first, "", None):  # the field counts, not its value
+                        self.walk(full, *one, *mark(*landing, steps=("TRAIN-READY", "INT"), value=value), *two)
+                        self.walk(full, *mark(*one, steps=(first,), value=value), *landing, *two)
+            self.walk((first,), *mark(*one, steps=(first,), value=first), *two)  # no landing declared
+            for self.declared in ((), full):  # never sampled: a landing alone waits for ever
+                events = (*mark(one[0], steps=(first,), value=first), self.step("TRAIN-LANDED", "T1", "M,L"))
+                got = self.judge(*events, **{f"{first}-L": self.PASS, "T1": self.GREEN})
+                self.assert_pending(got, "second review")
 
     def test_an_empty_chain_is_judged_as_today(self) -> None:
         self.walk(())

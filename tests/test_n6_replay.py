@@ -129,12 +129,12 @@ class ReplayTest(unittest.TestCase):
         s, recs = result["summary"], result["records"]
         by = {r["lane"]: r for r in recs if r["lane"] != "W"}
         w = {r["finish"]: r for r in recs if r["lane"] == "W"}
-        self.assertEqual(s["totals"], {"agree": 5, "different": 0, "not_comparable": 12})
-        self.assertEqual(s["verdicts"], {"agree": 5, "disagree": 0, "false_pass": 0, "excluded": 5,
+        self.assertEqual(s["totals"], {"agree": 4, "different": 0, "not_comparable": 13})
+        self.assertEqual(s["verdicts"], {"agree": 4, "disagree": 0, "false_pass": 0, "excluded": 6,
                                          "unprovable": 7, "unknown": 0})
         self.assertEqual((s["lanes"], s["decisions"], s["reports_found"], s["false_pass"]),
                          (15, 17, 8, 0))
-        self.assertEqual(s["behaviours"]["R06"], {"agree": 2, "different": 0, "not_comparable": 7,
+        self.assertEqual(s["behaviours"]["R06"], {"agree": 1, "different": 0, "not_comparable": 7,
                                                   "agreement": 1.0})
         self.assertEqual(s["behaviours"]["R05"]["agree"], 2)
         self.assertEqual(s["behaviours"]["R17"]["not_comparable"], 1)
@@ -145,8 +145,10 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual((by["H"]["verdict"], by["H"]["conveyor"], by["H"]["n6"]["verdict"]),
                          ("agree", {"verdict": "block", "reason": "chained check INT-H BLOCKED"},
                           "block"))
-        # R is judged when its child first finished (PASS), not on the child's later BLOCKED rerun.
-        self.assertEqual((by["R"]["verdict"], by["R"]["conveyor"]["verdict"]), ("agree", "pass"))
+        # R is judged when its child first finished (PASS), not on the child's later BLOCKED rerun: that
+        # would be a block. The history does not hold its declared chain, so its PASS is unknown too.
+        self.assertEqual((by["R"]["verdict"], by["R"]["conveyor"]["reason"]),
+                         ("excluded", "chained check chain unknown pending"))
         # W finished twice: each finish is its own decision on its own state. The second is a PASS with
         # no chain event up to its point: the history does not hold the declared chain, so it is unknown.
         self.assertEqual(sorted(w), [18, 22])
@@ -164,8 +166,12 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(by["P"]["n6"]["reason"], "chained check CLREV-P BLOCKED")
         self.assertEqual(by["C"]["n6"]["reason"], "chained check CLREV-C BLOCKED")
         self.assertNotIn("Z", by)
-        self.assertEqual(rp.replay(self.root)["summary"]["would_pass_with_head"], 1)  # R
-        self.assertIn("| R06 | 2 | 0 | 7 | 100.0% |", rp.report(result))
+        # an unknown declared chain waits before the head is asked for, so R is no would-be pass either
+        self.assertEqual(rp.replay(self.root)["summary"]["would_pass_with_head"], 0)
+        # a check lane declares none, so with a report its PASS lacks only the head
+        (self.root / "build" / "reports" / "CLREV-R.md").write_text(REPORTS["A"], encoding="utf-8")
+        self.assertEqual(rp.replay(self.root)["summary"]["would_pass_with_head"], 1)
+        self.assertIn("| R06 | 1 | 0 | 7 | 100.0% |", rp.report(result))
         self.assertIn("## limits", rp.report(result))
 
     def test_sibling_redispatch_and_redispatch_without_refinish(self) -> None:
