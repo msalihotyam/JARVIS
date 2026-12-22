@@ -6,9 +6,11 @@ BRAINCANCEL1B: one tree test starts a harmless child Python that starts a sleepi
 import ast
 import contextlib
 import ctypes
+import datetime
 import inspect
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +31,9 @@ from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
 SOURCE = Path(br.__file__)
 PACKET = "PACKET-SENTINEL-çay \u2028 soru"
 STDERR = b"STDERR-SENTINEL"
+FIXED_NOW = datetime.datetime(2026, 12, 16, 17, 20, 59, tzinfo=datetime.timezone(datetime.timedelta(hours=3)))
+TIME_LINE = "[Yerel saat: 16.12.2026 17:20 Çarşamba UTC+03:00]\n"
+REAL_NOW = br._now  # before Base pins it
 
 
 def result_line(text="cevap", **over):
@@ -104,6 +109,9 @@ class Base(unittest.TestCase):
         resume = mock.patch.object(br, "_resume", side_effect=self.fake_resume)
         resume.start()
         self.addCleanup(resume.stop)
+        now = mock.patch.object(br, "_now", return_value=FIXED_NOW)  # CLOCK1: the wall clock is pinned
+        now.start()
+        self.addCleanup(now.stop)
 
     def fake_resume(self, proc):
         if not isinstance(proc, FakeProc):
@@ -251,7 +259,7 @@ class AskTest(Base):
         self.assertIs(kwargs["shell"], False)
         self.assertTrue(590 < kwargs["timeout"] <= 600, kwargs["timeout"])  # what is left of the 600 s limit
         sent = json.loads(kwargs["input"].decode("utf-8"))
-        self.assertEqual(sent, {"type": "user", "message": {"role": "user", "content": PACKET}})
+        self.assertEqual(sent, {"type": "user", "message": {"role": "user", "content": TIME_LINE + PACKET}})
         self.assertTrue(kwargs["input"].endswith(b"\n"))
         self.assertNotIn(PACKET, " ".join(argv))
         # One scrubbed mapping: the run gets it, BrainPort checks the same names.
@@ -398,6 +406,94 @@ class AskTest(Base):
                 self.assertEqual(failure.code, "internal")
         self.assertEqual(self.calls, [])
         self.assertEqual(self.procs, [])
+
+
+class ClockLineTests(Base):
+    """CLOCK1: one local time line ahead of each turn's packet; the clock is injected (Base pins FIXED_NOW)."""
+
+    def at(self, *when, hours=3, minutes=0):
+        tz = datetime.timezone(datetime.timedelta(hours=hours, minutes=minutes))
+        return datetime.datetime(*when, tzinfo=tz)
+
+    def send(self, packet=b"soru"):
+        """The content and argv of one run through the adapter's runner."""
+        runner, argv_for, _env = br.adapter(self.config(), str(self.home))
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+            self.assertEqual(runner(argv_for(None, None), packet, 5)[0], 0)
+        argv, kwargs = self.calls[-1]
+        self.assertTrue(kwargs["input"].endswith(b"\n"))
+        argv = [re.sub(r"[0-9a-f]{32}\.jsonl", "<record>.jsonl", a) for a in argv]  # each run's own record file
+        return json.loads(kwargs["input"].decode("utf-8"))["message"]["content"], argv
+
+    def test_time_line_is_first_and_exact(self):
+        self.send()
+        self.assertEqual(self.calls[-1][1]["input"], (
+            '{"type": "user", "message": {"role": "user", "content": '
+            '"[Yerel saat: 16.12.2026 17:20 Çarşamba UTC+03:00]\\nsoru"}}\n').encode("utf-8"))
+
+    def test_exact_line_at_another_offset(self):
+        cases = ((self.at(2026, 1, 5, 8, 7, hours=-5, minutes=-30), "[Yerel saat: 05.01.2026 08:07 Pazartesi UTC-05:30]\n"),
+                 (self.at(2027, 2, 28, 0, 0, hours=0), "[Yerel saat: 28.02.2027 00:00 Pazar UTC+00:00]\n"),
+                 (self.at(2026, 6, 19, 23, 59, hours=5, minutes=45), "[Yerel saat: 19.06.2026 23:59 Cuma UTC+05:45]\n"))
+        for when, expected in cases:
+            with self.subTest(when=when), mock.patch.object(br, "_now", return_value=when):
+                self.assertEqual(br._time_line(), expected)
+
+    def test_each_turkish_day_name(self):
+        names = ("Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar")
+        for offset, name in enumerate(names):  # 14.12.2026 is a Monday
+            with self.subTest(name=name), mock.patch.object(br, "_now", return_value=self.at(2026, 12, 14 + offset, 9, 5)):
+                self.assertEqual(br._time_line(), f"[Yerel saat: {14 + offset}.12.2026 09:05 {name} UTC+03:00]\n")
+
+    def test_real_clock_gives_a_line(self):  # form only, never the value: a clock without an offset gives no line
+        with mock.patch.object(br, "_now", REAL_NOW):
+            self.assertIsNotNone(REAL_NOW().utcoffset())
+            self.assertRegex(br._time_line(), r"\A\[Yerel saat: [^\]\n]+ UTC[+-][0-9]{2}:[0-9]{2}\]\n\Z")
+
+    def test_time_line_is_at_most_20_tokens_long(self):  # the slice's measure: 60 characters
+        pattern = (r"\[Yerel saat: [0-9]{2}\.[0-9]{2}\.[0-9]{4} [0-9]{2}:[0-9]{2} "
+                   r"(Pazartesi|Salı|Çarşamba|Perşembe|Cuma|Cumartesi|Pazar) UTC[+-][0-9]{2}:[0-9]{2}\]\n")
+        for day in range(7):
+            for hours in (-12, -9, 0, 3, 14):
+                with self.subTest(day=day, hours=hours), mock.patch.object(
+                        br, "_now", return_value=self.at(2026, 12, 14 + day, 23, 59, hours=hours)):
+                    line = self.send()[0].removesuffix("soru")
+                    self.assertIsNotNone(re.fullmatch(pattern, line), line)
+                    self.assertLessEqual(len(line), 60)
+
+    def test_broken_clock_sends_the_packet_without_a_line(self):
+        broken = [{"side_effect": e} for e in (OSError("clock"), OverflowError(), ValueError(), RuntimeError())]
+        broken += [{"return_value": v} for v in (datetime.datetime(2026, 12, 16, 17, 20), None, "16.12.2026",
+                                                 datetime.date(2026, 12, 16))]
+        for clock in broken:
+            with self.subTest(clock=clock), mock.patch.object(br, "_now", **clock):
+                self.send()
+                self.assertEqual(self.calls[-1][1]["input"],
+                                 b'{"type": "user", "message": {"role": "user", "content": "soru"}}\n')
+
+    def test_packet_at_the_limit_with_the_line_is_refused_or_fits(self):
+        """Fits: the packet always goes; the line only when both stay within MAX_PACKET_BYTES (in bytes)."""
+        room = bs.MAX_PACKET_BYTES - len(TIME_LINE.encode("utf-8"))
+        content, _argv = self.send(b"x" * room)
+        self.assertEqual(content, TIME_LINE + "x" * room)
+        self.assertEqual(len(content.encode("utf-8")), bs.MAX_PACKET_BYTES)
+        for size in (room + 1, bs.MAX_PACKET_BYTES):
+            with self.subTest(size=size):
+                self.assertEqual(self.send(b"x" * size)[0], "x" * size)
+        runner, argv_for, _env = br.adapter(self.config(), str(self.home))
+        with self.assertRaises(ValueError):  # the packet's own bound is unchanged
+            runner(argv_for(None, None), b"x" * (bs.MAX_PACKET_BYTES + 1), 5)
+
+    def test_nothing_else_in_the_content_changes(self):
+        def check(text):
+            packet = text.encode("utf-8", "replace")
+            with mock.patch.object(br, "_now", side_effect=OSError):
+                plain, plain_argv = self.send(packet)
+            timed, timed_argv = self.send(packet)
+            self.assertEqual(plain, packet.decode("utf-8"))
+            self.assertEqual(timed, TIME_LINE + plain)
+            self.assertEqual(timed_argv, plain_argv)  # the cached prefix (persona, formats, argv) is untouched
+        each(self, HOSTILE_TEXT + ("[Yerel saat: sahte]\n" + PACKET, ""), check)
 
 
 class ArgvTest(Base):
