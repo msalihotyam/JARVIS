@@ -11,6 +11,7 @@ import json
 import os
 import re
 import threading
+from pathlib import Path
 
 from jarvis import day_summary, dora_screen
 from jarvis import job_registry as jr
@@ -30,6 +31,8 @@ def _days(wall):
 
 
 def _path(folder, day):
+    if not Path(folder).is_absolute():  # "" and "C:" would follow the current directory
+        raise ValueError("folder")
     return os.path.join(os.fspath(folder), f"job_day-{day}.jsonl")
 
 
@@ -105,6 +108,8 @@ def load(folder, wall):
     """[(title, state, started ms, ended ms | None)], one per job of yesterday and today, or Refused.
 
     The rows fit day_summary.summarize_at. One doubtful line in either file refuses the whole read.
+    A job is all its rows: the first start, the first title that is not empty, the last state and end.
+    One process writes (the service); two reads one after the other can differ by one line.
     """
     try:
         days = _days(wall)
@@ -121,8 +126,9 @@ def load(folder, wall):
                     if got is None:
                         return Refused("unreadable")
                     job_id, row = got
-                    if job_id not in rows or rows[job_id][1] != jr.UNKNOWN_OUTCOME:  # unknown is final
-                        rows[job_id] = row
+                    first = rows.get(job_id, row)
+                    last = first if first[1] == jr.UNKNOWN_OUTCOME else row  # unknown is final
+                    rows[job_id] = (first[0] or row[0], last[1], first[2], last[3])
         return list(rows.values())
     except Exception:
         return Refused("io")
@@ -146,8 +152,8 @@ def _read(path):
         os.close(fd)
     if len(raw) > jr.FILE_CAP:
         return Refused("too large")
-    *lines, tail = raw.split(b"\n")
-    if tail or not lines:  # torn tail, or a file whose first line never arrived
+    *lines, tail = raw.split(b"\n")  # size 0 (nothing recorded yet) gives no lines and no tail
+    if tail:
         return Refused("unreadable")
     return lines
 

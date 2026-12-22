@@ -86,6 +86,29 @@ class ContractTests(Base):
         self.assertEqual(len(list(self.dir.iterdir())), 2)
         self.assertEqual([r[1] for r in job_day.load(self.dir, NOON)], ["done"])
 
+    def test_neg_recovery_after_midnight_stays_on_the_day_the_job_began(self):
+        begun, wall = NOON - 43_800, [NOON - 43_800]  # 2026-12-21 23:50
+        before = job_sources.make(self.dir / "state1", clock=lambda: wall[0])
+        job_id = before.begin("brain_turn", "kahve listesi", stoppable=True)
+        self.put(*before.jobs(), wall=begun)
+        wall[0] = NOON
+        after = job_sources.make(self.dir / "state2", clock=lambda: wall[0])
+        self.assertEqual(after.recovered({"in:pc:turn-1": job_id}), 1)
+        self.assertEqual([(j.title, j.started) for j in after.jobs()], [("Tur turn-1", NOON * 1000)])
+        self.put(*after.jobs(), wall=NOON)
+        rows = job_day.load(self.dir, NOON)
+        self.assertEqual(rows, [("kahve listesi", "unknown_outcome", begun * 1000, NOON * 1000)])
+        self.assertEqual(day_summary.summarize_at(rows, NOON), day_summary.EMPTY)
+        self.assertEqual(day_summary.summarize_at(rows, begun),
+                         "Bugün 1 iş: 1 sonucu bilinmiyor\n• kahve listesi — sonucu bilinmiyor")
+
+    def test_neg_a_job_is_all_its_rows(self):
+        self.put(job(title="Zebra planı", start=NOON - 9))  # screened: stored as ""
+        self.put(job(title="ilk", start=NOON - 5), job(state="unknown_outcome", title="son", start=NOON))
+        self.put(job(state="done", title="geç", start=NOON + 5))
+        self.assertEqual(job_day.load(self.dir, NOON),
+                         [("ilk", "unknown_outcome", (NOON - 9) * 1000, NOON * 1000 + 5)])
+
     def test_neg_screened_title_not_written(self):
         self.put(job(title="Zebra planı", state="done"))
         self.assertNotIn(b"ebra", (self.dir / TODAY).read_bytes())
@@ -170,11 +193,33 @@ class GuardTests(Base):
                 self.refused(job_day.append(self.dir, job("b"), NOON), "unreadable")
                 self.assertEqual((self.dir / TODAY).read_bytes(), torn)
 
-    def test_neg_empty_file_is_named_and_the_next_append_finishes_it(self):
+    def test_neg_empty_file_gives_no_rows_and_the_next_append_finishes_it(self):
+        self.put(job("y", "done", "dün"), wall=NOON - DAY)
         self.raw(b"")
-        self.refused(job_day.load(self.dir, NOON), "unreadable")
+        self.assertEqual([r[0] for r in job_day.load(self.dir, NOON)], ["dün"])
         self.put(job())
+        self.assertEqual(len(job_day.load(self.dir, NOON)), 2)
+        self.raw(b"", YESTERDAY)
         self.assertEqual(len(job_day.load(self.dir, NOON)), 1)
+
+    def test_neg_failed_first_write_keeps_yesterday_readable(self):
+        self.put(job("y", "done", "dün"), wall=NOON - DAY)
+        for name in ("write", "fsync"):
+            with self.subTest(name), mock.patch.object(job_day.os, name, side_effect=OSError("disk")):
+                self.refused(job_day.append(self.dir, job(), NOON), "io")
+            self.assertEqual((self.dir / TODAY).read_bytes(), b"")
+            self.assertEqual([r[0] for r in job_day.load(self.dir, NOON)], ["dün"])
+
+    def test_neg_folder_that_is_not_absolute(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.dir)  # what a relative folder would reach
+        drive = os.path.splitdrive(self.dir)[0]
+        for folder in ("", ".", "sub", Path("sub"), drive, drive + "sub", "\\sub"):
+            with self.subTest(folder), mock.patch.object(jr, "_open_plain", side_effect=AssertionError) as opened:
+                self.refused(job_day.append(folder, job(), NOON), "io")
+                self.refused(job_day.load(folder, NOON), "io")
+                opened.assert_not_called()
+        self.assertEqual(list(self.dir.iterdir()), [])
 
     def test_neg_over_cap(self):
         self.raw(b"")
@@ -182,6 +227,22 @@ class GuardTests(Base):
         self.refused(job_day.load(self.dir, NOON), "too large")
         self.refused(job_day.append(self.dir, job(), NOON), "too large")
         self.assertEqual((self.dir / TODAY).stat().st_size, jr.FILE_CAP + 1)
+
+    def test_neg_line_that_would_pass_the_cap(self):
+        self.put(job("b"))
+        line = len((self.dir / TODAY).read_bytes())
+        good = json.dumps(GOOD).encode() + b"\n"
+        for over in (1, 0):  # one byte too many, then a line that ends exactly at the cap
+            with self.subTest(over):
+                data = good.rjust(jr.FILE_CAP - line + over)  # json allows leading spaces
+                self.raw(data)
+                if over:
+                    self.refused(job_day.append(self.dir, job("b"), NOON), "too large")
+                    self.assertEqual((self.dir / TODAY).stat().st_size, len(data))
+                else:
+                    self.put(job("b"))
+                    self.assertEqual((self.dir / TODAY).stat().st_size, jr.FILE_CAP)
+                    self.assertEqual(len(job_day.load(self.dir, NOON)), 2)
 
     def test_neg_not_a_plain_file(self):
         self.put(job())
