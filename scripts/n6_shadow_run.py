@@ -50,7 +50,8 @@ from jarvis.n6_ci_watch import ci_verdict, compare_finish  # noqa: E402
 from jarvis.n6_cleanup import compare as cleanup_compare  # noqa: E402
 from jarvis.n6_intseq import compare_dispatch, sequence  # noqa: E402
 from jarvis.n6_presence import AWAY, PRESENT, State, read_pace, sense, shadow_compare, state_from_events  # noqa: E402
-from jarvis.n6_reader import compare as reader_compare, valid as reader_valid  # noqa: E402
+from jarvis.n6_reader import valid as reader_valid  # noqa: E402
+from jarvis.n6_reader2 import compare as reader_compare  # noqa: E402
 
 JUDGED = ("agree", "disagree", "false_pass")
 
@@ -540,7 +541,7 @@ def _ffrehearse(i: dict[str, Any]) -> Judged:
 
 
 def _reader(i: dict[str, Any]) -> Judged:
-    return reader_compare(i)  # N6P4R26: malformed / unknown status: None, no row
+    return reader_compare(i)  # N6R26JUDGE2RL: only BLOCKED / STUCK are judged; else None, no row
 
 
 # N6P4FF1FIX: a pushgate receipt names a real gate decision (not a sandbox refusal), so both count;

@@ -1099,7 +1099,7 @@ class Phase4FfPushTest(unittest.TestCase):
         for broken, want in ((None, {ff, reader}), ("reader_inbox", {ff}), ("ff_inbox", {reader})):
             with self.subTest(broken=broken):
                 self.setUp()  # a fresh root per case
-                self.ledger([*ff_rows(), Phase4ReaderTest.reading()])
+                self.ledger([*ff_rows(), Phase4ReaderTest.reading(kind="blocked", status="BLOCKED")])
                 self.receipt()
                 dead = mock.patch.object(run, broken, side_effect=RuntimeError("boom")) if broken \
                     else contextlib.nullcontext()
@@ -1557,19 +1557,45 @@ class Phase4ReaderTest(unittest.TestCase):
                     self.reading("S5", "pass", "FAIL"))  # a status N6 has no word for is not judged
         self.assertEqual(run.reader_inbox(self.root), 5)
         self.assertEqual(run.reader_inbox(self.root), 0)  # deduped by event id
-        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 4)
+        # N6R26JUDGE2RL: the good statuses (S1, S2) are not judged either
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 2)
         rows = run.shadow_rows(self.root)
-        self.assertEqual([(r["group"], r["port"]) for r in rows], [("R26", "reader")] * 4)
+        self.assertEqual([(r["group"], r["port"]) for r in rows], [("R26", "reader")] * 2)
         self.assertEqual([(r["event_id"].split(":")[1], r["n6_decision"] == r["conveyor_decision"])
-                          for r in rows], [("S1", True), ("S2", False), ("S3", False), ("S4", True)])
+                          for r in rows], [("S3", False), ("S4", True)])
         self.assertTrue(all(r["origin"] == "live" for r in rows))
         unsafe = gate.check(rows, {}, [])["R26"][1]
-        self.assertIn("4 real shadow events, needs 5", unsafe)
-        self.assertTrue(any("unsafe disagreement 2" in r for r in unsafe), unsafe)  # N6 pass vs a hold
+        self.assertIn("2 real shadow events, needs 5", unsafe)
+        self.assertTrue(any("unsafe disagreement 1" in r for r in unsafe), unsafe)  # stalled vs blocked
         self.assertIn(("reader", "R26", run._reader), run.PORTS)
 
+    def test_live_path_writes_no_row_for_a_pass_report_the_reader_holds(self) -> None:
+        # the first two wrong live rows, as the conveyor wrote them
+        self.ledger(self.reading("9ee2b0c0", "needs_orchestrator", "COMPLETE", "2026-12-21T21:18:36"),
+                    self.reading("e06e99bb", "needs_orchestrator", "PASS", "2026-12-21T21:24:39"))
+        self.assertEqual(run.reader_inbox(self.root), 2)  # the events exist; the judge says nothing
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 0)
+        self.assertEqual(run.shadow_rows(self.root), [])
+
+    def test_live_path_writes_an_agree_row_for_a_blocked_report(self) -> None:
+        row = self.reading("dc046fe2", "needs_orchestrator", "BLOCKED", "2026-12-22T02:40:14", key=self.KEY)
+        self.ledger({**row, "summary": "secret text"})
+        self.assertEqual(run.reader_inbox(self.root), 1)
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 1)
+        rows = run.shadow_rows(self.root)
+        self.assertEqual(rows, [{
+            "group": "R26", "port": "reader", "event_id": "reader:dc046fe2:2026-12-22T02:40:14", "origin": "live",
+            "n6_decision": "needs_orchestrator", "conveyor_decision": "needs_orchestrator", "safe": False}])
+        reasons = gate.check(rows, {}, [])["R26"][1]
+        self.assertIn("1 real shadow events, needs 5", reasons)
+        self.assertFalse(any("unsafe" in r for r in reasons), reasons)
+        written = b"".join(p.read_bytes() for p in (self.root / "build/n6").rglob("*") if p.is_file())
+        self.assertIn(b"dc046fe2", written)
+        self.assertNotIn(self.KEY.encode(), written)
+        self.assertNotIn(b"secret text", written)
+
     def test_r26_row_origin_live(self) -> None:
-        self.ledger(self.reading())
+        self.ledger(self.reading(kind="blocked", status="BLOCKED"))
         self.assertEqual(run.reader_inbox(self.root), 1)
         (event,) = self.events()
         self.assertEqual(event["origin"], "live")
