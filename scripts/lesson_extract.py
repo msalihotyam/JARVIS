@@ -162,8 +162,14 @@ def parse_answer(ans: str) -> dict:
 
 
 def _valid(lesson) -> bool:
-    return isinstance(lesson, dict) and all(
-        isinstance(lesson.get(f), str) and lesson[f].strip() for f in FIELDS)
+    if not (isinstance(lesson, dict) and all(
+            isinstance(lesson.get(f), str) and lesson[f].strip() for f in FIELDS)):
+        return False
+    try:
+        "".join(lesson[f] for f in FIELDS).encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate (JSON \ud800): _write could not store it
+        return False
+    return True
 
 
 def _spent(api, eid) -> str:
@@ -224,7 +230,7 @@ def run(root: Path, out: Path, ceiling: float, api, deny_path: Path = DENY_PATH)
         rep["sent"] += 1
         try:
             d = parse_answer(ans)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):  # RecursionError: too deeply nested reply
             rep["parse_errors"] += 1
             continue
         if c["rule"] is not None:

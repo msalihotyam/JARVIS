@@ -102,6 +102,52 @@ class LessonExtractTests(unittest.TestCase):
                 self.assertEqual(files["candidates.jsonl"], b"")
                 self.assertNotIn(b'"topic"', files["rules_classification.jsonl"])
 
+    def second_reply(self, bad):
+        """A run whose second reply only is bad(content); every other reply is good."""
+        seen = []
+
+        def answer(content):
+            seen.append(content)
+            return bad(content) if len(seen) == 2 else good_answer(content)
+        _, rep, files = self.run_once(answer=answer)
+        self.assertGreater(rep["sent"], 2)
+        self.assertEqual((rep["sent"], rep["stop"]), (len(seen), "complete"))
+        self.assertTrue(files["run_report.md"] and files["rules_classification.jsonl"] and files["not_in_code.md"])
+        return rep, [json.loads(x) for x in files["candidates.jsonl"].decode("utf-8").splitlines()]
+
+    def test_neg_too_deep_reply_is_one_parse_error(self):
+        n = 200_000
+        for ans in ('{"lessons":' + "[" * n, '{"lessons":' + "[" * n + "]" * n + "}",
+                    '{"lessons":' + '{"a":' * n, "[" * n, '```json\n{"lessons":' + "[" * n + "\n```"):
+            with self.subTest(ans=ans[:24]):
+                with self.assertRaises(RecursionError):
+                    L.parse_answer(ans)
+                rep, cands = self.second_reply(lambda c, a=ans: a)
+                self.assertEqual((rep["parse_errors"], rep["invalid_dropped"]), (1, 0))
+                self.assertEqual((rep["candidates"], len(cands)), (rep["sent"] - 1,) * 2)
+
+    def test_neg_lone_surrogate_lesson_dropped(self):
+        for field in L.FIELDS:
+            for text in ("x\ud800", "\udfff", "\ude00\ud83d"):
+                with self.subTest(field=field, text=ascii(text)):
+                    def bad(content):
+                        d = json.loads(good_answer(content))
+                        d["lessons"].append(dict(d["lessons"][0], **{field: text}))
+                        return json.dumps(d)  # ASCII, as the wire has it: \\ud800
+                    rep, cands = self.second_reply(bad)
+                    self.assertEqual((rep["parse_errors"], rep["invalid_dropped"], rep["quote_dropped"]), (0, 1, 0))
+                    # the good lesson of the same reply stays too
+                    self.assertEqual((rep["candidates"], len(cands)), (rep["sent"],) * 2)
+
+    def test_pair_and_unwritten_surrogate_stay_accepted(self):
+        def ok(content):
+            d = json.loads(good_answer(content))
+            d["lessons"][0].update(olay="\U0001f600", extra="\ud800")
+            return json.dumps(dict(d, classification="\ud800"))
+        rep, cands = self.second_reply(ok)
+        self.assertEqual((rep["invalid_dropped"], rep["candidates"]), (0, rep["sent"]))
+        self.assertEqual([c["olay"] for c in cands].count("\U0001f600"), 1)
+
     def test_neg_off_schema_lesson_dropped(self):
         def answer(content):
             ok = json.loads(good_answer(content))["lessons"][0]
