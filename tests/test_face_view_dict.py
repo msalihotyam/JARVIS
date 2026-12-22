@@ -8,7 +8,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
-from jarvis.face import hotkey_bind, mic, port, talk_flow  # noqa: E402
+from jarvis.face import hotkey_bind, mic, port, speak_player, talk_flow  # noqa: E402
 from jarvis.face.view import FaceView  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 
@@ -868,6 +868,191 @@ class Dictate3FixTest(unittest.TestCase):  # DICTATE3AFIX
         for _ in range(3):
             step(face.refresh)
         self.assertEqual((calls, len(sends(svc))), (["review", "review"], 2))
+
+
+class HushTest(unittest.TestCase):  # KEYHUSH1: a talk press and Esc silence JARVIS before any dictation check
+    MODES = (("local", "predator"), ("remote", "nitro"))  # Predator's own window and Nitro's
+
+    def window(self, mode="remote", device="nitro", shared=None, dictation=True, speaking=True):
+        from tests import test_face_speak_bind as sb  # module alias: no TestCase rerun
+
+        class Talking(sb.Device):
+            transcripts, dictation_ok = (), True
+
+            def view(self):
+                got = super().view()
+                object.__setattr__(got, "transcripts", self.transcripts)
+                object.__setattr__(got, "dictation_available", self.dictation_ok)
+                return got
+
+            def upload(self, kind, name, data):
+                return "b1"
+
+        self.sb, self.shared = sb, shared or sb.Shared([sb.row("e1", "Salih"), sb.row("e2")])
+        self.svc, self.clock, self.posted, self.mics = Talking(self.shared, device), Clock(), [], []
+        factory, mics = sb.FakeFactory(), self.mics
+        face = FaceView(self.svc, self.clock, speech_out=(factory, self.posted.append))
+        face.factory = factory
+        if dictation:
+            face.setDictation(lambda: mics.append(FakeMic()) or mics[-1], True)
+        face._mode = mode
+        if speaking:
+            self.speak(face)
+        return face
+
+    def speak(self, face, job="a" * 32, ready=1):
+        self.shared.speech[self.svc.name] = self.sb.speech(job=job, ready=ready)
+        self.pull(face)
+        self.assertEqual(face._player.state, speak_player.PLAYING)
+
+    def pull(self, face):
+        face.refresh()
+        self.sb.drain(self.posted)
+
+    def names(self):
+        return [d["name"] for _, d in self.shared.sent]
+
+    def silenced(self, face, stops=1):
+        self.assertEqual(face._player.state, speak_player.STOPPED)
+        self.assertFalse(face.speaking)
+        self.assertEqual(self.names().count("speak_stop"), stops)
+
+    def test_press_with_nothing_playing_sends_no_speak_stop(self):
+        for state in (speak_player.IDLE, speak_player.STOPPED):
+            for act in ("button", "ring", "hotkey", "esc"):
+                with self.subTest(state=state, act=act):
+                    face = self.window(speaking=False)
+                    self.assertTrue(face.speechAvailable)  # the stop command itself would be allowed
+                    face._player.state = state
+                    face.talkCancel() if act == "esc" else face.talkToggle(act)
+                    self.assertEqual(self.names(), [])
+
+    def test_unknown_source_is_no_talk_press_and_silences_nothing(self):
+        class Str(str):
+            pass
+        for source in ("nope", "", None, 7, ["button"], Str("button")):
+            with self.subTest(source=source):
+                face = self.window()
+                face.talkToggle(source)
+                self.assertEqual((face._player.state, self.names()), (speak_player.PLAYING, []))
+
+    def test_debounced_second_press_does_not_restart_speech(self):
+        for mode, device in self.MODES:
+            with self.subTest(mode=mode):
+                face = self.window(mode, device)
+                face.talkToggle("hotkey")
+                self.silenced(face)
+                self.clock.t += 0.1
+                face.talkToggle("hotkey")  # a bounce
+                self.assertEqual(face._d3.ignored, 1)
+                played = len(face.factory.calls)
+                self.shared.speech[device] = self.sb.speech(ready=2)  # the service has not ended the job yet
+                self.pull(face)
+                self.silenced(face)
+                self.assertEqual(len(face.factory.calls), played)
+                self.assertEqual(face.composer["state"], "listening")
+
+    def test_debounced_press_silences(self):
+        face = self.window(speaking=False)
+        face.talkToggle("hotkey")
+        self.speak(face)
+        self.clock.t += 0.1
+        face.talkToggle("hotkey")
+        self.assertEqual(face._d3.ignored, 1)
+        self.silenced(face)
+
+    def test_press_and_esc_between_chunks_silence(self):  # an active job with no chunk to play yet
+        for act in ("button", "esc"):
+            with self.subTest(act=act):
+                face = self.window(speaking=False)
+                self.shared.speech["nitro"] = self.sb.speech(ready=0)
+                self.pull(face)
+                self.assertEqual(face._player.state, speak_player.BUFFERING)
+                face.talkCancel() if act == "esc" else face.talkToggle(act)
+                self.silenced(face)
+                self.shared.speech["nitro"] = self.sb.speech(ready=1)  # the chunk lands late
+                self.pull(face)
+                self.silenced(face)
+                self.assertEqual(face.factory.calls, [])
+
+    def test_press_when_dictation_unavailable_silences(self):
+        for mode, device in self.MODES:
+            for source in ("button", "ring", "hotkey"):
+                with self.subTest(mode=mode, source=source):
+                    face = self.window(mode, device)
+                    self.svc.dictation_ok = False
+                    self.pull(face)
+                    self.assertFalse(face.talkReady)
+                    self.assertTrue(face.speaking)
+                    face.talkToggle(source)
+                    self.silenced(face)
+                    self.assertEqual((self.mics, face._dict.ignored), ([], 1))  # still no dictation
+
+    def test_press_when_available_false_silences(self):
+        for mode, device in self.MODES:
+            with self.subTest(mode=mode):
+                face = self.window(mode, device)
+                face._dict_service = False  # DictBind.available answers False
+                face.talkToggle("button")
+                self.silenced(face)
+                self.assertEqual((self.mics, face._dict.ignored), ([], 1))
+
+    def test_press_and_esc_without_a_dictation_binding_silence(self):
+        for act in ("button", "esc"):
+            with self.subTest(act=act):
+                face = self.window(dictation=False)
+                face.talkCancel() if act == "esc" else face.talkToggle(act)
+                self.silenced(face)
+                self.assertEqual(self.names()[0], "speak_stop")
+
+    def test_send_press_silences(self):
+        for mode, device in self.MODES:
+            with self.subTest(mode=mode):
+                face = self.window(mode, device, speaking=False)
+                face.talkToggle("hotkey")
+                self.clock.t += 0.5
+                face.talkToggle("hotkey")
+                self.svc.transcripts = (port.Transcript("b1", "done", "merhaba dünya"),)
+                self.pull(face)
+                self.assertEqual(face._d3.state, "review")
+                self.speak(face)
+                self.clock.t += 0.5
+                face.talkToggle("hotkey")
+                self.silenced(face)
+                got = [n for n in self.names() if n in ("speak_stop", "send_text")]
+                self.assertEqual(got, ["speak_stop", "send_text"])  # silence first
+
+    def test_start_press_silences_before_the_mic_opens(self):
+        face = self.window()
+        seen = []
+        real = face._dict.toggle
+        face._dict.toggle = lambda source: seen.append(self.names()) or real(source)
+        face.talkToggle("button")
+        self.assertEqual(seen, [["speak_stop"]])
+        self.assertEqual(face.composer["state"], "listening")
+
+    def test_esc_silences(self):
+        for mode, device in self.MODES:
+            for dictating in (True, False):
+                with self.subTest(mode=mode, dictating=dictating):
+                    face = self.window(mode, device, speaking=False)
+                    if dictating:
+                        face.talkToggle("button")
+                    self.speak(face)
+                    face.talkCancel()
+                    self.silenced(face)
+                    self.assertIsNone(face._dict.composer_state())  # and dictation is off
+
+    def test_race_press_on_one_device_leaves_the_other_reading(self):  # CK10
+        predator = self.window("local", "predator")
+        nitro = self.window("remote", "nitro", shared=self.shared)
+        nitro.talkToggle("hotkey")
+        self.silenced(nitro)
+        self.assertEqual([d for d, c in self.shared.sent if c["name"] == "speak_stop"], ["nitro"])
+        self.assertEqual(predator._player.state, speak_player.PLAYING)
+        predator.talkCancel()
+        self.assertEqual(predator._player.state, speak_player.STOPPED)
+        self.assertEqual([d for d, _ in self.shared.sent], ["nitro", "predator"])
 
 
 if __name__ == "__main__":

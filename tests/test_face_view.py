@@ -1445,10 +1445,11 @@ class TalkBargeTest(unittest.TestCase):  # TTSBARGE1FIX F1: a Konuş press that 
             face.talkToggle(source)  # an unknown source starts nothing
         self.assertTrue(face.speaking)
         self.assertEqual(self.stops(), [])
-        face._dict._flow = None  # dictation unavailable: the press is ignored
+        face._dict._flow = None  # dictation unavailable: the press starts nothing, yet it silences (KEYHUSH1)
         face.talkToggle("button")
-        self.assertTrue(face.speaking)
-        self.assertEqual(self.stops(), [])
+        self.assertFalse(face.speaking)
+        self.assertEqual(self.stops(), [{"name": "speak_stop"}])
+        self.assertEqual(self.mics, [])
 
     def test_negative_speech_unavailable_sends_no_command(self):
         face, _ = self.window(available=False)
