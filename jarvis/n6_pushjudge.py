@@ -45,7 +45,9 @@ CI_PENDING_KEYS = frozenset({"ts", "event", "lane", "sha", "branch"})
 
 # The gate has no length limit; 200 is stricter on purpose: with the 46 characters of
 # "push-<sha>-" the key 1 file name stays under the 255 a file system allows.
-_CI_RE = re.compile(r"[A-Za-z0-9._-]{1,200}")
+# No dot at the end: Windows opens "x" for "x.", so a second file really named "x." would hide
+# from _read that the wrong one was opened; git allows no such branch name either.
+_CI_RE = re.compile(r"[A-Za-z0-9._-]{0,199}[A-Za-z0-9_-]")
 
 
 @dataclass(frozen=True)
@@ -71,13 +73,13 @@ class Candidate:
 class Outcome:
     """``pass`` always means the receipt was written; ``written`` tells a recorded refusal from an unrecorded one.
 
-    One ``written=False`` can leave a receipt file, even a whole one that says ``pass``: when
-    it cannot be read back, or reads back changed, right after it was published. That file is
-    kept as it is, and every later call for the sha refuses.
+    ``written`` is ``None`` when the receipt was published but could not be read back, or read
+    back changed. What is then on disk stays as it is, may even say ``pass``, and makes every
+    later call for the sha refuse. ``False`` means this call published nothing.
     """
     status: Literal["pass", "refused"]
     reason: str
-    written: bool
+    written: bool | None
 
 
 class _Stop(Exception):
@@ -92,22 +94,31 @@ def judge_push(root: Path, inbox: Path, receipts: Path, candidate: Candidate,
     ``KEY2_KEYS``); both folders lie under the absolute ``root``. A second call for a sha
     never changes its receipt, so call this once, right before the push.
     """
+    written: bool | None = False
     try:
         sha = candidate.sha
         if type(sha) is not str or not _SHA_RE.fullmatch(sha):
             raise _Stop("candidate sha malformed")
         _check_folder(root, inbox)
         _check_folder(root, receipts.parent)
-        receipts.mkdir(exist_ok=True)
+        try:
+            receipts.mkdir()  # not exist_ok: that would follow a link before the check below refuses it
+        except FileExistsError:
+            pass
         _check_folder(root, receipts)
         why = _refusal(inbox, candidate, sha, now)
         status = "refused" if why else "pass"
-        _publish(root, receipts, sha, status)
+        final, text = _publish(root, receipts, sha, status)
+        written = None  # published: from here on a failure leaves a receipt nobody verified
+        # shortcut: a temp file swapped before the rename is seen here, when a reader may already have the
+        # swapped receipt (Windows cannot rename a file Python holds open); upgrade with _check_folder's limit
+        if _read(final, "receipt") != text:
+            raise _Stop("receipt was changed while it was published")
         return Outcome(status, why or "key 1 and key 2 held", True)
     except _Stop as stop:
-        return Outcome("refused", str(stop), False)
-    except Exception as exc:  # noqa: BLE001 - fail closed: no receipt, no pass
-        return Outcome("refused", "receipt failed: " + type(exc).__name__, False)
+        return Outcome("refused", str(stop), written)
+    except Exception as exc:  # noqa: BLE001 - fail closed: no verified receipt, no pass
+        return Outcome("refused", "receipt failed: " + type(exc).__name__, written)
 
 
 def _check_folder(root: Path, folder: Path) -> None:
@@ -115,9 +126,11 @@ def _check_folder(root: Path, folder: Path) -> None:
 
     shortcut: check-then-act, a same-user writer can still swap a folder in the moment between
     this check and the use; upgrade to handle-relative opens if that writer is ever untrusted.
+    shortcut: only a UNC spelling is refused, a drive letter mapped to a share is not noticed;
+    upgrade to a drive type check if a caller ever takes the root from outside.
     """
     if not root.is_absolute() or str(root).replace("\\", "/").startswith("//"):
-        raise _Stop("root is not an absolute local path")
+        raise _Stop("root is not absolute or is a UNC path")
     # compared as spelled, below the root too: a Windows path comparison would take "Keys" and "keys" for one
     if ".." in folder.parts or folder.parts[:len(root.parts)] != root.parts:
         raise _Stop("folder is outside the root")
@@ -136,6 +149,10 @@ def _read(path: Path, what: str) -> str | None:
             opened = os.fstat(f.fileno())
             if not os.path.samestat(before, opened) or opened.st_nlink != 1:
                 raise _Stop(what + " changed while it was opened")
+            # Windows also opens "KEY" for "key", but the gate judges the name in the listing;
+            # looked up while the file is open, because an open file cannot be renamed
+            if path.name not in os.listdir(path.parent):
+                raise _Stop(what + " is spelled differently on disk")
             data = f.read(MAX_KEY_FILE_BYTES + 1)
         if len(data) > MAX_KEY_FILE_BYTES:
             raise _Stop(what + " is too large")
@@ -232,7 +249,9 @@ def _judge(inbox: Path, candidate: Candidate, sha: str, now: Callable[[], object
     if type(pending["branch"]) is not str or pending["branch"] != "ci/" + ci:
         raise _Stop("CI ran on another branch than key 1 approves")
     for raw in (candidate.diff, candidate.tree):  # the gate decodes both this way and blocks U+FFFD
-        if isinstance(raw, bytes) and "\ufffd" in raw.decode("utf-8", "replace"):
+        # an oversized input is not decoded: decide() below refuses it
+        if isinstance(raw, bytes) and len(raw) <= n6_pushpaths.MAX_INPUT_BYTES \
+                and "\ufffd" in raw.decode("utf-8", "replace"):
             raise _Stop("path check: a path is not valid UTF-8 or holds U+FFFD")
     paths = n6_pushpaths.decide(candidate.diff, candidate.tree, NEVER, MANUAL_KEY)
     if paths.verdict == n6_pushpaths.NEEDS_MANUAL_KEY:
@@ -244,8 +263,8 @@ def _judge(inbox: Path, candidate: Candidate, sha: str, now: Callable[[], object
         raise _Stop("not exactly one " + SCHEMA_LINE + " line in jarvis/memory.py")
 
 
-def _publish(root: Path, receipts: Path, sha: str, status: str) -> None:
-    """Write the receipt whole or not at all, under a name that is never replaced, then read it back."""
+def _publish(root: Path, receipts: Path, sha: str, status: str) -> tuple[Path, str]:
+    """Write the receipt whole or not at all, under a name that is never replaced; returns its path and text."""
     if os.name != "nt":  # elsewhere a rename replaces the file that is there
         raise _Stop("receipts need the Windows rename, which never replaces a file")
     _check_folder(root, receipts)  # again: the judging, and the caller's now(), ran since the first check
@@ -267,5 +286,4 @@ def _publish(root: Path, receipts: Path, sha: str, status: str) -> None:
         except OSError:  # a leftover temp name is never read; the first error is the reason
             pass
         raise
-    if _read(final, "receipt") != text:  # the closed temp file could be changed before the rename
-        raise _Stop("receipt was changed while it was published")
+    return final, text
