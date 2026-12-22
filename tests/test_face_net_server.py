@@ -630,30 +630,89 @@ class VoiceCmdRemoteTests(unittest.TestCase):
         self.assertEqual((status, wire.decode_command_response(body)), (200, (None, None)), words)  # no turn made
         status, body = h.ask(req("GET", "/view?since=0", key=key))
         self.assertEqual(status, 200)
-        row = [r for r in wire.decode_view(body)[2].rows if str(r.entry_id).startswith("voice:")][-1]
-        return row.text
+        return self.newest(wire.decode_view(body)[2])
+
+    def newest(self, view):
+        rows = [r for r in view.rows if r.entry_id.startswith("voice:")]
+        return max(rows, key=lambda r: int(r.entry_id.partition(":")[2])).text
+
+    def say_local(self, run, words):
+        self.assertIsNone(run.service.send({"name": "send_text", "text": words}, port.LOCAL_DEVICE).entry_id, words)
+        return self.newest(run.local_view())
+
+    def chat(self, run, send, words):
+        """The words become one turn of the host's stand-in brain and no command answers them."""
+        rows, replies = run.svc._voice_n, sum(r.entry_id.startswith("reply:") for r in run.local_view().rows)
+        self.assertRegex(send(words), r"^in:pc:", words)
+        self.assertEqual(run.svc._voice_n, rows, words)
+        for _ in range(500):  # the next turn waits for this one: the queue is short
+            if sum(r.entry_id.startswith("reply:") for r in run.local_view().rows) > replies:
+                return
+            time.sleep(0.01)
+        self.fail("no reply: " + words)
+
+    def chat_remote(self, run, h, key, words):
+        def send(words):
+            status, body = h.ask(req("POST", "/command", cmd("send_text", text=words), key=key))
+            self.assertEqual(status, 200)
+            return wire.decode_command_response(body, send_text=True)[1]["turn"]
+        self.chat(run, send, words)
+
+    def chat_local(self, run, words):
+        self.chat(run, lambda words: run.service.send({"name": "send_text", "text": words},
+                                                      port.LOCAL_DEVICE).entry_id, words)
+
+    def with_jobs(self, run, *rows):
+        from tests.test_face_local_service import VoiceJobs
+        self.addCleanup(setattr, run.svc, "_jobs", run.svc._jobs)
+        run.svc._jobs = VoiceJobs(*rows)  # a stand-in source: the host starts no job here
+        return run.svc._jobs
 
     def test_remote_device_cannot_confirm_another_devices_cancel(self):
-        from tests.test_face_local_service import VoiceJobs, ls
+        from tests.test_face_local_service import ls
         run = self.built()
-        jobs = VoiceJobs(("j1", "Gizli", "running", True))  # a stand-in source: the host starts no job here
-        self.addCleanup(setattr, run.svc, "_jobs", run.svc._jobs)
-        run.svc._jobs = jobs
+        jobs = self.with_jobs(run, ("j1", "Gizli", "running", True))
         self.assertIsInstance(run.service.send({"name": "resize", "size": "small"}, port.LOCAL_DEVICE), port.Command)
         h = Harness(self, service=run.service)
         (_a, key_a), (_b, key_b) = h.pair("phone"), h.pair("nitro")
         self.assertEqual(self.say(h, key_a, "iptal"), ls._VOICE_ASK_STOP)
-        self.assertEqual(self.say(h, key_b, "evet durdur"), ls._VOICE_NO_PENDING)
-        receipt = run.service.send({"name": "send_text", "text": "evet durdur"}, port.LOCAL_DEVICE)
-        self.assertIsNone(receipt.entry_id)
-        self.assertEqual(run.local_view().rows[-1].text, ls._VOICE_NO_PENDING)  # nor can the local window
+        self.chat_remote(run, h, key_b, "evet durdur")  # plain words from a device that was asked nothing
+        self.chat_local(run, "evet durdur")  # nor can the local window
         self.assertEqual(jobs.stops, [])
         self.assertEqual(self.say(h, key_a, "evet durdur"), ls._VOICE_STOPPED)
-        self.assertEqual(self.say(h, key_a, "evet durdur"), ls._VOICE_NO_PENDING)
+        self.chat_remote(run, h, key_a, "evet durdur")
         self.assertEqual(jobs.stops, ["j1"])
-        run.service.send({"name": "send_text", "text": "iptal"}, port.LOCAL_DEVICE)  # and the other way round
-        self.assertEqual(self.say(h, key_b, "evet durdur"), ls._VOICE_NO_PENDING)
+        self.assertEqual(self.say_local(run, "iptal"), ls._VOICE_ASK_STOP)  # and the other way round
+        self.chat_remote(run, h, key_b, "evet durdur")
         self.assertEqual(jobs.stops, ["j1"])
+
+    def test_status_and_cancel_read_the_jobs_of_now_on_the_built_host(self):
+        from jarvis.face import voice_cmd
+        run = self.built()
+        h = Harness(self, service=run.service)
+        _device, key = h.pair("phone")
+        for say in (lambda words: self.say(h, key, words), lambda words: self.say_local(run, words)):
+            jobs = self.with_jobs(run, ("j1", "Gizli", "running", True))
+            self.assertEqual(say("durum"), "1 iş: 1 sürüyor.")
+            jobs.rows.append(("j2", "B", "running", True))  # just begun: no view was built since
+            self.assertEqual(say("durum"), "2 iş: 2 sürüyor.")
+            jobs.rows.append(("j3", "C", "running", True))
+            self.assertEqual(say("iptal"), voice_cmd.ASK_CANCEL.text)  # asks which one, picks none
+            self.assertEqual(jobs.stops, [])
+
+    def test_resume_asks_first_then_reaches_conveyor_control_on_the_built_host(self):
+        from tests.test_face_local_service import ls
+        run = self.built()
+        h = Harness(self, service=run.service)
+        device, key = h.pair("phone")
+        with mock.patch.object(run.svc, "_requests", mock.Mock(wraps=run.svc._requests)) as writer:
+            for say in (lambda words: self.say(h, key, words), lambda words: self.say_local(run, words)):
+                asked = writer.submit.call_count
+                self.assertEqual(say("devam"), ls._VOICE_ASK_RESUME)
+                self.assertEqual(writer.submit.call_count, asked)  # nothing before the yes
+                self.assertEqual(say("evet devam"), ls._VOICE_RESUMED)
+        self.assertEqual([(c.args, c.kwargs["origin"], c.kwargs["device"]) for c in writer.submit.call_args_list],
+                         [(("resume",), "remote", device), (("resume",), "local", None)])
 
     def test_remote_pause_reaches_conveyor_control(self):
         from tests.test_face_local_service import ls

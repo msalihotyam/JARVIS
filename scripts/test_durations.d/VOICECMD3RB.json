@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_face_local_service.VoiceCmdTests": 3.0, "tests.test_face_net_server.VoiceCmdRemoteTests": 2.0}}
+{"version": 1, "classes": {"tests.test_face_local_service.VoiceCmdTests": 1.8, "tests.test_face_net_server.VoiceCmdRemoteTests": 1.0}}
