@@ -446,6 +446,77 @@ def instance_lock(root):
     return None
 
 
+PIPE_FILE_MAX = 64   # a valid one is exactly 32 bytes
+
+
+def pipe_file(root):
+    """Where the running shell publishes its pipe name: one file beside its lock."""
+    return Path(root) / "talk" / "state" / "face-shell.lock.pipe"
+
+
+def _held(lock):
+    """A live shell's lock lets nobody write; a dead one's can lie there too, while a reader blocks its delete."""
+    try:
+        lock.open("r+b").close()
+    except PermissionError:
+        return True
+    return False
+
+
+def _twice(step):
+    """Once more after a moment: a second start or a scanner may have the file open."""
+    try:
+        step()
+    except OSError:
+        time.sleep(0.2)
+        step()
+
+
+def published(root):
+    """The pipe name the running shell published, or None: no file, a link, a dead shell's leftover, not 32 hex characters.
+
+    A leftover is older than the running shell's lock, or its own lock has no holder: it is not asked, also when a
+    delete failed.
+    ACCEPTED LIMIT: another Windows account that may WRITE talk/state can point the file somewhere else; it can
+    already change every JARVIS file there.
+    """
+    path = pipe_file(root)
+    lock = path.with_name("face-shell.lock")
+    try:
+        st = path.lstat()
+        if not _plain(st) or st.st_mtime_ns < lock.lstat().st_mtime_ns or not _held(lock):
+            return None
+        with path.open("rb") as f:
+            name = f.read(PIPE_FILE_MAX)
+    except OSError:
+        return None
+    return name.decode("ascii") if len(name) == 32 and set(name) <= set(b"0123456789abcdef") else None
+
+
+def unpublish(root):
+    """True once no published name is left; False, said on stderr, when the file cannot be deleted."""
+    path = pipe_file(root)
+    try:
+        _twice(lambda: path.unlink(missing_ok=True))
+    except OSError as error:
+        print(f"single_instance: {error}", file=sys.stderr)
+        return False
+    return True
+
+
+def publish(root, name):
+    """The open pipe's name for the next start; a failure is said on stderr and that start gets BUSY."""
+    path = pipe_file(root)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.unlink(missing_ok=True)
+        with tmp.open("x", encoding="ascii") as f:
+            f.write(name)
+        _twice(lambda: tmp.replace(path))
+    except OSError as error:
+        print(f"single_instance: {error}", file=sys.stderr)
+
+
 START_WAIT_S = 15.0  # shortcut: a first shell slower than this from lock to pipe still gives BUSY; raise it if seen
 
 
@@ -527,8 +598,13 @@ def main(argv=None) -> int:
         try:
             import jarvis.face.single_instance as single_instance  # lazy: the client-only pack may lack it
             import jarvis.face.tray as tray
-            pipe = single_instance.name(ROOT)
-            instance = lock_or_show(ROOT, lambda: single_instance.ask(pipe), time.monotonic, time.sleep)
+            import jarvis.run_registry as run_registry
+            pipe = run_registry.random_id()    # this launch's own name, published only once its pipe is open
+
+            def _ask():
+                name = published(ROOT)         # read again at every round: the running shell may publish it meanwhile
+                return name is not None and single_instance.ask(name)
+            instance = lock_or_show(ROOT, _ask, time.monotonic, time.sleep)
         except (ImportError, OSError) as error:   # no modules or no lock: a plain window, where X quits
             print(f"single_instance: off, {error}", file=sys.stderr)
         else:
@@ -537,6 +613,7 @@ def main(argv=None) -> int:
             if instance is None:
                 print(BUSY, file=sys.stderr)
                 return 3
+            clean = unpublish(ROOT)       # a dead shell's leftover goes before the window loads and before listen
 
     def local_factory():
         try:
@@ -627,6 +704,8 @@ def main(argv=None) -> int:
         server = single_instance.listen(pipe, _show)
         if type(server) is single_instance.Refused:
             print(f"single_instance: {server.reason}", file=sys.stderr)
+        elif clean:
+            publish(ROOT, pipe)                       # only now: a name nobody listens on yet could be taken
         icon.show()
     win.show()
     if _face is not None and hotkey_bind is not None:
@@ -656,6 +735,7 @@ def main(argv=None) -> int:
     code = app.exec()
     if instance is not None:
         icon.hide()
+        unpublish(ROOT)                                 # before the locks, like the pipe
         if type(server) is not single_instance.Refused:
             server.close()                              # before the locks: a start that finds them free finds no old pipe
     if _face is not None and hotkey_bind is not None:

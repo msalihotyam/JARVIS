@@ -149,6 +149,13 @@ class InvalidTests(Base):
 
 
 class RegisterTests(Base):
+    def test_random_id_is_32_hex_and_new_every_call(self):
+        ids = [R.random_id() for _ in range(200)]
+        for one in ids:
+            self.assertIs(type(one), str)
+            self.assertRegex(one, r"\A[0-9a-f]{32}\Z")
+        self.assertEqual(200, len(set(ids)))
+
     def test_round_trip(self):
         for kind, pid, ct in (("watch", 11, 21), ("service_host", 12, 22), ("launch", 13, 23)):
             got = R.register(self.root, kind, pid=pid, create_time=ct)

@@ -1,10 +1,9 @@
 """WINTRAY2: one shell per root - a second start asks the running one to show itself over a per-user local pipe.
 
-The pipe name comes from the user and the root, the server is user-only (UserAccessOption), and nothing else is
-ever said on it: one "show" line in, one "ok" line out. No TCP, no UDP, no HTTP.
+The pipe name is random at every launch (run_registry.random_id) and shell.py publishes it, once the pipe is open, in
+one file beside the lock: nobody can know or prepare it. The server is user-only (UserAccessOption), and nothing else
+is ever said on it: one "show" line in, one "ok" line out. No TCP, no UDP, no HTTP.
 """
-import getpass
-import hashlib
 from dataclasses import dataclass
 
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -19,12 +18,6 @@ READ_MAX = 64
 @dataclass(frozen=True)
 class Refused:
     reason: str
-
-
-def name(root) -> str:
-    """The pipe for this user and this root; another user or root never meets it."""
-    key = f"{getpass.getuser()}|{str(root).lower()}".encode()
-    return "jarvis-face-" + hashlib.sha256(key).hexdigest()[:16]
 
 
 class _Server(QLocalServer):
@@ -77,14 +70,10 @@ class _Server(QLocalServer):
 
 
 def listen(pipe: str, on_show):
-    """A user-only server that calls on_show for each "show"; a crashed shell's leftover pipe is removed first."""
+    """A user-only server that calls on_show for each "show"; a name it cannot take is Refused at once, never taken over."""
     server = _Server(on_show)
     server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)   # no other Windows user may open the pipe
-    if not server.listen(pipe):
-        server.removeServer(pipe)                    # stale: the old shell died without closing it
-        if not server.listen(pipe):
-            return Refused("listen")
-    return server
+    return server if server.listen(pipe) else Refused("listen")
 
 
 def ask(pipe: str, wait_ms: int = 3000) -> bool:

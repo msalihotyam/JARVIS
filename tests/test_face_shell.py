@@ -202,8 +202,7 @@ SHOT_ATTACH_IMPORTS = {"__future__": {"annotations"}, "dataclasses": {"dataclass
 # WINTRAY2 (Salih 21 Dec 10:48 option A): QtWidgets only in tray.py, the local pipe only in single_instance.py.
 # WINTRAY2B-PSFIX (Salih 22 Dec 03:27, K222): QIcon, only in tray.py, for JARVIS's own picture; no other QtGui name.
 TRAY_IMPORTS = {"PySide6.QtGui": {"QIcon"}, "PySide6.QtWidgets": {"QMenu", "QSystemTrayIcon"}}
-SINGLE_INSTANCE_IMPORTS = {"getpass": {"getpass"}, "hashlib": {"hashlib"}, "dataclasses": {"dataclass"},
-                           "PySide6.QtNetwork": {"QLocalServer", "QLocalSocket"}}
+SINGLE_INSTANCE_IMPORTS = {"dataclasses": {"dataclass"}, "PySide6.QtNetwork": {"QLocalServer", "QLocalSocket"}}
 # SVCLAUNCH1 launcher: exactly what launch.py imports (loopback probe, own-module process start, the config loader).
 LAUNCH_IMPORTS = {"__future__": {"annotations"}, "socket": {"socket"}, "subprocess": {"subprocess"},
                   "sys": {"sys"}, "time": {"time"}, "dataclasses": {"dataclass"}, "pathlib": {"Path"},

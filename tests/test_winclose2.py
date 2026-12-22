@@ -165,13 +165,15 @@ class ShellTests(unittest.TestCase):
         running = shell.instance_lock(self.tmp)                 # WINTRAY2: the first shell's one-shell lock
         self.assertIsNotNone(running)
         self.addCleanup(running.unlock)
+        name = R.random_id()
+        shell.publish(self.tmp, name)                           # after the lock: an older one is a dead shell's
         for answered, want in ((True, 0), (False, 3)):
             with self.subTest(answered=answered), mock.patch.object(shell, "_REAL_APP", object), \
                     mock.patch.object(shell, "START_WAIT_S", 0), \
                     mock.patch.object(single_instance, "ask", return_value=answered) as ask:
                 code, build, err = self.main([], reached=False)
                 self.assertEqual((code, build.call_count), (want, 0))
-                ask.assert_called_once_with(single_instance.name(self.tmp))
+                ask.assert_called_once_with(name)
                 self.assertEqual(shell.BUSY in err, not answered)
                 self.register.assert_not_called()
 
