@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_correction_target.AttachTests": 0.1,
+  "tests.test_correction_target.NotATargetTests": 0.1,
+  "tests.test_correction_target.RefusalTests": 0.1
+ }
+}

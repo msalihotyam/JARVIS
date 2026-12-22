@@ -1,0 +1,123 @@
+"""AC3TARGET1: which running job a text belongs to (pure; one temp dir for the real job sources)."""
+
+import tempfile
+import unittest
+
+from jarvis import job_registry as jr
+from jarvis import job_sources
+from jarvis import job_stop as js
+from jarvis import work_inbox
+from jarvis.correction_target import Action, Decision, Refused, decide
+
+FIX = "düzelt: başlığı kısalt"
+
+
+def job(job_id, kind="work_run", state="running", started=1):
+    ended = started + 1 if state in jr.ENDED_STATES else None
+    if state == "unknown_outcome":
+        got = jr.make_unknown_outcome(job_id, kind, f"title {job_id}", started, ended)
+    else:
+        got = jr.make_job(job_id, kind, f"title {job_id}", state, None, True, started, ended)
+    assert isinstance(got, jr.Job), got
+    return got
+
+
+class NotATargetTests(unittest.TestCase):
+    def test_plain_question_is_never_attached(self):
+        two = [job("a"), job("b")]
+        for text in ("hava nasıl?", "", ":", ": x", "düzelt", "düzelt şu cümleyi", "düzelt şunu: x",
+                     "lütfen düzelt: x", "düzeltme: x", "çalışan iş: x", "çalışan işe bak", "not: düzelt: x"):
+            for jobs in ([job("a")], two, [], None, [object()]):
+                with self.subTest(text=text, jobs=jobs):
+                    self.assertEqual(decide(text, jobs), Decision(Action.NORMAL, text))
+
+    def test_no_running_job_is_a_normal_turn(self):
+        for text in (FIX, "Çalışan işe:  x ", "düzelt:"):
+            with self.subTest(text=text):
+                self.assertEqual(decide(text, []), Decision(Action.NORMAL, text))
+
+    def test_two_running_jobs_ask_and_do_not_guess(self):
+        old, new = job("b", started=1), job("a", started=2)
+        for jobs in ([old, new], [new, old]):
+            got = decide(FIX, jobs)
+            self.assertEqual(got, Decision(Action.ASK, "başlığı kısalt", (old, new)))
+            self.assertEqual([j.title for j in got.jobs], ["title b", "title a"])
+
+    def test_finished_or_stopping_job_is_not_a_target(self):
+        live = job("live")
+        states = [s for s in jr.STATES if s not in ("running", "scheduled")]
+        self.assertLessEqual({"done", "failed", "stopping", "stopped", "stop_failed", "unknown_outcome"}, set(states))
+        for state in states:
+            other = job("other", state=state)
+            with self.subTest(state=state):
+                self.assertEqual(decide(FIX, [other]), Decision(Action.NORMAL, FIX))
+                self.assertEqual(decide(FIX, [other, live]), Decision(Action.ATTACH, "başlığı kısalt", (live,)))
+
+    def test_brain_turn_is_not_a_target(self):
+        live = job("live")
+        for kind in jr.KINDS:
+            if kind == "work_run":
+                continue
+            other = job("other", kind)
+            with self.subTest(kind=kind):
+                self.assertEqual(decide(FIX, [other]), Decision(Action.NORMAL, FIX))
+                self.assertEqual(decide(FIX, [other, live]).jobs, (live,))
+
+
+class RefusalTests(unittest.TestCase):
+    def test_empty_correction_is_refused(self):
+        for jobs in ([job("a")], [job("a"), job("b")]):
+            for text in ("düzelt:", "düzelt: \n\t", "çalışan işe:"):
+                with self.subTest(text=text, count=len(jobs)):
+                    self.assertEqual(decide(text, jobs), Refused("bad correction"))
+
+    def test_correction_the_inbox_would_refuse_is_refused(self):
+        cap = work_inbox.TEXT_CAP
+        for body in ("x" * (cap + 1), "ş" * (cap // 2 + 1), "a\x00b", "a\x1b[2Jb", "a\ud800b"):
+            with self.subTest(body=body[:8]):
+                self.assertEqual(decide("düzelt:" + body, [job("a")]), Refused("bad correction"))
+        self.assertEqual(decide("düzelt:" + "x" * cap, [job("a")]).action, Action.ATTACH)
+
+    def test_text_that_is_not_a_string_is_refused(self):
+        class Text(str):
+            pass
+
+        for text in (None, 7, b"d\xc3\xbczelt: x", ["düzelt: x"], Text(FIX)):
+            with self.subTest(text=text):
+                self.assertEqual(decide(text, [job("a")]), Refused("bad text"))
+
+    def test_an_invalid_job_record_refuses_a_correction_and_is_not_skipped(self):
+        live = job("live")
+        for jobs in (None, 7, [live, object()], [live, None], [live, live], [live, {"id": "x", "kind": "work_run"}]):
+            with self.subTest(jobs=jobs):
+                self.assertIsInstance(decide(FIX, jobs), Refused)
+
+
+class AttachTests(unittest.TestCase):
+    def test_one_running_job_attaches(self):
+        one = job("a")
+        for text in (FIX, "DÜZELT: başlığı kısalt", "Düzelt:başlığı kısalt\n", "çalışan işe: başlığı kısalt",
+                     "ÇALIŞAN İŞE: başlığı kısalt"):
+            with self.subTest(text=text):
+                self.assertEqual(decide(text, [one]), Decision(Action.ATTACH, "başlığı kısalt", (one,)))
+        self.assertEqual(decide("düzelt: saat 10:30 olsun", [one]).text, "saat 10:30 olsun")
+
+    def test_records_of_the_real_job_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sources = job_sources.make(tmp, clock=lambda: 1000.0)
+            sources.register("work_run", lambda _job: js.PENDING)
+            sources.register("brain_turn", lambda _job: js.PENDING)
+            self.assertIsInstance(sources.begin("brain_turn", "soru", stoppable=True), str)
+            self.assertEqual(decide(FIX, sources.jobs()).action, Action.NORMAL)
+            first = sources.begin("work_run", "run-1", stoppable=True)
+            got = decide(FIX, sources.jobs())
+            self.assertEqual((got.action, [(j.id, j.title) for j in got.jobs]), (Action.ATTACH, [(first, "run-1")]))
+            second = sources.begin("work_run", "run-2", stoppable=True)
+            got = decide(FIX, sources.jobs())
+            self.assertEqual((got.action, {j.id for j in got.jobs}), (Action.ASK, {first, second}))
+            sources.end(first, True)
+            self.assertEqual([j.id for j in decide(FIX, sources.jobs()).jobs], [second])
+
+
+if __name__ == "__main__":
+    unittest.main()
