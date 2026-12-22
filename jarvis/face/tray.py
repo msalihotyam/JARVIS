@@ -1,0 +1,34 @@
+"""WINTRAY2: the tray icon while the shell runs - click or "Aç" shows the window, "JARVIS'i Kapat" quits.
+
+The caller shows the icon; this module only builds it. No "Yeniden Başlat": a restart stays with jarvis_ctl.
+"""
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+
+OPEN = "Aç"
+QUIT = "JARVIS'i Kapat"
+
+
+def picture(app, path):
+    """(icon, True) from JARVIS's own file, or (a standard icon, False) when the file is missing or draws nothing."""
+    icon = QIcon(str(path))
+    im = icon.pixmap(16, 16).toImage()                 # icon.isNull() passes a cut file and a fully transparent one
+    if any(im.pixelColor(x, y).alpha() for x in range(im.width()) for y in range(im.height())):
+        return icon, True
+    style = app.style()
+    return style.standardIcon(style.StandardPixmap.SP_ComputerIcon), False
+
+
+def make(app, icon, on_show, on_quit) -> QSystemTrayIcon:
+    tray = QSystemTrayIcon(icon, app)
+    tray.setToolTip("JARVIS")
+    menu = QMenu()
+    menu.addAction(OPEN).triggered.connect(on_show)
+    menu.addAction(QUIT).triggered.connect(on_quit)
+    tray.setContextMenu(menu)
+
+    def activated(reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            on_show()
+    tray.activated.connect(activated)
+    return tray

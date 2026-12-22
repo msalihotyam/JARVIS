@@ -62,7 +62,7 @@ class HotkeyAvailabilityTest(unittest.TestCase):
         self.app.exec.side_effect = event_loop
         choice = SimpleNamespace(mode="local", address="", service=Mock(spec=["upload"]))
         with (
-            patch.object(shell, "QGuiApplication") as app_type,
+            patch.object(shell, "QApplication") as app_type,
             patch.object(shell, "QQmlApplicationEngine"),
             patch.object(shell.connect.keystore, "default"),
             patch.object(shell.connect, "choose", return_value=choice),

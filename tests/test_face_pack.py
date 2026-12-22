@@ -574,7 +574,7 @@ class WindowMultimediaTests(unittest.TestCase):
         app.exec.return_value = 0
         choice = mock.Mock(mode="local", address="", service=service)   # local: no window lock file
         with mock.patch.dict(sys.modules, {"PySide6.QtMultimedia": multimedia}), \
-                mock.patch.object(shell, "QGuiApplication") as qt_app, \
+                mock.patch.object(shell, "QApplication") as qt_app, \
                 mock.patch.object(shell, "QQmlApplicationEngine"), \
                 mock.patch.object(shell.connect, "choose", return_value=choice), \
                 mock.patch.object(shell.connect.keystore, "default", return_value=None), \

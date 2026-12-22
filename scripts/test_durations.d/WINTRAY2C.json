@@ -1,0 +1,8 @@
+{"version": 1, "classes": {
+  "tests.test_wintray2.GuardTests": 0.5,
+  "tests.test_wintray2.HideTests": 1.1,
+  "tests.test_wintray2.InstanceTests": 2.5,
+  "tests.test_wintray2.OrderTests": 10.0,
+  "tests.test_wintray2.ServerTests": 0.6,
+  "tests.test_wintray2.TrayTests": 1.1
+}}

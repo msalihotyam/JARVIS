@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QLockFile
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication   # WINTRAY2: the tray menu needs a widgets app
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
@@ -143,7 +143,7 @@ def sample_service():
 
 def screens():
     """Work areas in device px (primary first) and the primary scale."""
-    app = QGuiApplication.instance()
+    app = QApplication.instance()
     primary = app.primaryScreen()
     ordered = [primary] + [s for s in app.screens() if s is not primary]
     areas = []
@@ -269,11 +269,11 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
         place(animate=True)
 
     def link(url):
-        QGuiApplication.clipboard().setText(url)       # decision 2: a link click copies, never opens
+        QApplication.clipboard().setText(url)       # decision 2: a link click copies, never opens
         win.setProperty("notice", LINK_NOTICE)
 
     def copy(text):
-        QGuiApplication.clipboard().setText(text)      # Kopyala: the turn text, only from a known entry
+        QApplication.clipboard().setText(text)      # Kopyala: the turn text, only from a known entry
         win.setProperty("notice", COPY_NOTICE)
 
     place()
@@ -421,9 +421,72 @@ def export_file(path, text, root=ROOT, home=None):
         return "internal"
 
 
+_REAL_APP = QApplication  # WINTRAY2: tests patch QApplication with a stub; the gate needs the real class
+
+
+def instance_lock(root):
+    """WINTRAY2: one shell per root; a crashed holder's lock is stale (QLockFile) and never blocks a start.
+
+    None: another shell holds it. OSError: the lock cannot be made here, which says nothing about another shell.
+    """
+    path = Path(root) / "talk" / "state" / "face-shell.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(path))
+    if lock.tryLock(0):
+        return lock
+    if lock.error() != QLockFile.LockError.LockFailedError:
+        raise OSError(f"{path}: {lock.error().name}")
+    return None
+
+
+START_WAIT_S = 15.0  # shortcut: a first shell slower than this from lock to pipe still gives BUSY; raise it if seen
+
+
+def lock_or_show(root, ask, now, sleep):
+    """The lock (this start is the shell), True (the running shell showed itself) or None (no answer in time).
+
+    A starting shell holds the lock while it builds its service and window, before its pipe opens: ask again until
+    it answers, or take the lock when it ended without ever answering. OSError when the lock cannot be made.
+    """
+    until = now() + START_WAIT_S
+    while True:
+        try:
+            lock = instance_lock(root)
+        except OSError:              # Windows gives a rare permission error while another start takes or frees the lock
+            sleep(0.2)
+            lock = instance_lock(root)
+        if lock is not None:
+            return lock
+        if ask():
+            return True
+        if now() >= until:
+            return None
+        sleep(0.2)
+
+
+ICON = Path(__file__).resolve().parents[1] / "ui" / "qml" / "assets" / "app.ico"  # the desktop shortcut's picture
+
+
+def stow(app, win, tray):
+    """WINTRAY2: close hides into the tray; Aç (or a second start) shows, Kapat quits like the ring menu."""
+    def show():
+        win.show()
+        win.raise_()
+        win.requestActivate()
+    icon, own = tray.picture(app, ICON)
+    if not own:
+        print(f"tray: {ICON.name} missing or unreadable, standard icon used", file=sys.stderr)
+    app.setWindowIcon(icon)
+    win.setIcon(icon)
+    made = tray.make(app, icon, show, lambda: win.setProperty("quitNow", True))
+    app.setQuitOnLastWindowClosed(False)
+    win.setProperty("stowable", True)
+    return show, made
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
-    app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+    app = QApplication.instance() or QApplication(sys.argv[:1])
     QQuickStyle.setStyle("Basic")
     engine = QQmlApplicationEngine()
     if "--check" in argv:
@@ -451,6 +514,22 @@ def main(argv=None) -> int:
             print("--shots: save failed", file=sys.stderr)
             return 1
         return 0
+    instance = None
+    if isinstance(app, _REAL_APP):   # WINTRAY2: a stubbed app (tests) owns no lock, pipe or tray
+        try:
+            import jarvis.face.single_instance as single_instance  # lazy: the client-only pack may lack it
+            import jarvis.face.tray as tray
+            pipe = single_instance.name(ROOT)
+            instance = lock_or_show(ROOT, lambda: single_instance.ask(pipe), time.monotonic, time.sleep)
+        except (ImportError, OSError) as error:   # no modules or no lock: a plain window, where X quits
+            print(f"single_instance: off, {error}", file=sys.stderr)
+        else:
+            if instance is True:          # a shell already runs for this root and showed itself: never open a second
+                return 0
+            if instance is None:
+                print(BUSY, file=sys.stderr)
+                return 3
+
     def local_factory():
         try:
             # lazy + ImportError: the client-only face pack (dev/face_pack) ships without local_service
@@ -535,6 +614,12 @@ def main(argv=None) -> int:
         has_upload = callable(getattr(choice.service, "upload", None))  # LocalService has none yet: local dictation stays off
         _face.setDictation(_mic, choice.mode in ("local", "remote") and has_upload)
     engine.quit.connect(app.quit)
+    if instance is not None:
+        _show, icon = stow(app, win, tray)
+        server = single_instance.listen(pipe, _show)
+        if type(server) is single_instance.Refused:
+            print(f"single_instance: {server.reason}", file=sys.stderr)
+        icon.show()
     win.show()
     if _face is not None and hotkey_bind is not None:
         available = False
@@ -561,12 +646,18 @@ def main(argv=None) -> int:
         _face.dictChanged.connect(sync_hotkey)
         sync_hotkey()
     code = app.exec()
+    if instance is not None:
+        icon.hide()
+        if type(server) is not single_instance.Refused:
+            server.close()                              # before the locks: a start that finds them free finds no old pipe
     if _face is not None and hotkey_bind is not None:
         _face.dictChanged.disconnect(sync_hotkey)
     if binding is not None and binding.state != "off":  # The binder normally detaches on aboutToQuit; retry if refused.
         binding.detach()
     if lock is not None:
         lock.unlock()
+    if instance is not None:
+        instance.unlock()                               # last: the next start needs the window lock too
     return code
 
 

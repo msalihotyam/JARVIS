@@ -532,7 +532,7 @@ class StaticTests(unittest.TestCase):
 class AstraStyleTests(unittest.TestCase):
     def test_basic_style_after_application_before_engine(self):
         events = mock.Mock()
-        with mock.patch.object(shell, "QGuiApplication", events.app), \
+        with mock.patch.object(shell, "QApplication", events.app), \
                 mock.patch.object(shell, "QQuickStyle", events.style), \
                 mock.patch.object(shell, "QQmlApplicationEngine", events.engine), \
                 mock.patch.object(shell, "build") as build:
@@ -595,7 +595,10 @@ class BusyTests(unittest.TestCase):
                         mock.patch.object(shell, "SERVICE_OFF_SCREEN", False),  # LOCALOFF1 grant: the in-process fallback
                         mock.patch.object(shell.connect.keystore, "default", return_value=self.store()),
                         # WINCLOSE2: never the real build/run/shell.json
-                        mock.patch.object(run_registry, "register", return_value=run_registry.Ok(""))):
+                        mock.patch.object(run_registry, "register", return_value=run_registry.Ok("")),
+                        # WINTRAY2B: the single-instance gate (ROOT/talk lock, pipe, tray) stays off here; its own
+                        # tests are test_wintray2.InstanceTests and test_winclose2 on a temp root
+                        mock.patch.object(shell, "_REAL_APP", type("NoApp", (), {}))):
             patcher.start()
             self.addCleanup(patcher.stop)
 

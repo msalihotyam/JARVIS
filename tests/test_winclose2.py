@@ -160,6 +160,21 @@ class ShellTests(unittest.TestCase):
             self.main([])
             self.register.assert_called_once_with(self.tmp, "shell")
 
+    def test_shell_already_running_shows_it_and_registers_nothing(self):
+        import jarvis.face.single_instance as single_instance
+        running = shell.instance_lock(self.tmp)                 # WINTRAY2: the first shell's one-shell lock
+        self.assertIsNotNone(running)
+        self.addCleanup(running.unlock)
+        for answered, want in ((True, 0), (False, 3)):
+            with self.subTest(answered=answered), mock.patch.object(shell, "_REAL_APP", object), \
+                    mock.patch.object(shell, "START_WAIT_S", 0), \
+                    mock.patch.object(single_instance, "ask", return_value=answered) as ask:
+                code, build, err = self.main([], reached=False)
+                self.assertEqual((code, build.call_count), (want, 0))
+                ask.assert_called_once_with(single_instance.name(self.tmp))
+                self.assertEqual(shell.BUSY in err, not answered)
+                self.register.assert_not_called()
+
     def test_shell_register_refused_still_opens(self):
         self.register.return_value = R.Refused("io", None)
         code, build, err = self.main([])
