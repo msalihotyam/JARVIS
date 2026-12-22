@@ -380,6 +380,38 @@ class OwnedParseTest(unittest.TestCase):
         self.assertEqual(ps.owned_check(spec, "", "scripts/a.py"), [])
         self.assertIsNone(ps._owned("Owned files: none - e.g. and/or (C2).\n"))
 
+    def test_neg_absolute_path_not_owned(self):  # an absolute token is never an owned (repo-relative) path
+        for tok in ("/etc/passwd.py", "//srv/share/x.py", "\\abs\\x.py", "(`/scripts/b.py`)", ".//etc/x.py", "/tests/*.py"):
+            with self.subTest(tok):
+                spec = f"Owned files: scripts/a.py, {tok}.\n"
+                self.assertEqual(ps._owned(spec), ({"scripts/a.py": False}, set()))
+                self.assertEqual(ps.owned_check(spec, "", "scripts/a.py"), [])
+                self.assertIsNone(ps._owned(f"Owned files: {tok}\n"))
+        # it does not own the relative path of the same name either
+        self.assertEqual(ps.owned_check("Owned files: scripts/a.py, /scripts/b.py.\n", "", "scripts/a.py\nscripts/b.py"),
+                         ["changed, not owned: scripts/b.py"])
+
+    def test_neg_bare_slash_and_dot_names_not_owned(self):  # "a / b", ".py files" and "x/.hidden" name no file
+        spec = "Owned files: scripts/a.py / tests/b.py (.py and .md only, jarvis/.hidden).\n"
+        self.assertEqual(ps._owned(spec), ({"scripts/a.py": False, "tests/b.py": False}, set()))
+
+    def test_neg_whitespace_only_line_ends_the_list(self):
+        self.assertEqual(ps._owned("Owned files:\n  scripts/a.py\n  \n  scripts/b.py\n"), ({"scripts/a.py": False}, set()))
+
+    def test_neg_impact_before_any_path_marks_nothing(self):
+        spec = "Owned files: (impact) scripts/a.py\n"
+        self.assertEqual(ps._owned(spec), ({"scripts/a.py": False}, set()))
+        self.assertEqual(ps.owned_check(spec, "", ""), ["owned, unchanged, no UNTOUCHED OWNED line: scripts/a.py"])
+
+    def test_neg_non_md_file_under_reports_still_required(self):  # only a *.md there is the lane report
+        self.assertEqual(ps.owned_check("Owned files: scripts/a.py, build/reports/x.json\n", "", "scripts/a.py"),
+                         ["owned, unchanged, no UNTOUCHED OWNED line: build/reports/x.json"])
+
+    def test_glob_directory_segment(self):  # 'tests/*/*' is a glob, not the literal directory 'tests/*/'
+        spec = "Owned files: tests/*/*\n"
+        self.assertEqual(ps.owned_check(spec, "", "tests/x/y.py"), [])
+        self.assertEqual(ps.owned_check(spec, "", "tests/x/y.py\ntests/x/z/y.py"), ["changed, not owned: tests/x/z/y.py"])
+
     def test_impact_marks_its_own_path(self):
         spec = "Owned files: scripts/a.py, tests/test_a.py (impact) - see docs/b.md (impact); CLAUDE.md.\n"
         self.assertEqual(ps._owned(spec)[0], {"scripts/a.py": False, "tests/test_a.py": True,
