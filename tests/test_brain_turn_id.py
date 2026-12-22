@@ -118,7 +118,9 @@ class AdapterTest(Base):
         self.assertIs(type(self.run_port(entry="in:pc:b00t-000000001")), Reply)
         (_, bare), (_, marked) = self.calls
         self.assertEqual(bare["input"], marked["input"])
-        self.assertEqual(bare["input"], b'{"type": "user", "message": {"role": "user", "content": "packet"}}\n')
+        self.assertEqual(bare["input"], (  # Base pins the clock
+            '{"type": "user", "message": {"role": "user", "content": '
+            '"[Yerel saat: 16.12.2026 17:20 Çarşamba UTC+03:00]\\npacket"}}\n').encode("utf-8"))
 
     def test_hostile_entry_never_reaches_cli_argv_input_or_log(self):  # negative: hostile id
         def check(hostile):
