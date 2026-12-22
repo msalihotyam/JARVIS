@@ -94,7 +94,7 @@ class WorkPreviewTest(_RepoTest):
             with self.subTest(path=path):
                 git, calls = self.recorder()
                 text = self.preview({path: "old CONTENT\n"}, {path: "new CONTENT\nmore CONTENT\n"}, show_all, git)
-                self.assertEqual(text, f"1 dosya, +2 -1\n{path} +2 -1")
+                self.assertEqual(text, f"1 dosya, +2 -1\n{path} +2 -1\n{path}:\n{SECRET_LINE}")
                 self.assertFalse([call for call in calls if call[0] == "cat-file"])
 
     def test_every_protected_name_rule_counts(self):
@@ -277,9 +277,9 @@ class WholeFileRedactionTest(_RepoTest):
         self.assertEqual(self.preview({}, {"x\ny": b"\0"}), f"1 dosya, +0 -0\n{HIDDEN_NAME}\n{HIDDEN_NAME}:\n{SECRET_LINE}")
         self.assertIn("\n\u00e7 d.py:\n+k", self.preview({}, {"\u00e7 d.py": "k\n"}))
 
-    def test_name_flagged_only_as_it_is_shown_hides_that_file_only(self):
+    def test_name_flagged_only_as_it_is_shown_closes_the_commit(self):
         old, new = {"c": ""}, {"c": "", "a.py": "print(1)\n", "bin/token": "hello\n"}
-        expected = f"2 dosya, +2 -0\na.py +1 -0\n{HIDDEN_NAME} +1 -0\na.py:\n+print(1)\n{HIDDEN_NAME}:\n{SECRET_LINE}"
+        expected = f"2 dosya, +2 -0\na.py +1 -0\n{HIDDEN_NAME} +1 -0\na.py:\n{SECRET_LINE}\n{HIDDEN_NAME}:\n{SECRET_LINE}"
         self.assertEqual(self.preview(old, new), expected)
         for form in ("bin/token +0 -0", "bin/token:"):
             with self.subTest(form=form):
@@ -343,6 +343,157 @@ class WholeFileRedactionTest(_RepoTest):
             return SimpleNamespace(flagged=False, text=text.replace("CONTENT", "***"))
         self.assertEqual(self.preview({}, {"a": "CONTENT\n", "b": "y\n"}, silent),
                          f"2 dosya, +2 -0\na +1 -0\nb +1 -0\na:\n{SECRET_LINE}\nb:\n+y")
+
+
+class ClosedCommitTest(_RepoTest):
+    """AC3PREVIEW1FIX2: one protected or hidden name closes the whole commit."""
+
+    # The usual .netrc form: no = or :, so the redactor alone lets it through.
+    LINES = ("machine example.invalid", "login someone", f"{WORD} {VALUE}")
+    BODY = "".join(line + "\n" for line in LINES)
+    PATHS = (".netrc", "talk/state/a.txt", "data/x.txt")
+
+    def check(self, old, new, names, redacts=(show_all, real_redact), trees=0):
+        """Every file: its name line, the counts git gives and the hidden line; nothing of a file is read."""
+        for redact in redacts:
+            git, calls = self.recorder()
+            text = self.preview(old, new, redact, git)
+            stat = [row.split(b"\t")[:2] for row in
+                    self.git("diff-tree", "-r", "--numstat", "--no-renames", REF + "^", REF).splitlines()]
+            stat = [(int(added), int(removed)) for added, removed in stat]
+            self.assertEqual(len(stat), len(names))
+            lines = [f"{len(names)} dosya, +{sum(a for a, _ in stat)} -{sum(r for _, r in stat)}"]
+            lines += [f"{name} +{added} -{removed}" for name, (added, removed) in zip(names, stat)]
+            lines += [line for name in names for line in (name + ":", SECRET_LINE)]
+            self.assertEqual(text.split("\n"), lines)
+            for line in (*self.LINES, VALUE, "CONTENT"):
+                self.assertNotIn(line, text)
+            self.assertEqual([call for call in calls if call[0] == "cat-file"], [])
+            self.assertEqual(len([call for call in calls if call[0] == "ls-tree"]), trees)
+
+    def test_the_fixture_is_only_hidden_by_the_rule(self):
+        text = self.preview({}, {"x.txt": self.BODY})
+        self.assertEqual(text, "1 dosya, +3 -0\nx.txt +3 -0\nx.txt:\n" + "".join(f"+{line}\n" for line in self.LINES)[:-1])
+
+    def test_protected_file_moved_edited_or_split_is_hidden(self):  # CLREV F1
+        edited = self.BODY.replace("someone", "other")
+        for path in self.PATHS:
+            for case, new in (("moved", {"x.txt": self.BODY}), ("edited", {"x.txt": edited}),
+                              ("split", {"x.txt": self.BODY[:40], "y.txt": self.BODY[40:]})):
+                with self.subTest(path=path, case=case):
+                    self.check({path: self.BODY}, new, sorted([path, *new]))
+
+    def test_plain_file_that_becomes_protected_is_hidden(self):
+        self.check({"x.txt": self.BODY}, {".netrc": self.BODY + "more\n"}, [".netrc", "x.txt"])
+
+    def test_copy_of_an_untouched_protected_file_is_hidden(self):
+        for path in self.PATHS:
+            same = {path: self.BODY, "b.py": "CONTENT\n"}
+            for case, old, new, names in (
+                    ("new file", {}, {"b.py": "y\n", "x.txt": self.BODY}, ["b.py", "x.txt"]),
+                    ("over a file", {"x.txt": "CONTENT\n"}, {"x.txt": self.BODY}, ["x.txt"]),
+                    ("old side", {"x.txt": self.BODY}, {"x.txt": "CONTENT 2\n"}, ["x.txt"]),
+                    ("removed", {"x.txt": self.BODY}, {}, ["x.txt"]),
+                    ("mode only", {"x.txt": self.BODY}, {"x.txt": (PROGRAM, self.BODY)}, ["x.txt"])):
+                with self.subTest(path=path, case=case):
+                    self.check({**same, **old}, {**same, **new}, names, trees=1)
+
+    def test_hidden_name_beside_a_harmless_change_closes_the_commit(self):
+        for name in ("x\ny", b"z\xff", f"{WORD}={VALUE}"):
+            with self.subTest(name=name):
+                self.check({"a.py": "x\n"}, {"a.py": "CONTENT\n", name: self.BODY}, ["a.py", HIDDEN_NAME], [real_redact])
+                same = {name: self.BODY}
+                self.check(same, {**same, "a.py": self.BODY}, ["a.py"], [real_redact], trees=1)
+
+    def test_every_file_gets_the_hidden_line(self):
+        old = {".netrc": "CONTENT\n", "gone": "CONTENT\n", "mode": "CONTENT\n"}
+        new = {".netrc": self.BODY, "empty": "", "mode": (PROGRAM, "CONTENT\n")}
+        self.check(old, new, [".netrc", "empty", "gone", "mode"])
+
+    def test_protected_file_that_is_binary_or_a_link_closes_the_commit(self):
+        git, calls = self.recorder()
+        text = self.preview({"a.py": "x\n"}, {"a.py": "CONTENT\n", "data/n.bin": "\0"}, show_all, git)
+        self.assertEqual(text, f"2 dosya, +1 -1\na.py +1 -1\ndata/n.bin\na.py:\n{SECRET_LINE}\ndata/n.bin:\n{SECRET_LINE}")
+        self.assertFalse([call for call in calls if call[0] == "cat-file"])
+        same = {"data/l": (LINK, "CONTENT")}
+        self.check(same, {**same, "a.py": "CONTENT\n", "l": (LINK, "CONTENT")}, ["a.py", "l"], trees=1)
+
+    def test_nothing_is_read_when_the_names_fill_the_preview_exactly(self):
+        git, calls = self.recorder()
+        name = "n" * (PREVIEW_LIMIT - len("2 dosya, +2 -0\n.netrc +1 -0\n +1 -0\n"))
+        self.preview({}, {".netrc": "CONTENT\n", name: "CONTENT\n"}, show_all, git)
+        self.assertEqual({call[0] for call in calls}, {"rev-parse", "diff-tree"})
+
+    def merge(self, old, other, new):
+        """The id of a merge with the tree new and the parents old and other, and the id of other."""
+        self.commit(other)
+        other = self.git("rev-parse", REF).decode().strip()
+        self.commit(old, new)
+        return self.plumb("-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", REF + "^{tree}",
+                          "-p", REF + "^", "-p", other).decode().strip(), other
+
+    def test_protected_file_of_another_parent_closes_a_merge(self):
+        same = {"a.py": "x\n"}
+        for name in (*self.PATHS, "x\ny"):
+            for case, body in (("moved", self.BODY), ("edited", self.BODY.replace("someone", "other"))):
+                with self.subTest(name=name, case=case):
+                    git, calls = self.recorder()
+                    ref, _ = self.merge(same, {**same, name: self.BODY}, {**same, "x.txt": body})
+                    self.assertEqual(build_preview(ref, git, real_redact),
+                                     Preview(f"1 dosya, +3 -0\nx.txt +3 -0\nx.txt:\n{SECRET_LINE}"))
+                    self.assertFalse([call for call in calls if call[0] == "cat-file"])
+
+    def test_merge_without_such_a_path_shows_its_excerpts(self):
+        same = {".netrc": self.BODY, "a.py": "x\n"}
+        ref, other = self.merge(same, {**same, "b.py": "z\n"}, {**same, "b.py": "z\n", "c.py": "w\n"})
+        shown = Preview("2 dosya, +2 -0\nb.py +1 -0\nc.py +1 -0\nb.py:\n+z\nc.py:\n+w")
+        closed = Preview(f"2 dosya, +2 -0\nb.py +1 -0\nc.py +1 -0\nb.py:\n{SECRET_LINE}\nc.py:\n{SECRET_LINE}")
+
+        def gone(_raw):
+            raise OSError("gone")
+
+        def padded(size):  # one more valid entry, so only the size can close the commit
+            return lambda raw: raw + raw.split(b"\0")[0] + b"\0" + b"n" * (size - len(raw) - raw.index(b"\0") - 2) + b"\0"
+        for case, change, expected in (
+                ("as it is", lambda raw: raw, shown), ("raises", gone, closed), ("none", lambda raw: None, closed),
+                ("cut", lambda raw: raw[:-1], closed),
+                ("at the cap", padded(MAX_DIFF_BYTES), shown), ("over the cap", padded(MAX_DIFF_BYTES + 1), closed)):
+            with self.subTest(case):
+                self.assertEqual(build_preview(ref, self.damaged(other, change), show_all), expected)
+
+    def test_commit_without_such_a_path_shows_its_excerpts(self):
+        git, calls = self.recorder()
+        same = {path: self.BODY for path in self.PATHS} | {"x\ny": "k\n", "sub": (SUBMODULE, "1" * 40)}
+        text = self.preview({**same, "a.py": "x\n"}, {**same, "a.py": "y\n", "b.py": "z\n"}, git=git)
+        self.assertEqual(text, "2 dosya, +2 -1\na.py +1 -1\nb.py +1 -0\na.py:\n-x\n+y\nb.py:\n+z")
+        parent = self.git("rev-parse", REF + "^").decode().strip()
+        self.assertEqual([call for call in calls if call[0] == "ls-tree"], [("ls-tree", "-r", "-z", "--full-tree", parent)])
+
+    def test_tree_is_not_read_without_room_for_an_excerpt(self):
+        git, calls = self.recorder()
+        self.preview({}, {f"{n:03}.py": "x\n" for n in range(300)}, show_all, git)
+        self.assertEqual({call[0] for call in calls}, {"rev-parse", "diff-tree"})
+
+    def test_tree_that_cannot_be_read_closes_the_commit(self):
+        self.commit({"k": "k\n", "l": "l\n"}, {"k": "k\n", "l": "l\n", "a.py": "CONTENT\n"})
+        closed = Preview(f"1 dosya, +1 -0\na.py +1 -0\na.py:\n{SECRET_LINE}")
+        shown = Preview("1 dosya, +1 -0\na.py +1 -0\na.py:\n+CONTENT")
+
+        def gone(_raw):
+            raise OSError("gone")
+
+        def padded(size):  # one more valid entry, so only the size can close the commit
+            head = b"100644 blob " + b"1" * 40 + b"\t"
+            return lambda raw: raw + head + b"n" * (size - len(raw) - len(head) - 1) + b"\0"
+        for case, change, expected in (
+                ("as it is", lambda raw: raw, shown), ("raises", gone, closed), ("none", lambda raw: None, closed),
+                ("text", lambda raw: raw.decode(), closed), ("cut", lambda raw: raw[:-1], closed),
+                ("cut in the last entry", lambda raw: raw[:-9], closed), ("only a part", lambda raw: b"x", closed),
+                ("empty entry", lambda raw: raw + b"\0", closed), ("no id", lambda raw: raw.replace(b"blob ", b"blob x"), closed),
+                ("no name", lambda raw: raw.replace(b"\tk", b"\t"), closed),
+                ("at the cap", padded(MAX_DIFF_BYTES), shown), ("over the cap", padded(MAX_DIFF_BYTES + 1), closed)):
+            with self.subTest(case):
+                self.assertEqual(build_preview(REF, self.damaged("ls-tree", change), show_all), expected)
 
 
 if __name__ == "__main__":

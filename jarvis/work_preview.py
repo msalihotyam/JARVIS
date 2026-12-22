@@ -3,7 +3,7 @@
 ``build_preview(ref, git, redact)`` returns a ``Preview`` (file list, line counts,
 excerpt; at most ``PREVIEW_LIMIT`` characters) or a ``Refusal``; it never raises.
 Both callables are passed in: ``git(*args)`` runs one read-only plumbing command
-(``rev-parse``, ``diff-tree``, ``cat-file``) in the repository, returns its stdout
+(``rev-parse``, ``diff-tree``, ``ls-tree``, ``cat-file``) in the repository, returns its stdout
 bytes and raises on failure; ``redact(text)`` returns an object with ``flagged``
 and ``text``. This module opens no file, runs no process and makes no network
 call. Nothing in the running app imports it yet.
@@ -15,9 +15,17 @@ The preview compares the commit with its first parent.
     key name far above it, the other side's lines, bytes already replaced);
   - anything not judged that way (binary, link, submodule, not UTF-8, over the cap,
     unreadable) shows the fixed line instead;
-  - a protected path is listed by name and counts; its content is never read;
-  - a name is judged raw and shown whole or not at all, and then its content is not read;
+  - a name is judged raw and shown whole or not at all;
+  - one protected or hidden name closes the whole commit: no file is read, each keeps
+    its name line with the counts and gets the fixed line. The content may have moved
+    to a plain name, whole, edited or split. A file with the exact content of a
+    protected or hidden-name file of the parent closes the commit too, and so does a
+    parent tree that cannot be read. A merge is judged by the names that differ from
+    each other parent as well;
   - a preview held as a whole shows the fixed line only.
+
+Accepted limit: text that somebody copied by hand from a protected file the commit does
+not touch, and then changed. Only the redaction can judge that.
 """
 
 import re
@@ -41,6 +49,7 @@ _REF = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}"
                   r"|refs/jarvis/checkpoints/[A-Za-z0-9][A-Za-z0-9_-]{0,63}/[0-9]{1,9}")
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _ENTRY = re.compile(rb":([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) [ADMT]")
+_TREE_ENTRY = re.compile(rb"[0-7]{6} (?:blob|commit) ([0-9a-f]{40,64})\t(.+)", re.DOTALL)
 _ABSENT = b"000000"
 _REGULAR = (b"100644", b"100755")
 _HEADER = b"diff --git "
@@ -167,6 +176,34 @@ def _is_protected(name):
     return any(_protected(path) or _ALSO_PROTECTED.search(path) for path in ("/".join(segs), "/".join(opened)))
 
 
+def _closes(name):
+    """A hidden name cannot be told protected or not here, so it counts as protected."""
+    return name == HIDDEN_NAME or _is_protected(name)
+
+
+def _parents_close(git, old, new, files, redact):
+    """True when a file may have the content of a protected or hidden-name file of a parent,
+    or git cannot tell."""
+    try:
+        # The preview's diff does not name a file that only another parent of a merge has.
+        for other in git("rev-parse", new + "^@").decode("ascii").split()[1:]:
+            raw = git("diff-tree", "--raw", "-z", "--no-abbrev", "-r", "--no-renames", other, new)
+            if len(raw) > MAX_DIFF_BYTES or any(_closes(_name(path, redact)) for path in _entries(raw)):
+                return True
+        raw = git("ls-tree", "-r", "-z", "--full-tree", old)
+        if len(raw) > MAX_DIFF_BYTES:
+            return True
+        *entries, rest = raw.split(b"\0")
+        ids = {oid for f in files.values() for _, oid in f.sides}
+        for entry in entries:
+            oid, path = _TREE_ENTRY.fullmatch(entry).groups()
+            if oid in ids and _closes(_name(path, redact)):
+                return True
+        return rest != b""
+    except Exception:
+        return True
+
+
 def _commit(git, spec):
     oid = git("rev-parse", "--verify", spec).strip().decode("ascii")
     if not _OID.fullmatch(oid):
@@ -202,7 +239,8 @@ def build_preview(ref, git, redact):
     try:
         # The ref is resolved once: it may move meanwhile. A first commit has no parent and is refused.
         new = _commit(git, ref + "^{commit}")
-        pair = ("-r", "--no-renames", _commit(git, new + "^1"), new)
+        old = _commit(git, new + "^1")
+        pair = ("-r", "--no-renames", old, new)
         # --raw is --name-status plus the modes and blob ids.
         raw = git("diff-tree", "--raw", "-z", "--no-abbrev", *pair)
         patch = git("diff-tree", "-p", *pair)
@@ -227,13 +265,14 @@ def build_preview(ref, git, redact):
         shown.append((name, f))
         lines.append(name if f.binary else f"{name} +{f.added} -{f.removed}")
         size += len(lines[-1]) + 1
+    # With room for an excerpt the loop above ran to its end, so every name is in shown.
+    closed = size <= PREVIEW_LIMIT and (any(_closes(name) for name, _ in shown) or _parents_close(git, old, new, files, redact))
     for name, f in shown:
         if size > PREVIEW_LIMIT:
             break
-        if _is_protected(name) or not (f.changed or f.binary):
+        if not (closed or f.changed or f.binary):
             continue
-        # A hidden name cannot be told protected or not here, so its content is not read either.
-        part = [name + ":"] + ([SECRET_LINE] if name == HIDDEN_NAME else _excerpt(f, git, redact))
+        part = [name + ":"] + ([SECRET_LINE] if closed else _excerpt(f, git, redact))
         lines += part
         size += sum(len(line) + 1 for line in part)
     text = "\n".join(lines)
