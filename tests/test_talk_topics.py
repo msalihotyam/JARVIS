@@ -61,6 +61,23 @@ class _Case(unittest.TestCase):
             fh.write(data)
 
 
+class _Held:
+    """The file opened by "another program" with share mode 0 (Windows)."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        import ctypes
+        self.api = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.api.CreateFileW.restype = ctypes.c_void_p
+        self.handle = ctypes.c_void_p(self.api.CreateFileW(self.path, 0x80000000, 0, None, 3, 0, None))
+        assert self.handle.value != ctypes.c_void_p(-1).value, ctypes.get_last_error()
+
+    def __exit__(self, *_):
+        self.api.CloseHandle(self.handle)
+
+
 class RefusalTests(_Case):
     def test_empty_or_overlong_title_refused(self):
         store = self.healthy()
@@ -246,9 +263,65 @@ class UnknownTurnTests(_Case):
                     ["in:pc:1", "in:pc:"], [type("S", (str,), {})("in:pc:1")]):
             with self.subTest(repr(bad)):
                 self.refused(store.prune(bad), "bad_entries")
+        hostile = type("H", (), {"__hash__": lambda self: 1 // 0})()
+        self.refused(store.prune([hostile]), "bad_entries")
+        meta = type("M", (type,), {"__eq__": lambda cls, other: 1 // 0, "__hash__": type.__hash__})
+        self.refused(store.prune(meta("L", (list,), {})(["in:pc:1"])), "bad_entries")
         self.assertIsNone(store.topic_of(None))
         self.assertIsNone(store.topic_of(["in:pc:1"]))
         self.assertEqual(store.topic_of("in:pc:1"), "Genel")
+
+
+    def test_caller_owned_lists_may_change_during_the_call(self):
+        """TOPICNEW1FIX2 F2: the store looks at its own copy only."""
+        store = self.healthy()
+        store.bind("in:pc:1")
+        store.bind("in:pc:2")
+        entries = {"in:pc:1"}
+
+        def grow(entry):
+            entries.update(("in:pc:2", "in:pc:%d" % (len(entries) + 9)))
+            return True
+        with mock.patch.object(tt, "KEY_RE", types.SimpleNamespace(fullmatch=grow)):
+            self.assertEqual(store.prune(entries), 1)
+        self.assertEqual((store.topic_of("in:pc:1"), store.topic_of("in:pc:2")), ("Genel", None))
+
+        candidates, projects, real = ["p"], ["p"], tt._load
+
+        def load(*args):
+            candidates.append("q")
+            projects.clear()
+            return real(*args)
+        with mock.patch.object(tt, "_load", load):
+            self.assertEqual(store.apply(chat("a", candidates=candidates), projects).focus, Focus("p", "a"))
+
+    def test_apply_runs_nothing_of_the_caller_under_the_locks(self):
+        """TOPICNEW1FIX2: a caller's object that calls the store back would hang every thread for good."""
+        store, calls = self.healthy(), []
+        store.open("a")
+
+        class Late(Proposal):
+            def __getattribute__(self, name):
+                calls.append((name, store._io.locked()))
+                return super().__getattribute__(name)
+        self.assertEqual(store.apply(Late(Intent.CHAT, "b", ("p",)), ("p",)).focus, Focus("p", "b"))
+        self.assertEqual(sorted(calls), [(name, False) for name in ("candidates", "explicit", "intent", "topic")])
+
+        ran = []
+        nosy = type("N", (), {"__eq__": lambda self, other: ran.append(1), "__hash__": None,
+                              "__class__": property(lambda self: ran.append(1) or Intent)})()
+        for bad, projects in ((chat("c", candidates=(nosy,)), ("p",)), (chat("c", candidates=("p",)), (nosy,)),
+                              (chat("c", candidates=(["p"],)), (["p"],)), (Proposal(nosy, "c"), ())):
+            self.refused(store.apply(bad, projects), "bad_proposal")
+        self.assertEqual((ran, store.focus), ([], Focus("p", "b")))
+
+    def test_apply_without_projects(self):
+        store = self.healthy()
+        plain = FocusState(Focus(None, "Genel"))
+        self.assertEqual(store.apply(chat("a"), None).focus, plain.apply(chat("a"), None).focus)
+        for candidates, projects in ((("p",), None), (iter("p"), ("p",)), (("p",), iter("p"))):
+            self.refused(store.apply(chat("b", candidates=candidates), projects), "bad_proposal")
+        self.assertEqual(store.focus.topic, "a")
 
 
 class SharedFileTests(_Case):
@@ -299,7 +372,7 @@ class SharedFileTests(_Case):
         for thread in threads:
             thread.join()
         again = self.fresh()
-        self.assertEqual((errors, len(again.topics), len(again._state.bound)), ([], 17, 16))
+        self.assertEqual((errors, len(again.topics), len(json.loads(self.raw())["bound"])), ([], 17, 16))
 
     def test_held_file_is_busy_after_a_bounded_wait(self):
         store, naps = self.healthy(), []
@@ -323,11 +396,35 @@ class SharedFileTests(_Case):
             self.refused(store.open("b"), reason)
             self.refused(store.bind("in:pc:1"), reason)
             self.refused(store.prune([]), reason)
-            self.assertEqual((self.raw() == data, store.topics), (True, ("Genel", "a")))
+            self.refused(store.topics, reason)
+            self.assertIs(self.raw() == data, True)
         self.put(good)
-        self.assertEqual(store.open("b").topic, "b")
-        os.unlink(self.path)  # gone is not bad: what this object knows is written again
-        self.assertEqual((store.open("c").topic, self.fresh().topics), ("c", ("Genel", "a", "b", "c")))
+        self.assertEqual((store.topics, store.open("b").topic), (("Genel", "a"), "b"))
+        os.unlink(self.path)  # gone is not bad: an empty store, and no old picture is written back
+        self.assertEqual((store.topics, store.open("c").topic), (("Genel",), "c"))
+        self.assertEqual(self.fresh().topics, ("Genel", "c"))
+
+    def test_reads_see_a_change_made_elsewhere(self):
+        """TOPICNEW1FIX2: no change of its own is needed first, also when only the time of the file differs."""
+        one, two = self.healthy(), self.fresh()
+        one.open("a")
+        one.bind("in:pc:1")
+        self.assertEqual((two.topics, two.topic_of("in:pc:1"), two.same_topic("in:pc:1")), (("Genel", "a"), "a", True))
+        one.open("Genel")
+        self.assertEqual((two.focus.topic, two.same_topic("in:pc:1")), ("Genel", False))
+        data = self.raw().replace(b'"a"', b'"b"')
+        self.put(data)
+        os.utime(self.path, ns=(1, 1))
+        self.assertEqual((two.topics, two.topic_of("in:pc:1")), (("Genel", "b"), "b"))
+
+    def test_own_change_is_seen_when_size_and_time_say_nothing(self):
+        store = self.healthy()
+        with mock.patch.object(tt, "_look", return_value=(1, 1, 1)):
+            self.refused(store.topics, "unreadable")  # no file behind the answer: not an empty store
+        store.open("a")
+        with mock.patch.object(tt, "_look", return_value=(1, 1, 1)):
+            self.assertEqual(store.topics, ("Genel", "a"))
+            self.assertEqual((store.open("b").topic, store.topics), ("b", ("Genel", "a", "b")))
 
     def test_relative_path_stays_in_its_first_folder(self):
         self.addCleanup(os.chdir, os.getcwd())
@@ -354,8 +451,8 @@ class SharedFileTests(_Case):
             path += "t" * (size - len(path))
             store = tt.open_store(path)
             if type(store) is not tt.Refused:
-                self.refused(store.open("a"), "write_failed")
-                self.refused(store.bind("in:pc:1"), "write_failed")
+                self.refused(store.open("a"), "unreadable")
+                self.refused(store.bind("in:pc:1"), "unreadable")
                 self.assertFalse(tt._save(path, {}))
 
     def test_second_spelling_or_stream_of_a_file_refused(self):
@@ -373,16 +470,17 @@ class FileTests(_Case):
     GOOD = {"version": 1, "topics": ["Genel", "a"], "current": 1, "bound": {"in:pc:1": 1}}
 
     def unused(self, reason):
-        """The store starts empty, works in memory and never writes the file."""
+        """Every change and every read is refused or unknown, and the file stays as it is."""
         before = self.raw()
         store = self.store()
-        self.assertEqual((store.problem, store.topics, store.focus), (reason, ("Genel",), Focus(None, "Genel")))
-        self.assertEqual(store.open("yeni").topic, "yeni")
-        self.assertEqual(store.bind("in:pc:9"), "yeni")
-        self.assertIs(store.apply(chat("ev"), ()).action, Action.SWITCH)
+        self.assertEqual(store.problem, reason)
+        for got in (store.topics, store.focus, store.open("yeni"), store.bind("in:pc:1"), store.prune([]),
+                    store.apply(chat("ev"), ())):
+            self.refused(got, reason)
+        self.assertEqual((store.topic_of("in:pc:1"), store.same_topic("in:pc:1")), (None, False))
         self.assertEqual((self.raw() == before, os.listdir(self.dir)), (True, ["topics.json", "topics.json.lock"]))
 
-    def test_corrupt_file_starts_empty_and_is_not_overwritten(self):
+    def test_corrupt_file_is_refused_and_not_overwritten(self):
         for data in (b"", b"{", b"\xff\xfe", b"[" * 100000, b"[]", b"null", '{"a":"\u011f"}'.encode()):
             with self.subTest(data[:9]):
                 self.put(data)
@@ -420,7 +518,7 @@ class FileTests(_Case):
         self.put(json.dumps(self.GOOD).encode())
         opener = mock.mock_open(read_data=b"{")
         with mock.patch.object(tt, "open", opener, create=True):
-            self.store()
+            self.assertEqual(self.store().problem, "corrupt_file")
         opener.return_value.read.assert_called_once_with(tt.MAX_BYTES + 1)
 
     def test_store_full_to_every_cap_loads_again(self):
@@ -441,17 +539,48 @@ class FileTests(_Case):
         with mock.patch.object(tt.os, "lstat", return_value=fake):
             self.assertEqual(self.store().problem, "not_plain_file")
 
-    def test_unreadable_file_is_not_used(self):
+    def held_then_free(self, held):
+        """TOPICNEW1FIX2 F1: refused while the file is held, and the same object works and saves once it is free."""
         self.no_wait()
         self.put(json.dumps(self.GOOD).encode())
-        before = self.raw()
+        tt._STORES.clear()
+        with held():
+            store = self.store()
+            self.unread(store)
+            self.assertIs(self.store(), store)
+        self.assertEqual((self.raw(), self.store() is store), (json.dumps(self.GOOD).encode(), True))
+        self.assertEqual((store.problem, store.topics, store.topic_of("in:pc:1")), (None, ("Genel", "a"), "a"))
+        self.assertEqual((store.bind("in:pc:2"), store.open("z").topic), ("a", "z"))
+        self.assertEqual(store.topics, ("Genel", "a", "z"))
+        os.utime(self.path, ns=(1, 1))
+        with held():
+            self.unread(store)  # the picture it knows may be old now, so it is not shown
+        again = self.fresh()
+        self.assertEqual((again.topics, again.focus.topic, again.topic_of("in:pc:2")), (("Genel", "a", "z"), "z", "a"))
+
+    def unread(self, store):
+        self.assertEqual(store.problem, "unreadable")
+        for got in (store.topics, store.focus, store.open("no"), store.bind("in:pc:9"), store.prune([]),
+                    store.apply(chat("no"), ())):
+            self.refused(got, "unreadable")
+        self.assertEqual((store.topic_of("in:pc:1"), store.same_topic("in:pc:1")), (None, False))
+
+    def test_file_that_cannot_be_read_is_refused_only_while_it_cannot(self):
         for where, name in ((tt, "open"), (tt.os, "lstat")):
             with self.subTest(name):
-                getattr(tt, "_STORES", {}).clear()
-                with mock.patch.object(where, name, side_effect=PermissionError, create=True):
-                    store = self.store()
-                self.assertEqual(store.problem, "unreadable")
-                self.assertEqual((store.open("z").topic, self.raw()), ("z", before))
+                self.held_then_free(lambda: mock.patch.object(where, name, side_effect=PermissionError, create=True))
+
+    def test_file_another_program_holds_is_refused_only_while_it_does(self):
+        """The real thing on Windows: a handle that shares nothing."""
+        if os.name == "nt":
+            self.held_then_free(lambda: _Held(self.path))
+
+    def test_file_gone_between_look_and_read_is_not_an_empty_store(self):
+        self.put(json.dumps(self.GOOD).encode())
+        store = self.store()
+        with mock.patch.object(tt, "open", side_effect=FileNotFoundError, create=True):
+            self.unread(store)
+        self.assertEqual(self.raw(), json.dumps(self.GOOD).encode())
 
     def test_file_held_for_a_moment_is_read_and_written(self):
         """A scanner that has the file open makes one read or replace fail with PermissionError on Windows."""
@@ -476,10 +605,11 @@ class FileTests(_Case):
         store.open("a")
         before = self.raw()
         with mock.patch.object(tt.os, "replace", side_effect=PermissionError):
-            self.refused(store.open("b"), "write_failed")
-            self.refused(store.bind("in:pc:1"), "write_failed")
-            self.refused(store.apply(chat("b"), ()), "write_failed")
-        self.assertEqual((store.topics, store.focus.topic, store._state.bound), (("Genel", "a"), "a", {}))
+            self.refused(store.open("b"), "unreadable")
+            self.refused(store.bind("in:pc:1"), "unreadable")
+            self.refused(store.apply(chat("b", candidates=("p",)), ("p",)), "unreadable")
+        self.assertEqual((store.topics, store.focus), (("Genel", "a"), Focus(None, "a")))
+        self.assertIsNone(store.topic_of("in:pc:1"))
         self.assertEqual((self.raw(), os.listdir(self.dir)), (before, ["topics.json", "topics.json.lock"]))
         self.assertEqual(store.open("b").topic, "b")
 
@@ -492,16 +622,16 @@ class FileTests(_Case):
 
     def test_missing_folder_is_a_failed_write(self):
         store = tt.open_store(os.path.join(self.dir, "none", "topics.json"))
-        self.refused(store.open("a"), "write_failed")
+        self.refused(store.open("a"), "unreadable")
 
 
 class RaceTests(_Case):
     def test_every_change_is_saved_under_the_lock(self):
-        store, held = self.healthy(), []
+        store, held, real = self.healthy(), [], tt._save
 
         def save(path, doc):
             held.append(store._lock.locked() and tt._lock_writer(path) is None)  # thread lock and file lock
-            return True
+            return real(path, doc)
 
         with mock.patch.object(tt, "_save", save):
             store.open("a")
@@ -521,7 +651,7 @@ class RaceTests(_Case):
                     title, entry = "t%d-%d" % (n, i), "in:pc:%d-%d" % (n, i)
                     (store.open(title) if n % 2 else store.apply(chat(title), ()))
                     got[entry] = store.bind(entry)
-                    store.same_topic(entry), store.focus, store.topics  # lock-free readers in between
+                    store.same_topic(entry), store.focus, store.topics  # readers in between
             except Exception as err:
                 errors.append(err)
 
@@ -536,6 +666,40 @@ class RaceTests(_Case):
         for entry, title in got.items():
             again.open(title)
             self.assertIs(again.same_topic(entry), True)
+
+    def test_reader_in_another_setup_never_sees_an_old_or_half_picture(self):
+        """TOPICNEW1FIX2: the phone process reads while the PC process writes: a refusal or a list that only grows."""
+        writer, reader = self.healthy(), self.fresh()
+        titles, done, errors = ("Genel", *("t%d" % i for i in range(20))), threading.Event(), []
+
+        def read():
+            try:
+                last = 1
+                while not done.is_set():
+                    got = reader.topics
+                    if type(got) is tt.Refused:
+                        self.assertEqual(got.reason, "unreadable")
+                        continue
+                    self.assertEqual(got, titles[:len(got)])
+                    self.assertGreaterEqual(len(got), last)
+                    last = len(got)
+            except BaseException as err:
+                errors.append(err)
+
+        threads = [threading.Thread(target=read) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        try:
+            for title in titles[1:]:
+                got = writer.open(title)
+                while got in (tt.Refused("busy"), tt.Refused("unreadable")):  # a reader has the file open
+                    got = writer.open(title)
+                self.assertEqual(got, Focus(None, title))
+        finally:
+            done.set()
+            for thread in threads:
+                thread.join()
+        self.assertEqual((errors, reader.topics), ([], titles))
 
 
 if __name__ == "__main__":
