@@ -1375,5 +1375,213 @@ class DepsSettled(unittest.TestCase):
         self.assertEqual((self.n6 / "held.json").read_text(encoding="utf-8"), "[]")
 
 
+class PaceLine(unittest.TestCase):
+    """N6PACELINE1: a window older than pace.json "days" (line > 100) is open, not unknown."""
+
+    setUp, on, backlog, run_port, states = (LimitedRun.setUp, LimitedRun.on, LimitedRun.backlog,
+                                            LimitedRun.run_port, LimitedRun.states)
+    ports, write_status = LimitedRun.ports, LimitedInputs.status
+
+    def tick(self, line, **status):
+        self.conv = self.root / "build" / "conveyor"
+        self.conv.mkdir(parents=True, exist_ok=True)
+        self.write_status(pace={"mode": "paced", "pace_line": line, "limit_pct": 95}, **status)
+        self.on()
+        self.backlog(n6_deps.Item("A-1"))
+        sit = lambda sid: lr._situation(sid, self.root, sense=lambda: (T, HEALTHY), now=lambda: T)  # noqa: E731
+        stop = lambda sid: lr._stop_check(sid, self.root)  # noqa: E731 - the real 95 % hold
+        return lr.tick(self.root, self.ports(situation=sit, stop=stop)), lr.supervise(sit("A-1"))
+
+    def test_a_line_above_100_starts_the_slice(self):
+        for line in (100, 100.1, 250):
+            with self.subTest(line=line):
+                self.setUp()
+                self.tick(line, usage_pct=2.0)
+                self.assertEqual(self.ran, ["A-1"])
+                self.assertFalse((self.n6 / "held_reason.json").exists())
+
+    def test_an_unknown_line_starts_nothing(self):
+        for line, rule in ((-1, "O23.unknown"), (float("nan"), None), (float("inf"), None),
+                           ("100.1", "pace.unknown_line"), (None, "pace.unknown_line"),
+                           (True, "pace.unknown_line"), ([100], "pace.unknown_line")):
+            with self.subTest(line=line):
+                self.setUp()
+                _, decision = self.tick(line, usage_pct=2.0)
+                self.assertEqual(self.ran, [])
+                if rule:
+                    self.assertEqual(decision.rule_id, rule)
+                self.assertTrue((self.n6 / "held_reason.json").exists())
+
+    def test_usage_95_with_line_100_is_still_paused(self):
+        for line in (100, 250):
+            with self.subTest(line=line):
+                self.setUp()
+                notes, _ = self.tick(line, usage_pct=95.0)
+                self.assertEqual(self.ran, [])
+                self.assertEqual(notes, ["A-1: handed back (n6 pause: quota_line)"])
+                rec = json.loads((self.n6 / "held_reason.json").read_text(encoding="utf-8"))
+                self.assertEqual((rec["slice_id"], rec["reason"]), ("A-1", "n6 pause: quota_line"))
+
+
+class HeldReason(unittest.TestCase):
+    """N6PACELINE1: held_reason.json says once per change why a tick started nothing."""
+
+    setUp, on, backlog, run_port, states = (LimitedRun.setUp, LimitedRun.on, LimitedRun.backlog,
+                                            LimitedRun.run_port, LimitedRun.states)
+    ports, claim_ports, claimed = LimitedRun.ports, ClaimFlow.claim_ports, ClaimFlow.claimed
+    state, answer = ClaimFlow.state, ClaimFlow.answer
+
+    def record(self):
+        path = self.n6 / "held_reason.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def held(self, reason, **kw):
+        """One tick whose stop check pauses with ``reason``."""
+        return lr.tick(self.root, self.ports(stop=lambda *a, **k: V("PAUSE", reason), **kw))
+
+    def ready(self, *items):
+        self.on()
+        self.backlog(*(items or (n6_deps.Item("A-1"),)))
+
+    def test_written_once_and_again_only_on_another_reason(self):
+        self.ready()
+        self.assertEqual(self.held("one"), ["A-1: handed back (n6 pause: one)"])
+        first = {"at": 1000.0, "slice_id": "A-1", "reason": "n6 pause: one"}
+        self.assertEqual(self.record(), first)
+        self.clock = 2000.0
+        with mock.patch.object(lr, "_put", wraps=lr._put) as put:
+            self.held("one")
+        self.assertNotIn("held_reason.json", [c.args[0].name for c in put.call_args_list])
+        self.assertEqual(self.record(), first)
+        self.held("two")
+        self.assertEqual(self.record(), {"at": 2000.0, "slice_id": "A-1", "reason": "n6 pause: two"})
+
+    def test_the_same_reason_for_another_slice_is_a_change(self):
+        self.ready()
+        lr._put(self.n6 / "held_reason.json", {"at": 1.0, "slice_id": "C-4", "reason": "n6 pause: one"})
+        self.held("one")
+        self.assertEqual(self.record(), {"at": 1000.0, "slice_id": "A-1", "reason": "n6 pause: one"})
+
+    def test_a_failing_write_changes_nothing(self):
+        self.ready()
+        real = lr._put
+
+        def put(path, data):
+            if path.name == "held_reason.json":
+                raise OSError("disk full")
+            return real(path, data)
+
+        snap = self.states()
+        with mock.patch.object(lr, "_put", put):
+            self.assertEqual(self.held("one"), ["A-1: handed back (n6 pause: one)"])
+        self.assertEqual(self.states(), snap)
+        self.assertIsNone(self.record())
+        (self.n6 / "held_reason.json").mkdir()  # and a real one: the target is a directory
+        self.assertEqual(self.held("one"), ["A-1: handed back (n6 pause: one)"])
+        self.assertEqual(self.states(), snap)
+        lr.tick(self.root, self.ports())
+        self.assertEqual(self.ran, ["A-1"])  # and the next tick starts it
+
+    def test_a_damaged_record_is_written_again(self):
+        good = {"at": 1.0, "slice_id": "A-1", "reason": "n6 pause: one"}
+        odd = [json.dumps({**good, **kw}).encode() for kw in (
+            {"at": 1}, {"at": "1"}, {"at": True}, {"at": None}, {"at": float("nan")}, {"at": 10**400},
+            {"slice_id": ["A-1"]}, {"reason": None}, {"extra": 1})]
+        for raw in (b"", b"{", b"{}", b"null", b"[7]", b"\xff", b"[" * 200_000, *odd):
+            with self.subTest(raw=raw[:60]):
+                self.setUp()
+                self.ready()
+                (self.n6 / "held_reason.json").write_bytes(raw)
+                self.held("one")
+                self.assertEqual(self.record(), {**good, "at": 1000.0})
+
+    def test_a_started_slice_writes_nothing(self):
+        self.ready()
+        lr.tick(self.root, self.ports())
+        self.assertEqual(self.ran, ["A-1"])
+        self.assertIsNone(self.record())
+
+    def test_a_started_slice_writes_nothing_although_another_row_waits(self):
+        self.ready(n6_deps.Item("A-1"), n6_deps.Item("C-4"))
+        lr.tick(self.root, self.ports())
+        self.assertEqual((self.ran, self.state("C-4")), (["A-1"], "pending"))
+        self.assertIsNone(self.record())
+
+    def test_a_run_whose_bookkeeping_failed_is_not_a_hand_back(self):
+        self.ready()
+        with mock.patch.object(n6_deps, "record", side_effect=OSError("x")):
+            notes = lr.tick(self.root, self.ports())
+        self.assertEqual(self.ran, ["A-1"])
+        self.assertIn("A-1: ran; bookkeeping failed (OSError)", notes)
+        self.assertIsNone(self.record())
+
+    def test_nothing_is_written_without_a_pending_t1_row(self):
+        self.ready(n6_deps.Item("B-2"), n6_deps.Item("INT-3", is_int=True))
+        self.assertEqual(self.held("one"), [])
+        self.assertIsNone(self.record())
+
+    def test_a_row_flagged_int_is_not_waited_for(self):
+        self.ready(n6_deps.Item("A-1", is_int=True))  # INT by its flag, not by its name
+        lr.tick(self.root, self.ports())
+        self.assertEqual((self.ran, self.record()), ([], None))
+
+    def test_a_waiting_row_that_is_not_t1_is_not_named(self):
+        self.ready(n6_deps.Item("B-2"), n6_deps.Item("B-3", ("B-2",)), n6_deps.Item("A-1", ("B-2",)))
+        lr.tick(self.root, self.ports())
+        self.assertEqual((self.ran, self.record()["slice_id"]), ([], "A-1"))
+
+    def test_a_waiting_claim_with_unreadable_rows_is_said_without_a_slice(self):
+        self.claimed()
+        (self.n6 / "deps.json").write_bytes(b"{")
+        self.assertEqual(lr.tick(self.root, self.claim_ports()), ["A-1: claim pending"])
+        self.assertEqual(self.record(), {"at": 1000.0, "slice_id": None, "reason": "A-1: claim pending"})
+
+    def test_a_row_that_waits_on_another_is_named_with_its_reason(self):
+        self.ready(n6_deps.Item("B-2"), n6_deps.Item("A-1", ("B-2",)))
+        notes = lr.tick(self.root, self.ports())
+        rec = self.record()
+        self.assertEqual((self.ran, rec["slice_id"]), ([], "A-1"))
+        self.assertTrue(any(rec["reason"] in n and "A-1" in n for n in notes), (rec, notes))
+
+    def test_a_general_hold_names_the_first_pending_t1_row(self):
+        rows = [n6_deps.Item(f"B-{i}") for i in range(300)]  # a real-size backlog
+        self.ready(*rows, n6_deps.Item("INT-3", is_int=True), n6_deps.Item("A-1"), n6_deps.Item("C-4"))
+        with mock.patch.object(n6_lease, "acquire", return_value=None):
+            self.assertEqual(lr.tick(self.root, self.ports())[-1], "lease held: nothing started")
+        self.assertEqual(self.record(), {"at": 1000.0, "slice_id": "A-1", "reason": "lease held: nothing started"})
+
+    def test_an_unreadable_backlog_is_said_without_a_slice(self):
+        self.on()
+        (self.n6 / "deps.json").write_bytes(b"{")
+        notes = lr.tick(self.root, self.ports())
+        rec = self.record()
+        self.assertIsNone(rec["slice_id"])
+        self.assertIn(rec["reason"], "; ".join(notes))
+        self.assertTrue(rec["reason"])
+
+    def test_a_raising_tick_is_said(self):
+        self.ready()
+        with mock.patch.object(lr, "_step", side_effect=KeyError("x")):
+            self.assertEqual(lr.tick(self.root, self.ports()), ["n6 held: KeyError"])
+        self.assertEqual(self.record(), {"at": 1000.0, "slice_id": "A-1", "reason": "n6 held: KeyError"})
+
+    def test_a_raising_tick_is_said_when_no_row_is_known(self):
+        self.on()
+        with mock.patch.object(lr, "_step", side_effect=KeyError("x")):
+            lr.tick(self.root, self.ports())
+        self.assertEqual(self.record(), {"at": 1000.0, "slice_id": None, "reason": "n6 held: KeyError"})
+
+    def test_a_refused_claim_and_a_waiting_claim(self):
+        claim = self.claimed()
+        self.assertEqual(lr.tick(self.root, self.claim_ports()), ["A-1: claim pending"])
+        self.assertIsNone(self.record())  # nothing else waits
+        self.backlog(n6_deps.Item("C-4"))
+        lr.tick(self.root, self.claim_ports())
+        self.assertEqual(self.record(), {"at": 1000.0, "slice_id": "C-4", "reason": "A-1: claim pending"})
+        self.answer(claim, "refused", "overlap")
+        self.assertEqual(lr.tick(self.root, self.claim_ports()), ["A-1: handed back (overlap)"])
+        self.assertEqual(self.record(), {"at": 1000.0, "slice_id": "A-1", "reason": "overlap"})
+
+
 if __name__ == "__main__":
     unittest.main()

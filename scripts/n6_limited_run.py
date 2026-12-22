@@ -40,6 +40,10 @@ N6DEPDONE1: each tick records the pending deps.json rows whose lane the conveyor
 itself finished well as done (``_settle_pending``; their ids in build/n6/settled.json);
 every other waiting row stays pending, and ``_held_notes`` says why whenever that
 changed (last set in build/n6/held.json).
+
+N6PACELINE1: a pacing line above 100 (the window is older than pace.json "days") counts
+as 100, and a tick that hands a slice back or starts nothing although a T1 row is pending
+leaves its reason in build/n6/held_reason.json, written once per change (``_tell``).
 """
 
 from __future__ import annotations
@@ -193,16 +197,69 @@ def tick(root: Path | str, ports: Ports) -> list[str]:
     claim = (n6 / "claim.json").exists()  # an open claim settles even with the switch off
     if not claim and not switch_on(root):
         return []  # OFF: zero N6 actions
+    why = _Why()
     try:
-        notes = _settle(root, n6, ports) if claim else _step(root, n6, ports)
+        notes = _settle(root, n6, ports, why) if claim else _step(root, n6, ports, why)
     except Exception as exc:
         notes = [f"n6 {'claim ' if claim else ''}held: {type(exc).__name__}"]
+        why = _Why(notes[0], sure=True)
+    _tell(n6, ports, why)
     if ports.page is not None:
         try:
             ports.page(n6 / "notify.json")
         except Exception as exc:
             notes.append(f"page failed: {type(exc).__name__}")
     return notes
+
+
+@dataclass
+class _Why:
+    """N6PACELINE1: why this tick started nothing; reason None = it did, or nothing was asked."""
+    reason: str | None = None
+    slice_id: str | None = None
+    sure: bool = False  # said even when no pending T1 row is found: the tick could not read them
+
+    def hold(self, reason: str) -> str:
+        """Nothing started for a reason that is no single slice's; the note is the reason."""
+        self.reason, self.slice_id = reason, None
+        return reason
+
+    def back(self, sid: str, reason: str) -> str:
+        """``sid`` handed back; the note."""
+        self.reason, self.slice_id = reason, sid
+        return f"{sid}: handed back ({reason})"
+
+
+def _pending_t1(n6: Path, ports: Ports) -> str | None:
+    """The first pending deps.json row N6 could take. Raises when deps.json is unreadable."""
+    rows = n6_deps._read(n6 / "deps.json")  # pyright: ignore[reportPrivateUsage]
+    return next((str(r["id"]) for r in rows if r["state"] == "pending" and r["int"] is not True
+                 and _takes(ports, str(r["id"]), set())), None)
+
+
+def _tell(n6: Path, ports: Ports, why: _Why) -> None:
+    """N6PACELINE1: ``why`` as build/n6/held_reason.json {"at", "slice_id", "reason"}, written only
+    when the slice or the reason changed ("at" = epoch s of that change). A damaged last record is
+    written again; no failure here ever reaches the tick."""
+    if why.reason is None:
+        return
+    path, sid, sure = n6 / "held_reason.json", why.slice_id, why.sure
+    try:
+        if sid is None:
+            try:
+                sid = _pending_t1(n6, ports)
+            except Exception:  # noqa: BLE001 - the rows cannot be known: say the reason anyway
+                sure = True
+            if sid is None and not sure:
+                return  # nothing waits: nothing is held
+        last = _read_json(path)
+        if isinstance(last, dict) and set(last) == {"at", "slice_id", "reason"} \
+                and type(last["at"]) is float and math.isfinite(last["at"]) \
+                and (last["slice_id"], last["reason"]) == (sid, why.reason):
+            return
+        _put(path, {"at": float(_now(ports, time.time())), "slice_id": sid, "reason": why.reason})
+    except Exception:  # noqa: BLE001 - evidence only, never a tick failure
+        return
 
 
 def _is_t1(tier: object) -> bool:
@@ -381,54 +438,61 @@ def _held_notes(n6: Path, held: tuple[tuple[str, str], ...]) -> list[str]:
     return lines
 
 
-def _step(root: Path | str, n6: Path, ports: Ports) -> list[str]:
+def _step(root: Path | str, n6: Path, ports: Ports, why: _Why) -> list[str]:
     lease_path, deps = n6 / "lease.json", n6 / "deps.json"
     held = "n6 held: clock or ttl_s not finite and positive"  # a NaN lease poisons all
     t0 = ports.now()
     if _expires(t0, ports.ttl_s) is None:
-        return [held]
+        return [why.hold(held)]
     sync_backlog(root, deps, t0)  # raises on an unreadable backlog/deps: tick notes it, no pick
     refused = _stopped(n6)
     if refused:
-        return [refused]
+        return [why.hold(refused)]
     if n6_lease.live_slices(lease_path, t0) != frozenset():
-        return ["lease held: nothing started"]
+        return [why.hold("lease held: nothing started")]
     pick = n6_deps.pick(deps, ports.verify)  # read-only: nothing is marked before the lease
     notes = list(pick.attention)
     if pick.held_all:  # an unreadable deps.json says nothing about its rows
+        why.hold("; ".join(notes))
         return notes
     ints = {str(e["id"]) for e in n6_deps._read(deps) if e["int"] is True}  # pyright: ignore[reportPrivateUsage]
     cands = [s for s, _ in pick.start if _takes(ports, s, ints) and not _conveyor_has(root, s)]
-    notes += _held_notes(n6, _waiting(root, pick, cands))
+    waiting = _waiting(root, pick, cands)
+    notes += _held_notes(n6, waiting)
     if not cands:
+        why.hold("no startable row")
+        for wid, text in waiting:
+            if _takes(ports, wid, ints):
+                why.slice_id, why.reason = wid, text
+                break
         return notes
     sid = cands[0]
     t1 = ports.now()  # fresh: picking and verify may have taken a while
     if _expires(t1, ports.ttl_s) is None:
-        return [*notes, held]
+        return [*notes, why.hold(held)]
     lease = n6_lease.acquire(lease_path, OWNER, sid, ports.ttl_s, t1)
     if lease is None:
-        return [*notes, "lease held: nothing started"]
+        return [*notes, why.hold("lease held: nothing started")]
     ran = marked = kept = False
     try:
         stopped = _consult(n6, ports, sid, t0)  # a raising evaluator lands in except: handed back
         if stopped:
-            return [*notes, stopped]
+            return [*notes, why.back(sid, stopped)]
         decision = supervise(ports.situation(sid), n6_dir=n6, slice_id=sid)
         if decision.constraint != "any":  # N6 lanes are Claude: non_claude_only holds too
-            return [*notes, f"{sid}: handed back ({decision.rule_id})"]
+            return [*notes, why.back(sid, decision.rule_id)]
         if not switch_on(root):
-            return [*notes, f"{sid}: handed back (switch off)"]
+            return [*notes, why.back(sid, "switch off")]
         # Under the lease the conveyor cannot start sid (it skips a live lease and holds
         # the lease lock while it dispatches), so this check and the mark are race-free.
         if _conveyor_has(root, sid):
-            return [*notes, f"{sid}: handed back (conveyor has it)"]
+            return [*notes, why.back(sid, "conveyor has it")]
         if not n6_lease.check(lease_path, lease, ports.now()):
-            return [*notes, f"{sid}: handed back (lease lost)"]
+            return [*notes, why.back(sid, "lease lost")]
         got = n6_next(n6, ports.verify, allow=lambda s: s == sid, limit=1)
         notes += [a for a in got.attention if a not in notes]
         if sid not in {s for s, _ in got.start}:
-            return [*notes, f"{sid}: handed back (not startable)"]
+            return [*notes, why.back(sid, "not startable")]
         marked = True
         status = ports.run(sid, lease)
         ran = True
@@ -450,8 +514,8 @@ def _step(root: Path | str, n6: Path, ports: Ports) -> list[str]:
         else:
             notes.append(f"{sid}: no verdict ({str(status)[:40]})")
     except Exception as exc:
-        what = "ran; bookkeeping failed" if ran else "handed back"
-        notes.append(f"{sid}: {what} ({type(exc).__name__})")
+        what = type(exc).__name__
+        notes.append(f"{sid}: ran; bookkeeping failed ({what})" if ran else why.back(sid, what))
         if marked and not ran:  # N6-WIRE2FIX2: a raising runner never strands it started
             try:
                 n6_deps.hand_back(deps, sid)
@@ -487,7 +551,7 @@ def _drop(*paths: Path) -> None:
             p.unlink()
 
 
-def _settle(root: Path | str, n6: Path, ports: Ports) -> list[str]:
+def _settle(root: Path | str, n6: Path, ports: Ports, why: _Why) -> list[str]:
     """The open claim: wait for the conveyor's answer, hand a refused or expired one back
     to pending, record a started one's verdict once the conveyor's lane has finished."""
     claim_path, res_path = n6 / "claim.json", n6 / "claim_result.json"
@@ -510,20 +574,20 @@ def _settle(root: Path | str, n6: Path, ports: Ports) -> list[str]:
         with n6_lease._locked(lease_path) as got:  # pyright: ignore[reportPrivateUsage]
             if not got or result() is not None or n6_lease.check(lease_path, lease, ports.now()) \
                     or _conveyor_has(root, sid):
-                return [f"{sid}: claim pending"]
+                return [why.hold(f"{sid}: claim pending")]
             n6_deps.hand_back(deps, sid)
             _drop(claim_path)
-        return [f"{sid}: handed back (claim expired)"]
+        return [why.back(sid, "claim expired")]
     if res.get("state") != "started":
         n6_deps.hand_back(deps, sid)
         n6_lease.release(lease_path, lease, ports.now())
         _drop(claim_path, res_path)
-        return [f"{sid}: handed back ({str(res.get('reason'))[:60]})"]
+        return [why.back(sid, str(res.get('reason'))[:60])]
     n6_lease.release(lease_path, lease, ports.now())  # started: the lane is the conveyor's now
     lanes = json.loads((Path(root) / "build" / "conveyor" / "lanes.json").read_text(encoding="utf-8"))
     ln = lanes.get(sid) if isinstance(lanes, dict) else None
     if isinstance(ln, dict) and not ln.get("finished"):
-        return [f"{sid}: running"]
+        return [why.hold(f"{sid}: running")]
     notes: list[str] = []
     if not isinstance(ln, dict):
         # N6-WIRE2FIX3: the started lane's entry is gone (pruned/removed): finished, verdict
@@ -618,6 +682,10 @@ def _situation(sid: str, root: Path | str = ROOT, sense: Callable[[], object] = 
     pace, mem = st.get("pace"), st.get("memory")
     used, line = st.get("usage_pct"), pace.get("pace_line") if isinstance(pace, dict) else None
     free = mem.get("free_gb") if isinstance(mem, dict) else None
+    # N6PACELINE1: the line is elapsed time / pace.json "days"; past those days the whole week is
+    # open. The 95 % hold (n6_stop) and the conveyor's own limit bind as before.
+    if _num(line):
+        line = min(line, 100)  # pyright: ignore[reportArgumentType]
     # N6BURN1: full_burn has no pacing line by design; its line is the conveyor's own
     # limit_pct hold (which still binds there). Anything else missing -> unknown_line.
     if not _num(line) and isinstance(pace, dict) and pace.get("mode") == "full_burn":
@@ -667,20 +735,21 @@ def _stopped(n6: Path) -> str | None:
 
 
 def _consult(n6: Path, ports: Ports, sid: str, t0: float) -> str | None:
+    """Why the stop check hands ``sid`` back; None = it may start."""
     if ports.stop is None:
         return None
     v = ports.stop(sid)
     if not isinstance(v, n6_stop.Verdict):
-        return f"{sid}: handed back (n6 stop check: no verdict)"
+        return "n6 stop check: no verdict"
     if v.decision == n6_stop.CONTINUE:
         return None
     if v.decision == n6_stop.PAUSE:
-        return f"{sid}: handed back (n6 pause: {v.reason})"
+        return f"n6 pause: {v.reason}"
     if v.decision == n6_stop.STOP:
         _put(n6 / "stop.json", {"id": secrets.token_hex(8), "slice_id": sid, "reason": v.reason,
                                 "at": _now(ports, t0)})
-        return f"{sid}: handed back (n6 stop: {v.reason})"
-    return f"{sid}: handed back (n6 stop check: no verdict)"
+        return f"n6 stop: {v.reason}"
+    return "n6 stop check: no verdict"
 
 
 def _opened_at(root: Path) -> datetime | None:
