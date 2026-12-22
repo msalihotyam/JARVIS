@@ -14,12 +14,12 @@ The conveyor's FINAL verdict (kit: "the conveyor's final accept/block verdict") 
 a lane that finished PASS is a block when a chained check it started (ledger ``chain`` event,
 src == lane) finished blocked, as CDX-N6-01 overrode N6-01. N6 applies the same chain rule.
 A row is final, so a finished PASS lane whose slice declares a chain passes only when that whole
-chain is through: with INT in it, when its newest landing step has landed; without INT, when the
-newest lane of every declared step finished PASS. In every other moment it waits, unless a chained
-check already blocks it. A landing is not the verdict: a review chained after it counts like any
-other, and a lane of the single-review trial (a "tekinc" field on its chain events) waits until its
-CLREV and its CDX both passed, for ever when the trial never samples it. A lane whose declared chain
-is not known always waits; a chain the conveyor refused waits until the work lands. A block row says
+chain is through: the newest lane of every declared review finished PASS and, with INT in it, its
+newest landing step has landed. In every other moment it waits, unless a chained check already blocks
+it. A lane of the single-review trial (a "tekinc" field on its chain events) waits until its CLREV and
+its CDX both passed, for ever when the trial never samples it. A lane whose declared chain is not known
+always waits; a chain the conveyor refused waits until the work lands. A lane handed to a REBASE lane
+gets no row (that lane brings it), unless a check chained before that blocks it. A block row says
 "blocked at its first finish": it stays as written, although the conveyor's heal() may turn that
 lane to PASS later.
 
@@ -150,7 +150,7 @@ def _declared(conveyor: Path, read: Callable[[Path], str]) -> dict[str, tuple[st
                 if type(lane) is not str:
                     continue  # it names no lane
                 chain = (tuple(cast(list[str], steps)) if isinstance(steps, list)
-                         and all(type(step) is str and step for step in cast(list[Any], steps)) else None)
+                         and all(type(step) is str and step.strip() for step in cast(list[Any], steps)) else None)
                 found[lane] = chain if found.get(lane, chain) == chain else None
     return found
 
@@ -240,8 +240,6 @@ def _step_is_final(snap: Snapshot, step: str, child_id: str, pushed: set[str]) -
         return True
     if step == "TRAIN-PARKED":  # a parked train that reads GREEN is a contradiction: wait
         return status != "GREEN"
-    if step == "REBASE":  # its work still has to land through the new lane's own steps
-        return type(status) is str and status in BLOCK
     if step in ("INT", "INT-RERUN"):  # a GREEN INT that lost its fast-forward gets a rerun
         return status != "GREEN" or (type(sha) is str and sha in pushed)
     return False  # queued or riding; a red or invalid train is rebuilt from the same members
@@ -250,15 +248,16 @@ def _step_is_final(snap: Snapshot, step: str, child_id: str, pushed: set[str]) -
 def chain_index(snap: Snapshot) -> dict[str, list[str]]:
     """src lane -> its chained child ids in event order, built in one pass over the events
     (DETOX-N6SHADOWDIAG1: a scan per lane was O(lanes x events) and ran past the 120 s kill).
-    A lane's newest landing step decides alone, also when its REBASE lane or INT took that step.
+    A lane's newest landing step decides alone, also when its INT took that step.
     While the step is not final the child is "<step> <id>": a lane id has no space, so that child
-    stays pending and no KPI row is written, for a row is written once and never corrected. A
-    refused chain (its checks may be only half done) waits the same way until a landing step, and
-    so does a finished PASS lane while its declared chain is unknown ("chain unknown") or not
-    through ("declared chain"), or its trial's other review has not passed ("second review")."""
+    stays pending and no KPI row is written, for a row is written once and never corrected. The
+    other waits have the same form: "refused chain" (until a landing step), "chain unknown",
+    "declared chain", "second review" and, for ever, "handed to <REBASE lane>": a REBASE ends the
+    lane's own story, later steps are not read."""
     index: dict[str, list[str]] = {}
     newest: dict[str, tuple[str, str]] = {}  # lane -> its newest landing step and that step's id
-    carried: dict[str, list[str]] = {}  # REBASE lane or INT -> the lanes whose work it carries
+    carried: dict[str, list[str]] = {}  # INT -> the lanes whose work it carries
+    handed: set[str] = set()  # lanes whose work a REBASE lane took
     pushed: set[str] = set()
     refused: dict[str, None] = {}
     checks: dict[tuple[str, str], str] = {}  # (lane, review step) -> its newest child
@@ -270,7 +269,7 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
             pushed.add(sha)
         if event.get("event") == "chain_refused" and isinstance(src, str):
             refused[src] = None
-        if event.get("event") != "chain" or not isinstance(src, str):
+        if event.get("event") != "chain" or not isinstance(src, str) or src in handed:
             continue
         if step not in _LANDING_STEPS:
             checks[src, str(step)] = child_id
@@ -281,14 +280,17 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
         lanes = list(dict.fromkeys(m for lane in src_lanes(event) for m in (lane, *carried.get(lane, []))))
         if "tekinc" in event:
             trial.update(lanes)
-        newest.update(dict.fromkeys(lanes, (str(step), child_id)))
-        if not str(step).startswith("TRAIN"):
+        newest.update({lane: (str(step), child_id) for lane in lanes if lane not in handed})
+        if step == "REBASE":
+            handed.update(lanes)
+        elif not str(step).startswith("TRAIN"):
             carried[child_id] = lanes
     for lane, (step, child_id) in newest.items():
         if _step_is_final(snap, step, child_id, pushed):
             index.setdefault(lane, []).append(child_id)
         elif not _blocked_child(snap, lane, index):  # a blocked check decides, whatever lands
-            index.setdefault(lane, []).append(f"{step} {child_id}")
+            index[lane] = ([f"handed to {child_id}"] if step == "REBASE"
+                           else [*index.get(lane, []), f"{step} {child_id}"])
     for lane in refused:
         if (lane not in newest and snap.lanes.get(lane, {}).get("status") not in tuple(BLOCK)
                 and not _blocked_child(snap, lane, index)):
@@ -298,18 +300,15 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
             continue
         steps = () if lane.startswith(_CHILD) else snap.declared.get(lane)
         step, child_id = newest.get(lane, ("", ""))
-        if steps is None:
-            index.setdefault(lane, []).append("chain unknown")
-            continue
-        if "INT" in steps:  # GREEN by name: an INT may end neither GREEN nor blocked; not pushed waits above
-            through = step == "TRAIN-LANDED" or (
-                step in ("INT", "INT-RERUN") and snap.lanes.get(child_id, {}).get("status") == "GREEN")
-        else:
-            through = all(_passed(snap, checks.get((lane, name), "")) for name in steps)
-        if not through:
-            index.setdefault(lane, []).append("declared chain")
-        elif lane in trial and not all(_passed(snap, checks.get((lane, name), "")) for name in ("CLREV", "CDX")):
-            index.setdefault(lane, []).append("second review")
+        # GREEN by name: an INT may end neither GREEN nor blocked; not pushed waits above
+        landed = step == "TRAIN-LANDED" or (
+            step in ("INT", "INT-RERUN") and snap.lanes.get(child_id, {}).get("status") == "GREEN")
+        through = {name for name in ("CLREV", "CDX", *(steps or ()))
+                   if (landed if name == "INT" else _passed(snap, checks.get((lane, name), "")))}
+        wait = ("chain unknown" if steps is None else "declared chain" if not through.issuperset(steps)
+                else "second review" if lane in trial and not through.issuperset(("CLREV", "CDX")) else "")
+        if wait:
+            index.setdefault(lane, []).append(wait)
     return index
 
 
@@ -361,7 +360,7 @@ def conveyor_verdict(snap: Snapshot, lane: str, *,
         return "excluded", "lane has not finished"
     pending = _pending_child(snap, lane, chains)
     if pending:
-        return "excluded", f"chained check {pending} pending"
+        return "excluded", pending if pending.startswith("handed to ") else f"chained check {pending} pending"
     if (type(status) is not str or status in EXCLUDED or status in _LATE
             or (status != "PASS" and status not in BLOCK)):
         return "excluded", f"status {status} is not judged in the shadow stage"

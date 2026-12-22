@@ -177,7 +177,8 @@ class ReplayTest(unittest.TestCase):
     def test_sibling_redispatch_and_redispatch_without_refinish(self) -> None:
         script = [("finish", "A", "PASS"), ("chain", "A", "C1"), ("chain", "A", "C2"),
                   ("finish", "C1", "BLOCKED"), ("dispatch", "C1", None), ("finish", "C2", "PASS"),
-                  ("finish", "CLREV-G", "PASS"), ("dispatch", "CLREV-G", None)]
+                  ("finish", "CLREV-G", "PASS"), ("dispatch", "CLREV-G", None),
+                  ("finish", "G", "PASS"), ("dispatch", "G", None), ("finish", "H", "BLOCKED"), ("dispatch", "H", None)]
         lines = []
         for i, (kind, lane, extra) in enumerate(script):
             ev: dict[str, object] = {"ts": f"2026-11-02T00:00:{i:02d}", "event": kind}
@@ -185,8 +186,9 @@ class ReplayTest(unittest.TestCase):
                       {"lane": lane, **({"status": extra} if extra else {})})
             lines.append(json.dumps(ev) + "\n")
         (self.root / "build" / "conveyor" / "events.jsonl").write_text("".join(lines), encoding="utf-8")
-        (self.root / "build" / "reports" / "CLREV-G.md").write_text(REPORTS["A"], encoding="utf-8")
-        by = {r["lane"]: r for r in rp.replay(self.root, head={"A": SHA["a"], "CLREV-G": SHA["a"]}.get)["records"]}
+        for lane in ("CLREV-G", "G", "H"):
+            (self.root / "build" / "reports" / f"{lane}.md").write_text(REPORTS["A"], encoding="utf-8")
+        by = {r["lane"]: r for r in rp.replay(self.root, head=dict.fromkeys(("A", "CLREV-G", "G", "H"), SHA["a"]).get)["records"]}
         # C1 blocked, then was redispatched before its sibling C2 finished (the decision point):
         # at that point C1 is unfinished, so the conveyor itself waits on it - not comparable.
         self.assertEqual(by["A"]["conveyor"], {"verdict": "excluded", "reason": "chained check C1 pending"})
@@ -194,6 +196,10 @@ class ReplayTest(unittest.TestCase):
         redone = by["CLREV-G"]  # a check lane, so its PASS is judged without a chain event
         self.assertEqual((redone["verdict"], redone["class"].endswith("lane redispatched after this finish")),
                          ("unprovable", True))
+        # an ordinary source lane: its PASS has no known chain in a history, its block does not need one
+        self.assertEqual(by["G"]["conveyor"], {"verdict": "excluded", "reason": "chained check chain unknown pending"})
+        self.assertEqual((by["H"]["conveyor"]["verdict"], by["H"]["class"].endswith("lane redispatched after this finish")),
+                         ("block", True))
 
     def test_a_chain_recorded_after_the_decision_point_stays_invisible(self) -> None:
         script = [("finish", "Q", "PASS"), ("chain", "Q", "CLREV-Q"), ("dispatch", "CLREV-Q", None)]

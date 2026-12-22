@@ -849,21 +849,68 @@ class TrainReadyTests(unittest.TestCase):
                 self.assert_pending(self.judge(*ride[:count], **lanes), child)
         self.assert_blocked(self.judge(*ride, parked, **lanes), "T2")
 
-    def test_neg_rebased_member_waits_for_the_train_of_its_rebase_lane(self) -> None:
-        def rebase(src: str, cid: str) -> dict[str, object]:
-            return {"step": "REBASE", "src": src, "id": cid}
-        events = (self.READY, rebase("L", "R1"), {**self.READY, "src": "R1", "id": "INT-R1"},
-                  rebase("R1", "R2"), self.train(1, "M,R2"))
-        lanes = {"R1": self.PASS, "R2": self.PASS, "T1": self.GREEN}
-        waits = ("TRAIN-READY INT-L", "REBASE R1", "TRAIN-READY INT-R1", "REBASE R2", "TRAIN T1")
-        for count, child in enumerate(waits, 1):
-            with self.subTest(count):
-                self.assert_pending(self.judge(*events[:count], **lanes), child)
-        landed, parked = (self.train(1, "M,R2", step) for step in ("TRAIN-LANDED", "TRAIN-PARKED"))
-        self.assertEqual(self.judge(*events, landed, **lanes), self.AGREE)
-        self.assert_blocked(self.judge(*events, parked, **{**lanes, "T1": self.RED}), "T1")
-        self.assert_pending(self.judge(*events, self.train(1, "M", "TRAIN-LANDED"), **lanes), "TRAIN T1")
-        self.assert_blocked(self.judge(*events[:2], R1=self.RED), "R1")
+    HANDED = ("excluded", ("excluded", "handed to R1"), ("unknown", "chained check handed to R1 pending"))
+    REBASE: dict[str, object] = {"step": "REBASE", "id": "R1"}
+
+    def test_neg_a_lane_handed_to_a_rebase_lane_gets_no_row(self) -> None:
+        def step(name: str, src: str, cid: str) -> dict[str, object]:
+            return {"step": name, "src": src, "id": cid}
+        push: dict[str, object] = {"event": "push", "sha": self.SHA}
+        green: dict[str, object] = {**self.GREEN, "ci": {"sha": self.SHA}}
+        later: dict[str, tuple[dict[str, object], ...]] = {
+            "nothing": (), "its reviews": (step("CLREV", "R1", "C1"), step("CDX", "R1", "X1")),
+            "its INT": (step("INT", "R1", "I1"), push), "its rerun": (step("INT-RERUN", "R1", "I1"), push),
+            "its train landed": (self.train(1, "M,R1", "TRAIN-LANDED"),),
+            "its train parked": (self.train(1, "R1", "TRAIN-PARKED"),),
+            "the lane landed": (self.train(1, "M,L", "TRAIN-LANDED"),), "the lane parked": (self.train(1, "L,R1", "TRAIN-PARKED"),),
+            "its own INT": (step("INT", "L", "I1"), push), "a late review": (self.CLREV, self.CDX),
+            "refused": ({"event": "chain_refused"},), "a second rebase": (step("REBASE", "R1", "R2"),),
+            "a second hand-over": (step("REBASE", "L", "R2"),)}
+        before: dict[str, tuple[dict[str, object], ...]] = {
+            "nothing": (), "queued": (self.READY,), "a red train": (self.READY, self.train(2, "M,L"), self.train(2, "M,L", "TRAIN-RED")),
+            "a parked train": (self.train(2, "L", "TRAIN-PARKED"),), "a red INT": (step("INT", "L", "I2"),),
+            "refused": ({"event": "chain_refused"},)}
+        states: tuple[dict[str, object], ...] = (self.PASS, self.RED, green, {"finished": False}, *(
+            {"finished": True, "status": odd} for odd in ("MISSING", "DEAD", "CI_PENDING", None, 7, ["BLOCKED"])))
+        for self.declared in ((), ("CLREV", "CDX", "INT")):
+            for first, early in before.items():
+                for then, late in later.items():
+                    with self.subTest(before=first, later=then, declared=self.declared):
+                        self.assertEqual(self.judge(*early, self.REBASE, *late, T2=self.RED, I2=self.RED), self.HANDED)
+                        for state in states:
+                            names = dict.fromkeys(("R1", "R2", "C1", "X1", "I1", "T1", "CLREV_L", "CDX_L"), state)
+                            self.assertEqual(self.judge(*early, self.REBASE, *late, T2=self.RED, I2=self.RED, **names),
+                                             self.HANDED, state)
+
+    def test_neg_only_a_review_from_before_the_hand_over_blocks(self) -> None:
+        landed = self.train(1, "M,R1", "TRAIN-LANDED")
+        lanes = {"R1": self.PASS, "T1": self.GREEN}
+        for review, cid in ((self.CLREV, "CLREV_L"), (self.CDX, "CDX_L")):
+            with self.subTest(cid):
+                self.assert_blocked(self.judge(review, self.REBASE, landed, **lanes, **{cid: self.RED}), cid)
+                self.assertEqual(self.judge(self.REBASE, review, landed, **lanes, **{cid: self.RED}), self.HANDED)
+                for state in (self.PASS, {"finished": False}, {"finished": True, "status": "MISSING"}):
+                    self.assertEqual(self.judge(review, self.REBASE, landed, **lanes, **{cid: state}), self.HANDED)
+
+    def test_neg_the_rebase_lane_is_judged_by_its_own_steps(self) -> None:
+        full = ("CLREV", "CDX", "INT")
+        events = [{"event": "chain", **e} for e in (
+            {"step": "CLREV", "src": "L", "id": "CLREV-L"}, {"step": "CDX", "src": "L", "id": "CDX-L"},
+            {**self.REBASE, "src": "L"}, {"step": "CLREV", "src": "R1", "id": "CLREV-R1"},
+            self.train(1, "M,R1", "TRAIN-LANDED"), {"step": "CDX", "src": "R1", "id": "CDX-R1"})]
+        lanes = {**dict.fromkeys(("L", "R1", "CLREV-L", "CDX-L", "CLREV-R1", "CDX-R1"), self.PASS), "T1": self.GREEN}
+
+        def pair(chain: list[dict[str, object]], **states: dict[str, object]) -> list[tuple[str, str]]:
+            snap = n6_shadow.Snapshot({**lanes, **{k.replace("_", "-"): v for k, v in states.items()}}, tuple(chain),
+                                      {}, declared={"L": full, "R1": full})
+            return [n6_shadow.conveyor_verdict(snap, lane) for lane in ("L", "R1")]
+        handed = ("excluded", "handed to R1")
+        self.assertEqual(pair(events), [handed, ("pass", "lane finished PASS")])
+        for name in ("CDX_R1", "CLREV_R1"):  # F1 and F3 of the last review: no false pass, the block row is R1's
+            got = pair(events, **{name: self.RED})
+            self.assertEqual((got[0], got[1][0]), (handed, "block"), name)
+        self.assertEqual(pair(events, CDX_R1={"finished": False}), [handed, ("excluded", "chained check CDX-R1 pending")])
+        self.assertEqual(pair(events[:5]), [handed, ("excluded", "chained check declared chain pending")])
 
     def test_neg_own_int_waits_until_its_push(self) -> None:
         def own(step: str, src: str, cid: str) -> dict[str, object]:
@@ -887,7 +934,7 @@ class TrainReadyTests(unittest.TestCase):
 
     def test_neg_a_lane_named_twice_is_carried_once(self) -> None:
         names = ["L", *(f"R{i}" for i in range(18))]
-        events = [{"step": "REBASE", "src": f"{old},{old}", "id": new} for old, new in zip(names, names[1:])]
+        events = [{"step": "INT-RERUN", "src": f"{old},{old}", "id": new} for old, new in zip(names, names[1:])]
         snap = n6_shadow.Snapshot({}, tuple({"event": "chain", **e} for e in events), {})
         tracemalloc.start()
         try:
@@ -895,18 +942,19 @@ class TrainReadyTests(unittest.TestCase):
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        self.assertEqual(index["L"], ["REBASE R17"])
+        self.assertEqual(index["L"], ["R17"])
         self.assertLess(peak, 200_000)  # doubled at every step it is over 2 MB
 
     def test_neg_review_chained_after_the_landing_decides(self) -> None:
         landed = self.train(1, "M,L", "TRAIN-LANDED")
         for self.declared in ((), ("CLREV", "INT"), ("CLREV", "CDX", "INT")):
-            for events in ((self.READY, landed, self.CDX), (self.READY, self.CDX, landed)):
+            for events in ((self.READY, self.CLREV, landed, self.CDX), (self.READY, self.CDX, self.CLREV, landed)):
                 with self.subTest(declared=self.declared, events=events):
                     for cdx in ({}, {"CDX_L": {"finished": False}}):
-                        self.assert_pending(self.judge(*events, T1=self.GREEN, **cdx), "CDX_L")
-                    self.assert_blocked(self.judge(*events, T1=self.GREEN, CDX_L=self.RED), "CDX_L")
-                    self.assertEqual(self.judge(*events, T1=self.GREEN, CDX_L=self.PASS), self.AGREE)
+                        self.assert_pending(self.judge(*events, T1=self.GREEN, CLREV_L=self.PASS, **cdx), "CDX_L")
+                    self.assert_blocked(self.judge(*events, T1=self.GREEN, CLREV_L=self.PASS, CDX_L=self.RED), "CDX_L")
+                    got = self.judge(*events, T1=self.GREEN, CLREV_L=self.PASS, CDX_L=self.PASS)
+                    self.assertEqual(got, self.AGREE)
 
     def test_neg_train_ready_with_unfinished_cdx_stays_pending(self) -> None:
         for name, cdx in (("unfinished", {"CDX_L": {"finished": False}}), ("absent", {})):
@@ -929,8 +977,6 @@ class TrainReadyTests(unittest.TestCase):
                 self.assert_pending(self.judge(self.CDX, self.READY, self.train(1, "L", "TRAIN-LANDED"),
                                                CDX_L=late, T1=self.GREEN), "CDX_L")
                 self.assert_pending(self.judge({"step": "INT", "id": "I1"}, I1=late), "I1")
-                self.assert_pending(self.judge({"step": "REBASE", "id": "R1"}, R1=late),
-                                    "R1" if status in n6_shadow.BLOCK else "REBASE R1")
                 own = n6_shadow.Snapshot({"L": late}, (), {"L": None})
                 self.assertEqual(n6_shadow.conveyor_verdict(own, "L"),
                                  ("excluded", f"status {status} is not judged in the shadow stage"))
@@ -946,7 +992,6 @@ class TrainReadyTests(unittest.TestCase):
                 self.assert_pending(self.judge(self.CDX, CDX_L=bad), "CDX_L")
                 self.assert_pending(self.judge(self.CDX, self.READY, CDX_L=bad), "CDX_L")
                 self.assert_pending(self.judge({"step": "INT", "id": "I1"}, I1=bad), "I1")
-                self.assert_pending(self.judge({"step": "REBASE", "id": "R1"}, R1=bad), "REBASE R1")
                 self.assert_pending(self.judge({"step": "INT", "id": "I1"}, {"event": "push", "sha": odd},
                                                I1={**self.GREEN, "ci": {"sha": odd}}), "INT I1")
                 self.assertEqual(self.judge(BAD=bad), self.AGREE)  # the good lane next to it is judged
@@ -1165,11 +1210,14 @@ class DeclaredChainTests(unittest.TestCase):
         self.assert_passes(self.judge([{"id": "L"}], {"slices": bare}))  # a backlog may be a bare list
 
     def test_neg_a_chain_that_is_no_list_of_names_makes_only_its_id_unknown(self) -> None:
-        for chain in (None, "CLREV", {}, 0, False, [""], [5], ["CLREV", None]):
+        for chain in (None, "CLREV", {}, 0, False, [""], [5], ["CLREV", None], [" "], ["\t"], ["INT", " "]):
             with self.subTest(chain=chain):
                 backlog = self.slices(chain)
                 backlog["slices"].append({"id": "M"})
                 self.assert_pending(self.judge(backlog, lanes={"M": self.PASS}), "chain unknown")
+                landed = {"step": "TRAIN-LANDED", "src": "M,L", "id": "INT-TRAIN1"}
+                got = self.judge(backlog, events=(landed,), lanes={"INT-TRAIN1": TrainReadyTests.GREEN})
+                self.assert_pending(got, "chain unknown")
                 self.assert_passes(self.judge(backlog, lane="M"))
 
     def test_neg_an_unknown_chain_waits_also_with_chain_events(self) -> None:
@@ -1258,7 +1306,9 @@ class DeclaredChainTests(unittest.TestCase):
             self.assert_pending(self.judge(declared, events=events, lanes=passed), "refused chain")
         self.assert_blocked(self.judge(declared, events=(clrev, refused), lanes={"CLREV-L": self.RED}), "CLREV-L")
         landed = {"step": "TRAIN-LANDED", "src": "M,L", "id": "INT-TRAIN1"}
-        self.assert_passes(self.judge(declared, events=(refused, landed), lanes={"INT-TRAIN1": TrainReadyTests.GREEN}))
+        lanes = {"INT-TRAIN1": TrainReadyTests.GREEN, "CLREV-L": self.PASS, "CDX-L": self.PASS}
+        self.assert_pending(self.judge(declared, events=(refused, landed), lanes=lanes), "declared chain")
+        self.assert_passes(self.judge(declared, events=(clrev, {"step": "CDX", "id": "CDX-L"}, refused, landed), lanes=lanes))
         got = self.judge(declared, events=(refused,), lanes={"L": self.RED})
         self.assertEqual((got[0], got[1][0], got[2][0]), ("agree", "block", "block"))
 
@@ -1296,9 +1346,7 @@ class WholeChainTests(unittest.TestCase):
                       ("INT-TRAIN2", self.GREEN), self.step("TRAIN-LANDED", "INT-TRAIN2", "L,M")),
             "own INT": (*own, push),
             "rerun": (*own, self.step("INT-RERUN", "INT-L-2"), ("INT-L-2", self.PASS),
-                      ("INT-L-2", self.ended("GREEN", b)), {**push, "sha": b}),
-            "rebase": (self.step("REBASE", "R"), ("R", self.PASS), self.step("INT", "INT-R", "R"),
-                       ("INT-R", self.ended("GREEN", self.SHA)), push)}
+                      ("INT-L-2", self.ended("GREEN", b)), {**push, "sha": b})}
 
     def walk(self, chain: tuple[str, ...], *moments: object, end: str = "pass") -> None:
         """Judge L after every single moment: it waits, refused or not, and only the last one gives `end`."""
@@ -1325,8 +1373,19 @@ class WholeChainTests(unittest.TestCase):
             with self.subTest(name):
                 self.walk(("CLREV", "CDX", "INT"), *clrev, *cdx, *landing)
                 self.walk(("CLREV", "INT"), *clrev, *landing)
-                self.walk(("CLREV", "INT"), *cdx, *landing)  # the sampled reviewer is not the declared one
+                self.walk(("CLREV", "INT"), *cdx, *landing, *clrev)  # the sampled reviewer is not the declared one
                 self.walk(("INT",), *landing)
+
+    def test_neg_a_landing_with_a_lost_review_event_waits(self) -> None:
+        self.declared = ("CLREV", "CDX", "INT")
+        clrev, cdx = self.review("CLREV"), self.review("CDX")
+        for name, landing in self.landings().items():
+            for lost in ((clrev[0],), (cdx[0],), (clrev[0], cdx[0])):  # the lanes stay, only the ledger lost the line
+                with self.subTest(name, lost=len(lost)):
+                    moments = [m for m in (*clrev, *cdx, *landing) if m not in lost]
+                    events = [m for m in moments if isinstance(m, dict)]
+                    got = self.judge(*events, **dict(m for m in moments if isinstance(m, tuple)))
+                    self.assert_pending(got, "declared chain")
 
     def test_neg_a_chain_without_a_landing_passes_only_when_every_step_passed(self) -> None:
         clrev, cdx, again = self.review("CLREV"), self.review("CDX"), self.review("CLREV", "CLREV-L-2")
@@ -1353,10 +1412,10 @@ class WholeChainTests(unittest.TestCase):
                         self.walk(full, *one, *mark(*landing, steps=("TRAIN-READY", "INT"), value=value), *two)
                         self.walk(full, *mark(*one, steps=(first,), value=value), *landing, *two)
             self.walk((first,), *mark(*one, steps=(first,), value=first), *two)  # no landing declared
-            for self.declared in ((), full):  # never sampled: a landing alone waits for ever
+            for self.declared, wait in (((), "second review"), (full, "declared chain")):  # never sampled
                 events = (*mark(one[0], steps=(first,), value=first), self.step("TRAIN-LANDED", "T1", "M,L"))
                 got = self.judge(*events, **{f"{first}-L": self.PASS, "T1": self.GREEN})
-                self.assert_pending(got, "second review")
+                self.assert_pending(got, wait)
 
     def test_an_empty_chain_is_judged_as_today(self) -> None:
         self.walk(())
