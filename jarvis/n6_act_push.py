@@ -17,6 +17,10 @@ What the caller injects into ``act``:
   repository only; a worktree checkout is no valid source or remote.
 - ``repo``: one ``act`` call per source clone, because calls in one clone share
   its FETCH_HEAD; who wires this makes a fresh ``git clone --no-local`` for each call.
+- ``remote``: a bare repository our own code just made; one whose folders were
+  renamed or edited by hand is an accepted limit (decision of 22 Dec 2026, series
+  N6ACTPUSH1), because it can end as ``unknown`` with the claim kept, never as a
+  false ``pushed``.
 """
 
 from __future__ import annotations
@@ -34,7 +38,7 @@ from jarvis import owned_process
 from jarvis.n6_ffrehearse import Git, GitUnavailable
 from jarvis.n6_pushgate import Verdict, push_main
 from jarvis.trusted_exec import resolve_trusted_executable, trusted_environment
-from jarvis.work_checks import _drain, _spawn_owned
+from jarvis.work_checks import CheckRefused, _drain, _spawn_owned
 
 GROUP = "R19R20"
 _TIMEOUT_S = 60.0
@@ -273,8 +277,13 @@ def _push(root: Path, local: Path, remote: Path, sha: str, sent: list[bool]) -> 
     receive = f"git -c core.hooksPath={shlex.quote(str(remote / 'HEAD' / 'none'))} receive-pack"
     # An object expression, never a ref name: git takes a bare sha for a branch of that name first.
     sent.append(True)
-    rc, out = _spawn(root, local, (at, "push", f"--receive-pack={receive}", str(remote),
-                                   f"{sha}^{{commit}}:refs/heads/main"))
+    try:
+        rc, out = _spawn(root, local, (at, "push", f"--receive-pack={receive}", str(remote),
+                                       f"{sha}^{{commit}}:refs/heads/main"))
+    except CheckRefused as exc:
+        if exc.code != "spawn_failed":  # the other codes can also come after the process existed
+            raise
+        raise NothingSent("the push process was not created") from exc
     if rc != 0:
         return rc, out
     seen, shown = _spawn(root, local, look)
