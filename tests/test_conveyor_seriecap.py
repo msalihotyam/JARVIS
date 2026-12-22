@@ -21,9 +21,10 @@ class TestSeriesPark(tc.TestReviewAutoFix):
         f = self.park()
         return [json.loads(x) for x in f.read_text(encoding="utf-8").splitlines() if x] if f.exists() else []
 
-    def pages(self):
-        f = self.c.pager_file
-        return json.loads(f.read_text(encoding="utf-8")).get("pending", []) if f.exists() else []
+    def pages(self):  # PAGESPLIT1: a series park is an orchestrator page (orch_inbox.jsonl), never the phone
+        f, p = self.base / "orch_inbox.jsonl", self.c.pager_file
+        self.assertEqual(json.loads(p.read_text(encoding="utf-8")).get("pending", []) if p.exists() else [], [])
+        return [json.loads(x)["text"] for x in f.read_text(encoding="utf-8").split("\n") if x] if f.exists() else []
 
     def add(self, *extra):
         """Extra backlog slices, built from the SRC one (so each is a valid slice)."""
@@ -186,7 +187,7 @@ class TestSeriesPark(tc.TestReviewAutoFix):
         self.c.page = mock.Mock(side_effect=OSError("disk"))
         self.c.series_park("SRC", "CLREV-SRC", self.SHA, "series_cap", "F1 MAJOR x\n")
         self.assertEqual(len(self.recs()), 1)
-        self.c.page.assert_called_once_with("series parked: SRC")
+        self.c.page.assert_called_once_with("series parked: SRC", to="orch")
 
     # ---- input contract ------------------------------------------------------------
     def test_findings_are_capped_f_line_ids_only(self):

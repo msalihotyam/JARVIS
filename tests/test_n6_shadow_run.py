@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -523,7 +524,8 @@ class Phase4FeedTest(unittest.TestCase):
     def test_a1_one_pass_one_row_per_port_read_by_the_gate(self) -> None:
         self.assertEqual(self.feed([self.event("e1")]), 6)
         rows = run.shadow_rows(self.root)
-        self.assertEqual(sorted(r["port"] for r in rows), sorted(p for p, _, _ in run.PORTS))
+        # one row per (group, event): ffrehearse, first in PORTS, takes R19R20 before ffpush (N6P4FF1)
+        self.assertEqual(sorted(r["port"] for r in rows), sorted(p for p, _, _ in run.PORTS if p != "ffpush"))
         result = gate.check(rows, {}, [])
         for group in ("R17R18", "R21", "R31", "R26", "R10"):
             self.assertIn("1 real shadow events, needs 5", result[group][1])
@@ -982,6 +984,189 @@ class Phase4InboxTest(unittest.TestCase):
         self.assertEqual(second["inputs"]["ci_watch"]["events"].count("\n"), 2)
 
 
+FF_APPROVAL = "push-" + "c" * 40 + "-int-SECRETKEY9"
+FF_CI_RUN = "https://github.com/o/r/actions/runs/424242"
+
+
+def ff_rows(sha: str = SHA, ts: str = "2026-12-21T01:16:19", *, ff: bool = True) -> list[dict[str, object]]:
+    """The conveyor's real ledger shape: a fast_forward row, then the push of the same sha."""
+    rows: list[dict[str, object]] = [{"ts": "2026-12-21T01:16:16", "event": "fast_forward", "sha": sha}] if ff else []
+    return rows + [{"ts": ts, "event": "push", "sha": sha, "ci_run": FF_CI_RUN, "approval": FF_APPROVAL}]
+
+
+class Phase4FfPushTest(unittest.TestCase):
+    """N6P4FF1: a live read-only R19R20 port fed from the conveyor's real push / fast_forward rows."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "build/n6").mkdir(parents=True)
+        (self.root / "build/n6/SHADOW_ON").write_text("on\n", encoding="utf-8")
+        (self.root / "build/conveyor").mkdir(parents=True)
+        self.inbox = self.root / "build/n6/phase4_inbox.jsonl"
+
+    def ledger(self, rows: list[dict[str, object]]) -> None:
+        body = "".join(json.dumps(r) + "\n" for r in rows)
+        (self.root / "build/conveyor/events.jsonl").write_text(body, encoding="utf-8")
+
+    def judged(self, origin: str = "live") -> list[dict[str, object]]:
+        run.ff_inbox(self.root)
+        run.feed(self.root, run._jsonl(self.inbox), clock=lambda: T0, origin=origin)
+        return run.shadow_rows(self.root)
+
+    def receipt_path(self, sha: str = SHA) -> Path:
+        return self.root / "build/n6" / run.FF_RECEIPT_DIR / f"{sha}.json"
+
+    def receipt(self, sha: str = SHA, status: object = "pass", *, raw: bytes | None = None) -> Path:
+        """N6P4FF1FIX: N6's own per-sha decision; the conveyor ledger never supplies it."""
+        path = self.receipt_path(sha)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw if raw is not None else json.dumps({"sha": sha, "status": status}).encode("ascii"))
+        return path
+
+    def test_neg_push_without_n6_receipt_writes_no_event(self) -> None:
+        # each variant: a real fast_forward + push pair whose N6 side is missing or not N6's valid decision
+        cap = run.FF_RECEIPT_MAX_BYTES
+        good = json.dumps({"sha": SHA, "status": "pass"}).encode("ascii")
+        variants: dict[str, bytes | None] = {
+            "missing": None,
+            "sha_mismatch": json.dumps({"sha": "b" * 40, "status": "pass"}).encode("ascii"),
+            "sha_absent": json.dumps({"status": "pass"}).encode("ascii"),
+            "oversize": good + b" " * (cap + 1 - len(good)),
+            "non_ascii": json.dumps({"sha": SHA, "status": "pass", "x": "ç"}, ensure_ascii=False).encode(),
+            "non_json": b"pass\n",
+            "not_object": json.dumps(["pass", SHA]).encode("ascii"),
+            "status_not_str": json.dumps({"sha": SHA, "status": 1}).encode("ascii"),
+            "status_unknown": json.dumps({"sha": SHA, "status": "pushed"}).encode("ascii"),
+            "status_empty": json.dumps({"sha": SHA, "status": ""}).encode("ascii"),
+        }
+        rows = ff_rows()
+        rows[-1] = {**rows[-1], "status": "pass", "n6": "pass", "conveyor": "pass"}  # ledger fields never count
+        self.ledger(rows)
+        for name, raw in variants.items():
+            with self.subTest(name):
+                path = self.receipt(raw=raw) if raw is not None else self.receipt_path()
+                self.assertEqual(run.ff_inbox(self.root), 0)
+                self.assertFalse(self.inbox.exists())
+                path.unlink(missing_ok=True)
+        with self.subTest("directory"):
+            self.receipt_path().mkdir(parents=True)
+            self.assertEqual(run.ff_inbox(self.root), 0)
+            self.receipt_path().rmdir()
+        outside = self.root / "build/conveyor/fakeff" / f"{SHA}.json"  # bytes the conveyor side wrote
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        outside.write_bytes(good)
+        with self.subTest("hardlink"):
+            self.receipt_path().parent.mkdir(parents=True, exist_ok=True)
+            os.link(outside, self.receipt_path())
+            self.assertEqual(run.ff_inbox(self.root), 0)
+            self.receipt_path().unlink()
+        with self.subTest("dir_junction"):
+            self.receipt_path().parent.rmdir()
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(outside.parent), str(self.receipt_path().parent))
+            else:
+                os.symlink(outside.parent, self.receipt_path().parent, target_is_directory=True)
+            self.assertEqual(run.ff_inbox(self.root), 0)
+            self.assertFalse(self.inbox.exists())
+            os.rmdir(self.receipt_path().parent) if os.name == "nt" else os.unlink(self.receipt_path().parent)
+        self.assertIsNone(run._ff_receipt(self.root, "../conveyor/fakeff/" + SHA))  # sha guard, not the caller
+        self.receipt(raw=good + b" " * (cap - len(good)))  # exactly the cap is still read
+        self.assertEqual(run.ff_inbox(self.root), 1)
+
+    def test_neg_live_port_never_pushes_or_writes_approvals(self) -> None:
+        self.ledger(ff_rows())  # no scripts/conveyor.py: ci_inbox fails closed, R19R20 still runs
+        self.receipt()
+        refuse = mock.Mock(side_effect=AssertionError("no process or network"))
+        with mock.patch.object(subprocess, "run", refuse), mock.patch.object(subprocess, "Popen", refuse), \
+                mock.patch.object(socket, "socket", refuse), \
+                mock.patch.object(socket, "create_connection", refuse), mock.patch.object(os, "system", refuse), \
+                mock.patch.object(run, "judge"), mock.patch.object(run, "daily"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(run.main(["--root", str(self.root)]), 0)
+            self.assertEqual(len(self.judged()), 1)  # a second pass notes nothing again
+        refuse.assert_not_called()
+        self.assertFalse((self.root / "build/approvals").exists())
+        written = b"".join(p.read_bytes() for p in (self.root / "build/n6").rglob("*") if p.is_file())
+        self.assertIn(b"ffpush", written)
+        for leaked in (b"SECRETKEY9", b"approval", b"actions/runs"):
+            self.assertNotIn(leaked, written)
+
+    def test_main_runs_reader_and_ff_inboxes_independently(self) -> None:
+        """CONVPACK1: N6P4R26 and N6P4FF1 both hang on main(): one pass feeds both, one dying never stops the other."""
+        ff, reader = ("R19R20", "ffpush"), ("R26", "reader")
+        for broken, want in ((None, {ff, reader}), ("reader_inbox", {ff}), ("ff_inbox", {reader})):
+            with self.subTest(broken=broken):
+                self.setUp()  # a fresh root per case
+                self.ledger([*ff_rows(), Phase4ReaderTest.reading()])
+                self.receipt()
+                dead = mock.patch.object(run, broken, side_effect=RuntimeError("boom")) if broken \
+                    else contextlib.nullcontext()
+                with dead, mock.patch.object(run, "judge"), mock.patch.object(run, "daily"), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(run.main(["--root", str(self.root)]), 0)
+                rows = run.shadow_rows(self.root)
+                self.assertEqual({(r["group"], r["port"]) for r in rows}, want)
+                self.assertEqual(len(rows), len(want))
+
+    def test_neg_rehearsal_rows_stay_rehearsal(self) -> None:
+        self.assertEqual(run.REHEARSAL_PORTS, frozenset({"ffrehearse"}))
+        self.ledger(ff_rows())
+        self.receipt()
+        self.assertEqual(run.ff_inbox(self.root), 1)
+        rehearsal = {"event_id": "ffrehearse:r1", "origin": "live",
+                     "inputs": {"ffrehearse": {"status": "pass", "conveyor": "refused"}}}
+        run.feed(self.root, [rehearsal, *run._jsonl(self.inbox)], clock=lambda: T0)
+        rows = {r["port"]: r for r in run.shadow_rows(self.root)}
+        self.assertEqual(rows["ffrehearse"]["origin"], "rehearsal")
+        self.assertEqual(rows["ffpush"]["origin"], "live")
+        self.assertEqual({r["group"] for r in rows.values()}, {"R19R20"})
+
+    def test_neg_ff_inbox_never_reemits_ci_watch(self) -> None:
+        old = {"event_id": "ci_watch:L1:x:t1", "origin": "live", "inputs": {"ci_watch": {"sha": SHA}}}
+        self.inbox.write_text(json.dumps(old) + "\n", encoding="utf-8")
+        self.ledger(ff_rows())
+        self.receipt()
+        self.assertEqual(run.ff_inbox(self.root), 1)  # only the ffpush event; the ci_watch re-emit is ci_inbox's
+        self.assertNotIn(run.REEMIT_SUFFIX, self.inbox.read_text("utf-8"))
+
+    def test_live_push_event_reaches_judge(self) -> None:
+        other, late, short = "b" * 40, "e" * 40, "d" * 39
+        self.ledger(ff_rows(sha=other, ff=False)  # a push with no fast_forward: no N6 decision invented
+                    + [{"ts": "t1", "event": "push", "sha": late}, {"ts": "t2", "event": "fast_forward", "sha": late}]
+                    + ff_rows(sha=short) + ff_rows(ts="") + ff_rows(ts="x" * (run.CI_EVENT_MAX_BYTES + 1))
+                    + ff_rows())
+        for sha in (other, late):
+            self.receipt(sha)  # N6 decided, but no fast_forward preceded the push: still nothing
+        # N6P4FF1FIX: a real push with no independent N6 decision for its sha yields no event and no row
+        self.assertEqual(run.ff_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+        self.assertEqual(self.judged(), [])
+        self.receipt(SHA, "refused")  # N6's own receipt says it would have refused this push
+        self.assertEqual(run.ff_inbox(self.root), 1)
+        self.assertEqual(run.ff_inbox(self.root), 0)  # the inbox holds its id
+        (event,) = [json.loads(line) for line in self.inbox.read_text("utf-8").splitlines()]
+        self.assertEqual(event, {"event_id": f"ffpush:{SHA}:2026-12-21T01:16:19", "origin": "live",
+                                 "inputs": {"ffpush": {"sha": SHA, "status": "refused", "conveyor": "pass"}}})
+        (row,) = self.judged()
+        self.assertEqual((row["port"], row["n6_decision"], row["conveyor_decision"], row["safe"]),
+                         ("ffpush", "refused", "pass", False))  # a disagree row: the unsafe rule can fire
+        (self.root / "build/n6/SHADOW_ON").unlink()
+        self.inbox.unlink()
+        self.assertEqual(run.ff_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+
+    def test_r19r20_row_origin_live(self) -> None:
+        self.ledger(ff_rows())
+        self.receipt()
+        (row,) = self.judged()
+        self.assertEqual((row["group"], row["port"], row["origin"]), ("R19R20", "ffpush", "live"))
+        (self.root / "build/n6" / run.PHASE4).unlink()
+        (row,) = self.judged(origin="replay")  # a replay pass of a real event never stamps live
+        self.assertEqual(row["origin"], "replay")
+
+
 class Phase4RequiredTest(unittest.TestCase):
     """N6P4REQ1: ci_watch inbox events carry the conveyor's REQUIRED_WORKFLOWS, read without import."""
 
@@ -1080,6 +1265,78 @@ class Phase4RequiredTest(unittest.TestCase):
         self.assertFalse((self.root / "build/n6/phase4_errors.log").exists())
 
 
+def ci_success(names: object = ("tests",), lane: str = "L1") -> list[dict[str, object]]:
+    """A conveyor CI success as conveyor.py writes it since N6P4CHECKS1 (names=None: as before)."""
+    result: dict[str, object] = {"ts": "t2", "event": "ci_result", "lane": lane, "sha": SHA,
+                                 "result": "success", "url": URL}
+    if names is not None:
+        result["check_names"] = list(names) if isinstance(names, tuple) else names
+    return [{"ts": "t1", "event": "ci_pending", "lane": lane, "sha": SHA, "branch": f"ci/{lane}"}, result,
+            {"ts": "t3", "event": "finish", "lane": lane, "id": "f1", "status": "GREEN"}]
+
+
+class Phase4ChecksTest(unittest.TestCase):
+    """N6P4CHECKS1: a green ci_result's recorded check names reach ci_verdict as checks."""
+
+    setUp = Phase4InboxTest.setUp
+    ledger = Phase4InboxTest.ledger
+    events = Phase4InboxTest.events
+
+    def given(self, rows: list[dict[str, object]]) -> dict[str, object]:
+        self.ledger(rows)
+        self.assertEqual(run.ci_inbox(self.root), 1)
+        (event,) = self.events()
+        self.inbox.unlink()
+        return event["inputs"]["ci_watch"]
+
+    def test_neg_no_check_names_stays_unknown(self) -> None:
+        given = self.given(ci_success(names=None))  # a pre-N6P4CHECKS1 success row
+        self.assertNotIn("checks", given)
+        self.assertIsNone(run._ci_watch(given))  # n6_unknown: not judged, as before
+
+    def test_neg_unknown_check_never_green(self) -> None:
+        for names in (["lint"], ["tests", "tests"], [""], [" "], "tests", [1], [], ["x" * 101],
+                      [f"n{i}" for i in range(33)]):
+            with self.subTest(names=names):
+                given = self.given(ci_success(names=names))
+                self.assertIsNone(run._ci_watch(given))  # never both_green
+        rows = ci_success()
+        rows[1]["result"] = "cancelled"
+        self.assertNotIn("checks", self.given(rows))
+
+    def test_neg_each_name_guard_rejects_beside_tests(self) -> None:
+        # N6P4CHECKS1FIX F1: "tests" is present, so only the _check_names guard keeps each row out
+        bad: tuple[object, ...] = ("", " ", "\t", "\n", "x" * 101, "tests", 1, None, True, ["tests"], {"n": 1})
+        shapes: list[object] = [{"tests": 1}, {"tests": "success"}, ["tests", "lint", "lint"],
+                                ["tests"] + [f"n{i}" for i in range(32)]]  # not a list, a repeat, 33 names
+        for names in [["tests", b] for b in bad] + shapes:
+            with self.subTest(names=str(names)[:80]):
+                given = self.given(ci_success(names=names))
+                self.assertNotIn("checks", given)
+                self.assertIsNone(run._ci_watch(given))  # n6_unknown, never an agreement
+        for names in (["tests", "x" * 100], ["tests"] + [f"n{i}" for i in range(31)]):  # at the caps: kept
+            with self.subTest(names=str(names)[:80]):
+                self.assertEqual(len(json.loads(self.given(ci_success(names=names))["checks"])["check_runs"]), len(names))
+
+    def test_green_with_required_checks_judged(self) -> None:
+        given = self.given(ci_success())
+        self.assertEqual(json.loads(given["checks"]), {"total_count": 1, "check_runs": [
+            {"name": "tests", "head_sha": SHA, "status": "completed", "conclusion": "success"}]})
+        self.assertEqual(run._ci_watch(given), ("agree", "green", "GREEN"))
+
+    def test_red_rows_unchanged(self) -> None:
+        plain = self.given(ci_failure())
+        self.assertNotIn("checks", plain)
+        named = ci_failure()
+        named[1]["check_names"] = ["tests"]  # a red row never becomes checks, whatever it carries
+        given = self.given(named)
+        self.assertNotIn("checks", given)
+        self.assertEqual(run._ci_watch(plain), ("agree", "red", "BLOCKED"))
+        self.assertEqual(run._ci_watch(given), ("agree", "red", "BLOCKED"))
+        del given["events"], plain["events"]  # differ only by the row's own check_names
+        self.assertEqual(given, plain)
+
+
 class Phase4IntseqTest(unittest.TestCase):
     """N6P4INBOX3: an INT dispatch snapshot in the ledger reaches the R31 judge, origin live."""
 
@@ -1131,6 +1388,18 @@ class Phase4IntseqTest(unittest.TestCase):
         self.ledger(self.snap())
         self.assertEqual(run.intseq_inbox(self.root), 0)
         self.assertFalse(self.inbox.exists())
+
+    def test_main_consumes_intseq_inbox(self) -> None:
+        """N6INBOXTEST1: a plain main() pass turns the ledger snapshot into an inbox event and feeds it
+        to the R31 judge (no direct intseq_inbox call here: main must make it)."""
+        self.ledger({"event": "dispatch", "lane": "INT90"}, self.snap())
+        with mock.patch.object(run, "judge"), mock.patch.object(run, "daily"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(run.main(["--root", str(self.root)]), 0)
+        (event,) = self.events()
+        self.assertEqual((event["event_id"], event["origin"]), ("intseq:INT90:2026-12-21T10:00:00Z", "live"))
+        (row,) = run.shadow_rows(self.root)
+        self.assertEqual((row["group"], row["port"]), ("R31", "intseq"))
 
     def test_int_dispatch_reaches_judge(self) -> None:
         self.ledger({"event": "dispatch", "lane": "INT90"}, self.snap())
