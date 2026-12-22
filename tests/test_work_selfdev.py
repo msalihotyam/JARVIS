@@ -174,6 +174,44 @@ class ImportClosureTest(unittest.TestCase):
         self.assertEqual(set(), codes("README.md"))
 
 
+class Ac7ModulesTest(unittest.TestCase):
+    # hard-coded, not derived from the lists in work_plan
+    MODULES = ("work_contract", "work_plan_model", "contract_dialog", "work_finish",
+               "accept_card", "work_deliver", "new_project")
+
+    def test_each_ac7_module_is_refused_as_a_target(self):
+        for name in self.MODULES:
+            for target in (f"jarvis/{name}.py", f"JARVIS/jarvis/{name.upper()}.PY",
+                           f"jarvis\\{name}.py", f"jarvis/{name}/__init__.py",
+                           f"jarvis/{name}.cp313-win_amd64.pyd"):
+                self.assertEqual({"self_target"}, codes(target), target)
+            self.assertEqual({"self_target"}, codes(f"{name}.py", "jarvis/"), name)
+            # by name, not only because some authority module imports it today
+            self.assertTrue(work_plan._named(f"jarvis/{name}.py"), name)
+            # a longer name is another module
+            self.assertFalse(work_plan._named(f"jarvis/{name}x.py"), name)
+
+    def test_a_module_that_has_not_landed_does_not_close_the_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree(root)  # none of the later modules exists here
+            self.assertIsNotNone(work_plan._closure(root))
+            (root / "jarvis/work_contract.py").unlink()
+            work_plan._closure.cache_clear()
+            self.assertIsNone(work_plan._closure(root))
+
+    def test_a_landed_module_brings_its_imports_and_tests_along(self):
+        for name in self.MODULES:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tree(root, {f"jarvis/{name}.py": "from jarvis import extra\n",
+                            "jarvis/extra.py": "", "jarvis/free.py": "",
+                            "tests/test_a.py": f"import jarvis.{name}\n"})
+                stems = work_plan._closure(root)
+                self.assertLessEqual({f"jarvis/{name}", "jarvis/extra", "tests/test_a"}, stems)
+                self.assertNotIn("jarvis/free", stems)
+
+
 class ShadowModeTest(unittest.TestCase):
     def test_candidate_is_a_branch_never_main_or_the_checkout(self):
         self.assertIs(True, SHADOW_MODE)
