@@ -3,13 +3,15 @@
 The work child, which owns the ledger, calls ``build_row`` and ``write_snapshot``; the service only calls
 ``read_snapshot`` and never opens the ledger. Text safety is ``job_status.build_card`` with an injected redactor
 plus the local-path marker of ``contracts``; on top, a word with a slash stays only as an https link or "3/5".
-Nobody can know where a path with spaces ends, so an absolute path takes the rest of its line with it, harmless words
-too; a relative one ("jarvis/foo.py") takes only its own word.
+Nobody can know where a path with spaces ends, so such a word takes the rest of its line with it, harmless words too.
+Only a word that is a plain relative path as a whole ("jarvis/foo.py:12") takes no more than itself; "C++/main.cpp" is
+not plain and hides its line.
 Nothing here raises on bad input, and no path has a default. Not wired yet.
 
 A text with any control character except tab and line breaks is not shown, so a coloured text is hidden whole. Known
 limits: a token cut on purpose with characters that do not belong to it is not seen, nor is a drive letter glued to
-other letters ("fileC:x") or a name with spaces that has no slash and no drive.
+other letters ("fileC:x") or a name with spaces that has no slash and no drive. "word/home/Bob Smith" reads as a
+relative path, so its last word stays.
 """
 
 from __future__ import annotations
@@ -57,13 +59,18 @@ _LOOK_ALIKES += "\u1735\u2041\u29f6\u2afb\u2afd\u2e4a\u31d3\u31d4\U0001d20f\U000
 _SLASH = re.compile(rf"[\\/{_LOOK_ALIKES}]")
 _COUNT = re.compile(r"[0-9]+[/⁄][0-9]+")
 _HTTPS = re.compile(rf"https://[\w.-]+(?::[0-9]+)?(?:[/?#][^\s\\:{_LOOK_ALIKES}]*)?")
-# A drive prefix, or a root ("/", "\\", "~") after leading characters that are no letters and no digits. The first slash
-# of a word is a root after any other such character too ("cwd:/home"), but not in a link ("http://h").
-_ABSOLUTE = re.compile(
-    rf"(?<![^\W_])[a-z]:\S|^(?:[\W_]*|[^\\/{_LOOK_ALIKES}]*(?<!\w)(?!(?:(?<=http:)|(?<=https:))//\w))"
-    rf"[\\/~{_LOOK_ALIKES}]",
-    re.IGNORECASE,
+# A relative path is a closed form, as nobody can list every way an absolute one begins: names of letters, digits and
+# "_" with single "." or "-" inside, joined by single slashes; ":12:5" and the marks of a sentence may stand around it.
+_NAME = r"\.?\w+(?:[.-]\w+)*"
+_RELATIVE = re.compile(
+    rf"[(\[\"'`]*(?:\.\.?[\\/])*{_NAME}(?:[\\/]{_NAME})*[\\/]?" r"(?::[0-9]+){0,2}[)\]\"'`.,;:!?]*"
 )
+# redact_local_paths takes "../x/y" and "a_/b/c" for absolute, so this relative word stands in for each one there.
+_STAND_IN = "x/x"
+# In a word without a slash: a drive prefix, also with a look-alike of ":", or "~", not glued to a letter or a digit.
+_DRIVE_OR_HOME = re.compile(r"(?<![^\W_])(?:[a-z][:\u2236\ua789]\S|~)", re.IGNORECASE)
+# The letters that show nothing (Hangul fillers); one in front of "/home" or "C:x" would make it look relative.
+_FILLERS = "\u115f\u1160\u3164\uffa0"
 
 
 def _stamp(at):
@@ -74,16 +81,23 @@ def _stamp(at):
 
 
 def _line(line):
-    """One line with REDACTED_PATH for each word that can name a local path; an absolute one ends the line."""
+    """One line with REDACTED_PATH for each word that can name a local path; all but a relative one end the line."""
+    words = re.split(r"(\s+)", line)
+    for n, word in enumerate(words):
+        if _SLASH.search(word) and _RELATIVE.fullmatch(word) and not _COUNT.fullmatch(word):
+            words[n] = _STAND_IN
     out = []
-    for word in re.split(r"(\s+)", redact_local_paths(line)):
-        marked = REDACTED_PATH in word
-        if not marked and (_COUNT.fullmatch(word) or _HTTPS.fullmatch(word)):
+    for word in re.split(r"(\s+)", redact_local_paths("".join(words))):
+        if word == _STAND_IN:
+            out.append(REDACTED_PATH)
+        elif REDACTED_PATH in word:
+            return "".join(out) + REDACTED_PATH
+        elif _COUNT.fullmatch(word) or _HTTPS.fullmatch(word):
             out.append(word)
-        elif marked or _ABSOLUTE.search(word):
+        elif _SLASH.search(word) or _DRIVE_OR_HOME.search(word):
             return "".join(out) + REDACTED_PATH
         else:
-            out.append(REDACTED_PATH if _SLASH.search(word) else word)
+            out.append(word)
     return "".join(out)
 
 
@@ -103,7 +117,8 @@ def _clean(name, text, redact):
     if any(card(form) == SECRET_LINE for form in (text, folded)):
         return SECRET_LINE
     # NFKC writes some accents as a space and a mark, which would cut a name in two; each counts as an apostrophe.
-    whole = "".join("'" if " " in unicodedata.normalize("NFKC", c) and not c.isspace() else c for c in text)
+    seen = (c for c in text if c not in _FILLERS)
+    whole = "".join("'" if " " in unicodedata.normalize("NFKC", c) and not c.isspace() else c for c in seen)
     plain = unicodedata.normalize("NFKC", _canon(unicodedata.normalize("NFKC", whole)))
     return card("\n".join(_line(line) for line in plain.splitlines()))
 

@@ -358,7 +358,7 @@ class PathTest(Case):
             "~/Bob's docs", r"\Users\O'Brien Smith", r"\\host\Bob's share", "(/home/O'Brien Smith", "/ x",
             "cwd:/home/someone/Bob's tax return.pdf", "path:~/Bob's docs", "x=/Bob's tax", "file:///home/some one/x",
             r"dirC:\Users\O'Brien Smith", "C\ua789\\Users\\O'Brien Smith", "\u2215home\u2215Bob's tax",
-            "https://h/a?p=/home/Bob's tax", "http:/Bob's tax", "~someone x", "_/x y",
+            "https://h/a?p=/home/Bob's tax", "http:/Bob's tax", "~someone x",
         ))
 
     def test_a_marker_that_is_already_there_ends_its_line(self):
@@ -372,17 +372,42 @@ class PathTest(Case):
             "tests/__pycache__/x.pyc removed": "[PATH] removed",
             "x a/b   y  c/d   z": "x [PATH]   y  [PATH]   z",
             r"3 of 5 in jarvis\foo.py done, C:\a b": "3 of 5 in [PATH] done, [PATH]",
-            **{f"see {word} updated, 12 tests\nnext line": "see [PATH] updated, 12 tests next line" for word in (
+            "see (jarvis/foo.py) updated, 12 tests\nnext line": "see [PATH] updated, 12 tests next line",
+            **{f"see {word} updated, 12 tests\nnext line": "see [PATH] next line" for word in (
                 "tests/**/*.py", "src/(app)/page.tsx", "app/[id]/page.tsx", "jarvis//foo.py", "jarvis/../x.py",
-                "(jarvis/foo.py)", "http://localhost:3000", "http://example.com/a", "[docs](https://example.com/a)",
+                "http://localhost:3000", "http://example.com/a", "[docs](https://example.com/a)",
                 '"https://example.com/a"', "see:https://example.com/a",
             )},
         })
 
+    def test_only_a_plain_relative_word_keeps_the_rest_of_its_line(self):
+        self.shows({f"see {word} updated\nnext line": "see [PATH] updated next line" for word in (
+            "jarvis/foo.py", "jarvis/foo.py:12:", "`jarvis/foo.py`", r"tests\test_a.py", "and/or", "../x/y.py",
+            ".claude/skills/a.md", "build/", "a/b:1:2", "./a/b", r"..\..\x\y", '["a-b/c.d"],', "_/x", "word/home/Bob",
+            "10/12/2026",
+            "docs/i\u015f/a/b.txt", "a/__init__/b/c.py",  # the shared scanner takes these two for absolute
+        )})
+        self.shows({f"see {word} updated\nnext line": "see [PATH] next line" for word in (
+            "jarvis/foo.py:/home/someone/Bob's", "jarvis/foo.py:\\Users\\O'Brien", "-I/home/O'Brien", "-I/home/Bob",
+            "end./home/Bob", "x(/home/Bob", "x=/home/Bob", "//srv/x", "a:b/c", "C\u2236private.txt",
+            "jarvis/foo.py:/home/someone/Bob's tax return", "jarvis/foo.py:/home/someone/Bob Smith notes",
+            "-I/home/O'Brien Smith", "jarvis/foo.py:\\Users\\O'Brien Smith", "jarvis/foo.py=~/Bob's tax return",
+            "$HOME/Bob Smith", "end-/home/Bob", "C\ua789private.txt", "C\u2236\\Users\\Bob", "path:~someone",
+            "HOME=~bob", "a/b:1:2:3", "C:2026", "C:12/x", "x\u2215home", "../..", "a/../b", "C++/main.cpp", "src(old)/a.py", "a//b",
+            "https://h/a?p=/home and a/b",  # a root in a link counts once a later word has a slash
+        )})
+
+    def test_an_invisible_letter_does_not_make_a_path_relative(self):
+        for filler in "\u115f\u1160\u3164\uffa0":
+            self.shows(dict.fromkeys((
+                f"{filler}/home/x/Bob Smith\nnext line", f"/{filler}home/Bob Smith\nnext line",
+                f"{filler}C:private.txt and tail\nnext line", f"C{filler}:private.txt and tail\nnext line",
+            ), "[PATH] next line"))
+
     def test_an_accent_that_folds_to_a_space_does_not_cut_a_name(self):
         for accent in "\u00a8\u00b4\u02dc\u1fbd\u2017":
             self.shows({
-                f"see docs/O{accent}Brien_tax.pdf and tail": "see [PATH] and tail",
+                f"see docs/O{accent}Brien_tax.pdf and tail": "see [PATH]",
                 f"/home/x/O{accent}Brien tax and tail\nnext line": "[PATH] next line",
             })
 
