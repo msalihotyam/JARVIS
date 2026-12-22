@@ -25,6 +25,8 @@ import jarvis.face.jobs_view as jobs_view
 import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.face.proposals as face_proposals
+import jarvis.face.voice_cmd as voice_cmd
+import jarvis.router_tr as router_tr
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import FAILURES, BrainPort, Failure, Reply
 from jarvis.brain_standby import BrainStandby
@@ -545,6 +547,7 @@ class LocalService:
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
         self._notes = _notes(log)  # RECOVERWIRE1R: written before the service exists, so read once
         self._fail_codes = {}  # FAILCODE1: entry ("in:pc:<id>") -> brain failure code, memory only
+        self._voice_pending, self._voice_rows, self._voice_n = {}, [], 0  # VOICECMD3: device -> pending confirm; reply rows
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
         self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok",
                              topic_switch=self._focus is not None, jobs=self._job_pane(),
@@ -1006,11 +1009,91 @@ class LocalService:
         self._draw(vm)
         return command
 
+    def _voice(self, command, device):
+        """VOICECMD3: an L0 voice command acts only through _stop_job / _conveyor_control / _topic_open.
+
+        One pending confirm per device; any later message clears it (the pop also makes a confirm run once).
+        None -> the text goes to the inbox unchanged.
+        """
+        if self._stop.is_set():
+            return None  # _send_text refuses it as before
+        key = device if type(device) is str and device else LOCAL_DEVICE
+        with self._vlock:
+            pending = self._voice_pending.pop(key, None)
+        said = " ".join(command.text.casefold().split()).strip(" .!?")
+        kind = _VOICE_CONFIRMS.get(said)
+        if kind is not None:
+            if pending is None or pending[0] != kind:
+                return self._voice_say(command, _VOICE_NO_PENDING)  # a confirm word for no / another action
+            if kind == "resume":  # D1: the conveyor's resume, never N6's PAUSE
+                done = self._conveyor_control(Command("conveyor_control", action="resume"), key, self._voice_shown(key))
+                return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_RESUMED)
+            with self._vlock:
+                pane = self._view.jobs or {}
+            item = next((i for i in pane.get("running", ()) if i.get("id") == pending[1]), None)
+            if item is None or item.get("state") != _RUNNING_LABEL or item.get("stoppable") is not True:
+                return self._voice_say(command, _VOICE_GONE)  # finished, stop_failed or unknown: never (re)stopped
+            done = self._stop_job(Command("stop_job", job_id=pending[1]))
+            return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_STOPPED)
+        if pending == ("topic",):
+            with self._vlock:
+                items = (self._view.topics or {}).get("topics") or []
+            hit = next((t for t in items if type(t.get("title")) is str and t["title"].casefold().strip() == said), None)
+            if hit is not None:  # only a topic the view lists; a fresh title has no producer (VOICECMD3 W3)
+                done = self._topic_open(Command("topic_open", topic_id=hit.get("id")))
+                return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_TOPIC)
+        try:
+            with self._vlock:
+                pane = self._view.jobs or {}
+            rows = tuple((i["id"], i["title"] or "", _VOICE_STATE.get(i["state"], "unknown"), i["stoppable"])
+                         for part in ("running", "done") for i in pane.get(part, ()))
+            action = voice_cmd.decide(router_tr.route(command.text), {"jobs": rows})
+        except Exception:  # noqa: BLE001 - a raising route or pane never blocks chat
+            return None
+        if type(action) is voice_cmd.ConveyorControl:  # pause: D1 conveyor, no confirm needed
+            done = self._conveyor_control(Command("conveyor_control", action=action.action), key, self._voice_shown(key))
+            return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_PAUSED)
+        if type(action) is voice_cmd.Confirm:
+            inner = action.action
+            if type(inner) is voice_cmd.StopJob:  # D2: iptal always asks first
+                return self._voice_say(command, _VOICE_ASK_STOP, ("cancel", inner.job_id), key)
+            if inner == voice_cmd.ConveyorControl("resume"):
+                return self._voice_say(command, _VOICE_ASK_RESUME, ("resume",), key)
+            return None
+        if action == voice_cmd.ASK_TOPIC:
+            return self._voice_say(command, action.text, ("topic",), key)
+        if type(action) in (voice_cmd.Ask, voice_cmd.StatusText):
+            return self._voice_say(command, action.text)
+        return None  # DaySummary, TopicOpen (no title here) and chat: the inbox as today
+
+    def _voice_shown(self, key):
+        mine = self.view(key)
+        return mine if type(mine) is ViewModel else self._view
+
+    def _voice_say(self, command, text, pending=None, key=None):
+        """One fixed system row (never names a job or a topic); the receipt has no turn, so no window waits."""
+        with self._vlock:
+            if pending is not None:
+                self._voice_pending[key] = pending
+            self._voice_n += 1
+            self._voice_rows = (self._voice_rows + [{"id": f"voice:{self._voice_n}", "kind": "text",
+                                                      "who": "system", "text": text}])[-_VOICE_ROWS:]
+            vm = self._rebuild()
+        self._draw(vm)
+        return Command(**{**{s: getattr(command, s) for s in Command.__slots__}, "entry_id": None})
+
     def _send_text(self, command, device=LOCAL_DEVICE):
         try:
             command.text.encode("utf-8")
         except UnicodeError:
             return self._refuse(Refusal("text must be valid unicode"))
+        with self._speak_lock:
+            speaking = bool(self._speech)
+        if speaking:  # TTSBARGE1 first: while a reading runs, any text is the barge-in below, never a command
+            self._voice_pending.pop(device, None)
+        handled = None if speaking else self._voice(command, device)  # VOICECMD3: an L0 command acts here only
+        if handled is not None:
+            return handled
         with self._send_lock:  # stop() sets its flag under this lock: never between the check and the put
             if self._stop.is_set():
                 return self._refuse(Refusal("stopped"))
@@ -1255,7 +1338,7 @@ class LocalService:
 
         This in-window service is the service: its link is "ok" while it runs, "unknown" once stopped.
         """
-        vm = self._phone_view(self._present(_entries(self._model, self._notes, self._fail_codes)))
+        vm = self._phone_view(self._present(_entries(self._model, self._notes, self._fail_codes) + self._voice_rows))
         if type(vm) is ViewModel:
             self._view = vm
         return vm
@@ -1283,7 +1366,7 @@ class LocalService:
             if command.name == "show_newest":
                 self._ends.pop(device, None)
                 return command
-            entries = _entries(self._model, self._notes, self._fail_codes)
+            entries = _entries(self._model, self._notes, self._fail_codes) + self._voice_rows
             n = len(entries)
             held = self._ends.get(device)
             cur = _anchor_end(held, entries) if held is not None else None
@@ -1302,7 +1385,7 @@ class LocalService:
         held = self._ends.get(device)  # F3: read once
         if held is None:
             return self._view, 0, 0
-        entries = _entries(self._model, self._notes, self._fail_codes)
+        entries = _entries(self._model, self._notes, self._fail_codes) + self._voice_rows
         end = _anchor_end(held, entries)
         if end is None:
             return self._view, 0, 0
@@ -1366,6 +1449,20 @@ class LocalService:
                 self._count("errors", exc)
 
 
+# VOICECMD3: fixed reply lines; the confirm words; pane label -> registry state for voice_cmd
+_VOICE_CONFIRMS = {"evet durdur": "cancel", "evet devam": "resume"}
+_VOICE_STATE = {label: state for state, label in jobs_view._STATE_TEXT.items()}  # pane label -> registry state
+_RUNNING_LABEL = voice_cmd._STATE_TEXT["running"]
+_VOICE_ROWS = 6  # shortcut: memory-only, last 6 replies; persist them if a restart must keep them
+_VOICE_ASK_STOP = "Çalışan işi durdurayım mı? Onay için: evet durdur"
+_VOICE_ASK_RESUME = "Konveyöre devam edeyim mi? Onay için: evet devam"
+_VOICE_NO_PENDING = "Bekleyen bir onay yok; hiçbir şey yapılmadı."
+_VOICE_GONE = "O iş artık durdurulamaz; hiçbir şey durdurulmadı."
+_VOICE_STOPPED = "Durdurma isteği gönderildi."
+_VOICE_PAUSED = "Konveyöre duraklatma isteği gönderildi."
+_VOICE_RESUMED = "Konveyöre devam isteği gönderildi."
+_VOICE_TOPIC = "Konu açıldı."
+_VOICE_FAILED = "Bu komutu şu an uygulayamadım."
 _STOPPABLE = ("sürüyor", "durdurulamadı")  # the JOBVIEW1 states that draw Durdur (FACEJOBS1)
 _REASONS_CAP = 256
 

@@ -616,6 +616,62 @@ class SocketTests(unittest.TestCase):
         self.assertRegex(lines[0], LINE)
 
 
+class VoiceCmdRemoteTests(unittest.TestCase):
+    """VOICECMD3RB: a phone's L0 words over the real server into the service that service_host.build makes."""
+
+    def built(self):
+        from tests import test_face_host_parity as parity  # it imports this module
+        with mock.patch.object(parity, "ROWS", ()):
+            return parity.ParityCase.start(self)
+
+    def say(self, h, key, words):
+        """Send over the wire -> the reply row the same device then reads back over the wire."""
+        status, body = h.ask(req("POST", "/command", cmd("send_text", text=words), key=key))
+        self.assertEqual((status, wire.decode_command_response(body)), (200, (None, None)), words)  # no turn made
+        status, body = h.ask(req("GET", "/view?since=0", key=key))
+        self.assertEqual(status, 200)
+        row = [r for r in wire.decode_view(body)[2].rows if str(r.entry_id).startswith("voice:")][-1]
+        return row.text
+
+    def test_remote_device_cannot_confirm_another_devices_cancel(self):
+        from tests.test_face_local_service import VoiceJobs, ls
+        run = self.built()
+        jobs = VoiceJobs(("j1", "Gizli", "running", True))  # a stand-in source: the host starts no job here
+        self.addCleanup(setattr, run.svc, "_jobs", run.svc._jobs)
+        run.svc._jobs = jobs
+        self.assertIsInstance(run.service.send({"name": "resize", "size": "small"}, port.LOCAL_DEVICE), port.Command)
+        h = Harness(self, service=run.service)
+        (_a, key_a), (_b, key_b) = h.pair("phone"), h.pair("nitro")
+        self.assertEqual(self.say(h, key_a, "iptal"), ls._VOICE_ASK_STOP)
+        self.assertEqual(self.say(h, key_b, "evet durdur"), ls._VOICE_NO_PENDING)
+        receipt = run.service.send({"name": "send_text", "text": "evet durdur"}, port.LOCAL_DEVICE)
+        self.assertIsNone(receipt.entry_id)
+        self.assertEqual(run.local_view().rows[-1].text, ls._VOICE_NO_PENDING)  # nor can the local window
+        self.assertEqual(jobs.stops, [])
+        self.assertEqual(self.say(h, key_a, "evet durdur"), ls._VOICE_STOPPED)
+        self.assertEqual(self.say(h, key_a, "evet durdur"), ls._VOICE_NO_PENDING)
+        self.assertEqual(jobs.stops, ["j1"])
+        run.service.send({"name": "send_text", "text": "iptal"}, port.LOCAL_DEVICE)  # and the other way round
+        self.assertEqual(self.say(h, key_b, "evet durdur"), ls._VOICE_NO_PENDING)
+        self.assertEqual(jobs.stops, ["j1"])
+
+    def test_remote_pause_reaches_conveyor_control(self):
+        from tests.test_face_local_service import ls
+        run = self.built()
+        h = Harness(self, service=run.service)
+        device, key = h.pair("phone")
+        requests = run.svc._requests
+        with mock.patch.object(run.svc, "_requests", mock.Mock(wraps=requests)) as writer:
+            self.assertEqual(self.say(h, key, "duraklat"), ls._VOICE_PAUSED)
+            receipt = run.service.send({"name": "send_text", "text": "duraklat"}, port.LOCAL_DEVICE)
+            self.assertIsNone(receipt.entry_id)
+            self.assertEqual(run.local_view().rows[-1].text, ls._VOICE_PAUSED)
+        self.assertEqual([(c.args, c.kwargs["origin"], c.kwargs["device"]) for c in writer.submit.call_args_list],
+                         [(("pause",), "remote", device), (("pause",), "local", None)])
+        for who in (device, port.LOCAL_DEVICE):
+            self.assertEqual([r["action"] for r in run.service.view(who).conveyor_requests], ["pause"], who)
+
+
 class StaticTests(unittest.TestCase):
     def test_the_peer_tally_debt_marker_is_gone(self):
         # AUD3R-S1 acceptance: the "tallies are unbounded" shortcut comment is removed, in any spelling or marker form

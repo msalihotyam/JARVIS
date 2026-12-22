@@ -1,6 +1,6 @@
 """VOICECMD2: a pure voice-command dispatcher; decide(route, view) -> one typed action or None.
 
-No I/O, no app or service import, nothing wired (VOICECMD3 wires it after D1/D2).
+No I/O, no app or service import. VOICECMD3 wires it into the window's typed/spoken text path (D1 conveyor, D2 confirm).
 
 route: a router_tr.Route (lane, intent, confidence, reason). Only lane "L0" is read; any other lane,
 an unknown intent and close_window give None, so the text goes to chat as today.
@@ -8,7 +8,8 @@ an unknown intent and close_window give None, so the text goes to chat as today.
 view: a plain read-only mapping, read and never changed:
     {"jobs": ((job_id: str, title: str, state: str, stoppable: bool), ...),  # registry state name, Job.stoppable
      "topic": str | None}                                   # a new-topic title the caller formed, or absent
-A malformed row is skipped; it is never a target and never counted.
+A view that is not a dict or a mappingproxy gives None. A jobs value that is not a list/tuple is no jobs. A malformed row
+(a str subclass included) is never a target and never counted; cancel ASKs when one exists or an id repeats.
 """
 
 from dataclasses import dataclass
@@ -52,21 +53,34 @@ class DaySummary:
 CONTROL = ConveyorControl  # D1 target (map recommendation: conveyor); VOICECMD3 swaps this one name
 ASK_CANCEL = Ask("Hangi işi durdurayım? Durdurulabilir tek bir iş bulamadım.")
 ASK_TOPIC = Ask("Yeni konunun adı ne olsun?")
+_MAPPINGS = (dict, type(type.__dict__))  # dict and mappingproxy: no import beyond dataclasses (allow-list)
 _TARGET_STATES = frozenset({"running"})  # stop_failed and unknown_outcome are never targets, never retried
 _STATE_TEXT = {"running": "sürüyor", "scheduled": "zamanlanmış", "stopping": "durduruluyor",
                "stopped": "durduruldu", "stop_failed": "durdurulamadı", "done": "bitti",
                "failed": "başarısız", "unknown_outcome": "sonucu bilinmiyor"}
 
 
+def _jobs(view):
+    jobs = view.get("jobs")
+    return jobs if type(jobs) in (list, tuple) else ()  # CDX F2/F4: never iterate a dict, a bool or an int
+
+
+def _ok(r):
+    return type(r) is tuple and len(r) == 4 and all(type(x) is str for x in r[:3]) and type(r[3]) is bool
+
+
 def _rows(view):
-    jobs = view.get("jobs") if hasattr(view, "get") else None
-    return [r for r in (jobs or ()) if type(r) is tuple and len(r) == 4
-            and all(type(x) is str for x in r[:3]) and type(r[3]) is bool]
+    return [r for r in _jobs(view) if _ok(r)]
 
 
 def _cancel(view):
-    targets = [r[0] for r in _rows(view) if r[2] in _TARGET_STATES and r[3] is True]
-    return StopJob(targets[0]) if len(targets) == 1 else ASK_CANCEL
+    jobs = _jobs(view)
+    rows = [r for r in jobs if _ok(r)]
+    ids = [r[0] for r in rows]
+    if len(rows) != len(jobs) or len(set(ids)) != len(ids):
+        return ASK_CANCEL  # CDX F1 / RB F1: a malformed row or a repeated id -> never guess "the other one"
+    targets = [r[0] for r in rows if r[2] in _TARGET_STATES and r[3] is True]
+    return Confirm(StopJob(targets[0])) if len(targets) == 1 else ASK_CANCEL  # D2: always confirm first
 
 
 def _status(view):
@@ -81,7 +95,7 @@ def _status(view):
 
 
 def _topic(view):
-    title = view.get("topic") if hasattr(view, "get") else None
+    title = view.get("topic")
     return TopicOpen(title.strip()) if type(title) is str and title.strip() else ASK_TOPIC
 
 
@@ -99,6 +113,8 @@ def decide(route, view):
     """One typed action for an L0 intent this module knows, else None (chat as today)."""
     if getattr(route, "lane", None) != "L0":
         return None
+    if not isinstance(view, _MAPPINGS):
+        return None  # CDX RB F3
     intent = getattr(route, "intent", None)
     fn = _DISPATCH.get(intent) if type(intent) is str else None
     return None if fn is None else fn(view)

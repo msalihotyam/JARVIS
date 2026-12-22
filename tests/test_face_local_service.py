@@ -10,14 +10,18 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from jarvis import dora_screen
 from jarvis.brain_port import BrainPort, Counters, Failure, Reply
 from jarvis.face import pane_feed, pane_values, wire
+from jarvis import conv_request
 from jarvis.face import local_service as ls
+from jarvis.face import voice_cmd as vc
 from jarvis.face.local_service import Inbox, KeyedFile, LocalService
-from jarvis.face.port import Command, Refusal, ViewModel, validate
+from jarvis.face.port import LOCAL_DEVICE, Command, Refusal, ViewModel, validate
+from jarvis.job_registry import Job
 from jarvis.talk_focus import Action, Decision, Focus, Intent, Proposal
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
@@ -905,6 +909,284 @@ class DoraGateTests(Case):  # N5DORAGATE1: _Taking._gate, _PortBrain and _entrie
         svc.send(text("clean question"))  # a clean turn still reaches the runner
         self.assertTrue(until(lambda: "ok" in self.texts(svc)))
         self.assertEqual(calls, [b"clean question"])
+
+
+class VoiceJobs:
+    """VOICECMD3: a job source stand-in; stop() records each call and stops nothing."""
+
+    def __init__(self, *rows):
+        self.rows, self.stops, self._lock = list(rows), [], threading.Lock()
+
+    def jobs(self):
+        return [Job(i, "speech", t, st, None, sp, 1, None if st in ("running", "stop_failed") else 2)
+                for i, t, st, sp in self.rows]
+
+    def stop(self, job_id):
+        with self._lock:
+            self.stops.append(job_id)
+        return SimpleNamespace(items=())
+
+
+VOICE_NOW = 1_800_000_000
+VOICE_REMOTE = "a" * 16
+VOICE_BOARD = pane_values.board({"updated": VOICE_NOW, "lanes_max": 2, "queue_rows": [{"title": "t", "id": "S1"}]})
+
+
+class VoiceCmdTests(Case):
+    """VOICECMD3: L0 commands act only through _stop_job / _conveyor_control / _topic_open (D1, D2)."""
+
+    def voice(self, *rows, requests=True, **kw):
+        jobs, root = VoiceJobs(*rows), self.tmp()
+        writer = conv_request.Writer(root, token=None) if requests else None
+        feed = kw.pop("feed", None) or FakeFeed({"board": VOICE_BOARD, "remaining": None,
+                                                 "topics": pane_values.topics({"group": "g", "topics": []})})
+        self.brain = Brain()
+        svc = self.service(self.brain, feed=feed, feed_clock=lambda: 0.0, requests=writer,
+                           wall=lambda: VOICE_NOW, jobs=jobs, **kw)
+        self.assertTrue(until(lambda: svc.feed_counters()["changes"] + svc.feed_counters()["failures"] >= 1))
+        return svc, jobs
+
+    def say(self, svc, words, device=None):
+        receipt = svc.send(text(words), device=device)
+        self.assertIsInstance(receipt, Command)
+        self.assertIsNone(receipt.entry_id, words)  # handled here: no turn, the window never waits
+        return self.texts(svc)[-1]
+
+    @staticmethod
+    def asks(svc, device=LOCAL_DEVICE):
+        return [r["action"] for r in svc.view(device).conveyor_requests]
+
+    def test_chat_text_still_goes_to_inbox(self):
+        gate, inbox = threading.Event(), Inbox()
+        svc = self.service(Brain(gate), inbox=inbox, jobs=VoiceJobs(("j1", "A", "running", True)))
+        self.unblock(gate)
+        for words in ("merhaba nasılsın", "devam edelim", "evet"):
+            receipt = svc.send(text(words))
+            self.assertRegex(receipt.entry_id, r"^in:pc:[A-Za-z0-9_.-]+$")
+        self.assertEqual([i["text"] for i in inbox.take(10)], ["merhaba nasılsın", "devam edelim", "evet"])
+
+    def test_iptal_with_no_running_job_does_not_stop(self):
+        svc, jobs = self.voice(("j1", "Gizli", "done", True))
+        self.assertEqual(self.say(svc, "iptal"), vc.ASK_CANCEL.text)
+        self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_NO_PENDING)
+        self.assertEqual((jobs.stops, self.brain.asked), ([], []))
+
+    def test_iptal_with_two_jobs_asks_and_stops_none(self):
+        svc, jobs = self.voice(("j1", "Gizli", "running", True), ("j2", "B", "running", True))
+        line = self.say(svc, "İPTAL")
+        self.assertEqual(line, vc.ASK_CANCEL.text)
+        self.assertNotIn("Gizli", line)
+        self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_NO_PENDING)
+        self.assertEqual(jobs.stops, [])
+
+    def test_neg_iptal_single_job_asks_first_and_stops_nothing_without_confirm(self):
+        svc, jobs = self.voice(("j1", "Gizli", "running", True))
+        line = self.say(svc, "iptal")
+        self.assertEqual(line, ls._VOICE_ASK_STOP)  # D2: even one target asks first
+        self.assertNotIn("Gizli", line)
+        self.assertEqual((jobs.stops, self.brain.asked), ([], []))
+
+    def test_iptal_single_job_confirmed_calls_stop_once(self):
+        svc, jobs = self.voice(("j1", "A", "running", True), ("j2", "B", "done", True))
+        self.say(svc, "iptal et")
+        self.assertEqual(self.say(svc, "Evet durdur."), ls._VOICE_STOPPED)
+        self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_NO_PENDING)  # a confirm runs once
+        self.assertEqual(jobs.stops, ["j1"])
+
+    def test_confirm_race_stops_once(self):
+        svc, jobs = self.voice(("j1", "A", "running", True))
+        self.say(svc, "iptal")
+        start = threading.Barrier(2)
+
+        def confirm():
+            start.wait(5)
+            svc.send(text("evet durdur"))
+        threads = [threading.Thread(target=confirm) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(jobs.stops, ["j1"])  # CK10: the pending pop is atomic
+
+    def test_neg_confirm_word_for_other_pending_action_does_nothing(self):
+        svc, jobs = self.voice(("j1", "A", "running", True))
+        self.say(svc, "iptal")
+        self.assertEqual(self.say(svc, "evet devam"), ls._VOICE_NO_PENDING)
+        self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_NO_PENDING)  # the wrong word cleared it
+        self.say(svc, "devam et")
+        self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_NO_PENDING)
+        self.assertEqual((jobs.stops, self.asks(svc)), ([], []))
+
+    def test_neg_unrelated_message_clears_pending_confirm(self):
+        svc, jobs = self.voice(("j1", "A", "running", True))
+        self.say(svc, "iptal")
+        self.assertRegex(svc.send(text("merhaba")).entry_id, r"^in:pc:")
+        self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_NO_PENDING)
+        self.say(svc, "iptal")
+        self.say(svc, "iptal", device=VOICE_REMOTE)  # another device's message keeps this one's pending
+        self.assertEqual(self.say(svc, "evet durdur", device=VOICE_REMOTE), ls._VOICE_STOPPED)
+        self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_STOPPED)
+        self.assertEqual(jobs.stops, ["j1", "j1"])  # each device confirmed its own ask, once each
+
+    def test_devam_without_confirm_does_not_resume(self):
+        svc, _ = self.voice()
+        self.assertEqual(self.say(svc, "devam"), ls._VOICE_ASK_RESUME)
+        self.assertEqual(self.asks(svc), [])
+        self.assertEqual(self.say(svc, "evet devam"), ls._VOICE_RESUMED)
+        self.assertEqual(self.asks(svc), ["resume"])
+
+    def test_unknown_outcome_job_never_restarted(self):
+        svc, jobs = self.voice(("j1", "A", "unknown_outcome", False), ("j2", "B", "stop_failed", True))
+        self.assertEqual(self.say(svc, "durum"), "2 iş: 1 durdurulamadı, 1 sonucu bilinmiyor.")  # both seen
+        self.assertEqual(self.say(svc, "iptal"), vc.ASK_CANCEL.text)
+        self.say(svc, "devam et")
+        self.say(svc, "evet devam")
+        self.assertEqual(jobs.stops, [])
+        jobs.rows = [("j3", "C", "running", True)]
+        self.assertIsInstance(svc.send({"name": "resize", "size": "small"}), Command)
+        self.assertEqual(self.say(svc, "iptal"), ls._VOICE_ASK_STOP)
+        jobs.rows = [("j3", "C", "unknown_outcome", False)]  # the outcome turns unknown before the yes
+        self.assertIsInstance(svc.send({"name": "resize", "size": "large"}), Command)
+        self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_GONE)
+        self.assertEqual(jobs.stops, [])
+
+    def test_duraklat_submits_conveyor_pause_not_n6(self):
+        svc, _ = self.voice()
+        self.assertEqual(self.say(svc, "duraklat"), ls._VOICE_PAUSED)
+        self.assertEqual(self.say(svc, "beklet", device=VOICE_REMOTE), ls._VOICE_PAUSED)
+        self.assertEqual((self.asks(svc), self.asks(svc, VOICE_REMOTE)), (["pause"], ["pause"]))
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+        self.assertFalse([n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
+                          and "n6" in ast.dump(n)])  # D1: never N6's persistent PAUSE
+        off, _ = self.voice(requests=False)
+        self.assertEqual(self.say(off, "duraklat"), ls._VOICE_FAILED)  # the handler's refusal, never a fake ok
+
+    def test_durum_replies_without_side_effect(self):
+        svc, jobs = self.voice(("j1", "Gizli", "running", True), ("j2", "B", "done", True))
+        line = self.say(svc, "Durum.")
+        self.assertEqual(line, "2 iş: 1 sürüyor, 1 bitti.")
+        self.assertEqual((jobs.stops, self.asks(svc), self.brain.asked), ([], [], []))
+
+    def test_yeni_konu_switches_focus(self):
+        store = Store()
+        svc, _ = self.voice(feed=StoreFeed(store), focus=store)
+        self.assertTrue(until(lambda: len((svc.view().topics or {}).get("topics", [])) == 3))
+        self.assertEqual(self.say(svc, "yeni konu"), vc.ASK_TOPIC.text)
+        self.assertEqual(self.say(svc, "beta konu"), ls._VOICE_TOPIC)
+        self.assertEqual(store.focus.topic, TITLES[1])
+        self.say(svc, "konu değiştir")
+        self.assertRegex(svc.send(text("Yepyeni")).entry_id, r"^in:pc:")  # no producer for a fresh title
+        self.assertEqual(store.focus.topic, TITLES[1])
+
+    def test_cancel_without_confirm_stops_nothing(self):
+        for device in (LOCAL_DEVICE, VOICE_REMOTE):
+            svc, jobs = self.voice(("j1", "Gizli", "running", True))
+            for words in ("iptal", "iptal et", "durum", "iptal"):  # asking again is not a yes
+                self.say(svc, words, device=device)
+            self.assertRegex(svc.send(text("evet"), device=device).entry_id, r"^in:pc:")  # a bare yes is chat
+            self.assertEqual(self.say(svc, "evet durdur", device=device), ls._VOICE_NO_PENDING)
+            self.assertEqual((jobs.stops, self.asks(svc, device)), ([], []))
+
+    def test_text_during_reading_is_never_a_command(self):
+        from tests import test_face_speak_port as speak_port, test_tts_barge as barge  # they import this module
+        for device in (LOCAL_DEVICE, VOICE_REMOTE):
+            for words in ("evet durdur", "iptal", "duraklat", "durum"):
+                self._old = set(threading.enumerate())
+                said, inbox = [], Inbox()
+                fake = barge.BargeSpeaker(said)
+                svc, jobs = self.voice(("j1", "A", "running", True), inbox=inbox, speaker=fake, said=said,
+                                       outbox=speak_port.outbox.Outbox(clock=lambda: 0.0), speak_wait=0.0)
+                eid = speak_port.jarvis_row(svc)
+                self.say(svc, "iptal", device=device)  # a confirm is pending when the reading starts
+                fake.gate, fake.entered = threading.Event(), threading.Event()
+                self.addCleanup(fake.gate.set)  # voice() made the service above: opens before its stop()
+                self.assertIsInstance(barge.ServiceBargeTests.ask(svc, eid, device), Command)
+                self.assertTrue(fake.entered.wait(10))
+                rows = len(svc._voice_rows)
+                self.assertRegex(svc.send(text(words), device=device).entry_id, r"^in:pc:", words)
+                self.assertEqual((jobs.stops, self.asks(svc, device), len(svc._voice_rows)), ([], [], rows), words)
+                self.assertEqual(svc.view(device).speech["state"], "stopped")  # it was the barge-in
+                fake.gate.set()
+                speak_port.SpeakServiceTests.settle(self, svc)
+                self.assertEqual(self.say(svc, "evet durdur", device=device), ls._VOICE_NO_PENDING)
+                self.assertEqual(jobs.stops, [])
+
+    def test_two_devices_confirm_race_stops_once(self):
+        svc, jobs = self.voice(("j1", "A", "running", True))
+        self.say(svc, "iptal")  # only the local window asked
+        start, got, errors = threading.Barrier(2), [], []
+
+        def confirm(device):
+            try:
+                start.wait(5)
+                got.append(svc.send(text("evet durdur"), device=device))
+            except Exception as error:  # noqa: BLE001 - a thread's failure must fail the test
+                errors.append(error)
+        threads = [threading.Thread(target=confirm, args=(d,)) for d in (LOCAL_DEVICE, VOICE_REMOTE)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual((errors, [type(r) for r in got]), ([], [Command, Command]))
+        self.assertEqual(jobs.stops, ["j1"])
+        self.assertEqual(sorted(r["text"] for r in svc._voice_rows[1:]),
+                         sorted([ls._VOICE_NO_PENDING, ls._VOICE_STOPPED]))
+
+    def test_neg_confirm_rechecks_the_job(self):
+        for after in ((), (("j1", "A", "stop_failed", True),), (("j1", "A", "running", False),)):
+            svc, jobs = self.voice(("j1", "A", "running", True))
+            self.assertEqual(self.say(svc, "iptal"), ls._VOICE_ASK_STOP)
+            jobs.rows = list(after)
+            self.assertIsInstance(svc.send({"name": "resize", "size": "small"}), Command)
+            self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_GONE, after)
+            self.assertEqual(jobs.stops, [])
+
+    def test_neg_refused_handler_is_never_reported_as_done(self):
+        svc, jobs = self.voice(("j1", "A", "running", True), requests=False)
+        self.say(svc, "devam")
+        self.assertEqual(self.say(svc, "evet devam"), ls._VOICE_FAILED)
+        self.say(svc, "iptal")
+        with mock.patch.object(jobs, "stop", side_effect=RuntimeError("x")):
+            self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_FAILED)
+        store = Store()
+        svc, _ = self.voice(feed=StoreFeed(store), focus=store)
+        self.assertTrue(until(lambda: len((svc.view().topics or {}).get("topics", [])) == 3))
+        self.say(svc, "yeni konu")
+        with mock.patch.object(svc, "_topic_open", return_value=Refusal("not_available")):
+            self.assertEqual(self.say(svc, "beta konu"), ls._VOICE_FAILED)
+
+    def test_neg_stopped_service_acts_on_no_command(self):
+        svc, _ = self.voice()
+        svc._stop.set()  # stop() lands after send()'s own check
+        with mock.patch.object(svc, "_conveyor_control") as control:
+            self.assertEqual(svc._send_text(Command("send_text", text="duraklat")), Refusal("stopped"))
+        control.assert_not_called()
+
+    def test_neg_raising_route_is_chat(self):
+        svc, _ = self.voice()
+        with mock.patch.object(ls.router_tr, "route", side_effect=RuntimeError("x")):
+            self.assertRegex(svc.send(text("durum")).entry_id, r"^in:pc:")
+
+    def test_neg_untitled_topic_is_no_match(self):
+        svc, _ = self.voice()
+        self.say(svc, "yeni konu")
+        listed = SimpleNamespace(topics={"topics": [{"id": "t1", "title": None}]}, jobs=None)
+        with mock.patch.object(svc, "_view", listed):
+            self.assertIsNone(svc._voice(Command("send_text", text="alfa konu"), LOCAL_DEVICE))
+
+    def test_neg_unusable_device_is_the_local_window(self):
+        for device in (None, "", 7):
+            svc, jobs = self.voice(("j1", "A", "running", True))
+            svc._voice(Command("send_text", text="iptal"), device)
+            self.assertEqual(svc._voice_pending, {LOCAL_DEVICE: ("cancel", "j1")}, repr(device))
+            self.assertEqual(jobs.stops, [])
+
+    def test_voice_replies_are_capped(self):
+        svc, _ = self.voice()
+        for _ in range(ls._VOICE_ROWS + 2):
+            self.say(svc, "durum")
+        shown = [r.entry_id for r in svc.view().rows if str(r.entry_id).startswith("voice:")]
+        self.assertEqual(shown, [f"voice:{n}" for n in range(3, ls._VOICE_ROWS + 3)])
 
 
 if __name__ == "__main__":

@@ -63,7 +63,7 @@ PURE_IMPORTS = {"math", "fractions", "decimal", "typing", "dataclasses", "enum",
 DEVICES_IMPORTS = {"__future__", "argparse", "base64", "contextlib", "dataclasses", "hashlib", "hmac", "json", "os",
                    "pathlib", "re", "secrets", "sys", "tempfile", "threading", "time", "unicodedata"}
 # FACEBIND1 local service: exactly what local_service.py imports (one log file, one lock file, one thread); no network.
-LOCAL_SERVICE_IMPORTS = {"__future__", "json", "os", "queue", "secrets", "threading", "time", "pathlib", "msvcrt", "fcntl",
+LOCAL_SERVICE_IMPORTS = {"jarvis.face.voice_cmd", "jarvis.router_tr", "__future__", "json", "os", "queue", "secrets", "threading", "time", "pathlib", "msvcrt", "fcntl",
                          "jarvis.talk_packet",  # N5REFEED1
                          "jarvis.brain_port", "jarvis.brain_standby", "jarvis.face.port", "jarvis.talk_boundary", "jarvis.talk_core",
                          # FACEPANEHOOK1 pane feed: board file, topics and remaining doc through pane_feed.

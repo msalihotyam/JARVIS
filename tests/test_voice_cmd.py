@@ -3,7 +3,7 @@
 import ast
 import unittest
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
 from jarvis.face import voice_cmd as vc
 from jarvis.router_tr import Route, route
@@ -49,7 +49,42 @@ class NegativeTests(unittest.TestCase):
         only_bad = _view(("j1", "A", "unknown_outcome", True), ("j2", "B", "stop_failed", True))
         self.assertEqual(vc.decide(route("iptal"), only_bad), vc.ASK_CANCEL)
         mixed = _view(("j1", "A", "unknown_outcome", True), ("j2", "B", "stop_failed", True), ("j3", "C", "running", True))
-        self.assertEqual(vc.decide(route("iptal"), mixed), vc.StopJob("j3"))
+        self.assertEqual(vc.decide(route("iptal"), mixed), vc.Confirm(vc.StopJob("j3")))
+
+    def test_neg_duplicate_job_id_asks(self):
+        dup = _view(("j1", "A", "running", True), ("j1", "B", "done", True))
+        self.assertEqual(vc.decide(route("iptal"), dup), vc.ASK_CANCEL)
+        self.assertEqual(vc.decide(route("iptal"), _view(("j1", "A", "running", True), ("j1", "A", "running", True))),
+                         vc.ASK_CANCEL)
+
+    def test_neg_jobs_not_a_sequence_is_no_jobs(self):
+        for jobs in ({("j1", "A", "running", True): 1}, True, 5, "j1", None):
+            view = MappingProxyType({"jobs": jobs})
+            self.assertEqual(vc.decide(route("iptal"), view), vc.ASK_CANCEL, repr(jobs))
+            self.assertEqual(vc.decide(route("durum"), view), vc.StatusText("Kayıtlı iş yok."), repr(jobs))
+
+    def test_neg_intent_not_a_string_returns_none(self):
+        for intent in ([], {}, None, 5):  # an unhashable intent must not raise
+            self.assertIsNone(vc.decide(SimpleNamespace(lane="L0", intent=intent), _view()), repr(intent))
+
+    def test_neg_view_not_a_mapping_returns_none(self):
+        class GetOnly:
+            def get(self, key, default=None):
+                return (("j1", "A", "running", True),) if key == "jobs" else default
+        for view in (None, [("j1", "A", "running", True)], GetOnly(), "jobs", 5):
+            for text in ("iptal", "durum", "yeni konu", "duraklat"):
+                self.assertIsNone(vc.decide(route(text), view), (repr(view), text))
+        self.assertEqual(vc.decide(route("iptal"), {"jobs": [("j1", "A", "running", True)]}),
+                         vc.Confirm(vc.StopJob("j1")))  # a plain dict and a list container are fine
+
+    def test_neg_str_subclass_row_makes_cancel_ask(self):
+        class S(str):
+            pass
+        good = ("j2", "B", "running", True)
+        for bad in (("bad",), ["j4", "D", "running", True], ("j5", "E", "running", 1), (S("j6"), "F", "running", True),
+                    ("j7", S("G"), "running", True), ("j8", "H", S("running"), True)):
+            self.assertEqual(vc.decide(route("iptal"), _view(good, bad)), vc.ASK_CANCEL, repr(bad))
+            self.assertEqual(vc.decide(route("durum"), _view(good, bad)), vc.StatusText("1 iş: 1 sürüyor."), repr(bad))
 
     def test_resume_needs_confirm(self):
         for text in ("devam et", "devam"):
@@ -68,10 +103,11 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(view["jobs"], rows)
         self.assertEqual(vc.decide(route("durum"), _view()), vc.StatusText("Kayıtlı iş yok."))
 
-    def test_cancel_single_stoppable_targets_it(self):
-        view = _view(("j1", "A", "done", True), ("j2", "B", "running", True), ("bad",), ["j4", "D", "running", True],
-                     ("j5", "E", "running", 1), ("c1", "Konveyör", "running", False))
-        self.assertEqual(vc.decide(route("iptal et"), view), vc.StopJob("j2"))
+    def test_cancel_single_stoppable_returns_confirm(self):
+        view = _view(("j1", "A", "done", True), ("j2", "B", "running", True), ("c1", "Konveyör", "running", False))
+        action = vc.decide(route("iptal et"), view)
+        self.assertEqual(action, vc.Confirm(vc.StopJob("j2")))  # D2: never a bare StopJob
+        self.assertIsNot(type(action), vc.StopJob)
 
     def test_pause_maps_conveyor_pause(self):
         for text in ("duraklat", "beklet"):
