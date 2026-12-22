@@ -14,11 +14,12 @@ import re
 import secrets
 import shutil
 import stat
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 from jarvis.clarify import MAX_EXAMPLES, MAX_TEXT, AcceptanceExample, ProjectBrief
-from jarvis.stage_git import _OID, StageGitError, _linked, export_commit
+from jarvis.stage_git import _OID, StageGitError, _linked, export_commit, tree_of
 from jarvis.work_checks import CHECK_TEMPLATES, CheckRefused, CheckResult, _ran_tool, _template
 from jarvis.work_regress import parse_output
 
@@ -31,21 +32,6 @@ _HEADER = "JARVIS TESLİM ÖZETİ, commit "
 #: pytest's "deselected" is accepted: those tests were never part of the requested run.
 _UNPROVEN = re.compile(r"\b(?:skipped|expected failures)=[1-9]|\b[1-9]\d* (?:skipped|xfailed)\b")
 _COLOUR = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-#: ``npm test``: every total line, green or not, in the order node:test, jest and vitest, mocha.
-_NPM_TOTAL = re.compile(r"^(?:# pass[ \t]+[0-9]+|[ \t]*Tests:?[ \t]+(?:[0-9]+ [a-z].*|no tests)"
-                        r"|[ \t]*[0-9]+ passing(?: \([^()\n]*\))?)[ \t]*$", re.MULTILINE)
-#: A total with at least one passed test; tests skipped beside it are accepted.
-_NPM_GREEN = re.compile(
-    r"# pass [1-9][0-9]*"
-    r"|[ \t]*Tests:[ \t]+(?:[0-9]+ [a-z]+, ){0,5}[1-9][0-9]* passed, (?:[0-9]+ [a-z]+, ){0,5}[0-9]+ total"
-    r"|[ \t]*Tests[ \t]+(?:[0-9]+ [a-z ]+ \| ){0,5}[1-9][0-9]* passed(?: \| [0-9]+ [a-z ]+){0,5} \([0-9]+\)"
-    r"|[ \t]*[1-9][0-9]* passing(?: \([^()\n]*\))?")
-#: A failure that a script hid behind exit 0, a second runner's or a workspace's included.
-_NPM_RED = re.compile(
-    r"^# (?:fail|cancelled)[ \t]+0*[1-9][0-9]*[ \t]*$"
-    r"|\b(?:Tests|Test Suites|Test Files):?[ \t]+(?:[0-9]+ [a-z ]{1,20}[,|] ?){0,5}[0-9]+ failed\b"
-    r"|^[ \t]*[0-9]+ fail(?:ed|ing)[ \t]*$|^[ \t]*(?:Type )?Errors[ \t]+[0-9]+ errors?\b|^npm (?:error|ERR!)",
-    re.MULTILINE)
 
 
 class DeliverRefused(CheckRefused):
@@ -87,20 +73,43 @@ def deliver(repo: str | Path, commit: str, dest: str | Path, *, brief: ProjectBr
         return refusal
 
 
+def _make(work: Path, made: list[Path]) -> None:
+    """``work.mkdir(parents=True)``; ``made`` gets only the parents that this very call made."""
+    def parents(folder: Path) -> None:
+        if folder != folder.parent and not folder.exists():
+            parents(folder.parent)
+            with suppress(FileExistsError):  # another call was faster, so it is not ours
+                folder.mkdir()
+                made.append(folder)
+
+    for last in (False, False, True):
+        try:
+            parents(work.parent)
+            return work.mkdir()
+        except FileNotFoundError:  # a failing call took away the empty parent it had made
+            if last:
+                raise
+
+
 def _write(repo: Path, done: Delivered, text: str) -> None:
     """Build beside the destination and rename last: ``done.folder`` is complete or absent."""
     # shortcut: a killed process leaves this sibling behind, sweep it if orphans ever pile up.
     work = done.folder.parent / f".teslim-{secrets.token_hex(4)}"
+    made: list[Path] = []
     try:
-        work.mkdir(parents=True)
+        tree_of(repo, done.commit)  # a bad commit is refused before anything is made
         try:
+            _make(work, made)
             export_commit(repo, done.commit, work / RESULT)
             with open(work / PAGE, "x", encoding="utf-8", newline="\n") as page:
                 page.write(text)
             os.rename(work, done.folder)  # on Windows this never replaces an existing target
         finally:
             shutil.rmtree(work, ignore_errors=True)
-    except (StageGitError, ValueError, OSError) as exc:
+            for parent in reversed(made):  # deepest first; rmdir only ever takes an empty folder
+                with suppress(OSError):
+                    os.rmdir(parent)
+    except (StageGitError, ValueError, OSError, RecursionError) as exc:  # _make recurses per parent
         raise DeliverRefused("delivery_failed", f"{type(exc).__name__}: {exc}") from exc
 
 
@@ -216,6 +225,8 @@ def _verdict(manual: bool, requested: tuple[str, ...] | None, result: CheckResul
         return "GEÇMEDİ, kontrol süresi içinde bitmedi."
     if result.exit_code != 0:
         return f"GEÇMEDİ, kontrol {result.exit_code} koduyla bitti."
+    if requested[:2] == ("npm", "test"):  # any script can print any total, so its text proves nothing
+        return "BELİRSİZ, npm testi hatasız bitti (kod 0) ama kaç testin koştuğunu doğrulayamam."
     if _proven(requested, result):
         return "GEÇTİ."
     return "BELİRSİZ, kontrol çalıştı ama örneğin geçtiğini kanıtlamadı."
@@ -232,18 +243,8 @@ def _proven(requested: tuple[str, ...] | None, result: CheckResult) -> bool:
     if prefix == ("ruff", "check"):  # its exit code is its result, unless an option changes that
         return not any(arg.startswith(("-", "@")) for arg in args)
     output = _COLOUR.sub("", f"{result.stdout}\n{result.stderr}")
-    if prefix == ("npm", "test"):
-        return not args and _npm_proven(re.sub(r"\r\n?", "\n", output))
     try:
         parsed = parse_output(output, result.runner)
     except ValueError:
         return False
     return parsed.total > 0 and not parsed.failed_ids and not _UNPROVEN.search(output)
-
-
-def _npm_proven(output: str) -> bool:
-    """Exactly one total of node:test, jest, vitest or mocha, and it is green."""
-    totals = _NPM_TOTAL.findall(output)
-    if len(totals) != 1 or not _NPM_GREEN.fullmatch(totals[0]) or _NPM_RED.search(output):
-        return False
-    return not totals[0].startswith("#") or len(re.findall(r"^# fail 0$", output, re.MULTILINE)) == 1

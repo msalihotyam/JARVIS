@@ -28,6 +28,7 @@ PYTEST = ("python", "-m", "pytest", "tests/test_a.py")
 NPM = ("npm", "test")
 RUFF = ("ruff", "check", "say.py")
 UNCLEAR = "BELİRSİZ, kontrol çalıştı ama örneğin geçtiğini kanıtlamadı."
+NPM_UNCLEAR = "BELİRSİZ, npm testi hatasız bitti (kod 0) ama kaç testin koştuğunu doğrulayamam."
 NODE = "# tests 2\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 5\n"
 JEST = "Test Suites: 1 passed, 1 total\nTests:       2 passed, 2 total\nTime:        0.5 s\n"
 VITEST = " Test Files  1 passed (1)\n      Tests  2 passed (2)\n   Duration  300ms\n"
@@ -233,6 +234,7 @@ class WorkDeliverTests(unittest.TestCase):
             self.refused("destination_exists")
 
     def test_interrupted_delivery_leaves_nothing_and_the_next_call_delivers(self):
+        self.dest = self.out / "yeni" / "alt" / "teslim"
         for step in ("export_commit", "os.rename"):
             with self.subTest(step=step):
                 with mock.patch(f"jarvis.work_deliver.{step}", side_effect=KeyboardInterrupt):
@@ -242,13 +244,83 @@ class WorkDeliverTests(unittest.TestCase):
         self.assertIs(type(self.deliver()), Delivered)
 
     def test_failed_delivery_is_a_refusal_that_leaves_nothing(self):
-        self.refused("delivery_failed", commit="0" * 40)
+        """No parent folder that the call made stays, and ``out``, empty and there before, does."""
         no_repo = self.home / "no_repo"
         no_repo.mkdir()
-        self.refused("delivery_failed", repo=no_repo)
-        for step, error in (("export_commit", ValueError("x")), ("os.rename", PermissionError(13, "x"))):
-            with self.subTest(step=step), mock.patch(f"jarvis.work_deliver.{step}", side_effect=error):
-                self.refused("delivery_failed")
+        for dest in (self.dest, self.out / "yeni" / "alt" / "teslim"):
+            self.refused("delivery_failed", repo=no_repo, dest=dest)
+            for step, error in (("export_commit", ValueError("x")), ("os.rename", PermissionError(13, "x"))):
+                with self.subTest(step=step, dest=dest):
+                    with mock.patch(f"jarvis.work_deliver.{step}", side_effect=error):
+                        self.refused("delivery_failed", dest=dest)
+
+    def test_unknown_commit_is_refused_before_a_folder_is_made(self):
+        real = Path.mkdir
+
+        def watched(path, *args, **kwargs):  # git itself runs in a scratch folder elsewhere
+            if path.is_relative_to(self.out):
+                raise AssertionError("a folder was made")
+            real(path, *args, **kwargs)
+        with mock.patch.object(Path, "mkdir", watched):
+            self.refused("delivery_failed", commit="0" * 40, dest=self.out / "yeni" / "teslim")
+
+    def test_parents_made_before_a_failing_one_are_taken_away(self):
+        real = os.mkdir
+
+        def denied(path, *args, **kwargs):
+            if Path(path).name == "alt" and Path(path).parent.exists():  # "yeni" is made by then
+                raise PermissionError(13, "denied")
+            real(path, *args, **kwargs)
+        with mock.patch.object(os, "mkdir", denied):
+            self.refused("delivery_failed", dest=self.out / "yeni" / "alt" / "teslim")
+
+    def test_parent_that_got_a_file_of_someone_else_stays(self):
+        dest = self.out / "yeni" / "alt" / "teslim"
+
+        def slow(*args):
+            (dest.parent / "mine.txt").write_bytes(b"mine")
+            raise ValueError("x")
+        with mock.patch.object(work_deliver, "export_commit", slow):
+            self.assertEqual(self.deliver(dest=dest).code, "delivery_failed")
+        self.assertEqual(snapshot(self.out), {"yeni": None, r"yeni\alt": None, r"yeni\alt\mine.txt": b"mine"})
+
+    def test_parent_that_another_call_makes_meanwhile_stays(self):
+        real = os.mkdir
+
+        def raced(path, *args, **kwargs):
+            if Path(path).name == "yeni":
+                real(path)  # the other call is faster, so ours gets FileExistsError
+            real(path, *args, **kwargs)
+        dest = self.out / "yeni" / "alt" / "teslim"
+        with mock.patch.object(os, "mkdir", raced):
+            with mock.patch.object(work_deliver, "export_commit", side_effect=ValueError("x")):
+                self.assertEqual(self.deliver(dest=dest).code, "delivery_failed")
+            self.assertEqual(snapshot(self.out), {"yeni": None})
+            os.rmdir(self.out / "yeni")
+            self.assertIs(type(self.deliver(dest=dest)), Delivered)
+
+    def test_shared_parent_that_another_call_takes_away_is_made_again(self):
+        dest = self.out / "yeni" / "alt" / "teslim"
+        real = os.mkdir
+        for times in (3, 1):  # every try, then only the first one
+            left = [times]
+
+            def raced(path, *args, **kwargs):
+                if Path(path).parent == dest.parent and left[0]:
+                    left[0] -= 1
+                    os.rmdir(dest.parent)
+                real(path, *args, **kwargs)
+            with self.subTest(times=times), mock.patch.object(os, "mkdir", raced):
+                if times == 3:
+                    with mock.patch.object(work_deliver, "export_commit") as export:
+                        self.refused("delivery_failed", dest=dest)
+                    export.assert_not_called()
+                else:
+                    self.assertIs(type(self.deliver(dest=dest)), Delivered)
+            self.assertEqual(left, [0])
+
+    def test_destination_too_deep_for_mkdir_is_refused(self):
+        self.refused("delivery_failed", dest=str(self.out) + r"\a" * 1200)
 
     # --- the page ---
 
@@ -288,8 +360,7 @@ class WorkDeliverTests(unittest.TestCase):
 
     def test_runner_that_is_not_the_one_of_the_command_is_unclear(self):
         for check, requested in ((result(runner="other"), ASKED), (result(runner=None), ASKED),
-                                 (npm(NODE, runner="other"), NPM), (npm(NODE, runner="node"), NPM),
-                                 (npm(JEST, runner="jest"), NPM), (ruff(runner="other"), RUFF),
+                                 (ruff(runner="other"), RUFF),
                                  (result(argv=(r"C:\t\tox.exe", "run"), runner=None, stdout=NODE), ("tox", "run"))):
             with self.subTest(argv=check.argv, runner=check.runner):
                 self.assertEqual(self.verdict(check, requested), UNCLEAR)
@@ -302,27 +373,33 @@ class WorkDeliverTests(unittest.TestCase):
             with self.subTest(arg=arg):
                 self.assertEqual(self.verdict(ruff(argv=("ruff", "check", arg)), ("ruff", "check", arg)), UNCLEAR)
 
-    def test_npm_run_that_proves_itself_is_passed(self):
-        for name, check in {
-                "node": npm(NODE), "jest": npm(stderr=JEST), "vitest": npm(VITEST), "mocha": npm(MOCHA),
-                "crlf": npm(NODE.replace("\n", "\r\n")),
-                "colour": npm(VITEST.replace("Tests  2 passed", "\x1b[2mTests\x1b[22m  \x1b[1m\x1b[32m2 passed\x1b[39m")),
-                "stdout without a last newline": npm("bitti", stderr=JEST),
-                "a title like a total": npm("  Tests 2FA login\n" + MOCHA),
-                "a title like an error": npm("  Errors 404 page\n" + JEST),
-                "a title like a failure": npm("  3 failing requests are retried\n" + MOCHA),
-                "a log line like a failure": npm("# fail 3 times, then recover\n" + NODE),
-                # The series decision asks for one passed test and no failed one, no more.
-                "jest, one skipped": npm(JEST.replace("2 passed, 2", "1 skipped, 1 todo, 2 passed, 4")),
-                "vitest, one skipped": npm(VITEST.replace("2 passed (2)", "2 passed | 1 skipped (3)")),
-        }.items():
-            with self.subTest(name=name):
-                self.assertEqual(self.verdict(check, NPM), "GEÇTİ.")
-        self.assertEqual(self.verdict(npm(NODE, exit_code=1), NPM), "GEÇMEDİ, kontrol 1 koduyla bitti.")
-
-    def test_npm_run_that_proves_nothing_is_unclear(self):
+    def test_npm_run_is_never_called_passed(self):
+        """Every output of both reviews: a script can print any of them, so none of them is a proof."""
         node0 = NODE.replace("pass 2", "pass 0")
+        jest1 = JEST.replace("2 passed, 2", "1 passed, 1")
         for name, stdout in {
+                # Outputs that read as green.
+                "node": NODE, "jest": JEST, "vitest": VITEST, "mocha": MOCHA, "crlf": NODE.replace("\n", "\r\n"),
+                "colour": VITEST.replace("Tests  2 passed", "\x1b[2mTests\x1b[22m  \x1b[1m\x1b[32m2 passed\x1b[39m"),
+                "a title like a total": "  Tests 2FA login\n" + MOCHA,
+                "a title like a count": "  Tests 2 new features\n" + MOCHA,
+                "a title like an error": "  Errors 404 page\n" + JEST,
+                "a title like a failure": "  3 failing requests are retried\n" + MOCHA,
+                "a log line like a failure": "# fail 3 times, then recover\n" + NODE,
+                "jest, one skipped": JEST.replace("2 passed, 2", "1 skipped, 1 todo, 2 passed, 4"),
+                "vitest, one skipped": VITEST.replace("2 passed (2)", "2 passed | 1 skipped (3)"),
+                # Outputs that were wrongly read as green.
+                "vitest, a word before failed": "Tests  1 passed | 1 test failed (2)\n",
+                "vitest, expected fail": VITEST.replace("2 passed (2)", "1 passed | 1 expected fail (2)"),
+                "mocha, failing in the brackets": "  1 passing (1 failing)\n",
+                "jest, total of zero": "Tests: 2 passed, 0 total\n",
+                "vitest, total below the passed count": "Tests  2 passed (1)\n",
+                "node, total of zero": "# tests 0\n# pass 1\n# fail 0\n",
+                "node, not ok": "not ok 1 - x\n# tests 1\n# pass 1\n# fail 0\n",
+                "jest, snapshot failed": "Snapshots:   1 failed, 1 total\n" + JEST,
+                "second runner, prefixed failing": jest1 + "web:test: 0 passing (5ms)\nweb:test: 1 failing\n",
+                "second runner, newer node failed": jest1 + "\u2139 pass 0\n\u2139 fail 2\n",
+                # Outputs that show nothing or a failure.
                 "empty": "", "echo stub": "tests passed\n", "truncated words": "5 passing students\n",
                 "node, zero": node0.replace("tests 2", "tests 0"),
                 "node, only skipped": node0.replace("skipped 0", "skipped 2"),
@@ -355,20 +432,25 @@ class WorkDeliverTests(unittest.TestCase):
                 "second script, npm error": JEST + "npm error Lifecycle script `test` failed with error:\n",
         }.items():
             with self.subTest(name=name):
-                self.assertEqual(self.verdict(npm(stdout), NPM), UNCLEAR)
-        self.assertEqual(self.verdict(npm(NODE, truncated=True), NPM), UNCLEAR)
+                self.assertEqual(self.verdict(npm(stdout), NPM), NPM_UNCLEAR)
+        for changes in ({"stderr": JEST}, {"stdout": "bitti", "stderr": JEST}, {"truncated": True},
+                        {"runner": "other"}, {"runner": "node"}, {"runner": "jest"}, {"runner": "unittest"}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.verdict(npm(**{"stdout": NODE, **changes}), NPM), NPM_UNCLEAR)
         more = (*NPM, "--", "-t", "x")
-        self.assertEqual(self.verdict(npm(NODE, argv=(r"C:\n\npm.cmd", *more[1:])), more), UNCLEAR)
+        self.assertEqual(self.verdict(npm(NODE, argv=(r"C:\n\npm.cmd", *more[1:])), more), NPM_UNCLEAR)
+        self.assertEqual(self.verdict(npm(NODE, exit_code=1), NPM), "GEÇMEDİ, kontrol 1 koduyla bitti.")
 
     def test_manual_example_also_shows_the_outcome_of_its_check(self):
         look = "SEN BAKACAKSIN, bu örnek elle kontrol edilir."
         self.assertEqual(self.verdict(None, None, manual=True), look)
         self.assertEqual(self.verdict(None, manual=True), look)
-        for check, outcome in ((npm(NODE), "GEÇTİ."), (npm(), UNCLEAR),
-                               (npm(exit_code=1), "GEÇMEDİ, kontrol 1 koduyla bitti."),
-                               (npm(timed_out=True), "GEÇMEDİ, kontrol süresi içinde bitmedi.")):
+        for check, asked, outcome in (
+                (GREEN, ASKED, "GEÇTİ."), (result(truncated=True), ASKED, UNCLEAR), (npm(NODE), NPM, NPM_UNCLEAR),
+                (npm(exit_code=1), NPM, "GEÇMEDİ, kontrol 1 koduyla bitti."),
+                (npm(timed_out=True), NPM, "GEÇMEDİ, kontrol süresi içinde bitmedi.")):
             with self.subTest(outcome=outcome):
-                self.assertEqual(self.verdict(check, NPM, manual=True), f"{look} Kontrolün sonucu: {outcome}")
+                self.assertEqual(self.verdict(check, asked, manual=True), f"{look} Kontrolün sonucu: {outcome}")
 
     def test_result_of_another_command_is_refused(self):
         self.refused("result_mismatch", checks=((None, GREEN),))
