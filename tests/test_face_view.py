@@ -1408,6 +1408,8 @@ class TalkBargeTest(unittest.TestCase):  # TTSBARGE1FIX F1: a Konuş press that 
         return face, factory
 
     def stops(self):
+        APP.processEvents()  # KEYHUSH1FIX: a press owes the stop; it leaves from a worker after the press
+        drain()
         return [d for _, d in self.shared.sent if d.get("name") == "speak_stop"]
 
     def test_start_press_while_speaking_sends_one_speak_stop(self):
