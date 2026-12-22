@@ -464,6 +464,16 @@ class GateFeedPathTests(unittest.TestCase):
         self.assert_refused(feed.write(self.build(), link), "--out not written: a link")
         self.assertEqual(target.read_text(encoding="utf-8"), "kept")
 
+    def test_neg_no_link_right_skips_the_link_test(self):
+        for denied in (OSError(22, "A required privilege is not held by the client", None, 1314),
+                       PermissionError(13, "Access is denied")):
+            kind, result = type(denied).__name__, unittest.TestResult()  # its own result: this run skips nothing
+            with self.subTest(kind), mock.patch.object(os, "symlink", side_effect=denied) as symlink:
+                GateFeedPathTests("test_neg_dangling_link_out_refused").run(result)
+                symlink.assert_called_once()
+                self.assertEqual((result.testsRun, result.errors, result.failures), (1, [], []))
+                self.assertEqual([why for _, why in result.skipped], [f"symlink not permitted here: {kind}"])
+
     @unittest.skipUnless(sys.platform == "win32", "junctions are a Windows thing")
     def test_neg_dangling_junction_out_refused(self):
         import _winapi
