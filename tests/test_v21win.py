@@ -34,6 +34,22 @@ def items(node):
         yield from items(child)
 
 
+def record_call(fx, sender=None, signal: str = "minimizeNow()") -> list:
+    """The effect's state at each call of ``signal`` (of ``fx`` unless a sender is given) -
+    its own clock, never the wall clock."""
+    run = fx.findChild(QObject, "windowPowerRun")
+    at_call: list = []
+    QObject.connect(sender or fx, SIGNAL(signal), lambda: at_call.append(
+        (fx.property("phase"), fx.property("t"), fx.property("contentOpacity"), fx.property("shrink"),
+         run.property("running"))))
+    return at_call
+
+
+def assert_safety_limit(test: unittest.TestCase, fx) -> None:
+    """The cap on a power down: the safety Timer, the effect + 60 ms."""
+    test.assertEqual(round(CAP * 1000), fx.findChild(QObject, "windowPowerSafety").property("interval"))
+
+
 class WindowPowerFxTests(UiTestCase):
     ambient = True      # THIZ: its subject is motion
 
@@ -57,19 +73,6 @@ class WindowPowerFxTests(UiTestCase):
         self.assertEqual(1, len(found))
         return found[0]
 
-    def record_call(self, fx):
-        """The effect's state at each minimize call - its own clock, never the wall clock."""
-        run = fx.findChild(QObject, "windowPowerRun")
-        at_call = []
-        QObject.connect(fx, SIGNAL("minimizeNow()"), lambda: at_call.append(
-            (fx.property("phase"), fx.property("t"), fx.property("contentOpacity"), fx.property("shrink"),
-             run.property("running"))))
-        return at_call
-
-    def assert_safety_limit(self, fx) -> None:
-        """The cap on a power down: the safety Timer, the effect + 60 ms."""
-        self.assertEqual(round(CAP * 1000), fx.findChild(QObject, "windowPowerSafety").property("interval"))
-
     def restore(self, root):
         root.setWindowStates(root.windowStates() & ~Qt.WindowState.WindowMinimized)      # what the taskbar does
 
@@ -82,11 +85,11 @@ class WindowPowerFxTests(UiTestCase):
     def test_a_the_minimize_control_powers_down_then_minimizes_once(self) -> None:
         _bridge, root, fx, spy = self.window()
         control = self.minimize_control(root)
-        at_call = self.record_call(fx)
+        at_call = record_call(fx)
         tap(root, control)
         self.assertEqual(("down", True, False, 1), (fx.property("phase"), fx.isVisible(), fx.isEnabled(), fx.property("plays")))
         self.assertEqual(0, spy.count())                                          # not before the effect
-        self.assert_safety_limit(fx)
+        assert_safety_limit(self, fx)
         tap(root, control)                                                        # a second click while it runs
         self.assertTrue(wait_until(lambda: spy.count() >= 1, 1000))
         # The effect ran first: the power-down timeline at its end, the room fully dark, the band shrunk into the core.
@@ -155,10 +158,10 @@ class WindowPowerFxTests(UiTestCase):
         _bridge, root, fx, spy = self.window()
         run = fx.findChild(QObject, "windowPowerRun")
         self.assertIsNotNone(run)
-        at_call = self.record_call(fx)
+        at_call = record_call(fx)
         tap(root, self.minimize_control(root))
         run.setProperty("running", False)                                        # the window not drawn: the timeline stalls
-        self.assert_safety_limit(fx)
+        assert_safety_limit(self, fx)
         self.assertTrue(wait_until(lambda: spy.count() >= 1, 1000))
         self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)              # the safety ends it whole
         self.assertEqual("Minimized", root.visibility().name)
