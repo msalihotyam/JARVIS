@@ -307,7 +307,7 @@ class PinnedRemoteTests(GateFixture):
         self.rec = Rec(self.offline)
 
     def offline(self, cwd, *args):
-        if args[0] in ("fetch", "push"):  # whatever target was asked for: no test can reach a network
+        if args[0] in ("fetch", "push", "ls-remote"):  # whatever target was asked for: no test can reach a network
             args = (*args[:-2], str(self.remote), args[-1])
         return self.g(cwd, *args)
 
@@ -395,8 +395,104 @@ class PinnedRemoteTests(GateFixture):
                 self.assert_config_refused("named like the pinned URL")
 
     def test_neg_follow_tags_refused(self):
-        self.set_config("[push]\nfollowTags = true\n")
-        self.assert_config_refused("more than main")
+        for line in ("followTags = true", "followTags", "followTags = 1", "followTags = on",
+                     "followTags = false\nfollowTags = true", "followTags = flase"):
+            with self.subTest(line):
+                self.set_config(f"[push]\n{line}\n")
+                self.assert_config_refused("more than main")
+
+    # "only" makes git push exit 0 and send nothing for this repository; the others can push submodules too
+    def test_neg_recurse_submodules_refused(self):
+        extras = [f"[push]\nrecurseSubmodules{end}\n" for end in (
+            " = only", " = ONLY", " = check", " = on-demand", " = true", "", " = no\nrecurseSubmodules = only")]
+        extras += [f"[submodule]\nrecurse{end}\n" for end in (" = true", "", " = 1")]
+        for extra in extras:
+            with self.subTest(extra):
+                self.set_config(extra)
+                self.assert_config_refused("submodules")
+        self.set_config()
+        (self.repo.parent / "empty-config").write_text(extras[0], encoding="utf-8")  # the sandbox's global file
+        self.assert_config_refused("submodules")
+
+    def test_config_that_changes_nothing_is_accepted(self):
+        for off in ("false", "No", "off", "0", '""'):
+            with self.subTest(off):
+                self.ok(self.remote, "update-ref", "refs/heads/main", self.base)
+                self.set_config(f"[push]\nfollowTags = {off}\nrecurseSubmodules = {off}\n[submodule]\nrecurse = {off}\n"
+                                f'[submodule "x"]\nrecurse = true\n[url "{OTHER}"]\ndescription = insteadOf\n')
+                self.assertEqual(self.run_gate(), m.Verdict("pushed", "key 1 and key 2 held", self.sha))
+                self.assertEqual(self.remote_main(), self.sha)
+
+    # race: the settings come after the last config check; only the flags of the push can answer them
+    def test_neg_config_changed_during_push_sends_main_only(self):
+        self.ok(self.repo, "tag", "-a", "-m", "t", "v1", self.sha)
+        for line in ("recurseSubmodules = only", "followTags = true"):
+            def hook(rec, args, line=line):
+                if args[0] == "push":
+                    self.set_config(f"[push]\n{line}\n")
+            with self.subTest(line):
+                self.ok(self.remote, "update-ref", "refs/heads/main", self.base)
+                self.set_config()
+                self.rec = Rec(self.offline, hook)
+                self.assertEqual(self.run_gate().status, "pushed")
+                self.assertEqual(self.ok(self.remote, "for-each-ref", "--format=%(objectname) %(refname)"),
+                                 self.sha + " refs/heads/main")
+
+    # "git push <sha>:<ref>" takes a ref named like the sha before the commit itself
+    def test_neg_ref_named_like_the_sha_is_never_pushed(self):
+        child = self.commit("c.txt", "c\n")
+        self.ok(self.repo, "update-ref", "refs/heads/cand", self.sha)
+        for ref in ("refs/tags/" + self.sha, "refs/heads/" + self.sha):
+            with self.subTest(ref):
+                self.ok(self.remote, "update-ref", "refs/heads/main", self.base)
+                self.ok(self.repo, "update-ref", ref, child)
+                self.assertEqual(self.run_gate().status, "pushed")
+                self.assertEqual(self.remote_main(), self.sha)
+                self.ok(self.repo, "update-ref", "-d", ref)
+
+    # git push can exit 0 and send nothing: only the look at remote main can tell
+    def test_neg_push_that_sends_nothing_is_never_reported_pushed(self):
+        self.rec = Rec(lambda cwd, *args: (0, "") if args[0] == "push" else self.offline(cwd, *args))
+        verdict = self.run_gate()
+        self.assertEqual(self.remote_main(), self.base)
+        self.assertEqual(verdict, m.Verdict(
+            "blocked", "push outcome unknown: remote main does not show the approved commit"))
+
+    def test_neg_unconfirmed_push_is_never_reported_pushed(self):
+        def answer(verb, rc, out):
+            def git(cwd, *args):
+                if args[0] == verb:
+                    if rc is None:
+                        raise GitUnavailable("timeout")
+                    return rc, out
+                return self.offline(cwd, *args)
+            return git
+        line = self.sha + "\trefs/heads/main"
+        other = self.base + "\trefs/heads/main"
+        for verb, rc, out in (("push", None, ""), ("push", 1, ""), ("push", 128, "rejected"), ("push", 10 ** 5000, ""),
+                              ("push", "0", ""), ("ls-remote", None, ""), ("ls-remote", 1, line),
+                              ("ls-remote", False, line), ("ls-remote", 0, line.encode()), ("ls-remote", 0, ""),
+                              ("ls-remote", 0, other), ("ls-remote", 0, self.sha),
+                              ("ls-remote", 0, self.sha + "\trefs/heads/x/refs/heads/main"),
+                              ("ls-remote", 0, line + "\n" + other), ("ls-remote", 0, other + "\n" + line)):
+            with self.subTest(verb=verb, rc=repr(rc) if rc != 10 ** 5000 else "huge", out=out):
+                self.ok(self.remote, "update-ref", "refs/heads/main", self.base)
+                self.rec = Rec(answer(verb, rc, out))
+                verdict = self.run_gate()
+                self.assertEqual((verdict.status, verdict.sha), ("blocked", None))
+                self.assertIn("push outcome unknown", verdict.reason)
+                self.assertEqual([c[0] for c in self.rec.calls].count("push"), 1)
+
+    # another fetch in the same worktree writes FETCH_HEAD: the confirmation must not read it
+    def test_neg_fetch_head_is_not_the_confirmation(self):
+        def git(cwd, *args):
+            if args[0] == "push":
+                (self.repo / ".git" / "FETCH_HEAD").write_text(self.sha + "\t\tx\n", encoding="utf-8")
+                return 0, ""
+            return self.offline(cwd, *args)
+        self.rec = Rec(git)
+        self.assertEqual(self.run_gate().status, "blocked")
+        self.assertEqual(self.rec.calls[-1], ("ls-remote", URL, "refs/heads/main"))
 
     def test_neg_second_push_url_refused(self):
         for origin, text in ((f"url = {URL}\npushurl = {URL}\npushurl = {OTHER}\n", "push URL"),
@@ -441,8 +537,10 @@ class PinnedRemoteTests(GateFixture):
         self.assertEqual(self.run_gate(), m.Verdict("pushed", "key 1 and key 2 held", self.sha))
         self.assertEqual(self.remote_main(), self.sha)
         calls = self.rec.calls
-        self.assertEqual(calls[-1], ("push", URL, self.sha + ":refs/heads/main"))
-        self.assertEqual(calls[-2][0], "config")
+        self.assertEqual(calls[-3][0], "config")
+        self.assertEqual(calls[-2:], [("push", "--no-follow-tags", "--no-recurse-submodules", URL,
+                                       self.sha + "^{commit}:refs/heads/main"),
+                                      ("ls-remote", URL, "refs/heads/main")])  # then only the look at the result
         self.assertIn(("fetch", "--no-tags", URL, "refs/heads/main"), calls)
         self.assertEqual([c[0] for c in calls].count("push"), 1)
         self.assertFalse(any("--force" in a or a.startswith("+") for c in calls for a in c))
