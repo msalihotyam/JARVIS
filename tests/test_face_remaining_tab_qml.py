@@ -16,11 +16,12 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import QObject, QPointF, Property, QtMsgType, QUrl, Qt, Slot, qInstallMessageHandler  # noqa: E402
-from PySide6.QtGui import QFont, QGuiApplication, QImage  # noqa: E402
+from PySide6.QtCore import QObject, QPointF, Property, QtMsgType, QUrl, Qt, Signal, Slot, qInstallMessageHandler  # noqa: E402
+from PySide6.QtGui import QFont, QFontMetricsF, QGuiApplication, QImage  # noqa: E402
 from PySide6.QtQuick import QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
+from jarvis.face import port, view, wire  # noqa: E402
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each  # noqa: E402
 
@@ -57,6 +58,22 @@ class Face(QObject):
     @Slot(str)
     def stopJob(self, job_id):                    # FACEJOBS1: records each Durdur; the real one is view.FaceModel.stopJob
         self.stopped.append(job_id)
+
+
+class DetailFace(Face):
+    """AC3UI1: the fake `face` with a jobDetail that can change; plain Face has no such property at all."""
+
+    jobDetailChanged = Signal()
+
+    def __init__(self, jobs, detail) -> None:
+        super().__init__({"rows": []}, jobs)
+        self._detail = detail
+
+    def change(self, detail):
+        self._detail = detail
+        self.jobDetailChanged.emit()
+
+    jobDetail = Property("QVariant", lambda self: self._detail, notify=jobDetailChanged)
 
 
 class Bare(QObject):
@@ -199,9 +216,9 @@ class RemainingTabTests(unittest.TestCase):
             self.view = None
             pump(10)
 
-    def load(self, remaining=None, bare=False, width=W, jobs=None):
+    def load(self, remaining=None, bare=False, width=W, jobs=None, face=None):
         self._close()
-        self.face = Bare() if bare else Face(remaining, jobs)
+        self.face = face if face is not None else Bare() if bare else Face(remaining, jobs)
         self.view = QQuickView()
         self.view.engine().warnings.connect(lambda found: self.warnings.extend(w.toString() for w in found))
         self.view.rootContext().setContextProperty("face", self.face)
@@ -576,6 +593,114 @@ class JobSectionTests(unittest.TestCase):
         label = [c for c in walk(stop) if c.objectName() == "jobStopText"][0]
         self.assertEqual(label.property("text"), "Durdur")
         self.assertEqual(self.font(label).pixelSize(), TK["type_control_size"])
+
+
+DETAIL = {"step": "Kaynakları okuyor", "next": "Taslağı yazacak", "blocked": "Onay bekliyor", "preview": "İlk paragraf"}
+LINES = {"jobStep": "Adım: Kaynakları okuyor", "jobNext": "Sonraki adım: Taslağı yazacak",
+         "jobBlocked": "Engel: Onay bekliyor", "jobPreview": "Önizleme: İlk paragraf"}
+
+
+class JobDetailRowTests(unittest.TestCase):
+    """AC3UI1: step, next step, blocker and preview under a job's row, from face.jobDetail by job id."""
+
+    J = JobSectionTests  # borrowed helpers only
+    setUp, tearDown, _close, load, items, at, live, kids, row, click = (
+        J.setUp, J.tearDown, J._close, J.load, J.items, J.at, J.live, J.kids, J.row, J.click)
+
+    def show(self, detail, running=None, done=(), **kw):
+        jobs = {"skipped": 0, "running": [job(1)] if running is None else running, "done": list(done)}
+        self.load(face=Face({"rows": []}, jobs) if detail is None else DetailFace(jobs, detail), **kw)
+
+    def lines(self):
+        return {name: [i.property("text") for i in self.live(name)] for name in LINES}
+
+    def geometry(self):
+        return [(row.height(), *(self.at(self.kids(row)[name]) for name in ("jobTitle", "jobState", "jobStop")))
+                for row in self.live("jobRow")]
+
+    def test_preview_markup_is_shown_as_plain_text(self):
+        markup = '<b>kalın</b> <img src="x.png"> &amp; **a**'
+        self.show({"j1": {**DETAIL, "preview": markup, "step": markup}})
+        for name in ("jobPreview", "jobStep"):
+            shown = self.live(name)[0]
+            self.assertTrue(shown.property("text").endswith(": " + markup))
+            self.assertEqual(shown.property("lineCount"), 1)
+            literal = QFontMetricsF(shown.property("font")).horizontalAdvance(shown.property("text"))
+            self.assertAlmostEqual(shown.property("contentWidth"), literal, delta=2)     # every tag character is drawn
+
+    def test_row_without_detail_looks_as_before(self):
+        rows = [job(1), job(2, _STATE_TEXT["stop_failed"], reason="erişim yok")]
+        blank = dict.fromkeys(DETAIL, "")
+        for width in (W, 284):
+            self.show(None, rows, width=width)               # a face without the property: the look before this slice
+            before = self.geometry()
+            for height, title, state, _stop in before:
+                top = max(title[3], TK["size_control_min"])
+                self.assertAlmostEqual(height, 1 + (top + state[3] if width == 284 else max(top, state[3])), delta=0.5)
+            self.show({}, rows, width=width)
+            for detail in ({}, {"j9": DETAIL}, {"j1": blank}, "x", [], {"j1": None, "j2": [1]},
+                           {"j1": {"step": 5, "next": None, "blocked": [], "preview": {}}}):
+                with self.subTest(width=width, detail=detail):
+                    self.face.change(detail)
+                    pump(20)
+                    self.assertEqual(self.lines(), dict.fromkeys(LINES, []))
+                    self.assertEqual(self.geometry(), before)
+
+    def test_long_preview_does_not_push_the_stop_button_out(self):
+        for width in (W, 284):
+            self.show({}, width=width)
+            before = self.geometry()[0]
+            for preview in ("uzun metin " * 54, "ş" * 600):
+                with self.subTest(width=width, preview=preview[:3]):
+                    self.face.change({"j1": {**DETAIL, "preview": preview}})
+                    pump(20)
+                    self.face.stopped.clear()
+                    self.assertEqual(self.geometry()[0][1:], before[1:])        # title, state and Durdur did not move
+                    row, kids = self.live("jobRow")[0], self.row("iş 1")
+                    block, shown = kids["jobDetail"], self.live("jobPreview")[0]
+                    self.assertGreaterEqual(block.y(), kids["jobStop"].y() + kids["jobStop"].height())
+                    self.assertGreaterEqual(block.y(), kids["jobState"].y() + kids["jobState"].height())
+                    self.assertAlmostEqual(block.y() + block.height(), row.height(), delta=0.5)
+                    self.assertGreater(shown.property("lineCount"), 1)
+                    self.assertLessEqual(shown.property("contentWidth"), row.width() - TK["space_12"] + 0.5)
+                    self.click(kids["jobStop"])
+                    self.assertEqual(self.face.stopped, ["j1"])
+
+    def test_detail_updates_when_the_view_changes(self):
+        self.show({"j1": DETAIL})
+        row, stop = self.live("jobRow")[0], self.row("iş 1")["jobStop"]
+        stop.forceActiveFocus()
+        self.assertTrue(stop.hasActiveFocus())
+        self.face.change({"j1": {**DETAIL, "preview": "İkinci paragraf", "blocked": ""}})
+        pump(20)
+        self.assertEqual(self.lines(), {**{k: [v] for k, v in LINES.items()},
+                                        "jobPreview": ["Önizleme: İkinci paragraf"], "jobBlocked": []})
+        self.assertIs(self.live("jobRow")[0], row)               # the row was not rebuilt, so Durdur keeps the focus
+        self.assertTrue(stop.hasActiveFocus())
+        self.face.change({})
+        pump(20)
+        self.assertEqual(self.lines(), dict.fromkeys(LINES, []))
+
+    def test_each_detail_is_under_its_own_job(self):
+        self.show({"j2": DETAIL}, [job(1), job(2)])
+        self.assertEqual(self.lines(), {k: [v] for k, v in LINES.items()})
+        first, second = self.live("jobRow")
+        self.assertEqual(self.kids(first)["jobDetail"].height(), 0)
+        self.assertGreater(self.kids(second)["jobDetail"].height(), 0)
+        tops = [self.at(self.live(name)[0])[1] for name in LINES]
+        self.assertEqual(tops, sorted(set(tops)))                # step, next step, blocker, preview, top to bottom
+
+    def test_the_real_view_object_draws_the_same_on_both_machines(self):
+        jobs = {"skipped": 0, "running": [job(1)], "done": []}
+        local = port.present([], {"ring": "idle"}, "Proje", "yazili", "small", "ok", jobs=jobs, job_detail=(
+            {"id": "j1", **DETAIL, "done": 2, "total": 5, "at": "2026-12-22T09:30:00+00:00", "openable": True},))
+        remote = wire.decode_view(wire.encode_view("b", 1, local))[2]
+        for setup, shown in (("predator-local", local), ("nitro-remote", remote)):
+            with self.subTest(setup=setup):
+                face = view.FaceView(port.FakeService(views=(shown,)), lambda: 1000.0)
+                face.refresh()
+                self.load(face=face)
+                self.assertEqual(self.lines(), {k: [v] for k, v in LINES.items()})
 
 
 if __name__ == "__main__":

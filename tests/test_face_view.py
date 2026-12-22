@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ import shiboken6  # noqa: E402
 from PySide6.QtCore import Property, QCoreApplication, QEvent, QObject, QPersistentModelIndex, QThreadPool, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
-from jarvis.face import pair_form, port, speak_player, status_word, tokens, view  # noqa: E402
+from jarvis.face import pair_form, port, speak_player, status_word, tokens, view, wire  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 from tests.test_face_ui_gc import own_views  # noqa: E402
 
@@ -1538,6 +1539,86 @@ class TalkBargeTest(unittest.TestCase):  # TTSBARGE1FIX F1: a Konuş press that 
                 face.talkToggle("button")
                 self.assertEqual(face.composer["state"], "listening")
                 self.assertEqual(self.stops(), [])
+
+
+JOBS = {"skipped": 0, "done": [], "running": [
+    {"id": f"job-{n}", "kind": "kod", "title": f"İş {n}", "state": "sürüyor", "stoppable": True,
+     "parent": None}
+    for n in range(port.JOB_DETAIL_CAP)]}
+
+
+def job_detail(n=0, **more):
+    return {"id": f"job-{n}", "step": "Kaynakları okuyor", "next": "Taslağı yazacak", "blocked": "", "done": 2,
+            "total": 5, "preview": "İlk paragraf", "at": "2026-12-22T09:30:00+00:00", "openable": False, **more}
+
+
+class JobDetailPaneTest(unittest.TestCase):
+    """AC3UI1: face.jobDetail, the map the job rows read."""
+
+    def shown(self, *views):
+        """A FaceView that has read the first view, and the names of its later signals."""
+        answers = [lambda v=v: v for v in views]
+        face, seen = view.FaceView(Script(*answers), lambda: T0), []
+        face.jobDetailChanged.connect(lambda: seen.append("detail"))
+        face.jobsChanged.connect(lambda: seen.append("jobs"))
+        return face, seen
+
+    def made(self, *rows, jobs=JOBS):
+        return port.present([], {"ring": "idle"}, "Proje", "yazili", "small", "ok", jobs=jobs, job_detail=rows)
+
+    def test_a_detail_the_port_would_not_send_shows_nothing_and_stops_no_pane(self):
+        good = self.made(job_detail())
+        for bad in (None, "x", 5, [job_detail()], (job_detail(), None), (job_detail(preview=None),),
+                    (job_detail(9),), (job_detail(), job_detail()), (job_detail(step="a\nb"),)):
+            with self.subTest(bad=bad):
+                broken = self.made(job_detail())
+                object.__setattr__(broken, "job_detail", bad)
+                object.__setattr__(broken, "jobs", {**good.jobs, "skipped": 3})
+                face, seen = self.shown(good, broken)
+                self.assertEqual(list(face.jobDetail), ["job-0"])
+                seen.clear()
+                face.refresh()
+                self.assertEqual(face.jobDetail, {})
+                self.assertEqual(face.jobs["skipped"], 3)            # the jobs of the same view still arrive
+                self.assertEqual(sorted(seen), ["detail", "jobs"])
+
+    def test_only_the_four_shown_texts_reach_the_row(self):
+        face, _ = self.shown(self.made(job_detail(openable=True)))
+        self.assertEqual(face.jobDetail, {"job-0": {"step": "Kaynakları okuyor", "next": "Taslağı yazacak",
+                                                    "blocked": "", "preview": "İlk paragraf"}})
+        face.jobDetail["job-0"]["step"] = "başka"                    # a reader cannot change what the face holds
+        self.assertEqual(face.jobDetail["job-0"]["step"], "Kaynakları okuyor")
+
+    def test_the_signal_comes_only_when_a_shown_text_changed(self):
+        face, seen = self.shown(self.made(job_detail()), self.made(job_detail()),
+                                self.made(job_detail(at="2026-12-22T09:31:00+00:00", done=3)),
+                                self.made(job_detail(preview="İkinci paragraf")), self.made())
+        seen.clear()
+        face.refresh()
+        face.refresh()
+        self.assertEqual(seen, [])
+        face.refresh()
+        self.assertEqual((seen, face.jobDetail["job-0"]["preview"]), (["detail"], "İkinci paragraf"))
+        face.refresh()
+        self.assertEqual((seen, face.jobDetail), (["detail"] * 2, {}))
+
+    def test_both_machines_show_the_same_full_size_detail_at_once(self):
+        full = self.made(*(job_detail(n, preview="ş" * 600, step="a" * 120) for n in range(port.JOB_DETAIL_CAP)))
+        barrier = threading.Barrier(2)
+
+        def window(setup):
+            face = view.FaceView(port.FakeService(views=(full,)) if setup == "predator-local" else
+                                 Script(lambda: wire.decode_view(wire.encode_view("b", 1, full))[2]), lambda: T0)
+            barrier.wait(10)
+            for _ in range(20):
+                face.refresh()
+            return face.jobDetail
+
+        with ThreadPoolExecutor(2) as pool:
+            local, remote = pool.map(window, ("predator-local", "nitro-remote"))
+        self.assertEqual(local, remote)
+        self.assertEqual(len(local), port.JOB_DETAIL_CAP)
+        self.assertEqual({len(d["preview"]) for d in local.values()}, {600})
 
 
 if __name__ == "__main__":
