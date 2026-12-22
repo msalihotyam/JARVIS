@@ -1286,6 +1286,18 @@ def imports(path):
                 yield a.name, {a.name}
 
 
+TG_RENDER_QTGUI = {"QColor", "QFont", "QFontDatabase", "QGuiApplication", "QImage", "QImageWriter", "QPainter", "QPen"}
+QTGUI_ROWS = {("tray.py", "QIcon"), ("capture.py", "QGuiApplication"), ("shot_attach.py", "QImage"),
+              *(("tg_render.py", name) for name in TG_RENDER_QTGUI)}    # TGRENDER1RLFIX: this file, these 8 names
+
+
+def qtgui_rows(face):
+    """(file below face, name) for every QtGui import."""
+    return {(path.relative_to(face).as_posix(), name) for path in face.rglob("*.py") for module, names in imports(path)
+            if module.startswith("PySide6.QtGui") or (module == "PySide6" and "QtGui" in names)
+            for name in names}
+
+
 class GuardTests(unittest.TestCase):
     def test_neg_note_needs_no_new_import(self):
         for module in ("os", "secrets", "uuid", "tempfile", "PySide6.QtNetwork", "jarvis.face.single_instance"):
@@ -1317,12 +1329,40 @@ class GuardTests(unittest.TestCase):
         for file_name in ("shell.py", "view.py"):
             self.assertFalse(_import_ok(file_name, "PySide6.QtGui", {"QIcon"}), file_name)
         # _import_ok lets some face files import any QtGui name, so what every file really imports is pinned here
-        self.assertEqual({("tray.py", "QIcon"), ("capture.py", "QGuiApplication"), ("shot_attach.py", "QImage")},
-                         {(path.name, name) for path in FACE.rglob("*.py") for module, names in imports(path)
-                          if module.startswith("PySide6.QtGui") or (module == "PySide6" and "QtGui" in names)
-                          for name in names})
+        self.assertEqual(QTGUI_ROWS, qtgui_rows(FACE))
         used = {n.id for n in ast.walk(ast.parse((FACE / "tray.py").read_text(encoding="utf-8"))) if isinstance(n, ast.Name)}
         self.assertFalse(used & {"__import__", "exec", "eval", "compile"})            # an import the guard cannot see
+
+    def test_neg_tg_render_qtgui_row_is_one_file_and_eight_names(self):    # TGRENDER1RLFIX
+        self.assertEqual(8, len(TG_RENDER_QTGUI))
+        self.assertTrue(_import_ok("tg_render.py", "PySide6.QtGui", set(TG_RENDER_QTGUI)))
+        for names in (TG_RENDER_QTGUI | {"QPixmap"}, {"QDesktopServices"}, {"QClipboard"}, {"*"}, {"PySide6.QtGui"}):
+            self.assertFalse(_import_ok("tg_render.py", "PySide6.QtGui", names), names)
+        source = (FACE / "tg_render.py").read_text(encoding="utf-8")
+        # each extra import, put into a scratch folder, is one row the exact set does not have
+        for file_name, line, extra in (("tg_render.py", "from PySide6.QtGui import QPixmap", "QPixmap"),
+                                       ("tg_render.py", "from PySide6.QtGui import *", "*"),
+                                       ("tg_render.py", "import PySide6.QtGui", "PySide6.QtGui"),
+                                       ("tg_render.py", "from PySide6 import QtGui", "QtGui"),
+                                       ("tg_render2.py", "from PySide6.QtGui import QImage", "QImage"),
+                                       ("sub/tg_render.py", "from PySide6.QtGui import QImage", "QImage")):
+            with self.subTest(file=file_name, line=line), tempfile.TemporaryDirectory() as tmp:
+                face = Path(tmp)
+                (face / "tg_render.py").write_text(source, encoding="utf-8")
+                self.assertEqual(set(), qtgui_rows(face) - QTGUI_ROWS)
+                target = face / file_name
+                target.parent.mkdir(exist_ok=True)
+                with target.open("a", encoding="utf-8") as out:
+                    out.write("\n" + line + "\n")
+                self.assertEqual({(file_name, extra)}, qtgui_rows(face) - QTGUI_ROWS)
+
+    def test_neg_tg_render_has_no_network_or_widget_class(self):    # TGRENDER1RLFIX
+        for name in (*NET_BANNED, "QLocalServer", "QLocalSocket"):
+            self.assertFalse(_import_ok("tg_render.py", "PySide6.QtNetwork", {name}), name)
+        for name in ("QApplication", "QWidget", "QMenu", "QSystemTrayIcon"):
+            self.assertFalse(_import_ok("tg_render.py", "PySide6.QtWidgets", {name}), name)
+        self.assertEqual({"PySide6.QtCore", "PySide6.QtGui"},
+                         {module for module, _names in imports(FACE / "tg_render.py") if module.startswith("PySide6")})
 
     def test_neg_qtwidgets_only_in_tray_py(self):
         found = {}

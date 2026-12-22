@@ -242,6 +242,9 @@ TG_RENDER_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os
                      "jarvis.face.tokens": {"TOKENS"}}
 
 
+TG_RENDER_PROCESS_ROW = ("tg_render.py", "subprocess")  # TGRENDER1RLFIX: this file, the plain import, nothing else
+
+
 def _import_ok(file_name: str, module, names: set) -> bool:
     if file_name == "shell.py":  # FACESHELL2: the exact import lines, nothing else
         return SHELL_PY_IMPORTS.get(module) == names or (module, names) == SHELL_PY_LAZY
@@ -380,6 +383,17 @@ class StaticTests(unittest.TestCase):
                        "from PySide6.QtNetwork import QTcpSocket", "from jarvis.face import wire"):
             with self.subTest(source=source):
                 self.assertFalse(any(_import_ok("tg_render.py", m, n) for m, n in _imports(source)))
+
+    def test_neg_plain_subprocess_row_is_one_file_and_one_module(self) -> None:  # TGRENDER1RLFIX
+        self.assertEqual(TG_RENDER_PROCESS_ROW, ("tg_render.py", "subprocess"))
+        users = {p.name for p in FACE.glob("*.py") if _import_ok(p.name, "subprocess", {"subprocess"})}
+        self.assertEqual(users, {"launch.py", "tg_render.py"})
+        for name in ("tg_render2.py", "my_tg_render.py", "TG_RENDER.py", "tg_render", "tg_send.py"):
+            with self.subTest(file=name):
+                self.assertFalse(_import_ok(name, "subprocess", {"subprocess"}))
+        for module in ("socket", "sqlite3", "jarvis.face.port", "multiprocessing", "asyncio.subprocess"):
+            with self.subTest(module=module):
+                self.assertFalse(_import_ok("tg_render.py", module, {module}))
 
     def test_shot_attach_import_allowance_is_exact_and_scoped(self) -> None:
         imports = dict(_imports((FACE / "shot_attach.py").read_text(encoding="utf-8")))
@@ -575,6 +589,8 @@ class StaticTests(unittest.TestCase):
                 if module == "socket" and path.name == "net_server.py":  # FACENET1 grant on main
                     continue
                 if module in ("socket", "subprocess") and path.name == "launch.py":  # SVCLAUNCH1 exact grant
+                    continue
+                if (path.name, module) == TG_RENDER_PROCESS_ROW:  # TGRENDER1RLFIX exact grant
                     continue
                 with self.subTest(file=path.name, module=module):
                     self.assertFalse(_import_ok(path.name, module, {module}))
@@ -1020,6 +1036,8 @@ class StaticTests(unittest.TestCase):
                 if module == "jarvis.face.port" and path.name in port_granted:
                     continue
                 if module in ("socket", "subprocess") and path.name == "launch.py":  # SVCLAUNCH1 exact grant
+                    continue
+                if (path.name, module) == TG_RENDER_PROCESS_ROW:  # TGRENDER1RLFIX exact grant
                     continue
                 with self.subTest(file=path.name, module=module):
                     self.assertFalse(_import_ok(path.name, module, {module}))
