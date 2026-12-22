@@ -25,13 +25,16 @@ computes it from the n6_kpi_row data of --kpi-db (build/n6/kpi.db), read through
 ``jarvis.n6_kpi.rows`` from a temp copy, which SQLite itself hands over under its shared lock
 (``_image``) and ``_prove`` has checked first: each table that has the name
 of a jarvis/n6_kpi.py table is the one that module creates, PRAGMA integrity_check is ok, every cell of
-the two tables read here is in the form ``record`` writes, and every origin row has its KPI row. One bad
+the two tables read here (and of n6_slice_end) is in the form its writer stores, and every origin row has its KPI row. One bad
 row refuses the whole file, and the refusal names the table or column, never the value. The range has a
 top, ``MAX_COUNT`` and ``MAX_SECONDS``, far above anything real. The measures are compared as exact
 fractions (``_exact``), so n6 worse by any amount counts. KPI rows carry no group, so every group gets the same reading: the paired slices whose n6 row
 is live, every n6_e8_report.MEASURES measure worse in any rolling ``E8_WINDOW``-slice window, and the
 security incidents and false PASSes of every n6 row. Read-only: nothing is written but that temp
 copy (one exception by SQLite: ``read_kpi``), no network, nothing acts on the conveyor. CLI exit: 0 printed, 2 refused.
+
+N6P3SIGN1RL2: ``proven`` is the one reader of kpi.db for every gate: it yields that checked temp copy, and
+scripts/n6_judge_pack.py (and with it scripts/n6_phase3_gate.py) takes its records only from there (``records``).
 """
 
 from __future__ import annotations
@@ -44,18 +47,19 @@ import sqlite3
 import stat
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 sys.path.append(str(ROOT / "scripts"))  # sibling n6_e8_report when loaded by path; appended so it shadows nothing
-from jarvis.n6_kpi import KpiRow, ensure_slice_end_table, ensure_table, rows as read_rows  # noqa: E402
-from jarvis.n6_kpi import _LIMITED_SQL  # noqa: E402  # pyright: ignore[reportPrivateUsage]
+from jarvis.n6_kpi import (  # noqa: E402
+    KpiRow, LimitedEvent, SliceEnd, ensure_slice_end_table, ensure_table, limited_events, rows as read_rows, slice_ends)
+from jarvis.n6_kpi import _CLEAN, _LIMITED_SQL, _SLICE_ID  # noqa: E402  # pyright: ignore[reportPrivateUsage]
 from n6_e8_report import MEASURES  # noqa: E402
 
 GROUPS = ("R17R18", "R21", "R31", "R26", "R10", "R19R20")  # takeover order; R19R20 last
@@ -73,7 +77,11 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _COUNTS = ("post_accept_defects", "salih_interventions", "quota_tokens", "security_incidents")
 MAX_COUNT = 2**40  # far above anything real; a larger cell is refused
 MAX_SECONDS = 10**9
-_SELECT = {"n6_kpi_row": "SELECT * FROM n6_kpi_row", "n6_kpi_origin": "SELECT * FROM n6_kpi_origin"}
+_SELECT = {"n6_kpi_row": "SELECT * FROM n6_kpi_row", "n6_kpi_origin": "SELECT * FROM n6_kpi_origin",
+           "n6_slice_end": "SELECT * FROM n6_slice_end"}
+_KEY = {"n6_kpi_row": "(slice_id, source)", "n6_kpi_origin": "(slice_id, source)", "n6_slice_end": "slice_id"}
+_READ_ERRORS = (ValueError, TypeError, OverflowError, sqlite3.Error)  # their text can quote a cell
+T = TypeVar("T")
 
 
 class GateError(ValueError):
@@ -205,42 +213,51 @@ def _cell_ok(column: str, value: object) -> bool:
     return True
 
 
+def _end_ok(column: str, value: object) -> bool:
+    """A cell of n6_slice_end as ``record_slice_end`` stores it; NULL is a missing reading."""
+    if column == "slice_id":
+        return type(value) is str and _SLICE_ID.fullmatch(value) is not None
+    clean = _CLEAN[column](value)
+    return value is None or (type(clean) is type(value) and clean == value)
+
+
 def _prove_cells(connection: sqlite3.Connection, table: str) -> set[tuple[Any, ...]]:
-    """The (slice_id, source) keys of ``table``, every cell checked."""
+    """The keys (``_KEY``) of ``table``, every cell checked."""
     seen: set[tuple[Any, ...]] = set()
+    ok, width = (_end_ok, 1) if table == "n6_slice_end" else (_cell_ok, 2)
     with closing(connection.execute(_SELECT[table])) as cursor:  # left open, it would lock the temp copy on Windows
         columns = [str(d[0]) for d in cursor.description]
         for row in cursor:
             for column, value in zip(columns, row):
-                if not _cell_ok(column, value):
+                if not ok(column, value):
                     raise GateError(f"{table}.{column}: a value of the wrong type or range")
-            if row[:2] in seen:
-                raise GateError(f"{table}: two rows for one (slice_id, source)")
-            seen.add(row[:2])
+            if row[:width] in seen:
+                raise GateError(f"{table}: two rows for one {_KEY[table]}")
+            seen.add(row[:width])
     return seen
 
 
 def _prove(copy: Path, db: Path) -> None:
     """Refuse ``copy`` unless jarvis/n6_kpi.py's own code could have written what is read from it (``db`` is only
-    named). Not checked, because never read: tables of other names, and the cells of n6_limited_event and n6_slice_end."""
+    named). Not checked: tables of other names, which nothing reads, and the cells of n6_limited_event."""
     with closing(sqlite3.connect(":memory:")) as ours, closing(sqlite3.connect(copy)) as connection:
         connection.text_factory = _text
         ensure_table(ours)
         ours.execute(_LIMITED_SQL)
         ensure_slice_end_table(ours)
-        present = [table for table in _SELECT if _schema(connection, table)]
+        present = [table for table in ("n6_kpi_row", "n6_kpi_origin") if _schema(connection, table)]
         # n6_kpi.py leaves n6_kpi_row out only of a file that so far holds its other records
         others = any(_schema(connection, t) == _schema(ours, t) for t in ("n6_limited_event", "n6_slice_end"))
         if "n6_kpi_row" not in present and (present or not others):
             raise GateError("n6_kpi_row: no such table")
-        for table in (*_SELECT, "n6_limited_event", "n6_slice_end"):
+        for table in (*_SELECT, "n6_limited_event"):
             found = _schema(connection, table)
             if found and found != _schema(ours, table):
                 raise GateError(f"{table}: not the table jarvis/n6_kpi.py creates")
         # also finds a damaged index, which hides rows from the read; its own text can quote the file
         if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise GateError(f"kpi db {db}: damaged, PRAGMA integrity_check is not ok")
-        keys = {table: _prove_cells(connection, table) for table in present}
+        keys = {table: _prove_cells(connection, table) for table in _SELECT if _schema(connection, table)}
         # record() writes both rows in one transaction; a file from before the origin table has KPI rows alone
         if not keys.get("n6_kpi_origin", set()) <= keys.get("n6_kpi_row", set()):
             raise GateError("n6_kpi_origin: a row without its n6_kpi_row")
@@ -270,8 +287,19 @@ def _refuse_wal(db: Path, header: bytes) -> None:
         raise GateError(f"kpi db {db}: not a rollback-journal database (WAL?); no writer of ours makes one")
 
 
-def read_kpi(db: Path) -> tuple[KpiRow, ...]:
-    """KPI rows of ``db``, read from a copy that ``_prove`` accepted; () when ``db`` is absent.
+def _read(table: str, reader: Callable[[Path], T], copy: Path) -> T:
+    """``reader(copy)``; an error of SQLite or of the module's own reader becomes a GateError that names ``table``."""
+    try:
+        return reader(copy)
+    except GateError:
+        raise
+    except _READ_ERRORS as error:
+        raise GateError(f"{table}: cannot be read ({type(error).__name__})") from None
+
+
+@contextmanager
+def proven(db: Path) -> Iterator[Path | None]:
+    """The path of a private copy of ``db`` that ``_prove`` accepted, gone after the block; None when ``db`` is absent.
 
     When a writer switches the file to WAL in that moment the read is refused, and SQLite may leave -shm and -wal beside it.
     """
@@ -284,7 +312,8 @@ def read_kpi(db: Path) -> tuple[KpiRow, ...]:
     try:
         mode = db.stat().st_mode
     except FileNotFoundError:
-        return ()
+        yield None
+        return
     if not stat.S_ISREG(mode):
         raise GateError(f"kpi db {db}: not a regular file")
     for suffix in _SIDE_FILES:
@@ -307,13 +336,29 @@ def read_kpi(db: Path) -> tuple[KpiRow, ...]:
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "kpi.db"
         copy.write_bytes(data)
-        try:
-            _prove(copy, db)
-            return read_rows(copy)
-        except GateError:
-            raise
-        except (ValueError, TypeError, OverflowError, sqlite3.Error) as error:  # their text can quote a cell
-            raise GateError(f"n6_kpi_row: cannot be read ({type(error).__name__})") from None
+        _read("n6_kpi_row", lambda path: _prove(path, db), copy)
+        yield copy
+
+
+def read_kpi(db: Path) -> tuple[KpiRow, ...]:
+    """KPI rows of ``db``, read from its ``proven`` copy; () when ``db`` is absent."""
+    with proven(db) as copy:
+        return () if copy is None else _read("n6_kpi_row", read_rows, copy)
+
+
+def _ends(copy: Path) -> tuple[SliceEnd, ...]:
+    with closing(sqlite3.connect(copy)) as connection:
+        return slice_ends(connection)
+
+
+def records(db: Path) -> tuple[tuple[KpiRow, ...], tuple[LimitedEvent, ...], tuple[SliceEnd, ...]] | None:
+    """KPI rows, limited events and slice end rows of ``db``, all from one ``proven`` copy; None when ``db`` is absent.
+    The cells of n6_limited_event are checked by ``LimitedEvent`` alone."""
+    with proven(db) as copy:
+        if copy is None:
+            return None
+        return (_read("n6_kpi_row", read_rows, copy), _read("n6_limited_event", limited_events, copy),
+                _read("n6_slice_end", _ends, copy))
 
 
 def _exact(side: Sequence[KpiRow]) -> dict[str, Fraction | None]:

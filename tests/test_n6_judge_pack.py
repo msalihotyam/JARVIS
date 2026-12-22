@@ -28,6 +28,7 @@ assert _SPEC is not None and _SPEC.loader is not None
 pack = importlib.util.module_from_spec(_SPEC)
 sys.modules["n6_judge_pack"] = pack
 _SPEC.loader.exec_module(pack)
+gate = sys.modules["n6_group_gate"]  # the one reader of kpi.db; the pack imported it
 
 from jarvis import dora_screen  # noqa: E402
 from jarvis.n6_kpi import (KpiError, KpiRow, LimitedEvent, SliceEnd, ensure_slice_end_table,  # noqa: E402
@@ -52,6 +53,9 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+SCORE = b"A PASS\nB PASS\nC PASS\naccepted_per_quota 2/7\npost_accept_failures 0\nOVERALL PASS\n"
+
+
 def _fixture(root: Path, ids: tuple[str, ...] = IDS, baseline: bool = True) -> None:
     acc = root / "dev" / "n6" / "acceptance"
     acc.mkdir(parents=True)
@@ -63,6 +67,7 @@ def _fixture(root: Path, ids: tuple[str, ...] = IDS, baseline: bool = True) -> N
     (acc / "m6" / "scenarios.json").write_bytes(M6_SET.read_bytes())  # the real pinned scenarios
     n6 = root / "build" / "n6"
     n6.mkdir(parents=True)
+    (n6 / "m6_score.txt").write_bytes(SCORE)
     for sid, source, passed in (("CASEA1", "n6", True), ("CASEA1", "conveyor", True),
                                 ("CASEB1", "n6", False), ("CASEB1", "conveyor", True),
                                 ("CASEC1", "n6", True), ("OTHER1", "n6", True)):
@@ -72,6 +77,23 @@ def _fixture(root: Path, ids: tuple[str, ...] = IDS, baseline: bool = True) -> N
         base = json.dumps({"groups": GROUPS}, indent=2, sort_keys=True).encode("utf-8")
         (n6 / "baseline.json").write_bytes(base)
         (n6 / "baseline.json.sha256").write_bytes(f"{_sha(base)}  baseline.json\n".encode("ascii"))
+
+
+def hide_last_row(db: Path) -> None:
+    """Take the last (slice_id, source) out of the primary key index only: the table still holds the row, and
+    every read that walks the index misses it (CLREV-N6P3SIGN1RLFIX F1)."""
+    with contextlib.closing(sqlite3.connect(db)) as c:
+        size, = c.execute("PRAGMA page_size").fetchone()
+        page, = c.execute("SELECT rootpage FROM sqlite_master WHERE name = 'sqlite_autoindex_n6_kpi_row_1'").fetchone()
+    data = bytearray(db.read_bytes())
+    data[(page - 1) * size + 4] -= 1  # low byte of the page's cell count
+    db.write_bytes(data)
+
+
+FOREIGN_SCHEMA = {
+    "view": ("ALTER TABLE n6_kpi_row RENAME TO kept", "CREATE VIEW n6_kpi_row AS SELECT * FROM kept"),
+    "trigger": ("CREATE TRIGGER t AFTER INSERT ON n6_kpi_row BEGIN DELETE FROM n6_kpi_row; END",),
+}
 
 
 def _main(root: Path, *extra: str) -> tuple[int, str]:
@@ -126,8 +148,9 @@ class JudgePackTest(unittest.TestCase):
                 self.assertEqual(_main(root)[0], 0)
             first = _packet(self.root).read_bytes()
             self.assertEqual(first, _packet(second).read_bytes())
-        self.assertEqual(_main(self.root)[0], 0)
-        self.assertEqual(first, _packet(self.root).read_bytes())
+        again = self.root / "build" / "reports" / "again.md"
+        self.assertEqual(_main(self.root, "--out", str(again))[0], 0)
+        self.assertEqual(first, again.read_bytes())
 
     def test_hash_mismatch_refuses_and_writes_nothing(self) -> None:
         _fixture(self.root)
@@ -257,7 +280,7 @@ class JudgePackTest(unittest.TestCase):
         self.assertEqual(_main(self.root)[0], 0)
         self.assertEqual(canary.read_bytes(), b"keep")
         self.assertEqual(sorted(p.name for p in reports.iterdir()),
-                         sorted([pack.OUT_NAME, pack.OUT_NAME + ".part"]))
+                         sorted([pack.OUT_NAME, pack.OUT_NAME + ".inputs", pack.OUT_NAME + ".part"]))
 
     def test_hardlinked_old_packet_name_is_replaced_not_written_through(self) -> None:
         _fixture(self.root)
@@ -287,8 +310,11 @@ class JudgePackTest(unittest.TestCase):
                 code, said = _main(self.root)
                 self.assertEqual(code, 2, said)
                 # Before the fix the sidecar was read first and refused later as a hash/format
-                # mismatch; "operator data" is only said before any read.
-                self.assertIn("operator data", said)
+                # mismatch; "operator data" is only said before any read. A file beside kpi.db is
+                # refused by its name alone, whatever it links to (n6_group_gate.proven).
+                self.assertIn("kpi_not_proven" if sidecar.name.startswith("kpi.db") else "operator data", said)
+                if sidecar.name.startswith("kpi.db"):
+                    self.assertIn(f"a {sidecar.name.removeprefix('kpi.db')} file lies beside it; not read", said)
                 self.assertEqual(db.read_bytes(), b"operator")
                 self.assertFalse(_packet(self.root).exists())
 
@@ -315,16 +341,20 @@ class JudgePackTest(unittest.TestCase):
                 before = self._listing()
                 code, said = _main(self.root)
                 self.assertEqual(code, 2, said)
-                self.assertIn("is a link or not a plain file", said)
+                self.assertIn("kpi_not_proven", said)
+                self.assertIn("file lies beside it; not read", said)
                 self.assertEqual(canary.read_bytes(), b"canary" * 10)
                 self.assertEqual(self._listing(), before)
                 self.assertFalse(_packet(self.root).exists())
 
-    def test_wal_database_is_read_from_a_copy_and_nothing_appears_beside_it(self) -> None:
+    def test_wal_database_is_refused_and_nothing_appears_beside_it(self) -> None:
         _fixture(self.root)
         db = self._wal_kpi()
         before = self._listing()  # a fresh WAL db: no -wal/-shm yet
-        self.assertEqual(_main(self.root)[0], 0)
+        code, said = _main(self.root)
+        self.assertEqual(code, 2, said)
+        self.assertIn("kpi_not_proven", said)
+        self.assertIn("not a rollback-journal database", said)
         self.assertEqual(self._listing(), before)
         with contextlib.closing(sqlite3.connect(db)) as holder:  # keeps new rows in the -wal
             holder.execute("PRAGMA wal_autocheckpoint=0")
@@ -332,10 +362,13 @@ class JudgePackTest(unittest.TestCase):
             record_limited(db, LimitedEvent("CASEC1", "run2", AT, AT, "PASS", "4567abcd"))
             self.assertTrue(db.with_name("kpi.db-wal").stat().st_size)
             before = self._listing()
-            code, said = _main(self.root)
-            self.assertEqual(code, 0, said)
+            again = self.root / "build" / "reports" / "again.md"
+            code, said = _main(self.root, "--out", str(again))
+            self.assertEqual(code, 2, said)
+            self.assertIn("a -wal file lies beside it; not read", said)
             self.assertEqual(self._listing(), before)
-        self.assertIn("`run2` verdict=`PASS` receipt=`4567abcd`", _packet(self.root).read_text(encoding="utf-8"))
+        self.assertFalse(again.exists())
+        self.assertFalse(_packet(self.root).exists())
 
     def test_reports_folder_linked_outside_is_refused(self) -> None:
         _fixture(self.root)
@@ -402,15 +435,18 @@ class JudgePackTest(unittest.TestCase):
                     self._journal(body)
                     code, said = _main(self.root)
                     self.assertEqual(code, 2, said)
-                    self.assertIn("rollback journal", said)
+                    self.assertIn("kpi_not_proven", said)
+                    self.assertIn("a -journal file lies beside it; not read", said)
                     self.assertEqual(canary.read_bytes(), b"hello world")
                     self.assertFalse(_packet(self.root).exists())
 
-    def test_empty_rollback_journal_is_ignored(self) -> None:
+    def test_empty_rollback_journal_refuses(self) -> None:
         _fixture(self.root)
         self._journal(b"")
         code, said = _main(self.root)
-        self.assertEqual(code, 0, said)
+        self.assertEqual(code, 2, said)
+        self.assertIn("a -journal file lies beside it; not read", said)
+        self.assertFalse(_packet(self.root).exists())
 
     def test_alternate_data_stream_names_refuse(self) -> None:
         _fixture(self.root)
@@ -492,6 +528,7 @@ ONE = ("SLICE `N6S1` started_at=`2026-01-01T00:00:00Z` ended_at=`2026-01-01T01:0
        " fix_rounds=`0` verdict=`PASS` tokens=`12000`")
 GOOD = {"slice_id": "N6S1", "started_at": T0, "ended_at": T0 + 3600, "lane_count": 3, "fix_rounds": 0,
         "verdict": "PASS", "tokens": 12000}
+PACKET_038B506 = "8713504c2f56399a636cbb2c1d378875cd855910769b34dba5d18fa590095aa9"
 UNKNOWN = " ".join(f"{f}=unknown" for f in pack.SLICE_END_FIELDS)
 
 
@@ -566,8 +603,10 @@ class SliceEndSectionTest(unittest.TestCase):
     def test_existing_output_unchanged_apart_from_the_section(self) -> None:
         _fixture(self.root)
         before = self._build()
-        _ends(self.root, {"slice_id": "N6S1", "started_at": T0, "verdict": "FAIL"})
-        after = self._build()
+        other = self.root / "other"
+        _fixture(other)
+        _ends(other, {"slice_id": "N6S1", "started_at": T0, "verdict": "FAIL"})
+        after = self._build(other)
         self.assertNotEqual(before, after)
         self.assertEqual(_without_section(before), _without_section(after))
         self.assertNotIn(SECTION, _without_section(after))
@@ -613,7 +652,7 @@ class SliceEndSectionTest(unittest.TestCase):
                 self.assertEqual(_section(self._build(root)), [
                     ONE.replace("N6S1", "N6S0").replace("verdict=`PASS`", "verdict=unknown"), ONE])
 
-    def test_format_breaking_slice_id_reads_unknown(self) -> None:
+    def test_format_breaking_slice_id_refuses_without_echoing_it(self) -> None:
         for bad in ("N6`S", "N6<S", "N6\u202eS"):
             with self.subTest(bad=bad):
                 root = Path(tempfile.mkdtemp(dir=self.root))
@@ -625,8 +664,12 @@ class SliceEndSectionTest(unittest.TestCase):
                         connection.execute("INSERT INTO n6_slice_end (slice_id, started_at, ended_at, lane_count,"
                                            " fix_rounds, verdict, tokens) SELECT ?, started_at, ended_at, lane_count,"
                                            " fix_rounds, verdict, tokens FROM n6_slice_end", (bad,))
-                self.assertCountEqual(_section(self._build(root)),
-                                      [ONE.replace("SLICE `N6S1`", "SLICE unknown"), ONE])
+                code, said = _main(root)
+                self.assertEqual(code, 2, said)
+                self.assertIn("kpi_not_proven", said)
+                self.assertIn("n6_slice_end.slice_id: a value of the wrong type or range", said)
+                self.assertNotIn(bad, said)
+                self.assertFalse(_packet(root).exists())
 
     def test_undecodable_verdict_refuses_without_echoing_it(self) -> None:
         _fixture(self.root)
@@ -636,7 +679,7 @@ class SliceEndSectionTest(unittest.TestCase):
             connection.commit()
         code, said = _main(self.root)
         self.assertEqual(code, 2)
-        self.assertIn("refused: the KPI database cannot be read", said)
+        self.assertIn("refused: kpi_not_proven, the KPI database cannot be read", said)
         self.assertNotIn("SECRETMARK", said)
 
     def test_any_reader_sqlite_error_refuses_without_echoing_it(self) -> None:
@@ -645,10 +688,10 @@ class SliceEndSectionTest(unittest.TestCase):
             with self.subTest(reader=reader, error=error):
                 root = Path(tempfile.mkdtemp(dir=self.root))
                 _fixture(root)
-                with mock.patch.object(pack, reader, side_effect=error("SECRETMARK")):
+                with mock.patch.object(gate, reader, side_effect=error("SECRETMARK")):
                     code, said = _main(root)
                 self.assertEqual(code, 2)
-                self.assertIn("refused: the KPI database cannot be read", said)
+                self.assertIn("refused: kpi_not_proven, the KPI database cannot be read", said)
                 self.assertNotIn("SECRETMARK", said)
 
     def test_hostile_verdict_text_never_raises(self) -> None:
@@ -738,8 +781,9 @@ class M6SectionTest(unittest.TestCase):
 
 class KpiCellTypeTest(unittest.TestCase):
     """N6ROWG21FIX: a stored KPI cell n6_kpi.rows would coerce (0.9 -> 0, '5' -> 5, 2 -> True)
-    reads unknown end to end; a non-finite one refuses with exit 2 and no packet. Each test edits
-    the real temp kpi.db with sqlite3 after record(), then runs main()."""
+    never reaches the packet. Since N6P3SIGN1RL2 it refuses like a non-finite one: exit 2, the
+    column named, no packet. Each test edits the real temp kpi.db with sqlite3 after record(),
+    then runs main(). A hand-made table is refused as a table, before its cells."""
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -762,62 +806,51 @@ class KpiCellTypeTest(unittest.TestCase):
             c.execute("INSERT INTO n6_kpi_row SELECT * FROM old")
             c.execute("DROP TABLE old")
 
-    def _unknown(self, field: str) -> str:
-        code, said = _main(self.root)
-        self.assertEqual(code, 0, said)
-        text = _packet(self.root).read_text(encoding="utf-8")
-        self.assertIn(f"{field} not stored as a number of its type; read unknown", text)
-        return text
-
-    def _m6_line(self, text: str) -> str:
-        return next(line for line in text.split("## M6 scenarios", 1)[1].splitlines() if line.startswith("  n6: "))
-
-    def _refused(self) -> None:
+    def _refused(self, why: str = "n6_kpi_row: not the table jarvis/n6_kpi.py creates") -> None:
         code, said = _main(self.root)
         self.assertEqual(code, 2, said)
-        self.assertIn("refused: the KPI database", said)
+        self.assertIn(f"refused: kpi_not_proven, the KPI database cannot be read: {why}", said)
         self.assertNotIn("Traceback", said)
-        self.assertNotIn("inf", said.replace("refused", ""))
+        self.assertNotIn("inf", said.replace(str(self.root), ""))  # the folder has a random name
         self.assertFalse(_packet(self.root).exists())
 
-    def test_real_fraction_security_incidents_reads_unknown_not_zero(self) -> None:
+    def _cell_refused(self, field: str) -> None:
+        self._refused(f"n6_kpi_row.{field}: a value of the wrong type or range")
+
+    def test_real_fraction_security_incidents_refuses_not_zero(self) -> None:
         self._set("security_incidents", 0.9)
-        text = self._unknown("security_incidents")
-        self.assertEqual(self._m6_line(text), "  n6: passed=yes post_accept_defects=0 security_incidents=unknown origin=live")
+        self._cell_refused("security_incidents")
 
-    def test_real_fraction_post_accept_defects_on_a_pinned_case_reads_unknown_not_one(self) -> None:
+    def test_real_fraction_post_accept_defects_on_a_pinned_case_refuses_not_one(self) -> None:
         self._set("post_accept_defects", 1.5, "CASEA1")
-        text = self._unknown("post_accept_defects")
-        case = text.split("\nCASE ", 2)[1].splitlines()  # first case is CASEA1
-        self.assertIn("CASEA1", case[0])
-        self.assertIn("n6: passed=yes post_accept_defects=unknown salih_interventions=1", case[1])
+        self._cell_refused("post_accept_defects")
 
-    def test_text_digit_in_a_hand_made_table_reads_unknown(self) -> None:
+    def test_text_digit_in_a_hand_made_table_refuses(self) -> None:
         self._untyped()
         self._set("security_incidents", "5")
-        self.assertIn("security_incidents=unknown", self._m6_line(self._unknown("security_incidents")))
+        self._refused()
 
-    def test_blob_cell_reads_unknown(self) -> None:
+    def test_blob_cell_refuses(self) -> None:
         self._untyped()
         self._set("post_accept_defects", b"5")
-        self.assertIn("post_accept_defects=unknown", self._m6_line(self._unknown("post_accept_defects")))
+        self._refused()
 
-    def test_passed_two_in_a_hand_made_table_reads_unknown_not_yes(self) -> None:
+    def test_passed_two_in_a_hand_made_table_refuses_not_yes(self) -> None:
         self._untyped()
         self._set("passed", 2)
-        self.assertIn("passed=unknown", self._m6_line(self._unknown("passed")))
+        self._refused()
 
-    def test_huge_text_integer_stored_real_reads_unknown(self) -> None:
+    def test_huge_text_integer_stored_real_refuses(self) -> None:
         self._set("security_incidents", "99999999999999999999")
-        self.assertIn("security_incidents=unknown", self._m6_line(self._unknown("security_incidents")))
+        self._cell_refused("security_incidents")
 
     def test_inf_count_on_a_pinned_case_refuses(self) -> None:
         self._set("security_incidents", float("inf"), "CASEA1")
-        self._refused()
+        self._cell_refused("security_incidents")
 
     def test_inf_count_on_an_unrelated_slice_refuses(self) -> None:
         self._set("quota_tokens", float("inf"), "OTHER1")
-        self._refused()
+        self._cell_refused("quota_tokens")
 
     def test_negative_inf_finish_seconds_in_a_hand_made_table_refuses(self) -> None:
         self._untyped()  # the real table's CHECK finish_seconds >= 0 already refuses -inf
@@ -829,19 +862,19 @@ class KpiCellTypeTest(unittest.TestCase):
         self._set("passed", float("inf"))
         self._refused()
 
-    def test_non_finite_refusal_names_the_non_finite_number(self) -> None:
-        # N6ROWG21FIX3 sweep: PackError is a ValueError; without the re-raise in _kpi this reads "cannot be read".
-        self._untyped()
-        self._set("finish_seconds", float("-inf"))
-        code, said = _main(self.root)
-        self.assertEqual(code, 2, said)
-        self.assertIn("refused: the KPI database holds a non-finite number", said)
-        self.assertNotIn("cannot be read", said)
+    def test_non_finite_refusal_names_the_column_of_the_non_finite_number(self) -> None:
+        # +inf passes the real table's CHECK finish_seconds >= 0, so the cell itself is what refuses.
+        self._set("finish_seconds", float("inf"))
+        self._cell_refused("finish_seconds")
 
     def test_database_without_a_kpi_table_still_builds(self) -> None:
-        # N6ROWG21FIX3 sweep: _bad_cells must read no table as no bad cell, as n6_kpi.rows reads no rows.
+        # N6ROWG21FIX3 sweep: no table is no row, as n6_kpi.rows reads it. Its origin table alone is
+        # a half database no writer of ours leaves: it refuses.
         with contextlib.closing(sqlite3.connect(self.db)) as c, c:
             c.execute("DROP TABLE n6_kpi_row")
+        self._refused("n6_kpi_row: no such table")
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("DROP TABLE n6_kpi_origin")
         code, said = _main(self.root)
         self.assertEqual(code, 0, said)
         self.assertNotIn("not stored as a number of its type", _packet(self.root).read_text(encoding="utf-8"))
@@ -865,13 +898,15 @@ class KpiCellTypeTest(unittest.TestCase):
 
 
 class BadRowExcludedTest(unittest.TestCase):
-    """N6ROWG21FIX2: a row with an unknown cell never reaches the E8 report or the measures table.
-    The _left_out tests fail if the E8 filter in build() is removed and most also if the measures-table
-    filter is (the row would pair CASEA1 and count); the rest cover the CASE lines and the notes."""
+    """N6ROWG21FIX2: a row with a bad cell never reaches the E8 report or the measures table. Since
+    N6P3SIGN1RL2 it refuses the whole packet, so nothing is counted from it or beside it; the
+    control shows the same edit with a good cell pairs and counts."""
 
     setUp = KpiCellTypeTest.setUp
     _set = KpiCellTypeTest._set
     _untyped = KpiCellTypeTest._untyped
+    _refused = KpiCellTypeTest._refused
+    _cell_refused = KpiCellTypeTest._cell_refused
 
     def _sections(self) -> tuple[list[str], list[str]]:
         code, said = _main(self.root)
@@ -881,16 +916,6 @@ class BadRowExcludedTest(unittest.TestCase):
         e8_lines = [line.strip() for line in e8_part[0].splitlines()]
         table = e8_part[1].split("## Open disagreements", 1)[0].splitlines()
         return e8_lines, table
-
-    def _left_out(self, sid: str = "CASEA1", src: str = "n6") -> None:
-        e8_lines, table = self._sections()
-        self.assertIn("PAIRED: 1 CASEB1", e8_lines)
-        self.assertIn("UNPAIRED (not counted): CASEA1 CASEC1", e8_lines)
-        self.assertIn("REASON: set slice CASEA1 lacks an n6 or conveyor row", e8_lines)
-        self.assertFalse([line for line in e8_lines if "post_accept_defects is worse" in line], e8_lines)
-        self.assertTrue(any(line.startswith("- post_accept_defects: n6 (set)=0; conveyor (set)=0;") for line in table), table)
-        self.assertTrue(any(line.startswith("- n: n6 (set)=1; conveyor (set)=1;") for line in table), table)
-        self.assertIn(f"KPI row `{sid}`/`{src}`:", _packet(self.root).read_text(encoding="utf-8"))
 
     def test_control_clean_row_pairs_and_counts(self) -> None:
         with contextlib.closing(sqlite3.connect(self.db)) as c, c:  # an INTEGER: a good cell, so the row counts
@@ -904,68 +929,277 @@ class BadRowExcludedTest(unittest.TestCase):
     def test_real_fraction_on_the_n6_row_stays_out_of_e8_and_the_table(self) -> None:
         with contextlib.closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE n6_kpi_row SET post_accept_defects = 1.5 WHERE slice_id = 'CASEA1' AND source = 'n6'")
-        self._left_out()
+        self._cell_refused("post_accept_defects")
 
     def test_real_fraction_on_the_conveyor_row_stays_out_of_e8_and_the_table(self) -> None:
         with contextlib.closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE n6_kpi_row SET post_accept_defects = 1.5 WHERE slice_id = 'CASEA1' AND source = 'conveyor'")
-        self._left_out(src="conveyor")
+        self._cell_refused("post_accept_defects")
 
     def test_passed_two_stays_out_of_e8_and_the_table(self) -> None:
         self._untyped()
         with contextlib.closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE n6_kpi_row SET passed = 2 WHERE slice_id = 'CASEA1' AND source = 'n6'")
-        self._left_out()
+        self._refused()
 
     def test_text_digit_stays_out_of_e8_and_the_table(self) -> None:
         self._untyped()
         with contextlib.closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE n6_kpi_row SET security_incidents = '0' WHERE slice_id = 'CASEA1' AND source = 'n6'")
-        self._left_out()
+        self._refused()
 
     def test_blob_on_the_conveyor_row_stays_out_of_e8_and_the_table(self) -> None:
         self._untyped()
         with contextlib.closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE n6_kpi_row SET finish_seconds = ? WHERE slice_id = 'CASEA1' AND source = 'conveyor'",
                       (b"60",))
-        self._left_out(src="conveyor")
+        self._refused()
 
-    def test_bad_row_outside_the_set_is_not_listed_outside_set(self) -> None:
-        # a clean partner row: the filter is keyed on (slice_id, source), so it stays listed
+    def test_bad_row_outside_the_set_refuses(self) -> None:
+        # a row no case uses is proven like every other: the packet lists it, so it may not be bad
         record(self.db, KpiRow("OTHER1", "conveyor", True, 0, 0, 900, 30.0, 0, AT, origin="live"))
         with contextlib.closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE n6_kpi_row SET quota_tokens = 0.5 WHERE slice_id = 'OTHER1' AND source = 'n6'")
-        e8_lines, _ = self._sections()
-        self.assertIn("OUTSIDE SET (not counted): A/n6 OTHER1/conveyor", e8_lines)
-        self.assertIn("PAIRED: 2 CASEA1 CASEB1", e8_lines)
+        self._cell_refused("quota_tokens")
 
-    def _text(self) -> str:
-        code, said = _main(self.root)
-        self.assertEqual(code, 0, said)
-        return _packet(self.root).read_text(encoding="utf-8")
-
-    def _case(self, text: str, sid: str, src: str) -> str:
-        block = text.split(f"\nCASE `{sid}`\n", 1)[1].splitlines()
-        return next(line for line in block if line.startswith(f"  {src}: "))
-
-    def test_bad_passed_cell_on_a_limited_run_slice_raises_no_passed_disagreement(self) -> None:
-        # N6ROWG21FIX3 F1: CASEB1 has limited run `run1` verdict PASS; the clean fixture row
-        # (passed=0) yields the note (JudgePackTest), a REAL 0.0 reads unknown and must not.
-        self._untyped()
-        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
-            c.execute("UPDATE n6_kpi_row SET passed = 0.0 WHERE slice_id = 'CASEB1' AND source = 'n6'")
-        text = self._text()
-        self.assertIn("KPI row `CASEB1`/`n6`: passed not stored as a number of its type", text)
-        self.assertIn("passed=unknown", self._case(text, "CASEB1", "n6"))
-        self.assertNotIn("but the n6 KPI row says passed=", text)
-
-    def test_real_fraction_on_the_conveyor_row_reads_unknown_on_its_case_line(self) -> None:
+    def test_real_fraction_on_the_conveyor_row_refuses_instead_of_a_case_line(self) -> None:
         # N6ROWG21FIX3 F2: 1.5 would print post_accept_defects=1 through int()
         with contextlib.closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE n6_kpi_row SET post_accept_defects = 1.5 WHERE slice_id = 'CASEA1' AND source = 'conveyor'")
-        line = self._case(self._text(), "CASEA1", "conveyor")
-        self.assertIn("post_accept_defects=unknown", line)
-        self.assertNotIn("post_accept_defects=1", line)
+        self._cell_refused("post_accept_defects")
+
+    def test_bad_passed_cell_on_a_limited_run_slice_refuses(self) -> None:
+        # N6ROWG21FIX3 F1: CASEB1 has limited run `run1` verdict PASS; the clean fixture row
+        # (passed=0) yields the note (JudgePackTest), a REAL 0.0 must raise no note and no packet.
+        self._untyped()
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE n6_kpi_row SET passed = 0.0 WHERE slice_id = 'CASEB1' AND source = 'n6'")
+        self._refused()
+
+
+class OneProvenReaderTest(unittest.TestCase):
+    """N6P3SIGN1RL2: the pack has its KPI rows from n6_group_gate alone, which proves the file first."""
+    _refused = KpiCellTypeTest._refused
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        _fixture(self.root)
+        self.db = self.root / "build" / "n6" / "kpi.db"
+
+    def test_neg_incident_row_missing_from_the_key_index_refuses(self) -> None:
+        record(self.db, KpiRow("ZLAST1", "n6", True, 0, 1, 1000, 60.0, 1, AT, origin="sweep"))
+        intact = self.db.read_bytes()
+        hide_last_row(self.db)
+        self.assertNotIn("ZLAST1", [row.slice_id for row in gate.read_rows(self.db)])  # what the read alone would say
+        self._refused(f"kpi db {self.db}: damaged, PRAGMA integrity_check is not ok")
+        self.db.write_bytes(intact)
+        code, said = _main(self.root)
+        self.assertEqual(code, 0, said)
+        self.assertIn("ZLAST1/n6", _packet(self.root).read_text(encoding="utf-8"))
+
+    def test_neg_a_view_or_an_extra_trigger_refuses(self) -> None:
+        intact = self.db.read_bytes()
+        for label, statements in FOREIGN_SCHEMA.items():
+            with self.subTest(label):
+                self.db.write_bytes(intact)
+                with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+                    for statement in statements:
+                        c.execute(statement)
+                self._refused()
+
+    def test_no_script_opens_the_database_itself(self) -> None:
+        for name in ("n6_judge_pack.py", "n6_phase3_gate.py"):
+            with self.subTest(name):
+                self.assertNotIn("sqlite3.connect", (ROOT / "scripts" / name).read_text(encoding="utf-8"))
+
+    def test_a_good_database_gives_the_packet_bytes_of_038b506(self) -> None:
+        # the hash was taken from commit 038b506's own scripts over this same fixture
+        _ends(self.root, GOOD, {**GOOD, "slice_id": "N6S2", "ended_at": None, "verdict": None, "tokens": None})
+        code, said = _main(self.root)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(_sha(_packet(self.root).read_bytes()), PACKET_038B506)
+
+
+class InputsFolderTest(unittest.TestCase):
+    """N6P3SIGN1RL: the exact bytes a packet was built from stand beside it, for scripts/n6_phase3_gate.py."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        _fixture(self.root)
+        self.folder = _packet(self.root).with_name(pack.OUT_NAME + ".inputs")
+
+    def _source(self, name: str) -> Path:
+        found, = (p for p in self.root.rglob(name) if p.parent != self.folder)
+        return found
+
+    def _refused(self, words: str, *extra: str) -> None:
+        code, said = _main(self.root, *extra)
+        self.assertEqual(code, 2, said)
+        self.assertIn(words, said)
+        self.assertFalse(_packet(self.root).exists())
+
+    def test_folder_holds_the_bytes_the_packet_was_built_from(self) -> None:
+        self.assertEqual(_main(self.root)[0], 0)
+        saved = {p.name: p.read_bytes() for p in self.folder.iterdir()}
+        index = json.loads(saved.pop("inputs.json"))
+        self.assertEqual(saved, {name: self._source(name).read_bytes() for name in (
+            "acceptance_set.json", "SHA256SUMS", "kpi.db", "scenarios.json", "m6_score.txt", "baseline.json",
+            "baseline.json.sha256")})
+        self.assertEqual(index, {name: _sha(data) for name, data in saved.items()})
+        text = pack.build(self.folder / "acceptance_set.json", self.folder / "kpi.db", self.folder / "baseline.json",
+                          self.folder, self.folder / "scenarios.json", self.folder / "m6_score.txt")
+        self.assertEqual(text.encode("utf-8"), _packet(self.root).read_bytes())
+
+    def test_absent_baseline_is_a_line_that_says_so(self) -> None:
+        self._source("baseline.json").unlink()
+        self._source("baseline.json.sha256").unlink()
+        self.assertEqual(_main(self.root)[0], 0)
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), sorted((
+            "acceptance_set.json", "SHA256SUMS", "kpi.db", "scenarios.json", "m6_score.txt", "baseline.json.absent",
+            "inputs.json")))
+
+    def test_neg_existing_folder_is_never_overwritten(self) -> None:
+        self.folder.mkdir(parents=True)
+        (self.folder / "mine.txt").write_bytes(b"mine")
+        self._refused("exists and is never overwritten")
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["mine.txt"])
+
+    def test_neg_input_with_another_name_is_refused(self) -> None:
+        other = self._source("kpi.db").with_name("other.db")
+        other.write_bytes(self._source("kpi.db").read_bytes())
+        self._refused("cannot be saved beside the packet", "--kpi", str(other))
+        self.assertFalse(self.folder.exists())
+
+    def test_neg_oversize_input_is_refused(self) -> None:
+        for name in ("acceptance_set.json", "SHA256SUMS", "kpi.db", "scenarios.json", "m6_score.txt", "baseline.json"):
+            with self.subTest(name=name), mock.patch.dict(pack.INPUT_CAPS, {name: 10}):
+                self._refused(f"{name} is larger than 10 bytes")
+                self.assertFalse(self.folder.exists())
+
+    def test_neg_failed_write_leaves_no_folder(self) -> None:
+        with mock.patch.object(pack, "write", side_effect=pack.PackError("refused: x")):
+            self._refused("refused: x")
+        self.assertFalse(self.folder.exists())
+
+    def test_neg_rows_still_in_the_wal_refuse_instead_of_a_packet_without_them(self) -> None:
+        db = self._source("kpi.db")
+        with contextlib.closing(sqlite3.connect(db)) as holder:  # keeps the new row in the -wal
+            holder.execute("PRAGMA journal_mode=WAL")
+            holder.execute("PRAGMA wal_autocheckpoint=0")
+            holder.execute("SELECT count(*) FROM sqlite_master").fetchall()
+            record(db, KpiRow("WALROW1", "n6", True, 0, 0, 900, 30.0, 0, AT, origin="live"))
+            self.assertNotIn(b"WALROW1", db.read_bytes())
+            self._refused("a -wal file lies beside it; not read")
+        self.assertFalse(self.folder.exists())
+
+    def test_neg_unreadable_wal_database_is_refused(self) -> None:
+        db = self._source("kpi.db")
+        db.write_bytes(b"not a database" * 100)
+        db.with_name("kpi.db-wal").write_bytes(b"x")
+        self._refused("a -wal file lies beside it; not read")
+        db.with_name("kpi.db-wal").unlink()
+        self._refused("not an SQLite database")
+        self.assertFalse(self.folder.exists())
+
+    def test_neg_operator_paths_are_never_copied(self) -> None:
+        data = self.root / "data"
+        data.mkdir()
+        for flag, name in (("--set", "acceptance_set.json"), ("--baseline", "baseline.json"),
+                           ("--scenarios", "scenarios.json"), ("--m6-score", "m6_score.txt"), ("--kpi", "kpi.db")):
+            with self.subTest(flag=flag):
+                there = data / name
+                there.write_bytes(next(p for p in self.root.rglob(name) if p.parent != data).read_bytes())
+                self._refused("operator", flag, str(there))
+        with self.subTest("an absent baseline"):
+            self._refused("operator", "--baseline", str(data / "none.json"))
+        with self.subTest("an absent score"):
+            (data / "m6_score.txt").unlink()
+            self._refused("operator", "--m6-score", str(data / "m6_score.txt"))
+        self.assertFalse(self.folder.exists())
+
+    def test_scenarios_flag_names_the_file_that_is_read(self) -> None:
+        there = self.root / "elsewhere" / "scenarios.json"
+        there.parent.mkdir()
+        self._source("scenarios.json").rename(there)
+        self._refused("scenarios")
+        self.assertEqual(_main(self.root, "--scenarios", str(there))[0], 0)
+
+    def test_packet_text_unchanged_by_this_slice(self) -> None:
+        text = pack.build(self._source("acceptance_set.json"), self._source("kpi.db"), self._source("baseline.json"),
+                          self.root, self._source("scenarios.json"))
+        lines = text.split("\n")
+        old = [line for line in lines if not line.startswith(("M6 SCORE: ", "KPI ROWS: "))]
+        self.assertEqual(len(lines) - len(old), 2)
+        self.assertEqual(_sha("\n".join(old).encode("utf-8")),  # measured with the script of 1e39655
+                         "ef77802ae8edcb54ac40ef740e6ce13ff5f1b6e246ee8dbed3bdcff0d649068d")
+
+    def _line(self, start: str) -> str:
+        found, = (x for x in _packet(self.root).read_text(encoding="utf-8").split("\n") if x.startswith(start))
+        return found
+
+    def test_score_line_is_the_hash_of_the_file(self) -> None:
+        there = self.root / "elsewhere" / "m6_score.txt"
+        there.parent.mkdir()
+        self._source("m6_score.txt").rename(there)
+        there.write_bytes(b"C FAIL\n")  # the pack does not judge it
+        self.assertEqual(_main(self.root, "--m6-score", str(there))[0], 0)
+        head, cell = self._line("M6 SCORE: ").rsplit(" ", 1)
+        self.assertEqual(head, "M6 SCORE: m6_score.txt sha256 (x before every 3 digits)")
+        self.assertRegex(cell, r"^(x[0-9a-f]{3}){21}x[0-9a-f]$")
+        self.assertEqual(cell.replace("x", ""), _sha(b"C FAIL\n"))
+
+    def test_score_file_of_any_name_is_saved_as_the_score(self) -> None:
+        """Under its own name a score called baseline.json was mixed up with the baseline."""
+        baseline = self._source("baseline.json").read_bytes()
+        for i, name in enumerate(("run7.txt", "baseline.json", "baseline.json.absent", "kpi.db")):
+            with self.subTest(name):
+                there = self.root / f"elsewhere{i}" / name
+                there.parent.mkdir()
+                there.write_bytes(name.encode())
+                out = self.folder.with_name(f"{i}-{pack.OUT_NAME}")
+                code, said = _main(self.root, "--m6-score", str(there), "--out", str(out))
+                self.assertEqual(code, 0, said)
+                saved = out.with_name(out.name + ".inputs")
+                self.assertEqual((saved / "m6_score.txt").read_bytes(), name.encode())
+                self.assertEqual((saved / "baseline.json").read_bytes(), baseline)
+                self.assertIn(f" {pack._hash_cell(name.encode())}\n", out.read_text(encoding="utf-8"))
+
+    def test_absent_score_is_a_line_that_says_so(self) -> None:
+        self._source("m6_score.txt").unlink()
+        self.assertEqual(_main(self.root)[0], 0)
+        self.assertTrue(self._line("M6 SCORE: ").endswith(") missing"))
+        self.assertFalse([p.name for p in self.folder.iterdir() if p.name.startswith("m6")])
+
+    def test_neg_a_score_that_cannot_be_read_is_not_called_missing(self) -> None:
+        """A folder: Windows refuses to open it with the same error as a file whose read is denied."""
+        score = self._source("m6_score.txt")
+        score.unlink()
+        score.mkdir()
+        self._refused("m6_score.txt")
+        self.assertFalse(self.folder.exists())
+        with self.assertRaises(OSError):
+            pack.build(self._source("acceptance_set.json"), self._source("kpi.db"), self._source("baseline.json"),
+                       self.root)
+
+    def test_neg_build_refuses_an_oversize_score(self) -> None:
+        os.truncate(self._source("m6_score.txt"), 4097)
+        with self.assertRaisesRegex(pack.PackError, "m6_score.txt is larger than 4096 bytes"):
+            pack.build(self._source("acceptance_set.json"), self._source("kpi.db"), self._source("baseline.json"),
+                       self.root)
+        os.truncate(self._source("m6_score.txt"), 4096)
+        pack.build(self._source("acceptance_set.json"), self._source("kpi.db"), self._source("baseline.json"), self.root)
+
+    def test_a_hash_that_looks_like_a_phone_number_still_builds(self) -> None:
+        data = next(d for d in (b"%d" % i for i in range(1000)) if not pack.screen(f"M6 SCORE: sha256 {_sha(d)}")[0])
+        self._source("m6_score.txt").write_bytes(data)
+        code, said = _main(self.root)
+        self.assertEqual(code, 0, said)
+        for i in range(1000):
+            self.assertEqual(pack.screen(f"KPI ROWS: sha256 {pack._hash_cell(b'%d' % i)}")[0], True, i)
 
 
 if __name__ == "__main__":

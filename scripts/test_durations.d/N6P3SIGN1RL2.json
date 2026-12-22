@@ -1,0 +1,17 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_n6_phase3_gate.CompleteRecordTest": 0.9,
+  "tests.test_n6_phase3_gate.PacketTest": 12.7,
+  "tests.test_n6_phase3_gate.InputsTest": 1.9,
+  "tests.test_n6_phase3_gate.RowsTest": 11.5,
+  "tests.test_n6_phase3_gate.VerdictTest": 2.3,
+  "tests.test_n6_phase3_gate.SharedRecordTest": 1.2,
+  "tests.test_n6_phase3_gate.SignatureTest": 0.8,
+  "tests.test_n6_phase3_gate.BoundaryTest": 3.2,
+  "tests.test_n6_judge_pack.InputsFolderTest": 2.7,
+  "tests.test_n6_phase3_gate.ScoreTest": 7.0,
+  "tests.test_n6_phase3_gate.ProvenInputTest": 1.1,
+  "tests.test_n6_judge_pack.OneProvenReaderTest": 0.7
+ }
+}

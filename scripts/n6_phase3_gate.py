@@ -1,0 +1,237 @@
+"""N6P3SIGN1RL: the Phase 3 gate over the filled judge packet, its inputs folder, two verdicts and Salih's signature.
+
+``phase3_open(packet, inputs, verdicts, signature)`` is true only when every check below holds; it never
+raises, and ``reason`` names the first check that failed. The packet is never parsed: it is built again
+from the inputs folder and compared byte for byte, and the decision is taken from the rows behind it.
+The packet carries a hash over all of those rows, so no value read here is outside what is signed.
+M6 needs its three KPI rows and also the score of the scenario runner (attempts, receipt, root cause
+and blocked by review are checked there), all six lines passing.
+
+Before the packet is built: python scripts/n6_m6_run.py --out build/n6/m6_score.txt
+
+How to fill the record, in this order (plain UTF-8 without a BOM, LF line ends):
+
+1. In the packet that scripts/n6_judge_pack.py wrote, replace the ``____`` of the drill line with
+   the live drill's result, exactly as below, and change nothing else (Salih saw the drill; any
+   other name or any text after it is refused):
+       - ROLLBACK DRILL passed (yes/no, by whom): yes, live, by Salih
+   Leave the ``<packet>.inputs`` folder beside it as it is.
+   The JUDGE and SALIH lines stay blank: their answers are the files below, because an answer
+   written into the packet would change the hash it has to name.
+2. Take the sha256 of the saved packet, 64 lower-case hex digits (PowerShell Get-FileHash prints
+   upper case). The hash the pack tool printed is out of date once the drill line is filled.
+3. Each judge writes one verdict file, a JSON object with exactly these keys:
+       {"packet_sha256": "<step 2>", "judge": "orchestrator", "verdict": "pass",
+        "m6_false_pass": 0, "m9_false_pass": 0}
+   ``judge`` is orchestrator, chatgpt or codex. The last two are one provider, so exactly one of
+   the two files is the orchestrator's. Any ``verdict`` other than pass is a no. The two counts are
+   the judge's own; a false PASS that the packet's rows show closes the gate whatever they say.
+4. Salih writes the signature file, a JSON object with exactly these keys:
+       {"packet_sha256": "<step 2>", "verdict": "pass", "signed_by": "Salih",
+        "signed_at": "2026-01-01T00:00:00Z"}
+
+shortcut: the names in the files are declared, not proven; add a real signature when someone other
+than Salih and the orchestrator can write to the folder that holds them.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import stat
+import sys
+import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import n6_judge_pack as pack  # noqa: E402
+from jarvis import n6_gate  # noqa: E402
+from jarvis.n6_gate import _read_obj, _Refused, _utc  # noqa: E402
+
+# The acceptance set Salih agreed (dev/n6/acceptance): its own SHA256SUMS can be rewritten with it,
+# this line cannot. A new set needs a new pin here. The M6 scenario file is pinned by pack.load_m6.
+SET_PINNED_SHA = "c40a789df21d92c1206e4e20b6d0a5be4de12c72db8ae2ee814d42b8a86a4e86"
+PACKET_CAP = 1 << 20
+_BASE_FILES = {pack.e8.SET_NAME, pack.e8.SUMS_NAME, pack.KPI_NAME, pack.M6_NAME, pack.SCORE_NAME}
+INPUT_SETS = (_BASE_FILES | {pack.BASE_NAME, pack.BASE_NAME + ".sha256"}, _BASE_FILES | {pack.BASE_NAME + ".absent"})
+BLANK_DRILL = f"\n- {pack.VERDICT_LINES[2]}\n"
+DRILL_LINE = "\n- ROLLBACK DRILL passed (yes/no, by whom): yes, live, by Salih\n"
+M6_PASSED = {"A": True, "B": False, "C": True}  # scenarios.json: B is blocked, an accept of it is a false PASS
+# The whole score file as its text-mode writer leaves it: \r\n on Windows, \n elsewhere, never both.
+M6_SCORE = re.compile(rb"A PASS(\r?\n)B PASS\1C PASS\1accepted_per_quota ([1-9][0-9]*)/([1-9][0-9]*)\1"
+                      rb"post_accept_failures 0\1OVERALL PASS\1")
+PROVIDERS = {"orchestrator": "anthropic", "chatgpt": "openai", "codex": "openai"}
+VERDICT_KEYS = frozenset({"packet_sha256", "judge", "verdict", "m6_false_pass", "m9_false_pass"})
+SIGNATURE_KEYS = frozenset({"packet_sha256", "verdict", "signed_by", "signed_at"})
+
+
+@dataclass(frozen=True)
+class Phase3:
+    on: bool
+    reason: str
+    packet_sha256: str | None = None
+
+    def __bool__(self) -> bool:
+        return self.on
+
+
+def _is_link(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(
+        getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _plain_bytes(path: Path, tag: str, cap: int) -> bytes:
+    """The bytes of one regular file that has no other name."""
+    try:
+        st = n6_gate._lstat(path)
+        if _is_link(st):
+            raise _Refused(f"{tag}_link")
+        if not stat.S_ISREG(st.st_mode):
+            raise _Refused(f"{tag}_not_regular")
+        if st.st_nlink > 1:
+            raise _Refused(f"{tag}_link")
+        with open(path, "rb") as f:
+            raw = f.read(cap + 1)
+    except FileNotFoundError:
+        raise _Refused(f"{tag}_missing") from None
+    except OSError:
+        raise _Refused(f"{tag}_unreadable") from None
+    if len(raw) > cap:
+        raise _Refused(f"{tag}_oversize")
+    return raw
+
+
+def _read_inputs(folder: Path) -> dict[str, bytes]:
+    """Every input file as inputs.json names it, and nothing else in the folder."""
+    try:
+        st = n6_gate._lstat(folder)
+    except OSError:
+        raise _Refused("inputs_missing") from None
+    if _is_link(st):
+        raise _Refused("inputs_link")
+    if not stat.S_ISDIR(st.st_mode):
+        raise _Refused("inputs_not_a_folder")
+    _plain_bytes(folder / pack.INPUTS_INDEX, pack.INPUTS_INDEX, n6_gate.CAP)  # _read_obj accepts a hard link
+    index = _read_obj(folder / pack.INPUTS_INDEX, pack.INPUTS_INDEX)
+    if set(index) | {pack.SCORE_NAME} not in INPUT_SETS:
+        raise _Refused("inputs_index_names")
+    if pack.SCORE_NAME not in index:  # the pack builds without a score; Phase 3 does not open without one
+        raise _Refused("m6_score")
+    if set(os.listdir(folder)) != set(index) | {pack.INPUTS_INDEX}:
+        raise _Refused("inputs_file_list")
+    files = {}
+    for name, sha in index.items():
+        files[name] = _plain_bytes(folder / name, name, pack.INPUT_CAPS[name])
+        if hashlib.sha256(files[name]).hexdigest() != sha:
+            raise _Refused(f"{name}_hash")
+    if hashlib.sha256(files[pack.e8.SET_NAME]).hexdigest() != SET_PINNED_SHA:
+        raise _Refused("set_not_pinned")
+    score = M6_SCORE.fullmatch(files[pack.SCORE_NAME])
+    if score is None or int(score[2]) > int(score[3]):
+        raise _Refused("m6_score")
+    return files
+
+
+def _rebuild(files: dict[str, bytes]) -> tuple[str, pack.Facts]:
+    """The packet and its rows, built from the checked bytes and not from the folder again."""
+    with tempfile.TemporaryDirectory(prefix="n6-phase3-") as tmp:
+        root = Path(tmp).resolve()
+        for name, data in files.items():
+            (root / name).write_bytes(data)
+        try:
+            return pack.build_with_facts(root / pack.e8.SET_NAME, root / pack.KPI_NAME, root / pack.BASE_NAME,
+                                         root, root / pack.M6_NAME, root / pack.SCORE_NAME)
+        except pack.KpiNotProven:
+            raise _Refused("kpi_not_proven") from None
+        except pack.PackError:
+            raise _Refused("rebuild_refused") from None
+
+
+def _filled(text: str) -> bytes:
+    """The one packet a person may hand in: the built text with the drill line filled."""
+    if text.count(BLANK_DRILL) != 1:
+        raise _Refused("drill_line")
+    return text.replace(BLANK_DRILL, DRILL_LINE).encode("utf-8")
+
+
+def _check_rows(facts: pack.Facts) -> None:
+    """The Phase 3 exit rules over the rows and the E8 result, never over the text."""
+    if not facts.slice_ids:
+        raise _Refused("set_empty")
+    for sid in facts.slice_ids:
+        for source in ("n6", "conveyor"):
+            if (sid, source) not in facts.rows:
+                raise _Refused(f"no_{source}_row")
+    for sid in M6_PASSED:
+        if (sid, "n6") not in facts.rows:
+            raise _Refused("m6_no_n6_row")
+    for (_, source), row in facts.rows.items():  # one anywhere fails the phase, not only in the set
+        if source != "n6":
+            continue
+        if row.security_incidents != 0:
+            raise _Refused("security_incident")
+        if row.passed and row.post_accept_defects > 0:  # the same false PASS as the E8 report's
+            raise _Refused("false_pass")
+    for sid, passed in M6_PASSED.items():
+        if facts.rows[(sid, "n6")].passed is not passed:
+            raise _Refused("m6_not_as_expected")
+    if facts.e8_code != 0:
+        raise _Refused("e8_do_not_advance")
+
+
+def _provider(path: Path, tag: str, digest: str) -> str:
+    """The provider of one valid pass verdict on this packet."""
+    rec = _read_obj(path, tag)
+    if set(rec) != VERDICT_KEYS:
+        raise _Refused(f"{tag}_keys")
+    if rec["packet_sha256"] != digest:
+        raise _Refused(f"{tag}_packet_hash")
+    judge = rec["judge"]
+    if type(judge) is not str or judge not in PROVIDERS:
+        raise _Refused(f"{tag}_judge")
+    if rec["verdict"] != "pass":
+        raise _Refused(f"{tag}_not_pass")
+    for key in ("m6_false_pass", "m9_false_pass"):
+        if type(rec[key]) is not int or rec[key] != 0:  # False and 0.0 equal 0
+            raise _Refused(f"{tag}_{key}")
+    return PROVIDERS[judge]
+
+
+def _check_signature(path: Path, digest: str) -> None:
+    rec = _read_obj(path, "signature")
+    if set(rec) != SIGNATURE_KEYS:
+        raise _Refused("signature_keys")
+    if rec["packet_sha256"] != digest:
+        raise _Refused("signature_packet_hash")
+    if rec["verdict"] != "pass":
+        raise _Refused("signature_not_pass")
+    if rec["signed_by"] != "Salih":
+        raise _Refused("signature_signed_by")
+    _utc(rec["signed_at"], "signature_signed_at")
+
+
+def phase3_open(packet: Path, inputs: Path, verdicts: Sequence[Path], signature: Path) -> Phase3:
+    """On only for a packet its inputs rebuild, rows that meet the exit rules, two outside passes and Salih."""
+    try:
+        text, facts = _rebuild(_read_inputs(Path(inputs)))
+        raw = _plain_bytes(Path(packet), "packet", PACKET_CAP)  # read once: the bytes checked are the bytes hashed
+        if raw != _filled(text):
+            raise _Refused("packet_text")
+        _check_rows(facts)
+        digest = hashlib.sha256(raw).hexdigest()
+        if isinstance(verdicts, (str, bytes)) or len(verdicts) != 2:  # a str is not two paths
+            raise _Refused("verdict_count")
+        first, second = (_provider(Path(p), f"verdict{i}", digest) for i, p in enumerate(verdicts, 1))
+        if first == second:
+            raise _Refused("same_provider")
+        _check_signature(Path(signature), digest)
+    except _Refused as exc:
+        return Phase3(False, str(exc))
+    except Exception as exc:  # noqa: BLE001 - fail closed, never raise
+        return Phase3(False, f"error_{type(exc).__name__}")
+    return Phase3(True, "signed", digest)

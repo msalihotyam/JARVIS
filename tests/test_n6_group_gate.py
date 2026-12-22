@@ -589,6 +589,88 @@ class KpiProofTests(unittest.TestCase):
                 connection.execute(f"INSERT INTO {table} VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
             gate._prove_cells(connection, table)
 
+    END = {"slice_id": "s1", "started_at": 1.5, "ended_at": 2.0, "lane_count": 3, "fix_rounds": 0, "verdict": "PASS",
+           "tokens": 12}
+
+    def prove_end(self, rows_=1, **cells):
+        """``_prove_cells`` on an n6_slice_end that binds nothing; its ``rows_`` share the slice_id alone."""
+        row = self.END | cells
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(f"CREATE TABLE n6_slice_end ({', '.join(row)})")
+            for n in range(rows_):
+                values = tuple((row | {"started_at": row["started_at"] + n} if n else row).values())
+                connection.execute(f"INSERT INTO n6_slice_end VALUES ({', '.join('?' * len(row))})", values)
+            gate._prove_cells(connection, "n6_slice_end")
+
+    def test_neg_slice_end_cell_the_writer_never_stores_refused(self):
+        bad = {"slice_id": (None, 7, b"s1", "", "a b", "s1\n", "../s1"),
+               "started_at": (-1.0, 1, "1.5", b"1", math.inf), "ended_at": (-0.5, 2, "soon", math.inf),
+               "lane_count": (-1, 1.0, "3", b"3"), "fix_rounds": (-1, 0.5, "0"),
+               "verdict": (1, b"PASS", ""), "tokens": (-1, 12.0, "12")}
+        self.assertEqual(set(bad), set(self.END))
+        for column, values in bad.items():
+            for value in values:
+                with self.subTest(column=column, value=value), \
+                        self.assertRaisesRegex(gate.GateError, rf"^n6_slice_end\.{column}: {self.WRONG}$"):
+                    self.prove_end(**{column: value})
+
+    def test_neg_two_slice_end_rows_for_one_slice_refused(self):
+        self.prove_end()
+        with self.assertRaisesRegex(gate.GateError, "^n6_slice_end: two rows for one slice_id$"):
+            self.prove_end(rows_=2, tokens=None)
+
+    def test_neg_bad_slice_end_cell_refuses_the_file(self):
+        db = self.ready_db()
+        with closing(sqlite3.connect(db)) as connection:
+            self.assertEqual(record_slice_end(connection, **self.END).status, "written")
+        self.assertEqual(len(gate.read_kpi(db)), 20)
+        with closing(sqlite3.connect(db)) as connection, connection:
+            connection.execute("UPDATE n6_slice_end SET verdict = x'00'")
+        self.assert_refused(db, rf"n6_slice_end\.verdict: {self.WRONG}")
+
+    def test_records_gives_what_the_writers_stored(self):
+        db = self.ready_db()
+        limited = LimitedEvent("s00", "run-1", T0, T0 + timedelta(minutes=1), "PASS", "0123abcd")
+        record_limited(db, limited)
+        ends = (self.END, {"slice_id": "s2"}, {"slice_id": "s3", "started_at": 5, "ended_at": -0.0, "tokens": "many"})
+        with closing(sqlite3.connect(db)) as connection:
+            for fields in ends:
+                self.assertEqual(record_slice_end(connection, **fields).status, "written")
+        rows, events, slice_ends = gate.records(db)
+        self.assertEqual(rows, gate.read_kpi(db))
+        self.assertEqual(events, (limited,))
+        self.assertEqual([dataclasses.asdict(e) for e in slice_ends],
+                         [dict.fromkeys(self.END) | fields for fields in
+                          (self.END, {"slice_id": "s2"}, {"slice_id": "s3", "started_at": 5.0, "ended_at": 0.0})])
+        self.assertIsNone(gate.records(self.tmp / "absent.db"))
+
+    def test_proven_copy_is_private_and_gone_after_the_block(self):
+        db = self.ready_db()
+        with gate.proven(db) as copy:
+            self.assertNotEqual(copy.parent, db.parent)
+            self.assertEqual(copy.read_bytes(), db.read_bytes())
+        self.assertFalse(copy.parent.exists())
+        with gate.proven(self.tmp / "absent.db") as copy:
+            self.assertIsNone(copy)
+
+    def test_neg_reader_error_names_the_table_and_no_cell(self):
+        db = self.ready_db()
+        for name, table in (("read_rows", "n6_kpi_row"), ("limited_events", "n6_limited_event"),
+                            ("slice_ends", "n6_slice_end")):
+            for error in (ValueError, TypeError, OverflowError, sqlite3.OperationalError):
+                with self.subTest(name, error=error), mock.patch.object(gate, name, side_effect=error("SECRET")), \
+                        self.assertRaisesRegex(gate.GateError, rf"^{table}: cannot be read \({error.__name__}\)$"):
+                    gate.records(db)
+
+    def test_a_file_with_only_other_records_of_ours_has_no_kpi_rows(self):
+        limited, end = self.tmp / "limited.db", self.tmp / "end.db"
+        record_limited(limited, LimitedEvent("s00", "run-1", T0, T0 + timedelta(minutes=1), "PASS", "0123abcd"))
+        with closing(sqlite3.connect(end)) as connection:
+            record_slice_end(connection, **self.END)
+        for db in (limited, end):
+            with self.subTest(db.name):
+                self.assertEqual(gate.read_kpi(db), ())
+
     def test_neg_loose_count_cells_refused(self):
         for column, value in (("security_incidents", "0.9"), ("security_incidents", "'0_0'"),
                               ("post_accept_defects", "0.9"), ("salih_interventions", "0.9"), ("quota_tokens", "'0_0'")):
@@ -735,7 +817,7 @@ class KpiProofTests(unittest.TestCase):
                 self.assert_refused(db, f"n6_kpi_row: {self.FOREIGN}")
         self.assert_refused(self.rebuilt(" CHECK (origin IN ('live', 'sweep', 'replay', 'unknown'))", "", "n6_kpi_origin"),
                             f"n6_kpi_origin: {self.FOREIGN}")
-        for table in ("n6_limited_event", "n6_slice_end"):  # never read, but not ours either
+        for table in ("n6_limited_event", "n6_slice_end"):  # read by the pack alone, proven for all
             with self.subTest(table):
                 self.assert_refused(self.edited(f"CREATE TABLE {table} (x)"), f"{table}: {self.FOREIGN}")
 
