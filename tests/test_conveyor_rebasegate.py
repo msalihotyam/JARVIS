@@ -85,6 +85,16 @@ class TestRebaseGate(tt.TestTrain):
         self.assertNotIn("TRAIN-RED", [p["step"] for p in self.c.chain_pending])
         self.assertEqual(self.git.pushes(), [])
 
+    def test_the_rebase_of_a_max_source_is_capped_at_xhigh(self):  # CHAINEFF1
+        self.backlog({**self.source("A", ["scripts/a.py"]), "effort": "max"})
+        self.touched = {"scripts/a.py"}
+        self.train({"train_ready": [self.mem("A", "1" * 40, ["scripts/a.py"], 1)]})
+        rb = next(s for s in json.loads((self.base / "backlog.json").read_text(encoding="utf-8"))["slices"]
+                  if s["id"] == "ARB")
+        self.assertEqual(rb["effort"], "xhigh")
+        self.assertTrue(self.text("ARB").startswith(f"@jarvis lane=ARB model=opus effort=xhigh base={ORIGIN}\n"))
+        self.assertIn("SMALL (aim at about 15 minutes; C0).", self.text("ARB"))
+
     def test_member_whose_file_main_changed_gets_rb_lane_train_without_it(self):
         a, b = "1" * 40, "2" * 40
         self.backlog(self.source("A", ["scripts/a.py"]), self.source("B", ["scripts/b.py"]))
