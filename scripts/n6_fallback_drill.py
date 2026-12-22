@@ -6,16 +6,22 @@ injected clock and a fixed Situation, and a fake conveyor mirrors n6_take's refu
 The live build/n6/LIMITED_ON, build/conveyor and every real lane are never touched.
 
   python scripts/n6_fallback_drill.py   runs both modes in fresh temp dirs, prints the receipt
+  python scripts/n6_fallback_drill.py --live --slice <id> --begin|--end   K260-3: the live observer, an engine
+      over dev/n6/DRILL_TABLE.md; it reads the checkout and writes only build/n6/drill_live/ and, on PASS,
+      build/n6/fallback_drill.json. It never creates or removes LIMITED_ON, a switch or a lease file.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
+import stat
 import sys
 import tempfile
 import unicodedata
@@ -398,7 +404,298 @@ def _expect(got: object, want: object) -> None:
         raise DrillFailed(f"expected {want!r}, got {got!r}")
 
 
-def main() -> int:
+# -- K260-3 live observer: classify by dev/n6/DRILL_TABLE.md rows (scripts/n6_drill_table.py), never by hand --
+if "n6_drill_table" not in sys.modules:
+    _tspec = importlib.util.spec_from_file_location("n6_drill_table", ROOT / "scripts" / "n6_drill_table.py")
+    sys.modules["n6_drill_table"] = importlib.util.module_from_spec(_tspec)
+    _tspec.loader.exec_module(sys.modules["n6_drill_table"])
+table = sys.modules["n6_drill_table"]
+CAP = 1 << 20  # CK09: a record over 1 MiB is unreadable, never read whole
+CONVEYOR_CAP = 64 << 20  # the conveyor's own two state files grow with its history (22 Dec: 2.5 and 9.3 MB)
+SID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# begin refuses a state the end could never count: two holders, bad or contradicting records, N6 not holding the
+# slice, unknown
+BEGIN_REFUSE = frozenset({"DT06", "DT09", "DT10", "DT11", "DT12", "DT14", "DT17", "DT19", "DT20", "DT21"})
+
+
+def _pairs(pairs: list) -> dict:
+    out = {}
+    for k, v in pairs:
+        if k in out:  # DT12: a duplicate key is unreadable, never last-wins
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
+def _const(name: str) -> None:
+    raise ValueError(f"non-finite number {name}")
+
+
+def read_json(path: Path) -> tuple:
+    """(value, None); (None, None) when absent; else (None, "unreadable" | "dangling"). Capped, strict UTF-8, no BOM,
+    no duplicate key, no NaN, no JSON null, no link or reparse point (CK09, DT12, DT20)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, "unreadable"
+    reparse = getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if stat.S_ISLNK(st.st_mode) or reparse:
+        return None, ("unreadable" if os.path.exists(path) else "dangling")
+    if not stat.S_ISREG(st.st_mode):
+        return None, "unreadable"
+    try:
+        cap = CONVEYOR_CAP if path.parent.name == "conveyor" and path.name in ("backlog.json", "lanes.json") else CAP
+        with open(path, "rb") as f:
+            raw = f.read(cap + 1)
+        if len(raw) > cap or raw.startswith(b"\xef\xbb\xbf"):
+            return None, "unreadable"
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_const)
+    except (OSError, ValueError, RecursionError):
+        return None, "unreadable"
+    return (None, "unreadable") if value is None else (value, None)
+
+
+def _inside(root: Path, p: Path) -> bool:
+    base, r = _real(root), _real(p)
+    return r == base or base in r.parents
+
+
+def _deps(raw) -> dict | None:
+    """deps.json as {id: state}; None when it is not the store's shape (bad entry, duplicate id)."""
+    if not (isinstance(raw, dict) and raw.get("version") == 1 and isinstance(raw.get("backlog"), list)):
+        return None
+    out = {}
+    for e in raw["backlog"]:
+        try:
+            n6_deps._entry(e)  # the store's own entry check (keys, types, sha)
+        except Exception:  # any refusal is an unreadable record: fail closed
+            return None
+        if not isinstance(e, dict) or not isinstance(e.get("id"), str) or e["id"] in out \
+                or e.get("state") not in table.DEP_STATES:
+            return None
+        out[e["id"]] = e["state"]
+    return out
+
+
+def _lane_rec(v: dict) -> dict:
+    fin, status = v.get("finished"), v.get("status")
+    verdict = status.strip().upper() if isinstance(status, str) else None
+    return {"id": v.get("id"),
+            "fin": "missing" if "finished" not in v else "true" if fin is True else "false" if fin is False else "other",
+            "verdict": "good" if verdict in lr.GOOD else "bad" if verdict in lr.BAD else "other"}
+
+
+def _lanes(raw) -> dict | None:
+    """lanes.json as {lane: judged fields}; None when it is absent or not the conveyor's shape."""
+    if not (isinstance(raw, dict) and all(isinstance(v, dict) and isinstance(v.get("id"), (str, type(None)))
+                                          for v in raw.values())):
+        return None
+    return {k: _lane_rec(v) for k, v in raw.items()}
+
+
+def _held_rec(raw, last: str):
+    """claim/lease (owner) or claim_result (state) as the engine's {slice_id, epoch, last}; False on a bad shape."""
+    if raw is None:
+        return None
+    if not (isinstance(raw, dict) and isinstance(raw.get("slice_id"), str) and type(raw.get("epoch")) is int
+            and isinstance(raw.get(last), str)):
+        return False
+    return {"slice_id": raw["slice_id"], "epoch": raw["epoch"], last: raw[last]}
+
+
+def live_snap(root: Path) -> dict:
+    """The live state as one engine snapshot (n6_drill_table.SNAP_KEYS); what it cannot read is named, never guessed."""
+    n6, conv = root / "build" / "n6", root / "build" / "conveyor"
+    bad: list[str] = []
+    dangling: list[str] = []
+
+    def get(p: Path) -> object:
+        value, err = read_json(p)
+        if err:
+            (dangling if err == "dangling" else bad).append(p.name)
+        return value
+
+    raw = get(n6 / "deps.json")
+    deps = _deps(raw)
+    if raw is not None and deps is None:
+        bad.append("deps.json")
+    # DT19: two reads in one snapshot must agree on what the table judges; a poll rewrites updated_at all the time
+    raw1, raw2 = get(conv / "lanes.json"), get(conv / "lanes.json")
+    lanes, again = _lanes(raw1), _lanes(raw2)
+    if (raw1 is not None and lanes is None) or (raw2 is not None and again is None):
+        bad.append("lanes.json")
+    started = _real(root) / "build" / "conveyor" / "inbox" / "started"
+    try:
+        markers = sorted(os.listdir(started))
+    except FileNotFoundError:  # missing or dangling: an anomaly, never "no markers"
+        markers = []
+        dangling.append("inbox/started")
+    except OSError:
+        markers = []
+        bad.append("inbox/started")
+    if _real(started) != started:  # a redirected dir hides the markers the conveyor wrote
+        dangling.append("inbox/started")
+    held = {}
+    for key, name, last in (("claim", "claim.json", "owner"), ("lease", "lease.json", "owner"),
+                            ("result", "claim_result.json", "state")):
+        held[key] = _held_rec(get(n6 / name), last)
+        if held[key] is False:
+            bad.append(name)
+            held[key] = None
+    get(n6 / "LIMITED_ON")  # DT12 only: a switch record that cannot be read proves nothing
+    # the switch itself: lr.switch_on is off under PAUSE too, and a pause is no flip to the conveyor (DT16)
+    return {"switch": "N6" if lr.n6_gate.limited_gate(root).on else "conveyor", "deps": deps, "lanes": lanes, "markers": markers,
+            **held, "unreadable": sorted(set(bad)), "lanes_differ": lanes != again, "dangling": sorted(set(dangling)),
+            "escapes": not all(_inside(root, p) for p in (n6, conv, n6 / "drill_live", conv / "inbox" / "started"))}
+
+
+def live_preflight(root: Path) -> dict:
+    """Drill.preflight on the checkout: refuse while any lane not finished true is not T1 or touches a protected path.
+    Returns the backlog rows by id."""
+    conv = root / "build" / "conveyor"
+    backlog, e1 = read_json(conv / "backlog.json")
+    lanes, e2 = read_json(conv / "lanes.json")
+    if e1 or e2 or not isinstance(backlog, dict) or not isinstance(backlog.get("slices"), list) \
+            or not isinstance(lanes, dict):
+        raise DrillRefused("backlog.json or lanes.json missing or unreadable")
+    by_id = {s["id"]: s for s in reversed(backlog["slices"]) if isinstance(s, dict) and isinstance(s.get("id"), str)}
+    for sid, ln in lanes.items():
+        if isinstance(ln, dict) and ln.get("finished") is True:
+            continue
+        entry = by_id.get(sid, {})
+        if entry.get("tier") != "T1":
+            raise DrillRefused(f"{sid}: a {entry.get('tier') or 'non-T1'} lane is in flight")
+        if not isinstance(ln, dict):
+            raise DrillRefused(f"{sid}: unreadable lane record")
+        hit = [f for f in [*_files(sid, ln), *_files(sid, entry)] if _protected(f)]
+        if hit:
+            raise DrillRefused(f"{sid}: a protected-range lane is in flight ({hit[0]})")
+    return by_id
+
+
+def _never_counted(rows: dict, before: dict) -> list:
+    """Baseline slices (the drilled one is DT17 by then) that can only end NOT_YET, or as a loss the drill did not cause."""
+    out = []
+    for s, state in before["deps"].items():
+        ln = (before["lanes"] or {}).get(s)
+        if state == "pending" and rows.get(s, {}).get("held"):
+            out.append(f"{s} (pending and held)")
+        elif state in ("pending", "started") and ln and ln["fin"] == "true" and ln["verdict"] != "good":
+            out.append(f"{s} ({state}, its lane ended without a good verdict)")
+    return out
+
+
+def _out(root: Path, sid: str) -> Path:
+    if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
+        raise DrillRefused(f"bad slice id {sid!r:.80}")
+    out = root / "build" / "n6" / "drill_live"
+    if not _inside(root, out) or _real(out) != out:  # a junction/link at drill_live (e.g. into data/) is refused too
+        raise DrillRefused(f"drill_live leaves the checkout: {_real(out)}")
+    return out
+
+
+def _publish(root: Path, sid: str, path: Path, obj: dict, new: bool = False) -> None:
+    """Write one drill record; drill_live is checked again right before the write. new: never replace a record."""
+    # shortcut: a swap between the last check and the write still redirects it; closing that needs no-follow handles
+    _out(root, sid).mkdir(parents=True, exist_ok=True)
+    _out(root, sid)
+    if not new:
+        lr._put(path, obj)
+        return
+    # once linked the record is published: a failed cleanup must not report the begin as failed
+    with tempfile.TemporaryDirectory(dir=path.parent, ignore_cleanup_errors=True) as tmp:
+        lr._put(Path(tmp) / path.name, obj)
+        try:
+            os.link(Path(tmp) / path.name, path)
+        except FileExistsError:
+            raise DrillRefused(f"{path.name} exists: a drill of {sid} already began") from None
+
+
+def live_begin(root: Path | str, sid: str) -> dict:
+    """K260-3 begin, before the flip: preflight, refuse unless N6 holds the drilled slice, snapshot to drill_live."""
+    root = _real(root)
+    out = _out(root, sid)
+    path = out / f"{sid}.begin.json"
+    if os.path.lexists(path):
+        raise DrillRefused(f"{path.name} exists: a drill of {sid} already began")
+    rows = live_preflight(root)
+    if os.path.lexists(root / "build" / "conveyor" / "PAUSE"):
+        raise DrillRefused("build/conveyor/PAUSE is there: N6 does nothing under it, so no drill begins; remove it")
+    before = live_snap(root)
+    refuse = sorted(BEGIN_REFUSE.intersection(table.classify(
+        {"sid": sid, "drilled": True, "begin": before, "end": before})))
+    if before["switch"] != "N6" or refuse:
+        raise DrillRefused(f"not a drillable N6 state: switch {before['switch']}, rows {refuse}")
+    stuck = _never_counted(rows, before)
+    if stuck:
+        raise DrillRefused(f"release or settle these N6 slices first, the end could never count them: {', '.join(stuck)}")
+    rec = {"kind": "live_begin", "slice_id": sid, "root": str(root), "before": before}
+    size = len(json.dumps(rec))  # what lr._put writes: ASCII, one byte a character
+    if size > CAP:
+        raise DrillRefused(f"the begin record is {size} bytes, over the {CAP} that --end reads: nothing written")
+    _publish(root, sid, path, rec, new=True)
+    return rec
+
+
+def live_end(root: Path | str, sid: str) -> dict:
+    """K260-3 end: classify every begin-baseline slice and the drilled one, combine by overall. The receipt
+    build/n6/fallback_drill.json is created only on PASS; the newest judged end wins, so a FAIL replaces an older
+    receipt. NOT_YET leaves it; anything but PASS is kept under drill_live."""
+    root = _real(root)
+    out = _out(root, sid)
+    rec, err = read_json(out / f"{sid}.begin.json")
+    if err or not isinstance(rec, dict) or rec.get("kind") != "live_begin" or rec.get("slice_id") != sid \
+            or rec.get("root") != str(root):
+        raise DrillRefused(f"no usable begin record for {sid} ({err or 'missing or foreign'})")
+    before, after = rec.get("before"), live_snap(root)
+    base = before.get("deps") if isinstance(before, dict) else None
+    rows = {s: table.classify({"sid": s, "drilled": s == sid, "begin": before, "end": after})
+            for s in sorted({*(base if isinstance(base, dict) else {}), sid})}
+    found = [table.outcomes(ids) for ids in rows.values()]
+    verdict = table.overall(o for f in found for o in f)
+    counted = verdict in ("PASS", "FAIL")  # NOT_YET proves nothing: no count
+    lost, doubled = (sum(k in f for f in found) if counted else None for k in ("lost", "doubled"))
+    body = {"kind": "live", "root": str(root), "slice_id": sid, "lost": lost, "doubled": doubled, "rows": rows,
+            "before": before, "after": after,
+            "receipt_id": before["lanes"][sid]["id"] if verdict == "PASS" else None}
+    receipt = root / "build" / "n6" / "fallback_drill.json"
+    if verdict == "PASS":
+        _publish(root, sid, receipt, body)
+    else:
+        kind = "failed" if verdict == "FAIL" else "not_yet"
+        ended = {**body, "kind": f"live_{kind}", "verdict": verdict}
+        if verdict == "FAIL" and os.path.lexists(receipt):  # first: a crash in between must not leave the PASS
+            _publish(root, sid, receipt, ended)
+        _publish(root, sid, out / f"{sid}.{kind}.json", ended)
+    return {**body, "verdict": verdict}
+
+
+def main(argv=(), root: Path | str = ROOT) -> int:
+    ap = argparse.ArgumentParser(description="N6 fallback drill: the temp rehearsal, or --live begin/end (K260-3)")
+    ap.add_argument("--live", action="store_true")
+    ap.add_argument("--slice")
+    when = ap.add_mutually_exclusive_group()
+    when.add_argument("--begin", action="store_true")
+    when.add_argument("--end", action="store_true")
+    args = ap.parse_args(list(argv))
+    if not args.live:
+        if args.slice or args.begin or args.end:
+            ap.error("--slice, --begin and --end need --live")
+        return _rehearse()
+    if not args.slice or not (args.begin or args.end):
+        ap.error("--live needs --slice <id> and --begin or --end")
+    try:
+        rec = (live_begin if args.begin else live_end)(root, args.slice)
+    except DrillRefused as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps(rec, indent=1))
+    return 0 if args.begin or rec["verdict"] == "PASS" else 1
+
+
+def _rehearse() -> int:
     for mode in (Drill.run, Drill.stop):
         root, token = make_root()
         try:
@@ -409,4 +706,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

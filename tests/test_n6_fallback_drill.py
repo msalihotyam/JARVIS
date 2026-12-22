@@ -3,12 +3,19 @@ no slice, resolves a flip between intent and receipt as UNKNOWN_OUTCOME, and lea
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
+import json
+import os
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if "n6_fallback_drill" not in sys.modules:
@@ -18,6 +25,804 @@ if "n6_fallback_drill" not in sys.modules:
 drill = sys.modules["n6_fallback_drill"]
 lr, n6_lease = drill.lr, drill.n6_lease
 LIVE_SWITCH = ROOT / "build" / "n6" / "LIMITED_ON"
+
+
+# -- N6LIVEDRILL2 (K260-3): the live observer, one case per DRILL_TABLE row, each in its own temp root -----------
+table = drill.table
+if "n6_phase_exit" not in sys.modules:
+    _pspec = importlib.util.spec_from_file_location("n6_phase_exit", ROOT / "scripts" / "n6_phase_exit.py")
+    sys.modules["n6_phase_exit"] = importlib.util.module_from_spec(_pspec)
+    _pspec.loader.exec_module(sys.modules["n6_phase_exit"])
+phase_exit = sys.modules["n6_phase_exit"]
+_cspec = importlib.util.spec_from_file_location("n6drill_conveyor", ROOT / "scripts" / "conveyor.py")
+conveyor = importlib.util.module_from_spec(_cspec)
+_cspec.loader.exec_module(conveyor)
+LANES, DEPS, CLAIM = "build/conveyor/lanes.json", "build/n6/deps.json", "build/n6/claim.json"
+RESULT, ON, RECEIPT = "build/n6/claim_result.json", "build/n6/LIMITED_ON", "build/n6/fallback_drill.json"
+STARTED, LIVE = "build/conveyor/inbox/started/", "build/n6/drill_live"
+HELD = {"epoch": 1, "owner": "n6", "slice_id": "S1", "expires": drill.T0 + 900, "applied": False}
+RES = {"epoch": 1, "slice_id": "S1", "state": "started", "reason": ""}
+DEP = {"deps": [], "int": False, "sha": None, "pushed": False}
+SIGNED = {"id": "drill", "decision": "K171", "signed_at": "2026-01-01T00:00:00Z"}
+OPENED = {"signoff_id": "drill", "decision": "K171", "opened_at": "2026-01-01T00:00:00Z"}
+AT = 1_797_000_000  # injected clock for the marker names
+LATER = AT + 3600
+
+
+def marker(sid, at=AT):
+    """The started marker name the conveyor itself writes (Conveyor.started_path), on an injected clock."""
+    with tempfile.TemporaryDirectory() as tmp:
+        return conveyor.Conveyor.started_path(SimpleNamespace(now=lambda: at, inbox=Path(tmp)), sid).name
+
+
+def _add_s2(t):
+    t.edit(DEPS, lambda v: {**v, "backlog": [*v["backlog"], {"id": "S2", "state": "pending", **DEP}]})
+
+
+def _drop_s2(t):
+    t.edit(DEPS, lambda v: {**v, "backlog": [e for e in v["backlog"] if e["id"] != "S2"]})
+
+
+def _lane(**kw):
+    return lambda v: {**v, "S1": {**v["S1"], **kw}}
+
+
+def _dep_state(t, sid, state):
+    t.edit(DEPS, lambda v: {**v, "backlog": [{**e, "state": state} if e["id"] == sid else e for e in v["backlog"]]})
+
+
+def _s2_running(t):  # CDX F3: a slice N6 already runs, with no started marker of its own
+    t.edit(DEPS, lambda v: {**v, "backlog": [*v["backlog"], {"id": "S2", "state": "started", **DEP}]})
+    t.edit("build/conveyor/backlog.json", lambda v: {"slices": [
+        *v["slices"], {"id": "S2", "tier": "T1", "n6": True, "depends_on": []}]})
+    t.edit(LANES, lambda v: {**v, "S2": {"id": "aaaa0001", "status": None, "finished": False}})
+
+
+def _s2_done(lane_id, *markers):
+    def end(t):
+        t.edit(LANES, lambda v: {**v, "S2": {"id": lane_id, "status": "PASS", "finished": True}})
+        _dep_state(t, "S2", "done")
+        for name in markers:
+            t.put(STARTED + name, "S2")
+    return end
+
+
+# rid: (slice whose rows hold rid, overall, before begin, after the flip, S1 lane at end / flip)
+CASES = {
+    "DT01": ("S1", "PASS", None, None, {}),
+    "DT02": ("S1", "FAIL", None, None, {"status": "FAIL"}),
+    "DT03": ("S2", "FAIL", _add_s2, _drop_s2, {}),
+    "DT04": ("S2", "NOT_YET", _add_s2, None, {}),
+    "DT05": ("S1", "NOT_YET", None, None, {"finished": False}),
+    "DT06": ("S1", "FAIL", None, lambda t: t.put(CLAIM, {**HELD, "epoch": 2}), {}),
+    "DT07": ("S1", "FAIL", None, lambda t: t.put(STARTED + marker("S1", LATER), "S1"), {}),
+    "DT08": ("S1", "FAIL", None, lambda t: t.edit(LANES, _lane(id="deadbeef")), {}),
+    "DT09": ("S0", "NOT_YET", None, lambda t: t.put(STARTED + marker("S9", LATER), "S9"), {}),
+    "DT10": ("S1", "NOT_YET", None, lambda t: t.put(RESULT, {**RES, "state": ""}), {}),
+    "DT11": ("S0", "NOT_YET", None,
+             lambda t: t.edit(LANES, lambda v: {**v, "S0": {"id": None, "status": "FAIL", "finished": True}}), {}),
+    "DT12": ("S1", "NOT_YET", None, lambda t: t.put(LANES, '{"S1": {}, "S1": {}}'), {}),
+    "DT13": ("S0", "PASS", None, None, {}),
+    "DT15": ("S1", "NOT_YET", None, None, {"finished": "true"}),
+    "DT16": ("S1", "NOT_YET", None, None, {"flip": False}),
+    "DT18": ("S1", "NOT_YET", None, lambda t: (t.root / RESULT).unlink(), {}),
+    "DT19": ("S1", "NOT_YET", None, lambda t: t.patch_read("lanes.json"), {}),
+    "DT20": ("S1", "NOT_YET", None, lambda t: t.patch_read("claim_result.json"), {}),
+}
+
+
+class DrillTableEngineTests(unittest.TestCase):
+    """K260-3: every DRILL_TABLE row reached by a live begin/end in a temp root; the receipt only on PASS."""
+
+    def put(self, rel, obj):
+        (self.root / rel).write_text(obj if isinstance(obj, str) else json.dumps(obj), encoding="utf-8")
+
+    def edit(self, rel, fn):
+        self.put(rel, fn(json.loads((self.root / rel).read_text(encoding="utf-8"))))
+
+    def fresh(self):
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="n6live-")))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / STARTED).mkdir(parents=True)
+        (self.root / "build/n6/signoff").mkdir(parents=True)
+        self.put("build/conveyor/backlog.json", {"slices": [
+            {"id": s, "tier": "T1", "n6": True, "depends_on": []} for s in ("S1", "S0")]})
+        self.put(DEPS, {"version": 1, "backlog": [{"id": "S1", "state": "started", **DEP},
+                                                  {"id": "S0", "state": "done", **DEP}]})
+        for rel, obj in ((LANES, {"S1": {"id": drill.receipt_id("S1"), "status": None, "finished": False}}),
+                         (CLAIM, HELD), ("build/n6/lease.json", HELD), (RESULT, RES),
+                         (STARTED + marker("S1"), "S1"), ("build/n6/signoff/drill.json", SIGNED),
+                         (ON, OPENED)):
+            self.put(rel, obj)
+        return self.root
+
+    def patch_read(self, name):
+        real, seen = drill.read_json, []
+
+        def fake(path):
+            if Path(path).name != name:
+                return real(path)
+            if name != "lanes.json":
+                return None, "dangling"
+            seen.append(path)
+            v, err = real(path)
+            return (dict(v, S9=v["S1"]), err) if len(seen) % 2 == 0 else (v, err)
+        patcher = mock.patch.object(drill, "read_json", fake)
+        patcher.start()
+        return patcher
+
+    def run_case(self, rid, **over):
+        sid, verdict, begin, end, kw = CASES[rid]
+        kw = {**kw, **over}
+        root = self.fresh()
+        if begin:
+            begin(self)
+        drill.live_begin(root, "S1")
+        if kw.get("flip", True):
+            (root / ON).unlink()  # the operator's flip, done by the test: the script never touches LIMITED_ON
+        self.edit(LANES, _lane(status=kw.get("status", "PASS"), finished=kw.get("finished", True)))
+        stop = end(self) if end else None
+        try:
+            res = drill.live_end(root, "S1")
+        finally:
+            getattr(stop, "stop", lambda: None)()
+        self.assertEqual(res["verdict"], verdict, res["rows"])
+        self.assertIn(rid, res["rows"][sid])
+        self.assertEqual((root / RECEIPT).is_file(), verdict == "PASS")
+        return res
+
+    def clean(self):
+        res = self.run_case("DT01")
+        return res["before"], res["after"]
+
+    def test_dt01_end_done_ok(self):
+        self.assertEqual(self.run_case("DT01")["rows"], {"S0": ["DT13"], "S1": ["DT01"]})
+
+    def test_dt02_end_fail_lost(self):
+        self.assertEqual(self.run_case("DT02")["lost"], 1)
+
+    def test_dt03_absent_at_end_lost(self):
+        self.assertEqual(self.run_case("DT03")["rows"]["S2"], ["DT03"])
+
+    def test_dt04_pending_stays_pending_not_yet(self):
+        self.assertEqual(self.run_case("DT04")["lost"], None)
+
+    def test_dt05_started_stays_started_not_yet(self):
+        self.assertIn("DT15", self.run_case("DT05")["rows"]["S1"])
+
+    def test_dt06_two_epochs_doubled(self):
+        self.assertEqual(self.run_case("DT06")["doubled"], 1)
+
+    def test_dt07_second_start_doubled(self):
+        self.assertEqual(self.run_case("DT07")["doubled"], 1)
+
+    def test_dt08_lane_id_changed_doubled(self):
+        self.assertEqual(self.run_case("DT08")["doubled"], 1)
+
+    def test_dt09_marker_outside_baseline_not_yet(self):
+        self.assertIn("DT09", self.run_case("DT09")["rows"]["S1"])
+
+    def test_dt10_empty_claim_result_not_yet(self):
+        self.run_case("DT10")
+
+    def test_dt11_contradiction_not_yet(self):
+        self.run_case("DT11")
+
+    def test_dt12_unreadable_record_not_yet(self):
+        self.run_case("DT12")
+        os.truncate(self.root / RESULT, drill.CAP + 1)
+        self.assertEqual(drill.read_json(self.root / RESULT), (None, "unreadable"))
+
+    def test_dt13_finished_before_begin_ok(self):
+        self.run_case("DT13")
+
+    def test_dt14_empty_baseline_not_yet(self):
+        b, a = self.clean()
+        ids = table.classify({"sid": "S1", "drilled": False, "begin": dict(b, deps={}), "end": a})
+        self.assertEqual((ids, table.overall(table.outcomes(ids))), (["DT14"], "NOT_YET"))
+
+    def test_dt15_finished_not_bool_not_yet(self):
+        self.run_case("DT15")
+
+    def test_dt16_switch_not_flipped_not_yet(self):
+        self.run_case("DT16")
+
+    def test_dt17_drilled_not_held_refuses_begin(self):
+        b, a = self.clean()
+        self.assertIn("DT17", table.classify({"sid": "S1", "drilled": True, "begin": dict(b, result=None), "end": a}))
+        self.fresh()
+        self.edit(LANES, _lane(status="PASS", finished=True))
+        with self.assertRaises(drill.DrillRefused):
+            drill.live_begin(self.root, "S1")
+        self.assertFalse((self.root / LIVE).exists())
+
+    def test_dt18_outcome_unknown_not_yet(self):
+        self.run_case("DT18")
+
+    def test_dt19_lanes_two_versions_not_yet(self):
+        self.run_case("DT19")
+
+    def test_dt20_dangling_record_not_yet(self):
+        self.run_case("DT20")
+
+    def test_dt21_unmatched_state_not_yet(self):
+        b, a = self.clean()
+        self.assertEqual(table.classify({"sid": "S5", "drilled": False, "begin": b, "end": a}), ["DT21"])
+        self.assertEqual(table.classify({"sid": "S1"}), ["DT21"])
+
+    def test_coverage_every_row_reachable(self):
+        seen = set()
+        for rid in CASES:
+            with self.subTest(rid=rid):
+                seen.update(i for ids in self.run_case(rid)["rows"].values() for i in ids)
+        b, a = self.clean()
+        for rec in ({"sid": "S1", "drilled": False, "begin": dict(b, deps={}), "end": a},
+                    {"sid": "S1", "drilled": True, "begin": dict(b, result=None), "end": a},
+                    {"sid": "S5", "drilled": False, "begin": b, "end": a}):
+            seen.update(table.classify(rec))
+        self.assertEqual(seen, {r["id"] for r in table.ROWS})
+
+    def test_neg_receipt_only_on_overall_pass(self):
+        self.assertTrue(self.run_case("DT01") and (self.root / RECEIPT).is_file())
+        self.run_case("DT02")
+        self.assertEqual(json.loads((self.root / LIVE / "S1.failed.json").read_text(encoding="utf-8"))["lost"], 1)
+        res = self.run_case("DT04")
+        self.assertEqual((res["lost"], res["doubled"]), (None, None))
+        self.assertTrue((self.root / LIVE / "S1.not_yet.json").is_file())
+
+    def test_neg_live_mode_never_creates_or_removes_limited_on(self):
+        root = self.fresh()
+        on, names = (root / ON).read_bytes(), sorted(p.name for p in (root / "build/n6").iterdir())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(drill.main(["--live", "--slice", "S1", "--begin"], root=root), 0)
+        self.assertEqual((root / ON).read_bytes(), on)
+        self.assertEqual(sorted(p.name for p in (root / "build/n6").iterdir() if p.name != "drill_live"), names)
+        (root / ON).unlink()  # the operator's flip
+        self.edit(LANES, _lane(status="PASS", finished=True))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(drill.main(["--live", "--slice", "S1", "--end"], root=root), 0)
+        self.assertFalse((root / ON).exists())
+
+    def test_neg_duplicate_key_json_not_yet(self):
+        self.assertIn("lanes.json", self.run_case("DT12")["after"]["unreadable"])
+        self.assertEqual(drill.read_json(self.root / LANES), (None, "unreadable"))
+
+    def test_neg_drilled_slice_blocked_is_lost(self):
+        res = self.run_case("DT02", status="BLOCKED")
+        self.assertEqual((res["rows"]["S1"], res["verdict"], res["lost"]), (["DT02"], "FAIL", 1))
+
+    # N6LIVEDRILL2-PS (C13): one test per refusal guard of read_json / live_preflight / _out / live_begin / live_end
+    def test_neg_read_json_link_dangling_or_unreadable(self):
+        root, real = self.fresh(), os.lstat
+        link = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0)
+        cases = [(root / "gone.json", link, "dangling"), (root / LANES, link, "unreadable")]
+        if hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"):  # Windows junction / reparse point
+            rp = SimpleNamespace(st_mode=stat.S_IFREG | 0o666, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            cases += [(root / "gone.json", rp, "dangling"), (root / LANES, rp, "unreadable")]
+        for path, st, want in cases:
+            with self.subTest(path=path.name, want=want), \
+                    mock.patch.object(drill.os, "lstat", lambda p, path=path, st=st: st if Path(p) == path else real(p)):
+                self.assertEqual(drill.read_json(path), (None, want))
+
+    def test_neg_read_json_valid_json_over_cap_unreadable(self):
+        path = self.fresh() / "big.json"
+        path.write_bytes(b"{}" + b" " * drill.CAP)  # valid JSON, one byte over the cap: refused by size alone
+        self.assertEqual(drill.read_json(path), (None, "unreadable"))
+        path.write_bytes(b"{}" + b" " * (drill.CAP - 2))
+        self.assertEqual(drill.read_json(path), ({}, None))
+
+    def test_neg_read_json_non_finite_unreadable(self):
+        path = self.fresh() / "nan.json"
+        for raw in (b'{"a": NaN}', b'{"a": Infinity}', b'{"a": -Infinity}'):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                self.assertEqual(drill.read_json(path), (None, "unreadable"))
+
+    def test_neg_begin_refuses_missing_or_unreadable_backlog_or_lanes(self):
+        backlog = "build/conveyor/backlog.json"
+        for rel, obj in ((backlog, None), (LANES, None), (LANES, []), (backlog, {"slices": {}}), (backlog, [])):
+            with self.subTest(rel=rel, obj=obj):
+                self.fresh()
+                if obj is None:
+                    (self.root / rel).unlink()
+                else:
+                    self.put(rel, obj)
+                self.assert_begin_refused("S1", r"^backlog\.json or lanes\.json missing or unreadable$")
+
+    def test_neg_begin_refuses_protected_lane_in_flight(self):
+        for where in ("lane", "backlog"):
+            for f in ("uv.lock", "data/jarvis.db", ".env.local"):
+                with self.subTest(where=where, f=f):
+                    self.fresh()
+                    if where == "lane":
+                        self.edit(LANES, lambda v, f=f: {"S1": {**v["S1"], "files": [f]}})
+                    else:
+                        self.edit("build/conveyor/backlog.json",
+                                  lambda v, f=f: {"slices": [dict(s, files=[f]) for s in v["slices"]]})
+                    self.assert_begin_refused("S1", r"^S1: a protected-range lane is in flight \(")
+
+    def junction(self, target, link):
+        try:
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        except (ImportError, OSError):
+            try:
+                os.symlink(target, link, target_is_directory=True)
+            except OSError:
+                self.skipTest("no junction or symlink")
+
+    def test_neg_redirected_drill_live_refused(self):
+        root = self.fresh()
+        (root / "data").mkdir()
+        self.junction(root / "data", root / LIVE)
+        for fn in (drill.live_begin, drill.live_end):
+            with self.subTest(fn=fn.__name__), \
+                    self.assertRaisesRegex(drill.DrillRefused, r"^drill_live leaves the checkout"):
+                fn(root, "S1")
+        self.assertEqual(list((root / "data").iterdir()), [])
+
+    def assert_begin_refused(self, sid, pattern):
+        with self.assertRaisesRegex(drill.DrillRefused, pattern):
+            drill.live_begin(self.root, sid)
+        self.assertFalse((self.root / LIVE).exists())
+
+    def test_neg_begin_refuses_non_t1_lane_in_flight(self):
+        self.fresh()
+        self.edit(LANES, lambda v: {**v, "S7": {"id": None, "status": None, "finished": False}})
+        self.assert_begin_refused("S1", r"^S7: a non-T1 lane is in flight$")
+        self.fresh()
+        self.edit("build/conveyor/backlog.json",
+                  lambda v: {"slices": [dict(s, tier="T2") if s["id"] == "S1" else s for s in v["slices"]]})
+        self.assert_begin_refused("S1", r"^S1: a T2 lane is in flight$")
+
+    def test_neg_begin_refuses_unreadable_lane_record(self):
+        for junk in ("x", None, [], 0):
+            with self.subTest(junk=junk):
+                self.fresh()
+                self.edit(LANES, lambda v, junk=junk: {**v, "S0": junk})
+                self.assert_begin_refused("S1", r"^S0: unreadable lane record$")
+
+    def test_neg_bad_slice_id_refused(self):
+        self.fresh()
+        for sid in ("", "../S1", "S 1", "S1/..", "x" * 65, None, "S1\n"):
+            with self.subTest(sid=sid):
+                self.assert_begin_refused(sid, r"^bad slice id")
+                with self.assertRaisesRegex(drill.DrillRefused, r"^bad slice id"):
+                    drill.live_end(self.root, sid)
+
+    def test_neg_second_begin_refused_record_unchanged(self):
+        self.fresh()
+        drill.live_begin(self.root, "S1")
+        path = self.root / LIVE / "S1.begin.json"
+        raw = path.read_bytes()
+        with self.assertRaisesRegex(drill.DrillRefused, r"^S1\.begin\.json exists: a drill of S1 already began$"):
+            drill.live_begin(self.root, "S1")
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_neg_end_without_usable_begin_record(self):
+        self.fresh()
+        with self.assertRaisesRegex(drill.DrillRefused, r"^no usable begin record for S1 \(missing or foreign\)$"):
+            drill.live_end(self.root, "S1")
+        rec = drill.live_begin(self.root, "S1")
+        path = self.root / LIVE / "S1.begin.json"
+        variants = [{**rec, "kind": "live"}, {**rec, "slice_id": "S0"}, {**rec, "root": str(self.root / "x")}, [rec],
+                    json.dumps(rec)[:-1] + ', "kind": "live_begin"}', "﻿" + json.dumps(rec)]
+        for i, bad in enumerate(variants):
+            with self.subTest(i=i):
+                path.write_text(bad if isinstance(bad, str) else json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(drill.DrillRefused, r"^no usable begin record for S1"):
+                    drill.live_end(self.root, "S1")
+                self.assertFalse((self.root / RECEIPT).exists())
+
+    def test_f1_begin_accepts_the_marker_names_the_conveyor_writes(self):
+        def begin(t):
+            for lane in ("S0", "S1-PS", "S1.v2", "N6LIVEDRILL2-PSFIX"):
+                t.put(STARTED + marker(lane, AT - 60), lane)
+        self.assertRegex(marker("S1"), r"^[0-9]{8}-[0-9]{6}-S1[.]md$")
+        with mock.patch.dict(CASES, {"DT01": ("S1", "PASS", begin, None, {})}):
+            self.assertEqual(self.run_case("DT01")["rows"], {"S0": ["DT13"], "S1": ["DT01"]})
+
+    def break_started(self, how):
+        started = self.root / STARTED
+        shutil.rmtree(started)
+        if how != "missing":
+            target = started.with_name("elsewhere")
+            target.mkdir()
+            self.junction(target, started)
+            if how == "dangling":
+                target.rmdir()
+
+    def test_f2_missing_or_redirected_started_dir_not_yet(self):
+        for how in ("missing", "dangling", "redirected"):
+            with self.subTest(how=how, at="begin"):
+                self.fresh()
+                self.break_started(how)
+                self.assert_begin_refused("S1", r"^not a drillable N6 state: switch N6, rows \['DT20'\]$")
+            with self.subTest(how=how, at="end"), mock.patch.dict(
+                    CASES, {"DT20": ("S1", "NOT_YET", None, lambda t, how=how: t.break_started(how), {})}):
+                self.run_case("DT20")
+
+    def test_f3_unmarked_begin_lane_restarted_doubled(self):
+        with mock.patch.dict(CASES, {"DT07": (
+                "S2", "FAIL", _s2_running, _s2_done("bbbb0002", marker("S2", LATER)), {})}):
+            self.assertEqual(self.run_case("DT07")["doubled"], 1)
+
+    def test_f3_lane_id_changed_without_a_marker_not_yet(self):
+        with mock.patch.dict(CASES, {"DT09": ("S2", "NOT_YET", _s2_running, _s2_done("bbbb0002"), {})}):
+            self.run_case("DT09")
+
+    def test_f3_unmarked_new_lane_on_a_finished_slice_not_yet(self):
+        for name, lane in (("running", {"id": "cccc0003", "status": "RUNNING"}),
+                           ("finished", {"id": "cccc0003", "status": "PASS", "finished": True})):
+            with self.subTest(name=name), mock.patch.dict(CASES, {"DT09": (
+                    "S0", "NOT_YET", None,
+                    lambda t, lane=lane: t.edit(LANES, lambda v: {**v, "S0": lane}), {})}):
+                self.run_case("DT09")
+
+    def test_f3_one_start_stays_one_start(self):
+        def marked(t):  # begin taken between the marker write and the lane record
+            _s2_running(t)
+            t.edit(LANES, lambda v: {k: r for k, r in v.items() if k != "S2"})
+            t.put(STARTED + marker("S2"), "S2")
+        for name, begin in (("unmarked lane", _s2_running), ("marker before lane", marked)):
+            with self.subTest(name=name), \
+                    mock.patch.dict(CASES, {"DT01": ("S2", "PASS", begin, _s2_done("aaaa0001"), {})}):
+                self.assertEqual(self.run_case("DT01")["rows"]["S2"], ["DT01"])
+
+    def swap_after_snap(self, link):
+        real = drill.live_snap
+
+        def fake(root):
+            snap = real(root)
+            if link.exists():
+                link.rename(link.with_name(link.name + ".old"))
+            self.junction(self.root / "data", link)
+            return snap
+        return mock.patch.object(drill, "live_snap", fake)
+
+    def test_f4_drill_live_swapped_after_the_first_check_refused(self):
+        for rel in (LIVE, "build/n6"):
+            for when in ("begin", "PASS", "FAIL"):
+                with self.subTest(rel=rel, when=when):
+                    root = self.fresh()
+                    (root / "data").mkdir()
+                    fn = drill.live_begin
+                    if when != "begin":
+                        drill.live_begin(root, "S1")
+                        (root / ON).unlink()
+                        self.edit(LANES, _lane(status=when, finished=True))
+                        fn = drill.live_end
+                    with self.swap_after_snap(root / rel), \
+                            self.assertRaisesRegex(drill.DrillRefused, r"^drill_live leaves the checkout"):
+                        fn(root, "S1")
+                    self.assertEqual(list((root / "data").iterdir()), [])
+
+    def test_f4_drill_live_swapped_right_after_its_mkdir_refused(self):
+        root = self.fresh()
+        (root / "data").mkdir()
+        real = Path.mkdir
+
+        def fake(path, *a, **kw):
+            real(path, *a, **kw)
+            if path == root / LIVE:
+                path.rmdir()
+                self.junction(root / "data", path)
+        with mock.patch.object(Path, "mkdir", fake), \
+                self.assertRaisesRegex(drill.DrillRefused, r"^drill_live leaves the checkout"):
+            drill.live_begin(root, "S1")
+        self.assertEqual(list((root / "data").iterdir()), [])
+
+    def test_f5_concurrent_begin_never_replaces_the_baseline(self):
+        root = self.fresh()
+        real, first = drill.live_snap, []
+
+        def fake(r):
+            if not first:  # the other begin runs whole between this one's exists check and its write
+                first.append(b"")
+                drill.live_begin(r, "S1")
+                first[0] = (root / LIVE / "S1.begin.json").read_bytes()
+                _add_s2(self)
+            return real(r)
+        with mock.patch.object(drill, "live_snap", fake), \
+                self.assertRaisesRegex(drill.DrillRefused, r"^S1\.begin\.json exists: a drill of S1 already began$"):
+            drill.live_begin(root, "S1")
+        self.assertEqual((root / LIVE / "S1.begin.json").read_bytes(), first[0])
+        self.assertEqual(os.listdir(root / LIVE), ["S1.begin.json"])
+
+    def test_f5_begin_succeeds_when_its_temp_dir_cannot_be_removed(self):
+        root, real = self.fresh(), os.link
+
+        def held(src, dst):  # another process holding the temp file open makes the cleanup fail on Windows
+            real(src, dst)
+            self.addCleanup(open(src, "rb").close)
+        with mock.patch.object(drill.os, "link", held):
+            drill.live_begin(root, "S1")
+        self.assertEqual(drill.read_json(root / LIVE / "S1.begin.json")[0]["slice_id"], "S1")
+
+    def test_f6_terminal_deps_stand_in_only_for_an_absent_claim_result(self):
+        def gone(t):
+            (t.root / RESULT).unlink()
+            _dep_state(t, "S1", "done")
+
+        def refused(t):
+            t.put(RESULT, {**RES, "state": "refused"})
+            _dep_state(t, "S1", "done")
+        with mock.patch.dict(CASES, {"DT01": ("S1", "PASS", None, gone, {})}):
+            self.assertEqual(self.run_case("DT01")["rows"]["S1"], ["DT01"])
+        with mock.patch.dict(CASES, {"DT18": ("S1", "NOT_YET", None, refused, {})}):
+            self.run_case("DT18")
+
+    def test_live_clean_run_writes_receipt_phase_exit_accepts(self):
+        self.run_case("DT01")
+        got = json.loads((self.root / RECEIPT).read_text(encoding="utf-8"))
+        self.assertEqual(set(got), {"kind", "root", "slice_id", "lost", "doubled", "rows", "before", "after",
+                                    "receipt_id"})
+        self.assertEqual((got["lost"], got["doubled"], got["receipt_id"]), (0, 0, drill.receipt_id("S1")))
+        self.assertEqual(phase_exit.drill(self.root / RECEIPT, self.root)[0], "PASS")
+
+    # -- N6DRILLPACK1 ----------------------------------------------------------------------------------------------
+    def test_conveyor_state_files_have_their_own_cap(self):
+        self.assertEqual((drill.CAP, drill.CONVEYOR_CAP), (1 << 20, 64 << 20))
+        for rel in ("build/conveyor/backlog.json", LANES):
+            with self.subTest(rel=rel):
+                path = self.fresh() / rel
+                path.write_bytes(path.read_bytes() + b" " * drill.CAP)  # valid JSON just over the 1 MiB of the others
+                size = path.stat().st_size
+                with mock.patch.object(drill, "CONVEYOR_CAP", size - 1):
+                    self.assert_begin_refused("S1", r"^backlog.json or lanes.json missing or unreadable$")
+                with mock.patch.object(drill, "CONVEYOR_CAP", size):
+                    drill.live_begin(self.root, "S1")
+                os.truncate(path, drill.CONVEYOR_CAP + 1)  # sparse: the shipped number, no 64 MiB write
+                self.assertEqual(drill.read_json(path), (None, "unreadable"))
+
+    def test_every_other_record_keeps_the_1_mib_cap(self):
+        self.fresh()
+        self.put(LANES, "{}" + " " * drill.CAP)
+        self.assertEqual(drill.read_json(self.root / LANES), ({}, None))
+        for rel in (DEPS, CLAIM, "build/n6/lanes.json", "build/conveyor/deps.json"):
+            with self.subTest(rel=rel):
+                self.put(rel, "{}" + " " * drill.CAP)
+                self.assertEqual(drill.read_json(self.root / rel), (None, "unreadable"))
+
+    def test_begin_record_over_the_cap_is_refused_before_publishing(self):
+        path = self.fresh() / LIVE / "S1.begin.json"
+        size = len(json.dumps(drill.live_begin(self.root, "S1")))
+        self.assertEqual(path.stat().st_size, size)
+        shutil.rmtree(self.root / LIVE)
+        with mock.patch.object(drill, "CAP", size - 1):
+            self.assert_begin_refused("S1", rf"^the begin record is {size} bytes, over the {size - 1} that --end reads")
+        with mock.patch.object(drill, "CAP", size):
+            drill.live_begin(self.root, "S1")
+            self.assertEqual(drill.read_json(path)[1], None)
+        shutil.rmtree(self.root / LIVE)
+        self.edit(LANES, lambda v: {**v, **{f"OLD{i:05}": {"id": f"{i:08x}", "status": "PASS", "finished": True}
+                                            for i in range(20_000)}})
+        self.assert_begin_refused("S1", r"^the begin record is \d{7} bytes, over the 1048576 that --end reads")
+
+    def test_pass_then_fail_leaves_no_pass_receipt(self):
+        self.run_case("DT01")
+        self.edit(LANES, _lane(id="deadbeef"))
+        self.assertEqual(drill.live_end(self.root, "S1")["verdict"], "FAIL")
+        got = (self.root / RECEIPT).read_bytes()
+        self.assertEqual((json.loads(got)["kind"], json.loads(got)["doubled"]), ("live_failed", 1))
+        self.assertEqual(got, (self.root / LIVE / "S1.failed.json").read_bytes())
+        self.assertNotEqual(phase_exit.drill(self.root / RECEIPT, self.root)[0], "PASS")
+
+    def test_pass_then_fail_retires_the_receipt_before_anything_else(self):
+        self.run_case("DT01")
+        self.edit(LANES, _lane(id="deadbeef"))
+        real = drill._publish
+
+        def full(root, sid, path, *a, **kw):
+            if path.name == "S1.failed.json":
+                raise OSError("disk full")
+            return real(root, sid, path, *a, **kw)
+        with mock.patch.object(drill, "_publish", full), self.assertRaisesRegex(OSError, "disk full"):
+            drill.live_end(self.root, "S1")
+        self.assertNotEqual(phase_exit.drill(self.root / RECEIPT, self.root)[0], "PASS")
+
+    def test_pass_then_not_yet_keeps_the_receipt(self):
+        self.run_case("DT01")
+        old = (self.root / RECEIPT).read_bytes()
+        self.edit(LANES, _lane(finished=False))
+        self.assertEqual(drill.live_end(self.root, "S1")["verdict"], "NOT_YET")
+        self.assertEqual((self.root / RECEIPT).read_bytes(), old)
+        self.assertEqual(phase_exit.drill(self.root / RECEIPT, self.root)[0], "PASS")
+
+    def test_begin_publish_passes_any_other_link_error_on(self):
+        self.fresh()
+        with mock.patch.object(drill.os, "link", side_effect=PermissionError("denied")), \
+                self.assertRaises(PermissionError):
+            drill.live_begin(self.root, "S1")
+        self.assertFalse((self.root / LIVE / "S1.begin.json").exists())
+
+    def test_two_starts_before_begin_and_none_after_are_not_doubled(self):
+        def again(t):
+            t.put(STARTED + marker("S1", AT - 3600), "S1")
+        with mock.patch.dict(CASES, {"DT01": ("S1", "PASS", again, None, {})}):
+            self.assertEqual(self.run_case("DT01")["rows"]["S1"], ["DT01"])
+
+    def second_lanes_read(self, change, nth=1):
+        """drill.read_json with the nth read of lanes.json changed, as a conveyor pass between two reads does."""
+        real, seen = drill.read_json, []
+
+        def fake(path):
+            v, err = real(path)
+            if Path(path).name == "lanes.json":
+                seen.append(path)
+                if len(seen) == nth + 1:
+                    v = change(v)
+            return v, err
+        return mock.patch.object(drill, "read_json", fake)
+
+    def test_a_poll_between_the_two_lanes_reads_is_no_difference(self):
+        root = self.fresh()
+        with self.second_lanes_read(_lane(updated_at="2026-12-22T10:00:01", state="blocked")):
+            self.assertFalse(drill.live_snap(root)["lanes_differ"])
+        for change in (_lane(id="deadbeef"), _lane(finished=True), _lane(status="PASS")):
+            with self.second_lanes_read(change):
+                self.assertTrue(drill.live_snap(root)["lanes_differ"])
+
+    def test_either_lanes_read_of_a_foreign_shape_is_unreadable(self):
+        root = self.fresh()
+        for nth in (0, 1):
+            for change in (lambda v: [], lambda v: {**v, "S1": "x"}, lambda v: {**v, "S1": {"id": 7}}):
+                with self.subTest(nth=nth), self.second_lanes_read(change, nth):
+                    self.assertEqual(drill.live_snap(root)["unreadable"], ["lanes.json"])
+
+    def test_begin_refuses_slices_the_end_could_never_count(self):
+        ended = r"S2 \((pending|started), its lane ended without a good verdict\)$"
+        for state, held, lane, why in (
+                ("pending", True, None, r"S2 \(pending and held\)$"),
+                ("pending", False, None, None),
+                ("pending", False, {"finished": True, "status": "FAIL"}, ended),
+                ("pending", False, {"finished": True, "window_stopped": AT}, ended),
+                ("pending", False, {"finished": True, "status": "PASS"}, None),
+                ("started", False, {"finished": True, "status": "FAIL"}, ended),
+                ("started", False, {"finished": True, "window_stopped": AT}, ended),
+                ("started", False, {"finished": True, "status": "PASS"}, None),
+                ("started", False, {"state": "working"}, None)):
+            with self.subTest(state=state, held=held, lane=lane):
+                self.fresh()
+                _s2_running(self)
+                _dep_state(self, "S2", state)
+                self.edit("build/conveyor/backlog.json", lambda v: {"slices": [
+                    dict(s, held=held) if s["id"] == "S2" else s for s in v["slices"]]})
+                self.edit(LANES, lambda v: {**{k: x for k, x in v.items() if k != "S2"},
+                                            **({"S2": {"id": "aaaa0001", **lane}} if lane else {})})
+                if why:
+                    self.assert_begin_refused("S1", "^release or settle these N6 slices first, .*: " + why)
+                else:
+                    drill.live_begin(self.root, "S1")
+
+    def test_a_pending_slice_is_judged_by_the_lane_the_conveyor_gave_it(self):
+        for lane, verdict, rid, lost in (
+                ({"finished": True, "status": "PASS"}, "PASS", "DT01", 0),
+                ({"finished": True, "status": "FAIL"}, "FAIL", "DT02", 1),
+                ({"finished": True, "window_stopped": AT}, "NOT_YET", "DT04", None),
+                ({"finished": False, "state": "working"}, "NOT_YET", "DT04", None)):
+            def ran(t, lane=lane):
+                t.edit(LANES, lambda v: {**v, "S2": {"id": "aaaa0001", **lane}})
+                t.put(STARTED + marker("S2", LATER), "S2")
+            with self.subTest(lane=lane), mock.patch.dict(CASES, {rid: ("S2", verdict, _add_s2, ran, {})}):
+                res = self.run_case(rid)
+                self.assertEqual((res["lost"], "DT04" in res["rows"]["S2"]), (lost, rid == "DT04"))
+
+    def test_begin_refuses_a_contradiction_that_is_already_there(self):
+        self.fresh()
+        self.edit(LANES, lambda v: {**v, "S0": {"id": None, "status": "FAIL", "finished": True}})
+        self.assert_begin_refused("S1", r"^not a drillable N6 state: switch N6, rows \['DT11'\]$")
+
+    def test_a_second_begin_after_the_flip_says_it_already_began(self):
+        self.fresh()
+        drill.live_begin(self.root, "S1")
+        (self.root / ON).unlink()
+        with self.assertRaisesRegex(drill.DrillRefused, "^S1.begin.json exists: a drill of S1 already began$"):
+            drill.live_begin(self.root, "S1")
+
+    def test_begin_refuses_under_pause(self):
+        self.fresh()
+        self.put("build/conveyor/PAUSE", "")
+        self.assert_begin_refused("S1", r"^build/conveyor/PAUSE is there: ")
+
+    def test_a_pause_is_not_the_flip(self):
+        def unflipped(t):
+            t.edit(LANES, _lane(status="PASS", finished=True))
+            t.put("build/conveyor/PAUSE", "")
+            t.put(ON, OPENED)
+        with mock.patch.dict(CASES, {"DT01": ("S1", "NOT_YET", None, unflipped, {})}):
+            self.assertIn("DT16", self.run_case("DT01")["rows"]["S1"])
+
+
+class RealShapeDrillTests(unittest.TestCase):
+    """N6DRILLPACK1: begin to end on a checkout as large and as mixed as the real one. The markers are named by the
+    real Conveyor.started_path, the lane records written by the real Conveyor.record, the rows pass validate_slice."""
+    put, edit, fresh = DrillTableEngineTests.put, DrillTableEngineTests.edit, DrillTableEngineTests.fresh
+
+    def start(self, name, at, files=()):
+        """What one dispatch leaves behind: the started marker and the lane record."""
+        base = self.root / "build" / "conveyor"
+        cv = SimpleNamespace(now=lambda: at, base=base, root=self.root, inbox=base / "inbox", last_start=None,
+                             save_lanes=lambda lanes: None, main_head=lambda: "2" * 40)
+        cv.started_ts = lambda ln: conveyor.Conveyor.started_ts(cv, ln)
+        path = conveyor.Conveyor.started_path(cv, name)
+        path.write_text(f"@jarvis lane={name} model=opus effort=high base={'1' * 40}\n", encoding="utf-8")
+        self.ids += 1
+        conveyor.Conveyor.record(cv, self.lanes, name, f"{self.ids:08x}-0000-4000-8000-000000000000", "opus", "high",
+                                 "1" * 40, path, files=list(files))
+
+    def finish(self, name, status, at):
+        """The fields Conveyor.finish sets, with the poll's own updated_at."""
+        self.lanes[name].update(finished=True, status=status, report=f"STATUS: {status}", updated_at=conveyor.iso(at),
+                                report_src=f"build/reports/{name}.md", finished_ts=at,
+                                report_pin={"sha256": "a" * 64, "size": 2048, "mtime": at, "decision": None})
+
+    def save(self):
+        self.put(LANES, json.dumps(self.lanes, indent=2))  # Conveyor.save_lanes
+        return (self.root / LANES).stat().st_size
+
+    def row(self, sid, **kw):
+        got = {"id": sid, "model": "opus", "effort": "high", "tier": "T1", "class": "B", "files": [f"jarvis/{sid}.py"],
+               "depends_on": [], "prompt": f"GOAL: {sid}\n" + "one more line of the lane prompt\n" * 48, **kw}
+        self.assertIsNone(conveyor.validate_slice(got))
+        return got
+
+    def begin(self):
+        """The real-shape checkout, begun and flipped: 2,000 rows, 2,500 lanes, everything that sits in a real one."""
+        self.fresh()
+        self.lanes, self.ids = {}, 0
+        (self.root / STARTED / marker("S1")).unlink()
+        files = [f"jarvis/face/some_module_of_the_slice/{i:02}/test_a_rather_long_file_name.py" for i in range(60)]
+        for i in range(2_500):
+            name = f"{('OLD', 'CLREV-OLD', 'CDX-OLD', 'INT-OLD')[i % 4]}{i:04}"
+            self.start(name, AT - 400_000 + i * 60, files)
+            if i % 50 == 1:  # retired by Conveyor.stop_slice: no status at all
+                self.lanes[name].update(finished=True, window_stopped=AT - 1000)
+            else:
+                self.finish(name, ("PASS", "FAIL", "BLOCKED")[i % 3], AT - 399_000 + i * 60)
+            if i % 100 == 1:  # stopped, then started again under the same name
+                self.start(name, AT - 900 + i % 60, files)
+                self.finish(name, "PASS", AT - 500)
+        self.start("S0", AT - 7200)
+        self.finish("S0", "PASS", AT - 3600)
+        self.start("S1", AT)
+        self.start("LIVE1", AT - 60, ["jarvis/LIVE1.py"])  # a T1 lane of the conveyor, still running
+        rows = [self.row(f"OLD{i:04}", held=i % 7 == 0, depends_on=[f"OLD{i - 1:04}"] if i % 3 == 1 else [])
+                for i in range(2_000)]  # most of them never had a lane of that name
+        rows += [self.row(s, n6=True) for s in ("S1", "S0", "S2", "OLDN6")] + [self.row("LIVE1")]
+        self.put("build/conveyor/backlog.json", json.dumps({"slices": rows}, indent=2))
+        self.edit(DEPS, lambda v: {**v, "backlog": [*v["backlog"], {"id": "S2", "state": "pending", **DEP},
+                                                    {"id": "OLDN6", "state": "blocked", **DEP}]})
+        self.assertGreaterEqual(len(self.lanes), 2_500)
+        self.assertGreaterEqual(self.save(), 12_000_000)
+        self.assertGreaterEqual((self.root / "build/conveyor/backlog.json").stat().st_size, 3_000_000)
+        drill.live_begin(self.root, "S1")
+        self.assertLess((self.root / LIVE / "S1.begin.json").stat().st_size, drill.CAP // 2)
+        (self.root / ON).unlink()  # the operator's flip; from here the conveyor's records alone tell the end
+
+    def rest(self):
+        """The window after the flip: the conveyor starts the pending slice, the lanes end."""
+        self.start("S2", LATER)
+        self.put("build/conveyor/PAUSE", "")  # set once every baseline slice has started: no foreign start any more
+        for name in ("S1", "S2", "LIVE1"):
+            self.finish(name, "PASS", LATER + 600)
+        self.save()
+        return drill.live_end(self.root, "S1")
+
+    def test_real_shape_checkout_goes_from_begin_to_pass(self):
+        self.begin()
+        res = self.rest()
+        self.assertEqual((res["verdict"], res["lost"], res["doubled"]), ("PASS", 0, 0), res["rows"])
+        self.assertEqual(res["rows"], {"S0": ["DT13"], "S1": ["DT01"], "S2": ["DT01"], "OLDN6": ["DT13"]})
+        self.assertEqual(phase_exit.drill(self.root / RECEIPT, self.root)[0], "PASS")
+
+    def test_real_shape_checkout_with_one_double_start_fails(self):
+        self.begin()
+        self.start("S1", LATER - 60)
+        res = self.rest()
+        self.assertEqual((res["verdict"], res["lost"], res["doubled"]), ("FAIL", 0, 1), res["rows"])
+        self.assertIn("DT07", res["rows"]["S1"])
+        self.assertFalse((self.root / RECEIPT).exists())
 
 
 class FallbackDrillTests(unittest.TestCase):

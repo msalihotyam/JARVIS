@@ -17,14 +17,18 @@ if "n6_drill_table" not in sys.modules:
     _spec.loader.exec_module(sys.modules["n6_drill_table"])
 table = sys.modules["n6_drill_table"]
 RULE = ("1) any row NOT_YET -> NOT_YET","2) else lost > 0 or doubled > 0 -> FAIL", "3) else PASS")
+HEADER = "| id | begin state | end state | claim sources | lane state | outcome | source |"
+SEPARATOR = "|----|-------------|-----------|---------------|------------|---------|--------|"
+DT21_LINE = "| DT21 | any state not in the table | any state not in the table | any | any | NOT_YET | K260-2k |"
 
 
 def doc_rows(text: str) -> list[dict]:
+    """Every "|" line but the header and separator is a row (F2), so "|DT22" or a short row cannot hide."""
     rows = []
     for line in text.splitlines():
-        if line.startswith("| DT"):
+        if line.lstrip().startswith("|") and line.strip() not in (HEADER, SEPARATOR):
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
-            rows.append(dict(zip(table.FIELDS, cells, strict=True)))
+            rows.append(dict(zip(table.FIELDS, cells)) if len(cells) == len(table.FIELDS) else {"line": line})
     return rows
 
 
@@ -32,7 +36,7 @@ def disagreements(text: str, rows) -> list[str]:
     got, want = doc_rows(text), [dict(r) for r in rows]
     out = [f"{len(got)} doc rows, {len(want)} ROWS"] if len(got) != len(want) else []
     out += [f"row {i}: doc {g} != ROWS {w}" for i, (g, w) in enumerate(zip(got, want)) if g != w]
-    if any(r["outcome"] not in table.OUTCOMES for r in got + want):
+    if any(r.get("outcome") not in table.OUTCOMES for r in got + want):
         out.append("unknown outcome")
     return out
 
@@ -159,6 +163,147 @@ class DrillTableTests(unittest.TestCase):
         for r in table.ROWS:
             self.assertEqual(tuple(r), table.FIELDS, r["id"])
             self.assertTrue(all(isinstance(v, str) and v and "|" not in v for v in r.values()), r["id"])
+
+
+MANDATORY = {  # K260-2 bullet -> (begin cell, end cell), asserted whole (F5)
+    "K260-2a": ("pending or started", "done: deps done, or a lane finished true with a GOOD status"),
+    "K260-2b": ("pending or started", "deps blocked, or a lane finished FAIL or BLOCKED, deps not done"),
+    "K260-2c": ("pending or started", "gone from deps.json, or the drilled lane gone, and no done record"),
+    "K260-2d": ("pending", "pending"),
+    "K260-2e": ("any", "any"),
+    "K260-2f": ("any", "any"),
+    "K260-2g": ("any", "any"),
+    "K260-2h": ("any", "deps done with a BAD lane, or deps blocked with a GOOD lane, any slice"),
+    "K260-2i": ("any", "any record with a duplicate JSON key, malformed, partial, over the size cap or not UTF-8"),
+    "K260-2j": ("done or blocked", "unchanged, no new start, claim or epoch"),
+    "K260-2k": ("any state not in the table", "any state not in the table"),
+    "K260-2l": ("deps baseline empty or unreadable", "any"),
+    "K260-2m": ("any", "any"),
+    "K260-2n": ("started", "started or pending, no finished lane"),
+}
+
+
+class DrillTableE3Tests(unittest.TestCase):
+    """CDX-N6DRILLTABLE1-PS F1-F6 and the engine hooks (one predicate per row)."""
+
+    def setUp(self):
+        self.text = DOC.read_text(encoding="utf-8")
+        self.lines = self.text.splitlines()
+
+    def test_neg_rule_lines_whole_and_empty_outcomes(self):  # F3, F6
+        for line in RULE + ("empty outcomes -> NOT_YET (F9)",):
+            self.assertIn(line, self.lines)
+        self.assertEqual(table.overall([]), "NOT_YET")
+
+    def test_neg_dt21_row_whole(self):  # F4
+        self.assertIn(DT21_LINE, self.lines)
+        self.assertEqual(dict(table.ROWS[-1]), {"id": "DT21", "begin": "any state not in the table",
+                                                "end": "any state not in the table", "claims": "any", "lane": "any",
+                                                "outcome": "NOT_YET", "source": "K260-2k"})
+
+    def test_neg_mandatory_begin_and_end_cells(self):  # F5
+        for tag, cells in MANDATORY.items():
+            with self.subTest(tag=tag):
+                self.assertEqual((by_tag(tag)["begin"], by_tag(tag)["end"]), cells)
+
+    def test_neg_hidden_row_detected(self):  # F2
+        for extra in ("|DT22 | any | any | any | any | ok | x |", "| DT22 | any | ok |",
+                      "  | DT22 | any | any | any | any | ok | x |", "|x|"):
+            with self.subTest(extra=extra):
+                text = self.text.replace(DT21_LINE, DT21_LINE + "\n" + extra)
+                self.assertNotEqual(text, self.text)
+                self.assertNotEqual(disagreements(text, table.ROWS), [])
+
+    def test_neg_dt09_outside_baseline_not_yet(self):  # E3 F1
+        row = by_tag("K260-2f")
+        self.assertEqual(row["outcome"], "NOT_YET")
+        self.assertIn("a marker new since begin for a slice not in the begin baseline", row["claims"])
+        self.assertIn("uncounted work, so it is NOT_YET (fail closed)", " ".join(self.text.split()))
+
+    def test_neg_predicate_parity(self):
+        self.assertEqual(set(table.PRED), {r["id"] for r in table.ROWS})
+        table._parity(table.ROWS, table.PRED)
+        for rows, preds in ((table.ROWS[:-1], table.PRED), (table.ROWS, {**table.PRED, "DT22": len}),
+                            (table.ROWS + table.ROWS[:1], table.PRED)):
+            with self.subTest(n=len(rows)), self.assertRaises(RuntimeError):
+                table._parity(rows, preds)
+        with self.assertRaises(RuntimeError):
+            table._pred("DT01")(len)
+        self.assertIsNot(table.PRED["DT01"], len)
+        self.assertEqual(table.classify({"sid": "S1"}), ["DT21"])
+
+
+class DrillTableMarkerTests(unittest.TestCase):
+    """N6LIVEDRILL2-PSFIX: the marker name is the conveyor's own, and every begin lane is one counted start."""
+
+    M = "20261219-120000-"
+
+    def rec(self, begin=(), end=(), drilled=False, lanes=(None, None), dep="started"):
+        def snap(switch, markers, lane):
+            return {"switch": switch, "deps": {"S1": dep}, "lanes": {"S1": lane} if lane else {},
+                    "markers": sorted(markers), "claim": None, "lease": None, "result": None, "unreadable": [],
+                    "lanes_differ": False, "dangling": [], "escapes": False}
+        return {"sid": "S1", "drilled": drilled, "begin": snap("N6", begin, lanes[0]),
+                "end": snap("conveyor", [*begin, *end], lanes[1])}
+
+    def ids(self, *a, **kw):
+        found = table.classify(self.rec(*a, **kw))
+        self.assertNotEqual(found, ["DT21"])
+        return found
+
+    @staticmethod
+    def lane(lane_id, fin="false", verdict="other"):
+        return {"id": lane_id, "fin": fin, "verdict": verdict}
+
+    def test_marker_names(self):
+        for name in ("S1", "N6LIVEDRILL2-PSFIX", "S1.v2", "S_1", "x" * 64):
+            with self.subTest(name=name):
+                self.assertNotIn("DT09", self.ids([f"{self.M}{name}.md"]))
+        for bad in ("000000000000001-S1.md", "20261219-120000S1.md", f"{self.M}.md", f"{self.M}S1.txt", f"{self.M}S1xmd",
+                    f"{self.M}-S1.md", f"{self.M}S1.md\n", "\u0662" * 8 + "-120000-S1.md", f"{self.M}{'x' * 65}.md"):
+            with self.subTest(bad=bad):
+                self.assertIn("DT09", self.ids([bad]))
+                self.assertIn("DT09", self.ids([], [bad]))
+
+    def test_a_begin_lane_is_one_start(self):
+        old, new, new2 = f"{self.M}S1.md", "20261219-130000-S1.md", "20261219-140000-S1.md"
+        a, b = self.lane("a"), self.lane("b", "true", "good")
+        for name, rec, doubled in (
+                ("lane, new marker", self.rec([], [new], lanes=(a, b)), True),
+                ("lane with its marker, new marker", self.rec([old], [new], lanes=(a, b)), True),
+                ("no lane, two new markers", self.rec([], [new, new2], lanes=(None, b)), True),
+                ("lane with its marker", self.rec([old], [], lanes=(a, a)), False),
+                ("no lane, new marker", self.rec([], [new], lanes=(None, b)), False),
+                ("lane, no marker", self.rec([], [], lanes=(a, a)), False)):
+            with self.subTest(name=name):
+                self.assertEqual("DT07" in table.classify(rec), doubled)
+
+    def test_an_unmarked_lane_change_is_not_yet(self):
+        a, b, old = self.lane("a"), self.lane("b", "true", "good"), [f"{self.M}S1.md"]
+        running = self.lane("b", "missing")  # the conveyor writes finished only once a lane is done
+        for name, kw, unknown in (
+                ("changed", {"lanes": (a, b)}, True),
+                ("same", {"lanes": (a, self.lane("a", "true", "good"))}, False),
+                ("no id, open at begin", {"lanes": (self.lane(None), self.lane(None, "true", "good"))}, True),
+                ("no id, finished at begin", {"lanes": (self.lane(None, "true"), self.lane(None, "true"))}, False),
+                ("new, no marker", {"lanes": (None, running)}, True),
+                ("new, marker before begin", {"begin": old, "lanes": (None, running)}, False),
+                ("new after done", {"begin": old, "lanes": (None, running), "dep": "done"}, True),
+                ("new and finished after done", {"begin": old, "lanes": (None, b), "dep": "done"}, True),
+                ("new after blocked", {"begin": old, "lanes": (None, running), "dep": "blocked"}, True),
+                ("new, drilled", {"lanes": (None, running), "drilled": True}, False),
+                ("drilled", {"lanes": (a, b), "drilled": True}, False)):
+            with self.subTest(name=name):
+                self.assertEqual("DT09" in table.classify(self.rec(**kw)), unknown)
+        self.assertIn("DT08", table.classify(self.rec(lanes=(a, b), drilled=True)))
+
+    def test_rows_state_the_pinned_facts(self):
+        rows = {r["id"]: " | ".join(r.values()) for r in table.ROWS}
+        for rid, fact in (("DT07", "a begin lane counting as one"), ("DT09", "YYYYMMDD-HHMMSS"),
+                          ("DT18", "absent while deps is not done or blocked"),
+                          ("DT20", "inbox/started is missing or redirected")):
+            with self.subTest(rid=rid):
+                self.assertIn(fact, rows[rid])
 
 
 if __name__ == "__main__":
