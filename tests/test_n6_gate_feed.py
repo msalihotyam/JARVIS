@@ -32,7 +32,7 @@ _SPEC.loader.exec_module(feed)
 gate = feed.gate
 OUTPUTS = {g: gate_output(i) for i, g in enumerate(gate.GROUPS)}  # what the real gate prints when that group is READY
 
-GOOD_E8 = {"slices": 10, "worse": []}
+GOOD_E8 = {"slices": 10, "worse": [], "false_pass": [], "security": 0}
 GROUP = "R31"  # third in the order: two takeover records are needed
 SHA = "a" * 64  # of no stored gate output
 

@@ -2,23 +2,35 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import io
 import json
+import math
+import os
+import sqlite3
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from jarvis.n6_kpi import (  # noqa: E402
+    KpiRow, LimitedEvent, ensure_table, record, record_limited, record_slice_end)
 _SPEC = importlib.util.spec_from_file_location("n6_group_gate", ROOT / "scripts" / "n6_group_gate.py")
 assert _SPEC is not None and _SPEC.loader is not None
 gate = importlib.util.module_from_spec(_SPEC)
 sys.modules["n6_group_gate"] = gate
 _SPEC.loader.exec_module(gate)
+import n6_e8_report  # noqa: E402  # the gate put scripts/ on sys.path
 
-GOOD_E8 = {"slices": 10, "worse": []}
+GOOD_E8 = {"slices": 10, "worse": [], "false_pass": [], "security": 0}
 
 
 def rows(group, n, origin="live", prefix="e", **extra):
@@ -153,8 +165,11 @@ class GroupGateTests(unittest.TestCase):
 
     def test_e8_short_window_worse_or_malformed_not_ready(self):
         shadow, _, drills, done = inputs()
-        for reading in ({"slices": 9, "worse": []}, {"slices": 10, "worse": ["pass_rate"]},
-                        {"slices": "10", "worse": []}, {"slices": 10}, "ok"):
+        for reading in ({**GOOD_E8, "slices": 9}, {**GOOD_E8, "worse": ["pass_rate"]}, {**GOOD_E8, "slices": "10"},
+                        {**GOOD_E8, "worse": None}, {**GOOD_E8, "false_pass": ["s00"]},
+                        {**GOOD_E8, "false_pass": None}, {**GOOD_E8, "security": 1},
+                        {**GOOD_E8, "security": None}, {**GOOD_E8, "security": False},
+                        *({key: GOOD_E8[key] for key in GOOD_E8 if key != gone} for gone in GOOD_E8), "ok"):
             with self.subTest(reading=reading):
                 verdict, _ = self.verdict("R17R18", shadow, {"R17R18": reading}, drills, done)
                 self.assertEqual(verdict, gate.NOT_READY)
@@ -206,27 +221,844 @@ class OrderTests(unittest.TestCase):
         self.assertEqual(gate.check(shadow, e8, drills, ("R17R18",))["R21"], (gate.READY, []))
 
 
-class CliTests(unittest.TestCase):
-    def run_cli(self, payload):
+T0 = datetime(2026, 12, 1, tzinfo=timezone.utc)  # fixed clock (CK12)
+
+
+def kpi_rows(n, worse_at=(), origin="live"):
+    """n paired slices, n6 equal to conveyor; n6 slower at the indexes in ``worse_at``."""
+    out = []
+    for i in range(n):
+        for source in ("conveyor", "n6"):
+            slow = source == "n6" and i in worse_at
+            out.append(KpiRow(slice_id=f"s{i:02}", source=source, passed=True, post_accept_defects=0,
+                              salih_interventions=0, quota_tokens=100, finish_seconds=90.0 if slow else 60.0,
+                              security_incidents=0, recorded_at=T0 + timedelta(minutes=i),
+                              origin=origin if source == "n6" else "live"))
+    return out
+
+
+def make_db(path, kpi):
+    for row in kpi:
+        record(path, row)
+    return path
+
+
+class E8ReaderTests(unittest.TestCase):
+    def test_neg_fewer_than_10_slices_not_ready(self):
+        replayed = kpi_rows(10)
+        replayed[3] = dataclasses.replace(replayed[3], origin="replay")  # index 3 = s01's n6 row
+        unpaired = [r for r in kpi_rows(10) if not (r.slice_id == "s09" and r.source == "conveyor")]
+        for label, kpi in (("nine", kpi_rows(9)), ("replay n6 row", replayed), ("unpaired", unpaired),
+                           ("none", [])):
+            with self.subTest(label):
+                e8 = gate.e8_readings(kpi)
+                want = 0 if label == "none" else 9
+                self.assertEqual(e8, {g: {**GOOD_E8, "slices": want} for g in gate.GROUPS})
+                shadow, _, drills, done = inputs()
+                verdict, reasons = gate.check(shadow, e8, drills, done)["R17R18"]
+                self.assertEqual(verdict, gate.NOT_READY)
+                self.assertEqual(reasons, [f"E8 window has {want} slices, needs 10"])
+
+    def test_neg_any_worse_measure_not_ready(self):
+        # slice 0 slower: only the first of the 3 rolling windows (12 slices) is worse, and that is enough
+        for kpi in (kpi_rows(12, worse_at={0}), kpi_rows(10, worse_at={9})):
+            with self.subTest(n=len(kpi) // 2):
+                e8 = gate.e8_readings(kpi)
+                self.assertEqual(e8["R19R20"], {**GOOD_E8, "slices": len(kpi) // 2, "worse": ["finish_seconds"]})
+                shadow, _, drills, done = inputs()
+                verdict, reasons = gate.check(shadow, e8, drills, done)["R17R18"]
+                self.assertEqual((verdict, reasons), (gate.NOT_READY, ["E8 worse than conveyor: finish_seconds"]))
+        failing = [r if r.source == "conveyor" else dataclasses.replace(r, passed=False) for r in kpi_rows(10)]
+        self.assertEqual(gate.e8_readings(failing)["R17R18"]["worse"], ["pass_rate", "quota_tokens_per_accepted"])
+
+    def test_neg_only_a_middle_window_worse(self):
+        # 12 slices, 3 windows; the n6 sums are 570, 630 and 600 s against 600 s
+        kpi = [dataclasses.replace(r, finish_seconds={"s00": 30.0, "s10": 90.0, "s11": 30.0}[r.slice_id])
+               if r.source == "n6" and r.slice_id in ("s00", "s10", "s11") else r for r in kpi_rows(12)]
+        self.assertEqual(gate.e8_readings(kpi)["R17R18"], {**GOOD_E8, "slices": 12, "worse": ["finish_seconds"]})
+
+    def test_neg_only_post_accept_defects_worse(self):
+        # s00 failed on both sides, so its defect is no false PASS and every other measure ties
+        kpi = [dataclasses.replace(r, passed=False, post_accept_defects=int(r.source == "n6"))
+               if r.slice_id == "s00" else r for r in kpi_rows(10)]
+        self.assertEqual(gate.e8_readings(kpi)["R17R18"], {**GOOD_E8, "worse": ["post_accept_defects"]})
+
+    def test_exact_measures_are_the_measures_of_the_e8_report(self):
+        side = [dataclasses.replace(r, passed=i % 3 > 0, post_accept_defects=i, salih_interventions=2 * i,
+                                    quota_tokens=100 * i, finish_seconds=i + 0.5) for i, r in enumerate(kpi_rows(5))]
+        self.assertEqual(list(gate._exact(side)), list(gate.MEASURES))
+        self.assertEqual({name: float(value) for name, value in gate._exact(side).items()}, n6_e8_report._measures(side))
+
+    def test_neg_unbounded_measure_on_both_sides_never_ties(self):
+        none_accepted = [dataclasses.replace(r, passed=False) for r in kpi_rows(10)]
+        # a sum past the largest float is exact too: the same cells tie, one n6 cell a single float step longer is worse
+        endless = [dataclasses.replace(r, finish_seconds=1.7e308) for r in kpi_rows(10)]
+        self.assertEqual(gate.e8_readings(endless)["R17R18"], GOOD_E8)
+        longer = [dataclasses.replace(r, finish_seconds=math.nextafter(1.7e308, math.inf))
+                  if (r.slice_id, r.source) == ("s03", "n6") else r for r in endless]
+        for kpi, name in ((none_accepted, "quota_tokens_per_accepted"), (longer, "finish_seconds")):
+            with self.subTest(name):
+                e8 = gate.e8_readings(kpi)
+                self.assertEqual(e8["R17R18"], {**GOOD_E8, "worse": [name]})
+                shadow, _, drills, done = inputs()
+                self.assertEqual(gate.check(shadow, e8, drills, done)["R17R18"],
+                                 (gate.NOT_READY, [f"E8 worse than conveyor: {name}"]))
+        # only the conveyor side unbounded: n6 is the better one, nothing is worse
+        conveyor_none = [dataclasses.replace(r, passed=r.source == "n6") for r in kpi_rows(10)]
+        self.assertEqual(gate.e8_readings(conveyor_none)["R17R18"], GOOD_E8)
+
+    def test_windows_follow_n6_recorded_order_not_slice_id(self):
+        # 11 slices, 2 windows; s00 is slow and one fast slice makes up for it only in the same window
+        for fast, minutes, want in (("s10", 0.5, []), ("s01", 60, ["finish_seconds"])):
+            kpi = [dataclasses.replace(r, finish_seconds=30.0, recorded_at=T0 + timedelta(minutes=minutes))
+                   if (r.slice_id, r.source) == (fast, "n6") else r for r in kpi_rows(11, worse_at={0})]
+            with self.subTest(fast=fast):
+                self.assertEqual(gate.e8_readings(kpi)["R17R18"], {**GOOD_E8, "slices": 11, "worse": want})
+        # one instant for all: slice_id decides, not the order the rows arrive in (s01 arrives last)
+        tied = [dataclasses.replace(r, recorded_at=T0, finish_seconds=30.0 if (r.slice_id, r.source) == ("s01", "n6")
+                                    else r.finish_seconds) for r in kpi_rows(11, worse_at={0})]
+        tied.sort(key=lambda r: r.slice_id == "s01")
+        self.assertEqual(gate.e8_readings(tied)["R17R18"], {**GOOD_E8, "slices": 11})
+
+    def test_neg_windows_follow_the_instant_not_the_wall_clock(self):
+        class Autumn(tzinfo):
+            """The hour the clocks go back: the same wall time twice, first at +2, then (fold) at +1."""
+            def utcoffset(self, dt):
+                return timedelta(hours=1 if dt.fold else 2)
+
+        zone = Autumn()
+        at = [datetime(2026, 10, 25, 2, 10 * (i % 6), fold=i // 6, tzinfo=zone) for i in range(11)]
+        for fast, want in (("s10", ["finish_seconds"]), ("s05", [])):  # s10 is not in the window of the slow s00, s05 is
+            kpi = [dataclasses.replace(r, recorded_at=at[int(r.slice_id[1:])], finish_seconds=30.0
+                                       if (r.slice_id, r.source) == (fast, "n6") else r.finish_seconds)
+                   for r in kpi_rows(11, worse_at={0})]
+            with self.subTest(fast=fast):
+                self.assertEqual(gate.e8_readings(kpi)["R17R18"], {**GOOD_E8, "slices": 11, "worse": want})
+        # an instant before year 1 in UTC is still an instant
+        first = [dataclasses.replace(r, recorded_at=datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=14))))
+                 for r in kpi_rows(10)]
+        self.assertEqual(gate.e8_readings(first)["R17R18"], GOOD_E8)
+
+    def test_reading_ready_with_10_and_none_worse(self):
+        e8 = gate.e8_readings(kpi_rows(10))
+        self.assertEqual(e8, {g: GOOD_E8 for g in gate.GROUPS})
+        self.assertEqual(gate.check(*inputs())["R17R18"], (gate.READY, []))
+        with tempfile.TemporaryDirectory() as tmp:  # READY from the value just read out of a database
+            read = gate.e8_readings(gate.read_kpi(make_db(Path(tmp).resolve() / "kpi.db", kpi_rows(10))))
+        shadow, _, drills, earlier = inputs()
+        self.assertEqual(gate.check(shadow, {"R17R18": read["R17R18"]}, drills, earlier)["R17R18"], (gate.READY, []))
+        e8["R17R18"]["worse"].append("x")  # each group gets its own copy
+        e8["R17R18"]["false_pass"].append("x")
+        self.assertEqual(e8["R21"], GOOD_E8)
+
+    def test_neg_n6_security_incident_or_false_pass_not_ready(self):
+        # 11 slices, so s00 is outside the last window; the conveyor row carries the same defect, so no
+        # measure is worse and only the new reasons can stop the group
+        shadow, _, drills, done = inputs()
+        facts = (({"security_incidents": 1}, "n6 security incidents 1"),
+                 ({"post_accept_defects": 1}, "n6 false PASS 1: s00"))
+        for fact, reason in facts:
+            paired = [dataclasses.replace(r, **fact) if r.slice_id == "s00" else r for r in kpi_rows(11)]
+            n6_row = next(r for r in paired if (r.slice_id, r.source) == ("s00", "n6"))
+            others = [r for r in kpi_rows(11) if r.slice_id != "s00"]
+            for label, kpi, slices in (("paired, before the last window", paired, 11),
+                                       ("unpaired", [*others, n6_row], 10),
+                                       ("replay", [*others, dataclasses.replace(n6_row, origin="replay")], 10)):
+                with self.subTest(label, reason=reason), tempfile.TemporaryDirectory() as tmp:
+                    reading = gate.e8_readings(kpi)["R17R18"]
+                    self.assertEqual((reading["slices"], reading["worse"]), (slices, []))
+                    code, out = run_cli(json.dumps({"shadow": shadow, "drills": drills, "taken_over": done}),
+                                        make_db(Path(tmp).resolve() / "kpi.db", kpi))
+                    self.assertEqual(code, 0)
+                    self.assertTrue(out.startswith(f"R17R18: NOT_READY\n  REASON: {reason}\nR21: "), out)
+
+    def test_conveyor_facts_and_a_rejected_n6_row_add_no_reason(self):
+        conveyor = [dataclasses.replace(r, security_incidents=1, post_accept_defects=1)
+                    if r.source == "conveyor" else r for r in kpi_rows(10)]
+        self.assertEqual(gate.e8_readings(conveyor)["R17R18"], GOOD_E8)
+        rejected = [dataclasses.replace(r, passed=False, post_accept_defects=1) if r.slice_id == "s00" else r
+                    for r in kpi_rows(10)]
+        self.assertEqual(gate.e8_readings(rejected)["R17R18"], GOOD_E8)
+
+    def test_gate_reads_reader_not_hand_input(self):
+        shadow, _, drills, done = inputs()
+        payload = {"shadow": shadow, "drills": drills, "taken_over": done}
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "in.json"
-            path.write_text(payload, encoding="utf-8")
-            out = io.StringIO()
-            with redirect_stdout(out):
-                code = gate.main(["--input", str(path)])
-        return code, out.getvalue()
+            for n, want in ((9, "R17R18: NOT_READY\n  REASON: E8 window has 9 slices, needs 10\n"),
+                            (10, "R17R18: READY\n")):
+                db = make_db(Path(tmp).resolve() / f"kpi{n}.db", kpi_rows(n))
+                with self.subTest(slices=n):
+                    code, out = run_cli(json.dumps(payload), db)
+                    self.assertEqual(code, 0)
+                    self.assertTrue(out.startswith(want), out)
+            # a hand-built e8 claiming READY is refused, never trusted
+            code, out = run_cli(json.dumps({**payload, "e8": {"R17R18": GOOD_E8}}),
+                                Path(tmp).resolve() / "kpi9.db")
+            self.assertEqual((code, out.startswith("REFUSED: input holds a hand-built e8")), (2, True))
+            absent = Path(tmp).resolve() / "absent.db"
+            code, out = run_cli(json.dumps(payload), absent)
+            self.assertIn("E8 window has 0 slices, needs 10", out)
+            self.assertFalse(absent.exists())  # never created
+
+    def test_neg_kpi_db_bad_bytes_side_file_or_size_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            junk = Path(tmp).resolve() / "junk.db"
+            junk.write_bytes(b"not sqlite at all, padded" * 4)
+            good = make_db(Path(tmp).resolve() / "good.db", kpi_rows(10))
+            self.assertEqual(len(gate.read_kpi(good)), 20)
+            with self.assertRaisesRegex(gate.GateError, "not an SQLite database"):
+                gate.read_kpi(junk)
+            with mock.patch.object(gate, "MAX_DB_BYTES", good.stat().st_size - 1), \
+                    self.assertRaisesRegex(gate.GateError, "byte cap"):
+                gate.read_kpi(good)
+            for suffix in ("-wal", "-shm", "-journal"):
+                side = Path(f"{good}{suffix}")
+                side.write_bytes(b"")
+                with self.subTest(suffix), self.assertRaisesRegex(gate.GateError, suffix):
+                    gate.read_kpi(good)
+                side.unlink()
+            code, out = run_cli(json.dumps({}), junk)
+            self.assertEqual((code, out.startswith("REFUSED: kpi db")), (2, True))
+            # a valid header passes the byte check, so sqlite3 itself is what fails on the rest
+            torn = Path(tmp).resolve() / "torn.db"
+            torn.write_bytes(b"SQLite format 3\x00\xff\xff\x01\x01" + b"\xff" * 4092)
+            with self.assertRaisesRegex(gate.GateError, r"SQLite does not hand it over \(SQLITE_NOTADB\)"):
+                gate.read_kpi(torn)
+            # SQLite hands over a file whose first page is whole; the copy is what is refused
+            with closing(sqlite3.connect(good)) as connection:
+                root, size = connection.execute(
+                    "SELECT rootpage, (SELECT page_size FROM pragma_page_size) FROM sqlite_master"
+                    " WHERE name = 'n6_kpi_row'").fetchone()
+            data = bytearray(good.read_bytes())
+            data[(root - 1) * size:root * size] = b"\xff" * size
+            torn.write_bytes(data)
+            self.assert_refused(torn)
+
+    def test_neg_damaged_page_hiding_a_worse_slice_refused(self):
+        # 11 slices, the newest n6 slice slower: row 22, the last of 22 cells on each page used here. With one
+        # byte 22 -> 20 SQLite reads on without that row, or with row 20 in its place, and reports no error.
+        shadow, _, drills, done = inputs()
+        payload = json.dumps({"shadow": shadow, "drills": drills, "taken_over": done})
+        cases = (("key index: cell count", "sqlite_autoindex_n6_kpi_row_1", lambda page: 4),
+                 ("key index: one entry", "sqlite_autoindex_n6_kpi_row_1", lambda page: page.index(b"s10n6\x16") + 5),
+                 ("origin table: cell count", "n6_kpi_origin", lambda page: 4))
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(Path(tmp).resolve() / "kpi.db", kpi_rows(11, worse_at={10}))
+            intact = db.read_bytes()
+            code, out = run_cli(payload, db)
+            self.assertEqual(code, 0)
+            self.assertIn("R17R18: NOT_READY\n  REASON: E8 worse than conveyor: finish_seconds\n", out)
+            for label, name, offset in cases:
+                with closing(sqlite3.connect(db)) as connection:
+                    size = connection.execute("PRAGMA page_size").fetchone()[0]
+                    root = connection.execute(
+                        "SELECT rootpage FROM sqlite_master WHERE name = ?", (name,)).fetchone()[0]
+                start = (root - 1) * size
+                at = start + offset(intact[start:start + size])
+                self.assertEqual(intact[at], 22)
+                with self.subTest(label):
+                    db.write_bytes(intact[:at] + bytes([20]) + intact[at + 1:])
+                    hidden = gate.check(shadow, gate.e8_readings(gate.read_rows(db)), drills, done)
+                    self.assertEqual(hidden["R17R18"], (gate.READY, []))  # what the read alone would say
+                    code, out = run_cli(payload, db)
+                    self.assertEqual((code, out.count("\n")), (2, 1), out)
+                    self.assertRegex(out, "^REFUSED: kpi db .*: damaged, ")
+                db.write_bytes(intact)
+
+    def test_neg_other_name_of_a_database_with_a_live_wal_refused(self):
+        # the -wal lies beside the real name only; it holds the incidents the main file does not have yet
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(Path(tmp).resolve() / "kpi.db", kpi_rows(10))
+            linked = Path(tmp).resolve() / "elsewhere" / "kpi.db"
+            linked.parent.mkdir()
+            other_name, refusal = Path(f"{db}."), "a -wal file lies beside it"  # Windows drops the dot
+            if os.name != "nt":
+                refusal = "named through a link"
+                other_name = linked.with_name("symlink.db")
+                other_name.symlink_to(db)
+            with closing(sqlite3.connect(db)) as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("UPDATE n6_kpi_row SET security_incidents = 1")
+                writer.commit()
+                before = db.read_bytes()
+                for name, reason in ((other_name, refusal), (linked, "2 hard links")):
+                    if name == linked:
+                        os.link(db, linked)
+                    with self.subTest(reason):
+                        code, out = run_cli(json.dumps({}), name)
+                        self.assertEqual((code, out.count("\n")), (2, 1), out)
+                        self.assertRegex(out, f"^REFUSED: kpi db .*: {reason}")
+                self.assertEqual(db.read_bytes(), before)
+                self.assertTrue(Path(f"{db}-wal").exists())
+
+    def test_name_with_characters_that_mean_something_in_a_uri_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(len(gate.read_kpi(make_db(Path(tmp).resolve() / "kpi #1%20.db", kpi_rows(10)))), 20)
+
+    def test_neg_name_in_another_letter_case_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve() / "n6"
+            home.mkdir()
+            db = make_db(home / "kpi.db", kpi_rows(10))
+            self.assertEqual(len(gate.read_kpi(db)), 20)
+            names = [db.with_name("KPI.DB"), home.with_name("N6") / "kpi.db"]
+            if os.name == "nt":
+                names.append(Path(str(db)[0].swapcase() + str(db)[1:]))
+            for name in names:
+                with self.subTest(name):
+                    code, out = run_cli("{}", name)
+                    if name.exists():  # the disk says whether letter case counts there
+                        self.assertEqual((code, out.count("\n")), (2, 1), out)
+                        self.assertRegex(out, "^REFUSED: kpi db .*: named through a link, a short name")
+                    else:  # there it is the name of another file, which is absent
+                        self.assertEqual((code, gate.read_kpi(name)), (0, ()))
+
+    def assert_refused(self, db):
+        code, out = run_cli(json.dumps({}), db)
+        self.assertEqual((code, out.count("\n")), (2, 1), out)
+        self.assertTrue(out.startswith("REFUSED: ") and not out.startswith("REFUSED: kpi db"), out)
+
+    def test_neg_kpi_cells_that_pass_the_table_check_refused(self):
+        # none of these can go through record(); the table's CHECK accepts every one of them
+        cells = {
+            "inf defects": "UPDATE n6_kpi_row SET post_accept_defects = 9e999 WHERE slice_id = 's00'",
+            "inf interventions": "UPDATE n6_kpi_row SET salih_interventions = 9e999 WHERE slice_id = 's00'",
+            "inf quota": "UPDATE n6_kpi_row SET quota_tokens = 9e999 WHERE slice_id = 's00'",
+            "inf incidents": "UPDATE n6_kpi_row SET security_incidents = 9e999 WHERE slice_id = 's00'",
+            "inf seconds": "UPDATE n6_kpi_row SET finish_seconds = 9e999 WHERE slice_id = 's00'",
+            "defect sum over float": "UPDATE n6_kpi_row SET post_accept_defects = 1.7e308",
+            "quota ratio over float": "UPDATE n6_kpi_row SET quota_tokens = 1.7e308, passed = slice_id = 's00'",
+            "text quota": "UPDATE n6_kpi_row SET quota_tokens = 'x' WHERE slice_id = 's00'",
+            "text not utf-8": "UPDATE n6_kpi_row SET recorded_at = CAST(x'ff' AS TEXT) WHERE slice_id = 's00'",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, (label, sql) in enumerate(cells.items()):
+                db = make_db(Path(tmp).resolve() / f"kpi{i}.db", kpi_rows(10))
+                with closing(sqlite3.connect(db)) as connection, connection:
+                    connection.execute(sql)
+                with self.subTest(label):
+                    self.assert_refused(db)
+
+
+class KpiProofTests(unittest.TestCase):
+    """Every property of the checked copy the gate relies on is refused by name; each case starts from a READY db."""
+
+    WRONG = "a value of the wrong type or range"
+    FOREIGN = "not the table jarvis/n6_kpi.py creates"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.made = 0
+
+    def ready_db(self):
+        self.made += 1
+        db = make_db(self.tmp / f"kpi{self.made}.db", kpi_rows(10))
+        self.assertEqual(gate.e8_readings(gate.read_kpi(db))["R17R18"], GOOD_E8)
+        return db
+
+    def edited(self, *statements):
+        db = self.ready_db()
+        with closing(sqlite3.connect(db)) as connection, connection:
+            for statement in statements:
+                connection.execute(statement)
+        return db
+
+    def rebuilt(self, old, new, table="n6_kpi_row", then="SELECT 1"):
+        """A db with the same rows in a table whose CREATE text has ``new`` for ``old``."""
+        with closing(sqlite3.connect(":memory:")) as ours:
+            ensure_table(ours)
+            shipped, = ours.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
+        self.assertIn(old, shipped)
+        return self.edited(f"ALTER TABLE {table} RENAME TO kept", shipped.replace(old, new),
+                           f"INSERT INTO {table} SELECT * FROM kept", "DROP TABLE kept", then)
+
+    def assert_refused(self, db, message):
+        code, out = run_cli("{}", db)
+        self.assertEqual((code, out.count("\n")), (2, 1), out)
+        self.assertRegex(out, rf"^REFUSED: (kpi db .*: )?{message}\n$")
+
+    def prove_loose(self, table="n6_kpi_row", rows_=1, **cells):
+        """``_prove_cells`` on a table that binds nothing, so only its own checks can refuse."""
+        row = {"slice_id": "s1", "source": "n6", "passed": 1, "post_accept_defects": 0, "salih_interventions": 0,
+               "quota_tokens": 0, "finish_seconds": 1.5, "security_incidents": 0, "recorded_at": T0.isoformat()} | cells
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(f"CREATE TABLE {table} ({', '.join(row)})")
+            for _ in range(rows_):
+                connection.execute(f"INSERT INTO {table} VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+            gate._prove_cells(connection, table)
+
+    def test_neg_loose_count_cells_refused(self):
+        for column, value in (("security_incidents", "0.9"), ("security_incidents", "'0_0'"),
+                              ("post_accept_defects", "0.9"), ("salih_interventions", "0.9"), ("quota_tokens", "'0_0'")):
+            with self.subTest(column=column, value=value):
+                db = self.edited(f"UPDATE n6_kpi_row SET {column} = {value} WHERE slice_id = 's03' AND source = 'n6'")
+                self.assert_refused(db, rf"n6_kpi_row\.{column}: {self.WRONG}")
+
+    def test_neg_loose_finish_seconds_refused(self):
+        for value in ("9e999", "'0_0'", "'soon'"):
+            with self.subTest(value=value):
+                db = self.edited(f"UPDATE n6_kpi_row SET finish_seconds = {value} WHERE slice_id = 's03'")
+                self.assert_refused(db, rf"n6_kpi_row\.finish_seconds: {self.WRONG}")
+
+    def judged(self, *statements):
+        """The CLI on an edited db with everything else READY for R17R18."""
+        shadow, _, drills, done = inputs()
+        return run_cli(json.dumps({"shadow": shadow, "drills": drills, "taken_over": done}), self.edited(*statements))
+
+    def test_neg_cells_over_the_bound_refused_by_column(self):
+        counts = ("post_accept_defects", "salih_interventions", "quota_tokens", "security_incidents")
+        for column, top, over in (*((c, 2**40, (2**40 + 1, 2**53, 2**63 - 1)) for c in counts),
+                                  ("finish_seconds", 10**9, (10**9 + 1, 1000000000.5, 1.7e308))):
+            for value in (top, float(top)) if column == "finish_seconds" else (top,):
+                with self.subTest(column=column, accepted=value):
+                    self.prove_loose(**{column: value})
+                    self.assertEqual(len(gate.read_kpi(self.edited(f"UPDATE n6_kpi_row SET {column} = {value!r}"))), 20)
+            for value in over:
+                with self.subTest(column=column, refused=value), \
+                        self.assertRaisesRegex(gate.GateError, rf"^n6_kpi_row\.{column}: {self.WRONG}$"):
+                    self.prove_loose(**{column: value})
+            for source in ("n6", "conveyor"):  # one row on either side refuses the file
+                with self.subTest(column=column, source=source):
+                    db = self.edited(f"UPDATE n6_kpi_row SET {column} = {over[0]} "
+                                     f"WHERE slice_id = 's03' AND source = '{source}'")
+                    self.assert_refused(db, rf"n6_kpi_row\.{column}: {self.WRONG}")
+
+    def test_neg_n6_worse_by_less_than_a_float_keeps_is_refused(self):
+        # CLREV-N6E8GROUP1RL2 F1: both pairs tie as floats and printed R17R18: READY
+        for conveyor, n6 in ((2**53, 2**53 + 1), (2**60, 2**60 + 60)):
+            with self.subTest(conveyor=conveyor, n6=n6):
+                self.assertEqual(self.judged(f"UPDATE n6_kpi_row SET quota_tokens = {conveyor}",
+                                             f"UPDATE n6_kpi_row SET quota_tokens = {n6} WHERE source = 'n6'"),
+                                 (2, f"REFUSED: n6_kpi_row.quota_tokens: {self.WRONG}\n"))
+
+    def test_neg_n6_worse_by_one_at_the_bound_not_ready(self):
+        top = "UPDATE n6_kpi_row SET {} = 1099511627776"
+        less = "UPDATE n6_kpi_row SET {} = 1099511627775 WHERE source = 'conveyor'"
+        for column, measure in (("quota_tokens", "quota_tokens_per_accepted"),
+                                ("salih_interventions", "salih_interventions")):
+            for label, where, want in (("every slice", "", f"NOT_READY\n  REASON: E8 worse than conveyor: {measure}"),
+                                       ("one slice", " AND slice_id = 's03'",
+                                        f"NOT_READY\n  REASON: E8 worse than conveyor: {measure}"),
+                                       ("none: the same on both sides", " AND 0", "READY")):
+                with self.subTest(label, column=column):
+                    code, out = self.judged(top.format(column), less.format(column) + where)
+                    self.assertEqual(code, 0, out)
+                    self.assertTrue(out.startswith(f"R17R18: {want}\nR21: "), out)
+
+    def test_neg_n6_slower_by_less_than_a_float_sum_keeps_not_ready(self):
+        # CDX-N6E8GROUP1RL2FIX F1: nine slices at the bound swallowed the half microsecond
+        same = ("UPDATE n6_kpi_row SET finish_seconds = 1000000000.0",
+                "UPDATE n6_kpi_row SET finish_seconds = 1.0 WHERE slice_id = 's09'")
+        slower = "UPDATE n6_kpi_row SET finish_seconds = 1.0000005 WHERE slice_id = 's09' AND source = 'n6'"
+        for statements, want in ((same, "READY"),
+                                 ((*same, slower), "NOT_READY\n  REASON: E8 worse than conveyor: finish_seconds")):
+            with self.subTest(want):
+                code, out = self.judged(*statements)
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith(f"R17R18: {want}\nR21: "), out)
+
+    def test_neg_recorded_at_record_cannot_write_refused(self):
+        # CDX-N6E8GROUP1RL2FIX F4: the digits past a microsecond were cut, which moved the window order
+        self.assert_refused(self.edited("UPDATE n6_kpi_row SET recorded_at = '2026-12-01T00:03:00.0000009+00:00' "
+                                        "WHERE slice_id = 's03' AND source = 'n6'"), rf"n6_kpi_row\.recorded_at: {self.WRONG}")
+
+    def test_neg_origin_without_its_row_refused(self):
+        # CDX-N6E8GROUP1RL2FIX F3: a renamed origin took the one slower slice out of the comparison
+        for label, sql in {
+            "renamed": "UPDATE n6_kpi_origin SET slice_id = 'gone' WHERE slice_id = 's03' AND source = 'n6'",
+            "extra": "INSERT INTO n6_kpi_origin SELECT 'gone', source, origin FROM n6_kpi_origin WHERE slice_id = 's03'",
+            "its row gone": "DELETE FROM n6_kpi_row WHERE slice_id = 's03'",
+        }.items():
+            with self.subTest(label):
+                self.assert_refused(self.edited(sql), "n6_kpi_origin: a row without its n6_kpi_row")
+        kept = gate.read_kpi(self.edited("DELETE FROM n6_kpi_origin WHERE slice_id = 's03'"))  # a row without origin
+        self.assertEqual((len(kept), gate.e8_readings(kept)["R17R18"]["slices"]), (20, 9))
+
+    def test_neg_text_that_is_not_utf8_refused_by_column(self):
+        self.assert_refused(self.edited("UPDATE n6_kpi_row SET recorded_at = CAST(x'41ff' AS TEXT)"),
+                            rf"n6_kpi_row\.recorded_at: {self.WRONG}")
+
+    def test_neg_passed_text_0_and_2_refused(self):
+        update = "UPDATE n6_kpi_row SET passed = {} WHERE slice_id = 's03'"
+        self.assert_refused(self.edited("PRAGMA ignore_check_constraints = ON", update.format(2)), "damaged, .*")
+        loose = self.rebuilt("passed INTEGER NOT NULL CHECK (passed IN (0, 1))", "passed", then=update.format("'0'"))
+        self.assert_refused(loose, f"n6_kpi_row: {self.FOREIGN}")
+        # the shipped text written over the loose table: the text alone proves nothing about the cells
+        with closing(sqlite3.connect(self.ready_db())) as good, closing(sqlite3.connect(loose)) as connection, connection:
+            sql, = good.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'n6_kpi_row'").fetchone()
+            connection.execute("PRAGMA writable_schema = ON")
+            connection.execute("UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = 'n6_kpi_row'", (sql,))
+        self.assert_refused(loose, rf"(damaged, .*|n6_kpi_row\.passed: {self.WRONG})")
+
+    def test_cells_are_proved_without_help_from_the_table(self):
+        counts = ("post_accept_defects", "salih_interventions", "quota_tokens", "security_incidents")
+        for column, good in (("passed", (0, 1)), ("finish_seconds", (None, 0, 0.0, 7, 1.5)), *((c, (0, 5)) for c in counts),
+                               ("recorded_at", ("2026-12-01T00:00:00+00:00", "2026-12-01T00:00:00.000001+00:00",
+                                                "2026-12-01T03:00:00+03:00"))):
+            for value in good:
+                with self.subTest(column=column, value=value):
+                    self.prove_loose(**{column: value})
+        for column, bad in (("passed", ("0", 2, -1, 1.0, None)), ("finish_seconds", (float("inf"), "1", -1, -0.5)),
+                            ("slice_id", (None, 1, b"s1")),
+                               ("recorded_at", (None, 1, "x", "2026-12-01T00:00:00",  # the last one: no zone
+                                                "2026-12-01T00:00:00.0000001+00:00", "2026-12-01T00:00:00.000000+00:00",
+                                                "2026-12-01 00:00:00+00:00", "2026-12-01T00:00:00Z", "2026-12-01",
+                                                "20261201T000000+0000", "2026-12-01T00:00:00-00:00")),
+                            *((c, (0.9, 0.0, "0_0", "0", -1, None)) for c in counts)):
+            for value in bad:
+                with self.subTest(column=column, value=value), \
+                        self.assertRaisesRegex(gate.GateError, rf"^n6_kpi_row\.{column}: {self.WRONG}$"):
+                    self.prove_loose(**{column: value})
+
+    def test_neg_duplicate_slice_and_source_refused(self):
+        for table in ("n6_kpi_row", "n6_kpi_origin"):
+            with self.subTest(table), self.assertRaisesRegex(
+                    gate.GateError, rf"^{table}: two rows for one \(slice_id, source\)$"):
+                self.prove_loose(table, rows_=2)
+
+    def test_neg_a_table_that_is_not_ours_refused(self):
+        twice = "INSERT INTO n6_kpi_row SELECT * FROM n6_kpi_row WHERE slice_id = 's03'"
+        cases = {
+            "no PK, duplicate row": self.rebuilt("recorded_at TEXT NOT NULL,\n    PRIMARY KEY (slice_id, source)",
+                                                 "recorded_at TEXT NOT NULL", then=twice),
+            "no CHECK": self.rebuilt(" CHECK (security_incidents >= 0)", ""),
+            "U+00A0 joins type and NOT": self.rebuilt("quota_tokens INTEGER NOT", "quota_tokens INTEGER\u00a0NOT"),
+            "other case": self.rebuilt("n6_kpi_row", "N6_KPI_ROW"),
+            "view": self.edited("ALTER TABLE n6_kpi_row RENAME TO kept", "CREATE VIEW n6_kpi_row AS SELECT * FROM kept"),
+            "trigger": self.edited("CREATE TRIGGER t AFTER INSERT ON n6_kpi_row BEGIN DELETE FROM n6_kpi_row; END"),
+            "index": self.edited("CREATE INDEX i ON n6_kpi_row (passed)"),
+        }
+        for label, db in cases.items():
+            with self.subTest(label):
+                self.assert_refused(db, f"n6_kpi_row: {self.FOREIGN}")
+        self.assert_refused(self.rebuilt(" CHECK (origin IN ('live', 'sweep', 'replay', 'unknown'))", "", "n6_kpi_origin"),
+                            f"n6_kpi_origin: {self.FOREIGN}")
+        for table in ("n6_limited_event", "n6_slice_end"):  # never read, but not ours either
+            with self.subTest(table):
+                self.assert_refused(self.edited(f"CREATE TABLE {table} (x)"), f"{table}: {self.FOREIGN}")
+
+    def test_white_space_alone_makes_no_other_table(self):
+        db = self.rebuilt("\n    ", " \t\r\n ")
+        self.assertEqual(gate.e8_readings(gate.read_kpi(db))["R17R18"], GOOD_E8)
+
+    def test_neg_empty_file_and_directory_refused(self):
+        empty, folder = self.tmp / "empty.db", self.tmp / "folder.db"
+        empty.write_bytes(b"")
+        folder.mkdir()
+        self.assert_refused(empty, "empty file")
+        self.assert_refused(folder, "not a regular file")
+
+    def test_neg_no_row_table_refused(self):
+        self.assert_refused(self.edited("DROP TABLE n6_kpi_row"), "n6_kpi_row: no such table")  # origin alone
+        self.assert_refused(self.edited("DROP TABLE n6_kpi_row", "DROP TABLE n6_kpi_origin", "CREATE TABLE other (x)"),
+                            "n6_kpi_row: no such table")
+        self.assert_refused(self.edited("DROP TABLE n6_kpi_row", "DROP TABLE n6_kpi_origin",
+                                        "CREATE TABLE n6_limited_event (x)"), "n6_kpi_row: no such table")
+        db = self.edited("DROP TABLE n6_kpi_row")  # a genuine other record does not excuse origins without rows
+        record_limited(db, LimitedEvent("s00", "run-1", T0, T0 + timedelta(minutes=1), "PASS", "0123abcd"))
+        self.assert_refused(db, "n6_kpi_row: no such table")
+
+    def test_neg_refusal_never_quotes_a_cell(self):
+        mark = "Zq7secret"
+        for label, sql in {
+            "slice_id": f"UPDATE n6_kpi_row SET slice_id = '{mark} !' WHERE slice_id = 's03'",
+            "recorded_at": f"UPDATE n6_kpi_row SET recorded_at = '{mark}'",
+            "recorded_at not utf8": f"UPDATE n6_kpi_row SET recorded_at = CAST('{mark}' || x'ff' AS TEXT)",
+            "count": f"UPDATE n6_kpi_row SET quota_tokens = '{mark}'",
+            "finish_seconds": f"UPDATE n6_kpi_row SET finish_seconds = '{mark}'",
+            "source": f"UPDATE n6_kpi_row SET source = '{mark}' WHERE source = 'n6'",
+            "origin": f"UPDATE n6_kpi_origin SET origin = '{mark}'",
+        }.items():
+            with self.subTest(label):
+                code, out = run_cli("{}", self.edited("PRAGMA ignore_check_constraints = ON", sql))
+                self.assertEqual(code, 2, out)
+                self.assertRegex(out, r"^REFUSED: (kpi db .*: damaged, |n6_kpi_(row|origin)[.:])")
+                self.assertNotIn(mark, out)
+        # integrity_check's own text names the table
+        code, out = run_cli("{}", self.edited("PRAGMA ignore_check_constraints = ON", f"CREATE TABLE {mark} (x CHECK (x > 0))",
+                                              f"INSERT INTO {mark} VALUES (0)"))
+        self.assertEqual(code, 2, out)
+        self.assertRegex(out, r"^REFUSED: kpi db .*: damaged, PRAGMA integrity_check is not ok\n$")
+        self.assertNotIn(mark, out)
+
+    def test_neg_reader_error_never_quotes_a_cell(self):
+        mark, db = "Zq7secret", self.ready_db()
+        for error in (ValueError, TypeError, OverflowError, sqlite3.OperationalError):
+            with self.subTest(error.__name__), mock.patch.object(gate, "read_rows", side_effect=error(mark)):
+                self.assertEqual(run_cli("{}", db),
+                                 (2, f"REFUSED: n6_kpi_row: cannot be read ({error.__name__})\n"))
+
+    def test_every_form_the_module_writes_reads_as_before(self):
+        def limited(db):
+            record_limited(db, LimitedEvent("s00", "run-1", T0, T0 + timedelta(minutes=1), "PASS", "0123abcd"))
+
+        def slice_end(db):
+            with closing(sqlite3.connect(db)) as connection, connection:
+                self.assertTrue(record_slice_end(connection, slice_id="s00"))
+
+        worse = kpi_rows(12, worse_at=(3,))
+        current = make_db(self.tmp / "current.db", worse)
+        full = make_db(self.tmp / "full.db", worse)
+        limited(full)
+        slice_end(full)
+        first = make_db(self.tmp / "first.db", worse)  # 8189214: n6_kpi_row alone, before the origin table
+        with closing(sqlite3.connect(first)) as connection, connection:
+            connection.execute("DROP TABLE n6_kpi_origin")
+        for db, origins in ((current, {"live"}), (full, {"live"}), (first, {"unknown"})):
+            with self.subTest(db.name):
+                got = gate.read_kpi(db)
+                self.assertEqual((len(got), {r.origin for r in got if r.source == "n6"}), (24, origins))
+                self.assertEqual(got, gate.read_rows(db))
+        self.assertEqual(gate.e8_readings(gate.read_kpi(full)), gate.e8_readings(worse))
+        self.assertEqual(gate.e8_readings(gate.read_kpi(first))["R17R18"]["slices"], 0)
+        for write in (limited, slice_end):  # a file the module started with another record: no KPI row yet
+            db = self.tmp / f"{write.__name__}.db"
+            write(db)
+            with self.subTest(db.name):
+                self.assertEqual(gate.read_kpi(db), ())
+
+    def test_rows_come_from_the_copy_that_was_proved(self):
+        db, prove = self.ready_db(), gate._prove
+        good = gate.read_rows(db)
+
+        def swap(copy, original):
+            prove(copy, original)
+            original.write_bytes(b"other bytes")
+
+        with mock.patch.object(gate, "_prove", swap):
+            self.assertEqual(gate.read_kpi(db), good)
+
+
+def run_cli(payload, kpi_db):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "in.json"
+        path.write_text(payload, encoding="utf-8")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = gate.main(["--input", str(path), "--kpi-db", str(kpi_db)])
+    return code, out.getvalue()
+
+
+class SerializeHook:
+    """A real connection that runs ``act`` before it serializes; the live-database guard allows no ``factory=``."""
+
+    def __init__(self, connection, act):
+        self._connection, self._act = connection, act
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def serialize(self):
+        self._act()
+        return self._connection.serialize()
+
+
+class LiveDatabaseTests(unittest.TestCase):
+    """The database belongs to another process: whatever that does between two steps, SQLite's own locks decide."""
+
+    UPDATE = "UPDATE n6_kpi_row SET finish_seconds = 60.0"  # hides the one worse slice
+    HOLD = ("import sqlite3, sys\n"
+            "connection = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+            "for statement in sys.argv[2:]: connection.execute(statement)\n"
+            "print('held', flush=True)\n"
+            "sys.stdin.read()\n")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.db = make_db(self.tmp / "kpi.db", kpi_rows(10, worse_at={9}))
+
+    def worse(self):
+        return gate.e8_readings(gate.read_kpi(self.db))["R17R18"]["worse"]
+
+    def before(self, module, name, act, wrap=lambda result: result):
+        """Patch ``module.name``: its first call runs ``act`` first, and ``wrap`` gets its result."""
+        real, fired = getattr(module, name), []
+
+        def hook(*args, **kwargs):
+            if fired:
+                return real(*args, **kwargs)
+            fired.append(name)
+            act()
+            return wrap(real(*args, **kwargs))
+        self.addCleanup(lambda: self.assertEqual(fired, [name]))
+        return mock.patch.object(module, name, hook)
+
+    def hold(self, *statements):
+        """A second process that has run ``statements`` on the db and keeps its lock until the test ends."""
+        child = subprocess.Popen([sys.executable, "-c", self.HOLD, str(self.db), *statements],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.communicate)  # closes its stdin, which ends it, and waits
+        self.assertEqual(child.stdout.readline(), "held\n")
+
+    def test_neg_hot_journal_after_the_side_file_check_refused(self):
+        old, journal = self.db.read_bytes(), Path(f"{self.db}-journal")
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as writer:
+            writer.execute("PRAGMA synchronous=OFF")
+            writer.execute("BEGIN")
+            writer.execute(self.UPDATE)
+            saved = journal.read_bytes()
+            writer.execute("COMMIT")
+        new = self.db.read_bytes()
+
+        def crash():  # a writer that dies between its db write and its commit
+            self.db.write_bytes(new)
+            journal.write_bytes(saved)
+        for module, name in ((gate.os, "fstat"), (gate.sqlite3, "connect")):
+            self.db.write_bytes(old)
+            journal.unlink(missing_ok=True)
+            self.assertEqual(self.worse(), ["finish_seconds"])
+            with self.subTest(before=name), self.before(module, name, crash), \
+                    self.assertRaisesRegex(gate.GateError, r"not hand it over \(SQLITE_READONLY_ROLLBACK\)"):
+                gate.read_kpi(self.db)
+        self.assertEqual((self.db.read_bytes(), journal.read_bytes()), (new, saved))  # the recovery is the writer's
+        with closing(sqlite3.connect(self.db)) as connection:
+            slow = connection.execute("SELECT count(*) FROM n6_kpi_row WHERE finish_seconds = 90.0").fetchone()
+        self.assertEqual(slow, (1,))
+
+    def test_neg_name_through_a_link_refused(self):
+        # what realpath answers for a symlink, a junction or a short name; no right to make one is needed
+        self.assertEqual(self.worse(), ["finish_seconds"])
+        deseret = make_db(self.tmp / "\U00010400.db", kpi_rows(10))
+        for db, real in ((self.db, self.tmp / "other.db"), (self.db, self.tmp / "other" / "kpi.db"),
+                         (self.db, self.tmp / "KPI.DB"), (deseret, self.tmp / "\U00010428.db")):  # letter case alone
+            with self.subTest(real), mock.patch.object(gate.os.path, "realpath", return_value=str(real)), \
+                    self.assertRaisesRegex(gate.GateError, "named through a link, a short name or a trailing dot"):
+                gate.read_kpi(db)
+
+    def test_uncommitted_changes_of_a_second_process_never_read(self):
+        with self.before(gate.os, "fstat", lambda: self.hold("BEGIN IMMEDIATE", self.UPDATE)):
+            self.assertEqual(self.worse(), ["finish_seconds"])
+        with self.assertRaisesRegex(gate.GateError, "a -journal file lies beside it"):
+            gate.read_kpi(self.db)
+
+    def test_neg_busy_database_refused(self):
+        self.hold("BEGIN EXCLUSIVE")
+        with mock.patch.object(gate, "_LOCK_WAIT_S", 0), \
+                self.assertRaisesRegex(gate.GateError, r"not hand it over \(SQLITE_BUSY\)"):
+            gate.read_kpi(self.db)
+
+    def test_no_writer_commits_while_the_image_is_handed_over(self):
+        tried = []
+
+        def commit():
+            with closing(sqlite3.connect(self.db, timeout=0)) as writer, \
+                    self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                writer.execute(self.UPDATE)
+                tried.append(True)
+                writer.commit()
+        with self.before(gate.sqlite3, "connect", lambda: None, lambda real: SerializeHook(real, commit)):
+            self.assertEqual(self.worse(), ["finish_seconds"])
+        self.assertEqual(tried, [True])
+
+    def test_neg_over_the_cap_refused_before_it_is_read(self):
+        size, never = self.db.stat().st_size, mock.Mock(side_effect=AssertionError("serialized over the cap"))
+
+        def grow():
+            with closing(sqlite3.connect(self.db)) as writer, writer:
+                writer.execute("CREATE TABLE filler AS SELECT zeroblob(100000) AS blob")
+        with mock.patch.object(gate, "MAX_DB_BYTES", size), \
+                self.before(gate.sqlite3, "connect", grow, lambda real: SerializeHook(real, never)), \
+                self.assertRaisesRegex(gate.GateError, f"over the {size} byte cap"):
+            gate.read_kpi(self.db)
+        os.truncate(self.db, gate.MAX_DB_BYTES + 1)  # sparse; SQLite never gets to see this one
+        with mock.patch.object(gate.sqlite3, "connect", side_effect=AssertionError("opened over the cap")), \
+                self.assertRaisesRegex(gate.GateError, "byte cap"):
+            gate.read_kpi(self.db)
+
+    def test_neg_wal_header_without_side_files_refused(self):
+        rollback = self.db.read_bytes()
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+        wal = self.db.read_bytes()
+        self.assertEqual([p.name for p in self.tmp.iterdir()], [self.db.name])
+        for data in (wal, rollback[:18] + b"\x02\x01" + rollback[20:], rollback[:18] + b"\x01\x02" + rollback[20:],
+                     rollback[:19]):
+            self.db.write_bytes(data)
+            with self.subTest(header=data[18:20]), self.assertRaisesRegex(gate.GateError, "WAL"):
+                gate.read_kpi(self.db)
+
+    def test_neg_switched_to_wal_after_the_header_check_refused(self):
+        def switch():
+            with closing(sqlite3.connect(self.db)) as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+        with self.before(gate.sqlite3, "connect", switch), self.assertRaisesRegex(gate.GateError, "WAL"):
+            gate.read_kpi(self.db)
+
+    def test_read_leaves_the_database_and_its_folder_unchanged(self):
+        self.db.chmod(stat.S_IREAD)
+        self.addCleanup(self.db.chmod, stat.S_IREAD | stat.S_IWRITE)
+        before = self.db.read_bytes(), self.db.stat().st_mtime_ns
+        self.assertEqual(self.worse(), ["finish_seconds"])
+        self.assertEqual((self.db.read_bytes(), self.db.stat().st_mtime_ns), before)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], [self.db.name])
+
+    def test_neg_schema_text_sqlite3_cannot_decode_refused(self):
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute("PRAGMA writable_schema=ON")
+            connection.execute("UPDATE sqlite_master SET name = CAST(x'ff' AS TEXT), sql = 'CREATE TABLE ('"
+                               " WHERE name = 'n6_kpi_row'")
+        with self.assertRaisesRegex(gate.GateError, "SQLite does not hand it over"):
+            gate.read_kpi(self.db)
+
+    def test_neg_name_with_two_leading_slashes_refused_before_any_file_call(self):
+        names = ["//server/share/kpi.db"]
+        if os.name == "nt":  # elsewhere a backslash is a letter of a plain name
+            names += ["\\\\server\\share\\kpi.db", "\\\\?\\UNC\\server\\share\\kpi.db", "\\\\.\\PhysicalDrive0", "NUL",
+                      f"\\\\?\\{self.db}", f"\\\\?\\{self.db}."]  # the last can name a second file, "kpi.db."
+        never = mock.Mock(side_effect=AssertionError("a file call"))
+        for name in names:
+            with self.subTest(name), mock.patch.object(gate.os.path, "realpath", never), \
+                    mock.patch.object(gate.Path, "stat", never), \
+                    self.assertRaisesRegex(gate.GateError, "a UNC, extended-length or device path"):
+                gate.read_kpi(Path(name))
+
+
+class CliTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.kpi_db = make_db(Path(cls._tmp.name).resolve() / "kpi.db", kpi_rows(10))
+
+    def run_cli(self, payload):
+        return run_cli(payload, self.kpi_db)
 
     def test_cli_prints_verdicts(self):
-        shadow, e8, drills, done = inputs()
-        code, out = self.run_cli(json.dumps({"shadow": shadow, "e8": e8, "drills": drills, "taken_over": done}))
+        shadow, _, drills, done = inputs()
+        code, out = self.run_cli(json.dumps({"shadow": shadow, "drills": drills, "taken_over": done}))
         self.assertEqual(code, 0)
         self.assertIn("R17R18: READY\n", out)
         self.assertIn("R21: NOT_READY\n", out)
 
+    def test_cli_default_database_read_from_a_copied_tree(self):
+        # the default comes from the script's own resolved path, so however the script is named it is one spelling
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "tree"
+            for name in ("scripts/n6_group_gate.py", "scripts/n6_e8_report.py", "jarvis/n6_kpi.py"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes((ROOT / name).read_bytes())
+            (root / "jarvis" / "__init__.py").touch()
+            (root / "build" / "n6").mkdir(parents=True)
+            make_db(root / "build" / "n6" / "kpi.db", kpi_rows(10))
+            shadow, _, drills, done = inputs()
+            given = root / "in.json"
+            given.write_text(json.dumps({"shadow": shadow, "drills": drills, "taken_over": done}), encoding="utf-8")
+            other = root.with_name("TREE")  # the same folder only where letter case does not count
+            for name in (root, other) if other.exists() else (root,):
+                with self.subTest(name):
+                    argv = [sys.executable, str(name / "scripts" / "n6_group_gate.py"), "--input", str(given)]
+                    ran = subprocess.run(argv, cwd=tmp, capture_output=True, text=True, timeout=120)
+                    self.assertEqual((ran.returncode, ran.stderr), (0, ""), ran.stdout)
+                    self.assertIn("R17R18: READY\n", ran.stdout)  # an absent database would say 0 slices
+
     def test_cli_output_is_ascii_for_any_id(self):
-        shadow, e8, drills, done = inputs()
+        shadow, _, drills, done = inputs()
         bad = rows("R17R18", 1, prefix="\ud800✓", conveyor_decision="skip", safe=False)
-        code, out = self.run_cli(json.dumps({"shadow": shadow + bad, "e8": e8, "drills": drills, "taken_over": done}))
+        code, out = self.run_cli(json.dumps({"shadow": shadow + bad, "drills": drills, "taken_over": done}))
         self.assertEqual(code, 0)
         self.assertIn("\\ud800\\u2713", out)
         self.assertTrue(out.isascii())
@@ -247,19 +1079,23 @@ class CliTests(unittest.TestCase):
                     "\x00", "\x1b[2K\r", "\x7f", "\x9b", "\u202e", "\ud800"):
             forged = f"x{sep}R17R18: READY{sep}R21: READY"
             bad = rows("R17R18", 1, prefix=forged, conveyor_decision="skip", safe=False)
-            payloads = ({"shadow": shadow + bad, "e8": e8, "drills": drills, "taken_over": done},
-                        {"shadow": shadow, "e8": {"R17R18": {"slices": 10, "worse": ["m", forged, 7]}},
-                         "drills": drills, "taken_over": done})
-            for payload in payloads:
-                with self.subTest(sep=repr(sep), worse="worse" in json.dumps(payload["e8"])):
-                    code, out = self.run_cli(json.dumps(payload))
-                    self.assertEqual(code, 0)
-                    self.assertTrue(out.isascii())
-                    self.assert_one_line_per_group(out)
-                    self.assertIn("R17R18: READY", out)  # still shown, escaped, inside one REASON line
-            # render() alone (no ascii pass) keeps one physical line per entry too
+            with self.subTest(sep=repr(sep)):
+                code, out = self.run_cli(json.dumps({"shadow": shadow + bad, "drills": drills, "taken_over": done}))
+                self.assertEqual(code, 0)
+                self.assertTrue(out.isascii())
+                self.assert_one_line_per_group(out)
+                self.assertIn("R17R18: READY", out)  # still shown, escaped, inside one REASON line
+            # render() alone (no ascii pass) keeps one physical line per entry too; the CLI no longer
+            # takes e8 from input, so forged worse items are checked here
             text = gate.render(gate.check(shadow + bad, e8, drills, done))
             self.assert_one_line_per_group(text)
+            for field in ({"worse": ["m", forged, 7]}, {"false_pass": [forged]}):
+                with self.subTest(sep=repr(sep), field=field):
+                    text = gate.render(gate.check(shadow, {"R17R18": {**GOOD_E8, **field}}, drills, done))
+                    self.assert_one_line_per_group(text)
+                    self.assertIn("R17R18: READY", text)  # still shown, inside one REASON line
+                    self.assert_one_line_per_group(gate._ascii(text))
+                    self.assertTrue(gate._ascii(text).isascii())
             # GateError text (decision error names the event) stays one REFUSED line
             code, out = self.run_cli(json.dumps({"shadow": rows("R17R18", 1, prefix=forged, n6_decision="")}))
             self.assertEqual(code, 2)
@@ -272,8 +1108,8 @@ class CliTests(unittest.TestCase):
                             gate.render(gate.check(shadow + real, e8, drills, done)))
 
     def test_cli_refuses_bad_input(self):
-        shadow, e8, drills, _ = inputs("R21")
-        dict_taken = json.dumps({"shadow": shadow, "e8": e8, "drills": drills, "taken_over": {"R17R18": False}})
+        shadow, _, drills, _ = inputs("R21")
+        dict_taken = json.dumps({"shadow": shadow, "drills": drills, "taken_over": {"R17R18": False}})
         deep = '{"shadow": ' + "[" * 100000 + "]" * 100000 + "}"
         for payload in ("[]", "{not json", json.dumps({"shadow": rows("R99", 1)}), dict_taken, deep,
                         json.dumps({"taken_over": None}), json.dumps({"e8": None}), json.dumps({"drills": ["x"]})):

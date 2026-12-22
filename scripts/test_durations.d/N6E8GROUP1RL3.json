@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_n6_group_gate.CliTests": 1.1,
+    "tests.test_n6_group_gate.E8ReaderTests": 2.8,
+    "tests.test_n6_group_gate.KpiProofTests": 9.6,
+    "tests.test_n6_group_gate.LiveDatabaseTests": 1.7,
+    "tests.test_n6_shadow_run.Phase4FeedTest": 0.2
+  }
+}
