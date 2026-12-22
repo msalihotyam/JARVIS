@@ -46,6 +46,11 @@ def read_lines(path):
     return [json.loads(raw) for raw in data.splitlines()]
 
 
+# The exact bytes the CLI gets for rt.PACKET under rt.Base's fixed clock.
+WIRE = ('{"type": "user", "message": {"role": "user", "content": "[Yerel saat: 16.12.2026 17:20 Çarşamba UTC+03:00]\\n'
+        'PACKET-SENTINEL-çay \u2028 soru"}}\n').encode("utf-8")
+
+
 class AskLineTest(rt.Base):
     """The line written by a real build_port ask against the fake CLI."""
 
@@ -65,8 +70,17 @@ class AskLineTest(rt.Base):
             self.outcome = outcome
         return self.port().ask(rt.PACKET)
 
-    def packet_chars(self):
-        return len(json.loads(self.calls[-1][1]["input"])["message"]["content"])
+    def packet_chars(self):  # the bare packet, without the wire's time line
+        self.assertEqual(self.calls[-1][1]["input"], WIRE)
+        return len(rt.PACKET)
+
+    def test_line_is_not_in_the_usage_numbers(self):
+        self.ask()
+        with mock.patch.object(rt.br, "_now", side_effect=OSError):
+            self.ask()
+        self.assertEqual(self.calls[0][1]["input"], WIRE)
+        self.assertNotEqual(self.calls[1][1]["input"], WIRE)
+        self.assertEqual([row["packet_chars"] for row in read_lines(self.usage)], [len(rt.PACKET)] * 2)
 
     def test_usage_ints_written_exactly(self):
         reply = self.ask((0, b'{"type":"system"}\n' + rt.result_line(usage=USAGE) + b"\n"))
@@ -132,6 +146,7 @@ class AskLineTest(rt.Base):
         (argv_a, kw_a), (argv_b, kw_b) = self.calls
         record = re.compile(r"[0-9a-f]{32}\.jsonl")  # each ask gets a fresh record name
         self.assertEqual((record.sub("R", str(argv_a)), kw_a["input"]), (record.sub("R", str(argv_b)), kw_b["input"]))
+        self.assertEqual(kw_a["input"], WIRE)
         self.assertEqual(len(read_lines(self.usage)), 1)
 
 

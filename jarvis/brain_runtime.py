@@ -12,6 +12,7 @@ A bad config or service root is a brain_session.Refused, never an exception.
 
 from __future__ import annotations
 
+import datetime
 import json
 import shutil
 import subprocess  # nosec B404 - the runner is the one place that starts the brain CLI
@@ -179,8 +180,11 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None):
         # Same packet bound as the session's run step (brain_session.py:265); BrainPort maps this to runner_failed.
         if type(stdin) is not bytes or len(stdin) > brain_session.MAX_PACKET_BYTES:
             raise ValueError("brain packet is not bytes or exceeds MAX_PACKET_BYTES")
-        # Same wire line as the session's own run step (brain_session.py:267).
-        line = json.dumps({"type": "user", "message": {"role": "user", "content": stdin.decode("utf-8")}},
+        time_line = _time_line()  # CLOCK1: only on the wire; screens and usage numbers see the bare packet
+        if len(stdin) + len(time_line.encode("utf-8")) > brain_session.MAX_PACKET_BYTES:
+            time_line = ""  # the bound holds with the line; a packet that fits alone is still sent
+        # Same wire form as the session's own run step (brain_session.run).
+        line = json.dumps({"type": "user", "message": {"role": "user", "content": time_line + stdin.decode("utf-8")}},
                           ensure_ascii=False) + "\n"
         # shortcut: communicate buffers stdout and stderr unbounded; max_output_bytes is checked only after
         # exit. Read stdout with a cap and send stderr to DEVNULL when a chatty CLI makes memory matter.
@@ -486,6 +490,26 @@ def _diag(payload):
 
 _clock = time.monotonic  # BRAINWARM1's timing clock; tests patch in a scripted one
 TIMED_LINES = 1024  # arrival times kept per call; a later line has none (its event then counts as not seen)
+
+
+DAYS = ("Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar")  # weekday() order; no locale
+
+
+def _now():
+    """CLOCK1's wall clock: local time with its UTC offset. Tests patch in a fixed one."""
+    return datetime.datetime.now().astimezone()
+
+
+def _time_line():
+    """'[Yerel saat: DD.MM.YYYY HH:MM <day> UTC+HH:MM]\\n', or '' when the clock raises or gives no local time."""
+    try:
+        t = _now()
+        seconds = int(t.utcoffset().total_seconds())  # naive or not a datetime: raises here
+        hours, minutes = divmod(abs(seconds) // 60, 60)
+        return (f"[Yerel saat: {t:%d.%m.%Y %H:%M} {DAYS[t.weekday()]} "
+                f"UTC{'-' if seconds < 0 else '+'}{hours:02d}:{minutes:02d}]\n")
+    except Exception:  # a broken clock never fails the turn
+        return ""
 
 
 class _Tap:
