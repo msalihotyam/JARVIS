@@ -6,7 +6,7 @@ injected clock and a fixed Situation, and a fake conveyor mirrors n6_take's refu
 The live build/n6/LIMITED_ON, build/conveyor and every real lane are never touched.
 
   python scripts/n6_fallback_drill.py   runs both modes in fresh temp dirs, prints the receipt
-  python scripts/n6_fallback_drill.py --live --slice <id> --begin|--end   K260-3: the live observer, an engine
+  python scripts/n6_fallback_drill.py --live --slice <id> --begin|--flipped|--end   K260-3: the live observer, an engine
       over dev/n6/DRILL_TABLE.md; it reads the checkout and writes only build/n6/drill_live/, the receipt
       build/n6/fallback_drill.json (its Receipt section says when), and while it runs its lock build/n6/fallback_drill.lock. It never creates or removes LIMITED_ON, a switch or a lease file.
 """
@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -515,7 +516,8 @@ def _held_rec(raw, last: str):
 
 def live_snap(root: Path) -> tuple:
     """(snapshot, backlog, lanes): the live state read once, as one engine snapshot (n6_drill_table.SNAP_KEYS) and the
-    two raw records it was built from, for live_preflight. What is absent or unreadable is named, never guessed."""
+    two raw records it was built from, for live_preflight. What is absent or unreadable is named, never guessed. Known
+    limit: a bare-list backlog.json is refused, though the conveyor loads it too; the live file is a dict with "slices"."""
     n6, conv = root / "build" / "n6", root / "build" / "conveyor"
     bad: list[str] = []
     dangling: list[str] = []
@@ -526,6 +528,13 @@ def live_snap(root: Path) -> tuple:
             (dangling if err == "dangling" else bad).append(p.name)
         return value
 
+    def switch() -> str:
+        gone = get(n6 / "LIMITED_ON", must=False) is None and "LIMITED_ON" not in (*bad, *dangling)
+        # only a LIMITED_ON that is confirmed absent is the flip; one there with a refused gate proves nothing (DT16).
+        # lr.switch_on is off under PAUSE too, and a pause is no flip to the conveyor
+        return "N6" if lr.n6_gate.limited_gate(root).on else "conveyor" if gone else "unknown"
+
+    first = switch()  # before the records: a slice that they still show open was open with the switch like this
     raw = get(n6 / "deps.json")
     deps = _deps(raw)
     if raw is not None and deps is None:
@@ -564,11 +573,7 @@ def live_snap(root: Path) -> tuple:
         if held[key] is False:
             bad.append(name)
             held[key] = None
-    gone = get(n6 / "LIMITED_ON", must=False) is None and "LIMITED_ON" not in (*bad, *dangling)
-    # only a LIMITED_ON that is confirmed absent is the flip; one there with a refused gate proves nothing (DT16).
-    # lr.switch_on is off under PAUSE too, and a pause is no flip to the conveyor
-    switch = "N6" if lr.n6_gate.limited_gate(root).on else "conveyor" if gone else "unknown"
-    return ({"switch": switch, "deps": deps, "lanes": lanes, "markers": markers,
+    return ({"switch": first if switch() == first else "unknown", "deps": deps, "lanes": lanes, "markers": markers,
              **held, "unreadable": sorted(set(bad)), "lanes_differ": lanes != again, "dangling": sorted(set(dangling)),
              "escapes": not all(_inside(root, p) for p in (n6, conv, n6 / "drill_live", conv / "inbox" / "started"))},
             backlog, raw1)
@@ -609,17 +614,18 @@ def _auto_ids(root: Path) -> set | None:
     return {r["id"] for rows in lists for r in rows}
 
 
-def _row_clash(sid: str, snap: dict, backlog: dict, auto_ids: set) -> str:
+def _row_clash(sid: str, snap: dict, backlog: dict, auto_ids: set | None) -> str:
     """Why the backlog.json row judged here may not be the row that runs, or "". The conveyor runs the first valid row
     of an id, autopilot rows first: so the drilled id stands exactly once in backlog.json, and no id the drill relies on
-    (an open baseline slice, a lane in flight) has a second row anywhere."""
+    (an open baseline slice, a lane in flight) has a second row anywhere. auto_ids None (unreadable): backlog.json alone."""
     relied = {sid, *(s for s, v in (snap["deps"] or {}).items() if v in ("pending", "started")),
               *(s for s, ln in (snap["lanes"] or {}).items() if ln["fin"] != "true")}
-    ids = [r.get("id") for r in backlog["slices"] if isinstance(r, dict)]
+    ids = Counter(r.get("id") for r in backlog["slices"] if isinstance(r, dict))
     for s in sorted(relied):
-        n = ids.count(s)
-        if n > 1 or s in auto_ids or (s == sid and n != 1):
-            return (f"{s} stands {n} times in build/conveyor/backlog.json and {'also' if s in auto_ids else 'not'} in "
+        n, auto = ids[s], s in (auto_ids or ())
+        if n > 1 or auto or (s == sid and n != 1):
+            where = "in an unknown number" if auto_ids is None else "also" if auto else "not"
+            return (f"{s} stands {n} times in build/conveyor/backlog.json and {where} in "
                     f"autopilot.json (slices, chain_slices): the row judged here may not be the row that runs")
     return ""
 
@@ -673,8 +679,11 @@ def _link_new(path: Path, obj: dict) -> None:
         os.link(Path(tmp) / path.name, path)
 
 
+UTC = "%Y-%m-%dT%H:%M:%SZ"
+
+
 def _utc() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime(UTC)
 
 
 def _unlock(lock: Path, mine: dict) -> None:
@@ -690,12 +699,12 @@ def _unlock(lock: Path, mine: dict) -> None:
             except OSError:
                 pass
         time.sleep(0.05)
-    print(f"{lock} could not be removed: delete it by hand", file=sys.stderr)
+    _say(f"{lock} could not be removed: delete it by hand", sys.stderr)
 
 
 @contextlib.contextmanager
 def _locked(root: Path):
-    """One live begin or end at a time, whatever the slice: they share the state they judge and the receipt."""
+    """One live begin, flipped or end at a time, whatever the slice: they share the state they judge and the receipt."""
     lock = root / "build" / "n6" / "fallback_drill.lock"
     mine = {"pid": os.getpid(), "at": _utc(), "token": secrets.token_hex(16)}
     try:
@@ -714,8 +723,9 @@ def _locked(root: Path):
 
 
 def _records(out: Path, sid: str) -> list:
-    """The names one begin record has in its life: begin, judging (reserved by an end), judged (PASS or FAIL)."""
-    return [out / f"{sid}.{k}.json" for k in ("begin", "judging", "judged")]
+    """The names one begin record has in its life: begin, judging (reserved by an end), judged (PASS or FAIL); and its
+    flipped record, which stays beside each of them."""
+    return [out / f"{sid}.{k}.json" for k in ("begin", "judging", "judged", "flipped")]
 
 
 def _flat(v: object, left: int = 20) -> bool:
@@ -766,7 +776,7 @@ def _begin(root: Path, sid: str, path: Path) -> dict:
     clash = AUTO_UNREAD if auto_ids is None else _row_clash(sid, before, backlog, auto_ids)
     if clash:
         raise DrillRefused(clash)
-    rec = {"kind": "live_begin", "slice_id": sid, "root": str(root), "before": before}
+    rec = {"kind": "live_begin", "id": secrets.token_hex(16), "slice_id": sid, "root": str(root), "before": before}
     size = len(json.dumps(rec))  # what lr._put writes: ASCII, one byte a character
     if size > CAP:
         raise DrillRefused(f"the begin record is {size} bytes, over the {CAP} that --end reads: nothing written")
@@ -774,12 +784,74 @@ def _begin(root: Path, sid: str, path: Path) -> dict:
     return rec
 
 
+def _begun(root: Path, sid: str, out: Path) -> dict:
+    """The begin record of a drill that is neither judged nor being judged; anything else refuses by name."""
+    begin, judging, judged, _ = _records(out, sid)
+    if os.path.lexists(judged):
+        rec, _ = read_json(judged)
+        verdict = rec.get("verdict") if isinstance(rec, dict) else None
+        raise DrillRefused(f"{sid}: already judged {verdict if verdict in ('PASS', 'FAIL') else '(unreadable record)'}; "
+                           f"run a new drill")
+    if os.path.lexists(judging):
+        raise DrillRefused(f"{sid} was being judged; run a new drill")
+    rec, err = read_json(begin)
+    if err or not isinstance(rec, dict) or rec.get("kind") != "live_begin" or rec.get("slice_id") != sid \
+            or rec.get("root") != str(root):
+        raise DrillRefused(f"no usable begin record for {sid} ({err or 'missing or foreign'})")
+    if not _flat(rec):
+        raise DrillRefused(f"no usable begin record for {sid} (nested too deep)")
+    return rec
+
+
+def _begin_id(rec: dict) -> str | None:
+    """The identity of a begin record, which its flipped record repeats; None when it has none."""
+    v = rec.get("id")
+    return v if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{32}", v) else None
+
+
+def _flip_record(root: Path, sid: str, begin_id: str, at: str) -> dict:
+    return {"kind": "live_flipped", "slice_id": sid, "root": str(root), "begin_id": begin_id, "at": at}
+
+
+def _flipped_at(root: Path, sid: str, path: Path, begin_id: str | None) -> str | None:
+    """The time of the flipped record of this very begin; None when it is absent, damaged or of another drill."""
+    rec, _ = read_json(path)
+    at = rec.get("at") if isinstance(rec, dict) else None
+    try:
+        whole = begin_id is not None and datetime.strptime(at, UTC).strftime(UTC) == at
+    except (TypeError, ValueError):
+        return None
+    return at if whole and rec == _flip_record(root, sid, begin_id, at) else None
+
+
+def live_flipped(root: Path | str, sid: str) -> dict:
+    """K260-3 flipped, between the flip and the end: the proof that the switch was off while the drilled slice was still
+    open, without which no end says PASS. Written once; a refusal writes nothing and can be tried again. Accepted limit:
+    the switch may go on and off again between the calls; end proves only that it is off at the end."""
+    root = _real(root)
+    out = _out(root, sid)
+    with _locked(root):
+        begin_id, path = _begin_id(_begun(root, sid, out)), out / f"{sid}.flipped.json"
+        if begin_id is None:
+            raise DrillRefused(f"no usable begin record for {sid} (it has no id)")
+        if os.path.lexists(path):
+            raise DrillRefused(f"{path.name} exists and is never written again")
+        why = table.not_open(live_snap(root)[0], sid)
+        if why:
+            raise DrillRefused(f"no proof that the switch is off while {sid} is open, nothing written: {why}")
+        rec = _flip_record(root, sid, begin_id, _utc())
+        _publish(root, sid, path, rec, new=True)
+        return rec
+
+
 def live_end(root: Path | str, sid: str) -> dict:
-    """K260-3 end: classify every begin-baseline slice and the drilled one, combine by overall. One begin, one
+    """K260-3 end: classify every begin-baseline slice and the drilled one, combine by overall. PASS needs the flipped
+    record of this begin too (live_flipped); without it the end is NOT_YET, unless a FAIL fact stands. One begin, one
     verdict: the begin record is reserved (<sid>.judging.json) before anything is read. NOT_YET gives it its name
     back; PASS or FAIL makes it <sid>.judged.json, and every later end refuses. The receipt
     build/n6/fallback_drill.json is written after that, only on PASS. An older receipt is moved to
-    drill_live/<sid>.superseded.json before the judging: a FAIL takes its place, NOT_YET puts it back."""
+    drill_live/<sid>.superseded.json before the judging: a FAIL takes its place, NOT_YET puts it back. Known limit: on a
+    FAIL that receipt can be there although the judged record could not be written; phase exit rejects its kind."""
     root = _real(root)
     out = _out(root, sid)
     with _locked(root):
@@ -798,7 +870,8 @@ def _move(src: Path, dst: Path) -> None:
 
 
 def _retire(root: Path, sid: str, receipt: Path, old: Path) -> bool:
-    """Move an older receipt aside before the judging, so no judged FAIL ever stands beside an older PASS."""
+    """Move an older receipt aside before the judging, so no judged FAIL ever stands beside an older PASS. Known limit:
+    on POSIX the move does nothing when somebody made the two names hard links of one file."""
     _out(root, sid)
     try:
         try:
@@ -812,20 +885,8 @@ def _retire(root: Path, sid: str, receipt: Path, old: Path) -> bool:
 
 
 def _end(root: Path, sid: str, out: Path) -> dict:
-    begin, judging, judged = _records(out, sid)
-    if os.path.lexists(judged):
-        rec, _ = read_json(judged)
-        verdict = rec.get("verdict") if isinstance(rec, dict) else None
-        raise DrillRefused(f"{sid}: already judged {verdict if verdict in ('PASS', 'FAIL') else '(unreadable record)'}; "
-                           f"run a new drill")
-    if os.path.lexists(judging):
-        raise DrillRefused(f"{sid} was being judged; run a new drill")
-    rec, err = read_json(begin)
-    if err or not isinstance(rec, dict) or rec.get("kind") != "live_begin" or rec.get("slice_id") != sid \
-            or rec.get("root") != str(root):
-        raise DrillRefused(f"no usable begin record for {sid} ({err or 'missing or foreign'})")
-    if not _flat(rec):
-        raise DrillRefused(f"no usable begin record for {sid} (nested too deep)")
+    begin, judging, judged, flipped = _records(out, sid)
+    rec = _begun(root, sid, out)
     before = rec.get("before")
     receipt, old_receipt = root / "build" / "n6" / "fallback_drill.json", out / f"{sid}.superseded.json"
     retired = False
@@ -864,22 +925,29 @@ def _end(root: Path, sid: str, out: Path) -> dict:
         base, old = before["deps"] or {}, before["lanes"] or {}
         ids |= {*base, *(after["deps"] or {}), *_named(before), *_named(after)}
         ids |= {k for k, ln in (after["lanes"] or {}).items() if k not in old or (k not in base and ln["id"] != old[k]["id"])}
-    rows = {s: table.classify({"sid": s, "drilled": s == sid, "begin": before, "end": after}) for s in sorted(ids)}
+    rows = table.classify_all(before, after, sorted(ids), sid)
     found = [table.outcomes(ids) for ids in rows.values()]
     verdict = table.overall(o for f in found for o in f)
     if verdict != "FAIL" and backlog is not None and "backlog.json" not in after["unreadable"]:
         auto_ids = _auto_ids(root)
-        if auto_ids is None:  # proves nothing: this begin record can be judged later
-            raise DrillRefused("; ".join([f"nothing was judged: {AUTO_UNREAD}", *undo()]))
         clash = _row_clash(sid, before if known else {"deps": None, "lanes": None}, backlog, auto_ids)
         if clash:  # a second row can go away again, so the begin record stays reserved
             raise DrillRefused("; ".join([f"nothing was judged, and this drill is over, run a new drill: {clash}",
                                           *undo(reopen=False)]))
+        if auto_ids is None:  # proves nothing: this begin record can be judged later
+            raise DrillRefused("; ".join([f"nothing was judged: {AUTO_UNREAD}", *undo()]))
+    flipped_at = _flipped_at(root, sid, flipped, _begin_id(rec))
+    if verdict == "PASS" and flipped_at is None:
+        verdict = "NOT_YET"
     counted = verdict in ("PASS", "FAIL")  # NOT_YET proves nothing: no count
     lost, doubled = (sum(k in f for f in found) if counted else None for k in ("lost", "doubled"))
     body = {"kind": "live", "root": str(root), "slice_id": sid, "lost": lost, "doubled": doubled, "rows": rows,
             "before": before, "after": after,
             "receipt_id": before["lanes"][sid]["id"] if verdict == "PASS" else None}
+    if verdict == "PASS":
+        body["flipped_at"] = flipped_at
+    elif verdict == "NOT_YET" and flipped_at is None:
+        body["reason"] = "no proof that the switch was off while the slice was open"
     ended = {**body, "kind": "live_failed" if verdict == "FAIL" else "live_not_yet", "verdict": verdict}
     close = {"kind": "live_judged", "verdict": verdict,
              **{k: body[k] for k in ("root", "slice_id", "lost", "doubled", "rows")}}
@@ -898,39 +966,49 @@ def _end(root: Path, sid: str, out: Path) -> dict:
     if os.path.lexists(judged):  # either name closes the drill, so a leftover costs nothing
         with contextlib.suppress(OSError):
             os.unlink(judging)
-    for line in failures:  # printed last: a closed stderr raises, and must not cost a write
-        print(line, file=sys.stderr)
+    for line in failures:
+        _say(line, sys.stderr)
     return {**body, "verdict": verdict}
 
 
+def _say(text: str, to) -> None:
+    """Print to stdout or stderr. The exit code tells the verdict too, so a closed pipe is no error and no traceback."""
+    try:
+        print(text, file=to, flush=True)
+    except OSError:  # Windows reports a closed pipe as EINVAL too; the exit flushes again, so the stream goes to devnull
+        with contextlib.suppress(OSError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), to.fileno())
+
+
 def main(argv=(), root: Path | str = ROOT) -> int:
-    ap = argparse.ArgumentParser(description="N6 fallback drill: the temp rehearsal, or --live begin/end (K260-3)")
+    ap = argparse.ArgumentParser(description="N6 fallback drill: the temp rehearsal, or --live begin/flipped/end (K260-3)")
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--slice")
     when = ap.add_mutually_exclusive_group()
     when.add_argument("--begin", action="store_true")
+    when.add_argument("--flipped", action="store_true")
     when.add_argument("--end", action="store_true")
     args = ap.parse_args(list(argv))
     if not args.live:
-        if args.slice or args.begin or args.end:
-            ap.error("--slice, --begin and --end need --live")
+        if args.slice or args.begin or args.flipped or args.end:
+            ap.error("--slice, --begin, --flipped and --end need --live")
         return _rehearse()
-    if not args.slice or not (args.begin or args.end):
-        ap.error("--live needs --slice <id> and --begin or --end")
+    if not args.slice or not (args.begin or args.flipped or args.end):
+        ap.error("--live needs --slice <id> and --begin, --flipped or --end")
     try:
-        rec = (live_begin if args.begin else live_end)(root, args.slice)
+        rec = (live_begin if args.begin else live_flipped if args.flipped else live_end)(root, args.slice)
     except (DrillRefused, OSError) as e:
-        print(f"REFUSED: {e}", file=sys.stderr)
+        _say(f"REFUSED: {e}", sys.stderr)
         return 2
-    print(json.dumps(rec, indent=1))
-    return 0 if args.begin or rec["verdict"] == "PASS" else 1
+    _say(json.dumps(rec, indent=1), sys.stdout)
+    return 0 if not args.end or rec["verdict"] == "PASS" else 1
 
 
 def _rehearse() -> int:
     for mode in (Drill.run, Drill.stop):
         root, token = make_root()
         try:
-            print(json.dumps(mode(Drill(root, token)), indent=1))
+            _say(json.dumps(mode(Drill(root, token)), indent=1), sys.stdout)
         finally:
             cleanup(root, token)
     return 0

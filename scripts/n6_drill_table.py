@@ -8,6 +8,7 @@ record to the ids of the rows it matches. No I/O: scripts/n6_fallback_drill.py b
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 OUTCOMES = ("ok", "lost", "doubled", "NOT_YET")
 FIELDS = ("id", "begin", "end", "claims", "lane", "outcome", "source")
@@ -85,6 +86,8 @@ SNAP_KEYS = frozenset({"switch", "deps", "lanes", "markers", "claim", "lease", "
 DEP_STATES = ("pending", "started", "done", "blocked")
 FIN = ("true", "false", "missing", "other")
 VERDICTS = ("good", "bad", "other")
+OPEN_DEP = ("pending", "started")  # the slice has not reached a final state in deps.json
+OPEN_FIN = ("false", "missing")  # its lane has not finished
 PRED: dict = {}
 
 
@@ -144,13 +147,38 @@ def _done_lane(ln, verdict: str = "good") -> bool:
     return ln is not None and ln["fin"] == "true" and ln["verdict"] == verdict
 
 
-def _starts(names, sid: str) -> int:
-    return sum(1 for n in names if (m := MARKER_RE.fullmatch(n)) and m.group(1) == sid)
+def _facts(begin, end) -> dict:
+    """What the rows ask of the whole snapshots, read once for all slices: the starts of each slice in the begin markers
+    (old) and in the new ones (new), and whether DT09 (markers_off) or DT11 (contradicts) holds for every slice."""
+    had, base = set(begin["markers"]), begin["deps"] or {}
+    old, new = ([MARKER_RE.fullmatch(n) for n in names]
+                for names in (begin["markers"], [n for n in end["markers"] if n not in had]))
+    return {"old": Counter(m.group(1) for m in old if m), "new": Counter(m.group(1) for m in new if m),
+            # the conveyor deletes no marker: one that is gone means the end list is not the whole list
+            "markers_off": not (all(old) and all(new) and had <= set(end["markers"]) and all(m.group(1) in base for m in new)),
+            "contradicts": any((_dep(end, k), ln["verdict"]) in (("done", "bad"), ("blocked", "good"))
+                               for k, ln in (end["lanes"] or {}).items())}
 
 
-def _new(rec) -> list:
-    old = set(rec["begin"]["markers"])
-    return [n for n in rec["end"]["markers"] if n not in old]
+def _off(snap) -> bool:
+    """The switch is proven off (DT16)."""
+    return snap["switch"] == "conveyor"
+
+
+def not_open(snap, sid: str) -> str:
+    """Why this snapshot does not prove that the switch is off while sid is unfinished, or "". Finished by the facts of
+    DT01 and DT02, the deps state and the lane: both must be there and say open, what is lost or odd proves nothing."""
+    dep, ln = _dep(snap, sid), _lane(snap, sid)
+    if not _off(snap):
+        return f"the switch is not proven off ({snap['switch']})"
+    if snap["unreadable"] or snap["dangling"] or snap["escapes"] or snap["lanes_differ"]:
+        return (f"the live state could not be read whole (unreadable {snap['unreadable']}, dangling {snap['dangling']}, "
+                f"escapes {snap['escapes']}, lanes differ {snap['lanes_differ']})")
+    if dep not in OPEN_DEP:
+        return f"{sid} is {dep or 'absent'} in deps.json"
+    if ln is None:
+        return f"{sid} has no lane in lanes.json"
+    return "" if ln["fin"] in OPEN_FIN else f"the lane of {sid} is not open (finished {ln['fin']}, verdict {ln['verdict']})"
 
 
 def _held_by(rec, snaps=("begin", "end")) -> list:
@@ -169,13 +197,13 @@ def _outcome(rec) -> str:
 
 
 def _open(rec) -> bool:
-    return _dep(rec["begin"], rec["sid"]) in ("pending", "started")
+    return _dep(rec["begin"], rec["sid"]) in OPEN_DEP
 
 
 def _fresh(rec) -> bool:
     """False when the begin lane had already finished: only a lane with another id proves anything new since begin."""
     old, ln = _lane(rec["begin"], rec["sid"]), _lane(rec["end"], rec["sid"])
-    return (old is None or old["fin"] in ("false", "missing")  # any other value may be a finish: not proven open
+    return (old is None or old["fin"] in OPEN_FIN  # any other value may be a finish: not proven open
             or (ln is not None and isinstance(ln["id"], str) and ln["id"] != old["id"]))
 
 
@@ -225,10 +253,10 @@ def _dt06(rec) -> bool:
 
 @_pred("DT07")
 def _dt07(rec) -> bool:
-    new = _starts(_new(rec), rec["sid"])
+    new = rec["new"][rec["sid"]]
     ran = rec["drilled"] or _lane(rec["begin"], rec["sid"]) is not None  # a begin lane is one start, marker or not
     counted = rec["drilled"] or _dep(rec["begin"], rec["sid"]) is not None  # outside the baseline a start is DT09
-    return counted and new > 0 and max(_starts(rec["begin"]["markers"], rec["sid"]), int(ran)) + new >= 2
+    return counted and new > 0 and max(rec["old"][rec["sid"]], int(ran)) + new >= 2
 
 
 @_pred("DT08")
@@ -239,18 +267,13 @@ def _dt08(rec) -> bool:
 
 @_pred("DT09")
 def _dt09(rec) -> bool:
-    base = rec["begin"]["deps"] or {}
-    if any(not MARKER_RE.fullmatch(n) for s in ("begin", "end") for n in rec[s]["markers"]):
-        return True
-    if not set(rec["begin"]["markers"]) <= set(rec["end"]["markers"]):
-        return True  # the conveyor deletes no marker: one that is gone means the end list is not the whole list
-    if any(MARKER_RE.fullmatch(n).group(1) not in base for n in _new(rec)):
+    if rec["markers_off"]:
         return True
     b, e = _lane(rec["begin"], rec["sid"]), _lane(rec["end"], rec["sid"])
-    if rec["drilled"] or e is None or _starts(_new(rec), rec["sid"]):  # drilled: DT08's FAIL must survive
+    if rec["drilled"] or e is None or rec["new"][rec["sid"]]:  # drilled: DT08's FAIL must survive
         return False
     if b is None:  # one counted start: begin fell between the marker write and the lane record
-        return not (_open(rec) and _starts(rec["begin"]["markers"], rec["sid"]))
+        return not (_open(rec) and rec["old"][rec["sid"]])
     return b["id"] != e["id"] or (not e["id"] and b["fin"] != "true")
 
 
@@ -262,9 +285,7 @@ def _dt10(rec) -> bool:
 
 @_pred("DT11")
 def _dt11(rec) -> bool:
-    end = rec["end"]  # any slice: a contradiction anywhere in the end records proves nothing
-    return any((_dep(end, k) == "done" and ln["verdict"] == "bad") or (_dep(end, k) == "blocked" and ln["verdict"] == "good")
-               for k, ln in (end["lanes"] or {}).items())
+    return rec["contradicts"]  # any slice: a contradiction anywhere in the end records proves nothing
 
 
 @_pred("DT12")
@@ -275,7 +296,7 @@ def _dt12(rec) -> bool:
 @_pred("DT13")
 def _dt13(rec) -> bool:
     b = _dep(rec["begin"], rec["sid"])
-    return (b in ("done", "blocked") and _dep(rec["end"], rec["sid"]) == b and not _starts(_new(rec), rec["sid"])
+    return (b in ("done", "blocked") and _dep(rec["end"], rec["sid"]) == b and not rec["new"][rec["sid"]]
             and {v["epoch"] for v in _held_by(rec, ("end",))} <= {v["epoch"] for v in _held_by(rec, ("begin",))})
 
 
@@ -292,7 +313,7 @@ def _dt15(rec) -> bool:
 
 @_pred("DT16")
 def _dt16(rec) -> bool:
-    return rec["begin"]["switch"] != "N6" or rec["end"]["switch"] != "conveyor"
+    return rec["begin"]["switch"] != "N6" or not _off(rec["end"])
 
 
 @_pred("DT17")
@@ -303,7 +324,7 @@ def _dt17(rec) -> bool:
     ln, claim, res = _lane(b, sid), b["claim"], b["result"]
     held = (claim is not None and res is not None and claim["slice_id"] == res["slice_id"] == sid
             and claim["epoch"] == res["epoch"] and res["state"] == "started")
-    return _dep(b, sid) != "started" or ln is None or ln["fin"] not in ("false", "missing") or not ln["id"] or not held
+    return _dep(b, sid) != "started" or ln is None or ln["fin"] not in OPEN_FIN or not ln["id"] or not held
 
 
 @_pred("DT18")
@@ -341,7 +362,19 @@ def classify(rec) -> list:
     """The ids of the rows a slice record matches, in table order; DT21 alone when none or the record is malformed."""
     if not _shape_ok(rec):
         return ["DT21"]
+    return _matches({**rec, **_facts(rec["begin"], rec["end"])})
+
+
+def _matches(rec) -> list:
     return [r["id"] for r in ROWS if PRED[r["id"]](rec)]
+
+
+def classify_all(begin, end, sids, drilled: str) -> dict:
+    """{sid: classify of its record} over one pair of snapshots, which are checked and indexed once, not once a slice."""
+    if not (_snap_ok(begin) and _snap_ok(end)):
+        return {s: ["DT21"] for s in sids}
+    facts = _facts(begin, end)
+    return {s: _matches({"sid": s, "drilled": s == drilled, "begin": begin, "end": end, **facts}) for s in sids}
 
 
 def outcomes(ids) -> list:

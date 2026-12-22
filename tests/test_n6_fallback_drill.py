@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -172,6 +173,7 @@ class DrillTableEngineTests(unittest.TestCase):
         self.begun = (root / LIVE / "S1.begin.json").read_bytes()
         if kw.get("flip", True):
             (root / ON).unlink()  # the operator's flip, done by the test: the script never touches LIMITED_ON
+            drill.live_flipped(root, "S1")
         self.edit(LANES, _lane(status=kw.get("status", "PASS"), finished=kw.get("finished", True)))
         stop = end(self) if end else None
         try:
@@ -290,6 +292,9 @@ class DrillTableEngineTests(unittest.TestCase):
         self.assertEqual((root / ON).read_bytes(), on)
         self.assertEqual(sorted(p.name for p in (root / "build/n6").iterdir() if p.name != "drill_live"), names)
         (root / ON).unlink()  # the operator's flip
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(drill.main(["--live", "--slice", "S1", "--flipped"], root=root), 0)
+        self.assertFalse((root / ON).exists())
         self.edit(LANES, _lane(status="PASS", finished=True))
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(drill.main(["--live", "--slice", "S1", "--end"], root=root), 0)
@@ -367,7 +372,7 @@ class DrillTableEngineTests(unittest.TestCase):
         root = self.fresh()
         (root / "data").mkdir()
         self.junction(root / "data", root / LIVE)
-        for fn in (drill.live_begin, drill.live_end):
+        for fn in (drill.live_begin, drill.live_flipped, drill.live_end):
             with self.subTest(fn=fn.__name__), \
                     self.assertRaisesRegex(drill.DrillRefused, r"^drill_live leaves the checkout"):
                 fn(root, "S1")
@@ -399,8 +404,9 @@ class DrillTableEngineTests(unittest.TestCase):
         for sid in ("", "../S1", "S 1", "S1/..", "x" * 65, None, "S1\n"):
             with self.subTest(sid=sid):
                 self.assert_begin_refused(sid, r"^bad slice id")
-                with self.assertRaisesRegex(drill.DrillRefused, r"^bad slice id"):
-                    drill.live_end(self.root, sid)
+                for fn in (drill.live_flipped, drill.live_end):
+                    with self.assertRaisesRegex(drill.DrillRefused, r"^bad slice id"):
+                        fn(self.root, sid)
 
     def test_neg_second_begin_refused_record_unchanged(self):
         self.fresh()
@@ -494,7 +500,7 @@ class DrillTableEngineTests(unittest.TestCase):
 
     def test_f4_drill_live_swapped_after_the_first_check_refused(self):
         for rel in (LIVE, "build/n6"):
-            for when in ("begin", "PASS", "FAIL"):
+            for when in ("begin", "flipped", "PASS", "FAIL"):
                 with self.subTest(rel=rel, when=when):
                     root = self.fresh()
                     (root / "data").mkdir()
@@ -502,6 +508,9 @@ class DrillTableEngineTests(unittest.TestCase):
                     if when != "begin":
                         drill.live_begin(root, "S1")
                         (root / ON).unlink()
+                        fn = drill.live_flipped
+                    if when in ("PASS", "FAIL"):
+                        fn(root, "S1")
                         self.edit(LANES, _lane(status=when, finished=True))
                         fn = drill.live_end
                     with self.swap_after_snap(root / rel), \
@@ -566,7 +575,7 @@ class DrillTableEngineTests(unittest.TestCase):
         self.run_case("DT01")
         got = json.loads((self.root / RECEIPT).read_text(encoding="utf-8"))
         self.assertEqual(set(got), {"kind", "root", "slice_id", "lost", "doubled", "rows", "before", "after",
-                                    "receipt_id"})
+                                    "receipt_id", "flipped_at"})
         self.assertEqual((got["lost"], got["doubled"], got["receipt_id"]), (0, 0, drill.receipt_id("S1")))
         self.assertEqual(phase_exit.drill(self.root / RECEIPT, self.root)[0], "PASS")
 
@@ -655,6 +664,7 @@ class DrillTableEngineTests(unittest.TestCase):
         return self.refuse_os("replace", lambda src, dst: dst.name in names and src.suffix == ".tmp",
                               OSError(28, "No space left on device"))
 
+    @unittest.skipUnless(os.name == "nt", "needs the Windows sharing violation of an open file; POSIX renames it anyway")
     def test_receipt_held_open_refuses_before_judging(self):
         for then in self.NEXT_END:
             with self.subTest(then=then):
@@ -737,14 +747,16 @@ class DrillTableEngineTests(unittest.TestCase):
         self.assertEqual((self.root / RECEIPT).read_bytes(), old)
 
     def test_a_closed_stderr_costs_no_write(self):
-        closed = mock.Mock(write=mock.Mock(side_effect=OSError(22, "Invalid argument")))
+        closed = mock.Mock(write=mock.Mock(side_effect=OSError(22, "Invalid argument")),
+                           fileno=mock.Mock(side_effect=OSError(9, "Bad file descriptor")))
         for then, blocked in (("FAIL", lambda src, dst: dst == self.root / RECEIPT and src.suffix == ".tmp"),
                               ("NOT_YET", lambda src, dst: src.name == "S1.superseded.json")):
             with self.subTest(then=then):
                 self.passed(then)
                 with self.refuse_os("replace", blocked, PermissionError(13, "denied")), \
-                        contextlib.redirect_stderr(closed), self.assertRaises(OSError):
-                    drill.live_end(self.root, "S1")
+                        contextlib.redirect_stderr(closed):
+                    self.assertEqual(drill.live_end(self.root, "S1")["verdict"], then)
+                closed.write.assert_called()
                 self.assertTrue((self.root / LIVE / f"S1.{'failed' if then == 'FAIL' else 'not_yet'}.json").is_file())
                 self.assertNotEqual(self.exit_reads(), "PASS")
 
@@ -1077,7 +1089,18 @@ class DrillFactTests(unittest.TestCase):
             begin(self)
         drill.live_begin(root, "S1")
         (root / ON).unlink()
+        drill.live_flipped(root, "S1")
         self.edit(LANES, _lane(status="PASS", finished=True))
+        return root
+
+    def ready(self, call):
+        """A checkout on which this live call (begin, flipped, end) succeeds."""
+        if call == "end":
+            return self.flipped()
+        root = self.fresh()
+        if call == "flipped":
+            drill.live_begin(root, "S1")
+            (root / ON).unlink()
         return root
 
     def ended(self, change=None, begin=None):
@@ -1149,12 +1172,12 @@ class DrillFactTests(unittest.TestCase):
         self.assertEqual(drill.live_begin(self.root, "S1")["before"]["deps"]["S2"], "pending")
 
     def test_f3_one_run_at_a_time_over_snapshot_judge_and_publish(self):
-        runs = {"begin": drill.live_begin, "end": drill.live_end}
+        runs = {"begin": drill.live_begin, "flipped": drill.live_flipped, "end": drill.live_end}
         for first in runs:
             for second in runs:
                 for at in ("live_snap", "_publish"):
                     with self.subTest(first=first, second=second, at=at):
-                        root = self.fresh() if first == "begin" else self.flipped()
+                        root = self.ready(first)
                         real, hits = getattr(drill, at), []
 
                         def other(*a, **kw):
@@ -1184,7 +1207,7 @@ class DrillFactTests(unittest.TestCase):
                 root = self.flipped()
                 (root / LOCK).write_bytes(raw)
                 before = sorted(os.listdir(root / LIVE))
-                for run in (drill.live_begin, drill.live_end):
+                for run in (drill.live_begin, drill.live_flipped, drill.live_end):
                     with self.assertRaisesRegex(drill.DrillRefused, who + "; delete it by hand only when that process is gone$"):
                         run(root, "S1")
                 self.assertEqual((root / LOCK).read_bytes(), raw)
@@ -1192,9 +1215,9 @@ class DrillFactTests(unittest.TestCase):
                 self.assertFalse((root / RECEIPT).exists())
 
     def test_f3_a_lock_that_cannot_be_taken_refuses_the_run(self):
-        for name, run in (("begin", drill.live_begin), ("end", drill.live_end)):
+        for name, run in (("begin", drill.live_begin), ("flipped", drill.live_flipped), ("end", drill.live_end)):
             with self.subTest(run=name):
-                root = self.fresh() if name == "begin" else self.flipped()
+                root = self.ready(name)
                 with mock.patch.object(drill, "_link_new", side_effect=PermissionError("denied")), \
                         mock.patch.object(drill, "live_snap", side_effect=AssertionError("judged without the lock")), \
                         self.assertRaisesRegex(drill.DrillRefused, r"^cannot take .*fallback_drill\.lock: denied$"):
@@ -1337,7 +1360,7 @@ class DrillOneVerdictTests(unittest.TestCase):
         _dep_state(self, "S1", "done")
         self.assert_over("S1: already judged FAIL")
         self.assertFalse((self.root / RECEIPT).exists())
-        self.assertEqual(self.names(), ["S1.failed.json", "S1.judged.json"])
+        self.assertEqual(self.names(), ["S1.failed.json", "S1.flipped.json", "S1.judged.json"])
         rec = json.loads((self.root / LIVE / "S1.judged.json").read_bytes())
         self.assertEqual((rec["kind"], rec["verdict"], rec["doubled"]), ("live_judged", "FAIL", 1))
         self.assertIn("DT06", rec["rows"]["S1"])
@@ -1347,10 +1370,13 @@ class DrillOneVerdictTests(unittest.TestCase):
         drill.live_begin(self.root, "S1")
         begin = self.root / LIVE / "S1.begin.json"
         begun = begin.read_bytes()
-        for step in (lambda t: None, _rm(ON), _w(LEASE, MANAGER)):  # before the flip, after it, the conveyor's own lease
+        flip = _all(_rm(ON), lambda t: drill.live_flipped(t.root, "S1"))
+        for step, proof in ((lambda t: None, []), (flip, ["S1.flipped.json"]),
+                            (_w(LEASE, MANAGER), ["S1.flipped.json"])):  # before the flip, after it, the conveyor's own lease
             step(self)
-            self.assertEqual(self.end_main()[0], 1)
-            self.assertEqual(self.names(), ["S1.begin.json", "S1.not_yet.json"])
+            code, out, _ = self.end_main()
+            self.assertEqual((code, "reason" in json.loads(out)), (1, not proof))
+            self.assertEqual(self.names(), ["S1.begin.json", *proof, "S1.not_yet.json"])
             self.assertEqual(begin.read_bytes(), begun)
             self.assertFalse((self.root / RECEIPT).exists())
         self.edit(LANES, _lane(status="PASS", finished=True))
@@ -1371,7 +1397,7 @@ class DrillOneVerdictTests(unittest.TestCase):
                 with mock.patch.object(drill, name, side_effect=Crash), self.assertRaises(Crash):
                     drill.live_end(self.root, "S1")
                 self.assert_over("S1 was being judged; run a new drill")
-                self.assertEqual(self.names(), ["S1.judging.json"])
+                self.assertEqual(self.names(), ["S1.flipped.json", "S1.judging.json"])
                 self.assertFalse((self.root / LOCK).exists())
 
     def test_f2_a_rename_back_that_fails_closes_the_drill(self):
@@ -1408,7 +1434,7 @@ class DrillOneVerdictTests(unittest.TestCase):
                 self.assert_over("S1 was being judged; run a new drill")
 
     def test_f2_begin_refuses_a_slice_that_was_judged(self):
-        for name in ("S1.judging.json", "S1.judged.json"):
+        for name in ("S1.judging.json", "S1.judged.json", "S1.flipped.json"):
             with self.subTest(name):
                 self.fresh()
                 (self.root / LIVE).mkdir()
@@ -1563,7 +1589,268 @@ class DrillOneVerdictTests(unittest.TestCase):
             deep = [deep]
         with self.assertRaisesRegex(drill.DrillRefused, "nested too deep"):
             drill._publish(self.root, "S1", self.root / LIVE / "S1.not_yet.json", deep)
-        self.assertEqual([p.name for p in (self.root / LIVE).iterdir()], ["S1.begin.json"])
+        self.assertEqual(self.names(), ["S1.begin.json", "S1.flipped.json"])
+
+
+def _s1_row_gone(t):
+    t.edit(BACKLOG, lambda v: {"slices": [r for r in v["slices"] if r["id"] != "S1"]})
+
+
+# what keeps --flipped from proving "the switch is off while S1 is open", one cell per condition, and its message
+NOT_OPEN = {
+    "switch on": (_w(ON, OPENED), r"the switch is not proven off \(N6\)"),
+    "switch unknown": (_all(_w(ON, OPENED), _rm(SIGNOFF)), r"the switch is not proven off \(unknown\)"),
+    "unreadable record": (_bad(CLAIM), "the live state could not be read whole"),
+    "deps done": (lambda t: _dep_state(t, "S1", "done"), "S1 is done in deps.json"),
+    "deps blocked": (lambda t: _dep_state(t, "S1", "blocked"), "S1 is blocked in deps.json"),
+    "deps gone": (lambda t: t.edit(DEPS, lambda v: {**v, "backlog": v["backlog"][1:]}), "S1 is absent in deps.json"),
+    "lane gone": (_w(LANES, {}), "S1 has no lane in lanes.json"),
+    "lane passed": (lambda t: t.edit(LANES, _lane(status="PASS", finished=True)), "the lane of S1 is not open"),
+    "lane blocked": (lambda t: t.edit(LANES, _lane(status="BLOCKED", finished=True)), "the lane of S1 is not open"),
+    "lane finished odd": (lambda t: t.edit(LANES, _lane(finished="true")), "the lane of S1 is not open"),
+}
+NO_PROOF = "no proof that the switch was off while the slice was open"
+FLIPPED = LIVE + "/S1.flipped.json"
+
+
+class DrillFlippedTests(unittest.TestCase):
+    """N6DRILLPACK1FIX4: the third call, between begin and end, is the proof of the moment that the drill is about."""
+    put, edit, fresh = DrillTableEngineTests.put, DrillTableEngineTests.edit, DrillTableEngineTests.fresh
+    end_main, exit_reads = DrillTableEngineTests.end_main, DrillTableEngineTests.exit_reads
+    second_lanes_read = DrillTableEngineTests.second_lanes_read
+    flipped, names = DrillFactTests.flipped, DrillOneVerdictTests.names
+    assert_over = DrillOneVerdictTests.assert_over
+
+    def setUp(self):
+        _off_starts(self)
+
+    def begun(self):
+        """A drill begun on S1 and the switch off, S1 still open: the next flipped succeeds."""
+        self.fresh()
+        drill.live_begin(self.root, "S1")
+        (self.root / ON).unlink()
+
+    def flip_main(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = drill.main(["--live", "--flipped", "--slice", "S1"], root=self.root)
+        return code, out.getvalue(), err.getvalue()
+
+    def assert_flip_refused(self, why):
+        """--flipped refuses by name and changes nothing in the folder of the records."""
+        old = {n: (self.root / LIVE / n).read_bytes() for n in self.names()} if (self.root / LIVE).is_dir() else {}
+        code, out, err = self.flip_main()
+        self.assertEqual((code, out), (2, ""))
+        self.assertRegex(err, "^REFUSED: .*" + why)
+        if old:
+            self.assertEqual({n: (self.root / LIVE / n).read_bytes() for n in self.names()}, old)
+
+    def assert_no_proof(self):
+        """The end of a slice that finished well, without a proof that counts: NOT_YET by name, no receipt, still open."""
+        code, out, _ = self.end_main()
+        res = json.loads(out)
+        self.assertEqual((code, res["verdict"], res["reason"]), (1, "NOT_YET", NO_PROOF))
+        self.assertEqual(json.loads((self.root / LIVE / "S1.not_yet.json").read_bytes())["reason"], NO_PROOF)
+        self.assertFalse((self.root / RECEIPT).exists())
+        self.assertNotEqual(self.exit_reads(), "PASS")
+        self.assertIn("S1.begin.json", self.names())
+
+    def test_f1_a_slice_that_finishes_before_the_flip_is_no_drill(self):
+        self.fresh()
+        drill.live_begin(self.root, "S1")
+        self.edit(LANES, _lane(status="PASS", finished=True))
+        (self.root / ON).unlink()
+        self.assert_flip_refused("nothing written: the lane of S1 is not open")
+        self.assertEqual(self.names(), ["S1.begin.json"])
+        self.assert_no_proof()
+
+    def test_f1_flipped_then_finished_passes_and_names_the_time(self):
+        self.begun()
+        code, out, err = self.flip_main()
+        self.assertEqual((code, err), (0, ""))
+        rec = json.loads((self.root / FLIPPED).read_bytes())
+        self.assertEqual(json.loads(out), rec)
+        begin = json.loads((self.root / LIVE / "S1.begin.json").read_bytes())
+        self.assertEqual(rec, {"kind": "live_flipped", "slice_id": "S1", "root": str(self.root),
+                               "begin_id": begin["id"], "at": rec["at"]})
+        self.edit(LANES, _lane(status="PASS", finished=True))
+        self.assertEqual(self.end_main()[0], 0)
+        self.assertEqual(json.loads((self.root / RECEIPT).read_bytes())["flipped_at"], rec["at"])
+        self.assertEqual(self.exit_reads(), "PASS")
+
+    def test_f1_flipped_refuses_what_proves_nothing_and_can_be_tried_again(self):
+        for cell, (change, why) in NOT_OPEN.items():
+            with self.subTest(cell):
+                self.begun()
+                keep = {rel: (self.root / rel).read_bytes() for rel in (CLAIM, DEPS, LANES, SIGNOFF)}
+                change(self)
+                self.assert_flip_refused("nothing written: " + why)
+                self.assertEqual(self.names(), ["S1.begin.json"])
+                (self.root / ON).unlink(missing_ok=True)
+                for rel, data in keep.items():
+                    (self.root / rel).write_bytes(data)
+                self.assertEqual(self.flip_main()[0], 0)
+
+    def test_f1_every_doubt_of_the_snapshot_refuses(self):
+        self.begun()
+        snap = drill.live_snap(self.root)[0]
+        self.assertEqual(table.not_open(snap, "S1"), "")
+        for field, value in (("unreadable", ["claim.json"]), ("dangling", ["claim.json"]), ("escapes", ["build/n6"]),
+                             ("lanes_differ", True), ("switch", "unknown"), ("switch", "N6")):
+            with self.subTest(field, value=value):
+                self.assertNotEqual(table.not_open({**snap, field: value}, "S1"), "")
+
+    def test_f1_a_flip_during_the_snapshot_is_no_proof(self):
+        self.fresh()
+        drill.live_begin(self.root, "S1")
+
+        def flip(lanes):  # the lanes were read open while the switch was still on; it goes off before the last read
+            (self.root / ON).unlink()
+            return lanes
+        with self.second_lanes_read(flip, nth=0):
+            self.assert_flip_refused(r"the switch is not proven off \(unknown\)")
+
+    def test_f1_flipped_needs_an_open_begin_of_its_own(self):
+        def judged(**lane):
+            self.flipped()
+            self.edit(LANES, _lane(**lane))
+            self.end_main()
+            (self.root / FLIPPED).unlink()  # so that only the judged record can refuse
+            self.edit(LANES, _lane(id=drill.receipt_id("S1"), status=None, finished=False))
+
+        def judging():
+            self.begun()
+            (self.root / LIVE / "S1.begin.json").rename(self.root / LIVE / "S1.judging.json")
+
+        def missing():
+            self.begun()
+            (self.root / LIVE / "S1.begin.json").unlink()
+
+        def foreign():
+            self.begun()
+            self.edit(LIVE + "/S1.begin.json", lambda v: {**v, "root": "C:/other"})
+
+        def no_id():
+            self.begun()
+            self.edit(LIVE + "/S1.begin.json", lambda v: {k: x for k, x in v.items() if k != "id"})
+        for name, state, why in (
+                ("PASS", judged, "S1: already judged PASS"),
+                ("FAIL", lambda: judged(id="deadbeef"), "S1: already judged FAIL"),
+                ("judging", judging, "S1 was being judged"), ("missing", missing, "no usable begin record for S1"),
+                ("never begun", self.fresh, "no usable begin record for S1"),
+                ("foreign", foreign, "no usable begin record for S1"), ("no id", no_id, r"\(it has no id\)")):
+            with self.subTest(name):
+                state()
+                self.assert_flip_refused(why)
+                self.assertFalse((self.root / FLIPPED).exists())
+
+    def test_f1_the_proof_is_written_once(self):
+        self.begun()
+        self.assertEqual(self.flip_main()[0], 0)
+        self.assert_flip_refused(r"S1\.flipped\.json exists and is never written again")
+
+    def test_f1_a_flipped_record_that_does_not_count(self):
+        def older(v):
+            return {**v, "begin_id": "0" * 32}
+        cells = {"older drill": older, "a list": lambda v: [v], "extra key": lambda v: {**v, "more": 1},
+                 "slice": lambda v: {**v, "slice_id": "S2"}, "root": lambda v: {**v, "root": "C:/other"},
+                 "kind": lambda v: {**v, "kind": "live_begin"}, "at int": lambda v: {**v, "at": 5},
+                 "at date": lambda v: {**v, "at": "2026-13-01T00:00:00Z"}, "at short": lambda v: {**v, "at": "2026-1-1T0:0:0Z"},
+                 **{f"no {k}": lambda v, k=k: {n: x for n, x in v.items() if n != k}
+                    for k in ("kind", "slice_id", "root", "begin_id", "at")}}
+        for cell, change in {**cells, "not JSON": None, "absent": None}.items():
+            with self.subTest(cell):
+                self.flipped()
+                if change:
+                    self.edit(FLIPPED, change)
+                else:
+                    (_bad if cell == "not JSON" else _rm)(FLIPPED)(self)
+                self.assert_no_proof()
+
+    def test_f1_a_begin_record_without_an_id_never_passes(self):
+        for value in (None, "", "x" * 32, 7):
+            with self.subTest(value=value):
+                self.flipped()
+                self.edit(LIVE + "/S1.begin.json", lambda v: {**v, "id": value})
+                self.edit(FLIPPED, lambda v: {**v, "begin_id": value})
+                self.assert_no_proof()
+
+    def test_f1_each_begin_has_an_identity_of_its_own(self):
+        ids = []
+        for _ in range(2):
+            self.fresh()
+            ids.append(drill.live_begin(self.root, "S1")["id"])
+        self.assertNotEqual(*ids)
+
+    def test_f1_a_fail_fact_wins_over_the_missing_proof(self):
+        for cell, change in (("claim", _w(CLAIM, {**HELD, "epoch": 2})), ("lane", lambda t: t.edit(LANES, _lane(id="deadbeef")))):
+            with self.subTest(cell):
+                self.flipped()
+                _all(_rm(FLIPPED), change)(self)
+                code, out, _ = self.end_main()
+                self.assertEqual((code, json.loads(out)["verdict"]), (1, "FAIL"))
+                self.assert_over("S1: already judged FAIL")
+
+    def test_f5_a_second_row_closes_the_drill_although_autopilot_is_unreadable(self):
+        for row, clash in (("twice", CLASHES["twice, the first row invalid"]), ("gone", _s1_row_gone)):
+            for cell, bad in AUTO_BAD.items():
+                with self.subTest(row, autopilot=cell):
+                    self.flipped()
+                    before, auto = (self.root / BACKLOG).read_bytes(), self.root / AUTO
+                    was = auto.read_bytes() if auto.exists() else None
+                    _all(clash, bad)(self)
+                    code, out, err = self.end_main()
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertRegex(err, "this drill is over.*S1 stands .*in an unknown number in autopilot.json")
+                    (self.root / BACKLOG).write_bytes(before)  # both files are fine again: the drill stays closed
+                    auto.unlink() if was is None else auto.write_bytes(was)
+                    self.assert_over("S1 was being judged; run a new drill")
+
+    def test_f18_the_snapshot_is_indexed_once(self):
+        self.flipped(_add_s2)
+        begin = json.loads((self.root / LIVE / "S1.begin.json").read_bytes())["before"]
+        end = drill.live_snap(self.root)[0]
+        sids = ["S0", "S1", "S2", "S9"]
+        with mock.patch.object(table, "_facts", wraps=table._facts) as facts:
+            for some in (sids[:1], sids):
+                facts.reset_mock()
+                got = table.classify_all(begin, end, some, "S1")
+                self.assertEqual(facts.call_count, 1)
+        self.assertEqual(got, {s: table.classify({"sid": s, "drilled": s == "S1", "begin": begin, "end": end}) for s in sids})
+        self.assertEqual(table.classify_all(begin, {}, sids, "S1"), {s: ["DT21"] for s in sids})
+        calls = []
+        for more in ((), (_add_s2,)):  # one slice more costs the whole end no index and no check of a snapshot more
+            self.flipped(*more)
+            with mock.patch.object(table, "_facts", wraps=table._facts) as facts, \
+                    mock.patch.object(table, "_snap_ok", wraps=table._snap_ok) as ok:
+                rows = drill.live_end(self.root, "S1")["rows"]
+            self.assertEqual("S2" in rows, bool(more))
+            calls.append((facts.call_count, ok.call_count))
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(calls[0][0], 1)
+
+    def test_f17_a_closed_output_pipe_ends_without_a_traceback(self):
+        code = ("import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('n6_fallback_drill', sys.argv[1])\n"
+                "drill = sys.modules['n6_fallback_drill'] = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(drill)\n"
+                "def live_end(root, sid):\n"
+                "    if sys.argv[2] == 'REFUSED':\n"
+                "        raise drill.DrillRefused('no')\n"
+                "    return {'verdict': sys.argv[2]}\n"
+                "drill.live_end = live_end\n"
+                "raise SystemExit(drill.main(['--live', '--slice', 'S1', '--end'], root=sys.argv[3]))\n")
+        self.fresh()
+        for closed, other, verdict, want in (("stdout", "stderr", "PASS", 0), ("stdout", "stderr", "FAIL", 1),
+                                             ("stderr", "stdout", "REFUSED", 2)):
+            with self.subTest(verdict):
+                r, w = os.pipe()
+                os.close(r)
+                try:
+                    done = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts" / "n6_fallback_drill.py"),
+                                           verdict, str(self.root)], timeout=120, **{closed: w, other: subprocess.PIPE})
+                finally:
+                    os.close(w)
+                self.assertEqual((done.returncode, getattr(done, other)), (want, b""))
 
 
 class RealShapeDrillTests(unittest.TestCase):
@@ -1634,6 +1921,7 @@ class RealShapeDrillTests(unittest.TestCase):
         drill.live_begin(self.root, "S1")
         self.assertLess((self.root / LIVE / "S1.begin.json").stat().st_size, drill.CAP // 2)
         (self.root / ON).unlink()  # the operator's flip; from here the conveyor's records alone tell the end
+        drill.live_flipped(self.root, "S1")
 
     def rest(self):
         """The window after the flip: the conveyor starts the pending slice, the lanes end."""

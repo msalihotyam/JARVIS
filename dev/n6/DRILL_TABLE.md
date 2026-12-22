@@ -96,7 +96,9 @@ not True (F11).
 
 A begin record is judged once. Its name in build/n6/drill_live says where it is:
 <slice>.begin.json (open), <slice>.judging.json (an end has reserved it),
-<slice>.judged.json (closed: verdict, counts and rows).
+<slice>.judged.json (closed: verdict, counts and rows). <slice>.flipped.json is
+written once, by --flipped, and stays beside each of them: it repeats the id of
+its begin record, and only with it can end say PASS.
 
 end works in this order, under the lock:
 
@@ -107,11 +109,14 @@ end works in this order, under the lock:
    verdict, and the begin record gets its name back.
 3. It takes the snapshot, judges and publishes:
 
-- end PASS: the judged record, then the receipt.
+- end PASS: only with the flipped record of this begin; the judged record, then
+  the receipt, which names the time of the flipped record (flipped_at).
 - end FAIL: the judged record first. When there was an older receipt, a PASS
   too, the FAIL record (kind live_failed) then takes its place, so
   n6_phase_exit.drill no longer reads PASS. Without an older receipt nothing is
   created there. The FAIL is also kept as <slice>.failed.json.
+- end without a valid flipped record: a PASS becomes NOT_YET with the reason "no
+  proof that the switch was off while the slice was open"; a FAIL stands.
 - end NOT_YET: proves nothing in either direction; the older receipt and the
   begin record get their names back, and end may run again as often as needed.
   The last one is kept as <slice>.not_yet.json. When the receipt's rename fails,
@@ -121,12 +126,15 @@ end works in this order, under the lock:
 A later end of the same slice refuses "already judged <verdict>", or "was being
 judged; run a new drill" after a run that died, or whose rename back failed.
 Only the names decide that; no other record is read for it. A new drill needs
-another slice, because begin refuses a slice that has any of the three records.
+another slice, because begin refuses a slice that has any of the four records.
 
 end repeats the id check of begin (below), unless the verdict is FAIL, which
-stands whatever the rows say. A second row of an id refuses and closes the
-drill, because that row can go away again; the older receipt is put back. An
-unreadable autopilot.json only refuses: both names are put back.
+stands whatever the rows say. A second row of an id, or no row of the drilled
+slice in backlog.json, refuses and closes the drill, because that state can go
+away again; the older receipt is put back. backlog.json is checked first, so
+what it shows closes the drill also when autopilot.json is unreadable. Only when
+backlog.json is in order does an unreadable autopilot.json just refuse: both
+names are put back.
 
 A write that fails is named on stderr and the others are still tried: the exit
 code is 1 for a FAIL or NOT_YET, and 2 for a PASS without its receipt (run a new
@@ -166,9 +174,10 @@ every other record.
 ## One snapshot, one run at a time
 
 The live state that is judged, and that the begin checks read, comes from one
-snapshot, taken once. PAUSE, N6_OFF_STARTS, autopilot.json and the begin record
-are read beside it under the same lock.
-begin and end each hold build/n6/fallback_drill.lock (pid and time inside) over
+snapshot, taken once. PAUSE, N6_OFF_STARTS, autopilot.json and the begin and
+flipped records are read beside it under the same lock. The switch is read before
+and after the other files of the snapshot; two different answers are "unknown".
+begin, flipped and end each hold build/n6/fallback_drill.lock (pid and time inside) over
 snapshot, judge and publish; a second run is refused and names the holder. A
 stale lock is never removed by itself: check that the pid is gone, then delete
 the file by hand. Deleting the lock of a live run lets a second run in.
@@ -189,15 +198,36 @@ claim.json | end: settled, normal; begin refuses (DT17) | DT12; begin refuses | 
 lease.json | DT12; begin refuses | DT12; begin refuses | own row as claim.json (the conveyor's own manager lease is no slice); begin refuses
 claim_result.json | DT18 unless deps.json says done or blocked; begin refuses (DT17) | DT12; begin refuses | own row, DT21; begin refuses (DT17)
 started markers | DT20; begin refuses | DT09 (malformed name, a begin marker gone), DT12 (an entry that is not a file); begin refuses | DT09
-begin record | end refuses, also when it is already judged or being judged | end refuses, also when it is nested too deep; a malformed baseline inside it is DT21 | end refuses (another drill's record)
+begin record | end and flipped refuse, also when it is already judged or being judged | end and flipped refuse, also when it is nested too deep; a malformed baseline inside it is DT21 | end and flipped refuse (another drill's record)
+flipped record | end: NOT_YET instead of PASS; a FAIL stands | the same | the same (its begin_id is not the id of this begin)
 
 ## Keeping foreign starts out of the window
 
 A lane started between begin and end for a slice outside the baseline, a review
-lane too, ends in NOT_YET (DT09). To avoid it: begin, flip, wait until every
+lane too, ends in NOT_YET (DT09). To avoid it: begin, flip, --flipped, wait until every
 pending baseline slice has started, then set build/conveyor/PAUSE. Set earlier,
 PAUSE also keeps those pending slices from starting.
 
-The drilled slice must still be running when the switch goes off. The time of
-the flip is not recorded: a finish between begin and the flip also counts as
-DT01, and end cannot tell the two apart. Check the lane before the flip.
+## What --flipped proves
+
+The steps are: begin, the operator turns the switch off, --flipped, wait for the
+finish, end.
+
+  python scripts/n6_fallback_drill.py --live --flipped --slice <slice>
+
+--flipped takes one snapshot and writes <slice>.flipped.json only when all of
+this is true:
+
+- the begin record is there and neither judged nor being judged;
+- the switch is proven off (the rule of DT16);
+- every live file could be read, and the slice is not finished by the facts of
+  DT01 and DT02: it is pending or started in deps.json, and its lane is there
+  without a finish.
+
+Anything else refuses by name and writes nothing; run it again as often as
+needed. Run it right after the switch goes off, while the lane still runs: a
+slice that finished before it has no proof, and its drill can no longer PASS.
+No time stamps are compared; the order of the three calls is the proof.
+
+Known limit: the switch may go on and off again between the calls. end proves
+only that it is off at the end.
