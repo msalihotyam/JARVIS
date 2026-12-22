@@ -15,7 +15,6 @@ control and powers up from it on every return (WindowPowerFx).
 from __future__ import annotations
 
 import re
-import time
 import unittest
 
 from tests.test_ui import _APP, UiTestCase, find, pump, tap  # noqa: F401 - the offscreen platform and the application
@@ -27,7 +26,6 @@ from PySide6.QtTest import QSignalSpy  # noqa: E402
 
 FX = QML_DIR / "components" / "WindowPowerFx.qml"
 CAP = 0.58          # click -> minimize (DFWIN: the 520 ms power down + the 60 ms safety margin)
-LATENCY = 0.15      # the event loop under load (the machine is not idle, rule D)
 
 
 def items(node):
@@ -59,6 +57,19 @@ class WindowPowerFxTests(UiTestCase):
         self.assertEqual(1, len(found))
         return found[0]
 
+    def record_call(self, fx):
+        """The effect's state at each minimize call - its own clock, never the wall clock."""
+        run = fx.findChild(QObject, "windowPowerRun")
+        at_call = []
+        QObject.connect(fx, SIGNAL("minimizeNow()"), lambda: at_call.append(
+            (fx.property("phase"), fx.property("t"), fx.property("contentOpacity"), fx.property("shrink"),
+             run.property("running"))))
+        return at_call
+
+    def assert_safety_limit(self, fx) -> None:
+        """The cap on a power down: the safety Timer, the effect + 60 ms."""
+        self.assertEqual(round(CAP * 1000), fx.findChild(QObject, "windowPowerSafety").property("interval"))
+
     def restore(self, root):
         root.setWindowStates(root.windowStates() & ~Qt.WindowState.WindowMinimized)      # what the taskbar does
 
@@ -71,23 +82,15 @@ class WindowPowerFxTests(UiTestCase):
     def test_a_the_minimize_control_powers_down_then_minimizes_once(self) -> None:
         _bridge, root, fx, spy = self.window()
         control = self.minimize_control(root)
-        run = fx.findChild(QObject, "windowPowerRun")
-        # The effect's state at the minimize call - its own clock, not the wall clock (a loaded
-        # CI runner saw 0.195 s of wall time for the 220 ms Qt animation clock).
-        at_call = []
-        QObject.connect(fx, SIGNAL("minimizeNow()"), lambda: at_call.append(
-            (fx.property("phase"), fx.property("t"), fx.property("contentOpacity"), fx.property("shrink"),
-             run.property("running"))))
-        started = time.monotonic()
+        at_call = self.record_call(fx)
         tap(root, control)
         self.assertEqual(("down", True, False, 1), (fx.property("phase"), fx.isVisible(), fx.isEnabled(), fx.property("plays")))
         self.assertEqual(0, spy.count())                                          # not before the effect
+        self.assert_safety_limit(fx)
         tap(root, control)                                                        # a second click while it runs
         self.assertTrue(wait_until(lambda: spy.count() >= 1, 1000))
-        elapsed = time.monotonic() - started
         # The effect ran first: the power-down timeline at its end, the room fully dark, the band shrunk into the core.
         self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)
-        self.assertLessEqual(elapsed, CAP + LATENCY)
         self.assertEqual("Minimized", root.visibility().name)
         pump(700)
         self.assertEqual(1, spy.count())                                          # once, never again from the safety Timer
@@ -152,11 +155,12 @@ class WindowPowerFxTests(UiTestCase):
         _bridge, root, fx, spy = self.window()
         run = fx.findChild(QObject, "windowPowerRun")
         self.assertIsNotNone(run)
-        started = time.monotonic()
+        at_call = self.record_call(fx)
         tap(root, self.minimize_control(root))
         run.setProperty("running", False)                                        # the window not drawn: the timeline stalls
+        self.assert_safety_limit(fx)
         self.assertTrue(wait_until(lambda: spy.count() >= 1, 1000))
-        self.assertLessEqual(time.monotonic() - started, CAP + LATENCY)
+        self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)              # the safety ends it whole
         self.assertEqual("Minimized", root.visibility().name)
         self.restore(root)
         run.setProperty("running", False)
