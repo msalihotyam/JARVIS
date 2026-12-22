@@ -326,6 +326,42 @@ class OwnedCheckTest(unittest.TestCase):
             self.assertEqual(ps.owned_check(spec, "", "scripts/a.py\ntests/test_a.py"), [])
             self.assertEqual(ps.owned_check(spec, "", "scripts/a.py\ntests/test_a.py\n" + LANE_NOTE), [])
 
+    def test_neg_only_an_untouched_owned_line_is_a_reason(self):  # CLREV-PS F1a
+        for line in ("FILES: scripts/a.py, tests/test_a.py", "tests/test_a.py - no change needed", "UNTOUCHED: tests/test_a.py",
+                     "OWNED: tests/test_a.py"):
+            with self.subTest(line):
+                self.assertEqual(ps.owned_check(OWNED_SPEC, line, "scripts/a.py"),
+                                 ["owned, unchanged, no UNTOUCHED OWNED line: tests/test_a.py"])
+
+    def test_neg_other_report_needs_the_conveyor_note(self):  # CLREV-PS F1b
+        for note in ("", " | 3 +++", " (new)", " (lane report)"):
+            with self.subTest(note):
+                self.assertEqual(ps.owned_check(OWNED_LINE, "", "scripts/a.py\ntests/test_a.py\nbuild/reports/OTHER.md" + note),
+                                 ["changed, not owned: build/reports/OTHER.md"])
+
+    def test_neg_reason_must_name_the_whole_path(self):  # CLREV-PS F2
+        spec = "Owned files: scripts/a.py, tests/a.py, CLAUDE.md.\n"
+        missing = [f"owned, unchanged, no UNTOUCHED OWNED line: {p}" for p in ("tests/a.py", "claude.md")]
+        for named in ("jarvis/tests/a.py", "jarvis\\tests\\a.py", "tests/a.pyi", "tests/a.py.json", "xtests/a.py", "docs/CLAUDE.md",
+                      "MYCLAUDE.md", "/tests/a.py", "tests/", "none", ""):
+            with self.subTest(named):
+                self.assertEqual(ps.owned_check(spec, f"UNTOUCHED OWNED: {named} - x", "scripts/a.py"), missing)
+
+    def test_neg_path_in_the_why_is_no_reason(self):
+        for why in (" - same as tests/b.py", " (see tests/b.py)", ": tests/b.py covers it", " \u2014 tests/b.py", "\u2014tests/b.py",
+                    " not created, tests/b.py has it", " (see (x) tests/b.py)", " (tests/b.py covers it", " -- tests/b.py"):
+            with self.subTest(ascii(why)):
+                self.assertEqual(ps.owned_check("Owned files: tests/a.py, tests/b.py\n", "UNTOUCHED OWNED: tests/a.py" + why, ""),
+                                 ["owned, unchanged, no UNTOUCHED OWNED line: tests/b.py"])
+
+    def test_reason_line_forms(self):
+        spec = "Owned files: tests/a.py, dev/pack/, tests/x*.py\n"
+        for named in ("tests/a.py, dev/pack/, tests/x*.py - why", "tests/a.py (why), dev/pack/* (why), tests/x*.py",
+                      "`tests\\A.py`; ./dev/pack/ and tests/x*.py: why", "tests/a.py,dev/pack/,tests/x*.py\u2014why",
+                      "** tests/a.py dev/pack/ ve tests/x*.py not created (why)", " - tests/a.py, dev/pack/, tests/x*.py."):
+            with self.subTest(ascii(named)):
+                self.assertEqual(ps.owned_check(spec, "- UNTOUCHED OWNED:" + named, ""), [])
+
     def test_unknown_owned_list_changes_nothing(self):
         for spec in ("spec", "Owned files: none.", "Owned files:\nscripts/a.py", SECRET):
             self.assertIsNone(ps.owned_check(spec, "", "scripts/z.py"))
@@ -417,6 +453,42 @@ class OwnedParseTest(unittest.TestCase):
         self.assertEqual(ps._owned(spec)[0], {"scripts/a.py": False, "tests/test_a.py": True,
                                               "docs/b.md": True, "claude.md": False})
         self.assertEqual(ps.owned_check(spec, "", "scripts\\A.py\nCLAUDE.md"), [])  # backslash and case
+
+    def test_impact_mark_inside_a_longer_bracket(self):  # CLREV-PS F3
+        for note in ("(impact)", "(impact, new)", "(new, impact)", "(impact; conveyor)", "( Impact )", "(new)(impact)",
+                     "(new) (impact)", "(new; impact, conveyor)"):
+            for gap in (" ", ""):
+                with self.subTest(note + gap):
+                    spec = f"Owned files: scripts/a.py, tests/b.py{gap}{note}, tests/c.py.\n"
+                    self.assertEqual(ps._owned(spec)[0], {"scripts/a.py": False, "tests/b.py": True, "tests/c.py": False})
+
+    def test_neg_bracket_without_an_impact_item_marks_nothing(self):
+        for note in ("(new)", "(no impact)", "(no-impact)", "(impactful)", "(impact unknown)", "(not an impact, new)",
+                     "impact", "(new), impact", "(impact"):  # an unclosed bracket is no mark
+            with self.subTest(note):
+                self.assertEqual(ps._owned(f"Owned files: scripts/a.py, tests/b.py {note}\n")[0],
+                                 {"scripts/a.py": False, "tests/b.py": False})
+
+    def test_neg_bracket_inside_a_path_never_splits_it(self):  # a split "dev/(x)/y.py" would own all of dev/
+        for path in ("dev/(x)/y.py", "dev/(impact)/y.py", "docs/foo(1).md", "docs/foo(impact).md", "dev/x(impact)/y.py",
+                     "dev\\(impact)\\y.py", "dev/(impact)y.py"):
+            with self.subTest(path):
+                spec = f"Owned files: scripts/a.py, {path}\n"
+                self.assertEqual(ps._owned(spec)[0], {"scripts/a.py": False, path.replace("\\", "/"): False})
+                self.assertEqual(ps.owned_check(spec, "", f"scripts/a.py\n{path}\ndev/evil.py"), ["changed, not owned: dev/evil.py"])
+
+    def test_neg_bracket_right_after_a_slash_is_no_mark(self):  # "dev/" + a mark would own all of dev/
+        spec = "Owned files: scripts/a.py, dev/(impact)\n"
+        self.assertNotIn("dev/*", ps._owned(spec)[0])
+        self.assertIn("changed, not owned: dev/evil.py", ps.owned_check(spec, "", "scripts/a.py\ndev/evil.py"))
+
+    def test_neg_bracket_naming_a_path_marks_nothing(self):
+        self.assertEqual(ps._owned("Owned files: scripts/a.py (tests/b.py, impact)\n")[0],
+                         {"scripts/a.py": False, "tests/b.py": False})
+
+    def test_path_inside_a_bracket_is_owned(self):
+        self.assertEqual(ps._owned("Owned files: scripts/a.py (with tests/b.py, new), tests/c.py\n")[0],
+                         {"scripts/a.py": False, "tests/b.py": False, "tests/c.py": False})
 
     def test_directory_and_glob_entries(self):
         spec = "Owned files: dev/face_pack/, tests/test_x*.py, `./scripts/a.py`, .claude/settings.json.\n"

@@ -6,6 +6,7 @@ reads no environment. No public function raises; any fault is Refused / Skipped,
 
 import fnmatch
 import json
+import re
 import threading
 from collections import Counter
 from dataclasses import dataclass
@@ -108,6 +109,17 @@ def _owned_token(tok):
     return p if "/" not in p and suffix in _ROOT_SUFFIXES else ""
 
 
+# a "(...)" note; brackets inside a path ("dev/(x)/y.py", "a(1).md") are part of the path
+_BRACKET = re.compile(r"(?<![/\\])\(([^()]*)\)(?!\.?\w|[/\\])")
+
+
+def _impact_mark(m):
+    """" (impact) " for a note with the whole item impact: "(new, impact)", never "(no impact)" or one naming a path.
+    Any other note is only split off its path: "a.py(new)" is a.py."""
+    items = [x.strip() for x in re.split("[,;]", m[1])]
+    return " (impact) " if "impact" in items and not any(map(_owned_token, m[1].split())) else " " + m[0]
+
+
 def _owned(spec_text):
     """(required, optional) from the spec's "Owned files:" line (or the indented lines under it), or None when
     there is no such list or it names no path. required is {pattern: marked "(impact)"}; every path-like token
@@ -126,8 +138,8 @@ def _owned(spec_text):
         text = " ".join(parts).lower().split("anything else")[0]
         own, _, grant = text.partition("stack-only grant")
         required, last = {}, None
-        for tok in own.split():
-            if "(impact)" in tok and last:
+        for tok in _BRACKET.sub(_impact_mark, own).split():
+            if tok == "(impact)" and last:
                 required[last] = True
             p = _owned_token(tok)
             if p:
@@ -149,6 +161,20 @@ def _owned_match(path, pattern):
     return path.count("/") == pattern.count("/") and fnmatch.fnmatchcase(path, pattern)
 
 
+def _reason_paths(line):
+    """The paths an "UNTOUCHED OWNED: <path>[, <path>] - <why>" line names, as _owned_token patterns: the leading run
+    only. The first other word, a dash or a ": " starts the why, and "a.py - same as b.py" is no reason for b.py."""
+    text = re.sub(r"\([^()]*\)", " ", line.partition("UNTOUCHED OWNED:")[2]).split("(")[0].lstrip(" *-")
+    paths = set()
+    for word in re.split(r"[\s,;]+", re.split(r":\s|[–—]", text)[0]):
+        p = _owned_token(word)
+        if p:
+            paths.add(p)
+        elif word not in ("and", "ve"):
+            break
+    return paths
+
+
 def owned_check(spec_text, report_text, diff_stat):
     """Check 3 done deterministically (PRESCREENIMPACT1): a list of problems ([] when it holds), or None when
     the spec has no owned list. A changed file outside the list is a problem; an unchanged owned file is one
@@ -161,14 +187,14 @@ def owned_check(spec_text, report_text, diff_stat):
     # a git summary line (" 3 files changed, ...") starts with a number; a conveyor note " (...)" is dropped by _path
     changed = {_path(x) for x in diff_stat.splitlines() if _path(x) and not _path(x).isdigit()
                and not ("(lane report;" in x and _is_report(_path(x).lower()))}
-    reasons = [x.replace("\\", "/").lower() for x in report_text.splitlines() if "UNTOUCHED OWNED:" in x]
+    reasons = {p for x in report_text.splitlines() for p in _reason_paths(x)}
     patterns = set(required) | optional
     problems = [f"changed, not owned: {c}" for c in sorted(changed)
                 if not any(_owned_match(c.lower(), p) for p in patterns)]
     for p, impact in required.items():
         if impact or _is_report(p):
             continue
-        if any(_owned_match(c.lower(), p) for c in changed) or any(p in x for x in reasons):
+        if p in reasons or any(_owned_match(c.lower(), p) for c in changed):
             continue
         problems.append(f"owned, unchanged, no UNTOUCHED OWNED line: {p}")
     return problems
