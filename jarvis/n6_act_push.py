@@ -38,6 +38,7 @@ from jarvis.work_checks import _drain, _spawn_owned
 
 GROUP = "R19R20"
 _TIMEOUT_S = 60.0
+_VERIFY_S = 180.0  # for verify-pack, which reads every object of the source
 _REAP_S = 30.0  # after the kill: only for the handles to settle
 _CAP = 16 * 1024 * 1024
 _MAX_ENTRIES = 10_000  # files and folders in one git directory; a --no-local clone has one pack
@@ -45,6 +46,8 @@ _RUNNING_REPO = Path(__file__).resolve().parents[1]
 _SHA = "[0-9a-f]{40}"
 _SHA_RE = re.compile(_SHA)
 _DRIVE = re.compile("[A-Za-z]:")
+_PACK_FILE = re.compile(rf"(pack-{_SHA})\.(pack|idx|rev)")
+_MAIN_LINE = re.compile(rf"{_SHA}\trefs/heads/main")
 _REMOTE = r"(?!-)[^\r\n]+"  # never an option in the remote's place
 # Every git call push_main makes; one pattern per argument, nothing else runs.
 _SHAPES = (
@@ -63,12 +66,14 @@ _PINS = tuple(x for pin in (
     # The gate's own fetch adds a pack, never the loose files _refuse_links refuses in the source.
     "fetch.unpackLimit=1", "transfer.unpackLimit=1",
     # The graph file can name other parents than the commits do, like a graft.
-    "core.commitGraph=false") for x in ("-c", pin))
+    "core.commitGraph=false",
+    # A .rev file is a second statement about where objects lie in a pack.
+    "pack.readReverseIndex=false") for x in ("-c", pin))
 # The only config keys a repository may hold: what init and clone write, and keys that
 # move nothing. Any other key can name another remote, store or work tree to write to.
 _CONFIG_KEY = re.compile(
     r"core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|symlinks|precomposeunicode)"
-    r"|remote\.[^/\\]+\.(?:url|fetch)|branch\..+\.(?:remote|merge)|user\.(?:name|email)|receive\.hiderefs"
+    r"|remote\.[^/\\]+\.(?:url|fetch)|branch\..+\.(?:remote|merge)|user\.(?:name|email)"
     r"|push\.(?:followtags|gpgsign|recursesubmodules)|log\.showsignature")
 
 
@@ -115,7 +120,7 @@ def _spawn(root: Path, cwd: Path, args: tuple[str, ...]) -> tuple[int, str]:
     try:
         for reader in readers:
             reader.start()
-        rc = popen.wait(timeout=_TIMEOUT_S)
+        rc = popen.wait(timeout=_VERIFY_S if "verify-pack" in args else _TIMEOUT_S)
     finally:  # closing the job kills the whole tree, so the pipes end too
         owned_process._kernel32.CloseHandle(ctypes.c_void_p(job))
     popen.wait(timeout=_REAP_S)
@@ -216,8 +221,39 @@ def _ask_git(root: Path, found: Path) -> None:
         raise GitUnavailable("repository is outside the temp root or git does not accept it")
 
 
-def _push(root: Path, local: Path, remote: Path, sha: str) -> tuple[int, str]:
-    """Push exactly the commit ``sha`` to remote main and believe only what the remote shows after it."""
+def _check_packs(root: Path, local: Path, checked: dict[str, list[tuple[str, int, int]]]) -> None:
+    """Have git compute every object id of the source from the pack content, before any object is read.
+
+    Git believes a pack index, so a changed one could show the gate other bytes
+    than the sha names. ``checked`` holds the pack listing that already passed:
+    only a new name, size or change time leads to a second check. A rewrite that
+    keeps all three needs a second program in the root: accepted limit (22 Dec 2026).
+    """
+    objects = local / "objects"
+    if any((objects / "info" / name).exists() for name in ("commit-graph", "commit-graphs")):
+        raise GitUnavailable("the source holds a commit-graph")
+    found, listing = set(), []
+    for path in sorted((objects / "pack").iterdir()):
+        name = _PACK_FILE.fullmatch(path.name)
+        if not name or not path.is_file():
+            raise GitUnavailable("the source holds another file than packs: " + path.name)
+        info = path.lstat()  # not from the folder listing, which can lag
+        found.add(name.groups())
+        listing.append((path.name, info.st_size, info.st_mtime_ns))
+    stems = sorted({stem for stem, _ in found})
+    if any((stem, kind) not in found for stem in stems for kind in ("pack", "idx")):
+        raise GitUnavailable("the source holds a pack without its index or an index without its pack")
+    if stems and checked.get(str(local)) != listing:
+        if _spawn(root, local, (f"--git-dir={local}", "verify-pack", *(f"objects/pack/{stem}.idx" for stem in stems)))[0]:
+            raise GitUnavailable("a pack of the source does not hold what its index says")
+        checked[str(local)] = listing
+
+
+def _push(root: Path, local: Path, remote: Path, sha: str, sent: list[bool]) -> tuple[int, str]:
+    """Push exactly the commit ``sha`` to remote main and believe only what the remote shows after it.
+
+    ``sent`` is filled directly before git is told to push.
+    """
     at = f"--git-dir={local}"
     rc, refs = _spawn(root, local, (at, "for-each-ref", "--format=%(refname)"))
     if rc != 0 or any(_SHA_RE.fullmatch(name) for name in refs.lower().replace("\n", "/").split("/")):
@@ -225,19 +261,24 @@ def _push(root: Path, local: Path, remote: Path, sha: str) -> tuple[int, str]:
     if _spawn(root, local, (at, "cat-file", "-t", sha)) != (0, "commit"):
         raise NothingSent("the approved sha is not a commit")
     look = (at, "ls-remote", str(remote), "refs/heads/main")
-    # Without this ref, git would move another one that only ends in its name. ls-remote lists those too.
+    # ls-remote also lists every ref that only ends in this name, and git could move that one instead.
     seen, shown = _spawn(root, local, look)
-    if seen != 0 or sum(bool(re.fullmatch(rf"{_SHA}\trefs/heads/main", line)) for line in shown.split("\n")) != 1:
-        raise NothingSent("remote has no refs/heads/main")
+    if seen != 0 or not _MAIN_LINE.fullmatch(shown):
+        raise NothingSent("remote does not show refs/heads/main and no other ref with that ending")
+    # The disk ignores case: git would write main into the file of a ref named MAIN.
+    rc, refs = _spawn(root, remote, (f"--git-dir={remote}", "for-each-ref", "--format=%(refname)"))
+    if rc != 0 or any(name.lower() == "refs/heads/main" != name for name in refs.split("\n")):
+        raise NothingSent("a remote ref differs from refs/heads/main only in case")
     # Git drops -c for the receiving side, so the remote's own hooks are switched off there.
     receive = f"git -c core.hooksPath={shlex.quote(str(remote / 'HEAD' / 'none'))} receive-pack"
     # An object expression, never a ref name: git takes a bare sha for a branch of that name first.
+    sent.append(True)
     rc, out = _spawn(root, local, (at, "push", f"--receive-pack={receive}", str(remote),
                                    f"{sha}^{{commit}}:refs/heads/main"))
     if rc != 0:
         return rc, out
     seen, shown = _spawn(root, local, look)
-    if seen != 0 or f"{sha}\trefs/heads/main" not in shown.split("\n"):
+    if seen != 0 or shown != f"{sha}\trefs/heads/main":
         raise NotPushed("remote main does not show the approved commit")
     return rc, out
 
@@ -247,15 +288,19 @@ def temp_git(root: Path) -> Git:
 
     ``root``, the repository and the remote are paths on a local drive with no link
     in any part. A worktree checkout (its .git is a file) is refused, and so is a
-    repository with loose objects: make it with ``git clone --no-local``, which
-    computes every object id from the content.
+    source repository with loose objects: make it with ``git clone --no-local``.
+    Before the first read, and again when its packs changed, git computes every
+    object id of the source from the content.
 
     Making it does no work. The runner raises only ``GitUnavailable`` (the ``Git``
     contract): on a call push_main never makes, a path outside ``root``, a
     timeout or too much output. push_main turns that into a blocked verdict.
     """
 
+    checked: dict[str, list[tuple[str, int, int]]] = {}  # by name: Path keys fold case
+
     def run(cwd: Path, *args: str) -> tuple[int, str]:
+        sent: list[bool] = []
         try:
             if not _shape_ok(args):
                 raise GitUnavailable("not a push_main git call")
@@ -265,19 +310,24 @@ def temp_git(root: Path) -> Git:
             local = _git_dir(base, cwd, source=True)
             remote = _git_dir(base, Path(args[-2])) if args[0] in ("fetch", "push") else None
             _ask_git(base, local)  # the first git start, after every look at both folders
+            _check_packs(base, local, checked)
             if remote:
                 _ask_git(base, remote)
                 # Git would move the ref main points to, and ls-remote would still show main with the commit.
                 if _spawn(base, remote, (f"--git-dir={remote}", "symbolic-ref", "-q", "refs/heads/main"))[0] != 1:
                     raise GitUnavailable("remote main is a symbolic ref")
                 if args[0] == "push":
-                    return _push(base, local, remote, args[-1].partition(":")[0])
+                    return _push(base, local, remote, args[-1].partition(":")[0], sent)
                 args = (*args[:-2], str(remote), args[-1])
+            if args[0] == "diff-tree":  # a .gitmodules can tell git to leave a submodule entry out of the list
+                args = (args[0], "--ignore-submodules=none", *args[1:])
             return _spawn(base, local, (f"--git-dir={local}", *args))
-        except GitUnavailable:
+        except NotPushed:
             raise
         except Exception as exc:  # timeout, spawn refusal, missing path: one type for the caller
-            raise GitUnavailable(type(exc).__name__) from exc
+            why = str(exc) if isinstance(exc, GitUnavailable) else type(exc).__name__
+            # A push that failed before git was told to push moved nothing, so act() may release the claim.
+            raise (NothingSent if args[:1] == ("push",) and not sent else GitUnavailable)(why) from exc
 
     return run
 
@@ -298,6 +348,8 @@ def act(candidate: object, taken_over: Callable[[str], object], claims: object, 
         return Act("refused", "candidate_not_a_sha")
     try:
         claim, release = claims.claim, claims.release  # type: ignore[attr-defined]
+        if not callable(claim) or not callable(release):
+            return Act("refused", "claim_failed", candidate)
         claimed = claim(candidate)
     except Exception:  # noqa: BLE001 - it may have been taken; never act on a maybe
         return Act("refused", "claim_failed", candidate)
