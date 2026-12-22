@@ -162,7 +162,7 @@ class NamedTests(Base):
 
     def test_neg_doubled_event_fails(self):
         def redoes_everything(group, copy, ledger):
-            events, _ = drill._events(copy.read_bytes(), PORT)
+            events = drill._events(drill._rows(copy), PORT)
             drill._mark(ledger, [(eid, "conveyor", "done") for eid in events])
         with mock.patch.object(drill, "_conveyor_run", redoes_everything):
             self.fails_with(lost=0, doubled=3)
@@ -328,7 +328,7 @@ class NamedTests(Base):
                 lines += rng.choice(([event(eid), event(eid, OTHER)], [event(eid, UNKNOWN)]))
             lines += rng.choices(("{", "[]", "5", '{"event_id": 5}', "\u00a0", '{"event_id": "g0", "inp',
                                   json.dumps({**json.loads(event("g0")), "note": 1})), k=torn)
-            lines += ["", " \t\r", event("g0", {}, "reader")]
+            lines.append(event("g0", {}, "reader"))
             rng.shuffle(lines)
             self.fill(lines)
             result = self.run_drill()
@@ -391,13 +391,12 @@ class NamedTests(Base):
             with self.subTest(value):
                 self.assertEqual(self.run_drill().receipt["lost"], lost)
 
-    def test_neg_unicode_blank_line_is_lost(self):
-        for blank in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\x85", "\xa0", "\u2028", "\u3000"):
+    def test_neg_blank_line_is_lost(self):
+        for blank in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\x85", "\xa0", "\u2028", "\u3000",
+                      "", " ", "\t", "\r", " \t\r"):
             self.fill([*clean(), blank])
             with self.subTest(blank=blank):
                 self.fails_with(lost=1, doubled=0)
-        self.fill([*clean(), "", " ", "\t", "\r", " \t\r"])
-        self.assertEqual(self.run_drill().receipt, RECEIPT)
 
     def test_neg_str_enum_and_userstring_group_refused(self):
         class Name(str, Enum):
@@ -456,8 +455,8 @@ class InboxTests(Base):
         self.fill([*clean(), blank, blank])
         self.fails_with(lost=2, doubled=0)
 
-    def test_repeats_blank_lines_and_other_groups_are_not_counted(self):
-        self.fill([*clean(), event("e0"), respaced("e1"), "", "  ", event("r1", {}, "reader")])
+    def test_repeats_and_other_groups_are_not_counted(self):
+        self.fill([*clean(), event("e0"), respaced("e1"), event("r1", {}, "reader")])
         result = self.run_drill()
         self.assertEqual((result.receipt, result.n6 + result.conveyor), (RECEIPT, 6))
 
@@ -511,10 +510,10 @@ class InboxTests(Base):
 
     def test_a_long_id_in_a_torn_line_does_not_cost_many_times_its_size(self):
         size = 2 ** 20
-        line = b'{"event_id": "' + b"a" * size + b'", "origin'
+        line = b'{"event_id": "' + b"a" * size + b'", "origin\n'
         tracemalloc.start()
         try:
-            self.assertEqual(drill._events(line, PORT), ({}, [1]))
+            self.assertEqual(drill._bad_lines(line, PORT), [1])
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
@@ -589,13 +588,20 @@ class FolderAndReceiptTests(Base):
 
         def play(*args):
             counts = real(*args)
-            self.swap(self.receipts, link)
-            self.theirs()  # old enough for a takeover, which would delete it
+            if os.name == "nt":  # the lock is held during the replay, and an open file keeps its folder
+                self.assertRaises(PermissionError, self.swap, self.receipts, link)
+            else:
+                self.swap(self.receipts, link)
+                self.theirs()
             return counts
         with mock.patch.object(drill, "_play", play):
-            self.refused(self.run_drill(), "its folder was swapped")
-        self.assertEqual(list(self.receipts.iterdir()), [old])
-        self.assertEqual(old.read_bytes(), b"theirs")
+            result = self.run_drill()
+        if os.name == "nt":
+            self.assertEqual((result.receipt, list(self.receipts.iterdir())), (RECEIPT, [self.target]))
+        else:
+            self.refused(result, "the receipt folder was swapped")
+            self.assertEqual(list(self.receipts.iterdir()), [old])
+            self.assertEqual(old.read_bytes(), b"theirs")
 
     def test_neg_receipt_folder_swapped_during_the_replay(self):
         self.swapped_during_the_replay(link=False)
@@ -678,16 +684,16 @@ class FolderAndReceiptTests(Base):
                 self.assertEqual([file.name for file in (here / "drills").iterdir()], [self.target.name])
                 self.assertEqual({file.name: file.read_bytes() for file in (there / "drills").iterdir()}, before)
 
-    def test_neg_receipt_folder_gone_before_the_write(self):
+    def test_neg_receipt_folder_cannot_go_during_the_replay(self):
         real = drill._play
 
         def play(*args):
             counts = real(*args)
-            self.receipts.rmdir()
+            self.assertRaises(OSError, self.receipts.rmdir)  # the held lock is in it
             return counts
         with mock.patch.object(drill, "_play", play):
-            self.refused(self.run_drill(), "receipt not written: FileNotFoundError")
-        self.assertFalse(self.receipts.exists())
+            self.assertEqual(self.run_drill().receipt, RECEIPT)
+        self.assertEqual(self.on_disk(), RECEIPT)
 
     def test_neg_root_swapped_while_the_inbox_is_read(self):
         real, before = drill._hold, self.root.with_name("before")
@@ -827,7 +833,8 @@ class LockTests(Base):
             self.left_over()
         with mock.patch.object(drill.os, "unlink", another_dead_writer):
             self.refused(self.live_at(FakeTime(wall=1061.0)), "is taken")
-        self.assertEqual(calls, [self.lock])
+        self.assertEqual([path.name.rpartition(".")[0] for path in calls], [self.lock.name])  # moved aside first
+        self.assertEqual(list(self.receipts.iterdir()), [self.lock])
 
     def test_a_held_lock_is_not_taken_over_however_old(self):
         handle = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -947,7 +954,76 @@ class DoubtfulInboxTests(Base):
         self.nothing_replayed([*clean(2), "{", "[]"], first=3, lost=2)
 
     def test_blank_lines_count_for_the_line_number(self):
-        self.nothing_replayed(["", " \t\r", *clean(), "", "{", "", "{"], first=10, lost=2)
+        self.nothing_replayed(["", " \t\r", *clean(), "", "{", "", "{"], first=1, lost=6)
+
+    def test_neg_line_the_readers_may_split_otherwise_is_unreadable(self):
+        row = event("e6")
+        odd = {"CR between tokens": row.replace(": ", ":\r", 1), "CR CR LF": row + "\r\r",
+               "CR before": "\r" + row, "tab between tokens": row.replace(": ", ":\t", 1),
+               "BOM": "\ufeff" + row, "blank": "", "blank CRLF": "\r", "spaces": "  ", "tab": "\t",
+               **{f"U+{ord(c):04X} in a text": row.replace("live", f"li{c}ve")
+                  for c in "\u2028\u2029\x85\xa0\xe9\x00\x0b\x0c\x1c\x1d\x1e\x7f\udcff"}}
+        for name, line in odd.items():
+            for at in (0, 3, 6):
+                with self.subTest(name, at=at):
+                    self.nothing_replayed([*clean()[:at], line, *clean()[at:]], first=at + 1)
+
+    def test_neg_only_printable_ascii_may_stand_in_a_line(self):
+        head, tail = event("e0").encode().split(b"live")
+        passed = [byte for byte in range(256)
+                  if not drill._bad_lines(head + b"li" + bytes([byte]) + b"ve" + tail + b"\n", PORT)]
+        self.assertEqual(passed, [byte for byte in range(0x20, 0x7F) if byte not in b'"\\'])
+
+    def test_neg_a_tail_without_its_line_end_is_unreadable(self):
+        for tail in (" \t", " ", "\t", "\r", "\x00", "\x1a", "\ufeff"):
+            with self.subTest(tail=tail):
+                self.nothing_replayed([*clean(), tail], first=7, end="")
+
+    def test_neg_an_inbox_in_another_encoding_is_unreadable(self):
+        text = "\n".join(clean()) + "\n"
+        for name in ("utf-16", "utf-16-le", "utf-32-le"):
+            with self.subTest(name):
+                raw = text.encode(name).decode("utf-8", "surrogateescape")
+                self.nothing_replayed([raw], first=1, lost=7, end="")
+
+    def test_crlf_and_mixed_line_ends_pass(self):
+        for ends in (("\r\n",) * 6, ("\r\n", "\n") * 3):
+            self.inbox.write_bytes("".join(map("".join, zip(clean(), ends, strict=True))).encode())
+            with self.subTest(ends=ends):
+                self.assertEqual(self.run_drill().receipt, RECEIPT)
+
+    def test_neg_a_reader_that_gives_other_rows_than_there_are_lines_is_a_refusal(self):
+        real = drill._jsonl
+        for name, reader, count in (("drops", lambda path: real(path)[1:], 5),
+                                    ("doubles", lambda path: real(path) + real(path)[:1], 7),
+                                    ("cannot read", lambda path: [], 0)):
+            with self.subTest(name), mock.patch.object(drill, "_jsonl", reader):
+                self.refused_empty(self.run_drill(), f"N6 reads {count} rows from 6 lines")
+
+    def test_neg_a_second_rehearsal_is_refused_from_before_the_inbox_is_opened(self):
+        real, lock, inner = drill._hold, self.receipts / f"{GROUP}.lock", []
+
+        def held(*args):
+            if not inner:
+                inner.append(lock.exists())
+                inner.append(self.run_drill())
+            return real(*args)
+        with mock.patch.object(drill, "_hold", held), mock.patch.object(drill, "time", FakeTime()):
+            self.assertEqual(self.run_drill().receipt, RECEIPT)
+        self.assertIs(inner[0], True)
+        self.refused(inner[1], "is taken")
+        self.assertEqual(list(self.receipts.iterdir()), [self.target])
+
+    def test_neg_an_inbox_replaced_while_waiting_for_the_lock_is_refused(self):
+        real = drill._take_lock
+
+        def replaced(*args):
+            other = self.top / "other.jsonl"
+            other.write_bytes(self.inbox.read_bytes())
+            os.replace(other, self.inbox)
+            return real(*args)
+        with mock.patch.object(drill, "_take_lock", replaced):
+            self.refused_empty(self.run_drill(), "not a readable plain file")
 
     def test_neg_link_above_the_inbox_that_goes_away_does_not_free_the_file(self):
         real, good = drill._own_file, self.inbox.read_bytes()
@@ -968,23 +1044,66 @@ class DoubtfulInboxTests(Base):
             path.unlink(missing_ok=True)
 
     def test_neg_lock_that_became_the_inbox_is_not_taken_over(self):
-        play, unlink = drill._play, os.unlink
+        take, unlink, rename = drill._take_lock, os.unlink, os.rename
         good, lock, gone = self.inbox.read_bytes(), self.receipts / f"{GROUP}.lock", []
 
-        def linked(*args):
-            counts = play(*args)
+        def linked(*args):  # after the first check, before the lock is taken
             os.link(self.inbox, lock)
             os.utime(lock, (1000, 1000))
-            return counts
+            return take(*args)
 
         def spy(path, *args, **kw):
             gone.append(Path(path))
             return unlink(path, *args, **kw)
-        with mock.patch.object(drill, "_play", linked), mock.patch.object(drill.os, "unlink", spy):
+
+        def moved(path, *args, **kw):
+            gone.append(Path(path))
+            return rename(path, *args, **kw)
+        with mock.patch.object(drill, "_take_lock", linked), mock.patch.object(drill.os, "unlink", spy), \
+                mock.patch.object(drill.os, "rename", moved):
             self.refused(self.run_drill(), "is the inbox")
-        self.assertNotIn(lock, gone)  # on Windows the open inbox alone would hide a missing check
+        self.assertNotIn(lock, gone)  # neither deleted nor moved, not even for a moment
         self.assertEqual((self.inbox.read_bytes(), lock.read_bytes()), (good, good))
         self.assertFalse(self.target.exists())
+
+    def test_neg_inbox_renamed_to_a_left_over_lock_after_its_check_is_not_deleted(self):
+        good, lock = self.inbox.read_bytes(), self.receipts / f"{GROUP}.lock"
+        lock.write_bytes(b"")
+        os.utime(self.inbox, (1000, 1000))
+        os.utime(lock, (1000, 1000))
+
+        def after_a_swap(call):
+            def swapped(path, *args, **kw):
+                if Path(path) == lock and self.inbox.exists():
+                    os.replace(self.inbox, lock)
+                return call(path, *args, **kw)
+            return swapped
+        with mock.patch.object(drill.os, "unlink", after_a_swap(os.unlink)), \
+                mock.patch.object(drill.os, "rename", after_a_swap(os.rename)):
+            self.refused(self.run_drill(), "is the inbox")
+        self.assertFalse(self.inbox.exists())
+        self.assertEqual([*self.receipts.iterdir()], [lock])
+        self.assertEqual(lock.read_bytes(), good)
+
+    def test_an_event_that_arrives_after_the_read_is_not_part_of_the_drill(self):
+        alone, folder = self.run_drill(), drill._folder
+        late = {**json.loads(clean()[0]), "event_id": "late"}
+
+        def arrives(path):
+            if path == self.root:  # the last step before the rows are read
+                with open(self.inbox, "ab") as inbox:
+                    inbox.write(json.dumps(late).encode("ascii") + b"\n")
+            return folder(path)
+        with mock.patch.object(drill, "_folder", arrives):
+            self.assertEqual(self.run_drill(), alone)
+        self.assertIn(b'"late"', self.inbox.read_bytes())
+
+    def test_neg_unreadable_line_has_its_receipt_without_a_root(self):
+        self.assertTrue(self.run_drill().receipt["passed"])
+        self.fill([*clean(), "{"])
+        got = self.run_drill(root=self.root / "gone")
+        self.assertEqual((got.reason, got.receipt["passed"]), ("unreadable line 7", False))
+        self.assertEqual(self.on_disk(), got.receipt)
 
     def test_neg_receipt_that_became_the_inbox_is_not_replaced(self):
         old_kind, wrote = drill._old_kind, []
