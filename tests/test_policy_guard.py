@@ -10,10 +10,12 @@ so every spelling Win32 accepts for the live file - and any it cannot decide - i
 """
 
 import builtins
+import functools
 import io
 import os
 import sqlite3
 import tempfile
+import types
 import unittest
 import warnings
 from pathlib import Path
@@ -37,7 +39,7 @@ def touch(path) -> None:  # type: ignore[no-untyped-def]
     os.close(os.open(path, os.O_CREAT | os.O_WRONLY))
 
 
-class PolicyGuardTests(unittest.TestCase):
+class PolicyGuardBase(unittest.TestCase):
     def require_installed(self) -> None:
         # Fail BEFORE any call can reach a path when the guard is missing.
         for function in (sqlite3.connect, builtins.open, io.open):
@@ -60,6 +62,8 @@ class PolicyGuardTests(unittest.TestCase):
         self.assertTrue(tests._is_live(live), "the stand-in path must be configured as live")
         return live
 
+
+class PolicyGuardTests(PolicyGuardBase):
     def assert_refused(self, spelling, uri: bool = False) -> None:  # type: ignore[no-untyped-def]
         with self.subTest(spelling=spelling):
             self.assertTrue(tests._is_live(spelling))
@@ -424,6 +428,195 @@ class PolicyGuardTests(unittest.TestCase):
                     call()
         self.assertFalse(safe.exists())
         sqlite3.connect(":memory:", factory=sqlite3.Connection).close()  # the default factory is fine
+
+
+class TempfileOpenerTests(PolicyGuardBase):
+    """TESTOPENER1: the opener of tempfile.NamedTemporaryFile, and only that one, is accepted."""
+
+    def genuine(self, **arguments):  # type: ignore[no-untyped-def]
+        # The opener NamedTemporaryFile itself makes for these arguments, caught before any open.
+        caught = []
+
+        class Caught(Exception):
+            pass
+
+        def catch(*args, **kwargs):  # type: ignore[no-untyped-def]
+            caught.append(kwargs["opener"])
+            raise Caught
+
+        with mock.patch.object(io, "open", catch), self.assertRaises(Caught):
+            tempfile.NamedTemporaryFile(**arguments)
+        return caught[0]
+
+    def assert_opener_refused(self, folder: Path, **arguments) -> None:  # type: ignore[no-untyped-def]
+        # Through NamedTemporaryFile, and with a harmless path in front of the same opener.
+        with self.subTest(arguments=str(arguments)[:80]):
+            with self.assertRaisesRegex(AssertionError, "tried to open the live database"):
+                tempfile.NamedTemporaryFile(**arguments)
+            with self.assertRaisesRegex(AssertionError, "tried to open the live database"):
+                open(folder / "safe.txt", "w+b", opener=self.genuine(**arguments))
+
+    def test_neg_any_other_opener_is_refused(self) -> None:
+        self.stand_in_live()
+        folder = self.scratch()
+        real = self.genuine(dir=str(folder))
+        calls: list[object] = []
+
+        def note(*args):  # type: ignore[no-untyped-def]
+            calls.append(args)
+            raise OSError("an opener ran")
+
+        class Dressed:
+            __code__, __globals__, __closure__ = real.__code__, real.__globals__, real.__closure__
+            __call__ = staticmethod(note)
+
+        copy = real.__code__.replace()
+        self.assertEqual(copy, real.__code__)  # equal, yet not the code object tempfile holds
+        openers = {
+            "os.open": os.open,
+            "function": note,
+            "partial": functools.partial(real),
+            "wrapper": lambda *args: real(*args),
+            "object with its code": Dressed(),
+            "bound method": types.MethodType(real, folder),
+            "same code, other globals": types.FunctionType(
+                real.__code__, {"_mkstemp_inner": note}, "opener", None, real.__closure__),
+            "equal copy of the code": types.FunctionType(
+                copy, real.__globals__, "opener", None, real.__closure__),
+            "false value": 0,
+        }
+        for name, opener in openers.items():
+            with self.subTest(name), self.assertRaisesRegex(AssertionError, "a custom opener hides"):
+                open(folder / "safe.txt", "w+b", opener=opener)
+        # connect is not opened up: the accepted opener is no Connection factory.
+        with self.assertRaisesRegex(AssertionError, "a custom factory hides"):
+            sqlite3.connect(":memory:", factory=real)
+        self.assertEqual(calls, [])
+        self.assertEqual(os.listdir(folder), [])
+
+    def test_neg_function_named_like_the_tempfile_opener_is_refused(self) -> None:
+        self.stand_in_live()
+        folder = self.scratch()
+        real = self.genuine(dir=str(folder))
+        dir = prefix = suffix = str(folder)  # the same closure names as the real one
+        calls: list[object] = []
+
+        def opener(*args):  # type: ignore[no-untyped-def]
+            calls.append((dir, prefix, suffix))
+            raise OSError("an opener ran")
+
+        opener.__qualname__, opener.__module__ = real.__qualname__, real.__module__
+        self.assertEqual(repr(opener).split(" at ")[0], repr(real).split(" at ")[0])
+        with self.assertRaisesRegex(AssertionError, "a custom opener hides"):
+            open(folder / "safe.txt", "w+b", opener=opener)
+        self.assertEqual(calls, [])
+
+    def test_neg_tempfile_opener_with_the_data_folder_is_refused(self) -> None:
+        live = self.stand_in_live()
+        data, folder = live.parent, self.scratch()
+        inner = data / "sub" / "deeper"
+        inner.mkdir(parents=True)
+        import _winapi  # noqa: PLC0415 - Windows only, as the routes are
+
+        junction, inside = folder / "route", folder / "route2"  # to the folder, and to one inside it
+        for link, goal in ((junction, data), (inside, inner)):
+            _winapi.CreateJunction(str(goal), str(link))
+            self.addCleanup(os.rmdir, link)
+        spellings = (
+            data, str(data), os.fsencode(data), BytesPath(data), str(data).upper(), str(data) + "\\",
+            "\\\\?\\" + str(data), str(data) + ".", str(folder / ".." / data.parent.name / "data"),
+            inner.parent, str(inner), "\\\\?\\" + str(inner), junction, str(junction / "sub"), inside,
+            str(data / "missing"),  # not there: cannot be decided
+        )
+        for spelling in spellings:
+            self.assert_opener_refused(folder, dir=spelling)
+        # The name part may not lead out of the folder that was judged.
+        out = f"..\\..\\{data.parent.name}\\data\\"
+        for part in (str(data) + "\\x", "x\\" + out, "x/" + out.replace("\\", "/"), "copy.db:"):
+            self.assert_opener_refused(folder, dir=str(folder), prefix=part)
+            self.assert_opener_refused(folder, dir=str(folder), suffix=part)
+            self.assert_opener_refused(folder, dir=os.fsencode(folder), suffix=os.fsencode(part))
+
+        class Flip:
+            # A folder that answers differently per call: the judged answer is the one that is used.
+            def __init__(self, *answers: Path) -> None:
+                self.answers = list(answers)
+
+            def __fspath__(self) -> str:
+                return str(self.answers.pop(0) if len(self.answers) > 1 else self.answers[0])
+
+        real = self.genuine(dir=str(folder))
+        cell = real.__closure__[real.__code__.co_freevars.index("dir")]
+        cell.cell_contents = Flip(folder, data)
+        with open(folder / "safe.txt", "w+b", opener=real):
+            self.assertEqual(len(os.listdir(folder)), 3)  # the junctions and the new file
+        for name in os.listdir(folder):
+            if name not in ("route", "route2"):
+                os.unlink(folder / name)
+        for damaged in (5, None, object()):  # no folder at all: cannot be decided
+            cell.cell_contents = damaged
+            with self.subTest(damaged=type(damaged)), self.assertRaisesRegex(AssertionError, "live database"):
+                open(folder / "safe.txt", "w+b", opener=real)
+        del cell.cell_contents
+        with self.assertRaisesRegex(AssertionError, "live database"):
+            open(folder / "safe.txt", "w+b", opener=real)
+        self.assertEqual(os.listdir(data), ["sub"], "a refused call must not create anything")
+        self.assertEqual(os.listdir(inner), [])
+        self.assertEqual(sorted(os.listdir(folder)), ["route", "route2"])
+
+    def test_neg_tempfile_opener_with_the_live_database_path_is_refused(self) -> None:
+        live = self.stand_in_live()
+        folder = self.scratch()
+        for present in (False, True):
+            if present:
+                touch(live)
+            for spelling in (live, str(live), str(live) + "-wal", os.fsencode(live)):
+                self.assert_opener_refused(folder, dir=spelling)
+            self.assert_opener_refused(folder, dir=str(folder), prefix=str(live))
+            # The path in front is still judged, whatever harmless folder the opener uses.
+            with self.assertRaisesRegex(AssertionError, "tried to open the live database"):
+                open(live, "w+b", opener=self.genuine(dir=str(folder)))
+        self.assertEqual(os.listdir(live.parent), ["jarvis.db"])
+        self.assertEqual(os.listdir(folder), [])
+
+    def test_neg_unknown_python_accepts_no_opener(self) -> None:
+        self.stand_in_live()
+        folder = self.scratch()
+
+        def renamed(where, prefix, suffix):  # type: ignore[no-untyped-def]
+            return lambda *args: (where, prefix, suffix)
+
+        def two(dir, prefix, suffix):  # type: ignore[no-untyped-def]
+            return (lambda *args: (dir, prefix, suffix)), (lambda *args: (suffix, prefix, dir))
+
+        for function in (len, renamed, two, functools.partial(tempfile.NamedTemporaryFile)):
+            with self.subTest(function=function):
+                self.assertIsNone(tests._find_tempfile_opener(function))
+        with mock.patch.object(tests, "_TEMPFILE_OPENER", None):
+            with self.assertRaisesRegex(AssertionError, "a custom opener hides"):
+                tempfile.NamedTemporaryFile(dir=folder)
+        self.assertEqual(os.listdir(folder), [])
+
+    def test_named_temporary_file_in_a_temp_folder_opens(self) -> None:
+        live = self.stand_in_live()
+        folder = self.scratch()
+        for present in (True, False):  # a fresh checkout has no data folder at all
+            if not present:
+                live.parent.rmdir()
+            for where in (None, folder, str(folder), os.fsencode(folder), BytesPath(folder)):
+                with self.subTest(where=where, present=present):
+                    with tempfile.NamedTemporaryFile(dir=where) as handle:
+                        handle.write(b"abc")
+                        handle.seek(0)
+                        self.assertEqual(handle.read(), b"abc")
+                        parent = Path(os.fsdecode(handle.name)).parent
+                        self.assertEqual(parent, folder if where else Path(tempfile.gettempdir()))
+        # The form openpyxl uses for a sheet.
+        with tempfile.NamedTemporaryFile("w+", suffix=".xml", prefix="openpyxl.", dir=folder, delete=False) as handle:
+            handle.write("text")
+        self.assertEqual(Path(handle.name).read_text(), "text")
+        os.unlink(handle.name)
+        self.assertEqual(os.listdir(folder), [])
 
 
 if __name__ == "__main__":

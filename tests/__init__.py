@@ -88,6 +88,8 @@ if getattr(_memory.SQLiteMemoryStore.__init__, "__name__", "") != _refuse_live_d
 # raises. A temporary copy named ``jarvis.db`` elsewhere is fine. ``LIVE_DATABASE`` is read at call
 # time so tests can point it at a temporary folder. A "file:" string is judged as a URI AND as a
 # plain path; a dangling link, a custom opener/factory and a changing __fspath__ are refused or pinned.
+# TESTOPENER1: one opener is accepted, the one tempfile.NamedTemporaryFile makes (openpyxl writes every
+# sheet through it): known by its code object, and the folder it writes to is judged as well.
 # shortcut: ``os.open``, ``ATTACH`` and ``VACUUM INTO`` are not covered; wrap them if a test needs them.
 _COMPANIONS = ("", "-wal", "-shm", "-journal")
 # POLICYGUARD1FIX4: the guard runs inside every open(), so it calls only these import-time refs; a
@@ -189,12 +191,57 @@ def _is_live(target) -> bool:  # type: ignore[no-untyped-def]
         return True
 
 
+def _find_tempfile_opener(function):  # type: ignore[no-untyped-def]
+    # The code object of the opener inside NamedTemporaryFile, taken from that function's own constants.
+    # None (nothing is accepted) unless exactly one there closes over all the values judged below.
+    constants = getattr(getattr(function, "__code__", None), "co_consts", ())
+    found = [each for each in constants
+             if isinstance(each, types.CodeType) and {"dir", "prefix", "suffix"} <= set(each.co_freevars)]
+    return found[0] if len(found) == 1 else None
+
+
+_TEMPFILE_OPENER, _TEMPFILE_GLOBALS = _find_tempfile_opener(tempfile.NamedTemporaryFile), vars(tempfile)
+
+
+def _is_tempfile_opener(opener) -> bool:  # type: ignore[no-untyped-def]
+    # Identity only: a name, module text, repr or an equal copy of the code can be forged. The globals
+    # too: the same code over another namespace calls another _mkstemp_inner.
+    return (type(opener) is types.FunctionType and opener.__code__ is _TEMPFILE_OPENER
+            and opener.__globals__ is _TEMPFILE_GLOBALS)
+
+
+def _opener_reaches_live(opener) -> bool:  # type: ignore[no-untyped-def]
+    # This opener ignores the path given to open() and creates <dir>/<prefix><random><suffix>. Its values
+    # are pinned to the exact str/bytes judged here; what cannot be decided is refused (fail closed).
+    try:
+        cells = dict(zip(opener.__code__.co_freevars, opener.__closure__))
+        texts = {}
+        for name in ("dir", "prefix", "suffix"):
+            cells[name].cell_contents = _exact(cells[name].cell_contents)
+            texts[name] = _fsdecode(cells[name].cell_contents)
+        if any(mark in texts["prefix"] + texts["suffix"] for mark in "\\/:"):
+            return True  # a folder, drive or stream in the name leads out of the judged folder
+        try:
+            live_folder = _stat(_dirname(_fspath(LIVE_DATABASE)))
+        except FileNotFoundError:
+            return False  # no live folder: nothing can be created in it
+        step, parent = "", _realpath(texts["dir"])
+        while parent != step:  # the folder itself, then every folder above it
+            step, parent = parent, _dirname(parent)
+            if _samestat(_stat(step), live_folder):
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def _guarded(function, hook: str, position: int):  # type: ignore[no-untyped-def]
     # hook: the argument (open's opener, connect's factory) that could open any file whatever the path.
     @functools.wraps(function)
     def guard(*args, **kwargs):  # type: ignore[no-untyped-def]
         extra = args[position] if len(args) > position else kwargs.get(hook)
-        if extra is not None and extra is not sqlite3.Connection:
+        from_tempfile = hook == "opener" and _is_tempfile_opener(extra)
+        if extra is not None and extra is not sqlite3.Connection and not from_tempfile:
             raise AssertionError(f"a custom {hook} hides the opened file from the live-database guard; pass none")
         key = "database" if "database" in kwargs else "file"
         target = args[0] if args else kwargs.get(key)
@@ -206,7 +253,7 @@ def _guarded(function, hook: str, position: int):  # type: ignore[no-untyped-def
                 args = (target, *args[1:])
             else:
                 kwargs[key] = target
-        if _is_live(target):
+        if _is_live(target) or (from_tempfile and _opener_reaches_live(extra)):
             raise AssertionError(f"a test tried to open the live database {LIVE_DATABASE}; give it a temporary one")
         return function(*args, **kwargs)
 
