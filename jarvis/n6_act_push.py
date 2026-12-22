@@ -15,6 +15,8 @@ What the caller injects into ``act``:
   held. ``claims.release(sha)`` drops the claim this call took.
 - ``git``: a ``Git`` runner, normally ``temp_git(root)``. It takes a whole
   repository only; a worktree checkout is no valid source or remote.
+- ``repo``: one ``act`` call per source clone, because calls in one clone share
+  its FETCH_HEAD; who wires this makes a fresh ``git clone --no-local`` for each call.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import shlex
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -37,7 +40,7 @@ GROUP = "R19R20"
 _TIMEOUT_S = 60.0
 _REAP_S = 30.0  # after the kill: only for the handles to settle
 _CAP = 16 * 1024 * 1024
-_MAX_ENTRIES = 500_000  # files and folders in one git directory; a loose clone of this repository has about 80,000
+_MAX_ENTRIES = 10_000  # files and folders in one git directory; a --no-local clone has one pack
 _RUNNING_REPO = Path(__file__).resolve().parents[1]
 _SHA = "[0-9a-f]{40}"
 _SHA_RE = re.compile(_SHA)
@@ -57,6 +60,8 @@ _SHAPES = (
 _PINS = tuple(x for pin in (
     "maintenance.auto=false", "log.showSignature=false", "push.followTags=false",
     "push.gpgSign=false", "push.recurseSubmodules=no", "fetch.recurseSubmodules=false",
+    # The gate's own fetch adds a pack, never the loose files _refuse_links refuses in the source.
+    "fetch.unpackLimit=1", "transfer.unpackLimit=1",
     # The graph file can name other parents than the commits do, like a graft.
     "core.commitGraph=false") for x in ("-c", pin))
 # The only config keys a repository may hold: what init and clone write, and keys that
@@ -85,6 +90,10 @@ class NotPushed(GitUnavailable):
     """Remote main is not shown to hold the approved commit. act() gives this name as its reason."""
 
 
+class NothingSent(NotPushed):
+    """Raised before git is told to push, so act() may release the claim."""
+
+
 def _spawn(root: Path, cwd: Path, args: tuple[str, ...]) -> tuple[int, str]:
     """One bounded git process tree; raises rather than return a partial answer."""
     exe = resolve_trusted_executable("git", workspace=(root,))
@@ -95,8 +104,6 @@ def _spawn(root: Path, cwd: Path, args: tuple[str, ...]) -> tuple[int, str]:
         "GIT_NO_REPLACE_OBJECTS": "1",
         # The environment form, because a repository's own config can override protocol.allow.
         "GIT_ALLOW_PROTOCOL": "file"})
-    # shortcut: a hook inside the temp remote still runs (git drops -c for the
-    # receiving side), before any remote this module's caller did not create.
     argv = [exe.argv0(workspace=(root,)), "--no-pager", *_PINS,
             # Below a regular file no hook can exist. Git reads "/dev/null" as <drive>:/dev/null, where one can.
             "-c", f"core.hooksPath={cwd / 'HEAD' / 'none'}", *args]
@@ -138,8 +145,12 @@ def _plain(path: Path) -> Path:
     return real
 
 
-def _refuse_links(found: Path) -> None:
-    """Refuse anything below ``found`` that git would write, or read history, through to another place."""
+def _refuse_links(found: Path, source: bool = False) -> None:
+    """Refuse anything below ``found`` that git would write, or read history, through to another place.
+
+    In the ``source`` also every loose object: git believes its file name and does
+    not compare the content, so the gate could read other bytes than the sha names.
+    """
     folders, count = [found], 0
     for folder in folders:  # grows below
         with os.scandir(folder) as entries:  # raises on a folder that cannot be listed
@@ -151,6 +162,8 @@ def _refuse_links(found: Path) -> None:
                 # From the listing itself, which never follows a link: no look per object file.
                 if entry.stat(follow_symlinks=False).st_reparse_tag:
                     raise GitUnavailable("repository holds a link")
+                if source and folder == found / "objects" and entry.name not in ("pack", "info"):
+                    raise GitUnavailable("loose objects: make the source with git clone --no-local")
                 if entry.is_dir(follow_symlinks=False):
                     folders.append(path)
                 # A local clone shares object files; git never writes into one that exists.
@@ -163,7 +176,7 @@ def _refuse_links(found: Path) -> None:
         raise GitUnavailable("repository names a second repository or history")
 
 
-def _git_dir(root: Path, place: Path) -> Path:
+def _git_dir(root: Path, place: Path, source: bool = False) -> Path:
     """The real git directory of the repository at ``place``, wholly under ``root``. Starts no git.
 
     The caller gives git only this path. Given ``place`` itself, git would search
@@ -181,7 +194,7 @@ def _git_dir(root: Path, place: Path) -> Path:
     elif found.lstat().st_reparse_tag:
         raise GitUnavailable("the .git entry leads to another place")
     if found.is_dir():
-        _refuse_links(found)  # first, so that no line below follows a link
+        _refuse_links(found, source)  # first, so that no line below follows a link
     # A .git file or a commondir file names another folder, and git would go and read it.
     if (not (found / "HEAD").is_file() or not (found / "objects").is_dir()
             or not (found / "refs").is_dir() or (found / "commondir").exists()):
@@ -208,15 +221,22 @@ def _push(root: Path, local: Path, remote: Path, sha: str) -> tuple[int, str]:
     at = f"--git-dir={local}"
     rc, refs = _spawn(root, local, (at, "for-each-ref", "--format=%(refname)"))
     if rc != 0 or any(_SHA_RE.fullmatch(name) for name in refs.lower().replace("\n", "/").split("/")):
-        raise NotPushed("a ref is named like a commit id")
+        raise NothingSent("a ref is named like a commit id")
     if _spawn(root, local, (at, "cat-file", "-t", sha)) != (0, "commit"):
-        raise NotPushed("the approved sha is not a commit")
+        raise NothingSent("the approved sha is not a commit")
+    look = (at, "ls-remote", str(remote), "refs/heads/main")
+    # Without this ref, git would move another one that only ends in its name. ls-remote lists those too.
+    seen, shown = _spawn(root, local, look)
+    if seen != 0 or sum(bool(re.fullmatch(rf"{_SHA}\trefs/heads/main", line)) for line in shown.split("\n")) != 1:
+        raise NothingSent("remote has no refs/heads/main")
+    # Git drops -c for the receiving side, so the remote's own hooks are switched off there.
+    receive = f"git -c core.hooksPath={shlex.quote(str(remote / 'HEAD' / 'none'))} receive-pack"
     # An object expression, never a ref name: git takes a bare sha for a branch of that name first.
-    rc, out = _spawn(root, local, (at, "push", str(remote), f"{sha}^{{commit}}:refs/heads/main"))
+    rc, out = _spawn(root, local, (at, "push", f"--receive-pack={receive}", str(remote),
+                                   f"{sha}^{{commit}}:refs/heads/main"))
     if rc != 0:
         return rc, out
-    seen, shown = _spawn(root, local, (at, "ls-remote", str(remote), "refs/heads/main"))
-    # One whole line: ls-remote also lists every ref that only ends in this name.
+    seen, shown = _spawn(root, local, look)
     if seen != 0 or f"{sha}\trefs/heads/main" not in shown.split("\n"):
         raise NotPushed("remote main does not show the approved commit")
     return rc, out
@@ -226,7 +246,9 @@ def temp_git(root: Path) -> Git:
     """The runner ``push_main`` needs, for whole repositories under the caller's temp ``root``.
 
     ``root``, the repository and the remote are paths on a local drive with no link
-    in any part. A worktree checkout (its .git is a file) is refused.
+    in any part. A worktree checkout (its .git is a file) is refused, and so is a
+    repository with loose objects: make it with ``git clone --no-local``, which
+    computes every object id from the content.
 
     Making it does no work. The runner raises only ``GitUnavailable`` (the ``Git``
     contract): on a call push_main never makes, a path outside ``root``, a
@@ -240,7 +262,7 @@ def temp_git(root: Path) -> Git:
             base = _plain(Path(root))
             if _RUNNING_REPO.is_relative_to(base) or base.is_relative_to(_RUNNING_REPO):
                 raise GitUnavailable("the temp root overlaps the running checkout")
-            local = _git_dir(base, cwd)
+            local = _git_dir(base, cwd, source=True)
             remote = _git_dir(base, Path(args[-2])) if args[0] in ("fetch", "push") else None
             _ask_git(base, local)  # the first git start, after every look at both folders
             if remote:
@@ -288,9 +310,17 @@ def act(candidate: object, taken_over: Callable[[str], object], claims: object, 
 
     def watched(cwd: Path, *args: str) -> tuple[int, str]:
         nonlocal push_started
-        if args[0] == "push":
-            push_started = True
-        return git(cwd, *args)
+        if args[0] != "push":
+            return git(cwd, *args)
+        # push_main peels a tag sha to its commit; only the claimed sha itself may go out.
+        if args[-1] != f"{candidate}:refs/heads/main":
+            raise NothingSent("the push is not for the claimed sha")
+        before, push_started = push_started, True
+        try:
+            return git(cwd, *args)
+        except NothingSent:
+            push_started = before
+            raise
 
     try:
         verdict = push_main(watched, repo, remote, candidate, approval_name, approval,

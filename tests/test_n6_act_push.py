@@ -5,12 +5,14 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import shlex
 import struct
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -90,8 +92,9 @@ class RepoCase(unittest.TestCase):
         self.bare(self.remote)
         self.git("init", "-q", "-b", "main")
         (self.work / "jarvis").mkdir()
-        self.base = self.commit("jarvis/memory.py", "x = 1\nSCHEMA_VERSION = 10\n")
+        self.base = self.commit("jarvis/memory.py", "x = 1\nSCHEMA_VERSION = 10\n", pack=False)
         self.git("push", "-q", str(self.remote), "main:refs/heads/main")
+        self.pack(self.remote)
         self.git("checkout", "-q", "-b", "cand")
         self.sha = self.commit("b.txt", "b\n")
         self.claims = Claims()
@@ -109,7 +112,36 @@ class RepoCase(unittest.TestCase):
         """A bare repository a push of the candidate would really land in."""
         self.bare(path)
         self.git("push", "-q", str(path), f"{self.base}:refs/heads/main")
+        if path.is_relative_to(self.root):
+            self.pack(path)
         return path
+
+    def pack(self, place: Path | None = None) -> None:
+        """Leave no loose object, as in a --no-local clone: the runner takes no other source."""
+        place = place or self.work
+        self.git("repack", "-adkq", cwd=place)
+        objects = (place / ".git" if (place / ".git").exists() else place) / "objects"
+        self.assertLessEqual({p.name for p in objects.iterdir()}, {"pack", "info"})
+
+    def hooked(self, remote: Path, folder: Path) -> Callable[[], set[str]]:
+        """Put every receiving-side hook in ``folder``, prove that a plain push runs them, and say which ran since."""
+        names = ("pre-receive", "update", "post-receive", "post-update", "reference-transaction")
+        marks = self.outside / f"marks-{remote.name}"
+        marks.mkdir()
+        folder.mkdir(exist_ok=True)
+        for name in names:
+            line = f"echo x >> {shlex.quote((marks / name).as_posix())}"
+            (folder / name).write_text(f"#!/bin/sh\n{line}\n", encoding="utf-8", newline="\n")
+            (folder / name).chmod(0o755)
+
+        def ran() -> set[str]:
+            return {path.name for path in marks.iterdir()}
+
+        self.git("push", "-q", str(remote), f"{self.base}:refs/heads/control")
+        self.assertEqual(ran(), set(names))
+        for path in marks.iterdir():
+            path.unlink()
+        return ran
 
     def refused_everywhere(self, place: Path, reason: str) -> None:
         """The runner refuses ``place`` as the remote of both transfers and as the local repository."""
@@ -120,10 +152,12 @@ class RepoCase(unittest.TestCase):
                 run(cwd, *args)
         self.assertEqual(self.remote_main(), self.base)
 
-    def commit(self, rel: str, text: str) -> str:
+    def commit(self, rel: str, text: str, pack: bool = True) -> str:
         (self.work / rel).write_text(text, encoding="utf-8", newline="\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", rel)
+        if pack:
+            self.pack()
         return self.git("rev-parse", "HEAD")
 
     def remote_main(self) -> str:
@@ -174,6 +208,15 @@ class NegativeTests(RepoCase):
 
     def test_neg_one_key_refused(self) -> None:
         self.refused_and_free(self.act(approval=None), "key 1 missing")
+
+    def test_neg_annotated_tag_as_candidate_is_refused_and_free(self) -> None:
+        self.git("tag", "-a", "v1", "-m", "v1", self.sha)
+        self.pack()
+        tag = self.git("rev-parse", "refs/tags/v1")
+        self.assertEqual(self.act(candidate=tag), Act("refused", "push outcome unknown: NothingSent", tag))
+        self.assertEqual((self.rec.pushes(), self.remote_main()), ([], self.base))
+        self.assertEqual((self.claims.held, self.claims.released), (set(), [tag]))
+        self.assertEqual(self.act().outcome, "pushed")
 
     def test_neg_non_ff_refused(self) -> None:
         self.git("checkout", "-q", "main")
@@ -526,7 +569,10 @@ class NothingToFindTests(RepoCase):
         real, seen = m._spawn, []
 
         def spawn(root: Path, cwd: Path, args: tuple[str, ...]) -> tuple[int, str]:
-            got = fake[args[1]] if fake and args[1] in fake else real(root, cwd, args)
+            # ls-remote runs before and after the push; the plain name answers only the second one.
+            early = args[1] == "ls-remote" and not any(a[0] == "push" for a, _got in seen)
+            key = "ls-remote before" if early else args[1]
+            got = fake[key] if fake and key in fake else real(root, cwd, args)
             seen.append((args[1:], got))
             return got
 
@@ -540,7 +586,7 @@ class NothingToFindTests(RepoCase):
     def not_started(self, reason: str, sha: str | None = None, fake: dict[str, tuple[int, str]] | None = None) -> None:
         """The runner's push is refused for this reason, and git is never told to push."""
         def refused() -> None:
-            with self.assertRaisesRegex(m.NotPushed, reason):
+            with self.assertRaisesRegex(m.NothingSent, reason):
                 self.push(sha)
 
         self.assertNotIn("push", [args[0] for args, _got in self.spied(refused, fake)])
@@ -562,8 +608,10 @@ class NothingToFindTests(RepoCase):
                 self.not_started("a ref is named like a commit id")
                 self.git("update-ref", "-d", ref)
         self.git("update-ref", f"refs/heads/{self.sha}", other)
-        self.assertEqual(self.act(), Act("unknown", "push outcome unknown: NotPushed", self.sha))
-        self.assertEqual((self.remote_main(), self.claims.held), (self.base, {self.sha}))
+        self.assertEqual(self.act(), Act("refused", "push outcome unknown: NothingSent", self.sha))
+        self.assertEqual((self.remote_main(), self.claims.held, self.claims.released), (self.base, set(), [self.sha]))
+        self.git("update-ref", "-d", f"refs/heads/{self.sha}")
+        self.assertEqual(self.act().outcome, "pushed")
 
     def test_neg_ref_list_git_could_not_give(self) -> None:
         self.not_started("a ref is named like a commit id", fake={"for-each-ref": (1, "")})
@@ -582,6 +630,7 @@ class NothingToFindTests(RepoCase):
 
     def test_neg_id_that_is_not_a_commit(self) -> None:
         self.git("tag", "-a", "v1", "-m", "v1", self.sha)
+        self.pack()
         for sha in (self.git("rev-parse", "refs/tags/v1"), self.git("rev-parse", f"{self.sha}^{{tree}}"), SHA):
             with self.subTest(sha=sha):
                 self.not_started("the approved sha is not a commit", sha)
@@ -599,12 +648,31 @@ class NothingToFindTests(RepoCase):
         self.assertEqual(got, [Act("unknown", "push outcome unknown: NotPushed", self.sha)])
         self.assertEqual(self.claims.held, {self.sha})
 
-    def test_neg_push_that_moved_another_ref_is_not_pushed(self) -> None:
+    def test_neg_remote_without_main_is_never_pushed_to(self) -> None:
         # Without a refs/heads/main git takes the ref that ends in this name for it.
         self.git("update-ref", "refs/heads/refs/heads/main", self.base, cwd=self.remote)
         self.git("update-ref", "-d", "refs/heads/main", cwd=self.remote)
-        self.assertEqual(self.act(), Act("unknown", "push outcome unknown: NotPushed", self.sha))
-        self.assertEqual(self.claims.held, {self.sha})
+        got: list[Act] = []
+        seen = self.spied(lambda: got.append(self.act()))
+        self.assertEqual(got, [Act("refused", "push outcome unknown: NothingSent", self.sha)])
+        self.assertNotIn("push", [args[0] for args, _got in seen])
+        self.assertEqual((self.claims.held, self.claims.released), (set(), [self.sha]))
+        self.assertEqual(self.git("for-each-ref", "--format=%(objectname) %(refname)", cwd=self.remote),
+                         f"{self.base} refs/heads/refs/heads/main")
+
+    def test_neg_other_ref_with_the_same_ending_never_moves(self) -> None:
+        self.git("update-ref", "refs/heads/refs/heads/main", self.base, cwd=self.remote)
+        self.assertEqual(self.act(), Act("unknown", "push refused by the remote", self.sha))
+        self.assertEqual(self.remote_main(), self.base)
+        self.assertEqual(self.git("rev-parse", "refs/heads/refs/heads/main", cwd=self.remote), self.base)
+
+    def test_neg_remote_that_does_not_show_main_gets_no_push(self) -> None:
+        line = "\trefs/heads/main"
+        for shown in ((0, ""), (2, self.base + line), (0, f"{self.base}\trefs/heads/x/refs/heads/main"),
+                      (0, self.base + line + "2"), (0, "0" + self.base + line),
+                      (0, f"{self.base}{line}\n{self.base}{line}")):
+            with self.subTest(shown=shown):
+                self.not_started("remote has no refs/heads/main", fake={"ls-remote before": shown})
 
     def test_neg_remote_main_that_is_a_symbolic_ref(self) -> None:
         transfers = (("fetch", "--no-tags", str(self.remote), "refs/heads/main"), ("push", str(self.remote), self.spec))
@@ -726,7 +794,7 @@ class NothingToFindTests(RepoCase):
             m._plain(self.remote)
 
     def test_neg_repository_with_too_many_entries(self) -> None:
-        self.assertEqual(m._MAX_ENTRIES, 500_000)
+        self.assertEqual(m._MAX_ENTRIES, 10_000)
         count = sum(1 for _ in self.remote.rglob("*"))
         with mock.patch.object(m, "_MAX_ENTRIES", count):
             m._refuse_links(self.remote)
@@ -734,18 +802,67 @@ class NothingToFindTests(RepoCase):
             self.refused_everywhere(self.remote, "repository holds too many entries")
 
     def test_many_loose_objects_pass_and_a_junction_among_them_does_not(self) -> None:
-        # The shape a local clone by path has: each loose object as a file of its own.
-        at = self.work / ".git"
-        for i in range(12_000):
-            fan = at / "objects" / f"{i % 256:02x}"
+        # Only the remote may hold loose objects, up to the cap.
+        run, files = temp_git(self.root), []
+        for i in range(10_001):
+            fan = self.remote / "objects" / f"{i % 256:02x}"
             fan.mkdir(exist_ok=True)
-            (fan / f"{i:038x}").write_bytes(b"x")
-        self.assertGreater(sum(1 for _ in (at / "objects").rglob("*")), 12_000)
-        m._refuse_links(at)
-        self.assertEqual(temp_git(self.root)(self.work, "rev-parse", "--verify", "--quiet", f"{self.sha}^{{commit}}"),
-                         (0, self.sha))
-        link_dir(at / "objects" / "ff" / ("f" * 38), self.outside)
-        self.refused_everywhere(self.work, "^repository holds a link$")
+            files.append(fan / f"{i:038x}")
+            files[-1].write_bytes(b"x")
+        fetch = ("fetch", "--no-tags", str(self.remote), "refs/heads/main")
+        with self.assertRaisesRegex(GitUnavailable, "^repository holds too many entries$"):
+            run(self.work, *fetch)
+        for path in files[9_000:]:
+            path.unlink()
+        self.assertEqual(run(self.work, *fetch)[0], 0)
+        link_dir(self.remote / "objects" / "ff" / ("f" * 38), self.outside)
+        with self.assertRaisesRegex(GitUnavailable, "^repository holds a link$"):
+            run(self.work, *fetch)
+
+    def loose(self) -> None:
+        """The source is refused for its loose objects, by the runner and by ``act``."""
+        reason = "^loose objects: make the source with git clone --no-local$"
+        with self.assertRaisesRegex(GitUnavailable, reason):
+            temp_git(self.root)(self.work, "rev-parse", "--verify", "--quiet", f"{self.sha}^{{commit}}")
+        self.refused_and_free(self.act(), "gate error: GitUnavailable")
+
+    def test_neg_loose_object_with_other_content_is_refused(self) -> None:
+        old = b"x = 1\nSCHEMA_VERSION = 10\n"
+        self.sha = self.commit("jarvis/memory.py", "x = 1\nSCHEMA_VERSION = 11\n", pack=False)
+        self.git("push", "-q", str(self.remote), f"{self.sha}:refs/heads/other")
+        blob = self.git("rev-parse", f"{self.sha}:jarvis/memory.py")
+        path = self.work / ".git" / "objects" / blob[:2] / blob[2:]
+        path.chmod(0o666)
+        path.write_bytes(zlib.compress(b"blob %d\0" % len(old) + old))
+        self.assertIn("SCHEMA_VERSION = 10", self.git("show", f"{self.sha}:jarvis/memory.py"))  # git believes it
+        self.loose()
+        clone = self.root / "clone"
+        self.assertNotEqual(self.g(self.root, "clone", "-q", "--no-local", str(self.work), str(clone))[0], 0)
+
+    def test_neg_any_entry_beside_pack_and_info_is_loose(self) -> None:
+        for name in ("ab", "Pack2", "x"):
+            with self.subTest(name=name):
+                entry = self.work / ".git" / "objects" / name
+                entry.mkdir()
+                self.claims = Claims()
+                self.loose()
+                entry.rmdir()
+        (self.work / ".git" / "objects" / "file").write_bytes(b"")
+        self.claims = Claims()
+        self.loose()
+
+    def test_own_fetch_leaves_no_loose_object(self) -> None:
+        clone = self.root / "clone"
+        self.git("clone", "-q", "--no-local", str(self.work), str(clone), cwd=self.root)
+        self.git("checkout", "-q", "-b", "up", self.base, cwd=clone)
+        self.git("commit", "-q", "--allow-empty", "-m", "up", cwd=clone)
+        self.git("push", "-q", str(self.remote), "up:refs/heads/main", cwd=clone)
+        self.base = self.remote_main()  # one object the source does not have
+        for _again in range(2):
+            self.claims = Claims()
+            self.refused_and_free(self.act(), "not a fast-forward of remote main")
+            objects = self.work / ".git" / "objects"
+            self.assertLessEqual({p.name for p in objects.iterdir()}, {"pack", "info"})
 
     def test_object_files_get_no_look_of_their_own(self) -> None:
         at, looked = self.work / ".git", []
@@ -820,7 +937,7 @@ class ClaimTests(unittest.TestCase):
 
     def test_neg_pushed_answer_for_another_sha_is_unknown(self) -> None:
         def other(git: Any, *rest: object) -> Verdict:
-            git(None, "push", "r", "s")
+            git(None, "push", "r", f"{SHA}:refs/heads/main")
             return Verdict("pushed", "r", "b" * 40)
 
         claims = Claims()
@@ -828,6 +945,36 @@ class ClaimTests(unittest.TestCase):
             got = act(SHA, lambda g: True, claims, git=mock.Mock(), repo=None, remote=None, approval_name=None,
                       approval=None, author_lane=None, ci_state=mock.Mock(), now=mock.Mock())
         self.assertEqual((got, claims.held), (Act("unknown", "r", SHA), {SHA}))
+
+    def test_neg_nothing_sent_after_an_earlier_push_keeps_the_claim(self) -> None:
+        for sent, outcome, held in ((1, "unknown", {SHA}), (0, "refused", set())):
+            def pushes(git: Any, *rest: object, sent: int = sent) -> Verdict:
+                for _ in range(sent):
+                    git(None, "push", "r", f"{SHA}:refs/heads/main")
+                with self.assertRaises(m.NothingSent):
+                    git(None, "push", "r", f"{SHA}:refs/heads/main")
+                return Verdict("blocked", "r")
+
+            claims, git = Claims(), mock.Mock(side_effect=[(1, "")] * sent + [m.NothingSent("x")])
+            with self.subTest(sent=sent), mock.patch.object(m, "push_main", pushes):
+                got = act(SHA, lambda g: True, claims, git=git, repo=None, remote=None, approval_name=None,
+                          approval=None, author_lane=None, ci_state=mock.Mock(), now=mock.Mock())
+                self.assertEqual((got, claims.held), (Act(outcome, "r", SHA), held))
+
+    def test_neg_push_that_is_not_for_the_claimed_sha_never_reaches_git(self) -> None:
+        for spec in ("s", f"{'b' * 40}:refs/heads/main", f"{SHA}:refs/heads/x", f"+{SHA}:refs/heads/main",
+                     f"{SHA}^{{commit}}:refs/heads/main"):
+            def other(git: Any, *rest: object, spec: str = spec) -> Verdict:
+                with self.assertRaises(m.NothingSent):
+                    git(None, "push", "r", spec)
+                return Verdict("blocked", "r")
+
+            claims, git = Claims(), mock.Mock()
+            with self.subTest(spec=spec), mock.patch.object(m, "push_main", other):
+                got = act(SHA, lambda g: True, claims, git=git, repo=None, remote=None, approval_name=None,
+                          approval=None, author_lane=None, ci_state=mock.Mock(), now=mock.Mock())
+                self.assertEqual((got, claims.held), (Act("refused", "r", SHA), set()))
+                git.assert_not_called()
 
     def test_neg_store_that_raises_on_release_keeps_the_sha(self) -> None:
         claims = Claims()
@@ -860,8 +1007,13 @@ class AcceptanceTests(RepoCase):
                 self.assertEqual(self.remote_main(), self.sha)
 
     def test_plain_local_clone_as_the_repository_still_pushes(self) -> None:
-        clone = self.root / "clone"
-        self.git("clone", "-q", "--branch", "cand", str(self.work), str(clone), cwd=self.root)
+        self.sha = self.commit("l.txt", "l\n", pack=False)
+        plain, clone = self.root / "plain", self.root / "clone"
+        self.git("clone", "-q", "--branch", "cand", str(self.work), str(plain), cwd=self.root)
+        with self.assertRaisesRegex(GitUnavailable, "^loose objects: make the source with git clone --no-local$"):
+            temp_git(self.root)(plain, "rev-parse", "--verify", "--quiet", f"{self.sha}^{{commit}}")
+        self.refused_and_free(self.act(repo=plain), "gate error: GitUnavailable")
+        self.git("clone", "-q", "--no-local", "--branch", "cand", str(self.work), str(clone), cwd=self.root)
         self.assertEqual(self.act(repo=clone).outcome, "pushed")
         self.assertEqual(self.remote_main(), self.sha)
 
@@ -887,7 +1039,9 @@ class AcceptanceTests(RepoCase):
         self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=plain), self.sha)
         at = f"--git-dir={self.work / '.git'}"
         argv = next(a for a, _env in seen if "push" in a)
-        self.assertEqual(argv[-4:], [at, "push", str(plain / ".git"), f"{self.sha}^{{commit}}:refs/heads/main"])
+        none = shlex.quote(str(plain / ".git" / "HEAD" / "none"))
+        self.assertEqual(argv[-5:], [at, "push", f"--receive-pack=git -c core.hooksPath={none} receive-pack",
+                                     str(plain / ".git"), f"{self.sha}^{{commit}}:refs/heads/main"])
         self.assertEqual(seen[-1][0][-4:], [at, "ls-remote", str(plain / ".git"), "refs/heads/main"])
         # A config is read before its repository is trusted, so from no repository at all.
         self.assertEqual([a[a.index("config") - 1] for a, _env in seen if "config" in a],
@@ -909,6 +1063,7 @@ class AcceptanceTests(RepoCase):
             return real(argv, env, cwd)
 
         self.git("tag", "-a", "v1", "-m", "v1")
+        self.pack()
         for key, value in (("push.followTags", "true"), ("push.gpgSign", "true"),
                            ("push.recurseSubmodules", "only"), ("log.showSignature", "true")):
             self.git("config", key, value)
@@ -925,13 +1080,30 @@ class AcceptanceTests(RepoCase):
                          {("file", "1", "/dev/null", "0", str(self.root))})
         pins = ("maintenance.auto=false", "log.showSignature=false", "push.followTags=false",
                 "push.gpgSign=false", "push.recurseSubmodules=no", "fetch.recurseSubmodules=false",
-                "core.commitGraph=false")
+                "fetch.unpackLimit=1", "transfer.unpackLimit=1", "core.commitGraph=false")
         # HEAD is a regular file, so nothing can exist below it.
         want = [["--no-pager", *(x for pin in (*pins, f"core.hooksPath={cwd / 'HEAD' / 'none'}") for x in ("-c", pin))]
                 for cwd in cwds]
         self.assertEqual([a[1:len(want[0]) + 1] for a in argvs], want)
         self.assertEqual(set(cwds), {self.work / ".git", self.remote})
         self.assertTrue(all((cwd / "HEAD").is_file() for cwd in cwds))
+
+
+    def test_hooks_of_the_remote_do_not_run(self) -> None:
+        for remote in (self.remote, self.seeded(self.root / "it's a $r;x.git")):
+            with self.subTest(remote=remote.name):
+                ran = self.hooked(remote, remote / "hooks")
+                self.claims, self.remote = Claims(), remote
+                self.assertEqual(self.act().outcome, "pushed")
+                self.assertEqual((self.remote_main(), ran()), (self.sha, set()))
+
+    def test_hooks_path_in_the_config_of_the_remote_does_not_run(self) -> None:
+        folder = self.outside / "h"
+        self.git("config", "core.hooksPath", folder.as_posix(), cwd=self.remote)
+        ran = self.hooked(self.remote, folder)
+        self.refused_and_free(self.act(), "gate error: GitUnavailable")  # the config check comes first
+        self.assertEqual(m._push(self.root, self.work / ".git", self.remote, self.sha)[0], 0)
+        self.assertEqual((self.remote_main(), ran()), (self.sha, set()))
 
 
 class NotWiredTests(unittest.TestCase):
@@ -945,7 +1117,7 @@ class NotWiredTests(unittest.TestCase):
     def test_module_imports_only_these(self) -> None:
         source = Path(m.__file__).read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"^\s*(?:from|import)\s+([\w.]+)", source, re.MULTILINE),
-                         ["__future__", "ctypes", "os", "re", "threading", "collections.abc", "pathlib", "typing",
+                         ["__future__", "ctypes", "os", "re", "shlex", "threading", "collections.abc", "pathlib", "typing",
                           "jarvis", "jarvis.n6_ffrehearse", "jarvis.n6_pushgate", "jarvis.trusted_exec",
                           "jarvis.work_checks"])
         self.assertIsNone(re.search(r"\bopen\(|read_bytes|read_text|write_", source))
