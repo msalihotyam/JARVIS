@@ -700,6 +700,23 @@ class VoiceCmdRemoteTests(unittest.TestCase):
             self.assertEqual(say("iptal"), voice_cmd.ASK_CANCEL.text)  # asks which one, picks none
             self.assertEqual(jobs.stops, [])
 
+    def test_jobs_the_pane_left_out_are_told_on_the_built_host(self):
+        from tests.test_face_local_service import ls, vc, with_bad_row
+        run = self.built()
+        h = Harness(self, service=run.service)
+        _device, key = h.pair("phone")
+        many = [(f"j{n}", "Gizli", "running", n == 0) for n in range(201)]  # one Durdur in the pane
+        for say, chat in ((lambda words: self.say(h, key, words), lambda words: self.chat_remote(run, h, key, words)),
+                          (lambda words: self.say_local(run, words), lambda words: self.chat_local(run, words))):
+            for rows, build, status in ((many, ls.build_view, "en az 200 iş: 200 sürüyor."),
+                                        (many[:1], with_bad_row, "en az 1 iş: 1 sürüyor.")):
+                jobs = self.with_jobs(run, *rows)
+                with mock.patch.object(ls, "build_view", build):
+                    self.assertEqual(say("durum"), status)
+                    self.assertEqual(say("iptal"), vc.ASK_CANCEL.text)
+                    chat("evet durdur")  # nothing was asked, so there is no yes to give
+                self.assertEqual(jobs.stops, [])
+
     def test_resume_asks_first_then_reaches_conveyor_control_on_the_built_host(self):
         from tests.test_face_local_service import ls
         run = self.built()

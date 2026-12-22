@@ -11,8 +11,8 @@ from jarvis.router_tr import Route, route
 SRC = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "voice_cmd.py"
 
 
-def _view(*jobs, topic=None):
-    return MappingProxyType({"jobs": tuple(jobs), "topic": topic})
+def _view(*jobs, topic=None, skipped=0):
+    return MappingProxyType({"jobs": tuple(jobs), "skipped": skipped, "topic": topic})
 
 
 def _l0(intent):
@@ -57,9 +57,23 @@ class NegativeTests(unittest.TestCase):
         self.assertEqual(vc.decide(route("iptal"), _view(("j1", "A", "running", True), ("j1", "A", "running", True))),
                          vc.ASK_CANCEL)
 
+    def test_neg_a_list_not_surely_full_says_at_least_and_cancel_asks(self):
+        one = ("j1", "A", "running", True)
+        views = [_view(one, skipped=n) for n in (1, 200, -1, None, True, False, 0.0, 1.0, "0", [])]
+        views.append(MappingProxyType({"jobs": (one,)}))  # no such field at all
+        for view in views:
+            self.assertEqual(vc.decide(route("durum"), view), vc.StatusText("en az 1 iş: 1 sürüyor."), view)
+            self.assertEqual(vc.decide(route("iptal"), view), vc.ASK_CANCEL, view)
+        self.assertEqual(vc.decide(route("durum"), _view(one)), vc.StatusText("1 iş: 1 sürüyor."))
+        self.assertEqual(vc.decide(route("iptal"), _view(one)), vc.Confirm(vc.StopJob("j1")))
+
+    def test_neg_no_row_left_of_a_cut_list_never_says_there_is_no_job(self):
+        for view in (_view(skipped=1), _view(None), MappingProxyType({})):
+            self.assertEqual(vc.decide(route("durum"), view), vc.StatusText("en az 0 iş."), view)
+
     def test_neg_jobs_not_a_sequence_is_no_jobs(self):
         for jobs in ({("j1", "A", "running", True): 1}, True, 5, "j1", None):
-            view = MappingProxyType({"jobs": jobs})
+            view = MappingProxyType({"jobs": jobs, "skipped": 0})
             self.assertEqual(vc.decide(route("iptal"), view), vc.ASK_CANCEL, repr(jobs))
             self.assertEqual(vc.decide(route("durum"), view), vc.StatusText("Kayıtlı iş yok."), repr(jobs))
 
@@ -74,7 +88,7 @@ class NegativeTests(unittest.TestCase):
         for view in (None, [("j1", "A", "running", True)], GetOnly(), "jobs", 5):
             for text in ("iptal", "durum", "yeni konu", "duraklat"):
                 self.assertIsNone(vc.decide(route(text), view), (repr(view), text))
-        self.assertEqual(vc.decide(route("iptal"), {"jobs": [("j1", "A", "running", True)]}),
+        self.assertEqual(vc.decide(route("iptal"), {"jobs": [("j1", "A", "running", True)], "skipped": 0}),
                          vc.Confirm(vc.StopJob("j1")))  # a plain dict and a list container are fine
 
     def test_neg_str_subclass_row_makes_cancel_ask(self):
@@ -84,7 +98,7 @@ class NegativeTests(unittest.TestCase):
         for bad in (("bad",), ["j4", "D", "running", True], ("j5", "E", "running", 1), (S("j6"), "F", "running", True),
                     ("j7", S("G"), "running", True), ("j8", "H", S("running"), True)):
             self.assertEqual(vc.decide(route("iptal"), _view(good, bad)), vc.ASK_CANCEL, repr(bad))
-            self.assertEqual(vc.decide(route("durum"), _view(good, bad)), vc.StatusText("1 iş: 1 sürüyor."), repr(bad))
+            self.assertEqual(vc.decide(route("durum"), _view(good, bad)), vc.StatusText("en az 1 iş: 1 sürüyor."), repr(bad))
 
     def test_resume_needs_confirm(self):
         for text in ("devam et", "devam"):

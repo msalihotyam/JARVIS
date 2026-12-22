@@ -7,9 +7,11 @@ an unknown intent and close_window give None, so the text goes to chat as today.
 
 view: a plain read-only mapping, read and never changed:
     {"jobs": ((job_id: str, title: str, state: str, stoppable: bool), ...),  # registry state name, Job.stoppable
+     "skipped": int,                                        # jobs the caller left out of "jobs"; only 0 is a full list
      "topic": str | None}                                   # a new-topic title the caller formed, or absent
 A view that is not a dict or a mappingproxy gives None. A jobs value that is not a list/tuple is no jobs. A malformed row
-(a str subclass included) is never a target and never counted; cancel ASKs when one exists or an id repeats.
+(a str subclass included) is never a target and never counted. A malformed row, or a "skipped" that is missing, no whole
+number or not 0, makes the list incomplete: status then says "en az", cancel ASKs. Cancel also ASKs when an id repeats.
 """
 
 from dataclasses import dataclass
@@ -73,25 +75,29 @@ def _rows(view):
     return [r for r in _jobs(view) if _ok(r)]
 
 
+def _partial(view):
+    skipped = view.get("skipped")
+    return type(skipped) is not int or skipped != 0 or len(_rows(view)) != len(_jobs(view))
+
+
 def _cancel(view):
-    jobs = _jobs(view)
-    rows = [r for r in jobs if _ok(r)]
+    rows = _rows(view)
     ids = [r[0] for r in rows]
-    if len(rows) != len(jobs) or len(set(ids)) != len(ids):
-        return ASK_CANCEL  # CDX F1 / RB F1: a malformed row or a repeated id -> never guess "the other one"
+    if _partial(view) or len(set(ids)) != len(ids):
+        return ASK_CANCEL  # CDX F1 / RB F1: a job not shown or a repeated id -> never guess "the other one"
     targets = [r[0] for r in rows if r[2] in _TARGET_STATES and r[3] is True]
     return Confirm(StopJob(targets[0])) if len(targets) == 1 else ASK_CANCEL  # D2: always confirm first
 
 
 def _status(view):
-    rows = _rows(view)
+    rows, least = _rows(view), "en az " if _partial(view) else ""
     if not rows:
-        return StatusText("Kayıtlı iş yok.")
+        return StatusText("en az 0 iş." if least else "Kayıtlı iş yok.")
     counts = {}
     for r in rows:
         label = _STATE_TEXT.get(r[2], "durumu bilinmiyor")
         counts[label] = counts.get(label, 0) + 1
-    return StatusText(f"{len(rows)} iş: " + ", ".join(f"{n} {label}" for label, n in counts.items()) + ".")
+    return StatusText(f"{least}{len(rows)} iş: " + ", ".join(f"{n} {label}" for label, n in counts.items()) + ".")
 
 
 def _topic(view):

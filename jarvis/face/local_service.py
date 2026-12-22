@@ -1032,8 +1032,8 @@ class LocalService:
             speaking = bool(self._speech)
         if speaking:  # TTSBARGE1 first: while a reading runs, any text is the barge-in, never a command
             return None
-        said = " ".join(command.text.casefold().split()).strip(" .!?")
-        kind = _VOICE_CONFIRMS.get(said)
+        said = _voice_words(command.text)
+        kind = _VOICE_CONFIRMS.get(said.lstrip(" .!?"))
         if kind is not None:
             if pending is None:
                 return None  # nothing asked: plain words for the inbox
@@ -1051,16 +1051,21 @@ class LocalService:
         if pending == ("topic",):
             with self._vlock:
                 items = (self._view.topics or {}).get("topics") or []
-            hit = next((t for t in items if type(t) is dict and type(t.get("title")) is str
-                        and t["title"].casefold().strip() == said), None)
-            if hit is None:  # a fresh title has no producer (VOICECMD3 W3): chat, never judged as a command
+            hits = [t for t in items if type(t) is dict and type(t.get("title")) is str
+                    and _voice_words(t["title"]) == said]
+            if not hits:  # a fresh title has no producer (VOICECMD3 W3): chat, never judged as a command
                 return None
-            done = self._topic_open(Command("topic_open", topic_id=hit.get("id")))
+            if len(hits) > 1 or not said:  # equal in that form, or marks only: the exact spelling decides
+                hits = [t for t in hits if t["title"].strip() == command.text.strip()]
+                if len(hits) != 1:
+                    return self._voice_say(command, voice_cmd.ASK_TOPIC.text, ("topic",), key)
+            done = self._topic_open(Command("topic_open", topic_id=hits[0].get("id")))
             return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_TOPIC)
         try:
             pane = self._voice_jobs()
-            rows = tuple(_voice_row(i) for part in ("running", "done") for i in (pane or {}).get(part, ()))
-            action = voice_cmd.decide(router_tr.route(command.text), {"jobs": rows})
+            shown = pane or ({"skipped": 0} if self._jobs is None else {})  # no source: surely no job
+            rows = tuple(_voice_row(i) for part in ("running", "done") for i in shown.get(part, ()))
+            action = voice_cmd.decide(router_tr.route(command.text), {"jobs": rows, "skipped": shown.get("skipped")})
         except Exception:  # noqa: BLE001 - a raising route or pane never blocks chat
             return None
         if pane is None and self._jobs is not None and type(action) is voice_cmd.StatusText:
@@ -1509,8 +1514,13 @@ def _voice_key(device):
     return device if type(device) is str and device else LOCAL_DEVICE
 
 
+def _voice_words(text):
+    """What was said or a listed topic title, in the one form both are compared in."""
+    return " ".join(text.casefold().split()).rstrip(" .!?")
+
+
 def _voice_row(item):
-    """One pane row for voice_cmd, or None for a malformed one (status skips it, cancel then asks)."""
+    """One pane row for voice_cmd, or None for a malformed one (status then says "en az", cancel asks)."""
     try:
         return item["id"], item["title"] or "", _VOICE_STATE.get(item["state"], "unknown"), item["stoppable"]
     except (KeyError, TypeError):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import dataclasses
 import itertools
 import json
 import os
@@ -21,7 +22,7 @@ from jarvis.face import local_service as ls
 from jarvis.face import voice_cmd as vc
 from jarvis.face.local_service import Inbox, KeyedFile, LocalService
 from jarvis.face.port import LOCAL_DEVICE, Command, Refusal, ViewModel, validate
-from jarvis.job_registry import Job
+from jarvis.job_registry import Job, build_view
 from jarvis.talk_focus import Action, Decision, Focus, Intent, Proposal
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
@@ -927,6 +928,12 @@ class VoiceJobs:
         return SimpleNamespace(items=())
 
 
+def with_bad_row(snapshot):
+    """build_view plus one running row whose title is no text, so the real jobs_view skips and counts it."""
+    view = build_view(snapshot)
+    return dataclasses.replace(view, running=(*view.running, dataclasses.replace(view.running[0], id="bad", title=None)))
+
+
 VOICE_NOW = 1_800_000_000
 VOICE_REMOTE = "a" * 16
 VOICE_BOARD = pane_values.board({"updated": VOICE_NOW, "lanes_max": 2, "queue_rows": [{"title": "t", "id": "S1"}]})
@@ -1013,6 +1020,12 @@ class VoiceCmdTests(Case):
         self.say(svc, "iptal et")
         self.assertEqual(self.say(svc, "Evet durdur."), ls._VOICE_STOPPED)
         self.chat(svc, "evet durdur")  # a confirm runs once
+        self.assertEqual(jobs.stops, ["j1"])
+
+    def test_confirm_words_may_have_marks_on_both_sides(self):
+        svc, jobs = self.voice(("j1", "A", "running", True))
+        self.say(svc, "iptal")
+        self.assertEqual(self.say(svc, "... evet durdur!"), ls._VOICE_STOPPED)
         self.assertEqual(jobs.stops, ["j1"])
 
     def test_confirm_race_stops_once(self):
@@ -1298,14 +1311,81 @@ class VoiceCmdTests(Case):
         svc, jobs = self.voice()
         good = {"id": "j1", "title": None, "state": ls._RUNNING_LABEL, "stoppable": True}
         for bad in ({"id": "j2"}, None, 7, {**good, "state": []}):
-            with mock.patch.object(svc, "_voice_jobs", return_value={"running": [bad, good], "done": []}):
-                self.assertEqual(self.say(svc, "durum"), "1 iş: 1 sürüyor.", bad)
+            with mock.patch.object(svc, "_voice_jobs", return_value={"skipped": 0, "running": [bad, good], "done": []}):
+                self.assertEqual(self.say(svc, "durum"), "en az 1 iş: 1 sürüyor.", bad)
                 self.assertEqual(self.say(svc, "iptal"), vc.ASK_CANCEL.text, bad)  # a target it cannot read: ask
-            with mock.patch.object(svc, "_voice_jobs", return_value={"running": [good]}):
+            with mock.patch.object(svc, "_voice_jobs", return_value={"skipped": 0, "running": [good]}):
                 self.assertEqual(self.say(svc, "iptal"), ls._VOICE_ASK_STOP)
             with mock.patch.object(svc, "_voice_jobs", return_value={"running": [bad]}):
                 self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_GONE, bad)
         self.assertEqual(jobs.stops, [])
+
+    def cut_pane(self, svc, jobs, status):
+        """Jobs the pane left out: "durum" says at least, "iptal" asks and leaves nothing to confirm."""
+        self.assertEqual(svc._voice_jobs()["skipped"], 1)
+        self.assertEqual(self.say(svc, "durum"), status)
+        self.assertEqual(self.say(svc, "iptal"), vc.ASK_CANCEL.text)
+        self.chat(svc, "evet durdur")
+        self.assertEqual(jobs.stops, [])
+
+    def test_neg_201_running_jobs_are_never_a_total_of_200(self):
+        svc, jobs = self.voice(*((f"j{n}", "A", "running", n == 0) for n in range(201)))  # one Durdur in the pane
+        self.cut_pane(svc, jobs, "en az 200 iş: 200 sürüyor.")
+        del jobs.rows[200]
+        self.assertEqual(self.say(svc, "durum"), "200 iş: 200 sürüyor.")
+        self.assertEqual(self.say(svc, "iptal"), ls._VOICE_ASK_STOP)
+
+    def test_neg_a_malformed_job_beside_one_running_job_is_not_the_only_one(self):
+        svc, jobs = self.voice(("j1", "A", "running", True))
+        with mock.patch.object(ls, "build_view", with_bad_row):
+            self.cut_pane(svc, jobs, "en az 1 iş: 1 sürüyor.")
+
+    def test_neg_a_pane_without_its_skipped_count_is_not_surely_full(self):
+        svc, _ = self.voice()
+        row = {"id": "j1", "title": "A", "state": ls._RUNNING_LABEL, "stoppable": True}
+        with mock.patch.object(svc, "_voice_jobs", return_value={"running": [row], "done": []}):
+            self.assertEqual(self.say(svc, "durum"), "en az 1 iş: 1 sürüyor.")
+            self.assertEqual(self.say(svc, "iptal"), vc.ASK_CANCEL.text)
+
+    def topics(self, *titles):
+        """A service that lists these titles and has asked for the topic's name; opened() -> the ids opened so far."""
+        listed = [{"id": f"t{n}", "title": title, "current": False} for n, title in enumerate(titles)]
+        svc, _ = self.voice(feed=FakeFeed({"board": VOICE_BOARD, "remaining": None,
+                                           "topics": pane_values.topics({"group": "g", "topics": listed})}))
+        self.assertTrue(until(lambda: len((svc.view().topics or {}).get("topics", [])) == len(titles)))
+        ids = []
+        patcher = mock.patch.object(svc, "_topic_open", lambda command: ids.append(command.topic_id))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertEqual(self.say(svc, "yeni konu"), vc.ASK_TOPIC.text)
+        return svc, ids
+
+    def test_a_topic_is_found_by_its_name_with_marks_case_and_spaces(self):
+        for title, words in (("Proje?", "Proje?"), ("Proje?", "proje"), ("Proje", "PROJE ?!"), ("Yeni  ev.", "yeni ev"),
+                             (".NET", ".net"), ("...", "..."), ("Proje?", " Proje? ")):
+            svc, ids = self.topics("Başka", title)
+            self.assertEqual(self.say(svc, words), ls._VOICE_TOPIC, (title, words))
+            self.assertEqual(ids, ["t1"], (title, words))
+
+    def test_neg_a_mark_in_front_of_a_title_is_part_of_its_name(self):
+        svc, ids = self.topics(".NET")
+        self.chat(svc, "net")
+        self.assertEqual(ids, [])
+
+    def test_neg_topics_equal_but_for_a_mark_open_by_exact_spelling_only(self):
+        for words, opened in (("Proje?", "t0"), ("Proje", "t1"), (" Proje? ", "t0")):
+            svc, ids = self.topics("Proje?", "Proje")
+            for vague in ("proje", "Proje!", "PROJE"):
+                self.assertEqual(self.say(svc, vague), vc.ASK_TOPIC.text, vague)
+                self.assertEqual(ids, [], vague)
+            self.assertEqual(self.say(svc, words), ls._VOICE_TOPIC, words)  # the question was still open
+            self.assertEqual(ids, [opened], words)
+
+    def test_neg_twin_titles_and_bare_marks_open_nothing(self):
+        for titles, words in ((("Proje", "Proje"), "Proje"), (("...",), "?")):
+            svc, ids = self.topics(*titles)
+            self.assertEqual(self.say(svc, words), vc.ASK_TOPIC.text, words)
+            self.assertEqual(ids, [], words)
 
     def test_neg_unreadable_jobs_are_never_none(self):
         svc, jobs = self.voice(("j1", "A", "running", True))
