@@ -125,6 +125,13 @@ class Base(unittest.TestCase):
                 "approval_id": "AP-1", "now": NOW, **over}
         return drill.record_live(group, args.pop("receipts"), **args)
 
+    def link(self, place, to):
+        if os.name == "nt":
+            import _winapi  # a junction needs no special right, a symlink does
+            _winapi.CreateJunction(str(to), str(place))
+        else:
+            os.symlink(to, place)
+
     def on_disk(self, group=GROUP):
         return json.loads((self.receipts / f"{group}.json").read_bytes())
 
@@ -155,7 +162,7 @@ class NamedTests(Base):
 
     def test_neg_doubled_event_fails(self):
         def redoes_everything(group, copy, ledger):
-            events, _ = drill._events(copy.read_text("utf-8"), PORT)
+            events, _ = drill._events(copy.read_bytes(), PORT)
             drill._mark(ledger, [(eid, "conveyor", "done") for eid in events])
         with mock.patch.object(drill, "_conveyor_run", redoes_everything):
             self.fails_with(lost=0, doubled=3)
@@ -233,7 +240,8 @@ class NamedTests(Base):
                 self.fill(order)
                 with self.subTest(name, order=number):
                     result = self.fails_with(lost=1, doubled=0)
-                    self.assertEqual((result.n6, result.conveyor), (2, 3))
+                    split = (2, 3) if name.startswith("other") else (0, 0)  # the rest cannot be read
+                    self.assertEqual((result.n6, result.conveyor), split)
 
     def test_neg_conflicting_id_is_never_replayed(self):
         seen = []
@@ -242,13 +250,13 @@ class NamedTests(Base):
             seen.append(inputs["mark"])
             return ("agree", "")
         lines = [event(f"e{number}", {"mark": f"e{number}"}) for number in range(6)]
-        lines += [event("e0", {"mark": "e0 again"}), '{"event_id": "e1", "origin']
+        lines += [event("e0", {"mark": "e0 again"})]
         for seed in range(8):
             seen.clear()
             self.fill(random.Random(seed).sample(lines, len(lines)))
             with self.subTest(seed=seed), mock.patch.dict(drill._ADAPTERS, {GROUP: (PORT, judge)}):
-                self.fails_with(lost=2, doubled=0)
-                self.assertEqual(sorted(seen), ["e2", "e3", "e4", "e5"])
+                self.fails_with(lost=1, doubled=0)
+                self.assertEqual(sorted(seen), ["e1", "e2", "e3", "e4", "e5"])
 
     def test_neg_doubtful_row_is_lost_before_the_port_skip(self):
         def row(eid, inputs, origin="live"):
@@ -259,19 +267,19 @@ class NamedTests(Base):
                   "known and unknown port": ({"reader": {}, "nosuch": {}}, "live"),
                   "other port without inputs": ({"reader": None}, "live")}
         for name, (inputs, origin) in doubts.items():
-            for eid, split in (("e0", (2, 3)), ("e9", (3, 3))):  # seen already, new
+            for eid in ("e0", "e9"):  # seen already, new
                 line = row(eid, inputs, origin)
                 for order in ([*clean(), line], [line, *clean()]):
                     self.fill(order)
                     with self.subTest(name, eid=eid, first=order[0] == line):
                         result = self.fails_with(lost=1, doubled=0)
-                        self.assertEqual((result.n6, result.conveyor), split)
+                        self.assertEqual((result.n6, result.conveyor), (0, 0))
         for eid in (None, 5, " ", ["e0"]):
             for inputs in ({"reader": {}}, {}):
                 self.fill([*clean(), row(eid, inputs)])
                 with self.subTest("no usable id", eid=eid, inputs=inputs):
                     result = self.fails_with(lost=1, doubled=0)
-                    self.assertEqual((result.n6, result.conveyor), (3, 3))
+                    self.assertEqual((result.n6, result.conveyor), (0, 0))
 
     def test_neg_escaped_key_on_a_torn_line_is_lost_and_never_replayed(self):
         seen = []
@@ -290,8 +298,7 @@ class NamedTests(Base):
                 self.fill([*good, line])
                 with self.subTest(line), mock.patch.dict(drill._ADAPTERS, {GROUP: (PORT, judge)}):
                     result = self.fails_with(lost=1, doubled=0)
-                    self.assertEqual((result.n6, result.conveyor), (2, 3))
-                    self.assertEqual(sorted(seen), ["e1", "e2", "e3", "e4", "e5"])
+                    self.assertEqual((result.n6, result.conveyor, seen), (0, 0, []))
 
     def test_neg_event_inside_another_shape_is_lost_and_never_replayed(self):
         one, two = event("e0"), event("e1")
@@ -299,38 +306,37 @@ class NamedTests(Base):
             self.fill([*clean(), line])
             with self.subTest(line):
                 result = self.fails_with(lost=1, doubled=0)
-                self.assertEqual((result.n6, result.conveyor), (2, 3))
+                self.assertEqual((result.n6, result.conveyor), (0, 0))
         self.fill([*clean(), f"[{one}, {two}]"])
-        self.fails_with(lost=2, doubled=0)
+        self.fails_with(lost=1, doubled=0)
 
     def test_a_key_that_only_looks_like_event_id_names_nobody(self):
         for key in ('"\\\\u0065vent_id"', '"\\U0065vent_id"', '"my_event_id"', '"event_ids"'):
             self.fill([*clean(), "{" + key + ': "e0", "ori'])
             with self.subTest(key):
                 result = self.fails_with(lost=1, doubled=0)
-                self.assertEqual((result.n6, result.conveyor), (3, 3))
+                self.assertEqual((result.n6, result.conveyor), (0, 0))
 
     def test_counts_add_up_for_random_orders(self):
         rng = random.Random(20261222)
         for number in range(60):
-            good, bad, nameless = rng.randint(3, 9), rng.randint(0, 4), rng.randint(0, 3)
+            good, bad, torn = rng.randint(3, 9), rng.randint(0, 4), rng.choice((0, 0, 1, 2, 3))
             lines = [rng.choice((event, respaced))(f"g{one}") for one in range(good)
                      for _ in range(rng.randint(1, 3))]
             for one in range(bad):
                 eid = f"b{one}"
-                lines += rng.choice(([event(eid), event(eid, OTHER)], [event(eid, UNKNOWN)],
-                                     [event(eid), f'{{"event_id": "{eid}", "inp'],
-                                     [json.dumps({**json.loads(event(eid)), "note": 1})] * 2))
-            lines += rng.choices(("{", "[]", "5", '{"event_id": 5}', "\u00a0"), k=nameless)
+                lines += rng.choice(([event(eid), event(eid, OTHER)], [event(eid, UNKNOWN)]))
+            lines += rng.choices(("{", "[]", "5", '{"event_id": 5}', "\u00a0", '{"event_id": "g0", "inp',
+                                  json.dumps({**json.loads(event("g0")), "note": 1})), k=torn)
             lines += ["", " \t\r", event("g0", {}, "reader")]
             rng.shuffle(lines)
             self.fill(lines)
             result = self.run_drill()
             with self.subTest(number=number):
                 lost, doubled = result.receipt["lost"], result.receipt["doubled"]
-                self.assertEqual((result.n6 + result.conveyor, lost, doubled), (good, bad + nameless, 0))
-                self.assertEqual(result.n6 + result.conveyor + lost + doubled, good + bad + nameless)
-                self.assertIs(result.receipt["passed"], bad + nameless == 0)
+                self.assertEqual((result.n6 + result.conveyor, lost, doubled),
+                                 (0, torn, 0) if torn else (good, bad, 0))
+                self.assertIs(result.receipt["passed"], bad + torn == 0)
 
     def test_neg_receipt_not_written_when_counts_do_not_add_up(self):
         conveyor_run, tally = drill._conveyor_run, drill._tally
@@ -481,13 +487,11 @@ class InboxTests(Base):
         self.fill(clean(3))
         self.assertTrue(self.run_drill().receipt["passed"])
 
-    def test_inbox_that_is_not_a_plain_small_utf8_file_refused(self):
+    def test_inbox_that_is_not_a_plain_small_file_refused(self):
         why = "not a readable plain file"
         for bad in (self.top / "none.jsonl", self.root, None, 5.5, "a\0b"):
             with self.subTest(bad=bad):
                 self.refused_empty(self.run_drill(inbox=bad), why)
-        self.inbox.write_bytes(b"\xff" + self.inbox.read_bytes())
-        self.refused_empty(self.run_drill(), "not UTF-8")
 
     def test_inbox_over_the_cap_refused(self):
         size = self.inbox.stat().st_size
@@ -498,20 +502,19 @@ class InboxTests(Base):
         real, sizes = os.fdopen, []
 
         @contextlib.contextmanager
-        def counted(*args):
-            with real(*args) as handle:
-                yield SimpleNamespace(fileno=handle.fileno,
-                                      read=lambda *size: sizes.append(size) or handle.read(*size))
+        def counted(*args, **kw):
+            with real(*args, **kw) as handle:
+                yield SimpleNamespace(read=lambda *size: sizes.append(size) or handle.read(*size))
         with mock.patch.object(drill.os, "fdopen", counted):
             self.assertIsNone(drill._read(self.inbox, 10))
         self.assertEqual(sizes, [(11,)])  # never more than one byte over the cap
 
     def test_a_long_id_in_a_torn_line_does_not_cost_many_times_its_size(self):
         size = 2 ** 20
-        line = '{"event_id": "' + "a" * size + '", "origin'
+        line = b'{"event_id": "' + b"a" * size + b'", "origin'
         tracemalloc.start()
         try:
-            self.assertEqual(drill._ids(line), {"a" * size})
+            self.assertEqual(drill._events(line, PORT), ({}, [1]))
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
@@ -574,13 +577,6 @@ class FolderAndReceiptTests(Base):
         self.addCleanup(os.unlink, folder)
         return moved
 
-    def link(self, place, to):
-        if os.name == "nt":
-            import _winapi  # a junction needs no special right, a symlink does
-            _winapi.CreateJunction(str(to), str(place))
-        else:
-            os.symlink(to, place)
-
     def theirs(self):
         """A lock that somebody else left in the folder which has the receipts' name now."""
         lock = self.receipts / f"{GROUP}.lock"
@@ -622,7 +618,7 @@ class FolderAndReceiptTests(Base):
             lock.unlink()
 
     def test_neg_receipt_folder_swapped_right_before_the_lock_is_made(self):
-        def take(lock, first):
+        def take(lock, first, *_):
             self.swap(self.receipts)
             return os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         with mock.patch.object(drill, "_take_lock", take):
@@ -694,14 +690,14 @@ class FolderAndReceiptTests(Base):
         self.assertFalse(self.receipts.exists())
 
     def test_neg_root_swapped_while_the_inbox_is_read(self):
-        real, before = drill._read, self.root.with_name("before")
+        real, before = drill._hold, self.root.with_name("before")
 
         def read(*args):
             raw = real(*args)
             self.root.rename(before)
             self.root.write_bytes(b"")
             return raw
-        with mock.patch.object(drill, "_read", read):
+        with mock.patch.object(drill, "_hold", read):
             result = self.run_drill()
         self.assertIsInstance(result, drill.Refused)
         self.assertIn("root is not a plain folder", result.reason)
@@ -874,8 +870,14 @@ class LockTests(Base):
             (self.top / "linked.jsonl").unlink()
 
     def test_neg_inbox_that_cannot_be_compared_is_refused(self):
-        with mock.patch.object(drill.os.path, "samefile", side_effect=PermissionError("no")):
-            self.refused_empty(self.run_drill(), "cannot be told apart")
+        real = os.stat
+        for name in (f"{GROUP}.lock", f"{GROUP}.json"):
+            def stat(path, *args, name=name, **kwargs):
+                if os.path.basename(str(path)) == name:
+                    raise PermissionError("no")
+                return real(path, *args, **kwargs)
+            with self.subTest(name), mock.patch.object(drill.os, "stat", stat):
+                self.refused_empty(self.run_drill(), "cannot be told apart")
 
     def test_an_inbox_beside_the_receipt_is_fine(self):
         beside = self.receipts / "R21.lock"  # another group's name: this drill never touches it
@@ -902,6 +904,151 @@ class LockTests(Base):
         self.assertEqual(self.on_disk()["kind"], "live")
 
 
+class DoubtfulInboxTests(Base):
+    """N6GROUPDRILL2FIX2: one line that is no whole event stops the drill; the inbox is one open file."""
+    ESCAPED_QUOTE = '{"prefix\\"event_id":"e0"}'  # the key is prefix"event_id
+
+    def nothing_replayed(self, lines, first, lost=1, end="\n"):
+        judged = []
+        self.inbox.write_bytes(("\n".join(lines) + end).encode("utf-8", "surrogateescape"))
+        with mock.patch.dict(drill._ADAPTERS, {GROUP: (PORT, lambda given: judged.append(given) or ("agree", ""))}):
+            result = self.fails_with(lost=lost, doubled=0)
+        self.assertEqual((result.n6, result.conveyor, judged), (0, 0, []))
+        self.assertEqual(result.reason, f"unreadable line {first}")
+
+    def test_neg_escaped_quote_in_another_key_stops_the_drill(self):
+        line = self.ESCAPED_QUOTE
+        self.assertEqual(json.loads(line), {'prefix"event_id': "e0"})
+        self.nothing_replayed([*clean(), line], first=7)
+        self.nothing_replayed([line, *clean()], first=1)
+
+    def test_neg_two_unreadable_lines_that_name_one_id_are_two(self):
+        self.nothing_replayed([*clean(), self.ESCAPED_QUOTE, self.ESCAPED_QUOTE], first=7, lost=2)
+        self.nothing_replayed([*clean(), *['{"event_id": "e0", "inp'] * 3], first=7, lost=3)
+
+    def test_neg_last_line_without_its_end_is_unreadable(self):
+        self.nothing_replayed(clean(), first=6, end="")
+        self.nothing_replayed([*clean(), event("e6")[:-9]], first=7, end="")
+
+    def test_neg_line_that_is_not_utf8_is_unreadable(self):
+        self.assertTrue(self.run_drill().receipt["passed"])  # the older pass must not outlive the failed drill
+        self.nothing_replayed(["\udcff" + event("e0"), *clean()[1:]], first=1)  # the byte ff
+        self.nothing_replayed([*clean(), '{"event_id": "e\udcc3'], first=7, end="")  # cut inside a character
+        self.nothing_replayed([*clean(), "\udcff", "\udcff"], first=7, lost=2)
+
+    def test_neg_event_with_a_blank_origin_is_unreadable(self):
+        for origin in ("", " \t"):
+            with self.subTest(origin=origin):
+                line = json.dumps({**json.loads(event("e6")), "origin": origin})
+                self.nothing_replayed([*clean(), line], first=7)
+
+    def test_neg_a_doubtful_inbox_with_few_events_has_a_receipt_too(self):
+        self.nothing_replayed(["{"], first=1)
+        self.nothing_replayed([*clean(2), "{", "[]"], first=3, lost=2)
+
+    def test_blank_lines_count_for_the_line_number(self):
+        self.nothing_replayed(["", " \t\r", *clean(), "", "{", "", "{"], first=10, lost=2)
+
+    def test_neg_link_above_the_inbox_that_goes_away_does_not_free_the_file(self):
+        real, good = drill._own_file, self.inbox.read_bytes()
+        for name in (f"{GROUP}.lock", f"{GROUP}.json"):
+            path, above = self.receipts / name, self.top / "above"
+            path.write_bytes(good)
+            os.utime(path, (1000, 1000))
+            self.link(above, self.receipts)
+
+            def own(*args, _above=above):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(_above)
+                return real(*args)
+            with self.subTest(name), mock.patch.object(drill, "_own_file", own):
+                self.refused(self.run_drill(inbox=above / name), "own lock or receipt")
+                self.assertFalse(os.path.lexists(above))
+                self.assertEqual(path.read_bytes(), good)
+            path.unlink(missing_ok=True)
+
+    def test_neg_lock_that_became_the_inbox_is_not_taken_over(self):
+        play, unlink = drill._play, os.unlink
+        good, lock, gone = self.inbox.read_bytes(), self.receipts / f"{GROUP}.lock", []
+
+        def linked(*args):
+            counts = play(*args)
+            os.link(self.inbox, lock)
+            os.utime(lock, (1000, 1000))
+            return counts
+
+        def spy(path, *args, **kw):
+            gone.append(Path(path))
+            return unlink(path, *args, **kw)
+        with mock.patch.object(drill, "_play", linked), mock.patch.object(drill.os, "unlink", spy):
+            self.refused(self.run_drill(), "is the inbox")
+        self.assertNotIn(lock, gone)  # on Windows the open inbox alone would hide a missing check
+        self.assertEqual((self.inbox.read_bytes(), lock.read_bytes()), (good, good))
+        self.assertFalse(self.target.exists())
+
+    def test_neg_receipt_that_became_the_inbox_is_not_replaced(self):
+        old_kind, wrote = drill._old_kind, []
+
+        def linked(*args):
+            kind = old_kind(*args)
+            os.link(self.inbox, self.target)
+            return kind
+        for lines in (clean(), [*clean(), "{"]):
+            with self.subTest(lines=len(lines)):
+                self.target.unlink(missing_ok=True)
+                self.fill(lines)
+                good = self.inbox.read_bytes()
+                with mock.patch.object(drill, "_old_kind", linked), \
+                        mock.patch.object(drill, "_write", lambda *args: wrote.append(args)):
+                    self.refused(self.run_drill(), "the receipt is the inbox now")
+                self.assertEqual((wrote, self.inbox.read_bytes(), self.target.read_bytes()), ([], good, good))
+
+    def test_the_inbox_stays_open_until_the_receipt_is_written(self):
+        write, still_open = drill._write, []
+
+        def written(*args):
+            still_open.append(os.path.samestat(os.fstat(opened[0]), os.stat(self.inbox)))
+            return write(*args)
+        with self.inbox_handles() as opened, mock.patch.object(drill, "_write", written):
+            for lines, over, writes in ((clean(), {}, [True]), ([*clean(), "{"], {}, [True]), (clean(2), {}, []),
+                                        (clean(), {"root": self.top / "none"}, []), (clean(), {"now": None}, [])):
+                with self.subTest(lines=len(lines), over=over):
+                    opened.clear()
+                    still_open.clear()
+                    self.fill(lines)
+                    self.run_drill(**over)
+                    self.assertEqual((still_open, len(opened)), (writes, 1))
+                    self.assertRaises(OSError, os.fstat, opened[0])
+
+    @contextlib.contextmanager
+    def inbox_handles(self):
+        real, opened = os.open, []
+
+        def spy(path, *args, **kw):
+            fd = real(path, *args, **kw)
+            if path == self.inbox:
+                opened.append(fd)
+            return fd
+        with mock.patch.object(drill.os, "open", spy):
+            yield opened
+
+    def test_neg_inbox_that_fails_to_close_does_not_raise(self):
+        write = drill._write
+
+        def closes_early(*args):
+            write(*args)
+            os.close(opened[0])  # the drill's own close fails now
+        with self.inbox_handles() as opened, mock.patch.object(drill, "_write", closes_early):
+            self.assertTrue(self.run_drill().receipt["passed"])
+        self.assertTrue(self.on_disk()["passed"])
+
+    def test_neg_inbox_that_cannot_be_read_after_its_open_leaves_no_handle(self):
+        with self.inbox_handles() as opened, \
+                mock.patch.object(drill.os, "fdopen", side_effect=OSError("no memory")):
+            self.refused_empty(self.run_drill(), "not a readable plain file")
+        self.assertRaises(OSError, os.fstat, opened[0])
+
+
 class CommandLineTests(Base):
     def run_cli(self, *extra):
         out, err = io.StringIO(), io.StringIO()
@@ -914,7 +1061,8 @@ class CommandLineTests(Base):
         code, out, _ = self.run_cli()
         self.assertEqual((code, json.loads(out)["receipt"]), (0, self.on_disk()))
         self.fill([*clean(), "{"])
-        self.assertEqual(self.run_cli()[0], 1)
+        code, out, _ = self.run_cli()
+        self.assertEqual((code, json.loads(out)["reason"]), (1, "unreadable line 7"))
         code, out, err = self.run_cli("--group", "R99")
         self.assertEqual((code, out, err), (2, "", "REFUSED: unknown group\n"))
 

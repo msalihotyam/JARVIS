@@ -6,19 +6,24 @@ in the second third N6 stops with its last event claimed but not finished; the l
 after the switch. The conveyor side sees only the copy and the ledger on disk. Every event is then
 counted from that ledger: handled by N6, by the conveyor, lost, or doubled. "Handled" means the
 group's own shadow adapter reaches a decision on the event (which side was right is the gate's
-question); no decision means lost. So does an inbox line that cannot be read as an event; a line is
-left out as another group's only when it is a whole event under known ports of other groups.
-Rows are compared after parsing: one id with one content is one event; one id with two contents, or
-named by a line that cannot be read, is one lost event and is not replayed. The four counts must add
-up to the distinct ids plus the unreadable lines that name no id, or no receipt is written.
+question); no decision means lost. Rows are compared after parsing: one id with one content is one
+event; one id with two contents is one lost event and is not replayed. The four counts must add up to
+the distinct ids, or no receipt is written.
+
+A drill runs only on an inbox whose every line is a whole event with its line end: exactly event_id,
+origin and inputs, for this group or under known ports of other groups. With one line that is not,
+nothing is replayed, the receipt says passed False, lost is the number of such lines and the result's
+reason names the first. Blank lines hold no event and are allowed.
 
 The receipt ``<receipts>/<group>.json`` is {group, passed, kind, lost, doubled, ts}, the shape
 scripts/n6_group_gate.py reads. ``rehearse`` always writes kind "rehearsal"; only ``record_live``
 writes "live", from counts and an approval id its caller gives. It checks the form of that id, not
 whether the approval exists. ``<receipts>/<group>.lock`` is held around "check the old receipt, then
-replace it"; the inbox may be neither of these two files. Bad input and disk errors never raise: they
-are a ``Refused`` and write nothing (after a disk error in the replace itself, read the file). A bug in
-this code still raises, after the lock is gone; the command line exits through argparse on wrong options.
+replace it"; the inbox may be neither of these two files. It stays open from its one read until the
+receipt is written, and a path that is that open file is never deleted or replaced (on Windows nobody
+can rename or delete the inbox meanwhile). Bad input and disk errors never raise: they are a
+``Refused`` and write nothing (after a disk error in the replace itself, read the file). A bug in this
+code still raises, after the lock is gone; the command line exits through argparse on wrong options.
 No network, no process start, no default path. CLI exit: 0 passed, 1 not passed, 2 refused.
 """
 from __future__ import annotations
@@ -27,7 +32,6 @@ import argparse
 import contextlib
 import json
 import os
-import re
 import stat
 import sys
 import tempfile
@@ -58,10 +62,6 @@ KINDS = ("rehearsal", "live")
 N6, CONVEYOR = "n6", "conveyor"
 _ADAPTERS = {group: (port, judge) for port, group, judge in PORTS}
 _KNOWN_PORTS = {port for port, _, _ in PORTS}
-# "event_id" with any letter as its \u00XX escape, the only other JSON form these letters have. The value
-# is possessive: 1 GB less on an 8 MB line.
-_NAMED_ID = re.compile('"' + "".join(rf"(?:{c}|\\u00(?i:{ord(c):02x}))" for c in "event_id")
-                       + r'"\s*:\s*("(?:[^"\\]|\\.)*+")')
 
 
 @dataclass(frozen=True)
@@ -70,10 +70,17 @@ class Drill:
     n6: int
     conveyor: int
     approval_id: str | None = None
+    reason: str | None = None  # why nothing was replayed; not in the receipt, the gate knows its keys
 
 
-def _read(path: Any, cap: int) -> bytes | None:
-    """The bytes of a plain file of at most ``cap`` bytes; None for anything else."""
+def _shut(fd: int) -> None:
+    with contextlib.suppress(OSError):  # it was only read: a failed close loses nothing
+        os.close(fd)
+
+
+def _hold(path: Any, cap: int) -> tuple[contextlib.ExitStack, bytes, os.stat_result] | None:
+    """A plain file of at most ``cap`` bytes, left open: (what closes it, its bytes, its fstat); None for
+    anything else."""
     if not isinstance(path, (str, Path)):  # any other path object runs its own code when used
         return None
     try:
@@ -81,21 +88,33 @@ def _read(path: Any, cap: int) -> bytes | None:
         if not _plain(before):
             return None
         flags = _READ_FLAGS | getattr(os, "O_NONBLOCK", 0)  # a FIFO swapped in must not block the open
-        with os.fdopen(os.open(path, flags), "rb") as handle:
-            st = os.fstat(handle.fileno())
+        with contextlib.ExitStack() as stack:
+            fd = os.open(path, flags)
+            stack.callback(_shut, fd)
+            st = os.fstat(fd)
             if (st.st_ino, st.st_dev) != (before.st_ino, before.st_dev):
                 return None
-            raw = handle.read(cap + 1)
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                raw = handle.read(cap + 1)
+            return (stack.pop_all(), raw, st) if len(raw) <= cap else None
     except (OSError, ValueError, TypeError):
         return None
-    return raw if len(raw) <= cap else None
 
 
-def _object(text: str) -> tuple[dict[str, Any], str]:
-    """One JSON object without duplicate keys, NaN or infinities, and its text in one fixed form
+def _read(path: Any, cap: int) -> bytes | None:
+    """The bytes of such a file, closed again."""
+    held = _hold(path, cap)
+    if held is None:
+        return None
+    with held[0]:
+        return held[1]
+
+
+def _object(raw: bytes) -> tuple[dict[str, Any], str]:
+    """One UTF-8 JSON object without duplicate keys, NaN or infinities, and its text in one fixed form
     (key order and spaces gone); ({}, ""), no valid shape here, for anything else."""
     try:
-        value = json.loads(text, object_pairs_hook=_pairs)
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
         same = json.dumps(value, sort_keys=True, allow_nan=False)
     except (ValueError, RecursionError):
         return {}, ""
@@ -117,11 +136,12 @@ def _folder(path: Any) -> tuple[Path, os.stat_result] | None:
         return None
 
 
-def _own_file(inbox: Any, folder: Path, group: str) -> bool:
-    """True unless the inbox is surely not a file that publishing deletes or replaces."""
-    for name in (f"{group}.lock", f"{group}.json"):
+def _own_file(seen: os.stat_result | None, *paths: Path) -> bool:
+    """True unless the open inbox (its fstat; None when there is none) is surely none of ``paths``, which
+    publishing deletes or replaces."""
+    for path in paths if seen else ():
         try:
-            if os.path.samefile(inbox, folder / name):
+            if os.path.samestat(seen, os.stat(path)):
                 return True
         except FileNotFoundError:
             continue
@@ -130,27 +150,19 @@ def _own_file(inbox: Any, folder: Path, group: str) -> bool:
     return False
 
 
-def _ids(line: str) -> set[str]:
-    """Every event id that a line which cannot be trusted names, at any depth. One inside a JSON text is not
-    seen: such a line counts as one without an id."""
-    named = set()
-    for literal in _NAMED_ID.findall(line):
-        with contextlib.suppress(ValueError):
-            named.add(json.loads(literal))
-    return {name for name in named if name.strip()}
-
-
-def _events(text: str, port: str) -> tuple[dict[str, str | None], int]:
-    """({event_id: content, None when it cannot be said} in file order, unreadable lines without an id)."""
+def _events(raw: bytes, port: str) -> tuple[dict[str, str | None], list[int]]:
+    """({event_id: content, None when it cannot be said} in file order, the numbers of the unreadable
+    lines)."""
     found: dict[str, str | None] = {}
-    nameless = 0
-    for line in text.split("\n"):
-        if not line.strip(" \t\r"):
+    bad: list[int] = []
+    lines = raw.split(b"\n")
+    for number, line in enumerate(lines, 1):
+        if not line.strip(b" \t\r"):
             continue
         row, same = _object(line)
         eid, inputs = row.get("event_id"), row.get("inputs")
-        if (set(row) == EVENT_KEYS and isinstance(eid, str) and eid.strip()
-                and isinstance(row["origin"], str) and isinstance(inputs, dict)):
+        if (number < len(lines) and set(row) == EVENT_KEYS and isinstance(eid, str) and eid.strip()
+                and isinstance(row["origin"], str) and row["origin"].strip() and isinstance(inputs, dict)):
             if port in inputs:
                 if found.setdefault(eid, same) != same:
                     found[eid] = None  # one id, two contents: which one was handled cannot be said
@@ -158,10 +170,8 @@ def _events(text: str, port: str) -> tuple[dict[str, str | None], int]:
             if inputs and all(name in _KNOWN_PORTS and isinstance(given, dict)
                               for name, given in inputs.items()):
                 continue  # another group's event
-        names = _ids(line)  # it may have been this group's event
-        found.update(dict.fromkeys(names))
-        nameless += not names
-    return found, nameless
+        bad.append(number)  # it may have been this group's event
+    return found, bad
 
 
 def _decided(group: str, line: str | None) -> bool:
@@ -190,7 +200,7 @@ def _done(ledger: Path) -> dict[str, list[str]]:
 
 def _open(group: str, copy: Path, ledger: Path) -> list[tuple[str, str | None]]:
     done = _done(ledger)
-    events, _ = _events(copy.read_bytes().decode("utf-8"), _ADAPTERS[group][0])
+    events, _ = _events(copy.read_bytes(), _ADAPTERS[group][0])
     return [(eid, line) for eid, line in events.items() if eid not in done]
 
 
@@ -278,19 +288,16 @@ def _old_kind(group: str, target: Path) -> str | None:
         return ""
     except OSError:
         return None
-    try:
-        old, _ = _object((_read(target, RECEIPT_MAX_BYTES) or b"").decode("utf-8"))
-    except UnicodeDecodeError:
-        return None
+    old, _ = _object(_read(target, RECEIPT_MAX_BYTES) or b"")
     valid = (set(old) == RECEIPT_KEYS and old["group"] == group and type(old["passed"]) is bool
              and old["kind"] in KINDS and _count(old["lost"]) and _count(old["doubled"])
              and _zoned(old["ts"]))
     return old["kind"] if valid else None
 
 
-def _take_lock(lock: Path, first: os.stat_result) -> int | None:
+def _take_lock(lock: Path, first: os.stat_result, seen: os.stat_result | None = None) -> int | None:
     """An open handle on ``lock``, created by this call; None when it stays taken for LOCK_WAIT_S or its
-    folder is no longer the one ``first`` was read from."""
+    folder is no longer the one ``first`` was read from, or the lock is the open inbox (its fstat ``seen``)."""
     # shortcut: only Windows keeps a held lock from being deleted as left over, use flock to run elsewhere
     # shortcut: a folder swapped between the last check and a delete is not seen, delete by handle if
     # someone hostile can write next to the receipts
@@ -305,6 +312,8 @@ def _take_lock(lock: Path, first: os.stat_result) -> int | None:
         with contextlib.suppress(OSError):  # gone by now, or its writer still has it open
             if (not taken_over and time.time() - os.lstat(lock).st_mtime > LOCK_STALE_S
                     and not _moved(lock.parent, first)):
+                if _own_file(seen, lock):
+                    return None
                 taken_over = True
                 os.unlink(lock)
                 continue
@@ -314,7 +323,8 @@ def _take_lock(lock: Path, first: os.stat_result) -> int | None:
 
 
 def _publish(group: str, place: tuple[Path, os.stat_result], kind: str, counts: dict[str, int], now: Any,
-             approval_id: str | None = None) -> Drill | Refused:
+             approval_id: str | None = None, seen: os.stat_result | None = None,
+             reason: str | None = None) -> Drill | Refused:
     ts = _stamp(now)
     if ts is None:
         return Refused("now must be a datetime with a time zone")
@@ -325,9 +335,10 @@ def _publish(group: str, place: tuple[Path, os.stat_result], kind: str, counts: 
     folder, first = place
     target, lock = folder / f"{group}.json", folder / f"{group}.lock"
     try:
-        handle = _take_lock(lock, first)
+        handle = _take_lock(lock, first, seen)
         if handle is None:
-            return Refused(f"{lock.name} is taken, cannot be created or its folder was swapped")
+            return Refused(f"{lock.name} is taken, is the inbox, cannot be created or its folder was "
+                           "swapped")
         try:
             if _moved(folder, first):  # from here on the open lock keeps Windows from renaming the folder
                 return Refused("the receipt folder was swapped")
@@ -336,6 +347,8 @@ def _publish(group: str, place: tuple[Path, os.stat_result], kind: str, counts: 
                 return Refused("the existing receipt is unreadable; it is left as it is")
             if old == "live" and kind != "live":
                 return Refused(f"a rehearsal does not replace a live receipt (this one: {counts})")
+            if _own_file(seen, target):
+                return Refused("the receipt is the inbox now, or cannot be told apart from it")
             _write(folder, target, (json.dumps(receipt) + "\n").encode("ascii"))
         finally:
             with contextlib.suppress(OSError):
@@ -345,7 +358,7 @@ def _publish(group: str, place: tuple[Path, os.stat_result], kind: str, counts: 
                     os.unlink(lock)
     except (OSError, ValueError) as error:
         return Refused(f"receipt not written: {type(error).__name__}")
-    return Drill(receipt, counts[N6], counts[CONVEYOR], approval_id)
+    return Drill(receipt, counts[N6], counts[CONVEYOR], approval_id, reason)
 
 
 def rehearse(group: Any, root: Any, inbox: Any, receipts: Any, now: Any) -> Drill | Refused:
@@ -355,28 +368,30 @@ def rehearse(group: Any, root: Any, inbox: Any, receipts: Any, now: Any) -> Dril
     place = _folder(receipts)
     if place is None:
         return Refused("the receipt folder is not a plain folder")
-    raw = _read(inbox, INBOX_MAX_BYTES)
-    if raw is None:
+    held = _hold(inbox, INBOX_MAX_BYTES)
+    if held is None:
         return Refused("the inbox is not a readable plain file within the size cap")
-    if _own_file(inbox, place[0], group):
-        return Refused("the inbox is this group's own lock or receipt, or cannot be told apart from it")
-    try:
-        events, nameless = _events(raw.decode("utf-8"), _ADAPTERS[group][0])
-    except UnicodeDecodeError:
-        return Refused("the inbox is not UTF-8")
-    if len(events) < MIN_EVENTS:
-        return Refused(f"{len(events)} events for {group}, needs {MIN_EVENTS}")
-    work = _folder(root)  # checked last, right before its use
-    if work is None:
-        return Refused("root is not a plain folder")
-    try:
-        counts = _play(group, events, work[0])
-    except (OSError, ValueError) as error:
-        return Refused(f"the rehearsal did not finish: {type(error).__name__}")
-    counts["lost"] += nameless
-    if sum(counts.values()) != len(events) + nameless:
-        return Refused(f"the counts do not add up to {len(events) + nameless}: {counts}")
-    return _publish(group, place, "rehearsal", counts, now)
+    opened, raw, seen = held
+    with opened:
+        if _own_file(seen, place[0] / f"{group}.lock", place[0] / f"{group}.json"):
+            return Refused("the inbox is this group's own lock or receipt, or cannot be told apart from it")
+        events, bad = _events(raw, _ADAPTERS[group][0])
+        if bad:
+            counts = {N6: 0, CONVEYOR: 0, "lost": len(bad), "doubled": 0}
+            return _publish(group, place, "rehearsal", counts, now, seen=seen,
+                            reason=f"unreadable line {bad[0]}")
+        if len(events) < MIN_EVENTS:
+            return Refused(f"{len(events)} events for {group}, needs {MIN_EVENTS}")
+        work = _folder(root)  # checked last, right before its use
+        if work is None:
+            return Refused("root is not a plain folder")
+        try:
+            counts = _play(group, events, work[0])
+        except (OSError, ValueError) as error:
+            return Refused(f"the rehearsal did not finish: {type(error).__name__}")
+        if sum(counts.values()) != len(events):
+            return Refused(f"the counts do not add up to {len(events)}: {counts}")
+        return _publish(group, place, "rehearsal", counts, now, seen=seen)
 
 
 def record_live(group: Any, receipts: Any, *, n6: Any, conveyor: Any, lost: Any, doubled: Any,
