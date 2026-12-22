@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_work_proc.CorrectionTest": 2.0,
+  "tests.test_work_proc.SnapshotTest": 6.0
+ }
+}

@@ -5,6 +5,10 @@ Only job_sources.WorkRuns launches this module, by name, through owned_process.l
 store on the DB path it is given, holds the DRIVERLEASE1 driver lease for the run and checks the
 FileStopMarkStore mark at every step boundary. Only the exit code and one report line (a small
 JSON file the service validates at byte level) go back; no child text reaches a window.
+
+AC3CHILD1, off unless the caller passes the paths: a snapshot file with the run's row and the preview
+of its newest checkpoint, written before every step and at the end, and an inbox whose corrections
+join the findings of the next worker task. A correction is data for that prompt: it approves nothing.
 """
 from __future__ import annotations
 
@@ -13,6 +17,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -67,14 +72,19 @@ def _report(path, end, runs):
         return False
 
 
-def main(argv, *, drive=None, steps=None):
+def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None, git=None):
     """0 when the end is "done", 1 for any other end, 2 when argv has no trusted report path.
-    The end goes to the report file. Never raises."""
+    The end goes to the report file. Never raises.
+
+    ``inbox`` is the absolute folder of the correction inbox and ``snapshot`` the snapshot file; None
+    leaves that part off. ``redact`` and ``git`` are what work_card and work_preview take: without
+    ``redact`` every text in the row is hidden, without ``git`` the preview is empty."""
     pairs = _pairs(argv)
     if pairs is None:
         return 2
     try:
-        end, runs = _work(pairs, drive, steps) if _values_ok(pairs) else ("bad_args", [])
+        extras = (inbox, snapshot, redact, git)
+        end, runs = _work(pairs, drive, steps, *extras) if _values_ok(pairs) else ("bad_args", [])
     except Exception:  # noqa: BLE001 - the child never raises; the report says how it ended
         end, runs = "failed", []
     _report(pairs["--report"], end, runs)
@@ -86,7 +96,71 @@ def _now_after(run):
     return max(now, run.updated_at) if run is not None else now
 
 
-def _work(pairs, drive, steps):
+class _Sending:
+    """The caller's worker; ``sent`` runs once ``start`` has returned, so never for a task that was not sent."""
+
+    def __init__(self, worker, sent):
+        self._worker, self._sent = worker, sent
+
+    def __getattr__(self, name):
+        return getattr(self._worker, name)
+
+    def start(self, task):
+        started = self._worker.start(task)
+        self._sent()
+        return started
+
+
+def _with_corrections(drive, inbox, run_id):
+    """``drive`` with the open corrections added to the findings each worker task gets.
+
+    Only the task and worker ports change; grants, gates and budgets stay the caller's. An unreadable
+    inbox leaves the task as it was. A failed acknowledgement means the correction is sent again."""
+    from jarvis import work_inbox
+
+    def corrected(*args):
+        provided = drive(*args)
+        if not isinstance(provided, Mapping):
+            return provided  # a refusal: core reports it
+        task, worker = provided.get("task"), provided.get("worker")
+        if not callable(task) or not callable(worker):
+            return provided  # core refuses it, as it does without an inbox
+        pending = []
+
+        def with_open(step, stage, findings):
+            got = work_inbox.read(inbox, run_id)
+            pending[:] = got if type(got) is tuple else ()
+            return task(step, stage, (*findings, *({"gate": "correction", "detail": c.text} for c in pending)))
+
+        def sent():
+            for correction in pending:
+                work_inbox.ack(inbox, run_id, correction.id)
+
+        return {**provided, "task": with_open, "worker": lambda *a: _Sending(worker(*a), sent)}
+    return corrected
+
+
+def _checkpoint(events):
+    """The ref of the newest passed apply gate in the run's events, or None."""
+    for event in reversed(events):
+        payload = json.loads(event.payload_json)
+        if payload.get("gate") == "apply" and payload.get("passed") is True:
+            return payload.get("ref")
+    return None
+
+
+def _row(memory, run_id, job_id, redact, git):
+    """The run's row now, with the preview of its newest checkpoint, or work_card's refusal."""
+    from jarvis import work_card, work_preview
+
+    run = memory.latest_work_run(run_id)
+    got = work_preview.build_preview(_checkpoint(memory.work_events(run_id)), git, redact)
+    preview = got.text if type(got) is work_preview.Preview else ""  # refused, or no checkpoint yet
+    return work_card.build_row(run, memory.work_steps(run_id), job_id=job_id, at=_now_after(run),
+                               redact=redact, preview=preview)
+
+
+def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None):
     db = Path(pairs["--db"])
     if not db.is_file():
         return "no_db", []  # never create a ledger
@@ -107,7 +181,7 @@ def _work(pairs, drive, steps):
     run_id, job_id = pairs["--run"], pairs["--job"]
     if core.memory.latest_work_run(run_id) is None:
         return "unknown_run", []
-    core.project_drive = drive
+    core.project_drive = drive if inbox is None else _with_corrections(drive, inbox, run_id)
     path = Path(pairs["--lease-dir"]) / f"{run_id}.json"
     lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time())
     if lease is None:
@@ -127,6 +201,18 @@ def _work(pairs, drive, steps):
             return "interrupted"  # a newer boot's recovery took the run: stop driving it
         return None
 
+    def snap():
+        """Write the snapshot while this child still holds the run. A failure never reaches the run."""
+        if snapshot is None:
+            return
+        try:
+            from jarvis import work_card
+
+            row = _row(core.memory, run_id, job_id, redact, git)  # git runs before the lease lock is taken
+            n6_lease.fenced(path, lease, time.time(), lambda: work_card.write_snapshot(snapshot, run_id, row))
+        except Exception:  # noqa: BLE001 - only the view is lost; the old file stays and grows stale
+            pass
+
     try:
         end = stopped()  # also before the first step: an empty steps list never ends "done" unchecked
         if end is not None:
@@ -138,10 +224,12 @@ def _work(pairs, drive, steps):
             lease = n6_lease.renew(path, lease, DRIVER_TTL_S, time.time())
             if lease is None:
                 return "busy", []
+            snap()
             step()
         return "done", []
     finally:
         if lease is not None:
+            snap()
             n6_lease.release(path, lease, time.time())
 
 
