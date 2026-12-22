@@ -9,8 +9,9 @@ Item {
     objectName: "composer"                                          // FACECILA11B: tests read motionMs here
     property string variant: "window"                               // window | full | mini
     signal attachRequested()                                        // FILEATT1: "Dosya ekle"; the window opens the file picker
-    readonly property var t: face.tokens
-    readonly property var c: face.composer
+    // FACEWARN1: the view can outlive its face (null then): tokens and draft stay as they were, the rest reads as absent
+    readonly property var t: face ? face.tokens : t
+    readonly property var c: face ? face.composer : c
     readonly property string phase: typeof c.state === "string" ? c.state : ""
     readonly property bool listening: phase === "listening"
     readonly property bool transcribing: phase === "transcribing"
@@ -29,11 +30,11 @@ Item {
     // ASTRAFIX2: the draft grows to min(158 px, 21 % of the window), then scrolls inside
     readonly property real draftMax: Math.min(t.space_40 * 2 * 2 - t.space_2,
         Window.height > 0 ? Window.height * (t.space_20 + 1) / (t.space_40 * 2 + t.space_20) : t.space_40 * 2 * 2)
-    readonly property bool canSend: c.canSend === true && face.link !== "unreachable"
+    readonly property bool canSend: c.canSend === true && !!face && face.link !== "unreachable"
     readonly property string given: typeof c.text === "string" ? c.text : ""
     readonly property string fixes: summary(c.corrections)
     readonly property var dictNote: {                               // the failed-dictation notice, else null
-        var n = face.notices
+        var n = face ? face.notices : null
         return n && typeof n === "object" && n["dict"] && typeof n["dict"] === "object" ? n["dict"] : null
     }
     property bool syncing: false                                    // true while the model's text is written in
@@ -46,7 +47,7 @@ Item {
         sequence: "Esc"
         context: Qt.WindowShortcut
         autoRepeat: false
-        enabled: bar.takesEsc && (bar.c.dictStep === "recording" || bar.c.dictStep === "transcribing" || bar.reviewing
+        enabled: !!face && bar.takesEsc && (bar.c.dictStep === "recording" || bar.c.dictStep === "transcribing" || bar.reviewing
                                   || face.speaking === true)
         onActivated: face.talkCancel()
     }
@@ -83,16 +84,17 @@ Item {
     // frame 5 ghost button (.ib): 500 13/20 text2, a surface2 pill on hover; the hit area stays 44 high
     component TextButton: Item {
         id: tb
+        readonly property var t: face ? face.tokens : t             // an inline component cannot see bar.t
         property string label
         property string accessibleName: label
-        property real size: face.tokens.type_small_size
-        property real pad: face.tokens.space_12
+        property real size: t.type_small_size
+        property real pad: t.space_12
         property real pill: implicitHeight
-        readonly property int motionMs: face.tokens.motion_fast
-        readonly property var motionCurve: [face.tokens.motion_curve_x1, face.tokens.motion_curve_y1, face.tokens.motion_curve_x2, face.tokens.motion_curve_y2, 1, 1]
+        readonly property int motionMs: t.motion_fast
+        readonly property var motionCurve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
         signal activated()
         implicitWidth: Math.max(implicitHeight, glyph.implicitWidth + 2 * pad)
-        implicitHeight: face.tokens.type_control_line + 2 * face.tokens.space_12
+        implicitHeight: t.type_control_line + 2 * t.space_12
         Accessible.role: Accessible.Button
         Accessible.name: accessibleName
         Accessible.onPressAction: tb.activated()
@@ -100,8 +102,8 @@ Item {
             anchors.centerIn: parent
             width: parent.width
             height: tb.pill
-            radius: face.tokens.space_10                            // 10 px (FACETOKENS1 EK)
-            color: area.containsMouse ? face.tokens.color_surface2 : "transparent"
+            radius: tb.t.space_10                                   // 10 px (FACETOKENS1 EK)
+            color: area.containsMouse ? tb.t.color_surface2 : "transparent"
             Behavior on color {
                 ColorAnimation {
                     objectName: "textButtonFillMotion"; duration: tb.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: tb.motionCurve
@@ -113,7 +115,7 @@ Item {
             anchors.centerIn: parent
             text: tb.label
             textFormat: Text.PlainText
-            color: face.tokens.color_text2
+            color: tb.t.color_text2
             font.pixelSize: tb.size
             font.weight: Font.Medium
             font.family: Theme.sans                                 // ASTRA1BRFIX: installed family, else the fallback
@@ -132,7 +134,7 @@ Item {
         spacing: bar.t.space_8
         Text {
             objectName: "linkNotice"
-            visible: face.link === "unreachable"
+            visible: !!face && face.link === "unreachable"
             x: bar.t.space_14
             text: "Predator'a ulaşılamıyor"
             textFormat: Text.PlainText
@@ -341,7 +343,7 @@ Item {
                     Flow {                                          // FACEATTCHIP1: the draft's chips above the input; full variant only
                         id: draftFlow
                         objectName: "draftChips"
-                        readonly property var chips: bar.variant === "full" && face.draftChips && typeof face.draftChips === "object" ? face.draftChips : []
+                        readonly property var chips: bar.variant === "full" && face && face.draftChips && typeof face.draftChips === "object" ? face.draftChips : []
                         visible: chips.length > 0
                         width: parent.width
                         spacing: bar.t.space_6
@@ -370,7 +372,7 @@ Item {
                         TalkButton {
                             id: mic
                             objectName: "talkButton"
-                            visible: bar.variant !== "mini" || face.talkAvailable === true
+                            visible: bar.variant !== "mini" || !!face && face.talkAvailable === true
                             x: bar.inset
                             y: bar.inset + entry.rowHeight - height
                         }
@@ -488,7 +490,7 @@ Item {
                                 id: attachBtn
                                 objectName: "attachButton"
                                 visible: bar.variant !== "mini"                         // mini unchanged: never shown there
-                                enabled: face.attachAvailable === true && face.shotBusy !== true
+                                enabled: !!face && face.attachAvailable === true && face.shotBusy !== true
                                 icon: "plus"
                                 label: "Ek ekle"
                                 Layout.preferredWidth: bar.hit
@@ -514,7 +516,7 @@ Item {
                                     function pickFile() { if (!visible || !attachFile.visible) return; shown = false; bar.attachRequested() }
                                     visible: shown && attachBtn.enabled
                                     width: bar.t.size_attach_menu_w
-                                    height: attachShot.height + (face.fileAttachAvailable === true ? attachFile.height : 0) + 2 * bar.t.space_6
+                                    height: attachShot.height + (face && face.fileAttachAvailable === true ? attachFile.height : 0) + 2 * bar.t.space_6
                                     parent: bar                                             // out of the clipped field: drawn and clicked over every later item
                                     z: 2
                                     x: shown ? attachBtn.mapToItem(bar, 0, 0).x : 0
@@ -552,7 +554,7 @@ Item {
                                     Item {                                                  // FILEATT1: the window opens the file picker
                                         id: attachFile
                                         objectName: "attachFile"
-                                        visible: face.fileAttachAvailable === true
+                                        visible: !!face && face.fileAttachAvailable === true
                                         y: attachShot.y + attachShot.height
                                         width: parent.width
                                         height: bar.hit
@@ -580,13 +582,13 @@ Item {
                             }
                             TextButton {                                    // FACESPEAKBIND1B: one stop control, only while playing
                                 objectName: "susturButton"
-                                visible: face.speechAvailable === true && face.speaking === true
+                                visible: !!face && face.speechAvailable === true && face.speaking === true
                                 label: "Sustur"
                                 onActivated: face.stopSpeaking()
                             }
                             ModeSwitch {                                    // K41: no speech engine, no selector
                                 objectName: "modeSwitch"
-                                visible: face.speechAvailable === true && !(bar.variant === "mini" && cancelTalk.visible)   // 460 px: the mode hides while dictating
+                                visible: !!face && face.speechAvailable === true && !(bar.variant === "mini" && cancelTalk.visible)   // 460 px: the mode hides while dictating
                             }
                             SendButton {
                                 objectName: "sendButton"

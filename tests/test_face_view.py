@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"  # forced: an inherited xcb on a headless runner would abort
 
-from PySide6.QtCore import Property, QObject, QPersistentModelIndex, QThreadPool, QUrl  # noqa: E402
+import shiboken6  # noqa: E402
+from PySide6.QtCore import Property, QCoreApplication, QEvent, QObject, QPersistentModelIndex, QThreadPool, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 from jarvis.face import pair_form, port, speak_player, status_word, tokens, view  # noqa: E402
@@ -519,16 +520,67 @@ class QmlSmokeTest(unittest.TestCase):  # negative 7
             with self.subTest(name=name):
                 qml = next(Path(view.__file__).parent.rglob(name))
                 v, warnings = QQuickView(), []
-                v.engine().warnings.connect(lambda found: warnings.extend(w.toString() for w in found))
+                v.engine().warnings.connect(lambda found, n=name: warnings.extend(f"{n}: {w.toString()}" for w in found))
                 v.rootContext().setContextProperty("face", face)
                 v.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
                 v.resize(900, 700)
                 v.setSource(QUrl.fromLocalFile(str(qml)))
                 APP.processEvents()
                 self.assertEqual(v.status(), QQuickView.Status.Ready, warnings)
-                self.assertEqual(warnings, [])
+                self.assertEqual(warnings, [], "\n" + "\n".join(warnings))  # FACEWARN1: uncut, one per line, with the view it came from
                 v.close()
                 v.deleteLater()
+
+    def shown(self, name, face, warnings, **props):
+        from PySide6.QtQuick import QQuickView
+        v = QQuickView()
+        v.engine().warnings.connect(lambda found: warnings.extend(f"{name}: {w.toString()}" for w in found))
+        v.rootContext().setContextProperty("face", face)
+        v.setInitialProperties(props)
+        v.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+        v.resize(900, 700)
+        v.setSource(QUrl.fromLocalFile(str(Path(view.__file__).parent / "qml" / name)))
+        APP.processEvents()
+        self.assertEqual(v.status(), QQuickView.Status.Ready, warnings)
+        return v
+
+    def test_neg_composer_loads_quietly_after_another_view_was_closed(self):  # FACEWARN1
+        warnings = []
+        old_face = view.FaceView(port.FakeService(views=(vm(row(1, "Salih", "selam")),)), Clock())
+        old = self.shown("ReadingView.qml", old_face, warnings)
+        old.close()
+        old.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertFalse(shiboken6.isValid(old))
+        shiboken6.delete(old_face)
+        v = self.shown("Composer.qml", view.FaceView(port.FakeService(views=(vm(),)), Clock()), warnings)
+        self.assertEqual(warnings, [], "\n" + "\n".join(warnings))
+        v.close()
+        v.deleteLater()
+
+    def test_neg_composer_outlives_its_face(self):  # FACEWARN1: no binding of Composer.qml reads a missing face
+        for variant in ("full", "mini"):
+            for gone in ("null", "deleted"):
+                with self.subTest(variant=variant, gone=gone):
+                    warnings = []
+                    face = view.FaceView(port.FakeService(views=(vm(),)), Clock())
+                    v = self.shown("Composer.qml", face, warnings, variant=variant)
+                    root = v.rootObject()
+                    face.textEdited("taslak")
+                    APP.processEvents()
+                    self.assertTrue(root.property("canSend"))
+                    hit = root.property("hit")
+                    if gone == "null":
+                        v.rootContext().setContextProperty("face", None)
+                    else:
+                        shiboken6.delete(face)
+                    APP.processEvents()
+                    own = [w for w in warnings if "/Composer.qml:" in w]  # its child files read face themselves
+                    self.assertEqual(own, [], "\n" + "\n".join(own))
+                    self.assertFalse(root.property("canSend"))
+                    self.assertEqual((root.property("given"), root.property("hit")), ("taslak", hit))
+                    v.close()
+                    v.deleteLater()
 
 
 T0 = 1_800_000_000.0

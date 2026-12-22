@@ -104,8 +104,8 @@ class SpeechStaticTests(unittest.TestCase):
     def test_selector_and_sustur_have_a_source(self):  # acceptance 2 and 4, K41
         text = self.text("Composer.qml")
         self.assertEqual(text.count("onActivated: face.stopSpeaking()"), 1)
-        self.assertIn("visible: face.speechAvailable === true && face.speaking === true", text)
-        self.assertIn("visible: face.speechAvailable === true && !(", text)
+        self.assertIn("visible: !!face && face.speechAvailable === true && face.speaking === true", text)
+        self.assertIn("visible: !!face && face.speechAvailable === true && !(", text)
 
 
 class SpeechLoaderTests(unittest.TestCase):
