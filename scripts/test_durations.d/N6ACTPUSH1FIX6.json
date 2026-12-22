@@ -1,0 +1,4 @@
+{"version": 1, "classes": {}, "tests": {
+  "tests.test_n6_act_push.NothingToFindTests.test_neg_push_process_that_was_never_created_frees_the_sha": 13.0,
+  "tests.test_n6_act_push.NothingToFindTests.test_neg_remote_with_a_ref_folder_renamed_by_hand_is_never_called_pushed": 5.3
+}}
