@@ -16,7 +16,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import sys
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,15 +26,20 @@ from jarvis import clarify, work_planner
 from jarvis.core import AgentCore
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
-from jarvis.work_ledger import RunSize, RunState, WorkLedgerError
+from jarvis.work_ledger import RunSize, RunState, WorkLedgerError, step_key
 from jarvis.work_plan import Plan
 
 GOOD_ENDS = ("awaiting_approval", "building")
 ENDS = GOOD_ENDS + (
     "bad_args", "no_model", "no_db", "already_taken", "bad_brief", "no_target", "plan_failed",
-    "plan_expired", "ledger_refused", "unknown_run", "approval_refused", "tasks_incomplete", "failed")
+    "ledger_refused", "unknown_run", "approval_refused", "tasks_incomplete", "failed")
 BRIEF_CAP = 64 * 1024  # bytes of brief JSON
 APPROVAL_TTL_S = 86_400  # as long as the core's read-back approval; the plan's own expiry can shorten it
+PLAN_MAX_S = 30 * 86_400  # a plan that lives longer is a wrong answer, not a plan
+# A last name Windows gives no new folder. ":" and blank ends are judged on the whole real path.
+_BAD_NAME = re.compile(
+    r'[<>"|?*\x00-\x1f\x7f-\x9f]|\.\Z'
+    r'|^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9\u00b9\u00b2\u00b3]) *(\.|\Z)', re.IGNORECASE)
 _HEX16 = re.compile(r"[0-9a-f]{16}", re.ASCII)
 _VALUES = {  # closed patterns for every value that is not a path
     "--item": _HEX16,
@@ -67,9 +74,17 @@ def _report(path, end, facts):
     try:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_bytes((json.dumps({"end": end, **facts}, ensure_ascii=True) + "\n").encode("ascii"))
-        os.replace(tmp, target)
+        line = (json.dumps({"end": end, **facts}, ensure_ascii=True) + "\n").encode("ascii")
+        tmp = target.with_name(f"{target.name}.{secrets.token_hex(8)}.tmp")
+        with open(tmp, "xb") as out:  # a file of its own, never one that waits there
+            try:
+                out.write(line)
+                out.close()
+                os.replace(tmp, target)
+            except OSError:
+                out.close()
+                tmp.unlink()
+                raise
         return True
     except Exception:  # noqa: BLE001 - whatever stops the write, the exit code says it
         return False
@@ -97,12 +112,20 @@ def _work(pairs, plan_model, clock, facts):
     if intake and not callable(plan_model):
         return "no_model"  # nothing in production passes a plan model yet
     db = Path(pairs["--db"])
-    if not db.is_file():
-        return "no_db"  # never create a ledger
+    if not db.is_file() or not db.stat().st_size:
+        return "no_db"  # never create a ledger, nor start one in an empty file
     core = AgentCore(ToolRegistry(), SQLiteMemoryStore(db))
     if intake:
         return _intake(core, pairs, plan_model, clock, facts)
     return _approve(core, pairs, clock, facts)
+
+
+def _unique(pairs):
+    """A JSON object whose keys are all different."""
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("duplicate key")
+    return found
 
 
 def _read_brief(path):
@@ -112,46 +135,89 @@ def _read_brief(path):
             raw = f.read(BRIEF_CAP + 1)
         if len(raw) > BRIEF_CAP:
             return None
-        brief = clarify.fill_brief(clarify.ProjectBrief(), json.loads(raw.decode("utf-8")))
+        brief = clarify.fill_brief(clarify.ProjectBrief(), json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_unique))
     except (OSError, ValueError, RecursionError):
         return None
     return None if clarify.empty_slots(brief) else brief
 
 
-def _target_ok(target):
-    """A folder, or a new folder directly in one that exists. Drive paths only: judging a UNC path
-    would reach the network, and a relative one would land in this process's folder."""
-    if not re.match(r"[A-Za-z]:[\\/]", target):
-        return False
-    path = Path(target)
-    return path.parent.is_dir() and (path.is_dir() or not path.exists())
+def _real_target(text):
+    """The one real path of a folder, or of a new folder directly in one that exists; None when there is
+    none. Drive paths only: judging a UNC path would reach the network, and a relative one would land in
+    this process's folder. Windows has many names for one folder, so only this path is judged and used."""
+    if not re.match(r"[A-Za-z]:[\\/]", text):
+        return None
+    try:
+        try:
+            real = os.path.realpath(text, strict=True)
+        except FileNotFoundError:
+            path = Path(text)
+            if _BAD_NAME.search(path.name) or os.path.lexists(path):  # there, yet not found: a dead link
+                return None
+            folder = os.path.realpath(path.parent, strict=True)
+            real = os.path.join(folder, path.name)
+        else:
+            folder = real
+        if not os.path.isdir(folder):
+            return None
+    except (OSError, ValueError):
+        return None
+    # no network folder behind a link, no stream name, and no blank end that brief_facts would strip
+    return real if re.fullmatch(r"[A-Za-z]:\\[^:]*", real) and real == real.strip() else None
+
+
+def _planning(core, run_id):
+    """What the ledger stored when the run was made; {} when it holds no plan."""
+    payloads = (json.loads(event.payload_json) for event in core.memory.work_events(run_id))
+    return next((p for p in payloads if "plan" in p), {})
+
+
+def _wait_for_card(core, run_id, stored, size, boot, at, facts):
+    core.advance_project_run(run_id, RunState.AWAITING_APPROVAL, boot_id=boot, at=at)
+    facts.update(run=run_id, plan_hash=stored, plan_size=size)
+    return "awaiting_approval"
 
 
 def _intake(core, pairs, plan_model, clock, facts):
-    run_id = "item-" + pairs["--item"]
-    if core.memory.latest_work_run(run_id) is not None:
-        return "already_taken"  # before the plan model is asked
+    run_id, boot = "item-" + pairs["--item"], pairs["--boot"]
+    run = core.memory.latest_work_run(run_id)
+    if run is not None:  # judged before the plan model is asked
+        stored = _planning(core, run_id)
+        if run.state is not RunState.PLANNING or not stored:
+            return "already_taken"
+        try:  # an earlier intake stopped between its two ledger writes
+            return _wait_for_card(core, run_id, stored["plan_hash"], stored["size"], boot,
+                                  max(clock(), run.updated_at), facts)
+        except WorkLedgerError:
+            return "ledger_refused"
     brief = _read_brief(pairs["--brief"])
     if brief is None:
         return "bad_brief"
-    if not _target_ok(brief.target_location.strip()):
+    target = _real_target(brief.target_location)
+    if target is None:
         return "no_target"
+    brief = replace(brief, target_location=target)  # planner, path rules, ledger and card see one path
     root, known = work_planner.brief_facts(brief, large_forced=False)  # it reads the manual examples itself
     planned = work_planner.plan_project(brief, root, known, plan_model)
     if type(planned) is not work_planner.Planned:
         return "plan_failed"
     at = clock()  # after the model calls
-    if planned.plan.expires_at <= at.timestamp():
-        return "plan_expired"  # before the run exists, so the item can be taken in again
-    boot = pairs["--boot"]
+    # What approval will need, before the run exists, so a refused item can be taken in again. Whole
+    # numbers only: the model may answer an expiry no float holds.
+    if not planned.plan.slices or not 0 < planned.plan.expires_at - int(at.timestamp()) <= PLAN_MAX_S:
+        return "plan_failed"
+    try:  # the ledger names a step after its slice, and only once the run is building
+        for ordinal, piece in enumerate(planned.plan.slices, start=1):
+            step_key(run_id, ordinal, piece.slice_id.lower())
+    except WorkLedgerError:
+        return "plan_failed"
     try:  # large whatever the plan's shape: the ledger lets only a large run wait for a card
         core.create_project_run(run_id, planned.plan, project_root=root, jarvis_repo=known["jarvis_repo"],
                                 size=RunSize.LARGE, boot_id=boot, at=at)
-        core.advance_project_run(run_id, RunState.AWAITING_APPROVAL, boot_id=boot, at=at)
+        return _wait_for_card(core, run_id, planned.plan_hash, planned.size, boot, at, facts)
     except WorkLedgerError:
         return "ledger_refused"  # e.g. another intake of this item got there first
-    facts.update(run=run_id, plan_hash=planned.plan_hash, plan_size=planned.size)
-    return "awaiting_approval"
 
 
 def _approve(core, pairs, clock, facts):
@@ -159,10 +225,15 @@ def _approve(core, pairs, clock, facts):
     run = core.memory.latest_work_run(run_id)
     if run is None:
         return "unknown_run"
-    payloads = [json.loads(event.payload_json) for event in core.memory.work_events(run_id)]
-    plan = Plan.from_dict(next(p["plan"] for p in reversed(payloads) if "plan" in p))
+    stored = _planning(core, run_id)
+    if run.state is not RunState.AWAITING_APPROVAL or pairs["--plan-hash"] != stored["plan_hash"]:
+        return "approval_refused"
+    plan = Plan.from_dict(stored["plan"])
     at = max(clock(), run.updated_at)
-    expires_at = at + timedelta(seconds=min(plan.expires_at - at.timestamp(), APPROVAL_TTL_S))
+    left = plan.expires_at - int(at.timestamp())  # whole seconds, as the core judges it
+    if left <= 0 or _real_target(stored["project_root"]) != stored["project_root"]:
+        return "approval_refused"
+    expires_at = at + timedelta(seconds=min(left, APPROVAL_TTL_S))
     session = core.start_session(plan.goal)  # first: if this fails the run can still be approved
     try:
         core.approve_project_plan(run_id, pairs["--plan-hash"], approver="operator", boot_id=boot,
@@ -172,6 +243,8 @@ def _approve(core, pairs, clock, facts):
     facts["run"] = run_id
     try:
         core.create_project_slice_tasks(session.id, run_id, at=at)
+        if core.memory.latest_work_run(run_id).state is not RunState.BUILDING:
+            return "tasks_incomplete"  # another boot marked it interrupted meanwhile
     except Exception:  # noqa: BLE001 - the run is building with half its tasks: never enqueue it
         return "tasks_incomplete"
     facts.update(session=session.id, plan_hash=pairs["--plan-hash"])

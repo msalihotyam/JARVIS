@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_work_intake.IntakeApprovalTests": 1.0,
+    "tests.test_work_intake.IntakePlanTests": 3.0,
+    "tests.test_work_intake.IntakeTargetTests": 4.0
+  }
+}

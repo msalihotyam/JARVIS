@@ -1,5 +1,6 @@
 """AC2INTAKE1: one remaining-work item -> a run awaiting its plan card -> a building run with tasks."""
 
+import ctypes
 import json
 import os
 import subprocess
@@ -24,6 +25,7 @@ from tests.test_work_planner import FakePlanner
 
 BOOT = "0123456789abcdef"
 NOW = datetime(2026, 10, 1, 9, tzinfo=timezone.utc)
+START = int(NOW.timestamp())
 ITEM = item_id({"part": "V2", "work": "tarif defteri", "status": "sırada", "tone": "wait"})
 RUN = "item-" + ITEM
 CLASSES = {key: example()[key] for key in ("connector_classes", "operation_classes")}
@@ -34,7 +36,7 @@ class IntakeBase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
+        self.dir = Path(os.path.realpath(tmp.name))  # TEMP can be a short 8.3 spelling
         self.db = self.dir / "x.db"
         self.memory = SQLiteMemoryStore(self.db)
         self.core = AgentCore(ToolRegistry(), self.memory)
@@ -52,7 +54,7 @@ class IntakeBase(unittest.TestCase):
     def plan(self, **changes):
         """A plan reply without declared action classes, so a new folder makes it small."""
         return json.dumps({**example(), "project_root": self.root, "connector_classes": [],
-                           "operation_classes": [], **changes})
+                           "operation_classes": [], "expires_at": START + 7 * 86_400, **changes})
 
     def argv(self, mode, /, **changes):
         own = ({"--item": ITEM, "--brief": str(self.brief_path)} if mode == "intake"
@@ -118,7 +120,7 @@ class IntakeRefusalTests(IntakeBase):
     def test_expired_plan_is_refused(self):
         for expires_at in (int(NOW.timestamp()), int(NOW.timestamp()) - 1):
             with self.subTest(expires_at=expires_at):
-                self.assertEqual({"end": "plan_expired"}, self.intake(self.plan(expires_at=expires_at)))
+                self.assertEqual({"end": "plan_failed"}, self.intake(self.plan(expires_at=expires_at)))
                 self.assertIsNone(self.memory.latest_work_run(RUN))
         # nothing was taken, so the same item can come in again with a fresh plan
         report = self.intake(self.plan(expires_at=int(NOW.timestamp()) + 60))
@@ -132,7 +134,8 @@ class IntakeRefusalTests(IntakeBase):
         a_file = self.dir / "file.txt"
         a_file.write_text("x", encoding="utf-8")
         for target in ("proj", ".", "\\\\server\\share\\proj", "//server/share/proj", "C:proj",
-                       str(self.dir / "missing" / "proj"), str(a_file), str(a_file / "proj")):
+                       str(self.dir / "missing" / "proj"), str(a_file), str(a_file / "proj"),
+                       f"{self.dir}\\a:b", f"{self.dir}\\missing\\..\\a:b"):
             with self.subTest(target=target):
                 self.write_brief(target_location=target)
                 self.assertEqual({"end": "no_target"}, self.intake())
@@ -296,7 +299,7 @@ class IntakeBuildTests(IntakeBase):
     def test_approval_lasts_a_day_or_until_the_plan_expires(self):
         start = int(NOW.timestamp())
         for item, expires_at, want in (("a" * 16, start + 60, start + 60),
-                                       ("b" * 16, 10 ** 17, start + 86_400)):
+                                       ("b" * 16, start + 2 * 86_400, start + 86_400)):
             with self.subTest(expires_at=expires_at), mock.patch(f"{__name__}.RUN", "item-" + item):
                 taken = self.intake(self.plan(expires_at=expires_at), item=item)
                 self.assertEqual("building", self.approve(taken["plan_hash"])["end"])
@@ -314,6 +317,291 @@ class IntakeBuildTests(IntakeBase):
                               timeout=120, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         self.assertEqual((1, b"", b""), (done.returncode, done.stdout, done.stderr))
         self.assertEqual({"end": "no_model"}, json.loads(self.report_path.read_text(encoding="ascii")))
+
+
+class IntakeTargetTests(IntakeBase):
+    """The real folder is judged and used, whatever name the brief gives it."""
+
+    def take(self, target):
+        """Intake with a planner that copies the root it was given, like an obedient model."""
+        self.write_brief(target_location=str(target))
+        self.seen = []
+
+        def planner(context):
+            self.seen.append((context["project_root"], context["brief"]["target_location"]))
+            return self.plan(project_root=context["project_root"])
+        return self.run_main(self.argv("intake"), planner)["end"]
+
+    def assertRefusedAs(self, real, target):
+        """The planner saw the real path, so the protected-folder rule could refuse it."""
+        self.assertEqual("plan_failed", self.take(target))
+        self.assertEqual({(str(real), str(real))}, set(self.seen))
+        self.assertIsNone(self.memory.latest_work_run(RUN))
+
+    def assertNoTarget(self, target):
+        self.assertEqual("no_target", self.take(target))
+        self.assertEqual([], self.seen)
+        self.assertIsNone(self.memory.latest_work_run(RUN))
+
+    def assertTakenAs(self, real, target):
+        self.assertEqual("awaiting_approval", self.take(target))
+        self.assertEqual([(str(real), str(real))], self.seen)
+        payload = json.loads(self.memory.work_events(RUN)[0].payload_json)
+        self.assertEqual((str(real), str(real)), (payload["project_root"], payload["plan"]["project_root"]))
+
+    def protected(self, name):
+        (self.dir / name / "sub").mkdir(parents=True)
+        return self.dir / name / "sub"
+
+    def junction(self, link, target):
+        try:
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        except (ImportError, OSError) as exc:
+            self.skipTest(f"no junction can be made here: {exc}")
+
+    def test_trailing_dot_alias_of_a_protected_folder(self):
+        for name in (".jarvis", ".git", "data"):
+            with self.subTest(name):
+                real = self.protected(name)
+                self.assertRefusedAs(real, self.dir / (name + ".") / "sub")
+                self.assertRefusedAs(real.parent / "new", self.dir / (name + ".") / "new")
+                self.assertRefusedAs(real.parent, str(real.parent) + ".")
+
+    def test_trailing_space_alias_of_a_protected_folder(self):
+        real = self.protected(".jarvis")
+        self.assertRefusedAs(real, str(self.dir) + "\\.jarvis \\sub")
+
+    def test_stream_alias_of_a_protected_folder(self):
+        real = self.protected(".jarvis")
+        self.assertRefusedAs(real, str(self.dir) + "\\.jarvis::$INDEX_ALLOCATION\\sub")
+
+    def test_junction_to_a_protected_folder(self):
+        real = self.protected(".jarvis")
+        self.junction(self.dir / "link", real.parent)
+        self.assertRefusedAs(real, self.dir / "link" / "sub")
+        self.assertRefusedAs(real.parent, self.dir / "link")
+        self.assertRefusedAs(real.parent / "new", self.dir / "link" / "new")
+
+    def test_short_name_of_a_protected_folder(self):
+        real = self.protected(".jarvis")
+        buf = ctypes.create_unicode_buffer(1024)
+        if os.name != "nt" or not ctypes.windll.kernel32.GetShortPathNameW(str(real), buf, len(buf)) \
+                or ".jarvis" in buf.value.lower():
+            self.skipTest("this volume has no short names")
+        self.assertRefusedAs(real, buf.value)
+
+    def test_colon_after_the_drive_is_refused(self):
+        for tail in ("a:b", "a::$DATA", "proj:x:$DATA", "a:b\\proj"):
+            with self.subTest(tail):
+                self.assertNoTarget(f"{self.dir}\\{tail}")  # joined as text: pathlib reads "a:" as a drive
+
+    def test_last_name_windows_would_change_is_refused(self):
+        for name in ("name.", "name..", "name ", "name\t", "name\n", "name\u00a0"):
+            with self.subTest(name):
+                self.assertNoTarget(str(self.dir) + "\\" + name)
+
+    def test_existing_folder_with_a_blank_end_is_refused(self):
+        (self.dir / "name\u00a0").mkdir()  # brief_facts would strip it and name another folder
+        self.assertNoTarget(self.dir / "name\u00a0")
+
+    def test_device_name_is_refused(self):
+        for name in ("NUL", "nul.txt", "CON", "con.a.b", "prn", "AUX", "com1", "LPT9.x", "COM\u00b9",
+                     "conin$", "CONOUT$", "con .txt"):
+            with self.subTest(name):
+                self.assertNoTarget(self.dir / name)
+        self.assertTakenAs(self.dir / "console", self.dir / "console")
+
+    def test_bad_characters_are_refused_before_the_system_is_trusted(self):
+        for char in '<>"|?*\x01\x1f\x7f\x9f':
+            with self.subTest(char=char):
+                self.assertNoTarget(str(self.dir) + "\\a" + char + "b")
+                # a file system that calls such a name just missing changes nothing
+                real = os.path.realpath
+
+                def missing(path, *, strict=False):
+                    if char in str(path):
+                        raise FileNotFoundError(path)
+                    return real(path, strict=strict)
+                with mock.patch("os.path.realpath", missing):
+                    self.assertNoTarget(str(self.dir) + "\\a" + char + "b")
+
+    def test_real_path_on_a_network_is_refused(self):
+        for real in ("\\\\server\\share\\proj", "\\\\?\\C:\\proj", "\\\\?\\UNC\\server\\share"):
+            with self.subTest(real), mock.patch("os.path.realpath", return_value=real), \
+                    mock.patch("os.path.isdir", return_value=True):
+                self.assertNoTarget(self.root)
+
+    def test_network_and_long_forms_are_never_opened(self):
+        with mock.patch("os.path.realpath", side_effect=AssertionError("opened")):
+            for target in ("\\\\server\\share\\proj", "//server/share", "\\\\?\\" + self.root,
+                           "\\\\.\\C:\\proj", " " + self.root, "C:proj", "proj"):
+                with self.subTest(target):
+                    self.assertIsNone(work_intake._real_target(target))
+
+    def test_link_to_nowhere_is_refused(self):
+        gone = self.dir / "gone"
+        gone.mkdir()
+        self.junction(self.dir / "link", gone)
+        gone.rmdir()
+        self.assertNoTarget(self.dir / "link")
+        self.assertNoTarget(self.dir / "link" / "new")
+
+    def test_other_spelling_is_stored_as_the_real_folder(self):
+        real = self.dir / "Tarif Defteri"
+        real.mkdir()
+        self.assertTakenAs(real, str(self.dir / "x" / ".." / "TARIF defteri").replace("\\", "/") + "/")
+
+    def test_new_folder_keeps_its_name_in_the_real_parent(self):
+        (self.dir / "Kitap").mkdir()
+        self.assertTakenAs(self.dir / "Kitap" / "Yeni", str(self.dir / "KITAP" / "Yeni").replace("\\", "/"))
+
+    def test_harmless_junction_is_stored_as_the_folder_it_points_to(self):
+        real = self.dir / "real"
+        real.mkdir()
+        self.junction(self.dir / "link", real)
+        self.assertTakenAs(real, self.dir / "link")
+
+
+class IntakePlanTests(IntakeBase):
+    """Everything approval needs is checked before the run is stored."""
+
+    def assertNotTaken(self, reply):
+        self.assertEqual({"end": "plan_failed"}, self.intake(reply))
+        self.assertEqual(1, self.asked)
+        self.assertIsNone(self.memory.latest_work_run(RUN))
+
+    def test_expiry_too_far_away_is_refused(self):
+        for expires_at in (START + 30 * 86_400 + 1, 10 ** 17, 10 ** 400):
+            with self.subTest(digits=len(str(expires_at))):
+                self.assertNotTaken(self.plan(expires_at=expires_at))
+        taken = self.intake(self.plan(expires_at=START + 30 * 86_400))
+        self.assertEqual("building", self.approve(taken["plan_hash"])["end"])
+
+    def test_slice_the_ledger_cannot_name_is_refused(self):
+        for bad in ("s_1", "a.b", "-x", "slice 1", "a" * 41):
+            with self.subTest(bad):
+                self.assertNotTaken(self.plan(slices=[SLICE, {**SLICE, "slice_id": bad}], child_count=2))
+        taken = self.intake(self.plan(slices=[{**SLICE, "slice_id": "S-1"}]))  # the ledger lowers it
+        self.assertEqual("building", self.approve(taken["plan_hash"])["end"])
+
+    def test_plan_without_slices_is_refused(self):
+        self.assertNotTaken(self.plan(slices=[], child_count=0))
+        self.assertEqual("awaiting_approval", self.intake()["end"])
+
+    def test_stop_between_the_ledger_writes_is_carried_on(self):
+        with mock.patch.object(AgentCore, "advance_project_run", side_effect=OSError("disk full")):
+            self.assertEqual({"end": "failed"}, self.intake())
+        self.assertIs(RunState.PLANNING, self.state())
+        self.brief_path.unlink()  # neither the brief nor the planner is needed again
+        self.now = NOW - timedelta(minutes=5)  # a clock behind the run
+        taken = self.intake()
+        self.assertEqual(("awaiting_approval", RUN, 0), (taken["end"], taken["run"], self.asked))
+        self.assertIs(RunState.AWAITING_APPROVAL, self.state())
+        self.assertEqual({"end": "already_taken"}, self.intake())
+        self.assertEqual("building", self.approve(taken["plan_hash"])["end"])
+
+    def test_carrying_on_that_the_ledger_refuses(self):
+        with mock.patch.object(AgentCore, "advance_project_run", side_effect=OSError("disk full")):
+            self.intake()
+        with mock.patch.object(AgentCore, "advance_project_run", side_effect=WorkLedgerError("race")):
+            self.assertEqual({"end": "ledger_refused"}, self.intake())
+
+    def test_interrupted_run_is_not_carried_on(self):
+        self.intake()
+        self.core.recover_project_runs("f" * 16, now=self.now)
+        self.assertIs(RunState.INTERRUPTED, self.state())
+        self.assertEqual({"end": "already_taken"}, self.intake())
+
+    def test_duplicate_brief_key_is_refused(self):
+        good = self.brief_path.read_text(encoding="utf-8")
+        for extra in ('{"goal": "a", ', '{"go\\u0061l": "a", '):
+            with self.subTest(extra):
+                self.brief_path.write_text(extra + good[1:], encoding="utf-8")
+                self.assertEqual({"end": "bad_brief"}, self.intake())
+                self.assertEqual(0, self.asked)
+
+    def test_empty_ledger_file_is_refused_and_stays_empty(self):
+        empty = self.dir / "empty.db"
+        empty.write_bytes(b"")
+        for mode in ("intake", "approve"):
+            with self.subTest(mode):
+                argv = self.argv(mode, db=str(empty))
+                self.assertEqual({"end": "no_db"}, self.run_main(argv, FakePlanner(self.plan())))
+                self.assertEqual(0, empty.stat().st_size)
+
+    def test_report_never_writes_through_a_waiting_temp_file(self):
+        self.report_path.parent.mkdir()
+        other = self.dir / "other.txt"
+        other.write_text("keep", encoding="utf-8")
+        os.link(other, str(self.report_path) + ".tmp")
+        self.assertEqual("awaiting_approval", self.intake()["end"])
+        self.assertEqual("keep", other.read_text(encoding="utf-8"))
+
+    def test_report_temp_file_is_new_and_is_not_left_behind(self):
+        taken = []
+        with mock.patch.object(work_intake.os, "replace", side_effect=OSError("locked")) as replace:
+            for _ in range(2):
+                self.assertFalse(work_intake._report(str(self.report_path), "failed", {}))
+                taken.append(replace.call_args.args[0])
+                self.assertEqual([], list(self.report_path.parent.iterdir()))
+        self.assertEqual(2, len(set(taken)))
+        # a file that already has the temp name is not opened, and not removed
+        Path(taken[0]).write_text("keep", encoding="utf-8")
+        token = Path(taken[0]).name.split(".")[-2]
+        with mock.patch.object(work_intake.secrets, "token_hex", return_value=token):
+            self.assertFalse(work_intake._report(str(self.report_path), "failed", {}))
+        self.assertEqual("keep", Path(taken[0]).read_text(encoding="utf-8"))
+
+
+class IntakeApprovalTests(IntakeBase):
+    """A refused approval leaves nothing behind."""
+
+    def assertRefusedWithoutSession(self, plan_hash, state=RunState.AWAITING_APPROVAL):
+        with mock.patch.object(AgentCore, "start_session") as start:
+            self.assertEqual({"end": "approval_refused"}, self.approve(plan_hash))
+        start.assert_not_called()
+        self.assertIs(state, self.state())
+
+    def test_wrong_hash_starts_no_session(self):
+        self.intake()
+        self.assertRefusedWithoutSession("0" * 64)
+
+    def test_lapsed_plan_starts_no_session(self):
+        plan_hash = self.intake(self.plan(expires_at=START + 60))["plan_hash"]
+        for seconds in (60, 60.5, 61):
+            with self.subTest(seconds=seconds):
+                self.now = NOW + timedelta(seconds=seconds)
+                self.assertRefusedWithoutSession(plan_hash)
+        self.now = NOW + timedelta(seconds=59.5)
+        self.assertEqual("building", self.approve(plan_hash)["end"])
+
+    def test_repeated_approval_starts_no_session(self):
+        plan_hash = self.intake()["plan_hash"]
+        self.approve(plan_hash)
+        self.assertRefusedWithoutSession(plan_hash, RunState.BUILDING)
+
+    def test_root_that_became_a_file_is_refused(self):
+        plan_hash = self.intake()["plan_hash"]
+        Path(self.root).write_text("x", encoding="utf-8")
+        self.assertRefusedWithoutSession(plan_hash)
+
+    def test_root_that_became_a_link_is_refused(self):
+        plan_hash = self.intake()["plan_hash"]
+        (self.dir / "other").mkdir()
+        IntakeTargetTests.junction(self, self.root, self.dir / "other")
+        self.assertRefusedWithoutSession(plan_hash)
+
+    def test_run_interrupted_by_another_boot_is_not_reported_building(self):
+        plan_hash = self.intake()["plan_hash"]
+        create = AgentCore.create_project_slice_tasks
+
+        def late(core, *args, **kwargs):
+            core.recover_project_runs("f" * 16, now=self.now)
+            return create(core, *args, **kwargs)
+        with mock.patch.object(AgentCore, "create_project_slice_tasks", late):
+            self.assertEqual({"end": "tasks_incomplete", "run": RUN}, self.approve(plan_hash))
+        self.assertIs(RunState.INTERRUPTED, self.state())
 
 
 if __name__ == "__main__":
