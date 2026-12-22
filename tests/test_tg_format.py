@@ -425,6 +425,17 @@ class TgTableTests(unittest.TestCase):
                             ("1\u202f0", 3), ("a_b·c", 5), ("–…│€₺", 5)):
             self.assertEqual(table_to_pre(table(["h"], [cell])), "h\n" + "-" * width + "\n" + cell, ascii(cell))
 
+    def test_trigram_and_play_symbols_width_two(self):
+        wide = [chr(c) for c in range(0x2630, 0x2638)] + ["\u25b6", "\u25c0"]
+        cells = [(ch, 2) for ch in wide] + [(ch + "\ufe0f", 2) for ch in wide]  # the selector adds nothing
+        cells += [(ch, 1) for ch in "\u25b5\u25b7\u25bf\u25c1\u262d"]  # neighbours stay narrow
+        cells += [("\u2630\u2637", 4), ("\u25b6 x", 4)]
+        for cell, width in cells:
+            self.assertEqual(table_to_pre(table(["h"], [cell])), "h\n" + "-" * width + "\n" + cell, ascii(cell))
+        # the padding of the next column follows the same width
+        self.assertEqual(table_to_pre(table(["abc", "n"], ["\u2630", "1"], ["\u25b6", "2"])),
+                         "abc  n\n---  -\n\u2630   1\n\u25b6   2")
+
     def test_table_becomes_pre_entity(self):
         text = "\n".join(["**Özet** 😀"] + table(["Ad", "Not"], ["Ali", "✅"], ["Ece", "*5*"]) + ["", "_son_"])
         plain, ents = to_entities(text)
