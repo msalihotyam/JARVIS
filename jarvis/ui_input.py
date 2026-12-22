@@ -4,6 +4,7 @@ Pure module, wired later. Input never fights the user and never runs away:
 - at least MIN_GAP_S between two actions;
 - if the user gave input in the last YIELD_S, wait (re-reading) until they stop;
 - at most MAX_ACTIONS actions per Input (one Input per job), then Refused("cap");
+- one action at a time per Input: a call during another one is Refused("busy"), never queued;
 - every bad argument or injected failure is a typed Refused; nothing raises.
 
 Everything is injected (sender, idle reader, screen metrics, clock, sleep). The real
@@ -14,7 +15,6 @@ those two Win32 calls in jarvis/ (tests check this by AST and never call them).
 from __future__ import annotations
 
 import ctypes
-import threading
 import unicodedata
 from dataclasses import dataclass
 from typing import Callable
@@ -23,6 +23,7 @@ MIN_GAP_S = 0.3
 YIELD_S = 5.0
 MAX_ACTIONS = 60
 MAX_TEXT_BYTES = 4096
+MAX_SCREEN = 65536  # SendInput has 65536 absolute steps per axis, more pixels cannot be told apart
 # Our own SendInput resets the idle tick too; input no later than this after our send is ours.
 # shortcut: a real user input inside this window counts as ours, upgrade to a low-level hook flag if it matters.
 OWN_INPUT_S = 0.05
@@ -66,60 +67,77 @@ class Input:
         self._metrics = metrics
         self._count = 0
         self._sent_at: float | None = None
-        # One action at a time: cap check through send, so no two threads interleave.
-        self._lock = threading.Lock()
+        self._free = [True]  # the one token an action holds while it runs
 
     def click(self, x, y) -> Refused | None:
-        with self._lock:
-            if self._count >= MAX_ACTIONS:
-                return Refused("cap")
-            try:
-                left, top, width, height = self._metrics()
-            except Exception:
-                return Refused("metrics")
-            if not all(map(_int, (left, top, width, height))) or width <= 0 or height <= 0:
-                return Refused("metrics")
-            if not (_int(x) and _int(y)) or not (left <= x < left + width and top <= y < top + height):
-                return Refused("coordinates")
-            dx = -(-(x - left) * 65535 // max(width - 1, 1))  # ceil: maps back to x
-            dy = -(-(y - top) * 65535 // max(height - 1, 1))
-            where = MOVE | ABSOLUTE | VIRTUALDESK
-            return self._act(((MOUSE, dx, dy, where), (MOUSE, dx, dy, where | LEFTDOWN), (MOUSE, dx, dy, where | LEFTUP)))
+        return self._alone(self._click, x, y)
 
     def type_text(self, text) -> Refused | None:
-        with self._lock:
-            if self._count >= MAX_ACTIONS:
-                return Refused("cap")
-            if type(text) is not str or not text:
-                return Refused("text")
-            try:
-                data = text.encode("utf-8")
-            except UnicodeEncodeError:  # lone surrogate
-                return Refused("text")
-            if len(data) > MAX_TEXT_BYTES:
-                return Refused("text_size")
-            if any(unicodedata.category(c) == "Cc" and c not in "\t\n" for c in text):
-                return Refused("control")
-            events: list[Event] = []
-            for c in text:
-                if c in "\t\n":
-                    vk = KEYS["tab" if c == "\t" else "enter"]
-                    events += [(KEYBOARD, vk, 0, 0), (KEYBOARD, vk, 0, KEYUP)]
-                    continue
-                raw = c.encode("utf-16-le")
-                for i in range(0, len(raw), 2):  # astral chars go as two surrogate units
-                    unit = int.from_bytes(raw[i:i + 2], "little")
-                    events += [(KEYBOARD, 0, unit, UNICODE), (KEYBOARD, 0, unit, UNICODE | KEYUP)]
-            return self._act(tuple(events))
+        return self._alone(self._type_text, text)
 
     def key(self, name) -> Refused | None:
-        with self._lock:
-            if self._count >= MAX_ACTIONS:
-                return Refused("cap")
-            vk = KEYS.get(name) if type(name) is str else None
-            if vk is None:
-                return Refused("key")
-            return self._act(((KEYBOARD, vk, 0, 0), (KEYBOARD, vk, 0, KEYUP)))
+        return self._alone(self._key, name)
+
+    def _alone(self, action, *args) -> Refused | None:
+        """Run one action from cap check through send; a second caller is refused at once, never queued."""
+        try:
+            token = self._free.pop()  # atomic, so only one caller gets it
+        except IndexError:
+            return Refused("busy")
+        try:
+            return action(*args)
+        finally:
+            self._free.append(token)
+
+    def _click(self, x, y) -> Refused | None:
+        if self._count >= MAX_ACTIONS:
+            return Refused("cap")
+        try:
+            left, top, width, height = self._metrics()
+        except Exception:
+            return Refused("metrics")
+        if not all(map(_int, (left, top, width, height))) \
+                or not (0 < width <= MAX_SCREEN and 0 < height <= MAX_SCREEN):
+            return Refused("metrics")
+        if not (_int(x) and _int(y)) or not (left <= x < left + width and top <= y < top + height):
+            return Refused("coordinates")
+        dx = -(-(x - left) * 65535 // max(width - 1, 1))  # ceil: maps back to x
+        dy = -(-(y - top) * 65535 // max(height - 1, 1))
+        where = MOVE | ABSOLUTE | VIRTUALDESK
+        return self._act(((MOUSE, dx, dy, where), (MOUSE, dx, dy, where | LEFTDOWN), (MOUSE, dx, dy, where | LEFTUP)))
+
+    def _type_text(self, text) -> Refused | None:
+        if self._count >= MAX_ACTIONS:
+            return Refused("cap")
+        if type(text) is not str or not text:
+            return Refused("text")
+        try:
+            data = text.encode("utf-8")
+        except UnicodeEncodeError:  # lone surrogate
+            return Refused("text")
+        if len(data) > MAX_TEXT_BYTES:
+            return Refused("text_size")
+        if any(unicodedata.category(c) == "Cc" and c not in "\t\n" for c in text):
+            return Refused("control")
+        events: list[Event] = []
+        for c in text:
+            if c in "\t\n":
+                vk = KEYS["tab" if c == "\t" else "enter"]
+                events += [(KEYBOARD, vk, 0, 0), (KEYBOARD, vk, 0, KEYUP)]
+                continue
+            raw = c.encode("utf-16-le")
+            for i in range(0, len(raw), 2):  # astral chars go as two surrogate units
+                unit = int.from_bytes(raw[i:i + 2], "little")
+                events += [(KEYBOARD, 0, unit, UNICODE), (KEYBOARD, 0, unit, UNICODE | KEYUP)]
+        return self._act(tuple(events))
+
+    def _key(self, name) -> Refused | None:
+        if self._count >= MAX_ACTIONS:
+            return Refused("cap")
+        vk = KEYS.get(name) if type(name) is str else None
+        if vk is None:
+            return Refused("key")
+        return self._act(((KEYBOARD, vk, 0, 0), (KEYBOARD, vk, 0, KEYUP)))
 
     def _wait(self) -> Refused | float:
         """Sleep out the action gap and any recent user input; re-read after every sleep. Returns the last clock read."""

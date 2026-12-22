@@ -207,7 +207,8 @@ class TestRefusals(unittest.TestCase):
             rig = Rig()
             self.assert_refused(rig, rig.make(metrics=metrics).click(1, 1), "metrics")
         each(self, (boom, lambda: None, lambda: (0, 0, 0, 1080), lambda: (0, 0, 1920, -1),
-                    lambda: (0, 0, 1920), lambda: (0, 0, True, 1080), lambda: (0.0, 0, 1920, 1080)), check)
+                    lambda: (0, 0, 1920), lambda: (0, 0, True, 1080), lambda: (0.0, 0, 1920, 1080),
+                    lambda: (0, 0, 65537, 1080), lambda: (0, 0, 1920, 65537), lambda: (0, 0, 131072, 1080)), check)
 
     def test_unknown_key_names(self):
         def check(name):
@@ -349,7 +350,8 @@ class TestEvents(unittest.TestCase):
 
     def test_pixel_round_trip_is_exact(self):
         """Every pixel: the sent coordinate maps back to it, both over size - 1 and over size / 65536."""
-        for screen in ((0, 0, 1920, 1080), (-1366, -37, 1366, 768), (5, 7, 3840, 2160), (0, 0, 1, 1)):
+        for screen in ((0, 0, 1920, 1080), (-1366, -37, 1366, 768), (5, 7, 3840, 2160), (0, 0, 1, 1),
+                       (0, 0, 65536, 1)):
             left, top, width, height = screen
             for axis, origin, size in ((0, left, width), (1, top, height)):
                 wrong = []
@@ -364,29 +366,68 @@ class TestEvents(unittest.TestCase):
                 with self.subTest(screen=screen, axis=axis):
                     self.assertEqual(wrong[:5], [])
 
+    ACTIONS = {"click": lambda a: a.click(1, 1), "type_text": lambda a: a.type_text("a"),
+               "key": lambda a: a.key("enter")}
+
     def test_two_threads_do_not_interleave_input(self):
-        actions = {"click": lambda a: a.click(1, 1), "type_text": lambda a: a.type_text("a"),
-                   "key": lambda a: a.key("enter")}
-        for name, first in actions.items():
-            with self.subTest(first=name):
-                rig, log, entered = Rig(), [], threading.Event()
-                second = threading.Thread(target=lambda: actions["key"](actor), daemon=True)
+        """The first action is held inside the sender by a barrier; a second one is refused at once, not queued."""
+        for first in self.ACTIONS:
+            for second in self.ACTIONS:
+                with self.subTest(first=first, second=second):
+                    rig, calls, results = Rig(), [], []
+                    gate = threading.Barrier(2, timeout=30)  # the timeout only ends a broken run
 
-                def sender(events):
-                    if not log:
-                        log.append("first in")
-                        second.start()
-                        entered.wait(0.5)  # only an unlocked second action gets in; load cannot fail a locked one
-                        log.append("first out")
-                    else:
-                        log.append("second")
-                        entered.set()
-                    return rig.sender(events)
+                    def sender(events):
+                        calls.append(events)
+                        if len(calls) == 1:
+                            gate.wait()  # the first action is inside
+                            gate.wait()  # the second caller has its answer
+                        return rig.sender(events)
 
-                actor = rig.make(sender=sender)
-                self.assertIsNone(first(actor))
-                second.join(10)
-                self.assertEqual(log, ["first in", "first out", "second"])
+                    actor = rig.make(sender=sender)
+                    thread = threading.Thread(target=lambda: results.append(self.ACTIONS[first](actor)), daemon=True)
+                    thread.start()
+                    gate.wait()
+                    refused = self.ACTIONS[second](actor)
+                    gate.wait()
+                    thread.join(30)
+                    self.assertEqual(refused, Refused("busy"))
+                    self.assertEqual(results, [None])
+                    self.assertEqual(len(calls), 1)
+                    self.assertIsNone(self.ACTIONS[second](actor))  # free again
+                    self.assertEqual(len(calls), 2)
+
+    def test_token_is_back_after_a_sender_that_raises(self):
+        for name, action in self.ACTIONS.items():
+            for error, kept in ((OSError("denied"), True), (KeyboardInterrupt(), False)):
+                with self.subTest(action=name, error=type(error).__name__):
+                    rig, errors = Rig(), [error]
+
+                    def sender(events):
+                        if errors:
+                            raise errors.pop()
+                        return rig.sender(events)
+
+                    actor = rig.make(sender=sender)
+                    if kept:
+                        self.assertEqual(action(actor), Refused("sender"))
+                    else:  # not an Exception, so it passes through the action
+                        with self.assertRaises(KeyboardInterrupt):
+                            action(actor)
+                    self.assertIsNone(action(actor))
+                    self.assertEqual(len(rig.sent), 1)
+
+    def test_callback_that_calls_its_own_input_is_refused(self):
+        rig, inner = Rig(), []
+
+        def metrics():
+            inner.append(actor.key("enter"))
+            return rig.screen
+
+        actor = rig.make(metrics=metrics)
+        self.assertIsNone(actor.click(1, 1))
+        self.assertEqual(inner, [Refused("busy")])
+        self.assertEqual(len(rig.sent), 1)
 
 
 class TestStatic(unittest.TestCase):
@@ -413,7 +454,7 @@ class TestStatic(unittest.TestCase):
         tree = ast.parse(Path(ui_input.__file__).read_text(encoding="utf-8"))
         names = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         names |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-        self.assertLessEqual(names, {"__future__", "ctypes", "dataclasses", "threading", "typing", "unicodedata"})
+        self.assertLessEqual(names, {"__future__", "ctypes", "dataclasses", "typing", "unicodedata"})
 
     def test_nothing_real_is_wired_by_default(self):
         tree = ast.parse(Path(ui_input.__file__).read_text(encoding="utf-8"))

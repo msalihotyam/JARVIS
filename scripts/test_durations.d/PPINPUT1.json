@@ -1,1 +1,1 @@
-{"version": 1, "classes": {}}
+{"version": 1, "classes": {}, "tests": {"tests.test_ui_input.TestEvents.test_two_threads_do_not_interleave_input": 0.003, "tests.test_ui_input.TestEvents.test_token_is_back_after_a_sender_that_raises": 0.0, "tests.test_ui_input.TestEvents.test_callback_that_calls_its_own_input_is_refused": 0.0}}
