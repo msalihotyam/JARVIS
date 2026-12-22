@@ -1,0 +1,17 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_conveyor_passfast.TestReportIndex": 2.0,
+  "tests.test_conveyor_passfast.TestHealLookup": 2.0,
+  "tests.test_conveyor_passfast.TestDispatchOnce": 2.0,
+  "tests.test_conveyor_passfast.TestPassTimes": 2.0,
+  "tests.test_conveyor_passfast.TestPassCounters": 2.0,
+  "tests.test_conveyor_passfast.TestFullBurnApi": 2.0,
+  "tests.test_conveyor_softgrant.TestImpactShape": 2.0,
+  "tests.test_conveyor_softgrant.TestSoftGrant": 2.0,
+  "tests.test_conveyor_collect.TestCiLog": 2.0,
+  "tests.test_conveyor_collect.TestSmallNotes": 2.0,
+  "tests.test_conveyor_collect.TestRebaseMark": 2.0,
+  "tests.test_conveyor_collect.TestRedTrain": 3.0
+ }
+}

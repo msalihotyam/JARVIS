@@ -663,8 +663,9 @@ class TestInbox(Base):
                                   "usage_hold", "pace", "disk_hold", "disk_free_gb",
                                   "memory_hold", "memory", "presence", "lanes",
                                   "preserved", "backlog", "breaker", "band", "attention",
-                                  "outage_hold", "uv_prune_hold",
-                                  "auth_hold", "usage_stale", "usage_stale_s"})
+                                  "attention_more", "outage_hold", "uv_prune_hold",
+                                  "auth_hold", "usage_stale", "usage_stale_s",
+                                  "pass_ms", "pass_total_ms", "train_gather"})
         self.assertFalse(s["paused"])
         self.assertIsNone(s["last_error"])
         (lane,) = s["lanes"]
@@ -15781,16 +15782,37 @@ class TestTrainGather(TestChain):
         self.assertEqual(self.opened(ap), ["A"])
         self.assertNotIn("train_gather", ap)
 
-    def test_gather_opens_at_three(self):
-        ms = [self.mem(c, i, [f"scripts/{c}.py"], self.t) for i, c in enumerate("ABC", 1)]
-        ap = self.go({"train_ready": ms[:2]})
+    def test_gather_opens_at_six(self):
+        ms = [self.mem(c, i, [f"scripts/{c}.py"], self.t) for i, c in enumerate("ABCDEF", 1)]
+        ap = self.go({"train_ready": ms[:5]})
         self.assertNotIn("train_open", ap)
         self.t += 60
-        ap["train_ready"].append(ms[2])
+        ap["train_ready"].append(ms[5])
         self.go(ap)
-        self.assertEqual(self.opened(ap), ["A", "B", "C"])
+        self.assertEqual(self.opened(ap), list("ABCDEF"))
         self.assertNotIn("train_gather", ap)
-        self.assertEqual(self.gathers(), [([ms[0]["key"], ms[1]["key"]], 1200)])
+        self.assertEqual(self.gathers(), [([m["key"] for m in ms[:5]], 1200)])
+
+    def test_neg_gather_never_over_20_min(self):
+        ap = self.go({"train_ready": [self.mem(c, i, [f"scripts/{c}.py"], self.t) for i, c in enumerate("AB", 1)]})
+        self.t += 1190
+        self.go(ap)
+        self.assertNotIn("train_open", ap)
+        self.t += 11
+        self.go(ap)
+        self.assertEqual(self.opened(ap), ["A", "B"])
+
+    def test_gather_leaves_at_6(self):
+        ms = [self.mem(c, i, [f"scripts/{c}.py"], self.t) for i, c in enumerate("ABCDEF", 1)]
+        self.assertNotIn("train_open", self.go({"train_ready": ms[:5]}))
+        self.assertEqual((self.c.gather_view["ready"], self.c.gather_view["target"]), (5, 6))
+        self.assertEqual(self.opened(self.go({"train_ready": list(ms)})), list("ABCDEF"))  # at once
+        self.assertIsNone(self.c.gather_view)
+
+    def test_no_wait_when_nothing_is_coming(self):
+        ap = self.go({"train_ready": [self.mem("A", 1, ["scripts/A.py"], self.t)], "chain_slices": []}, lanes={})
+        self.assertEqual(self.opened(ap), ["A"])
+        self.assertEqual(self.gathers(), [])
 
     def test_status_shows_gather(self):
         a = self.mem("A", 1, ["scripts/a.py"], self.t)
@@ -16007,6 +16029,169 @@ class TestTekinc2(TestChain):
 for _n in dir(TestChain):  # run only the TEKINC2 rows here; TestChain runs on its own
     if _n.startswith("test") and _n not in vars(TestTekinc2):
         setattr(TestTekinc2, _n, None)
+
+
+class TestAttentionSettle(Base):
+    """ATTN1: settled work clears, quiet items expire, discard cleanups group, status.json capped."""
+    DISCARD = ("claude rm refused: discard the worktree and its commits: claude rm f16c90da "
+               "--discard-unpushed " + "a" * 40 + "@b1\n")
+
+    def landed(self, src, t):
+        with open(self.base / "events.jsonl", "ab") as f:
+            f.write(b'\xff\xfe not json "TRAIN-LANDED"\n')  # CK09: bad bytes are ignored
+            f.write(json.dumps({"ts": conveyor.iso(t), "event": "chain", "src": src, "step": "TRAIN-LANDED",
+                                "id": "INT-TRAIN1", "sha": "a" * 40}).encode() + b"\n")
+
+    def ids(self, lanes):
+        return [i for i, _, _ in self.c.attention(lanes)]
+
+    def cleanup_lane(self, reason, step="rm"):
+        return {"cleanup": {"step": step, "reason": reason, "ts": self.t, "retry_ts": self.t + 3600,
+                            "in_main": False}}
+
+    def test_neg_loud_item_never_expires_by_time(self):
+        t0 = self.t
+        lanes = {"A": {"finished_ts": t0, "status": "FAIL"},
+                 "D": {"finished_ts": t0, "status": "DEAD", "dead": "gone"},
+                 "S": {"finished_ts": t0, "status": "PASS", "reading": {"kind": "needs_salih", "summary": "x"}},
+                 "B": {"blocked_attention": t0, "blocked_since": t0}}
+        self.c.breaker = {"reason": "3 fails", "since": t0}
+        self.t = t0 + 30 * conveyor.QUIET_EXPIRE_S
+        self.assertEqual(sorted(self.ids(lanes)), sorted(["A", "D", "S", "B", conveyor.BREAKER_ID]))
+
+    def test_neg_unlanded_blocked_lane_stays(self):
+        t0 = self.t
+        self.landed("OTHER1,N6X12", t0 + 10)
+        self.landed("N6X1", t0 + 20)
+        lanes = {"N6Y1": {"finished_ts": t0, "status": "BLOCKED"},  # its series never landed
+                 "N6X1FIX": {"finished_ts": t0 + 30, "status": "BLOCKED"},  # failed after the landing
+                 "N6X1-PS": {"blocked_attention": t0, "blocked_since": t0}}  # still running
+        self.t = t0 + 60
+        self.assertEqual(self.ids(lanes), ["N6Y1", "N6X1FIX", "N6X1-PS"])
+
+    def test_landed_series_clears_items_of_all_members(self):
+        for name, sid in (("CONVFIX61", "CONVFIX61"), ("DAYSHOW1FIX2RB", "DAYSHOW1"),
+                          ("CDX-N6X1-PSR2", "N6X1"), ("N6X1-PSFIX2", "N6X1"), ("CLREV-N6X1-AFX", "N6X1")):
+            self.assertEqual(conveyor.series_id(name), sid)
+        t0 = self.t
+        self.landed("OTHER,N6X1FIX2", t0 + 100)
+        lanes = {n: {"finished_ts": t0, "status": "FAIL"} for n in (
+            "N6X1", "N6X1-PS", "N6X1RB", "CDX-N6X1-PSR2", "N6X12", "CONVFIX62")}
+        lanes["CLREV-N6X1"] = {"finished_ts": t0, "status": "PASS", "findings": "F1"}
+        lanes["N6X1FIX"] = {"finished_ts": t0, "status": "PASS",
+                            "reading": {"kind": "needs_salih", "summary": "x"}}  # Salih's item stays
+        self.t = t0 + 200
+        self.assertEqual(self.ids(lanes), ["N6X12", "CONVFIX62", "N6X1FIX"])
+
+    def test_quiet_item_expires_after_24h(self):
+        t0 = self.t
+        self.c.pager_flag("dry", t0)
+        lanes = {"Q": {"finished_ts": t0, "status": "PASS", "findings": "F1"},
+                 "R": {"finished_ts": t0, "status": "PASS", "auto_refused": conveyor.CHAIN_KEY1},
+                 "W": {**self.cleanup_lane("dirty", step="worktree"),
+                       "preserved": {"reason": "kept", "ts": t0}}}
+        self.t = t0 + conveyor.QUIET_EXPIRE_S - 1
+        self.assertEqual(self.ids(lanes), ["Q", "R", "cleanup:W", "preserved:W", conveyor.DRY_ID])
+        self.t = t0 + conveyor.QUIET_EXPIRE_S + 1
+        self.assertEqual(self.ids(lanes), [conveyor.DRY_ID])  # a global quiet item still waits for an ack
+
+    def test_cleanup_items_grouped(self):
+        n = conveyor.DISCARD_GROUP_NAMES + 5
+        lanes = {f"L{i:02}": self.cleanup_lane(self.DISCARD) for i in range(n)}
+        lanes["U"] = self.cleanup_lane(self.DISCARD.replace("discard", "uncommitted changes; discard"))
+        lanes["W"] = self.cleanup_lane("dirty", step="worktree")
+        got = self.c.attention(lanes)
+        self.assertEqual([i for i, _, _ in got], ["cleanup:U", "cleanup:W", conveyor.DISCARD_GROUP_ID])
+        why = got[-1][1]
+        self.assertTrue(why.startswith(f"{n} worktrees need claude rm --discard-unpushed: L00, L01, "))
+        self.assertTrue(why.endswith("L19 (+5 more)"))
+        self.assertIn(conveyor.DISCARD_GROUP_ID, self.c.quiet)
+        ack = self.base / "ack"
+        ack.mkdir(parents=True, exist_ok=True)
+        for i in range(n - 1):  # acked members leave the group; a lone one is its own item again
+            f = ack / conveyor.ack_name(f"cleanup:L{i:02}")
+            f.touch()
+            os.utime(f, (self.t + 1, self.t + 1))
+        self.assertEqual(self.ids(lanes), ["cleanup:U", "cleanup:W", f"cleanup:L{n - 1:02}"])
+
+    def test_neg_expired_discard_member_not_kept_alive_by_fresh_one(self):  # ATTN1FIX F5
+        t0 = self.t
+        lanes = {"OLD": self.cleanup_lane(self.DISCARD)}
+        self.t = t0 + conveyor.QUIET_EXPIRE_S
+        lanes.update({"F1": self.cleanup_lane(self.DISCARD), "F2": self.cleanup_lane(self.DISCARD)})
+        self.t += 10
+        got = self.c.attention(lanes)
+        self.assertEqual([i for i, _, _ in got], [conveyor.DISCARD_GROUP_ID])
+        self.assertEqual(got[0][1], "2 worktrees need claude rm --discard-unpushed: F1, F2")
+        del lanes["F2"]
+        self.assertEqual(self.ids(lanes), ["cleanup:F1"])
+
+    def test_neg_poison_events_lines_skip_only_themselves(self):  # ATTN1FIX F1 F2, CK09
+        t0 = self.t
+        with open(self.base / "events.jsonl", "ab") as f:
+            f.write(b"[" * 20000 + b'"TRAIN-LANDED"' + b"]" * 20000 + b"\n")  # RecursionError in json.loads
+            f.write(b'{"x": "TRAIN-LANDED", "y": ' + b"[" * 40000 + b"]" * 40000 + b"}\n")  # over EVENTS_LINE_MAX
+            f.write(b'["TRAIN-LANDED"]\n{"event": "chain", "step": "TRAIN-LANDED", "ts": 5, "src": "A1"}\n')
+        self.landed("CDX-" * 1000 + "B1", t0 + 10)  # an over-long src id is not B1
+        self.landed("A1", t0 + 20)
+        self.assertEqual(conveyor.series_id("CDX-CLREV-" * 20000 + "A1"), "A1")  # one anchored prefix pass
+        lanes = {n: {"finished_ts": t0, "status": "FAIL"} for n in ("A1", "B1")}
+        self.t = t0 + 60
+        self.assertEqual(self.ids(lanes), ["B1"])
+
+    def test_letter_ending_roots_share_their_series(self):  # ATTN1FIX F4
+        for name, stems in (("BOTFIX", ["BOTFIX", "BOT"]), ("AUTHWATCHFIX1", ["AUTHWATCHFIX1", "AUTHWATCH"]),
+                            ("CDX-N6X-PSR2", ["N6X-PS", "N6X"]), ("N6XFIX2RB", ["N6XFIX2", "N6X"]),
+                            ("AUTOUP1A-PS", ["AUTOUP1A-PS", "AUTOUP1A"]), ("N6X12", ["N6X12"])):
+            self.assertEqual(conveyor.series_stems(name), stems)
+        t0 = self.t
+        self.landed("BOT,N6X-PSR2,AUTOUP1A-PS,AUTHWATCHFIX1,CONVFIX61", t0 + 100)
+        lanes = {n: {"finished_ts": t0, "status": "FAIL"} for n in (
+            "BOTFIX", "N6X", "AUTOUP1A", "CLREV-AUTHWATCH", "CONVFIX62", "N6XFIX2RB")}
+        self.t = t0 + 200
+        # stems never match stems: CONVFIX61 does not settle CONVFIX62, nor N6X-PSR2 its sibling N6XFIX2RB
+        self.assertEqual(self.ids(lanes), ["CONVFIX62", "N6XFIX2RB"])
+
+    def test_neg_junk_and_future_landings_settle_nothing(self):  # ATTN1FIX review: budget, future ts, empty name
+        t0 = self.t
+        self.landed("A1", t0 + 10)
+        self.landed("," * 5000, t0 + 20)  # empty ids spend no budget, so A1 still counts
+        self.landed("C1", t0 + 60 + 3600 + 60)  # future-dated: it would settle C1 for good
+        self.assertLessEqual(len(conveyor.series_stems("A" + "RB" * 60)), 4)  # bounded stem depth
+        lanes = {n: {"finished_ts": t0, "status": "FAIL"} for n in ("A1", "C1", "")}
+        self.t = t0 + 60
+        with mock.patch.object(conveyor, "LANDED_IDS_MAX", 1):
+            self.assertEqual(self.ids(lanes), ["C1", ""])
+
+    def test_attention_capped_loud_first_with_rest_count(self):
+        t0 = self.t
+        lanes = {f"Q{i:03}": {"finished_ts": t0 + i, "status": "PASS", "findings": "F"} for i in range(70)}
+        lanes.update({f"L{i:03}": {"finished_ts": t0 - 100 + i, "status": "FAIL"} for i in range(40)})
+        items = self.c.attention(lanes)
+        self.assertEqual(len(items), 110)
+        self.c.write_status({}, items)
+        s = self.status()
+        want = [f"L{i:03}" for i in range(39, -1, -1)] + [f"Q{i:03}" for i in range(69, 9, -1)]
+        self.assertEqual([a["id"] for a in s["attention"]], want)
+        self.assertEqual(s["attention_more"], 10)
+        self.c.write_status({}, items[:3])
+        s = self.status()
+        self.assertEqual([a["id"] for a in s["attention"]], [i for i, _, _ in items[:3]])  # order kept
+        self.assertEqual(s["attention_more"], 0)
+
+    def test_backstop_pages_from_full_set(self):
+        t0 = self.t
+        lanes = {f"L{i:03}": {"finished_ts": t0 - i, "status": "FAIL"} for i in range(120)}
+        self.t = t0 + conveyor.ATTENTION_PAGE_S + 1
+        items = self.c.attention(lanes)
+        before = list(items)
+        self.c.write_status({}, items)
+        self.assertEqual(items, before)  # the cap is the file's only
+        shown = {a["id"] for a in self.status()["attention"]}
+        self.assertNotIn("L119", shown)
+        self.c.backstop(items)
+        self.assertIn("L119", self.c.pager_flag("backstop"))  # paged although capped out
+        self.assertEqual(len(self.c.pager_flag("backstop")), 120)
 
 
 if __name__ == "__main__":
