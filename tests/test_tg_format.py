@@ -250,6 +250,47 @@ class TgTableTests(unittest.TestCase):
         # part of a refused table is never picked out as a table of its own
         self.refused(["| a | b |", "|---|---|", "| 1 |", "|---|", "| 2 |"])
 
+    def test_neg_refused_table_keeps_markup(self):
+        # whatever the reason, a refused table goes out character for character
+        md = ["2*3", "4*5"]
+        for lines in (
+                table(list("abcde"), ["2*3", "4*5", "**b**", "`c`", "_i_"]),          # too many columns
+                table(["**k**", "`c`"], ["_i_", "x" * 40], md),                       # too wide
+                table(["*a*", "b"], *[md] * 16),                                      # too many rows
+                table(["*a*", "**b**"]),                                              # no body row
+                table(["a", "b"], md, ["*1*"]), table(["a", "b"], md + ["*6*"]),      # uneven rows
+                ["| *a* | b | c |", "|---|---|", "| 2*3 | 4*5 |"],                    # separator does not match
+                ["**a**", "|---|---|", "| 2*3 | 4*5 |"],                              # header without a pipe
+                table(["*a*", "b"], ["👨\u200d👩\u200d👧", "**x**"]),                   # joined emoji
+                table(["*a*", "b"], ["x\ty", "**x**"]),                               # unknown width
+                table(["*a*", "b"], ["```c```", "**x**"], md),                        # code block inside a row
+                table(["*a*", "b"], ["```", "**x**"], md),                            # marker that never closes
+                table(["*a*", "[t](http://x.y)"], ["x" * 40, "__u__"])):
+            self.refused(lines)
+            self.refused([line + "\r" for line in lines])
+            # the text around it is still formatted, and the offsets stay right
+            text = "\n".join(lines)
+            self.assertEqual(to_entities("*p* 😀\n" + text + "\n\n**q**"),
+                             ("p 😀\n" + text + "\n\nq",
+                              [ent("italic", 0, 1), ent("bold", 7 + len(text.encode("utf-16-le")) // 2, 1)]))
+
+    def test_neg_refused_table_leaves_code_block(self):
+        # a refused table inside a code block is code; a block opened in a row still becomes one
+        body = "\n".join(table(list("abcde"), ["2*3", "4*5", "", "", ""]))
+        self.assertEqual(to_entities("```\n" + body + "\n```"), (body, [ent("pre", 0, len(body))]))
+        head = "| a | b |\n|---|---|\n| 2*3 | 4*5 |\n"
+        self.assertEqual(to_entities(head + "| x | ```\ny*z*\n```"),
+                         (head + "| x | y*z*", [ent("pre", len(head) + 6, 4)]))
+        # a block that opens and closes in one row does not end the table, even with a block below
+        row = head + "| ```c``` | *x* |"
+        self.assertEqual(to_entities(row + "\n\n```\ny\n```"), (row + "\n\ny", [ent("pre", len(row) + 2, 1)]))
+
+    def test_neg_plain_rule_is_no_table(self):
+        # a dash line without a pipe is a divider: formatting goes on, and a table below it is drawn
+        self.assertEqual(to_entities("*a|b*\n---\n*c|d*"), ("a|b\n---\nc|d", [ent("italic", 0, 3), ent("italic", 8, 3)]))
+        plain, ents = to_entities("**T**\n---\n" + "\n".join(table(["a"], ["2*3*"])))
+        self.assertEqual((plain, ents), ("T\n---\na\n--\n23", [ent("bold", 0, 1), ent("pre", 6, 7)]))
+
     def test_neg_unknown_width_character_plain(self):
         for odd in ("a\tb", "a\x00b", "a\u200bb", "a\u200db", "a\u202eb", "a\u2028b", "\ud800", "a\rb"):
             self.refused(table(["h"], [odd]))
@@ -270,7 +311,8 @@ class TgTableTests(unittest.TestCase):
         self.assertEqual((len(ents), plain), (100, "w " * 99 + "\na\n-\n1\n*x*"))
 
     def test_neg_table_scan_linear(self):
-        for unit in ("| a | b |\n", "|---|---|\n", "| a |\n|---|\n", "| a |\n|---|\n| 1 |\n\n", "|", "-|", "\n"):
+        for unit in ("| a | b |\n", "|---|---|\n", "| a |\n|---|\n", "| a |\n|---|\n| 1 |\n\n", "|", "-|", "\n",
+                     "|a|\n|-|\n| *a | `b |\n", "|a|\n|-|\n| ``` |\n", "\\", "\\|"):
             short, long = (unit * (size // len(unit)) for size in (2000, 8000))
             self.assertLess(work(long), 6 * work(short), unit)
 
@@ -286,6 +328,21 @@ class TgTableTests(unittest.TestCase):
         self.assertEqual(table_to_pre(["h | k", "-|-", "a | b\\|"]), "h  k\n-  --\na  b|")
         self.assertEqual(table_to_pre(["| a | |", "|-|-|", "| 1 | |"]), "a\n-  -\n1")
 
+    def test_pipe_after_backslash_pairs_splits(self):
+        # an even run of backslashes does not escape the pipe after it, an odd run does
+        self.assertEqual(table_to_pre(["h | k", "-|-", "C:\\\\ | x"]), "h     k\n----  -\nC:\\\\  x")
+        self.assertEqual(table_to_pre(["h | k", "-|-", "a\\\\|b"]), "h    k\n---  -\na\\\\  b")
+        self.assertEqual(table_to_pre(["|h|", "|-|", "|a\\\\|"]), "h\n---\na\\\\")
+        self.assertEqual(table_to_pre(["|h|", "|-|", "|a\\\\\\|b|"]), "h\n-----\na\\\\|b")
+        self.assertEqual(table_to_pre(["|h|", "|-|", "|a\\\\\\|"]), "h\n----\na\\\\|")
+
+    def test_empty_edge_rows_leave_no_newline(self):
+        self.assertEqual(table_to_pre(table(["a", "b"], ["1", "2"], ["", ""], ["", ""])), "a  b\n-  -\n1  2")
+        self.assertEqual(table_to_pre(table(["a"], [""], ["1"])), "a\n-\n\n1")  # an inner one stays
+        self.assertEqual(table_to_pre(table(["", ""], ["1", "2"])), "-  -\n1  2")
+        plain, ents = to_entities("\n".join(table(["a"], [""])) + "\nz")
+        self.assertEqual((plain, ents), ("a\n-\nz", [ent("pre", 0, 3)]))
+
     def test_turkish_chars_width_one(self):
         self.assertEqual(table_to_pre(table(["Şehir", "ığüşöçİ"], ["Iğdır", "x"], ["Muş", "y"])),
                          "Şehir  ığüşöçİ\n-----  -------\nIğdır  x\nMuş    y")
@@ -295,7 +352,7 @@ class TgTableTests(unittest.TestCase):
     def test_display_width_marks_wide_emoji(self):
         for cell, width in (("s\u0327", 1), ("a\u20dd", 1), ("\u0e01\u0e34", 1), ("漢字", 4), ("ＡＢ", 4),
                             ("한", 2), ("か\u3099", 2), ("✅", 2), ("😀", 2), ("⚠", 2), ("⚠\ufe0f", 2),
-                            ("1\ufe0f\u20e3", 2), ("©\ufe0f", 2), ("👍🏽", 2), ("a🏽", 3), ("\ufe0f🏽", 2),
+                            ("1\ufe0f\u20e3", 2), ("©\ufe0f", 2), ("©\ufe0f\ufe0f", 2), ("👍🏽", 2), ("a🏽", 3), ("\ufe0f🏽", 2),
                             ("🇹🇷", 2), ("1\u00a0000", 5),
                             ("1\u202f0", 3), ("a_b·c", 5), ("–…│€₺", 5)):
             self.assertEqual(table_to_pre(table(["h"], [cell])), "h\n" + "-" * width + "\n" + cell, ascii(cell))
@@ -312,6 +369,9 @@ class TgTableTests(unittest.TestCase):
         plain, ents = to_entities("x\n" + one + "\ny\n" + one)
         self.assertEqual(plain, "x\na\n-\n1\ny\na\n-\n1")
         self.assertEqual(ents, [ent("pre", 2, 5), ent("pre", 10, 5)])
+        # the length counts UTF-16 units: 😀 is two of them
+        plain, ents = to_entities("\n".join(table(["a"], ["😀"])) + "\n*z*")
+        self.assertEqual((plain, ents), ("a\n--\n😀\nz", [ent("pre", 0, 7), ent("italic", 8, 1)]))
 
 
 if __name__ == "__main__":

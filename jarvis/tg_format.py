@@ -4,8 +4,9 @@ to_entities turns **bold**, *italic* / _italic_, `code` and ``` fenced ``` block
 into plain text plus entity dicts {"type", "offset", "length"} whose offsets and
 lengths count UTF-16 code units, as Telegram expects. Anything it does not
 recognise, or cannot close, stays in the text unchanged. A small markdown table
-becomes one "pre" entity of aligned text (table_to_pre). validate_entities lets
-a sender re-check a list before it goes out. No I/O; stdlib only.
+becomes one "pre" entity of aligned text (table_to_pre); one that is refused
+stays as it was written, markup included. validate_entities lets a sender
+re-check a list before it goes out. No I/O; stdlib only.
 """
 
 import re
@@ -21,7 +22,7 @@ MAX_TABLE_ROWS = 15  # body rows
 MAX_TABLE_WIDTH = 32  # display columns of a padded row on a portrait phone
 _GAP = "  "
 _RULE_CELL = re.compile(r":?-+:?")
-_PIPE = re.compile(r"(?<!\\)\|")  # a cell writes a literal pipe as \|
+_PIPE = re.compile(r"\\.|\|", re.S)  # a backslash pair, or a pipe that none escapes (\| is cell text)
 # East Asian wide/fullwidth blocks plus emoji (also those Unicode calls narrow, such as U+26A0)
 _WIDE = re.compile(
     "[\u1100-\u115f\u231a\u231b\u2329\u232a\u23cf\u23e9-\u23f3\u23f8-\u23fa\u25fd\u25fe"
@@ -135,9 +136,14 @@ def _cells(line):
     line = line.strip(" \t\r")
     if line.startswith("|"):
         line = line[1:]
-    if line.endswith("|") and not line.endswith("\\|"):
-        line = line[:-1]
-    return [c.strip(" \t") for c in _PIPE.split(line)]
+    cells, start = [], 0
+    for m in _PIPE.finditer(line):
+        if m.group() == "|":
+            cells.append(line[start:m.start()])
+            start = m.end()
+    if start < len(line) or not cells:  # nothing after the closing pipe: no extra cell
+        cells.append(line[start:])
+    return [c.strip(" \t") for c in cells]
 
 
 def _is_rule(line):
@@ -169,22 +175,33 @@ def table_to_pre(lines):
     out = [_GAP.join(c + " " * (w - size) for c, size, w in zip(row, row_sizes, widths)).rstrip(" ")
            for row, row_sizes in zip(rows, sizes)]
     out.insert(1, _GAP.join("-" * w for w in widths))
-    return "\n".join(out)
+    return "\n".join(out).strip("\n")  # an all-empty first or last row leaves no newline at the edge
 
 
 def _tables(s):
-    """{start index: (end index, pre text)} of every table in s that table_to_pre accepts."""
+    """{start index: (end index, pre text)} of every table in s; the text is None for a refused one.
+
+    A table is a line, a separator line with a pipe in it, and the lines with a pipe that follow.
+    A line that opens a code block is never part of it.
+    """
     lines, found = s.split("\n"), {}
+    fence = s.rfind("```")
+
+    def opens_block(line, end):  # an odd marker, and a later one that closes it
+        return end < fence and line.count("```") % 2 == 1
+
     k = pos = 0
     while k < len(lines):
-        last = k + 1
-        if last < len(lines) and _is_rule(lines[last]):
-            while last < len(lines) and "|" in lines[last]:
-                last += 1
-        end = pos + sum(map(len, lines[k:last])) + last - k - 1
-        body = table_to_pre(lines[k:last])
-        if body is not None:
-            found[pos] = (end, body)
+        last, end = k + 1, pos + len(lines[k])
+        if (last < len(lines) and "|" in lines[last] and _is_rule(lines[last])
+                and not opens_block(lines[k], end)):
+            cut = False
+            while last < len(lines) and "|" in lines[last] and not cut:
+                stop = end + 1 + len(lines[last])
+                cut = opens_block(lines[last], stop)
+                if not cut:
+                    last, end = last + 1, stop
+            found[pos] = (end, None if cut else table_to_pre(lines[k:last]))
         k, pos = last, end + 1  # a refused table is skipped whole, no part of it is retried
     return found
 
@@ -201,11 +218,15 @@ def _parse(s, room, nested, tables=()):
         pos += _u16(text)
 
     while i < n:
-        if i in tables and room[0] > 0:
-            room[0] -= 1
-            i, body = tables[i]
-            ents.append({"type": "pre", "offset": pos, "length": _u16(body)})
+        if i in tables:
+            end, body = tables[i]
+            if body is None or room[0] <= 0:
+                body = s[i:end]  # refused, or no entity left: literal, never parsed for markup
+            else:
+                room[0] -= 1
+                ents.append({"type": "pre", "offset": pos, "length": _u16(body)})
             emit(body)
+            i = end
             continue
         ch = s[i]
         if ch == "`":
