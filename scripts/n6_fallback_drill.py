@@ -7,8 +7,8 @@ The live build/n6/LIMITED_ON, build/conveyor and every real lane are never touch
 
   python scripts/n6_fallback_drill.py   runs both modes in fresh temp dirs, prints the receipt
   python scripts/n6_fallback_drill.py --live --slice <id> --begin|--end   K260-3: the live observer, an engine
-      over dev/n6/DRILL_TABLE.md; it reads the checkout and writes only build/n6/drill_live/, on PASS
-      build/n6/fallback_drill.json, and while it runs its lock build/n6/fallback_drill.lock. It never creates or removes LIMITED_ON, a switch or a lease file.
+      over dev/n6/DRILL_TABLE.md; it reads the checkout and writes only build/n6/drill_live/, the receipt
+      build/n6/fallback_drill.json (its Receipt section says when), and while it runs its lock build/n6/fallback_drill.lock. It never creates or removes LIMITED_ON, a switch or a lease file.
 """
 
 from __future__ import annotations
@@ -727,12 +727,38 @@ def _begin(root: Path, sid: str, path: Path) -> dict:
 
 def live_end(root: Path | str, sid: str) -> dict:
     """K260-3 end: classify every begin-baseline slice and the drilled one, combine by overall. The receipt
-    build/n6/fallback_drill.json is created only on PASS; the newest judged end wins, so a FAIL replaces an older
-    receipt. NOT_YET leaves it; anything but PASS is kept under drill_live."""
+    build/n6/fallback_drill.json is created only on PASS; the newest judged end wins. An older receipt is moved to
+    drill_live/<sid>.superseded.json before the judging: a FAIL then takes its place, NOT_YET puts it back. Anything
+    but PASS is kept under drill_live."""
     root = _real(root)
     out = _out(root, sid)
     with _locked(root):
         return _end(root, sid, out)
+
+
+def _move(src: Path, dst: Path) -> None:
+    for left in reversed(range(20)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:  # Windows refuses the rename while a reader still has the file open
+            if not left:
+                raise
+        time.sleep(0.05)
+
+
+def _retire(root: Path, sid: str, receipt: Path, old: Path) -> bool:
+    """Move an older receipt aside before the judging, so no judged FAIL ever stands beside an older PASS."""
+    _out(root, sid)
+    try:
+        try:
+            os.lstat(receipt)
+        except FileNotFoundError:
+            return False
+        _move(receipt, old)
+    except OSError as e:
+        raise DrillRefused(f"the older receipt {receipt} cannot be moved aside, nothing was judged: {e}") from None
+    return True
 
 
 def _end(root: Path, sid: str, out: Path) -> dict:
@@ -741,6 +767,9 @@ def _end(root: Path, sid: str, out: Path) -> dict:
             or rec.get("root") != str(root):
         raise DrillRefused(f"no usable begin record for {sid} ({err or 'missing or foreign'})")
     before, after = rec.get("before"), live_snap(root)[0]
+    receipt, old_receipt = root / "build" / "n6" / "fallback_drill.json", out / f"{sid}.superseded.json"
+    # a crash from here on leaves no receipt, which is the safe side; only this run's own NOT_YET puts it back
+    retired = _retire(root, sid, receipt, old_receipt)
     ids = {sid}
     if table._snap_ok(before):  # a malformed one is DT21 for any slice
         base, old = before["deps"] or {}, before["lanes"] or {}
@@ -754,15 +783,31 @@ def _end(root: Path, sid: str, out: Path) -> dict:
     body = {"kind": "live", "root": str(root), "slice_id": sid, "lost": lost, "doubled": doubled, "rows": rows,
             "before": before, "after": after,
             "receipt_id": before["lanes"][sid]["id"] if verdict == "PASS" else None}
-    receipt = root / "build" / "n6" / "fallback_drill.json"
     if verdict == "PASS":
-        _publish(root, sid, receipt, body)
-    else:
-        kind = "failed" if verdict == "FAIL" else "not_yet"
-        ended = {**body, "kind": f"live_{kind}", "verdict": verdict}
-        if verdict == "FAIL" and os.path.lexists(receipt):  # first: a crash in between must not leave the PASS
-            _publish(root, sid, receipt, ended)
-        _publish(root, sid, out / f"{sid}.{kind}.json", ended)
+        try:
+            _publish(root, sid, receipt, body)
+        except (OSError, DrillRefused) as e:
+            raise DrillRefused(f"judged PASS, but {receipt} could not be written, so there is no receipt; run --end "
+                               f"again{f' (the older one is {old_receipt})' if retired else ''}: {e}") from None
+        return {**body, "verdict": verdict}
+    kind = "failed" if verdict == "FAIL" else "not_yet"
+    ended = {**body, "kind": f"live_{kind}", "verdict": verdict}
+    failures = []
+    if retired and verdict == "NOT_YET":
+        try:
+            _out(root, sid)
+            _move(old_receipt, receipt)
+        except (OSError, DrillRefused) as e:
+            failures.append(f"there is no receipt now: {old_receipt} could not be put back as {receipt}, rename it by "
+                            f"hand before the next --end, not after it: {e}")
+    # each write is tried whatever happens to the other: the verdict stands and stdout has the record
+    for path in ([receipt] if retired and verdict == "FAIL" else []) + [out / f"{sid}.{kind}.json"]:
+        try:
+            _publish(root, sid, path, ended)
+        except (OSError, DrillRefused) as e:
+            failures.append(f"judged {verdict}, but {path} could not be written: {e}")
+    for line in failures:  # printed last: a closed stderr raises, and must not cost a write
+        print(line, file=sys.stderr)
     return {**body, "verdict": verdict}
 
 
@@ -782,7 +827,7 @@ def main(argv=(), root: Path | str = ROOT) -> int:
         ap.error("--live needs --slice <id> and --begin or --end")
     try:
         rec = (live_begin if args.begin else live_end)(root, args.slice)
-    except DrillRefused as e:
+    except (DrillRefused, OSError) as e:
         print(f"REFUSED: {e}", file=sys.stderr)
         return 2
     print(json.dumps(rec, indent=1))

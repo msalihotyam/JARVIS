@@ -85,12 +85,25 @@ not True (F11).
 
 ## Receipt build/n6/fallback_drill.json (the newest judged end wins)
 
-- end PASS: the receipt is written; it replaces an older one.
-- end FAIL: an older receipt, a PASS too, is replaced by the FAIL record
-  (kind live_failed), so n6_phase_exit.drill no longer reads PASS. Without an
-  older receipt nothing is created there. The FAIL is also kept under
-  build/n6/drill_live.
-- end NOT_YET: proves nothing in either direction; the receipt stays as it is.
+end moves an older receipt to build/n6/drill_live/<slice>.superseded.json, then
+judges, then publishes, so a judged FAIL never stands beside an older PASS. When
+the move cannot be done (another program holds the file) end refuses: no
+verdict, nothing changed.
+
+- end PASS: the receipt is written.
+- end FAIL: when there was an older receipt, a PASS too, the FAIL record (kind
+  live_failed) takes its place, so n6_phase_exit.drill no longer reads PASS.
+  Without an older receipt nothing is created there. The FAIL is also kept as
+  build/n6/drill_live/<slice>.failed.json.
+- end NOT_YET: proves nothing in either direction; the older receipt is put back
+  as it was. When that rename fails, the message names the file: rename it by
+  hand before the next --end, never after one, which may have judged FAIL.
+
+A write that fails is named on stderr and the others are still tried: the exit
+code is 1 for a FAIL or NOT_YET, and 2 for a PASS without its receipt (run --end
+again). A run that died after the move leaves no receipt, which is the safe
+side. No later run puts that superseded file back, because the dead run may have
+judged FAIL: run --end again.
 
 ## What begin refuses beyond the table
 

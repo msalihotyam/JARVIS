@@ -617,18 +617,176 @@ class DrillTableEngineTests(unittest.TestCase):
         self.assertEqual(got, (self.root / LIVE / "S1.failed.json").read_bytes())
         self.assertNotEqual(phase_exit.drill(self.root / RECEIPT, self.root)[0], "PASS")
 
-    def test_pass_then_fail_retires_the_receipt_before_anything_else(self):
+    # -- N6DRILLPACK1FIX2: retire, judge, publish ------------------------------------------------------------------
+    NEXT_END = {"PASS": {}, "FAIL": {"id": "deadbeef"}, "NOT_YET": {"finished": False}}
+
+    def passed(self, then):
+        """An older PASS receipt (its bytes) and a lane that makes the next end judge `then`."""
         self.run_case("DT01")
-        self.edit(LANES, _lane(id="deadbeef"))
+        self.edit(LANES, _lane(**self.NEXT_END[then]))
+        return (self.root / RECEIPT).read_bytes()
+
+    def exit_reads(self):
+        return phase_exit.drill(self.root / RECEIPT, self.root)[0]
+
+    def end_main(self):
+        """(exit code, stdout, stderr) of the command line; a traceback would fail the test."""
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = drill.main(["--live", "--slice", "S1", "--end"], root=self.root)
+        return code, out.getvalue(), err.getvalue()
+
+    def refuse_os(self, name, hit, error):
+        """os.<name> raises error for the calls that hit(*paths) picks; the bounded retry does not really sleep."""
+        real = getattr(os, name)
+
+        def fake(*paths, **kw):
+            if hit(*map(Path, paths)):
+                raise error
+            return real(*paths, **kw)
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(drill.os, name, fake))
+        stack.enter_context(mock.patch.object(drill.time, "sleep"))
+        return stack
+
+    def no_writes_to(self, *names):
+        """The final rename of lr._put into these names fails, as in a full or read-only folder."""
+        return self.refuse_os("replace", lambda src, dst: dst.name in names and src.suffix == ".tmp",
+                              OSError(28, "No space left on device"))
+
+    def test_receipt_held_open_refuses_before_judging(self):
+        for then in self.NEXT_END:
+            with self.subTest(then=then):
+                old = self.passed(then)
+                names = sorted(os.listdir(self.root / LIVE))
+                with open(self.root / RECEIPT, "rb"), mock.patch.object(drill.time, "sleep") as sleep:
+                    code, out, err = self.end_main()
+                self.assertEqual((code, out), (2, ""))
+                self.assertRegex(err, r"^REFUSED: the older receipt .* cannot be moved aside, nothing was judged: ")
+                self.assertEqual(sleep.call_count, 19)
+                self.assertEqual((self.root / RECEIPT).read_bytes(), old)
+                self.assertEqual(sorted(os.listdir(self.root / LIVE)), names)
+                self.assertFalse((self.root / LOCK).exists())
+
+    def test_receipt_released_during_the_retry_is_judged(self):
+        self.passed("FAIL")
+        held = open(self.root / RECEIPT, "rb")
+        self.addCleanup(held.close)
+        with mock.patch.object(drill.time, "sleep", lambda _: held.close()):
+            self.assertEqual(self.end_main()[0], 1)
+        self.assertEqual(json.loads((self.root / RECEIPT).read_bytes())["kind"], "live_failed")
+
+    def test_only_a_missing_receipt_counts_as_none(self):
+        old = self.passed("FAIL")
+        with self.refuse_os("lstat", lambda p: p == self.root / RECEIPT, PermissionError(13, "denied")):
+            code, out, err = self.end_main()
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("nothing was judged", err)
+        with self.refuse_os("replace", lambda src, dst: src == self.root / RECEIPT, FileNotFoundError(2, "no folder")):
+            self.assertEqual(self.end_main()[0], 2)
+        self.assertEqual((self.root / RECEIPT).read_bytes(), old)
+
+    def test_pass_whose_receipt_cannot_be_written_is_no_pass(self):
+        old = self.passed("PASS")
+        with self.no_writes_to("fallback_drill.json"):
+            code, out, err = self.end_main()
+        self.assertEqual((code, out), (2, ""))
+        self.assertRegex(err, r"^REFUSED: judged PASS, but .*S1\.superseded\.json\): .*No space left")
+        self.assertNotEqual(self.exit_reads(), "PASS")
+        self.assertEqual((self.root / LIVE / "S1.superseded.json").read_bytes(), old)
+        self.assertEqual(self.end_main()[0], 0)
+        self.assertEqual(self.exit_reads(), "PASS")
+
+    def test_fail_whose_writes_fail_never_leaves_the_pass(self):
+        for names in (["fallback_drill.json"], ["S1.failed.json"], ["fallback_drill.json", "S1.failed.json"]):
+            with self.subTest(names=names):
+                self.passed("FAIL")
+                with self.no_writes_to(*names):
+                    code, out, err = self.end_main()
+                self.assertEqual((code, json.loads(out)["verdict"]), (1, "FAIL"))
+                for path in (self.root / RECEIPT, self.root / LIVE / "S1.failed.json"):
+                    self.assertEqual(path.exists(), path.name not in names)
+                    self.assertEqual(f"judged FAIL, but {path} could not be written" in err, path.name in names)
+                self.assertNotEqual(self.exit_reads(), "PASS")
+                # a later NOT_YET did not retire the PASS, so it must not bring it back
+                self.edit(LANES, _lane(**self.NEXT_END["NOT_YET"]))
+                self.assertEqual(self.end_main()[0], 1)
+                self.assertNotEqual(self.exit_reads(), "PASS")
+
+    def test_not_yet_whose_put_back_fails_names_the_file(self):
+        old = self.passed("NOT_YET")
+        kept = self.root / LIVE / "S1.superseded.json"
+        with self.refuse_os("replace", lambda src, dst: src == kept, PermissionError(13, "denied")):
+            code, out, err = self.end_main()
+        self.assertEqual((code, json.loads(out)["verdict"]), (1, "NOT_YET"))
+        self.assertRegex(err, r"^there is no receipt now: .*S1\.superseded\.json could not be put back as .* before the next --end")
+        self.assertEqual((kept.read_bytes(), self.exit_reads()), (old, "NOT_YET"))
+        self.assertTrue((self.root / LIVE / "S1.not_yet.json").is_file())
+
+    def test_not_yet_whose_record_cannot_be_written_still_puts_the_receipt_back(self):
+        old = self.passed("NOT_YET")
+        with self.no_writes_to("S1.not_yet.json"):
+            code, _, err = self.end_main()
+        self.assertEqual(code, 1)
+        self.assertRegex(err, r"^judged NOT_YET, but .*S1\.not_yet\.json could not be written: ")
+        self.assertEqual((self.root / RECEIPT).read_bytes(), old)
+
+    def test_a_closed_stderr_costs_no_write(self):
+        closed = mock.Mock(write=mock.Mock(side_effect=OSError(22, "Invalid argument")))
+        for then, blocked in (("FAIL", lambda src, dst: dst == self.root / RECEIPT and src.suffix == ".tmp"),
+                              ("NOT_YET", lambda src, dst: src.name == "S1.superseded.json")):
+            with self.subTest(then=then):
+                self.passed(then)
+                with self.refuse_os("replace", blocked, PermissionError(13, "denied")), \
+                        contextlib.redirect_stderr(closed), self.assertRaises(OSError):
+                    drill.live_end(self.root, "S1")
+                self.assertTrue((self.root / LIVE / f"S1.{'failed' if then == 'FAIL' else 'not_yet'}.json").is_file())
+                self.assertNotEqual(self.exit_reads(), "PASS")
+
+    def test_put_back_checks_drill_live_again(self):
+        self.passed("NOT_YET")
+        (self.root / "data").mkdir()
+        (self.root / "data" / "S1.superseded.json").write_text("foreign", encoding="utf-8")
+        real, link = drill.table.overall, self.root / LIVE
+
+        def swapped(states):
+            link.rename(link.with_name("drill_live.old"))
+            self.junction(self.root / "data", link)
+            return real(states)
+        with mock.patch.object(drill.table, "overall", swapped):
+            code, _, err = self.end_main()
+        self.assertEqual((code, (self.root / RECEIPT).exists()), (1, False))
+        self.assertEqual(err.count("drill_live leaves the checkout"), 2)
+        self.assertEqual(os.listdir(self.root / "data"), ["S1.superseded.json"])
+
+    def test_a_crash_between_any_two_steps_never_leaves_a_pass_beside_a_fail(self):
+        class Crash(Exception):
+            pass
+
+        def crash(*_a, **_kw):
+            raise Crash
         real = drill._publish
 
-        def full(root, sid, path, *a, **kw):
-            if path.name == "S1.failed.json":
-                raise OSError("disk full")
-            return real(root, sid, path, *a, **kw)
-        with mock.patch.object(drill, "_publish", full), self.assertRaisesRegex(OSError, "disk full"):
-            drill.live_end(self.root, "S1")
-        self.assertNotEqual(phase_exit.drill(self.root / RECEIPT, self.root)[0], "PASS")
+        def after_receipt(root, sid, path, *a, **kw):
+            return crash() if path.name == "S1.failed.json" else real(root, sid, path, *a, **kw)
+        for step, target, name, fake in (("retired", drill.table, "overall", crash), ("judged", drill, "_publish", crash),
+                                         ("receipt written", drill, "_publish", after_receipt)):
+            with self.subTest(after=step):
+                old = self.passed("FAIL")
+                with mock.patch.object(target, name, fake), self.assertRaises(Crash):
+                    drill.live_end(self.root, "S1")
+                self.assertNotEqual(self.exit_reads(), "PASS")
+                self.assertEqual((self.root / LIVE / "S1.superseded.json").read_bytes(), old)
+                self.assertFalse((self.root / LOCK).exists())
+                self.edit(LANES, _lane(**self.NEXT_END["NOT_YET"]))
+                self.assertEqual(self.end_main()[0], 1)
+                self.assertNotEqual(self.exit_reads(), "PASS")
+
+    def test_begin_write_error_is_a_message(self):
+        self.fresh()
+        with self.refuse_os("link", lambda src, dst: dst.name == "S1.begin.json", PermissionError(13, "denied")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(drill.main(["--live", "--slice", "S1", "--begin"], root=self.root), 2)
+        self.assertRegex(err.getvalue(), r"^REFUSED: .*denied")
 
     def test_pass_then_not_yet_keeps_the_receipt(self):
         self.run_case("DT01")
