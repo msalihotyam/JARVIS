@@ -1,10 +1,17 @@
 """CARDLEDGER1: the grant ledger on disk. Temp folders, fixed times and a fake spawn only."""
 
+import contextlib
 import functools
 import inspect
+import io
+import itertools
+import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
+import tracemalloc
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,12 +43,39 @@ def lines(*records):
     return b"".join(map(card_grant_store._line, records))
 
 
+def restart():
+    """What a new process knows: nothing but the files."""
+    card_grant_store._SEEN.clear()
+
+
 class _Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(os.path.realpath(tmp.name))
         self.path = self.root / "ledger.jsonl"
+
+    @property
+    def lock(self):
+        return Path(f"{self.path}.lock")
+
+    def lstat_says(self, st):
+        """os.lstat gives st for the ledger and the truth for every other path."""
+        real = os.lstat
+        return mock.patch.object(os, "lstat", side_effect=lambda p, **kw: st if str(p) == str(self.path)
+                                 else real(p, **kw))
+
+    def fstat_says(self, **change):
+        """os.fstat with these fields changed for the ledger, the truth for every other file."""
+        real, ino = os.fstat, os.stat(self.path).st_ino
+
+        def fake(fd):
+            st = real(fd)
+            if st.st_ino != ino:
+                return st
+            keep = {k: getattr(st, k) for k in dir(st) if k.startswith("st_")}
+            return SimpleNamespace(**{**keep, **change})
+        return mock.patch.object(os, "fstat", side_effect=fake)
 
     def put(self, *records):
         for record in records:
@@ -126,7 +160,7 @@ class LedgerTest(_Base):
         at_sync = []
         with mock.patch.object(os, "fsync", side_effect=lambda fd: at_sync.append(self.path.read_bytes())):
             self.put(issued())
-        self.assertEqual(at_sync, [lines(issued())])
+        self.assertEqual(at_sync, [lines(issued())] * 2)  # the ledger, then the mark
 
     def test_the_rules_of_card_grant_come_back_as_they_are(self):
         self.assertEqual(commit(self.path, consumed()), Refused("unknown_grant"))
@@ -157,6 +191,14 @@ class LedgerTest(_Base):
 
         each(self, (*HOSTILE_TEXT, *HOSTILE_NUMBERS, [], {}), check)
         self.assertFalse(self.path.exists())
+
+    def test_a_wide_record_is_refused_before_it_is_copied(self):
+        wide = dict.fromkeys(range(200_000))
+        commit(self.path, {})  # first-use allocations are not the record's
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        self.assertEqual(commit(self.path, wide), Refused("malformed"))
+        self.assertLess(tracemalloc.get_traced_memory()[1], sys.getsizeof(wide) // 10)
 
     def test_the_record_is_copied_before_it_is_checked(self):
         record, real = issued(), card_grant.rebuild
@@ -195,6 +237,37 @@ class PathTest(_Base):
             with self.subTest(bad=repr(bad)[:40]):
                 self.assertEqual(load(bad), Refused("bad_path"))
                 self.assertEqual(commit(bad, issued()), Refused("bad_path"))
+
+    @unittest.skipUnless(os.name == "nt", "drive letters")
+    def test_only_a_drive_path_that_names_one_file_is_taken(self):
+        no = mock.Mock(side_effect=AssertionError("touched"))
+        for kind, paths in {
+            "share": (r"\\server\share\l.jsonl", "//server/share/l.jsonl", r"\/server/share/l.jsonl"),
+            "device": (r"\\?\C:\l.jsonl", r"\\.\C:\l.jsonl", r"\\?\UNC\server\share\l.jsonl", r"\??\C:\l.jsonl"),
+            "no drive": (r"\l.jsonl", "/l.jsonl", "C:l.jsonl"),
+            "second spelling": (r"C:\a\l.jsonl:x", r"C:\a\l.jsonl.", "C:\\a\\l.jsonl ", "C:\\a\\", "C:\\"),
+        }.items():
+            for path in paths:
+                # isabs as 3.11 and 3.12 answer it; nothing may reach the disk or the network
+                with (self.subTest(kind=kind, path=path), mock.patch.object(os.path, "isabs", return_value=True),
+                      mock.patch.object(os, "open", no), mock.patch.object(os, "lstat", no),
+                      mock.patch.object(os.path, "realpath", no)):
+                    self.assertEqual(load(path), Refused("bad_path"))
+                    self.assertEqual(commit(path, issued()), Refused("bad_path"))
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_a_junction_in_any_parent_is_refused(self):
+        import _winapi
+        target, link = self.root / "target", self.root / "link"
+        (target / "sub").mkdir(parents=True)
+        _winapi.CreateJunction(str(target), str(link))
+        self.addCleanup(os.rmdir, link)
+        for folder in (link, link / "sub"):
+            with self.subTest(folder=folder.name):
+                self.path = folder / "ledger.jsonl"
+                self.assertEqual(commit(self.path, issued()), Refused("not_plain_file"))
+                self.assertEqual(load(self.path), Refused("not_plain_file"))
+        self.assertEqual([p.name for p in target.rglob("*")], ["sub"])
 
     def test_a_missing_folder_is_not_created(self):
         self.path = self.root / "none" / "ledger.jsonl"
@@ -256,15 +329,58 @@ class FileTest(_Base):
         real = os.lstat(self.path)
         fake = SimpleNamespace(st_mode=real.st_mode, st_nlink=1, st_dev=real.st_dev, st_ino=real.st_ino,
                                st_file_attributes=card_grant_store._REPARSE)
-        with mock.patch.object(os, "lstat", return_value=fake):
+        with self.lstat_says(fake):
             self.assertEqual(load(self.path), Refused("not_plain_file"))
 
     def test_a_file_swapped_before_the_open_is_refused(self):
         self.put(issued())
         other = self.root / "other"
         other.write_bytes(self.path.read_bytes())
-        with mock.patch.object(os, "lstat", return_value=os.lstat(other)):
+        with self.lstat_says(os.lstat(other)):
             self.assertEqual(load(self.path), Refused("not_plain_file"))
+
+    def opened_as(self, **change):
+        """Read and append both refuse a ledger whose open handle says this."""
+        raw, seen = self.path.read_bytes(), os.lstat(self.path)
+        with self.subTest(**change), self.fstat_says(**change):
+            self.assertEqual(load(self.path), Refused("not_plain_file"))
+            self.assertEqual(card_grant_store._append(self.path, b"x", len(raw), seen), Refused("file_changed"))
+        self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_an_open_file_that_is_not_plain_is_refused(self):
+        self.put(issued())
+        self.opened_as(st_nlink=2)
+        self.opened_as(st_file_attributes=card_grant_store._REPARSE)
+
+    def test_the_same_inode_on_another_device_is_refused(self):
+        self.put(issued())
+        self.opened_as(st_dev=os.lstat(self.path).st_dev + 1)
+
+    def test_no_more_than_the_cap_plus_one_is_read(self):
+        self.put(issued())
+        sizes = []
+
+        class Spy(io.BufferedReader):
+            def read(self, n=-1):
+                sizes.append(n)
+                return super().read(n)
+
+        with mock.patch.object(card_grant_store, "open", create=True,
+                               side_effect=lambda fd, mode: Spy(io.FileIO(fd, mode))):
+            self.assertEqual(self.states(), ["issued"])
+        self.assertEqual(sizes, [card_grant_store.MAX_BYTES + 1])
+
+    def test_new_files_are_for_the_owner_only(self):
+        real, modes = os.open, {}
+
+        def spy(path, flags, mode=0o777):
+            if flags & os.O_CREAT:
+                modes[os.path.basename(path)] = mode
+            return real(path, flags, mode)
+
+        with mock.patch.object(os, "open", side_effect=spy):
+            self.put(issued())
+        self.assertEqual(modes, {"ledger.jsonl": 0o600, "ledger.jsonl.lock": 0o600})
 
     def test_a_file_that_cannot_be_read_is_not_an_empty_one(self):
         self.put(issued())
@@ -275,7 +391,249 @@ class FileTest(_Base):
         self.assertEqual(load(str(self.path) + "\0"), Refused("unreadable"))
 
 
+class MarkTest(_Base):
+    """A ledger that lost lines is refused, whatever is left of it."""
+
+    def test_a_ledger_behind_its_mark_is_refused(self):
+        for name, left in {"last line cut": lines(issued()), "emptied": b"", "deleted": None,
+                           "replaced": lines(issued(2), consumed(2))}.items():
+            for fresh in (False, True):
+                with self.subTest(left=name, fresh=fresh):
+                    self.path = self.root / f"{name}-{fresh}.jsonl"
+                    self.put(issued(), consumed())
+                    self.path.unlink()
+                    if left is not None:
+                        self.path.write_bytes(left)
+                    if fresh:
+                        restart()
+                    self.refuses("corrupt_log")
+
+    def test_the_process_remembers_when_the_lock_file_is_gone(self):
+        for left in (lines(issued()), None):
+            with self.subTest(left=left):
+                self.path = self.root / f"{left is None}.jsonl"
+                self.put(issued(), consumed())
+                self.lock.unlink()
+                self.path.unlink()
+                if left is not None:
+                    self.path.write_bytes(left)
+                self.refuses("corrupt_log")
+
+    def test_a_mark_that_is_not_one_is_refused(self):
+        self.put(issued())
+        good = self.lock.read_bytes()
+        for bad in (b"x", b"\0" * len(good), good[:-1], good + b"x", b"-0000001" + good[8:], b"00000000" + good[8:]):
+            with self.subTest(bad=bad[:12]):
+                self.lock.write_bytes(bad)
+                self.refuses("corrupt_log")
+        self.lock.write_bytes(good)
+        self.assertEqual(self.states(), ["issued"])
+
+    def test_a_line_past_the_mark_counts_and_moves_the_mark(self):
+        self.put(issued())
+        with mock.patch.object(os, "fsync", side_effect=OSError("disk")):
+            self.assertEqual(commit(self.path, consumed()), Refused("unknown"))
+        restart()
+        self.assertEqual(self.states(), ["consumed"])
+        restart()
+        self.path.write_bytes(lines(issued()))
+        self.refuses("corrupt_log")
+
+    def test_the_ledger_is_durable_before_its_mark_moves(self):
+        self.put(issued())
+        with mock.patch.object(os, "fsync", side_effect=OSError("disk")):
+            self.assertEqual(commit(self.path, consumed()), Refused("unknown"))
+        restart()
+        synced = []
+        with mock.patch.object(os, "fsync", side_effect=lambda fd: synced.append(os.fstat(fd).st_ino)):
+            self.assertEqual(self.states(), ["consumed"])
+        self.assertEqual(synced, [os.stat(self.path).st_ino, os.stat(self.lock).st_ino])
+
+    def test_a_ledger_swapped_before_its_sync_does_not_move_the_mark(self):
+        self.put(issued())
+        restart()
+        self.lock.write_bytes(b"")
+        other = self.root / "other"
+        other.write_bytes(self.path.read_bytes())
+        real = card_grant_store._sync
+        with mock.patch.object(card_grant_store, "_sync", side_effect=lambda path, _: real(path, os.lstat(other))):
+            self.assertEqual(load(self.path), Refused("write_failed"))
+        self.assertEqual(self.lock.read_bytes(), b"")
+        self.assertEqual(self.states(), ["issued"])
+
+    def test_a_ledger_made_during_a_load_is_not_a_lost_one(self):
+        real = card_grant_store._take
+
+        def take(path, create):
+            fd = real(path, create)
+            if not create:
+                self.put(issued())  # another thread's first commit
+            return fd
+
+        with mock.patch.object(card_grant_store, "_take", side_effect=take):
+            self.assertEqual(load(self.path), card_grant.EMPTY)
+        self.assertEqual(self.states(), ["issued"])
+
+    def test_a_mark_that_cannot_be_moved_is_a_refusal(self):
+        self.put(issued())
+        with open(self.path, "ab") as fh:
+            fh.write(lines(consumed()))
+        with mock.patch.object(os, "fsync", side_effect=OSError("disk")):
+            self.refuses("write_failed")
+        with mock.patch.object(os, "write", return_value=1):
+            self.lock.write_bytes(b"")
+            self.refuses("write_failed")
+
+    def test_no_true_without_the_mark(self):
+        for error in (OSError("disk"), RuntimeError("boom")):
+            with self.subTest(error=repr(error)):
+                self.path = self.root / f"{type(error).__name__}.jsonl"
+                with mock.patch.object(os, "fsync", side_effect=[None, error]):
+                    self.assertEqual(commit(self.path, issued()), Refused("unknown"))
+                self.assertEqual(self.states(), ["issued"])
+
+
+CHILD = """
+import json, os, sys, time
+from jarvis import card_grant_store as store
+real = os.fstat
+def slow(fd):  # widens the gap between the check and the write
+    time.sleep(0.005)
+    return real(fd)
+os.fstat, store._WAIT_S = slow, 100.0
+print("ready", flush=True)
+for line in sys.stdin:
+    got = store.commit(sys.argv[1], json.loads(line))
+    print("True" if got is True else got.reason, flush=True)
+"""
+
+
+class LockTest(_Base):
+    """One writer at a time over the whole step, across processes."""
+
+    def test_two_processes_have_exactly_one_winner_per_grant(self):
+        rounds = range(1, 21)
+        self.put(*map(issued, rounds))
+        with contextlib.ExitStack() as stack:
+            both = []
+            for _ in range(2):
+                both.append(stack.enter_context(subprocess.Popen(
+                    [sys.executable, "-c", CHILD, str(self.path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    text=True, cwd=Path(card_grant_store.__file__).parents[1])))
+                stack.callback(both[-1].kill)
+            self.assertEqual([p.stdout.readline() for p in both], ["ready\n"] * 2)
+            for n in rounds:
+                for i, p in enumerate(both):
+                    p.stdin.write(json.dumps(consumed(n, 200.0 + i)) + "\n")
+                    p.stdin.flush()
+                with self.subTest(round=n):
+                    self.assertEqual(sorted(p.stdout.readline() for p in both), ["True\n", "already_consumed\n"])
+        self.assertEqual(self.states(), ["consumed"] * 20)
+
+    @contextlib.contextmanager
+    def held(self):
+        """The lock in another handle, as another process holds it."""
+        fd = os.open(self.lock, os.O_RDWR | os.O_CREAT)
+        try:
+            card_grant_store._os_lock(fd)
+            yield fd
+        finally:
+            os.close(fd)
+
+    def test_a_lock_that_stays_held_is_a_refusal(self):
+        self.put(issued())
+        ticks = itertools.count()
+        clock = SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda s: None)
+        with self.held(), mock.patch.object(card_grant_store, "time", clock):
+            self.refuses("locked")
+        self.put(consumed())
+
+    def test_a_lock_let_go_in_time_is_taken(self):
+        self.put(issued())
+        with self.held() as fd:
+            clock = SimpleNamespace(monotonic=lambda: 0.0,
+                                    sleep=lambda s: card_grant_store._os_lock(fd, unlock=True))
+            with mock.patch.object(card_grant_store, "time", clock):
+                self.put(consumed())
+
+    def test_no_error_leaves_the_lock_file_open(self):
+        self.put(*map(issued, (1, 2)))
+        real_open, real_lock, fds = os.open, card_grant_store._os_lock, []
+
+        def spy(*args):
+            fds.append(real_open(*args))
+            return fds[-1]
+
+        for n, at_unlock, want in ((1, False, Refused("internal_error")), (2, True, True)):
+            def broken(fd, unlock=False, at_unlock=at_unlock):
+                if unlock is at_unlock:
+                    raise MemoryError
+                real_lock(fd, unlock)
+
+            with (self.subTest(at_unlock=at_unlock), mock.patch.object(os, "open", side_effect=spy),
+                  mock.patch.object(card_grant_store, "_os_lock", side_effect=broken)):
+                self.assertEqual(commit(self.path, consumed(n)), want)
+                for fd in fds:
+                    self.assertRaises(OSError, os.fstat, fd)
+        self.assertEqual(self.states(), ["issued", "consumed"])
+
+    def test_the_lock_is_held_from_the_read_to_the_mark(self):
+        self.put(issued())
+        seen, real = [], card_grant.rebuild
+
+        def probe():
+            fd = os.open(self.lock, os.O_RDWR)
+            try:
+                card_grant_store._os_lock(fd)
+                seen.append("free")
+            except OSError:
+                seen.append("held")
+            finally:
+                os.close(fd)
+
+        with (mock.patch.object(card_grant, "rebuild", side_effect=lambda r: (probe(), real(r))[1]),
+              mock.patch.object(os, "fsync", side_effect=lambda fd: probe())):
+            self.put(consumed())
+            load(self.path)
+        self.assertEqual(seen, ["held"] * 5)
+        probe()
+        self.assertEqual(seen[-1], "free")
+
+    def test_a_lock_file_with_a_second_name_is_never_written(self):
+        other = self.root / "other"
+        other.write_bytes(b"mine")
+        os.link(other, self.lock)
+        self.refuses("not_plain_file")
+        self.assertEqual(other.read_bytes(), b"mine")
+
+
 class WriterTest(_Base):
+    def test_a_failure_after_the_write_began_is_unknown(self):
+        self.put(issued())
+        raw, seen = self.path.read_bytes(), os.lstat(self.path)
+        other = self.root / "other"
+        other.write_bytes(b"")
+        for error in (OSError("disk"), FileExistsError("late"), RuntimeError("boom")):
+            with self.subTest(error=repr(error)), mock.patch.object(os, "fsync", side_effect=error):
+                size = self.path.stat().st_size
+                self.assertEqual(card_grant_store._append(self.path, b"x", size, seen), Refused("unknown"))
+        self.path.write_bytes(raw)
+        with self.lstat_says(os.lstat(other)):  # the name went to another file meanwhile
+            self.assertEqual(card_grant_store._append(self.path, b"x", len(raw), seen), Refused("unknown"))
+
+    def test_nothing_is_written_before_the_new_mark_is_known(self):
+        self.put(issued())
+        real = card_grant_store._mark
+
+        def fake(lines):
+            if len(lines) == 2:
+                raise MemoryError
+            return real(lines)
+
+        with mock.patch.object(card_grant_store, "_mark", side_effect=fake):
+            self.assertEqual(commit(self.path, consumed()), Refused("internal_error"))
+        self.assertEqual(self.path.read_bytes(), lines(issued()))
+
     def test_append_refuses_a_file_that_is_not_the_one_read(self):
         self.put(issued())
         raw, seen = self.path.read_bytes(), os.lstat(self.path)
@@ -316,10 +674,11 @@ class WriterTest(_Base):
             results.append(commit(self.path, consumed(at=at)))
 
         threads = [threading.Thread(target=run, args=(200.0 + i,)) for i in range(4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(30)
+        with mock.patch.object(card_grant_store, "_WAIT_S", 100.0):  # a slow disk is not what is tested
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(120)
         self.assertEqual(sum(r is True for r in results), 1)
         self.assertEqual([r for r in results if r is not True], [Refused("already_consumed")] * 3)
         self.assertEqual(self.states(), ["consumed"])

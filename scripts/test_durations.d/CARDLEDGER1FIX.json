@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_card_grant_store.LockTest": 4.0,
+    "tests.test_card_grant_store.MarkTest": 1.0
+  }
+}

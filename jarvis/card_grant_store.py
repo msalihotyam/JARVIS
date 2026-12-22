@@ -1,18 +1,24 @@
 """CARDLEDGER1: the durable single-use record behind card_grant, one JSON line per grant event.
 
 card_grant is pure and in memory; this file is what makes a spent grant stay spent after a restart. Insert-only:
-nothing here edits or removes a line. The file is the only state, so every write rereads it, replays it through
+nothing here edits or removes a line. The file is the only record, so every write rereads it, replays it through
 card_grant.rebuild with the new record on the end and only then appends and fsyncs. One bad line refuses the whole
 file: a ledger that cannot be read in full cannot prove that a grant is unspent.
 
-A missing ledger is an empty one. A grant from a lost ledger is then unknown and cannot be spent, but the
-history is gone too: the caller must not issue a second grant for an old card.
+"<ledger>.lock" is locked over that whole step, so one process at a time reads and writes. It also holds the mark:
+how many lines were seen and a hash over them, so a ledger that lost lines is refused. Never delete, empty or restore
+it: a new process cannot tell when both files were changed, so an older copy of both reads as whole and a grant spent
+since then reads as unspent.
 """
 
+import contextlib
+import hashlib
 import json
 import os
+import re
 import stat
 import threading
+import time
 
 from jarvis import card_grant
 from jarvis.card_grant import Refused
@@ -21,19 +27,26 @@ from jarvis.card_grant import Refused
 MAX_BYTES = 1024 * 1024
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
-# shortcut: one lock per process, the service is the only writer; needs a file lock once a second process writes
-_LOCK = threading.Lock()
+_LOCK = threading.Lock()  # taken inside the file lock
+_WAIT_S = 5.0
+_SEEN = {}  # path -> the last mark this process made durable; outlives a deleted lock file
 
 
 def load(path):
     """The card_grant.Book the ledger at this absolute path proves (absent file: empty book), else Refused."""
     try:
         path = _path(path)
-        if path is None:
-            return Refused("bad_path")
-        with _LOCK:  # a read during an append would see half a line
-            got = _load(path)
-        return got if type(got) is Refused else got[3]
+        if type(path) is Refused:
+            return path
+        known = os.path.normcase(path) in _SEEN  # asked before the look: a first commit may land right after it
+        with _locked(path, create=False) as fd:
+            if type(fd) is Refused:
+                return fd
+            if fd is None:  # neither ledger nor lock file
+                return Refused("corrupt_log") if known else card_grant.EMPTY
+            with _LOCK:
+                got = _load(path, fd)
+            return got if type(got) is Refused else got[3]
     except Exception:
         return Refused("internal_error")
 
@@ -41,39 +54,137 @@ def load(path):
 def commit(path, record):
     """True only once this issued, consumed or settled record is on disk, else Refused.
 
-    Bound to a path it is run_card's commit. Refused is truthy: only `is True` means durable. After a failed write
-    the record may still have landed; the next read then counts the grant as spent, or refuses a half line.
+    Bound to a path it is run_card's commit. Refused is truthy: only `is True` means durable. "unknown" is a failure
+    after the write began: the record may have landed, and the next read counts the grant as spent or refuses a half
+    line.
     """
     try:
         path = _path(path)
-        if path is None:
-            return Refused("bad_path")
-        if type(record) is not dict:
+        if type(path) is Refused:
+            return path
+        if type(record) is not dict or len(record) > len(card_grant._KEYS["issued"]):  # the widest event
             return Refused("malformed")
         record = record.copy()  # what is checked is what is written
-        with _LOCK:
-            got = _load(path)
-            if type(got) is Refused:
-                return got
-            records, size, seen, _ = got
-            book = card_grant.rebuild([*records, record])  # the compare: a spent grant is already_consumed here
-            if type(book) is Refused:
-                return book
-            data = _line(record)
-            if size + len(data) > MAX_BYTES:
-                return Refused("store_full")
-            return _append(path, data, size, seen)
+        with _locked(path, create=True) as fd:
+            if type(fd) is Refused:
+                return fd
+            with _LOCK:
+                got = _load(path, fd)
+                if type(got) is Refused:
+                    return got
+                records, raw, seen, _ = got
+                book = card_grant.rebuild([*records, record])  # the compare: a spent grant is already_consumed here
+                if type(book) is Refused:
+                    return book
+                data = _line(record)
+                if len(raw) + len(data) > MAX_BYTES:
+                    return Refused("store_full")
+                mark = _mark([*raw.splitlines(keepends=True), data])  # nothing after the write may fail untold
+                done = _append(path, data, len(raw), seen)
+                if done is not True:
+                    return done
+                return True if _save(path, fd, mark) else Refused("unknown")
     except Exception:
         return Refused("internal_error")
 
 
 def _path(path):
-    """The path as an absolute str, else None: a relative one would look empty from another folder."""
+    """The one absolute name of a local file as str, else Refused: a second name would be a second ledger."""
     try:
         path = os.fspath(path)
     except Exception:
+        return Refused("bad_path")
+    if not isinstance(path, str):
+        return Refused("bad_path")
+    if os.name == "nt":  # by shape, before any call that could reach a share; isabs takes a driveless path before 3.13
+        ok = re.fullmatch(r"[A-Za-z]:[\\/][^:]*[^:. \\/]", path)
+    else:
+        ok = os.path.isabs(path) and not path.startswith("//")
+    if not ok:
+        return Refused("bad_path")
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return Refused("unreadable")
+    if os.path.normcase(real) != os.path.normcase(os.path.normpath(path)):  # a link in any component
+        return Refused("not_plain_file")
+    return real
+
+
+def _os_lock(fd, unlock=False):
+    """Lock or unlock byte 0 without waiting; OSError when another handle holds it."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(fd, msvcrt.LK_UNLCK if unlock else msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _open_lock(path, create):
+    """An fd on the lock file; None when it may not be created and there is no ledger either."""
+    lock, flags = path + ".lock", os.O_RDWR | _FLAGS
+    try:
+        return os.open(lock, flags)
+    except FileNotFoundError:
+        if not create:
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                return None
+    try:
+        return os.open(lock, flags | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:  # another process made it first
+        return os.open(lock, flags)
+
+
+def _take(path, create):
+    """The locked fd, None as _open_lock gives it, else Refused."""
+    try:
+        fd = _open_lock(path, create)
+    except FileNotFoundError:
+        return Refused("write_failed")
+    except (OSError, ValueError):
+        return Refused("unreadable")
+    if fd is None:
         return None
-    return path if isinstance(path, str) and os.path.isabs(path) else None
+    why = "unreadable"
+    try:
+        if not _same(os.lstat(path + ".lock"), os.fstat(fd)):
+            why = "not_plain_file"
+        else:
+            why, end = "locked", time.monotonic() + _WAIT_S
+            while True:
+                try:
+                    _os_lock(fd)
+                    return fd
+                except OSError:
+                    if time.monotonic() >= end:
+                        break
+                time.sleep(0.01)
+    except OSError:
+        pass
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return Refused(why)
+
+
+@contextlib.contextmanager
+def _locked(path, create):
+    fd = _take(path, create)
+    try:
+        yield fd
+    finally:
+        if type(fd) is int:
+            try:
+                with contextlib.suppress(Exception):  # the answer is already known; closing lets go too
+                    _os_lock(fd, unlock=True)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
 
 def _plain(st):
@@ -99,23 +210,58 @@ def _parse(raw):
         return None
 
 
-def _load(path):
-    """(records, size, stat or None when absent, book), else Refused; the caller holds _LOCK."""
+def _mark(lines):
+    """The line count and a hash chained over the lines, always 74 bytes."""
+    chain = bytes(32)
+    for line in lines:
+        chain = hashlib.sha256(chain + line).digest()
+    return b"%08d %s\n" % (len(lines), chain.hex().encode())
+
+
+def _save(path, fd, mark):
+    """True once the mark is durable in the lock file; _SEEN moves only then."""
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.write(fd, mark) != len(mark):
+            return False
+        os.fsync(fd)
+    except Exception:
+        return False
+    _SEEN[os.path.normcase(path)] = mark
+    return True
+
+
+def _sync(path, seen):
+    """True once the ledger _load read is on disk: a mark must never be ahead of it after a power loss."""
+    try:
+        with open(os.open(path, os.O_WRONLY | os.O_APPEND | _FLAGS), "ab") as fh:
+            if not _same(seen, os.fstat(fh.fileno())):
+                return False
+            os.fsync(fh.fileno())
+        return True
+    except OSError:
+        return False
+
+
+def _load(path, fd):
+    """(records, raw, stat or None when absent, book), else Refused; the caller holds both locks."""
+    seen, raw = None, b""
     try:
         seen = os.lstat(path)
     except FileNotFoundError:
-        return [], 0, None, card_grant.EMPTY
+        pass
     except (OSError, ValueError):
         return Refused("unreadable")
-    if not _plain(seen):
-        return Refused("not_plain_file")
-    try:
-        with open(os.open(path, os.O_RDONLY | _FLAGS), "rb") as fh:
-            if not _same(seen, os.fstat(fh.fileno())):
-                return Refused("not_plain_file")
-            raw = fh.read(MAX_BYTES + 1)
-    except OSError:
-        return Refused("unreadable")
+    if seen is not None:
+        if not _plain(seen):
+            return Refused("not_plain_file")
+        try:
+            with open(os.open(path, os.O_RDONLY | _FLAGS), "rb") as fh:
+                if not _same(seen, os.fstat(fh.fileno())):
+                    return Refused("not_plain_file")
+                raw = fh.read(MAX_BYTES + 1)
+        except OSError:
+            return Refused("unreadable")
     if len(raw) > MAX_BYTES:
         return Refused("too_large")
     records = _parse(raw)
@@ -124,24 +270,36 @@ def _load(path):
     book = card_grant.rebuild(records)
     if type(book) is Refused:
         return Refused("corrupt_log")
-    return records, len(raw), seen, book
+    lines = raw.splitlines(keepends=True)
+    mark, mine = _mark(lines), _SEEN.get(os.path.normcase(path), b"")
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        old = os.read(fd, len(mark) + 1)
+    except OSError:
+        return Refused("unreadable")
+    for past in (old, mine):
+        if past and not (past[:8].isdigit() and past == _mark(lines[:int(past[:8])])):
+            return Refused("corrupt_log")
+    if lines and not old == mine == mark:  # what is read as spent stays spent
+        if not (old == mark or _sync(path, seen)) or not _save(path, fd, mark):
+            return Refused("write_failed")
+    return records, raw, seen, book
 
 
 def _append(path, data, size, seen):
-    """True once data is fsynced onto the very file _load read; the caller holds _LOCK."""
-    flags = os.O_WRONLY | os.O_APPEND | _FLAGS
+    """True once data is fsynced onto the very file _load read; the caller holds both locks."""
+    flags, wrote = os.O_WRONLY | os.O_APPEND | _FLAGS, False
     if seen is None:
         flags |= os.O_CREAT | os.O_EXCL
     try:
         with open(os.open(path, flags, 0o600), "ab") as fh:
             now = os.fstat(fh.fileno())
-            if now.st_size != size or (seen is not None and not _same(seen, now)):
+            if now.st_size != size or not _same(seen or now, now):
                 return Refused("file_changed")
+            wrote = True
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-    except FileExistsError:
-        return Refused("file_changed")
-    except OSError:
-        return Refused("write_failed")
-    return True
+        return True if _same(now, os.lstat(path)) else Refused("unknown")
+    except Exception as exc:
+        return Refused("unknown" if wrote else "file_changed" if isinstance(exc, FileExistsError) else "write_failed")
