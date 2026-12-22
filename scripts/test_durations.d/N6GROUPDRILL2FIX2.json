@@ -1,6 +1,7 @@
 {
  "version": 1,
  "classes": {
-  "tests.test_n6_group_drill.DoubtfulInboxTests": 1.6
+  "tests.test_n6_group_drill.DoubtfulInboxTests": 1.6,
+  "tests.test_n6_group_drill.RetractionTests": 0.4
  }
 }
