@@ -187,7 +187,7 @@ class AcceptanceTests(unittest.TestCase):
         rig.flow.tick(view(done(late)))
         self.assertEqual((rig.drafts, rig.service.cleared()[-1]), ([], late))
 
-    def test_deadline_is_max_of_90_seconds_and_three_times_the_audio(self):
+    def test_deadline_is_max_of_min_deadline_and_three_times_the_audio(self):
         for seconds, deadline in ((10.0, 150.0), (100.0, 300.0)):
             with self.subTest(seconds=seconds):
                 rig = Rig(result=mic.Wav(b"RIFF", seconds))

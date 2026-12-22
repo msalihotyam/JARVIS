@@ -330,12 +330,14 @@ class EngineRefusalTest(unittest.TestCase):  # DICTREASON1: a Refused is engine_
         queue = dictation.talk_stt.Transcriber(engine, None, lambda: 1234, self.root / "talk" / "stt", dictation.talk_stt.Limits())
         self.addCleanup(queue.close)
         job = queue.submit(wav())
-        for _ in range(1000):
+        deadline = time.monotonic() + 30.0
+        while True:
             got = queue.result(job)
             if got.status != "pending":
                 return got
+            if time.monotonic() >= deadline:
+                self.fail("no terminal result")
             time.sleep(0.005)
-        self.fail("no terminal result")
 
     def test_a_refused_prints_its_code_only_and_the_job_fails_engine_error(self):
         out = io.StringIO()
@@ -363,16 +365,45 @@ class EngineRefusalTest(unittest.TestCase):  # DICTREASON1: a Refused is engine_
             with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(dictation._EngineRefused):
                 self.checked(dictation.engine_proc.Refused(reason, detail=self.SECRET))("a.wav")
             self.assertEqual(out.getvalue(), "stt: engine_refused refused\n")
-        each(self, ("x" * 33, "a b", "no-engine", "", self.SECRET, None, 5, b"no_engine", ["x"])
+        each(self, ("x" * 33, "a" * 32, "a b", "no-engine", "", self.SECRET, None, 5, b"no_engine", ["x"])
              + tuple(HOSTILE_TEXT), check)
 
-    def test_engine_codes_and_a_32_char_code_print_as_is(self):  # DICTREASON1-PS: the accept side of the code check
+    def test_engine_codes_print_as_is(self):  # DICTREASON1-PS: the accept side of the code check
         def check(reason):
             with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(dictation._EngineRefused):
                 self.checked(dictation.engine_proc.Refused(reason, detail=self.SECRET))("a.wav")
             self.assertEqual(out.getvalue(), f"stt: engine_refused {reason}\n")
         each(self, ("engine_down", "bad_frame", "crashed", "stale_reply", "bad_input", "bad_request", "engine_error",
-                    "a" * 32), check)
+                    "no_engine", "relative_path", "timeout"), check)
+
+    def test_engine_codes_match_engine_proc_literals(self):
+        tree = ast.parse((ROOT / "jarvis" / "engine_proc.py").read_text(encoding="utf-8"))
+        literals, computed = set(), []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "id", getattr(node.func, "attr", ""))
+            if name not in ("Refused", "_fault"):  # _fault(reason) answers Refused(reason)
+                continue
+            first = node.args[0] if node.args else None
+            if isinstance(first, ast.Constant) and type(first.value) is str:
+                literals.add(first.value)
+            else:
+                computed.append(ast.unparse(node))
+        self.assertEqual(literals, dictation.ENGINE_CODES)
+        self.assertEqual(computed, ["Refused(reason)"])  # the one in _fault: a new computed reason needs a look here
+
+    def test_unknown_engine_reason_prints_refused(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            got = self.queue_result(self.checked(dictation.engine_proc.Refused("some_new_code")))
+        self.assertEqual((got.status, got.reason), ("failed", "engine_error"))
+        self.assertEqual(out.getvalue(), "stt: engine_refused refused\n")
+
+    def test_known_engine_reason_prints_itself(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            got = self.queue_result(self.checked(dictation.engine_proc.Refused("engine_down")))
+        self.assertEqual((got.status, got.reason), ("failed", "engine_error"))
+        self.assertEqual(out.getvalue(), "stt: engine_refused engine_down\n")
 
     def test_a_raising_print_still_fails_engine_error(self):
         with mock.patch("builtins.print", side_effect=OSError("no console")) as printed:

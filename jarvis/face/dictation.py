@@ -16,6 +16,9 @@ import jarvis.talk_stt as talk_stt
 _TRACKED = 2 * port.MAX_TRANSCRIPTS  # ids the queue may still answer; present() shows the last 8
 # only the blob id is checked here: the server already checked origin and link for this command
 _CLEARABLE = port.ViewModel((), "idle", "", "yazili", "ring", link="ok")
+# every reason jarvis/engine_proc.py can put in a Refused ("timeout" goes through its _fault); a test compares them
+ENGINE_CODES = frozenset(("bad_frame", "bad_input", "bad_request", "crashed", "engine_down", "engine_error",
+                          "no_engine", "relative_path", "stale_reply", "timeout"))
 
 
 def _code(reason):
@@ -38,8 +41,8 @@ class _EngineRefused(Exception):
 
 
 class _Checked(engine_proc.Stt):
-    """The queue's engine (still an Stt): a Refused prints one line with its code only (never .detail) and
-    raises _EngineRefused; any other answer passes unchanged."""
+    """The queue's engine (still an Stt): a Refused prints one line with its code only (never .detail; a
+    reason outside ENGINE_CODES prints "refused") and raises _EngineRefused; any other answer passes unchanged."""
 
     def __init__(self, inner):
         super().__init__(getattr(inner, "engine", None))
@@ -48,8 +51,9 @@ class _Checked(engine_proc.Stt):
     def __call__(self, path):
         got = self.inner(path)
         if isinstance(got, engine_proc.Refused):
+            code = _code(got.reason)
             try:
-                print(f"stt: engine_refused {_code(got.reason)}", flush=True)
+                print(f"stt: engine_refused {code if code in ENGINE_CODES else 'refused'}", flush=True)
             except Exception:
                 pass  # no console: the job still fails engine_error
             raise _EngineRefused()
