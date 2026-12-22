@@ -8,6 +8,11 @@ manifest, the file stays inside the root (no link, junction or reparse point
 on the way), the read is capped at MAX_BYTES, the sha256 matches, and the
 IMGHEAD1 header is a still png/jpeg/webp of the manifest kind, each side at
 most MAX_SIDE. Nothing here writes, and nothing raises.
+
+XLSXSRC1: the manifest may also name this turn's .xlsx files. view() refuses
+them as "unsupported"; read_xlsx() gives the bytes of one after the same id,
+path, cap and sha256 checks, plus the manifest's byte count. The bytes are not
+opened as a workbook here, and no text of them leaves this module.
 """
 
 import base64
@@ -24,7 +29,8 @@ MAX_BYTES = 5 * 1024 * 1024
 MAX_SIDE = 8000
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_ATTACHMENTS = 64
-KINDS = ("png", "jpeg", "webp")
+KINDS = ("png", "jpeg", "webp")  # what view() shows
+FILE_KINDS = ("xlsx",)  # what read_xlsx() reads, never an image
 ENTRY_KEYS = {"id", "sha256", "bytes", "kind", "rel_path"}
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -68,7 +74,7 @@ def _entry(item):
     if (type(item["id"]) is not str or not _ID.fullmatch(item["id"])
             or type(item["sha256"]) is not str or not _SHA.fullmatch(item["sha256"])
             or type(size) is not int or not 0 < size <= MAX_BYTES
-            or item["kind"] not in KINDS or _parts(item["rel_path"]) is None):
+            or item["kind"] not in KINDS + FILE_KINDS or _parts(item["rel_path"]) is None):
         return None
     return item
 
@@ -100,7 +106,7 @@ def _linked(st):
 
 
 class Viewer:
-    """The injected viewer: turn() and view(attachment_id, turn); every answer a value or a Refused."""
+    """The injected viewer: turn(), view(id, turn) and read_xlsx(id, turn); every answer a value or a Refused."""
 
     def __init__(self, manifest_path=None, att_root=None):
         ok = all(type(p) is str and "\x00" not in p and os.path.isabs(p) for p in (manifest_path, att_root))
@@ -129,7 +135,19 @@ class Viewer:
         except Exception:  # RecursionError, MemoryError subclasses of Exception included
             return Refused("unreadable")
 
-    def _view(self, attachment_id, turn):
+    def read_xlsx(self, attachment_id, turn):
+        """-> the bytes of this turn's attached .xlsx or Refused; turn is the one turn() answered."""
+        try:
+            found = self._checked(attachment_id, turn, FILE_KINDS)
+            if isinstance(found, Refused):
+                return found
+            entry, data = found
+            return data if len(data) == entry["bytes"] else Refused("size_mismatch")
+        except Exception:  # as in view
+            return Refused("unreadable")
+
+    def _checked(self, attachment_id, turn, kinds):
+        """(entry, its bytes) of an attachment of this turn and of one of the kinds, or Refused."""
         manifest = self._read_manifest()
         if manifest is None:
             return Refused("no_attachment")
@@ -138,11 +156,20 @@ class Viewer:
         entry = manifest[1].get(attachment_id) if type(attachment_id) is str else None
         if entry is None:
             return Refused("unknown_id")
+        if entry["kind"] not in kinds:  # before the file is opened
+            return Refused("unsupported")
         data = self._read(_parts(entry["rel_path"]))
         if isinstance(data, Refused):
             return data
         if hashlib.sha256(data).hexdigest() != entry["sha256"]:
             return Refused("sha_mismatch")
+        return entry, data
+
+    def _view(self, attachment_id, turn):
+        found = self._checked(attachment_id, turn, KINDS)
+        if isinstance(found, Refused):
+            return found
+        entry, data = found
         header = image_header.read_header(data)
         if isinstance(header, image_header.Refused):
             return Refused(header.reason)

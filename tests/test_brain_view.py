@@ -318,6 +318,108 @@ class ViewerTests(unittest.TestCase):
         self.assertIsNone(brain_view.parse_manifest("not bytes"))
 
 
+class XlsxTests(unittest.TestCase):
+    """XLSXSRC1: read_xlsx gives this turn's attached .xlsx and nothing else; view never shows one."""
+
+    DATA = b"PK\x03\x04 not a real workbook, only bytes"
+
+    def setUp(self):
+        self.box = Box(self)
+        self.path = self.box.add("x", self.DATA, kind="xlsx")
+        self.box.write()
+
+    def reason(self, att_id="x", turn="turn-1"):
+        out = self.box.viewer().read_xlsx(att_id, turn)
+        self.assertIsInstance(out, brain_view.Refused)
+        return out.reason
+
+    def test_xlsx_from_another_turn_refused(self):
+        self.assertEqual(self.box.viewer().read_xlsx("x", "turn-1"), self.DATA)
+        spy = SpyOpen(self)
+        self.assertEqual(self.reason(turn="turn-0"), "turn_changed")
+        self.box.entries = []
+        self.box.add("y", self.DATA + b"2", kind="xlsx")
+        spy.paths.clear()
+        self.box.write(turn="turn-2")
+        self.assertEqual(self.reason(), "turn_changed")
+        self.assertEqual(self.reason(turn="turn-2"), "unknown_id")  # the file is still on the disk
+        self.assertEqual(spy.under(self.box.root), [])
+
+    def test_xlsx_hash_mismatch_refused(self):
+        self.path.write_bytes(self.DATA[:-1] + b"X")  # same length, other content
+        self.assertEqual(self.reason(), "sha_mismatch")
+
+    def test_xlsx_size_mismatch_refused(self):
+        self.box.entries[0]["bytes"] += 1
+        self.box.write()
+        self.assertEqual(self.reason(), "size_mismatch")
+
+    def test_xlsx_over_cap_refused(self):
+        os.truncate(self.path, brain_view.MAX_BYTES + 1)  # sparse growth after the manifest was written
+        self.assertEqual(self.reason(), "too_large")
+        self.box.entries[0]["bytes"] = brain_view.MAX_BYTES + 1
+        self.box.write()
+        self.assertEqual(self.reason(), "no_attachment")  # such an entry makes no valid manifest
+
+    def test_path_outside_root_refused(self):
+        outside = self.box.tmp / "out"
+        outside.mkdir()
+        (outside / "o.xlsx").write_bytes(self.DATA)
+        for free in ("../out/o.xlsx", str(outside / "o.xlsx"), "x.xlsx"):  # a path is no id
+            self.assertEqual(self.reason(free), "unknown_id")
+        entry = self.box.entries[0]
+        for rel in ("../out/o.xlsx", (outside / "o.xlsx").as_posix(), "..\\out\\o.xlsx"):
+            self.box.entries = [dict(entry, rel_path=rel)]
+            self.box.write()
+            self.assertEqual(self.reason(), "no_attachment")
+        try:
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(self.box.root / "j"))
+        except (ImportError, AttributeError, OSError):
+            try:
+                os.symlink(outside, self.box.root / "j", target_is_directory=True)
+            except OSError as exc:
+                print("no link could be created (%s); link refusal unproven here" % type(exc).__name__)
+                return
+        self.box.entries = [dict(entry, rel_path="j/o.xlsx")]
+        self.box.write()
+        spy = SpyOpen(self)
+        self.assertEqual(self.reason(), "unsafe_path")
+        self.assertNotIn(os.path.realpath(outside / "o.xlsx"), spy.paths)
+
+    def test_xlsx_is_not_viewable_as_image(self):
+        self.box.add("p", png(), kind="xlsx")  # real image bytes under an xlsx entry
+        self.box.write()
+        spy = SpyOpen(self)
+        replies, _ = serve([view("x", 1), view("p", 2)], self.box.viewer())
+        self.assertEqual([refused(r) for r in replies], ["refused: unsupported"] * 2)
+        self.assertEqual(spy.under(self.box.root), [])
+        self.assertNotIn("xlsx", brain_view.KINDS)
+
+    def test_image_is_not_readable_as_xlsx(self):
+        self.box.add("p", png())
+        self.box.write()
+        spy = SpyOpen(self)
+        self.assertEqual(self.reason("p"), "unsupported")
+        self.assertEqual(spy.under(self.box.root), [])
+
+    def test_other_kinds_make_no_valid_manifest(self):
+        for kind in ("xlsm", "xls", "XLSX", "xlsx ", "pdf", "csv", "", None, 5, ["xlsx"], {"xlsx": 1}):
+            with self.subTest(kind=kind):
+                self.box.entries[0]["kind"] = kind
+                self.box.write()
+                self.assertEqual(self.reason(), "no_attachment")
+
+    def test_read_xlsx_never_raises(self):
+        viewer = self.box.viewer()
+        values = list(HOSTILE_TEXT) + list(HOSTILE_PATH_PARTS) + [None, 3, b"x", ["x"], {"x": 1}]
+        each(self, values, lambda v: self.assertIsInstance(viewer.read_xlsx(v, "turn-1"), brain_view.Refused))
+        each(self, values, lambda v: self.assertEqual(viewer.read_xlsx("x", v), brain_view.Refused("turn_changed")))
+        self.assertEqual(brain_view.Viewer().read_xlsx("x", "turn-1"), brain_view.Refused("no_attachment"))
+        self.path.unlink()
+        self.assertEqual(self.reason(), "unreadable")
+
+
 class StaticTests(unittest.TestCase):
     SOURCE = (ROOT / "jarvis" / "brain_view.py").read_text(encoding="utf-8")
 

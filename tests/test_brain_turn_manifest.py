@@ -2,6 +2,7 @@
 and its refusals. Temp folders only."""
 
 import ast
+import hashlib
 import json
 import shutil
 import tempfile
@@ -94,6 +95,39 @@ class BehaviourTests(unittest.TestCase):
         self.assertTrue(tm.prepare(str(self.home), "e1", SimpleNamespace(for_entry=lambda entry: recs)))
         ids = [a["id"] for a in self.doc()["attachments"]]
         self.assertEqual(ids, ["id%d" % i for i in range(brain_view.MAX_ATTACHMENTS)])
+
+    def listed(self, recs):
+        self.assertTrue(tm.prepare(str(self.home), "e1", SimpleNamespace(for_entry=lambda entry: recs)))
+        return self.doc()["attachments"]
+
+    def test_other_kinds_still_skipped(self):  # XLSXSRC1
+        (self.home / "data" / "talk_attachments").mkdir(parents=True)
+        kinds = ["pdf", "docx", "txt", "md", "csv", "json", "xls", "xlsm", "XLSX", ".xlsx", "xlsx ", "", None, 5,
+                 ["xlsx"], "xlsx"]
+        recs = [SimpleNamespace(attachment_id="id%d" % i, sha256="c" * 64, bytes=1, kind=kind, rel_path="a.xlsx")
+                for i, kind in enumerate(kinds)]
+        self.assertEqual([(a["id"], a["kind"]) for a in self.listed(recs)], [("id15", "xlsx")])
+
+    def test_xlsx_over_the_cap_is_not_listed_and_costs_no_other(self):
+        (self.home / "data" / "talk_attachments").mkdir(parents=True)
+        recs = [SimpleNamespace(attachment_id=aid, sha256="c" * 64, bytes=size, kind=kind, rel_path="a.bin")
+                for aid, size, kind in (("big", brain_view.MAX_BYTES + 1, "xlsx"), ("max", brain_view.MAX_BYTES, "xlsx"),
+                                        ("img", 1, "png"))]
+        self.assertEqual([a["id"] for a in self.listed(recs)], ["max", "img"])
+
+    def test_attached_xlsx_is_listed_and_read(self):
+        root = self.home / "data" / "talk_attachments"
+        root.mkdir(parents=True)
+        data = b"PK\x03\x04 only bytes"
+        (root / "f.xlsx").write_bytes(data)
+        rec = SimpleNamespace(attachment_id="att_1", sha256=hashlib.sha256(data).hexdigest(), bytes=len(data),
+                              kind="xlsx", rel_path="f.xlsx")
+        self.assertEqual(self.listed([rec]), [{"id": "att_1", "sha256": rec.sha256, "bytes": len(data),
+                                               "kind": "xlsx", "rel_path": "f.xlsx"}])
+        viewer = brain_view.Viewer(*tm.paths(str(self.home)))
+        self.assertEqual(viewer.read_xlsx("att_1", viewer.turn()), data)
+        self.assertTrue(tm.clear(str(self.home)))  # the turn is over
+        self.assertEqual(viewer.read_xlsx("att_1", "e1"), brain_view.Refused("no_attachment"))
 
     def test_broken_source_is_one_log_line_and_no_images(self):
         def boom(entry):

@@ -60,7 +60,7 @@ class WireTest(Base):
         self.wired(Source({"e1": [rec("id%d" % i, k) for i, k in enumerate(kinds)]})).ask(PACKET, "e1")
         doc = self.seen[0]
         self.assertEqual([(a["id"], a["kind"]) for a in doc["attachments"]],
-                         [("id7", "jpeg"), ("id8", "png"), ("id9", "webp")])
+                         [("id1", "xlsx"), ("id7", "jpeg"), ("id8", "png"), ("id9", "webp")])
         self.assertIsNotNone(brain_view.parse_manifest(json.dumps(doc).encode("utf-8")))
 
     def test_second_turn_never_holds_the_first_turns_ids(self):  # N3
