@@ -116,16 +116,24 @@ def render(block, timeout_s: float = TIMEOUT_S) -> bytes | Refused:
         return spec
     if type(timeout_s) not in (int, float) or not 0 < timeout_s <= MAX_TIMEOUT_S:
         return Refused("bad_timeout")  # wrong type, NaN, zero, negative or too long: no child is started
+    try:
+        out = _run_child(spec, timeout_s)
+    except (OSError, subprocess.TimeoutExpired):  # temp dir, spec or PNG file, child start, or a child not reaped
+        return Refused("render_failed")
+    if isinstance(out, bytes) and not out.startswith(PNG_SIGNATURE):
+        return Refused("render_failed")  # child wrote no PNG
+    return out
+
+
+def _run_child(spec: dict, timeout_s: float) -> bytes | Refused:
+    """What one child wrote on stdout, or Refused; file and process errors are raised for render to refuse."""
     with TemporaryDirectory(prefix="tg_render_") as tmp:
         env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "PYTHONPATH": str(ROOT), "TEMP": tmp, "TMP": tmp}
         source, target = Path(tmp) / "spec.json", Path(tmp) / "out.png"
-        try:
-            source.write_bytes(json.dumps(spec).encode("utf-8"))
-            with source.open("rb") as stdin, target.open("wb") as stdout:  # the child keeps its own handles
-                proc = subprocess.Popen(list(_CHILD), stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,  # nosec B603
-                                        cwd=tmp, env=env, creationflags=NO_CONSOLE_WINDOW)
-        except OSError:
-            return Refused("render_failed")  # the child could not be started
+        source.write_bytes(json.dumps(spec).encode("utf-8"))
+        with source.open("rb") as stdin, target.open("wb") as stdout:  # the child keeps its own handles
+            proc = subprocess.Popen(list(_CHILD), stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,  # nosec B603
+                                    cwd=tmp, env=env, creationflags=NO_CONSOLE_WINDOW)
         try:
             proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
@@ -136,10 +144,46 @@ def render(block, timeout_s: float = TIMEOUT_S) -> bytes | Refused:
                 proc.wait(timeout=5)  # reap it, so its files are closed before the directory goes
         if proc.returncode != 0:
             return Refused("render_failed")  # child exited nonzero
-        out = target.read_bytes()
-    if not out.startswith(PNG_SIGNATURE):
-        return Refused("render_failed")  # child wrote no PNG
-    return out
+        return target.read_bytes()
+
+
+def _fmt(value: float, unit: str, places: int = 2) -> str:
+    """The window's number text (Blocks.qml fmt): "." groups thousands, "," marks decimals, exponent only from 1e21."""
+    size = abs(value)
+    if size == float("inf"):
+        return ""  # the outermost tick of a range near the float limit
+    fixed = {"TL": 2, "USD": 2, "%": 1, "x": 1}.get(unit)
+    if size < 1e21:
+        step = Decimal(1).scaleb(-(places if fixed is None else fixed))
+        whole, _, frac = format(Decimal(size).quantize(step, rounding="ROUND_HALF_UP"), "f").partition(".")
+        frac = frac.rstrip("0") if fixed is None else frac
+        text = f"{int(whole):,}".replace(",", ".") + ("," + frac if frac else "")
+    else:
+        text = repr(size)
+    sign = "-" if value < 0 and text.strip("0.,") else ""
+    return sign + {"TL": "₺", "USD": "$"}.get(unit, "") + text + {"%": "%", "x": "x", "s": " s", "ms": " ms"}.get(unit, "")
+
+
+def _signed(value: float, unit: str) -> str:
+    return ("+" if value > 0 else "-" if value < 0 else "") + _fmt(abs(value), unit)
+
+
+def _grid(low: float, high: float, least: float) -> tuple[float, float, float]:
+    """The window's axis (Blocks.qml ticks) for low <= 0 <= high: ticks first..last times a nice 1/2/5 step.
+
+    3 to 5 intervals; everything is counted in steps, so a range as wide as the float limit does not overflow.
+    """
+    if low == high:
+        high = 1.0
+    part = high / 5 - low / 5
+    mag = 10.0 ** Decimal(repr(part)).adjusted() if part else 0.0
+    for power in range(5 if mag else 0):
+        for nice in (1, 2, 5):
+            step = max(nice * mag * 10.0 ** power, least)
+            first, last = low / step // 1, -(-high / step // 1)
+            if last - first <= 5:
+                return first, max(last, first + 3), step
+    return (-1.0 if low < 0 else 0.0), 1.0, max(-low, high, 1.0)  # too small for a step
 
 
 def _elide(text: str) -> str:
@@ -164,6 +208,9 @@ def _draw(spec: dict) -> bytes:
         out.setBold(bold)
         return out
 
+    def fit(painter: QPainter, text: str, width: float) -> str:
+        return painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, int(width))
+
     def table(painter: QPainter | None) -> int:
         pad, head_h, row_h = 24, 64, 52
         height = min(MAX_HEIGHT, pad * 2 + head_h + row_h * len(spec["rows"]))
@@ -179,7 +226,7 @@ def _draw(spec: dict) -> bytes:
             painter.setPen(tone["text1"])
             for c, text in enumerate(row):
                 box = QRectF(pad + c * col_w + 12, top, col_w - 24, h)
-                shown = painter.fontMetrics().elidedText(_elide(text), Qt.TextElideMode.ElideRight, int(box.width()))
+                shown = fit(painter, _elide(text), box.width())
                 painter.drawText(box, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), shown)
         painter.setPen(QPen(tone["line1"], 2))
         painter.drawLine(QPointF(pad, pad + head_h), QPointF(WIDTH - pad, pad + head_h))
@@ -190,32 +237,37 @@ def _draw(spec: dict) -> bytes:
         tones = [tone["accent"], tone["ok"], tone["needs_you"], tone["text2"]]
         painter.setPen(tone["text1"])
         painter.setFont(font(34, bold=True))
-        painter.drawText(QRectF(40, 28, WIDTH - 80, 48), int(Qt.AlignmentFlag.AlignLeft), _elide(spec["title"]))
+        painter.drawText(QRectF(40, 28, WIDTH - 80, 48), int(Qt.AlignmentFlag.AlignLeft),
+                         fit(painter, _elide(spec["title"]), WIDTH - 80))
         unit = spec.get("unit", "")
-        top_line = " ".join(f"{spec[k]:g}" + (" " + unit if unit else "") if k != "range_label" else spec[k]
-                            for k in ("headline", "delta", "range_label") if k in spec)
+        top_line = " ".join(text for text in (
+            _fmt(spec["headline"], unit) if "headline" in spec else "",
+            _signed(spec["delta"], unit) if "delta" in spec else "", spec.get("range_label", "")) if text)
         painter.setFont(font(24))
         painter.setPen(tone["text2"])
-        painter.drawText(QRectF(40, 80, WIDTH - 80, 36), int(Qt.AlignmentFlag.AlignLeft), top_line)
-        plot = QRectF(110, 140, WIDTH - 150, 440)
+        painter.drawText(QRectF(40, 80, WIDTH - 80, 36), int(Qt.AlignmentFlag.AlignLeft), fit(painter, top_line, WIDTH - 80))
         values = [v for one in series for v in one["values"]]
-        low, high = min([0.0, *values]), max([0.0, *values])
-        span = (high - low) or 1.0
-        y_of = lambda v: plot.bottom() - (v - low) / span * plot.height()  # noqa: E731
+        first, last, step = _grid(min([0.0, *values]), max([0.0, *values]), 1.0 if unit == "count" else 0.0)
+        places = 0 if step >= 1 else min(10, 1 - Decimal(repr(step)).adjusted())
+        ticks = [_fmt((first + k) * step, unit, places) for k in range(int(last - first) + 1)]
         painter.setFont(font(20))
-        for k in range(5):
-            v = low + span * k / 4
+        left = max(110, max(painter.fontMetrics().horizontalAdvance(text) for text in ticks) + 24)  # the widest tick fits
+        plot = QRectF(left, 140, WIDTH - 40 - left, 440)
+        y_of = lambda v: plot.bottom() - (v / step - first) / (last - first) * plot.height()  # noqa: E731
+        for k, text in enumerate(ticks):
+            y = plot.bottom() - k / (last - first) * plot.height()
             painter.setPen(QPen(tone["line1"], 1))
-            painter.drawLine(QPointF(plot.left(), y_of(v)), QPointF(plot.right(), y_of(v)))
+            painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
             painter.setPen(tone["text2"])
-            painter.drawText(QRectF(0, y_of(v) - 14, plot.left() - 12, 28),
-                             int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), f"{v:.4g}")
+            painter.drawText(QRectF(0, y - 14, plot.left() - 12, 28),
+                             int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), text)
         slot = plot.width() / max(1, len(labels))
         stride = max(1, -(-len(labels) * 90 // int(plot.width())))
+        room = stride * slot - 12  # up to the next drawn label, less a gap
         for i, label in enumerate(labels):
             if i % stride == 0:
-                painter.drawText(QRectF(plot.left() + i * slot - 40, plot.bottom() + 8, slot + 80, 28),
-                                 int(Qt.AlignmentFlag.AlignHCenter), _elide(label)[:12])
+                painter.drawText(QRectF(plot.left() + (i + 0.5) * slot - room / 2, plot.bottom() + 8, room, 28),
+                                 int(Qt.AlignmentFlag.AlignHCenter), fit(painter, label, room))
         for s, one in enumerate(series):
             color = tones[s % len(tones)]
             if spec["type"] == "bar":
@@ -231,7 +283,7 @@ def _draw(spec: dict) -> bytes:
             painter.fillRect(QRectF(40 + s * 250, CHART_HEIGHT - 60, 24, 24), color)
             painter.setPen(tone["text1"])
             painter.drawText(QRectF(74 + s * 250, CHART_HEIGHT - 64, 210, 32),
-                             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), _elide(one["name"]))
+                             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), fit(painter, _elide(one["name"]), 210))
 
     height = table(None) if spec["kind"] == "table" else CHART_HEIGHT
     image = QImage(WIDTH, height, QImage.Format.Format_RGB32)
