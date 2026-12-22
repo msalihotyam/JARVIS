@@ -793,5 +793,117 @@ class TopicRecapTests(unittest.TestCase):
         self.assertEqual(len(fake.refused), 1)
 
 
+JOBS = {"skipped": 0,
+        "running": [{"id": "job-1", "kind": "kod", "title": "Rapor", "state": "sürüyor", "stoppable": True, "parent": None}],
+        "done": [{"id": "job-2", "kind": "kod", "title": "Özet", "state": "bitti", "stoppable": False, "parent": None}]}
+DETAIL = {"id": "job-1", "step": "Kaynakları okuyor", "next": "Taslağı yazacak", "blocked": "", "done": 2, "total": 5,
+          "preview": "İlk paragraf", "at": "2026-12-22T09:30:00+00:00", "openable": False}
+
+
+class JobDetailTests(unittest.TestCase):
+    """AC3PORT1: job_detail rows go through present() only in their exact shape and for a job that is shown."""
+
+    def got(self, rows, jobs=JOBS):
+        """(job_detail, how many drops were counted) of present()."""
+        before = dict(port.DROPPED)
+        shown = port.present([entry()], STATUS, "Proje", "yazili", "small", "ok", jobs=jobs, job_detail=rows)
+        self.assertIsInstance(shown, port.ViewModel)
+        self.assertTrue(port.is_canonical_job_detail(shown.job_detail, shown.jobs))
+        dropped = port.DROPPED["job_detail"] - before["job_detail"]
+        self.assertEqual({**before, "job_detail": before["job_detail"] + dropped}, port.DROPPED)
+        return shown.job_detail, dropped
+
+    def refused(self, row):
+        """One bad row is dropped and counted, its good neighbour stays, and it is never canonical."""
+        good = {**DETAIL, "id": "job-2"}
+        self.assertEqual(((good,), 1), self.got([row, good]))
+        self.assertFalse(port.is_canonical_job_detail((row,), JOBS))
+
+    def test_job_detail_with_extra_or_missing_key_is_dropped(self) -> None:
+        self.refused({**DETAIL, "path": "x"})
+        for key in DETAIL:
+            with self.subTest(missing=key):
+                self.refused({k: v for k, v in DETAIL.items() if k != key})
+        self.refused(swap_key(DETAIL, "step"))
+        for row in (None, [], "x", 1, tuple(DETAIL.items())):
+            with self.subTest(row=repr(row)[:30]):
+                self.refused(row)
+
+    def test_job_detail_over_the_cap_is_dropped(self) -> None:
+        for key, cap in (("step", 120), ("next", 120), ("blocked", 120), ("preview", 600)):
+            with self.subTest(key=key):
+                full = {**DETAIL, key: "ş" * cap}
+                self.assertEqual(((full,), 0), self.got([full]))
+                self.refused({**DETAIL, key: "ş" * (cap + 1)})
+        items = [{**JOBS["running"][0], "id": f"job-{n}"} for n in range(9)]
+        jobs = {**JOBS, "running": items, "done": []}
+        rows = [{**DETAIL, "id": item["id"]} for item in items]
+        self.assertEqual((tuple(rows[:8]), 0), self.got(rows[:8], jobs))
+        self.assertEqual(((), 1), self.got(rows, jobs))
+        self.assertFalse(port.is_canonical_job_detail(tuple(rows), jobs))
+
+    def test_job_detail_for_an_unknown_job_id_is_dropped(self) -> None:
+        for bad in ("job-3", "", None, 1, [], Liar("job-1")):
+            with self.subTest(id=repr(bad)):
+                self.refused({**DETAIL, "id": bad})
+        for jobs in (None, {"skipped": 0, "running": [], "done": []}):
+            with self.subTest(jobs=jobs):
+                self.assertEqual(((), 1), self.got([DETAIL], jobs))
+                self.assertFalse(port.is_canonical_job_detail((DETAIL,), jobs))
+
+    def test_job_detail_repeated_for_one_job_keeps_the_first(self) -> None:
+        again = {**DETAIL, "step": "Yazıyor"}
+        self.assertEqual(((DETAIL,), 1), self.got([DETAIL, again]))
+        self.assertFalse(port.is_canonical_job_detail((DETAIL, again), JOBS))
+
+    def test_job_detail_with_a_bad_text_is_dropped(self) -> None:
+        for key in ("step", "next", "blocked", "preview"):
+            for bad in (None, 1, ["x"], Liar("x")):
+                with self.subTest(key=key, bad=repr(bad)):
+                    self.refused({**DETAIL, key: bad})
+
+    def test_job_detail_with_bad_counts_is_dropped(self) -> None:
+        for done, total in ((-1, 5), (6, 5), (0, 1000), (True, 5), (0, True), (1.0, 5), (1, 5.0), ("1", 5), (None, 5), (0, None)):
+            with self.subTest(done=done, total=total):
+                self.refused({**DETAIL, "done": done, "total": total})
+        for done, total in ((0, 0), (999, 999)):
+            row = {**DETAIL, "done": done, "total": total}
+            self.assertEqual(((row,), 0), self.got([row]))
+
+    def test_job_detail_with_a_bad_time_is_dropped(self) -> None:
+        for bad in ("", None, 1, "2026-12-22", "2026-02-30T09:30:00+00:00", "2026-12-22T25:30:00+00:00",
+                    "2026-12-22T09:30:00Z", "2026-12-22T09:30:00.5+00:00", "2026-12-22T09:30:00+03:00"):
+            with self.subTest(at=bad):
+                self.refused({**DETAIL, "at": bad})
+
+    def test_job_detail_with_a_non_bool_openable_is_dropped(self) -> None:
+        for bad in (None, 0, 1, "true"):
+            with self.subTest(openable=bad):
+                self.refused({**DETAIL, "openable": bad})
+
+    def test_job_detail_that_is_no_list_is_dropped_whole(self) -> None:
+        for bad in ("x", 1, True, DETAIL, {"job-1"}, iter([DETAIL])):
+            with self.subTest(value=repr(bad)[:30]):
+                self.assertEqual(((), 1), self.got(bad))
+                self.assertFalse(port.is_canonical_job_detail(bad, JOBS))
+        self.assertFalse(port.is_canonical_job_detail([DETAIL], JOBS))  # a list is not the view's own form
+        self.assertFalse(port.is_canonical_job_detail((DETAIL,), "x"))  # never raises on a bad jobs value
+
+    def test_job_detail_texts_are_shown_as_a_clean_one_line_copy(self) -> None:
+        # the producer keeps marks this window does not show (emoji selector, NBSP): cleaned, never a lost row
+        raw = {**DETAIL, "blocked": "\u26a0\ufe0f izin\u00a0bekliyor\u202e", "preview": "bir\niki\ud800"}
+        shown = {**DETAIL, "blocked": "\u26a0 izin bekliyor", "preview": "bir iki"}
+        self.assertEqual(((shown,), 0), self.got([raw]))
+        self.assertFalse(port.is_canonical_job_detail((raw,), JOBS))
+
+    def test_job_detail_is_a_copy_and_none_counts_nothing(self) -> None:
+        row = dict(DETAIL)
+        (shown,), _ = self.got([row])
+        row["step"] = "x"
+        self.assertEqual(DETAIL, shown)
+        for empty in (None, (), []):
+            self.assertEqual(((), 0), self.got(empty))
+
+
 if __name__ == "__main__":
     unittest.main()

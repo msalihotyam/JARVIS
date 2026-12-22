@@ -94,6 +94,68 @@ def is_canonical_jobs(value) -> bool:
             and type(done) is list and len(done) <= 20 and all(_job_item_ok(i) for i in running + done))
 
 
+JOB_DETAIL_CAP = 8  # AC3PORT1: detail rows in one view
+_DETAIL_TEXTS = {"step": 120, "next": 120, "blocked": 120, "preview": 600}
+_DETAIL_KEYS = frozenset({"id", "done", "total", "at", "openable", *_DETAIL_TEXTS})
+
+
+def _job_ids(jobs) -> set:
+    """Ids of the rows of a canonical jobs value; None has none."""
+    return {item["id"] for item in jobs["running"] + jobs["done"]} if jobs else set()
+
+
+def _detail_row(row, known):
+    """Display copy of one job_detail row whose job id is in `known`, else None. Never raises."""
+    if not (_plain(row) and set(row) == _DETAIL_KEYS):
+        return None
+    if not (type(row["id"]) is str and row["id"] in known):
+        return None
+    if not all(type(row[key]) is str and len(row[key]) <= cap for key, cap in _DETAIL_TEXTS.items()):
+        return None
+    done, total = row["done"], row["total"]
+    if not (type(done) is int and type(total) is int and 0 <= done <= total <= 999):
+        return None
+    if not (pane_values._at(row["at"]) and row["at"][19:] == "+00:00"):
+        return None
+    if type(row["openable"]) is not bool:
+        return None
+    return {**row, **{key: clean(row[key], cap, newlines=False) for key, cap in _DETAIL_TEXTS.items()}}
+
+
+def _job_detail(value, jobs) -> tuple:
+    """present()'s job_detail: the good rows for the jobs shown, one per job; the rest is dropped and counted."""
+    if value is None:
+        return ()
+    if not (type(value) is list or type(value) is tuple) or len(value) > JOB_DETAIL_CAP:
+        DROPPED["job_detail"] += 1
+        return ()
+    known, rows = _job_ids(jobs), []
+    for given in value:
+        row = _detail_row(given, known)
+        if row is None:
+            DROPPED["job_detail"] += 1
+            continue
+        known.discard(row["id"])
+        rows.append(row)
+    return tuple(rows)
+
+
+def is_canonical_job_detail(value, jobs) -> bool:
+    """AC3PORT1: present()'s job_detail as is, () = none; every row belongs to its own row of `jobs`."""
+    try:
+        if type(value) is not tuple or len(value) > JOB_DETAIL_CAP:
+            return False
+        known = _job_ids(jobs)
+        for given in value:
+            row = _detail_row(given, known)
+            if row is None or row != given:
+                return False
+            known.discard(row["id"])
+        return True
+    except Exception:
+        return False
+
+
 SPEECH_STATES = ("running", "done", "stopped", "expired", "engine_error", "too_large")  # the speaker statuses
 
 
@@ -168,6 +230,7 @@ DROPPED.update(board=0, remaining=0, topics=0)  # pane values present() had to c
 DROPPED.update(topic_switch=0, recap=0)  # non-bool view flags present() turned into False (FACETOPICCMD1B)
 DROPPED.update(jobs=0)  # a jobs value that is not JOBVIEW1 output, turned into None (FACEJOBS1)
 DROPPED.update(speech_available=0)  # FACESPEAKBIND1A: a non-bool speech flag, turned into False
+DROPPED.update(job_detail=0)  # AC3PORT1: a bad, unknown or repeated detail row, or a whole value that is no short list
 _FLAGS = ("topic_switch", "recap", "speech_available")
 _PANES = (
     ("board", pane_values.board, pane_values.is_canonical_board),
@@ -246,6 +309,7 @@ class ViewModel(_Record):
         "waiting",
         "remaining_ids",
         "dictation_available",
+        "job_detail",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -261,6 +325,7 @@ class ViewModel(_Record):
         "waiting": 0,  # TURNQUEUE1R: typed turns queued behind the one being asked, 0..WAITING_MAX; shared
         "remaining_ids": (),  # REMAININGADD1Q: item ids parallel to remaining["rows"], () = none (old service)
         "dictation_available": True,  # DICTAVAIL1: False only when the service has no STT engine; shared
+        "job_detail": (),  # AC3PORT1: progress rows for ids in jobs, () = none; shared
     }
 
     def __init__(self, *args, **kwargs):
@@ -419,7 +484,7 @@ def _pane(name, value, normalize, canonical):
 
 def present(entries, status, focus, mode, window, link="unknown", transcripts=(),
             board=None, remaining=None, topics=None, topic_switch=False, recap=False, jobs=None,
-            speech_available=False, proposals=None, waiting=0):
+            speech_available=False, proposals=None, waiting=0, job_detail=()):
     """View model of the window's last N entries, or a Refusal. Never raises."""
     try:
         if not is_waiting(waiting):
@@ -462,7 +527,7 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
         return ViewModel(
             rows, status["ring"], clean(focus, MAX_LABEL_CHARS, newlines=False), mode, window,
             open_cards, link, _transcripts(transcripts), *panes, **flags, jobs=jobs, proposals=tuple(pane_values.proposals(proposals)), remaining_ids=row_ids,
-            waiting=waiting,
+            waiting=waiting, job_detail=_job_detail(job_detail, jobs),
         )
     except Exception:
         return Refusal("view model could not be built")

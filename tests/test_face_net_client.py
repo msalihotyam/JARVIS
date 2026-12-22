@@ -536,6 +536,7 @@ class HostileAnswerTests(_Base):
             "waiting": (None, True, 1.5, -1, "x", 4),  # TURNQUEUE1R: a plain int 0..3 or absent
             "remaining_ids": (None, [], "x", 1, ["A" * 16], ["a" * 15]),  # REMAININGADD1Q: absent or non-empty ids
             "dictation_available": (None, 0, 1, "x", []),  # DICTAVAIL1: a view flag, bool or absent
+            "job_detail": (None, [], "x", 1, [{"id": "x"}]),  # AC3PORT1: absent or a non-empty list of exact rows
         }
         self.assertEqual(set(shapes), set(face_port.ViewModel.__slots__))
         cases = []
@@ -544,7 +545,7 @@ class HostileAnswerTests(_Base):
             if field not in ("transcripts", "board", "remaining", "topics", "topic_switch", "recap",
                              "draft_chips", "phone_ready", "speech", "jobs",
                              "speech_available", "conveyor_requests", "folded", "newer", "proposals", "waiting", "remaining_ids",
-                             "dictation_available"):  # the optional keys (FACEPORTGAP3; FACECILA4D K72 newer)
+                             "dictation_available", "job_detail"):  # the optional keys (FACEPORTGAP3; FACECILA4D K72 newer)
                 cases.append({**good, "view": {k: v for k, v in good["view"].items() if k != field}})
         cases += [{**good, "view": {**good["view"], "extra": 1}}, {**good, "extra": 1}, {**good, "view": []},
                   {k: v for k, v in good.items() if k != "boot"}, {k: v for k, v in good.items() if k != "view"}]

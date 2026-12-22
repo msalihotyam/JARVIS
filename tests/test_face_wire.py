@@ -779,5 +779,64 @@ class ShowOlderWireTests(WireCase):
                     wire.decode_view(json.dumps({**data, "view": {**data["view"], "folded": bad}}).encode())
 
 
+JOBS = {"skipped": 0,
+        "running": [{"id": f"job-{n}", "kind": "kod", "title": "Rapor", "state": "sürüyor", "stoppable": True,
+                     "parent": None} for n in range(1, 9)],
+        "done": []}
+DETAIL = {"id": "job-1", "step": "Kaynakları okuyor", "next": "Taslağı yazacak", "blocked": "", "done": 2, "total": 5,
+          "preview": "İlk paragraf", "at": "2026-12-22T09:30:00+00:00", "openable": False}
+
+
+class JobDetailWireTests(WireCase):
+    """AC3PORT1: job_detail on the wire; absent at its default, a bad row refuses the view, nothing is repaired."""
+
+    def test_bad_job_detail_is_refused_both_ways(self) -> None:
+        view = pane_view(jobs=JOBS, job_detail=[DETAIL])
+        data = json.loads(wire.encode_view("b", 1, view))
+        nine = [{**DETAIL, "id": f"job-{n}"} for n in range(1, 10)]
+        bad_rows = [{**DETAIL, "path": "x"}, {k: v for k, v in DETAIL.items() if k != "at"}, {**DETAIL, "id": "job-9"},
+                    {**DETAIL, "step": "x" * 121}, {**DETAIL, "preview": "a\u202eb"}, {**DETAIL, "done": 6},
+                    {**DETAIL, "at": "dün"}, {**DETAIL, "openable": 0}]
+        for value in (None, [], {}, "x", 1, [DETAIL, DETAIL], nine, *([row] for row in bad_rows)):
+            with self.subTest(decode=repr(value)[:60]):
+                self.assertReason("view", wire.decode_view,
+                                  json.dumps({**data, "view": {**data["view"], "job_detail": value}}).encode())
+        fields = dict(zip(port.ViewModel.__slots__, view._key()))
+        looks_right = (type("Row", (dict,), {})(DETAIL),), type("Rows", (tuple,), {})((DETAIL,))  # equal, not plain
+        for value in (None, [DETAIL], [], (DETAIL, DETAIL), tuple(nine), *((row,) for row in bad_rows),
+                      5, (5,), (None,), ({**DETAIL, "done": 1.0},), *looks_right):
+            with self.subTest(encode=repr(value)[:60]):
+                self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, "job_detail": value}))
+
+    def test_job_detail_without_its_jobs_is_refused(self) -> None:
+        view = pane_view(jobs=JOBS, job_detail=[DETAIL])
+        data = json.loads(wire.encode_view("b", 1, view))
+        del data["view"]["jobs"]
+        self.assertReason("view", wire.decode_view, json.dumps(data).encode())
+        fields = dict(zip(port.ViewModel.__slots__, view._key()))
+        self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, "jobs": None}))
+
+    def test_old_view_without_job_detail_decodes_to_the_default(self) -> None:
+        for old in (VIEW, pane_view(jobs=JOBS)):
+            out = wire.encode_view("b", 1, old)
+            self.assertNotIn("job_detail", json.loads(out)["view"])  # old bytes, so an old window still reads them
+            self.assertEqual((), wire.decode_view(out)[2].job_detail)
+            self.assertEqual(old, wire.decode_view(out)[2])
+
+    def test_job_detail_round_trips(self) -> None:
+        full = [{**DETAIL, "id": f"job-{n}", "step": "ş" * 120, "next": "ğ" * 120, "blocked": "ı" * 120,
+                 "preview": "\u20ac" * 600, "done": 999, "total": 999, "openable": True} for n in range(1, 9)]
+        mixed = [{**DETAIL, "id": "job-9"}, DETAIL, {**DETAIL, "id": "job-2", "blocked": "\u26a0\ufe0f bekliyor"}]
+        for rows, kept in (([DETAIL], 1), (full, 8), (mixed, 2)):  # what present() keeps is always sendable
+            view = pane_view(jobs=JOBS, job_detail=rows)
+            with self.subTest(rows=len(rows)):
+                self.assertEqual(kept, len(view.job_detail))
+                out = wire.encode_view("b", 1, view)
+                self.assertEqual([dict(r) for r in view.job_detail], json.loads(out)["view"]["job_detail"])
+                self.assertEqual(("b", 1, view), wire.decode_view(out))
+                self.assertEqual(out, wire.encode_view("b", 1, wire.decode_view(out)[2]))
+        self.assertEqual(tuple(full), pane_view(jobs=JOBS, job_detail=full).job_detail)
+
+
 if __name__ == "__main__":
     unittest.main()
