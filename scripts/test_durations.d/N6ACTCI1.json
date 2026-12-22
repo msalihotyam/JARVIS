@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_n6_act_ci.AcceptanceTests": 0.1,
+    "tests.test_n6_act_ci.NegativeTests": 0.1,
+    "tests.test_n6_act_ci.NotWiredTests": 0.5
+  }
+}
