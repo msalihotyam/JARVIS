@@ -3,6 +3,8 @@
 import ctypes
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -199,6 +201,35 @@ class IntakeRefusalTests(IntakeBase):
         self.assertFalse(self.report_path.parent.exists())
         self.assertFalse((self.dir / "report.txt").exists())
 
+    def assertReportRefused(self, kept, **changes):
+        before = kept.read_bytes()
+        with mock.patch.object(work_intake, "SQLiteMemoryStore") as store:
+            code = work_intake.main(self.argv("intake", **changes), plan_model=FakePlanner(self.plan()))
+        self.assertEqual((2, before), (code, kept.read_bytes()))
+        store.assert_not_called()
+
+    def test_report_over_the_brief_is_refused(self):
+        for report in (str(self.brief_path), str(self.dir / "BRIEF.json"), "\\\\?\\" + str(self.brief_path),
+                       str(self.dir / "x" / ".." / "brief.json").replace("\\", "/")):
+            with self.subTest(report):
+                self.assertReportRefused(self.brief_path, report=report)
+
+    def test_report_over_the_ledger_is_refused(self):
+        ledger = self.dir / "led.json"
+        SQLiteMemoryStore(ledger)
+        for report in (str(ledger), str(self.dir / "LED.json"), "\\\\?\\" + str(ledger)):
+            with self.subTest(report):
+                self.assertReportRefused(ledger, db=str(ledger), report=report)
+                argv = self.argv("approve", db=str(ledger), report=report)
+                self.assertEqual(2, work_intake.main(argv))
+                self.assertTrue(ledger.read_bytes().startswith(b"SQLite format 3"))
+
+    def test_report_in_another_letter_case_of_a_missing_file_is_refused(self):
+        # realpath gives a file that is there its real spelling, one that is not there the spelling asked for
+        argv = self.argv("approve", db=str(self.dir / "gone.json"), report=str(self.dir / "GONE.json"))
+        self.assertEqual(2, work_intake.main(argv))
+        self.assertFalse((self.dir / "gone.json").exists())
+
     def test_bad_values_are_refused(self):
         for mode, key, values in (
                 ("intake", "item", ("ABCDEF0123456789", ITEM + "\n", ITEM[:-1], "../" + ITEM)),
@@ -370,11 +401,12 @@ class IntakeTargetTests(IntakeBase):
 
     def test_trailing_space_alias_of_a_protected_folder(self):
         real = self.protected(".jarvis")
-        self.assertRefusedAs(real, str(self.dir) + "\\.jarvis \\sub")
+        self.assertNoTarget(str(self.dir) + "\\.jarvis \\sub")  # not found as written, there once joined
+        self.assertRefusedAs(real.parent / "new", str(self.dir) + "\\.jarvis \\new")
 
     def test_stream_alias_of_a_protected_folder(self):
-        real = self.protected(".jarvis")
-        self.assertRefusedAs(real, str(self.dir) + "\\.jarvis::$INDEX_ALLOCATION\\sub")
+        self.protected(".jarvis")
+        self.assertNoTarget(str(self.dir) + "\\.jarvis::$INDEX_ALLOCATION\\sub")
 
     def test_junction_to_a_protected_folder(self):
         real = self.protected(".jarvis")
@@ -395,6 +427,35 @@ class IntakeTargetTests(IntakeBase):
         for tail in ("a:b", "a::$DATA", "proj:x:$DATA", "a:b\\proj"):
             with self.subTest(tail):
                 self.assertNoTarget(f"{self.dir}\\{tail}")  # joined as text: pathlib reads "a:" as a drive
+
+    def second_drive_names(self):
+        """Last names that os.path.join reads as a drive, two of them links to a protected folder."""
+        real = self.protected(".jarvis")
+        self.junction(self.dir / "link", real.parent)
+        if not os.path.lexists(self.dir / "JARVIS~1"):  # else the volume gave .jarvis this short name
+            self.junction(self.dir / "JARVIS~1", real.parent)
+        drive = self.dir.drive  # only the folder's own drive is dropped by the join
+        return [f"{self.dir}\\{name}" for name in (drive + "link", drive + "JARVIS~1", "a:b", drive + "new")]
+
+    def test_second_drive_in_the_last_name_is_refused(self):
+        for target in self.second_drive_names():
+            with self.subTest(target):
+                self.assertNoTarget(target)
+
+    def test_second_colon_is_refused_before_the_system_is_asked(self):
+        with mock.patch("os.path.realpath", side_effect=AssertionError("opened")):
+            for target in ("C:\\x\\C:link", "C:\\x\\C:JARVIS~1", "C:\\x\\a:b", "C:/x:/proj", "C:\\x\\proj:",
+                           "C::\\proj", "C:\\x\n:y"):
+                with self.subTest(target):
+                    self.assertIsNone(work_intake._real_target(target))
+
+    def test_joined_path_is_proved_without_the_colon_rule(self):
+        targets = self.second_drive_names()
+        with mock.patch.object(work_intake, "_DRIVE_PATH", re.compile(r"[A-Za-z]:[\\/].*", re.DOTALL)):
+            for target in targets:
+                with self.subTest(target):
+                    self.assertNoTarget(target)
+            self.assertTakenAs(self.dir / "new", self.dir / "new")
 
     def test_last_name_windows_would_change_is_refused(self):
         for name in ("name.", "name..", "name ", "name\t", "name\n", "name\u00a0"):
@@ -430,7 +491,7 @@ class IntakeTargetTests(IntakeBase):
         for real in ("\\\\server\\share\\proj", "\\\\?\\C:\\proj", "\\\\?\\UNC\\server\\share"):
             with self.subTest(real), mock.patch("os.path.realpath", return_value=real), \
                     mock.patch("os.path.isdir", return_value=True):
-                self.assertNoTarget(self.root)
+                self.assertIsNone(work_intake._real_target(self.root))
 
     def test_network_and_long_forms_are_never_opened(self):
         with mock.patch("os.path.realpath", side_effect=AssertionError("opened")):
@@ -497,9 +558,24 @@ class IntakePlanTests(IntakeBase):
         self.now = NOW - timedelta(minutes=5)  # a clock behind the run
         taken = self.intake()
         self.assertEqual(("awaiting_approval", RUN, 0), (taken["end"], taken["run"], self.asked))
+        self.assertEqual("small", taken["plan_size"])
         self.assertIs(RunState.AWAITING_APPROVAL, self.state())
         self.assertEqual({"end": "already_taken"}, self.intake())
         self.assertEqual("building", self.approve(taken["plan_hash"])["end"])
+
+    def test_carried_on_run_keeps_every_size(self):
+        manual = [{"text": "looks right", "manual": True}]
+        for item, want, brief, plan, folder in (
+                ("a" * 16, "large", {}, CLASSES, False), ("b" * 16, "large", {"outgoing_or_money": True}, {}, False),
+                ("c" * 16, "large", {"acceptance_examples": manual}, {}, False), ("d" * 16, "medium", {}, {}, True)):
+            with self.subTest(item=item):
+                self.write_brief(**brief)
+                if folder:
+                    Path(self.root).mkdir()
+                with mock.patch.object(AgentCore, "advance_project_run", side_effect=OSError("disk full")):
+                    self.intake(self.plan(**plan), item=item)
+                taken = self.intake(item=item)
+                self.assertEqual(("awaiting_approval", want, 0), (taken["end"], taken["plan_size"], self.asked))
 
     def test_carrying_on_that_the_ledger_refuses(self):
         with mock.patch.object(AgentCore, "advance_project_run", side_effect=OSError("disk full")):
@@ -566,6 +642,17 @@ class IntakeApprovalTests(IntakeBase):
     def test_wrong_hash_starts_no_session(self):
         self.intake()
         self.assertRefusedWithoutSession("0" * 64)
+
+    def test_changed_plan_beside_the_old_hash_starts_no_session(self):
+        plan_hash = self.intake()["plan_hash"]
+        with sqlite3.connect(self.db) as db:
+            changed = db.execute("UPDATE work_event SET payload_json = replace(payload_json, ?, ?)",
+                                 (json.dumps(example()["goal"]), '"another goal"')).rowcount
+        db.close()
+        self.assertGreaterEqual(changed, 1)
+        stored = work_intake._planning(self.core, RUN)
+        self.assertEqual(("another goal", plan_hash), (stored["plan"]["goal"], stored["plan_hash"]))
+        self.assertRefusedWithoutSession(plan_hash)
 
     def test_lapsed_plan_starts_no_session(self):
         plan_hash = self.intake(self.plan(expires_at=START + 60))["plan_hash"]

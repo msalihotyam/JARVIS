@@ -27,7 +27,7 @@ from jarvis.core import AgentCore
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
 from jarvis.work_ledger import RunSize, RunState, WorkLedgerError, step_key
-from jarvis.work_plan import Plan
+from jarvis.work_plan import Plan, classify
 
 GOOD_ENDS = ("awaiting_approval", "building")
 ENDS = GOOD_ENDS + (
@@ -36,7 +36,10 @@ ENDS = GOOD_ENDS + (
 BRIEF_CAP = 64 * 1024  # bytes of brief JSON
 APPROVAL_TTL_S = 86_400  # as long as the core's read-back approval; the plan's own expiry can shorten it
 PLAN_MAX_S = 30 * 86_400  # a plan that lives longer is a wrong answer, not a plan
-# A last name Windows gives no new folder. ":" and blank ends are judged on the whole real path.
+# One colon, after the drive letter. A second one names a stream, or a drive that os.path.join would
+# take for the start of the path.
+_DRIVE_PATH = re.compile(r"[A-Za-z]:[\\/][^:]*")
+# A last name Windows gives no new folder. Blank ends are judged on the whole real path.
 _BAD_NAME = re.compile(
     r'[<>"|?*\x00-\x1f\x7f-\x9f]|\.\Z'
     r'|^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9\u00b9\u00b2\u00b3]) *(\.|\Z)', re.IGNORECASE)
@@ -66,7 +69,20 @@ def _pairs(argv):
         return None
     if any(not v or "\x00" in v for v in pairs.values()) or not pairs["--report"].endswith(".json"):
         return None
-    return pairs
+    try:  # the report replaces its file, so it may name none that this call reads
+        same = any(_same_file(pairs["--report"], pairs[flag]) for flag in ("--brief", "--db") if flag in pairs)
+    except (OSError, ValueError):
+        return None
+    return None if same else pairs
+
+
+def _same_file(one, other):
+    if os.path.normcase(os.path.realpath(one)) == os.path.normcase(os.path.realpath(other)):
+        return True
+    try:
+        return os.path.samefile(one, other)  # a name with a device prefix keeps it in its real path
+    except OSError:
+        return False  # one of them is not there
 
 
 def _report(path, end, facts):
@@ -146,17 +162,20 @@ def _real_target(text):
     """The one real path of a folder, or of a new folder directly in one that exists; None when there is
     none. Drive paths only: judging a UNC path would reach the network, and a relative one would land in
     this process's folder. Windows has many names for one folder, so only this path is judged and used."""
-    if not re.match(r"[A-Za-z]:[\\/]", text):
+    if not _DRIVE_PATH.fullmatch(text):
         return None
     try:
         try:
             real = os.path.realpath(text, strict=True)
         except FileNotFoundError:
             path = Path(text)
-            if _BAD_NAME.search(path.name) or os.path.lexists(path):  # there, yet not found: a dead link
+            if _BAD_NAME.search(path.name):
                 return None
             folder = os.path.realpath(path.parent, strict=True)
             real = os.path.join(folder, path.name)
+            # the join kept both parts, and nothing is there: a dead link is there, yet not found
+            if os.path.split(real) != (folder, path.name) or os.path.lexists(real):
+                return None
         else:
             folder = real
         if not os.path.isdir(folder):
@@ -173,6 +192,15 @@ def _planning(core, run_id):
     return next((p for p in payloads if "plan" in p), {})
 
 
+def _stored_size(stored, brief):
+    """The size the stored plan has; the ledger's own size is the run's, always large. The brief alone
+    knows of outgoing work and manual examples: when it cannot be read any more, the plan alone judges."""
+    brief = replace(brief or clarify.ProjectBrief(outgoing_or_money=False),
+                    target_location=stored["project_root"])
+    known = work_planner.brief_facts(brief, large_forced=False)[1]
+    return classify(known, Plan.from_dict(stored["plan"]))[0]
+
+
 def _wait_for_card(core, run_id, stored, size, boot, at, facts):
     core.advance_project_run(run_id, RunState.AWAITING_APPROVAL, boot_id=boot, at=at)
     facts.update(run=run_id, plan_hash=stored, plan_size=size)
@@ -186,8 +214,9 @@ def _intake(core, pairs, plan_model, clock, facts):
         stored = _planning(core, run_id)
         if run.state is not RunState.PLANNING or not stored:
             return "already_taken"
+        size = _stored_size(stored, _read_brief(pairs["--brief"]))
         try:  # an earlier intake stopped between its two ledger writes
-            return _wait_for_card(core, run_id, stored["plan_hash"], stored["size"], boot,
+            return _wait_for_card(core, run_id, stored["plan_hash"], size, boot,
                                   max(clock(), run.updated_at), facts)
         except WorkLedgerError:
             return "ledger_refused"
@@ -231,8 +260,9 @@ def _approve(core, pairs, clock, facts):
     plan = Plan.from_dict(stored["plan"])
     at = max(clock(), run.updated_at)
     left = plan.expires_at - int(at.timestamp())  # whole seconds, as the core judges it
-    if left <= 0 or _real_target(stored["project_root"]) != stored["project_root"]:
-        return "approval_refused"
+    if left <= 0 or plan.plan_hash != stored["plan_hash"] \
+            or _real_target(stored["project_root"]) != stored["project_root"]:
+        return "approval_refused"  # the core would find a changed plan too, but only after the session
     expires_at = at + timedelta(seconds=min(left, APPROVAL_TTL_S))
     session = core.start_session(plan.goal)  # first: if this fails the run can still be approved
     try:
