@@ -587,14 +587,15 @@ def main(argv=None, parts=None, quit=None) -> int:
     if _refused(config):
         print("start_failure: config", flush=True)
         return 2
-    registered = run_registry.register(root, "service_host")
-    if type(registered) is run_registry.Refused:
-        print(f"run_registry: {registered.reason}", flush=True)
     host = build(root, config, parts)
     failed = host.start(say=lambda line: print(line, flush=True))
     if failed is not None:
         print(f"start_failure: {failed.step} {failed.reason}", flush=True)
         return 2
+    # SVCCTL4: only the lock winner registers; a lost lock or a start failure never overwrites the record
+    registered = run_registry.register(root, "service_host")
+    if type(registered) is run_registry.Refused:
+        print(f"run_registry: {registered.reason}", flush=True)
     print("running", flush=True)
     quit = quit if quit is not None else threading.Event()
     old = {}

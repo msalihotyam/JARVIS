@@ -335,6 +335,31 @@ class HostTest(unittest.TestCase):
         self.assertEqual((code, lines[-1], self.run_reg.call_count), (0, "stopped", 1))
         self.assertIn("run_registry: io", lines)
 
+    def test_neg_lock_loser_never_writes_service_host_record(self):
+        """SVCCTL4 (18 Dec): the service that lost the lock overwrote the winner's record."""
+        code, lines = self.run_main(lock=lambda *_a: port.Refusal("busy"))
+        self.assertEqual((code, lines[-1]), (2, "start_failure: lock already_running"))
+        self.assertEqual((self.run_regs, self.run_reg.call_count), ([], 0))
+        self.assertNotIn("running", lines)
+
+    def test_neg_config_failure_writes_no_record(self):
+        state = self.root / "talk" / "state"
+        state.mkdir(parents=True)
+        (state / "service.json").write_text("{not json", encoding="utf-8")
+        code, lines = self.run_main()
+        self.assertEqual((code, lines[-1]), (2, "start_failure: config"))
+        self.assertEqual((self.run_regs, self.run_reg.call_count, self.log), ([], 0, []))
+
+    def test_lock_winner_registers_after_start(self):
+        self.run_reg.side_effect = lambda root, kind, **_kw: (self.log.append(f"register {kind}"),
+                                                             run_registry.Ok())[1]
+        code, lines = self.run_main()
+        self.assertEqual((code, lines[-1], self.run_reg.call_count), (0, "stopped", 1))
+        at = self.log.index("register service_host")
+        self.assertLess(self.log.index("lock"), at)
+        self.assertLess(self.log.index("loopback"), at)
+        self.assertEqual(self.log.count("register service_host"), 1)
+
 
 class Brain:
     def ask(self, *_a, **_k):
