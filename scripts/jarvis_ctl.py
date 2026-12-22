@@ -14,8 +14,11 @@ creation time; any other failure (access denied, unreadable error or time, odd w
 Exit codes: 0 done, 2 argv, root or not Windows, 3 a record is invalid or belirsiz (the step that
 saw it ends or starts nothing; an earlier stop, spawn or terminate may already have run), 4 a recorded
 process is still alive after stop, 5 no live service after start, 6 the launcher or the shortcut
-script could not be started, 1 unexpected error. A non-zero exit started from a shortcut (pythonw,
-no console) also shows one message box with the last line.
+script could not be started, 7 the service port answers but no live recorded service_host holds it
+(SVCCTL4: start, restart and status print "kayıtsız servis portu tutuyor (pid N)", N read from
+the service lock file, or the line without the pid; nothing is started and that process is
+never opened, signalled or ended), 1 unexpected error. A non-zero exit started from a shortcut
+(pythonw, no console) also shows one message box with the last line.
 """
 from __future__ import annotations
 
@@ -33,10 +36,12 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 from jarvis import run_registry  # noqa: E402
+from jarvis.face import launch  # noqa: E402  (SVCCTL4: the port probe and the lock's pid, read-only)
 
 CMDS = ("start", "stop", "restart", "status", "install-shortcuts")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+LOCK = "talk/state/local_service.lock"  # SVCCTL4: under --root; launch.py may not name it, so it is passed
 START_WAIT = 20.0
 POLL = 0.5
 QUERY, TERMINATE, SYNCHRONIZE = 0x1000, 0x0001, 0x00100000  # PROCESS_QUERY_LIMITED_INFORMATION, ...
@@ -87,6 +92,7 @@ class Deps:
     alert: Callable | None = None
     last_error: Callable | None = None  # () -> the Win32 error of the failed OpenProcess (GetLastError)
     last: str = ""
+    port_up: Callable | None = None  # port -> bool; None: launch.probe (one loopback connect)
 
 
 def norm(text) -> str:
@@ -272,8 +278,21 @@ def _poll(root, deps) -> int:
         deps.sleep(POLL)
 
 
+def _unrecorded(root, deps) -> bool:
+    """SVCCTL4: called with no live recorded service_host. True after one line when the service port
+    still answers; that holder is never opened, signalled or ended (K254: only recorded processes)."""
+    cfg = _call(launch.service_config.load, str(Path(root).resolve() / "talk" / "state" / "service.json"))
+    if type(cfg) is not launch.service_config.ServiceConfig:
+        return False
+    if _call(deps.port_up or launch.probe, cfg.port) is not True:
+        return False
+    _say(deps, launch.unrecorded_line(Path(root) / LOCK))
+    return True
+
+
 def start(root, deps) -> int:
-    """A live recorded service gets only the launcher (its window); otherwise a cold start and a poll."""
+    """A live recorded service gets only the launcher (its window); an unrecorded port holder gets one
+    line and exit 7 (nothing started); otherwise a cold start and a poll."""
     recs = _records(deps, root)
     if recs is None:
         return 3
@@ -283,6 +302,8 @@ def start(root, deps) -> int:
     if live:
         _say(deps, "zaten çalışıyor")
         return _spawn(deps, root)
+    if _unrecorded(root, deps):
+        return 7
     return _spawn(deps, root) or _poll(root, deps)
 
 
@@ -297,6 +318,8 @@ def status(root, deps) -> int:
         _say(deps, "kayıt yok")
     for rec, a in got:
         _say(deps, f"{rec.kind} {rec.pid} {'canlı' if a else 'bayat'}")
+    if not any(r.kind == "service_host" and a for r, a in got) and _unrecorded(root, deps):
+        return 7
     return 0
 
 

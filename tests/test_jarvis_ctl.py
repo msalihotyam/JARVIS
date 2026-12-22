@@ -157,7 +157,8 @@ class World:
     def deps(self, **kw):
         d = C.Deps(self.open_process, self.process_times, self.terminate, self.wait, self.close_handle,
                    self.spawner, self.shortcut_runner, self.clock, self.sleep, out=self.lines.append,
-                   alert=self.alerts.append, last_error=lambda: self.err)
+                   alert=self.alerts.append, last_error=lambda: self.err,
+                   port_up=lambda _port: False)  # SVCCTL4: never a real port probe
         for k, v in kw.items():
             setattr(d, k, v)
         return d
@@ -250,7 +251,7 @@ class StopTests(unittest.TestCase):
         self.assertEqual((w.lines, w.opened), (["kayıt yok"], []))
         self.assertEqual([f.name for f in dataclasses.fields(C.Deps)],
                          ["open_process", "process_times", "terminate", "wait", "close_handle", "spawner",
-                          "shortcut_runner", "clock", "sleep", "out", "alert", "last_error", "last"])  # no process lister
+                          "shortcut_runner", "clock", "sleep", "out", "alert", "last_error", "last", "port_up"])  # no process lister
 
     def test_bom_records_are_exit_3(self):
         # F19
@@ -404,6 +405,85 @@ class RestartStatusTests(unittest.TestCase):
         w = World({102: 2002})
         self.assertEqual(self.cmd("status", w), 3)
         self.assertEqual((w.lines, w.opened), (["kayıt geçersiz: watch.json: kind/stem"], []))
+
+
+def lock(root, data):
+    """SVCCTL4: the lock text local_service.InstanceLock writes, under a temp root only."""
+    folder = Path(os.path.realpath(root)) / "talk" / "state"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "local_service.lock").write_bytes(data)
+
+
+class UnrecordedPortHolderTests(unittest.TestCase):
+    """SVCCTL4: the port answers but no live recorded service_host holds it (18 Dec)."""
+
+    def setUp(self):  # service_config refuses a path part ending in a space, as fresh()'s "r ş " does
+        self.rt = make_root(Path(tempfile.mkdtemp(prefix="svcctl4-", dir=TMP)).name)
+        self.probed = []
+
+    def up(self, port):
+        self.probed.append(port)
+        return True
+
+    def cmd(self, name, w):
+        return C.run([name, "--root", str(self.rt)], w.deps(port_up=self.up), self_pid=SELF, parent_pid=PARENT)
+
+    def test_neg_unrecorded_port_holder_is_never_terminated(self):
+        rec(self.rt, "service_host", 101, 1001)  # the loser's record: that process is gone
+        lock(self.rt, b'{"pid": 4242, "boot": "x"}')
+        w = World({4242: 4040})  # the winner, alive and unrecorded
+        self.assertEqual(C.main(["restart", "--root", str(self.rt)], w.deps(port_up=self.up)), 7)  # main: the box
+        self.assertEqual(w.lines[-1], "kayıtsız servis portu tutuyor (pid 4242)")
+        self.assertEqual((w.terminated(), w.spawns, w.errors), ([], [], []))
+        self.assertNotIn(4242, [pid for _, pid in w.opened])
+        self.assertTrue(w.procs[4242][1])
+        self.assertEqual(w.alerts, ["kayıtsız servis portu tutuyor (pid 4242)"])
+        self.assertNotIn("servis açılmadı", w.lines)
+
+    def test_unrecorded_port_holder_line_names_lock_pid(self):
+        lock(self.rt, b'{"pid": 4242, "boot": "x"}')
+        w = World({4242: 4040})
+        self.assertEqual(self.cmd("start", w), 7)
+        self.assertEqual(w.lines, ["kayıtsız servis portu tutuyor (pid 4242)"])
+        self.assertEqual((w.terminated(), w.spawns, w.opened, w.slept), ([], [], [], []))
+        self.assertEqual(self.probed, [48117])
+
+    def test_unrecorded_port_holder_without_lock_pid_line(self):
+        for data in (None, b"", b'{"boot": "x", "pid": 4242}', b'{"pid": -1}', b'{"pid": 0}',
+                     b'{"pid": 12345678901}', b'{"pid": 4242' + b" " * 5000, '{"pid": ٤}'.encode()):
+            with self.subTest(data=data):
+                self.setUp()
+                if data is not None:
+                    lock(self.rt, data)
+                w = World()
+                self.assertEqual(self.cmd("start", w), 7)
+                self.assertEqual(w.lines, ["kayıtsız servis portu tutuyor"])
+                self.assertEqual((w.terminated(), w.spawns), ([], []))
+
+    def test_status_reports_unrecorded_port_holder(self):
+        rec(self.rt, "watch", 102, 2002)
+        lock(self.rt, b'{"pid": 4242, "boot": "x"}')
+        w = World({4242: 4040})
+        self.assertEqual(self.cmd("status", w), 7)
+        self.assertEqual(w.lines, ["watch 102 bayat", "kayıtsız servis portu tutuyor (pid 4242)"])
+        self.assertEqual((w.terminated(), w.spawns), ([], []))
+        rec(self.rt, "service_host", 4242, 4040)  # recorded and alive: the port holder is known
+        w = World({4242: 4040})
+        self.assertEqual(self.cmd("status", w), 0)
+        self.assertEqual(w.lines, ["service_host 4242 canlı", "watch 102 bayat"])
+
+    def test_port_down_keeps_cold_start(self):
+        lock(self.rt, b'{"pid": 4242, "boot": "x"}')  # a dead holder's text survives: not evidence alone
+        w = World()
+        self.assertEqual(C.run(["start", "--root", str(self.rt)], w.deps()), 5)
+        self.assertEqual((w.lines, len(w.spawns)), (["servis açılmadı"], 1))
+
+    def test_probe_that_raises_or_is_not_true_is_no_port_holder(self):
+        lock(self.rt, b'{"pid": 4242, "boot": "x"}')
+        for probe in (mock.Mock(side_effect=OSError("probe")), lambda _port: 1, lambda _port: None):
+            w = World()
+            self.assertEqual(C.run(["start", "--root", str(self.rt)], w.deps(port_up=probe)), 5)
+            self.assertEqual((w.lines, len(w.spawns)), (["servis açılmadı"], 1))
 
 
 class AmbiguousTests(unittest.TestCase):

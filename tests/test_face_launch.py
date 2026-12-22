@@ -130,12 +130,18 @@ class Base(unittest.TestCase):
         state.mkdir(parents=True)
         (state / "service.json").write_bytes(raw)
 
-    def go(self, rig, argv=None):
+    def lock(self, raw: bytes, name="local_service.lock") -> Path:
+        path = self.root / "talk" / "state" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        return path
+
+    def go(self, rig, argv=None, lock=None):
         out = io.StringIO()
         files = sorted(self.root.rglob("*"))
         with contextlib.redirect_stdout(out), watched(self):
             code = launch.main([] if argv is None else argv, runner=rig.runner, clock=rig.clock,
-                               check=rig.check, sleep=rig.sleep)
+                               check=rig.check, sleep=rig.sleep, lock=lock)
         self.assertEqual(sorted(self.root.rglob("*")), files)  # the launcher writes no file, no lock, no state
         return code, out.getvalue()
 
@@ -146,6 +152,65 @@ class LaunchTests(Base):
         self.assertEqual(self.go(rig), (0, ""))
         self.assertEqual(rig.started, [WINDOW])
         self.assertEqual((rig.probed, rig.slept), ([48117], []))
+
+    def test_launch_port_up_without_record_prints_unrecorded_line_and_starts_nothing(self):
+        # SVCCTL4 18 Dec: the port answers, the lock names pid 4242, no service_host record has it
+        lock = self.lock(b'{"pid": 4242, "boot": "x"}')
+        rig = Rig([True])
+        self.assertEqual(self.go(rig, lock=lock), (0, "kayıtsız servis portu tutuyor (pid 4242)\n"))
+        self.assertEqual(rig.started, [WINDOW])  # no second service start; nothing is ended
+        self.assertEqual((rig.probed, rig.slept), ([48117], []))
+
+    def test_lock_file_is_a_required_parameter(self):
+        # DECISION B: this module cannot name the lock file, so each reader is handed it and none has a default
+        for func, args in ((launch.lock_pid, ()), (launch.unrecorded_line, ()), (launch._holder, (self.root,))):
+            with self.subTest(func=func.__name__):
+                param = inspect.signature(func).parameters["lock"]
+                self.assertIs(param.default, inspect.Parameter.empty)
+                with self.assertRaises(TypeError):
+                    func(*args)
+        lock = self.lock(b'{"pid": 4242}', "any.name")  # the file handed in is read, not one found under root
+        line = "kayıtsız servis portu tutuyor (pid 4242)"
+        self.assertEqual((launch.lock_pid(lock), launch.unrecorded_line(lock), launch._holder(self.root, lock)),
+                         (4242, line, line))
+        self.lock(b'{"pid": 4242}')
+        self.assertEqual(self.go(Rig([True])), (0, ""))  # no lock handed in: no guess, no line
+
+    def test_holder_is_silent_without_a_pid_or_registry_or_when_recorded(self):
+        lock = self.lock(b'{"pid": 4242}')
+        rec = mock.Mock(kind="service_host", pid=4242)
+        for recs, said in ((run_registry.Records((rec,)), None), (run_registry.Refused("x"), None),
+                           (run_registry.Records((mock.Mock(kind="watch", pid=4242),)), 4242),
+                           (run_registry.Records((mock.Mock(kind="service_host", pid=7),)), 4242)):
+            with self.subTest(recs=recs), mock.patch.object(run_registry, "read_all", return_value=recs):
+                self.assertEqual(launch._holder(self.root, lock),
+                                 said and "kayıtsız servis portu tutuyor (pid 4242)")
+        self.assertIsNone(launch._holder(self.root, self.lock(b"{}")))
+
+    def test_lock_text_is_strict_and_capped(self):
+        ok = b'{"pid": 4242}'
+        for raw, pid in ((ok, 4242), (ok.ljust(launch.LOCK_CAP), 4242), (ok.ljust(launch.LOCK_CAP + 1), None),
+                         (b"", None), (b" " + ok, None), (b'{"boot": "x", "pid": 4242}', None),
+                         (b'{"pid": 0}', None), (b'{"pid": -1}', None), (b'{"pid": 1234567890}', 1234567890),
+                         (b'{"pid": 12345678901}', None), (ok + b"\xff", None), (ok + "ş".encode(), None),
+                         ('{"pid": ٤}'.encode(), None), (b"\xef\xbb\xbf" + ok, None)):
+            with self.subTest(raw=raw[:40], size=len(raw)):
+                self.assertEqual(launch.lock_pid(self.lock(raw)), pid)
+        lock = self.lock(ok)
+        self.assertEqual(launch.lock_pid(str(lock)), 4242)
+        for bad in (None, 7, "", "a\x00b", lock.parent, lock.parent / "absent"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(launch.lock_pid(bad))
+
+    def test_lock_that_grows_or_is_big_is_not_parsed(self):
+        big = b'{"pid": 4242}'.ljust(launch.LOCK_CAP + 1)
+        lock = self.lock(big)
+        with mock.patch.object(Path, "read_bytes") as read:  # over the cap by stat: not read at all
+            self.assertIsNone(launch.lock_pid(lock))
+        read.assert_not_called()
+        lock = self.lock(b'{"pid": 4242}')
+        with mock.patch.object(Path, "read_bytes", return_value=big):  # grew between stat and read
+            self.assertIsNone(launch.lock_pid(lock))
 
     def test_service_down_then_ready_starts_service_waits_then_window(self):
         self.config(b'{"net": {"port": 49001}}')
