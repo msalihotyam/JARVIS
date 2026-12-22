@@ -7149,7 +7149,9 @@ class Conveyor:
     def n6_early(self, claim):
         """N6CLAIMTICK1: (key, kind) of the early tick open now; kind None = none, key None = no answered
         claim. "answered": this claim has its answer; "finished": its started lane is finished in
-        lanes.json; "settled": a started claim is gone, so N6 may pick. An unreadable file opens nothing."""
+        lanes.json; "settled": a started claim is gone, so N6 may pick. An unreadable file opens nothing.
+        N6CLAIMTICK1FIX: a started claim opens nothing until lanes.json holds its lane's saved entry (the
+        settle of a tick without one records the running lane as BLOCKED); N6_LIMITED_S goes on."""
         mark = self.n6_mark()
         if claim is None:
             if mark and mark["claim"][2] == "started" and "settled" not in mark["used"]:
@@ -7163,13 +7165,13 @@ class Conveyor:
                 or [res["epoch"], res.get("slice_id")] != key[:2] or key[2] not in ("started", "refused"):
             return None, None
         used = mark["used"] if mark and mark["claim"] == key else []
-        if "answered" not in used:
-            return key, "answered"
-        if key[2] == "started" and "finished" not in used:
-            lane = (n6_json(self.state_file, N6_LANES_MAX_BYTES) or {}).get(key[1])
-            if type(lane) is dict and lane.get("finished"):
-                return key, "finished"
-        return key, None
+        kind = next((k for k in ("answered", "finished") if k not in used), None)
+        if key[2] == "refused":
+            return key, kind if kind == "answered" else None
+        if kind is None or self.lanes_unsaved is not None:
+            return key, None  # unsaved: what lanes.json holds is older than the running lane
+        lane = (n6_json(self.state_file, N6_LANES_MAX_BYTES) or {}).get(key[1])
+        return key, kind if type(lane) is dict and (kind == "answered" or lane.get("finished")) else None
 
     def n6_early_take(self, key, kind):
         """N6CLAIMTICK1: reserve one early start, read-check-write under a lock, before the tick starts and

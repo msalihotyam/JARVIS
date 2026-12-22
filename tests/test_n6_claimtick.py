@@ -76,6 +76,7 @@ class TestN6EarlyTick(_Tick):
     def test_answered_early_tick_exactly_once(self):
         self.claim()
         self.answer("started")
+        self.lane(finished=False)
         self.t += 15
         self.c.n6_limited()  # reaps the claiming tick and starts the next in the same call
         self.assertEqual(self.ticks(), 2)
@@ -143,12 +144,15 @@ class TestN6EarlyTick(_Tick):
         self.assertEqual(self.calls(), 1)  # the answer only
         self.claim(5)
         self.answer(epoch=5)
-        self.lane(sid="B-1")
+        self.lane(finished=False)
         self.assertEqual(self.calls(), 1)
+        self.lane(sid="B-1")
+        self.assertEqual(self.calls(), 0)
 
     def test_crashed_early_tick_is_an_event_and_not_repeated(self):
         self.claim()
         self.answer()
+        self.lane(finished=False)
         self.t += 15
         self.c.n6_limited()
         self.end(3)
@@ -164,6 +168,7 @@ class TestN6EarlySwitchAndKeeps(_Tick):
         self.t += S
         self.assertEqual(self.calls(1), 1)
         self.answer()
+        self.lane(finished=False)
         self.assertEqual(self.calls(3), 1)
         self.lane()
         self.assertEqual(self.calls(3), 1)
@@ -171,6 +176,7 @@ class TestN6EarlySwitchAndKeeps(_Tick):
     def test_switch_off_no_claim_no_tick(self):
         self.claim()
         self.answer()
+        self.lane(finished=False)
         self.assertEqual(self.calls(1), 1)
         self.settle()
         self.switch(False)  # "settled" is open, but a pick needs the switch
@@ -180,6 +186,7 @@ class TestN6EarlySwitchAndKeeps(_Tick):
     def test_pause_no_early_tick_and_nothing_used_up(self):
         self.claim()
         self.answer()
+        self.lane(finished=False)
         (self.base / "PAUSE").write_text("", encoding="utf-8")
         self.assertEqual(self.calls(), 0)
         self.assertFalse(self.mark.exists())
@@ -190,6 +197,7 @@ class TestN6EarlySwitchAndKeeps(_Tick):
         self.ledger_procs[-1].rc = None
         self.claim()
         self.answer()
+        self.lane(finished=False)
         self.t += 15
         self.c.n6_limited()
         self.assertEqual(self.ticks(), 1)
@@ -204,6 +212,7 @@ class TestN6EarlySwitchAndKeeps(_Tick):
         mgr.release.side_effect = lambda now: self.assertEqual(self.ticks(), 1)
         self.claim()
         self.answer()
+        self.lane(finished=False)
         with mock.patch.object(self.c, "mgr", mgr):
             self.assertEqual(self.calls(1), 1)
         mgr.release.assert_called_once()
@@ -244,18 +253,21 @@ class TestN6EarlyBadFiles(_Tick):
     def test_unreadable_claim_no_early_tick(self):
         self.claim()
         self.answer()
+        self.lane(finished=False)
         self.c.n6_lim_ts = self.t + 10 ** 6  # the window stays shut for the many calls
         self.bad(self.n6 / "claim.json", (self.n6 / "claim.json").read_bytes())
 
     def test_unreadable_result_no_early_tick(self):
         self.claim()
         self.answer()
+        self.lane(finished=False)
         self.c.n6_lim_ts = self.t + 10 ** 6
         self.bad(self.n6 / "claim_result.json", (self.n6 / "claim_result.json").read_bytes())
 
     def test_unreadable_lanes_no_early_tick(self):
         self.claim()
         self.answer()
+        self.lane(finished=False)
         self.assertEqual(self.calls(1), 1)
         self.lane()
         self.c.n6_lim_ts = self.t + 10 ** 6
@@ -265,12 +277,62 @@ class TestN6EarlyBadFiles(_Tick):
     def test_odd_lane_entry_no_early_tick(self):
         self.claim()
         self.answer()
+        self.lane(finished=False)
         self.assertEqual(self.calls(1), 1)
         for lane in (None, [1], "finished", 1, {}):
             with self.subTest(lane=lane):
                 self.c.state_file.write_text(json.dumps({"A-1": lane}), encoding="utf-8")
                 self.assertEqual(self.calls(1), 0)
         self.assertEqual(self.errors(), [])
+
+    def test_started_answer_unreadable_lanes_no_early_tick(self):
+        self.claim()
+        self.answer()
+        self.lane(finished=False)
+        self.c.n6_lim_ts = self.t + 10 ** 6
+        with mock.patch.object(conveyor, "N6_LANES_MAX_BYTES", conveyor.N6_CLAIM_MAX_BYTES):
+            self.bad(self.c.state_file, self.c.state_file.read_bytes())
+
+    def test_started_answer_without_an_entry_waits_and_uses_nothing_up(self):
+        self.claim()
+        self.answer()
+        self.assertFalse(self.c.state_file.exists())
+        self.assertEqual(self.calls(2), 0)
+        for lanes in ({"A-1": None}, {"A-1": [1]}, {"A-1": "working"}, {"A-1": 1}, {"A-1": True},
+                      {"a-1": {}}, {"A-1 ": {}}, {"B-1": {"finished": False}}):
+            with self.subTest(lanes=lanes):
+                self.c.state_file.write_text(json.dumps(lanes), encoding="utf-8")
+                self.assertEqual(self.calls(1), 0)
+        self.assertFalse(self.mark.exists())
+        self.assertEqual(self.errors(), [])
+        self.t += S
+        self.assertEqual(self.calls(2), 1)  # the normal rhythm goes on and uses nothing up either
+        self.assertFalse(self.mark.exists())
+        self.lane(finished=False)
+        self.assertEqual(self.calls(), 1)
+
+    def test_refused_answer_needs_no_lanes_entry(self):
+        self.claim()
+        self.answer("refused")
+        self.c.state_file.write_bytes(b"{")
+        self.c.lanes_unsaved = {}
+        self.assertEqual(self.calls(), 1)
+
+    def test_unsaved_lanes_no_early_tick_from_the_older_entry(self):
+        self.claim()
+        self.answer()
+        self.lane()  # an earlier, stopped lane of the same slice: finished on disk
+        self.c.lanes_unsaved = {"A-1": {"finished": False}}
+        self.assertEqual(self.calls(), 0)
+        self.assertFalse(self.mark.exists())
+        self.c.lanes_unsaved = None
+        self.lane(finished=False)
+        self.assertEqual(self.calls(), 1)
+        self.lane()
+        self.c.lanes_unsaved = {"A-1": {"finished": False}}
+        self.assertEqual(self.calls(), 0)
+        self.c.lanes_unsaved = None
+        self.assertEqual(self.calls(), 1)
 
     def test_unreadable_claim_with_the_switch_off_is_present(self):
         self.switch(False)
@@ -282,6 +344,7 @@ class TestN6EarlyBadFiles(_Tick):
     def test_damaged_mark_no_early_tick_until_a_normal_one_has_replaced_it(self):
         self.claim()
         self.answer()
+        self.lane(finished=False)
         for raw in (*self.BAD, b'{"claim": [4, "A-1"], "used": []}', b'{"claim": [4, "A-1", "started"]}',
                     b'{"claim": "abc", "used": []}'):
             with self.subTest(raw=raw[:30]):
@@ -308,6 +371,7 @@ class TestN6EarlyBadFiles(_Tick):
         self.assertEqual(self.calls(2), 1)
         self.claim(5)
         self.answer("started", 5)
+        self.lane(finished=False)
         self.assertEqual(self.calls(2), 1)
 
 
@@ -316,6 +380,7 @@ class TestN6EarlyReserve(_Tick):
         super().setUp()
         self.claim()
         self.answer()
+        self.lane(finished=False)
 
     def test_mark_is_on_disk_before_the_tick_starts(self):
         seen = []
@@ -381,6 +446,69 @@ class TestN6EarlyReserve(_Tick):
     def test_mark_damaged_between_check_and_reservation_no_early_tick(self):
         self.assertEqual(self.between(lambda: self.mark.write_bytes(b"{")), 0)
         self.assertEqual(self.mark.read_bytes(), b"{")
+
+
+class TestN6StartNotSaved(tc.Base):
+    """The real claim-start pass and the real tick while another process holds lanes.json open."""
+
+    def start_pass(self, stopped=None):
+        self.backlog({"id": "A-1", "tier": "T1", "n6": True})
+        self.n6 = self.root / "build" / "n6"
+        self.n6.mkdir(parents=True, exist_ok=True)
+        write_signed(self.n6)
+        self.c.lease = conveyor.n6_manager
+        self.ports = lr.Ports(now=lambda: self.t, verify=lambda sha: True, tier=lambda s: "T1",
+                              situation=lambda sid: _sit(), run=lambda sid, lease: lr.write_claim(self.n6, lease),
+                              ttl_s=900.0)
+        self.notes = []
+        self.turn()  # makes the claim
+        self.assertTrue((self.n6 / "claim.json").exists())
+        if stopped:
+            self.c.state_file.write_text(json.dumps({"A-1": stopped}), encoding="utf-8")
+        real = conveyor.os.replace
+
+        def held(src, dst):
+            if str(dst) == str(self.c.state_file):
+                raise PermissionError(13, "open in another process")
+            return real(src, dst)
+        with mock.patch.object(conveyor.os, "replace", held), mock.patch.object(conveyor.time, "sleep"):
+            self.turn()
+        self.assertEqual(self.fake.bg_names(), ["A-1"])  # the lane runs
+        res = json.loads((self.n6 / "claim_result.json").read_text(encoding="utf-8"))
+        self.assertEqual(res["state"], "started")
+
+    def turn(self):
+        """One loop pass, then the started tick runs to its end; True = a tick was started."""
+        self.t += 15
+        self.c.pass_once()
+        before = len(self.ledger_procs)
+        self.c.n6_limited()
+        if len(self.ledger_procs) == before:
+            return False
+        self.notes += lr.tick(self.root, self.ports) or []
+        self.ledger_procs[-1].rc = 0
+        return True
+
+    def check_waits_then_one(self):
+        self.assertEqual(len(self.ledger_procs), 1)  # only the claiming tick
+        self.assertFalse((self.base / "n6_early.json").exists())
+        self.assertTrue((self.n6 / "claim.json").exists())
+        self.assertTrue(self.turn())  # this pass saved the entry
+        self.assertIs(type(json.loads(self.c.state_file.read_text(encoding="utf-8"))["A-1"]), dict)
+        self.assertFalse(self.turn())
+        self.assertTrue((self.n6 / "claim.json").exists())  # running, not settled
+        self.assertIn("A-1: running", self.notes)
+        self.assertNotIn("BLOCKED", " ".join(self.notes))
+        self.assertFalse((self.n6 / "breaker.json").exists())
+
+    def test_running_lane_is_not_recorded_as_gone(self):
+        self.start_pass()
+        self.check_waits_then_one()
+
+    def test_restarted_lane_is_not_settled_by_its_stopped_entry(self):
+        self.start_pass({"id": "old00001", "finished": True, "status": "BLOCKED", "slice": True,
+                         "window_stopped": int(self.t) - 60})
+        self.check_waits_then_one()
 
 
 class TestN6LeaseHoldPasses(tc.Base):
