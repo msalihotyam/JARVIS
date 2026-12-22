@@ -1199,8 +1199,15 @@ class FaceView(QObject):
         s = draft_split.split_head(c.text)
         return s if composer.send_reason(composer.replace(c, text=s.head)) == "" else None
 
+    def _hush(self):
+        """KEYHUSH1: a talk press or Esc stops reading aloud; an active job (also between chunks) counts, silence sends nothing."""
+        if getattr(self._player, "state", None) in (speak_player.BUFFERING, speak_player.PLAYING):
+            self.stopSpeaking()
+
     @Slot(str)
     def talkToggle(self, source):
+        if type(source) is str and source in dict_bind.SOURCES:  # an unknown source is no talk press
+            self._hush()  # first, whatever dictation answers below
         if not self._dict_ok:  # DICTAVAIL1: no engine; a press that bypasses the dimmed control is a no-op
             if self._dict is not None:
                 self._dict.ignored += 1
@@ -1217,12 +1224,7 @@ class FaceView(QObject):
                 return None
         try:
             if self._dict.available(self._dict_service):
-                # TTSBARGE1FIX2 F2: an active player job (also between chunks), not only an audible chunk
-                speaking = getattr(self._player, "state", None) in (speak_player.BUFFERING, speak_player.PLAYING)
-                before = self._dict.composer_state()
                 self._dict.toggle(source)
-                if speaking and before is None and self._dict.composer_state() == "listening":
-                    self.stopSpeaking()  # TTSBARGE1FIX F1: a press that started dictation stops reading aloud
             else:
                 self._dict.ignored += 1
         except Exception:  # nosec B110 - a press never raises into QML
@@ -1231,6 +1233,7 @@ class FaceView(QObject):
 
     @Slot()
     def talkCancel(self):
+        self._hush()
         if self._dict is None:
             return self._step("talk_cancel")
         back = self._d3.cancel()
