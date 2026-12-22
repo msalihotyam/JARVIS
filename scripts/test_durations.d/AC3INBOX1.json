@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_work_inbox.DurabilityTests": 0.1,
+  "tests.test_work_inbox.RefusalTests": 0.3,
+  "tests.test_work_inbox.StoreTests": 0.3
+ }
+}
