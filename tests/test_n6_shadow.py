@@ -793,7 +793,7 @@ class ChainIndexOracleTests(unittest.TestCase):
 
 
 class TrainReadyTests(unittest.TestCase):
-    """N6SHADOWREADY1: a TRAIN-READY event marks a queue place, so its id is no child to wait for."""
+    """N6SHADOWREADY1: a lane in a train is judged only when the train landed or parked (a row is final)."""
 
     SHA = "a" * 40
     PASS: dict[str, object] = {"finished": True, "status": "PASS"}
@@ -820,10 +820,59 @@ class TrainReadyTests(unittest.TestCase):
     CDX: dict[str, object] = {"step": "CDX", "id": "CDX_L"}
     READY: dict[str, object] = {"step": "TRAIN-READY", "id": "INT-L"}
 
-    def test_train_ready_with_absent_int_agrees(self) -> None:
-        got = self.judge(self.CLREV, self.CDX, self.READY, CLREV_L=self.PASS, CDX_L=self.PASS)
-        self.assertEqual(got, ("agree", ("pass", "lane finished PASS"),
-                               ("pass", "report, lane state and git head agree")))
+    def test_neg_train_ready_waits_for_its_train(self) -> None:
+        for src in ("L", "L,M", "M,L"):
+            with self.subTest(src):
+                got = self.judge(self.CLREV, self.CDX, {**self.READY, "src": src},
+                                 CLREV_L=self.PASS, CDX_L=self.PASS)
+                self.assert_pending(got, "TRAIN-READY INT-L")
+
+    def test_neg_ready_then_red_train_never_passes(self) -> None:
+        red, parked = self.train(1, step="TRAIN-RED"), self.train(2, "L", "TRAIN-PARKED")
+        ride = (self.READY, self.train(1), red, self.READY, self.train(2, "L"))
+        lanes = {"T1": self.RED, "T2": self.RED}
+        waits = ("TRAIN-READY INT-L", "TRAIN T1", "TRAIN-RED T1", "TRAIN-READY INT-L", "TRAIN T2")
+        for count, child in enumerate(waits, 1):
+            with self.subTest(count):
+                self.assert_pending(self.judge(*ride[:count], **lanes), child)
+        self.assert_blocked(self.judge(*ride, parked, **lanes), "T2")
+
+    def test_neg_rebased_member_waits_for_the_train_of_its_rebase_lane(self) -> None:
+        def rebase(src: str, cid: str) -> dict[str, object]:
+            return {"step": "REBASE", "src": src, "id": cid}
+        events = (self.READY, rebase("L", "R1"), {**self.READY, "src": "R1", "id": "INT-R1"},
+                  rebase("R1", "R2"), self.train(1, "M,R2"))
+        lanes = {"R1": self.PASS, "R2": self.PASS, "T1": self.GREEN}
+        waits = ("TRAIN-READY INT-L", "REBASE R1", "TRAIN-READY INT-R1", "REBASE R2", "TRAIN T1")
+        for count, child in enumerate(waits, 1):
+            with self.subTest(count):
+                self.assert_pending(self.judge(*events[:count], **lanes), child)
+        landed, parked = (self.train(1, "M,R2", step) for step in ("TRAIN-LANDED", "TRAIN-PARKED"))
+        self.assertEqual(self.judge(*events, landed, **lanes), self.AGREE)
+        self.assert_blocked(self.judge(*events, parked, **{**lanes, "T1": self.RED}), "T1")
+        self.assert_pending(self.judge(*events, self.train(1, "M", "TRAIN-LANDED"), **lanes), "TRAIN T1")
+        self.assert_blocked(self.judge(*events[:2], R1=self.RED), "R1")
+
+    def test_neg_own_int_waits_until_its_push(self) -> None:
+        def own(step: str, src: str, cid: str) -> dict[str, object]:
+            return {"step": step, "src": src, "id": cid}
+        first, rerun = own("INT", "L", "I1"), own("INT-RERUN", "I1", "I1-R1")
+        push = {"event": "push", "sha": "b" * 40}
+        lanes = {"I1": {**self.GREEN, "ci": {"sha": "c" * 40}}, "I1-R1": {**self.GREEN, "ci": {"sha": "b" * 40}}}
+        self.assert_pending(self.judge(self.READY, first, push, **lanes), "INT I1")
+        self.assert_pending(self.judge(self.READY, first, rerun, **lanes), "INT-RERUN I1-R1")
+        self.assertEqual(self.judge(self.READY, first, rerun, push, **lanes), self.AGREE)
+        self.assert_blocked(self.judge(self.READY, first, rerun, **{**lanes, "I1-R1": self.RED}), "I1-R1")
+        for ci in (None, {}, {"sha": None}, "b" * 40):  # no candidate sha: nothing proves the push
+            with self.subTest(ci):
+                got = self.judge(first, push, {"event": "push"}, I1={**self.GREEN, "ci": ci})
+                self.assert_pending(got, "INT I1")
+
+    def test_neg_review_chained_after_the_landing_changes_nothing(self) -> None:
+        landed = self.train(1, "L", "TRAIN-LANDED")
+        for cdx in ({}, {"CDX_L": {"finished": False}}, {"CDX_L": self.RED}, {"CDX_L": self.PASS}):
+            with self.subTest(cdx):
+                self.assertEqual(self.judge(self.READY, landed, self.CDX, T1=self.GREEN, **cdx), self.AGREE)
 
     def test_neg_train_ready_with_unfinished_cdx_stays_pending(self) -> None:
         for name, cdx in (("unfinished", {"CDX_L": {"finished": False}}), ("absent", {})):
@@ -832,10 +881,44 @@ class TrainReadyTests(unittest.TestCase):
                 self.assert_pending(got, "CDX_L")
 
     def test_neg_train_ready_with_blocked_cdx_never_passes(self) -> None:
-        got = self.judge(self.CLREV, self.CDX, self.READY, CLREV_L=self.PASS,
-                         CDX_L={"finished": True, "status": "BLOCKED"})
-        block = ("block", "chained check CDX_L BLOCKED")
-        self.assertEqual(got, ("agree", block, block))
+        for step in ("TRAIN-READY", "TRAIN", "TRAIN-RED", "TRAIN-LANDED"):  # whatever lands, this check blocks
+            with self.subTest(step):
+                got = self.judge(self.CLREV, self.CDX, self.READY, self.train(1, "L", step),
+                                 CLREV_L=self.PASS, CDX_L=self.RED, T1=self.GREEN)
+                self.assert_blocked(got, "CDX_L")
+
+    def test_neg_check_without_a_report_waits_for_a_late_one(self) -> None:
+        for status in ("DEAD", "MISSING"):  # the conveyor still takes a report written later
+            late: dict[str, object] = {"finished": True, "status": status}
+            with self.subTest(status):
+                self.assert_pending(self.judge(self.CDX, CDX_L=late), "CDX_L")
+                self.assert_pending(self.judge(self.CDX, self.READY, self.train(1, "L", "TRAIN-LANDED"),
+                                               CDX_L=late, T1=self.GREEN), "CDX_L")
+                self.assert_pending(self.judge({"step": "INT", "id": "I1"}, I1=late), "I1")
+                self.assert_pending(self.judge({"step": "REBASE", "id": "R1"}, R1=late),
+                                    "R1" if status in n6_shadow.BLOCK else "REBASE R1")
+                own = n6_shadow.Snapshot({"L": late}, (), {"L": None})
+                self.assertEqual(n6_shadow.conveyor_verdict(own, "L"),
+                                 ("excluded", f"status {status} is not judged in the shadow stage"))
+        for status in ("BLOCKED", "DROPPED", "STUCK", "PARTIAL"):
+            with self.subTest(status):
+                own = n6_shadow.Snapshot({"L": {"finished": True, "status": status}}, (), {"L": None})
+                self.assertEqual(n6_shadow.conveyor_verdict(own, "L"), ("block", f"lane finished {status}"))
+
+    def test_neg_a_status_or_sha_that_is_no_string_waits_and_stops_no_pass(self) -> None:
+        for odd in (["BLOCKED"], {"a": 1}, None, 7):
+            bad: dict[str, object] = {"finished": True, "status": odd}
+            with self.subTest(odd):
+                self.assert_pending(self.judge(self.CDX, CDX_L=bad), "CDX_L")
+                self.assert_pending(self.judge(self.CDX, self.READY, CDX_L=bad), "CDX_L")
+                self.assert_pending(self.judge({"step": "INT", "id": "I1"}, I1=bad), "I1")
+                self.assert_pending(self.judge({"step": "REBASE", "id": "R1"}, R1=bad), "REBASE R1")
+                self.assert_pending(self.judge({"step": "INT", "id": "I1"}, {"event": "push", "sha": odd},
+                                               I1={**self.GREEN, "ci": {"sha": odd}}), "INT I1")
+                self.assertEqual(self.judge(BAD=bad), self.AGREE)  # the good lane next to it is judged
+                own = n6_shadow.Snapshot({"L": bad}, (), {"L": None})
+                self.assertEqual(n6_shadow.conveyor_verdict(own, "L"),
+                                 ("excluded", f"status {odd} is not judged in the shadow stage"))
 
     def test_neg_int_step_with_absent_child_stays_pending(self) -> None:
         got = self.judge(self.CLREV, {"step": "INT", "id": "INT-L"}, CLREV_L=self.PASS)
@@ -844,7 +927,7 @@ class TrainReadyTests(unittest.TestCase):
     def test_neg_train_step_with_unfinished_child_stays_pending(self) -> None:
         got = self.judge(self.CLREV, {"step": "TRAIN", "id": "TRAIN_1"}, CLREV_L=self.PASS,
                          TRAIN_1={"finished": False})
-        self.assert_pending(got, "TRAIN_1")
+        self.assert_pending(got, "TRAIN TRAIN_1")
 
     def test_neg_event_without_step_stays_pending(self) -> None:
         self.assert_pending(self.judge(self.CLREV, {"id": "INT-L"}, CLREV_L=self.PASS), "INT-L")
@@ -866,33 +949,46 @@ class TrainReadyTests(unittest.TestCase):
         for src in ("L", "L,M", "M,L", "K,L,M", "A,B,C,D,E,L"):
             with self.subTest(src):
                 events = (self.CLREV, self.READY, self.train(1, src))
-                self.assert_pending(self.judge(*events, CLREV_L=self.PASS), "T1")
-                self.assert_pending(self.judge(*events, CLREV_L=self.PASS, T1={"finished": False}), "T1")
-                self.assert_blocked(self.judge(*events, CLREV_L=self.PASS, T1=self.RED), "T1")
-                self.assertEqual(self.judge(*events, CLREV_L=self.PASS, T1=self.GREEN), self.AGREE)
+                states: tuple[dict[str, object], ...] = (
+                    {}, {"T1": {"finished": False}}, {"T1": self.RED}, {"T1": self.GREEN})
+                for state in states:  # no outcome event yet, so no train lane state is final
+                    self.assert_pending(self.judge(*events, CLREV_L=self.PASS, **state), "TRAIN T1")
+                landed, parked = (self.train(1, src, step) for step in ("TRAIN-LANDED", "TRAIN-PARKED"))
+                self.assertEqual(self.judge(*events, landed, CLREV_L=self.PASS, T1=self.GREEN), self.AGREE)
+                self.assert_blocked(self.judge(*events, parked, CLREV_L=self.PASS, T1=self.RED), "T1")
 
     def test_neg_train_waiting_for_ci_stays_pending(self) -> None:
         waits: dict[str, object] = {"finished": True, "status": "CI_PENDING"}
         for src in ("L", "L,M"):
             with self.subTest(src):
-                self.assert_pending(self.judge(self.train(1, src), T1=waits), "T1")
+                self.assert_pending(self.judge(self.train(1, src), T1=waits), "TRAIN T1")
+                landed = (self.train(1, src), self.train(1, src, "TRAIN-LANDED"))
+                self.assert_pending(self.judge(*landed, T1=waits), "T1")
         self.assert_pending(self.judge({"step": "INT", "id": "INT-L"}, **{"INT-L": waits}), "INT-L")
 
-    def test_neg_train_red_on_any_status_blocks(self) -> None:
+    def test_neg_parked_train_blocks_on_any_red_status_and_a_red_one_waits(self) -> None:
         for status in ("DEAD", "STOP", "FAIL", "PASS", "COMPLETE", "BLOCKED"):  # all red to the conveyor
-            for src, outcome in (("L,M", "TRAIN-RED"), ("L", "TRAIN-PARKED")):
-                with self.subTest(status=status, src=src):
+            for src, outcome in (("L,M", "TRAIN-RED"), ("L", "TRAIN-PARKED"), ("L,M", "TRAIN-LANDED")):
+                with self.subTest(status=status, outcome=outcome):
                     train: dict[str, object] = {"step": "TRAIN", "src": src, "id": "INT-TRAIN1"}
                     got = self.judge(self.READY, train, {**train, "step": outcome},
                                      **{"INT-TRAIN1": {"finished": True, "status": status}})
+                    if outcome == "TRAIN-RED":  # its members ride again
+                        self.assert_pending(got, "TRAIN-RED INT-TRAIN1")
+                        continue
                     block = ("block", f"chained check INT-TRAIN1 {status}")
                     self.assertEqual(got, ("agree", block, block))
+        parked = {"step": "TRAIN-PARKED", "id": "INT-TRAIN1"}  # only a landed train may pass
+        self.assert_pending(self.judge(parked, **{"INT-TRAIN1": self.GREEN}), "TRAIN-PARKED INT-TRAIN1")
+        self.assert_pending(self.judge(parked), "INT-TRAIN1")
 
-    def test_real_train_id_green_passes_and_ci_waits(self) -> None:
+    def test_real_train_id_passes_only_when_landed(self) -> None:
         train: dict[str, object] = {"step": "TRAIN", "src": "L,M", "id": "INT-TRAIN1"}
-        self.assertEqual(self.judge(train, **{"INT-TRAIN1": self.GREEN}), self.AGREE)
+        self.assert_pending(self.judge(train, **{"INT-TRAIN1": self.GREEN}), "TRAIN INT-TRAIN1")
+        landed = {**train, "step": "TRAIN-LANDED"}
+        self.assertEqual(self.judge(train, landed, **{"INT-TRAIN1": self.GREEN}), self.AGREE)
         waits: dict[str, object] = {"finished": True, "status": "CI_PENDING"}
-        self.assert_pending(self.judge(train, **{"INT-TRAIN1": waits}), "INT-TRAIN1")
+        self.assert_pending(self.judge(train, **{"INT-TRAIN1": waits}), "TRAIN INT-TRAIN1")
 
     def test_train_rule_leaves_other_children_as_before(self) -> None:
         for child in ("CLREV_L", "INT-L", "INT-TRAINING1", "XINT-TRAIN1", "INT-TRAIN1-B"):
@@ -905,20 +1001,27 @@ class TrainReadyTests(unittest.TestCase):
             for outcome in ("TRAIN-RED", "TRAIN-PARKED", "TRAIN-INVALID"):
                 with self.subTest(one=one, two=two, outcome=outcome):
                     red = (self.READY, self.train(1, one), self.train(1, one, outcome))
-                    self.assert_blocked(self.judge(*red, T1=self.RED), "T1")
+                    if outcome == "TRAIN-PARKED":
+                        self.assert_blocked(self.judge(*red, T1=self.RED), "T1")
+                    else:
+                        self.assert_pending(self.judge(*red, T1=self.RED), f"{outcome} T1")
+                    self.assert_pending(self.judge(*red, self.READY, T1=self.RED), "TRAIN-READY INT-L")
                     events = (*red, self.READY, self.train(2, two))
-                    self.assertEqual(self.judge(*events, T1=self.RED, T2=self.GREEN), self.AGREE)
+                    self.assert_pending(self.judge(*events, T1=self.RED, T2=self.GREEN), "TRAIN T2")
                     landed = (*events, self.train(2, two, "TRAIN-LANDED"))
                     self.assertEqual(self.judge(*landed, T1=self.RED, T2=self.GREEN), self.AGREE)
 
     def test_neg_older_green_train_never_hides_the_newest(self) -> None:
         events = (self.train(1), self.train(1, step="TRAIN-INVALID"), self.train(2, "M,L"))
-        self.assert_pending(self.judge(*events, T1=self.GREEN), "T2")
-        self.assert_pending(self.judge(*events, T1=self.GREEN, T2={"finished": False}), "T2")
-        self.assert_blocked(self.judge(*events, T1=self.GREEN, T2=self.RED), "T2")
+        self.assert_pending(self.judge(*events, T1=self.GREEN), "TRAIN T2")
+        self.assert_pending(self.judge(*events, T1=self.GREEN, T2={"finished": False}), "TRAIN T2")
+        self.assert_pending(self.judge(*events, T1=self.GREEN, T2=self.RED), "TRAIN T2")
+        parked = self.train(2, "M,L", "TRAIN-PARKED")
+        self.assert_blocked(self.judge(*events, parked, T1=self.GREEN, T2=self.RED), "T2")
 
     def test_neg_green_train_never_hides_another_check(self) -> None:
-        events = (self.CDX, self.READY, self.train(1))
+        landed = self.train(1, step="TRAIN-LANDED")
+        events = (self.CDX, self.READY, self.train(1), landed)
         self.assert_blocked(self.judge(*events, CDX_L=self.RED, T1=self.GREEN), "CDX_L")
         self.assert_pending(self.judge(*events, T1=self.GREEN), "CDX_L")
         late = (self.train(1), self.CDX)  # a check chained after the train counts too
@@ -928,6 +1031,7 @@ class TrainReadyTests(unittest.TestCase):
         for src in ("M", "L2,M", "XL,M", "l,M", ""):
             with self.subTest(src):
                 self.assertEqual(self.judge(self.train(1, src), T1=self.RED), self.AGREE)
+                self.assertEqual(self.judge({**self.READY, "src": src}), self.AGREE)
 
     def test_only_train_steps_split_the_src(self) -> None:
         def index(**event: object) -> dict[str, list[str]]:
@@ -935,7 +1039,8 @@ class TrainReadyTests(unittest.TestCase):
         for step in ("CLREV", None, 5, ["TRAIN"], {"TRAIN": 1}):
             with self.subTest(step=step):
                 self.assertEqual(index(src="L,M", step=step), {"L,M": ["X"]})
-        self.assertEqual(index(src="L,M", step="TRAIN"), {"L": ["X"], "M": ["X"]})
+        for step, child in (("TRAIN-READY", "TRAIN-READY X"), ("TRAIN", "TRAIN X"), ("TRAIN-LANDED", "X")):
+            self.assertEqual(index(src="L,M", step=step), {"L": [child], "M": [child]})
         for src in (None, 5, ["L"], {"L": 1}):
             with self.subTest(src=src):
                 self.assertEqual(index(src=src, step="TRAIN"), {})

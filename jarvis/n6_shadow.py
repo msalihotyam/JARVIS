@@ -49,8 +49,11 @@ BLOCK = frozenset({"BLOCKED", "DROPPED", "STUCK", "PARTIAL", "MISSING"})
 # ponytail: CI-set statuses are excluded as orchbot does; judge them once N6 reads CI results.
 EXCLUDED = frozenset({"GREEN", "COMPLETE", "INTEGRATED"})
 VERDICTS = ("agree", "disagree", "false_pass", "excluded", "unknown")
-# conveyor.py: a train and its outcomes, logged under one train id with every member lane in src
-_TRAIN_STEPS = ("TRAIN", "TRAIN-LANDED", "TRAIN-RED", "TRAIN-PARKED", "TRAIN-INVALID")
+# conveyor.py track: a report written later still finishes such a lane, so its status is not final
+_LATE = ("DEAD", "MISSING")
+# conveyor.py: the steps that move a lane's work to main; src names every lane they carry
+_LANDING_STEPS = ("TRAIN-READY", "TRAIN", "TRAIN-LANDED", "TRAIN-RED", "TRAIN-PARKED", "TRAIN-INVALID",
+                  "REBASE", "INT", "INT-RERUN")
 _TRAIN = re.compile(r"(?i)INT-TRAIN\d+")  # conveyor.py TRAIN_RE
 _LANE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -162,23 +165,51 @@ def load(root: str | os.PathLike[str], *, read: Callable[[Path], str],
                     unreadable, kept)
 
 
+def _step_is_final(snap: Snapshot, step: str, child_id: str, pushed: set[str]) -> bool:
+    """Whether the lanes a landing step carries can no longer get another result."""
+    child = snap.lanes.get(child_id, {})
+    status, ci = child.get("status"), child.get("ci")
+    sha = ci.get("sha") if isinstance(ci, dict) else None
+    if step == "TRAIN-LANDED":
+        return True
+    if step == "TRAIN-PARKED":  # a parked train that reads GREEN is a contradiction: wait
+        return status != "GREEN"
+    if step == "REBASE":  # its work still has to land through the new lane's own steps
+        return type(status) is str and status in BLOCK
+    if step in ("INT", "INT-RERUN"):  # a GREEN INT that lost its fast-forward gets a rerun
+        return status != "GREEN" or (type(sha) is str and sha in pushed)
+    return False  # queued or riding; a red or invalid train is rebuilt from the same members
+
+
 def chain_index(snap: Snapshot) -> dict[str, list[str]]:
     """src lane -> its chained child ids in event order, built in one pass over the events
     (DETOX-N6SHADOWDIAG1: a scan per lane was O(lanes x events) and ran past the 120 s kill).
-    A train's src joins its member lanes with commas; a member's newest train is its last child
-    and its earlier trains are dropped, because a lane of a red train rides a later one."""
+    A lane's newest landing step decides alone, also when its REBASE lane or INT took that step.
+    While the step is not final the child is "<step> <id>": a lane id has no space, so that child
+    stays pending and no KPI row is written, for a row is written once and never corrected."""
     index: dict[str, list[str]] = {}
-    trains: dict[str, str] = {}  # member lane -> its newest train
+    newest: dict[str, tuple[str, str]] = {}  # lane -> its newest landing step and that step's id
+    carried: dict[str, list[str]] = {}  # REBASE lane or INT -> the lanes whose work it carries
+    pushed: set[str] = set()
     for event in snap.events:
-        src, step = event.get("src"), event.get("step")
-        if event.get("event") != "chain" or not isinstance(src, str) or step == "TRAIN-READY":
-            continue  # TRAIN-READY is a queue place, not a child: its INT id never becomes a lane
-        if step in _TRAIN_STEPS:
-            trains.update(dict.fromkeys(src.split(","), str(event.get("id"))))
-        else:
-            index.setdefault(src, []).append(str(event.get("id")))
-    for lane, train in trains.items():
-        index.setdefault(lane, []).append(train)
+        src, step, child_id = event.get("src"), event.get("step"), str(event.get("id"))
+        if event.get("event") == "push":
+            pushed.add(str(event.get("sha")))
+        if event.get("event") != "chain" or not isinstance(src, str):
+            continue
+        if step not in _LANDING_STEPS:
+            if newest.get(src, ("",))[0] != "TRAIN-LANDED":  # a sample review after it undoes nothing
+                index.setdefault(src, []).append(child_id)
+            continue
+        lanes = [m for lane in src.split(",") for m in (lane, *carried.get(lane, []))]
+        newest.update(dict.fromkeys(lanes, (str(step), child_id)))
+        if not str(step).startswith("TRAIN"):
+            carried[child_id] = lanes
+    for lane, (step, child_id) in newest.items():
+        if _step_is_final(snap, step, child_id, pushed):
+            index.setdefault(lane, []).append(child_id)
+        elif not _blocked_child(snap, lane, index):  # a blocked check decides, whatever lands
+            index.setdefault(lane, []).append(f"{step} {child_id}")
     return index
 
 
@@ -194,18 +225,23 @@ def _blocked_child(snap: Snapshot, lane: str,
         child = snap.lanes.get(cid)
         if child and child.get("finished") is True:
             status = child.get("status")
-            if status not in ("GREEN", "CI_PENDING") if _TRAIN.fullmatch(cid) else status in BLOCK:
+            if (status not in ("GREEN", "CI_PENDING") if _TRAIN.fullmatch(cid)
+                    else type(status) is str and status in BLOCK and status not in _LATE):
                 return f"{cid} {status}"
     return None
 
 
 def _pending_child(snap: Snapshot, lane: str,
                    chains: dict[str, list[str]] | None = None) -> str | None:
-    """A chain child absent from lanes.json, unfinished or waiting for its CI (the conveyor sets
-    finished on CI_PENDING before the CI result): the final verdict does not exist yet."""
+    """A chain child absent from lanes.json, unfinished, waiting for its CI (the conveyor sets
+    finished on CI_PENDING before the CI result) or still without a report or a readable status
+    (_LATE; for a train its own landing step decides that): the final verdict does not exist yet."""
     for cid in _children(snap, lane, chains):
         child = snap.lanes.get(cid)
         if not child or child.get("finished") is not True or child.get("status") == "CI_PENDING":
+            return cid
+        status = child.get("status")
+        if (type(status) is not str or status in _LATE) and not _TRAIN.fullmatch(cid):
             return cid
     return None
 
@@ -220,7 +256,8 @@ def conveyor_verdict(snap: Snapshot, lane: str, *,
     pending = _pending_child(snap, lane, chains)
     if pending:
         return "excluded", f"chained check {pending} pending"
-    if status in EXCLUDED or (status != "PASS" and status not in BLOCK):
+    if (type(status) is not str or status in EXCLUDED or status in _LATE
+            or (status != "PASS" and status not in BLOCK)):
         return "excluded", f"status {status} is not judged in the shadow stage"
     if status in BLOCK:
         return "block", f"lane finished {status}"

@@ -295,6 +295,32 @@ class ShadowRunTest(unittest.TestCase):
         self.assertIn("FALSE PASS: 0\n", out)
         self.assertIn("OVERHEAD QUOTA: 0.0%", out)
 
+    def test_neg_train_member_gets_its_only_row_when_the_train_is_final(self) -> None:
+        """N6SHADOWREADY1FIX2: a row is never corrected, so no pass before the train's end may write it."""
+        def step(name: str, src: str, cid: str) -> dict[str, str]:
+            return {"event": "chain", "src": src, "step": name, "id": cid}
+        red, green = ({"finished": True, "status": s} for s in ("BLOCKED", "GREEN"))
+        ride = [([step("TRAIN-READY", "A", "INT-A")], {}),
+                ([step("TRAIN", "A,C", "INT-TRAIN1")], {"INT-TRAIN1": red}),
+                ([step("TRAIN-RED", "A,C", "INT-TRAIN1")], {}),
+                ([step("TRAIN", "A", "INT-TRAIN2")], {"INT-TRAIN2": green})]
+        for outcome, train, passed in (("TRAIN-LANDED", green, True), ("TRAIN-PARKED", red, False)):
+            with self.subTest(outcome):
+                self.setUp()
+                self.on()
+                lanes, events = dict(self.lanes), ""
+                last = ([step(outcome, "A", "INT-TRAIN2")], {"INT-TRAIN2": train})
+                for new, states in (*ride, last):
+                    self.assertEqual([r for r in rows(self.db) if r.slice_id == "A"] if self.db.exists() else [], [])
+                    lanes.update(states)
+                    events += "".join(json.dumps(e) + "\n" for e in new)
+                    self.write("build/conveyor/lanes.json", json.dumps(lanes))
+                    self.write("build/conveyor/events.jsonl", events)
+                    self.judge()
+                self.judge()  # one more pass adds nothing
+                got = [(r.source, r.passed) for r in rows(self.db) if r.slice_id == "A"]
+                self.assertEqual(sorted(got), [("conveyor", passed), ("n6", passed)])
+
     def test_live_builds_the_chain_index_once_per_snapshot(self) -> None:
         self.on()
         self.judge()
