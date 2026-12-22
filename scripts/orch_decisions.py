@@ -139,7 +139,7 @@ def _lock(path):
         try:
             os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
             return lock
-        except FileExistsError:
+        except (FileExistsError, PermissionError):  # Windows: a lock being deleted is PermissionError
             time.sleep(LOCK_GAP_S)
     # shortcut: a lock left by a killed writer blocks writes until someone deletes it, by hand on purpose
     raise TimeoutError(f"{lock} held; delete it only if no writer is running")

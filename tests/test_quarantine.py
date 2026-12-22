@@ -480,6 +480,40 @@ class StateTests(Base):  # R7
         self.assertTrue(self.reg.lock.exists())
         self.assertFalse(self.path.exists())
 
+    def denied_open(self, denied, times=None):
+        """os.open that raises PermissionError where denied(path) holds, `times` times or for ever; other opens are real."""
+        real, tries = os.open, []
+
+        def fake(path, *args, **kwargs):
+            if denied(Path(path)) and (times is None or len(tries) < times):
+                tries.append(Path(path))
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+
+        return mock.patch.object(os, "open", fake), tries
+
+    def test_r7_lock_being_deleted_is_waited_for(self):
+        patch, tries = self.denied_open(lambda p: p == self.reg.lock, times=1)
+        with patch, mock.patch.object(q.time, "sleep") as sleep:
+            self.assertTrue(self.reg.propose(self.reg.load(), flaky())["ok"])
+        self.assertEqual((tries, sleep.mock_calls), ([self.reg.lock], [mock.call(q.LOCK_SLEEP)]))
+        self.assertFalse(self.reg.lock.exists())
+
+    def test_r7_endless_permission_error_on_the_lock_times_out(self):
+        self.assert_times_out(lambda p: p == self.reg.lock)
+
+    def test_r7_unwritable_folder_times_out_and_does_not_loop_for_ever(self):
+        self.assert_times_out(lambda p: p.parent == self.path.parent)
+
+    def assert_times_out(self, denied):
+        patch, tries = self.denied_open(denied)
+        with patch, mock.patch.object(q.time, "sleep") as sleep, \
+                self.assertRaisesRegex(TimeoutError, "quarantine lock busy"):
+            self.reg.propose(self.reg.load(), flaky())
+        self.assertEqual(tries, [self.reg.lock] * q.LOCK_TRIES)  # the loop's own limit, every try on the lock
+        self.assertEqual(sleep.mock_calls, [mock.call(q.LOCK_SLEEP)] * q.LOCK_TRIES)
+        self.assertFalse(self.path.exists())
+
 
 class CliTests(Base):  # R8
     def cli(self, *argv):

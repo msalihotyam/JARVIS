@@ -359,7 +359,7 @@ class Registry:
             try:
                 os.close(os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
                 break
-            except FileExistsError:
+            except (FileExistsError, PermissionError):  # Windows: a lock being deleted is PermissionError
                 time.sleep(LOCK_SLEEP)
         else:
             raise TimeoutError(f"quarantine lock busy: {self.lock}")  # fail closed, never steal a lock

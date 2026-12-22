@@ -1,5 +1,6 @@
 """DECISIONID1: decision-id registry; inactive, unknown, superseded or malformed decisions are refused."""
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -21,6 +22,7 @@ class DecisionsTest(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         self.path = Path(d) / "build" / "orch" / "decisions.json"
+        self.lock = Path(f"{self.path}.lock")
 
     def add(self, i, cls="authority"):
         return od.add(i, cls, SRC, AT, path=self.path)
@@ -169,6 +171,40 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(sorted(od.load(self.path)), [A, B])
         self.assertEqual([p.name for p in self.path.parent.iterdir()], ["decisions.json"])  # no lock, no tmp
+
+    def denied_open(self, denied, times=None):
+        """os.open that raises PermissionError where denied(path) holds, `times` times or for ever; other opens are real."""
+        real, tries = os.open, []
+
+        def fake(path, *args, **kwargs):
+            if denied(Path(path)) and (times is None or len(tries) < times):
+                tries.append(Path(path))
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+
+        return mock.patch.object(os, "open", fake), tries
+
+    def test_lock_being_deleted_is_waited_for(self):
+        patch, tries = self.denied_open(lambda p: p == self.lock, times=1)
+        with patch, mock.patch.object(od.time, "sleep") as sleep:
+            self.add(A)
+        self.assertEqual((tries, sleep.mock_calls), ([self.lock], [mock.call(od.LOCK_GAP_S)]))
+        self.assertFalse(self.lock.exists())
+
+    def test_endless_permission_error_on_the_lock_times_out(self):
+        self.assert_times_out(lambda p: p == self.lock)
+
+    def test_unwritable_folder_times_out_and_does_not_loop_for_ever(self):
+        self.assert_times_out(lambda p: p.parent == self.path.parent)
+
+    def assert_times_out(self, denied):
+        patch, tries = self.denied_open(denied)
+        with patch, mock.patch.object(od.time, "sleep") as sleep, \
+                self.assertRaisesRegex(TimeoutError, "held; delete it only if no writer is running"):
+            self.add(A)
+        self.assertEqual(tries, [self.lock] * od.LOCK_TRIES)  # the loop's own limit, every try on the lock
+        self.assertEqual(sleep.mock_calls, [mock.call(od.LOCK_GAP_S)] * od.LOCK_TRIES)
+        self.assertFalse(self.path.exists())
 
     def test_routine_action_needs_no_id(self):
         self.assertEqual(od.require("routine", path=self.path), (True, "routine: no decision needed"))
