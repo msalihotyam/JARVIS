@@ -77,6 +77,12 @@ class Zone(tzinfo):
         return self.offset
 
 
+def escaped(which, upper=False):
+    """The JSON key "event_id" with the letters at the positions ``which`` written as \\u00XX."""
+    form = "\\u%04X" if upper else "\\u%04x"
+    return '"' + "".join(form % ord(c) if at in which else c for at, c in enumerate("event_id")) + '"'
+
+
 class FakeTime:
     """The ``time`` module of the drill: it moves only when somebody sleeps."""
     def __init__(self, wall=0.0, on_sleep=lambda: None):
@@ -99,7 +105,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="n6drill-test-")
         self.addCleanup(temp.cleanup)
-        self.top = Path(temp.name)
+        self.top = Path(os.path.realpath(temp.name))  # TEMP may be a short name, the drill uses the real path
         self.root, self.receipts = self.top / "work", self.top / "drills"
         self.root.mkdir()
         self.receipts.mkdir()
@@ -243,6 +249,66 @@ class NamedTests(Base):
             with self.subTest(seed=seed), mock.patch.dict(drill._ADAPTERS, {GROUP: (PORT, judge)}):
                 self.fails_with(lost=2, doubled=0)
                 self.assertEqual(sorted(seen), ["e2", "e3", "e4", "e5"])
+
+    def test_neg_doubtful_row_is_lost_before_the_port_skip(self):
+        def row(eid, inputs, origin="live"):
+            return json.dumps({"event_id": eid, "origin": origin, "inputs": inputs})
+        doubts = {"origin null, no port": ({}, None), "origin null, other port": ({"reader": {}}, None),
+                  "origin a number": ({"reader": {}}, 5), "no port": ({}, "live"),
+                  "unknown port": ({"nosuch": {}}, "live"),
+                  "known and unknown port": ({"reader": {}, "nosuch": {}}, "live"),
+                  "other port without inputs": ({"reader": None}, "live")}
+        for name, (inputs, origin) in doubts.items():
+            for eid, split in (("e0", (2, 3)), ("e9", (3, 3))):  # seen already, new
+                line = row(eid, inputs, origin)
+                for order in ([*clean(), line], [line, *clean()]):
+                    self.fill(order)
+                    with self.subTest(name, eid=eid, first=order[0] == line):
+                        result = self.fails_with(lost=1, doubled=0)
+                        self.assertEqual((result.n6, result.conveyor), split)
+        for eid in (None, 5, " ", ["e0"]):
+            for inputs in ({"reader": {}}, {}):
+                self.fill([*clean(), row(eid, inputs)])
+                with self.subTest("no usable id", eid=eid, inputs=inputs):
+                    result = self.fails_with(lost=1, doubled=0)
+                    self.assertEqual((result.n6, result.conveyor), (3, 3))
+
+    def test_neg_escaped_key_on_a_torn_line_is_lost_and_never_replayed(self):
+        seen = []
+
+        def judge(inputs):
+            seen.append(inputs["mark"])
+            return ("agree", "")
+        good = [event(f"e{number}", {"mark": f"e{number}"}) for number in range(6)]
+        keys = [escaped({at}, upper) for at in range(8) for upper in (False, True)]
+        keys += [escaped(set(range(8)), upper) for upper in (False, True)]
+        for key in keys:
+            self.assertIn("\\u00", key)
+            self.assertEqual(json.loads(key), "event_id")
+            for line in ("{" + key + ':"e0",', "{" + key + ' : "e0", "origin": "li'):
+                seen.clear()
+                self.fill([*good, line])
+                with self.subTest(line), mock.patch.dict(drill._ADAPTERS, {GROUP: (PORT, judge)}):
+                    result = self.fails_with(lost=1, doubled=0)
+                    self.assertEqual((result.n6, result.conveyor), (2, 3))
+                    self.assertEqual(sorted(seen), ["e1", "e2", "e3", "e4", "e5"])
+
+    def test_neg_event_inside_another_shape_is_lost_and_never_replayed(self):
+        one, two = event("e0"), event("e1")
+        for line in (f"[{one}]", f"[[{one}]]", f'{{"event": {one}}}', f'{{"event_id": "e0", "rows": [{one}]}}'):
+            self.fill([*clean(), line])
+            with self.subTest(line):
+                result = self.fails_with(lost=1, doubled=0)
+                self.assertEqual((result.n6, result.conveyor), (2, 3))
+        self.fill([*clean(), f"[{one}, {two}]"])
+        self.fails_with(lost=2, doubled=0)
+
+    def test_a_key_that_only_looks_like_event_id_names_nobody(self):
+        for key in ('"\\\\u0065vent_id"', '"\\U0065vent_id"', '"my_event_id"', '"event_ids"'):
+            self.fill([*clean(), "{" + key + ': "e0", "ori'])
+            with self.subTest(key):
+                result = self.fails_with(lost=1, doubled=0)
+                self.assertEqual((result.n6, result.conveyor), (3, 3))
 
     def test_counts_add_up_for_random_orders(self):
         rng = random.Random(20261222)
@@ -497,6 +563,150 @@ class FolderAndReceiptTests(Base):
                 result = self.run_drill()
             self.refused_empty(result, "is not a plain folder")
 
+    def swap(self, folder, link=False):
+        """Put another folder (or a link to the first one) in place of ``folder``."""
+        moved = folder.with_name(folder.name + "-moved")
+        folder.rename(moved)
+        if not link:
+            folder.mkdir()
+            return moved
+        self.link(folder, moved)
+        self.addCleanup(os.unlink, folder)
+        return moved
+
+    def link(self, place, to):
+        if os.name == "nt":
+            import _winapi  # a junction needs no special right, a symlink does
+            _winapi.CreateJunction(str(to), str(place))
+        else:
+            os.symlink(to, place)
+
+    def theirs(self):
+        """A lock that somebody else left in the folder which has the receipts' name now."""
+        lock = self.receipts / f"{GROUP}.lock"
+        lock.write_bytes(b"theirs")
+        os.utime(lock, (1000, 1000))
+        return lock
+
+    def swapped_during_the_replay(self, link):
+        real, old = drill._play, self.receipts / f"{GROUP}.lock"
+
+        def play(*args):
+            counts = real(*args)
+            self.swap(self.receipts, link)
+            self.theirs()  # old enough for a takeover, which would delete it
+            return counts
+        with mock.patch.object(drill, "_play", play):
+            self.refused(self.run_drill(), "its folder was swapped")
+        self.assertEqual(list(self.receipts.iterdir()), [old])
+        self.assertEqual(old.read_bytes(), b"theirs")
+
+    def test_neg_receipt_folder_swapped_during_the_replay(self):
+        self.swapped_during_the_replay(link=False)
+
+    def test_neg_receipt_folder_swapped_for_a_link_during_the_replay(self):
+        self.swapped_during_the_replay(link=True)
+
+    def test_neg_receipt_folder_swapped_while_waiting_for_the_lock(self):
+        for call in (self.run_drill, self.live):
+            lock = self.receipts / f"{GROUP}.lock"
+            lock.write_bytes(b"")
+            os.utime(lock, (1000, 1000))
+            moved = []
+            clock = FakeTime(wall=1000.0, on_sleep=lambda _m=moved: _m or _m.append(self.swap(self.receipts)))
+            with self.subTest(call.__name__), mock.patch.object(drill, "time", clock):
+                self.refused_empty(call(), "its folder was swapped")
+            self.assertEqual([p.name for p in moved[0].iterdir()], [lock.name])
+            self.receipts.rmdir()
+            moved[0].rename(self.receipts)
+            lock.unlink()
+
+    def test_neg_receipt_folder_swapped_right_before_the_lock_is_made(self):
+        def take(lock, first):
+            self.swap(self.receipts)
+            return os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with mock.patch.object(drill, "_take_lock", take):
+            self.refused_empty(self.live(), "the receipt folder was swapped")
+
+    def swapped_right_before_the_takeover(self, link):
+        real, lock, swapped = os.open, self.receipts / f"{GROUP}.lock", []
+
+        def opened(path, *args, **kw):
+            if path == lock and not swapped:
+                swapped.append(self.swap(self.receipts, link))
+                self.theirs()
+            return real(path, *args, **kw)
+        with mock.patch.object(drill.os, "open", opened), mock.patch.object(drill, "time", FakeTime(wall=5000.0)):
+            self.refused(self.live(), "its folder was swapped")
+        self.assertEqual(len(swapped), 1)
+        self.assertEqual(lock.read_bytes(), b"theirs")
+
+    def test_neg_receipt_folder_swapped_right_before_the_takeover(self):
+        self.swapped_right_before_the_takeover(link=False)
+
+    def test_neg_receipt_folder_swapped_for_a_link_right_before_the_takeover(self):
+        self.swapped_right_before_the_takeover(link=True)
+
+    def test_neg_receipt_folder_swapped_right_before_the_release(self):
+        real, swapped = os.close, []
+
+        def closed(handle):
+            real(handle)
+            if self.target.exists() and not swapped:
+                swapped.append(self.swap(self.receipts))
+                self.theirs()
+        with mock.patch.object(drill.os, "close", closed):
+            self.assertIsInstance(self.live(), drill.Drill)
+        self.assertTrue((swapped[0] / self.target.name).exists())
+        self.assertEqual((self.receipts / f"{GROUP}.lock").read_bytes(), b"theirs")
+
+    def test_neg_link_above_the_receipts_pointed_elsewhere(self):
+        for step in ("_play", "_old_kind"):
+            here, there, above = (self.top / f"{step}-{name}" for name in ("here", "there", "above"))
+            for folder in (here, there):
+                (folder / "drills").mkdir(parents=True)
+            self.assertIsInstance(self.live(receipts=there / "drills"), drill.Drill)
+            (there / "drills" / f"{GROUP}.lock").write_bytes(b"theirs")
+            before = {file.name: file.read_bytes() for file in (there / "drills").iterdir()}
+            self.link(above, here)
+            self.addCleanup(os.unlink, above)
+            real = getattr(drill, step)
+
+            def pointed(*args, _real=real, _above=above, _there=there):
+                result = _real(*args)
+                os.unlink(_above)
+                self.link(_above, _there)
+                return result
+            with self.subTest(step), mock.patch.object(drill, step, pointed):
+                self.assertIsInstance(self.run_drill(receipts=above / "drills"), drill.Drill)
+                self.assertEqual([file.name for file in (here / "drills").iterdir()], [self.target.name])
+                self.assertEqual({file.name: file.read_bytes() for file in (there / "drills").iterdir()}, before)
+
+    def test_neg_receipt_folder_gone_before_the_write(self):
+        real = drill._play
+
+        def play(*args):
+            counts = real(*args)
+            self.receipts.rmdir()
+            return counts
+        with mock.patch.object(drill, "_play", play):
+            self.refused(self.run_drill(), "receipt not written: FileNotFoundError")
+        self.assertFalse(self.receipts.exists())
+
+    def test_neg_root_swapped_while_the_inbox_is_read(self):
+        real, before = drill._read, self.root.with_name("before")
+
+        def read(*args):
+            raw = real(*args)
+            self.root.rename(before)
+            self.root.write_bytes(b"")
+            return raw
+        with mock.patch.object(drill, "_read", read):
+            result = self.run_drill()
+        self.assertIsInstance(result, drill.Refused)
+        self.assertIn("root is not a plain folder", result.reason)
+        self.assertEqual([*before.iterdir(), *self.receipts.iterdir()], [])
+
     def test_now_must_carry_a_time_zone(self):
         zones = (None, tzinfo(), Zone(None), Zone(RuntimeError("no clock")), Zone(5))
         long = SimpleNamespace(isoformat=lambda: f"2026-12-22T09:00:00.{'1' * 5000}+00:00")
@@ -646,6 +856,33 @@ class LockTests(Base):
             self.assertRaises(RuntimeError, self.live)
         self.assertEqual(list(self.receipts.iterdir()), [self.target])
 
+    def test_neg_inbox_that_is_the_lock_or_the_receipt_is_refused_unchanged(self):
+        good = self.inbox.read_bytes()
+        for path in (self.lock, self.target):
+            spellings = {"same": path, "text": str(path), "dots": self.root / ".." / "drills" / path.name,
+                         "hard link": self.top / "linked.jsonl"}
+            for name, inbox in spellings.items():
+                path.write_bytes(good)
+                if name == "hard link":
+                    os.link(path, inbox)
+                os.utime(path, (1000, 1000))
+                with self.subTest(path.name, name=name):
+                    self.refused(self.run_drill(inbox=inbox), "own lock or receipt")
+                    self.assertEqual(path.read_bytes(), good)
+                    self.assertEqual(list(self.receipts.iterdir()), [path])
+            path.unlink()
+            (self.top / "linked.jsonl").unlink()
+
+    def test_neg_inbox_that_cannot_be_compared_is_refused(self):
+        with mock.patch.object(drill.os.path, "samefile", side_effect=PermissionError("no")):
+            self.refused_empty(self.run_drill(), "cannot be told apart")
+
+    def test_an_inbox_beside_the_receipt_is_fine(self):
+        beside = self.receipts / "R21.lock"  # another group's name: this drill never touches it
+        beside.write_bytes(self.inbox.read_bytes())
+        self.assertTrue(self.run_drill(inbox=beside).receipt["passed"])
+        self.assertTrue(beside.exists())
+
     def test_a_lock_that_cannot_be_removed_does_not_hide_a_written_receipt(self):
         with mock.patch.object(drill.os, "unlink", side_effect=PermissionError("scanned")):
             self.assertIsInstance(self.live(), drill.Drill)
@@ -697,6 +934,28 @@ class CommandLineTests(Base):
                     self.assertRaises(SystemExit):
                 drill.main(argv)
             self.assertIn(missing, err.getvalue())
+
+    def test_neg_argv_that_is_no_list_of_texts_is_refused(self):
+        for argv in (42, "abc", b"abc", [1], ["--group", None], {"--group": GROUP}, 0, False):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(drill.main(argv), 2)
+            self.assertEqual(err.getvalue(), "REFUSED: argv must be a list of texts\n")
+
+    def test_neg_wrong_typed_arguments_are_refused_not_raised(self):
+        class Hostile:
+            def __fspath__(self):
+                raise RuntimeError("no path")
+        bad = (None, [], {}, b"x", "\0", 1.5, object(), Hostile())
+        for call, names in ((self.run_drill, ("group", "root", "inbox", "receipts", "now")),
+                            (self.live, ("group", "receipts", "n6", "conveyor", "lost", "doubled", "approval_id",
+                                         "now"))):
+            for name in names:
+                for value in bad:
+                    if name == "approval_id" and value == "\0":
+                        continue  # a text that is not blank
+                    with self.subTest(call.__name__, name=name, value=value):
+                        self.assertIsInstance(call(**{name: value}), drill.Refused)
+        self.assertEqual([*self.root.iterdir(), *self.receipts.iterdir()], [])
 
 
 if __name__ == "__main__":
