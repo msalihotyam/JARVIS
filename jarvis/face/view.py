@@ -345,6 +345,7 @@ class FaceView(QObject):
     speechChanged = Signal()  # FACESPEAKBIND1A2
     speakingChanged = Signal()
     _shoot = Signal()  # queued to _take: one later call on the UI thread
+    _stopOwed = Signal(int, object)  # queued to _stop_job: the service's stop leaves after the press handler
 
     def __init__(self, service, now, parent=None, *, shooter=None, speech_out=None, wall=None):
         super().__init__(parent)
@@ -382,7 +383,8 @@ class FaceView(QObject):
         self._dict, self._dict_service, self._cursor, self._levels, self._dict_last = None, False, None, [], None
         self._ring = "idle"  # face.ring: the view's ring, dictation's while it has one
         self._caret = None  # UTF-16 offset QML moves its caret to after a dictated insert
-        self._d3 = dictate3.Dictate3(self._clock)  # DICTATE3A: the dictation key's start, stop and send
+        self._press = None  # (time,) while a talk press is decided: the debounce uses the press's own time
+        self._d3 = dictate3.Dictate3(lambda: self._press[0] if self._press else self._clock())  # DICTATE3A: the dictation key's start, stop and send
         self._shown_step = "idle"
         self._dict_timer = QTimer(self)  # 100 ms, re-pulls the view while dictation records, uploads or transcribes
         self._dict_timer.setInterval(100)
@@ -394,6 +396,8 @@ class FaceView(QObject):
         self._watch_timer.start()
         self._shooter, self._shot_busy = shooter, False  # an object with take() and busy; None: no screenshots
         self._shoot.connect(self._take, Qt.ConnectionType.QueuedConnection)
+        self._speak_n = 0  # speak_requests sent: an owed stop from before a newer one is dropped
+        self._stopOwed.connect(self._stop_job, Qt.ConnectionType.QueuedConnection)
         self._draft_chips, self._phone_ready = [], False  # the last good ViewModel's, as QML maps / identity True
         self._dict_ok = True  # DICTAVAIL1: the last good ViewModel's dictation_available; only identity False is off
         self._attach_ok = False  # attachAvailable; _update_attach owns it
@@ -1200,12 +1204,29 @@ class FaceView(QObject):
         return s if composer.send_reason(composer.replace(c, text=s.head)) == "" else None
 
     def _hush(self):
-        """KEYHUSH1: a talk press or Esc stops reading aloud; an active job (also between chunks) counts, silence sends nothing."""
-        if getattr(self._player, "state", None) in (speak_player.BUFFERING, speak_player.PLAYING):
-            self.stopSpeaking()
+        """KEYHUSH1: a talk press or Esc stops reading aloud; an active job (also between chunks) counts, silence sends nothing.
+
+        The player stops here; the service's stop is only owed, so a slow service never stands in front of the press."""
+        if getattr(self._player, "state", None) not in (speak_player.BUFFERING, speak_player.PLAYING):
+            return
+        self._play("stop")
+        if self._speech_ok and self._link == "ok" and type(port.validate({"name": "speak_stop"}, self._vm)) is port.Command:
+            self._stopOwed.emit(self._speak_n, self._service)
+
+    def _stop_job(self, n, service):
+        QThreadPool.globalInstance().start(lambda: self._stop_worker(n, service))
+
+    def _stop_worker(self, n, service):
+        """Worker thread: one try; the answer changes neither the link nor a notice."""
+        try:
+            if n == self._speak_n:
+                service.send({"name": "speak_stop"})
+        except Exception:  # nosec B110 - the player is silent already
+            pass
 
     @Slot(str)
     def talkToggle(self, source):
+        at = self._clock()  # the press's own time, before anything that may take long
         if type(source) is str and source in dict_bind.SOURCES:  # an unknown source is no talk press
             self._hush()  # first, whatever dictation answers below
         if not self._dict_ok:  # DICTAVAIL1: no engine; a press that bypasses the dimmed control is a no-op
@@ -1215,7 +1236,11 @@ class FaceView(QObject):
         if self._dict is None:
             return self._step("talk_toggle", source)
         # DICTATE3AFIX C5: every source shares the core's states; only the key is debounced and sends
-        act = self._d3.press(self._dict.composer_state(), self._c.text, source == "hotkey")
+        self._press = (at,)
+        try:
+            act = self._d3.press(self._dict.composer_state(), self._c.text, source == "hotkey")
+        finally:
+            self._press = None
         if source == "hotkey":
             if act == "send":
                 return self.send()  # exactly Gönder, with all its gates
@@ -1236,7 +1261,7 @@ class FaceView(QObject):
         self._hush()
         if self._dict is None:
             return self._step("talk_cancel")
-        back = self._d3.cancel()
+        back = None if self._d3.state == "edit" else self._d3.cancel()  # Esc while reading aloud leaves an edited draft alone
         self._dict.cancel()
         if type(back) is str and back != self._c.text:  # DICTATE3A: Esc gives back the pre-dictation text
             self._caret = None
@@ -1649,6 +1674,7 @@ class FaceView(QObject):
         checked = port.validate(d, self._vm)
         if type(checked) is port.Refusal:
             return self._refuse(checked.reason)
+        self._speak_n += 1
         return self._send(d)
 
     @Property(int, notify=newerChanged)

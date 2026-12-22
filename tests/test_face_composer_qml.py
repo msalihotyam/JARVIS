@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
@@ -31,7 +32,7 @@ from PySide6.QtQml import QQmlComponent, QQmlEngine, QQmlProperty  # noqa: E402
 from PySide6.QtQuick import QQuickItem  # noqa: E402,F401 - items come back as QQuickItem
 from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
 
-from jarvis.face import view  # noqa: E402,F401 - ASTRA1BRFIX: registers the JarvisFace Theme singleton
+from jarvis.face import speak_player, view  # noqa: E402,F401 - ASTRA1BRFIX: registers the JarvisFace Theme singleton
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT  # noqa: E402
 
@@ -702,6 +703,17 @@ class Behaviour(Rig):
         self.assertEqual(self.sends(), 0)
         self.assertEqual(self.face.calls[-1][1].splitlines(), ["a", "b"])
 
+    def test_esc_while_only_reading_aloud_silences(self) -> None:           # KEYHUSH1FIX F4
+        for name in ("empty", "typing"):
+            with self.subTest(name=name):
+                self.open_bar(composer=VIEW[name], speaking=True)
+                self.item("composerText").forceActiveFocus()
+                self.press(Qt.Key_Escape)
+                self.assertEqual(self.face.calls, [("talkCancel",)])
+                self.set(speaking=False)
+                self.press(Qt.Key_Escape)                                   # nothing to silence: Esc is not taken
+                self.assertEqual(self.face.calls, [("talkCancel",)])
+
     def test_a7_unreachable_link_keeps_the_text(self) -> None:
         self.open_bar(composer=VIEW["typing"], link="unreachable")
         rows = self.check_frame(WIDTHS["window"], VIEW["typing"], "unreachable")
@@ -939,6 +951,80 @@ def shots() -> None:
     painter.end()
     sheet.save(str(SHOTS / "contact_sheet.png"))
     print(f"{len(images)} shots and contact_sheet.png in {SHOTS}")
+
+
+class EscWithAnOpenCard(unittest.TestCase):
+    """KEYHUSH1FIX F4: the real window and FaceView; one owner of Esc in every state, and an open drawer comes first."""
+
+    def open_window(self) -> tuple:
+        from tests import test_face_astra1c_qml as astra                    # module alias: no TestCase rerun
+        rig = astra.AstraShellTests("test_columns_header_and_reading_axis")  # its window helpers only
+        self.addCleanup(rig.doCleanups)
+        rig.setUp()
+        self.addCleanup(rig.tearDown)
+        return rig, *rig.open(900, 900, True)
+
+    def speak(self, face, state: str = speak_player.PLAYING) -> mock.Mock:
+        player = face._player = mock.Mock(state=state)
+        player.sustur_visible.side_effect = lambda: player.state == speak_player.PLAYING
+        player.stop.side_effect = lambda: setattr(player, "state", speak_player.STOPPED)
+        face._speaking = state == speak_player.PLAYING
+        face.speakingChanged.emit()
+        return player
+
+    def test_esc_has_one_owner_in_every_shell_state(self) -> None:
+        """The ring's dock holds a second Composer in the same window; two enabled Esc shortcuts would fire neither."""
+        _rig, win, face = self.open_window()
+        keys = lambda: [o for o in win.findChildren(QObject)  # noqa: E731
+                        if o.metaObject().className().startswith("QQuickShortcut") and o.property("enabled")]
+        for shell in ("full", "reader", "ring"):
+            win.setProperty("shellState", shell)
+            for draft, step, word in (("", "idle", "empty"), ("", "recording", "listening"),
+                                      ("", "transcribing", "transcribing"), ("", "transcribing", "understood"),
+                                      ("taslak", "idle", "typing"), ("taslak", "review", "typing")):
+                face.textEdited(draft)
+                with self.subTest(shell=shell, draft=draft, step=step, word=word), \
+                        mock.patch.object(face, "_c", dataclasses.replace(face._c, state=word)), \
+                        mock.patch.object(face, "_step") as cancel:
+                    face._d3.state = step
+                    player = self.speak(face, speak_player.PLAYING if step == "idle" else speak_player.STOPPED)
+                    face.composerChanged.emit()
+                    win.requestActivate()
+                    _APP.processEvents()
+                    _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)    # the dock's old box, else counted too
+                    now = face.composer
+                    self.assertEqual((win.property("shellState"), now["text"], now["dictStep"], now["state"]),
+                                     (shell, draft, step, word))
+                    self.assertEqual(len(keys()), 1)
+                    QTest.keyClick(win, Qt.Key_Escape)
+                    _APP.processEvents()
+                    self.assertEqual((player.stop.call_count, face.speaking), (int(step == "idle"), False))
+                    cancel.assert_called_once_with("talk" + "_cancel")    # test_no_foreign_module_names
+                    face._d3.state = "idle"
+                    face.composerChanged.emit()
+                    _APP.processEvents()
+                    self.assertEqual(len(keys()), 0)
+
+    def test_esc_closes_the_open_card_first(self) -> None:
+        rig, win, face = self.open_window()
+        for width, left in ((900, False), (700, True)):
+            with self.subTest(width=width):
+                rig.resize_full(win, width)
+                player = self.speak(face)
+                opener = rig.button(win, left)
+                centre = opener.mapToScene(QPointF(opener.width() / 2, opener.height() / 2)).toPoint()
+                QTest.mouseClick(win, Qt.LeftButton, Qt.NoModifier, centre)
+                _APP.processEvents()
+                card = win.findChild(QObject, "railSlot" if left else "paneSlot")
+                self.assertTrue(card.property("active"))
+                QTest.keyClick(win, Qt.Key_Escape)
+                _APP.processEvents()
+                self.assertFalse(card.property("active"))
+                self.assertEqual((player.stop.call_count, face.speaking), (0, True))
+                QTest.keyClick(win, Qt.Key_Escape)
+                _APP.processEvents()
+                self.assertEqual((player.stop.call_count, face.speaking), (1, False))
+
 
 class AstraFix2Negative(Rig):
     """ASTRAFIX2 F1 C1-C8: icon-only mic, 40/32/30 faces in 44 hits, full-width draft, the hint box with Vazgeç."""

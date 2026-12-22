@@ -2,10 +2,12 @@
 
 import os
 import pathlib
+import threading
 import unittest
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+from PySide6.QtCore import QThreadPool  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 from jarvis.face import hotkey_bind, mic, port, speak_player, talk_flow  # noqa: E402
@@ -875,9 +877,21 @@ class HushTest(unittest.TestCase):  # KEYHUSH1: a talk press and Esc silence JAR
 
     def window(self, mode="remote", device="nitro", shared=None, dictation=True, speaking=True):
         from tests import test_face_speak_bind as sb  # module alias: no TestCase rerun
+        clock, opened = Clock(), []
 
         class Talking(sb.Device):
             transcripts, dictation_ok = (), True
+            stop_s, stop_answer = 0.0, None  # KEYHUSH1FIX: how long a speak_stop takes, and an answer or an error for it
+
+            def send(self, d):
+                got = super().send(d)
+                if d.get("name") == "speak_stop":
+                    clock.t += self.stop_s
+                    self.stop_thread = threading.current_thread()
+                    if isinstance(self.stop_answer, Exception):
+                        raise self.stop_answer
+                    return got if self.stop_answer is None else self.stop_answer
+                return got
 
             def view(self):
                 got = super().view()
@@ -889,12 +903,18 @@ class HushTest(unittest.TestCase):  # KEYHUSH1: a talk press and Esc silence JAR
                 return "b1"
 
         self.sb, self.shared = sb, shared or sb.Shared([sb.row("e1", "Salih"), sb.row("e2")])
-        self.svc, self.clock, self.posted, self.mics = Talking(self.shared, device), Clock(), [], []
-        factory, mics = sb.FakeFactory(), self.mics
+        self.svc, self.clock, self.posted, self.mics = Talking(self.shared, device), clock, [], []
+        self.opened = opened  # (time, commands sent so far) of every opened microphone
+        factory, mics, shared = sb.FakeFactory(), self.mics, self.shared
+
+        def microphone():
+            opened.append((clock.t, [d["name"] for _, d in shared.sent]))
+            mics.append(FakeMic())
+            return mics[-1]
         face = FaceView(self.svc, self.clock, speech_out=(factory, self.posted.append))
         face.factory = factory
         if dictation:
-            face.setDictation(lambda: mics.append(FakeMic()) or mics[-1], True)
+            face.setDictation(microphone, True)
         face._mode = mode
         if speaking:
             self.speak(face)
@@ -909,8 +929,31 @@ class HushTest(unittest.TestCase):  # KEYHUSH1: a talk press and Esc silence JAR
         face.refresh()
         self.sb.drain(self.posted)
 
-    def names(self):
+    def sent(self):
+        """The commands that have left by now; an owed stop has not."""
         return [d["name"] for _, d in self.shared.sent]
+
+    def settle(self):
+        """Back to the event loop: owed stops go out and are answered."""
+        APP.processEvents()
+        self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+        APP.processEvents()
+
+    def names(self):
+        self.settle()
+        return self.sent()
+
+    def review(self, mode="remote", device="nitro"):
+        """A dictated draft that has just arrived, while JARVIS reads aloud."""
+        face = self.window(mode, device, speaking=False)
+        face.talkToggle("hotkey")
+        self.clock.t += 0.5
+        face.talkToggle("hotkey")
+        self.svc.transcripts = (port.Transcript("b1", "done", "merhaba dünya"),)
+        self.pull(face)
+        self.assertEqual(face._d3.state, "review")
+        self.speak(face)
+        return face
 
     def silenced(self, face, stops=1):
         self.assertEqual(face._player.state, speak_player.STOPPED)
@@ -1002,33 +1045,31 @@ class HushTest(unittest.TestCase):  # KEYHUSH1: a talk press and Esc silence JAR
             with self.subTest(act=act):
                 face = self.window(dictation=False)
                 face.talkCancel() if act == "esc" else face.talkToggle(act)
+                self.assertNotIn("speak_stop", self.sent())  # owed, not in front of the press
                 self.silenced(face)
-                self.assertEqual(self.names()[0], "speak_stop")
 
     def test_send_press_silences(self):
         for mode, device in self.MODES:
             with self.subTest(mode=mode):
-                face = self.window(mode, device, speaking=False)
-                face.talkToggle("hotkey")
+                face = self.review(mode, device)
                 self.clock.t += 0.5
+                order, stop, send = [], face._player.stop, face.send
+                face._player.stop = lambda: order.append("player") or stop()
+                face.send = lambda: order.append("send") or send()
                 face.talkToggle("hotkey")
-                self.svc.transcripts = (port.Transcript("b1", "done", "merhaba dünya"),)
-                self.pull(face)
-                self.assertEqual(face._d3.state, "review")
-                self.speak(face)
-                self.clock.t += 0.5
-                face.talkToggle("hotkey")
+                self.assertEqual(order, ["player", "send"])  # the local player is stopped first
                 self.silenced(face)
                 got = [n for n in self.names() if n in ("speak_stop", "send_text")]
-                self.assertEqual(got, ["speak_stop", "send_text"])  # silence first
+                self.assertEqual(got, ["send_text", "speak_stop"])  # the service hears of it after the press
 
     def test_start_press_silences_before_the_mic_opens(self):
         face = self.window()
         seen = []
         real = face._dict.toggle
-        face._dict.toggle = lambda source: seen.append(self.names()) or real(source)
+        face._dict.toggle = lambda source: seen.append((face._player.state, self.sent())) or real(source)
         face.talkToggle("button")
-        self.assertEqual(seen, [["speak_stop"]])
+        self.assertEqual(seen, [(speak_player.STOPPED, [])])  # the local player is stopped first
+        self.silenced(face)
         self.assertEqual(face.composer["state"], "listening")
 
     def test_esc_silences(self):
@@ -1052,7 +1093,135 @@ class HushTest(unittest.TestCase):  # KEYHUSH1: a talk press and Esc silence JAR
         self.assertEqual(predator._player.state, speak_player.PLAYING)
         predator.talkCancel()
         self.assertEqual(predator._player.state, speak_player.STOPPED)
+        self.settle()
         self.assertEqual([d for d, _ in self.shared.sent], ["nitro", "predator"])
+
+    def test_race_new_speech_on_one_device_keeps_the_stop_the_other_owes(self):  # CK10
+        predator = self.window("local", "predator")
+        nitro = self.window("remote", "nitro", shared=self.shared)
+        predator.talkToggle("hotkey")
+        nitro.talkToggle("hotkey")
+        nitro.speakEntry("e2")
+        self.settle()
+        self.assertEqual([(d, c["name"]) for d, c in self.shared.sent],
+                         [("nitro", "speak_request"), ("predator", "speak_stop")])
+
+    def test_slow_stop_does_not_delay_the_mic(self):  # KEYHUSH1FIX F1
+        for mode, device in self.MODES:
+            for seconds in (2.0, 6.0):
+                for source in ("button", "ring", "hotkey"):
+                    with self.subTest(mode=mode, seconds=seconds, source=source):
+                        face = self.window(mode, device)
+                        self.svc.stop_s = seconds
+                        self.clock.t = pressed = 50.0
+                        face.talkToggle(source)
+                        self.assertEqual(self.opened, [(pressed, [])])  # at once, no command in front of it
+                        self.assertEqual(face._player.state, speak_player.STOPPED)
+                        self.assertEqual(self.sent(), [])  # still owed when the press returns
+                        self.silenced(face)
+                        self.assertIsNot(self.svc.stop_thread, threading.main_thread())
+                        self.assertEqual((face.composer["state"], face.link), ("listening", "ok"))
+
+    def test_slow_stop_does_not_defeat_the_debounce(self):  # KEYHUSH1FIX F2
+        for mode, device in self.MODES:
+            for seconds in (0.4, 2.0, 6.0):
+                for slow in ("service", "player"):
+                    with self.subTest(mode=mode, seconds=seconds, slow=slow):
+                        face = self.review(mode, device)
+                        if slow == "service":
+                            self.svc.stop_s = seconds
+                        else:  # even a slow local stop: the press is decided on its own time
+                            stop = face._player.stop
+                            face._player.stop = lambda: setattr(self.clock, "t", self.clock.t + seconds) or stop()
+                        self.clock.t += 0.1
+                        face.talkToggle("hotkey")
+                        self.silenced(face)
+                        self.assertNotIn("send_text", self.names())
+                        self.assertEqual((face._d3.state, face._d3.ignored), ("review", 1))
+                        self.assertEqual(face.composer["text"], "merhaba dünya")
+
+    def test_slow_stop_does_not_lose_the_send(self):  # KEYHUSH1FIX F3
+        for mode, device in self.MODES:
+            for seconds in (2.0, 6.0):
+                with self.subTest(mode=mode, seconds=seconds):
+                    face = self.review(mode, device)
+                    self.svc.stop_s = seconds
+                    self.clock.t += 0.5
+                    face.talkToggle("hotkey")
+                    self.assertEqual(self.sent()[-1], "send_text")
+                    self.silenced(face)
+                    self.assertEqual((face.link, face.composer["text"]), ("ok", ""))
+
+    def test_answer_to_the_owed_stop_changes_nothing(self):  # KEYHUSH1FIX F3: slow, refused, broken or raising
+        for answer in (None, port.Refusal("busy"), "nonsense", OSError("down"), RuntimeError("down")):
+            for act in ("button", "esc"):
+                with self.subTest(answer=answer, act=act):
+                    face = self.window()
+                    self.svc.stop_s, self.svc.stop_answer = 6.0, answer
+                    before = face.link, list(face.notices)
+                    face.talkCancel() if act == "esc" else face.talkToggle(act)
+                    self.assertEqual((face.link, list(face.notices)), before)
+                    bar = face.composer
+                    self.silenced(face)
+                    self.assertEqual((face.link, list(face.notices), face.composer), (*before, bar))
+                    self.pull(face)
+                    self.silenced(face)  # and it is not repeated
+
+    def test_new_speech_drops_the_owed_stop(self):  # KEYHUSH1FIX
+        for act in ("button", "hotkey", "esc"):
+            for queued in (False, True):  # True: the stop already waits for a busy worker
+                with self.subTest(act=act, queued=queued):
+                    pool, gate = QThreadPool.globalInstance(), threading.Event()
+                    self.addCleanup(gate.set)
+                    self.addCleanup(pool.setMaxThreadCount, pool.maxThreadCount())
+                    face = self.window()
+                    if queued:
+                        pool.setMaxThreadCount(1)
+                        pool.start(lambda: gate.wait(5))
+                    face.talkCancel() if act == "esc" else face.talkToggle(act)
+                    if queued:
+                        APP.processEvents()
+                    face.speakEntry("e2")
+                    gate.set()
+                    self.assertEqual(self.names(), ["speak_request"])
+
+    def test_refused_new_speech_keeps_the_owed_stop(self):  # KEYHUSH1FIX: no speak_request went out
+        face = self.window()
+        face.talkCancel()
+        face.speakEntry("nope")
+        self.assertEqual(self.names(), ["speak_stop"])
+
+    def test_owed_stop_goes_to_the_service_that_was_reading(self):  # KEYHUSH1FIX
+        face = self.window()
+        face.talkCancel()
+        face._service = self.sb.Device(self.shared, "predator")
+        self.settle()
+        self.assertEqual([(d, c["name"]) for d, c in self.shared.sent], [("nitro", "speak_stop")])
+
+    def test_press_without_a_link_stops_the_player_only(self):  # KEYHUSH1FIX: Sustur's own gates
+        for link in ("connecting", "unreachable"):
+            with self.subTest(link=link):
+                face = self.window()
+                face._link = link
+                face.talkCancel()
+                self.silenced(face, stops=0)
+
+    def test_pieces_that_arrive_before_the_stop_left_stay_unplayed(self):  # KEYHUSH1FIX
+        face = self.window()
+        face.talkToggle("button")
+        played = len(face.factory.calls)
+        self.shared.speech["nitro"] = self.sb.speech(ready=3)
+        self.pull(face)
+        self.assertEqual((self.sent(), len(face.factory.calls)), ([], played))
+        self.assertEqual(face._player.state, speak_player.STOPPED)
+
+    def test_esc_while_reading_keeps_an_edited_draft_in_edit(self):  # KEYHUSH1FIX F4: Esc now reaches this state
+        face = self.review()
+        face.textEdited("merhaba dünyam")
+        self.assertEqual(face._d3.state, "edit")
+        face.talkCancel()
+        self.silenced(face)
+        self.assertEqual((face._d3.state, face.composer["text"]), ("edit", "merhaba dünyam"))
 
 
 if __name__ == "__main__":

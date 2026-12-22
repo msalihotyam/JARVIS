@@ -15,6 +15,11 @@ Item {
     readonly property bool listening: phase === "listening"
     readonly property bool transcribing: phase === "transcribing"
     readonly property bool reviewing: c.dictStep === "review"
+    // KEYHUSH1FIX: the ring's dock holds a second Composer in this window, and two enabled Esc shortcuts fire neither:
+    // the shown one takes Esc; in the ring this hidden bar takes it only while the dock has no box (RingDock.composerOpen).
+    // "bar.": an element below has the id transcribing, which hides the property of that name
+    readonly property bool takesEsc: visible || (variant !== "mini" && given === "" && !bar.listening && !bar.transcribing
+                                                 && phase !== "understood")
     readonly property bool still: t.motion_medium === 0
     // FACECILA11: hover fades with motion_fast on the token curve; reduced motion makes it 0
     readonly property int motionMs: t.motion_fast
@@ -41,7 +46,8 @@ Item {
         sequence: "Esc"
         context: Qt.WindowShortcut
         autoRepeat: false
-        enabled: bar.c.dictStep === "recording" || bar.c.dictStep === "transcribing" || bar.reviewing
+        enabled: bar.takesEsc && (bar.c.dictStep === "recording" || bar.c.dictStep === "transcribing" || bar.reviewing
+                                  || face.speaking === true)
         onActivated: face.talkCancel()
     }
 
