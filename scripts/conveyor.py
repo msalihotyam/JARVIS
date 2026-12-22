@@ -8450,7 +8450,7 @@ class Conveyor:
             v, fallback = prescreen.run_tier(spec, report or "", "\n".join(stat), "chain_verify: ok", tier=s.get("tier"),
                                              send=lambda req: conveyor_api.send(
                                                  prescreen.ENVELOPE, req.model, req.system, list(req.messages), req.max_tokens),
-                                             ledger=Ledger(), budget_error=conveyor_api.ApiRefused)
+                                             ledger=Ledger(), budget_error=conveyor_api.ApiRefused, files=s.get("files"))
             if fallback is not None:
                 self.event("prescreen_fallback", src=src, model=prescreen.MODEL, reason=fallback)
         except Exception:  # noqa: BLE001 - any fault is Skipped("error") and the review starts
