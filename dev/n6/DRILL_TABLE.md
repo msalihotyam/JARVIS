@@ -48,7 +48,9 @@ begin, k catch-all, l begin baseline, m finished type, n started stays started.
 
 DT01: N6 is not ticked after the flip (43739dd:546-548), so the drilled slice
 stays deps started; its done record is its lane finished true with a GOOD
-status. A slice with deps done and no lane was finished by N6.
+status. A slice with deps done and no lane was finished by N6. A slice that is no
+longer in deps.json at end, or a GOOD finish on a lane without an id, proves
+nothing (DT21).
 
 DT02: a BAD verdict is lost even when the lane is still in lanes.json and even
 for the drilled slice (CLREV and CDX F1). Deps done with a BAD lane is DT11.
@@ -68,10 +70,15 @@ parsed with an object_pairs_hook that refuses a duplicate key (F6).
 
 DT09: a well-formed started marker for a slice outside the begin baseline is
 uncounted work, so it is NOT_YET (fail closed); the drill window must start
-nothing outside the baseline.
+nothing outside the baseline. A begin marker that is gone at end is NOT_YET too:
+the conveyor deletes no marker, so the end list is not the whole list.
 
 DT13: a slice finished before begin is not counted; it adds neither lost nor
 doubled. A new start, claim or epoch after begin falls to DT06 or DT07.
+A pending or started slice whose lane had already finished at begin proves
+nothing either: DT01 and DT02 count only a finish that is new since begin (the
+begin lane was still running, or the end lane has another id), otherwise DT21.
+A begin lane whose finished is neither true nor false counts as finished here.
 
 DT14, DT15: an empty baseline hides every loss (F9); finished "true" or 1 is
 not True (F11).
@@ -87,19 +94,52 @@ not True (F11).
 
 ## What begin refuses beyond the table
 
-A state that the end could never judge is refused before anything is written:
+A state that the end could never judge is refused before the begin record is
+written (only the lock file of the run comes and goes):
 
-- an N6 slice that is pending in deps.json and held in backlog.json, or that is
-  pending or started and whose lane already ended without a good verdict (the
-  message names them);
+- an N6 slice that the end could never count (the message names them): pending
+  in deps.json and held in backlog.json; pending or started with a lane that has
+  already finished, or whose finished is neither true nor false; pending while scripts/conveyor.py has no N6_OFF_STARTS that
+  is exactly True, because nothing starts it after the flip (a started slice
+  needs no start path); named by lease.json but not in deps.json;
 - a deps/lane contradiction that is already there (DT11);
 - build/conveyor/PAUSE: N6 does nothing under it;
 - a begin record over the 1 MiB that --end reads.
 
-DT16: the switch is build/n6/LIMITED_ON alone. A PAUSE is not a flip.
+DT16: the switch is build/n6/LIMITED_ON alone, and only a LIMITED_ON confirmed
+absent is the flip. One that is still there with a refused or unreadable gate
+reads as "unknown" and proves nothing. A PAUSE is not a flip.
 DT19: compares what the table judges (lane id, finished, verdict). A poll that
 only rewrites updated_at between the two reads is no difference.
 Size caps: 64 MiB for backlog.json and lanes.json, 1 MiB for every other record.
+
+## One snapshot, one run at a time
+
+The live state that is judged, and that the begin checks read, comes from one
+snapshot, taken once. PAUSE, N6_OFF_STARTS and the begin record are read beside
+it under the same lock.
+begin and end each hold build/n6/fallback_drill.lock (pid and time inside) over
+snapshot, judge and publish; a second run is refused and names the holder. A
+stale lock is never removed by itself: check that the pid is gone, then delete
+the file by hand. Deleting the lock of a live run lets a second run in.
+
+## What each fact proves
+
+Only a proven fact counts; everything else is NOT_YET at end or a refusal at
+begin. Invalid is broken JSON or a shape that the file's writer never writes.
+Tests: DrillFactTests in tests/test_n6_fallback_drill.py, one per cell.
+
+fact | absent | unreadable or invalid | names a slice outside the baseline
+--- | --- | --- | ---
+switch (LIMITED_ON) | end: the flip, its only proof; begin refuses | DT16 (refused or unreadable gate, signoff gone); begin refuses | names no slice
+deps.json | DT12; begin refuses | DT12; begin refuses | own row, DT21
+lanes.json | DT12; begin refuses | DT12, torn between the two reads DT19; begin refuses | own row, DT09
+backlog.json | DT12; begin refuses | DT12; begin refuses | lists every slice, proves nothing about one
+claim.json | end: settled, normal; begin refuses (DT17) | DT12; begin refuses | own row, DT21, or DT06 with two epochs (a proven double start, FAIL); begin refuses (DT17)
+lease.json | DT12; begin refuses | DT12; begin refuses | own row as claim.json (the conveyor's own manager lease is no slice); begin refuses
+claim_result.json | DT18 unless deps.json says done or blocked; begin refuses (DT17) | DT12; begin refuses | own row, DT21; begin refuses (DT17)
+started markers | DT20; begin refuses | DT09 (malformed name, a begin marker gone), DT12 (an entry that is not a file); begin refuses | DT09
+begin record | end refuses | end refuses; a malformed baseline inside it is DT21 | end refuses (another drill's record)
 
 ## Keeping foreign starts out of the window
 
@@ -107,3 +147,7 @@ A lane started between begin and end for a slice outside the baseline, a review
 lane too, ends in NOT_YET (DT09). To avoid it: begin, flip, wait until every
 pending baseline slice has started, then set build/conveyor/PAUSE. Set earlier,
 PAUSE also keeps those pending slices from starting.
+
+The drilled slice must still be running when the switch goes off. The time of
+the flip is not recorded: a finish between begin and the flip also counts as
+DT01, and end cannot tell the two apart. Check the lane before the flip.

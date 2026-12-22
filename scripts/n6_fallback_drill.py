@@ -7,13 +7,14 @@ The live build/n6/LIMITED_ON, build/conveyor and every real lane are never touch
 
   python scripts/n6_fallback_drill.py   runs both modes in fresh temp dirs, prints the receipt
   python scripts/n6_fallback_drill.py --live --slice <id> --begin|--end   K260-3: the live observer, an engine
-      over dev/n6/DRILL_TABLE.md; it reads the checkout and writes only build/n6/drill_live/ and, on PASS,
-      build/n6/fallback_drill.json. It never creates or removes LIMITED_ON, a switch or a lease file.
+      over dev/n6/DRILL_TABLE.md; it reads the checkout and writes only build/n6/drill_live/, on PASS
+      build/n6/fallback_drill.json, and while it runs its lock build/n6/fallback_drill.lock. It never creates or removes LIMITED_ON, a switch or a lease file.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -24,7 +25,9 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,7 +45,7 @@ if "n6_limited_run" not in sys.modules:  # dataclasses resolves annotations thro
 lr = sys.modules["n6_limited_run"]
 
 MARKER = ".n6drill"
-T0, TTL = 1_800_000_000.0, 600.0  # synthetic clock: the drill never reads the wall clock
+T0, TTL = 1_800_000_000.0, 600.0  # synthetic clock: only the live lock's "at" is wall time
 # The conveyor's protected_path + PROTECTED_FILES (scripts/conveyor.py), not imported: a lane there is protected-range.
 PROTECTED = (".github/workflows/", ".claude/", "data/", "dev/dashboard/")
 PROTECTED_FILES = {"scripts/conveyor.py", "scripts/test_parallel.py", "scripts/ci.ps1", "scripts/quality.ps1"}
@@ -469,7 +472,8 @@ def _deps(raw) -> dict | None:
     out = {}
     for e in raw["backlog"]:
         try:
-            n6_deps._entry(e)  # the store's own entry check (keys, types, sha)
+            if n6_deps._entry(e) is None:  # the store's own entry check (keys, types, sha)
+                return None
         except Exception:  # any refusal is an unreadable record: fail closed
             return None
         if not isinstance(e, dict) or not isinstance(e.get("id"), str) or e["id"] in out \
@@ -502,18 +506,21 @@ def _held_rec(raw, last: str):
     if not (isinstance(raw, dict) and isinstance(raw.get("slice_id"), str) and type(raw.get("epoch")) is int
             and isinstance(raw.get(last), str)):
         return False
+    if last == "state" and raw[last] not in ("started", "refused", ""):  # the conveyor writes two; "" is DT10
+        return False
     return {"slice_id": raw["slice_id"], "epoch": raw["epoch"], last: raw[last]}
 
 
-def live_snap(root: Path) -> dict:
-    """The live state as one engine snapshot (n6_drill_table.SNAP_KEYS); what it cannot read is named, never guessed."""
+def live_snap(root: Path) -> tuple:
+    """(snapshot, backlog, lanes): the live state read once, as one engine snapshot (n6_drill_table.SNAP_KEYS) and the
+    two raw records it was built from, for live_preflight. What is absent or unreadable is named, never guessed."""
     n6, conv = root / "build" / "n6", root / "build" / "conveyor"
     bad: list[str] = []
     dangling: list[str] = []
 
-    def get(p: Path) -> object:
+    def get(p: Path, must: bool = True) -> object:
         value, err = read_json(p)
-        if err:
+        if err or (must and value is None):  # these files are never deleted: absent is a lost record, not "none"
             (dangling if err == "dangling" else bad).append(p.name)
         return value
 
@@ -521,44 +528,54 @@ def live_snap(root: Path) -> dict:
     deps = _deps(raw)
     if raw is not None and deps is None:
         bad.append("deps.json")
+    backlog = get(conv / "backlog.json")
+    rows = backlog.get("slices") if isinstance(backlog, dict) else None
+    if backlog is not None and not (isinstance(rows, list) and rows and all(
+            isinstance(s, dict) and isinstance(s.get("id"), str) for s in rows)):
+        bad.append("backlog.json")
     # DT19: two reads in one snapshot must agree on what the table judges; a poll rewrites updated_at all the time
     raw1, raw2 = get(conv / "lanes.json"), get(conv / "lanes.json")
     lanes, again = _lanes(raw1), _lanes(raw2)
     if (raw1 is not None and lanes is None) or (raw2 is not None and again is None):
         bad.append("lanes.json")
     started = _real(root) / "build" / "conveyor" / "inbox" / "started"
+    markers = []
     try:
-        markers = sorted(os.listdir(started))
+        with os.scandir(started) as it:
+            entries = sorted((e.name, e.is_file(follow_symlinks=False)) for e in it)
+        markers = [name for name, _ in entries]
+        if not all(plain for _, plain in entries):  # the conveyor writes files only
+            bad.append("inbox/started")
     except FileNotFoundError:  # missing or dangling: an anomaly, never "no markers"
-        markers = []
         dangling.append("inbox/started")
     except OSError:
-        markers = []
         bad.append("inbox/started")
     if _real(started) != started:  # a redirected dir hides the markers the conveyor wrote
         dangling.append("inbox/started")
     held = {}
     for key, name, last in (("claim", "claim.json", "owner"), ("lease", "lease.json", "owner"),
                             ("result", "claim_result.json", "state")):
-        held[key] = _held_rec(get(n6 / name), last)
+        rec = get(n6 / name, must=key == "lease")  # a settled slice drops claim and result
+        held[key] = _held_rec(rec, last)
+        if key == "lease" and rec is not None and n6_lease._valid(rec) is None:  # the store's own lease check
+            held[key] = False
         if held[key] is False:
             bad.append(name)
             held[key] = None
-    get(n6 / "LIMITED_ON")  # DT12 only: a switch record that cannot be read proves nothing
-    # the switch itself: lr.switch_on is off under PAUSE too, and a pause is no flip to the conveyor (DT16)
-    return {"switch": "N6" if lr.n6_gate.limited_gate(root).on else "conveyor", "deps": deps, "lanes": lanes, "markers": markers,
-            **held, "unreadable": sorted(set(bad)), "lanes_differ": lanes != again, "dangling": sorted(set(dangling)),
-            "escapes": not all(_inside(root, p) for p in (n6, conv, n6 / "drill_live", conv / "inbox" / "started"))}
+    gone = get(n6 / "LIMITED_ON", must=False) is None and "LIMITED_ON" not in (*bad, *dangling)
+    # only a LIMITED_ON that is confirmed absent is the flip; one there with a refused gate proves nothing (DT16).
+    # lr.switch_on is off under PAUSE too, and a pause is no flip to the conveyor
+    switch = "N6" if lr.n6_gate.limited_gate(root).on else "conveyor" if gone else "unknown"
+    return ({"switch": switch, "deps": deps, "lanes": lanes, "markers": markers,
+             **held, "unreadable": sorted(set(bad)), "lanes_differ": lanes != again, "dangling": sorted(set(dangling)),
+             "escapes": not all(_inside(root, p) for p in (n6, conv, n6 / "drill_live", conv / "inbox" / "started"))},
+            backlog, raw1)
 
 
-def live_preflight(root: Path) -> dict:
-    """Drill.preflight on the checkout: refuse while any lane not finished true is not T1 or touches a protected path.
-    Returns the backlog rows by id."""
-    conv = root / "build" / "conveyor"
-    backlog, e1 = read_json(conv / "backlog.json")
-    lanes, e2 = read_json(conv / "lanes.json")
-    if e1 or e2 or not isinstance(backlog, dict) or not isinstance(backlog.get("slices"), list) \
-            or not isinstance(lanes, dict):
+def live_preflight(backlog, lanes) -> dict:
+    """Drill.preflight on the records live_snap read: refuse while any lane not finished true is not T1 or touches a
+    protected path. Returns the backlog rows by id."""
+    if not isinstance(backlog, dict) or not isinstance(backlog.get("slices"), list) or not isinstance(lanes, dict):
         raise DrillRefused("backlog.json or lanes.json missing or unreadable")
     by_id = {s["id"]: s for s in reversed(backlog["slices"]) if isinstance(s, dict) and isinstance(s.get("id"), str)}
     for sid, ln in lanes.items():
@@ -575,15 +592,35 @@ def live_preflight(root: Path) -> dict:
     return by_id
 
 
+def _off_starts() -> bool:
+    """Whether scripts/conveyor.py says that it starts a pending N6 slice once the switch is off."""
+    # shortcut: this is the code beside this script, not the running conveyor; compare versions if the two can differ
+    try:
+        return getattr(importlib.import_module("scripts.conveyor"), "N6_OFF_STARTS", None) is True
+    except Exception:  # a conveyor that does not import starts nothing: fail closed
+        return False
+
+
+def _named(snap: dict) -> set:
+    """The slice ids that claim, lease and claim_result name. The conveyor's own manager lease names no slice."""
+    return {v["slice_id"] for k in ("claim", "lease", "result") if (v := snap[k]) is not None
+            and not (k == "lease" and v["owner"] == "conveyor" and v["slice_id"] == "manager")}
+
+
 def _never_counted(rows: dict, before: dict) -> list:
     """Baseline slices (the drilled one is DT17 by then) that can only end NOT_YET, or as a loss the drill did not cause."""
-    out = []
+    out = [f"{s} (held, but not in deps.json)" for s in sorted(_named(before) - set(before["deps"]))]
+    starts = "pending" not in before["deps"].values() or _off_starts()
     for s, state in before["deps"].items():
         ln = (before["lanes"] or {}).get(s)
         if state == "pending" and rows.get(s, {}).get("held"):
             out.append(f"{s} (pending and held)")
-        elif state in ("pending", "started") and ln and ln["fin"] == "true" and ln["verdict"] != "good":
-            out.append(f"{s} ({state}, its lane ended without a good verdict)")
+        elif state in ("pending", "started") and ln and ln["fin"] == "true":
+            out.append(f"{s} ({state}, its lane had already finished)")
+        elif state in ("pending", "started") and ln and ln["fin"] == "other":
+            out.append(f"{s} ({state}, its lane's finished is neither true nor false)")
+        elif state == "pending" and not starts:
+            out.append(f"{s} (pending, and scripts/conveyor.py has no N6_OFF_STARTS = True: nothing starts it after the flip)")
     return out
 
 
@@ -596,6 +633,54 @@ def _out(root: Path, sid: str) -> Path:
     return out
 
 
+def _link_new(path: Path, obj: dict) -> None:
+    """Create path with its whole content in one step; FileExistsError when anything is there."""
+    # once linked the record is published: a failed cleanup must not report it as failed
+    with tempfile.TemporaryDirectory(dir=path.parent, ignore_cleanup_errors=True) as tmp:
+        lr._put(Path(tmp) / path.name, obj)
+        os.link(Path(tmp) / path.name, path)
+
+
+def _utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _unlock(lock: Path, mine: dict) -> None:
+    """Remove our own lock and never another run's. It must not raise: the verdict is already published."""
+    for _ in range(20):  # Windows refuses the delete while a refused run still reads the file
+        held, err = read_json(lock)
+        if not err and held != mine:
+            return
+        if not err:
+            try:
+                os.unlink(lock)
+                return
+            except OSError:
+                pass
+        time.sleep(0.05)
+    print(f"{lock} could not be removed: delete it by hand", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def _locked(root: Path):
+    """One live begin or end at a time, whatever the slice: they share the state they judge and the receipt."""
+    lock = root / "build" / "n6" / "fallback_drill.lock"
+    mine = {"pid": os.getpid(), "at": _utc(), "token": secrets.token_hex(16)}
+    try:
+        _link_new(lock, mine)
+    except FileExistsError:
+        held, _ = read_json(lock)
+        held = held if isinstance(held, dict) else {}
+        raise DrillRefused(f"{lock} exists: a drill run holds it (pid {held.get('pid')!r:.20}, since "
+                           f"{held.get('at')!r:.30}); delete it by hand only when that process is gone") from None
+    except OSError as e:
+        raise DrillRefused(f"cannot take {lock}: {e}") from None
+    try:
+        yield
+    finally:
+        _unlock(lock, mine)
+
+
 def _publish(root: Path, sid: str, path: Path, obj: dict, new: bool = False) -> None:
     """Write one drill record; drill_live is checked again right before the write. new: never replace a record."""
     # shortcut: a swap between the last check and the write still redirects it; closing that needs no-follow handles
@@ -604,26 +689,27 @@ def _publish(root: Path, sid: str, path: Path, obj: dict, new: bool = False) -> 
     if not new:
         lr._put(path, obj)
         return
-    # once linked the record is published: a failed cleanup must not report the begin as failed
-    with tempfile.TemporaryDirectory(dir=path.parent, ignore_cleanup_errors=True) as tmp:
-        lr._put(Path(tmp) / path.name, obj)
-        try:
-            os.link(Path(tmp) / path.name, path)
-        except FileExistsError:
-            raise DrillRefused(f"{path.name} exists: a drill of {sid} already began") from None
+    try:
+        _link_new(path, obj)
+    except FileExistsError:
+        raise DrillRefused(f"{path.name} exists: a drill of {sid} already began") from None
 
 
 def live_begin(root: Path | str, sid: str) -> dict:
     """K260-3 begin, before the flip: preflight, refuse unless N6 holds the drilled slice, snapshot to drill_live."""
     root = _real(root)
     out = _out(root, sid)
-    path = out / f"{sid}.begin.json"
+    with _locked(root):
+        return _begin(root, sid, out / f"{sid}.begin.json")
+
+
+def _begin(root: Path, sid: str, path: Path) -> dict:
     if os.path.lexists(path):
         raise DrillRefused(f"{path.name} exists: a drill of {sid} already began")
-    rows = live_preflight(root)
+    before, backlog, lanes = live_snap(root)
+    rows = live_preflight(backlog, lanes)
     if os.path.lexists(root / "build" / "conveyor" / "PAUSE"):
         raise DrillRefused("build/conveyor/PAUSE is there: N6 does nothing under it, so no drill begins; remove it")
-    before = live_snap(root)
     refuse = sorted(BEGIN_REFUSE.intersection(table.classify(
         {"sid": sid, "drilled": True, "begin": before, "end": before})))
     if before["switch"] != "N6" or refuse:
@@ -645,14 +731,22 @@ def live_end(root: Path | str, sid: str) -> dict:
     receipt. NOT_YET leaves it; anything but PASS is kept under drill_live."""
     root = _real(root)
     out = _out(root, sid)
+    with _locked(root):
+        return _end(root, sid, out)
+
+
+def _end(root: Path, sid: str, out: Path) -> dict:
     rec, err = read_json(out / f"{sid}.begin.json")
     if err or not isinstance(rec, dict) or rec.get("kind") != "live_begin" or rec.get("slice_id") != sid \
             or rec.get("root") != str(root):
         raise DrillRefused(f"no usable begin record for {sid} ({err or 'missing or foreign'})")
-    before, after = rec.get("before"), live_snap(root)
-    base = before.get("deps") if isinstance(before, dict) else None
-    rows = {s: table.classify({"sid": s, "drilled": s == sid, "begin": before, "end": after})
-            for s in sorted({*(base if isinstance(base, dict) else {}), sid})}
+    before, after = rec.get("before"), live_snap(root)[0]
+    ids = {sid}
+    if table._snap_ok(before):  # a malformed one is DT21 for any slice
+        base, old = before["deps"] or {}, before["lanes"] or {}
+        ids |= {*base, *(after["deps"] or {}), *_named(before), *_named(after)}
+        ids |= {k for k, ln in (after["lanes"] or {}).items() if k not in old or (k not in base and ln["id"] != old[k]["id"])}
+    rows = {s: table.classify({"sid": s, "drilled": s == sid, "begin": before, "end": after}) for s in sorted(ids)}
     found = [table.outcomes(ids) for ids in rows.values()]
     verdict = table.overall(o for f in found for o in f)
     counted = verdict in ("PASS", "FAIL")  # NOT_YET proves nothing: no count

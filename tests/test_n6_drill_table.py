@@ -278,6 +278,15 @@ class DrillTableMarkerTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual("DT07" in table.classify(rec), doubled)
 
+    def test_f7_a_finish_that_begin_already_held_proves_nothing(self):
+        for verdict, row in (("good", "DT01"), ("bad", "DT02")):
+            done = self.lane("a", "true", verdict)
+            with self.subTest(verdict=verdict):
+                self.assertEqual(table.classify(self.rec(lanes=(done, done))), ["DT21"])
+                self.assertNotIn(row, table.classify(self.rec(lanes=(self.lane("a", "other", verdict), done))))
+                self.assertIn(row, table.classify(self.rec(lanes=(self.lane("a"), done))))
+                self.assertIn(row, table.classify(self.rec(lanes=(self.lane("b", "true", verdict), done))))
+
     def test_an_unmarked_lane_change_is_not_yet(self):
         a, b, old = self.lane("a"), self.lane("b", "true", "good"), [f"{self.M}S1.md"]
         running = self.lane("b", "missing")  # the conveyor writes finished only once a lane is done

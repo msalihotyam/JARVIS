@@ -113,7 +113,7 @@ def _lane_ok(k, v) -> bool:
 
 
 def _snap_ok(s) -> bool:
-    if not isinstance(s, dict) or set(s) != SNAP_KEYS or s["switch"] not in ("N6", "conveyor"):
+    if not isinstance(s, dict) or set(s) != SNAP_KEYS or s["switch"] not in ("N6", "conveyor", "unknown"):
         return False
     deps, lanes = s["deps"], s["lanes"]
     if deps is not None and not (isinstance(deps, dict)
@@ -172,18 +172,26 @@ def _open(rec) -> bool:
     return _dep(rec["begin"], rec["sid"]) in ("pending", "started")
 
 
+def _fresh(rec) -> bool:
+    """False when the begin lane had already finished: only a lane with another id proves anything new since begin."""
+    old, ln = _lane(rec["begin"], rec["sid"]), _lane(rec["end"], rec["sid"])
+    return (old is None or old["fin"] in ("false", "missing")  # any other value may be a finish: not proven open
+            or (ln is not None and isinstance(ln["id"], str) and ln["id"] != old["id"]))
+
+
 @_pred("DT01")
 def _dt01(rec) -> bool:
-    ln, held = _lane(rec["end"], rec["sid"]), _held_by(rec)
-    return (_open(rec) and (_dep(rec["end"], rec["sid"]) == "done" or _done_lane(ln))
-            and (ln is None or _done_lane(ln)) and len({v["epoch"] for v in held}) <= 1
+    ln, held, dep = _lane(rec["end"], rec["sid"]), _held_by(rec), _dep(rec["end"], rec["sid"])
+    return (_open(rec) and _fresh(rec) and dep is not None and (dep == "done" or _done_lane(ln))
+            and (ln is None or (_done_lane(ln) and bool(ln["id"]))) and len({v["epoch"] for v in held}) <= 1
             and len({v["owner"] for v in held if "owner" in v}) <= 1)
 
 
 @_pred("DT02")
 def _dt02(rec) -> bool:
     dep = _dep(rec["end"], rec["sid"])
-    return _open(rec) and (dep == "blocked" or (_done_lane(_lane(rec["end"], rec["sid"]), "bad") and dep != "done"))
+    return _open(rec) and _fresh(rec) and (
+        dep == "blocked" or (_done_lane(_lane(rec["end"], rec["sid"]), "bad") and dep != "done"))
 
 
 @_pred("DT03")
@@ -231,6 +239,8 @@ def _dt09(rec) -> bool:
     base = rec["begin"]["deps"] or {}
     if any(not MARKER_RE.fullmatch(n) for s in ("begin", "end") for n in rec[s]["markers"]):
         return True
+    if not set(rec["begin"]["markers"]) <= set(rec["end"]["markers"]):
+        return True  # the conveyor deletes no marker: one that is gone means the end list is not the whole list
     if any(MARKER_RE.fullmatch(n).group(1) not in base for n in _new(rec)):
         return True
     b, e = _lane(rec["begin"], rec["sid"]), _lane(rec["end"], rec["sid"])
