@@ -8,6 +8,7 @@ inside a merged range cannot be written. Where the real library is installed eve
 import ast
 import datetime
 import io
+import itertools
 import os
 import tempfile
 import types
@@ -320,6 +321,34 @@ class RefusalTests(unittest.TestCase):
                 self.assertEqual(apply_steps(wb, [add("Yeni")]), Refused("bad_input:workbook"))
                 self.assertEqual(wb.sheetnames, ["Satış"])
 
+    def test_workbook_loaded_without_formulas_refused(self):
+        wb = filled()
+        wb.data_only = True
+        self.assertEqual(apply_steps(wb, [put()]), Refused("bad_input:workbook"))
+        wb.data_only = False
+        self.assertEqual(apply_steps(wb, [put()]), Edited(1))
+
+    def formatted(self, number_format, count=1):
+        wb = filled()
+        for column in range(1, count + 1):
+            wb.worksheets[0].cell(row=4, column=column).number_format = number_format
+        return wb
+
+    def test_too_long_number_format_refused(self):
+        for text in ("0" * 256, "[" * 10_000, "yyyy" + " " * 252):
+            with self.subTest(text=text[:5]):
+                self.refused("number_format_too_long", put("A4", 4_000_000), make=lambda: self.formatted(text))
+                self.refused("number_format_too_long", append([[4_000_000]]), make=lambda: self.formatted(text))
+        self.assertEqual(apply_steps(self.formatted("0" * 255), [put("A4", 4_000_000)]), Edited(1))
+        self.refused("number_outside_dates", put("A4", 4_000_000), make=lambda: self.formatted("y" + "0" * 254))
+
+    def test_each_number_format_is_classified_once(self):
+        wb = self.formatted("0.00", 150)
+        wb.worksheets[0].cell(row=4, column=150).number_format = "0.000"
+        with mock.patch.object(xlsx_edit, "_is_date_format", wraps=xlsx_edit._is_date_format) as classify:
+            self.assertEqual(apply_steps(wb, [append([[4_000_000] * 150]), put("A4", 4_000_001)]), Edited(2))
+        self.assertEqual([call.args[0] for call in classify.call_args_list], ["0.00", "0.000"])
+
     def test_broken_write_is_a_typed_refusal_without_detail(self):
         wb = filled()
         with mock.patch.object(FakeSheet, "cell", side_effect=RuntimeError("gizli metin")):
@@ -424,6 +453,12 @@ class EditTests(unittest.TestCase):
             ([put("A3", None), put("B3", None), put("C3", None)], 3),
             ([put("A3", None), put("B3", None)], 4),
             ([append([["x"], [None]])], 6),  # an appended blank row keeps its place
+            ([append([["x"]]), put("A4", None)], 4),  # an appended row that is cleared again does not
+            ([append([["x"], ["y"]]), put("A5", None)], 5),
+            ([append([["x", "y"]]), put("A4", None)], 5),
+            ([append([["x"], [None, None]]), put("A4", None)], 6),
+            ([append([[None], ["x"]]), put("A5", None)], 5),
+            ([append([[None]]), append([["x"]]), put("A5", None)], 5),
         ]
         for factory in FACTORIES:
             for steps, row in cases:
@@ -550,6 +585,35 @@ class ReloadTests(unittest.TestCase):
         wb.active["A1"] = ArrayFormula("A1:A2 C1", "=1")
         self.assertEqual(apply_steps(wb, [put("B9", sheet="Sheet")]), Refused("bad_input:workbook"))
 
+    def test_reversed_range_refused(self):
+        for ref in ("B2:A1", "A2:A1", "B1:A1", "B1:A2", "A2:B1", "$B$2:$A$1", "AA1:Z1", "A10:A9"):
+            with self.subTest(ref=ref):
+                wb = openpyxl.Workbook()
+                wb.active["A1"] = ArrayFormula(ref, "=1")
+                self.assertEqual(apply_steps(wb, [put("B2", sheet="Sheet")]), Refused("bad_input:workbook"))
+                self.assertIsNone(wb.active["B2"].value)
+        wb = self.table()
+        wb.active.tables["T1"].ref = "B3:A1"
+        self.assertEqual(apply_steps(wb, [put("D9")]), Refused("bad_input:workbook"))
+
+    def test_workbook_loaded_with_values_only_refused(self):
+        data = io.BytesIO()
+        filled(openpyxl.Workbook).save(data)
+        wb = openpyxl.load_workbook(data, data_only=True)
+        self.assertEqual(apply_steps(wb, [put("B2", 7)]), Refused("bad_input:workbook"))
+        self.assertEqual(wb.active["B2"].value, 2)
+        wb = openpyxl.load_workbook(data)
+        self.assertEqual(apply_steps(wb, [put("B2", 7)]), Edited(1))
+        self.assertEqual(self.reload(wb).active["C2"].value, "=B2*10")
+
+    def test_date_format_answer_equals_the_library(self):
+        parts = ['"', "[", "]", "h", "d", "0", "\\", "_", ";", "\n", "[h]", "[Red]"]
+        for size in range(5):
+            for chosen in itertools.product(parts, repeat=size):
+                text = "".join(chosen)
+                if xlsx_edit._is_date_format(text) != openpyxl.styles.numbers.is_date_format(text):
+                    self.fail(repr(text))
+
     def test_hyperlink_goes_with_the_old_value(self):
         def fill(ws):
             for ref in ("A1", "A2", "A3"):
@@ -597,6 +661,10 @@ class ReloadTests(unittest.TestCase):
                 for value, year in ((last, 9999), (-693_593, 5 if epoch else 1)):
                     self.assertEqual(apply_steps(wb, [put("A1", value)]), Edited(1))
                     self.assertEqual(self.reload(wb).active["A1"].value.year, year)
+                for part in (0.5, 0.99999, 0.99999998):
+                    self.assertEqual(apply_steps(wb, [put("A1", last + part)]), Edited(1))
+                    self.assertEqual(self.reload(wb).active["A1"].value.date(), datetime.date(9999, 12, 31))
+                self.refused("number_outside_dates", make("yyyy-mm-dd", epoch), put("A1", last + 0.999999999))
         self.assertEqual(apply_steps(make("yyyy-mm-dd"), [put("A1", "4000000"), put("A1", True), put("A1", None)]), Edited(3))
 
     def test_streaming_workbooks_refused(self):

@@ -1,7 +1,7 @@
 """Apply edit steps to a workbook object that the caller hands in (V2 AC5, slice XLSXEDIT1).
 
 Pure: no library import, no file, no network, no log. Of the workbook only create_sheet, sheetnames,
-worksheets, read_only, write_only and epoch are used; of a sheet title, cell, merged_cells, tables and
+worksheets, read_only, write_only, data_only and epoch are used; of a sheet title, cell, merged_cells, tables and
 _cells. _cells is private, but it is the only way to look at the cells of a sheet without creating new
 ones; a sheet without it (streaming modes) is refused.
 
@@ -12,9 +12,10 @@ A step is one plain dict with exactly these keys:
 A value is None, bool, int, float or str. Text is always stored as text, also when it starts with "=".
 Later steps see earlier ones: a sheet that was just added can be filled in the same call.
 A written or cleared cell keeps its format and loses its hyperlink.
-Refused because the file would contradict itself: a cell inside a merged range, inside the range of an
-array formula or data table, or in the header or totals row of a table; and a number that is no date in
-a cell with a date format.
+Refused because the file would contradict itself: a cell of a merged range other than its top left one, any
+cell of an array formula or data table that covers more than one cell, a cell in the header or totals row
+of a table; and a number that is no date in a cell with a date format. The top left cell of a merged range
+and an array formula or data table of a single cell can be written.
 
 apply_steps() never raises. Every step is checked before the first one is applied, so a refusal leaves
 the workbook as it was. The one exception is EDIT_FAILED: the workbook object itself broke while it was
@@ -38,6 +39,8 @@ MAX_FLOAT = 9.99999999999999e307
 MIN_DATE = -693_593  # 0001-01-01 as a day number
 MAX_DATE = 2_958_465  # 9999-12-31 as a day number, 1900 date system
 DATE_SHIFT = 1_462  # days between the 1900 and the 1904 date system
+DAY_END = 1 - 1 / 86_400_000  # part of the last day that is accepted; its last millisecond may round up to year 10000
+MAX_FORMAT = 255  # longest number format Excel knows
 
 BAD_WORKBOOK = "bad_input:workbook"
 BAD_STEPS = "bad_input:steps"
@@ -53,6 +56,7 @@ MERGED_CELL = "merged_cell"
 ARRAY_FORMULA = "array_formula_cell"
 TABLE_CELL = "table_header_or_total_cell"
 OUTSIDE_DATES = "number_outside_dates"
+FORMAT_TOO_LONG = "number_format_too_long"
 DUPLICATE_SHEET = "duplicate_sheet_name"
 TOO_MANY_STEPS = "too_many_steps"
 TOO_MANY_SHEETS = "too_many_sheets"
@@ -72,7 +76,8 @@ _XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]
 _ESCAPE = re.compile("_(?=x[0-9A-Fa-f]{4}_)")
 _ESCAPED_NAME = re.compile("_[xX][0-9A-Fa-f]{4}_")
 _NAME_FORBIDDEN = frozenset("[]:*?/\\\t\n\r")
-_FORMAT_LITERAL = re.compile(r'".*?"|\[(?!hh?\]|mm?\]|ss?\])[^\]]*\]')
+_FORMAT_QUOTED = re.compile('".*?"')
+_FORMAT_LITERAL = re.compile(r'".*?"|\[(?!hh?\]|mm?\]|ss?\])[^\]]*(\]|\Z)')
 _DATE_LETTER = re.compile(r"(?<![_\\])[dmhysDMHYS]")
 
 
@@ -102,7 +107,7 @@ class _Sheet:
         self.fixed = []  # (reason, top, left, bottom, right): ranges that must not be written into
         self.rows = {}  # row -> number of used cells
         self.planned = {}  # (row, column) -> used after the steps so far
-        self.floor = 0  # last row taken by a fixed range or by appended rows, blank ones included
+        self.floor = 0  # last row taken by a fixed range or by a row that was appended blank
         if ws is not None:
             self._look(ws)
         self.top = max(self.rows, default=0)  # last row with a used cell
@@ -160,7 +165,10 @@ def _area(ref):
     if match is None:
         raise _Stop(BAD_WORKBOOK)
     left, top, right, bottom = match.groups()
-    return int(top), _column(left), int(bottom or top), _column(right or left)
+    area = int(top), _column(left), int(bottom or top), _column(right or left)
+    if area[0] > area[2] or area[1] > area[3]:
+        raise _Stop(BAD_WORKBOOK)  # reversed: no cell would ever be inside
+    return area
 
 
 def _column(letters):
@@ -172,7 +180,12 @@ def _column(letters):
 
 def _is_date_format(number_format):
     """Same question as the library asks when it loads a number: does the first section show a date or time?"""
-    return _DATE_LETTER.search(_FORMAT_LITERAL.sub("", (number_format or "").split(";")[0])) is not None
+    return _DATE_LETTER.search(_FORMAT_LITERAL.sub(_literal, number_format.split(";")[0])) is not None
+
+
+def _literal(match):
+    """Nothing for a literal. A "[" that is never closed is none: no bracket after it closes, only quotes count."""
+    return _FORMAT_QUOTED.sub("", match[0]) if match[1] == "" else ""
 
 
 def _utf16_units(text):
@@ -211,6 +224,8 @@ class _Plan:
     def __init__(self, workbook):
         if getattr(workbook, "read_only", False) or getattr(workbook, "write_only", False):
             raise _Stop(BAD_WORKBOOK)  # streaming modes cannot be edited in place
+        if getattr(workbook, "data_only", False):
+            raise _Stop(BAD_WORKBOOK)  # loaded without its formulas: saving it would lose them
         self.names = {name.casefold() for name in workbook.sheetnames}
         self.sheets = {ws.title: ws for ws in workbook.worksheets}
         self.known = {}
@@ -218,6 +233,7 @@ class _Plan:
         self.max_date = MAX_DATE
         if getattr(getattr(workbook, "epoch", None), "year", None) == 1904:
             self.max_date -= DATE_SHIFT
+        self.formats = {}  # number format -> shows a date
         self.looked = 0
         self.cells = 0
         self.chars = 0
@@ -297,15 +313,23 @@ class _Plan:
                     self._check_date(sheet, row, column, value)
                     sheet.mark(row, column, True)
                     cells.append((row, column, value))
-        sheet.floor = start + len(rows)
+            if all(value is None for value in values):
+                sheet.floor = row  # a blank row keeps its place, a filled one only while it is filled
         self.actions.append((name, cells))
 
     def _check_date(self, sheet, row, column, value):
         """A number that is no date would be read back as an error value from a cell with a date format."""
-        if type(value) not in (int, float) or MIN_DATE <= value <= self.max_date:
+        if type(value) not in (int, float) or MIN_DATE <= value <= self.max_date + DAY_END:
             return
         cell = sheet.cells.get((row, column))
-        if cell is not None and _is_date_format(cell.number_format):
+        if cell is None:
+            return
+        number_format = cell.number_format or ""
+        if len(number_format) > MAX_FORMAT:
+            raise _Stop(FORMAT_TOO_LONG)
+        if number_format not in self.formats:
+            self.formats[number_format] = _is_date_format(number_format)
+        if self.formats[number_format]:
             raise _Stop(OUTSIDE_DATES)
 
     def _value(self, value):
