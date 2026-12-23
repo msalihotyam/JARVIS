@@ -321,6 +321,8 @@ class Base(unittest.TestCase):
         p.write_text(f"```\nSTATUS: {status}\n{extra}```\n", encoding="utf-8")
         if mtime is not None:
             os.utime(p, (mtime, mtime))
+        for a in [a for a in self.fake.agents if a.get("name") == name and a.get("status") == "busy"][-1:]:
+            a["status"] = "idle"  # CONVCOMMIT1: a lane that wrote its report has ended its turn
         return p
 
     def backlog(self, *slices):
@@ -338,6 +340,7 @@ class Base(unittest.TestCase):
                              + "".join(f"{f} (new)\n" for f in s["files"]), encoding="utf-8")
             out.append(s)
         (self.base / "backlog.json").write_text(json.dumps({"slices": out}), encoding="utf-8")
+        return out
 
     def attn_ex_dry(self):
         return [i for i in self.attn() if i != conveyor.DRY_ID]
@@ -2769,6 +2772,79 @@ class TestConsolePython(Base):
                          ["error", "n6_shadow", "n6_limited", "night_run", "night_review"])
 
 
+class TestTrainSlot(Base):
+    """TRAINSLOT1: the INT row of the open train is looked at first and may start one lane above the limit."""
+    ledger, fresh, pace = TestUsageGuard.ledger, TestPaceGovernor.fresh, TestPaceGovernor.pace
+    TRAIN = "INT-TRAIN9"
+
+    def go(self, running, rows, train=TRAIN, arm=None, passed=None, auto=(), **pace):
+        """One governed pass, then one dispatch over the running lanes with `train` open; returns the names
+        it started, in order. auto: the rows of autopilot.json (the real INT row of a train is one)."""
+        self.pace(**{"max_lanes": 1, **pace})
+        if arm:
+            arm()
+        self.c.pass_once()
+        if passed:
+            passed()
+        rec = {"id": train, "start": "0" * 40, "members": []} if isinstance(train, str) else train
+        self.c.auto_file.write_text(json.dumps({"since": self.t, "train_open": rec,
+                                                "chain_slices": self.backlog(*({"id": r} for r in auto))}),
+                                    encoding="utf-8")
+        self.backlog(*({"id": r} for r in rows))
+        self.c.dispatch({n: {"id": n.lower(), "state": "working"} for n in running}, [])
+        return self.fake.bg_names()
+
+    def test_open_train_starts_above_the_limit(self):
+        self.assertEqual(self.go(["C"], ["CL1", self.TRAIN]), [self.TRAIN])
+        self.fresh()
+        full = [f"C{i}" for i in range(8)]
+        self.assertEqual(self.go(full, ["CL1", self.TRAIN], max_lanes=8), [self.TRAIN])
+
+    def test_neg_only_one_row_above_the_limit(self):
+        self.assertEqual(self.go(["C", "D"], ["CL1", self.TRAIN]), [])  # one above the limit already
+        self.fresh()
+        def zero():
+            self.c.max_lanes = 0
+        self.assertEqual(self.go([], ["CL1", self.TRAIN], passed=zero), [])  # a limit of 0 starts nothing
+        self.fresh()
+        self.assertEqual(self.go(["C"], [self.TRAIN, "CL1", "INT-TRAIN8"]), [self.TRAIN])
+
+    def test_neg_other_int_row_waits(self):
+        self.assertEqual(self.go(["C"], ["INT9", "INT-TRAIN8"]), [])  # neither is the open train
+        # a train_open that names no train: nobody gets the lane
+        for bad, row in (("CL1", "CL1"), ("INT9", "INT9"), ([self.TRAIN], self.TRAIN), (None, self.TRAIN),
+                         ({"id": 9}, self.TRAIN), ({"id": [self.TRAIN]}, self.TRAIN), ({}, self.TRAIN)):
+            with self.subTest(bad=bad):
+                self.fresh()
+                self.assertEqual(self.go(["C"], [row], train=bad), [])
+
+    def test_neg_low_memory_holds_the_train(self):
+        for free, used in ((2.9, 50.0), (64.0, 90.1)):
+            with self.subTest(free=free, used=used):
+                self.fresh()
+                self.assertEqual(self.go(["C"], [self.TRAIN], min_free_mem_gb=3, max_commit_pct=90,
+                                         arm=lambda: setattr(self, "memory", (free, used))), [])
+
+    def test_neg_pause_breaker_and_quota_hold_the_train(self):
+        def broken():
+            self.c.breaker = {"reason": "x", "since": self.t}
+        for why, kw in (("pause", {"arm": lambda: (self.base / "PAUSE").write_text("")}),
+                        ("quota", {"arm": lambda: self.ledger(98)}), ("breaker", {"passed": broken})):
+            with self.subTest(why):
+                self.fresh()
+                self.assertEqual(self.go(["C"], [self.TRAIN], **kw), [])
+        self.fresh()  # within the limit an open breaker lets an INT row start, as before
+        self.assertEqual(self.go([], [self.TRAIN], passed=broken), [self.TRAIN])
+
+    def test_open_train_is_looked_at_first(self):
+        rows = ["CL1", "INT9", "CL2", self.TRAIN]  # INT9 needs the main checkout too
+        self.assertEqual(self.go([], rows, max_lanes=3), [self.TRAIN, "CL1", "CL2"])
+        self.fresh()
+        self.assertEqual(self.go([], rows, train=None, max_lanes=3), ["CL1", "INT9", "CL2"])
+        self.fresh()  # the row stands behind another one of autopilot.json
+        self.assertEqual(self.go(["C"], ["CL1"], auto=["CLREV-X", self.TRAIN]), [self.TRAIN])
+
+
 class TestMemoryGuard(Base):
     # ---- REBASELOG1: the brake after a hold follows the memory ------------
     def after_hold(self, memory):
@@ -4328,7 +4404,12 @@ class TestCleanup(Base):
         self.c.pass_once()
         a = self.fake.agent(name)
         a.update({"state": "done", "status": "idle", **(agent or {})})
+        busy = a["status"] == "busy"
         self.report(name, status, mtime=self.t)  # the fake clock: a real mtime can predate the dispatch
+        if busy:  # CONVCOMMIT1: a session still at work is collected at the second look, once settled
+            a["status"] = "busy"
+            self.c.pass_once()
+            self.t += conveyor.REPORT_SETTLE_S
         self.c.pass_once()
         self.assertTrue(self.lanes()[name]["finished"])
         return a["id"]
@@ -7100,6 +7181,32 @@ class TestCleanupBackoff(Base):
         self.assertNotIn("rekeyed", ln["cleanup"])
         self.assertEqual(ln["cleanup"]["retry_ts"], self.t + conveyor.CLEANUP_LOOK_S[0])
 
+    def test_other_unpushed_commits_under_the_same_head_are_asked_again(self):
+        """TRAINSLOT1 (PASSBLOCK1FIX F10): HEAD stands still, but a remote branch no longer holds its parent."""
+        first = self.unpushed()
+        self.refuse(self.unpushed("h.txt"))
+        self.g("update-ref", "refs/remotes/origin/x", first)
+        self.run_cleanup()
+        self.look()
+        self.assertEqual(len(self.cli("rm")), 1)  # the same commits: only looked at
+        self.g("update-ref", "-d", "refs/remotes/origin/x")
+        self.look()
+        self.assertEqual(len(self.cli("rm")), 2)
+        self.look()
+        self.assertEqual(len(self.cli("rm")), 2)  # the new set is the record now
+        self.no_discard()
+
+    def test_neg_git_error_in_the_set_look_asks_nothing(self):
+        """TRAINSLOT1 (PASSBLOCK1FIX F10): a rev-list that failed is no other set of commits."""
+        self.refuse(self.unpushed())
+        self.run_cleanup()
+        self.c.cmd = lambda args, **kw: (
+            (128, "") if args[-4:] == ["rev-list", "HEAD", "--not", "--remotes"] else self.run_git(args, **kw))
+        self.look()
+        self.assertEqual(len(self.cli("rm")), 1)
+        self.assertEqual(self.count("cleanup_look_error"), 1)
+        self.no_discard()
+
     def test_malformed_previous_key_backs_off_the_day(self):
         ln = {"cleanup": {}}
         self.c.retry_cleanup("A", ln, "rm", "r", key="k", prev={"key": 7})  # a hand-edited lanes.json
@@ -8330,6 +8437,7 @@ class TestBreaker(AutopilotBase):
             self.c.pass_once()
             self.t += 60
             self.finish(n, "BLOCKED")
+            self.fake.agent(n)["status"] = "busy"  # CONVCOMMIT1: not a session early stop may take
 
     def test_three_blocked_in_two_hours_holds_product_slices_only(self):
         (self.base / "pace.json").write_text(json.dumps({"max_lanes": 6}), encoding="utf-8")
@@ -17644,6 +17752,15 @@ class TestTrainGather(TestChain):
         self.assertEqual(self.opened(ap), ["A"])
         self.assertNotIn("train_gather", ap)
 
+    def test_gather_is_full_at_a_smaller_train_max(self):
+        """TRAINSLOT1 (PASSBLOCK1FIX F10): a train that cannot take more members does not wait for more."""
+        (self.base / "pace.json").write_text(json.dumps({**conveyor.PACE_DEFAULTS, "train_max": 2}))
+        ap = self.go({"train_ready": [self.mem("A", 1, ["scripts/a.py"], self.t)]})
+        self.assertEqual((self.opened(ap), self.c.gather_view["target"]), ([], 2))
+        ap["train_ready"].append(self.mem("B", 2, ["scripts/b.py"], self.t))
+        self.go(ap)
+        self.assertEqual(self.opened(ap), ["A", "B"])
+
     def test_gather_opens_at_six(self):
         ms = [self.mem(c, i, [f"scripts/{c}.py"], self.t) for i, c in enumerate("ABCDEF", 1)]
         ap = self.go({"train_ready": ms[:5]})
@@ -18146,6 +18263,43 @@ class TestTrainRerun(AutopilotBase):
         self.assertEqual(self.lanes()[self.TRAIN]["status"], "GREEN")
         self.assertEqual(self.file.read_bytes(), before)  # the conveyor never writes the file
 
+    def test_same_slot_of_another_attempt_reads_its_own_log(self):
+        """TRAINSLOT1 (TRAINRERUN1FIX F5): ids belong to one run and attempt; another one is read again."""
+        url, ci = "https://github.com/x/y/actions/runs/10", {"sha": SHA_A}
+        for attempt, tid in ((1, self.TID), (1, self.OTHER), (2, self.OTHER)):
+            self.c.ci_attempt = attempt
+            self.git.fail[("gh", "run", "view")] = (0, self.log(tid))
+            got = self.c.ci_failed_log(self.TRAIN, ci, url)
+            self.assertEqual(got, [self.OTHER if attempt == 2 else self.TID])  # attempt 1 twice: asked once
+        self.assertEqual(sorted(f.name for f in (self.base / "ci").iterdir()),
+                         [f"{self.TRAIN}-a1-10-2.txt", f"{self.TRAIN}-a1.txt"])
+
+    def test_neg_no_run_3_when_gh_refused_the_first_rerun(self):
+        """TRAINSLOT1 (TRAINRERUN1FIX F6): a claim gh never accepted is no rerun, also for a new lane."""
+        self.flaky()
+        self.board()
+        self.git.fail[("gh", "run", "rerun")] = (1, "no")
+        self.red(1)
+        self.assertIs(self.auto()["ci_rerun"][SHA_A]["open"], True)
+        self.assertFalse(self.c.ci_rerun_claim("INT-TRAIN10", SHA_A, third=True))
+        self.again()
+        self.flaky()
+        self.board()
+        self.red(1)  # accepted: recorded as such
+        self.assertNotIn("open", self.auto()["ci_rerun"][SHA_A])
+        self.assertTrue(self.c.ci_rerun_claim("INT-TRAIN10", SHA_A, third=True))
+
+    def test_neg_a_lane_that_had_its_run_3_asks_for_none(self):
+        """TRAINSLOT1 (TRAINRERUN1FIX F7): autopilot.json lost the third claim, the lane's copy holds."""
+        self.flaky()
+        self.board()
+        self.red(1)
+        for third in (True, None):
+            ci = {"sha": SHA_A, "rerun": True, "failed_all": True, **({"third": third} if third else {})}
+            n = len(self.reruns())
+            got = self.c.flaky_rerun(self.TRAIN, ci, "https://github.com/x/y/actions/runs/10", [self.TID])
+            self.assertEqual((got, len(self.reruns()) - n), (not third, 0 if third else 1))
+
     def test_neg_unlisted_failure_parks_as_today(self):
         for ids in ((self.OTHER,), (self.TID, self.OTHER)):  # one unlisted id is enough
             with self.subTest(ids=ids):
@@ -18378,6 +18532,8 @@ class TestTrainRerun(AutopilotBase):
         claim = self.c.ci_rerun_claim
         self.assertFalse(claim("INT-TRAIN9", SHA_A, third=True))  # no run 2 on record
         self.assertTrue(claim("INT-TRAIN9", SHA_A))
+        self.assertFalse(claim("INT-TRAIN9", SHA_A, third=True))  # gh has not accepted the first rerun yet
+        self.c.ci_rerun_accepted(SHA_A)
         self.assertTrue(claim("INT-TRAIN9", SHA_A, third=True))
         first = self.auto()["ci_rerun"]
         self.assertEqual((first[SHA_A]["lane"], first[SHA_A]["third"]["lane"]), ("INT-TRAIN9", "INT-TRAIN9"))
@@ -18385,6 +18541,7 @@ class TestTrainRerun(AutopilotBase):
             self.assertFalse(claim("INT-TRAIN10", SHA_A, third=third))
         self.assertEqual(self.auto()["ci_rerun"], first)
         self.assertTrue(claim("INT-TRAIN9", SHA_B))
+        self.c.ci_rerun_accepted(SHA_B)
         for how in ({"side_effect": OSError("disk")}, {"return_value": False}):  # False: held open by a reader
             with mock.patch.object(self.c, "write_atomic", **how):
                 self.assertFalse(claim("INT-TRAIN9", SHA_B, third=True))
