@@ -84,6 +84,21 @@ class TestUnknown(unittest.TestCase):
             with self.subTest(windows=repr(windows)[:80]):
                 self.assertEqual(ask_first(windows, ()), UNKNOWN)
 
+    def test_list_with_no_field_read_asks(self):
+        blind = (None, None, None)
+        for windows in ([blind], [blind] * 3, (blind, list(blind))):
+            with self.subTest(windows=windows):
+                self.assertEqual(ask_first(windows, ()), UNKNOWN)
+
+    def test_one_field_read_anywhere_keeps_an_unread_window_quiet(self):
+        blind = (None, None, None)
+        for read in (WORD, ("", None, None), (None, "", None), (None, None, ""),
+                     (None, "x.exe", None), (None, None, r"C:\x.exe")):
+            for windows in ([read], [blind, read], [read, blind]):
+                with self.subTest(windows=windows):
+                    self.assertIsNone(ask_first(windows, ()))
+        self.assertEqual(ask_first([blind, DORA], ()), Ask("dora", DORA[0]))
+
     def test_malformed_window_asks_wherever_it_stands(self):
         for bad in (None, "abc", 7, (), WORD[:2], (*WORD, "x"), {"title": "a"},
                     (b"Dora", "a.exe", "C:\\a"), (1, "a.exe", "C:\\a"), ("a", 1, "C:\\a"),
@@ -124,6 +139,23 @@ class TestUnknown(unittest.TestCase):
         with mock.patch.object(dora_shot, "is_dora", side_effect=edit_while_checking):
             self.assertIsNone(ask_first([row], terms))
         self.assertEqual(seen, [("", ("kartal",)), (WORD[0], ("kartal",))])
+
+    def test_list_changed_during_the_copy_does_not_hide_dora(self):
+        changes = {"reverse": lambda rows: rows.reverse(), "clear": lambda rows: rows.clear(),
+                   "remove": lambda rows: rows.remove(DORA),
+                   "to front": lambda rows: rows.insert(0, rows.pop())}
+        for name, change in changes.items():
+            windows = []
+
+            class Row(list):  # reading the first row is the moment another thread edits the list
+                def __iter__(self, change=change, windows=windows):
+                    if DORA in windows[1:]:
+                        change(windows)
+                    return super().__iter__()
+            windows += [Row(WORD), CALC, DORA]
+            with self.subTest(change=name):
+                self.assertEqual(ask_first(windows, ()), Ask("dora", DORA[0]))
+                self.assertNotEqual(windows[2:], [DORA])  # the edit did happen
 
     def test_no_result_ever_blocks(self):
         hints = typing.get_type_hints(Ask)
