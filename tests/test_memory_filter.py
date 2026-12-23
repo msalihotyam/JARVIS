@@ -301,8 +301,124 @@ KEYS_REFUSED_BY_BASE = frozenset(
     }
 )
 
+# Decision A (2026-12-23): ordinary content the stricter phone rules refuse since
+# E5PROOF1. A refused note costs one memory entry, a stored phone number of a third
+# person is a privacy case. A row that leaves this table is a choice, not a repair.
+# (sample, refused as a text, refused as a normalized subject key)
+REFUSED_SINCE_E5PROOF1 = (
+    ("dosya 0345/123/2026", True, True),
+    ("0-500 / 250 / 50 / 25", True, True),
+    ("523.456.78.90 TL", True, True),
+    ("447123456789", True, True),
+    ("13245678901", True, True),
+    ("53, 80, 443, 8080", False, True),
+    ("dropout 0.250, 512, 64, 32", False, True),
+    ("0.3333333333", False, True),
+    ("0.2718281828", False, True),
+    ("1.4142135623", False, True),
+    ("27.20.100.9466", False, True),
+    # E5PROOF1FIX2: the key has lost the sign that tells these from its phone forms
+    ("05.10 250 22.12.2026", False, True),
+    ("05.10 250 14.30", False, True),
+    ("05:32 123 45 67", False, True),
+    ("90 250.500 22.12.2026", False, True),
+    ("0850 123 22.12.2026", False, True),
+    ("0850, 123, 45, 67", False, True),
+    ("1.0850 123 45 67", False, True),
+    ("0532, 12, 34, 567", False, True),
+)
+
+# E5PROOF1FIX2 F3: Turkish groupings; every gap is filled with every GROUP_GAPS entry.
+# (No 14 digits here pass the card checksum, which would answer first.)
+GROUPED_PHONES = (
+    "0532 12 34 567",
+    "0212 34 56 789",
+    "05 32 123 45 67",
+    "90 212 345 67 89",
+    "90 532 123 45 67",
+    "0049 151 23456789",
+    "0049 151 23 45 6789",
+    "0044 7911 123457",
+    "0090 212 345 67 88",
+    "0850 123 45 67",
+)
+GROUP_GAPS = (" ", "  ", ".", "-", "/", "_", " - ", " / ", ". ")
+WRITTEN_PHONES = (
+    "08501234567",
+    "0850 1234567",
+    "(0850) 123 45 67",
+    "0532 12 34 567,0533 12 34 568",
+    "Tel2:0532 12 34 567",
+    "Tel2:0850 123 45 67",
+    "(0532) 12 34 567",
+    "0 (532) 12-34-567",
+    "90 (212) 345 67 89",
+    "0049 (0)151 23456789",
+    "0033 6 12 34 56 78",
+    "0532\u00a012\u200b 34\u2013567",
+    "\u0660\u0668\u0665\u0660.\u0661\u0662\u0663.\u0664\u0665.\u0666\u0667",
+)
+# Ordinary content one sign away from those forms; stored as a text before and after.
+NEAR_GROUPED_PHONES = (
+    "05.10 250 1500",
+    "05.06 100 20 30",
+    "22.12.05 32 123 45 67",
+    "0 250 10 20 500",
+    "0 550 10 20 500",
+    "0 850 100 20 30",
+    "0850-123-2026",
+    "12:05 32 123 45 67",
+    "00.30 06.45 12.30 18.15",
+    "0030 0115 0230 1415",
+    "0030 1415 1530 1645",
+    "MAC 00-60-52-12-34-56",
+    "00 20 40 60 80 100",
+    "0020 0040 0060 0080 0100",
+    "0.250 12.34 567",
+    "0250 10 20 300,50",
+    "90 250 500 10 20,5",
+    "0850 100 20 30,50",
+    "0345 12.12.2026",
+    "90.200.100.20/24",
+    "90.200.100.20-30",
+    "90 250.500 14.30",
+    "120/90 212 345 67 89",
+    "0.850 123 45 67",
+    "0.532 12 34 567",
+    "0-850 / 250 / 50 / 25",
+    "0049 2026 000123",
+    "00.20.2026-12345",
+)
+
 
 class CategoryTableTests(unittest.TestCase):
+    def test_price_of_decision_a_is_refused(self):
+        for sample, as_text, as_key in REFUSED_SINCE_E5PROOF1:
+            # a bare number is refused alone only; in a sentence it can be any id
+            texts = (sample,) if sample.isdigit() else (sample, f"Note about {sample} for later.")
+            for text in texts:
+                with self.subTest(text=text):
+                    self.assertEqual(classify_candidate_text(text).category, "phone" if as_text else None)
+            if as_key:
+                with self.subTest(key=sample):
+                    key = normalize_memory_subject_key(sample)
+                    self.assertEqual(classify_subject_key(key).category, "phone")
+
+    def test_grouped_phone_is_refused_with_every_gap(self):
+        numbers = [n.replace(" ", gap) for n in GROUPED_PHONES for gap in GROUP_GAPS]
+        for number in (*numbers, *WRITTEN_PHONES):
+            for text in (f"Ayşe's number is {number} for the delivery.", f"{number} Ayşe", f"Ayşe:{number}."):
+                with self.subTest(text=text):
+                    self.assertEqual(classify_candidate_text(text).category, "phone")
+            with self.subTest(alone=number):
+                self.assertFalse(classify_candidate_text(number).allowed)
+
+    def test_ordinary_content_next_to_the_grouped_phones_is_stored(self):
+        for sample in NEAR_GROUPED_PHONES:
+            for text in (sample, f"Note about {sample} for later."):
+                with self.subTest(text=text):
+                    self.assertTrue(classify_candidate_text(text).allowed)
+
     def test_phone_is_refused_with_every_separator_between_its_groups(self):
         for number in SEPARATED_PHONES:
             for text in (number, f"Ayşe's number is {number} for the delivery."):
@@ -395,6 +511,12 @@ class BoundedRuntimeTests(unittest.TestCase):
         "532 . " * 16_667,
         "+49/151/" * 12_500,
         "49-151-" * 14_286,
+        "0049 151 " * 11_112,
+        "0049-1-1-" * 11_112,
+        "0850 123 " * 11_112,
+        "05 32 123 " * 10_000,
+        "90 212 345 67 " * 7_143,
+        "0532 12 34 " * 9_091,
     )
 
     def test_scan_is_linear_on_100k_adversarial_strings(self):

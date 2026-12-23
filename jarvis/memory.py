@@ -7320,6 +7320,11 @@ class SQLiteMemoryStore:
         ``source_conversation_id`` names the chat the command came from, so a
         memory-off chat is refused (I21) and its rollback finds it (I23).
         """
+        # The record contract normalizes the key, and "+45 2012 3456" loses its
+        # "+" there, so the raw key is checked while it still exists.
+        verdict = classify_candidate_text(subject_key)
+        if not verdict.allowed:
+            raise MemoryRecordRefused(verdict.category)
         record = MemoryRecord(
             kind=MemoryRecordKind(kind),
             text=text,
@@ -7439,7 +7444,8 @@ class SQLiteMemoryStore:
         # so is the subject key, which is stored and indexed as well.
         # ponytail: the key arrives normalized (casefolded, punctuation to
         # "-"), which hides case/punctuation-shaped secrets (ghp_, AKIA) from
-        # the filter; check the raw key at the writer if that matters.
+        # the filter; a writer that takes a raw key checks it before the
+        # record is built (insert_explicit_user_record, parse_candidates).
         for checked in (stored.text, stored.subject_key):
             verdict = classify_candidate_text(checked)
             if not verdict.allowed:

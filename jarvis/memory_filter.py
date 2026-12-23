@@ -126,6 +126,13 @@ _THEN_DATE = (
     r"\d{3}[\s./-]{1,3}" + _DATE_DAY + r"(?:\." + _DATE_MONTH + r"\.|/" + _DATE_MONTH + r"/|-" + _DATE_MONTH + r"-)"
     r"(?:19|20)?\d{2}(?!\d)"
 )
+# Four more groupings seen in Turkey. Each needs its own exact groups: with fewer
+# gaps "05.10 250 1500" (date, amount, amount) would be refused as well.
+_NO_NUMBER_BEFORE = r"(?<![\d+])(?<!\d[.,/-])"
+_NO_NUMBER_AFTER = r"(?!\d|[.,]\d{1,3}(?!\d))"  # "0532 12 34 567,0533 ..." are two numbers
+_GAP = r"[\s./_-]{1,3}"
+_MOBILE_AREA = r"5(?:0[1-9]|1[013-9]|[2-9]\d)"  # no operator uses 500 or 512
+_THEN_TIME = r"\.\d{3}\s[\s./-]?(?:[01]\d|2[0-3])[./][0-5]\d"  # 90 250.500 14.30
 _PHONE_PATTERNS = (
     # TR mobile and landline: 0532 123 45 67, +90 532 123 4567, 5321234567, 0212 345 67 89
     re.compile(
@@ -161,6 +168,28 @@ _PHONE_PATTERNS = (
         r"(?!\+\d{1,3}(?:\.\d{3}){1,3}\s?[/-]\s?[+-]?\d{1,3}(?:\.\d{3}){1,3}(?![.\d]))"
         r"(?!\+\d{1,2}\s?/\s?" + _DATE_DAY + r"\." + _DATE_MONTH + r"\.(?:19|20)\d{2})"
         r"\+\d{1,3}[\s./_-]{0,3}(?:\(\d{1,4}\)[\s./_-]{0,3})?\d{1,4}(?:[\s./_-]{0,3}\d{2,4}){1,5}(?!\d)"
+    ),
+    # 0532 12 34 567; no bare gap after the 0, "0 550 10 20 500" is a row of values
+    re.compile(
+        _NO_NUMBER_BEFORE + r"\(?0(?:\s?\()?(?:[2-4]\d{2}|" + _MOBILE_AREA + r")\)?"
+        + _GAP + r"\d{2}" + _GAP + r"\d{2}" + _GAP + r"\d{3}" + _NO_NUMBER_AFTER
+    ),
+    # 05 32 123 45 67, not the date in "05.10 250 14.30"
+    re.compile(
+        _NO_NUMBER_BEFORE + r"(?<!\d:)(?!05[./-](?:0[1-9]|1[0-2])\s)05" + _GAP + _MOBILE_AREA[1:] + r"(?!" + _GAP + _THEN_DATE + r")"
+        + _GAP + r"\d{3}" + _GAP + r"\d{2}" + _GAP + r"\d{2}" + _NO_NUMBER_AFTER
+    ),
+    # 90 212 345 67 89, not the address in "90.200.100.20/24"
+    re.compile(
+        _NO_NUMBER_BEFORE + r"(?<!\d:)(?!90\.2(?:[0-4]\d|5[0-5])\.(?:1\d\d|2[0-4]\d|25[0-5])\.\d{2}(?!\.\d))"
+        r"90" + _GAP + r"\(?[2-4]\d{2}\)?(?!" + _GAP + _THEN_DATE + r"|" + _THEN_TIME + r")"
+        + _GAP + r"\d{3}" + _GAP + r"\d{2}" + _GAP + r"\d{2}" + _NO_NUMBER_AFTER
+    ),
+    # 0850 123 45 67, not the decimal "0.850 123 45 67" or the file number "0850/123/2026"
+    re.compile(
+        _NO_NUMBER_BEFORE + r"\(?0(?:\s?\()?850\)?"
+        r"(?![\s./_-]{0,3}" + _THEN_DATE + r"|" + _THEN_TIME + r"|[\s./_-]\d{3}[\s./_-]20\d\d(?!\d))"
+        r"[\s./_-]{0,3}\d{3}[\s./_-]{0,3}\d{2}[\s./_-]{0,3}\d{2}" + _NO_NUMBER_AFTER
     ),
 )
 
@@ -246,8 +275,9 @@ def _key_run_is_ordinary(run: str) -> bool:
     )
 
 
-def _key_run_has_phone(run: str) -> bool:
-    if _key_run_is_ordinary(run):
+def _key_run_has_phone(run: str, dialled: bool = False) -> bool:
+    # after a dialled "00" 49.151.23.45:6789 is no address and no list of values
+    if _KEY_ORDINARY.fullmatch(run) if dialled else _key_run_is_ordinary(run):
         return False
     groups = run.split("-")
     for start, code in enumerate(groups):
@@ -281,15 +311,38 @@ def _key_run_has_phone(run: str) -> bool:
     return False
 
 
-def _key_has_foreign_phone(text: str) -> bool:
+def _key_has_foreign_phone(text: str, dialled: bool = False) -> bool:
     if len(text) > _KEY_MAX or not _KEY_SHAPE.fullmatch(text):
         return False
     runs = re.findall(r"(?<![^\W_])\d+(?:-\d+)*(?![^\W_])", _KEY_DATE.sub("x", text))
-    return any(_key_run_has_phone(run) for run in runs)
+    return any(_key_run_has_phone(run, dialled) for run in runs)
+
+
+# 0049 151 23456789: "00" dialled for the "+". Without any gap it looks like a barcode,
+# with a gap after the "00" like the times "00.30 06.45 12.30", a MAC address or an axis;
+# "0030 1415 1530" are times as well and "0020 0040 0060" is an axis.
+_DIALLED_COUNTRY = re.compile(
+    r"(?<![\w+])(?<!\d[.,:/-])00(?![0-5]\d(?:" + _GAP + r"(?:[01]\d|2[0-3])[0-5]\d){2,}(?!\d|" + _GAP + r"\d))"
+    r"((?:" + _COUNTRY_CODE.pattern + r")(?=[\s./_()-]{1,4}(?:0\)|0?[1-9]\d{0,1}(?!\d)|[1-9]))"
+    r"(?:[\s./_()-]{1,4}\d{1,12}){1,8})(?!\d)"
+)
+
+
+def _has_dialled_country(text: str) -> bool:
+    """The number after "00" has the gaps a key shows as "-", so the key rules
+    tell it from a date or an order number ("0049 2026 000123")."""
+    return any(
+        _key_has_foreign_phone(re.sub(r"\D+", "-", match[1]), dialled=True)
+        for match in _DIALLED_COUNTRY.finditer(text)
+    )
 
 
 def _has_phone(text: str) -> bool:
-    return any(p.search(text) for p in _PHONE_PATTERNS) or _key_has_foreign_phone(text)
+    return (
+        any(p.search(text) for p in _PHONE_PATTERNS)
+        or _key_has_foreign_phone(text)
+        or _has_dialled_country(text)
+    )
 
 # --- precise home address ---
 _ADDRESS_PATTERNS = (
@@ -548,8 +601,8 @@ def classify_subject_key(key: str) -> FilterVerdict:
     of fewer than ten digits, or a landline without any gap, looks like an
     ordinary number.
     ponytail: mixed-case prefixes (AIza...) and words split by stripped
-    characters cannot be rebuilt from the key; only the raw key at the
-    writer closes that.
+    characters cannot be rebuilt from the key; the writer that receives the
+    raw key checks that one too (insert_explicit_user_record).
     """
     if not isinstance(key, str):
         return classify_candidate_text(key)

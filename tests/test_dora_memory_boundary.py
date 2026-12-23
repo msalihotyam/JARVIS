@@ -69,6 +69,19 @@ IDS = (
     f"{TC[:3]}-{TC[3:6]}-{TC[6:9]}-{TC[9:]}",
 )
 
+# The key contract drops the "+" and the gaps, so only the raw key shows these.
+RAW_KEY_PHONES = (
+    "+45 2012 3456",
+    "+852 2012 3456",
+    "+20 10 2012 3456",
+    "+31 10 2012 345",
+    "+372 512 345 67",
+    "+49 151 23 45 6789",
+    "+45.2012.3456",
+    "+45-2012-3456",
+    "\uff0b45 2012 3456",
+)
+
 
 class FakeModel:
     """A provider adapter that returns one canned reply."""
@@ -120,6 +133,23 @@ class DoraMemoryBoundaryTests(unittest.TestCase):
     def explicit(self, text, subject_key="note"):
         return self.store.insert_explicit_user_record(
             self.project, "fact", DataClassification.INTERNAL.value, text, subject_key)
+
+    def test_raw_phone_as_subject_key_is_not_stored(self):
+        for number in RAW_KEY_PHONES:
+            for key in (number, f"Ayşe {number}", f"{number} Ayşe"):
+                with self.subTest(key=key):
+                    with self.assertRaises(MemoryRecordRefused) as refused:
+                        self.explicit(NOTE, subject_key=key)
+                    self.assertEqual(refused.exception.category, "phone")
+                    self.assertNotIn(number, str(refused.exception))
+        self.assertEqual(self.rows(), [])
+
+    def test_ordinary_or_blank_subject_key_keeps_its_old_answer(self):
+        self.assertEqual(self.explicit(NOTE, subject_key="C++ / Build 2026").record.subject_key, "c-build-2026")
+        for key in ("", "   "):
+            with self.subTest(key=key), self.assertRaises(ValueError) as error:
+                self.explicit(NOTE, subject_key=key)
+            self.assertNotIsInstance(error.exception, MemoryRecordRefused)
 
     def rows(self):
         with closing(sqlite3.connect(self.database)) as connection:
