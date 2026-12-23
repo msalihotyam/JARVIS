@@ -28,7 +28,9 @@ assert _SPEC is not None and _SPEC.loader is not None
 gate = importlib.util.module_from_spec(_SPEC)
 sys.modules["n6_group_gate"] = gate
 _SPEC.loader.exec_module(gate)
-import n6_e8_report  # noqa: E402  # the gate put scripts/ on sys.path
+import conveyor as conveyor_module  # noqa: E402  # the gate put scripts/ on sys.path
+import n6_e8_report  # noqa: E402
+import n6_shadow_run  # noqa: E402
 
 GOOD_E8 = {"slices": 10, "worse": [], "false_pass": [], "security": 0}
 
@@ -928,13 +930,13 @@ class KpiProofTests(unittest.TestCase):
             self.assertEqual(gate.read_kpi(db), good)
 
 
-def run_cli(payload, kpi_db):
+def run_cli(payload, kpi_db, *more):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "in.json"
         path.write_text(payload, encoding="utf-8")
         out = io.StringIO()
         with redirect_stdout(out):
-            code = gate.main(["--input", str(path), "--kpi-db", str(kpi_db)])
+            code = gate.main(["--input", str(path), "--kpi-db", str(kpi_db), *more])
     return code, out.getvalue()
 
 
@@ -1214,6 +1216,250 @@ class CliTests(unittest.TestCase):
                 code, out = self.run_cli(payload)
                 self.assertEqual(code, 2)
                 self.assertTrue(out.startswith("REFUSED: "))
+
+
+class RestartTests(unittest.TestCase):
+    """N6RESTART1: a signed record starts the count of one group again."""
+
+    AT = "2026-12-22T08:50:00+03:00"
+    RECORD = {"group": "R26", "not_before": AT, "fixed_by": "a07bfff" + "0" * 33, "reason": "the old judge was wrong",
+              "approved_by": "Salih", "approved_words": "2 ok", "ts": "2026-12-22T11:58:00+03:00"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.path = self.tmp / "restarts.json"
+
+    def signed(self, *records):
+        self.path.write_text(json.dumps(list(records)), encoding="utf-8")
+        return self.path
+
+    def ident(self, report, seconds):
+        """The writer's id of an event ``seconds`` after AT: its +03:00 wall time, no zone, on every test host."""
+        at = datetime.fromisoformat(self.AT) + timedelta(seconds=seconds)
+        return f"reader:{report}:{at.replace(tzinfo=None).isoformat()}"
+
+    def judged(self, n, seconds, differ=False, report="845f08a4", group="R26"):
+        extra = {"conveyor_decision": "skip", "safe": False} if differ else {}
+        return [{**rows(group, 1, **extra)[0], "event_id": self.ident(f"{report}-{i}", seconds)} for i in range(n)]
+
+    def verdict(self, shadow, *records, group="R26"):
+        _, e8, drills, done = inputs(group)
+        return gate.check(shadow, e8, drills, done, self.signed(*records))[group]
+
+    def note(self, agreed, differed):
+        return (f"NOTE: count restarts at {self.AT}: {agreed} agreements and {differed} disagreements"
+                " before it left out (Salih, a07bfff)")
+
+    def refused(self, message, *records):
+        with self.assertRaisesRegex(gate.GateError, message):
+            self.verdict(self.judged(5, 0), *records)
+
+    def test_neg_unsigned_or_other_signer_refused(self):
+        for name in ("", "salih", "SALIH", "Salih ", "Salih.", "orchestrator"):
+            with self.subTest(name):
+                self.refused(r"restarts\[0\].approved_by: only Salih", {**self.RECORD, "approved_by": name})
+
+    def test_neg_unknown_or_missing_key_refuses_the_file(self):
+        for key in self.RECORD:
+            with self.subTest(missing=key):
+                self.refused("exactly the keys", {k: v for k, v in self.RECORD.items() if k != key})
+        self.refused("exactly the keys", {**self.RECORD, "note": "x"})
+        self.refused(r"restarts\[1\]: .*exactly the keys", self.RECORD, {})  # a good record does not save the file
+        for item in ("R26", None, ["group"], sorted(self.RECORD)):
+            with self.subTest(item=item):
+                self.refused("exactly the keys", item)
+
+    def test_neg_two_records_for_one_group_refused(self):
+        self.refused("a second record for R26", self.RECORD, self.RECORD)
+
+    def test_neg_other_group_is_untouched(self):
+        shadow = self.judged(5, -60, group="R21") + self.judged(1, -60, differ=True, report="x", group="R21")
+        want = gate.check(shadow, {}, [])
+        got = gate.check(shadow, {}, [], (), self.signed(self.RECORD))
+        self.assertEqual({g: v for g, v in got.items() if g != "R26"}, {g: v for g, v in want.items() if g != "R26"})
+        self.assertIn(f"unsafe disagreement 1: {self.ident('x-0', -60)}", got["R21"][1])
+        self.assertEqual(got["R26"][1], [self.note(0, 0), *want["R26"][1]])
+
+    def test_neg_disagreement_after_the_restart_still_blocks(self):
+        for seconds in (0, 1):
+            with self.subTest(seconds):
+                verdict, reasons = self.verdict(
+                    self.judged(5, 1) + self.judged(1, seconds, differ=True, report="bad"), self.RECORD)
+                self.assertEqual(verdict, gate.NOT_READY)
+                self.assertEqual(reasons, [self.note(0, 0), f"unsafe disagreement 1: {self.ident('bad-0', seconds)}"])
+
+    def test_neg_row_with_another_id_form_still_counts(self):
+        old = self.ident("845f08a4", -86400)
+        date, clock = old.removeprefix("reader:845f08a4:").split("T")
+        forms = ["x0", old.upper(), old.replace("reader:", "READER:"), f" {old}", f"{old} ", f"{old}\n", f"{old}+03:00",
+                 f"{old}Z", f"{old}.000000", old.replace("T", " "), old[:-3], f"reader::{date}T{clock}",
+                 f"reader:a:b:{date}T{clock}", f"reader:-a:{date}T{clock}", f"reader:{'a' * 65}:{date}T{clock}",
+                 f"fallback:845f08a4:{date}T{clock}", "reader:845f08a4:2026-02-31T10:00:00",
+                 "reader:845f08a4:0001-01-01T00:00:00", "reader:845f08a4:0001-01-02T00:00:00",
+                 "reader:845f08a4:1970-01-01T02:59:59", "reader:845f08a4:\u0662026-12-01T10:00:00"]
+        for form in forms:
+            with self.subTest(form):
+                bad = rows("R26", 1, conveyor_decision="skip", safe=False)[0]
+                verdict, reasons = self.verdict(self.judged(5, 0) + [{**bad, "event_id": form}], self.RECORD)
+                self.assertEqual(verdict, gate.NOT_READY)
+                self.assertEqual(reasons, [self.note(0, 0), f"unsafe disagreement 1: {form}"])
+
+    def test_neg_agreements_before_the_restart_do_not_count_as_live(self):
+        verdict, reasons = self.verdict(self.judged(9, -1) + self.judged(4, 0, report="new"), self.RECORD)
+        self.assertEqual(verdict, gate.NOT_READY)
+        self.assertEqual(reasons, [self.note(9, 0), "4 real shadow events, needs 5"])
+
+    def test_neg_value_of_the_wrong_form_refuses_the_file(self):
+        times = ("", "2026-12-22T08:50:00", "2026-12-22T08:50:00Z", "2026-12-22 08:50:00+03:00", "2026-12-22",
+                 "2026-12-22T08:50+03:00", "20261222T085000+0300", "2026-02-31T08:50:00+03:00", f"{self.AT} ")
+        bad = [("not_before", v, "datetimes with a zone") for v in times] + [("ts", v, "datetimes with a zone") for v in times]
+        bad += [("fixed_by", v, "commit id") for v in
+                ("", "a07bfff", "A" * 40, "g" * 40, "a" * 41, "a" * 40 + "\n", "\u0661" * 40)]
+        bad += [("group", v, "unknown group id") for v in ("", "r26", "R26 ", "R99")]
+        bad += [(k, v, "empty or over 300") for k in ("reason", "approved_words") for v in ("", " \n", "x" * 301)]
+        bad += [(k, v, rf"\.{k}: not a text") for k in self.RECORD for v in (None, True, 5, ["R26"], {})]
+        for key, value, message in bad:
+            with self.subTest(key=key, value=value):
+                self.refused(message, {**self.RECORD, key: value})
+        self.assertEqual(self.verdict(self.judged(5, 0), {**self.RECORD, "reason": "x" * 300})[0], gate.READY)
+
+    def test_neg_damaged_file_refused(self):
+        good = json.dumps([self.RECORD])
+        twice = good.replace('"approved_by"', '"approved_by": "x", "approved_by"')
+        for raw, message in ((b"", "not UTF-8 JSON"), (good[:-1].encode(), "not UTF-8 JSON"), (b"\xff" + good.encode(), "not UTF-8 JSON"),
+                             (good.encode("utf-8-sig"), "not UTF-8 JSON"), (good.encode("utf-16"), "not UTF-8 JSON"),
+                             (b"[" * 60000, "not UTF-8 JSON"), (twice.encode(), "a key stands twice"),
+                             (json.dumps(self.RECORD).encode(), "not a JSON list"), (b"null", "not a JSON list"), (b"{}", "not a JSON list")):
+            with self.subTest(raw[:40]):
+                self.path.write_bytes(raw)
+                with self.assertRaisesRegex(gate.GateError, message):
+                    gate.check([], {}, [], (), self.path)
+
+    def test_neg_file_over_the_cap_refused(self):
+        self.signed(self.RECORD)
+        text = self.path.read_text(encoding="utf-8")
+        self.path.write_text(text.ljust(gate.MAX_RESTART_BYTES), encoding="utf-8")
+        self.assertEqual(list(gate.read_restarts(self.path)), ["R26"])
+        self.path.write_text(text.ljust(gate.MAX_RESTART_BYTES + 1), encoding="utf-8")
+        with self.assertRaisesRegex(gate.GateError, "over the 65536 byte cap"):
+            gate.read_restarts(self.path)
+
+    def test_neg_read_asks_for_one_byte_over_the_cap_and_no_more(self):
+        opened = mock.MagicMock()
+        read = opened.return_value.__enter__.return_value.read
+        read.return_value = json.dumps([self.RECORD]).encode()
+        with mock.patch.object(gate.Path, "open", opened):
+            self.assertEqual(list(gate.read_restarts(self.path)), ["R26"])
+        read.assert_called_once_with(gate.MAX_RESTART_BYTES + 1)
+
+    def test_neg_unusable_path_refused_as_gate_error(self):
+        for path in (False, True, 0, 5, b"restarts.json", ["restarts.json"], {}, Path("a\0b"), self.tmp / "a\0b", "\0"):
+            with self.subTest(repr(path)[-40:]), self.assertRaisesRegex(gate.GateError, "restarts .*cannot be read"):
+                gate.check([], {}, [], restarts=path)
+
+    def test_neg_cutoff_does_not_depend_on_the_host_zone(self):
+        """The gate in a child process whose C library runs in another zone (TZ works on Windows too)."""
+        self.signed(self.RECORD)
+        shadow = self.judged(5, 60) + self.judged(1, 60, differ=True, report="bad") + self.judged(2, -1, report="old")
+        # 1 November 2026 01:30 comes twice in EST5EDT; 8 March 02:30 does not exist there
+        stamps = ["2026-11-01T01:30:00", "2026-11-01T08:30:00", "2026-11-01T09:30:00", "2026-03-08T02:30:00"]
+        code = ("import json, sys; from datetime import datetime; from pathlib import Path; import n6_group_gate as g\n"
+                "shadow, stamps, path = json.load(sys.stdin)\n"
+                "offsets = [datetime(2026, m, 15).astimezone().utcoffset().total_seconds() / 3600 for m in (1, 7)]\n"
+                "times = [g._event_time('reader:a:' + s).isoformat() for s in stamps]\n"
+                "print(json.dumps([offsets, times, g.check(shadow, {}, [], (), Path(path))['R26'][1]]))\n")
+        for zone, offsets in (("XXX-4", [4, 4]), ("UTC0", [0, 0]), ("XXX-3", [3, 3]), ("XXX11", [-11, -11]),
+                              ("EST5EDT", [-5, -4])):
+            with self.subTest(zone):
+                done = subprocess.run([sys.executable, "-c", code], input=json.dumps([shadow, stamps, str(self.path)]),
+                                      capture_output=True, text=True, cwd=ROOT / "scripts", timeout=120,
+                                      env={**os.environ, "TZ": zone})
+                self.assertEqual(done.returncode, 0, done.stderr[-300:])
+                got_offsets, times, reasons = json.loads(done.stdout)
+                self.assertEqual(got_offsets, offsets)  # the child really ran in that zone
+                self.assertEqual(times, [f"{s}+03:00" for s in stamps])
+                self.assertEqual(reasons[0], self.note(2, 0))
+                self.assertIn(f"unsafe disagreement 1: {self.ident('bad-0', 60)}", reasons)
+                self.assertFalse([r for r in reasons if "real shadow events" in r])
+
+    def test_neg_missing_file_or_directory_refused(self):
+        for path in (self.tmp / "absent.json", self.tmp):
+            with self.subTest(path.name), self.assertRaisesRegex(gate.GateError, "cannot be read"):
+                gate.check([], {}, [], (), path)
+
+    def test_neg_network_name_or_link_refused(self):
+        never = mock.Mock(side_effect=AssertionError("a file call"))
+        with mock.patch.object(gate.os.path, "realpath", never), mock.patch.object(gate.Path, "open", never), \
+                self.assertRaisesRegex(gate.GateError, "restarts .*a UNC, extended-length or device path"):
+            gate.read_restarts(Path("//server/share/restarts.json"))
+        self.signed(self.RECORD)
+        link = self.tmp / "link"
+        if os.name == "nt":  # a junction needs no privilege
+            import _winapi
+            _winapi.CreateJunction(str(self.tmp), str(link))
+            self.addCleanup(os.rmdir, link)
+        else:
+            link.symlink_to(self.tmp, target_is_directory=True)
+        with self.assertRaisesRegex(gate.GateError, "restarts .*named through a link"):
+            gate.read_restarts(link / "restarts.json")
+
+    def test_boundary_row_at_not_before_counts(self):
+        self.assertEqual(self.verdict(self.judged(5, 0), self.RECORD), (gate.READY, [self.note(0, 0)]))
+        verdict, reasons = self.verdict(self.judged(5, -1), self.RECORD)
+        self.assertEqual((verdict, reasons), (gate.NOT_READY, [self.note(5, 0), "0 real shadow events, needs 5"]))
+        # the instant counts, not the wall clock: the same moment written in another zone
+        moved = {**self.RECORD, "not_before": "2026-12-22T05:50:00+00:00"}
+        self.assertEqual(self.verdict(self.judged(5, 0), moved)[0], gate.READY)
+        self.assertEqual(self.verdict(self.judged(5, -1), moved)[0], gate.NOT_READY)
+
+    def test_without_records_the_output_is_unchanged(self):
+        shadow = self.judged(5, -60) + self.judged(1, -60, differ=True, report="api-76488")
+        rest = "  REASON: 0 real shadow events, needs 5\n  REASON: no passing R34 fallback drill receipt\n"
+        earlier = "".join(f"  REASON: earlier group {g} has not taken over\n" for g in ("R26", "R10"))
+        want = (f"R17R18: NOT_READY\n{rest}R21: NOT_READY\n{rest}R31: NOT_READY\n{rest}"
+                f"R26: NOT_READY\n  REASON: unsafe disagreement 1: {self.ident('api-76488-0', -60)}\n"
+                f"R10: NOT_READY\n  REASON: earlier group R26 has not taken over\n{rest}R19R20: NOT_READY\n{earlier}{rest}")
+        payload = json.dumps({"shadow": shadow, "drills": [{"group": "R26", "passed": True}],
+                              "taken_over": ["R17R18", "R21", "R31"]})
+        db = make_db(self.tmp / "kpi.db", kpi_rows(10))
+        self.assertEqual(run_cli(payload, db), (0, want))
+        self.assertEqual(run_cli(payload, db, "--restarts", str(self.signed())), (0, want))  # nothing restarted
+
+    def test_the_note_line_names_both_counts(self):
+        old = self.judged(3, -60) + self.judged(2, -60, differ=True, report="api-76488")
+        old += [{**row, "safe": True} for row in self.judged(1, -60, differ=True, report="safe")]
+        payload = json.dumps({"shadow": old + self.judged(5, 0, report="new"),
+                              "drills": [{"group": "R26", "passed": True}], "taken_over": ["R17R18", "R21", "R31"]})
+        db = make_db(self.tmp / "kpi.db", kpi_rows(10))
+        code, out = run_cli(payload, db, "--restarts", str(self.signed(self.RECORD)))
+        self.assertEqual(code, 0)
+        self.assertIn(f"R26: READY\n  REASON: {self.note(3, 3)}\nR10: NOT_READY\n", out)
+        self.assertEqual(out.count("NOTE: "), 1)
+
+    def test_cli_refuses_a_bad_record(self):
+        code, out = run_cli("{}", make_db(self.tmp / "kpi.db", kpi_rows(10)), "--restarts",
+                            str(self.signed({**self.RECORD, "approved_by": "x"})))
+        self.assertEqual((code, out), (2, "REFUSED: restarts[0].approved_by: only Salih restarts a count\n"))
+
+    def test_ids_of_the_real_writer_are_read(self):
+        (self.tmp / "build/n6").mkdir(parents=True)
+        (self.tmp / "build/conveyor").mkdir()
+        (self.tmp / "build/n6/SHADOW_ON").touch()
+        at = datetime.fromisoformat(self.AT).timestamp()
+        # the conveyor's host is at +03:00; a test host (CI) need not be
+        host = mock.patch.object(conveyor_module.time, "localtime", lambda t: conveyor_module.time.gmtime(t + 3 * 3600))
+        with host, (self.tmp / "build/conveyor/events.jsonl").open("w", encoding="utf-8") as ledger:
+            for report, seconds in (("845f08a4", -1), ("api-76488", 0)):
+                ledger.write(json.dumps({"ts": conveyor_module.iso(at + seconds), "event": "reader_n6", "lane": "A",
+                                         "n6": {"report": report, "kind": "pass", "status": "PASS"}}) + "\n")
+        self.assertEqual(n6_shadow_run.reader_inbox(self.tmp), 2)
+        inbox = self.tmp / "build/n6/phase4_inbox.jsonl"
+        ids = [json.loads(line)["event_id"] for line in inbox.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(ids, [self.ident("845f08a4", -1), self.ident("api-76488", 0)])
+        shadow = [{**rows("R26", 1)[0], "event_id": i} for i in ids]
+        self.assertEqual(self.verdict(shadow, self.RECORD)[1], [self.note(1, 0), "1 real shadow events, needs 5"])
 
 
 if __name__ == "__main__":

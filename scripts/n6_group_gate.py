@@ -35,6 +35,13 @@ copy (one exception by SQLite: ``read_kpi``), no network, nothing acts on the co
 
 N6P3SIGN1RL2: ``proven`` is the one reader of kpi.db for every gate: it yields that checked temp copy, and
 scripts/n6_judge_pack.py (and with it scripts/n6_phase3_gate.py) takes its records only from there (``records``).
+
+N6RESTART1: ``restarts`` (CLI --restarts FILE, no default) names a JSON list of restart records signed by Salih, at most
+one per group, each exactly {group, not_before, fixed_by, reason, approved_by, approved_words, ts} (``read_restarts``).
+A shadow row of that group from before ``not_before`` then counts neither as a live event nor as an unsafe disagreement;
+its time is read only from an event_id of n6_shadow_run.reader_inbox and always at +03:00 (``_event_time``), a row with
+any other id counts as always. The reasons of a restarted group start with a NOTE of what was left out, also when it is READY. No other rule
+changes, and one bad record refuses the whole file.
 """
 
 from __future__ import annotations
@@ -49,7 +56,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, TypeVar
@@ -82,6 +89,13 @@ _SELECT = {"n6_kpi_row": "SELECT * FROM n6_kpi_row", "n6_kpi_origin": "SELECT * 
 _KEY = {"n6_kpi_row": "(slice_id, source)", "n6_kpi_origin": "(slice_id, source)", "n6_slice_end": "slice_id"}
 _READ_ERRORS = (ValueError, TypeError, OverflowError, sqlite3.Error)  # their text can quote a cell
 T = TypeVar("T")
+_RESTART_KEYS = frozenset(("group", "not_before", "fixed_by", "reason", "approved_by", "approved_words", "ts"))
+MAX_RESTART_BYTES = 64 * 1024  # six records with the longest texts stay far below
+MAX_RESTART_TEXT = 300
+# n6_shadow_run.reader_inbox: f"reader:{report}:{ts}", ts as scripts/conveyor.py iso() writes it: local time of
+# the conveyor's host, no zone stated. That host is at +03:00 all year (conveyor.IST), whatever host runs this gate.
+_WRITER_ZONE = timezone(timedelta(hours=3))
+_READER_ID = re.compile(r"reader:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}:([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})")
 
 
 class GateError(ValueError):
@@ -131,10 +145,94 @@ def _mappings(value: object, where: str) -> list[Mapping[str, Any]]:
     return list(items)
 
 
+def _zoned(text: str) -> datetime | None:
+    """``text`` as a datetime with a zone, only in the very form isoformat writes."""
+    try:
+        at = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None and at.isoformat() == text else None
+
+
+def _plain_path(path: Path, what: str) -> Path:
+    plain = os.path.abspath(path)  # one spelling: a writer's side files lie beside the name that writer opened
+    if plain.startswith(("\\\\", "//")):  # before any file call: a UNC name would reach the network
+        raise GateError(f"{what} {path}: a UNC, extended-length or device path; not read")
+    if os.path.realpath(plain) != plain:  # letter case counts: KPI.DB can be a link to kpi.db
+        raise GateError(f"{what} {path}: named through a link, a short name or a trailing dot; not read")
+    return Path(plain)
+
+
+def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found = dict(pairs)
+    if len(found) != len(pairs):  # json keeps the last of two equal keys, so a reader could see another value
+        raise GateError("restarts: a key stands twice in one object")
+    return found
+
+
+def read_restarts(path: Path) -> dict[str, tuple[datetime, dict[str, str]]]:
+    """{group: (not_before, record)} of the signed restart records in ``path``; anything wrong refuses the whole file."""
+    try:
+        with _plain_path(path, "restarts").open("rb") as handle:
+            raw = handle.read(MAX_RESTART_BYTES + 1)
+    except GateError:
+        raise
+    except (OSError, TypeError, ValueError) as error:  # not there, no path at all, or a NUL in it: never "no restart"
+        raise GateError(f"restarts {path!s}: cannot be read ({type(error).__name__})") from None
+    if len(raw) > MAX_RESTART_BYTES:
+        raise GateError(f"restarts {path}: over the {MAX_RESTART_BYTES} byte cap")
+    try:
+        data: Any = json.loads(raw.decode("utf-8"), object_pairs_hook=_once)
+    except GateError:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise GateError(f"restarts {path}: not UTF-8 JSON ({type(error).__name__})") from None
+    if type(data) is not list:
+        raise GateError(f"restarts {path}: not a JSON list")
+    found: dict[str, tuple[datetime, dict[str, str]]] = {}
+    items: list[Any] = data
+    for i, item in enumerate(items):
+        where = f"restarts[{i}]"
+        if type(item) is not dict or frozenset(item) != _RESTART_KEYS:  # pyright: ignore[reportUnknownArgumentType]
+            raise GateError(f"{where}: not an object with exactly the keys {' '.join(sorted(_RESTART_KEYS))}")
+        record: dict[str, Any] = item
+        for key, value in record.items():
+            if type(value) is not str:
+                raise GateError(f"{where}.{key}: not a text")
+        group, not_before = _group(record["group"], where), _zoned(record["not_before"])
+        if not_before is None or _zoned(record["ts"]) is None:
+            raise GateError(f"{where}: not_before and ts must be datetimes with a zone in isoformat")
+        if not re.fullmatch("[0-9a-f]{40}", record["fixed_by"]):
+            raise GateError(f"{where}.fixed_by: not a full lower-case commit id")
+        if record["approved_by"] != "Salih":
+            raise GateError(f"{where}.approved_by: only Salih restarts a count")
+        for key in ("reason", "approved_words"):
+            if not record[key].strip() or len(record[key]) > MAX_RESTART_TEXT:
+                raise GateError(f"{where}.{key}: empty or over {MAX_RESTART_TEXT} characters")
+        if group in found:
+            raise GateError(f"{where}: a second record for {group}")
+        found[group] = (not_before, record)
+    return found
+
+
+def _event_time(event: str) -> datetime | None:
+    """The time in an event_id of n6_shadow_run.reader_inbox; None for any other form."""
+    match = _READER_ID.fullmatch(event)
+    if match is None:
+        return None
+    try:
+        at = datetime.fromisoformat(match[1]).replace(tzinfo=_WRITER_ZONE)
+    except ValueError:  # 31 February
+        return None
+    return at if at >= _EPOCH else None  # no clock of ours wrote an older one, so it is not left out
+
+
 def check(shadow: Sequence[Mapping[str, Any]], e8: Mapping[str, Any],
           drills: Sequence[Mapping[str, Any]],
-          taken_over: Sequence[str] = ()) -> dict[str, tuple[str, list[str]]]:
-    """{group: (READY | NOT_READY, reasons)} for every group, in takeover order."""
+          taken_over: Sequence[str] = (), restarts: Path | None = None) -> dict[str, tuple[str, list[str]]]:
+    """{group: (READY | NOT_READY, reasons)} for every group, in takeover order; ``restarts``: see ``read_restarts``."""
+    restarted = {} if restarts is None else read_restarts(restarts)
+    left_out = {g: [0, 0] for g in restarted}  # agreements, disagreements
     done = {_group(g, "taken_over") for g in _list(taken_over, "taken_over")}
     for i, g in enumerate(GROUPS):
         if g in done and any(earlier not in done for earlier in GROUPS[:i]):
@@ -161,6 +259,11 @@ def check(shadow: Sequence[Mapping[str, Any]], e8: Mapping[str, Any],
         # str only: JSON true == 1 would hide a disagreement
         if any(not isinstance(row[k], str) or not row[k] for k in ("n6_decision", "conveyor_decision")):
             raise GateError(f"shadow row {event!r} has an empty or non-text decision")
+        if g in restarted:
+            at = _event_time(event)
+            if at is not None and at < restarted[g][0]:
+                left_out[g][row["n6_decision"] != row["conveyor_decision"]] += 1
+                continue
         if row.get("origin") == REAL_ORIGIN:
             real[g].add(event)
         if row["n6_decision"] != row["conveyor_decision"] and row["safe"] is not True:
@@ -175,7 +278,12 @@ def check(shadow: Sequence[Mapping[str, Any]], e8: Mapping[str, Any],
         reasons += _e8_reasons(e8.get(g))
         if g not in drilled:
             reasons.append("no passing R34 fallback drill receipt")
-        result[g] = (NOT_READY if reasons else READY, reasons)
+        verdict = NOT_READY if reasons else READY  # before the note, which is no reason
+        if g in restarted:
+            record, (agreed, differed) = restarted[g][1], left_out[g]
+            reasons.insert(0, f"NOTE: count restarts at {record['not_before']}: {agreed} agreements and {differed} disagreements"
+                              f" before it left out ({record['approved_by']}, {record['fixed_by'][:7]})")
+        result[g] = (verdict, reasons)
     return result
 
 
@@ -205,11 +313,7 @@ def _cell_ok(column: str, value: object) -> bool:
     if type(value) is not str:
         return False
     if column == "recorded_at":  # fromisoformat cuts digits finer than a microsecond, which moves the window order
-        try:
-            at = datetime.fromisoformat(value)
-        except ValueError:
-            return False
-        return at.tzinfo is not None and at.isoformat() == value
+        return _zoned(value) is not None
     return True
 
 
@@ -303,12 +407,7 @@ def proven(db: Path) -> Iterator[Path | None]:
 
     When a writer switches the file to WAL in that moment the read is refused, and SQLite may leave -shm and -wal beside it.
     """
-    plain = os.path.abspath(db)  # one spelling: a writer's side files lie beside the name that writer opened
-    if plain.startswith(("\\\\", "//")):  # before any file call: a UNC name would reach the network
-        raise GateError(f"kpi db {db}: a UNC, extended-length or device path; not read")
-    if os.path.realpath(plain) != plain:  # letter case counts: KPI.DB can be a link to kpi.db
-        raise GateError(f"kpi db {db}: named through a link, a short name or a trailing dot; not read")
-    db = Path(plain)
+    db = _plain_path(db, "kpi db")
     try:
         mode = db.stat().st_mode
     except FileNotFoundError:
@@ -423,6 +522,8 @@ def main(argv: list[str] | None = None) -> int:
                         help='JSON {"shadow": [...], "drills": [...], "taken_over": [...]} (no "e8")')
     parser.add_argument("--kpi-db", type=Path, default=ROOT / "build" / "n6" / "kpi.db",
                         help="database holding n6_kpi_row; the E8 readings are computed from it")
+    parser.add_argument("--restarts", type=Path,
+                        help="JSON list of signed restart records; without it every row counts")
     args = parser.parse_args(argv)
     try:
         data = json.loads(args.input.read_text(encoding="utf-8"))
@@ -431,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
         if "e8" in data:
             raise GateError("input holds a hand-built e8; E8 is read from --kpi-db")
         result = check(data.get("shadow", []), e8_readings(read_kpi(args.kpi_db)),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
-                       data.get("drills", []), data.get("taken_over", []))  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
+                       data.get("drills", []), data.get("taken_over", []), args.restarts)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
     except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError, sqlite3.Error) as error:
         print(_ascii(_escape(f"REFUSED: {error}")))
         return 2
