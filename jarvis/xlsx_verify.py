@@ -20,7 +20,7 @@ storing a workbook changes by itself is allowed for, always from asked to read:
 - "" comes back as None, and empty cells or rows at the end may be missing or added;
 - CRLF and a lone CR are stored as LF;
 - text shaped like "_xHHHH_" comes back with its "_" escaped as "_x005F_". Unescaped it is a
-  MISMATCH: Excel would show another character;
+  MISMATCH: Excel would show another character. A cell marked "formula" is stored without this;
 - a date, time or duration equals the number that the library turns into exactly that value. The
   library reads these to the millisecond, so a smaller difference is not visible in the read book.
 
@@ -28,8 +28,12 @@ Refused means "could not be checked", never "fine":
 - bad_input:<field>: one of the books has the wrong shape, a wrong cell type or is over a cap;
 - unverifiable:formula: everything is equal, but a cell reads back as "=..." without the mark
   "text": it is a formula, or nobody said that it is not, so equality proves nothing there;
-- unverifiable:date_system: everything is equal in at least one date system, but the read book does
-  not say which one it has;
+- unverifiable:date_system: one date system explains every date of the book, but the read book does
+  not say which one it has. The other system would show the same dates for other numbers (45000 and
+  43538 are both 15 March 2023), so equality proves nothing. No system for all of them: MISMATCH;
+- unverifiable:duration_size: a duration, asked or read, is over 2**53 microseconds (about 104249
+  days). The library's float arithmetic is too coarse there: numbers a second apart read back equal,
+  and a kept duration may come back as another one;
 - unverifiable:date: everything is equal, but a date reads back as 28 February 1900 or as 1 March
   1900 00:00 in the 1900 system. Days 59 and 60 (Excel's 29 February 1900) both read back as
   28 February, and a number just below 60 is rounded up to the same midnight as 61.
@@ -55,6 +59,7 @@ EPOCH_1900 = datetime(1899, 12, 30)
 EPOCH_1904 = datetime(1904, 1, 1)
 DAY_59 = datetime(1900, 2, 28)
 DAY_61 = datetime(1900, 3, 1)
+MAX_SPAN = timedelta(microseconds=2**53)  # above it a float does not hold every microsecond
 
 _ESCAPE = re.compile(r"_(?=x[0-9A-Fa-f]{4}_)")
 
@@ -68,13 +73,17 @@ class _Bad(Exception):
     """Internal: which field is wrong. Never leaves this module."""
 
 
+def _lines(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _stored(value):
     """An asked value as the file keeps it."""
     if type(value) is str:
-        return _ESCAPE.sub("_x005F_", value.replace("\r\n", "\n").replace("\r", "\n"))
+        return _ESCAPE.sub("_x005F_", _lines(value))
     if type(value) is float:
         return float("%.16g" % value)
-    if type(value) is tuple:
+    if type(value) is tuple and value[0] == "text":  # a formula is not escaped
         return (value[0], _stored(value[1]))
     return value
 
@@ -96,7 +105,7 @@ def _cell(value):
     if kind is tuple and len(value) == 2 and all(type(part) is str for part in value):
         mark, text = value
         if mark in ("text", "formula") and text.startswith("=") and len(text) <= MAX_STR:
-            return (mark, text)
+            return (mark, _lines(text) if mark == "formula" else text)
     if kind is datetime and value.tzinfo is None:
         return ("date", value)
     if kind is time and value.tzinfo is None:
@@ -191,25 +200,38 @@ def _as_duration(number):
 
 
 def _is_date(want, date, date1904):
-    """Is the asked cell this date, time or duration in this date system?"""
+    """Is the asked cell this date or time in this date system?"""
     kind, value = want
     if kind != "number":
         return want == date
     try:
-        shown = _as_duration(value) if date[0] == "duration" else _as_date(value, date1904)
+        return _as_date(value, date1904) == date[1]
     except OverflowError:  # no date has this number
         return False
-    return shown == date[1]
+
+
+def _compare_duration(want, got):
+    """MATCH, MISMATCH or Refused for a cell that reads back as a duration."""
+    kind, value = want
+    if kind not in ("number", "duration"):
+        return MISMATCH
+    try:
+        shown = _as_duration(value) if kind == "number" else value
+    except OverflowError:  # no duration has this number
+        return MISMATCH
+    if any(not -MAX_SPAN <= span <= MAX_SPAN for span in (shown, got[1])):
+        return Refused("unverifiable:duration_size")
+    return MATCH if shown == got[1] else MISMATCH
 
 
 def _compare(want, got, date1904):
-    """MATCH, MISMATCH or Refused for one cell. date1904 is None when the read book does not say."""
+    """MATCH, MISMATCH or Refused for one cell. date1904 is None when the read book does not say.
+    The caller has already checked that a date or time fits a date system."""
     if want is None or got is None:
         return MATCH if want is got else MISMATCH
-    if got[0] in ("date", "time", "duration"):
-        systems = (False, True) if date1904 is None else (date1904,)
-        if not any(_is_date(want, got, system) for system in systems):
-            return MISMATCH
+    if got[0] == "duration":
+        return _compare_duration(want, got)
+    if got[0] in ("date", "time"):
         if got[0] == "date" and date1904 is None:
             return Refused("unverifiable:date_system")
         if got[0] == "date" and not date1904 and DAY_59 <= got[1] <= DAY_61:
@@ -234,11 +256,16 @@ def compare_books(asked, read):
         return Refused("bad_input:" + str(bad))
     if _shape(want) != _shape(got) or (None not in (asked1904, date1904) and asked1904 != date1904):
         return MISMATCH
+    systems = (False, True) if date1904 is None else (date1904,)  # those that fit every date so far
     answer = MATCH
     for (_, want_rows), (_, got_rows) in zip(want, got):
         for want_row, got_row in zip(want_rows, got_rows):
-            for pair in zip(want_row, got_row):
-                one = _compare(*pair, date1904)
+            for asked_cell, cell in zip(want_row, got_row):
+                if asked_cell and cell and cell[0] in ("date", "time"):
+                    systems = tuple(system for system in systems if _is_date(asked_cell, cell, system))
+                    if not systems:
+                        return MISMATCH
+                one = _compare(asked_cell, cell, date1904)
                 if one == MISMATCH:  # a real difference wins over what cannot be checked
                     return MISMATCH
                 if answer == MATCH:

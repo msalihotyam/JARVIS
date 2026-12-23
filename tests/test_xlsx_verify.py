@@ -432,6 +432,68 @@ class EditorKindsTests(unittest.TestCase):
         self.assertEqual(compare_books(book([45000]), book([STAMP(2023, 3, 16)])), MISMATCH)
         self.assertEqual(compare_books(book([0.5, 1.5]), book([CLOCK(12), SPAN(days=1.5)])), MATCH)
 
+    def test_neg_dates_that_no_single_system_explains_are_mismatch(self):
+        old, new, want = STAMP(2023, 3, 15), STAMP(2027, 3, 16), Refused("unverifiable:date_system")
+        self.assertEqual(compare_books(book([45000, 45000]), book([old, new])), MISMATCH)
+        self.assertEqual(compare_books(book([45000], [None, 1, 45000]), book([new], [None, 1, old])), MISMATCH)
+        sheets = [{"sheets": book([a], name="A")["sheets"] + book([b], name="B")["sheets"]}
+                  for a, b in ((45000, 45000), (old, new), (old, old))]
+        self.assertEqual(compare_books(sheets[0], sheets[1]), MISMATCH)
+        self.assertEqual(compare_books(sheets[0], sheets[2]), want)
+        # a time, a duration and a kept date fit both systems and rule out neither
+        for read in (old, new):
+            self.assertEqual(compare_books(book([0.5, 1.5, old, 45000]),
+                                           book([CLOCK(12), SPAN(days=1.5), old, read])), want)
+
+    def test_neg_one_system_left_is_not_proof(self):
+        """The file may hold 43538 in the 1904 system: the same date, not the asked number."""
+        self.assertEqual(xlsx_verify._as_date(45000, False), xlsx_verify._as_date(43538, True))
+        self.assertEqual(compare_books(book([45000] * 2), book([STAMP(2023, 3, 15)] * 2)),
+                         Refused("unverifiable:date_system"))
+
+    def test_neg_duration_too_large_for_the_library_is_unverifiable(self):
+        want, read = Refused("unverifiable:duration_size"), SPAN(days=200_000, seconds=16)
+        for asked in (200000.0001851852, 200000.0001736111, read, 1):
+            self.assertEqual(compare_books(book([asked]), dated(read)), want, asked)
+        for asked in (200000, -200000, read):
+            self.assertEqual(compare_books(book([asked]), dated(SPAN(days=1))), want, asked)
+        self.assertEqual(compare_books(book([-200000]), dated(SPAN(days=-200_000))), want)
+        for asked in ("200000", True, None, STAMP(2023, 3, 15), 1e300):
+            self.assertEqual(compare_books(book([asked]), dated(read)), MISMATCH, asked)
+        self.assertEqual(compare_books(book([200000, 1]), {**book([read, 2]), "date1904": False}), MISMATCH)
+        for sign in (1, -1):  # the bound itself is still exact
+            edge, tick = SPAN(microseconds=sign * 2**53), SPAN(microseconds=sign)
+            self.assertEqual(compare_books(book([edge]), dated(edge)), MATCH)
+            self.assertEqual(compare_books(book([edge]), dated(edge - tick)), MISMATCH)
+            self.assertEqual(compare_books(book([edge + tick]), dated(edge + tick)), want)
+        self.assertEqual(compare_books(book([104249]), dated(SPAN(days=104_249))), MATCH)
+
+    def test_forms_of_the_library_behind_the_large_duration_and_the_formula(self):
+        factories = editor.FACTORIES[1:]
+        if factories:
+            editor.ReloadTests.setUp(self)
+        for factory in factories:
+            for number in (200000.0001851852, 200000.0001736111):
+                wb, _ = self.edited(factory, number, "[h]:mm:ss")
+                actual = read_form(editor.ReloadTests.reload(self, wb))
+                self.assertEqual(actual["sheets"][0]["rows"], [[SPAN(days=200_000, seconds=16)]])
+                self.assertEqual(compare_books(book([number]), actual), Refused("unverifiable:duration_size"))
+            for text in ('="_x0041_"', '="a\rb"'):
+                wb = factory()
+                wb.active.title, wb.active["A1"] = "S", text
+                actual = read_form(editor.ReloadTests.reload(self, wb))
+                self.assertEqual(compare_books(book([("formula", text)]), actual),
+                                 Refused("unverifiable:formula"))
+
+    def test_neg_marked_formula_is_not_escaped(self):
+        want, text = Refused("unverifiable:formula"), '="_x0041_"'
+        for same in (text, '="a\rb"', '="a\r\nb"'):
+            self.assertEqual(compare_books(book([("formula", same)]), book([("formula", same)])), want)
+        self.assertEqual(compare_books(book([("formula", '="a\rb"')]), book([("formula", '="a\nb"')])), want)
+        for other in ('="_x005F_x0041_"', '="_x0042_"', '="A"'):
+            self.assertEqual(compare_books(book([("formula", text)]), book([("formula", other)])), MISMATCH)
+        self.assertEqual(compare_books(book([("text", text)]), book([("text", text)])), MISMATCH)
+
     def test_neg_changed_date_system_is_mismatch(self):
         self.assertEqual(compare_books(dated(1, False), dated(1, True)), MISMATCH)
         self.assertEqual(compare_books(dated(1, True), dated(1, True)), MATCH)
