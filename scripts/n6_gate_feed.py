@@ -235,7 +235,9 @@ def write(feed: Feed, out: Path) -> Refused | None:
     if refused is not None:
         return refused
     # shortcut: a link made between this check and the open is followed, use a handle-based open if --out gets untrusted
-    if os.path.islink(out) or os.path.isjunction(out):  # "x" follows a dangling link and creates its target
+    full = Path(os.path.abspath(out))
+    # "x" follows a dangling link and creates its target; a linked folder above moves the file elsewhere
+    if any(os.path.islink(part) or os.path.isjunction(part) for part in (full, *full.parents)):
         return Refused("--out not written: a link")
     try:
         text = json.dumps(feed.data, allow_nan=False)  # before the open, so a failure leaves no half file

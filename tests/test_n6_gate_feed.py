@@ -624,6 +624,36 @@ class GateFeedPathTests(unittest.TestCase):
                 self.assert_refused(feed.write(self.build(), Path(f"{link}:s")), "--out: a stream or device name")
         self.assertFalse(target.exists())
 
+    @unittest.skipUnless(sys.platform == "win32", "junctions are a Windows thing")
+    def test_linked_middle_folder_of_out_refused(self):
+        import _winapi
+        real, link = self.dir / "real", self.dir / "linked"
+        (real / "deep" / "deeper").mkdir(parents=True)
+        _winapi.CreateJunction(str(real), str(link))
+        self.addCleanup(os.rmdir, link)
+        for below in ("input.json", "deep/input.json", "deep/deeper/input.json"):
+            with self.subTest(below):
+                self.assertEqual(self.cli("--out", str(link / below)), (2, "REFUSED: --out not written: a link\n"))
+                self.assert_refused(feed.write(self.build(), link / below), "--out not written: a link")
+                with chdir(self.dir):  # the link stands in the working folder's part or in the text itself
+                    self.assert_refused(feed.write(self.build(), Path("linked", below)), "--out not written: a link")
+                self.assertFalse((real / below).exists())
+                self.assertIsNone(feed.write(self.build(), real / below))  # the same folder by its own name is fine
+
+    @unittest.skipUnless(sys.platform == "win32", "junctions are a Windows thing")
+    def test_walk_checks_direct_parent(self):
+        """The folder that holds the file is checked itself, not only the file in it."""
+        import _winapi
+        real, link = self.dir / "real", self.dir / "linked"
+        real.mkdir()
+        (real / "x.json").write_bytes(b"[]")
+        _winapi.CreateJunction(str(real), str(link))
+        self.addCleanup(os.rmdir, link)
+        self.assertEqual(feed._bytes(real / "x.json", 10), b"[]")
+        got = feed._bytes(link / "x.json", 10)
+        self.assertIsInstance(got, feed.Refused)
+        self.assertRegex(got.reason, "link")
+
     def test_neg_cli_exit_2_on_refusal(self):
         root = str(Path(self.dir.anchor))
         for flag in ("--shadow", "--drills", "--takeover", "--gates", "--out"):
@@ -846,8 +876,21 @@ class RestartFeedTests(unittest.TestCase):
         os.truncate(self.restarts, 65537)
         refused(self.restarts, "over the 65536 byte cap")
         for path in (self.dir.resolve() / "none.json", self.dir.resolve(), Path("")):
-            with self.subTest(path.name):
+            with self.subTest(path.name), chdir(self.dir):  # Path("") is the working folder: never the checkout
                 refused(path, "")
+
+    def test_feed_test_stays_in_temp(self):
+        """The refused restart paths, the empty one too, all lie in this test's own folder."""
+        seen, real = [], feed.verdict
+
+        def spy(group, built, restarts):
+            seen.append(Path(os.path.abspath(restarts)).resolve())
+            return real(group, built, restarts)
+        with mock.patch.object(feed, "verdict", spy):
+            self.test_neg_refused_restart_file_gives_no_verdict()
+        home = self.dir.resolve()
+        self.assertIn(home, seen)
+        self.assertEqual([path for path in seen if path != home and home not in path.parents], [])
 
 
 if __name__ == "__main__":

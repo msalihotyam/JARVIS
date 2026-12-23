@@ -9,6 +9,7 @@ acts on nothing and writes nothing but its own notes file. The app never imports
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -27,6 +28,9 @@ from jarvis.work_ports import build_ports
 # An allowlist, so a port added to build_ports later is refused until it is judged read-only
 # by EFFECT: "applied" is out because work_ports._ref runs update-ref when the ref is absent.
 SIGHT_PORTS = frozenset({"clock", "apply_intent", "tree_hash"})
+# Most bytes of one file ``N6.read`` takes. Wide on purpose: the conveyor's event log passes through
+# here and only grows (18 MB in Dec 2026, about 1.4 MB a day).
+READ_MAX_BYTES = 256 << 20
 # The read-only part of stage_git.ALLOWED (update-ref, worktree, pack/index-pack are out).
 SIGHT_GIT = frozenset({"rev-parse", "cat-file", "ls-tree", "diff-tree", "for-each-ref",
                        "rev-list", "merge-base"})
@@ -131,11 +135,19 @@ class N6:
         self._clock = clock
 
     def read(self, path: str | os.PathLike[str]) -> str:
-        """A file, report or local CI result; protected paths are refused."""
+        """A file, report or local CI result; protected paths and files over the cap are refused."""
         checked = _guard(path)
-        with checked.open(encoding="utf-8") as source:
+        cap = READ_MAX_BYTES
+        with checked.open("rb") as source:
             _check_opened(source.fileno(), checked)
-            return source.read()
+            # the size first, so nothing of a big file is read; then the bytes, a file can grow in between
+            size, data = os.fstat(source.fileno()).st_size, bytearray()
+            while size <= cap and (piece := source.read(1 << 20)):  # read(cap + 1) would claim the whole cap each time
+                data += piece
+                size = len(data)
+            if size > cap:
+                raise PermissionError(f"N6 sight refuses a file over the {cap} byte cap: {path}")
+        return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
 
     def events(self, run_id: str) -> tuple[object, ...]:
         return tuple(self._store.work_events(run_id))

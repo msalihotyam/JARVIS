@@ -234,6 +234,47 @@ class N6RootTests(unittest.TestCase):
         else:
             self.assertEqual(swapped[0].read_text(encoding="utf-8") if swapped[0].exists() else "", "")
 
+    def test_root_file_over_cap_not_read(self):
+        n6, big = self.n6(), self.home / "big.txt"
+        text = "aç\r\nb\n"
+        big.write_bytes(text.encode("utf-8"))
+        size = big.stat().st_size
+        with mock.patch.object(n6_root, "READ_MAX_BYTES", size):
+            self.assertEqual(n6.read(big), "aç\nb\n")
+        real, reads = Path.open, []
+
+        def spy(path, *args, **kwargs):
+            source = real(path, *args, **kwargs)
+            take = source.read
+            handle = mock.MagicMock(wraps=source)
+            handle.__enter__.return_value = handle
+            handle.__exit__.side_effect = lambda *_: source.close()
+            handle.read.side_effect = lambda *n: reads.append(n) or take(*n)
+            return handle
+        with mock.patch.object(n6_root, "READ_MAX_BYTES", size - 1), mock.patch.object(Path, "open", spy), \
+                self.assertRaisesRegex(PermissionError, f"over the {size - 1} byte cap"):
+            n6.read(big)
+        self.assertEqual(reads, [])
+
+    def test_neg_a_file_that_grows_after_its_size_check_is_refused(self):
+        n6, big = self.n6(), self.home / "big.txt"
+        big.write_bytes(b"12345")
+        real = os.fstat
+
+        def small(fd):  # only the size is old; the identity stays, the opened-file check reads it
+            info = real(fd)
+            return mock.Mock(wraps=info, st_size=4, st_nlink=info.st_nlink, st_mode=info.st_mode,
+                             st_ino=info.st_ino, st_dev=info.st_dev)
+        with mock.patch.object(n6_root, "READ_MAX_BYTES", 4), mock.patch.object(n6_root.os, "fstat", small), \
+                self.assertRaisesRegex(PermissionError, "over the 4 byte cap"):
+            n6.read(big)
+
+    def test_neg_read_still_refuses_bytes_that_are_not_utf8(self):
+        n6, bad = self.n6(), self.home / "bad.txt"
+        bad.write_bytes(b"ok \xff\n")
+        with self.assertRaises(UnicodeDecodeError):
+            n6.read(bad)
+
     def test_neg_h1_read_refuses_a_hardlink_to_a_protected_file(self):
         n6 = self.n6()
         (self.home / ".env").write_text("SECRET=1\n", encoding="utf-8")

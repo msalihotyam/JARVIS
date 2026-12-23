@@ -977,7 +977,13 @@ def _say(text: str, to) -> None:
         print(text, file=to, flush=True)
     except OSError:  # Windows reports a closed pipe as EINVAL too; the exit flushes again, so the stream goes to devnull
         with contextlib.suppress(OSError):
-            os.dup2(os.open(os.devnull, os.O_WRONLY), to.fileno())
+            own = to.fileno()  # first: a stream without a handle leaves nothing open
+            null = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(null, own)
+            finally:
+                if null != own:  # the same number when the stream's own handle was closed: devnull then stays in it
+                    os.close(null)
 
 
 def main(argv=(), root: Path | str = ROOT) -> int:

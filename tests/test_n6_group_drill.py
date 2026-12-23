@@ -1082,6 +1082,69 @@ class DoubtfulInboxTests(Base):
         self.assertEqual([*self.receipts.iterdir()], [lock])
         self.assertEqual(lock.read_bytes(), good)
 
+    def foreign_kept(self, theirs: bytes) -> None:
+        """The run refuses, and the file at the lock's name is still the only one there, byte for byte."""
+        self.refused(self.run_drill(), "is taken")
+        self.assertEqual([*self.receipts.iterdir()], [self.receipts / f"{GROUP}.lock"])
+        self.assertEqual((self.receipts / f"{GROUP}.lock").read_bytes(), theirs)
+
+    def test_foreign_inbox_at_lock_name_is_kept(self):
+        lock, theirs, moved = self.receipts / f"{GROUP}.lock", self.inbox.read_bytes(), []
+        rename = os.rename
+
+        def spy(path, *args, **kw):
+            moved.append(Path(path))
+            return rename(path, *args, **kw)
+        for data in (theirs, b"{"):  # a whole inbox of another run, and one byte of it
+            lock.write_bytes(data)
+            os.utime(lock, (1000, 1000))
+            with self.subTest(size=len(data)), mock.patch.object(drill.os, "rename", spy):
+                self.foreign_kept(data)
+                self.assertEqual(moved, [])  # not moved either, not even for a moment
+        self.assertEqual(self.inbox.read_bytes(), theirs)
+
+    def test_neg_foreign_inbox_renamed_to_a_left_over_lock_after_its_check_is_kept(self):
+        lock, other, rename = self.receipts / f"{GROUP}.lock", self.top / "other.jsonl", os.rename
+        theirs = self.inbox.read_bytes()
+        other.write_bytes(theirs)
+        lock.write_bytes(b"")
+        os.utime(lock, (1000, 1000))
+
+        def swapped(path, *args, **kw):  # right after the lock was judged to be left over
+            if Path(path) == lock and other.exists():
+                os.replace(other, lock)
+            return rename(path, *args, **kw)
+        with mock.patch.object(drill.os, "rename", swapped):
+            self.foreign_kept(theirs)
+        self.assertFalse(other.exists())
+
+    def test_neg_empty_own_inbox_at_the_lock_name_is_kept(self):
+        # an empty inbox looks like a left-over lock, only its identity tells the two apart
+        for late in (False, True):
+            lock, take, rename = self.receipts / f"{GROUP}.lock", drill._take_lock, os.rename
+            self.inbox.write_bytes(b"")
+            moved = []
+            if late:
+                lock.write_bytes(b"")
+                os.utime(lock, (1000, 1000))
+
+            def linked(*args, _lock=lock, _late=late, _take=take):
+                if not _late:
+                    os.link(self.inbox, _lock)
+                    os.utime(_lock, (1000, 1000))
+                return _take(*args)
+
+            def swapped(path, *args, _lock=lock, _late=late, _rename=rename, _moved=moved, **kw):
+                _moved.append(Path(path) == _lock)
+                if _late and Path(path) == _lock and self.inbox.exists():
+                    os.replace(self.inbox, _lock)
+                return _rename(path, *args, **kw)
+            with self.subTest(late=late), mock.patch.object(drill, "_take_lock", linked), \
+                    mock.patch.object(drill.os, "rename", swapped):
+                self.foreign_kept(b"")
+                self.assertEqual(any(moved), late)  # known before the rename: never moved, not even for a moment
+            lock.unlink()
+
     def test_an_event_that_arrives_after_the_read_is_not_part_of_the_drill(self):
         alone, bad_lines = self.run_drill(), drill._bad_lines
         late = {**json.loads(clean()[0]), "event_id": "late"}

@@ -466,6 +466,18 @@ def write(text: str, out: Path, root: Path) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _capped(path: Path, name: str) -> bytes:
+    """The bytes of ``path``, never read past the cap that its name beside the packet has."""
+    cap = INPUT_CAPS.get(name)
+    if cap is None:
+        raise PackError(f"refused: an input named {name} cannot be saved beside the packet")
+    with path.open("rb") as handle:
+        data = handle.read(cap + 1)
+    if len(data) > cap:
+        raise PackError(f"refused: {name} is larger than {cap} bytes")
+    return data
+
+
 def _freeze(acceptance_set: Path, kpi_db: Path, baseline: Path, scenarios: Path, m6_score: Path, root: Path,
             stage: Path) -> dict[str, bytes]:
     """Copy the inputs into ``stage`` under their own names and return those bytes by name. A missing
@@ -480,28 +492,19 @@ def _freeze(acceptance_set: Path, kpi_db: Path, baseline: Path, scenarios: Path,
     for source in sources:
         real = _not_operator(source, root)
         if real.is_file():
-            shutil.copyfile(real, stage / real.name)
+            (stage / real.name).write_bytes(_capped(real, real.name))
     try:  # --m6-score may have any name: its own could hide another input or be lost behind a link
-        shutil.copyfile(_not_operator(m6_score, root), stage / SCORE_NAME)
+        (stage / SCORE_NAME).write_bytes(_capped(_not_operator(m6_score, root), SCORE_NAME))
     except FileNotFoundError:
         pass
     _not_operator(kpi_db, root)
     try:
         with proven(kpi_db) as copy:
             if copy is not None:
-                shutil.copyfile(copy, stage / kpi_db.name)
+                (stage / kpi_db.name).write_bytes(_capped(copy, kpi_db.name))
     except GateError as error:
         raise KpiNotProven(error) from None
-    files: dict[str, bytes] = {}
-    for path in sorted(stage.iterdir()):
-        cap = INPUT_CAPS.get(path.name)
-        if cap is None:
-            raise PackError(f"refused: an input named {path.name} cannot be saved beside the packet")
-        with path.open("rb") as handle:
-            files[path.name] = handle.read(cap + 1)
-        if len(files[path.name]) > cap:
-            raise PackError(f"refused: {path.name} is larger than {cap} bytes")
-    return files
+    return {path.name: _capped(path, path.name) for path in sorted(stage.iterdir())}
 
 
 def save(text: str, files: dict[str, bytes], out: Path, root: Path) -> str:

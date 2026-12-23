@@ -1080,6 +1080,36 @@ class InputsFolderTest(unittest.TestCase):
                 self._refused(f"{name} is larger than 10 bytes")
                 self.assertFalse(self.folder.exists())
 
+    def _freeze(self, stage: Path, **other: Path) -> None:
+        paths = {"acceptance_set": "acceptance_set.json", "kpi_db": "kpi.db", "baseline": "baseline.json",
+                 "scenarios": "scenarios.json", "m6_score": "m6_score.txt"}
+        pack._freeze(root=self.root, stage=stage, **{key: self._source(name) for key, name in paths.items()} | other)
+
+    def test_oversized_copy_refused(self) -> None:
+        """Refused before the copy is made: the cap on the later read back would let the disk fill first."""
+        for name in ("acceptance_set.json", "SHA256SUMS", "kpi.db", "scenarios.json", "m6_score.txt", "baseline.json",
+                     "baseline.json.sha256"):
+            size = self._source(name).stat().st_size
+            for cap in (size - 1, size):
+                with self.subTest(name=name, over=size - cap), tempfile.TemporaryDirectory() as folder, \
+                        mock.patch.dict(pack.INPUT_CAPS, {name: cap}):
+                    copy = Path(folder) / name
+                    if cap < size:
+                        with self.assertRaisesRegex(pack.PackError, f"{name} is larger than {cap} bytes"):
+                            self._freeze(Path(folder))
+                        self.assertFalse(copy.exists())
+                    else:
+                        self._freeze(Path(folder))
+                        self.assertEqual(copy.read_bytes(), self._source(name).read_bytes())
+
+    def test_neg_input_with_another_name_is_not_copied(self) -> None:
+        other = self._source("kpi.db").with_name("other.db")
+        other.write_bytes(self._source("kpi.db").read_bytes())
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(pack.PackError, "an input named other.db cannot be saved"):
+                self._freeze(Path(folder), kpi_db=other)
+            self.assertFalse((Path(folder) / "other.db").exists())
+
     def test_neg_failed_write_leaves_no_folder(self) -> None:
         with mock.patch.object(pack, "write", side_effect=pack.PackError("refused: x")):
             self._refused("refused: x")

@@ -2215,6 +2215,48 @@ class FallbackDrillTests(unittest.TestCase):
                 self.assertTrue(drill._protected(p), f"{variant}: {p!r}")
         self.assertFalse(drill._conveyor_protected("jarvis/n6_lease.py"))
 
+    def _said(self, fileno):
+        """Say one line to a stream whose pipe is closed; gives every handle opened meanwhile."""
+        opened, real = [], os.open
+
+        def spy(*args, **kwargs):
+            opened.append(real(*args, **kwargs))
+            return opened[-1]
+        to = mock.Mock(fileno=fileno, write=mock.Mock(side_effect=OSError(22, "closed pipe")))
+        with mock.patch.object(drill.os, "open", spy):
+            drill._say("FAIL", to)
+        return opened
+
+    def _assert_closed(self, handles):
+        for fd in handles:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_devnull_closed_when_fileno_fails(self):
+        self._assert_closed(self._said(mock.Mock(side_effect=io.UnsupportedOperation("fileno"))))
+
+    def test_devnull_closed_when_dup2_fails(self):
+        with mock.patch.object(drill.os, "dup2", side_effect=OSError(9, "bad handle")) as dup2:
+            opened = self._said(lambda: 99)
+        dup2.assert_called_once()
+        self.assertEqual(len(opened), 1)
+        self._assert_closed(opened)
+
+    def test_closed_pipe_goes_to_devnull_and_the_spare_handle_is_closed(self):
+        with tempfile.TemporaryFile() as pipe:
+            opened = self._said(pipe.fileno)
+            self.assertEqual(len(opened), 1)
+            self._assert_closed(opened)
+            self.assertTrue(stat.S_ISCHR(os.fstat(pipe.fileno()).st_mode))
+
+    def test_devnull_opened_under_the_stream_number_stays_open(self):
+        """The stream's own handle was closed, so devnull gets its number: closing it would undo the repair."""
+        null = os.open(os.devnull, os.O_WRONLY)
+        self.addCleanup(os.close, null)
+        with mock.patch.object(drill.os, "open", return_value=null):
+            drill._say("FAIL", mock.Mock(fileno=lambda: null, write=mock.Mock(side_effect=OSError(9, "bad"))))
+        self.assertTrue(stat.S_ISCHR(os.fstat(null).st_mode))
+
 
 if __name__ == "__main__":
     unittest.main()

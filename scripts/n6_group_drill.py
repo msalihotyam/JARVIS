@@ -46,9 +46,12 @@ that file is never deleted or replaced (on Windows nobody can rename or delete a
 and disk errors never raise: they are a ``Refused``. A bug in this code still raises, after the lock is
 gone; the command line exits through argparse on wrong options.
 
-A left-over lock is taken over only when it is a plain regular file; a folder or a link there is a refusal.
-Accepted limits: a power cut between the rename of a receipt and the write of its folder entry can bring the
-older receipt back, and a second local program that swaps files in the same moment can get past the checks.
+A left-over lock is taken over only when it is an empty plain regular file; a folder or a link there is a
+refusal, and so is a file that holds something: no lock does, so it is another run's file (its inbox) and is
+kept.
+Accepted limits: another run's inbox that is still empty looks like a left-over lock, a power cut between
+the rename of a receipt and the write of its folder entry can bring the older receipt back, and a second
+local program that swaps files in the same moment can get past the checks.
 No network, no process start, no default path. CLI exit: 0 passed, 1 not passed, 2 refused.
 """
 from __future__ import annotations
@@ -406,7 +409,8 @@ def _old_receipt(group: str, target: Path) -> dict[str, Any] | None:
 
 def _take_lock(lock: Path, first: os.stat_result, seen: os.stat_result) -> int | None:
     """An open handle on ``lock``, created by this call; None when it stays taken for LOCK_WAIT_S or its
-    folder is no longer the one ``first`` was read from, or the lock is the inbox (its stat ``seen``)."""
+    folder is no longer the one ``first`` was read from, or the lock is the inbox (its stat ``seen``) or
+    holds something."""
     # shortcut: only Windows keeps a held lock from being deleted as left over, use flock to run elsewhere
     # shortcut: a folder swapped between the last check and a delete is not seen, delete by handle if
     # someone hostile can write next to the receipts
@@ -423,14 +427,14 @@ def _take_lock(lock: Path, first: os.stat_result, seen: os.stat_result) -> int |
             left = os.lstat(lock)  # no writer of this tool leaves a folder or a link there
             if (not taken_over and _plain(left) and time.time() - left.st_mtime > LOCK_STALE_S
                     and not _moved(lock.parent, first)):
-                if _own_file(seen, lock):
+                if left.st_size or _own_file(seen, lock):  # nothing is ever written into a lock
                     return None
                 taken_over = True
-                # The inbox is not open yet and could be renamed to the lock's name right here. A rename
-                # destroys nothing, so what was moved away is compared once more before it is deleted.
+                # An inbox, this run's or another's, could be renamed to the lock's name right here. A rename
+                # destroys nothing, so what was moved away is looked at once more before it is deleted.
                 aside = lock.with_name(f"{lock.name}.{os.urandom(8).hex()}")
                 os.rename(lock, aside)
-                if _own_file(seen, aside):
+                if os.lstat(aside).st_size or _own_file(seen, aside):
                     os.rename(aside, lock)
                     return None
                 os.unlink(aside)
