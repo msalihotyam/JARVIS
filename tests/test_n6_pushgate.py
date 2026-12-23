@@ -483,6 +483,53 @@ class PinnedRemoteTests(GateFixture):
                 self.assertIn("push outcome unknown", verdict.reason)
                 self.assertEqual([c[0] for c in self.rec.calls].count("push"), 1)
 
+    # git ls-remote also lists every ref that only ends in the asked name
+    def test_remote_ref_that_only_ends_in_main_does_not_hide_the_push(self):
+        for ref in ("refs/heads/a/refs/heads/main", "refs/heads/x/refs/heads/main", "refs/x/ş/refs/heads/main"):
+            with self.subTest(ref):
+                self.ok(self.remote, "update-ref", "refs/heads/main", self.base)
+                self.ok(self.remote, "update-ref", ref, self.base)
+                self.assertEqual(self.ok(self.remote, "ls-remote", str(self.remote), "refs/heads/main").count("\n"), 1)
+                self.assertEqual(self.run_gate(), m.Verdict("pushed", "key 1 and key 2 held", self.sha))
+                self.assertEqual(self.remote_main(), self.sha)
+                self.ok(self.remote, "update-ref", "-d", ref)
+
+    def confirm(self, *lines):
+        """None when this ls-remote answer confirms the push, else (status, reason); no git runs."""
+        rec = Rec(lambda cwd, *args: (0, "\n".join(lines)))
+        try:
+            m._confirm_pushed(rec, self.repo, self.sha)
+        except m._Stop as stop:
+            return stop.status, stop.reason
+        finally:
+            self.assertEqual(rec.calls, [("ls-remote", URL, "refs/heads/main")])
+        return None
+
+    def test_only_the_exact_main_record_counts(self):
+        line = self.sha + "\trefs/heads/main"
+        tails = [f"{sha}\t{ref}/refs/heads/main" for sha in (self.base, self.sha)
+                 for ref in ("refs", "refs/heads", "refs/tags", "refs/remotes/origin", "refs/heads/refs/heads/main")]
+        for lines in ([line], [line, *tails], [*tails, line], [*tails[:3], line, *tails[3:]]):
+            with self.subTest(lines=len(lines), at=lines.index(line)):
+                self.assertIsNone(self.confirm(*lines))
+
+    def test_neg_no_exact_or_two_exact_or_malformed_records_stay_blocked(self):
+        sha, line = self.sha, self.sha + "\trefs/heads/main"
+        tail, other = sha + "\trefs/heads/x/refs/heads/main", self.base + "\trefs/heads/main"
+        for lines in ((tail,), (tail, tail), (tail, other), (other, tail), (line, line), (line, tail, line),
+                      (line, tail, other), (line, ""), ("", line), (line, "", tail), (line, "warning: x"),
+                      (line, sha), (line, "\trefs/heads/x/refs/heads/main"), (line, sha + "\t"),
+                      (line, sha + "\trefs/heads/dev"), (line, sha + "\tHEAD"), (line, sha + "\tx/refs/heads/main"),
+                      (line, sha + "\trefs/heads/xrefs/heads/main"), (line, line + "^{}"), (line, tail + "\r"),
+                      (line, sha + "\trefs/heads/a b/refs/heads/main"), (line, line + "\t" + tail),
+                      (line, tail[1:]), (line, "0" + tail), (line, tail.replace("\t", " ")),
+                      (line, tail.replace("\t", "\t\t")), (line, " " + tail), (tail, line + "\r"), (tail, line + " "),
+                      (tail, sha + " refs/heads/main"), (tail, sha + "\trefs/heads/Main"), (tail, sha[:39] + line[40:]),
+                      (tail, sha + "\trefs/heads/main/"), (tail, "g" * 40 + "\trefs/heads/main")):
+            with self.subTest(lines=[x[-60:] for x in lines]):
+                self.assertEqual(self.confirm(*lines), (
+                    "blocked", "push outcome unknown: remote main does not show the approved commit"))
+
     # another fetch in the same worktree writes FETCH_HEAD: the confirmation must not read it
     def test_neg_fetch_head_is_not_the_confirmation(self):
         def git(cwd, *args):

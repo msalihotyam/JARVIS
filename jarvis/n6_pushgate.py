@@ -63,6 +63,8 @@ _KEY1_HEADER_RE = re.compile(
 _REF_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}")
 _LANE_RE = re.compile(r"[A-Za-z0-9._-]{1,80}")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+# one "git ls-remote <url> refs/heads/main" line; group 2 is set when the ref only ends in that name
+_MAIN_RECORD_RE = re.compile(r"([0-9a-f]{40})\t(refs/(?:[^\x00-\x20\x7f~^:?*\[\\]+/)?)?refs/heads/main")
 
 
 @dataclass(frozen=True)
@@ -186,7 +188,9 @@ def _confirm_pushed(git: Git, repo: Path, sha: str) -> None:
         raise _block("push outcome unknown: remote main could not be read: " + type(exc).__name__) from exc
     if rc != 0:
         raise _block("push outcome unknown: remote main could not be read")
-    if out != sha + "\trefs/heads/main":  # compared whole: git also lists refs that only end in that name
+    # git also lists refs that only end in that name: they are ignored, any other line is doubt
+    records = [_MAIN_RECORD_RE.fullmatch(line) for line in out.split("\n")]
+    if None in records or [r[1] for r in records if r and r[2] is None] != [sha]:
         raise _block("push outcome unknown: remote main does not show the approved commit")
 
 
