@@ -7,7 +7,9 @@ done(item) | failed(reason) and feeds done items to the inbox merge as a third r
 The file is append-only JSONL under talk/state, one line per transition, replayed when the service
 restarts. A torn last line (a crash mid-write) is ignored and counted; any other unreadable line (a blank one
 too) is skipped and counted. After a restart the worker resumes unfinished(), and the core pages finished()
-by update_id to offer each done item again (it dedupes by item id). Single writer (K33): one open MediaQueue
+by update_id to offer each done item again (it dedupes by item id). When an append no longer fits MAX_FILE,
+the file is first rewritten with the same lines in the same order, non-ASCII text as UTF-8 bytes instead of
+escapes; the rewrite replaces the file in one step, so a crash leaves the old one whole. Single writer (K33): one open MediaQueue
 per path holds an OS lock on <path>.lock until close(); a second one is refused queue_busy. No public method
 raises: a refusal is Refused(reason) with one ASCII reason word.
 """
@@ -35,7 +37,7 @@ MAX_UID = 2**63 - 1
 MAX_TEXT = 4000  # the inbox text cap
 MAX_STR = 4096
 MAX_LINE = 256 * 1024  # escaped worst case: three 4096-char astral fields at 12 bytes a char
-MAX_FILE = 64 * 1024 * 1024  # shortcut: no compaction, appends stop at this size ("file_full"); compact before then
+MAX_FILE = 64 * 1024 * 1024  # an append that does not fit even after a compaction is refused "file_full"
 STATES = ("queued", "fetching", "transcribing", "done", "failed")
 OPEN = ("queued", "fetching", "transcribing")
 COUNT_KEYS = ("written", "corrupt", "torn", "refused")
@@ -195,6 +197,18 @@ def _unlock_writer(fd):
         pass  # the write before it stands; only the lock handle failed
 
 
+def _sync_dir(path):
+    """Make a new directory entry durable where the platform can (Windows opens no directory)."""
+    try:
+        d = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(d)
+        finally:
+            os.close(d)
+    except OSError:
+        pass
+
+
 class MediaQueue:
     """The queue file at path (talk/state/QUEUE_NAME in the service); thread-safe, never raises.
 
@@ -214,6 +228,7 @@ class MediaQueue:
         self._end = 0  # the file size this object last read or wrote
         self._fresh_line = False  # the file ends mid-line: the next append starts a new one
         self._cut = None  # where an unusable torn tail starts: the next write cuts it off
+        self._try_at = 0  # below this file size a compaction cannot free enough: not tried
         self._counts = dict.fromkeys(COUNT_KEYS, 0)
         self._broken = None
         with self._lock:
@@ -354,21 +369,95 @@ class MediaQueue:
         data = json.dumps(line, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         if len(data) > MAX_LINE:
             return Refused("too_long")  # a reload would skip it: never write what cannot be read back
+        refused = self._append_once(data + b"\n", room)
+        if refused == Refused("file_full"):
+            try:
+                if self._compact():
+                    refused = self._append_once(data + b"\n", room)
+            except OSError:
+                return Refused("write_failed")  # the old file stands; the caller may try again
+        if refused is not None:
+            return refused
+        self._counts["written"] += 1
+        return self._apply(line)  # durable, so memory holds it even when close failed
+
+    def _append_once(self, data, room):
         try:
             f, st = self._opened(True)
         except OSError:
             return Refused("write_failed")  # nothing landed
         try:
-            refused = self._append(f, st, data + b"\n", room)
+            return self._append(f, st, data, room)
         finally:
             try:
                 f.close()
             except OSError:  # the line is fsynced or rolled back already; the handle is not trusted: refuse until reload
                 self._broken = "write_failed"
-        if refused is not None:
-            return refused
-        self._counts["written"] += 1
-        return self._apply(line)  # durable, so memory holds it even when close failed
+
+    def _compact(self):
+        """Rewrite the file denser: True once replaced, False when too little would be gained.
+
+        Every line stays, in order; one this reader cannot read is copied byte for byte. OSError leaves the old
+        file in place. Runs under the writer lock with no handle open (Windows replaces no open file).
+        """
+        if self._end < self._try_at:
+            return False
+        least = MAX_FILE // 64  # a full rewrite must buy room for many appends, not for one
+        path = os.path.realpath(self._path)  # an 8.3 alias would become the new file's name
+        tmp = path + ".compact"
+        try:
+            os.unlink(tmp)  # left by a crash
+        except FileNotFoundError:
+            pass
+        flags = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NOINHERIT", 0)
+        src, st = self._opened(False)
+        with src:
+            fd = os.open(tmp, flags | os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                read = written = 0
+                inside = False  # in a line longer than one piece: its pieces are no lines of their own
+                with open(fd, "wb", buffering=-1) as out:
+                    while piece := src.readline(MAX_LINE + 1):
+                        read += len(piece)
+                        if read > self._end:
+                            raise OSError("queue file grew while read")
+                        kept = piece if inside else self._dense(piece)
+                        inside = not piece.endswith(b"\n")
+                        out.write(kept)
+                        written += len(kept)
+                    gain = self._end - written
+                    if gain < least:
+                        self._try_at = self._end + least - gain  # new lines free at most their own size
+                        return False
+                    out.flush()
+                    os.fsync(out.fileno())
+                src.close()
+                now = os.lstat(path)
+                if now.st_size != self._end or not os.path.samestat(now, st):
+                    raise OSError("queue file changed while compacted")
+                os.replace(tmp, path)
+            finally:
+                try:
+                    os.unlink(tmp)  # gone already after the replace
+                except OSError:
+                    pass
+        _sync_dir(path)
+        self._end, self._try_at = written, written + least
+        return True
+
+    def _dense(self, piece):
+        """piece with its escapes as UTF-8, or piece itself unless that reads back as the same line."""
+        if b"\\u" not in piece:
+            return piece
+        body = piece.removesuffix(b"\n")
+        line = self._decode(body)
+        if line is None:
+            return piece
+        try:
+            dense = json.dumps(line, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        except ValueError:  # a lone surrogate has no UTF-8 form
+            return piece
+        return dense + piece[len(body):] if self._decode(dense) == line else piece
 
     def _append(self, f, st, data, room):
         """None once data is durable at the end of f, else Refused with the file as memory holds it."""
@@ -425,15 +514,8 @@ class MediaQueue:
         except BaseException:
             f.close()
             raise
-        if created:  # make the new directory entry durable where the platform can (Windows opens no directory)
-            try:
-                d = os.open(os.path.dirname(path), os.O_RDONLY)
-                try:
-                    os.fsync(d)
-                finally:
-                    os.close(d)
-            except OSError:
-                pass
+        if created:
+            _sync_dir(path)
         return f, got
 
     def _load(self):

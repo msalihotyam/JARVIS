@@ -676,6 +676,179 @@ class CrashTest(Base):
         self.assertEqual(self.q.move(1, "done", text="é" * mq.MAX_TEXT).state, "done")
         self.assertEqual(self.reopen().get(1).state, "done")
 
+    TURKISH = "Yarın akşam yediye doğru çarşıdan süt, ekmek ve şeker almayı unutma lütfen; ağabeyim de gelecek. "
+
+    def grown(self, extra=b"", tail=b""):
+        """A finished voice entry, a started one and a queued one, all Turkish; extra raw bytes; MAX_FILE full."""
+        self.q.put(1, voice())
+        for state in ("fetching", "transcribing"):
+            self.q.move(1, state)
+        self.q.move(1, "done", text=(self.TURKISH * 30)[:mq.MAX_TEXT])
+        self.q.put(2, wire.Document(-100123, 2, 1700000000, "doc-2", None, None, self.TURKISH))
+        self.q.move(2, "fetching")
+        self.q.put(3, wire.Photo(7, 3, 1700000000, "photo-3", 1234, None, self.TURKISH))
+        with open(self.path, "ab") as f:
+            f.write(extra + tail)
+        self.reopen()
+        self.addCleanup(setattr, mq, "MAX_FILE", mq.MAX_FILE)
+        mq.MAX_FILE = self.path.stat().st_size
+        return self.path.read_bytes()
+
+    def entries(self):
+        return [self.q.get(n) for n in (1, 2, 3)]
+
+    def assertOldFile(self, before):
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), [mq.QUEUE_NAME, mq.QUEUE_NAME + ".lock"])
+
+    def test_crash_during_compaction_keeps_old_file(self):
+        class Crash(BaseException):
+            pass
+        before = self.grown()
+        held, tmp = self.entries(), pathlib.Path(str(self.path) + ".compact")
+        real = os.unlink
+
+        def dead(path, *a, **k):  # a killed process cleans nothing up
+            if os.path.exists(path):
+                raise PermissionError("dead")
+            return real(path, *a, **k)
+        for step in ("fsync", "replace"):
+            with self.subTest(step), mock.patch.object(mq.os, step, side_effect=Crash()), \
+                    mock.patch.object(mq.os, "unlink", dead):
+                with self.assertRaises(Crash):
+                    self.q.move(3, "fetching")
+            self.assertTrue(tmp.exists())  # the half-made copy is there, the queue file is whole
+            self.assertEqual(self.path.read_bytes(), before)
+            self.reopen()
+            self.assertEqual((self.entries(), self.q.counts["corrupt"]), (held, 0))
+            if step == "fsync":
+                tmp.unlink()
+        self.assertEqual(self.q.move(3, "fetching").state, "fetching")  # the leftover does not block the next one
+        self.assertFalse(tmp.exists())
+        self.assertLess(self.path.stat().st_size, len(before))
+
+    def test_pending_rows_survive_compaction(self):
+        before = self.grown()
+        held = self.entries()
+        self.assertEqual(self.q.move(3, "failed", reason="x").state, "failed")
+        after = self.path.read_bytes()
+        self.assertLess(len(after), len(before))
+        old, new = ([json.loads(x) for x in b.splitlines()] for b in (before, after))
+        self.assertEqual(new, old + [{"u": 3, "s": "failed", "r": "x"}])  # every line, in order
+        self.reopen()
+        self.assertEqual((self.q.get(1), self.q.get(2)), tuple(held[:2]))
+        self.assertEqual((self.q.get(3).state, self.q.get(3).descriptor), ("failed", held[2].descriptor))
+        self.assertEqual(self.q.counts, {"written": 0, "corrupt": 0, "torn": 0, "refused": 0})
+
+    def test_append_works_after_compaction(self):
+        before = self.grown(tail=b'{"u":3,"s":"fetching"}')  # a usable tail without its newline stays one line
+        self.assertEqual(self.q.move(3, "done", text="tamam").state, "done")
+        self.assertLess(self.path.stat().st_size, len(before))
+        self.assertEqual(self.q.move(2, "failed", reason="y").state, "failed")  # the next one, on the new file
+        self.assertRefused(self.queue().get(1), "queue_busy")  # the writer lock outlives the replace
+        held = self.entries()
+        self.reopen()
+        self.assertEqual((self.entries(), self.q.counts["corrupt"]), (held, 0))
+
+    def test_compaction_error_is_write_failed_and_leaves_no_copy(self):
+        before = self.grown()
+        for step in ("fsync", "replace"):
+            with self.subTest(step), mock.patch.object(mq.os, step, side_effect=OSError("disk")):
+                self.assertRefused(self.q.move(3, "fetching"), "write_failed")
+            self.assertOldFile(before)
+        self.assertEqual(self.q.move(3, "fetching").state, "fetching")  # tried again, not given up
+
+    def test_small_gain_leaves_the_file_and_is_not_tried_again_until_it_grew(self):
+        self.q.put(1, doc())
+        self.q.put(2, wire.Document(7, 2, 1700000000, "f", None, None, "ş"))  # 4 bytes to gain
+        before = self.path.read_bytes()
+        # least = 5, one more than there is
+        with mock.patch.object(mq, "MAX_FILE", 64 * 5), mock.patch.object(mq.os, "replace") as swap:
+            self.assertRefused(self.q.move(1, "fetching"), "file_full")
+            swap.assert_not_called()
+            self.assertOldFile(before)
+            with mock.patch.object(self.q, "_dense", side_effect=AssertionError("read again")):
+                self.assertRefused(self.q.move(1, "fetching"), "file_full")
+            self.assertEqual(self.q._try_at, len(before) + 1)
+
+    def test_compaction_copies_what_it_cannot_read_byte_for_byte(self):
+        esc = b"\\u015f"
+        odd = (b"", b"{not json " + esc, b'{"u":9,"s":"done","t":"' + esc + b'","x":1}',
+               b'{"u":9,"s":"queued","k":"document","d":{"chat_id":7,"message_id":1e400,"date":1,"file_id":"' + esc
+               + b'","file_size":null,"mime_type":null,"caption":null}}',  # reads as infinity: no JSON form
+               b'{"u":9,"s":"queued","k":"document","d":{"chat_id":7,"message_id":1,"date":1,"file_id":"\\ud800'
+               + b'","file_size":null,"mime_type":null,"caption":null}}',  # a lone surrogate: no UTF-8 form
+               b" " * (mq.MAX_LINE + 1) + b'{"u":3,"s":"done","t":"' + esc + b'"}')  # its last piece looks like a line
+        for n in range(10, 14):  # enough to gain beside the long line
+            self.q.put(n, voice(n))
+            for state in ("fetching", "transcribing"):
+                self.q.move(n, state)
+            self.q.move(n, "done", text=(self.TURKISH * 30)[:mq.MAX_TEXT])
+        self.grown(extra=b"".join(x + b"\n" for x in odd))
+        held, corrupt = self.entries(), self.q.counts["corrupt"]
+        self.assertEqual(corrupt, len(odd))
+        self.assertEqual(self.q.move(3, "fetching").state, "fetching")
+        self.assertEqual(tuple(self.lines()[-len(odd) - 2:-2]), odd)
+        self.reopen()
+        self.assertEqual((self.entries()[:2], self.q.counts["corrupt"]), (held[:2], corrupt))
+
+    def test_file_changed_by_another_writer_during_compaction_is_not_replaced(self):
+        before = self.grown()
+        row, real, opened = b'{"u":3,"s":"fetching"}\n', os.fsync, self.q._opened
+
+        def add(*_):
+            with open(self.path, "ab") as f:
+                f.write(row)
+
+        def cut(*_):
+            os.truncate(self.path, len(before))
+
+        def swap(*_):
+            other = self.state / "other"
+            other.write_bytes(before)
+            os.replace(other, self.path)
+
+        def opened_late(write):
+            got = opened(write)
+            if not write:
+                add()
+            return got
+        # grew and shrank back around the read; grew after it; another file of the same size
+        for name, early, late, left in (("read", opened_late, cut, before + row), ("size", opened, add, before + row),
+                                        ("file", opened, swap, before)):
+            if name == "file" and os.name == "nt":
+                continue  # Windows replaces no file that is open: src still is at that point
+            with self.subTest(name), mock.patch.object(self.q, "_opened", early), \
+                    mock.patch.object(mq.os, "fsync", lambda fd: (real(fd), late())):
+                self.assertRefused(self.q.move(3, "fetching"), "write_failed")
+            self.assertOldFile(left)
+            cut()
+
+    def test_same_size_file_put_in_its_place_is_not_replaced(self):
+        before = self.grown()
+        with mock.patch.object(mq.os.path, "samestat", side_effect=[True, True, False]):  # append, read, before replace
+            self.assertRefused(self.q.move(3, "fetching"), "write_failed")
+        self.assertOldFile(before)
+
+    def test_compaction_makes_room_for_many_long_voice_notes(self):  # the worker's real rows, a year's shape scaled
+        self.addCleanup(setattr, mq, "MAX_FILE", mq.MAX_FILE)
+        mq.MAX_FILE = 256 * 1024
+        plain, n = 0, 0
+        while True:
+            n += 1
+            got = self.q.put(n, voice(n))
+            if got == mq.Refused("file_full"):
+                break
+            self.q.move(n, "fetching")
+            self.q.move(n, "transcribing")
+            self.assertEqual(self.q.move(n, "done", text=self.TURKISH * 10).state, "done")
+            plain += len(json.dumps(self.TURKISH * 10)) + 200
+            self.assertLessEqual(self.path.stat().st_size, mq.MAX_FILE)
+        self.assertGreater(plain, mq.MAX_FILE)  # more than the escaped rows alone could hold
+        self.reopen()
+        self.assertEqual([self.q.get(i).text for i in range(1, n)], [self.TURKISH * 10] * (n - 1))
+        self.assertEqual(self.q.counts["corrupt"], 0)
+
 
 class StaticTest(unittest.TestCase):
     def test_no_network_subprocess_or_environment_use(self):
