@@ -34,6 +34,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -513,6 +514,7 @@ READER_FOREIGN_RE = re.compile(
     "\U00010e60-\U00010e7f\U00010ec0-\U00010eff\U0001ee00-\U0001eeff"
     "\ud800-\udfff]")
 PUSH_RETRY_S = 600  # a blocked approval is re-checked at most once per 10 min
+N6_JUDGE_S = 10  # N6PUSHWIRE1: the push waits at most this long for the N6 receipt
 APPROVAL_RE = re.compile(r"push-([0-9a-f]{7,40})(?:-([A-Za-z0-9._-]+))?")
 # KEY1PATH1: key 1 is honoured only when its first line is this header (written by write_key1 alone);
 # reason (1-120 printable ASCII, no "=", no edge space) appears iff by=manual or by=hands (KEY1LIVE1FIX:
@@ -9769,6 +9771,7 @@ class Conveyor:
                 if why is None:
                     why = self.fast_forward(sha)
                 if why is None:
+                    self.n6_receipt(f, sha)  # an observation: no return value, never raises
                     rc, out = self.cmd(["git", "push", "origin", f"{sha}:refs/heads/main"])
                     if rc != 0:
                         why = f"git push rc={rc}: {out.strip()[-200:]}"
@@ -9789,6 +9792,22 @@ class Conveyor:
         state = {k: v for k, v in state.items() if k in names}  # approval gone: item gone
         if state or self.push_file.exists():
             self.write_atomic(self.push_file, json.dumps(state, indent=2))
+
+    def n6_receipt(self, key1, sha):
+        """N6PUSHWIRE1: build/n6/ffpush/<sha>.json before the push; a judge later than N6_JUDGE_S only has `box`."""
+        try:
+            if str(ROOT) not in sys.path:
+                sys.path.append(str(ROOT))
+            from jarvis.n6_pushfacts import judge_candidate
+            (out := self.root / "build" / "n6" / "ffpush").mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".ffpush-", dir=out.parent, ignore_cleanup_errors=True) as box:
+                job = threading.Thread(target=judge_candidate, args=(self.cmd, self.root, Path(box), key1, self.now), daemon=True)
+                job.start()
+                job.join(N6_JUDGE_S)
+                if not job.is_alive():
+                    os.rename(Path(box) / "out" / f"{sha}.json", out / f"{sha}.json")
+        except Exception:  # noqa: BLE001 - a receipt never stops or changes a push
+            return
 
     def to_done(self, f, suffix=""):
         """Move an approval to build/approvals/done/<name><suffix>, never over an earlier record."""
