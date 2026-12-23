@@ -10,6 +10,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -22,6 +23,8 @@ from scripts.retire_old_link import Refused, Retired, retire
 PC = bytes.fromhex("e04fd020ea3a6910a2d808002b30309d")
 USER = bytes.fromhex("471a0359723fa74489c55595fe6b30ee")
 LINK_CLASS = bytes.fromhex("0114020000000000c000000000000046")
+DELEGATE = bytes.fromhex("741a595e96dfd3488d671733bcee28bac5cdfadf9f6756418947c5c76bc0b67f")
+DOCUMENTS = uuid.UUID("FDD39AD0-238F-46AF-ADB4-6C85480369C7").bytes_le
 
 
 def item(body: bytes) -> bytes:
@@ -29,9 +32,22 @@ def item(body: bytes) -> bytes:
 
 
 def named(name: str, signature: int = 0xBEEF0004) -> bytes:
-    """One file item: a 14 byte head, then the block with the long name, then the block's offset."""
-    block = struct.pack("<HHIIIH", 0, 9, signature, 0, 0, 18) + name.encode("utf-16-le") + b"\0\0"
-    return item(bytes(12) + block + struct.pack("<H", 14))
+    """One file or folder item: its type and short name, the block with the long name, the block's offset."""
+    kind = b"2" if name.lower().endswith(".exe") else b"1"
+    return item(kind + bytes(11) + b"A\0" + name_block(name, 16, signature))
+
+
+def name_block(name: str, at: int, signature: int = 0xBEEF0004) -> bytes:
+    text = name.encode("utf-16-le") + b"\0\0"
+    return (struct.pack("<HHIIIH", 48 + len(text), 9, signature, 0, 0, 46) + bytes(28) + text
+            + struct.pack("<H", at))
+
+
+def first_user_item(name: str) -> bytes:
+    """The item below the user's folder: Windows puts a folder item into one of another kind."""
+    inner = struct.pack("<H", 22) + b"1" + bytes(11) + b"ABCDEF~1"[:7] + b"\0"
+    head = b"t\0" + struct.pack("<H", len(inner) + 6) + b"CFSF" + inner + bytes(2) + DELEGATE
+    return item(head + name_block(name, len(head) + 2))
 
 
 def pc_items(target: str, signature: int = 0xBEEF0004) -> list[bytes]:
@@ -41,7 +57,8 @@ def pc_items(target: str, signature: int = 0xBEEF0004) -> list[bytes]:
 
 
 def user_items(target: str) -> list[bytes]:
-    return [item(b"\x1f\x49" + USER), *(named(name) for name in target.split("\\")[3:])]
+    first, *names = target.split("\\")[3:]
+    return [item(b"\x1f\x49" + USER), first_user_item(first), *(named(name) for name in names)]
 
 
 def link_bytes(target: str, *, items: list[bytes] | None = None, size: int = 76, flags: int = 0x3,
@@ -52,6 +69,19 @@ def link_bytes(target: str, *, items: list[bytes] | None = None, size: int = 76,
     info = struct.pack("<6I", 28, where, 0, 28, 0, 28 + len(path)) + path + suffix + b"\0"
     head = struct.pack("<I16sI", size, kind, flags).ljust(size, b"\0")
     return head + struct.pack("<H", len(ids)) + ids + struct.pack("<I", len(info) + 4) + info
+
+
+def item_places(raw: bytes) -> list[int]:
+    """Where each shell item of a link starts."""
+    places, at = [], 78
+    while size := struct.unpack_from("<H", raw, at)[0]:
+        places.append(at)
+        at += size
+    return places
+
+
+def patch(raw: bytes, at: int, new: bytes) -> bytes:
+    return raw[:at] + new + raw[at + len(new):]
 
 
 def snapshot(folder: Path) -> dict[str, tuple[int, bytes]]:
@@ -78,6 +108,38 @@ class _Case(unittest.TestCase):
 
     def real_link(self, target: str | Path) -> None:
         self.assertTrue(QFile.link(str(target), str(self.link)))
+
+    def user_link(self) -> bytes:
+        """The bytes of a real link; TEMP is below the user's folder, so its items start there."""
+        self.real_link(self.target)
+        raw = self.link.read_bytes()
+        if raw[80:98] != b"\x1f\x49" + USER:
+            self.skipTest("TEMP is not below the user's folder")
+        return raw
+
+    def this_pc_link(self) -> bytes:
+        """A link to the old app whose root and drive items Windows made."""
+        self.real_link(Path(os.environ["SystemRoot"]) / "notepad.exe")
+        raw = self.link.read_bytes()
+        self.assertEqual(raw[80:98], b"\x1f\x50" + PC)
+        root, drive, folder = item_places(raw)[:3]
+        return link_bytes(self.target, items=[raw[root:drive], raw[drive:folder], *pc_items(self.target)[2:]])
+
+    def windows_target(self) -> str:
+        return os.path.normcase(QFile.symLinkTarget(str(self.link)))
+
+    def assert_only_the_real_one_is_taken(self, good: bytes, cases: dict[str, bytes],
+                                          same: tuple[str, ...] = ()) -> None:
+        """``good`` opens the old app; each case but ``same`` opens something else or nothing in Windows."""
+        self.link.write_bytes(good)
+        self.assertEqual(self.windows_target(), os.path.normcase(self.target))
+        self.assertEqual(self.run_it(apply=False), Retired(False, None))
+        for name, raw in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(raw, good)
+                self.link.write_bytes(raw)
+                self.assertEqual(self.windows_target() == os.path.normcase(self.target), name in same)
+                self.assert_kept("unreadable_link")
 
     def run_it(self, **changed):
         args = {"desktop": self.desktop, "old_app": self.app, "archive": self.archive, "apply": True}
@@ -120,12 +182,82 @@ class NegativeTests(_Case):
             "other drive": link_bytes(self.target, items=pc_items("Q" + self.target[1:])),
             "other file": link_bytes(self.target, items=[*good[:-1], named("other.exe")]),
             "no long name": link_bytes(self.target, items=pc_items(self.target, 0xBEEF0005)),
+            "path without a folder": link_bytes("JARVIS.exe", items=user_items(self.target)),
             "not ascii": link_bytes(self.target.replace("JARVIS.exe", "JARVİS.exe")),
         }
         for name, raw in cases.items():
             with self.subTest(name):
                 self.link.write_bytes(raw)
                 self.assert_kept("unreadable_link")
+
+    def test_neg_real_link_with_an_installer_id_is_kept(self):
+        good = self.user_link()
+        flags = struct.unpack_from("<I", good, 20)[0] | 0x1000
+        block = struct.pack("<II", 0x314, 0xA0000006).ljust(0x314, b"\0")
+        self.assertEqual(good[-4:], bytes(4))
+        self.assert_only_the_real_one_is_taken(good, {
+            "installer id": patch(good, 20, struct.pack("<I", flags))[:-4] + block + bytes(4)})
+
+    def test_neg_real_link_with_another_item_type_is_kept(self):
+        good = self.user_link()
+        root, first, *folders, file = item_places(good)
+        cases = {"root": patch(good, root + 2, b"\0"), "first": patch(good, first + 2, b"1"),
+                 "inside first": patch(good, first + 12, b"\0"), "file": patch(good, file + 2, b"\0"),
+                 "file as folder": patch(good, file + 2, b"1")}
+        for number, place in enumerate(folders):
+            cases[f"folder {number}"] = patch(good, place + 2, b"\0")
+        self.assert_only_the_real_one_is_taken(good, cases, same=("file as folder",))
+
+    def test_neg_this_pc_link_with_another_root_or_drive_item_is_kept(self):
+        good = self.this_pc_link()
+        root, drive, folder = item_places(good)[:3]
+        length = struct.unpack_from("<H", good, 76)[0] - (folder - drive - 7)
+        short = good[:drive] + item(good[drive + 2:drive + 7]) + good[folder:]
+        self.assert_only_the_real_one_is_taken(good, {
+            "drive item cut short": patch(short, 76, struct.pack("<H", length)),
+            "root type": patch(good, root + 2, b"\0"), "drive type": patch(good, drive + 2, b"\0"),
+            "drive goes on": patch(good, drive + 6, b"x")})
+
+    def test_neg_real_link_with_an_odd_first_item_is_kept(self):
+        good = self.user_link()
+        first = item_places(good)[1]
+        outer = struct.unpack_from("<H", good, first + 4)[0]
+        after = first + 4 + outer
+        self.assert_only_the_real_one_is_taken(good, {
+            "outer size": patch(good, first + 4, struct.pack("<H", outer + 1)),
+            "sign": patch(good, first + 6, b"X"),
+            "inner size": patch(good, first + 10, b"\0"),
+            "short name without end": patch(good, after - 1, b"x"),
+            "first class id": patch(good, after + 2, b"\0"), "second class id": patch(good, after + 18, b"\0")})
+
+    def test_neg_link_whose_long_name_windows_does_not_read_is_kept(self):
+        good = self.this_pc_link()
+        file = item_places(good)[-1]  # its short name is "A", so Windows shows when it uses that one
+        block = file + 16
+        self.assert_only_the_real_one_is_taken(good, {
+            "size": patch(good, block, b"\0\0"), "version": patch(good, block + 2, b"\0"),
+            "zero field": patch(good, block + 18, b"\1"), "second text": patch(good, block + 36, b"\1")})
+
+    def test_neg_real_link_sent_to_another_folder_by_its_last_blocks_is_kept(self):
+        good = self.user_link()
+        special, known = (good.index(struct.pack("<I", sign)) - 4 for sign in (0xA0000005, 0xA000000B))
+        without_known = good[:known] + good[known + 28:]
+        self.assertLess(special, known)
+        self.assert_only_the_real_one_is_taken(good, {
+            "known": patch(good, known + 8, DOCUMENTS),
+            "special": patch(without_known, special + 8, struct.pack("<I", 5))})
+        self.assert_only_the_real_one_is_taken(without_known, {})
+        good = self.this_pc_link()
+        self.assert_only_the_real_one_is_taken(good, {
+            "special": good + struct.pack("<5I", 16, 0xA0000005, 5, 45, 0),
+            "known": good + struct.pack("<II", 28, 0xA000000B) + DOCUMENTS + struct.pack("<II", 45, 0),
+        }, same=("special", "known"))
+
+    def test_neg_path_that_is_too_long_for_windows_is_refused(self):
+        self.real_link(self.target)
+        for length in (32_760, 40_000):
+            self.assert_kept("unreadable_link", desktop="C:\\" + "a" * length)
+        self.assert_kept("not_moved", archive="C:\\" + "a" * 32_766)
 
     def test_neg_link_cut_at_any_place_is_kept(self):
         raw = link_bytes(self.target)
@@ -275,6 +407,15 @@ class CommandTests(_Case):
         self.assertEqual(self.command("--apply"), (1, "link okunamadı, yerinde kaldı"))
         self.archive = self.desktop
         self.assertEqual(self.command("--apply"), (1, "klasör yolu uygun değil, hiçbir şey değişmedi"))
+
+    def test_command_with_a_path_that_is_too_long_for_windows_says_it(self):
+        self.real_link(self.target)
+        self.archive = "C:\\" + "a" * 40_000
+        self.assertEqual(self.command("--apply"), (1, "link taşınamadı, yerinde kaldı"))
+        self.desktop = self.archive
+        self.archive = self.base / "archive"
+        self.assertEqual(self.command("--apply"), (1, "link okunamadı, yerinde kaldı"))
+        self.assertTrue(self.link.exists())
 
     def test_command_needs_all_three_folders(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as left:
