@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_app_store.PruneTests": 12.0,
+    "tests.test_app_store.LinkTests": 5.0,
+    "tests.test_app_store.CheckTests": 4.0,
+    "tests.test_app_store.MakeTests": 12.0,
+    "tests.test_app_store.SizeTests": 30.0
+  }
+}
