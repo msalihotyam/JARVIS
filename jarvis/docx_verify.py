@@ -63,6 +63,7 @@ _UNSEEN = (_W + "proofErr", _W + "lastRenderedPageBreak")
 _CHARS = {_W + "tab": "\t", _W + "ptab": "\t", _W + "br": "\n", _W + "cr": "\n", _W + "noBreakHyphen": "-"}
 _NEW = {"\n": (_W + "br", ()), "\t": (_W + "tab", ())}
 _NO_FORMAT = ((), None)
+_XML_SPACE = " \t\r\n"  # only these are hidden at an edge; a non-breaking or wide space is always shown
 
 
 @dataclass(frozen=True)
@@ -217,7 +218,7 @@ class _Model:
             raise _Stop(TOO_LARGE)
         start, end = 0, len(text)
         if element.get(_SPACE) != "preserve":
-            start, end = len(text) - len(text.lstrip()), len(text.rstrip())
+            start, end = len(text) - len(text.lstrip(_XML_SPACE)), len(text.rstrip(_XML_SPACE))
         items.extend((char, None if start <= at < end else "hidden", style) for at, char in enumerate(text))
 
     def _named(self, text):
@@ -251,6 +252,7 @@ class _Model:
         if step["format"] == "same":
             new.props = named.props
             style = ((), named.items[named.chars()[0]][2][1])
+        new.first_run = style
         _swap(new, [], 0, step["text"], style)
         holder.insert(_place(named, holder) + 1, new)
         self.paragraphs.append((new, holder))

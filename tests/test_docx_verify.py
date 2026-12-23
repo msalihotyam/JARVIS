@@ -142,6 +142,32 @@ class MismatchTests(Case):
         self.differs(doc(par("old"), hidden), [replace()], doc(par("new"), par("B ")))
         self.matches(doc(par("old"), hidden), [replace()], doc(par("new"), hidden))
 
+    def test_each_xml_space_at_the_edge_that_becomes_visible_fails(self):
+        for space in (" ", "&#9;", "&#10;", "&#13;"):
+            for text in (f"B{space}", f"{space}B", f"B\xa0{space}"):
+                with self.subTest(ascii(text)):
+                    hidden = f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+                    self.differs(doc(par("old"), hidden), [replace()], doc(par("new"), par(text)))
+
+    def test_link_that_takes_in_the_next_text_fails(self):
+        link = "<w:p><w:hyperlink>{}</w:hyperlink>{}</w:p>"
+        before, tail = doc(link.format(run("old"), run(" tail"))), run(" tail")
+        self.matches(before, [replace()], doc(link.format(run("new"), tail)))
+        self.differs(before, [replace()], doc(link.format(run("new") + tail, "")))
+
+    def test_lost_mark_inside_the_replaced_text_fails(self):
+        mark = '<w:bookmarkStart w:id="1"/>'
+        before = doc(f"<w:p>{run('o')}{mark}{run('ld')}</w:p>")
+        self.matches(before, [replace()], doc(f"<w:p>{run('new')}{mark}</w:p>"))
+        self.differs(before, [replace()], doc(par("new")))
+
+    def test_changed_paragraph_or_run_attribute_fails(self):
+        body = '<w:p w:id="{}"><w:r w:id="{}"><w:t>B</w:t></w:r></w:p>'
+        before = doc(par("old"), body.format(1, 1))
+        self.matches(before, [replace()], doc(par("new"), body.format(1, 1)))
+        self.differs(before, [replace()], doc(par("new"), body.format(2, 1)))
+        self.differs(before, [replace()], doc(par("new"), body.format(1, 2)))
+
     def test_text_box_change_fails(self):
         box = "<w:p><w:r><w:pict>{}</w:pict></w:r></w:p>"
         self.differs(doc(par("old"), box.format(par("B"))), [replace()], doc(par("new"), box.format(par("b"))))
@@ -282,6 +308,30 @@ class MatchTests(Case):
             table([par("c", BOLD), par("D")], [par(), filled]),
         )
         self.matches(before, steps, after)
+
+    def test_correct_edit_next_to_a_visible_space_passes(self):
+        for space in "\xa0\u202f\u3000\u2009\u2003\x85":  # Word shows them with and without xml:space
+            for text in ("price" + space, space + "price"):
+                with self.subTest(ascii(text)):
+                    before = f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+                    after = par(text.replace("price", "cost"))
+                    self.matches(doc(before), [replace("price", "cost")], doc(after))
+                    self.matches(doc(table([before])), [replace("price", "cost")], doc(table([after])))
+                    self.differs(doc(before), [replace("price", "cost")], doc(par("cost")))
+
+    def test_empty_cell_takes_the_format_of_its_run_before_that_of_the_mark(self):
+        mark = "<w:pPr><w:rPr><w:i/></w:rPr></w:pPr>"
+        before = doc(table([f"<w:p>{mark}<w:r>{BOLD}</w:r></w:p>"]))
+        self.matches(before, [cell()], doc(table([par("new", BOLD, mark)])))
+        self.differs(before, [cell()], doc(table([par("new", "<w:rPr><w:i/></w:rPr>", mark)])))
+
+    def test_added_paragraph_keeps_its_format_when_emptied(self):
+        for like, right, wrong in (("same", BOLD, ""), ("plain", "", BOLD)):
+            with self.subTest(like):
+                before = doc(table([par("A", BOLD)]))
+                steps = [add(text="old", like=like), delete(), replace(text=""), cell()]
+                self.matches(before, steps, doc(table([par("new", right)])))
+                self.differs(before, steps, doc(table([par("new", wrong)])))
 
     def test_steps_see_what_earlier_steps_made(self):
         self.matches(doc(par("A")), [add(text="old"), replace(), delete()], doc(par("new")))
