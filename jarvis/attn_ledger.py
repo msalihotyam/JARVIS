@@ -12,6 +12,8 @@ back, and that time is not accepted again for the same step, so a release sent t
 
 "<ledger>.lock" is the lock and also holds the size the ledger had after the last write, so a ledger that was deleted
 or cut is refused. Keep the two files together. A size that could not be written is put right by the next call.
+Accepted limit: when that write fails and, before any next call, the ledger is also cut from outside to its old size,
+nothing shows the cut, and a step claimed in the lost line can be claimed again.
 
 The ledger holds ids and times only, never the text of an alert. Every line carries the mode; "shadow" (a step is
 recorded, nothing is sent) is the only one there is. Each function takes the path; there is no default.
@@ -55,11 +57,11 @@ class _Chain:
     first_at: float
     latest_at: float  # the latest time of any record of the chain up to seen
     seen: bool = False
-    back: bool = False  # the clock was set back before seen; stays so when it catches up later
+    back: bool = False  # the clock was set back before seen, on any alert; stays so when it catches up later
 
     def note(self, at, claimed_at=0):
         if not self.seen:  # a release may come after seen; that is no sign of a wrong clock
-            self.back = self.back or at < claimed_at or at < self.latest_at - _LATE_S
+            self.back = self.back or at < claimed_at  # _read sees the larger steps back, over all alerts
             self.latest_at = max(self.latest_at, at)
 
 
@@ -87,8 +89,9 @@ class Alert:
         """Seconds from the first raise of the chain until seen, however often the alert was updated on the way.
 
         None when not seen, when the clock was set back on the way, or when these fields cannot come from a ledger. Set
-        back: a record of the chain is later than seen, a release is earlier than its claim, or a record is more than
-        _LATE_S earlier than one before it. A smaller step back between other records may be a caller that waited.
+        back: a record of the chain is later than seen, a release is earlier than its claim, or a record of any alert,
+        written while this one was unseen, is more than _LATE_S earlier than one before it. A smaller step back between
+        other records may be a caller that waited.
         """
         if not _sound(self) or self.state != "seen" or self.chain.back:
             return None
@@ -426,15 +429,13 @@ def _noted(lock):
 def _note(lock, size):
     """Best effort: the records are safe without it, a smaller size only proves less until the next _read."""
     with contextlib.suppress(Exception):
-        old, new, good = _noted(lock), b"%012d\n" % size, False
+        old, new = _noted(lock), b"%012d\n" % size
         os.lseek(lock, 0, os.SEEK_SET)
-        try:
-            with contextlib.suppress(Exception):
-                os.write(lock, new)
-            good = _noted(lock) in (old, new)  # a write that failed before the first byte leaves the old proof
-        finally:
-            if not good:  # digits of two sizes are a wrong size; none at all is only no proof
-                os.ftruncate(lock, 0)
+        with contextlib.suppress(Exception):
+            os.write(lock, new)
+        # a write that failed before the first byte leaves the old proof; a read that raises here shows nothing wrong
+        if _noted(lock) not in (old, new):  # digits of two sizes are a wrong size; none at all is only no proof
+            os.ftruncate(lock, 0)
         os.fsync(lock)
 
 
@@ -466,10 +467,15 @@ def _read(path, lock):
             raise _Stop("corrupt_file")
     except (ValueError, RecursionError):
         raise _Stop("corrupt_file") from None
-    alerts = {}
+    alerts, latest = {}, 0
     for rec in records:
         try:
             _check(rec)
+            if rec["at"] < latest - _LATE_S:  # the clock was set back: no time that is running now can be known
+                for alert in alerts.values():
+                    alert.chain.back = alert.chain.back or not alert.chain.seen
+                latest = 0  # what is raised from here on is measured by the new clock
+            latest = max(latest, rec["at"])
             _apply(alerts, rec)
         except _Stop:
             raise _Stop("corrupt_file") from None

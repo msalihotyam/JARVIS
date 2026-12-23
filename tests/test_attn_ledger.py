@@ -454,6 +454,28 @@ class FileTests(_Base):
             self.ok(claim_step(self.path, "job:1", "voice", 1, T0))
         self.assertEqual(self.lock.read_bytes(), b"")  # digits of two sizes prove nothing
 
+    def test_neg_unread_size_note_is_not_taken_away(self):
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        old, one, real, real_noted, asked = self.lock.read_bytes(), self.path.read_bytes(), os.write, \
+            attn_ledger._noted, []
+
+        def fails(fd, data):
+            if data.startswith(b"{"):
+                return real(fd, data)
+            raise OSError("disk")
+
+        def third_raises(lock):  # 1: the read of the ledger, 2: before the note is written, 3: the read-back
+            asked.append(lock)
+            if len(asked) == 3:
+                raise OSError("disk")
+            return real_noted(lock)
+        with mock.patch.object(os, "write", side_effect=fails), \
+                mock.patch.object(attn_ledger, "_noted", side_effect=third_raises):
+            self.ok(claim_step(self.path, "job:1", "ring", 1, T0))
+        self.assertEqual((len(asked), self.lock.read_bytes()), (3, old))
+        self.path.write_bytes(one[:-1])  # the old proof still refuses a ledger that was cut below it
+        self.no(claim_step(self.path, "job:1", "ring", 1, T0), "lost_lines")
+
     def test_short_first_size_note_is_no_proof(self):
         real = os.write
         for size in (1, 5, 12):
@@ -614,6 +636,54 @@ class AlertTests(_Base):
                 self.assertEqual((self.alert(last).state, self.alert(last).seen_after), ("seen", None))
         self.assertEqual((daily(load(self.path), T0, T0 + DAY)["seen"]["A"], self.seen_times()), (7, []))
 
+    def test_neg_set_back_clock_on_another_alert_gives_no_time(self):
+        self.ok(raise_alert(self.path, "a", "A", T0))
+        self.ok(raise_alert(self.path, "b", "A", T0 + 600))
+        self.ok(claim_step(self.path, "b", "ring", 1, T0 + 600))
+        self.ok(raise_alert(self.path, "c", "A", T0 + 10))
+        self.ok(mark_seen(self.path, "a", T0 + 620))  # at least 1210 s passed, not 620
+        self.assertEqual((self.alert("a").state, self.alert("a").seen_after, self.seen_times()), ("seen", None, []))
+        self.ok(mark_seen(self.path, "b", T0 + 630))
+        self.ok(mark_seen(self.path, "c", T0 + 640))  # raised after the set-back: its time is right
+        self.assertEqual((self.alert("b").seen_after, self.seen_times()), (None, [630]))
+
+    def test_neg_every_record_shows_a_set_back_clock_to_all_unseen_alerts(self):
+        shows = {
+            "raise": rec(key="new", at=T0 + 10), "update": rec(key="new", at=T0 + 10, replaces="b"),
+            "step": rec("step", key="b", n=2, at=T0 + 10), "seen": rec("seen", key="b", at=T0 + 10),
+            "release": rec("released", key="b", claimed_at=T0 + 600, at=T0 + 10),
+            "release of a seen alert": rec("released", key="done", claimed_at=T0 + 5, at=T0 + 10)}
+        for name, record in shows.items():
+            with self.subTest(name):
+                self.lock.write_bytes(b"")
+                self.path.write_bytes(lines(
+                    rec(key="done"), rec("step", key="done", at=T0 + 5), rec("seen", key="done", at=T0 + 7),
+                    rec(key="old"), rec(key="a", at=T0 + 1, replaces="old"),
+                    rec(key="b"), rec("step", key="b", at=T0 + 600), record,
+                    rec(key="late", at=T0 + 11), rec("seen", key="late", at=T0 + 14),
+                    rec("seen", key="a", at=T0 + 620)))
+                self.assertIsNone(self.alert("a").seen_after)
+                self.assertEqual(self.seen_times(), [7, 3])  # seen before it, and raised after it: both are right
+
+    def test_small_step_back_on_another_alert_keeps_the_time(self):
+        self.ok(raise_alert(self.path, "a", "A", T0))
+        self.ok(raise_alert(self.path, "b", "A", T0 + 10))
+        self.ok(raise_alert(self.path, "c", "A", T0 + 5))  # 5 s: it may have waited for the lock
+        self.ok(mark_seen(self.path, "a", T0 + 20))
+        self.assertEqual(self.seen_times(), [20])
+        self.ok(raise_alert(self.path, "d", "A", T0 + 14.5))  # 5.5 s
+        self.ok(mark_seen(self.path, "b", T0 + 21))
+        self.ok(mark_seen(self.path, "d", T0 + 21.5))
+        self.assertEqual(self.seen_times(), [20, 7])
+
+    def test_neg_small_steps_back_add_up(self):
+        """The latest time stays the latest: each record is just 3 s earlier than the one before it."""
+        self.ok(raise_alert(self.path, "a", "A", T0))
+        for n, at in enumerate((T0 + 600, T0 + 597, T0 + 594), 1):
+            self.ok(raise_alert(self.path, f"b{n}", "A", at))
+        self.ok(mark_seen(self.path, "a", T0 + 610))
+        self.assertEqual(self.seen_times(), [])
+
     def test_caller_that_waited_for_the_lock_keeps_the_time(self):
         self.ok(raise_alert(self.path, "job:1", "A", T0))
         self.ok(claim_step(self.path, "job:1", "ring", 1, T0 + 10))
@@ -630,14 +700,16 @@ class AlertTests(_Base):
         self.assertEqual(self.seen_times(), [20])
 
     def test_daily_counts_and_time_until_seen(self):
-        for key, tier, at in (("a", "A", T0 - 1), ("b", "A", T0), ("c", "C", T0 + DAY - 1), ("d", "C", T0 + DAY)):
-            self.ok(raise_alert(self.path, key, tier, at))
-        self.ok(raise_alert(self.path, "e", "D", T0 + 7, replaces="c"))
+        self.ok(raise_alert(self.path, "a", "A", T0 - 1))
+        self.ok(raise_alert(self.path, "b", "A", T0))
         for step, n, at in (("ring", 1, T0), ("voice", 1, T0 + 5), ("voice", 2, T0 + 9)):
             self.ok(claim_step(self.path, "a", step, n, at))
-        self.ok(claim_step(self.path, "b", "toast", 1, T0 + DAY))
         self.ok(release_step(self.path, "a", "voice", 2, T0 + 9, T0 + 10))
         self.ok(mark_seen(self.path, "a", T0 + 19))
+        self.ok(raise_alert(self.path, "c", "C", T0 + DAY - 1))
+        self.ok(raise_alert(self.path, "e", "D", T0 + DAY - 0.5, replaces="c"))
+        self.ok(raise_alert(self.path, "d", "C", T0 + DAY))
+        self.ok(claim_step(self.path, "b", "toast", 1, T0 + DAY))
         self.ok(mark_seen(self.path, "b", T0 + DAY))
         got = daily(load(self.path), T0, T0 + DAY)
         zero = {"ring": 0, "toast": 0, "telegram": 0, "voice": 0, "summary": 0}
