@@ -1,0 +1,451 @@
+"""Tests for jarvis/docx_edit.py: edit steps on a loaded document, built here as real WordprocessingML."""
+
+import ast
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from jarvis import docx_edit
+from jarvis.docx_edit import Edited, Refused, apply_steps
+
+ROOT = Path(__file__).resolve().parents[1]
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+SPACES = (
+    'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+)
+BOLD = "<w:b/>"
+
+
+def document(inner):
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))  # nosec B314
+    body = ET.fromstring(f"<w:body {SPACES}>{inner}</w:body>", parser)  # nosec B314
+    return SimpleNamespace(element=SimpleNamespace(body=body))
+
+
+def run(text, props=""):
+    props = f"<w:rPr>{props}</w:rPr>" if props else ""
+    return f'<w:r>{props}<w:t xml:space="preserve">{text}</w:t></w:r>'
+
+
+def para(*parts, props=""):
+    parts = [part if part.startswith("<") else run(part) for part in parts]
+    return f"<w:p>{f'<w:pPr>{props}</w:pPr>' if props else ''}{''.join(parts)}</w:p>"
+
+
+def cell(*blocks, props=""):
+    return f"<w:tc>{f'<w:tcPr>{props}</w:tcPr>' if props else ''}{''.join(blocks)}</w:tc>"
+
+
+def table(*rows):
+    return "<w:tbl><w:tblPr/>" + "".join(f"<w:tr>{''.join(row)}</w:tr>" for row in rows) + "</w:tbl>"
+
+
+def field(*parts):
+    marks = [f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>' for kind in ("begin", "separate", "end")]
+    return marks[0] + "<w:r><w:instrText>PAGE</w:instrText></w:r>" + marks[1] + "".join(parts) + marks[2]
+
+
+def source(doc):
+    return ET.tostring(doc.element.body, encoding="unicode")
+
+
+def shape(node):
+    """Tags, attributes and text without prefixes, to compare parts of a document."""
+    return (node.tag, dict(node.attrib), node.text or "", [shape(child) for child in node])
+
+
+def lines(doc):
+    signs = {W + "tab": "\t", W + "br": "\n"}
+    return [
+        "".join(signs.get(node.tag, node.text or "") for node in p.iter() if node.tag in signs or node.tag == W + "t")
+        for p in doc.element.body.iter(W + "p")
+    ]
+
+
+def replace(find, text):
+    return {"op": "replace_text", "find": find, "text": text}
+
+
+def add(after, text, form="plain"):
+    return {"op": "add_paragraph", "after": after, "text": text, "format": form}
+
+
+def delete(paragraph):
+    return {"op": "delete_paragraph", "paragraph": paragraph}
+
+
+def put(table_number, row, column, text):
+    return {"op": "set_cell", "table": table_number, "row": row, "column": column, "text": text}
+
+
+class Case(unittest.TestCase):
+    def refused(self, reason, inner, *steps):
+        """The step is refused alone and behind a good first step, and the document stays as it was."""
+        for before in ([], [replace("FIRST", "ZZ")]):
+            doc = document(para("FIRST") + inner)
+            old = source(doc)
+            blocks = list(doc.element.body)
+            self.assertEqual(apply_steps(doc, before + list(steps)), Refused(reason))
+            self.assertEqual(source(doc), old)
+            self.assertTrue(all(a is b for a, b in zip(blocks, doc.element.body, strict=True)))
+
+    def edited(self, inner, *steps):
+        doc = document(inner)
+        self.assertEqual(apply_steps(doc, list(steps)), Edited(len(steps)))
+        return doc
+
+
+class Text(str):
+    """Equal to a str, but not one."""
+
+
+class StepTests(Case):
+    def test_unknown_step_refused(self):
+        for op in ("move", "_named", "body", "", None, 1, ["replace_text"]):
+            self.refused("unknown_step", para("a"), {"op": op, "find": "a", "text": "b"})
+        self.refused("unknown_step", para("a"), {})
+
+    def test_step_that_is_no_plain_dict_refused(self):
+        class Odd(dict):
+            pass
+
+        odd_key = {Text("op"): "delete_paragraph", "paragraph": "a"}
+        for step in (None, "replace_text", [], odd_key, Odd(replace("a", "b")), {1: 2, **replace("a", "b")}):
+            self.refused("bad_input:step", para("a"), step)
+
+    def test_wrong_keys_refused(self):
+        self.refused("bad_input:step", para("a"), {**replace("a", "b"), "all": True})
+        self.refused("bad_input:step", para("a"), {"op": "replace_text", "find": "a"})
+        self.refused("bad_input:step", para("a"), {"op": "add_paragraph", "after": "a", "text": "b"})
+
+    def test_steps_that_are_no_list_or_empty_refused(self):
+        for steps in (None, "abc", {}, iter([replace("a", "b")]), [], ()):
+            self.assertEqual(apply_steps(document(para("a")), steps), Refused("bad_input:steps"))
+
+    def test_step_cap(self):
+        doc = document(para("a"))
+        self.assertEqual(apply_steps(doc, [replace("a", "a")] * 200), Edited(200))
+        self.assertEqual(apply_steps(doc, [replace("a", "a")] * 201), Refused("too_many_steps"))
+
+    def test_bad_text_refused(self):
+        for text in (None, 1, b"b", Text("b"), "\x00", "\ud800", "\uffff", "x" * 20_001):
+            self.refused("bad_input:text", para("a"), replace("a", text))
+            self.refused("bad_input:text", para("a"), replace(text, "b"))
+        self.assertEqual(lines(self.edited(para("a"), replace("a", "x" * 20_000))), ["x" * 20_000])
+
+    def test_empty_target_or_new_paragraph_refused(self):
+        for step in (replace("", "b"), delete(""), add("", "b"), add("a", "")):
+            self.refused("bad_input:text", para("a") + para(), step)
+
+    def test_total_text_cap(self):
+        with mock.patch.object(docx_edit, "MAX_TOTAL_CHARS", 20):
+            self.refused("too_many_chars", para("a"), replace("a", "x" * 10), replace("x" * 10, "b"))
+            self.edited(para("a"), replace("a", "x" * 9), replace("x" * 9, "b"))
+
+    def test_bad_format_refused(self):
+        for form in (None, "bold", ["same"], Text("same")):
+            self.refused("bad_input:format", para("a"), add("a", "b", form))
+
+    def test_bad_position_refused(self):
+        for bad in (0, -1, True, 1.0, "1", None):
+            for position in ((bad, 1, 1), (1, bad, 1), (1, 1, bad)):
+                self.refused("bad_input:position", table([cell(para("a"))]), put(*position, "b"))
+
+
+class DocumentTests(Case):
+    def test_object_that_is_no_document_refused(self):
+        class Hostile:
+            @property
+            def element(self):
+                raise RuntimeError("no")
+
+        other = document("")
+        other.element.body = ET.fromstring("<body/>")  # nosec B314
+        for doc in (None, 1, "text", Hostile(), SimpleNamespace(element=None), other):
+            self.assertEqual(apply_steps(doc, [replace("a", "b")]), Refused("bad_input:document"))
+
+    def test_tracked_changes_refused_before_the_first_step(self):
+        inside = [
+            f"<w:p><w:ins>{run('new')}</w:ins></w:p>",
+            "<w:p><w:del><w:r><w:delText>old</w:delText></w:r></w:del></w:p>",
+            para("b", props="<w:rPr><w:ins/></w:rPr>"),
+            para("b", props="<w:pPrChange/>"),
+            para(run("b", "<w:rPrChange/>")),
+            table([cell(para("b"), props="<w:cellIns/>")]),
+            f"<w:sdt><w:sdtContent><w:p><w:moveTo>{run('b')}</w:moveTo></w:p></w:sdtContent></w:sdt>",
+        ]
+        for inner in inside:
+            self.refused("tracked_changes", inner, replace("FIRST", "x"))
+            # also when the step itself could not be done: no step was looked up yet
+            self.refused("tracked_changes", inner, replace("nowhere", "x"))
+
+    def test_every_kind_of_tracked_change_refused(self):
+        names = (
+            "ins del moveFrom moveTo moveFromRangeStart moveToRangeStart rPrChange pPrChange sectPrChange tblPrChange "
+            "tblPrExChange tblGridChange trPrChange tcPrChange numberingChange cellIns cellDel cellMerge "
+            "customXmlInsRangeStart customXmlDelRangeStart customXmlMoveFromRangeStart customXmlMoveToRangeStart"
+        )
+        for name in names.split():
+            with self.subTest(name=name):
+                self.refused("tracked_changes", f"<w:{name}/>", replace("FIRST", "x"))
+
+    def test_element_cap(self):
+        with mock.patch.object(docx_edit, "MAX_ELEMENTS", 6):
+            self.refused("document_too_large", para("a"), replace("a", "b"))
+        with mock.patch.object(docx_edit, "MAX_ELEMENTS", 8):
+            self.edited(para("a") + para("b") + "<w:sectPr/>", replace("a", "b2"))
+
+    def test_deep_nesting_refused(self):
+        deep = "<w:sdt>" * 200 + "</w:sdt>" * 200
+        self.refused("document_too_large", deep, replace("a", "b"))
+        self.edited(para("a") + "<w:sdt>" * 199 + "</w:sdt>" * 199, replace("a", "b"))
+
+
+class ReplaceTests(Case):
+    def test_target_missing_refused(self):
+        self.refused("target_missing", para("one") + para("two"), replace("three", "x"))
+        self.refused("target_missing", para("one") + para("two"), replace("onetwo", "x"))
+        self.refused("target_missing", para("one"), replace("One", "x"))
+
+    def test_target_found_twice_refused(self):
+        self.refused("target_not_unique", para("one one"), replace("one", "x"))
+        self.refused("target_not_unique", para("one") + table([cell(para("one"))]), replace("one", "x"))
+        self.refused("target_not_unique", para("aaa"), replace("aa", "x"))
+
+    def test_target_also_in_control_or_text_box_counts_as_twice(self):
+        control = f"<w:sdt><w:sdtContent>{para('one')}</w:sdtContent></w:sdt>"
+        box = f"<w:p><w:r><w:pict><w:txbxContent>{para('one')}</w:txbxContent></w:pict></w:r></w:p>"
+        for other in (control, box):
+            self.refused("target_not_unique", para("one") + other, replace("one", "x"))
+            self.refused("target_not_plain", other, replace("one", "x"))
+
+    def test_formatting_of_untouched_runs_kept(self):
+        runs = run("Dear ", BOLD), run("Mr ", "<w:i/>"), run("Smith", BOLD), run(", hello", "<w:u/>")
+        inner = para(*runs, props="<w:jc/>")
+        doc = self.edited(inner + para(run("other", BOLD)), replace("Mr Smith", "Ms Jones"))
+        self.assertEqual(lines(doc), ["Dear Ms Jones, hello", "other"])
+        new = list(doc.element.body[0])
+        old = list(document(inner).element.body[0])
+        for index in (0, 1, 4):  # paragraph format, first and last run
+            self.assertEqual(shape(new[index]), shape(old[index]))
+        self.assertEqual([[c.tag for c in r.find(W + "rPr")] for r in new[1:]], [[W + n] for n in "bibu"])
+        self.assertEqual([r.find(W + "t").text for r in new[1:]], ["Dear ", "Ms Jones", "", ", hello"])
+        self.assertEqual(shape(doc.element.body[1]), shape(document(para(run("other", BOLD))).element.body[0]))
+
+    def test_replace_inside_one_run(self):
+        doc = self.edited(para(run("a target b", BOLD)), replace("target", "new"))
+        self.assertEqual(shape(doc.element.body[0]), shape(document(para(run("a new b", BOLD))).element.body[0]))
+
+    def test_empty_text_takes_the_words_out(self):
+        self.assertEqual(lines(self.edited(para("a b", " c"), replace("b c", ""))), ["a "])
+
+    def test_breaks_and_tabs_become_elements(self):
+        doc = self.edited(para(run("[x]", BOLD)), replace("x", "1\r\n2\t3\r\n\n"))
+        self.assertEqual(lines(doc), ["[1\n2\t3\n\n]"])
+        names = [node.tag[len(W) :] for node in doc.element.body[0][0]]
+        self.assertEqual(names, ["rPr", "t", "br", "t", "tab", "t", "br", "br", "t"])
+
+    def test_raw_line_break_behind_the_target_stays_text(self):
+        doc = self.edited(para("x\n"), replace("x", "1\n"))
+        self.assertEqual([node.tag for node in doc.element.body[0][0]], [W + "t", W + "br", W + "t"])
+
+    def test_target_over_a_break_refused(self):
+        inner = para("a", "<w:r><w:br/></w:r>", "b", "<w:r><w:tab/></w:r>", "c")
+        for find in ("a\nb", "\n", "b\tc"):
+            self.refused("target_not_plain", inner, replace(find, "x"))
+
+    def test_target_over_a_picture_or_mark_refused(self):
+        marks = "<w:r><w:drawing/></w:r>", '<w:bookmarkEnd w:id="1"/>', "<w:r><w:footnoteReference/></w:r>"
+        for mark in marks:
+            self.refused("target_not_plain", para("ab", mark, "cd"), replace("bc", "x"))
+            self.assertEqual(lines(self.edited(para("ab", mark, "cd"), replace("ab", "x"))), ["xcd"])
+        self.edited(para("ab", "<w:proofErr/>", "cd"), replace("bc", "x"))
+
+    def test_field_result_refused(self):
+        self.refused("target_not_plain", para("page ", field(run("7"))), replace("7", "8"))
+        self.refused("target_not_plain", f"<w:p><w:fldSimple>{run('7')}</w:fldSimple></w:p>", replace("7", "8"))
+        self.assertEqual(lines(self.edited(para(field(run("7")), " of 9"), replace("9", "8"))), ["7 of 8"])
+
+    def test_field_over_several_paragraphs_refused(self):
+        whole = field("<w:r/></w:p>", para("entry"), "<w:p>")
+        inner = f"<w:p>{whole}</w:p>" + para("behind")
+        self.refused("target_not_plain", inner, replace("entry", "x"))
+        self.refused("target_not_plain", inner, delete("entry"))
+        self.refused("target_not_plain", inner, add("entry", "x"))
+        self.edited(inner, replace("behind", "x"))
+
+    def test_target_half_inside_a_link_refused(self):
+        inner = para("see ", f"<w:hyperlink>{run('this page')}</w:hyperlink>", " now")
+        self.refused("target_not_plain", inner, replace("see this", "x"))
+        doc = self.edited(inner, replace("this page", "that"))
+        self.assertEqual(doc.element.body[0][1][0].find(W + "t").text, "that")
+
+
+class ParagraphTests(Case):
+    def test_named_paragraph_missing_or_twice_refused(self):
+        for step in (delete, lambda text: add(text, "new")):
+            self.refused("target_missing", para("one two"), step("one"))
+            self.refused("target_not_unique", para("one") + para("one"), step("one"))
+
+    def test_add_with_the_same_format(self):
+        inner = para(run("a", BOLD), run("b", "<w:i/>"), props='<w:pStyle w:val="List"/>')
+        doc = self.edited(inner + para("end"), add("ab", "new\nline", "same"))
+        self.assertEqual(lines(doc), ["ab", "new\nline", "end"])
+        new = doc.element.body[1]
+        self.assertEqual(shape(new[0]), shape(document(inner).element.body[0][0]))
+        self.assertEqual([child.tag for child in new[1].find(W + "rPr")], [W + "b"])
+
+    def test_add_plain_in_a_cell_and_later_steps_see_it(self):
+        inner = table([cell(para(run("a", BOLD), props="<w:jc/>"))]) + para("end")
+        doc = self.edited(inner, add("a", "new"), replace("new", "newer"), add("newer", "last"))
+        self.assertEqual(lines(doc), ["a", "newer", "last", "end"])
+        self.assertEqual([child.tag for child in doc.element.body.find(f".//{W}tc")[1]], [W + "r"])
+        self.assertIsNone(doc.element.body.find(f".//{W}tc")[1][0].find(W + "rPr"))
+
+    def test_add_in_a_control_or_behind_a_section_end_refused(self):
+        self.refused("target_not_plain", f"<w:sdt><w:sdtContent>{para('a')}</w:sdtContent></w:sdt>", add("a", "b"))
+        self.refused("target_not_plain", para("a", props="<w:sectPr/>"), add("a", "b"))
+
+    def test_delete(self):
+        doc = self.edited(para("a") + para("b", "<w:r><w:br/></w:r>", "c") + para("d"), delete("b\nc"))
+        self.assertEqual(lines(doc), ["a", "d"])
+        self.refused("target_missing", para("a") + para("b"), delete("b"), replace("b", "x"))
+
+    def test_delete_of_more_than_text_refused(self):
+        page = '<w:r><w:br w:type="page"/></w:r>'
+        for part in ("<w:r><w:drawing/></w:r>", '<w:bookmarkStart w:id="1"/>', "<!-- note -->"):
+            self.refused("target_not_plain", para("a", part), delete("a"))
+        self.refused("target_not_plain", para("a", page), delete("a\n"))
+        self.refused("target_not_plain", para("a", props="<w:sectPr/>"), delete("a"))
+        self.refused("target_not_plain", f"<w:sdt><w:sdtContent>{para('a')}</w:sdtContent></w:sdt>", delete("a"))
+
+    def test_delete_of_a_needed_paragraph_refused(self):
+        one = table([cell(para("x"))])
+        other = table([cell(para("y"))])
+        self.refused("paragraph_needed", one + para("end"), delete("x"))
+        self.refused("paragraph_needed", one + para("a") + other, delete("a"))
+        self.refused("paragraph_needed", one + para("a") + '<w:bookmarkEnd w:id="1"/>' + other, delete("a"))
+        self.refused("paragraph_needed", one + para("a") + "<w:sectPr/>", delete("a"))
+        self.assertEqual(lines(self.edited(one + para("a") + para("b"), delete("a"))), ["x", "b"])
+
+
+class CellTests(Case):
+    def test_set_cell_keeps_its_format(self):
+        inner = table([cell(para("a")), cell(para(run("b", BOLD), run("c", "<w:i/>"), props="<w:jc/>"))])
+        doc = self.edited(inner + para("end"), put(1, 1, 2, "new\n2"))
+        self.assertEqual(lines(doc), ["a", "new\n2", "end"])
+        target = doc.element.body.findall(f".//{W}tc")[1][0]
+        self.assertEqual([child.tag for child in target], [W + "pPr", W + "r"])
+        self.assertEqual([child.tag for child in target[1].find(W + "rPr")], [W + "b"])
+        self.assertEqual(shape(doc.element.body[0][1][0]), shape(document(inner).element.body[0][1][0]))
+
+    def test_set_empty_cell_and_clear_one(self):
+        empty = para(props=f"<w:rPr>{BOLD}</w:rPr>")
+        inner = table([cell(empty), cell(para("b"))], [cell(para()), cell(para("<w:r/>"))])
+        steps = put(1, 1, 1, "x"), put(1, 1, 2, ""), put(1, 2, 1, "y"), put(1, 2, 2, "z"), replace("x", "w")
+        doc = self.edited(inner, *steps)
+        self.assertEqual(lines(doc), ["w", "", "y", "z"])
+        first = doc.element.body.find(f".//{W}r")
+        self.assertEqual([child.tag for child in first.find(W + "rPr")], [W + "b"])
+
+    def test_missing_table_row_or_column_refused(self):
+        for position in ((2, 1, 1), (1, 2, 1), (1, 1, 2)):
+            self.refused("target_missing", table([cell(para("a"))]), put(*position, "x"))
+
+    def test_table_numbers(self):
+        nested = table([cell(table([cell(para("in"))]), para("out"))])
+        control = f"<w:sdt><w:sdtContent>{table([cell(para('held'))])}</w:sdtContent></w:sdt>"
+        inner = nested + para("-") + control + para("-2") + table([cell(para("last"))])
+        self.assertEqual(lines(self.edited(inner, put(3, 1, 1, "x")))[-1], "x")
+        self.refused("target_missing", inner, put(4, 1, 1, "x"))
+        self.refused("target_not_plain", inner, put(2, 1, 1, "x"))
+        self.refused("target_not_plain", inner, put(1, 1, 1, "x"))
+
+    def test_text_box_table_is_not_counted(self):
+        box = f"<w:p><w:r><w:pict><w:txbxContent>{table([cell(para('in'))])}</w:txbxContent></w:pict></w:r></w:p>"
+        self.assertEqual(lines(self.edited(box + table([cell(para("a"))]), put(1, 1, 1, "x")))[-1], "x")
+
+    def test_merged_cells_refused(self):
+        for mark in ('<w:gridSpan w:val="2"/>', "<w:vMerge/>"):
+            inner = table([cell(para("a"), props=mark), cell(para("b"))])
+            self.refused("merged_cell", inner, put(1, 1, 2, "x"))
+        shifted = table([cell(para("a"))]).replace("<w:tr>", "<w:tr><w:trPr><w:gridBefore/></w:trPr>")
+        self.refused("merged_cell", shifted, put(1, 1, 1, "x"))
+
+    def test_row_or_cell_in_a_control_refused(self):
+        held = "<w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt>"
+        inner = table([held.format(cell(para("a"))), cell(para("b"))])
+        self.refused("target_not_plain", inner, put(1, 1, 1, "x"))
+
+    def test_cell_with_more_than_one_plain_paragraph_refused(self):
+        link = para(f"<w:hyperlink>{run('a')}</w:hyperlink>")
+        for blocks in ((para("a"), para("b")), (para("a", "<w:r><w:drawing/></w:r>"),), (link,)):
+            self.refused("target_not_plain", table([cell(*blocks)]), put(1, 1, 1, "x"))
+
+
+class NothingHalfDoneTests(Case):
+    INNER = para("a") + para("b") + table([cell(para("c"))]) + para("end")
+
+    def test_failing_step_leaves_nothing_half_done(self):
+        good = [replace("a", "x"), add("x", "new", "same"), delete("b"), put(1, 1, 1, "y")]
+        self.refused("target_missing", self.INNER, *good, delete("b"))
+        self.refused("target_missing", self.INNER, *good, put(1, 1, 2, "z"))
+        self.refused("paragraph_needed", self.INNER, *good, delete("y"))
+        self.assertEqual(lines(self.edited(self.INNER, *good)), ["x", "new", "y", "end"])
+
+    def test_error_inside_a_step_leaves_nothing_half_done(self):
+        with mock.patch.object(docx_edit._Editor, "set_cell", side_effect=RuntimeError("secret")):
+            self.refused("edit_failed", self.INNER, replace("a", "x"), put(1, 1, 1, "y"))
+
+    def test_body_that_breaks_while_the_result_is_put_in_place(self):
+        class Body(list):
+            tag = W + "body"
+            fail = 0
+
+            def __deepcopy__(self, memo):
+                return document(NothingHalfDoneTests.INNER).element.body
+
+            def __setitem__(self, key, value):
+                Body.fail += 1
+                if Body.fail == 1:
+                    super().__setitem__(key, value[:1])  # half done, then broken
+                    raise RuntimeError("secret")
+                if always:
+                    raise RuntimeError("secret")
+                super().__setitem__(key, value)
+
+        for always in (False, True):
+            Body.fail = 0
+            body = Body(document(self.INNER).element.body)
+            blocks = list(body)
+            doc = SimpleNamespace(element=SimpleNamespace(body=body))
+            self.assertEqual(apply_steps(doc, [replace("a", "x")]), Refused("edit_failed"))
+            if not always:
+                self.assertTrue(all(a is b for a, b in zip(blocks, body, strict=True)))
+
+    def test_caller_steps_and_body_object_are_kept(self):
+        doc = document(self.INNER)
+        body = doc.element.body
+        steps = [replace("a", "x\r\ny")]
+        self.assertEqual(apply_steps(doc, steps), Edited(1))
+        self.assertIs(doc.element.body, body)
+        self.assertEqual(steps, [replace("a", "x\r\ny")])
+
+
+class StaticTests(unittest.TestCase):
+    def test_module_imports_only_copy_re_and_dataclasses(self):
+        tree = ast.parse((ROOT / "jarvis" / "docx_edit.py").read_text(encoding="utf-8"))
+        found = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                found |= {alias.name for alias in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                found.add(node.module)
+        self.assertEqual(found, {"copy", "re", "dataclasses"})
+
+
+if __name__ == "__main__":
+    unittest.main()
