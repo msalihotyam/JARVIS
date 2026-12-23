@@ -243,12 +243,26 @@ class HostileInputTests(unittest.TestCase):
             self.assertEqual(render(deck(bullets([bul("a\tb\nc")]), table([["a\nb"]]))), MISSING)
 
     def test_cr_in_body_and_cell_refused(self):
-        for value in ("c\rd", "c\r\nd", "\r"):
+        for value in ("c\rd", "c\r\r\nd", "c\n\rd", "\r"):
             with self.subTest(value=value):
                 self.refused(deck(bullets([bul(value)])), "text")
                 self.refused(deck(table([[value]])), "cell")
                 self.refused(deck(subtitle=value), "subtitle")
                 self.refused(deck(bullets(title=value)), "slide_title")
+
+    def test_neg_bare_cr_is_still_refused(self):
+        for value in ("a\rb", "a\r", "\ra", "a\r\nb\rc", "a\r\r\nb"):
+            with self.subTest(value=value):
+                self.refused(deck(title=value), "title")
+                self.refused(deck(bullets(title=value)), "slide_title")
+                self.refused(deck(bullets([bul(value)])), "text")
+                self.refused(deck(table([[value]])), "cell")
+
+    def test_crlf_counts_as_one_character(self):
+        with lib_missing():
+            self.assertEqual(render(deck(table([["\r\n" * 500]]))), MISSING)
+        self.refused(deck(table([["\r\n" * 500 + "x"]])), "cell")
+        self.refused(deck(table([["x" * 499 + "\r\n" * 2]])), "cell")
 
     def test_title_over_limit_before_strip_refused(self):
         with lib_missing():
@@ -455,6 +469,61 @@ class FakeLibraryRenderTests(unittest.TestCase):
         self.assertEqual(len(self.tables([["a"]], True)), 1)
         out = self.tables([["a"]] * 13 + [["b", "c", "d"]], False)
         self.assertEqual([len(t.cells[0]) for _, t in out], [3, 3])
+
+    def test_multi_line_cells_stay_on_the_slide(self):
+        # inches: one line 0.4, each further line 0.3; 5.5 free, so 7 rows of 3 lines are too many for one slide
+        for name, cell in (
+            ("breaks", "a\nb\nc"),
+            ("blank lines", "\n\n"),
+            ("other separators", "a\u2028b\u2029c"),
+            ("wrapped", "x" * 150),  # 64 characters a line in one 9 inch column
+            ("wide letters", "W" * 75),
+            ("words", ("y" * 40 + " ") * 3),
+            ("tabs", "\t" * 20),
+        ):
+            for header in (False, True):
+                with self.subTest(name=name, header=header):
+                    rows = [["h"]] * header + [[cell]] * 12
+                    out = self.tables(rows, header)
+                    self.assertEqual([len(t.cells) - header for _, t in out], [5, 5, 2])
+                    self.assertEqual([r[0].text for _, t in out for r in t.cells[header:]], [cell] * 12)
+
+    def test_tallest_cell_and_narrow_columns_set_the_row_height(self):
+        self.assertEqual(len(self.tables([["a", "b\nb\nb"]] * 6, False)), 2)
+        self.assertEqual(len(self.tables([["x" * 20]] * 13, False)), 1)
+        # twelve columns hold 4 characters a line, so 20 characters take 5 lines
+        self.assertEqual([len(t.cells) for _, t in self.tables([["x" * 20] * 12] * 6, False)], [3, 3])
+
+    def test_neg_row_higher_than_a_page_is_refused(self):
+        tall, most = "x\n" * 200, "\n".join("x" * 18)  # 18 lines = 5.5 inches, the most that fits
+        self.assertEqual(self.render(deck(bullets(), table([["a"], [tall]]))), bad("slide 2 row 2 too tall"))
+        self.assertEqual(self.render(deck(table([[tall], ["a"]], header=True))), bad("slide 1 row 1 too tall"))
+        self.assertEqual(self.render(deck(table([["x" * 500] * 12]))), bad("slide 1 row 1 too tall"))
+        self.assertEqual(len(self.tables([[most]], False)), 1)
+        self.assertEqual(self.render(deck(table([[most + "\nx"]]))), bad("slide 1 row 1 too tall"))
+        # the repeated header takes its part of the page
+        self.assertEqual(self.render(deck(table([["h"], ["a"], [most]], header=True))), bad("slide 1 row 3 too tall"))
+
+    def test_neg_pages_over_the_limit_are_refused(self):
+        def never(*_):
+            raise AssertionError("a slide was made")
+
+        long = table([["a"]] * 50)  # 4 pages
+        _, body, _ = unpack(self.render(deck(*[long] * 25)))
+        self.assertEqual(len(body), 1 + 100)
+        with mock.patch.object(_Presentation, "add_slide", never):
+            self.assertEqual(self.render(deck(*[long] * 25, bullets())), bad("pages"))
+            self.assertEqual(self.render(deck(*[long] * 100)), bad("pages"))
+
+    def test_crlf_text_is_accepted(self):
+        _, body, _ = unpack(self.render(deck(
+            bullets([bul("a\r\nb")], title="s\r\nt"), table([["c\r\nd\r\n"]], title="u\r\nv"),
+            subtitle="e\r\nf")))
+        self.assertEqual(body, [
+            slide(0, "Sunum", [("e\nf", 0)]),
+            slide(1, "s\nt", [("a\nb", 0)]),
+            slide(5, "u\nv", tables=[{"first_row": False, "cells": [["c\nd\n"]]}]),
+        ])
 
     def test_two_renders_byte_identical_across_clock(self):
         with mock.patch("time.time", return_value=1_000_000_000.0):

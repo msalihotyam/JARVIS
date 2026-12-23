@@ -9,6 +9,7 @@ Text goes in as plain runs, so no links, media, macros, notes or embedded object
 import datetime
 import io
 import re
+import textwrap
 import zipfile
 
 from jarvis import studio_deps
@@ -38,10 +39,16 @@ BULLETS_LAYOUT = 1  # Title and Content
 TABLE_LAYOUT = 5  # Title Only
 EMU_PER_INCH = 914400
 TABLE_TOP = EMU_PER_INCH * 3 // 2
-ROW_HEIGHT = EMU_PER_INCH * 2 // 5
+ROW_HEIGHT = EMU_PER_INCH * 2 // 5  # one line: LINE_HEIGHT + top and bottom cell margins
+LINE_HEIGHT = EMU_PER_INCH * 3 // 10  # 18 pt (the template's table font size) x 1.2
+CELL_SIDES = EMU_PER_INCH // 5  # left + right cell margin
+CHAR_WIDTH = EMU_PER_INCH * 11 // 80  # 18 pt x 0.55
 
-# characters XML 1.0 cannot carry (tab, LF and CR stay allowed)
+# characters XML 1.0 cannot carry (tab, LF and CR are not in it)
 _XML_INVALID = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\ud800-\\udfff\\ufffe\\uffff]")
+# closed list of the characters at most CHAR_WIDTH wide; every other one counts as two
+_WIDE = re.compile("[^ -$'-?\\[-ln-vx-~\\t\u00e7\u011f\u0131\u00f6\u015f\u00fc]")
+_LINE_BREAK = re.compile("[\\n\\x85\\u2028\\u2029]")
 
 _KEYS = {
     "bullets": ({"type", "title", "bullets"}, set()),
@@ -60,12 +67,15 @@ class _Budget:
         self.chars = 0
 
     def text(self, value, field, low, high):
-        if type(value) is not str or not low <= len(value) <= high:
+        if type(value) is not str:
+            raise _Bad(field)
+        value = value.replace("\r\n", "\n")
+        if not low <= len(value) <= high:
             raise _Bad(field)
         self.chars += len(value)
         if self.chars > MAX_TOTAL_CHARS:
             raise _Bad("too_much")
-        # a CR reaches the slide XML as a literal _x000D_
+        # a bare CR reaches the slide XML as a literal _x000D_
         if _XML_INVALID.search(value) or "\r" in value:
             raise _Bad(field)
         return value
@@ -112,12 +122,12 @@ def _slide(slide, budget):
     rows = slide.get("rows")
     if type(rows) is not list or not 1 <= len(rows) <= MAX_ROWS:
         raise _Bad("rows")
+    clean = []
     for row in rows:
         if type(row) is not list or not 1 <= len(row) <= MAX_CELLS_PER_ROW:
             raise _Bad("rows")
-        for cell in row:
-            budget.text(cell, "cell", 0, MAX_CELL)
-    return ("table", title, rows, header)
+        clean.append([budget.text(cell, "cell", 0, MAX_CELL) for cell in row])
+    return ("table", title, clean, header)
 
 
 def _validate(deck):
@@ -133,15 +143,53 @@ def _validate(deck):
     return title, subtitle, [_slide(slide, budget) for slide in slides]
 
 
-def _pages(prs, rows, header):
+def _row_height(row, column):
+    """Height the row grows to: that of its cell with the most lines."""
+    # characters per line = (column width - side margins) / (font size x 0.55); wide characters count twice
+    fit = (column - CELL_SIDES) // CHAR_WIDTH
+    most = 1
+    for cell in row:
+        lines = 0
+        for line in _LINE_BREAK.split(cell):
+            wrapped = textwrap.wrap(
+                _WIDE.sub("MM", line), fit, replace_whitespace=False, drop_whitespace=False, break_on_hyphens=False
+            )
+            lines += len(wrapped) or 1
+        most = max(most, lines)
+    return ROW_HEIGHT + (most - 1) * LINE_HEIGHT
+
+
+def _pages(prs, rows, header, number):
     """Rows cut into one list per slide, the header row repeated on each.
 
-    shortcut: counts 0.4 inch per row; wrapped cell text can still grow a row, measure text if that bites.
+    A row that does not fit on a slide of its own (below the header) is refused by slide and row number.
     """
-    fit = (prs.slide_height - TABLE_TOP - EMU_PER_INCH // 2) // ROW_HEIGHT
+    space = prs.slide_height - TABLE_TOP - EMU_PER_INCH // 2
+    column = (prs.slide_width - EMU_PER_INCH) // max(len(row) for row in rows)
     head = rows[:1] if header else []
-    body, step = rows[len(head):], fit - len(head)
-    return [head + body[i:i + step] for i in range(0, len(body) or 1, step)]
+    head_height = _row_height(rows[0], column) if header else 0
+    if head_height > space:
+        raise _Bad(f"slide {number} row 1 too tall")
+    pages, used = [list(head)], head_height
+    for index, row in enumerate(rows[len(head):], len(head) + 1):
+        height = _row_height(row, column)
+        if head_height + height > space:
+            raise _Bad(f"slide {number} row {index} too tall")
+        if used + height > space:
+            pages.append(list(head))
+            used = head_height
+        pages[-1].append(row)
+        used += height
+    return pages
+
+
+def _plan(prs, slides):
+    """The table pages of each slide ([] for bullets), or _Bad when the deck gets too long."""
+    plan = [_pages(prs, parsed[2], parsed[3], number) if parsed[0] == "table" else []
+            for number, parsed in enumerate(slides, 1)]
+    if sum(len(pages) or 1 for pages in plan) > MAX_SLIDES:
+        raise _Bad("pages")
+    return plan
 
 
 def _table(prs, slide, rows, width, header):
@@ -160,6 +208,7 @@ def _build(title, subtitle, slides):
     import pptx  # lazy: the studio extra is optional and only needed past validation
 
     prs = pptx.Presentation()
+    plan = _plan(prs, slides)  # refuses before the first slide is made
     props = prs.core_properties
     props.title = title
     props.author = AUTHOR
@@ -169,7 +218,7 @@ def _build(title, subtitle, slides):
     first = prs.slides.add_slide(prs.slide_layouts[TITLE_LAYOUT])
     first.shapes.title.text = title
     first.placeholders[1].text = subtitle
-    for parsed in slides:
+    for parsed, pages in zip(slides, plan):
         if parsed[0] == "bullets":
             _, slide_title, bullets = parsed
             slide = prs.slides.add_slide(prs.slide_layouts[BULLETS_LAYOUT])
@@ -183,7 +232,7 @@ def _build(title, subtitle, slides):
         else:
             _, slide_title, rows, header = parsed
             width = max(len(row) for row in rows)
-            for page in _pages(prs, rows, header):
+            for page in pages:
                 slide = prs.slides.add_slide(prs.slide_layouts[TABLE_LAYOUT])
                 slide.shapes.title.text = slide_title
                 _table(prs, slide, page, width, header)
@@ -216,6 +265,8 @@ def render_pptx(deck):
         return missing
     try:
         data = _repack(_build(title, subtitle, slides))
+    except _Bad as bad:  # the page plan needs the slide size, so it refuses here
+        return Refused("bad_input:" + bad.field)
     except Exception:  # any library error (lxml, zip, memory) is a typed refusal
         return Refused("render_failed")
     if len(data) > MAX_BYTES:
