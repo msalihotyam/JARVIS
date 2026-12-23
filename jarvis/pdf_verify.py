@@ -23,15 +23,33 @@ A line that lies on a page boundary is written to both pages. So a page may
 start by repeating up to MAX_REPEAT characters of the end of the page before.
 This never skips asked text, but text repeated there by mistake goes unseen.
 
-Two sound PDFs do not match. A character the reader cannot name (many emoji)
-is ``Refused``. A table row split over two pages reads back interleaved, and a
-soft hyphen shown at a line end reads back as a hyphen: both are ``MISMATCH``.
+A page can also end inside a table row. Then the page holds the first part of
+every cell, in column order, and the next page goes on in every cell that is
+not finished; each cell may repeat its own end, as above. Only a page end cuts
+a row, and a cut row must be finished before the text after it. Text lost from
+a cut row goes unseen when a cell's repeated end puts the same letters where the
+lost ones belong: such pages read the same as sound ones.
+
+These sound PDFs do not match; none is ever called checked by mistake:
+
+* A character the reader cannot name (many emoji) is ``Refused``, or
+  ``MISMATCH`` when the reader drops it without a sign.
+* Text the reader puts in another order is ``MISMATCH``: right-to-left text
+  with left-to-right words or digits in it, and Indic vowel signs.
+* A soft hyphen shown at a line end reads back as a hyphen: ``MISMATCH``.
+* A C1 control character (U+0080 to U+009F) in the asked text is ``Refused``,
+  although a maker may let it through.
+* A page end inside a table row is ``MISMATCH`` when any cell of the document
+  starts with a combining mark, or with a Hangul part that joins the one before.
+* Text that repeats endlessly, or a very large cut row, can fit in too many ways
+  to try them all: ``Refused``.
 
 A reason names the field at fault and never holds document text.
 """
 
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
 MATCH = "match"
@@ -45,7 +63,7 @@ MAX_CHARS = 500_000
 MAX_PAGES = 2_000
 MAX_READ_CHARS = 2_000_000
 MAX_REPEAT = 300  # characters in one printed line, white space left out
-MAX_TRIES = 1_000_000  # places tried for a page; only endlessly repeating text needs more
+MAX_TRIES = 3_000_000  # steps for one way to lay out the rows, a few seconds
 
 _KEYS = {
     "heading": ({"type", "text", "level"},),
@@ -83,31 +101,160 @@ class _Bad(Exception):
 def compare_document(asked, pages):
     """MATCH, MISMATCH, or Refused when either side cannot be judged."""
     try:
-        want = _bare("".join(_asked_texts(asked)), "asked")
+        want, rows = _asked_text(_asked_texts(asked))
         if not want:
             raise _Bad("asked")
-        same = _covers(_page_texts(pages), want)
+        pages = _page_texts(pages)
+        # Uncut rows first: cheap, and a table that repeats needs no more when uncut.
+        same = _Fit(want, []).holds(pages) or _Fit(want, rows).holds(pages)
     except _Bad as bad:
         return Refused("bad_input:" + str(bad))
     return MATCH if same else MISMATCH
 
 
-def _covers(pages, want):
-    """True when the pages, laid end to end, hold all of want and nothing else.
+class _Fit:
+    """Every way the pages, laid end to end, can hold all of want and nothing else.
 
-    Repeating text can fit in more than one place, so every fit is followed.
+    After a page the text goes on either at a place in want, or inside a table
+    row that the page end cut: then each cell goes on from its own place. Text
+    that repeats can fit in more than one way, so every fit is followed.
     """
-    starts, ends, tries = [0], [], 0
-    for page in pages:
-        tries += len(starts)
-        if tries > MAX_TRIES:
+
+    def __init__(self, want, rows):
+        self.want = want
+        self.rows = rows  # (place in want, cells), rising
+        self.row_at = [at for at, _ in rows]
+        self.tries = 0
+
+    def holds(self, pages):
+        starts, cut, ends = [0], set(), {}
+        for page in pages:
+            ends, still_cut = {}, set()
+            for start in starts:
+                self._straight(page, 0, start, ends, still_cut)
+            for row, cells in cut:
+                at, texts = self.rows[row]
+                for place in self._row(page, 0, row, cells, still_cut):
+                    self._straight(page, place, at + sum(map(len, texts)), ends, still_cut)
+            starts, cut, low = [], still_cut, len(self.want) + 1
+            for end in sorted(ends, reverse=True):  # low: from here up all is in starts
+                first = end - ends[end]
+                starts.extend(range(first, min(end + 1, low)))
+                low = min(low, first)
+        return len(self.want) in ends
+
+    def _straight(self, page, place, start, ends, cut):
+        """The rest of the page from place is want from start, up to a cut row."""
+        self._work(3)  # costs about three steps of a cell
+        same = _run(page, place, self.want, start)
+        self._work(same // 4096)
+        end = start + len(page) - place
+        if place + same == len(page):
+            ends[end] = max(ends.get(end, 0), min(len(page) - place, MAX_REPEAT))
+        row = bisect_left(self.row_at, end) - 1  # the only row the page can end in
+        if row < 0:
+            return
+        at, texts = self.rows[row]
+        if start <= at <= start + same and end <= at + sum(map(len, texts)):
+            self._row(page, place + at - start, row, ((0, 0),) * len(texts), cut)
+
+    def _row(self, page, place, row, cells, cut):
+        """Lay the cells' next pieces on the page from place, in column order.
+
+        A cell is (characters shown, how many of them the next page may repeat).
+        Gives the places where the whole row is done, and adds to cut the ways
+        in which the page ends inside the row.
+        """
+        done, reach, ways = [place], [place], []
+        for text, (shown, repeat) in zip(self.rows[row][1], cells):
+            done = self._ends(page, done, text, shown, repeat, True)[0]
+            reach, links = self._ends(page, reach, text, shown, repeat, False)
+            ways.append(links)
+            if not reach:
+                return done
+        if reach[-1] == len(page):
+            self._trace(row, ways, cells, len(page), (), cut)
+        return done
+
+    def _ends(self, page, places, text, shown, repeat, whole):
+        """Where one cell's piece can end when it starts at one of places."""
+        ends, links = [], []
+        if not places:
+            return ends, links
+        left = len(text) - shown
+        # An unfinished cell shows new text on every page of its row.
+        first_new = text[shown] if left else ""
+        new, stop = places[0] - 1, min(places[-1] + repeat + bool(left), len(page))
+        while (new := page.find(first_new, new + 1, stop)) >= 0:
+            self._work(1)
+            back = 0
+            while back < min(repeat, new) and page[new - back - 1] == text[shown - back - 1]:
+                back += 1
+            self._work(back)
+            near = places[bisect_left(places, new - back):bisect_right(places, new)]
+            if not near:
+                continue
+            most = _run(page, new, text, shown)
+            self._work(most // 4096)
+            if whole and most < left:
+                continue
+            links.append((new, near, bool(left), most))
+            first = new + (left if whole else bool(left))
+            fresh = range(max(first, ends[-1] + 1) if ends else first, new + most + 1)
+            self._work(len(fresh) // 32)
+            ends.extend(fresh)
+        return ends, links
+
+    def _trace(self, row, ways, cells, end, after, cut):
+        """Walk back from end over the cells, adding each full set of pieces to cut."""
+        at = len(ways) - len(after) - 1
+        if at < 0:
+            self._work(20)  # one more way to keep and to follow on the next page
+            cut.add((row, after))
+            return
+        shown = cells[at][0]
+        for new, near, least, most in ways[at]:
+            self._work(1)
+            if new + least <= end <= new + most:
+                for place in near:
+                    piece = (shown + end - new, min(end - place, MAX_REPEAT))
+                    self._trace(row, ways, cells, place, (piece, *after), cut)
+
+    def _work(self, amount):
+        self.tries += amount
+        if self.tries > MAX_TRIES:
             raise _Bad("pages")
-        ends = [start + len(page) for start in starts if want.startswith(page, start)]
-        starts = []  # rising, each place once
-        for end in ends:
-            first = end - min(len(page), MAX_REPEAT)
-            starts.extend(range(max(first, starts[-1] + 1) if starts else first, end + 1))
-    return len(want) in ends
+
+
+def _run(one, at, other, start):
+    """How many characters are the same in one from at and in other from start."""
+    most = min(len(one) - at, len(other) - start)
+    if most <= 0 or one[at] != other[start]:
+        return 0
+    same, step, grow = 0, 16, True
+    while same < most and step:
+        size = min(step, most - same)
+        if one[at + same:at + same + size] == other[start + same:start + same + size]:
+            same += size
+        else:
+            grow = False
+        step = step * 2 if grow else step // 2
+    return same
+
+
+def _asked_text(groups):
+    """The whole asked text, and (place in it, cells) of each row a page can cut."""
+    want = _bare("".join(map("".join, groups)), "asked")
+    rows, at, parts = [], 0, []
+    for group in groups:
+        cells = tuple(filter(None, (_bare(text, "asked") for text in group)))
+        if len(cells) > 1:
+            rows.append((at, cells))
+        at += sum(map(len, cells))
+        parts.extend(cells)
+    # A cell that starts with a combining mark or a Hangul part can join the text
+    # before it, and the places would be wrong: then no row may be cut.
+    return want, rows if "".join(parts) == want else []
 
 
 def _bare(text, field):
@@ -125,17 +272,17 @@ def _page_texts(pages):
     if room < 0:
         raise _Bad("pages")
     return [
-        _bare(page.rstrip().removesuffix(str(number)).replace(_LINE_END_HYPHEN, "-"), "pages")
+        _bare(page.replace(_LINE_END_HYPHEN, "-"), "pages").removesuffix(str(number))
         for number, page in enumerate(pages, 1)
     ]
 
 
 def _asked_texts(asked):
-    """Every asked text in page order, within the caps."""
+    """Every asked text in page order, within the caps; one tuple for a table row."""
     asked = _fields(asked, "asked")
     if set(asked) != {"title", "blocks"}:
         raise _Bad("asked")
-    texts = [_text(asked["title"], "title")]
+    texts = [(_text(asked["title"], "title"),)]
     cells = 0
     for block in _items(asked["blocks"], MAX_BLOCKS, "blocks"):
         block = _fields(block, "block")
@@ -143,15 +290,15 @@ def _asked_texts(asked):
         if type(kind) is not str or set(block) not in _KEYS.get(kind, ()):
             raise _Bad("block")
         if kind != "table":
-            texts.append(_text(block["text"], "text"))
+            texts.append((_text(block["text"], "text"),))
             continue
         for row in _items(block["rows"], MAX_ROWS, "rows"):
             row = _items(row, MAX_COLUMNS, "row")
             cells += len(row)
             if cells > MAX_CELLS:
                 raise _Bad("cells")
-            texts.extend(_text(cell, "cell") for cell in row)
-    if sum(map(len, texts)) > MAX_CHARS:
+            texts.append(tuple(_text(cell, "cell") for cell in row))
+    if sum(len(text) for group in texts for text in group) > MAX_CHARS:
         raise _Bad("asked")
     return texts
 
