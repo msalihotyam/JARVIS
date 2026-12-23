@@ -635,10 +635,12 @@ class TrayTests(_Window):
         self.win.hide()
         self.win.setProperty("reducedMotion", False)
         self.menu[1].trigger()                                                 # the ring opens, animated
-        self.item("ctlPopup").close()                                          # Vazgeç at once: the ring is queued
-        self.assertEqual((True, "ring"), (self.win.property("animating"), self.win.property("pending")))
-        self.menu[2].trigger()                                                 # no event ran: the same animation
-        self.assertTrue(self.win.property("animating"))
+        self.item("ctlPopup").close()                                          # Vazgeç at once: the ring, hidden again
+        self.assertEqual((False, "ring", SEEN.Hidden), (self.win.property("animating"),
+                                                        self.win.property("shellState"), self.win.visibility()))
+        self.menu[2].trigger()                                                 # no event ran; the panel is at rest for it
+        self.assertEqual((False, "reader", SEEN.Windowed), (self.win.property("animating"),
+                                                            self.win.property("shellState"), self.win.visibility()))
         still = lambda: not self.win.property("animating")  # noqa: E731
         self.assertTrue(T.wait_until(still, T.CHECK_FLOOR_MS))
         self.assertEqual((SEEN.Windowed, "reader", True), (self.seen(), self.win.property("shellState"), self.popup()))

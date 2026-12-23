@@ -154,7 +154,7 @@ class CardTests(unittest.TestCase):
             win.setProperty("reducedMotion", False)
             self.drag(win, 300, 24)
             anim = next(o for o in win.findChildren(QObject)
-                        if o.inherits("QQuickParallelAnimation") and o.property("running"))
+                        if o.inherits("QQuickNumberAnimation") and o.property("property") == "p" and o.property("running"))
             self.assertTrue(QMetaObject.invokeMethod(anim, "pause"))
             before = rect(win)
             self.assertNotEqual(RIGHT, before)
@@ -200,7 +200,8 @@ class CardTests(unittest.TestCase):
         self.assertEqual(DOCKED, json.loads(self.path.read_bytes()))
         win.setProperty("reducedMotion", False)
         self.assertTrue(win.go("full"))
-        self.assertEqual(DOCKED, store.load_card())
+        self.assertTrue(win.property("animating"))
+        self.assertEqual(FULL, store.load_card())              # MOTIONWIN1: saved at the start of the change
         self.settle(win)
         self.assertEqual(FULL, json.loads(self.path.read_bytes()))
         self.close_window()

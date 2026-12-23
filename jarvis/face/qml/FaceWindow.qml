@@ -13,8 +13,8 @@ Window {
     readonly property int qtMax: 16777215
     readonly property int corner: t.radius_20
     readonly property int readerBar: t.size_reading_col_min
-    // Astra 03: use the destination panel, even while the native window is animating.
-    readonly property bool full: shellState === "full"
+    // Astra 03: use the destination panel from the first frame; the panel that shrinks to the ring keeps its layout.
+    readonly property bool full: (surface && shellState === "ring" ? lastPanel : shellState) === "full"
     readonly property bool wide: panel.width >= 1217
     readonly property bool compact: paneFits && panel.width < 1056
     readonly property bool railFits: panel.width > 800
@@ -33,9 +33,28 @@ Window {
     property var rects: ({})
     property string shellState: "reader"
     property string lastPanel: "reader"
-    property string pending: ""
-    property bool animating: false
-    property bool snappingCard: false
+    // MOTIONWIN1: the state changes at once, the picture follows. The native window takes one rect that holds both
+    // ends, p draws the panel inside it, and the native window takes its last rect: two native rects per change.
+    property string morphWay: "surface"                    // "native": the native window itself moves (the fallback)
+    property var morph: null                               // the running change: {from, to, a, b, union, native, card, ink, ring}
+    property real p: 0                                     // its one progress: 0 is `from`, 1 is `to`
+    readonly property bool animating: morph !== null
+    readonly property bool surface: animating && !morph.native
+    readonly property var picture: surface ? mix(morph.a, morph.b, p) : null   // the panel's outline on the screen
+    readonly property real sx: picture === null ? 1 : picture.width / panel.width
+    readonly property real sy: picture === null ? 1 : picture.height / panel.height
+    readonly property real tx: picture === null ? 0 : picture.x - rect.x - panel.x
+    readonly property real ty: picture === null ? 0 : picture.y - rect.y - panel.y
+    readonly property var rect: surface ? morph.union : target                 // the one size the window accepts
+    property bool freed: false                             // a rect is being set: the size lock is open
+    property bool stowing: false                           // the fade before hide()
+    property var displays: Qt.application.screens
+    readonly property real dim: 0.6                        // the content is never fainter: stop and approval stay readable
+    readonly property real ink: !animating || morph.card ? 1
+        : p < 0.5 ? morph.ink + (dim - morph.ink) * 2 * p
+        : dim + ((morph.to === "ring" ? dim : 1) - dim) * (2 * p - 1)
+    readonly property real ringInk: !animating || morph.card ? 1
+        : morph.ring + ((morph.to === "ring" ? 1 : 0) - morph.ring) * p
     property bool sample: false
     property bool quitting: false
     property bool stowable: false                         // WINTRAY2: set by the shell once its tray is up
@@ -48,14 +67,19 @@ Window {
     // WINTRAY2D: the microphone never runs unseen. The dictation key works from every program, so a recording that
     // starts while the window is hidden brings it up.
     readonly property bool recording: listening()
-    onRecordingChanged: if (recording) showNormal()         // nothing to do for a window on screen
+    onRecordingChanged: if (recording) { stay(); showNormal() }   // nothing to do for a window on screen
     property bool reducedMotion: t.motion_medium === 0
-    property int windowMs: typeof t.motion_window === "number" ? t.motion_window : t.motion_slow
+    property int windowMs: t.motion_window
+    // A stop button (dictation, speech) or a card that waits for a decision is at its final place in the first frame:
+    // while one is there the window changes at once.
+    readonly property bool held: recording || face.speaking === true || waits(face.cards)
+    readonly property bool moves: !reducedMotion && windowMs > 0 && !held
+    onMovesChanged: if (!moves && animating) settle()
     property bool ctlReady: false                          // WINCTL1: set once by Python; the tray asks only then
     property string ctlAsk: ""                             // the tray's way to ask: "stop" or "restart"
     onCtlAskChanged: if (ctlAsk !== "") { const cmd = ctlAsk; ctlAsk = ""; askCtl(cmd) }
     signal ctlConfirmed(string cmd)                        // Evet, once per question
-    onActiveChanged: if (!active) ctlPopup.close()         // focus loss is Vazgeç
+    onActiveChanged: active ? stay() : ctlPopup.close()    // focus loss is Vazgeç
     // WINCTL3: Vazgeç puts the window back. The tray shows a hidden window and asks in one go, so what the window
     // was before that show (shownFrom) is still known here; it is forgotten right after.
     property int lastSeen: Window.Hidden
@@ -64,9 +88,10 @@ Window {
     function forgetShow() { shownFrom = Window.Windowed }
     function askCtl(cmd) {
         if (ctlFrom === null)                              // a second question keeps what the first one found
-            ctlFrom = {seen: shownFrom, ring: (pending || shellState) === "ring"}
-        pending = ""                                       // a Vazgeç during the animation queued the ring: not under a question
+            ctlFrom = {seen: shownFrom, ring: shellState === "ring"}
+        stay()
         if (shellState === "ring") go(lastPanel)
+        if (animating) settle()                            // the question opens in a panel at rest
         ctlPopup.cmd = cmd
         ctlPopup.open()
     }
@@ -111,63 +136,133 @@ Window {
     width: t.size_reader_width
     height: t.size_reader_width
     flags: Qt.Window | Qt.FramelessWindowHint | (shellState === "ring" ? Qt.WindowStaysOnTopHint : 0)
-    minimumWidth: animating || target === null ? 0 : target.width
-    maximumWidth: animating || target === null ? qtMax : target.width
-    minimumHeight: animating || target === null ? 0 : target.height
-    maximumHeight: animating || target === null ? qtMax : target.height
+    readonly property bool unlocked: freed || rect === null || (animating && morph.native)
+    minimumWidth: unlocked ? 0 : rect.width
+    maximumWidth: unlocked ? qtMax : rect.width
+    minimumHeight: unlocked ? 0 : rect.height
+    maximumHeight: unlocked ? qtMax : rect.height
 
-    function go(name) {                                    // false: refused; a change while animating is queued
+    function go(name) {                                    // false: refused
         if (typeof name !== "string" || names.indexOf(name) < 0 || rects[name] === undefined)
             return false
-        if (animating) {
-            pending = name
-            return true
-        }
+        stay()
         notice = ""
         if (shellState !== "ring")
             lastPanel = shellState
-        var r = name === "ring" ? ringRect : rects[name]
-        if (name === shellState || reducedMotion || windowMs <= 0) {
+        const moving = moves && !unseen() && ringRect !== null
+        if (moving && animating && (name === morph.from || name === morph.to)) {   // a second click turns p round
             shellState = name
-            snap()
-            if (name !== "ring")
-                panelSettled(name)
-            return true
+            slideTo(name === morph.to ? 1 : 0)
+        } else if (!moving || name === shellState || mixed(here(), name === "ring" ? ringRect : rects[name])) {
+            shellState = name
+            settle()
+        } else {
+            begin(name)
         }
-        animateTo(name, r)
+        if (name !== "ring")
+            panelSettled(name)                             // saved at the start: a quit half way keeps it
         return true
     }
-    function snapCard() {
-        if (reducedMotion || windowMs <= 0) {
-            snap()
-            return
-        }
-        snappingCard = true
-        animateTo(shellState, target)
+    function begin(name) {
+        const now = here(), goal = name === "ring" ? ringRect : rects[name]
+        const native = morphWay === "native", ringed = shellState === "ring"
+        start({
+            from: animating ? "" : shellState, to: name, native: native, card: false,
+            ink: !animating && ringed ? dim : ink, ring: ringed ? ringInk : 0,
+            a: native ? now : picture !== null ? picture : ringed ? disc() : inset(now, shellState),
+            b: native ? goal : name === "ring" ? disc() : inset(goal, name),
+            union: join(now, goal)
+        }, name)
     }
-    function animateTo(name, r) {
-        ax.from = x; ay.from = y; aw.from = width; ah.from = height
-        ax.to = r.x; ay.to = r.y; aw.to = r.width; ah.to = r.height
-        animating = true
+    function snapCard() {                                  // a dropped card slides to its place with the native window
+        if (!moves || unseen() || target === null)
+            settle()
+        else
+            start({from: "", to: shellState, native: true, card: true, ink: 1, ring: 1, a: here(), b: target, union: null},
+                  shellState)
+    }
+    function start(m, name) {
+        slide.stop()
+        freed = true
+        p = 0
+        if (name !== "ring")                               // the panel that comes is laid out once, for its end size
+            shellState = name
+        morph = m
         shellState = name
-        anim.start()
+        if (m.native)
+            freed = false
+        else
+            put(m.union)
+        slideTo(1)
+    }
+    function slideTo(end) {
+        if (slide.running && slide.to === end)
+            return
+        slide.stop()
+        slide.from = p
+        slide.to = end
+        slide.start()
+    }
+    function settle() {                                    // the end picture now; only the picture is cleaned here
+        slide.stop()
+        freed = true
+        morph = null
+        p = 0
+        snap()
+        freed = false
     }
     function snap() {
-        if (target === null)
-            return
-        x = target.x; y = target.y; width = target.width; height = target.height
+        if (rect !== null && !(animating && morph.native))
+            put(rect)
     }
-    function settle() {
-        animating = false
-        snap()
-        if (!snappingCard && shellState !== "ring")
-            panelSettled(shellState)
-        snappingCard = false
-        if (pending !== "") {
-            var next = pending
-            pending = ""
-            go(next)
+    function put(r) {
+        freed = true
+        setGeometry(r.x, r.y, r.width, r.height)
+        freed = false
+    }
+    onPChanged: if (animating && morph.native && !freed) {
+        const r = mix(morph.a, morph.b, p)
+        setGeometry(Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height))
+    }
+    function here() { return {x: x, y: y, width: width, height: height} }
+    function mix(a, b, k) {
+        return {x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k,
+                width: a.width + (b.width - a.width) * k, height: a.height + (b.height - a.height) * k}
+    }
+    function join(a, b) {
+        const left = Math.min(a.x, b.x), top = Math.min(a.y, b.y)
+        return {x: left, y: top, width: Math.max(a.x + a.width, b.x + b.width) - left,
+                height: Math.max(a.y + a.height, b.y + b.height) - top}
+    }
+    function inset(r, name) {                              // the panel's outline in its window rect
+        const by = name === "full" ? 0 : t.space_8
+        return {x: r.x + by, y: r.y + by, width: r.width - 2 * by, height: r.height - 2 * by}
+    }
+    function disc() {
+        const r = rects.ring, by = t.space_4
+        return {x: r.x + by, y: r.y + by, width: r.width - 2 * by, height: r.height - 2 * by}
+    }
+    function mixed(a, b) {                                 // screens of different scale: no one picture fits both
+        let seen = 0
+        for (let i = 0; i < displays.length; i++) {
+            const d = displays[i]
+            const hit = [a, b].some(r => r.x < d.virtualX + d.width && r.x + r.width > d.virtualX
+                                         && r.y < d.virtualY + d.height && r.y + r.height > d.virtualY)
+            if (hit && seen !== 0 && seen !== d.devicePixelRatio)
+                return true
+            if (hit)
+                seen = d.devicePixelRatio
         }
+        return false
+    }
+    function stay() {                                      // wanted again during the fade: the window does not hide
+        if (!stowing)
+            return
+        stowing = false
+        arrive.play()
+    }
+    function waits(cards) {
+        return !!cards && typeof cards === "object" && Object.keys(cards).some(id => !!cards[id] && cards[id].canDecide === true)
     }
     function unseen() { return visibility === Window.Hidden || visibility === Window.Minimized }
     function listening() {
@@ -183,7 +278,7 @@ Window {
         return !listening() && !lost
     }
     function guard() {                                     // an outside size change is put back to the rect
-        if (!animating && target !== null && (width !== target.width || height !== target.height))
+        if (!unlocked && (width !== rect.width || height !== rect.height))
             Qt.callLater(snap)
     }
     onWidthChanged: guard()
@@ -194,13 +289,20 @@ Window {
             shownFrom = lastSeen
             Qt.callLater(forgetShow)
         }
+        const back = !unseen() && (lastSeen === Window.Hidden || lastSeen === Window.Minimized)
         lastSeen = shown
         if (shown === Window.Maximized || shown === Window.FullScreen)
             Qt.callLater(showNormal)
-        if (shown === Window.Windowed && !animating && shellState !== "ring")
+        if (shown === Window.Windowed && !animating && (back || shellState !== "ring"))
             snap()
         if (!quitting && unseen() && !quietMic())          // WINTRAY2D: the taskbar and every other way to hide
             Qt.callLater(showNormal)
+        if (unseen() && animating)                         // nothing runs unseen
+            settle()
+        if (back) {
+            arrive.play()
+            Qt.callLater(arrive.play)                      // from minimised: its binding on visibility is a step behind
+        }
     }
     onClosing: (close) => {                                // closing reader or full returns to the ring
         if (quitting)
@@ -210,24 +312,46 @@ Window {
         if (n && typeof n === "object" && n["dict"] && n["dict"].actionId === "cancel:dict")   // held audio keeps its retry
             face.noticeAction("cancel:dict")
         if (stowable) {                                    // WINTRAY2: close hides; the tray or a second start reopens
-            if (quietMic())
-                hide()
+            if (quietMic()) {                              // the microphone first, then the picture, then hide()
+                stowing = true
+                leave.play()
+            }
         } else if (shellState !== "ring")
             go("ring")
     }
 
-    ParallelAnimation {
-        id: anim
-        NumberAnimation { id: ax; target: win; property: "x"; duration: win.windowMs; easing.type: Easing.BezierSpline; easing.bezierCurve: win.curve }
-        NumberAnimation { id: ay; target: win; property: "y"; duration: win.windowMs; easing.type: Easing.BezierSpline; easing.bezierCurve: win.curve }
-        NumberAnimation { id: aw; target: win; property: "width"; duration: win.windowMs; easing.type: Easing.BezierSpline; easing.bezierCurve: win.curve }
-        NumberAnimation { id: ah; target: win; property: "height"; duration: win.windowMs; easing.type: Easing.BezierSpline; easing.bezierCurve: win.curve }
+    NumberAnimation {
+        id: slide
+        target: win
+        property: "p"
+        duration: win.windowMs
+        easing.type: Easing.BezierSpline
+        easing.bezierCurve: win.curve
         onFinished: win.settle()
+    }
+    Arrive {
+        id: arrive
+        target: win.contentItem
+        fromOpacity: win.dim
+        off: win.recording                                 // the microphone's state is never faint
+    }
+    Leave {
+        id: leave
+        target: win.contentItem
+        onRunningChanged: if (!running && win.stowing) {
+            win.stowing = false
+            win.hide()
+        }
     }
 
     RingWindow {
         id: ringItem
-        anchors.fill: parent
+        x: win.surface ? win.ringRect.x - win.rect.x : 0
+        y: win.surface ? win.ringRect.y - win.rect.y : 0
+        z: 1                                               // over the panel that shrinks into it
+        width: win.surface ? win.ringRect.width : parent.width
+        height: win.surface ? win.ringRect.height : parent.height
+        opacity: win.ringInk
         visible: win.shellState === "ring"
         win: win
         onOpened: win.go("reader")
@@ -254,8 +378,9 @@ Window {
         RectangularShadow {
             id: shadow
             required property string modelData
-            visible: win.shellState === "reader"
+            visible: panel.visible && !win.full
             anchors.fill: panel
+            transform: [Scale { xScale: win.sx; yScale: win.sy }, Translate { x: win.tx; y: win.ty }]
             radius: panel.radius
             offset: Qt.vector2d(win.t[modelData + "x"], win.t[modelData + "y"])
             blur: win.t[modelData + "blur"]
@@ -285,23 +410,26 @@ Window {
     Rectangle {
         id: panel
         objectName: "panel"
-        visible: win.shellState !== "ring"
+        visible: win.shellState !== "ring" || win.surface
+        enabled: win.shellState !== "ring"
+        transform: [Scale { xScale: win.sx; yScale: win.sy }, Translate { x: win.tx; y: win.ty }]
         x: win.full ? 0 : win.t.space_8
         y: x
         width: (win.panelRect === null ? win.width : win.panelRect.width) - 2 * x
         height: (win.panelRect === null ? win.height : win.panelRect.height) - 2 * y
         color: win.t.color_canvas
-        radius: win.shellState === "full" ? 0 : win.corner
-        border.width: win.shellState === "full" ? 0 : 1
+        radius: win.full ? 0 : win.corner
+        border.width: win.full ? 0 : 1
         border.color: win.t.color_line2
         clip: true
 
         Header {                                           // full: the middle cell of the one top row (F36)
             id: header
-            x: win.shellState === "full" ? middle.x : 1
-            y: win.shellState === "full" ? 0 : 1
-            width: win.shellState === "full" ? middle.width : parent.width - 2
-            full: win.shellState === "full"
+            opacity: win.ink                               // the content fades, not the panel with its shadow
+            x: win.full ? middle.x : 1
+            y: win.full ? 0 : 1
+            width: win.full ? middle.width : parent.width - 2
+            full: win.full
             panelWidth: panel.width
             railButtonVisible: win.full && !win.railFits
             paneButtonVisible: win.full && !win.paneFits
@@ -314,6 +442,8 @@ Window {
             onCardDropped: win.cardDropped(win.x)
             onCardCanceled: if (dragEnabled) win.snap()
             onDrawerRequested: (left, opener) => {
+                if (win.animating)
+                    win.settle()                           // the drawer opens in a panel at rest
                 drawer.leftEdge = left
                 drawer.opener = opener
                 drawer.open()
@@ -405,6 +535,7 @@ Window {
         }
         Loader {
             id: rail
+            opacity: win.ink
             objectName: "railSlot"
             parent: win.railFits ? panel : drawer.contentItem
             active: win.full && (win.railFits || (drawer.visible && drawer.leftEdge))
@@ -422,6 +553,7 @@ Window {
         }
         Loader {                                           // right pane (full only); RightPane picks the tab body
             id: pane
+            opacity: win.ink
             objectName: "paneSlot"
             parent: win.paneFits ? panel : drawer.contentItem
             active: win.full && (win.paneFits || (drawer.visible && !drawer.leftEdge))
@@ -480,6 +612,7 @@ Window {
             anchors.bottom: parent.bottom
         }
         ReadingView {
+            opacity: win.ink
             id: reading
             visible: face.serviceOff !== true
             anchors.top: header.bottom
@@ -487,12 +620,13 @@ Window {
             anchors.horizontalCenter: middle.horizontalCenter
             width: Math.min(middle.width - 2, win.t.size_reader_width - 2)
             axisWidth: win.bar
-            topGap: win.shellState === "full" ? win.t.space_20 : win.t.space_16
+            topGap: win.full ? win.t.space_20 : win.t.space_16
         }
 
         ServiceOff {
             visible: face.serviceOff === true  // LOCALOFF1: in place of the reader while no service answers
             anchors.fill: reading
+            opacity: win.ink
         }
         Text {
             objectName: "copyNotice"
@@ -506,6 +640,7 @@ Window {
         }
         Item {
             id: footer
+            opacity: win.ink
             enabled: face.serviceOff !== true  // LOCALOFF1: no composing while no service answers
             objectName: "footer"
             anchors.left: middle.left
@@ -516,7 +651,7 @@ Window {
                 id: composer
                 y: win.barTop
                 anchors.horizontalCenter: parent.horizontalCenter
-                variant: win.shellState === "full" ? "full" : "window"
+                variant: win.full ? "full" : "window"
                 width: win.bar
                 onAttachRequested: attachFileDialog.open()
             }

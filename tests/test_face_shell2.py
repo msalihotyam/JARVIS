@@ -187,13 +187,14 @@ class ShellTests(unittest.TestCase):
         self.assertFalse(self.win.go("bogus"))           # negative 3: an unknown state is refused
         self.assertEqual("reader", self.win.property("shellState"))
 
-    def test_a_change_while_animating_is_queued(self) -> None:
+    def test_a_change_while_animating_is_taken_at_once(self) -> None:
         self.win.setProperty("reducedMotion", False)
         self.assertTrue(self.win.go("full"))
         self.assertTrue(self.win.property("animating"))
         self.assertTrue(self.win.go("ring"))
-        self.assertEqual("ring", self.win.property("pending"))
-        self.assertEqual("full", self.win.property("shellState"))
+        self.assertIsNone(self.win.property("pending"))         # MOTIONWIN1: no queue
+        self.assertEqual("ring", self.win.property("shellState"))
+        self.assertTrue(self.win.property("animating"))         # only the picture is still on its way
         self.assertTrue(wait_until(lambda: self.win.property("shellState") == "ring"
                                    and not self.win.property("animating"), CHECK_FLOOR_MS))
         self.assertFalse(self.win.property("animating"))
