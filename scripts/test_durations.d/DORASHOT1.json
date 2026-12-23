@@ -1,0 +1,5 @@
+{"version": 1, "classes": {
+  "tests.test_dora_shot.TestDora": 1.0,
+  "tests.test_dora_shot.TestQuiet": 1.0,
+  "tests.test_dora_shot.TestUnknown": 1.0
+}}
