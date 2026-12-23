@@ -16,7 +16,7 @@ call. raise_once() is the way to act on an event: it reserves the id first.
 
 Nothing is sent or stored here: no I/O, no network, no clock read (``now`` is
 integer epoch seconds). No Exception escapes; refusal texts are fixed ASCII and
-never echo input. Not wired yet: E3RUN1 will be the caller.
+never echo input. The caller is attn_run.
 """
 from __future__ import annotations
 
@@ -34,10 +34,12 @@ from jarvis.work_ledger import RunState, WorkRun
 QUOTA_LIMIT_PCT = 95  # the limit line the board draws (board_view "limitPct")
 
 MAX_ROWS = 10_000  # as job_registry.JOB_CAP
+SAME_RESET_S = 60  # half a minute of rounding and half a minute of drift
 QUOTA_MAX_PCT = 200  # as face/board.py: a larger number is not a usage value
 # The live conversation itself: Salih is there when these end.
 QUIET_JOB_KINDS = frozenset({"speech", "dictation"})
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")  # what attn_plan accepts
+_QUOTA_ID = re.compile(r"quota_limit:[0-9]{1,11}")
 
 _JOB_EVENTS = {
     "done": "job_done",
@@ -57,6 +59,7 @@ TIER_OF = {kind: TABLE[kind].tier for kind in (
 REASONS = {
     "bad_time": "time must be known and be epoch seconds in range",
     "bad_rows": "rows must be a list",
+    "bad_ids": "ids must be a set, list or tuple of words",
     "too_many": "too many rows",
     "bad_row": "row is not a record of the expected type",
     "bad_id": "record id has characters or a length that is not allowed",
@@ -124,15 +127,25 @@ def job_events(jobs: object, now: object) -> Found | Refusal:
     return _each(jobs, now, _job)
 
 
-def run_events(runs: object, now: object) -> Found | Refusal:
-    """One B event per work run that is blocked or waits for Salih's decision."""
-    return _each(runs, now, _run)
+def run_events(runs: object, now: object, waiting: object = ()) -> Found | Refusal:
+    """One B event per work run that is blocked or waits for Salih's decision.
+
+    ACCEPTING alone also means that the checks still run. ``waiting`` holds the ids
+    of the runs whose work_finish.Finished.waiting is not empty: those wait for Salih.
+    """
+    try:
+        ids = _words(waiting)
+    except _Refuse as stop:
+        return Refusal(stop.reason)
+    return _each(runs, now, lambda raw, at: _run(raw, at, ids))
 
 
-def quota_event(usage_pct: object, reset_at: object, stale: object, now: object) -> Event | Refusal | None:
+def quota_event(usage_pct: object, reset_at: object, stale: object, now: object,
+                raised: object = ()) -> Event | Refusal | None:
     """The quota is at its limit; the same id until the next reset. None = below the limit.
 
-    The arguments are the board.Board fields of the same names.
+    The first three arguments are the board.Board fields of the same names. ``raised``
+    holds the ids raised before: a reset within SAME_RESET_S of one keeps that id.
     """
     try:
         now = _time(now)
@@ -141,11 +154,15 @@ def quota_event(usage_pct: object, reset_at: object, stale: object, now: object)
         used = _number(usage_pct, QUOTA_MAX_PCT)
         if type(reset_at) is not datetime or reset_at.utcoffset() is None:
             raise _Refuse("bad_time")
-        # nearest minute: a reset reported some seconds apart is the same reset
-        reset = _time(int(reset_at.timestamp() + 30) // 60 * 60)
-        if reset <= now:
+        exact = reset_at.timestamp()
+        if exact <= now:
             raise _Refuse("reset_passed")
-        return _event("quota_limit", str(reset), now, now) if used >= QUOTA_LIMIT_PCT else None
+        # nearest minute: a reset reported some seconds apart is the same reset
+        key = _time(int(exact + 30) // 60 * 60)
+        near = [int(eid[12:]) for eid in _words(raised) if _QUOTA_ID.fullmatch(eid)]
+        near = [old for old in near if abs(old - exact) <= SAME_RESET_S]
+        key = min(near, key=lambda old: (abs(old - exact), old), default=key)
+        return _event("quota_limit", str(key), now, now) if used >= QUOTA_LIMIT_PCT else None
     except _Refuse as stop:
         return Refusal(stop.reason)
     except Exception:  # hostile objects included
@@ -207,6 +224,15 @@ def _time(value: object) -> int:
     return value
 
 
+def _words(raw: object) -> frozenset[str]:
+    if type(raw) not in (set, frozenset, list, tuple):
+        raise _Refuse("bad_ids")
+    copy = list(cast("list[object]", raw))
+    if any(type(word) is not str for word in copy):
+        raise _Refuse("bad_ids")
+    return frozenset(cast("list[str]", copy))
+
+
 def _number(value: object, top: int) -> int | float:
     if (type(value) is not int and type(value) is not float) or not 0 <= value <= top:  # NaN fails too
         raise _Refuse("no_number")
@@ -266,13 +292,16 @@ def _job(raw: object, now: int) -> Event | None:
     return _event(_JOB_EVENTS[state], f"{jid}:{ended}", _time(ended // 1000), now)
 
 
-def _run(raw: object, now: int) -> Event | None:
+def _run(raw: object, now: int, waiting: frozenset[str]) -> Event | None:
     if type(raw) is not WorkRun:
         raise _Refuse("bad_row")
     rid, state, since = cast("tuple[object, ...]", (raw.run_id, raw.state, raw.updated_at))
     if type(state) is not RunState:
         raise _Refuse("bad_state")
-    if state not in _RUN_EVENTS:
+    kind = _RUN_EVENTS.get(state)
+    if state is RunState.ACCEPTING and type(rid) is str and rid in waiting:
+        kind = "run_decision"  # only Salih can check what is left
+    if kind is None:
         return None
     if type(rid) is not str:
         raise _Refuse("bad_id")
@@ -280,4 +309,4 @@ def _run(raw: object, now: int) -> Event | None:
         raise _Refuse("bad_time")
     stamp = since.timestamp()
     # a run that waits again later is a new fact, so the time is part of the key
-    return _event(_RUN_EVENTS[state], f"{rid}:{int(stamp * 1000)}", _time(int(stamp)), now)
+    return _event(kind, f"{rid}:{int(stamp * 1000)}", _time(int(stamp)), now)

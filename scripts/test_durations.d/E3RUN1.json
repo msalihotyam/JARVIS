@@ -1,0 +1,11 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_attn_run.CallerDutyTest": 0.5,
+  "tests.test_attn_run.LadderTest": 0.7,
+  "tests.test_attn_run.PassTest": 0.6,
+  "tests.test_attn_run.QuotaTest": 0.3,
+  "tests.test_attn_run.RefusalTest": 0.6,
+  "tests.test_attn_run.ShadowTest": 0.2
+ }
+}

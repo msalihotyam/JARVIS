@@ -49,6 +49,7 @@ _ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 REASONS = {
     "bad_mode": "mode must be shadow",
+    "bad_focus": "focus must be a word; hand over Focus.state, not the Focus",
     "bad_time": "time must be integer epoch seconds",
     "bad_count": "count of B alerts told today must be an integer, 0 or more",
     "bad_alerts": "alerts must be a list of Alert",
@@ -115,8 +116,9 @@ def plan(alerts: object, focus: object, now: object, b_told_today: object,
     """Steps due at ``now``, urgent first, and the next time to call again.
 
     ``b_told_today`` is the number of B alerts already told on this Istanbul day.
-    A focus that is not in FOCUS counts as UNKNOWN. Call again at ``wake_at``,
-    and also whenever an alert is raised or seen.
+    A word that is not in FOCUS counts as UNKNOWN; anything but a word is refused.
+    Call again at ``wake_at``, and also whenever an alert is raised or seen or
+    the focus changes.
     """
     try:
         return _plan(alerts, focus, now, b_told_today, mode)
@@ -138,7 +140,9 @@ def _plan(alerts: object, focus: object, now: object, told: object, mode: object
     now = _time(now)
     if type(told) is not int or told < 0:
         raise _Refuse("bad_count")
-    if type(focus) is not str or focus not in FOCUS:
+    if type(focus) is not str:  # a wiring mistake must not look like an unknown focus
+        raise _Refuse("bad_focus")
+    if focus not in FOCUS:
         focus = UNKNOWN
     good, refused = _rows(alerts, now)
     steps: list[Step] = []

@@ -5,6 +5,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
+from jarvis import attn_focus
 from jarvis import attn_plan as ap
 from jarvis.attn_plan import Alert, Plan, Refusal, Refused, Step
 from jarvis.work_controls import ISTANBUL
@@ -90,7 +91,7 @@ class TestNeverDoes(unittest.TestCase):
         self.assertEqual(channels(run(rows, told=ap.B_PER_DAY - 1)), ["ring", "toast", "telegram"])
 
     def test_neg_unknown_focus_holds_b_and_repeats_a(self):
-        for focus in ("unknown", "ACTIVE", "", None, 1, ["active"], *HOSTILE_TEXT):
+        for focus in ("unknown", "ACTIVE", "", *HOSTILE_TEXT):
             with self.subTest(focus=repr(focus)[:80]):
                 got = run([climbed(NOON), Alert("b1", "B", NOON), Alert("c1", "C", NOON)],
                           focus, NOON + 30 * MIN)
@@ -100,14 +101,16 @@ class TestNeverDoes(unittest.TestCase):
         self.assertEqual(got.steps, (Step("a1", "ring", False), Step("a1", "toast", False),
                                      Step("a1", "telegram", True)))
 
-    def test_neg_focus_object_equal_to_everything_is_unknown(self):
+    def test_neg_focus_that_is_not_a_word_is_refused(self):
         class Yes:
             __hash__ = object.__hash__
 
             def __eq__(self, other):
                 return True
-        got = run([climbed(NOON), Alert("b1", "B", NOON)], Yes(), NOON + 30 * MIN)
-        self.assertEqual((got.steps, got.wake_at), ((Step("a1", "telegram", True),), NOON + 31 * MIN))
+        for focus in (None, 1, True, b"active", ["active"], attn_focus.Focus("active", "x"), Yes()):
+            with self.subTest(focus=type(focus).__name__):
+                got = ap.plan([Alert("a1", "A", NOON)], focus, NOON, 0)
+                self.assertEqual(got, ap.Refusal("bad_focus"))
 
     def test_neg_talking_gives_a_silent_toast(self):
         got = run([Alert("a1", "A", NOON), Alert("b1", "B", NOON)], "talking", NOON + 30 * MIN)
