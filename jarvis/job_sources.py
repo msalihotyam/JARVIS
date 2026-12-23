@@ -521,6 +521,8 @@ WORK_DB = ("data", "jarvis.db")  # under the service root; the child opens it, n
 WORK_ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive")  # == work_proc.ENDS
 WORK_WAIT = 60.0
 REPORT_CAP = 4096
+REASON_CAP = 200
+LOST_CAP = 99
 RUNS_CAP = 64
 DETAIL_CAP = 8  # job_detail rows in one view
 DETAIL_AGE = 3600  # seconds; the child writes only at a checkpoint and one step may be long
@@ -538,7 +540,14 @@ def read_work_report(path):
         got = json.loads(raw.decode("utf-8"))
     except (OSError, TypeError, ValueError, RecursionError):
         return None
-    if type(got) is not dict or set(got) != {"end", "runs"} or type(got["end"]) is not str or got["end"] not in WORK_ENDS:
+    if type(got) is not dict or not {"end", "runs"} <= set(got) <= {"end", "runs", "reason", "lost_notices"}:
+        return None
+    reason, lost = got.get("reason", "-"), got.get("lost_notices", 1)  # both optional: work_proc._extras
+    if type(reason) is not str or not 0 < len(reason) <= REASON_CAP or not reason.isprintable():
+        return None
+    if type(lost) is not int or not 0 < lost <= LOST_CAP:
+        return None
+    if type(got["end"]) is not str or got["end"] not in WORK_ENDS:
         return None
     runs = got["runs"]
     if type(runs) is not list or len(runs) > RUNS_CAP or not all(type(r) is str and _RUN_ID.fullmatch(r) for r in runs):

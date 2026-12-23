@@ -14,9 +14,14 @@ does not start without them. The redactor is chosen here; no flag names one.
 
 AC2CHILD1: run as a program it passes the work_provider drive and steps. No operator grant and no live
 worker, reviewer or stage manager reach a child yet, so that drive refuses every slice.
+
+AC7CHILD1, off unless the caller passes ``finish``: the finish step, after the last slice. The end word
+then comes from the stored state of the run, and the report may also hold a reason and a count of lost
+notices.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -33,6 +38,8 @@ ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_ar
 DRIVER_TTL_S = 1800.0  # the work_ports driver lease TTL: one lease file, one driver per run
 RUNS_CAP = 64
 REPORT_CAP = 4096  # == job_sources.REPORT_CAP: the reader drops a longer report whole
+REASON_CAP = 200  # characters; escaped they stay far below REPORT_CAP
+LOST_CAP = 99
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 _BOOT = re.compile(r"[0-9a-f]{16}", re.ASCII)
 _COMMON = ("--mode", "--db", "--state", "--lease-dir", "--boot", "--report")
@@ -92,14 +99,26 @@ def _same_file(one, other):
         return True
 
 
-def _report(path, end, runs):
+def _extras(notes):
+    """The optional report keys, in the only form job_sources.read_work_report takes. The reason is not
+    redacted: it can quote an example of the brief, as the ledger does. No window shows it."""
+    said = notes.get("reason", "")
+    if type(said) is not str:  # str() of a deeply nested value can raise, and then no report is written
+        said = "the reason is not text"
+    reason = "".join(c if c.isprintable() else " " for c in said)[:REASON_CAP]
+    lost = min(notes.get("lost_notices", 0), LOST_CAP)
+    return {**({"reason": reason} if reason else {}), **({"lost_notices": lost} if lost else {})}
+
+
+def _report(path, end, runs, notes=None):
     """One ASCII JSON line of at most REPORT_CAP bytes (the oldest run ids drop first), written whole
     (temp file then replace); False when it cannot be."""
     try:
-        line = json.dumps({"end": end, "runs": runs}, ensure_ascii=True) + "\n"
+        extras = _extras(notes or {})
+        line = json.dumps({"end": end, "runs": runs, **extras}, ensure_ascii=True) + "\n"
         while len(line) > REPORT_CAP and runs:
             runs = runs[1:]
-            line = json.dumps({"end": end, "runs": runs}, ensure_ascii=True) + "\n"
+            line = json.dumps({"end": end, "runs": runs, **extras}, ensure_ascii=True) + "\n"
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".tmp")
@@ -110,7 +129,8 @@ def _report(path, end, runs):
         return False
 
 
-def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None, git=None, held=None):
+def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None, git=None, held=None,
+         finish=None):
     """0 when the end is "done", 1 for any other end, 2 when argv has no trusted report path.
     The end goes to the report file. Never raises.
 
@@ -118,16 +138,25 @@ def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None
     leaves that part off. ``redact`` and ``git`` are what work_card and work_preview take: without
     ``redact`` every text in the row is hidden, without ``git`` the preview is empty.
 
-    ``held`` is a dict that always has the driver lease of this child, for work_provider.project_drive."""
+    ``held`` is a dict that always has the driver lease of this child, for work_provider.project_drive.
+
+    ``finish(core, run_id, halt=...)`` is work_finish.finish_run with its other arguments bound. It is one
+    more step after the last one, called when the run is ACCEPTING or INTEGRATING, and once more when it
+    left the run INTEGRATING. The end word then comes from the stored state: "done" for DONE, for a run
+    that waits for the operator's acceptance and for a run with slices left; "failed" with the reason for
+    NEEDS_INPUT, FAILED and every refusal. ``halt`` reads the stop mark and renews the driver lease.
+    Once ``finish`` has returned, a stop is applied only to a run that is still ACCEPTING: the result
+    of an INTEGRATING one may be delivered already. None leaves the run as the slices left it."""
     pairs = _pairs(argv)
     if pairs is None:
         return 2
+    notes = {}
     try:
-        extras = (inbox, snapshot, redact, git, held)
+        extras = (inbox, snapshot, redact, git, held, finish, notes)
         end, runs = _work(pairs, drive, steps, *extras) if _values_ok(pairs) else ("bad_args", [])
     except Exception:  # noqa: BLE001 - the child never raises; the report says how it ended
         end, runs = "failed", []
-    _report(pairs["--report"], end, runs)
+    _report(pairs["--report"], end, runs, notes)
     return 0 if end == "done" else 1
 
 
@@ -200,11 +229,14 @@ def _row(memory, run_id, job_id, redact, git):
                                redact=redact, preview=preview)
 
 
-def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None, held=None):
+def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None, held=None, finish=None,
+          notes=None):
+    notes = {} if notes is None else notes  # what the report says besides the end word
     db = Path(pairs["--db"])
     if not db.is_file():
         return "no_db", []  # never create a ledger
-    if pairs["--mode"] == "run" and (not callable(drive) or not callable(steps)):
+    if pairs["--mode"] == "run" and (not callable(drive) or not callable(steps)
+                                     or not (finish is None or callable(finish))):
         return "no_drive", []  # before the store opens; only __main__ brings the production pair
     from jarvis.core import AgentCore
     from jarvis.memory import SQLiteMemoryStore
@@ -257,11 +289,79 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             pass
         return type(row) is dict
 
+    halted = []  # the end word once the finish step was told to stop: every later question gets it too
+
+    def renewed(seconds=0.0):
+        """True when the lease holds for ``seconds`` past its TTL; else the finish step ends "busy"."""
+        nonlocal lease
+        got = n6_lease.renew(path, lease, DRIVER_TTL_S + seconds, time.time())
+        if got is None:  # taken, or its lock was held: the old one is kept for the release
+            halted.append("busy")
+            return False
+        lease = got
+        return True
+
+    def halt(seconds=0.0):
+        """None when the finish step may go on; the lease is then renewed for ``seconds`` past its TTL."""
+        if not halted:
+            end = stopped()
+            if end is not None:
+                halted.append(end)
+            else:
+                renewed(seconds)
+        return halted[0] if halted else None
+
+    def state():
+        return core.memory.latest_work_run(run_id).state
+
+    def finishing():
+        """The last step: finish the run when every slice is accepted; the end word by its stored state."""
+        from jarvis.work_finish import Finished, LostRefusal
+        from jarvis.work_plan import Refusal
+
+        got, now = None, state()
+        called = now in (RunState.ACCEPTING, RunState.INTEGRATING)
+        if called:
+            for _ in range(2):  # bounded: a delivery that is refused again waits for the next child
+                try:
+                    got = finish(core, run_id, halt=halt)
+                except Exception as exc:  # noqa: BLE001 - the stored state still decides
+                    got = Refusal("unavailable", f"the finish step stopped: {type(exc).__name__}")
+                if type(got) in (Finished, LostRefusal) and type(got.lost) is int and got.lost > 0:
+                    notes["lost_notices"] = notes.get("lost_notices", 0) + got.lost
+                now = state()
+                if now is not RunState.INTEGRATING or halted or not renewed():  # asks no stop: a claim may be open
+                    break
+        if now is RunState.DONE:
+            return "done"
+        reason = (got.reason if type(got) is Finished
+                  else f"{got.code}: {got.detail}" if type(got) in (Refusal, LostRefusal)
+                  else "finish gave no result" if called else "")
+        if now not in (RunState.NEEDS_INPUT, RunState.FAILED):
+            if not called:
+                return "done"  # slices remain, or the run waits for something else
+            # The one rule for a stop once finish has returned: only an ACCEPTING run has surely delivered
+            # nothing. In INTEGRATING a claim may be open, so the mark waits and the run goes to the next child.
+            end = (halted[0] if halted else "interrupted" if now is RunState.INTERRUPTED
+                   else stopped() if now is RunState.ACCEPTING else None)
+            if end is not None:
+                if end == "failed":
+                    notes["reason"] = "the stop marks cannot be read"
+                return end
+            if type(got) is Finished and now is RunState.ACCEPTING:
+                return "done"  # it waits for the operator's acceptance
+        notes["reason"] = reason or f"the run is {now.value}"
+        return "failed"
+
     try:
         end = stopped()  # also before the first step: an empty steps list never ends "done" unchecked
         if end is not None:
             return end, []
-        for step in steps(core, run_id):
+        slices = steps(core, run_id)
+        if type(slices) is jr.Refused:
+            notes["reason"] = slices.reason
+            return "failed", []
+        for step in itertools.chain(slices, () if finish is None else (finishing,)):
             end = stopped()
             if end is not None:
                 return end, []
@@ -276,7 +376,9 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             end = stopped()
             if end is not None:
                 return end, []
-            step()
+            end = step()
+            if step is finishing:
+                return end, []
         return "done", []
     finally:
         if lease is not None:

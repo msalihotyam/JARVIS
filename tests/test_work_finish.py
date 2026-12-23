@@ -480,6 +480,28 @@ class RefusalTests(FinishCase):
             raise OSError
         self.assert_refused("wrong_state", self.finish(notify=notify), RunState.NEEDS_INPUT)
 
+    def test_refusal_after_a_lost_notice_carries_the_count(self):
+        def moved(*_):
+            self.second("rejected")
+            raise OSError
+
+        def broken(*_):
+            patch = mock.patch.object(self.memory, "work_events", side_effect=OSError)
+            patch.start()
+            self.addCleanup(patch.stop)
+            raise OSError
+        for notify, code in ((moved, "wrong_state"), (broken, "unavailable")):
+            with self.subTest(code=code):
+                self.setUp()
+                self.ready(MANUAL)
+                got = self.finish(notify=notify)
+                self.assertIsInstance(got, work_finish.LostRefusal)
+                self.assertEqual((code, 1), (got.code, got.lost))
+
+    def test_refusal_without_a_lost_notice_is_a_plain_one(self):
+        self.ready(MANUAL)
+        self.assertIs(Refusal, type(self.finish(halt=lambda _s: "interrupted")))
+
     def before_the_first_move(self, act, **changes):
         """The first caller; ``act`` is what others do just before its first move is stored."""
         real, todo = self.memory.append_work_run_at, [act]
@@ -1119,7 +1141,115 @@ class ProgressTests(FinishCase):
 
     def test_lost_notice_does_not_hide_the_state(self):
         self.ready()
-        self.assertIs(RunState.DONE, self.finish(notify=mock.Mock(side_effect=OSError)).state)
+        got = self.finish(notify=mock.Mock(side_effect=OSError))
+        self.assertIs(RunState.DONE, got.state)
+        self.assertGreater(got.lost, 0)
+        self.setUp()
+        self.ready()
+        self.assertEqual(0, self.finish().lost)
+
+
+class HaltTests(FinishCase):
+    """AC7CHILD1FIX: the caller can stop the step before the acceptance and before the delivery claim."""
+
+    def claimed(self):
+        return any("claim" in json.dumps(payload) for payload in self.payloads())
+
+    def test_halt_is_told_how_long_each_check_can_take(self):
+        self.ready()
+        halt = mock.Mock(return_value=None)
+        self.assertIs(RunState.DONE, self.finish(halt=halt).state)
+        asked = [call.args[0] for call in halt.call_args_list]
+        self.assertEqual([60, 0.0] * self.checks.call_count, asked[:2 * self.checks.call_count])
+        self.assertEqual([0.0, 0.0], asked[2 * self.checks.call_count:])  # the acceptance and the claim
+
+    def test_stop_during_a_check_records_nothing(self):
+        for result in (ran(), ran(1)):  # a check that failed because of the stop is no verdict
+            with self.subTest(result=result):
+                self.setUp()
+                self.ready()
+                stop = []
+                self.checks.side_effect = lambda *_a, **_k: stop.append(1) or result
+                before = self.payloads()
+                self.assert_refused("stopped", self.finish(halt=lambda _s: stop or None))
+                self.assertEqual(before, self.payloads())
+                self.assertEqual(1, self.checks.call_count)
+                self.assertEqual([], self.deliveries)
+
+    def test_stop_at_every_question_never_delivers(self):
+        self.ready()
+        halt = mock.Mock(return_value=None)
+        self.finish(halt=halt)
+        for last in range(halt.call_count):
+            with self.subTest(question=last):
+                self.setUp()
+                self.ready()
+                got = self.finish(halt=mock.Mock(side_effect=[None] * last + ["interrupted"]))
+                state = RunState.INTEGRATING if last == halt.call_count - 1 else RunState.ACCEPTING
+                self.assert_refused("stopped", got, state)
+                self.assertEqual([], self.deliveries)
+                self.assertFalse(self.claimed())
+                self.assertIs(RunState.DONE, self.finish(halt=lambda _s: None).state)  # the next child goes on
+                self.assertEqual(1, len(self.deliveries))
+
+    def test_stop_after_the_claim_does_not_stop_the_delivery(self):
+        self.ready(to=RunState.INTEGRATING)
+        stop = []
+
+        def deliver(*args):
+            stop.append(1)
+            return self.deliver(*args)
+        halt = mock.Mock(side_effect=lambda _s: stop or None)
+        self.assertIs(RunState.DONE, self.finish(halt=halt, deliver=deliver).state)
+        self.assertEqual(1, halt.call_count)
+
+    def test_stop_before_the_waiting_notice_stores_nothing(self):
+        self.ready(MANUAL)
+        before = self.payloads()
+        halt = mock.Mock(side_effect=[None, None, "interrupted"])
+        self.assert_refused("stopped", self.finish(halt=halt))
+        self.assertEqual(before, self.payloads())
+        self.assertIs(RunState.ACCEPTING, self.finish().state)  # the next child tells it
+        self.assertEqual(["awaiting_acceptance"], self.points())
+
+    def test_stop_before_a_failed_run_record_stores_nothing(self):
+        late = {"approval": lambda *_: "expired"}
+        ways = {  # the questions before the last one; what makes the run end
+            "rejected": (MANUAL, RunState.ACCEPTING, 0, lambda: {"answer": self.answer(rejected=(2,))}),
+            "approval": (BRIEF, RunState.ACCEPTING, 0, lambda: late),
+            "approval of an accepted result": (BRIEF, RunState.INTEGRATING, 0, lambda: late),
+            "approval after the checks": (BRIEF, RunState.ACCEPTING, 4, lambda: {
+                "approval": mock.Mock(side_effect=[None, "expired"])}),
+            "failed check": (BRIEF, RunState.ACCEPTING, 2, lambda: {}),
+        }
+        for name, (brief, state, asked, changes) in ways.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.ready(brief, to=state)
+                if name == "failed check":
+                    self.checks.return_value = ran(1)
+                before = self.payloads()
+                halt = mock.Mock(side_effect=[None] * asked + ["interrupted"])
+                self.assert_refused("stopped", self.finish(halt=halt, **changes()), state)
+                self.assertEqual(before, self.payloads())
+
+    def test_stop_during_a_check_that_could_not_run_is_a_stop(self):
+        self.ready()
+        stop = []
+
+        def refuse(*_a, **_k):
+            stop.append(1)
+            raise work_finish.CheckRefused("no_sandbox", "x")
+        self.checks.side_effect = refuse
+        self.assert_refused("stopped", self.finish(halt=lambda _s: stop or None))
+        self.assert_refused("check_not_run", self.finish(halt=lambda _s: None))
+
+    def test_halt_that_is_not_callable_is_refused(self):
+        self.ready()
+        for bad in (False, 0, "", "halt", (), {}):
+            with self.subTest(bad=bad):
+                self.assert_refused("input", self.finish(halt=bad))
+        self.checks.assert_not_called()
 
     def test_clock_behind_the_ledger_does_not_stop_the_run(self):
         self.ready()

@@ -45,6 +45,7 @@ _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _HERE = (RunState.ACCEPTING, RunState.INTEGRATING)
 _HELD = (RunState.PAUSED.value, RunState.BLOCKED_BUDGET.value, RunState.INTERRUPTED.value)
 _CHANGED = Refusal("wrong_state", "the run changed since it was read")
+_HALTED = Refusal("stopped", "the caller stopped the finish step")
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,12 +74,23 @@ class Delivered:
 
 @dataclass(frozen=True, slots=True)
 class Finished:
-    """Where the run is now. ``waiting`` holds every example missing in the answer."""
+    """Where the run is now. ``waiting`` holds every example missing in the answer.
+
+    ``lost`` counts the notices of this call that could not be stored.
+    """
 
     state: RunState
     reason: str = ""
     commit: str = ""
     waiting: tuple[ContractItem, ...] = ()
+    lost: int = 0
+
+
+@dataclass(frozen=True)
+class LostRefusal(Refusal):
+    """A Refusal of a call that could not store ``lost`` notices."""
+
+    lost: int = 0
 
 
 def finish_run(
@@ -95,6 +107,7 @@ def finish_run(
     delivered: Callable[[str, str, str], Delivered | None],
     notify: Callable[[str, str, str | None, int | None], object],
     answer: Answer | None = None,
+    halt: Callable[[float], object] | None = None,
 ) -> Finished | Refusal:
     """Take one run as far towards its end as it may go; never raises.
 
@@ -115,13 +128,20 @@ def finish_run(
     the resolved folder. ``notify`` gets the point, the key, the step and the number the
     notice must take in the ledger (None: the next free one); it raises when that number
     is taken, drops a repeated key and returns True only when it stored the notice.
+    ``halt`` is asked before and after every check, before the waiting notice, before the
+    acceptance or the failed end is recorded and before a delivery is claimed, never after
+    the claim; it gets the seconds that the next check may take. None means go on. Any other
+    answer ends the call with the Refusal ``stopped``: that check decides nothing, and an
+    acceptance already recorded stays.
+    When a notice was lost before a Refusal, it is a LostRefusal with the count.
     """
+    call = _Call(core, run_id, brief, repo, scratch, boot_id, clock, approval,
+                 deliver, delivered, notify, answer, halt)
     try:
-        call = _Call(core, run_id, brief, repo, scratch, boot_id, clock, approval,
-                     deliver, delivered, notify, answer)
-        return call.finish()
+        got = call.finish()
     except Exception as exc:  # an injected part or the store failed: nothing is known to be done
-        return Refusal("unavailable", f"the finish step stopped: {type(exc).__name__}")
+        got = Refusal("unavailable", f"the finish step stopped: {type(exc).__name__}")
+    return LostRefusal(got.code, got.detail, call.lost) if type(got) is Refusal and call.lost else got
 
 
 @dataclass(slots=True)
@@ -138,8 +158,10 @@ class _Call:
     delivered: Callable[[str, str, str], Delivered | None]
     notify: Callable[[str, str, str | None, int | None], object]
     answer: Answer | None
+    halt: Callable[[float], object] | None = None
     root: str = ""  # the resolved repo; everything after the identity check uses only this
     version: int = 0  # the seq of the last event of the run that this call has read or written
+    lost: int = 0  # the notices that failed
 
     def finish(self) -> Finished | Refusal:
         if type(self.run_id) is not str or not _RUN_ID.fullmatch(self.run_id):
@@ -149,6 +171,8 @@ class _Call:
         for name in ("clock", "approval", "deliver", "delivered", "notify"):
             if not callable(getattr(self, name)):  # found out later, it would leave a claim behind
                 return Refusal("input", f"{name} is not callable")
+        if self.halt is not None and not callable(self.halt):
+            return Refusal("input", "halt is not callable")
         if self.core.execution_gate() is not True:
             return Refusal("policy", "execution is frozen")
         events = self.core.memory.work_events(self.run_id)  # before the run is read
@@ -242,12 +266,18 @@ class _Call:
                 if item.manual:
                     continue
                 check = checks[item.check_id]
+                if self._halted(check.timeout_seconds):
+                    return _HALTED
                 try:
                     result = run_check(
                         check.argv, stage=stage, timeout_s=check.timeout_seconds,
                         output_cap=check.output_cap_bytes, jarvis_repo=bound.get("jarvis_repo") is True)
                 except CheckRefused as exc:
+                    if self._halted():
+                        return _HALTED
                     return Refusal("check_not_run", f"{_name(item)}: {exc.code}")
+                if self._halted():  # asked first: a stopped check decides nothing about the result
+                    return _HALTED
                 if result.timed_out or result.truncated or result.exit_code != 0:
                     why = ("timed out" if result.timed_out else "too much output" if result.truncated
                            else f"exit code {result.exit_code}")
@@ -257,12 +287,14 @@ class _Call:
         if refused is not None:
             return self._stop(run, refused, commit)
         waiting = tuple(item for number, item in manual.items() if number not in accepted)
+        if self._halted():
+            return _HALTED
         if waiting:
             # The number makes the store refuse the notice when anyone moved the run since it was read.
             told = self._tell("awaiting_acceptance", "acceptance", self.version + 1)
             if not told and _version(self.core.memory.work_events(self.run_id)) != self.version:
                 return _CHANGED
-            return Finished(run.state, commit=commit, waiting=waiting)
+            return Finished(run.state, commit=commit, waiting=waiting, lost=self.lost)
         run = self._move(run, RunState.INTEGRATING, result_commit=commit, accepted=sorted(set(accepted)))
         return self._deliver(run, commit)
 
@@ -275,6 +307,8 @@ class _Call:
         if claimed > attempt:
             receipt = self.delivered(self.run_id, commit, self.root)
         else:
+            if self._halted():  # the last question: the claim is the commit point
+                return _HALTED
             if not self._mark(run, self.version + 1, "claimed", commit, attempt):
                 return Refusal("busy", "another caller is delivering this result")
             self.version += 1
@@ -289,7 +323,10 @@ class _Call:
             return Refusal("delivery_unknown", "the delivery gave no receipt for this result")
         run = self._move(run, RunState.DONE, delivered_to=receipt.place)
         self._tell("done", "done")
-        return Finished(run.state, commit=commit)
+        return Finished(run.state, commit=commit, lost=self.lost)
+
+    def _halted(self, seconds: float = 0.0) -> bool:
+        return self.halt is not None and self.halt(seconds) is not None
 
     def _give_back(self, run: WorkRun, commit: str, attempt: int) -> None:
         """Mark the attempt as not delivered; another event may take the number first."""
@@ -334,17 +371,20 @@ class _Call:
                 **extra, "from": run.state.value, "to": to.value, "boot_id": self.boot_id})
         return moved
 
-    def _stop(self, run: WorkRun, reason: str, commit: str = "") -> Finished:
+    def _stop(self, run: WorkRun, reason: str, commit: str = "") -> Finished | Refusal:
+        if self._halted():  # the last question before the run ends
+            return _HALTED
         to = RunState.NEEDS_INPUT if run.state is RunState.ACCEPTING else RunState.FAILED
         run = self._move(run, to, reason=reason)
         self._tell("needs_input", "acceptance:stopped")
-        return Finished(run.state, reason, commit)
+        return Finished(run.state, reason, commit, lost=self.lost)
 
     def _tell(self, point: str, key: str, seq: int | None = None) -> bool:
         """True when this call stored the notice; with ``seq`` only under that number."""
         try:
             return self.notify(point, key, None, seq) is True
         except Exception:  # the state is already in the ledger; a lost notice must not hide it
+            self.lost += 1
             return False
 
     def _branch_commit(self) -> str | None:

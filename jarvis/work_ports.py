@@ -304,9 +304,9 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         event = WorkEvent(run_id, next_seq(), kind, clock(), step_key, event_payload_json(payload))
         return store.append_work_event(event, idempotency_key=idempotency_key)
 
-    def notify(point: str, dedupe_key: str, step_key: str | None):
-        return notifier.notify(run_id, point, dedupe_key, seq=next_seq(), at=clock(),
-                               step_key=step_key)
+    def notify(point: str, dedupe_key: str, step_key: str | None, seq: int | None = None):
+        return notifier.notify(run_id, point, dedupe_key, seq=next_seq() if seq is None else seq,
+                               at=clock(), step_key=step_key)
 
     leased = (lease_target,) if isinstance(lease_target, str) else tuple(lease_target)
     if not leased:

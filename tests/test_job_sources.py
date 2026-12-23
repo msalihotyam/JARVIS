@@ -613,6 +613,30 @@ class Child:
         self.live = False
 
 
+class WorkReportTest(unittest.TestCase):
+    """AC7CHILD1FIX: the two optional keys of the work child's report."""
+
+    def read(self, value):
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root) / "report.json"
+            path.write_text(json.dumps(value), encoding="utf-8")
+            return src.read_work_report(path)
+
+    def test_optional_keys_are_read(self):
+        for extra in ({}, {"reason": "x" * src.REASON_CAP}, {"lost_notices": src.LOST_CAP},
+                      {"reason": "ş \U0001f600", "lost_notices": 1}):
+            report = {"end": "failed", "runs": [], **extra}
+            self.assertEqual(self.read(report), report)
+
+    def test_bad_optional_key_drops_the_whole_report(self):
+        for extra in ({"reason": ""}, {"reason": "x" * (src.REASON_CAP + 1)}, {"reason": "a\nb"}, {"reason": None},
+                      {"reason": ["a"]}, {"reason": "\u202e"}, {"lost_notices": 0}, {"lost_notices": True},
+                      {"lost_notices": -1}, {"lost_notices": 1.0}, {"lost_notices": src.LOST_CAP + 1},
+                      {"lost_notices": "1"}, {"lost": 1}, {"reason": "a", "more": 1}):
+            with self.subTest(extra=extra):
+                self.assertIsNone(self.read({"end": "failed", "runs": [], **extra}))
+
+
 class WorkDetailTest(Base):
     """AC3RUNS1: detail rows from the child's snapshot, and corrections for an owned live run."""
 

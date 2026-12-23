@@ -414,6 +414,17 @@ class ExportTests(Base):
 
 
 class WiringTests(Base):
+    def test_notify_takes_the_fixed_number_of_the_finish_step(self):
+        free = len(SQLiteMemoryStore(self.db).work_events(RUN)) + 1
+        self.assertIs(self.ports.notify("done", "k1", self.step.key, free), True)
+        self.assertIs(self.ports.notify("done", "k2", self.step.key, None), True)
+        self.assertIs(self.ports.notify("done", "k3", self.step.key), True)
+        self.assertIs(self.ports.notify("done", "k1", self.step.key, free), False)  # said once
+        self.assertEqual([event.seq for event in SQLiteMemoryStore(self.db).work_events(RUN)][-3:],
+                         [free, free + 1, free + 2])
+        with self.assertRaises(Exception):  # a number that is taken is not moved on
+            self.ports.notify("done", "k4", self.step.key, free)
+
     def test_driver_runs_scope_before_any_other_judgement(self):
         body = inspect.getsource(work_driver._slice_body)
         self.assertLess(body.index("_scope(stage, ports)"), body.index("_accept(step, stage, ports)"))
