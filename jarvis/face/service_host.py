@@ -137,13 +137,22 @@ def _no_blob(*_args, **_kwargs):
     return net_server.port.Refusal("not_available")  # this slice stores no blob
 
 
+def _work_runs(jobs, root, state, boot):
+    """AC3WIRE1: the WorkRuns with the real redactor; without one it shows no detail (no_redactor)."""
+    try:
+        redact = talk_tg_wire.speech_redactor()
+    except Exception:  # noqa: BLE001
+        redact = None
+    return job_sources.WorkRuns(jobs, root, state, boot, redact=redact)
+
+
 def default_parts() -> dict:
     return {"lock": local_service.InstanceLock.take, "registry": devices.Registry, "store": keystore.default,
             "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
             "brain": None, "telegram": None, "secret_reader": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
-            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": job_sources.WorkRuns,
+            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs,
             "screen": dora_screen.screen}
 
 
@@ -328,7 +337,7 @@ class Host:
                                                  speaker=self._speaker, said=said,
                                                  requests=conv_request.Writer(talk / "state"), wall=p["wall"],
                                                  files=files, feed=feed, feed_clock=p["clock"],
-                                                 **{"attachments": self._attach, **phone})
+                                                 **{"attachments": self._attach, "runs": self._work, **phone})
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
             self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word
         except BaseException:

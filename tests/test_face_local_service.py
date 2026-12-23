@@ -1498,5 +1498,239 @@ class VoiceCmdTests(Case):
         self.assertEqual(svc.view(VOICE_REMOTE).rows[0].text, "soru 0")
 
 
+class WorkJobs(VoiceJobs):
+    """AC3WIRE1: the same stand-in source whose rows are work runs."""
+
+    def jobs(self):
+        return [dataclasses.replace(job, kind="work_run") for job in super().jobs()]
+
+
+class Runs:
+    """Stand-in for the host's WorkRuns: records correct(), each answer once (None after the last)."""
+
+    def __init__(self, *answers, detail=(), gate=None):
+        self.answers, self.rows, self.gate = list(answers), list(detail), gate
+        self.calls, self.threads, self.reads = [], set(), 0
+
+    def correct(self, job_id, ident, words):
+        self.threads.add(threading.current_thread().name)
+        self.calls.append((job_id, ident, words))
+        if self.gate is not None:
+            self.gate.wait(30)
+        got = self.answers.pop(0) if self.answers else None
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+    def detail(self):
+        self.threads.add(threading.current_thread().name)
+        self.reads += 1
+        if isinstance(self.rows, Exception):
+            raise self.rows
+        return self.rows
+
+
+def detail_row(job="j1", **more):
+    return {"id": job, "step": "yaz", "next": "dene", "blocked": "", "done": 1, "total": 3, "preview": "ilk satır",
+            "at": "2026-12-22T10:00:00+00:00", "openable": False, **more}
+
+
+ONE = ("j1", "Rapor", "running", True)
+TWO = (ONE, ("j2", "Tablo", "running", True))
+
+
+class CorrectionTests(Case):
+    """AC3WIRE1: a typed correction goes to the one running work run, on the thread made for it."""
+
+    say = VoiceCmdTests.say
+
+    def setUp(self):
+        self.enterContext(mock.patch.object(ls, "DETAIL_SECONDS", 0.01))
+
+    def wired(self, runs, *rows, brain=None, **kw):
+        self.brain, jobs = brain or Brain(), WorkJobs(*rows)
+        return self.service(self.brain, jobs=jobs, runs=runs, **kw), jobs
+
+    def shown(self, svc, words):
+        self.assertTrue(until(lambda: words in self.texts(svc)), words)
+
+    def calls(self, runs):
+        return [(job, words) for job, _ident, words in runs.calls]
+
+    def test_other_text_and_an_idle_service_stay_a_normal_turn(self):
+        runs = Runs()
+        svc, jobs = self.wired(runs, ONE)
+        for words in ("merhaba", "bunu düzelt: başlık", "düzelt başlık", "düzelt\u200b: başlık"):
+            self.assertRegex(svc.send(text(words)).entry_id, r"^in:pc:", words)
+            self.assertTrue(until(lambda: self.brain.asked and self.brain.asked[-1] == words), words)
+        jobs.rows[:] = [("j1", "Rapor", "done", True)]
+        self.assertRegex(svc.send(text("düzelt: başlık")).entry_id, r"^in:pc:")  # nothing runs: words for the brain
+        self.assertEqual(runs.calls, [])
+
+    def test_a_correction_the_screen_refuses_never_reaches_the_run(self):
+        for screen in (lambda _t: False, lambda _t: 1, mock.Mock(side_effect=RuntimeError("x"))):
+            brain, runs = Brain(), Runs()
+            brain.screen = screen
+            svc, _jobs = self.wired(runs, ONE, brain=brain)
+            self.assertEqual(self.say(svc, "düzelt: gizli"), ls.DORA_NOTE)
+            svc.stop()
+            self.assertEqual((runs.calls, brain.asked), ([], []))
+
+    def test_a_correction_the_inbox_would_refuse_is_refused_at_once(self):
+        runs = Runs()
+        svc, _jobs = self.wired(runs, ONE)
+        for words in ("düzelt:", "düzelt:   ", "çalışan işe: " + "ş" * 2049):
+            self.assertEqual(svc.send(text(words)), Refusal("bad correction"), words[:40])
+        self.assertEqual((runs.calls, self.brain.asked), ([], []))
+
+    def test_unreadable_jobs_are_said_and_nothing_is_guessed(self):
+        runs = Runs()
+        svc, jobs = self.wired(runs, ONE)
+        for broken in (mock.Mock(side_effect=RuntimeError("x")), lambda: None, lambda: [object()]):
+            with mock.patch.object(jobs, "jobs", broken):
+                self.assertEqual(self.say(svc, "düzelt: başlık"), ls._VOICE_FAILED)
+        self.assertEqual((runs.calls, self.brain.asked), ([], []))
+
+    def test_a_full_queue_is_busy_and_send_never_waits_for_the_run(self):
+        gate = threading.Event()
+        runs = Runs(gate=gate)
+        self.brain = Brain()
+        svc = self.service(self.brain, jobs=WorkJobs(ONE), runs=runs)
+        self.unblock(gate)
+        self.assertEqual(self.say(svc, "düzelt: 0"), ls._FIX_SENDING)
+        self.assertTrue(until(lambda: runs.calls))  # correct() is blocked from here on
+        for n in range(ls.CORRECTIONS_DEPTH):
+            self.assertIsInstance(svc.send(text(f"düzelt: {n + 1}")), Command)
+        self.assertEqual(svc.send(text("düzelt: fazla")), Refusal("busy"))
+        gate.set()
+        self.assertTrue(until(lambda: len(runs.calls) == ls.CORRECTIONS_DEPTH + 1))
+        self.assertEqual(self.calls(runs), [("j1", str(n)) for n in range(ls.CORRECTIONS_DEPTH + 1)])
+        self.assertEqual(runs.threads, {"face-work-runs"})
+
+    def test_only_a_named_job_answers_the_question(self):
+        runs = Runs()
+        svc, jobs = self.wired(runs, *TWO)
+        ask = ls._FIX_ASK.format("Rapor, Tablo")
+        self.assertEqual(self.say(svc, "düzelt: başlık"), ask)
+        self.assertRegex(svc.send(text("ikisi de")).entry_id, r"^in:pc:")  # the question is dropped
+        self.assertRegex(svc.send(text("Tablo")).entry_id, r"^in:pc:")
+        self.assertEqual(self.say(svc, "düzelt: başlık"), ask)
+        self.assertEqual(self.say(svc, "Tablo"), ls._FIX_SENDING)
+        self.assertTrue(until(lambda: runs.calls))
+        jobs.rows[1] = ("j2", "Rapor", "running", True)
+        self.say(svc, "düzelt: başlık")
+        self.assertRegex(svc.send(text("Rapor")).entry_id, r"^in:pc:")  # two jobs of that name: none is picked
+        svc.stop()
+        self.assertEqual(self.calls(runs), [("j2", "başlık")])
+
+    def test_an_open_outcome_is_tried_once_more_with_the_same_id(self):
+        refused = SimpleNamespace(reason="io")
+        for answers, row, tries in (((refused,), ls._FIX_STORED, 2), ((refused,) * 3, ls._FIX_UNSURE, 2)):
+            runs = Runs(*answers)
+            svc, _jobs = self.wired(runs, ONE)
+            self.assertIsInstance(svc.send(text("düzelt: başlık")), Command)
+            self.shown(svc, row)
+            svc.stop()
+            self.assertEqual((len(runs.calls), len(set(runs.calls))), (tries, 1))
+            self.assertRegex(runs.calls[0][1], r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+
+    def test_each_answer_of_the_run_has_its_own_row(self):
+        gone, unsure = ls._FIX_GONE, ls._FIX_UNSURE
+        for answer, row in ((None, ls._FIX_STORED), *((SimpleNamespace(reason=r), gone) for r in
+                            ("closed", "not_owned", "not_running")), (SimpleNamespace(reason="full"), unsure),
+                            (RuntimeError("x"), unsure), (object(), unsure), (True, unsure)):
+            runs = Runs(answer)
+            svc, _jobs = self.wired(runs, ONE)
+            self.assertIsInstance(svc.send(text("düzelt: başlık")), Command)
+            self.shown(svc, row)
+            svc.stop()
+            self.assertEqual(len(runs.calls), 1, str(answer)[:40])
+
+    def test_an_unreadable_detail_leaves_no_old_preview(self):
+        for broken in (RuntimeError("x"), SimpleNamespace(reason="no_redactor"), (detail_row(),), None):
+            runs = Runs(detail=[detail_row()])
+            svc, _jobs = self.wired(runs, ONE)
+            self.assertTrue(until(lambda: svc.view().job_detail == (detail_row(),)))
+            runs.rows = broken
+            self.assertTrue(until(lambda: svc.view().job_detail == ()), str(broken)[:40])
+            svc.stop()
+
+    def test_an_unchanged_detail_draws_nothing_new(self):
+        runs = Runs(detail=[detail_row()])
+        svc, _jobs = self.wired(runs, ONE)
+        self.assertTrue(until(lambda: svc.view().job_detail))
+        with mock.patch.object(svc, "_draw") as draw:
+            seen = runs.reads
+            self.assertTrue(until(lambda: runs.reads >= seen + 5))
+            draw.assert_not_called()
+
+    def test_without_a_usable_run_source_a_correction_is_plain_text(self):
+        class Hostile:
+            def __getattr__(self, name):
+                raise RuntimeError(name)
+        for runs in (None, Hostile(), object(), SimpleNamespace(detail=list), SimpleNamespace(correct=print)):
+            svc, _jobs = self.wired(runs, ONE)
+            self.assertRegex(svc.send(text("düzelt: başlık")).entry_id, r"^in:pc:")
+            self.assertEqual(svc.view().job_detail, ())
+            svc.stop()
+
+    def test_stop_wakes_an_idle_thread_and_tells_of_a_blocked_one(self):
+        gate = threading.Event()
+        runs = Runs(gate=gate)
+        with mock.patch.object(ls, "DETAIL_SECONDS", 600):
+            idle, _jobs = self.wired(Runs(), ONE)
+            self.assertTrue(until(lambda: idle._runs.reads))
+            self.assertEqual(idle.stop(timeout=30), "stopped")
+        self.brain = Brain()
+        svc = self.service(self.brain, jobs=WorkJobs(ONE), runs=runs)
+        self.unblock(gate)
+        self.assertIsInstance(svc.send(text("düzelt: başlık")), Command)
+        self.assertTrue(until(lambda: runs.calls))
+        self.assertEqual(svc.stop(timeout=0.1), "still_running")
+        gate.set()
+        self.assertEqual(svc.stop(timeout=30), "stopped")
+
+    def test_stop_with_a_full_queue_ends_and_hands_nothing_more_over(self):
+        gate = threading.Event()
+        runs = Runs(gate=gate)
+        self.brain = Brain()
+        svc = self.service(self.brain, jobs=WorkJobs(ONE), runs=runs)
+        self.unblock(gate)
+        self.assertIsInstance(svc.send(text("düzelt: 0")), Command)
+        self.assertTrue(until(lambda: runs.calls))  # correct() is blocked from here on
+        for n in range(ls.CORRECTIONS_DEPTH):
+            self.assertIsInstance(svc.send(text(f"düzelt: {n + 1}")), Command)
+        self.assertEqual(svc.stop(timeout=0.1), "still_running")
+        gate.set()
+        self.assertEqual(svc.stop(timeout=30), "stopped")
+        self.assertEqual(self.calls(runs), [("j1", "0")])
+
+    def test_an_open_question_of_another_kind_is_not_read_as_a_correction(self):
+        runs = Runs()
+        svc, _jobs = self.wired(runs, ONE)
+        for ask, row in (("iptal", ls._VOICE_ASK_STOP), ("yeni konu", vc.ASK_TOPIC.text)):
+            self.assertEqual(self.say(svc, ask), row)
+            self.assertIsInstance(svc.send(text("Rapor")), Command, ask)
+        self.assertEqual(runs.calls, [])
+
+    def test_ck10_two_devices_at_once_each_store_their_correction_once(self):
+        runs, start = Runs(), threading.Barrier(2)
+        svc, _jobs = self.wired(runs, ONE)
+        got = []
+
+        def send(device, name):
+            start.wait(30)
+            got.extend(svc.send(text(f"düzelt: {name}{n}"), device=device) for n in range(4))
+        threads = [threading.Thread(target=send, args=pair) for pair in ((LOCAL_DEVICE, "a"), (VOICE_REMOTE, "b"))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertTrue(all(type(item) is Command for item in got) and len(got) == 8)
+        self.assertTrue(until(lambda: len(runs.calls) == 8))
+        self.assertEqual(sorted(words for _job, words in self.calls(runs)), [f"{d}{n}" for d in "ab" for n in range(4)])
+        self.assertEqual(len({ident for _job, ident, _words in runs.calls}), 8)
+
+
 if __name__ == "__main__":
     unittest.main()

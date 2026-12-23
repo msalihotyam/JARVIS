@@ -122,6 +122,16 @@ class HostTest(unittest.TestCase):
         parts, state = fakes(self.log, **kw)
         return service_host.build(self.root, cfg or config(remote_bind=REMOTE), parts), state
 
+    def test_without_a_redactor_the_work_runs_show_no_detail(self):
+        from jarvis.job_sources import Refused
+        engine = mock.Mock(register=lambda _kind, _stopper: None)
+        for broken in ({"side_effect": RuntimeError("x")}, {"return_value": None}):
+            with mock.patch.object(talk_tg_wire, "speech_redactor", **broken):
+                runs = service_host.default_parts()["work"](job_sources.Sources(engine, lambda: 1.0), self.root,
+                                                            self.root / "state", "0123456789abcdef")
+            self.addCleanup(runs.close_all)
+            self.assertEqual(runs.detail(), Refused("no_redactor"))
+
     def test_start_fault_matrix_unwinds_in_reverse(self):
         steps = {"lock": "lock", "registry": "registry", "store": "local_pair", "pair": "local_pair",
                  "service": "local_service", "loopback": "loopback", "remote": "remote"}

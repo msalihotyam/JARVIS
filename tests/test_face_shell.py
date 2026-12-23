@@ -70,6 +70,7 @@ LOCAL_SERVICE_IMPORTS = {"jarvis.face.voice_cmd", "jarvis.router_tr", "__future_
                          "jarvis.face.board_src", "jarvis.face.pane_feed", "jarvis.talk_topics_src", "jarvis.talk_focus",
                          # SPEAKBLOB0 in-memory per-device outbox for the local window's in-process fetch.
                          "jarvis.face.outbox", "jarvis.face.jobs_view", "jarvis.job_registry", "jarvis.conv_request",
+                         "jarvis.correction_target",  # AC3WIRE1: decides only, from a closed list of phrases
         "jarvis.face.proposals"}
 
 

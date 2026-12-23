@@ -18,7 +18,7 @@ from jarvis.face import keystore, md_blocks, net_server, port, service_config, s
 from jarvis.face.port import Command
 from tests.test_face_host_feed import EMPTY_TOPICS, NOW, lane_ids, make_root
 from tests.test_face_local_service import until
-from tests.test_face_net_server import TAIL, FakeConn, req
+from tests.test_face_net_server import TAIL, FakeConn, live_run, req
 from tests.test_face_service_host import Brain
 from tests.test_remaining_add import INBOX, SHOWN, seed
 
@@ -109,6 +109,12 @@ def act_csv(run, side):
     until(lambda: sum(r.text == CSV_ANSWER for r in run.local_view().rows) >= want)
 
 
+def act_job_detail(run, side):
+    if side == SIDES[0]:  # AC3WIRE1: one live run for both sides; its snapshot is read on the service's own thread
+        live_run(run, "r1", "ilk satır")
+        until(lambda: run.local_view().job_detail)
+
+
 # --- what "present" means in one side's view ---
 
 def probe_pane_feed(_run, _side, view):
@@ -156,6 +162,10 @@ def probe_csv_table(_run, _side, view):
     return len(answers) == 2 and blocks == [(want,)] * 2
 
 
+def probe_job_detail(_run, _side, view):
+    return [row["preview"] for row in view.job_detail] == ["ilk satır"]  # shown on both sides (Salih, 22 Dec)
+
+
 def probe_phone_ready(_run, _side, view):
     return view.phone_ready is True
 
@@ -179,6 +189,8 @@ ROWS = (
         "a ```csv answer row reads as one table block", None, act_csv, probe_csv_table),
     Row("attachments", "file_blobs.FileBlobs + talk_attach_index.AttachIndex behind attach_blob (ATTINTAKE1S)",
         "an attached file is a draft chip with its attachment id", None, act_attach, probe_attach),
+    Row("job_detail", "parts['work'] -> job_sources.WorkRuns.detail, polled by the service (AC3WIRE1)",
+        "a live run's step row with its redacted preview", None, act_job_detail, probe_job_detail),
     Row("phone_ready", "PHONESENDSVC1: not on main, nothing sets phone_ready",
         "phone_ready is True", "not wired", None, probe_phone_ready),
 )
@@ -269,7 +281,7 @@ class HostParityTests(ParityCase):
         names = [row.name for row in ROWS]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual({"pane_feed", "proposals", "speaker", "jobs", "outbox", "dictation", "conv_receipts",
-                          "attachments", "csv_table", "phone_ready"}, set(names))
+                          "attachments", "csv_table", "job_detail", "phone_ready"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)

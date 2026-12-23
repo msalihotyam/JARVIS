@@ -786,6 +786,156 @@ class VoiceCmdRemoteTests(unittest.TestCase):
             self.assertEqual([r["action"] for r in run.service.view(who).conveyor_requests], ["pause"], who)
 
 
+def live_run(run, run_id, preview=""):
+    """AC3WIRE1: a work run as the host holds it after its child started and wrote one snapshot; no process here."""
+    from jarvis import job_sources, talk_tg_wire, work_card
+    from jarvis.work_ledger import RunState, StepState, WorkRun, WorkStep, step_key
+
+    class Child:
+        def alive(self):
+            return True
+
+        def close(self):
+            return None
+    job_id = run.host._jobs.begin("work_run", run_id, stoppable=True)
+    now = run.host._work._now()  # the clock that later judges the row's age
+    step = WorkStep(run_id, step_key(run_id, 1, "write"), 1, "write", StepState.RUNNING, now)
+    row = work_card.build_row(WorkRun(run_id, RunState.BUILDING, now, now), (step,), job_id=job_id, at=now,
+                              redact=talk_tg_wire.speech_redactor(), preview=preview)
+    reports = run.host._root / "talk" / "state" / "work_runs"
+    reports.mkdir(parents=True, exist_ok=True)
+    if work_card.write_snapshot(job_sources.snapshot_path(reports, job_id), run_id, row) is not True:
+        raise AssertionError("no snapshot")
+    run.host._work._live[run_id] = (job_id, Child())
+    return job_id
+
+
+class CorrectionBuiltTests(unittest.TestCase):
+    """AC3WIRE1: target, inbox and detail on the service service_host.build makes, from the wire and the local window."""
+
+    built = VoiceCmdRemoteTests.built
+    chat, chat_remote = VoiceCmdRemoteTests.chat, VoiceCmdRemoteTests.chat_remote
+    chat_local = VoiceCmdRemoteTests.chat_local
+
+    def setUp(self):
+        self.run_ = self.built()
+        self.h = Harness(self, service=self.run_.service)
+        _id, self.key = self.h.pair("nitro")
+
+    def view(self, side):
+        if side == "local":
+            return self.run_.local_view()
+        status, body = self.h.ask(req("GET", "/view?since=0", key=self.key))
+        self.assertEqual(status, 200)
+        return wire.decode_view(body)[2]
+
+    def order(self, side, words):
+        """Send words that must not become a turn."""
+        if side == "local":
+            got = self.run_.service.send({"name": "send_text", "text": words}, port.LOCAL_DEVICE)
+            self.assertIsNone(got.entry_id, words)
+            return
+        status, body = self.h.ask(req("POST", "/command", cmd("send_text", text=words), key=self.key))
+        self.assertEqual((status, wire.decode_command_response(body)), (200, (None, None)), words)
+
+    def inbox(self, run_id):
+        from jarvis import work_inbox
+        got = work_inbox.read(self.run_.host._root / "talk" / "state" / "work_runs", run_id)
+        return [c.text for c in got] if type(got) in (list, tuple) else []
+
+    def wait(self, pred, what):
+        from tests.test_face_local_service import until
+        self.assertTrue(until(pred), what)
+
+    def voice(self, side):
+        return [r.text for r in self.view(side).rows if r.entry_id.startswith("voice:")]
+
+    def test_plain_text_during_a_run_is_still_a_normal_turn(self):
+        live_run(self.run_, "r1")
+        for words in ("merhaba", "bunu düzelt: başlık", "düzelt başlık"):
+            self.chat_remote(self.run_, self.h, self.key, words)
+            self.chat_local(self.run_, words)
+        self.assertEqual(self.inbox("r1"), [])
+
+    def test_two_running_jobs_ask_which_one(self):
+        from tests.test_face_local_service import ls
+        live_run(self.run_, "r1")
+        live_run(self.run_, "r2")
+        for side, name in (("remote", "r1"), ("local", "r2")):
+            before = len(self.voice(side))
+            self.order(side, f"düzelt: {side} başlık")
+            asked = self.voice(side)[before:]
+            self.assertEqual(len(asked), 1, side)
+            self.assertIn(asked[0], (ls._FIX_ASK.format("r1, r2"), ls._FIX_ASK.format("r2, r1")))
+            self.assertNotIn(f"{side} başlık", self.inbox("r1") + self.inbox("r2"))
+            self.order(side, name)
+            self.wait(lambda name=name, side=side: self.inbox(name) == [f"{side} başlık"], side)
+
+    def test_only_the_device_that_was_asked_can_answer(self):
+        live_run(self.run_, "r1")
+        live_run(self.run_, "r2")
+        self.order("remote", "düzelt: başlık")
+        self.chat_local(self.run_, "r1")
+        self.assertEqual(self.inbox("r1") + self.inbox("r2"), [])
+
+    def test_typed_correction_reaches_the_inbox_of_the_running_job(self):
+        from tests.test_face_local_service import ls
+        live_run(self.run_, "r1")
+        for n, side in enumerate(("remote", "local"), 1):
+            self.order(side, f"düzelt: {side} başlık")
+            self.wait(lambda n=n: len(self.inbox("r1")) == n, side)
+            self.wait(lambda n=n, side=side: self.voice(side).count(ls._FIX_STORED) == n, side)
+        self.assertEqual(self.inbox("r1"), ["remote başlık", "local başlık"])
+        self.assertFalse([r for r in self.run_.local_view().rows if r.entry_id.startswith("reply:")])  # no turn
+
+    def test_dictated_correction_takes_the_same_path(self):
+        from types import SimpleNamespace
+
+        from jarvis.face import draft_insert
+        from tests import test_face_host_parity as parity
+        live_run(self.run_, "r1")
+        spoken = SimpleNamespace(status="done", text="çalışan işe: başlığı kısalt", truncated=False, reason="")
+        with mock.patch.object(parity.Transcriber, "result", lambda _self, _id: spoken):
+            for n, side in enumerate(("remote", "local"), 1):
+                blob, body = parity.AUDIO[side], parity.AUDIO[side].encode("ascii")
+                if side == "remote":
+                    self.assertIsNotNone(parity._upload(self.run_, "audio", "a.wav", body))
+                    seen = self.run_.remote_view  # the device that uploaded it
+                else:
+                    self.run_.service.sink("audio", "a.wav", body)
+                    seen = self.run_.local_view
+                self.wait(lambda seen=seen, blob=blob: [t for t in seen().transcripts if t.blob_id == blob
+                                                        and t.state == "done"], side)
+                words = next(t.text for t in seen().transcripts if t.blob_id == blob)
+                self.order(side, draft_insert.append("", words).text)  # as the window's draft sends it
+                self.wait(lambda n=n: self.inbox("r1") == ["başlığı kısalt"] * n, side)
+
+    def test_built_service_sends_job_detail_to_a_window(self):
+        self.assertEqual([self.view(side).job_detail for side in ("remote", "local")], [(), ()])
+        job_id = live_run(self.run_, "r1", preview="ilk satır")
+        for side in ("remote", "local"):
+            self.wait(lambda side=side: self.view(side).job_detail, side)
+            (row,) = self.view(side).job_detail
+            self.assertEqual((row["id"], row["preview"], row["openable"]), (job_id, "ilk satır", False), side)
+
+    def test_ck10_the_wire_and_the_window_at_once_store_each_correction_once(self):
+        live_run(self.run_, "r1")
+        start = threading.Barrier(2)
+
+        def remote():
+            start.wait(30)
+            for n in range(3):
+                self.h.ask(req("POST", "/command", cmd("send_text", text=f"düzelt: a{n}"), key=self.key))
+        thread = threading.Thread(target=remote)
+        thread.start()
+        start.wait(30)
+        for n in range(3):
+            self.run_.service.send({"name": "send_text", "text": f"düzelt: b{n}"}, port.LOCAL_DEVICE)
+        thread.join(30)
+        self.wait(lambda: len(self.inbox("r1")) >= 6, "six corrections")
+        self.assertEqual(sorted(self.inbox("r1")), ["a0", "a1", "a2", "b0", "b1", "b2"])
+
+
 class StaticTests(unittest.TestCase):
     def test_the_peer_tally_debt_marker_is_gone(self):
         # AUD3R-S1 acceptance: the "tallies are unbounded" shortcut comment is removed, in any spelling or marker form

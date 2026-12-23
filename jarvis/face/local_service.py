@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 import jarvis.conv_request as conv_request
+import jarvis.correction_target as correction_target
 import jarvis.face.board_src as board_src
 import jarvis.face.jobs_view as jobs_view
 import jarvis.face.outbox as face_outbox
@@ -54,6 +55,8 @@ LOCK_OFFSET = 1 << 20  # the locked byte lies past the pid / boot text (msvcrt l
 MAX_AFTER_MS = 2**50  # a larger stored time has no exact successor through float seconds: refuse to start
 FEED_SECONDS = 5.0  # FACEPANEHOOK1: the pane feed is read at most this often
 _NEVER_FED = object()  # not None: a clock that returns None must not reopen the gate
+DETAIL_SECONDS = 2.0  # AC3WIRE1: the running jobs' detail is read at most this often while nothing is sent
+CORRECTIONS_DEPTH = 8  # AC3WIRE1: corrections accepted and not yet handed to their job
 PANE_KEYS = frozenset({"board", "remaining", "topics"})
 BOARD_NAME = "conveyor_board.json"  # under <root>/build/pano
 PAGE_ROWS = 100  # FACECILA4C: one show_older step
@@ -518,7 +521,7 @@ class LocalService:
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
-                 files=None, phone=None, phone_ready=None, attachments=None):
+                 files=None, phone=None, phone_ready=None, attachments=None, runs=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -550,6 +553,9 @@ class LocalService:
         self._voice_pending, self._voice_rows, self._voice_n = {}, [], 0  # VOICECMD3: device -> pending confirm; reply rows
         # lock order: _voice_lock first, then _send_lock -> _speak_lock, or _vlock; never the other way round
         self._voice_lock = threading.Lock()  # VOICECMD3RBFIX: one voice command at a time; it also guards _voice_pending
+        # AC3WIRE1: runs is the host's work-run source (detail(), correct()); None: no detail, and a correction is plain text
+        self._runs, self._detail, self._fixer = _run_source(runs), (), None
+        self._fix_n, self._fixes = 0, queue.Queue(CORRECTIONS_DEPTH)  # (job id, correction id, text)
         self._unread = True  # until the core has read the log once (its now is set then, a failed read leaves it 0)
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
         self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok",
@@ -570,6 +576,9 @@ class LocalService:
             self._lane.start()
         self._thread = threading.Thread(target=self._run, name="face-local-service", daemon=True)
         self._thread.start()
+        if self._runs is not None:
+            self._fixer = threading.Thread(target=self._run_fixes, name="face-work-runs", daemon=True)
+            self._fixer.start()
 
     @classmethod
     def default(cls, root, brain, clock=time.monotonic, view=None, feed=None, focus=None, files=None,
@@ -1028,6 +1037,10 @@ class LocalService:
         if self._stop.is_set():
             return None  # _send_text refuses it as before
         pending = self._voice_pending.pop(key, None)
+        if self._runs is not None:  # AC3WIRE1: before the barge-in rule; an accepted correction ends a reading too
+            done = self._correction(command, key, pending)
+            if done is not None:
+                return done
         with self._speak_lock:
             speaking = bool(self._speech)
         if speaking:  # TTSBARGE1 first: while a reading runs, any text is the barge-in, never a command
@@ -1089,6 +1102,92 @@ class LocalService:
             return self._voice_say(command, action.text)
         return None  # DaySummary, TopicOpen (no title here) and chat: the inbox as today
 
+    def _correction(self, command, key, pending):
+        """AC3WIRE1, under _voice_lock: the receipt of a correction for a running work run, or None (judge on).
+
+        Only correction_target's closed list opens it. The text is data for that run's next task: it approves
+        nothing. It is only queued here: correct() may wait for the inbox lock, and a send never does.
+        """
+        if pending is not None and pending[0] == "correct":
+            hits = [job_id for title, job_id in pending[2] if title == _voice_words(command.text)]
+            if len(hits) == 1:
+                return self._queue_fix(command, hits[0], pending[1])
+        try:
+            jobs = self._jobs.jobs()
+        except Exception:  # noqa: BLE001 - decide refuses None for a correction only; other text stays a turn
+            jobs = None
+        got = correction_target.decide(command.text, jobs)
+        if type(got) is not correction_target.Decision:
+            if got.reason == "bad correction":
+                return self._refuse(Refusal("bad correction"))
+            return self._voice_say(command, _VOICE_FAILED)  # jobs unreadable: never a guess, never a brain turn
+        if got.action is correction_target.Action.NORMAL:
+            return None
+        if not self._screened(got.text):  # the run's worker does not screen it: a turn's rule holds here
+            return self._voice_say(command, DORA_NOTE)
+        if got.action is correction_target.Action.ATTACH:
+            return self._queue_fix(command, got.jobs[0].id, got.text)
+        names = [_clean_text(job.title, MAX_LABEL_CHARS, newlines=False) for job in got.jobs]
+        asked = tuple((_voice_words(name), job.id) for name, job in zip(names, got.jobs))
+        return self._voice_say(command, _FIX_ASK.format(", ".join(names)), ("correct", got.text, asked), key)
+
+    def _screened(self, text):
+        """The brain's own check of a typed turn (a brain without one: True); a raising check is False."""
+        try:
+            screen = getattr(self._brain, "screen", None)
+            return screen is None or screen(text) is True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _queue_fix(self, command, job_id, text):
+        self._fix_n += 1
+        try:
+            self._fixes.put_nowait((job_id, f"{self._boot}-c{self._fix_n:09d}", text))
+        except queue.Full:
+            return self._refuse(Refusal("busy"))
+        return self._voice_say(command, _FIX_SENDING)
+
+    def _run_fixes(self):
+        """The one thread that calls correct() and detail(): both may wait for the inbox lock. Never raises."""
+        item = None
+        while not self._stop.is_set():
+            if item is not None:
+                self._say_row(self._deliver(*item))
+            self._poll_detail()
+            try:
+                item = self._fixes.get(timeout=DETAIL_SECONDS)
+            except queue.Empty:
+                item = None
+
+    def _deliver(self, job_id, ident, text):
+        """Hand one correction to its run; the row that says what is known about it."""
+        reason = "io"
+        for _ in range(2):  # "io" leaves the outcome open: the same id again is stored once
+            try:
+                got = self._runs.correct(job_id, ident, text)
+            except Exception:  # noqa: BLE001
+                return _FIX_UNSURE
+            if got is None:
+                return _FIX_STORED
+            reason = getattr(got, "reason", None)
+            if reason != "io":
+                break
+        return _FIX_GONE if reason in ("closed", "not_owned", "not_running") else _FIX_UNSURE
+
+    def _poll_detail(self):
+        """Show changed detail rows; an unreadable detail shows none (never an old preview)."""
+        try:
+            got = self._runs.detail()
+        except Exception:  # noqa: BLE001
+            got = None
+        rows = tuple(got) if type(got) is list else ()
+        if rows == self._detail:
+            return
+        with self._vlock:
+            self._detail = rows
+            vm = self._rebuild()
+        self._draw(vm)
+
     def _voice_jobs(self):
         """The jobs of now, not of the last built view; None without a source or when it cannot be read."""
         with self._vlock:
@@ -1099,9 +1198,13 @@ class LocalService:
         return mine if type(mine) is ViewModel else self._view
 
     def _voice_say(self, command, text, pending=None, key=None):
-        """One fixed system row (never names a job or a topic); the receipt has no turn, so no window waits."""
+        """One system row (only _FIX_ASK names jobs); the receipt has no turn, so no window waits."""
         with self._send_lock:  # ends a reading as an accepted text does, also when its last chunk is synthesized
             self._barge()
+        self._say_row(text, pending, key)
+        return Command(**{**{s: getattr(command, s) for s in Command.__slots__}, "entry_id": None})
+
+    def _say_row(self, text, pending=None, key=None):
         with self._vlock:
             if pending is not None:
                 self._voice_pending[key] = pending
@@ -1111,7 +1214,6 @@ class LocalService:
                                                       "who": "system", "text": text}])[-_VOICE_ROWS:]
             vm = self._rebuild()
         self._draw(vm)
-        return Command(**{**{s: getattr(command, s) for s in Command.__slots__}, "entry_id": None})
 
     def _send_text(self, command, device=LOCAL_DEVICE):
         try:
@@ -1300,11 +1402,17 @@ class LocalService:
             self._rebuild()  # the link is "unknown" from now on
         self._wake.set()
         self._turns.put(None)
+        try:
+            self._fixes.put_nowait(None)  # AC3WIRE1: wakes the thread; a correction not handed over yet ends here
+        except queue.Full:
+            pass  # not empty: its next get returns at once
         end = None if timeout is None else self._monotonic() + timeout  # TURNLANE1FIX F5: one deadline for both
         self._thread.join(timeout)
         if self._lane is not None:
             self._lane.join(None if end is None else max(0.0, end - self._monotonic()))
-        alive = self._thread.is_alive() or (self._lane is not None and self._lane.is_alive())
+        if self._fixer is not None:
+            self._fixer.join(None if end is None else max(0.0, end - self._monotonic()))
+        alive = any(t is not None and t.is_alive() for t in (self._thread, self._lane, self._fixer))
         return "still_running" if alive else "stopped"
 
     def _run_lane(self):
@@ -1390,7 +1498,8 @@ class LocalService:
         return present(entries, {"ring": ring}, None, self._mode, self._window, link=link,
                        board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"), proposals=pane.get("proposals"),
                        topic_switch=self._focus is not None, recap=False, jobs=self._job_pane(),
-                       speech_available=self._speaker is not None, waiting=waiting)  # FACESPEAKBIND1A: shared, not private
+                       speech_available=self._speaker is not None, waiting=waiting,
+                       job_detail=self._detail)  # FACESPEAKBIND1A: shared, not private
 
     def _page(self, command, device):
         """FACECILA4C: move this device's window one step older or back to the newest; never another device's.
@@ -1508,6 +1617,11 @@ _VOICE_PAUSED = "Konveyöre duraklatma isteği gönderildi."
 _VOICE_RESUMED = "Konveyöre devam isteği gönderildi."
 _VOICE_TOPIC = "Konu açıldı."
 _VOICE_FAILED = "Bu komutu şu an uygulayamadım."
+_FIX_SENDING = "Düzeltme çalışan işe iletiliyor."  # AC3WIRE1
+_FIX_STORED = "Düzeltme işin kutusuna yazıldı; iş bir sonraki görevinde okur."
+_FIX_GONE = "O iş artık düzeltme almıyor; düzeltme iletilmedi."
+_FIX_UNSURE = "Düzeltmenin işe ulaştığı doğrulanamadı."
+_FIX_ASK = "Birden çok iş çalışıyor: {}. Düzeltme hangisi için? İşin adını yaz."
 _STOPPABLE = ("sürüyor", "durdurulamadı")  # the JOBVIEW1 states that draw Durdur (FACEJOBS1)
 _REASONS_CAP = 256
 
@@ -1534,6 +1648,14 @@ def _job_source(jobs):
     """FACEJOBS1: the one job Sources (jobs() and stop()), else None; a hostile object never raises here."""
     try:
         return jobs if callable(getattr(jobs, "jobs", None)) and callable(getattr(jobs, "stop", None)) else None
+    except Exception:
+        return None
+
+
+def _run_source(runs):
+    """AC3WIRE1: the host's work-run source (detail() and correct()), else None; a hostile object never raises here."""
+    try:
+        return runs if callable(getattr(runs, "detail", None)) and callable(getattr(runs, "correct", None)) else None
     except Exception:
         return None
 
