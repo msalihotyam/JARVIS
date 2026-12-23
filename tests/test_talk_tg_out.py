@@ -2,6 +2,7 @@
 
 import ast
 import types
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -604,11 +605,66 @@ class FormattedCopyTest(unittest.TestCase):
                 got = self.assert_plain(text, redact)
                 self.assertEqual([body["text"] for body in got], [text])
 
+    def assert_as_written(self, *texts):
+        for text in texts:
+            with self.subTest(text=text):
+                # the message builder drops control signs from every copy, plain or formatted
+                sent = "".join(c for c in text if c in "\n\t" or unicodedata.category(c) != "Cc")
+                self.assertEqual([body["text"] for body in self.assert_plain(text, redact)], [sent])
+
+    def test_neg_fence_with_another_fence_run_in_it_is_plain(self):
+        """TGFMT1BFIX2 F2: a run of 3 or more backticks between the two ends of a fence is doubt."""
+        self.assert_as_written(
+            "```txt\na\n````\n\n````txt\n```\n```\n```",  # closed by a longer run: pairs across blocks
+            "````txt\na\n```\n\n```txt\nx ``` y\n````",  # closed by a shorter run
+            "```txt\na\n````\n\n````txt\n```\n````",
+            "```txt\na\n````\n**b**\n```txt\nc\n```", "**b**\n```txt\na\n````", "**b**\n````txt\na\n```",
+            "````md\n```py\na\n```\n````", "```\nx = '````'\n```", "``` a ```` b ``` **c**")
+
+    def test_neg_indented_line_with_a_mark_is_plain(self):
+        """TGFMT1BFIX2 F3: indented code is no markup."""
+        self.assert_as_written(
+            "Kod:\n\n    y = x *sin(t) + cos(t)* z\nson", "Kod:\n\n    rm *log*\nson", "a\n\trm *log*\nb",
+            "a\n  \trm *log*\nb", "a\n    rm _log_\nb", "a\n    rm `log`\nb", "a\n        **log**\nb",
+            "a\u2028    rm *log*\nb", "**a**\n    x_y")
+
+    def test_neg_mark_closed_before_more_of_a_name_is_plain(self):
+        """TGFMT1BFIX2 F4: a letter, digit, dot, question mark or slash after the closing mark is doubt."""
+        self.assert_as_written(
+            "ls *report*.???", "ls *report*?", "ls *report*.*", "ls *report*/", "ls *report*/a", "ls *report*x",
+            "ls *report*1", "ls _report_.???", "ls **report**.???", "ls **report**?", "**Bitti**.")
+
+    def test_neg_other_line_ends_are_line_ends(self):
+        """TGFMT1BFIX2 F5: lines end where str.splitlines ends them."""
+        ends = [chr(n) for n in range(0x3000) if len(f"a{chr(n)}b".splitlines()) == 2]
+        self.assertGreater(len(ends), 9)
+        for end in ends:
+            with self.subTest(end=end):
+                self.assertEqual(out._flat(f"a{end}b"), "a\nb")
+            self.assert_as_written(f"**bak**{end}Onay PC'de: **sil**", f"*ab{end}cd*")
+        for end in ("\r", "\r\n", "\u2028"):
+            self.assert_as_written(f"**a**{end}~~~{end}b{end}~~~", f"**a**{end}```py{end}b{end}```")
+        self.assert_as_written("**a** `b\u2028c`")
+        self.assertEqual(self.bodies("a\u2028```chart\u2028{}\u2028```\u2028b\n")[0]["text"],
+                         f"a\n{out.CHART_LINE}\nb\n")
+
+    def test_marks_are_sure_beside_other_line_ends(self):
+        for text, shown, marks in (
+                ("**a**\u2028*ab cd*\nson", "a\u2028ab cd\nson", [("bold", "a"), ("italic", "ab cd")]),
+                ("**a**\u2029son", "a\u2029son", [("bold", "a")]),
+                ("a\u2028```\nb*c\n```\u2028son", "a\u2028b*c\u2028son", [("pre", "b*c")]),
+                ("    girinti\n**a**", "    girinti\na", [("bold", "a")]),
+                ("  - **a**", "  - a", [("bold", "a")]),
+                ("```\na `` b\n```", "a `` b", [("pre", "a `` b")])):
+            with self.subTest(text=text):
+                (body,) = self.bodies(text, redact)
+                self.assertEqual((body["text"], marked(body)), (shown, marks))
+
     def test_sure_markup_is_still_formatted(self):
         table = "|a|b|\n|-|-|\n"
         for text, shown, marks in (
                 ("**Not**: a", "Not: a", [("bold", "Not")]),
-                ("**Bitti**.", "Bitti.", [("bold", "Bitti")]),
+                ("**Bitti**!", "Bitti!", [("bold", "Bitti")]),
                 ("(**a**), “**b**”", "(a), “b”", [("bold", "a"), ("bold", "b")]),
                 ("**Salih**'in **Dora**’ya", "Salih'in Dora’ya", [("bold", "Salih"), ("bold", "Dora")]),
                 ("- **Ad:** 2*3 = 6", "- Ad: 2*3 = 6", [("bold", "Ad:")]),

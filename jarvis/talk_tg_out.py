@@ -46,6 +46,7 @@ _WORDS = frozenset(("meşgul", "zaman aşımı", "beyin hatası", "Dora kapısı
 _OPENING, _CLOSING = "([{“‘«", ".,;:!?…)]}\"'”’»"  # between the mark and the space outside it
 _INNER_FIRST, _INNER_LAST = "([\"'`%$#@", ".,;:!?)]\"'`%"  # ASCII signs next to the mark, inside
 _STAND_IN = {"*": "⧆", "_": "⧇"}  # one column wide, no markup, never in a real reply
+_BREAKS = dict.fromkeys(map(ord, "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"), "\n")  # line ends too
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,11 @@ def _fence(line):
     return char, size, (info.split() or [""])[0].lower()
 
 
+def _flat(text):
+    """text with every line end of str.splitlines as LF; the length and all indexes stay the same."""
+    return text.translate(_BREAKS)
+
+
 def _charts(text):
     """The text with each chart fence (closed or not, valid or not) as the one line CHART_LINE (pure).
 
@@ -159,7 +165,7 @@ def _charts(text):
     """
     if type(text) is not str or "chart" not in text.lower():
         return text
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = _flat(text.replace("\r\n", "\n")).split("\n")
     out = _chart_lines(lines, False)
     return "\n".join(out) if out != lines else text
 
@@ -240,7 +246,7 @@ def _copy(line, run):
 
 
 def _card_lines(text):
-    return [line for line in text.split("\n") if line.startswith(_CARD_LINE)]
+    return [line for line in _flat(text).split("\n") if line.startswith(_CARD_LINE)]
 
 
 def _runs(text, chars):
@@ -263,9 +269,11 @@ def _code_spans(text):
     for start, end in reversed(runs):
         closing[start] = later.get(end - start)
         later[end - start] = (start, end)
-    spans, done = [], 0
+    spans, done, fence, flat = [], 0, False, _flat(text)
     for start, end in runs:
         if start < done:
+            if fence and end - start > 2 and end < done:
+                return None  # it may be the real end of the fence, or the start of another
             continue
         size, close = end - start, closing[start]
         lines = close is not None and "\n" in text[end:close[0]]
@@ -273,15 +281,17 @@ def _code_spans(text):
             if size > 2:
                 return None  # an open fence: the formatter reads its code as markup
             continue
-        done = close[1]
+        if text[end:close[0]] != flat[end:close[0]]:
+            return None  # a line end in the code that the formatter does not know
+        done, fence = close[1], size > 2
         before, after = text[start - 1:start], text[done:done + 1]
         if before == "\\" or size == 1 and before.isalnum():
             return None  # an escaped backtick, or one inside a word
         if text[close[0] - 1].isspace() and after.isalnum():
             return None  # it opens a word: `one' and `two'
-        if lines and (text[text.rfind("\n", 0, start) + 1:start].strip(" ")
-                      or text[text.rfind("\n", 0, close[0]) + 1:close[0]].strip(" ")
-                      or text[done:].partition("\n")[0].strip(" ")):
+        if lines and (flat[flat.rfind("\n", 0, start) + 1:start].strip(" ")
+                      or flat[flat.rfind("\n", 0, close[0]) + 1:close[0]].strip(" ")
+                      or flat[done:].partition("\n")[0].strip(" ")):
             return None  # a fence not alone on its line: its word may be text, or it opens a fence in a fence
         spans.append((start, done))
     return spans
@@ -313,6 +323,8 @@ def _closes(line, start, end):
         return False
     if line[end:end + 1] in ("'", "’") and line[end + 1:end + 2].isalpha():
         return True  # a Turkish suffix: **Salih**'in
+    if line[end:end + 1] in (".", "?"):
+        return False  # a file name or glob may go on: *report*.???
     while i < len(line) and line[i] in _CLOSING:
         i += 1
     return i == len(line) or line[i].isspace() or line[i] == "|" and line.startswith("|")
@@ -360,12 +372,13 @@ def _only_markup_dropped(text, shown):
     spans = _code_spans(text)
     if spans is None:
         return False
-    out, base = [], 0
-    for line in text.split("\n"):
-        sure = _sure_marks(line, base, spans)
-        out.append("".join(c if i in sure else _STAND_IN.get(c, c) for i, c in enumerate(line)))
+    sure, base = set(), 0
+    for line in _flat(text).split("\n"):
+        if line.expandtabs(4).startswith("    ") and any(c in line for c in "*_`"):
+            return False  # indented code: its marks are no markup
+        sure.update(base + i for i in _sure_marks(line, base, spans))
         base += len(line) + 1
-    again, _ = to_entities("\n".join(out))
+    again, _ = to_entities("".join(c if i in sure else _STAND_IN.get(c, c) for i, c in enumerate(text)))
     for char, stand_in in _STAND_IN.items():
         again = again.replace(stand_in, char)
     return again == shown
@@ -374,7 +387,7 @@ def _only_markup_dropped(text, shown):
 def _formatted(key, text, names, plain, run):
     """The formatted requests, or None on any doubt; the filter has already passed the text as written."""
     text = _charts(text)
-    if any((_fence(line) or "`")[0] == "~" for line in text.split("\n")):
+    if any((_fence(line) or "`")[0] == "~" for line in _flat(text).split("\n")):
         return None  # the formatter does not know "~~~" fences and would read their code as markup
     shown, entities = to_entities(text)
     if not entities or not _only_markup_dropped(text, shown):
