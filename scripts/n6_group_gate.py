@@ -595,7 +595,7 @@ def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tupl
     names every heir). Then the last lane stands by the row writer's own rule. "waiting": it runs, or a check of its chain
     has no report yet; "ended": no row comes any more, it should be there, or no check is known to be due; "unknown": not
     in the lane file. Files that cannot be read raise ``GateError``."""
-    from jarvis.n6_shadow import (chain_index, conveyor_verdict, load, review_lanes, src_lanes,
+    from jarvis.n6_shadow import (NO_REPORT, chain_index, conveyor_verdict, load, review_lanes, src_lanes,
                                   with_handovers)  # here for the reason given in _recount
 
     def read(path: Path) -> str:  # load() asks for the files of one root; here they are named one by one
@@ -652,7 +652,7 @@ def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tupl
             if step.startswith("INT"):
                 carried[child] = list(members)
         for (lane, step), (_, child) in review_lanes(snap).items():  # queued by hand: no chain event names it
-            named.setdefault(lane, set()).add(child)
+            named.setdefault(lane, set()).update((child, child + NO_REPORT))
             begun.setdefault(lane, set()).add(step)
         return {lane: follow(lane) for lane in counted}
     except (OSError, ValueError, RecursionError) as error:  # any other fault is main's REFUSED

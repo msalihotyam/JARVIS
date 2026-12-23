@@ -1729,6 +1729,50 @@ class PrescreenAndHandQueuedTests(unittest.TestCase):
                 self.assertEqual(self.healed(self.FORM, ends=ends),
                                  ("excluded", "chained check CDX-L without a finish event pending"))
 
+    HEALED = ("COMPLETE", "DONE", "GREEN", "OK", "PASS", "SOMETHING")
+
+    def test_no_status_of_the_lane_file_changes_what_a_hand_queued_review_said(self) -> None:
+        """N6ROWS1FIX2: the last finish event alone decides, so no list of healed statuses can miss one."""
+        good, passed = self.finish("CDX-L", "PASS"), ("agree", "lane finished PASS")
+        landing = ("excluded", "chained check declared chain pending")
+        for self.declared, own in ((("CLREV", "CDX"), passed), ((), passed), (("CLREV", "CDX", "INT"), landing)):
+            for status in (*self.HEALED, "BLOCKED", "MISSING", "CI_PENDING", None, ["PASS"]):
+                with self.subTest(declared=self.declared, status=str(status)):
+                    self.assertEqual(self.healed(status=status), self.LENT)
+                    self.assertEqual(self.healed(status=status, ends=(good,)), own)
+                    self.assertEqual(self.healed(status=status, ends=()),
+                                     ("excluded", "chained check CDX-L without a finish event pending"))
+                    for late in ("MISSING", "DEAD"):  # a report may still come: no row yet, for a row is final
+                        self.assertEqual(self.healed(status=status, ends=(good, self.finish("CDX-L", late))),
+                                         ("excluded", "chained check CDX-L without a report pending"))
+
+    def test_the_reviews_before_the_handover_decide_the_slice(self) -> None:
+        """N6ROWS1FIX2: a run that finished later is the heir's, and it hides no earlier run."""
+        hand = (self.QUEUED, self.REFUSED)
+        rebase: tuple[dict[str, object], ...] = ({"step": "REBASE", "id": "L-PS"},)
+        named: dict[str, object] = {"step": "CDX", "id": "CDX-LR2"}
+
+        def run(first: str, again: str, *log: dict[str, object]) -> tuple[str, object, object]:
+            lanes = {"CDX-L": {**self.PASS, "status": first}, "CDX-LR2": {**self.PASS, "status": again}}
+            self.other.declared = self.declared
+            return self.other.judge(*log, **lanes)
+        red, ok = self.finish("CDX-L", "BLOCKED"), self.finish("CDX-L", "PASS")
+        red2, ok2 = self.finish("CDX-LR2", "BLOCKED"), self.finish("CDX-LR2", "PASS")
+        for over in (hand, rebase):
+            for first in ("BLOCKED", *self.HEALED):
+                with self.subTest(over=len(over), first=first):
+                    self.assert_blocked(run(first, "PASS", red, *over, named, ok2), "CDX-L")
+                    self.assert_blocked(run(first, "PASS", red, *over, ok2), "CDX-L")
+                    self.assert_blocked(run(first, "PASS", red, *over, ok, ok2), "CDX-L")
+            with self.subTest(over=len(over)):
+                self.assertEqual(run("PASS", "BLOCKED", ok, *over, named, red2), self.TO_FIX)
+                self.assertEqual(run("PASS", "BLOCKED", ok, *over, red2), self.TO_FIX)
+                self.assertEqual(run("BLOCKED", "BLOCKED", *over, red, red2), self.TO_FIX)
+                self.assertEqual(run("BLOCKED", "PASS", red, ok2, *over), self.TO_FIX)
+                self.assert_blocked(run("PASS", "BLOCKED", ok, red2, *over), "CDX-LR2")
+                # a chain row from before the handover names a run of the slice, whenever that run ends
+                self.assert_blocked(run("PASS", "BLOCKED", ok, named, *over, red2), "CDX-LR2")
+
     def test_a_refused_chain_with_no_review_to_queue_stays_refused(self) -> None:
         both = {"CLREV-L": self.PASS, "CDX-L": self.PASS}
         for steps in (("INT",), (), None):

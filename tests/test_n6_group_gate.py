@@ -2444,6 +2444,36 @@ class E8PendingTests(unittest.TestCase):
                 self.assertEqual(n6_shadow.conveyor_verdict(snap, "s10"), writer)
                 self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), reader)
 
+    def test_writer_and_gate_answer_the_same_whatever_status_was_lent(self):
+        """N6ROWS1FIX2: the lane file's status of a check queued by hand is asked by neither side."""
+        text, waits, gap = "chained check CDX-s10 ", ([], ["s10"]), ([self.GAP + "s10"], [])
+        for chain in (("CLREV", "CDX"), ()):
+            for status in ("COMPLETE", "DONE", "GREEN", "OK", "PASS", "SOMETHING"):
+                for last, writer, reader in (
+                        ("BLOCKED", ("block", text + "BLOCKED"), gap), ("PASS", ("pass", "lane finished PASS"), gap),
+                        ("MISSING", ("excluded", text + "without a report pending"), waits),
+                        ("DEAD", ("excluded", text + "without a report pending"), waits)):
+                    with self.subTest(chain=chain, status=status, last=last):
+                        self.conveyor(self.finish("CLREV-s10"), self.finish("CDX-s10", last),
+                                      **{"CLREV-s10": self.DONE, "CDX-s10": {"finished": True, "status": status}})
+                        self.declare(*chain)
+                        snap = n6_shadow.load("", read=self.writer_read)
+                        self.assertEqual(n6_shadow.conveyor_verdict(snap, "s10"), writer)
+                        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), reader)
+
+    def test_a_late_report_is_waited_for_in_every_order_of_the_lane_file(self):
+        """N6ROWS1FIX2: of two checks with no result, the one whose report may still come names the wait."""
+        stopped = {"event": "codex_stop", "lane": "CDX-s10"}
+        for names in (("CLREV-s10", "CDX-s10"), ("CDX-s10", "CLREV-s10")):
+            with self.subTest(names=names):
+                self.conveyor(self.finish("CLREV-s10", "MISSING"), stopped,
+                              **{name: {"finished": True, "status": "MISSING"} for name in names})
+                self.declare("CLREV", "CDX")
+                snap = n6_shadow.load("", read=self.writer_read)
+                self.assertEqual(n6_shadow.conveyor_verdict(snap, "s10"),
+                                 ("excluded", "chained check CLREV-s10 without a report pending"))
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
+
     def test_slice_waits_with_its_heir(self):
         self.conveyor(self.handed("s10", "h1"), self.review("h1"), h1=self.DONE)
         late = T0 + timedelta(hours=25)

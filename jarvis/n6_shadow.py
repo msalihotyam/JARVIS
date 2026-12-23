@@ -22,7 +22,7 @@ always waits; a chain the conveyor refused waits until the work lands. A lane ha
 gets no row (that lane brings it), unless a check chained before that blocks it. N6ROWS1: a slice
 handed to the fix of its prescreen (``with_handovers``) reads the same way, and a review lane counts
 by its name too (``review_lanes``), for the orchestrator may queue one by hand; such a review is
-judged by its own last ``finish`` event (``chain_index``), not by a PASS heal() lent it. A block row says
+judged by its own last ``finish`` event (``chain_index``), not by what heal() wrote on it. A block row says
 "blocked at its first finish": it stays as written, although the conveyor's heal() may turn that
 lane to PASS later.
 
@@ -87,7 +87,8 @@ _RERUN = re.compile(r"(.+)R([1-9][0-9]{0,3})")  # "CDX-<src>R<n>": the review of
 # conveyor.py: the two events it writes when a prescreen finding sends a slice on to a fix lane
 _PRESCREEN_ROUTE = "ön tarama"
 _PRESCREEN_REFUSAL = "prescreen fix queued"
-_LENT = " BLOCKED"  # chain_index: "<review> BLOCKED" is a review queued by hand with a lent PASS
+_LENT = " BLOCKED"  # chain_index: "<review> BLOCKED" is a review queued by hand that did not end PASS
+NO_REPORT = " without a report"  # chain_index: "<review> without a report" waits for a late report
 # conveyor.py ID_RE ([A-Za-z0-9_-]+) and LANE_RE together: the slice id that names a file
 _SNAP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _RESERVED = re.compile(r"(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])")
@@ -279,13 +280,14 @@ def _review_of(snap: Snapshot, name: str) -> tuple[str, str, int] | None:
     return None
 
 
-def review_lanes(snap: Snapshot) -> dict[tuple[str, str], tuple[int, str]]:
+def review_lanes(snap: Snapshot, belongs: Callable[[str, str], bool] = lambda lane, name: True,
+                 ) -> dict[tuple[str, str], tuple[int, str]]:
     """(slice, "CLREV" | "CDX") -> (run, the lane of lanes.json that is this review by its name),
-    with or without a chain event. Of several CDX runs the highest number decides."""
+    with or without a chain event. Of the CDX runs that belong to the slice the highest number decides."""
     best: dict[tuple[str, str], tuple[int, str]] = {}
     for name in snap.lanes:
         found = _review_of(snap, name)
-        if found:
+        if found and belongs(found[0], name):
             src, step, run = found
             best[src, step] = max(best.get((src, step), (-1, "")), (run, name))
     return best
@@ -312,24 +314,26 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
     While the step is not final the child is "<step> <id>": a lane id has no space, so that child
     stays pending and no KPI row is written, for a row is written once and never corrected. The
     other waits have the same form: "refused chain" (until a landing step), "chain unknown",
-    "declared chain", "second review", "<review> without a finish event" and, for ever,
+    "declared chain", "second review", "<review> without a finish event" (or "a report") and, for ever,
     "handed to <REBASE lane>": a REBASE ends the lane's own story, later steps are not read. A
     prescreen's fix lane ends it in the same way.
-    The PASS of a review queued by hand counts only when its own last finish event says PASS: the
-    conveyor's heal() lends a blocked CDX-AFIX the PASS of CDX-AFIX2, the review of another slice. No
-    report is read, so every reader of the event log gets the same answer. Without a finish event
-    nobody can tell an own PASS from a lent one, so the lane waits."""
+    A finished review queued by hand is judged by its own last finish event alone: heal() gives a
+    blocked CDX-AFIX the status of CDX-AFIX2, the review of another slice, so the status in lanes.json
+    is not asked. No report is read, so every reader of the event log gets the same answer. Without a
+    finish event nobody knows its own result, and after MISSING or DEAD a report may still come: the
+    lane waits. To a slice that was handed over belong the reviews that finished before that or that
+    its chain events name; a later one is its heir's."""
     index: dict[str, list[str]] = {}
     newest: dict[str, tuple[str, str]] = {}  # lane -> its newest landing step and that step's id
     carried: dict[str, list[str]] = {}  # INT -> the lanes whose work it carries
-    handed: set[str] = set()  # lanes whose work a REBASE lane took
+    handed: dict[str, dict[str, object]] = {}  # lane whose work a REBASE lane took -> the finishes until then
     pushed: set[str] = set()
     refused: dict[str, None] = {}
     checks: dict[tuple[str, str], str] = {}  # (lane, review step) -> its newest child
     trial: set[str] = set()  # lanes whose second review the conveyor may chain after the landing
-    late: set[str] = set()  # the children of a lane that was handed over before
     finishes: dict[str, object] = {}  # lane -> the status of its own last finish event
-    untold: dict[str, str] = {}  # lane -> its review queued by hand that passed without a finish event
+    untold: dict[str, str] = {}  # lane -> its review queued by hand with no result of its own yet, and why
+    proven: set[tuple[str, str]] = set()  # (lane, review step) queued by hand that ended PASS
     for event in with_handovers(snap.events):
         src, step, child_id = event.get("src"), event.get("step"), str(event.get("id"))
         sha, lane = event.get("sha"), event.get("lane")
@@ -342,7 +346,6 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
         if event.get("event") != "chain" or not isinstance(src, str):
             continue
         if src in handed:
-            late.add(child_id)
             continue
         if "prescreen" in event and snap.lanes.get(src, {}).get("status") in tuple(BLOCK):
             continue  # its own block row stands
@@ -357,20 +360,30 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
             trial.update(lanes)
         newest.update({lane: (str(step), child_id) for lane in lanes if lane not in handed})
         if step == "REBASE":
-            handed.update(lanes)
+            until = dict(finishes)
+            for member in lanes:
+                handed.setdefault(member, until)
         elif not str(step).startswith("TRAIN"):
             carried[child_id] = lanes
-    reviews = review_lanes(snap)
+    reviews = review_lanes(snap, lambda lane, name: (
+        lane not in handed or name in handed[lane] or name in index.get(lane, ())))
     for (lane, step), (run, child_id) in reviews.items():
-        if child_id in late or snap.lanes.get(lane, {}).get("status") in tuple(BLOCK):
+        if snap.lanes.get(lane, {}).get("status") in tuple(BLOCK):
             continue  # a blocked lane has its verdict: a review queued by hand must not make it wait
         parsed = [(c, _review_of(snap, c)) for c in index.get(lane, [])]
         kept = [c for c, of in parsed if of is None or of[:2] != (lane, step) or of[2] >= run]
-        if child_id not in kept:
-            lent = _passed(snap, child_id) and finishes.get(child_id, "PASS") != "PASS"
-            kept.append(f"{child_id}{_LENT}" if lent else child_id)
-            if _passed(snap, child_id) and child_id not in finishes:
-                untold[lane] = child_id
+        if child_id not in kept:  # queued by hand
+            ended = handed.get(lane, finishes)
+            if lane not in handed and snap.lanes[child_id].get("finished") is not True:
+                kept.append(child_id)
+            elif child_id not in ended:
+                untold.setdefault(lane, f"{child_id} without a finish event")  # a late report is waited for first
+            elif ended[child_id] in _LATE:
+                untold[lane] = f"{child_id}{NO_REPORT}"
+            elif ended[child_id] == "PASS":
+                proven.add((lane, step))
+            else:
+                kept.append(f"{child_id}{_LENT}")
         index[lane] = kept
         checks[lane, step] = child_id
     for lane, (step, child_id) in newest.items():
@@ -395,8 +408,9 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
         landed = step == "TRAIN-LANDED" or (
             step in ("INT", "INT-RERUN") and snap.lanes.get(child_id, {}).get("status") == "GREEN")
         through = {name for name in ("CLREV", "CDX", *(steps or ()))
-                   if (landed if name == "INT" else _passed(snap, checks.get((lane, name), "")))}
-        wait = (f"{untold[lane]} without a finish event" if lane in untold
+                   if (landed if name == "INT"
+                       else (lane, name) in proven or _passed(snap, checks.get((lane, name), "")))}
+        wait = (untold[lane] if lane in untold
                 else "chain unknown" if steps is None else "declared chain" if not through.issuperset(steps)
                 else "second review" if lane in trial and not through.issuperset(("CLREV", "CDX")) else "")
         if wait:
