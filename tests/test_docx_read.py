@@ -5,6 +5,7 @@ reader uses only what both element types share.
 """
 
 import ast
+import json
 import pathlib
 import types
 import unittest
@@ -12,14 +13,15 @@ import xml.etree.ElementTree as ET
 from unittest import mock
 
 from jarvis import docx_read
-from jarvis.docx_read import BAD_DOCUMENT, READ_FAILED, TOO_MUCH_TEXT, Listing, Refused, list_docx
+from jarvis.docx_read import BAD_DOCUMENT, LEGEND, READ_FAILED, TOO_MUCH_TEXT, Listing, Refused, list_docx
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 SPACES = (
     f'xmlns:w="{W}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
     'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" '
     'xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
-    'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:v="urn:schemas-microsoft-com:vml"'
+    'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:v="urn:schemas-microsoft-com:vml" '
+    'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:x="urn:x"'
 )
 STYLES = """
 <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
@@ -36,7 +38,8 @@ PICTURE = "<w:r><w:drawing><pic:pic/></w:drawing></w:r>"
 
 
 def xml(tag, inner):
-    return ET.fromstring(f"<w:{tag} {SPACES}>{inner}</w:{tag}>")
+    keep = ET.TreeBuilder(insert_comments=True, insert_pis=True)
+    return ET.fromstring(f"<w:{tag} {SPACES}>{inner}</w:{tag}>", ET.XMLParser(target=keep))
 
 
 def document(inner, styles=STYLES):
@@ -61,6 +64,11 @@ def table(*rows):
     return "<w:tbl><w:tblPr/><w:tblGrid/>" + "".join(f"<w:tr>{''.join(row)}</w:tr>" for row in rows) + "</w:tbl>"
 
 
+def forms(choice, fallback, ahead=""):
+    return (f"<mc:AlternateContent>{ahead}<mc:Choice>{choice}</mc:Choice>"
+            f"<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>")
+
+
 class Base(unittest.TestCase):
     def read(self, inner):
         result = list_docx(document(inner))
@@ -68,22 +76,28 @@ class Base(unittest.TestCase):
         return result
 
     def lines(self, inner):
-        return self.read(inner).text.split("\n")
+        legend, *lines = self.read(inner).text.split("\n")
+        self.assertEqual(legend, LEGEND)
+        return lines
 
 
 class RefusalTests(Base):
     def test_too_much_text_refused(self):
-        inner = para("abc") + para("def")
-        size = len(self.read(inner).text) + 1
-        with mock.patch.object(docx_read, "MAX_CHARS", size):
-            self.assertIs(type(list_docx(document(inner))), Listing)
-        with mock.patch.object(docx_read, "MAX_CHARS", size - 1):
-            self.assertEqual(list_docx(document(inner)), Refused(TOO_MUCH_TEXT))
+        for inner in ("", para("abc") + para("def"), f"<w:p><w:ins>{run('a')}</w:ins>{PICTURE}</w:p>"):
+            size = len(self.read(inner).text)
+            with mock.patch.object(docx_read, "MAX_CHARS", size):
+                self.assertIs(type(list_docx(document(inner))), Listing)
+            with mock.patch.object(docx_read, "MAX_CHARS", size - 1):
+                self.assertEqual(list_docx(document(inner)), Refused(TOO_MUCH_TEXT))
 
     def test_too_much_text_refused_at_the_real_cap(self):
-        self.assertEqual(list_docx(document(para("x" * docx_read.MAX_CHARS))), Refused(TOO_MUCH_TEXT))
+        room = docx_read.MAX_CHARS - len(LEGEND + "\n[1] paragraph: ")
+        self.assertEqual(len(self.read(para("x" * room)).text), docx_read.MAX_CHARS)
+        self.assertEqual(list_docx(document(para("x" * (room + 1)))), Refused(TOO_MUCH_TEXT))
         big = table(*[[cell(para("y" * 1000))]] * 501)
-        self.assertEqual(list_docx(document(big)), Refused(TOO_MUCH_TEXT))
+        with mock.patch.object(docx_read, "_survey") as survey:  # refused while reading, not after all is read
+            self.assertEqual(list_docx(document(big)), Refused(TOO_MUCH_TEXT))
+        survey.assert_not_called()
 
     def test_not_a_document_refused(self):
         strict = types.SimpleNamespace(element=types.SimpleNamespace(
@@ -116,13 +130,22 @@ class NamedTests(Base):
         result = self.read("<w:p>" + run("a ") + f'<w:ins w:id="1">{run("new")}</w:ins>'
                            '<w:del w:id="2"><w:r><w:delText>old</w:delText></w:r></w:del></w:p>')
         self.assertEqual(result.text.split("\n"), [
-            "! tracked changes: 2 (inserted and deleted text is marked in place)",
+            LEGEND, "! tracked changes: 2 (inserted and deleted text is marked in place)",
             "[1] paragraph: a [inserted: new][deleted: old]"])
         self.assertEqual(result.notes, (("tracked changes", 2),))
 
     def test_moved_text_marked(self):
         self.assertEqual(self.lines(f"<w:p><w:moveFrom>{run('x')}</w:moveFrom><w:moveTo>{run('x')}</w:moveTo></w:p>")[1:],
                          ["[1] paragraph: [deleted: x][inserted: x]"])
+
+    def test_conflicting_changes_named_and_marked(self):
+        inner = (f"<w:p><w14:conflictIns>{run('new')}</w14:conflictIns><w14:conflictDel><w:r><w:delText>old</w:delText>"
+                 "</w:r></w14:conflictDel></w:p>")
+        self.assertEqual(self.lines(inner)[1:], ["[1] paragraph: [inserted: new][deleted: old]"])
+        self.assertEqual(self.read(inner).notes, (("tracked changes", 2),))
+        for name, word in (("Ins", "inserted"), ("Del", "deleted")):
+            row = f"<w:tbl><w:tr><w:trPr><w14:conflict{name}/></w:trPr>{cell(para('a'))}</w:tr></w:tbl>"
+            self.assertEqual(self.lines(row)[-1], f'  row 1 ({word}): ["a"]')
 
     def test_tracked_format_mark_and_row_named(self):
         for inner in (para("a", props="<w:pPrChange/>"), para("a", props="<w:rPr><w:del/></w:rPr>"),
@@ -141,6 +164,77 @@ class NamedTests(Base):
         vml = "<w:r><w:pict><v:shape><v:imagedata/></v:shape></w:pict></w:r>"
         self.assertEqual(self.lines(f"<w:p>{run('see ')}{PICTURE}</w:p><w:p>{vml}</w:p>"), [
             "! skipped: picture 2", "[1] paragraph: see [picture skipped]", "[2] paragraph: [picture skipped]"])
+
+    def test_every_picture_and_text_box_counted(self):
+        box = "<w:txbxContent>{}</w:txbxContent>".format
+        for inner, notes in (
+            ("<w:drawing><x:g><pic:pic/><pic:pic/></x:g></w:drawing>", (("picture", 2),)),
+            ("<w:pict><v:imagedata/><v:imagedata/><v:imagedata/></w:pict>", (("picture", 3),)),
+            ("<w:drawing><c:chart/><c:chart/></w:drawing>", (("chart", 2),)),
+            (f"<w:drawing>{box('')}{box('')}<pic:pic/></w:drawing>", (("picture", 1), ("text box", 2))),
+            (f"<w:drawing>{box(para() + f'<w:p>{PICTURE}</w:p>')}</w:drawing>", (("picture", 1), ("text box", 1))),
+            ("<w:drawing>" + forms("<x:g><pic:pic/><pic:pic/></x:g>", "<pic:pic/>") + "</w:drawing>", (("picture", 2),)),
+        ):
+            self.assertEqual(self.read(f"<w:p><w:r>{inner}</w:r></w:p>").notes, notes, inner)
+        drawing = "<w:p><w:r><w:drawing>" + forms("<pic:pic/>", "<w:t>a</w:t>") + "</w:drawing></w:r></w:p>"
+        self.assertEqual(self.read(drawing).notes, (("picture", 1),))
+
+    def test_survey_counts_only_the_form_that_is_read(self):
+        text = f'<w:p><w:ins>{run("a")}</w:ins><w:r><w:commentReference w:id="{{}}"/></w:r></w:p>'.format
+        box = "<w:{0}><w:txbxContent>{1}</w:txbxContent></w:{0}>".format
+        for inner in (f"<w:p><w:r>{forms(box('drawing', text(1)), box('pict', text(2)))}</w:r></w:p>",
+                      f"<w:p><w:r><w:drawing>{forms(box('x', text(1)), box('x', text(2)))}</w:drawing></w:r></w:p>"):
+            self.assertEqual(self.read(inner).notes, (("tracked changes", 1), ("comments", 1), ("text box", 1)), inner)
+        self.assertEqual(self.read(forms(text(1), text(2) * 2)).notes, (("tracked changes", 1), ("comments", 1)))
+        self.assertEqual(self.read(forms("<x:new/>", text(2) * 2)).notes, (("tracked changes", 2), ("comments", 1)))
+
+    def test_form_with_known_content_is_read(self):
+        for inner in (
+            f"<w:p>{forms(run('a'), run('b'))}</w:p>",
+            f"<w:p>{forms(run('a'), run('b'), ahead='<!-- c --><x:new>' + run('c') + '</x:new>')}</w:p>",
+            f"<w:p>{forms('<w:hyperlink>' + run('a') + '</w:hyperlink>', run('b'))}</w:p>",
+            f"<w:p>{forms(forms(run('a'), run('b')), run('c'))}</w:p>",
+            f"<w:p>{forms('<x:new/>', run('a'))}</w:p>",
+            f"<w:p>{forms('<x:new>' + run('b') + '</x:new>', run('a'))}</w:p>",
+            f"<w:p><w:r>{forms('<!-- c --><w:rPr/>', '<w:t>a</w:t>')}</w:r></w:p>",
+            forms("", para("a")),
+            f"<w:p>{forms('<x:new/></mc:Choice><mc:Choice>' + run('a'), run('b'))}</w:p>",
+        ):
+            self.assertEqual(self.lines(inner), ["[1] paragraph: a"], inner)
+        for inner in (forms("", ""), forms("<x:new/>", "<x:old/>"), "<mc:AlternateContent/>"):
+            self.assertEqual(self.lines(f"<w:p>{inner}</w:p>"),
+                             ["! skipped: other content 1", "[1] paragraph: [other content skipped]"], inner)
+
+    def test_form_with_only_marks_is_counted_and_hides_no_text(self):
+        reference = '<w:commentReference w:id="1"/>'
+        for inner, notes in (
+            (para("a", props=forms("<w:pPrChange/>", "")), (("tracked changes", 1),)),
+            (f"<w:p><w:r><w:rPr>{forms('<w:rPrChange/>', '')}</w:rPr><w:t>a</w:t></w:r></w:p>", (("tracked changes", 1),)),
+            (f"<w:p><w:r>{forms(reference, reference)}<w:t>a</w:t></w:r></w:p>", (("comments", 1),)),
+            (f"<w:p>{forms('<w:bookmarkStart/>', '')}{run('a')}</w:p>", ()),
+            (para("a") + f"<w:sectPr>{forms('<w:headerReference/>', '')}</w:sectPr>", (("headers and footers", 1),)),
+            (f"<w:p><w:r>{forms(reference, '<w:t>a</w:t>')}</w:r></w:p>", ()),
+        ):
+            result = self.read(inner)
+            self.assertEqual((result.text.split("\n")[-1], result.notes), ("[1] paragraph: a", notes), inner)
+        merged = table([cell(para("a"), forms("<w:gridSpan/>", ""))])
+        self.assertEqual(self.read(merged).notes, (("merged cell marks", 1),))
+
+    def test_form_order_and_nested_forms(self):
+        behind = f"<mc:Fallback>{run('b')}</mc:Fallback><mc:Choice>{run('a')}</mc:Choice>"
+        nested = "<x:new/>"
+        for _ in range(docx_read.MAX_FORM_STEPS):
+            nested = forms(nested, "<x:old/>")
+        for inner in (f"<mc:AlternateContent>{behind}</mc:AlternateContent>", forms(nested, run("a"))):
+            self.assertEqual(self.lines(f"<w:p>{inner}</w:p>"), ["[1] paragraph: a"], inner)
+        self.assertEqual(self.lines(f"<w:p>{forms(forms(nested, ''), run('a'))}</w:p>"),  # too far in: named, not silent
+                         ["! skipped: other content 1", "[1] paragraph: [other content skipped]"])
+
+    def test_row_with_several_marks_names_each_once(self):
+        row = "<w:tbl><w:tr><w:trPr>{}</w:trPr>" + cell(para("a")) + "</w:tr></w:tbl>"
+        for marks, words in (("<w:del/><w:ins/><w14:conflictIns/>", "(inserted) (deleted)"),
+                             (forms("<w:del/>", ""), "(deleted)")):
+            self.assertEqual(self.lines(row.format(marks))[-1], f'  row 1 {words}: ["a"]')
 
     def test_picture_with_fallback_counted_once(self):
         inner = ("<w:p><w:r><mc:AlternateContent><mc:Choice><w:drawing><pic:pic/></w:drawing></mc:Choice>"
@@ -180,13 +274,13 @@ class OrderTests(Base):
                  + f"<w:sdt><w:sdtPr/><w:sdtContent>{para('kutu')}</w:sdtContent></w:sdt>" + para("son", "Item"))
         result = self.read(inner)
         self.assertEqual(result.text.split("\n"), [
-            "[1] title: Rapor", "[2] heading 1: Giriş", "[3] paragraph: ilk", "[4] empty paragraph",
+            LEGEND, "[1] title: Rapor", "[2] heading 1: Giriş", "[3] paragraph: ilk", "[4] empty paragraph",
             "[5] table, 2 rows", '  row 1: ["Ad", "Not"]', '  row 2: ["Ayşe", ""]',
             "[6] paragraph: kutu", "[7] list item 1: son"])
         self.assertEqual((result.blocks, result.notes), (7, ()))
 
     def test_empty_document(self):
-        self.assertEqual(self.read("<w:sectPr/>"), Listing("", 0, ()))
+        self.assertEqual(self.read("<w:sectPr/>"), Listing(LEGEND, 0, ()))
 
     def test_heading_level_from_style_chain_and_paragraph(self):
         for inner, kind in (
@@ -198,6 +292,24 @@ class OrderTests(Base):
             (para("a", props='<w:outlineLvl w:val="x"/>'), "paragraph"),
         ):
             self.assertEqual(self.lines(inner), [f"[1] {kind}: a"], inner)
+
+    def test_style_name_lowered_once_and_cut(self):
+        seen = []
+
+        class Name(str):
+            def __getitem__(self, key):
+                return Name(str.__getitem__(self, key))
+
+            def lower(self):
+                seen.append(len(self))
+                return str.lower(self)
+
+        doc = document("".join(para("a", f"S{number}") for number in range(30)), STYLES + "".join(
+            f'<w:style w:styleId="S{number}"><w:basedOn w:val="Child"/></w:style>' for number in range(30)))
+        root = doc.styles.element
+        root.find(f"{{{W}}}style[@{{{W}}}styleId='Child']/{{{W}}}name").set(f"{{{W}}}val", Name("N" * 1000))
+        self.assertEqual(list_docx(doc).text.split("\n")[30], "[30] heading 1: a")
+        self.assertEqual(seen, [256])
 
     def test_style_circle_ends(self):
         self.assertEqual(self.lines(para("a", "A")), ["[1] paragraph: a"])
@@ -211,16 +323,30 @@ class OrderTests(Base):
         inner = ("<w:p>" + run("a") + "<w:r><w:br/></w:r>" + run("[9] heading 1: x\u2028! skipped: y") + "</w:p>"
                  + table([cell(para('b", "c') + para("[8] z\u2029q"))]))
         self.assertEqual(self.lines(inner), [
-            "[1] paragraph: a", "  | [9] heading 1: x", "  | ! skipped: y",
-            "[2] table, 1 rows", r'  row 1: ["b\", \"c\n[8] z\nq"]'])
+            "[1] paragraph: a", r"  | \[9\] heading 1: x", "  | ! skipped: y",
+            "[2] table, 1 rows", r'  row 1: ["b\", \"c\n\\[8\\] z\nq"]'])
+
+    def test_document_text_cannot_pass_for_a_mark(self):
+        for text, listed in (("old]APPROVED[deleted: x", r"old\]APPROVED\[deleted: x"), ("a\\]b", r"a\\\]b"),
+                             ("[picture skipped]", r"\[picture skipped\]"), ("[deleted: x]", r"\[deleted: x\]")):
+            deleted = f"<w:p><w:del><w:r><w:delText>{text}</w:delText></w:r></w:del></w:p>"
+            self.assertEqual(self.lines(deleted)[1:], [f"[1] paragraph: [deleted: {listed}]"])
+            self.assertEqual(self.lines(para(text)), [f"[1] paragraph: {listed}"])
+            row = self.lines(table([cell(para(text))]))[-1]
+            self.assertEqual(json.loads(row.removeprefix("  row 1: ")), [listed])
+
+    def test_text_around_xml_comments_and_instructions_kept(self):
+        for inner in ("before<?x y?>after", "before<!-- c -->after", "<!--c-->be<?x?><!--c-->fore<?x?>after<?x?>"):
+            self.assertEqual(self.lines(f"<w:p><w:r><w:t>{inner}</w:t></w:r></w:p>"), ["[1] paragraph: beforeafter"])
+            self.assertEqual(self.lines(f"<w:p><w:del><w:r><w:delText>{inner}</w:delText></w:r></w:del></w:p>")[1:],
+                             ["[1] paragraph: [deleted: beforeafter]"])
+        self.assertEqual(self.lines("<w:p><w:r><w:t>a<x:new>b</x:new><!--c-->[</w:t></w:r></w:p>"),
+                         ["! skipped: other content 1", r"[1] paragraph: a[other content skipped]\["])
 
     def test_links_fields_tabs_and_xml_comments(self):
         inner = ("<w:p><!-- note --><w:hyperlink>" + run("link") + "</w:hyperlink><w:r><w:tab/></w:r><w:r>"
                  '<w:fldChar/><w:instrText>PAGE</w:instrText></w:r><w:fldSimple>' + run("3") + "</w:fldSimple></w:p>")
-        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
-        doc = document("")
-        doc.element.body = ET.fromstring(f"<w:body {SPACES}>{inner}</w:body>", parser)
-        self.assertEqual(list_docx(doc).text, "[1] paragraph: link\t3")
+        self.assertEqual(self.lines(inner), ["[1] paragraph: link\t3"])
 
     def test_table_inside_a_cell_named(self):
         self.assertEqual(self.lines(table([cell(para("a") + table([cell(para("b"))]))])), [

@@ -4,6 +4,7 @@ Pure: no library import, no file, no network, no log. The caller hands in the op
 python-docx returns); only document.element.body and document.styles.element are read, nothing is changed.
 
 list_docx(document) returns Listing or Refused(reason) and never raises. Listing.text looks like this:
+  ! marks in [ ] are the reader's; document text is written with \\\\ for \\, \\[ for [ and \\] for ]
   ! tracked changes: 2 (inserted and deleted text is marked in place)
   ! skipped: picture 1
   [1] title: Rapor
@@ -17,7 +18,9 @@ list_docx(document) returns Listing or Refused(reason) and never raises. Listing
     row 2: ["Ali", "90"]
 Every paragraph and table of the body gets the next number, in document order, also when it is empty or sits
 in a content control. A line that starts with "!" or "[" is always written here: line breaks of the document
-are indented and table cells are JSON strings, so document text cannot pass for a line of its own.
+are indented and table cells are JSON strings, so document text cannot pass for a line of its own. A square
+bracket without a backslash is always written here too (LEGEND, the first line, says so; in a table cell that
+holds for the decoded JSON string), so document text cannot pass for a mark either.
 What is not listed as text is named: in its place in square brackets and with its count at the top.
 """
 
@@ -25,15 +28,21 @@ import json
 import re
 from dataclasses import dataclass
 
-MAX_CHARS = 500_000  # characters of the whole answer
+MAX_CHARS = 500_000  # characters of the whole answer, the lines at the top included
+MAX_STYLE_NAME = 256  # characters of a style name that are looked at
+MAX_FORM_STEPS = 4  # AlternateContent inside AlternateContent that is opened to choose a form
 MAX_STYLE_STEPS = 20  # styles followed from one style to the one it is based on; also ends a circle
 
 BAD_DOCUMENT = "bad_input:document"
 TOO_MUCH_TEXT = "too_much_text"
 READ_FAILED = "read_failed"
 
+LEGEND = "! marks in [ ] are the reader's; document text is written with \\\\ for \\, \\[ for [ and \\] for ]"
+
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_W14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_ALTERNATE = _MC + "AlternateContent"
 _PICTURE = "{http://schemas.openxmlformats.org/drawingml/2006/picture}pic"
 _IMAGE = "{urn:schemas-microsoft-com:vml}imagedata"
 _CHARTS = ("{http://schemas.openxmlformats.org/drawingml/2006/chart}chart",
@@ -51,9 +60,11 @@ _ID = _W + "id"
 _WRAPPERS = _w("sdt sdtContent customXml smartTag hyperlink fldSimple bdo dir")
 _TRACKED = _w("ins del moveFrom moveTo rPrChange pPrChange sectPrChange tblPrChange tblPrExChange tblGridChange "
               "trPrChange tcPrChange numberingChange cellIns cellDel cellMerge "
-              "customXmlInsRangeStart customXmlDelRangeStart customXmlMoveFromRangeStart customXmlMoveToRangeStart")
+              "customXmlInsRangeStart customXmlDelRangeStart customXmlMoveFromRangeStart customXmlMoveToRangeStart"
+              ) | {_W14 + "conflictIns", _W14 + "conflictDel"}
 _COMMENTS = _w("commentRangeStart commentReference")
 _MARGINS = _w("headerReference footerReference")
+_MERGED = _w("gridSpan vMerge")
 # carries no text of its own; what matters in it (tracked changes, comments, headers) is counted by _survey
 _SILENT = _w("pPr rPr tblPr tblPrEx tblGrid trPr tcPr sectPr sdtPr sdtEndPr customXmlPr smartTagPr fldData "
              "bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd "
@@ -62,9 +73,16 @@ _SILENT = _w("pPr rPr tblPr tblPrEx tblGrid trPr tcPr sectPr sdtPr sdtEndPr cust
              "customXmlMoveFromRangeStart customXmlMoveFromRangeEnd customXmlMoveToRangeStart "
              "customXmlMoveToRangeEnd fldChar instrText delInstrText softHyphen lastRenderedPageBreak")
 _CHARS = {_W + "tab": "\t", _W + "ptab": "\t", _W + "br": "\n", _W + "cr": "\n", _W + "noBreakHyphen": "-"}
-_MARKED = {_W + "ins": "inserted", _W + "moveTo": "inserted", _W + "del": "deleted", _W + "moveFrom": "deleted"}
+_MARKED = {_W + "ins": "inserted", _W + "moveTo": "inserted", _W + "del": "deleted", _W + "moveFrom": "deleted",
+           _W14 + "conflictIns": "inserted", _W14 + "conflictDel": "deleted"}
 _NOTES = {_W + "footnoteReference": "footnote", _W + "endnoteReference": "endnote", _W + "object": "embedded object",
           **dict.fromkeys(_FORMULAS, "formula")}
+_DRAWN = {_PICTURE: "picture", _IMAGE: "picture", **dict.fromkeys(_CHARTS, "chart"), _W + "txbxContent": "text box"}
+# what the reader lists or names by its kind when it meets it, and all it knows: also what it only counts or passes over
+_LISTED = _w("p tbl tr tc r t delText drawing pict").union(_CHARS, _MARKED, _NOTES)
+_KNOWN = _LISTED.union(_DRAWN, _TRACKED, _COMMENTS, _MARGINS, _MERGED, _SILENT)
+_UNSEEN = ("Comment", "ProcessingInstruction")  # the functions both XML libraries give as the tag of such a node
+_ESCAPES = str.maketrans({"\\": "\\\\", "[": "\\[", "]": "\\]"})
 _DIGITS = {str(number): number for number in range(9)}
 _HEADING = re.compile("heading ([1-9])")
 _BREAKS = re.compile("\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
@@ -86,6 +104,55 @@ class _TooMuch(Exception):
     pass
 
 
+def _forms(alternate):
+    return [form for tag in ("Choice", "Fallback") for form in alternate if form.tag == _MC + tag]
+
+
+def _holds(form, content, anywhere):
+    """Whether the form has one of `content` as its content (in wrappers too) or one of `anywhere` at any depth.
+
+    An AlternateContent nested too far counts as one unopened, so nesting does not multiply the work.
+    """
+    waiting = [(form, 0, True)]
+    while waiting:
+        parent, level, top = waiting.pop()
+        for child in parent:
+            if child.tag in anywhere or top and child.tag in content:
+                return True
+            if child.tag == _ALTERNATE:
+                if level == MAX_FORM_STEPS:
+                    return True
+                waiting += [(inner, level + 1, top) for inner in _forms(child)]
+            else:
+                waiting.append((child, level, top and child.tag in _WRAPPERS))
+    return False
+
+
+def _form(alternate):
+    """AlternateContent holds the same content in several forms: the one to read, None when all are unknown.
+
+    What can be listed goes before what is only counted or passed over: a form of bare marks never hides text.
+    A picture, chart or text box is counted at any depth, so it is looked for at any depth from the start.
+    """
+    forms = _forms(alternate)
+    return next((form for content, anywhere in ((_LISTED, _DRAWN), ((), _LISTED), ((), _KNOWN))
+                 for form in forms if _holds(form, content, anywhere)), None)
+
+
+def _everything(parent):
+    """Every element below parent in no special order; of an AlternateContent only the form _children takes."""
+    waiting = list(parent)
+    while waiting:
+        element = waiting.pop()
+        if element.tag == _ALTERNATE:
+            element = _form(element)
+            if element is None:
+                continue
+        else:
+            yield element
+        waiting.extend(element)
+
+
 def _children(parent):
     """The child elements in order; wrappers (content controls, links) are replaced by what they hold."""
     for child in parent:
@@ -94,12 +161,9 @@ def _children(parent):
             continue
         if tag in _WRAPPERS:
             yield from _children(child)
-        elif tag == _MC + "AlternateContent":  # the same content twice: the first form is enough
-            for form in child:
-                if form.tag in (_MC + "Choice", _MC + "Fallback"):
-                    yield from _children(form)
-                    break
-        else:
+        elif tag == _ALTERNATE and (form := _form(child)) is not None:
+            yield from _children(form)
+        else:  # also an AlternateContent of unknown forms: the caller names it as other content
             yield child
 
 
@@ -115,7 +179,13 @@ class _Styles:
         self.known = {}
         for style in root.findall(_W + "style"):
             name = style.get(_W + "styleId")
-            self.by_id[name] = style
+            title = (_value(style, _W + "name") or "")[:MAX_STYLE_NAME].lower()
+            match = _HEADING.fullmatch(title)
+            props = style.find(_W + "pPr")
+            outline = _value(props, _W + "outlineLvl")
+            if outline is None:
+                outline = str(int(match[1]) - 1) if match else "title" if title == "title" else None
+            self.by_id[name] = outline, _list_level(props), _value(style, _W + "basedOn")
             if style.get(_W + "type") == "paragraph" and style.get(_W + "default") in ("1", "true", "on"):
                 self.default = name
 
@@ -129,19 +199,11 @@ class _Styles:
     def _follow(self, name):
         outline = level = None
         for _ in range(MAX_STYLE_STEPS):
-            style = self.by_id.get(name)
-            if style is None:
+            if name not in self.by_id:
                 break
-            props = style.find(_W + "pPr")
-            if outline is None:
-                outline = _value(props, _W + "outlineLvl")
-            if outline is None:
-                title = (_value(style, _W + "name") or "").lower()
-                match = _HEADING.fullmatch(title)
-                outline = str(int(match[1]) - 1) if match else "title" if title == "title" else None
-            if level is None:
-                level = _list_level(props)
-            name = _value(style, _W + "basedOn")
+            own_outline, own_level, name = self.by_id[name]
+            outline = own_outline if outline is None else outline
+            level = own_level if level is None else level
         return -1 if outline == "title" else _DIGITS.get(outline), level
 
 
@@ -159,7 +221,7 @@ class _Reader:
     def __init__(self, styles):
         self.styles = styles
         self.lines = []
-        self.size = 0
+        self.size = -1  # of the joined lines: a line break less than there are lines
         self.blocks = 0
         self.skipped = {}
 
@@ -214,7 +276,7 @@ class _Reader:
         if tag == _W + "r":
             return self.inline(child)
         if tag in (_W + "t", _W + "delText"):
-            return child.text or ""
+            return self.text(child)
         if tag in _CHARS:
             return _CHARS[tag]
         if tag in _MARKED:
@@ -226,15 +288,17 @@ class _Reader:
             return self.drawing(child)
         return self.skip(_NOTES.get(tag, "other content"))
 
+    def text(self, element):
+        parts = [(element.text or "").translate(_ESCAPES)]
+        for child in element:
+            if getattr(child.tag, "__name__", None) not in _UNSEEN:  # an element or an entity: not text we can read
+                parts.append(self.skip("other content"))
+            parts.append((child.tail or "").translate(_ESCAPES))
+        return "".join(parts)
+
     def drawing(self, element):
-        tags = {part.tag for part in element.iter()}
-        found = []
-        if _PICTURE in tags or _IMAGE in tags:
-            found.append("picture")
-        if not tags.isdisjoint(_CHARTS):
-            found.append("chart")
-        if _W + "txbxContent" in tags:
-            found.append("text box")
+        found = [_DRAWN[part.tag] for part in _everything(element) if part.tag in _DRAWN]
+        found.sort(key=("picture", "chart", "text box").index)
         return "".join(self.skip(what) for what in found or ["drawing"])
 
     def table(self, element):
@@ -253,8 +317,8 @@ class _Reader:
                 elif child.tag not in _SILENT:
                     self.skip("other content")
             props = row.find(_W + "trPr")
-            mark = "".join(f" ({word})" for name, word in (("ins", "inserted"), ("del", "deleted"))
-                           if props is not None and props.find(_W + name) is not None)
+            words = {_MARKED[prop.tag] for prop in _children(() if props is None else props) if prop.tag in _MARKED}
+            mark = "".join(f" ({word})" for word in sorted(words, reverse=True))
             self.add(f"  row {number}{mark}: " + json.dumps(cells, ensure_ascii=False))
 
     def cell(self, element):
@@ -270,10 +334,10 @@ class _Reader:
 
 
 def _survey(body):
-    """Counts of what can sit anywhere in the body: (tracked changes, comments, headers and footers, merged cells)."""
+    """Counts of what can sit anywhere in what is read: (tracked changes, comments, headers and footers, merged cells)."""
     tracked = margins = merged = 0
     comments = set()
-    for element in body.iter():
+    for element in _everything(body):
         tag = element.tag
         if tag in _TRACKED:
             tracked += 1
@@ -281,7 +345,7 @@ def _survey(body):
             comments.add(element.get(_ID))
         elif tag in _MARGINS:
             margins += 1
-        elif tag == _W + "gridSpan" or tag == _W + "vMerge":
+        elif tag in _MERGED:
             merged += 1
     return tracked, len(comments), margins, merged
 
@@ -294,7 +358,7 @@ def _list(document):
     reader.body(body)
     tracked, comments, margins, merged = _survey(body)
     notes = []
-    head = []
+    head = [LEGEND]
     for what, count, hint in (
         ("tracked changes", tracked, "inserted and deleted text is marked in place"),
         ("comments", comments, "their text is not listed"),
@@ -307,7 +371,10 @@ def _list(document):
     if reader.skipped:
         notes += reader.skipped.items()
         head.append("! skipped: " + ", ".join(f"{what} {count}" for what, count in reader.skipped.items()))
-    return Listing("\n".join(head + reader.lines), reader.blocks, tuple(notes))
+    text = "\n".join(head + reader.lines)
+    if len(text) > MAX_CHARS:
+        raise _TooMuch
+    return Listing(text, reader.blocks, tuple(notes))
 
 
 def list_docx(document):
