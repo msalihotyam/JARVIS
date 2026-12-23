@@ -8,12 +8,15 @@ of the recorded contract there and moves the run on:
 - examples only a human can check are left: the run waits in ACCEPTING.
 
 NEEDS_INPUT ends the run, also after a restart or a resume. The work stays on the run
-branch, and a correction is a new run with a new approval. The approval is checked on
-every call, before anything else moves. The ledger has no INTEGRATING -> NEEDS_INPUT,
-so a run whose approval ends in INTEGRATING goes to FAILED with the reason.
+branch, and a correction is a new run with a new approval. The approval is checked
+before anything else moves. The ledger has no INTEGRATING -> NEEDS_INPUT, so a run
+whose approval ends in INTEGRATING goes to FAILED with the reason.
 
 An attempt to deliver is claimed in the ledger first, once per run and attempt number.
 The next attempt starts only after the delivery says that this one did not happen.
+While a claim is open the result may be delivered already, so the claim is settled
+first and the approval is not asked: a receipt ends the run in DONE, and without one
+the run stays in INTEGRATING.
 
 Not wired yet. The approval check, the delivery and the notices are injected.
 """
@@ -105,7 +108,8 @@ def finish_run(
     A run that was paused or out of budget before a restart is not resumed here.
     ``repo`` is resolved once; the call uses only that folder, whatever a link in the
     given path points to later. ``scratch`` is an existing folder for the export.
-    ``approval`` returns None only for a valid approval, else the reason.
+    ``approval`` returns None only for a valid approval, else the reason. It is not
+    asked while an earlier delivery is open; that call only looks the delivery up.
     ``deliver`` returns a Refusal only when nothing was delivered; ``delivered``
     looks up an earlier delivery and starts none. Both get the run id, the commit and
     the resolved folder. ``notify`` gets the point, the key, the step and the number the
@@ -190,13 +194,17 @@ class _Call:
             elif missing:
                 problem = "no check in the plan for " + ", ".join(map(_name, missing))
 
-        refused = self._approval(run)
+        claimed, returned = _claims(payloads)
+        # An open claim may be a delivered result, so nothing here may fail the run before it is settled.
+        # _deliver starts no delivery for it: a claim given back since this read changes the version.
+        settle = state is RunState.INTEGRATING and claimed > returned
+        refused = None if settle else self._approval(run)
         if run.state is RunState.INTERRUPTED:
             try:
                 run = self._move(run, state)
             except WorkLedgerError:  # another caller moved or ended it during the approval check
                 return _CHANGED
-        if refused is not None or problem:
+        if not settle and (refused is not None or problem):
             return self._stop(run, refused if refused is not None else problem)
         if run.state is RunState.INTEGRATING:
             # Only the move that entered this INTEGRATING counts; coming back from a hold is no entry.
@@ -263,10 +271,8 @@ class _Call:
         # The claim below takes the next number after this version, so a later move makes it fail.
         if _version(events) != self.version:
             return _CHANGED
-        marks = [mark for mark in (json.loads(event.payload_json).get("delivery") for event in events)
-                 if mark is not None]
-        attempt = marks.count("not_delivered")
-        if marks.count("claimed") > attempt:
+        claimed, attempt = _claims([json.loads(event.payload_json) for event in events])
+        if claimed > attempt:
             receipt = self.delivered(self.run_id, commit, self.root)
         else:
             if not self._mark(run, self.version + 1, "claimed", commit, attempt):
@@ -361,6 +367,12 @@ def _well_formed(answer: object) -> bool:
 
 def _version(events: list[WorkEvent]) -> int:
     return events[-1].seq if events else 0
+
+
+def _claims(payloads: list[dict]) -> tuple[int, int]:
+    """How many deliveries were claimed and how many of them did not happen."""
+    marks = [payload.get("delivery") for payload in payloads]
+    return marks.count("claimed"), marks.count("not_delivered")
 
 
 def _name(item: ContractItem) -> str:

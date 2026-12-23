@@ -637,13 +637,20 @@ class RefusalTests(FinishCase):
         self.ready()
         self.outcome = OSError("gone")
         self.assert_refused("delivery_unknown", self.finish(), RunState.INTEGRATING)
+        self.interrupt()  # the clock is read for the move back, between the check of the folder and the lookup
         repo, retarget = self.behind_a_junction()
-        seen = []
+        seen, todo = [], [retarget]
+
+        def clock():
+            if todo:
+                todo.pop()()
+            return self.now
 
         def delivered(run_id, commit, root):
             seen.append((run_id, commit, root))
             return Delivered(commit, "the place")
-        got = self.finish(repo=repo, approval=lambda *_: retarget(), delivered=delivered)
+        got = self.finish(repo=repo, clock=clock, delivered=delivered)
+        self.assertEqual([], todo)
         self.assertIs(RunState.DONE, got.state)
         self.assertEqual([("r", self.commit, str(self.repo))], seen)
 
@@ -797,8 +804,8 @@ class RefusalTests(FinishCase):
 
 
 class DeliveryTests(FinishCase):
-    def test_crash_after_delivery_delivers_once(self):
-        self.ready()
+    def deliver_without_done(self):
+        """The delivery succeeds and the DONE write fails, so its claim stays open."""
         real = self.memory.append_work_run_at
 
         def crash(run, **given):
@@ -808,9 +815,102 @@ class DeliveryTests(FinishCase):
         with mock.patch.object(self.memory, "append_work_run_at", side_effect=crash):
             self.assertEqual("unavailable", self.finish().code)
         self.assertIs(RunState.INTEGRATING, self.state())
+        self.assertEqual([("r", self.commit)], self.deliveries)
+
+    def mark(self, mark):
+        """What another caller of the finish step records about its delivery."""
+        payload = json.dumps({"delivery": mark, "commit": self.commit, "attempt": 0},
+                             sort_keys=True, separators=(",", ":"))
+        self.memory.append_work_event(
+            WorkEvent("r", self.memory.work_events("r")[-1].seq + 1, EventKind.PROGRESS, self.now, None, payload),
+            idempotency_key=f"finish:r:0:{mark}")
+
+    def expire(self):
+        self.now = NOW + 49 * HOUR
+        self.assertIn("expired", self.approval("r", self.now))
+
+    def test_crash_after_delivery_delivers_once(self):
+        self.ready()
+        self.deliver_without_done()
         self.interrupt()
         self.assertIs(RunState.DONE, self.finish().state)
         self.assertEqual([("r", self.commit)], self.deliveries)
+
+    def test_delivered_result_is_done_after_the_approval_expired(self):
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                self.setUp()
+                self.ready()
+                self.deliver_without_done()
+                if restarted:
+                    self.interrupt()
+                self.expire()
+                self.assertEqual(Finished(RunState.DONE, commit=self.commit), self.finish())
+                self.assertEqual([("r", self.commit)], self.deliveries)
+                self.assertEqual("the place", self.payloads()[-2]["delivered_to"])
+                self.assertEqual("done", self.points()[-1])
+                self.assertNotIn("failed", self.points())
+
+    def test_open_claim_without_a_receipt_stays_open_after_the_approval_expired(self):
+        lost = mock.Mock(side_effect=OSError("gone"))
+        for restarted in (False, True):
+            for delivered, code in ((lambda *_: None, "delivery_unknown"), (lost, "unavailable"),
+                                    (lambda *_: Delivered("0" * 40, "x"), "delivery_unknown")):
+                with self.subTest(restarted=restarted, code=code):
+                    self.setUp()
+                    self.ready()
+                    self.outcome = OSError("gone")
+                    self.assert_refused("delivery_unknown", self.finish(), RunState.INTEGRATING)
+                    self.outcome = None
+                    if restarted:
+                        self.interrupt()
+                    self.expire()
+                    for _ in range(2):
+                        self.assert_refused(code, self.finish(delivered=delivered), RunState.INTEGRATING)
+                    self.assertEqual(1, len(self.deliveries))
+                    self.assertEqual(["interrupted"] if restarted else [], self.points())
+                    found = Delivered(self.commit, "the place")
+                    self.assertIs(RunState.DONE, self.finish(delivered=lambda *_: found).state)
+
+    def test_open_claim_is_settled_before_a_missing_contract_ends_the_run(self):
+        self.ready(ProjectBrief(goal="track expenses"), to=RunState.INTEGRATING)
+        self.mark("claimed")
+        asked = mock.Mock(return_value="")
+        self.assert_refused("delivery_unknown", self.finish(approval=asked), RunState.INTEGRATING)
+        found = Delivered(self.commit, "the place")
+        self.assertIs(RunState.DONE, self.finish(approval=asked, delivered=lambda *_: found).state)
+        asked.assert_not_called()
+        self.assertEqual([], self.deliveries)
+
+    def test_claim_that_was_given_back_does_not_pass_an_expired_approval(self):
+        self.ready()
+        self.outcome = Refusal("full", "no space")
+        self.assert_refused("not_delivered", self.finish(), RunState.INTEGRATING)
+        self.outcome = None
+        self.expire()
+        got = self.finish()
+        self.assertIs(RunState.FAILED, got.state)
+        self.assertIn("expired", got.reason)
+        self.assertEqual(1, len(self.deliveries))
+
+    def test_claim_given_back_during_the_call_starts_no_delivery(self):
+        self.ready()
+        self.outcome = OSError("gone")
+        self.assert_refused("delivery_unknown", self.finish(), RunState.INTEGRATING)
+        self.outcome = None
+        self.expire()
+        real, waiting = self.memory.latest_work_run, [True]
+
+        def latest(run_id):
+            if waiting:  # the first caller learns now that nothing was delivered
+                waiting.pop()
+                self.mark("not_delivered")
+            return real(run_id)
+        with mock.patch.object(self.memory, "latest_work_run", side_effect=latest):
+            self.assert_refused("wrong_state", self.finish(), RunState.INTEGRATING)
+        self.assertEqual(1, len(self.deliveries))
+        self.assertIs(RunState.FAILED, self.finish().state)
+        self.assertEqual(1, len(self.deliveries))
 
     def test_failed_delivery_is_not_done(self):
         self.ready()
