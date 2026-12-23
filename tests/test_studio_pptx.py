@@ -494,6 +494,61 @@ class FakeLibraryRenderTests(unittest.TestCase):
         # twelve columns hold 4 characters a line, so 20 characters take 5 lines
         self.assertEqual([len(t.cells) for _, t in self.tables([["x" * 20] * 12] * 6, False)], [3, 3])
 
+    def line_count(self, cell, columns):
+        """Lines counted for a row of equal cells, from its planned height."""
+        height = studio_pptx._row_height([cell] * columns, (9144000 - 914400) // columns)
+        return (height - 914400 * 2 // 5) // (914400 * 3 // 10) + 1
+
+    def test_neg_long_words_past_the_slide_are_refused(self):
+        words = ("memnuniyeti development ve management memnuniyeti management management memnuniyeti "
+                 "management management management")
+        for name, cell, columns in (
+            ("words at 6 columns", words, 6),
+            ("words at 12 columns", " ".join(["bcdef"] * 10), 12),
+            ("hyphens at 6 columns", "-".join(["abcde"] * 19), 6),
+            ("wide letters at 12 columns", "Wa" * 19, 12),
+            ("emoji at 12 columns", "\U0001f600" * 19, 12),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.render(deck(table([[cell] * columns]))), bad("slide 1 row 1 too tall"))
+
+    def test_long_words_page_by_their_real_lines(self):
+        # 6 columns hold 9 characters a line: three words of 6 take 3 lines, so 5 rows fill a slide
+        for cell in ("abcdef ghijkl abcdef", "abcdef-ghijkl-abcdef", "abcdef/ghijkl/abcdef"):
+            for header in (False, True):
+                with self.subTest(cell=cell, header=header):
+                    out = self.tables([["h"] * 6] * header + [[cell] * 6] * 12, header)
+                    self.assertEqual([len(t.cells) - header for _, t in out], [5, 5, 2])
+
+    def test_lines_of_a_cell(self):
+        for cell, columns, lines in (
+            ("", 12, 1),
+            ("abcd abcd abcd", 12, 3),  # the space after a full line takes no line
+            ("a abcd", 12, 2),
+            ("abcde", 12, 2),
+            ("a abcde", 12, 3),  # a word wider than a line starts on a new one
+            ("abcdef f", 12, 2),  # its rest shares a line with the next word
+            ("WaWaW", 12, 3),  # a wide letter is not cut in two
+            ("-".join(["abcde"] * 10), 6, 10),
+            ("\u2013".join(["abcde"] * 10), 6, 10),
+            ("ab-cd ab-cd", 6, 2),
+            ("\u6f22\u6f22abc\u6f22", 12, 3),  # a Latin word between East Asian characters moves whole
+            ("m\u00fc\u015fteri memnuniyeti", 6, 3),
+            ("abcdefg:hijk", 6, 2),
+            ("-oboe,\u011fnmha", 6, 3),  # more lines when the comma is no place to break
+            ("abc/defghijk", 6, 2),
+            ("a b-cdef", 12, 3),
+            ("-ab/cdef", 12, 3),  # more lines when the slash is no place to break
+            ("/ab:cdef", 12, 3),  # more lines when the slash is one and the colon is not
+            ("\u6f22abcd\u6f22", 12, 3),
+            ("\U0001f600\U0001f600a", 12, 3),  # an emoji is wider than two characters
+            (" " * 40, 6, 5),
+            ("\t" * 2, 6, 2),
+            ("a\n\nb", 6, 3),
+        ):
+            with self.subTest(cell=ascii(cell), columns=columns):
+                self.assertEqual(self.line_count(cell, columns), lines)
+
     def test_neg_row_higher_than_a_page_is_refused(self):
         tall, most = "x\n" * 200, "\n".join("x" * 18)  # 18 lines = 5.5 inches, the most that fits
         self.assertEqual(self.render(deck(bullets(), table([["a"], [tall]]))), bad("slide 2 row 2 too tall"))

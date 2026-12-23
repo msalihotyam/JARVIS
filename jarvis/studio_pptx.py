@@ -9,7 +9,6 @@ Text goes in as plain runs, so no links, media, macros, notes or embedded object
 import datetime
 import io
 import re
-import textwrap
 import zipfile
 
 from jarvis import studio_deps
@@ -46,8 +45,22 @@ CHAR_WIDTH = EMU_PER_INCH * 11 // 80  # 18 pt x 0.55
 
 # characters XML 1.0 cannot carry (tab, LF and CR are not in it)
 _XML_INVALID = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\ud800-\\udfff\\ufffe\\uffff]")
-# closed list of the characters at most CHAR_WIDTH wide; every other one counts as two
-_WIDE = re.compile("[^ -$'-?\\[-ln-vx-~\\t\u00e7\u011f\u0131\u00f6\u015f\u00fc]")
+# closed lists of the characters at most one and at most two CHAR_WIDTH wide (Calibri, bold too); any other
+# one (emoji, symbols, rare scripts) counts as four
+_ONE = re.compile("[ -$'-?\\[-ln-vx-~\u00e7\u011f\u0131\u00f6\u015f\u00fc]")
+_TWO = re.compile("[\\x20-\u017f\u0386-\u045f\u2010-\u2026\u20ac\u20ba\u3000-\u302f\u3041-\u30ff\u4e00-\u9fff\uac00-\ud7a3]")
+_TAB = " " * 8
+_WORD = re.compile(" |[^ ]+")
+# where a word wider than a line may break: around each East Asian character and after a hyphen; after a
+# slash or any other sign it is not certain, and fewer places can mean more lines, so each rule is counted
+_PIECES = [
+    re.compile("[\u2e80-\U0010ffff]|" + rule)
+    for rule in (
+        "[^\\-\u2e80-\U0010ffff]*-|[^\\-\u2e80-\U0010ffff]+",
+        "[^\\-/\u2e80-\U0010ffff]*[\\-/]|[^\\-/\u2e80-\U0010ffff]+",
+        "[^\\W\u2e80-\U0010ffff]+\\W?|\\W",
+    )
+]
 _LINE_BREAK = re.compile("[\\n\\x85\\u2028\\u2029]")
 
 _KEYS = {
@@ -143,19 +156,42 @@ def _validate(deck):
     return title, subtitle, [_slide(slide, budget) for slide in slides]
 
 
+def _width(char):
+    """Upper bound of the character's width in CHAR_WIDTH units."""
+    return 1 if _ONE.match(char) else 2 if _TWO.match(char) else 4
+
+
+def _lines(text, fit, pieces):
+    """Lines the text takes at fit units a line, with a long word broken by the pieces rule.
+
+    A word that does not fit in the rest of a line moves down whole; only one wider than a line is cut.
+    """
+    lines, used, before = 1, 0, " "
+    for word in _WORD.findall(text.replace("\t", _TAB)):
+        if word == " " and before != " ":
+            used += 1  # the space after a word hangs over the edge
+        else:
+            wide = sum(map(_width, word)) > fit
+            if wide and used:
+                lines, used = lines + 1, 0
+            for piece in pieces.findall(word) if wide else [word]:
+                sizes = [_width(char) for char in piece]
+                if used and used + sum(sizes) > fit:
+                    lines, used = lines + 1, 0
+                for size in sizes:
+                    if used + size > fit:
+                        lines, used = lines + 1, 0
+                    used += size
+        before = word
+    return lines
+
+
 def _row_height(row, column):
     """Height the row grows to: that of its cell with the most lines."""
-    # characters per line = (column width - side margins) / (font size x 0.55); wide characters count twice
-    fit = (column - CELL_SIDES) // CHAR_WIDTH
-    most = 1
-    for cell in row:
-        lines = 0
-        for line in _LINE_BREAK.split(cell):
-            wrapped = textwrap.wrap(
-                _WIDE.sub("MM", line), fit, replace_whitespace=False, drop_whitespace=False, break_on_hyphens=False
-            )
-            lines += len(wrapped) or 1
-        most = max(most, lines)
+    fit = (column - CELL_SIDES) // CHAR_WIDTH  # 4 at 12 columns, so every character fits on a line
+    most = max(
+        sum(max(_lines(line, fit, pieces) for pieces in _PIECES) for line in _LINE_BREAK.split(cell)) for cell in row
+    )
     return ROW_HEIGHT + (most - 1) * LINE_HEIGHT
 
 
