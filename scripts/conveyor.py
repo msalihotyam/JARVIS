@@ -9958,7 +9958,9 @@ class Conveyor:
             st["tried"] = self.now()
             sha = url = None
             self.push_paths = []  # filled by push_checks' diff; never a previous approval's range
-            self.push_facts = None  # N6: what push_checks judged this candidate by, set when it passes
+            # N6: the stop flags push_deferred just let pass; push_checks adds what it judged by when it passes
+            self.push_facts = {"pause": (self.base / "PAUSE").exists(),
+                               "breaker": bool(self.breaker or ap is None or ap.get("breaker"))}
             try:
                 why, sha, url = self.push_checks(f.name, lanes)
                 if why is None and sha != f.name[5:45]:
@@ -10131,7 +10133,11 @@ class Conveyor:
         state, url, why = self.ci_runs(branch, sha)
         if state != "success":
             return why, sha, None
-        self.push_facts = {"sha": sha, "main": om, "ci": branch[3:], "train": tid or "", "state": state, "url": url}
+        self.push_facts = {  # ci_branch: the one in the lane's own CI record for this sha, None without one
+            **(getattr(self, "push_facts", None) or {}), "sha": sha, "main": om, "ci": branch[3:],
+            "train": tid or "", "state": state, "url": url, "ci_scope": "stacked" if late else "alone",
+            "ci_branch": next((x["ci"].get("branch") for n, x in lanes.items()
+                               if n == (tid or n) and (x.get("ci") or {}).get("sha") == sha), None)}
         return None, sha, url
 
     def ci_runs(self, branch, sha):

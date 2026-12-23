@@ -43,6 +43,9 @@ Here only:
 There only:
 - the approval file and its folder are no links (this module reads no file)
 - local main holds the candidate, and the local fast-forward before the push
+
+Before N6 may push (CDX-N6PUSHFACTS1R2):
+- F9: a CI branch name git would not take passes when both sides name it: validate the ref name
 """
 # pyright: strict
 
@@ -148,6 +151,8 @@ def facts_refusal(facts: object, ci: str) -> tuple[str | None, str]:
     if type(facts) is not dict:
         return "facts are missing or not a dict", ""
     given = dict(cast("dict[object, object]", facts))
+    if any(type(key) is not str for key in given):
+        return "facts: a key the gate does not know", ""
     for key in FACT_KEYS:
         if key not in given:
             return f"facts: {key} is missing", ""

@@ -189,7 +189,7 @@ def _ci_row(row: object) -> dict[str, Any] | None:
     if copy is None:
         return _row(row, CI_ROW_KEYS)
     names = copy.pop("check_names")
-    if type(names) is not list or any(type(name) is not str for name in cast(list[object], names)):
+    if type(names) is not list or any(type(name) is not str for name in list(cast(list[object], names))):
         return None
     return copy
 

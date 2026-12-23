@@ -29,6 +29,13 @@ a process that ended in the middle. ``act`` then reads remote main and pushes
 nothing: the sha is there, ``pushed``; it is not, the claim is freed and a later
 call may try again; not readable, the claim stays. Another live process looks
 the same from here, so who wires this runs ``act`` in one process at a time.
+
+Before N6 may push (decision of 23 Dec 2026, series N6PUSHFACTS1; findings of CDX-N6PUSHFACTS1R2):
+
+- F1: a claim another live process holds looks abandoned and could be freed: keep one process, or record its owner.
+- F2: a settled claim is remembered only in this process, so a later one says ``pushed`` again: record it as done.
+- F6: merge-base peels an annotated tag, so a tag's sha could be reported as ``pushed``: require a commit object.
+- F7: a shallow source could answer 1 for a sha that landed and free its claim: refuse a shallow source.
 """
 
 from __future__ import annotations
@@ -364,11 +371,12 @@ def _on_remote_main(git: Git, repo: object, remote: object, sha: str) -> bool:
     if not isinstance(repo, Path) or not repo.is_absolute() or not isinstance(remote, Path) \
             or not remote.is_absolute() or str(remote).replace("\\", "/").startswith("//"):
         raise GitUnavailable("repo and remote must be absolute local paths")
-    if git(repo, "fetch", "--no-tags", str(remote), "refs/heads/main")[0] != 0:
+    rc = git(repo, "fetch", "--no-tags", str(remote), "refs/heads/main")[0]
+    if type(rc) is not int or rc != 0:
         raise GitUnavailable("fetch failed")
     rc, out = git(repo, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}")
     main = out.strip()
-    if rc != 0 or not _SHA_RE.fullmatch(main):
+    if type(rc) is not int or rc != 0 or not _SHA_RE.fullmatch(main):
         raise GitUnavailable("no remote main")
     rc = git(repo, "merge-base", "--is-ancestor", sha, main)[0]
     if type(rc) is not int or rc not in (0, 1):

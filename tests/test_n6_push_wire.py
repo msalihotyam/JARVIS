@@ -31,6 +31,8 @@ PUSH = ["git", "push", "origin", f"{MAIN}:refs/heads/main"]
 PASS, REFUSED = ({"sha": MAIN, "status": x} for x in ("pass", "refused"))
 TRAIN = "INT-TRAIN7"
 URL = "https://github.com/x/y/actions/runs/1"
+HANDED = {"sha": MAIN, "main": ORIGIN, "ci": "p2b", "train": TRAIN, "state": "success", "url": URL,
+          "pause": False, "breaker": False, "ci_scope": "alone", "ci_branch": "ci/p2b"}  # what the gate judged by
 
 
 def answer_facts(git, committed, subject="docs: README"):
@@ -298,13 +300,14 @@ class PushWireTests(tc.Base):
         self.assertEqual([p.name for p in self.n6.iterdir()], ["ffpush"])  # no staging folder is left
 
     def test_neg_paused_open_breaker_or_stacked_never_reaches_the_receipt(self):
-        """The three facts the gate has no key for: it hands nothing over while one of them is against the push."""
+        """The gate hands over the values it judged by, and nothing while one of them is against the push."""
         def pause():
             (self.base / "PAUSE").write_text("", encoding="utf-8")
 
         def breaker():
-            (self.base / "autopilot.json").write_text(json.dumps({"breaker": {"reason": "x", "since": self.t}}),
-                                                      encoding="utf-8")
+            (self.base / "autopilot.json").write_text(
+                json.dumps({"since": self.t, "breaker": {"reason": "x", "since": self.t}}), encoding="utf-8")
+            self.assertEqual(self.c.auto_state()["breaker"]["reason"], "x")  # CDX F12: read, so the breaker holds the push
 
         def stacked():
             path = self.base / "lanes.json"
@@ -323,12 +326,27 @@ class PushWireTests(tc.Base):
                 self.c.push_gate()
                 if name == "clear":
                     left.assert_called_once()
+                    self.assertEqual(left.call_args.args[4], HANDED)
                     self.assertEqual(self.git.pushes(), [PUSH])
                     continue
                 left.assert_not_called()
                 self.assertEqual((self.git.pushes(), self.receipt()), ([], None))
                 blocked = [e["reason"] for e in self.events() if e["event"] == "push_blocked"]
                 self.assertEqual(blocked, [f"stacked on INT1 {tc.SHA_A[:7]} whose CI is pending"] if name == "stacked" else [])
+
+    def test_neg_no_receipt_without_the_lanes_own_branch(self):  # CDX F4
+        """The approval names a branch the lane never recorded: the push goes as before, the receipt states no such fact."""
+        own = {"sha": MAIN, "state": "success"}
+        for name, lanes in (("no branch", {TRAIN: own}), ("branch is not text", {TRAIN: {**own, "branch": 1}}),
+                            ("another lane's record", {TRAIN: own, "INT1": {**own, "branch": "ci/p2b"}})):
+            with self.subTest(name):
+                self.again()
+                (self.base / "lanes.json").write_text(json.dumps({lane: {"id": "", "name": lane, "status": "DONE", "finished": True, "ci": ci}
+                                                                  for lane, ci in lanes.items()}), encoding="utf-8")
+                self.approve()
+                self.c.push_gate()
+                self.assertEqual((self.git.pushes(), self.receipt()), ([PUSH], None))
+                self.assertEqual(self.reasons(), ["NoReceipt: facts: ci_branch is not the branch key 1 names"])
 
     def test_import_root_is_added_once(self):
         root = str(conveyor.ROOT)
@@ -405,7 +423,7 @@ class PushFactsTests(tc.Base):
         self.key = conveyor.write_key1(self.root / "build" / "approvals", MAIN, "ci/p2b", "INT1", "conveyor", ("ci",),
                                        now=self.t - 60)
         self.manifest = manifest(self.root, "AUTHOR1", "AUTHOR2")
-        self.gate = {"sha": MAIN, "main": ORIGIN, "ci": "p2b", "train": TRAIN, "state": "success", "url": URL}
+        self.gate = dict(HANDED)
 
     def leave(self, gate=None, now=None):
         facts.leave_receipt(self.git, self.root, self.key, MAIN, gate or self.gate, now or (lambda: self.t), 60)
@@ -479,6 +497,9 @@ class PushFactsTests(tc.Base):
                            "sha is bytes": {**self.gate, "sha": MAIN.encode()}}.items():
             with self.subTest(name):
                 self.none("no complete facts", gate=gate)
+        for key in ("pause", "breaker", "ci_scope", "ci_branch"):  # CDX F3, F4: nothing here fills one in
+            with self.subTest(missing=key):
+                self.none("no complete facts", gate={k: v for k, v in self.gate.items() if k != key})
         for key, value in {"sha": ORIGIN, "ci": "other", "state": "failure"}.items():
             with self.subTest(key):
                 self.none("another candidate", gate={**self.gate, key: value})
@@ -494,6 +515,14 @@ class PushFactsTests(tc.Base):
             self.ask()
         seen.assert_called_once_with({"train_start": ORIGIN, "pause": False, "breaker": False, "ci_scope": "alone",
                                       "ci_branch": "ci/p2b"}, "ci/p2b")
+        for key, value, why in (
+                ("pause", True, "pause is set"), ("pause", None, "pause is not True or False"),
+                ("breaker", True, "breaker is set"), ("breaker", 0, "breaker is not True or False"),
+                ("ci_scope", "stacked", "ci_scope is stacked"), ("ci_scope", None, "ci_scope is not alone or stacked"),
+                ("ci_branch", None, "ci_branch is not the branch"), ("ci_branch", "ci/other", "ci_branch is not the branch"),
+                ("ci_branch", "p2b", "ci_branch is not the branch")):
+            with self.subTest(key=key, value=value):
+                self.none("^facts: " + why, gate={**self.gate, key: value})
         for start in ("short", ORIGIN[:39], ORIGIN.upper() + "0", ""):
             with self.subTest(start):
                 manifest(self.root, "AUTHOR1", start=start)
