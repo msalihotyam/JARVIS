@@ -1,9 +1,11 @@
 """E7HOME1: jarvis.app_home finds and writes the home marker of a stored copy (temp folders only)."""
+import contextlib
 import json
 import os
 import shutil
 import stat
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -33,6 +35,14 @@ class _Folders(unittest.TestCase):
     def body(self, **change):
         self.raw(json.dumps({"schema": 1, "home": self.main, **change}).encode("utf-8"))
 
+    @contextlib.contextmanager
+    def no_file_access(self):
+        asked = AssertionError("asked")
+        with mock.patch.object(app_home.os, "lstat", side_effect=asked), \
+                mock.patch.object(app_home.os, "stat", side_effect=asked), \
+                mock.patch.object(app_home.os.path, "realpath", side_effect=asked):
+            yield
+
     def names(self):
         return sorted(os.listdir(self.copy))
 
@@ -42,8 +52,7 @@ class FindTests(_Folders):
         self.assertEqual(app_home.find(self.copy if code is None else code), Refused(reason))
 
     def test_no_marker_gives_todays_root(self):
-        today = Path(app_home.__file__).resolve().parents[1]  # jarvis/settings.py PROJECT_ROOT
-        self.assertEqual(app_home.find(today), Home(today, False))
+        self.assertEqual(app_home.find(Path(self.main)), Home(Path(self.main), False))
         self.assertEqual(app_home.find(self.main), Home(Path(self.main), False))
 
     def test_marker_gives_the_named_home(self):
@@ -62,7 +71,7 @@ class FindTests(_Folders):
             "empty": (b"", "marker bad json"),
             "half": (good[:-5], "marker bad json"),
             "not utf-8": (good[:-2] + b"\xff\"}", "marker bad json"),
-            "deep": (b"[" * 4000, None),
+            "deep": (b"[" * 4000, "marker bad json"),
             "bom": (b"\xef\xbb\xbf" + good, "marker bom"),
             "list": (b"[]", "marker keys"),
             "null": (b"null", "marker keys"),
@@ -77,10 +86,7 @@ class FindTests(_Folders):
         for name, (data, reason) in cases.items():
             with self.subTest(name):
                 self.raw(data)
-                got = app_home.find(self.copy)
-                self.assertIs(type(got), Refused)
-                if reason:
-                    self.assertEqual(got.reason, reason)
+                self.refused(reason)
 
     def test_neg_marker_of_exactly_the_cap_is_read_and_one_byte_more_is_not(self):
         good = json.dumps({"schema": 1, "home": self.main}).encode("utf-8")
@@ -106,6 +112,18 @@ class FindTests(_Folders):
             got = app_home._marked_home  # the direct step: realpath uses lstat too
             with self.assertRaisesRegex(app_home._Refuse, "marker not a file"):
                 got(self.copy)
+
+    def test_neg_marker_swapped_between_the_check_and_the_open_is_refused(self):
+        self.body()
+        other = os.path.join(self.base, "other.json")
+        shutil.copyfile(self.marker, other)
+        with open(other, "rb") as src:
+            with mock.patch.object(app_home, "open", return_value=src, create=True):
+                self.refused("marker changed")
+
+    def test_neg_a_code_folder_that_goes_away_is_not_one_without_a_marker(self):
+        with mock.patch.object(app_home, "_code", return_value=os.path.join(self.base, "gone")):
+            self.refused("folder gone")
 
     def test_neg_unreadable_marker_is_not_a_missing_one(self):
         with mock.patch.object(app_home, "open", side_effect=PermissionError, create=True):
@@ -136,7 +154,7 @@ class FindTests(_Folders):
                 self.refused(reason)
 
     def test_neg_unc_home_is_refused_before_any_file_access(self):
-        with mock.patch.object(app_home.os.path, "realpath", side_effect=AssertionError("asked")):
+        with self.no_file_access():
             with self.assertRaisesRegex(app_home._Refuse, "not a local absolute path"):
                 app_home._home("\\\\srv\\share\\main", self.copy)
 
@@ -155,13 +173,36 @@ class FindTests(_Folders):
         link = os.path.join(self.base, "link")
         _winapi.CreateJunction(self.main, link)
         self.addCleanup(os.rmdir, link)
-        self.body(home=link)
-        self.refused("home not canonical")
+        below = self.folder("Main Çıkış", "data")
+        for home in (link, os.path.join(link, os.path.basename(below))):
+            with self.subTest(home=home[-20:]):
+                self.body(home=home)
+                self.refused("home not canonical")
+                with mock.patch.object(app_home.os.path, "realpath", side_effect=AssertionError("followed")):
+                    with self.assertRaisesRegex(app_home._Refuse, "home not canonical"):
+                        app_home._home(home, self.copy)
 
     def test_neg_mapped_drive_home_is_refused(self):
+        for kind in (0, 1, 4, 5):  # unknown, no such drive, a share, a CD
+            with self.subTest(kind=kind), self.no_file_access(), \
+                    mock.patch.object(app_home, "_drive_type", return_value=kind) as asked:
+                with self.assertRaisesRegex(app_home._Refuse, "home not on a local drive"):
+                    app_home._home("Z:\\main", self.copy)
+                asked.assert_called_once_with("Z:\\")
+
+    def test_neg_home_whose_real_path_is_a_share_is_refused(self):
         with mock.patch.object(app_home.os.path, "realpath", return_value="\\\\srv\\share\\main"):
             with self.assertRaisesRegex(app_home._Refuse, "home not canonical"):
-                app_home._home("Z:\\main", self.copy)
+                app_home._home(self.main, self.copy)
+
+    def test_neg_marked_copy_reached_over_a_share_is_refused(self):
+        for code in ("\\\\srv\\share\\c1", "\\\\?\\UNC\\srv\\share\\c1", "\\\\localhost\\C$\\c1",
+                     "\\\\?\\Volume{0}\\c1", "\\\\.\\C:\\c1"):
+            with self.subTest(code=code), self.no_file_access():
+                with self.assertRaisesRegex(app_home._Refuse, "code root not local"):
+                    app_home._home(self.main, code)
+                with mock.patch.object(app_home, "_code", return_value=code):
+                    self.assertEqual(app_home.write(code, home=self.main), Refused("code root not local"))
 
     def test_neg_home_that_is_a_file_is_refused(self):
         path = os.path.join(self.base, "file")
@@ -186,6 +227,30 @@ class FindTests(_Folders):
         self.addCleanup(os.rmdir, link)
         self.body(home=self.folder("copies", "c1", "data"))
         self.refused("home inside the copy", code=link)
+
+    def test_neg_home_inside_the_copy_is_refused_for_every_spelling_of_the_code_root(self):
+        import _winapi
+        link = os.path.join(self.base, "link")
+        _winapi.CreateJunction(self.copy, link)
+        self.addCleanup(os.rmdir, link)
+        homes = (self.copy, self.folder("copies", "c1", "data"), self.folder("copies", "c1", "a", "b"))
+        device = "\\\\?\\"
+        for code in (device + self.copy, device + self.copy.upper(), device + link, "\\\\.\\" + self.copy,
+                     self.copy.replace("\\", "/"), self.copy.lower(), self.copy + "\\"):
+            for home in homes:
+                with self.subTest(code=ascii(code)[-40:], home=home[-10:]):
+                    self.assertEqual(app_home.write(code, home=home), Refused("home inside the copy"))
+                    self.assertFalse(os.path.lexists(self.marker))
+                    self.body(home=home)
+                    self.refused("home inside the copy", code=code)
+                    os.remove(self.marker)
+
+    def test_device_form_of_the_code_root_works_for_a_home_outside(self):
+        code = "\\\\?\\" + self.copy
+        self.assertEqual(app_home.find(code), Home(Path(code), False))
+        self.assertEqual(type(app_home.write(code, home=self.main)), Ok)
+        for root in (code, self.copy):
+            self.assertEqual(app_home.find(root), Home(Path(self.main), True))
 
     def test_neg_home_that_is_a_copy_itself_is_refused(self):
         other = self.folder("copies", "c2")
@@ -258,6 +323,51 @@ class WriteTests(_Folders):
         with open(self.marker, "rb") as src:
             self.assertEqual(src.read(), b"theirs")
         self.assertEqual(self.names(), [app_home.MARKER])
+
+    def test_neg_two_writers_that_name_each_other_never_both_succeed(self):
+        other, real = self.folder("copies", "c2"), app_home._create
+        inner = []
+
+        def second_writer_first(path, data):
+            if not inner:
+                inner.append(None)
+                inner[0] = app_home.write(other, home=self.copy)
+            real(path, data)
+
+        with mock.patch.object(app_home, "_create", second_writer_first):
+            self.assertEqual(app_home.write(self.copy, home=other), Refused("home is a copy itself"))
+        self.assertEqual(type(inner[0]), Ok)
+        self.assertEqual(self.names(), [])
+        self.assertEqual(app_home.find(other), Home(Path(self.copy), True))
+
+    def test_neg_a_failed_second_check_takes_the_new_marker_back(self):
+        with mock.patch.object(app_home, "_marked_home", side_effect=(None, PermissionError("x"))):
+            self.assertEqual(app_home.write(self.copy, home=self.main), Refused("unexpected: PermissionError"))
+        self.assertEqual(self.names(), [])
+
+    def test_neg_two_writers_in_step_never_both_succeed(self):
+        other, real, got = self.folder("copies", "c2"), app_home._create, {}
+        step = threading.Barrier(2, timeout=60)  # a hang guard only
+
+        def in_step(path, data):
+            step.wait()  # both passed the first check
+            real(path, data)
+            step.wait()  # both markers are there
+
+        def run(code, home):
+            got[code] = app_home.write(code, home=home)
+
+        with mock.patch.object(app_home, "_create", in_step):
+            threads = [threading.Thread(target=run, args=pair)
+                       for pair in ((self.copy, other), (other, self.copy))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        # The slower one may still succeed: by then the faster one has taken its own marker back.
+        done = [code for code in (self.copy, other) if type(got[code]) is Ok]
+        self.assertLess(len(done), 2, got)
+        self.assertEqual([code for code in (self.copy, other) if os.listdir(code)], done)
 
     def test_neg_failed_write_leaves_no_marker_and_no_rest(self):
         with mock.patch.object(app_home.os, "fsync", side_effect=OSError(28, "full")):

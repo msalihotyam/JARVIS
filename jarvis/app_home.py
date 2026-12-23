@@ -9,6 +9,7 @@ Stdlib only, no network, no process; no public function raises (a typed Refused 
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -23,6 +24,8 @@ KEYS = frozenset(("schema", "home"))
 CAP = 4096  # bytes of a marker read at most
 BOM = b"\xef\xbb\xbf"
 _LOCAL = re.compile(r"[A-Za-z]:\\")  # a drive path; never relative, UNC, device or rooted without a drive
+_LOCAL_DRIVES = (2, 3, 6)  # GetDriveTypeW: removable, fixed, RAM disk; not 4, a drive mapped to a share
+_NAME_SURROGATE = 0x20000000  # reparse tag bit: the entry stands for another path (symlink, junction)
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,11 @@ def write(code_root, *, home):
         there = _marked_home(code)
         if there is None:
             _create(path, data)
+            try:
+                _marked_home(code)  # home may have been marked meanwhile: two writers, each naming the other
+            except Exception:
+                os.remove(path)
+                raise
         elif there != wanted:
             raise _Refuse("marker names another home")
         return Ok(path)
@@ -97,10 +105,12 @@ def _code(value):
 
 
 def _marker_stat(folder):
-    """lstat of folder's marker, None only when there is none; any other failure refuses."""
+    """lstat of folder's marker, None only when folder is there without one; any other failure refuses."""
     try:
         return os.lstat(os.path.join(folder, MARKER))
     except FileNotFoundError:
+        if not os.path.isdir(folder):  # renamed or removed meanwhile
+            raise _Refuse("folder gone") from None
         return None
     except OSError:
         raise _Refuse("marker unreadable") from None
@@ -115,6 +125,8 @@ def _marked_home(code):
         raise _Refuse("marker not a file")
     try:
         with open(os.path.join(code, MARKER), "rb") as src:
+            if not os.path.samestat(os.fstat(src.fileno()), info):  # swapped after the lstat
+                raise _Refuse("marker changed")
             raw = src.read(CAP + 1)
     except OSError:
         raise _Refuse("marker unreadable") from None
@@ -145,21 +157,44 @@ def _parse(raw, code):
     return _home(body["home"], code)
 
 
+def _drive_type(root):
+    """Windows' own record of the drive; it does not ask the share behind a mapped drive."""
+    return int(ctypes.WinDLL("kernel32").GetDriveTypeW(ctypes.c_wchar_p(root)))
+
+
+def _through_link(text):
+    """Whether a part of text is a link; asked from the drive down, so no link is ever followed."""
+    path = Path(text)
+    return any(os.lstat(part).st_reparse_tag & _NAME_SURROGATE for part in (*reversed(path.parents), path))
+
+
+def _inside(folder, code):
+    """Whether folder is code or lies below it: by folder identity, one folder has many spellings."""
+    copy = os.stat(code)
+    return any(os.path.samestat(os.stat(part), copy) for part in (folder, *Path(folder).parents))
+
+
 def _home(text, code):
     """text when it is the real path of an existing local folder outside code that is no copy itself."""
     if type(text) is not str:
         raise _Refuse("home type")
     if not _LOCAL.match(text):  # before any file access: asking about a UNC path is network traffic
         raise _Refuse("home not a local absolute path")
+    if not _LOCAL.match(code.removeprefix("\\\\?\\")):  # a share may hide which local folder it is
+        raise _Refuse("code root not local")
+    if _drive_type(text[:3]) not in _LOCAL_DRIVES:
+        raise _Refuse("home not on a local drive")
     try:
+        if _through_link(text):  # before realpath, which would follow a link to a share
+            raise _Refuse("home not canonical")
         real = os.path.realpath(text, strict=True)
     except (OSError, ValueError):
         raise _Refuse("home missing") from None
-    if real != text:  # "..", a link, a mapped drive, 8.3, other case, trailing dot or separator, a stream
+    if real != text:  # "..", a substituted drive, 8.3, other case, trailing dot or separator, a stream
         raise _Refuse("home not canonical")
     if not os.path.isdir(text):
         raise _Refuse("home not a folder")
-    if Path(text).is_relative_to(code):
+    if _inside(text, code):
         raise _Refuse("home inside the copy")
     if _marker_stat(text) is not None:
         raise _Refuse("home is a copy itself")
