@@ -18,7 +18,7 @@ Item {
     readonly property var notice: pick(face.notices, entryId)
     implicitHeight: content.height
     HoverHandler { id: hover }                  // MSGACTIONS1: the action row shows while the pointer is over the turn
-    readonly property var tables: {             // FACEEXPORT1: the shown table blocks' indexes, one CSV button each
+    readonly property var tables: {             // FACEEXPORT1: the shown table blocks' indexes, one save button each
         const out = []
         const list = turn.blocks
         if (list !== null && typeof list === "object" && typeof list.length === "number")
@@ -167,7 +167,7 @@ Item {
             }
         }
 
-        Flow {  // FACEEXPORT1FIX3 CDX F4: one CSV button per table wraps inside the reading column
+        Flow {  // FACEEXPORT1FIX3 CDX F4: one save button per table wraps inside the reading column
             id: actions
             objectName: "answerActions"
             // MSGACTIONS1: hover or a focused button shows the row; hidden it keeps its height and takes no input
@@ -204,7 +204,7 @@ Item {
                     required property int modelData
                     objectName: "exportTableButton"
                     hitMin: turn.hitMin
-                    label: qsTr("Tablo %1 CSV").arg(index + 1)
+                    label: qsTr("Tablo %1 kaydet").arg(index + 1)
                     onActivated: turn.exportAsk(modelData)
                 }
             }

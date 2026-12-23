@@ -134,6 +134,7 @@ NET_SERVER_IMPORTS = {"hashlib", "ipaddress", "socket", "threading", "time"}  # 
 NET_SERVER_FACE_NAMES = {"devices", "port", "wire"}
 # FACEVIEW1 the window's one QML adapter: QtCore plus four pure face siblings, nothing else.
 VIEW_IMPORTS = {"csv", "io", "math", "PySide6.QtCore",  # FACEEXPORT1: csv + io build the table export
+                "jarvis.table_xlsx",  # TABLEXLSX2: the table's Excel bytes, no disk
                 "PySide6.QtQml",  # ASTRA1AR: qmlRegisterSingletonType for the Theme singleton only
                 "jarvis.face.composer", "jarvis.face.md_blocks", "jarvis.face.port",
                 "jarvis.face.tokens", "jarvis.face.status_word", "jarvis.face.board_view", "jarvis.face.remaining",
@@ -406,7 +407,9 @@ class StaticTests(unittest.TestCase):
 
     def test_view_import_allowance_is_exact_and_scoped(self) -> None:  # FACEVIEW1
         used = dict(_imports((FACE / "view.py").read_text(encoding="utf-8")))
-        self.assertEqual(set(used), {"csv", "io", "math", "PySide6.QtCore", "PySide6.QtQml", "jarvis.face"})
+        self.assertEqual(set(used), {"csv", "io", "math", "PySide6.QtCore", "PySide6.QtQml", "jarvis.face",
+                                     "jarvis.table_xlsx"})
+        self.assertEqual(used["jarvis.table_xlsx"], {"Refused", "table_bytes"})  # TABLEXLSX2
         self.assertEqual(used["PySide6.QtQml"], {"qmlRegisterSingletonType"})  # ASTRA1AR: the Theme singleton
         self.assertEqual(used["jarvis.face"], VIEW_FACE_NAMES)
         for module in ("socket", "subprocess", "os", "PySide6.QtWidgets", "PySide6.QtNetwork", "PySide6.QtGui",

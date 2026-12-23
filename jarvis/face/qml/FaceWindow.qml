@@ -529,8 +529,9 @@ Window {
             return
         exportDialog.entryId = entryId
         exportDialog.blockIndex = blockIndex
-        exportDialog.nameFilters = blockIndex < 0 ? ["Markdown (*.md)"] : ["CSV (*.csv)"]
-        exportDialog.defaultSuffix = blockIndex < 0 ? "md" : "csv"
+        exportDialog.nameFilters = blockIndex < 0 ? ["Markdown (*.md)"] : ["Excel (*.xlsx)", "CSV (*.csv)"]
+        exportDialog.selectedNameFilter.index = 0   // TABLEXLSX2: Excel first again after an earlier CSV choice
+        exportDialog.defaultSuffix = blockIndex < 0 ? "md" : "xlsx"
         exportDialog.open()
     }
     FileDialog {                                    // overwriting is confirmed by the dialog itself
@@ -542,6 +543,7 @@ Window {
         options: FileDialog.DontResolveSymlinks
         nameFilters: ["Markdown (*.md)"]
         defaultSuffix: "md"
+        selectedNameFilter.onIndexChanged: if (blockIndex >= 0) defaultSuffix = selectedNameFilter.index === 1 ? "csv" : "xlsx"
         onAccepted: win.notice = face.exportSave(entryId, blockIndex, selectedFile.toString())
     }
     FileDialog {                                    // FILEATT1: Python reads and checks the picked file

@@ -1440,12 +1440,12 @@ class FaceView(QObject):
     def undoCorrections(self):
         self._step("undo_corrections")
 
-    # FACEEXPORT1: an answer (.md) or one table (.csv) saved through the local window's save dialog.
+    # FACEEXPORT1: an answer (.md) or one table (.xlsx, or .csv as the second choice) saved through the local window's save dialog.
     # The same "known shown entry only" rule as copyText; the remote (Nitro) window never writes to disk.
     _LOOPBACK = (LOCAL_ADDRESS, "::1")
 
     def setExporter(self, writer):
-        """The shell's disk writer (path, text) -> "kaydedildi" or a reason; anything else keeps export refused."""
+        """The shell's disk writer (path, text or .xlsx bytes) -> "kaydedildi" or a reason; anything else keeps export refused."""
         self._exporter = writer if callable(writer) else None
 
     def _export_local(self):
@@ -1465,8 +1465,11 @@ class FaceView(QObject):
         out = self.copy_text(entry_id)
         return self._refuse("empty") if out == "" else out
 
-    def export_table(self, entry_id, block_index):
-        """One shown table block as RFC 4180 csv (header first, UTF-8 BOM), or a Refusal."""
+    _EXCEL_LIKE = (".xls", ".xlsm", ".xlsb", ".xlt", ".xltx", ".xltm", ".xlam")   # never CSV text under these names
+    _EXCEL_FAILED = "Excel dosyası yapılamadı; CSV seçerek kaydedebilirsin"
+
+    def _shown_table(self, entry_id, block_index):
+        """(head, rows) of one shown table block, each cell its plain text, or a Refusal."""
         try:
             if type(entry_id) is not str or type(block_index) is not int:
                 return self._refuse("bad_entry")
@@ -1481,19 +1484,48 @@ class FaceView(QObject):
             head, body = block.get("head") or [], list(block.get("rows") or [])
             if not head and not body:
                 return self._refuse("empty_table")
+            head, *body = [["".join(span["s"] for span in cell) for cell in line] for line in [head, *body]]
+            return head, body
+        except Exception:
+            return self._refuse("internal")
+
+    def export_table(self, entry_id, block_index):
+        """One shown table block as RFC 4180 csv (header first, UTF-8 BOM), or a Refusal."""
+        try:
+            table = self._shown_table(entry_id, block_index)
+            if isinstance(table, port.Refusal):
+                return table
+            head, body = table
             import csv  # noqa: PLC0415 - FACEEXPORT1: local, the module keeps its three import lines
             import io  # noqa: PLC0415
             out = io.StringIO()
             writer = csv.writer(out, lineterminator="\r\n", quoting=csv.QUOTE_ALL)   # a ";" reader still splits; _csv_safe guards each piece
             for line in ([head] if head else []) + body:
-                writer.writerow([_csv_safe("".join(span["s"] for span in cell)) for cell in line])
+                writer.writerow([_csv_safe(cell) for cell in line])
             return "\ufeff" + out.getvalue()
+        except Exception:
+            return self._refuse("internal")
+
+    def export_xlsx(self, entry_id, block_index):
+        """TABLEXLSX2: one shown table block as .xlsx bytes, or a Refusal; "excel_..." when the build itself said no.
+        Every cell is a text cell there, so nothing runs as a formula and _csv_safe is not needed."""
+        try:
+            table = self._shown_table(entry_id, block_index)
+            if isinstance(table, port.Refusal):
+                return table
+            try:
+                from jarvis.table_xlsx import Refused, table_bytes  # noqa: PLC0415 - the client pack ships without it
+            except ImportError:
+                return self._refuse("excel_unavailable")
+            out = table_bytes(*table)
+            return self._refuse("excel_" + out.reason) if isinstance(out, Refused) else out
         except Exception:
             return self._refuse("internal")
 
     @Slot(str, int, str, result=str)
     def exportSave(self, entry_id, block_index, url):
-        """The save dialog's accepted file:// URL (-1: the answer as .md); "kaydedildi" or the refusal reason."""
+        """The save dialog's accepted file:// URL (-1: the answer as .md); "kaydedildi" or the refusal reason.
+        A table goes out as Excel under a .xlsx name, as CSV otherwise; a refused Excel build is said, never CSV instead."""
         try:
             if not self._export_local():
                 return self._refuse("export_local_only").reason
@@ -1502,13 +1534,21 @@ class FaceView(QObject):
                 return self._refuse("export_not_local").reason
             if type(block_index) is not int:   # CDX F3: -1.0 or True from Python must not pass as an index
                 return self._refuse("bad_entry").reason
-            text = self.export_text(entry_id) if block_index == -1 else self.export_table(entry_id, block_index)
-            if isinstance(text, port.Refusal):
-                return text.reason
+            path = link.toLocalFile()
+            if block_index == -1:
+                data = self.export_text(entry_id)
+            elif path.lower().endswith(".xlsx"):
+                data = self.export_xlsx(entry_id, block_index)
+            elif path.lower().endswith(self._EXCEL_LIKE):
+                return self._refuse("export_bad_kind").reason
+            else:
+                data = self.export_table(entry_id, block_index)
+            if isinstance(data, port.Refusal):
+                return self._EXCEL_FAILED if data.reason.startswith("excel_") else data.reason
             writer = getattr(self, "_exporter", None)
             if writer is None:
                 return self._refuse("export_unavailable").reason
-            result = writer(link.toLocalFile(), text)
+            result = writer(path, data)
             if result != "kaydedildi":
                 return self._refuse(result if type(result) is str and result else "export_write_failed").reason
             return result

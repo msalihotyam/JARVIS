@@ -446,17 +446,20 @@ def attach_file(path, client, root=ROOT, home=None):
         return "internal"
 
 
-def export_file(path, text, root=ROOT, home=None):
-    """FACEEXPORT1: write text to the file the save dialog picked; the dialog already asked about overwriting.
+def export_file(path, data, root=ROOT, home=None):
+    """FACEEXPORT1: write data to the file the save dialog picked; the dialog already asked about overwriting.
+    TABLEXLSX2: a .xlsx target takes only bytes, every other kind only text.
 
     Returns "kaydedildi" or a refusal reason. UNC, ADS, reserved names, folders and anything under the repo
     root, data or ~/.jarvis are refused; a tmp file in the same folder is moved over the target."""
     try:
-        if type(text) is not str:
+        if type(data) not in (str, bytes):
             return "export_bad_text"
         target = _pick(path, root, home)
         if type(target) is str:
             return "export_" + target
+        if type(data) is not (bytes if target.name.lower().endswith(".xlsx") else str):
+            return "export_bad_text"
         if target.is_dir() or not target.parent.is_dir():
             return "export_not_a_file"
         made = None                                     # our own tmp, removed on every failure
@@ -469,7 +472,7 @@ def export_file(path, text, root=ROOT, home=None):
                     continue
                 made = tmp
                 with handle:
-                    handle.write(text.encode("utf-8"))
+                    handle.write(data if type(data) is bytes else data.encode("utf-8"))
                 tmp.replace(target)
                 made = None
                 return "kaydedildi"
