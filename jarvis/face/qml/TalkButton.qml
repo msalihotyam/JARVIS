@@ -13,6 +13,8 @@ Item {
     readonly property var t: face.tokens
     readonly property real hit: t.size_control_min
     readonly property bool still: t.motion_medium === 0
+    readonly property int motionMs: t.motion_fast
+    readonly property var motionCurve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
     readonly property string phase: typeof face.composer.state === "string" ? face.composer.state : ""
     readonly property bool listening: phase === "listening"
     readonly property real level: {
@@ -81,10 +83,16 @@ Item {
         width: talk.faceWidth
         height: talk.t.space_40
         radius: talk.t.radius_12
-        color: pointer.pressed ? Theme.pressed : pointer.containsMouse ? Theme.hover
-               : talk.listening ? talk.t.color_accent_surface : "transparent"
+        color: talk.listening ? talk.t.color_accent_surface : "transparent"   // the microphone state: never animated
         border.width: talk.listening ? 1 : 0
         border.color: talk.t.color_accent
+        Rectangle {                                                // MOTIONBTN1: hover and press, inside the border
+            anchors.fill: parent
+            anchors.margins: parent.border.width
+            radius: parent.radius - parent.border.width
+            color: pointer.pressed ? Theme.pressed : pointer.containsMouse ? Theme.hover : "transparent"
+            Behavior on color { ColorAnimation { objectName: "talkTintMotion"; duration: talk.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: talk.motionCurve } }
+        }
     }
     Row {
         id: row

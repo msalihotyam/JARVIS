@@ -35,12 +35,21 @@ Rectangle {
                 objectName: modelData.name
                 width: Math.max(sw.t.space_48, label.implicitWidth + sw.t.space_12)
                 height: sw.hit
+                // MOTIONBTN1: the chosen pill slides in from the side of the old one; the choice itself is already made
+                onSelectedChanged: selected ? pillIn.play() : pillIn.settle()
                 Accessible.role: Accessible.RadioButton
                 Accessible.name: modelData.label
                 Accessible.checked: selected
                 Accessible.onPressAction: face.modeSet(seg.modelData.key)
 
+                Arrive {
+                    id: pillIn
+                    target: pill
+                    dx: seg.modelData.key === "yazili" ? sw.t.space_4 : -sw.t.space_4
+                    fromOpacity: 1
+                }
                 Rectangle {
+                    id: pill
                     visible: seg.selected || pointer.containsMouse || pointer.pressed
                     anchors.centerIn: parent
                     width: parent.width

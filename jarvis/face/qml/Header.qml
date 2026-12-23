@@ -27,6 +27,21 @@ Item {
     readonly property int hit: 44
     readonly property int dotSize: t.space_6
     readonly property string mood: typeof face.ring === "string" ? face.ring : "idle"
+    // MOTIONBTN1: a new status word and its dot fade in, but a change into or out of listening is in the same frame.
+    // ring and status may come as two signals in either order, so both the mood and the drawn word say "live".
+    property bool wasLive: false
+    onMoodChanged: statusMoved(false)
+    function statusMoved(newWord) {
+        const live = mood === "listening" || wordText.text === "Dinliyor"
+        if (live || wasLive) {
+            dotIn.settle()
+            wordIn.settle()
+        } else if (newWord) {
+            dotIn.play()
+            wordIn.play()
+        }
+        wasLive = live
+    }
     readonly property string word: face.link === "unreachable" ? "Predator'a ulaşılamıyor"
         : mood === "needs_you" ? "Senden bekliyor"
         : (mood === "thinking" || mood === "understanding") ? "Düşünüyor"
@@ -155,7 +170,9 @@ Item {
             lineHeightMode: Text.FixedHeight
         }
         Rectangle {
+            id: dot
             objectName: "statusDot"
+            Arrive { id: dotIn; target: dot }
             anchors.verticalCenter: parent.verticalCenter
             width: head.dotSize
             height: head.dotSize
@@ -171,6 +188,8 @@ Item {
         Text {
             id: wordText
             objectName: "statusWord"
+            onTextChanged: head.statusMoved(true)
+            Arrive { id: wordIn; target: wordText }
             anchors.verticalCenter: parent.verticalCenter
             width: Math.min(implicitWidth, head.textRoom)
             elide: Text.ElideRight
