@@ -12,6 +12,7 @@ import sys
 import threading
 import unittest
 from collections import UserString
+from decimal import Inexact, localcontext
 from pathlib import Path
 from unittest import mock
 
@@ -422,6 +423,10 @@ def _body(values, labels=None, kind="bar", name="A", **more) -> str:
     return json.dumps({"type": kind, "title": "T", "labels": labels, "series": [{"name": name, "values": values}], **more})
 
 
+def _csv(body: str) -> Block:
+    return md_blocks.parse(f"```csv\n{body}\n```").blocks[0]
+
+
 def _drawn(*bodies: str) -> list:
     return _child(_RECORD, [tg_render._payload(_chart(body)) for body in bodies])
 
@@ -702,6 +707,95 @@ class TgRenderTextTests(unittest.TestCase):
         (texts, *_), = _child(_RECORD, [tg_render._payload(cells)])
         self.assertEqual(len(texts), 82)
         self.assertLess(max(t[2] for t in texts) + 52, _size(tg_render.render(cells))[1])
+
+    def test_table_row_grows_with_the_lines_of_its_cells(self) -> None:
+        one, more = (_csv(f'h,k\n"{cell}",x\nlast,y') for cell in ("one", "one\ntwo\nthree\nfour"))
+        (_, _, _, short), (texts, _, _, lines) = _child(_RECORD, [tg_render._payload(b) for b in (one, more)])
+        at = {t[0]: t for t in texts}
+        self.assertEqual([t[0] for t in texts], ["h", "k", "one", "two", "three", "four", "x", "last", "y"])
+        self.assertEqual([at[t][2] - at["one"][2] for t in ("two", "three", "four", "x")], [30, 60, 90, 0])  # x is at the top
+        self.assertEqual([b[1] - a[1] for a, b in zip(short, lines, strict=True)], [0, 90])  # the next row starts lower
+        self.assertEqual(at["last"][2], lines[1][1])
+        self.assertEqual([_size(tg_render.render(b))[1] for b in (one, more)], [216, 306])
+
+    def test_table_lines_are_all_in_the_picture(self) -> None:
+        """Pixels: each line of the cell has ink of its own, also after blank lines."""
+        for cell, rows in (("H\nH\nH\nH", (0, 1, 2, 3)), ("H\n\n\n\nH", (0, 4)), ("H\u2029\u2029H", (0, 2))):
+            with self.subTest(cell=cell):
+                png = base64.b64encode(tg_render.render(_csv(f'k\n"{cell}"'))).decode()
+                areas = [(30, 100 + 30 * n, 540, 128 + 30 * n) for n in range(max(rows) + 1)]
+                found = _child(_PIXELS, [[png, area, [COLOR["text_soft"]]] for area in areas])
+                self.assertEqual(tuple(n for n, (hit,) in enumerate(found) if hit and hit[0] > 10), rows)
+
+    def test_table_breaks_lines_where_the_window_does(self) -> None:
+        cases = {"a\r\nb": ["a", "b"], "a\rb": ["a", "b"], "a\u2028b\u2029c": ["a", "b", "c"], "a\n\rb": ["a", "", "b"],
+                 "a\tb": ["a b"], "a\x9cb": ["a b"], "a\x0bb": ["a\x0bb"], "a\n": ["a", ""], "": [""],
+                 "a\ufdd0b\ufdd1c": ["a", "b", "c"]}
+        tables = [Block("table", header=(_cell(text),), rows=((_cell(text),),)) for text in cases]
+        for want, (texts, *_) in zip(cases.values(), _child(_RECORD, [tg_render._payload(b) for b in tables]), strict=True):
+            with self.subTest(want=want):
+                self.assertEqual([t[0] for t in texts], want * 2)  # the header row too
+
+    def test_table_wraps_a_line_wider_than_its_column(self) -> None:
+        cells = [["WWW WWW WWW WWW"] + ["x"] * 7, ["W" * 20] + ["x"] * 7, ["WW " + "W" * 9] + ["x"] * 7]
+        blocks = [Block("table", header=tuple(_cell(f"h{c}") for c in range(8)), rows=(tuple(map(_cell, row)),)) for row in cells]
+        (words, *_), (solid, *_), (mixed, *_) = _child(_RECORD, [tg_render._payload(b) for b in blocks])
+        first = [[t for t in texts if t[1] < 100][1:] for texts in (words, solid, mixed)]
+        self.assertEqual([t[0] for t in first[0]], ["WWW"] * 4)  # at the blanks
+        self.assertGreater(len(first[1]), 3)
+        self.assertEqual("".join(t[0] for t in first[1]), "W" * 20)  # anywhere in a long word, nothing lost
+        self.assertEqual([first[2][0][0], "".join(t[0] for t in first[2][1:])], ["WW", "W" * 9])
+        for texts in first:
+            self.assertEqual([t[2] - texts[0][2] for t in texts], [30 * n for n in range(len(texts))])
+            self.assertTrue(all(t[4] <= t[3] for t in texts), texts)
+
+    def test_table_too_tall_ends_its_long_cells_with_an_ellipsis(self) -> None:
+        lines = [f"n{n}" for n in range(200)]
+        tall = Block("table", header=(_cell("h"), _cell("k")), rows=((_cell("\n".join(lines)), _cell("a\nb")),))
+        many = _table(2, 40, "p\nq\nr")
+        (one, *_), (forty, *_) = _child(_RECORD, [tg_render._payload(b) for b in (tall, many)])
+        shown = [t[0] for t in one if t[0].startswith("n")]
+        self.assertEqual(shown[:-1], lines[:len(shown) - 1])
+        self.assertEqual(shown[-1], lines[len(shown) - 1] + "…")
+        self.assertEqual([t[0] for t in one if t[0] in ("a", "b")], ["a", "b"])  # a short cell stays whole
+        self.assertEqual([t[0] for t in forty], ["h0", "h1"] + ["p…"] * 80)
+        for block, texts in ((tall, one), (many, forty)):
+            height = _size(tg_render.render(block))[1]
+            self.assertLessEqual(height, tg_render.MAX_HEIGHT)
+            self.assertLessEqual(max(t[2] for t in texts) + 52, height)
+        self.assertGreater(_size(tg_render.render(tall))[1], tg_render.MAX_HEIGHT - 30)  # no line that fits is cut
+
+    def test_chart_texts_are_one_line(self) -> None:
+        for gap in ("\n\n\n\n", "\r\n", " \t ", "\u2028", "\u2029\n", "\x9c"):
+            with self.subTest(gap=gap):
+                body = json.loads(_body([1, 2], [f"C{gap}D", "x"], name=f"E{gap}F", headline=6, range_label=f"G{gap}H"))
+                body["title"] = f"A{gap}B"
+                body["series"].append({"name": "s2", "values": [3, 4]})  # two series: a legend
+                (texts, *_), = _drawn(json.dumps(body))
+                names = [t[0] for t in texts]
+                for want in ("A B", "C D", "E F", "G H"):
+                    self.assertIn(want, names)
+                self.assertFalse([n for n in names if "\n" in n or "  " in n])
+
+    def test_chart_axis_texts_are_one_line(self) -> None:
+        (texts, *_), = _drawn(_body([1.5, -2e6], ["a", "b"]))
+        self.assertGreater(len(_ticks(texts)), 2)
+        self.assertEqual([t for t in _ticks(texts) if t != " ".join(t.split()) or not t], [])
+
+    def test_chart_title_with_line_breaks_has_ink(self) -> None:
+        body = json.dumps({**json.loads(_body([1])), "title": "A\n\n\n\nB"})
+        png = base64.b64encode(tg_render.render(_chart(body))).decode()
+        ((hit,),) = _child(_PIXELS, [[png, (30, 20, 500, 75), [COLOR["secondary"]]]])
+        self.assertGreater(hit[0], 20)
+
+    def test_numbers_do_not_use_the_decimal_context_of_the_caller(self) -> None:
+        block = _chart(_body([12345, 0.123456789], headline=1234567, delta=-98765))
+        want = tg_render._payload(block)
+        with localcontext() as context:
+            context.prec, context.Emax, context.traps[Inexact] = 3, 3, True
+            self.assertEqual(tg_render._payload(block), want)
+            self.assertIsInstance(tg_render.render(block), bytes)
+        self.assertEqual(want["series"][0]["values"], [12345, 0.123456789])
 
 
 if __name__ == "__main__":
