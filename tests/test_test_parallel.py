@@ -12,6 +12,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -430,6 +431,128 @@ class ShardOutputPlaceTest(unittest.TestCase):
         self.assertEqual([(rest, body.split()) for _, rest, body in blocks], [("", ["contents:", "read"])] * 2)
         self.assertEqual(self.TEXT.count("permissions:"), 2)
         self.assertNotIn("secrets.", self.TEXT)
+
+
+class _Stream(io.StringIO):
+    """stdout that keeps what was flushed: only that survives a run that is cut."""
+    flushed = ""
+
+    def reconfigure(self, **_):
+        pass
+
+    def flush(self):
+        self.flushed = self.getvalue()
+
+
+class _HalfStream(_Stream):
+    """Writes each text in two halves; the first writer waits between them for a second one to come in."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered, self.second = 0, threading.Event()
+
+    def write(self, text):
+        self.entered += 1
+        if self.entered == 2:
+            self.second.set()
+        middle = len(text) // 2
+        super().write(text[:middle])
+        if self.entered == 1:
+            self.second.wait(1)  # under the lock nobody comes: a pause, never a verdict
+        return super().write(text[middle:])
+
+
+class RedUnitLineTests(unittest.TestCase):
+    """PARPRINT1: a red unit is named the moment it ends, so a run cut before its final block shows it."""
+
+    GREEN = "test_a (tests.{0}.X.test_a) ... ok\n\nRan 1 test in 0.1s\n\nOK\n"
+    RED = ("test_a (tests.{0}.X.test_a) ... FAIL\n\n======\nFAIL: test_a (tests.{0}.X.test_a)\nboom\n\n"
+           "Ran 1 test in 0.1s\n\nFAILED (failures=1)\n")
+
+    def run_units(self, outputs, *, workers=1, stream=None, on_end=None, hang=()):
+        """main() over one fake unit per module of ``outputs`` (red = exit 1), in that order:
+        (exit code, stdout). ``on_end(module)`` is called just before a unit's child ends."""
+        stream = stream or _Stream()
+        names = list(outputs)
+        ids = [f"tests.{name}.X.test_a" for name in names]
+        discovery = {"modules": {n: {"split": False, "classes": {"X": [i]}} for n, i in zip(names, ids)},
+                     "serial": ids, "errors": []}
+        records = {f"tests.{name}.X": 100.0 - i for i, name in enumerate(names)}  # the longest starts first
+
+        def popen(command, **_):
+            name = next(n for n in names if any(part.startswith(f"tests.{n}") for part in command))
+            text = outputs[name].format(name)
+
+            def communicate(timeout=None):
+                if name in hang and timeout is not None:
+                    raise tp.subprocess.TimeoutExpired("python", timeout)
+                if on_end:
+                    on_end(name)
+                return text, ""
+            return mock.Mock(pid=4242, returncode=int(not text.endswith("OK\n")), communicate=communicate)
+
+        env = {k: v for k, v in os.environ.items() if k not in ("CI", "JARVIS_DB_TRIPWIRE")}
+        with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(tp, "SHARDED", False),
+              mock.patch.object(tp, "discover", lambda selected: names),
+              mock.patch.object(tp, "ui_modules", lambda found: set()),
+              mock.patch.object(tp, "discover_tests", lambda python, found, serial: discovery),
+              mock.patch.object(tp, "load_durations", lambda path=None, key="classes": records if key == "classes" else {}),
+              mock.patch.object(tp, "pool_for", lambda *a: (None, 0, workers)),
+              mock.patch.object(tp, "ui_lock_for", lambda *a: None),
+              mock.patch.object(tp, "worker_env", lambda index, bases: {}),
+              mock.patch.object(tp, "load_sensitive", lambda: {}),
+              mock.patch.object(tp.subprocess, "Popen", popen),
+              mock.patch.object(tp.subprocess, "run", lambda *a, **k: None),
+              mock.patch.object(tp.os, "killpg", lambda *a: None, create=True),
+              mock.patch.object(tp.time, "monotonic", lambda: 100.0),
+              contextlib.redirect_stdout(stream)):
+            code = tp.main(["--no-rerun", *names])
+        return code, stream.getvalue()
+
+    def test_neg_green_unit_prints_no_failed_line(self):
+        code, text = self.run_units({"test_g": self.GREEN, "test_h": self.GREEN})
+        self.assertEqual(0, code, text)
+        self.assertNotIn("FAILED", text)
+        code, text = self.run_units({"test_g": self.GREEN, "test_r": self.RED})
+        self.assertEqual(1, code, text)
+        self.assertNotIn("FAILED tests.test_g", text)
+
+    def test_neg_final_summary_is_unchanged(self):
+        code, text = self.run_units({"test_r": self.RED, "test_g": self.GREEN})
+        self.assertEqual(1, code)
+        early, final = text.split("\n\n", 1)
+        self.assertEqual("===== FAILED tests.test_r", early.splitlines()[-1])
+        self.assertEqual(final, "worker plain1: 0 s\n"
+                                "Ran 2 tests in 0.0s wall (skipped=0, failures=1, errors=0)\n"
+                                "\n===== FAILED: tests.test_r (exit 1) unittest -v tests.test_r\n"
+                                "======\nFAIL: test_a (tests.test_r.X.test_a)\nboom\n\n"
+                                "Ran 1 test in 0.1s\n\nFAILED (failures=1)\n\nFAILED\n")
+
+    def test_red_unit_is_printed_before_the_run_ends(self):
+        crash = "Fatal Python error: Aborted\n"  # no summary at all
+        for name, output, hang in (("fail", self.RED, ()), ("crash", crash, ()), ("timeout", crash, ("test_r",))):
+            with self.subTest(name):
+                stream, seen = _Stream(), {}
+                self.run_units({"test_r": output, "test_g": self.GREEN}, stream=stream, hang=hang,
+                               on_end=lambda module: seen.setdefault(module, stream.flushed))
+                self.assertNotIn("===== FAILED", seen["test_r"])
+                self.assertEqual(1, seen["test_g"].splitlines().count("===== FAILED tests.test_r"), seen["test_g"])
+
+    def test_two_red_units_never_share_a_line(self):
+        armed = threading.Event()
+        together = threading.Barrier(2, timeout=60)  # both children end at the same moment
+
+        class Late(_HalfStream):
+            def write(self, text):  # only the workers' writes are cut in half
+                return super().write(text) if armed.is_set() else _Stream.write(self, text)
+
+        def on_end(_module):
+            together.wait()
+            armed.set()
+        _, text = self.run_units({"test_r": self.RED, "test_s": self.RED}, workers=2, stream=Late(), on_end=on_end)
+        lines = text.split("\nworker ", 1)[0].splitlines()
+        self.assertEqual(["===== FAILED tests.test_r", "===== FAILED tests.test_s"],
+                         sorted(line for line in lines if "FAILED" in line), text)
 
 
 if __name__ == "__main__":

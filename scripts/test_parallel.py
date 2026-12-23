@@ -473,6 +473,17 @@ def discovered_ids(discovery: dict) -> collections.Counter:
 
 # -- running ------------------------------------------------------------------------
 
+_PRINT_LOCK = threading.Lock()
+
+
+def _say(line: str) -> None:
+    """PARPRINT1: one whole line from a worker thread: print() writes the text and its line end apart, so
+    another worker's line could land between them."""
+    with _PRINT_LOCK:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
 class Result:
     timed_out = False
 
@@ -907,7 +918,7 @@ class UiLock:
             self.held = True
             return True
         if self.told is None or time.monotonic() - self.told >= self.notice:
-            print(f"waiting for the UI test lock {f'held by {holder}' if holder else f'queued behind {ahead}'}", flush=True)
+            _say(f"waiting for the UI test lock {f'held by {holder}' if holder else f'queued behind {ahead}'}")
             self.told = time.monotonic()
         return False
 
@@ -982,14 +993,16 @@ def run_unit(python: str, unit: Unit, env: dict[str, str], durations: int | None
     if timed_out:
         last = next((line.strip() for line in reversed(output.splitlines()) if _SEEN.search(line)), "none")
         line = f"TIMEOUT: {unit.label} after {limit:.0f}s; last test line: {last}"
-        print(line, flush=True)
+        _say(line)
         output += f"\n{line}\n"
     result = Result(unit, command, proc.returncode, output, time.monotonic() - started)
     result.timed_out = timed_out
     # DURSTALE1: a stale record makes unit_timeout too tight; say so (a timeout gives only a lower bound).
     measured = limit if timed_out else result.wall
     if unit.seconds is not None and measured > 2 * unit.seconds:
-        print(f"kayıt eskidi: {unit.label} {unit.seconds:.1f}s -> {measured:.1f}s{'+' if timed_out else ''}", flush=True)
+        _say(f"kayıt eskidi: {unit.label} {unit.seconds:.1f}s -> {measured:.1f}s{'+' if timed_out else ''}")
+    if not result.ok:  # PARPRINT1: a run cut before its final block still names its red units
+        _say(f"===== FAILED {unit.label}")
     return result
 
 
