@@ -437,6 +437,83 @@ class WriteTests(_Folders):
         self.assertEqual(app_home.write(self.copy, home=self.main), Ok(self.marker))
         self.assertEqual(self.names(), [app_home.MARKER])
 
+    @contextlib.contextmanager
+    def fake_link(self, lock, target):
+        """lock is a symlink to target, for a Windows that lets us make none."""
+        import _winapi
+        create, lstat = _winapi.CreateFile, os.lstat
+
+        def opened(name, access, share, security, how, flags, template):
+            follows = name == lock and not flags & 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT
+            return create(target if follows else name, access, share, security, how, flags, template)
+
+        def looked(path, *args, **kwargs):
+            if path == lock:
+                return mock.Mock(st_reparse_tag=stat.IO_REPARSE_TAG_SYMLINK)
+            return lstat(path, *args, **kwargs)
+
+        with mock.patch.object(_winapi, "CreateFile", opened), mock.patch.object(app_home.os, "lstat", looked):
+            yield
+
+    def test_neg_link_at_the_lock_path_is_refused_and_its_target_survives(self):
+        lock, sentinel = self.marker + ".lock", os.path.join(self.base, "sentinel")
+        with open(sentinel, "wb") as out:
+            out.write(b"keep")
+
+        def check():
+            self.assertEqual(app_home.write(self.copy, home=self.main), Refused("lock is a link"))
+            self.assertTrue(os.path.exists(sentinel), "the target of the link was deleted")
+            with open(sentinel, "rb") as src:
+                self.assertEqual(src.read(), b"keep")
+            self.assertEqual(self.names(), [])
+
+        with self.subTest("fake"), self.fake_link(lock, sentinel):
+            check()
+        try:
+            os.symlink(sentinel, lock)
+        except OSError:  # no right to make one: the fake above stands for it
+            return
+        with self.subTest("symlink"):
+            check()
+
+    def test_neg_dangling_link_at_the_lock_path_creates_no_target(self):
+        lock, gone = self.marker + ".lock", os.path.join(self.base, "gone")
+        try:
+            os.symlink(gone, lock)
+        except OSError:  # no right to make one
+            return
+        self.assertEqual(app_home.write(self.copy, home=self.main), Refused("lock is a link"))
+        self.assertFalse(os.path.lexists(gone))
+        self.assertEqual(self.names(), [])
+
+    def test_neg_junction_at_the_lock_path_is_refused_and_its_target_survives(self):
+        import _winapi
+        lock, target = self.marker + ".lock", self.folder("target")
+        _winapi.CreateJunction(target, lock)
+        self.addCleanup(os.rmdir, lock)
+        self.assertEqual(app_home.write(self.copy, home=self.main), Refused("write: PermissionError"))
+        self.assertTrue(os.path.isdir(target))
+        self.assertEqual(self.names(), [os.path.basename(lock)])
+
+    def test_failed_removal_keeps_the_first_reason(self):
+        def marked_home():
+            with open(os.path.join(self.main, app_home.MARKER), "wb"):
+                pass
+
+        def broken():
+            raise RuntimeError(self.main)
+
+        for act, reason in ((broken, "unexpected: RuntimeError"), (marked_home, "home is a copy itself")):
+            with self.subTest(reason), contextlib.ExitStack() as held:
+                def fail(act=act, held=held):
+                    held.enter_context(open(self.marker, "rb"))  # a reader: Windows refuses the removal
+                    act()
+
+                self.assertEqual(self.second_check(fail),
+                                 Refused(f"{reason}; marker not removed: PermissionError"))
+                self.assertEqual(self.names(), [app_home.MARKER])
+            os.remove(self.marker)
+
     def test_neg_two_writers_in_step_never_both_succeed(self):
         other, real, got = self.folder("copies", "c2"), app_home._create, {}
         passed = []
@@ -465,7 +542,13 @@ class WriteTests(_Folders):
         # The slower one may still succeed: by then the faster one has taken its own marker back.
         done = [code for code in (self.copy, other) if type(got[code]) is Ok]
         self.assertLess(len(done), 2, got)
-        self.assertEqual([code for code in (self.copy, other) if os.listdir(code)], done)
+        for code in (self.copy, other):
+            with self.subTest(code=code[-2:]):
+                if code in done:
+                    self.assertEqual(os.listdir(code), [app_home.MARKER])
+                else:
+                    self.assertEqual(got[code], Refused("home is a copy itself"))
+                    self.assertEqual(os.listdir(code), [])
 
     def test_neg_failed_write_leaves_no_marker_and_no_rest(self):
         with mock.patch.object(app_home.os, "fsync", side_effect=OSError(28, "full")):

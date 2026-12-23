@@ -6,6 +6,8 @@ folder itself, as before copies existed. Any doubt about a marker is a Refused, 
 written into a copy would be lost with it. No environment variable is read, so another program cannot
 redirect the data folder. A reason never holds a path.
 Stdlib only, no network, no process; no public function raises (a typed Refused instead).
+Accepted limits of write(): a foreign program that ignores the lock can swap the marker just before it is taken
+back, or the copy folder for a junction; on FAT and exFAT a marker may not be recognised and then stays.
 """
 from __future__ import annotations
 
@@ -84,8 +86,12 @@ def write(code_root, *, home):
                     # home may have been marked meanwhile: two writers, each naming the other
                     if _marked_home(code) != wanted:
                         raise _Refuse("marker changed meanwhile")
-                except Exception:
-                    _take_back(path, made)
+                except Exception as exc:
+                    try:
+                        _take_back(path, made)
+                    except OSError as left:  # e.g. a reader holds it open; why we refuse stays the first reason
+                        first = str(exc) if isinstance(exc, _Refuse) else f"unexpected: {type(exc).__name__}"
+                        raise _Refuse(f"{first}; marker not removed: {type(left).__name__}") from None
                     raise
             elif there != wanted:
                 raise _Refuse("marker names another home")
@@ -213,7 +219,8 @@ def _home(text, code):
 def _only_writer(path):
     """Hold path's lock file, opened unshared; Windows removes it with the handle, also when we die.
 
-    The open handle also keeps the copy folder from being renamed during the write."""
+    The open handle also keeps the copy folder from being renamed during the write. A link at that name
+    is refused; it is opened itself, so what goes with the handle is the link and never its target."""
     import _winapi
     open_always, delete_on_close, no_follow = 4, 0x04000000, 0x00200000
     try:
@@ -222,6 +229,8 @@ def _only_writer(path):
     except OSError as exc:
         raise _Refuse("another writer" if exc.winerror == _BUSY else f"write: {type(exc).__name__}") from None
     try:
+        if os.lstat(path + ".lock").st_reparse_tag & _NAME_SURROGATE:  # ours: nobody can swap it while it is open
+            raise _Refuse("lock is a link")
         yield
     finally:
         _winapi.CloseHandle(handle)
