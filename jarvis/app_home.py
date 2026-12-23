@@ -9,6 +9,7 @@ Stdlib only, no network, no process; no public function raises (a typed Refused 
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
@@ -25,6 +26,8 @@ CAP = 4096  # bytes of a marker read at most
 BOM = b"\xef\xbb\xbf"
 _LOCAL = re.compile(r"[A-Za-z]:\\")  # a drive path; never relative, UNC, device or rooted without a drive
 _LOCAL_DRIVES = (2, 3, 6)  # GetDriveTypeW: removable, fixed, RAM disk; not 4, a drive mapped to a share
+_NO_FILE = 2  # ERROR_FILE_NOT_FOUND: the folder is there, the name is not; 3 = the folder is not there
+_BUSY = 32  # ERROR_SHARING_VIOLATION
 _NAME_SURROGATE = 0x20000000  # reparse tag bit: the entry stands for another path (symlink, junction)
 
 
@@ -64,7 +67,8 @@ def write(code_root, *, home):
     """Mark code_root as a copy whose data lives in home -> Ok(marker path) | Refused.
 
     Writes only what find() accepts. The same home again is Ok; a broken marker or one that names
-    another home is never replaced."""
+    another home is never replaced. One writer at a time per copy: a second one is refused, so it cannot
+    get Ok for a marker that the first may still take back."""
     try:
         code = _code(code_root)
         if type(home) not in (str, type(Path())):
@@ -72,16 +76,19 @@ def write(code_root, *, home):
         data = json.dumps({"schema": SCHEMA, "home": str(home)}).encode("utf-8")
         wanted = _parse(data, code)
         path = os.path.join(code, MARKER)
-        there = _marked_home(code)
-        if there is None:
-            _create(path, data)
-            try:
-                _marked_home(code)  # home may have been marked meanwhile: two writers, each naming the other
-            except Exception:
-                os.remove(path)
-                raise
-        elif there != wanted:
-            raise _Refuse("marker names another home")
+        with _only_writer(path):
+            there = _marked_home(code)
+            if there is None:
+                made = _create(path, data)
+                try:
+                    # home may have been marked meanwhile: two writers, each naming the other
+                    if _marked_home(code) != wanted:
+                        raise _Refuse("marker changed meanwhile")
+                except Exception:
+                    _take_back(path, made)
+                    raise
+            elif there != wanted:
+                raise _Refuse("marker names another home")
         return Ok(path)
     except _Refuse as exc:
         return Refused(str(exc))
@@ -108,8 +115,9 @@ def _marker_stat(folder):
     """lstat of folder's marker, None only when folder is there without one; any other failure refuses."""
     try:
         return os.lstat(os.path.join(folder, MARKER))
-    except FileNotFoundError:
-        if not os.path.isdir(folder):  # renamed or removed meanwhile
+    except FileNotFoundError as exc:
+        # One answer about both: a later look at the folder misses one that was renamed away and back.
+        if exc.winerror != _NO_FILE:
             raise _Refuse("folder gone") from None
         return None
     except OSError:
@@ -201,15 +209,45 @@ def _home(text, code):
     return text
 
 
+@contextlib.contextmanager
+def _only_writer(path):
+    """Hold path's lock file, opened unshared; Windows removes it with the handle, also when we die.
+
+    The open handle also keeps the copy folder from being renamed during the write."""
+    import _winapi
+    open_always, delete_on_close, no_follow = 4, 0x04000000, 0x00200000
+    try:
+        handle = _winapi.CreateFile(path + ".lock", _winapi.GENERIC_WRITE, 0, 0, open_always,
+                                    delete_on_close | no_follow, 0)
+    except OSError as exc:
+        raise _Refuse("another writer" if exc.winerror == _BUSY else f"write: {type(exc).__name__}") from None
+    try:
+        yield
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def _take_back(path, made):
+    """Remove the marker only while it is the file this call made."""
+    try:
+        if os.path.samestat(os.lstat(path), made):
+            os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
 def _create(path, data):
-    """Write path whole or not at all; an existing file is never replaced (rename refuses it on Windows)."""
+    """Write path whole or not at all -> the stat of the new file; an existing file is never replaced
+    (rename refuses it on Windows)."""
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     try:
         with open(tmp, "xb") as out:
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
+            made = os.fstat(out.fileno())
         os.rename(tmp, path)
+        return made
     except OSError as exc:
         try:
             os.remove(tmp)

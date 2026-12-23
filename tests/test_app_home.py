@@ -98,9 +98,12 @@ class FindTests(_Folders):
     def test_neg_a_huge_marker_is_not_read_whole(self):
         self.raw(b" " * (app_home.CAP * 4))
         with open(self.marker, "rb") as src:
-            with mock.patch.object(app_home, "open", return_value=src, create=True), \
+            spy = mock.MagicMock(wraps=src)
+            spy.__enter__.return_value = spy
+            with mock.patch.object(app_home, "open", return_value=spy, create=True), \
                     mock.patch.object(app_home, "_parse", side_effect=lambda raw, code: str(len(raw))):
                 self.assertEqual(app_home._marked_home(self.copy), str(app_home.CAP + 1))
+        self.assertEqual(spy.read.call_args_list, [mock.call(app_home.CAP + 1)])
 
     def test_neg_marker_that_is_a_folder_or_a_link_is_refused(self):
         os.mkdir(self.marker)
@@ -124,6 +127,23 @@ class FindTests(_Folders):
     def test_neg_a_code_folder_that_goes_away_is_not_one_without_a_marker(self):
         with mock.patch.object(app_home, "_code", return_value=os.path.join(self.base, "gone")):
             self.refused("folder gone")
+
+    def test_renamed_away_and_back_is_not_unmarked(self):
+        self.body()
+        real, away = os.lstat, self.copy + " away"
+
+        def blink(path, *args, **kwargs):
+            if path != self.marker:
+                return real(path, *args, **kwargs)
+            os.rename(self.copy, away)
+            try:
+                return real(path, *args, **kwargs)
+            finally:
+                os.rename(away, self.copy)
+
+        with mock.patch.object(app_home.os, "lstat", blink):
+            self.refused("folder gone")
+        self.assertEqual(app_home.find(self.copy), Home(Path(self.main), True))
 
     def test_neg_unreadable_marker_is_not_a_missing_one(self):
         with mock.patch.object(app_home, "open", side_effect=PermissionError, create=True):
@@ -332,7 +352,7 @@ class WriteTests(_Folders):
             if not inner:
                 inner.append(None)
                 inner[0] = app_home.write(other, home=self.copy)
-            real(path, data)
+            return real(path, data)
 
         with mock.patch.object(app_home, "_create", second_writer_first):
             self.assertEqual(app_home.write(self.copy, home=other), Refused("home is a copy itself"))
@@ -345,14 +365,90 @@ class WriteTests(_Folders):
             self.assertEqual(app_home.write(self.copy, home=self.main), Refused("unexpected: PermissionError"))
         self.assertEqual(self.names(), [])
 
+    def second_check(self, act):
+        """write() of the copy with act() run just before the second check -> its result."""
+        real, calls = app_home._marked_home, []
+
+        def check(code):
+            calls.append(code)
+            if len(calls) == 2:
+                act()
+            return real(code)
+
+        with mock.patch.object(app_home, "_marked_home", check):
+            got = app_home.write(self.copy, home=self.main)
+        self.assertGreaterEqual(len(calls), 2)
+        return got
+
+    def test_failed_second_check_keeps_foreign_marker(self):
+        other = self.folder("other")
+        theirs = json.dumps({"schema": 1, "home": other}).encode("utf-8")
+        for data, reason in ((theirs, "marker changed meanwhile"), (b"theirs", "marker bad json")):
+            with self.subTest(reason):
+                def swap(data=data):
+                    os.remove(self.marker)
+                    self.raw(data)
+
+                self.assertEqual(self.second_check(swap), Refused(reason))
+                with open(self.marker, "rb") as src:
+                    self.assertEqual(src.read(), data)
+                self.assertEqual(self.names(), [app_home.MARKER])
+                os.remove(self.marker)
+
+    def test_removed_marker_is_not_ok(self):
+        self.assertEqual(self.second_check(lambda: os.remove(self.marker)), Refused("marker changed meanwhile"))
+        self.assertEqual(self.names(), [])
+
+    def test_neg_copy_folder_cannot_be_renamed_during_the_write(self):
+        def rename():
+            with self.assertRaises(PermissionError):
+                os.rename(self.copy, self.copy + " away")
+
+        self.assertEqual(self.second_check(rename), Ok(self.marker))
+        self.assertEqual(self.names(), [app_home.MARKER])
+
+    def test_second_writer_keeps_one_marker(self):
+        for fails in (True, False):
+            with self.subTest(first_writer_fails=fails):
+                inner = []
+
+                def second_writer(fails=fails, inner=inner):
+                    inner.append(None)  # its own checks do not start a third one
+                    inner[0] = app_home.write(self.copy, home=self.main)
+                    if fails:
+                        raise PermissionError("x")
+
+                first = self.second_check(second_writer)
+                self.assertEqual(inner, [Refused("another writer")])
+                self.assertEqual(first, Refused("unexpected: PermissionError") if fails else Ok(self.marker))
+                self.assertEqual(self.names(), [] if fails else [app_home.MARKER])
+                self.assertEqual(app_home.write(self.copy, home=self.main), Ok(self.marker))
+                self.assertEqual(app_home.find(self.copy), Home(Path(self.main), True))
+                os.remove(self.marker)
+
+    def test_neg_lock_that_cannot_be_opened_is_refused_and_a_leftover_one_is_not(self):
+        lock = self.marker + ".lock"
+        os.mkdir(lock)
+        self.assertEqual(app_home.write(self.copy, home=self.main), Refused("write: PermissionError"))
+        self.assertEqual(self.names(), [os.path.basename(lock)])
+        os.rmdir(lock)
+        with open(lock, "wb"):  # left by a power cut
+            pass
+        self.assertEqual(app_home.write(self.copy, home=self.main), Ok(self.marker))
+        self.assertEqual(self.names(), [app_home.MARKER])
+
     def test_neg_two_writers_in_step_never_both_succeed(self):
         other, real, got = self.folder("copies", "c2"), app_home._create, {}
+        passed = []
         step = threading.Barrier(2, timeout=60)  # a hang guard only
 
         def in_step(path, data):
             step.wait()  # both passed the first check
-            real(path, data)
+            passed.append((path, 1))
+            made = real(path, data)
             step.wait()  # both markers are there
+            passed.append((path, 2))
+            return made
 
         def run(code, home):
             got[code] = app_home.write(code, home=home)
@@ -364,6 +460,8 @@ class WriteTests(_Folders):
                 thread.start()
             for thread in threads:
                 thread.join()
+        self.assertEqual(sorted(passed), sorted(
+            (os.path.join(code, app_home.MARKER), n) for code in (self.copy, other) for n in (1, 2)))
         # The slower one may still succeed: by then the faster one has taken its own marker back.
         done = [code for code in (self.copy, other) if type(got[code]) is Ok]
         self.assertLess(len(done), 2, got)
