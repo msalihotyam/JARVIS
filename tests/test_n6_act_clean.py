@@ -453,9 +453,10 @@ class ActCleanTests(unittest.TestCase):
 
     def test_module_is_not_wired(self) -> None:
         root = Path(m.__file__).resolve().parents[1]
-        users = [p for folder in ("jarvis", "scripts") for p in (root / folder).rglob("*.py")
+        users = [p.relative_to(root).as_posix() for folder in ("jarvis", "scripts") for p in (root / folder).rglob("*.py")
                  if p.name != "n6_act_clean.py" and "n6_act_clean" in p.read_text("utf-8", "replace")]
-        self.assertEqual(users, [])
+        # only the cede adapter table, which nothing uses (test_n6_cede.test_nothing_uses_it_yet)
+        self.assertEqual(users, ["scripts/n6_cede.py"])
 
 
 if __name__ == "__main__":

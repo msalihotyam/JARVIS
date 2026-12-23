@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_n6_cede.CededTests": 2,
+    "tests.test_n6_cede.OneOfTests": 2,
+    "tests.test_n6_cede.ReceiptTests": 2,
+    "tests.test_n6_cede.AdapterTests": 1.5,
+    "tests.test_n6_cede.BoundaryTests": 0.5
+  }
+}

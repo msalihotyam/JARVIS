@@ -340,9 +340,10 @@ class NotWiredTests(unittest.TestCase):
         own, files = Path(n6_act_ci.__file__).resolve(), own_sources(ROOT)
         self.assertIn(own, files)
         self.assertTrue(any(p.parent.name == "scripts" for p in files))
-        hits = [str(p.relative_to(ROOT)) for p in files
+        hits = [p.relative_to(ROOT).as_posix() for p in files
                 if p != own and "n6_act_ci" in p.read_text(encoding="utf-8", errors="replace")]
-        self.assertEqual(hits, [])
+        # only the cede adapter table, which nothing uses (test_n6_cede.test_nothing_uses_it_yet)
+        self.assertEqual(hits, ["scripts/n6_cede.py"])
 
     def test_scan_skips_links(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
