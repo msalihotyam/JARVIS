@@ -15,7 +15,7 @@ ALLOWED_TYPES = frozenset({"bold", "italic", "code", "pre"})
 MAX_ENTITIES = 100  # Telegram's per-message cap
 _KEYS = frozenset({"type", "offset", "length"})
 _LANG = re.compile(r"[A-Za-z0-9_+#.-]*")
-_TICKS = re.compile("`+")
+_TICKS = re.compile("`+|\n")
 
 MAX_TABLE_COLS = 4
 MAX_TABLE_ROWS = 15  # body rows
@@ -28,12 +28,13 @@ _WIDE = re.compile(
     "[\u1100-\u115f\u231a\u231b\u2329\u232a\u23cf\u23e9-\u23f3\u23f8-\u23fa\u25b6\u25c0\u25fd\u25fe"
     "\u2600-\u2604\u260e\u2611\u2614\u2615\u2618\u261d\u2620\u2622\u2623\u2626\u262a\u262e\u262f"
     "\u2630-\u263a\u2640\u2642\u2648-\u2653\u265f\u2660\u2663\u2665\u2666\u2668\u267b\u267e\u267f"
-    "\u2692-\u2697\u2699\u269b\u269c\u26a0\u26a1\u26a7\u26aa\u26ab\u26b0\u26b1\u26bd\u26be\u26c4\u26c5"
+    "\u268a-\u268f\u2692-\u2697\u2699\u269b\u269c\u26a0\u26a1\u26a7\u26aa\u26ab\u26b0\u26b1\u26bd\u26be\u26c4\u26c5"
     "\u26c8\u26ce\u26cf\u26d1\u26d3\u26d4\u26e9\u26ea\u26f0-\u26f5\u26f7-\u26fa\u26fd\u2702\u2705"
     "\u2708-\u270d\u270f\u2712\u2714\u2716\u271d\u2721\u2728\u2733\u2734\u2744\u2747\u274c\u274e"
     "\u2753-\u2755\u2757\u2763\u2764\u2795-\u2797\u27a1\u27b0\u27bf\u2b1b\u2b1c\u2b50\u2b55"
     "\u2e80-\u303e\u3041-\ua4cf\ua960-\ua97f\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f"
-    "\uff01-\uff60\uffe0-\uffe6\U00016fe0-\U00018dff\U0001aff0-\U0001b2ff\U0001f004\U0001f0cf"
+    "\uff01-\uff60\uffe0-\uffe6\U00016fe0-\U00018dff\U0001aff0-\U0001b2ff"
+    "\U0001d300-\U0001d356\U0001d360-\U0001d376\U0001f004\U0001f0cf"
     "\U0001f170\U0001f171\U0001f17e\U0001f17f\U0001f18e\U0001f191-\U0001f19a\U0001f200-\U0001f265"
     "\U0001f300-\U0001faff\U00020000-\U0003fffd]")
 _TONE = re.compile("[\U0001f3fb-\U0001f3ff]")  # skin tone
@@ -57,31 +58,28 @@ def _u16(text):
     return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
-def _fence_end(s, i):
-    """Index just past the ``` that closes the fence opened at i, or -1."""
-    j = s.find("```", i + 3)
-    return -1 if j == -1 else j + 3
+def _code_tokens(s):
+    """{start of a backtick run: (index just past its code token, closed?)}: the one rule for what is code.
 
-
-def _code_end(s, i):
-    """Index just past the ` closing the inline code opened at i, or -1."""
-    j = s.find("`", i + 1)
-    if j == -1 or j == i + 1 or "\n" in s[i + 1:j]:
-        return -1
-    return j + 1
-
-
-def _ticks(s, i):
-    """(index just past the code token at the backtick i, closed?): the one rule for what is code.
-
-    A closed token is a ``` block or an inline span; otherwise it is the whole run of
-    backticks, plain text. Every pass over the text steps with it, so all agree.
+    A run closes only at the next run of the same length; one or two backticks close on
+    their own line, three or more over any lines. A run that never closes is plain text, a
+    token by itself. Every pass over the text steps with these tokens, so all agree.
     """
-    end = _fence_end(s, i) if s.startswith("```", i) else _code_end(s, i)
-    return (_TICKS.match(s, i).end(), False) if end == -1 else (end, True)
+    tokens, opened = {}, {}  # opened: run length -> start of the latest such run
+    for m in _TICKS.finditer(s):
+        if m.group() == "\n":
+            opened.pop(1, None)
+            opened.pop(2, None)
+            continue
+        size = m.end() - m.start()
+        if size in opened:
+            tokens[opened[size]] = (m.end(), True)
+        opened[size] = m.start()
+        tokens[m.start()] = (m.end(), False)
+    return tokens
 
 
-def _find_close(s, start, mark, memo, tables):
+def _find_close(s, start, mark, memo, tables, tokens):
     """First usable closing `mark` at/after start, skipping code spans; -1 if none before a table.
 
     The answer depends only on the position, so every position walked is
@@ -97,7 +95,7 @@ def _find_close(s, start, mark, memo, tables):
         if s[j] == "\n" or j in tables:
             break  # emphasis never spans lines, and never reaches into a table
         if s[j] == "`":
-            j = _ticks(s, j)[0]
+            j = tokens[j][0]
             continue
         if mark == "**" and s.startswith("**", j):
             while s.startswith("***", j):  # "***x***": close on the last two stars
@@ -192,10 +190,10 @@ def table_to_pre(lines):
     return "\n".join(out).strip("\n")  # an all-empty first or last row leaves no newline at the edge
 
 
-def _block_open(s, i, eol):
-    """Index in s[i:eol] of a ``` whose block closes after eol, or -1."""
+def _block_open(s, i, eol, tokens):
+    """Index in s[i:eol] of a backtick run whose block closes after eol, or -1."""
     while (i := s.find("`", i, eol)) != -1:
-        end = _ticks(s, i)[0]
+        end = tokens[i][0]
         if end > eol:
             return i
         i = end
@@ -209,7 +207,7 @@ def _tables(s):
     One that is refused is literal as a whole. So are the cells left outside a code block that
     opens in a table or closes in one: they are never parsed for markup.
     """
-    lines, found = s.split("\n"), {}
+    lines, found, tokens = s.split("\n"), {}, _code_tokens(s)
     count = len(lines)
     ends, eol = [], -1
     for line in lines:
@@ -223,13 +221,14 @@ def _tables(s):
 
     k = pos = 0  # pos: where the text outside code blocks goes on, in line k
     broken = goes_on = False  # in a table that a code block cut; its last row had cells left
+    cut = False  # the block that closes in line k opened in such a table: the line is still its row
     while k < count:
         begin = ends[k] - len(lines[k])
-        block = _block_open(s, pos, ends[k])
+        block = _block_open(s, pos, ends[k], tokens)
         if pos == begin and rule[k + 1] and block == -1 and not goes_on:
             last = k + 1
             while (last < count and "|" in lines[last]
-                   and _block_open(s, ends[last - 1] + 1, ends[last]) == -1):
+                   and _block_open(s, ends[last - 1] + 1, ends[last], tokens) == -1):
                 last += 1
             broken = last < count and "|" in lines[last]
             # the \r of the last line belongs to the line break after the table
@@ -238,15 +237,15 @@ def _tables(s):
             k, pos = last, ends[last - 1] + 1
             continue
         stop = ends[k] if block == -1 else block
-        cells = "|" in s[pos:stop]
-        broken = "|" in lines[k] and (broken or (rows[k] and (pos > begin or cells)))
+        cells = "|" in s[pos:stop] or (cut and s[pos:stop].strip() != "")
+        broken = (cut or "|" in lines[k]) and (broken or (rows[k] and (pos > begin or cells)))
         goes_on = broken and cells
         if broken and stop > pos:
             found[pos] = (stop, None)
         if block == -1:
-            k, pos = k + 1, ends[k] + 1
+            k, pos, cut = k + 1, ends[k] + 1, False
             continue
-        pos = _ticks(s, block)[0]
+        cut, pos = broken, tokens[block][0]
         while ends[k] < pos:
             k += 1
     return found
@@ -255,7 +254,7 @@ def _tables(s):
 def _parse(s, room, nested, tables=()):
     """Return (plain, entities) for s; room = [entities still allowed]; tables from _tables(s)."""
     out, ents, pos = [], [], 0
-    i, n = 0, len(s)
+    i, n, tokens = 0, len(s), _code_tokens(s)
     memo = {"**": {}, "*": {}, "_": {}}
 
     def emit(text):
@@ -276,17 +275,21 @@ def _parse(s, room, nested, tables=()):
             continue
         ch = s[i]
         if ch == "`":
-            end, closed = _ticks(s, i)
-            fence = s.startswith("```", i)
-            body = s[i + 3:end - 3] if fence else s[i + 1:end - 1]
+            end, closed = tokens[i]
+            size = 1
+            while s.startswith("`", i + size):
+                size += 1
+            fence = size > 2
+            body = s[i + size:end - size]
             if fence:
                 head, nl, rest = body.partition("\n")
                 if nl and _LANG.fullmatch(head):
                     body = rest  # language tag is dropped, never sent
                 if body.endswith("\n"):
                     body = body[:-1]
-            # Telegram: bold/italic may not contain code or pre, so there the span stays literal
-            if nested or not closed or room[0] <= 0 or (fence and not body.strip()):
+            # Telegram: bold/italic may not contain code or pre, so there the span stays literal;
+            # a double-backtick span is not supported and stays literal everywhere
+            if nested or not closed or size == 2 or room[0] <= 0 or (fence and not body.strip()):
                 emit(s[i:end])
                 i = end
                 continue
@@ -302,7 +305,7 @@ def _parse(s, room, nested, tables=()):
                 i += 2
                 continue
             after = i + len(mark)
-            close = _find_close(s, after, mark, memo[mark], tables)
+            close = _find_close(s, after, mark, memo[mark], tables, tokens)
             # every check by index first: a rejected opener must not copy up to a far closer
             ok = (close > after and not s[after].isspace()
                   and not s[close - 1].isspace() and room[0] > 0

@@ -1,14 +1,97 @@
 import ast
 import pathlib
+import random
+import re
 import sys
 import unittest
 
 from jarvis import tg_format
-from jarvis.tg_format import table_to_pre, to_entities, validate_entities
+from jarvis.tg_format import validate_entities
 
 
 def ent(kind, offset, length):
     return {"type": kind, "offset": offset, "length": length}
+
+
+# code by the rule alone: a backtick run and the next run of the same length (1 and 2 on one line)
+_PAIRED = re.compile(r"(`{3,})(?!`)[\s\S]*?(?<!`)\1(?!`)|(`{1,2})(?!`)[^\n]*?(?<!`)\2(?!`)|`+")
+
+
+def _pre_source(text, i, body):
+    """(end, is a fence) of the source at text[i:] that a pre entity with this body stands for, or None."""
+    ticks = re.compile("`*").match(text, i).group()
+    if len(ticks) > 2:
+        lang = re.compile(r"(?:[A-Za-z0-9_+#.-]*\n)?").match(text, i + len(ticks)).group()
+        for source in (ticks + lead + body + tail + ticks for lead in (lang, "") for tail in ("\n", "")):
+            end = i + len(source)
+            if text.startswith(source, i) and not text.startswith("`", end):
+                return end, True
+    lines = text[i:].split("\n", 17)[:17]
+    for k in range(len(lines), 2, -1):
+        if tg_format.table_to_pre(lines[:k]) == body:
+            return i + len("\n".join(lines[:k])) - lines[k - 1].endswith("\r"), False
+    return None
+
+
+def loss(text, plain, ents):
+    """None when plain is text without the markers of ents (a drawn table aside), else what went wrong."""
+    if validate_entities(plain, ents) is not None:
+        return validate_entities(plain, ents)
+    index, units = {}, 0  # UTF-16 offset -> position in plain
+    for k, ch in enumerate(plain + "\0"):
+        index[units] = k
+        units += 2 if ord(ch) > 0xffff else 1
+    todo = [(index[e["offset"]], index[e["offset"] + e["length"]], e["type"]) for e in ents]
+    paired = {m.span() for m in _PAIRED.finditer(text) if m.group(1) or m.group(2)}
+    opened, marks, i, p = [], [], 0, 0
+    while True:
+        if opened and opened[-1][0] == p:
+            mark = opened.pop()[1]
+        elif todo and todo[0][0] == p:
+            _, end, kind = todo.pop(0)
+            if kind in ("code", "pre"):
+                body = plain[p:end]
+                if kind == "code":
+                    source = (i + len(body) + 2, True) if text.startswith("`" + body + "`", i) else None
+                else:
+                    source = _pre_source(text, i, body)
+                if source is None or (source[1] and (i, source[0]) not in paired):
+                    return f"no source for the {kind} at {i}"
+                i, p = source[0], end
+                continue
+            mark = "**" if kind == "bold" else "_" if text.startswith("_", i) else "*"
+            opened.append((end, mark))
+        elif p == len(plain):
+            break
+        elif text[i:i + 1] != plain[p]:
+            return f"text differs at {i}"
+        else:
+            i, p = i + 1, p + 1
+            continue
+        if not text.startswith(mark, i):
+            return f"no {mark} at {i}"
+        marks.append(i)
+        i += len(mark)
+    if i != len(text):
+        return f"text ends at {i}"
+    for a, b in paired:
+        if any(a <= m < b for m in marks):
+            return f"a marker was taken out of the code at {a}"
+    return None
+
+
+def to_entities(text):
+    """The function under test; every input of this module also goes through the no-loss rule."""
+    plain, ents = tg_format.to_entities(text)
+    problem = loss(text, plain, ents)
+    if problem:
+        raise AssertionError(f"{problem}: {text[:80]!r} -> {plain[:80]!r} {ents[:5]}")
+    return plain, ents
+
+
+def table_to_pre(lines):
+    to_entities("\n".join(lines))
+    return tg_format.table_to_pre(lines)
 
 
 class _Sliced(str):
@@ -36,9 +119,10 @@ def work(text):
     s.tally = [0]
     sys.settrace(tracer)
     try:
-        to_entities(s)
+        tg_format.to_entities(s)
     finally:
         sys.settrace(old)
+    to_entities(text)
     return lines[0] + s.tally[0]
 
 
@@ -187,6 +271,38 @@ class TgFormatTests(unittest.TestCase):
         self.assertEqual(plain, "x `y**z` w")
         self.assertEqual(ents, [ent("bold", 0, 10)])
 
+    def test_neg_double_backtick_span_keeps_text(self):
+        for text in ("``2*3`` and ``4*5``", "``a**b`` then ``c**d``", "``_a`` b_", "``a`*b*`c``", "``*a*``",
+                     "x ``*a* ` *b*`` y", "```*a``", "`a```"):
+            self.assertEqual(to_entities(text), (text, []), text)
+        self.assertEqual(to_entities("`a``*b*``c`"), ("a``*b*``c", [ent("code", 0, 9)]))
+        self.assertEqual(to_entities("**x ``a**b`` y**"), ("x ``a**b`` y", [ent("bold", 0, 12)]))
+        self.assertEqual(to_entities("``2*3`` *b* `c`"), ("``2*3`` b c", [ent("italic", 8, 1), ent("code", 10, 1)]))
+        self.assertEqual(to_entities("````\n```\n*x*\n```\n````"), ("```\n*x*\n```", [ent("pre", 0, 11)]))
+        # runs of different length are no pair, so the text between them is still formatted
+        self.assertEqual(to_entities("``a *b* `c"), ("``a b `c", [ent("italic", 4, 1)]))
+
+    def test_neg_no_character_is_lost(self):
+        # the inputs the reviews named, then generated ones; to_entities here checks each (see loss)
+        texts = ["``2*3`` and ``4*5``", "``a**b`` then ``c**d``", "|h|k|\n|-|-|\n|x|```\ny\n```*v*",
+                 "|h|k|\n|-|-|\n|x|```\ny\n```*v*|", "|*a*|b|\n|---||\n|*c*|d|", "*``b a ``*",
+                 "|h|\n|-|\n|" + "\u268a" * 17 + "|", "| **k** | " + "x" * 40 + " |\n|---|---|\n| *a* | b |",
+                 "*``a`b```\n|h|\n|-|\n|*v*|w|\n```z*", "|h|\n|-|\n|`x``` ```\ny\n```"]
+        rng = random.Random(20261223)
+        texts += ["".join(rng.choices("*_`|\\\nab", k=rng.randint(1, 30))) for _ in range(20000)]
+        parts = ("|h|\n", "|-|\n", "|a|b|\n", "|-|-|\n", "|", "\n", "*", "**", "_", "`", "``", "```", "````",
+                 "*v*", "a", " ", "\\", "\r\n", "\U0001f600")
+        texts += ["".join(rng.choices(parts, k=rng.randint(3, 14))) for _ in range(10000)]
+        kinds = set()
+        for text in texts:
+            kinds.update(e["type"] for e in to_entities(text)[1])
+        self.assertEqual(kinds, tg_format.ALLOWED_TYPES)
+        # the rule itself notices a lost character, a wrong kind and a marker taken out of code
+        self.assertIsNone(loss("a *b*", "a b", [ent("italic", 2, 1)]))
+        for bad in (("a*b", "ab", []), ("a", "ab", []), ("*b*", "b", [ent("bold", 0, 1)]), ("ab", "a", []),
+                    ("``2*3`` ``4*5``", "``23`` ``45``", [ent("italic", 3, 7)]), ("``a``", "`a`", [ent("code", 1, 1)])):
+            self.assertIsNotNone(loss(*bad), bad)
+
     def test_utf16_offsets_emoji_and_turkish(self):
         plain, ents = to_entities("😀 **çığır** 👍🏽 *şöyle* `ü😀`")
         self.assertEqual(plain, "😀 çığır 👍🏽 şöyle ü😀")
@@ -289,12 +405,14 @@ class TgTableTests(unittest.TestCase):
         # a code block or an emphasis that reaches into a table never gets the cells parsed
         for text, want in (
                 # an emphasis before backticks that close nothing, then the table
+                ("*``a`b```\n|h|\n|-|\n|*v*|w|\nz*", ("*``a`b```\n|h|\n|-|\n|*v*|w|\nz*", [])),
+                # an emphasis around a code block that holds the table: the block stays literal in it
                 ("*``a`b```\n|h|\n|-|\n|*v*|w|\n```z*",
-                 ("*``ab``\n|h|\n|-|\n|*v*|w|\n```z*", [ent("code", 4, 1)])),
+                 ("``a`b```\n|h|\n|-|\n|*v*|w|\n```z", [ent("italic", 0, 29)])),
                 ("**``a`b```\n|h|\n|-|\n|**v**|w|\n```z**",
-                 ("**``ab``\n|h|\n|-|\n|**v**|w|\n```z**", [ent("code", 5, 1)])),
+                 ("``a`b```\n|h|\n|-|\n|**v**|w|\n```z", [ent("bold", 0, 31)])),
                 ("_``a`b```\n|h|\n|-|\n|_v_|w|\n```z_",
-                 ("_``ab``\n|h|\n|-|\n|_v_|w|\n```z_", [ent("code", 4, 1)])),
+                 ("``a`b```\n|h|\n|-|\n|_v_|w|\n```z", [ent("italic", 0, 29)])),
                 # a stray marker in the text above closes in a cell; the rest of that row is literal too
                 ("Wrap code in ``` like this:\n| Marker | Use |\n|---|---|\n| ``` | block |\n| **x** | bold |",
                  ("Wrap code in  like this:\n| Marker | Use |\n|---|---|\n|  | block |\n| **x** | bold |",
@@ -327,13 +445,29 @@ class TgTableTests(unittest.TestCase):
                          ("x\nh\n-\nv", [ent("pre", 0, 1), ent("pre", 2, 5)]))
 
     def test_neg_backtick_run_in_cell_counts_once(self):
-        # the ``` in "`x```" belongs to an inline span and its tail, so the next one opens the block
-        self.assertEqual(to_entities("|h|\n|-|\n|`x``` ```\ny\n```"),
-                         ("|h|\n|-|\n|`x``` y", [ent("pre", 15, 1)]))
+        # a run closes only at a run of its own length, in the row scan as in the parser
+        text = "|h|\n|-|\n|`x``` ```\ny\n```"  # the first two ``` are a pair, the third never closes
+        self.assertEqual(to_entities(text), (text, []))
+        self.assertEqual(to_entities("|h|\n|-|\n|*v*````\ny\n````\n*z*"),
+                         ("|h|\n|-|\n|*v*y\nz", [ent("pre", 12, 1), ent("italic", 14, 1)]))
         self.assertEqual(to_entities("|h|\n|-|\n|*v*````\ny\n```\n*z*"),
-                         ("|h|\n|-|\n|*v*`\ny\nz", [ent("pre", 12, 3), ent("italic", 16, 1)]))
+                         ("|h|\n|-|\n|*v*````\ny\n```\nz", [ent("italic", 23, 1)]))
         # the closer search and the parser agree on a run that is plain text
         self.assertEqual(to_entities("*``b a ``*"), ("``b a ``", [ent("italic", 0, 8)]))
+
+    def test_neg_cells_after_closing_fence_literal(self):
+        # the row that closes the block needs no pipe of its own: it is still a row of the refused table
+        head = "|h|k|\n|-|-|\n|x|"
+        for tail, want, more in (
+                ("*v*", "*v*", []), ("*v*|", "*v*|", []), (" **v** `c`", " **v** `c`", []),
+                ("*v*\n*z*", "*v*\nz", [ent("italic", 20, 1)]),        # the next line is not a row
+                ("*v*\n|*w*|z|", "*v*\n|*w*|z|", []),                  # the next line is one
+                ("  \n*z*", "  \nz", [ent("italic", 19, 1)]),          # nothing left in the row
+                ("_v_```\nq\n```*w*", "_v_q*w*", [ent("pre", 19, 1)])):  # and a second block in it
+            self.assertEqual(to_entities(head + "```\ny\n```" + tail),
+                             (head + "y" + want, [ent("pre", 15, 1)] + more), tail)
+        # outside a table the text after a block is formatted as before
+        self.assertEqual(to_entities("```\ny\n```*v*"), ("yv", [ent("pre", 0, 1), ent("italic", 1, 1)]))
 
     def test_row_ending_in_code_span_is_drawn(self):
         self.assertEqual(to_entities("h|`k`\n-|-\n1|2"), ("h  k\n-  -\n1  2", [ent("pre", 0, 14)]))
@@ -435,6 +569,15 @@ class TgTableTests(unittest.TestCase):
         # the padding of the next column follows the same width
         self.assertEqual(table_to_pre(table(["abc", "n"], ["\u2630", "1"], ["\u25b6", "2"])),
                          "abc  n\n---  -\n\u2630   1\n\u25b6   2")
+
+    def test_unicode_16_symbols_width_two(self):
+        wide = [0x268a, 0x268c, 0x268f, 0x4dc0, 0x4dff, 0x1d300, 0x1d356, 0x1d360, 0x1d376]
+        cells = [(chr(c), 2) for c in wide] + [(chr(c), 1) for c in (0x2689, 0x2690)]
+        for cell, width in cells:
+            self.assertEqual(table_to_pre(table(["h"], [cell])), "h\n" + "-" * width + "\n" + cell, ascii(cell))
+        for c in wide:
+            self.assertIsNotNone(table_to_pre(table(["h"], [chr(c) * 16])), hex(c))
+            self.refused(table(["h"], [chr(c) * 17]))
 
     def test_table_becomes_pre_entity(self):
         text = "\n".join(["**Özet** 😀"] + table(["Ad", "Not"], ["Ali", "✅"], ["Ece", "*5*"]) + ["", "_son_"])
