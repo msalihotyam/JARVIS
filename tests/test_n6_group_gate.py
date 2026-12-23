@@ -2390,10 +2390,15 @@ class E8PendingTests(unittest.TestCase):
                 self.assertEqual((got["slices"], got["refused"], self.waiting), (10, [self.GAP + "s10"], []))
                 self.assertNotIn("handed to", str(self.indexed()))
 
+    def declare(self, *chain):
+        (self.tmp / "backlog.json").write_text(json.dumps({"slices": [
+            {"id": i, "chain": list(chain) if i == "s10" else []} for i in IDS[:20]]}), encoding="utf-8")
+
+    @staticmethod
+    def finish(lane, status="PASS"):
+        return {"event": "finish", "lane": lane, "status": status}
+
     def test_slice_waits_for_a_check_that_was_queued_by_hand(self):
-        def declared(*chain):
-            (self.tmp / "backlog.json").write_text(json.dumps({"slices": [
-                {"id": i, "chain": list(chain) if i == "s10" else []} for i in IDS[:20]]}), encoding="utf-8")
         waits, gap = ([], ["s10"]), ([self.GAP + "s10"], [])
         for name, chain, lanes, want in (
                 ("a running check", (), {"CLREV-s10": {"status": "RUNNING"}}, waits),
@@ -2405,9 +2410,39 @@ class E8PendingTests(unittest.TestCase):
                 ("it ended with no verdict: nothing is to come", ("CLREV",),
                  {"CLREV-s10": {"finished": True, "status": "GREEN"}}, gap)):
             with self.subTest(name):
-                self.conveyor(**lanes)
-                declared(*chain)
+                self.conveyor(*(self.finish(n, s["status"]) for n, s in lanes.items() if s.get("finished")), **lanes)
+                self.declare(*chain)
                 self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), want)
+
+    def writer_read(self, path):
+        """The same files as the gate reads, and the reports it does not see: every one blocks in an odd form."""
+        if path.parent.name == "reports":
+            return "STATUS: BLOCKED: two findings\n"
+        return (self.tmp / path.name).read_text(encoding="utf-8")
+
+    def test_writer_and_gate_answer_the_same_for_a_check_queued_by_hand(self):
+        """N6ROWS1FIX: one chain index over the same files, and neither side needs a report to read it."""
+        refused = {"event": "chain_refused", "src": "s10", "reason": "report has a finding line"}
+        lent = {"finished": True, "status": "PASS", "healed_by": "CDX-s11"}
+        heal = {"event": "heal", "lane": "CDX-s10", "was": "BLOCKED", "status": "PASS", "by": "CDX-s11"}
+        ours, both = [refused, self.finish("CLREV-s10")], {"CLREV-s10": self.DONE, "CDX-s10": lent}
+        blocks, waits, gap = ("block", "chained check CDX-s10 BLOCKED"), ([], ["s10"]), ([self.GAP + "s10"], [])
+        full = ("CLREV", "CDX", "INT")
+        for name, chain, events, lanes, writer, reader in (
+                ("healed", full, [*ours, self.finish("CDX-s10", "BLOCKED"), heal], both, blocks, gap),
+                ("healed, no landing", full[:2], [*ours, self.finish("CDX-s10", "BLOCKED"), heal], both, blocks, gap),
+                ("its own pass", full, [*ours, self.finish("CDX-s10")], both,
+                 ("excluded", "chained check declared chain pending"), waits),
+                ("no finish event", full, [*ours, heal], both,
+                 ("excluded", "chained check CDX-s10 without a finish event pending"), gap),
+                ("only a landing declared", ("INT",), [refused], {},
+                 ("excluded", "chained check refused chain pending"), gap)):
+            with self.subTest(name):
+                self.conveyor(*events, **lanes)
+                self.declare(*chain)
+                snap = n6_shadow.load("", read=self.writer_read)
+                self.assertEqual(n6_shadow.conveyor_verdict(snap, "s10"), writer)
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), reader)
 
     def test_slice_waits_with_its_heir(self):
         self.conveyor(self.handed("s10", "h1"), self.review("h1"), h1=self.DONE)

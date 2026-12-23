@@ -1601,8 +1601,14 @@ class PrescreenAndHandQueuedTests(unittest.TestCase):
         self.declared: tuple[str, ...] = ("CLREV", "CDX")
 
     def judge(self, *events: dict[str, object], **children: dict[str, object]) -> tuple[str, object, object]:
+        """`TrainReadyTests.judge`, with the finish event the conveyor writes for every finished child."""
         self.other.declared = self.declared
-        return self.other.judge(*events, **children)
+        ends = [self.finish(name, state.get("status")) for name, state in children.items() if state.get("finished")]
+        return self.other.judge(*events, *ends, **children)
+
+    @staticmethod
+    def finish(lane: object, status: object) -> dict[str, object]:
+        return {"event": "finish", "lane": lane, "status": status}
 
     def test_neg_autofix_event_alone_is_no_handover(self) -> None:
         self.assert_pending(self.judge(self.QUEUED), "declared chain")
@@ -1659,40 +1665,81 @@ class PrescreenAndHandQueuedTests(unittest.TestCase):
         self.declared = ()
         self.assert_pending(self.judge(self.FORM, **both(self.PASS)), "refused chain")
 
-    def healed(self, *events: dict[str, object], **review: object) -> tuple[str, str]:
+    def healed(self, *events: dict[str, object], ends: tuple[dict[str, object], ...] | None = None,
+               **review: object) -> tuple[str, str]:
         """The live shape of XLSXRULE1FIX: its review by hand blocked, and hours later heal() lent it
-        the PASS of CDX-L2, the review of the next fix. (verdict, conveyor reason) of L."""
+        the PASS of CDX-L2, the review of the next fix. (verdict, conveyor reason) of L.
+        ``ends`` are the finish events of CDX-L, by default the one that blocked."""
         sha, blocked = self.other.SHA, "STATUS: BLOCKED\r\nFINDINGS: 1\r\nF1 MAJOR a.py:1 wrong\r\n"
         cdx = {**self.PASS, "healed_by": "CDX-L2", **review}
         text = cdx.pop("report", blocked)
         lanes = {"L": self.PASS, "L2": self.PASS, "CLREV-L": self.PASS, "CDX-L": cdx, "CDX-L2": self.PASS}
         reports: dict[str, Any] = {**dict.fromkeys(lanes), "L": f"STATUS: PASS\nCOMMIT: {sha}\n", "CDX-L": text}
         row = {"ts": "2026-12-23T14:20:00", "src": "L", "sha": sha}
-        snap = n6_shadow.Snapshot(lanes, tuple({**row, **e} for e in events), reports,
+        log = (*events, self.finish("CLREV-L", "PASS"),
+               *((self.finish("CDX-L", "BLOCKED"),) if ends is None else ends), self.finish("CDX-L2", "PASS"),
+               {"event": "heal", "lane": "CDX-L", "was": "BLOCKED", "status": "PASS", "by": "CDX-L2"})
+        snap = n6_shadow.Snapshot(lanes, tuple({**row, **e} for e in log), reports,
                                   declared={"L": self.declared})
         got = n6_shadow.compare("unused", clock=clock, read=mock.Mock(side_effect=AssertionError("read")),
                                 head=lambda _l: sha, snap=snap)
         found = next(r for r in got["records"] if r["lane"] == "L")
         return found["verdict"], found["conveyor"]["reason"]
 
+    LENT = ("agree", "chained check CDX-L BLOCKED")
+
     def test_a_pass_lent_to_a_hand_queued_review_does_not_pass_the_slice(self) -> None:
         for self.declared in (("CLREV", "CDX"), ("CLREV", "CDX", "INT")):
             with self.subTest(self.declared):
-                self.assertEqual(self.healed(self.FORM), ("agree", "chained check CDX-L BLOCKED"))
+                self.assertEqual(self.healed(self.FORM), self.LENT)
 
-    def test_neg_only_a_lent_pass_over_a_blocking_report_blocks(self) -> None:
-        own = "STATUS: PASS\nFINDINGS: 0\n"
-        cases: tuple[dict[str, object], ...] = (
-            {"healed_by": "CDX-L"}, {"healed_by": None}, {"healed_by": 7}, {"healed_by": ["CDX-L2"]},
-            {"report": own}, {"report": None}, {"report": ""}, {"report": "STATUS: BLOCKED2\n"},
-            {"report": own + "STATUS: BLOCKED\n"})
-        for case in cases:
-            with self.subTest(str(case)):
-                self.assertEqual(self.healed(self.FORM, **case), ("agree", "lane finished PASS"))
+    def test_a_lent_pass_is_judged_by_the_event_log_and_never_by_the_report(self) -> None:
+        reports: tuple[str | None, ...] = (
+            "STATUS: BLOCKED: two findings\n", "STATUS: BLOCKED \n", "**STATUS: BLOCKED**\n", "# Review\nSTATUS: BLOCKED\n",
+            "\nSTATUS: BLOCKED\n", "STATUS: PASS\n", "", None)
+        for report in reports:
+            with self.subTest(str(report)):
+                self.assertEqual(self.healed(self.FORM, report=report), self.LENT)
+        for healed_by in ("CDX-L", None, 7, ["CDX-L2"]):  # who lent it, or that nobody says so, changes nothing
+            with self.subTest(healed_by=healed_by):
+                self.assertEqual(self.healed(self.FORM, healed_by=healed_by), self.LENT)
+
+    def test_the_last_own_finish_of_a_hand_queued_review_decides(self) -> None:
+        good, bad = self.finish("CDX-L", "PASS"), self.finish("CDX-L", "BLOCKED")
+        for status in ("FAIL", "DROPPED", "STUCK", "GREEN", "pass", "", None, True, ["PASS"], {"PASS": 1}):
+            with self.subTest(str(status)):
+                self.assertEqual(self.healed(self.FORM, ends=(good, self.finish("CDX-L", status))), self.LENT)
+        self.assertEqual(self.healed(self.FORM, ends=(good, bad)), self.LENT)
+        bare = {key: value for key, value in good.items() if key != "status"}
+        self.assertEqual(self.healed(self.FORM, ends=(good, bare)), self.LENT)  # no status is no PASS
+        for ends in ((good,), (bad, good), (good, bad, good)):
+            with self.subTest(ends=len(ends)):  # its own later PASS is no lent one
+                self.assertEqual(self.healed(self.FORM, ends=ends), ("agree", "lane finished PASS"))
         self.assertEqual(self.healed(self.FORM, finished=False), ("excluded", "chained check CDX-L pending"))
         # a review that a chain event names is read as before this slice
         named: dict[str, object] = {"event": "chain", "step": "CDX", "id": "CDX-L"}
         self.assertEqual(self.healed(named), ("agree", "lane finished PASS"))
+
+    def test_neg_a_hand_queued_pass_without_a_finish_event_is_no_pass(self) -> None:
+        good = self.finish("CDX-L", "PASS")
+        for name, ends in (("none", ()), ("another lane's", (self.finish("CDX-LX", "PASS"),)),
+                           ("no name", ({**good, "lane": None},)), ("a list", ({**good, "lane": ["CDX-L"]},)),
+                           ("a start", ({**good, "event": "start"},))):
+            with self.subTest(name):
+                self.assertEqual(self.healed(self.FORM, ends=ends),
+                                 ("excluded", "chained check CDX-L without a finish event pending"))
+
+    def test_a_refused_chain_with_no_review_to_queue_stays_refused(self) -> None:
+        both = {"CLREV-L": self.PASS, "CDX-L": self.PASS}
+        for steps in (("INT",), (), None):
+            for lanes in ({}, both):
+                with self.subTest(steps=steps, lanes=len(lanes)):
+                    snap = n6_shadow.Snapshot(
+                        {"L": self.PASS, **lanes}, ({**self.FORM, "src": "L"}, *(self.finish(n, "PASS") for n in lanes)),
+                        {}, declared={} if steps is None else {"L": steps})
+                    self.assertIn("refused chain", n6_shadow.chain_index(snap)["L"])
+                    self.assertEqual(n6_shadow.conveyor_verdict(snap, "L"),
+                                     ("excluded", "chained check refused chain pending"))
 
     def test_a_blocked_slice_does_not_wait_for_a_hand_queued_review(self) -> None:
         alone = self.judge(L=self.RED)

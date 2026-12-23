@@ -600,7 +600,7 @@ def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tupl
 
     def read(path: Path) -> str:  # load() asks for the files of one root; here they are named one by one
         if path.parent.name == "reports":
-            raise FileNotFoundError(path.name)  # conveyor_verdict reads no report
+            raise FileNotFoundError(path.name)  # neither chain_index nor conveyor_verdict reads one
         file = lanes if path.name == "lanes.json" else events if path.name == "events.jsonl" else events.with_name(path.name)
         try:
             with _plain_path(file, "event log").open("rb") as handle:
