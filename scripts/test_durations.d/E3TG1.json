@@ -1,0 +1,9 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_attn_tg.TestModule": 0.1,
+  "tests.test_attn_tg.TestNeverSends": 0.2,
+  "tests.test_attn_tg.TestSends": 0.1,
+  "tests.test_attn_tg.TestShadow": 0.1
+ }
+}
