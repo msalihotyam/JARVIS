@@ -15,8 +15,8 @@ and on a confirmed quit; the power-up on every return (WindowPowerFx).
 from __future__ import annotations
 
 from tests.test_ui import _APP, UiTestCase, find, pump, reflow_still, tap  # noqa: F401 - the offscreen platform and the application
-from tests.helpers import wait_until
-from tests.test_v21win import assert_safety_limit, record_call
+from tests.helpers import CHECK_FLOOR_MS, wait_until
+from tests.test_v21win import assert_safety_limit, record_call, record_end
 
 from PySide6.QtCore import SIGNAL, QObject  # noqa: E402
 
@@ -55,13 +55,15 @@ class WindowPowerCloseTests(UiTestCase):
         from jarvis.ui.tray import TrayController
         _bridge, root, fx = self.window()
         at_call = record_call(fx, _bridge, "hiddenToTray()")
+        at_end = record_end(fx, at_call)
         root.close()                                                    # the X (and Alt+F4)
         self.assertEqual(("down", 1, True), (fx.property("phase"), fx.property("plays"), root.isVisible()))
         self.assertEqual([], self.hidden)                               # not before the effect
         assert_safety_limit(self, fx)
         root.close()                                                    # a second close while it runs
-        self.assertTrue(wait_until(lambda: not root.isVisible(), 1000))
+        self.assertTrue(wait_until(lambda: not root.isVisible(), CHECK_FLOOR_MS))
         self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)      # the effect ended first, the room fully dark
+        self.assertEqual([at_call], at_end)                              # in the emit that ended the run, not later
         self.assertEqual([("down", 1.0, 1.0)], self.hidden)             # the band shrunk into the core, then the hide
         pump(700)
         self.assertEqual((1, 1, []), (len(self.hidden), fx.property("plays"), self.quits))
@@ -99,11 +101,13 @@ class WindowPowerCloseTests(UiTestCase):
         confirm = find(root.contentItem(), "confirmAccept")
         self.assertIsNotNone(confirm)
         at_call = record_call(fx, signal="quitNow()")
+        at_end = record_end(fx, at_call)
         tap(root, confirm)                                              # the confirmation
         self.assertEqual(("down", []), (fx.property("phase"), self.quits))
         assert_safety_limit(self, fx)
-        self.assertTrue(wait_until(lambda: bool(self.quits), 1000))
+        self.assertTrue(wait_until(lambda: bool(self.quits), CHECK_FLOOR_MS))
         self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)      # the effect ended first, the room fully dark
+        self.assertEqual([at_call], at_end)                              # in the emit that ended the run, not later
         self.assertEqual([("down", 1.0, 1.0)], self.quits)
         pump(700)
         self.assertEqual((1, True, "down"), (len(self.quits), bridge.quitting, fx.property("phase")))  # dark to the end
@@ -112,11 +116,13 @@ class WindowPowerCloseTests(UiTestCase):
     def test_a_stalled_timeline_still_hides_to_the_tray(self) -> None:
         _bridge, root, fx = self.window()
         at_call = record_call(fx, _bridge, "hiddenToTray()")
+        at_end = record_end(fx, at_call)
         root.close()
         fx.findChild(QObject, "windowPowerRun").setProperty("running", False)   # the window not drawn
         assert_safety_limit(self, fx)
-        self.assertTrue(wait_until(lambda: not root.isVisible(), 1000))
+        self.assertTrue(wait_until(lambda: not root.isVisible(), CHECK_FLOOR_MS))
         self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)      # the safety ends it whole
+        self.assertEqual([at_call], at_end)                              # in the safety's own trigger, not later
         self.assertEqual(1, len(self.hidden))
 
     def test_ambient_off_closes_hides_and_quits_at_once(self) -> None:

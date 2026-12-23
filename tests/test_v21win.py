@@ -18,7 +18,7 @@ import re
 import unittest
 
 from tests.test_ui import _APP, UiTestCase, find, pump, tap  # noqa: F401 - the offscreen platform and the application
-from tests.helpers import wait_until
+from tests.helpers import CHECK_FLOOR_MS, wait_until
 from tests.test_motion_6g import EXCEPTIONS, QML_DIR, durations, gated
 
 from PySide6.QtCore import SIGNAL, QObject, Qt  # noqa: E402
@@ -43,6 +43,23 @@ def record_call(fx, sender=None, signal: str = "minimizeNow()") -> list:
         (fx.property("phase"), fx.property("t"), fx.property("contentOpacity"), fx.property("shrink"),
          run.property("running"))))
     return at_call
+
+
+def record_end(fx, calls: list) -> list:
+    """``calls`` as they stood in the very emit that ended each power run - the timeline's finished()
+    or the safety's triggered(): a call that comes any later is not in it. Connect it before the run
+    starts. Which of the two ends a run is not told: after a long stall the safety may be first. The
+    third way, the real-time deadline of slow frames, emits neither, so it is disarmed here."""
+    at_end: list = []
+    for name, signal in (("windowPowerRun", "finished()"), ("windowPowerSafety", "triggered()")):
+        QObject.connect(fx.findChild(QObject, name), SIGNAL(signal), lambda: at_end.append(list(calls)))
+
+    def disarm() -> None:
+        if fx.property("phase") == "down" and fx.property("due") > 0:
+            fx.setProperty("due", 0.0)
+
+    QObject.connect(fx, SIGNAL("dueChanged()"), disarm)
+    return at_end
 
 
 def assert_safety_limit(test: unittest.TestCase, fx) -> None:
@@ -86,14 +103,16 @@ class WindowPowerFxTests(UiTestCase):
         _bridge, root, fx, spy = self.window()
         control = self.minimize_control(root)
         at_call = record_call(fx)
+        at_end = record_end(fx, at_call)
         tap(root, control)
         self.assertEqual(("down", True, False, 1), (fx.property("phase"), fx.isVisible(), fx.isEnabled(), fx.property("plays")))
         self.assertEqual(0, spy.count())                                          # not before the effect
         assert_safety_limit(self, fx)
         tap(root, control)                                                        # a second click while it runs
-        self.assertTrue(wait_until(lambda: spy.count() >= 1, 1000))
+        self.assertTrue(wait_until(lambda: spy.count() >= 1, CHECK_FLOOR_MS))
         # The effect ran first: the power-down timeline at its end, the room fully dark, the band shrunk into the core.
         self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)
+        self.assertEqual([at_call], at_end)                                       # in the emit that ended the run, not later
         self.assertEqual("Minimized", root.visibility().name)
         pump(700)
         self.assertEqual(1, spy.count())                                          # once, never again from the safety Timer
@@ -159,11 +178,13 @@ class WindowPowerFxTests(UiTestCase):
         run = fx.findChild(QObject, "windowPowerRun")
         self.assertIsNotNone(run)
         at_call = record_call(fx)
+        at_end = record_end(fx, at_call)
         tap(root, self.minimize_control(root))
         run.setProperty("running", False)                                        # the window not drawn: the timeline stalls
         assert_safety_limit(self, fx)
-        self.assertTrue(wait_until(lambda: spy.count() >= 1, 1000))
+        self.assertTrue(wait_until(lambda: spy.count() >= 1, CHECK_FLOOR_MS))
         self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)              # the safety ends it whole
+        self.assertEqual([at_call], at_end)                                       # in the safety's own trigger, not later
         self.assertEqual("Minimized", root.visibility().name)
         self.restore(root)
         run.setProperty("running", False)
