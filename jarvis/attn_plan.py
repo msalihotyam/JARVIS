@@ -12,7 +12,9 @@ Nothing is sent here. The only mode is "shadow": a plan says what would be
 done. The caller records each step it takes and passes the times back in
 ``Alert.sent``; to do a step only once, it must claim (alert, channel) before
 it acts. A B alert that began keeps its route: with ``Alert.route`` set, plan()
-gives the steps of it that are missing, outside the daily cap. A row that
+gives the steps of it that are missing, outside the daily cap. With ``Alert.begun``
+False the route is only written down: it takes a place under the cap like a new
+alert, and over the cap it gets the summary line instead. A row that
 cannot be trusted is listed in ``Plan.refused`` and the other rows are still
 planned: the caller must show that list, because a refused row may be an urgent
 alert.
@@ -62,6 +64,7 @@ REASONS = {
     "bad_seen": "seen must be true or false",
     "bad_sent": "sent must map known channels to times",
     "bad_route": "route must be a tuple of known channels, each once",
+    "bad_begun": "begun must be true or false, and not false when a step was sent",
     "time_ahead": "alert time is later than now",
     "duplicate_id": "alert id is used by more than one row",
     "internal": "plan could not be computed",
@@ -86,6 +89,7 @@ class Alert:
     seen: bool = False
     sent: dict[str, int] = field(default_factory=dict[str, int])
     route: tuple[str, ...] = ()  # of a B alert that began before: the steps planned for it then
+    begun: bool = True  # False: no step of the route was ever recorded
 
 
 @dataclass(frozen=True)
@@ -120,7 +124,7 @@ def plan(alerts: object, focus: object, now: object, b_told_today: object,
     """Steps due at ``now``, urgent first, and the next time to call again.
 
     ``b_told_today`` is the number of B alerts already told on this Istanbul day,
-    with those of them that have a ``route``.
+    with those of them that have a ``route``, without those that are not ``begun``.
     A word that is not in FOCUS counts as UNKNOWN; anything but a word is refused.
     Call again at ``wake_at``, and also whenever an alert is raised or seen or
     the focus changes.
@@ -159,8 +163,8 @@ def _plan(alerts: object, focus: object, now: object, told: object, mode: object
             channels, waits = _urgent(alert, focus, now)
         elif alert.tier == "B":
             channels, waits = _important(alert, focus, now, told)
-            # a summary line comes only after the cap: counting it changes nothing
-            told += bool(channels) and not alert.route
+            # a line in the summary is not telling
+            told += channels not in ([], ["summary"]) and not (alert.route and alert.begun)
         else:
             channels, waits = _done(alert, focus, now)
         steps += [Step(alert.id, ch, sound(alert.tier, ch, focus, now)) for ch in channels]
@@ -218,7 +222,10 @@ def _alert(raw: object, now: int) -> Alert:
         if type(channel) is not str or channel not in CHANNELS or channel in channels:
             raise _Refuse("bad_route")
         channels.append(channel)
-    return Alert(aid, tier, raised, seen, times, tuple(channels))
+    begun = cast(object, raw.begun)
+    if type(begun) is not bool or (times and not begun):
+        raise _Refuse("bad_begun")
+    return Alert(aid, tier, raised, seen, times, tuple(channels), begun)
 
 
 def _after_night(at: int) -> int:
@@ -254,11 +261,11 @@ def _important(alert: Alert, focus: str, now: int, told: int) -> tuple[list[str]
     waits = _held(focus, now, (PRESENT, AWAY))
     if waits:
         return [], waits
+    if told >= B_PER_DAY and not (left and alert.begun):
+        return ["summary"], []
     if left:
         due = [channel for channel in left if focus != AWAY or channel not in ("ring", "toast")]
         return due, [] if due == left else [now + RECHECK_S]  # these wait for his return, as in _urgent
-    if told >= B_PER_DAY:
-        return ["summary"], []
     return ["telegram"] if focus == AWAY else ["ring", "toast", "telegram"], []
 
 

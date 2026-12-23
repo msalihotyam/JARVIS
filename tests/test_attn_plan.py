@@ -248,6 +248,21 @@ class TestDecided(unittest.TestCase):
         whole = Alert("old", "B", NOON - 9, sent={"telegram": NOON - 9}, route=("telegram",))
         self.assertEqual((run([whole]).steps, run([whole]).wake_at), ((), None))
 
+    def test_neg_b_with_a_written_route_only_competes_for_a_place(self):
+        def old(raised, route=("telegram",)):
+            return Alert("old", "B", raised, route=route, begun=False)
+        new = [Alert(f"b{i}", "B", NOON - 5) for i in range(ap.B_PER_DAY)]
+        first, last = run([*new, old(NOON - 9)]), run([*new, old(NOON - 1)])
+        self.assertEqual((channels(first, "old"), channels(first, "b3")), (["telegram"], ["summary"]))
+        self.assertEqual((channels(last, "old"), channels(last, "b3")), (["summary"], ["ring", "toast", "telegram"]))
+        self.assertEqual(channels(ap.plan([old(NOON)], "active", NOON, ap.B_PER_DAY), "old"), ["summary"])
+        line = run([*new, old(NOON - 9, ("summary",))])
+        self.assertEqual((channels(line, "old"), channels(line, "b3")), (["summary"], ["ring", "toast", "telegram"]))
+        away = run([old(NOON, ("ring", "toast", "telegram"))], "away")
+        self.assertEqual((channels(away, "old"), away.wake_at), (["telegram"], NOON + ap.RECHECK_S))
+        held = ap.plan([old(NOON)], "meeting", NOON, ap.B_PER_DAY)
+        self.assertEqual((held.steps, held.wake_at), ((), NOON + ap.RECHECK_S))
+
     def test_b_waits_until_ten(self):
         row = [Alert("a1", "B", at(3))]
         for focus, want in (("active", ["ring", "toast", "telegram"]), ("away", ["telegram"])):
@@ -334,6 +349,11 @@ class TestRefusals(unittest.TestCase):
     def test_neg_bad_route(self):
         for route in (None, [], ["ring"], "ring", ("voice",), ("ring", "ring"), (1,), (["ring"],)):
             self.row(Alert("x", "B", NOON, route=route), "bad_route")
+
+    def test_neg_bad_begun(self):
+        for begun in (0, 1, None, "false", []):
+            self.row(Alert("x", "B", NOON, route=("ring",), begun=begun), "bad_begun")
+        self.row(Alert("x", "B", NOON, sent={"ring": NOON}, route=("ring", "toast"), begun=False), "bad_begun")
 
     def test_neg_time_later_than_now_is_not_planned(self):
         self.row(Alert("x", "A", NOON + 1), "time_ahead")

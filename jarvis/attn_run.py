@@ -9,8 +9,10 @@ its output is called, so no step happens twice, also after a restart.
 
 One pass at a time: a second one on the same ledger does nothing and says "busy".
 The first pass that tells an important alert writes its route down; the alert is
-finished when each step of that route is recorded or given up, and it counts on
-the day it began only. A step that surely did not happen is given up after TRIES.
+finished when each step of that route is recorded or given up. It counts on the day
+of its first recorded step only, also when that claim was given back later; a route
+without a recorded step competes for the places of the day of each pass. A step
+that surely did not happen is given up after TRIES.
 A claim that could not be given back is kept in memory and given back first thing
 in the next pass; after a restart it stands, so the step is not done.
 
@@ -330,7 +332,8 @@ def _rows(alerts: dict[str, Any], dora: object, problems: list[str],
                 sent[step] = max(int(at), sent.get(step, 0))
         route = tuple(step for step in _route(alert) if not _given_up(alert, step)) if alert.tier == "B" else ()
         words[alert.key] = attn_tg.Alert(alert.key, alert.tier, said.text, about_dora, kind)
-        rows.append(attn_plan.Alert(alert.key, alert.tier, int(alert.raised_at), sent=sent, route=route))
+        rows.append(attn_plan.Alert(alert.key, alert.tier, int(alert.raised_at), sent=sent, route=route,
+                                    begun=bool(_tried(alert))))
     return words, rows
 
 
@@ -345,15 +348,16 @@ def _given_up(alert: Any, channel: str) -> bool:
 
 
 def _route(alert: Any) -> tuple[str, ...]:
-    """The steps of an important alert that began; () = it did not begin.
+    """The steps of an important alert as they were written down; () = not yet.
 
-    A record from before routes were written down shows it by the steps that were tried.
+    A line in the summary ends it: a written route that found no place was replaced by it.
+    A record from before routes were written down shows its route by the steps that were tried.
     """
     tried = _tried(alert)
-    if alert.route or not tried:
-        return alert.route
     if "summary" in tried:
         return ("summary",)
+    if alert.route or not tried:
+        return alert.route
     return ("telegram",) if tried == {"telegram"} else _ROUTE
 
 
@@ -369,16 +373,14 @@ def _finished(alert: Any) -> bool:
 
 
 def _told_today(alerts: dict[str, Any], now: int) -> int:
-    """Important alerts that began on this Istanbul day, finished or not; a line in the summary is not telling."""
+    """Important alerts whose first recorded step is of this Istanbul day; a line in the summary is not telling."""
     def day(at: float) -> int:
         return int(at + attn_plan.ISTANBUL_OFFSET_S) // 86400
     told = 0
     for alert in alerts.values():
-        if alert.tier == "B" and (_tried(alert) | set(alert.route)) - {"summary"}:
-            began = [*alert.steps.values(), *(at for _, _, at in alert.released)]
-            if alert.planned_at is not None:
-                began.append(alert.planned_at)
-            told += day(min(began)) == day(now)
+        if alert.tier == "B" and _tried(alert) - {"summary"}:
+            first = min([*alert.steps.values(), *(at for _, _, at in alert.released)])
+            told += day(first) == day(now)
     return told
 
 
