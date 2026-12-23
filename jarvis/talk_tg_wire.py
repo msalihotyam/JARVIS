@@ -25,6 +25,9 @@ TGMEDIAWORK1B: _build makes ONE MediaQueue (talk/state/telegram_media.jsonl) and
 TgInbox (put) and to the media worker; the tg_inbox slot is a two-source composite (the Telegram text inbox
 first, the finished media second) whose close() stops the worker, then closes the inbox and the queue.
 K24 off returns Off before any queue, thread or source exists.
+
+TGSTATUSWIRE1: a text that is only a status question (tg_status.is_status) is answered once by the intake
+thread from the service's job list, through the same gated send; it is never held for the brain.
 """
 from __future__ import annotations
 
@@ -42,7 +45,7 @@ from pathlib import Path
 from jarvis import egress_one, job_sources, phone_approve
 from jarvis import talk_boundary as tb
 from jarvis import talk_attach_index, talk_phone_send, talk_redact, talk_tg_in, talk_tg_media_queue, talk_tg_media_work, talk_tg_out
-from jarvis import telegram_client, telegram_offset, telegram_token
+from jarvis import telegram_client, telegram_offset, telegram_token, tg_status
 from jarvis.telegram_out import MAX_CALLBACK_BYTES, Request, build_request
 
 CHAT_MAX = 2**52
@@ -177,10 +180,12 @@ class Background:
     thread calls the inner inbox, so TgInbox stays single-threaded. With an intake file the decision
     (H, refused uids) is saved before anything shows, so after a restart a uid <= H is held again
     without the bound and a refused one is acked with no second BUSY (TGINTAKE1FIX2); so a crash
-    between that save and the BUSY send drops that BUSY: the uid stays refused and is acked silently."""
+    between that save and the BUSY send drops that BUSY: the uid stays refused and is acked silently.
+    A status question (status given: a callable that makes the answer text) takes the refused path too,
+    whatever is held, with that answer in place of BUSY: saved first, sent once, never retried or held."""
 
-    def __init__(self, inner, store, media=None, worker=None, queue=None, busy=None, intake=None):
-        self.inner, self._store, self._busy, self._intake = inner, store, busy, intake
+    def __init__(self, inner, store, media=None, worker=None, queue=None, busy=None, intake=None, status=None):
+        self.inner, self._store, self._busy, self._intake, self._status = inner, store, busy, intake, status
         self._state = None if intake is not None else (0, frozenset())  # (H, R); None until the file loads
         self.state_errors = 0
         self._media, self._worker, self._taken = media, worker, frozenset()
@@ -243,7 +248,7 @@ class Background:
             except Exception:  # noqa: BLE001 - TgInbox counts its own failures
                 got = []
             top, refused = self._state[0], set(self._state[1])
-            done, busy, uids, hold = [], [], [], {}
+            done, busy, asked, uids, hold = [], [], [], [], {}
             with self._mutex:  # decide on copies: nothing shows before the decision is saved
                 if self._closed:
                     return
@@ -256,6 +261,9 @@ class Background:
                         done.append(uid)  # answered or refused: re-delivered until the offset passes it
                     elif uid in self._admitted or uid in hold:
                         continue
+                    elif self._status is not None and tg_status.is_status(item.get("text")):
+                        asked.append(uid)  # answered below even at the bound; never held for the brain
+                        refused.add(uid)
                     elif uid <= top or len(self._admitted) + len(hold) < INTAKE_BOUND:
                         hold[uid] = dict(item)  # <= H and not refused: held before a restart, held again
                     else:
@@ -282,10 +290,15 @@ class Background:
                     self._busy(BUSY)
                 except Exception:  # noqa: BLE001 - a failed send still refuses: the update is dropped
                     pass
+            for _ in asked:
+                try:
+                    self._busy(self._status())
+                except Exception:  # noqa: BLE001 - as BUSY: nobody knows if it left, so no second try
+                    pass
             with self._mutex:
                 if self._closed:
                     return
-                for uid in done + busy:
+                for uid in done + busy + asked:
                     try:
                         self.inner.ack(uid)
                     except Exception:  # noqa: BLE001 - still handled: the next round acks it again
@@ -590,6 +603,12 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
         if type(req) is Request:
             gated.call(req.method, req.body)
 
+    def status():  # the answer to a status question: counts and states only, no job title
+        try:
+            return tg_status.answer(jobs.jobs())
+        except Exception:  # noqa: BLE001 - no job source, or it failed: say so instead of staying silent
+            return tg_status.UNKNOWN
+
     def deliver(line):  # the worker's send: it keeps its pending-notice mark unless Telegram answered Ok
         req = build_request({"chat_id": chat, "kind": "text", "text": line}, chat)
         if type(req) is not Request or type(gated.call(req.method, req.body)) is not telegram_client.Ok:
@@ -616,7 +635,7 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
                                stuck=stuck, notice=send)
 
     slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME), stopped=worker.stopped), worker, queue, busy=send,
-                      intake=IntakeFile(state / INTAKE_NAME))
+                      intake=IntakeFile(state / INTAKE_NAME), status=status)
     return {"client": tg, "tg_inbox": slot, "delivery_log": keyed(state / DELIVERY_NAME),
             "chat_id": chat, "redact": talk_redact.redact}
 

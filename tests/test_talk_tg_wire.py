@@ -7,7 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import talk_redact, talk_tg_in, talk_tg_out, talk_tg_wire, telegram_client, telegram_offset, telegram_token
+from jarvis import job_sources, job_stop, talk_redact, talk_tg_in, talk_tg_out, talk_tg_wire
+from jarvis import telegram_client, telegram_offset, telegram_token, tg_status
 from jarvis.face import local_service
 from tests.adversarial import each, narrow_stdout
 from tests.test_talk_tg_in import CHAT, text
@@ -326,6 +327,181 @@ class FlowTest(Base):
         talk_tg_out.step([reply(1), reply(2)], got["delivery_log"], got["client"], NOW, settings,
                          redact=got["redact"])  # the next start sends both
         self.assertEqual([b["text"] for b in made[0].sends()], ["cevap", "cevap"])
+
+
+class StatusTest(Base):
+    """TGSTATUSWIRE1 on the real TgInbox, offset file and intake file: rounds are driven by hand, no thread."""
+
+    BRAIN = "phone item that must reach the brain"
+    ANSWER = "Şu an açık iş: 1\n- yanıt: 1 sürüyor"
+
+    def wire(self, updates, jobs="real", halt=None, send=None, root=None):
+        """(slot, client) as the service builds them; jobs: its one Sources with a running brain turn."""
+        if jobs == "real":
+            marks = NS(append=lambda root_id: None, load=set)
+            jobs = job_sources.Sources(job_stop.make_engine(marks, 5.0, clock=lambda: 1.0), lambda: 1700000000)
+            self.assertIs(type(jobs.begin("brain_turn", "gizli başlık", stoppable=False)), str)
+        made = []
+
+        def client(getter, chat):
+            made.append(FakeClient(getter, chat, updates=updates, send=send))
+            return made[-1]
+        got = talk_tg_wire.build(root or self.root, cfg(), Reader(), keyed=local_service.KeyedFile, clock=NOW,
+                                 client=client, jobs=jobs, halt=halt)
+        self.assertIs(type(got), dict)
+        self.addCleanup(got["tg_inbox"].close)
+        return got["tg_inbox"], made[0]
+
+    def offset(self):
+        path = self.root / "talk" / "state" / talk_tg_wire.OFFSET_NAME
+        return telegram_offset.load_state(path.read_text(encoding="utf-8")) if path.exists() else 0
+
+    def said(self, client):
+        return [body["text"] for body in client.sends()]
+
+    def test_neg_other_chat_gets_no_status(self):
+        bot = {"from": {"id": CHAT, "is_bot": True}}
+        slot, client = self.wire([text(5, "durum", chat=CHAT + 1), text(6, "durum", ctype="group"),
+                                  text(7, "durum", **bot)])
+        slot._round()
+        slot._round()
+        self.assertEqual((self.said(client), slot._admitted), ([], {}))
+
+    def test_neg_replayed_update_answers_once(self):
+        updates = [text(4, self.BRAIN), text(5, "durum")]  # 4 stays unanswered: the offset cannot pass 5
+        slot, client = self.wire(updates)
+        for _ in range(3):
+            slot._round()
+        self.assertEqual(self.said(client), [self.ANSWER])
+        slot.close()
+        again, client = self.wire(updates)  # a restart: Telegram delivers both again
+        again._round()
+        again._round()
+        self.assertEqual((self.said(client), list(again._admitted)), ([], [4]))
+
+    def test_neg_two_rounds_at_once_answer_once(self):
+        entered, release, sent = threading.Event(), threading.Event(), []
+
+        def slow():
+            sent.append(1)
+            entered.set()
+            release.wait(10.0)
+            return telegram_client.Ok({})
+        self.addCleanup(release.set)
+        slot, client = self.wire([text(5, "durum")], send=slow)
+        threads = [threading.Thread(target=slot._round) for _ in range(2)]
+        threads[0].start()
+        self.assertTrue(entered.wait(10.0))
+        threads[1].start()  # the second caller arrives between the claim and the end of the send
+        release.set()
+        for thread in threads:
+            thread.join(10.0)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual((len(sent), self.said(client)), (1, [self.ANSWER]))
+
+    def test_neg_failed_send_is_not_retried(self):
+        def boom():
+            raise OSError("down")
+        for uid, send in ((5, boom), (15, lambda: telegram_client.Failed("network")),
+                          (25, lambda: telegram_client.Refused("http"))):
+            with self.subTest(uid):
+                slot, client = self.wire([text(uid, "durum")], send=send)
+                for _ in range(3):
+                    slot._round()
+                self.assertEqual(self.said(client), [self.ANSWER])
+                self.assertEqual((self.offset(), slot._admitted), (uid + 1, {}))
+                slot.close()
+
+    def test_neg_ack_that_raises_after_the_send_gives_no_second_answer(self):
+        slot, client = self.wire([text(5, "durum")])
+        with mock.patch.object(slot.inner, "ack", side_effect=OSError("disk")):
+            slot._round()
+            slot._round()
+        self.assertEqual((self.said(client), self.offset()), ([self.ANSWER], 0))
+        slot._round()
+        self.assertEqual((self.said(client), self.offset()), ([self.ANSWER], 6))
+
+    def test_neg_nothing_is_sent_before_the_claim_is_saved(self):
+        slot, client = self.wire([text(5, "durum")])
+        for keep in (mock.Mock(return_value=False), mock.Mock(side_effect=OSError("disk"))):
+            with mock.patch.object(slot._intake, "keep", keep):
+                slot._round()
+            self.assertEqual((self.said(client), self.offset()), ([], 0))
+        slot._round()
+        self.assertEqual((self.said(client), self.offset()), ([self.ANSWER], 6))
+
+    def test_neg_status_text_never_reaches_brain(self):
+        asks = ["durum", "/durum", "Durum?", "Ne yapıyorsun?"]
+        slot, client = self.wire([text(uid, body) for uid, body in enumerate(asks, 5)])
+        slot._round()
+        self.assertEqual((slot._admitted, self.offset()), ({}, 9))
+        slot._round()
+        self.assertEqual(slot._admitted, {})
+        self.assertEqual(self.said(client), [self.ANSWER] * 4)
+
+    def test_neg_stopped_service_sends_nothing(self):
+        halt = threading.Event()
+        slot, client = self.wire([text(5, "durum")], halt=halt)
+        halt.set()
+        slot._round()
+        self.assertEqual((self.said(client), slot._admitted), ([], {}))
+        slot.close()
+        slot, client = self.wire([text(9, "durum")], halt=threading.Event())
+        slot.close()  # closed before the round: not even decided
+        slot._round()
+        self.assertEqual(self.said(client), [])
+
+    def test_neg_no_job_title_and_no_failure_text_leaves(self):
+        slot, client = self.wire([text(5, "durum")])
+        slot._round()
+        self.assertEqual(self.said(client), [self.ANSWER])  # the running job is titled "gizli başlık"
+        slot.close()
+        slot, client = self.wire([text(15, "durum")], jobs=None)
+        slot._round()
+        self.assertEqual(self.said(client), [tg_status.UNKNOWN])
+        slot.close()
+        slot, client = self.wire([text(25, "durum")])
+        with mock.patch.object(job_sources.Sources, "jobs", side_effect=RuntimeError(SECRET)):
+            slot._round()
+        self.assertEqual(self.said(client), [tg_status.UNKNOWN])
+
+    def test_neg_a_raising_answer_does_not_stop_the_round(self):
+        inner = NS(take=lambda limit: [{"id": "tg.5", "kind": "text", "text": "durum", "handle": 5},
+                                       {"id": "tg.6", "kind": "text", "text": "selam", "handle": 6}], ack=mock.Mock())
+        slot = talk_tg_wire.Background(inner, NS(close=lambda: None), busy=mock.Mock(),
+                                       status=mock.Mock(side_effect=RuntimeError(SECRET)))
+        slot._round()
+        self.assertEqual((list(slot._admitted), inner.ack.mock_calls), ([6], [mock.call(5)]))
+
+    def test_plain_text_still_reaches_brain(self):
+        bodies = ["selam", "projenin durumu nedir", "durum raporu yaz", "/durumlar"]
+        slot, client = self.wire([text(uid, body) for uid, body in enumerate(bodies, 5)])
+        slot._round()
+        self.assertEqual([it["text"] for it in slot._admitted.values()], bodies)
+        self.assertEqual((self.said(client), self.offset()), ([], 0))
+
+    def test_without_a_status_source_the_text_is_held(self):
+        inner = NS(take=lambda limit: [{"id": "tg.5", "kind": "text", "text": "durum", "handle": 5}], ack=mock.Mock())
+        slot = talk_tg_wire.Background(inner, NS(close=lambda: None), busy=mock.Mock())
+        slot._round()
+        self.assertEqual((list(slot._admitted), slot._busy.called, inner.ack.called), ([5], False, False))
+
+    def test_status_answered_while_brain_is_busy(self):
+        full = [text(uid, self.BRAIN) for uid in range(1, talk_tg_wire.INTAKE_BOUND + 1)]
+        slot, client = self.wire(full + [text(8, "durum"), text(9, "bir soru daha")])
+        slot._round()
+        self.assertEqual(list(slot._admitted), [1, 2, 3, 4])  # the brain has acked none of them
+        self.assertEqual(sorted(self.said(client)), sorted([talk_tg_wire.BUSY, self.ANSWER]))
+        self.assertEqual(self.offset(), 0)  # still waits for the held ones
+        for uid in range(1, 5):
+            self.assertIs(slot.ack(uid), True)
+        slot._round()
+        self.assertEqual((self.offset(), len(self.said(client))), (10, 2))
+
+    def test_the_intake_thread_answers_by_itself(self):
+        slot, client = self.wire([text(5, "durum")])
+        self.assertEqual(drain(slot), [])
+        self.assertEqual((self.said(client), self.offset()), ([self.ANSWER], 6))
 
 
 class WireStoppedTest(unittest.TestCase):

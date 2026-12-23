@@ -1,6 +1,6 @@
 """TGSTATUS1: is a phone message a status question, and the short Turkish answer to it.
 
-Pure: no file, clock, network or model. Nothing calls it yet (the wiring is TGSTATUSWIRE1).
+Pure: no file, clock, network or model. Called by the Telegram intake in talk_tg_wire (TGSTATUSWIRE1).
 is_status matches only the whole message, so a sentence that contains "durum" still goes to the brain.
 answer gives counts, job kinds and states only; a job title can hold private text and never leaves here.
 Neither function raises: bad text is not a status question, a bad job list gets the fixed UNKNOWN answer.
