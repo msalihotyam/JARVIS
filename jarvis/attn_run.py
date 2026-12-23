@@ -7,6 +7,13 @@ and the only one: every step is recorded and no output is called. Every time of
 the ladder is a constant of attn_plan. A step is claimed in the ledger before
 its output is called, so no step happens twice, also after a restart.
 
+One pass at a time: a second one on the same ledger does nothing and says "busy".
+The first pass that tells an important alert writes its route down; the alert is
+finished when each step of that route is recorded or given up, and it counts on
+the day it began only. A step that surely did not happen is given up after TRIES.
+A claim that could not be given back is kept in memory and given back first thing
+in the next pass; after a restart it stands, so the step is not done.
+
 The ledger of the silent trial says "told" for alerts nobody heard: a mode that
 sends must start with another ledger file.
 
@@ -16,7 +23,7 @@ when attn_focus.read_focus answers another state than ``Result.focus``.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from jarvis import attn_events, attn_focus, attn_ledger, attn_plan, attn_tg, attn_tiers
@@ -24,14 +31,18 @@ from jarvis import attn_events, attn_focus, attn_ledger, attn_plan, attn_tg, att
 MODES: tuple[str, ...] = ("shadow",)
 OLD_S = 86400  # an info event older than this is not raised: the first pass would tell every old job
 RETRY_S = attn_plan.TELEGRAM_EVERY_S  # a step that surely did not happen is tried again after this
+TRIES = 3  # a step that surely did not happen this often is given up
 _NOT_DORA = ("quota_warning", "quota_limit")  # about the subscription, never about a Dora job
-_ROUTE = {"ring", "toast", "telegram"}  # what one important alert gets at the PC
-_TAKEN = ("already_raised", "already_claimed", "already_seen", "already_replaced")
+_ROUTE = ("ring", "toast", "telegram")  # what one important alert gets at the PC
+_TAKEN = ("already_raised", "already_claimed", "already_seen", "already_replaced", "already_planned")
+_Pending = list[tuple[str, str, int, int]]  # (alert id, step, n, when it was claimed)
+_PENDING: dict[str, _Pending] = {}  # by ledger: claims to give back that the ledger refused to take back
 
 REASONS = {
     "bad_time": "time must be integer epoch seconds",
     "bad_facts": "facts must be Facts",
     "bad_outputs": "outputs must be Outputs",
+    "busy": "another pass is running, nothing was done",
     "ledger": "the attention ledger could not be read, no step was done",
     "plan": "the steps could not be planned",
     "internal": "the pass stopped, steps may have happened",
@@ -74,7 +85,7 @@ class Done:
     alert_id: str
     channel: str
     sound: bool
-    state: str  # shadow, sent, not_sent (surely, tried again later) or unknown (not tried again)
+    state: str  # shadow, sent, not_sent (surely, tried again up to TRIES) or unknown (not tried again)
 
 
 @dataclass(frozen=True)
@@ -106,8 +117,10 @@ class _Refuse(Exception):
 class _Claims:
     """The one claim store: of an event when ``step`` is empty, else of one step of an alert."""
 
-    def __init__(self, path: object, now: int, tier: str = "", step: str = "", n: int = 0) -> None:
+    def __init__(self, path: object, now: int, tier: str = "", step: str = "", n: int = 0,
+                 pending: _Pending | None = None) -> None:
         self._path, self._now, self._tier, self._step, self._n = path, now, tier, step, n
+        self._pending = pending
         self.reason = ""  # why the last claim or release was refused
 
     def claim(self, key: str) -> bool:
@@ -122,8 +135,13 @@ class _Claims:
         raise RuntimeError("claim_failed")  # it may be recorded: nobody may act on it
 
     def release(self, key: str) -> bool:
-        return bool(self._step) and self._ok(attn_ledger.release_step(
-            self._path, key, self._step, self._n, self._now, self._now))
+        if not self._step:
+            return False
+        if self._ok(attn_ledger.release_step(self._path, key, self._step, self._n, self._now, self._now)):
+            return True
+        if self._pending is not None and self.reason != "not_claimed":
+            self._pending.append((key, self._step, self._n, self._now))
+        return False
 
     def _ok(self, got: object) -> bool:
         self.reason = "" if got is True else str(getattr(got, "reason", "unknown"))
@@ -154,10 +172,21 @@ def _tick(path: object, now: object, facts: object, focus_calls: object, outputs
         raise _Refuse("bad_facts")
     if type(outputs) is not Outputs:
         raise _Refuse("bad_outputs")
+    with attn_ledger.pass_lock(path) as held:
+        if isinstance(held, attn_ledger.Refused):
+            raise _Refuse("busy") if held.reason == "busy" else _Refuse("ledger", held.reason)
+        return _pass(path, now, facts, focus_calls, outputs, dora, mode, _PENDING.setdefault(held, []))
+
+
+def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Outputs,
+          dora: object, mode: str, pending: _Pending) -> Result:
     problems: list[str] = []
     waits: list[int] = []
+    settled = _settle(path, now, pending, problems, waits)
     raised = _raise(path, now, _events(facts, now, _load(path), problems), problems, waits)
     alerts = _load(path)
+    problems += [f"{step}:given_up" for key, step in settled if key in alerts and _given_up(alerts[key], step)]
+    del pending[:len(settled)]  # only now: a pass that stopped before this line names them the next time
     seen_as = attn_focus.read_focus(cast(Any, focus_calls))  # never raises
     focus = seen_as.state
     if focus == attn_plan.UNKNOWN:
@@ -171,25 +200,39 @@ def _tick(path: object, now: object, facts: object, focus_calls: object, outputs
         waits.append(plan.wake_at)
 
     done: list[Done] = []
+    routed: dict[str, bool] = {}  # important alerts that begin in this pass: is the route on disk
     for step in plan.steps:
         alert, channel = alerts[step.alert_id], step.channel
-        if alert.tier == "B" and any(name == channel for name, _ in alert.steps):
-            continue  # the part of the route that was done before
+        if alert.tier == "B" and not _route(alert):
+            if alert.key not in routed:
+                routed[alert.key] = _write_route(path, now, alert.key, plan.steps, problems, waits)
+            if not routed[alert.key]:
+                continue
+        if _given_up(alert, channel):
+            problems.append(f"{channel}:given_up")
+            continue
         again = max((at for name, _, at in alert.released if name == channel), default=-RETRY_S) + RETRY_S
         if again > now:
             waits.append(int(again))
             continue
         n = 1 + max((count for name, count in alert.steps if name == channel), default=0)
-        store = _Claims(path, now, step=channel, n=n)
+        if step.sound:  # a meeting may have begun since the plan was made
+            fresh = attn_focus.read_focus(cast(Any, focus_calls))
+            if fresh.state == attn_plan.UNKNOWN:
+                problems.append(f"focus:{fresh.reason}")
+            step = replace(step, sound=attn_plan.sound(alert.tier, channel, fresh.state, now))
+        store = _Claims(path, now, step=channel, n=n, pending=pending)
         state, code = _do(step, words[step.alert_id], store, outputs, mode)
         if code:
             problems.append(f"{channel}:{code}")
         if state:
             done.append(Done(step.alert_id, channel, step.sound, state))
-        if state == "not_sent":
-            waits.append(now + RETRY_S)
-        elif code:
+        if code:  # with not_sent: the claim could not be given back yet
             waits.append(now + attn_plan.RECHECK_S)
+        elif state == "not_sent" and _tries(alert, channel) + 1 >= TRIES:
+            problems.append(f"{channel}:given_up")
+        elif state == "not_sent":
+            waits.append(now + RETRY_S)
     return Result(mode, focus, raised, tuple(done), min(waits, default=None), tuple(dict.fromkeys(problems)))
 
 
@@ -198,6 +241,33 @@ def _load(path: object) -> dict[str, Any]:
     if isinstance(got, attn_ledger.Refused):
         raise _Refuse("ledger", got.reason)
     return got
+
+
+def _settle(path: object, now: int, pending: _Pending, problems: list[str],
+            waits: list[int]) -> list[tuple[str, str]]:
+    """Give back the claims an earlier pass could not; the (alert id, step) of those that are settled."""
+    settled: list[tuple[str, str]] = []
+    for key, step, n, claimed_at in pending:
+        got = attn_ledger.release_step(path, key, step, n, claimed_at, now)
+        reason = "" if got is True else str(getattr(got, "reason", "unknown"))
+        if reason and reason != "not_claimed":  # about the file, so the others would be refused too
+            problems.append(f"{step}:{reason}")
+            waits.append(now + attn_plan.RECHECK_S)
+            break
+        settled.append((key, step))
+    return settled
+
+
+def _write_route(path: object, now: int, key: str, steps: tuple[attn_plan.Step, ...],
+                 problems: list[str], waits: list[int]) -> bool:
+    got = attn_ledger.plan_route(path, key, tuple(step.channel for step in steps if step.alert_id == key), now)
+    if got is True:
+        return True
+    reason = str(getattr(got, "reason", "unknown"))
+    if reason not in _TAKEN:
+        problems.append(f"route:{reason}")
+        waits.append(now + attn_plan.RECHECK_S)
+    return False
 
 
 def _events(facts: Facts, now: int, known: dict[str, Any], problems: list[str]) -> list[attn_events.Event]:
@@ -256,31 +326,60 @@ def _rows(alerts: dict[str, Any], dora: object, problems: list[str],
             continue
         sent: dict[str, int] = {}
         for (step, _), at in alert.steps.items():
-            sent[step] = max(int(at), sent.get(step, 0))
-        if alert.tier == "B":  # not finished: the plan has to give the whole route again
-            sent = {}
+            if step in attn_plan.CHANNELS:  # the ledger also knows "voice"; the plan would refuse the alert
+                sent[step] = max(int(at), sent.get(step, 0))
+        route = tuple(step for step in _route(alert) if not _given_up(alert, step)) if alert.tier == "B" else ()
         words[alert.key] = attn_tg.Alert(alert.key, alert.tier, said.text, about_dora, kind)
-        rows.append(attn_plan.Alert(alert.key, alert.tier, int(alert.raised_at), sent=sent))
+        rows.append(attn_plan.Alert(alert.key, alert.tier, int(alert.raised_at), sent=sent, route=route))
     return words, rows
 
 
+def _tries(alert: Any, channel: str) -> int:
+    """How often this step surely did not happen since it last stood."""
+    last = max((at for (name, _), at in alert.steps.items() if name == channel), default=-1)
+    return sum(name == channel and at > last for name, _, at in alert.released)
+
+
+def _given_up(alert: Any, channel: str) -> bool:
+    return _tries(alert, channel) >= TRIES
+
+
+def _route(alert: Any) -> tuple[str, ...]:
+    """The steps of an important alert that began; () = it did not begin.
+
+    A record from before routes were written down shows it by the steps that were tried.
+    """
+    tried = _tried(alert)
+    if alert.route or not tried:
+        return alert.route
+    if "summary" in tried:
+        return ("summary",)
+    return ("telegram",) if tried == {"telegram"} else _ROUTE
+
+
+def _tried(alert: Any) -> set[str]:
+    return {name for name, _ in alert.steps} | {name for name, _, _ in alert.released}
+
+
 def _finished(alert: Any) -> bool:
-    """No step is left. An important alert ends with its whole route, the phone alone or the summary."""
-    steps = {step for step, _ in alert.steps}
-    if alert.tier == "B":
-        return "summary" in steps or steps == {"telegram"} or steps >= _ROUTE
-    return alert.tier == "C" and steps >= {"ring", "summary"}
+    """No step is left: each step of the route is recorded or given up. An urgent alert ends when it is seen."""
+    route = {"B": _route(alert), "C": ("ring", "summary")}.get(alert.tier, ())
+    steps = {name for name, _ in alert.steps}
+    return bool(route) and all(step in steps or _given_up(alert, step) for step in route)
 
 
 def _told_today(alerts: dict[str, Any], now: int) -> int:
-    """Important alerts told on this Istanbul day; the plan counts an unfinished one itself."""
+    """Important alerts that began on this Istanbul day, finished or not; a line in the summary is not telling."""
     def day(at: float) -> int:
         return int(at + attn_plan.ISTANBUL_OFFSET_S) // 86400
-    told = [min(alert.steps.values())
-            for alert in alerts.values()
-            if alert.tier == "B" and {step for step, _ in alert.steps} - {"summary"}
-            and (alert.state != "open" or _finished(alert))]
-    return sum(day(at) == day(now) for at in told)
+    told = 0
+    for alert in alerts.values():
+        if alert.tier == "B" and (_tried(alert) | set(alert.route)) - {"summary"}:
+            began = [*alert.steps.values(), *(at for _, _, at in alert.released)]
+            if alert.planned_at is not None:
+                began.append(alert.planned_at)
+            told += day(min(began)) == day(now)
+    return told
 
 
 def _is_dora(dora: object, alert_id: str) -> bool:
