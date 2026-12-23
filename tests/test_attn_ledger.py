@@ -4,6 +4,8 @@ import ast
 import inspect
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -33,11 +35,34 @@ def rec(event="raised", **change):
         base.update(tier="A", replaces=None)
     elif event != "seen":
         base.update(step="ring", n=1)
+    if event == "released":
+        base.update(claimed_at=T0)
     return {"event": event, **base, "mode": "shadow", **change}
 
 
 def lines(*records):
     return b"".join(map(attn_ledger._line, records))
+
+
+def release(path, key, step, n, at):
+    """Give back the claim made at this same time."""
+    return release_step(path, key, step, n, at, at)
+
+
+def child(code, *args):
+    """What this code prints in a new process that knows the ledger module as m."""
+    done = subprocess.run([sys.executable, "-c", "import sys\nfrom jarvis import attn_ledger as m\n" + code,
+                           *map(str, args)], cwd=Path(__file__).parents[1], capture_output=True, text=True)
+    return done.stdout.strip() or done.stderr
+
+
+def link_folder(target, link):
+    """A real link to a folder; on Windows a junction, which needs no special right."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link)
 
 
 class _Base(unittest.TestCase):
@@ -65,7 +90,7 @@ class _Base(unittest.TestCase):
         self.no(load(self.path), reason)
         self.no(raise_alert(self.path, "job:9", "A", T0), reason)
         self.no(claim_step(self.path, "job:1", "ring", 1, T0), reason)
-        self.no(release_step(self.path, "job:1", "ring", 1, T0), reason)
+        self.no(release(self.path, "job:1", "ring", 1, T0), reason)
         self.no(mark_seen(self.path, "job:1", T0), reason)
         self.assertEqual(self.path.read_bytes() if self.path.is_file() else None, before)
 
@@ -86,7 +111,8 @@ class InputTests(_Base):
                 self.assertNotRegex(word, r"(?i)data|talk|\.jarvis|n6|kpi|home|appdata")
 
     def test_neg_bad_path_is_refused(self):
-        bad = [None, 3, b"C:/x/a", "", "a.jsonl", "./a", "//host/share/a", _BadPath(), _Str(self.path), "C:/x\0y"]
+        bad = [None, 3, b"C:/x/a", "", "a.jsonl", "./a", "//host/share/a", _BadPath(), _Str(self.path), "C:/x\0y",
+               f"{self.path}.lock", f"{self.path}.LOCK"]
         if os.name == "nt":
             bad += ["C:a", "/x/a", r"\\host\share\a", r"\\?\C:\a", f"{self.path}:s", f"{self.path}.", f"{self.path} ",
                     f"{self.path}\\"]
@@ -95,14 +121,14 @@ class InputTests(_Base):
             each(self, bad, lambda p: self.no(raise_alert(p, "job:1", "A", T0), "bad_path"))
 
     def test_neg_bad_key_is_refused(self):
-        bad = [*HOSTILE_TEXT, *HOSTILE_NUMBERS[:-2], None, "", " a", "a b", "a\n", "a/b", "é", "a" * 121, _Str("a"),
+        bad = [*HOSTILE_TEXT, *HOSTILE_NUMBERS[:-2], None, "", " a", "a b", "a\n", "a/b", "é", "a" * 129, _Str("a"),
                [], {}]
         each(self, bad, lambda k: self.no(raise_alert(self.path, k, "A", T0), "bad_key"))
         each(self, bad, lambda k: self.no(mark_seen(self.path, k, T0), "bad_key"))
         each(self, [b for b in bad if b is not None],
              lambda k: self.no(raise_alert(self.path, "job:1", "A", T0, replaces=k), "bad_key"))
         self.assertEqual(list(self.root.iterdir()), [])
-        self.ok(raise_alert(self.path, "a" * 120, "A", T0))
+        self.ok(raise_alert(self.path, "a" * 128, "A", T0))
 
     def test_neg_bad_time_is_refused(self):
         bad = [*HOSTILE_NUMBERS, 0, -1, T0 * 1000, "now", [], 1e11]
@@ -110,12 +136,13 @@ class InputTests(_Base):
         each(self, bad, lambda at: self.no(daily({}, at, T0), "bad_time"))
         each(self, bad, lambda at: self.no(daily({}, T0, at), "bad_time"))
         self.no(daily({}, T0, T0), "bad_time")
+        each(self, bad, lambda at: self.no(release_step(self.path, "job:1", "ring", 1, at, T0), "bad_time"))
 
     def test_neg_bad_tier_step_and_number_are_refused(self):
         self.ok(raise_alert(self.path, "job:1", "A", T0))
         each(self, ["", "a", "E", "AB", None, 1, [], _Str("A")],
              lambda t: self.no(raise_alert(self.path, "job:2", t, T0), "bad_tier"))
-        for fn in (claim_step, release_step):
+        for fn in (claim_step, release):
             each(self, ["", "Ring", "sms", None, 1, {}, _Str("ring")],
                  lambda s, fn=fn: self.no(fn(self.path, "job:1", s, 1, T0), "bad_step"))
             each(self, [*HOSTILE_NUMBERS, 0, -1, 1.0, 10000],
@@ -124,7 +151,46 @@ class InputTests(_Base):
     def test_neg_daily_refuses_what_load_did_not_give(self):
         each(self, [None, [], Refused("x"), {"a": 1}, {"a": None}], lambda a: self.no(daily(a, 1, 2), "malformed"))
         odd = attn_ledger.Alert("a", "Z", T0)
-        self.no(daily({"a": odd}, 1, 2), "internal_error")
+        self.no(daily({"a": odd}, 1, 2), "malformed")
+
+    def test_neg_hand_built_alert_is_refused(self):
+        self.ok(raise_alert(self.path, "a", "A", T0))
+        self.ok(claim_step(self.path, "a", "ring", 1, T0 + 1))
+        self.ok(mark_seen(self.path, "a", T0 + 2))
+        self.ok(raise_alert(self.path, "b", "C", T0))
+        self.ok(raise_alert(self.path, "c", "C", T0 + 5, replaces="b"))
+        self.assertEqual(daily(load(self.path), T0, T0 + DAY)["seen_after"]["A"], [2])
+        no_time = [  # one changed field of the seen alert: no time until seen either
+            {"raised_at": True}, {"raised_at": "x"}, {"closed_at": None}, {"closed_at": True}, {"state": "open"},
+            {"state": "gone"}, {"state": []}, {"tier": "Z"}, {"tier": []}, {"tier": _Str("A")}, {"key": "a b"},
+            {"key": None}, {"replaced_by": "c"}, {"replaces": "a"}, {"replaces": 3}, {"steps": None},
+            {"steps": {"ring": T0}}, {"steps": {("ring", 0): T0}}, {"steps": {("ring", True): T0}},
+            {"steps": {("sms", 1): T0}}, {"steps": {("ring", 1, 1): T0}}, {"steps": {("ring", 1): float("nan")}},
+            {"chain": None}, {"chain": attn_ledger._Chain(True, T0)}, {"chain": attn_ledger._Chain(T0, None)},
+            {"chain": attn_ledger._Chain(T0 - 5, T0)}]
+        for change in no_time:
+            with self.subTest(change):
+                alerts = load(self.path)
+                vars(alerts["a"]).update(change)
+                self.assertIsNone(alerts["a"].seen_after)
+                self.no(daily(alerts, T0, T0 + DAY), "malformed")
+        apart = {  # each alert is sound, but no ledger gives them together
+            "two keys": lambda a: a.update(z=a["a"]), "other key": lambda a: a.update(z=a.pop("a")),
+            "key is no str": lambda a: a.update({_Str("a"): a.pop("a")}),
+            "old gone": lambda a: a.pop("b"), "new gone": lambda a: a.pop("c"),
+            "new before old": lambda a: a.update(b=a.pop("b")),
+            "closed at another time": lambda a: vars(a["b"]).update(closed_at=T0 + 6),
+            "replaced by another": lambda a: vars(a["b"]).update(replaced_by="a"),
+            "another chain": lambda a: vars(a["c"]).update(chain=attn_ledger._Chain(T0 + 1, T0 + 5)),
+            "replaces nothing": lambda a: vars(a["c"]).update(replaces=None, chain=attn_ledger._Chain(T0 + 5, T0 + 5)),
+            "old is open": lambda a: vars(a["b"]).update(state="open", closed_at=None, replaced_by=None)}
+        for name, change in apart.items():
+            with self.subTest(name):
+                alerts = load(self.path)
+                change(alerts)
+                self.no(daily(alerts, T0, T0 + DAY), "malformed")
+        built = attn_ledger.Alert("a", "A", T0, state="seen", closed_at=T0 + 5)
+        self.assertEqual(daily({"a": built}, T0, T0 + DAY)["seen_after"]["A"], [5])
 
     def test_every_line_is_in_shadow_mode(self):
         self.ok(raise_alert(self.path, "job:1", "A", T0))
@@ -201,6 +267,62 @@ class FileTests(_Base):
                 self.all_refuse("not_plain_file")
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_neg_real_link_is_refused(self):
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        link = self.root / "link"
+        link_folder(self.root, link)
+        self.addCleanup(link.rmdir if os.name == "nt" else link.unlink)
+        self.path = link / "alerts.jsonl"
+        self.all_refuse("not_plain_file")
+
+    def test_neg_link_made_after_the_check_is_refused(self):
+        folder, moved, real = self.root / "one", self.root / "two", attn_ledger._path
+        folder.mkdir()
+        path = folder / "alerts.jsonl"
+        self.ok(raise_alert(path, "job:1", "A", T0))
+
+        def swap(p):
+            name = real(p)
+            folder.rename(moved)
+            link_folder(moved, folder)
+            self.addCleanup(folder.rmdir if os.name == "nt" else folder.unlink)
+            return name
+        before = path.read_bytes()
+        with mock.patch.object(attn_ledger, "_path", side_effect=swap):
+            self.no(mark_seen(path, "job:1", T0 + 1), "not_plain_file")
+        self.assertEqual((moved / "alerts.jsonl").read_bytes(), before)
+
+    def test_neg_link_that_differs_only_in_case_is_refused(self):
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        real = os.path.realpath
+        with mock.patch.object(os.path, "realpath", side_effect=lambda p: real(p).swapcase()):
+            if os.name == "nt":
+                self.assertEqual(self.alert().state, "open")  # just another spelling
+            for kind in ("islink", "isjunction"):
+                with self.subTest(kind), mock.patch.object(os.path, kind, side_effect=lambda p: p == self.root):
+                    self.all_refuse("not_plain_file")
+
+    @mock.patch.object(attn_ledger.os.path, "realpath", side_effect=AssertionError("the drive was asked"))
+    def test_neg_network_drive_is_refused(self, _):
+        if os.name == "nt":
+            import ctypes
+            for kind in (0, 1, 4, 5):  # unknown, no such drive, network, disc
+                with self.subTest(kind), mock.patch.object(ctypes, "WinDLL") as dll:
+                    dll.return_value.GetDriveTypeW.return_value = kind
+                    self.no(load(self.path), "bad_path")
+        else:
+            self.assertTrue(attn_ledger._local("/x"))
+
+    def test_neg_file_that_goes_while_read_is_not_empty(self):
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        self.lock.write_bytes(b"")  # no size that would tell
+
+        def gone(fd, _):
+            os.close(fd)
+            raise FileNotFoundError("x")
+        with mock.patch.object(attn_ledger, "open", side_effect=gone, create=True):
+            self.no(load(self.path), "unreadable")
+
     def test_no_ledger_yet_is_empty_and_reading_makes_no_file(self):
         self.assertEqual(load(self.path), {})
         self.assertEqual(list(self.root.iterdir()), [])
@@ -222,6 +344,52 @@ class FileTests(_Base):
         with mock.patch.object(os, "fsync", side_effect=second_fails):
             self.ok(raise_alert(self.path, "job:1", "A", T0))
         self.ok(mark_seen(self.path, "job:1", T0 + 1))
+
+    def synced(self, run):
+        """The files that run() fsyncs, in order, with their size at that moment."""
+        real, got = os.fsync, []
+
+        def fsync(fd):
+            info = os.fstat(fd)
+            got.append((next(p.name for p in (self.path, self.lock) if os.path.samestat(info, p.stat())), info.st_size))
+            real(fd)
+        with mock.patch.object(os, "fsync", side_effect=fsync):
+            run()
+        return got
+
+    def test_record_then_size_note_are_synced(self):
+        got = self.synced(lambda: self.ok(raise_alert(self.path, "job:1", "A", T0)))
+        self.assertEqual(got, [(self.path.name, self.path.stat().st_size), (self.lock.name, 13)])
+
+    def test_old_size_note_is_put_right_by_the_next_read(self):
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        one, old = self.path.read_bytes(), self.lock.read_bytes()
+        self.ok(claim_step(self.path, "job:1", "ring", 1, T0))
+        new = self.lock.read_bytes()
+        self.assertEqual(self.synced(lambda: self.alert()), [])  # a right note is left alone
+        for note in (old, b""):
+            with self.subTest(note):
+                self.lock.write_bytes(note)
+                with mock.patch.object(os, "fsync", side_effect=OSError("disk")):
+                    self.assertEqual(len(self.alert().steps), 1)  # best effort: the read itself is good
+                self.lock.write_bytes(note)
+                size = self.path.stat().st_size
+                self.assertEqual(self.synced(lambda: self.alert()), [(self.path.name, size), (self.lock.name, 13)])
+                self.assertEqual(self.lock.read_bytes(), new)
+        self.path.write_bytes(one)
+        self.no(claim_step(self.path, "job:1", "ring", 1, T0), "lost_lines")
+
+    def test_half_size_note_is_taken_away(self):
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        real = os.write
+
+        def half(fd, data):
+            return real(fd, data if data.startswith(b"{") else data[:12])
+        with mock.patch.object(os, "write", side_effect=half):
+            self.ok(claim_step(self.path, "job:1", "ring", 1, T0))
+        self.assertEqual(self.lock.read_bytes(), b"")
+        self.assertEqual(len(self.alert().steps), 1)
+        self.assertEqual(int(self.lock.read_bytes()), self.path.stat().st_size)
 
     def test_no_handle_or_lock_is_left(self):
         opened, closed, real_open, real_close = [], [], os.open, os.close
@@ -249,7 +417,7 @@ class AlertTests(_Base):
     def test_neg_unknown_alert_is_refused(self):
         self.no(mark_seen(self.path, "job:1", T0), "unknown_key")
         self.no(claim_step(self.path, "job:1", "ring", 1, T0), "unknown_key")
-        self.no(release_step(self.path, "job:1", "ring", 1, T0), "not_claimed")
+        self.no(release(self.path, "job:1", "ring", 1, T0), "not_claimed")
         self.no(raise_alert(self.path, "job:1", "A", T0, replaces="job:0"), "unknown_key")
         self.no(raise_alert(self.path, "job:1", "A", T0, replaces="job:1"), "unknown_key")
         self.assertEqual(load(self.path), {})
@@ -280,6 +448,8 @@ class AlertTests(_Base):
         got = self.alert()
         self.assertEqual((got.state, got.closed_at, got.seen_after), ("seen", T0 + 90.5, 90.5))
         self.assertEqual(got.steps, {("ring", 1): T0 + 1})
+        said = child("a = m.load(sys.argv[1])['job:1']\nprint((a.state, a.closed_at, a.seen_after, a.steps))", self.path)
+        self.assertEqual(said, repr(("seen", T0 + 90.5, 90.5, {("ring", 1): T0 + 1})))
 
     def test_update_replaces_old_alert(self):
         self.ok(raise_alert(self.path, "quota:80", "B", T0))
@@ -298,17 +468,62 @@ class AlertTests(_Base):
         got = daily(load(self.path), T0 - DAY, T0 + DAY)
         self.assertEqual((got["seen"]["A"], got["seen_after"]["A"]), (1, []))
 
+    def seen_times(self):
+        return daily(load(self.path), T0 - DAY, T0 + DAY)["seen_after"]["A"]
+
+    def test_replaced_alert_keeps_first_raise_time(self):
+        self.ok(raise_alert(self.path, "job:1", "B", T0))
+        self.ok(raise_alert(self.path, "job:2", "A", T0 + 3600, replaces="job:1"))
+        self.ok(raise_alert(self.path, "job:3", "A", T0 + 7200, replaces="job:2"))
+        self.ok(mark_seen(self.path, "job:3", T0 + 7210))
+        self.assertEqual((self.alert("job:3").seen_after, self.seen_times()), (7210, [7210]))
+        self.assertEqual((self.alert("job:1").seen_after, self.alert("job:3").raised_at), (None, T0 + 7200))
+
+    def test_neg_set_back_clock_after_step_gives_no_time(self):
+        def claim(key, at):
+            self.ok(claim_step(self.path, key, "ring", 1, at))
+
+        def give_back(key, claimed_at, at):
+            self.ok(release_step(self.path, key, "ring", 1, claimed_at, at))
+
+        def update(key, at):
+            self.ok(raise_alert(self.path, key + "2", "A", at, replaces=key))
+        cases = {
+            "step": lambda: claim("a", T0 + 600),
+            "released step": lambda: (claim("b", T0 + 600), give_back("b", T0 + 600, T0 + 5)),
+            "release": lambda: (claim("c", T0 + 1), give_back("c", T0 + 1, T0 + 600)),
+            "step of the old alert": lambda: (claim("d", T0 + 600), update("d", T0 + 10)),
+            "late release of the old alert": lambda: (claim("e", T0 + 1), update("e", T0 + 10),
+                                                      give_back("e", T0 + 1, T0 + 600)),
+            "update": lambda: update("f", T0 + 600)}
+        for key, (name, run) in zip("abcdef", cases.items(), strict=True):
+            with self.subTest(name):
+                self.ok(raise_alert(self.path, key, "A", T0))
+                run()
+                last = key + "2" if key in "def" else key
+                self.ok(mark_seen(self.path, last, T0 + 20))
+                self.assertEqual((self.alert(last).state, self.alert(last).seen_after), ("seen", None))
+        self.assertEqual((daily(load(self.path), T0, T0 + DAY)["seen"]["A"], self.seen_times()), (6, []))
+
+    def test_release_after_seen_keeps_the_time(self):
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        self.ok(claim_step(self.path, "job:1", "ring", 1, T0 + 20))
+        self.ok(mark_seen(self.path, "job:1", T0 + 20))
+        self.ok(release_step(self.path, "job:1", "ring", 1, T0 + 20, T0 + 30))
+        self.assertEqual(self.seen_times(), [20])
+
     def test_daily_counts_and_time_until_seen(self):
         for key, tier, at in (("a", "A", T0 - 1), ("b", "A", T0), ("c", "C", T0 + DAY - 1), ("d", "C", T0 + DAY)):
             self.ok(raise_alert(self.path, key, tier, at))
         self.ok(raise_alert(self.path, "e", "D", T0 + 7, replaces="c"))
-        for step, n, at in (("ring", 1, T0), ("voice", 1, T0 + 5), ("voice", 2, T0 + 9), ("toast", 1, T0 + DAY)):
+        for step, n, at in (("ring", 1, T0), ("voice", 1, T0 + 5), ("voice", 2, T0 + 9)):
             self.ok(claim_step(self.path, "a", step, n, at))
-        self.ok(release_step(self.path, "a", "voice", 2, T0 + 10))
+        self.ok(claim_step(self.path, "b", "toast", 1, T0 + DAY))
+        self.ok(release_step(self.path, "a", "voice", 2, T0 + 9, T0 + 10))
         self.ok(mark_seen(self.path, "a", T0 + 19))
         self.ok(mark_seen(self.path, "b", T0 + DAY))
         got = daily(load(self.path), T0, T0 + DAY)
-        zero = {"ring": 0, "toast": 0, "telegram": 0, "voice": 0}
+        zero = {"ring": 0, "toast": 0, "telegram": 0, "voice": 0, "summary": 0}
         self.assertEqual(got, {
             "raised": {"A": 1, "B": 0, "C": 1, "D": 1}, "seen": {"A": 1, "B": 0, "C": 0, "D": 0},
             "replaced": {"A": 0, "B": 0, "C": 1, "D": 0},
@@ -397,12 +612,38 @@ class OnceTests(_Base):
 
     def test_released_step_can_be_claimed_again(self):
         self.ok(self.claim())
-        self.ok(release_step(self.path, "job:1", "voice", 1, T0 + 2))
-        self.no(release_step(self.path, "job:1", "voice", 1, T0 + 2), "not_claimed")
-        self.ok(self.claim())
+        self.ok(release_step(self.path, "job:1", "voice", 1, T0 + 1, T0 + 2))
+        self.no(release_step(self.path, "job:1", "voice", 1, T0 + 1, T0 + 2), "not_claimed")
+        self.ok(claim_step(self.path, "job:1", "voice", 1, T0 + 2))
         self.ok(mark_seen(self.path, "job:1", T0 + 3))
-        self.ok(release_step(self.path, "job:1", "voice", 1, T0 + 4))  # a late answer, after he saw it
+        self.ok(release_step(self.path, "job:1", "voice", 1, T0 + 2, T0 + 4))  # a late answer, after he saw it
         self.assertEqual((self.alert().state, self.alert().steps), ("seen", {}))
+
+    def test_neg_repeated_release_keeps_the_new_claim(self):
+        self.ok(self.claim())
+        self.ok(release_step(self.path, "job:1", "voice", 1, T0 + 1, T0 + 2))
+        self.no(self.claim(), "already_released")  # the same time again: a repeated release could not tell them apart
+        self.ok(claim_step(self.path, "job:1", "voice", 1, T0 + 3))
+        self.no(release_step(self.path, "job:1", "voice", 1, T0 + 1, T0 + 4), "not_claimed")
+        self.assertEqual(self.alert().steps, {("voice", 1): T0 + 3})
+        self.no(claim_step(self.path, "job:1", "voice", 1, T0 + 5), "already_claimed")
+
+    def test_neg_other_process_cannot_claim_too(self):
+        code = "m._WAIT_S = float(sys.argv[2])\nprint(m.claim_step(sys.argv[1], 'job:1', 'voice', 1, int(sys.argv[3])))"
+        with attn_ledger._locked(str(self.path)):
+            self.assertEqual(child(code, self.path, 0, T0), repr(Refused("locked")))
+        self.assertEqual(child(code, self.path, 120, T0), "True")
+        self.no(self.claim(), "already_claimed")
+
+    def test_failed_close_does_not_undo_the_claim(self):
+        real = os.close
+
+        def close(fd):
+            real(fd)
+            raise OSError("disk")
+        with mock.patch.object(os, "close", side_effect=close):
+            self.ok(self.claim())
+        self.no(self.claim(), "already_claimed")
 
 
 if __name__ == "__main__":
