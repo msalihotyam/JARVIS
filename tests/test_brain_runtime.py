@@ -642,6 +642,194 @@ class PickArgvTest(Base):
         self.assertIs(spy.call_args.args[4], pick)
 
 
+class WarmTest(Base):
+    """E1RUNTIME1: warm off is today's argv, byte for byte; warm on resumes BrainPort's id; a fast turn stays outside."""
+    FAST = ("haiku", "low")
+
+    def made(self, config=None, **over):
+        call_id = SimpleNamespace(hex="0123456789abcdef0123456789abcdef")
+        patcher = mock.patch.object(br.uuid, "uuid4", return_value=call_id)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        runner, argv_for, _env = br.adapter(config or self.config(), str(self.home), **over)
+        return runner, argv_for
+
+    def argv(self, session_id=None, **over):
+        return self.made(**over)[1](session_id, None)
+
+    def warm_port(self, **over):
+        patcher = mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return br.build_port(self.config(), str(self.home), **over)
+
+    def resumed(self):
+        """The --resume value of each CLI call so far, None for a call without one."""
+        return [argv[argv.index("--resume") + 1] if "--resume" in argv else None for argv, _kw in self.calls]
+
+    def usage(self):
+        path = self.home / "talk" / "state" / "brain_usage.jsonl"
+        return [json.loads(line)["warm"] for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def not_warm(self):
+        def boom():
+            raise RuntimeError("boom")
+        return [None, lambda: False, lambda: None, lambda: 1, lambda: "on", lambda: [True], boom, True, "on"]
+
+    def test_neg_warm_off_argv_is_unchanged(self):
+        default = br.adapter  # the call as every caller makes it today: no warm, no fast
+        with mock.patch.object(br.uuid, "uuid4", return_value=SimpleNamespace(hex="0123456789abcdef0123456789abcdef")):
+            today = default(self.config(), str(self.home))[1](None, None)
+        self.assertIn("--no-session-persistence", today)
+        self.assertNotIn("--resume", today)
+
+        def check(warm):
+            for held in (None, "sess-1", "bad id"):
+                self.assertEqual(self.argv(held, warm=warm), today)
+        each(self, self.not_warm(), check)
+
+    def test_neg_warm_off_never_resumes(self):
+        def check(warm):
+            self.calls.clear()
+            runner, argv_for = self.made(warm=warm)
+            with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+                done = runner(argv_for("sess-1", None), PACKET.encode("utf-8"), 5)
+            self.assertIsNone(done[2])  # no id for BrainPort to keep
+            self.assertIs(argv_for.resumes, False)
+            self.assertEqual(self.resumed(), [None])
+            self.assertIn("--no-session-persistence", self.calls[0][0])
+        each(self, self.not_warm(), check)
+
+    def test_neg_warm_off_keeps_nothing_even_with_a_resumable_config(self):
+        argv = self.argv("sess-1", config=self.config(resumable=True))
+        self.assertIn("--no-session-persistence", argv)
+        self.assertNotIn("--resume", argv)
+
+    def test_neg_fast_turn_never_resumes(self):
+        runner, argv_for = self.made(warm=lambda: True, fast=lambda: self.FAST)
+        argv = argv_for("sess-1", None)
+        self.assertNotIn("--resume", argv)
+        self.assertIn("--no-session-persistence", argv)  # the fast turn's own chat is not kept
+        self.assertEqual((argv[argv.index("--model") + 1], argv[argv.index("--effort") + 1]), self.FAST)
+        self.assertIs(argv_for.resumes, False)
+        self.assertEqual(argv, self.argv("sess-1", fast=lambda: self.FAST))  # warm changes nothing on a fast turn
+
+    def test_neg_a_fast_turn_without_warm_keeps_no_id(self):
+        runner, argv_for = self.made(fast=lambda: self.FAST)
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+            self.assertIsNone(runner(argv_for("sess-1", None), PACKET.encode("utf-8"), 5)[2])
+
+    def test_neg_a_failed_fast_turn_is_not_run_twice(self):
+        fast = []
+        port = self.warm_port(warm=lambda: True, fast=lambda: fast[0] if fast else None)
+        self.assertIs(type(port.ask(PACKET)), brain_port.Reply)
+        fast.append(self.FAST)
+        self.outcome = (1, b"")
+        self.assertEqual(port.ask(PACKET).code, "exit")
+        self.assertEqual(self.resumed(), [None, None])  # one run per ask: argv held no id, so nothing to retry
+
+    def test_neg_bad_session_id_starts_no_process(self):
+        runner, argv_for = self.made(warm=lambda: True)
+
+        def check(bad):
+            argv_for("sess-1", None)  # a good argv first: nothing of it may be left for the runner
+            with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+                with self.assertRaisesRegex(ValueError, "session_id_invalid"):
+                    argv_for(bad, None)
+                self.assertIs(argv_for.resumes, False)
+                with self.assertRaises(RuntimeError):
+                    runner(("x",), PACKET.encode("utf-8"), 5)
+            self.assertEqual(self.calls, [])
+        each(self, ["", " ", "-x", "--resume", "a b", "a\n", "x" * 65, "ş", 5, True, b"sess-1", ["sess-1"]], check)
+
+    def test_neg_resumed_turn_keeps_tool_and_deny_args(self):
+        today = list(self.argv())
+        self.assertIn("--allowedTools", today)
+        warm = list(self.argv("sess-1", warm=lambda: True))
+        at = warm.index("--resume")
+        del warm[at:at + 2]
+        today.remove("--no-session-persistence")
+        self.assertEqual(warm, today)  # tools, permission mode, deny settings, tool server: the same, in order
+
+    def test_neg_an_odd_fast_pick_is_a_normal_warm_turn(self):
+        def boom():
+            raise RuntimeError("boom")
+        normal = self.argv("sess-1", warm=lambda: True)
+        each(self, [None, lambda: None, boom, lambda: "haiku", lambda: ("haiku",), lambda: (5, "low"), "haiku"],
+             lambda fast: self.assertEqual(self.argv("sess-1", warm=lambda: True, fast=fast), normal))
+
+    def test_neg_getters_are_read_once_per_argv(self):
+        warm, fast = mock.Mock(side_effect=[True, False]), mock.Mock(side_effect=[None, self.FAST])
+        self.assertIn("--resume", self.argv("sess-1", warm=warm, fast=fast))
+        self.assertEqual((warm.call_count, fast.call_count), (1, 1))
+
+    def test_neg_an_odd_id_from_the_cli_is_not_resumed(self):
+        def check(odd):
+            self.calls.clear()
+            self.outcome = (0, result_line(session_id=odd))
+            port = self.warm_port(warm=lambda: True)
+            for _ in range(2):
+                self.assertIs(type(port.ask(PACKET)), brain_port.Reply)
+            self.assertEqual(self.resumed(), [None, None])
+        each(self, [None, 5, True, "", "--resume", "a b", ["sess-1"]], check)
+
+    def test_warm_on_resumes_given_id(self):
+        runner, argv_for = self.made(warm=lambda: True)
+        first = argv_for(None, None)
+        self.assertNotIn("--resume", first)
+        self.assertNotIn("--no-session-persistence", first)  # kept, so that the next turn can resume it
+        self.assertIs(argv_for.resumes, False)
+        argv = argv_for("sess-1", None)
+        self.assertEqual(argv[argv.index("--resume") + 1], "sess-1")
+        self.assertNotIn("--no-session-persistence", argv)
+        self.assertIs(argv_for.resumes, True)
+
+    def test_warm_session_through_the_port(self):
+        state = {"warm": True, "fast": None}
+        port = self.warm_port(warm=lambda: state["warm"], fast=lambda: state["fast"])
+
+        def ask():
+            self.assertIs(type(port.ask(PACKET)), brain_port.Reply)
+        ask()
+        ask()
+        state["fast"] = self.FAST
+        ask()
+        state["fast"] = None
+        ask()  # the fast turn did not cost the open session
+        state["warm"] = False
+        ask()
+        state["warm"] = True
+        ask()  # warm off dropped the id: a new session starts
+        self.assertEqual(self.resumed(), [None, "sess-1", None, "sess-1", None, None])
+
+    def test_a_failed_resume_runs_fresh_once(self):
+        port = self.warm_port(warm=lambda: True)
+        port.ask(PACKET)
+        self.outcome = (1, b"")
+        self.assertEqual(port.ask(PACKET).code, "exit")
+        self.assertEqual(self.resumed(), [None, "sess-1", None])
+        self.assertEqual(self.usage(), [False, True, False])
+
+    def test_warm_turn_is_recorded_warm(self):
+        state = {"warm": True, "fast": None}
+        port = self.warm_port(warm=lambda: state["warm"], fast=lambda: state["fast"])
+        port.ask(PACKET)  # opens the session: nothing was resumed, so it is a cold turn
+        port.ask(PACKET)
+        state["fast"] = self.FAST
+        port.ask(PACKET)
+        state.update(warm=False, fast=None)
+        port.ask(PACKET)
+        self.assertEqual(self.usage(), [False, True, False, False])
+
+    def test_build_port_forwards_warm_and_fast(self):
+        warm, fast = (lambda: True), (lambda: None)
+        with mock.patch.object(br, "adapter", wraps=br.adapter) as spy:
+            br.build_port(self.config(), str(self.home), warm=warm, fast=fast)
+        self.assertIs(spy.call_args.args[5], warm)
+        self.assertIs(spy.call_args.args[6], fast)
+
+
+
 class BuildPortTest(Base):
     def test_building_starts_nothing(self):
         boom = AssertionError("must not be called")
