@@ -1,6 +1,7 @@
 """XLSXVERIFY1: the asked book against the read-back book. Pure values, no file, no library."""
 
 import unittest
+from unittest import mock
 
 from jarvis import xlsx_verify
 from jarvis.xlsx_verify import MATCH, MISMATCH, Refused, compare_books
@@ -133,6 +134,95 @@ class BadInputTests(unittest.TestCase):
         self.assertEqual(compare_books(rows, rows), MATCH)
         chars = {"sheets": [{"name": "S", "rows": [["a" * 20_000]] * 100 + [[]] * 9_900}]}
         self.assertEqual(compare_books(chars, chars), MATCH)
+
+    def during_walk(self, change, call, *args):
+        """call(*args), with change() run once, right after the first cell is read: what a second
+        thread could do there, without a thread or a clock."""
+        real, pending = xlsx_verify._cell, [change]
+
+        def cell(value):
+            answer = real(value)
+            if pending:
+                pending.pop()()
+            return answer
+
+        with mock.patch.object(xlsx_verify, "_cell", cell):
+            answer = call(*args)
+        self.assertEqual(pending, [])
+        return answer
+
+    def test_key_removed_during_the_walk_never_raises(self):
+        for key in ("name", "rows"):
+            asked = book([1], [1])
+            self.assertEqual(self.during_walk(lambda: asked["sheets"][0].pop(key), compare_books,
+                                              asked, book([1], [1])), Refused("bad_input:sheet"))
+        asked = book([1], [1])
+        self.assertEqual(self.during_walk(asked.clear, compare_books, asked, book([1], [1])),
+                         Refused("bad_input:sheets"))
+
+    def test_asked_book_changed_during_the_walk_is_never_match(self):
+        def in_place(rows):
+            rows[0][0] = rows[1][0] = 2
+
+        def new_rows(rows):
+            rows[:] = [[2], [2]]
+
+        for edit in (in_place, new_rows):
+            asked = book([1], [1])
+            self.assertEqual(self.during_walk(lambda: edit(asked["sheets"][0]["rows"]), compare_books,
+                                              asked, book([1], [2])), Refused("unverifiable:changed"))
+
+    def test_change_across_cells_or_sheets_is_never_match(self):
+        asked = book([1, 1])
+
+        def cells():
+            asked["sheets"][0]["rows"][0][:] = [2, 2]
+
+        self.assertEqual(self.during_walk(cells, compare_books, asked, book([1, 2])),
+                         Refused("unverifiable:changed"))
+        two = {"sheets": book([1], name="A")["sheets"] + book([1], name="B")["sheets"]}
+        torn = {"sheets": book([1], name="A")["sheets"] + book([2], name="B")["sheets"]}
+
+        def both():
+            for sheet in two["sheets"]:
+                sheet["rows"][0][0] = 2
+
+        self.assertEqual(self.during_walk(both, compare_books, two, torn), Refused("unverifiable:changed"))
+
+    def test_read_book_changed_during_the_walk_is_never_match(self):
+        read = book([1], [1])
+        real = xlsx_verify._snapshot
+
+        def edit():
+            read["sheets"][0]["rows"][0][0] = read["sheets"][0]["rows"][1][0] = 2
+
+        def snapshot(value, asked):
+            if value is read and edits:
+                return self.during_walk(edits.pop(), real, value, asked)
+            return real(value, asked)
+
+        edits = [edit]
+        with mock.patch.object(xlsx_verify, "_snapshot", snapshot):
+            self.assertEqual(compare_books(book([1], [2]), read), Refused("unverifiable:changed"))
+
+    def test_snapshot_walks_copies(self):
+        def cells(value):
+            value["sheets"][0]["rows"][0][1] = 9
+
+        def rows(value):
+            value["sheets"][0]["rows"][1] = [9]
+
+        def sheets(value):
+            value["sheets"][1] = book([9])["sheets"][0]
+
+        def name(value):
+            value["sheets"][0]["name"] = "Other"
+
+        for edit in (cells, rows, sheets, name):
+            value = {"sheets": book([1, 1], [1])["sheets"] + book([1], name="T")["sheets"]}
+            want = xlsx_verify._snapshot(value, True)
+            self.assertEqual(self.during_walk(lambda: edit(value), xlsx_verify._snapshot, value, True), want)
+            self.assertNotEqual(xlsx_verify._snapshot(value, True), want)
 
 
 class MatchTests(unittest.TestCase):

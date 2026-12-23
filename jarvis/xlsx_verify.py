@@ -16,7 +16,8 @@ storing a workbook changes by itself is allowed for, always from asked to read:
 Refused means "could not be checked", never "fine":
 - bad_input:<field>: one of the books has the wrong shape, a wrong cell type or is over a cap;
 - unverifiable:formula: everything is equal, but a cell reads back as "=...". The read-back book
-  shows a formula and a text starting with "=" the same way, so equality proves nothing there.
+  shows a formula and a text starting with "=" the same way, so equality proves nothing there;
+- unverifiable:changed: a book was changed while it was read (each is read twice, both must agree).
 """
 
 import math
@@ -77,30 +78,47 @@ def _trim(items, empty):
     return items
 
 
+def _fields(value, field):
+    """A copy of a dict with str keys only. Items first: no key is compared before its type is known."""
+    if type(value) is not dict:
+        raise _Bad(field)
+    items = list(value.items())
+    if any(type(key) is not str for key, _ in items):
+        raise _Bad(field)
+    return dict(items)
+
+
+def _items(value, most, field):
+    """A copy of a list, at most `most` long: the cap holds for what is walked."""
+    if type(value) is not list:
+        raise _Bad(field)
+    value = tuple(value)
+    if len(value) > most:
+        raise _Bad(field)
+    return value
+
+
 def _snapshot(book, asked):
-    """[(name, rows)] in comparable form, without empty cells and rows at the end."""
-    if type(book) is not dict or any(type(key) is not str for key in book) or set(book) != {"sheets"}:
+    """[(name, rows)] in comparable form, without empty cells and rows at the end. Every dict and
+    list is copied once and only the copy is used."""
+    book = _fields(book, "sheets")
+    if set(book) != {"sheets"}:
         raise _Bad("sheets")
-    sheets = book["sheets"]
-    if type(sheets) is not list or not 1 <= len(sheets) <= MAX_SHEETS:
+    sheets = _items(book["sheets"], MAX_SHEETS, "sheets")
+    if not sheets:
         raise _Bad("sheets")
     out, cells, chars = [], 0, 0
     for sheet in sheets:
-        if type(sheet) is not dict or any(type(key) is not str for key in sheet):
-            raise _Bad("sheet")
+        sheet = _fields(sheet, "sheet")
         if not {"name", "rows"} <= set(sheet) <= {"name", "rows", "header"}:
             raise _Bad("sheet")
         if type(sheet["name"]) is not str:
             raise _Bad("sheet_name")
         if type(sheet.get("header", False)) is not bool:
             raise _Bad("header")
-        rows = sheet["rows"]
-        if type(rows) is not list or len(rows) > MAX_ROWS:
-            raise _Bad("rows")
         kept = []
-        for row in rows:
-            if type(row) is not list or len(row) > MAX_CELLS_PER_ROW:
-                raise _Bad("rows")
+        for row in _items(sheet["rows"], MAX_ROWS, "rows"):
+            row = _items(row, MAX_CELLS_PER_ROW, "rows")
             cells += len(row)
             if cells > MAX_TOTAL_CELLS:
                 raise _Bad("too_much")
@@ -121,8 +139,12 @@ def compare_books(asked, read):
     """MATCH, MISMATCH, or Refused(reason) when the two books could not be compared."""
     try:
         want, got = _snapshot(asked, True), _snapshot(read, False)
+        # Rows are copied one by one, so one pass can mix two states of a book; a second pass shows it.
+        steady = want == _snapshot(asked, True) and got == _snapshot(read, False)
     except _Bad as bad:
         return Refused("bad_input:" + str(bad))
+    if not steady:
+        return Refused("unverifiable:changed")
     if want != got:
         return MISMATCH
     for _name, rows in got:
