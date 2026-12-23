@@ -3118,7 +3118,7 @@ class Conveyor:
                 found = self.find_report(src, ln.get("report_since") or self.started_ts(ln), ln.get("worktree"))
                 got = report_pin(found[0]) if found and found[1] != INTERIM else None
                 if got and (chain_commit(got[0]) or self.chain_short_sha(got[0])) == tip:
-                    self.finish(src, ln, *found)
+                    self.end_lane(src, ln, *found)  # no reading on this path
                     self.commit_moved(src, sha, tip, "an amend", True)
                     return False
             except Exception as e:  # git, disk or a bad record: the next pass tries again, the wait below ends it
@@ -3695,6 +3695,13 @@ class Conveyor:
         return "\n".join(L)[:1800]
 
     def finish(self, name, ln, report, status, **why):
+        due = self.end_lane(name, ln, report, status, **why)
+        if due:
+            self.read_report(name, ln, due[0])
+
+    def end_lane(self, name, ln, report, status, **why):
+        """CONVLAND1FIX2: finish() without the advisory reader, for commit_gate: the autopilot's decision path
+        may not name the reader (R26 NEG). Gives (report text or None,) when a reading is due, else None."""
         quiet = ln.get("finished") and "started_ts" not in ln  # a v0 lane already freed: no page
         status = self.guard_end(name, ln, report, status)  # SPECGUARD3: lane end
         ln["finished"] = True
@@ -3714,10 +3721,10 @@ class Conveyor:
         self.event("finish", lane=name, id=ln["id"], status=status, report=ln["report"], **why)
         self.n6_due = True
         if quiet:
-            return
+            return None
         ln["finished_ts"] = self.now()  # since of its attention item (bad STATUS, non-pass reading)
         if status == CI_PENDING:
-            return  # read when ci_wait turns it GREEN or BLOCKED
+            return None  # read when ci_wait turns it GREEN or BLOCKED
         try:
             text = Path(ln["report"]).read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
@@ -3725,7 +3732,7 @@ class Conveyor:
         found = status in GOOD and text and FINDINGS_RE.search(text)
         if found and found[1].strip(" `*").lower() not in NONE_WORDS:
             ln["findings"] = found[1].strip()[:300]  # CONVHEAL: an attention item, no page/breaker
-        self.read_report(name, ln, text)
+        return (text,)
 
     # ---- report reader (advisory) -------------------------------------
     def api_spent(self, month):
