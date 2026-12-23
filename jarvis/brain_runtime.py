@@ -210,14 +210,24 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None):
             raise RuntimeError("brain CLI could not be resumed")  # BrainPort maps this to runner_failed
         with guard:
             live["proc"], live["cancelled"] = proc, False
+        broken, heard = None, []
         try:
-            out = _wait(proc, line.encode("utf-8"), timeout)  # _TIMED_OUT: the tree already ended
+            out = _wait(proc, line.encode("utf-8"), timeout, heard)  # _TIMED_OUT: the tree already ended
+        except Exception as error:  # noqa: BLE001 - raised again below, once the stop mark is read
+            out, broken = None, error
         finally:
             with guard:
                 cancelled = live["cancelled"]
                 live["proc"], live["cancelled"] = None, False
             _close_job(job)  # once per call: ends whatever the CLI left running
         ended = _clock()
+        # BRAINSTOPLATE1: the first thing judged once the CLI ended; it wins below. The raw output counts at every
+        # end: whole after an exit, else what the last reap or (when that failed) the tap got.
+        raw = out if type(out) is bytes else b"".join(part for part in heard if type(part) is bytes) \
+            or b"".join(tuple(getattr(getattr(proc, "stdout", None), "chunks", ())))
+        stopped = _stopped(record) or _baited(runner.hit, raw)
+        if broken is not None and not stopped:
+            raise broken
         done = not cancelled and type(out) is bytes
         text = _result(out, command.max_output_bytes) if done and type(proc.returncode) is int \
             and proc.returncode == 0 else None
@@ -230,12 +240,12 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None):
                          timings=_timings(out if done else None, arrivals, t0, spawned, ended,
                                           command.max_output_bytes),
                          diag=diag)
-        if cancelled:
-            return CANCELLED  # whatever the CLI printed is dropped: a cancelled turn is never an answer
         # The 5th item is the whole stdout, already bounded by _result: the canary reads a few fields from it.
-        if _stopped(record):  # HONEYTOK1: a tool call hit the bait; the stop mark wins over a timeout or failed exit
+        if stopped:  # HONEYTOK1: a tool call hit the bait; the stop mark wins over every other end
             return (0, brain_honey.STOP_MARK.encode("ascii"), None, _needs_you(record, runner.counts),
                     None if text is None else out)
+        if cancelled:
+            return CANCELLED  # whatever the CLI printed is dropped: a cancelled turn is never an answer
         if out is _TIMED_OUT:
             raise TimeoutError("brain call ran past its time limit")
         if text is None:
@@ -263,20 +273,24 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None):
 
     runner.counts = {"record_unread": 0}  # calls whose record was missing or not whole: needs_you False
     runner.cancel = cancel
+    runner.hit = None  # the bait check of the raw output; build_port sets it
     return runner, argv_for, env
 
 
-def _wait(proc, data, timeout):
-    """proc's stdout after it exits, or _TIMED_OUT when it ran past timeout (its tree is ended and reaped, bounded)."""
+def _wait(proc, data, timeout, heard):
+    """proc's stdout after it exits, or _TIMED_OUT when it ran past timeout. Any failure ends the tree and reaps it
+    (bounded); what the CLI had printed by then goes to the list heard."""
     try:
         return proc.communicate(input=data, timeout=timeout)[0]
-    except subprocess.TimeoutExpired:
+    except Exception as error:
         _end_tree(proc)
         try:
-            proc.communicate(timeout=KILL_SECONDS)  # a process outside the tree may still hold the pipes
-        except Exception:  # noqa: BLE001, S110 - the call has already failed as a timeout  # nosec B110
+            heard.append(proc.communicate(timeout=KILL_SECONDS)[0])  # a process outside the tree may hold the pipes
+        except Exception:  # noqa: BLE001, S110 - the call has already failed  # nosec B110
             pass
-        return _TIMED_OUT
+        if isinstance(error, subprocess.TimeoutExpired):
+            return _TIMED_OUT
+        raise
     except BaseException:
         _end_tree(proc)
         raise
@@ -423,8 +437,12 @@ def _out_args(out_root, root, home):
 
 
 def _needs_you(record, counts):
-    """True when this call's record holds an "ok" propose line (kept for its callers)."""
-    return _facts(record, counts)[0]
+    """True when this call's record holds an "ok" propose line; never raises: a stop already found must stand."""
+    try:
+        return _facts(record, counts)[0]
+    except Exception:  # noqa: BLE001 - this second read of the record can not turn a stop into runner_failed
+        counts["record_unread"] += 1
+        return False
 
 
 def _last_result(out, limit):
@@ -514,20 +532,22 @@ def _time_line():
 
 class _Tap:
     """BRAINWARM1: proc.stdout as Windows' communicate reads it (one read() to EOF in its reader thread, then
-    close()). Reads line by line and notes each line's arrival on _clock; hands back the same bytes."""
+    close()). Keeps every piece as it comes and notes each line's arrival on _clock; hands back the same bytes."""
 
     def __init__(self, stream, arrivals):
         self._stream, self._arrivals = stream, arrivals
+        self.chunks = []  # what was read so far, also when communicate never returns it
 
     def read(self, *_):
-        chunks = []
         while True:
-            chunk = self._stream.readline()
-            if not chunk:
-                return b"".join(chunks)
-            chunks.append(chunk)
-            if len(self._arrivals) < TIMED_LINES:
+            chunk = self._stream.read1(65536)  # not readline: a last line without its newline must be kept too
+            if chunk:
+                self.chunks.append(chunk)
+            lines = chunk.count(b"\n") if chunk else int(bool(self.chunks) and not self.chunks[-1].endswith(b"\n"))
+            for _ in range(min(lines, TIMED_LINES - len(self._arrivals))):
                 self._arrivals.append(_clock())
+            if not chunk:
+                return b"".join(self.chunks)
 
     def __getattr__(self, name):  # close, fileno, closed: the pipe itself
         return getattr(self._stream, name)
@@ -549,7 +569,7 @@ def _timings(out, arrivals, t0, spawned, ended, limit):
     assistant event's line. An event not seen, or a line with no arrival time, is -1, never guessed."""
     found = {}
     if type(out) is bytes and len(out) <= limit:
-        for raw, at in zip(out.split(b"\n"), arrivals):  # the tap's lines: readline splits on b"\n" too
+        for raw, at in zip(out.split(b"\n"), arrivals):  # the tap notes one time per b"\n" too
             try:
                 event = json.loads(raw)
             except (ValueError, RecursionError):
@@ -572,12 +592,26 @@ def _timings(out, arrivals, t0, spawned, ended, limit):
 
 
 def _stopped(record):
-    """HONEYTOK1: True when the turn's tool record holds a security_stop row; never raises."""
+    """HONEYTOK1: True when the turn's tool record holds a security_stop row, or may have lost one; never raises."""
     try:
         got = brain_record.read(record)
+        if type(got) is brain_record.Refused:  # a killed tool server leaves no end line, its rows still count
+            if got.lost:
+                return True
+            got = list(got.rows)
         return isinstance(got, list) and any(type(r) is dict and r.get("reason") == "security_stop" for r in got)
-    except Exception:  # noqa: BLE001 - no proof of a stop; the port still checks the reply itself
-        return False
+    except Exception:  # noqa: BLE001 - an unreadable record is a stop (fail closed)
+        return True
+
+
+def _baited(hit, raw):
+    """BRAINSTOPLATE1: True when the CLI's raw output holds the bait, or the check failed; counts nothing itself."""
+    if hit is None or not raw:
+        return False  # no check was handed in, or nothing was printed
+    try:
+        return hit(raw) is not False
+    except Exception:  # noqa: BLE001 - a failed check is a stop (fail closed)
+        return True
 
 
 def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None,
@@ -591,6 +625,7 @@ def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None
     honey = bait(str(config.root))  # HONEYTOK1: a fresh token per start; no bait, no brain (K130)
     if type(honey) is not brain_honey.Honey:
         return brain_session.Refused("bait_unavailable")
+    runner.hit = honey.hit
     limit = config.timeout_seconds if limit_seconds is None else limit_seconds
     try:  # DORASCREEN2: the profile path for the port's Dora screen only; the runner env stays command.env
         command = brain_session.build(config)

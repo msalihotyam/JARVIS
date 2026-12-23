@@ -747,6 +747,54 @@ class OutputStateTests(unittest.TestCase):  # XLSXSTATE1: the 7th runner item, o
         self.assertEqual((reply, hash(reply)), (plain, hash(plain)))
 
 
+class StopFirstTests(unittest.TestCase):
+    """BRAINSTOPLATE1: the stop hook reads the runner's result before any other end of the call is told apart."""
+
+    def ask(self, *steps, limit=30.0):
+        self.seen = []
+
+        def stop(text, cli):
+            self.seen.append((text, cli))
+            return "MARK" in text or b"MARK" in (cli or b"")
+        clock = Clock()
+        runner = Runner(clock, *steps)
+        port = BrainPort(runner, argv_for, TOOLS, {}, clock, limit, 1000, stop=stop)
+        got = [port.ask("packet") for _ in steps][-1]
+        return getattr(got, "code", got), len(runner.calls)
+
+    def ends(self, mark):
+        """name: (limit, runner result, its code without a stop); each step moves the clock by 1 s."""
+        big = mark + b"x" * brain_port.MAX_OUTPUT_BYTES
+        return {"late": (0.5, (0, mark + b"hello", None, False), "timeout"),
+                "exit": (30.0, (1, mark, None, False), "exit"),
+                "oversized": (30.0, (0, big, None, False), "oversized"),
+                "not utf-8": (30.0, (0, mark + b"\xff", None, False), "unreadable"),
+                "empty": (30.0, (0, b" ", None, False, mark), "empty"),
+                "bad exit code": (30.0, ("0", mark + b"hello", None, False), "runner_failed")}
+
+    def test_a_stop_wins_over_every_end_the_port_reads(self):
+        for name, (limit, result, _code) in self.ends(b"MARK").items():
+            with self.subTest(end=name):
+                self.assertEqual(self.ask(result, limit=limit), ("security_stop", 1))
+                self.assertEqual(len(self.seen), 1)  # asked once, so it is counted once
+
+    def test_neg_without_a_stop_every_end_keeps_its_code(self):
+        for name, (limit, result, code) in self.ends(b"").items():
+            with self.subTest(end=name):
+                self.assertEqual(self.ask(result, limit=limit), (code, 1))
+
+    def test_a_stop_on_a_resumed_session_is_not_run_again(self):
+        self.assertEqual(self.ask(ok(), (1, b"MARK", None, False)), ("security_stop", 2))
+
+    def test_neg_a_result_without_bytes_is_no_stop(self):
+        for result, code in ((brain_port.CANCELLED, "cancelled"), (None, "runner_failed"), ((), "runner_failed"),
+                             ((0,), "runner_failed"), ([0, b"MARK", None, False], "runner_failed"),
+                             ((0, "MARK", None, False), "runner_failed"),
+                             ((0, b"hello", None, False, "MARK"), "runner_failed")):
+            with self.subTest(result=repr(result)[:40]):
+                self.assertEqual(self.ask(result), (code, 1))
+
+
 class DoraGateTests(unittest.TestCase):  # N5DORAGATE1: the port contract this file owns
     def test_dora_packet_is_a_typed_failure_and_never_reaches_the_runner(self):
         word = dora_screen.load_deny()[2][0][0]

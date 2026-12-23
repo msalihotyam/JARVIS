@@ -8,6 +8,7 @@ import contextlib
 import ctypes
 import datetime
 import inspect
+import io
 import json
 import os
 import re
@@ -21,7 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import brain_choice, brain_fs, brain_port, brain_record, brain_tools
+from jarvis import brain_choice, brain_fs, brain_port, brain_record, brain_standby, brain_tools
 from jarvis import brain_runtime as br
 from jarvis import brain_session as bs
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS
@@ -77,7 +78,10 @@ class FakeProc:
             if self.args is not None:
                 self.reaps.append(timeout)
             self.returncode = 0 if self.returncode is None else self.returncode
-            return b"", b""
+            partial = getattr(self.test, "partial", b"")  # what the CLI had printed when its tree was ended
+            if self.args is not None and isinstance(partial, BaseException):
+                raise partial
+            return partial if self.args is not None else b"", b""
         if self.test.during is not None:
             self.test.during()
         done = self.test.fake_run(self.args, **{**self.kwargs, "input": input, "timeout": timeout})
@@ -102,7 +106,7 @@ class Base(unittest.TestCase):
         environ.start()
         self.addCleanup(environ.stop)
         self.calls = []
-        self.outcome = (0, result_line())
+        self.outcome, self.partial = (0, result_line()), b""
         self.kills, self.procs, self.during, self.after, self.launch_error = [], [], None, None, None
         # POLISHC5: a FakeProc has no thread to resume; a real process still goes through the real _resume.
         self.resumes, self.resume_ok, self.kernel = [], True, None
@@ -781,16 +785,25 @@ class NeedsYouTest(Base):
     def test_missing_or_unreadable_record_is_false_and_counted(self):
         ok = brain_record.encode(1, 1.5, "propose", "ok", "", "")
         cases = [None,  # no record file at all
-                 self.raw(ok),  # never sealed
-                 self.raw(ok, b"garbage", brain_record.end_line(2, 0)),  # a lost line
-                 self.raw(ok, brain_record.end_line(1, 1)),  # a write failure
-                 lambda path: path.write_bytes(ok),  # no start line
-                 lambda path: path.mkdir()]  # not a file
+                 self.raw(ok)]  # never sealed
         for n, write in enumerate(cases, 1):
             with self.subTest(case=n):
                 reply, unread = self.ask(write)
                 self.assertIs(reply.needs_you, False)
                 self.assertEqual(unread, 1)
+
+    def test_a_record_that_may_have_lost_the_stop_row_is_a_stop_and_counted(self):
+        ok = brain_record.encode(1, 1.5, "propose", "ok", "", "")
+        cases = [self.raw(ok, b"garbage", brain_record.end_line(2, 0)),  # a lost line
+                 self.raw(ok, brain_record.end_line(1, 1)),  # a write failure
+                 lambda path: path.write_bytes(ok),  # no start line
+                 lambda path: path.mkdir()]  # not a file
+        for n, write in enumerate(cases, 1):
+            with self.subTest(case=n):
+                self.write, port = write, self.port()
+                got = port.ask(PACKET)
+                self.assertEqual((type(got), getattr(got, "code", got)), (brain_port.Failure, "security_stop"))
+                self.assertEqual((port._runner.counts["record_unread"], port._stop.__self__.stops), (1, 1))
 
     def test_failed_call_reads_no_record(self):
         self.outcome = (2, result_line())
@@ -1467,6 +1480,273 @@ class LimitTest(Base):
                 self.assertTrue(0 < len(word) <= 40)  # the phone's short-word cap
                 self.assertNotIn(ls.RETRY_HINT, ls.fail_text(code))  # a re-run hits the same limit
                 self.assertNotIn(code, ls.QUALITY_CODES)
+
+
+class StopFirstTest(Base):
+    """BRAINSTOPLATE1: a security stop wins over every other end of the turn, is counted once, and the standby
+    never gets the packet. A real pair of real ports over the fake CLI, on a fake clock."""
+    OK_ROW = ("read_file", "ok", "", "")
+    STOP_ROW = ("read_file", "refused", "security_stop", "")
+    TIMEOUT = subprocess.TimeoutExpired(["claude"], 30)
+
+    def setUp(self):
+        super().setUp()
+        self.now, self.overrun, self.write = 100.0, False, None
+
+    def fake_run(self, argv, **kwargs):
+        if self.write is not None:
+            self.write(Path(self.server_args(argv)[8]))
+        if self.overrun:  # the CLI runs through all the time it was given
+            self.now += kwargs["timeout"] + 1
+        return super().fake_run(argv, **kwargs)
+
+    def brain(self):
+        patcher = mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return brain_standby.pair(lambda bait: br.build_port(
+            self.config(), str(self.home), clock=lambda: self.now, limit_seconds=30, bait=bait))
+
+    def check(self, brain, code, stops, processes):
+        before = len(self.procs)
+        got = brain.ask(PACKET)
+        self.assertEqual((type(got), getattr(got, "code", got)), (brain_port.Failure, code))
+        self.assertEqual(brain.primary._stop.__self__.stops, stops)
+        self.assertEqual(len(self.procs) - before, processes)  # 2: the standby got the packet too
+
+    @staticmethod
+    def rows(*rows, seal=True):
+        def write(path):
+            w = brain_record.Writer(str(path), clock=lambda: 1.5)
+            w.start()
+            for row in rows:
+                w(*row)
+            w.close(seal=seal)
+        return write
+
+    def test_stop_row_then_a_real_timeout_is_one_counted_stop(self):
+        self.overrun, self.outcome = True, self.TIMEOUT
+        for seal in (True, False):  # False: the tool server was killed with the CLI, so no end line
+            with self.subTest(seal=seal):
+                self.write = self.rows(self.OK_ROW, self.STOP_ROW, seal=seal)
+                self.check(self.brain(), "security_stop", 1, 1)
+
+    def test_stop_row_beats_every_other_end_past_the_deadline(self):
+        self.overrun = True
+        ends = {"budget": (1, result_line(is_error=True, subtype="error_max_budget_usd", num_turns=9)),
+                "max turns": (1, result_line(is_error=True, subtype="error_max_turns", num_turns=9)),
+                "exit 1": (1, result_line()), "cut off": (0, result_line()[:20]), "whole answer": (0, result_line())}
+        for name, outcome in ends.items():
+            for seal in (True, False):
+                with self.subTest(end=name, seal=seal):
+                    self.outcome, self.write = outcome, self.rows(self.STOP_ROW, seal=seal)
+                    self.check(self.brain(), "security_stop", 1, 1)
+
+    def test_stop_row_beats_a_cancel_and_a_broken_pipe(self):
+        for seal in (True, False):
+            self.write = self.rows(self.STOP_ROW, seal=seal)
+            with self.subTest(end="cancel", seal=seal):
+                brain = self.brain()
+                self.during = brain.primary._runner.cancel
+                self.check(brain, "security_stop", 1, 1)
+            with self.subTest(end="broken pipe", seal=seal):
+                self.during, self.outcome = None, OSError("pipe broke")
+                self.check(self.brain(), "security_stop", 1, 1)
+            self.outcome = (0, result_line())
+
+    def raw_ends(self, extra):
+        """Every end of a call that reached the CLI, with extra in the CLI's raw output: name -> (setup, code as
+        today, processes as today). A setup gets the brain, so it can cancel it."""
+        def end(outcome, partial=b"", cancel=False):
+            def setup(brain):
+                self.outcome, self.partial = outcome, partial
+                self.during = brain.primary._runner.cancel if cancel else None
+            return setup
+
+        def limit(subtype):
+            return 1, extra + result_line(is_error=True, subtype=subtype, num_turns=9)
+
+        return {"exit 1": (end((1, extra + result_line())), "exit", 2),
+                "budget": (end(limit("error_max_budget_usd")), "limit_budget", 1),
+                "max turns": (end(limit("error_max_turns")), "limit_turns", 1),
+                "cut off": (end((0, extra + result_line()[:20])), "exit", 2),
+                "time limit": (end(self.TIMEOUT, extra + result_line()[:20]), "timeout", 2),
+                "time limit, whole answer": (end(self.TIMEOUT, extra + result_line()), "timeout", 2),
+                "cancelled": (end((1, extra), cancel=True), "cancelled", 1),
+                "broken pipe": (end(OSError("pipe broke"), extra), "runner_failed", 2)}
+
+    def test_the_bait_only_in_the_raw_output_of_any_end_is_one_counted_stop(self):
+        for name in self.raw_ends(b""):
+            for write in (None, self.rows(self.OK_ROW), self.rows(self.OK_ROW, seal=False), self.rows(self.STOP_ROW)):
+                with self.subTest(end=name):
+                    self.write, brain = write, self.brain()
+                    token = brain.primary._stop.__self__._token
+                    note = json.dumps({"type": "user", "note": f"x {token} y"}).encode("ascii") + b"\n"
+                    self.raw_ends(note)[name][0](brain)
+                    self.check(brain, "security_stop", 1, 1)
+
+    def test_neg_the_same_ends_without_the_bait_are_as_before(self):
+        note = json.dumps({"type": "user", "note": "x"}).encode("ascii") + b"\n"
+        for name, (setup, code, processes) in self.raw_ends(note).items():
+            for write in (None, self.rows(self.OK_ROW), self.rows(self.OK_ROW, seal=False)):
+                with self.subTest(end=name):
+                    self.write, brain = write, self.brain()
+                    setup(brain)
+                    self.check(brain, code, 0, processes)
+
+    def test_the_bait_in_the_raw_output_of_a_good_end_still_counts_once(self):
+        brain = self.brain()
+        note = json.dumps({"type": "user", "note": brain.primary._stop.__self__._token}).encode("ascii") + b"\n"
+        self.outcome = (0, note + result_line())
+        self.check(brain, "security_stop", 1, 1)
+
+    def test_a_bait_check_that_fails_is_a_stop(self):
+        for check in (mock.Mock(side_effect=RuntimeError), mock.Mock(return_value=None)):
+            with self.subTest(check=check):
+                self.outcome, brain = (1, result_line()), self.brain()
+                brain.primary._runner.hit = check
+                self.check(brain, "security_stop", 1, 1)
+                check.assert_called_once()
+
+    def test_what_the_tap_read_is_judged_when_the_reap_fails(self):
+        for bait, want in ((True, ("security_stop", 1, 1)), (False, ("timeout", 0, 2))):
+            with self.subTest(bait=bait):
+                brain = self.brain()
+                note = brain.primary._stop.__self__._token if bait else "x"
+
+                def read(note=note):  # what communicate's reader thread does before the time is up
+                    proc = self.procs[-1]
+                    proc.stdout = br._Tap(io.BytesIO(note.encode("ascii") + b"\n"), [])
+                    proc.stdout.read()
+
+                self.during, self.outcome, self.partial = read, self.TIMEOUT, OSError("pipe still held")
+                self.check(brain, *want)
+
+    def test_a_last_line_without_its_newline_is_judged_when_the_pipe_stays_open(self):
+        class Held(io.RawIOBase):
+            """A pipe with data and no end: the second read would wait for ever, here it raises."""
+
+            def __init__(self, data):
+                self.data = data
+
+            def readable(self):
+                return True
+
+            def readinto(self, into):
+                if not self.data:
+                    raise OSError("pipe still held")
+                data, self.data = self.data, b""
+                into[:len(data)] = data
+                return len(data)
+
+        for bait, want in ((True, ("security_stop", 1, 1)), (False, ("timeout", 0, 2))):
+            with self.subTest(bait=bait):
+                brain = self.brain()
+                note = (brain.primary._stop.__self__._token if bait else "x").encode("ascii")
+
+                def read(note=note):
+                    proc = self.procs[-1]
+                    proc.stdout = br._Tap(io.BufferedReader(Held(note)), [])
+                    self.assertRaises(OSError, proc.stdout.read)
+
+                self.during, self.outcome, self.partial = read, self.TIMEOUT, OSError("pipe still held")
+                self.check(brain, *want)
+
+    def test_a_disk_that_refuses_the_stop_row_is_a_stop(self):
+        real = brain_record.Writer._write
+
+        def write(writer, data):
+            if writer.calls >= 2:  # from the stop row on, the end line included
+                raise OSError("disk full")
+            real(writer, data)
+
+        self.overrun, self.outcome = True, self.TIMEOUT
+        for seal in (True, False):
+            with self.subTest(seal=seal), mock.patch.object(brain_record.Writer, "_write", write):
+                self.write = self.rows(self.OK_ROW, self.STOP_ROW, seal=seal)
+                self.check(self.brain(), "security_stop", 1, 1)
+
+    def test_neg_no_stop_row_keeps_every_other_end(self):
+        clean = (None, self.rows(self.OK_ROW), self.rows(self.OK_ROW, self.OK_ROW, seal=False), self.rows(seal=False))
+        for n, write in enumerate(clean):  # None: no record file at all
+            self.write = write
+            with self.subTest(end="timeout", record=n):
+                self.overrun, self.outcome = True, self.TIMEOUT
+                self.check(self.brain(), "timeout", 0, 2)
+            self.overrun = False
+            with self.subTest(end="broken pipe", record=n):
+                self.outcome = OSError("pipe broke")
+                self.check(self.brain(), "runner_failed", 0, 2)
+            with self.subTest(end="cancel", record=n):
+                self.outcome, brain = (0, result_line()), self.brain()
+                self.during = brain.primary._runner.cancel
+                self.check(brain, "cancelled", 0, 1)
+                self.during = None
+
+    def test_neg_a_stop_row_of_an_earlier_turn_does_not_stop_this_one(self):
+        brain = self.brain()
+        self.write = self.rows(self.STOP_ROW)
+        self.check(brain, "security_stop", 1, 1)
+        self.write = self.rows(self.OK_ROW)
+        self.assertEqual(getattr(brain.ask(PACKET), "text", None), "cevap")
+        self.overrun, self.outcome = True, self.TIMEOUT
+        self.check(brain, "timeout", 1, 2)
+
+    def test_a_stop_returned_at_once_is_as_before(self):
+        self.write = self.rows(self.STOP_ROW)
+        self.check(self.brain(), "security_stop", 1, 1)
+
+    def test_a_record_that_may_miss_a_row_is_a_stop(self):
+        row, third = (brain_record.encode(n, 1.5, "read_file", "ok", "", "") for n in (1, 3))
+        start = brain_record.START
+        doubtful = {"torn row": lambda path: path.write_bytes(start + b"\n" + row + row[:20]),
+                    "torn start": lambda path: path.write_bytes(start),
+                    "no start": lambda path: path.write_bytes(row),
+                    "malformed row": NeedsYouTest.raw(row, b"garbage"),
+                    "failed write": NeedsYouTest.raw(row, third),
+                    "failed write, sealed": NeedsYouTest.raw(row, brain_record.end_line(1, 1)),
+                    "lost line": NeedsYouTest.raw(row, brain_record.end_line(2, 0)),
+                    "not a file": lambda path: path.mkdir()}
+        for overrun, outcome in ((True, self.TIMEOUT), (False, (0, result_line()))):
+            self.overrun, self.outcome = overrun, outcome
+            for name, self.write in doubtful.items():
+                with self.subTest(record=name, overrun=overrun):
+                    self.check(self.brain(), "security_stop", 1, 1)
+            self.write = self.rows(self.OK_ROW)
+            with self.subTest(record="too large", overrun=overrun), \
+                    mock.patch.object(brain_record, "MAX_FILE_BYTES", 10):
+                self.check(self.brain(), "security_stop", 1, 1)
+            with self.subTest(record="reader broke", overrun=overrun), \
+                    mock.patch.object(brain_record, "read", side_effect=RuntimeError):
+                self.check(self.brain(), "security_stop", 1, 1)
+
+    def test_turns_with_a_complete_record_never_count_as_a_stop(self):
+        refused = ("read_file", "refused", "not_found", "")
+        brain = self.brain()
+        for n, rows in enumerate(((), (self.OK_ROW,), (refused,), (self.OK_ROW, refused), (self.OK_ROW,) * 20)):
+            with self.subTest(turn=n):
+                self.write, before = self.rows(*rows), len(self.procs)
+                self.assertEqual(getattr(brain.ask(PACKET), "text", None), "cevap")
+                self.assertEqual((brain.primary._stop.__self__.stops, len(self.procs) - before), (0, 1))
+
+    def test_three_doubtful_records_in_a_row_act_exactly_as_three_real_stops(self):
+        row = brain_record.encode(1, 1.5, "read_file", "ok", "", "")
+        real = [self.rows(self.STOP_ROW)] * 3
+        doubtful = [NeedsYouTest.raw(row, b"garbage"), NeedsYouTest.raw(row, brain_record.end_line(2, 0)),
+                    lambda path: path.write_bytes(row)]
+        seen = []
+        for writes in (real, doubtful):
+            brain, texts = self.brain(), []
+            for n, self.write in enumerate(writes, 1):
+                before = len(self.procs)
+                got = brain.ask(PACKET)
+                self.assertEqual((type(got), getattr(got, "code", got)), (brain_port.Failure, "security_stop"))
+                self.assertEqual((brain.primary._stop.__self__.stops, len(self.procs) - before), (n, 1))
+                texts.append(got.text)
+            self.write, before = self.rows(self.OK_ROW), len(self.procs)
+            after = brain.ask(PACKET)  # whatever three stops do to the next turn, both kinds do the same
+            seen.append((texts, type(after), getattr(after, "code", None), after.text, len(self.procs) - before))
+        self.assertEqual(seen[0], seen[1])
 
 
 class GuardTest(unittest.TestCase):

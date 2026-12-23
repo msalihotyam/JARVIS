@@ -20,12 +20,13 @@ import math
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 VERSION = 2
 MAX_TARGET = 200  # characters of the requested path kept in a line
 MAX_TOKEN = 32
 MAX_FILE_BYTES = 32 * 1024 * 1024  # one session's record, read in full
+MAX_LINES = 20_000  # of a record; more is refused before a row is parsed
 MAX_DEPTH = 64  # nesting the digest canonicalises; deeper is "unparsed"
 OUTCOMES = ("ok", "refused", "error")
 KEYS_V1 = frozenset(("v", "seq", "t", "tool", "outcome", "reason", "target"))
@@ -43,6 +44,9 @@ BUILTINS = frozenset(("Agent", "Bash", "BashOutput", "Edit", "ExitPlanMode", "Gl
 @dataclass(frozen=True)
 class Refused:
     reason: str
+    # BRAINSTOPLATE1: the whole rows a file without an end line still holds, and whether a row may be gone.
+    rows: tuple = field(default=(), compare=False, repr=False)
+    lost: bool = field(default=True, compare=False, repr=False)  # doubt is the default
 
 
 @dataclass(frozen=True)
@@ -129,7 +133,8 @@ class Writer:
     arguments): the arguments are kept only as args_digest(arguments).
     start() writes the header, each call one line, close() the end line with the counts, so a
     record proves zero calls only when it is whole. A header pending after a failure is retried.
-    The file must be new: an existing one (a stale session's record) is never appended to."""
+    The file must be new: an existing one (a stale session's record) is never appended to.
+    A row that cannot be written leaves the file torn, so read() never takes it for a whole one."""
 
     def __init__(self, path, clock=time.time):
         self._path = path if _path_ok(path) else None
@@ -177,6 +182,7 @@ class Writer:
         except Exception:  # disk full, read-only, bad clock: counted, never raised
             self.failures += 1
             self._drop()
+            self._tear()
 
     @property
     def calls(self):
@@ -201,6 +207,21 @@ class Writer:
         try:
             if file is not None:
                 file.close()
+        except Exception:
+            self.failures += 1
+
+    def _tear(self):
+        """BRAINSTOPLATE1: the row that was not written may be the last one, so its loss is marked in the file now:
+        the last line loses its newline. A truncate needs no free space."""
+        if not self._made:
+            return  # never another session's file
+        try:
+            with open(self._path, "r+b") as file:
+                size = file.seek(0, 2)
+                if size:
+                    file.seek(size - 1)
+                    if file.read(1) == b"\n":  # else torn already: cutting a one-byte partial row would mend the file
+                        file.truncate(size - 1)
         except Exception:
             self.failures += 1
 
@@ -252,17 +273,26 @@ def read(path):
     try:
         with open(path, "rb") as file:
             data = file.read(MAX_FILE_BYTES + 1)
+    except FileNotFoundError:
+        return Refused("unreadable", lost=False)  # never created: no row was ever in it
     except Exception:
         return Refused("unreadable")
     if len(data) > MAX_FILE_BYTES:
+        return Refused("too_large")
+    if data.count(b"\n") + (not data.endswith(b"\n")) > MAX_LINES:
         return Refused("too_large")
     lines = data.split(b"\n")
     version = _STARTS.get(lines[0])
     if version is None:
         return Refused("no_start")  # also an empty file: a failed first write
     end = _end(lines[-2], version) if len(lines) >= 3 and lines[-1] == b"" else None
-    if end is None:
-        return Refused("no_end")  # torn or never closed, or an end line of another version
+    if end is None:  # torn or never closed, or an end line of another version
+        rows = [_record(raw, version) for raw in lines[1:-1]]
+        whole = tuple(rec for rec in rows if rec is not None)
+        # Nothing is lost only when every line is whole and seq has no gap: a failed write tears the last line
+        # (Writer._tear), and a row after it leaves a line that is not whole and a gap.
+        kept = lines[-1] == b"" and [rec["seq"] for rec in whole] == list(range(1, len(rows) + 1))
+        return Refused("no_end", whole, not kept)
     out = Records()
     for raw in lines[1:-2]:
         rec = _record(raw, version)

@@ -76,7 +76,7 @@ class WriterTests(Case):
         self.assertEqual((w.calls, w.lines, w.failures), (3, 2, 1))  # the NaN clock: a failed call still counts
         w.close(seal=False)
         w.close()  # once closed, never sealed later
-        self.assertEqual(Path(self.path).read_bytes().count(b"\n"), 3)  # start + 2 lines, no end
+        self.assertEqual(Path(self.path).read_bytes().count(b"\n"), 2)  # start + 2 lines, one torn by the lost call, no end
         self.assertEqual(br.read(self.path), br.Refused("no_end"))
         self.assertEqual(br.judge_builtin(None, {"c": "a"}, {"c": "a"}, br.read(self.path)),
                          br.Judgement("unknown", "fallback"))
@@ -139,7 +139,7 @@ class WriterTests(Case):
         w = self.writer()
         with mock.patch("jarvis.brain_record.open", create=True, return_value=Full()):
             w("search", "ok", "", "")
-        self.assertEqual((w.lines, w.failures, Full.closed), (0, 1, 1))
+        self.assertEqual((w.lines, w.failures, Full.closed), (0, 2, 1))  # the row, and the cut on this fake file
 
     def test_a_folder_path_and_a_bad_clock_are_counted(self):
         folder = self.writer(path=str(self.tmp))
@@ -198,8 +198,9 @@ class WriterTests(Case):
         records = br.read(self.path)
         self.assertEqual((type(records), len(records), records.skipped), (br.Records, 0, 0))
         self.assertEqual(br.judge_builtin(None, SAME, SAME, records), br.Judgement("safe", "fallback"))
-        w("read_file", "ok", "", "x")  # a call after close is a counted failure, never a line
-        self.assertEqual((w.lines, w.failures, Path(self.path).read_bytes()), (0, 1, whole))
+        w("read_file", "ok", "", "x")  # a call after close is a counted failure, never a line, and it tears the file
+        self.assertEqual((w.lines, w.failures, Path(self.path).read_bytes()), (0, 1, whole[:-1]))
+        self.assertTrue(br.read(self.path).lost)
         unused = self.writer(path=str(self.tmp / "never.jsonl"))
         unused.close()  # never started, never called: no file, so no evidence
         self.assertEqual(br.read(str(self.tmp / "never.jsonl")), br.Refused("unreadable"))
@@ -249,7 +250,7 @@ class WriterTests(Case):
         w("read_file", "ok", "", "y")
         w.close()
         data = Path(fresh).read_bytes()
-        self.assertEqual((w.lines, w.failures, data.count(br.START)), (1, 1, 1))
+        self.assertEqual((w.lines, w.failures, data.count(br.START)), (1, 2, 1))  # the row, and the cut on this fake file
         self.assertTrue(data.startswith(br.START + b"\n"))
         self.assertEqual(br.read(fresh), br.Refused("lost_lines"))
 
@@ -260,6 +261,134 @@ class WriterTests(Case):
                 self.assertEqual(br.end_line(lines, failures), br.Refused("bad_field"))
         self.assertEqual(br.end_line(0, 0), b'{"v":2,"kind":"end","lines":0,"failures":0}\n')
         self.assertEqual(br.end_line(0, 0, version=1), b'{"v":1,"kind":"end","lines":0,"failures":0}\n')
+
+
+class FailedRowTests(Case):
+    """BRAINSTOPLATE1 F3 and F8: a row that was not written may be the last one, so the file itself says so."""
+    OK, STOP = ("read_file", "ok", "", ""), ("read_file", "refused", "security_stop", "")
+
+    def setUp(self):
+        super().setUp()
+        self.full, self.partial, self.cut_error, self.modes = False, 0, None, []
+        patcher = mock.patch("jarvis.brain_record.open", create=True, side_effect=self.open)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def open(self, path, mode):
+        """The real file; while the disk is full an append keeps only `partial` bytes, a truncate still works."""
+        self.modes.append(mode)
+        if mode == "r+b" and self.cut_error is not None:
+            raise self.cut_error
+        file = open(path, mode)
+        if mode not in ("ab", "xb"):
+            return file
+
+        def write(data):
+            if self.full:
+                file.write(data[:self.partial])
+                file.flush()
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return file.write(data)
+
+        return mock.Mock(write=write, flush=file.flush, close=file.close)
+
+    def record(self, *rows, seal=True, full_from=None):
+        """A record of rows on a disk that is full for good from row full_from on (None: never)."""
+        w = self.writer()
+        w.start()
+        for n, row in enumerate(rows):
+            if n == full_from:
+                self.full = True
+            w(*row)
+        w.close(seal=seal)
+        self.full = False
+        return w, br.read(self.path)
+
+    def refused(self, got):
+        self.assertIs(type(got), br.Refused)
+        self.assertTrue(got.lost)
+
+    def test_the_last_row_refused_for_good_leaves_a_lost_record(self):
+        for seal in (True, False):
+            for rows in ((self.STOP,), (self.OK, self.STOP), (self.OK, self.OK, self.STOP)):
+                with self.subTest(seal=seal, rows=len(rows)):
+                    self.path = str(self.tmp / f"{seal}{len(rows)}.jsonl")
+                    w, got = self.record(*rows, seal=seal, full_from=len(rows) - 1)
+                    self.assertEqual((w.lines, w.failures), (len(rows) - 1, 2 if seal else 1))
+                    self.refused(got)
+                    self.assertEqual(self.modes.count("r+b"), 1)  # only the row: the end line is no row
+                    self.modes.clear()
+
+    def test_a_refused_row_then_good_rows_or_a_good_end_line_stays_refused(self):
+        for seal in (True, False):
+            for after in (0, 1, 3):
+                with self.subTest(seal=seal, after=after):
+                    self.path = str(self.tmp / f"{seal}{after}.jsonl")
+                    rows = (self.OK, self.STOP) + (self.OK,) * after
+                    self.full = False
+                    w = self.writer()
+                    w.start()
+                    for n, row in enumerate(rows):
+                        self.full = n == 1
+                        w(*row)
+                    self.full = False
+                    w.close(seal=seal)
+                    self.assertEqual((w.calls, w.lines, w.failures), (2 + after, 1 + after, 1))
+                    self.refused(br.read(self.path))
+
+    def test_a_partly_written_row_never_reads_as_whole(self):
+        row = br.encode(2, 1.5, *self.STOP, br.args_digest(None))
+        for partial in (1, 20, len(row) - 1, len(row)):  # 1: a cut of that byte would make the file whole again
+            for seal in (True, False):
+                with self.subTest(partial=partial, seal=seal):
+                    self.path = str(self.tmp / f"{partial}{seal}.jsonl")
+                    self.partial = partial
+                    self.refused(self.record(self.OK, self.STOP, seal=seal, full_from=1)[1])
+
+    def test_a_row_that_never_reached_the_disk_for_another_reason_leaves_the_trace_too(self):
+        w = self.writer(clock=iter([1.5, float("nan")]).__next__)
+        w.start()
+        w(*self.OK)
+        w(*self.STOP)
+        w.close(seal=False)
+        self.refused(br.read(self.path))
+
+    def test_a_failed_cut_is_counted_and_never_raised(self):
+        self.cut_error = PermissionError("locked")
+        w, _ = self.record(self.OK, self.STOP, seal=False, full_from=1)
+        self.assertEqual((w.lines, w.failures), (1, 2))
+
+    def test_a_file_this_writer_did_not_make_is_never_cut(self):
+        Path(self.path).write_bytes(br.START + b"\n")
+        w = self.writer()
+        w(*self.STOP)
+        w.close(seal=False)
+        self.assertEqual((w.failures, self.modes), (1, ["xb"]))
+        self.assertEqual(Path(self.path).read_bytes(), br.START + b"\n")
+
+    def test_neg_clean_records_lose_nothing(self):
+        for seal in (True, False):
+            for count in (0, 1, 5):
+                with self.subTest(seal=seal, count=count):
+                    self.path = str(self.tmp / f"{seal}{count}.jsonl")
+                    w, got = self.record(*(self.OK,) * count, seal=seal)
+                    self.assertEqual((w.failures, len(got if seal else got.rows)), (0, count))
+                    self.assertFalse(getattr(got, "lost", False))
+                    self.assertNotIn("r+b", self.modes)
+
+    def test_more_than_20000_lines_are_refused_before_a_row_is_parsed(self):
+        start = br.START + b"\n"
+        for data, parsed in ((start + b"\n" * 19_999, True), (start + b"\n" * 20_000, False),
+                             (start + b"\n" * 19_999 + b"x", False), (start + b"\n" * 1_000_000, False),
+                             (start + b"x\n" * 19_998 + br.end_line(0, 0), True),
+                             (start + b"x\n" * 19_999 + br.end_line(0, 0), False)):
+            with self.subTest(size=len(data), parsed=parsed), \
+                    mock.patch.object(br, "_record", return_value=None) as record:
+                Path(self.path).write_bytes(data)
+                got = br.read(self.path)
+                self.assertEqual((getattr(got, "reason", None) == "too_large", record.called), (not parsed, parsed))
+                if not parsed:
+                    self.assertTrue(got.lost)
 
 
 class ReadTests(Case):

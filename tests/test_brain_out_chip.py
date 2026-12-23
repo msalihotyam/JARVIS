@@ -166,14 +166,23 @@ class RuntimeOutputsTest(tbr.Base):
         self.assertEqual(self.ask(self.wrote(*calls)), ("rapor.md", "rapor (2).md"))
 
     def test_a_bad_or_missing_record_gives_no_names_and_the_turn_is_fine(self):
+        for name, write in (("missing", lambda path: None),):
+            with self.subTest(name):
+                self.assertEqual(self.ask(write), ())
+
+    def test_a_record_nobody_can_read_gives_no_names_and_stops_the_turn(self):
+        """BRAINSTOPLATE1: it may hold the row of a security stop, so the turn is a stop, not an answer."""
         deep = deep_json(100)
         deep = deep if type(deep) is bytes else str(deep).encode()
         one = ("write_output", "ok", "a.md")
-        for name, write in (("missing", lambda path: None), ("malformed", self.wrote(one, tail=b"{not json\n")),
+        for name, write in (("malformed", self.wrote(one, tail=b"{not json\n")),
                             ("deep", self.wrote(one, tail=deep + b"\n")),
                             ("oversize", self.wrote(one, tail=b" " * brain_record.MAX_FILE_BYTES))):
             with self.subTest(name):
-                self.assertEqual(self.ask(write), ())
+                self.write, port = write, self.port()
+                got = port.ask(tbr.PACKET)
+                self.assertIs(type(got), brain_port.Failure, got)
+                self.assertEqual((got.code, port._stop.__self__.stops), ("security_stop", 1))
 
     def test_argv_carries_the_out_root_only_when_accepted(self):
         want = self.tmp / "docs" / "out"

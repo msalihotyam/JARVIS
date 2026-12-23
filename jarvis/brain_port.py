@@ -214,9 +214,13 @@ def _failure_code(bad):
     return code if type(code) is str and code in FAILURES else "internal"
 
 
-def _tripped(stop, text, cli):
+def _tripped(stop, result):
+    """BRAINSTOPLATE1: ask the hook about the runner's raw result; only bytes count, the shape is judged later."""
+    if type(result) is not tuple:
+        return False
+    out, cli = (part if type(part) is bytes else None for part in ((*result, *[None] * 5)[i] for i in (1, 4)))
     try:
-        return stop(text, cli) is not False
+        return stop((out or b"").decode("utf-8", errors="replace"), cli) is not False
     except Exception:  # noqa: BLE001 - a broken stop hook stops the turn: fail closed
         return True
 
@@ -411,6 +415,8 @@ class BrainPort:
             raise _Bad(code if type(code) is str and code in LIMIT_CODES else "internal") from None
         except Exception:  # noqa: BLE001 - a broken runner is a typed failure
             raise _Bad("runner_failed") from None
+        if self._stop is not None and _tripped(self._stop, result):  # first: a stop wins over every other end
+            raise _Bad("security_stop")
         if result is CANCELLED:  # the runtime's own cancel flag, before any exit-code or deadline reading
             raise _Bad("cancelled")
         # Subtract, never add: deadline + slack overflows an int clock past float range.
@@ -435,8 +441,6 @@ class BrainPort:
             raise _Bad("oversized")
         if not text.strip():
             raise _Bad("empty")
-        if self._stop is not None and _tripped(self._stop, text, cli):
-            raise _Bad("security_stop")
         # Output is text only: tool-call or control structures in it are never acted on.
         return text, needs_you is True, session_id, cli, names, states
 
