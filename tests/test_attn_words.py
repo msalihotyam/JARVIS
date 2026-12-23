@@ -47,9 +47,12 @@ def steps(state):
 class AttnWordsTest(unittest.TestCase):
     def test_neg_unknown_presence_word_stays_unknown(self):
         unknown = steps("unknown")
-        for word in ("present", "ACTIVE", " active", "active\n", "", None, 1, True, b"active", ["active"], _Hostile()):
+        for word in ("present", "ACTIVE", " active", "active\n", ""):
             with self.subTest(kind=type(word).__name__):
                 self.assertEqual(steps(word), unknown)
+        for word in (None, 1, True, b"active", ["active"], _Hostile()):
+            with self.subTest(kind=type(word).__name__):
+                self.assertEqual(ap.plan([], word, NOON, 0), ap.Refusal("bad_focus"))
         self.assertNotEqual(steps("active"), unknown)
         self.assertNotIn(("a", "toast", True), unknown)
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from jarvis import attn_events, attn_tiers
 from jarvis import attn_tg as tg
 from jarvis.attn_tg import Alert, Outcome, Refusal
 from jarvis.telegram_client import Failed, Ok, Refused
@@ -32,16 +33,16 @@ class Store:
     def __init__(self, events=None):
         self.held, self.events = set(), [] if events is None else events
 
-    def claim(self, alert_id, channel):
-        self.events.append(("claim", alert_id, channel))
-        if (alert_id, channel) in self.held:
+    def claim(self, key):
+        self.events.append(("claim", key))
+        if key in self.held:
             return False
-        self.held.add((alert_id, channel))
+        self.held.add(key)
         return True
 
-    def release(self, alert_id, channel):
-        self.events.append(("release", alert_id, channel))
-        self.held.remove((alert_id, channel))
+    def release(self, key):
+        self.events.append(("release", key))
+        self.held.remove(key)
         return True
 
 
@@ -58,8 +59,10 @@ class Phone:
         return self.answer
 
 
-def alert(tier="A", text="Yedek alınamadı", dora=False, alert_id="a1"):
-    return Alert(alert_id, tier, text, dora)
+def alert(tier="A", text="Yedek alınamadı", dora=False, alert_id="a1", kind=None):
+    if kind is None:
+        kind = "decision_needed" if tier == "B" else "data_loss_risk"
+    return Alert(alert_id, tier, text, dora, kind)
 
 
 class LiveCase(unittest.TestCase):
@@ -73,7 +76,7 @@ class LiveCase(unittest.TestCase):
 
     def go(self, item=None, **over):
         args = {"chat_id": CHAT, "redact": clean, "store": self.store, "send": self.phone,
-                "mode": "live"} | over
+                "mode": "live", "sound": True} | over
         return tg.send_alert(alert() if item is None else item, **args)
 
     def refused(self, reason, item=None, **over):
@@ -99,15 +102,39 @@ class TestNeverSends(LiveCase):
         self.assertEqual(self.go(alert(text=SECRET, dora=True), redact=redact).state, "sent")
         self.assertEqual(self.phone.sent, [("sendMessage", {
             "chat_id": CHAT, "disable_notification": False,
-            "text": "Dora'da karar bekleyen bir iş var",
+            "text": "Dora'da acil bir durum var.",
             "link_preview_options": {"is_disabled": True}})])
-        self.assertEqual(seen, ["Dora'da karar bekleyen bir iş var"])
+        self.assertEqual(seen, ["Dora'da acil bir durum var."])
+
+    def test_neg_dora_sentence_is_the_one_of_the_tier_table(self):
+        for kind, row in attn_tiers.TABLE.items():
+            if row.tier in tg.TIERS:
+                with self.subTest(kind=kind):
+                    self.store, self.phone = Store(), Phone()
+                    self.go(alert(row.tier, SECRET, True, kind=kind))
+                    self.assertEqual(self.phone.sent[0][1]["text"], row.dora_text)
+
+    def test_neg_kind_that_is_unknown_or_of_another_tier_is_refused(self):
+        each(self, ["", "nope", 1, ["money"], Liar("nope"), "decision_needed", "job_ended"],
+             lambda v: self.refused("bad_kind", alert("A", kind=v)))
+        self.refused("bad_kind", alert("B", kind="money"))
+        self.assertEqual(self.store.events, [])
+
+    def test_neg_step_without_sound_is_silent(self):
+        self.assertEqual(self.go(sound=False), Outcome("sent", True, claimed=True))
+        self.assertIs(self.phone.sent[0][1]["disable_notification"], True)
+
+    def test_neg_sound_that_is_not_a_bool_is_refused(self):
+        each(self, [None, 0, 1, "", "true", [True]], lambda v: self.refused("bad_sound", sound=v))
+        self.assertEqual(self.store.events, [])
 
     def test_neg_unknown_send_result_is_not_resent_blindly(self):
         answers = [Failed(kind) for kind in ("timeout", "bad_response", "too_large", "network")]
         answers += [Failed("http_status", 500), Failed("http_status", 302), Failed("http_status"),
                     Failed("timeout", 400), Failed("http_status", 400.0), OSError(SECRET), "odd",
-                    SimpleNamespace(kind="x")]
+                    SimpleNamespace(kind="x"), Failed("http_status", 429, retry_after=5)]
+        answers += [Failed("http_status", status) for status in range(400, 500)
+                    if status not in (400, 401, 403, 404)]  # 408 and 499 prove nothing
         for answer in answers:
             with self.subTest(answer=repr(answer)[:60]):
                 self.store, self.phone = Store(), Phone(answer)
@@ -174,15 +201,16 @@ class TestNeverSends(LiveCase):
             real.claim(*key)
             raise OSError(SECRET)
         self.refused("claim_failed", store=SimpleNamespace(claim=claim, release=real.release))
-        self.assertEqual(real.held, {("a1", "telegram")})
+        self.assertEqual(real.held, {"a1"})
         self.refused("already_claimed")
 
     def test_neg_bad_alert_fields_are_refused(self):
         class Sub(Alert):
             pass
-        each(self, [None, {}, ("a1", "A", "x", False), Sub("a1", "A", "x", False)],
+        each(self, [None, {}, ("a1", "A", "x", False, "money"),
+                    Sub("a1", "A", "x", False, "money")],
              lambda v: self.assertEqual(
-                 tg.send_alert(v, CHAT, clean, self.store, self.phone, "live"),
+                 tg.send_alert(v, CHAT, clean, self.store, self.phone, "live", sound=True),
                  Refusal("bad_alert")))
         each(self, [None, 1, "", "a b", "a\n", "ş", "x" * 129],
              lambda v: self.refused("bad_id", alert(alert_id=v)))
@@ -205,16 +233,16 @@ class TestNeverSends(LiveCase):
         for value in [*HOSTILE_JSON, *HOSTILE_TEXT, Trap()]:
             with self.subTest(value=repr(value)[:60]):
                 for item in (value, alert(value), alert(text=value), alert(dora=value),
-                             alert(alert_id=value)):
+                             alert(alert_id=value), alert(kind=value)):
                     self.assertIn(type(self.go(item, store=Store())), (Refusal, Outcome))
-                for name in ("chat_id", "redact", "store", "send", "mode"):
+                for name in ("chat_id", "redact", "store", "send", "mode", "sound"):
                     self.assertIn(type(self.go(**{name: value})), (Refusal, Outcome))
 
 
 class TestShadow(unittest.TestCase):
     def test_neg_shadow_is_the_default_and_touches_nothing(self):
         store, phone = Store(), Phone()
-        got = tg.send_alert(alert("B"), CHAT, clean, store, phone)
+        got = tg.send_alert(alert("B"), CHAT, clean, store, phone, sound=False)
         self.assertEqual(got, Outcome("shadow", True, claimed=False))
         self.assertEqual((store.events, phone.sent), ([], []))
 
@@ -222,13 +250,15 @@ class TestShadow(unittest.TestCase):
         self.assertEqual(tg.MODES, ("shadow",))
         store, phone = Store(), Phone()
         for mode in ("live", "SHADOW", "", None, True, ["shadow"]):
-            self.assertEqual(tg.send_alert(alert(), CHAT, clean, store, phone, mode),
+            self.assertEqual(tg.send_alert(alert(), CHAT, clean, store, phone, mode, sound=True),
                              Refusal("bad_mode"))
         self.assertEqual((store.events, phone.sent), ([], []))
 
     def test_neg_shadow_makes_the_same_checks(self):
-        self.assertEqual(tg.send_alert(alert(), CHAT, None, None, None), Refusal("no_redactor"))
-        self.assertEqual(tg.send_alert(alert("C"), CHAT, clean, None, None), Refusal("bad_tier"))
+        self.assertEqual(tg.send_alert(alert(), CHAT, None, None, None, sound=True),
+                         Refusal("no_redactor"))
+        self.assertEqual(tg.send_alert(alert("C"), CHAT, clean, None, None, sound=True),
+                         Refusal("bad_tier"))
 
 
 class TestSends(LiveCase):
@@ -240,7 +270,13 @@ class TestSends(LiveCase):
     def test_attempt_is_recorded_before_the_send(self):
         events = []
         self.go(store=Store(events), send=Phone(events=events))
-        self.assertEqual(events, [("claim", "a1", "telegram"), ("send", "sendMessage")])
+        self.assertEqual(events, [("claim", "a1"), ("send", "sendMessage")])
+
+    def test_event_and_telegram_step_share_one_store(self):
+        event = attn_events.Event("run_decision:r1:1", "run_decision", "B", 1)
+        self.assertEqual(attn_events.raise_once(event, self.store, lambda _: True), event)
+        self.assertEqual(self.go(alert("B", alert_id="b1")).state, "sent")
+        self.assertEqual(self.store.held, {event.id, "b1"})
 
     def test_second_caller_between_check_and_send_does_not_send(self):
         inner = []
@@ -266,7 +302,8 @@ class TestSends(LiveCase):
 
     def test_sure_failure_releases_the_claim_and_may_be_tried_again(self):
         for answer in (Refused("bad_token"), Failed("http_status", 400),
-                       Failed("http_status", 429, retry_after=5), Failed("http_status", 499)):
+                       Failed("http_status", 401), Failed("http_status", 403),
+                       Failed("http_status", 404)):
             with self.subTest(answer=answer):
                 self.store = Store()
                 self.assertEqual(self.go(send=Phone(answer)),
@@ -309,12 +346,12 @@ class TestModule(unittest.TestCase):
                   if isinstance(node, ast.ImportFrom) for alias in node.names}
         self.assertEqual(found, {
             "re", "__future__.annotations", "collections.abc.Callable", "dataclasses.dataclass",
-            "typing.Any", "typing.cast", "jarvis.telegram_out"})
+            "typing.Any", "typing.cast", "jarvis.attn_tiers", "jarvis.telegram_out"})
 
     def test_body_is_plain_json(self):
         phone = Phone()
         with mock.patch.object(tg, "MODES", ("shadow", "live")):
-            tg.send_alert(alert(), CHAT, clean, Store(), phone, "live")
+            tg.send_alert(alert(), CHAT, clean, Store(), phone, "live", sound=True)
         self.assertEqual(json.loads(json.dumps(phone.sent[0][1])), phone.sent[0][1])
 
 
