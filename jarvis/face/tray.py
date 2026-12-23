@@ -41,4 +41,71 @@ def make(app, icon, on_show, on_restart, on_quit) -> QSystemTrayIcon:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             on_show()
     tray.activated.connect(activated)
+    tray.messageClicked.connect(on_show)
     return tray
+
+
+# E3TOAST1: the tray step of the attention ladder. Showing is opened only after Salih answers S1-S4 of
+# build/reports/V2GAPE3.md. Not wired yet.
+MODES = ("shadow",)
+CHANNEL = "toast"
+ID_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-")
+ID_MAX = 128
+
+
+class Refused:
+    """Not shown and not counted as shown by this call; ``reason`` is a fixed code, never the caller's text."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
+class Toast:
+    """shadow = would be shown; shown = handed to the system; unknown = it raised, so it may be on the screen."""
+
+    def __init__(self, state: str) -> None:
+        self.state = state
+
+
+def notify(icon: object, alert_id: object, text: object, store: object,
+           mode: object = "shadow") -> "Toast | Refused":
+    """Show ``text`` once per ``alert_id`` from ``icon`` (made by ``make``). Call it on the window's thread.
+
+    ``store.claim(alert_id, CHANNEL)`` is one atomic step: True = ours, False = taken before. The claim is never
+    given back: Qt does not say whether a notification appeared.
+    """
+    try:
+        why = _why_not(icon, alert_id, text, mode)
+        if why:
+            return Refused(why)
+        if mode == "shadow":
+            return Toast("shadow")
+        claimed = store.claim(alert_id, CHANNEL)  # type: ignore[attr-defined]
+    except Exception:  # a dead icon or a broken store; a claim that raised may be recorded, so it stands
+        return Refused("internal")
+    if claimed is False:
+        return Refused("already_claimed")
+    if claimed is not True:
+        return Refused("claim_failed")
+    try:
+        icon.showMessage("JARVIS", text, QSystemTrayIcon.MessageIcon.Information)  # type: ignore[attr-defined]
+    except Exception:
+        return Toast("unknown")
+    return Toast("shown")
+
+
+def _why_not(icon: object, alert_id: object, text: object, mode: object) -> str:
+    """The code of the first thing in the way, or "" when it can be shown."""
+    if type(mode) is not str or mode not in MODES:
+        return "bad_mode"
+    if type(alert_id) is not str or not 0 < len(alert_id) <= ID_MAX or not ID_CHARS.issuperset(alert_id):
+        return "bad_id"
+    if type(text) is not str or not text.strip() or not text.isprintable():  # one line, no NUL or half character
+        return "bad_text"
+    if not isinstance(icon, QSystemTrayIcon):
+        return "bad_icon"
+    if not QSystemTrayIcon.isSystemTrayAvailable() or not QSystemTrayIcon.supportsMessages():
+        return "no_tray"
+    if not icon.isVisible():  # Qt drops the message of a hidden icon without a word
+        return "icon_hidden"
+    return ""
