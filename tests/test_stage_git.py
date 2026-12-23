@@ -336,7 +336,7 @@ class StageGitTests(unittest.TestCase):
 
 class ImportCommitTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TEMP"])
+        self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TEMP"], ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name).resolve()
         self.stage = self.home / "stage"
@@ -574,15 +574,13 @@ class ImportCommitTests(unittest.TestCase):
                 started.append(popen(argv, *args, **kwargs))
                 return started[-1]
 
-            scratch = self.home / f"scratch{len(producer)}"
-            shutil.rmtree(scratch, ignore_errors=True)
-            scratch.mkdir()
+            # A new folder per round: a killed process can keep the old one alive for a moment.
+            scratch = Path(tempfile.mkdtemp(prefix="scratch-", dir=self.home))
             with patch("subprocess.Popen", side_effect=spy), \
                     self.assertRaisesRegex(StageGitError, "TimeoutExpired"):
                 _pipe(producer, consumer, b"", dict(os.environ), scratch, 0.5)
             self.assertEqual(len(started), 2)
             self.assertTrue(all(process.poll() is not None for process in started))
-            shutil.rmtree(scratch, ignore_errors=True)
 
 
 if __name__ == "__main__":
