@@ -343,6 +343,7 @@ class FaceView(QObject):
     attachAvailableChanged = Signal()
     fileAttachAvailableChanged = Signal()  # FILEATT1
     phoneReadyChanged = Signal()
+    startAvailableChanged = Signal()  # AC2VIEW1
     foldedChanged = Signal()  # FACECILA4C
     _folded = 0  # FACECILA4C: rows above the paged window
     newerChanged = Signal()  # FACECILA4D K72
@@ -416,6 +417,8 @@ class FaceView(QObject):
         self._draft_chips, self._phone_ready = [], False  # the last good ViewModel's, as QML maps / identity True
         self._dict_ok = True  # DICTAVAIL1: the last good ViewModel's dictation_available; only identity False is off
         self._attach_ok = False  # attachAvailable; _update_attach owns it
+        self._start_ok = False  # startAvailable; _update_attach owns it
+        self._can_start = False  # the service's can_start, read once per setConnection, never on a watch tick
         self._file_attacher, self._file_ok, self._file_busy = None, False, False  # FILEATT1: fileAttachAvailable
         self._output_ready, self._output_notice = False, {}  # CHATFILEUI1: off until the shell can open and save
         self._speech_ok = self._speaking = False  # FACESPEAKBIND1A2: speechAvailable / speaking
@@ -586,6 +589,12 @@ class FaceView(QObject):
         if file_ok != self._file_ok:
             self._file_ok = file_ok
             self.fileAttachAvailableChanged.emit()
+        # AC2VIEW1: Başlat only in this PC's own local mode, and only when the service itself says it can start (K41)
+        start_ok = (type(self._mode) is str and self._mode == "local" and self._link == "ok"
+                    and type(self._vm) is port.ViewModel and self._can_start)
+        if start_ok != self._start_ok:
+            self._start_ok = start_ok
+            self.startAvailableChanged.emit()
 
     def _update_panes(self):
         """board/remaining/topics from the last good ViewModel and this object's clock; never calls the service.
@@ -707,9 +716,10 @@ class FaceView(QObject):
 
     @Slot(str)
     def stopJob(self, job_id):
-        """FACEJOBS1: Durdur on a running, stoppable job in face.jobs: port stop_job, one in flight per id."""
+        """FACEJOBS1: Durdur on a running or waiting (AC2VIEW1), stoppable job in face.jobs: port stop_job, one in flight per id."""
         try:
-            running, done = self._jobs.get("running") or [], self._jobs.get("done") or []
+            running = (self._jobs.get("running") or []) + (self._jobs.get("queued") or [])
+            done = self._jobs.get("done") or []
             if type(job_id) is not str:
                 return self._refuse("unknown_job")
             if any(i.get("id") == job_id for i in done):
@@ -719,7 +729,7 @@ class FaceView(QObject):
                 return self._refuse("unknown_job")
             if item.get("stoppable") is not True:
                 return self._refuse("not_stoppable")
-            if item.get("state") not in ("sürüyor", "durdurulamadı"):
+            if item.get("state") not in ("sürüyor", "durdurulamadı", "sırada"):
                 return None  # already stopping or stopped: nothing sent
             return self._submit(("job", job_id), {"name": "stop_job", "job_id": job_id}, "job_busy")
         except Exception:
@@ -754,6 +764,17 @@ class FaceView(QObject):
                 return self._remaining_result(self._refuse("unknown_item"))
             return self._remaining_result(self._submit(
                 ("remaining",), {"name": "remaining_remove", "item_id": item_id}, "remaining_busy"))
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str)
+    def startRemaining(self, item_id):
+        """AC2VIEW1: Başlat on a Kalanlar row: port remaining_start with the host's item id, not optimistic."""
+        try:
+            if type(item_id) is not str:
+                return self._remaining_result(self._refuse("unknown_item"))
+            return self._remaining_result(self._submit(
+                ("remaining",), {"name": "remaining_start", "item_id": item_id}, "remaining_busy"))
         except Exception:
             return self._refuse("internal")
 
@@ -1010,6 +1031,7 @@ class FaceView(QObject):
     def setConnection(self, mode, address):
         """The shell's connect Choice (mode, address); status_word reads any non-str as ""."""
         self._mode, self._address = mode, address
+        self._can_start = getattr(self._service, "can_start", None) is True  # AC2VIEW1
         self._seen = _UNSEEN  # the next watch tick pulls under the new mode
         self._speak_job, self._await_turn, self._await_anchor = None, None, None  # new link: no turn of the old link is awaited
         for turn in self._first_wait:
@@ -1928,6 +1950,7 @@ class FaceView(QObject):
     notices = Property("QVariantMap", lambda self: self._notice_map(), notify=noticesChanged)
     recapAvailable = Property(bool, lambda self: self._flags["recap"], notify=flagsChanged)
     topicSwitchAvailable = Property(bool, lambda self: self._flags["topic_switch"], notify=flagsChanged)
+    startAvailable = Property(bool, lambda self: self._start_ok, notify=startAvailableChanged)
     attachAvailable = Property(bool, lambda self: self._attach_ok, notify=attachAvailableChanged)
     draftChips = Property("QVariantList", lambda self: [dict(d) for d in self._draft_chips], notify=draftChipsChanged)
     phoneReady = Property(bool, lambda self: self._phone_ready, notify=phoneReadyChanged)

@@ -102,6 +102,19 @@ class AnswerTests(unittest.TestCase):
         self.assertEqual(ts.answer(jobs), "Şu an açık iş: 3\n- yanıt: 1 sürüyor\n- çalışma: 2 sürüyor\n"
                                           "Son işler (3):\n- çalışma: 2 bitti, 1 başarısız")
 
+    def test_neg_only_a_waiting_job_is_not_idle(self):
+        self.assertEqual(ts.answer([job(1, "queued")]), "Sırada bekleyen iş: 1")
+        self.assertEqual(ts.answer([job(1, "queued"), job(2, "done")]),
+                         "Sırada bekleyen iş: 1\nSon işler (1):\n- çalışma: 1 bitti")
+
+    def test_running_and_waiting_are_counted_apart(self):
+        self.assertEqual(ts.answer([job(1, "queued"), job(2)]),
+                         "Şu an açık iş: 1\n- çalışma: 1 sürüyor\nSırada bekleyen iş: 1")
+
+    def test_many_waiting_jobs_stay_one_line(self):
+        jobs = [job(n, "queued", jr.KINDS[n % 7]) for n in range(jr.JOB_CAP)]
+        self.assertEqual(ts.answer(jobs), f"Sırada bekleyen iş: {jr.JOB_CAP}")
+
     def test_answer_fits_one_message(self):
         live = [s for s in ts.STATE_WORDS if s not in jr.ENDED_STATES]
         ended = [s for s in ts.STATE_WORDS if s in jr.ENDED_STATES]

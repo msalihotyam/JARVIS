@@ -60,6 +60,20 @@ class Face(QObject):
         self.stopped.append(job_id)
 
 
+class StartFace(Face):
+    """AC2VIEW1: the fake `face` that can start a Kalanlar row; plain Face has no such property at all."""
+
+    def __init__(self, remaining, can) -> None:
+        super().__init__(remaining)
+        self._can, self.started = can, []
+
+    startAvailable = Property("QVariant", lambda self: self._can, constant=True)
+
+    @Slot(str)
+    def startRemaining(self, item_id):
+        self.started.append(item_id)
+
+
 class DetailFace(Face):
     """AC3UI1: the fake `face` with a jobDetail that can change; plain Face has no such property at all."""
 
@@ -149,15 +163,16 @@ class StaticContractTests(unittest.TestCase):
 
     def test_nothing_clickable_or_hoverable(self):  # CHANGED ASSERT (FACEJOBS1C, REMAININGADD1Q): the three buttons
         text = no_comments(self.text)
-        self.assertEqual(len(re.findall(r"\bMouseArea\s*\{", text)), 3)  # CHANGED ASSERT (REMAININGADD1Q): was 1
+        self.assertEqual(len(re.findall(r"\bMouseArea\s*\{", text)), 4)  # CHANGED ASSERT (AC2VIEW1): was 3
         areas = [re.findall(r'objectName:\s*"(\w+)"', part)[:1] for part in text.split("MouseArea {")[1:]]
-        self.assertEqual(areas, [["proposalAdd"], ["remainingRemove"], ["jobStop"]])  # CHANGED ASSERT (REMAININGADD1Q)
+        self.assertEqual(areas, [["proposalAdd"], ["remainingStart"], ["remainingRemove"], ["jobStop"]])  # CHANGED ASSERT (REMAININGADD1Q)
         self.assertEqual(re.findall(r"\bonClicked:\s*(.+)", text), [  # CHANGED ASSERT (REMAININGADD1Q)
-            "face.addRemaining(proposal.modelData.id)", "face.removeRemaining(row.modelData.itemId)",
+            "face.addRemaining(proposal.modelData.id)", "face.startRemaining(row.modelData.itemId)",
+                          "face.removeRemaining(row.modelData.itemId)",
             "face.stopJob(jobRow.modelData.id)"])
         self.assertEqual(set(re.findall(r"\bface\.stopJob\(([^)]*)\)", text)), {"jobRow.modelData.id"})
         self.assertEqual(set(re.findall(r"\bface\.(\w+)\s*\(", text)),  # CHANGED ASSERT (REMAININGADD1Q): no other call
-                         {"stopJob", "addRemaining", "removeRemaining"})
+                         {"stopJob", "addRemaining", "removeRemaining", "startRemaining"})
         self.assertIsNone(re.search(r"TapHandler|\bButton\s*\{|HoverHandler|hoverEnabled|containsMouse|DragHandler|"
                                     r"\bon(?:Pressed|Released|DoubleClicked|Wheel|PositionChanged)\b", text))
 
@@ -477,7 +492,7 @@ class RemainingTabTests(unittest.TestCase):
 
 from jarvis.face.jobs_view import _STATE_TEXT  # noqa: E402
 
-LIVE = {_STATE_TEXT["running"], _STATE_TEXT["stop_failed"]}
+LIVE = {_STATE_TEXT["running"], _STATE_TEXT["stop_failed"], _STATE_TEXT["queued"]}
 
 
 def job(n, state=_STATE_TEXT["running"], stoppable=True, **more):
@@ -701,6 +716,142 @@ class JobDetailRowTests(unittest.TestCase):
                 face.refresh()
                 self.load(face=face)
                 self.assertEqual(self.lines(), {k: [v] for k, v in LINES.items()})
+
+
+ITEM = "0123456789abcdef"
+
+
+class CanStart(port.FakeService):
+    """FakeService whose can_start is what the test gives; the real service has no such value yet."""
+
+    def __init__(self, views, can) -> None:
+        super().__init__(views=views)
+        self.can_start = can
+
+
+class QueuedAndStartTests(unittest.TestCase):
+    """AC2VIEW1: the Sırada section with its Durdur, and Başlat on a Kalanlar row, only where it can work."""
+
+    J = JobSectionTests  # borrowed helpers only
+    setUp, tearDown, _close, load, items, at, live, kids, row, click = (
+        J.setUp, J.tearDown, J._close, J.load, J.items, J.at, J.live, J.kids, J.row, J.click)
+
+    def shown(self, jobs=None):
+        return port.present([], {"ring": "idle"}, "Odak", "sesli", "large", "ok", jobs=jobs)
+
+    def real(self, can=True, mode="local", jobs=None):
+        service = CanStart((self.shown(jobs),), can)
+        face = view.FaceView(service, lambda: 1000.0)
+        if mode:
+            face.setConnection(mode, "" if mode == "local" else "nitro")
+        face.refresh()
+        return face, service
+
+    def test_no_start_unless_the_face_says_exactly_true(self):
+        data = {"rows": [{**SAMPLE["rows"][0], "itemId": ITEM}]}
+        self.load(data)
+        self.assertEqual(self.live("remainingStart"), [])
+        self.assertEqual(len(self.live("remainingRemove")), 1)
+        for can in (False, None, 1, "true"):
+            with self.subTest(can=can):
+                self.load(face=StartFace(data, can))
+                self.assertEqual(self.live("remainingStart"), [])
+
+    def test_no_start_on_a_row_without_an_item_id(self):
+        face = StartFace({"rows": [{**SAMPLE["rows"][n], "itemId": key} for n, key in enumerate(("", ITEM))]}, True)
+        self.load(face=face)
+        self.assertEqual(len(self.live("remainingStart")), 1)
+        self.assertEqual([i.property("text") for i in self.live("remainingStartText")], ["Başlat"])
+        self.click(self.live("remainingStart")[0])
+        self.assertEqual(face.started, [ITEM])
+
+    def test_start_stays_inside_and_beside_remove(self):
+        for width in (284, 384, W):
+            with self.subTest(width=width):
+                rows = [{**SAMPLE["rows"][4], "itemId": ITEM}]
+                self.load(face=StartFace({"rows": rows}, True), width=width)
+                start, remove, work = (self.at(self.live(n)[0]) for n in
+                                       ("remainingStart", "remainingRemove", "remainingWork"))
+                self.assertGreater(work[2], 0)
+                self.assertLessEqual(work[0] + work[2], start[0] + 1)
+                self.assertLessEqual(start[0] + start[2], remove[0] + 1)
+                self.assertLessEqual(remove[0] + remove[2], width)
+
+    def test_start_is_available_only_on_the_local_pc_with_a_service_that_can(self):
+        self.assertIs(self.real()[0].startAvailable, True)
+        for can, mode in ((False, "local"), (None, "local"), (1, "local"), ("yes", "local"), (True, "remote"),
+                          (True, "")):
+            with self.subTest(can=can, mode=mode):
+                self.assertIs(self.real(can, mode)[0].startAvailable, False)
+        plain = view.FaceView(port.FakeService(views=(self.shown(),)), lambda: 1000.0)
+        plain.setConnection("local", "")
+        plain.refresh()
+        self.assertIs(plain.startAvailable, False)
+
+    def test_start_goes_away_with_the_view_and_tells_the_tab(self):
+        face, service = self.real()
+        told = []
+        face.startAvailableChanged.connect(lambda: told.append(face.startAvailable))
+        face.refresh()
+        self.assertEqual(told, [])
+        service.can_start = False
+        face.refresh()
+        self.assertEqual(told, [])  # read once per connection, not on a refresh
+        face.setConnection("local", "")
+        self.assertEqual((told, face.startAvailable), ([False], False))
+        service.can_start = True
+        face.setConnection("local", "")
+        service.views = [None]
+        face.refresh()
+        self.assertEqual((told, face.startAvailable), ([False, True, False], False))
+
+    def test_start_sends_the_item_id_once_and_refuses_a_bad_one(self):
+        face, service = self.real()
+        for bad in ("", "x", ITEM.upper(), None, 5):
+            with self.subTest(bad=bad):
+                face.startRemaining(bad)
+                self.assertEqual(face.last_refusal.reason, "unknown_item")
+        self.assertEqual(service.commands, [])
+        face.startRemaining(ITEM)
+        self.assertEqual([(c.name, c.item_id) for c in service.commands], [("remaining_start", ITEM)])
+
+    def test_stop_on_a_waiting_job_is_sent(self):
+        jobs = {"skipped": 0, "running": [], "done": [],
+                "queued": [job(1, _STATE_TEXT["queued"]), job(2, _STATE_TEXT["queued"], False)]}
+        face, service = self.real(jobs=jobs)
+        face.stopJob("j2")
+        self.assertEqual(service.commands, [])
+        face.stopJob("j1")
+        self.assertEqual([(c.name, c.job_id) for c in service.commands], [("stop_job", "j1")])
+
+    def test_waiting_section_sits_between_running_and_done_with_durdur(self):
+        self.load({"rows": []}, jobs={"skipped": 0, "running": [job(1)], "queued": [job(2, _STATE_TEXT["queued"])],
+                                      "done": [job(3, _STATE_TEXT["done"], False)]})
+        self.assertEqual([i.property("text") for i in self.live("jobQueuedTitle")], ["Sırada"])
+        tops = [self.at(self.live(n)[0])[1] for n in ("jobRunning", "jobQueued", "jobDone")]
+        self.assertEqual(tops, sorted(set(tops)))
+        self.assertEqual(self.row("iş 2")["jobState"].property("text"), "sırada")
+        self.click(self.row("iş 2")["jobStop"])
+        self.assertEqual(self.face.stopped, ["j2"])
+
+    def test_empty_or_hostile_queued_draws_no_section(self):
+        for queued in (None, [], "x", 5, {}, [None, 3, "x"]):
+            with self.subTest(queued=queued):
+                self.load({"rows": []}, jobs={"skipped": 0, "running": [job(1)], "done": [], "queued": queued})
+                self.assertEqual(self.live("jobQueued") + self.live("jobQueuedTitle"), [])
+                self.assertEqual(len(self.live("jobRow")), 1)
+
+    def test_both_setups_draw_the_waiting_row(self):
+        local = self.shown({"skipped": 0, "running": [], "done": [], "queued": [job(1, _STATE_TEXT["queued"])]})
+        remote = wire.decode_view(wire.encode_view("b", 1, local))[2]
+        for setup, mode, vm in (("predator-local", "local", local), ("nitro-remote", "remote", remote)):
+            with self.subTest(setup=setup):
+                face = view.FaceView(CanStart((vm,), True), lambda: 1000.0)
+                face.setConnection(mode, "" if mode == "local" else "nitro")
+                face.refresh()
+                self.load(face=face)
+                self.assertEqual(self.row("iş 1")["jobState"].property("text"), "sırada")
+                self.assertIs(face.startAvailable, mode == "local")
 
 
 if __name__ == "__main__":

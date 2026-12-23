@@ -60,7 +60,8 @@ def is_canonical_topics(value) -> bool:
     return pane_values.is_canonical_topics(value) and _floatless(value)
 
 
-_JOB_STATES = frozenset({"sürüyor", "zamanlanmış", "durduruluyor", "durduruldu", "durdurulamadı", "bitti", "başarısız", "Sonuç bilinmiyor"})
+_JOB_STATES = frozenset({"sürüyor", "zamanlanmış", "durduruluyor", "durduruldu", "durdurulamadı", "bitti", "başarısız", "Sonuç bilinmiyor",
+                         "sırada"})
 _JOB_KEYS = frozenset({"id", "kind", "title", "state", "stoppable", "parent"})
 JOB_RUNNING_CAP = 200  # FACEJOBS1: the service shows at most this many running jobs and counts the rest as skipped
 
@@ -84,14 +85,18 @@ def _job_item_ok(item) -> bool:
 
 
 def is_canonical_jobs(value) -> bool:
-    """FACEJOBS1: None (no job source) or JOBVIEW1 output as is: skipped, running, done."""
+    """FACEJOBS1: None (no job source) or JOBVIEW1 output as is: skipped, running, done.
+
+    AC2VIEW1: and optionally queued; a waiting row ("sırada") is only there, and only waiting rows are."""
     if value is None:
         return True
-    if type(value) is not dict or set(value) != {"skipped", "running", "done"}:
+    if type(value) is not dict or set(value) - {"queued"} != {"skipped", "running", "done"}:
         return False
-    skipped, running, done = value["skipped"], value["running"], value["done"]
+    skipped, running, done, queued = value["skipped"], value["running"], value["done"], value.get("queued", [])
     return (type(skipped) is int and 0 <= skipped <= MAX_SIZE and type(running) is list and len(running) <= JOB_RUNNING_CAP
-            and type(done) is list and len(done) <= 20 and all(_job_item_ok(i) for i in running + done))
+            and type(done) is list and len(done) <= 20 and all(_job_item_ok(i) and i["state"] != "sırada" for i in running + done)
+            and type(queued) is list and len(queued) <= JOB_RUNNING_CAP
+            and all(_job_item_ok(i) and i["state"] == "sırada" for i in queued))
 
 
 JOB_DETAIL_CAP = 8  # AC3PORT1: detail rows in one view
@@ -101,7 +106,7 @@ _DETAIL_KEYS = frozenset({"id", "done", "total", "at", "openable", *_DETAIL_TEXT
 
 def _job_ids(jobs) -> set:
     """Ids of the rows of a canonical jobs value; None has none."""
-    return {item["id"] for item in jobs["running"] + jobs["done"]} if jobs else set()
+    return {item["id"] for item in jobs["running"] + jobs["done"] + jobs.get("queued", [])} if jobs else set()
 
 
 def _detail_row(row, known):
@@ -223,6 +228,7 @@ COMMANDS = {
     "remaining_add": ("proposal_id",),  # REMAININGADD1: view class, local and remote
     "remaining_remove": ("item_id",),
     "output_get": ("entry_id", "index", "job"),  # CHATFILEGATE1: view class, local and remote; no path, no name
+    "remaining_start": ("item_id",),  # AC2VIEW1: Başlat, this PC only; never in net_server.REMOTE_COMMANDS
 }
 _TOPIC_CHARS = _ID_CHARS | {":"}
 MAX_TOPIC_ID_CHARS = 64
@@ -585,7 +591,7 @@ def _command(command, view, origin):
     name = command.get("name")
     if type(name) is not str or name not in COMMANDS:
         return Refusal("unknown command")
-    if name == "pair_code" and origin == "remote":
+    if name in ("pair_code", "remaining_start") and origin == "remote":
         return Refusal("local_only")
     if view is not None and name not in ("resize", "pair_code"):
         if type(view) is not ViewModel or not _known(view.link, ("ok",)):
@@ -628,7 +634,7 @@ def _command(command, view, origin):
         return Refusal("attachment id must be att_ and 16 lowercase hex chars")
     if name == "remaining_add" and not 0 < len(args["proposal_id"]) <= 64:  # REMAININGADD1: an inbox file stem
         return Refusal("unknown_proposal")
-    if name == "remaining_remove" and not (len(args["item_id"]) == 16 and set(args["item_id"]) <= set("0123456789abcdef")):
+    if name in ("remaining_remove", "remaining_start") and not (len(args["item_id"]) == 16 and set(args["item_id"]) <= set("0123456789abcdef")):
         return Refusal("unknown_item")
     if name == "card_tap":
         if args["choice"] not in CHOICES:

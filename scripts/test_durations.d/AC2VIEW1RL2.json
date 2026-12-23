@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_port.QueuedJobsTests": 0.5,
+  "tests.test_face_wire.QueuedJobsWireTests": 0.5,
+  "tests.test_face_remaining_tab_qml.QueuedAndStartTests": 6.0
+ }
+}

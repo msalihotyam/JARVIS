@@ -2,7 +2,9 @@ import QtQuick
 
 // FACEKALAN1B: canvas frame 4, the Kalanlar tab. A read-only three-column list drawn from face.remaining.
 // FACEJOBS1: below it the Sürüyor and Bitti job sections from face.jobs (no Zamanlanmış); an empty one is not drawn.
-// Clickable: Durdur (jobStop): face.stopJob(id), only on a running or stop-failed stoppable job.
+// Clickable: Durdur (jobStop): face.stopJob(id), only on a running, waiting or stop-failed stoppable job.
+// AC2VIEW1: between them Sırada (waiting jobs); Başlat (remainingStart) on a Kalanlar row with an item id, only while
+// face.startAvailable: face.startRemaining(itemId). Not optimistic.
 // AC3UI1: under a job's row its step, next step, blocker and preview from face.jobDetail; no detail, no change.
 // REMAININGADD1Q: Kalanlara ekle (proposalAdd) on an Öneriler line: face.addRemaining(id); Çıkar (remainingRemove)
 // only on a Kalanlar row the host gave an item id: face.removeRemaining(itemId). Neither is optimistic.
@@ -19,11 +21,13 @@ Item {
     // Leave at least one action's width for the work, with a shared header for mixed rows.
     readonly property real columns: tk.size_col_part + tk.size_col_status
     readonly property bool stacked: body.width < columns + stopWidth
-        + (rows.some(row => row.itemId !== "") ? stopWidth : 0)
+        + (rows.some(row => row.itemId !== "") ? (canStart ? 2 * stopWidth : stopWidth) : 0)
+    readonly property bool canStart: face.startAvailable === true
     readonly property real workWidth: stacked ? body.width : body.width - columns
     readonly property var jobSrc: tab.read(face.jobs)       // JOBVIEW1's pane as is; read once like src
     readonly property var details: tab.read(face.jobDetail)     // AC3UI1: by job id, apart from jobSrc so a new preview keeps the rows
     readonly property var running: tab.jobs(jobSrc.running)
+    readonly property var queued: tab.jobs(jobSrc.queued)
     readonly property var done: tab.jobs(jobSrc.done)
     readonly property real stopWidth: tk.size_control_min * 2
     readonly property bool stackJobs: body.width < tk.size_col_status + 2 * stopWidth
@@ -346,7 +350,8 @@ Item {
                             Accessible.ignored: true
                             x: tab.stacked ? 0 : tab.tk.size_col_part
                             y: 1
-                            width: Math.max(0, tab.workWidth - (removeButton.visible ? tab.stopWidth : 0))
+                            width: Math.max(0, tab.workWidth - (removeButton.visible ? tab.stopWidth : 0)
+                                            - (startButton.visible ? tab.stopWidth : 0))
                             topPadding: tab.tk.space_8 + 1
                             bottomPadding: tab.tk.space_8 + 1
                             rightPadding: tab.tk.space_12
@@ -380,6 +385,38 @@ Item {
                             font.weight: tab.tk.type_table_weight
                             lineHeight: tab.tk.type_table_line
                             lineHeightMode: Text.FixedHeight
+                        }
+                        MouseArea {             // AC2VIEW1: Başlat, left of Çıkar, only while the service can start work
+                            id: startButton
+                            objectName: "remainingStart"
+                            visible: tab.canStart && row.modelData.itemId !== ""
+                            x: removeButton.x - width
+                            y: removeButton.y
+                            width: tab.stopWidth
+                            height: tab.tk.size_control_min
+                            activeFocusOnTab: true
+                            Accessible.role: Accessible.Button
+                            Accessible.name: qsTr("Başlat") + " " + row.modelData.part
+                            Accessible.onPressAction: face.startRemaining(row.modelData.itemId)
+                            Keys.onSpacePressed: face.startRemaining(row.modelData.itemId)
+                            Keys.onReturnPressed: face.startRemaining(row.modelData.itemId)
+                            onClicked: face.startRemaining(row.modelData.itemId)
+
+                            ActionFace {}
+                            Text {
+                                objectName: "remainingStartText"
+                                width: startButton.width
+                                height: startButton.height
+                                text: qsTr("Başlat")
+                                textFormat: Text.PlainText
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                                color: tab.tk.color_text1
+                                font.pixelSize: tab.tk.type_control_size
+                                font.weight: Font.Medium
+                                lineHeight: tab.tk.type_control_line
+                                lineHeightMode: Text.FixedHeight
+                            }
                         }
                         MouseArea {             // REMAININGADD1Q: Çıkar, only on a row the host gave an item id
                             id: removeButton
@@ -417,8 +454,9 @@ Item {
                 }
             }
 
-            Repeater {                          // FACEJOBS1: Sürüyor then Bitti; a section with no job is not drawn
+            Repeater {                          // FACEJOBS1: Sürüyor, Sırada, Bitti; a section with no job is not drawn
                 model: [{ key: "jobRunning", title: qsTr("Sürüyor"), items: tab.running },
+                        { key: "jobQueued", title: qsTr("Sırada"), items: tab.queued },
                         { key: "jobDone", title: qsTr("Bitti"), items: tab.done }]
                 delegate: Column {
                     id: section
@@ -506,11 +544,11 @@ Item {
                                 lineHeight: tab.tk.type_table_line
                                 lineHeightMode: Text.FixedHeight
                             }
-                            MouseArea {             // the one Durdur: only a stoppable job that runs or failed to stop
+                            MouseArea {             // the one Durdur: only a stoppable job that runs, waits or failed to stop
                                 id: stop
                                 objectName: "jobStop"
                                 visible: jobRow.modelData.stoppable === true && jobRow.modelData.id !== ""
-                                    && (jobRow.modelData.state === "sürüyor" || jobRow.failed)
+                                    && (jobRow.modelData.state === "sürüyor" || jobRow.modelData.state === "sırada" || jobRow.failed)
                                 x: jobRow.width - width
                                 y: 1 + (jobRow.titleHeight - height) / 2
                                 width: tab.stopWidth

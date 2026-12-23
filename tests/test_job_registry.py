@@ -48,7 +48,7 @@ class KindAndStateTests(unittest.TestCase):
     def test_enums_are_exact(self):  # A1, A2
         self.assertEqual(jr.KINDS, ("brain_turn", "speech", "dictation", "phone_media", "send_to_phone", "conveyor_slice", "work_run"))
         self.assertEqual(jr.STATES, ("running", "scheduled", "done", "failed", "stopping", "stopped", "stop_failed",
-                                     "unknown_outcome"))
+                                     "queued", "unknown_outcome"))
         for kind in jr.KINDS:
             self.assertIsInstance(made(kind=kind), jr.Job)
 
@@ -152,6 +152,20 @@ class ViewOrderTests(unittest.TestCase):
             self.assertEqual(jr.build_view(jobs), first)
         self.assertEqual([j.id for j in first.running], [f"r{i}" for i in range(6)])
 
+    def test_queued_job_is_never_in_running(self):  # AC2VIEW1
+        waiting = [job("w2", state="queued", started=5), job("w3", state="queued", started=3),
+                   job("w1", state="queued", started=5)]
+        view = jr.build_view([job("r", started=1), *waiting, job("d", state="done", stoppable=False, ended=9)])
+        self.assertEqual([j.id for j in view.running], ["r"])
+        self.assertEqual([j.id for j in view.done], ["d"])
+        self.assertEqual([j.id for j in view.queued], ["w3", "w1", "w2"])
+        self.assertEqual((view.scheduled, view.scheduled_hidden), ((), True))
+        self.assertEqual(jr.build_view([job("r")]).queued, ())
+
+    def test_queued_job_has_no_end(self):  # AC2VIEW1
+        self.assertIs(type(made(state="queued")), jr.Job)
+        self.assertIs(type(made(state="queued", ended=5)), jr.Refused)
+
     def test_scheduled_is_empty_and_hidden(self):  # A5 Zamanlanmış (C6, K41)
         view = jr.build_view([job("a"), job("b", state="done", ended=2)])
         self.assertEqual(view.scheduled, ())
@@ -161,7 +175,7 @@ class ViewOrderTests(unittest.TestCase):
         view = jr.build_view([job("a")])
         with self.assertRaises(dataclasses.FrozenInstanceError):
             view.running = ()
-        self.assertEqual([f.name for f in dataclasses.fields(view)], ["running", "done", "scheduled", "scheduled_hidden"])
+        self.assertEqual([f.name for f in dataclasses.fields(view)], ["running", "done", "scheduled", "scheduled_hidden", "queued"])
         self.assertIsInstance(view.running, tuple)
 
 
@@ -173,6 +187,11 @@ class StopMarkTests(unittest.TestCase):
         store = FakeStore()
         self.assertEqual(jr.request_stop(self.TREE, "kid", store), "root")
         self.assertEqual(store.load(), {"root"})
+
+    def test_queued_job_can_be_cancelled(self):  # AC2VIEW1
+        store = FakeStore()
+        self.assertEqual(jr.request_stop([job("q", state="queued")], "q", store), "q")
+        self.assertEqual(len(store.marks), 1)
 
     def test_refusals_append_nothing(self):
         store = FakeStore()

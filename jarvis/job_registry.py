@@ -18,10 +18,11 @@ from dataclasses import dataclass
 from typing import Protocol
 
 KINDS = ("brain_turn", "speech", "dictation", "phone_media", "send_to_phone", "conveyor_slice", "work_run")
-STATES = ("running", "scheduled", "done", "failed", "stopping", "stopped", "stop_failed", "unknown_outcome")
+STATES = ("running", "scheduled", "done", "failed", "stopping", "stopped", "stop_failed", "queued",
+          "unknown_outcome")  # AC2VIEW1 queued: accepted, waiting for a free slot; not "scheduled", which has a planned time
 UNKNOWN_OUTCOME = "unknown_outcome"  # UNKVIS2R2: startup recovery only (make_unknown_outcome), never stoppable
 ENDED_STATES = frozenset({"done", "failed", "stopped", UNKNOWN_OUTCOME})  # stop_failed: the stop failed, the job still runs
-STOPPABLE_STATES = frozenset({"running", "stop_failed"})
+STOPPABLE_STATES = frozenset({"running", "stop_failed", "queued"})
 SCHEDULING_KINDS = frozenset()  # no registered kind has a scheduling source yet (C6, K41)
 TITLE_CAP = 120
 DONE_LIMIT = 20
@@ -70,6 +71,7 @@ class View:
     done: tuple  # Bitti: last DONE_LIMIT by ended descending
     scheduled: tuple  # Zamanlanmış: empty while no kind has a scheduling source
     scheduled_hidden: bool
+    queued: tuple = ()  # Sırada (AC2VIEW1): started ascending, never in running
 
 
 class StopMarkStore(Protocol):
@@ -171,13 +173,15 @@ def build_view(jobs):
     by_id = _index(jobs)
     if isinstance(by_id, Refused):
         return by_id
-    live = [j for j in by_id.values() if j.state not in ENDED_STATES and j.state != "scheduled"]
+    live = [j for j in by_id.values() if j.state not in ENDED_STATES and j.state not in ("scheduled", "queued")]
+    queued = [j for j in by_id.values() if j.state == "queued"]
     ended = [j for j in by_id.values() if j.state in ENDED_STATES]
     return View(
         running=tuple(sorted(live, key=lambda j: (j.started, j.id))),
         done=tuple(sorted(ended, key=lambda j: (-j.ended, j.id))[:DONE_LIMIT]),
         scheduled=(),
         scheduled_hidden=not SCHEDULING_KINDS,
+        queued=tuple(sorted(queued, key=lambda j: (j.started, j.id))),
     )
 
 

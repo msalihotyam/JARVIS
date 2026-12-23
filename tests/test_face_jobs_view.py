@@ -18,6 +18,13 @@ def _job(job_id="root", state="running", **fields):
     return Job(id=job_id, state=state, **(values | fields))
 
 
+def port_cap():
+    """port.JOB_RUNNING_CAP, read from the source so this file's import stays as it was."""
+    text = (Path(__file__).resolve().parents[1] / "jarvis" / "face" / "port.py").read_text(encoding="utf-8")
+    return next(node.value.value for node in ast.parse(text).body if isinstance(node, ast.Assign)
+                and getattr(node.targets[0], "id", "") == "JOB_RUNNING_CAP")
+
+
 class JobsViewTests(unittest.TestCase):
     def test_predator_local_registry_view(self):
         root = _job()
@@ -44,6 +51,27 @@ class JobsViewTests(unittest.TestCase):
         self.assertEqual(jobs_view.build(replace(view, scheduled_hidden=True)),
                          {"running": [], "done": [], "skipped": 0})
         self.assertEqual(jobs_view.build(replace(view, scheduled=()))["scheduled"], [])
+
+    def test_queued_row_reaches_the_view(self):  # AC2VIEW1
+        out = jobs_view.build(build_view([_job("q", "queued"), _job("r")]))
+        self.assertEqual(["r"], [i["id"] for i in out["running"]])
+        self.assertEqual([{"id": "q", "kind": "speech", "title": "İş", "state": "sırada", "stoppable": True,
+                           "parent": None}], out["queued"])
+        self.assertEqual((0, []), (out["skipped"], out["done"]))
+        self.assertEqual({"skipped", "running", "done"}, set(jobs_view.build(build_view([_job()]))))
+
+    def test_a_waiting_job_shows_only_as_waiting(self):  # AC2VIEW1
+        queued = _job("q", "queued")
+        done = _job("d", "queued", ended=5)
+        out = jobs_view.build(View((queued,), (done,), (), True, (_job("r"),)))
+        self.assertEqual({"skipped": 3, "running": [], "done": [], "queued": []}, out)
+
+    def test_waiting_rows_are_capped_and_the_rest_counted(self):  # AC2VIEW1
+        self.assertEqual(jobs_view.QUEUED_LIMIT, port_cap())
+        rows = tuple(_job("q%03d" % n, "queued", started=n) for n in range(jobs_view.QUEUED_LIMIT + 3))
+        out = jobs_view.build(build_view(rows))
+        self.assertEqual([j.id for j in rows[:jobs_view.QUEUED_LIMIT]], [i["id"] for i in out["queued"]])
+        self.assertEqual(3, out["skipped"])
 
     def test_done_is_newest_first_and_capped_after_skips(self):
         jobs = tuple(_job(str(i), "done", ended=i) for i in range(22))
@@ -109,7 +137,8 @@ class JobsViewTests(unittest.TestCase):
     def test_invalid_views_are_refused(self):
         view = View((), (), (), False)
         for value in (*adversarial.HOSTILE_NUMBERS, replace(view, running=None), replace(view, done=None),
-                      replace(view, scheduled=None), replace(view, scheduled_hidden=1)):
+                      replace(view, scheduled=None), replace(view, scheduled_hidden=1),
+                    replace(view, queued=None), replace(view, queued=[])):
             with self.subTest(value=value):
                 self.assertIsInstance(jobs_view.build(value), jobs_view.Refused)
 

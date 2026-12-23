@@ -264,13 +264,29 @@ class CommandTests(unittest.TestCase):
         self.assertEqual({c["name"] for c in VALID} | {"talk_cancel", "send_to_phone", "pair_code", "transcript_clear",
                                                          "topic_open", "recap", "attach_blob", "detach",
                                                          "attachment_to_phone", "stop_job", "speak_request", "speak_stop", "conveyor_control",
-                                                         "show_older", "show_newest", "remaining_add", "remaining_remove", "output_get"},  # FACECILA4C
+                                                         "show_older", "show_newest", "remaining_add", "remaining_remove",
+             "remaining_start", "output_get"},  # FACECILA4C, AC2VIEW1
                          set(port.COMMANDS))
         vm = view([CARD])
         for command in VALID:
             result = port.validate(command, vm)
             self.assertIsInstance(result, port.Command, command)
             self.assertEqual(result.name, command["name"])
+
+    def test_start_command_is_refused_from_the_phone(self):  # AC2VIEW1
+        vm = view([entry()])
+        start = {"name": "remaining_start", "item_id": "0123456789abcdef"}
+        for device in (None, "0123456789abcdef", port.LOCAL_DEVICE):
+            self.assertEqual(port.Refusal("local_only"), port.validate(start, vm, "remote", device))
+        self.assertEqual("remaining_start", port.validate(start, vm).name)
+
+    def test_start_command_takes_only_a_host_item_id(self):  # AC2VIEW1
+        vm = view([entry()])
+        for bad in ("", "0123456789abcde", "0123456789abcdef0", "0123456789ABCDEF", "0123456789abcdeg",
+                    "0123456789abcdef\n", "\u0661" * 16, Liar("0123456789abcdef"), None, 5, ["0123456789abcdef"]):
+            with self.subTest(bad=repr(bad)):
+                self.assertIs(port.Refusal, type(port.validate({"name": "remaining_start", "item_id": bad}, vm)))
+        self.assertEqual(port.Refusal("unknown_item"), port.validate({"name": "remaining_start", "item_id": "x"}, vm))
 
     def test_unknown_command_or_extra_field_refused(self):
         bad = [{"name": "rm_rf"}, {"name": "SEND_TEXT", "text": "a"}, {}, None, "send_text",
@@ -904,6 +920,59 @@ JOBS = {"skipped": 0,
         "done": [{"id": "job-2", "kind": "kod", "title": "Özet", "state": "bitti", "stoppable": False, "parent": None}]}
 DETAIL = {"id": "job-1", "step": "Kaynakları okuyor", "next": "Taslağı yazacak", "blocked": "", "done": 2, "total": 5,
           "preview": "İlk paragraf", "at": "2026-12-22T09:30:00+00:00", "openable": False}
+
+
+WAITING = {"id": "job-3", "kind": "kod", "title": "Sunum", "state": "sırada", "stoppable": True, "parent": None}
+
+
+class QueuedJobsTests(unittest.TestCase):
+    """AC2VIEW1: the optional queued pane; a waiting row is only there and only waiting rows are."""
+
+    def refused(self, jobs):
+        self.assertFalse(port.is_canonical_jobs(jobs))
+        before = port.DROPPED["jobs"]
+        shown = port.present([entry()], STATUS, "Proje", "yazili", "small", "ok", jobs=jobs)
+        self.assertIsNone(shown.jobs)
+        self.assertEqual(before + 1, port.DROPPED["jobs"])
+
+    def test_queued_in_the_running_pane_is_not_canonical(self):
+        self.refused({**JOBS, "running": [WAITING]})
+        self.refused({**JOBS, "done": [WAITING]})
+        self.refused({**JOBS, "running": [WAITING], "queued": []})
+
+    def test_unknown_pane_is_still_refused(self):
+        for name in ("scheduled", "waiting", "Queued", "", None, 1):
+            with self.subTest(name=name):
+                self.refused({**JOBS, name: []})
+                self.refused({**JOBS, "queued": [WAITING], name: []})
+        for name in JOBS:
+            with self.subTest(missing=name):
+                self.refused({k: v for k, v in {**JOBS, "queued": [WAITING]}.items() if k != name})
+
+    def test_queued_pane_holds_only_good_waiting_rows(self):
+        for bad in (None, (), (WAITING,), {}, "x", 1, JOBS["running"], JOBS["done"], [None], [{**WAITING, "path": "x"}],
+                    [{**WAITING, "stoppable": 1}], [WAITING, {**WAITING, "state": "zamanlandı"}]):
+            with self.subTest(bad=repr(bad)[:40]):
+                self.refused({**JOBS, "queued": bad})
+
+    def test_queued_pane_is_capped(self):
+        rows = [{**WAITING, "id": f"q-{n}"} for n in range(port.JOB_RUNNING_CAP + 1)]
+        self.assertTrue(port.is_canonical_jobs({**JOBS, "queued": rows[:-1]}))
+        self.refused({**JOBS, "queued": rows})
+
+    def test_three_key_jobs_still_canonical(self):
+        for jobs in (None, JOBS, {"skipped": 0, "running": [], "done": []}, {**JOBS, "queued": []},
+                     {**JOBS, "queued": [WAITING]}):
+            with self.subTest(jobs=repr(jobs)[:40]):
+                self.assertTrue(port.is_canonical_jobs(jobs))
+                shown = port.present([entry()], STATUS, "Proje", "yazili", "small", "ok", jobs=jobs)
+                self.assertEqual(jobs, shown.jobs)
+
+    def test_a_waiting_job_can_have_a_detail_row(self):
+        row = {**DETAIL, "id": "job-3"}
+        for jobs, want in (({**JOBS, "queued": [WAITING]}, (row,)), (JOBS, ())):
+            shown = port.present([entry()], STATUS, "Proje", "yazili", "small", "ok", jobs=jobs, job_detail=[row])
+            self.assertEqual(want, shown.job_detail)
 
 
 class JobDetailTests(unittest.TestCase):

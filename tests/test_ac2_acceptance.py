@@ -174,10 +174,27 @@ class AC2AcceptanceTest(unittest.TestCase):
         view = jr.build_view(self.sources.jobs())
         self.assertEqual((view.scheduled, view.scheduled_hidden), ((), True))
 
+    def test_neg_queued_record_is_never_shown_as_running(self):
+        """AC2VIEW1: beside three running jobs, a waiting one is only "sırada" in its own pane."""
+        self.three()
+        job_id = "work_run-0123456789abcdef"
+        queued = jr.make_job(job_id, "work_run", "r9", "queued", None, True, 1_000_000, None)
+        self.assertIs(type(queued), jr.Job)
+        view = jr.build_view(tuple(self.sources.jobs()) + (queued,))
+        self.assertEqual(view.queued, (queued,))
+        self.assertEqual({job.id for job in view.running}, set(self.ids.values()))
+        self.assertEqual(view.done, ())
+        pane = jobs_view.build(view)
+        self.assertEqual([(i["id"], i["state"]) for i in pane["queued"]], [(job_id, "sırada")])
+        self.assertEqual(self.running(pane), {self.ids[r]: "sürüyor" for r in RUNS})
+        self.assertEqual((pane["done"], pane["skipped"]), ([], 0))
+
     def test_neg_queued_job_not_shown_running(self):
         job_id, now = "work_run-0123456789abcdef", 1_000_000
         queued = jr.make_job(job_id, "work_run", "r9", "queued", None, True, now, None)
-        self.assertEqual(getattr(queued, "reason", None), "unknown state")  # no "queued" record exists
+        self.assertIs(type(queued), jr.Job)  # AC2VIEW1: the record exists, and it only waits
+        view = jr.build_view((queued,))
+        self.assertEqual((view.queued, view.running, view.done), ((queued,), (), ()))
         waiting = jr.make_job(job_id, "work_run", "r9", "scheduled", None, True, now, None)
         self.assertEqual(getattr(waiting, "reason", None), "no scheduling source")
         self.three()

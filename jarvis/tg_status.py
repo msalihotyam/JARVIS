@@ -20,6 +20,7 @@ STATE_WORDS = {
     "running": "sürüyor",
     "stopping": "durduruluyor",
     "stop_failed": "durdurulamadı",
+    "queued": "sırada",
     "done": "bitti",
     "failed": "başarısız",
     "stopped": "durduruldu",
@@ -72,7 +73,10 @@ def answer(jobs):
         return UNKNOWN
     if type(view) is not jr.View:
         return UNKNOWN
-    lines = [f"Şu an açık iş: {len(view.running)}", *_lines(view.running)] if view.running else [IDLE]
+    lines = [f"Şu an açık iş: {len(view.running)}", *_lines(view.running)] if view.running else []
+    if view.queued:  # one line however many wait
+        lines.append(f"Sırada bekleyen iş: {len(view.queued)}")
+    lines = lines or [IDLE]
     if view.done:
         lines += [f"Son işler ({len(view.done)}):", *_lines(view.done)]
     return "\n".join(lines)

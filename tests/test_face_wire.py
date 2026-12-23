@@ -799,6 +799,31 @@ DETAIL = {"id": "job-1", "step": "Kaynakları okuyor", "next": "Taslağı yazaca
           "preview": "İlk paragraf", "at": "2026-12-22T09:30:00+00:00", "openable": False}
 
 
+class QueuedJobsWireTests(WireCase):
+    """AC2VIEW1: the optional queued pane on the wire; old three-key values keep their bytes."""
+
+    ROW = {"id": "job-w", "kind": "kod", "title": "Sunum", "state": "sırada", "stoppable": True, "parent": None}
+
+    def test_bad_queued_pane_is_refused_both_ways(self) -> None:
+        view = pane_view(jobs={**JOBS, "queued": [self.ROW]})
+        data = json.loads(wire.encode_view("b", 1, view))
+        fields = dict(zip(port.ViewModel.__slots__, view._key()))
+        for bad in ({**JOBS, "queued": None}, {**JOBS, "queued": JOBS["running"]}, {**JOBS, "running": [self.ROW]},
+                    {**JOBS, "scheduled": []}, {**JOBS, "queued": [{**self.ROW, "path": "x"}]}):
+            with self.subTest(bad=repr(bad)[-60:]):
+                raw = json.dumps({**data, "view": {**data["view"], "jobs": bad}}).encode()
+                self.assertReason("view", wire.decode_view, raw)
+                self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, "jobs": bad}))
+
+    def test_queued_pane_round_trips_byte_stable(self) -> None:
+        for jobs in (JOBS, {**JOBS, "queued": []}, {**JOBS, "queued": [self.ROW]}):
+            view = pane_view(jobs=jobs)
+            out = wire.encode_view("b", 1, view)
+            self.assertEqual(("b", 1, view), wire.decode_view(out))
+            self.assertEqual(out, wire.encode_view("b", 1, wire.decode_view(out)[2]))
+            self.assertEqual("queued" in jobs, b'"queued"' in out)
+
+
 class JobDetailWireTests(WireCase):
     """AC3PORT1: job_detail on the wire; absent at its default, a bad row refuses the view, nothing is repaired."""
 
