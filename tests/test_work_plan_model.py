@@ -105,8 +105,10 @@ class RefusalTests(ModelCase):
             self.assertEqual(argv.count("--tools"), 1)
             self.assertEqual(argv[argv.index("--tools") + 1], "")
             denied = argv[argv.index("--disallowedTools") + 1].split(",")
-            self.assertLessEqual({"Bash", "Edit", "NotebookEdit", "Read", "Task", "WebFetch", "WebSearch", "Write"},
-                                 set(denied))
+            self.assertEqual(sorted(denied), ["Bash", "Edit", "Glob", "Grep", "NotebookEdit", "Read", "Task",
+                                              "WebFetch", "WebSearch", "Write"])
+            self.assertEqual(argv.count("--output-format"), 1)
+            self.assertEqual(argv[argv.index("--output-format") + 1], "json")
             self.assertEqual(json.loads(argv[argv.index("--mcp-config") + 1]), {"mcpServers": {}})
             for flag in ("-p", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
                          "--no-session-persistence"):
@@ -137,6 +139,26 @@ class RefusalTests(ModelCase):
                 runner = FakeRunner(reply("{}"))
                 self.assertCode(self.ask(runner, timeout_s=value), "bad_timeout")
                 self.assertEqual(runner.starts, [])
+
+    def test_timeout_is_bounded_before_the_child_starts(self):
+        limit = work_plan_model.MAX_TIMEOUT_S
+        for value in (10 ** 400, limit + 1, int(limit) + 1):
+            for ask in (self.ask, self.propose):
+                with self.subTest(value=str(value)[:9], ask=ask.__name__):
+                    runner = FakeRunner(reply('{"questions": []}'))
+                    self.assertCode(ask(runner, timeout_s=value), "bad_timeout")
+                    self.assertEqual(runner.starts, [])
+        runner = FakeRunner(reply("{}"))
+        self.assertEqual(self.ask(runner, timeout_s=limit), "{}")  # the bound itself is allowed
+
+    def test_propose_refuses_duplicate_keys(self):
+        good = '{"slot": "goal", "text": "Amaç?"}'
+        self.assertIsNot(type(self.propose(FakeRunner(reply('{"questions": [%s]}' % good)))), Refusal)
+        for text in ('{"questions": [], "questions": [%s]}' % good,
+                     '{"questions": [{"slot": "users", "slot": "goal", "text": "Amaç?"}]}',
+                     '{"questions": [{"slot": "goal", "text": "a", "te\\u0078t": "Amaç?"}]}'):
+            with self.subTest(text=text):
+                self.assertCode(self.propose(FakeRunner(reply(text))), "duplicate_key")
 
     def test_command_must_be_an_absolute_path(self):
         for value in ("claude", "bin/claude.exe", "", None, Path(self.command)):

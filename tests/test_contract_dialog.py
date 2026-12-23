@@ -1,0 +1,443 @@
+"""AC7DIALOG1: the clarify dialog in a child process per turn (jarvis.contract_dialog), fake models only."""
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from jarvis import clarify, contract_dialog as cd, conversation, owned_process
+from jarvis.memory import SQLiteMemoryStore
+from jarvis.work_ledger import RunState
+from tests.test_work_clarify_dialog import CONV, IDEA, REST, ROUND1, T0
+from tests.test_work_plan import example
+
+REPO = Path(__file__).resolve().parent.parent
+BOOT = "0123456789abcdef"
+CHILD = (f"import sys;sys.path.insert(0,{str(REPO)!r});"
+         "from tests.test_contract_dialog import child_main;sys.exit(child_main(sys.argv[1:]))")
+OWNED = owned_process.ownership_is_available()
+PART1, REST_TEXT, CORRECTION, DIE = "tarif saklamak, ben, Windows", "geri kalanlar", "platform yanlış", "çök"
+SAME_TURN = "Onay, özetten sonraki ayrı bir mesajla gelmeli; özeti okuyup \"evet\" yazın."
+EXAMPLES = (clarify.AcceptanceExample("tarif ekle", "test_add", False),)
+HASH = "a" * 64
+
+
+class Died(BaseException):
+    """The child process is gone: nothing in main may catch it."""
+
+
+def crash():
+    raise Died
+
+
+class Models:
+    """Fake models that answer from the context alone, so a fresh child gives the same answers."""
+
+    def __init__(self, root, die=crash):
+        self.root, self.die, self.kinds = str(root), die, []
+
+    def propose(self, kind, context):
+        self.kinds.append(kind)
+        if kind == "questions":
+            return ROUND1 if context["round"] == 1 else [
+                {"slot": slot, "text": f"{slot}?"} for slot in context["empty"]]
+        if context["text"] == DIE:
+            self.die()
+        return {
+            PART1: {"goal": "tarif saklamak", "users": "ben", "platform": "Windows",
+                    "target_location": self.root},
+            REST_TEXT: REST, CORRECTION: {"platform": "Linux"}, "Linux": {"platform": "Linux"},
+        }.get(context["text"])
+
+    def plan(self, context):
+        self.kinds.append("plan")
+        return json.dumps({**example(), "project_root": self.root, "connector_classes": [],
+                           "operation_classes": []})
+
+
+def child_main(argv):
+    """The real test child: main with the fake models; "çök" ends the process in the middle of a turn."""
+    models = Models(argv[0], die=lambda: os._exit(9))
+    return cd.main(argv[1:], propose=models.propose, plan_model=models.plan, now=lambda: T0)
+
+
+class Proc:
+    def __init__(self, alive=False):
+        self._alive, self.closed = alive, 0
+
+    def alive(self):
+        return self._alive
+
+    def close(self):
+        self.closed += 1
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.db, self.work = self.dir / "x.db", self.dir / "work"
+        self.work.mkdir()
+        self.memory = SQLiteMemoryStore(self.db)
+        self.models = Models(self.dir / "proj")
+        self.number, self.argvs, self.proc, self.lose = 0, [], Proc(), False
+        self.dialog = self.make()
+
+    def make(self, **changes):
+        kw = {"launch": self.launch, "sleep": lambda _s: None, **changes}
+        args = [kw.pop(k, v) for k, v in (("db", self.db), ("work_dir", self.work), ("boot_id", BOOT),
+                                         ("command", ["child"]))]
+        return cd.ContractDialog(*args, **kw)
+
+    def launch(self, argv):
+        """The child in this process; with lose set it dies after the turn, before its report."""
+        self.argvs.append(argv)
+        try:
+            cd.main(argv[1:], propose=self.models.propose, plan_model=self.models.plan, now=lambda: T0)
+        except Died:
+            pass
+        if self.lose:
+            Path(argv[-1]).unlink()
+        return self.proc
+
+    def say(self, text, *, turn=None):
+        if turn is None:
+            self.number += 1
+            turn = self.number
+        got = self.dialog.turn(CONV, text, turn)
+        self.assertEqual(list(self.work.iterdir()), [], "the private folder of the turn stays behind")
+        return got
+
+    def lost(self, text):
+        self.lose = True
+        self.assertEqual(self.say(text).code, "child_failed")
+        self.lose = False
+
+    def states(self):
+        return [run.state for run in self.memory.work_runs_open()]
+
+    def to_readback(self):
+        for text in (IDEA, "evet", PART1):
+            got = self.say(text)
+            self.assertEqual((got.examples, got.brief_hash), ((), None))
+        return self.say(REST_TEXT)
+
+
+class DialogTests(Case):
+    def test_yes_in_the_same_turn_is_refused(self):
+        shown = self.to_readback()
+        got = self.say("evet", turn=self.number)
+        self.assertEqual(got, cd.Answer(SAME_TURN, shown.examples, shown.brief_hash))
+        self.assertEqual(self.states(), [RunState.CLARIFYING])
+        self.assertNotIn("plan", self.models.kinds)
+
+    def test_changed_brief_needs_a_new_yes(self):
+        old = self.to_readback()
+        asked = self.say(CORRECTION)
+        self.assertEqual(asked, cd.Answer("Birkaç sorum daha var:\n1. platform?"))
+        self.say("evet")  # answers nothing: the old read-back is gone
+        self.assertEqual(self.states(), [RunState.CLARIFYING])
+        new = self.say("Linux")
+        self.assertIn("Linux", new.reply)
+        self.assertNotEqual(new.brief_hash, old.brief_hash)
+        self.assertEqual(self.say("evet", turn=self.number).reply, SAME_TURN)
+        self.assertNotIn("plan", self.models.kinds)
+        self.assertIn("inşa aşamasına geçti", self.say("evet").reply)
+        self.assertEqual(self.states(), [RunState.BUILDING])
+
+    def test_ordinary_chat_is_left_alone(self):
+        for text in ("Bugün hava nasıl?", "evet", "iptal"):
+            with self.subTest(text):
+                self.assertEqual(self.say(text), cd.Answer(None))
+        self.assertEqual((self.states(), self.models.kinds, self.dialog._kept), ([], [], {}))
+
+    def test_confirmed_small_brief_reaches_building(self):
+        shown = self.to_readback()
+        self.assertTrue(shown.reply.startswith("Anladığım kadarıyla:"))
+        self.assertEqual(shown.examples, EXAMPLES)
+        self.assertRegex(shown.brief_hash, "^[0-9a-f]{64}$")
+        self.assertEqual(self.say("evet"), cd.Answer(
+            "Plan hazır (küçük); onaylanan özete bağlı olarak inşa aşamasına geçti."))
+        self.assertEqual(self.states(), [RunState.BUILDING])
+        self.assertEqual(self.dialog._kept, {})
+
+    def test_an_unseen_readback_is_never_approved(self):
+        for text in (IDEA, "evet", PART1):
+            self.say(text)
+        self.lost(REST_TEXT)  # the read-back is saved, but nobody saw it
+        shown = self.say("evet")
+        self.assertTrue(shown.reply.startswith("Anladığım kadarıyla:"))
+        self.assertEqual(shown.examples, EXAMPLES)
+        self.assertEqual(self.say("evet", turn=self.number).reply, SAME_TURN)
+        self.assertEqual(self.states(), [RunState.CLARIFYING])
+        self.say("evet")
+        self.assertEqual(self.states(), [RunState.BUILDING])
+
+    def test_a_changed_readback_lost_in_a_crash_is_shown_first(self):
+        old = self.to_readback()
+        self.say(CORRECTION)
+        self.dialog._kept[CONV] = None, old.brief_hash  # the last one shown is the old brief
+        self.lost("Linux")
+        shown = self.say("evet")
+        self.assertIn("Linux", shown.reply)
+        self.assertEqual(self.states(), [RunState.CLARIFYING])
+
+    def test_an_unseen_readback_can_be_cancelled(self):
+        for text in (IDEA, "evet", PART1):
+            self.say(text)
+        self.lost(REST_TEXT)
+        self.assertEqual(self.say("iptal"), cd.Answer("Peki, projeyi iptal ettim."))
+        self.assertEqual(self.states(), [])
+
+    def test_a_crash_keeps_the_idea_and_never_starts_two_runs(self):
+        self.assertEqual(self.say(IDEA), cd.Answer(clarify.CONFIRM_PROMPT))
+        self.lost("evet")  # the run is saved, its questions are lost
+        self.assertEqual(self.dialog._kept, {CONV: (IDEA, None)})
+        self.models.kinds.clear()
+        self.assertTrue(self.say(PART1).reply.startswith("Birkaç sorum daha var:"))
+        self.assertEqual(self.models.kinds, ["answers", "questions"])  # the kept idea is not told again as an answer
+        self.assertEqual(self.states(), [RunState.CLARIFYING])
+        self.assertEqual(self.dialog._kept, {})
+
+    def test_an_idea_can_be_declined(self):
+        self.say(IDEA)
+        self.assertEqual(self.say("hayır"), cd.Answer("Peki, projeyi başlatmıyorum."))
+        self.assertEqual(self.say("evet"), cd.Answer(None))
+        self.assertEqual(self.states(), [])
+
+    def test_a_failed_plan_is_no_readback(self):
+        self.to_readback()
+        with mock.patch.object(self.models, "plan", lambda _context: "{}"):
+            got = self.say("evet")
+        self.assertTrue(got.reply.startswith("Geçerli bir proje planı oluşturulamadı."))
+        self.assertEqual((got.examples, got.brief_hash), ((), None))
+        self.assertEqual(self.states(), [RunState.NEEDS_INPUT])
+        self.assertEqual(self.say("evet"), cd.Answer(None))
+
+    @unittest.skipUnless(OWNED, "needs an owned child process")
+    def test_child_crash_keeps_the_brief(self):
+        self.dialog = cd.ContractDialog(
+            self.db, self.work, BOOT, [sys.executable, "-I", "-c", CHILD, self.models.root])
+        shown = self.to_readback()
+        self.assertEqual(shown.examples, EXAMPLES)
+        self.assertEqual(self.say(DIE).code, "child_failed")  # a real process dies in the middle of a turn
+        self.assertEqual(self.states(), [RunState.CLARIFYING])
+        self.assertEqual(self.say("evet"), cd.Answer(
+            "Plan hazır (küçük); onaylanan özete bağlı olarak inşa aşamasına geçti."))
+        self.assertEqual(self.states(), [RunState.BUILDING])
+
+
+class ParentTests(Case):
+    def refused(self, code, dialog=None, *, conversation_id=CONV, text="evet", turn=1):
+        got = (dialog or self.dialog).turn(conversation_id, text, turn)
+        self.assertIsInstance(got, cd.Refusal)
+        self.assertEqual(got.code, code)
+
+    def test_bad_input_starts_nothing(self):
+        deep = []
+        for _ in range(3000):
+            deep = [deep]
+        odd = (None, b"x", 7, [], deep, "", "  \n", "\ud800")
+        cases = [{"conversation_id": v} for v in (*odd, "c" * (cd.ID_CAP + 1))]
+        cases += [{"text": v} for v in (*odd, "x" * (cd.TEXT_CAP + 1))]
+        cases += [{"turn": v} for v in (None, "1", 1.0, True, 0, -1, cd.TURN_CAP + 1, 10**5000, float("nan"))]
+        for case in cases:
+            with self.subTest(repr(next(iter(case))), value=type(next(iter(case.values())))):
+                self.refused("bad_request", **case)
+        for boot in (None, 7, "", BOOT[1:], BOOT + "\n", BOOT.upper(), "٠" * 16):
+            with self.subTest(boot=boot):
+                self.refused("bad_request", self.make(boot_id=boot))
+        for command in (None, "python", [], {"a"}):
+            with self.subTest(command=command):
+                self.refused("bad_command", self.make(command=command))
+        for timeout in (None, "5", True, 0, -1, float("nan"), float("inf"), cd.MAX_TIMEOUT_S + 1, 10**400):
+            with self.subTest(timeout=str(timeout)[:9]):
+                self.refused("bad_timeout", self.make(timeout_s=timeout))
+        for folder in (None, 7, "a\x00b", self.dir / "missing"):
+            with self.subTest(folder=folder):
+                self.refused("no_work_dir", self.make(work_dir=folder))
+        self.assertEqual(self.argvs, [])
+
+    def test_the_bounds_themselves_are_allowed(self):
+        self.assertEqual(cd.TEXT_CAP, conversation.TURN_MAX_CHARS)
+        dialog = self.make(timeout_s=cd.MAX_TIMEOUT_S)
+        for text in ("ş" * cd.TEXT_CAP, "\U0001f600" * cd.TEXT_CAP, "a\x00b"):
+            self.assertEqual(dialog.turn("c" * cd.ID_CAP, text, cd.TURN_CAP), cd.Answer(None))
+
+    def test_an_odd_db_value_is_refused(self):
+        for db, code in ((None, "spawn_failed"), (7, "spawn_failed"), ("a\x00b", "child_failed"),
+                         (self.dir / "missing.db", "no_db")):
+            with self.subTest(db=db):
+                self.refused(code, self.make(db=db))
+                self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_the_text_never_reaches_the_command_line(self):
+        self.say(IDEA)
+        self.assertEqual((len(self.argvs), len(self.argvs[0])), (1, 7))
+        self.assertEqual(self.argvs[0][1::2], ["--db", "--request", "--report"])
+        self.assertNotIn(IDEA, " ".join(self.argvs[0]))
+        self.assertNotIn(CONV, " ".join(self.argvs[0]))
+
+    def test_a_second_turn_at_the_same_time_is_busy(self):
+        inner = []
+
+        def launch(argv):
+            if threading.current_thread() is threading.main_thread():
+                thread = threading.Thread(target=lambda: inner.append(dialog.turn(CONV, "evet", 2)))
+                thread.start()
+                thread.join()
+            return self.launch(argv)
+
+        dialog = self.make(launch=launch)
+        self.assertEqual(dialog.turn(CONV, IDEA, 1), cd.Answer(clarify.CONFIRM_PROMPT))
+        self.assertEqual(inner, [cd.Refusal("busy", "another turn is running")])
+        self.assertEqual(len(self.argvs), 1)
+        self.assertEqual(dialog.turn(CONV, "hayır", 3), cd.Answer("Peki, projeyi başlatmıyorum."))
+
+    def test_a_failed_start_is_refused_without_its_text(self):
+        def launch(_argv):
+            raise owned_process.ProcessOwnershipError("C:/secret")
+
+        got = self.make(launch=launch).turn(CONV, "evet", 1)
+        self.assertEqual(got, cd.Refusal("spawn_failed", "ProcessOwnershipError"))
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_a_late_child_is_stopped(self):
+        ticks = iter((0.0, 1.0, 5.0))
+        proc, slept = Proc(alive=True), []
+        dialog = self.make(launch=lambda _argv: proc, timeout_s=5, clock=lambda: next(ticks), sleep=slept.append)
+        self.refused("timeout", dialog)
+        self.assertEqual((proc.closed, len(slept)), (1, 1))
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_a_late_child_that_reported_still_counts(self):
+        ticks = iter((0.0, 5.0))
+        self.proc = Proc(alive=True)
+        dialog = self.make(timeout_s=5, clock=lambda: next(ticks))
+        self.assertEqual(dialog.turn(CONV, IDEA, 1), cd.Answer(clarify.CONFIRM_PROMPT))
+        self.assertEqual(self.proc.closed, 1)
+
+    def test_the_child_is_closed_and_the_folder_removed_on_any_error(self):
+        for error in (OSError("C:/secret"), KeyboardInterrupt()):
+            proc = Proc()
+            proc.alive = mock.Mock(side_effect=error)
+            dialog = self.make(launch=lambda _argv, proc=proc: proc)
+            with self.subTest(type(error).__name__):
+                if isinstance(error, Exception):
+                    self.assertEqual(dialog.turn(CONV, "evet", 1), cd.Refusal("failed", "OSError"))
+                else:
+                    self.assertRaises(KeyboardInterrupt, dialog.turn, CONV, "evet", 1)
+                self.assertEqual((proc.closed, list(self.work.iterdir())), (1, []))
+                self.refused("child_failed", self.make(launch=lambda _argv: Proc()))
+
+    def test_a_held_folder_is_tried_again_but_not_for_ever(self):
+        real, slept = cd.shutil.rmtree, []
+        dialog = self.make(sleep=slept.append)
+        with mock.patch.object(cd.shutil, "rmtree") as rmtree:
+            rmtree.side_effect = lambda *a, **k: real(*a, **k) if len(slept) == 2 else None
+            self.assertEqual(dialog.turn(CONV, "selam", 1), cd.Answer(None))
+            self.assertEqual((len(slept), list(self.work.iterdir())), (2, []))
+            rmtree.side_effect = None
+            self.assertEqual(dialog.turn(CONV, "selam", 2), cd.Answer(None))
+            self.assertEqual(len(slept), 42)
+
+    def test_a_malformed_report_is_refused(self):
+        shown = [{"text": "t", "check": "c", "manual": False}]
+        good = {"end": "answered", "reply": "r", "examples": shown, "brief_hash": HASH}
+        body = []
+        dialog = self.make(launch=lambda argv: Path(argv[-1]).write_bytes(body[0]) and Proc())
+        body.append(json.dumps(good).encode())
+        self.assertEqual(dialog.turn(CONV, "evet", 1),
+                         cd.Answer("r", (clarify.AcceptanceExample("t", "c", False),), HASH))
+        for name, raw in {
+            "not json": b"{", "not utf-8": b"\xff", "deep": b"[" * 100_000, "list": b"[]",
+            "too long": json.dumps(good).encode() + b" " * cd.REPORT_CAP,
+            **{f"{i}": json.dumps({**good, **change}).encode() for i, change in enumerate((
+                {"more": 1}, {"end": "done"}, {"end": []}, {"reply": 7}, {"brief_hash": 7},
+                {"brief_hash": "A" * 64}, {"brief_hash": HASH + "\n"}, {"brief_hash": None}, {"examples": []},
+                {"examples": None}, {"examples": [{"text": 7}]}, {"examples": shown * 21}))},
+        }.items():
+            body[0] = raw
+            with self.subTest(name):
+                self.refused("bad_report", dialog)
+
+
+class ChildTests(Case):
+    def setUp(self):
+        super().setUp()
+        self.ask, self.out = self.dir / "request.json", self.dir / "report.json"
+        self.good = {"conversation_id": CONV, "text": "selam", "turn": 1, "boot_id": BOOT,
+                     "pending": None, "seen": None}
+
+    def argv(self, **changes):
+        paths = {"--db": self.db, "--request": self.ask, "--report": self.out, **changes}
+        return [str(part) for pair in paths.items() for part in pair]
+
+    def end(self, request=None, *, argv=None, propose=lambda *_: None, plan_model=lambda _c: None):
+        raw = request if type(request) is bytes else json.dumps(request or self.good).encode()
+        self.ask.write_bytes(raw)
+        code = cd.main(argv or self.argv(), propose=propose, plan_model=plan_model, now=lambda: T0)
+        end = json.loads(self.out.read_bytes())["end"]
+        self.assertEqual(code, 0 if end == "answered" else 1)
+        self.out.unlink()
+        return end
+
+    def test_odd_argv_writes_nothing(self):
+        self.ask.write_bytes(json.dumps(self.good).encode())
+        good, link = self.argv(), str(self.dir / "." / "sub" / ".." / "x.db")
+        before = sorted(p.name for p in self.dir.iterdir()), self.db.read_bytes()
+        for argv in (None, "x", tuple(good), [], good[:4], good + ["--more", "1"], good + ["1"],
+                     good + good[:2], [*good[:5], 7],
+                     ["--dbs", *good[1:]], [*good[:4], "--db", good[5]],
+                     self.argv(**{"--db": ""}), self.argv(**{"--db": "a\x00b"}),
+                     self.argv(**{"--report": self.dir / "report.txt"}),
+                     self.argv(**{"--request": self.out}), self.argv(**{"--db": self.out}),
+                     self.argv(**{"--request": link})):
+            with self.subTest(argv=argv):
+                self.assertEqual(cd.main(argv, propose=lambda *_: None, plan_model=lambda _c: None), 2)
+        self.assertEqual((sorted(p.name for p in self.dir.iterdir()), self.db.read_bytes()), before)
+
+    def test_a_bad_request_is_refused(self):
+        self.assertEqual(self.end(), "answered")
+        self.assertEqual(self.end({**self.good, "pending": IDEA, "seen": HASH}), "answered")
+        bad = [{"more": 1}, {"text": ""}, {"turn": True}, {"boot_id": "x"}, {"conversation_id": None}]
+        bad += [{"pending": v} for v in ("", 7, "x" * (cd.TEXT_CAP + 1))]
+        bad += [{"seen": v} for v in ("", 7, HASH[1:], HASH + "\n")]
+        for request in (b"[]", b"{", b"\xff", json.dumps(self.good).encode() + b" " * cd.REQUEST_CAP,
+                        *({**self.good, **change} for change in bad)):
+            with self.subTest(str(request)[:80]):
+                self.assertEqual(self.end(request), "bad_request")
+        self.ask.unlink()
+        self.assertEqual(cd.main(self.argv(), propose=print, plan_model=print), 1)
+        self.assertEqual(json.loads(self.out.read_bytes())["end"], "bad_request")
+
+    def test_a_missing_model_ends_before_the_ledger_opens(self):
+        with mock.patch("jarvis.memory.SQLiteMemoryStore", side_effect=AssertionError):
+            self.assertEqual(self.end(propose=None), "no_model")
+            self.assertEqual(self.end(plan_model=None), "no_model")
+
+    def test_no_ledger_is_ever_created(self):
+        empty = self.dir / "empty.db"
+        empty.touch()
+        for db in (self.dir / "missing.db", empty, self.dir):
+            with self.subTest(db.name):
+                self.assertEqual(self.end(argv=self.argv(**{"--db": db})), "no_db")
+        self.assertFalse((self.dir / "missing.db").exists())
+        self.assertEqual(empty.stat().st_size, 0)
+
+    def test_a_broken_ledger_ends_failed(self):
+        with mock.patch("jarvis.memory.SQLiteMemoryStore", side_effect=RuntimeError("C:/secret")):
+            self.assertEqual(self.end(), "failed")
+
+    def test_an_unwritable_report_is_no_success(self):
+        self.ask.write_bytes(json.dumps(self.good).encode())
+        argv = self.argv(**{"--report": self.dir / "missing" / "report.json"})
+        self.assertEqual(cd.main(argv, propose=print, plan_model=print), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

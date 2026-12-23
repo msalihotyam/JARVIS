@@ -14,7 +14,6 @@ serialise what they get, fail closed on it. Bind the keyword arguments with
 from __future__ import annotations
 
 import json
-import math
 import os
 import shutil
 import tempfile
@@ -37,6 +36,8 @@ from jarvis.workers.claude import (
 
 RUN_DIR_PREFIX = "jarvis-plan-model-"
 TIMEOUT_S = 300.0
+#: The longest time limit a caller may ask for.
+MAX_TIMEOUT_S = 3600.0
 POLL_S = 0.5
 MAX_BUDGET_USD = 0.5
 MAX_TURNS = 1
@@ -80,8 +81,8 @@ def _ask(instructions: str, payload: dict[str, Any], *, runner: ProcessRunner, c
          environ: Mapping[str, str] | None, timeout_s: float,
          clock: Callable[[], float], sleep: Callable[[float], None]) -> str:
     """The model's answer text, or WorkerRefused; exactly one child start."""
-    # NaN and infinity would make the deadline unreachable
-    if type(timeout_s) not in (int, float) or not 0 < timeout_s < math.inf:
+    # NaN and infinity make the deadline unreachable; a huge int overflows only after the start
+    if type(timeout_s) not in (int, float) or not 0 < timeout_s <= MAX_TIMEOUT_S:
         raise WorkerRefused("bad_timeout")
     if type(command) is not str or not Path(command).is_absolute():
         raise WorkerRefused("command_not_absolute")
@@ -140,6 +141,13 @@ def _plain(context: Any) -> dict[str, Any]:
         raise WorkerRefused("bad_context") from None
 
 
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found = dict(pairs)
+    if len(found) != len(pairs):  # the last value would win silently
+        raise WorkerRefused("duplicate_key")
+    return found
+
+
 def _refusal(exc: Exception) -> Refusal:
     # never the exception's own text: it may quote the answer or the environment
     if isinstance(exc, WorkerRefused):
@@ -175,6 +183,7 @@ def propose(kind: str, context: dict[str, Any], *, runner: ProcessRunner, comman
         payload = {"context": {"clarify_kind": kind, "clarify": _plain(context)}}
         text = _ask(CLARIFY_SYSTEM_PROMPT, payload, runner=runner, command=command, environ=environ,
                     timeout_s=timeout_s, clock=clock, sleep=sleep)
+        json.loads(text, object_pairs_hook=_unique)
         return parse_clarify_proposal(kind, text)
     except ProposalError:
         return Refusal("bad_proposal", "plan model call refused")
