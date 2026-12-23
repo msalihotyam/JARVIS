@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_pdf_read.RefusedTests": 0.2, "tests.test_pdf_read.NoTextTests": 0.1, "tests.test_pdf_read.ReadTests": 0.1}}
+{"version": 1, "classes": {"tests.test_pdf_read.DamagedTests": 0.2, "tests.test_pdf_read.WorkTests": 0.2, "tests.test_pdf_read.RefusedTests": 0.2, "tests.test_pdf_read.StructureTests": 0.1, "tests.test_pdf_read.NoTextTests": 0.1, "tests.test_pdf_read.ReadTests": 0.1}}
