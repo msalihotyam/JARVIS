@@ -234,7 +234,7 @@ AUTOSTART_IMPORTS = {"__future__": {"annotations"}, "sys": {"sys"}, "dataclasses
 # TGRENDER1 phone image: own-module child process in a temp dir, offscreen Qt draw (lazy), the md_blocks caps.
 TG_RENDER_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, "sys": {"sys"},
                      "dataclasses": {"dataclass"}, "pathlib": {"Path"},
-                     "subprocess": {"subprocess"}, "tempfile": {"TemporaryDirectory"}, "decimal": {"Decimal"},
+                     "subprocess": {"subprocess"}, "tempfile": {"TemporaryDirectory"}, "decimal": {"Context", "Decimal"},
                      "jarvis.face": {"md_blocks"},
                      "PySide6.QtCore": {"QBuffer", "QIODevice", "QPointF", "QRectF", "Qt"},
                      "PySide6.QtGui": {"QColor", "QFont", "QFontDatabase", "QGuiApplication", "QImage",

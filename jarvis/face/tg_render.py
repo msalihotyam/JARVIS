@@ -12,7 +12,7 @@ import os
 import subprocess  # nosec B404 - starts only this module as its own child
 import sys
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Context, Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -27,10 +27,14 @@ CURVE_STEPS = 24  # straight pieces per curve segment; too short to see
 ELIDE = 24
 TIMEOUT_S = 10.0
 MAX_TIMEOUT_S = 60.0
+ROW, HEAD, LINE = 52, 64, 30  # a table row and the header with one line; each more line of text adds LINE
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 ROOT = Path(__file__).resolve().parents[2]
 _CHILD = (sys.executable, "-B", "-m", "jarvis.face.tg_render")  # -B: the child leaves no __pycache__ behind
 NO_CONSOLE_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_NUMBERS = Context(prec=40)  # never the caller's context, which may round a number to a few digits
+# The window breaks a line at these; Qt's drawText drops all text after \x9c, and a tab is measured wider than drawn.
+_BREAKS = str.maketrans({**dict.fromkeys("\r\u2028\u2029\ufdd0\ufdd1", "\n"), "\t": " ", "\x9c": " "})
 
 
 @dataclass(frozen=True)
@@ -78,7 +82,7 @@ def _num(value) -> str:
     """The shortest JSON spelling of a finite number; infinity and NaN give text that json.loads refuses."""
     if type(value) not in (int, float):
         raise TypeError("not a number")  # a bool would compare equal to 1.0
-    number = Decimal(repr(float(value))).normalize()
+    number = Decimal(repr(float(value))).normalize(_NUMBERS)
     sign, digits, exponent = number.as_tuple()
     return min(format(number, "f"), f"{'-' * sign}{''.join(map(str, digits))}e{exponent}", key=len)
 
@@ -106,7 +110,9 @@ def _chart(block) -> dict | Refused:
         return Refused("bad_block")  # chart differs from what its fence would build
     if not doc["labels"]:
         return Refused("bad_block")  # the window draws no chart without labels
-    return {"kind": "chart", **doc}
+    texts = {key: _one_line(doc[key]) for key in ("title", "range_label") if key in doc}
+    series = [{**one, "name": _one_line(one["name"])} for one in doc["series"]]
+    return {"kind": "chart", **doc, **texts, "labels": [_one_line(label) for label in doc["labels"]], "series": series}
 
 
 def _payload(block) -> dict | Refused:
@@ -169,8 +175,8 @@ def _fmt(value: float, unit: str, places: int = 2) -> str:
         return ""  # the outermost tick of a range near the float limit
     fixed = {"TL": 2, "USD": 2, "%": 1, "x": 1}.get(unit)
     if size < 1e21:
-        step = Decimal(1).scaleb(-(places if fixed is None else fixed))
-        whole, _, frac = format(Decimal(size).quantize(step, rounding="ROUND_HALF_UP"), "f").partition(".")
+        step = Decimal(1).scaleb(-(places if fixed is None else fixed), _NUMBERS)
+        whole, _, frac = format(Decimal(size).quantize(step, "ROUND_HALF_UP", _NUMBERS), "f").partition(".")
         frac = frac.rstrip("0") if fixed is None else frac
         text = f"{int(whole):,}".replace(",", ".") + ("," + frac if frac else "")
     else:
@@ -220,6 +226,16 @@ def _elide(text: str) -> str:
     return text if len(text) <= ELIDE else text[: ELIDE - 1] + "…"
 
 
+def _one_line(text: str) -> str:
+    """A chart text has one line: line breaks and runs of blanks become one blank."""
+    return " ".join(text.translate(_BREAKS).split())
+
+
+def _lines(text: str) -> list[str]:
+    """The lines of a cell as the window breaks them, blank ones too; more than fit on any image are not read."""
+    return [_elide(one) for one in text.replace("\r\n", "\n").translate(_BREAKS).split("\n")[:MAX_HEIGHT // LINE]]
+
+
 def _draw(spec: dict) -> bytes:
     from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt
     from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QImage, QImageWriter, QPainter, QPen
@@ -244,29 +260,64 @@ def _draw(spec: dict) -> bytes:
     def fit(painter: QPainter, text: str, width: float) -> str:
         return painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, int(width))
 
-    def table(painter: QPainter | None) -> int:
-        pad, head_h, row_h = 24, 64, 52
-        height = min(MAX_HEIGHT, pad * 2 + head_h + row_h * len(spec["rows"]))
-        if painter is None:
-            return height
+    def wrap(painter: QPainter, text: str, width: int) -> list[str]:
+        """The text in pieces no wider than width: cut at a blank, or anywhere in a longer word, as in the window."""
+        wide, out = painter.fontMetrics().horizontalAdvance, []
+        while len(text) > 1 and wide(text) > width:
+            size = next(n for n in range(1, len(text)) if wide(text[:n + 1]) > width)
+            blank = text.rfind(" ", 1, size + 1)
+            out.append(text[:size] if blank < 0 else text[:blank])
+            text = text[size:] if blank < 0 else text[blank + 1:]
+        return [*out, text]
+
+    def cell_font(r: int, c: int) -> QFont:
+        out = font(24, "DemiBold" if r == 0 else "Medium" if c == 0 and len(spec["header"]) > 1 else "Normal")
+        if r == 0:
+            out.setCapitalization(QFont.Capitalization.AllUppercase)
+        return out
+
+    pad = 24
+
+    def table_rows() -> list[list[list[str]]]:
+        """The lines of every cell; if the table is too tall, long cells end with an ellipsis after as many as fit."""
+        scratch = QImage(1, 1, QImage.Format.Format_RGB32)
+        painter = QPainter(scratch)  # measures like the painter that draws, before the height of the image is known
+        width, rows = int((WIDTH - pad * 2) / len(spec["header"]) - 24), []
+        for r, row in enumerate([spec["header"], *spec["rows"]]):
+            rows.append([])
+            for c, text in enumerate(row):
+                painter.setFont(cell_font(r, c))
+                rows[-1].append([piece for one in _lines(text) for piece in wrap(painter, one, width)])
+        painter.end()
+        cap = max(len(cell) for row in rows for cell in row)
+        while cap > 1 and table_height([[cell[:cap] for cell in row] for row in rows]) > MAX_HEIGHT:
+            cap -= 1
+        return [[cell if len(cell) <= cap else [*cell[:cap - 1], cell[cap - 1].removesuffix("…") + "…"] for cell in row]
+                for row in rows]
+
+    def row_height(r: int, row: list[list[str]]) -> int:
+        return (HEAD if r == 0 else ROW) + LINE * (max(map(len, row)) - 1)
+
+    def table_height(rows: list[list[list[str]]]) -> int:
+        return pad * 2 + sum(row_height(r, row) for r, row in enumerate(rows))
+
+    def table(painter: QPainter, rows: list[list[list[str]]]) -> None:
         cols = len(spec["header"])
         col_w = (WIDTH - pad * 2) / cols
         sides = [{"center": mid_, "right": right_}.get(side, left_) for side in spec["align"]]
-        for r, row in enumerate([spec["header"], *spec["rows"]]):
-            top = pad if r == 0 else pad + head_h + row_h * (r - 1)
+        top = pad
+        for r, row in enumerate(rows):
             if r > 0:
                 painter.setPen(QPen(tone["line1"], 2))
                 painter.drawLine(QPointF(pad, top), QPointF(WIDTH - pad, top))  # a rule above every body row
-            for c, text in enumerate(row):
+            for c, cell in enumerate(row):
                 key = c == 0 and cols > 1  # the first column names the row
-                face = font(24, "DemiBold" if r == 0 else "Medium" if key else "Normal")
-                if r == 0:
-                    face.setCapitalization(QFont.Capitalization.AllUppercase)
-                painter.setFont(face)
+                painter.setFont(cell_font(r, c))
                 painter.setPen(tone["text3" if r == 0 else "text1" if key else "text_soft"])
-                box = QRectF(pad + c * col_w + 12, top, col_w - 24, head_h if r == 0 else row_h)
-                painter.drawText(box, int(middle | sides[c]), fit(painter, _elide(text), box.width()))
-        return height
+                for k, text in enumerate(cell):  # from the top of the row, as in the window
+                    box = QRectF(pad + c * col_w + 12, top + LINE * k, col_w - 24, HEAD if r == 0 else ROW)
+                    painter.drawText(box, int(middle | sides[c]), fit(painter, text, box.width()))
+            top += row_height(r, row)
 
     def heading(painter: QPainter) -> None:
         """Title and range label on one line; the headline and the delta badge below it, always in full."""
@@ -400,12 +451,12 @@ def _draw(spec: dict) -> bytes:
                 painter.drawText(QRectF(68 + s * 250, CHART_HEIGHT - 64, 210, 32), int(left_ | middle),
                                  fit(painter, one["name"], 210))
 
-    height = table(None) if spec["kind"] == "table" else CHART_HEIGHT
-    image = QImage(WIDTH, height, QImage.Format.Format_RGB32)
+    rows = table_rows() if spec["kind"] == "table" else []
+    image = QImage(WIDTH, table_height(rows) if rows else CHART_HEIGHT, QImage.Format.Format_RGB32)
     image.fill(tone["base" if spec["kind"] == "table" else "surface1"])
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    table(painter) if spec["kind"] == "table" else chart(painter)
+    table(painter, rows) if rows else chart(painter)
     painter.end()
     buffer = QBuffer()
     buffer.open(QIODevice.OpenModeFlag.WriteOnly)
