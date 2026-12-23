@@ -59,6 +59,13 @@ Window {
 PLAIN = HARNESS.replace(b"property bool reducedMotion: false", b"")   # a window that does not say it
 
 
+def with_off(value: bytes, source: bytes = HARNESS) -> bytes:
+    """Both helpers with `off` declared by the caller in QML; setProperty would leave a default binding alive."""
+    out = source.replace(b"target: box;", b"target: box; off: " + value + b";")
+    assert out.count(b"off: ") == 2
+    return out
+
+
 class Face(QObject):
     tokensChanged = Signal()
 
@@ -191,23 +198,24 @@ class Motion(unittest.TestCase):
 
     def test_zero_token_plays_nothing(self) -> None:
         self.open(motion_medium=0, motion_out=0)
-        self.assertTrue(self.arrive.property("off") and self.leave.property("off"))
+        self.assertTrue(self.arrive.property("noMotion") and self.leave.property("noMotion"))
         self.still()
 
     def test_missing_token_plays_nothing(self) -> None:
         self.open(motion_medium=None, motion_out=None)
-        self.assertTrue(self.arrive.property("off") and self.leave.property("off"))
+        self.assertTrue(self.arrive.property("noMotion") and self.leave.property("noMotion"))
         self.still()
 
     def test_reduced_motion_of_the_window_plays_nothing(self) -> None:
         self.slow()
         self.win.setProperty("reducedMotion", True)
-        self.assertTrue(self.arrive.property("off") and self.leave.property("off"))
+        self.assertTrue(self.arrive.property("noMotion") and self.leave.property("noMotion"))
+        self.assertFalse(self.arrive.property("off") or self.leave.property("off"))   # only the caller writes it
         self.still()
 
     def test_window_without_reduced_motion_property_plays_nothing(self) -> None:
         self.slow(PLAIN)
-        self.assertTrue(self.arrive.property("off") and self.leave.property("off"))
+        self.assertTrue(self.arrive.property("noMotion") and self.leave.property("noMotion"))
         self.still()
 
     def test_caller_off_wins_and_caller_on_can_not_beat_a_zero_token(self) -> None:
@@ -222,6 +230,41 @@ class Motion(unittest.TestCase):
         self.face.put(motion_medium=0, motion_out=0)                          # the token goes to zero half way
         self.assertTrue(self.idle())
         self.assertEqual(REST, self.picture())
+        self.still()
+
+    def test_caller_off_false_in_qml_can_not_beat_reduced_motion(self) -> None:
+        for value in (b"false", b"win.open && false"):                        # a value and a binding
+            with self.subTest(off=value):
+                self.slow(with_off(value))
+                self.win.setProperty("reducedMotion", True)
+                self.still()
+                self.win.setProperty("reducedMotion", False)
+                for name, helper in (("openIt", self.arrive), ("closeIt", self.leave)):
+                    self.do(name)
+                    self.half(helper)                                         # off: false does play
+                    self.win.setProperty("reducedMotion", True)               # and stops half way
+                    self.assertTrue(self.idle())
+                    self.assertEqual(REST, self.picture())
+                    self.win.setProperty("reducedMotion", False)
+        self.slow(with_off(b"false", PLAIN))
+        self.still()
+
+    def test_caller_off_false_in_qml_can_not_beat_a_zero_token(self) -> None:
+        for value in (b"false", b"win.open && false"):
+            with self.subTest(off=value):
+                self.slow(with_off(value))
+                for name, helper in (("openIt", self.arrive), ("closeIt", self.leave)):
+                    self.do(name)
+                    self.half(helper)
+                    self.face.put(motion_medium=0, motion_out=0)              # the token goes to zero half way
+                    self.assertTrue(self.idle())
+                    self.assertEqual(REST, self.picture())
+                    self.face.put(motion_medium=SLOW, motion_out=SLOW)
+                self.face.put(motion_medium=0, motion_out=0)
+                self.still()
+
+    def test_caller_off_true_in_qml_plays_nothing(self) -> None:
+        self.slow(with_off(b"true"))
         self.still()
 
     def test_no_target_or_no_window_plays_nothing(self) -> None:
@@ -278,6 +321,19 @@ class Motion(unittest.TestCase):
         self.half(self.leave)
         opacity, scale, x, y = self.picture()
         self.assertTrue(0.6 < opacity < 1 and 0.98 < scale < 1 and 0 < x < 4 and 0 < y < 8, self.picture())
+
+    def test_every_opening_starts_far(self) -> None:
+        self.open()
+        for turn in (1, 2, 3):
+            self.do("openIt")
+            self.near(FAR, self.picture())
+            self.until(self.idle, f"end of arrive {turn}")                    # run out, not cut
+            self.assertEqual(REST, self.picture())
+            self.do("closeIt")
+            self.assertTrue(self.ran(self.leave))
+            self.near(REST, self.picture())
+            self.until(self.idle, f"end of leave {turn}")
+            self.assertEqual(REST, self.picture())
 
     def test_each_helper_reads_its_own_time_and_curve(self) -> None:
         self.open()

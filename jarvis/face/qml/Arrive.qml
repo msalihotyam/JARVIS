@@ -4,7 +4,8 @@
 // - It writes only opacity, scale and one Translate of the target, so the target must not bind its
 //   own opacity or scale.
 // - A second helper on the same target takes over from the picture as it is (a reversal has no jump).
-// - No motion, and the end state at once: `off`, a zero token, a hidden or minimised window.
+// - No motion, and the end state at once: `off`, a zero token, a window with reducedMotion, a hidden or
+//   minimised window.
 import QtQuick
 import JarvisFace 1.0
 
@@ -17,13 +18,14 @@ QtObject {
     property real fromOpacity: 0
     property real fromScale: 1
     property bool leaving: false                       // set by Leave.qml only
-    // A window that does not say reducedMotion: false gets no motion (fail-closed).
-    property bool off: !(ms > 0) || !win || win.reducedMotion !== false
+    property bool off: false                           // the caller's input only: it stops motion, never allows it
     readonly property bool running: active
 
     readonly property var ms: leaving ? Theme.motionOut : Theme.motionMedium
     readonly property var win: target ? target.Window.window : null
-    readonly property bool still: off || !win || !win.visible || win.visibility === Window.Minimized
+    // The one guard. A window that does not say reducedMotion: false gets no motion (fail-closed).
+    readonly property bool noMotion: off || !(ms > 0) || !win || win.reducedMotion !== false
+    readonly property bool still: noMotion || !win || !win.visible || win.visibility === Window.Minimized
     property bool active: false
     property real progress: 0
     property Item item: null                           // the target of this run, also after `target` changed
