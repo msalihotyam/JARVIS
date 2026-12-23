@@ -58,6 +58,16 @@ class MismatchTests(unittest.TestCase):
         self.assertEqual(compare_books(same, same), Refused("unverifiable:formula"))
         self.differs(book(["=1+1", "a"]), book(["=1+1", "b"]))  # a real difference wins
 
+    def test_neg_first_refusal_is_kept(self):
+        formula, date = Refused("unverifiable:formula"), Refused("unverifiable:date")
+        leap = datetime.datetime(1900, 2, 28)
+        two = {"sheets": book(["=1+1"], name="A")["sheets"] + book([1], name="B")["sheets"]}
+        for same in (book(["=1+1", 1]), book(["=1+1"], [1]), two):  # a match after it: cell, row, sheet
+            self.assertEqual(compare_books(same, same), formula)
+        for asked, read, want in (([59, 1], [leap, 1], date), ([59, "=1"], [leap, "=1"], date),
+                                  (["=1", 59], ["=1", leap], formula)):
+            self.assertEqual(compare_books(book(asked), {**book(read), "date1904": False}), want)
+
     def test_unescaped_text_is_mismatch(self):
         self.differs(book(["_x0041_"]), book(["_x0041_"]))
         self.differs(book(["_x0041_"]), book(["A"]))
@@ -302,7 +312,7 @@ KINDS = [
     (45000.123456789, DAY, False, STAMP(2023, 3, 15, 2, 57, 46, 667000)),
     (1, DAY, False, STAMP(1900, 1, 1)),
     (1, DAY, True, STAMP(1904, 1, 2)),
-    (61, DAY, False, STAMP(1900, 3, 1)),
+    (62, DAY, False, STAMP(1900, 3, 2)),
     (60, DAY, True, STAMP(1904, 3, 1)),
     (-1.25, DAY, False, STAMP(1899, 12, 28, 18)),
     (-693593, DAY, False, STAMP(1, 1, 1)),
@@ -315,6 +325,9 @@ KINDS = [
     (1.5, "[h]:mm:ss", False, SPAN(days=1, hours=12)),
     (1.123456789, "[h]:mm:ss", True, SPAN(days=1, seconds=10666, microseconds=667000)),
 ]
+
+# In the 1900 system the library reads each of these as 1900-03-01 00:00.
+MIDNIGHT_OF_1_MARCH = (59.9999999999, 60.9999999999, 61, 61.0)
 
 
 def dated(value, date1904=False):
@@ -366,6 +379,11 @@ class EditorKindsTests(unittest.TestCase):
             wb.active.title, wb.active["A1"] = "S", "=1+1"
             actual = read_form(editor.ReloadTests.reload(self, wb))
             self.assertEqual(compare_books(book(["=1+1"]), actual), Refused("unverifiable:formula"))
+            for number in (59, 60, *MIDNIGHT_OF_1_MARCH):
+                with self.subTest(number=number):
+                    wb, _ = self.edited(factory, number, DAY)
+                    actual = read_form(editor.ReloadTests.reload(self, wb))
+                    self.assertEqual(compare_books(book([number]), actual), Refused("unverifiable:date"))
 
     def test_a_new_kind_in_one_module_has_to_be_in_the_table(self):
         """One value of every type that could become a kind; each module accepts those of the table only."""
@@ -424,7 +442,18 @@ class EditorKindsTests(unittest.TestCase):
             self.assertEqual(compare_books(book([number]), dated(read)), want)
         self.assertEqual(compare_books(book([60, 1]), {**book([STAMP(1900, 2, 28), 2]), "date1904": False}), MISMATCH)
 
+    def test_neg_midnight_of_1_march_1900_is_unverifiable(self):
+        midnight, tick = STAMP(1900, 3, 1), SPAN(milliseconds=1)
+        for asked in (*MIDNIGHT_OF_1_MARCH, midnight):
+            self.assertEqual(compare_books(book([asked]), dated(midnight)), Refused("unverifiable:date"), asked)
+        for asked in (59, 60, 62):
+            self.assertEqual(compare_books(book([asked]), dated(midnight)), MISMATCH, asked)
+        # one millisecond later only one number is left
+        self.assertEqual(compare_books(book([61 + 1 / 86_400_000]), dated(midnight + tick)), MATCH)
+        self.assertEqual(compare_books(book([60 + 1 / 86_400_000]), dated(midnight + tick)), MISMATCH)
+
     def test_1900_leap_gap_is_not_in_the_1904_system(self):
+        self.assertEqual(compare_books(book([-1401]), dated(STAMP(1900, 3, 1), True)), MATCH)
         self.assertEqual(compare_books(book([-1402]), dated(STAMP(1900, 2, 28), True)), MATCH)
         self.assertEqual(compare_books(book([-1401]), dated(STAMP(1900, 2, 28), True)), MISMATCH)
 

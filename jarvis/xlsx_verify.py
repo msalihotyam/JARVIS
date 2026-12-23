@@ -30,8 +30,9 @@ Refused means "could not be checked", never "fine":
   "text": it is a formula, or nobody said that it is not, so equality proves nothing there;
 - unverifiable:date_system: everything is equal in at least one date system, but the read book does
   not say which one it has;
-- unverifiable:date: everything is equal, but a date reads back as 28 February 1900 in the 1900
-  system. Days 59 and 60 (Excel's 29 February 1900) both read back as that day.
+- unverifiable:date: everything is equal, but a date reads back as 28 February 1900 or as 1 March
+  1900 00:00 in the 1900 system. Days 59 and 60 (Excel's 29 February 1900) both read back as
+  28 February, and a number just below 60 is rounded up to the same midnight as 61.
 """
 
 import math
@@ -211,7 +212,7 @@ def _compare(want, got, date1904):
             return MISMATCH
         if got[0] == "date" and date1904 is None:
             return Refused("unverifiable:date_system")
-        if got[0] == "date" and not date1904 and DAY_59 <= got[1] < DAY_61:
+        if got[0] == "date" and not date1904 and DAY_59 <= got[1] <= DAY_61:
             return Refused("unverifiable:date")
         return MATCH
     if got[0] in ("unmarked", "formula") or want[0] in ("unmarked", "formula"):
