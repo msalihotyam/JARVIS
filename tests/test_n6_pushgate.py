@@ -541,8 +541,20 @@ class PinnedRemoteTests(GateFixture):
                 return 0, ""
             return self.offline(cwd, *args)
         self.rec = Rec(git)
-        self.assertEqual(self.run_gate().status, "blocked")
+        verdict = self.run_gate()
+        self.assertEqual(verdict.status, "blocked")
+        self.assertEqual(verdict.reason, "push outcome unknown: remote main does not show the approved commit")
+        self.assertEqual([c[0] for c in self.rec.calls].count("push"), 1)
+        self.assertEqual(self.rec.calls[-2][0], "push")
         self.assertEqual(self.rec.calls[-1], ("ls-remote", URL, "refs/heads/main"))
+
+    # the offline runner swaps the address, so only the recorded argv shows which remote the base came from
+    def test_first_ls_remote_asks_the_pinned_address(self):
+        self.assertEqual(self.run_gate().status, "pushed")
+        verbs = [c[0] for c in self.rec.calls]
+        first = verbs.index("ls-remote")
+        self.assertLess(first, verbs.index("push"))  # the base read, not the confirmation
+        self.assertEqual(self.rec.calls[first], ("ls-remote", URL, "refs/heads/main"))
 
     def hidden_change(self, rel):
         """A commit with ``rel`` between remote main and a new candidate; -> (it, candidate, its key 1)."""
