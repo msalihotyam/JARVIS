@@ -294,6 +294,15 @@ class N6ShadowTests(unittest.TestCase):
                 record = self.no_commit_lane(report, ["build/reports/RO-1.md"])
                 self.assertEqual(record["n6"], {"verdict": "block", "reason": reason})
 
+    def test_neg_report_file_with_text_after_a_foreign_line_break_blocks(self) -> None:
+        for mark in ("\u2028", "\x85", "\x0c"):
+            with self.subTest(mark=ascii(mark)):
+                record = self.no_commit_lane(
+                    f"STATUS: PASS\nCOMMIT: none (x){mark}committed 1234567abc\nFILES: none\n",
+                    ["build/reports/RO-1.md"])
+                self.assertEqual(record["n6"], {"verdict": "block",
+                                                "reason": "report needs exactly one 40-hex COMMIT"})
+
     def test_neg_commit_none_on_a_code_lane_blocks(self) -> None:
         record = self.no_commit_lane("STATUS: PASS\nCOMMIT: none\n",
                                      ["build/reports/RO-1.md", "jarvis/n6_shadow.py"])
@@ -476,6 +485,53 @@ class NoCommitRemarkTests(unittest.TestCase):
         for size in (201, 5000):
             with self.subTest(size=size):
                 self.assertEqual(self.judge("COMMIT: none (" + "x" * (size - 2) + ")"), self.REFUSED)
+
+    def test_neg_text_after_a_foreign_line_break_blocks(self) -> None:
+        # N6NONEFORM1FIX F1: splitlines() ended the COMMIT line at each of these, "\n" alone ends it
+        for mark in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\r"):
+            for tail in ("committed 1234567abc", "tail", "", f"COMMIT: {FIX_SHA}"):
+                for line in ("COMMIT: none (x)", "COMMIT: none"):
+                    if mark == "\r" and not tail:
+                        continue  # "\r\n" is a plain line end
+                    with self.subTest(mark=ascii(mark), tail=tail[:20], line=line):
+                        self.assertEqual(self.judge(f"{line}{mark}{tail}"), self.REFUSED)
+            for line in (f"COMMIT: {FIX_SHA}{mark}tail", f"COMMIT:{mark}{FIX_SHA}",
+                         f"COMMIT: {mark} {FIX_SHA}", f"COMMIT: {FIX_SHA}{mark} "):
+                with self.subTest(mark=ascii(mark), line=ascii(line)[:20]):
+                    self.assertEqual(self.judge(line), self.REFUSED)
+        for line in ("COMMIT: none (x)", "COMMIT: none"):
+            with self.subTest(line=line, end="CRLF"):
+                self.assertEqual(self.judge(line + "\r"), self.PASSED)
+                self.assertEqual(self.judge(line + "\r\r"), self.REFUSED)
+
+    def test_neg_commit_line_behind_a_foreign_line_break_still_counts(self) -> None:
+        # refused before the split changed: a second COMMIT line inside another physical line
+        for mark in ("\u2028", "\x85", "\x0c", "\r"):
+            for line in ("COMMIT: none (x)", "COMMIT: none", f"COMMIT: {FIX_SHA}"):
+                with self.subTest(mark=ascii(mark), line=line[:20]):
+                    self.assertEqual(self.judge(line, f"NOTE: x{mark}COMMIT: {FIX_SHA}"), self.REFUSED)
+
+    def test_neg_character_outside_the_closed_set_blocks(self) -> None:
+        # N6NONEFORM1FIX F2: Kelvin sign, long s, e acute; then forms the review did not name
+        for char in ("\u212a", "\u017f", "\u00e9", "\u0430", "\uff11", "\u0660", "\u0307", "\u200b",
+                     "\u00a0", "\u2014", "\u202e", "\ufeff", "\ufffd", "\ud800", "\U0001f600", "\t",
+                     "\x00", "\x1f", "\x7f", "\x80", "\uff08"):
+            for remark in (f"{char}deadbee", f"deadbee{char}", f"{char}read-only", f"read{char}only",
+                           f"read-only{char}", char):
+                with self.subTest(char=ascii(char), remark=ascii(remark)):
+                    self.assertEqual(self.judge(f"COMMIT: none ({remark})"), self.REFUSED)
+
+    def test_every_character_of_the_closed_set_passes(self) -> None:
+        turkish = "\u00e7\u011f\u0131\u00f6\u015f\u00fc\u00c7\u011e\u0130\u00d6\u015e\u00dc"
+        for char in [chr(code) for code in range(0x20, 0x7F) if chr(code) not in "()"] + list(turkish):
+            with self.subTest(char=ascii(char)):
+                self.assertEqual(self.judge(f"COMMIT: none (x{char}y)"), self.PASSED)
+        self.assertEqual(self.judge(f"COMMIT: none ({turkish})"), self.PASSED)
+        for char in turkish:  # a letter beside it: no hex word of its own
+            for word in (f"{char}deadbee", f"deadbee{char}"):
+                with self.subTest(word=ascii(word)):
+                    self.assertEqual(self.judge(f"COMMIT: none ({word})"), self.PASSED)
+                    self.assertEqual(self.judge(f"COMMIT: none ({word} deadbee)"), self.REFUSED)
 
 
 class N6ShadowSnapTests(unittest.TestCase):

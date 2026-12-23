@@ -68,10 +68,13 @@ _LANDING_STEPS = ("TRAIN-READY", "TRAIN", "TRAIN-LANDED", "TRAIN-RED", "TRAIN-PA
 _TRAIN = re.compile(r"(?i)INT-TRAIN\d+")  # conveyor.py TRAIN_RE
 _LANE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _SHA = re.compile(r"[0-9a-f]{40}")
-# the no-commit line with a remark: one pair of round brackets, not blank, nothing after it
-_REMARK = re.compile(r"COMMIT: none (\(\s*[^()\s][^()]*\))")
+# the no-commit line with a remark: one pair of round brackets, not blank, nothing after it. Its
+# characters are a closed set: printable ASCII without round brackets, and the Turkish letters
+_TURKISH = "çğıöşüÇĞİÖŞÜ"
+_REMARK = re.compile(rf"COMMIT: none (\( *[!-'*-~{_TURKISH}][ -'*-~{_TURKISH}]*\))")
 _REMARK_MAX = 200  # brackets included
-_HEX_WORD = re.compile(r"(?i)(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])")  # may name a commit
+_HEX_WORD = re.compile(  # may name a commit
+    rf"(?<![0-9a-zA-Z{_TURKISH}])[0-9a-fA-F]{{7,40}}(?![0-9a-zA-Z{_TURKISH}])")
 # N6SNAP1: the byte cap on a report N6 reads, judges and keeps under build/n6/snap/.
 SNAP_MAX_BYTES = 256 * 1024
 # the cap on each of the conveyor's two slice files (conveyor.py POLISH_READ_MAX)
@@ -412,7 +415,11 @@ def n6_verdict(snap: Snapshot, lane: str,
     state = snap.lanes[lane]
     if state.get("finished") is not True or state.get("status") != "PASS":
         return "block", f"report PASS but lane state is {state.get('status')}"
-    raw = [line for line in lines if line.startswith("COMMIT:")]
+    # "\n" alone ends a COMMIT line; one that splitlines cuts (U+2028, form feed) or finds inside
+    # another line is refused, for the sha form too: strip() below would drop such a mark
+    raw = [line.removesuffix("\r") for line in report.split("\n") if line.startswith("COMMIT:")]
+    if raw != [line for line in lines if line.startswith("COMMIT:")]:
+        return "block", "report needs exactly one 40-hex COMMIT"
     if _no_commit(raw):
         files = state.get("files")
         if not isinstance(files, list):  # no grant is no evidence of a report-only slice
