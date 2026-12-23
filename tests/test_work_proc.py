@@ -820,6 +820,51 @@ class SnapshotTest(Tmp):
         self.assertIs(run_state(self.db), RunState.INTERRUPTED)
         self.assertIsNotNone(self.other_lease())
 
+    def take_over(self):
+        """Another owner takes the run's lease, in year 2100: past the end of any lease the child can hold."""
+        self.assertIsNotNone(n6_lease.acquire(self.leases / "r.json", "other", "r", 60.0, 4102444800.0))
+
+    def test_lease_taken_while_the_preview_is_built_starts_no_more_step(self):
+        for marked in (False, True):  # a stop mark is the new driver's to act on, not this child's
+            with self.subTest(marked=marked):
+                (self.leases / "r.json").unlink(missing_ok=True)
+                before, ran, taken = [], [], []
+
+                def git(*_args):
+                    if ran and not taken:
+                        taken.append(1)
+                        before.append(self.file.read_bytes())
+                        self.take_over()
+                        if marked:
+                            self.state.mkdir(parents=True, exist_ok=True)
+                            jr.FileStopMarkStore(self.state).append("work_run-1")
+                    return b""
+
+                def first():
+                    ran.append(1)
+                    self.move(StepState.RUNNING)
+                    self.gate(ref="ab" * 20)
+                state = run_state(self.db)
+                self.assertEqual(self.run_child(first, lambda: ran.append(2), git=git), (1, "busy"))
+                self.assertEqual((ran, taken), ([1], [1]))
+                self.assertIs(run_state(self.db), state)
+                self.assertEqual(self.file.read_bytes(), before[0])
+                self.assertEqual(json.loads((self.leases / "r.json").read_text(encoding="utf-8"))["owner"], "other")
+
+    def test_run_changed_while_the_preview_is_built_shows_its_new_state(self):
+        def git(*_args):
+            memory = self.core.memory
+            run = memory.latest_work_run("r")
+            memory.append_work_run(dataclasses.replace(run, state=RunState.CANCELLED))
+            return b""
+
+        def act():
+            self.move(StepState.RUNNING)
+            self.gate(ref="ab" * 20)
+        self.assertEqual(self.run_child(act, git=git), (0, "done"))
+        self.assertIs(run_state(self.db), RunState.CANCELLED)
+        self.assertEqual(self.seen(), ("", "", 0, ""))  # an ended run has no open step
+
     def test_stop_file_unreadable_after_the_snapshot_ends_failed(self):
         ran, load = [], jr.FileStopMarkStore.load
 
@@ -845,9 +890,14 @@ class SnapshotTest(Tmp):
     def test_refused_preview_still_writes_the_row(self):
         for ref, git in (("verified", lambda *_a: b""), ("ab" * 20, None), ("ab" * 20, mock.Mock(side_effect=OSError))):
             with self.subTest(ref=ref, git=git):
+                def act(ref=ref):
+                    self.move(StepState.RUNNING)  # only the snapshot after the step can show this
+                    self.gate(ref=ref)
                 self.file.unlink(missing_ok=True)
-                self.assertEqual(self.run_child(lambda r=ref: self.gate(ref=r), git=git), (0, "done"))
-                self.assertEqual(self.seen(), ("", "s1", 0, ""))
+                if self.core is not None:
+                    self.move(StepState.PENDING)
+                self.assertEqual(self.run_child(act, git=git), (0, "done"))
+                self.assertEqual(self.seen(), ("s1", "", 0, ""))
 
     def test_row_text_is_hidden_without_a_redactor(self):
         self.run_child(lambda: None, redact=None)
@@ -866,8 +916,7 @@ class SnapshotTest(Tmp):
         def lose():
             before.append(self.file.read_bytes())
             self.move(StepState.RUNNING)
-            later = 4102444800.0  # year 2100: past the end of any lease the child can hold
-            self.assertIsNotNone(n6_lease.acquire(self.leases / "r.json", "other", "r", 60.0, later))
+            self.take_over()
         self.assertEqual(self.run_child(lose), (0, "done"))
         self.assertEqual(self.file.read_bytes(), before[0])
 

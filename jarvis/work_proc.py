@@ -153,9 +153,9 @@ def _row(memory, run_id, job_id, redact, git):
     """The run's row now, with the preview of its newest checkpoint, or work_card's refusal."""
     from jarvis import work_card, work_preview
 
-    run = memory.latest_work_run(run_id)
     got = work_preview.build_preview(_checkpoint(memory.work_events(run_id)), git, redact)
     preview = got.text if type(got) is work_preview.Preview else ""  # refused, or no checkpoint yet
+    run = memory.latest_work_run(run_id)  # after git, which may take long: the row says it is true now
     return work_card.build_row(run, memory.work_steps(run_id), job_id=job_id, at=_now_after(run),
                                redact=redact, preview=preview)
 
@@ -225,7 +225,11 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None)
             if lease is None:
                 return "busy", []
             snap()
-            end = stopped()  # again: git may take long to build the preview
+            # both again: git may take long to build the preview, so the lease may be another driver's now
+            lease = n6_lease.renew(path, lease, DRIVER_TTL_S, time.time())
+            if lease is None:
+                return "busy", []
+            end = stopped()
             if end is not None:
                 return end, []
             step()
