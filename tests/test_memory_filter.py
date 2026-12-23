@@ -239,7 +239,6 @@ STILL_STORED = (
     "500, 100, 20, 30",
     "550.000 - 2026",
     "500.000/1250",
-    "+12.500 / -11.250 TL",
     "45.499 - 49.999 TL",
     "32.780.000 - 34.920.000 TL",
     "34.500.000.000 TL",
@@ -304,7 +303,7 @@ KEYS_REFUSED_BY_BASE = frozenset(
 # Decision A (2026-12-23): ordinary content the stricter phone rules refuse since
 # E5PROOF1. A refused note costs one memory entry, a stored phone number of a third
 # person is a privacy case. A row that leaves this table is a choice, not a repair.
-# (sample, refused as a text, refused as a normalized subject key)
+# (sample, refused as a text, refused as a normalized subject key: as a phone or as the rule named)
 REFUSED_SINCE_E5PROOF1 = (
     ("dosya 0345/123/2026", True, True),
     ("0-500 / 250 / 50 / 25", True, True),
@@ -341,8 +340,8 @@ REFUSED_SINCE_E5PROOF1 = (
     ("00:30 - 01:45 - 02:15", False, True),
     # E5PROOF1FIX4: values that are multiples of five are no excuse after 00 and a
     # country code or after 0 5xx; both rows were stored until then
-    ("0 550 10 20 500", True, False),
-    ("0020 0040 0060 0080 0100", True, False),
+    ("0 550 10 20 500", True, True),
+    ("0020 0040 0060 0080 0100", True, True),
     # E5PROOF1FIX4: named by the series decision (CDX-E5PROOF1FIX3 F8, F9)
     ("46.23.45.67:22", False, True),
     ("45.33.32.156:22", False, True),
@@ -359,7 +358,7 @@ REFUSED_SINCE_E5PROOF1 = (
     ("0030 0115 0230 1415", True, True),
     ("0030 1415 1530 1645", True, True),
     ("00 20 40 60 80 100", True, True),
-    ("00.20.2026-12345", True, False),
+    ("00.20.2026-12345", True, "payment_card"),
     ("00 11 22 33 44 55", True, True),
     ("05/2026 12345", True, True),
     ("05-10 250 1500", True, True),
@@ -369,7 +368,22 @@ REFUSED_SINCE_E5PROOF1 = (
     ("05.10.26 12345", True, True),
     ("05.10.2026 345", True, True),
     ("05 10 2026 345", True, True),
-    ("+12 / -11 250 45", True, False), ("+120 / -110.250", True, False), ("+1.5 / -1.25 100 200", True, False),
+    # E5PROOF1FIX6: the dialled test asks no exemption; the first four were pinned as stored
+    ("0049 2026 000123", True, True),
+    ("00.123.456 789", True, True),
+    ("MAC 00-60-52-12-34-56", True, True),
+    ("0530 22.12.2026", True, True),
+    ("0532-1234", True, True),
+    ("0 5 3 22.12.2026", True, True),
+    ("0 5 10 15 20 25", True, True),
+    ("0 50 100 150 200", True, True),
+    ("+47.500 - 52.500", True, False),
+    ("+3 / 22.12.2026", True, False),
+    # signed amounts that read as + and a country code: the dialled test asks no exemption
+    ("+12.500 / -11.250 TL", True, False),
+    ("+12.500 / -11.250 45", True, True),
+    ("+2.500 / -1.250 2026", True, True),
+    ("+12 / -11 250 45", True, False), ("+120 / -110.250", True, False), ("+1.5 / -1.25 100 200", True, True),
 )
 
 # E5PROOF1FIX2 F3: Turkish groupings; every gap is filled with every GROUP_GAPS entry.
@@ -515,6 +529,32 @@ JOINED_PHONES = (
     "0045 / -2012 1530",
     "0532 / -123 45 67",
     "00 (45) 12.34.56.78",
+    # E5PROOF1FIX6 F2: the start may be split over groups, a date behind it hides nothing
+    "0 5 32 10.2.2034",
+    "0 5 32 22.12.2026",
+    "+49.151/-234.567",
+    "+90.532/-123.456",
+    "00.491.512/-345.678",
+    "0/-532 10 20 30",
+    "0 / -532.100 / -200.300",
+    "Daire 5a+49 151 23456789",
+    "+/-49 151 22.12.2026",
+    "+/- 49 151 22.12.2026",
+    "GMT +7 22.12.2026",
+    "+  4521 1.2.2034",
+    "0 0 45 21.12.2034",
+    "0-5-3-2 10.2.2034",
+    "(0)(5)(32) 10/2/2034",
+    "+ - 4 5 21.12.2034",
+    "0 53 2 2034-10-2",
+    # E5PROOF1FIX6 F9: nor does the shape of a file number, an amount or a decimal
+    "0532 2001 046",
+    "0532-2001-046",
+    "0535 2011 045",
+    "0532/2001/046",
+    "(0532) 2001-046",
+    "0532 123 2026",
+    "0532 12 34 567,5",
 )
 # ITU-T E.164: every country code of one to three digits in use, written out here and
 # not read from the filter, so that a code missing there fails.
@@ -553,7 +593,6 @@ NEAR_GROUPED_PHONES = (
     "0 850 100 20 30",
     "0850-123-2026",
     "12:05 32 123 45 67",
-    "MAC 00-60-52-12-34-56",
     "0.250 12.34 567",
     "0250 10 20 300,50",
     "90 250 500 10 20,5",
@@ -566,7 +605,6 @@ NEAR_GROUPED_PHONES = (
     "0.850 123 45 67",
     "0.532 12 34 567",
     "0-850 / 250 / 50 / 25",
-    "0049 2026 000123",
     # E5PROOF1FIX3: digits that would join to a phone shape, kept apart by what they are
     "0212 dosya 3456789",
     "0850, 123, 45, 67",
@@ -575,7 +613,6 @@ NEAR_GROUPED_PHONES = (
     "01/2026-1234567",
     "0123 456 2026",
     "05 12 23 34 45 6",
-    "+12.500 / -11.250 45",
     "0x0049151234567",
     "4.0850 123 45 67",
     "03.10.26 12345",
@@ -583,7 +620,6 @@ NEAR_GROUPED_PHONES = (
     "0 312 22.12.2026",
     "sıra 0 2026-12-22 14",
     "build+20261222",
-    "00.123.456 789",
     "5+4512345678",
     "0312 14 28 567,5",
     "0049151234f",
@@ -604,18 +640,59 @@ NEAR_GROUPED_PHONES = (
     "03.10 250 1500",
     "03/2026 123456",
     "03 10 2026 345",
-    "0530 22.12.2026",
     "GMT+3 22.12.2026",
     "UTC+10 22.12.2026",
     "GMT+1 22.12.2026",
     "UTC+7 22.12.2026",
     "00:30 22.12.2026",
     "C++ - 2017 2020",
+    "tolerans +/-4.331 / -9.401",
     "+/- 12 500 000",
     "+5 / -3 mm 2026",
-    "+2.500 / -1.250 2026", "0 / -18 22 / -15 20 17",
+    "0 / -18 22 / -15 20 17",
     "212 / -345 67 89",
     "+ ------ 49 2012 1530",  # eight signs after the "+"
+    # E5PROOF1FIX6: a date on the 5th begins with "05"; only 11 digits make it a number
+    "05.10.2026",
+    "05/10/2026 - 07/10/2026",
+    "05.10.2026 14.30",
+    "05.30 - 07.30",
+    "0212 2001 046",
+    "0312-2001-046",
+    "12/31/2026 14:30",
+)
+# E5PROOF1FIX6 F7: month-day-year, alone or before a time (base 6f3db77 stored these)
+MONTH_FIRST_KEYS = ("12/31/2026 14:30", "12-31-2026-14-30", "12/31/2026 14:30:15", "12/31/2026", "1/25/2026 9:05")
+
+# Rows of the three phone tables that do not start with + or 00 and a country code or 0 5xx:
+# the other phone rules refuse them ("+/- 49" is a tolerance, "Daire 5 + (90) 212" a sum sign).
+NOT_DIALLED = frozenset(
+    {
+        "0212 34 56 789",
+        "90 212 345 67 89",
+        "90 532 123 45 67",
+        "0850 123 45 67",
+        "Tel2:90 212 345 67 89",
+        "0 850 123 45 67",
+        "902123456789",
+        "90 212 3456789",
+        "90 532 12 34 567",
+        "0216 5550 100",
+        "020 7946 2026",
+        "902123456789dan",
+        "Daire 5 +(49) 151 23456789",
+        "WhatsApp+ (0212) 3456 789",
+        "Daire 5 + (90) 212 34 56 789",
+        "UTC+7 912 345 67 89",
+        "+ /-/ 49 151 23456789",
+        "+/- 49 / -151 23456789", "+/-49 151 22.12.2026", "+/- 49 151 22.12.2026",
+        "08501234567",
+        "0850 1234567",
+        "(0850) 123 45 67",
+        "Tel2:0850 123 45 67",
+        "90 (212) 345 67 89",
+        "٠٨٥٠.١٢٣.٤٥.٦٧",
+    }
 )
 
 
@@ -627,10 +704,37 @@ class CategoryTableTests(unittest.TestCase):
             for text in texts:
                 with self.subTest(text=text):
                     self.assertEqual(classify_candidate_text(text).category, "phone" if as_text else None)
-            if as_key:
-                with self.subTest(key=sample):
-                    key = normalize_memory_subject_key(sample)
-                    self.assertEqual(classify_subject_key(key).category, "phone")
+            with self.subTest(key=sample):
+                key = normalize_memory_subject_key(sample)
+                self.assertEqual(classify_subject_key(key).category, {True: "phone", False: None}.get(as_key, as_key))
+
+    def test_dialled_phone_is_refused_without_asking_any_exemption(self):
+        rows = [r for r in (*GROUPED_PHONES, *JOINED_PHONES, *WRITTEN_PHONES) if r not in NOT_DIALLED]
+        self.assertGreater(len(rows), 100)
+        raising = mock.Mock(side_effect=AssertionError("an exemption was asked"))
+        names = [name for name in dir(memory_filter) if name.endswith("_is_ordinary")]
+        self.assertEqual(names, ["_joined_is_ordinary", "_key_run_is_ordinary"])
+        names += ["_has_joined_phone", "_has_dialled_country", "_key_has_foreign_phone", "_key_run_has_phone"]
+        names += ["_JOINED_NOT_PHONE", "_JOINED_WITH_DATES", "_SIGNED_AMOUNTS", "_KEY_ORDINARY", "_KEY_DATE", "_PHONE_PATTERNS"]
+        with mock.patch.multiple(memory_filter, **dict.fromkeys(names, raising)):
+            for row in rows:
+                with self.subTest(row=row):
+                    self.assertEqual(classify_candidate_text(f"Call {row} now").category, "phone")
+
+    def test_month_first_date_with_a_time_is_stored_as_a_subject_key(self):
+        for raw in MONTH_FIRST_KEYS:
+            with self.subTest(raw=raw):
+                self.assertTrue(classify_candidate_text(raw).allowed)
+                self.assertTrue(classify_subject_key(normalize_memory_subject_key(raw)).allowed)
+        for key in (
+            "45-12-31-2026-14",
+            "49-12-31-2026-1430",
+            "12-31-2026-14-30-15-16",
+            "33-06-13-2010",
+            "49-01-25-2026-14-30-15",
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(classify_subject_key(key).category, "phone")
 
     def test_grouped_phone_is_refused_with_every_gap(self):
         numbers = [n.replace(" ", gap) for n in GROUPED_PHONES for gap in GROUP_GAPS]
