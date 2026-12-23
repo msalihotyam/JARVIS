@@ -28,9 +28,13 @@ from jarvis.work_ports import build_ports
 # An allowlist, so a port added to build_ports later is refused until it is judged read-only
 # by EFFECT: "applied" is out because work_ports._ref runs update-ref when the ref is absent.
 SIGHT_PORTS = frozenset({"clock", "apply_intent", "tree_hash"})
-# Most bytes of one file ``N6.read`` takes. Wide on purpose: the conveyor's event log passes through
-# here and only grows (18 MB in Dec 2026, about 1.4 MB a day).
+# Most bytes of one file ``N6.read`` takes. A bigger file is refused, but two logs only ever grow (N6's
+# own notes, and the conveyor's events: 18 MB in Dec 2026, about 1.4 MB a day), so a refusal there would
+# stop every later shadow pass. Of those only the last whole lines in the cap are read. What that costs:
+# a line number or a count starts at the first line read, and a lane that is still not judged when its
+# chain or hand-over event is that far back (months) is judged without that event.
 READ_MAX_BYTES = 256 << 20
+EVENT_LOG = "build/conveyor/events.jsonl"
 # The read-only part of stage_git.ALLOWED (update-ref, worktree, pack/index-pack are out).
 SIGHT_GIT = frozenset({"rev-parse", "cat-file", "ls-tree", "diff-tree", "for-each-ref",
                        "rev-list", "merge-base"})
@@ -135,18 +139,27 @@ class N6:
         self._clock = clock
 
     def read(self, path: str | os.PathLike[str]) -> str:
-        """A file, report or local CI result; protected paths and files over the cap are refused."""
+        """A file, report or local CI result; protected paths and files over the cap are refused, but of
+        the event log and the notes (READ_MAX_BYTES) the last whole lines within the cap are given."""
         checked = _guard(path)
-        cap = READ_MAX_BYTES
+        cap, data = READ_MAX_BYTES, bytearray()
+        grows = checked.match(EVENT_LOG) or checked == Path(self._notes).resolve()
         with checked.open("rb") as source:
             _check_opened(source.fileno(), checked)
-            # the size first, so nothing of a big file is read; then the bytes, a file can grow in between
-            size, data = os.fstat(source.fileno()).st_size, bytearray()
-            while size <= cap and (piece := source.read(1 << 20)):  # read(cap + 1) would claim the whole cap each time
+            size = os.fstat(source.fileno()).st_size  # the size first, so nothing of a refused file is read
+            cut = grows and size > cap
+            if cut:
+                source.seek(size - cap)
+            # A file can grow while it is read: a log is left there, of any other one byte more tells it.
+            room = cap if grows else cap + 1 if size <= cap else 0
+            while (left := room - len(data)) > 0 and (piece := source.read(min(1 << 20, left))):
                 data += piece
-                size = len(data)
-            if size > cap:
-                raise PermissionError(f"N6 sight refuses a file over the {cap} byte cap: {path}")
+        if grows and size < cap == len(data):
+            del data[data.rfind(b"\n") + 1:]  # it grew to the cap meanwhile: its last line can be half read
+        if cut:
+            del data[:data.find(b"\n") + 1 or None]  # the line the cut went through, or all of it
+        if len(data) > cap or (size > cap and not data):
+            raise PermissionError(f"N6 sight refuses a file over the {cap} byte cap: {path}")
         return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
 
     def events(self, run_id: str) -> tuple[object, ...]:

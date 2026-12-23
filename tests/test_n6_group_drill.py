@@ -615,7 +615,7 @@ class FolderAndReceiptTests(Base):
 
     def test_neg_receipt_folder_swapped_while_waiting_for_the_lock(self):
         lock, moved = self.receipts / f"{GROUP}.lock", []
-        lock.write_bytes(b"")
+        lock.write_bytes(drill.LOCK_MARK)
         os.utime(lock, (1000, 1000))
         clock = FakeTime(wall=1000.0, on_sleep=lambda: moved or moved.append(self.swap(self.receipts)))
         with mock.patch.object(drill, "time", clock):
@@ -776,7 +776,7 @@ class LockTests(Base):
         self.lock = self.receipts / f"{GROUP}.lock"
 
     def left_over(self):
-        self.lock.write_bytes(b"")
+        self.lock.write_bytes(drill.LOCK_MARK)
         os.utime(self.lock, (1000, 1000))
 
     def run_at(self, clock):
@@ -814,6 +814,44 @@ class LockTests(Base):
         self.assertIsInstance(self.run_at(clock), drill.Drill)
         self.assertEqual((clock.now, list(self.receipts.iterdir())), (0.0, [self.target]))
 
+    def test_a_left_over_lock_that_cannot_be_read_once_is_waited_for(self):
+        self.left_over()
+        real, tries = drill._read, []
+
+        def busy_once(path, cap):
+            tries.append(path)
+            return None if tries == [self.lock] else real(path, cap)
+        clock = FakeTime(wall=1061.0)
+        with mock.patch.object(drill, "_read", busy_once):
+            self.assertIsInstance(self.run_at(clock), drill.Drill)
+        self.assertEqual(clock.now, drill.LOCK_GAP_S)
+        self.assertEqual(list(self.receipts.iterdir()), [self.target])
+
+    def test_a_left_over_lock_that_another_run_moves_at_the_same_time_is_no_foreign_file(self):
+        real_rename, real_read = os.rename, drill._read
+        for name in ("moved on by the other run", "not readable for a moment"):
+            with self.subTest(name):
+                self.left_over()
+                hit = []
+
+                def rename(source, target):
+                    real_rename(source, target)
+                    if source == self.lock and not hit:
+                        hit.append(target)
+                        if name.startswith("moved"):  # Windows lets both renames succeed; the last one has it
+                            os.unlink(target)
+
+                def read(path, cap):
+                    if hit == [path]:
+                        hit.append(path)
+                        return None
+                    return real_read(path, cap)
+                clock = FakeTime(wall=1061.0)
+                with mock.patch.object(drill.os, "rename", rename), mock.patch.object(drill, "_read", read):
+                    self.assertIsInstance(self.run_at(clock), drill.Drill)
+                self.assertEqual(clock.now, drill.LOCK_GAP_S)
+                self.assertEqual(list(self.receipts.iterdir()), [self.target])
+
     def test_a_lock_is_taken_over_only_once(self):
         self.left_over()
         real, calls = os.unlink, []
@@ -829,8 +867,9 @@ class LockTests(Base):
         self.assertEqual(list(self.receipts.iterdir()), [self.lock])
 
     def test_a_held_lock_is_not_taken_over_however_old(self):
-        handle = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        handle = drill._make_lock(self.lock)
         try:
+            self.assertEqual(self.lock.read_bytes(), drill.LOCK_MARK)
             os.utime(self.lock, (1000, 1000))
             self.refused(self.run_at(FakeTime(wall=5000.0)), "is taken")
         finally:
@@ -1065,7 +1104,7 @@ class DoubtfulInboxTests(Base):
 
     def test_neg_inbox_renamed_to_a_left_over_lock_after_its_check_is_not_deleted(self):
         good, lock = self.inbox.read_bytes(), self.receipts / f"{GROUP}.lock"
-        lock.write_bytes(b"")
+        lock.write_bytes(drill.LOCK_MARK)
         os.utime(self.inbox, (1000, 1000))
         os.utime(lock, (1000, 1000))
 
@@ -1095,10 +1134,12 @@ class DoubtfulInboxTests(Base):
         def spy(path, *args, **kw):
             moved.append(Path(path))
             return rename(path, *args, **kw)
-        for data in (theirs, b"{"):  # a whole inbox of another run, and one byte of it
+        mark = drill.LOCK_MARK  # a whole inbox of another run, one byte of it, none yet, and near misses of a lock
+        for data in (theirs, b"{", b"", mark[:-1], mark + b"\n", mark.upper()):
             lock.write_bytes(data)
             os.utime(lock, (1000, 1000))
-            with self.subTest(size=len(data)), mock.patch.object(drill.os, "rename", spy):
+            with self.subTest(size=len(data)), mock.patch.object(drill.os, "rename", spy), \
+                    mock.patch.object(drill, "time", FakeTime(wall=5000.0)):
                 self.foreign_kept(data)
                 self.assertEqual(moved, [])  # not moved either, not even for a moment
         self.assertEqual(self.inbox.read_bytes(), theirs)
@@ -1107,7 +1148,7 @@ class DoubtfulInboxTests(Base):
         lock, other, rename = self.receipts / f"{GROUP}.lock", self.top / "other.jsonl", os.rename
         theirs = self.inbox.read_bytes()
         other.write_bytes(theirs)
-        lock.write_bytes(b"")
+        lock.write_bytes(drill.LOCK_MARK)
         os.utime(lock, (1000, 1000))
 
         def swapped(path, *args, **kw):  # right after the lock was judged to be left over
@@ -1118,14 +1159,74 @@ class DoubtfulInboxTests(Base):
             self.foreign_kept(theirs)
         self.assertFalse(other.exists())
 
+    def test_neg_empty_foreign_inbox_renamed_to_a_left_over_lock_after_its_check_is_kept(self):
+        self.displaced(b"", lambda lock: None)
+        self.assertEqual([*self.receipts.iterdir()], [self.receipts / f"{GROUP}.lock"])
+        self.assertEqual((self.receipts / f"{GROUP}.lock").read_bytes(), b"")
+
+    def displaced(self, theirs, then):
+        """A run whose stale lock is swapped for another run's inbox right before the rename; ``then`` runs
+        right after it. Its refusal."""
+        lock, other, rename = self.receipts / f"{GROUP}.lock", self.top / "other.jsonl", os.rename
+        other.write_bytes(theirs)
+        lock.write_bytes(drill.LOCK_MARK)
+        os.utime(lock, (1000, 1000))
+
+        def swapped(path, *args, **kw):
+            late = Path(path) == lock and other.exists()
+            if late:
+                os.replace(other, lock)
+            rename(path, *args, **kw)
+            if late:
+                then(lock)
+        with mock.patch.object(drill.os, "rename", swapped):
+            result = self.run_drill()
+        self.assertFalse(other.exists())
+        self.assertIsInstance(result, drill.Refused)
+        return result
+
+    def kept_aside(self, result, theirs):
+        """The one file beside the lock holds ``theirs`` and the refusal names it."""
+        aside, = (path for path in self.receipts.iterdir() if path.name != f"{GROUP}.lock")
+        self.assertEqual(aside.read_bytes(), theirs)
+        self.assertIn(aside.name, result.reason)
+
+    def test_neg_a_displaced_inbox_never_replaces_a_new_lock(self):
+        theirs = self.inbox.read_bytes()
+        result = self.displaced(theirs, lambda lock: lock.write_bytes(b"new lock"))
+        self.assertEqual((self.receipts / f"{GROUP}.lock").read_bytes(), b"new lock")
+        self.kept_aside(result, theirs)
+
+    def test_neg_a_displaced_inbox_that_cannot_be_put_back_is_named(self):
+        theirs = self.inbox.read_bytes()
+        with mock.patch.object(drill.os, "link", side_effect=OSError("no hard links here")):
+            result = self.displaced(theirs, lambda lock: None)
+        self.assertFalse((self.receipts / f"{GROUP}.lock").exists())
+        self.kept_aside(result, theirs)
+
+    def test_neg_a_displaced_folder_is_named(self):
+        def folder(lock):
+            aside, = self.receipts.iterdir()
+            aside.unlink()
+            aside.mkdir()
+        result = self.displaced(b"{", folder)
+        aside, = self.receipts.iterdir()
+        self.assertTrue(aside.is_dir())
+        self.assertIn(aside.name, result.reason)
+
+    def test_neg_a_lock_that_cannot_be_marked_is_removed(self):
+        for error in ({"side_effect": OSError("full")}, {"return_value": 3}):
+            with self.subTest(error), mock.patch.object(drill.os, "write", **error):
+                self.refused_empty(self.run_drill(), "receipt not written: OSError")
+
     def test_neg_empty_own_inbox_at_the_lock_name_is_kept(self):
-        # an empty inbox looks like a left-over lock, only its identity tells the two apart
+        # it holds nothing that could tell it from another file, so its identity is looked at as well
         for late in (False, True):
             lock, take, rename = self.receipts / f"{GROUP}.lock", drill._take_lock, os.rename
             self.inbox.write_bytes(b"")
             moved = []
             if late:
-                lock.write_bytes(b"")
+                lock.write_bytes(drill.LOCK_MARK)
                 os.utime(lock, (1000, 1000))
 
             def linked(*args, _lock=lock, _late=late, _take=take):

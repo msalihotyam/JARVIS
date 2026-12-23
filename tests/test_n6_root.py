@@ -12,7 +12,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
-from jarvis import memory, n6_root, stage_git, work_driver
+from jarvis import memory, n6_root, n6_shadow, stage_git, work_driver
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.work_ledger import RunState, StepState, WorkRun, WorkStep, step_key
 from jarvis.work_regress import TestResult
@@ -268,6 +268,105 @@ class N6RootTests(unittest.TestCase):
         with mock.patch.object(n6_root, "READ_MAX_BYTES", 4), mock.patch.object(n6_root.os, "fstat", small), \
                 self.assertRaisesRegex(PermissionError, "over the 4 byte cap"):
             n6.read(big)
+
+    def fixed_size(self, size):
+        """The stat of an opened file with an old size; the identity stays, the opened-file check reads it."""
+        real = os.fstat
+
+        def old(fd):
+            info = real(fd)
+            return mock.Mock(wraps=info, st_size=size, st_nlink=info.st_nlink, st_mode=info.st_mode,
+                             st_ino=info.st_ino, st_dev=info.st_dev)
+        return mock.patch.object(n6_root.os, "fstat", old)
+
+    def bytes_read(self, taken):
+        """Path.open whose handles add the length of every piece they give to ``taken``."""
+        real = Path.open
+
+        def spy(path, *args, **kwargs):
+            source = real(path, *args, **kwargs)
+            take = source.read
+            handle = mock.MagicMock(wraps=source)
+            handle.__enter__.return_value = handle
+            handle.__exit__.side_effect = lambda *_: source.close()
+
+            def read(*n):
+                piece = take(*n)
+                taken.append(len(piece))
+                return piece
+            handle.read.side_effect = read
+            return handle
+        return mock.patch.object(Path, "open", spy)
+
+    def event_log(self, data):
+        conveyor = self.home / "build" / "conveyor"
+        conveyor.mkdir(parents=True, exist_ok=True)
+        (conveyor / "lanes.json").write_text("{}", encoding="utf-8")
+        log = conveyor / "events.jsonl"
+        log.write_bytes(data)
+        return log
+
+    def test_shadow_snapshot_still_loads_when_the_event_log_is_over_the_cap(self):
+        n6 = self.n6()
+        rows = [json.dumps({"event": "push", "sha": f"{number}ş"}, ensure_ascii=False) for number in range(9)]
+        log = self.event_log("".join(f"{row}\n" for row in rows).encode("utf-8"))
+        row = len(rows[0].encode("utf-8")) + 1
+        for cap, kept in ((9 * row, 9), (9 * row - 1, 8), (3 * row + 1, 3), (3 * row, 2), (row + 1, 1)):
+            with self.subTest(cap=cap), mock.patch.object(n6_root, "READ_MAX_BYTES", cap):
+                events = n6_shadow.load(self.home, read=n6.read).events
+                self.assertEqual([e["sha"] for e in events], [f"{n}ş" for n in range(9 - kept, 9)])
+        self.assertEqual(log.stat().st_size, 9 * row)
+
+    def test_own_notes_over_the_cap_give_their_last_whole_lines(self):
+        n6 = self.n6()
+        for text in ("first", "second", "third"):
+            n6.note(text)
+        size = self.notes.stat().st_size
+        with mock.patch.object(n6_root, "READ_MAX_BYTES", size - 1):
+            texts = [json.loads(line)["text"] for line in n6.read(self.notes).splitlines()]
+        self.assertEqual(texts, ["second", "third"])
+
+    def test_neg_only_the_two_logs_are_read_from_their_end(self):
+        n6, conveyor = self.n6(), self.event_log(b"1\n2\n3\n").parent
+        for other in (conveyor / "backlog.json", conveyor / "events.jsonl.1", conveyor / "old" / "events.jsonl",
+                      self.home / "events.jsonl", self.home / "n6" / "other.jsonl"):
+            with self.subTest(other=other.name):
+                other.parent.mkdir(exist_ok=True)
+                other.write_bytes(b"1\n2\n3\n")
+                with mock.patch.object(n6_root, "READ_MAX_BYTES", 5), \
+                        self.assertRaisesRegex(PermissionError, "over the 5 byte cap"):
+                    n6.read(other)
+
+    def test_neg_a_log_whose_last_line_is_over_the_cap_is_refused(self):
+        n6 = self.n6()
+        for data in (b"x" * 9, b"1\n" + b"x" * 9, b"1\n" + b"x" * 9 + b"\n"):
+            log = self.event_log(data)
+            with self.subTest(data=data), mock.patch.object(n6_root, "READ_MAX_BYTES", 5), \
+                    self.assertRaisesRegex(PermissionError, "over the 5 byte cap"):
+                n6.read(log)
+
+    def test_neg_no_read_takes_more_than_the_cap_of_a_growing_file(self):
+        n6, big = self.n6(), self.home / "big.txt"
+        big.write_bytes(b"123\n" * 9)
+        log = self.event_log(b"123\n" * 9)
+        taken = []
+        with mock.patch.object(n6_root, "READ_MAX_BYTES", 8), self.bytes_read(taken), self.fixed_size(4):
+            with self.assertRaisesRegex(PermissionError, "over the 8 byte cap"):
+                n6.read(big)
+            self.assertLessEqual(sum(taken), 9)  # the one byte more is how the growth is seen
+            taken.clear()
+            self.assertEqual(n6.read(log), "123\n" * 2)
+            self.assertLessEqual(sum(taken), 8)
+            taken.clear()
+        with mock.patch.object(n6_root, "READ_MAX_BYTES", 8), self.bytes_read(taken), self.fixed_size(12):
+            self.assertEqual(n6.read(log), "123\n")  # 12 bytes at the stat: the cut is at byte 4
+            self.assertLessEqual(sum(taken), 8)
+
+    def test_neg_a_log_that_grows_over_the_cap_gives_no_half_line(self):
+        n6, log = self.n6(), self.event_log("1ş\n2ş\n3ş\n".encode())  # a row is four bytes, ş is two
+        for cap in (5, 6, 7):
+            with self.subTest(cap=cap), mock.patch.object(n6_root, "READ_MAX_BYTES", cap), self.fixed_size(4):
+                self.assertEqual(n6.read(log), "1ş\n")
 
     def test_neg_read_still_refuses_bytes_that_are_not_utf8(self):
         n6, bad = self.n6(), self.home / "bad.txt"

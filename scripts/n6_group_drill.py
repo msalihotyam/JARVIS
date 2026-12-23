@@ -46,12 +46,14 @@ that file is never deleted or replaced (on Windows nobody can rename or delete a
 and disk errors never raise: they are a ``Refused``. A bug in this code still raises, after the lock is
 gone; the command line exits through argparse on wrong options.
 
-A left-over lock is taken over only when it is an empty plain regular file; a folder or a link there is a
-refusal, and so is a file that holds something: no lock does, so it is another run's file (its inbox) and is
-kept.
-Accepted limits: another run's inbox that is still empty looks like a left-over lock, a power cut between
-the rename of a receipt and the write of its folder entry can bring the older receipt back, and a second
-local program that swaps files in the same moment can get past the checks.
+A left-over lock is taken over only when it is a plain regular file that holds LOCK_MARK and nothing else,
+which every lock gets when it is made. A folder or a link there is a refusal, and so is any other file, an
+empty one included: it can be another run's inbox and is kept. An inbox that was moved away by mistake is put
+back, but never over a file that has its place by then: it stays beside it and the refusal names it.
+Accepted limits: a crash between the making of a lock and the write of its mark, or an older version of this
+tool, leaves an empty lock that has to be removed by hand; a power cut between the rename of a receipt and
+the write of its folder entry can bring the older receipt back; and a second local program that swaps files in
+the same moment can get past the checks.
 No network, no process start, no default path. CLI exit: 0 passed, 1 not passed, 2 refused.
 """
 from __future__ import annotations
@@ -86,6 +88,7 @@ from jarvis.n6_reader import STATUS_WORDS, valid  # noqa: E402
 RECEIPT_MAX_BYTES = 4096
 MAX_COUNT = 10 ** 9  # keeps every receipt far below RECEIPT_MAX_BYTES
 LOCK_WAIT_S, LOCK_GAP_S, LOCK_STALE_S = 2.0, 0.05, 60.0
+LOCK_MARK = b"n6-group-drill lock\n"  # no line of an inbox: those are JSON objects
 MIN_EVENTS = 3  # one before, one during and one after the switch
 EVENT_KEYS = {"event_id", "origin", "inputs"}
 RECEIPT_KEYS = {"group", "passed", "kind", "lost", "doubled", "ts"}
@@ -407,10 +410,42 @@ def _old_receipt(group: str, target: Path) -> dict[str, Any] | None:
     return old if valid else None
 
 
-def _take_lock(lock: Path, first: os.stat_result, seen: os.stat_result) -> int | None:
+def _drop_lock(handle: int, lock: Path) -> None:
+    """Close ``handle`` and delete ``lock`` if that is still its file."""
+    with contextlib.suppress(OSError):
+        mine = os.fstat(handle)
+        os.close(handle)
+        if os.path.samestat(mine, os.lstat(lock)):  # never a file that a swapped folder has there
+            os.unlink(lock)
+
+
+def _make_lock(lock: Path) -> int:
+    """An open handle on ``lock``, created here and marked as a lock of this tool."""
+    handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    try:
+        if os.write(handle, LOCK_MARK) != len(LOCK_MARK):
+            raise OSError("the lock's mark was cut short")
+    except OSError:
+        _drop_lock(handle, lock)
+        raise
+    return handle
+
+
+def _put_back(aside: Path, lock: Path) -> Refused | None:
+    """Give the file ``aside`` its name ``lock`` again; a refusal that names it when it has to stay."""
+    try:
+        os.link(aside, lock)  # unlike a rename it never replaces a file, on any system
+        os.unlink(aside)
+    except OSError:
+        return Refused(f"a file found at {lock.name} is kept as {aside.name}: if {lock.name} is "
+                       "not that file, move it back by hand")
+    return None
+
+
+def _take_lock(lock: Path, first: os.stat_result, seen: os.stat_result) -> int | Refused | None:
     """An open handle on ``lock``, created by this call; None when it stays taken for LOCK_WAIT_S or its
-    folder is no longer the one ``first`` was read from, or the lock is the inbox (its stat ``seen``) or
-    holds something."""
+    folder is no longer the one ``first`` was read from, or the lock is the inbox (its stat ``seen``); a
+    refusal of its own when a file there is not a lock of this tool."""
     # shortcut: only Windows keeps a held lock from being deleted as left over, use flock to run elsewhere
     # shortcut: a folder swapped between the last check and a delete is not seen, delete by handle if
     # someone hostile can write next to the receipts
@@ -420,25 +455,34 @@ def _take_lock(lock: Path, first: os.stat_result, seen: os.stat_result) -> int |
             return None
         try:
             if not os.path.lexists(lock):  # Windows creates the missing target of a link that leads nowhere
-                return os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                return _make_lock(lock)
         except (FileExistsError, PermissionError):  # Windows says the second while a delete is pending
             pass
         with contextlib.suppress(OSError):  # gone by now, or its writer still has it open
             left = os.lstat(lock)  # no writer of this tool leaves a folder or a link there
             if (not taken_over and _plain(left) and time.time() - left.st_mtime > LOCK_STALE_S
                     and not _moved(lock.parent, first)):
-                if left.st_size or _own_file(seen, lock):  # nothing is ever written into a lock
+                if _own_file(seen, lock):
                     return None
+                held = _read(lock, len(LOCK_MARK)) if left.st_size == len(LOCK_MARK) else b""
+                if held is None:  # gone by now, or not readable: that says nothing about whose it is
+                    raise OSError("unreadable lock")
+                if held != LOCK_MARK:
+                    return Refused(f"{lock.name} is taken by a file that is not a lock of this tool; if no "
+                                   "run uses it, move it away by hand")
                 taken_over = True
                 # An inbox, this run's or another's, could be renamed to the lock's name right here. A rename
                 # destroys nothing, so what was moved away is looked at once more before it is deleted.
                 aside = lock.with_name(f"{lock.name}.{os.urandom(8).hex()}")
                 os.rename(lock, aside)
-                if os.lstat(aside).st_size or _own_file(seen, aside):
-                    os.rename(aside, lock)
-                    return None
-                os.unlink(aside)
-                continue
+                held, own = _read(aside, len(LOCK_MARK)), _own_file(seen, aside)
+                if held == LOCK_MARK and not own:
+                    os.unlink(aside)
+                    continue
+                back = _put_back(aside, lock)
+                if held is not None or own or (back and os.path.lexists(aside)):
+                    return back
+                taken_over = False  # another run moved the same left-over lock at the same time: look again
         if time.monotonic() >= end:
             return None
         time.sleep(LOCK_GAP_S)
@@ -451,17 +495,15 @@ def _locked(group: str, place: tuple[Path, os.stat_result], work: Callable[[], D
     lock = folder / f"{group}.lock"
     try:
         handle = _take_lock(lock, first, seen)
+        if isinstance(handle, Refused):
+            return handle
         if handle is None:
             return Refused(f"{lock.name} is taken, is the inbox, cannot be created or its folder was "
                            "swapped")
         try:
             return work()
         finally:
-            with contextlib.suppress(OSError):
-                mine = os.fstat(handle)
-                os.close(handle)
-                if os.path.samestat(mine, os.lstat(lock)):  # never a file that a swapped folder has there
-                    os.unlink(lock)
+            _drop_lock(handle, lock)
     except (OSError, ValueError) as error:
         return Refused(f"receipt not written: {type(error).__name__}")
 
