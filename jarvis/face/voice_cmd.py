@@ -3,7 +3,7 @@
 No I/O, no app or service import. VOICECMD3 wires it into the window's typed/spoken text path (D1 conveyor, D2 confirm).
 
 route: a router_tr.Route (lane, intent, confidence, reason). Only lane "L0" is read; any other lane,
-an unknown intent and close_window give None, so the text goes to chat as today.
+an unknown intent, close_window, start and correct (unwired until VOICEWIRE1) give None, so the text goes to chat.
 
 view: a plain read-only mapping, read and never changed:
     {"jobs": ((job_id: str, title: str, state: str, stoppable: bool), ...),  # registry state name, Job.stoppable
@@ -109,6 +109,7 @@ _DISPATCH = {
     "resume": lambda view: Confirm(CONTROL("resume")),  # never acts without a confirm
     "status": _status,
     "new_topic": _topic,
+    "change_topic": _topic,  # ROUTEVOICE1: same flow as new_topic until VOICEWIRE1
     "day_summary": lambda view: DaySummary(),
 }
 

@@ -33,6 +33,13 @@ class NegativeTests(unittest.TestCase):
         self.assertNotEqual(r.lane, "L0")  # VOICECMD1 pin: a proposal, never an L0 resume
         self.assertIsNone(vc.decide(r, _view()))
 
+    def test_unwired_start_falls_to_chat(self):
+        view = _view(("j1", "Rapor", "running", True), topic="Bütçe")
+        for text, intent in (("yeni iş başlat", "start"), ("işi düzelt", "correct")):
+            r = route(text)
+            self.assertEqual((r.lane, r.intent), ("L0", intent), text)
+            self.assertIsNone(vc.decide(r, view), text)
+
     def test_cancel_zero_jobs_asks(self):
         self.assertEqual(vc.decide(route("iptal"), _view()), vc.ASK_CANCEL)
         self.assertEqual(vc.decide(route("iptal"), _view(("j1", "Rapor", "done", True))), vc.ASK_CANCEL)
@@ -148,6 +155,13 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(vc.decide(route("yeni konu"), _view(topic="  Bütçe  ")), vc.TopicOpen("Bütçe"))
         for topic in (None, "", "   ", 7):
             self.assertEqual(vc.decide(route("konu degistir"), _view(topic=topic)), vc.ASK_TOPIC, repr(topic))
+
+    def test_change_topic_still_opens_topic_flow(self):
+        r = route("konu değiştir")
+        self.assertEqual((r.lane, r.intent), ("L0", "change_topic"))
+        self.assertEqual(vc.decide(r, _view(topic="  Bütçe  ")), vc.TopicOpen("Bütçe"))
+        self.assertEqual(vc.decide(r, _view()), vc.ASK_TOPIC)
+        self.assertEqual(vc.decide(r, _view()), vc.decide(route("yeni konu"), _view()))
 
     def test_day_summary_maps_summary(self):
         self.assertEqual(vc.decide(_l0("day_summary"), _view(("j1", "A", "done", True))), vc.DaySummary())

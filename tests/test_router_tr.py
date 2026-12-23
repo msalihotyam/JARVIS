@@ -8,7 +8,8 @@ from jarvis.router_tr import Route, normalize, route
 
 _CORPUS = Path(__file__).parent / "fixtures" / "router_tr_corpus.jsonl"
 _L0_INTENTS = {"time.now", "date.today", "greet", "thanks", "close_window", "cancel",
-               "pause", "resume", "status", "new_topic", "day_summary"}
+               "pause", "resume", "status", "new_topic", "day_summary",
+               "change_topic", "start", "correct"}
 
 
 def _rows():
@@ -357,7 +358,7 @@ class ActionClosedSetTests(unittest.TestCase):
 class VoiceControlTests(unittest.TestCase):
     """VOICECMD1 (AC1): exact control phrases are L0 before proposal and _NOW checks."""
 
-    _CONTROL = {"cancel", "pause", "resume", "status", "new_topic"}
+    _CONTROL = {"cancel", "pause", "resume", "status", "new_topic", "change_topic", "start", "correct"}
 
     def assertControl(self, texts, intent):
         for text in texts:
@@ -378,8 +379,11 @@ class VoiceControlTests(unittest.TestCase):
                             "NE DURUMDAYIZ?", "ne durumdayiz", "Jarvis, durum."), "status")
 
     def test_new_topic_phrases_l0(self):
-        self.assertControl(("konu değiştir", "yeni konu", "yeni konu aç", "KONU DEĞİŞTİR!",
-                            "konu degistir", "Yeni konu aç lütfen."), "new_topic")
+        self.assertControl(("yeni konu", "yeni konu aç", "YENİ KONU!", "Yeni konu aç lütfen."), "new_topic")
+
+    def test_change_topic_phrases_l0(self):
+        self.assertControl(("konu değiştir", "KONU DEĞİŞTİR!", "konu degistir",
+                            "Jarvis, konu değiştir lütfen."), "change_topic")
 
     def test_devam_edelim_still_proposal(self):
         for text in ("devam edelim", "devam edelim mi"):
@@ -450,6 +454,43 @@ class VoiceControlTests(unittest.TestCase):
         for text in ("kapat", "tamam kapat", "pencereyi kapat"):
             with self.subTest(text=text):
                 self.assertEqual(route(text).intent, "close_window")
+
+
+class StartCorrectTests(unittest.TestCase):
+    """ROUTEVOICE1: start and correct are L0 only as the exact whole sentence."""
+
+    def assertNotIntent(self, texts, intent):
+        for text in texts:
+            with self.subTest(text=text):
+                got = route(text)
+                self.assertNotEqual(got.lane, "L0", got)
+                self.assertNotEqual(got.intent, intent)
+
+    def test_baslat_inside_a_sentence_is_not_start(self):
+        self.assertNotIntent((
+            "başlat", "iş başlat", "yeni iş", "yeni iş başlat ve raporu yaz", "yeni iş başlat: rapor",
+            "bana yeni iş başlat", "yeni bir iş başlat", "yeni iş başlatma", "yeni iş başlatmayın",
+            "yeni iş başlatır mısın", "yeni iş başlat mı", "yeni işi başlat", "yeni işler başlat",
+            "başlat yeni iş", "lütfen yeni iş başlat", "yeni iş başlat yeni iş başlat", "yeni iş başla",
+            "sunucuyu başlat", "hayır yeni iş başlat", "yeni iş bаşlat"), "start")  # last: Cyrillic a
+
+    def test_duzelt_inside_a_sentence_is_not_correct(self):
+        self.assertNotIntent((
+            "düzelt", "iş düzelt", "bunu düzelt", "işi düzelt ve gönder", "işi düzelt: başlık yanlış",
+            "şu işi düzelt", "son işi düzelt", "işi düzeltme", "işi düzeltmeyin", "işi düzeltir misin",
+            "işi düzelt mi", "işini düzelt", "işleri düzelt", "düzelt işi", "lütfen işi düzelt",
+            "işi düzelt işi düzelt", "işi düzel", "dosyadaki işi düzelt", "hayır işi düzelt",
+            "işi düzеlt"), "correct")  # last: Cyrillic e
+
+    def test_start_and_correct_phrases_l0(self):
+        for texts, intent in ((("yeni iş başlat", "Yeni iş başlat.", "YENİ İŞ BAŞLAT!", "yeni is baslat",
+                                "Jarvis, yeni iş başlat lütfen."), "start"),
+                              (("işi düzelt", "İşi düzelt.", "İŞİ DÜZELT!", "isi duzelt",
+                                "Jarvis, işi düzelt lütfen."), "correct")):
+            for text in texts:
+                with self.subTest(text=text):
+                    got = route(text)
+                    self.assertEqual((got.lane, got.intent), ("L0", intent))
 
 
 class DaySummaryTests(unittest.TestCase):

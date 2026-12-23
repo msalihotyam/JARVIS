@@ -452,7 +452,7 @@
 {"text": "durum ne", "lane": "L0", "intent": "status"}
 {"text": "ne durumdayız", "lane": "L0", "intent": "status"}
 {"text": "durum", "lane": "L0", "intent": "status"}
-{"text": "konu değiştir", "lane": "L0", "intent": "new_topic"}
+{"text": "konu değiştir", "lane": "L0", "intent": "change_topic"}
 {"text": "yeni konu", "lane": "L0", "intent": "new_topic"}
 {"text": "yeni konu aç", "lane": "L0", "intent": "new_topic"}
 {"text": "bugün ne yaptın", "lane": "L0", "intent": "day_summary"}
