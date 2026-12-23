@@ -286,7 +286,7 @@ class N6ShadowTests(unittest.TestCase):
                 (f"STATUS: PASS\nCOMMIT: {sha}\nCOMMIT: {sha}\n", "report needs exactly one 40-hex COMMIT"),
                 (f"STATUS: PASS\nCOMMIT: none\nCOMMIT: {sha}\n", "report needs exactly one 40-hex COMMIT"),
                 ("STATUS: PASS\nCOMMIT: none\nCOMMIT: none\n", "report needs exactly one 40-hex COMMIT"),
-                ("STATUS: PASS\nCOMMIT: none (read-only)\n", "report needs exactly one 40-hex COMMIT"),
+                ("STATUS: PASS\nCOMMIT: none(read-only)\n", "report needs exactly one 40-hex COMMIT"),
                 ("STATUS: PASS\nCOMMIT:none\n", "report needs exactly one 40-hex COMMIT"),
                 ("STATUS: PASS\nCOMMIT: None\n", "report needs exactly one 40-hex COMMIT"),
                 ("```\nSTATUS: PASS\nCOMMIT: none\n", "report says ```")):
@@ -365,6 +365,15 @@ class N6ShadowTests(unittest.TestCase):
                   "CHANGED ASSERTS: none\nADJACENT FILES: none touched\n")
         self.assert_first_sweep_pass(self.first_sweep_lane("CLREV82", report))
 
+    def test_the_four_refused_report_only_slices_now_agree(self) -> None:
+        # N6NONEFORM1: the COMMIT lines of the four finished slices N6 blocked on 20-21 Dec
+        for lane, line in (("TESTMAP1", "COMMIT: none (read-only)"),
+                           ("FIRSTPASS1", "COMMIT: none (read-only)"),
+                           ("SYSMAP3", "COMMIT: none (read-only analysis, T1)"),
+                           ("BUILDINV1", "COMMIT: none (read-only lane)")):
+            with self.subTest(lane=lane):
+                self.assert_first_sweep_pass(self.first_sweep_lane(lane, f"STATUS: PASS\n{line}\n"))
+
     def test_neg_never_opens_the_live_db(self) -> None:
         paths: list[Path] = []
 
@@ -386,6 +395,87 @@ def guarded_bytes(path: Path) -> bytes:
     """The N6SNAP1 byte read: guarded, read-only, capped as the runner caps it."""
     with _guard(path).open("rb") as source:
         return source.read(n6_shadow.SNAP_MAX_BYTES + 1)
+
+
+class NoCommitRemarkTests(unittest.TestCase):
+    """N6NONEFORM1: ``COMMIT: none (remark)`` is the no-commit form, and nothing wider is."""
+
+    REFUSED = ("block", "report needs exactly one 40-hex COMMIT")
+    PASSED = ("pass", "no-commit report, lane state and report-only grant agree")
+
+    def judge(self, *commits: str, files: object = ("build/reports/RO-1.md",),
+              checks: dict[str, object] | None = None) -> tuple[str, str]:
+        """N6's verdict on finished PASS lane RO-1; ``checks`` maps chained check id -> lane state."""
+        lane: dict[str, object] = {"finished": True, "status": "PASS"}
+        if files is not ABSENT:
+            lane["files"] = list(files) if isinstance(files, tuple) else files
+        lanes = {"RO-1": lane, **{k: v for k, v in (checks or {}).items() if v is not None}}
+        events = tuple({"event": "chain", "src": "RO-1", "id": check} for check in checks or {})
+        report = "\n".join(("STATUS: PASS", "BRANCH: x", *commits, "FILES: report", ""))
+        snap = n6_shadow.Snapshot(lanes, events, {"RO-1": report}, declared={"RO-1": ()})  # type: ignore[arg-type]
+        return n6_shadow.n6_verdict(snap, "RO-1", lambda _lane: None)
+
+    def test_no_commit_with_a_remark_passes_for_a_report_only_slice(self) -> None:
+        for remark in ("(read-only)", "(read-only lane)", "(read-only analysis, T1)", "( x )",
+                       "(salt okunur, değişiklik yok)", "(" + "x" * 198 + ")"):
+            with self.subTest(remark=remark[:40]):
+                self.assertEqual(self.judge(f"COMMIT: none {remark}"), self.PASSED)
+
+    def test_neg_no_commit_with_a_remark_and_code_grant_blocks(self) -> None:
+        line = "COMMIT: none (read-only)"
+        self.assertEqual(self.judge(line, files=("build/reports/RO-1.md", "jarvis/x.py")),
+                         ("block", "COMMIT: none but the slice grants jarvis/x.py"))
+        for files in (ABSENT, None, "build/reports/RO-1.md"):
+            with self.subTest(files=str(files)[:40]):
+                self.assertEqual(self.judge(line, files=files),
+                                 ("block", "COMMIT: none but the lane has no files grant"))
+
+    def test_neg_remark_form_waits_for_every_chained_check(self) -> None:
+        line = "COMMIT: none (read-only)"
+        for state, want in (
+                ({"status": "BLOCKED", "finished": True}, ("block", "chained check RO-1-CHK BLOCKED")),
+                ({"status": "RUNNING", "finished": False}, ("unknown", "chained check RO-1-CHK pending")),
+                (None, ("unknown", "chained check RO-1-CHK pending")),
+                ({"status": "PASS", "finished": True}, self.PASSED)):
+            with self.subTest(state=state):
+                self.assertEqual(self.judge(line, checks={"RO-1-CHK": state}), want)
+
+    def test_neg_sha_in_the_remark_blocks(self) -> None:
+        for word in (FIX_SHA, FIX_SHA[:7], FIX_SHA[:12], FIX_SHA[:7].upper(), "20261221",
+                     f"base_{FIX_SHA[:7]}", f"base={FIX_SHA[:8]};", f"x..{FIX_SHA[:7]}"):
+            with self.subTest(word=word):
+                self.assertEqual(self.judge(f"COMMIT: none (base {word})"), self.REFUSED)
+                self.assertEqual(self.judge(f"COMMIT: none ({word})"), self.REFUSED)
+        for word in (FIX_SHA[:6], "g" + FIX_SHA[:7], FIX_SHA[:7] + "z"):  # too short, or no hex word
+            with self.subTest(word=word):
+                self.assertEqual(self.judge(f"COMMIT: none (base {word})"), self.PASSED)
+
+    def test_neg_two_commit_lines_block(self) -> None:
+        remark = "COMMIT: none (read-only)"
+        for other in (remark, "COMMIT: none", f"COMMIT: {FIX_SHA}", "COMMIT:"):
+            for pair in ((remark, other), (other, remark)):
+                with self.subTest(pair=pair):
+                    self.assertEqual(self.judge(*pair), self.REFUSED)
+
+    def test_neg_text_without_brackets_blocks(self) -> None:
+        for line in ("COMMIT: none read-only", "COMMIT: none, report-only", "COMMIT: none yet",
+                     "COMMIT: none; PUSHED: no", "COMMIT: none.", "COMMIT: none ",
+                     "COMMIT: none(read-only)", "COMMIT: none  (read-only)", "COMMIT: none\t(read-only)",
+                     "COMMIT: none [read-only]", "COMMIT: none (read-only", "COMMIT: none read-only)",
+                     "COMMIT: none (read-only).", "COMMIT: none (read-only) ",
+                     "COMMIT: none (read-only) (T1)", "COMMIT: none (read (only))",
+                     "COMMIT: none ()", "COMMIT: none ( )", "COMMIT: none (read\u2028only)",
+                     "COMMIT:  none (read-only)", "COMMIT: None (read-only)",
+                     "COMMIT: NONE (read-only)"):
+            with self.subTest(line=line):
+                self.assertEqual(self.judge(line), self.REFUSED)
+        # another case of the label is not a COMMIT line at all
+        self.assertEqual(self.judge("Commit: none (read-only)"), self.REFUSED)
+
+    def test_neg_overlong_remark_blocks(self) -> None:
+        for size in (201, 5000):
+            with self.subTest(size=size):
+                self.assertEqual(self.judge("COMMIT: none (" + "x" * (size - 2) + ")"), self.REFUSED)
 
 
 class N6ShadowSnapTests(unittest.TestCase):
