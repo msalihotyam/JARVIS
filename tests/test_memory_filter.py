@@ -339,6 +339,15 @@ REFUSED_SINCE_E5PROOF1 = (
     ("1:05 32 123 45 67", True, True),
     ("09 00 18 30 2026", False, True),
     ("00:30 - 01:45 - 02:15", False, True),
+    # E5PROOF1FIX4: values that are multiples of five are no excuse after 00 and a
+    # country code or after 0 5xx; both rows were stored until then
+    ("0 550 10 20 500", True, False),
+    ("0020 0040 0060 0080 0100", True, False),
+    # E5PROOF1FIX4: named by the series decision (CDX-E5PROOF1FIX3 F8, F9)
+    ("46.23.45.67:22", False, True),
+    ("45.33.32.156:22", False, True),
+    ("Hesap 550.000 / 1250", True, True),
+    ("Toplam 532.000 / 12 50", True, True),
 )
 
 # E5PROOF1FIX2 F3: Turkish groupings; every gap is filled with every GROUP_GAPS entry.
@@ -394,7 +403,67 @@ JOINED_PHONES = (
     "+ 49 151 23456789",
     "902123456789dan",
     "05 32 1234567,05 33 1234568",
+    # E5PROOF1FIX4 F2: brackets are signs like any other, also right after the "+"
+    "+(49) 151 23456789",
+    "+ (49) 151 23456789",
+    "+(45) 2012 3456",
+    "+(33) 6 12 34 56 78",
+    "+( 49 ) 151 23456789",
+    "+(49)(151)23456789",
+    "+((49) 151) 23456789",
+    "(+(49)) 151-234-56789",
+    "+(20) 10 2012 3456",
+    "Tel+(49) 151 23456789",
+    "Daire 5 +(49) 151 23456789",
+    "00 (45) 2012 3456",
+    "(+45) 12.34.56.78",
+    "+(45) 12.34.56.78",
+    "(+298) 21.12.34",
+    "+(45) 21 12 2034",
+    "+(45) 2012 1530",
+    "+(1) 2025 550143",
+    "2.+(49) 151 23456789",
+    # refused before the brackets were read as separators, and still refused
+    "GSM+: 0532 1234 567",
+    "Mail + (0532) 1234 567",
+    "WhatsApp+ (0212) 3456 789",
+    "+(0532) 1234 567",
+    "+(0045) 2012 3456",
+    "Daire 5 + (90) 212 34 56 789",
+    "2.+(90) 212 34 56 789",
+    # E5PROOF1FIX4 F4: a dialled number may be made of multiples of five
+    "00 45 70 10 20 30",
+    "0045 70 10 20 30",
+    "00 (45) 70-10-20-30",
+    "+(45) 70 10 20 30",
+    "0 535 25 45 675",
+    "(0) 535 25 45 675",
+    "0535 25 45 675",
+    "0 555 555 55 55",
+    # E5PROOF1FIX4 F7: Faroe Islands and the other codes that were not in the list
+    "00298 212345",
+    "00298212345",
+    "00 298 21 23 45",
+    "+(298) 212345",
+    "00882 16 123456",
+    "00883 5100 1234",
+    "00979 1 2345 678",
 )
+# ITU-T E.164: every country code of one to three digits in use, written out here and
+# not read from the filter, so that a code missing there fails.
+E164_COUNTRY_CODES = """
+1 7 20 27 30 31 32 33 34 36 39 40 41 43 44 45 46 47 48 49 51 52 53 54 55 56 57 58
+60 61 62 63 64 65 66 81 82 84 86 90 91 92 93 94 95 98
+211 212 213 216 218 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235
+236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255 256
+257 258 260 261 262 263 264 265 266 267 268 269 290 291 297 298 299
+350 351 352 353 354 355 356 357 358 359 370 371 372 373 374 375 376 377 378 379 380
+381 382 383 385 386 387 389 420 421 423 500 501 502 503 504 505 506 507 508 509 590
+591 592 593 594 595 596 597 598 599 670 672 673 674 675 676 677 678 679 680 681 682
+683 685 686 687 688 689 690 691 692 800 808 850 852 853 855 856 870 878 880 881 882
+883 886 888 960 961 962 963 964 965 966 967 968 970 971 972 973 974 975 976 977 979
+992 993 994 995 996 998
+""".split()
 WRITTEN_PHONES = (
     "08501234567",
     "0850 1234567",
@@ -416,7 +485,6 @@ NEAR_GROUPED_PHONES = (
     "05.06 100 20 30",
     "22.12.05 32 123 45 67",
     "0 250 10 20 500",
-    "0 550 10 20 500",
     "0 850 100 20 30",
     "0850-123-2026",
     "12:05 32 123 45 67",
@@ -425,7 +493,6 @@ NEAR_GROUPED_PHONES = (
     "0030 1415 1530 1645",
     "MAC 00-60-52-12-34-56",
     "00 20 40 60 80 100",
-    "0020 0040 0060 0080 0100",
     "0.250 12.34 567",
     "0250 10 20 300,50",
     "90 250 500 10 20,5",
@@ -465,6 +532,13 @@ NEAR_GROUPED_PHONES = (
     "+12.5% 10.234",
     "05-10 250 1500",
     "0532 ------ 12 34 567",  # six signs: past the limit of five
+    # E5PROOF1FIX4: a bracket after a "+" that is no dialling sign
+    "C++ (2017) 2020",
+    "C++ (11/14/17/20)",
+    "Google+ (2011-2019)",
+    "12 + (45) 2012 3456",
+    "tolerans +/- 12 500 000",
+    "ISBN 979-8743273565",
 )
 
 
@@ -489,6 +563,19 @@ class CategoryTableTests(unittest.TestCase):
                     self.assertEqual(classify_candidate_text(text).category, "phone")
             with self.subTest(alone=number):
                 self.assertFalse(classify_candidate_text(number).allowed)
+
+    def test_every_country_code_is_refused_after_plus_and_after_00(self):
+        for code in E164_COUNTRY_CODES:
+            for number in (f"+{code} 21234567", f"00{code} 21234567"):
+                for text in (number, f"Ayşe's number is {number} for the delivery."):
+                    with self.subTest(text=text):
+                        # the card or IBAN rule may refuse the digits first
+                        self.assertFalse(classify_candidate_text(text).allowed)
+
+    def test_isbn_with_one_hyphen_is_stored_as_a_subject_key(self):
+        # 979 is a country code and the start of an ISBN
+        key = normalize_memory_subject_key("ISBN 979-8743273565")
+        self.assertTrue(classify_subject_key(key).allowed)
 
     def test_ordinary_content_next_to_the_grouped_phones_is_stored(self):
         for sample in NEAR_GROUPED_PHONES:
@@ -612,7 +699,7 @@ class BoundedRuntimeTests(unittest.TestCase):
 
     def test_joined_phone_pass_is_bounded_at_the_real_length_limit(self):
         # the 100k strings above are refused for their length before any pattern reads them
-        for unit in ("0 ", "0 -- 5 -- ", "00.00.00 ", "+45 -- ", "Tel2:05 "):
+        for unit in ("0 ", "0 -- 25 -- ", "00.00.00 ", "+45 -- ", "Tel2:05 "):
             text = (unit * MAX_CANDIDATE_CHARS)[:MAX_CANDIDATE_CHARS]
             shape = mock.Mock(wraps=memory_filter._JOINED_SHAPE)
             with self.subTest(shape=unit), mock.patch.object(memory_filter, "_JOINED_SHAPE", shape):

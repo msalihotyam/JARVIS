@@ -199,10 +199,11 @@ _PHONE_PATTERNS = (
 # keys with the text classifier too.
 _KEY_MAX = 120  # the length cap of the key normalizer
 _KEY_SHAPE = re.compile(r"[^\W_]+(?:-[^\W_]+)*-?")
+# Every ITU-T E.164 code in use; the test holds the same list written out.
 _COUNTRY_CODE = re.compile(
     r"1|7|2[07]|3[0-469]|4[013-9]|5[1-8]|6[0-6]|8[1246]|9[0-58]"
-    r"|2(?:1[1-368]|[2-6]\d|9[0179])|3[578]\d|42[013]|5[09]\d|6(?:[78]\d|9[0-2])"
-    r"|8(?:[08][08]|5[02356]|7[08]|8[16])|9(?:6[0-8]|7[0-7]|9[2-68])"
+    r"|2(?:1[1-368]|[2-6]\d|9[01789])|3[578]\d|42[013]|5[09]\d|6(?:[78]\d|9[0-2])"
+    r"|8(?:[08][08]|5[02356]|7[08]|8[1236])|9(?:6[0-8]|7[0-79]|9[2-68])"
 )
 # Without a gap after the country code only known mobile ranges are told apart
 # from order, barcode and customer numbers.
@@ -288,7 +289,7 @@ def _key_run_has_phone(run: str, dialled: bool = False) -> bool:
                 break
             if _COMPACT_MOBILE.fullmatch(digits):
                 return True
-        if not _COUNTRY_CODE.fullmatch(code):
+        if not _COUNTRY_CODE.fullmatch(code) or code == "979":  # a key "979-..." is an ISBN
             continue
         rest = groups[start + 1 :]
         if rest[:1] == ["0"]:  # +49 (0)151 ...
@@ -357,6 +358,8 @@ _JOINED_SHAPE = re.compile(
     r"|90[2-589]\d{9}"
     r"|(?:\+|00)(?:" + _COUNTRY_CODE.pattern + r")(?<=\d)\d*"
 )
+# Digits that are dialled: multiples of five are no excuse for them.
+_JOINED_DIALLED = re.compile(r"\+|00(?:" + _COUNTRY_CODE.pattern + r")|05")
 _JOINED_GAP = re.compile(r"[^\w,;+%]{1,5}|_{1,5}|[^\w,;+%]_[^\w,;+%]")
 _LABEL_WITH_DIGIT = re.compile(r"\d(?:[a-f]+|x)$", re.IGNORECASE)  # "9da4b9a", "0x": a hash is no label
 _HEX_TAIL = re.compile(r"[a-f]+(?![^\W\d_])", re.IGNORECASE)  # "0049151234f", not "902123456789dan"
@@ -369,7 +372,10 @@ def _joined_is_ordinary(groups: list[str], gaps: list[str]) -> bool:
     first, second, last = groups[0], groups[1], groups[-1]
     values = groups[1:]
     return (
-        all(int(value) % 5 == 0 and (len(value) < 4 or value[0] == "0") for value in values)  # 0 550 10 20 500
+        (
+            not _JOINED_DIALLED.match("".join(groups))
+            and all(int(value) % 5 == 0 and (len(value) < 4 or value[0] == "0") for value in values)  # 0 250 10 20 500
+        )
         or (len(groups) >= 5 and all(int(a) < int(b) for a, b in zip(groups, values, strict=False)))
         or all(re.fullmatch(r"(?:[01]\d|2[0-3])[0-5]\d", value) for value in values)  # 0030 1412 1533
         # "05.10 250 1500" and "00.30 06.45": a date or time before other values
@@ -396,7 +402,7 @@ def _has_joined_phone(text: str) -> bool:
             continue
         before = text[max(0, start - plus - 20) : start - plus]
         if plus and before.rstrip()[-1:].isdigit():
-            continue
+            continue  # "12 + 45 ..." is a sum
         # "120/90 212 ..." goes on from the number before it; "5/0532 ..." is a door and a mobile number
         if re.search(r"(?<![^\W_])\d+[.,/-]$", before) and not re.fullmatch(r"05\d\d", match[0]):
             continue
@@ -428,12 +434,20 @@ def _has_joined_phone(text: str) -> bool:
     return False
 
 
+# Round brackets at the country code are separators: "+(49) 151 ..." and "(+49) 151 ..." read
+# as "+49 151 ...". In "C++ (2017) 2020" the "+" belongs to the word.
+_BRACKET_AFTER_PLUS = re.compile(r"(?<!\+)(\+\s?)\s?\([\s(]{0,2}(?=\d)")
+_BRACKET_AFTER_COUNTRY = re.compile(r"(\+\s?\d{1,3})\s?\)\s?")
+
+
 def _has_phone(text: str) -> bool:
-    return (
-        any(p.search(text) for p in _PHONE_PATTERNS)
-        or _key_has_foreign_phone(text)
-        or _has_dialled_country(text)
-        or _has_joined_phone(text)
+    bare = _BRACKET_AFTER_COUNTRY.sub(r"\1 ", _BRACKET_AFTER_PLUS.sub(r"\1", text))
+    return any(
+        any(p.search(form) for p in _PHONE_PATTERNS)
+        or _key_has_foreign_phone(form)
+        or _has_dialled_country(form)
+        or _has_joined_phone(form)
+        for form in dict.fromkeys((text, bare))
     )
 
 # --- precise home address ---
