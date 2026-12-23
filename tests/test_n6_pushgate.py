@@ -321,6 +321,7 @@ class PinnedRemoteTests(GateFixture):
     def assert_config_refused(self, text, status="refused"):
         self.assert_not_pushed(self.run_gate(), status, text)
         self.assertNotIn("fetch", [c[0] for c in self.rec.calls])
+        self.assertNotIn("ls-remote", [c[0] for c in self.rec.calls])
 
     def test_neg_any_other_remote_refused(self):
         class Str(str):
@@ -461,7 +462,8 @@ class PinnedRemoteTests(GateFixture):
     def test_neg_unconfirmed_push_is_never_reported_pushed(self):
         def answer(verb, rc, out):
             def git(cwd, *args):
-                if args[0] == verb:
+                # the ls-remote before the push reads the base and is answered truly
+                if args[0] == verb and "push" in [c[0] for c in self.rec.calls]:
                     if rc is None:
                         raise GitUnavailable("timeout")
                     return rc, out
@@ -541,6 +543,114 @@ class PinnedRemoteTests(GateFixture):
         self.assertEqual(self.run_gate().status, "blocked")
         self.assertEqual(self.rec.calls[-1], ("ls-remote", URL, "refs/heads/main"))
 
+    def hidden_change(self, rel):
+        """A commit with ``rel`` between remote main and a new candidate; -> (it, candidate, its key 1)."""
+        hidden = self.commit(rel, "{}\n")
+        sha = self.commit("later.txt", "later\n")
+        name, record = self.key(sha)
+        return hidden, sha, {"approval_name": name, "approval": record}
+
+    # N6PUSHREMOTE1FIX3: a second fetch in the same clone right after the gate's own fetch
+    def test_neg_second_fetch_in_between_hides_no_change(self):
+        for rel, status, text in ((".claude/settings.json", "refused", "manual key 1"),
+                                  ("sub/uv.lock", "blocked", "never-list path")):
+            hidden, _, key = self.hidden_change(rel)
+            self.ok(self.remote, "fetch", "-q", str(self.repo), "+" + hidden + ":refs/heads/other")
+
+            def hook(rec, args):
+                if len(rec.calls) > 1 and rec.calls[-2][0] == "fetch":
+                    self.ok(self.repo, "fetch", "--no-tags", str(self.remote), "refs/heads/other")
+                    rec.second = self.ok(self.repo, "rev-parse", "FETCH_HEAD")
+            with self.subTest(rel):
+                self.rec = Rec(self.offline, hook)
+                self.assert_not_pushed(self.run_gate(**key), status, text)
+                self.assertEqual(self.rec.second, hidden)
+            self.ok(self.repo, "checkout", "-q", "-B", "cand", self.sha)
+
+    def test_neg_fetch_head_content_never_sets_the_base(self):
+        hidden, sha, key = self.hidden_change(".claude/settings.json")
+        for text in (hidden + "\t\tx\n", sha + "\t\tx\n", "", "junk\n", None):
+            def hook(rec, args, text=text):
+                if args[0] != "fetch" and "fetch" in [c[0] for c in rec.calls]:
+                    head = self.repo / ".git" / "FETCH_HEAD"
+                    head.unlink(missing_ok=True)
+                    if text is not None:
+                        head.write_text(text, encoding="utf-8")
+            with self.subTest(text):
+                self.rec = Rec(self.offline, hook)
+                self.assert_not_pushed(self.run_gate(**key), "refused", "manual key 1")
+                self.assertIn(("diff-tree", "-r", "-z", "--raw", "--no-renames", self.base, sha), self.rec.calls)
+
+    def before_push(self, rc, out):
+        """A runner whose first ls-remote answer is this one; an exception is raised."""
+        def git(cwd, *args):
+            if args[0] == "ls-remote" and "push" not in [c[0] for c in self.rec.calls]:
+                if isinstance(rc, Exception):
+                    raise rc
+                return rc, out
+            return self.offline(cwd, *args)
+        return git
+
+    def test_neg_unreadable_base_record_blocks_before_the_push(self):
+        line, other = self.base + "\trefs/heads/main", self.sha + "\trefs/heads/main"
+        tail = self.base + "\trefs/heads/x/refs/heads/main"
+        for rc, out in ((GitUnavailable("timeout"), ""), (1, line), (128, ""), (False, line), (0, line.encode()),
+                        (0, ""), (0, self.base), (0, tail), (0, line + "\n" + line), (0, line + "\n" + other),
+                        (0, other + "\n" + line), (0, line + "\nwarning: x"), (0, "\n" + line), (0, line + "\r"),
+                        (0, line + "^{}"), (0, line.upper()), (0, line[1:]), (0, "FETCH_HEAD\trefs/heads/main")):
+            with self.subTest(rc=repr(rc), out=out):
+                self.rec = Rec(self.before_push(rc, out))
+                verdict = self.run_gate()
+                self.assert_not_pushed(verdict, "blocked")
+                self.assertNotIn("push", verdict.reason)
+                if type(rc) is int and type(out) is str:
+                    self.assertEqual(verdict.reason, "remote main could not be read")
+                self.assertNotIn("merge-base", [c[0] for c in self.rec.calls])
+
+    # the commit ls-remote names must be here after the fetch, and be a commit
+    def test_neg_base_not_available_after_the_fetch_blocks(self):
+        tree = self.ok(self.repo, "rev-parse", self.base + "^{tree}")
+        self.ok(self.repo, "tag", "-a", "-m", "t", "v1", self.base)
+        tag = self.ok(self.repo, "rev-parse", "refs/tags/v1")
+        for name, sha in (("missing", "1" * 40), ("zero", "0" * 40), ("tree", tree), ("tag", tag)):
+            with self.subTest(name):
+                self.rec = Rec(self.before_push(0, sha + "\trefs/heads/main"))
+                self.assert_not_pushed(self.run_gate(), "blocked", "not available after the fetch")
+                self.assertIn("fetch", [c[0] for c in self.rec.calls])
+
+    def test_base_record_among_refs_that_only_end_in_main(self):
+        lines = [f"{self.sha}\trefs/heads/{x}/refs/heads/main" for x in "az"]
+        lines.insert(1, self.base + "\trefs/heads/main")
+        self.rec = Rec(self.before_push(0, "\n".join(lines)))
+        self.assertEqual(self.run_gate(), m.Verdict("pushed", "key 1 and key 2 held", self.sha))
+
+    # race: remote main moves after it was read; the push without --force cannot drop that commit
+    def test_neg_remote_main_moved_after_the_read_is_not_overwritten(self):
+        self.ok(self.repo, "checkout", "-q", "main")
+        moved = self.commit("m.txt", "m\n")
+        self.ok(self.repo, "checkout", "-q", "cand")
+
+        def hook(rec, args):
+            if args[0] == "merge-base":
+                self.ok(self.repo, "push", "-q", str(self.remote), "main:refs/heads/main")
+        self.rec = Rec(self.offline, hook)
+        self.assertEqual(self.run_gate().status, "blocked")
+        self.assertEqual(self.remote_main(), moved)
+
+    # remote main goes back from the hidden commit around the gate's fetch: the whole range is checked
+    def test_neg_remote_main_rewound_around_the_fetch_hides_no_change(self):
+        hidden, sha, key = self.hidden_change(".claude/settings.json")
+        for when in ("fetch", "ls-remote"):
+            self.ok(self.repo, "push", "-q", str(self.remote), hidden + ":refs/heads/main")
+
+            def hook(rec, args, when=when):
+                if args[0] == when:
+                    self.ok(self.remote, "update-ref", "refs/heads/main", self.base)
+            with self.subTest(when):
+                self.rec = Rec(self.offline, hook)
+                self.assert_not_pushed(self.run_gate(**key), "refused", "manual key 1")
+                self.assertIn(("diff-tree", "-r", "-z", "--raw", "--no-renames", self.base, sha), self.rec.calls)
+
     def test_neg_second_push_url_refused(self):
         for origin, text in ((f"url = {URL}\npushurl = {URL}\npushurl = {OTHER}\n", "push URL"),
                              (f"url = {URL}\npushurl = {OTHER}\npushurl = {URL}\n", "push URL"),
@@ -589,6 +699,8 @@ class PinnedRemoteTests(GateFixture):
                                        self.sha + "^{commit}:refs/heads/main"),
                                       ("ls-remote", URL, "refs/heads/main")])  # then only the look at the result
         self.assertIn(("fetch", "--no-tags", URL, "refs/heads/main"), calls)
+        self.assertEqual([c[0] for c in calls if c[0] in ("fetch", "ls-remote")], ["fetch", "ls-remote", "ls-remote"])
+        self.assertFalse(any("FETCH_HEAD" in a for c in calls for a in c))
         self.assertEqual([c[0] for c in calls].count("push"), 1)
         self.assertFalse(any("--force" in a or a.startswith("+") for c in calls for a in c))
 
@@ -601,6 +713,8 @@ class PinnedRemoteTests(GateFixture):
     def test_local_remote_makes_no_config_call(self):
         self.assertEqual(self.run_gate(remote=self.remote).status, "pushed")
         self.assertNotIn("config", [c[0] for c in self.rec.calls])
+        self.assertNotIn("ls-remote", [c[0] for c in self.rec.calls])
+        self.assertIn(("rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"), self.rec.calls)
 
 
 if __name__ == "__main__":

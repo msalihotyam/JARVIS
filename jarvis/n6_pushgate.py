@@ -13,15 +13,16 @@ The push is the last git call that writes to the remote:
 refspec, never a named remote such as origin. ``<remote>`` is an absolute
 local path or exactly ``PINNED_REMOTE`` (N6PUSHREMOTE1); for that URL the git
 config, read before the fetch and again right before the push, must leave it
-the one address origin has and git uses, the push names the sha as
-``<sha>^{commit}`` (git takes a branch or tag named like the sha first) and
-switches off tags and submodules, and after it the remote main must be that
-sha, or the verdict is not "pushed". Every failure before the
-push, exception included, is a refusal or a block and nothing is pushed; a
-failure after it started is a block whose reason names the push. Git runs
-through an injected runner; this module starts no process and reads no file
-or environment. Nothing calls it with the pinned URL yet:
-the conveyor gate stays the only live main push path (R19 rollback clause).
+the one address origin has and git uses, the remote main the checks start from
+is the exact ``ls-remote`` record read after the fetch, never the shared
+FETCH_HEAD, the push names the sha as ``<sha>^{commit}`` (git takes a branch
+or tag named like the sha first) and switches off tags and submodules, and
+after it the remote main must be that sha, or the verdict is not "pushed".
+Every failure before the push, exception included, is a refusal or a block
+and nothing is pushed; a failure after it started is a block whose reason
+names the push. Git runs through an injected runner; this module starts no
+process and reads no file or environment. Nothing calls it with the pinned
+URL yet: the conveyor gate stays the only live main push path (R19 rollback clause).
 """
 # pyright: strict
 
@@ -180,6 +181,25 @@ _CONFIG_KEYS = r"^(remote|url|push)\.|^submodule\.recurse$"
 _FALSE = ("false", "no", "off", "0", "")  # git's own words for a boolean that is off
 
 
+def _main_record(out: str) -> str | None:
+    """The sha of the one exact refs/heads/main record in an ls-remote answer; None on any doubt."""
+    # git also lists refs that only end in that name: they are ignored, any other line is doubt
+    records = [_MAIN_RECORD_RE.fullmatch(line) for line in out.split("\n")]
+    mains = [r[1] for r in records if r and r[2] is None]
+    return mains[0] if None not in records and len(mains) == 1 else None
+
+
+def _pinned_main(git: Git, repo: Path) -> str:
+    """The commit the pinned remote's main names; read after the fetch, which must have brought it here."""
+    rc, out = _run(git, repo, "ls-remote", PINNED_REMOTE, "refs/heads/main")
+    om = _main_record(out) if rc == 0 else None
+    if om is None:
+        raise _block("remote main could not be read")
+    if _run(git, repo, "rev-parse", "--verify", "--quiet", om + "^{commit}") != (0, om):
+        raise _block("remote main commit is not available after the fetch")
+    return om
+
+
 def _confirm_pushed(git: Git, repo: Path, sha: str) -> None:
     """Block unless the pinned remote's main now is ``sha``: git push can exit 0 and send nothing."""
     try:  # not FETCH_HEAD: another fetch in this worktree could write it in between
@@ -188,9 +208,7 @@ def _confirm_pushed(git: Git, repo: Path, sha: str) -> None:
         raise _block("push outcome unknown: remote main could not be read: " + type(exc).__name__) from exc
     if rc != 0:
         raise _block("push outcome unknown: remote main could not be read")
-    # git also lists refs that only end in that name: they are ignored, any other line is doubt
-    records = [_MAIN_RECORD_RE.fullmatch(line) for line in out.split("\n")]
-    if None in records or [r[1] for r in records if r and r[2] is None] != [sha]:
+    if _main_record(out) != sha:
         raise _block("push outcome unknown: remote main does not show the approved commit")
 
 
@@ -257,7 +275,7 @@ def _push_main(git: Git, repo: object, remote: object, candidate: object, approv
         _check_pinned(git, repo)
     if _run(git, repo, "fetch", "--no-tags", str(remote), "refs/heads/main")[0] != 0:
         raise _block("fetch of remote main failed")
-    om = _rev(git, repo, "FETCH_HEAD")
+    om = _pinned_main(git, repo) if pinned else _rev(git, repo, "FETCH_HEAD")
     if om == sha:
         raise _block("candidate is already remote main")
     rc = _run(git, repo, "merge-base", "--is-ancestor", om, sha)[0]
