@@ -183,6 +183,48 @@ class LinkEscapeTests(Base):
         with mock.patch("jarvis.run_spec.os.scandir", side_effect=PermissionError):
             self.refused(typed_ops.GitDiff(path="docs"), "link_escape")
 
+    def stat_fault(self, name, error):
+        """os.stat raises ``error`` for wd\\name only."""
+        real, target = os.stat, os.path.normcase(os.path.join(self.wd, name))
+
+        def fake(p, *args, **kw):
+            if isinstance(p, str) and os.path.normcase(p) == target:
+                raise error
+            return real(p, *args, **kw)
+        return mock.patch("jarvis.run_spec.os.stat", side_effect=fake)
+
+    def test_folder_that_cannot_be_inspected_counts_as_a_link(self):
+        os.makedirs(os.path.join(self.wd, ".git"))
+        os.makedirs(os.path.join(self.wd, "docs"))
+        open(os.path.join(self.wd, "f.txt"), "w").close()
+        self.assertEqual(self.run_fake(typed_ops.GitDiff(path="f.txt"))[0].status, R.DONE)  # control: no fault
+        for name, request in ((".git", typed_ops.GitDiff(path="f.txt")), ("docs", typed_ops.GitDiff(path="docs"))):
+            for error in (PermissionError(13, "denied"), OSError(22, "I/O"), ValueError("bad path")):
+                with self.subTest(name=name, error=error), self.stat_fault(name, error):
+                    self.refused(request, "link_escape")
+
+    def test_nothing_below_a_missing_path_or_a_plain_file(self):
+        file = os.path.join(self.wd, "f.txt")
+        open(file, "w").close()
+        self.assertIs(R._link_below(file), False)
+        self.assertIs(R._link_below(os.path.join(self.wd, "missing")), False)
+        os.makedirs(os.path.join(self.wd, "docs"))
+        for error in (FileNotFoundError(2, "gone"), NotADirectoryError(20, "file above")):
+            with self.subTest(error=error), self.stat_fault("docs", error):
+                self.assertIs(R._link_below(os.path.join(self.wd, "docs")), False)
+
+    def test_folder_on_the_way_that_cannot_be_opened_counts_as_a_link(self):
+        inner = os.path.join(self.wd, "docs", "inner")
+        os.makedirs(inner)
+        real = os.scandir
+        for error in (PermissionError(13, "denied"), ValueError("bad path")):
+            def fake(p, error=error):
+                if os.path.normcase(p) == os.path.normcase(inner):
+                    raise error
+                return real(p)
+            with self.subTest(error=error), mock.patch("jarvis.run_spec.os.scandir", side_effect=fake):
+                self.assertIs(R._link_below(os.path.join(self.wd, "docs")), True)
+
     def test_missing_is_junction_fails_closed(self):
         class Entry:  # a plain file as os.DirEntry shows it on Python 3.11
             name, path = "a.txt", os.path.join(self.wd, "docs", "a.txt")
@@ -306,6 +348,16 @@ class OutcomeTests(Base):
         result, _ = self.run_fake(typed_ops.GitStatus(), child)
         self.assertEqual((result.status, result.reason), (R.UNKNOWN, "lost_child"))
         self.assertEqual(child.kills, 1)
+
+    def test_collect_itself_returns_unknown_when_no_reader_was_made(self):
+        def no_clock():
+            raise RuntimeError("clock")
+        no_pipe = FakeChild()
+        del no_pipe.stderr
+        for name, child, clock in (("clock", FakeChild(), no_clock), ("pipe", no_pipe, lambda: 0.0)):
+            with self.subTest(name):  # called directly: _launch would turn a raise into the same result
+                self.assertEqual(R._collect(child, 1, 10, clock), R.Result(R.UNKNOWN, "lost_child"))
+                self.assertEqual(child.kills, 1)
 
     def test_output_is_capped(self):
         result, _ = self.run_fake(typed_ops.GitStatus(), FakeChild(out=b"x" * 50), out_cap=10)

@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
 import time
 from collections.abc import Callable
@@ -220,9 +221,16 @@ def _resolved(request: Any, workdir: str, trusted: dict,
 
 
 def _link_below(top: str) -> bool:
-    """True when a link or junction sits anywhere below the folder ``top``; an unreadable folder counts."""
+    """True when a link or junction sits anywhere below ``top``; what cannot be looked at counts."""
     # shortcut: walks the whole tree per Git op, fine for a work folder; cache if git ops get frequent.
-    stack = [top] if os.path.isdir(top) else []
+    try:
+        if not stat.S_ISDIR(os.stat(top).st_mode):
+            return False
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):  # not os.path.isdir: it answers False for a folder it cannot inspect
+        return True
+    stack = [top]
     while stack:
         try:
             with os.scandir(stack.pop()) as entries:
@@ -231,7 +239,7 @@ def _link_below(top: str) -> bool:
                         return True
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
-        except (OSError, AttributeError):  # Python 3.11 has no is_junction: unknown counts as a link
+        except (OSError, ValueError, AttributeError):  # Python 3.11 has no is_junction: unknown counts as a link
             return True
     return False
 
