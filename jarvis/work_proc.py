@@ -66,17 +66,30 @@ def _parts_ok(pairs):
     """Both parts are given and name the places job_sources.WorkRuns uses in the state folder.
 
     A run id has no dot, so <job>.snap.json is never a lease file (<run>.json). The ledger can have any
-    name, so it is compared as the real file."""
+    name, so the files themselves are compared."""
     folder, job, snapshot = Path(pairs["--state"]) / "work_runs", pairs["--job"], pairs.get("--snapshot")
     if not folder.is_absolute() or pairs.get("--inbox") != str(folder):
         return False  # work_inbox refuses a relative folder: the corrections would be lost without a word
     if not _RUN_ID.fullmatch(job) or snapshot != str(folder / f"{job}.snap.json"):
         return False  # a job id may have ":" or ".", a file name here may not (job_sources.snapshot_path)
-    return _real(snapshot) != _real(pairs["--db"])
+    return not _same_file(snapshot, pairs["--db"])
 
 
-def _real(path):
-    return os.path.normcase(os.path.realpath(path))
+def _same_file(one, other):
+    """True when both paths open one file, also when that cannot be told.
+
+    The path text is not enough: realpath keeps a \\\\?\\ prefix and a UNC share, and a hard link has its own
+    name. Two equal texts are one file even when it is not there yet. Path comes first because _work opens
+    the ledger as a Path: it turns "/" and "\\.\\" after a \\\\?\\ prefix into a name that opens, samefile does not."""
+    one, other = str(Path(one)), str(Path(other))
+    if os.path.normcase(os.path.realpath(one)) == os.path.normcase(os.path.realpath(other)):
+        return True
+    try:
+        return os.path.samefile(one, other)
+    except FileNotFoundError:
+        return False  # one of them is not there: no snapshot yet, or no ledger (_work ends with no_db)
+    except (OSError, ValueError):
+        return True
 
 
 def _report(path, end, runs):
