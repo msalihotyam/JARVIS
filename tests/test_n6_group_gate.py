@@ -1943,5 +1943,288 @@ class E8StartTests(unittest.TestCase):
                     self.assertEqual(ask("R26", mixed), n6_takeover.Takeover(False, "gate_malformed"))
 
 
+class E8PendingTests(unittest.TestCase):
+    """N6E8PEND1: a slice that N6 ran and that has no pair of rows is waiting, handed over, or a gap that refuses."""
+
+    GAP = "N6-run slice without a KPI row: "
+    LATE = "N6-run slice waiting for its last review for more than 24 hours: "
+    BLIND = "waiting and handed-over slices cannot be looked up: "
+    SOON = T0 + timedelta(hours=1)
+    DONE = {"finished": True, "status": "PASS"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.events = self.tmp / "events.jsonl"
+        self.lanes = self.tmp / "lanes.json"
+        self.waiting = []
+
+    def conveyor(self, *events, **lanes):
+        """The conveyor's files: s00..s19 passed with nothing chained, ``lanes`` over them, and the event lines."""
+        states = {**{i: self.DONE for i in IDS[:20]}, **lanes}
+        self.lanes.write_text(json.dumps(states), encoding="utf-8")
+        (self.tmp / "backlog.json").write_text(
+            json.dumps({"slices": [{"id": i, "chain": []} for i in states]}), encoding="utf-8")
+        self.events.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+    @staticmethod
+    def handed(src, heir):
+        return {"event": "chain", "src": src, "step": "REBASE", "id": heir}
+
+    @staticmethod
+    def review(src):
+        return {"event": "chain", "src": src, "step": "CLREV", "id": f"CLREV-{src}"}
+
+    def reading(self, kpi, limited, now=SOON, events=True):
+        self.waiting = []
+        made = gate.e8_readings(kpi, limited, T0, self.lanes, self.events if events else None, now, self.waiting)
+        self.assertTrue(all(r == made["R17R18"] for r in made.values()))
+        return made["R17R18"]
+
+    def refused(self, *args, **more):
+        """(what the reading refuses, the slices it calls waiting)"""
+        return self.reading(*args, **more)["refused"], self.waiting
+
+    # -- negatives -----------------------------------------------------------------------------------
+
+    def test_ended_slice_without_rows_refuses(self):
+        for name, state in (("pass", self.DONE), ("block", {"finished": True, "status": "BLOCKED"})):
+            with self.subTest(name):
+                self.conveyor(s10=state)
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+
+    def test_waiting_slice_older_than_a_day_refuses(self):
+        self.conveyor(self.review("s10"), s11={"status": "RUNNING"})
+        day = T0 + timedelta(hours=24)
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:12]), day), ([], ["s10", "s11"]))  # the day itself waits
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:12]), day + timedelta(microseconds=1)),
+                         ([self.LATE + "s10 (24.0 hours) s11 (24.0 hours)"], []))
+        # the last run counts, in whatever order the runs come
+        for limited in ([*runs(IDS[:11]), *runs(["s10"], self.SOON)], [*runs(["s10"], self.SOON), *runs(IDS[:11])]):
+            self.assertEqual(self.refused(kpi_rows(10), limited, day + timedelta(minutes=30)), ([], ["s10"]))
+            self.assertEqual(self.refused(kpi_rows(10), limited, day + timedelta(hours=2)),
+                             ([self.LATE + "s10 (25.0 hours)"], []))
+
+    def test_run_that_ended_after_now_refuses(self):
+        self.conveyor(self.review("s10"))
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11]), T0), ([], ["s10"]))
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11]), T0 - timedelta(microseconds=1)),
+                         ([self.GAP + "s10"], []))
+        made = gate.e8_readings(kpi_rows(10), runs(IDS[:11]), T0, self.lanes, self.events)["R17R18"]
+        self.assertEqual(made["refused"], [self.GAP + "s10"])  # no now: nothing waits
+
+    def test_heir_without_rows_refuses(self):
+        ended = {"heir ended": {"h1": self.DONE}, "heir blocked": {"h1": {"finished": True, "status": "DROPPED"}},
+                 "heir not judged": {"h1": {"finished": True, "status": "GREEN"}}, "heir unknown": {}}
+        for name, lanes in ended.items():
+            with self.subTest(name):
+                self.conveyor(self.handed("s10", "h1"), **lanes)
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+        # half a pair and a replayed one are no pair
+        pair = [dataclasses.replace(r, slice_id="h1") for r in kpi_rows(1)]
+        for some in (pair[:1], pair[1:], [pair[0], dataclasses.replace(pair[1], origin="replay")]):
+            with self.subTest(rows=[r.source for r in some]):
+                self.conveyor(self.handed("s10", "h1"), h1=self.DONE)
+                self.assertEqual(self.refused([*kpi_rows(10), *some], runs(IDS[:11])), ([self.GAP + "s10"], []))
+
+    def test_handover_circle_refuses(self):
+        self.conveyor(self.handed("s10", "h1"), self.handed("h1", "s10"), h1=self.DONE)
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+        pair = [dataclasses.replace(r, slice_id="h1") for r in kpi_rows(1)]  # a pair inside the circle is no cover
+        self.assertEqual(self.refused([*kpi_rows(10), *pair], runs(IDS[:11])), ([self.GAP + "s10"], []))
+        self.conveyor(self.handed("s10", "s10"))
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+
+    def test_more_than_ten_handovers_refuse(self):
+        for steps, want in ((10, []), (11, [self.GAP + "s10"])):
+            with self.subTest(steps):
+                chain = ["s10", *(f"h{i}" for i in range(steps))]
+                self.conveyor(*map(self.handed, chain, chain[1:]), **{h: self.DONE for h in chain})
+                pair = [dataclasses.replace(r, slice_id=chain[-1]) for r in kpi_rows(1)]
+                self.assertEqual(self.refused([*kpi_rows(10), *pair], runs(IDS[:11])), (want, []))
+
+    def test_status_not_judged_refuses(self):
+        for status in ("GREEN", "INTEGRATED", "DEAD", "MISSING", "chained check x pending", "handed to s00"):
+            with self.subTest(status=status):
+                self.conveyor(s10={"finished": True, "status": status})
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+        for status in (None, 7, []):  # no lane state at all: the count of defects refuses too, as before
+            with self.subTest(status=status):
+                self.conveyor(s10={"finished": True, "status": status})
+                refused, waiting = self.refused(kpi_rows(10), runs(IDS[:11]))
+                self.assertEqual((len(refused), refused[-1], waiting), (2, self.GAP + "s10", []))
+
+    def test_blocked_check_that_reads_like_pending_refuses(self):
+        # the verdict is block, only its words end like those of a pending check
+        landed = {"event": "chain", "src": "s10", "step": "TRAIN-LANDED", "id": "INT-TRAIN1"}
+        self.conveyor(landed, **{"INT-TRAIN1": {"finished": True, "status": "x pending"}})
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+
+    def test_unreadable_events_refuse_every_gap(self):
+        def broken(name, change):
+            with self.subTest(name):
+                self.conveyor(self.review("s10"), self.handed("s11", "s00"))
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:12])), ([], ["s10"]))
+                change()
+                refused, waiting = self.refused(kpi_rows(10), runs(IDS[:12]))
+                self.assertEqual((refused[1:], waiting), ([self.GAP + "s10 s11"], []))
+                self.assertTrue(refused[0].startswith(self.BLIND), refused[0][:80])
+                return refused[0].removeprefix(self.BLIND)
+
+        def write(data, path=None):
+            return lambda: (path or self.events).write_bytes(data)
+
+        backlog = self.tmp / "backlog.json"
+        self.assertEqual(broken("no event log", self.events.unlink), "events.jsonl is not there")
+        self.assertEqual(broken("no slices", backlog.unlink), "backlog.json does not read: backlog.json is not there")
+        broken("slices are no JSON", write(b"{", backlog))
+        broken("half a line", write(b'{"event": "chain"'))
+        broken("no JSON", write(b"x\n"))
+        broken("no object", write(b"[]\n"))
+        broken("no utf-8", write(b"\xff\n"))
+        broken("no utf-8 inside a text", write(b'{"event": "note", "text": "\xff"}\n'))
+        broken("only NUL", write(b"\0\0"))
+        broken("nested too deep", write(b"[" * 200_000 + b"\n"))
+        broken("autopilot is no JSON", write(b"{", self.tmp / "autopilot.json"))
+        (self.tmp / "autopilot.json").unlink()
+        broken("a directory", lambda: (self.events.unlink(), self.events.mkdir()))
+
+    def test_event_with_odd_cells_is_no_handover(self):
+        # it reads, but it hands nothing over: both slices are ended without rows
+        self.conveyor({"event": "chain", "src": "s10", "step": ["REBASE"], "id": "s00"},
+                      {"event": "chain", "src": ["s11"], "step": "FIX", "id": "s00"})
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:12])), ([self.GAP + "s10 s11"], []))
+
+    def test_unreadable_events_refuse_without_a_gap_too(self):
+        self.conveyor()
+        self.events.unlink()
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:10])), ([self.BLIND + "events.jsonl is not there"], []))
+
+    def test_event_log_over_the_cap_refuses(self):
+        self.conveyor(self.review("s10"), self.review("s10"))
+        size = max(p.stat().st_size for p in self.tmp.iterdir())
+        with mock.patch.object(gate, "MAX_EVENTS_BYTES", size):
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
+        with self.events.open("ab") as handle:
+            handle.write(b"\n" * (size + 1 - self.events.stat().st_size))
+        with mock.patch.object(gate, "MAX_EVENTS_BYTES", size):
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])),
+                             ([f"{self.BLIND}events.jsonl: over the {size} byte cap", self.GAP + "s10"], []))
+        self.assertEqual(gate.MAX_EVENTS_BYTES, 64 * 1024 * 1024)
+
+    def test_event_log_on_the_network_is_not_read(self):
+        self.conveyor(self.review("s10"))
+        self.events = Path("//host/share/events.jsonl")
+        with mock.patch.object(gate.os.path, "realpath", wraps=os.path.realpath) as asked:
+            refused, waiting = self.refused(kpi_rows(10), runs(IDS[:11]))
+        self.assertEqual({Path(call.args[0]) for call in asked.call_args_list}, {self.lanes})
+        self.assertIn("a UNC, extended-length or device path; not read", refused[0])
+        self.assertEqual((refused[-1], waiting), (self.GAP + "s10", []))
+
+    def test_without_the_event_log_every_gap_refuses(self):
+        self.conveyor(self.review("s10"), self.handed("s11", "s00"))
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:12]), events=False), ([self.GAP + "s10 s11"], []))
+
+    def test_false_pass_of_an_heir_is_seen(self):
+        bad = [dataclasses.replace(r, slice_id="h1", post_accept_defects=1, security_incidents=2) if r.source == "n6"
+               else dataclasses.replace(r, slice_id="h1") for r in kpi_rows(1)]
+        kpi = [*kpi_rows(11), *bad]
+        lanes = {"h1": self.DONE, "h2": self.DONE}
+        # s11 has no rows, s10 has its own pair: the heir's row is read for both, also one on the way to a later heir,
+        # and also when the heir has the n6 row alone
+        for name, src, rows_, events in (("covered", "s11", kpi, [self.handed("s11", "h1")]),
+                                         ("own pair", "s10", kpi, [self.handed("s10", "h1")]),
+                                         ("on the way", "s11", kpi, [self.handed("s11", "h1"), self.handed("h1", "h2")]),
+                                         ("n6 row alone", "s11", kpi[:-2] + kpi[-1:], [self.handed("s11", "h1")])):
+            with self.subTest(name):
+                self.conveyor(*events, **lanes)
+                got = self.reading(rows_, runs([*IDS[:10], src]))
+                self.assertEqual((got["false_pass"], got["security"]), (["h1"], 2))
+        self.conveyor(**lanes)  # nobody's heir: not read
+        got = self.reading(kpi, runs(IDS[:11]))
+        self.assertEqual((got["false_pass"], got["security"]), ([], 0))
+
+    def test_defect_of_an_heir_after_its_row_is_a_false_pass(self):
+        pair = [dataclasses.replace(r, slice_id="h1") for r in kpi_rows(1)]
+        self.conveyor(self.handed("s10", "h1"), h1=self.DONE, h1FIX1=self.DONE)
+        self.assertEqual(self.reading([*kpi_rows(10), *pair], runs(IDS[:11]))["false_pass"], ["h1"])
+
+    def test_ten_slices_are_still_needed(self):
+        self.conveyor(self.review("s09"), self.handed("s10", "s00"))
+        got = self.reading(kpi_rows(9), runs(IDS[:11]))
+        self.assertEqual((got["slices"], got["refused"], self.waiting), (9, [], ["s09"]))
+        shadow, _, drills, done = inputs()
+        for n, want in ((9, (gate.NOT_READY, ["9 paired slices, needs 10"])), (10, (gate.READY, []))):
+            self.conveyor(self.review("s11"), self.handed("s12", "s00"))
+            got = self.reading(kpi_rows(n), runs([*IDS[:n], "s11", "s12"]))
+            verdict = check(shadow, {"R17R18": got}, drills, done)["R17R18"]
+            self.assertEqual(verdict[0], want[0])
+            self.assertEqual(len(verdict[1]), len(want[1]), verdict[1])
+
+    # -- what no longer refuses ------------------------------------------------------------------------
+
+    def test_waiting_slice_is_named_and_not_counted(self):
+        self.conveyor(self.review("s10"), s11={"status": "RUNNING"})
+        got = self.reading(kpi_rows(10), runs(IDS[:12]))
+        self.assertEqual((got["slices"], got["refused"], self.waiting), (10, [], ["s10", "s11"]))
+        self.assertEqual(got, {**self.reading(kpi_rows(10), runs(IDS[:10]))})  # nothing else in the reading moves
+        # a half pair does not count either, and its n6 row is still read
+        half = dataclasses.replace(kpi_rows(1)[1], slice_id="s10", security_incidents=1)
+        got = self.reading([*kpi_rows(10), half], runs(IDS[:12]))
+        self.assertEqual((got["slices"], got["security"], self.waiting), (10, 1, ["s10", "s11"]))
+
+    def test_handed_slice_is_covered_by_its_heir_once(self):
+        pair = [dataclasses.replace(r, slice_id="h2") for r in kpi_rows(1)]
+        # s10 and s11 go to one heir, s12 to a slice that N6 ran itself
+        self.conveyor(self.handed("s10", "h1"), self.handed("h1", "h2"), self.handed("s11", "h2"),
+                      self.handed("s12", "s00"), h1=self.DONE, h2=self.DONE)
+        got = self.reading([*kpi_rows(9), *pair], runs([*IDS[:9], "s10", "s11", "s12"]))
+        self.assertEqual((got["slices"], got["refused"], self.waiting), (10, [], []))
+        got = self.reading([*kpi_rows(9), *pair], runs([*IDS[:9], "s10", "h2"]))  # the heir is an N6-run slice too
+        self.assertEqual((got["slices"], got["refused"]), (10, []))
+
+    def test_slice_waits_with_its_heir(self):
+        self.conveyor(self.handed("s10", "h1"), self.review("h1"), h1=self.DONE)
+        late = T0 + timedelta(hours=25)
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11]), late), ([self.LATE + "s10 (25.0 hours)"], []))
+        limited = [*runs(IDS[:11]), *runs(["h1"], self.SOON)]  # N6 ran the heir later: that run is the one that waits
+        self.assertEqual(self.refused(kpi_rows(10), limited, late), ([], ["h1", "s10"]))
+
+    def test_measures_of_the_heir_are_judged(self):
+        slow = [dataclasses.replace(r, slice_id="h1", finish_seconds=9000.0 if r.source == "n6" else 60.0)
+                for r in kpi_rows(1)]
+        self.conveyor(self.handed("s10", "h1"), h1=self.DONE)
+        self.assertEqual(self.reading([*kpi_rows(9), *slow], runs([*IDS[:9], "s10"]))["worse"], ["finish_seconds"])
+
+    def test_cli_names_the_waiting_slices_on_stderr(self):
+        shadow, _, drills, done = inputs()
+        payload, db = self.tmp / "in.json", make_db(self.tmp / "kpi.db", kpi_rows(10))
+        payload.write_text(json.dumps({"shadow": shadow, "drills": drills, "taken_over": done}), encoding="utf-8")
+        for event in [*runs(["s10", "s11"], NOW - timedelta(hours=2)), *runs(["s12"])]:
+            record_limited(db, event)
+        self.conveyor(self.review("s10"), s11={"status": "RUNNING"}, s12=self.DONE)
+
+        def cli(*more):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = gate.main(["--input", str(payload), "--kpi-db", str(db), "--e8-start", str(START_FILE),
+                                  "--lanes", str(self.lanes), *more])
+            self.assertEqual(code, 0)
+            return out.getvalue(), err.getvalue()
+
+        log = ("--events", str(self.events))
+        out, err = cli()
+        self.assertIn(f"R17R18: NOT_READY\n  REASON: {self.GAP}s10 s11 s12\n", out)
+        self.assertNotIn("waiting", err)
+        self.assertIn(f"R17R18: NOT_READY\n  REASON: {self.GAP}s12\n", cli(*log)[0])
+        self.conveyor(self.review("s10"), self.handed("s12", "s00"), s11={"status": "RUNNING"})
+        out, err = cli(*log)
+        self.assertIn("R17R18: READY\n", out)
+        self.assertNotIn("INFO", out)
+        self.assertEqual(err.split("\n")[1:], ["INFO: 2 N6-run slices waiting for its last review: s10 s11", ""])
+
+
 if __name__ == "__main__":
     unittest.main()
