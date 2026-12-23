@@ -555,5 +555,142 @@ class RedUnitLineTests(unittest.TestCase):
                          sorted(line for line in lines if "FAILED" in line), text)
 
 
+class CiPinsTest(unittest.TestCase):
+    """XLSXCI1: every job that installs the pins gets the same three exact versions, in one pip command."""
+
+    PINS = ["PySide6==6.11.2", "openpyxl==3.1.5", "et_xmlfile==2.0.0"]
+    INSTALL = "run: python -m pip install -r build/ci-pins.txt"
+    INSTALL_STEP = "      - name: Install PySide6, openpyxl and et_xmlfile"
+    #: job -> its keys, its `if:` lines, its checkout depth, its shell and the two lines that write the pins.
+    PWSH = ("pwsh", "New-Item -ItemType Directory -Force build | Out-Null",  # Set-Content writes one item per line
+            "Set-Content -Encoding utf8 build/ci-pins.txt " + ", ".join(f'"{pin}"' for pin in PINS))
+    BASH = ("bash", "mkdir -p build", "printf '" + "\\n".join(PINS) + "\\n' > build/ci-pins.txt")
+    JOBS = {
+        "shard": ("name runs-on timeout-minutes strategy env steps", [], 0, *PWSH),
+        "aggregate": ("name needs if runs-on timeout-minutes env steps", ["if: always()"], 1, *PWSH),
+        "os-shadow": ("name runs-on continue-on-error timeout-minutes permissions env steps", [], 0, *BASH),
+    }
+
+    @staticmethod
+    def jobs():
+        parts = re.split(r"^  ([\w-]+):\n", WorkflowArtifactNameTest.TEXT.split("\njobs:\n", 1)[1], flags=re.MULTILINE)
+        return dict(zip(parts[1::2], parts[2::2]))
+
+    @staticmethod
+    def pip_lines(job):
+        """Every whole line that names pip in any spelling, comments left out: nothing is matched by its form."""
+        lines = [line.strip(" ") for line in job.split("\n")]  # a no-break space or form feed stays and is seen
+        return [line for line in lines if "pip" in line.lower() and not line.startswith("#")]
+
+    def test_ci_installs_the_exact_openpyxl_pin(self):
+        self.check_top(WorkflowArtifactNameTest.TEXT)
+        jobs = self.jobs()
+        self.assertEqual(list(jobs), ["shard", "aggregate", "types", "os-shadow"])
+        self.assertNotIn("ci-pins", jobs.pop("types"))  # runs no test, installs only its type checker
+        for name, job in jobs.items():
+            with self.subTest(name):
+                self.check_job(name, job)
+
+    def check_top(self, text):
+        """No workflow-wide `env:` (PIP_DRY_RUN) or `defaults:` (working-directory) can change the install."""
+        self.assertEqual(re.findall(r"^[^\s#][^:\n]*", text, re.MULTILINE),
+                         ["name", "on", "permissions", "concurrency", "jobs"])
+
+    def check_job(self, name, job):
+        """XLSXCI1FIX2: every line from the job's env to the install, comments left out, so no variable, condition,
+        step or line can be added there; after it no line may name the pins file or pip."""
+        keys, conditions, depth, shell, folder, write = self.JOBS[name]
+        lines = [line.rstrip(" ") for line in job.split("\n") if line.strip(" ") and not line.strip().startswith("#")]
+        self.assertEqual(re.findall(r"^    ([^\s:]+)", "\n".join(lines), re.MULTILINE), keys.split())
+        self.assertEqual([line.strip() for line in lines if re.match(r" {4}if\b", line)], conditions)
+        start = lines.index("    env:")
+        expected = [
+            "    env:",
+            '      PYTHONUTF8: "1"',
+            "    steps:",
+            "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "        with:",
+            f"          fetch-depth: {depth}",
+            "          persist-credentials: false",
+            "      - name: Pin the dependencies",
+            f"        shell: {shell}",
+            "        run: |",
+            f"          {folder}",
+            f"          {write}",
+            "      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+            "        with:",
+            '          python-version: "3.13"',
+            "          cache: pip",
+            "          cache-dependency-path: build/ci-pins.txt",
+            self.INSTALL_STEP,
+            f"        shell: {shell}",
+            f"        {self.INSTALL}",
+        ]
+        self.assertEqual(lines[start:start + len(expected)], expected)
+        self.assertRegex(lines[start + len(expected)], r"^      - ")  # the install step ends there
+        self.assertEqual([line.strip() for line in lines if "ci-pins" in line.lower()],
+                         [write, "cache-dependency-path: build/ci-pins.txt", self.INSTALL])
+        self.assertEqual(self.pip_lines(job), ["cache: pip", self.INSTALL])
+
+    def test_neg_any_change_to_the_pins_or_their_install_is_seen(self):
+        pin_step = "      - name: Pin the dependencies\n"
+        install, run = f"{self.INSTALL_STEP}\n", f"        {self.INSTALL}\n"
+        jobs = self.jobs()
+        for name in self.JOBS:
+            write = f"          {self.JOBS[name][-1]}\n"
+            changes = [
+                (install, install + "        if: false\n"),
+                (install, install + '        "if": false\n'),
+                (install, install + "        continue-on-error: true\n"),
+                (run, run + "        if: false\n"),
+                (run, run + "        continue-on-error: true\n"),
+                (run, ""),
+                (pin_step, pin_step + "        if: false\n"),
+                (install, "      - run: echo openpyxl > build/ci-pins.txt\n\n" + install),
+                (install, "      - run: echo openpyxl > build/ci-p*.txt\n\n" + install),
+                (install, "      - uses: ./.github/actions/other\n\n" + install),
+                (write, write + "          echo openpyxl >> build/ci-p*.txt\n"),
+                (write, write.replace("openpyxl==3.1.5", "openpyxl==3.1.4")),
+                (write, write.replace("et_xmlfile==2.0.0", "et_xmlfile")),
+                (run, run + "\n      - run: echo openpyxl > build/CI-PINS.txt\n"),
+                (run, run + "\n      - run: python -m pip uninstall -y openpyxl\n"),
+                (write, write.replace("\n", "\u00a0\n")),
+                (write, write.replace("\n", "\f\n")),
+                (run, run.replace("\n", "\u00a0\n")),
+                ("    steps:\n", '      PIP_DRY_RUN: "1"\n    steps:\n'),
+                ("    steps:\n", "    if: false\n    steps:\n"),
+                ("    steps:\n", "    defaults:\n      run:\n        working-directory: x\n    steps:\n"),
+            ]
+            if name == "aggregate":
+                changes.append(("    if: always()\n    runs-on", "    if: false\n    runs-on"))
+            for old, new in changes:
+                with self.subTest(name, new=new[-80:]):
+                    self.assertEqual(jobs[name].count(old), 1)
+                    self.assertNotEqual(old, new)
+                    with self.assertRaises(AssertionError):
+                        self.check_job(name, jobs[name].replace(old, new))
+
+    def test_neg_a_new_top_level_key_is_seen(self):
+        text = WorkflowArtifactNameTest.TEXT
+        for block in ('env:\n  PIP_DRY_RUN: "1"\n', "defaults:\n  run:\n    working-directory: x\n",
+                      "defaults: {run: {working-directory: x}}\n", '"env": {PIP_TARGET: x}\n'):
+            for changed in (text.replace("\njobs:\n", f"\n{block}\njobs:\n"), text + block):
+                with self.subTest(block, at_end=changed.endswith(block)):
+                    self.assertIn(block, changed)
+                    with self.assertRaises(AssertionError):
+                        self.check_top(changed)
+
+    def test_neg_any_other_pip_line_is_seen(self):
+        self.assertEqual(self.pip_lines(f"  # its own pip cache\n  cache: pip\n  {self.INSTALL}\n"),
+                         ["cache: pip", self.INSTALL])
+        for line in ("run: echo python -m pip install -r build/ci-pins.txt", "python -m pip  install x",
+                     "python -m  pip install x", "pip\tinstall x", "pip3 install x", "pip.exe install x",
+                     "python -m pip --quiet install x", "PIP INSTALL x", "python -m pip install \\",
+                     self.INSTALL + " x", self.INSTALL + " || true"):
+            with self.subTest(line):
+                self.assertEqual(self.pip_lines(f"  cache: pip\n  {self.INSTALL}\n  {line}\n"),
+                                 ["cache: pip", self.INSTALL, line])
+
+
 if __name__ == "__main__":
     unittest.main()

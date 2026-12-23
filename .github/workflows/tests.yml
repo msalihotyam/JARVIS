@@ -56,12 +56,13 @@ jobs:
 
       # CICOLLECT1: the exact pin list, the one input of the pip cache key and
       # of the install. build/ is gitignored, so the tested tree is unchanged.
-      # The suite needs exactly PySide6 (same version as the local system Python).
+      # The suite needs exactly PySide6, openpyxl and et_xmlfile (same versions
+      # as the local system Python).
       - name: Pin the dependencies
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force build | Out-Null
-          Set-Content -Encoding utf8 build/ci-pins.txt "PySide6==6.11.2"
+          Set-Content -Encoding utf8 build/ci-pins.txt "PySide6==6.11.2", "openpyxl==3.1.5", "et_xmlfile==2.0.0"
 
       # v7.0.0; its own pip cache, keyed on OS + Python + sha256 of the pins.
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -70,7 +71,7 @@ jobs:
           cache: pip
           cache-dependency-path: build/ci-pins.txt
 
-      - name: Install PySide6
+      - name: Install PySide6, openpyxl and et_xmlfile
         shell: pwsh
         run: python -m pip install -r build/ci-pins.txt
 
@@ -123,7 +124,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force build | Out-Null
-          Set-Content -Encoding utf8 build/ci-pins.txt "PySide6==6.11.2"
+          Set-Content -Encoding utf8 build/ci-pins.txt "PySide6==6.11.2", "openpyxl==3.1.5", "et_xmlfile==2.0.0"
 
       # v7.0.0
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -133,7 +134,7 @@ jobs:
           cache-dependency-path: build/ci-pins.txt
 
       # Discovery imports every test module.
-      - name: Install PySide6
+      - name: Install PySide6, openpyxl and et_xmlfile
         shell: pwsh
         run: python -m pip install -r build/ci-pins.txt
 
@@ -235,7 +236,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p build
-          printf 'PySide6==6.11.2\n' > build/ci-pins.txt
+          printf 'PySide6==6.11.2\nopenpyxl==3.1.5\net_xmlfile==2.0.0\n' > build/ci-pins.txt
 
       # v7.0.0
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -244,7 +245,7 @@ jobs:
           cache: pip
           cache-dependency-path: build/ci-pins.txt
 
-      - name: Install PySide6
+      - name: Install PySide6, openpyxl and et_xmlfile
         shell: bash
         run: python -m pip install -r build/ci-pins.txt
 
