@@ -221,6 +221,14 @@ def _tripped(stop, text, cli):
         return True
 
 
+def _resumes(argv_for):
+    # E1RETRY1: only an exact True says that the builder puts the session id into argv; absent or broken = False.
+    try:
+        return argv_for.resumes is True
+    except Exception:  # noqa: BLE001 - unknown means no second run: a turn is never paid for twice on a guess
+        return False
+
+
 class Topic:
     """BRAINTOPIC1: the number of the current topic. One port has its own; BrainStandby shares one with its ports."""
 
@@ -236,7 +244,8 @@ class Topic:
 class BrainPort:
     def __init__(self, runner, argv_for, tool_server, env, clock, limit_seconds, context_limit, *, stop=None):
         self._runner = runner
-        # (session_id | None, tool_server[, entry]) -> argv; the entry id is passed only when set, never in argv
+        # (session_id | None, tool_server[, entry]) -> argv; the entry id is passed only when set, never in argv.
+        # Its attribute resumes = True says that it uses the session id (see _resumes).
         self._argv_for = argv_for
         self._tool_server = tool_server
         self._env = env
@@ -338,8 +347,9 @@ class BrainPort:
             resumed, used, self._session, self._used = self._session, self._used, None, 0
         try:
             result = self._once(stdin, resumed, deadline, limit, entry)
-            if result is None and resumed is not None:
-                # A failed resume starts a fresh session once, inside the same deadline.
+            if result is None and resumed is not None and _resumes(self._argv_for):
+                # A failed resume starts a fresh session once, inside the same deadline. A run that did not
+                # resume was fresh already: a second one would only pay for the same turn again.
                 used = 0
                 result = self._once(stdin, None, deadline, limit, entry)
             if result is None:

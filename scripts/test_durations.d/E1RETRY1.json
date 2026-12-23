@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_brain_port.RetryTests": 0.02
+ }
+}

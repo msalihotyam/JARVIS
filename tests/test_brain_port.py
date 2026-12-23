@@ -9,6 +9,7 @@ from unittest import mock
 
 from jarvis import brain_port, dora_screen
 from jarvis.brain_port import BrainPort, Failure, Reply
+from jarvis.brain_standby import BrainStandby
 from jarvis.connectors import claude_code
 from tests.adversarial import HOSTILE_TEXT, each
 from tests.test_brain_tools import BANNED_CALLS, BANNED_MODULES
@@ -44,14 +45,17 @@ def argv_for(session, tools):
     return ("brain", "--resume", session, tools) if session else ("brain", tools)
 
 
+argv_for.resumes = True  # this builder puts the session id into argv
+
+
 def ok(text=b"hello", session="s-1", needs_you=False):
     return (0, text, session, needs_you)
 
 
-def make(*steps, env=None, limit=30.0, context_limit=1000):
+def make(*steps, env=None, limit=30.0, context_limit=1000, builder=argv_for):
     clock = Clock()
     runner = Runner(clock, *steps)
-    port = BrainPort(runner, argv_for, TOOLS, env or {}, clock, limit, context_limit)
+    port = BrainPort(runner, builder, TOOLS, env or {}, clock, limit, context_limit)
     return port, runner, clock
 
 
@@ -89,6 +93,76 @@ class CancelTests(unittest.TestCase):
         self.assertEqual(port.ask("one").code, "cancelled")
         reply = port.ask("two")
         self.assertEqual((reply.text, reply.counters.turns, reply.counters.failures), ("fresh", 2, 0))
+
+
+class RetryTests(unittest.TestCase):
+    """E1RETRY1: after a nonzero exit only a run that really resumed a session is followed by a fresh one."""
+
+    EXIT = (1, b"", None, False)
+
+    def held(self, builder, *steps):
+        """A port that holds session s-1 after one good turn; the steps belong to the turns after it."""
+        port, runner, clock = make(ok(), *steps, builder=builder)
+        self.assertEqual(port.ask("one").text, "hello")
+        return port, runner, clock
+
+    def assert_one_run(self, builder):
+        port, runner, _ = self.held(builder, self.EXIT, ok(b"paid twice"))
+        failure = port.ask("two")
+        self.assertIsInstance(failure, Failure)
+        self.assertEqual((failure.code, failure.counters.turns, failure.counters.failures), ("exit", 2, 1))
+        self.assertEqual(len(runner.calls), 2)
+
+    def test_neg_fresh_turn_failure_is_not_run_twice(self):
+        self.assert_one_run(lambda session, tools: ("brain", tools))  # drops the id, like the live builder
+        port, runner, _ = make(self.EXIT, ok(b"paid twice"))  # a builder that resumes, but no session is held
+        self.assertEqual(port.ask("one").code, "exit")
+        self.assertEqual([call[0] for call in runner.calls], [("brain", TOOLS)])
+
+    def test_neg_cancelled_turn_is_not_retried(self):
+        port, runner, _ = self.held(argv_for, brain_port.CANCELLED, ok(b"paid twice"))
+        failure = port.ask("two")
+        self.assertEqual((failure.code, failure.counters.failures), ("cancelled", 0))
+        self.assertEqual([call[0] for call in runner.calls[1:]], [("brain", "--resume", "s-1", TOOLS)])
+
+    def test_neg_only_an_exact_true_counts_as_resuming(self):
+        for value in (False, None, 1, 1.0, "True", [True], object(), mock.MagicMock(), mock.ANY):
+            with self.subTest(value=repr(value)):
+                def builder(session, tools):
+                    return ("brain", tools)
+
+                builder.resumes = value
+                self.assert_one_run(builder)
+
+    def test_neg_a_raising_resumes_attribute_is_not_resuming(self):
+        class Builder:
+            def __call__(self, session, tools):
+                return ("brain", tools)
+
+            @property
+            def resumes(self):
+                raise RuntimeError("private")
+
+        self.assert_one_run(Builder())
+
+    def test_neg_a_failed_primary_goes_straight_to_the_standby(self):
+        primary, first, clock = make(ok(), self.EXIT, ok(b"paid twice"), builder=lambda session, tools: ("brain", tools))
+        second = Runner(clock, ok(b"standby"))
+        pair = BrainStandby(primary, BrainPort(second, argv_for, TOOLS, {}, clock, 30.0, 1000))
+        self.assertEqual(pair.ask("one").text, "hello")  # the primary now holds a session
+        self.assertEqual(pair.ask("two").text, "standby")
+        self.assertEqual((len(first.calls), len(second.calls)), (2, 1))
+
+    def test_failed_resume_starts_fresh_once(self):
+        port, runner, _ = self.held(argv_for, self.EXIT, ok(b"fresh", session="s-2"))
+        self.assertEqual(port.ask("two").text, "fresh")
+        self.assertEqual([call[0] for call in runner.calls[1:]],
+                         [("brain", "--resume", "s-1", TOOLS), ("brain", TOOLS)])
+        self.assertEqual(runner.calls[2][2], 29.0)  # the same deadline
+        port, runner, _ = self.held(argv_for, self.EXIT, self.EXIT, ok(b"third run"))
+        failure = port.ask("two")
+        self.assertEqual((failure.code, failure.counters.turns, failure.counters.failures), ("exit", 2, 1))
+        self.assertEqual(len(runner.calls), 3)
 
 
 class AskTests(unittest.TestCase):
