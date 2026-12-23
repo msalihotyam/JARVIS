@@ -34,6 +34,16 @@ LINK_NOTICE = "Bağlantı kopyalandı"
 COPY_NOTICE = "Kopyalandı"
 SERVICE_OFF_SCREEN = True  # LOCALOFF1 rollback: False = the in-process _NoBrain local fallback exactly as before
 BUSY = "JARVIS zaten açık."
+ENDED = "JARVIS yanıt verirken kapandı. Yeniden başlat."
+
+
+def say(text):
+    """One line to the person who started this: stderr, or a Windows message box where there is none (pythonw)."""
+    if sys.stderr is not None:
+        print(text, file=sys.stderr)
+        return
+    import jarvis.face.hotkey_bind as hotkey_bind  # lazy: it holds the shell's Windows calls
+    hotkey_bind.hotkey.message_box(text)
 
 
 class _NoBrain:
@@ -465,9 +475,10 @@ def note_file(root):
     return Path(root) / "talk" / "state" / "face-shell.show"
 
 
-def take_note(root):
+def take_note(root, wall=None):
     """True when a note lay there and this call deleted it: deleted first, so one note never shows the window twice.
 
+    A note older than the time its start waits (or from the future) is deleted and shows nothing: nobody waits for it.
     A link, a folder and a large file are no note; a note that cannot be deleted now is looked at again later.
     ACCEPTED LIMIT: a program that may write talk/state can delete the note (the second start then ends without a
     window) or write one (the window comes to the front), and another Windows account that may write there can point
@@ -481,7 +492,7 @@ def take_note(root):
         path.unlink()
     except OSError:
         return False
-    return True
+    return abs((wall or time.time)() - st.st_mtime) <= START_WAIT_S
 
 
 def leave_note(root):
@@ -510,8 +521,21 @@ def _gone(step):
     return False
 
 
+def _still_runs(root):
+    """After the note is gone: False when the lock is free, so the shell that took the note has ended."""
+    try:
+        lock = instance_lock(root)
+    except OSError:                        # unreadable is not free
+        return True
+    if lock is None:
+        return True
+    lock.unlock()
+    return False
+
+
 def lock_or_show(root, now, sleep):
-    """The lock (this start is the shell), True (the running shell took this start's note) or None (not in time).
+    """The lock (this start is the shell), True (the running shell took this start's note), False (it took it and
+    ended) or None (not in time).
 
     A starting shell holds the lock while it builds its service and window and looks for a note only then: wait for
     it, or take the lock when it ended. The lock is tried before the note is looked at, so a shell that took the note
@@ -536,9 +560,9 @@ def lock_or_show(root, now, sleep):
                         take_note(root)
                     return lock
                 if left and _gone(note.lstat):
-                    return True
+                    return _still_runs(root)
             if now() >= until:         # before every wait
-                return True if left and _gone(note.unlink) else None
+                return _still_runs(root) if left and _gone(note.unlink) else None
             if not (left or refused) and (turn.isLocked() or _got(turn)):
                 left = leave_note(root)
             sleep(0.2)
@@ -561,6 +585,8 @@ def wire_ctl(app, win, launch, recorded):
             return
         proc, script = None, ROOT / "scripts" / "jarvis_ctl.py"
         if recorded and script.is_file():               # without our own record ctl could not tell which window to wait for
+            if win.quietMic() is not True:              # WINTRAY2D: a stop that fails keeps the window; Evet can be asked again
+                return
             python = Path(sys.executable).with_name("pythonw.exe")
             proc = launch._start(launch.run, [str(python if python.is_file() else sys.executable), str(script), cmd,
                                               "--root", str(ROOT), "--from-window", str(app.applicationPid())])
@@ -649,8 +675,11 @@ def main(argv=None) -> int:
         else:
             if instance is True:          # a shell already runs for this root and showed itself: never open a second
                 return 0
+            if instance is False:             # it took the note and ended: no window is there
+                say(ENDED)
+                return 4
             if instance is None:
-                print(BUSY, file=sys.stderr)
+                say(BUSY)
                 return 3
 
     def local_factory():
@@ -671,14 +700,14 @@ def main(argv=None) -> int:
                             sample="--sample" in argv, sample_source=sample_service,
                             pair_factory=net_client.RemoteService)
     if choice.mode == "unpaired" and choice.service.reason == "busy":   # one window per process: the service lock
-        print(BUSY, file=sys.stderr)
+        say(BUSY)
         return 3
     lock = None
     if choice.mode != "local":                          # remote, unpaired and sample windows hold the window lock
         SAMPLE_LOCK.parent.mkdir(parents=True, exist_ok=True)
         lock = QLockFile(str(SAMPLE_LOCK))
         if not lock.tryLock(0):
-            print(BUSY, file=sys.stderr)
+            say(BUSY)
             return 3
     try:
         import jarvis.run_registry as run_registry  # WINCLOSE2: lazy; the client-only face pack ships without it

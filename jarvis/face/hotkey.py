@@ -131,13 +131,20 @@ class HotKey:
         return True
 
 
-def default_os() -> tuple[Register, Unregister] | Refusal:
+def default_os(message: str | None = None) -> tuple[Register, Unregister] | Refusal | None:
+    """The one place here that calls Windows: the two hotkey calls, or with `message` one plain message box."""
     if sys.platform != "win32":
         return Refusal("Genel konuşma kısayolu yalnızca Windows'ta kullanılabilir.")
     try:
         import ctypes
 
         user32 = ctypes.WinDLL("user32")
+        if message is not None:
+            box = user32.MessageBoxW
+            box.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint)
+            box.restype = ctypes.c_int
+            shown = box(None, message, "JARVIS", 0x10040)   # MB_SETFOREGROUND | MB_ICONINFORMATION
+            return None if shown else Refusal("message box: not shown")
         register = user32.RegisterHotKey
         register.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_uint)
         register.restype = ctypes.c_int
@@ -154,3 +161,8 @@ def default_os() -> tuple[Register, Unregister] | Refusal:
         return bool(unregister(None, ident))
 
     return register_on_thread, unregister_from_thread
+
+
+def message_box(text: str) -> Refusal | None:
+    """Show `text` until it is closed; None when it was shown. For a start without stderr."""
+    return default_os(text)

@@ -40,7 +40,15 @@ Window {
     property bool quitting: false
     property bool stowable: false                         // WINTRAY2: set by the shell once its tray is up
     property bool quitNow: false                          // WINTRAY2: the tray's Kapat; the ring menu's one quit path
-    onQuitNowChanged: if (quitNow) { quitNow = false; ringItem.quitAsked() }   // reset: a refused quit can be asked again
+    onQuitNowChanged: if (quitNow) {                       // reset: a refused quit can be asked again
+        quitNow = false
+        if (quietMic())
+            ringItem.quitAsked()
+    }
+    // WINTRAY2D: the microphone never runs unseen. The dictation key works from every program, so a recording that
+    // starts while the window is hidden brings it up.
+    readonly property bool recording: listening()
+    onRecordingChanged: if (recording) showNormal()         // nothing to do for a window on screen
     property bool reducedMotion: t.motion_medium === 0
     property int windowMs: typeof t.motion_window === "number" ? t.motion_window : t.motion_slow
     property bool ctlReady: false                          // WINCTL1: set once by Python; no ctl buttons before
@@ -142,6 +150,19 @@ Window {
             go(next)
         }
     }
+    function unseen() { return visibility === Window.Hidden || visibility === Window.Minimized }
+    function listening() {
+        var c = face ? face.composer : null
+        return !!c && typeof c === "object" && c.state === "listening"
+    }
+    function quietMic() {                                  // the stop button's step; false: the window has to stay on screen
+        if (!listening())
+            return true
+        face.talkToggle("button")                          // one that raises leaves it listening
+        var n = face.notices                               // only Vazgeç left: nothing of the recording was kept, so say it
+        var lost = !!n && typeof n === "object" && !!n["dict"] && n["dict"].actionId === "cancel:dict"
+        return !listening() && !lost
+    }
     function guard() {                                     // an outside size change is put back to the rect
         if (!animating && target !== null && (width !== target.width || height !== target.height))
             Qt.callLater(snap)
@@ -154,6 +175,8 @@ Window {
             Qt.callLater(showNormal)
         if (shown === Window.Windowed && !animating && shellState !== "ring")
             snap()
+        if (!quitting && unseen() && !quietMic())          // WINTRAY2D: the taskbar and every other way to hide
+            Qt.callLater(showNormal)
     }
     onClosing: (close) => {                                // closing reader or full returns to the ring
         if (quitting)
@@ -162,9 +185,10 @@ Window {
         var n = face.notices                               // DICTHIDE1FIX F5: a close clears a failure with no retry like Vazgeç;
         if (n && typeof n === "object" && n["dict"] && n["dict"].actionId === "cancel:dict")   // held audio keeps its retry
             face.noticeAction("cancel:dict")
-        if (stowable)                                      // WINTRAY2: close hides; the tray or a second start reopens
-            hide()
-        else if (shellState !== "ring")
+        if (stowable) {                                    // WINTRAY2: close hides; the tray or a second start reopens
+            if (quietMic())
+                hide()
+        } else if (shellState !== "ring")
             go("ring")
     }
 

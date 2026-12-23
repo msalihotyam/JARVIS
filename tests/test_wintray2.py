@@ -29,11 +29,12 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon  # noqa: E402
 APP = QApplication.instance() or QApplication([])
 
 from PySide6.QtCore import SIGNAL, QLockFile, Qt  # noqa: E402
-from PySide6.QtGui import QIcon, QImage  # noqa: E402
+from PySide6.QtGui import QIcon, QImage, QWindow  # noqa: E402
 from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
 
 import jarvis.face.tray as tray  # noqa: E402
-from jarvis.face import shell  # noqa: E402
+from jarvis.face import hotkey, port, shell  # noqa: E402
+from tests import test_face_dicthide as dicthide  # noqa: E402  module alias, as below
 from tests import test_face_shell2 as shell2  # noqa: E402  module alias: its TestCase is not collected twice
 from tests import test_winclose2 as W  # noqa: E402
 from tests.helpers import CHECK_FLOOR_MS, wait_until  # noqa: E402
@@ -756,6 +757,291 @@ class InstanceTests(unittest.TestCase):
             sys.modules[name] = kept
 
 
+class _Recording(_Shell):
+    """The stowable window with a fake microphone behind the real dictation chain; no device, no upload."""
+
+    def record(self, answer=dicthide.BLOB, result=dicthide.WAV):
+        self.now = 0.0
+        self.face._clock = lambda: self.now
+        self.service, self.mic, self.uploads = self.face._service, dicthide.FakeMic(result), []
+        self.service.upload = lambda *data: (self.uploads.append(data), answer)[1]
+        self.send = self.service.send = mock.Mock()
+        self.submit = self.service.submit = mock.Mock()
+        self.face.setDictation(lambda: self.mic, True)
+        self.win.setProperty("stowable", True)
+        self.start()
+
+    def start(self):
+        self.now += 5
+        self.face.talkToggle("button")
+        self.assertEqual("listening", self.state())
+        self.now += 5
+
+    def state(self):
+        return self.face.composer["state"]
+
+    def settle(self):
+        for _again in range(5):
+            APP.processEvents()
+
+    def stays(self):
+        self.settle()
+        self.assertTrue(self.win.isVisible())
+        self.assertNotIn(self.win.visibility(), (QWindow.Visibility.Hidden, QWindow.Visibility.Minimized))
+        self.assertEqual((0, 0), (self.quits.count(), self.asked.count()))
+
+    def failing_stop(self):
+        def stop():
+            self.mic.calls.append("stop")
+            raise OSError("device")
+        self.mic.stop = stop
+
+
+class RecordingTests(_Recording):
+    __test__ = True
+
+    def test_closing_during_a_recording_stops_the_microphone_once_and_hides_the_window(self):
+        self.record()
+        self.go("reader")
+        self.press("closeButton")
+        self.hidden_without_quit()
+        self.assertEqual((1, 1, "transcribing"), (self.mic.calls.count("stop"), len(self.uploads), self.state()))
+        self.settle()
+        self.assertEqual(1, self.mic.calls.count("stop"))
+
+    def test_every_other_way_to_hide_stops_the_microphone_once(self):
+        for name in ("close", "hide", "showMinimized"):                       # Alt+F4, any hide, the taskbar
+            with self.subTest(name=name):
+                self.win.showNormal()
+                self.record()
+                getattr(self.win, name)()
+                self.settle()
+                self.assertEqual((1, "transcribing"), (self.mic.calls.count("stop"), self.state()))
+                self.assertIn(self.win.visibility(), (QWindow.Visibility.Hidden, QWindow.Visibility.Minimized))
+
+    def test_the_text_lands_in_the_composer_as_a_draft_and_is_not_sent(self):
+        self.record()
+        self.win.close()
+        self.hidden_without_quit()
+        self.face._vm = port.ViewModel((), "idle", "", "yazili", "reader", link="ok",
+                                       transcripts=(port.Transcript(dicthide.BLOB, "done", "merhaba dünya"),))
+        self.face._dict_tick()                                                # the window is still hidden
+        self.win.show()
+        self.settle()
+        self.assertIn("merhaba dünya", self.face._c.text)
+        self.send.assert_not_called()
+        self.assertEqual({"transcript_clear"}, {c.args[0]["name"] for c in self.submit.call_args_list})
+
+    def test_closing_without_a_recording_behaves_as_today(self):
+        self.record()
+        self.face.talkToggle("button")
+        with mock.patch.object(self.face._dict, "toggle") as toggle:
+            self.win.close()
+            self.hidden_without_quit()
+        toggle.assert_not_called()
+
+    def test_a_stop_that_raises_keeps_the_window_visible(self):
+        for name in ("close", "hide", "showMinimized"):
+            with self.subTest(name=name):
+                self.record()
+                self.failing_stop()
+                getattr(self.win, name)()
+                self.stays()
+                self.assertEqual((1, "cancel:dict"),
+                                 (self.mic.calls.count("stop"), self.face.notices["dict"]["actionId"]))
+                self.win.close()                                              # said once: the next X hides
+                self.hidden_without_quit()
+                self.win.show()
+
+    def test_a_stop_that_does_nothing_keeps_the_window_visible_and_recording(self):
+        self.record()
+        with mock.patch.object(self.face._dict, "toggle"):
+            self.win.close()
+            self.stays()
+            self.assertEqual("listening", self.state())
+
+    def test_a_toggle_that_raises_keeps_the_window_visible_and_recording(self):
+        self.record()
+        for name in ("close", "hide", "showMinimized"):
+            with self.subTest(name=name), mock.patch.object(self.face._dict, "toggle", side_effect=OSError("x")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                getattr(self.win, name)()
+                self.stays()
+                self.assertEqual("listening", self.state())
+
+    def test_neg_a_failed_stop_while_quitting_does_not_bring_the_window_back(self):
+        self.record()
+        self.failing_stop()
+        self.assertTrue(self.win.setProperty("quitting", True))
+        self.win.hide()
+        self.settle()
+        self.assertFalse(self.win.isVisible())
+
+    def test_a_refused_upload_keeps_the_audio_and_hides(self):
+        self.record(answer=port.Refusal("busy"))
+        self.win.close()
+        self.hidden_without_quit()
+        self.assertEqual("retry:dict", self.face.notices["dict"]["actionId"])
+
+    def test_showing_the_window_again_does_not_start_a_recording(self):
+        self.record()
+        self.win.close()
+        self.hidden_without_quit()
+        self.win.show()
+        self.settle()
+        self.assertEqual((1, "transcribing"), (self.mic.calls.count("start"), self.state()))
+
+    def test_a_recording_that_starts_while_hidden_brings_the_window_up(self):
+        for name in ("hide", "showMinimized"):
+            with self.subTest(name=name):
+                self.record()
+                self.face.talkCancel()
+                getattr(self.win, name)()
+                self.settle()
+                self.start()                                                  # the dictation key, from another program
+                self.stays()
+                self.assertEqual("listening", self.state())
+                self.face.talkCancel()
+
+
+@needs_widgets
+class TrayRecordingTests(_Recording):
+    __test__ = True
+
+    def quit_entry(self):
+        with mock.patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            _show, icon = shell.stow(APP, self.win, tray)
+        self.addCleanup(icon.deleteLater)
+        return next(a for a in icon.contextMenu().actions() if a.text() == "JARVIS'i Kapat")
+
+    def test_the_path_through_the_tray_menu_does_the_same(self):
+        self.record()
+        self.quit_entry().trigger()
+        self.assertEqual((1, 1, 1), (self.mic.calls.count("stop"), len(self.uploads), self.asked.count()))
+        self.send.assert_not_called()
+
+    def test_neg_tray_menu_does_not_quit_when_the_stop_fails(self):
+        self.record()
+        self.failing_stop()
+        entry = self.quit_entry()
+        entry.trigger()
+        self.stays()
+        entry.trigger()                                                       # said once: the next one quits
+        self.assertEqual((1, 1), (self.mic.calls.count("stop"), self.asked.count()))
+
+
+class CtlRecordingTests(_Recording):
+    """WINCTL1's Evet while a recording runs: the microphone stops before jarvis_ctl starts."""
+    __test__ = True
+
+    def ready(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        script = Path(root.name) / "scripts" / "jarvis_ctl.py"
+        script.parent.mkdir()
+        script.write_text("", encoding="utf-8")
+        patched = mock.patch.object(shell, "ROOT", Path(root.name))
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.stops = []                                                       # stops already made at each start
+
+        def start(_run, _args):
+            self.stops.append(self.mic.calls.count("stop"))
+            return object()
+        launch = SimpleNamespace(run=None, _start=start, _exited=lambda _proc: False, Refused=port.Refusal)
+        shell.wire_ctl(APP, self.win, launch, True)
+
+    def test_a_yes_during_a_recording_stops_the_microphone_once_before_ctl_starts(self):
+        self.record()
+        self.ready()
+        self.win.ctlConfirmed.emit("restart")
+        self.assertEqual(([1], 1, 1, 1), (self.stops, self.mic.calls.count("stop"), len(self.uploads), self.asked.count()))
+        self.send.assert_not_called()
+
+    def test_neg_a_yes_starts_no_ctl_when_the_stop_fails_and_can_be_asked_again(self):
+        self.record()
+        self.failing_stop()
+        self.ready()
+        self.win.ctlConfirmed.emit("stop")
+        self.stays()
+        self.assertEqual([], self.stops)
+        self.win.ctlConfirmed.emit("stop")
+        self.assertEqual(([1], 1), (self.stops, self.asked.count()))
+
+
+class EndedTests(unittest.TestCase):
+    """The second start when the running shell ends, and what it says without stderr."""
+    setUp, main = W.ShellTests.setUp, W.ShellTests.main
+    left, held = InstanceTests.left, InstanceTests.held
+    wait_alone, second_start = InstanceTests.wait_alone, InstanceTests.second_start
+
+    def dies_after_the_lock_was_tried(self, held):
+        """instance_lock whose holder takes the note and ends right after the waiting start found the lock held."""
+        real = shell.instance_lock
+
+        def lock(root):
+            got = real(root)
+            if got is None and NOTE in self.left():
+                self.assertTrue(shell.take_note(self.tmp))
+                held.unlock()
+            return got
+        return mock.patch.object(shell, "instance_lock", lock)
+
+    def test_race_running_shell_that_took_the_note_and_died_is_said(self):
+        with self.dies_after_the_lock_was_tried(self.held()):
+            code, build, err, _clock = self.second_start(lambda _s: None)
+        self.assertEqual((4, 0), (code, build.call_count))
+        self.assertIn(shell.ENDED, err)
+        shell.instance_lock(self.tmp).unlock()                                # the look at the lock left it free
+
+    def test_race_running_shell_that_died_at_the_withdrawal_is_no_answer(self):
+        held, real = self.held(), Path.unlink
+
+        def unlink(path, missing_ok=False):
+            real(path, missing_ok=missing_ok)
+            if path.name == NOTE:
+                held.unlock()
+                raise FileNotFoundError
+        with mock.patch.object(Path, "unlink", unlink):
+            self.assertIs(False, self.wait_alone()[0])
+
+    def test_neg_a_lock_that_cannot_be_read_is_not_free(self):
+        shell.note_file(self.tmp).parent.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(shell, "instance_lock", side_effect=[None, None, OSError("lock")]):
+            self.assertIs(True, self.wait_alone(lambda: self.assertTrue(shell.take_note(self.tmp)))[0])
+
+    def test_busy_without_stderr_is_one_message_box(self):
+        self.held()
+        with mock.patch.object(shell, "START_WAIT_S", 0), mock.patch.object(shell, "_REAL_APP", object), \
+                mock.patch.object(shell, "build") as build, mock.patch.object(hotkey, "message_box") as box, \
+                contextlib.redirect_stderr(None):
+            code = shell.main([])
+        self.assertEqual((3, 0), (code, build.call_count))
+        box.assert_called_once_with(shell.BUSY)
+
+    def test_neg_with_stderr_there_is_no_message_box(self):
+        with mock.patch.object(hotkey, "message_box") as box, contextlib.redirect_stderr(io.StringIO()) as err:
+            shell.say(shell.BUSY)
+        box.assert_not_called()
+        self.assertEqual(shell.BUSY + "\n", err.getvalue())
+
+    def test_message_box_is_a_plain_windows_one_or_a_refusal(self):
+        with mock.patch("ctypes.WinDLL", create=True) as dll, mock.patch.object(sys, "platform", "win32"):
+            box = dll.return_value.MessageBoxW
+            box.return_value = 1
+            self.assertIsNone(hotkey.message_box("metin"))
+            box.assert_called_once_with(None, "metin", "JARVIS", 0x10040)
+            box.return_value = 0
+            self.assertIsInstance(hotkey.message_box("metin"), hotkey.Refusal)
+            dll.side_effect = OSError("user32")
+            self.assertIsInstance(hotkey.message_box("metin"), hotkey.Refusal)
+            dll.reset_mock()
+            with mock.patch.object(sys, "platform", "linux"):
+                self.assertIsInstance(hotkey.message_box("metin"), hotkey.Refusal)
+            dll.assert_not_called()
+
+
 class NoteTests(unittest.TestCase):
     """The note's two ends, on a root of their own."""
 
@@ -774,6 +1060,19 @@ class NoteTests(unittest.TestCase):
             self.assertIs(True, shell.leave_note(self.root))
         self.assertEqual(([NOTE], b"show"), (self.lies(), self.note.read_bytes()))
         self.assertEqual([True, False], [shell.take_note(self.root) for _again in range(2)])
+        self.assertEqual([], self.lies())
+
+    def test_neg_note_older_than_the_wait_or_from_the_future_is_deleted_and_shows_nothing(self):
+        wait = shell.START_WAIT_S
+        for age, want in ((0, True), (wait, True), (wait + 1, False), (-wait - 1, False)):
+            with self.subTest(age=age):
+                self.assertTrue(shell.leave_note(self.root))
+                os.utime(self.note, (1000, 1000))
+                self.assertIs(want, shell.take_note(self.root, lambda: 1000 + age))
+                self.assertEqual([], self.lies())
+        self.assertTrue(shell.leave_note(self.root))
+        os.utime(self.note, (1000, 1000))
+        self.assertIs(False, shell.take_note(self.root))                      # the running shell's own call
         self.assertEqual([], self.lies())
 
     def test_neg_note_that_cannot_be_placed_leaves_no_file(self):
