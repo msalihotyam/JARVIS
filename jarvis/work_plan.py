@@ -466,14 +466,11 @@ _SELF_FILES = ("jarvis/memory.py", "jarvis/contracts.py", "jarvis/memory_filter.
                # PM31FIX: entry points and the hosts of approval gates
                "jarvis/__main__.py", "jarvis/cli.py", "jarvis/ui/backend.py",
                "jarvis/ui/bridge.py",
-               "jarvis/work_contract.py")  # AC7PROTECT1
-#: AC7PROTECT1: authority modules that land in other slices, each as a single
-#: .py file. Refused by name from now on, landed or not; not in _SELF_FILES,
-#: where a missing file refuses every target. These names move to _SELF_FILES
-#: together, in slice AC7PROTECT2, when all six are on main.
-_SELF_COMING = ("jarvis/work_plan_model.py", "jarvis/contract_dialog.py",
-                "jarvis/work_finish.py", "jarvis/accept_card.py",
-                "jarvis/work_deliver.py", "jarvis/new_project.py")
+               # AC7PROTECT1/2: the acceptance chain
+               "jarvis/work_contract.py", "jarvis/work_plan_model.py",
+               "jarvis/contract_dialog.py", "jarvis/work_finish.py",
+               "jarvis/accept_card.py", "jarvis/work_deliver.py",
+               "jarvis/new_project.py")
 #: PM31 I12 self-dev profile: closed JARVIS-repo hard-deny set, refused
 #: whatever the approval. Lowercase; "/" ends a subtree; every entry matches
 #: at any folder depth (a root above the checkout, a nested JARVIS/ prefix).
@@ -542,7 +539,7 @@ def _named(lowered):
     return ("__pycache__" in parts or _self_denied(parts)
             or any(p.startswith("agents") for p in parts)
             or any(t == f[:-3] or t.startswith((f[:-3] + "/", f[:-3] + "."))
-                   for t in _tails(parts) for f in _SELF_FILES + _SELF_COMING)
+                   for t in _tails(parts) for f in _SELF_FILES)
             or any(w in p for p in parts for w in _SELF_WORDS))
 
 

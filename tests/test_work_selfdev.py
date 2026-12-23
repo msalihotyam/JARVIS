@@ -200,27 +200,47 @@ class Ac7ModulesTest(unittest.TestCase):
             self.assertTrue(work_plan._named(f"jarvis/{name}.py"), name)
             # a longer name is another module
             self.assertFalse(work_plan._named(f"jarvis/{name}x.py"), name)
-        # the same in a tree without the later modules and in one with all of them
-        landed = {f"jarvis/{name}.py": "" for name in self.MODULES}
-        for extra in ({}, landed):
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                tree(root, {"jarvis/free.py": "", **extra})
-                with mock.patch.object(work_plan, "_ROOT", root):
-                    for name in self.MODULES:
-                        self.assertEqual({"self_target"}, codes(f"jarvis/{name}.py"),
-                                         (name, bool(extra)))
-                    # the tree itself is readable: not everything is refused
-                    self.assertEqual(set(), codes("jarvis/free.py"))
-
-    def test_a_module_that_has_not_landed_does_not_close_the_repo(self):
+        # the same in a tree where no module imports another
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            tree(root)  # none of the later modules exists here
-            self.assertIsNotNone(work_plan._closure(root))
-            (root / "jarvis/work_contract.py").unlink()
-            work_plan._closure.cache_clear()
-            self.assertIsNone(work_plan._closure(root))
+            tree(root, {"jarvis/free.py": "", **self.all_modules()})
+            with mock.patch.object(work_plan, "_ROOT", root):
+                for name in self.MODULES:
+                    self.assertEqual({"self_target"}, codes(f"jarvis/{name}.py"), name)
+                # the tree itself is readable: not everything is refused
+                self.assertEqual(set(), codes("jarvis/free.py"))
+
+    def all_modules(self):
+        return {f"jarvis/{name}.py": "" for name in self.MODULES}
+
+    def test_neg_missing_ac7_module_refuses_every_target(self):
+        def remove(file):
+            file.unlink()
+
+        def rename(file):
+            file.rename(file.with_name(file.stem + "_new.py"))
+
+        def package(file):
+            file.unlink()
+            file.with_suffix("").mkdir()
+            (file.with_suffix("") / "__init__.py").write_text("", encoding="utf-8")
+
+        free = ("README.md", "docs/a.txt", "jarvis/free.py")
+        for name in self.MODULES:
+            for change in (remove, rename, package):
+                with (self.subTest(module=name, change=change.__name__),
+                      tempfile.TemporaryDirectory() as tmp):
+                    root = Path(tmp)
+                    # written by name: the tree must not depend on _SELF_FILES
+                    tree(root, {"jarvis/free.py": "", **self.all_modules()})
+                    with mock.patch.object(work_plan, "_ROOT", root):
+                        for target in free:  # complete tree: allowed
+                            self.assertEqual(set(), codes(target), target)
+                        change(root / f"jarvis/{name}.py")
+                        work_plan._closure.cache_clear()
+                        self.assertIsNone(work_plan._closure(root))
+                        for target in free:
+                            self.assertEqual({"self_target"}, codes(target), target)
 
     def test_a_landed_module_brings_its_imports_and_tests_along(self):
         for name in self.MODULES:
