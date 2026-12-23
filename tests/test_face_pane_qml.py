@@ -20,6 +20,7 @@ import PySide6.QtQuick  # noqa: E402,F401  -- side effect: comp.create() must re
 from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
 import shiboken6  # noqa: E402
 
+import jarvis.face.view  # noqa: E402,F401  registers the Theme singleton of Arrive.qml
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])

@@ -4,7 +4,15 @@ import QtQuick
 Item {
     objectName: "serviceOff"
 
+    // MOTIONPAGE1: the text and the button slide in when the screen appears; it leaves at once
+    onVisibleChanged: {
+        arrive.settle()
+        if (visible) arrive.play()
+    }
+    Arrive { id: arrive; target: content; dy: face.tokens.space_8 }
+
     Column {
+        id: content
         anchors.centerIn: parent
         spacing: face.tokens.space_16
 

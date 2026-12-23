@@ -21,9 +21,15 @@ Item {
     implicitWidth: width
     implicitHeight: height
 
+    // MOTIONPAGE1: a slide only, no fade: the code can be read from the first frame
+    Arrive { id: arrive; objectName: "pairCodeArrive"; target: loader; dy: root.t.space_8; fromOpacity: 1 }
+
     Loader {
         id: loader
+        objectName: "pairCodeLoader"
         active: root.shown                                  // hidden: no card and no Text object at all
+        onLoaded: arrive.play()                             // once per card; the time left loads nothing
+        onActiveChanged: if (!active) arrive.settle()
         sourceComponent: Rectangle {
             id: card
             objectName: "pairCodeCard"

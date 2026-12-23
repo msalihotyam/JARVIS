@@ -23,7 +23,21 @@ Rectangle {
     // Read `tab` itself here: the `known` binding may not have caught up when this handler runs.
     function isKnown(value) { return value === "kalanlar" || value === "konveyor" }
     onTabChanged: if (!isKnown(tab)) unknownTab(tab)
-    Component.onCompleted: if (!isKnown(tab)) unknownTab(tab)
+    Component.onCompleted: {
+        if (!isKnown(tab)) unknownTab(tab)
+        loaded = true
+    }
+
+    // MOTIONPAGE1: Konveyor is the right tab and comes from the right, Kalanlar from the left. Only a change of
+    // the page plays it, never a new board; a second change starts the new page's own arrival.
+    property bool loaded: false                                     // the first page is there, it does not arrive
+    onActiveChanged: {
+        if (!loaded) return
+        arrive.settle()
+        arrive.dx = active === "konveyor" ? t.space_8 : -t.space_8
+        arrive.play()
+    }
+    Arrive { id: arrive; objectName: "paneArrive"; target: page }
 
     property int headerHeight: t.size_pane_header
     readonly property bool compact: width < t.size_pane
@@ -199,19 +213,26 @@ Rectangle {
         width: parent.width - 2
         clip: true
 
-        Loader {
-            objectName: "paneBodyKalanlar"
+        // MOTIONPAGE1: the page moves inside the clip; the frame, the tabs and the edge stay
+        Item {
+            id: page
+            objectName: "panePage"
             anchors.fill: parent
-            active: pane.active === "kalanlar" && pane.kalanlarItem !== null
-            visible: active
-            sourceComponent: pane.kalanlarItem
-        }
-        Loader {
-            objectName: "paneBodyKonveyor"
-            anchors.fill: parent
-            active: pane.active === "konveyor" && pane.konveyorItem !== null
-            visible: active
-            sourceComponent: pane.konveyorItem
+
+            Loader {
+                objectName: "paneBodyKalanlar"
+                anchors.fill: parent
+                active: pane.active === "kalanlar" && pane.kalanlarItem !== null
+                visible: active
+                sourceComponent: pane.kalanlarItem
+            }
+            Loader {
+                objectName: "paneBodyKonveyor"
+                anchors.fill: parent
+                active: pane.active === "konveyor" && pane.konveyorItem !== null
+                visible: active
+                sourceComponent: pane.konveyorItem
+            }
         }
     }
 

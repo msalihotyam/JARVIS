@@ -16,6 +16,15 @@ Item {
     function err(key) { var e = p.errors; return e && typeof e === "object" ? str(e[key]) : "" }
     function submit() { if (can) face.pairSubmit() }
 
+    // MOTIONPAGE1: the form slides in when the screen appears; an edit, an error or a status moves nothing
+    function appear() {
+        arrive.settle()
+        if (visible) arrive.play()
+    }
+    onVisibleChanged: appear()
+    Component.onCompleted: appear()
+    Arrive { id: arrive; objectName: "pairArrive"; target: col; dy: screen.t.space_8 }
+
     component Field: Column {
         id: field
         property string key
