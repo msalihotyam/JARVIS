@@ -700,6 +700,9 @@ def settings_refusal(root):
 REQUIRED_WORKFLOWS = ("tests",)  # .github/workflows/tests.yml (runs on ci/** pushes)
 SCHEMA_LINE = "SCHEMA_VERSION = 10"  # jarvis/memory.py; rollback targets read schema 10
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+RAW_DIFF_RE = re.compile(r":\d{6} \d{6} [0-9a-f]{40} ([0-9a-f]{40}) [A-Z]\d*")  # git diff --raw; group 1: the new blob
+LS_TREE_RE = re.compile(r"([0-9a-f]{40}) (\d+|-)")  # blob_ids: object id, size
+BLOB_MIN = 32  # bytes: a smaller file on main says nothing about a lane's work
 CHAIN_GOOD = GOOD - {"GREEN"}  # CONVCHAIN1: a lane's own finish; GREEN is an INT's CI verdict
 CHAIN_COMMIT_RE = re.compile(r"(?m)^[ \t]*COMMIT:(.*)$")  # anchored: "FIX COMMIT:" does not count
 CHAIN_NAME_RE = re.compile(r"[A-Za-z0-9._/-]+")  # CONVCHAIN1FIXA: the only file names a generated prompt may carry
@@ -2423,6 +2426,7 @@ class Conveyor:
         self.pace = {}
         self.backlog_view = []
         self.main_sha = False
+        self.main_blobs = {}  # a main commit -> the blob ids of its tree (blob_ids)
         self.cc_want = None  # pace.json claude_version (None: no check)
         self.cc_ok = None  # version gate result, decided once per pass (None: not yet)
         self.auto_file = self.base / "autopilot.json"
@@ -2957,6 +2961,7 @@ class Conveyor:
             return True
         self.last_error = None
         self.main_sha = False  # not looked up yet this pass
+        self.main_blobs = {}
         self.cc_ok = None  # `claude --version` read again at most once this pass
         lanes = self.lanes_unsaved if self.lanes_unsaved is not None else self.load_lanes()
         if self.lanes_bad:  # never {} saved over it: nothing dispatched, tracked or removed
@@ -10868,8 +10873,9 @@ class Conveyor:
         whose content the lane changed since the merge base and that no commit of main touched since.
         Line content is not compared: repeated lines, a merge driver or later main edits can make landed
         work look missing. So a path main touched too is no answer (the work may have landed there under
-        other commits), nor are two merge bases, an error or a timeout. Only for `said`: no deletion
-        and no reason depends on it."""
+        other commits), nor are two merge bases, an error or a timeout. Nor is there one when main's tree
+        holds, under any path, a blob the lane added or changed (RL3RBFIX2 F2: the work landed under
+        another name). Only for `said`: no deletion and no reason depends on it."""
         try:
             rc, out = self.cmd([*GIT_PIN, "rev-parse", "--verify", "--quiet", f"{main}^{{commit}}"])
             tip = out.strip()
@@ -10879,14 +10885,33 @@ class Conveyor:
             base = out.strip()
             if rc != 0 or not SHA_RE.fullmatch(base):
                 return False
-            rc, out = self.cmd([*GIT_PIN, "diff", "--name-only", "--ignore-submodules=none", "--no-renames", "-z",
-                                base, ref])
+            rc, out = self.cmd([*GIT_PIN, "diff", "--raw", "--no-abbrev", "--ignore-submodules=none", "--no-renames",
+                                "-z", base, ref])
             log = self.paths_log(f"{base}..{tip}", "-m", "--diff-merges=separate")
             if rc != 0 or not out.endswith("\0") or log is None:
                 return False
-            return bool(set(filter(None, out.split("\0"))).difference(*(paths for _, paths in log)))
+            meta, paths = out[:-1].split("\0")[::2], out[:-1].split("\0")[1::2]
+            rows = [RAW_DIFF_RE.fullmatch(m) for m in meta]
+            if len(rows) != len(paths) or not all(rows):
+                return False
+            if not set(paths).difference(*(touched for _, touched in log)):
+                return False
+            blobs = self.blob_ids(tip)
+            return blobs is not None and blobs.isdisjoint(r[1] for r in rows)
         except Exception:  # a timeout etc.
             return False
+
+    def blob_ids(self, commit):
+        """The ids of the blobs in the tree of `commit`, or None without an answer; one git call per commit
+        and pass. A blob under BLOB_MIN bytes is left out: such files are equal by accident. A submodule ("-")
+        counts by its commit id."""
+        if commit not in self.main_blobs:
+            rc, out = self.cmd([*GIT_PIN, "ls-tree", "-r", "--full-tree", "--format=%(objectname) %(objectsize)", commit])
+            rows = [LS_TREE_RE.fullmatch(x) for x in out.splitlines()]
+            if rc != 0 or not rows or not all(rows):
+                return None
+            self.main_blobs[commit] = {r[1] for r in rows if r[2] == "-" or int(r[2]) >= BLOB_MIN}
+        return self.main_blobs[commit]
 
     def off_main(self, branch, tip=None, pairs=None, said=None):
         """None when nothing reachable from `branch` is missing on local main, else (reason,
@@ -10900,7 +10925,7 @@ class Conveyor:
         a merge pair can add and drop work, so no content check proves a merge). `tip`: prove
         this sha instead of the branch ref, so a caller deletes exactly what was proven. `pairs`:
         a list filled with {commit, main, how: "content"} per commit of main..ref ("main": the
-        oldest local main commit after the previous pair on its paths, see pair_on_main), so a
+        local main commit with the same patch, see pair_on_main), so a
         cleanup snapshot records this proof; an unpairable commit or a git error leaves [None].
         `said`: a set that gets "main" only when git answered that content is missing there (see
         content_missing; a "+" line alone is no such answer, a squash or a split gives one too); a git
@@ -10973,21 +10998,49 @@ class Conveyor:
 
     def pair_on_main(self, ref, main, commits):
         """N6P4INBOX2FIX3: each lane commit (oldest first) -> the oldest main commit after the previous
-        pair that touches its paths (F3), else the nearest one before it; None when any is unpairable.
-        Paths are matched in Python, never passed on argv (F5: the Windows 32767-char command line)."""
-        # shortcut: path overlap, not patch-id; an unrelated main commit on a shared file can win, upgrade if the judge needs exact picks
-        log, lane = self.paths_log(f"{ref}..{main}"), self.paths_log(f"{main}..{ref}")
-        if log is None or lane is None or [c for c, _ in lane] != commits:
+        pair with the same patch (RL3RBFIX2 F3), else the nearest one before it; None when any has none.
+        Two git calls for any number of commits; no path goes on argv (F5: the Windows 32767-char command line)."""
+        rc, out = self.cmd([*GIT_PIN, "rev-list", "--cherry-mark", "--right-only", "--no-merges", "--reverse",
+                            f"{ref}...{main}"])
+        marks = out.split()
+        if rc != 0 or not all(m[0] in "=+" and SHA_RE.fullmatch(m[1:]) for m in marks):
+            return None
+        picks = [m[1:] for m in marks if m[0] == "="]  # the main commits whose patch the lane has too
+        ids = self.patch_ids([*commits, *picks]) if picks else None
+        if ids is None:
             return None
         found, at = [], -1
-        for c, paths in lane:
-            order = [*range(at + 1, len(log)), *range(at, -1, -1)]  # forward first, then back (reordered picks)
-            hit = next((i for i in order if log[i][1] & paths), None)
+        for c in commits:
+            order = [*range(at + 1, len(picks)), *range(at, -1, -1)]  # forward first, then back (reordered picks)
+            hit = next((i for i in order if ids[c] and ids[picks[i]] == ids[c]), None)
             if hit is None:
                 return None
             at = hit
-            found.append({"commit": c, "main": log[hit][0], "how": "content"})
+            found.append({"commit": c, "main": picks[hit], "how": "content"})
         return found
+
+    def patch_ids(self, commits):
+        """{sha: a hash of its patch, "" for an empty or undecodable one} from one git log, or None without an
+        answer. As git patch-id: no line numbers, no ASCII whitespace; a binary file counts by its blob ids."""
+        rc, out = self.cmd([*GIT_PIN, "log", "-p", "-U3", "--no-show-signature", "--no-walk=unsorted", "--format=%x01%H",
+                            "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
+                            "--submodule=short", *commits])
+        ids = {}
+        for rec in ("\n" + out).split("\n\x01")[1:]:  # a patch line never starts with \x01
+            sha, *lines = rec.split("\n")
+            if sha in ids:  # a merge: one record per parent
+                return None
+            kept, index = [], ""
+            for line in lines:
+                if line.startswith("index "):
+                    index = line
+                elif line.startswith("Binary files "):
+                    kept.append(index)
+                elif not line.startswith("@@"):
+                    kept.append(re.sub("[ \t\r]+", "", line))
+            text = "" if "\ufffd" in rec else "\n".join(filter(None, kept))  # U+FFFD: cmd lost a byte here
+            ids[sha] = text and hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+        return ids if rc == 0 and list(ids) == commits else None
 
     def branch_of(self, wt):
         """(rc, the branch checked out at worktree wt or None) from `git worktree list --porcelain`."""
