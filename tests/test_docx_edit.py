@@ -14,13 +14,14 @@ ROOT = Path(__file__).resolve().parents[1]
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 SPACES = (
     'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
-    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+    'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"'
 )
 BOLD = "<w:b/>"
 
 
 def document(inner):
-    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))  # nosec B314
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))  # nosec B314
     body = ET.fromstring(f"<w:body {SPACES}>{inner}</w:body>", parser)  # nosec B314
     return SimpleNamespace(element=SimpleNamespace(body=body))
 
@@ -186,17 +187,78 @@ class DocumentTests(Case):
         names = (
             "ins del moveFrom moveTo moveFromRangeStart moveToRangeStart rPrChange pPrChange sectPrChange tblPrChange "
             "tblPrExChange tblGridChange trPrChange tcPrChange numberingChange cellIns cellDel cellMerge "
-            "customXmlInsRangeStart customXmlDelRangeStart customXmlMoveFromRangeStart customXmlMoveToRangeStart"
+            "customXmlInsRangeStart customXmlDelRangeStart customXmlMoveFromRangeStart customXmlMoveToRangeStart "
+            "moveFromRangeEnd moveToRangeEnd customXmlInsRangeEnd customXmlDelRangeEnd customXmlMoveFromRangeEnd "
+            "customXmlMoveToRangeEnd conflictIns conflictDel customXmlConflictInsRangeStart "
+            "customXmlConflictInsRangeEnd customXmlConflictDelRangeStart customXmlConflictDelRangeEnd"
         )
         for name in names.split():
-            with self.subTest(name=name):
-                self.refused("tracked_changes", f"<w:{name}/>", replace("FIRST", "x"))
+            for prefix in ("w", "w14"):
+                with self.subTest(name=name, prefix=prefix):
+                    self.refused("tracked_changes", f"<{prefix}:{name}/>", replace("FIRST", "x"))
+
+    def not_modelled(self, *inners):
+        for inner in inners:
+            with self.subTest(inner=inner[:80]):
+                self.refused("target_not_plain", inner, replace("FIRST", "x"))
+                self.refused("target_not_plain", inner, replace("nowhere", "x"))  # before any step is looked up
+
+    def test_text_element_with_child_nodes_refused(self):
+        for child in ("<!--c-->", "<?p i?>", "<w:b/>"):
+            self.not_modelled(para(f"<w:r><w:t>one{child}one</w:t></w:r>"))
+            self.not_modelled(para(f"<w:r><w:delText>one{child}</w:delText></w:r>"))
+
+    def test_outer_spaces_without_the_space_attribute_refused(self):
+        for text in (" a", "a ", "\na", "a\t", " "):
+            self.not_modelled(para(f"<w:r><w:t>{text}</w:t></w:r>"))
+        self.not_modelled(para('<w:r><w:t xml:space="default"> a</w:t></w:r>'))
+        self.edited(para("<w:r><w:t>a b\u00a0</w:t></w:r>"), replace("a", "x"))
+
+    def test_table_in_alternate_content_refused(self):
+        one = table([cell(para("A"))])
+        for part in ("Choice", "Fallback"):
+            inner = f"<mc:AlternateContent><mc:{part}>{{}}</mc:{part}></mc:AlternateContent>"
+            self.not_modelled(inner.format(one), inner.format(f"<w:sdt>{one}</w:sdt>"))
+            self.edited(para("a") + inner.format(para("b")), replace("a", "x"))
+
+    def test_paragraph_or_run_in_a_wrong_place_refused(self):
+        inner = para("B")
+        self.not_modelled(para("A", inner), para(f"<w:hyperlink>{inner}</w:hyperlink>"))
+        self.not_modelled(para("A", f"<w:r>{inner}</w:r>"), para("A", f"<w:r>{run('B')}</w:r>"))
+        for lost in (inner, run("B"), table([cell(inner)])):  # the reader does not look inside these
+            self.not_modelled(para("A", props=lost), para("A", props=f"<w:x>{lost}</w:x>"))
+            self.not_modelled(para("A", f"<w:r><w:br>{lost}</w:br></w:r>"))
+
+    def test_text_element_outside_a_run_refused(self):
+        self.not_modelled(table([cell(para("<w:t>old</w:t>"))]), para("<w:hyperlink><w:t>a</w:t></w:hyperlink>"))
+
+    def test_text_outside_a_text_element_refused(self):
+        self.not_modelled(para("a") + "KEEP", para("a", "<w:r/>KEEP"), para("<!--c-->KEEP"), para("<w:r>KEEP</w:r>"))
+        self.not_modelled("<w:sdt>KEEP</w:sdt>", para("<w:r><w:drawing/>KEEP</w:r>"))
+        for held in ("<w:instrText>PAGE</w:instrText>", "<w:drawing><mc:x>12</mc:x>\n</w:drawing>", "<!-- c -->\n"):
+            self.edited(para("a") + "\n " + para(f"<w:r>{held}</w:r>"), replace("a", "x"))
 
     def test_element_cap(self):
         with mock.patch.object(docx_edit, "MAX_ELEMENTS", 6):
             self.refused("document_too_large", para("a"), replace("a", "b"))
         with mock.patch.object(docx_edit, "MAX_ELEMENTS", 8):
             self.edited(para("a") + para("b") + "<w:sectPr/>", replace("a", "b2"))
+
+    def test_copied_format_counts_against_the_element_cap(self):
+        inner = para("a", props="<w:x/>" * 100)  # 105 elements with the body, 101 in each copy
+        steps = [add("a", f"n{number}", "same") for number in range(3)]
+        with mock.patch.object(docx_edit, "MAX_ELEMENTS", 105 + 3 * 101):
+            self.edited(inner, *steps)
+        with mock.patch.object(docx_edit, "MAX_ELEMENTS", 104 + 3 * 101):
+            self.assertEqual(apply_steps(document(inner), steps), Refused("document_too_large"))
+        styled = para(run("a", "<w:x/>" * 9))
+        empty = table([cell(para(props=f"<w:rPr>{'<w:x/>' * 9}</w:rPr>"))])
+        for inner, step in ((styled, add("a", "b", "same")), (empty, put(1, 1, 1, "b"))):
+            size = len(list(document(inner).element.body.iter()))
+            with mock.patch.object(docx_edit, "MAX_ELEMENTS", size + 10):
+                self.edited(inner, step)
+            with mock.patch.object(docx_edit, "MAX_ELEMENTS", size + 9):
+                self.assertEqual(apply_steps(document(inner), [step]), Refused("document_too_large"))
 
     def test_deep_nesting_refused(self):
         deep = "<w:sdt>" * 200 + "</w:sdt>" * 200
@@ -343,6 +405,13 @@ class ParagraphTests(Case):
         self.assertEqual([child.tag for child in doc.element.body.find(f".//{W}tc")[1]], [W + "r"])
         self.assertIsNone(doc.element.body.find(f".//{W}tc")[1][0].find(W + "rPr"))
 
+    def test_symbol_is_no_silent_gap_in_the_paragraph_text(self):
+        inner = para("A", '<w:r><w:sym w:font="Wingdings" w:char="F04A"/></w:r>', "B")
+        for step in (add("AB", "x"), delete("AB"), replace("AB", "x")):
+            self.refused("target_missing", inner, step)
+        for step in (delete("A\ufffdB"), replace("\ufffd", "x")):
+            self.refused("target_not_plain", inner, step)
+
     def test_add_in_a_control_or_behind_a_section_end_refused(self):
         self.refused("target_not_plain", f"<w:sdt><w:sdtContent>{para('a')}</w:sdtContent></w:sdt>", add("a", "b"))
         self.refused("target_not_plain", para("a", props="<w:sectPr/>"), add("a", "b"))
@@ -410,8 +479,14 @@ class CellTests(Case):
         for mark in ('<w:gridSpan w:val="2"/>', "<w:vMerge/>"):
             inner = table([cell(para("a"), props=mark), cell(para("b"))])
             self.refused("merged_cell", inner, put(1, 1, 2, "x"))
+        for mark in ("<w:gridSpan/>", '<w:gridAfter w:val="1"/>', '<w:vMerge w:val=""/>', '<w:hMerge w:val="1"/>'):
+            self.refused("merged_cell", table([cell(para("a"), props=mark)]), put(1, 1, 1, "x"))
         shifted = table([cell(para("a"))]).replace("<w:tr>", "<w:tr><w:trPr><w:gridBefore/></w:trPr>")
         self.refused("merged_cell", shifted, put(1, 1, 1, "x"))
+
+    def test_values_that_merge_nothing(self):
+        for mark in ('<w:gridSpan w:val="1"/>', '<w:gridBefore w:val="0"/>', '<w:gridAfter w:val="0"/>'):
+            self.assertEqual(lines(self.edited(table([cell(para("a"), props=mark)]), put(1, 1, 1, "x"))), ["x"])
 
     def test_row_or_cell_in_a_control_refused(self):
         held = "<w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt>"
@@ -440,7 +515,7 @@ class NothingHalfDoneTests(Case):
 
     def test_body_that_breaks_while_the_result_is_put_in_place(self):
         class Body(list):
-            tag = W + "body"
+            tag, text = W + "body", None
             fail = 0
 
             def __deepcopy__(self, memo):

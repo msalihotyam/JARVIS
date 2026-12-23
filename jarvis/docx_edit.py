@@ -18,7 +18,8 @@ A replacement takes the format of the first run it touches; every other run keep
 paragraph with format "same" copies paragraph and character format of the named one, "plain" has none.
 Only plain text is edited. A target is refused when the edit would touch a field result, a content control, a
 text box, a picture, a note or comment mark, a bookmark or a section end. set_cell also refuses a row with a
-merged cell; the other steps edit the text of a merged cell like any other.
+merged cell; the other steps edit the text of a merged cell like any other. A document that holds something
+this editor does not model, see _check(), is refused as a whole before the first step.
 
 apply_steps() never raises. The steps run on a copy of the body, and the result is put in place in one go at
 the end, so a refusal, EDIT_FAILED included, leaves the document as it was. After success the body element is
@@ -64,22 +65,36 @@ _XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]
 _BREAKS = re.compile("([\n\t])")
 _SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_W14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
+_ALTERNATE = "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"
+_BLANK = " \t\r\n"  # what XML calls white space; a no-break space is text
 
 
-def _w(names):
-    return frozenset(_W + name for name in names.split())
+def _w(names, spaces=(_W,)):
+    return frozenset(space + name for space in spaces for name in names.split())
 
 
 _TRACKED = _w(
     "ins del moveFrom moveTo moveFromRangeStart moveToRangeStart rPrChange pPrChange sectPrChange "
     "tblPrChange tblPrExChange tblGridChange trPrChange tcPrChange numberingChange cellIns cellDel cellMerge "
-    "customXmlInsRangeStart customXmlDelRangeStart customXmlMoveFromRangeStart customXmlMoveToRangeStart"
+    "customXmlInsRangeStart customXmlDelRangeStart customXmlMoveFromRangeStart customXmlMoveToRangeStart "
+    "moveFromRangeEnd moveToRangeEnd customXmlInsRangeEnd customXmlDelRangeEnd customXmlMoveFromRangeEnd "
+    "customXmlMoveToRangeEnd conflictIns conflictDel customXmlConflictInsRangeStart customXmlConflictInsRangeEnd "
+    "customXmlConflictDelRangeStart customXmlConflictDelRangeEnd",
+    (_W, _W14),
 )
 _PLAIN_PLACES = _w("body tbl tr tc")  # a paragraph can be edited when all its ancestors are of these
 _BLOCKS = _w("p tbl sdt customXml altChunk")
 _NO_CONTENT = _w("pPr rPr proofErr lastRenderedPageBreak")
 _CHARS = {_W + "tab": "\t", _W + "ptab": "\t", _W + "br": "\n", _W + "cr": "\n", _W + "noBreakHyphen": "-"}
-_MERGED = _w("gridSpan vMerge hMerge gridBefore gridAfter")
+_CHARS[_W + "sym"] = "\ufffd"  # a picture character: it has a place in the text, but no edit may touch it
+# tag -> the values that merge nothing
+_MERGED = {_W + "gridSpan": ("1",), _W + "gridBefore": ("0",), _W + "gridAfter": ("0",)}
+_MERGED.update(dict.fromkeys(_w("vMerge hMerge"), ()))
+_HOLDS_TEXT = _w("t delText instrText delInstrText fldData binData")
+_WRONG_PARENTS = {_W + "p": _w("p r hyperlink"), _W + "r": _w("r")}
+_CLOSED = _NO_CONTENT | frozenset(_CHARS)  # _visit() does not look inside these
+_CONTENT = _w("p r tbl")
 
 
 @dataclass(frozen=True)
@@ -145,7 +160,8 @@ class _Paragraph:
             self._add(node.text or "", node if plain and not self.open else None, run, link)
             return
         if tag in _CHARS:
-            if node.get(_W + "type", "textWrapping") != "textWrapping":  # page or column break
+            # a symbol, or a page or column break
+            if tag == _W + "sym" or node.get(_W + "type", "textWrapping") != "textWrapping":
                 self.marks.append(self._length)
             self._add(_CHARS[tag], None, run, link)
             return
@@ -174,27 +190,51 @@ class _Paragraph:
         )
 
 
+def _modelled(node, parent, alternate, closed):
+    """False when the steps would not see this element, or not see all of it."""
+    tag, text = node.tag, node.text or ""
+    if parent is not None and (node.tail or "").strip(_BLANK):
+        return False
+    if type(tag) is not str:  # a comment or processing instruction
+        return True
+    if tag in (_W + "t", _W + "delText") and len(node):
+        return False
+    if tag == _W + "t" and (parent != _W + "r" or (text != text.strip(_BLANK) and node.get(_SPACE) != "preserve")):
+        return False  # Word drops outer spaces that are not marked
+    if tag.startswith(_W) and tag not in _HOLDS_TEXT and text.strip(_BLANK):
+        return False
+    if parent in _WRONG_PARENTS.get(tag, ()) or (closed and tag in _CONTENT):
+        return False
+    return not (alternate and tag == _W + "tbl")
+
+
 def _check(body):
-    """Refuse a body that is too large, too deep or has tracked changes. No recursion here."""
+    """The number of elements. Refuses a body that is too large or too deep, has tracked changes or holds
+    something that is not modelled. No recursion here."""
     count = 0
-    stack = [(body, 1)]
-    tracked = False
+    stack = [(body, None, 1, False, False)]
+    tracked = strange = False
     while stack:
-        node, depth = stack.pop()
+        node, parent, depth, alternate, closed = stack.pop()
         count += 1
         if count > MAX_ELEMENTS or depth > MAX_DEPTH:
             raise _Stop(DOCUMENT_TOO_LARGE)
-        tracked = tracked or node.tag in _TRACKED
-        stack.extend((child, depth + 1) for child in node)
-    if tracked:
-        raise _Stop(TRACKED_CHANGES)
+        tag = node.tag
+        tracked = tracked or tag in _TRACKED
+        strange = strange or not _modelled(node, parent, alternate, closed)
+        alternate, closed = alternate or tag == _ALTERNATE, closed or tag in _CLOSED
+        stack.extend((child, tag, depth + 1, alternate, closed) for child in node)
+    if tracked or strange:
+        raise _Stop(TRACKED_CHANGES if tracked else TARGET_NOT_PLAIN)
+    return count
 
 
 class _Editor:
     """The steps, applied to a private copy of the body."""
 
-    def __init__(self, body):
+    def __init__(self, body, count):
         self.body = body
+        self.count = count  # elements of the body, grown by every copy
         self.paragraphs = []
         self.tables = []
         self._fields = 0
@@ -214,6 +254,14 @@ class _Editor:
                 if table and not in_table and not in_paragraph:
                     self.tables.append(child)
                 self._collect(child, plain, in_table or table, in_paragraph)
+
+    def _copy(self, node):
+        self.count += sum(1 for _ in node.iter())
+        if self.count > MAX_ELEMENTS:
+            raise _Stop(DOCUMENT_TOO_LARGE)
+        twin = copy.deepcopy(node)
+        twin.tail = None
+        return twin
 
     def _named(self, text):
         found = [index for index, paragraph in enumerate(self.paragraphs) if paragraph.text == text]
@@ -263,11 +311,11 @@ class _Editor:
         run = self.body.makeelement(_W + "r", {})
         if step["format"] == "same":
             if properties is not None:
-                node.append(_copy(properties))
+                node.append(self._copy(properties))
             source = next((piece.run for piece in named.pieces if piece.end > piece.start), None)
             style = None if source is None else source.find(_W + "rPr")
             if style is not None:
-                run.append(_copy(style))
+                run.append(self._copy(style))
         node.append(run)
         _write_run(run, step["text"])
         named.parent.insert(list(named.parent).index(named.node) + 1, node)
@@ -293,7 +341,9 @@ class _Editor:
         row = _nth(self.tables[step["table"] - 1], "tr", _w("tblPr tblGrid"), step["row"])
         cell = _nth(row, "tc", _w("tblPrEx trPr"), step["column"])
         for part in [row.find(_W + "trPr"), *(other.find(_W + "tcPr") for other in row)]:
-            if part is not None and any(child.tag in _MERGED for child in part):
+            if part is not None and any(
+                child.tag in _MERGED and child.get(_W + "val") not in _MERGED[child.tag] for child in part
+            ):
                 raise _Stop(MERGED_CELL)
         node = _nth(cell, "p", _w("tcPr"), 1)
         paragraph = next(entry for entry in self.paragraphs if entry.node is node)
@@ -308,7 +358,7 @@ class _Editor:
             run = self.body.makeelement(_W + "r", {})
             style = node.find(f"{_W}pPr/{_W}rPr")  # an empty cell keeps its character format here
             if style is not None:
-                run.append(_copy(style))
+                run.append(self._copy(style))
             node.append(run)
         for child in list(run):
             if child.tag != _W + "rPr":
@@ -325,12 +375,6 @@ def _nth(parent, name, others, number):
     if number > len(children):
         raise _Stop(TARGET_MISSING)
     return children[number - 1]
-
-
-def _copy(node):
-    twin = copy.deepcopy(node)
-    twin.tail = None
-    return twin
 
 
 def _set_text(node, text):
@@ -411,8 +455,8 @@ def apply_steps(document, steps):
         body = document.element.body
         if body.tag != _W + "body":
             return Refused(BAD_DOCUMENT)
-        _check(body)
-        editor = _Editor(copy.deepcopy(body))
+        count = _check(body)
+        editor = _Editor(copy.deepcopy(body), count)
     except _Stop as stop:
         return Refused(stop.reason)
     except Exception:  # not a document, or one that cannot be read
