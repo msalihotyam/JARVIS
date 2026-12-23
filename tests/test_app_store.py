@@ -202,19 +202,21 @@ class LinkTests(StoreCase):
     def test_neg_junction_or_symlink_is_refused(self):
         outside = self.tmp / "outside"
         shutil.copytree(self.base / self.commits[0], outside)
-        whole, inner = self.base / self.commits[0], self.app(0) / "jarvis" / "more"
-        for case, link, target in (("copy", whole, outside), ("app", whole / "app", outside / "app"),
-                                   ("inner", inner, outside)):
+        whole = Path(self.commits[0])
+        for case, place, target in (("copy", whole, outside), ("app", whole / "app", outside / "app"),
+                                    ("inner", whole / "app" / "jarvis" / "more", outside)):
             with self.subTest(case):
-                if link.exists():
-                    shutil.rmtree(link)
+                # A new base per round, made without the link's place: a removed folder can stay for a moment.
+                self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"
+                shutil.copytree(self.template, self.base, ignore=lambda folder, names: [
+                    name for name in names if Path(folder, name) == self.template / place])
+                link = self.base / place
                 self.junction(link, target)
                 self.refused("linked", check_copy(self.base, self.commits[0]))
                 self.assertNotIn(self.commits[0], self.prune(3, 2).removed)
                 self.assertTrue((outside / "app/jarvis/a.py").is_file())
                 os.rmdir(link)
-                shutil.rmtree(whole, ignore_errors=True)
-                shutil.copytree(self.template / self.commits[0], whole)
+                self.assertEqual(self.listed()[:3], [3, 2, 1])
         self.assertEqual(self.listed(), [3, 2, 1, 0])
 
     def test_neg_linked_copy_or_app_is_not_listed(self):

@@ -3,7 +3,6 @@ import ast
 import itertools
 import json
 import os
-import shutil
 import stat
 import tempfile
 import threading
@@ -158,7 +157,12 @@ class WriterTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.temp = temp.name
+        self.new_root()
+
+    def new_root(self):
+        """An empty root under a name never used before: a removed folder can stay for a moment."""
+        self.root = Path(tempfile.mkdtemp(dir=self.temp))
         self.folder = self.root / cr.FOLDER
 
     def names(self):
@@ -223,7 +227,7 @@ class WriterTests(unittest.TestCase):
     def test_f2_stored_record_judged_by_own_ttl(self):
         for old, new in ((600, 60), (60, 600), (cr.MAX_TTL, 1)):
             with self.subTest(old=old, new=new):
-                shutil.rmtree(self.folder, ignore_errors=True)
+                self.new_root()
                 self.fill(old)
                 self.assertEqual(Writer(self.root, ttl=new).submit("pause", expect=EXPECT, now=NOW + old - 1),
                                  Refused("busy"))  # still live under their own ttl
@@ -246,7 +250,7 @@ class WriterTests(unittest.TestCase):
         real = Path.unlink
         for error in (PermissionError(13, "in use"), OSError(5, "io")):
             with self.subTest(error=type(error).__name__):
-                shutil.rmtree(self.folder, ignore_errors=True)
+                self.new_root()
                 self.fill(600)
 
                 def locked(path, *args, **kwargs):

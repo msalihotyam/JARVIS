@@ -36,13 +36,19 @@ class Clock:
 
 class BotCase(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="orchbot-"))
-        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
-        self.conv = self.root / "build" / "conveyor"
-        self.conv.mkdir(parents=True)
+        self.tmp = Path(tempfile.mkdtemp(prefix="orchbot-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.new_root()
         self.clock = Clock("2026-10-15T12:00:00")
         self.sleeps = []
         self.posts = []
+
+    def new_root(self):
+        """An empty bot root under a name never used before; a loop calls it once per round, because a folder
+        that was just removed can stay for a moment (a scanner, a late handle)."""
+        self.root = Path(tempfile.mkdtemp(prefix="root-", dir=self.tmp))
+        self.conv = self.root / "build" / "conveyor"
+        self.conv.mkdir(parents=True)
         self.topic = self.root / "wake.topic"
 
     def post(self, topic, text):
@@ -220,10 +226,9 @@ class ConvsafeTest(BotCase):
                             (["DFTONE a -> b", "GLUE 1d1ae24"], {"GLUE": "STATUS: PASS\n"}),  # no FILES
                             (["DFTONE a -> b", "../../X9 -> c"], {})):  # never a path read
             with self.subTest(picks=picks):
+                self.new_root()
                 self.assertEqual(self.integration(picks, DFTONE="FILES: jarvis/a.py\n", **reps),
                                  [("ask_salih_key1", "CONVSAFE", "INT9")])
-                (self.conv / "events.jsonl").unlink()
-                shutil.rmtree(self.root / "build" / "bot", ignore_errors=True)
 
     def test_integration_picks_the_bot_cannot_fully_resolve_ask_salih(self):
         reps = {"DFTONE": "FILES: jarvis/a.py\n", "CONVPACE": "FILES: scripts/conveyor.py\n",
@@ -236,9 +241,8 @@ class ConvsafeTest(BotCase):
                       ["DFTONE a -> b", "", "CONVPACE c -> d"],  # a blank line inside the block
                       []):  # a PICKS header with no pick lines
             with self.subTest(picks=picks):
+                self.new_root()
                 self.assertEqual(self.integration(picks, **reps), [("ask_salih_key1", "CONVSAFE", "INT9")])
-                (self.conv / "events.jsonl").unlink()
-                shutil.rmtree(self.root / "build" / "bot", ignore_errors=True)
 
     def test_integration_pick_touching_conveyor_asks_salih(self):
         self.assertEqual(self.integration(["e3f741a -> df463a5 CONVPACE"],
@@ -1277,8 +1281,7 @@ class AsksTest(BotCase):
         for status in ({"pid": 200}, {"pid": 200, "updated_at": "2026-10-15T12:05:00"},
                        {"pid": 200, "updated_at": "2026-10-15T12:40:00"}):
             with self.subTest(status=status):
-                shutil.rmtree(self.root / "build" / "bot", ignore_errors=True)
-                (self.conv / "events.jsonl").unlink(missing_ok=True)
+                self.new_root()
                 self.clock.set("2026-10-15T12:00:00")
                 self.push(["scripts/conveyor.py"])
                 self.put("build/conveyor/status.json", status)
@@ -1312,8 +1315,7 @@ class AsksTest(BotCase):
 
         for started in (gone, lambda pid: None):
             with self.subTest(started=started):
-                shutil.rmtree(self.root / "build" / "bot", ignore_errors=True)
-                (self.conv / "events.jsonl").unlink(missing_ok=True)
+                self.new_root()
                 self.put("build/conveyor/lanes.json", {"L2": {"files": ["scripts/conveyor.py"]}})
                 self.events({"ts": "2026-10-15T11:05:00", "event": "push", "sha": SHA,
                              "approval": f"push-{SHA}-L2"})
@@ -1348,7 +1350,7 @@ class AsksTest(BotCase):
     def test_t2_lanes_missing_or_not_list_is_unknown_not_idle(self):
         for lanes in ({}, {"lanes": None}, {"lanes": {"L1": "working"}}):
             with self.subTest(lanes=lanes):
-                shutil.rmtree(self.root / "build" / "bot", ignore_errors=True)
+                self.new_root()
                 self.put("build/conveyor/status.json",
                          {"backlog": [{"id": "T2X", "state": "needs_t2_approval"}], **lanes})
                 ds = self.run_bot() + self.run_bot()
@@ -1388,7 +1390,7 @@ class AsksTest(BotCase):
     def test_t2_unreadable_or_live_non_working_lane_is_busy(self):
         for lane in ("L1", {"state": "blocked"}, {"state": "Starting"}, {"state": ["working"]}):
             with self.subTest(lane=lane):
-                shutil.rmtree(self.root / "build" / "bot", ignore_errors=True)
+                self.new_root()
                 self.put("build/conveyor/status.json",
                          {"backlog": [{"id": "T2X", "state": "needs_t2_approval"}], "lanes": [lane]})
                 self.run_bot()
@@ -1463,9 +1465,7 @@ class AsksTest(BotCase):
                           ("build/conveyor/status.json", {"backlog": "nope"}),
                           ("build/conveyor/status.json", {"backlog": [{"state": "needs_t2_approval"}]})):
             with self.subTest(data=data):
-                shutil.rmtree(self.root / "build" / "bot", ignore_errors=True)
-                for f in ("lanes.json", "status.json"):
-                    (self.conv / f).unlink(missing_ok=True)
+                self.new_root()
                 self.put(rel, data)
                 ds = self.run_bot() + self.run_bot()
                 self.assertEqual(self.asks(), [])

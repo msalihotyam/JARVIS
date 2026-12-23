@@ -51,8 +51,12 @@ def count_index_builds(*modules: object) -> tuple[list[object], contextlib.ExitS
 class ShadowRunTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name).resolve()
         self.addCleanup(self._tmp.cleanup)
+        self.new_root()
+
+    def new_root(self) -> None:
+        """A filled root under a name never used before: a removed folder can stay for a moment."""
+        self.root = Path(tempfile.mkdtemp(dir=self._tmp.name)).resolve()
         self.lanes = {"A": {"finished": True, "status": "PASS", "started_ts": "100", "finished_ts": "160"},
                       "B": {"finished": True, "status": "BLOCKED", "started_ts": "200", "finished_ts": "230"}}
         self.write("build/conveyor/lanes.json", json.dumps(self.lanes))
@@ -389,11 +393,11 @@ class ShadowRunTest(unittest.TestCase):
         return mock.patch.object(run.N6, "read", read)
 
     def test_a_packed_refs_failure_keeps_the_loose_ref_evidence(self) -> None:
-        self.write(".git/HEAD", "ref: refs/heads/main\n")
-        self.write(".git/refs/heads/worktree-A", SHA + "\n")
         for error in (PermissionError("denied"), RuntimeError("boom")):
             with self.subTest(error=type(error).__name__):
-                shutil.rmtree(self.root / "build" / "n6", ignore_errors=True)
+                self.new_root()
+                self.write(".git/HEAD", "ref: refs/heads/main\n")
+                self.write(".git/refs/heads/worktree-A", SHA + "\n")
                 self.on()
                 err = io.StringIO()
                 with self.refuse_packed(error), contextlib.redirect_stderr(err):
@@ -415,11 +419,11 @@ class ShadowRunTest(unittest.TestCase):
         packed.assert_called_once()
 
     def test_unknown_only_when_neither_ref_source_answers(self) -> None:
-        self.write(".git/HEAD", "ref: refs/heads/main\n")
-        (self.root / ".git/refs/heads").mkdir(parents=True, exist_ok=True)
         for error, where in ((PermissionError("denied"), "note"), (RuntimeError("boom"), "stderr")):
             with self.subTest(error=type(error).__name__):
-                shutil.rmtree(self.root / "build" / "n6", ignore_errors=True)
+                self.new_root()
+                self.write(".git/HEAD", "ref: refs/heads/main\n")
+                (self.root / ".git/refs/heads").mkdir(parents=True, exist_ok=True)
                 self.on()
                 err = io.StringIO()
                 with self.refuse_packed(error), contextlib.redirect_stderr(err):
@@ -2989,7 +2993,8 @@ class StepLogTest(unittest.TestCase):
 
 class SnapRunTest(unittest.TestCase):
     """N6SNAP1: the note carries the hash of the bytes judged; those bytes are kept create-only."""
-    setUp, write, on, judge = ShadowRunTest.setUp, ShadowRunTest.write, ShadowRunTest.on, ShadowRunTest.judge
+    setUp, new_root, write = ShadowRunTest.setUp, ShadowRunTest.new_root, ShadowRunTest.write
+    on, judge = ShadowRunTest.on, ShadowRunTest.judge
 
     def note(self, lane: str) -> str:
         texts = [json.loads(x)["text"] for x in self.notes.read_text(encoding="utf-8").splitlines()]

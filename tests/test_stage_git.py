@@ -336,7 +336,7 @@ class StageGitTests(unittest.TestCase):
 
 class ImportCommitTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TEMP"], ignore_cleanup_errors=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=os.environ["TEMP"])
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name).resolve()
         self.stage = self.home / "stage"
@@ -566,6 +566,9 @@ class ImportCommitTests(unittest.TestCase):
     def test_timeout_kills_both_sides(self):
         hang = [sys.executable, "-I", "-c", "import time; time.sleep(600)"]
         drain = [sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"]
+        # Only this folder may stay behind: a killed process can hold it for a moment.
+        own = tempfile.TemporaryDirectory(dir=os.environ["TEMP"], ignore_cleanup_errors=True)
+        self.addCleanup(own.cleanup)
         for producer, consumer in ((hang, drain), (drain, hang), (hang, hang)):
             popen = subprocess.Popen
             started = []
@@ -575,7 +578,7 @@ class ImportCommitTests(unittest.TestCase):
                 return started[-1]
 
             # A new folder per round: a killed process can keep the old one alive for a moment.
-            scratch = Path(tempfile.mkdtemp(prefix="scratch-", dir=self.home))
+            scratch = Path(tempfile.mkdtemp(prefix="scratch-", dir=own.name))
             with patch("subprocess.Popen", side_effect=spy), \
                     self.assertRaisesRegex(StageGitError, "TimeoutExpired"):
                 _pipe(producer, consumer, b"", dict(os.environ), scratch, 0.5)

@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_app_store.LinkTests": 4.3, "tests.test_conv_request.WriterTests": 1.9, "tests.test_n6_shadow_run.ShadowRunTest": 4.7, "tests.test_n6_shadow_run.SnapRunTest": 0.6, "tests.test_orchbot.ConvsafeTest": 0.8, "tests.test_orchbot.AsksTest": 1.7, "tests.test_stage_git.ImportCommitTests": 23.6}}
