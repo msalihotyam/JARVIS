@@ -1,0 +1,183 @@
+"""E7HOME1: the home (data) folder of a code folder, named by a marker file inside a stored copy.
+
+A stored copy of JARVIS runs its own code but keeps its data in the main checkout: <copy>/app_home.json,
+exactly {"schema": 1, "home": <real path of the main checkout>}, says where that is. No marker = the code
+folder itself, as before copies existed. Any doubt about a marker is a Refused, never the copy: data
+written into a copy would be lost with it. No environment variable is read, so another program cannot
+redirect the data folder. A reason never holds a path.
+Stdlib only, no network, no process; no public function raises (a typed Refused instead).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+SCHEMA = 1
+MARKER = "app_home.json"
+KEYS = frozenset(("schema", "home"))
+CAP = 4096  # bytes of a marker read at most
+BOM = b"\xef\xbb\xbf"
+_LOCAL = re.compile(r"[A-Za-z]:\\")  # a drive path; never relative, UNC, device or rooted without a drive
+
+
+@dataclass(frozen=True)
+class Refused:
+    reason: str
+
+
+@dataclass(frozen=True)
+class Home:
+    path: Path
+    marked: bool  # True: a marker named it, the code folder is a copy
+
+
+@dataclass(frozen=True)
+class Ok:
+    path: str
+
+
+class _Refuse(Exception):
+    pass
+
+
+def find(code_root):
+    """The home folder of code_root -> Home | Refused. No marker: code_root itself, unchanged."""
+    try:
+        code = _code(code_root)
+        home = _marked_home(code)
+        return Home(Path(code_root), False) if home is None else Home(Path(home), True)
+    except _Refuse as exc:
+        return Refused(str(exc))
+    except Exception as exc:
+        return Refused(f"unexpected: {type(exc).__name__}")
+
+
+def write(code_root, *, home):
+    """Mark code_root as a copy whose data lives in home -> Ok(marker path) | Refused.
+
+    Writes only what find() accepts. The same home again is Ok; a broken marker or one that names
+    another home is never replaced."""
+    try:
+        code = _code(code_root)
+        if type(home) not in (str, type(Path())):
+            raise _Refuse("home type")
+        data = json.dumps({"schema": SCHEMA, "home": str(home)}).encode("utf-8")
+        wanted = _parse(data, code)
+        path = os.path.join(code, MARKER)
+        there = _marked_home(code)
+        if there is None:
+            _create(path, data)
+        elif there != wanted:
+            raise _Refuse("marker names another home")
+        return Ok(path)
+    except _Refuse as exc:
+        return Refused(str(exc))
+    except Exception as exc:
+        return Refused(f"unexpected: {type(exc).__name__}")
+
+
+def _code(value):
+    """The real path of an existing code folder."""
+    if type(value) not in (str, type(Path())):
+        raise _Refuse("code root type")
+    if not os.path.isabs(value):
+        raise _Refuse("code root not absolute")
+    try:
+        real = os.path.realpath(value, strict=True)
+    except (OSError, ValueError):  # ValueError: a NUL in it
+        raise _Refuse("code root missing") from None
+    if not os.path.isdir(real):
+        raise _Refuse("code root not a folder")
+    return real
+
+
+def _marker_stat(folder):
+    """lstat of folder's marker, None only when there is none; any other failure refuses."""
+    try:
+        return os.lstat(os.path.join(folder, MARKER))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise _Refuse("marker unreadable") from None
+
+
+def _marked_home(code):
+    """The home that code's marker names; None when code has no marker."""
+    info = _marker_stat(code)
+    if info is None:
+        return None
+    if not stat.S_ISREG(info.st_mode):  # a folder, a junction or a symlink
+        raise _Refuse("marker not a file")
+    try:
+        with open(os.path.join(code, MARKER), "rb") as src:
+            raw = src.read(CAP + 1)
+    except OSError:
+        raise _Refuse("marker unreadable") from None
+    return _parse(raw, code)
+
+
+def _pairs(pairs):
+    body = dict(pairs)
+    if len(body) != len(pairs):
+        raise _Refuse("marker duplicate key")
+    return body
+
+
+def _parse(raw, code):
+    """The checked home in the raw bytes of code's marker."""
+    if len(raw) > CAP:
+        raise _Refuse("marker too large")
+    if raw.startswith(BOM):
+        raise _Refuse("marker bom")
+    try:
+        body = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
+    except (ValueError, RecursionError):  # not utf-8 or not json
+        raise _Refuse("marker bad json") from None
+    if type(body) is not dict or set(body) != KEYS:
+        raise _Refuse("marker keys")
+    if type(body["schema"]) is not int or body["schema"] != SCHEMA:
+        raise _Refuse("marker schema")
+    return _home(body["home"], code)
+
+
+def _home(text, code):
+    """text when it is the real path of an existing local folder outside code that is no copy itself."""
+    if type(text) is not str:
+        raise _Refuse("home type")
+    if not _LOCAL.match(text):  # before any file access: asking about a UNC path is network traffic
+        raise _Refuse("home not a local absolute path")
+    try:
+        real = os.path.realpath(text, strict=True)
+    except (OSError, ValueError):
+        raise _Refuse("home missing") from None
+    if real != text:  # "..", a link, a mapped drive, 8.3, other case, trailing dot or separator, a stream
+        raise _Refuse("home not canonical")
+    if not os.path.isdir(text):
+        raise _Refuse("home not a folder")
+    if Path(text).is_relative_to(code):
+        raise _Refuse("home inside the copy")
+    if _marker_stat(text) is not None:
+        raise _Refuse("home is a copy itself")
+    return text
+
+
+def _create(path, data):
+    """Write path whole or not at all; an existing file is never replaced (rename refuses it on Windows)."""
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp, "xb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.rename(tmp, path)
+    except OSError as exc:
+        try:
+            os.remove(tmp)
+        except OSError:  # the tmp file was never created
+            pass
+        raise _Refuse(f"write: {type(exc).__name__}") from None
