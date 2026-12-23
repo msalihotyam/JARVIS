@@ -5,13 +5,14 @@ always ``<old app>\\current\\JARVIS.exe``. Only a link with exactly that target 
 another target, or one that cannot be read without doubt, stays where it is.
 
 The move is one rename: nothing is deleted, nothing in the archive is replaced, and no file of the
-old app is opened or changed. Without ``apply`` nothing changes at all.
+old app is read or changed. Without ``apply`` nothing changes at all.
 
 The link is read as bytes ([MS-SHLLINK]), because asking Windows would mean COM or a new process. A
 link names its target twice, as a list of shell items (which Windows opens) and as a path; both must
 agree. Each byte that decides the target must have the value that Windows writes, or the link stays: a
-link that says one thing here and another to Windows is not moved. No path has a default. ``retire``
-never raises on bad input: it returns ``Refused`` with a fixed reason and no path.
+link that says one thing here and another to Windows is not moved. A path that differs from the old
+app's in letter case only can still be another file; there Windows is asked. No path has a default.
+``retire`` never raises on bad input: it returns ``Refused`` with a fixed reason and no path.
 
     python scripts/retire_old_link.py --desktop DIR --old-app DIR --archive DIR [--apply]
 """
@@ -86,7 +87,8 @@ def retire(desktop: str | Path, old_app: str | Path, archive: str | Path, *,
         if there == here:
             raise _No("bad_path")
         link = here / _LINK_NAME
-        if os.path.normcase(_target(_read(link))) != os.path.normcase(app / "current" / "JARVIS.exe"):
+        wanted = str(app / "current" / "JARVIS.exe")
+        if not all(_same(path, wanted) for path in _targets(_read(link))):
             raise _No("other_target")
         if apply is not True:
             return Retired(False, None)
@@ -123,8 +125,18 @@ def _read(link: Path) -> bytes:
     return raw
 
 
-def _target(raw: bytes) -> str:
-    """The path that the link opens, if both of its records name the same one."""
+def _same(path: str, wanted: str) -> bool:
+    """Whether both name one file: a case-sensitive folder can hold ``Old`` and ``old``."""
+    if os.path.normcase(path) != os.path.normcase(wanted):
+        return False
+    try:
+        return path == wanted or os.path.samefile(path, wanted)
+    except (OSError, ValueError):
+        raise _No("unreadable_link") from None
+
+
+def _targets(raw: bytes) -> tuple[str, str]:
+    """The path in each of the link's two records, if they differ in letter case at most."""
     try:
         size, kind, flags = struct.unpack_from("<I16sI", raw)
         if size != 76 or kind != _LINK_CLASS:
@@ -137,9 +149,7 @@ def _target(raw: bytes) -> str:
         if where != _LOCAL_PATH_ONLY:
             raise ValueError("not a local target")
         target = _ascii(raw, info + base) + _ascii(raw, info + suffix)
-        if not _agree(raw[size + 2:info], raw[info:], target):
-            raise ValueError("two targets")
-        return target
+        return target, _item_path(raw[size + 2:info], raw[info:], target)
     except (ValueError, struct.error):
         raise _No("unreadable_link") from None
 
@@ -148,8 +158,8 @@ def _ascii(raw: bytes, start: int) -> str:
     return raw[start:raw.index(b"\0", start)].decode("ascii")
 
 
-def _agree(ids: bytes, rest: bytes, target: str) -> bool:
-    """Whether the shell items lead to ``target``, from "This PC" or from the user's own folder.
+def _item_path(ids: bytes, rest: bytes, target: str) -> str:
+    """``target`` as the shell items spell it, from "This PC" or from the user's own folder.
 
     ``rest`` is the link after the items: no block in it may put them below another folder.
     """
@@ -158,24 +168,30 @@ def _agree(ids: bytes, rest: bytes, target: str) -> bool:
     while size := struct.unpack_from("<H", ids, at)[0]:
         items.append(ids[at:at + size])
         at += size
-    parts = os.path.normcase(target).split("\\")
+    parts = target.replace("/", "\\").split("\\")
     if len(items) < 3:
-        return False
+        raise ValueError("no file")
     root = items[0][2:20]
     if root == b"\x1f\x50" + _THIS_PC:
         if _SPECIAL_FOLDER in rest or _KNOWN_FOLDER in rest:
-            return False
-        if len(items[1]) != 25 or items[1][2:7].lower() != f"/{parts[0]}\\\0".encode("ascii"):
-            return False
-        return [*map(_name, items[2:-1], repeat(_FOLDER)), _name(items[-1], _FILE)] == parts[1:]
-    if root == b"\x1f\x49" + _USER_FOLDER:  # it stands for C:\Users\<name>
+            raise ValueError("another folder")
+        if len(items[1]) != 25 or items[1][2:7].lower() != f"/{parts[0]}\\\0".lower().encode("ascii"):
+            raise ValueError("another drive")
+        head, names = parts[:1], []
+    elif root == b"\x1f\x49" + _USER_FOLDER:  # it stands for C:\Users\<name>
         end = struct.pack("<I", len(items[0]))
         for kind, own in ((_SPECIAL_FOLDER, _USER_SPECIAL + end), (_KNOWN_FOLDER, _USER_KNOWN + end)):
             if rest.count(kind) != rest.count(own):
-                return False
-        names = [_first_name(items[1]), *map(_name, items[2:-1], repeat(_FOLDER)), _name(items[-1], _FILE)]
-        return parts[1:2] == ["users"] and names == parts[3:]
-    return False
+                raise ValueError("another folder")
+        if [*map(os.path.normcase, parts[1:2])] != ["users"]:
+            raise ValueError("not below a user")
+        head, names = parts[:3], [_first_name(items[1])]
+    else:
+        raise ValueError("another root")
+    names += [*map(_name, items[2:-1], repeat(_FOLDER)), _name(items[-1], _FILE)]
+    if [*map(os.path.normcase, names)] != [*map(os.path.normcase, parts[len(head):])]:
+        raise ValueError("two targets")
+    return "\\".join([*head, *names])
 
 
 def _first_name(item: bytes) -> str:
@@ -202,7 +218,7 @@ def _long_name(item: bytes, block: int) -> str:
             or item[-2:] != struct.pack("<H", block)):
         raise ValueError("no long name")
     text = item[block + start:].decode("utf-16-le", "replace")
-    return os.path.normcase(text.partition("\0")[0])
+    return text.partition("\0")[0]
 
 
 def _move(link: Path, archive: Path) -> Path:

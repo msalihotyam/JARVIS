@@ -164,6 +164,50 @@ class NegativeTests(_Case):
                 self.assert_kept("other_target")
                 self.link.unlink()
 
+    def test_neg_link_in_other_letter_case_needs_the_same_file(self):
+        """A case-sensitive folder can hold two installs, "JARVIS" and "jarvis"; samefile stands for it."""
+        other = self.target.replace(r"\JARVIS\current", r"\jarvis\current")
+        self.assertNotEqual(other, self.target)
+        cases = {  # the path record, the shell items, the typed folder
+            "both records": (other, pc_items(other), self.app),
+            "path record only": (other, pc_items(self.target), self.app),
+            "shell items only": (self.target, pc_items(other), self.app),
+            "file name in the items": (self.target, pc_items(self.target[:-3] + "EXE"), self.app),
+            "typed folder": (self.target, pc_items(self.target), str(self.app).lower()),
+        }
+        for name, (path, items, app) in cases.items():
+            self.link.write_bytes(link_bytes(path, items=items))
+            for answer, reason in ((False, "other_target"), (PermissionError(), "unreadable_link"),
+                                   (FileNotFoundError(), "unreadable_link"), (ValueError(), "unreadable_link")):
+                with self.subTest(name, answer=answer), mock.patch.object(
+                        mod.os.path, "samefile", side_effect=[answer]) as asked:
+                    self.assert_kept(reason, old_app=app)
+                    asked.assert_called_once()
+            with self.subTest(name, answer=True):
+                self.assertEqual(self.run_it(old_app=app, apply=False), Retired(False, None))
+
+    def test_neg_user_folder_link_in_other_letter_case_needs_the_same_file(self):
+        self.user_link()
+        for app in (str(self.app).upper(), str(self.app).lower()):
+            with self.subTest(app=app[-6:]):
+                with mock.patch.object(mod.os.path, "samefile", return_value=False):
+                    self.assert_kept("other_target", old_app=app)
+                self.assertEqual(self.run_it(old_app=app, apply=False), Retired(False, None))
+        target = r"C:\Users\nobody\Apps\JARVIS\current\JARVIS.exe"
+        for spelled in (target.replace("Apps", "apps"), target.replace("current", "Current")):
+            self.link.write_bytes(link_bytes(target, items=user_items(spelled)))
+            with mock.patch.object(mod.os.path, "samefile", return_value=False) as asked:
+                self.assert_kept("other_target", old_app=r"C:\Users\nobody\Apps\JARVIS")
+            asked.assert_called_once_with(spelled, target)
+
+    def test_neg_same_file_under_another_name_is_kept(self):
+        twin = self.release / "twin.exe"
+        os.link(self.release / "JARVIS.exe", twin)
+        for other in (self.app / "current" / "twin.exe", self.release / "JARVIS.exe"):
+            self.assertTrue(os.path.samefile(other, self.target))
+            self.link.write_bytes(link_bytes(str(other)))
+            self.assert_kept("other_target")
+
     def test_neg_unreadable_link_is_kept(self):
         good = pc_items(self.target)
         cases = {
