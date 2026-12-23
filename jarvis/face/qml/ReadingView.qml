@@ -208,6 +208,7 @@ Item {
                     time: row.time
                     readMinutes: row.readMinutes
                     blocks: row.blocks
+                    chips: row.chips
                     collapsed: view.collapsedIds["id:" + row.entryId] === true
                     onCollapseToggled: view.toggleCollapsed(row.entryId)
                 }

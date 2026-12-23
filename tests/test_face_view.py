@@ -14,7 +14,7 @@ from unittest.mock import patch
 os.environ["QT_QPA_PLATFORM"] = "offscreen"  # forced: an inherited xcb on a headless runner would abort
 
 import shiboken6  # noqa: E402
-from PySide6.QtCore import Property, QCoreApplication, QEvent, QObject, QPersistentModelIndex, QThreadPool, QUrl  # noqa: E402
+from PySide6.QtCore import Property, QCoreApplication, QEvent, QObject, QPersistentModelIndex, Qt, QThreadPool, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 from jarvis.face import pair_form, port, speak_player, status_word, tokens, view, wire  # noqa: E402
@@ -29,8 +29,8 @@ def row(i, who="JARVIS", text="merhaba", **kw):
     return port.Row(entry_id=str(i), kind="turn", who=who, label="Masaüstü", text=text, time=f"t{i}", **kw)
 
 
-def vm(*rows, link="ok", mode="yazili"):
-    return port.ViewModel(rows=tuple(rows), ring="idle", focus_label="", mode=mode, window="normal", link=link)
+def vm(*rows, link="ok", mode="yazili", window="normal"):
+    return port.ViewModel(rows=tuple(rows), ring="idle", focus_label="", mode=mode, window=window, link=link)
 
 
 class Clock:
@@ -1555,6 +1555,8 @@ def job_detail(n=0, **more):
 class JobDetailPaneTest(unittest.TestCase):
     """AC3UI1: face.jobDetail, the map the job rows read."""
 
+    setUp = own_views  # UIGC1: its workers collected dropped FaceViews off the UI thread (0xC0000005 in a later test)
+
     def shown(self, *views):
         """A FaceView that has read the first view, and the names of its later signals."""
         answers = [lambda v=v: v for v in views]
@@ -1619,6 +1621,155 @@ class JobDetailPaneTest(unittest.TestCase):
         self.assertEqual(local, remote)
         self.assertEqual(len(local), port.JOB_DETAIL_CAP)
         self.assertEqual({len(d["preview"]) for d in local.values()}, {600})
+
+
+def out_chip(name, **kw):
+    return port.Chip(name=name, size=None, kind="file", **kw)
+
+
+OUTPUTS = ("a.md", "B.DOCX", "c.xlsx", "d.csv", "e.html", "f.svg")
+
+
+class OutputChipViewTests(unittest.TestCase):
+    """CHATFILEUI1: a click on a reply's file chip becomes one signal with the row's id and the chip's index."""
+
+    setUp = own_views  # UIGC1
+
+    def face(self, *rows, ready=True, link="ok"):
+        rows = rows or (row("reply:1", chips=tuple(map(out_chip, OUTPUTS))),)
+        face = view.FaceView(Script(lambda: vm(*rows, link=link)), Clock())
+        face.setOutputReady(ready)
+        self.asked, self.notices = [], []
+        face.outputOpenRequested.connect(lambda *a: self.asked.append(("open", *a)))
+        face.outputSaveRequested.connect(lambda *a: self.asked.append(("save", *a)))
+        face.outputNoticeChanged.connect(lambda: self.notices.append(face.outputNotice))
+        return face
+
+    def refused(self, face, reason, *args):
+        for slot in (face.outputOpen, face.outputSave, lambda e, i: face.outputResult(e, i, "saved")):
+            got = slot(*args)
+            self.assertIsInstance(got, port.Refusal, args)
+            self.assertEqual(got.reason, reason, args)
+        self.assertEqual((self.asked, self.notices, face.outputNotice), ([], [], {}))
+
+    def test_unknown_row_does_nothing(self):
+        face = self.face()
+        for entry_id in ("reply:2", "", "1", view.EARLIER_ID):
+            self.refused(face, "unknown_entry", entry_id, 0)
+
+    def test_bad_index_does_nothing(self):
+        face = self.face()
+        for index in (-1, len(OUTPUTS), 10 ** 30):
+            self.refused(face, "unknown_entry", "reply:1", index)
+        for index in (True, False, 0.0, "0", None, []):
+            self.refused(face, "bad_entry", "reply:1", index)
+
+    def test_bad_entry_types_do_nothing(self):
+        class Sub(str):
+            pass
+
+        face = self.face()
+        for entry_id in (None, 1, b"reply:1", [], {}, Sub("reply:1")):
+            self.refused(face, "bad_entry", entry_id, 0)
+
+    def test_attachment_is_not_an_output(self):
+        for rows in (row("in:1", who="Salih", chips=(out_chip("a.md"),)),
+                     row("reply:1", chips=(port.Chip(name="a.md", size=1, kind="image"),)),
+                     row("reply:1", chips=(out_chip("a.md", origin="pc"),)),
+                     row("reply:1", chips=(out_chip("a.md", attachment_id="att_0123456789abcdef"),))):
+            face = self.face(rows)
+            self.refused(face, "not_output", rows.entry_id, 0)
+
+    def test_off_until_the_shell_says_ready(self):
+        face = self.face(ready=False)
+        seen = []
+        face.outputAvailableChanged.connect(lambda: seen.append(face.outputAvailable))
+        self.assertIs(view.FaceView(Script(vm), Clock()).outputAvailable, False)
+        for ready in (1, "yes", None, object()):
+            face.setOutputReady(ready)
+            self.assertIs(face.outputAvailable, False)
+        for slot in (face.outputOpen, face.outputSave):
+            self.assertEqual(slot("reply:1", 0).reason, "not_available")
+        self.assertEqual((self.asked, seen), ([], []))
+        face.setOutputReady(True)
+        face.setOutputReady(True)
+        self.assertEqual(seen, [True])
+
+    def test_no_link_asks_nothing(self):
+        face = self.face(link="unreachable")
+        self.assertNotEqual(face.link, "ok")
+        for slot in (face.outputOpen, face.outputSave):
+            self.assertEqual(slot("reply:1", 0).reason, "no_link")
+        self.assertEqual(self.asked, [])
+
+    def test_open_takes_three_kinds_and_save_takes_all(self):
+        face = self.face()
+        for index, name in enumerate(OUTPUTS):
+            self.asked.clear()
+            if index < 3:
+                self.assertIsNone(face.outputOpen("reply:1", index), name)
+                self.assertEqual(self.asked, [("open", "reply:1", index)])
+            else:
+                self.assertEqual(face.outputOpen("reply:1", index).reason, "not_openable", name)
+                self.assertEqual(self.asked, [])
+            self.asked.clear()
+            self.assertIsNone(face.outputSave("reply:1", index), name)
+            self.assertEqual(self.asked, [("save", "reply:1", index)])
+        self.assertEqual(face.outputOpenKinds, [".md", ".docx", ".xlsx"])
+
+    def test_result_is_one_known_line_and_a_new_click_clears_it(self):
+        face = self.face()
+        for code, text in (("opened", "Açıldı"), ("gone", "Dosya artık yok"), ("too_large", "Dosya çok büyük"),
+                           ("no_link", "Bağlantı yok"),
+                           ("saved", "İndirilenler içindeki JARVIS klasörüne kaydedildi"),
+                           ("C:/Users/x/a.md", "İşlem yapılamadı"), (None, "İşlem yapılamadı"),
+                           ([], "İşlem yapılamadı")):
+            self.assertIsNone(face.outputResult("reply:1", 1, code))
+            self.assertEqual(face.outputNotice, {"entryId": "reply:1", "index": 1, "text": text})
+        self.notices.clear()
+        face.outputResult("reply:1", 1, None)                        # the same line again: no signal
+        self.assertEqual(self.notices, [])
+        face.outputNotice["text"] = "x"                              # a reader cannot change what the face holds
+        self.assertEqual(face.outputNotice["text"], "İşlem yapılamadı")
+        face.outputSave("reply:1", 0)
+        self.assertEqual((face.outputNotice, self.notices), ({}, [{}]))
+
+    def test_result_cannot_be_called_from_qml(self):
+        meta = view.FaceView.staticMetaObject
+        names = {bytes(meta.method(i).name()).decode() for i in range(meta.methodCount())}
+        self.assertLessEqual({"outputOpen", "outputSave"}, names)
+        self.assertFalse({"outputResult", "setOutputReady"} & names)
+
+    def test_an_inner_fault_is_a_refusal(self):
+        face = self.face()
+        with patch.object(face, "_output_chip", side_effect=RuntimeError("secret.md")):
+            for got in (face.outputOpen("reply:1", 0), face.outputSave("reply:1", 0),
+                        face.outputResult("reply:1", 0, "saved")):
+                self.assertEqual(got.reason, "internal")
+                self.assertNotIn("secret", repr(got))
+
+    def test_both_machines_click_at_once_and_each_asks_its_own_shell(self):
+        reply = port.Row("reply:1", "text", "JARVIS", "Masaüstü", "merhaba", "10:00",  # a row the wire takes
+                         chips=tuple(map(out_chip, OUTPUTS)))
+        full = vm(reply, window="large")
+        barrier = threading.Barrier(2)
+
+        def window(setup):
+            face = view.FaceView(port.FakeService(views=(full,)) if setup == "predator-local" else
+                                 Script(lambda: wire.decode_view(wire.encode_view("b", 1, full))[2]), lambda: T0)
+            face.setOutputReady(True)
+            asked = []
+            face.outputOpenRequested.connect(lambda *a: asked.append(a), Qt.ConnectionType.DirectConnection)
+            barrier.wait(10)
+            for _ in range(20):
+                face.refresh()
+                face.outputOpen("reply:1", 0 if setup == "predator-local" else 1)
+            return set(asked), len(asked)
+
+        with ThreadPoolExecutor(2) as pool:
+            local, remote = pool.map(window, ("predator-local", "nitro-remote"))
+        self.assertEqual(local, ({("reply:1", 0)}, 20))
+        self.assertEqual(remote, ({("reply:1", 1)}, 20))
 
 
 if __name__ == "__main__":

@@ -353,6 +353,10 @@ class FaceView(QObject):
     jobDetailChanged = Signal()  # AC3UI1
     speechChanged = Signal()  # FACESPEAKBIND1A2
     speakingChanged = Signal()
+    outputAvailableChanged = Signal()  # CHATFILEUI1
+    outputNoticeChanged = Signal()
+    outputOpenRequested = Signal(str, int)  # to the shell: the reply row's id and the chip's index, never a name or path
+    outputSaveRequested = Signal(str, int)
     _shoot = Signal()  # queued to _take: one later call on the UI thread
     _stopOwed = Signal(int, object)  # queued to _stop_job: the service's stop leaves after the press handler
 
@@ -412,6 +416,7 @@ class FaceView(QObject):
         self._dict_ok = True  # DICTAVAIL1: the last good ViewModel's dictation_available; only identity False is off
         self._attach_ok = False  # attachAvailable; _update_attach owns it
         self._file_attacher, self._file_ok, self._file_busy = None, False, False  # FILEATT1: fileAttachAvailable
+        self._output_ready, self._output_notice = False, {}  # CHATFILEUI1: off until the shell can open and save
         self._speech_ok = self._speaking = False  # FACESPEAKBIND1A2: speechAvailable / speaking
         self._speak_job, self._speak_fed = None, 0
         self._await_turn, self._answer_id, self._await_anchor = None, "", None  # FACECILA4D K74: the turn this device last sent, its reply row
@@ -1419,6 +1424,85 @@ class FaceView(QObject):
             return result
         except Exception:
             return self._refuse("internal").reason
+
+    # CHATFILEUI1: "Aç" / "İndir" on a file chip under a reply. The view checks the click and signals the shell; the
+    # file itself, its path and the machine it opens on are the shell's. The index is the chip's place in the row.
+    _OUTPUT_OPEN = (".md", ".docx", ".xlsx")  # the other kinds are only saved
+    _OUTPUT_NOTICES = {  # the raw code is never shown
+        "opened": "Açıldı",
+        "saved": "İndirilenler içindeki JARVIS klasörüne kaydedildi",
+        "gone": "Dosya artık yok",
+        "too_large": "Dosya çok büyük",
+        "no_link": "Bağlantı yok",
+    }
+    _OUTPUT_FAILED = "İşlem yapılamadı"
+
+    def setOutputReady(self, ready):
+        """The shell says it can open and save reply files; only identity True shows the buttons."""
+        ready = ready is True
+        if ready != self._output_ready:
+            self._output_ready = ready
+            self.outputAvailableChanged.emit()
+
+    outputAvailable = Property(bool, lambda self: self._output_ready, notify=outputAvailableChanged)
+    outputOpenKinds = Property("QVariantList", lambda self: list(self._OUTPUT_OPEN), constant=True)
+    outputNotice = Property("QVariantMap", lambda self: dict(self._output_notice), notify=outputNoticeChanged)
+
+    def _set_output_notice(self, notice):
+        if notice != self._output_notice:
+            self._output_notice = notice
+            self.outputNoticeChanged.emit()
+
+    def _output_chip(self, entry_id, index):
+        """The shown reply row's file chip at index, or a Refusal."""
+        if type(entry_id) is not str or type(index) is not int:
+            return self._refuse("bad_entry")
+        cached = self._cache.get(entry_id)
+        if cached is None or not 0 <= index < len(cached[1]["chips"]):
+            return self._refuse("unknown_entry")
+        chip = cached[1]["chips"][index]
+        if not entry_id.startswith("reply:") or chip["kind"] != "file" or chip["origin"] or chip["attachmentId"]:
+            return self._refuse("not_output")  # an attachment, not a file JARVIS made
+        return chip
+
+    def _output_ask(self, signal, entry_id, index, kinds=None):
+        try:
+            chip = self._output_chip(entry_id, index)
+            if isinstance(chip, port.Refusal):
+                return chip
+            if not self._output_ready:
+                return self._refuse("not_available")
+            if self._link != "ok":
+                return self._refuse("no_link")
+            if kinds is not None and not str(chip["name"]).lower().endswith(kinds):
+                return self._refuse("not_openable")
+            self._set_output_notice({})  # the last result's line goes with a new click
+            signal.emit(entry_id, index)
+            return None
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str, int)
+    def outputOpen(self, entry_id, index):
+        """Aç: .md, .docx and .xlsx only. None when the shell was asked, else the Refusal recorded."""
+        return self._output_ask(self.outputOpenRequested, entry_id, index, self._OUTPUT_OPEN)
+
+    @Slot(str, int)
+    def outputSave(self, entry_id, index):
+        """İndir. None when the shell was asked, else the Refusal recorded."""
+        return self._output_ask(self.outputSaveRequested, entry_id, index)
+
+    def outputResult(self, entry_id, index, code):
+        """The shell's answer to one request, on the UI thread: one line under that row's chips, by a known code."""
+        try:
+            chip = self._output_chip(entry_id, index)
+            if isinstance(chip, port.Refusal):
+                return chip
+            text = self._OUTPUT_NOTICES.get(code, self._OUTPUT_FAILED) if type(code) is str else self._OUTPUT_FAILED
+            self._set_output_notice({"entryId": entry_id, "index": index, "text": text})
+            return None
+        except Exception:
+            return self._refuse("internal")
 
     # FILEATT1: "Dosya ekle" - the local window's open dialog hands one file:// URL; the shell's reader checks the
     # path, reads at most the blob cap and uploads it as a draft chip. The remote (Nitro) window never reads disk.

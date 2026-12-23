@@ -10,6 +10,7 @@ Item {
     property string time
     property int readMinutes                    // 0: hide the reading time
     property var blocks: []
+    property var chips: []                      // CHATFILEUI1: the reply's files
     property bool collapsed: false              // set by the view: a long answer is clipped to size_salih_clamp_lines lines
     signal collapseToggled()                    // the view keeps the state per entryId; the delegate may be destroyed
     property string cardId                      // a key into face.cards; never drawn
@@ -97,6 +98,40 @@ Item {
                 hitMin: turn.hitMin
                 entryId: turn.entryId
             }
+        }
+
+        Flow {                                  // CHATFILEUI1: always shown, unlike the hover row below
+            id: outputs
+            objectName: "outputChips"
+            visible: files.count > 0
+            width: content.width
+            spacing: turn.tk.space_8
+            Repeater {
+                id: files
+                model: turn.chips
+                OutputChip {
+                    required property int index
+                    required property var modelData
+                    entryId: turn.entryId
+                    place: index
+                    item: modelData
+                }
+            }
+        }
+        Text {                                  // one line for the last Aç / İndir on this row
+            objectName: "outputNotice"
+            readonly property var note: face.outputNotice
+            readonly property bool mine: note !== null && typeof note === "object"
+                && note.entryId === turn.entryId && typeof note.text === "string"
+            visible: outputs.visible && mine
+            width: content.width
+            text: mine ? note.text : ""
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: turn.tk.color_text3
+            font.pixelSize: turn.tk.type_meta_size
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
         }
 
         Item {                                  // the Column's spacing plus the offset makes the design gap
