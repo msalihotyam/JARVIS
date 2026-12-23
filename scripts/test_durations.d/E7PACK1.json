@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_pack_prune.PruneTests": 1.0,
+    "tests.test_face_pack_prune.CliTests": 0.5
+  }
+}
