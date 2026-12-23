@@ -531,6 +531,9 @@ class FormattedCopyTest(unittest.TestCase):
     def test_neg_secret_joined_by_dropped_markup_sends_plain(self):
         got = self.assert_plain("pass**word**: x", flags(lambda t: "password" in t))
         self.assertEqual(got[0]["text"], "pass**word**: x")
+        # TGFMT1BFIX: markup at a word's edge, so only the scan of the shown text is left to refuse it
+        got = self.assert_plain("**api key**: x", flags(lambda t: "api key: x" in t))
+        self.assertEqual(got[0]["text"], "**api key**: x")
 
     def test_neg_file_name_flagged_beside_the_shown_text_sends_plain(self):
         flt = flags(lambda t: "**" not in t and "api.key" in t)
@@ -561,6 +564,8 @@ class FormattedCopyTest(unittest.TestCase):
 
     def test_neg_text_the_outbound_guard_refuses_or_changes_is_plain(self):
         self.assert_plain("bak evil**.com** son")
+        got = self.assert_plain("bak `evil`.com son")
+        self.assertEqual(got[0]["text"], "bak `evil`.com son")
         self.assert_plain("**a\u200bb** son")
 
     def test_neg_padded_table_never_adds_a_message(self):
@@ -571,10 +576,77 @@ class FormattedCopyTest(unittest.TestCase):
     def test_neg_split_that_repeats_a_fence_is_plain(self):
         got = self.assert_plain("**a**\n```\n" + "satır kod\n" * 600)
         self.assertGreater(len(got), 1)
+        # a closed fence left literal because the entity room is used up
+        got = self.assert_plain("`a` " * 100 + "\n```\n" + "satır kod\n" * 600 + "```")
+        self.assertGreater(len(got), 1)
+
+    def test_neg_characters_that_are_no_markup_are_never_lost(self):
+        """TGFMT1BFIX: through the real redactor; a star, underscore or backtick in doubt sends the plain copy."""
+        table = "|a|b|\n|-|-|\n"
+        for text in (
+                # the review's cases
+                "2*3*4=24", "2**3**4 = x", "*.py,*.md", "f(*args, **kwargs) ve g(*args)", "SELECT *, x*2 AS y, z*3",
+                r"\*a\* **b**",
+                # other forms of the same loss
+                "fiyat*, tutar*", "*****", "2 *3* 4", "x *y* z", "x *(ab+c)* y", "kare(*p)* 2", "/*yorum*/",
+                "**not**.py", "son.**not**", "a_b *c_d*e", "**kalın** ve 2*3*4", "**kalın** ve \\_ab\\_",
+                "*kalın _eğik* yazı_", "ab *cd\nef* gh *ij*kl", "**a** ⧆ b*c*d", "**a** ⧇ b",
+                "*)ab*", "__*ab cd*", "**(**", "*ab*'=", "***ab cd\u00a0***",
+                # a mark nested in itself
+                "**Toplam (**net** tutar)**", "*Kitap (*Ada* romanı)*", "_Not (_ek_ bilgi)_",
+                # backticks and code
+                r"\`ab\`", r"\``` ab```", "it`s a`b", "x`ab`", "metin ```foo\nbar\n```", "```\nint *ab* c",
+                "`evet' ya da `hayır' de", "`\nab`*`|", "```\na\n``` son", "```\na```",
+                "Örnek:\n```markdown\n# K\n```bash\nls *.py\n```\n```",
+                # table cells
+                table + "|2*3*4|x|", table + "|`*ab*|b`|"):
+            with self.subTest(text=text):
+                got = self.assert_plain(text, redact)
+                self.assertEqual([body["text"] for body in got], [text])
+
+    def test_sure_markup_is_still_formatted(self):
+        table = "|a|b|\n|-|-|\n"
+        for text, shown, marks in (
+                ("**Not**: a", "Not: a", [("bold", "Not")]),
+                ("**Bitti**.", "Bitti.", [("bold", "Bitti")]),
+                ("(**a**), “**b**”", "(a), “b”", [("bold", "a"), ("bold", "b")]),
+                ("**Salih**'in **Dora**’ya", "Salih'in Dora’ya", [("bold", "Salih"), ("bold", "Dora")]),
+                ("- **Ad:** 2*3 = 6", "- Ad: 2*3 = 6", [("bold", "Ad:")]),
+                ("* madde _eğik söz_", "* madde eğik söz", [("italic", "eğik söz")]),
+                ("***iki***", "iki", [("bold", "iki"), ("italic", "iki")]),
+                ("**kalın _eğik_**", "kalın eğik", [("bold", "kalın eğik"), ("italic", "eğik")]),
+                ("**%50** ve **✅ Tamam**", "%50 ve ✅ Tamam", [("bold", "%50"), ("bold", "✅ Tamam")]),
+                ("**a `*b` c**", "a `*b` c", [("bold", "a `*b` c")]),
+                ("`x*y*z`, `foo`'nun", "x*y*z, foo'nun", [("code", "x*y*z"), ("code", "foo")]),
+                ("```py\na*b*c\n```", "a*b*c", [("pre", "a*b*c")]),
+                ("`int *ab c` *ab cd*", "int *ab c ab cd", [("code", "int *ab c"), ("italic", "ab cd")]),
+                ("*`'* ```-ab`*", "`'* ```-ab`", [("italic", "`'* ```-ab`")]),
+                ("`ls ` *ab cd*", "ls  ab cd", [("code", "ls "), ("italic", "ab cd")]),
+                ("*\u00a0*ab cd*", "*\u00a0ab cd", [("italic", "ab cd")]),
+                ("açık ` bir\niki ` *eğik*", "açık ` bir\niki ` eğik", [("italic", "eğik")]),
+                ("*_ab cd_ *", "*ab cd *", [("italic", "ab cd")]),
+                ("açık ` *eğik*", "açık ` eğik", [("italic", "eğik")]),
+                (table + "|**Ad**|_soy_|", "a   b\n--  ---\nAd  soy", [("pre", "a   b\n--  ---\nAd  soy")])):
+            with self.subTest(text=text):
+                (body,) = self.bodies(text, redact)
+                self.assertEqual((body["text"], marked(body)), (shown, marks))
+
+    def test_chart_fence_beside_markup_is_one_line(self):
+        (body,) = self.bodies('**Satış**\n```chart\n{"a": 1}\n```\nson')
+        self.assertEqual(body["text"], f"Satış\n{out.CHART_LINE}\nson")
+        self.assertEqual(marked(body), [("bold", "Satış")])
+
+    def test_formatted_message_is_silent_in_every_part(self):
+        for text, parts in (("**kalın** yazı", 1), ("**bir** " + "a" * 3900 + "\n\n**iki** " + "b" * 200, 2)):
+            got = self.bodies(text)
+            self.assertEqual(len(got), parts)
+            for body in got:
+                self.assertTrue(body["entities"])
+                self.assertIs(body["disable_notification"], True)
 
     def test_neg_names_line_cut_by_the_split_is_plain(self):
         names = ("rapor bir.pdf", "rapor iki.pdf")
-        got = self.assert_plain("*a* " * 50 + "k" * 3870, names=lambda key: names)
+        got = self.assert_plain("*ab* " * 50 + "k" * 3820, names=lambda key: names)
         self.assertTrue(got[-1]["text"].endswith("\nDosya: rapor bir[.]pdf, rapor iki[.]pdf"))
 
     def test_neg_card_line_changed_by_formatting_sends_plain(self):

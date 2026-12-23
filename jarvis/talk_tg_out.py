@@ -16,7 +16,7 @@ is refused, never defaulted open. names(reply key) -> file names is optional
 (BRAINOUTCHIP1): a valid answer adds one last "Dosya: ..." line to a reply's copy, names
 only, never a path or the files' content.
 TGFMT1B: a reply's bold, italic, code and small tables go as real formatting; any doubt sends
-the plain copy, the text exactly as written.
+the plain copy, the text exactly as written. A star, underscore or backtick that may be no markup is doubt.
 """
 
 from dataclasses import dataclass
@@ -42,6 +42,10 @@ _WORD_CAP = 40  # FAILSHOW1: a failed reply's word from words(key) is used only 
 # PPTG1: the window's own failure words; the first line of a failed reply's word must be one of them.
 _WORDS = frozenset(("meşgul", "zaman aşımı", "beyin hatası", "Dora kapısı", "boş yanıt", "okunamadı",
                     "çok adım sürdü, sonuç çıkmadı", "tur bütçesi doldu", "bilinmeyen hata"))
+# TGFMT1BFIX: what may stand around a star or underscore that is surely markup; anything else is doubt
+_OPENING, _CLOSING = "([{“‘«", ".,;:!?…)]}\"'”’»"  # between the mark and the space outside it
+_INNER_FIRST, _INNER_LAST = "([\"'`%$#@", ".,;:!?)]\"'`%"  # ASCII signs next to the mark, inside
+_STAND_IN = {"*": "⧆", "_": "⧇"}  # one column wide, no markup, never in a real reply
 
 
 @dataclass(frozen=True)
@@ -239,13 +243,141 @@ def _card_lines(text):
     return [line for line in text.split("\n") if line.startswith(_CARD_LINE)]
 
 
+def _runs(text, chars):
+    """[(start, end)] of each longest run of chars in text."""
+    out, i = [], 0
+    while i < len(text):
+        start = i
+        while i < len(text) and text[i] in chars:
+            i += 1
+        if i > start:
+            out.append((start, i))
+        i += 1
+    return out
+
+
+def _code_spans(text):
+    """[(start, end)] of the code in text by the formatter's rule (a run of backticks closes at the next run of
+    its size, one or two on their own line), or None when a backtick may be no markup."""
+    runs, later, closing = _runs(text, "`"), {}, {}
+    for start, end in reversed(runs):
+        closing[start] = later.get(end - start)
+        later[end - start] = (start, end)
+    spans, done = [], 0
+    for start, end in runs:
+        if start < done:
+            continue
+        size, close = end - start, closing[start]
+        lines = close is not None and "\n" in text[end:close[0]]
+        if close is None or size < 3 and lines:
+            if size > 2:
+                return None  # an open fence: the formatter reads its code as markup
+            continue
+        done = close[1]
+        before, after = text[start - 1:start], text[done:done + 1]
+        if before == "\\" or size == 1 and before.isalnum():
+            return None  # an escaped backtick, or one inside a word
+        if text[close[0] - 1].isspace() and after.isalnum():
+            return None  # it opens a word: `one' and `two'
+        if lines and (text[text.rfind("\n", 0, start) + 1:start].strip(" ")
+                      or text[text.rfind("\n", 0, close[0]) + 1:close[0]].strip(" ")
+                      or text[done:].partition("\n")[0].strip(" ")):
+            return None  # a fence not alone on its line: its word may be text, or it opens a fence in a fence
+        spans.append((start, done))
+    return spans
+
+
+def _opens(line, start, end):
+    """The marks line[start:end] when they surely open bold or italic, outermost first, else ()."""
+    i, run, after = start, line[start:end], line[end:end + 1]
+    while i and line[i - 1] in _OPENING:
+        i -= 1
+    if i and not line[i - 1].isspace() and not (line[i - 1] == "|" and line.startswith("|")):
+        return ()
+    if not after or after.isspace() or after.isascii() and not after.isalnum() and after not in _INNER_FIRST:
+        return ()
+    marks = []
+    while run:
+        size = len(run) - len(run.lstrip(run[0]))
+        if size > (3 if run[0] == "*" else 1):
+            return ()
+        marks += {1: [run[0]], 2: ["**"], 3: ["**", "*"]}[size]
+        run = run[size:]
+    return tuple(marks)
+
+
+def _closes(line, start, end):
+    """Whether the marks line[start:end] surely close bold or italic."""
+    i, before = end, line[start - 1:start]
+    if before.isspace() or before.isascii() and not before.isalnum() and before not in _INNER_LAST:
+        return False
+    if line[end:end + 1] in ("'", "’") and line[end + 1:end + 2].isalpha():
+        return True  # a Turkish suffix: **Salih**'in
+    while i < len(line) and line[i] in _CLOSING:
+        i += 1
+    return i == len(line) or line[i].isspace() or line[i] == "|" and line.startswith("|")
+
+
+def _sure_marks(line, base, spans):
+    """The indexes in line of the stars and underscores that are surely markup; line starts at base in the text."""
+    sure, opened, k = set(), [], 0
+    for start, end in _runs(line, "*_"):
+        while k < len(spans) and spans[k][1] <= base + start:
+            k += 1
+        if k < len(spans) and spans[k][0] <= base + start:
+            continue  # in code: kept as written
+        marks = _opens(line, start, end)
+        if marks:
+            for mark in marks:
+                if mark in [other for other, _ in opened]:
+                    return set()  # nested in itself: the formatter pairs the inner two the wrong way
+                opened.append((mark, start))
+                start += len(mark)
+        elif _closes(line, start, end):
+            depth, got = len(opened), ""
+            while depth and len(got) < end - start:
+                depth -= 1
+                got += opened[depth][0]
+            if got != line[start:end]:
+                continue
+            for mark, at in reversed(opened[depth:]):
+                inner = line[at + len(mark):start]
+                # one star or underscore around no word is arithmetic: "2 *3* 4", "x *(a+b)* y"
+                word = any(a.isalpha() and b.isalpha() for a, b in zip(inner, inner[1:]))
+                if mark == "**" or word and inner[0] != "(":
+                    sure.update(range(at, at + len(mark)), range(start, start + len(mark)))
+                start += len(mark)
+            del opened[depth:]
+    return sure
+
+
+def _only_markup_dropped(text, shown):
+    """TGFMT1BFIX: whether each character the formatter took out of text is surely markup.
+
+    The formatter also pairs stars inside words, formulas and globs (2*3*4, *.py,*.md). So each star and
+    underscore that is not surely markup is swapped for a stand-in; the result must stay the same (it never is
+    when the text itself has a stand-in: that one comes back as a star)."""
+    spans = _code_spans(text)
+    if spans is None:
+        return False
+    out, base = [], 0
+    for line in text.split("\n"):
+        sure = _sure_marks(line, base, spans)
+        out.append("".join(c if i in sure else _STAND_IN.get(c, c) for i, c in enumerate(line)))
+        base += len(line) + 1
+    again, _ = to_entities("\n".join(out))
+    for char, stand_in in _STAND_IN.items():
+        again = again.replace(stand_in, char)
+    return again == shown
+
+
 def _formatted(key, text, names, plain, run):
     """The formatted requests, or None on any doubt; the filter has already passed the text as written."""
     text = _charts(text)
     if any((_fence(line) or "`")[0] == "~" for line in text.split("\n")):
         return None  # the formatter does not know "~~~" fences and would read their code as markup
     shown, entities = to_entities(text)
-    if not entities:
+    if not entities or not _only_markup_dropped(text, shown):
         return None
     if _card_lines(shown) != _card_lines(text):  # an approval card's line goes out exactly as the wire checked it
         return None
