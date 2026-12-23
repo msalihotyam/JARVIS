@@ -44,6 +44,7 @@ _WORDS = frozenset(("meşgul", "zaman aşımı", "beyin hatası", "Dora kapısı
                     "çok adım sürdü, sonuç çıkmadı", "tur bütçesi doldu", "bilinmeyen hata"))
 # TGFMT1BFIX: what may stand around a star that is surely markup; anything else is doubt
 _OPENING, _CLOSING = "([{“‘«", ".,;:!?…)]}\"'”’»"  # between the mark and the space outside it
+_SENTENCE = ".,;:!?)"  # what may stand between a closing star with a dot or question mark after it and the space
 _INNER_FIRST, _INNER_LAST = "([\"'`%$#@", ".,;:!?)]\"'`%"  # ASCII signs next to the mark, inside
 _STAND_IN = {"*": "⧆", "_": "⧇"}  # one column wide, no markup, never in a real reply
 _BREAKS = dict.fromkeys(map(ord, "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"), "\n")  # line ends too
@@ -319,8 +320,10 @@ def _closes(line, start, end):
         return False
     if line[end:end + 1] in ("'", "’") and line[end + 1:end + 2].isalpha():
         return True  # a Turkish suffix: **Salih**'in
-    if line[end:end + 1] in (".", "?"):
-        return False  # a file name or glob may go on: *report*.???
+    if line[end:end + 1] in (".", "?"):  # TGFMT2: the end of a sentence, or a file name or glob that goes on
+        while i < len(line) and line[i] in _SENTENCE:
+            i += 1
+        return ".?" not in line[end:i] and (i == len(line) or line[i].isspace())  # not *report*.???
     while i < len(line) and line[i] in _CLOSING:
         i += 1
     return i == len(line) or line[i].isspace() or line[i] == "|" and line.startswith("|")

@@ -629,10 +629,53 @@ class FormattedCopyTest(unittest.TestCase):
             "a\u2028    rm *log*\nb", "**a**\n    x_y")
 
     def test_neg_mark_closed_before_more_of_a_name_is_plain(self):
-        """TGFMT1BFIX2 F4: a letter, digit, dot, question mark or slash after the closing mark is doubt."""
+        """TGFMT1BFIX2 F4: a letter, digit, glob or slash after the closing mark is doubt (TGFMT2: a dot or question
+        mark is one only when more than the end of a sentence follows it)."""
         self.assert_as_written(
-            "ls *report*.???", "ls *report*?", "ls *report*.*", "ls *report*/", "ls *report*/a", "ls *report*x",
-            "ls *report*1", "ls _report_.???", "ls **report**.???", "ls **report**?", "**Bitti**.")
+            "ls *report*.???", "ls *report*?x", "ls *report*.*", "ls *report*/", "ls *report*/a", "ls *report*x",
+            "ls *report*1", "ls _report_.???", "ls **report**.???", "ls **report**?x", "**Bitti**.x",
+            "ls *report*.??? dosyaları", "ls _report_?", "_Bitti_.")
+
+    def test_neg_file_name_after_a_closing_star_stays_plain(self):
+        self.assert_as_written(
+            "**x**.py", "*.env*.bak", "**x**?a", "**rapor**.md dosyası", "*rapor*.bak", "**x**.(a)", "**x**./a",
+            "**x**.*", "**x**.`a`", "**x**.\"", "**x**.|", "**Bitti**. Sonra **x**.py")
+
+    def test_neg_number_after_a_dot_stays_plain(self):
+        self.assert_as_written("**x**.5", "**x**.5 sürüm", "*sürüm*.10", "**x**?5", "**x**.,5")
+
+    def test_neg_opening_star_after_a_dot_stays_plain(self):
+        self.assert_as_written("Bitti.**Sonra** devam", "Bitti.**Sonra**. Devam", "Bitti?*Sonra ne*? Devam",
+                               "Bitti **. Sonra** devam", "**. Sonra**.")
+
+    def assert_formatted(self, *cases):
+        for text, shown, marks in cases:
+            with self.subTest(text=text):
+                (body,) = self.bodies(text, redact)
+                self.assertEqual((body["text"], marked(body)), (shown, marks))
+
+    def test_bold_word_at_the_end_of_a_sentence_is_formatted(self):
+        self.assert_formatted(
+            ("Bu **bitti**. Sıradaki iş...", "Bu bitti. Sıradaki iş...", [("bold", "bitti")]),
+            ("Bu **bitti**.", "Bu bitti.", [("bold", "bitti")]),
+            ("Bu **bitti**.\nSıradaki", "Bu bitti.\nSıradaki", [("bold", "bitti")]),
+            ("Bu **bitti**.\u00a0Son", "Bu bitti.\u00a0Son", [("bold", "bitti")]),
+            ("Bu **bitti mi**? Evet", "Bu bitti mi? Evet", [("bold", "bitti mi")]),
+            ("Bu *bitti mi*?! **Evet**...", "Bu bitti mi?! Evet...", [("italic", "bitti mi"), ("bold", "Evet")]),
+            ("***Bitti***. Son", "Bitti. Son", [("bold", "Bitti"), ("italic", "Bitti")]))
+
+    def test_bold_word_before_a_comma_or_colon_is_formatted(self):
+        self.assert_formatted(
+            ("**Bir**, **iki**; **üç**: son", "Bir, iki; üç: son", [("bold", "Bir"), ("bold", "iki"), ("bold", "üç")]),
+            ("**vb**., **vs**.; **bkz**.: son", "vb., vs.; bkz.: son",
+             [("bold", "vb"), ("bold", "vs"), ("bold", "bkz")]))
+
+    def test_bold_word_in_brackets_is_formatted(self):
+        self.assert_formatted(
+            ("(**bitti**) son", "(bitti) son", [("bold", "bitti")]),
+            ("(iş **bitti**). Son", "(iş bitti). Son", [("bold", "bitti")]),
+            ("(iş **bitti**.) Son", "(iş bitti.) Son", [("bold", "bitti")]),
+            ("(iş **bitti mi**?)", "(iş bitti mi?)", [("bold", "bitti mi")]))
 
     def test_neg_underscores_of_two_names_are_never_lost(self):
         """TGFMT1BFIX3: an underscore that opens one name and one that closes a later name are no italic."""
