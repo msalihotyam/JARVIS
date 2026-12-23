@@ -790,6 +790,18 @@ class _Recording(_Shell):
         self.assertNotIn(self.win.visibility(), (QWindow.Visibility.Hidden, QWindow.Visibility.Minimized))
         self.assertEqual((0, 0), (self.quits.count(), self.asked.count()))
 
+    def shown_as(self):
+        """Every visibility the window passes through from here on, also one that is put back at once."""
+        seen = []
+        self.win.visibilityChanged.connect(seen.append)
+        self.addCleanup(self.win.visibilityChanged.disconnect, seen.append)
+        return seen
+
+    def text_arrives(self):
+        self.face._vm = port.ViewModel((), "idle", "", "yazili", "reader", link="ok",
+                                       transcripts=(port.Transcript(dicthide.BLOB, "done", "merhaba dünya"),))
+        self.face._dict_tick()
+
     def failing_stop(self):
         def stop():
             self.mic.calls.append("stop")
@@ -823,9 +835,7 @@ class RecordingTests(_Recording):
         self.record()
         self.win.close()
         self.hidden_without_quit()
-        self.face._vm = port.ViewModel((), "idle", "", "yazili", "reader", link="ok",
-                                       transcripts=(port.Transcript(dicthide.BLOB, "done", "merhaba dünya"),))
-        self.face._dict_tick()                                                # the window is still hidden
+        self.text_arrives()                                                   # the window is still hidden
         self.win.show()
         self.settle()
         self.assertIn("merhaba dünya", self.face._c.text)
@@ -851,6 +861,28 @@ class RecordingTests(_Recording):
                                  (self.mic.calls.count("stop"), self.face.notices["dict"]["actionId"]))
                 self.win.close()                                              # said once: the next X hides
                 self.hidden_without_quit()
+                self.win.show()
+
+    def test_neg_a_failed_stop_on_close_never_passes_through_hidden(self):
+        """The window is not even hidden for a moment: stays() alone cannot see a hide that is put back."""
+        def raises():
+            self.failing_stop()
+            return contextlib.nullcontext()
+        ways = {"the stop raises": raises,
+                "the toggle does nothing": lambda: mock.patch.object(self.face._dict, "toggle"),
+                "the toggle raises": lambda: mock.patch.object(self.face._dict, "toggle", side_effect=OSError("x"))}
+        for name, way in ways.items():
+            with self.subTest(name=name):
+                self.record()
+                seen = self.shown_as()
+                with way(), contextlib.redirect_stderr(io.StringIO()):
+                    self.win.close()
+                    self.stays()
+                self.assertEqual([], seen)
+                self.face.talkCancel()
+                self.win.close()                                              # the record does see a real hide
+                self.hidden_without_quit()
+                self.assertEqual([QWindow.Visibility.Hidden], seen)
                 self.win.show()
 
     def test_a_stop_that_does_nothing_keeps_the_window_visible_and_recording(self):
@@ -890,6 +922,20 @@ class RecordingTests(_Recording):
         self.win.show()
         self.settle()
         self.assertEqual((1, "transcribing"), (self.mic.calls.count("start"), self.state()))
+        self.win.close()
+        self.hidden_without_quit()
+        self.text_arrives()
+        for text, idle in ((self.face._c.text, "typing"), ("", "empty")):     # no dictation runs: a toggle would record
+            self.face.textEdited(text)
+            for hide in ("close", "hide", "showMinimized"):
+                with self.subTest(idle=idle, hide=hide):
+                    getattr(self.win, hide)()
+                    self.settle()
+                    self.now += 5
+                    self.assertEqual(idle, self.state())
+                    self.win.showNormal()
+                    self.stays()
+                    self.assertEqual((1, idle), (self.mic.calls.count("start"), self.state()))
 
     def test_a_recording_that_starts_while_hidden_brings_the_window_up(self):
         for name in ("hide", "showMinimized"):
