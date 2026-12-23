@@ -2,6 +2,7 @@
  "version": 1,
  "classes": {},
  "tests": {
-  "tests.test_n6_pushgate.PinnedRemoteTests.test_first_ls_remote_asks_the_pinned_address": 2.9
+  "tests.test_n6_pushgate.PinnedRemoteTests.test_first_ls_remote_asks_the_pinned_address": 2.9,
+  "tests.test_n6_pushgate.PinnedRemoteTests.test_neg_offline_refuses_any_other_network_shape_before_git": 1.5
  }
 }
