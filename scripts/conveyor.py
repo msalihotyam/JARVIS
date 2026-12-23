@@ -3004,8 +3004,10 @@ class Conveyor:
     def built_on(self, name, ids, ap):
         """CONVCOMMIT1: does a review, an INT/train or a chain record already stand on this slice's report?"""
         keys = list(ap.get("chain") or ())
-        for k in ("train_open", "train_failed"):
-            keys += ap[k].get("members") or [] if isinstance(ap.get(k), dict) else []
+        failed = ap.get("train_failed")  # a list of entries, train_open is one entry; a damaged one is passed over
+        for t in (ap.get("train_open"), *(failed if isinstance(failed, list) else ())):
+            if isinstance(t, dict) and isinstance(t.get("members"), list):
+                keys += [k for k in t["members"] if isinstance(k, str)]
         heads = (i.partition("-") for i in ids)  # the whole source id: CLREV-X-A does not name A
         return (any(str(k).startswith(f"{name}@") for k in keys)
                 or any(rest == name and re.fullmatch(r"(?i)(clrev|cdx|int|train)\d*", head) for head, _, rest in heads))
@@ -8222,8 +8224,8 @@ class Conveyor:
     def rebase_tick(self, ap):
         """PASSBLOCK1: one look at the open test run, never a wait. An ended run (or one past its limit, ended here)
         leaves its outcome on its member as m["rebased"] and frees the slot; rebase_auto takes it. No process and no
-        result = skip (untested when the log holds no test result either), never green. OSError = not known now, the
-        record stays open for the next pass."""
+        result = skip (untested when a run with a pid has no test result in its log either), never green. OSError =
+        not known now, the record stays open for the next pass."""
         self.rebase_done = None
         pend = ap.get("rebase_wt")
         for name in list(pend) if isinstance(pend, dict) else ():
@@ -8256,6 +8258,8 @@ class Conveyor:
         rc = self.rebase_rc(r)
         if rc is None and r["pid"] is None and self.rebase_young(r):
             return None, None  # reserved only: maybe it runs, so its result or its limit decides
+        if rc is None and r["pid"] is None:  # its process is unknown and may still run: never "untested"
+            return "skip", "the run ended without a result"
         if rc is None and alive:
             if self.rebase_young(r):
                 return None, None
