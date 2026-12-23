@@ -23,6 +23,7 @@ from PySide6.QtQml import QQmlExpression  # noqa: E402
 from PySide6.QtQuick import QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
+import jarvis.face.view  # MOTIONMSG1: registers the Theme singleton the motion helpers read  # noqa: E402, F401
 from jarvis.face import tokens as face_tokens  # noqa: E402
 from tests import qml_contract  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT  # noqa: E402

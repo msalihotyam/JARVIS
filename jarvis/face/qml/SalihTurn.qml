@@ -17,6 +17,9 @@ Item {
     property var blocks: []
     property var chips: []                      // FACEATTCHIP1: the row's attachment chips
 
+    function arrive() { slide.play() }          // MOTIONMSG1: the view calls it for a row that was just sent
+    Arrive { id: slide; objectName: "salihSlide"; target: turn; dy: turn.tk.space_8 }
+
     function clock(seconds) {                   // m:ss, or h:mm:ss past an hour
         var d = new Date(0)
         d.setUTCSeconds(seconds)

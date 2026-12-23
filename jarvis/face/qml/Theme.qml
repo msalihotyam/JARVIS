@@ -48,6 +48,7 @@ QtObject {
     readonly property color diffPlus: face.tokens.color_diff_plus
     readonly property color approved: face.tokens.color_approved
     // MOTIONBASE1: the names Arrive and Leave read. var, not int: a missing token stays undefined = no motion.
+    readonly property var motionFast: face.tokens.motion_fast        // MOTIONMSG1: the `quick` time of the helpers
     readonly property var motionMedium: face.tokens.motion_medium
     readonly property var motionOut: face.tokens.motion_out
     readonly property var curveIn: [face.tokens.motion_curve_x1, face.tokens.motion_curve_y1,

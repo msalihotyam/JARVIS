@@ -167,64 +167,73 @@ Item {
             }
         }
 
-        Flow {  // FACEEXPORT1FIX3 CDX F4: one save button per table wraps inside the reading column
-            id: actions
-            objectName: "answerActions"
-            // MSGACTIONS1: hover or a focused button shows the row; hidden it keeps its height and takes no input
-            readonly property bool focusInside: {
-                for (let i = turn.Window.activeFocusItem; i !== null && i !== undefined; i = i.parent)
-                    if (i === actions)
-                        return true
-                return false
-            }
-            readonly property bool shown: hover.hovered || focusInside
+        Item {                                  // MOTIONMSG1: the helpers fade this wrapper, the row below keeps its bindings
+            id: actionsFade
+            objectName: "answerActionsFade"
             width: content.width
-            spacing: turn.tk.space_4
-            opacity: shown ? 1 : 0
-            enabled: shown
-            TextButton {
-                objectName: "copyButton"
-                hitMin: turn.hitMin
-                icon: "copy"
-                label: qsTr("Kopyala")
-                onActivated: face.copyText(turn.entryId)
-            }
-            TextButton {
-                objectName: "exportButton"
-                visible: face.exportAvailable === true  // FACEEXPORT1: the local or a loopback window only
-                hitMin: turn.hitMin
-                label: qsTr("Dışa aktar")
-                onActivated: turn.exportAsk(-1)
-            }
-            Repeater {
-                objectName: "exportTables"
-                model: face.exportAvailable === true ? turn.tables : []
-                TextButton {
-                    required property int index
-                    required property int modelData
-                    objectName: "exportTableButton"
-                    hitMin: turn.hitMin
-                    label: qsTr("Tablo %1 kaydet").arg(index + 1)
-                    onActivated: turn.exportAsk(modelData)
+            height: actions.height
+            Arrive { id: actionsIn; objectName: "actionsIn"; target: actionsFade; quick: true }
+            Leave { id: actionsOut; objectName: "actionsOut"; target: actionsFade; quick: true }
+            Flow {  // FACEEXPORT1FIX3 CDX F4: one save button per table wraps inside the reading column
+                id: actions
+                objectName: "answerActions"
+                // MSGACTIONS1: hover or a focused button shows the row; hidden it keeps its height and takes no input
+                readonly property bool focusInside: {
+                    for (let i = turn.Window.activeFocusItem; i !== null && i !== undefined; i = i.parent)
+                        if (i === actions)
+                            return true
+                    return false
                 }
-            }
-            TextButton {
-                objectName: "collapseButton"
-                visible: answerClamp.truncated          // MSGACTIONS1: only a long answer can be clipped
-                hitMin: turn.hitMin
-                icon: turn.collapsed ? "" : "collapse"  // the canvas has no Genişlet glyph
-                label: turn.collapsed ? qsTr("Genişlet") : qsTr("Daralt")
-                onActivated: turn.collapseToggled()
-            }
-            TextButton {
-                objectName: "readAloudButton"
-                // FACESPEAKBIND1B: Yazılı only; in Sesli mode the answer is read by itself
-                visible: face.readAloudAvailable === true && !(face.composer !== null && typeof face.composer === "object"
-                                                               && face.composer.mode === "sesli")
-                hitMin: turn.hitMin
-                icon: "readAloud"
-                label: qsTr("Sesli oku")
-                onActivated: face.speakEntry(turn.entryId)
+                readonly property bool shown: hover.hovered || focusInside
+                width: content.width
+                spacing: turn.tk.space_4
+                opacity: shown || actionsOut.running ? 1 : 0    // the fade itself is drawn on the wrapper
+                onShownChanged: shown ? actionsIn.play() : actionsOut.play()
+                enabled: shown
+                TextButton {
+                    objectName: "copyButton"
+                    hitMin: turn.hitMin
+                    icon: "copy"
+                    label: qsTr("Kopyala")
+                    onActivated: face.copyText(turn.entryId)
+                }
+                TextButton {
+                    objectName: "exportButton"
+                    visible: face.exportAvailable === true  // FACEEXPORT1: the local or a loopback window only
+                    hitMin: turn.hitMin
+                    label: qsTr("Dışa aktar")
+                    onActivated: turn.exportAsk(-1)
+                }
+                Repeater {
+                    objectName: "exportTables"
+                    model: face.exportAvailable === true ? turn.tables : []
+                    TextButton {
+                        required property int index
+                        required property int modelData
+                        objectName: "exportTableButton"
+                        hitMin: turn.hitMin
+                        label: qsTr("Tablo %1 kaydet").arg(index + 1)
+                        onActivated: turn.exportAsk(modelData)
+                    }
+                }
+                TextButton {
+                    objectName: "collapseButton"
+                    visible: answerClamp.truncated          // MSGACTIONS1: only a long answer can be clipped
+                    hitMin: turn.hitMin
+                    icon: turn.collapsed ? "" : "collapse"  // the canvas has no Genişlet glyph
+                    label: turn.collapsed ? qsTr("Genişlet") : qsTr("Daralt")
+                    onActivated: turn.collapseToggled()
+                }
+                TextButton {
+                    objectName: "readAloudButton"
+                    // FACESPEAKBIND1B: Yazılı only; in Sesli mode the answer is read by itself
+                    visible: face.readAloudAvailable === true && !(face.composer !== null && typeof face.composer === "object"
+                                                                   && face.composer.mode === "sesli")
+                    hitMin: turn.hitMin
+                    icon: "readAloud"
+                    label: qsTr("Sesli oku")
+                    onActivated: face.speakEntry(turn.entryId)
+                }
             }
         }
     }

@@ -15,6 +15,7 @@ Item {
     property bool following: true               // the view sticks to the bottom while the user is there
     property bool unseen: false                 // something arrived while the user was scrolled up
     property bool settling: false               // true while the view itself moves to the bottom
+    property int freshFrom: -1                  // MOTIONMSG1: the index of the first row just sent, until the list has made it
     property var collapsedIds: ({})             // Daralt state per entryId: off-screen delegates die, this map does not
     // FACESTRIP1: face.newer / face.answerId are view.py's bounded int / str; a face without them is never paged
     readonly property bool paged: typeof face.newer === "number" && face.newer > 0
@@ -108,6 +109,14 @@ Item {
     function followEnd() {                      // deferred: a wheel-up between the queue and the run wins
         if (following)
             toEnd()
+        freshFrom = -1                          // the new rows exist now: one made again later never plays
+    }
+    // MOTIONMSG1: a turn just sent: at most it and its reply, at the very end, right after a real turn. A first load,
+    // another topic or page starts at the top or after the fold line; view.py updates `newer` after the rows.
+    function sent(first, last) {
+        var before = list.itemAtIndex(first - 1)
+        return following && !paged && last - first < 2 && last === face.rows.rowCount() - 1
+            && before !== null && before.kind !== "earlier"
     }
     function arrived() {
         if (following)
@@ -122,7 +131,10 @@ Item {
 
     Connections {
         target: face.rows
-        function onRowsInserted() { view.arrived() }
+        function onRowsInserted(parent, first, last) {
+            view.freshFrom = view.sent(first, last) ? first : -1
+            view.arrived()
+        }
         function onDataChanged() { view.arrived() }
         function onModelReset() { view.arrived() }
     }
@@ -186,6 +198,7 @@ Item {
                 width: view.column
                 sourceComponent: row.kind === "earlier" ? earlier
                     : row.who === "salih" ? salih : row.who === "jarvis" ? jarvis : null
+                onLoaded: if (row.who === "salih" && view.freshFrom >= 0) item.arrive()
             }
             Component {
                 id: salih
@@ -242,6 +255,9 @@ Item {
         }
     }
 
+    // MOTIONMSG1: the list is at its end already; only the picture of its content glides the last bit.
+    Arrive { id: endGlide; objectName: "endGlide"; target: list.contentItem; dy: view.tk.space_12; fromOpacity: 1 }
+
     // Outside the message delegates so the selectable text cannot take the button's press.
     Item {
         id: quoteLayer
@@ -251,7 +267,7 @@ Item {
             if (!edit)
                 return Qt.rect(0, 0, 0, 0)
             // mapToItem and positionToRectangle don't expose their scroll and layout dependencies.
-            var scroll = list.contentY, viewportWidth = view.width, textWidth = edit.width
+            var scroll = list.contentY, shift = endGlide.shift ? endGlide.shift.y : 0, viewportWidth = view.width, textWidth = edit.width
             return edit.mapToItem(quoteLayer, edit.positionToRectangle(edit.selectionEnd))
         }
         Rectangle {
@@ -332,7 +348,7 @@ Item {
                 border.width: 1
             }
         }
-        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.toEnd() }
+        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { view.toEnd(); endGlide.play() } }
     }
 
     Instantiator {                              // FACESTRIP1: the shown rows' ids, kept only while paged

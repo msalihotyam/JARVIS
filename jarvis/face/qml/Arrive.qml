@@ -19,12 +19,15 @@ QtObject {
     property real fromScale: 1
     property bool leaving: false                       // set by Leave.qml only
     property bool off: false                           // the caller's input only: it stops motion, never allows it
+    property bool quick: false                         // MOTIONMSG1: a small thing that comes and goes (hover): motion_fast, one curve
     readonly property bool running: active
 
-    readonly property var ms: leaving ? Theme.motionOut : Theme.motionMedium
+    readonly property var ms: !allowed ? 0 : quick ? Theme.motionFast : leaving ? Theme.motionOut : Theme.motionMedium
     readonly property var win: target ? target.Window.window : null
-    // The one guard. A window that does not say reducedMotion: false gets no motion (fail-closed).
-    readonly property bool noMotion: off || !(ms > 0) || !win || win.reducedMotion !== false
+    // The one guard. A window that does not say reducedMotion: false gets no motion (fail-closed), and
+    // there Theme is not read at all, so a view alone in a plain window needs no full token set.
+    readonly property bool allowed: !!win && win.reducedMotion === false
+    readonly property bool noMotion: off || !(ms > 0)
     readonly property bool still: noMotion || !win || !win.visible || win.visibility === Window.Minimized
     property bool active: false
     property real progress: 0
@@ -46,7 +49,7 @@ QtObject {
         to: 1
         duration: self.ms > 0 ? self.ms : 0
         easing.type: Easing.BezierSpline
-        easing.bezierCurve: self.leaving ? Theme.curveOut : Theme.curveIn
+        easing.bezierCurve: !self.allowed ? [] : self.leaving && !self.quick ? Theme.curveOut : Theme.curveIn
         onFinished: self.settle()
     }
 
