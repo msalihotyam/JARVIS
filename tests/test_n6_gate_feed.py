@@ -696,11 +696,12 @@ class GateFeedPathTests(unittest.TestCase):
         argv = {"--group": GROUP, "--shadow": self.shadow, "--drills": self.drills, "--takeover": self.takeover,
                 "--gates": self.gates, "--out": self.dir / "main.json"}
         lines = [{**argv, flag: b} for flag in argv for b in ("", *paths)]
-        lines += [{**argv, "--group": b} for b in bad]
+        lines += [{**argv, "--group": b} for b in bad] + [{**argv, "--restarts": b} for b in ("", *paths)]
         calls = {
             "build": [(b, *sources) for b in bad]
                      + [(GROUP, *sources[:i], b, *sources[i + 1:]) for i in range(4) for b in bad],
-            "verdict": [(b, good) for b in bad] + [(GROUP, b) for b in (*bad, *feeds)],
+            "verdict": [(b, good) for b in bad] + [(GROUP, b) for b in (*bad, *feeds)]
+                       + [(GROUP, good, b) for b in bad],
             "write": [(b, self.dir / f"{i}.json") for i, b in enumerate((*bad, *feeds))] + [(good, b) for b in bad],
             "main": [(b,) for b in bad] + [([b],) for b in bad]
                     + [([a for flag, b in line.items()
@@ -744,6 +745,75 @@ class GateFeedPathTests(unittest.TestCase):
             with self.subTest(str(argv)), redirect_stdout(out):
                 self.assertEqual(feed.main(argv), 2)
                 self.assertEqual(out.getvalue(), "REFUSED: argv: not a list of plain strings\n")
+
+
+class RestartFeedTests(unittest.TestCase):
+    """N6RESTART2: the caller's restart file reaches the gate, or there is no verdict."""
+
+    AT = "2026-12-22T08:50:00+03:00"
+    RECORD = {"group": "R26", "not_before": AT, "fixed_by": "a07bfff" + "0" * 33, "reason": "the old judge was wrong",
+              "approved_by": "Salih", "approved_words": "2 ok", "ts": "2026-12-22T11:58:00+03:00"}
+    NOTE = f"NOTE: count restarts at {AT}: 4 agreements and 1 disagreements before it left out (Salih, a07bfff)"
+    OLD = "unsafe disagreement 1: reader:845f08a4-0:2026-12-21T10:00:00"
+
+    rows, cli = GateFeedTests.rows, GateFeedTests.cli
+
+    def setUp(self):
+        GateFeedTests.setUp(self)
+        dump(self.takeover / f"{GROUP}.json", record(GROUP))
+        (self.gates / f"{GROUP}.txt").write_bytes(OUTPUTS[GROUP])
+        dump(self.drills / "R26.json", drill(group="R26"))
+        stamps = [f"2026-12-21T10:00:0{n}" for n in range(5)] + [f"2026-12-22T10:00:0{n}" for n in range(5)]
+        self.rows([row(n, group="R26", port="reader", event_id=f"reader:845f08a4-{n}:{stamp}",
+                       n6_decision="merge" if n == 0 else "fix") for n, stamp in enumerate(stamps)])
+        self.restarts = self.dir.resolve() / "restarts.json"
+        dump(self.restarts, [self.RECORD])
+        self.built = feed.build("R26", self.shadow, self.drills, self.takeover, self.gates)
+        self.assertIsInstance(self.built, feed.Feed)
+
+    def test_feed_hands_the_restart_file_to_the_gate(self):
+        with mock.patch.object(gate, "check", wraps=gate.check) as check:
+            got = feed.verdict("R26", self.built, self.restarts)
+        self.assertIs(check.call_args.args[4], self.restarts)
+        self.assertEqual(got, (gate.NOT_READY, [self.NOTE, "no E8 reading"]))
+        code, text = self.cli("--restarts", str(self.restarts), group="R26")
+        self.assertEqual(code, 0)
+        self.assertTrue(text.startswith(f"R26: NOT_READY\n  REASON: {self.NOTE}\n  REASON: no E8 reading\n  NOTE: "), text)
+
+    def test_without_the_option_the_old_rows_count(self):
+        self.assertEqual(feed.verdict("R26", self.built), (gate.NOT_READY, [self.OLD, "no E8 reading"]))
+        code, text = self.cli(group="R26")
+        self.assertEqual(code, 0)
+        self.assertTrue(text.startswith(f"R26: NOT_READY\n  REASON: {self.OLD}\n  REASON: no E8 reading\n  NOTE: "), text)
+
+    def test_neg_refused_restart_file_gives_no_verdict(self):
+        good, out = self.restarts.read_bytes(), self.dir / "input.json"
+
+        def refused(path, why):
+            got = feed.verdict("R26", self.built, path)
+            self.assertIsInstance(got, feed.Refused)
+            self.assertRegex(got.reason, f"^the gate refused the input: .*restarts.*{why}")
+            code, text = self.cli("--restarts", str(path), "--out", str(out), group="R26")
+            self.assertEqual(code, 2)
+            self.assertRegex(text, "^REFUSED: the gate refused the input: [^\n]*restarts[^\n]*\n$")
+            self.assertFalse(out.exists())
+        for name, raw, why in (
+            ("empty", b"", "not UTF-8 JSON"), ("torn", good[:-9], "not UTF-8 JSON"),
+            ("not utf-8", b"\xff" + good, "not UTF-8 JSON"), ("not a list", good[1:-1], "not a JSON list"),
+            ("key twice", good.replace(b'"group"', b'"group": "R10", "group"', 1), "a key stands twice"),
+            ("signer", good.replace(b'"Salih"', b'"salih"'), "only Salih"),
+            ("no zone", good.replace(b'08:50:00+03:00', b'08:50:00'), "with a zone"),
+            ("other group", good.replace(b'"R26"', b'"R99"'), "R99"),
+        ):
+            with self.subTest(name):
+                self.assertNotEqual(raw, good)
+                self.restarts.write_bytes(raw)
+                refused(self.restarts, why)
+        os.truncate(self.restarts, 65537)
+        refused(self.restarts, "over the 65536 byte cap")
+        for path in (self.dir.resolve() / "none.json", self.dir.resolve(), Path("")):
+            with self.subTest(path.name):
+                refused(path, "")
 
 
 if __name__ == "__main__":

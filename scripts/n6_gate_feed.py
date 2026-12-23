@@ -9,6 +9,9 @@ with its lines. Accepted rows go on with their own origin and the gate decides. 
 missing or refused goes in as "not there" and is named in a note, so it can only make the gate say
 NOT_READY.
 
+The signed restart file (``--restarts``, optional) goes to the gate as it is; it is not part of the
+``--out`` JSON, so a gate run on that JSON needs its own ``--restarts``.
+
 The E8 reading is left to the gate: the input has no "e8" key and the verdict printed here says
 "no E8 reading". Read-only except for an explicit ``--out`` (a new file only); no network, no DB,
 no process. CLI exit: 0 printed, 2 refused.
@@ -205,15 +208,19 @@ def build(group: str, shadow: Path, drills: Path, takeover: Path, gates: Path) -
                 tuple(notes))
 
 
-def verdict(group: str, feed: Feed) -> tuple[str, list[str]] | Refused:
-    """The gate's own verdict for ``group`` without an E8 reading (so never READY here). Never raises."""
+def verdict(group: str, feed: Feed, restarts: Path | None = None) -> tuple[str, list[str]] | Refused:
+    """The gate's own verdict for ``group`` without an E8 reading (so never READY here). Never raises.
+
+    ``restarts`` goes to the gate as it is; a file the gate refuses is Refused here, never a verdict without it.
+    """
     plain = _group(group)
     if isinstance(plain, Refused):
         return plain
     if type(feed) is not Feed:
         return Refused(f"not a feed: {_kind(feed)}")
     try:
-        return gate.check(feed.data["shadow"], {}, feed.data["drills"], feed.data["taken_over"])[plain]
+        return gate.check(feed.data["shadow"], {}, feed.data["drills"], feed.data["taken_over"],
+                          restarts)[plain]
     except gate.GateError as error:
         return Refused(f"the gate refused the input: {error}")
     except Exception as error:  # noqa: BLE001 - fail closed, never raise; its text may not be printable (10**5000)
@@ -262,9 +269,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--takeover", required=True, type=Path, help="folder of <group>.json takeover records")
     parser.add_argument("--gates", required=True, type=Path, help="folder of <group>.txt gate outputs the takeover records sign")
     parser.add_argument("--out", type=Path, help="new file for the gate's --input JSON")
+    parser.add_argument("--restarts", type=Path, help="the gate's signed restart file (not part of --out)")
     args = parser.parse_args(argv)
     feed = build(args.group, args.shadow, args.drills, args.takeover, args.gates)
-    judged = feed if isinstance(feed, Refused) else verdict(args.group, feed)
+    judged = feed if isinstance(feed, Refused) else verdict(args.group, feed, args.restarts)
     if not isinstance(judged, Refused) and args.out is not None:
         judged = write(feed, args.out) or judged
     if isinstance(judged, Refused):

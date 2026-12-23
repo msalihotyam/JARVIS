@@ -4,6 +4,8 @@
 record signed by Salih, not revoked, whose ``gate_sha256`` is the SHA-256 of the raw bytes of
 ``gate_file``: the stored ``scripts/n6_group_gate.py`` output that says ``<group>: READY``. The same
 must hold for every earlier group, whose stored output is the sibling ``<earlier group><suffix>``.
+Under READY the gate may print one line, the note that the count was restarted and what it left out;
+only its exact form is read, and as part of those bytes it is signed too.
 
 Every file is read again on each call, so a revoked record gives the group back at the next read.
 Anything missing, unreadable or malformed is off with a reason. Read-only and it never raises; both
@@ -16,6 +18,7 @@ import hashlib
 import re
 import stat
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from jarvis import n6_gate
@@ -25,8 +28,28 @@ GROUPS = ("R17R18", "R21", "R31", "R26", "R10", "R19R20")  # scripts/n6_group_ga
 KEYS = frozenset({"group", "gate_sha256", "approved_by", "ts", "revoked"})
 SIGNER = "Salih"
 GATE_CAP = 65536
-# exactly what render() prints: every group once, in order; READY has no reason, NOT_READY has some
-_GATE = re.compile("".join(rf"{g}: (?P<{g}>READY|NOT_READY(?:\n  REASON: [^\r\n]+)+)\n" for g in GROUPS))
+_STAMP = (r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{6})?"
+          r"[+-][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{6})?)?")
+_COUNT = r"(?:0|[1-9][0-9]{0,8})"
+
+
+def _note(group: str) -> str:
+    """The one line check() may print under a READY group: the count of ``group`` was restarted (N6RESTART1)."""
+    return (rf"\n  REASON: NOTE: count restarts at (?P<{group}_at>{_STAMP}): {_COUNT} agreements"
+            rf" and {_COUNT} disagreements before it left out \(Salih, [0-9a-f]{{7}}\)")
+
+
+# exactly what render() prints: every group once, in order; READY has at most the note, NOT_READY has some reasons
+_GATE = re.compile("".join(
+    rf"{g}: (?:(?P<{g}>READY)(?:{_note(g)})?|NOT_READY(?:\n  REASON: [^\r\n]+)+)\n" for g in GROUPS))
+
+
+def _isoformat(stamp: str) -> bool:
+    """Whether ``stamp`` is a real time in the very form isoformat writes, as the gate asks of a restart record."""
+    try:
+        return datetime.fromisoformat(stamp).isoformat() == stamp
+    except ValueError:  # month 13
+        return False
 
 
 @dataclass(frozen=True)
@@ -78,7 +101,7 @@ def _check(group: str, folder: Path, gate_file: Path) -> None:
     except UnicodeDecodeError:
         raise _Refused("gate_not_utf8") from None
     said = _GATE.fullmatch(text.replace("\r\n", "\n"))  # redirected stdout on Windows is CRLF
-    if said is None:
+    if said is None or not all(_isoformat(said[f"{g}_at"]) for g in GROUPS if said[f"{g}_at"] is not None):
         raise _Refused("gate_malformed")
     if said[group] != "READY":
         raise _Refused("gate_not_ready")

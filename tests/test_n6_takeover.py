@@ -26,14 +26,19 @@ from tests import adversarial
 FIRST, SECOND, LAST = GROUPS[0], GROUPS[1], GROUPS[-1]
 
 
-def gate_output(i: int) -> bytes:
-    """The real gate's output at the moment group i is READY and only the earlier ones are ceded."""
+def gate_output(i: int, r26: list | None = None, restarts: Path | None = None) -> bytes:
+    """The real gate's output at the moment group i is READY and only the earlier ones are ceded.
+
+    ``r26``: these rows in place of the usual ones of R26; ``restarts``: the gate's restart file.
+    """
     ready = GROUPS[:i + 1]
     shadow = [{"group": g, "event_id": f"{g}-{n}", "n6_decision": "go", "conveyor_decision": "go",
                "safe": True, "origin": "live"} for g in ready for n in range(n6_group_gate.MIN_EVENTS)]
+    if r26 is not None:
+        shadow = [r for r in shadow if r["group"] != "R26"] + r26
     result = n6_group_gate.check(shadow, {g: {"slices": n6_group_gate.E8_WINDOW, "worse": [],
                                               "false_pass": [], "security": 0} for g in ready},
-                                 [{"group": g, "passed": True} for g in ready], GROUPS[:i])
+                                 [{"group": g, "passed": True} for g in ready], GROUPS[:i], restarts)
     return n6_group_gate.render(result).encode()
 
 
@@ -203,6 +208,117 @@ class GateFileTest(Base):
     def test_crlf_gate_output_on(self):
         self.gate(FIRST, gate_output(0).replace(b"\n", b"\r\n"))  # what a redirected stdout writes on Windows
         self.assertTrue(self.ask())
+
+
+class RestartNoteTest(Base):
+    """N6RESTART2: the note of a restarted count under READY, printed by the real check() and render()."""
+
+    AT = "2026-12-22T08:50:00+03:00"
+    NOTE = (f"  REASON: NOTE: count restarts at {AT}: 4 agreements and 1 disagreements before it left out"
+            " (Salih, a07bfff)\n")
+    INDEX = GROUPS.index("R26")
+
+    def restarted(self, i=INDEX, fresh=5, at=AT):
+        """The gate's output for five old judgements of R26, one of them wrong, and ``fresh`` new ones."""
+        path = self.root.resolve() / "restarts.json"
+        path.write_text(json.dumps([{
+            "group": "R26", "not_before": at, "fixed_by": "a07bfff" + "0" * 33, "reason": "the old judge was wrong",
+            "approved_by": "Salih", "approved_words": "2 ok", "ts": "2026-12-22T11:58:00+03:00"}]), encoding="utf-8")
+        stamps = [f"2026-12-21T10:00:0{n}" for n in range(5)] + [f"2026-12-22T10:00:0{n}" for n in range(fresh)]
+        rows = [{"group": "R26", "event_id": f"reader:845f08a4-{n}:{stamp}", "n6_decision": "go",
+                 "conveyor_decision": "skip" if n == 0 else "go", "safe": n != 0, "origin": "live"}
+                for n, stamp in enumerate(stamps)]
+        return gate_output(i, rows, path)
+
+    def assert_malformed(self, *notes):
+        """Each text in place of the real note, signed like the real output, is refused."""
+        good = self.restarted().decode()
+        self.assertEqual(good.count(self.NOTE), 1)
+        for note in notes:
+            with self.subTest(note=note[:120]):
+                self.assertNotEqual(note, self.NOTE)
+                self.gate("R26", good.replace(self.NOTE, note).encode())
+                self.assert_off("gate_malformed", "R26")
+
+    def test_ready_group_with_the_restart_note_is_read(self):
+        raw = self.restarted()
+        self.assertIn(f"R26: READY\n{self.NOTE}R10: NOT_READY\n".encode(), raw)
+        for stored in (raw, raw.replace(b"\n", b"\r\n")):
+            self.gate("R26", stored)
+            self.assertEqual(self.ask("R26"), n6_takeover.Takeover(True, "signed"))
+        self.gate("R10", self.restarted(self.INDEX + 1))  # the gate prints the note again for every later group
+        self.assertTrue(self.ask("R10"))
+        self.assertTrue(self.ask(LAST))
+
+    def test_rendered_restart_note_matches_the_reader(self):
+        for at in (self.AT, "2026-12-22T05:50:00+00:00", "2026-12-22T08:50:00.000001+03:00",
+                   "2026-12-21T23:50:00-06:00", "2026-12-22T08:50:30+03:00:30",
+                   "2026-12-22T08:50:30+03:00:30.000001"):  # every form of a time that read_restarts takes
+            with self.subTest(at=at):
+                raw = self.restarted(at=at)
+                self.assertIn(f"R26: READY\n  REASON: NOTE: count restarts at {at}: 4 agreements".encode(), raw)
+                self.gate("R26", raw)
+                self.assertTrue(self.ask("R26"))
+                raw = self.restarted(fresh=4, at=at)
+                self.assertIn(f"R26: NOT_READY\n  REASON: NOTE: count restarts at {at}: 4 agreements".encode(), raw)
+                self.assertIn(b"  REASON: 4 real shadow events, needs 5\n", raw)
+                self.gate("R26", raw)
+                self.assert_off("gate_not_ready", "R26")
+
+    def test_neg_ready_group_with_any_other_reason_is_malformed(self):
+        other = "  REASON: no E8 reading\n"
+        self.assert_malformed(other, self.NOTE + other, other + self.NOTE, self.NOTE + "\n", "\n" + self.NOTE,
+                              "  REASON: NOTE: x\n", "  REASON: \n", self.NOTE[2:], " " + self.NOTE,
+                              self.NOTE.replace("REASON: ", ""), self.NOTE[:-1] + other[2:])
+
+    def test_neg_two_notes_are_malformed(self):
+        self.assert_malformed(self.NOTE * 2, self.NOTE + self.NOTE.replace("4 agree", "5 agree"),
+                              self.NOTE[:-1] + self.NOTE)
+
+    def test_neg_changed_word_in_the_note_is_malformed(self):
+        words = [(w, w.upper()) for w in ("count", "restarts", "agreements", "and", "disagreements", "before", "left")]
+        words += [("NOTE", "Note"), ("restarts at", "restarted at"), (" and ", ", "), ("left out", "counted"),
+                  ("4 agreements and 1 disagreements", "1 disagreements and 4 agreements"), ("1 dis", "1  dis"),
+                  ("Salih", "salih"), ("Salih", "orchestrator"), ("a07bfff", "a07bff"), ("a07bfff", "a07bfff0"),
+                  ("a07bfff", "A07BFFF"), ("a07bfff", "a07bffg"), (")", ""), (")", ") "), (")", "); x")]
+        self.assert_malformed(*(self.NOTE.replace(old, new, 1) for old, new in words))
+
+    def test_neg_control_character_in_the_note_is_malformed(self):
+        self.assert_malformed(*(self.NOTE.replace(" before", odd + "before") for odd in
+                                ("\0", "\t", "\r", "\n", "\x1b", "\x7f", "\x85", "\u2028", "\u202e", " \\n")))
+
+    def test_neg_number_out_of_form_is_malformed(self):
+        self.assert_malformed(*(self.NOTE.replace(old, new + old[1:]) for old in ("4 agreements", "1 disagreements")
+                                for new in ("", "-1", "+4", "04", "4.0", "1e3", "1" * 10, "1" * 5000, "\u0664", "x")))
+
+    def test_neg_time_not_as_isoformat_writes_it_is_malformed(self):
+        stamps = ["2026-13-22T08:50:00+03:00", "2026-02-30T08:50:00+03:00", "2026-12-22T08:50:00+24:00",
+                  "0000-12-22T08:50:00+03:00", "2026-12-22T24:00:00+03:00", "2026-12-22T08:50:00.000000+03:00",
+                  "2026-12-22T08:50:00-00:00", "2026-12-22T08:50:00+03:00:00",  # up to here only the date is wrong
+                  "2026-12-22T08:50:00", "2026-12-22T08:50:00Z", "2026-12-22 08:50:00+03:00", "2026-12-22T08:50+03:00",
+                  "2026-12-22T08:50:00.5+03:00", "2026-12-22", "20261222T085000+0300", "", self.AT + " ",
+                  "2026-12-22T08:50:00+03:00" + "0" * 5000, "\u0662026-12-22T08:50:00+03:00"]
+        self.assert_malformed(*(self.NOTE.replace(self.AT, stamp) for stamp in stamps))
+
+    def test_neg_bad_time_under_another_group_is_malformed(self):
+        raw = self.restarted(self.INDEX + 1).replace(b"2026-12-22T08", b"2026-13-22T08")  # R26's note in R10's output
+        self.gate("R26", self.restarted())
+        self.gate("R10", raw)
+        self.assert_off("gate_malformed", "R10")
+
+    def test_neg_changed_number_breaks_the_signature(self):
+        raw = self.restarted()
+        self.gate("R26", raw)
+        self.assertTrue(self.ask("R26"))
+        for old, new in ((b"4 agreements", b"5 agreements"), (b"1 disagreements", b"0 disagreements")):
+            with self.subTest(new=new):
+                changed = raw.replace(old, new)
+                self.assertNotEqual(changed, raw)
+                self.gate_path("R26").write_bytes(changed)  # the record still signs the real numbers
+                self.assert_off("gate_hash_mismatch", "R26")
+                self.record("R26")  # the form is good: only the signature stood against it
+                self.assertTrue(self.ask("R26"))
+                self.gate("R26", raw)
 
 
 class OrderTest(Base):
