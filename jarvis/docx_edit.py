@@ -17,7 +17,8 @@ earlier ones. In all texts "\\n" is a line break inside the paragraph and "\\t" 
 A replacement takes the format of the first run it touches; every other run keeps its text and format. A new
 paragraph with format "same" copies paragraph and character format of the named one, "plain" has none.
 Only plain text is edited. A target is refused when the edit would touch a field result, a content control, a
-text box, a picture, a note or comment mark, a bookmark, a section end or a merged cell.
+text box, a picture, a note or comment mark, a bookmark or a section end. set_cell also refuses a row with a
+merged cell; the other steps edit the text of a merged cell like any other.
 
 apply_steps() never raises. The steps run on a copy of the body, and the result is put in place in one go at
 the end, so a refusal, EDIT_FAILED included, leaves the document as it was. After success the body element is
@@ -246,7 +247,7 @@ class _Editor:
         first = touched[0]
         old = first.node.text
         for piece in touched[1:]:
-            _set_text(piece.node, piece.node.text[end - piece.start :])
+            _set_text(piece.node, (piece.node.text or "")[end - piece.start :])  # an empty w:t has None
         _fill(first.run, first.node, old[: start - first.start], step["text"], old[end - first.start :])
         paragraph.read()
 

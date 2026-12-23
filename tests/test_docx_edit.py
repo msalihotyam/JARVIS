@@ -242,6 +242,38 @@ class ReplaceTests(Case):
     def test_empty_text_takes_the_words_out(self):
         self.assertEqual(lines(self.edited(para("a b", " c"), replace("b c", ""))), ["a "])
 
+    def test_empty_text_element_inside_the_target(self):
+        for empty in ("<w:r><w:t/></w:r>", "<w:r><w:t></w:t></w:r>", '<w:r><w:t xml:space="preserve"/></w:r>'):
+            for parts in (("ab", empty, "cd"), ("ab", empty, empty, "cd"), (empty, "ab", empty, "cd", empty)):
+                doc = self.edited(para(*parts), replace("bc", "Z"))
+                self.assertEqual(lines(doc), ["aZd"])
+        one_run = para("<w:r><w:t>ab</w:t><w:t/><w:t>cd</w:t></w:r>")
+        self.assertEqual(lines(self.edited(one_run, replace("bc", ""))), ["ad"])
+
+    def test_edit_after_the_edited_document_was_saved_and_loaded(self):
+        for text, find in (("b", "bc"), ("", "ac")):  # the first edit leaves an empty text element
+            doc = self.edited(para("ab", "XY", "cd"), replace("bXY", text))
+            loaded = SimpleNamespace(element=SimpleNamespace(body=ET.fromstring(source(doc))))  # nosec B314
+            self.assertIn(None, [node.text for node in loaded.element.body.iter(W + "t")])
+            self.assertEqual(apply_steps(loaded, [replace(find, "Z")]), Edited(1))
+            self.assertEqual(lines(loaded), ["aZd" if text else "Zd"])
+
+    def test_empty_text_element_in_a_link_inside_the_target_refused(self):
+        inner = para("ab", "<w:hyperlink><w:r><w:t/></w:r></w:hyperlink>", "cd")
+        self.refused("target_not_plain", inner, replace("bc", "x"))
+
+    def test_outer_spaces_of_edited_text_are_marked_to_be_kept(self):
+        inner = para("<w:r><w:t>ab</w:t></w:r>", "<w:r><w:t>c d</w:t></w:r>")
+        doc = self.edited(inner, replace("bc", " x \n y "))
+        texts = list(doc.element.body.iter(W + "t"))
+        self.assertEqual([node.text for node in texts], ["a x ", " y ", " d"])
+        self.assertEqual([node.get(docx_edit._SPACE) for node in texts], ["preserve"] * 3)
+
+    def test_text_in_merged_cells_can_be_replaced(self):
+        for mark in ('<w:gridSpan w:val="2"/>', "<w:vMerge/>"):
+            doc = self.edited(table([cell(para("a"), props=mark)]), replace("a", "x"), add("x", "y"), delete("x"))
+            self.assertEqual(lines(doc), ["y"])
+
     def test_breaks_and_tabs_become_elements(self):
         doc = self.edited(para(run("[x]", BOLD)), replace("x", "1\r\n2\t3\r\n\n"))
         self.assertEqual(lines(doc), ["[1\n2\t3\n\n]"])
@@ -297,6 +329,12 @@ class ParagraphTests(Case):
         new = doc.element.body[1]
         self.assertEqual(shape(new[0]), shape(document(inner).element.body[0][0]))
         self.assertEqual([child.tag for child in new[1].find(W + "rPr")], [W + "b"])
+
+    def test_add_with_the_same_format_copies_no_text_between_elements(self):
+        inner = f"<w:p><w:pPr><w:jc/></w:pPr>\n  <w:r><w:rPr>{BOLD}</w:rPr>\n  <w:t>a</w:t></w:r></w:p>"
+        new = self.edited(inner, add("a", "b", "same")).element.body[1]
+        self.assertEqual([new[0].tag, new[1][0].tag], [W + "pPr", W + "rPr"])
+        self.assertEqual([new[0].tail, new[1][0].tail], [None, None])
 
     def test_add_plain_in_a_cell_and_later_steps_see_it(self):
         inner = table([cell(para(run("a", BOLD), props="<w:jc/>"))]) + para("end")
