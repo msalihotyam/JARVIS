@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_winctl1.FromWindowTests": 3.0,
+    "tests.test_winctl1.ShortcutTests": 3.0,
+    "tests.test_winctl1.AskTests": 3.0,
+    "tests.test_winctl1.UnrecordedTests": 3.0,
+    "tests.test_winctl1.TrayTests": 3.0,
+    "tests.test_winctl1.WiredTests": 3.0
+  }
+}

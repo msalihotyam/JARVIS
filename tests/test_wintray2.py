@@ -265,10 +265,10 @@ class TrayTests(_Shell):
         self.assertEqual(own, self.win.icon().availableSizes())
         self.assertEqual("", self.err)
 
-    def test_tray_menu_has_exactly_ac_and_kapat(self):
+    def test_tray_menu_has_exactly_ac_restart_and_kapat(self):
         texts = [a.text() for a in self.icon.contextMenu().actions()]
-        self.assertEqual(["Aç", "JARVIS'i Kapat"], texts)
-        self.assertFalse(any("Yeniden" in t for t in texts))
+        self.assertEqual(["Aç", "Yeniden Başlat", "JARVIS'i Kapat"], texts)      # WINCTL1: exactly these, this order
+        self.assertEqual(1, sum("Yeniden" in t for t in texts))
         self.assertFalse(self.icon.isVisible())
         self.assertFalse(APP.quitOnLastWindowClosed())
         self.assertTrue(self.win.property("stowable"))
@@ -298,12 +298,12 @@ class TrayTests(_Shell):
                 self.assertEqual(state, self.win.property("shellState"))
 
     def test_tray_kapat_runs_the_winclose2_quit_path(self):
-        self.icon.contextMenu().actions()[1].trigger()
+        self.icon.contextMenu().actions()[2].trigger()
         self.assertTrue(self.win.property("quitting"))
         self.assertEqual((1, 1), (self.quits.count(), self.asked.count()))   # through the ring's quit signal
 
     def test_neg_a_second_kapat_asks_again(self):
-        kapat = self.icon.contextMenu().actions()[1]
+        kapat = self.icon.contextMenu().actions()[2]
         kapat.trigger()
         self.assertFalse(self.win.property("quitNow"))                        # else a refused quit would be the last one
         kapat.trigger()

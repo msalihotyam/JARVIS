@@ -776,7 +776,8 @@ class InstallTests(unittest.TestCase):
     def test_script_text(self):
         s = C.shortcut_script(self.RT, "C:\\Py\\pythonw.exe")
         for name, cmd in C.LINKS:
-            self.assertIn(f"$s=$w.CreateShortcut((Join-Path $d '{name}'))", s)
+            at = "$d" if cmd == "start" else "$m"                      # WINCTL1: the two others in the Start menu
+            self.assertIn(f"$s=$w.CreateShortcut((Join-Path {at} '{name}'))", s)
             self.assertIn(f"$s.Arguments='\"{self.RT}\\scripts\\jarvis_ctl.py\" {cmd} --root \"{self.RT}\"'", s)
         self.assertEqual([n for n, _ in C.LINKS], ["JARVIS Başlat.lnk", "JARVIS Kapat.lnk", "JARVIS Yeniden Başlat.lnk"])
         self.assertEqual(s.count("$s.Save()"), 3)

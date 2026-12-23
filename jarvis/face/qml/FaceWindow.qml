@@ -43,6 +43,28 @@ Window {
     onQuitNowChanged: if (quitNow) { quitNow = false; ringItem.quitAsked() }   // reset: a refused quit can be asked again
     property bool reducedMotion: t.motion_medium === 0
     property int windowMs: typeof t.motion_window === "number" ? t.motion_window : t.motion_slow
+    property bool ctlReady: false                          // WINCTL1: set once by Python; no ctl buttons before
+    property string ctlAsk: ""                             // the tray's way to ask: "stop" or "restart"
+    onCtlAskChanged: if (ctlAsk !== "") { const cmd = ctlAsk; ctlAsk = ""; askCtl(cmd) }
+    signal ctlConfirmed(string cmd)                        // Evet, once per question
+    onActiveChanged: if (!active) ctlPopup.close()         // focus loss is Vazgeç
+    function askCtl(cmd) {
+        if (shellState === "ring") go(lastPanel)
+        ctlPopup.cmd = cmd
+        ctlPopup.open()
+    }
+    readonly property string ctlBusy: {                    // what a close would cut: the answer, then the running jobs
+        const names = []
+        if (face.ring === "thinking" || face.ring === "understanding" || face.speaking === true) names.push("yanıt")
+        const running = face.jobs.running        // a map, always (FaceView.jobs)
+        const count = running && typeof running.length === "number" ? running.length : 0
+        if (count > 0) {
+            const title = running[0] && typeof running[0].title === "string" ? running[0].title.trim().slice(0, 60) : ""
+            names.push(title !== "" ? title : "bir iş")
+        }
+        if (count > 1) names.push((count - 1) + " iş daha")
+        return names.length > 0 ? "Süren: " + names.join(" · ") : ""
+    }
     property string notice: ""
     signal ringMoved(int x, int y)
     signal cardDropped(int x)
@@ -240,7 +262,66 @@ Window {
             }
             onFullToggled: win.go(win.shellState === "full" ? "reader" : "full")
             onShrink: win.go("ring")
+            stowable: win.stowable
+            ctlReady: win.ctlReady
+            onCtlAsked: (cmd) => win.askCtl(cmd)
             onCloseAsked: win.stowable ? win.close() : ringItem.quitAsked()   // WINTRAY2: hide; no tray: WINCLOSE1 quit
+        }
+        Popup {
+            id: ctlPopup
+            objectName: "ctlPopup"
+            property string cmd: ""
+            anchors.centerIn: parent
+            width: Math.min(panel.width - 2 * win.t.space_16, win.t.size_control_min * 8)
+            padding: win.t.space_16
+            modal: true
+            focus: true
+            closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+            background: Rectangle { color: win.t.color_side; radius: win.t.radius_12; border.width: 1; border.color: win.t.color_line2 }
+            Overlay.modal: Rectangle { color: Qt.rgba(6 / 255, 9 / 255, 24 / 255, 128 / 255) }
+            enter: Transition {}
+            exit: Transition {}
+            onOpened: ctlNo.forceActiveFocus()             // Enter on a fresh question keeps JARVIS running
+            contentItem: Column {
+                spacing: win.t.space_12
+                Text {
+                    objectName: "ctlQuestion"
+                    width: parent.width
+                    text: ctlPopup.cmd === "restart" ? "Yeniden başlatılsın mı?"
+                        : "JARVIS kapansın mı? Servis ve pencere birlikte kapanır."
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: win.t.color_text1
+                    font.pixelSize: win.t.type_control_size
+                }
+                Text {
+                    objectName: "ctlBusy"
+                    visible: win.ctlBusy !== ""
+                    width: parent.width
+                    text: win.ctlBusy
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    color: win.t.color_text2
+                    font.pixelSize: win.t.type_small_size
+                }
+                Row {
+                    anchors.right: parent.right
+                    spacing: win.t.space_8
+                    AskButton {
+                        objectName: "ctlYes"
+                        text: "Evet"
+                        onClicked: { ctlPopup.close(); win.ctlConfirmed(ctlPopup.cmd) }
+                    }
+                    AskButton {
+                        id: ctlNo
+                        objectName: "ctlNo"
+                        text: "Vazgeç"
+                        onClicked: ctlPopup.close()
+                    }
+                }
+            }
         }
         Popup {
             id: drawer
@@ -411,5 +492,30 @@ Window {
         fileMode: FileDialog.OpenFile
         nameFilters: ["Dosyalar (*.txt *.md *.csv *.json *.xlsx *.docx *.png *.jpg *.pdf *.webp)"]
         onAccepted: win.notice = face.attachFile(selectedFile.toString())
+    }
+
+    component AskButton: AbstractButton {
+        id: ask
+        implicitWidth: label.implicitWidth + 2 * win.t.space_16
+        implicitHeight: win.t.size_control_min
+        hoverEnabled: true
+        focusPolicy: Qt.StrongFocus
+        Keys.onReturnPressed: click()
+        Keys.onEnterPressed: click()
+        background: Rectangle {
+            radius: win.t.radius_8
+            color: ask.down ? win.t.color_pressed : ask.hovered ? win.t.color_hover : win.t.color_surface2
+            border.width: ask.visualFocus ? win.t.space_2 : 0
+            border.color: win.t.color_focus
+        }
+        contentItem: Text {
+            id: label
+            text: ask.text
+            textFormat: Text.PlainText
+            color: win.t.color_text1
+            font.pixelSize: win.t.type_control_size
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
     }
 }

@@ -455,6 +455,8 @@ def instance_lock(root):
 
 NOTE_MAX = 64          # bytes; a note is the word "show"
 NOTE_TICK_MS = 250     # how often the running shell looks for one
+CTL_FAIL = "JARVIS kapatılamadı: kapatma işlemi başlamadı."          # WINCTL1: the window stays
+CTL_ELSEWHERE = "Servis bu bilgisayarda değil, buradan yeniden başlatılamaz."
 START_WAIT_S = 15.0    # shortcut: a first shell slower than this from lock to window still gives BUSY; raise it if seen
 
 
@@ -549,18 +551,55 @@ def lock_or_show(root, now, sleep):
 ICON = Path(__file__).resolve().parents[1] / "ui" / "qml" / "assets" / "app.ico"  # the desktop shortcut's picture
 
 
+def wire_ctl(app, win, launch, recorded):
+    """WINCTL1: Evet starts jarvis_ctl hidden, like the shortcuts do; the window quits only once that process runs."""
+    done = False
+
+    def confirmed(cmd):
+        nonlocal done
+        if done:                                        # one Evet, one process: the window is already on its way out
+            return
+        proc, script = None, ROOT / "scripts" / "jarvis_ctl.py"
+        if recorded and script.is_file():               # without our own record ctl could not tell which window to wait for
+            python = Path(sys.executable).with_name("pythonw.exe")
+            proc = launch._start(launch.run, [str(python if python.is_file() else sys.executable), str(script), cmd,
+                                              "--root", str(ROOT), "--from-window", str(app.applicationPid())])
+        if proc is None or type(proc) is launch.Refused or launch._exited(proc):
+            win.setProperty("notice", CTL_FAIL)
+            return
+        done = True
+        win.setProperty("quitNow", True)
+    win.ctlConfirmed.connect(confirmed)
+    win.setProperty("ctlReady", True)
+
+
 def stow(app, win, tray):
-    """WINTRAY2: close hides into the tray; Aç (or a second start) shows, Kapat quits like the ring menu."""
+    """WINTRAY2: close hides into the tray; Aç (or a second start) shows. WINCTL1: the other two ask in the
+    window; one whose service is elsewhere (no ctlReady) has nothing to restart, and Kapat quits it like the ring menu."""
     def show():
         win.show()
         win.raise_()
         win.requestActivate()
+
+    def restart():
+        show()
+        if win.property("ctlReady") is True:
+            win.setProperty("ctlAsk", "restart")
+        else:
+            win.setProperty("notice", CTL_ELSEWHERE)
+
+    def close():
+        if win.property("ctlReady") is True:
+            show()
+            win.setProperty("ctlAsk", "stop")
+        else:
+            win.setProperty("quitNow", True)
     icon, own = tray.picture(app, ICON)
     if not own:
         print(f"tray: {ICON.name} missing or unreadable, standard icon used", file=sys.stderr)
     app.setWindowIcon(icon)
     win.setIcon(icon)
-    made = tray.make(app, icon, show, lambda: win.setProperty("quitNow", True))
+    made = tray.make(app, icon, show, restart, close)
     if made.isSystemTrayAvailable():  # else nothing could bring a hidden window back
         app.setQuitOnLastWindowClosed(False)
         win.setProperty("stowable", True)
@@ -645,10 +684,13 @@ def main(argv=None) -> int:
         import jarvis.run_registry as run_registry  # WINCLOSE2: lazy; the client-only face pack ships without it
     except ImportError:
         run_registry = None
+    recorded = False
     if run_registry is not None:                        # WINCLOSE2: only a window that will show; Kapat ends it by identity
         registered = run_registry.register(ROOT, "shell")
         if type(registered) is run_registry.Refused:
             print(f"run_registry: {registered.reason}", file=sys.stderr)
+        else:
+            recorded = True
     win, _face = build(engine, choice.service, time.monotonic,
                        FileStore(ROOT / "talk" / "state" / "ring.json"), sample=choice.mode == "sample", wall=time.time)
     win.setProperty("connectMode", choice.mode)
@@ -699,6 +741,9 @@ def main(argv=None) -> int:
         _face.setDictation(_mic, choice.mode in ("local", "remote") and has_upload)
     engine.quit.connect(app.quit)
     if instance is not None:
+        here = choice.mode in ("local", "service_off") or choice.mode == "remote" and choice.address == view.LOCAL_ADDRESS
+        if here and launch is not None and run_registry is not None:   # WINCTL1: only where the service is this machine's
+            wire_ctl(app, win, launch, recorded)
         _show, icon = stow(app, win, tray)
 
         def look():

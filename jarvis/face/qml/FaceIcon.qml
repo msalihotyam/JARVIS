@@ -18,6 +18,8 @@ Item {
         "restore": "M3 7h4V3M17 7h-4V3M3 13h4v4M17 13h-4v4",
         "ring": "M3.5 10a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0M8 10a2 2 0 1 0 4 0a2 2 0 1 0 -4 0",
         "plus": "M10 4.5v11M4.5 10h11",
+        "restart": "M15.5 10a5.5 5.5 0 1 1-1.7-4M14.5 2.8v3.4h-3.4",
+        "power": "M10 3.5v6M6.5 5.5a6.5 6.5 0 1 0 7 0",
         "close": "M5.5 5.5l9 9M14.5 5.5l-9 9"
     })
     readonly property string path: Object.prototype.hasOwnProperty.call(paths, name) ? paths[name] : ""

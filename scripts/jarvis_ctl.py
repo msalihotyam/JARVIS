@@ -1,4 +1,5 @@
-"""SVCCTL3: python scripts/jarvis_ctl.py {start|stop|restart|status|install-shortcuts} [--root R].
+"""SVCCTL3: python scripts/jarvis_ctl.py {start|stop|restart|status|install-shortcuts} [--root R]
+[--from-window PID].
 
 Start, stop and restart JARVIS of root R through its identity registry (jarvis/run_registry.py):
 four kinds - shell (the window), service_host, watch and launch - each record their pid and process
@@ -10,6 +11,11 @@ and message box are injectable; tests use fakes and never open, start or end a r
 
 A record is stale only when OpenProcess fails with ERROR_INVALID_PARAMETER or the pid has another
 creation time; any other failure (access denied, unreadable error or time, odd wait) is "belirsiz".
+
+WINCTL1: the window's own two buttons run stop or restart with --from-window PID and then close the
+window. Before stop reads the records it waits at most 20 s for that one process, named by its "shell"
+record (pid and creation time), to end by itself; no record, another creation time or a window that
+stays is "belirsiz" (3) and nothing is ended. The window is only waited for, never terminated.
 
 Exit codes: 0 done, 2 argv, root or not Windows, 3 a record is invalid or belirsiz (the step that
 saw it ends or starts nothing; an earlier stop, spawn or terminate may already have run), 4 a recorded
@@ -54,9 +60,12 @@ ALIVE_ACCESS = QUERY | SYNCHRONIZE
 WAIT_OBJECT_0, WAIT_TIMEOUT = 0, 258
 ERROR_INVALID_PARAMETER = 87  # OpenProcess on a pid that does not exist: the only proof a record is stale
 STOP_WAIT_MS = 5000
+WINDOW_WAIT_MS = 20000  # WINCTL1: how long the window that asked may take to close itself
 ORDER = ("shell", "service_host", "watch", "launch")  # WINCLOSE2: the window, then the service it uses
 LINKS = (("JARVIS Başlat.lnk", "start"), ("JARVIS Kapat.lnk", "stop"),
          ("JARVIS Yeniden Başlat.lnk", "restart"))
+MENU = "JARVIS (acil)"  # WINCTL1: the Start menu folder of the links in MENU_CMDS; start stays on the Desktop
+MENU_CMDS = ("stop", "restart")
 PS_QUOTES = "'‘’‚‛"  # PowerShell treats all of these as a single quote
 ENV_KEYS = frozenset((
     "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "PATHEXT", "COMSPEC", "TEMP", "TMP", "HOME",
@@ -156,17 +165,21 @@ def _belirsiz(deps, rec, why) -> int:
     return 3
 
 
-def stop_records(records, deps, *, self_pid, parent_pid) -> int | Refused:
+def stop_records(records, deps, *, self_pid, parent_pid, ended=None) -> int | Refused:
     """First probe every record in ORDER (never self_pid or parent_pid, both required real pids, else
     Refused): one ambiguous record refuses with 3 before anything is terminated. Then, in ORDER, terminate
     each matching process through the SAME handle its creation time was checked on; every handle is
     closed. 0 when every live record ended, 4 when one is still alive, 3 when a wait result is neither
-    signalled nor timeout (the later records are not touched)."""
+    signalled nor timeout (the later records are not touched). ended: the one record wait_window proved
+    over; only a record equal to it (pid and creation time) is reported closed and not opened again."""
     if not _pid(self_pid) or not _pid(parent_pid):
         return Refused("self")
     plan = []  # (rec, handle or None); handle None: "atlandı" for self/parent, else "bayat"
     try:
         for rec in sorted(records, key=lambda r: ORDER.index(r.kind)):
+            if rec == ended:
+                _say(deps, f"kapandı {rec.kind} {rec.pid}")
+                continue
             if rec.pid in (self_pid, parent_pid):
                 plan.append((rec, None))
                 continue
@@ -208,14 +221,46 @@ def _records(deps, root):
     return got.records
 
 
-def stop(root, deps, *, self_pid, parent_pid) -> int:
+def wait_window(root, deps, pid):
+    """The "shell" record of pid once that exact process has ended (at most WINDOW_WAIT_MS), else 3 after
+    one line. The handle can only query and wait; the wait is on the handle whose creation time matched."""
+    recs = _records(deps, root)
+    if recs is None:
+        return 3
+    rec = next((r for r in recs if r.kind == "shell" and r.pid == pid), None)
+    if rec is None:
+        _say(deps, f"belirsiz shell {pid}: kayıt yok")
+        return 3
+    try:
+        h = deps.open_process(ALIVE_ACCESS, pid)
+    except Exception:
+        return _belirsiz(deps, rec, "açılamadı")
+    if not h:
+        err = _call(deps.last_error) if deps.last_error is not None else None
+        if type(err) is int and err == ERROR_INVALID_PARAMETER:
+            return rec  # no such pid any more: it closed before this script looked
+        return _belirsiz(deps, rec, f"açılamadı {err}")
+    try:
+        t = _call(deps.process_times, h)
+        if type(t) is not int or t != rec.create_time:
+            return _belirsiz(deps, rec, "başka süreç" if type(t) is int else "zaman okunamadı")
+        w = _call(deps.wait, h, WINDOW_WAIT_MS)
+        if type(w) is int and w == WAIT_OBJECT_0:
+            return rec
+        return _belirsiz(deps, rec, "pencere kapanmadı" if type(w) is int and w == WAIT_TIMEOUT
+                         else f"bekleme {w}")
+    finally:
+        _call(deps.close_handle, h)
+
+
+def stop(root, deps, *, self_pid, parent_pid, ended=None) -> int:
     recs = _records(deps, root)
     if recs is None:
         return 3
     if not recs:
         _say(deps, "kayıt yok")
         return 0
-    code = stop_records(recs, deps, self_pid=self_pid, parent_pid=parent_pid)
+    code = stop_records(recs, deps, self_pid=self_pid, parent_pid=parent_pid, ended=ended)
     if type(code) is Refused:
         _say(deps, "süreç kimliği yok")
         return 1
@@ -349,14 +394,21 @@ def status(root, deps) -> int:
     return 0
 
 
-USAGE = "kullanım: jarvis_ctl.py {start|stop|restart|status|install-shortcuts} [--root R]"
+USAGE = ("kullanım: jarvis_ctl.py {start|stop|restart|status|install-shortcuts} [--root R]"
+         " [--from-window PID]")
 OUT_CAP = 1024 * 1024  # bytes of shortcut-script stdout read at most
 
 
 def parse_argv(argv):
-    """[cmd] or [cmd, "--root", R] -> (cmd, resolved R); R must hold jarvis/face/launch.py."""
+    """[cmd] or [cmd, "--root", R] -> (cmd, resolved R); R must hold jarvis/face/launch.py. stop and
+    restart also take a last "--from-window" PID -> (cmd, R, pid)."""
     if type(argv) not in (list, tuple) or any(type(a) is not str for a in argv):
         return Refused("argv")
+    window = ()
+    if len(argv) in (3, 5) and argv[-2] == "--from-window":
+        if argv[0] not in MENU_CMDS or not re.fullmatch(r"[1-9][0-9]{0,9}", argv[-1]) or int(argv[-1]) > 0xFFFFFFFF:
+            return Refused("argv")
+        window, argv = (int(argv[-1]),), argv[:-2]
     if len(argv) not in (1, 3) or argv[0] not in CMDS:
         return Refused("argv")
     if len(argv) == 3 and (argv[1] != "--root" or not argv[2] or "\x00" in argv[2]):
@@ -366,7 +418,7 @@ def parse_argv(argv):
         ok = (root / "jarvis" / "face" / "launch.py").is_file()
     except Exception:
         return Refused("root")
-    return (argv[0], root) if ok else Refused("root")
+    return (argv[0], root, *window) if ok else Refused("root")
 
 
 def _psq(s) -> str:
@@ -394,15 +446,26 @@ def _bad(v) -> bool:
 
 
 def shortcut_script(root, target, icon=None):
-    """The PowerShell text that writes the three LINKS on the Desktop and lists other .lnk files naming
-    root. Pure; Refused for a value with a double quote, NUL, CR/LF or a lone surrogate."""
+    """The PowerShell text that writes the LINKS (start on the Desktop, MENU_CMDS in the Start menu folder
+    MENU) and lists other Desktop .lnk files naming root. A Desktop link with exactly a MENU_CMDS name is
+    moved into MENU first, under a free name, so nothing is deleted or overwritten by the move. Pure;
+    Refused for a value with a double quote, NUL, CR/LF or a lone surrogate."""
     if any(_bad(v) for v in (root, target)) or (icon is not None and _bad(icon)):
         return Refused("shortcut")
     lines = ["$ErrorActionPreference='Stop'", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8",
              "$d=[Environment]::GetFolderPath('Desktop')", "if(-not $d){throw 'no desktop'}",
+             "$p=[Environment]::GetFolderPath('Programs')", "if(-not $p){throw 'no start menu'}",
+             f"$m=Join-Path $p {_psq(MENU)}",
+             "if(-not (Test-Path -LiteralPath $m)){[void](New-Item -ItemType Directory -Path $m)}",
              "$w=New-Object -ComObject WScript.Shell"]
     for name, cmd in LINKS:
-        lines += [f"$s=$w.CreateShortcut((Join-Path $d {_psq(name)}))", f"$s.TargetPath={_psq(target)}",
+        at = "$m" if cmd in MENU_CMDS else "$d"
+        if cmd in MENU_CMDS:
+            lines += [f"$o=Join-Path $d {_psq(name)}; $n=Join-Path $m {_psq(name)}; $i=2",
+                      "if(Test-Path -LiteralPath $o){while(Test-Path -LiteralPath $n){$n=Join-Path $m ("
+                      f"{_psq(name[:-4] + ' (')}+$i+').lnk'); $i++}}; "
+                      "Move-Item -LiteralPath $o -Destination $n; 'MOVED '+$n}"]
+        lines += [f"$s=$w.CreateShortcut((Join-Path {at} {_psq(name)}))", f"$s.TargetPath={_psq(target)}",
                   f"$s.Arguments={_psq(link_args(root, cmd))}", f"$s.WorkingDirectory={_psq(root)}"]
         if icon is not None:
             lines.append(f"$s.IconLocation={_psq(icon + ',0')}")
@@ -441,6 +504,9 @@ def install(root, deps) -> int:
     if len(links) != len(LINKS):
         _say(deps, "kısayollar kurulamadı")
         return 6
+    for ln in lines:
+        if ln.startswith("MOVED "):
+            _say(deps, "taşındı: " + ln[6:])
     for path in links:
         _say(deps, "kısayol: " + path)
     for ln in lines:
@@ -512,14 +578,17 @@ def run(argv, deps, self_pid=None, parent_pid=None) -> int:
     if type(parsed) is Refused:
         _say(deps, USAGE if parsed.reason == "argv" else "kök geçersiz")
         return 2
-    cmd, root = parsed
+    cmd, root, *window = parsed
     if cmd == "install-shortcuts":
         return install(root, deps)
     if cmd == "status":
         return status(root, deps)
     if cmd == "start":
         return start(root, deps)
-    code = stop(root, deps, self_pid=os.getpid() if self_pid is None else self_pid,
+    ended = wait_window(root, deps, window[0]) if window else None
+    if type(ended) is int:
+        return ended
+    code = stop(root, deps, ended=ended, self_pid=os.getpid() if self_pid is None else self_pid,
                 parent_pid=os.getppid() if parent_pid is None else parent_pid)
     return code or (start(root, deps) if cmd == "restart" else 0)
 

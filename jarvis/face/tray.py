@@ -1,11 +1,12 @@
-"""WINTRAY2: the tray icon while the shell runs - click or "Aç" shows the window, "JARVIS'i Kapat" quits.
+"""WINTRAY2: the tray icon while the shell runs - click or "Aç" shows the window, the other two ask in it.
 
-The caller shows the icon; this module only builds it. No "Yeniden Başlat": a restart stays with jarvis_ctl.
+The caller shows the icon; this module only builds it. WINCTL1: "Yeniden Başlat" and "JARVIS'i Kapat" are the caller's.
 """
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 OPEN = "Aç"
+RESTART = "Yeniden Başlat"
 QUIT = "JARVIS'i Kapat"
 
 
@@ -27,11 +28,12 @@ class _Icon(QSystemTrayIcon):
         self.on_tick()
 
 
-def make(app, icon, on_show, on_quit) -> QSystemTrayIcon:
+def make(app, icon, on_show, on_restart, on_quit) -> QSystemTrayIcon:
     tray = _Icon(icon, app)
     tray.setToolTip("JARVIS")
     menu = QMenu()
     menu.addAction(OPEN).triggered.connect(on_show)
+    menu.addAction(RESTART).triggered.connect(on_restart)
     menu.addAction(QUIT).triggered.connect(on_quit)
     tray.setContextMenu(menu)
 

@@ -15,6 +15,7 @@ from tests.helpers import CHECK_FLOOR_MS, wait_until
 
 QML = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
 NAMES = {"fullButton": ("Pencereye dön", "Tam ekran"), "shrinkButton": ("Halkaya küçült", "Halkaya küçült"),
+         "restartButton": ("Yeniden Başlat", "Yeniden Başlat"), "quitButton": ("JARVIS'i Kapat", "JARVIS'i Kapat"),
          "closeButton": ("JARVIS'i kapat", "JARVIS'i kapat")}
 TONES = {"ok": "color_ok", "busy": "color_accent", "needs_you": "color_needs_you", "down": "color_error"}
 
@@ -79,7 +80,10 @@ class Cila2Tests(unittest.TestCase):
             with self.subTest(state=state):
                 header = self.find(win, "header")
                 buttons = [it for it in walk(header) if kind(it) == "IconButton"]
-                self.assertEqual(["fullButton", "shrinkButton", "closeButton"], [b.objectName() for b in buttons])
+                self.assertEqual(["fullButton", "shrinkButton", "restartButton", "quitButton", "closeButton"],
+                                 [b.objectName() for b in buttons])
+                self.assertEqual(["fullButton", "shrinkButton", "closeButton"],     # WINCTL1: hidden without ctlReady
+                                 [b.objectName() for b in buttons if b.isVisible()])
                 for button in buttons:
                     old = NAMES[button.objectName()][0 if state == "full" else 1]
                     self.assertEqual(old, button.property("label"))
@@ -92,7 +96,7 @@ class Cila2Tests(unittest.TestCase):
         # the scan: every IconButton in the header carries a label, and the button names itself with it
         source = (QML / "Header.qml").read_text(encoding="utf-8")
         blocks = re.findall(r"IconButton \{(.*?)\n        \}", source, re.S)
-        self.assertEqual(3, len(blocks))
+        self.assertEqual(5, len(blocks))
         for block in blocks:
             self.assertRegex(block, r'objectName: "\w+Button"')
             self.assertRegex(block, r'label: .*"[^"]+"')
@@ -137,7 +141,7 @@ class Cila2Tests(unittest.TestCase):
                 self.assertIn(owner(drags[0]), (None, drags[0]))
                 owners = [owner(it) for it in areas if it is not drags[0]]
                 self.assertNotIn(None, owners)                                # only the buttons and the mark
-                self.assertEqual(["fullButton", "shrinkButton", "closeButton"],
+                self.assertEqual(["fullButton", "shrinkButton", "restartButton", "quitButton", "closeButton"],
                                  [o.objectName() for o in owners if kind(o) == "IconButton"])
                 names = [it.objectName().lower() for it in walk(header)]
                 self.assertFalse([n for n in names if "search" in n or "topic" in n or "ara" == n])
