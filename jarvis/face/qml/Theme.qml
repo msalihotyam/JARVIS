@@ -47,6 +47,13 @@ QtObject {
     readonly property color doneNode: face.tokens.color_done_node
     readonly property color diffPlus: face.tokens.color_diff_plus
     readonly property color approved: face.tokens.color_approved
+    // MOTIONBASE1: the names Arrive and Leave read. var, not int: a missing token stays undefined = no motion.
+    readonly property var motionMedium: face.tokens.motion_medium
+    readonly property var motionOut: face.tokens.motion_out
+    readonly property var curveIn: [face.tokens.motion_curve_x1, face.tokens.motion_curve_y1,
+        face.tokens.motion_curve_x2, face.tokens.motion_curve_y2, 1, 1]
+    readonly property var curveOut: [face.tokens.motion_out_x1, face.tokens.motion_out_y1,
+        face.tokens.motion_out_x2, face.tokens.motion_out_y2, 1, 1]
     readonly property var families: Qt.fontFamilies()
     readonly property string sans: families.includes(face.tokens.type_family_sans)
         ? face.tokens.type_family_sans : face.tokens.type_family_sans_fallback

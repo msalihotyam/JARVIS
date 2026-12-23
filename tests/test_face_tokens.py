@@ -163,18 +163,21 @@ class AcceptanceTest(unittest.TestCase):
         })
         self.assertEqual(dict(TOKENS["font"]), K55_FONT)
         self.assertEqual(dict(TOKENS["motion"]), {
-            "fast": 120, "medium": 200, "slow": 320, "curve": (0.2, 0.0, 0.0, 1.0), **DURATIONS,
+            "fast": 120, "medium": 180, "window": 240, "out": 110, "curve": (0.2, 0.0, 0.0, 1.0),
+            "out_curve": (0.4, 0.0, 1.0, 1.0), **DURATIONS,
         })
         self.assertEqual(dict(TOKENS["ring"]), RING)
 
     def test_motion_reduced_is_zero(self):
-        self.assertEqual(motion(), {"fast": 120, "medium": 200, "slow": 320,
-                                    "curve": (0.2, 0.0, 0.0, 1.0), **DURATIONS})
+        self.assertEqual(motion(), {"fast": 120, "medium": 180, "window": 240, "out": 110,
+                                    "curve": (0.2, 0.0, 0.0, 1.0), "out_curve": (0.4, 0.0, 1.0, 1.0),
+                                    **DURATIONS})
         for reduced in (True, None, 1, "yes", "false", 0):  # anything but False is still
             m = motion(reduced)
-            self.assertEqual((m["fast"], m["medium"], m["slow"]), (0, 0, 0), reduced)
+            self.assertEqual((m["fast"], m["medium"], m["window"], m["out"]), (0, 0, 0, 0), reduced)
             self.assertEqual({k: m[k] for k in DURATIONS}, dict.fromkeys(DURATIONS, 0), reduced)
             self.assertEqual(m["curve"], (0.2, 0.0, 0.0, 1.0), reduced)
+            self.assertEqual(m["out_curve"], (0.4, 0.0, 1.0, 1.0), reduced)
 
     def test_as_qml_dict_flat_and_stable(self):
         flat = as_qml_dict()
@@ -188,7 +191,8 @@ class AcceptanceTest(unittest.TestCase):
                      for p in ("size", "line")}
         expected |= {f"radius_{n}" for n in RADIUS} | {f"space_{n}" for n in SPACE}
         expected |= {"type_family_sans", "type_family_mono", "size_reading_col_min",
-                     "size_reading_col_max", "motion_fast", "motion_medium", "motion_slow",
+                     "size_reading_col_max", "motion_fast", "motion_medium", "motion_window", "motion_out",
+                     "motion_out_x1", "motion_out_y1", "motion_out_x2", "motion_out_y2",
                      "motion_curve_x1", "motion_curve_y1", "motion_curve_x2", "motion_curve_y2"}
         expected |= {f"size_{n}" for n in ("ring", "control_min", "reader_width", "rail",
                                            "pane", "composer_radius", "mini_box")}
@@ -217,6 +221,10 @@ class AcceptanceTest(unittest.TestCase):
         for n, v in RING.items():
             self.assertEqual(flat[f"ring_{n}"], v, n)
         for n, v in DURATIONS.items():
+            self.assertEqual(flat[f"motion_{n}"], v, n)
+        for n, v in {"fast": 120, "medium": 180, "window": 240, "out": 110, "curve_x1": 0.2, "curve_y1": 0.0,
+                     "curve_x2": 0.0, "curve_y2": 1.0, "out_x1": 0.4, "out_y1": 0.0, "out_x2": 1.0,
+                     "out_y2": 1.0}.items():  # MOTIONBASE1
             self.assertEqual(flat[f"motion_{n}"], v, n)
         for n, v in TYPE_EXTRA.items():
             self.assertEqual(flat[f"type_{n}"], v, n)

@@ -204,9 +204,11 @@ TOKENS = MappingProxyType({
     }),
     "motion": MappingProxyType({
         "fast": 120,
-        "medium": 200,
-        "slow": 320,
+        "medium": 180,
+        "window": 240,  # MOTIONBASE1: ring, window, full screen
+        "out": 110,     # MOTIONBASE1: everything that leaves
         "curve": (0.2, 0.0, 0.0, 1.0),  # cubic-bezier x1, y1, x2, y2
+        "out_curve": (0.4, 0.0, 1.0, 1.0),  # QML reads it as motion_out_x1 .. motion_out_y2
         "breathe": 4000,
         "swell": 700,
         "arc": 1200,
@@ -325,9 +327,9 @@ def contrast(fg: object, bg: object) -> float | Refusal:
 
 
 def motion(reduced: object = False) -> dict:
-    """Durations in ms and the easing curve; anything but ``reduced is False`` means zero motion."""
+    """Durations in ms and the easing curves; anything but ``reduced is False`` means zero motion."""
     still = reduced is not False  # fail-closed: an unclear value gets the reduced-motion answer
-    return {k: v if k == "curve" else 0 if still else v for k, v in TOKENS["motion"].items()}
+    return {k: v if isinstance(v, tuple) else 0 if still else v for k, v in TOKENS["motion"].items()}
 
 
 _TUPLE_KEYS = {
@@ -349,8 +351,9 @@ def as_qml_dict() -> dict:
     for group, values in TOKENS.items():
         for name, value in values.items():
             if isinstance(value, tuple):
+                stem = "out" if (group, name) == ("motion", "out_curve") else name
                 for part, item in zip(_TUPLE_KEYS[group], value):
-                    out[f"{group}_{name}_{part}"] = item
+                    out[f"{group}_{stem}_{part}"] = item
             else:
                 out[f"{group}_{name}"] = value
     return out

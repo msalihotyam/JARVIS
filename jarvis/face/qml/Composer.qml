@@ -289,7 +289,7 @@ Item {
                             loops: Animation.Infinite
                             from: -runner.width
                             to: track.width
-                            duration: bar.t.motion_medium * (2 * 2 + 2)       // 1200 ms (FACETOKENS1 EK16)
+                            duration: bar.t.motion_medium * (2 * 2 + 2)       // 1080 ms (FACETOKENS1 EK16)
                             easing.type: Easing.BezierSpline                  // cubic-bezier(.4,0,.2,1) (FACETOKENS1 EK8)
                             easing.bezierCurve: [2 / (2 + 2 + 1), 0, 1 / (2 + 2 + 1), 1, 1, 1]
                         }

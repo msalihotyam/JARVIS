@@ -238,7 +238,7 @@ class Cila2Tests(unittest.TestCase):
         for state, win, _face in self.states():
             with self.subTest(state=state):
                 t = self.find(win, "header").property("t")
-                self.assertEqual(200, t["motion_medium"])
+                self.assertEqual(180, t["motion_medium"])
                 self.assertIs(False, self.find(win, "headerMark").property("reducedMotion"))
                 self.assertEqual("restore" if state == "full" else "full",
                                  self.find(win, "fullButton").property("icon"))

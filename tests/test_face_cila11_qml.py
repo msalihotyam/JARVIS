@@ -50,8 +50,9 @@ LEFT, NONE = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
 
 
 def zero_motion(flat: dict) -> dict:
-    """The reduced-motion token map: every motion duration 0, the curve kept."""
-    return {k: 0 if k.startswith("motion_") and not k.startswith("motion_curve_") else v for k, v in flat.items()}
+    """The reduced-motion token map: every motion duration 0, the two curves kept."""
+    return {k: 0 if k.startswith("motion_") and not k.startswith(("motion_curve_", "motion_out_")) else v
+            for k, v in flat.items()}
 
 
 def motion_problems(sources: dict) -> list:
@@ -71,7 +72,7 @@ def motion_problems(sources: dict) -> list:
         problems.append(f"animations {sorted(seen)} != {sorted(ANIMS)}")
     if hosts != HOST_IDS:
         problems.append(f"motion hosts {sorted(hosts)} != {sorted(HOST_IDS)}")
-    # every animation is one of ANIMS, plus the Composer's 1200 ms runner
+    # every animation is one of ANIMS, plus the Composer's 1080 ms runner
     if len(ANY_ANIM.findall("\n".join(sources.values()))) != len(ANIMS) + 1:
         problems.append("an animation outside ANIMS")
     return problems
@@ -104,7 +105,7 @@ class Cila11Tests(unittest.TestCase):
     def test_durations_and_curve_with_motion_on(self) -> None:                        # acc 1, 4; negative 4
         win, _face = self.open(1920, 1080, True)
         t = self.find(win, "header").property("t")
-        self.assertEqual((120, 200), (t["motion_fast"], t["motion_medium"]))
+        self.assertEqual((120, 180), (t["motion_fast"], t["motion_medium"]))
         curve = [round(t[k], 6) for k in ("motion_curve_x1", "motion_curve_y1", "motion_curve_x2",
                                           "motion_curve_y2")] + [1.0, 1.0]
         self.assertEqual({name: (t[token], curve) for name, token in HOSTS.items()}, self.hosts(win))
@@ -135,7 +136,7 @@ class Cila11Tests(unittest.TestCase):
     def test_a_click_calls_its_slot_once_with_motion_on(self) -> None:                # negative 3
         win, face = self.open(1920, 1080, True)
         t = self.find(win, "header").property("t")
-        self.assertEqual(200, t["motion_medium"])
+        self.assertEqual(180, t["motion_medium"])
         tabs = QSignalSpy(face, SIGNAL("paneChanged()"))
         toggled = QSignalSpy(self.find(win, "header"), SIGNAL("fullToggled()"))
         QTest.mouseClick(win, LEFT, NONE, self.centre(self.find(win, "paneTabKonveyor")))
@@ -161,7 +162,7 @@ class Cila11Tests(unittest.TestCase):
                 self.assertEqual([], re.findall(r"\bBehavior\s+on\s+(?!(?:color|border\.color|opacity)\s*\{)\S+", text))
         self.assertEqual([], motion_problems(sources))
         self.assertEqual(len(ANIMS), len(re.findall(r"\bBehavior\s+on\b", "\n".join(sources.values()))))
-        # F51 (K40): no token carries cubic-bezier(.4,0,.2,1), so the 1200 ms runner stays as it was
+        # F51 (K40): no token carries cubic-bezier(.4,0,.2,1), so the 1080 ms runner stays as it was
         self.assertIn("duration: bar.t.motion_medium * (2 * 2 + 2)", sources["Composer.qml"])
 
     def test_static_contract_catches_a_bare_or_wrong_motion(self) -> None:            # FACECILA11B negative
