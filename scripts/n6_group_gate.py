@@ -56,9 +56,11 @@ stderr: jarvis/n6_takeover.py reads the stored stdout and takes only verdict and
 N6E8PEND1: a counted slice without a pair is looked up with the row writer's own function (jarvis/n6_shadow.py
 conveyor_verdict) over --lanes and --events FILE (no default; the conveyor's events.jsonl, with backlog.json and
 autopilot.json beside it). Still before its last review it is waiting: not counted, no refusal, named in an INFO line on
-stderr, for at most ``MAX_WAIT`` after its last N6 run ended. Handed over ("handed to X"), the last heir alone decides: its
-pair covers the slice and counts once, or the slice waits with it. An heir on the way covers nothing; the n6 rows of all
-heirs are read for false PASSes and security too. All else, and every gap without --events, blocks by name as before.
+stderr, for at most ``MAX_WAIT`` after its last N6 run ended. Handed over (a REBASE event), the trail is followed to its
+end whatever state the lanes on it are in, and the last heir alone decides: its pair covers the slice and counts once, or the
+slice waits with it. An heir on the way covers nothing; the n6 rows of all heirs are read for false PASSes and security too.
+An unclear trail (two heirs of one lane, a circle, more than ``MAX_HANDOVERS`` steps) refuses, also for a slice with a pair.
+All else, and every gap without --events, blocks by name as before.
 """
 
 from __future__ import annotations
@@ -116,7 +118,7 @@ MAX_START_AGE = timedelta(hours=1)  # start to signature: later, the results of 
 MAX_LANES_BYTES = 64 * 1024 * 1024  # CK09: the conveyor writes it; it had 11 MB on 23 Dec 2026
 MAX_EVENTS_BYTES = 64 * 1024 * 1024  # CK09: each file _trails reads; over it every gap refuses
 MAX_WAIT = timedelta(hours=24)  # a slice still before its last review for longer refuses again
-MAX_HANDOVERS = 10  # steps "handed to X" of one slice; a circle never ends, so it passes this too
+MAX_HANDOVERS = 10  # recorded handovers from one slice to its last heir
 # n6_shadow_run.reader_inbox: f"reader:{report}:{ts}", ts as scripts/conveyor.py iso() writes it: local time of
 # the conveyor's host, no zone stated. That host is at +03:00 all year (conveyor.IST), whatever host runs this gate.
 _WRITER_ZONE = timezone(timedelta(hours=3))
@@ -588,10 +590,12 @@ def _recount(kpi_rows: Iterable[KpiRow], lanes: dict[str, dict[str, Any]]) -> li
 
 
 def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tuple[list[str], str]]:
-    """{counted slice: ([slice, heir, heir of the heir, ...], how the last of them stands)} by the row writer's own
-    rule. "waiting": its final verdict does not exist yet; "ended": no row comes any more, or it should be there;
-    "doubt": an unknown lane, a circle or too many steps. Files that cannot be read raise ``GateError``."""
-    from jarvis.n6_shadow import chain_index, conveyor_verdict, load  # here for the reason given in _recount
+    """{counted slice: ([slice, heir, heir of the heir, ...], how the trail ends)}. Every recorded handover is followed
+    first, whatever state a lane is in; "doubt": two heirs of one lane, a circle or too many steps (the trail then still
+    names every heir). Then the last lane stands by the row writer's own rule. "waiting": it runs, or a check of its chain
+    has no report yet; "ended": no row comes any more, it should be there, or no check is known to be due; "unknown": not
+    in the lane file. Files that cannot be read raise ``GateError``."""
+    from jarvis.n6_shadow import chain_index, conveyor_verdict, load, src_lanes  # here for the reason given in _recount
 
     def read(path: Path) -> str:  # load() asks for the files of one root; here they are named one by one
         if path.parent.name == "reports":
@@ -609,21 +613,43 @@ def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tupl
         return raw.decode("utf-8")
 
     def follow(lane: str) -> tuple[list[str], str]:
-        trail = [lane]
-        while len(trail) <= MAX_HANDOVERS + 1:
-            if trail[-1] not in snap.lanes:
-                return trail, "doubt"
-            verdict, reason = conveyor_verdict(snap, trail[-1], chains=chains)
-            if not reason.startswith("handed to "):
-                pending = reason == "lane has not finished" or (
-                    reason.startswith("chained check ") and reason.endswith(" pending"))
-                return trail, "waiting" if verdict == "excluded" and pending else "ended"
-            trail.append(reason.removeprefix("handed to "))
-        return trail, "doubt"
+        trail, seen, clear = [lane], {lane}, True
+        for name in trail:  # it grows while it is read
+            found = heirs.get(name, {})
+            clear = clear and len(found) < 2 and seen.isdisjoint(found)
+            trail += [heir for heir in found if heir not in seen]
+            seen.update(found)
+        if not clear or len(trail) > MAX_HANDOVERS + 1:
+            return trail, "doubt"
+        last = trail[-1]
+        if last not in snap.lanes:
+            return trail, "unknown"
+        verdict, reason = conveyor_verdict(snap, last, chains=chains)
+        check = reason.removeprefix("chained check ").removesuffix(" pending")
+        due = (reason == "lane has not finished" or check in named.get(last, ())
+               or check == "declared chain" and not begun.get(last, set()).issuperset(snap.declared.get(last) or ()))
+        return trail, "waiting" if verdict == "excluded" and due else "ended"
 
+    heirs: dict[str, dict[str, None]] = {}  # lane -> the REBASE lanes that took its work
+    named: dict[str, set[str]] = {}  # lane -> its chained checks, as chain_index names them while they are pending
+    begun: dict[str, set[str]] = {}  # lane -> the steps of its chain that were started
+    carried: dict[str, list[str]] = {}  # INT -> the lanes whose work it carries
     try:
         snap = load("", read=read)
         chains = chain_index(snap)
+        for event in snap.events:  # chain_index drops a handover behind a blocked check and keeps one heir only
+            step, child = event.get("step"), str(event.get("id"))
+            if event.get("event") != "chain" or type(step) is not str:
+                continue
+            landing = step == "REBASE" or step.startswith(("TRAIN", "INT"))
+            members = dict.fromkeys(m for src in src_lanes(event) for m in (src, *(carried.get(src, ()) if landing else ())))
+            for member in members:
+                if step == "REBASE":
+                    heirs.setdefault(member, {})[child] = None
+                named.setdefault(member, set()).update((child, f"{step} {child}"))
+                begun.setdefault(member, set()).add("INT" if landing else step)
+            if step.startswith("INT"):
+                carried[child] = list(members)
         return {lane: follow(lane) for lane in counted}
     except (OSError, ValueError, RecursionError) as error:  # any other fault is main's REFUSED
         raise GateError(str(error)) from None
@@ -638,7 +664,8 @@ def e8_readings(kpi_rows: Iterable[KpiRow], limited: Iterable[LimitedEvent], sta
     any rolling E8_WINDOW window (fewer slices: the whole set); false_pass and security: over every n6 row;
     refused: a counted slice without such a pair, and defects that cannot be counted today from ``lanes``.
     With ``events`` a slice without a pair can be covered by its last heir or be waiting (N6E8PEND1 in the module text) at
-    ``now``; the waiting ones are added to ``waiting``. Without ``now`` none waits: every run ended after it."""
+    ``now``; the waiting ones are added to ``waiting``. Without ``now`` none waits: every run ended after it. A slice with
+    a pair is refused too when its trail is unclear."""
     limited = tuple(limited)
     counted = _counted(limited, start)
     refused: list[str] = []
@@ -680,8 +707,8 @@ def e8_readings(kpi_rows: Iterable[KpiRow], limited: Iterable[LimitedEvent], sta
     for name in sorted(counted - live):
         trail, end = trails.get(name, ([name], "doubt"))
         last = trail[-1]  # it alone decides: a pair on the way to it covers nothing
-        waited = now - _EPOCH - ended.get(last, ended[name])  # an heir N6 did not run waits since the slice's run
-        if last in live and end != "doubt":
+        waited = now - _EPOCH - max(ended[name], ended.get(last, ended[name]))  # since the later of the two runs
+        if last in live and end not in ("doubt", "unknown"):
             counts.add(last)  # a set: one pair counts once, whoever it covers
         elif end == "waiting" and waited > MAX_WAIT:
             late.append(f"{name} ({waited / timedelta(hours=1):.1f} hours)")
@@ -692,6 +719,8 @@ def e8_readings(kpi_rows: Iterable[KpiRow], limited: Iterable[LimitedEvent], sta
             gaps.append(name)
     if gaps:
         refused.append(f"N6-run slice without a KPI row: {' '.join(gaps)}")
+    if unclear := sorted(name for name in counted & live if name in trails and trails[name][1] == "doubt"):
+        refused.append(f"N6-run slice with an unclear handover: {' '.join(unclear)}")
     if late:
         refused.append(f"N6-run slice waiting for its last review for more than 24 hours: {' '.join(late)}")
     paired = sorted((by_slice[name] for name in counts), key=lambda s: (s["n6"].recorded_at - _EPOCH, s["n6"].slice_id))

@@ -2030,7 +2030,7 @@ class E8PendingTests(unittest.TestCase):
 
     def middle(self, *live, **lanes):
         """s10 went to h1, h1 to h2: a reading of ten paired slices and s10, with a live pair for each of ``live``."""
-        self.conveyor(self.handed("s10", "h1"), self.handed("h1", "h2"), *lanes.pop("events", ()),
+        self.conveyor(*lanes.pop("before", ()), self.handed("s10", "h1"), self.handed("h1", "h2"), *lanes.pop("events", ()),
                       **{"h1": self.DONE, "h2": self.DONE, **lanes})
         pairs = [dataclasses.replace(r, slice_id=name) for name in live for r in kpi_rows(1)]
         got = self.reading([*kpi_rows(10), *pairs], runs(IDS[:11]))
@@ -2199,6 +2199,127 @@ class E8PendingTests(unittest.TestCase):
             verdict = check(shadow, {"R17R18": got}, drills, done)["R17R18"]
             self.assertEqual(verdict[0], want[0])
             self.assertEqual(len(verdict[1]), len(want[1]), verdict[1])
+
+    # -- N6E8PEND1FIX2: the trail first, then its last lane alone -----------------------------------------
+
+    BLOCKED = {"finished": True, "status": "BLOCKED"}
+    RUNNING = {"status": "RUNNING"}
+    UNCLEAR = "N6-run slice with an unclear handover: "
+
+    def chains(self, **declared):
+        """Rewrite backlog.json: ``declared`` over an empty chain for every lane; None leaves the lane out."""
+        states = {**dict.fromkeys(json.loads(self.lanes.read_text(encoding="utf-8")), ()), **declared}
+        (self.tmp / "backlog.json").write_text(json.dumps(
+            {"slices": [{"id": i, "chain": list(c)} for i, c in states.items() if c is not None]}), encoding="utf-8")
+
+    @staticmethod
+    def pair(name, **n6):
+        return [dataclasses.replace(r, slice_id=name, **(n6 if r.source == "n6" else {})) for r in kpi_rows(1)]
+
+    def test_state_of_a_middle_heir_never_ends_the_trail(self):
+        gap = (10, [self.GAP + "s10"], [])
+        blocked = {"before": [self.review("h1")], "CLREV-h1": self.BLOCKED}
+        for name, more in (("blocked check", blocked), ("running", {"h1": self.RUNNING}),
+                           ("pending check", {"before": [self.review("h1")]})):
+            for live in ((), ("h1",)):
+                with self.subTest(name, live=live):
+                    self.assertEqual(self.middle(*live, **dict(more)), gap)
+                    self.assertEqual(self.middle(*live, "h2", **dict(more)), (11, [], []))
+                    self.assertEqual(self.middle(*live, **more, h2=self.RUNNING), (10, [], ["s10"]))
+                    got = self.reading([*kpi_rows(10), *self.pair("h2", security_incidents=3, post_accept_defects=1)],
+                                       runs(IDS[:11]))
+                    self.assertEqual((got["security"], got["false_pass"]), (3, ["h2"]))
+        with self.subTest("no lane state"):
+            self.conveyor(self.handed("s10", "h1"), self.handed("h1", "h2"), h2=self.DONE)
+            self.assertEqual(self.refused([*kpi_rows(10), *self.pair("h2")], runs(IDS[:11])), ([], []))
+
+    def test_first_lane_with_a_blocked_check_is_followed(self):
+        for name, s10 in (("blocked check", self.DONE), ("running", self.RUNNING)):
+            with self.subTest(name):
+                self.conveyor(self.review("s10"), self.handed("s10", "h1"), h1=self.DONE, s10=s10,
+                              **{"CLREV-s10": self.BLOCKED})
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+                self.assertEqual(self.refused([*kpi_rows(10), *self.pair("h1")], runs(IDS[:11])), ([], []))
+
+    def test_unclear_trail_refuses_a_slice_with_its_own_pair(self):
+        with self.subTest("circle"):
+            self.conveyor(self.handed("s00", "h1"), self.handed("h1", "s00"), h1=self.DONE)
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:10])), ([self.UNCLEAR + "s00"], []))
+            self.conveyor(self.handed("s00", "s00"))
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:10])), ([self.UNCLEAR + "s00"], []))
+        for steps, want in ((10, []), (11, [self.UNCLEAR + "s00"]), (12, [self.UNCLEAR + "s00"])):
+            with self.subTest(steps=steps):
+                chain = ["s00", *(f"h{i}" for i in range(1, steps + 1))]
+                self.conveyor(*map(self.handed, chain, chain[1:]), **{h: self.DONE for h in chain})
+                got = self.reading([*kpi_rows(10), *self.pair(chain[-1], security_incidents=3)], runs(IDS[:10]))
+                self.assertEqual((got["refused"], got["security"]), (want, 3))
+
+    def test_heir_not_in_the_lane_file_yet(self):
+        self.conveyor(self.handed("s00", "s00RB"), self.handed("s10", "s10RB"))  # queued: no lane state is written
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))  # s00 has its own pair
+        self.assertEqual(self.refused([*kpi_rows(10), *self.pair("s10RB")], runs(IDS[:11])), ([self.GAP + "s10"], []))
+
+    def test_two_heirs_of_one_lane_refuse(self):
+        lanes = {"h1": self.DONE, "h2": self.DONE, "h3": self.DONE}
+        rows_ = [*kpi_rows(10), *self.pair("h1", security_incidents=1), *self.pair("h2", security_incidents=2)]
+        two = [self.handed("h3", "h1"), self.handed("h3", "h2")]
+        for name, src, want in (("own pair", "s00", self.UNCLEAR), ("no pair", "s10", self.GAP)):
+            for where, events in (("the slice", [self.handed(src, "h1"), self.handed(src, "h2")]),
+                                  ("an heir", [self.handed(src, "h3"), *two])):
+                with self.subTest(name, where=where):
+                    self.conveyor(*events, **lanes)
+                    got = self.reading(rows_, runs(sorted({*IDS[:10], src})))
+                    self.assertEqual((got["refused"], got["security"]), ([want + src], 3))  # both are read
+        self.conveyor(self.handed("s10", "h1"), self.handed("s10", "h1"), **lanes)  # said twice, one heir
+        self.assertEqual(self.refused(rows_, runs(IDS[:11])), ([], []))
+
+    def test_rebase_of_an_integration_hands_over_what_it_carries(self):
+        def landing(step, src, name):
+            return {"event": "chain", "src": src, "step": step, "id": name}
+
+        for name, more in (("INT", []), ("INT rerun", [landing("INT-RERUN", "INT-s10", "INT2")])):
+            with self.subTest(name):
+                last = more[-1]["id"] if more else "INT-s10"
+                self.conveyor(landing("INT", "s10,s11", "INT-s10"), *more, self.handed(last, "h1"),
+                              h1=self.DONE, **{last: self.BLOCKED})
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:12])), ([self.GAP + "s10 s11"], []))
+                self.assertEqual(self.refused([*kpi_rows(10), *self.pair("h1")], runs(IDS[:12])), ([], []))
+
+    def test_slice_waits_from_the_later_run(self):
+        self.conveyor(self.handed("s10", "h1"), self.review("h1"), h1=self.DONE)
+        now = T0 + timedelta(hours=26)
+        for name, own, heir, want in (
+                ("slice run after now", now + timedelta(hours=1), now - timedelta(hours=1), ([self.GAP + "s10"], ["h1"])),
+                ("heir run after now", now - timedelta(hours=1), now + timedelta(hours=1), ([self.GAP + "h1 s10"], [])),
+                ("old heir run", now - timedelta(hours=1), T0, ([self.LATE + "h1 (26.0 hours)"], ["s10"])),
+                ("both old", T0, T0, ([self.LATE + "h1 (26.0 hours) s10 (26.0 hours)"], []))):
+            with self.subTest(name):
+                limited = [*runs(IDS[:10]), *runs(["s10"], own), *runs(["h1"], heir)]
+                self.assertEqual(self.refused(kpi_rows(10), limited, now), want)
+
+    def test_only_a_check_of_the_chain_waits(self):
+        gap, waits = ([self.GAP + "s10"], []), ([], ["s10"])
+        chained = self.review("s10")
+        passed, no_pass = {"CLREV-s10": self.DONE}, {"CLREV-s10": {"finished": True, "status": "GREEN"}}
+        train = {"event": "chain", "src": "s10", "step": "TRAIN", "id": "INT-TRAIN1"}
+        parked = {**train, "step": "TRAIN-PARKED"}
+        both = ("CLREV", "CDX")
+        for name, events, lanes, declared, want in (
+                ("unknown chain", [], {}, None, gap),
+                ("unknown chain, the check passed", [chained], passed, None, gap),
+                ("unknown chain, the check runs", [chained], {}, None, waits),
+                ("nothing chained yet", [], {}, both, waits),
+                ("second check not chained yet", [chained], passed, both, waits),
+                ("check ended without a verdict", [chained], no_pass, ("CLREV",), gap),
+                ("on the train", [train], {}, ("INT",), waits),
+                ("train parked", [parked], {"INT-TRAIN1": {"finished": True, "status": "GREEN"}}, ("INT",), waits),
+                ("train waits for its CI", [parked], {"INT-TRAIN1": {"finished": True, "status": "CI_PENDING"}}, ("INT",), waits),
+                ("refused chain", [{"event": "chain_refused", "src": "s10"}], {}, (), gap),
+                ("second review", [{**chained, "tekinc": 1}], passed, ("CLREV",), gap)):
+            with self.subTest(name):
+                self.conveyor(*events, **lanes)
+                self.chains(s10=declared)
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), want)
 
     # -- what no longer refuses ------------------------------------------------------------------------
 
