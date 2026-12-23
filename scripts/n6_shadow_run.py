@@ -50,6 +50,7 @@ from jarvis.n6_shadow import BLOCK, Snapshot, TornSnapshot, compare, conveyor_ve
 from jarvis.n6_shadow import SNAP_MAX_BYTES, chain_index, snap_id_ok  # noqa: E402
 from jarvis.n6_ci_watch import ci_verdict, compare_finish  # noqa: E402
 from jarvis.n6_cleanup import compare as cleanup_compare  # noqa: E402
+from jarvis.n6_intseq import _REQUIRED as INTSEQ_FIELDS  # noqa: E402  # pyright: ignore[reportPrivateUsage]
 from jarvis.n6_intseq import compare_dispatch, sequence  # noqa: E402
 from jarvis.n6_presence import AWAY, PRESENT, State, read_pace, sense, shadow_compare, state_from_events  # noqa: E402
 from jarvis.n6_reader import valid as reader_valid  # noqa: E402
@@ -470,6 +471,8 @@ CI_JUDGEMENTS = {"both_green": "agree", "both_red": "agree", "false_red": "disag
 
 
 def _ci_watch(i: dict[str, Any]) -> Judged:
+    if "required" not in i:  # written before N6P4REQ1; its <id>#required twin is judged instead
+        return None
     verdict = ci_verdict(i["sha"], required=i["required"], events=i["events"], checks=i.get("checks"))
     rec = compare_finish(verdict, i["finish"], events=i["events"])
     reason = rec.reason if isinstance(rec.reason, str) else ""
@@ -605,15 +608,115 @@ def shadow_rows(root: Path) -> list[dict[str, Any]]:
     return _jsonl(root / "build" / "n6" / PHASE4)
 
 
+HOPELESS = "phase4_hopeless.json"  # N6SHADOWLOG1: a cache; lost or damaged = everything is judged again
+HOPELESS_MAX_BYTES = 1024 * 1024
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+STEPS = "shadow_steps.log"  # N6SHADOWLOG1: one line per run under build/n6
+STEPS_OLD = "shadow_steps.1.log"
+STEPS_CAP = 1 << 20  # over this many bytes the file is rotated once to STEPS_OLD
+
+
+class _Steps:
+    """N6SHADOWLOG1: the seconds of each step of one run, as one line in build/n6/shadow_steps.log.
+    A step's name is written before it starts and its seconds after it, so a run the conveyor
+    killed ends in ``name=``: the step it was in. A write failure is ignored."""
+
+    def __init__(self, path: Path | None = None, timer: Callable[[], float] = time.perf_counter) -> None:
+        self.path, self.timer, self.line = path, timer, ""
+        self.began: float | None = None
+
+    def start(self, head: str) -> None:
+        size = 0
+        try:
+            if self.path is not None:
+                size = self.path.stat().st_size
+                if size > STEPS_CAP:
+                    os.replace(self.path, self.path.with_name(STEPS_OLD))
+                    size = 0
+        except OSError:
+            pass
+        self.line = head
+        self._append(("\n" if size else "") + head)  # a killed run left its line open
+
+    def add(self, text: str) -> None:
+        self.line += text
+        self._append(text)
+
+    def mark(self, name: str | None) -> None:
+        """End the open step with its seconds, then open ``name`` (None: only end)."""
+        now = self.timer()
+        done = "" if self.began is None else f"{now - self.began:.3f}"
+        self.began = None if name is None else now
+        self.add(done + ("" if name is None else f" {name}="))
+
+    def _append(self, text: str) -> None:
+        if self.path is None:
+            return
+        try:
+            with self.path.open("ab") as out:
+                out.write(text.encode("ascii", "backslashreplace"))
+        except OSError:
+            pass
+
+
+def _lacks_field(port: str, given: dict[str, Any]) -> bool:
+    """True when a field is absent without which ``port``'s adapter always answers None. Only such
+    an event is ever remembered or skipped. An adapter that learns to judge without the field must
+    drop it here (test_a_missing_field_really_means_no_verdict holds the two together). An event
+    without ``checks`` is not one: its red verdict needs none."""
+    if port == "ci_watch":
+        return "required" not in given
+    if port == "intseq":
+        rows = given.get("candidates")
+        return isinstance(rows, list) and any(isinstance(c, dict) and not INTSEQ_FIELDS <= c.keys() for c in rows)
+    return False
+
+
+def _hopeless_key(port: str, eid: str, given: dict[str, Any]) -> str:
+    """Bound to the whole input: the same id with a completed input is another key, so it is judged."""
+    return hashlib.sha256(json.dumps([port, eid, given], sort_keys=True).encode("ascii")).hexdigest()
+
+
+def _hopeless(path: Path) -> set[str]:
+    """The remembered keys; empty (judge everything) when the file is absent, over the cap or damaged."""
+    try:
+        with path.open("rb") as src:
+            raw = src.read(HOPELESS_MAX_BYTES + 1)
+        if len(raw) > HOPELESS_MAX_BYTES:
+            return set()
+        keys = json.loads(raw.decode("ascii"))
+    except (OSError, ValueError, RecursionError):
+        return set()
+    if type(keys) is not list or not all(type(k) is str and _SHA256.fullmatch(k) for k in keys):
+        return set()
+    return set(keys)
+
+
+def _save_hopeless(path: Path, keys: set[str]) -> None:
+    tmp = path.with_suffix(".tmp")
+    try:
+        tmp.write_bytes(json.dumps(sorted(keys)).encode("ascii"))
+        os.replace(tmp, path)
+    except OSError:
+        pass  # only a cache: the next pass judges these events again
+
+
 def feed(root: Path, events: list[dict[str, Any]], *, clock: Callable[[], datetime],
          ports: tuple[tuple[str, str, Callable[[dict[str, Any]], Judged]], ...] = PORTS,
-         origin: str = "live") -> int:
-    """One row per (port, finished event) not yet noted; returns rows written. Never raises."""
+         origin: str = "live", steps: _Steps | None = None) -> int:
+    """One row per (port, finished event) not yet noted; returns rows written. Never raises.
+    N6SHADOWLOG1: an event that lacks a field its port cannot judge without (``_lacks_field``) and
+    got no verdict is remembered in HOPELESS and not judged again while its input stays the same."""
+    steps = steps or _Steps()
     switch, _, _ = _paths(root)
     if not switch.exists():
         return 0
     base = root / "build" / "n6"
+    steps.mark("read_history")
     history = _jsonl_rows(base / PHASE4, strict=True)
+    known = _hopeless(base / HOPELESS)
+    kept: set[str] = set()  # only what this pass still holds, so the file cannot outgrow the inbox
+    spent = dict.fromkeys((port for port, _, _ in ports), 0.0)
     rows_out: list[dict[str, Any]] = []
     errors: list[str] = []
     if history is None:  # an unreadable history would re-append every noted event
@@ -624,6 +727,7 @@ def feed(root: Path, events: list[dict[str, Any]], *, clock: Callable[[], dateti
         events = []
     seen ={(r["group"], r["event_id"]) for r in history or []
             if isinstance(r.get("group"), str) and isinstance(r.get("event_id"), str)}
+    steps.mark("judge")
     for event in events:
         if not isinstance(event, dict):
             errors.append(f"event is not an object: {type(event).__name__}")
@@ -641,13 +745,22 @@ def feed(root: Path, events: list[dict[str, Any]], *, clock: Callable[[], dateti
             given = inputs.get(port) if isinstance(inputs, dict) else None
             if (group, eid) in seen or not isinstance(given, dict):
                 continue
+            began = steps.timer()
             try:
+                key = _hopeless_key(port, eid, given) if _lacks_field(port, given) else None
+                if key is not None and key in known:
+                    kept.add(key)
+                    continue
                 judged = adapter(cast("dict[str, Any]", given))
             except Exception as exc:  # noqa: BLE001 - one port never fails the pass
                 errors.append(f"{port} {eid!r}: {type(exc).__name__}")
                 continue
+            finally:
+                spent[port] += steps.timer() - began
             if judged is None or judged[0] not in ("agree", "disagree"):
-                continue  # not judged: no row, retried next pass
+                if judged is None and key is not None:
+                    kept.add(key)
+                continue  # not judged: no row, retried next pass (unless remembered)
             verdict, n6, conveyor = judged
             n6_text, conveyor_text = _text(n6), _text(conveyor)
             if verdict == "agree":
@@ -658,8 +771,13 @@ def feed(root: Path, events: list[dict[str, Any]], *, clock: Callable[[], dateti
             rows_out.append({"group": group, "event_id": eid, "n6_decision": n6_text,
                              "conveyor_decision": conveyor_text, "safe": False,
                              "origin": "rehearsal" if port in REHEARSAL_PORTS else label, "port": port})
+    steps.mark(None)
+    steps.add("".join(f" judge_{port}={seconds:.3f}" for port, seconds in spent.items()) + f" remembered={len(kept)}")
+    steps.mark("write")
     try:
         base.mkdir(parents=True, exist_ok=True)
+        if kept != known:
+            _save_hopeless(base / HOPELESS, kept)
         with (base / PHASE4).open("a", encoding="utf-8") as out:
             out.writelines(json.dumps(r, sort_keys=True) + "\n" for r in rows_out)
         if errors:
@@ -795,7 +913,7 @@ def ci_inbox(root: Path, *, clock: Callable[[], datetime] = lambda: datetime.now
     still sees which sha the finish closed (sha_unbound stays truthful). N6P4REQ1: every event
     carries ``required`` = the conveyor's REQUIRED_WORKFLOWS (required_workflows); an unreadable
     source writes no event and logs one line (fail closed). Inbox events from before this carry
-    none and could never be judged (KeyError): _append_new re-emits each once with it."""
+    none and is never judged: _append_new re-emits each once with it."""
     switch, _, _ = _paths(root)
     if not switch.is_file():  # F8: main()'s switch test; a directory named SHADOW_ON is OFF
         return 0
@@ -1281,8 +1399,8 @@ def _inbox_lock(fd: int, unlock: bool = False) -> None:
 
 def _append_new(inbox: Path, out: list[tuple[str, bytes]], required: list[str], *, reemit: bool = True) -> int:
     """Under the inbox lock: append the events whose id the inbox does not hold yet, in one write.
-    N6P4REQ1: a held ci_watch event without ``required`` (written before N6P4REQ1) always raises
-    KeyError in _ci_watch, so it never got a row; it is re-emitted once as ``<id>#required`` with
+    N6P4REQ1: a held ci_watch event without ``required`` (written before N6P4REQ1) is never
+    judged by _ci_watch, so it never got a row; it is re-emitted once as ``<id>#required`` with
     only its ci_watch input plus ``required``, so feed's (group, event_id) dedup gives one row."""
     known = _object_lines(inbox, INBOX_MAX_BYTES, tail=False) if inbox.exists() else []
     if known is None:  # an unreadable inbox would re-append every event
@@ -1362,46 +1480,59 @@ def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None
     run_id = os.urandom(16).hex()  # N6RUNLOG1: keys this run's pass line to its exit line
     on = _paths(root)[0].is_file()  # off: no exit line either, like the pass line
     code = 1  # an escaping exception exits 1
+    steps = _Steps(root / "build" / "n6" / STEPS if on else None, timer)
+    steps.start(f"{datetime.now(timezone.utc).isoformat()} run={run_id}")
     try:
         try:  # N6P4INBOX1: before judge(), so a pass that dies in judge still fills the inbox
+            steps.mark("ci_inbox")
             ci_inbox(root)
         except Exception:  # noqa: BLE001 - the producer never stops a pass
             pass
         try:  # N6P4INBOX3: the R31 producer, the same rule
+            steps.mark("intseq_inbox")
             intseq_inbox(root)
         except Exception:  # noqa: BLE001
             pass
         try:  # N6P4INBOX4: the R10 producer, the same rule
+            steps.mark("presence_inbox")
             presence_inbox(root)
         except Exception:  # noqa: BLE001
             pass
         try:  # N6P4R26: the R26 producer, the same rule
+            steps.mark("reader_inbox")
             reader_inbox(root)
         except Exception:  # noqa: BLE001
             pass
         try:  # N6P4FF1: its own call, so an unreadable REQUIRED_WORKFLOWS never stops R19R20
+            steps.mark("ff_inbox")
             ff_inbox(root)
         except Exception:  # noqa: BLE001 - the producer never stops a pass
             pass
         try:  # N6P4INBOX2: the R21 producer, the same rule
+            steps.mark("cleanup_inbox")
             cleanup_inbox(root)
         except Exception:  # noqa: BLE001
             pass
         try:
+            steps.mark("judge_slices")
             judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin),
                   sleep=sleep, timer=timer, run_id=run_id)
         except Exception as error:  # the conveyor spawns this with stderr=DEVNULL: keep the cause
             _failed(root, datetime.now(timezone.utc), traceback.format_exc())
             if not isinstance(error, TornSnapshot):  # a torn snapshot is retried on the next pass
                 return 1
-        feed(root, _jsonl(root / "build" / "n6" / PHASE4_INBOX), clock=lambda: datetime.now(timezone.utc),
-             origin=cast(str, args.origin))
+        steps.mark("read_inbox")
+        inbox = _jsonl(root / "build" / "n6" / PHASE4_INBOX)
+        feed(root, inbox, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin), steps=steps)
+        steps.mark("daily")
         daily(root, clock=lambda: datetime.now().astimezone())  # local day; never fails the pass
         code = 0
         return 0
     finally:
+        steps.mark(None)
         if on:
             _record_exit(root, at=datetime.now(timezone.utc), run_id=run_id, code=code)
+            print(steps.line)  # the conveyor discards stdout; the same line is in STEPS
 
 
 if __name__ == "__main__":

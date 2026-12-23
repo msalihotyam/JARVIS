@@ -1327,7 +1327,8 @@ class Phase4RequiredTest(unittest.TestCase):
                 self.closed(b"REQUIRED_WORKFLOWS = " + value + b"\n")
 
     def test_neg_same_keyerror_logged_once_per_run(self) -> None:
-        old = {"event_id": f"ci_watch:L1:{SHA}:t2", "origin": "live", "inputs": {"ci_watch": {"sha": SHA}}}
+        old = {"event_id": f"ci_watch:L1:{SHA}:t2", "origin": "live",
+               "inputs": {"ci_watch": {"sha": SHA, "required": ["tests"]}}}  # no events: still a KeyError
         line = f"ci_watch {old['event_id']!r}: KeyError"
         self.assertEqual(run.feed(self.root, [old, dict(old)], clock=lambda: T0), 0)
         self.assertEqual(self.log(), [line])  # twice in one run: one line
@@ -2490,6 +2491,280 @@ class PassRecordTest(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (self.root / "build").iterdir()), before)
             self.assertFalse((self.root / "build/n6" / "passes.jsonl").exists())
         each(self, HOSTILE_PATH_PARTS, check)
+
+
+class Phase4HopelessTest(unittest.TestCase):
+    """N6SHADOWLOG1: an event whose verdict needs a field it lacks is remembered in a cache file."""
+
+    ledger = Phase4InboxTest.ledger
+    events = Phase4InboxTest.events
+    cand, snap, MAIN = Phase4IntseqTest.cand, Phase4IntseqTest.snap, Phase4IntseqTest.MAIN
+
+    def setUp(self) -> None:
+        Phase4InboxTest.setUp(self)  # type: ignore[arg-type]
+        self.cache = self.root / "build/n6" / run.HOPELESS
+        self.calls: list[str] = []
+        self.ports = tuple((port, group, self.counted(port, adapter)) for port, group, adapter in run.PORTS)
+        self.ledger([*ci_failure(), self.snap()])
+        self.assertEqual((run.ci_inbox(self.root), run.intseq_inbox(self.root)), (1, 1))
+        self.ci, self.seq = self.events()  # both as the real producers write them
+        self.old_ci, self.old_seq = json.loads(json.dumps([self.ci, self.seq]))
+        del self.old_ci["inputs"]["ci_watch"]["required"]
+        del self.old_seq["inputs"]["intseq"]["candidates"][0]["age_s"]
+
+    def counted(self, port: str, adapter):
+        def judged(given):
+            self.calls.append(port)
+            return adapter(given)
+        return judged
+
+    def feed(self, *events: dict, ports=None, days: int = 0) -> list[str]:
+        """The ports asked in this pass."""
+        self.calls.clear()
+        run.feed(self.root, list(events), clock=lambda: T0 + timedelta(days=days), ports=ports or self.ports)
+        return list(self.calls)
+
+    def remembered(self) -> list[str]:
+        return json.loads(self.cache.read_bytes()) if self.cache.exists() else []
+
+    def rows(self) -> list[tuple[str, str]]:
+        return [(r["port"], r["n6_decision"]) for r in run.shadow_rows(self.root)]
+
+    def key(self, port: str, event: dict) -> str:
+        return run._hopeless_key(port, event["event_id"], event["inputs"][port])
+
+    def test_neg_event_that_later_becomes_complete_is_judged(self) -> None:
+        self.assertEqual(self.feed(self.old_ci, self.old_seq), ["ci_watch", "intseq"])
+        self.assertEqual(len(self.remembered()), 2)
+        self.assertEqual(self.feed(self.ci, self.seq), ["ci_watch", "intseq"])  # same ids, now complete
+        self.assertEqual(self.rows(), [("ci_watch", "BLOCKED"), ("intseq", "INT90")])
+        self.assertEqual(self.remembered(), [])
+
+    def test_neg_reemitted_twin_of_a_remembered_event_is_judged(self) -> None:
+        self.inbox.write_text(json.dumps(self.old_ci) + "\n", encoding="utf-8")
+        self.feed(*self.events())
+        self.assertEqual(run.ci_inbox(self.root), 1)
+        self.assertEqual(self.feed(*self.events()), ["ci_watch"])  # only the twin
+        (row,) = run.shadow_rows(self.root)
+        self.assertEqual((row["event_id"], row["n6_decision"]), (self.ci["event_id"] + "#required", "BLOCKED"))
+
+    def test_neg_damaged_cache_judges_everything(self) -> None:
+        self.feed(self.old_ci)
+        (key,) = self.remembered()
+        good = self.cache.read_bytes()
+        for bad in (b"", good[:-1], good + b"\xff", b"null", b"7", json.dumps({key: 1}).encode(),
+                    json.dumps(key).encode(), json.dumps([key, 1]).encode(), json.dumps([key, []]).encode(),
+                    json.dumps([key, "zz"]).encode(), json.dumps([key, key + "\n"]).encode(), b"[" * 200_000,
+                    good + b" " * run.HOPELESS_MAX_BYTES):  # the last one parses: only the cap refuses it
+            with self.subTest(bad=bad[:80], size=len(bad)):
+                self.cache.write_bytes(bad)
+                self.assertEqual(self.feed(self.old_ci), ["ci_watch"])
+                self.assertEqual(self.cache.read_bytes(), good)  # rebuilt
+        self.cache.unlink()  # lost
+        self.assertEqual(self.feed(self.old_ci), ["ci_watch"])
+        self.assertEqual(self.feed(self.old_ci), [])
+
+    def test_neg_remembered_key_holds_for_that_exact_input_only(self) -> None:
+        self.feed(self.old_ci)
+        self.old_ci["inputs"]["ci_watch"]["finish"]["reason"] = "changed"  # still without required
+        self.assertEqual(self.feed(self.old_ci), ["ci_watch"])
+        self.assertEqual(self.feed(self.old_ci), [])
+        self.old_ci["event_id"] += "x"  # another event with the same input
+        self.assertEqual(self.feed(self.old_ci), ["ci_watch"])
+        given = self.old_ci["inputs"]["ci_watch"]
+        self.assertNotEqual(run._hopeless_key("ci_watch", "e", given), run._hopeless_key("intseq", "e", given))
+
+    def test_neg_oversized_cache_is_never_read_whole(self) -> None:
+        asked: list[int] = []
+
+        class Source(io.BytesIO):
+            def read(self, size=-1):
+                asked.append(size)
+                return super().read(size)
+
+        big = Source(b"[]" + b" " * run.HOPELESS_MAX_BYTES * 2)
+        self.assertEqual(run._hopeless(SimpleNamespace(open=lambda mode: big)), set())
+        self.assertEqual(asked, [run.HOPELESS_MAX_BYTES + 1])
+
+    def test_neg_unwritable_cache_never_fails_the_pass(self) -> None:
+        self.cache.mkdir()  # neither readable nor replaceable
+        self.assertEqual(self.feed(self.old_ci, self.seq), ["ci_watch", "intseq"])
+        self.assertEqual(self.rows(), [("intseq", "INT90")])
+        self.assertEqual(self.feed(self.old_ci), ["ci_watch"])
+
+    def test_neg_disagreement_is_never_cached_away(self) -> None:
+        bad = json.loads(json.dumps(self.ci))
+        bad["inputs"]["ci_watch"]["finish"].update(status="GREEN", reason="")  # N6 red, conveyor green
+        self.cache.write_text(json.dumps([self.key("ci_watch", bad)]), encoding="utf-8")
+        self.assertEqual(self.feed(bad), ["ci_watch"])  # complete: a forged key does not hide it
+        (row,) = run.shadow_rows(self.root)
+        self.assertNotEqual(row["n6_decision"], row["conveyor_decision"])
+        before = (self.root / "build/n6" / run.PHASE4).read_bytes()
+        for day in range(2):
+            self.feed(bad, self.old_ci, self.old_seq, days=day)
+        self.assertEqual((self.root / "build/n6" / run.PHASE4).read_bytes(), before)
+        # an adapter that does judge an event lacking the field: its disagreement is a row, not a key
+        self.cache.unlink()
+        self.old_ci["event_id"] += "x"
+        self.feed(self.old_ci, ports=(("ci_watch", "R17R18", _stub("disagree")),))
+        self.assertEqual((len(self.rows()), self.remembered()), (2, []))
+
+    def test_neg_error_or_unknown_is_not_remembered(self) -> None:
+        def broken(given):
+            raise KeyError("x")
+        for adapter in (broken, _stub("unknown")):
+            with self.subTest(adapter=adapter):
+                self.feed(self.old_ci, ports=(("ci_watch", "R17R18", adapter),))
+                self.assertEqual(self.remembered(), [])
+
+    def test_neg_no_verdict_with_all_fields_is_asked_again(self) -> None:
+        del self.ci["inputs"]["ci_watch"]["finish"]["reason"]
+        none = (("ci_watch", "R17R18", self.counted("ci_watch", lambda given: None)),
+                ("intseq", "R31", self.counted("intseq", lambda given: None)))
+        for _ in range(2):
+            self.assertEqual(self.feed(self.ci, self.seq, ports=none), ["ci_watch", "intseq"])
+        self.assertEqual(self.remembered(), [])
+
+    def test_a_missing_field_really_means_no_verdict(self) -> None:
+        """Holds _lacks_field and the real adapters together: whatever may be remembered gets None."""
+        adapters = {port: adapter for port, _, adapter in run.PORTS}
+        given = self.ci["inputs"]["ci_watch"]
+        self.assertFalse(run._lacks_field("ci_watch", given))
+        self.assertIsNotNone(adapters["ci_watch"](given))
+        given = self.old_ci["inputs"]["ci_watch"]
+        self.assertTrue(run._lacks_field("ci_watch", given))
+        self.assertIsNone(adapters["ci_watch"](given))
+        given = self.seq["inputs"]["intseq"]
+        given["candidates"].append(self.cand(91))
+        self.assertFalse(run._lacks_field("intseq", given))
+        self.assertIsNotNone(adapters["intseq"](given))
+        for field in sorted(run.INTSEQ_FIELDS):
+            for at in (0, 1):
+                with self.subTest(field=field, at=at):
+                    less = json.loads(json.dumps(given))
+                    del less["candidates"][at][field]
+                    self.assertTrue(run._lacks_field("intseq", less))
+                    self.assertIsNone(adapters["intseq"](less))
+        for odd in ({}, {"candidates": None}, {"candidates": 7}, {"candidates": [1, "x", None]}):
+            self.assertFalse(run._lacks_field("intseq", odd))
+        self.assertFalse(run._lacks_field("reader", {}))
+
+    def test_old_ci_event_without_required_writes_no_error(self) -> None:
+        self.assertIsNone(run._ci_watch({"sha": SHA}))
+        for day in range(2):
+            self.cache.unlink(missing_ok=True)  # judged for real each time
+            self.assertEqual(self.feed(self.old_ci, days=day), ["ci_watch"])
+        self.assertFalse((self.root / "build/n6/phase4_errors.log").exists())
+        self.assertEqual(run.shadow_rows(self.root), [])
+
+    def test_second_pass_skips_hopeless_events(self) -> None:
+        steps = run._Steps()
+        self.assertEqual(self.feed(self.old_ci, self.old_seq, self.ci | {"event_id": "new"}),
+                         ["ci_watch", "intseq", "ci_watch"])
+        self.assertEqual(self.rows(), [("ci_watch", "BLOCKED")])  # a complete live row beside them is judged
+        self.assertEqual(self.feed(self.old_ci, self.old_seq), [])
+        run.feed(self.root, [self.old_ci, self.old_seq], clock=lambda: T0, steps=steps)
+        self.assertIn(" remembered=2 ", steps.line)
+
+    def test_only_events_of_this_pass_stay_remembered(self) -> None:
+        self.feed(self.old_ci, self.old_seq)
+        self.feed(self.old_seq)
+        self.assertEqual(self.remembered(), [self.key("intseq", self.old_seq)])
+        with mock.patch.object(run, "_save_hopeless") as save:  # unchanged: not written again
+            self.feed(self.old_seq)
+        save.assert_not_called()
+
+
+class StepLogTest(unittest.TestCase):
+    """N6SHADOWLOG1: one line per run with the seconds of each step (fake timer, CK12)."""
+
+    PRODUCERS = ("ci_inbox", "intseq_inbox", "presence_inbox", "reader_inbox", "ff_inbox", "cleanup_inbox")
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.base = self.root / "build/n6"
+        self.base.mkdir(parents=True)
+        (self.base / "SHADOW_ON").write_text("", encoding="utf-8")
+        self.path = self.base / run.STEPS
+        self.now = 0.0
+
+    def takes(self, seconds: float, result: object = 0, seen: list[str] | None = None):
+        def step(*args: object, **kwargs: object) -> object:
+            self.now += seconds
+            if seen is not None:
+                seen.append(self.path.read_text("ascii"))
+            return result
+        return step
+
+    def main(self, seen: list[str] | None = None, judge: object = None) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for n, name in enumerate(self.PRODUCERS):
+                stack.enter_context(mock.patch.object(run, name, self.takes(n + 1)))
+            stack.enter_context(mock.patch.object(run, "judge", judge or self.takes(20, seen=seen)))
+            stack.enter_context(mock.patch.object(run, "daily", self.takes(0.5)))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            code = run.main(["--root", str(self.root)], timer=lambda: self.now)
+        return code, out.getvalue()
+
+    def test_run_logs_one_line_with_the_seconds_of_each_step(self) -> None:
+        code, out = self.main()
+        self.assertEqual(code, 0)
+        line = self.path.read_text("ascii")
+        self.assertEqual(out, line + "\n")
+        self.assertRegex(line, r"\A\S+ run=[0-9a-f]{32} ")
+        ports = "".join(f" judge_{port}=0.000" for port, _, _ in run.PORTS)
+        self.assertEqual(line.split(" ", 2)[2],
+                         "ci_inbox=1.000 intseq_inbox=2.000 presence_inbox=3.000 reader_inbox=4.000 "
+                         "ff_inbox=5.000 cleanup_inbox=6.000 judge_slices=20.000 read_inbox=0.000 "
+                         f"read_history=0.000 judge=0.000{ports} remembered=0 write=0.000 daily=0.500")
+
+    def test_judge_seconds_are_kept_per_port(self) -> None:
+        ports = (("ci_watch", "R17R18", self.takes(2, ("agree", "red", "BLOCKED"))),
+                 ("intseq", "R31", self.takes(3, None)))
+        events = [{"event_id": f"e{n}", "origin": "live", "inputs": {"ci_watch": {}, "intseq": {}}} for n in range(2)]
+        steps = run._Steps(timer=lambda: self.now)
+        self.assertEqual(run.feed(self.root, events, clock=lambda: T0, ports=ports, steps=steps), 2)
+        self.assertIn(" judge=10.000 judge_ci_watch=4.000 judge_intseq=6.000 remembered=0 write=", steps.line)
+
+    def test_killed_run_names_its_step_and_the_next_run_has_its_own_line(self) -> None:
+        seen: list[str] = []
+        self.main(seen)
+        self.assertTrue(seen[0].endswith(" cleanup_inbox=6.000 judge_slices="), seen)  # on disk mid-step
+        self.path.write_text(seen[0], encoding="ascii")  # as a kill leaves it: no newline
+        self.main()
+        first, second = self.path.read_text("ascii").split("\n")
+        self.assertEqual(first, seen[0])
+        self.assertTrue(second.endswith(" daily=0.500"))
+
+    def test_failed_judge_still_ends_its_line(self) -> None:
+        code, out = self.main(judge=mock.Mock(side_effect=ValueError("x")))
+        self.assertEqual(code, 1)
+        self.assertTrue(out.endswith(" judge_slices=0.000\n"), out)
+
+    def test_step_file_is_rotated_once_over_the_cap(self) -> None:
+        old = self.base / run.STEPS_OLD
+        with mock.patch.object(run, "STEPS_CAP", 4):
+            self.path.write_text("aaaa", encoding="ascii")
+            run._Steps(self.path).start("b")
+            self.assertFalse(old.exists())  # at the cap: kept
+            self.assertEqual(self.path.read_text("ascii"), "aaaa\nb")
+            run._Steps(self.path).start("c")
+        self.assertEqual((old.read_text("ascii"), self.path.read_text("ascii")), ("aaaa\nb", "c"))
+
+    def test_neg_unwritable_step_file_never_stops_the_run(self) -> None:
+        self.path.mkdir()
+        code, out = self.main()
+        self.assertEqual(code, 0)
+        self.assertTrue(out.endswith(" daily=0.500\n"), out)
+
+    def test_neg_switch_off_writes_and_prints_nothing(self) -> None:
+        (self.base / "SHADOW_ON").unlink()
+        self.assertEqual(self.main(), (0, ""))
+        self.assertEqual(list(self.base.iterdir()), [])
 
 
 class SnapRunTest(unittest.TestCase):
