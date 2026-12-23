@@ -74,7 +74,6 @@ class TestNeverDoes(unittest.TestCase):
         for bad in (None, float("nan"), float("inf"), True, "97", "1", -1, 10**400):
             with self.subTest(bad=repr(bad)[:40]):
                 self.assertEqual(quota(bad), Refusal("no_number"))
-                self.assertEqual(ae.disk_event(bad, NOW), Refusal("no_number"))
         self.assertEqual(quota(reset=None), Refusal("bad_time"))
         self.assertEqual(ae.job_events([raw_job(ended=None)], NOW), Found((), (Refused(0, "bad_time"),)))
 
@@ -126,8 +125,20 @@ class TestNeverDoes(unittest.TestCase):
     def test_neg_no_money_security_or_deadline_event(self):
         self.assertEqual(set(ae.TIER_OF), {
             "job_done", "job_failed", "job_stopped", "job_unknown_outcome",
-            "run_blocked", "run_decision", "quota_limit", "low_disk"})
-        self.assertEqual([k for k, tier in ae.TIER_OF.items() if tier == "A"], ["low_disk"])
+            "run_blocked", "run_decision", "quota_limit"})
+        self.assertEqual([k for k, tier in ae.TIER_OF.items() if tier == "A"], [])
+
+    def test_neg_low_disk_is_no_kind(self):
+        for table in (ae.TIER_OF, attn_tiers.TABLE):
+            self.assertNotIn("low_disk", table)
+        for module, name in ((ae, "disk_event"), (ae, "LOW_DISK_GB"), (attn_tiers, "LOW_DISK_TIER")):
+            self.assertFalse(hasattr(module, name), name)
+        # one stored by an older version is refused, and nothing is claimed or told
+        store, told = Store(), []
+        for tier in ap.TIERS:
+            event = Event("low_disk:20000", "low_disk", tier, NOW)
+            self.assertEqual(ae.raise_once(event, store, told.append), Refusal("bad_event"))
+        self.assertEqual((list(store.keys), told), ([], []))
 
     def test_neg_private_text_is_not_in_the_result(self):
         rows = [job(title="gizli"), raw_job(title="gizli", id="gizli yol"), raw_job(title="gizli", state="gizli!")]
@@ -135,17 +146,6 @@ class TestNeverDoes(unittest.TestCase):
 
 
 class TestEvents(unittest.TestCase):
-    def test_low_disk_event(self):
-        event = ae.disk_event(4.99, NOW)
-        self.assertEqual(event, Event("low_disk:20000", "low_disk", attn_tiers.LOW_DISK_TIER, NOW))
-        self.assertEqual(event.tier, "A")
-        self.assertIsNone(ae.disk_event(ae.LOW_DISK_GB, NOW))
-        self.assertIsNone(ae.disk_event(300, NOW))
-        self.assertEqual(ae.disk_event(0, NOW).id, event.id)
-        # Istanbul midnight starts the next key
-        self.assertEqual(ae.disk_event(1, NOW + 12 * 3600 - 1).id, event.id)
-        self.assertEqual(ae.disk_event(1, NOW + 12 * 3600).id, "low_disk:20001")
-
     def test_failed_job_event(self):
         got = ae.job_events([job("failed")], NOW)
         self.assertEqual(got, Found((Event(f"job_failed:j1:{MS - 5000}", "job_failed", "C", NOW - 5),), ()))
@@ -184,11 +184,12 @@ class TestEvents(unittest.TestCase):
         long = "r" * 64
         events = [*ae.job_events([job(s, id="j" * 64) for s in sorted(jr.ENDED_STATES)], NOW).events,
                   *ae.run_events([work_run(s, id=long) for s in ae._RUN_EVENTS], NOW).events,
-                  quota(), ae.disk_event(1, NOW)]
+                  quota()]
         self.assertEqual({e.kind for e in events}, set(ae.TIER_OF))
         got = ap.plan([ap.Alert(e.id, e.tier, e.at) for e in events], "active", NOW, 0)
         self.assertEqual(got.refused, ())
-        self.assertEqual(got.steps[0].alert_id, "low_disk:20000")
+        first = [e.tier for e in events if e.id == got.steps[0].alert_id]
+        self.assertEqual(first, ["B"])  # before the ended jobs
 
 
 class TestRaiseOnce(unittest.TestCase):
@@ -225,7 +226,7 @@ class TestRaiseOnce(unittest.TestCase):
 
     def test_unclear_answer_keeps_the_claim(self):
         for i, answer in enumerate((None, 0, 1, "", "no")):
-            event = Event(f"low_disk:{i}", "low_disk", "A", NOW)
+            event = Event(f"quota_limit:{i}", "quota_limit", "B", NOW)
             self.assertEqual(ae.raise_once(event, self.store, lambda _e, a=answer: a), Refusal("outcome_unknown"))
             self.assertIn(event.id, self.store.keys)
 
@@ -268,7 +269,7 @@ class TestRaiseOnce(unittest.TestCase):
 class TestRefusals(unittest.TestCase):
     def test_bad_now(self):
         def check(now):
-            for got in (ae.job_events([], now), ae.run_events([], now), quota(now=now), ae.disk_event(1, now)):
+            for got in (ae.job_events([], now), ae.run_events([], now), quota(now=now)):
                 self.assertEqual(got, Refusal("bad_time"))
 
         each(self, [*HOSTILE_NUMBERS, -1, ap.MAX_TIME + 1, 1.0], check)
@@ -313,7 +314,6 @@ class TestRefusals(unittest.TestCase):
         for reset in (NOW + 3600, "2026-12-23", datetime(2030, 1, 1), datetime(9999, 1, 1, tzinfo=timezone.utc)):
             self.assertEqual(quota(reset=reset), Refusal("bad_time"))
         self.assertEqual(quota(201), Refusal("no_number"))
-        self.assertEqual(ae.disk_event(10**9 + 1, NOW), Refusal("no_number"))
 
     def test_hostile_object_is_a_refusal(self):
         class Zone(timezone.utc.__class__.__base__):
@@ -328,7 +328,7 @@ class TestRefusals(unittest.TestCase):
 
 class TestContract(unittest.TestCase):
     def test_constants(self):
-        self.assertEqual((ae.LOW_DISK_GB, ae.QUOTA_LIMIT_PCT), (5.0, 95))
+        self.assertEqual(ae.QUOTA_LIMIT_PCT, 95)
 
     def test_messages_are_fixed_ascii(self):
         for reason, text in ae.REASONS.items():

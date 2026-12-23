@@ -1,10 +1,10 @@
 # pyright: strict
 """Attention events from facts the app already has (E3EVENTS1, design decision C11).
 
-Four sources, one function each: ended jobs (tier C), work runs that are blocked
-or wait for a decision (B), the usage quota at its limit (B) and low free disk
-space (tier attn_tiers.LOW_DISK_TIER). Money, security and a deadline within one
-hour have no source in the app, so no event of that kind is ever made.
+Three sources, one function each: ended jobs (tier C), work runs that are blocked
+or wait for a decision (B) and the usage quota at its limit (B). Money, security
+and a deadline within one hour have no source in the app, so no event of that
+kind is ever made.
 
 The tier comes only from attn_tiers.TABLE. Titles, step names and other
 free text are never read, so a word like "urgent" in them changes nothing, and
@@ -26,13 +26,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, cast
 
-from jarvis.attn_plan import ISTANBUL_OFFSET_S, MAX_TIME
+from jarvis.attn_plan import MAX_TIME
 from jarvis.attn_tiers import TABLE
 from jarvis.job_registry import ENDED_STATES, KINDS, STATES, Job
 from jarvis.work_ledger import RunState, WorkRun
 
-# Not decided by Salih yet (S4 of build/reports/V2GAPE3.md): the map's proposal.
-LOW_DISK_GB = 5.0  # 1e9-byte GB, as the free-disk reading
 QUOTA_LIMIT_PCT = 95  # the limit line the board draws (board_view "limitPct")
 
 MAX_ROWS = 10_000  # as job_registry.JOB_CAP
@@ -54,7 +52,7 @@ _RUN_EVENTS = {
 }
 # The kinds made here, each with the tier of its row; a kind without a row fails at import.
 TIER_OF = {kind: TABLE[kind].tier for kind in (
-    *_JOB_EVENTS.values(), *_RUN_EVENTS.values(), "quota_limit", "low_disk")}
+    *_JOB_EVENTS.values(), *_RUN_EVENTS.values(), "quota_limit")}
 
 REASONS = {
     "bad_time": "time must be known and be epoch seconds in range",
@@ -151,19 +149,6 @@ def quota_event(usage_pct: object, reset_at: object, stale: object, now: object)
     except _Refuse as stop:
         return Refusal(stop.reason)
     except Exception:  # hostile objects included
-        return Refusal("internal")
-
-
-def disk_event(free_disk_gb: object, now: object) -> Event | Refusal | None:
-    """Free disk space is under LOW_DISK_GB; one id per Istanbul day. None = enough space."""
-    try:
-        now = _time(now)
-        free = _number(free_disk_gb, 10**9)
-        day = (now + ISTANBUL_OFFSET_S) // 86400
-        return _event("low_disk", str(day), now, now) if free < LOW_DISK_GB else None
-    except _Refuse as stop:
-        return Refusal(stop.reason)
-    except Exception:
         return Refusal("internal")
 
 
