@@ -314,6 +314,45 @@ class PartsFlagsTest(Tmp):
                 self.bad_args(self.argv(db=db))
         self.assertEqual(ledger.read_bytes(), before)
 
+    def test_neg_ledger_under_another_name_of_the_snapshot_file_is_refused(self):
+        ledger = self.state / "work_runs" / "work_run-1.snap.json"
+        seed(ledger)
+        before, hard = ledger.read_bytes(), self.root / "hard.db"
+        os.link(ledger, hard)
+        names = [hard]
+        if os.name == "nt":
+            real = os.path.realpath(ledger)  # no 8.3 names: a \\?\ path is taken as it is
+            drive, rest = os.path.splitdrive(real)
+            share = f"{drive[0]}$"
+            names += [rf"\\?\{real}", rf"\\.\{real}", rf"\\?\{hard}", rf"\\?\GLOBALROOT\??\{real}"]
+            # Only Path makes these open: Windows takes the text after \\?\ as it is.
+            slashed, dotted = real.replace(os.sep, "/"), rf"{os.path.dirname(real)}\.\{ledger.name}"
+            names += [rf"\\?\{slashed}", rf"\\?\{dotted}", "\\\\?\\" + os.path.realpath(hard).replace(os.sep, "/")]
+            unc = [rf"\\localhost\{share}{rest}", rf"\\127.0.0.1\{share}{rest}", rf"\\?\UNC\localhost\{share}{rest}",
+                   f"\\\\?\\UNC/localhost/{share}{slashed[2:]}"]
+            names += [name for name in unc if Path(name).exists()]  # a machine may have no drive share
+        for db in names:
+            with self.subTest(db=db):
+                self.assertTrue(os.path.samefile(Path(db), ledger))  # control: _work would open the ledger
+                self.bad_args(self.argv(db=db))
+        self.assertEqual(ledger.read_bytes(), before)
+
+    def test_neg_ledger_that_cannot_be_compared_is_refused(self):
+        for error in (PermissionError(13, "denied"), OSError(22, "bad name"), ValueError("odd path")):
+            with self.subTest(error=error), mock.patch.object(work_proc.os.path, "samefile", side_effect=error):
+                self.bad_args(self.argv())
+
+    def test_other_ledger_is_accepted_with_and_without_an_old_snapshot(self):
+        snapshot = self.state / "work_runs" / "work_run-1.snap.json"
+        self.assertFalse(work_proc._same_file(str(snapshot), str(self.db)))  # no snapshot yet
+        self.assertTrue(work_proc._same_file(str(snapshot), str(snapshot)))  # one name, not there yet
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        snapshot.write_bytes(self.db.read_bytes())  # equal bytes, two files
+        self.assertFalse(work_proc._same_file(str(snapshot), str(self.db)))
+        self.assertEqual(work_proc.main(self.argv(db=self.root / "gone.db"), drive=lambda *_a: {},
+                                        steps=lambda *_a: []), 1)
+        self.assertEqual(job_sources.read_work_report(self.report)["end"], "no_db")
+
     def test_neg_other_places_are_refused(self):
         folder = self.state / "work_runs"
         for values in ({"inbox": self.root}, {"inbox": f"{folder}{os.sep}"}, {"inbox": str(folder).upper()},
