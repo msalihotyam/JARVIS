@@ -4,7 +4,7 @@ One ASCII JSON object per line, each a talk_card log record ("created" or "tap":
 card id, digest, expiry, single-use status). Lines are only ever appended; an
 existing record is never rewritten. open_store() reads the file back (a plain
 file only: no symlink, junction, hard link or folder, and no symlink or junction
-among the folders above it; at most MAX_BYTES; whole printable-ASCII lines, no duplicate key, no NaN) and rebuilds the cards with
+among the folders above it, looked at again once the file is open; at most MAX_BYTES; whole printable-ASCII lines, no duplicate key, no NaN) and rebuilds the cards with
 talk_card.rebuild(); anything else fails closed: a Refused and no cards.
 
 Every change goes through one funnel (CardStore._apply): reread and rebuild the
@@ -127,6 +127,8 @@ class _CardFile:
             return Refused("too_large")
         try:
             with open(os.open(self._path, os.O_RDONLY | _FLAGS), "rb") as fh:
+                if not _in_place(self._path, fh.fileno()):
+                    return Refused("file_changed")
                 if not _same(seen, os.fstat(fh.fileno())):
                     return Refused("not_plain_file")
                 raw = fh.read(MAX_BYTES + 1)
@@ -160,6 +162,8 @@ class _CardFile:
             return Refused("write_failed")
         try:
             with open(fd, "ab") as fh:
+                if not _in_place(self._path, fh.fileno()):
+                    return Refused("file_changed")  # a file just created there stays, empty
                 now = os.fstat(fh.fileno())
                 if (seen is not None and not _same(seen, now)) or now.st_size != expected_size:
                     return Refused("file_changed")
@@ -177,7 +181,6 @@ def _refused(reason):
 
 def _linked_parent(path):
     """True when a folder above path is a symlink or junction, or cannot be looked at (a missing one is neither)."""
-    # shortcut: a folder swapped between this look and the open is still followed; Windows has no dir_fd to pin it
     path = os.path.abspath(path)
     while (folder := os.path.dirname(path)) != path:
         path = folder
@@ -190,6 +193,21 @@ def _linked_parent(path):
         if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE:
             return True
     return False
+
+
+def _in_place(path, fd):
+    """True when the open file fd is the plain file at path, below plain folders.
+
+    Asked after the open and before the first byte: a folder swapped for a junction since the
+    first look is seen here, and one swapped back again left another file (or none) at path.
+    Limit: a folder swapped, swapped back and swapped again between these two looks passes.
+    """
+    if _linked_parent(path):
+        return False
+    try:
+        return _same(os.lstat(path), os.fstat(fd))
+    except (OSError, ValueError):
+        return False
 
 
 def _plain(st):

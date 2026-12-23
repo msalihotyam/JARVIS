@@ -314,6 +314,98 @@ class ParentTest(_Base):
         self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "not_plain_file"))
         self.assertEqual(os.listdir(os.path.join(self.dir, "moved")), [])
 
+    def after_look(self, number, act):
+        """act() runs right after the number-th look at the folders has answered."""
+        real, looks = cs._linked_parent, itertools.count(1)
+
+        def look(path):
+            answer = real(path)
+            if next(looks) == number:
+                act()
+            return answer
+
+        return mock.patch.object(cs, "_linked_parent", look)
+
+    @contextlib.contextmanager
+    def detour(self, number):
+        """After that look the folder is a junction to "other"; right after the open it is itself again."""
+        import _winapi
+        other, moved = os.path.join(self.dir, "other"), os.path.join(self.dir, "moved")
+        os.makedirs(other, exist_ok=True)
+        real, opened = os.open, []
+
+        def away():
+            os.rename(self.folder, moved)
+            _winapi.CreateJunction(other, self.folder)
+
+        def open_then_back(path, *args, **kwargs):
+            fd = real(path, *args, **kwargs)
+            if os.path.exists(moved):
+                os.rmdir(self.folder)  # the junction only
+                os.rename(moved, self.folder)
+                opened.append(path)
+            return fd
+
+        with self.after_look(number, away), mock.patch.object(os, "open", open_then_back):
+            yield other
+        self.assertEqual(opened, [self.path])
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_load_refuses_a_parent_swapped_after_the_check(self):
+        self.make(self.open())
+        before = self.data()
+        with self.after_look(1, self.swap):
+            self.assert_refused("file_changed")
+        self.assertEqual(self.data(), before)
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_save_refuses_a_parent_swapped_after_the_check(self):
+        store = self.open()
+        card = self.make(store)
+        before = self.data()
+        with self.after_look(3, self.swap):  # load looks twice, then save looks
+            out = store.resolve(tap(card.card_id))
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "file_changed"))
+        self.assertEqual(store.cards, {card.card_id: card})
+        self.assertEqual(self.data(), before)
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_first_save_writes_nothing_behind_a_parent_swapped_after_the_check(self):
+        store = self.open()
+        with self.after_look(2, self.swap):  # no file yet: load looks once
+            out = store.create(TEXT, ACTION, CITED, 1000.0, 60.0, rng())
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "file_changed"))
+        self.assertEqual(store.cards, {})
+        self.assertEqual(self.data(), b"")  # accepted limit: the new file stays, empty
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_load_refuses_a_parent_swapped_and_swapped_back(self):
+        self.make(self.open())
+        with self.detour(1) as other:
+            with open(os.path.join(other, "cards.jsonl"), "wb") as fh:
+                fh.write(self.data())
+            self.assert_refused("file_changed")
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_save_refuses_a_parent_swapped_and_swapped_back(self):
+        store = self.open()
+        with self.detour(2) as other:
+            out = store.create(TEXT, ACTION, CITED, 1000.0, 60.0, rng())
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "file_changed"))
+        self.assertEqual(os.listdir(self.folder), [])
+        self.assertEqual(os.path.getsize(os.path.join(other, "cards.jsonl")), 0)
+        os.unlink(os.path.join(other, "cards.jsonl"))
+        card = self.make(store)
+        before = self.data()
+        with self.detour(3):
+            with open(os.path.join(other, "cards.jsonl"), "wb") as fh:
+                fh.write(before)
+            out = store.resolve(tap(card.card_id))
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "file_changed"))
+        self.assertEqual(self.data(), before)
+        with open(os.path.join(other, "cards.jsonl"), "rb") as fh:
+            self.assertEqual(fh.read(), before)
+
     def test_symlink_or_unreadable_parent_is_refused(self):
         self.make(self.open())
         real = os.lstat
