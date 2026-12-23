@@ -26,7 +26,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-PRESENT, AWAY, MEETING, UNKNOWN = "present", "away", "meeting", "unknown"
+from jarvis.attn_plan import AWAY, MEETING, PRESENT, UNKNOWN
+
 IDLE_LIMIT_MS = 5 * 60 * 1000
 
 # QUERY_USER_NOTIFICATION_STATE (shellapi.h)
@@ -52,7 +53,7 @@ class FocusCalls:
 
 @dataclass(frozen=True)
 class Focus:
-    state: str
+    state: str  # one of the words of attn_plan.FOCUS
     reason: str  # a fixed code
 
 

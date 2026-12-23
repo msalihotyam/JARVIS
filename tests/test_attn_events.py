@@ -6,6 +6,7 @@ from pathlib import Path
 
 from jarvis import attn_events as ae
 from jarvis import attn_plan as ap
+from jarvis import attn_tiers
 from jarvis import job_registry as jr
 from jarvis import job_sources as js
 from jarvis import job_stop
@@ -136,7 +137,7 @@ class TestNeverDoes(unittest.TestCase):
 class TestEvents(unittest.TestCase):
     def test_low_disk_event(self):
         event = ae.disk_event(4.99, NOW)
-        self.assertEqual(event, Event("low_disk:20000", "low_disk", ap.LOW_DISK_TIER, NOW))
+        self.assertEqual(event, Event("low_disk:20000", "low_disk", attn_tiers.LOW_DISK_TIER, NOW))
         self.assertEqual(event.tier, "A")
         self.assertIsNone(ae.disk_event(ae.LOW_DISK_GB, NOW))
         self.assertIsNone(ae.disk_event(300, NOW))
@@ -340,7 +341,7 @@ class TestContract(unittest.TestCase):
         names = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
         names |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         self.assertEqual(names, {"__future__", "re", "collections.abc", "dataclasses", "datetime", "typing",
-                                 "jarvis.attn_plan", "jarvis.job_registry", "jarvis.work_ledger"})
+                                 "jarvis.attn_plan", "jarvis.attn_tiers", "jarvis.job_registry", "jarvis.work_ledger"})
 
 
 if __name__ == "__main__":

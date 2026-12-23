@@ -82,7 +82,7 @@ class FocusTest(unittest.TestCase):
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_dll":
                 dlls.add(node.args[0].value)
         self.assertEqual(imports, {"__future__", "ctypes", "struct", "collections.abc", "dataclasses",
-                                   "typing"})
+                                   "typing", "jarvis.attn_plan"})
         self.assertEqual(dlls, {"wtsapi32", "shell32"})
         self.assertEqual({n for n in names if re.match(r"(WTS|SH|Get|Enum|Find|Open|Query)[A-Za-z]", n)},
                          {"WTSQuerySessionInformationW", "WTSFreeMemory", "SHQueryUserNotificationState"})
@@ -91,17 +91,17 @@ class FocusTest(unittest.TestCase):
 
     def test_idle_limit(self):
         self.assertEqual(LIMIT, 300_000)
-        self.assertEqual(focus(idle=0), ("present", "input"))
-        self.assertEqual(focus(idle=LIMIT - 1), ("present", "input"))
+        self.assertEqual(focus(idle=0), ("active", "input"))
+        self.assertEqual(focus(idle=LIMIT - 1), ("active", "input"))
         self.assertEqual(focus(idle=LIMIT), ("away", "idle"))
 
     def test_recent_window_command_counts_as_present(self):
-        self.assertEqual(focus(idle=LIMIT, age=LIMIT - 1), ("present", "command"))
+        self.assertEqual(focus(idle=LIMIT, age=LIMIT - 1), ("active", "command"))
         self.assertEqual(focus(idle=LIMIT, age=LIMIT), ("away", "idle"))
 
     def test_screen_saver_counts_as_idle(self):
         self.assertEqual(focus(idle=0, screen=1), ("away", "idle"))
-        self.assertEqual(focus(idle=0, screen=1, age=0), ("present", "command"))
+        self.assertEqual(focus(idle=0, screen=1, age=0), ("active", "command"))
 
     def test_locked_is_away(self):
         self.assertEqual(focus(locked=True), ("away", "locked"))
@@ -113,7 +113,7 @@ class FocusTest(unittest.TestCase):
                 with self.subTest(screen=screen, idle=idle):
                     self.assertEqual(focus(screen=screen, idle=idle), ("meeting", "fullscreen"))
         for screen in (5, 6):
-            self.assertEqual(focus(screen=screen), ("present", "input"))
+            self.assertEqual(focus(screen=screen), ("active", "input"))
 
 
 class Func:

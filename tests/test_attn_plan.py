@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from jarvis import attn_plan as ap
+from jarvis import attn_tiers
 from jarvis.attn_plan import Alert, Plan, Refusal, Refused, Step
 from jarvis.work_controls import ISTANBUL
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
@@ -297,7 +298,7 @@ class TestContract(unittest.TestCase):
     def test_open_questions_hold_the_proposals_of_the_map(self):
         self.assertEqual((ap.SHADOW_TRIAL_DAYS, ap.TELEGRAM_AFTER_S, ap.VOICE_AFTER_S, ap.VOICE_EVERY_S),
                          (3, 300, 600, 300))
-        self.assertEqual((ap.NIGHT_START_S, ap.NIGHT_END_S, ap.LOW_DISK_TIER), (7200, 28800, "A"))
+        self.assertEqual((ap.NIGHT_START_S, ap.NIGHT_END_S, attn_tiers.LOW_DISK_TIER), (7200, 28800, "A"))
 
     def test_istanbul_offset_is_the_one_of_the_house(self):
         self.assertEqual(ap.ISTANBUL_OFFSET_S, ISTANBUL.utcoffset(None).total_seconds())

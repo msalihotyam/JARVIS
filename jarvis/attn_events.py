@@ -3,10 +3,10 @@
 
 Four sources, one function each: ended jobs (tier C), work runs that are blocked
 or wait for a decision (B), the usage quota at its limit (B) and low free disk
-space (tier attn_plan.LOW_DISK_TIER). Money, security and a deadline within one
+space (tier attn_tiers.LOW_DISK_TIER). Money, security and a deadline within one
 hour have no source in the app, so no event of that kind is ever made.
 
-The tier comes only from the fixed table below. Titles, step names and other
+The tier comes only from attn_tiers.TABLE. Titles, step names and other
 free text are never read, so a word like "urgent" in them changes nothing, and
 no private text gets into an event. A missing, stale or malformed value makes a
 Refusal, never an event: "not known" must not look like "fine" (None).
@@ -26,7 +26,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, cast
 
-from jarvis.attn_plan import ISTANBUL_OFFSET_S, LOW_DISK_TIER, MAX_TIME
+from jarvis.attn_plan import ISTANBUL_OFFSET_S, MAX_TIME
+from jarvis.attn_tiers import TABLE
 from jarvis.job_registry import ENDED_STATES, KINDS, STATES, Job
 from jarvis.work_ledger import RunState, WorkRun
 
@@ -51,13 +52,9 @@ _RUN_EVENTS = {
     RunState.NEEDS_INPUT: "run_decision",
     RunState.AWAITING_APPROVAL: "run_decision",
 }
-TIER_OF = {
-    **{kind: "C" for kind in _JOB_EVENTS.values()},
-    "run_blocked": "B",
-    "run_decision": "B",
-    "quota_limit": "B",
-    "low_disk": LOW_DISK_TIER,
-}
+# The kinds made here, each with the tier of its row; a kind without a row fails at import.
+TIER_OF = {kind: TABLE[kind].tier for kind in (
+    *_JOB_EVENTS.values(), *_RUN_EVENTS.values(), "quota_limit", "low_disk")}
 
 REASONS = {
     "bad_time": "time must be known and be epoch seconds in range",
@@ -176,6 +173,9 @@ def raise_once(event: object, claims: Claims, act: Callable[[Event], object]) ->
     ``act`` returns True when it happened and False when it surely did not: only
     False gives the reservation back. After an exception or any other answer
     nobody knows, so the reservation stays.
+
+    An Event does not say whether it is about Dora. ``act`` gets its words from
+    attn_tiers.alert_for(event.kind, attn_tiers.dora_flag(what the caller knows)).
     """
     try:
         copy = _checked(event)

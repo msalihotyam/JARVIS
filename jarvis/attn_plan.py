@@ -26,14 +26,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import cast
 
-# Not decided by Salih yet: questions S1-S4 of build/reports/V2GAPE3.md. The values are
-# the map's proposals; this block is the only place that holds them.
+# Not decided by Salih yet: questions S1-S3 of build/reports/V2GAPE3.md. The values are
+# the map's proposals; this block is the only place that holds them (S4: attn_tiers.LOW_DISK_TIER).
 SHADOW_TRIAL_DAYS = 3  # S1: length of the silent trial (for the caller; plan() has no use for it)
 TELEGRAM_AFTER_S = 5 * 60  # S2: unseen urgent alert goes to Telegram
 VOICE_AFTER_S = 10 * 60  # S2: then to voice
 VOICE_EVERY_S = 5 * 60  # S2: voice repeats until seen
 NIGHT_START_S, NIGHT_END_S = 2 * 3600, 8 * 3600  # S3: Istanbul 02:00-08:00, no voice, B and C wait
-LOW_DISK_TIER = "A"  # S4: critical disk space is a data-loss risk (for the event slice)
 # No number in C11 or in S1-S4 either; same cap as n6_notify.ASKS_PER_DAY.
 B_PER_DAY = 4
 
@@ -42,8 +41,10 @@ ISTANBUL_OFFSET_S = 3 * 3600  # fixed +03:00, as work_controls.ISTANBUL
 MODES = ("shadow",)
 TIERS = ("A", "B", "C")  # C11's weekly D suggestions are outside the ladder
 CHANNELS = ("ring", "toast", "telegram", "voice", "summary")
-# away = idle or locked, meeting = fullscreen or microphone in another app
-FOCUS = ("active", "away", "talking", "meeting", "unknown")
+# The one list of presence words; attn_focus imports them from here. active = at the PC,
+# away = idle or locked, meeting = fullscreen or microphone in another app.
+PRESENT, AWAY, TALKING, MEETING, UNKNOWN = "active", "away", "talking", "meeting", "unknown"
+FOCUS = (PRESENT, AWAY, TALKING, MEETING, UNKNOWN)
 MAX_ALERTS = 1000
 MAX_TIME = 10**11 - 1
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -116,7 +117,7 @@ def plan(alerts: object, focus: object, now: object, b_told_today: object,
     """Steps due at ``now``, urgent first, and the next time to call again.
 
     ``b_told_today`` is the number of B alerts already told on this Istanbul day.
-    A focus that is not in FOCUS counts as "unknown". Call again at ``wake_at``,
+    A focus that is not in FOCUS counts as UNKNOWN. Call again at ``wake_at``,
     and also whenever an alert is raised or seen.
     """
     try:
@@ -140,7 +141,7 @@ def _plan(alerts: object, focus: object, now: object, told: object, mode: object
     if type(told) is not int or told < 0:
         raise _Refuse("bad_count")
     if type(focus) is not str or focus not in FOCUS:
-        focus = "unknown"
+        focus = UNKNOWN
     good, refused = _rows(alerts, now)
     steps: list[Step] = []
     wakes = [now + RECHECK_S] if refused else []  # a clock set back heals by itself
@@ -224,13 +225,13 @@ def _urgent(alert: Alert, focus: str, now: int) -> tuple[list[str], list[int]]:
 
     for channel in ("ring", "toast"):  # nobody sees them when away: they wait for his return
         if channel not in alert.sent:
-            add(channel, now, lambda f: f != "away")
+            add(channel, now, lambda f: f != AWAY)
     if "telegram" not in alert.sent:
-        delay = 0 if focus == "away" else TELEGRAM_AFTER_S
+        delay = 0 if focus == AWAY else TELEGRAM_AFTER_S
         add("telegram", alert.raised_at + delay, lambda f: True)
     last = alert.sent.get("voice")
     voice_at = alert.raised_at + VOICE_AFTER_S if last is None else last + VOICE_EVERY_S
-    add("voice", _after_night(max(voice_at, now)), lambda f: f in ("active", "away"))
+    add("voice", _after_night(max(voice_at, now)), lambda f: f in (PRESENT, AWAY))
     if "voice" in due:
         waits.append(_after_night(now + VOICE_EVERY_S))
     return due, waits
@@ -247,26 +248,26 @@ def _held(focus: str, now: int, open_in: tuple[str, ...]) -> list[int]:
 def _important(alert: Alert, focus: str, now: int, told: int) -> tuple[list[str], list[int]]:
     if alert.sent:  # told once, on any channel: an unseen B is left to the evening summary
         return [], []
-    waits = _held(focus, now, ("active", "away"))
+    waits = _held(focus, now, (PRESENT, AWAY))
     if waits:
         return [], waits
     if told >= B_PER_DAY:
         return ["summary"], []
-    return ["telegram"] if focus == "away" else ["ring", "toast"], []
+    return ["telegram"] if focus == AWAY else ["ring", "toast"], []
 
 
 def _done(alert: Alert, focus: str, now: int) -> tuple[list[str], list[int]]:
     due = [] if "summary" in alert.sent else ["summary"]
     if "ring" in alert.sent:
         return due, []
-    waits = _held(focus, now, ("active",))
+    waits = _held(focus, now, (PRESENT,))
     return due if waits else ["ring", *due], waits
 
 
 def _sound(tier: str, channel: str, focus: str, now: int) -> bool:
     """Only an urgent alert may be heard; in a meeting nothing is."""
-    if tier != "A" or focus == "meeting":
+    if tier != "A" or focus == MEETING:
         return False
     if channel == "toast":  # the room is quiet at night and while he talks
-        return focus == "active" and _after_night(now) == now
+        return focus == PRESENT and _after_night(now) == now
     return channel in ("telegram", "voice")

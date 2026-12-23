@@ -16,6 +16,14 @@ TIERS = {
     "decision_needed": "B",
     "quota_warning": "B",
     "job_ended": "C",
+    # the kinds of attn_events
+    "job_done": "C",
+    "job_failed": "C",
+    "job_stopped": "C",
+    "job_unknown_outcome": "C",
+    "run_blocked": "B",
+    "run_decision": "B",
+    "quota_limit": "B",
 }
 # Every sentence that may leave the machine for a Dora event.
 DORA_TEXTS = {
@@ -23,6 +31,7 @@ DORA_TEXTS = {
     "Dora'da bekleyen bir iş var.",
     "Dora'da karar bekleyen bir iş var.",
     "Dora'da bir iş sona erdi.",
+    "Dora'da bilmen gereken bir durum var.",
 }
 
 
