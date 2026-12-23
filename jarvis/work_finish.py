@@ -88,9 +88,9 @@ def finish_run(
     boot_id: str,
     clock: Callable[[], datetime],
     approval: Callable[[str, datetime], str | None],
-    deliver: Callable[[str, str], Delivered | Refusal],
-    delivered: Callable[[str, str], Delivered | None],
-    notify: Callable[[str, str, str | None], object],
+    deliver: Callable[[str, str, str], Delivered | Refusal],
+    delivered: Callable[[str, str, str], Delivered | None],
+    notify: Callable[[str, str, str | None, int | None], object],
     answer: Answer | None = None,
 ) -> Finished | Refusal:
     """Take one run as far towards its end as it may go; never raises.
@@ -103,10 +103,14 @@ def finish_run(
     this one answer left out.
     An event that anyone else writes for the run during a call makes that call refuse.
     A run that was paused or out of budget before a restart is not resumed here.
-    ``scratch`` is an existing folder for the export.
+    ``repo`` is resolved once; the call uses only that folder, whatever a link in the
+    given path points to later. ``scratch`` is an existing folder for the export.
     ``approval`` returns None only for a valid approval, else the reason.
     ``deliver`` returns a Refusal only when nothing was delivered; ``delivered``
-    looks up an earlier delivery and starts none. ``notify`` drops a repeated key.
+    looks up an earlier delivery and starts none. Both get the run id, the commit and
+    the resolved folder. ``notify`` gets the point, the key, the step and the number the
+    notice must take in the ledger (None: the next free one); it raises when that number
+    is taken, drops a repeated key and returns True only when it stored the notice.
     """
     try:
         call = _Call(core, run_id, brief, repo, scratch, boot_id, clock, approval,
@@ -126,10 +130,11 @@ class _Call:
     boot_id: str
     clock: Callable[[], datetime]
     approval: Callable[[str, datetime], str | None]
-    deliver: Callable[[str, str], Delivered | Refusal]
-    delivered: Callable[[str, str], Delivered | None]
-    notify: Callable[[str, str, str | None], object]
+    deliver: Callable[[str, str, str], Delivered | Refusal]
+    delivered: Callable[[str, str, str], Delivered | None]
+    notify: Callable[[str, str, str | None, int | None], object]
     answer: Answer | None
+    root: str = ""  # the resolved repo; everything after the identity check uses only this
     version: int = 0  # the seq of the last event of the run that this call has read or written
 
     def finish(self) -> Finished | Refusal:
@@ -167,7 +172,8 @@ class _Call:
                            if p.get("to") == RunState.INTERRUPTED.value), None)
             if before != state.value:  # a held run goes on only by a resume
                 return Refusal("wrong_state", f"the run was {before} before the restart; resume it first")
-        if not _same_folder(self.repo, bound["project_root"]):
+        self.root = _resolved(self.repo)
+        if not self.root or not _same_folder(self.root, bound["project_root"]):
             return Refusal("repo", "the repository is not the project of this run")
         read = contract(self.brief)
         if type(read) is Refusal and read.code != "no_examples":
@@ -222,7 +228,7 @@ class _Call:
 
         with tempfile.TemporaryDirectory(
                 prefix="jarvis-finish-", dir=os.fspath(self.scratch), ignore_cleanup_errors=True) as folder:
-            stage = stage_git.export_commit(self.repo, commit, folder)
+            stage = stage_git.export_commit(self.root, commit, folder)
             checks = {check.check_id: check for check in plan.checks}
             for item in read.items:
                 if item.manual:
@@ -244,9 +250,10 @@ class _Call:
             return self._stop(run, refused, commit)
         waiting = tuple(item for number, item in manual.items() if number not in accepted)
         if waiting:
-            if _version(self.core.memory.work_events(self.run_id)) != self.version:
+            # The number makes the store refuse the notice when anyone moved the run since it was read.
+            told = self._tell("awaiting_acceptance", "acceptance", self.version + 1)
+            if not told and _version(self.core.memory.work_events(self.run_id)) != self.version:
                 return _CHANGED
-            self._tell("awaiting_acceptance", "acceptance")
             return Finished(run.state, commit=commit, waiting=waiting)
         run = self._move(run, RunState.INTEGRATING, result_commit=commit, accepted=sorted(set(accepted)))
         return self._deliver(run, commit)
@@ -260,13 +267,13 @@ class _Call:
                  if mark is not None]
         attempt = marks.count("not_delivered")
         if marks.count("claimed") > attempt:
-            receipt = self.delivered(self.run_id, commit)
+            receipt = self.delivered(self.run_id, commit, self.root)
         else:
             if not self._mark(run, self.version + 1, "claimed", commit, attempt):
                 return Refusal("busy", "another caller is delivering this result")
             self.version += 1
             try:
-                receipt = self.deliver(self.run_id, commit)
+                receipt = self.deliver(self.run_id, commit, self.root)
             except Exception as exc:  # nobody knows if it happened: the claim stays
                 return Refusal("delivery_unknown", f"the delivery stopped: {type(exc).__name__}")
             if type(receipt) is Refusal:
@@ -327,17 +334,18 @@ class _Call:
         self._tell("needs_input", "acceptance:stopped")
         return Finished(run.state, reason, commit)
 
-    def _tell(self, point: str, key: str) -> None:
+    def _tell(self, point: str, key: str, seq: int | None = None) -> bool:
+        """True when this call stored the notice; with ``seq`` only under that number."""
         try:
-            self.notify(point, key, None)
+            return self.notify(point, key, None, seq) is True
         except Exception:  # the state is already in the ledger; a lost notice must not hide it
-            return
+            return False
 
     def _branch_commit(self) -> str | None:
         ref = f"refs/heads/jarvis/{self.run_id}/main"
         # for-each-ref takes the full name only; rev-parse would also guess a tag of that name.
         listed = stage_git.run(
-            self.repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref)
+            self.root, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref)
         for line in listed.decode("utf-8", "replace").splitlines():
             name, oid, symref = line.split(" ", 2)
             if name == ref and not symref:
@@ -357,6 +365,15 @@ def _version(events: list[WorkEvent]) -> int:
 
 def _name(item: ContractItem) -> str:
     return f"example {item.number} {item.text!r}"
+
+
+def _resolved(folder: str | os.PathLike[str]) -> str:
+    """The real path without links, or "" when there is none."""
+    try:
+        path = os.fsdecode(folder)
+        return os.path.realpath(path, strict=True) if path else ""  # "" would be the current folder
+    except (OSError, ValueError, TypeError):
+        return ""
 
 
 def _same_folder(one: str | os.PathLike[str], other: str | os.PathLike[str]) -> bool:

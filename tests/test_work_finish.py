@@ -89,6 +89,7 @@ class FinishCase(unittest.TestCase):
         self.core = AgentCore(ToolRegistry(), self.memory)
         self.now = NOW + HOUR
         self.deliveries = []
+        self.roots = []  # the folder that each delivery was told to use
         self.sent = {}
         self.outcome = None  # what the delivery returns or raises; None: it succeeds
         self.checks = self.fake_checks()
@@ -141,8 +142,9 @@ class FinishCase(unittest.TestCase):
     def approval(self, run_id, now):
         return self.core._approval_gate(self.memory.latest_work_run(run_id), now)
 
-    def deliver(self, run_id, commit):
+    def deliver(self, run_id, commit, root):
         self.deliveries.append((run_id, commit))
+        self.roots.append(root)
         if isinstance(self.outcome, Exception):
             raise self.outcome
         if self.outcome is not None:
@@ -150,14 +152,16 @@ class FinishCase(unittest.TestCase):
         self.sent[run_id, commit] = Delivered(commit, "the place")
         return self.sent[run_id, commit]
 
-    def notify(self, point, key, step_key):
-        NotificationCore(self.memory.append_work_event, self.memory.work_events).notify(
-            "r", point, key, seq=self.memory.work_events("r")[-1].seq + 1, at=self.now, step_key=step_key)
+    def notify(self, point, key, step_key, seq):
+        free = self.memory.work_events("r")[-1].seq + 1
+        return NotificationCore(self.memory.append_work_event, self.memory.work_events).notify(
+            "r", point, key, seq=free if seq is None else seq, at=self.now, step_key=step_key)
 
     def finish(self, run_id="r", **changes):
         given = {"brief": self.brief, "repo": self.repo, "scratch": self.scratch, "boot_id": "new",
                  "clock": lambda: self.now, "approval": self.approval, "deliver": self.deliver,
-                 "delivered": lambda *key: self.sent.get(key), "notify": self.notify}
+                 "delivered": lambda run_id, commit, root: self.sent.get((run_id, commit)),
+                 "notify": self.notify}
         return finish_run(self.core, run_id, **{**given, **changes})
 
     def answer(self, **changes):
@@ -440,6 +444,42 @@ class RefusalTests(FinishCase):
         self.assertEqual([RunState.NEEDS_INPUT], seen)
         self.assertEqual(["needs_input"], self.points())
 
+    def ended_before_the_notice(self, end, **changes):
+        """The first caller; ``end`` is what another caller does just before its notice is stored."""
+        todo = [end]
+
+        def notify(*args):
+            if todo:
+                todo.pop()()
+            return self.notify(*args)
+        return self.finish(notify=notify, **changes)
+
+    def test_run_ended_before_the_notice_gets_no_waiting_notice(self):
+        ways = {"done": (lambda: self.finish(answer=self.answer(accepted=(2,))), RunState.DONE, "done"),
+                "rejected": (lambda: self.second("rejected"), RunState.NEEDS_INPUT, "needs_input"),
+                "expired": (lambda: self.second("expired"), RunState.NEEDS_INPUT, "needs_input")}
+        for name, (end, state, point) in ways.items():
+            for told in (False, True):  # told: an earlier call has stored the waiting notice
+                with self.subTest(name=name, told=told):
+                    self.setUp()
+                    self.ready(MANUAL)
+                    if told:
+                        self.assertIs(RunState.ACCEPTING, self.finish().state)
+                    got = self.ended_before_the_notice(end)
+                    self.assertIsInstance(got, Refusal, got)
+                    self.assertEqual("wrong_state", got.code)
+                    self.assertIs(state, self.state())
+                    self.assertEqual(["awaiting_acceptance"] * told + [point], self.points())
+                    self.assertEqual(int(state is RunState.DONE), len(self.deliveries))
+
+    def test_run_ended_while_the_notice_is_lost_is_not_waiting(self):
+        self.ready(MANUAL)
+
+        def notify(*_):
+            self.second("rejected")
+            raise OSError
+        self.assert_refused("wrong_state", self.finish(notify=notify), RunState.NEEDS_INPUT)
+
     def before_the_first_move(self, act, **changes):
         """The first caller; ``act`` is what others do just before its first move is stored."""
         real, todo = self.memory.append_work_run_at, [act]
@@ -537,12 +577,97 @@ class RefusalTests(FinishCase):
     def test_folder_is_compared_by_identity(self):
         self.ready()
         twin = str(self.repo).swapcase()  # another folder where names are case-sensitive
-        with mock.patch("os.path.samefile", lambda one, other: str(one) == str(other)):
+        with mock.patch("os.path.samefile", return_value=False):
             self.assert_refused("repo", self.finish(repo=twin))
-        for bad in (None, "", "a\0b", self.scratch / "missing"):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)  # an empty path must not mean the current folder
+        for bad in (None, "", b"", "a\0b", self.scratch / "missing"):
             with self.subTest(bad=bad):
                 self.assert_refused("repo", self.finish(repo=bad))
         self.assertIs(RunState.DONE, self.finish(repo=self.repo / ".." / "repo").state)
+
+    def behind_a_junction(self):
+        """The repository through a link on its parent folder, and a call that retargets the link.
+
+        The other target holds a copy with another commit on the same run branch.
+        """
+        import _winapi
+        link, other = self.scratch / "link", self.scratch / "other"
+        shutil.copytree(self.repo, other / "repo")
+        git(other / "repo", "commit", "-q", "--allow-empty", "-m", "two")
+        git(other / "repo", "update-ref", "refs/heads/jarvis/r/main", "HEAD")
+        self.assertNotEqual(self.commit, git(other / "repo", "rev-parse", "HEAD"))
+        _winapi.CreateJunction(str(self.repo.parent), str(link))
+        self.addCleanup(lambda: os.path.lexists(link) and os.rmdir(link))  # the link only, not its target
+
+        def retarget():
+            os.rmdir(link)
+            _winapi.CreateJunction(str(other), str(link))
+        return link / "repo", retarget
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_parent_link_retargeted_during_the_call_delivers_nothing_of_the_copy(self):
+        def approval(call):
+            """Retarget the link in this approval check."""
+            calls = []
+
+            def check(*_):
+                calls.append(1)
+                if len(calls) == call:
+                    self.retarget()
+            return {"approval": check}
+
+        def deliver(*args):
+            self.retarget()
+            return self.deliver(*args)
+        ways = {"first approval": lambda: approval(1), "second approval": lambda: approval(2),
+                "delivery": lambda: {"deliver": deliver}}
+        for name, way in ways.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.ready()
+                repo, self.retarget = self.behind_a_junction()
+                self.assertEqual(Finished(RunState.DONE, commit=self.commit), self.finish(repo=repo, **way()))
+                self.assertEqual([("r", self.commit)], self.deliveries)
+                self.assertEqual([str(self.repo)], self.roots)
+                self.assertNotEqual(self.commit, git(repo, "rev-parse", "HEAD"))  # the link did move
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_lookup_of_an_earlier_delivery_gets_the_resolved_folder(self):
+        self.ready()
+        self.outcome = OSError("gone")
+        self.assert_refused("delivery_unknown", self.finish(), RunState.INTEGRATING)
+        repo, retarget = self.behind_a_junction()
+        seen = []
+
+        def delivered(run_id, commit, root):
+            seen.append((run_id, commit, root))
+            return Delivered(commit, "the place")
+        got = self.finish(repo=repo, approval=lambda *_: retarget(), delivered=delivered)
+        self.assertIs(RunState.DONE, got.state)
+        self.assertEqual([("r", self.commit, str(self.repo))], seen)
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_parent_link_to_a_copy_is_refused(self):
+        self.ready()
+        repo, retarget = self.behind_a_junction()
+        retarget()
+        self.assert_refused("repo", self.finish(repo=repo))
+        # Retargeted to the project right after it was resolved: the resolved folder counts.
+        places = [self.scratch / "other" / "repo"]
+
+        class Moving(os.PathLike):
+            def __fspath__(_):
+                return str(places.pop() if places else self.repo)
+        self.assert_refused("repo", self.finish(repo=Moving()))
+        self.assertEqual([], self.deliveries)
+
+    def test_relative_folder_is_read_once(self):
+        self.ready()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo.parent)
+        got = self.finish(repo="repo", approval=lambda *_: os.chdir(self.repo / "tests"))
+        self.assertIs(RunState.DONE, got.state)
 
     def test_clock_in_a_repeated_hour_finishes_in_one_call(self):
         for fold in (0, 1):
@@ -828,9 +953,9 @@ class DeliveryTests(FinishCase):
         self.ready()
         inner = []
 
-        def deliver(run_id, commit):
+        def deliver(run_id, commit, root):
             inner.append(self.finish())
-            return self.deliver(run_id, commit)
+            return self.deliver(run_id, commit, root)
         self.assertIs(RunState.DONE, self.finish(deliver=deliver).state)
         self.assertEqual("delivery_unknown", inner[0].code)
         self.assertEqual(1, len(self.deliveries))
