@@ -1,8 +1,9 @@
 """Topic values for PaneFeed from the stores TALKFOCUS1 and TALKLABEL1 keep.
 
-Read-only mapping. The only store on main is talk_focus.FocusState, which holds
-one Focus(project, topic); talk_label is pure text cleaning. So the feed carries
-at most the focused topic. summary, last_at and needs_you have no source and
+Read-only mapping. The store of talk_topics.open_store lists every topic: the feed carries the
+current one first, then the others in the store's order (TOPICWIRE1).
+talk_focus.FocusState holds one Focus(project, topic), so there the feed carries
+at most the focused topic; talk_label is pure text cleaning. summary, last_at and needs_you have no source and
 stay empty / False (nothing invented).
 """
 
@@ -53,13 +54,16 @@ def _topic_id(topic):
 def _view(state):
     focus = state.focus  # a store error propagates: the caller's cache counts it
     project, topic = _field(focus, "project"), _field(focus, "topic")
+    known = getattr(state, "topics", ()) if _text(topic) else ()
+    others = [t for t in known if t != topic] if type(known) is tuple else []
     topics = []
-    title = _text(topic)
-    if title:
-        topic_id = _topic_id(topic)
-        if _ID.fullmatch(topic_id) and len(title) <= TITLE_MAX:
-            topics.append({"id": topic_id, "title": title, "last_at": "",
-                           "summary": "", "current": True, "needs_you": False})
+    for name in (topic, *others):
+        title = _text(name)
+        if title:
+            topic_id = _topic_id(name)
+            if _ID.fullmatch(topic_id) and len(title) <= TITLE_MAX:
+                topics.append({"id": topic_id, "title": title, "last_at": "",
+                               "summary": "", "current": name is topic, "needs_you": False})
     return {"group": _text(project), "topics": topics[:MAX_TOPICS]}
 
 

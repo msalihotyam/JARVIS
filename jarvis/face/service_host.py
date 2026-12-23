@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from jarvis import (brain_choice, brain_runtime, brain_standby, conv_job_source, conv_request, day_summary, dora_screen, job_sources, run_registry, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
-                    talk_tts, tts_engine, voice_decode)
+                    talk_topics, talk_tts, tts_engine, voice_decode)
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
@@ -327,7 +327,12 @@ class Host:
             said = []  # SPEAKPORT1U / K41-b: the list the service fills and the one Speaker reads
             self._speaker = self._make_speaker(say, said, jobs)
             files = file_blobs.FileBlobs()  # ATTINTAKE1R: one store, filled by the sink and taken by the service
-            feed = local_service.default_feed(root, p["clock"])  # HOSTFEED1: no focus, topic_switch stays False
+            topics = talk_topics.open_store(talk / "state" / "topics.json")  # TOPICWIRE1: one store, pane and service
+            if type(topics) is talk_topics.Refused:
+                topics = None  # as before the store: one conversation, topic_switch stays False
+            if topics is None or topics.problem is not None:
+                say("konular: unavailable")
+            feed = local_service.default_feed(root, p["clock"], topics)
             if feed is None:
                 say("pano: unavailable")
             self._port_brain = local_service._PortBrain(brain)  # BRAINOUTCHIP1: the phone copy asks it for names
@@ -336,7 +341,7 @@ class Host:
                                                  view=self._wake, lock=self._lock, boot=self._boot, jobs=jobs,
                                                  speaker=self._speaker, said=said,
                                                  requests=conv_request.Writer(talk / "state"), wall=p["wall"],
-                                                 files=files, feed=feed, feed_clock=p["clock"],
+                                                 files=files, feed=feed, feed_clock=p["clock"], focus=topics,
                                                  **{"attachments": self._attach, "runs": self._work, **phone})
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
             self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word

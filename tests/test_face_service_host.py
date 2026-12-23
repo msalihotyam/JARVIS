@@ -1141,7 +1141,7 @@ class StaticTest(unittest.TestCase):
         self.assertEqual(set(used), {"__future__", "argparse", "signal", "sys", "threading", "time",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face"})
         self.assertEqual(used["jarvis"], {"brain_choice", "brain_runtime", "brain_standby", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources", "run_registry",
-                                          "talk_attach_index", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_tts", "tts_engine",
+                                          "talk_attach_index", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine",
                                           "voice_decode"})
         self.assertEqual(used["jarvis.face"], {"devices", "dictation", "file_blobs", "keystore", "local_pair",
                                                "local_service", "net_server", "service_config"})

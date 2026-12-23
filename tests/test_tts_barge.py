@@ -299,9 +299,10 @@ class PhoneBargeTests(unittest.TestCase):
         from types import SimpleNamespace
 
         from jarvis.face.local_service import _Taking
-        self.batches, self.barges = [], []
+        self.batches, self.barges, self.bound = [], [], []
         svc = SimpleNamespace(_inbox=SimpleNamespace(take=lambda limit: self.batches.pop(0)), _took=0,
-                              _brain=None, _barge=lambda: self.barges.append(1))
+                              _brain=None, _barge=lambda: self.barges.append(1),
+                              _bind_topic=self.bound.append)  # TOPICWIRE1
         return _Taking(svc)
 
     def take(self, taking, *items):
@@ -314,6 +315,7 @@ class PhoneBargeTests(unittest.TestCase):
         self.assertEqual([item], self.take(taking, item))
         self.take(taking, item)  # re-delivered: no second barge
         self.assertEqual(1, len(self.barges))
+        self.assertEqual(["in:pc:tg.7"], self.bound)  # TOPICWIRE1: nor a second topic
 
     def test_negative_item_without_a_text_does_not_barge(self):  # F3
         taking = self.taking()
@@ -325,6 +327,7 @@ class PhoneBargeTests(unittest.TestCase):
             with self.subTest(item=item):
                 self.assertEqual([item], self.take(taking, item))  # handed on unchanged: the core decides
         self.assertEqual([], self.barges)
+        self.assertEqual([], self.bound)  # TOPICWIRE1
         self.take(taking, {"id": "tg.1", "kind": "text", "text": "şimdi metin"})  # the id itself is not burnt
         self.assertEqual(1, len(self.barges))
 

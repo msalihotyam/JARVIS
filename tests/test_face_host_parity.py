@@ -16,7 +16,7 @@ from types import SimpleNamespace as NS
 from jarvis import brain_port
 from jarvis.face import keystore, md_blocks, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
-from tests.test_face_host_feed import EMPTY_TOPICS, NOW, lane_ids, make_root
+from tests.test_face_host_feed import FIRST_TOPICS, NOW, lane_ids, make_root
 from tests.test_face_local_service import until
 from tests.test_face_net_server import TAIL, FakeConn, live_run, req
 from tests.test_face_service_host import Brain
@@ -119,7 +119,11 @@ def act_job_detail(run, side):
 
 def probe_pane_feed(_run, _side, view):
     return (lane_ids(view.board) == (["A1"], [SLICE]) and type(view.remaining) is dict
-            and [row["part"] for row in view.remaining["rows"]] == ["Beyin"] and view.topics == EMPTY_TOPICS)
+            and [row["part"] for row in view.remaining["rows"]] == ["Beyin"] and view.topics == FIRST_TOPICS)
+
+
+def probe_topics(run, _side, view):
+    return view.topic_switch is True and run.svc._focus.topics == ("Genel",)
 
 
 def probe_proposals(_run, _side, view):
@@ -173,6 +177,8 @@ def probe_phone_ready(_run, _side, view):
 ROWS = (
     Row("pane_feed", "local_service.default_feed(root, clock), polled by the host (HOSTFEED1)",
         "board lanes/queue, kalanlar rows and the Konular pane in the view", None, None, probe_pane_feed),
+    Row("topics", "talk_topics.open_store(talk/state/topics.json) -> default_feed and focus (TOPICWIRE1)",
+        "topic_switch is True and the store holds the topic the pane shows", None, None, probe_topics),
     Row("proposals", "local_service.default_feed: proposals.newest(talk/inbox) in the pane feed (REMAININGADD1)",
         "proposals: newest 5 deferred inbox records [{id, summary}]", None, None, probe_proposals),
     Row("speaker", "parts['tts'] -> talk_tts.Speaker (SPEAKPORT1S)", "speech_available is True", None, None,
@@ -281,7 +287,7 @@ class HostParityTests(ParityCase):
         names = [row.name for row in ROWS]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual({"pane_feed", "proposals", "speaker", "jobs", "outbox", "dictation", "conv_receipts",
-                          "attachments", "csv_table", "job_detail", "phone_ready"}, set(names))
+                          "attachments", "csv_table", "job_detail", "phone_ready", "topics"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)

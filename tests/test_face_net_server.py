@@ -572,7 +572,7 @@ class PeerMapTests(unittest.TestCase):
         self.assertEqual(net_server.REMOTE_COMMANDS, frozenset({
             "send_text", "stop_job", "set_mode", "talk_start", "talk_stop", "talk_cancel", "transcript_clear",
             "attach_blob", "detach", "attachment_to_phone", "speak_request", "speak_stop", "conveyor_control",
-            "show_older", "show_newest", "remaining_add", "remaining_remove", "output_get"}))
+            "show_older", "show_newest", "remaining_add", "remaining_remove", "output_get", "topic_open"}))
 
     def test_hostile_peer_strings_stay_bounded(self):
         h = Harness(self, max_peers=4)
@@ -793,7 +793,7 @@ class VoiceCmdRemoteTests(unittest.TestCase):
         from tests.test_face_local_service import TITLES, Store, StoreFeed, ls, until, vc
         run = self.built()
         store = Store()
-        for name, value in (("_focus", store), ("_feed", StoreFeed(store))):  # the host itself wires no focus
+        for name, value in (("_focus", store), ("_feed", StoreFeed(store))):  # stands in for the host's own store
             self.addCleanup(setattr, run.svc, name, getattr(run.svc, name))
             setattr(run.svc, name, value)
         run.svc._fed_at = ls._NEVER_FED

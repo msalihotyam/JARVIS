@@ -194,6 +194,22 @@ class TopicTests(_Case):
         self.assertEqual(store.apply(chat(item["title"]), ()).focus.topic, title)
         self.assertEqual(len(store.topics), 3)
 
+    def test_reader_lists_every_topic_with_the_current_one_first(self):  # TOPICWIRE1
+        store = self.healthy()
+        for title in ("ev", "araba", "ev"):
+            store.open(title)
+        got = [(t["title"], t["current"]) for t in loader(store)()["topics"]]
+        self.assertEqual(got, [("ev", True)] + [(t, False) for t in store.topics if t != "ev"])
+        self.assertEqual({t for t, _current in got}, {"Genel", "ev", "araba"})
+
+    def test_reader_takes_no_list_it_cannot_trust(self):  # TOPICWIRE1
+        for topics in (["b"], "b", None, tt.Refused("corrupt_file")):
+            state = types.SimpleNamespace(focus=Focus(None, "a"), topics=topics)
+            self.assertEqual([t["title"] for t in loader(state)()["topics"]], ["a"])
+        for topic in (None, "", " ", 7):
+            state = types.SimpleNamespace(focus=Focus(None, topic), topics=("b",))
+            self.assertEqual(loader(state)()["topics"], [])
+
 
 class BindTests(_Case):
     def test_bound_turn_stays_with_its_topic(self):
@@ -249,12 +265,26 @@ class UnknownTurnTests(_Case):
             for i in range(3):
                 store.bind("in:pc:%d" % i)
             store.open("b")
-            self.assertEqual(store.prune(["in:pc:1", "reply:1", "in:pc:2", "in:pc:never"]), 1)
+            self.assertEqual(store.prune(["in:pc:0", "reply:1", "in:pc:never"]), 1)
             self.assertIsNone(store.topic_of("in:pc:0"))
             self.assertEqual(store.bind("in:pc:0"), "b")
             for store in (store, self.fresh()):
                 self.assertEqual([store.topic_of("in:pc:%d" % i) for i in range(3)], ["b", "a", "a"])
-            self.assertEqual([store.prune(kind()) for kind in (tuple, set)], [3, 0])
+            self.assertEqual([store.prune(kind("in:pc:%d" % i for i in range(3))) for kind in (tuple, set)], [3, 0])
+
+    def test_a_turn_bound_between_the_read_and_the_prune_keeps_its_topic(self):
+        """TOPICWIRE1: the list names what is gone, so a turn that came after it was read is not in it."""
+        store = self.healthy()
+        store.bind("in:pc:old")
+        store.bind("in:pc:kept")
+        log = {"in:pc:kept"}
+        gone = [entry for entry in ("in:pc:old", "in:pc:kept") if entry not in log]
+        store.open("a")
+        self.assertEqual(store.bind("in:pc:new"), "a")
+        self.assertEqual(store.prune(gone), 1)
+        for store in (store, self.fresh()):
+            self.assertEqual([store.topic_of("in:pc:" + name) for name in ("old", "kept", "new")],
+                             [None, "Genel", "a"])
 
     def test_prune_with_a_bad_list_removes_nothing(self):
         store = self.healthy()
@@ -284,7 +314,7 @@ class UnknownTurnTests(_Case):
             return True
         with mock.patch.object(tt, "KEY_RE", types.SimpleNamespace(fullmatch=grow)):
             self.assertEqual(store.prune(entries), 1)
-        self.assertEqual((store.topic_of("in:pc:1"), store.topic_of("in:pc:2")), ("Genel", None))
+        self.assertEqual((store.topic_of("in:pc:1"), store.topic_of("in:pc:2")), (None, "Genel"))
 
         candidates, projects, real = ["p"], ["p"], tt._load
 
@@ -319,7 +349,8 @@ class UnknownTurnTests(_Case):
         store = self.healthy()
         plain = FocusState(Focus(None, "Genel"))
         self.assertEqual(store.apply(chat("a"), None).focus, plain.apply(chat("a"), None).focus)
-        for candidates, projects in ((("p",), None), (iter("p"), ("p",)), (("p",), iter("p"))):
+        for candidates, projects in ((("p",), None), (iter("p"), ("p",)), (("p",), iter("p")),
+                                     ("p", ("p",)), (("p",), "p")):
             self.refused(store.apply(chat("b", candidates=candidates), projects), "bad_proposal")
         self.assertEqual(store.focus.topic, "a")
 
@@ -345,7 +376,7 @@ class SharedFileTests(_Case):
         self.assertEqual(one.bind("in:pc:1"), "B")
         self.assertEqual(one.focus, Focus("p", "B"))  # topic of the file, project of this object
         self.assertEqual(one.topics, ("Genel", "A", "B"))
-        self.assertEqual(one.prune([]), 1)
+        self.assertEqual(one.prune(["in:pc:1"]), 1)
         self.assertEqual(two.bind("in:pc:1"), "B")
         self.assertEqual(self.fresh().topics, ("Genel", "A", "B"))
 
@@ -637,7 +668,7 @@ class RaceTests(_Case):
             store.open("a")
             store.apply(chat("b"), ())
             store.bind("in:pc:1")
-            store.prune([])
+            store.prune(["in:pc:1"])
         self.assertEqual(held, [True, True, True, True])
 
     def test_two_setups_lose_no_change(self):

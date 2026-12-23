@@ -62,7 +62,7 @@ BOARD_NAME = "conveyor_board.json"  # under <root>/build/pano
 PAGE_ROWS = 100  # FACECILA4C: one show_older step
 REFEED_BUDGET_CHARS = 150_000  # N5REFEED1: the whole brain packet's character budget, counted after its cleaning
 REFEED_MAX_TURNS = 100_000  # large on purpose: the budget alone decides how many past turns ride along
-REFEED_FOCUS = "pc"  # the keyed log rows carry no topic, so the whole log (PC and phone turns) is one focus
+REFEED_FOCUS = "pc"  # one packet focus for PC and phone turns; TOPICWIRE1 leaves out other topics' turns before it
 _ATT_KINDS = frozenset({"png", "jpg", "webp"})  # ATTBRAIN1: the brain's viewable kinds (a test pins them to its map)
 _ATT_MAX = 64  # ATTBRAIN1: the brain's per-turn attachment cap (a test pins it)
 
@@ -370,6 +370,14 @@ class _PortBrain:
             return STOP_WORD
         raise _BrainFailed(getattr(got, "code", None))  # FAILCODE1: Failure.code or a Refused's code
 
+    def drop_session(self):
+        """TOPICWIRE1: the port's next ask starts a fresh session; False when there is none to drop. Never raises."""
+        try:
+            port = next((p for p in self._hops() if type(p) in _PORTS), None)
+            return port is not None and port.drop_session() is True
+        except Exception:  # noqa: BLE001 - the switch or the turn that asked for it goes on
+            return False
+
     def _keep(self, entry, names):
         if names and type(names) is tuple and type(entry) is str and entry.startswith("in:pc:"):
             with self._olock:
@@ -383,8 +391,11 @@ class _PortBrain:
             return self._outputs.get(key, ()) if type(key) is str else ()
 
 
-def _refeed_turns(lines, entry, screen):
-    """Answered earlier turns, oldest first, as packet turns; each text passes the Dora screen on its own."""
+def _refeed_turns(lines, entry, screen, same=None):
+    """Answered earlier turns, oldest first, as packet turns; each text passes the Dora screen on its own.
+
+    TOPICWIRE1: with same, only turns whose question key it answers True for (a retried turn: its target's key).
+    """
     turns = []
     for line in sorted(lines.values(), key=lambda x: (x.time, x.key)):
         if not line.key.startswith("in:pc:") or line.key == entry:
@@ -393,6 +404,8 @@ def _refeed_turns(lines, entry, screen):
         reply = lines.get("reply:" + line.key[6:])
         if ask is None or ask.kind != "text" or reply is None or reply.kind != "reply" or reply.text == DORA_NOTE:
             continue  # refused, failed, gated or unanswered: never fed
+        if same is not None and same(ask.key) is not True:
+            continue  # another topic's turn, or one whose topic is not known
         for role, said in (("user", ask.text), ("jarvis", reply.text)):
             if type(said) is str and said.strip() and said != DORA_NOTE and screen(said) is True:
                 turns.append({"focus": REFEED_FOCUS, "role": role, "text": said})  # a Dora hit drops this text only
@@ -414,7 +427,7 @@ def _attach_ids(source, entry, screen=None):
         return ()
 
 
-def _refeed(lines, entry, text, screen, ids=()):
+def _refeed(lines, entry, text, screen, ids=(), same=None):
     """N5REFEED1: the brain question as a talk packet carrying the earlier turns of the one keyed log.
 
     Input is the log rows the core already holds (no new read). A retry asks its target as today (F4);
@@ -427,7 +440,7 @@ def _refeed(lines, entry, text, screen, ids=()):
     stored = lines.get(entry)
     if stored is None or stored.kind != "text" or text == DORA_NOTE or screen(text) is not True:
         return text
-    turns = _refeed_turns(lines, entry, screen)
+    turns = _refeed_turns(lines, entry, screen, same)
     ids = tuple(i for i in ids if screen(i) is True)  # ATTBRAIN1: a digit-run id the screen refuses is left out, not the turn
     if not turns and not ids:
         return text
@@ -954,6 +967,8 @@ class LocalService:
                 moved = False
             if not moved:
                 return self._refuse(Refusal("topic_switch_failed"))
+            if type(self._brain) is _PortBrain:
+                self._brain.drop_session()  # TOPICWIRE1: the old topic's session is never resumed
             last = self._pane
             shown = [dict(t, current=t.get("id") == command.topic_id) for t in items]
             self._pane = dict(last or {}, topics=dict(topics, topics=shown))
@@ -1237,6 +1252,7 @@ class LocalService:
                     self._attach.bind(device, "in:pc:" + item["id"])
                 except Exception:  # noqa: BLE001 - a raising bind never drops the turn; it asks without images
                     pass
+            self._bind_topic("in:pc:" + item["id"])  # TOPICWIRE1: before the put, so the turn never runs unbound
             try:
                 self._inbox.put(item)
             except Exception:
@@ -1251,6 +1267,29 @@ class LocalService:
         self._wake.set()
         # FACECILA4D K74: the receipt names the turn this send made, so a window waits for that answer only
         return Command(**{**{s: getattr(command, s) for s in Command.__slots__}, "entry_id": "in:pc:" + item["id"]})
+
+    def _bind_topic(self, entry):
+        """TOPICWIRE1: an accepted text keeps the topic that is current now. A store that refuses or raises never
+        drops the turn: its topic stays unknown, so it runs without earlier turns and is fed to none."""
+        try:
+            self._focus.bind(entry)
+        except Exception:  # noqa: BLE001 - also no store, or one that keeps no turns
+            pass
+
+    def _turn_topics(self):
+        """TOPICWIRE1: turn key -> topic title or None, never raising; None when the store keeps no turns."""
+        try:
+            read = self._focus.topic_of
+        except Exception:  # noqa: BLE001 - no store, or a FocusState: every turn is one conversation, as before
+            return None
+
+        def topic_of(key):
+            try:
+                got = read(key)
+            except Exception:  # noqa: BLE001 - fail closed: an unknown topic
+                return None
+            return got if type(got) is str else None
+        return topic_of
 
     def _attach_command(self, command, device):
         """ATTINTAKE1R: attach_blob / detach / attach_screenshot for one device; a Refusal with a fixed word."""
@@ -1690,6 +1729,7 @@ class _Taking:
                 if len(self._phone) >= 256:  # F4: forget the oldest id only (insertion order), never the recent ones
                     del self._phone[next(iter(self._phone))]
                 self._phone[ident] = None
+                self._s._bind_topic("in:pc:" + ident)  # TOPICWIRE1: one that comes back keeps its first topic
                 new = True
         return new
 
@@ -1720,6 +1760,21 @@ class _Thinking:
 
     def __init__(self, service):
         self._s = service
+        self._topic = None  # TOPICWIRE1: the topic of the last turn asked
+
+    def _same_topic(self, entry, stored):
+        """TOPICWIRE1: the test _refeed keeps turns with; None when the store keeps no turns.
+
+        A turn of another topic than the last one, or of an unknown one, starts a fresh session: a turn that waited
+        behind a switch stored its session after the drop. A retry belongs to its target's topic."""
+        s, topic_of = self._s, self._s._turn_topics()
+        if topic_of is None:
+            return None
+        topic = topic_of("in:pc:" + stored.text if stored is not None and stored.kind == "retry" else entry)
+        if topic is None or topic != self._topic:
+            s._brain.drop_session()
+        self._topic = topic
+        return lambda key: topic is not None and topic_of(key) == topic
 
     def ask(self, text, entry=""):
         s = self._s
@@ -1735,8 +1790,10 @@ class _Thinking:
             with s._writer.lock:  # the lane asks with the lock released: snapshot the model and the log under it
                 model = s._core.model()
                 lines = dict(s._core.lines) if wants else None
+                stored = s._core.lines.get(entry) if ported else None
                 s._publish(model)  # POLISHB-TURNLANE1RB2 F4: under the lock, so no newer view is replaced
-            packet = _refeed(lines, entry, text, s._brain.screen, ids) if wants else None
+            same = self._same_topic(entry, stored) if ported else None
+            packet = _refeed(lines, entry, text, s._brain.screen, ids, same) if wants else None
             if packet is not None and packet != text and ids:
                 got = s._brain.ask(text, entry=entry, packet=packet, ids=ids)
             elif packet is not None and packet != text:  # N5REFEED1FIX2: the job above the port keeps text

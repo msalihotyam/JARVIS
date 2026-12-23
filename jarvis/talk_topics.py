@@ -161,22 +161,22 @@ class _TopicStore:
             return replace(state, bound={**state.bound, entry: state.current}), state.topics[state.current]
         return self._change(step)
 
-    def prune(self, entries):
-        """Drop the binding of every turn that is not in entries, the list of all turns the log still holds
-        (its reply keys may be in it): how many went, or a Refused with nothing dropped.
+    def prune(self, gone):
+        """Drop the binding of every turn in gone, the turns the log no longer holds (reply keys may be in it):
+        how many went, or a Refused with nothing dropped.
 
-        Let no bind run between taking that list and this call: a turn bound in between would be dropped."""
+        A turn bound after that list was read is not in it, so it always stays."""
         try:
-            if type(entries) not in (list, tuple, set, frozenset):
+            if type(gone) not in (list, tuple, set, frozenset):
                 return Refused("bad_entries")
-            held = frozenset(entries)  # the caller's own may still grow: only the copy is looked at
+            names = frozenset(gone)  # the caller's own may still grow: only the copy is looked at
         except Exception:  # an entry without a hash, or with a hostile one
             return Refused("bad_entries")
-        if not all(type(e) is str and KEY_RE.fullmatch(e) for e in held):
+        if not all(type(e) is str and KEY_RE.fullmatch(e) for e in names):
             return Refused("bad_entries")
 
         def step(state):
-            bound = {entry: topic for entry, topic in state.bound.items() if entry in held}
+            bound = {entry: topic for entry, topic in state.bound.items() if entry not in names}
             return replace(state, bound=bound), len(state.bound) - len(bound)
         return self._change(step)
 
@@ -247,6 +247,8 @@ def _copied(items):
     """A caller's names as they are now, so their owner may go on changing the list; None stays None."""
     if items is None:
         return None
+    if issubclass(type(items), str):
+        raise TypeError  # one name is no list of names: its letters would be taken as names
     len(items)  # raises on an iterator, which may have no end
     items = tuple(items)
     if not all(type(item) is str for item in items):
