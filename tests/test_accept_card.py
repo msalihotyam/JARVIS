@@ -4,6 +4,7 @@ import itertools
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from jarvis import accept_card, card_flow, talk_card, talk_card_source, talk_card_store
 from jarvis.clarify import AcceptanceExample, ProjectBrief, brief_hash
@@ -281,6 +282,29 @@ class AskTests(_Base):
             "1. calm\\n3. forged\\u2028x\\u202ey \u2714\\ufe0f\\u3164",
             "   nasıl: look\\n9. forged",
             "Cevap yalnız bu commit ve bu örnekler için geçerlidir."])
+
+    def test_accept_card_newline_differs(self):
+        def shown(text="x", check="y"):
+            examples = (AcceptanceExample(text, check=check, manual=True),)
+            return self.ask(pending(brief_of(examples), numbers=(1,)))[0].text
+        for real, typed in (("a\nb", r"a\nb"), ("a\u2028b", r"a\u2028b"),
+                            ("a\ufe0fb", r"a\ufe0fb"), ("a\\\nb", r"a\\nb"),
+                            ("a\\\nb", r"a\\\nb")):
+            for field in ("text", "check"):
+                with self.subTest(typed=typed, field=field):
+                    self.assertNotEqual(shown(**{field: real}), shown(**{field: typed}))
+        self.assertIn("1. a\\nb\n", shown(text="a\nb"))
+        self.assertIn("1. a\\\\nb\n", shown(text=r"a\nb"))
+
+    def test_hash_does_not_cover_the_shown_text(self):
+        # cards stored before the backslash was escaped must still match their result
+        examples = (AcceptanceExample("a\\nb", check="C:\\x", manual=True),)
+        now = pending(brief_of(examples), numbers=(1,))
+        card = accept_card.ask_card(now)
+        with mock.patch.object(accept_card, "_one_line", str):  # the text as it was shown before
+            old = accept_card.ask_card(now)
+        self.assertNotEqual(old.text, card.text)
+        self.assertEqual((old.kind, old.ref, old.ref_hash), (card.kind, card.ref, card.ref_hash))
 
     def test_order_and_repeats_make_the_same_card(self):
         self.assertEqual(accept_card.ask_card(pending(numbers=(3, 2, 3))),

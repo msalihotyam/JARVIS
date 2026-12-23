@@ -184,6 +184,9 @@ def _read(pending: Pending) -> tuple[AskCard, tuple[int, ...]] | Refusal:
 
 
 def _one_line(text: str) -> str:
-    """Escape line breaks and everything unseen, so no example can forge a line."""
-    return "".join(c if c.isprintable() and not _UNSEEN.match(c)
+    """Escape line breaks and everything unseen, so no example can forge a line.
+
+    The backslash is escaped too: a typed \\n must not look like a line break.
+    """
+    return "".join(c if c.isprintable() and c != "\\" and not _UNSEEN.match(c)
                    else c.encode("unicode_escape").decode("ascii") for c in text.strip())

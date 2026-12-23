@@ -172,7 +172,7 @@ class TextTests(unittest.TestCase):
         self.assertEqual(
             "1. adding 5 TL shows 5 TL\n"
             "   asked: unit test\n"
-            "   check: python -m unittest tests.test_add\n"
+            "   command: python -m unittest tests.test_add\n"
             "2. the window looks tidy\n"
             "   check: manual\n"
             "3. the list shows every expense\n"
@@ -188,6 +188,31 @@ class TextTests(unittest.TestCase):
         self.assertNotIn("\u202e", text)
         self.assertEqual(3, text.count(r"x\n   check: manual\u2028\u202e"))
         self.assertTrue(text.startswith("1. ğ x"))
+
+    def test_literal_backslash_n_differs_from_newline(self):
+        def shown(text="x", check="y", arg="z"):
+            return contract_text(brief(AcceptanceExample(text, check=check)),
+                                 plan({"contract-1": ["python", arg]}))
+        for real, typed in (("a\nb", r"a\nb"), ("a\u2028b", r"a\u2028b"), ("a\x85b", r"a\x85b"),
+                            ("a\\\nb", r"a\\nb"), ("a\\\nb", r"a\\\nb")):
+            for field in ("text", "check", "arg"):
+                with self.subTest(typed=typed, field=field):
+                    self.assertNotEqual(shown(**{field: real}), shown(**{field: typed}))
+        self.assertIn("1. a\\nb\n", shown(text="a\nb"))
+        self.assertIn("1. a\\\\nb\n", shown(text=r"a\nb"))
+
+    def test_command_manual_differs_from_label(self):
+        manual = contract_text(brief(replace(LOOK, check="look")), COVERS_BOTH)
+        missing = contract_text(brief(replace(LOOK, check="look", manual=False)),
+                                plan({"unit": argv("test_add")}))
+        for command, label in ((["manual"], manual),
+                               (["NOT", "COVERED", "by", "the", "plan"], missing)):
+            with self.subTest(command=command):
+                text = contract_text(brief(replace(LOOK, check="look", manual=False)),
+                                     plan({"contract-1": command}))
+                self.assertNotEqual(label, text)
+                self.assertNotIn("   check: ", text)
+                self.assertIn("   command: " + " ".join(command), text)
 
 
 if __name__ == "__main__":

@@ -98,13 +98,19 @@ def uncovered(brief: ProjectBrief, plan: Plan) -> tuple[ContractItem, ...] | Ref
 
 
 def _one_line(text: str) -> str:
-    """Escape line breaks and invisible characters, so no text can forge a line."""
-    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii")
-                   for c in text.strip())
+    """Escape line breaks and invisible characters, so no text can forge a line.
+
+    The backslash is escaped too: a typed \\n must not look like a line break.
+    """
+    return "".join(c if c.isprintable() and c != "\\"
+                   else c.encode("unicode_escape").decode("ascii") for c in text.strip())
 
 
 def contract_text(brief: ProjectBrief, plan: Plan) -> str | Refusal:
-    """Return the text a human reads: each example with its command, or "manual"."""
+    """Return the text a human reads: each example with its command, or "manual".
+
+    A command has its own label, so no command can look like one of the check notes.
+    """
     read = contract(brief)
     if type(read) is Refusal:
         return read
@@ -119,7 +125,7 @@ def contract_text(brief: ProjectBrief, plan: Plan) -> str | Refusal:
         if item.manual:
             lines.append("   check: manual")
         elif item.check_id in commands:
-            lines.append(f"   check: {_one_line(shlex.join(commands[item.check_id]))}")
+            lines.append(f"   command: {_one_line(shlex.join(commands[item.check_id]))}")
         else:
             lines.append("   check: NOT COVERED by the plan")
     return "\n".join(lines)
