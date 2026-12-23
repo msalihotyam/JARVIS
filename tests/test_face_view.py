@@ -9,6 +9,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"  # forced: an inherited xcb on a headless runner would abort
@@ -18,6 +19,9 @@ from PySide6.QtCore import Property, QCoreApplication, QEvent, QObject, QPersist
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 from jarvis.face import pair_form, port, speak_player, status_word, tokens, view, wire  # noqa: E402
+from jarvis.face import local_service as local_service_module  # noqa: E402
+from jarvis.first_answer import FirstAnswer  # noqa: E402
+from tests import test_face_speak_bind as bind  # noqa: E402 - module alias: no TestCase rerun
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 from tests.test_face_ui_gc import own_views  # noqa: E402
 
@@ -1770,6 +1774,499 @@ class OutputChipViewTests(unittest.TestCase):
             local, remote = pool.map(window, ("predator-local", "nitro-remote"))
         self.assertEqual(local, ({("reply:1", 0)}, 20))
         self.assertEqual(remote, ({("reply:1", 1)}, 20))
+
+
+class Recorder(FirstAnswer):
+    """The real clock with an injected time, as the shell's recorder is."""
+
+    def __init__(self):
+        super().__init__()
+        self.t, self.told = 0, 0
+
+    def now(self):
+        return self.t * 1_000_000
+
+    def lost(self):
+        self.told += 1
+
+    def numbers(self):
+        return [(r.text_ms, r.sound_ms) for r in self.rows()]
+
+
+class LocalDevice(bind.Device):
+    """The in-process service takes the device beside the command."""
+
+    def send(self, d, device=""):
+        return super().send(d)
+
+
+def local_service(device):
+    """The Predator window's service: the dictation wrapper around the in-process one."""
+    return bind.dictation.DictationService(LocalDevice(device.shared, device.name), bind.FakeTranscriber())
+
+
+class FirstStampTest(unittest.TestCase):
+    """FIRSTANSWIRE1: press -> first reply text and first sound of the turns this window sent, nobody else's."""
+
+    def rig(self, name="nitro", shared=None, wrap=lambda s: s, first=None):
+        shared = shared or bind.Shared([bind.row("e1", "Salih"), bind.row("e2")])
+        first, factory, posted = first or Recorder(), bind.FakeFactory(), []
+        face = view.FaceView(wrap(bind.Device(shared, name)), lambda: 100.0, speech_out=(factory, posted.append),
+                             first=first)
+
+        def pull(t, **field):
+            first.t = t
+            if field:
+                shared.speech[name] = bind.speech(**field)
+            face.refresh()
+            bind.drain(posted)
+
+        def ask(t):
+            first.t = t
+            face.textEdited("merhaba")
+            self.assertIsNone(face.send())
+
+        def active(t):
+            first.t = t
+            factory.sinks[-1].on_state("active")
+            bind.drain(posted)
+        pull(0)
+        return SimpleNamespace(face=face, first=first, shared=shared, factory=factory, pull=pull, ask=ask, active=active)
+
+    def test_first_text_and_first_sound_stamped_once(self):
+        # the Nitro window over the remote service and the Predator window over the local dictation wrapper (C12)
+        for name, wrap in (("nitro", lambda s: s), ("predator", local_service)):
+            with self.subTest(name):
+                r = self.rig(name, wrap=wrap)
+                r.ask(1000)
+                self.assertEqual(r.first.numbers(), [(None, None)])
+                r.pull(1200)  # no reply yet
+                r.shared.rows.append(bind.row("reply:t-000000001"))
+                r.pull(1500)
+                self.assertEqual(r.first.numbers(), [(500, None)])
+                r.pull(1800, ready=1)
+                self.assertEqual(r.first.numbers(), [(500, None)])  # playing asked, device not started
+                r.active(2100)
+                self.assertEqual(r.first.numbers(), [(500, 1100)])
+                r.active(2500)
+                r.pull(2600, ready=2)
+                self.assertEqual(r.first.numbers(), [(500, 1100)])
+
+    def test_another_devices_turn_is_never_stamped_here(self):
+        shared = bind.Shared([bind.row("e1", "Salih"), bind.row("e2")])
+        nitro, predator = self.rig("nitro", shared), self.rig("predator", shared)
+        nitro.ask(10)
+        predator.ask(20)
+        shared.rows += [bind.row("reply:t-000000002"), bind.row("reply:t-000000001")]
+        predator.pull(50)
+        nitro.pull(70)
+        self.assertEqual((nitro.first.numbers(), predator.first.numbers()), ([(60, None)], [(30, None)]))
+        predator.pull(80, job=bind.JOB_B, ready=1)
+        predator.active(90)
+        nitro.pull(95)
+        self.assertEqual((nitro.first.numbers(), predator.first.numbers()), ([(60, None)], [(30, 70)]))
+
+    def test_a_failure_reply_is_no_answer(self):
+        r = self.rig()
+        r.ask(10)
+        r.shared.rows.append(port.Row(entry_id="reply:t-000000001", kind="text", who="JARVIS", label="JARVIS",
+                                      text="olmadı", time="12:00", failed=True))
+        r.pull(20)
+        self.assertEqual((r.first.numbers(), r.face._first_wait), ([], []))
+
+    def test_a_system_notice_is_no_answer(self):
+        # the rows come from the service's own code: a stop, a gated reply, a gated question (it has no reply row)
+        notices = {"stop": ("merhaba", local_service_module.STOP_WORD), "gated reply": ("merhaba", local_service_module.DORA_NOTE),
+                   "gated question": (local_service_module.DORA_NOTE, local_service_module.DORA_NOTE)}
+        for name, wrap in (("nitro", lambda s: s), ("predator", local_service)):
+            for notice, (text, reply) in notices.items():
+                with self.subTest(name, notice=notice):
+                    def rows(ident, text, reply):
+                        turn = {"id": ident, "kind": "text", "text": text, "state": "reply", "reply": reply}
+                        return port.present(local_service_module._entries({"turns": [turn]}), {"ring": "idle"}, None,
+                                            port.MODES[0], "large").rows
+                    r = self.rig(name, wrap=wrap)
+                    r.ask(10)
+                    r.shared.rows += rows("t-000000001", text, reply)
+                    self.assertEqual(r.shared.rows[-1].who, "Sistem")
+                    r.pull(20)
+                    self.assertEqual((r.first.numbers(), r.face._first_wait), ([], []))
+                    r.ask(30)
+                    asked, answered = rows("t-000000002", "merhaba", "selam")
+                    r.shared.rows.append(asked)
+                    r.pull(40)  # the turn's own row alone is no notice: it still waits
+                    self.assertEqual((r.first.numbers(), r.face._first_wait), ([(None, None)], ["in:pc:t-000000002"]))
+                    r.shared.rows.append(answered)  # control: this answer is stamped
+                    r.pull(50)
+                    self.assertEqual((r.first.numbers(), r.face._first_wait), ([(20, None)], []))
+
+    def test_reading_aloud_by_hand_is_no_first_sound(self):
+        r = self.rig()
+        r.ask(10)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)  # _auto asked for the turn's speech; the user asks for another row before that job is seen
+        self.assertIsNone(r.face.speakEntry("e2"))
+        r.pull(30, ready=1)
+        r.active(40)
+        self.assertEqual(r.first.numbers(), [(10, None)])
+
+    def test_a_hand_request_still_unseen_leaves_the_turn_without_a_sound(self):
+        # race (C12): the hand press comes before the reply's own request, its job shows only in a later snapshot
+        for name, wrap in (("nitro", lambda s: s), ("predator", local_service)):
+            for ready in (0, 1):  # the hand job shows without and with a playable chunk
+                with self.subTest(name, ready=ready):
+                    r = self.rig(name, wrap=wrap)
+                    r.ask(10)
+                    self.assertIsNone(r.face.speakEntry("e2"))
+                    r.shared.rows.append(bind.row("reply:t-000000001"))
+                    r.pull(20)  # the reply shows, the hand job does not yet; _auto asks for the reply
+                    self.assertEqual([d["entry_id"] for _, d in r.shared.sent if d["name"] == "speak_request"],
+                                     ["e2", "reply:t-000000001"])
+                    r.pull(30, job=bind.JOB_A, ready=ready)
+                    if ready:
+                        r.active(40)
+                    r.pull(50, job=bind.JOB_B, ready=1)
+                    r.active(60)
+                    self.assertEqual(r.first.numbers(), [(10, None)])
+
+    def test_a_hand_job_seen_before_the_reply_does_not_cost_the_sound(self):
+        for name, wrap in (("nitro", lambda s: s), ("predator", local_service)):
+            with self.subTest(name):
+                r = self.rig(name, wrap=wrap)
+                r.ask(10)
+                self.assertIsNone(r.face.speakEntry("e2"))
+                r.pull(20, job=bind.JOB_A, ready=1)
+                r.active(25)
+                r.shared.rows.append(bind.row("reply:t-000000001"))
+                r.pull(30)
+                r.pull(40, job=bind.JOB_B, ready=1)
+                r.active(50)
+                self.assertEqual(r.first.numbers(), [(20, 40)])
+
+    def test_one_of_two_hand_jobs_seen_still_leaves_no_sound(self):
+        r = self.rig()
+        r.ask(10)
+        r.face.speakEntry("e2")
+        r.face.speakEntry("e2")
+        r.pull(15, job=bind.JOB_A)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)
+        r.pull(30, job=bind.JOB_B, ready=1)  # the second hand job
+        r.active(40)
+        self.assertEqual(r.first.numbers(), [(10, None)])
+
+    def test_a_job_that_never_shows_costs_no_later_turn(self):
+        r = self.rig()
+        r.face.speakEntry("e2")
+        r.face.speakEntry("e2")
+        r.pull(5, job=bind.JOB_A, ready=1)  # the first hand job was replaced between two views
+        r.ask(10)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)
+        r.pull(30, job=bind.JOB_B, ready=1)
+        r.active(40)
+        self.assertEqual(r.first.numbers(), [(10, 30)])
+
+    def test_a_job_from_before_the_turn_is_not_taken_for_a_later_hand_request(self):
+        r = self.rig()
+        r.face.speakEntry("e2")
+        r.ask(10)
+        r.face.speakEntry("e2")
+        r.pull(15, job=bind.JOB_A)  # the first press's job; the second one is still unseen
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)
+        r.pull(30, job=bind.JOB_B, ready=1)
+        r.active(40)
+        self.assertEqual(r.first.numbers(), [(10, None)])
+
+    def test_a_refused_hand_request_costs_no_sound_a_lost_answer_does(self):
+        for answer, want in ((port.Refusal("busy"), 30), (RuntimeError("lost"), None)):
+            with self.subTest(repr(answer)):
+                r = self.rig()
+                r.ask(10)
+                with patch.object(bind.Device, "send", side_effect=[answer]):
+                    self.assertIsNotNone(r.face.speakEntry("e2"))
+                r.pull(15)
+                r.shared.rows.append(bind.row("reply:t-000000001"))
+                r.pull(20)
+                r.pull(30, ready=1)
+                r.active(40)
+                self.assertEqual(r.first.numbers(), [(10, want)])
+
+    def lose(self, r, answer=RuntimeError("lost")):
+        """A hand press whose answer is lost: the window cannot know whether the service got it."""
+        with patch.object(bind.Device, "send", side_effect=[answer]):
+            self.assertIsNotNone(r.face.speakEntry("e2"))
+
+    def turn(self, r, n, t, job):
+        """Turn n sent at t, reply at t+10, the job shows at t+20 and sounds at t+30."""
+        r.ask(t)
+        r.shared.rows.append(bind.row("reply:t-%09d" % n))
+        r.pull(t + 10)
+        r.pull(t + 20, job=job, ready=1)
+        r.active(t + 30)
+
+    def test_an_answer_lost_before_the_turn_leaves_that_turn_without_a_sound(self):
+        # race (C12): the lost press reaches the service late, its job shows only after the reply
+        for name, wrap in (("nitro", lambda s: s), ("predator", local_service)):
+            for answer in (RuntimeError("lost"), None):  # a raise, a wrong type
+                with self.subTest(name, answer=repr(answer)):
+                    r = self.rig(name, wrap=wrap)
+                    self.lose(r, answer=answer)
+                    r.pull(5)  # the link is back, no job yet
+                    self.turn(r, 1, 10, bind.JOB_A)
+                    self.assertEqual(r.first.numbers(), [(10, None)])
+                    r.pull(50, job=bind.JOB_B, ready=1)  # the reply's own job
+                    r.active(60)
+                    self.assertEqual(r.first.numbers(), [(10, None)])
+                    self.turn(r, 2, 100, "c" * len(bind.JOB_A))
+                    self.assertEqual(r.first.numbers(), [(10, None), (10, None)])
+
+    def test_a_lost_hand_job_shown_after_the_turns_own_request_is_not_its_sound(self):
+        # CDX-FIRSTANSWIRE1FIX2 F2: turn A's own job clears nothing for the lost press H, whose job shows in turn B
+        for name, wrap in (("nitro", lambda s: s), ("predator", local_service)):
+            with self.subTest(name):
+                r = self.rig(name, wrap=wrap)
+                self.lose(r)
+                r.pull(5)
+                self.turn(r, 1, 10, bind.JOB_A)  # A's own job, before H's
+                self.turn(r, 2, 100, bind.JOB_B)  # H's job shows first, after B's own request
+                self.assertEqual(r.first.numbers(), [(10, None), (10, None)])
+                r.pull(140, job="c" * len(bind.JOB_A), ready=1)  # B's own job
+                r.active(150)
+                self.turn(r, 3, 200, "d" * len(bind.JOB_A))
+                self.assertEqual(r.first.numbers(), [(10, None)] * 3)
+
+    def test_the_reason_is_told_once_and_only_after_a_loss(self):
+        r = self.rig()
+        self.turn(r, 1, 10, bind.JOB_A)
+        self.assertEqual((r.first.numbers(), r.first.told), ([(10, 30)], 0))
+        self.lose(r)
+        self.assertEqual(r.first.told, 1)
+        r.pull(50)
+        self.lose(r)
+        self.assertEqual(r.first.told, 1)
+
+    def test_a_loss_before_the_bound_job_sounds_leaves_no_sound(self):
+        r = self.rig()
+        r.ask(10)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)
+        r.pull(30, ready=1)  # the turn's job is known, the device has not started
+        self.lose(r)
+        r.active(40)
+        self.assertEqual(r.first.numbers(), [(10, None)])
+
+    def test_a_new_connection_does_not_turn_the_sound_numbers_on_again(self):
+        r = self.rig()
+        self.lose(r)
+        r.face.setConnection("remote", bind.Device(r.shared, "nitro"))
+        r.pull(5)
+        self.turn(r, 1, 10, bind.JOB_A)
+        self.assertEqual(r.first.numbers(), [(10, None)])
+
+    def test_an_answer_lost_before_an_unspoken_turn_still_counts_for_the_next(self):
+        r = self.rig()
+        self.lose(r)
+        r.pull(5)
+        r.shared.mode = "yazili"
+        r.ask(10)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)
+        r.shared.mode = "sesli"
+        r.pull(25)
+        self.turn(r, 2, 100, bind.JOB_A)
+        self.assertEqual(r.first.numbers(), [(10, None), (10, None)])
+
+    def test_a_lost_request_never_handled_costs_every_later_turn(self):
+        r = self.rig()
+        self.lose(r)
+        r.pull(5)
+        self.turn(r, 1, 10, bind.JOB_A)
+        self.turn(r, 2, 100, bind.JOB_B)
+        self.assertEqual(r.first.numbers(), [(10, None), (10, None)])
+
+    def test_a_job_seen_after_a_loss_does_not_turn_the_sound_on_again(self):
+        r = self.rig()
+        self.lose(r)
+        r.pull(5, job=bind.JOB_A, ready=1)  # it need not be the lost press's job: another request may have made it
+        self.turn(r, 1, 10, bind.JOB_B)
+        self.assertEqual(r.first.numbers(), [(10, None)])
+
+    def test_a_late_accepted_answer_costs_no_later_turn(self):
+        r = self.rig()
+        now = iter([100.0, 200.0])  # the answer came after the timeout, but the service had taken the request
+        with patch.object(r.face, "_now", lambda: next(now, 200.0)):
+            self.assertIsNotNone(r.face.speakEntry("e2"))
+        r.pull(5)  # its job was replaced between two views
+        self.turn(r, 1, 10, bind.JOB_B)
+        self.assertEqual(r.first.numbers(), [(10, 30)])
+
+    def test_a_reply_request_whose_answer_was_lost_counts_for_the_next_turn(self):
+        r = self.rig()
+        r.ask(10)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        with patch.object(bind.Device, "send", side_effect=[RuntimeError("lost")]):
+            r.pull(20)
+        r.pull(25)
+        self.turn(r, 2, 100, bind.JOB_A)  # the first reply's job, late
+        self.assertEqual(r.first.numbers(), [(10, None), (10, None)])
+
+    def test_a_request_lost_after_a_turn_gave_up_its_sound_still_counts(self):
+        r = self.rig()
+        self.lose(r)
+        r.pull(5)
+        r.ask(10)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)
+        self.lose(r)
+        r.pull(30, job=bind.JOB_A)
+        self.turn(r, 2, 100, bind.JOB_B)  # the second lost press's job
+        self.assertEqual(r.first.numbers(), [(10, None), (10, None)])
+
+    def test_a_loss_and_a_skipped_later_job_leave_no_sound(self):
+        r = self.rig()
+        self.lose(r)
+        r.pull(5, job=bind.JOB_A)  # the lost press's job
+        self.assertIsNone(r.face.speakEntry("e2"))
+        r.pull(6)  # accepted, but its job was replaced between two views
+        self.turn(r, 1, 10, bind.JOB_B)
+        self.assertEqual(r.first.numbers(), [(10, None)])
+
+    def test_a_refused_reply_request_gives_up_nothing_for_the_lost_ones(self):
+        r = self.rig()
+        self.lose(r)
+        r.pull(3)  # the link is back, so the second press is sent too
+        self.lose(r)
+        r.pull(5)
+        r.ask(10)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        with patch.object(bind.Device, "send", side_effect=[port.Refusal("busy")]):
+            r.pull(20)
+        r.pull(30, job=bind.JOB_A)  # one lost press's job, the other is still unseen
+        self.turn(r, 2, 100, bind.JOB_B)
+        self.assertEqual(r.first.numbers(), [(10, None), (10, None)])
+
+    def test_an_old_job_on_the_first_view_is_no_hand_requests_job(self):
+        r = self.rig()
+        r.ask(10)
+        r.face.speakEntry("e2")
+        r.face._speak_job = None  # no speech field read yet on this link
+        r.pull(15, job=bind.JOB_A)
+        self.assertEqual(r.face._speak_due, 1)
+        r.face.setConnection("remote", bind.Device(r.shared))
+        self.assertEqual((r.face._speak_due, r.face._speak_since), (0, 0))
+
+    def test_a_second_start_of_the_same_job_is_not_reported(self):
+        calls = []
+
+        class Counting(Recorder):
+            def sound_started(self, turn, at):
+                calls.append((turn, at))
+                return super().sound_started(turn, at)
+        r = self.rig(first=Counting())
+        r.ask(10)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)
+        r.pull(30, ready=1)
+        r.active(40)
+        r.active(50)
+        self.assertEqual(calls, [("in:pc:t-000000001", 40_000_000)])
+
+    def test_a_later_job_is_not_the_turns_sound(self):
+        r = self.rig()
+        r.ask(10)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)
+        r.pull(30)
+        r.pull(40, job=bind.JOB_A)  # the turn's job, no sound yet
+        r.pull(50, job=bind.JOB_B, ready=1)
+        r.active(60)
+        self.assertEqual(r.first.numbers(), [(10, None)])
+        r.face._first_job = (bind.JOB_A, "in:pc:t-000000001")
+        r.face._first_sound(bind.JOB_B, 0)  # a start of another job than the bound one
+        self.assertEqual(r.first.numbers(), [(10, None)])
+
+    def test_a_job_that_is_not_played_takes_no_later_sound(self):
+        r = self.rig()
+        r.ask(10)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)
+        r.shared.speech["nitro"] = None
+        r.pull(30)  # the gap keeps the turn
+        self.assertEqual(r.face._first_next, "in:pc:t-000000001")
+        r.pull(40, job=bind.JOB_A, state="engine_error", error="engine_error")
+        self.assertEqual((r.face._first_next, r.face._first_job), (None, None))
+
+    def test_a_refused_read_aloud_waits_for_no_job(self):
+        r = self.rig()
+        r.ask(10)
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        with patch.object(r.face, "speakEntry", return_value=port.Refusal("busy")):
+            r.pull(20)
+        self.assertIsNone(r.face._first_next)
+
+    def test_a_new_link_drops_the_old_links_turns(self):
+        r = self.rig()
+        r.ask(10)
+        r.face._first_next, r.face._first_job = "in:pc:t-000000001", (bind.JOB_A, "in:pc:t-000000001")
+        r.face.setConnection("remote", bind.Device(r.shared))
+        self.assertEqual((r.face._first_wait, r.face._first_next, r.face._first_job), ([], None, None))
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)
+        self.assertEqual(r.first.numbers(), [])
+
+    def test_a_key_send_is_measured_from_the_press(self):
+        r = self.rig(wrap=local_service)
+        r.face.textEdited("merhaba")
+        r.first.t = 100
+
+        def press(*args):
+            r.first.t = 400  # work between the press and the send
+            return "send"
+        r.face.setDictation(lambda: None, True)  # no microphone is opened: the press sends
+        with patch.object(r.face._d3, "press", press):
+            self.assertIsNone(r.face.talkToggle("hotkey"))
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(1100)
+        self.assertEqual(r.first.numbers(), [(1000, None)])
+        r.ask(2000)  # the old press is spent: this send has its own start
+        r.shared.rows.append(bind.row("reply:t-000000002"))
+        r.pull(2300)
+        self.assertEqual(r.first.numbers()[1:], [(300, None)])
+
+    def test_a_send_without_a_press_is_not_measured(self):
+        r = self.rig()
+        r.ask(10)
+        self.assertIsNone(r.face._send({"name": "send_text", "text": "merhaba"}))
+        self.assertEqual((r.face._first_wait, len(r.first.numbers())), (["in:pc:t-000000001"], 1))
+
+    def test_a_send_without_a_turn_id_is_not_measured(self):
+        r = self.rig()
+        with patch.object(bind.Device, "send", lambda s, d: port.validate(d, s.view())):
+            r.ask(10)
+        self.assertEqual((r.face._first_wait, r.first.numbers()), ([], []))
+
+    def test_waiting_turns_are_capped(self):
+        r = self.rig()
+        for i in range(view.FIRST_WAIT + 2):
+            r.ask(i)
+        self.assertEqual(len(r.face._first_wait), 50)
+        self.assertEqual(r.face._first_wait[-1], "in:pc:t-000000052")
+
+    def test_a_raising_recorder_never_disturbs_the_window(self):
+        class Broken:
+            t = 0
+
+            def __getattr__(self, name):
+                raise RuntimeError(name)
+        r = self.rig(first=Broken())
+        r.face._first_at = 1
+        self.assertIsNone(r.face._send({"name": "send_text", "text": "merhaba"}))
+        r.shared.rows.append(bind.row("reply:t-000000001"))
+        r.pull(20)
+        self.assertEqual((r.face._link, r.face._first_wait), ("ok", []))
+        self.assertEqual([d["name"] for _, d in r.shared.sent], ["send_text", "speak_request"])
 
 
 if __name__ == "__main__":

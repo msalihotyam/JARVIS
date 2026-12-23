@@ -25,6 +25,7 @@ ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readM
 ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
 EARLIER_ID = "\x00earlier"  # a real row with this id is dropped: keys stay unique
 TIMEOUT_SECONDS = 5.0
+FIRST_WAIT = 50  # FIRSTANSWIRE1: turns waiting for their first text, no more than the clock keeps
 NO_ENGINE_HINT = "Dikte motoru kurulu değil"  # DICTAVAIL1: the dimmed Konuş control's tooltip / accessible hint
 PANE_TICK_MS = 30_000  # age labels only; the timer never calls the service
 WATCH_TICK_MS = 250  # FACEREFRESH1: one cached view read per tick; a pull only when it changed (<= 1 s to show)
@@ -360,7 +361,7 @@ class FaceView(QObject):
     _shoot = Signal()  # queued to _take: one later call on the UI thread
     _stopOwed = Signal(int, object)  # queued to _stop_job: the service's stop leaves after the press handler
 
-    def __init__(self, service, now, parent=None, *, shooter=None, speech_out=None, wall=None):
+    def __init__(self, service, now, parent=None, *, shooter=None, speech_out=None, wall=None, first=None):
         super().__init__(parent)
         self._service, self._now = service, now
         self._wall = wall  # FACECONVCTL1TFIX2: epoch clock for request ages; now may be monotonic
@@ -421,10 +422,17 @@ class FaceView(QObject):
         self._speak_job, self._speak_fed = None, 0
         self._await_turn, self._answer_id, self._await_anchor = None, "", None  # FACECILA4D K74: the turn this device last sent, its reply row
         self._older_sent, self._auto_stale = False, None  # F6: _page_click; F4: _auto
+        self._first = first  # FIRSTANSWIRE1: the shell's recorder of first text / first sound; None measures nothing
+        self._first_key = self._first_at = None  # the talk key press; the press behind the send that runs now
+        self._first_wait = []  # accepted turns whose reply text is not shown yet
+        self._first_next, self._first_job = None, None  # the turn whose speech job comes next; (job, turn) once it came
+        self._speak_due = self._speak_since = 0  # speak_requests whose job may still be unseen; accepted ones since the last turn
+        self._first_off = False  # FIRSTANSWIRE1FIX3: a speak_request's answer was lost: no first sound for the rest of this window's life
         factory, post = speech_out if type(speech_out) is tuple and len(speech_out) == 2 else (None, None)
         self._player = speak_player.Player(speak_out_qt.QtOutput(
             self._fetch, lambda job, index: self._play("chunk_done", job, index),
-            lambda job, index, refused: self._play("stop"), factory=factory, post=post))  # no retry
+            lambda job, index, refused: self._play("stop"), factory=factory, post=post,
+            on_active=self._first_sound))  # no retry
         self._down_since, self._off_shown = None, False  # LOCALOFF1: the service-off screen
         self._starter, self._switch = None, None
         self._service_starting, self._service_note = False, ""
@@ -502,6 +510,7 @@ class FaceView(QObject):
             texts = {k: v[0].text for k, v in cache.items()}
             self._cache, self._texts = cache, texts  # before apply: a row-signal handler's copyText sees the new rows
             self._rows.apply(new)
+            self._first_text(cache)
             # the cache holds exactly the shown rows: the folded "earlier" row and hidden records get no notice;
             # retry_available False: port.COMMANDS has no retry command (K8)
             notices = {eid: n for eid, (r, _) in cache.items()  # "dict" is the dictation notice's key, never a row's
@@ -1003,6 +1012,10 @@ class FaceView(QObject):
         self._mode, self._address = mode, address
         self._seen = _UNSEEN  # the next watch tick pulls under the new mode
         self._speak_job, self._await_turn, self._await_anchor = None, None, None  # new link: no turn of the old link is awaited
+        for turn in self._first_wait:
+            self._mark("cancel", turn)
+        self._first_wait, self._first_next, self._first_job = [], None, None
+        self._speak_due = self._speak_since = 0
         self._older_sent, self._auto_stale = False, None
         self._set_answer("")
         self._play("stop")
@@ -1139,6 +1152,13 @@ class FaceView(QObject):
         except Exception as exc:
             answer = exc  # not a Command: handled as not answering below
         t1 = self._clock()
+        if type(d) is dict and d.get("name") == "speak_request" and type(answer) is not port.Refusal:
+            if type(answer) is port.Command:  # a late answer counts too: the service has started the job
+                self._speak_due += 1
+                self._speak_since += 1
+            elif not self._first_off:  # lost: its job may show at any later time and cannot be told from a turn's own
+                self._first_off = True
+                self._mark("lost")
         if t0 is None or t1 is None or t1 - t0 > TIMEOUT_SECONDS:
             answer = None  # late or unclocked, like refresh: the service did not answer in time
         if type(answer) is port.Refusal and type(answer.reason) is str and answer.reason.strip():
@@ -1152,12 +1172,48 @@ class FaceView(QObject):
         if type(d) is dict and d.get("name") == "send_text":  # FACECILA4D K74: await this turn's reply row only
             turn = answer.entry_id if type(answer) is port.Command else None
             self._await_turn = turn if type(turn) is str and turn.startswith("in:pc:") and len(turn) > 6 else None
+            self._speak_since = 0
             # K77: the newest row before this turn (no note row, a reply replaces it); the turn's rows follow it
             newer = getattr(self._vm, "newer", None)
             seen = self._vm_ids(self._vm) if type(newer) is int and newer == 0 else []
             self._await_anchor = next((i for i in reversed(seen) if not i.startswith("note:")), None)
             self._set_answer("")
+            if self._await_turn is not None and self._first_at is not None:
+                self._mark("sent", self._await_turn, self._first_at)
+                self._first_wait = [*self._first_wait, self._await_turn][-FIRST_WAIT:]
         return None
+
+    def _mark(self, name, *args):
+        """FIRSTANSWIRE1: one call to the recorder; measuring never breaks the window.
+
+        Without a recorder the lookup on None fails like any other error: nothing happens.
+        """
+        try:
+            return getattr(self._first, name)(*args)
+        except Exception:
+            return None
+
+    def _first_text(self, cache):
+        """Stamp each waiting turn whose reply row is among the rows just shown.
+
+        Only a JARVIS row that did not fail is an answer; a failure or a Sistem notice cancels the turn. A gated
+        turn never gets a reply row: its own row is the notice.
+        """
+        for turn in tuple(self._first_wait):
+            shown, own = cache.get("reply:" + turn[6:]), cache.get(turn)
+            if shown is None and (own is None or own[0].who != "Sistem"):
+                continue
+            self._first_wait.remove(turn)
+            if shown is not None and shown[0].failed is False and shown[0].who == "JARVIS":
+                self._mark("text_shown", turn, self._mark("now"))
+            else:
+                self._mark("cancel", turn)
+
+    def _first_sound(self, job, index):
+        """The device started on a chunk of job: the first sound of the turn that asked for it, once."""
+        if not self._first_off and self._first_job is not None and self._first_job[0] == job:
+            turn, self._first_job = self._first_job[1], None
+            self._mark("sound_started", turn, self._mark("now"))
 
     def _step(self, name, *args, start=None, then=None):
         """Run one composer event; its effects go out only if all validate, and state commits only if all send.
@@ -1195,6 +1251,13 @@ class FaceView(QObject):
 
     @Slot()
     def send(self):
+        self._first_at = self._mark("now") if self._first_key is None else self._first_key
+        try:
+            return self._send_draft()
+        finally:
+            self._first_at = None
+
+    def _send_draft(self):
         word = self._dict.composer_state() if self._dict is not None else None
         if word is not None:  # a dictation in flight: the draft is not finished
             return self._refuse(word)
@@ -1243,6 +1306,7 @@ class FaceView(QObject):
     @Slot(str)
     def talkToggle(self, source):
         at = self._clock()  # the press's own time, before anything that may take long
+        key = self._mark("now")
         if type(source) is str and source in dict_bind.SOURCES:  # an unknown source is no talk press
             self._hush()  # first, whatever dictation answers below
         if not self._dict_ok:  # DICTAVAIL1: no engine; a press that bypasses the dimmed control is a no-op
@@ -1259,7 +1323,11 @@ class FaceView(QObject):
             self._press = None
         if source == "hotkey":
             if act == "send":
-                return self.send()  # exactly Gönder, with all its gates
+                self._first_key = key  # measured from the press, not from here
+                try:
+                    return self.send()  # exactly Gönder, with all its gates
+                finally:
+                    self._first_key = None
             if act != "toggle":
                 self.noticesChanged.emit()  # "empty" shows its notice; the other answers only clear one
                 return None
@@ -1691,9 +1759,15 @@ class FaceView(QObject):
         job = sp["job"] if sp else ""
         if job != self._speak_job:
             first, self._speak_job, self._speak_fed = self._speak_job is None, job, 0
+            if job:  # "" is the gap before the asked job
+                turn, self._first_next = self._first_next, None
+                if not first:
+                    self._speak_due = max(0, self._speak_due - 1)
             listening = getattr(self._c, "state", None) == composer.LISTENING
             if first or not job or not self._speech_ok or listening or sp["state"] not in ("running", "done"):
                 return  # a job already there on the first view is an old reading
+            if turn is not None:
+                self._first_job = (job, turn)
             self._play("new_job", job)
         if job and job == self._player.job_id:
             if sp["state"] not in ("running", "done"):
@@ -1746,12 +1820,17 @@ class FaceView(QObject):
         prev = self._answer_id
         self._await_turn = None  # one reply row per turn: it triggers once
         self._set_answer(rid)
+        # FIRSTANSWIRE1FIX: the view that shows the reply is newer than every request accepted before the turn was sent,
+        # so only later ones can be unseen (a job that a newer one replaced between two views never shows)
+        self._speak_due = min(self._speak_due, self._speak_since)
         if self._c.mode == "sesli" and self._link == "ok" and self._c.state != composer.LISTENING and self.speechAvailable:
             # A1: a row that is no JARVIS answer (a failure reply) is skipped silently, no refusal the user never caused
             # F5: exactly one row, so the failed check and port._phone_entry below judge the same row
             if len(hit) != 1 or hit[0].failed is not False or type(port.validate({"name": "speak_request", "entry_id": rid}, vm)) is not port.Command:
                 return None
+            alone = self._speak_due == 0  # else the next new job can be a hand request's: the turn gets no sound number
             out = self.speakEntry(rid)
+            self._first_next = turn if out is None and alone else None
             # F4: a JARVIS row in this snapshot the service no longer shows (a page command was newer): keep the turn
             if getattr(out, "reason", None) == "unknown_entry" and port._phone_entry(rid, vm):
                 self._await_turn, self._auto_stale = turn, vm
@@ -1770,6 +1849,7 @@ class FaceView(QObject):
         if type(checked) is port.Refusal:
             return self._refuse(checked.reason)
         self._speak_n += 1
+        self._first_next = None  # reading aloud by hand is not a turn's first sound; _auto sets its own turn after this
         return self._send(d)
 
     @Property(int, notify=newerChanged)

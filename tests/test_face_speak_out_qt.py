@@ -428,5 +428,70 @@ class StaticTest(unittest.TestCase):
         self.assertEqual((player.chunk_ready("a", 0), player.stop()), (sp.PLAYING, sp.STOPPED))
 
 
+class ActiveStampTest(unittest.TestCase):
+    """FIRSTANSWIRE1: on_active says the device started on a chunk that still plays, and nothing else."""
+
+    def rig(self, on_active):
+        factory, queue, done = FakeFactory(), [], []
+        out = so.QtOutput(lambda j, i: wav(), lambda j, i: done.append((j, i)), factory=factory, post=queue.append,
+                          on_active=on_active)
+        self.assertEqual(out.play("a", 0), "playing")
+        return out, factory, queue, done
+
+    def fire(self, sink, queue, word):
+        sink.on_state(word)
+        while queue:
+            queue.pop(0)()
+
+    def test_late_active_of_stopped_sink_ignored(self):
+        seen = []
+        out, factory, queue, done = self.rig(lambda j, i: seen.append((j, i)))
+        old = factory.sinks[0]
+        out.stop()
+        self.fire(old, queue, "active")
+        self.assertEqual(seen, [])  # stopped
+        self.assertEqual(out.play("b", 1), "playing")
+        self.fire(old, queue, "active")
+        self.assertEqual(seen, [])  # replaced: the old sink's word is not the new chunk's start
+        self.fire(factory.sinks[-1], queue, "active")
+        self.assertEqual(seen, [("b", 1)])
+        self.assertEqual(done, [])  # active never ends a chunk
+
+    def test_another_word_is_no_start(self):
+        seen = []
+        _, factory, queue, done = self.rig(lambda j, i: seen.append((j, i)))
+        for word in ("other", "idle"):
+            self.fire(factory.sinks[0], queue, word)
+        self.assertEqual((seen, done), ([], [("a", 0)]))
+
+    def test_a_raising_on_active_never_disturbs_the_playback(self):
+        def boom(job, index):
+            raise RuntimeError("boom")
+        _, factory, queue, done = self.rig(boom)
+        self.fire(factory.sinks[0], queue, "active")
+        self.fire(factory.sinks[0], queue, "idle")
+        self.assertEqual(done, [("a", 0)])
+
+    def test_only_the_active_state_is_a_start(self):
+        words = []
+        error = SimpleNamespace(name=FAKE_QAUDIO.Error.NoError.name)
+        for name in ("ActiveState", "SuspendedState", "StoppedState", "IdleState"):
+            state = SimpleNamespace(name=name)
+            sink = so._QtSink(SimpleNamespace(state=lambda s=state: s, error=lambda: error), None, FAKE_QAUDIO)
+            sink._on_state = words.append
+            sink._changed()  # what Qt calls on every state change
+        self.assertEqual(words, ["active", "other", "other", "idle"])
+
+    def test_a_sink_that_fails_on_the_second_look_is_no_start(self):
+        def states():
+            yield SimpleNamespace(name="ActiveState")
+            raise RuntimeError("deleted")
+        look, words = states(), []
+        sink = so._QtSink(SimpleNamespace(state=lambda: next(look)), None, FAKE_QAUDIO)
+        sink._on_state = words.append
+        sink._changed()
+        self.assertEqual(words, ["other"])
+
+
 if __name__ == "__main__":
     unittest.main()

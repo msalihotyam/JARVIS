@@ -81,7 +81,15 @@ class _QtSink:
         self._sink.start(self._buffer)
 
     def _changed(self):
-        self._on_state(self._now())
+        word = self._now()
+        # FIRSTANSWIRE1: _now() also calls a suspended or cleanly stopped sink "active"; that is no device start
+        self._on_state("other" if word == "active" and not self._started() else word)
+
+    def _started(self):
+        try:
+            return self._sink.state().name == self._audio.State.ActiveState.name
+        except Exception:
+            return False
 
     def _now(self):
         try:
@@ -132,9 +140,11 @@ def _qt_post(fn):
 
 
 class QtOutput:
-    """The Player's adapter: source(job_id, index) -> bytes, on_done(job_id, index), on_error(job_id, index, Refused)."""
+    """The Player's adapter: source(job_id, index) -> bytes, on_done(job_id, index), on_error(job_id, index, Refused),
+    on_active(job_id, index): the audio device started on that chunk (not proof that sound was heard)."""
 
-    def __init__(self, source, on_done, on_error=None, factory=None, post=None):
+    def __init__(self, source, on_done, on_error=None, factory=None, post=None, on_active=None):
+        self._on_active = on_active
         self._source, self._on_done, self._on_error = source, on_done, on_error
         self._factory, self._post = factory or _qt_factory, post or _qt_post
         self._sink, self._playing, self._gen = None, None, 0
@@ -171,8 +181,12 @@ class QtOutput:
         return "stopped"
 
     def _state(self, gen, word):
-        if gen != self._gen or self._playing is None or word not in ("idle", "error"):
-            return  # late: stopped, replaced or still playing
+        if gen != self._gen or self._playing is None:
+            return  # late: stopped or replaced
+        if word == "active" and self._on_active is not None:
+            _call(self._on_active, *self._playing)
+        if word not in ("idle", "error"):
+            return  # still playing
         (job_id, index), sink = self._playing, self._sink
         self.stop()  # clear first: on_done plays the next chunk from inside this slot
         if word == "idle":

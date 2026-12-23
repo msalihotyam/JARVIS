@@ -9,12 +9,17 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import io
+import json
 import os
 import re
 import subprocess  # nosec B404 - runs this repo's own `python -m jarvis.face.shell --check`
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
@@ -27,7 +32,9 @@ from PySide6.QtTest import QTest  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
+from jarvis import run_registry  # noqa: E402
 from jarvis.face import shell  # noqa: E402
+from jarvis.first_answer import FirstAnswer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FACE = ROOT / "jarvis" / "face"
@@ -188,6 +195,7 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "jarvis.face.ui_gc": {"jarvis.face.ui_gc"},  # UIGC1: the collector on the UI thread only
                     "jarvis.face.launch": {"jarvis.face.launch"},
                     "jarvis.face.tray": {"jarvis.face.tray"},  # WINTRAY2: lazy, real-app gate only
+                    "jarvis.first_answer": {"jarvis.first_answer"},  # FIRSTANSWIRE1: the first-answer clock (lazy)
                     "jarvis.run_registry": {"jarvis.run_registry"}}  # WINCLOSE2: the shell identity record (lazy)
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
 SHELL_PY_LAZY = ("jarvis.face", {"local_service"})
@@ -1132,6 +1140,207 @@ class StartTests(unittest.TestCase):
                               capture_output=True, text=True, timeout=120, check=False)
         self.assertEqual(0, done.returncode, done.stderr)
         self.assertNotRegex(done.stderr, r"\.qml:\d|QML|Binding loop")
+
+
+class FirstLogTests(unittest.TestCase):
+    """FIRSTANSWIRE1: numbers only, into the one file --first-log names; no flag, no file."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name).resolve()
+        self.path = self.dir / "first.json"
+        self.t = 0
+
+    def log(self):
+        return shell.FirstLog(FirstAnswer(), lambda: self.t, self.path)
+
+    def started(self, argv):
+        """main(argv) up to build, on temp state only: (exit code or None, build's first=, stderr)."""
+        class Stop(Exception):
+            pass
+        store = mock.Mock()
+        store.load.return_value = shell.connect.keystore.Refusal("no key")
+        store.load_address.return_value = None
+        err, code = io.StringIO(), None
+        with mock.patch.object(shell, "SAMPLE_LOCK", self.dir / "locks" / "s.lock"), \
+                mock.patch.object(shell, "SERVICE_OFF_SCREEN", False), \
+                mock.patch.object(shell.connect.keystore, "default", return_value=store), \
+                mock.patch.object(run_registry, "register", return_value=run_registry.Ok("")), \
+                mock.patch.object(shell, "_REAL_APP", type("NoApp", (), {})), \
+                mock.patch.object(shell, "build", side_effect=Stop) as build, contextlib.redirect_stderr(err):
+            try:
+                code = shell.main(argv)
+            except Stop:
+                pass
+        return code, build.call_args.kwargs["first"] if build.called else "not built", err.getvalue()
+
+    def test_no_path_writes_nothing(self):
+        with mock.patch.object(shell, "FirstLog", side_effect=AssertionError("recorder without a path")):
+            self.assertEqual(self.started(["--sample"])[:2], (None, None))
+        self.assertEqual([p for p in self.dir.rglob("*") if p.is_file() and p.suffix != ".lock"], [])
+        code, first, _ = self.started(["--sample", "--first-log", str(self.path)])  # control: the flag does record
+        self.assertIsNone(code)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "[]")  # claimed at start, no number yet
+        first.sent("t", 0)
+        first.text_shown("t", 7_000_000)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [{"text_ms": 7, "sound_ms": None}])
+
+    def test_row_has_no_message_text(self):
+        log = self.log()
+        self.assertIsNone(log.sent("in:pc:gizli-soru", 0))
+        self.assertIsNone(log.sent("in:pc:gizli-iki", 0))
+        self.assertEqual(log.text_shown("in:pc:gizli-soru", 1_500_000_000), 1500)
+        self.assertEqual(log.sound_started("in:pc:gizli-soru", 2_000_000_000), 2000)
+        raw = self.path.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(raw), [{"text_ms": 1500, "sound_ms": 2000}, {"text_ms": None, "sound_ms": None}])
+        self.assertRegex(raw, r'\A[\[\]{}:, 0-9]*(?:(?:"text_ms"|"sound_ms"|null)[\[\]{}:, 0-9]*)*\Z')
+        self.assertEqual([p.name for p in self.dir.iterdir()], ["first.json"])  # no temp file stays
+
+    def test_the_file_keeps_the_last_fifty_turns(self):
+        log = self.log()
+        for i in range(53):
+            log.sent(f"t{i}", 0)
+            log.text_shown(f"t{i}", i * 1_000_000)
+        rows = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual([r["text_ms"] for r in rows], list(range(3, 53)))
+
+    def test_a_refused_stamp_writes_nothing(self):
+        log = self.log()
+        log.sent("t", 0)
+        self.assertEqual(log.text_shown("t", 5_000_000), 5)
+        self.path.unlink()
+        self.assertEqual(log.text_shown("t", 6_000_000).reason, "already_stamped")
+        self.assertEqual(log.sound_started("x", 6_000_000).reason, "unknown_turn")
+        self.assertFalse(self.path.exists())
+
+    def test_a_cancelled_last_turn_leaves_no_row_in_the_file(self):
+        log = self.log()
+        log.sent("a", 0)
+        log.sent("b", 0)
+        log.text_shown("a", 5_000_000)
+        self.assertEqual(len(json.loads(self.path.read_text(encoding="utf-8"))), 2)
+        self.assertIsNone(log.cancel("b"))
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [{"text_ms": 5, "sound_ms": None}])
+        self.path.unlink()
+        self.assertEqual(log.cancel("b").reason, "unknown_turn")
+        self.assertFalse(self.path.exists())  # a refused cancel writes nothing
+
+    def test_a_log_name_near_the_length_cap_is_still_saved(self):
+        self.path = Path("\\\\?\\" + str(self.dir / ("a" * 250 + ".json")))  # 255: NTFS's cap; the prefix lifts MAX_PATH
+        log = self.log()
+        log.sent("t", 0)
+        self.assertEqual(log.text_shown("t", 5_000_000), 5)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [{"text_ms": 5, "sound_ms": None}])
+        self.assertEqual([p.name for p in self.dir.iterdir()], [self.path.name])
+
+    def test_a_failed_write_never_raises_and_its_left_temp_file_is_replaced(self):
+        log = self.log()
+        log.sent("t", 0)
+        with mock.patch.object(Path, "replace", side_effect=PermissionError("held")):
+            self.assertEqual(log.text_shown("t", 5_000_000), 5)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "[]")
+        self.assertEqual(log.sound_started("t", 6_000_000), 6)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [{"text_ms": 5, "sound_ms": 6}])
+        self.assertEqual([p.name for p in self.dir.iterdir()], ["first.json"])
+
+    def test_another_programs_temp_file_is_left_alone(self):
+        log = self.log()
+        log.sent("t", 0)
+        other = self.path.with_name("first.json.tmp")
+        other.write_text("theirs", encoding="utf-8")
+        self.assertEqual(log.text_shown("t", 5_000_000), 5)
+        self.assertEqual(other.read_text(encoding="utf-8"), "theirs")
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [{"text_ms": 5, "sound_ms": None}])
+
+    def test_two_recorders_never_share_a_temp_name(self):
+        names = []
+        with mock.patch.object(Path, "replace", lambda tmp, to: names.append(tmp.name)):
+            for name in ("a", "b"):
+                self.path = self.dir / name / "first.json"
+                self.path.parent.mkdir()
+                log = self.log()
+                log.sent("t", 0)
+                log.text_shown("t", 5_000_000)
+        self.assertEqual(len(set(names)), 2)
+
+    def test_a_file_that_appears_after_the_check_is_not_replaced(self):
+        def taken(raw):
+            self.path.write_text("theirs", encoding="utf-8")  # another program, between the check and the claim
+            return self.path
+        with mock.patch.object(shell, "first_log_path", side_effect=taken):
+            code, first, err = self.started(["--sample", "--first-log", str(self.path)])
+        self.assertEqual((code, first), (None, None))  # the window still opens
+        self.assertIn("nothing is recorded", err)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "theirs")
+
+    def test_a_second_window_on_the_same_path_records_nothing_and_says_so(self):
+        argv = ["--sample", "--first-log", str(self.path)]
+        _, first, err = self.started(argv)
+        self.assertNotIn("nothing is recorded", err)
+        first.sent("t", 0)
+        first.text_shown("t", 0)
+        before = self.path.read_text(encoding="utf-8")
+        code, second, err = self.started(argv)
+        self.assertEqual((code, second), (None, None))
+        self.assertIn("nothing is recorded", err)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), before)
+
+    def test_a_lost_answer_is_explained_on_stderr_and_not_in_the_file(self):
+        log, err = self.log(), io.StringIO()
+        with contextlib.redirect_stderr(err):
+            log.lost()
+        self.assertIn("first sounds are no longer recorded", err.getvalue())
+        self.assertEqual(err.getvalue().count("\n"), 1)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "[]")
+
+    def test_refused_paths(self):
+        root, home = self.dir / "root", self.dir / "home"
+        for d in (root / "data", home / ".jarvis"):
+            d.mkdir(parents=True)
+        def ask(raw):
+            return shell.first_log_path(raw, root, home)
+        self.assertEqual(ask(str(self.path)), self.path)
+        for raw in ("", "--sample", "first.json", "C:first.json", None, 5, b"C:/x.json", str(root / "f.json"),
+                    str(root / "data" / "f.json"), str(home / ".jarvis" / "f.json"), str(self.path) + ":ads",
+                    "\\\\host\\share\\f.json", str(self.dir / "missing" / "f.json"), "C:/a\x00b.json"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(ask(raw))
+        self.path.write_text("mine", encoding="utf-8")
+        self.assertEqual(ask(str(self.path)), self.path)  # occupied: the exclusive create at start refuses it
+        for error in (OSError("disk"), ValueError("bad"), RuntimeError("no home")):
+            with mock.patch.object(shell, "_pick", side_effect=error):
+                self.assertIsNone(ask(str(self.dir / "g.json")))
+        real = Path.open
+        def denied(path, *args, **kwargs):
+            if path == self.dir / "g.json":
+                raise PermissionError("denied")
+            return real(path, *args, **kwargs)
+        with mock.patch.object(Path, "open", denied):
+            self.assertEqual(self.started(["--sample", "--first-log", str(self.dir / "g.json")])[:2], (None, None))
+
+    def test_main_refuses_a_bad_path_before_any_window(self):
+        for argv in (["--first-log"], ["--first-log", "first.json"], ["--first-log", "--sample"],
+                     ["--first-log", str(shell.ROOT / "data" / "f.json")]):
+            with self.subTest(argv=argv):
+                code, first, err = self.started(argv)
+                self.assertEqual((code, first), (2, "not built"))
+                self.assertIn("--first-log", err)
+
+    def test_a_pack_without_the_clock_starts_and_says_so(self):
+        with mock.patch.dict(sys.modules, {"jarvis.first_answer": None}):
+            code, first, err = self.started(["--sample", "--first-log", str(self.path)])
+        self.assertEqual((code, first), (None, None))
+        self.assertIn("nothing is recorded", err)
+        self.assertFalse(self.path.exists())  # no recorder, no claimed file
+
+    def test_build_hands_the_recorder_to_the_window(self):
+        class Stop(Exception):
+            pass
+        first = object()
+        with mock.patch.object(shell.view, "FaceView", side_effect=Stop) as made, self.assertRaises(Stop):
+            shell.build(None, shell.sample_service(), lambda: 0.0, None, first=first)
+        self.assertIs(made.call_args.kwargs["first"], first)
 
 
 if __name__ == "__main__":

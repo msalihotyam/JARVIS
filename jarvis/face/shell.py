@@ -4,6 +4,7 @@ python -m jarvis.face.shell            reader on the paired server, else LocalSe
 python -m jarvis.face.shell --sample   reader on sample data ("örnek veri") only on request
 python -m jarvis.face.shell --check    load once offscreen-safe and exit 0
 python -m jarvis.face.shell --shots D  write ring.png, reader.png, full.png from sample data into D
+python -m jarvis.face.shell --first-log F  also write first text / first sound times (ms only) to the new file F
 """
 from __future__ import annotations
 
@@ -144,6 +145,59 @@ class FileStore:
             pass
 
 
+class FirstLog:
+    """FIRSTANSWIRE1: the window's recorder: a first_answer clock plus the explicit file its numbers go to.
+    The file is a JSON list of {"text_ms", "sound_ms"} (whole ms or null), oldest first; no ids, no text.
+    The exclusive create here claims the file: an OSError when the path is taken or cannot be written."""
+
+    def __init__(self, clock, ns, path):
+        with path.open("x", encoding="utf-8") as f:
+            f.write("[]")
+        self._clock, self.now, self._path = clock, ns, path
+        # this recorder's own name (process id, start time, object), so only its own file is ever removed;
+        # without the log's name in it, which may already be as long as a name can be
+        self._tmp = path.with_name(f"{QApplication.applicationPid():x}-{time.time_ns():x}-{id(self):x}.tmp")
+        self.sent = clock.sent
+
+    def text_shown(self, turn, at):
+        return self._save(self._clock.text_shown(turn, at))
+
+    def sound_started(self, turn, at):
+        return self._save(self._clock.sound_started(turn, at))
+
+    def cancel(self, turn):
+        return self._save(self._clock.cancel(turn))   # the turn's row leaves the file too
+
+    def lost(self):
+        """The window calls this once, when it stops stamping first sounds; the file holds numbers only."""
+        print("--first-log: the answer to a speak request was lost, so first sounds are no longer recorded "
+              "until the window is opened again", file=sys.stderr)
+
+    def _save(self, ms):
+        if ms is not None and type(ms) is not int:
+            return ms   # refused: nothing changed (None is a done cancel)
+        try:
+            self._tmp.unlink(missing_ok=True)   # left by a failed replace
+            with self._tmp.open("x", encoding="utf-8") as f:
+                f.write(json.dumps([{"text_ms": r.text_ms, "sound_ms": r.sound_ms} for r in self._clock.rows()]))
+            self._tmp.replace(self._path)
+        except OSError:
+            pass   # the next save writes all rows again
+        return ms
+
+
+def first_log_path(raw, root=ROOT, home=None):
+    """--first-log's file, or None when refused: _pick's rules and an existing folder.
+    FirstLog's exclusive create decides whether the place is free: a check here could be outdated by then."""
+    try:
+        path = _pick(raw, root, home)
+        if type(path) is str or not path.parent.is_dir():
+            return None
+        return path
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def sample_service():
     rows = (
         view.port.Row("s1", "text", "Salih", "", "Bugünkü işleri özetler misin?", "09:24"),
@@ -193,7 +247,7 @@ class _Stamp:
         return time.strftime(fmt, time.localtime(self.seconds))
 
 
-def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start=None, wall=None):
+def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start=None, wall=None, first=None):
     """Load FaceWindow with ONE FaceView as the "face" context object; return (window, face)."""
     live = work_areas is None or scale is None
     if live:
@@ -204,7 +258,7 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
         stamp = wall or time.time
         shooter = shot_attach.ShotAttach(lambda: shot_attach.screen_of(win)(), lambda: win.hide(), lambda: win.show(),
                                          None, service, lambda: _Stamp(stamp()))
-    face = view.FaceView(service, clock, engine, shooter=shooter, wall=wall)
+    face = view.FaceView(service, clock, engine, shooter=shooter, wall=wall, first=first)
     engine.rootContext().setContextProperty("face", face)
     face.setExporter(export_file)                       # FACEEXPORT1: refused unless local or loopback
     face.setFileAttacher(attach_file)                   # FILEATT1: off unless local or loopback with an uploader
@@ -664,6 +718,12 @@ def main(argv=None) -> int:
             print("--shots: save failed", file=sys.stderr)
             return 1
         return 0
+    log = first = None
+    if "--first-log" in argv:                           # FIRSTANSWIRE1: no flag, no measuring and no file
+        log = first_log_path("".join(argv[argv.index("--first-log") + 1:][:1]))
+        if log is None:
+            print("--first-log: refused path", file=sys.stderr)
+            return 2
     instance = None
     root = ROOT
     if isinstance(app, _REAL_APP):   # WINTRAY2: a stubbed app (tests) owns no lock, note or tray
@@ -720,8 +780,17 @@ def main(argv=None) -> int:
             print(f"run_registry: {registered.reason}", file=sys.stderr)
         else:
             recorded = True
+    if log is not None:
+        try:
+            import jarvis.first_answer as first_answer  # FIRSTANSWIRE1: lazy; the client-only face pack ships without it
+            first = FirstLog(first_answer.FirstAnswer(), time.monotonic_ns, log)
+        except ImportError:
+            print("--first-log: jarvis.first_answer is missing, nothing is recorded", file=sys.stderr)
+        except OSError:
+            print("--first-log: the file already exists or cannot be created, nothing is recorded", file=sys.stderr)
     win, _face = build(engine, choice.service, time.monotonic,
-                       FileStore(ROOT / "talk" / "state" / "ring.json"), sample=choice.mode == "sample", wall=time.time)
+                       FileStore(ROOT / "talk" / "state" / "ring.json"), sample=choice.mode == "sample", wall=time.time,
+                       first=first)
     win.setProperty("connectMode", choice.mode)
     win.setProperty("connectAddress", choice.address)
     if _face is not None:                               # build always returns a face; a stubbed build may not
