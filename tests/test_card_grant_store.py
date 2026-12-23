@@ -48,6 +48,19 @@ def restart():
     card_grant_store._SEEN.clear()
 
 
+def marks(*records):
+    return card_grant_store._marks([lines(record) for record in records])[1:]
+
+
+def link_folder(target, link):
+    """A link to a folder that needs no extra rights."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
 class _Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -65,9 +78,9 @@ class _Base(unittest.TestCase):
         return mock.patch.object(os, "lstat", side_effect=lambda p, **kw: st if str(p) == str(self.path)
                                  else real(p, **kw))
 
-    def fstat_says(self, **change):
-        """os.fstat with these fields changed for the ledger, the truth for every other file."""
-        real, ino = os.fstat, os.stat(self.path).st_ino
+    def fstat_says(self, path=None, **change):
+        """os.fstat with these fields changed for the ledger (or this path), the truth for every other file."""
+        real, ino = os.fstat, os.stat(path or self.path).st_ino
 
         def fake(fd):
             st = real(fd)
@@ -269,6 +282,41 @@ class PathTest(_Base):
                 self.assertEqual(load(self.path), Refused("not_plain_file"))
         self.assertEqual([p.name for p in target.rglob("*")], ["sub"])
 
+    def test_ledger_named_lock_refused(self):
+        self.put(issued())
+        before = self.lock.read_bytes()
+        no = mock.Mock(side_effect=AssertionError("touched"))
+        for name in ("ledger.jsonl.lock", "LEDGER.JSONL.LOCK", "x.Lock", "ledger.jsonl.lock.lock"):
+            with (self.subTest(name=name), mock.patch.object(os, "open", no), mock.patch.object(os, "lstat", no),
+                  mock.patch.object(os.path, "realpath", no)):
+                self.assertEqual(load(self.root / name), Refused("bad_path"))
+                self.assertEqual(commit(self.root / name, issued(2)), Refused("bad_path"))
+        self.assertEqual(self.lock.read_bytes(), before)
+        self.path = self.root / "ledger.lock.jsonl"  # only the ending counts
+        self.put(issued())
+
+    def test_linked_parent_refused_before_realpath(self):
+        target, link = self.root / "target", self.root / "link"
+        (target / "sub").mkdir(parents=True)
+        link_folder(target, link)
+        self.addCleanup(os.rmdir if os.name == "nt" else os.unlink, link)
+        for folder in (link, link / "sub", self.root / "none" / ".." / "link"):
+            path = folder / "ledger.jsonl"
+            with (self.subTest(folder=str(folder)),
+                  mock.patch.object(os.path, "realpath", side_effect=AssertionError("followed"))):
+                self.assertEqual(load(path), Refused("not_plain_file"))
+                self.assertEqual(commit(path, issued()), Refused("not_plain_file"))
+        self.assertEqual([p.name for p in target.rglob("*")], ["sub"])
+
+    def test_only_a_reparse_point_that_stands_for_another_name_is_a_link(self):
+        folder = os.lstat(self.root).st_mode
+        for want, st in ((True, SimpleNamespace(st_mode=folder, st_reparse_tag=0xA0000003)),  # junction, mount point
+                         (True, SimpleNamespace(st_mode=0o120777)),  # symlink
+                         (False, SimpleNamespace(st_mode=folder, st_reparse_tag=0x9000001A)),  # a synced folder
+                         (False, SimpleNamespace(st_mode=folder))):
+            with self.subTest(st=st):
+                self.assertIs(card_grant_store._link(st), want)
+
     def test_a_missing_folder_is_not_created(self):
         self.path = self.root / "none" / "ledger.jsonl"
         self.assertEqual(commit(self.path, issued()), Refused("write_failed"))
@@ -352,6 +400,20 @@ class FileTest(_Base):
         self.opened_as(st_nlink=2)
         self.opened_as(st_file_attributes=card_grant_store._REPARSE)
 
+    def test_same_needs_plain_time(self):
+        """The identity alone is not enough: the file must be plain at the time it is looked at again."""
+        self.put(issued())
+        seen = os.lstat(self.path)
+        self.assertTrue(card_grant_store._same(seen, seen))
+        for change in ({"st_nlink": 2}, {"st_file_attributes": card_grant_store._REPARSE},
+                       {"st_mode": os.lstat(self.root).st_mode}):
+            for path in (self.path, self.lock):
+                with self.subTest(path=path.name, **change), self.fstat_says(path, **change):
+                    fd = os.open(path, os.O_RDONLY)
+                    self.addCleanup(os.close, fd)
+                    self.assertFalse(card_grant_store._same(os.lstat(path), os.fstat(fd)))
+                    self.refuses("not_plain_file")
+
     def test_the_same_inode_on_another_device_is_refused(self):
         self.put(issued())
         self.opened_as(st_dev=os.lstat(self.path).st_dev + 1)
@@ -428,6 +490,73 @@ class MarkTest(_Base):
                 self.refuses("corrupt_log")
         self.lock.write_bytes(good)
         self.assertEqual(self.states(), ["issued"])
+
+    def test_torn_mark_write_keeps_old_mark(self):
+        real = os.write
+        records = (issued(1), issued(2), issued(3), consumed(1))
+        for before in (1, 2, 3):  # the slot written next: absent, then holding an older mark
+            for cut in (0, 1, 8, 9, 40, 73):
+                with self.subTest(before=before, cut=cut):
+                    self.path = self.root / f"{before}-{cut}.jsonl"
+                    self.put(*records[:before])
+                    with mock.patch.object(os, "write", side_effect=lambda fd, data, n=cut: real(fd, data[:n])):
+                        self.assertEqual(commit(self.path, records[before]), Refused("unknown"))
+                    self.assertIn(marks(*records[:before])[-1], self.lock.read_bytes())
+                    restart()
+                    self.assertEqual(len(self.states()), min(before + 1, 3))  # the line landed and counts
+                    self.assertIn(marks(*records[:before + 1])[-1], self.lock.read_bytes())
+                    self.put(issued(5))
+
+    def test_a_cut_write_that_left_nuls_keeps_the_old_mark(self):
+        self.put(issued(1), issued(2))
+        one, two = marks(issued(1), issued(2))
+        for torn in (b"\0" * 74, two[:20] + b"\0" * 54):
+            for whole in (torn + two, two + torn):
+                with self.subTest(whole=whole):
+                    self.lock.write_bytes(whole)
+                    restart()
+                    self.assertEqual(self.states(), ["issued"] * 2)
+
+    def test_a_slot_that_no_cut_write_leaves_is_refused(self):
+        self.put(issued(1), issued(2))
+        one, two = marks(issued(1), issued(2))
+        longer, other = marks(issued(1), issued(2), issued(3))[-1], marks(issued(1), consumed(1))[-1]
+        for name, slot in {"longer": longer, "other line": other, "junk": b"x" * 74, "short junk": b"x",
+                           "junk after a start": two[:20] + b"x" * 54, "junk after nuls": b"\0" * 73 + b"x"}.items():
+            for whole in (two + slot, slot.ljust(74, b"x") + two):
+                with self.subTest(slot=name, whole=whole):
+                    self.lock.write_bytes(whole)
+                    restart()
+                    self.refuses("corrupt_log")
+        for more in (b"\0", b"x", one):
+            with self.subTest(more=more):
+                self.lock.write_bytes(one + two + more)
+                restart()
+                self.refuses("corrupt_log")
+
+    def test_no_write_goes_over_the_newest_mark(self):
+        records = (issued(1), issued(2), issued(3), issued(4))
+        m = marks(*records)
+        for record, want in zip(records, (m[0], m[0] + m[1], m[2] + m[1], m[2] + m[3]), strict=True):
+            self.put(record)
+            self.assertEqual(self.lock.read_bytes(), want)
+
+    def test_a_write_after_a_repaired_mark_goes_to_the_other_slot(self):
+        records = (issued(1), issued(2), issued(3))
+        m = marks(*records)
+        self.put(records[0])
+        with open(self.path, "ab") as fh:
+            fh.write(lines(records[1]))
+        restart()
+        self.put(records[2])
+        self.assertEqual(self.lock.read_bytes(), m[2] + m[1])
+
+    def test_a_lock_file_with_one_mark_is_still_read(self):
+        self.put(issued(1), issued(2))
+        self.lock.write_bytes(marks(issued(1), issued(2))[-1])  # as written before there were two slots
+        restart()
+        self.put(issued(3))
+        self.assertEqual(self.states(), ["issued"] * 3)
 
     def test_a_line_past_the_mark_counts_and_moves_the_mark(self):
         self.put(issued())
@@ -598,6 +727,20 @@ class LockTest(_Base):
         self.assertEqual(seen, ["held"] * 5)
         probe()
         self.assertEqual(seen[-1], "free")
+
+    def test_dangling_link_at_lock_refused(self):
+        away = self.root / "away"
+        away.mkdir()
+        target = away / "made"
+        try:
+            os.symlink(target, self.lock)
+        except OSError:  # no right to make one: a junction whose target is gone
+            target.mkdir()
+            link_folder(target, self.lock)
+            target.rmdir()
+        self.refuses("not_plain_file")
+        self.assertEqual(os.listdir(away), [])
+        self.assertEqual(sorted(os.listdir(self.root)), ["away", "ledger.jsonl.lock"])
 
     def test_a_lock_file_with_a_second_name_is_never_written(self):
         other = self.root / "other"

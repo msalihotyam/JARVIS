@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_card_grant_store.FileTest": 1.0, "tests.test_card_grant_store.LockTest": 4.0, "tests.test_card_grant_store.MarkTest": 3.0, "tests.test_card_grant_store.PathTest": 0.5}}

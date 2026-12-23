@@ -6,9 +6,11 @@ card_grant.rebuild with the new record on the end and only then appends and fsyn
 file: a ledger that cannot be read in full cannot prove that a grant is unspent.
 
 "<ledger>.lock" is locked over that whole step, so one process at a time reads and writes. It also holds the mark:
-how many lines were seen and a hash over them, so a ledger that lost lines is refused. Never delete, empty or restore
-it: a new process cannot tell when both files were changed, so an older copy of both reads as whole and a grant spent
-since then reads as unspent.
+how many lines were seen and a hash over them, so a ledger that lost lines is refused. The mark has two slots and a
+write goes to the one without the newest mark, so a write cut short leaves the older mark to read; only the very first
+mark has no older one. Never delete, empty or restore the lock file: a new process cannot tell when both files were
+changed, so an older copy of both reads as whole and a grant spent since then reads as unspent. A name ending in
+".lock" is no ledger: it could be the lock of another one.
 """
 
 import contextlib
@@ -19,6 +21,7 @@ import re
 import stat
 import threading
 import time
+from pathlib import Path
 
 from jarvis import card_grant
 from jarvis.card_grant import Refused
@@ -26,9 +29,11 @@ from jarvis.card_grant import Refused
 # shortcut: no rotation, a full ledger refuses new records; add a new file per period when 1 MiB gets close
 MAX_BYTES = 1024 * 1024
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_SURROGATE = 0x20000000  # the reparse tag bit of a name that stands for another one: symlink, junction, mount point
 _FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
 _LOCK = threading.Lock()  # taken inside the file lock
 _WAIT_S = 5.0
+_SLOT = 74  # bytes of one mark
 _SEEN = {}  # path -> the last mark this process made durable; outlives a deleted lock file
 
 
@@ -72,7 +77,7 @@ def commit(path, record):
                 got = _load(path, fd)
                 if type(got) is Refused:
                     return got
-                records, raw, seen, _ = got
+                records, raw, seen, _, at = got
                 book = card_grant.rebuild([*records, record])  # the compare: a spent grant is already_consumed here
                 if type(book) is Refused:
                     return book
@@ -83,7 +88,7 @@ def commit(path, record):
                 done = _append(path, data, len(raw), seen)
                 if done is not True:
                     return done
-                return True if _save(path, fd, mark) else Refused("unknown")
+                return True if _save(path, fd, mark, at) else Refused("unknown")
     except Exception:
         return Refused("internal_error")
 
@@ -100,13 +105,17 @@ def _path(path):
         ok = re.fullmatch(r"[A-Za-z]:[\\/][^:]*[^:. \\/]", path)
     else:
         ok = os.path.isabs(path) and not path.startswith("//")
-    if not ok:
+    if not ok or os.path.normpath(path).lower().endswith(".lock"):
         return Refused("bad_path")
     try:
+        for name in (*reversed(Path(path).parents), path):  # from the root down, before realpath follows a link
+            with contextlib.suppress(FileNotFoundError):
+                if _link(os.lstat(name)):
+                    return Refused("not_plain_file")
         real = os.path.realpath(path)
     except (OSError, ValueError):
         return Refused("unreadable")
-    if os.path.normcase(real) != os.path.normcase(os.path.normpath(path)):  # a link in any component
+    if os.path.normcase(real) != os.path.normcase(os.path.normpath(path)):  # a second spelling
         return Refused("not_plain_file")
     return real
 
@@ -123,8 +132,11 @@ def _os_lock(fd, unlock=False):
 
 
 def _open_lock(path, create):
-    """An fd on the lock file; None when it may not be created and there is no ledger either."""
+    """An fd on the lock file; None when it may not be created and there is no ledger either; Refused for a link."""
     lock, flags = path + ".lock", os.O_RDWR | _FLAGS
+    with contextlib.suppress(FileNotFoundError):  # before any open: on Windows a create follows a dangling link
+        if not _plain(os.lstat(lock)):
+            return Refused("not_plain_file")
     try:
         return os.open(lock, flags)
     except FileNotFoundError:
@@ -147,8 +159,8 @@ def _take(path, create):
         return Refused("write_failed")
     except (OSError, ValueError):
         return Refused("unreadable")
-    if fd is None:
-        return None
+    if type(fd) is not int:
+        return fd
     why = "unreadable"
     try:
         if not _same(os.lstat(path + ".lock"), os.fstat(fd)):
@@ -187,6 +199,10 @@ def _locked(path, create):
                     os.close(fd)
 
 
+def _link(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_reparse_tag", 0) & _SURROGATE)
+
+
 def _plain(st):
     """A regular file with one name: no link, junction or folder."""
     return (stat.S_ISREG(st.st_mode) and not getattr(st, "st_file_attributes", 0) & _REPARSE
@@ -210,18 +226,30 @@ def _parse(raw):
         return None
 
 
+def _marks(lines):
+    """The mark after no line, after the first and so on: the line count and a hash chained over the lines."""
+    chain, marks = bytes(32), []
+    for n, line in enumerate((b"", *lines)):
+        if n:
+            chain = hashlib.sha256(chain + line).digest()
+        marks.append(b"%08d %s\n" % (n, chain.hex().encode()))
+    return marks
+
+
 def _mark(lines):
-    """The line count and a hash chained over the lines, always 74 bytes."""
-    chain = bytes(32)
-    for line in lines:
-        chain = hashlib.sha256(chain + line).digest()
-    return b"%08d %s\n" % (len(lines), chain.hex().encode())
+    return _marks(lines)[-1]
 
 
-def _save(path, fd, mark):
-    """True once the mark is durable in the lock file; _SEEN moves only then."""
+def _torn(slot, marks):
+    """True for what a cut write leaves: the start of one of these marks, then nothing, NULs or the mark before it."""
+    k = max(len(os.path.commonprefix([slot, mark])) for mark in marks)
+    return not slot[k:].strip(b"\0") or any(slot[k:] == mark[k:] for mark in marks)
+
+
+def _save(path, fd, mark, at):
+    """True once the mark is durable at this offset of the lock file; _SEEN moves only then."""
     try:
-        os.lseek(fd, 0, os.SEEK_SET)
+        os.lseek(fd, at, os.SEEK_SET)
         if os.write(fd, mark) != len(mark):
             return False
         os.fsync(fd)
@@ -244,7 +272,7 @@ def _sync(path, seen):
 
 
 def _load(path, fd):
-    """(records, raw, stat or None when absent, book), else Refused; the caller holds both locks."""
+    """(records, raw, stat or None when absent, book, where the next mark goes), else Refused; both locks are held."""
     seen, raw = None, b""
     try:
         seen = os.lstat(path)
@@ -271,19 +299,24 @@ def _load(path, fd):
     if type(book) is Refused:
         return Refused("corrupt_log")
     lines = raw.splitlines(keepends=True)
-    mark, mine = _mark(lines), _SEEN.get(os.path.normcase(path), b"")
+    marks, mine = _marks(lines), _SEEN.get(os.path.normcase(path), b"")
     try:
         os.lseek(fd, 0, os.SEEK_SET)
-        old = os.read(fd, len(mark) + 1)
+        old = os.read(fd, 2 * _SLOT + 1)
     except OSError:
         return Refused("unreadable")
-    for past in (old, mine):
-        if past and not (past[:8].isdigit() and past == _mark(lines[:int(past[:8])])):
-            return Refused("corrupt_log")
-    if lines and not old == mine == mark:  # what is read as spent stays spent
-        if not (old == mark or _sync(path, seen)) or not _save(path, fd, mark):
+    slots, mark = (old[:_SLOT], old[_SLOT:]), marks[-1]
+    newest = max((slot for slot in slots if slot in marks), default=b"")  # the count comes first and has a fixed width
+    if len(old) > 2 * _SLOT or old and not (newest and all(slot in marks or _torn(slot, marks) for slot in slots)):
+        return Refused("corrupt_log")
+    if mine and mine not in marks:
+        return Refused("corrupt_log")
+    at = _SLOT if newest and slots[0] == newest else 0  # never over the newest mark
+    if lines and not newest == mine == mark:  # what is read as spent stays spent
+        if not (newest == mark or _sync(path, seen)) or not _save(path, fd, mark, at):
             return Refused("write_failed")
-    return records, raw, seen, book
+        at = _SLOT - at
+    return records, raw, seen, book, at
 
 
 def _append(path, data, size, seen):
