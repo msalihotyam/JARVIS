@@ -649,7 +649,9 @@ class WorkRuns:
             if type(job_id) is not str:
                 return Refused("no_jobs")
             report = self._reports / f"{job_id}.json"
-            proc = self._spawn("run", report, ("--run", run_id, "--job", job_id))
+            # the folder correct() writes to and the file detail() reads; work_proc refuses any other pair
+            proc = self._spawn("run", report, ("--run", run_id, "--job", job_id, "--inbox", str(self._reports),
+                                               "--snapshot", str(snapshot_path(self._reports, job_id))))
             if type(proc) is Refused:
                 self._sources.end(job_id, False)
                 return proc

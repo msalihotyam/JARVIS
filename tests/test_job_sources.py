@@ -658,6 +658,25 @@ class WorkDetailTest(Base):
     def refused(self, job_id, reason, text="daha kısa yaz"):
         self.assertEqual(self.runs.correct(job_id, "c1", text), src.Refused(reason))
 
+    def test_start_names_the_inbox_and_the_snapshot_and_recover_does_not(self):
+        sent = []
+
+        def launch(argv):
+            sent.append(argv)
+            return Child()
+        runs = self.make(launch=launch)
+        job_id = self.started(runs=runs)
+        parts = ["--inbox", str(self.reports), "--snapshot", str(src.snapshot_path(self.reports, job_id))]
+        self.assertEqual(sent[0][-4:], parts)
+        self.assertEqual([a for a in sent[0] if a in ("--inbox", "--snapshot")], ["--inbox", "--snapshot"])
+        db = self.dir / "data" / "jarvis.db"  # in this test's temp folder; recover starts a child only when it exists
+        db.parent.mkdir()
+        db.write_bytes(b"not a database")
+        with mock.patch.object(runs, "_spawn", return_value=src.Refused("stop here")) as spawn:
+            runs.recover()
+        self.assertNotIn("--inbox", str(spawn.call_args_list))
+        self.assertEqual(spawn.call_args.args[0], "recover")
+
     def test_detail_never_opens_the_work_db(self):
         db = self.dir / "data" / "jarvis.db"
         db.parent.mkdir()

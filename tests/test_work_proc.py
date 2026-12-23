@@ -86,6 +86,30 @@ def child_main(argv):
     return work_proc.main(argv, drive=lambda *_a: {}, steps=lambda _core, _run: [step, step])
 
 
+def parts_child_main(argv):
+    """The child as the program starts it, so both paths come from its flags; only the provider is fake.
+
+    Step one waits on the gate file. Step two starts one worker task and keeps the findings it was given."""
+    state = Path(argv[argv.index("--state") + 1])
+
+    def step():
+        with open(state / "steps.log", "a", encoding="ascii") as f:
+            f.write("step\n")
+        wait_for((state / "gate").exists, 30.0)
+
+    def start(task):
+        (state / "findings.json").write_text(json.dumps(task), encoding="utf-8")
+        return "w1"
+
+    def steps(core, run_id):
+        def send():
+            got = core.project_drive(run_id, "s1")
+            got["worker"]("route").start(got["task"]("s1", "stage", ()))
+        return [step, send]
+    given = {"task": lambda _step, _stage, found: list(found), "worker": lambda _route: NS(start=start)}
+    return work_proc.main(argv, **{**work_proc._production(argv), "drive": lambda *_a: given, "steps": steps})
+
+
 class Tmp(unittest.TestCase):
     clock = time.time  # must share the child's real time frame: work_proc / n6_lease.release use the real now
 
@@ -97,7 +121,9 @@ class Tmp(unittest.TestCase):
         self.leases, self.report = self.root / "build" / "work_leases", self.root / "rep.json"
 
     def argv(self, mode="run", run="r", job="work_run-1", boot=BOOT, db=None):
-        got = ["--mode", mode, "--db", str(db or self.db), "--state", str(self.state),
+        folder = self.state / "work_runs"
+        parts = ["--inbox", str(folder), "--snapshot", str(folder / f"{job}.snap.json")] if mode == "run" else []
+        got = ["--mode", mode, "--db", str(db or self.db), "--state", str(self.state), *parts,
                "--lease-dir", str(self.leases), "--boot", boot, "--report", str(self.report)]
         return got + (["--run", run, "--job", job] if mode == "run" else [])
 
@@ -242,6 +268,77 @@ class ChildMainTest(Tmp):
         self.assertFalse(work_proc._report(self.report / "x.json", "done", []))  # parent is a file
 
 
+class PartsFlagsTest(Tmp):
+    """JOBFEED1: a run starts only with the inbox folder and the snapshot file that WorkRuns itself uses."""
+
+    def setUp(self):
+        super().setUp()
+        seed(self.db)
+
+    def with_flags(self, argv=None, **values):
+        """argv with the value of each named flag replaced; None takes the flag out."""
+        argv = list(argv or self.argv())
+        for name, value in values.items():
+            at = argv.index(f"--{name}")
+            argv[at:at + 2] = [] if value is None else [f"--{name}", str(value)]
+        return argv
+
+    def bad_args(self, argv):
+        ran = []
+        code = work_proc.main(argv, drive=lambda *_a: {}, steps=lambda *_a: ran.append(1) or [])
+        self.assertEqual((code, job_sources.read_work_report(self.report)), (1, {"end": "bad_args", "runs": []}))
+        self.assertEqual((ran, self.leases.exists()), ([], False))
+        self.report.unlink()
+
+    def test_neg_half_a_pair_of_flags_is_refused(self):
+        for gone in (["inbox"], ["snapshot"], ["inbox", "snapshot"]):
+            with self.subTest(gone=gone):
+                self.bad_args(self.with_flags(**dict.fromkeys(gone)))
+        folder = str(self.state / "work_runs")
+        odd = [self.with_flags(inbox=""), self.with_flags(snapshot=""), self.with_flags(snapshot="a\x00b"),
+               self.argv() + ["--inbox", folder], self.argv(mode="recover") + ["--inbox", folder],
+               self.argv() + ["--redact", "none"]]
+        each(self, odd, lambda argv: self.assertEqual(work_proc.main(argv), 2))
+        self.assertFalse(self.report.exists())
+
+    def test_neg_snapshot_path_is_never_the_ledger_or_the_lease(self):
+        for path in (self.db, self.leases / "r.json"):
+            with self.subTest(path=path.name):
+                self.bad_args(self.with_flags(snapshot=path))
+        ledger = self.state / "work_runs" / "work_run-1.snap.json"  # a ledger under the snapshot's own name
+        seed(ledger)
+        before = ledger.read_bytes()
+        same = [ledger, ledger.parent / ".." / "work_runs" / ledger.name]
+        for db in same + ([str(ledger).upper()] if os.name == "nt" else []):
+            with self.subTest(db=db):
+                self.bad_args(self.argv(db=db))
+        self.assertEqual(ledger.read_bytes(), before)
+
+    def test_neg_other_places_are_refused(self):
+        folder = self.state / "work_runs"
+        for values in ({"inbox": self.root}, {"inbox": f"{folder}{os.sep}"}, {"inbox": str(folder).upper()},
+                       {"snapshot": folder / "work_run-2.snap.json"}, {"snapshot": folder / "work_run-1.json"},
+                       {"snapshot": self.root / "work_run-1.snap.json"}, {"snapshot": "work_run-1.snap.json"}):
+            with self.subTest(values=values):
+                self.bad_args(self.with_flags(**values))
+
+    def test_neg_relative_state_folder_is_refused(self):
+        self.state = Path("talk") / "state"
+        self.bad_args(self.argv())
+
+    def test_neg_job_id_that_is_no_file_name_is_refused(self):
+        each(self, ["work_run:1", "a.b"], lambda name: self.bad_args(self.argv(job=name)))
+
+    def test_program_takes_paths_from_flags_and_redactor_from_code(self):
+        folder, text = self.state / "work_runs", "password=hunter2hunter2"
+        got = work_proc._production(self.argv())
+        self.assertEqual((got["inbox"], got["snapshot"]), (str(folder), str(folder / "work_run-1.snap.json")))
+        self.assertNotIn("hunter2", real_redact(text).text)  # control
+        self.assertEqual(got["redact"](text), real_redact(text))
+        got = work_proc._production(self.argv(mode="recover"))
+        self.assertEqual((got["inbox"], got["snapshot"]), (None, None))
+
+
 def job(sources, job_id):
     return next((j for j in sources.jobs() if j.id == job_id), None)
 
@@ -258,10 +355,10 @@ class ChildProcessTest(Tmp):
         self.children = []
         seed(self.db)
 
-    def runs(self, boot=BOOT, state=None):
+    def runs(self, boot=BOOT, state=None, code=CHILD, **more):
         state = state or self.state
         sources = job_sources.make(state)
-        work = job_sources.WorkRuns(sources, self.root, state, boot, code=CHILD, launch=self.launch)
+        work = job_sources.WorkRuns(sources, self.root, state, boot, code=code, launch=self.launch, **more)
         self.addCleanup(work.close_all)
         return sources, work
 
@@ -288,6 +385,26 @@ class ChildProcessTest(Tmp):
 
     def gate(self):
         (self.state / "gate").write_text("open", encoding="ascii")
+
+    def test_correction_typed_for_a_running_job_reaches_its_child(self):
+        sources, work = self.runs(code=CHILD.replace("child_main", "parts_child_main"))
+        job_id = work.start("r")
+        self.assertTrue(wait_for(lambda: self.steps() == 1))
+        self.assertIsNone(work.correct(job_id, "c1", "use tabs"))
+        self.gate()
+        self.assertEqual(ended(sources, job_id), "done")
+        self.assertEqual(json.loads((self.state / "findings.json").read_text(encoding="utf-8")),
+                         [{"gate": "correction", "detail": "use tabs"}])
+        self.assertEqual(work_inbox.read(self.state / "work_runs", "r"), ())  # taken, so never sent again
+
+    def test_detail_shows_the_childs_snapshot(self):
+        SQLiteMemoryStore(self.db).append_work_step(
+            WorkStep("r", step_key("r", 1, "s1"), 1, "s1", StepState.PENDING, NOW))
+        _sources, work = self.runs(code=CHILD.replace("child_main", "parts_child_main"), redact=real_redact)
+        job_id = work.start("r")
+        self.assertTrue(wait_for(lambda: self.steps() == 1))
+        self.assertTrue(wait_for(lambda: work.detail()))
+        self.assertEqual([(row["id"], row["next"]) for row in work.detail()], [(job_id, "s1")])
 
     def test_one_driver_per_run_then_done(self):
         sources, work = self.runs()
@@ -806,6 +923,15 @@ class SnapshotTest(Tmp):
             made.commit(*({"a.py": c} for c in contents[:n]))
             commits.append(made.git("rev-parse", twp.REF).decode().strip())
         return made.git, commits
+
+    def test_lease_is_renewed_again_only_after_a_built_snapshot(self):
+        cases = {"built": ({"side_effect": work_card.build_row}, 2), "refused": ({"return_value": jr.Refused("x")}, 1),
+                 "raised": ({"side_effect": OSError("disk")}, 1)}
+        for name, (built, renewals) in cases.items():
+            with (self.subTest(name), mock.patch.object(work_card, "build_row", **built),
+                  mock.patch.object(n6_lease, "renew", side_effect=n6_lease.renew) as renew):
+                self.assertEqual(self.run_child(lambda: None), (0, "done"))
+                self.assertEqual(renew.call_count, renewals)
 
     def test_failed_snapshot_write_does_not_stop_the_run(self):
         blocker = self.root / "file"
