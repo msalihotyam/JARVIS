@@ -21,9 +21,13 @@ from jarvis.xlsx_edit import Edited, Refused, apply_steps
 
 try:
     import openpyxl
+    if not any(os.listdir(folder) for folder in openpyxl.__path__):  # an empty folder is not the library
+        raise ModuleNotFoundError("only an empty openpyxl folder", name="openpyxl")
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
     from openpyxl.worksheet.table import Table
-except ImportError:
+except ModuleNotFoundError as error:
+    if error.name != "openpyxl":  # installed but broken: an error, never a skip
+        raise
     openpyxl = None
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -544,7 +548,9 @@ class ReloadTests(unittest.TestCase):
         self.assertEqual([c.name for c in again.tables["T1"].tableColumns], ["Item", "Adet"])
 
     def test_table_without_header_row_can_be_edited(self):
-        self.assertEqual(apply_steps(self.table(header=0), [put("A1", "Price")]), Edited(1))
+        wb = self.table(header=0)
+        self.assertEqual(apply_steps(wb, [put("A1", "Price")]), Edited(1))
+        self.assertEqual(self.reload(wb).active["A1"].value, "Price")
 
     def test_append_goes_below_a_blank_table_header(self):
         def fill(ws):
