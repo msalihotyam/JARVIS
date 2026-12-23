@@ -3,8 +3,8 @@
 One ASCII JSON object per line, each a talk_card log record ("created" or "tap":
 card id, digest, expiry, single-use status). Lines are only ever appended; an
 existing record is never rewritten. open_store() reads the file back (a plain
-file only: no symlink, junction, hard link or folder; at most MAX_BYTES; whole
-printable-ASCII lines, no duplicate key, no NaN) and rebuilds the cards with
+file only: no symlink, junction, hard link or folder, and no symlink or junction
+among the folders above it; at most MAX_BYTES; whole printable-ASCII lines, no duplicate key, no NaN) and rebuilds the cards with
 talk_card.rebuild(); anything else fails closed: a Refused and no cards.
 
 Every change goes through one funnel (CardStore._apply): reread and rebuild the
@@ -113,6 +113,8 @@ class _CardFile:
 
     def load(self):
         """(records, size) from the file ([], 0 when absent), or a Refused."""
+        if _linked_parent(self._path):
+            return Refused("not_plain_file")
         try:
             seen = os.lstat(self._path)
         except FileNotFoundError:
@@ -137,6 +139,8 @@ class _CardFile:
 
     def save(self, data, expected_size):
         """Append data if the file is still expected_size bytes long: None, or a Refused."""
+        if _linked_parent(self._path):
+            return Refused("not_plain_file")
         try:
             seen = os.lstat(self._path)
         except FileNotFoundError:
@@ -169,6 +173,23 @@ class _CardFile:
 
 def _refused(reason):
     return talk_card.Outcome(talk_card.REFUSED, reason)
+
+
+def _linked_parent(path):
+    """True when a folder above path is a symlink or junction, or cannot be looked at (a missing one is neither)."""
+    # shortcut: a folder swapped between this look and the open is still followed; Windows has no dir_fd to pin it
+    path = os.path.abspath(path)
+    while (folder := os.path.dirname(path)) != path:
+        path = folder
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return True
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE:
+            return True
+    return False
 
 
 def _plain(st):

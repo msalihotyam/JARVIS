@@ -1,10 +1,13 @@
 """CARDSTORE1: the insert-only approval card store (restart rebuild, single use, fail closed)."""
 
+import contextlib
 import itertools
 import json
 import os
+import stat
 import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 
@@ -243,6 +246,85 @@ class TamperTest(_Base):
         except OSError:
             self.skipTest("symlinks are not allowed here")
         self.assert_refused("not_plain_file", link)
+
+
+class ParentTest(_Base):
+    """PPCARD1: a folder above the card file that is a junction is never followed."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = os.path.join(self.dir, "state")
+        self.path = os.path.join(self.folder, "cards.jsonl")
+        os.mkdir(self.folder)
+
+    def junction(self, target, link):
+        import _winapi
+        _winapi.CreateJunction(target, link)
+        self.addCleanup(os.rmdir, link)  # the link only, never what is behind it
+
+    def swap(self):
+        """The folder moves away and a junction to it takes its name."""
+        moved = os.path.join(self.dir, "moved")
+        os.rename(self.folder, moved)
+        self.junction(moved, self.folder)
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_junction_parent_refused(self):
+        link = os.path.join(self.dir, "link")
+        self.junction(self.folder, link)
+        os.mkdir(os.path.join(self.folder, "sub"))
+        paths = [os.path.join(link, "cards.jsonl"), os.path.join(link, "sub", "cards.jsonl"),
+                 os.path.join(link, "missing", "cards.jsonl")]
+        each(self, paths, lambda path: self.assert_refused("not_plain_file", path))  # no card file yet
+        self.assertEqual(os.listdir(self.folder), ["sub"])
+        self.make(self.open())
+        before = self.data()
+        self.assert_refused("not_plain_file", paths[0])  # a good file behind the junction is not read either
+        with contextlib.chdir(link):
+            self.assert_refused("not_plain_file", "cards.jsonl")
+        self.assertEqual(self.data(), before)
+
+    def test_plain_parent_still_opens(self):
+        card = self.make(self.open())
+        self.assertEqual(self.open().cards, {card.card_id: card})
+        with contextlib.chdir(self.folder):
+            self.assertEqual(self.open("cards.jsonl").cards, {card.card_id: card})
+        self.assertEqual(self.open(os.path.join(self.dir, "none", "sub", "cards.jsonl")).cards, {})
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_parent_turned_junction_refuses_an_open_store(self):
+        store = self.open()
+        card = self.make(store)
+        before = self.data()
+        self.swap()
+        out = store.resolve(tap(card.card_id))
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "not_plain_file"))
+        self.assertEqual(store.cards, {})
+        self.assertEqual(self.data(), before)
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_parent_turned_junction_between_read_and_append_is_refused(self):
+        store = self.open()
+
+        def swap_then_bytes(k):  # the card operation runs after the read and before the append
+            self.swap()
+            return bytes(k)
+
+        out = store.create(TEXT, ACTION, CITED, 1000.0, 60.0, swap_then_bytes)
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "not_plain_file"))
+        self.assertEqual(os.listdir(os.path.join(self.dir, "moved")), [])
+
+    def test_symlink_or_unreadable_parent_is_refused(self):
+        self.make(self.open())
+        real = os.lstat
+        link = types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)  # as a POSIX lstat answers: no attributes
+
+        for name, answer in {"symlink": {"return_value": link}, "denied": {"side_effect": PermissionError}}.items():
+            fake = mock.Mock(**answer)
+            with self.subTest(name), mock.patch.object(
+                    os, "lstat", lambda p, fake=fake: fake(p) if p == self.folder else real(p)):
+                self.assert_refused("not_plain_file")
+                fake.assert_called_once_with(self.folder)
 
 
 class RaceTest(_Base):
