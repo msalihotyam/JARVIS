@@ -225,6 +225,9 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None)
             if lease is None:
                 return "busy", []
             snap()
+            end = stopped()  # again: git may take long to build the preview
+            if end is not None:
+                return end, []
             step()
         return "done", []
     finally:

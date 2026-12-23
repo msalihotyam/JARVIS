@@ -706,8 +706,10 @@ class SnapshotTest(Tmp):
         code = work_proc.main(self.argv(), drive=lambda *_a: {}, steps=steps, **kw)
         return code, job_sources.read_work_report(self.report)["end"]
 
-    def row(self):
-        return work_card.read_snapshot(self.file, run_id="r", job_id="work_run-1", now=datetime.now(timezone.utc),
+    def row(self, now=None):
+        """The snapshot read at ``now``, else one second after its file was written (file times are coarse)."""
+        now = now or datetime.fromtimestamp(self.file.stat().st_mtime + 1, timezone.utc)
+        return work_card.read_snapshot(self.file, run_id="r", job_id="work_run-1", now=now,
                                        max_age_s=86400, redact=real_redact)
 
     def seen(self):
@@ -791,6 +793,43 @@ class SnapshotTest(Tmp):
         self.assertIn("a = 2", rows[2][3])
         self.assertNotIn("a = 0", rows[2][3])
 
+    def test_snapshot_is_read_up_to_its_age_limit_only(self):
+        self.run_child(lambda: None)
+        written = datetime.fromisoformat(self.row()["at"])
+        day, second = timedelta(days=1), timedelta(seconds=1)
+        for now in (written, written + day):
+            with self.subTest(now=now - written):
+                self.assertEqual(self.row(now)["id"], "work_run-1")
+        for now in (written - second, written + day + second):
+            with self.subTest(now=now - written):
+                self.assertEqual(self.row(now), work_card.Refused("snapshot_stale"))
+
+    def test_stop_mark_set_while_the_preview_is_built_starts_no_more_step(self):
+        self.state.mkdir(parents=True)
+        marks, ran = jr.FileStopMarkStore(self.state), []
+
+        def git(*_args):
+            marks.append("work_run-1")
+            return b""
+
+        def first():
+            ran.append(1)
+            self.gate(ref="ab" * 20)
+        self.assertEqual(self.run_child(first, lambda: ran.append(2), git=git), (1, "interrupted"))
+        self.assertEqual(ran, [1])
+        self.assertIs(run_state(self.db), RunState.INTERRUPTED)
+        self.assertIsNotNone(self.other_lease())
+
+    def test_stop_file_unreadable_after_the_snapshot_ends_failed(self):
+        ran, load = [], jr.FileStopMarkStore.load
+
+        def loaded(store):
+            return jr.Refused("corrupt") if self.file.exists() else load(store)
+        with mock.patch.object(jr.FileStopMarkStore, "load", loaded):
+            self.assertEqual(self.run_child(lambda: ran.append(1)), (1, "failed"))
+        self.assertEqual(ran, [])
+        self.assertIsNotNone(self.other_lease())
+
     def test_preview_is_of_the_newest_passed_apply_only(self):
         git, (_, one, two) = self.repo("a = 0\n", "a = 1\n", "a = 2\n")
 
@@ -827,7 +866,7 @@ class SnapshotTest(Tmp):
         def lose():
             before.append(self.file.read_bytes())
             self.move(StepState.RUNNING)
-            later = time.time() + work_proc.DRIVER_TTL_S + 1
+            later = 4102444800.0  # year 2100: past the end of any lease the child can hold
             self.assertIsNotNone(n6_lease.acquire(self.leases / "r.json", "other", "r", 60.0, later))
         self.assertEqual(self.run_child(lose), (0, "done"))
         self.assertEqual(self.file.read_bytes(), before[0])
