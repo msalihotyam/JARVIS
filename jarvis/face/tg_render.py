@@ -38,24 +38,31 @@ class Refused:
     reason: str
 
 
+def _first(items, cap: int) -> list:
+    """The items as a list; one more than the cap is a ValueError, so an endless iterator is never read out."""
+    found: list = []
+    for item in items:
+        if len(found) == cap:
+            raise ValueError("over the md cap")
+        found.append(item)
+    return found
+
+
 def _plain(cell) -> str:
+    if not isinstance(cell, (tuple, list)) or not all(isinstance(inline, md_blocks.Inline) for inline in cell):
+        raise TypeError("a cell is a tuple or list of Inline")
     return "".join(inline.text for inline in cell)
 
 
 def _table(block) -> dict | Refused:
-    try:
-        header = [_plain(cell) for cell in block.header]
-        rows = [[_plain(cell) for cell in row] for row in block.rows]
-        align = [side if side in ("center", "right") else "left" for side in (*block.align, *[""] * len(header))][:len(header)]
-    except (TypeError, AttributeError):
-        return Refused("bad_block")  # a cell is not inline text
+    cols = md_blocks.MAX_TABLE_COLS
+    header = [_plain(cell) for cell in _first(block.header, cols)]
+    rows = [[_plain(cell) for cell in _first(row, cols)] for row in _first(block.rows, md_blocks.MAX_TABLE_ROWS)]
+    align = ["right" if side == "right" else "center" if side == "center" else "left" for side in _first(block.align, cols)]
+    align = (align + ["left"] * len(header))[:len(header)]
     cells = header + [text for row in rows for text in row]
     if not header:
         return Refused("bad_block")  # no header
-    if len(header) > md_blocks.MAX_TABLE_COLS:
-        return Refused("bad_block")  # md cap: columns
-    if len(rows) > md_blocks.MAX_TABLE_ROWS:
-        return Refused("bad_block")  # md cap: rows
     if any(len(row) != len(header) for row in rows):
         return Refused("bad_block")  # ragged row
     if any(len(text) > md_blocks.MAX_CELL_CHARS for text in cells):
@@ -88,13 +95,12 @@ def _fence(doc: dict) -> str:
 
 
 def _chart(block) -> dict | Refused:
-    try:
-        doc = {"type": block.chart, "title": block.title, "labels": list(block.labels),
-               "series": [{"name": name, "values": list(values)} for name, values in block.series]}
-        doc.update({key: getattr(block, key) for key in sorted(md_blocks.CHART_OPTIONAL) if getattr(block, key) not in (None, "")})
-        text = _fence(doc)
-    except (TypeError, ValueError, AttributeError, OverflowError):
-        return Refused("bad_block")  # chart fields are not JSON-clean
+    points = md_blocks.MAX_CHART_LABELS
+    doc = {"type": block.chart, "title": block.title, "labels": _first(block.labels, points),
+           "series": [{"name": name, "values": _first(values, points)}
+                      for name, values in _first(block.series, md_blocks.MAX_CHART_SERIES)]}
+    doc.update({key: getattr(block, key) for key in sorted(md_blocks.CHART_OPTIONAL) if getattr(block, key) not in (None, "")})
+    text = _fence(doc)
     # The fence validator is the one source of the chart caps: the block must be exactly what it would build.
     if md_blocks._chart(text, "chart") != block:
         return Refused("bad_block")  # chart differs from what its fence would build
@@ -106,10 +112,13 @@ def _chart(block) -> dict | Refused:
 def _payload(block) -> dict | Refused:
     if not isinstance(block, md_blocks.Block):
         return Refused("bad_block")  # not a Block
-    if block.kind == "table":
-        return _table(block)
-    if block.kind == "chart":
-        return _chart(block)
+    try:
+        if block.kind == "table":
+            return _table(block)
+        if block.kind == "chart":
+            return _chart(block)
+    except (TypeError, ValueError, AttributeError, OverflowError, RecursionError):
+        return Refused("bad_block")  # over an md cap, a cell that is not inline text, or a field that is not JSON-clean
     return Refused("bad_block")  # neither a table nor a chart
 
 
@@ -131,6 +140,8 @@ def render(block, timeout_s: float = TIMEOUT_S) -> bytes | Refused:
 
 def _run_child(spec: dict, timeout_s: float) -> bytes | Refused:
     """What one child wrote on stdout, or Refused; file and process errors are raised for render to refuse."""
+    if os.pathsep in str(ROOT):
+        return Refused("render_failed")  # PYTHONPATH would be split there and name a folder outside the checkout
     with TemporaryDirectory(prefix="tg_render_") as tmp:
         env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "PYTHONPATH": str(ROOT), "TEMP": tmp, "TMP": tmp}
         source, target = Path(tmp) / "spec.json", Path(tmp) / "out.png"

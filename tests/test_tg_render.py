@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import unittest
+from collections import UserString
 from pathlib import Path
 from unittest import mock
 
@@ -83,6 +84,82 @@ class TgRenderTests(unittest.TestCase):
                 with self.subTest(case=name):
                     self.assertEqual(tg_render.render(block), bad)
             popen.assert_not_called()  # refused before any process starts
+
+    def test_neg_cell_that_is_not_a_tuple_or_list_of_inlines_is_refused(self) -> None:
+        look_alike = mock.Mock(kind="text", text="a", href="")
+        cases = {"empty text": "", "empty dict": {}, "empty set": set(), "empty bytes": b"", "empty range": range(0),
+                 "iterator of inlines": iter(_cell("a")), "none": None, "text in a list": ["a"],
+                 "look-alike inline": (look_alike,), "inline text not text": (Inline("text", 5),)}
+        with mock.patch.object(tg_render.subprocess, "Popen") as popen:
+            for name, cell in cases.items():
+                for where, block in (("header", Block("table", header=[cell], rows=())),
+                                     ("row", Block("table", header=(_cell("h"),), rows=[[cell]]))):
+                    with self.subTest(case=name, where=where):
+                        self.assertEqual(tg_render.render(block), Refused("bad_block"))
+            popen.assert_not_called()
+        real = Block("table", header=((), [], [Inline("text", "a")]), rows=(((), [], _cell("b")),))
+        spec = tg_render._payload(real)  # an empty cell of the parser is no error
+        self.assertEqual((spec["header"], spec["rows"]), (["", "", "a"], [["", "", "b"]]))
+
+    def test_neg_endless_iterator_is_refused_after_the_cap(self) -> None:
+        read = []
+
+        def endless(item):
+            read.clear()
+            while len(read) < 5000:  # stands for "never ends", without the memory
+                read.append(1)
+                yield item
+            raise AssertionError("read far past every cap")
+
+        def chart(**odd) -> Block:
+            return Block("chart", **{"chart": "bar", "title": "t", "labels": ("a",), "series": (("s", (1.0,)),), **odd})
+
+        head = (_cell("h"),)
+        cases = {"header": (Block("table", header=endless(_cell("h")), rows=()), md_blocks.MAX_TABLE_COLS),
+                 "rows": (Block("table", header=head, rows=endless(head)), md_blocks.MAX_TABLE_ROWS),
+                 "one row": (Block("table", header=head, rows=(endless(_cell("x")),)), md_blocks.MAX_TABLE_COLS),
+                 "align": (Block("table", header=head, rows=(), align=endless("left")), md_blocks.MAX_TABLE_COLS),
+                 "labels": (chart(labels=endless("a")), md_blocks.MAX_CHART_LABELS),
+                 "series": (chart(series=endless(("s", (1.0,)))), md_blocks.MAX_CHART_SERIES),
+                 "values": (chart(series=(("s", endless(1.0)),)), md_blocks.MAX_CHART_LABELS)}
+        with mock.patch.object(tg_render.subprocess, "Popen") as popen:
+            for name, (block, cap) in cases.items():
+                with self.subTest(case=name):
+                    self.assertEqual(tg_render.render(block), Refused("bad_block"))
+                    self.assertEqual(len(read), cap + 1)
+            popen.assert_not_called()
+
+    def test_neg_deeply_nested_chart_field_is_refused(self) -> None:
+        with mock.patch.object(tg_render.subprocess, "Popen") as popen:
+            for depth in (2000, 100000):
+                deep: list = []
+                for _ in range(depth):
+                    deep = [deep]
+                good = {"chart": "bar", "title": "t", "labels": ("a",), "series": (("s", (1.0,)),)}
+                for name, odd in {"title": {"title": deep}, "label": {"labels": (deep,)}, "unit": {"unit": deep},
+                                  "series name": {"series": ((deep, (1.0,)),)}, "type": {"chart": deep},
+                                  "headline": {"headline": deep}, "value": {"series": (("s", (deep,)),)}}.items():
+                    with self.subTest(case=name, depth=depth):
+                        self.assertTrue(tg_render.render(Block("chart", **{**good, **odd})) == Refused("bad_block"))
+            popen.assert_not_called()
+
+    def test_align_reaches_the_child_as_plain_text(self) -> None:
+        class Text(str):
+            pass
+
+        head = (_cell("a"), _cell("b"), _cell("c"), _cell("d"))
+        sides = (UserString("right"), UserString("center"), Text("right"), ["right"])
+        spec = tg_render._payload(Block("table", header=head, rows=(), align=sides))
+        self.assertEqual(json.loads(json.dumps(spec))["align"], ["right", "center", "right", "left"])
+        self.assertEqual({type(side) for side in spec["align"]}, {str})
+
+    def test_neg_install_path_with_a_path_separator_starts_nothing(self) -> None:
+        for name in (f"a{os.pathsep}b", f"{os.pathsep}a", f"a{os.pathsep}"):
+            with self.subTest(root=name), mock.patch.object(tg_render, "ROOT", tg_render.ROOT / name / "repo"), \
+                    mock.patch.object(tg_render.subprocess, "Popen") as popen:
+                for block in (_table(2, 2), _chart(BAR)):
+                    self.assertEqual(tg_render.render(block), Refused("render_failed"))
+                popen.assert_not_called()  # its PYTHONPATH would name a folder outside the checkout
 
     def test_neg_oversize_refused(self) -> None:
         with mock.patch.object(tg_render.subprocess, "Popen") as popen:
@@ -350,7 +427,7 @@ def _drawn(*bodies: str) -> list:
 
 
 COLOR = {key: value.lower() for key, value in TOKENS["color"].items() if isinstance(value, str)}
-PLOT = (115, 100, 1190, 600)  # around the plot: no title and no legend
+PLOT = (115, 100, tg_render.WIDTH, 600)  # around the plot: no title and no legend
 
 
 def _ticks(texts: list) -> list[str]:
@@ -545,6 +622,17 @@ class TgRenderTextTests(unittest.TestCase):
         self.assertGreater(x1 - x0, 600)
         self.assertGreater(y1 - y0, 400)
 
+    def test_line_is_a_curve_and_not_straight_pieces(self) -> None:
+        (_, _, dots, _), = _drawn(LINE)
+        (x0, y0), (x1, y1) = [d[:2] for d in dots if d[3] == COLOR["accent"]][:2]
+        # Two thirds along the first piece: the window's curve is 0.663 across and 0.819 up, a straight line 0.663 up.
+        x, curve, straight = (round(v) for v in (x0 + 0.663 * (x1 - x0), y0 + 0.8185 * (y1 - y0), y0 + 0.663 * (y1 - y0)))
+        self.assertGreater(straight - curve, 20)
+        png = base64.b64encode(tg_render.render(_chart(LINE))).decode()
+        on, off = _child(_PIXELS, [[png, (x - 1, y - 1, x + 2, y + 2), [COLOR["accent"]]] for y in (curve, straight)])
+        self.assertGreater(on[0][0], 0)
+        self.assertEqual(off[0][0], 0)
+
     def test_bars_stand_side_by_side_in_series_colours(self) -> None:
         body = json.dumps({"type": "bar", "title": "T", "labels": ["a", "b"],
                            "series": [{"name": n, "values": [2, -1]} for n in "ABCD"]})
@@ -598,6 +686,12 @@ class TgRenderTextTests(unittest.TestCase):
         self.assertEqual([(t[5], t[8]) for t in texts[4:8]], [(COLOR["text1"], "Medium")] + [(COLOR["text_soft"], "Normal")] * 3)
         self.assertEqual(single[1][5], COLOR["text_soft"])  # one column alone is no row name
         self.assertEqual([line[4] for line in lines], [COLOR["line1"]] * 2)  # above each body row
+
+    def test_table_draws_a_text_over_24_characters_shortened(self) -> None:
+        head, cell = "i" * 25, "l" * 60  # narrow: the column has room for all of it
+        table = Block("table", header=(_cell(head), _cell("i" * 24)), rows=((_cell(cell), _cell("l" * 24)),))
+        (texts, *_), = _child(_RECORD, [tg_render._payload(table)])
+        self.assertEqual([t[0] for t in texts], ["i" * 23 + "…", "i" * 24, "l" * 23 + "…", "l" * 24])
 
     def test_table_odd_alignment_is_left_and_the_most_rows_are_all_drawn(self) -> None:
         cells = _table(2, 40)
