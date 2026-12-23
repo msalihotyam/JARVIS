@@ -99,7 +99,7 @@ class MismatchTests(unittest.TestCase):
     def test_a_missing_or_doubled_page_fails(self):
         self.differs(REAL, REAL_PAGES[:1])
         self.differs(REAL, REAL_PAGES[1:])
-        self.differs(REAL, [REAL_PAGES[0]] + REAL_PAGES)
+        self.differs(REAL, [REAL_PAGES[0], REAL_PAGES[0][:-1] + "2", REAL_PAGES[1][:-1] + "3"])
 
     def test_missing_title_changed_or_added_text_fails(self):
         asked = doc(para("tutar -5 m² olur"))
@@ -111,17 +111,26 @@ class MismatchTests(unittest.TestCase):
 
     def test_only_the_pages_own_number_is_taken_off_and_once(self):
         asked = doc(para("toplam"))
-        for text in ("toplam\r\n2", "toplam 1\r\n1", "toplam\r\n11"):
+        for text in ("toplam\r\n2", "toplam 1\r\n1", "toplam\r\n11", "toplam 1", "toplam1"):
             self.differs(asked, ["Rapor " + text])
+        self.differs(doc(para("Total 10")), ["Rapor Total 101"])
 
     def test_a_repeat_longer_than_a_line_fails(self):
         line = "".join(chr(0x4E00 + i) for i in range(pdf_verify.MAX_REPEAT + 1))
         asked = doc(para(line + "son"))
-        self.assertEqual(compare_document(asked, ["Rapor" + line + "1", line[1:] + "son2"]), MATCH)
-        self.differs(asked, ["Rapor" + line + "1", line + "son2"])
+        self.assertEqual(compare_document(asked, ["Rapor" + line + "\n1", line[1:] + "son\n2"]), MATCH)
+        self.differs(asked, ["Rapor" + line + "\n1", line + "son\n2"])
 
     def test_a_repeat_reaches_no_further_than_the_page_before(self):
-        self.differs(doc(para("abc")), ["Rapora1", "b2", "abc3"])
+        self.differs(doc(para("abc")), ["Rapora\n1", "b\n2", "abc\n3"])
+
+    def test_a_repeat_runs_up_to_the_end_of_the_page_before(self):
+        asked = doc(para("Toplam 100 TL. Son"))
+        for pages, answer in ((("Rapor Toplam 100 TL.", "100 TL. Son"), MATCH),
+                              (("Rapor Toplam 100 TL.", "Toplam 100", "TL. Son"), MISMATCH),
+                              (("Rapor Toplam 100 TL.", "Toplam", "Son"), MISMATCH)):
+            pages = [page + "\r\n%d" % number for number, page in enumerate(pages, 1)]
+            self.assertEqual(compare_document(asked, pages), answer)
 
 
 class SplitRowTests(unittest.TestCase):
@@ -155,13 +164,14 @@ class SplitRowTests(unittest.TestCase):
         for at, page in enumerate(SPLIT_PAGES):
             words = page.split()[:-1]
             for word in range(len(words)):
-                if (at, word) in ((0, 60), (1, 0)):
-                    continue  # the first and last word of the repeated line are still there once
-                bad = words[:word] + words[word + 1:]
-                with self.subTest(page=at, word=word, text=words[word]):
-                    pages = list(SPLIT_PAGES)
-                    pages[at] = " ".join([*bad, str(at + 1)])
-                    self.assertEqual(compare_document(SPLIT, pages), MISMATCH)
+                for put in ([], [words[word]] * 2, [words[word], "x"], words[word:word + 2] * 2):
+                    if not put and (at, word) in ((0, 60), (1, 0)):
+                        continue  # the ends of the repeated line are still there once
+                    bad = words[:word] + put + words[word + max(1, len(put) // 2):]
+                    with self.subTest(page=at, word=word, put=put):
+                        pages = list(SPLIT_PAGES)
+                        pages[at] = " ".join(bad) + "\r\n%d" % (at + 1)
+                        self.assertEqual(compare_document(SPLIT, pages), MISMATCH)
         self.assertEqual(compare_document(SPLIT, SPLIT_PAGES[::-1]), MISMATCH)
 
     def test_missing_text_in_a_split_row_fails(self):
@@ -202,9 +212,16 @@ class SplitRowTests(unittest.TestCase):
 
     def test_a_repeat_in_a_cell_is_no_longer_than_its_last_piece(self):
         # Page 3 shows one "b" of the first cell, so page 4 can repeat only that.
-        asked = doc(table(["cabb", "b"]))
-        self.judge(MATCH, "Rapor cb", "a", "bb", "b", asked=asked)
-        self.judge(MISMATCH, "Rapor cb", "a", "bb", "bbb", asked=asked)
+        asked = doc(table(["cabb", "wxyz"]))
+        self.judge(MATCH, "Rapor cw", "abx", "by", "bz", asked=asked)
+        self.judge(MISMATCH, "Rapor cw", "abx", "by", "bbz", asked=asked)
+
+    def test_a_row_with_every_cell_finished_is_not_cut(self):
+        for rows, *pages in (([["Kira 1200", "Fatura 90"]], "Rapor Kira 1200 Fatura 90", "Kira 1200 son"),
+                             ([["AC", "BD"]], "Rapor ACBD", "AB", "CD son"),
+                             ([["ab", "b"]], "Rapor ab", "ab", "ab son"),
+                             ([["AC", "BD"]], "Rapor A B", "C D", "C D son")):
+            self.judge(MISMATCH, *pages, asked=doc(table(*rows), para("son")))
 
     def test_a_cell_with_nothing_on_the_page_is_not_cut_there(self):
         # The last cell cannot be left out of page 1 to make up for a lost "a".
@@ -216,8 +233,10 @@ class SplitRowTests(unittest.TestCase):
     def test_a_short_repeat_does_not_hide_a_longer_one(self):
         # Two ways to read page 2 end at different places; the page after may
         # start at a place that only the later end, with its longer repeat, allows.
-        asked = doc(table(["b", "a"], ["a", "ba"]), para("aa"), title="a")
-        self.judge(MATCH, "aba", "bab", "aaa", "aaa", asked=asked)
+        self.judge(MATCH, "aba", "bb", "bbba", "b", asked=doc(table(["abb", "a"], ["bb", "b", "ba"]), title=""))
+        self.judge(MATCH, "baa", "abaa", "b", "b", asked=doc(table(["bab", "a", "a"], ["a", "ab"]), title=""))
+        asked = doc(table(["bb", "a"], ["aaa", "abb", "a"], ["b", "a"]), title="")
+        self.judge(MATCH, "ba", "bbaaaabba", "aba", "aba", asked=asked)
 
     def test_empty_cells_take_no_part(self):
         self.judge(MATCH, "Rapor a1 b1", "a2 b2", asked=doc(table(["", "a1 a2", " ", "b1 b2", ""])))
@@ -226,6 +245,8 @@ class SplitRowTests(unittest.TestCase):
         asked = doc(table(["e", "\u0301x"], ["a1 a2", "b1 b2"]))
         self.judge(MATCH, "Rapor \xe9x a1 a2 b1 b2", asked=asked)
         self.judge(MISMATCH, "Rapor \xe9x a1 b1", "a2 b2", asked=asked)  # fails closed
+        asked = doc(table(["0", "\u0301x"], ["ab", "cd"]))  # this one also reads as uncut text
+        self.judge(MATCH, "Rapor 0\u0301x a c", "b d", asked=asked)
         # One place off, a cut row would hide the lost "c" behind one "a" too many.
         asked = doc(table(["e", "\u0301x"], ["aa", "ba"]), para("cd"))
         self.judge(MISMATCH, "Rapor \xe9x a a b", "a a d", asked=asked)
@@ -298,7 +319,12 @@ class NotCheckedTests(unittest.TestCase):
 
     def test_an_endlessly_repeating_cut_row_stops_at_the_cap(self):
         asked = doc(table(["x" * 4000] * 4 + ["yy"]))
-        self.refused(asked, ["Rapor" + "x" * 5000 + "y1", "x" * 11_000 + "y2"], "pages")
+        self.refused(asked, ["Rapor" + "x" * 5000 + "y\n1", "x" * 11_000 + "y\n2"], "pages")
+
+    def test_the_kept_places_of_a_cut_row_count_towards_the_cap(self):
+        asked = doc(table(["x" * 20_000] + ["xx"] * 3))
+        with mock.patch.object(pdf_verify, "MAX_TRIES", 500_000):
+            self.refused(asked, ["Rapor" + "x" * 20_000 + "\n1", "xx\n2"], "pages")
 
     def test_the_length_of_a_cell_counts_towards_the_cap(self):
         # Each of the many ways to share out the zeros lays the long cell again.
@@ -380,7 +406,7 @@ class MatchTests(unittest.TestCase):
     def test_line_wrapping_alone_passes(self):
         asked = doc(para("uzun bir satir\nve digeri"), table(["Ad", "", "Not"]))
         for text in ("Rapor\r\nuzun bir\r\nsatir\r\nve digeri\r\nAd Not\r\n1",
-                     "Rapor uzun bir satir ve digeri Ad Not 1",
+                     "Rapor uzun bir satir ve digeri Ad Not\n1",
                      "Rapor\nu\nzun bir sa\r\ntir\tve\xa0digeri\n\nAd\nNot"):
             with self.subTest(text=text):
                 self.same(asked, [text])
@@ -398,7 +424,7 @@ class MatchTests(unittest.TestCase):
 
     def test_a_repeating_table_whose_rows_are_not_cut(self):
         asked = doc(table(*[["x" * 1000] * 4] * 40))
-        self.same(asked, [("Rapor" if n == 1 else "") + "x" * 16_000 + str(n) for n in range(1, 11)])
+        self.same(asked, [("Rapor" if n == 1 else "") + "x" * 16_000 + "\n%d" % n for n in range(1, 11)])
 
     def test_a_page_number_that_the_reader_breaks(self):
         asked = doc(*[para("satır")] * 11)

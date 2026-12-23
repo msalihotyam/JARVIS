@@ -17,16 +17,19 @@ White space is left out on both sides, because a PDF does not store it: the
 reader makes it up from glyph positions, drops blank lines, joins short
 paragraphs with a space and can break a line inside a word. So these are NOT
 proved: a lost space or empty paragraph, and where one cell ends and the next
-begins. The page number that printing puts at the end of a page is taken off.
+begins. The page number that printing puts on a line of its own at the end of a
+page is taken off.
 
 A line that lies on a page boundary is written to both pages. So a page may
-start by repeating up to MAX_REPEAT characters of the end of the page before.
-This never skips asked text, but text repeated there by mistake goes unseen.
+start with the last characters of the page before, up to MAX_REPEAT of them and
+always up to its very end. This never skips asked text, but such an end written
+twice by mistake goes unseen.
 
 A page can also end inside a table row. Then the page holds the first part of
 every cell, in column order, and the next page goes on in every cell that is
 not finished; each cell may repeat its own end, as above. Only a page end cuts
-a row, and a cut row must be finished before the text after it. Text lost from
+a row, and a cut row must be finished before the text after it. A row with every
+cell finished is not cut: it is plain text from there on. Text lost from
 a cut row goes unseen when a cell's repeated end puts the same letters where the
 lost ones belong: such pages read the same as sound ones.
 
@@ -39,8 +42,11 @@ These sound PDFs do not match; none is ever called checked by mistake:
 * A soft hyphen shown at a line end reads back as a hyphen: ``MISMATCH``.
 * A C1 control character (U+0080 to U+009F) in the asked text is ``Refused``,
   although a maker may let it through.
-* A page end inside a table row is ``MISMATCH`` when any cell of the document
-  starts with a combining mark, or with a Hangul part that joins the one before.
+* A row whose cells all end at the page end, with the last line of each cell
+  written again on the next page, is ``MISMATCH``.
+* A page end inside a table row is not looked for when any cell of the document
+  starts with a combining mark, or a Hangul part, that joins the text before it.
+  The pages then match only where they also read as uncut text.
 * Text that repeats endlessly, or a very large cut row, can fit in too many ways
   to try them all: ``Refused``.
 
@@ -63,7 +69,7 @@ MAX_CHARS = 500_000
 MAX_PAGES = 2_000
 MAX_READ_CHARS = 2_000_000
 MAX_REPEAT = 300  # characters in one printed line, white space left out
-MAX_TRIES = 3_000_000  # steps for one way to lay out the rows, a few seconds
+MAX_TRIES = 3_000_000  # steps for one way to lay out the rows: seconds, about 100 MB
 
 _KEYS = {
     "heading": ({"type", "text", "level"},),
@@ -127,24 +133,42 @@ class _Fit:
         self.tries = 0
 
     def holds(self, pages):
-        starts, cut, ends = [0], set(), {}
+        starts, cut, ends = {0: 0}, set(), {}  # start: the page end it must reach
         for page in pages:
             ends, still_cut = {}, set()
-            for start in starts:
-                self._straight(page, 0, start, ends, still_cut)
+            for start, before in starts.items():
+                again = before - start
+                if self._back(page, again, self.want, before, again) == again:
+                    self._straight(page, 0, start, before, ends, still_cut)
             for row, cells in cut:
                 at, texts = self.rows[row]
                 for place in self._row(page, 0, row, cells, still_cut):
-                    self._straight(page, place, at + sum(map(len, texts)), ends, still_cut)
-            starts, cut, low = [], still_cut, len(self.want) + 1
-            for end in sorted(ends, reverse=True):  # low: from here up all is in starts
-                first = end - ends[end]
-                starts.extend(range(first, min(end + 1, low)))
-                low = min(low, first)
+                    after = at + sum(map(len, texts))
+                    self._straight(page, place, after, after, ends, still_cut)
+            starts, cut = {}, still_cut
+            for end in sorted(ends):  # the nearest end asks the least of a start
+                start = end
+                while start >= end - ends[end]:
+                    near = starts.setdefault(start, end)
+                    start = (start if near == end else near - ends[near]) - 1
         return len(self.want) in ends
 
-    def _straight(self, page, place, start, ends, cut):
-        """The rest of the page from place is want from start, up to a cut row."""
+    def _back(self, page, new, text, shown, most):
+        """How many characters before new repeat the end of text[:shown], up to most."""
+        self._work(1)
+        if most <= new <= len(page) and page[new - most:new] == text[shown - most:shown]:
+            return most
+        back, most = 0, min(most, new)
+        while back < most and page[new - back - 1:new - back] == text[shown - back - 1]:
+            back += 1
+        self._work(back)
+        return back
+
+    def _straight(self, page, place, start, before, ends, cut):
+        """The rest of the page from place is want from start, up to a cut row.
+
+        want up to before was on the page before, so no row starts anew there.
+        """
         self._work(3)  # costs about three steps of a cell
         same = _run(page, place, self.want, start)
         self._work(same // 4096)
@@ -155,7 +179,7 @@ class _Fit:
         if row < 0:
             return
         at, texts = self.rows[row]
-        if start <= at <= start + same and end <= at + sum(map(len, texts)):
+        if before <= at <= start + same and end < at + sum(map(len, texts)):
             self._row(page, place + at - start, row, ((0, 0),) * len(texts), cut)
 
     def _row(self, page, place, row, cells, cut):
@@ -186,11 +210,7 @@ class _Fit:
         first_new = text[shown] if left else ""
         new, stop = places[0] - 1, min(places[-1] + repeat + bool(left), len(page))
         while (new := page.find(first_new, new + 1, stop)) >= 0:
-            self._work(1)
-            back = 0
-            while back < min(repeat, new) and page[new - back - 1] == text[shown - back - 1]:
-                back += 1
-            self._work(back)
+            back = self._back(page, new, text, shown, repeat)
             near = places[bisect_left(places, new - back):bisect_right(places, new)]
             if not near:
                 continue
@@ -198,6 +218,7 @@ class _Fit:
             self._work(most // 4096)
             if whole and most < left:
                 continue
+            self._work(8 + len(near))  # kept until the page is done, so memory too
             links.append((new, near, bool(left), most))
             first = new + (left if whole else bool(left))
             fresh = range(max(first, ends[-1] + 1) if ends else first, new + most + 1)
@@ -209,6 +230,8 @@ class _Fit:
         """Walk back from end over the cells, adding each full set of pieces to cut."""
         at = len(ways) - len(after) - 1
         if at < 0:
+            if all(shown == len(text) for (shown, _), text in zip(after, self.rows[row][1])):
+                return  # nothing is left to go on with
             self._work(20)  # one more way to keep and to follow on the next page
             cut.add((row, after))
             return
@@ -271,10 +294,15 @@ def _page_texts(pages):
         room -= len(_text(page, "pages"))
     if room < 0:
         raise _Bad("pages")
-    return [
-        _bare(page.replace(_LINE_END_HYPHEN, "-"), "pages").removesuffix(str(number))
-        for number, page in enumerate(pages, 1)
-    ]
+    texts = []
+    for number, page in enumerate(pages, 1):
+        text = _bare(page.replace(_LINE_END_HYPHEN, "-"), "pages")
+        page = page.rstrip()
+        last = page[max(map(page.rfind, "\r\n" + _LINE_END_HYPHEN)) + 1:]
+        if len("".join(last.split())) <= len(str(number)):  # a line can break in the number
+            text = text.removesuffix(str(number))
+        texts.append(text)
+    return texts
 
 
 def _asked_texts(asked):
