@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 QML = ROOT / "jarvis" / "face" / "qml"
 AREAS = [(0, 0, 1920, 1040)]
 AREAS2 = [(0, 0, 1920, 1040), (1920, 0, 1920, 1040)]                              # primary + a right screen
-CLICKABLE = {"ringArea", "quitItem", "fullButton", "shrinkButton", "restartButton", "quitButton", "closeButton",
+CLICKABLE = {"ringArea", "quitItem", "fullButton", "shrinkButton", "closeButton",
              "cardDrag"}   # every shell control
 
 
@@ -450,7 +450,7 @@ SHELL_QML = ("FaceWindow.qml", "Header.qml", "RingWindow.qml", "ServiceOff.qml")
 NAMES = {"faceWindow", "panel", "railSlot", "paneSlot", "copyNotice", "footer", "ringView",
          "ringArea", "ringMenu", "quitItem", "header", "headerMark", "focusLabel", "statusDot",
          "statusWord", "sampleTag", "fullButton", "shrinkButton", "closeButton", "cardDrag","exportDialog", "attachFileDialog",
-         "serviceOff", "serviceOffText", "serviceStart", "restartButton", "quitButton", "ctlPopup", "ctlQuestion",
+         "serviceOff", "serviceOffText", "serviceStart", "ctlPopup", "ctlQuestion",
          "ctlBusy", "ctlYes", "ctlNo"}
 
 

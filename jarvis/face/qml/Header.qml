@@ -22,8 +22,6 @@ Item {
     signal shrink()
     signal closeAsked()
     property bool stowable: false                          // the X only hides the window
-    property bool ctlReady: false                          // WINCTL1: Python can restart or close the service with it
-    signal ctlAsked(string cmd)
     readonly property var t: face.tokens
     readonly property int headHeight: !full ? t.size_pane_header : tight ? 52 : panelWidth <= 889 ? 62 : 68
     readonly property int hit: 44
@@ -218,20 +216,6 @@ Item {
             icon: "ring"
             label: "Halkaya küçült"
             onActivated: head.shrink()
-        }
-        IconButton {
-            objectName: "restartButton"
-            visible: head.ctlReady
-            icon: "restart"
-            label: "Yeniden Başlat"
-            onActivated: head.ctlAsked("restart")
-        }
-        IconButton {
-            objectName: "quitButton"
-            visible: head.ctlReady
-            icon: "power"
-            label: "JARVIS'i Kapat"
-            onActivated: head.ctlAsked("stop")
         }
         IconButton {
             objectName: "closeButton"

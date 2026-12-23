@@ -1066,9 +1066,9 @@ class RingMenuTests(_Recording):
         self.addCleanup(other.close)
         for way in ("hidden", "behind another window"):
             with self.subTest(way=way):
+                self.win.setVisible(way != "hidden")                          # first: Vazgeç hid it again, a show takes the focus
                 other.show()
                 other.requestActivate()
-                self.win.setVisible(way != "hidden")
                 wait_until(lambda: not self.win.isActive(), CHECK_FLOOR_MS)
                 self.assertFalse(self.win.isActive())
                 self.item("ringView").closeAsked.emit()
@@ -1114,7 +1114,16 @@ class RingMenuTests(_Recording):
         self.assertEqual("JARVIS'i Kapat", tray.QUIT)
         self.assertEqual(tray.QUIT, self.item("quitItem").property("text"))
         self.assertEqual(tray.QUIT, self.item("quitItem").property("accessibleName"))
-        self.assertEqual(tray.QUIT, self.item("quitButton").property("label"))
+
+    def test_neg_header_has_no_quit_and_no_restart(self):
+        self.ready()                                                          # wired: the header showed them only then
+        self.go("reader")
+        items = [self.item("header")]
+        for item in items:                                                    # grows: the whole tree
+            items.extend(item.childItems())
+        self.assertIn("closeButton", {i.objectName() for i in items})
+        self.assertFalse({i.objectName() for i in items} & {"quitButton", "restartButton"})
+        self.assertFalse({i.property("label") for i in items} & {tray.QUIT, tray.RESTART})
 
     def test_neg_two_fast_clicks_ask_once(self):
         self.record()

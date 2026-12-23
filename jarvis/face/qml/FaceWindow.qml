@@ -51,15 +51,34 @@ Window {
     onRecordingChanged: if (recording) showNormal()         // nothing to do for a window on screen
     property bool reducedMotion: t.motion_medium === 0
     property int windowMs: typeof t.motion_window === "number" ? t.motion_window : t.motion_slow
-    property bool ctlReady: false                          // WINCTL1: set once by Python; no ctl buttons before
+    property bool ctlReady: false                          // WINCTL1: set once by Python; the tray asks only then
     property string ctlAsk: ""                             // the tray's way to ask: "stop" or "restart"
     onCtlAskChanged: if (ctlAsk !== "") { const cmd = ctlAsk; ctlAsk = ""; askCtl(cmd) }
     signal ctlConfirmed(string cmd)                        // Evet, once per question
     onActiveChanged: if (!active) ctlPopup.close()         // focus loss is Vazgeç
+    // WINCTL3: Vazgeç puts the window back. The tray shows a hidden window and asks in one go, so what the window
+    // was before that show (shownFrom) is still known here; it is forgotten right after.
+    property int lastSeen: Window.Hidden
+    property int shownFrom: Window.Windowed                // Windowed: it was on screen
+    property var ctlFrom: null                             // {seen, ring} while a question is open
+    function forgetShow() { shownFrom = Window.Windowed }
     function askCtl(cmd) {
+        if (ctlFrom === null)                              // a second question keeps what the first one found
+            ctlFrom = {seen: shownFrom, ring: (pending || shellState) === "ring"}
+        pending = ""                                       // a Vazgeç during the animation queued the ring: not under a question
         if (shellState === "ring") go(lastPanel)
         ctlPopup.cmd = cmd
         ctlPopup.open()
+    }
+    function putBack() {
+        const from = ctlFrom
+        ctlFrom = null
+        if (from === null)                                 // Evet: the window stays for its notice
+            return
+        if (from.ring)
+            go("ring")
+        if (from.seen !== Window.Windowed && !listening()) // a recording never runs unseen
+            visibility = from.seen
     }
     readonly property string ctlBusy: {                    // what a close would cut: the answer, then the running jobs
         const names = []
@@ -171,6 +190,11 @@ Window {
     onHeightChanged: guard()
     onTargetChanged: if (shellState === "ring" && !animating) Qt.callLater(snap)
     onVisibilityChanged: (shown) => {                     // no maximise: put it back
+        if (lastSeen === Window.Hidden || lastSeen === Window.Minimized) {
+            shownFrom = lastSeen
+            Qt.callLater(forgetShow)
+        }
+        lastSeen = shown
         if (shown === Window.Maximized || shown === Window.FullScreen)
             Qt.callLater(showNormal)
         if (shown === Window.Windowed && !animating && shellState !== "ring")
@@ -297,8 +321,6 @@ Window {
             onFullToggled: win.go(win.shellState === "full" ? "reader" : "full")
             onShrink: win.go("ring")
             stowable: win.stowable
-            ctlReady: win.ctlReady
-            onCtlAsked: (cmd) => win.askCtl(cmd)
             onCloseAsked: win.stowable ? win.close() : ringItem.quitAsked()   // WINTRAY2: hide; no tray: WINCLOSE1 quit
         }
         Popup {
@@ -316,6 +338,7 @@ Window {
             enter: Transition {}
             exit: Transition {}
             onOpened: ctlNo.forceActiveFocus()             // Enter on a fresh question keeps JARVIS running
+            onClosed: win.putBack()                        // Vazgeç, Esc, a click outside, focus loss
             contentItem: Column {
                 spacing: win.t.space_12
                 Text {
@@ -346,7 +369,7 @@ Window {
                     AskButton {
                         objectName: "ctlYes"
                         text: "Evet"
-                        onClicked: { ctlPopup.close(); win.ctlConfirmed(ctlPopup.cmd) }
+                        onClicked: { win.ctlFrom = null; ctlPopup.close(); win.ctlConfirmed(ctlPopup.cmd) }
                     }
                     AskButton {
                         id: ctlNo

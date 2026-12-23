@@ -1,4 +1,4 @@
-"""WINCTL1: "Yeniden Başlat" and "JARVIS'i Kapat" in the window and the tray, jarvis_ctl --from-window, and
+"""WINCTL1: "Yeniden Başlat" and "JARVIS'i Kapat" in the tray, asked in the window, jarvis_ctl --from-window, and
 where the shortcuts live. Fakes only: no process, no Win32 handle, no real run record, no shortcut on this PC."""
 from __future__ import annotations
 
@@ -21,7 +21,14 @@ from tests import test_jarvis_ctl as J
 
 APP, shell, C, R, World, rec = T.APP, T.shell, J.C, J.R, J.World, J.rec
 WIN = 500                    # the window's pid
+SEEN = QWindow.Visibility
 SAYS = "belirsiz shell 500: "
+
+
+def walk(item):
+    yield item
+    for child in item.childItems():
+        yield from walk(child)
 
 
 def setUpModule():
@@ -299,6 +306,11 @@ class _Window(T._Shell):
         shell.wire_ctl(APP, self.win, starter, recorded)
         self.said = QSignalSpy(self.win.ctlConfirmed)
 
+    def ask(self, cmd):
+        """The tray's step (shell.stow); the header has no button for it (WINCTL3)."""
+        self.win.setProperty("ctlAsk", cmd)
+        T.shell2.frame(self, self.win)
+
     def popup(self):
         return self.item("ctlPopup").property("opened")
 
@@ -324,10 +336,10 @@ class AskTests(_Window):
         self.go("reader")
 
     def test_neg_no_confirm_no_close(self):
-        for button, question in (("quitButton", "JARVIS kapansın mı? Servis ve pencere birlikte kapanır."),
-                                 ("restartButton", "Yeniden başlatılsın mı?")):
-            with self.subTest(button=button):
-                self.click(button)
+        for cmd, question in (("stop", "JARVIS kapansın mı? Servis ve pencere birlikte kapanır."),
+                              ("restart", "Yeniden başlatılsın mı?")):
+            with self.subTest(cmd=cmd):
+                self.ask(cmd)
                 self.assertTrue(self.popup())
                 self.assertEqual(question, self.text("ctlQuestion"))
                 self.assertEqual(("Evet", "Vazgeç"), (self.text("ctlYes"), self.text("ctlNo")))
@@ -338,10 +350,10 @@ class AskTests(_Window):
         self.stays()
 
     def test_neg_esc_and_focus_loss_cancel(self):
-        self.click("quitButton")
+        self.ask("stop")
         QTest.keyClick(self.win, Qt.Key.Key_Escape)
         self.assertFalse(self.popup())
-        self.click("restartButton")
+        self.ask("restart")
         self.assertTrue(self.popup())
         other = QWindow()
         self.addCleanup(other.destroy)
@@ -354,7 +366,7 @@ class AskTests(_Window):
         self.stays()
 
     def test_neg_click_outside_cancels(self):
-        self.click("quitButton")
+        self.ask("stop")
         QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                          QPointF(6, self.win.height() - 6).toPoint())
         self.assertFalse(self.popup())
@@ -366,18 +378,18 @@ class AskTests(_Window):
             with self.subTest(proc=type(proc).__name__):
                 self.proc = proc
                 self.win.setProperty("notice", "")
-                self.click("quitButton")
+                self.ask("stop")
                 self.click("ctlYes")
                 self.assertEqual(shell.CTL_FAIL, self.win.property("notice"))
                 self.stays()
         self.proc = SimpleNamespace(poll=lambda: None)                         # it can be asked again
-        self.click("quitButton")
+        self.ask("stop")
         self.click("ctlYes")
         self.quit_once()
 
     def test_neg_missing_script_keeps_window(self):
         self.script.unlink()
-        self.click("quitButton")
+        self.ask("stop")
         self.click("ctlYes")
         self.assertEqual((shell.CTL_FAIL, []), (self.win.property("notice"), self.runs))
         self.stays()
@@ -388,7 +400,7 @@ class AskTests(_Window):
         self.assertEqual(1, len(self.runs))
 
     def test_yes_starts_ctl_hidden_and_quits(self):
-        self.click("quitButton")
+        self.ask("stop")
         self.click("ctlYes")
         self.quit_once()
         [argv] = self.runs
@@ -416,7 +428,7 @@ class AskTests(_Window):
         view = View(running=(job(1, "Rapor yaz"), job(2, "b")), done=(), scheduled=(), scheduled_hidden=False)
         made = jobs_view.build(view)
         self.assertEqual(2, len(made["running"]), made)
-        self.click("quitButton")
+        self.ask("stop")
         self.assertEqual("Süren: yanıt · Rapor yaz · 1 iş daha", self.busy("thinking", jobs=made))
         self.assertTrue(self.item("ctlBusy").isVisible())
         self.assertEqual("Süren: yanıt · Rapor yaz · 1 iş daha", self.text("ctlBusy"))
@@ -434,17 +446,40 @@ class AskTests(_Window):
             self.assertEqual("", self.busy(jobs={"running": running}))
         self.assertEqual("Süren: yanıt", self.busy(ring="thinking"))           # no job data still names the answer
 
-    def test_buttons_fit_beside_the_x(self):
+    def test_header_keeps_ring_full_and_close(self):
         for state in ("reader", "full"):
             with self.subTest(state=state):
                 self.go(state)
-                items = [self.item(n) for n in ("fullButton", "shrinkButton", "restartButton", "quitButton", "closeButton")]
+                items = [self.item(n) for n in ("fullButton", "shrinkButton", "closeButton")]
                 left = [i.mapToScene(QPointF(0, 0)).x() for i in items]
                 right = [x + i.width() for x, i in zip(left, items, strict=True)]
                 self.assertTrue(all(i.isVisible() for i in items))
                 self.assertTrue(all(a <= b for a, b in zip(right, left[1:], strict=False)), (left, right))
                 self.assertGreaterEqual(left[0], 0)
                 self.assertLessEqual(right[-1], self.win.width())
+                self.assertEqual([("restore" if state == "full" else "full", "Pencereye dön" if state == "full" else "Tam ekran"),
+                                  ("ring", "Halkaya küçült"), ("close", "Pencereyi gizle")],
+                                 [(i.property("icon"), i.property("label")) for i in items])
+        self.click("fullButton")
+        self.assertEqual("reader", self.win.property("shellState"))
+        self.click("shrinkButton")
+        self.assertEqual("ring", self.win.property("shellState"))
+        self.go("reader")
+        self.press("closeButton")
+        self.hidden_without_quit()
+
+    def test_neg_header_has_no_restart_or_quit_button(self):
+        self.assertTrue(self.win.property("ctlReady"))                         # wired: WINCTL1 showed them here
+        for state in ("reader", "full"):
+            with self.subTest(state=state):
+                self.go(state)
+                items = list(walk(self.item("header")))
+                self.assertEqual(["fullButton", "shrinkButton", "closeButton"],
+                                 [i.objectName() for i in items if i.metaObject().className().startswith("IconButton")])
+                self.assertFalse({i.property("label") for i in items} & {"Yeniden Başlat", "JARVIS'i Kapat"})
+        source = (T.shell2.QML / "Header.qml").read_text(encoding="utf-8")
+        for gone in ("restartButton", "quitButton", "ctlReady", "ctlAsked", '"restart"', '"power"'):
+            self.assertNotIn(gone, source)
 
 
 class UnrecordedTests(_Window):
@@ -452,8 +487,10 @@ class UnrecordedTests(_Window):
 
     def test_neg_no_buttons_before_the_window_can_close_the_service(self):
         self.go("reader")
-        for name in ("restartButton", "quitButton"):
-            self.assertFalse(self.item(name).isVisible(), name)
+        self.assertFalse(self.win.property("ctlReady"))
+        names = {i.objectName() for i in walk(self.item("header"))}
+        self.assertIn("closeButton", names)
+        self.assertFalse(names & {"restartButton", "quitButton"})
 
     def test_neg_window_without_a_record_of_its_own_stays(self):
         self.wire(recorded=False)
@@ -479,7 +516,7 @@ class TrayTests(_Window):
     def test_tray_menu_order(self):
         self.assertEqual(["Aç", "Yeniden Başlat", "JARVIS'i Kapat"], [a.text() for a in self.menu])
 
-    def test_tray_asks_in_the_window_each_time(self):
+    def test_tray_restart_and_quit_still_ask_first(self):
         self.wire()
         asked, popup = [], self.item("ctlPopup")
         popup.cmdChanged.connect(lambda: asked.append(popup.property("cmd")))
@@ -494,8 +531,127 @@ class TrayTests(_Window):
                     self.assertTrue(self.popup())
                     self.assertTrue(self.text("ctlQuestion").startswith(question))
                     popup.close()
+                    self.hidden_without_quit()                                 # WINCTL3: as it was before the question
+                    self.win.show()
         self.assertEqual(["restart", "stop"] * 2, asked)                       # one question per click, never an empty one
         self.assertEqual([], self.runs)
+        self.stays()
+
+    def seen(self):
+        for _again in range(5):
+            APP.processEvents()
+        return self.win.visibility()
+
+    def test_cancel_restores_the_hidden_window(self):
+        self.wire()
+        for state in ("reader", "full", "ring"):
+            for way in ("ctlNo", "esc"):
+                for action in self.menu[1:]:
+                    with self.subTest(state=state, way=way, action=action.text()):
+                        self.win.show()
+                        self.go(state)
+                        self.win.hide()
+                        action.trigger()
+                        T.shell2.frame(self, self.win)
+                        self.assertTrue(self.popup())
+                        if way == "esc":
+                            QTest.keyClick(self.win, Qt.Key.Key_Escape)
+                        else:
+                            self.press("ctlNo")
+                        self.assertEqual(SEEN.Hidden, self.seen())
+                        self.hidden_without_quit()
+                        self.assertEqual((False, state), (self.popup(), self.win.property("shellState")))
+        self.assertEqual(([], 0), (self.runs, self.said.count()))
+
+    def test_cancel_restores_the_minimized_window(self):
+        self.wire()
+        self.go("reader")
+        self.win.showMinimized()
+        self.assertEqual(SEEN.Minimized, self.seen())
+        self.menu[2].trigger()
+        self.assertEqual((SEEN.Windowed, True), (self.seen(), self.popup()))
+        self.press("ctlNo")
+        self.assertEqual(SEEN.Minimized, self.seen())
+        self.assertEqual([], self.runs)
+
+    def test_neg_cancel_keeps_a_window_that_was_on_screen(self):
+        self.wire()
+        for state in ("reader", "full", "ring"):
+            with self.subTest(state=state):
+                self.go(state)
+                self.win.hide()
+                self.menu[0].trigger()                                         # "Aç" first, the question later
+                self.assertEqual(SEEN.Windowed, self.seen())
+                self.menu[1].trigger()
+                self.assertTrue(self.popup())
+                self.press("ctlNo")
+                self.assertEqual((SEEN.Windowed, state), (self.seen(), self.win.property("shellState")))
+                self.stays()
+
+    def test_neg_window_put_away_during_the_question_does_not_come_back(self):
+        self.wire()
+        for away, seen in ((self.win.showMinimized, SEEN.Minimized), (self.win.hide, SEEN.Hidden)):
+            with self.subTest(seen=seen):
+                self.win.showNormal()
+                self.go("reader")
+                self.menu[2].trigger()
+                self.assertTrue(self.popup())
+                away()
+                self.item("ctlPopup").close()
+                self.assertEqual((seen, False), (self.seen(), self.popup()))
+
+    def test_second_question_keeps_what_the_first_one_found(self):
+        self.wire()
+        self.go("ring")
+        self.win.hide()
+        self.menu[1].trigger()
+        self.seen()
+        self.win.setProperty("ctlAsk", "stop")                                 # still open: no focus loss came between
+        self.assertTrue(self.text("ctlQuestion").startswith("JARVIS kapansın"))
+        self.press("ctlNo")
+        self.assertEqual((SEEN.Hidden, "ring"), (self.seen(), self.win.property("shellState")))
+
+    def test_second_question_during_the_animation_stays_visible(self):
+        self.wire()
+        self.go("ring")
+        self.win.hide()
+        self.win.setProperty("reducedMotion", False)
+        self.menu[1].trigger()                                                 # the ring opens, animated
+        self.item("ctlPopup").close()                                          # Vazgeç at once: the ring is queued
+        self.assertEqual((True, "ring"), (self.win.property("animating"), self.win.property("pending")))
+        self.menu[2].trigger()                                                 # no event ran: the same animation
+        self.assertTrue(self.win.property("animating"))
+        still = lambda: not self.win.property("animating")  # noqa: E731
+        self.assertTrue(T.wait_until(still, T.CHECK_FLOOR_MS))
+        self.assertEqual((SEEN.Windowed, "reader", True), (self.seen(), self.win.property("shellState"), self.popup()))
+        self.assertGreater(self.win.width(), self.item("ctlPopup").property("width"))
+        self.press("ctlNo")
+        self.assertTrue(T.wait_until(still, T.CHECK_FLOOR_MS))
+        self.assertEqual((SEEN.Hidden, "ring"), (self.seen(), self.win.property("shellState")))   # as the first one found it
+        self.assertEqual([], self.runs)
+
+    def test_cancel_hides_again_after_two_changes_in_the_turn_of_the_show(self):
+        self.wire()
+        self.go("reader")
+        self.win.hide()
+        self.seen()
+        self.win.show()
+        self.win.showMaximized()                                               # a second change, before any event
+        self.win.setProperty("ctlAsk", "stop")
+        self.assertEqual((SEEN.Windowed, True), (self.seen(), self.popup()))   # the maximise is undone, the question stays
+        self.item("ctlPopup").close()
+        self.assertEqual(SEEN.Hidden, self.seen())
+
+    def test_neg_yes_that_fails_leaves_the_window_for_its_notice(self):
+        self.wire()
+        self.proc = OSError("no")
+        self.go("ring")
+        self.win.hide()
+        self.menu[2].trigger()
+        T.shell2.frame(self, self.win)
+        self.click("ctlYes")
+        self.assertEqual((SEEN.Windowed, "reader"), (self.seen(), self.win.property("shellState")))
+        self.assertEqual(shell.CTL_FAIL, self.win.property("notice"))
         self.stays()
 
     def test_neg_tray_where_the_service_is_elsewhere(self):
@@ -507,8 +663,31 @@ class TrayTests(_Window):
         self.assertEqual([], self.runs)
 
 
+class AskRecordingTests(T._Recording):
+    __test__ = True
+
+    def test_neg_cancel_never_hides_a_recording(self):
+        self.win.setProperty("stowable", True)
+        for state in ("reader", "ring"):
+            with self.subTest(state=state):
+                self.win.show()
+                self.go(state)
+                self.win.hide()
+                self.win.show()                                                # the tray's step, in one go
+                self.win.setProperty("ctlAsk", "stop")
+                self.settle()
+                self.assertTrue(self.item("ctlPopup").property("opened"))
+                self.record()                                                  # the dictation key, while the question is open
+                seen = self.shown_as()
+                self.item("ctlPopup").close()
+                self.stays()
+                self.assertEqual(("listening", state, []), (self.state(), self.win.property("shellState"), seen))
+                self.face.talkCancel()
+                self.settle()
+
+
 class WiredTests(unittest.TestCase):
-    """shell.main: which window gets the two buttons."""
+    """shell.main: which window can restart and close the service."""
     setUp, main, running = T.W.ShellTests.setUp, T.W.ShellTests.main, T.InstanceTests.running
 
     def wired(self, mode, address=""):
