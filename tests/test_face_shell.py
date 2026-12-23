@@ -200,6 +200,7 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "jarvis.face.launch": {"jarvis.face.launch"},
                     "jarvis.face.tray": {"jarvis.face.tray"},  # WINTRAY2: lazy, real-app gate only
                     "jarvis.first_answer": {"jarvis.first_answer"},  # FIRSTANSWIRE1: the first-answer clock (lazy)
+                    "jarvis.face.appid": {"jarvis.face.appid"},  # APPID1: the taskbar identity (lazy)
                     "jarvis.run_registry": {"jarvis.run_registry"}}  # WINCLOSE2: the shell identity record (lazy)
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
 SHELL_PY_LAZY = ("jarvis.face", {"local_service"})
@@ -230,6 +231,8 @@ WATCH_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, 
 # SVCAUTOSTART1 logon registration: exactly what autostart.py imports (the per-user Run value via a lazy winreg).
 AUTOSTART_IMPORTS = {"__future__": {"annotations"}, "sys": {"sys"}, "dataclasses": {"dataclass"},
                      "pathlib": {"Path"}, "winreg": {"winreg"}}
+# APPID1 taskbar identity: exactly what appid.py imports (one shell32 call via a lazy ctypes).
+APPID_IMPORTS = {"__future__": {"annotations"}, "sys": {"sys"}, "dataclasses": {"dataclass"}, "ctypes": {"ctypes"}}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
@@ -306,6 +309,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return WATCH_IMPORTS.get(module) == names
     if file_name == "autostart.py":  # SVCAUTOSTART1: the exact import lines, nothing else
         return AUTOSTART_IMPORTS.get(module) == names
+    if file_name == "appid.py":  # APPID1: the exact import lines, nothing else
+        return APPID_IMPORTS.get(module) == names
     if file_name == "service_config.py":
         return module in SERVICE_CONFIG_IMPORTS
     if file_name == "timefmt.py":  # FACETIME1B: naive epoch arithmetic only; board's timezone name stays refused
@@ -835,7 +840,9 @@ class StaticTests(unittest.TestCase):
         self.assertEqual(len(ctypes_imports), 1)
         self.assertTrue(ctypes_imports <= set(ast.walk(default_os)))
         for path in FACE.rglob("*.py"):
-            if path.name not in {"hotkey.py", "keystore.py"}:  # keystore keeps its existing DPAPI allowance
+            # keystore keeps its existing DPAPI allowance; APPID1: appid.py makes the one shell32 call that gives the
+            # window its own taskbar id (its imports stay exact, see APPID_IMPORTS)
+            if path.name not in {"hotkey.py", "keystore.py", "appid.py"}:
                 self.assertFalse(_import_ok(path.name, "ctypes", {"ctypes"}), path)
         for module in ("socket", "http", "http.client", "urllib", "urllib.request", "urllib.parse", "ssl",
                        "subprocess", "ctypes.wintypes", "os", "math", "pathlib", "jarvis.face.port"):
@@ -1052,6 +1059,22 @@ class StaticTests(unittest.TestCase):
                               ("jarvis.face.port", {"Row"}), ("PySide6.QtCore", {"QTimer", "QThread"}),
                               ("PySide6.QtCore", {"QTimer"}), ("gc", {"collect"})):
             self.assertFalse(_import_ok("ui_gc.py", module, names), (module, names))
+
+    def test_appid_py_import_allowance_is_exact_and_only_for_appid_py(self) -> None:
+        for module, names in APPID_IMPORTS.items():
+            self.assertTrue(_import_ok("appid.py", module, set(names)), module)
+        self.assertFalse(_import_ok("other.py", "ctypes", {"ctypes"}))
+        for module, names in (("ctypes", {"WinDLL"}), ("winreg", {"winreg"}), ("subprocess", {"subprocess"}),
+                              ("os", {"os"}), ("jarvis.face.port", {"Row"}), ("PySide6.QtCore", {"QObject"})):
+            self.assertFalse(_import_ok("appid.py", module, names), (module, names))
+        self.assertFalse(_import_ok("shell.py", "jarvis.face", {"appid"}))
+
+    def test_ctypes_stays_refused_in_every_face_file_but_the_three_named_ones(self) -> None:
+        names = {path.name for path in FACE.rglob("*.py")}
+        self.assertEqual({name for name in names if _import_ok(name, "ctypes", {"ctypes"})},
+                         {"appid.py", "hotkey.py", "keystore.py"})
+        for name in ("shell.py", "autostart.py", "launch.py", "appid2.py", "my_appid.py", "appid.pyw", "new_file.py"):
+            self.assertFalse(_import_ok(name, "ctypes", {"ctypes"}), name)
 
     def test_shell_py_import_allowance_is_exact_and_only_for_shell_py(self) -> None:
         for module, names in SHELL_PY_IMPORTS.items():

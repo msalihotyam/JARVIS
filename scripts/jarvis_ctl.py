@@ -44,6 +44,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 from jarvis import run_registry  # noqa: E402
 from jarvis.face import launch  # noqa: E402  (SVCCTL4: the port probe and its config)
+from jarvis.face.appid import APP_ID  # noqa: E402
 
 CMDS = ("start", "stop", "restart", "status", "install-shortcuts")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -445,10 +446,29 @@ def _bad(v) -> bool:
     return False
 
 
+# APPID1: WScript.Shell cannot write System.AppUserModel.ID; this sets it through the link's property store.
+LINK_ID_CS = (
+    "using System; using System.Runtime.InteropServices; public static class JarvisLinkId { "
+    "[StructLayout(LayoutKind.Sequential, Pack=4)] struct Key { public Guid F; public uint P; } "
+    "[StructLayout(LayoutKind.Sequential)] struct Var { public ushort T, A, B, C; public IntPtr V, W; } "
+    '[ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] '
+    "interface IStore { void GetCount(out uint n); void GetAt(uint i, out Key k); void GetValue(ref Key k, out Var v); "
+    "void SetValue(ref Key k, ref Var v); void Commit(); } "
+    '[DllImport("shell32.dll", CharSet=CharSet.Unicode, PreserveSig=false)] static extern void '
+    "SHGetPropertyStoreFromParsingName(string p, IntPtr c, int f, ref Guid i, out IStore s); "
+    "public static void Set(string path, string id) { "
+    'Guid iid = typeof(IStore).GUID; IStore s; Key k; k.F = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"); k.P = 5; '
+    "SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 2, ref iid, out s); "
+    "Var v = new Var(); v.T = 31; v.V = Marshal.StringToCoTaskMemUni(id); "
+    "try { s.SetValue(ref k, ref v); s.Commit(); } "
+    "finally { Marshal.FreeCoTaskMem(v.V); Marshal.ReleaseComObject(s); } } }")
+
+
 def shortcut_script(root, target, icon=None):
     """The PowerShell text that writes the LINKS (start on the Desktop, MENU_CMDS in the Start menu folder
     MENU) and lists other Desktop .lnk files naming root. A Desktop link with exactly a MENU_CMDS name is
-    moved into MENU first, under a free name, so nothing is deleted or overwritten by the move. Pure;
+    moved into MENU first, under a free name, so nothing is deleted or overwritten by the move. Then every
+    link written gets APP_ID, wherever it lies; a failed id keeps that link and prints NOID. Pure;
     Refused for a value with a double quote, NUL, CR/LF or a lone surrogate."""
     if any(_bad(v) for v in (root, target)) or (icon is not None and _bad(icon)):
         return Refused("shortcut")
@@ -458,8 +478,11 @@ def shortcut_script(root, target, icon=None):
              f"$m=Join-Path $p {_psq(MENU)}",
              "if(-not (Test-Path -LiteralPath $m)){[void](New-Item -ItemType Directory -Path $m)}",
              "$w=New-Object -ComObject WScript.Shell"]
+    ids = [f"try {{ Add-Type -TypeDefinition {_psq(LINK_ID_CS)} }} catch {{}}"]  # no type: each Set below says NOID
     for name, cmd in LINKS:
         at = "$m" if cmd in MENU_CMDS else "$d"
+        ids.append(f"try {{ [JarvisLinkId]::Set([IO.Path]::Combine({at}, {_psq(name)}), {_psq(APP_ID)}) }} "
+                   "catch { 'NOID' }")
         if cmd in MENU_CMDS:
             lines += [f"$o=Join-Path $d {_psq(name)}; $n=Join-Path $m {_psq(name)}; $i=2",
                       "if(Test-Path -LiteralPath $o){while(Test-Path -LiteralPath $n){$n=Join-Path $m ("
@@ -470,7 +493,7 @@ def shortcut_script(root, target, icon=None):
         if icon is not None:
             lines.append(f"$s.IconLocation={_psq(icon + ',0')}")
         lines.append("$s.Save(); 'SHORTCUT '+$s.FullName")
-    lines += [f"$r={_psq(norm(root).rstrip(chr(92)))}", "$own=@(" + ",".join(_psq(n) for n, _ in LINKS) + ")",
+    lines += [f"$r={_psq(norm(root).rstrip(chr(92)))}", *ids, "$own=@(" + ",".join(_psq(n) for n, _ in LINKS) + ")",
               "Get-ChildItem -LiteralPath $d -Filter *.lnk | Where-Object { $own -notcontains $_.Name } | "
               "ForEach-Object { try { $l=$w.CreateShortcut($_.FullName); "
               "$t=($l.TargetPath+' '+$l.Arguments).ToLowerInvariant().Replace('/','\\').Replace('\"','')"
@@ -509,6 +532,8 @@ def install(root, deps) -> int:
             _say(deps, "taşındı: " + ln[6:])
     for path in links:
         _say(deps, "kısayol: " + path)
+    if "NOID" in lines:
+        _say(deps, "kısayola görev çubuğu kimliği yazılamadı; sabitlenen simge pencereyle birleşmez")
     for ln in lines:
         if ln.startswith("OTHER "):
             _say(deps, "R'yi açan başka kısayol: " + ln[6:])

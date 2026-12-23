@@ -4,6 +4,7 @@ Fakes only: every OpenProcess/GetProcessTimes/TerminateProcess/WaitForSingleObje
 to the World below, so no real process is opened, terminated or spawned; nothing is written to the
 Desktop; each registry lives in its own temp root. The clock and sleep are injected.
 """
+import base64
 import contextlib
 import dataclasses
 import inspect
@@ -790,6 +791,33 @@ class InstallTests(unittest.TestCase):
         self.assertNotIn("IconLocation", s)
         ico = C.shortcut_script(self.RT, "C:\\Py\\pythonw.exe", self.RT + "\\a.ico")
         self.assertEqual(ico.count(f"$s.IconLocation='{self.RT}\\a.ico,0'"), 3)
+
+    def test_every_link_main_writes_carries_the_app_id(self):
+        s = C.shortcut_script(self.RT, "C:\\Py\\pythonw.exe")
+        self.assertEqual([cmd for _, cmd in C.LINKS], ["start", "stop", "restart"])
+        want = [("$d" if cmd == "start" else "$m", name, "Salih.JARVIS") for name, cmd in C.LINKS]
+        got = re.findall(r"\[JarvisLinkId\]::Set\(\[IO\.Path\]::Combine\((\$\w), '([^']*)'\), '([^']*)'\)", s)
+        self.assertEqual(got, want)
+        self.assertEqual((s.count("[JarvisLinkId]::Set"), s.count("Add-Type")), (len(C.LINKS), 1))
+        self.assertEqual(s.count("$s.Save()"), len(C.LINKS))
+        self.assertLess(s.rindex("$s.Save()"), s.index("Add-Type"))   # an id only goes onto a saved link
+        self.assertLess(s.index("Add-Type"), s.index("[JarvisLinkId]::Set"))
+
+    def test_a_failed_id_keeps_the_links_and_says_so_once(self):
+        for failed in range(1, len(C.LINKS) + 1):
+            with self.subTest(failed=failed):
+                w = World()
+                out = link_out(["C:\\D\\old.lnk"]).replace(b"\r\n", b"\r\n" + b"NOID\r\n" * failed, 1)
+                self.assertEqual(C.install(make_root(), w.deps(shortcut_runner=lambda s: (0, out))), 0)
+                self.assertEqual(w.lines, [f"kısayol: C:\\D\\{n}" for n, _ in C.LINKS]
+                                 + ["kısayola görev çubuğu kimliği yazılamadı; sabitlenen simge pencereyle birleşmez",
+                                    "R'yi açan başka kısayol: C:\\D\\old.lnk"])
+
+    def test_the_script_fits_the_windows_command_line(self):
+        # run_ps hands it over base64-encoded; Windows cuts a command line at 32767 characters
+        deep = "C:\\" + "d" * 240
+        s = C.shortcut_script(deep, deep + "\\pythonw.exe", deep + "\\app.ico")
+        self.assertLess(len(base64.b64encode(s.encode("utf-16-le"))), 32000)
 
     def test_quotes_and_trailing_backslash(self):
         s = C.shortcut_script("C:\\it's ’x", "C:\\p.exe")
