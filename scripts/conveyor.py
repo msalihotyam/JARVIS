@@ -332,6 +332,7 @@ CRASH_PAGE = 3
 # effort of generated chain lanes; read by chain_effort(), not a default here (absent = CHAIN_MODELS).
 # build/conveyor/pace.json, re-read every pass; the orchestrator may edit it by hand.
 # "max_lanes" is not a default: when present it overrides lanes_present / lanes_away (CONV6).
+# TRAINRERUN1: optional "train_max" (whole number 1 to 12) = slices per train; read by train_max() only.
 PACE_DEFAULTS = {"mode": "full_burn", "window_start": None, "days": 7,
                  "reset_alert_pct": 95, "full_burn_limit_pct": 98, "min_free_mem_gb": 3.0,
                  "max_commit_pct": 90,
@@ -384,7 +385,7 @@ INTSEQ_SNAPSHOT_MAX_BYTES = 32 * 1024  # integration lanes (INT7, int-x): one at
 API_SWITCH_MAX = 64 * 1024  # APIPAR1 (CK09): api_lane.json is a few lines; anything bigger is refused
 API_ONLY_PAUSE = "paused (API lane only)"  # APIPAUSE1: status.json band line while run_while_paused applies
 TRAIN_RE = re.compile(r"(?i)^INT-TRAIN\d+$")  # TRAIN1: a train INT (several ready chain slices in one)
-TRAIN_MAX = 6  # TRAIN1: slices per train (architecture v2.3 11.2)
+TRAIN_MAX = 10  # TRAIN1: slices per train unless pace.json train_max says otherwise (Salih 2026-12-22); see train_max()
 TRAIN_GATHER_N, TRAIN_GATHER_S = 6, 1200  # TRAINBATCH1: a short train waits <= 20 min for one on its way
 # TRAINGUARD1A: static guards that scan all of jarvis/; every train runs them locally whatever its members touch
 # (INT-TRAIN397 added an unpinned offset writer that only the writers guard sees). A constant: no member
@@ -723,6 +724,13 @@ CI_RUN_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/(\d+)"
 CI_LOG_RE = re.compile(r"FAIL:|ERROR:|Refused|AssertionError|Traceback")
 CI_TEST_RE = re.compile(r"(?:FAIL|ERROR): (\w+) \(([\w.]+)\)")
 CI_LOG_S, CI_LOG_MAX, CI_LOG_FILE_MAX, CI_LOG_IDS = 60, 4 << 20, 200_000, 20  # H32: a train's failed log
+# TRAINRERUN1: test_parallel.py's header of a red module (a part of one has "[A..B]" behind it) and any failure head
+CI_MOD_RE = re.compile(r"===== FAILED: ([\w.]+)")
+CI_HEAD_RE = re.compile(r"(?:^|\s)(?:FAIL|ERROR): ")
+# TRAINRERUN1: build/conveyor/flaky_main.json {"<module.Class.test>": {"fix": "<slice id>", "until": <unix time>}}:
+# tests known to be unstable on main. The orchestrator writes it, the conveyor only reads it.
+FLAKY_FILE, FLAKY_MAX_BYTES, FLAKY_AHEAD_S = "flaky_main.json", 64 * 1024, 48 * 3600
+FLAKY_TEST_RE = re.compile(r"\w+(?:\.\w+){2,}")
 # a name that goes on with "/" (ci/a/b) or more name characters is not taken at all; CIBRANCHRE1: a ci/ after "/"
 # or "\" is a path segment (dev/ci/x.txt), not a branch, except after a ref prefix (refs/heads/, origin/,
 # refs/remotes/origin/) that itself starts a token, so dev/origin/ci/x.txt is still a path
@@ -4939,6 +4947,19 @@ class Conveyor:
                 self.event("chain_effort_invalid", error=f"default used: {err}")
         return good
 
+    def train_max(self, p=None):
+        """TRAINRERUN1: slices per train: pace.json train_max (a whole number 1 to 12), else TRAIN_MAX;
+        one event per distinct bad value. The only reader of TRAIN_MAX."""
+        p = self.load_pace()[0] if p is None else p
+        v = p.get("train_max", TRAIN_MAX)
+        good = type(v) is int and 1 <= v <= 12
+        err = False if good else repr(v)[:40]
+        if (self.pager_flag("train_max_invalid") or False) != err:
+            self.pager_flag("train_max_invalid", err)
+            if err:
+                self.event("train_max_invalid", error=f"default used: {err}")
+        return v if good else TRAIN_MAX
+
     def fix_effort(self, src):
         """CHAINEFF1: (effort, route note) of a FIX lane: chain_effort FIX, else the source's own, at most high."""
         if src not in EFFORTS:
@@ -5692,7 +5713,8 @@ class Conveyor:
                 p.pop("salih_keep_pct", None)  # CONVRESERVE: the keep expires with the window
                 p.pop("salih_keep_window", None)
                 keep =[*PACE_DEFAULTS, *(k for k in ("max_lanes", "min_lanes", "test_pool_tokens",
-                                                      "claude_version", "autofix_fable", "chain_effort", *RAMP_KEYS)
+                                                      "claude_version", "autofix_fable", "chain_effort", "train_max",
+                                                      *RAMP_KEYS)
                                            if k in p)]
                 (self.base / "pace.json").write_text(
                     json.dumps({k: p[k] for k in keep}, indent=2), encoding="utf-8")
@@ -8030,7 +8052,7 @@ class Conveyor:
 
     def chain_train(self, lanes, ap, ids):
         """TRAIN1 (architecture v2.3 11.1-11.3): the ready set (chain INTs whose reviews passed) lands in
-        ONE train INT: oldest first, <= TRAIN_MAX, pairwise disjoint files, base = origin/main, manifest
+        ONE train INT: oldest first, <= train_max(), pairwise disjoint files, base = origin/main, manifest
         build/conveyor/trains/<id>.json first. Landed: members leave. origin/main moved: rebuilt from the
         same set. Red: all members stay, a failed-combination record, the next train takes half."""
         ready, open_, failed = ap.get("train_ready", []), ap.get("train_open"), ap.get("train_failed", [])
@@ -8135,9 +8157,9 @@ class Conveyor:
             v = m.get("at")
             return v if type(v) in (int, float) and abs(v) < 1e18 else 0
 
-        picked, used = [], set()
+        picked, used, top = [], set(), self.train_max()
         for m in sorted(ready, key=ready_at):
-            if len(picked) >= min(TRAIN_MAX, int(ap.get("train_cap") or TRAIN_MAX)):
+            if len(picked) >= min(top, int(ap.get("train_cap") or top)):
                 break
             if used.isdisjoint(m["files"]):  # T3: a slice that would overlap waits for the next train
                 picked.append(m)
@@ -9046,21 +9068,54 @@ class Conveyor:
                              "roots": sorted({root_id(x[0]) for x in ap.get("bad", [])})}
             self.event("breaker", state="open", reason=reason[:300])
 
-    def ci_rerun_claim(self, name, sha):
+    def ci_rerun_claim(self, name, sha, third=False):
         """True once per sha: the automatic CI rerun of `sha` is recorded in autopilot.json
         before gh runs, so no other lane or re-dispatch of the sha gets one (BREAKERFIX F2).
-        Unreadable state or a failed write: False, the result stands (fail closed)."""
+        Unreadable state or a failed write: False, the result stands (fail closed).
+        TRAINRERUN1: third = the one more run after a second red by listed tests only; also once per
+        sha, and only on top of a recorded rerun, so a sha never gets more than 3 runs."""
         ap = self.auto_state()
-        if ap is None or sha in ap.get("ci_rerun", {}):
+        if ap is None:
+            return False
+        done, claim = ap.get("ci_rerun", {}).get(sha), {"lane": name, "ts": self.now()}
+        if third:
+            if done is None or "third" in done:
+                return False
+            claim = {**done, "third": claim}
+        elif done is not None:
             return False
         # ponytail: ci_rerun is never pruned (one small dict per CI'd sha); prune by ts if it grows
-        ap.setdefault("ci_rerun", {})[sha] = {"lane": name, "ts": self.now()}
+        ap.setdefault("ci_rerun", {})[sha] = claim
         try:
-            self.write_atomic(self.auto_file, json.dumps(ap, indent=2))
+            return self.write_atomic(self.auto_file, json.dumps(ap, indent=2))  # False: held open, not recorded
         except OSError as e:
             self.error(f"autopilot.json: {e}")
             return False
-        return True
+
+    def flaky_main(self):
+        """TRAINRERUN1 (CK09): {test id: fix slice} of the entries of flaky_main.json that are not past
+        "until"; {} = no list. One doubtful piece (a key that is no test id or stands twice, another
+        field, an "until" over 48 h ahead) and the whole file is no list. Read only, never written."""
+        def once(pairs):
+            if len(dict(pairs)) != len(pairs):
+                raise ValueError("a key stands twice")
+            return dict(pairs)
+
+        data, now, out = n6_json(self.base / FLAKY_FILE, FLAKY_MAX_BYTES, once), self.now(), {}
+        if data is None:
+            return {}
+        for k, v in data.items() if data else ():
+            if (not FLAKY_TEST_RE.fullmatch(k) or type(v) is not dict or set(v) != {"fix", "until"}
+                    or type(v["fix"]) is not str or not ID_RE.fullmatch(v["fix"])
+                    or type(v["until"]) not in (int, float) or not v["until"] <= now + FLAKY_AHEAD_S):
+                data = False
+                break
+            if now <= v["until"]:
+                out[k] = v["fix"]
+        if data is False:
+            self.event("flaky_main_invalid", error="not used: unreadable or malformed")
+            return {}
+        return out
 
     def chain_failed(self, name, st, fin, chains, lanes):
         """Fix lane `name` of an auto-fix chain ended non-GOOD: the chain stops (chain_dead,
@@ -9268,12 +9323,14 @@ class Conveyor:
     def ci_failed_log(self, name, ci, url):
         """H32: the failed log of a train's red run, asked once per attempt -> at most CI_LOG_IDS test ids;
         the lines that matter go to ci/<lane>-a<attempt>.txt. Reads only, decides nothing, never raises."""
-        m, key = CI_RUN_RE.fullmatch(str(url)), "failed_a2" if ci.get("rerun") else "failed_a1"
+        m = CI_RUN_RE.fullmatch(str(url))
+        key = "failed_a3" if ci.get("third") else "failed_a2" if ci.get("rerun") else "failed_a1"
         if not TRAIN_RE.match(name) or not m:
             return []
         if key in ci:
             return ci[key]
         ci[key] = []
+        ci.pop("failed_all", None)
         try:
             f = self.base / "ci" / f"{name}-{key[-2:]}.txt"
             f.parent.mkdir(exist_ok=True)
@@ -9292,10 +9349,29 @@ class Conveyor:
                 head = "\n".join([url, *(x for i, x in enumerate(lines) if i in near)]).encode("utf-8", "replace")
                 fh.write(head[:CI_LOG_FILE_MAX - len(tail) - 1] + b"\n" + tail)
             ids = (b if b.endswith("." + a) else f"{b}.{a}" for a, b in CI_TEST_RE.findall("\n".join(lines)))
-            ci[key] = list(dict.fromkeys(ids))[:CI_LOG_IDS]
+            ids = list(dict.fromkeys(ids))
+            ci[key] = ids[:CI_LOG_IDS]
+            if len(out) <= CI_LOG_MAX and ci_log_whole(lines, ci[key], ids):
+                ci["failed_all"] = True  # TRAINRERUN1: this attempt's ids are all of its failures
         except Exception as e:
             self.event("ci_log_fail", lane=name, error=type(e).__name__)
         return ci[key]
+
+    def flaky_rerun(self, name, ci, url, ids):
+        """TRAINRERUN1: True = run 3 of this sha was started, because every failed test of the red run
+        is listed in flaky_main.json. It only asks for a run: the result of that run decides."""
+        if not ids or not ci.get("failed_all"):
+            return False
+        listed = self.flaky_main()
+        if not all(t in listed for t in ids) or not self.ci_rerun_claim(name, ci["sha"], third=True):
+            return False
+        try:
+            rc, _ = self.cmd(["gh", "run", "rerun", CI_RUN_RE.search(url).group(1), "--failed"])
+        except Exception as e:
+            rc = type(e).__name__
+        ci["third"] = True  # this lane's copy of the claim
+        self.event("ci_flaky_rerun", lane=name, sha=ci["sha"], url=url, rc=rc, listed={t: listed[t] for t in ids})
+        return rc == 0
 
     def ci_step(self, name, ln, lanes):
         if "sha" not in (ln.get("ci") or {}):
@@ -9334,7 +9410,7 @@ class Conveyor:
         # cancel-in-progress is not a failure; a first failure may be a flaky shard (CIRERUN): one automatic
         # rerun per sha for either, whichever came first, across lanes and re-dispatches (BREAKERFIX: the sha
         # is recorded in autopilot.json ci_rerun before gh runs); a second red, a rerun that did not start or
-        # a record that cannot be read or written is a result
+        # a record that cannot be read or written is a result (TRAINRERUN1: a red by listed tests only gets run 3)
         ids = self.ci_failed_log(name, ci, url) if state == "failure" else []
         red = {"failed_tests": ids} if ids else {}
         if state in ("cancelled", "failure") and not ln["ci"].get("rerun") and self.ci_rerun_claim(name, ci["sha"]):
@@ -9350,6 +9426,8 @@ class Conveyor:
             if rc == 0:
                 return self.ci_slow(name, ln, f"the {'failed' if state == 'failure' else 'cancelled'} run was "
                                               "re-run once")
+        elif self.flaky_rerun(name, ci, url, ids):  # ids: a failure only
+            return self.ci_slow(name, ln, "red only by tests listed in flaky_main.json: run 3 asked for")
         line = f"CI: {url} {state}"
         try:
             with open(ln["report"], "a", encoding="utf-8") as f:  # appended, the lane's lines untouched
@@ -10716,13 +10794,27 @@ def n6_manager(path, owner):
     return n6_lease.Manager(path, owner)
 
 
-def n6_json(path, cap):
+def ci_log_whole(lines, kept, ids):
+    """TRAINRERUN1: True = the kept test ids are every failure the log lines name. False: more ids than
+    kept, a red module without one of its tests (crash, timeout), a failure head that gave no id."""
+    if len(kept) != len(ids):
+        return False
+    for x in lines:
+        m = CI_MOD_RE.search(x)
+        if m and not any(t.startswith(m.group(1) + ".") for t in ids):
+            return False
+        if CI_HEAD_RE.search(x) and not CI_TEST_RE.search(x):
+            return False
+    return True
+
+
+def n6_json(path, cap, pairs=None):
     """N6CLAIMTICK1 (CK09): the JSON object in a file of at most cap bytes; None = not there,
-    False = unreadable, over the cap, not UTF-8 JSON or not an object."""
+    False = unreadable, over the cap, not UTF-8 JSON or not an object. pairs: json's object_pairs_hook."""
     try:
         with open(path, "rb") as fh:
             raw = fh.read(cap + 1)
-        data = json.loads(raw.decode("utf-8")) if len(raw) <= cap else False
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs) if len(raw) <= cap else False
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError, MemoryError):

@@ -16041,9 +16041,9 @@ class TestTrainGather(TestChain):
         self.assertIn("train_gather", ap)
 
     def test_neg_train_max_and_disjoint_unchanged(self):
-        ms = [self.mem(c, i, [f"scripts/{c}.py"], self.t) for i, c in enumerate("ABCDEFG", 1)]
+        ms = [self.mem(c, f"{i:x}", [f"scripts/{c}.py"], self.t) for i, c in enumerate("ABCDEFGHIJK", 1)]
         ap = self.go({"train_ready": list(ms)})
-        self.assertEqual(self.opened(ap), list("ABCDEF"))  # TRAIN_MAX 6, no wait at >= 3
+        self.assertEqual(self.opened(ap), list("ABCDEFGHIJ"))  # TRAIN_MAX 10, no wait at >= 6
         self.assertEqual(ap["train_ready"], ms)
         self.c.chain_pending = []
         # B overlaps A (T3): it is on its way, so A+C wait; past the window A+C board and B stays
@@ -16486,6 +16486,312 @@ class TestAttentionSettle(Base):
         self.c.backstop(items)
         self.assertIn("L119", self.c.pager_flag("backstop"))  # paged although capped out
         self.assertEqual(len(self.c.pager_flag("backstop")), 120)
+
+
+class TestTrainRerun(AutopilotBase):
+    """TRAINRERUN1: a train that is red twice only by tests listed in flaky_main.json gets run 3 of its
+    own sha; everything doubtful is a red as before. The real pass runs; only git and gh are faked."""
+    int_lane, pending, reruns = TestCIHandoff.int_lane, TestCIHandoff.pending, TestCIHandoff.reruns
+    TRAIN, TID, OTHER = "INT-TRAIN9", "tests.test_face_view.QmlSmokeTest.test_warnings", "tests.test_a.TestA.test_b"
+
+    def setUp(self):
+        super().setUp()
+        self.git = self.c.cmd = StackGit([ORIGIN, SHA_A, SHA_B])
+        self.file = self.base / conveyor.FLAKY_FILE
+
+    def again(self):
+        self.tearDown()
+        self.setUp()
+
+    @staticmethod
+    def log(*ids, head="shard 15/16\tUNKNOWN STEP\t2026-12-22T15:18:14.4852641Z "):
+        """A failed log in the line form of the real one (INT-TRAIN729)."""
+        out = [head + "ok"]
+        for t in ids:
+            mod = ".".join(t.split(".")[:2])
+            out += [f"{head}===== FAILED: {mod} (exit 1) unittest -v --durations 0 {mod}",
+                    f"{head}FAIL: {t.split('.')[-1]} ({t}) (name='Composer.qml')",
+                    head + "Traceback (most recent call last):", head + "AssertionError: 1 != 0"]
+        return "\n".join(out) + "\n"
+
+    def flaky(self, data=None, **kw):
+        """flaky_main.json: `data` as given (bytes or JSON), else TID listed for 1 h with `kw` changed."""
+        data = {self.TID: {"fix": "H59FIX1", "until": self.t + 3600, **kw}} if data is None else data
+        self.file.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode("utf-8"))
+
+    def board(self, name=TRAIN):
+        """Train `name` with two members open, its INT lane waiting for the CI of SHA_A."""
+        self.int_lane(name, SHA_A)
+        ms = [TestTrainHold.mem(c, i, [f"scripts/{c}.py"], 1) for i, c in enumerate("BC", 1)]
+        self.keys = [m["key"] for m in ms]
+        ap = self.auto()
+        ap.update(train_ready=ms, train_open={"id": name, "start": ORIGIN, "members": self.keys})
+        self.c.auto_file.write_text(json.dumps(ap), encoding="utf-8")
+        self.pending(name, SHA_A)
+        self.git.fail[("gh", "run", "rerun")] = (0, "")
+
+    def auto(self):
+        return json.loads(self.c.auto_file.read_text(encoding="utf-8")) if self.c.auto_file.exists() else {}
+
+    def red(self, times, log=None):
+        self.git.fail[("gh", "run", "view")] = (0, self.log(self.TID) if log is None else log)
+        for _ in range(times):
+            self.git.ci(SHA_A, "failure")
+            self.c.pass_once()
+            self.t += 60
+
+    def assert_waits(self, runs):
+        """The train still waits for its CI after asking for run `runs`: nobody parked, no cap."""
+        ap = self.auto()
+        self.assertEqual(self.lanes()[self.TRAIN]["status"], "CI_PENDING")
+        self.assertEqual(self.reruns(), [["gh", "run", "rerun", "10", "--failed"]] * (runs - 1))
+        self.assertEqual(ap["train_open"]["members"], self.keys)
+        self.assertEqual([m["key"] for m in ap["train_ready"]], self.keys)
+        self.assertEqual([k for k in ("train_cap", "train_failed") if k in ap], [])
+        self.assertEqual((self.ev("ci_result"), self.ev("auto_fix")), ([], []))
+
+    def assert_red(self, runs=2):
+        """Exactly as today: the train is a failed combination, the next one takes half."""
+        ap = self.auto()
+        self.assertEqual(self.lanes()[self.TRAIN]["status"], "BLOCKED")
+        self.assertEqual(len(self.reruns()), runs - 1)
+        self.assertIsNone(ap["train_open"])
+        self.assertEqual((ap["train_cap"], [x["members"] for x in ap["train_failed"]]), (1, [self.keys]))
+        self.assertEqual(len(self.ev("ci_flaky_rerun")), runs - 2)
+        self.assertEqual((self.approvals(), self.git.pushes()), ([], []))
+
+    def test_listed_failure_reruns_and_parks_nobody(self):
+        self.flaky()
+        before = self.file.read_bytes()
+        self.board()
+        self.red(1)
+        self.assert_waits(2)  # the first red gets the rerun it always had
+        self.assertEqual(self.ev("ci_flaky_rerun"), [])
+        self.red(1)
+        self.assert_waits(3)
+        (ev,) = self.ev("ci_flaky_rerun")
+        self.assertEqual((ev["lane"], ev["sha"], ev["rc"], ev["listed"]), (self.TRAIN, SHA_A, 0, {self.TID: "H59FIX1"}))
+        self.assertEqual(ev["url"], "https://github.com/x/y/actions/runs/10")
+        self.assertEqual(len(self.ev("ci_rerun")), 1)  # n6_ci_watch: one ci_rerun row per sha
+        self.git.ci(SHA_A)  # run 3 is green: the normal way to land
+        self.c.pass_once()
+        self.assertEqual(self.lanes()[self.TRAIN]["status"], "GREEN")
+        self.assertEqual(self.file.read_bytes(), before)  # the conveyor never writes the file
+
+    def test_neg_unlisted_failure_parks_as_today(self):
+        for ids in ((self.OTHER,), (self.TID, self.OTHER)):  # one unlisted id is enough
+            with self.subTest(ids=ids):
+                self.again()
+                self.flaky()
+                self.board()
+                self.red(2, self.log(*ids))
+                self.assert_red()
+
+    def test_neg_expired_entry_is_no_entry(self):
+        self.flaky(until=self.t + 10)
+        self.board()
+        self.red(2)
+        self.assert_red()
+        self.assertEqual(self.ev("flaky_main_invalid"), [])  # past "until" is not malformed
+        self.flaky({self.TID: {"fix": "A", "until": self.t}, self.OTHER: {"fix": "B", "until": self.t - 1}})
+        self.assertEqual(self.c.flaky_main(), {self.TID: "A"})  # the others stay listed
+
+    def test_neg_third_red_run_parks(self):
+        self.flaky()
+        self.board()
+        self.red(2)
+        self.assert_waits(3)
+        self.red(1)
+        self.assert_red(runs=3)
+        self.red(2)
+        self.assertEqual(len(self.reruns()), 2)  # never a run 4
+        self.assertEqual(self.ev("ci_result")[0]["failed_tests"], [self.TID])  # run 3's own log was read
+
+    def test_neg_red_run_never_lands(self):
+        self.flaky()
+        self.board()
+        for _ in range(3):
+            self.red(1)
+            self.assertEqual((self.approvals(), self.git.pushes(), self.ev("auto_approve")), ([], [], []))
+            self.assertNotEqual(self.lanes()[self.TRAIN]["status"], "GREEN")
+        self.assertEqual([e["result"] for e in self.ev("ci_result")], ["failure"])
+        self.assertEqual(self.git.origin, ORIGIN)
+
+    def test_neg_malformed_flaky_file_is_no_list(self):
+        t, ok = self.t, {"fix": "H59FIX1", "until": self.t + 3600}
+        one = json.dumps(ok)
+        bad = {"not UTF-8": b"\xff\xfe" + json.dumps({self.TID: ok}).encode("utf-16-le"), "empty": b"", "cut": b'{"a',
+               "list": [self.TID], "null": b"null", "deep": b"[" * 60_000,
+               "over the cap": json.dumps({self.TID: ok}).encode() + b" " * 65536,  # the cap itself, not the constant
+               "key twice": f'{{"{self.TID}": {one}, "{self.TID}": {one}}}'.encode(),
+               "field twice": f'{{"{self.TID}": {{"fix": "A", "until": 1, "until": {t + 9}}}}}'.encode(),
+               "module only": {self.TID: ok, "tests.test_a": ok}, "glob": {self.TID: ok, "tests.test_a.*": ok},
+               "newline": {self.TID: ok, self.OTHER + "\n": ok}, "no dict": {self.TID: ok, self.OTHER: t + 9},
+               "no fix": {self.TID: {"until": t + 9}}, "more fields": {self.TID: {**ok, "why": "x"}}}
+        bad.update({f"fix {v!r}": {self.TID: {**ok, "fix": v}} for v in ("", "a b", None, 5, ["A"], "A\n")})
+        bad.update({f"until {v!r}": {self.TID: {**ok, "until": v}} for v in
+                    (True, None, str(t + 9), [t], float("nan"), float("inf"), t + 48 * 3600 + 1)})
+        for name, data in bad.items():
+            with self.subTest(name):
+                self.flaky(data)
+                n = len(self.ev("flaky_main_invalid"))
+                self.assertEqual(self.c.flaky_main(), {})
+                self.assertEqual(len(self.ev("flaky_main_invalid")), n + 1)
+        self.flaky(until=t + 48 * 3600)  # the last allowed second
+        self.assertEqual(self.c.flaky_main(), {self.TID: "H59FIX1"})
+        for data in (bad["key twice"], bad["module only"], bad["until True"]):  # through the real pass
+            self.again()
+            self.flaky(data)
+            self.board()
+            self.red(2)
+            self.assert_red()
+
+    def test_neg_no_flaky_file_is_silent_and_red_as_today(self):
+        self.board()
+        self.red(2)
+        self.assert_red()
+        self.assertEqual([e for e in self.events() if "flaky" in e["event"]], [])
+        self.assertFalse(self.file.exists())
+        self.flaky({})
+        self.assertEqual((self.c.flaky_main(), self.ev("flaky_main_invalid")), ({}, []))
+        self.file.unlink()
+        self.file.mkdir()  # there, but unreadable
+        self.assertEqual((self.c.flaky_main(), len(self.ev("flaky_main_invalid"))), ({}, 1))
+
+    def test_neg_a_log_that_may_hide_a_failure_gets_no_run_3(self):
+        many = [f"tests.test_m.TestM.test_{i}" for i in range(conveyor.CI_LOG_IDS + 1)]
+        good, head = self.log(self.TID), "unit\tRun tests\t2026-12-22T15:18:14.4852641Z "
+        logs = {"no ids": head + "Process completed with exit code 1.\n", "empty": "",
+                "more ids than kept": self.log(*many),
+                "log cut at the cap": self.log("tests.test_c.TestC.test_c") + "x" * conveyor.CI_LOG_MAX + "\n" + good,
+                "red module without a test": good + head + "===== FAILED: tests.test_b (timeout) unittest\n",
+                "name prefix is no match": good + head + "===== FAILED: tests.test_face (exit 1) unittest\n",
+                "head without an id": good + head + "ERROR: tests.test_c (unittest.loader._FailedTest.tests.test_c)\n",
+                "setUpClass": good + head + "ERROR: setUpClass (tests.test_c.TestC)\n"}
+        for name, log in logs.items():
+            with self.subTest(name):
+                self.again()
+                self.flaky({t: {"fix": "F", "until": self.t + 3600} for t in (self.TID, *many)})
+                self.board()
+                self.red(1)  # run 1 had a complete log: it says nothing about run 2
+                self.red(1, log)
+                self.assert_red()
+
+    def test_a_part_of_a_module_and_a_real_size_log_are_complete(self):
+        """INT-TRAIN734's header names a part of the module; a real failed log has thousands of lines."""
+        head = "shard 3/16\tUNKNOWN STEP\t2026-12-22T15:18:14.4852641Z "
+        log = (f"{head}test_x (tests.test_z.TestZ.test_x) ... ok\n" * 12_000
+               + self.log(self.TID, self.OTHER).replace("test_face_view (exit", "test_face_view[A.test_x..B] (exit"))
+        self.assertIn("[A.test_x..B]", log)
+        self.flaky({t: {"fix": "F", "until": self.t + 3600} for t in (self.TID, self.OTHER)})
+        self.board()
+        self.red(2, log)
+        self.assert_waits(3)
+        self.assertEqual(self.ev("ci_flaky_rerun")[0]["listed"], {self.TID: "F", self.OTHER: "F"})
+
+    def test_neg_run_3_that_does_not_start_is_a_red(self):
+        for how in ("rc", "raise"):
+            with self.subTest(how):
+                self.again()
+                self.flaky()
+                self.board()
+                self.red(1)
+                if how == "rc":
+                    self.git.fail[("gh", "run", "rerun")] = (1, "HTTP 403")
+                else:
+                    self.git.raise_on = ("gh", "run", "rerun")
+                self.red(1)
+                self.assertEqual(self.lanes()[self.TRAIN]["status"], "BLOCKED")
+                self.assertEqual(self.auto()["train_cap"], 1)
+                (ev,) = self.ev("ci_flaky_rerun")
+                self.assertNotEqual(ev["rc"], 0)
+
+    def test_neg_run_3_is_once_per_sha_and_never_the_first_claim(self):
+        self.c.pass_once()
+        claim = self.c.ci_rerun_claim
+        self.assertFalse(claim("INT-TRAIN9", SHA_A, third=True))  # no run 2 on record
+        self.assertTrue(claim("INT-TRAIN9", SHA_A))
+        self.assertTrue(claim("INT-TRAIN9", SHA_A, third=True))
+        first = self.auto()["ci_rerun"]
+        self.assertEqual((first[SHA_A]["lane"], first[SHA_A]["third"]["lane"]), ("INT-TRAIN9", "INT-TRAIN9"))
+        for third in (False, True):  # another lane or a re-dispatch of the same sha
+            self.assertFalse(claim("INT-TRAIN10", SHA_A, third=third))
+        self.assertEqual(self.auto()["ci_rerun"], first)
+        self.assertTrue(claim("INT-TRAIN9", SHA_B))
+        for how in ({"side_effect": OSError("disk")}, {"return_value": False}):  # False: held open by a reader
+            with mock.patch.object(self.c, "write_atomic", **how):
+                self.assertFalse(claim("INT-TRAIN9", SHA_B, third=True))
+        for f in (self.c.auto_file, self.c.auto_file.with_name("autopilot.json.bak")):
+            f.write_text("{", encoding="utf-8")
+        self.assertFalse(claim("INT-TRAIN9", SHA_B, third=True))
+
+    def test_neg_only_a_train_gets_run_3(self):
+        self.TRAIN = "INT1"
+        self.flaky()
+        self.board("INT1")
+        self.red(2)
+        self.assertEqual((self.lanes()["INT1"]["status"], len(self.reruns())), ("BLOCKED", 1))
+        self.assertEqual(self.ev("ci_flaky_rerun"), [])
+
+
+class TestTrainMax(TestChain):
+    """TRAINRERUN1: pace.json train_max sets the slices per train; anything else is TRAIN_MAX."""
+    mem = staticmethod(TestTrainHold.mem)
+
+    def setUp(self):
+        super().setUp()
+        self.git.fail[("git", "diff-tree")] = (0, "diff --git a/x b/x\n+x\n")
+
+    def pace(self, **kw):
+        (self.base / "pace.json").write_text(json.dumps({**conveyor.PACE_DEFAULTS, **kw}), encoding="utf-8")
+
+    def boarded(self, **ap):
+        """How many of 13 disjoint ready members board."""
+        self.c.chain_pending = []
+        for p in (self.base / "trains", self.root / "build/conveyor/prompts"):
+            for f in p.glob("INT-TRAIN*") if p.exists() else ():
+                f.unlink()
+        ap["train_ready"] = [self.mem(c, f"{i:x}", [f"scripts/{c}.py"], 1) for i, c in enumerate("ABCDEFGHIJKLM", 1)]
+        self.c.chain_train({}, ap, set())
+        return len(ap["train_open"]["members"])
+
+    def test_train_max_from_pace(self):
+        self.assertEqual(conveyor.TRAIN_MAX, 10)
+        self.pace()
+        self.assertEqual(self.boarded(), 10)
+        for n in (1, 7, 12):
+            self.pace(train_max=n)
+            self.assertEqual((self.c.train_max(), self.boarded()), (n, n))
+        self.assertEqual(self.boarded(train_cap=3), 3)  # a red train still halves the next one
+        self.pace(train_max=2)
+        self.assertEqual(self.boarded(train_cap=5), 2)
+        self.assertEqual([e for e in self.events() if e["event"] == "train_max_invalid"], [])
+
+    def test_neg_bad_train_max_is_the_default_with_one_event(self):
+        bad = (0, 13, -1, True, 5.0, "10", None, [5], float("nan"), 10 ** 30)
+        for n, v in enumerate(bad, 1):
+            with self.subTest(v=v):
+                self.pace(train_max=v)
+                self.assertEqual([self.c.train_max() for _ in range(3)], [10] * 3)
+                self.assertEqual(len([e for e in self.events() if e["event"] == "train_max_invalid"]), n)
+        self.assertEqual(self.boarded(), 10)
+        self.pace(train_max=4)
+        self.assertEqual(self.c.train_max(), 4)
+        self.assertFalse(self.c.pager_flag("train_max_invalid"))
+
+    def test_train_max_survives_a_quota_reset(self):
+        self.pace(train_max=8)
+        TestUsageGuard.ledger(self, 96)
+        self.c.pass_once()
+        self.t += 3600
+        TestUsageGuard.ledger(self, 56)  # a reset: pace.json is rewritten
+        self.c.pass_once()
+        pace = json.loads((self.base / "pace.json").read_text(encoding="utf-8"))
+        self.assertEqual((pace["mode"], pace["train_max"]), ("paced", 8))
+
+
+for _name in [n for n in dir(TestChain) if n.startswith("test")]:
+    setattr(TestTrainMax, _name, None)  # inherited TestChain tests stay in TestChain
 
 
 if __name__ == "__main__":
