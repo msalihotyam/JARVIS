@@ -314,6 +314,31 @@ class FileStoreSinkTest(unittest.TestCase):  # FILEBLOB1: kind "file" goes to th
         self.assertEqual(repr(self.store), "FileBlobs(pending=0, bytes=0)")
 
 
+def engine_code_gaps(source):
+    """What lets a reason of engine_proc.py pass the literal check unseen: Refused(reason) outside _fault, a
+    _fault that binds reason again, or the name Refused anywhere but in a direct call or an isinstance check."""
+    def named(node, text):  # any string field: a name, an argument, an import or except alias, a string constant
+        return any(value == text for _, value in ast.iter_fields(node))
+
+    tree = ast.parse(source)
+    nodes = list(ast.walk(tree))
+    calls = [node for node in nodes if isinstance(node, ast.Call)]
+    faults = [node for node in nodes if isinstance(node, ast.FunctionDef) and node.name == "_fault"]
+    inside = [node for fault in faults for node in ast.walk(fault)]
+    gaps = [f"outside _fault: {node.lineno}" for node in calls
+            if ast.unparse(node) == "Refused(reason)" and node not in inside]
+    params = [arg for fault in faults for arg in fault.args.args]
+    gaps += [f"reason bound in _fault: {node.lineno}" for node in inside if named(node, "reason") and node not in params
+             and not isinstance(node, (ast.Constant, ast.Attribute, ast.keyword))
+             and not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load))]
+    fine = [node.func for node in calls]
+    fine += [node.args[1] for node in calls if ast.unparse(node.func) == "isinstance" and len(node.args) == 2]
+    fine = [node for node in fine if isinstance(node, ast.Name)]
+    fine += [node for node in tree.body if isinstance(node, ast.ClassDef)]  # its own definition
+    return gaps + [f"Refused used: {getattr(node, 'lineno', 0)}" for node in nodes
+                   if named(node, "Refused") and node not in fine]
+
+
 class EngineRefusalTest(unittest.TestCase):  # DICTREASON1: a Refused is engine_error with one code-only line
     SECRET = "C:/Users/secret/talk/stt/a.wav"
 
@@ -392,6 +417,36 @@ class EngineRefusalTest(unittest.TestCase):  # DICTREASON1: a Refused is engine_
                 computed.append(ast.unparse(node))
         self.assertEqual(literals, dictation.ENGINE_CODES)
         self.assertEqual(computed, ["Refused(reason)"])  # the one in _fault: a new computed reason needs a look here
+        self.assertEqual(engine_code_gaps(self.engine_source()), [])
+
+    @staticmethod
+    def engine_source():
+        return (ROOT / "jarvis" / "engine_proc.py").read_text(encoding="utf-8")
+
+    def test_neg_reassigned_reason_is_seen(self):  # POLT3: CDX-DICTPOL1 F1
+        source, head = self.engine_source(), "    def _fault(self, reason):\n"
+        self.assertEqual(source.count(head), 1)
+
+        def check(line):
+            gaps = engine_code_gaps(source.replace(head, f"{head}        {line}\n"))
+            self.assertEqual([gap.split(":")[0] for gap in gaps], ["reason bound in _fault"])
+        each(self, ("reason = 'new_code'", "reason += '_new'", "x = (reason := 'new_code')", "import os as reason",
+                    "for reason in ('new_code',): pass", "with self._lock as reason: pass"), check)
+        moved = source.replace(head, f"    def _other(self, reason):\n        return Refused(reason)\n\n{head}")
+        self.assertEqual([gap.split(":")[0] for gap in engine_code_gaps(moved)], ["outside _fault"])
+
+    def test_neg_renamed_refused_is_seen(self):  # POLT3: CDX-DICTPOL1 F2
+        def check(line):
+            gaps = engine_code_gaps(f"{self.engine_source()}\n{line}\n")
+            self.assertEqual([gap.split(":")[0] for gap in gaps], ["Refused used"])
+        each(self, ("refuse = Refused; refuse('new_code')", "class Other(Refused): pass", "make = [Refused]",
+                    "def make(kind=Refused): return kind('new_code')", "globals()['Refused']('new_code')",
+                    "from jarvis.engine_proc import Refused as refuse", "engine_proc.Refused('new_code')",
+                    "isinstance(Refused, type)"), check)
+
+    def test_code_limit_is_32_characters(self):  # POLT3: CDX-DICTPOL1 F3; ENGINE_CODES hides the limit in _Checked
+        self.assertEqual(dictation._code("a" * 32), "a" * 32)
+        self.assertEqual(dictation._code("a" * 33), "refused")
 
     def test_unknown_engine_reason_prints_refused(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
