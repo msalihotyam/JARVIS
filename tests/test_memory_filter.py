@@ -326,6 +326,19 @@ REFUSED_SINCE_E5PROOF1 = (
     ("0850, 123, 45, 67", False, True),
     ("1.0850 123 45 67", False, True),
     ("0532, 12, 34, 567", False, True),
+    # E5PROOF1FIX3: the first two are named by the series decision, the others have the
+    # digits of a phone shape: 0 and 10 digits, 90 and 10 digits, 00 and 8 or more
+    ("0850 / 123 / 2026", True, False),
+    ("Dosya 0049 2026 000123-02", True, True),
+    ("0049-2026-12345", True, True),
+    ("INV0012345678", True, True),
+    ("0012345678905", True, True),
+    ("902345678901", True, True),
+    ("01234567890", True, True),
+    ("0 3 1 4 1 5 9 2 6 5 3", True, True),
+    ("1:05 32 123 45 67", True, True),
+    ("09 00 18 30 2026", False, True),
+    ("00:30 - 01:45 - 02:15", False, True),
 )
 
 # E5PROOF1FIX2 F3: Turkish groupings; every gap is filled with every GROUP_GAPS entry.
@@ -342,7 +355,46 @@ GROUPED_PHONES = (
     "0090 212 345 67 88",
     "0850 123 45 67",
 )
-GROUP_GAPS = (" ", "  ", ".", "-", "/", "_", " - ", " / ", ". ")
+GROUP_GAPS = (" ", "  ", ".", "-", "/", "_", " - ", " / ", ". ", " -- ", "--", " // ", " .. ", " - - ", "\n")
+
+# E5PROOF1FIX3 F1: the digits decide, not the grouping, the gap or the glued label.
+JOINED_PHONES = (
+    "Tel2:05 32 123 45 67",
+    "Tel2:90 212 345 67 89",
+    "Tel2:0049 151 23456789",
+    "Tel0049 151 23456789",
+    "Tel1.05 32 123 45 67",
+    "Gsm3:0044 7911 123457",
+    "Ayşe+45 2012 3456",
+    "Tel 2:05 32 123 45 67",
+    "0532 (12) 34 567",
+    "(05)(32)(123)(45)(67)",
+    "0532 -12 -34 -567",
+    "0 532 12 34 567",
+    "0 850 123 45 67",
+    "00 49 151 23456789",
+    "05 32 1234567",
+    "0532 1234 567",
+    "0532 12 345 67",
+    "0 5 3 2 1 2 3 4 5 6 7",
+    "902123456789",
+    "90 212 3456789",
+    "90 532 12 34 567",
+    "004915123456789",
+    "0033612345678",
+    "0045 2012 3456",
+    "Ev2tel0049 151 23456789",
+    "Hat2cep0532 -- 12 -- 34 -- 567",
+    "05-32 1234567",
+    "05 32 2012 345",
+    "0216 5550 100",
+    "020 7946 2026",
+    "Daire 5/0532 12 34 567",
+    "1.0532 12 34 567",
+    "+ 49 151 23456789",
+    "902123456789dan",
+    "05 32 1234567,05 33 1234568",
+)
 WRITTEN_PHONES = (
     "08501234567",
     "0850 1234567",
@@ -388,6 +440,31 @@ NEAR_GROUPED_PHONES = (
     "0-850 / 250 / 50 / 25",
     "0049 2026 000123",
     "00.20.2026-12345",
+    # E5PROOF1FIX3: digits that would join to a phone shape, kept apart by what they are
+    "0212 dosya 3456789",
+    "0850, 123, 45, 67",
+    "0532; 12; 34; 567",
+    "saat 05:32 123 45 67",
+    "01/2026-1234567",
+    "0123 456 2026",
+    "00 11 22 33 44 55",
+    "05 12 23 34 45 6",
+    "+12.500 / -11.250 45",
+    "0x0049151234567",
+    "4.0850 123 45 67",
+    "05.10.26 12345",
+    "sıra 0 2026-12-22 14",
+    "build+20261222",
+    "0030 1412 1533",
+    "05/2026 12345",
+    "00.123.456 789",
+    "5+4512345678",
+    "0312 14 28 567,5",
+    "0049151234f",
+    "12 + 45 2012 3456",
+    "+12.5% 10.234",
+    "05-10 250 1500",
+    "0532 ------ 12 34 567",  # six signs: past the limit of five
 )
 
 
@@ -406,7 +483,7 @@ class CategoryTableTests(unittest.TestCase):
 
     def test_grouped_phone_is_refused_with_every_gap(self):
         numbers = [n.replace(" ", gap) for n in GROUPED_PHONES for gap in GROUP_GAPS]
-        for number in (*numbers, *WRITTEN_PHONES):
+        for number in (*numbers, *WRITTEN_PHONES, *JOINED_PHONES):
             for text in (f"Ayşe's number is {number} for the delivery.", f"{number} Ayşe", f"Ayşe:{number}."):
                 with self.subTest(text=text):
                     self.assertEqual(classify_candidate_text(text).category, "phone")
@@ -517,6 +594,12 @@ class BoundedRuntimeTests(unittest.TestCase):
         "05 32 123 " * 10_000,
         "90 212 345 67 " * 7_143,
         "0532 12 34 " * 9_091,
+        "0 " * 50_000,
+        "0 -- 5 -- " * 10_000,
+        "Tel2:05 " * 12_500,
+        "+45 -- " * 14_286,
+        "00.00.00 " * 11_112,
+        "05.10 250 " * 10_000,
     )
 
     def test_scan_is_linear_on_100k_adversarial_strings(self):
@@ -526,6 +609,16 @@ class BoundedRuntimeTests(unittest.TestCase):
                 start = time.perf_counter()
                 memory_filter._scan(text)
                 self.assertLess(time.perf_counter() - start, 1.0)
+
+    def test_joined_phone_pass_is_bounded_at_the_real_length_limit(self):
+        # the 100k strings above are refused for their length before any pattern reads them
+        for unit in ("0 ", "0 -- 5 -- ", "00.00.00 ", "+45 -- ", "Tel2:05 "):
+            text = (unit * MAX_CANDIDATE_CHARS)[:MAX_CANDIDATE_CHARS]
+            shape = mock.Mock(wraps=memory_filter._JOINED_SHAPE)
+            with self.subTest(shape=unit), mock.patch.object(memory_filter, "_JOINED_SHAPE", shape):
+                self.assertIsNone(memory_filter._scan(text).category)
+                self.assertLessEqual(shape.fullmatch.call_count, 16 * len(text))
+                self.assertGreater(shape.fullmatch.call_count, 0)
 
     def test_public_entry_refuses_100k_input_fast(self):
         start = time.perf_counter()

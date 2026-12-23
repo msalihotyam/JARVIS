@@ -82,6 +82,18 @@ RAW_KEY_PHONES = (
     "\uff0b45 2012 3456",
 )
 
+# E5PROOF1FIX3 F1: forms the real writer saved when the number stood late in the text.
+LATE_TEXT_PHONES = (
+    "Tel2:05 32 123 45 67",
+    "Tel2:90 212 345 67 89",
+    "Tel2:0049 151 23456789",
+    "Tel0049 151 23456789",
+    "0532 -- 12 -- 34 -- 567",
+    "05 -- 32 -- 123 -- 45 -- 67",
+    "90 -- 212 -- 345 -- 67 -- 89",
+    "Ay\u015fe+45 2012 3456",
+)
+
 
 class FakeModel:
     """A provider adapter that returns one canned reply."""
@@ -142,6 +154,16 @@ class DoraMemoryBoundaryTests(unittest.TestCase):
                         self.explicit(NOTE, subject_key=key)
                     self.assertEqual(refused.exception.category, "phone")
                     self.assertNotIn(number, str(refused.exception))
+        self.assertEqual(self.rows(), [])
+
+    def test_phone_late_in_the_text_is_not_stored(self):
+        lead = "The courier calls first and leaves the parcel with the neighbour: "
+        self.assertGreater(len(lead), 60)
+        for number in LATE_TEXT_PHONES:
+            with self.subTest(number=ascii(number)):
+                with self.assertRaises(MemoryRecordRefused) as refused:
+                    self.explicit(lead + number)
+                self.assertEqual(refused.exception.category, "phone")
         self.assertEqual(self.rows(), [])
 
     def test_ordinary_or_blank_subject_key_keeps_its_old_answer(self):

@@ -337,11 +337,103 @@ def _has_dialled_country(text: str) -> bool:
     )
 
 
+# The patterns above know exact groupings. This pass reads the digits only: groups with
+# at most five signs between them are joined and the joined digits are compared with the
+# phone shapes. A label glued to the first group ("Tel0049", "Tel2:05 32") hides nothing.
+# "," and ";" part the values of a list. Dates, clock times, IPv4 and MAC addresses are
+# taken out first; a clock time is two digits, a colon, two digits and nothing looser.
+_JOINED_NOT_PHONE = re.compile(
+    r"(?<![\d+])(?<!\d[.,/-])(?:"
+    r"\d\d?([ ./-])(?:[0-2]?\d|3[01])\1(?:19|20)\d\d(?!\d|\.\d)"  # 22.12.2026
+    r"|" + _DATE_DAY + r"([./-])" + _DATE_MONTH + r"\2\d\d(?!\d|[./-]\d)"  # 22.12.26
+    r"|(?:19|20)\d\d([./-])\d\d?\3\d\d?(?!\d)"  # 2026-12-22
+    r"|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?!\d+\.\d+\.\d+\.\d)|(?![\d.]))){4}"  # 90.200.100.20
+    r"|\d\d([:-])\d\d(?:\4\d\d){4}(?![\d:-]))"  # 00-60-52-12-34-56
+    r"|(?<!\d)(?<!\d:)(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?![\d:])"  # 12:05
+    r"|(?<=\.\d{3})\s[\s./-]?(?:[01]\d|2[0-3])[./][0-5]\d(?!\d)"  # 250.500 14.30
+)
+_JOINED_SHAPE = re.compile(
+    r"0(?!500|512)[1-9]\d{9}"
+    r"|90[2-589]\d{9}"
+    r"|(?:\+|00)(?:" + _COUNTRY_CODE.pattern + r")(?<=\d)\d*"
+)
+_JOINED_GAP = re.compile(r"[^\w,;+%]{1,5}|_{1,5}|[^\w,;+%]_[^\w,;+%]")
+_LABEL_WITH_DIGIT = re.compile(r"\d(?:[a-f]+|x)$", re.IGNORECASE)  # "9da4b9a", "0x": a hash is no label
+_HEX_TAIL = re.compile(r"[a-f]+(?![^\W\d_])", re.IGNORECASE)  # "0049151234f", not "902123456789dan"
+
+
+def _joined_is_ordinary(groups: list[str], gaps: list[str]) -> bool:
+    """Values, times, amounts and file numbers whose digits add up to a phone shape."""
+    if len(groups) == 1:
+        return groups[0].startswith("+20") and len(groups[0]) == 9  # build+20261222
+    first, second, last = groups[0], groups[1], groups[-1]
+    values = groups[1:]
+    return (
+        all(int(value) % 5 == 0 and (len(value) < 4 or value[0] == "0") for value in values)  # 0 550 10 20 500
+        or (len(groups) >= 5 and all(int(a) < int(b) for a, b in zip(groups, values, strict=False)))
+        or all(re.fullmatch(r"(?:[01]\d|2[0-3])[0-5]\d", value) for value in values)  # 0030 1412 1533
+        # "05.10 250 1500" and "00.30 06.45": a date or time before other values
+        or (
+            len(first) == len(second) == 2
+            and (gaps[0] in (".", "/") or gaps[0] == "-" and int(second) <= 12)
+            and gaps[1:2] != gaps[:1]
+        )
+        or (len(first) == 2 and re.fullmatch(r"(?:19|20)\d\d", second) is not None)  # 01/2026-12345
+        or (len(groups) == 3 and len(first) == 4 and first[0] == "0" and first[1] != "0" and last[:2] == "20" and len(last) == 4)
+        or (len(groups) == 3 and second[:2] == "20" and len(second) == 4 and last[0] == "0")  # 0049 2026 000123
+        or (gaps[0] == "." and all(len(value) == 3 for value in values))  # +47.500 - 52.500
+    )
+
+
+def _has_joined_phone(text: str) -> bool:
+    text = _JOINED_NOT_PHONE.sub("x", text)
+    found = list(re.finditer(r"\d+", text))
+    for index, match in enumerate(found):
+        start = match.start()
+        signed = re.search(r"\+\s?$", text[max(0, start - 2) : start])
+        plus = len(signed[0]) if signed else 0
+        if not plus and not match[0].startswith(("0", "90")):
+            continue
+        before = text[max(0, start - plus - 20) : start - plus]
+        if plus and before.rstrip()[-1:].isdigit():
+            continue
+        # "120/90 212 ..." goes on from the number before it; "5/0532 ..." is a door and a mobile number
+        if re.search(r"(?<![^\W_])\d+[.,/-]$", before) and not re.fullmatch(r"05\d\d", match[0]):
+            continue
+        if _LABEL_WITH_DIGIT.search(before):
+            continue
+        if match[0] == "0" and text[match.end() : match.end() + 1] == ".":
+            continue  # 0.850 123 45 67
+        digits, groups, gaps = "+" * bool(plus), [], []
+        for at in range(index, len(found)):
+            group, end = found[at][0], found[at].end()
+            digits += group
+            groups.append(digits if at == index else group)
+            if len(digits) > 16:
+                break
+            if (
+                _JOINED_SHAPE.fullmatch(digits)
+                and (digits[0] != "+" and digits[:2] != "00" or 8 <= len(digits.lstrip("+").removeprefix("00")) <= 14)
+                and not re.match(r"[.,]\d{1,3}(?!\d|\s\d)", text[end : end + 6])
+                and not (len(groups) == 1 and _HEX_TAIL.match(text, end))
+                and not _joined_is_ordinary(groups, gaps)
+            ):
+                return True
+            if at + 1 == len(found):
+                break
+            gap = text[end : found[at + 1].start()]
+            if not _JOINED_GAP.fullmatch(gap) or re.search(r"/\s?-$", gap):  # "/ -11.250" is a signed value
+                break
+            gaps.append(gap)
+    return False
+
+
 def _has_phone(text: str) -> bool:
     return (
         any(p.search(text) for p in _PHONE_PATTERNS)
         or _key_has_foreign_phone(text)
         or _has_dialled_country(text)
+        or _has_joined_phone(text)
     )
 
 # --- precise home address ---
