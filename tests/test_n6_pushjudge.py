@@ -13,6 +13,7 @@ import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from jarvis import n6_pushjudge as m
@@ -207,6 +208,16 @@ class JudgeRefusalTests(_Case):
                       [b"tests"], [_Same("tests")], Names(["tests"])):
             with self.subTest(names=names):
                 self.recorded("CI row malformed", replace(self.candidate, ci_row={**self.row, "check_names": names}))
+        names: list[Any] = ["tests"]  # CDX F10: the caller changes its list while the row is checked
+
+        def meanwhile(items: Any) -> bool:
+            if sys._getframe(1).f_code.co_name == "_ci_row":
+                names[:] = [1]
+            return any(items)
+        with mock.patch.object(m, "any", meanwhile, create=True):
+            out = self.judge(replace(self.candidate, ci_row={**self.row, "check_names": names}))
+        self.assertEqual((names, out), ([1], m.Outcome("pass", "key 1 and key 2 held", True)))
+        (self.receipts / f"{SHA}.json").unlink()
         self.recorded("CI pending row malformed",
                       replace(self.candidate, ci_pending={**self.pending, "check_names": ["tests"]}))
         self.recorded("CI is not success for this sha", replace(self.candidate, ci_row={**good, "result": "failure"}))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import itertools
 import os
 import re
 import shlex
@@ -1356,6 +1357,44 @@ class RestartTests(RepoCase):
                                      Act("refused", "claim_open: remote main unreadable: GitUnavailable", self.sha))
                     self.assertEqual((self.claims.held, self.claims.released), ({self.sha}, []))
                     self.assertEqual(calls, ["fetch"] if fetch else ["fetch", "rev-parse"])
+
+    def test_neg_a_return_code_that_only_equals_zero_settles_nothing(self) -> None:  # CDX F5
+        old = self.base + "\n"
+        for call in ("fetch", "rev-parse"):
+            for rc, there in itertools.product((False, 0.0, None, "0"), (0, 1)):
+                calls: list[str] = []
+
+                def git(cwd: Path, *args: str, calls: list[str] = calls, call: str = call, rc: Any = rc,
+                        there: int = there) -> Any:
+                    calls.append(args[0])
+                    code, out = {"fetch": (0, ""), "rev-parse": (0, old), "merge-base": (there, "")}[args[0]]
+                    return (rc if args[0] == call else code), out
+
+                with self.subTest(call=call, rc=rc, there=there):
+                    self.open_claim()
+                    self.assertEqual(self.act(git=git),
+                                     Act("refused", "claim_open: remote main unreadable: GitUnavailable", self.sha))
+                    self.assertEqual((self.claims.held, self.claims.released), ({self.sha}, []))
+                    self.assertEqual(calls, ["fetch"] if call == "fetch" else ["fetch", "rev-parse"])
+
+    def test_neg_the_lock_is_held_while_a_claim_is_given_back(self) -> None:  # CDX F13
+        """Without it a second caller could take the sha between the store's release and our mark's end."""
+        for name, over in (("a refused push", {"approval": None}), ("an open claim that is freed", {})):
+            with self.subTest(name):
+                if over:
+                    self.restart()
+                else:
+                    self.open_claim()
+                seen: list[tuple[bool, bool]] = []
+                give = self.claims.release
+
+                def release(sha: str, seen: list[tuple[bool, bool]] = seen, give: Any = give) -> object:
+                    seen.append((m._LOCK.locked(), sha in m._OURS))
+                    return give(sha)
+
+                with mock.patch.object(self.claims, "release", release):
+                    self.assertEqual(self.act(**over).outcome, "refused")
+                self.assertEqual((seen, self.claims.held, m._OURS), ([(True, True)], set(), set()))
 
     def test_neg_open_claim_with_no_local_path_stays_blocked_without_git(self) -> None:
         for over in ({"repo": None}, {"repo": Path("work")}, {"remote": str(self.remote)}, {"remote": "origin"},

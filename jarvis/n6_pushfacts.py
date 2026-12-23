@@ -7,11 +7,9 @@ unreadable or of the wrong type means no receipt, never a refusal. Commit subjec
 The push gate's own facts (n6_pushgate.FACT_KEYS) are put together here and must pass its
 facts_refusal, or there is no receipt. Where each one comes from:
 - train_start: the manifest of the train the gate names; it must be the main the gate read.
-- ci_branch: the CI branch in the gate's facts; push_checks refuses it when lanes.json records
-  another branch for this sha.
-- pause, breaker, ci_scope: the gate has no key for them. It says them by handing over facts at
-  all: push_facts is set on the last line of push_checks, after its refusal of a stacked CI, and
-  push_deferred lets no approval that far while PAUSE or the breaker is on.
+- pause, breaker, ci_scope, ci_branch: the gate hands over the values it used. ci_branch is the
+  branch in the lane's own CI record for this sha, None when it has none. Nothing here fills in
+  for one that is missing.
 A receipt is an observation, never a permission.
 """
 from __future__ import annotations
@@ -32,6 +30,7 @@ from jarvis.n6_ffrehearse import _linked  # pyright: ignore[reportPrivateUsage]
 from jarvis.n6_pushgate import (
     _LANE_RE,  # pyright: ignore[reportPrivateUsage]
     _SHA_RE,  # pyright: ignore[reportPrivateUsage]
+    FACT_KEYS,
     facts_refusal,
     key1_refusal,
 )
@@ -44,7 +43,8 @@ from jarvis.n6_pushjudge import (
 )
 
 Cmd = Callable[[list[str]], tuple[int, str]]
-FACTS = frozenset({"sha", "main", "ci", "train", "state", "url"})  # what the gate hands over, all str
+FACTS = frozenset({"sha", "main", "ci", "train", "state", "url"})  # what the gate hands over, all str, and
+GATE_FACTS = frozenset(FACT_KEYS) - {"train_start"}  # these, which facts_refusal checks
 MAX_MANIFEST_BYTES = 1 << 20
 # refusals that say the judge could not read what it was given (a file in `box`, git output that is cut or
 # contradicts itself), not that a rule does not hold; the ends are fixed, so a path name cannot imitate one
@@ -119,7 +119,7 @@ def _judge(cmd: Cmd, root: Path, box: Path, key1: Path, sha: str, facts: object,
             raise NoReceipt("git show: jarvis/memory.py came back empty")
         return [x.rstrip() for x in text.splitlines() if x.lstrip().startswith("SCHEMA_VERSION")]
 
-    if type(facts) is not dict or facts.keys() != FACTS or any(type(x) is not str for x in facts.values()):
+    if type(facts) is not dict or facts.keys() != FACTS | GATE_FACTS or any(type(facts[k]) is not str for k in FACTS):
         raise NoReceipt("the gate handed over no complete facts")
     main, ci, train = facts["main"], facts["ci"], facts["train"]
     if facts["sha"] != sha or key1.name != f"push-{sha}-{ci}" or facts["state"] != "success":
@@ -134,8 +134,7 @@ def _judge(cmd: Cmd, root: Path, box: Path, key1: Path, sha: str, facts: object,
         raise NoReceipt("key 1 is gone")
     header = key1_refusal(key1.name, record.encode("utf-8"))[1]  # an invalid one is for the judge to refuse
     start, authors = _authors(root, train, main)
-    why = facts_refusal({"train_start": start, "pause": False, "breaker": False, "ci_scope": "alone",
-                         "ci_branch": "ci/" + ci}, "ci/" + key1.name.removeprefix(f"push-{sha}-"))[0]
+    why = facts_refusal({"train_start": start, **{k: facts[k] for k in GATE_FACTS}}, "ci/" + ci)[0]
     if why:
         raise NoReceipt(why)
     author = header["lane"] if header and header["lane"] in authors else authors[0]  # key 2 has room for one

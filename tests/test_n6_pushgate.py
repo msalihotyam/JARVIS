@@ -303,6 +303,10 @@ class GateTest(GateFixture):
             self.assertNotIn(word, source.replace("never ``--force``", ""))
 
 
+class _Text(str):
+    """Equal to the str it was made from, yet not exactly a str."""
+
+
 class FactsTests(GateFixture):
     """What only the caller knows: every fact is required, exact and clear, or nothing is pushed."""
 
@@ -332,6 +336,10 @@ class FactsTests(GateFixture):
         for extra in ("force", 1, None):
             with self.subTest(extra=extra):
                 self.refuse({**self.facts(), extra: False}, "facts: a key the gate does not know")
+        for key in m.FACT_KEYS:  # CDX F8: a name that only equals the fact's
+            with self.subTest(subclass=key):
+                facts = {_Text(k) if k == key else k: v for k, v in self.facts().items()}
+                self.refuse(facts, "facts: a key the gate does not know")
         self.refuse({}, "facts: train_start is missing")
         self.assertEqual(self.run_gate().status, "pushed")  # the same call with every fact goes through
 
@@ -366,12 +374,13 @@ class FactsTests(GateFixture):
     def test_neg_stacked_ci(self):
         self.refuse(self.facts(ci_scope="stacked"),
                     "facts: ci_scope is stacked: the CI result is not of this candidate alone")
-        for bad in (None, True, "", "Alone", "alone ", "success", ["alone"], b"alone"):
+        for bad in (None, True, "", "Alone", "alone ", "success", ["alone"], b"alone", _Text("alone")):
             with self.subTest(repr(bad)):
                 self.refuse(self.facts(ci_scope=bad), "facts: ci_scope is not alone or stacked")
 
     def test_neg_foreign_branch(self):
-        for bad in (None, True, "", "x", "ci/y", "ci/X", "ci/x ", "origin/ci/x", "refs/heads/ci/x", ["ci/x"], b"ci/x"):
+        for bad in (None, True, "", "x", "ci/y", "ci/X", "ci/x ", "origin/ci/x", "refs/heads/ci/x", ["ci/x"], b"ci/x",
+                    _Text("ci/x")):
             with self.subTest(repr(bad)):
                 self.refuse(self.facts(ci_branch=bad), "facts: ci_branch is not the branch key 1 names")
         name, record = self.key(ci="y")  # key 1 names another branch than the lane pushed
