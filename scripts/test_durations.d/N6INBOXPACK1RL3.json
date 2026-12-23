@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_conveyor.TestTrainHold": 4.0,
+    "tests.test_conveyor.TestPreserved": 147.7,
+    "tests.test_conveyor.TestCleanupSnapshot": 0.2,
+    "tests.test_n6_shadow_run.Phase4IntseqTest": 18.9,
+    "tests.test_n6_shadow_run.Phase4CleanupTest": 1.4
+  }
+}

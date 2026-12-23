@@ -3163,6 +3163,289 @@ class TestIntseqSnapshot(unittest.TestCase):
         self.assertEqual(self.snap([{"id": "INT1"}], head=boom), [])
 
 
+class TestCleanupSnapshot(unittest.TestCase):
+    """N6P4INBOX2: the R21 cleanup snapshot is bounded, repo-relative and never stops a cleanup."""
+
+    HEAD = "c" * 40
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.report = self.root / "build" / "reports" / "N6X1.md"
+        self.report.parent.mkdir(parents=True)
+        self.report.write_text("STATUS: PASS\n", encoding="utf-8")
+
+    def run_step(self, why, branch="lane/n6x1", on_main=True, event=None, proof=None, name="N6X1", rc=None,
+                 **ln_over):
+        """`why` None: a removal whose tip is on main, else a kept lane; `proof` adds to what remove_worktree filled."""
+        seen = []
+        wt = self.root / ".claude" / "worktrees" / "n6x1"
+        wt.mkdir(parents=True, exist_ok=True)  # branch_of is only asked while the worktree exists
+
+        def cmd(args, *a, **k):
+            if "rev-parse" in args:
+                return 0, self.HEAD + "\n"
+            if "merge-base" in args:
+                return (0 if on_main else 1) if rc is None else rc, ""
+            return 1, ""
+        ns = types.SimpleNamespace(root=self.root, cmd=cmd, now=lambda: 5000.0,
+                                   worktree_of=lambda a: wt, branch_of=lambda w: (0, branch),
+                                   collected_ts=lambda ln: 1000.0,
+                                   event=event or (lambda kind, **kw: seen.append((kind, kw))))
+        ln = {"worktree": str(wt), "report": str(self.report), "status": "PASS",
+              "report_pin": {"sha256": "d" * 64}, "cleanup": {}, **ln_over}
+        facts = conveyor.Conveyor.cleanup_facts(ns, ln)
+        did = {"branch": branch, "tip": self.HEAD, **(
+            {"decision": "delete", "gone": True, "pairs": [], "main_shas": [self.HEAD]} if why is None else
+            {"decision": "keep", "gone": False})}
+        conveyor.Conveyor.cleanup_snapshot(ns, name, facts, {**did, **(proof or {})})
+        return seen
+
+    def facts(self, rev=(0, "c" * 40), wt="n6x1", make=True, **ln_over):
+        path = self.root / ".claude" / "worktrees" / wt
+        if make:
+            path.mkdir(parents=True, exist_ok=True)
+
+        def cmd(args, *a, **k):
+            if isinstance(rev, Exception):
+                raise rev
+            return rev if "rev-parse" in args else (0, "")
+        ns = types.SimpleNamespace(root=self.root, cmd=cmd, worktree_of=lambda a: path,
+                                   branch_of=lambda w: (0, "lane/n6x1"), collected_ts=lambda ln: 1000.0)
+        ln = {"report": str(self.report), "status": "PASS", "cleanup": {}, **ln_over}
+        return conveyor.Conveyor.cleanup_facts(ns, {k: v for k, v in ln.items() if v is not None})
+
+    def test_neg_each_unreadable_fact_gives_no_facts(self):
+        """N6INBOXPACK1: one wrong input per call."""
+        self.assertEqual(self.facts()["head"], self.HEAD)
+        for case in [{"wt": "../../../n6x1", "make": False, "cleanup": {"branch": "b"}},  # outside the repo
+                     {"wt": "gone", "make": False},  # no folder: its branch is never asked
+                     {"cleanup": {"branch": 5}}, {"rev": (1, self.HEAD)}, {"rev": (0, "C" * 40)},
+                     {"rev": RuntimeError("git")}]:
+            with self.subTest(case=case):
+                self.assertIsNone(self.facts(**case))
+        self.assertIs(self.facts(report=None)["evidence"]["report"], False)  # a missing report is a fact
+
+    UNPROVEN = "decision delete; ref gone True; merge-base rc={}; proof not complete"
+
+    def assert_unproven(self, proof, on_main=False, moved=False):
+        """RLFIX4 F1: the ref is gone without a complete proof: an unknown row with the facts as they were read."""
+        ((_, kw),) = self.run_step(None, on_main=on_main, proof=proof)
+        self.assertEqual(kw["decision"], {"event": "unknown", "step": "worktree"}, proof)
+        self.assertEqual(kw["proof"], {"note": self.UNPROVEN.format(int(not on_main)) + "; another branch or tip" * moved})
+        self.assertEqual((kw["head"], kw["branch"], kw["main_shas"], "commits" in kw),
+                         (self.HEAD, "lane/n6x1", [self.HEAD] * on_main, False), proof)
+        self.assertEqual(kw["evidence"], {"report": True, "receipt": "d" * 64, "merged": on_main, "picks": {}})
+
+    def test_neg_odd_proof_leaves_the_facts_alone(self):
+        """N6INBOXPACK1: an odd tip or pair is not a proof, and the row is still written."""
+        good, base = {"commit": self.HEAD, "main": "1" * 40}, {"branch": "other", "tip": self.HEAD,
+                                                                   "main_shas": ["1" * 40]}
+        for proof in [{**base, "tip": "C" * 40, "pairs": []}, {**base, "tip": "C" * 40, "pairs": None},
+                      {**base, "pairs": [{**good, "commit": 5}, good]},
+                      {**base, "pairs": [{**good, "commit": "C" * 40}, good]}]:
+            with self.subTest(proof=proof):
+                self.assert_unproven(proof, moved=True)
+        ((_, kw),) = self.run_step("kept", on_main=False, proof={})
+        self.assertEqual((kw["head"], kw["branch"]), (self.HEAD, "lane/n6x1"))  # a refusal deleted no tip
+        self.assertEqual(kw["decision"], {"event": "cleanup_refused", "step": "worktree"})
+        self.assert_unproven({**base, "tip": "e" * 40, "pairs": None}, moved=True)  # another tip deleted, unpaired
+        cap = conveyor.CLEANUP_SNAPSHOT_MAX_BYTES
+        self.assertEqual(self.run_step(None, branch="b" * cap, name=5), [("cleanup_snapshot", {"truncated": True})])
+
+    def test_neg_pair_on_main_answers_none_when_git_is_odd(self):
+        m, c = "1" * 40, "a" * 40
+
+        def pair(log=(0, f"\x01{m}\n\0a.py\0"), tree=(0, "a.py\0")):
+            ns = types.SimpleNamespace(cmd=lambda args, *a, **k: log if "log" in args else tree)
+            return conveyor.Conveyor.pair_on_main(ns, "ref", "main", [c])
+        self.assertEqual(pair(), [{"commit": c, "main": m, "how": "content"}])
+        for case in [{"log": (1, f"\x01{m}\n\0a.py\0")}, {"log": (0, "\x01" + "Z" * 40 + "\n\0a.py\0")},
+                     {"tree": (1, "a.py\0")}, {"tree": (0, "b.py\0")}]:
+            with self.subTest(case=case):
+                self.assertIsNone(pair(**case))
+
+    def test_removal_proof_fills_picks(self):
+        """N6P4INBOX2FIX2 F1: the snapshot carries the pairs remove_worktree's own proof used."""
+        a, m1, m2 = "a" * 40, "1" * 40, "2" * 40
+        pairs = [{"commit": a, "main": m1, "how": "content"}, {"commit": self.HEAD, "main": m2, "how": "content"}]
+        proof = {"branch": "lane/n6x1", "tip": self.HEAD, "pairs": pairs, "main_shas": [m1, m2],
+                 "ref": "main", "how": "content"}
+        ((_, kw),) = self.run_step(None, on_main=False, proof=proof)
+        self.assertEqual((kw["commits"], kw["main_shas"], kw["head"]), ([a, self.HEAD], [m1, m2], self.HEAD))
+        self.assertEqual(kw["evidence"], {"report": True, "receipt": "d" * 64, "merged": True,
+                                          "picks": {a: m1, self.HEAD: m2}})
+        self.assertEqual(kw["proof"], {"ref": "main", "how": "content"})
+        squash = [{**pairs[0], "main": m2}, pairs[1]]  # F10: two distinct commits, one main pick
+        ((_, kw),) = self.run_step(None, on_main=False, proof={**proof, "pairs": squash, "main_shas": [m2]})
+        self.assertEqual((kw["commits"], kw["main_shas"]), ([a, self.HEAD], [m2]))  # deduplicated
+        ((_, kw),) = self.run_step(None, on_main=False, proof={**proof, "pairs": [], "main_shas": [self.HEAD]})  # tip on main
+        self.assertEqual((kw["main_shas"], "commits" in kw, kw["evidence"]["merged"]), ([self.HEAD], False, True))
+        tip = "e" * 40  # the tip the removal proved and deleted is the head the judge sees
+        ((_, kw),) = self.run_step(None, on_main=False, proof={**proof, "tip": tip, "main_shas": [m2],
+                                                               "pairs": [{**pairs[1], "commit": tip}]})
+        self.assertEqual((kw["head"], kw["commits"], kw["evidence"]["picks"]), (tip, [tip], {tip: m2}))
+
+    def test_neg_proof_not_used_keeps_merged_false(self):
+        good = {"commit": self.HEAD, "main": "1" * 40, "how": "content"}
+        proof = {"branch": "lane/n6x1", "tip": self.HEAD, "main_shas": ["1" * 40]}
+        for res in [{"pairs": None}, {**proof, "pairs": [None], "main_shas": []},  # what off_main leaves without pairs
+                    {**proof, "pairs": [good], "main_shas": ["2" * 40]},  # the pair's main is not proven
+                    *({**proof, "pairs": [], "main_shas": m}  # no pairs: only the tip itself is a proof
+                      for m in (None, [], self.HEAD, (self.HEAD,), [5], [int("1" * 40)], ["c" * 7], ["1" * 40],
+                                [self.HEAD, "1" * 40])),
+                    {**proof, "pairs": [None, good]}, {**proof, "pairs": [good, None]},  # one commit without a main sha
+                    {**proof, "pairs": [{**good, "commit": "a" * 40}]},  # pairs not ending at the tip
+                    {**proof, "pairs": [{**good, "main": "1" * 7}]}, {**proof, "pairs": [{**good, "main": None}]},
+                    {**proof, "pairs": [{**good, "commit": "C" * 40}]}, {**proof, "pairs": [good, "x"]},
+                    *({**proof, "pairs": [{**good, "main": m}], "main_shas": [m]}  # named on both sides, but no sha
+                      for m in (None, 5, "1" * 7, "C" * 40)),
+                    {**proof, "pairs": "reason"}, {**proof, "pairs": [{"commit": self.HEAD}]},
+                    {**proof, "pairs": [good], "tip": "c" * 7},
+                    {**proof, "pairs": [good], "tip": None}]:
+            for on_main in (False, True):  # F14: the facts' own ancestry is no proof of a removal
+                self.assert_unproven(res, on_main, moved=res.get("tip", self.HEAD) != self.HEAD)
+        ((_, kw),) = self.run_step("kept: not provably on main", on_main=False, proof={})
+        self.assertEqual((kw["main_shas"], kw["evidence"]["merged"]), ([], False))  # a refusal used no proof
+        self.assertEqual(kw["decision"], {"event": "cleanup_refused", "step": "worktree"})
+        ((_, kw),) = self.run_step(None, on_main=False, proof={**proof, "pairs": [good]})
+        self.assertEqual((kw["main_shas"], kw["evidence"]["merged"]), (["1" * 40], True))
+        self.assertEqual(kw["decision"], {"event": "cleanup", "result": "removed"})
+
+    def test_neg_no_removal_row_without_main_shas(self):
+        """RLFIX4 F1: every removal the snapshot can write names the main commits; without them it is no removal."""
+        h, m, a = self.HEAD, "1" * 40, "a" * 40
+        last, first = {"commit": h, "main": m}, {"commit": a, "main": "2" * 40}
+        tips = [h, a, h[:7], None]
+        pairings = [[], [last], [first, last], [{**first, "main": m}, last], [first], [None], [None, last], [last, None], None]
+        shas = [[h], [m], ["2" * 40, m], [a], [], None]
+        whole = [(h, [], [h]), (a, [], [a]),  # the tip itself
+                 *((h, p, on) for p in pairings[1:4:2] for on in ([m], ["2" * 40, m])),  # every commit has its main sha
+                 (h, [first, last], ["2" * 40, m]), (a, [first], ["2" * 40, m])]
+        removals = 0
+        for did, gone in itertools.product(("delete", "keep", None), (True, False, None)):
+            for tip, pairs, on in itertools.product(tips, pairings, shas):
+                with self.subTest(did=did, gone=gone, tip=tip, pairs=pairs, on=on):
+                    ((_, kw),) = self.run_step(None, on_main=False, proof={
+                        "decision": did, "gone": gone, "tip": tip, "pairs": pairs, "main_shas": on})
+                    removal = kw["decision"]["event"] == "cleanup"
+                    self.assertEqual(removal, (did, gone) == ("delete", True) and (tip, pairs, on) in whole)
+                    if removal:
+                        removals += 1
+                        self.assertTrue(kw["main_shas"])
+                        self.assertEqual((kw["main_shas"], kw["evidence"]["merged"], kw["head"]), (on, True, tip))
+        self.assertEqual(removals, len(whole))
+
+    def test_table_decision_and_outcome_must_fit(self):
+        """RLFIX3: decision x ref x merge-base; only a proven delete that happened and a proven keep count."""
+        filled = {"branch": "lane/n6x1", "tip": self.HEAD, "main_shas": ["1" * 40],
+                  "pairs": [{"commit": self.HEAD, "main": "1" * 40}]}
+        removal, kept = {"event": "cleanup", "result": "removed"}, {"event": "cleanup_refused", "step": "worktree"}
+        for did in ("delete", "keep", None):
+            for gone in (True, False, None):
+                for rc in (0, 1, 128, -1):
+                    with self.subTest(did=did, gone=gone, rc=rc):
+                        ((_, kw),) = self.run_step("kept", rc=rc, proof={**filled, "decision": did, "gone": gone,
+                                                                        "note": "update-ref rc=1"})
+                        want = (removal if (did, gone) == ("delete", True) else
+                                kept if (did, gone, rc) == ("keep", False, 1) else {"event": "unknown", "step": "worktree"})
+                        self.assertEqual(kw["decision"], want)
+                        self.assertNotIn("ancestry", kw)
+                        if want == removal:  # the proof, whatever merge-base said
+                            self.assertEqual((kw["main_shas"], kw["evidence"]["merged"]), (["1" * 40], True))
+                        elif want != kept:
+                            self.assertEqual(kw["proof"], {"note": f"update-ref rc=1; decision {did}; ref gone {gone}; "
+                                                                   f"merge-base rc={rc}"})
+        ((_, kw),) = self.run_step("kept", on_main=False, proof={"branch": "other"})
+        self.assertEqual(kw["decision"]["event"], "unknown")  # the ref that was asked is not the row's branch
+        for tip in ("2" * 40, "", None):
+            ((_, kw),) = self.run_step("kept", on_main=False, proof={"tip": tip})
+            self.assertEqual(kw["decision"]["event"], "unknown")  # the facts are about another commit
+        ((_, kw),) = self.run_step("kept", on_main=False, proof={"decision": None, "gone": None})
+        self.assertEqual(kw["proof"]["note"], "decision None; ref gone None; merge-base rc=1")
+
+    def test_f6_cap_counts_event_and_ts(self):
+        """N6P4INBOX2FIX2 F6: a record under the cap only without ts/event is truncated."""
+        ((_, kw),) = self.run_step(None, branch="b")
+        n = conveyor.CLEANUP_SNAPSHOT_MAX_BYTES - len(json.dumps(kw, ensure_ascii=True)) - 5
+        ((_, kw),) = self.run_step(None, branch="b" * (1 + n))
+        self.assertEqual(kw, {"lane": "N6X1", "truncated": True})
+        n -= len(json.dumps({"ts": conveyor.iso(5000.0), "event": "cleanup_snapshot"})) + 5
+        ((_, kw),) = self.run_step(None, branch="b" * (1 + n))
+        row = {"ts": conveyor.iso(5000.0), "event": "cleanup_snapshot", **kw}
+        self.assertLessEqual(len(json.dumps(row, ensure_ascii=True)), conveyor.CLEANUP_SNAPSHOT_MAX_BYTES)
+        self.assertNotIn("truncated", kw)
+
+    def test_f14_neg_the_proof_label_never_costs_a_row(self):
+        """Over the cap the proof's ref and how go first; the facts the judge reads stay."""
+        label = {"ref": "origin/main", "how": "ancestor"}
+
+        def row(n):
+            ((_, kw),) = self.run_step(None, proof={"branch": "b" * n, "tip": self.HEAD, "pairs": [],
+                                                    "main_shas": [self.HEAD], **label})
+            return kw, len(json.dumps({"ts": conveyor.iso(5000.0), "event": "cleanup_snapshot", **kw},
+                                      ensure_ascii=True))
+        cap = conveyor.CLEANUP_SNAPSHOT_MAX_BYTES
+        full = cap - row(1)[1] + 1  # the branch length that fills the cap with the label
+        kw, size = row(full)
+        self.assertEqual((size, kw["proof"]), (cap, label))
+        bare = full + len(', "proof": ' + json.dumps(label))
+        for n in (full + 1, bare):
+            kw, size = row(n)
+            self.assertEqual((size, "proof" in kw), (cap - bare + n, False))
+            self.assertEqual((kw["main_shas"], kw["evidence"]["merged"]), ([self.HEAD], True))
+        self.assertEqual(row(bare + 1)[0], {"lane": "N6X1", "truncated": True})
+
+    def test_f9_neg_truncated_row_drops_a_long_lane_name(self):
+        """N6P4INBOX2FIX3 F9: the truncated fallback keeps the lane only up to 200 chars."""
+        ((_, kw),) = self.run_step(None, branch="b" * 5000, name="N" * 200)
+        self.assertEqual(kw, {"lane": "N" * 200, "truncated": True})
+        for name in ("N" * 201, "N" * 5000):
+            ((_, kw),) = self.run_step(None, branch="b" * 5000, name=name)
+            self.assertEqual(kw, {"truncated": True})
+
+    def test_f2_neg_moved_tip_without_pairs_is_not_merged(self):
+        """N6P4INBOX2FIX3 F2: the removal deleted another tip and has no pairs: never the facts head as merged."""
+        for pairs in (None, [None]):
+            for on_main in (False, True):
+                self.assert_unproven({"tip": "e" * 40, "pairs": pairs, "main_shas": []}, on_main, moved=True)
+                self.assert_unproven({"pairs": pairs, "main_shas": []}, on_main)
+
+    def test_f4_neg_receipt_and_status_need_their_format(self):
+        """N6P4INBOX2FIX3 F4: a receipt is 64 lowercase hex and a status one upper-case word, else None."""
+        for pin, status in [({"sha256": "D" * 64}, "pass!"), ({"sha256": "x"}, "P" * 40),
+                            ({"sha256": "g" * 64}, 7), ({"sha256": "d" * 63}, ""), ([], "pass")]:
+            ((_, kw),) = self.run_step(None, report_pin=pin, status=status)
+            self.assertEqual((kw["evidence"]["receipt"], kw["status"]), (None, None), (pin, status))
+        ((_, kw),) = self.run_step(None, status="CI_PENDING")
+        self.assertEqual((kw["evidence"]["receipt"], kw["status"]), ("d" * 64, "CI_PENDING"))
+
+    def test_neg_snapshot_has_no_absolute_paths(self):
+        ((kind, kw),) = self.run_step("kept")
+        self.assertEqual(kind, "cleanup_snapshot")
+        self.assertEqual(kw["decision"], {"event": "unknown", "step": "worktree"})  # kept, yet merge-base says merged
+        self.assertEqual(kw["worktree"], ".claude/worktrees/n6x1")
+        text = json.dumps(kw)
+        for bad in (str(self.root), self.root.as_posix(), ":\\\\", ":/"):
+            self.assertNotIn(bad, text)
+        self.assertEqual((kw["head"], kw["main_shas"], kw["timeout_s"]), (self.HEAD, [self.HEAD], conveyor.CLEANUP_S))
+        self.assertEqual(kw["evidence"], {"report": True, "receipt": "d" * 64, "merged": True, "picks": {}})
+        self.assertEqual(kw["finished_ts"], "1970-01-01T00:16:40+00:00")  # aware, the judge rejects naive
+
+    def test_neg_bounded_snapshot_size(self):
+        ((_, kw),) = self.run_step(None, branch="b" * conveyor.CLEANUP_SNAPSHOT_MAX_BYTES)
+        self.assertEqual(kw, {"lane": "N6X1", "truncated": True})
+        ((_, kw),) = self.run_step(None, on_main=False)
+        self.assertEqual((kw["decision"], kw["main_shas"]), ({"event": "cleanup", "result": "removed"}, [self.HEAD]))
+
+    def test_neg_snapshot_error_never_raises(self):
+        def boom(kind, **kw):
+            raise OSError("disk full")
+        self.assertEqual(self.run_step(None, event=boom), [])
+        self.assertEqual(self.run_step(None, branch=""), [])  # no branch: nothing to judge, no event
+
+
 KEY = "sk-ant-SECRET-reader-key-42"
 
 
@@ -3822,7 +4105,7 @@ class TestCleanup(Base):
         self.c.pass_once()
         a = self.fake.agent(name)
         a.update({"state": "done", "status": "idle", **(agent or {})})
-        self.report(name, status)
+        self.report(name, status, mtime=self.t)  # the fake clock: a real mtime can predate the dispatch
         self.c.pass_once()
         self.assertTrue(self.lanes()[name]["finished"])
         return a["id"]
@@ -4500,7 +4783,7 @@ N6_OFF_RECORDS = ("", *(json.dumps({"signoff_id": s, "decision": "K171", "opened
 
 class TestN6LimitedHook(Base):
     """N6-LIMIT1: LIMITED_ON ticks n6_limited_run at most every N6_LIMITED_S; n6-marked
-    slices start only through N6's claim; absent switch = unchanged conveyor."""
+    slices start only through N6's claim; absent switch = no tick, a marked T1 row is the conveyor's own again."""
 
     def on(self):
         from tests.test_n6_limited_run import write_signed
@@ -4584,7 +4867,7 @@ class TestN6LimitedHook(Base):
                 self.backlog({"id": "A", "tier": "T1", "n6": True}, {"id": "B", "tier": "T1"})
                 self.c.pass_once()
                 self.c.pass_once()
-                self.assertEqual(self.fake.bg_names(), ["B"])
+                self.assertEqual(self.fake.bg_names(), ["B"] if on else ["A", "B"])  # N6INBOXPACK1RL (4)
 
     def test_marked_t2_or_int_refused_and_paged_once(self):
         self.backlog({"id": "A", "tier": "T2", "n6": True}, {"id": "INT9", "tier": "T1", "n6": True})
@@ -4854,7 +5137,11 @@ class TestPreserved(Base):
                 or a[:3] in (["git", "log", "-m"], ["git", "diff", "--name-only"])) or a[-1].endswith("..main"):
             return self.git(args, timeout)  # the fake main/origin of every other test
         if self.git_fail and a[:len(self.git_fail_on)] == self.git_fail_on:
+            if isinstance(self.git_fail, BaseException):
+                raise self.git_fail
             return self.git_fail
+        if sum(len(x) + 3 for x in args) > 32767:  # the Windows CreateProcess limit (WinError 206), on every OS
+            raise FileNotFoundError(206, "The filename or extension is too long")
         p = conveyor.subprocess.run(args, cwd=self.root, capture_output=True, text=True)
         return p.returncode, p.stdout
 
@@ -4880,6 +5167,519 @@ class TestPreserved(Base):
                          ["preserved:A"])
         self.assertEqual([p["lane"] for p in self.status()["preserved"]], ["A"])
         return self.lanes()["A"]["preserved"]
+
+    def test_f1_snapshot_is_the_local_main_proof_removal_used(self):
+        """N6P4INBOX2FIX2 F1: local main ahead of origin/main; the snapshot carries the pairs off_main proved."""
+        self.origin_main()  # origin/main stays at the base: only local main holds the picks
+        c1 = self.lane_commit()
+        (self.wt / "h.txt").write_text("more\n")
+        self.g("add", "h.txt", cwd=self.wt)
+        self.g("commit", "-q", "-m", "more", cwd=self.wt)
+        c2 = self.g("rev-parse", "HEAD", cwd=self.wt)
+        self.g("cherry-pick", "-x", c1, c2)
+        p1, p2 = self.g("rev-parse", "main~1"), self.g("rev-parse", "main")
+        self.run_cleanup()
+        self.c.pass_once()
+        self.assertEqual(self.g("branch", "--list", "lane-a"), "")
+        (snap,) = [e for e in self.events() if e["event"] == "cleanup_snapshot"
+                   and e["decision"].get("event") == "cleanup"]
+        self.assertEqual((snap["head"], snap["commits"], snap["main_shas"]), (c2, [c1, c2], [p1, p2]))
+        self.assertEqual(snap["evidence"]["picks"], {c1: p1, c2: p2})
+        self.assertIs(snap["evidence"]["merged"], True)
+
+    def test_neg_remove_without_a_local_proof(self):
+        """N6INBOXPACK1: no proof dict still deletes the branch; a branch proven only against origin records that."""
+        self.g("worktree", "remove", str(self.wt))
+        self.assertIsNone(self.c.off_main("lane-a"))  # nothing beyond main
+        self.assertIsNone(self.c.remove_worktree("A", {"cleanup": {"branch": "lane-a"}}))
+        self.assertEqual(self.g("branch", "--list", "lane-a"), "")
+        self.g("branch", "lane-b", "main")
+        self.c.off_main = lambda *a, **k: ("not on local main", None)
+        self.c.merged_equivalent = lambda *a: (True, [])
+        proof = {}
+        self.assertIsNone(self.c.remove_worktree("B", {"cleanup": {"branch": "lane-b"}}, proof))
+        tip = self.g("rev-parse", "main")
+        self.assertEqual(proof, {"branch": "lane-b", "tip": tip, "pairs": [], "ref": "origin/main",
+                                 "how": "ancestor", "main_shas": [tip], "decision": "delete", "gone": True})
+
+    def test_neg_unpairable_commit_still_removed_without_proof(self):
+        """N6P4INBOX2FIX2: a pairing failure never blocks the removal off_main proved; it drops the proof."""
+        self.assert_removed_unproven((1, ""), ["git", "log", "--reverse"])  # FIX3: the one pairing log
+
+    def test_f1_neg_no_main_commit_on_the_paths_removes_without_proof(self):
+        """RLFIX4 F1: git answered every pairing question and no main commit touches the lane's paths."""
+        other = (0, f"\x01{self.g('rev-parse', 'main')}\n\0other.txt\0")
+        self.assert_removed_unproven(other, ["git", "log", "--reverse"])
+
+    def test_f12_neg_unknown_row_names_the_exception_that_stopped_the_pairing(self):
+        """RL2 F12: the class name only: the text of an OSError can hold an absolute path."""
+        self.assert_removed_unproven(PermissionError(13, "denied", "C:\\Users\\x"), ["git", "log", "--reverse"],
+                                     "pairing PermissionError; ")
+
+    def test_f12_failed_pairing_is_no_proof_for_a_caller_without_said(self):
+        self.g("cherry-pick", "-x", self.lane_commit())
+        pairs = []
+        with mock.patch.object(self.c, "pair_on_main", side_effect=OSError("gone")):
+            self.assertIsNone(self.c.off_main("lane-a", pairs=pairs))
+        self.assertEqual(pairs, [None])
+
+    def assert_removed_unproven(self, fail, on, why=""):
+        """RLFIX4 F1: a picked lane whose pairing fails is deleted all the same; one unknown row, nothing to judge."""
+        self.origin_main()
+        self.g("cherry-pick", "-x", self.lane_commit())  # -x: a new sha, not an ancestor of main
+        self.git_fail, self.git_fail_on = fail, on
+        self.t += 1  # as in removed_and_judged: only the proof keeps this row from the judge
+        sid = self.finished(agent={"cwd": str(self.wt)})
+        self.t += conveyor.CLEANUP_S + 1
+        self.c.pass_once()
+        self.c.pass_once()
+        self.assert_cleaned(sid)
+        self.assertEqual(self.g("branch", "--list", "lane-a"), "")
+        self.assertEqual((len(self.named("branch_deleted")), len(self.named("cleanup_snapshot"))), (1, 1))
+        self.assert_unknown(why + "decision delete; ref gone True; merge-base rc=1; proof not complete")
+
+    def test_f1_picked_lane_with_its_pairs_is_judged_remove(self):
+        """RLFIX4 F1 control: the same lane, every pairing step answered: a counted removal."""
+        self.origin_main()
+        tip = self.lane_commit()
+        self.g("cherry-pick", "-x", tip)
+        snap, answer = self.removed_and_judged()
+        self.assertEqual((snap["main_shas"], snap["evidence"]["merged"]), ([self.g("rev-parse", "main")], True))
+        self.assertEqual((snap["proof"], answer), ({"ref": "main", "how": "content"}, ("agree", "remove", "remove")))
+
+    def removed_snapshot(self):
+        self.run_cleanup()
+        self.c.pass_once()
+        self.assertEqual(self.g("branch", "--list", "lane-a"), "")
+        (snap,) = [e for e in self.events() if e["event"] == "cleanup_snapshot"
+                   and e["decision"].get("event") == "cleanup"]
+        return snap
+
+    def shadow_inbox(self):
+        """The runner module and the R21 inbox lines it makes of this root's ledger."""
+        spec = importlib.util.spec_from_file_location(
+            "n6_shadow_run", Path(__file__).resolve().parents[1] / "scripts" / "n6_shadow_run.py")
+        run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run)
+        flag = run._paths(self.root)[0]  # the shadow switch of the temp root only
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.write_text("")
+        run.cleanup_inbox(self.root)
+        path = self.root / "build" / "n6" / run.PHASE4_INBOX
+        return run, path.read_text(encoding="ascii").splitlines() if path.exists() else []
+
+    def judged(self, removed=True):
+        """Lane A's newest snapshot row (removal or refusal) and the R21 judge's answer for that row."""
+        run, inbox = self.shadow_inbox()
+        rows = [e for e in self.events() if e["event"] == "cleanup_snapshot" and e["decision"]["event"] != "unknown"]
+        want = "cleanup" if removed else "cleanup_refused"
+        self.assertEqual(len(inbox), len(rows))
+        snap, line = [(r, x) for r, x in zip(rows, inbox) if r["decision"]["event"] == want][-1]
+        return snap, run._cleanup(json.loads(line)["inputs"]["cleanup"])
+
+    def removed_and_judged(self):
+        self.t += 1  # the judge wants the lane older than the timeout, not as old
+        sid = self.finished(agent={"cwd": str(self.wt)})
+        self.t += conveyor.CLEANUP_S + 1
+        self.c.pass_once()
+        self.c.pass_once()
+        self.assert_cleaned(sid)
+        return self.judged()
+
+    def test_f14_tip_on_local_main_is_recorded_and_judged_remove(self):
+        tip = self.lane_commit()
+        self.g("merge", "-q", "--ff-only", "lane-a")
+        self.origin_main()
+        snap, answer = self.removed_and_judged()
+        self.assertEqual((snap["head"], snap["main_shas"], snap["evidence"]["merged"]), (tip, [tip], True))
+        self.assertEqual(snap["proof"], {"ref": "main", "how": "ancestor"})
+        self.assertEqual(answer, ("agree", "remove", "remove"))
+
+    def test_f14_tip_on_origin_main_with_local_main_behind_is_recorded_and_judged_remove(self):
+        """The proof that allowed the removal (origin/main holds the tip) is the one the row carries."""
+        tip = self.lane_commit()
+        self.origin_main("lane-a")
+        self.assertNotEqual(self.g("rev-parse", "main"), tip)
+        snap, answer = self.removed_and_judged()
+        self.assertEqual((snap["head"], snap["main_shas"], snap["evidence"]["merged"]), (tip, [tip], True))
+        self.assertEqual(snap["proof"], {"ref": "origin/main", "how": "ancestor"})
+        self.assertEqual(answer, ("agree", "remove", "remove"))
+
+    def test_f14_content_equal_commit_is_recorded_and_judged_remove(self):
+        """Content on origin/main in another commit, local main behind: the pair is the proof."""
+        base, tip = self.g("rev-parse", "main"), self.lane_commit()
+        self.main_commit({"g.txt": "work\n", "h.txt": "more\n"})
+        self.origin_main()
+        on = self.g("rev-parse", "main")
+        self.g("update-ref", "refs/heads/main", base)  # local main falls behind
+        snap, answer = self.removed_and_judged()
+        self.assertEqual((snap["head"], snap["commits"], snap["main_shas"]), (tip, [tip], [on]))
+        self.assertEqual((snap["evidence"]["merged"], snap["evidence"]["picks"]), (True, {tip: on}))
+        self.assertEqual(snap["proof"], {"ref": "origin/main", "how": "content"})
+        self.assertEqual(answer, ("agree", "remove", "remove"))
+
+    def test_f14_neg_commit_on_no_main_is_kept_and_judged_preserve(self):
+        """No proof, no removal: with the worktree there, and on a retry after it is gone."""
+        tip = self.lane_commit()
+        self.origin_main()
+        self.finished(agent={"cwd": str(self.wt)})
+        self.t += conveyor.CLEANUP_S + 1
+        ln = {**self.lanes()["A"], "worktree": str(self.wt), "cleanup": {"branch": "lane-a"}}
+        for gone in (False, True):
+            with self.subTest(gone=gone):
+                if gone:
+                    self.g("worktree", "remove", str(self.wt))
+                    self.t += 1  # a new row, a new event id
+                self.c.worktree_step("A", ln)
+                self.assertEqual((self.g("rev-parse", "lane-a"), self.wt.exists()), (tip, not gone))
+                rows = [e["decision"]["event"] for e in self.events() if e["event"] == "cleanup_snapshot"]
+                self.assertEqual(rows, ["cleanup_refused"] * (1 + gone))
+                self.assertIn("not provably on main" if gone else f"commits not on main (first {tip[:7]}",
+                              ln["cleanup"]["reason"])
+                snap, answer = self.judged(removed=False)
+                self.assertEqual((snap["head"], snap["main_shas"], snap["evidence"]["merged"]), (tip, [], False))
+                self.assertNotIn("proof", snap)
+                self.assertEqual(answer, ("agree", "preserve", "preserve"))
+
+    def test_f14_neg_removal_with_an_empty_proof_is_unknown_and_not_counted(self):
+        """The worktree vanished after the facts and its branch is unknown: nothing was decided."""
+        self.finished(agent={"cwd": str(self.wt)})
+        self.c.remove_worktree = lambda *a: None
+        ln = {**self.lanes()["A"], "worktree": str(self.wt), "cleanup": {"step": "worktree"}}
+        self.assertIsNotNone(self.c.cleanup_facts(ln))
+        self.c.worktree_step("A", ln)
+        self.assert_unknown("decision None; ref gone None; merge-base rc=0")
+        self.assertEqual((len(self.named("cleanup_snapshot")), ln["cleanup"]), (1, {}))
+
+    # N6INBOXPACK1RLFIX2 F4, F5: the row tells what the ref is after the attempt, not what git or a write answered
+
+    UPDATE, SHOW = ["git", "update-ref"], [*conveyor.GIT_PIN, "show-ref"]
+
+    def merged_lane(self, content=False):
+        """Lane A finished with its commit (or only its content) on main; its tip and the lanes.json row to clean up."""
+        tip = self.lane_commit()
+        if content:
+            self.main_commit({"g.txt": "work\n", "h.txt": "more\n"})
+        else:
+            self.g("merge", "-q", "--ff-only", "lane-a")
+        self.origin_main()
+        self.finished(agent={"cwd": str(self.wt)})
+        self.t += conveyor.CLEANUP_S + 1
+        return tip, {**self.lanes()["A"], "worktree": str(self.wt), "cleanup": {"branch": "lane-a"}}
+
+    def attempt(self, ln, *faults):
+        """One worktree_step; a fault (head, answer, run) answers for the calls that start with head,
+        after the real git when `run`."""
+        real = self.c.cmd
+
+        def cmd(argv, *a, **kw):
+            for head, answer, run in faults:
+                if argv[:len(head)] == head:
+                    if run:
+                        real(argv, *a, **kw)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+            return real(argv, *a, **kw)
+        self.t += 1  # a new row, a new event id
+        self.c.cmd = cmd
+        try:
+            self.c.worktree_step("A", ln)
+        finally:
+            self.c.cmd = real
+        return [e["decision"]["event"] for e in self.events() if e["event"] == "cleanup_snapshot"]
+
+    def named(self, event):
+        return [e for e in self.events() if e["event"] == event]
+
+    def assert_removal(self, tip, **note):
+        self.assertEqual(self.g("branch", "--list", "lane-a"), "")
+        snap, answer = self.judged()
+        self.assertEqual((snap["head"], snap["main_shas"], snap["evidence"]["merged"]), (tip, [tip], True))
+        self.assertEqual(snap["proof"], {"ref": "main", "how": "ancestor", **note})
+        self.assertEqual(answer, ("agree", "remove", "remove"))
+
+    def test_f4_neg_lost_answer_of_a_done_delete_is_a_removal(self):
+        tip, ln = self.merged_lane()
+        for n, (answer, note) in enumerate((
+                (conveyor.subprocess.TimeoutExpired("git", 120), "update-ref TimeoutExpired"),
+                ((1, "lost"), "update-ref rc=1")), 1):
+            with self.subTest(note):
+                if n > 1:
+                    self.g("branch", "lane-a", tip)
+                    ln["cleanup"] = {"branch": "lane-a"}
+                self.assertEqual(self.attempt(ln, (self.UPDATE, answer, True)), ["cleanup"] * n)
+                self.assertEqual(ln["cleanup"], {})
+                self.assert_removal(tip, note=note)
+                ln["cleanup"] = {"branch": "lane-a"}  # a retry that never saved the result
+                self.assertEqual(self.attempt(ln), ["cleanup"] * n)  # the row is there already
+                self.assertEqual((ln["cleanup"], len(self.named("branch_gone"))), ({}, n))
+        self.assertEqual(self.named("cleanup_refused"), [])
+
+    # N6INBOXPACK1RLFIX3 F1: a row counts only when the decision and what happened are known and fit together
+    BASE, CHERRY = [*conveyor.GIT_PIN, "merge-base"], [*conveyor.GIT_PIN, "cherry"]
+
+    def assert_unknown(self, note, counted=0):
+        """The newest row is no removal and no refusal, says why, and gives the judge nothing."""
+        snap = self.named("cleanup_snapshot")[-1]
+        self.assertEqual(snap["decision"], {"event": "unknown", "step": "worktree"})
+        on = note.endswith("merge-base rc=0")  # the fact of the ancestry check stays, the proof is no part of the row
+        self.assertEqual((snap["proof"], snap["evidence"]["merged"], snap["main_shas"]),
+                         ({"note": note}, on, [snap["head"]] if on else []))
+        self.assertEqual(len(self.shadow_inbox()[1]), counted)
+
+    def assert_content_removal(self, tip):
+        on = self.g("rev-parse", "main")
+        self.assertEqual(self.g("branch", "--list", "lane-a"), "")
+        snap, answer = self.judged()
+        self.assertEqual((snap["head"], snap["main_shas"], snap["evidence"]["merged"], snap["evidence"]["picks"]),
+                         (tip, [on], True, {tip: on}))
+        self.assertEqual(snap["proof"], {"ref": "origin/main", "how": "content"})
+        self.assertEqual(answer, ("agree", "remove", "remove"))
+
+    def failed_deletes(self, ln, tip, rc):
+        """Every way a proven delete can fail with the ref still there; the number of attempts."""
+        for n, (answer, why, note) in enumerate((
+                ((1, "locked"), "git update-ref -d lane-a rc=1: locked", "update-ref rc=1; "),
+                (conveyor.subprocess.TimeoutExpired("git", 120), "git failed: TimeoutExpired",
+                 "update-ref TimeoutExpired; "),
+                ((0, ""), "still there after git update-ref", "")), 1):
+            with self.subTest(why):
+                self.assertEqual(self.attempt(ln, (self.UPDATE, answer, False)), ["unknown"] * n)
+                self.assertEqual(self.g("rev-parse", "lane-a"), tip)
+                self.assertIn(why, ln["cleanup"]["reason"])
+                refused = self.named("cleanup_refused")  # the ledger still says that it was refused, and why
+                self.assertEqual((len(refused), refused[-1]["reason"]), (n, ln["cleanup"]["reason"]))
+                self.assert_unknown(f"{note}decision delete; ref gone False; merge-base rc={rc}")
+        return n
+
+    def test_f1_neg_failed_delete_of_an_ancestor_lane_is_unknown_then_a_removal(self):
+        tip, ln = self.merged_lane()
+        n = self.failed_deletes(ln, tip, 0)
+        self.assertEqual(self.attempt(ln), ["unknown"] * n + ["cleanup"])
+        self.assert_removal(tip)
+
+    def test_f1_neg_failed_delete_of_a_content_lane_is_unknown_then_a_removal(self):
+        """The base row said merged False and the judge agreed with "preserve" about a proven delete."""
+        tip, ln = self.merged_lane(content=True)
+        n = self.failed_deletes(ln, tip, 1)
+        self.assertEqual(self.attempt(ln), ["unknown"] * n + ["cleanup"])
+        self.assert_content_removal(tip)
+
+    def test_f1_neg_unanswered_merge_base_with_a_failed_and_a_done_delete(self):
+        blind = (self.BASE, (128, "fatal"), False)
+        for content in (False, True):
+            with self.subTest(content=content):
+                if content:
+                    self.tearDown()
+                    self.setUp()
+                tip, ln = self.merged_lane(content)
+                self.assertEqual(self.attempt(ln, blind, (self.UPDATE, (1, "locked"), False)), ["unknown"])
+                self.assert_unknown("update-ref rc=1; decision delete; ref gone False; merge-base rc=128")
+                self.assertEqual(len(self.named("cleanup_refused")), 1)
+                self.assertEqual(self.attempt(ln, blind), ["unknown", "cleanup"])
+                self.assertEqual((ln["cleanup"], len(self.named("cleanup_refused"))), ({}, 1))
+                (self.assert_content_removal if content else self.assert_removal)(tip)
+
+    def test_f1_neg_keep_counts_only_when_every_question_was_answered(self):
+        """A lane whose work is on no main: one check without an answer and its row is unknown."""
+        late = conveyor.subprocess.TimeoutExpired("git", 120)
+        tree = [*conveyor.GIT_PIN, "merge-tree"]
+        tip = self.lane_commit()
+        self.origin_main()
+        self.finished(agent={"cwd": str(self.wt)})
+        self.t += conveyor.CLEANUP_S + 1
+        ln = {**self.lanes()["A"], "worktree": str(self.wt), "cleanup": {"branch": "lane-a"}}
+        want = []
+        for there in (True, False):  # the worktree step, then the retry on the stored branch
+            if not there:
+                self.g("worktree", "remove", str(self.wt))
+            for fault, note in (((self.BASE, (128, "fatal"), False), "decision keep; ref gone False; merge-base rc=128"),
+                                ((self.BASE, late, False), "decision keep; ref gone False; merge-base rc=TimeoutExpired"),
+                                ((self.BASE, (0, ""), False), "decision keep; ref gone False; merge-base rc=0"),
+                                ((self.CHERRY, (128, "fatal"), False), "decision None; ref gone None; merge-base rc=1"),
+                                ((self.CHERRY, late, False), "decision None; ref gone None; merge-base rc=1"),
+                                ((tree, (128, ""), False), "decision None; ref gone None; merge-base rc=1"),
+                                ((tree, late, False), "decision None; ref gone None; merge-base rc=1"),
+                                ((self.SHOW, late, False), "decision keep; ref gone None; merge-base rc=1"),
+                                ((self.SHOW, (2, ""), False), "decision keep; ref gone True; merge-base rc=1")):
+                with self.subTest(there=there, git=fault[0][-1], answer=str(fault[1])):
+                    want.append("unknown")
+                    self.assertEqual(self.attempt(ln, fault), want)
+                    self.assertEqual((self.g("rev-parse", "lane-a"), self.wt.exists()), (tip, there))
+                    self.assert_unknown(note, counted=want.count("cleanup_refused"))
+            want.append("cleanup_refused")
+            self.assertEqual(self.attempt(ln), want)  # every answer there: a kept row
+            self.assertEqual(self.judged(removed=False)[1], ("agree", "preserve", "preserve"))
+
+    def test_f1_neg_keep_of_a_moved_tip_is_unknown_and_not_counted(self):
+        """The facts name the first commit, the decision is about the second one: no counted row."""
+        for there in (True, False):  # the worktree step, then the retry on the stored branch
+            with self.subTest(there=there):
+                if there:
+                    first = self.lane_commit()
+                    self.origin_main()
+                    self.finished(agent={"cwd": str(self.wt)})
+                    self.t += conveyor.CLEANUP_S + 1
+                    ln = {**self.lanes()["A"], "worktree": str(self.wt), "cleanup": {"branch": "lane-a"}}
+                    second = self.g("commit-tree", "-p", first, "-m", "more", first + "^{tree}")
+                else:
+                    self.g("worktree", "remove", str(self.wt))
+                    first, second = second, first
+                real = self.c.cleanup_facts
+
+                def then_move(ln):
+                    facts = real(ln)
+                    self.g("update-ref", "refs/heads/lane-a", second)
+                    return facts
+                with mock.patch.object(self.c, "cleanup_facts", then_move):
+                    self.assertEqual(self.attempt(ln), ["unknown"] if there else ["unknown", "cleanup_refused", "unknown"])
+                self.assertEqual(self.named("cleanup_snapshot")[-1]["head"], first)
+                self.assert_unknown("decision keep; ref gone False; merge-base rc=1; another branch or tip",
+                                    counted=0 if there else 1)
+                self.assertEqual(self.attempt(ln)[-1], "cleanup_refused")  # the next attempt writes its own row
+                self.assertEqual(self.judged(removed=False)[1], ("agree", "preserve", "preserve"))
+                self.assertEqual(self.named("cleanup_snapshot")[-1]["head"], second)
+
+    def test_f1_neg_dirty_worktree_of_a_merged_lane_is_unknown_and_not_counted(self):
+        """Refused before any proof: the conveyor never decided whether the work is on main."""
+        tip, ln = self.merged_lane()
+        (self.wt / "draft.txt").write_text("not committed", encoding="utf-8")
+        self.assertEqual(self.attempt(ln), ["unknown"])
+        self.assertEqual((self.g("rev-parse", "lane-a"), self.wt.exists()), (tip, True))
+        self.assert_unknown("decision None; ref gone None; merge-base rc=0")
+
+    def test_f5_neg_failed_event_write_after_the_delete_is_a_removal(self):
+        tip, ln = self.merged_lane()
+        real = self.c.event
+
+        def event(kind, **kw):
+            if kind == "branch_deleted":
+                raise OSError("ledger busy")
+            return real(kind, **kw)
+        self.c.event = event
+        self.assertEqual(self.attempt(ln), ["cleanup"])
+        self.assertEqual((ln["cleanup"], self.named("cleanup_refused")), ({}, []))
+        self.assert_removal(tip, note="branch_deleted event OSError")
+
+    def test_f4_neg_unreadable_ref_after_the_delete_is_unknown_and_not_counted(self):
+        tip, ln = self.merged_lane()
+        blind = (self.SHOW, conveyor.subprocess.TimeoutExpired("git", 120), False)
+        self.assertEqual(self.attempt(ln, (self.UPDATE, (1, "locked"), False), blind), ["unknown"])
+        self.assertIn("state unknown", ln["cleanup"]["reason"])
+        self.assertEqual(self.shadow_inbox()[1], [])  # neither agree nor disagree
+        self.assertEqual(self.attempt(ln), ["unknown", "cleanup"])  # the ref was still there
+        self.assert_removal(tip)
+        self.g("branch", "lane-a", tip)
+        ln["cleanup"] = {"branch": "lane-a"}
+        self.assertEqual(self.attempt(ln, (self.SHOW, (128, "fatal"), False)), ["unknown", "cleanup", "unknown"])
+        self.assertEqual(len(self.shadow_inbox()[1]), 1)
+        self.assertEqual(self.attempt(ln, blind), ["unknown", "cleanup", "unknown"])  # no branch, no facts: no row
+        self.assertIn("kept: git rev-parse rc=", ln["cleanup"]["reason"])
+        self.assertEqual(self.attempt(ln), ["unknown", "cleanup", "unknown"])  # it reads again: gone, no row
+        self.assertEqual((ln["cleanup"], len(self.named("branch_gone"))), ({}, 1))
+
+    def test_f4_neg_lost_answer_with_a_content_pair_is_a_removal(self):
+        tip, ln = self.merged_lane(content=True)
+        on = self.g("rev-parse", "main")
+        late = (self.UPDATE, conveyor.subprocess.TimeoutExpired("git", 120), True)
+        self.assertEqual(self.attempt(ln, late), ["cleanup"])
+        self.assertEqual((ln["cleanup"], self.g("branch", "--list", "lane-a")), ({}, ""))
+        snap, answer = self.judged()
+        self.assertEqual((snap["head"], snap["main_shas"], snap["evidence"]["picks"]), (tip, [on], {tip: on}))
+        self.assertEqual(snap["proof"], {"ref": "origin/main", "how": "content", "note": "update-ref TimeoutExpired"})
+        self.assertEqual(answer, ("agree", "remove", "remove"))
+
+    def test_f4_neg_ref_that_vanished_before_the_attempt_is_unknown_and_not_counted(self):
+        """Gone after the facts, and the event write fails too: gone without a decision to delete."""
+        _, ln = self.merged_lane()
+        self.g("worktree", "remove", str(self.wt))
+        facts, real = self.c.cleanup_facts, self.c.event
+
+        def vanish(row):
+            got = facts(row)
+            self.assertIsNotNone(got)
+            self.g("update-ref", "-d", "refs/heads/lane-a")
+            return got
+
+        def event(kind, **kw):
+            if kind == "branch_gone":
+                raise OSError("ledger busy")
+            return real(kind, **kw)
+        self.c.cleanup_facts, self.c.event = vanish, event
+        self.assertEqual((self.attempt(ln), ln["cleanup"]), (["unknown"], {}))
+        self.assertEqual(self.named("cleanup_refused"), [])  # nothing was refused: the branch is gone
+        self.assert_unknown("decision None; ref gone None; merge-base rc=0")
+
+    def test_neg_main_and_ci_in_any_letter_case_are_never_deleted(self):
+        """On Windows a worktree can sit on refs/heads/Main, which is main itself."""
+        self.finished(agent={"cwd": str(self.wt)})
+        tip = self.g("rev-parse", "main")
+        self.g("branch", "ci/x")
+        for n, branch in enumerate(("main", "Main", "MAIN", "ci/x", "CI/x"), 1):
+            with self.subTest(branch):
+                self.g("symbolic-ref", "HEAD", f"refs/heads/{branch}", cwd=self.wt)
+                ln = {**self.lanes()["A"], "worktree": str(self.wt), "cleanup": {}}
+                self.assertEqual(self.attempt(ln), ["unknown"] * n)
+                self.assertIn(f"worktree branch {branch} not removable", ln["cleanup"]["reason"])
+                refused = self.named("cleanup_refused")  # the ledger names the refusal, the shadow row does not
+                self.assertEqual((len(refused), refused[-1]["reason"]), (n, ln["cleanup"]["reason"]))
+                self.assertTrue(self.wt.exists())
+                self.assertEqual([self.g("rev-parse", r) for r in ("main", "ci/x")], [tip, tip])
+
+    def test_f4_neg_ref_gone_needs_a_clear_answer(self):
+        for answer, want in ((2, True), (0, False), (1, None), (128, None), (129, None), (-9, None), (None, None)):
+            with self.subTest(answer):
+                self.c.cmd = lambda argv, answer=answer: (answer, "")
+                self.assertIs(self.c.ref_gone("refs/heads/x"), want)
+        self.c.cmd = mock.Mock(side_effect=OSError("no git"))
+        self.assertIsNone(self.c.ref_gone("refs/heads/x"))
+
+    def test_f5_long_paths_pair_without_the_command_line(self):
+        """N6P4INBOX2FIX3 F5: 300 paths of 110 chars (over 32767 chars as a pathspec) still pair and remove."""
+        self.origin_main()
+        for i in range(300):
+            (self.wt / (f"{i:03d}" + "x" * 107)).write_text("w\n")
+        self.g("add", "-A", cwd=self.wt)
+        self.g("commit", "-q", "-m", "many", cwd=self.wt)
+        c = self.g("rev-parse", "HEAD", cwd=self.wt)
+        self.g("cherry-pick", "-x", c)
+        snap = self.removed_snapshot()
+        self.assertEqual(snap["evidence"]["picks"], {c: self.g("rev-parse", "main")})
+        self.assertIs(snap["evidence"]["merged"], True)
+
+    def test_f5_neg_oserror_on_pairing_log_removes_without_proof(self):
+        """N6P4INBOX2FIX3 F5: an OSError on the pairing log only drops the proof; the branch is deleted."""
+        self.assert_removed_unproven(OSError(206, "too long"), ["git", "log", "--reverse"], "pairing OSError; ")
+
+    def test_f5_neg_timeout_on_diff_tree_removes_without_proof(self):
+        """N6P4INBOX2FIX3 F5: a SubprocessError while pairing (a diff-tree timeout) only drops the proof."""
+        self.assert_removed_unproven(conveyor.subprocess.TimeoutExpired("git", 120), ["git", "diff-tree"],
+                                     "pairing TimeoutExpired; ")
+
+    def test_f3_two_commits_on_one_file_pair_to_their_own_picks(self):
+        """N6P4INBOX2FIX3 F3: each commit pairs with the oldest main commit after the previous pair."""
+        self.origin_main()
+        c1 = self.lane_commit()
+        (self.wt / "g.txt").write_text("work2\n")
+        self.g("commit", "-q", "-am", "work2", cwd=self.wt)
+        c2 = self.g("rev-parse", "HEAD", cwd=self.wt)
+        self.g("cherry-pick", "-x", c1, c2)
+        snap = self.removed_snapshot()
+        self.assertEqual(snap["evidence"]["picks"], {c1: self.g("rev-parse", "main~1"), c2: self.g("rev-parse", "main")})
+
+    def test_f3_reverse_order_picks_pair_back(self):
+        """N6P4INBOX2FIX3 F3: lane commits picked onto main in reverse order still pair with their own picks."""
+        self.origin_main()
+        c1 = self.lane_commit()
+        (self.wt / "h.txt").write_text("h\n")
+        self.g("add", "h.txt", cwd=self.wt)
+        self.g("commit", "-q", "-m", "h", cwd=self.wt)
+        c2 = self.g("rev-parse", "HEAD", cwd=self.wt)
+        self.g("cherry-pick", "-x", c2, c1)
+        snap = self.removed_snapshot()
+        m1, m2 = self.g("rev-parse", "main"), self.g("rev-parse", "main~1")
+        self.assertEqual(snap["evidence"]["picks"], {c1: m1, c2: m2})
 
     def test_integrated_by_cherry_pick_is_removed_once(self):
         sha = self.lane_commit()
@@ -5390,8 +6190,8 @@ class TestPreserved(Base):
         other = self.g("commit-tree", "-p", "main", "-m", "late", self.g("rev-parse", "main^{tree}"))
         proof = self.c.off_main
 
-        def off_then_move(branch, tip=None):
-            r = proof(branch, tip)
+        def off_then_move(branch, tip=None, pairs=None, **k):
+            r = proof(branch, tip, pairs)
             self.g("update-ref", "refs/heads/lane-a", other)  # a lane commits between proof and delete
             return r
         self.c.off_main = off_then_move
@@ -7283,6 +8083,155 @@ class TestN6Lease(Base):
     def n6_result(self):
         return json.loads((self.root / "build" / "n6" / "claim_result.json").read_text(
             encoding="utf-8"))
+
+    # ---- N6INBOXPACK1RL: the fallback while the switch is absent ----
+    on = TestN6LimitedHook.on
+
+    def fresh(self):
+        self.tearDown()
+        self.doCleanups()
+        self.setUp()
+
+    def put(self, name, raw, mtime=None):
+        p = self.root / "build" / "n6" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(raw if isinstance(raw, bytes) else json.dumps(raw).encode())
+        os.utime(p, (mtime or self.t,) * 2)
+
+    def size(self, name):
+        return (self.root / "build" / "n6" / name).stat().st_size
+
+    def deps(self, sid="A", state="started"):
+        self.put("deps.json", {"version": 1, "backlog": [{"id": sid, "deps": [], "int": False, "state": state,
+                                                          "sha": None, "pushed": False}]})
+
+    def test_only_one_early_tick_exists(self):
+        """N6CLAIMTICK1's n6_early is the one place that names an early tick; n6_limited asks nothing else."""
+        cls = type(self.c)
+        self.assertEqual([n for n in dir(cls) if n.startswith("n6_") and ("early" in n or "tick" in n)],
+                         ["n6_early", "n6_early_heal", "n6_early_take"])
+        self.assertEqual([n for n in cls.n6_limited.__code__.co_names if n.startswith("n6_") and hasattr(cls, n)],
+                         ["n6_early", "n6_early_take", "n6_early_heal"])
+        self.assertEqual([n for n in dir(conveyor) if n.startswith("N6_TICK")], [])
+
+    def test_switch_absent_conveyor_starts_an_n6_t1_row(self):
+        for deps in (None, "pending", "done"):
+            with self.subTest(deps=deps):
+                self.fresh()
+                if deps:
+                    self.deps("A", deps)
+                self.backlog({"id": "A", "tier": "T1", "n6": True}, {"id": "B", "tier": "T1"})
+                self.c.pass_once()
+                self.c.pass_once()
+                self.assertEqual(self.fake.bg_names(), ["A", "B"])  # same order, once
+                self.assertTrue(self.c.started_path("A").exists())
+        self.fresh()
+        self.backlog({"id": "A", "tier": "T1", "n6": True}, {"id": "B", "tier": "T1"})
+        with mock.patch.object(conveyor, "N6_OFF_STARTS", False):
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["B"])
+
+    def test_neg_switch_present_but_invalid_starts_nothing(self):
+        self.backlog({"id": "A", "tier": "T1", "n6": True})
+
+        def check(raw):
+            self.put("LIMITED_ON", raw.encode())
+            self.c.pass_once()
+            self.assertEqual(self.fake.bg_names(), [])
+        adversarial.each(self, N6_OFF_RECORDS, check)
+        switch = self.root / "build" / "n6" / "LIMITED_ON"
+        switch.unlink()
+        switch.mkdir()
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), [])
+        switch.rmdir()
+        real = os.lstat
+
+        def lstat(p, *a, **kw):
+            if Path(p).name == "LIMITED_ON":
+                raise PermissionError(13, "denied")
+            return real(p, *a, **kw)
+        with mock.patch.object(conveyor.os, "lstat", side_effect=lstat):
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), [])
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A"])  # really absent
+
+    def test_neg_live_lease_or_started_dep_is_never_started_by_the_conveyor(self):
+        self.backlog({"id": "A", "tier": "T1", "n6": True})
+        lease = self.lease({"epoch": 2, "owner": "n6", "slice_id": "A", "expires": self.t + 600, "applied": []})
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), [])
+        lease.unlink()
+        self.n6_claim("A", on=False)
+        self.c.pass_once()
+        self.assertEqual((self.fake.bg_names(), self.n6_result()["reason"]), ([], "switch off"))
+        for f in ("claim.json", "claim_result.json", "lease.json"):
+            (self.root / "build" / "n6" / f).unlink()
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), [])  # "started" in deps.json alone
+        for raw in (b"{", b"\xff", b"[" * 100_000, [], {"backlog": None}, {"backlog": ["A"]}, {"backlog": {}},
+                    {"backlog": [{"id": 1, "state": "started"}]}, {"backlog": [{"id": "B", "state": 1}]}):
+            with self.subTest(deps=str(raw)[:40]):
+                self.put("deps.json", raw)
+                self.c.pass_once()
+                self.assertEqual(self.fake.bg_names(), [])
+        self.deps("A", "done")
+        with mock.patch.object(conveyor, "N6_JSON_MAX", self.size("deps.json") - 1):
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), [])
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A"])
+
+    def test_neg_n6_marked_t2_and_int_stay_refused_with_the_switch_off(self):
+        self.backlog({"id": "A", "tier": "T2", "n6": True}, {"id": "INT9", "tier": "T1", "n6": True})
+        self.c.pass_once()
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), [])
+        for sid, tier, want in (("A", "T1", True), ("A", "T2", False), ("A", "T3", False), ("A", None, False),
+                                ("INT9", "T1", False)):
+            with self.subTest(sid=sid, tier=tier):
+                self.assertIs(self.c.n6_fallback({"id": sid, "tier": tier, "n6": True}), want)
+
+    def test_switch_back_on_does_not_start_the_row_twice(self):
+        self.backlog({"id": "A", "tier": "T1", "n6": True})
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        self.n6_claim("A")  # the switch is back and N6 claims the row
+        self.c.pass_once()
+        self.assertEqual((self.n6_result()["state"], self.n6_result()["reason"]), ("refused", "already running"))
+        self.assertEqual(self.fake.bg_names(), ["A"])
+
+    def test_neg_switch_back_between_pick_and_start_starts_nothing(self):
+        self.backlog({"id": "A", "tier": "T1", "n6": True})
+        real, seen = self.c.n6_fallback, []
+
+        def fallback(s):  # the switch comes back right after the pick said yes
+            seen.append(real(s))
+            self.on()
+            return seen[-1]
+        with mock.patch.object(self.c, "n6_fallback", side_effect=fallback):
+            self.c.pass_once()
+        self.assertEqual(seen[:2], [True, False])  # picked, then refused under the N6 lock
+        self.assertEqual(self.fake.bg_names(), [])
+        self.assertFalse(self.c.started_path("A").exists())
+
+    def test_neg_api_launch_of_an_n6_row_only_while_the_switch_is_absent(self):
+        from tests.test_api_lane_launch import ApiLane  # lazy: that module imports this one
+        for on in (False, True):
+            with self.subTest(on=on):
+                t = ApiLane()
+                t.setUp()
+                try:
+                    if on:
+                        TestN6LimitedHook.on(t)
+                    self.assertIs(bool(t.launch(t.slice_(n6=True))), not on)
+                    self.assertIs(t.c.started_path("S1").exists(), not on)
+                    if not on:
+                        t.c.api_proc["S1"][2].join(timeout=5)
+                finally:
+                    t.tearDown()
+                    t.doCleanups()
 
     def test_n6_claim_runs_through_start_once(self):
         self.backlog({"id": "A", "tier": "T1"})
@@ -15421,6 +16370,73 @@ class TestTrainHold(TestChain):
                     for f in p.glob("INT-TRAIN*") if p.exists() else ():
                         f.unlink()
         adversarial.each(self, (*adversarial.HOSTILE_NUMBERS, "True", "false", "t2", " T2", {}, []), check)
+
+    # N6INBOXPACK1: the train row carries what the R31 shadow judge needs; nothing in the train changes
+
+    def fresh_train(self, *ms):
+        """INT-TRAIN1 of ms, with an earlier one's files and pending row gone."""
+        self.c.chain_pending = []
+        for p in (self.base / "trains", self.root / "build/conveyor/prompts"):
+            for f in p.glob("INT-TRAIN*") if p.exists() else ():
+                f.unlink()
+        return self.train({"train_ready": list(ms)})
+
+    def judge_fields(self, *ms):
+        row = self.fresh_train(*ms)["chain_slices"][-1]
+        return {k: row[k] for k in ("picks", "key", "protected", "age_s") if k in row}
+
+    def test_neg_train_behaviour_unchanged(self):
+        model, effort, route = conveyor.CHAIN_MODELS[("INT", "T1")]
+        want = {"id": "INT-TRAIN1", "title": "Train INT of B", "tier": "T1", "model": model, "effort": effort,
+                "route": route, "files": ["@main-checkout"], "depends_on": ["CLREV-B"], "approved": True,
+                "prompt": "build/conveyor/prompts/INT-TRAIN1.md"}
+
+        def board(at):
+            ap = self.fresh_train(self.mem("B", 2, ["scripts/conveyor.py"], at))
+            return ap, self.manifest("INT-TRAIN1"), (self.root / want["prompt"]).read_bytes(), self.c.chain_pending
+        for at in (5, None, "x", float("nan"), self.t + 9):  # an "at" that tells no age never stops the train
+            with self.subTest(at=at):
+                got = board(at)
+                with mock.patch.object(self.c, "train_judge_fields", lambda *a: {}):
+                    bare = board(at)
+                row = got[0]["chain_slices"][-1]
+                self.assertEqual("age_s" in row, at == 5)
+                self.assertEqual((row.pop("picks"), row.pop("key"), row.pop("protected")), (["2" * 40], "manual", True))
+                row.pop("age_s", None)
+                self.assertEqual(row, want)
+                self.assertEqual(repr(got), repr(bare))  # repr: a nan member is not equal to itself
+
+    def test_neg_no_key_with_the_state_doc_and_no_negative_age(self):
+        b = self.mem("B", 2, ["scripts/conveyor.py"], self.t - 3)
+        for doc in ("JARVIS_ACTIVE_STATE.md", " JARVIS_ACTIVE_STATE.md"):  # its key1 needs both texts of the file
+            self.assertEqual(self.judge_fields(self.mem("A", 1, ["scripts/a.py", doc], self.t), b),
+                             {"picks": ["2" * 40, "1" * 40], "age_s": 3})
+        self.assertEqual(self.judge_fields(self.mem("A", 1, ["scripts/a.py"], self.t + 2)),
+                         {"picks": ["1" * 40], "key": "auto", "protected": False})
+        self.assertEqual(self.judge_fields(self.mem("A", 1, ["scripts/a.py"], self.t))["age_s"], 0)
+
+    def test_key1_path_is_protected_change_for_one_path(self):
+        ps = [p for c in ProtAlias1Test.CLASSES.values() for p in c] + list(ProtAlias1Test.SAFE) + [
+            d + "x.py" for d in conveyor.PROTECTED_DIRS] + list(conveyor.PROTECTED_FILES) + [
+            "scripts/skip_list.txt", "tests/allow-list.json", "tests/Load_Sensitive.json", '"scripts/a.py"']
+        for p in ps:
+            with self.subTest(p=ascii(p)):
+                self.assertIs(conveyor.key1_path(p), ProtAlias1Test._change(self, p + "\n") is not None)
+                self.assertIs(conveyor.key1_path(p), p not in ProtAlias1Test.SAFE)
+
+    def test_live_int_row_carries_judge_fields(self):
+        a = self.mem("A", 1, ["scripts/a.py"], self.t - 70)
+        b = self.mem("B", 2, ["tests/test_b.py"], self.t - 100.5)
+        for a["files"], key in ((["scripts/a.py"], "auto"), (["scripts/conveyor.py"], "manual")):
+            ap = self.fresh_train(a, b)
+            row, start = ap["chain_slices"][-1], ap["train_open"]["start"]
+            self.c.main_sha = start
+            self.c.intseq_snapshot(row["id"], [{**row, "base": start}])  # as the dispatch site calls it
+            e = [e for e in self.events() if e["event"] == "intseq_snapshot"][-1]
+            self.assertEqual((e["chosen"], e["main_sha"]), ("INT-TRAIN1", start))
+            self.assertEqual(e["candidates"], [{  # every judge field but patch_ids: the runner asks local git
+                "id": "INT-TRAIN1", "picks": ["2" * 40, "1" * 40], "files": ["@main-checkout"], "key": key,
+                "protected": key == "manual", "age_s": 100, "base": start}])
 
 
 for _n in dir(TestChain):  # only the hold tests run here; TestChain runs on its own

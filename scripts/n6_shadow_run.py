@@ -31,7 +31,9 @@ import math
 import os
 import re
 import stat
+import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable
@@ -52,6 +54,8 @@ from jarvis.n6_intseq import compare_dispatch, sequence  # noqa: E402
 from jarvis.n6_presence import AWAY, PRESENT, State, read_pace, sense, shadow_compare, state_from_events  # noqa: E402
 from jarvis.n6_reader import valid as reader_valid  # noqa: E402
 from jarvis.n6_reader2 import compare as reader_compare  # noqa: E402
+from jarvis.trusted_exec import NO_CONSOLE_WINDOW, TrustedExecutableError  # noqa: E402
+from jarvis.trusted_exec import resolve_trusted_executable, trusted_environment  # noqa: E402
 
 JUDGED = ("agree", "disagree", "false_pass")
 
@@ -732,7 +736,16 @@ def required_workflows(root: Path) -> list[str] | None:
     return names
 
 
-def _object_lines(path: Path, cap: int, *, tail: bool) -> list[dict[str, Any]] | None:
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """json pairs hook: a key said twice has no one meaning, so the whole record is refused."""
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return record
+
+
+def _object_lines(path: Path, cap: int, *, tail: bool,
+                  pairs_hook: Callable[[list[tuple[str, Any]]], Any] | None = None) -> list[dict[str, Any]] | None:
     """Complete JSON-object lines, read as bytes and capped; None when missing, unreadable or (not
     ``tail``) over ``cap``. A cut first line (tail window) is dropped; an unterminated last line is
     dropped from the ledger (``tail``: a writer may be mid-line) but kept from the inbox (F2)."""
@@ -751,7 +764,7 @@ def _object_lines(path: Path, cap: int, *, tail: bool) -> list[dict[str, Any]] |
     rows: list[dict[str, Any]] = []
     for piece in pieces[:-1] if tail else pieces:
         try:
-            row = json.loads(piece.decode("utf-8"))
+            row = json.loads(piece.decode("utf-8"), object_pairs_hook=pairs_hook)
         except (ValueError, RecursionError):
             continue
         if isinstance(row, dict):
@@ -786,7 +799,8 @@ def ci_inbox(root: Path, *, clock: Callable[[], datetime] = lambda: datetime.now
     switch, _, _ = _paths(root)
     if not switch.is_file():  # F8: main()'s switch test; a directory named SHADOW_ON is OFF
         return 0
-    rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True)
+    rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True,
+                         pairs_hook=_no_duplicate_keys)
     inbox = root / "build" / "n6" / PHASE4_INBOX
     if not rows and not inbox.exists():  # nothing to build or re-emit: the source is not read
         return 0
@@ -854,18 +868,113 @@ def ci_inbox(root: Path, *, clock: Callable[[], datetime] = lambda: datetime.now
 
 INTSEQ_MAX_CANDIDATES = 24  # N6P4INBOX3: conveyor.py's own cap; a longer list is not judged
 INTSEQ_EVENT_MAX_BYTES = 64 * 1024
+INTSEQ_MAX_PICKS = 32  # per candidate; more leaves patch_ids out
+INTSEQ_GIT_TRIES = 5  # a row whose git failed this often is written without its patch_ids
+INTSEQ_TRIES_FILE = "intseq_tries.json"
+INTSEQ_TRIES_MAX_BYTES = 64 * 1024
+INTSEQ_GIT_BUDGET_S = 40.0  # all git of one pass: conveyor.py kills this runner after N6_TIMEOUT_S (120 s)
+INTSEQ_PATCH_MAX_BYTES = 16 * 1024 * 1024  # a pick with a larger patch gets no patch id
 
 
-def intseq_inbox(root: Path) -> int:
+def _patch_text(argv: list[str], env: dict[str, str], timeout: float) -> bytes | None:
+    """The stdout of one git, read through a pipe; None over INTSEQ_PATCH_MAX_BYTES, else as run(check=True)."""
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env=env, creationflags=NO_CONSOLE_WINDOW) as proc:  # closes the pipe and waits
+        timer = threading.Timer(timeout, proc.kill)
+        try:
+            timer.start()
+            text = cast(Any, proc.stdout).read(INTSEQ_PATCH_MAX_BYTES + 1)
+            if len(text) <= INTSEQ_PATCH_MAX_BYTES and proc.wait():  # the timer's kill ends here too
+                raise subprocess.CalledProcessError(proc.returncode, argv)
+        finally:
+            timer.cancel()
+            proc.kill()
+    return text if len(text) <= INTSEQ_PATCH_MAX_BYTES else None
+
+
+def _patch_ids(root: Path, picks: object, deadline: float, clock: Callable[[], float],
+               failed: list[bool] | None = None) -> list[str] | None:
+    """N6INBOXPACK1: ``git patch-id --stable`` of each pick, read-only from the local repo; None when any pick
+    is no 40-hex sha, unknown, without a diff or over the patch cap, when two are equal, or when git fails or
+    runs out of time (only then ``failed`` gets an entry: a later pass may still tell)."""
+    if (type(picks) is not list or len(picks) > INTSEQ_MAX_PICKS
+            or not all(isinstance(p, str) and _SHA40.fullmatch(p) for p in picks)):
+        return None
+    ids: list[str] = []
+    try:
+        git = [resolve_trusted_executable("git", workspace=(root,)).argv0(workspace=(root,)), "-C", str(root)]
+        env = trusted_environment(forced={"GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+                                          "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"})
+        for pick in picks:
+            text = _patch_text([*git, "diff-tree", "-p", "--no-ext-diff", "--no-textconv", pick], env, deadline - clock())
+            if text is None:
+                return None
+            out = subprocess.run([*git, "patch-id", "--stable"], input=text, capture_output=True, env=env, check=True,
+                                 timeout=deadline - clock(), creationflags=NO_CONSOLE_WINDOW).stdout
+            found = re.fullmatch(rb"([0-9a-f]{40}) ([0-9a-f]{40})\s*", out)
+            if not found or found[2].decode() != pick:
+                return None
+            ids.append(found[1].decode())
+    except (OSError, subprocess.SubprocessError, TrustedExecutableError):
+        if failed is not None:
+            failed.append(True)
+        return None
+    return ids if len(set(ids)) == len(ids) else None
+
+
+def _git_tries(path: Path) -> dict[str, int] | None:
+    """Event id -> passes whose git failed for it; {} without a file, None when it cannot be trusted."""
+    try:
+        with path.open("rb") as source:
+            raw = source.read(INTSEQ_TRIES_MAX_BYTES + 1)
+        tries = json.loads(raw.decode("ascii"), object_pairs_hook=_no_duplicate_keys)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
+        return None
+    if len(raw) > INTSEQ_TRIES_MAX_BYTES or type(tries) is not dict:
+        return None
+    return tries if all(type(n) is int and n > 0 for n in tries.values()) else None
+
+
+def _save_git_tries(path: Path, tries: dict[str, int]) -> bool:
+    tmp = path.with_suffix(".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_bytes(json.dumps(tries).encode("ascii"))
+        os.replace(tmp, path)
+    except OSError:
+        return False
+    return True
+
+
+def intseq_inbox(root: Path, clock: Callable[[], float] = time.monotonic) -> int:
     """N6P4INBOX3: intseq (R31) inbox events built only from the conveyor's ``intseq_snapshot`` rows
     in build/conveyor/events.jsonl (byte-read, tail-capped); returns events appended. A row needs a
     40-hex main_sha, a str chosen id and ts, and a candidate list within the cap (a truncated row has
-    none): anything else writes nothing. Shadow only: the judge's verdict changes nothing."""
+    none): anything else writes nothing. A candidate without patch_ids gets them from local git when they
+    can be told; a row whose git failed waits for a later pass, INTSEQ_GIT_TRIES passes at most. Shadow
+    only: the judge's verdict changes nothing."""
     if not _paths(root)[0].is_file():
         return 0
+    inbox = root / "build" / "n6" / PHASE4_INBOX
+    held = _object_lines(inbox, INBOX_MAX_BYTES, tail=False) if inbox.exists() else []
+    if held is None:  # _append_new refuses it too: no git for nothing
+        return 0
+    known = [r.get("event_id") for r in held]
+    tries_file = inbox.with_name(INTSEQ_TRIES_FILE)
+    tries = _git_tries(tries_file)
+    waiting = dict(tries or {})  # still open; what this pass settles or no longer sees is taken out
+    seen: set[str] = set()
+    later: list[tuple[str, bytes]] = []
+    deadline = clock() + INTSEQ_GIT_BUDGET_S
     rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True)
+    if rows is None:  # not read is not gone: the saved retry counts stay
+        return 0
     out: list[tuple[str, bytes]] = []
-    for row in rows or []:
+    for row in rows:
         chosen, sha, ts, cands = row.get("chosen"), row.get("main_sha"), row.get("ts"), row.get("candidates")
         if (row.get("event") != "intseq_snapshot" or "truncated" in row
                 or not (isinstance(chosen, str) and chosen and isinstance(ts, str) and ts)
@@ -873,14 +982,37 @@ def intseq_inbox(root: Path) -> int:
                 or type(cands) is not list or not 0 < len(cands) <= INTSEQ_MAX_CANDIDATES):
             continue
         eid = f"intseq:{chosen}:{ts}"
+        if eid in known:  # judged once: its git is not run again every pass
+            continue
+        if clock() >= deadline:  # the rest waits for the next pass
+            seen.update(waiting)  # not reached is not gone: their counts stay
+            break
+        seen.add(eid)
+        failed: list[bool] = []
+        for i, cand in enumerate(cands):
+            if isinstance(cand, dict) and "patch_ids" not in cand:
+                ids = _patch_ids(root, cand.get("picks"), deadline, clock, failed)
+                if ids:
+                    cands[i] = {**cand, "patch_ids": ids}
         event = {"event_id": eid, "origin": "live", "inputs": {"intseq": {
             "candidates": cands, "main_sha": sha, "events": [{"event": "dispatch", "lane": chosen}]}}}
         try:
             line = (json.dumps(event, sort_keys=True) + "\n").encode("ascii")
         except (ValueError, RecursionError, TypeError):
             continue
-        if len(line) <= INTSEQ_EVENT_MAX_BYTES:  # over the cap is skipped, never cut
-            out.append((eid, line))
+        if len(line) > INTSEQ_EVENT_MAX_BYTES:  # over the cap is skipped, never cut
+            continue
+        if failed and tries is not None:  # no answer is not "no patch id": the row waits, a few passes at most
+            waiting[eid] = waiting.get(eid, 0) + 1  # kept at the last try too, until the row is in the inbox
+            if waiting[eid] < INTSEQ_GIT_TRIES:
+                later.append((eid, line))
+                continue
+        else:
+            waiting.pop(eid, None)
+        out.append((eid, line))
+    waiting = {eid: n for eid, n in waiting.items() if eid in seen}
+    if waiting != tries and not _save_git_tries(tries_file, waiting):
+        out += later  # an uncounted wait would have no end
     return _append_locked(root, out)
 
 
@@ -957,11 +1089,20 @@ def _ff_receipt(root: Path, sha: str) -> str | None:
         return None
     path = root / "build" / "n6" / FF_RECEIPT_DIR / f"{sha}.json"
     reparse = stat.FILE_ATTRIBUTE_REPARSE_POINT  # a junction is no S_IFLNK on nt and O_NOFOLLOW is absent there
-    try:
-        for d in (root / "build", root / "build" / "n6", path.parent):  # no link or junction on the way in
+
+    def folders() -> list[tuple[int, int]] | None:  # no link or junction on the way in
+        ids: list[tuple[int, int]] = []
+        for d in (root / "build", root / "build" / "n6", path.parent):
             st = os.lstat(d)
             if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_file_attributes", 0) & reparse:
                 return None
+            ids.append((st.st_dev, st.st_ino))
+        return ids
+
+    try:
+        way_in = folders()
+        if way_in is None:
+            return None
         before = os.lstat(path)
         if not stat.S_ISREG(before.st_mode) or getattr(before, "st_file_attributes", 0) & reparse \
                 or before.st_nlink != 1 or before.st_size > FF_RECEIPT_MAX_BYTES:
@@ -972,12 +1113,14 @@ def _ff_receipt(root: Path, sha: str) -> str | None:
             if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino) \
                     or not stat.S_ISREG(opened.st_mode):
                 return None  # swapped between the check and the open
+            if folders() != way_in:
+                return None  # the same file reached through another folder
             data = os.read(fd, FF_RECEIPT_MAX_BYTES + 1)
         finally:
             os.close(fd)
         if len(data) > FF_RECEIPT_MAX_BYTES:
             return None
-        receipt = json.loads(data.decode("ascii"))
+        receipt = json.loads(data.decode("ascii"), object_pairs_hook=_no_duplicate_keys)
     except (OSError, ValueError, RecursionError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
         return None
     if not isinstance(receipt, dict):
@@ -1020,6 +1163,86 @@ def ff_inbox(root: Path) -> int:
 
 def _append_locked(root: Path, out: list[tuple[str, bytes]]) -> int:
     """intseq/presence/reader/ff: append ``out`` under the inbox lock; the ci_watch re-emit is ci_inbox's alone."""
+    if not out:
+        return 0
+    inbox = root / "build" / "n6" / PHASE4_INBOX
+    try:
+        inbox.parent.mkdir(parents=True, exist_ok=True)
+        lock = os.open(inbox, os.O_RDWR | os.O_CREAT)
+    except OSError:
+        return 0
+    try:
+        try:
+            _inbox_lock(lock)
+        except OSError:
+            return 0
+        try:
+            return _append_new(inbox, out, [], reemit=False)
+        finally:
+            _inbox_lock(lock, unlock=True)
+    finally:
+        os.close(lock)
+
+
+CLEANUP_SNAPSHOT_MAX_BYTES = 4 * 1024  # N6P4INBOX2: conveyor.py's own cap; a bigger row is not judged
+_REL_WORKTREE = re.compile(r"\.claude/worktrees/[A-Za-z0-9_.-]{1,64}")
+_ISO_KEYS = ("now", "finished_ts")
+
+
+def cleanup_inbox(root: Path) -> int:
+    """N6P4INBOX2: cleanup (R21) inbox events built only from the conveyor's ``cleanup_snapshot`` rows
+    in build/conveyor/events.jsonl (byte-read, tail-capped); returns events appended. A row needs a
+    repo-relative worktree (never an absolute path), a 40-hex head, aware ISO times and the
+    conveyor's own decision; anything else writes nothing. Shadow only: the verdict changes nothing."""
+    if not _paths(root)[0].is_file():
+        return 0
+    rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True)
+    root_norm = root.resolve().as_posix()
+    out: list[tuple[str, bytes]] = []
+    for row in rows or []:
+        lane, ts, rel, head, ev, dec = (row.get(k) for k in
+                                        ("lane", "ts", "worktree", "head", "evidence", "decision"))
+        shas = row.get("main_shas")
+        try:
+            size = len(json.dumps(row, ensure_ascii=True))
+            aware = all(datetime.fromisoformat(row[k]).tzinfo is not None for k in _ISO_KEYS)
+            picks = ev.get("picks") if type(ev) is dict else None
+            # more than one main sha only as exactly the equivalence picks' targets with a commits list (F1)
+            shas_ok = type(shas) is list and (len(shas) <= 1 or (
+                type(picks) is dict and type(row.get("commits")) is list
+                and sorted(shas) == sorted(set(picks.values()))))
+            commits = row.get("commits")
+            # N6P4INBOX2FIX3 F6: a non-dict picks (even a falsy one) never skips these shape checks
+            if type(picks) is not dict or picks or "commits" in row:  # FIX2 F3: picks name exactly the commits, ending at the head
+                shas_ok = (shas_ok and type(picks) is dict and type(commits) is list and commits
+                           and set(picks) == set(commits) and len(commits) == len(set(commits))
+                           and commits[-1] == head and sorted(shas) == sorted(set(picks.values())))
+            timeout = row.get("timeout_s")  # F4: a positive bounded int, never a bool
+            timeout_ok = type(timeout) is int and 0 < timeout <= 10**7
+        except (KeyError, TypeError, ValueError, RecursionError):
+            continue
+        if (row.get("event") != "cleanup_snapshot" or "truncated" in row or not aware
+                or size > CLEANUP_SNAPSHOT_MAX_BYTES
+                or not (isinstance(lane, str) and lane and isinstance(ts, str) and ts)
+                or not (isinstance(rel, str) and _REL_WORKTREE.fullmatch(rel) and ".." not in rel)
+                or not (isinstance(head, str) and _SHA40.fullmatch(head))
+                or not shas_ok or type(ev) is not dict
+                or type(dec) is not dict or dec.get("event") not in ("cleanup", "cleanup_refused")
+                or not timeout_ok):
+            continue
+        eid = f"cleanup:{lane}:{ts}:{dec['event']}"  # a removal and a refusal can share a second
+        record = {k: row.get(k) for k in ("branch", "status", "head", "finished_ts")}
+        if "commits" in row:  # the judge checks it is a 40-hex list ending at the head
+            record["commits"] = row["commits"]
+        event = {"event_id": eid, "origin": "live", "inputs": {"cleanup": {
+            "lanes": [{"lane": lane, "worktree": f"{root_norm}/{rel}", **record}],
+            "main_shas": shas, "evidence": {lane: ev}, "events": [{**dec, "lane": lane}],
+            "now": row["now"], "timeout_s": row["timeout_s"], "root": root_norm}}}
+        try:
+            line = (json.dumps(event, sort_keys=True) + "\n").encode("ascii")
+        except (ValueError, RecursionError, TypeError):
+            continue
+        out.append((eid, line))
     if not out:
         return 0
     inbox = root / "build" / "n6" / PHASE4_INBOX
@@ -1157,6 +1380,10 @@ def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None
         try:  # N6P4FF1: its own call, so an unreadable REQUIRED_WORKFLOWS never stops R19R20
             ff_inbox(root)
         except Exception:  # noqa: BLE001 - the producer never stops a pass
+            pass
+        try:  # N6P4INBOX2: the R21 producer, the same rule
+            cleanup_inbox(root)
+        except Exception:  # noqa: BLE001
             pass
         try:
             judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin),

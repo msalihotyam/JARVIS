@@ -17,6 +17,7 @@ import unittest
 from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("n6_shadow_run", ROOT / "scripts" / "n6_shadow_run.py")
@@ -885,6 +886,16 @@ class Phase4InboxTest(unittest.TestCase):
     def events(self) -> list[dict[str, object]]:
         return [json.loads(line) for line in self.inbox.read_text("utf-8").splitlines()]
 
+    def test_neg_ci_result_row_with_a_key_twice_is_refused(self) -> None:
+        pending, result, finish = (json.dumps(r).encode("ascii") + b"\n" for r in ci_failure())
+        twice = result.replace(b'"result"', b'"result": "success", "result"')
+        self.assertEqual(json.loads(twice), json.loads(result))  # last one wins: nothing else tells them apart
+        self.ledger([], raw=pending + twice + finish)
+        self.assertEqual(run.ci_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+        self.ledger([], raw=pending + result + finish)
+        self.assertEqual(run.ci_inbox(self.root), 1)
+
     def test_neg_missing_events_writes_no_inbox_no_error(self) -> None:
         self.assertEqual(run.ci_inbox(self.root), 0)
         self.assertFalse(self.inbox.exists())
@@ -963,8 +974,8 @@ class Phase4InboxTest(unittest.TestCase):
         nested: list[int] = []
         real = run._object_lines
 
-        def overlapping(path: Path, cap: int, *, tail: bool) -> object:
-            got = real(path, cap, tail=tail)
+        def overlapping(path: Path, cap: int, *, tail: bool, **kw: object) -> object:
+            got = real(path, cap, tail=tail, **kw)
             if not tail and not nested:  # a second pass starts after this pass read the inbox
                 nested.append(run.ci_inbox(self.root))
             return got
@@ -1117,6 +1128,7 @@ class Phase4FfPushTest(unittest.TestCase):
             "status_not_str": json.dumps({"sha": SHA, "status": 1}).encode("ascii"),
             "status_unknown": json.dumps({"sha": SHA, "status": "pushed"}).encode("ascii"),
             "status_empty": json.dumps({"sha": SHA, "status": ""}).encode("ascii"),
+            "status_twice": good.replace(b'"status"', b'"status": "fail", "status"'),
         }
         rows = ff_rows()
         rows[-1] = {**rows[-1], "status": "pass", "n6": "pass", "conveyor": "pass"}  # ledger fields never count
@@ -1150,8 +1162,30 @@ class Phase4FfPushTest(unittest.TestCase):
             self.assertFalse(self.inbox.exists())
             os.rmdir(self.receipt_path().parent) if os.name == "nt" else os.unlink(self.receipt_path().parent)
         self.assertIsNone(run._ff_receipt(self.root, "../conveyor/fakeff/" + SHA))  # sha guard, not the caller
+        self.receipt_path().parent.mkdir(parents=True, exist_ok=True)
+        climb = "../../conveyor/fakeff/" + SHA  # reaches the file, and the file names it: only the pattern refuses
+        outside.write_bytes(json.dumps({"sha": climb, "status": "pass"}).encode("ascii"))
+        self.assertTrue((self.receipt_path().parent / f"{climb}.json").is_file())
+        self.assertIsNone(run._ff_receipt(self.root, climb))
         self.receipt(raw=good + b" " * (cap - len(good)))  # exactly the cap is still read
         self.assertEqual(run.ff_inbox(self.root), 1)
+
+    def test_neg_receipt_folder_swapped_before_the_open_is_refused(self) -> None:
+        self.ledger(ff_rows())
+        path = self.receipt()
+        real = os.open
+
+        def swap(name: object, *args: object, **kw: object) -> int:
+            if name == path and not (aside := path.parent.with_name("aside")).exists():
+                path.parent.rename(aside)
+                path.parent.mkdir()
+                (aside / path.name).rename(path)  # the very same file: its own identity check passes
+            return real(name, *args, **kw)
+
+        with mock.patch.object(run.os, "open", swap):
+            self.assertEqual(run.ff_inbox(self.root), 0)
+        self.assertTrue(path.parent.with_name("aside").is_dir())  # the swap did happen
+        self.assertEqual(run.ff_inbox(self.root), 1)  # the same folder on both sides of the open: read
 
     def test_neg_live_port_never_pushes_or_writes_approvals(self) -> None:
         self.ledger(ff_rows())  # no scripts/conveyor.py: ci_inbox fails closed, R19R20 still runs
@@ -1499,6 +1533,471 @@ class Phase4IntseqTest(unittest.TestCase):
         run.feed(self.root, self.events(), clock=lambda: T0)
         (row,) = run.shadow_rows(self.root)
         self.assertEqual(row["origin"], "live")
+
+    # N6INBOXPACK1: a train row as conveyor.py writes it has no patch_ids; they come from local git
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                               "-c", "core.autocrlf=false", *args], cwd=self.root, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commits(self, *texts: str) -> list:
+        """A real repo in self.root: a root commit, then one commit of a.txt per text; returns every sha."""
+        self.git("init", "-q")
+        self.addCleanup(lambda: [p.chmod(0o666) for p in (self.root / ".git").rglob("*") if p.is_file()])
+        out = []
+        for text in ("0\n", *texts):
+            (self.root / "a.txt").write_bytes(text.encode())
+            self.git("add", "a.txt")
+            self.git("commit", "-q", "-m", "c")
+            out.append(self.git("rev-parse", "HEAD"))
+        return out
+
+    def train(self, picks: object, n: int = 0, /, **over) -> dict:
+        cand = {"id": "INT-TRAIN1", "picks": picks, "files": ["@main-checkout"], "key": "auto", "protected": False,
+                "age_s": 5, "base": self.MAIN, **over}
+        return self.snap(chosen="INT-TRAIN1", ts=f"2026-12-22T03:16:{n:02d}",
+                         candidates=[{k: v for k, v in cand.items() if v is not None}])
+
+    def written(self) -> list:
+        return [e["inputs"]["intseq"]["candidates"][0] for e in self.events()]
+
+    def judged(self) -> list:
+        run.feed(self.root, self.events(), clock=lambda: T0)
+        return [r for r in run.shadow_rows(self.root) if r["group"] == "R31"]
+
+    def spy(self) -> mock.Mock:
+        """Records every process start, the patch pipe's too, then runs it for real."""
+        spy, real, piped = mock.Mock(), subprocess.run, run._patch_text
+
+        def ran(argv: list, **kw: object) -> object:
+            spy(argv, **kw)
+            return real(argv, **kw)
+
+        def text(argv: list, env: dict, timeout: float) -> object:
+            spy(argv, env=env, timeout=timeout)
+            return piped(argv, env, timeout)
+        self.enterContext(mock.patch.object(run, "subprocess", SimpleNamespace(**{**vars(subprocess), "run": ran})))
+        self.enterContext(mock.patch.object(run, "_patch_text", text))
+        return spy
+
+    def test_neg_missing_field_stays_unknown(self) -> None:
+        _, a, b = self.commits("1\n", "2\n")
+        gone = ("id", "picks", "files", "key", "protected", "age_s", "base")
+        self.ledger(*(self.train([a, b], n, **{k: None}) for n, k in enumerate(gone)),
+                    self.train(None, 20, key=None, protected=None, age_s=None))  # the live row of 22 Dec
+        self.assertEqual(run.intseq_inbox(self.root), len(gone) + 1)
+        self.assertEqual(["patch_ids" in c for c in self.written()], [k != "picks" for k in gone] + [False])
+        self.assertEqual(self.judged(), [])
+
+    def test_neg_bad_or_unknown_sha_leaves_patch_ids_out(self) -> None:
+        root, a, b = self.commits("1\n", "2\n")
+        real = ([a, "f" * 40], [root], [self.git("rev-parse", "HEAD:a.txt")])  # unknown, no diff, no commit
+        self.ledger(*(self.train(p, n) for n, p in enumerate(real)))
+        with mock.patch.object(run, "INTSEQ_GIT_TRIES", 1):  # an unknown sha is a failed git: no waiting here
+            self.assertEqual(run.intseq_inbox(self.root), len(real))
+        malformed = ([a, b[:39]], [a, b.upper()], [a, 7], [a, None], [a, "-p"], [a, "HEAD"], [], {}, a, 7,
+                     [f"{n:040x}" for n in range(run.INTSEQ_MAX_PICKS + 1)])
+        spy = self.spy()
+        self.ledger(*(self.train(p, 10 + n) for n, p in enumerate(malformed)))
+        self.assertEqual(run.intseq_inbox(self.root), len(malformed))
+        spy.assert_not_called()  # refused before any process
+        self.assertEqual([c for c in self.written() if "patch_ids" in c], [])
+        self.assertEqual(self.judged(), [])
+
+    def test_neg_duplicate_patch_id_stays_unknown(self) -> None:
+        _, a, _undo, again = self.commits("1\n", "0\n", "1\n")
+        self.assertNotEqual(a, again)
+        self.ledger(self.train([a], 1), self.train([again], 2), self.train([a, again], 3))
+        self.assertEqual(run.intseq_inbox(self.root), 3)
+        one, two, both = self.written()
+        self.assertEqual(one["patch_ids"], two["patch_ids"])  # the same change, twice
+        self.assertNotIn("patch_ids", both)
+        self.assertEqual(len(self.judged()), 2)
+
+    def test_neg_odd_git_leaves_patch_ids_out(self) -> None:
+        pick, pid = "b" * 40, b"d" * 40
+        good = pid + b" " + pick.encode() + b"\n"
+
+        def stub(out: bytes, rc: int = 0, error: Exception | None = None):
+            def fake(argv, **kw):
+                if error or (rc and kw.get("check")):
+                    raise error or subprocess.CalledProcessError(rc, argv)
+                return subprocess.CompletedProcess(argv, rc, out)
+            return fake
+        for out, rc, error, want in (
+                (good, 0, None, [pid.decode()]), (b"", 0, None, None), (b"usage: git\n", 0, None, None),
+                (good + good, 0, None, None), (pid + b" " + b"c" * 40 + b"\n", 0, None, None), (good, 1, None, None),
+                (good, 0, subprocess.TimeoutExpired("git", 1), None), (good, 0, OSError("no git"), None)):
+            with self.subTest(out=out, rc=rc, error=error), \
+                    mock.patch.object(run, "_patch_text", return_value=b"diff"), \
+                    mock.patch.object(run.subprocess, "run", stub(out, rc, error)):
+                self.assertEqual(run._patch_ids(self.root, [pick], 9.0, lambda: 0.0), want)
+        for error in (subprocess.CalledProcessError(128, "git"), subprocess.TimeoutExpired("git", 1), OSError("no git")):
+            failed: list = []
+            with self.subTest(patch=error), mock.patch.object(run, "_patch_text", side_effect=error), \
+                    mock.patch.object(run.subprocess, "run", stub(good)):
+                self.assertIsNone(run._patch_ids(self.root, [pick], 9.0, lambda: 0.0, failed))
+                self.assertEqual(len(failed), 1)
+        with mock.patch.object(run, "resolve_trusted_executable", side_effect=run.TrustedExecutableError("x")):
+            self.assertIsNone(run._patch_ids(self.root, [pick], 9.0, lambda: 0.0))
+
+    def test_neg_git_is_local_read_only_and_bounded(self) -> None:
+        _, a = self.commits("1\n")
+        spy = self.spy()
+        self.ledger(self.train([a]))
+        self.assertEqual(run.intseq_inbox(self.root, clock=lambda: 0.0), 1)
+        self.assertEqual([c.args[0][3:] for c in spy.call_args_list],
+                         [["diff-tree", "-p", "--no-ext-diff", "--no-textconv", a], ["patch-id", "--stable"]])
+        for call in spy.call_args_list:
+            self.assertEqual(call.args[0][1:3], ["-C", str(self.root)])
+            self.assertEqual(call.kwargs["timeout"], run.INTSEQ_GIT_BUDGET_S)
+            self.assertEqual(call.kwargs["env"]["GIT_NO_LAZY_FETCH"], "1")  # a missing object is never fetched
+        self.assertLess(run.INTSEQ_GIT_BUDGET_S, 120)  # conveyor.py N6_TIMEOUT_S kills the whole runner
+
+    def test_neg_replace_ref_does_not_change_the_patch_ids(self) -> None:
+        """N6INBOXPACK1RLFIX2 F14: a local refs/replace entry never swaps the pick's content."""
+        _, a, b = self.commits("1\n", "2\n")
+        diff = ("diff-tree", "-p", a)
+        ids, text = run._patch_ids(self.root, [a], 40.0, lambda: 0.0), self.git(*diff)
+        self.assertEqual(len(ids), 1)
+        self.git("replace", a, b)
+        self.assertNotEqual(self.git(*diff), text)  # a plain git does follow it
+        self.assertEqual(run._patch_ids(self.root, [a], 40.0, lambda: 0.0), ids)
+
+    def test_neg_patch_over_the_cap_gives_no_patch_id(self) -> None:
+        """N6INBOXPACK1RLFIX2 F10: the cap counts the raw patch; over it the row is written at once, without ids."""
+        self.assertEqual(run.INTSEQ_PATCH_MAX_BYTES, 16 * 1024 * 1024)
+        _, a = self.commits("1\n")
+        size = len(subprocess.run(["git", "diff-tree", "-p", a], cwd=self.root, check=True, capture_output=True).stdout)
+        failed: list = []
+        with mock.patch.object(run, "INTSEQ_PATCH_MAX_BYTES", size):
+            self.assertEqual(len(run._patch_ids(self.root, [a], 40.0, lambda: 0.0, failed)), 1)
+        with mock.patch.object(run, "INTSEQ_PATCH_MAX_BYTES", size - 1):
+            self.assertIsNone(run._patch_ids(self.root, [a], 40.0, lambda: 0.0, failed))
+            self.ledger(self.train([a]))
+            self.assertEqual(run.intseq_inbox(self.root), 1)
+        self.assertEqual(failed, [])  # no later pass could tell more
+        self.assertNotIn("patch_ids", self.written()[0])
+        self.assertFalse((self.root / "build/n6" / run.INTSEQ_TRIES_FILE).exists())
+        self.assertEqual(self.judged(), [])
+
+    def test_neg_patch_pipe_is_capped_and_always_ends(self) -> None:
+        def text(code: str, timeout: float = 60.0) -> object:
+            return run._patch_text([sys.executable, "-c", code], dict(os.environ), timeout)
+        with mock.patch.object(run, "INTSEQ_PATCH_MAX_BYTES", 1000):
+            self.assertEqual(text("print('x' * 9, end='')"), b"x" * 9)
+            self.assertEqual(text("print('x' * 1000, end='')"), b"x" * 1000)
+            self.assertIsNone(text("print('x' * 1001, end='')"))
+            self.assertIsNone(text("while 1: print('x' * 999)"))  # endless: stopped at the cap
+        for code, timeout, error in (
+                ("print('x'); raise SystemExit(1)", 60.0, subprocess.CalledProcessError),
+                ("import time; print('x', flush=True); time.sleep(600)", 0.5, subprocess.CalledProcessError),
+                ("", 0.0, subprocess.TimeoutExpired), ("", -1.0, subprocess.TimeoutExpired)):
+            with self.subTest(code=code, timeout=timeout), self.assertRaises(error):
+                text(code, timeout)
+        with self.assertRaises(OSError):
+            run._patch_text([str(self.root / "no-such-git")], dict(os.environ), 60.0)
+
+    def test_neg_no_git_for_a_known_event_given_ids_or_unreadable_inbox(self) -> None:
+        _, a = self.commits("1\n")
+        self.ledger(self.train([a]))
+        self.assertEqual(run.intseq_inbox(self.root), 1)
+        spy = self.spy()
+        self.assertEqual(run.intseq_inbox(self.root), 0)  # already in the inbox
+        self.ledger(self.snap(), self.snap(ts="t2", candidates=[7, self.cand()]))  # ids given; one is no object
+        self.assertEqual(run.intseq_inbox(self.root), 2)
+        self.assertEqual(self.written()[1], self.cand())
+        self.inbox.unlink()
+        self.inbox.mkdir()
+        self.ledger(self.train([a], 9))
+        self.assertEqual(run.intseq_inbox(self.root), 0)
+        spy.assert_not_called()
+
+    def test_neg_out_of_budget_waits_for_the_next_pass(self) -> None:
+        _, a = self.commits("1\n")
+        self.ledger(self.train([a]))
+        ticks = iter((0.0, run.INTSEQ_GIT_BUDGET_S))
+        self.assertEqual(run.intseq_inbox(self.root, clock=lambda: next(ticks)), 0)
+        self.assertFalse(self.inbox.exists())  # not written without its ids: an event is written once
+        self.assertEqual(run.intseq_inbox(self.root), 1)
+        self.assertIn("patch_ids", self.written()[0])
+
+    def tries(self) -> object:
+        return json.loads((self.root / "build/n6" / run.INTSEQ_TRIES_FILE).read_text("ascii"))
+
+    def test_neg_git_failure_inside_a_row_waits_for_the_next_pass(self) -> None:
+        _, a, b = self.commits("1\n", "2\n")
+        real = run._patch_text
+        for n, fault in enumerate(("git", "spawn", "budget")):
+            with self.subTest(fault):
+                self.ledger(self.train([a], 10 * n), self.train([b], 10 * n + 1))
+
+                def broken(argv: list, env: dict, timeout: float) -> object:
+                    if a in argv and fault == "spawn":
+                        raise OSError("no process")
+                    if a in argv and fault == "git":
+                        raise subprocess.CalledProcessError(128, argv)
+                    return real(argv, env, timeout)
+
+                # budget: both rows start in time, the 40 s run out inside the first one's git
+                ticks = iter((0.0, 0.0, run.INTSEQ_GIT_BUDGET_S + 1, 0.0, 0.0, 0.0))
+                with mock.patch.object(run, "_patch_text", broken):
+                    wrote = run.intseq_inbox(self.root, clock=(lambda: next(ticks)) if fault == "budget" else lambda: 0.0)
+                self.assertEqual(wrote, 1)  # the row behind it is not held up
+                self.assertIn("patch_ids", self.written()[-1])
+                self.assertEqual(list(self.tries().values()), [1])
+                self.assertEqual(run.intseq_inbox(self.root), 1)
+                self.assertEqual(len(self.written()[-1]["patch_ids"]), 1)  # told after all, not unknown for good
+                self.assertEqual(self.tries(), {})
+        self.assertEqual(len(self.judged()), 6)
+
+    def test_neg_fifth_failure_writes_the_row_as_unknown(self) -> None:
+        self.commits("1\n")
+        self.ledger(self.train(["f" * 40]))  # no such commit: git fails every time
+        for n in range(1, run.INTSEQ_GIT_TRIES):
+            self.assertEqual(run.intseq_inbox(self.root), 0)
+            self.assertEqual(list(self.tries().values()), [n])
+            ticks = iter((0.0, run.INTSEQ_GIT_BUDGET_S))  # a pass that never reached the row is no try
+            self.assertEqual(run.intseq_inbox(self.root, clock=lambda: next(ticks)), 0)
+            self.assertEqual(list(self.tries().values()), [n])
+        self.assertEqual(n, 4)
+        with mock.patch.object(run, "_append_locked", return_value=0):  # the inbox was busy
+            self.assertEqual(run.intseq_inbox(self.root), 0)
+        self.assertEqual(run.intseq_inbox(self.root), 1)  # no second round of waiting
+        self.assertNotIn("patch_ids", self.written()[0])
+        self.assertEqual(self.judged(), [])
+        self.assertEqual(run.intseq_inbox(self.root), 0)
+        self.assertEqual(self.tries(), {})
+
+    def test_f11_neg_one_failed_ledger_read_keeps_the_saved_retry_counts(self) -> None:
+        self.commits("1\n")
+        self.ledger(self.train(["f" * 40]))  # no such commit: git fails every time
+        self.assertEqual(run.intseq_inbox(self.root), 0)
+        self.assertEqual(list(self.tries().values()), [1])
+        ledger = self.root / "build/conveyor/events.jsonl"
+        aside = ledger.with_name("aside")
+        ledger.rename(aside)
+        ledger.mkdir()  # there, but its read raises OSError
+        self.assertEqual(run.intseq_inbox(self.root), 0)
+        self.assertEqual(list(self.tries().values()), [1])
+        ledger.rmdir()
+        aside.rename(ledger)
+        self.assertEqual(run.intseq_inbox(self.root), 0)
+        self.assertEqual(list(self.tries().values()), [2])
+
+    def test_neg_untrusted_try_counter_never_waits_without_end(self) -> None:
+        self.commits("1\n")
+        path = self.root / "build/n6" / run.INTSEQ_TRIES_FILE
+        big = b'{"a": 1}' + b" " * run.INTSEQ_TRIES_MAX_BYTES  # whole JSON inside the read, still over the cap
+        for n, raw in enumerate((b"{", b"[]", b'{"a": 1, "a": 2}', b'{"a": true}', b'{"a": 0}', b'{"a": "1"}', big)):
+            with self.subTest(raw[:20]):
+                self.ledger(self.train(["f" * 40], n))
+                path.write_bytes(raw)
+                self.assertEqual(run.intseq_inbox(self.root), 1)  # written as before, never waited for
+                self.assertEqual(self.tries(), {})  # and the counter is whole again
+        self.ledger(self.train(["f" * 40], 50))
+        with mock.patch.object(run.os, "replace", side_effect=PermissionError("held")):
+            self.assertEqual(run.intseq_inbox(self.root), 1)
+
+    def test_snapshot_judged_not_unknown_with_fields(self) -> None:
+        _, a, b = self.commits("1\n", "2\n")
+        self.ledger(self.train([a, b], 1), self.train([a, b], 2, key="manual", protected=True))
+        self.assertEqual(run.intseq_inbox(self.root), 2)
+        for cand in self.written():
+            self.assertEqual(len(set(cand["patch_ids"])), 2)
+        rows = self.judged()
+        self.assertEqual([(r["port"], r["origin"]) for r in rows], [("intseq", "live")] * 2)  # unknown writes no row
+        for r in rows:
+            self.assertIn("INT-TRAIN1", r["n6_decision"])
+            self.assertEqual(r["n6_decision"], r["conveyor_decision"])
+
+
+class Phase4CleanupTest(unittest.TestCase):
+    """N6P4INBOX2: a conveyor cleanup snapshot in the ledger reaches the R21 judge, origin live."""
+
+    HEAD = "c" * 40
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "build/n6").mkdir(parents=True)
+        (self.root / "build/n6/SHADOW_ON").write_text("", encoding="utf-8")
+        (self.root / "build/conveyor").mkdir(parents=True)
+        self.inbox = self.root / "build/n6/phase4_inbox.jsonl"
+
+    def snap(self, **over) -> dict:  # the conveyor's own shape: naive local ts, aware now/finished_ts
+        row = {"ts": "2026-12-21T10:00:00", "event": "cleanup_snapshot", "lane": "N6X1",
+               "decision": {"event": "cleanup", "result": "removed"}, "timeout_s": 3600,
+               "now": T0.isoformat(), "worktree": ".claude/worktrees/n6x1", "branch": "lane/n6x1",
+               "head": self.HEAD, "status": "PASS", "finished_ts": (T0 - timedelta(hours=2)).isoformat(),
+               "main_shas": [self.HEAD],
+               "evidence": {"report": True, "receipt": "d" * 64, "merged": True, "picks": {}}}
+        row.update(over)
+        return {k: v for k, v in row.items() if v is not None}
+
+    def ledger(self, *rows: dict) -> None:
+        (self.root / "build/conveyor/events.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def events(self) -> list:
+        return [json.loads(x) for x in self.inbox.read_text("utf-8").splitlines()]
+
+    def test_neg_snapshot_has_no_absolute_paths(self) -> None:
+        self.ledger(self.snap(worktree=str(self.root / ".claude/worktrees/n6x1")),
+                    self.snap(worktree="C:/x/.claude/worktrees/n6x1"), self.snap(worktree="/.claude/worktrees/n6x1"),
+                    self.snap(worktree=".claude/worktrees/.."), self.snap(worktree="..\\.claude\\worktrees\\n6x1"),
+                    self.snap(worktree=None))
+        self.assertEqual(run.cleanup_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+        self.assertEqual(run.shadow_rows(self.root), [])
+
+    def test_neg_bounded_snapshot_size(self) -> None:
+        cap = run.CLEANUP_SNAPSHOT_MAX_BYTES
+        self.ledger(self.snap(branch="b" * cap), self.snap(main_shas=[self.HEAD, "e" * 40]),
+                    {"ts": "t", "event": "cleanup_snapshot", "lane": "N6X1", "truncated": True},
+                    self.snap(now="2026-12-21T10:00:00"), self.snap(head="abc1234"))
+        self.assertEqual(run.cleanup_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+        size = len(json.dumps(self.snap(branch=""), ensure_ascii=True))
+        self.ledger(self.snap(branch="b" * (cap - size)))
+        self.assertEqual(run.cleanup_inbox(self.root), 1)  # the cap itself is accepted
+
+    def test_neg_every_row_check_writes_nothing(self) -> None:
+        """N6INBOXPACK1: one wrong field per row; each names one clause of the row check."""
+        m, ev = "1" * 40, self.snap()["evidence"]
+        picked = {"main_shas": [m], "evidence": {**ev, "picks": {self.HEAD: m}}}
+        for over in [{"main_shas": "c"}, picked,  # picks without their commits list
+                     {**picked, "evidence": {**ev, "picks": [self.HEAD]}, "commits": [self.HEAD]},
+                     {"commits": []}, {"now": "yesterday"}, {"event": "cleanup_other"}, {"truncated": True},
+                     {"lane": 5}, {"lane": ""}, {"ts": 5}, {"ts": ""}, {"head": 5},
+                     {"decision": []}, {"decision": {"event": "other"}}]:
+            with self.subTest(over=over):
+                self.ledger(self.snap(**over))
+                self.assertEqual(run.cleanup_inbox(self.root), 0)
+                self.assertFalse(self.inbox.exists())
+        self.ledger(self.snap(**picked, commits=[self.HEAD]))
+        self.assertEqual(run.cleanup_inbox(self.root), 1)  # the same row with its commits list is taken
+
+    def test_neg_unwritable_event_or_inbox_writes_nothing(self) -> None:
+        self.ledger(self.snap())
+        real = json.dumps
+
+        def dumps(obj, **kw):  # only the event line is sorted; the size check still works
+            if kw.get("sort_keys"):
+                raise RecursionError
+            return real(obj, **kw)
+        with mock.patch.object(run.json, "dumps", dumps):
+            self.assertEqual(run.cleanup_inbox(self.root), 0)
+        with mock.patch.object(run, "_inbox_lock", side_effect=OSError("locked")):
+            self.assertEqual(run.cleanup_inbox(self.root), 0)
+        self.assertEqual(self.inbox.read_bytes(), b"")
+        self.inbox.unlink()
+        self.inbox.mkdir()  # a folder cannot be opened as the inbox
+        self.assertEqual(run.cleanup_inbox(self.root), 0)
+
+    def test_neg_no_switch_no_inbox(self) -> None:
+        (self.root / "build/n6/SHADOW_ON").unlink()
+        self.ledger(self.snap())
+        self.assertEqual(run.cleanup_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+
+    def test_cleanup_event_reaches_judge(self) -> None:
+        self.ledger({"event": "cleanup", "lane": "N6X1", "result": "removed"}, self.snap(),
+                    self.snap(decision={"event": "cleanup_refused", "step": "worktree"}))
+        self.assertEqual(run.cleanup_inbox(self.root), 2)  # a removal and a refusal in one second both kept
+        self.assertEqual(run.cleanup_inbox(self.root), 0)  # deduped by event id
+        first = self.events()[0]
+        self.assertEqual(first["event_id"], "cleanup:N6X1:2026-12-21T10:00:00:cleanup")
+        self.assertEqual(first["inputs"]["cleanup"]["events"], [{"event": "cleanup", "result": "removed",
+                                                                "lane": "N6X1"}])
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 2)
+        rows = run.shadow_rows(self.root)
+        self.assertEqual([(r["group"], r["port"]) for r in rows], [("R21", "cleanup")] * 2)
+        self.assertEqual((rows[0]["n6_decision"], rows[0]["conveyor_decision"]), ("remove", "remove"))
+        self.assertEqual(rows[1]["conveyor_decision"], "preserve")
+
+    def test_origin_is_live(self) -> None:
+        self.ledger(self.snap())
+        self.assertEqual(run.cleanup_inbox(self.root), 1)
+        (event,) = self.events()
+        self.assertEqual(event["origin"], "live")
+        run.feed(self.root, self.events(), clock=lambda: T0)
+        (row,) = run.shadow_rows(self.root)
+        self.assertEqual(row["origin"], "live")
+
+    def picked(self, **over) -> dict:  # conveyor.cleanup_facts for a head removed by the equivalence proof
+        a, m1, m2 = "a" * 40, "1" * 40, "2" * 40
+        row = {"commits": [a, self.HEAD], "main_shas": [m1, m2],
+               "evidence": {"report": True, "receipt": "d" * 64, "merged": True, "picks": {a: m1, self.HEAD: m2}}}
+        row.update(over)
+        return self.snap(**row)
+
+    def judged(self) -> list:
+        return [(r["n6_decision"], r["conveyor_decision"]) for r in run.shadow_rows(self.root)]
+
+    def test_non_ancestor_equivalence_removal_agrees(self) -> None:
+        """N6P4INBOX2FIX F1: a cherry-picked lane the conveyor removed by merged_equivalent judges agree."""
+        one = {"commits": [self.HEAD], "main_shas": ["1" * 40],
+               "evidence": {"report": True, "receipt": "d" * 64, "merged": True, "picks": {self.HEAD: "1" * 40}}}
+        self.ledger(self.picked(), self.picked(ts="2026-12-21T10:00:01", **one))
+        self.assertEqual(run.cleanup_inbox(self.root), 2)
+        for event in self.events():
+            self.assertEqual(run._cleanup(event["inputs"]["cleanup"]), ("agree", "remove", "remove"))
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 2)
+        self.assertEqual(self.judged(), [("remove", "remove")] * 2)
+
+    def test_neg_equivalence_snapshot_variants(self) -> None:
+        a, m1 = "a" * 40, "1" * 40
+        picks = {a: m1, self.HEAD: "2" * 40}
+        self.ledger(self.picked(commits=None),  # several main shas without a commits list
+                    self.picked(main_shas=[m1, "3" * 40]),  # main shas are not the picks' targets
+                    self.picked(main_shas=[m1, m1, "2" * 40]), self.picked(main_shas=[m1, 2]),
+                    self.picked(evidence={"report": True, "receipt": "d" * 64, "merged": True,
+                                          "picks": {a: [m1], self.HEAD: m1}}),
+                    self.picked(evidence={"report": True, "receipt": "d" * 64, "merged": True, "picks": None}),
+                    self.picked(commits="ab"), self.picked(evidence=[picks]),
+                    # N6P4INBOX2FIX2 F3: commits and picks must be the same distinct set ending at the head
+                    self.picked(commits=[self.HEAD, a]), self.picked(commits=["b" * 40, self.HEAD]),
+                    self.picked(commits=["A" * 40, self.HEAD]), self.picked(commits=[a, a, self.HEAD]),
+                    self.picked(commits=[]), self.snap(commits=[self.HEAD]),  # commits without picks
+                    self.picked(commits=[self.HEAD], main_shas=[m1],
+                                evidence={"report": True, "receipt": "d" * 64, "merged": True, "picks": {}}),
+                    self.picked(commits=[self.HEAD], main_shas=[self.HEAD],  # one main sha not the pick target
+                                evidence={"report": True, "receipt": "d" * 64, "merged": True,
+                                          "picks": {self.HEAD: m1}}),
+                    # N6P4INBOX2FIX2 F4: a positive bounded int timeout only
+                    self.snap(timeout_s=0), self.snap(timeout_s=-1), self.snap(timeout_s=10**7 + 1),
+                    self.snap(timeout_s=True), self.snap(timeout_s=1.5), self.snap(timeout_s="3600"))
+        self.assertEqual(run.cleanup_inbox(self.root), 0)  # malformed: dropped, never raises
+        self.assertFalse(self.inbox.exists())
+        self.ledger(self.snap(main_shas=[],  # no proof: merged False, preserved
+                              evidence={"report": True, "receipt": "d" * 64, "merged": False, "picks": {}}),
+                    self.snap(ts="2026-12-21T10:00:01", timeout_s=10**7))  # the bound itself is accepted
+        self.assertEqual(run.cleanup_inbox(self.root), 2)
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 2)
+        self.assertEqual(self.judged(), [("preserve", "remove")] * 2)  # never a false agree; 10**7 s is not yet due
+
+    def test_neg_f6_picks_not_a_dict_rejected(self) -> None:
+        """N6P4INBOX2FIX3 F6: a falsy non-dict picks never skips the shape checks."""
+        ev = {"report": True, "receipt": "d" * 64, "merged": True}
+        self.ledger(*(self.snap(ts=f"2026-12-21T10:00:0{i}", evidence={**ev, "picks": bad})
+                      for i, bad in enumerate(([], "", 0, False, None))),
+                    self.snap(ts="2026-12-21T10:00:09", evidence={"report": True, "receipt": "d" * 64, "merged": True}),
+                    self.snap(commits=[self.HEAD], evidence={**ev, "picks": []}))
+        self.assertEqual(run.cleanup_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+
+    def test_f10_duplicate_commits_rejected_distinct_commits_share_a_pick(self) -> None:
+        """N6P4INBOX2FIX3 F10: a squash (two distinct commits, one main pick) is accepted, a repeated commit not."""
+        a, m = "a" * 40, "1" * 40
+        self.ledger(self.picked(commits=[self.HEAD, self.HEAD], main_shas=[m],
+                                evidence={"report": True, "receipt": "d" * 64, "merged": True,
+                                          "picks": {self.HEAD: m}}))
+        self.assertEqual(run.cleanup_inbox(self.root), 0)
+        self.ledger(self.picked(main_shas=[m], evidence={"report": True, "receipt": "d" * 64, "merged": True,
+                                                         "picks": {a: m, self.HEAD: m}}))
+        self.assertEqual(run.cleanup_inbox(self.root), 1)
 
 
 class Phase4PresenceTest(unittest.TestCase):
