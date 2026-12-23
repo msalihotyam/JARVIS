@@ -15,6 +15,7 @@ import os
 import stat
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -29,12 +30,13 @@ GOOD_E8 = {"slices": 10, "worse": [], "false_pass": [], "security": 0, "refused"
 
 
 def signed_check(gate, shadow, e8, drills, taken_over, restarts=None):
-    """gate.check with a signed E8 start, which every READY needs; the record is a temp file."""
+    """gate.check with a signed E8 start, which every READY needs, at that moment; the record is a temp file."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp).resolve() / "e8_start.json"
         path.write_text(json.dumps({"start": E8_START, "reason": "test", "approved_by": "Salih",
                                     "approved_words": "count from here", "ts": E8_START}), encoding="utf-8")
-        return gate.check(shadow, e8, drills, taken_over, restarts, e8_start=path)
+        return gate.check(shadow, e8, drills, taken_over, restarts, e8_start=path,
+                          now=datetime.fromisoformat(E8_START))
 
 
 def gate_output(i: int, r26: list | None = None, restarts: Path | None = None) -> bytes:
@@ -89,6 +91,15 @@ class Base(unittest.TestCase):
 
 
 class RecordTest(Base):
+    def test_signed_start_does_not_read_the_clock_of_the_machine(self):
+        class Early(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromisoformat(E8_START) - timedelta(days=1)
+
+        with mock.patch.object(n6_group_gate, "datetime", Early):
+            self.assertIn(f"{FIRST}: READY\n", gate_output(0).decode())
+
     def test_neg_missing_record_off(self):
         self.record_path(FIRST).unlink()
         self.assert_off("record_missing")

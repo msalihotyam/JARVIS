@@ -38,11 +38,22 @@ GOOD_E8 = {"slices": 10, "worse": [], "false_pass": [], "security": 0, "refused"
 START = {"start": T0.isoformat(), "reason": "N6 runs with the guards of December", "approved_by": "Salih",
          "approved_words": "count from here", "ts": T0.isoformat()}
 IDS = [f"s{i:02}" for i in range(100)]
+NOW = T0 + timedelta(days=30)
+
+
+class FixedClock(datetime):
+    """The datetime of the gate in this module: the signed start is judged at NOW, not at the time of the machine."""
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.astimezone(tz)
 
 
 def setUpModule():
     """The signed start and the lane states that every READY needs (N6E8COUNT1), in a temp directory of this module."""
     global START_FILE, LANES_FILE
+    clock = mock.patch.object(gate, "datetime", FixedClock)
+    clock.start()
+    unittest.addModuleCleanup(clock.stop)
     made = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(made.cleanup)
     home = Path(made.name).resolve()
@@ -1186,14 +1197,17 @@ class CliTests(unittest.TestCase):
             shadow, _, drills, done = inputs()
             given = root / "in.json"
             given.write_text(json.dumps({"shadow": shadow, "drills": drills, "taken_over": done}), encoding="utf-8")
+            began = T0.replace(year=2020).isoformat()  # the child has the clock of the machine: long ago on every one
+            signed = root / "e8_start.json"
+            signed.write_text(json.dumps({**START, "start": began, "ts": began}), encoding="utf-8")
             other = root.with_name("TREE")  # the same folder only where letter case does not count
             for name in (root, other) if other.exists() else (root,):
                 with self.subTest(name):
                     argv = [sys.executable, str(name / "scripts" / "n6_group_gate.py"), "--input", str(given),
-                            "--e8-start", str(START_FILE), "--lanes", str(LANES_FILE)]
+                            "--e8-start", str(signed), "--lanes", str(LANES_FILE)]
                     ran = subprocess.run(argv, cwd=tmp, capture_output=True, text=True, timeout=120)
                     self.assertEqual((ran.returncode, ran.stderr), (0, (
-                        f"INFO: E8 counts from {T0.isoformat()}: 10 N6-run slices; n6_slice_end has 0 tokens of 0 "
+                        f"INFO: E8 counts from {began}: 10 N6-run slices; n6_slice_end has 0 tokens of 0 "
                         "and 0 s run time of 0 of them (no verdict uses this)\n")), ran.stdout)
                     self.assertIn("R17R18: READY\n", ran.stdout)  # an absent database would say 0 slices
 
@@ -1696,6 +1710,23 @@ class E8StartTests(unittest.TestCase):
                 self.assertEqual(self.judged(made), (gate.NOT_READY, [f"N6-run slice without a KPI row: {gap}"]))
         self.assertEqual(self.judged(self.reading(full, runs(IDS[:12]))), (gate.READY, []))
 
+    def test_neg_conveyor_row_of_another_origin_is_no_live_pair(self):
+        # each side decides alone: a live n6 row beside a conveyor row that is not live is no live pair
+        def of(origin, ids, rows):
+            return [dataclasses.replace(r, origin=origin) if r.source == "conveyor" and r.slice_id in ids else r
+                    for r in rows]
+
+        for origin in ("replay", "sweep", "unknown"):
+            with self.subTest(origin):
+                one = self.reading(of(origin, {"s03"}, kpi_rows(12)), runs(IDS[:12]))
+                self.assertEqual(one, {**GOOD_E8, "slices": 11, "refused": ["N6-run slice without a KPI row: s03"]})
+                self.assertEqual(self.judged(one)[0], gate.NOT_READY)
+                ten = self.reading(of(origin, set(IDS[:10]), kpi_rows(10)), runs(IDS[:10]))
+                self.assertEqual((ten["slices"], ten["refused"]),
+                                 (0, [f"N6-run slice without a KPI row: {' '.join(IDS[:10])}"]))
+        both = [dataclasses.replace(r, origin="replay") if r.slice_id == "s03" else r for r in kpi_rows(12)]
+        self.assertEqual(self.reading(both, runs(IDS[:12]))["refused"], ["N6-run slice without a KPI row: s03"])
+
     # -- defects are counted today -------------------------------------------------------------------
 
     def test_neg_fix_lane_after_the_row_makes_a_false_pass(self):
@@ -1717,8 +1748,11 @@ class E8StartTests(unittest.TestCase):
 
     def test_neg_stored_defects_stay_when_today_has_fewer(self):
         stored = [dataclasses.replace(r, post_accept_defects=2) if r.slice_id == "s04" else r for r in kpi_rows(10)]
-        for lanes in (self.states(), self.states(s04FIX1={})):
-            self.assertEqual(self.reading(stored, runs(IDS[:10]), lanes), {**GOOD_E8, "false_pass": ["s04"]})
+        for more in ({}, {"s04FIX1": {}}):  # none today, then one: states() writes one file, so build it here
+            with self.subTest(more=more):
+                lanes = self.states(**more)
+                self.assertEqual("s04FIX1" in json.loads(lanes.read_bytes()), bool(more))
+                self.assertEqual(self.reading(stored, runs(IDS[:10]), lanes), {**GOOD_E8, "false_pass": ["s04"]})
         # the higher number is taken for each side: 2 stored against 1 today is worse
         ours = [dataclasses.replace(r, post_accept_defects=2) if (r.slice_id, r.source) == ("s04", "n6") else r
                 for r in kpi_rows(10)]
@@ -1764,6 +1798,38 @@ class E8StartTests(unittest.TestCase):
             self.assertEqual(self.reading(kpi_rows(10), runs(IDS[:10]), path)["refused"],
                              [f"defects cannot be counted today: lanes {path}: over the {size - 1} byte cap"])
         self.assertEqual(gate.MAX_LANES_BYTES, 64 * 1024 * 1024)  # about six times the real file of today
+
+    def test_neg_lane_file_with_a_number_outside_json_is_refused(self):
+        good = {i: {} for i in IDS[:10]}
+        for bad in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999"):  # in a field the count never reads
+            for value in (bad, f"[1, {{\"deep\": {bad}}}]"):
+                with self.subTest(value=value):
+                    text = json.dumps({**good, "s05": {"cost": 0}}).replace('"cost": 0', f'"cost": {value}')
+                    path = self.lanes(text)
+                    made = self.reading(kpi_rows(10), runs(IDS[:10]), path)
+                    self.assertEqual(made["refused"],
+                                     [f"defects cannot be counted today: lanes {path}: not UTF-8 JSON (ValueError)"])
+                    self.assertEqual(self.judged(made)[0], gate.NOT_READY)
+        words = self.lanes({**good, "s05": {"note": "NaN Infinity 1e999", "cost": 1.5e300, "n": -0.0}})
+        self.assertEqual(self.reading(kpi_rows(10), runs(IDS[:10]), words), GOOD_E8)
+
+    def test_neg_lane_file_that_does_not_fit_in_memory_is_refused(self):
+        path = self.states()
+        for name, target, attribute in (("read", gate, "_plain_path"), ("parse", gate.json, "loads")):
+            with self.subTest(name):
+                with mock.patch.object(target, attribute, side_effect=MemoryError):
+                    made = self.reading(kpi_rows(10), runs(IDS[:10]), path)
+                said = "cannot be read" if name == "read" else "not UTF-8 JSON"
+                self.assertEqual(made["refused"],
+                                 [f"defects cannot be counted today: lanes {path}: {said} (MemoryError)"])
+                self.assertEqual(self.judged(made)[0], gate.NOT_READY)
+
+    def test_neg_main_refuses_when_memory_runs_out(self):
+        shadow, _, drills, done = inputs()
+        db = make_db(self.tmp / "kpi.db", kpi_rows(10))
+        with mock.patch.object(gate, "check", side_effect=MemoryError):
+            code, out, err = self.cli(shadow, drills, done, db)
+        self.assertEqual((code, out, err), (2, "REFUSED: MemoryError\n", ""))
 
     # -- the numbers stay ----------------------------------------------------------------------------
 
@@ -1821,12 +1887,14 @@ class E8StartTests(unittest.TestCase):
             record_slice_end(db, slice_id="s01", started_at=None, ended_at=at, tokens=5)
             record_slice_end(db, slice_id="s02", started_at=at, ended_at=at + 1, tokens=None)
             record_slice_end(db, slice_id="s55", started_at=at, ended_at=at + 7, tokens=7)  # not counted
+            record_slice_end(db, slice_id="s03", started_at=at + 50, ended_at=at, tokens=None)  # ends before its start
+            record_slice_end(db, slice_id="s04", started_at=at, ended_at=at, tokens=None)  # 0 s is a run time
         first, second = (self.cli(shadow, drills, done, db) for db in (plain, heavy))
         self.assertEqual(first[:2], second[:2])
         self.assertIn("R17R18: READY\n", first[1])
         head, tail = f"INFO: E8 counts from {T0.isoformat()}: 10 N6-run slices; n6_slice_end has ", " of them (no verdict uses this)\n"
         self.assertEqual(first[2], f"{head}0 tokens of 0 and 0 s run time of 0{tail}")
-        self.assertEqual(second[2], f"{head}1000000000005 tokens of 2 and 900001 s run time of 2{tail}")
+        self.assertEqual(second[2], f"{head}1000000000005 tokens of 2 and 900001 s run time of 3{tail}")
         # the takeover record signs stdout, and its reader takes no other line
         self.assertIsNotNone(n6_takeover._GATE.fullmatch(second[1]))
         self.assertIsNone(n6_takeover._GATE.fullmatch(second[1] + second[2]))

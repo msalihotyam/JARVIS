@@ -31,7 +31,7 @@ the two tables read here (and of n6_slice_end) is in the form its writer stores,
 row refuses the whole file, and the refusal names the table or column, never the value. The range has a
 top, ``MAX_COUNT`` and ``MAX_SECONDS``, far above anything real. The measures are compared as exact
 fractions (``_exact``), so n6 worse by any amount counts. KPI rows carry no group, so every group gets the same reading: of the
-slices that count (N6E8COUNT1 below) the paired ones whose n6 row is live, every n6_e8_report.MEASURES measure worse in
+slices that count (N6E8COUNT1 below) the paired ones whose two rows are live, every n6_e8_report.MEASURES measure worse in
 any rolling ``E8_WINDOW``-slice window, and the security incidents and false PASSes of every n6 row. Read-only: nothing is written but that temp
 copy (one exception by SQLite: ``read_kpi``), no network, nothing acts on the conveyor. CLI exit: 0 printed, 2 refused.
 
@@ -59,6 +59,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 import re
 import sqlite3
@@ -191,20 +192,26 @@ def _json_file(path: Path, what: str, cap: int) -> Any:
             raise GateError(f"{what}: a key stands twice in one object")
         return found
 
+    def finite(text: str) -> float:  # NaN, Infinity and a float too large for one are no JSON number
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError("a number is not finite")
+        return value
+
     try:
         with _plain_path(path, what).open("rb") as handle:
             raw = handle.read(cap + 1)
     except GateError:
         raise
-    except (OSError, TypeError, ValueError) as error:  # not there, no path at all, or a NUL in it: never "no record"
+    except (OSError, TypeError, ValueError, MemoryError) as error:  # not there, no path at all, or a NUL in it: never "no record"
         raise GateError(f"{what} {path!s}: cannot be read ({type(error).__name__})") from None
     if len(raw) > cap:
         raise GateError(f"{what} {path}: over the {cap} byte cap")
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=once)
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=once, parse_constant=finite, parse_float=finite)
     except GateError:
         raise
-    except (ValueError, RecursionError) as error:
+    except (ValueError, RecursionError, MemoryError) as error:
         raise GateError(f"{what} {path}: not UTF-8 JSON ({type(error).__name__})") from None
 
 
@@ -574,7 +581,7 @@ def e8_readings(kpi_rows: Iterable[KpiRow], limited: Iterable[LimitedEvent], sta
                 lanes: Path | None) -> dict[str, dict[str, Any]]:
     """{group: {"slices": n, "worse": [measure, ...], "false_pass": [slice_id, ...], "security": n, "refused":
     [text, ...], "start": text}}, the same reading for every group (KPI rows carry no group), over the ``_counted``
-    slices alone. slices: those holding a conveyor row and a live n6 row, in recorded order; worse: each measure worse in
+    slices alone. slices: those holding a live conveyor row and a live n6 row, in recorded order; worse: each measure worse in
     any rolling E8_WINDOW window (fewer slices: the whole set); false_pass and security: over every n6 row;
     refused: a counted slice without such a pair, and defects that cannot be counted today from ``lanes``."""
     counted = _counted(limited, start)
@@ -602,7 +609,7 @@ def e8_readings(kpi_rows: Iterable[KpiRow], limited: Iterable[LimitedEvent], sta
                 false_pass.append(row.slice_id)
     # By the instant: two datetimes of one zone compare by wall time, which a repeated DST hour turns round.
     paired = sorted((s for s in by_slice.values()
-                     if "conveyor" in s and "n6" in s and s["n6"].origin == REAL_ORIGIN),
+                     if "conveyor" in s and "n6" in s and s["conveyor"].origin == s["n6"].origin == REAL_ORIGIN),
                     key=lambda s: (s["n6"].recorded_at - _EPOCH, s["n6"].slice_id))
     if gaps := sorted(counted - {s["n6"].slice_id for s in paired}):
         refused.append(f"N6-run slice without a KPI row: {' '.join(gaps)}")
@@ -626,7 +633,8 @@ def e8_info(limited: Iterable[LimitedEvent], ends: Iterable[SliceEnd], start: da
     counted = _counted(limited, start)
     mine = [end for end in ends if end.slice_id in counted]
     tokens = [end.tokens for end in mine if end.tokens is not None]
-    seconds = [end.ended_at - end.started_at for end in mine if end.started_at is not None and end.ended_at is not None]
+    seconds = [end.ended_at - end.started_at for end in mine
+               if end.started_at is not None and end.ended_at is not None and end.ended_at >= end.started_at]
     return (f"INFO: E8 counts from {start.isoformat()}: {len(counted)} N6-run slices; n6_slice_end has"
             f" {sum(tokens)} tokens of {len(tokens)} and {sum(seconds):.0f} s run time of {len(seconds)} of them (no verdict uses this)")
 
@@ -667,8 +675,8 @@ def main(argv: list[str] | None = None) -> int:
             readings, info = e8_readings(kpi, limited, start, args.lanes), e8_info(limited, ends, start)
         result = check(data.get("shadow", []), readings, data.get("drills", []),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
                        data.get("taken_over", []), args.restarts, args.e8_start, now)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
-    except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError, sqlite3.Error) as error:
-        print(_ascii(_escape(f"REFUSED: {error}")))
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError, MemoryError, sqlite3.Error) as error:
+        print(_ascii(_escape(f"REFUSED: {str(error) or type(error).__name__}")))  # a MemoryError has no text
         return 2
     print(_ascii(render(result)), end="")
     if info:  # stderr: see the module text
