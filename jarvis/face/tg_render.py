@@ -23,6 +23,7 @@ MAX_HEIGHT = 2400
 CHART_HEIGHT = 720
 MAX_ROWS = 40
 MAX_COLS = 8
+CURVE_STEPS = 24  # straight pieces per curve segment; too short to see
 ELIDE = 24
 TIMEOUT_S = 10.0
 MAX_TIMEOUT_S = 60.0
@@ -45,6 +46,7 @@ def _table(block) -> dict | Refused:
     try:
         header = [_plain(cell) for cell in block.header]
         rows = [[_plain(cell) for cell in row] for row in block.rows]
+        align = [side if side in ("center", "right") else "left" for side in (*block.align, *[""] * len(header))][:len(header)]
     except (TypeError, AttributeError):
         return Refused("bad_block")  # a cell is not inline text
     cells = header + [text for row in rows for text in row]
@@ -62,7 +64,7 @@ def _table(block) -> dict | Refused:
         return Refused("oversize")  # phone cap: columns
     if len(rows) > MAX_ROWS:
         return Refused("oversize")  # phone cap: rows
-    return {"kind": "table", "header": header, "rows": rows}
+    return {"kind": "table", "header": header, "align": align, "rows": rows}
 
 
 def _num(value) -> str:
@@ -96,6 +98,8 @@ def _chart(block) -> dict | Refused:
     # The fence validator is the one source of the chart caps: the block must be exactly what it would build.
     if md_blocks._chart(text, "chart") != block:
         return Refused("bad_block")  # chart differs from what its fence would build
+    if not doc["labels"]:
+        return Refused("bad_block")  # the window draws no chart without labels
     return {"kind": "chart", **doc}
 
 
@@ -169,21 +173,36 @@ def _signed(value: float, unit: str) -> str:
 
 
 def _grid(low: float, high: float, least: float) -> tuple[float, float, float]:
-    """The window's axis (Blocks.qml ticks) for low <= 0 <= high: ticks first..last times a nice 1/2/5 step.
+    """The window's axis (Blocks.qml ticks): ticks first..last times a nice 1/2/5 step, 3 to 5 intervals.
 
-    3 to 5 intervals; everything is counted in steps, so a range as wide as the float limit does not overflow.
+    Everything is counted in steps, so a range as wide as the float limit does not overflow.
     """
     if low == high:
-        high = 1.0
+        low, high = min(low, 0.0), max(high, 0.0) if low else 1.0
     part = high / 5 - low / 5
     mag = 10.0 ** Decimal(repr(part)).adjusted() if part else 0.0
     for power in range(5 if mag else 0):
         for nice in (1, 2, 5):
             step = max(nice * mag * 10.0 ** power, least)
             first, last = low / step // 1, -(-high / step // 1)
-            if last - first <= 5:
-                return first, max(last, first + 3), step
-    return (-1.0 if low < 0 else 0.0), 1.0, max(-low, high, 1.0)  # too small for a step
+            top = max(last, first + 3)
+            if step < float("inf") and last - first <= 5 and abs(first) <= 1e15 and abs(top) <= 1e15:  # ends stay exact
+                return first, top, step
+    return (-1.0 if low < 0 else 0.0), 1.0, max(abs(low), abs(high), 1.0)  # no nice step
+
+
+def _controls(pts: list[tuple[float, float]]) -> list[tuple[float, float, float, float]]:
+    """The window's curve (Blocks.qml controls): two control points per segment; it never leaves the range of its ends."""
+    slopes = [(y2 - y1) / (x2 - x1) for (x1, y1), (x2, y2) in zip(pts, pts[1:])]
+    if not slopes:
+        return []
+    inner = [0.0 if a * b <= 0 else 2 * a * b / (a + b) for a, b in zip(slopes, slopes[1:])]
+    m = [slopes[0], *inner, slopes[-1]]
+    out = []
+    for i, ((x1, y1), (x2, y2)) in enumerate(zip(pts, pts[1:])):
+        dx = (x2 - x1) * 0.35
+        out.append((x1 + dx, y1 + dx * m[i], x2 - dx, y2 - dx * m[i + 1]))
+    return out
 
 
 def _elide(text: str) -> str:
@@ -202,10 +221,13 @@ def _draw(spec: dict) -> bytes:
     family = next((f[0] for f in families if f), "")
     tone = {key: QColor(value) for key, value in TOKENS["color"].items() if isinstance(value, str)}
 
-    def font(px: int, bold: bool = False) -> QFont:
+    left_, right_, mid_ = Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignRight, Qt.AlignmentFlag.AlignHCenter
+    middle = Qt.AlignmentFlag.AlignVCenter
+
+    def font(px: int, weight: str = "Normal") -> QFont:
         out = QFont(family) if family else QFont()
         out.setPixelSize(px)
-        out.setBold(bold)
+        out.setWeight(getattr(QFont.Weight, weight))
         return out
 
     def fit(painter: QPainter, text: str, width: float) -> str:
@@ -216,78 +238,160 @@ def _draw(spec: dict) -> bytes:
         height = min(MAX_HEIGHT, pad * 2 + head_h + row_h * len(spec["rows"]))
         if painter is None:
             return height
-        col_w = (WIDTH - pad * 2) / len(spec["header"])
+        cols = len(spec["header"])
+        col_w = (WIDTH - pad * 2) / cols
+        sides = [{"center": mid_, "right": right_}.get(side, left_) for side in spec["align"]]
         for r, row in enumerate([spec["header"], *spec["rows"]]):
             top = pad if r == 0 else pad + head_h + row_h * (r - 1)
-            h = head_h if r == 0 else row_h
-            back = tone["surface3"] if r == 0 else tone["surface2"] if r % 2 == 0 else tone["surface1"]
-            painter.fillRect(QRectF(pad, top, WIDTH - pad * 2, h), back)  # zebra rows under a bold header
-            painter.setFont(font(24, bold=r == 0))
-            painter.setPen(tone["text1"])
+            if r > 0:
+                painter.setPen(QPen(tone["line1"], 2))
+                painter.drawLine(QPointF(pad, top), QPointF(WIDTH - pad, top))  # a rule above every body row
             for c, text in enumerate(row):
-                box = QRectF(pad + c * col_w + 12, top, col_w - 24, h)
-                shown = fit(painter, _elide(text), box.width())
-                painter.drawText(box, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), shown)
-        painter.setPen(QPen(tone["line1"], 2))
-        painter.drawLine(QPointF(pad, pad + head_h), QPointF(WIDTH - pad, pad + head_h))
+                key = c == 0 and cols > 1  # the first column names the row
+                face = font(24, "DemiBold" if r == 0 else "Medium" if key else "Normal")
+                if r == 0:
+                    face.setCapitalization(QFont.Capitalization.AllUppercase)
+                painter.setFont(face)
+                painter.setPen(tone["text3" if r == 0 else "text1" if key else "text_soft"])
+                box = QRectF(pad + c * col_w + 12, top, col_w - 24, head_h if r == 0 else row_h)
+                painter.drawText(box, int(middle | sides[c]), fit(painter, _elide(text), box.width()))
         return height
 
-    def chart(painter: QPainter) -> None:
-        labels, series = spec["labels"], spec["series"]
-        tones = [tone["accent"], tone["ok"], tone["needs_you"], tone["text2"]]
-        painter.setPen(tone["text1"])
-        painter.setFont(font(34, bold=True))
-        painter.drawText(QRectF(40, 28, WIDTH - 80, 48), int(Qt.AlignmentFlag.AlignLeft),
-                         fit(painter, _elide(spec["title"]), WIDTH - 80))
-        unit = spec.get("unit", "")
-        top_line = " ".join(text for text in (
-            _fmt(spec["headline"], unit) if "headline" in spec else "",
-            _signed(spec["delta"], unit) if "delta" in spec else "", spec.get("range_label", "")) if text)
+    def heading(painter: QPainter) -> None:
+        """Title and range label on one line; the headline and the delta badge below it, always in full."""
+        def wide(text: str) -> int:
+            return painter.fontMetrics().horizontalAdvance(text) + 2
+
+        full, unit, period = WIDTH - 80, spec.get("unit", ""), spec.get("range_label", "")
+        room = full
+        if period:
+            painter.setFont(font(22))
+            painter.setPen(tone["muted"])
+            width = min(wide(period), full // 2)
+            painter.drawText(QRectF(WIDTH - 40 - width, 28, width, 40), int(middle | right_), fit(painter, period, width))
+            room -= width + 24
+        painter.setFont(font(28, "Medium"))
+        painter.setPen(tone["secondary"])
+        painter.drawText(QRectF(40, 28, room, 40), int(middle | left_), fit(painter, spec["title"], room))
+        head = _fmt(spec["headline"], unit) if "headline" in spec else ""
+        delta = _signed(spec["delta"], unit) if "delta" in spec else ""
         painter.setFont(font(24))
-        painter.setPen(tone["text2"])
-        painter.drawText(QRectF(40, 80, WIDTH - 80, 36), int(Qt.AlignmentFlag.AlignLeft), fit(painter, top_line, WIDTH - 80))
-        values = [v for one in series for v in one["values"]]
-        first, last, step = _grid(min([0.0, *values]), max([0.0, *values]), 1.0 if unit == "count" else 0.0)
+        delta_w = wide(delta) + 24 if delta else 0
+        x = 40.0
+        if head:
+            px = 44
+            painter.setFont(font(px, "DemiBold"))
+            while px > 20 and wide(head) + 16 + delta_w > full:  # a long number gets smaller, never cut
+                px -= 2
+                painter.setFont(font(px, "DemiBold"))
+            painter.setPen(tone["text1"])
+            painter.drawText(QRectF(x, 74, wide(head), 56), int(middle | left_), head)
+            x += wide(head) + 16
+        if delta:
+            color = tone["ok" if spec["delta"] > 0 else "needs_you" if spec["delta"] < 0 else "text2"]
+            painter.setFont(font(24))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.setOpacity(0.1)
+            painter.drawRoundedRect(QRectF(x, 84, delta_w, 36), 10, 10)
+            painter.setOpacity(1.0)
+            painter.setPen(color)
+            painter.drawText(QRectF(x + 12, 84, delta_w - 24, 36), int(middle | left_), delta)
+
+    def bar(painter: QPainter, box: QRectF, base: float, color: QColor) -> None:
+        """One bar from the baseline; its rounded end faces away from it, and a value near 0 keeps a thin mark."""
+        if box.height() < 1:
+            painter.fillRect(QRectF(box.x(), box.y(), box.width(), 2), color)
+            return
+        r = min(8.0, box.width() / 2, box.height())
+        up = box.bottom() <= base
+        painter.setClipRect(QRectF(0, 0, WIDTH, base) if up else QRectF(0, base, WIDTH, CHART_HEIGHT - base))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawRoundedRect(box.adjusted(0, 0, 0, r) if up else box.adjusted(0, -r, 0, 0), r, r)  # cut at the baseline
+        painter.setClipping(False)
+
+    def line(painter: QPainter, pts: list[tuple[float, float]], plot: QRectF, color: QColor, area: bool) -> None:
+        """The curve with a dot on every point, so one point alone is seen too; the last dot stands in a halo."""
+        path = [QPointF(*pts[0])]
+        for (x0, y0), (ax, ay, bx, by), (x, y) in zip(pts, _controls(pts), pts[1:]):
+            for t in (k / CURVE_STEPS for k in range(1, CURVE_STEPS + 1)):
+                a, b, c, d = (1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t * t * (1 - t), t ** 3
+                path.append(QPointF(a * x0 + b * ax + c * bx + d * x, a * y0 + b * ay + c * by + d * y))
+        if area and len(pts) > 1:  # fades from the series colour at the top of the plot to the card at its bottom
+            under = [*path, QPointF(pts[-1][0], plot.bottom()), QPointF(pts[0][0], plot.bottom())]
+            card, bands = tone["surface1"], int(plot.height() / 10)
+            painter.setOpacity(0.28)
+            painter.setPen(Qt.PenStyle.NoPen)
+            for k in range(bands):
+                part = (k + 0.5) / bands
+                painter.setClipRect(QRectF(0, plot.top() + k * 10, WIDTH, 10))
+                painter.setBrush(QColor(*(round(u + (v - u) * part) for u, v in zip(color.getRgb()[:3], card.getRgb()[:3]))))
+                painter.drawPolygon(under)
+            painter.setClipping(False)
+            painter.setOpacity(1.0)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(color, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        if len(pts) > 1:
+            painter.drawPolyline(path)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for i, point in enumerate(pts):
+            last = i == len(pts) - 1
+            halo = [(14, color, 0.28), (11, tone["surface1"], 1.0)] if last else []
+            for r, fill, alpha in [*halo, (8 if last else 5, color, 1.0)]:
+                painter.setOpacity(alpha)
+                painter.setBrush(fill)
+                painter.drawEllipse(QPointF(*point), r, r)
+
+    def chart(painter: QPainter) -> None:
+        labels, series, unit = spec["labels"], spec["series"], spec.get("unit", "")
+        tones = [tone["accent"], tone["ok"], tone["needs_you"], tone["link"]]
+        painter.setPen(QPen(tone["line1"], 2))
+        painter.drawRect(QRectF(1, 1, WIDTH - 2, CHART_HEIGHT - 2))
+        heading(painter)
+        values = [v for one in series for v in one["values"]] + ([0.0] if spec["type"] == "bar" else [])  # bars stand on 0
+        first, last, step = _grid(min(values), max(values), 1.0 if unit == "count" else 0.0)
         places = 0 if step >= 1 else min(10, 1 - Decimal(repr(step)).adjusted())
         ticks = [_fmt((first + k) * step, unit, places) for k in range(int(last - first) + 1)]
         painter.setFont(font(20))
         left = max(110, max(painter.fontMetrics().horizontalAdvance(text) for text in ticks) + 24)  # the widest tick fits
         plot = QRectF(left, 140, WIDTH - 40 - left, 440)
         y_of = lambda v: plot.bottom() - (v / step - first) / (last - first) * plot.height()  # noqa: E731
+        dashes = QPen(tone["grid"], 2)
+        dashes.setDashPattern([3, 4])
         for k, text in enumerate(ticks):
             y = plot.bottom() - k / (last - first) * plot.height()
-            painter.setPen(QPen(tone["line1"], 1))
+            painter.setPen(dashes)
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
-            painter.setPen(tone["text2"])
-            painter.drawText(QRectF(0, y - 14, plot.left() - 12, 28),
-                             int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), text)
-        slot = plot.width() / max(1, len(labels))
+            painter.setPen(tone["text3"])
+            painter.drawText(QRectF(0, y - 14, plot.left() - 12, 28), int(right_ | middle), text)
+        slot = plot.width() / len(labels)
         stride = max(1, -(-len(labels) * 90 // int(plot.width())))
         room = stride * slot - 12  # up to the next drawn label, less a gap
         for i, label in enumerate(labels):
             if i % stride == 0:
-                painter.drawText(QRectF(plot.left() + (i + 0.5) * slot - room / 2, plot.bottom() + 8, room, 28),
-                                 int(Qt.AlignmentFlag.AlignHCenter), fit(painter, label, room))
+                painter.drawText(QRectF(plot.left() + (i + 0.5) * slot - room / 2, plot.bottom() + 12, room, 28),
+                                 int(mid_), fit(painter, label, room))
         for s, one in enumerate(series):
             color = tones[s % len(tones)]
             if spec["type"] == "bar":
-                bar_w = slot * 0.8 / len(series)
+                bar_w = slot / (len(series) + 1)
                 for i, v in enumerate(one["values"]):
-                    x = plot.left() + i * slot + slot * 0.1 + s * bar_w
-                    painter.fillRect(QRectF(x, min(y_of(v), y_of(0)), bar_w, abs(y_of(v) - y_of(0))), color)
+                    x = plot.left() + i * slot + bar_w / 2 + s * bar_w
+                    bar(painter, QRectF(x, min(y_of(v), y_of(0)), bar_w, abs(y_of(v) - y_of(0))), y_of(0), color)
             else:
-                painter.setPen(QPen(color, 4))
-                points = [QPointF(plot.left() + (i + 0.5) * slot, y_of(v)) for i, v in enumerate(one["values"])]
-                for a, b in zip(points, points[1:]):
-                    painter.drawLine(a, b)
-            painter.fillRect(QRectF(40 + s * 250, CHART_HEIGHT - 60, 24, 24), color)
-            painter.setPen(tone["text1"])
-            painter.drawText(QRectF(74 + s * 250, CHART_HEIGHT - 64, 210, 32),
-                             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), fit(painter, _elide(one["name"]), 210))
+                line(painter, [(plot.left() + (i + 0.5) * slot, y_of(v)) for i, v in enumerate(one["values"])], plot, color, s == 0)
+            if len(series) > 1:  # one series needs no legend
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(color)
+                painter.drawEllipse(QPointF(50 + s * 250, CHART_HEIGHT - 48), 8, 8)
+                painter.setPen(tone["text2"])
+                painter.drawText(QRectF(68 + s * 250, CHART_HEIGHT - 64, 210, 32), int(left_ | middle),
+                                 fit(painter, one["name"], 210))
 
     height = table(None) if spec["kind"] == "table" else CHART_HEIGHT
     image = QImage(WIDTH, height, QImage.Format.Format_RGB32)
-    image.fill(tone["base"])
+    image.fill(tone["base" if spec["kind"] == "table" else "surface1"])
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     table(painter) if spec["kind"] == "table" else chart(painter)

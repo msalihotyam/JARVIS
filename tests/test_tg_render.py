@@ -1,6 +1,7 @@
 """TGRENDER1: a large table or chart Block as one PNG, drawn in a short-lived offscreen Qt child process."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from unittest import mock
 from jarvis.face import md_blocks, tg_render
 from jarvis.face.md_blocks import Block, Inline
 from jarvis.face.tg_render import Refused
+from jarvis.face.tokens import TOKENS
 
 
 def _cell(text: str) -> tuple:
@@ -257,24 +259,63 @@ class TgRenderTests(unittest.TestCase):
         proc.kill.assert_called_once_with()
 
 
-# Runs _draw in a child with a QPainter that notes each text (box, measured width) and each filled box.
+# Runs _draw in a child with a QPainter that notes each text (box, measured width, look), filled shape, dot and line.
 _RECORD = """
 import json, sys
 from PySide6 import QtGui
 from jarvis.face import tg_render
 class Painter(QtGui.QPainter):
     def drawText(self, box, flags, text):
-        texts.append([text, box.x(), box.y(), box.width(), self.fontMetrics().horizontalAdvance(text)])
+        side = {1: "left", 2: "right", 4: "center"}[flags & 7]
+        font = self.font()
+        look = [self.pen().color().name(), side, font.pixelSize(), font.weight().name, font.capitalization().name]
+        texts.append([text, box.x(), box.y(), box.width(), self.fontMetrics().horizontalAdvance(text), *look])
         super().drawText(box, flags, text)
+    def note(self, box, paint):
+        box = box.intersected(self.clipBoundingRect()) if self.hasClipping() else box
+        fills.append([box.x(), box.y(), box.width(), box.height(), paint.name()])
     def fillRect(self, box, color):
-        fills.append([box.x(), box.y(), box.width(), box.height()])
+        self.note(box, color)
         super().fillRect(box, color)
+    def drawRoundedRect(self, box, rx, ry):
+        if self.hasClipping():  # a bar; the delta badge is not clipped
+            self.note(box, self.brush().color())
+        super().drawRoundedRect(box, rx, ry)
+    def drawPolygon(self, points):
+        self.note(QtGui.QPolygonF(points).boundingRect(), self.brush().color())
+        super().drawPolygon(points)
+    def drawEllipse(self, at, rx, ry):
+        dots.append([at.x(), at.y(), rx, self.brush().color().name()])
+        super().drawEllipse(at, rx, ry)
+    def drawLine(self, a, b):
+        lines.append([a.x(), a.y(), b.x(), b.y(), self.pen().color().name(), self.pen().style().name])
+        super().drawLine(a, b)
 QtGui.QPainter = Painter
 out = []
 for spec in json.load(sys.stdin):
-    texts, fills = [], []
+    texts, fills, dots, lines = [], [], [], []
     tg_render._draw(spec)
-    out.append([texts, fills])
+    out.append([texts, fills, dots, lines])
+print(json.dumps(out))
+"""
+# Reads a PNG back: for each colour the number of its pixels and their bounds [count, x0, y0, x1, y1].
+_PIXELS = """
+import base64, json, sys
+from PySide6.QtGui import QColor, QImage
+out = []
+for png, box, names in json.load(sys.stdin):
+    image = QImage.fromData(base64.b64decode(png)).convertToFormat(QImage.Format.Format_RGB32)
+    row, found = [], {QColor(name).rgb(): [] for name in names}
+    data, wide = memoryview(bytes(image.constBits())).cast("I"), image.bytesPerLine() // 4
+    for y in range(box[1], box[3]):
+        for x in range(box[0], box[2]):
+            hit = found.get(data[y * wide + x])
+            if hit is not None:
+                hit.append((x, y))
+    for hits in found.values():
+        xs, ys = [x for x, _ in hits] or [0], [y for _, y in hits] or [0]
+        row.append([len(hits), min(xs), min(ys), max(xs), max(ys)])
+    out.append(row)
 print(json.dumps(out))
 """
 # The window's own fmt and ticks, cut from Blocks.qml and run in a JS engine.
@@ -307,6 +348,14 @@ def _drawn(*bodies: str) -> list:
     return _child(_RECORD, [tg_render._payload(_chart(body)) for body in bodies])
 
 
+COLOR = {key: value.lower() for key, value in TOKENS["color"].items() if isinstance(value, str)}
+PLOT = (115, 100, 1190, 600)  # around the plot: no title and no legend
+
+
+def _ticks(texts: list) -> list[str]:
+    return [t[0] for t in texts if t[1] == 0]
+
+
 class TgRenderTextTests(unittest.TestCase):
     """TGRENDER1RLFIX2: the numbers and labels as they reach the painter."""
 
@@ -316,11 +365,12 @@ class TgRenderTextTests(unittest.TestCase):
                  ({"headline": 123456.78, "unit": "USD"}, "$123.456,78"),
                  ({"delta": 34567.89, "unit": "TL"}, "+₺34.567,89"),
                  ({"delta": -1234567.5}, "-1.234.567,5"),
-                 ({"headline": 0, "delta": 0, "unit": "%"}, "0,0% 0,0%"),
-                 ({"headline": 12.5, "delta": -3, "range_label": "Q1", "unit": "ms"}, "12,5 ms -3 ms Q1")]
-        for (extra, want), (texts, _) in zip(cases, _drawn(*(_body([1], **extra) for extra, _ in cases)), strict=True):
+                 ({"headline": 0, "delta": 0, "unit": "%"}, "0,0%", "0,0%"),
+                 ({"headline": 12.5, "delta": -3, "range_label": "Q1", "unit": "ms"}, "Q1", "12,5 ms", "-3 ms")]
+        for (extra, *want), (texts, *_) in zip(cases, _drawn(*(_body([1], **extra) for extra, *_ in cases)), strict=True):
             with self.subTest(want=want):
-                self.assertEqual(texts[1][0], want)
+                got = [t[0] for t in texts[:len(want) + 1]]
+                self.assertEqual(sorted(got), sorted(["T", *want]))
 
     def test_neg_every_text_fits_its_box_on_the_image(self) -> None:
         wide = "W" * 40
@@ -328,37 +378,37 @@ class TgRenderTextTests(unittest.TestCase):
                   _body([0.001, 0.0002], kind="line"), _body([1.0] * 50, labels=[wide] * 50, name=wide, range_label=wide,
                                                            headline=-9.9e20, delta=-9.9e20, unit="TL"),
                   _body([5.0] * 11, labels=[wide] * 11)]
-        for body, (texts, _) in zip(bodies, _drawn(*bodies), strict=True):
-            for text, x, _y, width, advance in texts:
+        for body, (texts, *_) in zip(bodies, _drawn(*bodies), strict=True):
+            for text, x, _y, width, advance, *_look in texts:
                 with self.subTest(body=body[:60], text=text):
                     self.assertLessEqual(advance, width)
                     self.assertGreaterEqual(x, 0)
                     self.assertLessEqual(x + width, tg_render.WIDTH)
 
     def test_neg_axis_numbers_are_in_full(self) -> None:
-        (money, _), (count, _) = _drawn(_body([1234567.0], unit="TL"), _body([1], unit="count"))
-        self.assertEqual([t[0] for t in money[2:6]], ["₺0,00", "₺500.000,00", "₺1.000.000,00", "₺1.500.000,00"])
-        self.assertEqual([t[0] for t in count[2:6]], ["0", "1", "2", "3"])
+        (money, *_), (count, *_) = _drawn(_body([1234567.0], unit="TL"), _body([1], unit="count"))
+        self.assertEqual(_ticks(money), ["₺0,00", "₺500.000,00", "₺1.000.000,00", "₺1.500.000,00"])
+        self.assertEqual(_ticks(count), ["0", "1", "2", "3"])
 
     def test_neg_huge_and_tiny_ranges_still_draw_bars_inside_the_plot(self) -> None:
         top = 1.7976931348623157e308
         ranges = ([-1e308, 1e308], [-top, top], [top, 1.0], [-top, -1.0], [1e-300, 2e-300])
-        for values, (texts, fills) in zip(ranges, _drawn(*map(_body, ranges)), strict=True):
+        for values, (texts, fills, *_) in zip(ranges, _drawn(*map(_body, ranges)), strict=True):
             with self.subTest(values=values):
-                self.assertGreater(max(h for _, _, _, h in fills[:2]), 100)
-                self.assertTrue(all(139 <= y and y + h <= 581 for _, y, _, h in fills[:2]))
-                self.assertGreaterEqual(len([t for t in texts if t[1] == 0]), 4)
-        (_, zero), = _drawn(_body([5e-324, 0]))
-        self.assertTrue(all(h < 1 for _, _, _, h in zero[:2]))
+                self.assertGreater(max(f[3] for f in fills), 100)
+                self.assertTrue(all(139 <= y and y + h <= 582 for _, y, _, h, _ in fills))
+                self.assertGreaterEqual(len(_ticks(texts)), 4)
+        (_, zero, *_), = _drawn(_body([5e-324, 0]))
+        self.assertEqual([f[3] for f in zero], [2, 2])  # a thin mark, as in the window
 
     def test_neg_cut_labels_end_in_an_ellipsis(self) -> None:
         label, wide = "Subat ayi toplam ciro", "W" * 40
-        few, many, top = (texts for texts, _ in _drawn(
+        few, many, top = (texts for texts, *_ in _drawn(
             _body([1, 2], labels=[label, "b"]), _body([1.0] * 20, labels=[label] * 20), _body([1], headline=1, range_label=wide)))
         self.assertIn(label, [t[0] for t in few])  # there is room: nothing is cut
         cut = [t[0] for t in many if t[0].startswith("Su")]
         self.assertEqual(len(cut), 10)
-        for text in [*cut, top[1][0]]:
+        for text in [*cut, next(t[0] for t in top if t[0].startswith("W"))]:
             self.assertTrue(text.endswith("…"), text)
 
     def test_numbers_and_ticks_match_the_window(self) -> None:
@@ -371,6 +421,8 @@ class TgRenderTextTests(unittest.TestCase):
         fmts = [(v, unit, places) for v in numbers for unit in ("", *md_blocks.CHART_UNITS) for places in (0, 2, 5)]
         ranges = [(lo, hi, least) for lo in (0.0, -0.3, -7.0, -1e6, -1e308) for hi in (0.0, 1e-9, 0.6, 1.0, 1000.0, 1234567.0, 1e308)
                   for least in (0.0, 1.0)]
+        ranges += [(lo, hi, least) for lo, hi in ((3.0, 4.0), (0.0002, 0.001), (-9.0, -2.0), (5.0, 5.0), (-5.0, -5.0), (1e15, 1e15 + 1),
+                                                  (1e300, 1.0000000000000002e300)) for least in (0.0, 1.0)]
         theirs = _child(_WINDOW, [code, [["fmt", c] for c in fmts] + [["ticks", c] for c in ranges]])
         ours = [tg_render._fmt(*c) for c in fmts] + [list(tg_render._grid(*c)) for c in ranges]
         for call, mine, want in zip(fmts + ranges, ours, theirs, strict=True):
@@ -380,6 +432,133 @@ class TgRenderTextTests(unittest.TestCase):
                 else:
                     self.assertEqual(mine[:2], want[:2])
                     self.assertAlmostEqual(mine[2] / want[2], 1.0, places=12)
+
+    def test_curve_matches_the_window(self) -> None:
+        qml = (Path(tg_render.__file__).parent / "qml" / "Blocks.qml").read_text(encoding="utf-8")
+        code = "var tension = 0.35;\n" + qml[qml.index("function controls(pts)"):qml.index("function dotRadius")]
+        self.assertRegex(qml, r"tension: 0\.35\b")
+        lines = [[[0, 5]], [[0, 5], [10, 9]], [[0, 5], [10, 9], [20, 1], [30, 1], [40, 0]], [[0, 1], [10, 2], [20, 8]]]
+        theirs = _child(_WINDOW, [code, [["controls", [pts]] for pts in lines]])
+        for pts, want in zip(lines, theirs, strict=True):
+            with self.subTest(pts=pts):
+                self.assertEqual([list(c) for c in tg_render._controls(pts)], [[c[k] for k in ("ax", "ay", "bx", "by")] for c in want])
+
+    def test_neg_a_line_with_one_point_shows_its_dot(self) -> None:
+        for value in (5, -5, 0):
+            with self.subTest(value=value):
+                png = tg_render.render(_chart(_body([value], ["a"], "line")))
+                self.assertIsInstance(png, bytes)
+                ((count, x0, y0, x1, y1),), = _child(_PIXELS, [[base64.b64encode(png).decode(), PLOT, [COLOR["accent"]]]])
+                self.assertGreater(count, 100)
+                self.assertLessEqual(max(x1 - x0, y1 - y0), 18)  # a dot, not a line
+
+    def test_neg_a_chart_without_labels_is_refused(self) -> None:
+        with mock.patch.object(tg_render.subprocess, "Popen") as popen:
+            for kind in ("line", "bar"):
+                block = _chart(_body([], [], kind))
+                self.assertEqual((block.kind, block.labels), ("chart", ()))
+                self.assertEqual(tg_render.render(block), Refused("bad_block"))
+        popen.assert_not_called()
+
+    def test_small_axis_steps_keep_their_decimals(self) -> None:
+        (bars, *_), (line, *_) = _drawn(_body([0.003]), _body([0.0002, 0.001], kind="line"))
+        self.assertEqual(_ticks(bars), ["0", "0,001", "0,002", "0,003"])
+        self.assertEqual(_ticks(line), ["0,0002", "0,0004", "0,0006", "0,0008", "0,001"])
+
+    def test_axis_of_a_line_is_tight_and_of_bars_starts_at_zero(self) -> None:
+        (line, *_), (bars, *_), (below, *_) = _drawn(_body([100, 103], kind="line"), _body([100, 103]), _body([-100, -103]))
+        self.assertEqual(_ticks(line), ["100", "101", "102", "103"])
+        self.assertEqual(_ticks(bars)[0], "0")
+        self.assertEqual(_ticks(below)[-1], "0")
+
+    def test_line_marks(self) -> None:
+        two = json.dumps({"type": "line", "title": "T", "labels": ["a", "b", "c"],
+                          "series": [{"name": "A", "values": [1, 4, 2]}, {"name": "B", "values": [2, 2, 3]}]})
+        (_, fills, dots, _), = _drawn(two)
+        area = [f for f in fills if f[3] > 0]  # bands of one area: under the first series only, down to the plot's bottom
+        first = [d for d in dots if d[3] == COLOR["accent"] and d[1] < 600]
+        self.assertAlmostEqual(area[0][1], min(d[1] for d in first), places=3)
+        self.assertAlmostEqual(area[-1][1] + area[-1][3], 580, places=3)
+        self.assertEqual({(f[0], f[0] + f[2]) for f in area}, {(min(d[0] for d in first), max(d[0] for d in first))})
+        self.assertEqual(sorted({f[1] for f in area}), [f[1] for f in area])  # each band once
+        for tone, look in ((COLOR["accent"], area[0][4]), (COLOR["surface1"], area[-1][4])):
+            self.assertLess(max(abs(int(tone[k:k + 2], 16) - int(look[k:k + 2], 16)) for k in (1, 3, 5)), 6)  # it fades
+        for color in (COLOR["accent"], COLOR["ok"]):
+            mine = [d for d in dots if d[3] == color and d[1] < 600]
+            self.assertEqual([d[2] for d in mine], [5, 5, 14, 8])  # each point; the last one in a halo
+            self.assertEqual(len({d[0] for d in mine}), 3)
+        self.assertEqual(len([d for d in dots if d[2] == 11 and d[3] == COLOR["surface1"]]), 2)
+
+    def test_line_curve_is_on_the_image(self) -> None:
+        png = tg_render.render(_chart(LINE))
+        ((count, x0, y0, x1, y1),), = _child(_PIXELS, [[base64.b64encode(png).decode(), PLOT, [COLOR["accent"]]]])
+        self.assertGreater(count, 2000)
+        self.assertGreater(x1 - x0, 600)
+        self.assertGreater(y1 - y0, 400)
+
+    def test_bars_stand_side_by_side_in_series_colours(self) -> None:
+        body = json.dumps({"type": "bar", "title": "T", "labels": ["a", "b"],
+                           "series": [{"name": n, "values": [2, -1]} for n in "ABCD"]})
+        (_, fills, *_), = _drawn(body)
+        self.assertEqual([f[4] for f in fills[::2]], [COLOR[k] for k in ("accent", "ok", "needs_you", "link")])
+        up, down = fills[::2], fills[1::2]
+        for a, b in zip(up, up[1:]):
+            self.assertAlmostEqual(a[0] + a[2], b[0], places=3)
+        self.assertAlmostEqual(down[0][0] - (up[-1][0] + up[-1][2]), up[0][2], places=3)  # one bar width between groups
+        self.assertAlmostEqual(up[0][1] + up[0][3], down[0][1], places=3)  # both start at the zero line
+        png = tg_render.render(_chart(body))
+        seen, = _child(_PIXELS, [[base64.b64encode(png).decode(), PLOT, [f[4] for f in up]]])
+        self.assertTrue(all(count > 1000 for count, *_ in seen), seen)
+
+    def test_legend_only_for_more_than_one_series(self) -> None:
+        name = "il il il il il il il il il"  # 26 characters, and there is room
+        two = json.dumps({"type": "bar", "title": "T", "labels": ["a"],
+                          "series": [{"name": name, "values": [1]}, {"name": "W" * 40, "values": [2]}]})
+        (alone, _, no_dots, _), (both, _, dots, _) = _drawn(_body([1], name=name), two)
+        self.assertNotIn(name, [t[0] for t in alone])
+        self.assertEqual(no_dots, [])
+        self.assertEqual([t[5] for t in both if t[0] == name], [COLOR["text2"]])
+        self.assertTrue([t for t in both if t[0].startswith("W") and t[0].endswith("…")])
+        self.assertEqual([d[3] for d in dots], [COLOR["accent"], COLOR["ok"]])
+
+    def test_heading_texts_and_their_colours(self) -> None:
+        title = "Ocak ile Mart arasi toplam gelir"
+        bodies = [json.dumps({**json.loads(_body([1], headline=6, delta=d, range_label="Q1")), "title": title}) for d in (2, -2, 0)]
+        for (texts, *_), tone in zip(_drawn(*bodies), ("ok", "needs_you", "text2"), strict=True):
+            look = {t[0]: t for t in texts}
+            self.assertEqual(look[title][5], COLOR["secondary"])  # whole: it fits
+            self.assertEqual(look["Q1"][5:7], [COLOR["muted"], "right"])
+            self.assertEqual([look["6"][5], look["6"][8]], [COLOR["text1"], "DemiBold"])
+            delta = next(t for t in texts if t[0] in ("+2", "-2") or t[0] == "0" and t[1] > 0)
+            self.assertEqual(delta[5], COLOR[tone])
+            self.assertGreater(delta[1], look["6"][1] + look["6"][3])
+        (plain, *_), = _drawn(_body([1]))
+        self.assertEqual([t[0] for t in plain if t[2] < 120], ["T"])  # nothing is made up when the block has none
+
+    def test_grid_is_dashed_and_axis_texts_are_quiet(self) -> None:
+        (texts, _, _, lines), = _drawn(_body([3], ["ay"]))
+        self.assertEqual({tuple(line[4:]) for line in lines}, {(COLOR["grid"], "CustomDashLine")})
+        self.assertEqual(len(lines), len(_ticks(texts)))
+        self.assertEqual({t[5] for t in texts if t[1] == 0 or t[0] == "ay"}, {COLOR["text3"]})
+
+    def test_table_columns_follow_the_window(self) -> None:
+        parsed = md_blocks.parse("| ad | b | c | d |\n|:--|:-:|--:|---|\n| x | y | z | w |\n| x | y | z | w |\n").blocks[0]
+        (texts, _, _, lines), (single, *_) = _child(_RECORD, [tg_render._payload(b) for b in (parsed, _table(1, 1))])
+        self.assertEqual([t[6] for t in texts], ["left", "center", "right", "left"] * 3)
+        self.assertEqual({tuple(t[i] for i in (5, 8, 9)) for t in texts[:4]}, {(COLOR["text3"], "DemiBold", "AllUppercase")})
+        self.assertEqual([(t[5], t[8]) for t in texts[4:8]], [(COLOR["text1"], "Medium")] + [(COLOR["text_soft"], "Normal")] * 3)
+        self.assertEqual(single[1][5], COLOR["text_soft"])  # one column alone is no row name
+        self.assertEqual([line[4] for line in lines], [COLOR["line1"]] * 2)  # above each body row
+
+    def test_table_odd_alignment_is_left_and_the_most_rows_are_all_drawn(self) -> None:
+        cells = _table(2, 40)
+        for align in ((), ("right",), ("odd", "left", "right")):
+            with self.subTest(align=align):
+                spec = tg_render._payload(Block("table", header=cells.header, rows=cells.rows, align=align))
+                self.assertEqual(spec["align"], ["right" if align == ("right",) else "left", "left"])
+        (texts, *_), = _child(_RECORD, [tg_render._payload(cells)])
+        self.assertEqual(len(texts), 82)
+        self.assertLess(max(t[2] for t in texts) + 52, _size(tg_render.render(cells))[1])
 
 
 if __name__ == "__main__":
