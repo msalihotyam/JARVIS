@@ -30,7 +30,7 @@ flags of ``push_gate`` in ``scripts/conveyor.py``:
 
 Same rule here:
 - key 1 names exactly this sha; a fast-forward of the remote main read here
-- CI success for the sha; no ``uv.lock`` in the diff; ``SCHEMA_VERSION = 10`` at both revisions
+- CI success for the sha; no ``uv.lock`` in the diff; the ledger schema version is 10 at both revisions
 - a train lands only on the main it was built on (``train_start``)
 - no push while PAUSE is set or the breaker is open (``pause``, ``breaker``)
 - no push on the CI result of a stacked candidate (``ci_scope``)
