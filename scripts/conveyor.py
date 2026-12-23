@@ -254,6 +254,9 @@ BUDGET_MSGS = 90  # assistant messages before the one wrap-up nudge
 BUDGET_CHECK_S = 600
 BUDGET_NUDGE = "commit the coherent part, list the rest in OPEN ISSUES, write the report"
 PASS_BUSY_S = 15  # CONVPACK2: the sleep while a lane runs, a chain step waits or a row is ready
+REPORT_SETTLE_S = 45  # CONVCOMMIT1: a lane that still works is finished only by a report untouched this long
+CLOCK_BACK_S = 600  # ... and, when its mtime lies in the future, unchanged under our eyes this long
+TIP_WAIT_S = 600  # CONVCOMMIT1FIX: another tip than the reported commit holds an ended lane's next step this long
 SLOW_PASS_MS = 60_000  # a longer pass writes one event slow_pass
 CLEANUP_GAP_S = 240  # cleanup and archive_sessions run at most this often (CLEANUP_PER_PASS each)
 PASS_S = 60
@@ -999,7 +1002,7 @@ if not (job and k.SetInformationJobObject(job, 9, info, 144) and k.AssignProcess
     sys.exit("no job object")
 rc = subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-with open(sys.argv[1] + ".tmp", "w") as f:
+with open(sys.argv[1] + ".tmp", "x") as f:  # x: never through a file or link that is already there
     f.write(str(rc))
 os.replace(sys.argv[1] + ".tmp", sys.argv[1])
 """
@@ -2081,6 +2084,9 @@ def chain_int_ids(ap):
     return {x.upper() for x in steps if isinstance(x, str) and INT_RE.match(x)}
 
 
+NO_COMMIT_LINE = 'report needs exactly one "COMMIT: <40 hex>" line'  # as chain_step returns it; regrown may lift it
+
+
 def chain_commit_token(text):
     """CHAINSTACK1: the first token of a report's single COMMIT line, or None."""
     if text is None:
@@ -2436,6 +2442,7 @@ class Conveyor:
         self.lease_last = None  # the hold last recorded: recorded once per change
         self.fetch = fetch  # PHONECMD: ntfy_poll on the real loop only; None -> phone commands off
         self.spawn = spawn  # PHONECMDFIX4: restart_task on the real loop only; None -> restart refused
+        self.ci_attempt = None  # set by the last look at a CI run
         self.restart_pending = False  # set by "yeniden"; restart_go spawns after the tick's writes
         self.restart_done = False  # PHONECMDFIX2: restart_confirm retried per heartbeat until True
         self.beats = 0  # heartbeats of this pid; the 2nd confirms a phone restart
@@ -2962,6 +2969,165 @@ class Conveyor:
         if best and bad is not None and bad > best[1]:
             return None  # the newest copy is malformed: not finished, no fallback to an older copy
         return best and (best[0], best[2])
+
+    def once(self, key):
+        """CONVCOMMIT1: claim `key` for ever in one atomic step (exclusive create); False = taken or not
+        claimable, so the caller does nothing. Claim before the act; the claim stays when the act raises."""
+        try:
+            (self.base / "once").mkdir(parents=True, exist_ok=True)
+            if api_linked(self.base / "once"):  # the marker would land somewhere else
+                return False
+            (self.base / "once" / hashlib.sha256(key.encode("utf-8")).hexdigest()).touch(exist_ok=False)
+        except OSError:
+            return False
+        return True
+
+    def settled(self, ln, path, working):
+        """CONVCOMMIT1: may this report finish its lane? At once when the lane has ended its turn; else only
+        when size and mtime are those of the previous look and the mtime is REPORT_SETTLE_S old. An mtime in
+        the future (the clock went back) has no age: then the unchanged time we saw counts, CLOCK_BACK_S."""
+        if not working:
+            return True
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        now, old = self.now(), ln.get("report_look")  # [size, mtime, looked at, unchanged since]
+        same = (isinstance(old, list) and len(old) == 4 and all(type(x) in (int, float) for x in old)
+                and old[:2] == [st.st_size, st.st_mtime] and old[2] <= now and 0 <= old[3] <= now)
+        since = old[3] if same else now
+        ln["report_look"] = [st.st_size, st.st_mtime, now, since]
+        if not same:
+            return False
+        return now - since >= CLOCK_BACK_S or now - st.st_mtime >= REPORT_SETTLE_S
+
+    def built_on(self, name, ids, ap):
+        """CONVCOMMIT1: does a review, an INT/train or a chain record already stand on this slice's report?"""
+        keys = list(ap.get("chain") or ())
+        for k in ("train_open", "train_failed"):
+            keys += ap[k].get("members") or [] if isinstance(ap.get(k), dict) else []
+        heads = (i.partition("-") for i in ids)  # the whole source id: CLREV-X-A does not name A
+        return (any(str(k).startswith(f"{name}@") for k in keys)
+                or any(rest == name and re.fullmatch(r"(?i)(clrev|cdx|int|train)\d*", head) for head, _, rest in heads))
+
+    def regrown(self, name, ln, cwd, lanes):
+        """CONVCOMMIT1: the source of a collected report grew. Nothing built on it: collect it again, once.
+        Something built on it: the collected copy stays and one event says so, whatever the report says now.
+        A lane that wrote straight to build/reports has no report_src: that file is its own source."""
+        pin, src = ln.get("report_pin"), ln.get("report_src") or ln.get("report")
+        if (not src or not isinstance(pin, dict) or pin.get("decision") != ln["status"]  # e.g. DROPPED since
+                or ln.get("grew_late") or INT_RE.match(name)
+                or re.match(r"(?i)(clrev|cdx|train)\d*(-|$)", name)):  # TRAINHOLD1 is an ordinary name
+            return  # an INT or a review has its own pin check (pin_ok)
+        try:
+            size = os.stat(src).st_size
+        except (OSError, TypeError, ValueError):  # gone, or a damaged path in lanes.json
+            return
+        if type(pin.get("size")) is not int or size <= pin["size"]:
+            return
+        if not self.settled(ln, src, ln["working"]):
+            return
+        ap = self.auto_state()
+        if ap is None:
+            return  # nobody knows what stands on it
+        ids = {str(r.get("id")) for r in self.load_backlog()[0]} | set(lanes)
+        if self.built_on(name, ids, ap):
+            if self.once(f"report_grew_late:{name}:{ln['id']}"):
+                self.event("report_grew_late", lane=name, id=ln["id"], old_size=pin["size"], new_size=size)
+            ln["grew_late"] = True
+            return
+        found = self.find_report(name, ln.get("report_since") or self.started_ts(ln), cwd)
+        if found and str(found[0]) == src and found[1] != INTERIM and self.once(f"recollect:{name}:{ln['id']}"):
+            self.finish(name, ln, *found)
+            self.event("recollect", lane=name, id=ln["id"], old_size=pin["size"], new_size=size)
+            self.lift_report_refusal(ln)
+
+    def lift_report_refusal(self, ln):
+        """CONVCOMMIT1RL: a report collected again that now names its commit drops chain_refused when that was
+        about the report's own text; chain_step then judges everything anew in this pass. Any other refusal
+        (a review, a grant, the prompt, git) stays."""
+        why = ln.get("chain_refused")
+        if not isinstance(why, str) or not (why == NO_COMMIT_LINE or (
+                why.startswith("checklist: ") and not why.startswith("checklist: prompt "))):
+            return
+        try:
+            tok = chain_commit_token(chain_report(ln))
+        except OSError:  # locked just now, and there is no second recollect: chain_step reads it again
+            tok = "0" * 40
+        if re.fullmatch(r"[0-9a-f]{7,40}", tok or ""):  # a short sha is resolved, or refused, by chain_step
+            del ln["chain_refused"]
+            ln.pop("chain_refused_at", None)
+
+    def git_says(self, *args):
+        """CONVCOMMIT1FIX: the output of a read-only git call, None when git fails or cannot run."""
+        try:
+            rc, out = self.cmd([*GIT_PIN, *args])
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return None if rc else out.strip()
+
+    def branch_tip(self, src, ln):
+        """CONVCOMMIT1FIX: what the lane's own worktree has checked out (a FIX or rebase lane works on its own
+        branch there); the ref worktree-<name> only when that worktree is gone. None = neither can be read."""
+        wt = Path(str(ln.get("worktree") or self.root / ".claude" / "worktrees" / src))  # <src>-W<ts> after a stop
+        if (wt / ".git").exists():  # without it git -C would answer for the repository around a leftover folder
+            tip = self.git_says("-C", str(wt), "rev-parse", "--verify", "--quiet", "HEAD")
+        else:
+            tip = self.git_says("rev-parse", "--verify", "--quiet", f"refs/heads/worktree-{wt.name}")
+        return tip if SHA_RE.fullmatch(tip or "") else None
+
+    def commit_moved(self, src, sha, tip, relation, taken=False):
+        if self.once(f"commit_moved:{src}:{sha}:{tip}"):
+            self.event("commit_moved", src=src, old=sha, new=tip, relation=relation, taken=taken)
+
+    def commit_note(self, src, ln, sha):
+        """CONVCOMMIT1: before a FIX or a train. Reviews name `sha`, so it never moves: the event alone."""
+        try:
+            tip = self.branch_tip(src, ln or {})
+            if tip and tip != sha:
+                self.commit_moved(src, sha, tip, "moved after the review")
+        except Exception as e:  # noqa: BLE001 - a note never stops the step
+            self.error(f"commit_note {src}: {e}"[:200])
+
+    def commit_gate(self, src, ln, sha, named):
+        """CONVCOMMIT1: may a step be built on `sha`? Yes when the tip is `sha` or unreadable, and when a review
+        already names it (then with the event). An ended lane's amend that its report names is taken first, and
+        the next pass builds on it. Any other tip holds the step TIP_WAIT_S from the first look at the ended
+        lane, then the step goes on with `sha` and the event: this check never stops a chain for good."""
+        tip = self.branch_tip(src, ln)
+        if tip is None or tip == sha:
+            ln.pop("tip_wait", None)
+            return True
+        if named:
+            self.commit_moved(src, sha, tip, "moved after the review")
+            return True
+        ended = (ln.get("worker") in ("codex", "jules", "api") or bool(ln.get("window_stopped"))
+                 or ln.get("working") is False)  # track keeps no flag for the first two kinds
+        if not ended and ln.get("working"):
+            ln.pop("tip_wait", None)
+            return False
+        old, new = [None if out is None else out.split()[1:] for out in (
+            self.git_says("rev-list", "--parents", "-n", "1", x) for x in (sha, tip))]
+        relation = ("unknown: git cannot read the commits" if not old or not new
+                    else "an amend the report does not name" if len(new) == 1 and new == old
+                    else "a direct child" if new == [sha] else "neither an amend nor a direct child")
+        if ended and relation.startswith("an amend"):  # a lane without a flag is unknown: it only waits
+            try:
+                found = self.find_report(src, ln.get("report_since") or self.started_ts(ln), ln.get("worktree"))
+                got = report_pin(found[0]) if found and found[1] != INTERIM else None
+                if got and (chain_commit(got[0]) or self.chain_short_sha(got[0])) == tip:
+                    self.finish(src, ln, *found)
+                    self.commit_moved(src, sha, tip, "an amend", True)
+                    return False
+            except Exception as e:  # git, disk or a bad record: the next pass tries again, the wait below ends it
+                self.error(f"commit {src}: {type(e).__name__}: {e}"[:300])
+        now, since = self.now(), ln.get("tip_wait")
+        if type(since) not in (int, float) or not 0 <= since <= now:  # first look, damaged, or the clock went back
+            ln["tip_wait"] = since = now
+        if now - since < TIP_WAIT_S:
+            return False
+        self.commit_moved(src, sha, tip, relation)
+        return True
 
     def collect(self, name, src):
         """Copy a worktree report into the canonical build/reports (an older,
@@ -4405,10 +4571,13 @@ class Conveyor:
             alive = a is not None and "pid" in a
             ln["state"] = state if alive or state in FINISHED or a is None else "stopped"
             ln["idle"] = alive and a.get("status") == "idle"
+            ln["working"] = alive and not ln["idle"] and (
+                a.get("status") == "busy" or state not in FINISHED | CLEAN_STATES)  # CONVCOMMIT1
             ln["updated_at"] = iso(self.now())
             if ln.get("finished") and ln.get("status") in ("DROPPED", "BLOCKED") and self.heal(name, ln, lanes, conts):
                 continue
             if ln.get("finished") and ln.get("status") and ln["status"] not in ("DEAD", "MISSING"):
+                self.regrown(name, ln, a and a.get("cwd"), lanes)
                 continue  # DEAD/MISSING: a report the rescued session writes later still finishes it
             found = self.find_report(name, ln.get("report_since") or self.started_ts(ln), a and a.get("cwd"))
             interim = bool(found) and found[1] == INTERIM
@@ -4423,6 +4592,8 @@ class Conveyor:
                     self.finish(name, ln, found[0], "BLOCKED", reason=INTERIM_WHY)
                     continue
                 found = None
+            if found and not self.settled(ln, found[0], ln["working"]):
+                continue  # CONVCOMMIT1: still being written, the lane runs on (never MISSING)
             if found:  # a report wins over any session state
                 ln.pop("interim_since", None)  # a later interim report starts a new clock
                 if found[1] == "BLOCKED" and self.resume_in_place(name, ln, found[0], a, lanes):
@@ -4999,14 +5170,21 @@ class Conveyor:
         return [n for n, ln in lanes.items()
                 if not ln.get("finished") and ln.get("state") not in ("missing",)]
 
-    def cap_full(self, lanes, worker=None):
+    def cap_full(self, lanes, worker=None, extra=0):
         """CONVCAP: max_lanes paces the Claude weekly quota, so it counts only Claude lanes
-        (a Claude lane that calls Codex is one); codex/jules lanes count toward codex_max/jules_max."""
+        (a Claude lane that calls Codex is one); codex/jules lanes count toward codex_max/jules_max.
+        extra (TRAINSLOT1): the slots this one row may use above the limit."""
         w = worker if worker in ("codex", "jules") else None
         cap = {"codex": self.codex_max, "jules": self.jules_max}.get(w, self.max_lanes)
         kinds = [lanes[n].get("worker") for n in self.running(lanes) if lanes[n].get("worker") != "api"]
         return sum((k if k in ("codex", "jules") else None) == w  # any other value: a Claude lane
-                   for k in kinds) >= cap
+                   for k in kinds) >= cap + extra
+
+    def open_train(self):
+        """TRAINSLOT1: the id of the open train's INT row (autopilot.json train_open), or None."""
+        rec = (self.auto_state() or {}).get("train_open")
+        tid = rec.get("id") if isinstance(rec, dict) else None
+        return tid if isinstance(tid, str) and TRAIN_RE.match(tid) else None
 
     pace_raw = None  # PACERAMP1: (mode, usage, raw pace line, ramp config) from the last govern()
 
@@ -6823,6 +7001,10 @@ class Conveyor:
 
     def dispatch_backlog(self, lanes, busy, gate_why=None):
         slices, errors = self.load_backlog()
+        train = self.open_train()  # TRAINSLOT1: main moves only behind it, so it is looked at first
+        slices.sort(key=lambda s: s["id"] != train)  # stable: the others keep their order
+        # one lane above the limit for it; never above a limit of 0 or while the breaker is open
+        above = 1 if self.max_lanes > 0 and not self.breaker else 0
         started, first_pick, capped = False, True, set()
         rows = None  # ready rows of the last judging not tried yet; None: judge again
         while True:
@@ -6857,7 +7039,10 @@ class Conveyor:
                 worker, why = "claude", "window-stopped re-dispatch"  # worktree-<id> names stay codex/jules-free
             if s.get("worker") == "auto" and worker == "codex" and self.cap_full(lanes, "codex"):
                 worker, why = "claude", "codex cap full"  # CONVCAP: auto never waits on a full codex cap
-            if self.cap_full(lanes, worker):  # CONVCAP: its worker's cap; the next ready slice may go
+            full = self.cap_full(lanes, worker)  # CONVCAP: its worker's cap; the next ready slice may go
+            if full and above and name == train:  # TRAINSLOT1: only the open train's row, one lane above
+                full = self.cap_full(lanes, worker, above)
+            if full:
                 capped.add(name)
                 rows = judged
                 continue
@@ -7878,9 +8063,12 @@ class Conveyor:
         src, key, picks = str(m.get("src")), str(m.get("key")), m.get("picks")
         done = m.pop("rebased", None)
         if done is not None:
+            why = "the result is not for this main"
             if self.rebase_rec(done) and done.get("state") in REBASE_STATES and (done["key"], done["main"]) == (key, om):
-                return self.rebase_take(m, om, done)
-            self.event("rebase_auto_dropped", src=src, key=key, main=om, why="the result is not for this main")
+                if done.get("mods") == list(mods):
+                    return self.rebase_take(m, om, done)
+                why = "the result is for other test modules"  # the Run line changed since the start
+            self.event("rebase_auto_dropped", src=src, key=key, main=om, why=why)
         tried = ap.get("rebase_auto")
         if not isinstance(tried, dict):
             tried = ap["rebase_auto"] = {}
@@ -7903,9 +8091,8 @@ class Conveyor:
             if isinstance(pend, dict) and wt.name in pend:  # an old one that could not be removed yet
                 wt = wt.with_name(f"{wt.name}-{om[:12]}")
             try:
-                disk = self.auto_state()  # F13: the mark is on disk before the replay, without this pass's half-done steps
-                if disk is None:
-                    raise OSError("autopilot.json unreadable")
+                # F13: the mark is on disk before the replay, without this pass's half-done steps
+                disk = self.rebase_disk(ap, self.auto_state())
                 old = disk.get("rebase_auto")
                 disk["rebase_auto"] = {**(old if isinstance(old, dict) else {}), key: om}
                 if not self.write_atomic(self.auto_file, json.dumps(disk, indent=2)):
@@ -7926,7 +8113,7 @@ class Conveyor:
                 if not why and [self.train_patch_id([p]) for p in picks] != [self.train_patch_id([x]) for x in new]:
                     why = "patch-id changed"
                 if not why:
-                    run = ap["rebase_run"] = self.rebase_spawn(src, key, om, new, wt, mods)
+                    run = ap["rebase_run"] = self.rebase_spawn(src, key, om, new, wt, mods, ap)
             except Exception as e:  # a timeout, git or disk error: today's path
                 why = f"{type(e).__name__}: {e}"
             finally:
@@ -7948,7 +8135,11 @@ class Conveyor:
         else:  # the replayed commits stay reachable now that the detached worktree is gone
             # shortcut: rebase-auto/* branches are never deleted, prune them once the train lands
             try:
-                rc, _ = self.cmd(["git", "branch", f"rebase-auto/{src}-{om[:12]}", done["new"][-1]])
+                ref = f"rebase-auto/{src}-{om[:12]}"
+                rc, _ = self.cmd(["git", "branch", ref, done["new"][-1]])
+                if rc != 0:  # a pass that stopped before its save may have made it already: only the same commit counts
+                    got, out = self.cmd(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{ref}"])
+                    rc = 0 if (got, out.strip()) == (0, done["new"][-1]) else rc
                 why = f"git branch rc={rc}" if rc != 0 else None
             except Exception as e:
                 why = f"{type(e).__name__}: {e}"
@@ -7964,23 +8155,42 @@ class Conveyor:
                    sha=m.get("sha"), main=om, old=old, new=done["new"], tests=str(done.get("tests"))[:200])
         return True
 
-    def rebase_spawn(self, src, key, om, new, wt, mods):
+    def rebase_disk(self, ap, disk):
+        """disk (autopilot.json as this pass found it) with what rebase_tick settled in this pass, for a save in
+        the middle of the pass: the worktrees still to remove, and the outcome of the run that ended."""
+        if disk is None:
+            raise OSError("autopilot.json unreadable")
+        disk["rebase_wt"] = dict(ap.get("rebase_wt") or {})
+        for x in disk.get("train_ready", []):
+            if self.rebase_done and isinstance(x, dict) and x.get("key") == self.rebase_done["key"]:
+                x["rebased"] = dict(self.rebase_done)
+        return disk
+
+    def rebase_reserve(self, ap, rec):
+        """The run record without a process, saved before the start: a stop right after the start still leaves the
+        log, the worktree and the time limit of that run on disk."""
+        disk = self.rebase_disk(ap, self.auto_state())
+        disk["rebase_run"] = rec
+        if not self.write_atomic(self.auto_file, json.dumps(disk, indent=2)):
+            raise OSError("the run record was not reserved")
+
+    def rebase_spawn(self, src, key, om, new, wt, mods, ap):
         """PASSBLOCK1: start the test run of a clean replay and return its record, already saved in autopilot.json.
-        Raises on every failure, with nothing left running."""
+        Raises on every failure, with nothing left running; the pass's own save then frees the reserved slot."""
         now, python = self.now(), console_python()
         log = self.rebase_log_path(src, om, now)
+        rec = {"key": key, "src": src, "main": om, "pid": None, "born": None, "log": str(log), "started": now,
+               "mono": self.mono(), "limit": REBASE_AUTO_TEST_S, "new": new, "wt": wt.name, "mods": list(mods)}
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "xb") as f:  # x: a new log has no old result beside it
+            self.rebase_reserve(ap, rec)
             proc = self.popen([python, "-I", "-c", REBASE_RUN_PY, f"{log}.rc", python,
                                str(wt / "scripts" / "test_parallel.py"), *(p[:-3].replace("/", ".") for p in mods)],
                               cwd=self.root, env=child_env(PYTHONUNBUFFERED="1"), stdin=subprocess.DEVNULL, stdout=f,
                               stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
-            rec = {"key": key, "src": src, "main": om, "pid": proc.pid, "born": self.procs.created(proc.pid),
-                   "log": str(log), "started": now, "limit": REBASE_AUTO_TEST_S, "new": new, "wt": wt.name}
-            disk = self.auto_state()  # on disk at once: a restart finds the run
-            if disk is None:
-                raise OSError("autopilot.json unreadable")
+            rec = {**rec, "pid": proc.pid, "born": self.procs.created(proc.pid)}
+            disk = self.rebase_disk(ap, self.auto_state())  # on disk at once: a restart finds the run
             disk["rebase_run"] = rec
             if not self.write_atomic(self.auto_file, json.dumps(disk, indent=2)):
                 raise OSError("the run record was not saved")
@@ -7993,7 +8203,9 @@ class Conveyor:
     def rebase_rec(self, r):
         """True when r is a run record this conveyor could have written (autopilot.json is only a file)."""
         return (isinstance(r, dict) and all(isinstance(r.get(k), str) for k in ("key", "src", "main", "log", "wt"))
-                and SHA_RE.fullmatch(r["main"]) is not None and night_pid(r.get("pid")) and night_born(r.get("born"))
+                and SHA_RE.fullmatch(r["main"]) is not None
+                # no pid and no birth time: reserved, the start itself was not recorded
+                and ((night_pid(r.get("pid")) and night_born(r.get("born"))) or (r.get("pid"), r.get("born")) == (None, None))
                 and night_ts(r.get("started")) and night_ts(r.get("limit"))
                 and isinstance(r.get("new"), list) and bool(r["new"])
                 and all(isinstance(x, str) and SHA_RE.fullmatch(x) for x in r["new"])
@@ -8005,11 +8217,14 @@ class Conveyor:
         """The one log name of a run: a record that names another file (or no file name at all, a NUL) is not ours."""
         return self.base / "rebase-auto" / f"{src}-{om[:12]}-{int(started)}.log"
 
+    rebase_done = None  # the outcome rebase_tick put on a member in this pass
+
     def rebase_tick(self, ap):
         """PASSBLOCK1: one look at the open test run, never a wait. An ended run (or one past its limit, ended here)
         leaves its outcome on its member as m["rebased"] and frees the slot; rebase_auto takes it. No process and no
         result = skip (untested when the log holds no test result either), never green. OSError = not known now, the
         record stays open for the next pass."""
+        self.rebase_done = None
         pend = ap.get("rebase_wt")
         for name in list(pend) if isinstance(pend, dict) else ():
             self.rebase_wt_drop(ap, name)
@@ -8033,14 +8248,16 @@ class Conveyor:
             log = self.rebase_log(r) or ""
             tests = next((x.strip() for x in reversed(log.splitlines()) if TEST_SUMMARY_RE.search(x)), "")[:200]
         self.rebase_end(ap, r)
-        m["rebased"] = {**r, "state": state, "why": why, "tests": tests or why}
+        m["rebased"] = self.rebase_done = {**r, "state": state, "why": why, "tests": tests or why}
 
     def rebase_look(self, r):
         """(state, why) of an ended run, (None, None) while it is running under its limit."""
         alive = self.run_alive(r)  # before the result: a run that ends in between still leaves one
         rc = self.rebase_rc(r)
+        if rc is None and r["pid"] is None and self.rebase_young(r):
+            return None, None  # reserved only: maybe it runs, so its result or its limit decides
         if rc is None and alive:
-            if 0 <= self.now() - r["started"] < r["limit"]:
+            if self.rebase_young(r):
                 return None, None
             ended = self.procs.terminate(r["pid"], r["born"])
             rc = self.rebase_rc(r)  # written just before the end
@@ -8077,6 +8294,13 @@ class Conveyor:
                 ids.setdefault(x.removeprefix("tests."), x[:REBASE_ID_MAX])
         return [", ".join(list(ids.values())[:REBASE_FAIL_N])] if ids else []
 
+    def rebase_young(self, r):
+        """Under its time limit. A wall clock set back says nothing: then the monotonic start decides."""
+        age = self.now() - r["started"]
+        if age < 0 and night_ts(r.get("mono")):
+            age = self.mono() - r["mono"]
+        return 0 <= age < r["limit"]
+
     def run_alive(self, r):
         """The process that was started, not another one with its pid."""
         if r["pid"] not in self.procs.tree():
@@ -8094,7 +8318,7 @@ class Conveyor:
         except FileNotFoundError:
             return None
         except OSError:
-            if 0 <= self.now() - r["started"] < r["limit"]:
+            if self.rebase_young(r):
                 raise  # the next pass reads it again
             b = b""
         return int(b) if REBASE_RC_RE.fullmatch(b) else "unreadable"
@@ -8346,7 +8570,7 @@ class Conveyor:
                 used.update(m["files"])
         if not picked:
             return
-        # TRAINBATCH1: fewer than TRAIN_GATHER_N, the oldest ready < TRAIN_GATHER_S ago and a chain slice
+        # TRAINBATCH1: fewer than TRAIN_GATHER_N (or train_max, if lower), the oldest ready < TRAIN_GATHER_S ago and a chain slice
         # still on its way (its CODE/CLREV/CDX lane running, or a ready member kept out by file overlap): wait
         cs = ap.get("chain_slices")  # TRAINBATCH1FIX2: type-tolerant like chain_int_ids (only str ids, dict lanes)
         cs = cs if isinstance(cs, list) else []
@@ -8359,13 +8583,14 @@ class Conveyor:
         keys = [m["key"] for m in picked]
         rebuild = ap.get("train_rebuild")
         rebuild = {k for k in rebuild if isinstance(k, str)} if isinstance(rebuild, list) else set()
-        if (len(picked) < TRAIN_GATHER_N and coming and oldest  # a hostile at (0 fallback) never waits
+        full = min(TRAIN_GATHER_N, top)  # TRAINSLOT1: a train at train_max is complete, nothing can join it
+        if (len(picked) < full and coming and oldest  # a hostile at (0 fallback) never waits
                 and 0 < until - self.now() <= TRAIN_GATHER_S  # a future/NaN at: no wait
                 and not ap.get("train_cap") and not set(keys) & rebuild):
             if (gather if isinstance(gather, dict) else {}).get("keys") != keys:  # TRAINBATCH1FIX: a non-dict state
                 self.event("train_gather", keys=keys, left=int(until - self.now()))
             ap["train_gather"] = {"keys": keys, "until": until}
-            self.gather_view = {"ready": len(keys), "target": TRAIN_GATHER_N, "closes": iso(until)}
+            self.gather_view = {"ready": len(keys), "target": full, "closes": iso(until)}
             return
         ap.pop("train_rebuild", None)
         n = 1 + len(ap.get("train_failed", [])) + sum(1 for x in cs if isinstance(x, dict)
@@ -8422,6 +8647,8 @@ class Conveyor:
         if not (self.write_atomic(mf, json.dumps(manifest, indent=2)) and self.write_atomic(dest, text)):
             raise OSError(f"{tid} manifest or prompt not written")
         new.update(self.train_judge_fields(picked, picks, files))
+        for m in picked:
+            self.commit_note(m["src"], lanes.get(m["src"]), m["sha"])
         ap["chain_slices"] = cs + [new]
         ap["train_open"] = {"id": tid, "start": om, "members": [m["key"] for m in picked],
                             "manifest": f"build/conveyor/trains/{tid}.json"}
@@ -8623,6 +8850,8 @@ class Conveyor:
                          and isinstance(tk.get("files"), list) and all(isinstance(p, str) for p in tk["files"])
                          if tk else False):
             return None
+        if not done and not self.commit_gate(src, ln, sha, self.built_on(src, set(ids) | set(lanes), ap)):
+            return None  # CONVCOMMIT1: the lane's branch is not at the reported commit (yet)
         if not done and not src.upper().startswith("ORCH-") and isinstance(ln.get("prompt"), str):
             try:  # KONTROLLISTE2: the source's report answers its prompt's checklist before the first review step
                 why = checklist.report_problem(src_text, (self.base / ln["prompt"]).read_text(encoding="utf-8"))
@@ -8659,6 +8888,8 @@ class Conveyor:
                 return f'{d} report needs exactly one "FINDINGS: none" line'
             if d.startswith("CDX-") and not chain_codex_ran(text):
                 return f"{d} report does not prove Codex ran"
+        if done:
+            self.commit_gate(src, ln, sha, True)  # CONVCOMMIT1: a review names sha: the event alone
         step = TEKINC_OTHER[tk["reviewer"]] if post else plan[len(done)]
         nid = f"{step}-{src}"
         main, files = (tk["landed"], list(tk["files"])) if post else self.chain_verify(s, ln, sha)
@@ -9193,6 +9424,7 @@ class Conveyor:
         lst = blob.get("slices") if isinstance(blob, dict) else blob
         if not isinstance(lst, list):
             return skip("backlog.json: no slices list", key)
+        self.commit_note(src, lanes.get(src), sha)
         lst.append(new)
         (root / prompt).parent.mkdir(parents=True, exist_ok=True)
         if not (self.write_atomic(root / prompt, ptxt)
@@ -9269,17 +9501,20 @@ class Conveyor:
         before gh runs, so no other lane or re-dispatch of the sha gets one (BREAKERFIX F2).
         Unreadable state or a failed write: False, the result stands (fail closed).
         TRAINRERUN1: third = the one more run after a second red by listed tests only; also once per
-        sha, and only on top of a recorded rerun, so a sha never gets more than 3 runs."""
+        sha, and only on top of a rerun gh accepted, so a sha never gets more than 3 runs.
+        TRAINSLOT1: "open" stands in the record until gh accepted that first rerun (ci_rerun_accepted)."""
         ap = self.auto_state()
         if ap is None:
             return False
         done, claim = ap.get("ci_rerun", {}).get(sha), {"lane": name, "ts": self.now()}
         if third:
-            if done is None or "third" in done:
+            if done is None or "third" in done or "open" in done:
                 return False
             claim = {**done, "third": claim}
         elif done is not None:
             return False
+        else:
+            claim["open"] = True
         # ponytail: ci_rerun is never pruned (one small dict per CI'd sha); prune by ts if it grows
         ap.setdefault("ci_rerun", {})[sha] = claim
         try:
@@ -9287,6 +9522,16 @@ class Conveyor:
         except OSError as e:
             self.error(f"autopilot.json: {e}")
             return False
+
+    def ci_rerun_accepted(self, sha):
+        """TRAINSLOT1: gh accepted the first rerun of `sha`. When this is not recorded, the sha gets no run 3."""
+        ap = self.auto_state()
+        if ap is None or (ap.get("ci_rerun", {}).get(sha) or {}).pop("open", None) is None:
+            return
+        try:
+            self.write_atomic(self.auto_file, json.dumps(ap, indent=2))
+        except OSError as e:
+            self.error(f"autopilot.json: {e}")
 
     def flaky_main(self):
         """TRAINRERUN1 (CK09): {test id: fix slice} of the entries of flaky_main.json that are not past
@@ -9524,12 +9769,14 @@ class Conveyor:
         key = "failed_a3" if ci.get("third") else "failed_a2" if ci.get("rerun") else "failed_a1"
         if not TRAIN_RE.match(name) or not m:
             return []
-        if key in ci:
+        of, seen = [url, self.ci_attempt], key in ci
+        if seen and ci.get("failed_of") == of:  # TRAINSLOT1: the ids of this very run and attempt
             return ci[key]
-        ci[key] = []
+        ci[key], ci["failed_of"] = [], of
         ci.pop("failed_all", None)
         try:
-            f = self.base / "ci" / f"{name}-{key[-2:]}.txt"
+            sfx = f"-{m.group(1)}-{of[1] if type(of[1]) is int else 'x'}" if seen else ""
+            f = self.base / "ci" / f"{name}-{key[-2:]}{sfx}.txt"
             f.parent.mkdir(exist_ok=True)
             with open(f, "xb") as fh:  # "x" is the once-claim: it stays when gh raises
                 try:
@@ -9557,7 +9804,7 @@ class Conveyor:
     def flaky_rerun(self, name, ci, url, ids):
         """TRAINRERUN1: True = run 3 of this sha was started, because every failed test of the red run
         is listed in flaky_main.json. It only asks for a run: the result of that run decides."""
-        if not ids or not ci.get("failed_all"):
+        if not ids or not ci.get("failed_all") or ci.get("third"):  # third: this lane had its run 3
             return False
         listed = self.flaky_main()
         if not all(t in listed for t in ids) or not self.ci_rerun_claim(name, ci["sha"], third=True):
@@ -9635,6 +9882,7 @@ class Conveyor:
             self.event("ci_rerun", lane=name, sha=ci["sha"], url=url, rc=rc,
                        reason="first failure" if state == "failure" else "cancelled", **red)
             if rc == 0:
+                self.ci_rerun_accepted(ci["sha"])
                 self.ci_asked(ln["ci"], url)
                 return self.ci_slow(name, ln, f"the {'failed' if state == 'failure' else 'cancelled'} run was "
                                               "re-run once")
@@ -10395,6 +10643,7 @@ class Conveyor:
                             wt = self.session_worktree(a, ln)
                             if wt is not None:
                                 ln["cleanup"]["head"] = self.unpushed_head(wt)
+                                ln["cleanup"]["set"] = self.unpushed_set(wt)
                         except Exception as e:
                             self.event("cleanup_look_error", lane=name, error=f"{type(e).__name__}: {e}"[:200])
                     if self.rm_registry(out):
@@ -10583,8 +10832,8 @@ class Conveyor:
     def rm_waits(self, name, ln, c, sess):
         """PASSBLOCK1: True when `claude rm` of this lane was refused for unpushed commits and git
         shows no change: its worktree HEAD is what it was at the refusal (c["head"]; without one, a
-        refused sha), every refused sha is still unpushed, and rm_discard's proof does not hold. The next look is then CLEANUP_LOOK_S away and no CLI
-        is called. A git error shows no change. False (ask the CLI, as before) without a readable
+        refused sha) with the same unpushed commits (c["set"]), every refused sha is still unpushed, and
+        rm_discard's proof does not hold. The next look is then CLEANUP_LOOK_S away and no CLI is called. A git error shows no change. False (ask the CLI, as before) without a readable
         refusal record or when its session is not listed."""
         text = c.get("refused")
         r = self.rm_refusal(text) if type(text) is str and len(text) <= REFUSED_MAX else None
@@ -10601,6 +10850,9 @@ class Conveyor:
                 if type(was) is not str or (was and not SHA_RE.fullmatch(was)):
                     was = None  # an older or damaged record: the refused shas are all there is
                 if (head and head not in r[2]) or (head not in r[2] if was is None else head != was):
+                    return False
+                held = c.get("set")  # TRAINSLOT1: a remote branch that went back holds more commits back
+                if type(held) is str and held != self.unpushed_set(wt):
                     return False
             if not all(self.unpushed_head(self.root, s) for s in r[2]):
                 return False  # a refused sha is pushed now
@@ -10620,6 +10872,13 @@ class Conveyor:
         if rc != 0:
             raise OSError(f"rev-list rc={rc}")
         return out.strip()
+
+    def unpushed_set(self, at):
+        """A hash of every commit of HEAD that no remote branch has; a git error raises."""
+        rc, out = self.cmd([*GIT_PIN, "-C", str(at), "rev-list", "HEAD", "--not", "--remotes"])
+        if rc != 0:
+            raise OSError(f"rev-list rc={rc}")
+        return hashlib.sha256(out.strip().encode()).hexdigest()
 
     @staticmethod
     def rm_looks(c):  # how often the same unpushed shas were looked at since their first refusal
