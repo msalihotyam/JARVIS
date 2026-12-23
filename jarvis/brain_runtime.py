@@ -3,8 +3,10 @@
 ``production_config`` picks the CLI, model and brain root; ``build_port`` wires the
 brain session command builder into the runner + argv builder pair BrainPort expects.
 Building starts nothing: no process, no file, no directory, no CLI lookup. Only an
-ask() runs the CLI, once per call, with a fresh session and its own record file
-under ``<service root>/talk/state/brain_records``. Stderr is never read back. The bounded stdout is
+ask() runs the CLI, once per call, with its own record file under
+``<service root>/talk/state/brain_records``. Every session is fresh and leaves no chat record on disk, unless
+the injected warm getter says True for that turn (E1RUNTIME1; nothing injects one yet).
+Stderr is never read back. The bounded stdout is
 handed back in memory only (BrainPort Reply.cli_json); it is never written or logged.
 Around each ask() brain_turn_manifest writes the turn's image manifest and empties it after (BRAINVIEWSRV1).
 A bad config or service root is a brain_session.Refused, never an exception.
@@ -131,10 +133,21 @@ def _picked(config, choice):
     return config._replace(model=pick[0], effort=pick[1])
 
 
-def adapter(config, service_root, attachments=None, out_root=None, choice=None):
+def _is_warm(warm):
+    """E1RUNTIME1: only an exact True from the injected getter is warm; None (no getter), odd or raising is off."""
+    try:
+        return warm() is True
+    except Exception:  # noqa: BLE001 - unknown means off: no chat record stays on disk on a guess
+        return False
+
+
+def adapter(config, service_root, attachments=None, out_root=None, choice=None, warm=None, fast=None):
     """(runner, argv_for, env) for BrainPort, or a brain_session.Refused. env is the one scrubbed mapping both
     sides share. attachments: the injected source with for_entry(entry_id), or None (no images). choice: a
-    getter read on each argv_for, returning (alias, effort) or None (BRAINPICK1)."""
+    getter read on each argv_for, returning (alias, effort) or None (BRAINPICK1).
+    warm, fast (E1RUNTIME1): getters read once on each argv_for. warm() True: the CLI keeps the session and
+    resumes the id BrainPort hands over. fast(): this turn's (alias, effort), or None for a normal turn; a fast
+    turn never resumes and keeps nothing, and the session BrainPort holds stays open for the next normal turn."""
     refused = _refusal(config, service_root)
     if refused is not None:
         return refused
@@ -147,7 +160,8 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None):
     built = []  # the BrainCommand argv_for made for the runner's next call; BrainPort's lock keeps calls in turn
 
     def argv_for(session_id, tool_server, entry=""):
-        del session_id, tool_server  # never resumed; the tool server is fixed by the config
+        del tool_server  # fixed by the config
+        argv_for.resumes = False  # BrainPort's E1RETRY1 mark: True only when this argv holds the session id
         # entry: the turn's view entry id, the manifest's "turn"; "" is a turn without images
         built.clear()
         record = records / (uuid.uuid4().hex + ".jsonl")
@@ -156,25 +170,33 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None):
         view = ("--turn", turns[0], "--att-root", turns[1]) if images else ()
         args = ("-I", "-c", SERVE_CODE, "--root", str(config.root), "--home", str(service_root),
                 "--record", str(record), *view, *_out_args(out_root, config.root, service_root))
-        command = brain_session.build(_picked(config, choice)._replace(tool_server_args=args))
+        normal, is_warm = _picked(config, choice), _is_warm(warm)
+        turn = _picked(normal, fast)  # the same object when there is no fast pick
+        is_open = is_warm and turn is normal  # the one kind of turn whose session the CLI may keep
+        turn = turn._replace(tool_server_args=args, resumable=is_open)
+        resumes = is_open and session_id is not None
+        command = brain_session.resume(turn, session_id) if resumes else brain_session.build(turn)
         if type(command) is not brain_session.BrainCommand:
             brain_turn_manifest.clear(service_root, quiet=not images)
             raise ValueError("brain command refused: " + str(getattr(command, "code", "unknown")))
-        built.append((command, record, entry, images))
+        # held: the id a fast turn hands back untouched, so BrainPort does not lose the open session
+        held = session_id if is_warm and not is_open else None
+        built.append((command, record, entry, images, (is_open, resumes, held)))
+        argv_for.resumes = resumes
         env.clear()
         env.update(command.env)
         return command.argv
 
     def runner(argv, stdin, timeout):
-        command, record, _entry, images = built.pop() if built else (None, None, "", False)
+        command, record, _entry, images, session = built.pop() if built else (None, None, "", False, None)
         if command is None:
             raise RuntimeError("no brain command was built for this argv")
         try:
-            return _run(command, record, argv, stdin, timeout)
+            return _run(command, record, argv, stdin, timeout, session)
         finally:  # done, error, timeout or exception: the next reader sees no turn's images
             brain_turn_manifest.clear(service_root, quiet=not images)
 
-    def _run(command, record, argv, stdin, timeout):
+    def _run(command, record, argv, stdin, timeout, session):
         if tuple(argv) != command.argv:
             raise RuntimeError("no brain command was built for this argv")
         # Same packet bound as the session's run step (brain_session.py:265); BrainPort maps this to runner_failed.
@@ -236,10 +258,11 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None):
         payload = _last_result(out, command.max_output_bytes) if done else None
         rc = proc.returncode if done and type(proc.returncode) is int else -1
         diag = (rc, *_diag(payload))
+        is_open, resumed, held = session
         brain_usage.save(service_root, _usage(payload), len(stdin.decode("utf-8")), text is not None,
                          timings=_timings(out if done else None, arrivals, t0, spawned, ended,
                                           command.max_output_bytes),
-                         diag=diag)
+                         diag=diag, warm=resumed)
         # The 5th item is the whole stdout, already bounded by _result: the canary reads a few fields from it.
         if stopped:  # HONEYTOK1: a tool call hit the bait; the stop mark wins over every other end
             return (0, brain_honey.STOP_MARK.encode("ascii"), None, _needs_you(record, runner.counts),
@@ -253,7 +276,8 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None):
                 raise brain_port.LimitStop(LIMITS[diag[1]])
             return _FAILED
         needs_you, names, reasons = _facts(record, runner.counts)
-        return (0, text, None, needs_you, out, names, reasons) if names else (0, text, None, needs_you, out)
+        kept = payload.get("session_id") if is_open else held  # BrainPort checks its type and form
+        return (0, text, kept, needs_you, out, names, reasons) if names else (0, text, kept, needs_you, out)
 
     live = {"proc": None, "cancelled": False}  # the running call's process; BrainPort runs one call at a time
     guard = threading.Lock()
@@ -616,9 +640,9 @@ def _baited(hit, raw):
 
 def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None,
                context_limit=CONTEXT_LIMIT_CHARS, attachments=None, out_root=None, bait=brain_honey.prepare,
-               choice=None):
+               choice=None, warm=None, fast=None):
     """A BrainPort over the brain CLI, or a brain_session.Refused; nothing runs until ask()."""
-    made = adapter(config, service_root, attachments, out_root, choice)
+    made = adapter(config, service_root, attachments, out_root, choice, warm, fast)
     if type(made) is brain_session.Refused:
         return made
     runner, argv_for, env = made
