@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import struct
@@ -459,6 +460,54 @@ class TgRenderTextTests(unittest.TestCase):
                 self.assertEqual((block.kind, block.labels), ("chart", ()))
                 self.assertEqual(tg_render.render(block), Refused("bad_block"))
         popen.assert_not_called()
+
+    def test_neg_a_chart_without_series_is_refused(self) -> None:
+        with mock.patch.object(tg_render.subprocess, "Popen") as popen:
+            for kind in ("line", "bar"):
+                with self.subTest(kind=kind):
+                    block = Block("chart", chart=kind, title="T", labels=("a",), series=())
+                    self.assertEqual(tg_render.render(block), Refused("bad_block"))
+                    fence = _chart(json.dumps({"type": kind, "title": "T", "labels": ["a"], "series": []}))
+                    self.assertNotEqual(fence.kind, "chart")  # the window gets no such chart either
+        popen.assert_not_called()
+
+    def test_card_background_and_border_are_on_the_image(self) -> None:
+        wide, high = tg_render.WIDTH, tg_render.CHART_HEIGHT
+        # Border strips leave the corners out, where two edges meet; the card strips hold no text and no mark.
+        border = [(4, 0, wide - 4, 2), (4, high - 2, wide - 4, high), (0, 4, 2, high - 4), (wide - 2, 4, wide, high - 4)]
+        card = [(2, 2, wide - 2, 20), (2, high - 20, wide - 2, high - 2), (wide - 20, 2, wide - 2, high - 2)]
+        for kind in ("line", "bar"):
+            png = base64.b64encode(tg_render.render(_chart(_body([1, 2], kind=kind)))).decode()
+            boxes = [(box, "line1") for box in border] + [(box, "surface1") for box in card]
+            seen = _child(_PIXELS, [[png, box, [COLOR[key]]] for box, key in boxes])
+            for (box, key), ((count, *_),) in zip(boxes, seen):
+                with self.subTest(kind=kind, box=box, colour=key):
+                    self.assertEqual(count, (box[2] - box[0]) * (box[3] - box[1]))  # every pixel
+
+    def test_bar_is_rounded_at_its_far_end_and_square_at_the_zero_line(self) -> None:
+        body = _body([3, -2])
+        (_, fills, *_), = _drawn(body)
+        png = base64.b64encode(tg_render.render(_chart(body))).decode()
+        self.assertEqual(len(fills), 2)
+        for name, (x, y, w, h, colour) in zip(("up", "down"), fills):
+            left, right = math.ceil(x), math.floor(x + w) - 1
+            top, bottom = math.ceil(y), math.floor(y + h) - 1
+            far, base = (top, bottom) if name == "up" else (bottom, top)
+            spots = [(px, py) for py in (far, base) for px in (left, (left + right) // 2, right)]
+            seen = _child(_PIXELS, [[png, (px, py, px + 1, py + 1), [colour]] for px, py in spots])
+            with self.subTest(bar=name):
+                self.assertEqual([count for (count, *_), in seen], [0, 1, 0, 1, 1, 1])  # far: only its middle; zero line: all
+
+    def test_table_with_a_header_only_is_drawn(self) -> None:
+        block = md_blocks.parse("| ad | b |\n|---|---|\n").blocks[0]
+        self.assertEqual((block.kind, len(block.header), block.rows), ("table", 2, ()))
+        (texts, _, _, lines), = _child(_RECORD, [tg_render._payload(block)])
+        self.assertEqual([(t[0], t[5]) for t in texts], [("ad", COLOR["text3"]), ("b", COLOR["text3"])])
+        self.assertEqual(lines, [])  # a rule stands above a body row only
+        png = tg_render.render(block)
+        self.assertEqual(_size(png), (tg_render.WIDTH, 112))  # the header row and its padding
+        ((count, *_),), = _child(_PIXELS, [[base64.b64encode(png).decode(), (0, 0, tg_render.WIDTH, 112), [COLOR["text3"]]]])
+        self.assertGreater(count, 20)
 
     def test_small_axis_steps_keep_their_decimals(self) -> None:
         (bars, *_), (line, *_) = _drawn(_body([0.003]), _body([0.0002, 0.001], kind="line"))
