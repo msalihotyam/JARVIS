@@ -3,9 +3,9 @@
 answer() gives the reply text, or None: the turn then goes to the brain as today. None is always the safe result, so
 a phrase is answered only when it stands in the closed list below AND router_tr gives it the same L0 intent. A phrase
 that can point back into the talk ("hangi gün", "tarih ne", "saati söyler misin", "peki saat kaç") or can carry a
-consent ("tamam teşekkürler") is left out on purpose. The raw text is checked first and the spelling is compared as
-written: router_tr.normalize drops a flag, a currency sign, accents and apostrophes, and with them the difference
-between "saat kaç oldu" and "saat kaç öldü". Pure: no I/O, no clock read, no log; nothing raises.
+consent ("tamam teşekkürler", "eyvallah") is left out on purpose. The raw text is checked first and the spelling is
+compared as written: router_tr.normalize drops a flag, a currency sign, accents and apostrophes, and with them the
+difference between "saat kaç oldu" and "saat kaç öldü". Pure: no I/O, no clock read, no log; nothing raises.
 """
 from __future__ import annotations
 
@@ -48,8 +48,8 @@ _ASKED = {
 _SAID = {
     "thanks": {
         "Rica ederim!": ("teşekkürler", "teşekkür ederim", "çok teşekkürler", "çok teşekkür ederim", "sağol", "sağ ol",
-                         "çok sağol", "çok sağ ol", "sağolun", "sağ olun", "sağolasın", "sağ olasın", "eyvallah",
-                         "tşk", "eline sağlık"),
+                         "çok sağol", "çok sağ ol", "sağolun", "sağ olun", "sağolasın", "sağ olasın", "tşk",
+                         "eline sağlık"),
     },
     "greet": {
         "Merhaba!" + _HELP: ("merhaba", "merhabalar", "selam", "selamlar", "slm", "mrb", "hey", "hey jarvis"),

@@ -1,5 +1,6 @@
 """E1LOCAL1: jarvis.brain_local, the fixed answers without a model turn. Every clock value here is a constant."""
 import ast
+import builtins
 import json
 import unittest
 from datetime import datetime, timezone
@@ -91,6 +92,12 @@ class NegativeTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(router_tr.route(text).lane, "L0")
                 self.assertIsNone(ask(text))
+
+    def test_neg_eyvallah_is_none(self):
+        # it also means "all right, so be it": a yes to a question of JARVIS
+        self.none("Eyvallah.", "eyvallah", "Eyvallah, jarvis", "EYVALLAH", "jarvis eyvallah", "eyvallah!",
+                  "eyvallah \U0001f64f", "eyvallah teşekkürler", "sağol eyvallah", "tamam eyvallah")
+        self.assertEqual(router_tr.route("eyvallah")[:2], ("L0", "thanks"))  # only the closed list keeps it out
 
     def test_neg_other_text_is_none(self):
         self.none("", "   ", "?!", "jarvis", "lütfen", "yarın günlerden ne", "dün ayın kaçıydı", "saat kaçta",
@@ -274,6 +281,20 @@ class AnswerTests(unittest.TestCase):
         self.assertEqual(names, {"__future__", "math", "unicodedata", "datetime", "jarvis"})
         attributes = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         self.assertFalse(attributes & {"now", "today", "utcnow", "fromtimestamp"})
+        self.assertEqual(self.other_builtins(tree), set())
+
+    @staticmethod
+    def other_builtins(tree):
+        """The builtins named in tree beyond a closed list of harmless ones: print and open, but eval too."""
+        harmless = {"str", "int", "float", "tuple", "dict", "frozenset", "len", "map", "type", "Exception"}
+        return {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and hasattr(builtins, n.id)} - harmless
+
+    def test_neg_impure_builtin_is_seen(self):
+        source = Path(bl.__file__).read_text(encoding="utf-8")
+        for name in ("print", "open", "input", "eval", "exec", "__import__", "getattr"):
+            for line in (f"{name}('x')", f"f = {name}"):
+                with self.subTest(line=line):
+                    self.assertEqual(self.other_builtins(ast.parse(f"{source}\n{line}\n")), {name})
 
 
 if __name__ == "__main__":
