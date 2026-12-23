@@ -26,6 +26,7 @@ from PySide6.QtTest import QSignalSpy  # noqa: E402
 
 FX = QML_DIR / "components" / "WindowPowerFx.qml"
 CAP = 0.58          # click -> minimize (DFWIN: the 520 ms power down + the 60 ms safety margin)
+NEVER = 1e18        # a deadline (ms since 1970) that no clock reaches
 
 
 def items(node):
@@ -45,26 +46,50 @@ def record_call(fx, sender=None, signal: str = "minimizeNow()") -> list:
     return at_call
 
 
-def record_end(fx, calls: list) -> list:
+def record_end(fx, calls: list) -> tuple[list, list]:
     """``calls`` as they stood in the very emit that ended each power run - the timeline's finished()
     or the safety's triggered(): a call that comes any later is not in it. Connect it before the run
     starts. Which of the two ends a run is not told: after a long stall the safety may be first. The
-    third way, the real-time deadline of slow frames, emits neither, so it is disarmed here."""
+    third way, the real-time deadline of slow frames, emits neither, so it is put off for good here;
+    it stays armed (due > 0), as settle() finds it in a real run.
+
+    Second list: what happened to the limit of the run, in order - the safety's "start" and "stop",
+    each new "interval" (it starts a running Timer over) and each arming of the deadline ("due")."""
     at_end: list = []
+    limit: list = []
     for name, signal in (("windowPowerRun", "finished()"), ("windowPowerSafety", "triggered()")):
         QObject.connect(fx.findChild(QObject, name), SIGNAL(signal), lambda: at_end.append(list(calls)))
+    safety = fx.findChild(QObject, "windowPowerSafety")
+    QObject.connect(safety, SIGNAL("runningChanged()"),
+                    lambda: limit.append("start" if safety.property("running") else "stop"))
+    QObject.connect(safety, SIGNAL("intervalChanged()"), lambda: limit.append("interval"))
 
-    def disarm() -> None:
-        if fx.property("phase") == "down" and fx.property("due") > 0:
-            fx.setProperty("due", 0.0)
+    def put_off() -> None:
+        if fx.property("phase") == "down" and 0 < fx.property("due") < NEVER:
+            limit.append("due")
+            fx.setProperty("due", NEVER)
 
-    QObject.connect(fx, SIGNAL("dueChanged()"), disarm)
-    return at_end
+    QObject.connect(fx, SIGNAL("dueChanged()"), put_off)
+    return at_end, limit
 
 
-def assert_safety_limit(test: unittest.TestCase, fx) -> None:
-    """The cap on a power down: the safety Timer, the effect + 60 ms."""
+def assert_safety_limit(test: unittest.TestCase, fx, limit: list) -> None:
+    """The cap on a power down, right after its request: the safety Timer, the effect + 60 ms,
+    already running."""
     test.assertEqual(round(CAP * 1000), fx.findChild(QObject, "windowPowerSafety").property("interval"))
+    test.assertEqual(["start", "due"], limit)
+
+
+def assert_limit_kept(test: unittest.TestCase, limit: list) -> None:
+    """After the run: its limit was set once, with the request, and never moved until the end."""
+    test.assertEqual(["start", "due", "stop"], limit)
+
+
+def settle_past_the_deadline(fx) -> None:
+    """The deadline's way to end a run (a frame drawn after it calls settle()), as one direct call:
+    no event is handled in between, so what is recorded after it was done before settle() returned."""
+    fx.setProperty("due", 1.0)          # armed, long past
+    fx.settle()
 
 
 class WindowPowerFxTests(UiTestCase):
@@ -103,16 +128,17 @@ class WindowPowerFxTests(UiTestCase):
         _bridge, root, fx, spy = self.window()
         control = self.minimize_control(root)
         at_call = record_call(fx)
-        at_end = record_end(fx, at_call)
+        at_end, limit = record_end(fx, at_call)
         tap(root, control)
         self.assertEqual(("down", True, False, 1), (fx.property("phase"), fx.isVisible(), fx.isEnabled(), fx.property("plays")))
         self.assertEqual(0, spy.count())                                          # not before the effect
-        assert_safety_limit(self, fx)
+        assert_safety_limit(self, fx, limit)
         tap(root, control)                                                        # a second click while it runs
         self.assertTrue(wait_until(lambda: spy.count() >= 1, CHECK_FLOOR_MS))
         # The effect ran first: the power-down timeline at its end, the room fully dark, the band shrunk into the core.
         self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)
         self.assertEqual([at_call], at_end)                                       # in the emit that ended the run, not later
+        assert_limit_kept(self, limit)
         self.assertEqual("Minimized", root.visibility().name)
         pump(700)
         self.assertEqual(1, spy.count())                                          # once, never again from the safety Timer
@@ -178,18 +204,27 @@ class WindowPowerFxTests(UiTestCase):
         run = fx.findChild(QObject, "windowPowerRun")
         self.assertIsNotNone(run)
         at_call = record_call(fx)
-        at_end = record_end(fx, at_call)
+        at_end, limit = record_end(fx, at_call)
         tap(root, self.minimize_control(root))
         run.setProperty("running", False)                                        # the window not drawn: the timeline stalls
-        assert_safety_limit(self, fx)
+        assert_safety_limit(self, fx, limit)
         self.assertTrue(wait_until(lambda: spy.count() >= 1, CHECK_FLOOR_MS))
         self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)              # the safety ends it whole
         self.assertEqual([at_call], at_end)                                       # in the safety's own trigger, not later
+        assert_limit_kept(self, limit)
         self.assertEqual("Minimized", root.visibility().name)
         self.restore(root)
         run.setProperty("running", False)
         self.assertLess(fx.property("contentOpacity"), 1.0)
         self.at_rest(fx)
+
+    def test_a_passed_deadline_minimizes_before_settle_returns(self) -> None:
+        _bridge, _root, fx, _spy = self.window()
+        at_call = record_call(fx)
+        fx.powerDown()
+        self.assertEqual([], at_call)
+        settle_past_the_deadline(fx)
+        self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)
 
 
 class WindowPowerFxSourceTests(unittest.TestCase):
