@@ -307,10 +307,43 @@ class PinnedRemoteTests(GateFixture):
         self.set_config()
         self.rec = Rec(self.offline)
 
+    # none takes a value or names a remote; --force is here so that a gate that forces reaches git and fails its tests
+    OFFLINE_FLAGS = frozenset(("--no-tags", "--no-follow-tags", "--no-recurse-submodules", "--force"))
+
     def offline(self, cwd, *args):
-        if args[0] in ("fetch", "push", "ls-remote"):  # whatever target was asked for: no test can reach a network
-            args = (*args[:-2], str(self.remote), args[-1])
+        """git with the temp remote in place of the target; a shape where git could read another one never runs."""
+        if args[0].startswith("-"):  # "-c x=y fetch ..." would hide the verb
+            raise AssertionError(f"offline: option before the verb: {args}")
+        if args[0] in ("fetch", "push", "ls-remote"):  # exactly: verb, known flags without a value, target, one ref
+            *flags, target, ref = args[1:] if len(args) > 2 else ("", "", "-")
+            if not self.OFFLINE_FLAGS.issuperset(flags) or target not in (URL, str(self.remote)) or ref.startswith("-"):
+                raise AssertionError(f"offline: not a call with one swappable target: {args}")
+            args = (args[0], *flags, str(self.remote), ref)
         return self.g(cwd, *args)
+
+    # an extra argument moves the target away from the place offline() swaps: git would contact the real URL
+    def test_neg_offline_refuses_any_other_network_shape_before_git(self):
+        ran, tmp, ref = [], str(self.remote), "refs/heads/main"
+        self.g = lambda cwd, *args: ran.append(args) or (0, "")
+        for verb in ("fetch", "push", "ls-remote"):
+            for rest in ((URL, ref, "refs/heads/dev"), (URL, URL, ref), (URL, tmp, ref), (tmp, URL, ref),
+                         ("--no-tags", URL, ref, ref), (URL, "--no-tags", tmp, ref), ("", URL, ref),
+                         (URL, ref, "--no-tags"), (URL, "--no-tags"), ("--repo=" + URL, tmp, ref),
+                         ("--repo", URL, tmp, ref), ("--upload-pack", URL, ref), ("--multiple", URL, ref),
+                         ("-q", URL, ref), (OTHER, ref), ("origin", ref), (URL,), (ref,), ()):
+                with self.subTest(verb=verb, rest=rest):
+                    with self.assertRaisesRegex(AssertionError, "^offline: not a call with one swappable target"):
+                        self.offline(self.repo, verb, *rest)
+                    self.assertEqual(ran, [])
+            with self.subTest(verb=verb, rest="option before the verb"):
+                with self.assertRaisesRegex(AssertionError, "^offline: option before the verb"):
+                    self.offline(self.repo, "-c", "x.y=z", verb, URL, ref)
+                self.assertEqual(ran, [])
+            for flags in ((), ("--no-tags",), ("--no-follow-tags", "--no-recurse-submodules")):
+                for target in (URL, tmp):
+                    with self.subTest(verb=verb, flags=flags, target=target):
+                        self.offline(self.repo, verb, *flags, target, ref)
+                        self.assertEqual(ran.pop(), (verb, *flags, tmp, ref))
 
     def set_config(self, extra="", *, origin=f"url = {URL}\n"):
         text = self.plain + (f'[remote "origin"]\n{origin}' if origin else "") + extra
