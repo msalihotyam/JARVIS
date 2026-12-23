@@ -124,6 +124,7 @@ class RefusalTests(ModelCase):
         for text in ("", "Here is the plan", fenced, "{} trailing", "[]", "null", '"x"', "[" * 200_000):
             with self.subTest(text=text[:20]):
                 self.assertCode(self.ask(FakeRunner(reply(text))), "non_json_answer")
+                self.assertCode(self.propose(FakeRunner(reply(text))), "non_json_answer")
 
     def test_timeout_is_a_typed_failure(self):
         # the child would finish on its own later, so a lost deadline fails here instead of hanging

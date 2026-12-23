@@ -92,24 +92,32 @@ def _pairs(argv):
     pairs = dict(zip(argv[0::2], argv[1::2]))
     if set(pairs) != _FLAGS or any(not v or "\x00" in v for v in pairs.values()):
         return None
-    if not pairs["--report"].endswith(".json"):
-        return None
+    if not pairs["--report"].endswith(".json") or not Path(pairs["--report"]).name:
+        return None  # a bare share (\\host\x.json) has no file name
     if len({os.path.normcase(os.path.realpath(v)) for v in pairs.values()}) != 3:
         return None  # the report must never replace the ledger or the request
     return pairs
 
 
 def _write_report(path, end, answer):
-    """The report as ASCII JSON, written whole (temp file then replace)."""
+    """The report as ASCII JSON, written whole: a new file of our own beside it, then replace.
+    A guessable temp name could be the ledger."""
     body = {"end": end, "reply": answer.reply, "examples": [asdict(e) for e in answer.examples],
             "brief_hash": answer.brief_hash}
-    target = Path(path)
-    tmp = target.with_name(target.name + ".tmp")
+    tmp = None
     try:
-        tmp.write_bytes(json.dumps(body, ensure_ascii=True).encode("ascii"))
-        os.replace(tmp, target)
+        raw = json.dumps(body, ensure_ascii=True).encode("ascii")
+        handle, tmp = tempfile.mkstemp(prefix="report-", suffix=".tmp", dir=Path(path).parent)
+        with open(handle, "wb") as f:
+            f.write(raw)
+        os.replace(tmp, path)
         return True
     except (OSError, ValueError, TypeError):
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass  # the parent removes the whole folder
         return False
 
 
@@ -134,14 +142,17 @@ def _work(pairs, propose, plan_model, now):
         # Without a planner a confirmed run would wait in planning with nobody to take it on.
         return "no_model", Answer(None)
     db = Path(pairs["--db"])
-    if not db.is_file() or not db.stat().st_size:
+    if not db.is_file():
         return "no_db", Answer(None)  # never create a ledger
     from jarvis.core import AgentCore
     from jarvis.memory import SQLiteMemoryStore
     from jarvis.registry import ToolRegistry
 
-    core = AgentCore(ToolRegistry(), SQLiteMemoryStore(db))
-    return "answered", _turn(core, request, propose, plan_model, now())
+    with open(db, "rb") as held:  # on Windows nobody can remove or rename the ledger while it is open
+        if not os.fstat(held.fileno()).st_size:
+            return "no_db", Answer(None)
+        core = AgentCore(ToolRegistry(), SQLiteMemoryStore(db))
+        return "answered", _turn(core, request, propose, plan_model, now())
 
 
 def _open_state(core, request):
@@ -200,8 +211,8 @@ def _read_report(path):
             clarify.ProjectBrief(), {"acceptance_examples": got["examples"]}).acceptance_examples
     except ValueError:
         return bad
-    if bool(examples) != (brief_hash is not None):
-        return bad  # a read-back always has examples, and only a read-back has them
+    if bool(examples) != (brief_hash is not None) or brief_hash is not None and reply is None:
+        return bad  # a read-back always has text and examples, and only a read-back has examples
     return Answer(reply, tuple(examples), brief_hash)
 
 
@@ -217,6 +228,7 @@ class ContractDialog:
         self._db, self._work_dir, self._boot, self._command = db, work_dir, boot_id, command
         self._timeout, self._launch, self._clock, self._sleep = timeout_s, launch, clock, sleep
         self._lock = threading.Lock()
+        self._left = []  # private folders that were still held when their turn ended
         self._kept = {}  # conversation id -> (idea without its first "evet", brief hash last shown)
 
     def turn(self, conversation_id, text, turn):
@@ -247,6 +259,9 @@ class ContractDialog:
             self._lock.release()
 
     def _run(self, request):
+        left, self._left = self._left, []
+        for old in left:
+            self._remove(old, tries=1)
         try:
             folder = tempfile.mkdtemp(prefix="dialog-", dir=os.fspath(self._work_dir))
         except (OSError, TypeError, ValueError):
@@ -279,10 +294,12 @@ class ContractDialog:
             return Refusal("timeout", "the child was stopped")
         return got
 
-    def _remove(self, folder):
-        """The folder holds the user's text. A child just killed can hold a file for a moment."""
-        for _ in range(40):
+    def _remove(self, folder, tries=40):
+        """The folder holds the user's text. A child just killed can hold a file for a moment; one
+        still held after that is tried again at the next turn."""
+        for _ in range(tries):
             shutil.rmtree(folder, ignore_errors=True)
             if not os.path.lexists(folder):
                 return
             self._sleep(_POLL_S)
+        self._left.append(folder)

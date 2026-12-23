@@ -321,6 +321,17 @@ class ParentTests(Case):
         self.assertEqual(dialog.turn(CONV, IDEA, 1), cd.Answer(clarify.CONFIRM_PROMPT))
         self.assertEqual(self.proc.closed, 1)
 
+    def test_a_late_child_keeps_the_end_it_reported(self):
+        for end in ("failed", "no_model", "no_db", "bad_request", "bad_report"):
+            def launch(argv, end=end):
+                Path(argv[-1]).write_text(json.dumps(
+                    {"end": end, "reply": None, "examples": [], "brief_hash": None}), "ascii")
+                return Proc(alive=True)
+
+            ticks = iter((0.0, 5.0))
+            with self.subTest(end):  # "bad_report" is no end a child may write, so it is malformed
+                self.refused(end, self.make(launch=launch, timeout_s=5, clock=lambda t=ticks: next(t)))
+
     def test_the_child_is_closed_and_the_folder_removed_on_any_error(self):
         for error in (OSError("C:/secret"), KeyboardInterrupt()):
             proc = Proc()
@@ -344,6 +355,11 @@ class ParentTests(Case):
             rmtree.side_effect = None
             self.assertEqual(dialog.turn(CONV, "selam", 2), cd.Answer(None))
             self.assertEqual(len(slept), 42)
+            self.assertEqual(len(list(self.work.iterdir())), 1)
+            dialog.turn(CONV, "selam", 3)  # still held: the older one costs one try, not forty
+            self.assertEqual((len(slept), len(list(self.work.iterdir()))), (83, 2))
+        self.assertEqual(dialog.turn(CONV, "selam", 4), cd.Answer(None))
+        self.assertEqual((len(slept), list(self.work.iterdir()), dialog._left), (83, [], []))
 
     def test_a_malformed_report_is_refused(self):
         shown = [{"text": "t", "check": "c", "manual": False}]
@@ -357,7 +373,7 @@ class ParentTests(Case):
             "not json": b"{", "not utf-8": b"\xff", "deep": b"[" * 100_000, "list": b"[]",
             "too long": json.dumps(good).encode() + b" " * cd.REPORT_CAP,
             **{f"{i}": json.dumps({**good, **change}).encode() for i, change in enumerate((
-                {"more": 1}, {"end": "done"}, {"end": []}, {"reply": 7}, {"brief_hash": 7},
+                {"more": 1}, {"end": "done"}, {"end": []}, {"reply": 7}, {"reply": None}, {"brief_hash": 7},
                 {"brief_hash": "A" * 64}, {"brief_hash": HASH + "\n"}, {"brief_hash": None}, {"examples": []},
                 {"examples": None}, {"examples": [{"text": 7}]}, {"examples": shown * 21}))},
         }.items():
@@ -396,7 +412,10 @@ class ChildTests(Case):
                      self.argv(**{"--db": ""}), self.argv(**{"--db": "a\x00b"}),
                      self.argv(**{"--report": self.dir / "report.txt"}),
                      self.argv(**{"--request": self.out}), self.argv(**{"--db": self.out}),
-                     self.argv(**{"--request": link})):
+                     self.argv(**{"--request": link}),
+                     *(self.argv(**{"--report": v}) for v in (
+                         r"\\localhost\share.json", "//localhost/share.json",
+                         r"\\?\UNC\localhost\share.json"))):
             with self.subTest(argv=argv):
                 self.assertEqual(cd.main(argv, propose=lambda *_: None, plan_model=lambda _c: None), 2)
         self.assertEqual((sorted(p.name for p in self.dir.iterdir()), self.db.read_bytes()), before)
@@ -428,6 +447,43 @@ class ChildTests(Case):
                 self.assertEqual(self.end(argv=self.argv(**{"--db": db})), "no_db")
         self.assertFalse((self.dir / "missing.db").exists())
         self.assertEqual(empty.stat().st_size, 0)
+
+    def test_the_report_never_replaces_the_ledger(self):
+        (self.dir / "sub").mkdir()
+        for name in ("report.json.tmp", "REPORT.JSON.TMP", "./report.json.tmp", "sub/../report.json.tmp",
+                     "report.tmp"):
+            for asked in (True, False):
+                with self.subTest(name, asked=asked):
+                    db = self.dir / Path(name).name
+                    SQLiteMemoryStore(db)
+                    before = db.read_bytes()
+                    self.ask.unlink(missing_ok=True)
+                    if asked:
+                        self.ask.write_bytes(json.dumps(self.good).encode())
+                    argv = self.argv(**{"--db": f"{self.dir}/{name}"})
+                    self.assertEqual(cd.main(argv, propose=print, plan_model=print), 0 if asked else 1)
+                    self.assertEqual(json.loads(self.out.read_bytes())["end"], "answered" if asked else "bad_request")
+                    self.assertEqual(db.read_bytes(), before)
+                    self.assertEqual(list(self.dir.glob("report-*")), [])
+                    self.out.unlink()
+                    db.unlink()
+
+    def test_a_failed_report_leaves_no_temp_file(self):
+        self.ask.write_bytes(json.dumps(self.good).encode())
+        self.out.mkdir()  # cannot be replaced by a file
+        self.assertEqual(cd.main(self.argv(), propose=print, plan_model=print), 1)
+        self.assertEqual(list(self.dir.glob("report-*")), [])
+
+    @unittest.skipUnless(os.name == "nt", "an open file blocks its removal on Windows only")
+    def test_the_ledger_cannot_vanish_while_it_is_opened(self):
+        def opened(db):
+            self.assertRaises(PermissionError, os.unlink, db)
+            self.assertRaises(PermissionError, os.rename, db, self.dir / "moved.db")
+            return SQLiteMemoryStore(db)
+
+        with mock.patch("jarvis.memory.SQLiteMemoryStore", side_effect=opened) as store:
+            self.assertEqual(self.end(), "answered")
+        store.assert_called_once()
 
     def test_a_broken_ledger_ends_failed(self):
         with mock.patch("jarvis.memory.SQLiteMemoryStore", side_effect=RuntimeError("C:/secret")):
