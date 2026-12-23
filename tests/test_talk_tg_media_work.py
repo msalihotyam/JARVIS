@@ -1,4 +1,5 @@
 """TGMEDIAWORK1B: the phone media worker; temp dirs, a fake Telegram client and a fake transcriber only."""
+import contextlib
 import dataclasses
 import inspect
 import itertools
@@ -918,6 +919,40 @@ class StopMoveRefusedTest(Base):
         self.assertIs(self.w.stopped(1), True)
         self.assertEqual(real.get(1).state, "failed")
         self.assertEqual(ends, [(1, False)])
+
+
+class NoticeMarkHeldTest(Base):
+    """PPTG1: after a refused move the notice mark is removed only while its folder is held."""
+
+    def refuse(self, held):
+        real, test = self.q, self
+
+        class Refusing:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def move(self, uid, state, **kw):
+                if state != "failed":
+                    return real.move(uid, state, **kw)
+                test.marks = test.left(*work.NOTICE_DIR)  # the mark was written before the move
+                if not held:
+                    test.w._held = lambda folder: contextlib.nullcontext(False)  # swapped after the mark
+                return None
+
+        self.q = Refusing()
+        self.w = self.worker(Client(get=telegram_client.Refused("stopped")))
+        real.put(1, photo(1))
+        self.assertTrue(self.w.step())
+        self.assertEqual(len(self.marks), 1)
+        self.assertEqual(self.w.counts["move_refused"], 1)
+        self.assertEqual(self.lines, [])
+        return self.left(*work.NOTICE_DIR)
+
+    def test_notice_mark_kept_when_folder_not_held(self):
+        self.assertEqual(self.refuse(held=False), self.marks)
+
+    def test_notice_mark_removed_when_folder_is_held(self):
+        self.assertEqual(self.refuse(held=True), [])
 
 
 if __name__ == "__main__":

@@ -35,6 +35,9 @@ _CHAT_LIMIT = 2**53
 _MAX_DIGITS = 9  # an attempt number suffix "#<n>" has at most this many digits
 _FIXED = {"refused": tb.REFUSED_TEXT, "failed": tb.FAILED_TEXT}
 _WORD_CAP = 40  # FAILSHOW1: a failed reply's word from words(key) is used only up to this length
+# PPTG1: the window's own failure words; the first line of a failed reply's word must be one of them.
+_WORDS = frozenset(("meşgul", "zaman aşımı", "beyin hatası", "Dora kapısı", "boş yanıt", "okunamadı",
+                    "çok adım sürdü, sonuç çıkmadı", "tur bütçesi doldu", "bilinmeyen hata"))
 
 
 @dataclass(frozen=True)
@@ -210,7 +213,8 @@ def _copy(line, run):
     text = _FIXED.get(line.kind, line.text)
     if line.kind == "failed" and callable(run.words):  # FAILSHOW1: the window's short word for the kept code
         word = _call(lambda: run.words(line.key))
-        text = word if type(word) is str and 0 < len(word) <= _WORD_CAP else text
+        if type(word) is str and len(word) <= _WORD_CAP and word.partition("\n")[0] in _WORDS:
+            text = word  # PPTG1: an unknown word keeps FAILED_TEXT
     plain = _requests(text, line.key, run.chat_id, run.redact)
     if line.kind != "reply" or type(text) is not str or not callable(run.names) or not plain or _held(plain):
         return plain
@@ -343,16 +347,17 @@ def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None
     return StepResult(tuple(outcomes), skipped, notice, len(order) - done)
 
 
-def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None):
-    """The only way to try a reply again: a numbered new attempt, same order as step()."""
-    return _guarded(_resend, key, reply_lines, delivery_log, client, clock, settings, redact, names)
+def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None):
+    """The only way to try a reply again: a numbered new attempt, same order and words as step()."""
+    return _guarded(_resend, key, reply_lines, delivery_log, client, clock, settings, redact, names, words)
 
 
-def _resend(key, reply_lines, delivery_log, client, clock, settings, redact, names=None):
+def _resend(key, reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, _ = got
+    run.words = words
     if type(key) is not str or key not in replies:
         return Refusal("no_such_reply")
     n = max(_numbers(key, keys), default=0) + 1

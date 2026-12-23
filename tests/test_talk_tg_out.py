@@ -7,6 +7,7 @@ from unittest import mock
 
 from jarvis import talk_boundary as tb
 from jarvis import talk_tg_out as out
+from jarvis.face import local_service
 from jarvis.talk_redact import FIXED_LINE, redact
 from jarvis.telegram_client import Failed, Ok, Refused
 from tests.adversarial import HOSTILE_TEXT
@@ -432,6 +433,44 @@ class GuardRefusedCopyTest(unittest.TestCase):
         self.assertEqual(len(texts), 3)
         self.assertNotIn(out.GUARD_LINE, texts)
         self.assertEqual(" ".join(texts[1:]).split().count("uzun"), 1000)  # chunks carry only "(i/n)" marks
+
+
+class KnownWordTest(unittest.TestCase):
+    """PPTG1: a failed reply's word goes out only when its first line is one of the window's own words."""
+
+    def sent(self, word, send=None):
+        log, client, _ = ports()
+        lines = [reply(1, "ham hata", kind="failed")]
+        if send is None:
+            out.step(lines, log, client, Clock(), S, redact=clean, words=lambda key: word)
+        else:
+            send(lines, log, client)
+        return [c[1]["text"] for c in client.calls]
+
+    def test_unknown_word_is_not_sent(self):
+        for word in ("gizli", "Traceback C:", "meşgul gizli", "MEŞGUL", " meşgul", "meşgul ", "mes\u0327gul",
+                     "\nmeşgul", "gizli\nmeşgul", "meşgul\rgizli", "meşgul\u2028gizli", "meşgul\x00",
+                     "meşgul\n" + "x" * (out._WORD_CAP - 6)):  # last: a known word, one char over the cap
+            with self.subTest(word=word):
+                self.assertEqual(self.sent(word), [tb.FAILED_TEXT])
+
+    def test_every_window_word_is_still_sent(self):
+        codes = [*local_service.FAIL_WORDS, "no-such-code"]
+        self.assertEqual({local_service.fail_word(c) for c in codes}, set(out._WORDS))  # the two lists never drift
+        for code in codes:
+            with self.subTest(code=code):
+                text = local_service.fail_text(code)
+                self.assertEqual(self.sent(text), [text])
+
+    def test_resend_passes_words(self):
+        def again(**kw):
+            return lambda lines, log, client: out.resend("reply:r1", lines, log, client, Clock(), S,
+                                                         redact=clean, **kw)
+        asked = []
+        self.assertEqual(self.sent(None, again(words=lambda key: asked.append(key) or "meşgul")), ["meşgul"])
+        self.assertEqual(asked, ["reply:r1"])
+        self.assertEqual(self.sent(None, again(words=lambda key: "gizli")), [tb.FAILED_TEXT])
+        self.assertEqual(self.sent(None, again()), [tb.FAILED_TEXT])  # no words: as before
 
 
 if __name__ == "__main__":

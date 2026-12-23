@@ -618,7 +618,9 @@ class Worker:
             marked = self._mark(mark)
             if getattr(self._q.move(entry.update_id, "failed", reason=reason), "state", None) != "failed":
                 if marked:
-                    _remove(mark)
+                    with self._held(mark.parent) as held:
+                        if held:  # a folder swapped since the mark is not removed through
+                            _remove(mark)
                 self.counts["move_refused"] += 1
                 return None
         if path is not None:
