@@ -56,7 +56,7 @@ stderr: jarvis/n6_takeover.py reads the stored stdout and takes only verdict and
 N6E8PEND1: a counted slice without a pair is looked up with the row writer's own function (jarvis/n6_shadow.py
 conveyor_verdict) over --lanes and --events FILE (no default; the conveyor's events.jsonl, with backlog.json and
 autopilot.json beside it). Still before its last review it is waiting: not counted, no refusal, named in an INFO line on
-stderr, for at most ``MAX_WAIT`` after its last N6 run ended. Handed over (a REBASE event), the trail is followed to its
+stderr, for at most ``MAX_WAIT`` after its last N6 run ended. Handed over (a REBASE event, or the event pair of a prescreen fix), the trail is followed to its
 end whatever state the lanes on it are in, and the last heir alone decides: its pair covers the slice and counts once, or the
 slice waits with it. An heir on the way covers nothing; the n6 rows of all heirs are read for false PASSes and security too.
 An unclear trail (two heirs of one lane, a circle, more than ``MAX_HANDOVERS`` steps) refuses, also for a slice with a pair.
@@ -595,7 +595,8 @@ def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tupl
     names every heir). Then the last lane stands by the row writer's own rule. "waiting": it runs, or a check of its chain
     has no report yet; "ended": no row comes any more, it should be there, or no check is known to be due; "unknown": not
     in the lane file. Files that cannot be read raise ``GateError``."""
-    from jarvis.n6_shadow import chain_index, conveyor_verdict, load, src_lanes  # here for the reason given in _recount
+    from jarvis.n6_shadow import (chain_index, conveyor_verdict, load, review_lanes, src_lanes,
+                                  with_handovers)  # here for the reason given in _recount
 
     def read(path: Path) -> str:  # load() asks for the files of one root; here they are named one by one
         if path.parent.name == "reports":
@@ -630,14 +631,14 @@ def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tupl
                or check == "declared chain" and not begun.get(last, set()).issuperset(snap.declared.get(last) or ()))
         return trail, "waiting" if verdict == "excluded" and due else "ended"
 
-    heirs: dict[str, dict[str, None]] = {}  # lane -> the REBASE lanes that took its work
+    heirs: dict[str, dict[str, None]] = {}  # lane -> the REBASE or prescreen fix lanes that took its work
     named: dict[str, set[str]] = {}  # lane -> its chained checks, as chain_index names them while they are pending
     begun: dict[str, set[str]] = {}  # lane -> the steps of its chain that were started
     carried: dict[str, list[str]] = {}  # INT -> the lanes whose work it carries
     try:
         snap = load("", read=read)
         chains = chain_index(snap)
-        for event in snap.events:  # chain_index drops a handover behind a blocked check and keeps one heir only
+        for event in with_handovers(snap.events):  # chain_index drops a handover behind a blocked check and keeps one heir only
             step, child = event.get("step"), str(event.get("id"))
             if event.get("event") != "chain" or type(step) is not str:
                 continue
@@ -650,6 +651,9 @@ def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tupl
                 begun.setdefault(member, set()).add("INT" if landing else step)
             if step.startswith("INT"):
                 carried[child] = list(members)
+        for (lane, step), (_, child) in review_lanes(snap).items():  # queued by hand: no chain event names it
+            named.setdefault(lane, set()).add(child)
+            begun.setdefault(lane, set()).add(step)
         return {lane: follow(lane) for lane in counted}
     except (OSError, ValueError, RecursionError) as error:  # any other fault is main's REFUSED
         raise GateError(str(error)) from None

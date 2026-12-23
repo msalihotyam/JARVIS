@@ -12,6 +12,7 @@ import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 from jarvis import n6_shadow
@@ -1056,6 +1057,7 @@ class TrainReadyTests(unittest.TestCase):
             got = pair(events, **{name: self.RED})
             self.assertEqual((got[0], got[1][0]), (handed, "block"), name)
         self.assertEqual(pair(events, CDX_R1={"finished": False}), [handed, ("excluded", "chained check CDX-R1 pending")])
+        del lanes["CDX-R1"]  # N6ROWS1: a review lane counts by its name, so the one that never began has no lane
         self.assertEqual(pair(events[:5]), [handed, ("excluded", "chained check declared chain pending")])
 
     def test_neg_own_int_waits_until_its_push(self) -> None:
@@ -1452,8 +1454,9 @@ class DeclaredChainTests(unittest.TestCase):
             self.assert_pending(self.judge(declared, events=events, lanes=passed), "refused chain")
         self.assert_blocked(self.judge(declared, events=(clrev, refused), lanes={"CLREV-L": self.RED}), "CLREV-L")
         landed = {"step": "TRAIN-LANDED", "src": "M,L", "id": "INT-TRAIN1"}
-        lanes = {"INT-TRAIN1": TrainReadyTests.GREEN, "CLREV-L": self.PASS, "CDX-L": self.PASS}
+        lanes = {"INT-TRAIN1": TrainReadyTests.GREEN}  # N6ROWS1: a review lane counts by its name, so there is none yet
         self.assert_pending(self.judge(declared, events=(refused, landed), lanes=lanes), "declared chain")
+        lanes = {**lanes, "CLREV-L": self.PASS, "CDX-L": self.PASS}
         self.assert_passes(self.judge(declared, events=(clrev, {"step": "CDX", "id": "CDX-L"}, refused, landed), lanes=lanes))
         got = self.judge(declared, events=(refused,), lanes={"L": self.RED})
         self.assertEqual((got[0], got[1][0], got[2][0]), ("agree", "block", "block"))
@@ -1526,9 +1529,11 @@ class WholeChainTests(unittest.TestCase):
         self.declared = ("CLREV", "CDX", "INT")
         clrev, cdx = self.review("CLREV"), self.review("CDX")
         for name, landing in self.landings().items():
-            for lost in ((clrev[0],), (cdx[0],), (clrev[0], cdx[0])):  # the lanes stay, only the ledger lost the line
+            for lost in ((clrev[0],), (cdx[0],), (clrev[0], cdx[0])):  # N6ROWS1: the lane is lost too; alone it counts by its name
                 with self.subTest(name, lost=len(lost)):
-                    moments = [m for m in (*clrev, *cdx, *landing) if m not in lost]
+                    gone = {event["id"] for event in lost}
+                    moments = [m for m in (*clrev, *cdx, *landing) if m not in lost
+                               and not (isinstance(m, tuple) and m[0] in gone)]
                     events = [m for m in moments if isinstance(m, dict)]
                     got = self.judge(*events, **dict(m for m in moments if isinstance(m, tuple)))
                     self.assert_pending(got, "declared chain")
@@ -1577,6 +1582,157 @@ class WholeChainTests(unittest.TestCase):
             self.walk(chain, *clrev, cdx[0], ("CDX-L", self.RED), end="block")
         self.walk(("CLREV", "CDX", "INT"), *clrev, *cdx, *parked, end="block")
         self.walk(("CLREV", "CDX", "INT"), *clrev, *cdx, self.step("INT", "INT-L"), ("INT-L", self.RED), end="block")
+
+
+class PrescreenAndHandQueuedTests(unittest.TestCase):
+    """N6ROWS1: the fix of a prescreen takes the slice over, and a review counts by its lane's name."""
+
+    QUEUED: dict[str, object] = {"event": "autofix_queued", "id": "L-PS", "route": "ön tarama"}
+    REFUSED: dict[str, object] = {"event": "chain_refused", "reason": "prescreen fix queued"}
+    FORM: dict[str, object] = {"event": "chain_refused", "reason": "report has a finding line"}
+    TO_FIX = ("excluded", ("excluded", "handed to L-PS"), ("unknown", "chained check handed to L-PS pending"))
+    AGREE = ("agree", ("pass", "lane finished PASS"), ("pass", "report, lane state and git head agree"))
+    RUNNING: dict[str, object] = {"finished": False}
+
+    def setUp(self) -> None:
+        self.other = TrainReadyTests("judge")  # its fixtures, not its tests
+        self.PASS, self.RED = self.other.PASS, self.other.RED
+        self.assert_pending, self.assert_blocked = self.other.assert_pending, self.other.assert_blocked
+        self.declared: tuple[str, ...] = ("CLREV", "CDX")
+
+    def judge(self, *events: dict[str, object], **children: dict[str, object]) -> tuple[str, object, object]:
+        self.other.declared = self.declared
+        return self.other.judge(*events, **children)
+
+    def test_neg_autofix_event_alone_is_no_handover(self) -> None:
+        self.assert_pending(self.judge(self.QUEUED), "declared chain")
+        self.assertEqual(list(n6_shadow.with_handovers([self.QUEUED])), [self.QUEUED])
+
+    def test_neg_refused_event_alone_is_no_handover(self) -> None:
+        self.assert_pending(self.judge(self.REFUSED), "refused chain")
+        self.assertEqual(list(n6_shadow.with_handovers([self.REFUSED])), [self.REFUSED])
+
+    def test_neg_an_odd_pair_is_no_handover(self) -> None:
+        first, then = {**self.QUEUED, "src": "L"}, {**self.REFUSED, "src": "L"}
+        odd: list[tuple[dict[str, object], dict[str, object]]] = [
+            (then, first), (first, {**then, "src": "M"}), (first, {**then, "reason": "gate failed"}),
+            (first, {**then, "event": "chain"}), ({**first, "event": "autofix"}, then),
+            ({**first, "route": "bulgu"}, then), ({k: v for k, v in first.items() if k != "route"}, then)]
+        odd += [({**first, "id": bad}, then) for bad in (None, 5, ["x"], "", "../x", "a b", "a,b", "x" * 65)]
+        odd += [({**first, "src": bad}, {**then, "src": bad}) for bad in (["L"], None, 7, "L,M", "../L")]
+        for pair in odd:
+            with self.subTest(str(pair)[:80]):
+                self.assertEqual(list(n6_shadow.with_handovers(pair)), list(pair))
+        # one pair is one handover: a second refusal needs its own fix
+        step = {"event": "chain", "step": "REBASE", "src": "L", "id": "L-PS", "prescreen": True}
+        self.assertEqual(list(n6_shadow.with_handovers([first, then, then])), [first, then, step, then])
+
+    def test_a_prescreen_pair_hands_the_slice_on(self) -> None:
+        late: dict[str, object] = {"step": "CDX", "id": "CDX-L"}
+        for declared in ((), ("CLREV", "CDX"), ("CLREV", "CDX", "INT")):
+            with self.subTest(declared):
+                self.declared = declared
+                self.assertEqual(self.judge(self.QUEUED, self.REFUSED), self.TO_FIX)
+                # a check asked for after the handover is no longer L's, by its event and by its name
+                self.assertEqual(self.judge(self.QUEUED, self.REFUSED, late, **{"CDX-L": self.RED}), self.TO_FIX)
+        self.assertEqual(self.judge(self.QUEUED, self.REFUSED, L=self.RED),
+                         self.judge(L=self.RED))  # contract 5: a blocked slice keeps its own row
+        self.assertEqual(self.judge(self.QUEUED, self.REFUSED, L=self.RED)[1][0], "block")
+
+    def test_hand_queued_review_decides_the_slice(self) -> None:
+        def both(cdx: dict[str, object]) -> dict[str, dict[str, object]]:
+            return {"CLREV-L": self.PASS, "CDX-L": cdx}
+        for events in ((self.FORM,), ()):
+            with self.subTest(events=len(events)):
+                self.assertEqual(self.judge(*events, **both(self.PASS)), self.AGREE)
+                self.assert_blocked(self.judge(*events, **both(self.RED)), "CDX-L")
+                self.assert_pending(self.judge(*events, **both(self.RUNNING)), "CDX-L")
+        self.assert_pending(self.judge(self.FORM, **{"CLREV-L": self.PASS}), "refused chain")
+        self.assert_pending(self.judge(**{"CLREV-L": self.PASS}), "declared chain")
+        clrev: dict[str, object] = {"step": "CLREV", "id": "CLREV-L"}  # one by event, one by hand
+        self.assertEqual(self.judge(clrev, self.FORM, **both(self.PASS)), self.AGREE)
+        # a refused chain that also declares a landing still waits for that landing
+        self.declared = ("CLREV", "CDX", "INT")
+        self.assert_pending(self.judge(self.FORM, **both(self.PASS)), "declared chain")
+        self.assert_pending(self.judge(self.FORM, **{"CLREV-L": self.PASS}), "refused chain")
+        # a refused chain that declares nothing has no step a review could stand for
+        self.declared = ()
+        self.assert_pending(self.judge(self.FORM, **both(self.PASS)), "refused chain")
+
+    def healed(self, *events: dict[str, object], **review: object) -> tuple[str, str]:
+        """The live shape of XLSXRULE1FIX: its review by hand blocked, and hours later heal() lent it
+        the PASS of CDX-L2, the review of the next fix. (verdict, conveyor reason) of L."""
+        sha, blocked = self.other.SHA, "STATUS: BLOCKED\r\nFINDINGS: 1\r\nF1 MAJOR a.py:1 wrong\r\n"
+        cdx = {**self.PASS, "healed_by": "CDX-L2", **review}
+        text = cdx.pop("report", blocked)
+        lanes = {"L": self.PASS, "L2": self.PASS, "CLREV-L": self.PASS, "CDX-L": cdx, "CDX-L2": self.PASS}
+        reports: dict[str, Any] = {**dict.fromkeys(lanes), "L": f"STATUS: PASS\nCOMMIT: {sha}\n", "CDX-L": text}
+        row = {"ts": "2026-12-23T14:20:00", "src": "L", "sha": sha}
+        snap = n6_shadow.Snapshot(lanes, tuple({**row, **e} for e in events), reports,
+                                  declared={"L": self.declared})
+        got = n6_shadow.compare("unused", clock=clock, read=mock.Mock(side_effect=AssertionError("read")),
+                                head=lambda _l: sha, snap=snap)
+        found = next(r for r in got["records"] if r["lane"] == "L")
+        return found["verdict"], found["conveyor"]["reason"]
+
+    def test_a_pass_lent_to_a_hand_queued_review_does_not_pass_the_slice(self) -> None:
+        for self.declared in (("CLREV", "CDX"), ("CLREV", "CDX", "INT")):
+            with self.subTest(self.declared):
+                self.assertEqual(self.healed(self.FORM), ("agree", "chained check CDX-L BLOCKED"))
+
+    def test_neg_only_a_lent_pass_over_a_blocking_report_blocks(self) -> None:
+        own = "STATUS: PASS\nFINDINGS: 0\n"
+        cases: tuple[dict[str, object], ...] = (
+            {"healed_by": "CDX-L"}, {"healed_by": None}, {"healed_by": 7}, {"healed_by": ["CDX-L2"]},
+            {"report": own}, {"report": None}, {"report": ""}, {"report": "STATUS: BLOCKED2\n"},
+            {"report": own + "STATUS: BLOCKED\n"})
+        for case in cases:
+            with self.subTest(str(case)):
+                self.assertEqual(self.healed(self.FORM, **case), ("agree", "lane finished PASS"))
+        self.assertEqual(self.healed(self.FORM, finished=False), ("excluded", "chained check CDX-L pending"))
+        # a review that a chain event names is read as before this slice
+        named: dict[str, object] = {"event": "chain", "step": "CDX", "id": "CDX-L"}
+        self.assertEqual(self.healed(named), ("agree", "lane finished PASS"))
+
+    def test_a_blocked_slice_does_not_wait_for_a_hand_queued_review(self) -> None:
+        alone = self.judge(L=self.RED)
+        self.assertEqual(alone[1][0], "block")
+        self.assertEqual(self.judge(L=self.RED, **{"CDX-L": self.RUNNING}), alone)
+
+    def test_rerun_review_replaces_the_first(self) -> None:
+        clrev: dict[str, dict[str, object]] = {"CLREV-L": self.PASS}
+        cdx: dict[str, object] = {"step": "CDX", "id": "CDX-L"}
+        for events in ((), (cdx,), (cdx, {**cdx, "id": "CDX-LR2"})):
+            for order in (("CDX-L", "CDX-LR2"), ("CDX-LR2", "CDX-L")):
+                with self.subTest(events=len(events), order=order):
+                    def run(first: dict[str, object], again: dict[str, object]) -> tuple[str, object, object]:
+                        lanes = {"CDX-L": first, "CDX-LR2": again}
+                        return self.judge(*events, **clrev, **{name: lanes[name] for name in order})
+                    self.assertEqual(run(self.RED, self.PASS), self.AGREE)
+                    self.assert_blocked(run(self.PASS, self.RED), "CDX-LR2")
+                    self.assert_pending(run(self.PASS, self.RUNNING), "CDX-LR2")
+        ten = {"CDX-LR10": self.RED, "CDX-LR9": self.PASS, "CDX-LR2": self.PASS}
+        self.assert_blocked(self.judge(**clrev, **ten), "CDX-LR10")  # a number, not a text
+        for name in ("CLREV-LR2", "CDX-LR0", "CDX-LR02", "CDX-LR12345", "CDX-LR", "CDX-LR2X"):
+            with self.subTest(name):  # no rerun: the first review still decides
+                self.assertEqual(self.judge(**clrev, **{"CDX-L": self.PASS, name: self.RED}), self.AGREE)
+
+    def test_neg_review_of_another_slice_with_a_longer_name_does_not_count(self) -> None:
+        clrev: dict[str, dict[str, object]] = {"CLREV-L": self.PASS}
+        for name in ("CDX-LX", "CDX-L-PS", "CDX-XL", "CDX-", "CDX", "cdx-L", "XCDX-L", "CDXL"):
+            with self.subTest(name):
+                self.assert_pending(self.judge(**clrev, **{name: self.PASS}), "declared chain")
+        # LR2 is a slice of its own: CDX-LR2 is its first review, not the second one of L
+        self.assert_pending(self.judge(**clrev, **{"CDX-LR2": self.PASS, "LR2": self.PASS}), "declared chain")
+        cases: tuple[tuple[dict[str, object], dict[str, tuple[str, ...] | None], object], ...] = (
+                ({"L": {}, "LR2": {}, "CDX-LR2": {}}, {}, {("LR2", "CDX"): (0, "CDX-LR2")}),
+                ({"L": {}, "CDX-LR2": {}}, {"LR2": ("CDX",)}, {("LR2", "CDX"): (0, "CDX-LR2")}),
+                ({"L": {}, "CDX-LR2": {}}, {}, {("L", "CDX"): (2, "CDX-LR2")}),
+                ({"CDX-ZR2": {}, "CDX-Z": {}, "INT-L": {}, "L": {}}, {}, {}))
+        for lanes, declared, want in cases:
+            with self.subTest(str(lanes)[:80]):
+                snap = n6_shadow.Snapshot(lanes, (), {}, declared=declared)
+                self.assertEqual(n6_shadow.review_lanes(snap), want)
 
 
 if __name__ == "__main__":

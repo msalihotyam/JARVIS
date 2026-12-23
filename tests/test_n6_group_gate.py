@@ -22,6 +22,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from jarvis import n6_shadow  # noqa: E402
 from jarvis.n6_kpi import (  # noqa: E402
     KpiRow, LimitedEvent, ensure_table, record, record_limited, record_slice_end)
 _SPEC = importlib.util.spec_from_file_location("n6_group_gate", ROOT / "scripts" / "n6_group_gate.py")
@@ -2342,6 +2343,71 @@ class E8PendingTests(unittest.TestCase):
         self.assertEqual((got["slices"], got["refused"], self.waiting), (10, [], []))
         got = self.reading([*kpi_rows(9), *pair], runs([*IDS[:9], "s10", "h2"]))  # the heir is an N6-run slice too
         self.assertEqual((got["slices"], got["refused"]), (10, []))
+
+    # N6ROWS1: the prescreen's hand-over and the checks that were queued by hand
+
+    SRC_PS = ({"event": "autofix_queued", "src": "s10", "id": "s10-PS", "route": "ön tarama"},
+              {"event": "chain_refused", "src": "s10", "reason": "prescreen fix queued"})
+
+    def indexed(self):
+        """What the chain index says of s10 on the same files."""
+        states = json.loads(self.lanes.read_text(encoding="utf-8"))
+        events = tuple(json.loads(line) for line in self.events.read_text(encoding="utf-8").split("\n") if line)
+        snap = n6_shadow.Snapshot(lanes=states, events=events, reports={}, declared={i: () for i in states})
+        return n6_shadow.chain_index(snap).get("s10")
+
+    def test_prescreen_fix_takes_the_slice_over_in_index_and_gate(self):
+        lanes = {"s10-PS": self.DONE}
+        pair = [dataclasses.replace(r, slice_id="s10-PS") for r in kpi_rows(1)]
+        for name, events in (("alone", self.SRC_PS), ("and on", (*self.SRC_PS, self.handed("s10-PS", "h2")))):
+            with self.subTest(name):
+                self.conveyor(*events, h2=self.DONE, **lanes)
+                self.assertIn("handed to s10-PS", str(self.indexed()))
+        self.conveyor(*self.SRC_PS, **lanes)
+        got = self.reading([*kpi_rows(10), *pair], runs(IDS[:11]))
+        self.assertEqual((got["slices"], got["refused"], self.waiting), (11, [], []))
+        got = self.reading([*kpi_rows(10), *pair], runs([*IDS[:11], "s10-PS"]))  # N6 ran both: one slice, once
+        self.assertEqual((got["slices"], got["refused"]), (11, []))
+        # the heir has no pair yet: still in work it waits, ended it is a gap
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+        self.conveyor(*self.SRC_PS, **{"s10-PS": {"status": "RUNNING"}})
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
+        # what is wrong with the heir is read as before
+        bad = [pair[0], dataclasses.replace(pair[1], security_incidents=1)]
+        self.conveyor(*self.SRC_PS, **lanes)
+        self.assertEqual(self.reading([*kpi_rows(10), *bad], runs(IDS[:11]))["security"], 1)
+
+    def test_neg_half_a_prescreen_pair_covers_nothing(self):
+        pair = [dataclasses.replace(r, slice_id="s10-PS") for r in kpi_rows(1)]
+        queued, refused = self.SRC_PS
+        for name, events in (("autofix alone", [queued]), ("refused alone", [refused]),
+                             ("another route", [{**queued, "route": "blok"}, refused]),
+                             ("another reason", [queued, {**refused, "reason": "no report"}]),
+                             ("another slice", [queued, {**refused, "src": "s11"}])):
+            with self.subTest(name):
+                self.conveyor(*events, **{"s10-PS": self.DONE})
+                got = self.reading([*kpi_rows(10), *pair], runs(IDS[:11]))
+                self.assertEqual((got["slices"], got["refused"], self.waiting), (10, [self.GAP + "s10"], []))
+                self.assertNotIn("handed to", str(self.indexed()))
+
+    def test_slice_waits_for_a_check_that_was_queued_by_hand(self):
+        def declared(*chain):
+            (self.tmp / "backlog.json").write_text(json.dumps({"slices": [
+                {"id": i, "chain": list(chain) if i == "s10" else []} for i in IDS[:20]]}), encoding="utf-8")
+        waits, gap = ([], ["s10"]), ([self.GAP + "s10"], [])
+        for name, chain, lanes, want in (
+                ("a running check", (), {"CLREV-s10": {"status": "RUNNING"}}, waits),
+                ("a check of a longer name", (), {"CLREV-s10X": {"status": "RUNNING"}}, gap),
+                ("the last run of a check", (), {"CDX-s10": self.DONE, "CDX-s10R2": {"status": "RUNNING"}}, waits),
+                ("an ended check", (), {"CLREV-s10": self.DONE}, gap),
+                ("one declared check is still to come", ("CLREV", "CDX"), {"CLREV-s10": self.DONE}, waits),
+                ("both are there", ("CLREV", "CDX"), {"CLREV-s10": self.DONE, "CDX-s10": self.DONE}, gap),
+                ("it ended with no verdict: nothing is to come", ("CLREV",),
+                 {"CLREV-s10": {"finished": True, "status": "GREEN"}}, gap)):
+            with self.subTest(name):
+                self.conveyor(**lanes)
+                declared(*chain)
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), want)
 
     def test_slice_waits_with_its_heir(self):
         self.conveyor(self.handed("s10", "h1"), self.review("h1"), h1=self.DONE)

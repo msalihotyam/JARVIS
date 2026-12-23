@@ -108,10 +108,14 @@ def branch_tip(n6: N6, root: Path, lane: str, *,
     """
     if not _LANE.fullmatch(lane) or lane.endswith(".lock"):
         return None  # no such branch can be read as one plain file under refs/heads
+    return _ref_tip(n6, root, f"refs/heads/worktree-{lane}", packed)
+
+
+def _ref_tip(n6: N6, root: Path, name: str, packed: Callable[[], str] | None) -> str | None:
+    """The sha of one full ref name, by the rules of ``branch_tip``; the caller checked the name."""
     git_dir = _git_dir(root)
-    name = f"refs/heads/worktree-{lane}"
     loose = git_dir / name
-    if not loose.is_dir():  # a directory there holds worktree-<lane>/... refs, not this one
+    if not loose.is_dir():  # a directory there holds <name>/... refs, not this one
         try:
             text: str | None = n6.read(loose)
         except FileNotFoundError:
@@ -132,6 +136,69 @@ def branch_tip(n6: N6, root: Path, lane: str, *,
                 raise RuntimeError(f"N6 head: packed {name} is not a sha: {sha[:80]!r}")
             return sha
     return None
+
+
+_LINK_MAX_BYTES = 4096  # a worktree's .git file and HEAD hold one line; git's own writes stay far below
+
+
+def _child_of(path: Path, parent: Path) -> bool:
+    """True when path is written directly under parent and also resolves to that place: a link, a
+    junction or ".." leads somewhere else. The written form is judged first, so a share is refused
+    before anything asks the network. Windows paths: the case of the letters does not matter."""
+    written = os.path.normcase(parent / path.name)
+    return os.path.normcase(os.path.abspath(path)) == written and os.path.normcase(path.resolve()) == written
+
+
+def _one_line(n6: N6, path: Path) -> str:
+    """The line of a one-line git file. A link, a folder, no text, more than the cap or more than one
+    line raises; only a file that is not there is a FileNotFoundError."""
+    if not _child_of(path, path.parent):
+        raise RuntimeError(f"N6 head: {path} is a link")
+    found = path.stat()
+    if not stat.S_ISREG(found.st_mode) or found.st_size > _LINK_MAX_BYTES:
+        raise RuntimeError(f"N6 head: {path} is no file of at most {_LINK_MAX_BYTES} bytes")
+    try:
+        line = n6.read(path).removesuffix("\n")
+    except UnicodeDecodeError as error:
+        raise RuntimeError(f"N6 head: {path} is not text: {error}") from error
+    if not line.isprintable():
+        raise RuntimeError(f"N6 head: {path} is not one plain line")
+    return line
+
+
+def worktree_tip(n6: N6, root: Path, lane: str, worktree: object, *,
+                 packed: Callable[[], str] | None = None) -> str | None:
+    """N6ROWS1: the sha the lane's own worktree has checked out, whatever its branch is called (a FIX
+    lane works on its lane name in lower case). ``worktree`` is the path the conveyor keeps in
+    lanes.json. Read like ``branch_tip``: its .git file, the HEAD of that entry under .git/worktrees,
+    then the ref. No path, or a worktree or entry that is gone, is answered by ``branch_tip``;
+    everything odd raises, so this one lane is unknown."""
+    if worktree is None:
+        return branch_tip(n6, root, lane, packed=packed)
+    if type(worktree) is not str or not worktree.isprintable():
+        raise RuntimeError(f"N6 head: the worktree of {lane} is no path")
+    tree, base = Path(worktree), root.resolve()
+    try:
+        if not _child_of(tree, base / ".claude" / "worktrees"):
+            raise RuntimeError(f"N6 head: the worktree of {lane} is not under .claude/worktrees: {worktree[:80]!r}")
+        link = _one_line(n6, tree / ".git")
+        entry = Path(link.removeprefix("gitdir: "))
+        if not link.startswith("gitdir: ") or not _child_of(entry, base / ".git" / "worktrees"):
+            raise RuntimeError(f"N6 head: the .git file of {lane} names no worktree entry of this repo: {link[:80]!r}")
+        line = _one_line(n6, entry / "HEAD")
+    except FileNotFoundError:
+        return branch_tip(n6, root, lane, packed=packed)
+    except PermissionError:
+        raise  # a refusal of the N6 path guard stays one
+    except OSError as error:  # a path Windows cannot even look up
+        raise RuntimeError(f"N6 head: the worktree of {lane} cannot be read: {error}") from error
+    if _TIP.fullmatch(line):
+        return line  # detached
+    ref = line.removeprefix("ref: ")
+    name = ref.removeprefix("refs/heads/")
+    if line != f"ref: refs/heads/{name}" or not _LANE.fullmatch(name) or name.endswith(".lock"):
+        raise RuntimeError(f"N6 head: the HEAD of {lane} names no plain branch: {line[:80]!r}")
+    return _ref_tip(n6, root, ref, packed)
 
 
 RETRY_BACKOFF = (0.2, 0.5, 1.0)  # N6TORN1: pauses before re-reading a torn snapshot (1.7 s max)
@@ -275,7 +342,7 @@ def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str,
 
     def git_head(lane: str) -> str | None:
         try:
-            return branch_tip(n6, root, lane, packed=read_packed)
+            return worktree_tip(n6, root, lane, snap.lanes[lane].get("worktree"), packed=read_packed)
         except PermissionError as error:
             n6.note(f"{lane} refused: {error}")
             return None

@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -565,6 +566,225 @@ class ShadowRunTest(unittest.TestCase):
 _gspec = importlib.util.spec_from_file_location("n6_group_gate", ROOT / "scripts" / "n6_group_gate.py")
 gate = importlib.util.module_from_spec(_gspec)  # type: ignore[arg-type]
 _gspec.loader.exec_module(gate)  # type: ignore[union-attr]
+
+
+class WorktreeHeadTests(unittest.TestCase):
+    """N6ROWS1: the head of a lane is what its own worktree has checked out."""
+
+    OLD, NEW = "b" * 40, "c" * 40  # worktree-A stands on the old base, the work is on branch "a"
+
+    def setUp(self) -> None:
+        self.base = ShadowRunTest("judge")  # its fixtures, not its tests
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+        self.root, self.write = self.base.root, self.base.write
+        self.tree = self.root / ".claude" / "worktrees" / "A"
+        self.entry = self.root / ".git" / "worktrees" / "a"
+        self.write(".git/refs/heads/worktree-A", self.OLD + "\n")
+        self.write(".git/refs/heads/a", self.NEW + "\n")
+        self.link(f"gitdir: {self.entry.as_posix()}\n")
+        self.head("ref: refs/heads/a\n")
+
+    def link(self, text: str) -> None:
+        self.write(".claude/worktrees/A/.git", text)
+
+    def head(self, text: str) -> None:
+        self.write(".git/worktrees/a/HEAD", text)
+
+    def tip(self, worktree: object = ...) -> str | None:
+        return run.worktree_tip(self.base.n6(), self.root, "A", str(self.tree) if worktree is ... else worktree)
+
+    def refused(self, worktree: object = ..., because: str = "N6 head: ") -> None:
+        with self.assertRaisesRegex(RuntimeError, because):
+            self.tip(worktree)
+
+    def judged(self, report_sha: str, worktree: object = ...) -> str:
+        """The note of lane A, judged with the default head on what stands in self.root."""
+        lanes = {**self.base.lanes, "A": {**self.base.lanes["A"], "worktree": str(self.tree) if worktree is ... else worktree}}
+        self.write("build/conveyor/lanes.json", json.dumps(lanes))
+        self.write("build/reports/A.md", f"STATUS: PASS\nCOMMIT: {report_sha}\n")
+        self.base.on()
+        with contextlib.redirect_stderr(io.StringIO()):
+            run.judge(self.root, clock=lambda: T0)
+        self.kept = {(r.slice_id, r.source): r.passed for r in rows(self.base.db)}
+        return self.base.notes.read_text(encoding="utf-8")
+
+    def test_neg_head_outside_the_worktrees_folder_is_unknown(self) -> None:
+        outside = self.root / "elsewhere" / "A"
+        self.write("elsewhere/A/.git", f"gitdir: {self.entry.as_posix()}\n")
+        inner = self.root / ".claude" / "worktrees"
+        for bad in (outside, inner, inner / "A" / "deeper", inner / ".." / ".." / "elsewhere" / "A", self.root,
+                    r"\\host\share\A", ".claude/worktrees/A", "A", "", "C:A"):
+            with self.subTest(str(bad)[-60:]):
+                self.refused(str(bad), "is not under .claude/worktrees")
+        self.assertNotIn("A agree", self.judged(self.NEW, str(outside)))
+        self.assertNotIn(("A", "n6"), self.kept)  # unknown writes no row
+        self.assertIn(("B", "n6"), self.kept)  # and stops no other lane
+
+    def test_neg_head_of_a_lane_whose_branch_moved_on_is_unknown(self) -> None:
+        for report in (self.OLD, "d" * 40):  # the stale worktree-A counts as little as any other sha
+            with self.subTest(report[:4]):
+                self.assertNotIn("A agree", self.judged(report))
+                self.assertNotIn(("A", "conveyor"), self.kept)
+        self.write(".git/refs/heads/a", "e" * 40 + "\n")
+        self.assertNotIn("A agree", self.judged(self.NEW))
+        self.assertNotIn(("A", "conveyor"), self.kept)
+
+    def test_neg_missing_worktree_falls_back_to_todays_ref(self) -> None:
+        self.assertEqual(self.tip(None), self.OLD)
+        self.assertEqual(self.tip(str(self.tree.with_name("GONE"))), self.OLD)
+        (self.entry / "HEAD").unlink()  # the entry was pruned, the folder stayed
+        self.assertEqual(self.tip(), self.OLD)
+        self.entry.rmdir()
+        self.assertEqual(self.tip(), self.OLD)
+        (self.tree / ".git").unlink()
+        self.assertEqual(self.tip(), self.OLD)
+        (self.root / ".git/refs/heads/worktree-A").unlink()
+        self.assertIsNone(self.tip())
+        self.assertNotIn("A agree", self.judged(self.NEW))  # the branch "a" is no answer of today's rule
+
+    def test_fix_lane_on_its_lower_case_branch_agrees(self) -> None:
+        # the shape git and the conveyor really write: worktree-POLT1FIX on the base, the work on polt1fix
+        shutil.rmtree(self.root / ".git")
+        shutil.rmtree(self.tree)
+        base = self.base
+        old = base.real_repo()
+        tree = self.root / ".claude" / "worktrees" / "POLT1FIX"
+        base.git("worktree", "add", "-q", "-b", "worktree-POLT1FIX", str(tree))
+        base.git("-C", str(tree), "switch", "-q", "-c", "polt1fix")
+        base.git("-C", str(tree), "commit", "-q", "--allow-empty", "-m", "fix")
+        new = base.git("-C", str(tree), "rev-parse", "HEAD")
+        self.assertNotEqual(old, new)
+        fix = {"id": "7619a1dc", "prev_ids": [], "model": "opus", "effort": "medium", "base": "main", "state": "done",
+               "started_at": "2026-12-23T12:08:02", "started_ts": 1798016882.4995918, "finished_ts": 1798017391.25,
+               "slice": True, "idle": False, "finished": True, "status": "PASS", "exit": None,
+               "worktree": str(tree).lower()}  # the conveyor's own fields; Windows gives the path in any case
+        self.write("build/conveyor/lanes.json", json.dumps({**base.lanes, "POLT1FIX": fix}))
+        self.write("build/conveyor/backlog.json", json.dumps({"slices": [{"id": "A"}, {"id": "B"}, {"id": "POLT1FIX"}]}))
+        self.write("build/reports/POLT1FIX.md", f"STATUS: PASS\nBRANCH: polt1fix\nCOMMIT: {new}\nPARENT: {old}\n")
+        self.write("build/ledger/usage.json", json.dumps({"by_lane": {"POLT1FIX": {"total_tokens": 9}}}))
+        base.on()
+        for pack in (False, True):  # loose, then only in packed-refs
+            with self.subTest(pack=pack):
+                if pack:
+                    base.git("pack-refs", "--all")
+                    base.db.unlink()
+                self.assertEqual(run.worktree_tip(base.n6(), self.root, "POLT1FIX", fix["worktree"]), new)
+                self.assertEqual(run.branch_tip(base.n6(), self.root, "POLT1FIX"), old)
+                self.assertEqual(run.judge(self.root, clock=lambda: T0), 2)
+                self.assertEqual({(r.slice_id, r.source, r.passed) for r in rows(base.db)},
+                                 {("POLT1FIX", "conveyor", True), ("POLT1FIX", "n6", True)})
+        self.assertIn("POLT1FIX agree", base.notes.read_text(encoding="utf-8"))
+
+    def test_neg_a_worktree_field_that_is_no_plain_path_is_refused(self) -> None:
+        for bad in (7, True, ["x"], {}, b"x", str(self.tree) + "\n", str(self.tree) + "\0"):
+            with self.subTest(repr(bad)[-20:]):
+                self.refused(bad, "is no path")
+
+    def test_neg_a_linked_worktree_or_entry_is_refused(self) -> None:
+        real = self.root / "real"
+        real.mkdir()
+        (real / ".git").write_text(f"gitdir: {self.entry.as_posix()}\n", encoding="utf-8")
+        (real / "HEAD").write_text("ref: refs/heads/a\n", encoding="utf-8")
+        self.refused(self.junction(self.tree.with_name("J"), real), "is not under .claude/worktrees")
+        self.link(f"gitdir: {self.junction(self.entry.with_name('j'), real)}\n")
+        self.refused(because="names no worktree entry")
+        (self.tree / ".git").unlink()
+        self.junction(self.tree / ".git", real)
+        self.refused(because="is a link")
+
+    def test_neg_a_path_that_only_leads_into_the_folder_is_refused(self) -> None:
+        trees = self.junction(self.root / "trees", self.tree.parent)
+        self.assertTrue((Path(trees) / self.tree.name / ".git").is_file())  # the right place, by the wrong path
+        self.refused(str(Path(trees) / self.tree.name), "is not under .claude/worktrees")
+        entries = self.junction(self.root / "entries", self.entry.parent)
+        self.link(f"gitdir: {(Path(entries) / self.entry.name).as_posix()}\n")
+        self.refused(because="names no worktree entry")
+
+    def junction(self, link: Path, target: Path) -> str:
+        if sys.platform == "win32":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+            self.addCleanup(os.rmdir, link)
+        else:
+            os.symlink(target, link, target_is_directory=True)
+        return str(link)
+
+    def test_neg_an_odd_link_file_is_refused(self) -> None:
+        good = f"gitdir: {self.entry.as_posix()}"
+        cases = {
+            "over the cap": good + " " * 5000, "two lines": good + "\ngitdir: x\n", "a control byte": good + "\x07",
+            "carriage return": good + "\r\n", "empty": "", "no prefix": self.entry.as_posix() + "\n",
+            "other prefix": good.replace("gitdir: ", "gitfile: "), "outside": f"gitdir: {(self.root / 'x').as_posix()}",
+            "the repo itself": f"gitdir: {(self.root / '.git').as_posix()}", "too deep": good + "/deeper",
+            "dots": f"gitdir: {self.root.as_posix()}/.git/worktrees/../../x", "relative": "gitdir: ../../../.git/worktrees/a",
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.link(text)
+                self.refused(because="at most" if name == "over the cap" else "plain line" if name in (
+                    "two lines", "a control byte", "carriage return") else "names no worktree entry")
+        (self.tree / ".git").write_bytes(good.encode() + b"\xff\n")
+        self.refused(because="is not text")
+        (self.tree / ".git").unlink()
+        (self.tree / ".git").mkdir()  # a whole repository stands there
+        self.refused(because="is no file")
+
+    def test_neg_a_head_that_names_no_plain_ref_is_refused(self) -> None:
+        for text in ("", "\n", "ref: refs/heads/", "ref: refs/tags/a", "refs/heads/a", "ref:refs/heads/a", "ref: refs/heads/../a",
+                     "ref: refs/heads/x/a", "ref: refs/heads/a.lock", "ref: refs/heads/a b", "ref: refs/heads/a\nb",
+                     self.NEW[:39], self.NEW.upper(), self.NEW + "0", "ref: " + self.NEW, "ref: refs/heads/a" + " " * 5000):
+            with self.subTest(repr(text)[:50]):
+                self.head(text)
+                self.write(".git/refs/heads/a.lock", self.NEW + "\n")
+                self.refused()
+
+    def test_a_detached_head_gives_its_sha(self) -> None:
+        self.head("d" * 40 + "\n")
+        self.assertEqual(self.tip(), "d" * 40)
+        self.head("d" * 40)
+        self.assertEqual(self.tip(), "d" * 40)
+
+    def test_neg_a_branch_without_a_ref_is_no_head(self) -> None:
+        self.head("ref: refs/heads/gone\n")  # an unborn branch: worktree-A must not answer for it
+        self.assertIsNone(self.tip())
+
+    def test_neg_a_refused_or_failed_read_is_never_not_there(self) -> None:
+        n6 = self.base.n6()
+        for error, seen in ((PermissionError("no"), PermissionError), (OSError("disk"), RuntimeError)):
+            with self.subTest(type(error).__name__), mock.patch.object(type(n6), "read", side_effect=error), \
+                    self.assertRaises(seen):
+                run.worktree_tip(n6, self.root, "A", str(self.tree))
+
+    def test_existing_rows_stay_byte_for_byte(self) -> None:
+        def raw() -> dict[str, list[str]]:
+            """Every table of the file, every row as it is stored."""
+            with contextlib.closing(sqlite3.connect(base.db)) as db:
+                names = [name for name, in db.execute("select name from sqlite_master where type = 'table' order by name")]
+                return {name: [repr(row) for row in db.execute(f"select * from {name} order by rowid")] for name in names}
+        base = self.base
+        self.assertIn("A agree", self.judged(self.NEW))
+        before = raw()
+        self.assertEqual({key[0] for key in self.kept}, {"A", "B"})
+        # a world in which A and B would read otherwise now, and one new lane that passes
+        self.write("build/reports/A.md", f"STATUS: PASS\nCOMMIT: {self.OLD}\n")
+        lanes = {"A": {**base.lanes["A"], "worktree": "elsewhere"}, "B": {**base.lanes["B"], "status": "PASS"},
+                 "CDX-A": {"finished": True, "status": "BLOCKED"},
+                 "C": {**base.lanes["A"], "worktree": str(self.tree)}}
+        self.write("build/conveyor/lanes.json", json.dumps(lanes))
+        self.write("build/conveyor/backlog.json", json.dumps({"slices": [{"id": i} for i in ("A", "B", "C")]}))
+        self.write("build/conveyor/events.jsonl", "".join(json.dumps(e) + "\n" for e in (
+            {"event": "autofix_queued", "src": "B", "id": "B-PS", "route": "ön tarama"},
+            {"event": "chain_refused", "src": "B", "reason": "prescreen fix queued"})))
+        self.write("build/reports/C.md", f"STATUS: PASS\nCOMMIT: {self.NEW}\n")
+        self.write("build/ledger/usage.json", json.dumps({"by_lane": {i: {"total_tokens": 7} for i in "ABC"}}))
+        self.assertEqual(run.judge(self.root, clock=lambda: T0), 2)
+        after = raw()
+        self.assertEqual({name: kept[:len(before[name])] for name, kept in after.items()}, before)
+        self.assertEqual({key: r.passed for r in rows(base.db) if (key := (r.slice_id, r.source))[0] != "C"}, self.kept)
+        self.assertEqual({r.slice_id for r in rows(base.db)}, {"A", "B", "C"})
+        self.assertEqual(run.judge(self.root, clock=lambda: T0), 0)
+        self.assertEqual(raw(), after)
 
 
 def _stub(verdict: str):  # an adapter judging every event the same way
