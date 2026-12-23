@@ -11,9 +11,11 @@ summary only; C job done is ring + summary. No tier speaks in the room.
 Nothing is sent here. The only mode is "shadow": a plan says what would be
 done. The caller records each step it takes and passes the times back in
 ``Alert.sent``; to do a step only once, it must claim (alert, channel) before
-it acts. A row that cannot be trusted is listed in ``Plan.refused`` and the
-other rows are still planned: the caller must show that list, because a refused
-row may be an urgent alert.
+it acts. A B alert that began keeps its route: with ``Alert.route`` set, plan()
+gives the steps of it that are missing, outside the daily cap. A row that
+cannot be trusted is listed in ``Plan.refused`` and the other rows are still
+planned: the caller must show that list, because a refused row may be an urgent
+alert.
 
 Pure and deterministic: no I/O, no network, no jarvis import, no clock read
 (``now`` is integer epoch seconds). No exception escapes; refusal texts are
@@ -59,6 +61,7 @@ REASONS = {
     "bad_tier": "tier must be A, B or C",
     "bad_seen": "seen must be true or false",
     "bad_sent": "sent must map known channels to times",
+    "bad_route": "route must be a tuple of known channels, each once",
     "time_ahead": "alert time is later than now",
     "duplicate_id": "alert id is used by more than one row",
     "internal": "plan could not be computed",
@@ -82,6 +85,7 @@ class Alert:
     raised_at: int
     seen: bool = False
     sent: dict[str, int] = field(default_factory=dict[str, int])
+    route: tuple[str, ...] = ()  # of a B alert that began before: the steps planned for it then
 
 
 @dataclass(frozen=True)
@@ -115,7 +119,8 @@ def plan(alerts: object, focus: object, now: object, b_told_today: object,
          mode: object = "shadow") -> Plan | Refusal:
     """Steps due at ``now``, urgent first, and the next time to call again.
 
-    ``b_told_today`` is the number of B alerts already told on this Istanbul day.
+    ``b_told_today`` is the number of B alerts already told on this Istanbul day,
+    with those of them that have a ``route``.
     A word that is not in FOCUS counts as UNKNOWN; anything but a word is refused.
     Call again at ``wake_at``, and also whenever an alert is raised or seen or
     the focus changes.
@@ -154,10 +159,11 @@ def _plan(alerts: object, focus: object, now: object, told: object, mode: object
             channels, waits = _urgent(alert, focus, now)
         elif alert.tier == "B":
             channels, waits = _important(alert, focus, now, told)
-            told += bool(channels)  # a summary line comes only after the cap: counting it changes nothing
+            # a summary line comes only after the cap: counting it changes nothing
+            told += bool(channels) and not alert.route
         else:
             channels, waits = _done(alert, focus, now)
-        steps += [Step(alert.id, ch, _sound(alert.tier, ch, focus, now)) for ch in channels]
+        steps += [Step(alert.id, ch, sound(alert.tier, ch, focus, now)) for ch in channels]
         wakes += waits
     return Plan(mode, tuple(steps), min(wakes, default=None), tuple(refused))
 
@@ -204,7 +210,15 @@ def _alert(raw: object, now: int) -> Alert:
         times[channel] = _time(at)
     if max(raised, *times.values(), 0) > now:
         raise _Refuse("time_ahead")
-    return Alert(aid, tier, raised, seen, times)
+    route = cast(object, raw.route)
+    if type(route) is not tuple:
+        raise _Refuse("bad_route")
+    channels: list[str] = []
+    for channel in cast("tuple[object, ...]", route):
+        if type(channel) is not str or channel not in CHANNELS or channel in channels:
+            raise _Refuse("bad_route")
+        channels.append(channel)
+    return Alert(aid, tier, raised, seen, times, tuple(channels))
 
 
 def _after_night(at: int) -> int:
@@ -234,11 +248,15 @@ def _held(focus: str, now: int, open_in: tuple[str, ...]) -> list[int]:
 
 
 def _important(alert: Alert, focus: str, now: int, told: int) -> tuple[list[str], list[int]]:
-    if alert.sent:  # told once, on any channel: an unseen B is left to the evening summary
+    left = [channel for channel in alert.route if channel not in alert.sent]
+    if not left and (alert.route or alert.sent):  # told once: an unseen B is left to the evening summary
         return [], []
     waits = _held(focus, now, (PRESENT, AWAY))
     if waits:
         return [], waits
+    if left:
+        due = [channel for channel in left if focus != AWAY or channel not in ("ring", "toast")]
+        return due, [] if due == left else [now + RECHECK_S]  # these wait for his return, as in _urgent
     if told >= B_PER_DAY:
         return ["summary"], []
     return ["telegram"] if focus == AWAY else ["ring", "toast", "telegram"], []
@@ -252,7 +270,7 @@ def _done(alert: Alert, focus: str, now: int) -> tuple[list[str], list[int]]:
     return due if waits else ["ring", *due], waits
 
 
-def _sound(tier: str, channel: str, focus: str, now: int) -> bool:
+def sound(tier: str, channel: str, focus: str, now: int) -> bool:
     """Only an urgent alert may be heard; in a meeting nothing is."""
     if tier != "A" or focus == MEETING:
         return False

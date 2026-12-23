@@ -1,5 +1,5 @@
-"""E3LEDGER1: the durable record of alerts, one JSON line per event: raised (new or in place of an older alert), step
-claimed, step released, seen.
+"""E3LEDGER1: the durable record of alerts, one JSON line per event: raised (new or in place of an older alert), route
+planned, step claimed, step released, seen.
 
 Append-only: nothing here edits or removes a line that was written in full. Every write takes the lock file, rereads
 and replays the whole ledger with the new record on the end, and only then appends and fsyncs. So of two callers with
@@ -15,11 +15,15 @@ or cut is refused. Keep the two files together. A size that could not be written
 Accepted limit: when that write fails and, before any next call, the ledger is also cut from outside to its old size,
 nothing shows the cut, and a step claimed in the lost line can be claimed again.
 
+"<ledger>.lock.lock" is held for a whole pass over the ledger (pass_lock). It is empty, no record waits for it, and it
+cannot be the lock of another ledger, because no ledger may end in ".lock".
+
 The ledger holds ids and times only, never the text of an alert. Every line carries the mode; "shadow" (a step is
 recorded, nothing is sent) is the only one there is. Each function takes the path; there is no default.
 """
 
 import contextlib
+import errno
 import json
 import os
 import re
@@ -39,6 +43,7 @@ _LATE_S = 5.0  # a caller takes its time before it waits for the lock, so its re
 _FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FIELDS = {
     "raised": {"event", "mode", "key", "at", "tier", "replaces"},
+    "planned": {"event", "mode", "key", "at", "steps"},
     "step": {"event", "mode", "key", "at", "step", "n"},
     "released": {"event", "mode", "key", "at", "step", "n", "claimed_at"},
     "seen": {"event", "mode", "key", "at"},
@@ -79,6 +84,8 @@ class Alert:
     steps: dict = field(default_factory=dict)  # (step, n) -> when it was claimed; a released step is not here
     released: set = field(default_factory=set)  # (step, n, when it was claimed) of every claim given back
     chain: _Chain | None = None  # None: a chain of its own
+    route: tuple = ()  # the steps planned for it, as the first pass wrote them down; () = none was written
+    planned_at: float | None = None
 
     def __post_init__(self):
         if self.chain is None:
@@ -124,6 +131,12 @@ def raise_alert(path, key, tier, at, replaces=None):
     return _commit(path, {"event": "raised", "key": key, "at": at, "tier": tier, "replaces": replaces})
 
 
+def plan_route(path, key, steps, at):
+    """True once it is on disk which steps this open alert gets, else Refused ("already_planned": a route never changes)."""
+    return _commit(path, {"event": "planned", "key": key, "at": at,
+                          "steps": list(steps) if type(steps) is tuple else None})
+
+
 def claim_step(path, key, step, n, at):
     """True for the one caller that may now send repeat n of this step of an open alert, else Refused."""
     return _commit(path, {"event": "step", "key": key, "at": at, "step": step, "n": n})
@@ -140,6 +153,25 @@ def release_step(path, key, step, n, claimed_at, at):
 def mark_seen(path, key, at):
     """True once it is on disk that he saw this open alert; no step can be claimed for it after that."""
     return _commit(path, {"event": "seen", "key": key, "at": at})
+
+
+@contextlib.contextmanager
+def pass_lock(path):
+    """One pass over this ledger at a time: gives the one name of the ledger, or Refused at once ("busy": another pass).
+
+    The system lets the lock go when the process ends, so a file that was left behind blocks nobody.
+    """
+    got = _guarded(lambda: _hold(path))
+    if isinstance(got, Refused):
+        yield got
+        return
+    name, fd = got
+    try:
+        yield name
+    finally:
+        with contextlib.suppress(OSError):  # closing lets go too
+            _os_lock(fd, unlock=True)
+        _close(fd)
 
 
 def daily(alerts, start, end):
@@ -179,6 +211,19 @@ def _guarded(run):
         return Refused("internal_error")
 
 
+def _hold(path):
+    name = _path(path)
+    fd = _open(name + ".lock.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        _os_lock(fd)
+    except OSError as error:
+        _close(fd)
+        if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            raise _Stop("busy") from None
+        raise
+    return os.path.normcase(name), fd
+
+
 def _commit(path, record):
     def run():
         rec = {**record, "mode": MODE}
@@ -209,6 +254,10 @@ def _step_ok(step):
     return type(step) is str and step in STEPS
 
 
+def _route_ok(steps):
+    return bool(steps) and all(map(_step_ok, steps)) and len(set(steps)) == len(steps)
+
+
 def _n_ok(n):
     return type(n) is int and 1 <= n <= MAX_N
 
@@ -225,6 +274,9 @@ def _sound(alert):
     if not all(map(_time_ok, (a.raised_at, a.chain.first_at, a.chain.latest_at, *a.steps.values()))):
         return False
     if not all(type(s) is tuple and len(s) == 2 and _step_ok(s[0]) and _n_ok(s[1]) for s in a.steps):
+        return False
+    if type(a.route) is not tuple or (a.route or a.planned_at is not None) and not (
+            _route_ok(a.route) and _time_ok(a.planned_at)):
         return False
     if a.replaces is None:
         if a.chain.first_at != a.raised_at:
@@ -272,6 +324,8 @@ def _check(rec):
         raise _Stop("bad_tier")
     if "step" in rec and not _step_ok(rec["step"]):
         raise _Stop("bad_step")
+    if "steps" in rec and not (type(rec["steps"]) is list and _route_ok(rec["steps"])):
+        raise _Stop("bad_step")
     if "n" in rec and not _n_ok(rec["n"]):
         raise _Stop("bad_number")
 
@@ -312,6 +366,12 @@ def _apply(alerts, rec):
         del alert.steps[step]
         alert.released.add((*step, rec["claimed_at"]))
         alert.chain.note(at, rec["claimed_at"])
+    elif event == "planned":
+        alert = _open_alert(alerts, key)
+        if alert.route:
+            raise _Stop("already_planned")
+        alert.route, alert.planned_at = tuple(rec["steps"]), at
+        alert.chain.note(at)
     elif event == "step":
         alert, step = _open_alert(alerts, key), (rec["step"], rec["n"])
         if step in alert.steps:

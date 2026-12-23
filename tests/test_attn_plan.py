@@ -233,6 +233,21 @@ class TestDecided(unittest.TestCase):
             again = run([Alert("a1", "B", NOON, sent={"telegram": NOON})], focus, NOON + 5 * MIN)
             self.assertEqual((again.steps, again.wake_at), ((), None))
 
+    def test_neg_b_that_began_gives_its_missing_steps_outside_the_cap(self):
+        old = Alert("old", "B", NOON - 9, sent={"telegram": NOON - 9}, route=("ring", "toast", "telegram"))
+        rows = [old, *(Alert(f"b{i}", "B", NOON) for i in range(ap.B_PER_DAY))]
+        got = run(rows)
+        self.assertEqual(channels(got, "old"), ["ring", "toast"])
+        for i in range(ap.B_PER_DAY):
+            self.assertEqual(channels(got, f"b{i}"), ["ring", "toast", "telegram"])
+        self.assertEqual(channels(ap.plan([old], "active", NOON, ap.B_PER_DAY), "old"), ["ring", "toast"])
+        away = ap.plan([old], "away", NOON, 0)
+        self.assertEqual((away.steps, away.wake_at), ((), NOON + ap.RECHECK_S))
+        held = ap.plan([old], "meeting", NOON, 0)
+        self.assertEqual((held.steps, held.wake_at), ((), NOON + ap.RECHECK_S))
+        whole = Alert("old", "B", NOON - 9, sent={"telegram": NOON - 9}, route=("telegram",))
+        self.assertEqual((run([whole]).steps, run([whole]).wake_at), ((), None))
+
     def test_b_waits_until_ten(self):
         row = [Alert("a1", "B", at(3))]
         for focus, want in (("active", ["ring", "toast", "telegram"]), ("away", ["telegram"])):
@@ -315,6 +330,10 @@ class TestRefusals(unittest.TestCase):
             self.row(Alert("x", "A", NOON, sent=sent), "bad_sent")
         for when in (-1, True, 1.5, None, "1"):
             self.row(Alert("x", "A", NOON, sent={"ring": when}), "bad_time")
+
+    def test_neg_bad_route(self):
+        for route in (None, [], ["ring"], "ring", ("voice",), ("ring", "ring"), (1,), (["ring"],)):
+            self.row(Alert("x", "B", NOON, route=route), "bad_route")
 
     def test_neg_time_later_than_now_is_not_planned(self):
         self.row(Alert("x", "A", NOON + 1), "time_ahead")

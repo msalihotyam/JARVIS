@@ -169,9 +169,107 @@ class LadderTest(LiveWorld):
             return True
         self.answer["ring"] = ring
         got = self.tick()
-        self.assertEqual(sorted(self.calls), sorted(ROUTE))
-        self.assertEqual((self.took(got), got.problems), (["ring"], ()))
-        self.assertEqual(self.took(inner[0]), ["toast", "telegram"])
+        self.assertEqual(self.calls, ROUTE)
+        self.assertEqual((self.took(got), got.problems), (ROUTE, ()))
+        self.assertEqual(inner, [Refusal("busy")])
+
+    def test_neg_pass_on_old_facts_does_not_ring_again(self):
+        self.urgent()
+        self.answer["ring"] = False
+        real, inner = attn_plan.plan, []
+
+        def plan(*args):  # the outer pass has read the ledger; now another one comes
+            if not inner:
+                inner.append(None)
+                inner.append(self.tick(NOW))
+            return real(*args)
+        with mock.patch.object(attn_plan, "plan", side_effect=plan):
+            self.tick(NOW + 1)
+        self.assertEqual(self.calls.count("ring"), 1)
+        self.assertEqual(inner[1], Refusal("busy"))
+
+    def test_pass_on_another_ledger_is_not_busy(self):
+        self.urgent()
+        other = self.path + "2"
+        inner = []
+
+        def ring(_):
+            inner.append(tick(other, NOW, facts(), focus("active"), self.outputs(), None, "live"))
+            return True
+        self.answer["ring"] = ring
+        self.tick()
+        self.assertEqual(inner[0].problems, ())
+
+    def test_neg_sure_refusal_is_tried_three_times_then_given_up(self):
+        for tier, key in (("A", A), ("B", "run_decision:r1:1")):
+            for channel, answer in (("telegram", Refused(403)), ("ring", False), ("toast", False)):
+                with self.subTest(tier=tier, channel=channel):
+                    self.path += "x"
+                    self.calls.clear()
+                    self.answer.update(ring=True, toast=True, telegram=Ok({}))
+                    self.answer[channel] = answer
+                    self.urgent(key, tier=tier)
+                    found = [self.tick(NOW + 300 * n) for n in range(13)]
+                    self.assertEqual(self.calls.count(channel), attn_run.TRIES)
+                    self.assertEqual([f"{channel}:given_up" in got.problems for got in found[:3]], [False, False, True])
+                    self.assertEqual([got.wake_at for got in found[:2]], [NOW + 300, NOW + 600])
+                    if tier == "B":
+                        self.assertEqual({got.wake_at for got in found[2:]}, {None})
+                    else:  # it is still open, so the gap stays in view
+                        self.assertTrue(all(f"{channel}:given_up" in got.problems for got in found[2:]))
+
+    def test_neg_step_that_went_starts_the_tries_again(self):
+        self.urgent()
+        for turn, answer in enumerate((Refused(403), Refused(403), Ok({}), Refused(403), Refused(403), Ok({}))):
+            self.answer["telegram"] = answer
+            self.assertNotIn("telegram:given_up", self.tick(NOW + 300 * turn).problems)
+        self.assertEqual(self.calls.count("telegram"), 6)
+
+    def test_neg_release_that_failed_is_done_in_the_next_pass(self):
+        self.urgent()
+        self.answer["ring"] = False
+        locked = mock.patch.object(attn_ledger, "release_step", return_value=attn_ledger.Refused("locked"))
+        with locked:
+            self.assertEqual(self.tick().wake_at, NOW + attn_plan.RECHECK_S)
+            got = self.tick(NOW + 60)
+            self.assertEqual((got.steps, got.problems, got.wake_at), ((), ("ring:locked",), NOW + 120))
+        self.assertIn(("ring", 1), self.ledger()[A].steps)
+        self.assertEqual(self.tick(NOW + 120).steps, ())
+        self.assertNotIn(("ring", 1), self.ledger()[A].steps)
+        self.answer["ring"] = True
+        self.assertEqual(self.took(self.tick(NOW + 301)), ["ring", "telegram"])
+
+    def test_neg_last_try_with_a_failed_release_is_named_too(self):
+        self.urgent("run_decision:r1:1", tier="B")
+        self.answer["ring"] = False
+        self.tick()
+        self.tick(NOW + 300)
+        with mock.patch.object(attn_ledger, "release_step", return_value=attn_ledger.Refused("locked")):
+            self.assertEqual(self.tick(NOW + 600).problems, ("ring:locked",))
+        self.assertEqual(self.tick(NOW + 660).problems, ("ring:given_up",))
+        self.assertEqual((self.tick(NOW + 900).problems, self.calls.count("ring")), ((), 3))
+
+    def test_neg_last_try_is_named_also_after_a_pass_that_could_not_read(self):
+        self.urgent("run_decision:r1:1", tier="B")
+        self.answer["ring"] = False
+        self.tick()
+        self.tick(NOW + 300)
+        with mock.patch.object(attn_ledger, "release_step", return_value=attn_ledger.Refused("locked")):
+            self.tick(NOW + 600)
+        with mock.patch.object(attn_ledger, "load", return_value=attn_ledger.Refused("locked")):
+            self.assertEqual(self.tick(NOW + 660), Refusal("ledger", "locked"))
+        self.assertEqual(self.tick(NOW + 720).problems, ("ring:given_up",))
+        self.assertEqual((self.tick(NOW + 900).problems, self.calls.count("ring")), ((), 3))
+
+    def test_neg_meeting_that_begins_during_a_step_silences_the_rest(self):
+        self.urgent()
+        place = ["active"]
+        calls = attn_focus.FocusCalls(*(lambda i=i: PLACES[place[0]][i] for i in (2, 0, 1, 3)))
+        self.answer["ring"] = lambda _: place.__setitem__(0, "meeting") or True
+        got = tick(self.path, NOW, facts(), calls, self.outputs(), None, "live")
+        self.assertEqual([(step.channel, step.sound) for step in got.steps], [(name, False) for name in ROUTE])
+        self.assertEqual([notice.sound for notice in self.notices], [False, False])
+        self.assertIs(self.bodies[-1].get("disable_notification", False), True)
 
     def test_neg_claim_that_is_not_recorded_does_nothing(self):
         self.urgent()
@@ -289,6 +387,21 @@ class CallerDutyTest(LiveWorld):
                 self.assertEqual((got.steps[-1].channel, got.steps[-1].sound), ("telegram", not silent))
                 self.assertIs(self.bodies[-1].get("disable_notification", False), silent)
 
+    def test_pc_makes_a_sound_only_when_the_step_has_sound(self):
+        offset = attn_plan.ISTANBUL_OFFSET_S
+        night = (NOW + offset) // DAY * DAY + DAY + 3 * 3600 - offset
+        for n, (now, place, toast) in enumerate(((NOW, "active", True), (NOW + 1, "meeting", False),
+                                                 (night, "active", False))):
+            with self.subTest(n=n):
+                key = f"money:{n}"
+                self.urgent(key, now)
+                got = self.tick(now, place)
+                self.assertEqual([(step.channel, step.sound) for step in got.steps if step.alert_id == key][:2],
+                                 [("ring", False), ("toast", toast)])
+                said = [notice.sound for notice in self.notices if notice.alert_id == key]
+                self.assertEqual(said, [False, toast])
+                self.assertIs(attn_ledger.mark_seen(self.path, key, now), True)
+
     def test_run_that_waits_for_his_acceptance_is_told(self):
         runs = [work_run(RunState.ACCEPTING, id="r1"), work_run(RunState.ACCEPTING, id="r2")]
         got = self.tick(found=facts(runs=runs, waiting={"r2"}))
@@ -323,6 +436,105 @@ class PassTest(LiveWorld):
         self.assertIs(attn_ledger.claim_step(self.path, key, "ring", 1, NOW), True)
         got = self.tick(found=facts(runs=self.runs(attn_plan.B_PER_DAY - 1)))
         self.assertEqual(self.took(got).count("telegram"), attn_plan.B_PER_DAY)
+
+    def of(self, got, run):
+        return [step.channel for step in got.steps if step.alert_id.startswith(f"run_decision:{run}")]
+
+    def test_neg_unfinished_decisions_of_yesterday_leave_the_new_day_alone(self):
+        for name, answer, mode, more in (("403", {"telegram": Refused(403)}, "live", {}),
+                                         ("no ring", {"ring": False}, "live", {}),
+                                         ("no chat id", {}, "shadow", {"chat_id": None}), ("control", {}, "live", {})):
+            with self.subTest(name):
+                self.path += "x"
+                self.answer.update(ring=True, toast=True, telegram=Ok({}))
+                self.answer.update(answer)
+                self.tick(found=facts(runs=self.runs(4)), mode=mode, **more)
+                got = self.tick(NOW + 1, found=facts(runs=self.runs(1, prefix="more")), mode=mode, **more)
+                self.assertEqual(self.of(got, "more0"), ["summary"])
+                got = self.tick(NOW + DAY, found=facts(runs=self.runs(4, NOW + DAY, "next")), mode=mode, **more)
+                told = [name for name in ROUTE if not (more and name == "telegram")]
+                for n in range(4):
+                    self.assertEqual(self.of(got, f"next{n}"), told)
+
+    def test_neg_failed_steps_at_the_pc_are_asked_again_after_the_phone_went(self):
+        self.answer.update(ring=False, toast=False)
+        found = facts(runs=self.runs(1))
+        self.assertEqual(self.tick(found=found).wake_at, NOW + 300)
+        self.answer.update(ring=True, toast=True)
+        self.assertEqual(self.took(self.tick(NOW + 300, found=found)), ["ring", "toast"])
+        self.assertEqual(self.tick(NOW + 600, found=found).steps, ())
+
+    def test_neg_half_told_decision_of_today_keeps_its_place_under_the_cap(self):
+        self.answer.update(toast=False, telegram=Refused(403))
+        self.tick(found=facts(runs=self.runs(1, prefix="z")))
+        self.answer.update(toast=True, telegram=Ok({}))
+        self.assertEqual(len(self.tick(found=facts(runs=self.runs(3, prefix="b"))).steps), 9)
+        self.assertEqual(self.took(self.tick(found=facts(runs=self.runs(1, prefix="e")))), ["summary"])
+        self.assertEqual(self.of(self.tick(NOW + 300), "z0"), ["toast", "telegram"])
+
+    def test_neg_decision_that_began_yesterday_takes_no_place_today(self):
+        self.answer["telegram"] = Refused(403)
+        self.tick(found=facts(runs=self.runs(1, prefix="w")))
+        self.answer["telegram"] = Ok({})
+        got = self.tick(NOW + DAY, found=facts(runs=self.runs(5, NOW + DAY, "x")))
+        self.assertEqual(self.of(got, "w0"), ["telegram"])
+        self.assertEqual([self.of(got, f"x{n}") for n in range(5)], [ROUTE] * 4 + [["summary"]])
+
+    def test_neg_two_passes_at_once_keep_the_cap(self):
+        inner = []
+
+        def ring(_):
+            if not inner:
+                inner.append(self.tick(found=facts(runs=self.runs(3, prefix="b"))))
+            return True
+        self.answer["ring"] = ring
+        self.tick(found=facts(runs=self.runs(3, prefix="a")))
+        self.assertEqual(inner, [Refusal("busy")])
+        self.tick(NOW + 1, found=facts(runs=self.runs(3, prefix="b")))
+        self.assertEqual([self.calls.count(name) for name in (*ROUTE, "summary")], [4, 4, 4, 2])
+
+    def test_neg_route_stays_as_the_first_pass_wrote_it(self):
+        self.answer["telegram"] = Refused(403)
+        self.assertEqual(self.took(self.tick(place="away", found=facts(runs=self.runs(1)))), ["telegram"])
+        self.answer["telegram"] = Ok({})
+        self.assertEqual(self.took(self.tick(NOW + 300)), ["telegram"])  # he is at the PC now
+        self.assertEqual([alert.route for alert in self.ledger().values()], [("telegram",)])
+
+    def test_neg_missing_pc_steps_wait_until_he_is_back(self):
+        self.answer["ring"] = False
+        self.tick(found=facts(runs=self.runs(1)))
+        self.answer["ring"] = True
+        got = self.tick(NOW + 300, "away")
+        self.assertEqual((got.steps, got.wake_at), ((), NOW + 300 + attn_plan.RECHECK_S))
+        self.assertEqual(self.took(self.tick(NOW + 360)), ["ring"])
+
+    def test_neg_route_that_is_not_recorded_starts_nothing(self):
+        for reason, problems in (("locked", ("route:locked",)), ("already_seen", ())):
+            with self.subTest(reason), mock.patch.object(attn_ledger, "plan_route",
+                                                         return_value=attn_ledger.Refused(reason)) as write:
+                got = self.tick(found=facts(runs=self.runs(1)))
+                self.assertEqual((got.steps, got.problems, self.calls), ((), problems, []))
+                self.assertEqual(write.call_count, 1)
+        self.assertEqual(self.took(self.tick()), ROUTE)
+
+    def test_neg_records_without_a_route_are_read_by_their_steps(self):
+        for steps, left in ((("telegram",), []), (("summary",), []), (("ring", "toast"), ["telegram"]),
+                            (("toast", "telegram"), ["ring"])):
+            with self.subTest(steps=steps):
+                self.path += "x"
+                self.urgent("run_decision:old:1", tier="B")
+                for step in steps:
+                    self.assertIs(attn_ledger.claim_step(self.path, "run_decision:old:1", step, 1, NOW), True)
+                self.assertEqual(self.took(self.tick(NOW + 1)), left)
+
+    def test_neg_recorded_step_the_plan_does_not_know_stops_nothing(self):
+        for tier, key in (("A", A), ("B", "run_decision:old:1")):
+            with self.subTest(tier=tier):
+                self.path += "x"
+                self.urgent(key, tier=tier)
+                self.assertIs(attn_ledger.claim_step(self.path, key, "voice", 1, NOW), True)
+                got = self.tick(NOW + 1)
+                self.assertEqual((self.took(got), got.problems), (ROUTE, ()))
 
     def test_neg_decision_told_on_the_phone_is_not_told_again_at_the_pc(self):
         found = facts(runs=self.runs(1))
@@ -451,6 +663,26 @@ class QuotaTest(LiveWorld):
             self.assertEqual(len(got.raised), 1 if n == 0 else 0)
         self.assertEqual(self.calls, ROUTE)
         self.assertEqual(len(self.tick(NOW + 9, found=facts(usage=97, reset=when(reset + 200))).raised), 1)
+
+    def test_neg_two_passes_at_once_raise_one_quota_alert(self):
+        near = [facts(usage=97, reset=when(NOW + 3600 + second)) for second in (29, 31)]
+        inner = []
+
+        def ring(_):
+            inner.append(self.tick(found=near[1]))
+            return True
+        self.answer["ring"] = ring
+        real = attn_events.quota_event
+
+        def quota(*args, **known):  # the outer pass has read which ids are known; now another one comes
+            if not inner:
+                inner.append(None)
+                inner.append(self.tick(found=near[1]))
+            return real(*args, **known)
+        with mock.patch.object(attn_events, "quota_event", side_effect=quota):
+            self.tick(found=near[0])
+        self.assertEqual((self.calls, len(self.ledger())), (ROUTE, 1))
+        self.assertEqual(inner[1:], [Refusal("busy")] * 2)
 
     def test_neg_expiry_uses_the_unrounded_reset(self):
         def quota(seconds):

@@ -821,6 +821,45 @@ class OnceTests(_Base):
         self.ok(claim_step(self.path, "job:1", "voice", 1, T0 + 6))
         self.no(release_step(self.path, "job:1", "voice", 1, T0 + 1, T0 + 7), "not_claimed")
 
+    def test_neg_route_is_written_once(self):
+        route = ("ring", "telegram")
+        self.assertEqual((self.alert().route, self.alert().planned_at), ((), None))
+        self.ok(attn_ledger.plan_route(self.path, "job:1", route, T0 + 1))
+        self.assertEqual((self.alert().route, self.alert().planned_at), (route, T0 + 1))
+        self.no(attn_ledger.plan_route(self.path, "job:1", ("toast",), T0 + 2), "already_planned")
+        self.assertEqual(self.alert().route, route)
+        self.no(attn_ledger.plan_route(self.path, "job:2", route, T0 + 2), "unknown_key")
+
+    def test_neg_bad_or_late_route_is_refused(self):
+        for steps in ((), None, ["ring"], "ring", ("ring", "ring"), ("email",), (1,), (["ring"],), ("ring", None)):
+            with self.subTest(steps=repr(steps)):
+                self.no(attn_ledger.plan_route(self.path, "job:1", steps, T0 + 1), "bad_step")
+        self.ok(mark_seen(self.path, "job:1", T0 + 1))
+        self.no(attn_ledger.plan_route(self.path, "job:1", ("ring",), T0 + 2), "already_seen")
+
+    def test_neg_second_pass_is_busy_until_the_first_ends(self):
+        code = "with m.pass_lock(sys.argv[1]) as held:\n    print(held)"
+        with attn_ledger.pass_lock(self.path) as held:
+            self.assertEqual(held, os.path.normcase(str(self.path)))
+            with attn_ledger.pass_lock(str(self.path)) as second:
+                self.assertEqual(second, Refused("busy"))
+            self.assertEqual(child(code, self.path), repr(Refused("busy")))
+            self.ok(self.claim())  # the lock of the records is another one
+        self.assertEqual(child(code, self.path), held)  # the file is still there and blocks nobody
+
+    def test_neg_pass_lock_is_free_after_an_error_or_a_killed_process(self):
+        with self.assertRaises(ValueError), attn_ledger.pass_lock(self.path):
+            raise ValueError("private")
+        child("held = m.pass_lock(sys.argv[1])\nheld.__enter__()\nimport os\nos._exit(1)", self.path)
+        with attn_ledger.pass_lock(self.path) as held:
+            self.assertIs(type(held), str)
+
+    def test_neg_pass_lock_on_a_bad_path_is_refused(self):
+        for path in (None, 7, "", b"x", _BadPath(), self.root / "none" / "a.jsonl"):
+            with self.subTest(kind=type(path).__name__), attn_ledger.pass_lock(path) as held:
+                self.assertIs(type(held), Refused)
+                self.assertNotEqual(held.reason, "busy")
+
     def test_neg_other_process_cannot_claim_too(self):
         code = "m._WAIT_S = float(sys.argv[2])\nprint(m.claim_step(sys.argv[1], 'job:1', 'voice', 1, int(sys.argv[3])))"
         with attn_ledger._locked(str(self.path)):
