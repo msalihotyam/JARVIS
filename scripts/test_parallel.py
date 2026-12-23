@@ -110,6 +110,8 @@ _DURATION = re.compile(r"^\s*(\d+\.\d+)s\s+(\S.*)$", re.MULTILINE)
 _SEEN = re.compile(r"\b(\w+) \((tests\.[\w.]+)\)")
 _SKIPPED = re.compile(r" \.\.\. skipped (.*)$", re.MULTILINE)
 
+_NO_OPENPYXL = "NOT PROVEN: openpyxl is not installed in this Python; the real-library checks did not run"
+
 #: V2.1 C-5: the only skips CI's aggregate accepts, test id -> the reason it must skip with
 #: (a skipped schema-10 rollback proof must never pass as green). Any other skip fails it.
 ALLOWED_SKIPS = {
@@ -137,6 +139,23 @@ ALLOWED_SKIPS = {
         "no trusted CLI is installed on this machine",
     "tests.test_trusted_exec.LegitimateAvailabilityTests.test_a_real_resolution_survives_a_spawn_shaped_revalidation":
         "no trusted CLI is installed on this machine",
+    # XLSXEDIT1RL: GitHub's runner has no openpyxl. These 16 leave the list when it gets openpyxl.
+    "tests.test_xlsx_edit.ReloadTests.test_table_header_and_totals_row_refused": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_table_without_header_row_can_be_edited": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_append_goes_below_a_blank_table_header": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_array_formula_range_refused": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_array_formula_of_one_cell_can_be_replaced": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_unreadable_array_range_refused": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_reversed_range_refused": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_workbook_loaded_with_values_only_refused": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_date_format_answer_equals_the_library": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_hyperlink_goes_with_the_old_value": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_append_does_not_land_on_a_cell_with_only_a_link": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_number_outside_the_dates_refused_in_a_date_cell": _NO_OPENPYXL,
+    "tests.test_xlsx_edit.ReloadTests.test_streaming_workbooks_refused": _NO_OPENPYXL,
+    "tests.test_xlsx_real.RealLibraryTests.test_formula_text_opens_as_text": _NO_OPENPYXL,
+    "tests.test_xlsx_real.RealLibraryTests.test_created_file_loads_back_equal": _NO_OPENPYXL,
+    "tests.test_xlsx_real.RealLibraryTests.test_created_file_has_wide_columns": _NO_OPENPYXL,
 }
 
 
