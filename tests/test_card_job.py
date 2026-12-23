@@ -352,6 +352,32 @@ class OnceTests(_Base):
         self.assertIs(self.job.approve(RUN, HASH), True)
         self.assertEqual(len(self.started), 1)
 
+    def test_second_approval_during_failed_commit_not_started(self):
+        self.approved()
+        second = []
+
+        def commit(ledger, record):  # the first claim stands, its grant is not in the ledger and never will be
+            second.append(self.job.approve(RUN, HASH))
+            return Refused("write_failed")
+        with mock.patch.object(card_grant_store, "commit", commit):
+            self.assert_nothing(self.job.approve(RUN, HASH), "not_committed")
+        self.assertEqual(second, [Refused("start_pending")])
+        self.assertIs(self.job.approve(RUN, HASH), True)
+        self.assertEqual((len(self.started), len(self.grants())), (1, 1))
+
+    def test_neg_second_approval_during_the_start_is_already_started(self):
+        for _ in range(2):
+            self.approved()
+        second = []
+
+        def start(*args):
+            second.append(job.approve(RUN, HASH))
+            return self.start(*args)
+        job = self.make(start=start)
+        self.assertIs(job.approve(RUN, HASH), True)
+        self.assertEqual(second, [Refused("already_started")])
+        self.assertEqual((len(self.started), len(self.grants())), (1, 1))
+
     def test_neg_two_approvals_at_once_start_one_job(self):
         ids = [self.approved() for _ in range(2)]
         cards = [self.given(card_id) for card_id in ids]

@@ -19,6 +19,8 @@ Contracts for the caller:
   card on the screen is stale.
 - created with the reason "card not shown" means: the row write failed, but the
   card had been tapped by then; that tap's own result says what happened.
+- refused with "card not shown" means: the row write failed and the card can never
+  act. A tap that was still being checked at that moment gets the same answer.
 
 The durable store decides single use, and a card that was closed here stays
 closed for the life of the process, even if the store file is put back.
@@ -161,8 +163,9 @@ class CardFlow:
         if out.verdict not in (self._api.APPROVED, self._api.REJECTED) and not expired:
             return _refused(out.reason, card_id)
         # The one claim, before anything acts and never given back: whatever the store says later, this card is done.
-        if not self._claim(card_id):
-            return _refused("already resolved", card_id)
+        lost = self._claim(card_id)
+        if lost:
+            return _refused(lost, card_id)
         if expired:
             return self._close(card_id, bound, self._api.EXPIRED, _refused(out.reason, card_id))
         if out.verdict == self._api.REJECTED:
@@ -178,14 +181,15 @@ class CardFlow:
         return self._close(card_id, bound, self._api.APPROVED, Result(APPROVED, card_id=card_id))
 
     def _claim(self, card_id):
-        """Turn a live card into a closed one in one step; False when it is not live any more."""
+        """Turn a live card into a closed one in one step; "" when that worked, else why it is not live any more."""
         with self._lock:
             if self._bound.pop(card_id, None) is None:
-                return False
+                # Only a claim closes a card. Not live and not closed: create took it back, its row was never written.
+                return "already resolved" if card_id in self._closed else "card not shown"
             self._closed[card_id] = True
             if len(self._closed) > MAX_CLOSED:
                 del self._closed[next(iter(self._closed))]
-            return True
+            return ""
 
     def _close(self, card_id, bound, state, result):
         """Show the final state. A lost row does not change what happened; the note always tells it."""

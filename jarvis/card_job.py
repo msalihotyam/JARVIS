@@ -19,6 +19,9 @@ Everything outside is injected:
   consumes it first, and that is also the last expiry check.
 - ``ledger`` is the absolute path of the grant ledger.
 
+A second approval of the same job is refused either way: "already_started" once the first grant is in the ledger and
+its start was called, "start_pending" while that is still open. The first can yet fail there and start nothing.
+
 Use one CardJob for all approvals that can start a job: what it started is remembered per instance, so a second
 instance on the same ledger could start the same job again from a second approved card.
 """
@@ -62,6 +65,7 @@ class CardJob:
         self._lock = threading.Lock()
         # shortcut: one small entry per approved job, for the life of this instance; after a restart read_job decides
         self._started = set()
+        self._committed = set()  # of those, the ones whose grant is in the ledger
 
     def approve(self, ref, ref_hash):
         """True only when the job was started, else Refused(reason). No Exception gets out; an interpreter exit does."""
@@ -110,13 +114,14 @@ class CardJob:
         # Claimed before the commit, so a second card leaves no unused grant in the ledger.
         with self._lock:
             if (ref, ref_hash) in self._started:
-                return Refused("already_started")
+                return Refused("already_started" if (ref, ref_hash) in self._committed else "start_pending")
             self._started.add((ref, ref_hash))
         if card_grant_store.commit(self._ledger, issued.record) is not True:  # Refused is truthy
             with self._lock:
                 self._started.discard((ref, ref_hash))  # start was not called, another card may try
             return Refused("not_committed")
         # From here the claim is never given back: a failed start may have started something.
+        self._committed.add((ref, ref_hash))  # needs no lock: a look just before it hears "start_pending", still true
         try:
             done = self._start(ref, ref_hash, issued.grant) is True
         except Exception:  # noqa: BLE001 - no message goes out; it may hold private text

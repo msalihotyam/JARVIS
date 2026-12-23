@@ -3,6 +3,7 @@
 import itertools
 import os
 import tempfile
+import threading
 import unicodedata
 import unittest
 from collections.abc import Mapping
@@ -491,6 +492,41 @@ class RowTests(_Base):
         self.assert_result(early[1], card_flow.APPROVED)
         self.assert_result(flow.tap(self.entry(out.card_id)), card_flow.REFUSED, "already resolved")
         self.assertEqual(len(self.calls), 1)
+
+    def test_tap_before_failed_row_write_one_answer(self):
+        real = talk_card_store.open_store(self.path)
+        for choice in ("approve", "reject"):
+            with self.subTest(choice):
+                in_store, created, tapped, threads = threading.Event(), threading.Event(), [], []
+
+                def resolve(tap, in_store=in_store, created=created):
+                    out = real.resolve(tap)
+                    in_store.set()  # the store took the tap; create gives up before the tap can claim the card
+                    created.wait(30)
+                    return out
+
+                def write_row(row, choice=choice, in_store=in_store, tapped=tapped, threads=threads):
+                    self.rows.append(row)
+                    threads.append(threading.Thread(
+                        target=lambda: tapped.append(flow.tap(self.entry(row["card_id"], choice)))))
+                    threads[-1].start()
+                    in_store.wait(30)
+                    return False
+
+                self.rows.clear()
+                flow = self.make(store=SimpleNamespace(create=real.create, resolve=resolve), write_row=write_row,
+                                 random_bytes=os.urandom)
+                try:
+                    out = flow.create("plan", TEXT, RUN, HASH)
+                finally:
+                    created.set()
+                    for thread in threads:
+                        thread.join(60)
+                self.assertTrue(in_store.is_set())
+                self.assert_result(out, card_flow.REFUSED, "card not shown")
+                self.assertEqual(tapped, [out])  # both callers hear the same: never shown, nothing done
+                self.assertEqual((self.calls, self.states()), ([], [talk_card.PENDING]))
+                self.assert_result(flow.tap(self.entry(out.card_id)), card_flow.REFUSED, "unknown card")
 
     def test_closing_row_says_what_it_replaces(self):
         for choice, answer, wait, state in (

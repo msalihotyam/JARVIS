@@ -85,6 +85,13 @@ class NegativeTests(unittest.TestCase):
         self.none(row(reply_to="1"), key=1)
         self.none(row(), row(reply_to="reply-2"))  # one card, two replies: doubt
 
+    def test_second_pending_card_with_other_reply_gives_none(self):
+        here, there = row(), row(reply_to="reply-2")
+        for rows in ([here, there], [there, here], [here, there, here]):
+            for key in (REPLY, "reply-2"):  # the same card, open under two replies: neither can answer it
+                with self.subTest(order=[r["reply_to"] for r in rows], key=key):
+                    self.none(*rows, key=key)
+
     def test_neg_row_without_reply_not_returned(self):
         self.none(without("reply_to"))
         self.none(without("reply_to"), key=None)
