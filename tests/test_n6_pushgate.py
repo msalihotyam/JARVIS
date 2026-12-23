@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from jarvis import n6_pushgate as m
 from jarvis.n6_ffrehearse import GitUnavailable, sandbox_git
@@ -650,6 +651,76 @@ class PinnedRemoteTests(GateFixture):
                 self.rec = Rec(self.offline, hook)
                 self.assert_not_pushed(self.run_gate(**key), "refused", "manual key 1")
                 self.assertIn(("diff-tree", "-r", "-z", "--raw", "--no-renames", self.base, sha), self.rec.calls)
+
+    def rewind(self, when, target):
+        """A runner that sets the temp remote's main to ``target`` just before this git call.
+
+        ``self.push_met`` lists what remote main was when each push started: the proof that the rewind came first.
+        """
+        self.push_met = []
+
+        def hook(rec, args):
+            if args[0] == when and "ls-remote" in [c[0] for c in rec.calls]:
+                self.ok(self.remote, "update-ref", "refs/heads/main", target)
+            if args[0] == "push":
+                self.push_met.append(self.remote_main())
+        return Rec(self.offline, hook)
+
+    # N6PUSHREMOTE1FIX4, the accepted limit: remote main goes back after it was read, to an ancestor of what was read
+    def test_rewind_to_an_ancestor_pushes_only_what_was_on_main_or_checked(self):
+        old = [self.sha, self.commit(".claude/settings.json", "{}\n")]  # on remote main until the rewind
+        read = old[-1]
+        sha = self.commit("later.txt", "later\n")
+        name, record = self.key(sha)
+        for when in ("merge-base", "push"):
+            with self.subTest(when):
+                self.ok(self.repo, "push", "-q", "-f", str(self.remote), read + ":refs/heads/main")
+                self.rec = self.rewind(when, self.base)
+                verdict = self.run_gate(approval_name=name, approval=record)
+                self.assertEqual(verdict, m.Verdict("pushed", "key 1 and key 2 held", sha))
+                self.assertEqual(self.push_met, [self.base])
+                self.assertEqual(self.remote_main(), sha)
+                pushed = self.ok(self.remote, "rev-list", self.push_met[0] + ".." + sha).split()
+                checked = self.ok(self.remote, "rev-list", read + ".." + sha).split()
+                self.assertEqual(sorted(pushed), sorted(old + checked))
+                self.assertEqual(checked, [sha])
+                self.assertIn(("diff-tree", "-r", "-z", "--raw", "--no-renames", read, sha), self.rec.calls)
+
+    # the same limit, any other target: git refuses the push, whether this clone knows the side commit or not
+    def test_neg_rewind_to_a_side_commit_is_refused_and_not_reported_pushed(self):
+        self.ok(self.repo, "checkout", "-q", "main")
+        known = self.commit("side.txt", "side\n")
+        self.ok(self.repo, "push", "-q", str(self.remote), known + ":refs/heads/side")
+        self.ok(self.repo, "checkout", "-q", "cand")
+        unknown = self.ok(self.remote, "commit-tree", "-p", self.base, "-m", "s", self.base + "^{tree}")
+        self.assertNotEqual(self.g(self.repo, "cat-file", "-e", unknown)[0], 0)
+        read = self.sha
+        sha = self.commit("later.txt", "later\n")
+        name, record = self.key(sha)
+        for side in (known, unknown):
+            for when in ("merge-base", "push"):
+                with self.subTest(when, known=side == known):
+                    self.ok(self.repo, "push", "-q", "-f", str(self.remote), read + ":refs/heads/main")
+                    self.rec = self.rewind(when, side)
+                    verdict = self.run_gate(approval_name=name, approval=record)
+                    self.assertEqual(verdict, m.Verdict("blocked", "push outcome unknown: git push failed"))
+                    self.assertEqual(self.push_met, [side])
+                    self.assertEqual(self.remote_main(), side)
+
+    # the push ran: an answer that cannot be parsed leaves its outcome unknown, it is no plain gate error
+    def test_neg_confirmation_that_fails_while_parsed_is_an_unknown_outcome(self):
+        real = m._main_record
+        for error in (MemoryError, RecursionError, ValueError, type("OddError", (Exception,), {})):
+            def parse(out, error=error):
+                if "push" in [c[0] for c in self.rec.calls]:
+                    raise error("x")
+                return real(out)
+            with self.subTest(error.__name__), mock.patch.object(m, "_main_record", parse):
+                self.ok(self.remote, "update-ref", "refs/heads/main", self.base)
+                self.rec = Rec(self.offline)
+                self.assertEqual(self.run_gate(), m.Verdict(
+                    "blocked", "push outcome unknown: remote main could not be read: " + error.__name__))
+                self.assertEqual(self.remote_main(), self.sha)
 
     def test_neg_second_push_url_refused(self):
         for origin, text in ((f"url = {URL}\npushurl = {URL}\npushurl = {OTHER}\n", "push URL"),

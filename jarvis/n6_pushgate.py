@@ -190,7 +190,16 @@ def _main_record(out: str) -> str | None:
 
 
 def _pinned_main(git: Git, repo: Path) -> str:
-    """The commit the pinned remote's main names; read after the fetch, which must have brought it here."""
+    """The commit the pinned remote's main names (om); read after the fetch, which must have brought it here.
+
+    Accepted limit: the push does not demand that remote main still is om. If it was rewound since this read:
+    - to an ancestor R of om, the push brings R..om, which stood on main until then and passed this gate
+      before, plus om..candidate, which is checked now: no unseen change reaches main (the same holds for a
+      side commit the candidate merged, and for a deleted main, which the push makes again: whatever is not
+      in om's history is in om..candidate);
+    - to a commit outside the candidate's history, git refuses the push as no fast-forward.
+    A lease is not used: it is a kind of push that may rewrite main, and this project never sends one.
+    """
     rc, out = _run(git, repo, "ls-remote", PINNED_REMOTE, "refs/heads/main")
     om = _main_record(out) if rc == 0 else None
     if om is None:
@@ -204,11 +213,12 @@ def _confirm_pushed(git: Git, repo: Path, sha: str) -> None:
     """Block unless the pinned remote's main now is ``sha``: git push can exit 0 and send nothing."""
     try:  # not FETCH_HEAD: another fetch in this worktree could write it in between
         rc, out = _run(git, repo, "ls-remote", PINNED_REMOTE, "refs/heads/main")
+        main = _main_record(out) if rc == 0 else None
     except Exception as exc:  # noqa: BLE001 - the push ran, so its outcome is unknown
         raise _block("push outcome unknown: remote main could not be read: " + type(exc).__name__) from exc
     if rc != 0:
         raise _block("push outcome unknown: remote main could not be read")
-    if _main_record(out) != sha:
+    if main != sha:
         raise _block("push outcome unknown: remote main does not show the approved commit")
 
 
