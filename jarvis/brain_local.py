@@ -3,7 +3,8 @@
 answer() gives the reply text, or None: the turn then goes to the brain as today. None is always the safe result, so
 a phrase is answered only when it stands in the closed list below AND router_tr gives it the same L0 intent. A phrase
 that can point back into the talk ("hangi gün", "tarih ne", "saati söyler misin", "peki saat kaç") or can carry a
-consent ("tamam teşekkürler") is left out on purpose. Pure: no I/O, no clock read, no log; nothing raises.
+consent ("tamam teşekkürler") is left out on purpose. The raw text is checked first: normalize drops a flag or a
+currency sign, and with it the question. Pure: no I/O, no clock read, no log; nothing raises.
 """
 from __future__ import annotations
 
@@ -22,7 +23,14 @@ _MONTHS = ("Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "A�
 _TIME, _DATE = "time.now", "date.today"
 _HELP = " Nasıl yardımcı olabilirim?"
 
-# Everything below is in router_tr.normalize form.
+# The only characters a text may hold. The marks are those of the Turkish letters, for a text with split accents.
+_PLAIN = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ÇĞİÖŞÜçğıöşüÂÎÛâîû"
+                   "\u0302\u0306\u0307\u0308\u0327" " '\u2019.,!?:;-")
+# What may end a greeting or thanks besides: smiling faces, a waving hand, folded hands, a red heart.
+_FRIENDLY = "\U0001f600\U0001f601\U0001f603\U0001f604\U0001f60a\U0001f642\U0001f917\u263a\U0001f44b\U0001f64f\u2764"
+
+# Everything below is in router_tr.normalize form. A filler is skipped only beside a time or date question: beside
+# thanks or a greeting it can be a question of its own ("Teşekkürler. Şimdi?").
 _FILLER = frozenset({"jarvis", "hey", "lutfen", "acaba", "simdi", "bana"})
 _ASKED = {
     _TIME: ("saat kac", "saat kactir", "saat kac oldu", "saat kac olmus", "su an saat kac", "suan saat kac",
@@ -49,9 +57,11 @@ _SAID = {
     },
 }
 # phrase -> (the router intent it must have, the fixed reply or None when the clock gives it)
-_PHRASES = {phrase: (intent, None) for intent, phrases in _ASKED.items() for phrase in phrases}
-_PHRASES.update({phrase: (intent, reply) for intent, replies in _SAID.items()
-                 for reply, phrases in replies.items() for phrase in phrases})
+_CLOCKED = {phrase: (intent, None) for intent, phrases in _ASKED.items() for phrase in phrases}
+_PHRASES = dict(_CLOCKED)
+_PHRASES.update({form: (intent, reply) for intent, replies in _SAID.items()
+                 for reply, phrases in replies.items() for phrase in phrases
+                 for form in ((phrase,) if "jarvis" in phrase else (phrase, phrase + " jarvis", "jarvis " + phrase))})
 
 
 def _local(now, tz) -> datetime | None:
@@ -76,11 +86,15 @@ def answer(text, attachments, now, tz) -> str | None:
     if type(attachments) is not tuple or attachments:
         return None
     try:
-        norm = router_tr.normalize(text)
-        found = _PHRASES.get(norm) or _PHRASES.get(" ".join(w for w in norm.split() if w not in _FILLER))
-        if found is None:
+        raw = text.replace("\u263a\ufe0f", "\u263a").replace("\u2764\ufe0f", "\u2764").rstrip(" ")
+        words = raw.rstrip(_FRIENDLY + " ")
+        if not _PLAIN.issuperset(words):
             return None
-        route = router_tr.route(text)
+        norm = router_tr.normalize(words)
+        found = _PHRASES.get(norm) or _CLOCKED.get(" ".join(w for w in norm.split() if w not in _FILLER))
+        if found is None or (words != raw and found[1] is None):  # no emoji beside a time or date question
+            return None
+        route = router_tr.route(words)
         if (route.lane, route.intent) != ("L0", found[0]):
             return None
     except Exception:  # a router fault costs only the fast answer; the text stays out of any message

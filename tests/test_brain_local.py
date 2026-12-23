@@ -101,6 +101,26 @@ class NegativeTests(unittest.TestCase):
             self.none("yarın günlerden ne", "tokyoda saat kaç", "")
         route.assert_not_called()
 
+    def test_neg_symbol_beside_a_question_is_none(self):
+        # router_tr.normalize drops all of these, so only the raw text shows that something else is asked
+        self.none("\U0001f1ef\U0001f1f5 saat kaç?", "saat kaç \U0001f1ef\U0001f1f5", "saat kaç \U0001f1fa\U0001f1f8",
+                  "Saat kaç \u20ba?", "saat kaç $", "saat kaç \u20ac", "saat kaç \U0001f5fc", "saat kaç \u2708\U0001f5fd",
+                  "saat kaç \u2708\ufe0f", "saat kaç +", "saat kaç @", "saat kaç %", "saat kaç / ", "saat kaç (?)",
+                  "saat_kaç", "saat kaç \u2192", "saat kaç\u200d", "saat kaç\u20e3", "saat kaç\x00", "saat\u2028kaç",
+                  "saat\nkaç", "\uff53aat kaç", "saat kaç\u0336", "bugün günlerden ne \U0001f1ef\U0001f1f5",
+                  "saat kaç \U0001f642", "bugün günlerden ne \U0001f64f")  # a friendly emoji ends no question either
+
+    def test_neg_symbol_beside_thanks_or_greeting_is_none(self):
+        self.none("teşekkürler \U0001f44e", "teşekkürler \U0001f44d", "merhaba \U0001f1ef\U0001f1f5", "merhaba $",
+                  "sağol \U0001f621", "\U0001f642 merhaba", "merhaba \U0001f642 jarvis", "merhaba \U0001f642?",
+                  "teşekkürler \U0001f642\U0001f44e", "teşekkürler \U0001f44e\U0001f642", "\U0001f642", "merhaba \ufe0f",
+                  "teşekkürler \u2764\ufe0f\u200d\U0001f525", "merhaba \U0001f44b saat kaç")
+
+    def test_neg_filler_beside_thanks_or_greeting_is_none(self):
+        self.none("Teşekkürler. Şimdi?", "teşekkürler, acaba?", "merhaba, bana?", "şimdi teşekkürler",
+                  "acaba merhaba", "sağol, lütfen", "Lütfen! Merhaba", "günaydın hey", "hey jarvis, şimdi?",
+                  "iyi akşamlar jarvis, acaba", "Tesekkurler. Simdi?", "TEŞEKKÜRLER ŞİMDİ")
+
     def test_neg_text_wrong_type_is_none(self):
         class Text(str):
             pass
@@ -165,6 +185,19 @@ class AnswerTests(unittest.TestCase):
                 self.assertEqual(ask(text), reply)
                 self.assertEqual(ask(text, now=None, tz=None), reply)  # these need no clock
 
+    def test_friendly_emoji_may_end_a_greeting_or_thanks(self):
+        for text, reply in (("merhaba \U0001f44b", HELLO), ("Selam Jarvis! \U0001f642\U0001f60a ", HELLO),
+                            ("teşekkürler\U0001f64f", "Rica ederim!"), ("sağ ol \u2764\ufe0f", "Rica ederim!"),
+                            ("teşekkür ederim \u263a", "Rica ederim!"), ("Jarvis, teşekkürler!", "Rica ederim!")):
+            with self.subTest(text=text):
+                self.assertEqual(ask(text), reply)
+
+    def test_filler_beside_the_time_question_is_answered(self):
+        for text in ("şimdi saat kaç", "saat kaç acaba?", "bana saat kaç", "Hey Jarvis, saat kaç; lütfen!",
+                     "'saat kaç'", "\u2019saat kaç\u2019 -"):
+            with self.subTest(text=text):
+                self.assertEqual(ask(text), "Saat 14:05.")
+
     def test_case_punctuation_and_accents(self):
         for text in ("Saat kaç?", "SAAT KAÇ", "saat kac", "  saat   kaç ", "Jarvis, saat kaç oldu?",
                      "saat kaç lütfen", "saat... kaç...", "şu an saat kaç", "saat kac\u0327"):
@@ -181,7 +214,7 @@ class AnswerTests(unittest.TestCase):
     def test_router_corpus(self):
         """The router's own examples: an answer only ever comes for a row of the same read-only intent."""
         starts = {"time.now": ("Saat ",), "date.today": ("Bugün ",), "thanks": ("Rica ederim!",),
-                  "greet": ("Merhaba!", "Günaydın!", "İyi ", "Aleyküm selam!", "Görüşürüz!")}
+                  "greet": ("Merhaba!", "Günaydın!", "Tünaydın!", "İyi ", "Aleyküm selam!", "Görüşürüz!")}
         seen = set()
         for line in CORPUS.read_text(encoding="utf-8").splitlines():
             row = json.loads(line) if line.strip() else {}
