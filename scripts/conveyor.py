@@ -8299,9 +8299,9 @@ class Conveyor:
             if STATE_DOC not in [f.strip().replace("\\", "/") for f in files]:
                 protected = any(key1_path(f) for f in files)
                 out.update(key="manual" if protected else "auto", protected=protected)
-            age = int(self.now() - min(m["at"] for m in picked))
-            if age >= 0:
-                out["age_s"] = age
+            now, ats = self.now(), [m["at"] for m in picked]
+            if all(type(a) in (int, float) and a <= now for a in ats):  # no bool, no NaN, none ahead of now
+                out["age_s"] = int(now - min(ats))
         except Exception:
             pass
         return out
@@ -10789,7 +10789,7 @@ class Conveyor:
         commit's paths, or that patch-id commit. Fail closed: origin/main unknown, any git error or
         unparsable output, a merge, root, empty or binary-only commit is False. A "-" commit that
         main reverted later still counts (as off_main's cherry step). `said`: a set that gets
-        "origin/main" only when every check answered and a commit is not there (see off_main)."""
+        "origin/main" only when every check answered, a commit is not there and content_missing."""
         hexsha = r"[0-9a-f]{40}|[0-9a-f]{64}"
         doubt = []  # checks that git did not answer: a False after one is no answer either
 
@@ -10855,13 +10855,38 @@ class Conveyor:
                             hit = m
                             break
                 if not hit:
-                    if said is not None and not doubt:
+                    if said is not None and not doubt and self.content_missing(om, ref):
                         said.add("origin/main")
                     return False, f"{branch} has commits not on origin/main (first {c[:7]})"
                 pairs.append({"commit": c, "main": hit, "how": how})
         except Exception as e:  # a timeout etc.
             return False, f"git failed: {type(e).__name__}"
         return True, pairs
+
+    def content_missing(self, main, ref):
+        """N6INBOXPACK1RL3RBFIX: True only when git answered that `main` lacks content of `ref`: a path
+        whose content the lane changed since the merge base and that no commit of main touched since.
+        Line content is not compared: repeated lines, a merge driver or later main edits can make landed
+        work look missing. So a path main touched too is no answer (the work may have landed there under
+        other commits), nor are two merge bases, an error or a timeout. Only for `said`: no deletion
+        and no reason depends on it."""
+        try:
+            rc, out = self.cmd([*GIT_PIN, "rev-parse", "--verify", "--quiet", f"{main}^{{commit}}"])
+            tip = out.strip()
+            if rc != 0 or not SHA_RE.fullmatch(tip):
+                return False
+            rc, out = self.cmd([*GIT_PIN, "merge-base", "--all", tip, ref])
+            base = out.strip()
+            if rc != 0 or not SHA_RE.fullmatch(base):
+                return False
+            rc, out = self.cmd([*GIT_PIN, "diff", "--name-only", "--ignore-submodules=none", "--no-renames", "-z",
+                                base, ref])
+            log = self.paths_log(f"{base}..{tip}", "-m", "--diff-merges=separate")
+            if rc != 0 or not out.endswith("\0") or log is None:
+                return False
+            return bool(set(filter(None, out.split("\0"))).difference(*(paths for _, paths in log)))
+        except Exception:  # a timeout etc.
+            return False
 
     def off_main(self, branch, tip=None, pairs=None, said=None):
         """None when nothing reachable from `branch` is missing on local main, else (reason,
@@ -10877,8 +10902,9 @@ class Conveyor:
         a list filled with {commit, main, how: "content"} per commit of main..ref ("main": the
         oldest local main commit after the previous pair on its paths, see pair_on_main), so a
         cleanup snapshot records this proof; an unpairable commit or a git error leaves [None].
-        `said`: a set that gets "main" only when git answered that the content is not equal there; a git
-        error, an unparsable answer or a merge commit is a reason too but no such answer. With the answer
+        `said`: a set that gets "main" only when git answered that content is missing there (see
+        content_missing; a "+" line alone is no such answer, a squash or a split gives one too); a git
+        error, an unparsable answer or a merge commit is a reason but no such answer. With the answer
         None it holds only the name of the exception that stopped the pairing, if one did."""
         main, ref = "refs/heads/main", tip or f"refs/heads/{branch}"
         rc, out = self.cmd([*GIT_PIN, "cherry", main, ref])
@@ -10889,7 +10915,7 @@ class Conveyor:
             if not line.startswith(("+ ", "- ")) or not sha:
                 return f"git cherry main {branch}: unparsable {line[:40]!r}", None
             if line[0] == "+":
-                if said is not None:
+                if said is not None and self.content_missing(main, ref):
                     said.add("main")
                 return f"{branch} has commits not on main (first {sha[:7]})", sha
         rc, out = self.cmd([*GIT_PIN, "rev-list", f"{main}..{ref}"])
@@ -10910,7 +10936,7 @@ class Conveyor:
             return f"git diff main {branch} rc={rc}", sha
         missing = changed & set(filter(None, out.split("\0")))
         if missing:
-            if said is not None:
+            if said is not None and self.content_missing(main, ref):
                 said.add("main")
             return f"{branch} content not on main ({min(missing)})", sha
         rc, out = self.cmd([*GIT_PIN, "rev-list", "--merges", f"{main}..{ref}"])
@@ -10928,28 +10954,33 @@ class Conveyor:
             pairs[:] = found or [None]  # unpairable: no complete proof, so cleanup_snapshot writes "unknown", never a guess
         return None
 
+    def paths_log(self, span, *merges):
+        """[(sha, {path, ...})] of the commits of `span`, oldest first, from one git log (not one git call
+        per commit), or None. `merges`: the git options that list a merge's paths (without them it has
+        none). -z prints file names raw, so a name can hold the record mark and a sha: the shas read
+        must be exactly those of git rev-list."""
+        rc, out = self.cmd([*GIT_PIN, "log", "--reverse", *merges, "--no-renames", "--ignore-submodules=none",
+                            "--name-only", "-z", "--format=%x01%H", span])
+        rc2, revs = self.cmd([*GIT_PIN, "rev-list", "--reverse", span]) if rc == 0 else (rc, "")
+        recs = []
+        for r in out.split("\x01")[1:]:
+            sha, paths = r[:40], set(filter(None, r[40:].removeprefix("\0").removeprefix("\n").split("\0")))
+            if merges and recs and recs[-1][0] == sha:  # a merge has one record per parent
+                recs[-1][1].update(paths)
+            else:
+                recs.append((sha, paths))
+        return recs if rc == rc2 == 0 and [sha for sha, _ in recs] == revs.split() else None
+
     def pair_on_main(self, ref, main, commits):
         """N6P4INBOX2FIX3: each lane commit (oldest first) -> the oldest main commit after the previous
         pair that touches its paths (F3), else the nearest one before it; None when any is unpairable.
         Paths are matched in Python, never passed on argv (F5: the Windows 32767-char command line)."""
         # shortcut: path overlap, not patch-id; an unrelated main commit on a shared file can win, upgrade if the judge needs exact picks
-        rc, out = self.cmd([*GIT_PIN, "log", "--reverse", "--no-renames", "--ignore-submodules=none",
-                            "--name-only", "-z", "--format=%x01%H", f"{ref}..{main}"])
-        if rc != 0:
+        log, lane = self.paths_log(f"{ref}..{main}"), self.paths_log(f"{main}..{ref}")
+        if log is None or lane is None or [c for c, _ in lane] != commits:
             return None
-        log = []
-        for rec in out.split("\x01")[1:]:
-            sha, rest = rec[:40], rec[40:]
-            if not SHA_RE.fullmatch(sha):
-                return None
-            log.append((sha, set(filter(None, rest.lstrip("\n\0").split("\0")))))
         found, at = [], -1
-        for c in commits:
-            rc, out = self.cmd([*GIT_PIN, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
-                                "--no-renames", "--ignore-submodules=none", c])
-            paths = set(filter(None, out.split("\0")))
-            if rc != 0 or not paths:
-                return None
+        for c, paths in lane:
             order = [*range(at + 1, len(log)), *range(at, -1, -1)]  # forward first, then back (reordered picks)
             hit = next((i for i in order if log[i][1] & paths), None)
             if hit is None:

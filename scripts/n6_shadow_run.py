@@ -1217,6 +1217,8 @@ def cleanup_inbox(root: Path) -> int:
                 shas_ok = (shas_ok and type(picks) is dict and type(commits) is list and commits
                            and set(picks) == set(commits) and len(commits) == len(set(commits))
                            and commits[-1] == head and sorted(shas) == sorted(set(picks.values())))
+            elif type(dec) is dict and dec.get("event") == "cleanup":  # a removal without picks: only the head itself
+                shas_ok = shas in ([], [head])  # none: no proof, the judge disagrees, so the row stays
             timeout = row.get("timeout_s")  # F4: a positive bounded int, never a bool
             timeout_ok = type(timeout) is int and 0 < timeout <= 10**7
         except (KeyError, TypeError, ValueError, RecursionError):
