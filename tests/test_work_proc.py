@@ -3,12 +3,15 @@ import ast
 import dataclasses
 import itertools
 import json
+import os
+import runpy
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -150,8 +153,74 @@ class ChildMainTest(Tmp):
         missing = self.root / "none" / "jarvis.db"
         self.assertEqual(self.main([], db=missing), (1, {"end": "no_db", "runs": []}))
         self.assertFalse(missing.exists())
-        code = work_proc.main(self.argv())  # production: no project_drive/steps provider yet
+        code = work_proc.main(self.argv())  # only __main__ brings a drive and steps
         self.assertEqual((code, job_sources.read_work_report(self.report)), (1, {"end": "no_drive", "runs": []}))
+
+    # AC2CHILD1: only __main__ brings the production drive and steps.
+    def dunder_main(self, **kw):
+        """``python -m jarvis.work_proc`` in this process: its exit code and its report."""
+        with (mock.patch.object(sys, "argv", ["work_proc", *self.argv(**kw)]),
+              open(os.devnull, "w") as null, mock.patch.object(sys, "stdout", null),
+              mock.patch.object(sys, "stderr", null), warnings.catch_warnings()):
+            warnings.simplefilter("ignore", RuntimeWarning)  # runpy: the module is imported already
+            with self.assertRaises(SystemExit) as end:
+                runpy.run_module("jarvis.work_proc", run_name="__main__")
+        return end.exception.code, job_sources.read_work_report(self.report)
+
+    def test_main_without_drive_still_ends_no_drive(self):
+        for kw in ({}, {"held": {}}, {"steps": lambda *_a: ()}, {"drive": lambda *_a: {}}):
+            with self.subTest(kw=list(kw)):
+                self.assertEqual(work_proc.main(self.argv(), **kw), 1)
+                self.assertEqual(job_sources.read_work_report(self.report), {"end": "no_drive", "runs": []})
+        self.assertFalse(self.leases.exists())
+
+    def test_unknown_run_never_builds_a_provider(self):
+        with (mock.patch("jarvis.work_provider.project_drive") as drive,
+              mock.patch("jarvis.work_provider.slice_steps") as steps):
+            self.assertEqual(self.dunder_main(run="nope"), (1, {"end": "unknown_run", "runs": []}))
+        drive.assert_not_called()
+        steps.assert_not_called()
+
+    def test_dunder_main_passes_provider(self):
+        seen = []
+
+        def steps(core, run_id):
+            return [lambda: seen.append((run_id, core.project_drive(run_id, "step"), self.other_lease()))]
+        with (mock.patch("jarvis.work_provider.project_drive", return_value=lambda *a: a) as drive,
+              mock.patch("jarvis.work_provider.slice_steps", return_value=steps) as made):
+            self.assertEqual(self.dunder_main(), (0, {"end": "done", "runs": []}))
+        self.assertEqual(seen, [("r", ("r", "step"), None)])
+        made.assert_called_once_with()
+        given = drive.call_args.kwargs
+        self.assertEqual((given["boot_id"], given["granted_targets"], given["quota_available"]()), (BOOT, (), False))
+        self.assertEqual(given["held"]["lease_dir"], self.leases)
+        lease = given["held"]["held_lease"]
+        self.assertEqual((lease.owner, lease.slice_id), (BOOT, "r"))
+
+    def test_dunder_main_without_a_grant_drives_nothing(self):
+        core = AgentCore(ToolRegistry(), SQLiteMemoryStore(self.db))
+        core.create_project_slice_tasks(core.start_session("project").id, "r", at=NOW)
+        before = run_state(self.db)
+        with mock.patch("jarvis.work_driver.drive") as driven:
+            self.assertEqual(self.dunder_main(), (1, {"end": "failed", "runs": []}))
+        driven.assert_not_called()
+        self.assertIs(run_state(self.db), before)
+        self.assertIsNotNone(self.other_lease())
+        # The driver itself answers with the typed refusal, it does not raise.
+        self.leases = self.root / "leases2"
+        said = []
+        with mock.patch("jarvis.work_provider.slice_steps", return_value=lambda core, run: [
+                lambda: said.append(core.project_drive(run, None))]):
+            self.assertEqual(self.dunder_main()[0], 0)
+        self.assertEqual(said, [jr.Refused("granted_targets")])
+
+    def test_without_a_snapshot_the_lease_is_renewed_once_per_step(self):
+        real = n6_lease.renew
+        # The second renewal of a step meets a held lock: without a snapshot there is none.
+        with mock.patch.object(n6_lease, "renew", autospec=True) as renew:
+            renew.side_effect = lambda *a: real(*a) if renew.call_count == 1 else None
+            self.assertEqual(self.main([lambda: None]), (0, {"end": "done", "runs": []}))
+        self.assertEqual(renew.call_count, 1)
 
     def test_bad_values_write_bad_args(self):
         cases = [{"boot": "XYZ"}, {"boot": BOOT.upper()}, {"run": "../r"}, {"run": "a b"}, {"run": "r" * 65},

@@ -484,6 +484,52 @@ class WiringTests(Base):
         self.ports.lease_release(self.step)
         self.assertEqual(sorted(p.name for p in self.home.iterdir()), before)  # no lease file
 
+    # AC2CHILD1: work_proc holds the driver lease and lends it to the ports.
+    def lend(self, clock, **over):
+        return build_ports(**{
+            "store": mock.Mock(), "manager": self.manager, "target": self.repo, "lease_target": "project/",
+            "run_id": RUN, "boot_id": "boot-1", "clock": clock, "lease": timedelta(minutes=5),
+            "targets": {"allowed.txt": "file"}, "jarvis_repo": False, "checks": [("python", "-m", "unittest")],
+            "base_result": TestResult(3, frozenset()), "locked_fixture_hash": "a" * 64, "plan_hash": "p" * 64,
+            "lease_dir": self.home} | dict.fromkeys(("fixture_hash", "review", "worker", "route", "task",
+                                                     "budget_exhausted", "needs_input", "verify_cwd",
+                                                     "link_rescan")) | over)
+
+    def test_a_taken_over_lent_lease_is_fenced_and_never_claimed_again(self):
+        path, now = self.home / f"{RUN}.json", [T0]
+        lent = n6_lease.acquire(path, "boot-1", RUN, 60.0, T0.timestamp())
+        ports = self.lend(lambda: now[0], held_lease=lent)
+        now[0] = T0 + timedelta(seconds=61)
+        other = n6_lease.acquire(path, "boot-2", RUN, 60.0, now[0].timestamp())
+        with mock.patch.object(n6_lease, "acquire", side_effect=AssertionError("a second claim")):
+            for _ in range(2):
+                with self.assertRaises(n6_lease.Fenced):
+                    ports.lease_claim(self.step)
+            wrote = []
+            self.assertFalse(ports.lease_fenced(lent, lambda: wrote.append(1)))
+        self.assertEqual(wrote, [])
+        self.assertTrue(n6_lease.check(path, other, now[0].timestamp()))
+
+    def test_a_lent_lease_is_renewed_and_left_with_its_holder(self):
+        path, now = self.home / f"{RUN}.json", [T0]
+        lent = n6_lease.acquire(path, "boot-1", RUN, 60.0, T0.timestamp())
+        ports = self.lend(lambda: now[0], held_lease=lent)
+        claim = ports.lease_claim(self.step)
+        self.assertEqual((claim.epoch, claim.owner), (lent.epoch, "boot-1"))
+        now[0] = T0 + timedelta(seconds=61)  # past the lent expiry: nobody takes the run over
+        self.assertIsNone(n6_lease.acquire(path, "boot-2", RUN, 60.0, now[0].timestamp()))
+        ports.lease_release(self.step)
+        self.assertTrue(n6_lease.release(path, lent, now[0].timestamp()))
+
+    def test_a_lent_lease_must_be_the_one_of_this_run(self):
+        good = n6_lease.Lease("boot-1", RUN, 1, T0.timestamp() + 60)
+        self.lend(self.clock, held_lease=good)
+        for over in ({"held_lease": "x"}, {"held_lease": good, "lease_dir": None},
+                     {"held_lease": n6_lease.Lease("boot-2", RUN, 1, good.expires)},
+                     {"held_lease": n6_lease.Lease("boot-1", "run2", 1, good.expires)}):
+            with self.subTest(over=over), self.assertRaisesRegex(StageError, "held_lease"):
+                self.lend(self.clock, **over)
+
     def test_apply_intent_reports_key_and_receipt(self):
         self.assertIsNone(self.ports.apply_intent(self.step))
         self.ports.append_event(EventKind.PROGRESS, self.step.key,

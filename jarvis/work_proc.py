@@ -9,6 +9,9 @@ JSON file the service validates at byte level) go back; no child text reaches a 
 AC3CHILD1, off unless the caller passes the paths: a snapshot file with the run's row and the preview
 of its newest checkpoint, written before every step and at the end, and an inbox whose corrections
 join the findings of the next worker task. A correction is data for that prompt: it approves nothing.
+
+AC2CHILD1: run as a program it passes the work_provider drive and steps. No operator grant and no live
+worker, reviewer or stage manager reach a child yet, so that drive refuses every slice.
 """
 from __future__ import annotations
 
@@ -18,7 +21,7 @@ import re
 import sys
 import time
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from jarvis import job_registry as jr
@@ -72,18 +75,20 @@ def _report(path, end, runs):
         return False
 
 
-def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None, git=None):
+def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None, git=None, held=None):
     """0 when the end is "done", 1 for any other end, 2 when argv has no trusted report path.
     The end goes to the report file. Never raises.
 
     ``inbox`` is the absolute folder of the correction inbox and ``snapshot`` the snapshot file; None
     leaves that part off. ``redact`` and ``git`` are what work_card and work_preview take: without
-    ``redact`` every text in the row is hidden, without ``git`` the preview is empty."""
+    ``redact`` every text in the row is hidden, without ``git`` the preview is empty.
+
+    ``held`` is a dict that always has the driver lease of this child, for work_provider.project_drive."""
     pairs = _pairs(argv)
     if pairs is None:
         return 2
     try:
-        extras = (inbox, snapshot, redact, git)
+        extras = (inbox, snapshot, redact, git, held)
         end, runs = _work(pairs, drive, steps, *extras) if _values_ok(pairs) else ("bad_args", [])
     except Exception:  # noqa: BLE001 - the child never raises; the report says how it ended
         end, runs = "failed", []
@@ -160,14 +165,12 @@ def _row(memory, run_id, job_id, redact, git):
                                redact=redact, preview=preview)
 
 
-def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None):
+def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None, held=None):
     db = Path(pairs["--db"])
     if not db.is_file():
         return "no_db", []  # never create a ledger
     if pairs["--mode"] == "run" and (not callable(drive) or not callable(steps)):
-        # shortcut: no production project_drive/steps provider exists yet, so a production run ends
-        # here before the store opens; wire one in when the drive deps get a factory.
-        return "no_drive", []
+        return "no_drive", []  # before the store opens; only __main__ brings the production pair
     from jarvis.core import AgentCore
     from jarvis.memory import SQLiteMemoryStore
     from jarvis.registry import ToolRegistry
@@ -186,6 +189,9 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None)
     lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time())
     if lease is None:
         return "busy", []  # another driver holds this run (or held it and died before its TTL)
+    if held is not None:
+        # Once is enough: a renewal keeps the epoch, and the lease file has the newest expiry.
+        held.update(lease_dir=path.parent, held_lease=lease)
     stops = jr.FileStopMarkStore(Path(pairs["--state"]))
 
     def stopped():
@@ -225,10 +231,11 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None)
             if lease is None:
                 return "busy", []
             snap()
-            # both again: git may take long to build the preview, so the lease may be another driver's now
-            lease = n6_lease.renew(path, lease, DRIVER_TTL_S, time.time())
-            if lease is None:
-                return "busy", []
+            if snapshot is not None:
+                # both again: git may take long to build the preview, so the lease may be another driver's now
+                lease = n6_lease.renew(path, lease, DRIVER_TTL_S, time.time())
+                if lease is None:
+                    return "busy", []
             end = stopped()
             if end is not None:
                 return end, []
@@ -240,9 +247,33 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None)
             n6_lease.release(path, lease, time.time())
 
 
+def _production(argv):
+    """The keyword arguments of main for a real child. Each part is built only when the run asks for it,
+    so a run that is unknown, busy or stopped builds nothing."""
+    held = {}
+
+    def drive(run_id, step):
+        from jarvis import work_provider
+
+        # shortcut: no source for the operator's grant or the live ports exists yet, so the grant is empty
+        # and project_drive refuses; pass both in here when AC2WIRE1 brings them to the child.
+        made = work_provider.project_drive(
+            boot_id=_pairs(argv)["--boot"], clock=lambda: datetime.now(timezone.utc),
+            lease=timedelta(seconds=DRIVER_TTL_S), granted_targets=(), usage=lambda _run: None,
+            quota_available=lambda: False, deps=lambda _run, _step: {}, held=held)
+        return made(run_id, step) if callable(made) else made
+
+    def steps(core, run_id):
+        from jarvis import work_provider
+
+        return work_provider.slice_steps()(core, run_id)
+
+    return {"drive": drive, "steps": steps, "held": held}
+
+
 if __name__ == "__main__":
     try:  # no child text reaches a window: the report file is the only channel back
         sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
     except OSError:
         pass
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:], **_production(sys.argv[1:])))

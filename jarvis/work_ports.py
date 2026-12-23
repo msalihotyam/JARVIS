@@ -262,13 +262,15 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 link_rescan: Callable[[Stage], Iterable[str]],
                 run_check: Callable[..., CheckResult] = _run_check,
                 binary_targets: Iterable[str] = (),
-                lease_dir: object = None) -> types.SimpleNamespace:
+                lease_dir: object = None, held_lease: object = None) -> types.SimpleNamespace:
     """Return the ports object jarvis.work_driver.drive expects.
 
     lease_target is the literal relative name the lease is held under, or a
     sequence of them, all claimed per step or none.
     lease_dir (DRIVERLEASE1) adds a fenced cross-process driver lease per run at
     <lease_dir>/<run_id>.json, taken before the targets; None keeps the old ports.
+    held_lease (AC2CHILD1) is that lease when the caller already holds it: the ports check
+    and renew it, but never take a new one and never release it.
     review(stage, diff) returns a work_review.GateDecision; fixture_hash(dir)
     hashes the fixtures of a git-free export of the judged commit.
     """
@@ -281,6 +283,10 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         raise StageError("boot_id must be a non-empty string")
     if lease_dir is not None and not isinstance(lease_dir, PurePath):
         raise StageError("lease_dir must be a path")
+    if held_lease is not None and (
+            not isinstance(held_lease, n6_lease.Lease) or lease_dir is None
+            or held_lease.owner != boot_id or held_lease.slice_id != run_id):
+        raise StageError("held_lease must be this run's driver lease in lease_dir")
     # _ID admits no '.', so the run's lease file cannot leave lease_dir.
     driver = None if lease_dir is None else Path(lease_dir) / f"{run_id}.json"
     target = Path(target)
@@ -306,7 +312,8 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
     if not leased:
         raise StageError("no lease target")
 
-    held: list[n6_lease.Lease] = []  # the driver lease this builder holds, at most one
+    # The driver lease these ports write under, at most one.
+    held: list[n6_lease.Lease] = [] if held_lease is None else [held_lease]
 
     def _lease_call(fn: Callable[..., _T], *args: object) -> _T:
         # F5: an unusable lease_dir or lock file is a typed refusal, never a raw OSError.
@@ -332,7 +339,8 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
             got = _renew()
             if got is None:
                 # The token is dropped only once lost; a still-current one stays for the next claim.
-                if not lease_check(held[0]):
+                # The caller's lease stays even then: a new claim would drive a run the caller has lost.
+                if held_lease is None and not lease_check(held[0]):
                     held.clear()
                 raise n6_lease.Fenced(f"driver lease for {run_id} could not be renewed")
             held[0] = got
@@ -352,6 +360,8 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                     held[0] = got
 
     def driver_release() -> None:
+        if held_lease is not None:
+            return  # the caller still needs it for the next step and releases it itself
         # F4: the token is dropped only once released, or once lost to expiry (nothing to give back).
         for _ in range(_LOCK_TRIES if held else 0):
             if (_lease_call(n6_lease.release, held[0], clock().timestamp())

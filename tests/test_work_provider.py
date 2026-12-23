@@ -3,6 +3,7 @@
 Only work_driver.drive is faked; build_ports is the real one. No worker, model, check process
 or network call runs, the provider's clock is fixed and every path lies under TEMP.
 """
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -11,8 +12,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from jarvis import job_registry as jr, job_sources, work_proc
-from jarvis.contracts import RunStatus, Task
+from jarvis import job_registry as jr, job_sources, n6_lease, work_proc
+from jarvis.contracts import VISIBILITY_MAX_LIMIT, RunStatus, Task
 from jarvis.core import AgentCore
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
@@ -20,6 +21,8 @@ from jarvis.work_controls import Budget, Usage
 from jarvis.work_ledger import RunSize, RunState, StepState
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice
 from jarvis.work_provider import SliceNotAccepted, project_drive, slice_steps
+from jarvis.work_regress import TestResult
+from jarvis.write_stage import StageManager
 
 NOW = datetime(2026, 10, 1, 9, tzinfo=timezone.utc)
 LATER = NOW + timedelta(minutes=2)
@@ -41,7 +44,10 @@ class Base(unittest.TestCase):
         self.core = AgentCore(ToolRegistry(), SQLiteMemoryStore(self.db))
         self.session = self.core.start_session("project").id
         self.tasks = self.seed("r")
-        self.deps = {name: mock.Mock(name=name) for name in DEPS} | {"target": self.root / "repo"}
+        self.deps = {name: mock.Mock(name=name) for name in DEPS} | {
+            "manager": mock.Mock(spec=StageManager), "target": self.root / "repo",
+            "checks": (("python", "-m", "unittest"),), "base_result": TestResult(3, frozenset()),
+            "locked_fixture_hash": "a" * 64}
         self.driven, self.ports, self.outcome, self.on_drive = [], [], {}, lambda slug: None
         patch = mock.patch("jarvis.work_driver.drive", side_effect=self.fake_drive)
         patch.start()
@@ -85,13 +91,14 @@ class Base(unittest.TestCase):
     def run_state(self):
         return self.core.memory.latest_work_run("r").state
 
-    def child(self, session=None, **over):
+    def child(self, session=None, held=None, **over):
         """The real child body with the production drive and steps."""
         report = self.root / "rep.json"
         argv = ["--mode", "run", "--db", str(self.db), "--state", str(self.state),
                 "--lease-dir", str(self.root / "build" / "work_leases"), "--boot", BOOT, "--report", str(report),
                 "--run", "r", "--job", "work_run-1"]
-        code = work_proc.main(argv, drive=self.provider(**over), steps=slice_steps(session or self.session))
+        code = work_proc.main(argv, drive=self.provider(held=held, **over), held=held,
+                              steps=slice_steps(session or self.session))
         return code, job_sources.read_work_report(report)["end"]
 
 
@@ -134,6 +141,34 @@ class ProjectDriveTests(Base):
         drive = self.provider(deps=lambda _run, _step: self.deps | {"lease_dir": self.root})
         self.assertEqual(drive("r", None), jr.Refused("lease_dir"))
 
+    def test_held_lease_from_deps_is_refused(self):
+        drive = self.provider(deps=lambda _run, _step: self.deps | {"held_lease": None})
+        self.assertEqual(drive("r", None), jr.Refused("held_lease"))
+
+    def test_a_port_of_the_wrong_type_is_refused_before_the_run_moves(self):
+        bad = {"manager": [None, mock.Mock()], "target": [None, 3, b"repo"], "base_result": [None, (3, ())],
+               "checks": [None, "python", ["python"], [[]], [["python", 1]], [("python",), "x"]],
+               "locked_fixture_hash": [None, 7, b"a"], "binary_targets": [None, "a.png", [1], {"a.png": 1}]}
+        bad |= dict.fromkeys(("fixture_hash", "review", "worker", "route", "task", "budget_exhausted",
+                              "needs_input", "verify_cwd", "link_rescan", "run_check"), [None, "x"])
+        for name, values in bad.items():
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    deps = self.deps | {name: value}
+                    self.assertEqual(self.provider(deps=lambda *_a, deps=deps: deps)("r", None),
+                                     jr.Refused(f"port_type: {name}"))
+        got = self.resume_first(deps=lambda _run, _step: self.deps | {"checks": "python"})
+        self.assertIn("refused: drive_deps", got.result.summary)
+        self.assertIs(self.run_state(), RunState.BUILDING)
+        self.assertEqual(self.driven, [])
+
+    def test_a_held_mapping_without_a_lease_is_refused(self):
+        for held in ({}, {"lease_dir": self.root}, 3):
+            with self.subTest(held=held):
+                self.assertIsInstance(self.provider(held=held)("r", None), jr.Refused)
+        self.assertIn("refused: drive_deps", self.resume_first(held={}).result.summary)
+        self.assertIs(self.run_state(), RunState.BUILDING)
+
     def test_a_failing_or_unusable_input_is_refused_not_raised(self):
         def boom(*_args):
             raise OSError("gone")
@@ -167,6 +202,58 @@ class ProjectDriveTests(Base):
 
 
 class SliceStepsTests(Base):
+    def test_the_ports_write_under_the_lease_of_the_child(self):
+        path, seen = self.root / "build" / "work_leases" / "r.json", []
+
+        def on_drive(_slug):
+            ports = self.ports[-1]
+            claim = ports.lease_claim(mock.Mock())
+            seen.append((claim.epoch, claim.owner, ports.lease_fenced(claim, lambda: None)))
+            ports.lease_release(mock.Mock())
+            seen.append(n6_lease.acquire(path, "other", "r", 60.0, LATER.timestamp()))
+        self.on_drive = on_drive
+        # work_proc and the ports share one time frame, as in production.
+        with mock.patch("jarvis.work_proc.time.time", return_value=LATER.timestamp()):
+            self.assertEqual(self.child(held={}), (0, "done"))
+        self.assertEqual(seen, [(1, BOOT, True), None] * 2)
+
+    def test_slices_behind_more_than_a_hundred_newer_tasks_are_found(self):
+        for number in range(VISIBILITY_MAX_LIMIT + 1):
+            self.core.memory.save_task(self.session, Task(objective=f"later {number}", capability="other", scope=self.tasks[0].scope))
+        newest = self.core.memory.list_tasks(self.session, VISIBILITY_MAX_LIMIT)
+        self.assertFalse({task.id for task in self.tasks} & {task.id for task in newest})
+        self.assertEqual(len(slice_steps(self.session)(self.core, "r")), 2)
+
+    def test_a_project_step_that_is_not_an_exact_int_is_refused(self):
+        for value in (True, 1.0, "1", None):
+            with self.subTest(value=value):
+                self.edit(self.tasks[0].id, value)
+                self.assertEqual(slice_steps(self.session)(self.core, "r"), jr.Refused("slice_tasks"))
+        self.edit(self.tasks[0].id, 1)
+        self.assertEqual(len(slice_steps(self.session)(self.core, "r")), 2)
+
+    def edit(self, task_id, project_step):
+        with sqlite3.connect(self.db) as db:
+            state = json.loads(db.execute("SELECT state_json FROM tasks WHERE id = ?", (task_id,)).fetchone()[0])
+            state["preferences"]["project_step"] = project_step
+            db.execute("UPDATE tasks SET state_json = ? WHERE id = ?", (json.dumps(state), task_id))
+        db.close()
+
+    def test_a_broken_row_of_another_task_does_not_hide_the_slices(self):
+        other = Task(objective="look", capability="other", scope=self.tasks[0].scope)
+        self.core.memory.save_task(self.session, other)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE tasks SET state_json = '{' WHERE id = ?", (other.id,))
+        db.close()
+        self.assertEqual(len(slice_steps(self.session)(self.core, "r")), 2)
+
+    def test_without_a_session_each_slice_runs_in_its_own(self):
+        self.core.project_drive = self.provider()
+        for step in slice_steps()(self.core, "r"):
+            step()
+        self.assertEqual(self.driven, ["s2", "s1"])
+        self.assertEqual(slice_steps()(self.core, "unknown"), jr.Refused("slice_tasks"))
+
     def test_stop_mark_ends_between_steps(self):
         self.on_drive = lambda slug: jr.FileStopMarkStore(self.state).append("work_run-1")
         self.assertEqual(self.child(), (1, "interrupted"))
