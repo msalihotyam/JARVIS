@@ -499,15 +499,25 @@ class TestRecollect(tc.AutopilotBase):
     def test_built_on(self):
         no, yes = self.c.built_on, self.assertTrue
         for ap in ({"chain": {"A@1": {}}}, {"train_open": {"members": ["A@1"]}},
-                   {"train_failed": {"members": ["A@1"]}}):
+                   {"train_failed": [{"id": "INT-TRAIN1", "members": ["B@1"], "status": "RED", "at": 1},
+                                     {"id": "INT-TRAIN2", "members": ["B@2", "A@1"], "status": "RED", "at": 2}]}):
             with self.subTest(ap=ap):
                 yes(no("A", (), ap))
+        good = {"id": "INT-TRAIN1", "members": ["A@1"], "status": "RED", "at": 1}
+        for i, bad in enumerate((None, 5, True, "A@1", ["A@1"], {}, {"members": None}, {"members": 5},
+                                 {"members": "A@1"}, {"members": {"A@1": 1}},
+                                 {"members": [None, 5, ["A@1"], {}, 10**5000]})):  # str(10**5000) raises
+            with self.subTest(i=i):  # a damaged entry is passed over and hides no good one
+                self.assertFalse(no("A", (), {"train_failed": [bad]}))
+                yes(no("A", (), {"train_failed": [bad, good]}))
+                self.assertFalse(no("A", (), {"train_failed": bad, "train_open": bad}))
         for i in ("CLREV-A", "CDX-A", "INT-A", "cdx2-A", "TRAIN-A"):
             yes(no("A", {i}, {}), i)
         yes(no("X-A", {"CLREV-X-A"}, {}))
         self.assertFalse(no("A", {"A", "B-A", "CLREV-BA", "CLREV-A-B", "CLREV-X-A", "TRAIN-X-A", "INTAKE-A",
                                   "TRAINING-A", "MYCDX-A"},
-                            {"chain": {"AB@1": {}}, "train_open": None, "train_failed": {"members": ["BA@1"]}}))
+                            {"chain": {"AB@1": {}}, "train_open": None,
+                             "train_failed": [{"id": "INT-TRAIN1", "members": ["BA@1"], "status": "RED", "at": 1}]}))
 
     def test_once_second_caller_between_check_and_act(self):
         self.collected()

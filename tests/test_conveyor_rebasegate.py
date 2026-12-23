@@ -795,6 +795,30 @@ class TestRebaseRun(TestRebaseAuto):
         self.past_limit(ap)
         self.assert_skipped(ap, "the run ended without a result")
 
+    def test_neg_reserved_run_past_its_limit_is_a_skip_whatever_its_log_holds(self):
+        """CONVLAND1FIX: nobody can say that the process of a record without a pid has ended, so it rides no train."""
+        for name, log in (("unfinished", "9 modules, 40 tests discovered\r\n"), ("missing", None),
+                          ("green", GREEN_LOG)):
+            with self.subTest(log=name):
+                self.tearDown()
+                self.setUp()
+                ap = self.open_run()
+                rec = ap["rebase_run"] = {**ap["rebase_run"], "pid": None, "born": None}
+                path = Path(rec["log"])
+                path.unlink(missing_ok=True)
+                if log is not None:
+                    path.write_bytes(log.encode())
+                self.t += self.LIMIT - 1
+                self.one(ap)  # under its limit it stays open
+                self.assertEqual((ap["rebase_run"], ap.get("train_open"), self.whys(), self.kinds("rebase_queued")),
+                                 (rec, None, [], []))
+                self.t += 1
+                self.one(ap)
+                self.assert_skipped(ap, "the run ended without a result")
+                self.assertEqual((ap.get("train_open"), self.kinds("train_queued"), self.kinds("rebase_auto_untested")),
+                                 (None, [], []))
+                self.assertEqual((list(self.procs.live), self.procs.ended), ([4001], []))  # its runner is alive
+
     def test_neg_run_that_was_not_reserved_does_not_start(self):
         inner = self.c.write_atomic
         self.c.write_atomic = lambda path, text: '"rebase_run"' not in text and inner(path, text)
@@ -1226,10 +1250,12 @@ class TestRebaseRun(TestRebaseAuto):
             subprocess.run([*head, conveyor.REBASE_RUN_PY, str(rc), sys.executable, "-c", "raise SystemExit(3)"],
                            timeout=90)
             self.assertEqual(rc.read_bytes(), b"3")
-            Path(d, "y.tmp").write_bytes(b"other")  # a file (or link) of someone else: not written, no result
-            subprocess.run([*head, conveyor.REBASE_RUN_PY, str(Path(d, "y")), sys.executable, "-c", ""],
+            rc, tmp = Path(d, "y.log.rc"), Path(d, "y.log.rc.tmp")
+            tmp.write_bytes(b"other")  # a file (or link) of someone else: not written, no result
+            subprocess.run([*head, conveyor.REBASE_RUN_PY, str(rc), sys.executable, "-c", ""],
                            timeout=90, stderr=subprocess.DEVNULL)
-            self.assertEqual((Path(d, "y.tmp").read_bytes(), Path(d, "y").exists()), (b"other", False))
+            self.assertEqual((tmp.read_bytes(), rc.exists()), (b"other", False))
+            self.assertTrue(Path(d, "y.log").exists())  # the log is in this folder too, nothing is made outside it
 
     def test_neg_windows_refusal_is_an_error_and_no_answer(self):
         """An unread start time or a refused ending raises; it is never taken as a time or as ended."""
