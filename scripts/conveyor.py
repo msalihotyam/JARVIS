@@ -34,7 +34,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import unicodedata
@@ -9764,6 +9763,7 @@ class Conveyor:
             st["tried"] = self.now()
             sha = url = None
             self.push_paths = []  # filled by push_checks' diff; never a previous approval's range
+            self.push_facts = None  # N6: what push_checks judged this candidate by, set when it passes
             try:
                 why, sha, url = self.push_checks(f.name, lanes)
                 if why is None and sha != f.name[5:45]:
@@ -9794,19 +9794,16 @@ class Conveyor:
             self.write_atomic(self.push_file, json.dumps(state, indent=2))
 
     def n6_receipt(self, key1, sha):
-        """N6PUSHWIRE1: build/n6/ffpush/<sha>.json before the push; a judge later than N6_JUDGE_S only has `box`."""
+        """N6PUSHWIRE1: build/n6/ffpush/<sha>.json before the push, or one event line that says why there is none."""
         try:
-            if str(ROOT) not in sys.path:
-                sys.path.append(str(ROOT))
-            from jarvis.n6_pushfacts import judge_candidate
-            (out := self.root / "build" / "n6" / "ffpush").mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=".ffpush-", dir=out.parent, ignore_cleanup_errors=True) as box:
-                job = threading.Thread(target=judge_candidate, args=(self.cmd, self.root, Path(box), key1, self.now), daemon=True)
-                job.start()
-                job.join(N6_JUDGE_S)
-                if not job.is_alive():
-                    os.rename(Path(box) / "out" / f"{sha}.json", out / f"{sha}.json")
-        except Exception:  # noqa: BLE001 - a receipt never stops or changes a push
+            try:
+                if str(ROOT) not in sys.path:
+                    sys.path.append(str(ROOT))
+                from jarvis.n6_pushfacts import leave_receipt
+                leave_receipt(self.cmd, self.root, key1, sha, self.push_facts, self.now, N6_JUDGE_S)
+            except Exception as e:  # noqa: BLE001 - a receipt never stops or changes a push
+                self.event("n6_receipt_none", sha=sha, reason=f"{type(e).__name__}: {e}"[:200])
+        except Exception:  # noqa: BLE001 - nor does an event log that cannot be written
             return
 
     def to_done(self, f, suffix=""):
@@ -9939,6 +9936,7 @@ class Conveyor:
         state, url, why = self.ci_runs(branch, sha)
         if state != "success":
             return why, sha, None
+        self.push_facts = {"sha": sha, "main": om, "ci": branch[3:], "train": tid or "", "state": state, "url": url}
         return None, sha, url
 
     def ci_runs(self, branch, sha):

@@ -16,6 +16,7 @@ from unittest import mock
 
 from jarvis import n6_pushfacts as facts
 from jarvis import n6_pushjudge as judge
+from jarvis.n6_pushpaths import MAX_RECORDS
 from tests import test_conveyor as tc
 from tests.test_n6_pushjudge import git_bytes
 
@@ -27,16 +28,26 @@ run = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(run)
 
 PUSH = ["git", "push", "origin", f"{MAIN}:refs/heads/main"]
-RESULT = {"ts": "2026-12-23T09:00:00", "event": "ci_result", "lane": "INT1", "sha": MAIN, "result": "success",
-          "url": "https://github.com/x/y/actions/runs/1"}
-PENDING = {"ts": "2026-12-23T08:00:00", "event": "ci_pending", "lane": "INT1", "sha": MAIN, "branch": "ci/p2b"}
+PASS, REFUSED = ({"sha": MAIN, "status": x} for x in ("pass", "refused"))
+TRAIN = "INT-TRAIN7"
+URL = "https://github.com/x/y/actions/runs/1"
 
 
-def answer_facts(git, committed, subject="fix(x): AUTHOR1 what and why"):
+def answer_facts(git, committed, subject="docs: README"):
     """The three git answers only the N6 side asks for."""
     diff, tree = git_bytes("jarvis/core.py")
-    git.fail.update({("git", "show", "-s"): (0, f"{int(committed)}\n{subject}\n"),
+    git.fail.update({("git", "show", "-s", "--format=%ct"): (0, f"{int(committed)}\n"),  # the first match counts
+                     ("git", "show", "-s"): (0, f"{int(committed)}\n{subject}\n"),
                      ("git", "diff-tree"): (0, diff.decode()), ("git", "ls-tree"): (0, tree.decode())})
+
+
+def manifest(root, *authors, train=TRAIN, start=ORIGIN):
+    """The train manifest, with the keys chain_train writes."""
+    path = root / "build" / "conveyor" / "trains" / f"{train}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"id": train, "start": start, "files": [], "at": 1, "members": [
+        {"src": a, "sha": MAIN, "picks": [], "patch_id": "p", "reports": []} for a in authors]}), encoding="utf-8")
+    return path
 
 
 class PushWireTests(tc.Base):
@@ -47,10 +58,10 @@ class PushWireTests(tc.Base):
         self.seen = []  # the receipt as it was when `git push` started
         self.c.cmd = self.cmd
         answer_facts(self.git, self.t - 3600)
-        self.log = self.root / "build" / "conveyor" / "events.jsonl"
-        self.log.parent.mkdir(parents=True, exist_ok=True)
-        self.log.write_text("".join(json.dumps(r) + "\n" for r in (PENDING, {**RESULT, "check_names": ["a"]})),
-                            encoding="utf-8")
+        (self.base / "lanes.json").write_text(json.dumps({TRAIN: {
+            "id": "", "name": TRAIN, "status": "GREEN", "finished": True, "ci": {"sha": MAIN, "branch": "ci/p2b", "state": "success"}}}),
+            encoding="utf-8")
+        manifest(self.root, "AUTHOR1")
         self.n6 = self.root / "build" / "n6"
         self.receipts = self.n6 / "ffpush"
 
@@ -79,24 +90,123 @@ class PushWireTests(tc.Base):
         self.tearDown()
         self.setUp()
 
+    def reasons(self):
+        self.assertEqual([e["sha"] for e in self.events() if e["event"] == "n6_receipt_none"],
+                         [MAIN] * len([e for e in self.events() if e["event"] == "n6_receipt_none"]))
+        return [e["reason"] for e in self.events() if e["event"] == "n6_receipt_none"]
+
+    def no_receipt(self, reason):
+        """The push goes out, no receipt is left and one event line says why."""
+        self.pushed()
+        self.assertEqual((self.seen, self.receipt()), ([None], None))
+        (why,) = self.reasons()
+        self.assertIn(reason, why)
+
     def test_neg_judge_error_never_blocks_push(self):
         boom = mock.Mock(side_effect=RuntimeError("boom"))
-        for name, patch in {
-                "judge raises": mock.patch.object(facts, "judge_push", boom),
-                "import fails": mock.patch.dict(sys.modules, {"jarvis.n6_pushfacts": None}),
-                "no thread": mock.patch.object(conveyor, "threading", SimpleNamespace(Thread=boom)),
-                "git show fails": mock.patch.dict(tc.FakeGit().fail)}.items():
+        for name, patch, why in (
+                ("the helper raises", mock.patch.object(facts, "leave_receipt", boom), "RuntimeError: boom"),
+                ("judge raises", mock.patch.object(facts, "judge_push", boom), "RuntimeError: boom"),
+                ("import fails", mock.patch.dict(sys.modules, {"jarvis.n6_pushfacts": None}), "ModuleNotFoundError"),
+                ("no thread", mock.patch.object(facts, "threading", SimpleNamespace(Thread=boom)), "boom")):
             with self.subTest(name), patch:
                 self.again()
-                if name == "git show fails":
-                    self.git.fail["git", "show", "-s"] = (128, "fatal")
-                self.pushed()
-                self.assertEqual((self.seen, self.receipt()), ([None], None))
+                self.no_receipt(why)
+        with self.subTest("git show fails"):
+            self.again()
+            self.git.fail["git", "show", "-s", "--format=%ct"] = (128, "fatal")
+            self.no_receipt("git show rc=128")
         with self.subTest("build/n6 is a file"):
             self.again()
             self.n6.write_text("x", encoding="utf-8")
-            self.pushed()
+            self.no_receipt("FileExistsError")
             self.assertEqual(self.n6.read_text(encoding="utf-8"), "x")
+        with self.subTest("the event line cannot be written either"):
+            self.again()
+            event = self.c.event
+
+            def full(kind, **kw):
+                if kind == "n6_receipt_none":
+                    raise OSError("disk full")
+                event(kind, **kw)
+
+            with mock.patch.object(facts, "leave_receipt", boom), mock.patch.object(self.c, "event", full):
+                self.pushed()
+
+    def test_neg_ci_is_the_gates_live_answer_not_the_ledger(self):  # CDX F1
+        red = {"ts": "2026-12-23T09:00:00", "event": "ci_result", "lane": TRAIN, "sha": MAIN, "url": URL}
+        for name, rows in {"empty": (), "no pending row": ({**red, "result": "success"},),
+                           "a later red row": ({**red, "result": "success"}, {**red, "result": "failure"})}.items():
+            with self.subTest(name):
+                self.again()
+                (self.base / "events.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows), encoding="utf-8")
+                self.pushed()
+                self.assertEqual((self.seen, self.reasons()), ([PASS], []))
+
+    def test_neg_subject_never_names_the_author(self):  # CDX F2, CLREV F1
+        for author in ("AUTHOR1", "WIRE", "fixlane", "a.b-c_1"):
+            for subject in ("fix: handle empty input", "Merge branch x", "docs: README", "fix(x): INT1 words"):
+                with self.subTest(author=author, subject=subject):
+                    self.again()
+                    answer_facts(self.git, self.t - 3600, subject)
+                    manifest(self.root, author)
+                    self.pushed()
+                    self.assertEqual((self.seen, self.reasons()), ([PASS], []))
+        with self.subTest("a lying subject does not hide a self approval"):
+            self.again()
+            answer_facts(self.git, self.t - 3600, "fix(x): AUTHOR1 words")
+            manifest(self.root, "AUTHOR1", "INT1")
+            self.pushed()
+            self.assertEqual(self.seen, [REFUSED])
+
+    def test_neg_push_without_a_train_gives_no_receipt(self):
+        (self.base / "lanes.json").write_text("{}", encoding="utf-8")
+        self.no_receipt("no train manifest")
+
+    def test_neg_linked_key1_gives_no_receipt(self):  # CDX F3
+        self.approve()
+        os.link(self.root / "build" / "approvals" / f"push-{MAIN}-p2b", self.root / "second")
+        with mock.patch.object(self, "approve", lambda: self.root / f"push-{MAIN}-p2b"):
+            self.no_receipt("key 1 ")
+
+    def test_neg_unverified_outcome_is_not_moved(self):  # CDX F7
+        def told(written):
+            def ask(*args):
+                self.assertTrue(judge.judge_push(*args).written)
+                return judge.Outcome("refused", "receipt failed: OSError", written)
+            return ask
+        for written in (None, False):
+            with self.subTest(written=written), mock.patch.object(facts, "judge_push", told(written)):
+                self.again()
+                self.no_receipt("no verified receipt")
+
+    def test_neg_junction_never_redirects_the_receipt(self):  # CDX F8
+        import _winapi
+        for where in ("n6", "receipts", "swapped before the move"):
+            with self.subTest(where):
+                self.again()
+                target = self.root / "elsewhere"
+                (target / "ffpush").mkdir(parents=True)
+
+                def swap(*args):
+                    outcome = judge.judge_push(*args)
+                    self.receipts.rmdir()
+                    _winapi.CreateJunction(str(target), str(self.receipts))
+                    return outcome
+
+                ask = judge.judge_push
+                if where == "n6":
+                    _winapi.CreateJunction(str(target), str(self.n6))
+                elif where == "receipts":
+                    self.n6.mkdir()
+                    _winapi.CreateJunction(str(target), str(self.receipts))
+                else:
+                    ask = swap
+                with mock.patch.object(facts, "judge_push", side_effect=ask) as asked:
+                    self.no_receipt("link")
+                self.assertEqual(asked.call_count, int(ask is swap))  # a link found before the write asks no judge
+                self.assertEqual([p.name for p in target.rglob("*")], ["ffpush"])
+                os.rmdir(self.n6 if where == "n6" else self.receipts)  # the junction, not its target
 
     def test_neg_receipt_is_never_written_after_the_push(self):
         self.assertEqual(conveyor.N6_JUDGE_S, 10)
@@ -114,13 +224,14 @@ class PushWireTests(tc.Base):
                 def slow(*args):
                     if early:
                         self.assertTrue(judge.judge_push(*args).written)
-                    at_limit.set()
-                    release.wait(60)
-                    judge.judge_push(*args)
+                    with (args[2] / "held").open("wb"):  # so the box cannot be removed yet
+                        at_limit.set()
+                        release.wait(60)
+                    return judge.judge_push(*args)
 
                 self.addCleanup(release.set)
                 with mock.patch.object(facts, "judge_push", slow), \
-                        mock.patch.object(conveyor, "threading", SimpleNamespace(Thread=Late)):
+                        mock.patch.object(facts, "threading", SimpleNamespace(Thread=Late)):
                     self.pushed()
                     self.assertTrue(jobs[0].is_alive())
                     release.set()
@@ -129,24 +240,27 @@ class PushWireTests(tc.Base):
                 self.assertTrue(jobs[0].daemon)  # a stuck judge never holds the conveyor's exit
                 self.assertEqual((limits, self.seen), ([10], [None]))
                 self.assertEqual(list(self.receipts.iterdir()), [])
+                self.assertEqual(self.reasons(), ["NoReceipt: the judge is slower than 10 s"])
 
     def test_neg_refused_push_has_its_receipt_too(self):
-        refused = {"sha": MAIN, "status": "refused"}
         with self.subTest("the judge refuses: the receipt says so and the push goes on"):
-            answer_facts(self.git, self.t - 3600, "fix(x): INT1 approved by its own author")
+            manifest(self.root, "AUTHOR1", "INT1")  # approved by one of its own authors
             self.pushed()
-            self.assertEqual((self.seen, self.receipt()), ([refused], refused))
-        with self.subTest("the remote refuses the push"):
-            self.again()
-            self.git.fail["git", "push"] = (1, "rejected")
-            self.approve()
-            self.c.pass_once()
-            self.assertEqual(self.seen, [{"sha": MAIN, "status": "pass"}])
-            self.assertEqual([e for e in self.events() if e["event"] == "push"], [])
-            answer_facts(self.git, self.t - 3600, "fix(x): INT1 now refused")
-            self.t += conveyor.PUSH_RETRY_S + 1
-            self.c.pass_once()  # the retry of the same sha keeps the first receipt
-            self.assertEqual(self.seen, [{"sha": MAIN, "status": "pass"}] * 2)
+            self.assertEqual((self.seen, self.receipt(), self.reasons()), ([REFUSED], REFUSED, []))
+
+    def test_neg_receipt_of_the_latest_attempt_stands(self):  # CDX F4
+        for name, authors, want in (("another verdict", ("INT1",), REFUSED), ("no verdict", (), None)):
+            with self.subTest(name):
+                self.again()
+                self.git.fail["git", "push"] = (1, "rejected")
+                self.approve()
+                self.c.pass_once()
+                self.assertEqual(self.seen, [PASS])
+                self.assertEqual([e for e in self.events() if e["event"] == "push"], [])
+                manifest(self.root, *authors)
+                self.t += conveyor.PUSH_RETRY_S + 1
+                self.c.pass_once()
+                self.assertEqual((self.seen, self.receipt()), ([PASS, want], want))
 
     def test_neg_two_key_gate_is_asked_exactly_as_before(self):
         def calls(red, wired):
@@ -168,7 +282,7 @@ class PushWireTests(tc.Base):
         at, extra = before.index(PUSH), len(after) - len(before)
         self.assertEqual((after[:at], after[at + extra:]), (before[:at], before[at:]))  # one block, before the push
         self.assertEqual((events2, asked), (events, 1))
-        reads = {"rev-parse", "show", "merge-base", "diff-tree", "ls-tree"}
+        reads = {"show", "merge-base", "diff-tree", "ls-tree"}
         self.assertLessEqual({c[1] for c in after[at:at + extra]}, reads)  # N6 only reads
         # a candidate the gate blocks is not about to be pushed: nobody asks the judge
         before, events, _ = calls(red=True, wired=False)
@@ -179,7 +293,7 @@ class PushWireTests(tc.Base):
     def test_receipt_written_before_push(self):
         self.assertFalse(self.n6.exists())  # the folder is made when it is absent
         self.pushed()
-        self.assertEqual(self.seen, [{"sha": MAIN, "status": "pass"}])
+        self.assertEqual(self.seen, [PASS])
         self.assertEqual(self.receipt(), self.seen[0])
         self.assertEqual([p.name for p in self.n6.iterdir()], ["ffpush"])  # no staging folder is left
 
@@ -192,13 +306,14 @@ class PushWireTests(tc.Base):
 
 
 class ShadowReadTests(tc.AutopilotBase):
-    """From an INT lane's candidate to the R19R20 event: every ledger row is the conveyor's own."""
+    """From a train lane's candidate to the R19R20 event."""
     cand = tc.TestCandidate.cand
 
     def test_shadow_run_reads_the_receipt(self):
         self.git = self.c.cmd = tc.CandGit()
         answer_facts(self.git, self.t - 3600)
-        self.cand("INT1", tc.SHA_B)
+        self.cand(TRAIN, tc.SHA_B)
+        manifest(self.root, "AUTHOR1")
         self.t += 3600  # the gate stamps key 1 with the real clock: never ahead of this one
         self.git.ci(tc.SHA_B)
         self.c.pass_once()
@@ -220,90 +335,192 @@ class PushFactsTests(tc.Base):
     def setUp(self):
         super().setUp()
         answer_facts(self.git, 1_766_000_000)
-        self.box = self.root / "box"
-        self.log = self.root / "build" / "conveyor" / "events.jsonl"
-        self.log.parent.mkdir(parents=True, exist_ok=True)
-        self.key = self.root / f"push-{MAIN}-p2b"
-        self.key.write_bytes(b"KEY1\n")
-        self.rows(PENDING, RESULT)
+        self.key = conveyor.write_key1(self.root / "build" / "approvals", MAIN, "ci/p2b", "INT1", "conveyor", ("ci",),
+                                       now=self.t - 60)
+        self.manifest = manifest(self.root, "AUTHOR1", "AUTHOR2")
+        self.gate = {"sha": MAIN, "main": ORIGIN, "ci": "p2b", "train": TRAIN, "state": "success", "url": URL}
 
-    def rows(self, *rows):
-        self.log.write_bytes(b"".join((r if isinstance(r, bytes) else json.dumps(r).encode()) + b"\n" for r in rows))
+    def leave(self, gate=None, now=None):
+        facts.leave_receipt(self.git, self.root, self.key, MAIN, gate or self.gate, now or (lambda: self.t), 60)
 
-    def ask(self, box="box"):
-        """(the Candidate, key 2) the judge gets, or None when it is not asked. Never raises."""
-        self.box = self.root / box
-        self.box.mkdir()
-        with mock.patch.object(facts, "judge_push") as asked:
-            self.assertIsNone(facts.judge_candidate(self.git, self.root, self.box, self.key, lambda: self.t))
-        if not asked.call_args:
-            return None
-        root, inbox, out, candidate, _ = asked.call_args.args
-        self.assertEqual((root, inbox, out), (self.root, self.box / "in", self.box / "out"))
-        return candidate, json.loads((inbox / f"key2-{MAIN}.json").read_text(encoding="utf-8"))
+    def ask(self):
+        """(the Candidate, key 2, key 1's bytes, the clock) the judge gets."""
+        got = []
+
+        def judged(root, inbox, out, candidate, now):
+            self.assertEqual((root, inbox.name, out.name, inbox.parent), (self.root, "in", "out", out.parent))
+            got.extend((candidate, json.loads((inbox / f"key2-{MAIN}.json").read_text(encoding="utf-8")),
+                        (inbox / self.key.name).read_bytes(), now()))
+            return judge.judge_push(root, inbox, out, candidate, now)
+
+        with mock.patch.object(facts, "judge_push", judged):
+            self.leave()
+        return got
+
+    def none(self, reason, **kw):
+        """No receipt, for that reason, and the judge is not asked."""
+        with mock.patch.object(facts, "judge_push") as asked, self.assertRaisesRegex(Exception, reason):
+            self.leave(**kw)
+        asked.assert_not_called()
+        self.assertFalse((self.root / "build" / "n6" / "ffpush" / f"{MAIN}.json").exists())
 
     def test_candidate_and_key2_hold_the_real_facts(self):
-        candidate, key2 = self.ask()
+        candidate, key2, key1, clock = self.ask()
         diff, tree = git_bytes("jarvis/core.py")
-        self.assertEqual(candidate, judge.Candidate(MAIN, ORIGIN, "p2b", RESULT, PENDING, diff, tree))
+        ts = datetime.fromtimestamp(self.t, timezone.utc).isoformat()
+        row = {"ts": ts, "event": "ci_result", "lane": TRAIN, "sha": MAIN, "result": "success", "url": URL}
+        pending = {"ts": ts, "event": "ci_pending", "lane": TRAIN, "sha": MAIN, "branch": "ci/p2b"}
+        self.assertEqual(candidate, judge.Candidate(MAIN, ORIGIN, "p2b", row, pending, diff, tree))
         self.assertEqual(key2, {"sha": MAIN, "main": ORIGIN, "author_lane": "AUTHOR1", "commit_time": 1_766_000_000,
                                 "fast_forward": True, "schema_main": [judge.SCHEMA_LINE],
                                 "schema_candidate": [judge.SCHEMA_LINE]})
+        self.assertEqual((key1, clock), (self.key.read_bytes(), self.t))
+        manifest(self.root, "AUTHOR1", "INT1")  # key 2 names one author: key 1's lane when it is one of them
+        self.assertEqual(self.ask()[1]["author_lane"], "INT1")
+
+    def test_neg_merge_base_answers_zero_or_one_only(self):  # CDX F6
         self.git.fail["git", "merge-base"] = (1, "")
-        self.assertIs(self.ask("b2")[1]["fast_forward"], False)
+        self.assertIs(self.ask()[1]["fast_forward"], False)
+        for rc in (128, 2, -1):
+            with self.subTest(rc):
+                self.git.fail["git", "merge-base"] = (rc, "")
+                self.none(f"merge-base rc={rc}")
 
-    def test_neg_unreadable_git_key1_or_ledger_asks_no_judge(self):
-        for i, args in enumerate((("git", "rev-parse"), ("git", "show", "-s"), ("git", "show", MAIN + ":jarvis/memory.py"),
-                                  ("git", "diff-tree"), ("git", "ls-tree"))):
-            with self.subTest(args), mock.patch.dict(self.git.fail, {args: (1, "1\nfix: AUTHOR1 x")}):
-                self.assertIsNone(self.ask(f"g{i}"))
-        self.key.unlink()
-        self.assertIsNone(self.ask("k"))
-        self.key.write_bytes(b"KEY1\n")
-        self.log.unlink()
-        self.assertIsNone(self.ask("l"))
-
-    def test_author_is_the_slice_id_of_the_subject_or_empty(self):
-        for i, (subject, author) in enumerate({
-                "fix: N6CEDECORE1FIX one": "N6CEDECORE1FIX", "feat(app)!: E7VER1 read": "E7VER1",
-                "fix(x): README words": "", "fix(x): Word1 words": "", "AUTHOR1 words": "", "fix(x): the AUTHOR1": "",
-                "fix(x): AUTHOR1: words": "", "": ""}.items()):
-            with self.subTest(subject):
-                answer_facts(self.git, 1, subject)
-                self.assertEqual(self.ask(f"a{i}")[1]["author_lane"], author)
-
-    def test_neg_large_key1_is_cut_one_byte_over_the_judges_limit(self):
-        self.key.write_bytes(b"x" * (judge.MAX_KEY_FILE_BYTES + 500))
-        self.ask()
-        self.assertEqual((self.box / "in" / self.key.name).stat().st_size, judge.MAX_KEY_FILE_BYTES + 1)
-
-    def test_neg_ledger_lines_that_do_not_count(self):
-        other = {**PENDING, "branch": "ci/other"}
-        big = {**RESULT, "url": "u" * facts.EVENTS_LINE_BYTES}
-        none = (None, None)
-        for name, rows, want in (
-                ("another branch", (other, RESULT), none), ("another sha", (PENDING, {**RESULT, "sha": ORIGIN}), none),
-                ("no pending", (RESULT,), none), ("another lane", ({**PENDING, "lane": "INT2"}, RESULT), none),
-                ("line too long", (PENDING, big), none),
-                ("event name escaped", (PENDING, json.dumps(RESULT).replace("ci_result", "\\u0063i_result").encode()), none),
-                ("another event", (PENDING, {**RESULT, "event": "push", "x": "ci_", "ci_": 1}), none),
-                ("extra keys are dropped", ({**PENDING, "x": 1}, {**RESULT, "check_names": ["a"]}), (RESULT, PENDING)),
-                ("bad lines are skipped", (PENDING, b'{"ci_', b'"ci_"', b'{"event": "ci_result"}', b'\xff"ci_',
-                                           b'{"event":"ci_pending","lane":[]}', b"[" * 60_000 + b'"ci_', RESULT),
-                 (RESULT, PENDING)),
-                ("the last result wins", (PENDING, {**RESULT, "result": "failure"}, RESULT), (RESULT, PENDING)),
-                ("a newer pending of the lane", (PENDING, other, RESULT), none),
-                ("two branches", (PENDING, RESULT, {**other, "lane": "INT2"}, {**RESULT, "lane": "INT2"}), (RESULT, PENDING))):
+    def test_neg_unreadable_git_or_key1_asks_no_judge(self):
+        for args in (("git", "show", "-s", "--format=%ct"), ("git", "show", MAIN + ":jarvis/memory.py"),
+                     ("git", "show", ORIGIN + ":jarvis/memory.py"), ("git", "diff-tree"), ("git", "ls-tree")):
+            with self.subTest(args), mock.patch.dict(self.git.fail, {args: (1, "1")}):
+                self.none(f"git {args[1]} rc=1")
+        for args, out, why in ((("git", "diff-tree"), "a\ufffd", "not UTF-8"), (("git", "ls-tree"), "\ufffd", "not UTF-8"),
+                               (("git", "show", "-s", "--format=%ct"), "", "commit time"),
+                               (("git", "show", "-s", "--format=%ct"), "-1", "commit time"),
+                               (("git", "show", "-s", "--format=%ct"), "9" * 13, "commit time")):
+            with self.subTest(args, out=out), mock.patch.dict(self.git.fail, {args: (0, out)}):
+                self.none(why)
+        key1 = self.key.read_bytes()
+        for name, data in {"too large": b"x" * (judge.MAX_KEY_FILE_BYTES + 1), "unreadable": b"\xff"}.items():
             with self.subTest(name):
-                self.rows(*rows)
-                self.assertEqual(facts._ci_rows(self.log, MAIN, "p2b"), want)
+                self.key.write_bytes(data)
+                self.none("key 1 .*" + name)
+        self.key.write_bytes(key1)
+        self.key.unlink()
+        self.none("key 1 is gone")
 
-    def test_neg_only_the_tail_of_the_ledger_is_read(self):
-        self.rows(PENDING, RESULT, b"x" * 200)
-        with mock.patch.object(facts, "EVENTS_TAIL_BYTES", 210):
-            self.assertEqual(facts._ci_rows(self.log, MAIN, "p2b"), (None, None))
-        with mock.patch.object(facts, "EVENTS_TAIL_BYTES", os.path.getsize(self.log)):
-            self.assertEqual(facts._ci_rows(self.log, MAIN, "p2b"), (RESULT, PENDING))
+    def test_neg_gate_facts_missing_or_of_another_push(self):
+        for name, gate in {"none": "x", "a list": ["sha"], "one missing": {k: v for k, v in self.gate.items() if k != "url"},
+                           "one more": {**self.gate, "x": "y"}, "url is None": {**self.gate, "url": None},
+                           "sha is bytes": {**self.gate, "sha": MAIN.encode()}}.items():
+            with self.subTest(name):
+                self.none("no complete facts", gate=gate)
+        for key, value in {"sha": ORIGIN, "ci": "other", "state": "failure"}.items():
+            with self.subTest(key):
+                self.none("another candidate", gate={**self.gate, key: value})
+        for clock in (None, True, float("nan"), float("inf"), "1"):
+            with self.subTest(clock=clock):
+                self.none("clock gave no time", now=lambda clock=clock: clock)
+        with self.assertRaisesRegex(facts.NoReceipt, "sha malformed"):
+            facts.leave_receipt(self.git, self.root, self.key, "../x", self.gate, lambda: self.t, 60)
+
+    def test_neg_bad_manifest_gives_no_receipt(self):
+        good = json.loads(self.manifest.read_text(encoding="utf-8"))
+        for name, data, why in (
+                ("another main", {**good, "start": MAIN}, "another train or main"), ("a list", [good], "or main"),
+                ("another train", {**good, "id": "INT-OTHER"}, "another train"),
+                ("no members", {**good, "members": []}, "no author"), ("members is a dict", {**good, "members": {"src": "A"}}, "no author"),
+                ("a member is text", {**good, "members": ["A1"]}, "no author"),
+                ("one bad src", {**good, "members": [{"src": "A1"}, {"src": "a b"}]}, "no author"),
+                ("src is a number", {**good, "members": [{"src": 1}]}, "no author"),
+                ("too large", {**good, "x": "x" * facts.MAX_MANIFEST_BYTES}, "too large"),
+                ("not JSON", b"{", "JSON|Expecting"), ("not UTF-8", b"\xff", "utf-8"), ("empty", b"", "Expecting"),
+                ("too deep", b"[" * 200_000, "recursion")):
+            with self.subTest(name):
+                self.manifest.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+                self.none(why)
+        for train in ("", "../x", "a/b", "x" * 81):
+            with self.subTest(train=train):
+                self.none("no train manifest", gate={**self.gate, "train": train})
+        self.manifest.unlink()
+        self.none("WinError 2|No such file")
+        real = manifest(self.root, "AUTHOR1", train="other")
+        try:
+            os.symlink(real, self.manifest)
+        except OSError:
+            self.manifest.mkdir()  # no right to make links here: a folder is no plain file either
+        self.none("link or not a plain file")
+
+    def test_neg_linked_manifest_or_folder_is_never_read(self):
+        import _winapi
+        other = self.root / "other"  # a root whose "build" is the junction
+        other.mkdir()
+        _winapi.CreateJunction(str(self.root / "build"), str(other / "build"))
+        with self.assertRaisesRegex(Exception, "folder is a link"):
+            facts.leave_receipt(self.git, other, other / "build" / "approvals" / self.key.name, MAIN, self.gate,
+                                lambda: self.t, 60)
+        self.assertFalse((self.root / "build" / "n6").exists())  # nothing is written through it
+        os.rmdir(other / "build")  # the junction, not its target
+        for folder in (self.manifest.parent, self.key.parent):
+            with self.subTest(folder.name):
+                away = self.root / "away"
+                folder.rename(away)
+                _winapi.CreateJunction(str(away), str(folder))
+                self.none("folder is a link")
+                os.rmdir(folder)
+                away.rename(folder)
+        os.link(self.manifest, self.root / "second")
+        self.none("train manifest is a link")
+
+    def test_neg_judge_that_could_not_read_leaves_no_receipt(self):
+        def gone(root, inbox, out, candidate, now):
+            (inbox / self.key.name).unlink()
+            return judge.judge_push(root, inbox, out, candidate, now)
+        with mock.patch.object(facts, "judge_push", gone), self.assertRaisesRegex(facts.NoReceipt, "key 1"):
+            self.leave()
+        with mock.patch.object(facts, "judge_push", side_effect=SystemExit), \
+                self.assertRaisesRegex(facts.NoReceipt, "no answer"):
+            self.leave()
+
+    def test_neg_cut_git_output_leaves_no_receipt(self):
+        diff, tree = (x.decode() for x in git_bytes("jarvis/core.py", "jarvis/other.py"))
+        good = {("git", "diff-tree"): (0, diff), ("git", "ls-tree"): (0, tree)}
+        self.git.fail.update(good)
+        self.leave()  # whole, it is judged
+        for name, args, out in (
+                ("no diff", "diff-tree", ""), ("no tree", "ls-tree", ""), ("diff cut in a path", "diff-tree", diff[:-3]),
+                ("diff cut in a record", "diff-tree", diff[:diff.index("\0") + 1]), ("tree cut in a path", "ls-tree", tree[:-3]),
+                ("tree cut in a record", "ls-tree", tree[:20] + "\0"), ("tree cut after a path", "ls-tree", tree[:tree.index("\0") + 1]),
+                ("too large", "ls-tree", "\0" * (4 * MAX_RECORDS))):
+            with self.subTest(name), mock.patch.dict(self.git.fail, {("git", args): (0, out)}), \
+                    self.assertRaisesRegex(facts.NoReceipt, "no verified receipt: path check"):
+                self.leave()
+        for rev in (MAIN, ORIGIN):
+            with self.subTest(schema=rev), mock.patch.dict(self.git.fail, {("git", "show", rev + ":jarvis/memory.py"): (0, "\n")}):
+                self.none("memory.py came back empty")
+
+    def test_neg_only_an_unread_refusal_is_no_receipt(self):
+        receipt = self.root / "build" / "n6" / "ffpush" / f"{MAIN}.json"
+        def told(status, reason):
+            def ask(root, inbox, out, candidate, now):
+                (out / f"{MAIN}.json").write_text(json.dumps({"sha": MAIN, "status": status}), encoding="ascii")
+                return judge.Outcome(status, reason, True)
+            return ask
+        for reason in ("judge error: OSError", "key 1 unreadable", "key 1 changed while it was opened", "key 2 missing",
+                       "key 2 unreadable", "key 2 changed while it was opened", "path check: diff-tree has a duplicate path",
+                       "path check: diff-tree modes do not fit the status", "path check: diff-tree mode is not a tree mode",
+                       "path check: a: deleted path is still in the candidate tree",
+                       "path check: a: diff mode differs from the candidate tree"):
+            with self.subTest(reason):
+                with mock.patch.object(facts, "judge_push", told("refused", reason)), self.assertRaises(facts.NoReceipt):
+                    self.leave()
+                self.assertFalse(receipt.exists())
+                with mock.patch.object(facts, "judge_push", told("pass", reason)):
+                    self.leave()  # a pass is a pass, whatever its text
+                self.assertEqual(json.loads(receipt.read_text(encoding="ascii")), PASS)
+        for reason in ("key 1 is stale: written before the commit", "key 2 is for another commit or main",
+                       "path check: .env: never-list path", "path check: ls-tree has a duplicate path: never-list path",
+                       "path check: ls-tree record malformed: never-list path", "needs Salih's manual key 1: a: manual-key path"):
+            with self.subTest(reason), mock.patch.object(facts, "judge_push", told("refused", reason)):
+                self.leave()  # the facts were there and a rule said no
+                self.assertEqual(json.loads(receipt.read_text(encoding="ascii")), REFUSED)
 
 
 if __name__ == "__main__":
