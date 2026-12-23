@@ -1,0 +1,285 @@
+"""E7VER1: which commit a checkout holds, which one the running service started with, same / old / unknown.
+
+read_commit reads the git files itself (no process): .git as a folder or a worktree pointer file, HEAD on
+a branch or detached, a loose ref before packed-refs. Only the exact form git writes is accepted; anything
+else is Refused, never guessed. It names the commit only: uncommitted changes in the files are not seen.
+record / read_running keep one closed schema-1 record, <realpath(root)>/build/app/running.json. It is not
+in build/run: run_registry.read_all refuses that whole folder on a foreign file. A record left by another
+process never answers for the one asked about (pid AND creation time, as in run_registry).
+compare says OLD when both commits are known and differ; it does not know which of them is newer.
+Stdlib only, no network, no default path; no public function raises (a typed Refused instead).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import uuid
+from dataclasses import dataclass
+
+from jarvis.run_registry import BOM, FILETIME_MAX, PID_MAX, PID_MIN, Ok, Refused
+
+SAME, OLD, UNKNOWN = "same", "old", "unknown"
+SCHEMA = 1
+KEYS = frozenset(("schema", "commit", "pid", "create_time", "root"))
+CAP = 4096  # bytes read at most of the record, a pointer file, HEAD or a loose ref
+PACKED_CAP = 4 * 1024 * 1024  # bytes read at most of packed-refs
+
+_SHA = re.compile(r"(?!0{40})[0-9a-f]{40}")  # the all-zero id means "no commit" in git
+_PART = rb"(?![^/\n]*\.lock[/\n])[A-Za-z0-9_+@#=-]+(?:\.[A-Za-z0-9_+@#=-]+)*"  # no "..", no edge dot
+_HEAD_REF = re.compile(rb"ref: (refs/heads/" + _PART + rb"(?:/" + _PART + rb")*)\n")
+_PACKED_LINE = re.compile(rb"([0-9a-f]{40}) (refs/[^\x00-\x20\x7f]+)|\^[0-9a-f]{40}")
+
+
+@dataclass(frozen=True)
+class Commit:
+    sha: str
+
+
+@dataclass(frozen=True)
+class Running:
+    commit: str
+    pid: int
+    create_time: int
+
+
+def _root(path):
+    """The real path of an absolute str path, else None: a relative one would mean the current folder."""
+    try:
+        text = os.fspath(path)
+        if type(text) is not str or not os.path.isabs(text):
+            return None
+        return os.path.realpath(text)
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _read(path, cap):
+    """The bytes of a regular file, None when there is none, Refused for everything else."""
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return Refused("not a file")
+        with open(path, "rb") as src:
+            raw = src.read(cap + 1)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        return Refused(f"read: {type(exc).__name__}")
+    return raw if len(raw) <= cap else Refused("too large")
+
+
+def _is_sha(value):
+    return type(value) is str and _SHA.fullmatch(value) is not None
+
+
+def _commit(raw):
+    """b"<40 hex>\\n" -> Commit, else None."""
+    text = raw.decode("latin-1")
+    return Commit(text[:-1]) if text.endswith("\n") and _is_sha(text[:-1]) else None
+
+
+def _follow(raw, prefix, base):
+    """The folder a git pointer file names, seen from base; None unless it is one plain local path."""
+    if not raw.startswith(prefix) or not raw.endswith(b"\n"):
+        return None
+    try:
+        text = raw[len(prefix):-1].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not text or any(ord(char) < 32 for char in text):
+        return None
+    if text[:2].replace("\\", "/") == "//":  # a network or device path
+        return None
+    return os.path.join(base, text)
+
+
+def read_commit(checkout):
+    """The commit HEAD of this checkout names -> Commit | Refused(reason); never raises."""
+    try:
+        return _read_commit(checkout)
+    except Exception as exc:
+        return Refused(f"unexpected: {type(exc).__name__}")
+
+
+def _read_commit(checkout):
+    real = _root(checkout)
+    if real is None:
+        return Refused("root")
+    git = os.path.join(real, ".git")
+    if not os.path.isdir(git):  # a linked worktree: "gitdir: <folder>"
+        raw = _read(git, CAP)
+        if type(raw) is not bytes:
+            return raw or Refused("no .git")
+        git = _follow(raw, b"gitdir: ", real)
+        if git is None:
+            return Refused("gitdir")
+    head = _read(os.path.join(git, "HEAD"), CAP)
+    if type(head) is not bytes:
+        return head or Refused("no HEAD")
+    detached = _commit(head)
+    if detached:
+        return detached
+    ref = _HEAD_REF.fullmatch(head)
+    if ref is None:
+        return Refused("HEAD")
+    common = git
+    raw = _read(os.path.join(git, "commondir"), CAP)  # a linked worktree keeps its branches elsewhere
+    if type(raw) is Refused:
+        return raw
+    if raw is not None:
+        common = _follow(raw, b"", git)
+        if common is None:
+            return Refused("commondir")
+    return _read_ref(common, ref.group(1))
+
+
+def _read_ref(common, name):
+    loose = _read(os.path.join(common, *name.decode("ascii").split("/")), CAP)
+    if type(loose) is Refused:
+        return loose
+    if loose is not None:  # a broken loose ref is never answered from packed-refs: that value may be older
+        return _commit(loose) or Refused("ref")
+    packed = _read(os.path.join(common, "packed-refs"), PACKED_CAP)
+    if type(packed) is not bytes:
+        return packed or Refused("no ref")
+    if packed and not packed.endswith(b"\n"):  # cut off: the last name may be only the start of another
+        return Refused("packed-refs")
+    found = None
+    for number, line in enumerate(packed.split(b"\n")[:-1]):
+        if number == 0 and line.startswith(b"# pack-refs "):
+            continue
+        match = _PACKED_LINE.fullmatch(line)
+        if match is None:
+            return Refused("packed-refs")
+        if match.group(2) == name:
+            if found is not None:
+                return Refused("packed-refs")
+            found = match.group(1)
+    if found is None:
+        return Refused("no ref")
+    return _commit(found + b"\n") or Refused("packed-refs")
+
+
+def _place(real):
+    """The record's path under real; None when a link or junction on the way leads elsewhere."""
+    path = os.path.join(real, "build", "app", "running.json")
+    return path if os.path.normcase(os.path.realpath(path)) == os.path.normcase(path) else None
+
+
+def _pairs(pairs):
+    body = dict(pairs)
+    if len(body) != len(pairs):
+        raise ValueError("duplicate key")
+    return body
+
+
+def _process(pid, create_time):
+    """The reason these do not name one process; None when they do."""
+    if type(pid) is not int or not PID_MIN <= pid <= PID_MAX:
+        return "pid"
+    if type(create_time) is not int or not 0 < create_time <= FILETIME_MAX:
+        return "create_time"
+    return None
+
+
+def _check(body, real):
+    """The reason body is not a valid record of real; None when it is."""
+    if type(body) is not dict:
+        return "not an object"
+    if set(body) != KEYS:
+        return "keys"
+    if type(body["schema"]) is not int or body["schema"] != SCHEMA:
+        return "schema"
+    if not _is_sha(body["commit"]):
+        return "commit"
+    if body["root"] != real:
+        return "root"
+    return _process(body["pid"], body["create_time"])
+
+
+def record(root, commit, pid, create_time):
+    """Write that this process (pid, creation time) started with commit -> Ok(path) | Refused; never raises.
+
+    commit is read_commit's answer; a Refused one is not recorded."""
+    try:
+        return _record(root, commit, pid, create_time)
+    except Exception as exc:
+        return Refused(f"unexpected: {type(exc).__name__}")
+
+
+def _record(root, commit, pid, create_time):
+    real = _root(root)
+    if real is None:
+        return Refused("root")
+    if type(commit) is not Commit:
+        return Refused("commit")
+    body = {"schema": SCHEMA, "commit": commit.sha, "pid": pid, "create_time": create_time, "root": real}
+    why = _check(body, real)
+    if why:
+        return Refused(why)
+    data = json.dumps(body).encode("utf-8")
+    if len(data) > CAP:
+        return Refused("too large")
+    path = _place(real)
+    if path is None:
+        return Refused("link")
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "wb") as out:
+            out.write(data)
+        os.replace(tmp, path)
+    except Exception as exc:
+        try:
+            os.remove(tmp)
+        except OSError:  # the tmp file was never created
+            pass
+        return Refused(f"write: {type(exc).__name__}")
+    return Ok(path)
+
+
+def read_running(root, pid, create_time):
+    """The record of exactly this live process -> Running | Refused(reason); never raises.
+
+    pid and create_time are the live service's own (its run_registry record), not taken from this file."""
+    try:
+        return _read_running(root, pid, create_time)
+    except Exception as exc:
+        return Refused(f"unexpected: {type(exc).__name__}")
+
+
+def _read_running(root, pid, create_time):
+    real = _root(root)
+    if real is None:
+        return Refused("root")
+    why = _process(pid, create_time)
+    if why:
+        return Refused(why)
+    path = _place(real)
+    if path is None:
+        return Refused("link")
+    raw = _read(path, CAP)
+    if type(raw) is not bytes:
+        return raw or Refused("no record")
+    if raw.startswith(BOM):
+        return Refused("bom")
+    try:
+        body = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
+    except (ValueError, RecursionError):  # not UTF-8, not JSON, or a key given twice
+        return Refused("bad json")
+    why = _check(body, real)
+    if why:
+        return Refused(why)
+    if (body["pid"], body["create_time"]) != (pid, create_time):
+        return Refused("other process")
+    return Running(body["commit"], pid, create_time)
+
+
+def compare(running, commit):
+    """read_running's and read_commit's answers -> SAME | OLD | UNKNOWN; any doubt is UNKNOWN."""
+    if type(running) is not Running or type(commit) is not Commit:
+        return UNKNOWN
+    if not _is_sha(running.commit) or not _is_sha(commit.sha):
+        return UNKNOWN
+    return SAME if running.commit == commit.sha else OLD

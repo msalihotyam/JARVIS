@@ -1,0 +1,310 @@
+"""E7VER1: jarvis/app_version.py - the commit of a checkout, the running record, same / old / unknown.
+
+Every test owns a fresh temp root; only RealGitTests starts git, on a repository it makes there itself.
+"""
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from jarvis import app_version as V
+from jarvis import run_registry
+
+A, B = "a1" * 20, "b2" * 20
+PID, CT = 1234, 5678
+MAIN = "ref: refs/heads/main\n"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="e7ver1 ş ")
+        self.addCleanup(shutil.rmtree, self.tmp)  # not ignore_errors: a folder left behind is a failure
+        self.root = os.path.join(os.path.realpath(self.tmp), "app")
+        os.mkdir(self.root)
+        self.file = os.path.join(self.root, "build", "app", "running.json")
+
+    def put(self, name, data):
+        path = Path(self.root, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data if type(data) is bytes else data.encode("utf-8"))
+        return path
+
+    def link(self, target, link):
+        """A folder link: a junction on Windows (needs no privilege), a symlink elsewhere."""
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(target, link)
+            self.addCleanup(os.rmdir, link)
+        else:
+            os.symlink(target, link, target_is_directory=True)
+            self.addCleanup(os.unlink, link)
+
+    def unknown(self, reason, checkout=None):
+        """read_commit refuses for this reason, and compare then says UNKNOWN whatever is running."""
+        got = V.read_commit(self.root if checkout is None else checkout)
+        self.assertEqual(got, V.Refused(reason))
+        self.assertEqual(V.compare(V.Running(A, PID, CT), got), V.UNKNOWN)
+
+    def commit_is(self, sha, checkout=None):
+        self.assertEqual(V.read_commit(self.root if checkout is None else checkout), V.Commit(sha))
+
+
+class ReadCommitTests(Base):
+    def test_neg_missing_or_broken_head_is_unknown_not_same(self):
+        self.unknown("no .git")
+        os.mkdir(os.path.join(self.root, ".git"))
+        self.unknown("no HEAD")
+        self.put(".git/refs/heads/main", A + "\n")
+        for head in ("", "\n", A, A[:-1] + "\n", A + "0\n", A.upper() + "\n", A + "\r\n", A + "\n\n", " " + A + "\n",
+                     "0" * 40 + "\n", "ref: refs/heads/main", "ref: refs/heads/main\r\n", "ref:refs/heads/main\n",
+                     "REF: refs/heads/main\n", "ref: refs/heads/main\n" + A + "\n", "ref: refs/remotes/origin/main\n",
+                     "ref: refs/heads/\n", "ref: refs/heads/.invalid\n", b"\xff\xfe" + A.encode(), b"\0" * 41, A + "x"):
+            with self.subTest(head=head):
+                self.put(".git/HEAD", head)
+                self.unknown("HEAD")
+        self.put(".git/HEAD", MAIN)
+        self.commit_is(A)  # the same folder with a good HEAD does answer
+
+    def test_neg_branch_name_cannot_leave_the_branch_folder(self):
+        self.put(".git/config", A + "\n")
+        self.put(".git/refs/heads/x.lock", A + "\n")
+        self.put(".git/refs/heads/d/y", A + "\n")
+        for name in ("../../config", "d/../d/y", "/d/y", "d//y", "d/", "d\\y", "x.lock", "x.lock/y", "d/.y", "d/y.",
+                     "d y", "C:y", "d/y:s", "d/y~1", "ş"):
+            with self.subTest(name=name):
+                self.put(".git/HEAD", f"ref: refs/heads/{name}\n")
+                self.unknown("HEAD")
+        self.put(".git/HEAD", "ref: refs/heads/d/y\n")
+        self.commit_is(A)
+
+    def test_neg_detached_packed_and_worktree_heads_are_read_or_unknown(self):
+        self.put(".git/HEAD", A + "\n")
+        self.commit_is(A)  # detached
+        self.put(".git/HEAD", MAIN)
+        self.unknown("no ref")  # a branch without a commit
+        header = "# pack-refs with: peeled fully-peeled sorted \n"
+        self.put(".git/packed-refs", f"{header}{B} refs/heads/main2\n{A} refs/heads/main\n^{B}\n{B} refs/tags/ş\n")
+        self.commit_is(A)
+        self.put(".git/refs/heads/main", B + "\n")
+        self.commit_is(B)  # the loose ref is the newer one
+        for loose in ("", B, B[:10] + "\n", "ref: refs/heads/other\n", "0" * 40 + "\n"):
+            with self.subTest(loose=loose):  # never the older packed value instead
+                self.put(".git/refs/heads/main", loose)
+                self.unknown("ref")
+        os.remove(os.path.join(self.root, ".git", "refs", "heads", "main"))
+        good = f"{A} refs/heads/main\n"
+        for packed, reason in ((f"{B} refs/heads/other\n", "no ref"), ("", "no ref"),
+                               (f"{A} refs/heads/main", "packed-refs"), (f"{good}{B} refs/he", "packed-refs"),
+                               (f"{good}{B} refs/heads/main\n", "packed-refs"), (f"{good}junk\n", "packed-refs"),
+                               (f"{good}\n", "packed-refs"), (f"{good}# pack-refs with: x\n", "packed-refs"),
+                               (good.replace("\n", "\r\n"), "packed-refs"),
+                               ("0" * 40 + " refs/heads/main\n", "packed-refs")):
+            with self.subTest(packed=packed):
+                self.put(".git/packed-refs", packed)
+                self.unknown(reason)
+
+    def test_neg_broken_worktree_pointers_are_unknown(self):
+        main, tree = os.path.join(self.tmp, "main ş"), self.root
+        meta = Path(main, ".git", "worktrees", "app")
+        (meta.parents[1] / "refs" / "heads").mkdir(parents=True)
+        meta.mkdir(parents=True)
+        (meta.parents[1] / "refs" / "heads" / "lane").write_bytes(A.encode() + b"\n")
+        (meta / "HEAD").write_bytes(b"ref: refs/heads/lane\n")
+        (meta / "commondir").write_bytes(b"../..\n")
+        for pointer in (meta.as_posix(), "../main ş/.git/worktrees/app"):  # absolute and relative
+            self.put(".git", f"gitdir: {pointer}\n")
+            self.commit_is(A, tree)
+        good = f"gitdir: {meta.as_posix()}"
+        for text, reason in (("", "gitdir"), (good, "gitdir"), (good + "\r\n", "gitdir"), ("gitdir: \n", "gitdir"),
+                             (good[8:] + "\n", "gitdir"), (good + "\n\n", "gitdir"), (good + "\0\n", "gitdir"),
+                             (b"gitdir: \xff\n", "gitdir"), ("gitdir: //host/share/x\n", "gitdir"),
+                             ("gitdir: \\\\host\\share\\x\n", "gitdir"), ("gitdir: \\/host/share\n", "gitdir"),
+                             ("gitdir: ../gone\n", "no HEAD")):
+            with self.subTest(text=text):
+                self.put(".git", text)
+                self.unknown(reason, tree)
+        self.put(".git", good + "\n")
+        for text, reason in (("", "commondir"), ("../..", "commondir"), ("//host/share\n", "commondir"),
+                             ("../../gone\n", "no ref")):
+            with self.subTest(common=text):
+                (meta / "commondir").write_bytes(text.encode())
+                self.unknown(reason, tree)
+        os.remove(meta / "commondir")
+        self.unknown("no ref", tree)
+        (meta / "commondir").mkdir()
+        self.unknown("not a file", tree)
+
+    def test_neg_oversized_and_unreadable_git_files_are_unknown(self):
+        head = self.put(".git/HEAD", MAIN)
+        ref = self.put(".git/refs/heads/main", A + "\n")
+        os.truncate(ref, V.CAP + 1)
+        self.unknown("too large")
+        ref.unlink()
+        packed = self.put(".git/packed-refs", f"{A} refs/heads/main\n")
+        os.truncate(packed, V.PACKED_CAP + 1)  # sparse
+        self.unknown("too large")
+        packed.unlink()
+        ref.mkdir()
+        self.unknown("not a file")
+        with mock.patch.object(V, "open", side_effect=PermissionError(13, str(head)), create=True):
+            self.unknown("read: PermissionError")  # a file that cannot be read is not a missing one
+
+    def test_neg_bad_checkout_argument_is_refused_without_raising(self):
+        class Bad:
+            def __fspath__(self):
+                raise RuntimeError("private text")
+
+        for value in (None, 5, "", ".", "app", b"C:\\x", ["x"], os.fsencode(self.root)):
+            with self.subTest(value=value):
+                self.assertEqual(V.read_commit(value), V.Refused("root"))
+                self.assertEqual(V.record(value, V.Commit(A), PID, CT), V.Refused("root"))
+                self.assertEqual(V.read_running(value, PID, CT), V.Refused("root"))
+        for got in (V.read_commit(Bad()), V.record(Bad(), V.Commit(A), PID, CT), V.read_running(Bad(), PID, CT)):
+            self.assertEqual(got, V.Refused("unexpected: RuntimeError"))
+        self.assertIs(type(V.read_commit(self.root + "\0x")), V.Refused)
+        self.assertEqual(os.listdir(self.root), [])
+
+
+class RecordTests(Base):
+    def body(self, **kw):
+        return {"schema": 1, "commit": A, "pid": PID, "create_time": CT, "root": self.root, **kw}
+
+    def refused(self, reason, data=None):
+        if data is not None:
+            self.put("build/app/running.json", data)
+        got = V.read_running(self.root, PID, CT)
+        self.assertEqual(got, V.Refused(reason))
+        self.assertEqual(V.compare(got, V.Commit(A)), V.UNKNOWN)
+
+    def test_neg_forged_or_oversized_record_is_refused(self):
+        self.refused("no record")
+        good = json.dumps(self.body())
+        self.put("build/app/running.json", good)
+        self.assertEqual(V.read_running(self.root, PID, CT), V.Running(A, PID, CT))
+        for key, reason, values in (
+                ("schema", "schema", (True, 1.0, "1", 2, None)),
+                ("commit", "commit", (None, 5, [A], "", A[:-1], A + "\n", A.upper(), "0" * 40, "ş" * 40)),
+                ("pid", "pid", (True, 1234.0, "1234", 0, 4, -8, 2 ** 32, None)),
+                ("create_time", "create_time", (True, 5678.0, "5678", 0, -1, 2 ** 64, None)),
+                ("root", "root", (None, 5, [self.root], self.tmp, self.root + os.sep))):
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.refused(reason, json.dumps(self.body(**{key: value})))
+        self.refused("keys", json.dumps(self.body(extra=1)))
+        self.refused("keys", json.dumps({k: v for k, v in self.body().items() if k != "root"}))
+        for text in ("[]", "null", "5", '"x"'):
+            self.refused("not an object", text)
+        for data in (b"", b"{", b"\xff" + good.encode(), good[:-1].encode(), b"[" * 4000,
+                     good.replace('"pid"', '"commit": "' + B + '", "pid"')):  # cut off, too deep, a key twice
+            self.refused("bad json", data)
+        self.refused("bom", V.BOM + good.encode())
+        self.refused("too large", good + " " * (V.CAP + 1 - len(good)))
+
+    def test_neg_record_of_another_pid_or_create_time_is_unknown(self):
+        self.assertEqual(V.record(self.root, V.Commit(A), PID, CT), V.Ok(self.file))
+        for pid, created in ((PID + 1, CT), (PID, CT + 1), (CT, PID)):
+            with self.subTest(pid=pid, created=created):
+                got = V.read_running(self.root, pid, created)
+                self.assertEqual(got, V.Refused("other process"))
+                self.assertEqual(V.compare(got, V.Commit(A)), V.UNKNOWN)
+        for pid, created, reason in ((None, CT, "pid"), (float(PID), CT, "pid"), (PID, None, "create_time"),
+                                     (PID, float(CT), "create_time")):
+            self.assertEqual(V.read_running(self.root, pid, created), V.Refused(reason))
+
+    def test_neg_bad_values_are_never_recorded(self):
+        for commit, pid, created, reason in (
+                (V.Refused("HEAD"), PID, CT, "commit"), (A, PID, CT, "commit"), (None, PID, CT, "commit"),
+                (V.Commit(None), PID, CT, "commit"), (V.Commit("x"), PID, CT, "commit"),
+                (V.Commit(A), True, CT, "pid"), (V.Commit(A), 4, CT, "pid"), (V.Commit(A), PID, 0, "create_time")):
+            with self.subTest(commit=commit, pid=pid, created=created):
+                self.assertEqual(V.record(self.root, commit, pid, created), V.Refused(reason))
+        self.assertEqual(os.listdir(self.root), [])
+        with mock.patch.object(V, "CAP", 10):  # what could not be read back is not written
+            self.assertEqual(V.record(self.root, V.Commit(A), PID, CT), V.Refused("too large"))
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_neg_failed_write_keeps_the_old_record_and_leaves_no_tmp(self):
+        V.record(self.root, V.Commit(A), PID, CT)
+        with mock.patch.object(V.os, "replace", side_effect=PermissionError(13, self.root)):
+            self.assertEqual(V.record(self.root, V.Commit(B), PID + 1, CT), V.Refused("write: PermissionError"))
+        self.assertEqual(os.listdir(os.path.dirname(self.file)), ["running.json"])
+        self.assertEqual(V.read_running(self.root, PID, CT), V.Running(A, PID, CT))
+        self.assertEqual(V.read_running(self.root, PID + 1, CT), V.Refused("other process"))
+
+    def test_neg_linked_record_folder_is_refused(self):
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        os.mkdir(os.path.join(self.root, "build"))
+        self.link(outside, os.path.join(self.root, "build", "app"))
+        self.assertEqual(V.record(self.root, V.Commit(A), PID, CT), V.Refused("link"))
+        self.assertEqual(os.listdir(outside), [])
+        Path(outside, "running.json").write_text(json.dumps(self.body()), encoding="utf-8")
+        self.refused("link")
+
+    def test_record_does_not_disturb_the_process_registry(self):
+        self.assertEqual(run_registry.register(self.root, "watch", pid=PID, create_time=CT).__class__, V.Ok)
+        self.assertEqual(V.record(self.root, V.Commit(A), PID, CT), V.Ok(self.file))
+        self.assertEqual([r.kind for r in run_registry.read_all(self.root).records], ["watch"])
+
+
+class CompareTests(Base):
+    def test_same_and_old_are_told_apart(self):
+        self.put(".git/HEAD", MAIN)
+        self.put(".git/refs/heads/main", A + "\n")
+        V.record(self.root, V.read_commit(self.root), PID, CT)
+        running = V.read_running(self.root, PID, CT)
+        self.assertEqual(V.compare(running, V.read_commit(self.root)), V.SAME)
+        self.put(".git/refs/heads/main", B + "\n")
+        self.assertEqual(V.compare(running, V.read_commit(self.root)), V.OLD)
+
+    def test_neg_compare_never_calls_two_bad_values_same(self):
+        for running, commit in ((None, None), (A, A), (V.Refused("x"), V.Refused("x")), (V.Commit(A), V.Commit(A)),
+                                (V.Running(A, PID, CT), A), (A, V.Commit(A)),
+                                (V.Running(None, PID, CT), V.Commit(None)), (V.Running("", PID, CT), V.Commit("")),
+                                (V.Running("x", PID, CT), V.Commit(A)), (V.Running(A, PID, CT), V.Commit([]))):
+            with self.subTest(running=running, commit=commit):
+                self.assertEqual(V.compare(running, commit), V.UNKNOWN)
+
+
+class RealGitTests(Base):
+    def git(self, *args, cwd=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                              cwd=cwd or self.root, env=env, capture_output=True, text=True, timeout=60, check=True)
+        return done.stdout.strip()
+
+    def unlock(self):
+        """git's object files are read-only, and Windows does not delete those."""
+        for path in Path(self.root, ".git", "objects").rglob("*"):
+            if path.is_file():
+                path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+    def test_files_written_by_git_itself_are_read(self):
+        self.addCleanup(self.unlock)
+        self.git("init", "-q", "-b", "main")
+        self.unknown("no ref")
+        self.git("commit", "-q", "--allow-empty", "-m", "one")
+        first = self.git("rev-parse", "HEAD")
+        self.commit_is(first)
+        self.git("pack-refs", "--all")
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".git", "refs", "heads", "main")))
+        self.commit_is(first)
+        tree = os.path.join(self.tmp, "tree ş")
+        self.git("worktree", "add", "-q", "-b", "worktree-E7/x.1", tree)
+        self.git("commit", "-q", "--allow-empty", "-m", "two", cwd=tree)
+        second = self.git("rev-parse", "HEAD", cwd=tree)
+        self.assertNotEqual(first, second)
+        self.commit_is(second, tree)
+        self.commit_is(first)
+        self.git("checkout", "-q", "--detach", first, cwd=tree)
+        self.commit_is(first, tree)
+
+
+if __name__ == "__main__":
+    unittest.main()

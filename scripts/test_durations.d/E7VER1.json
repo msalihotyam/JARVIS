@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_app_version.ReadCommitTests": 1.0, "tests.test_app_version.RecordTests": 1.0, "tests.test_app_version.CompareTests": 1.0, "tests.test_app_version.RealGitTests": 2.0}}
