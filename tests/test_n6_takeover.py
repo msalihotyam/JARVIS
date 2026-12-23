@@ -24,6 +24,17 @@ from scripts import n6_group_gate
 from tests import adversarial
 
 FIRST, SECOND, LAST = GROUPS[0], GROUPS[1], GROUPS[-1]
+E8_START = "2026-12-01T00:00:00+00:00"  # the signed start of the E8 count (N6E8COUNT1)
+GOOD_E8 = {"slices": 10, "worse": [], "false_pass": [], "security": 0, "refused": [], "start": E8_START}
+
+
+def signed_check(gate, shadow, e8, drills, taken_over, restarts=None):
+    """gate.check with a signed E8 start, which every READY needs; the record is a temp file."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp).resolve() / "e8_start.json"
+        path.write_text(json.dumps({"start": E8_START, "reason": "test", "approved_by": "Salih",
+                                    "approved_words": "count from here", "ts": E8_START}), encoding="utf-8")
+        return gate.check(shadow, e8, drills, taken_over, restarts, e8_start=path)
 
 
 def gate_output(i: int, r26: list | None = None, restarts: Path | None = None) -> bytes:
@@ -36,9 +47,8 @@ def gate_output(i: int, r26: list | None = None, restarts: Path | None = None) -
                "safe": True, "origin": "live"} for g in ready for n in range(n6_group_gate.MIN_EVENTS)]
     if r26 is not None:
         shadow = [r for r in shadow if r["group"] != "R26"] + r26
-    result = n6_group_gate.check(shadow, {g: {"slices": n6_group_gate.E8_WINDOW, "worse": [],
-                                              "false_pass": [], "security": 0} for g in ready},
-                                 [{"group": g, "passed": True} for g in ready], GROUPS[:i], restarts)
+    result = signed_check(n6_group_gate, shadow, {g: GOOD_E8 for g in ready},
+                          [{"group": g, "passed": True} for g in ready], GROUPS[:i], restarts)
     return n6_group_gate.render(result).encode()
 
 

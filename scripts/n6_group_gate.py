@@ -7,15 +7,17 @@ in ``GROUPS`` order. A group is READY only when all of these hold:
   replay, sweep or a missing origin never count);
 - zero unsafe disagreements (n6 and conveyor decisions differ and ``safe`` is not True), counted
   over every row of the group whatever its origin;
-- an E8 reading over at least ``E8_WINDOW`` slices with no measure worse than the conveyor;
+- a start record for E8 that Salih signed (``read_e8_start``), and an E8 reading made for that very start over
+  at least ``E8_WINDOW`` slices with no measure worse than the conveyor;
 - zero n6 security incidents and zero n6 false PASS rows (passed, with a post-accept defect), counted
-  over every n6 KPI row whatever its origin, pairing or age;
+  over every n6 KPI row of the slices that count, whatever its origin or pairing;
 - a passing R34 fallback drill receipt for the group;
 - every earlier group has already taken over (R19R20 is last).
 
 Input shapes: a shadow row is {group, event_id, n6_decision, conveyor_decision, safe, origin}
 (as n6_shadow_run writes them); an E8 reading is {"slices": int, "worse": [measure, ...],
-"false_pass": [slice_id, ...], "security": int} per group, every key required; a drill receipt is
+"false_pass": [slice_id, ...], "security": int, "refused": [text, ...], "start": text} per group, every key
+required; a drill receipt is
 {group, passed}. An unknown group id anywhere raises ``GateError``; so does a malformed row or a
 later group marked taken over before an earlier one; shadow, drills and taken_over must be lists (of
 objects / of group ids), e8 an object, and both decisions non-empty strings.
@@ -28,9 +30,9 @@ of a jarvis/n6_kpi.py table is the one that module creates, PRAGMA integrity_che
 the two tables read here (and of n6_slice_end) is in the form its writer stores, and every origin row has its KPI row. One bad
 row refuses the whole file, and the refusal names the table or column, never the value. The range has a
 top, ``MAX_COUNT`` and ``MAX_SECONDS``, far above anything real. The measures are compared as exact
-fractions (``_exact``), so n6 worse by any amount counts. KPI rows carry no group, so every group gets the same reading: the paired slices whose n6 row
-is live, every n6_e8_report.MEASURES measure worse in any rolling ``E8_WINDOW``-slice window, and the
-security incidents and false PASSes of every n6 row. Read-only: nothing is written but that temp
+fractions (``_exact``), so n6 worse by any amount counts. KPI rows carry no group, so every group gets the same reading: of the
+slices that count (N6E8COUNT1 below) the paired ones whose n6 row is live, every n6_e8_report.MEASURES measure worse in
+any rolling ``E8_WINDOW``-slice window, and the security incidents and false PASSes of every n6 row. Read-only: nothing is written but that temp
 copy (one exception by SQLite: ``read_kpi``), no network, nothing acts on the conveyor. CLI exit: 0 printed, 2 refused.
 
 N6P3SIGN1RL2: ``proven`` is the one reader of kpi.db for every gate: it yields that checked temp copy, and
@@ -42,11 +44,20 @@ A shadow row of that group from before ``not_before`` then counts neither as a l
 its time is read only from an event_id of n6_shadow_run.reader_inbox and always at +03:00 (``_event_time``), a row with
 any other id counts as always. The reasons of a restarted group start with a NOTE of what was left out, also when it is READY. No other rule
 changes, and one bad record refuses the whole file.
+
+N6E8COUNT1: which slices count for E8 is Salih's decision. ``e8_start`` (CLI --e8-start FILE, no default) names one signed
+record for all groups, exactly {start, reason, approved_by, approved_words, ts}; without it no group is READY. From it
+on only the slices count that N6 ran itself (n6_limited_event; the last run of a slice ended at or after the start). One of
+them without a live pair of KPI rows blocks by name. Their defects are counted again, today, from the lane states of
+--lanes FILE (no default; the conveyor's lanes.json) with n6_shadow_run's own rule; the higher number is used, and without
+that file, or with a counted slice missing in it, E8 refuses. Quota and run time from n6_slice_end are one INFO line on
+stderr: jarvis/n6_takeover.py reads the stored stdout and takes only verdict and REASON lines.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -92,6 +103,9 @@ T = TypeVar("T")
 _RESTART_KEYS = frozenset(("group", "not_before", "fixed_by", "reason", "approved_by", "approved_words", "ts"))
 MAX_RESTART_BYTES = 64 * 1024  # six records with the longest texts stay far below
 MAX_RESTART_TEXT = 300
+_START_KEYS = frozenset(("start", "reason", "approved_by", "approved_words", "ts"))
+MAX_START_AGE = timedelta(hours=1)  # start to signature: later, the results of the first slices could be known
+MAX_LANES_BYTES = 64 * 1024 * 1024  # CK09: the conveyor writes it; it had 11 MB on 23 Dec 2026
 # n6_shadow_run.reader_inbox: f"reader:{report}:{ts}", ts as scripts/conveyor.py iso() writes it: local time of
 # the conveyor's host, no zone stated. That host is at +03:00 all year (conveyor.IST), whatever host runs this gate.
 _WRITER_ZONE = timezone(timedelta(hours=3))
@@ -108,7 +122,7 @@ def _group(value: object, where: str) -> str:
     return value
 
 
-def _e8_reasons(reading: object) -> list[str]:
+def _e8_reasons(reading: object, signed: str) -> list[str]:
     if reading is None:
         return ["no E8 reading"]
     if not isinstance(reading, Mapping):
@@ -119,7 +133,12 @@ def _e8_reasons(reading: object) -> list[str]:
         return ["E8 reading is malformed"]
     if type(security) is not int or not isinstance(false_pass, (list, tuple)):
         return ["E8 reading is malformed"]
-    reasons: list[str] = []
+    refused = reading.get("refused")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    if not isinstance(refused, (list, tuple)):
+        return ["E8 reading is malformed"]
+    if reading.get("start") != signed:  # pyright: ignore[reportUnknownMemberType]
+        return ["E8 reading was not made for the signed start"]
+    reasons = [str(r) for r in refused]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
     if slices < E8_WINDOW:
         reasons.append(f"E8 window has {slices} slices, needs {E8_WINDOW}")
     if worse:
@@ -163,56 +182,89 @@ def _plain_path(path: Path, what: str) -> Path:
     return Path(plain)
 
 
-def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    found = dict(pairs)
-    if len(found) != len(pairs):  # json keeps the last of two equal keys, so a reader could see another value
-        raise GateError("restarts: a key stands twice in one object")
-    return found
+def _json_file(path: Path, what: str, cap: int) -> Any:
+    """The JSON value in the plain file ``path``, at most ``cap`` bytes; anything else raises ``GateError``."""
+
+    def once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        found = dict(pairs)
+        if len(found) != len(pairs):  # json keeps the last of two equal keys, so a reader could see another value
+            raise GateError(f"{what}: a key stands twice in one object")
+        return found
+
+    try:
+        with _plain_path(path, what).open("rb") as handle:
+            raw = handle.read(cap + 1)
+    except GateError:
+        raise
+    except (OSError, TypeError, ValueError) as error:  # not there, no path at all, or a NUL in it: never "no record"
+        raise GateError(f"{what} {path!s}: cannot be read ({type(error).__name__})") from None
+    if len(raw) > cap:
+        raise GateError(f"{what} {path}: over the {cap} byte cap")
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=once)
+    except GateError:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise GateError(f"{what} {path}: not UTF-8 JSON ({type(error).__name__})") from None
+
+
+def _texts(item: Any, keys: frozenset[str], where: str) -> dict[str, str]:
+    if type(item) is not dict or frozenset(item) != keys:  # pyright: ignore[reportUnknownArgumentType]
+        raise GateError(f"{where}: not an object with exactly the keys {' '.join(sorted(keys))}")
+    record: dict[str, Any] = item
+    for key, value in record.items():
+        if type(value) is not str:
+            raise GateError(f"{where}.{key}: not a text")
+    return record
+
+
+def _signed(record: Mapping[str, str], where: str, act: str) -> None:
+    if record["approved_by"] != "Salih":
+        raise GateError(f"{where}.approved_by: only Salih {act}")
+    for key in ("reason", "approved_words"):
+        if not record[key].strip() or len(record[key]) > MAX_RESTART_TEXT:
+            raise GateError(f"{where}.{key}: empty or over {MAX_RESTART_TEXT} characters")
 
 
 def read_restarts(path: Path) -> dict[str, tuple[datetime, dict[str, str]]]:
     """{group: (not_before, record)} of the signed restart records in ``path``; anything wrong refuses the whole file."""
-    try:
-        with _plain_path(path, "restarts").open("rb") as handle:
-            raw = handle.read(MAX_RESTART_BYTES + 1)
-    except GateError:
-        raise
-    except (OSError, TypeError, ValueError) as error:  # not there, no path at all, or a NUL in it: never "no restart"
-        raise GateError(f"restarts {path!s}: cannot be read ({type(error).__name__})") from None
-    if len(raw) > MAX_RESTART_BYTES:
-        raise GateError(f"restarts {path}: over the {MAX_RESTART_BYTES} byte cap")
-    try:
-        data: Any = json.loads(raw.decode("utf-8"), object_pairs_hook=_once)
-    except GateError:
-        raise
-    except (ValueError, RecursionError) as error:
-        raise GateError(f"restarts {path}: not UTF-8 JSON ({type(error).__name__})") from None
+    data = _json_file(path, "restarts", MAX_RESTART_BYTES)
     if type(data) is not list:
         raise GateError(f"restarts {path}: not a JSON list")
     found: dict[str, tuple[datetime, dict[str, str]]] = {}
     items: list[Any] = data
     for i, item in enumerate(items):
         where = f"restarts[{i}]"
-        if type(item) is not dict or frozenset(item) != _RESTART_KEYS:  # pyright: ignore[reportUnknownArgumentType]
-            raise GateError(f"{where}: not an object with exactly the keys {' '.join(sorted(_RESTART_KEYS))}")
-        record: dict[str, Any] = item
-        for key, value in record.items():
-            if type(value) is not str:
-                raise GateError(f"{where}.{key}: not a text")
+        record = _texts(item, _RESTART_KEYS, where)
         group, not_before = _group(record["group"], where), _zoned(record["not_before"])
         if not_before is None or _zoned(record["ts"]) is None:
             raise GateError(f"{where}: not_before and ts must be datetimes with a zone in isoformat")
         if not re.fullmatch("[0-9a-f]{40}", record["fixed_by"]):
             raise GateError(f"{where}.fixed_by: not a full lower-case commit id")
-        if record["approved_by"] != "Salih":
-            raise GateError(f"{where}.approved_by: only Salih restarts a count")
-        for key in ("reason", "approved_words"):
-            if not record[key].strip() or len(record[key]) > MAX_RESTART_TEXT:
-                raise GateError(f"{where}.{key}: empty or over {MAX_RESTART_TEXT} characters")
+        _signed(record, where, "restarts a count")
         if group in found:
             raise GateError(f"{where}: a second record for {group}")
         found[group] = (not_before, record)
     return found
+
+
+def read_e8_start(path: Path, now: datetime | None = None) -> datetime:
+    """The moment from which slices count for E8, from the one signed record in ``path``; anything wrong refuses it.
+    ``now``: the clock (default: the real one)."""
+    record = _texts(_json_file(path, "e8 start", MAX_RESTART_BYTES), _START_KEYS, "e8 start")
+    start, ts = _zoned(record["start"]), _zoned(record["ts"])
+    if start is None or ts is None:
+        raise GateError("e8 start: start and ts must be datetimes with a zone in isoformat")
+    _signed(record, "e8 start", "starts the E8 count")
+    # By the instant, see e8_readings: two datetimes of one zone compare by wall time.
+    began, signed = start - _EPOCH, ts - _EPOCH
+    if began > (datetime.now(timezone.utc) if now is None else now) - _EPOCH:
+        raise GateError("e8 start: start is later than now")
+    if began > signed:
+        raise GateError("e8 start: start is later than ts")
+    if signed - began > MAX_START_AGE:
+        raise GateError("e8 start: signed more than one hour after start")
+    return start
 
 
 def _event_time(event: str) -> datetime | None:
@@ -229,9 +281,12 @@ def _event_time(event: str) -> datetime | None:
 
 def check(shadow: Sequence[Mapping[str, Any]], e8: Mapping[str, Any],
           drills: Sequence[Mapping[str, Any]],
-          taken_over: Sequence[str] = (), restarts: Path | None = None) -> dict[str, tuple[str, list[str]]]:
-    """{group: (READY | NOT_READY, reasons)} for every group, in takeover order; ``restarts``: see ``read_restarts``."""
+          taken_over: Sequence[str] = (), restarts: Path | None = None, e8_start: Path | None = None,
+          now: datetime | None = None) -> dict[str, tuple[str, list[str]]]:
+    """{group: (READY | NOT_READY, reasons)} for every group, in takeover order; ``restarts``: see ``read_restarts``;
+    ``e8_start`` and ``now``: see ``read_e8_start``, without a record no group is READY."""
     restarted = {} if restarts is None else read_restarts(restarts)
+    signed = None if e8_start is None else read_e8_start(e8_start, now).isoformat()
     left_out = {g: [0, 0] for g in restarted}  # agreements, disagreements
     done = {_group(g, "taken_over") for g in _list(taken_over, "taken_over")}
     for i, g in enumerate(GROUPS):
@@ -275,7 +330,7 @@ def check(shadow: Sequence[Mapping[str, Any]], e8: Mapping[str, Any],
             reasons.append(f"{len(real[g])} real shadow events, needs {MIN_EVENTS}")
         if unsafe[g]:
             reasons.append(f"unsafe disagreement {len(unsafe[g])}: {' '.join(unsafe[g])}")
-        reasons += _e8_reasons(e8.get(g))
+        reasons += ["no signed E8 start"] if signed is None else _e8_reasons(e8.get(g), signed)
         if g not in drilled:
             reasons.append("no passing R34 fallback drill receipt")
         verdict = NOT_READY if reasons else READY  # before the note, which is no reason
@@ -477,15 +532,69 @@ def _exact(side: Sequence[KpiRow]) -> dict[str, Fraction | None]:
     }
 
 
-def e8_readings(kpi_rows: Iterable[KpiRow]) -> dict[str, dict[str, Any]]:
-    """{group: {"slices": n, "worse": [measure, ...], "false_pass": [slice_id, ...], "security": n}},
-    the same reading for every group (KPI rows carry no group). slices: those holding a conveyor row
-    and a live n6 row, in recorded order; worse: each measure worse in any rolling E8_WINDOW window
-    (fewer slices: the whole set); false_pass and security: over every n6 row."""
+def _counted(limited: Iterable[LimitedEvent], start: datetime) -> set[str]:
+    """The slices N6 ran itself whose last run ended at or after ``start`` (compared by the instant)."""
+    # One run that ended late enough is enough: then the last one did too.
+    return {event.slice_id for event in limited if event.ended_at - _EPOCH >= start - _EPOCH}
+
+
+def _lane_states(path: Path) -> dict[str, dict[str, Any]]:
+    """The lane states in ``path`` (the conveyor's lanes.json); one entry in doubt refuses the whole file."""
+    data = _json_file(path, "lanes", MAX_LANES_BYTES)
+    if type(data) is not dict:
+        raise GateError(f"lanes {path}: not a JSON object")
+    lanes: dict[str, Any] = data
+    for name, state in lanes.items():
+        # a lane without a status is one that never ended; any other form would hide a refused integration
+        if type(state) is not dict or type(state.get("status", "")) is not str:  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+            raise GateError(f"lanes {path}: the state of {name[:80]} is not a lane state")
+    return lanes
+
+
+def _recount(kpi_rows: Iterable[KpiRow], lanes: dict[str, dict[str, Any]]) -> list[KpiRow]:
+    """``kpi_rows`` with today's defects where those are more, by the rule of the row writer (n6_shadow_run.py):
+    a side that did not pass has none."""
+    # here, not at the top: only a gate run with a lane file needs the two modules
+    from jarvis.n6_shadow import Snapshot
+    from n6_shadow_run import _defects  # pyright: ignore[reportPrivateUsage]
+
+    snap = Snapshot(lanes, (), {})
+    today: dict[str, int] = {}
+    out: list[KpiRow] = []
+    for row in kpi_rows:
+        if row.passed:
+            if row.slice_id not in today:
+                today[row.slice_id] = _defects(snap, row.slice_id)
+            row = dataclasses.replace(row, post_accept_defects=max(row.post_accept_defects, today[row.slice_id]))
+        out.append(row)
+    return out
+
+
+def e8_readings(kpi_rows: Iterable[KpiRow], limited: Iterable[LimitedEvent], start: datetime,
+                lanes: Path | None) -> dict[str, dict[str, Any]]:
+    """{group: {"slices": n, "worse": [measure, ...], "false_pass": [slice_id, ...], "security": n, "refused":
+    [text, ...], "start": text}}, the same reading for every group (KPI rows carry no group), over the ``_counted``
+    slices alone. slices: those holding a conveyor row and a live n6 row, in recorded order; worse: each measure worse in
+    any rolling E8_WINDOW window (fewer slices: the whole set); false_pass and security: over every n6 row;
+    refused: a counted slice without such a pair, and defects that cannot be counted today from ``lanes``."""
+    counted = _counted(limited, start)
+    kept = [row for row in kpi_rows if row.slice_id in counted]
+    refused: list[str] = []
+    if lanes is None:
+        refused.append("no lane file (--lanes): defects cannot be counted today")
+    else:
+        try:
+            states = _lane_states(lanes)
+        except GateError as error:
+            refused.append(f"defects cannot be counted today: {error}")
+        else:
+            if absent := sorted(counted - states.keys()):
+                refused.append(f"N6-run slice not in the lane file: {' '.join(absent)}")
+            kept = _recount(kept, states)
     by_slice: dict[str, dict[str, KpiRow]] = {}
     false_pass: list[str] = []
     security = 0
-    for row in kpi_rows:
+    for row in kept:
         by_slice.setdefault(row.slice_id, {})[row.source] = row
         if row.source == "n6":  # unpaired and non-live rows too: one such row fails the phase (N6_KIT.md)
             security += row.security_incidents
@@ -495,9 +604,11 @@ def e8_readings(kpi_rows: Iterable[KpiRow]) -> dict[str, dict[str, Any]]:
     paired = sorted((s for s in by_slice.values()
                      if "conveyor" in s and "n6" in s and s["n6"].origin == REAL_ORIGIN),
                     key=lambda s: (s["n6"].recorded_at - _EPOCH, s["n6"].slice_id))
+    if gaps := sorted(counted - {s["n6"].slice_id for s in paired}):
+        refused.append(f"N6-run slice without a KPI row: {' '.join(gaps)}")
     worse: set[str] = set()
-    for start in range(max(1, len(paired) - E8_WINDOW + 1) if paired else 0):
-        window = paired[start:start + E8_WINDOW]
+    for first in range(max(1, len(paired) - E8_WINDOW + 1) if paired else 0):
+        window = paired[first:first + E8_WINDOW]
         ours, base = _exact([s["n6"] for s in window]), _exact([s["conveyor"] for s in window])
         for name, better in MEASURES.items():
             n6, conveyor = ours[name], base[name]
@@ -505,7 +616,19 @@ def e8_readings(kpi_rows: Iterable[KpiRow]) -> dict[str, dict[str, Any]]:
             if n6 is None or (conveyor is not None and (n6 < conveyor if better == "higher" else n6 > conveyor)):
                 worse.add(name)
     return {g: {"slices": len(paired), "worse": [m for m in MEASURES if m in worse],
-                "false_pass": list(false_pass), "security": security} for g in GROUPS}
+                "false_pass": list(false_pass), "security": security, "refused": list(refused),
+                "start": start.isoformat()} for g in GROUPS}
+
+
+def e8_info(limited: Iterable[LimitedEvent], ends: Iterable[SliceEnd], start: datetime) -> str:
+    """One line on quota and run time of the counted slices. For the reader only: n6_slice_end describes the same run
+    on both sides, so it is no measure and no verdict uses it."""
+    counted = _counted(limited, start)
+    mine = [end for end in ends if end.slice_id in counted]
+    tokens = [end.tokens for end in mine if end.tokens is not None]
+    seconds = [end.ended_at - end.started_at for end in mine if end.started_at is not None and end.ended_at is not None]
+    return (f"INFO: E8 counts from {start.isoformat()}: {len(counted)} N6-run slices; n6_slice_end has"
+            f" {sum(tokens)} tokens of {len(tokens)} and {sum(seconds):.0f} s run time of {len(seconds)} of them (no verdict uses this)")
 
 
 def render(result: Mapping[str, tuple[str, list[str]]]) -> str:
@@ -524,19 +647,32 @@ def main(argv: list[str] | None = None) -> int:
                         help="database holding n6_kpi_row; the E8 readings are computed from it")
     parser.add_argument("--restarts", type=Path,
                         help="JSON list of signed restart records; without it every row counts")
+    parser.add_argument("--e8-start", type=Path,
+                        help="JSON object, the signed E8 start record; without it no group is READY")
+    parser.add_argument("--lanes", type=Path,
+                        help="the conveyor's lane states (lanes.json), to count defects today; without it E8 refuses")
     args = parser.parse_args(argv)
+    now = datetime.now(timezone.utc)
     try:
         data = json.loads(args.input.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise GateError("input is not a JSON object")
         if "e8" in data:
             raise GateError("input holds a hand-built e8; E8 is read from --kpi-db")
-        result = check(data.get("shadow", []), e8_readings(read_kpi(args.kpi_db)),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
-                       data.get("drills", []), data.get("taken_over", []), args.restarts)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
+        kpi, limited, ends = records(args.kpi_db) or ((), (), ())
+        readings: dict[str, dict[str, Any]] = {}
+        info = ""
+        if args.e8_start is not None:
+            start = read_e8_start(args.e8_start, now)
+            readings, info = e8_readings(kpi, limited, start, args.lanes), e8_info(limited, ends, start)
+        result = check(data.get("shadow", []), readings, data.get("drills", []),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
+                       data.get("taken_over", []), args.restarts, args.e8_start, now)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
     except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError, sqlite3.Error) as error:
         print(_ascii(_escape(f"REFUSED: {error}")))
         return 2
     print(_ascii(render(result)), end="")
+    if info:  # stderr: see the module text
+        print(_ascii(_escape(info)), file=sys.stderr)
     return 0
 
 

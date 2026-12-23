@@ -20,6 +20,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from tests.test_n6_takeover import GOOD_E8, signed_check
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -161,9 +163,8 @@ class Base(unittest.TestCase):
         """The hand-over gate's answer when the receipt on disk is all that can stop it."""
         rows = [{"group": GROUP, "event_id": f"s{n}", "n6_decision": "fix",
                  "conveyor_decision": "fix", "safe": True, "origin": "live"} for n in range(5)]
-        good = {GROUP: {"slices": 10, "worse": [], "false_pass": [], "security": 0}}
         earlier = gate.GROUPS[:gate.GROUPS.index(GROUP)]
-        return gate.check(rows, good, [self.on_disk()], earlier)[GROUP]
+        return signed_check(gate, rows, {GROUP: GOOD_E8}, [self.on_disk()], earlier)[GROUP]
 
     @contextlib.contextmanager
     def inbox_handles(self):

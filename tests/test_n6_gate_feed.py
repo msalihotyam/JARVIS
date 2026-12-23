@@ -1,6 +1,6 @@
 """N6GATEFEED1: the gate input built from the real sources (scripts/n6_gate_feed.py).
 
-Every negative starts from the full fixture, which is READY once an E8 reading is given, and breaks one thing.
+Every negative starts from the full fixture, which is READY once a signed E8 start and an E8 reading are given, and breaks one thing.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from enum import Enum
 from pathlib import Path
 from unittest import mock
 
-from tests.test_n6_takeover import gate_output
+from tests.test_n6_takeover import GOOD_E8, gate_output, signed_check
 
 ROOT = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location("n6_gate_feed", ROOT / "scripts" / "n6_gate_feed.py")
@@ -32,7 +32,6 @@ _SPEC.loader.exec_module(feed)
 gate = feed.gate
 OUTPUTS = {g: gate_output(i) for i, g in enumerate(gate.GROUPS)}  # what the real gate prints when that group is READY
 
-GOOD_E8 = {"slices": 10, "worse": [], "false_pass": [], "security": 0}
 GROUP = "R31"  # third in the order: two takeover records are needed
 SHA = "a" * 64  # of no stored gate output
 
@@ -135,7 +134,7 @@ class GateFeedTests(unittest.TestCase):
         self.assertIsInstance(built, feed.Feed)
         self.assertEqual(set(built.data), {"shadow", "drills", "taken_over"})  # E8 stays the gate's
         d = built.data
-        verdict, reasons = gate.check(d["shadow"], {GROUP: GOOD_E8}, d["drills"], d["taken_over"])[GROUP]
+        verdict, reasons = signed_check(gate, d["shadow"], {GROUP: GOOD_E8}, d["drills"], d["taken_over"])[GROUP]
         return verdict, reasons, " | ".join(built.notes)
 
     def assert_no_shadow(self, why):
@@ -273,7 +272,7 @@ class GateFeedTests(unittest.TestCase):
     def test_neg_e8_is_never_fed(self):
         built = self.build()
         self.assertNotIn("e8", built.data)
-        self.assertEqual(feed.verdict(GROUP, built), (gate.NOT_READY, ["no E8 reading"]))
+        self.assertEqual(feed.verdict(GROUP, built), (gate.NOT_READY, ["no signed E8 start"]))
 
     # -- links ------------------------------------------------------------------------------------
 
@@ -500,11 +499,11 @@ class GateFeedTests(unittest.TestCase):
         out = self.dir / "input.json"
         code, text = self.cli("--out", str(out))
         self.assertEqual(code, 0)
-        self.assertTrue(text.startswith("R31: NOT_READY\n  REASON: no E8 reading\n  NOTE: "), text)
+        self.assertTrue(text.startswith("R31: NOT_READY\n  REASON: no signed E8 start\n  NOTE: "), text)
         written = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(written, self.build().data)
-        self.assertEqual(gate.check(written["shadow"], {GROUP: GOOD_E8}, written["drills"],
-                                    written["taken_over"])[GROUP], (gate.READY, []))
+        self.assertEqual(signed_check(gate, written["shadow"], {GROUP: GOOD_E8}, written["drills"],
+                                      written["taken_over"])[GROUP], (gate.READY, []))
 
 
 class GateFeedPathTests(unittest.TestCase):
@@ -775,16 +774,18 @@ class RestartFeedTests(unittest.TestCase):
         with mock.patch.object(gate, "check", wraps=gate.check) as check:
             got = feed.verdict("R26", self.built, self.restarts)
         self.assertIs(check.call_args.args[4], self.restarts)
-        self.assertEqual(got, (gate.NOT_READY, [self.NOTE, "no E8 reading"]))
+        self.assertEqual(got, (gate.NOT_READY, [self.NOTE, "no signed E8 start"]))
         code, text = self.cli("--restarts", str(self.restarts), group="R26")
         self.assertEqual(code, 0)
-        self.assertTrue(text.startswith(f"R26: NOT_READY\n  REASON: {self.NOTE}\n  REASON: no E8 reading\n  NOTE: "), text)
+        self.assertTrue(
+            text.startswith(f"R26: NOT_READY\n  REASON: {self.NOTE}\n  REASON: no signed E8 start\n  NOTE: "), text)
 
     def test_without_the_option_the_old_rows_count(self):
-        self.assertEqual(feed.verdict("R26", self.built), (gate.NOT_READY, [self.OLD, "no E8 reading"]))
+        self.assertEqual(feed.verdict("R26", self.built), (gate.NOT_READY, [self.OLD, "no signed E8 start"]))
         code, text = self.cli(group="R26")
         self.assertEqual(code, 0)
-        self.assertTrue(text.startswith(f"R26: NOT_READY\n  REASON: {self.OLD}\n  REASON: no E8 reading\n  NOTE: "), text)
+        self.assertTrue(
+            text.startswith(f"R26: NOT_READY\n  REASON: {self.OLD}\n  REASON: no signed E8 start\n  NOTE: "), text)
 
     def test_neg_refused_restart_file_gives_no_verdict(self):
         good, out = self.restarts.read_bytes(), self.dir / "input.json"
