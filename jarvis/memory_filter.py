@@ -381,9 +381,11 @@ _UTC_OFFSET = re.compile(r"(?:GMT|UTC)(?:\+(?:\d|1[0-4])|\s?\+\s?(?:[2-689]|1[0-
 _TOLERANCE = re.compile(r"\+\s?/\s?-")  # "+/- 12 500 000" is dialled by nobody
 _SIGNED_AMOUNTS = re.compile(r"\d{1,3}(?:\.\d{3})+\s?/\s?-\d{1,3}(?:\.\d{3})+(?!\d)")  # "+12.500 / -11.250"
 _YEAR = re.compile(r"\+?(?:19|20)\d\d")
-# "Google+ (2011-2019)", "build+20261222": the "+" ends the word before it
+# "Google+ (2011-2019)", "build+20261222": the "+" ends the word before it. One or two years
+# or one date of 8 digits, and no digits joined on: with more, "Tel+2010 2011 2012" is dialled.
 _AFTER_WORD_PLUS = re.compile(
-    r"20\d{6}(?!\d)|(?:19|20)\d\d(?:[^\w,;+%]{1,5}(?:19|20)\d\d){0,4}(?!\d|[^\w,;+%]{1,5}\d)"
+    r"(?:20\d{6}|(?:19|20)\d\d(?:(?:" + _JOINED_GAP.pattern + r")(?:19|20)\d\d)?)"
+    r"(?!\d|(?:" + _JOINED_GAP.pattern + r")\d)"
 )
 _LABEL_WITH_DIGIT = re.compile(r"\d(?:[a-f]+|x)$", re.IGNORECASE)  # "9da4b9a", "0x": a hash is no label
 _HEX_TAIL = re.compile(r"[a-f]+(?![^\W\d_])", re.IGNORECASE)  # "0049151234f", not "902123456789dan"
@@ -468,7 +470,8 @@ def _has_dialled_phone(text: str) -> bool:
     Runs before every other phone rule and looks at the joined digits only. Never ask here
     what else the digits could be (date, time, amount, list, file number): each such
     question has let real numbers through. What is decided first is only where a number
-    begins: not at an exact clock time, a decimal "0.5" or a "+" that is no dialling sign."""
+    begins: not at an exact clock time, a decimal "0.5" or a "+" that is no dialling sign.
+    A "+" glued to a word is one, unless at most 8 digits follow (_AFTER_WORD_PLUS)."""
     text = _EXACT_CLOCK_TIME.sub("x", text)
     found = list(re.finditer(r"\d+", text))
     for index, match in enumerate(found):

@@ -384,6 +384,10 @@ REFUSED_SINCE_E5PROOF1 = (
     ("+12.500 / -11.250 45", True, True),
     ("+2.500 / -1.250 2026", True, True),
     ("+12 / -11 250 45", True, False), ("+120 / -110.250", True, False), ("+1.5 / -1.25 100 200", True, True),
+    # E5PROOF1FIX7: three or more years after a "+" that ends a word (the key has no "+")
+    ("C++ 2011 2014 2017", True, False),
+    ("Disney+ 2024 2025 2026", True, False),
+    ("build+20261222 - 20261224", True, "payment_card"),  # two dates; the key passes the card checksum
 )
 
 # E5PROOF1FIX2 F3: Turkish groupings; every gap is filled with every GROUP_GAPS entry.
@@ -555,6 +559,27 @@ JOINED_PHONES = (
     "(0532) 2001-046",
     "0532 123 2026",
     "0532 12 34 567,5",
+    # E5PROOF1FIX7 F1: a "+" glued to a word starts a number, also when every group is a year
+    "Tel+2010 2011 2012",
+    "Tel+(2010) 2011 2012",
+    "Tel+2010 (2011) 2012",
+    "tel+ 2010 2011 2012",
+    "TEL+2010/2011/2012",
+    "WhatsApp+2012-2013-2014",
+    "WhatsApp+2012.2013.2014",
+    "WhatsApp+2012 - 2013 - 2014",
+    "Ayşe+1999 2012 2013",
+    "++1999 2012 2013",
+    "Tel+\u0662\u0660\u0661\u0660\u00a02011\u20132012",
+    "Tel+20102011 2012",
+    "Tel+2010 20112012",
+    "Tel+20101234.567",
+    "Tel+2010 2011 045",
+    # Two groups: the first is no year, the second is no year, or no word stands before the "+".
+    "Tel+4930 2011",
+    "Tel+2010 4911",
+    "Tel +2010 2011",
+    "(+2010 2011)",
 )
 # ITU-T E.164: every country code of one to three digits in use, written out here and
 # not read from the filter, so that a code missing there fails.
@@ -660,6 +685,14 @@ NEAR_GROUPED_PHONES = (
     "0212 2001 046",
     "0312-2001-046",
     "12/31/2026 14:30",
+    # E5PROOF1FIX7: a "+" that ends a word, before one or two years or one date
+    "A+2010",
+    "C++2011 2014",
+    "C++ 2017/2020",
+    "Google+ 2011 - 2019",
+    "A+ 2025 2026",
+    "build+20261222 14:30",
+    "build+20261222, 15",
 )
 # E5PROOF1FIX6 F7: month-day-year, alone or before a time (base 6f3db77 stored these)
 MONTH_FIRST_KEYS = ("12/31/2026 14:30", "12-31-2026-14-30", "12/31/2026 14:30:15", "12/31/2026", "1/25/2026 9:05")
@@ -744,6 +777,17 @@ class CategoryTableTests(unittest.TestCase):
                     self.assertEqual(classify_candidate_text(text).category, "phone")
             with self.subTest(alone=number):
                 self.assertFalse(classify_candidate_text(number).allowed)
+
+    def test_plus_glued_to_a_word_is_ordinary_for_two_years_only(self):
+        for gap in GROUP_GAPS:
+            for word in ("Tel+", "WhatsApp+ ", "C++"):
+                two = f"{word}2010{gap}2011"
+                for text in (two, f"Note about {two} for later."):
+                    with self.subTest(text=text):
+                        self.assertTrue(classify_candidate_text(text).allowed)
+                for text in (f"{two}{gap}2012", f"Note about {two}{gap}2012 for later."):
+                    with self.subTest(text=text):
+                        self.assertEqual(classify_candidate_text(text).category, "phone")
 
     def test_every_country_code_is_refused_after_plus_and_after_00(self):
         for code in E164_COUNTRY_CODES:
