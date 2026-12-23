@@ -281,6 +281,15 @@ class RecordTests(Base):
         self.refused("bom", V.BOM + good.encode())
         self.refused("too large", good + " " * (V.CAP + 1 - len(good)))
 
+    def test_record_proves_nothing_about_who_wrote_it_and_the_docstring_says_so(self):
+        self.assertEqual(V.record(self.root, V.Commit(A), PID, CT), V.Ok(self.file))
+        self.put("build/app/running.json", json.dumps(self.body(commit=B)))  # another writer, not record()
+        got = V.read_running(self.root, PID, CT)
+        self.assertEqual(got, V.Running(B, PID, CT))
+        self.assertEqual(V.compare(got, V.Commit(B)), V.SAME)
+        self.assertIn("The record proves nothing about who wrote it: anyone who can write that file can name any "
+                      "commit.", " ".join(V.__doc__.split()))
+
     def test_neg_record_of_another_pid_or_create_time_is_unknown(self):
         self.assertEqual(V.record(self.root, V.Commit(A), PID, CT), V.Ok(self.file))
         for pid, created in ((PID + 1, CT), (PID, CT + 1), (CT, PID)):
