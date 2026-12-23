@@ -6,6 +6,10 @@ inside a merged range cannot be written. Where the real library is installed eve
 """
 
 import ast
+import datetime
+import io
+import os
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -16,6 +20,8 @@ from jarvis.xlsx_edit import Edited, Refused, apply_steps
 
 try:
     import openpyxl
+    from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
+    from openpyxl.worksheet.table import Table
 except ImportError:
     openpyxl = None
 
@@ -27,6 +33,7 @@ class FakeCell:
         self._value = None
         self.data_type = "n"
         self.number_format = "General"
+        self.hyperlink = None
 
     @property
     def value(self):
@@ -45,6 +52,7 @@ class FakeCell:
 class FakeMergedCell:
     number_format = "General"
     data_type = "n"
+    hyperlink = None
 
     @property
     def value(self):
@@ -54,19 +62,20 @@ class FakeMergedCell:
 class FakeSheet:
     def __init__(self, title):
         self.title = title
-        self.cells = {}
+        self._cells = {}
+        self.tables = {}
         self.merged_cells = types.SimpleNamespace(ranges=[])
 
     @property
     def max_row(self):
-        return max((row for row, _ in self.cells), default=1)
+        return max((row for row, _ in self._cells), default=1)
 
     @property
     def max_column(self):
-        return max((column for _, column in self.cells), default=1)
+        return max((column for _, column in self._cells), default=1)
 
     def cell(self, row, column):
-        return self.cells.setdefault((row, column), FakeCell())
+        return self._cells.setdefault((row, column), FakeCell())
 
     def merge_cells(self, start_row, start_column, end_row, end_column):
         self.merged_cells.ranges.append(
@@ -75,7 +84,7 @@ class FakeSheet:
         for row in range(start_row, end_row + 1):
             for column in range(start_column, end_column + 1):
                 if (row, column) != (start_row, start_column):
-                    self.cells[row, column] = FakeMergedCell()
+                    self._cells[row, column] = FakeMergedCell()
 
 
 class FakeWorkbook:
@@ -114,8 +123,14 @@ def content(wb):
             for column in range(1, ws.max_column + 1):
                 cell = ws.cell(row=row, column=column)
                 if cell.value is not None or cell.number_format != "General":
-                    out[ws.title, row, column] = (cell.value, cell.data_type, cell.number_format)
+                    value = getattr(cell.value, "__dict__", cell.value)  # formula objects compare by identity
+                    out[ws.title, row, column] = (value, cell.data_type, cell.number_format)
     return wb.sheetnames, out
+
+
+def keys(wb):
+    """The cells that exist in memory, blank ones too; taken without creating any."""
+    return [set(ws._cells) for ws in wb.worksheets]
 
 
 def put(cell="A1", value=1, sheet="Satış"):
@@ -135,7 +150,9 @@ class RefusalTests(unittest.TestCase):
         """The last step is refused with reason, and a good step before it left no trace."""
         wb = make()
         before = content(wb)
+        cells = keys(wb)
         self.assertEqual(apply_steps(wb, [put("B2", 99), *steps]), Refused(reason))
+        self.assertEqual(keys(wb), cells)
         self.assertEqual(content(wb), before)
 
     def test_unknown_step_refused(self):
@@ -193,6 +210,7 @@ class RefusalTests(unittest.TestCase):
 
     def test_bad_sheet_name_refused(self):
         bad = [None, 1, "", "x" * 32, "\U0001f600" * 16, "'a", "a'", "History", "a\x01b", "a\ud800", "_x0041_", "_X0041_"]
+        bad += ["a\nb", "a\rb", "\t", "a\t", " ", "   ", "\u00a0"]
         for name in bad + [f"a{char}b" for char in "[]:*?/\\"]:
             with self.subTest(name=ascii(name)):
                 self.refused("bad_input:name", add(name))
@@ -202,6 +220,15 @@ class RefusalTests(unittest.TestCase):
         names = [add(f"S{n}") for n in range(20)]
         self.refused("too_many_sheets", *names)
         self.assertEqual(apply_steps(filled(), names[:19]), Edited(19))
+
+    def test_sheet_names_equal_when_casefolded_count_twice(self):
+        wb = FakeWorkbook()
+        for name in ["Stra\u00dfe", "STRASSE"] + [f"S{n}" for n in range(17)]:
+            wb.create_sheet(title=name)
+        self.assertEqual(len(wb.sheetnames), 20)
+        self.assertEqual(apply_steps(wb, [add("Yeni")]), Refused("too_many_sheets"))
+        wb.worksheets.pop()
+        self.assertEqual(apply_steps(wb, [add("Yeni")]), Edited(1))
 
     def test_bad_steps_container_refused(self):
         for steps in (None, "x", 1, {}, {"op": "add_sheet"}, iter([put()]), [], ()):
@@ -248,9 +275,26 @@ class RefusalTests(unittest.TestCase):
             self.assertEqual(wb.worksheets[0].cell(row=5, column=2).value, "x")
 
     def test_too_large_sheet_is_not_searched(self):
-        wb = filled()
-        wb.worksheets[0].cell(row=70_000, column=3)
-        self.assertEqual(apply_steps(wb, [append([[1]])]), Refused("sheet_too_large"))
+        def make():
+            wb = filled()
+            wb.create_sheet(title="Yeni").cell(row=1, column=1)
+            return wb
+
+        with mock.patch.object(xlsx_edit, "MAX_SCAN", 8):  # "Satış" has 9 cells
+            self.assertEqual(apply_steps(make(), [append([[1]])]), Refused("sheet_too_large"))
+            self.assertEqual(apply_steps(make(), [put()]), Refused("sheet_too_large"))
+        with mock.patch.object(xlsx_edit, "MAX_SCAN", 9):  # the bound holds for all sheets of one call
+            self.refused("sheet_too_large", append([[1]], sheet="Yeni"), make=make)
+            self.assertEqual(apply_steps(make(), [put(), append([[1]]), put()]), Edited(3))
+
+    def test_far_formatted_cell_costs_no_new_cells(self):
+        for factory in FACTORIES:
+            with self.subTest(factory=factory):
+                wb = factory()
+                ws = wb.worksheets[0]
+                ws.cell(row=70_000, column=200).number_format = "0.00"
+                self.assertEqual(apply_steps(wb, [append([[1]], sheet="Sheet")]), Edited(1))
+                self.assertEqual(keys(wb), [{(1, 1), (70_000, 200)}])
 
     def test_too_many_cells_refused(self):
         with mock.patch.object(xlsx_edit, "MAX_TOTAL_CELLS", 5):
@@ -261,11 +305,20 @@ class RefusalTests(unittest.TestCase):
         with mock.patch.object(xlsx_edit, "MAX_TOTAL_CHARS", 10):
             self.refused("too_many_chars", put(value="123456"), append([["12345"]]))
             self.assertEqual(apply_steps(filled(), [put(value="123456"), append([["1234"]])]), Edited(2))
+            self.refused("too_many_chars", put(value="\U0001f600" * 6))  # 12 UTF-16 units
 
     def test_not_a_workbook_refused(self):
         for wb in (None, 1, "x", object(), types.SimpleNamespace(sheetnames=None, worksheets=[])):
             with self.subTest(wb=type(wb)):
                 self.assertEqual(apply_steps(wb, [add("Yeni")]), Refused("bad_input:workbook"))
+
+    def test_streaming_workbook_refused_before_any_write(self):
+        for mode in ("read_only", "write_only"):
+            with self.subTest(mode=mode):
+                wb = filled()
+                setattr(wb, mode, True)
+                self.assertEqual(apply_steps(wb, [add("Yeni")]), Refused("bad_input:workbook"))
+                self.assertEqual(wb.sheetnames, ["Satış"])
 
     def test_broken_write_is_a_typed_refusal_without_detail(self):
         wb = filled()
@@ -287,6 +340,7 @@ class ValueTests(unittest.TestCase):
         bad = [
             float("nan"), float("inf"), float("-inf"), 1.5e308, 2**53 + 1, -(2**53) - 1, 10**400, b"x", [], {}, Text("x"),
             "a\x00", "a\x0b", "\ud800", "\uffff", "x" * 32_768, "\r\n" * 32_767, "_x0041_" + "x" * 32_760,
+            "\U0001f600" * 32_767, "\U0001f600" * 16_384,
         ]
         for value in bad:
             with self.subTest(value=ascii(value)[:20]):
@@ -310,7 +364,8 @@ class ValueTests(unittest.TestCase):
                     stored = self.stored(value, factory)
                     self.assertEqual(stored, (value, kind))
                     self.assertIs(type(stored[0]), type(value))
-            self.assertEqual(self.stored("x" * 32_767, factory), ("x" * 32_767, "s"))
+            for text in ("x" * 32_767, "\U0001f600" * 16_383 + "x"):
+                self.assertEqual(self.stored(text, factory), (text, "s"))
 
     def test_line_breaks_and_escapes(self):
         self.assertEqual(self.stored("a\r\nb\rc\n\td"), ("a\nb\nc\n\td", "s"))
@@ -360,6 +415,23 @@ class EditTests(unittest.TestCase):
         self.assertEqual(apply_steps(wb, [put("B8", "x"), put("A9", None), append([["y"]])]), Edited(3))
         self.assertEqual(wb.worksheets[0].cell(row=9, column=1).value, "y")
 
+    def test_cleared_cell_gives_its_row_back(self):
+        cases = [
+            ([put("A10", 1), put("A10", None)], 4),
+            ([put("A10", 1), put("B10", 1), put("A10", None)], 11),
+            ([put("A10", 1), put("A10", 2), put("A10", None), put("A10", None)], 4),
+            ([put("A10", 1), put("A10", None), put("A10", 1)], 11),
+            ([put("A3", None), put("B3", None), put("C3", None)], 3),
+            ([put("A3", None), put("B3", None)], 4),
+            ([append([["x"], [None]])], 6),  # an appended blank row keeps its place
+        ]
+        for factory in FACTORIES:
+            for steps, row in cases:
+                with self.subTest(factory=factory, steps=steps):
+                    wb = filled(factory)
+                    self.assertEqual(apply_steps(wb, [*steps, append([["son"]])]), Edited(len(steps) + 1))
+                    self.assertEqual(wb.worksheets[0].cell(row=row, column=1).value, "son")
+
     def test_append_goes_below_a_merged_range(self):
         for factory in FACTORIES:
             with self.subTest(factory=factory):
@@ -374,6 +446,168 @@ class EditTests(unittest.TestCase):
         copy = (put("A1", "a\r\nb"), append(((1, 2), [3])))
         self.assertEqual(apply_steps(filled(), steps), Edited(2))
         self.assertEqual(steps, copy)
+
+
+@unittest.skipIf(openpyxl is None, "openpyxl is not installed")
+class ReloadTests(unittest.TestCase):
+    """Real library only: what a user would find in the saved file."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        count = iter(range(1000))
+
+        def temporary_file(suffix=""):  # the suite forbids the opener that the library's own temp file uses
+            path = os.path.join(folder.name, f"part{next(count)}{suffix}")
+            openpyxl.worksheet._writer.ALL_TEMP_FILES.append(path)  # the library removes it from here again
+            return path
+
+        patch = mock.patch("openpyxl.worksheet._writer.create_temporary_file", temporary_file)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def reload(self, wb):
+        data = io.BytesIO()
+        wb.save(data)
+        data.seek(0)
+        return openpyxl.load_workbook(data)
+
+    def book(self, fill):
+        wb = openpyxl.Workbook()
+        wb.active.title = "Satış"
+        fill(wb.active)
+        return self.reload(wb)
+
+    def refused(self, reason, wb, *steps):
+        cells, before = keys(wb), content(self.reload(wb))
+        self.assertEqual(apply_steps(wb, list(steps)), Refused(reason))
+        self.assertEqual(keys(wb), cells)
+        self.assertEqual(content(self.reload(wb)), before)
+
+    def table(self, header=1, totals=None):
+        def fill(ws):
+            for row in (["Item", "Adet"], ["elma", 1], ["Toplam", 1]):
+                ws.append(row)
+            table = Table(displayName="T1", ref="A1:B3", headerRowCount=header, totalsRowCount=totals)
+            table._initialise_columns()
+            for column, name in zip(table.tableColumns, ("Item", "Adet")):
+                column.name = name
+            ws.add_table(table)
+
+        return self.book(fill)
+
+    def test_table_header_and_totals_row_refused(self):
+        for value in ("Price", 5, None):
+            with self.subTest(value=value):
+                self.refused("table_header_or_total_cell", self.table(), put("A1", value))
+        self.refused("table_header_or_total_cell", self.table(totals=1), put("B3", 9))
+        wb = self.table()
+        self.assertEqual(apply_steps(wb, [put("A2", "armut"), put("B3", 9), put("C1", "x")]), Edited(3))
+        again = self.reload(wb).active
+        self.assertEqual([again["A1"].value, again["A2"].value, again["B3"].value], ["Item", "armut", 9])
+        self.assertEqual([c.name for c in again.tables["T1"].tableColumns], ["Item", "Adet"])
+
+    def test_table_without_header_row_can_be_edited(self):
+        self.assertEqual(apply_steps(self.table(header=0), [put("A1", "Price")]), Edited(1))
+
+    def test_append_goes_below_a_blank_table_header(self):
+        def fill(ws):
+            ws.add_table(Table(displayName="T1", ref="A4:B6"))
+            ws.tables["T1"]._initialise_columns()
+
+        wb = openpyxl.Workbook()
+        fill(wb.active)
+        self.assertEqual(apply_steps(wb, [append([["x"]], sheet="Sheet")]), Edited(1))
+        self.assertEqual(wb.active["A5"].value, "x")
+
+    def array(self, ref="A1:A2", kind="array"):
+        def fill(ws):
+            ws["C1"] = 1
+            formula = ArrayFormula(ref, "=C1:C2") if kind == "array" else DataTableFormula(ref=ref, r1="C1", dt2D=False)
+            ws[ref.split(":")[0].replace("$", "")] = formula
+
+        return self.book(fill)
+
+    def test_array_formula_range_refused(self):
+        for kind in ("array", "table"):
+            for ref in ("A1", "A2"):
+                for value in (5, None):
+                    with self.subTest(kind=kind, ref=ref, value=value):
+                        self.refused("array_formula_cell", self.array(kind=kind), put(ref, value))
+        wb = self.array()
+        self.assertEqual(apply_steps(wb, [append([[99]]), put("B2", 1)]), Edited(2))
+        again = self.reload(wb).active
+        self.assertEqual([again["A1"].value.ref, again["A2"].value, again["A3"].value], ["A1:A2", None, 99])
+
+    def test_array_formula_of_one_cell_can_be_replaced(self):
+        for ref in ("A1", "A1:A1"):
+            wb = self.array(ref)
+            self.assertEqual(apply_steps(wb, [put("A1", 5)]), Edited(1))
+            self.assertEqual(self.reload(wb).active["A1"].value, 5)
+
+    def test_unreadable_array_range_refused(self):
+        wb = openpyxl.Workbook()
+        wb.active["A1"] = ArrayFormula("A1:A2 C1", "=1")
+        self.assertEqual(apply_steps(wb, [put("B9", sheet="Sheet")]), Refused("bad_input:workbook"))
+
+    def test_hyperlink_goes_with_the_old_value(self):
+        def fill(ws):
+            for ref in ("A1", "A2", "A3"):
+                ws[ref] = "posta"
+                ws[ref].hyperlink = "mailto:a@example.com"
+
+        wb = self.book(fill)
+        self.assertEqual(wb.active["A1"].hyperlink.target, "mailto:a@example.com")
+        self.assertEqual(apply_steps(wb, [put("A1", None), put("A2", "b@example.com")]), Edited(2))
+        again = self.reload(wb).active
+        self.assertEqual([again[ref].value for ref in ("A1", "A2", "A3")], [None, "b@example.com", "posta"])
+        self.assertEqual([again[ref].hyperlink is None for ref in ("A1", "A2", "A3")], [True, True, False])
+
+    def test_append_does_not_land_on_a_cell_with_only_a_link(self):
+        wb = openpyxl.Workbook()
+        wb.active["A3"].hyperlink = "https://example.com"
+        wb.active["A3"].value = None
+        self.assertEqual(apply_steps(wb, [append([["x"]], sheet="Sheet")]), Edited(1))
+        self.assertEqual(wb.active["A4"].value, "x")
+
+    def test_number_outside_the_dates_refused_in_a_date_cell(self):
+        def make(number_format, epoch=None):
+            wb = openpyxl.Workbook()
+            if epoch:
+                wb.epoch = epoch
+            wb.active.title = "Satış"
+            wb.active["A1"].number_format = number_format
+            return self.reload(wb)
+
+        for number_format in ("yyyy-mm-dd", "[Red]hh:mm", "[$-41F]d mmmm;@", "[h]:mm"):
+            for value in (4_000_000, 2_958_466.0, -4_000_000):
+                with self.subTest(number_format=number_format, value=value):
+                    self.refused("number_outside_dates", make(number_format), put("A1", value))
+                    self.refused("number_outside_dates", make(number_format), append([[value]]))
+        for number_format in ("General", "0.00", "[Red]0", '0 "adet/yd"', "0\\d", "0_d"):
+            with self.subTest(number_format=number_format):
+                wb = make(number_format)
+                self.assertEqual(apply_steps(wb, [put("A1", 4_000_000)]), Edited(1))
+                self.assertEqual(self.reload(wb).active["A1"].value, 4_000_000)
+        old = datetime.datetime(1904, 1, 1)
+        for epoch, last in ((None, 2_958_465), (old, 2_957_003)):
+            with self.subTest(epoch=epoch):
+                wb = make("yyyy-mm-dd", epoch)
+                self.refused("number_outside_dates", wb, put("A1", last + 1))
+                for value, year in ((last, 9999), (-693_593, 5 if epoch else 1)):
+                    self.assertEqual(apply_steps(wb, [put("A1", value)]), Edited(1))
+                    self.assertEqual(self.reload(wb).active["A1"].value.year, year)
+        self.assertEqual(apply_steps(make("yyyy-mm-dd"), [put("A1", "4000000"), put("A1", True), put("A1", None)]), Edited(3))
+
+    def test_streaming_workbooks_refused(self):
+        data = io.BytesIO()
+        openpyxl.Workbook().save(data)
+        reader = openpyxl.load_workbook(data, read_only=True)
+        self.addCleanup(reader.close)
+        for wb in (reader, openpyxl.Workbook(write_only=True)):
+            names = list(wb.sheetnames)
+            self.assertEqual(apply_steps(wb, [add("Yeni"), put(sheet="Yeni")]), Refused("bad_input:workbook"))
+            self.assertEqual(wb.sheetnames, names)
 
 
 class StaticTests(unittest.TestCase):

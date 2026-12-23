@@ -1,7 +1,9 @@
 """Apply edit steps to a workbook object that the caller hands in (V2 AC5, slice XLSXEDIT1).
 
-Pure: no library import, no file, no network, no log. The workbook is used through the small API
-create_sheet / sheetnames / worksheets / cell / max_row / max_column / merged_cells only.
+Pure: no library import, no file, no network, no log. Of the workbook only create_sheet, sheetnames,
+worksheets, read_only, write_only and epoch are used; of a sheet title, cell, merged_cells, tables and
+_cells. _cells is private, but it is the only way to look at the cells of a sheet without creating new
+ones; a sheet without it (streaming modes) is refused.
 
 A step is one plain dict with exactly these keys:
   {"op": "set_cell", "sheet": name, "cell": "B3", "value": value}
@@ -9,9 +11,13 @@ A step is one plain dict with exactly these keys:
   {"op": "add_sheet", "name": name}
 A value is None, bool, int, float or str. Text is always stored as text, also when it starts with "=".
 Later steps see earlier ones: a sheet that was just added can be filled in the same call.
+A written or cleared cell keeps its format and loses its hyperlink.
+Refused because the file would contradict itself: a cell inside a merged range, inside the range of an
+array formula or data table, or in the header or totals row of a table; and a number that is no date in
+a cell with a date format.
 
 apply_steps() never raises. Every step is checked before the first one is applied, so a refusal leaves
-the content as it was. The one exception is EDIT_FAILED: the workbook object itself broke while it was
+the workbook as it was. The one exception is EDIT_FAILED: the workbook object itself broke while it was
 written, it may be half edited and the caller must throw it away.
 """
 
@@ -26,9 +32,12 @@ MAX_COLUMNS = 200  # last column that may be written
 MAX_STR = 32_767
 MAX_TOTAL_CELLS = 200_000  # new cells in one call
 MAX_TOTAL_CHARS = 2_000_000  # new characters in one call
-MAX_SCAN = 200_000  # cells looked at to find the last used row of one sheet
+MAX_SCAN = MAX_ROWS * MAX_COLUMNS  # existing cells looked at in one call, all touched sheets together
 MAX_INT = 2**53
 MAX_FLOAT = 9.99999999999999e307
+MIN_DATE = -693_593  # 0001-01-01 as a day number
+MAX_DATE = 2_958_465  # 9999-12-31 as a day number, 1900 date system
+DATE_SHIFT = 1_462  # days between the 1900 and the 1904 date system
 
 BAD_WORKBOOK = "bad_input:workbook"
 BAD_STEPS = "bad_input:steps"
@@ -41,6 +50,9 @@ UNKNOWN_STEP = "unknown_step"
 UNKNOWN_SHEET = "unknown_sheet"
 OUTSIDE_LIMITS = "cell_outside_limits"
 MERGED_CELL = "merged_cell"
+ARRAY_FORMULA = "array_formula_cell"
+TABLE_CELL = "table_header_or_total_cell"
+OUTSIDE_DATES = "number_outside_dates"
 DUPLICATE_SHEET = "duplicate_sheet_name"
 TOO_MANY_STEPS = "too_many_steps"
 TOO_MANY_SHEETS = "too_many_sheets"
@@ -55,10 +67,13 @@ _KEYS = {
     "add_sheet": {"op", "name"},
 }
 _CELL_REF = re.compile("([A-Z]{1,3})([1-9][0-9]{0,6})")
+_RANGE_REF = re.compile("([A-Z]{1,3})([1-9][0-9]{0,6})(?::([A-Z]{1,3})([1-9][0-9]{0,6}))?")
 _XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _ESCAPE = re.compile("_(?=x[0-9A-Fa-f]{4}_)")
 _ESCAPED_NAME = re.compile("_[xX][0-9A-Fa-f]{4}_")
-_NAME_FORBIDDEN = frozenset("[]:*?/\\")
+_NAME_FORBIDDEN = frozenset("[]:*?/\\\t\n\r")
+_FORMAT_LITERAL = re.compile(r'".*?"|\[(?!hh?\]|mm?\]|ss?\])[^\]]*\]')
+_DATE_LETTER = re.compile(r"(?<![_\\])[dmhysDMHYS]")
 
 
 @dataclass(frozen=True)
@@ -83,40 +98,93 @@ class _Sheet:
     """What the plan knows about one sheet; ws is None while the sheet is only planned."""
 
     def __init__(self, ws):
-        self.ws = ws
-        self.merged = [] if ws is None else _merged(ws)
-        self.last = 0 if ws is None else None  # last used row, looked up on the first append
-        self.written = 0  # last row a planned set_cell fills
+        self.cells = {} if ws is None else ws._cells  # (row, column) -> cell, read only here
+        self.fixed = []  # (reason, top, left, bottom, right): ranges that must not be written into
+        self.rows = {}  # row -> number of used cells
+        self.planned = {}  # (row, column) -> used after the steps so far
+        self.floor = 0  # last row taken by a fixed range or by appended rows, blank ones included
+        if ws is not None:
+            self._look(ws)
+        self.top = max(self.rows, default=0)  # last row with a used cell
+
+    def _look(self, ws):
+        for (row, _), cell in self.cells.items():
+            if _used(cell):
+                self.rows[row] = self.rows.get(row, 0) + 1
+                ref = getattr(cell.value, "ref", None)  # array formula or data table
+                if ref is not None:
+                    area = _area(ref)
+                    if area[:2] != area[2:]:
+                        self.fixed.append((ARRAY_FORMULA, *area))
+        for table in ws.tables.values():
+            top, left, bottom, right = _area(table.ref)
+            header = 1 if table.headerRowCount is None else table.headerRowCount
+            totals = table.totalsRowCount or 0
+            if header:
+                self.fixed.append((TABLE_CELL, top, left, top + header - 1, right))
+            if totals:
+                self.fixed.append((TABLE_CELL, bottom - totals + 1, left, bottom, right))
+        self.fixed += [(MERGED_CELL, r.min_row, r.min_col, r.max_row, r.max_col) for r in ws.merged_cells.ranges]
+        self.floor = max((bottom for _, _, _, bottom, _ in self.fixed), default=0)
+
+    def check(self, row, column):
+        for reason, top, left, bottom, right in self.fixed:
+            if top <= row <= bottom and left <= column <= right:
+                if reason != MERGED_CELL or (row, column) != (top, left):
+                    raise _Stop(reason)
+
+    def mark(self, row, column, used):
+        """Remember that a planned step fills or clears this cell."""
+        key = (row, column)
+        before = self.planned.get(key)
+        if before is None:
+            before = key in self.cells and _used(self.cells[key])
+        self.planned[key] = used
+        self.rows[row] = self.rows.get(row, 0) + used - before
+        self.top = max(self.top, row)
+        while self.top and not self.rows.get(self.top):
+            self.top -= 1
+
+    def last(self):
+        """Last row that is in use; formatted empty rows do not count."""
+        return max(self.top, self.floor)
 
 
-def _merged(ws):
-    return [(r.min_row, r.min_col, r.max_row, r.max_col) for r in ws.merged_cells.ranges]
+def _used(cell):
+    return cell.value is not None or cell.hyperlink is not None
 
 
-def _last_used_row(sheet):
-    """Last row that holds a value or belongs to a merged range; formatted empty rows do not count."""
-    ws = sheet.ws
-    max_row, max_column = ws.max_row, ws.max_column
-    looked = 0
-    last = 0
-    for row in range(max_row, 0, -1):
-        looked += max_column
-        if looked > MAX_SCAN:
-            raise _Stop(SHEET_TOO_LARGE)
-        if any(ws.cell(row=row, column=column).value is not None for column in range(1, max_column + 1)):
-            last = row
-            break
-    return max([last] + [bottom for _, _, bottom, _ in sheet.merged])
+def _area(ref):
+    """(top, left, bottom, right) of "A1" or "A1:B2"; anything else is a workbook we cannot judge."""
+    match = _RANGE_REF.fullmatch(ref.replace("$", ""))
+    if match is None:
+        raise _Stop(BAD_WORKBOOK)
+    left, top, right, bottom = match.groups()
+    return int(top), _column(left), int(bottom or top), _column(right or left)
+
+
+def _column(letters):
+    column = 0
+    for letter in letters:
+        column = column * 26 + ord(letter) - 64
+    return column
+
+
+def _is_date_format(number_format):
+    """Same question as the library asks when it loads a number: does the first section show a date or time?"""
+    return _DATE_LETTER.search(_FORMAT_LITERAL.sub("", (number_format or "").split(";")[0])) is not None
+
+
+def _utf16_units(text):
+    """Length as the file format counts it: a character outside the BMP is two."""
+    return len(text.encode("utf-16-le")) // 2
 
 
 def _coordinate(ref):
     match = _CELL_REF.fullmatch(ref) if type(ref) is str else None
     if match is None:
         raise _Stop(BAD_CELL)
-    column = 0
-    for letter in match[1]:
-        column = column * 26 + ord(letter) - 64
-    return int(match[2]), column
+    return int(match[2]), _column(match[1])
 
 
 def _check_place(row, column):
@@ -130,9 +198,9 @@ def _sheet_name(name):
     name = name[: MAX_NAME + 1]  # one too many is enough for the length check below
     if _XML_INVALID.search(name) or _ESCAPED_NAME.search(name) or not _NAME_FORBIDDEN.isdisjoint(name):
         raise _Stop(BAD_NAME)
-    if name[0] == "'" or name[-1] == "'" or name.casefold() == "history":
+    if name[0] == "'" or name[-1] == "'" or name.casefold() == "history" or not name.strip():
         raise _Stop(BAD_NAME)
-    if len(name.encode("utf-16-le")) > 2 * MAX_NAME:
+    if _utf16_units(name) > MAX_NAME:
         raise _Stop(BAD_NAME)
     return name
 
@@ -141,10 +209,16 @@ class _Plan:
     """Checks the steps one by one against the workbook and collects what has to be written."""
 
     def __init__(self, workbook):
+        if getattr(workbook, "read_only", False) or getattr(workbook, "write_only", False):
+            raise _Stop(BAD_WORKBOOK)  # streaming modes cannot be edited in place
         self.names = {name.casefold() for name in workbook.sheetnames}
         self.sheets = {ws.title: ws for ws in workbook.worksheets}
         self.known = {}
-        self.count = len(self.names)
+        self.count = len(workbook.sheetnames)  # two names may be equal when casefolded
+        self.max_date = MAX_DATE
+        if getattr(getattr(workbook, "epoch", None), "year", None) == 1904:
+            self.max_date -= DATE_SHIFT
+        self.looked = 0
         self.cells = 0
         self.chars = 0
         self.actions = []
@@ -184,19 +258,21 @@ class _Plan:
         if name not in self.known:
             if name not in self.sheets:
                 raise _Stop(UNKNOWN_SHEET)
-            self.known[name] = _Sheet(self.sheets[name])
+            ws = self.sheets[name]
+            self.looked += len(ws._cells)
+            if self.looked > MAX_SCAN:
+                raise _Stop(SHEET_TOO_LARGE)
+            self.known[name] = _Sheet(ws)
         return self.known[name]
 
     def _set_cell(self, name, ref, value):
         sheet = self._sheet(name)
         row, column = _coordinate(ref)
         _check_place(row, column)
-        for top, left, bottom, right in sheet.merged:
-            if top <= row <= bottom and left <= column <= right and (row, column) != (top, left):
-                raise _Stop(MERGED_CELL)
+        sheet.check(row, column)
         value = self._value(value)
-        if value is not None:
-            sheet.written = max(sheet.written, row)
+        self._check_date(sheet, row, column, value)
+        sheet.mark(row, column, value is not None)
         self.actions.append((name, [(row, column, value)]))
 
     def _append_rows(self, name, rows):
@@ -206,9 +282,7 @@ class _Plan:
         rows = rows[: MAX_ROWS + 1]
         if not rows:
             raise _Stop(BAD_ROWS)
-        if sheet.last is None:
-            sheet.last = _last_used_row(sheet)
-        start = max(sheet.last, sheet.written)
+        start = sheet.last()
         cells = []
         for row, values in enumerate(rows, start + 1):
             if type(values) not in (list, tuple):
@@ -220,9 +294,19 @@ class _Plan:
             for column, value in enumerate(values, 1):
                 value = self._value(value)
                 if value is not None:
+                    self._check_date(sheet, row, column, value)
+                    sheet.mark(row, column, True)
                     cells.append((row, column, value))
-        sheet.last = start + len(rows)
+        sheet.floor = start + len(rows)
         self.actions.append((name, cells))
+
+    def _check_date(self, sheet, row, column, value):
+        """A number that is no date would be read back as an error value from a cell with a date format."""
+        if type(value) not in (int, float) or MIN_DATE <= value <= self.max_date:
+            return
+        cell = sheet.cells.get((row, column))
+        if cell is not None and _is_date_format(cell.number_format):
+            raise _Stop(OUTSIDE_DATES)
 
     def _value(self, value):
         self.cells += 1
@@ -239,9 +323,10 @@ class _Plan:
             raise _Stop(BAD_VALUE)
         # stored form: one line break character, and a literal _xHHHH_ kept literal
         text = _ESCAPE.sub("_x005F_", value.replace("\r\n", "\n").replace("\r", "\n"))
-        if len(text) > MAX_STR:
+        units = _utf16_units(text)
+        if units > MAX_STR:
             raise _Stop(BAD_VALUE)
-        self.chars += len(text)
+        self.chars += units
         if self.chars > MAX_TOTAL_CHARS:
             raise _Stop(TOO_MANY_CHARS)
         return text
@@ -256,6 +341,7 @@ def _write(workbook, plan):
         for row, column, value in cells:
             cell = sheets[name].cell(row=row, column=column)
             cell.value = value
+            cell.hyperlink = None  # the old link belongs to the old value
             if type(value) is str:
                 cell.data_type = "s"  # text, never a formula or an error code
 
