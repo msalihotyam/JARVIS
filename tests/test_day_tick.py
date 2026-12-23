@@ -11,6 +11,7 @@ from unittest import mock
 
 from jarvis import day_summary, job_sources, talk_tg_out
 from jarvis.face import local_service, service_host
+from tests.test_job_sources import deny_list
 
 TR = timezone(timedelta(hours=3))
 
@@ -179,9 +180,9 @@ class DayTickTests(unittest.TestCase):
         self.host(FakeSources([old]))._day_tick()
         self.assertEqual([x["text"] for x in self.summaries()], [day_summary.EMPTY])
 
-    def test_no_jobs_source_still_sends_empty_line(self):
+    def test_neg_refused_source_without_rows_sends_the_refused_line(self):
         self.host(job_sources.Refused("marks_unreadable"))._day_tick()
-        self.assertEqual([x["text"] for x in self.summaries()], [day_summary.EMPTY])
+        self.assertEqual([x["text"] for x in self.summaries()], [day_summary.REFUSED])
 
     def test_file_written_before_entry(self):
         bad = RaisingLog(self.log)
@@ -258,6 +259,83 @@ class DayTickRaceTests(DayTickTests.__base__):
         self.assertEqual(host._counts["day_tick_errors"], 0)
 
 
+class DayJournalTickTests(DayTickTests.__base__):
+    """AC9JOURNALWIRE1: the summary reads the day journal, so a restart or the 20-record cap loses no job."""
+
+    host = DayTickTests.host
+    summaries = DayTickTests.summaries
+
+    def setUp(self):
+        DayTickTests.setUp(self)
+        deny_list(self, self.root)
+        (self.root / "talk" / "state").mkdir(parents=True)
+
+    def sources(self):
+        got = job_sources.make(self.root / "talk" / "state", clock=lambda: wall(17, 9, 0))
+        self.assertIsInstance(got, job_sources.Sources)
+        return got
+
+    def run_job(self, sources, title):
+        self.assertIsNone(sources.end(sources.begin("send_to_phone", title, stoppable=True), True))
+
+    def test_neg_unreadable_journal_gives_refused_line(self):
+        sources = self.sources()
+        self.run_job(sources, "rapor")
+        with open(self.root / "talk" / "state" / "job_day-2026-12-17.jsonl", "ab") as f:
+            f.write(b"{broken\n")
+        host = self.host(sources, screen=lambda _t: (True, ""))
+        host._day_tick()
+        self.assertEqual([x["text"] for x in self.summaries()], [day_summary.REFUSED])
+        self.assertEqual(host._counts["day_tick_errors"], 0)
+
+    def test_neg_day_text_answers_bad_clock_values(self):
+        host = self.host(self.sources(), screen=lambda _t: (True, ""))
+        for bad in (None, "x", True, float("nan"), float("inf"), 10 ** 30, [], object()):
+            with self.subTest(bad=repr(bad)):
+                self.assertEqual(host.day_text(bad), day_summary.REFUSED)
+
+    def test_finished_job_in_summary_after_restart(self):
+        self.run_job(self.sources(), "rapor")
+        after = self.sources()  # the next process: no record in memory
+        self.assertEqual(after.jobs(), [])
+        host = self.host(after, screen=lambda _t: (True, ""))
+        host._day_tick()
+        self.assertEqual([x["text"] for x in self.summaries()], ["Bugün 1 iş: 1 bitti\n• rapor — bitti"])
+
+    def test_refused_sources_send_the_refused_line_and_the_journal_rows(self):
+        """CDX F5: no job sources at this start; the journal still holds the earlier process's job."""
+        host = self.host(screen=lambda _t: (True, ""))
+        host._jobs = job_sources.Refused("marks_unreadable")
+        self.assertEqual(host.day_text(self.now[0]), day_summary.REFUSED)  # no rows: never "no jobs today"
+        self.run_job(self.sources(), "rapor")
+        host._day_tick()
+        self.assertEqual([x["text"] for x in self.summaries()],
+                         [day_summary.REFUSED + "\nBugün 1 iş: 1 bitti\n• rapor — bitti"])
+
+    def test_neg_refused_sources_and_unreadable_journal_give_one_refused_line(self):
+        self.run_job(self.sources(), "rapor")
+        with open(self.root / "talk" / "state" / "job_day-2026-12-17.jsonl", "ab") as f:
+            f.write(b"{broken\n")
+        host = self.host(screen=lambda _t: (True, ""))
+        host._jobs = job_sources.Refused("marks_unreadable")
+        self.assertEqual(host.day_text(self.now[0]), day_summary.REFUSED)
+
+    def test_neg_refused_sources_still_screen_the_text(self):
+        self.run_job(self.sources(), "rapor")
+        host = self.host(screen=lambda t: ("rapor" not in t, "deny"))
+        host._jobs = job_sources.Refused("marks_unreadable")
+        self.assertEqual(host.day_text(self.now[0]), day_summary.REFUSED)
+
+    def test_summary_counts_more_than_20_jobs(self):
+        sources = self.sources()
+        for n in range(25):
+            self.run_job(sources, f"iş {n}")
+        self.assertEqual(len(sources.jobs()), 20)
+        text = self.host(sources, screen=lambda _t: (True, "")).day_text(self.now[0])
+        self.assertEqual(text.splitlines()[0], "Bugün 25 iş: 25 bitti")
+        self.assertEqual(text.splitlines()[-1], "… ve 5 iş daha")
+
+
 class _Drawn:
     """Each drawn view notifies a Condition, so the test waits on events, not time."""
 
@@ -323,6 +401,76 @@ class DayShowHostTests(unittest.TestCase):
             with self.subTest(view=name):
                 self.assertEqual(day(rows), [(fport.WHO["system"], day_summary.REFUSED)])
                 self.assertFalse([r for r in rows if secret in (r.text or "")])
+
+    def test_job_of_the_earlier_process_is_shown_in_local_and_remote_views(self):
+        """AC9JOURNALWIRE1: two hosts on one root; the second one's own Sources reads the first one's journal."""
+        self.earlier_job(False, "Bugün 1 iş: 1 bitti\n• rapor — bitti")
+
+    def test_refused_sources_show_the_earlier_job_in_local_and_remote_views(self):
+        """CDX F5 / CK13: the second host's job sources refuse (job_stops.jsonl is a directory)."""
+        self.earlier_job(True, day_summary.REFUSED + "\nBugün 1 iş: 1 bitti\n• rapor — bitti")
+
+    def earlier_job(self, blocked, want):
+        from jarvis.face import port as fport
+        from jarvis.face import service_config, wire
+        from tests import test_face_service_host as tsh
+        from tests.test_face_net_server import Harness, req
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        deny_list(self, tmp.name)
+        ticks, cond = [1000.0], threading.Condition()
+
+        def clock():
+            ticks[0] += 0.01
+            return ticks[0]
+
+        def service(*a, view, **k):
+            return local_service.LocalService(*a, view=_Drawn(view, cond), **k)
+
+        def serve(*_a, **_k):
+            listening = threading.Event()
+            listening.set()
+            return NS(listening=listening, stop=lambda *_a: "stopped")
+        store = NS(load=lambda *_a: fport.Refusal("missing"), load_address=lambda *_a: fport.Refusal("missing"),
+                   save=lambda *_a: None, save_address=lambda *_a: None)
+        real = job_sources.make
+
+        def started():
+            parts = {"store": lambda: store, "brain": tsh.Brain, "clock": clock, "wall": lambda: wall(17, 21, 30),
+                     "service": service, "serve": serve, "server_options": {}, "screen": lambda _t: (True, ""),
+                     "dictation": tsh._no_home_dictation, "tts": tsh._no_tts}
+            host = service_host.build(Path(tmp.name), service_config.ServiceConfig(), parts)
+            with mock.patch.object(job_sources, "make", lambda state: real(state, clock=lambda: wall(17, 9, 0))):
+                self.assertIsNone(host.start())
+            self.addCleanup(host.stop, 5.0)
+            return host
+        first = started()
+        self.assertIsNone(first._jobs.end(first._jobs.begin("send_to_phone", "rapor", stoppable=True), True))
+        first.stop(5.0)
+        if blocked:
+            marks = Path(tmp.name) / "talk" / "state" / "job_stops.jsonl"
+            marks.unlink(missing_ok=True)
+            marks.mkdir()
+        host = started()
+        if blocked:
+            self.assertNotIsInstance(host._jobs, job_sources.Sources)
+        else:
+            self.assertEqual(host._jobs.jobs(), [])
+        host._day_tick()
+        svc = host._service
+        self.assertIs(type(svc.send({"name": "send_text", "text": "hi"}, device=fport.LOCAL_DEVICE)), fport.Command)
+
+        def day(rows):
+            return [(r.who, r.text) for r in rows if "Bugün " in (r.text or "")]
+        with cond:  # every draw notifies; the timeout is only a hang guard, never asserted on
+            self.assertTrue(cond.wait_for(lambda: day(svc.view(fport.LOCAL_DEVICE).rows), 60))
+        h = Harness(self, service=svc)
+        _dev, key = h.pair("remote")
+        status, body = h.ask(req("GET", "/view?since=0", key=key))
+        self.assertEqual(status, 200)
+        for name, rows in (("local", svc.view(fport.LOCAL_DEVICE).rows), ("remote", wire.decode_view(body)[2].rows)):
+            with self.subTest(view=name):
+                self.assertEqual(day(rows), [(fport.WHO["system"], want)])
 
 
 if __name__ == "__main__":

@@ -484,16 +484,7 @@ class Host:
                 return
             if stored >= today:  # sent today, or the clock moved back: nothing, the file stays
                 return
-            jobs = getattr(self, "_jobs", None)
-            rows = [(j.title, j.state, j.started, j.ended) for j in jobs.jobs()] if isinstance(jobs, job_sources.Sources) else []
-            text = day_summary.summarize_at(rows, wall)
-            try:  # DAYSHOW1: titles may hold a name or a secret; only exactly (True, "") lets the text leave
-                r = self._p["screen"](text)  # no ==: (1, ""), a str subclass or an __eq__ object would pass
-                passed = type(r) is tuple and len(r) == 2 and r[0] is True and type(r[1]) is str and r[1] == ""
-            except Exception:  # noqa: BLE001 - fail closed
-                passed = False
-            if passed is not True:
-                text = day_summary.REFUSED
+            text = self.day_text(wall)
             # the raw KeyedFile, not a second KeyedLog wrap (F3 pin: one transcript store, one wrap);
             # the log's own time base (the core clock continues past its last line), not wall-clock ms
             times = [x["time"] for x in self._log.read() if type(x) is dict and type(x.get("time")) is int]
@@ -504,6 +495,25 @@ class Host:
                 raise RuntimeError("append failed")
         except Exception:  # noqa: BLE001 - counted; the phone step runs either way
             self._counts["day_tick_errors"] += 1
+
+    def day_text(self, wall):
+        """The day summary of wall's local day as it may leave: today's jobs, also those from before a restart;
+        the fixed refused line when the journal, the clock value or the screen refuses. Without job sources
+        (refused at start) the refused line comes first and the journal's own rows follow it."""
+        jobs = getattr(self, "_jobs", None)
+        if isinstance(jobs, job_sources.Sources):
+            text = day_summary.summarize_at(jobs.day_rows(wall), wall)
+        else:
+            text = day_summary.summarize_at(job_sources.journal_rows(Path(self._root) / "talk" / "state", wall), wall)
+            text = day_summary.REFUSED + ("" if text in (day_summary.REFUSED, day_summary.EMPTY) else "\n" + text)
+        try:  # DAYSHOW1: titles may hold a name or a secret; only exactly (True, "") lets the text leave
+            r = self._p["screen"](text)  # no ==: (1, ""), a str subclass or an __eq__ object would pass
+            passed = type(r) is tuple and len(r) == 2 and r[0] is True and type(r[1]) is str and r[1] == ""
+        except Exception:  # noqa: BLE001 - fail closed
+            passed = False
+        if passed is not True:
+            text = day_summary.REFUSED
+        return text
 
     @staticmethod
     def _day_write(path, day):
@@ -554,16 +564,27 @@ class Host:
                 ok = False
         if self._work is not None:  # JOBPROC1: closing each job object kills its work-run child
             try:
-                ok = self._work.close_all() is True and ok
+                ok = self._work.close_all(max(0.0, end - time.monotonic())) is True and ok
             except Exception:  # noqa: BLE001
                 ok = False
+        self._save_jobs(end)  # before the join: a sender that hangs must not cost these jobs their line
         if self._thread is not None:
             self._thread.join(max(0.0, end - time.monotonic()))
             if self._thread.is_alive():
                 return "still_running"  # the sender may be inside a send: the core keeps the lock until it exits
         if self._service is not None:
             ok = self._quiet_stop(self._service, max(0.0, end - time.monotonic())) and ok
+            self._save_jobs(end)  # the jobs this stop ended
         return "stopped" if ok else "still_running"
+
+    def _save_jobs(self, end):
+        """AC9JOURNALWIRE1: the ended jobs the day journal refused get one more try in what is left of the stop."""
+        jobs = getattr(self, "_jobs", None)
+        if isinstance(jobs, job_sources.Sources):  # not when they were refused at start
+            try:
+                jobs.write_unsaved(max(0.0, end - time.monotonic()))
+            except Exception:  # noqa: BLE001 - a lost line is accepted; a core that keeps its lock is not
+                pass
 
     def _unwind(self):
         try:

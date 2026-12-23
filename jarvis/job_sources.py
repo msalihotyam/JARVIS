@@ -15,8 +15,12 @@ own answers and exceptions through.
 Public functions never raise; a refusal is this module's Refused(reason).
 """
 
+import contextlib
 import dataclasses
+import hashlib
+import itertools
 import json
+import logging
 import os
 import re
 import secrets
@@ -27,15 +31,18 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from jarvis import brain_out, brain_port, owned_process
+from jarvis import brain_out, brain_port, job_day, owned_process
 from jarvis import job_registry as jr
 from jarvis import job_stop as js
 from jarvis import turn_jobs, work_card, work_inbox
 
 ELLIPSIS = "…"
+CLOSE_TIMEOUT, CLOSE_TIMEOUT_CAP = 5.0, 3600.0  # seconds of WorkRuns.close_all
 NO_CANCEL_KINDS = ("dictation",)
+UNSAVED_CAP = 200  # ended jobs that wait for the day journal; past it the oldest falls out
 PHONE_MEDIA_TITLES = {"voice": "Telefon sesi", "photo": "Telefon fotoğrafı", "document": "Telefon dosyası"}
 Refused = js.Refused  # the engine reads only its own Refused as a stopper refusal
+_log = logging.getLogger(__name__)
 
 
 def title(text, default="job"):
@@ -53,8 +60,110 @@ def _not_stoppable(job):
     return Refused("not_stoppable")
 
 
+_RUN_JOB = re.compile(r"(work_run-[0-9a-f]{16})-[0-9a-f]{16}")
+
+
+def _new_id(kind, text):
+    """A new job id. A project run's id starts with its run key, so each job of one run id shares that part."""
+    if type(kind) is str and kind == "work_run" and type(text) is str:
+        kind += "-" + hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return f"{kind}-{secrets.token_hex(8)}"
+
+
+def _stored(folder, wall):
+    """job_day.load with the job ids kept: {id: (title, state, started, ended)}, or Refused."""
+    try:
+        days = job_day._days(wall)
+        if days is None:
+            return Refused("bad time")
+        rows = {}
+        with job_day._LOCK:
+            for day in days:
+                lines = job_day._read(job_day._path(folder, day))
+                if isinstance(lines, jr.Refused):
+                    return Refused(lines.reason)
+                for line in lines:
+                    got = job_day._row(line)
+                    if got is None:
+                        return Refused("unreadable")
+                    job_id, row = got
+                    first = rows.pop(job_id, row)  # back in at the end: the dict keeps the order of the last lines
+                    last = first if first[1] == jr.UNKNOWN_OUTCOME else row  # unknown is final
+                    rows[job_id] = (first[0] or row[0], last[1], first[2], last[3])
+        return rows
+    except Exception:  # noqa: BLE001
+        return Refused("io")
+
+
+def _run_last(folder, job, wall):
+    """(id, state) of the last row of job's project run in the day file of wall; None without one and for any other
+    kind of job (one id, one end). Refused when that cannot be told: the file cannot be read, or it holds a bad
+    line and no row of the run."""
+    run = _RUN_JOB.fullmatch(job.id)
+    if run is None:
+        return None
+    try:
+        with job_day._LOCK:
+            lines = job_day._read(job_day._path(folder, job_day._days(wall)[1]))
+        if isinstance(lines, jr.Refused):
+            return Refused(lines.reason)
+        rows = [job_day._row(line) for line in lines]
+    except Exception:  # noqa: BLE001
+        return Refused("io")
+    same = [(got[0], got[1][1]) for got in rows if got is not None and got[0].startswith(run[1] + "-")]
+    if same:
+        return same[-1]
+    return Refused("unreadable") if None in rows else None
+
+
+def _journal_end(folder, job, shut):
+    """Append job's end to the file of its day. When the clock stepped back over midnight, the next day's file
+    already holds an earlier end of the run; the later line wins, so this end is written behind that one too.
+    True when all it needs stands; a next file that cannot be read is not "no earlier end" (False). The own day is
+    written either way, unless its file cannot be read: this end may stand in it. A bad line there hides none of
+    this run's (append never writes one), so it stops nothing. A retry adds only what is missing. shut: the days that answered "io" in this pass; they
+    are not tried again in it, as each try may wait for the journal's lock."""
+    wall, own, stands = job.ended / 1000, (job.id, job.state), True
+    for at in (wall, wall + job_day._DAY_S) if _RUN_JOB.fullmatch(job.id) else (wall,):
+        day = job_day._days(at)
+        if day in shut:
+            stands = False
+            continue
+        last = _run_last(folder, job, at)
+        if last == own or (at != wall and last is None):
+            continue
+        blind = isinstance(last, Refused) and (at != wall or last.reason != "unreadable")
+        refused = last if blind else job_day.append(folder, job, at)
+        if refused is not None:
+            stands = False
+            if refused.reason == "io":
+                shut.add(day)
+    return stands
+
+
+def _by_job(rows, order=None):
+    """One row per job from {id: row}: a project run counts under its run key, any other job under its id.
+    Of one run's rows the highest number in order wins; a journal row has 0, and of those the later line wins.
+    A start time is never compared: the wall clock can step back."""
+    best = {}
+    for job_id, row in rows.items():
+        run = _RUN_JOB.fullmatch(job_id)
+        key, rank = run[1] if run else job_id, (order or {}).get(job_id, 0)
+        if key not in best or rank >= best[key][0]:
+            best[key] = (rank, row)
+    return [row for _rank, row in best.values()]
+
+
+def journal_rows(folder, wall):
+    """The day journal's rows alone, each job once; for a host whose job sources were refused. Or Refused."""
+    rows = _stored(folder, wall)
+    return rows if isinstance(rows, Refused) else _by_job(rows)
+
+
 class Sources:
     """Job records + the stop engine; one per service."""
+
+    _journal = None  # AC9JOURNALWIRE1: folder of the day journal; only make() sets it
 
     def __init__(self, engine, clock):
         self._engine, self._clock = engine, clock
@@ -62,6 +171,10 @@ class Sources:
         self._jobs = {}  # id -> jr.Job, insertion order
         self._handles = {}  # id -> what the kind's stopper needs (a speech device)
         self._sent, self._cancelled = set(), set()
+        self._saved = set()  # held ids whose ended row is in the day journal
+        self._late = {}  # id -> ended job the day journal has not taken yet, oldest first, at most UNSAVED_CAP
+        self._order = {}  # id in _jobs or _late -> number of its last change of state, higher = later; -1 = superseded
+        self._count = itertools.count(1)
 
     def _now(self):
         try:
@@ -83,7 +196,7 @@ class Sources:
         now = self._now()
         if now is None:
             return Refused("clock_error")
-        job = jr.make_job(f"{kind}-{secrets.token_hex(8)}", kind, title(text, kind), "running",
+        job = jr.make_job(_new_id(kind, text), kind, title(text, kind), "running",
                           parent, stoppable, now, None)
         if isinstance(job, jr.Refused):
             return Refused(job.reason)
@@ -91,67 +204,129 @@ class Sources:
             got = self._engine.start(job)
             if got is not None:
                 return Refused(got.reason)
-            self._jobs[job.id] = job
+            self._hold(job)
             if handle is not None:
                 self._handles[job.id] = handle
         return job.id
+
+    def _hold(self, job):
+        """Under _lock: a new job or a new state; its number makes it the latest of its run."""
+        self._jobs[job.id] = job
+        self._order[job.id] = next(self._count)
+        self._saved.discard(job.id)  # an older state may be in the file: this one is not
 
     def _set(self, job, state, now):
         ended = max(now if now is not None else job.started, job.started) if state in jr.ENDED_STATES else None
         got = jr.make_job(job.id, job.kind, job.title, state, job.parent, job.stoppable, job.started, ended)
         if not isinstance(got, jr.Refused):
-            self._jobs[job.id] = got
+            if state != job.state:  # a second stop of a stopped job is no change
+                self._hold(got)
+            self._record(got)
+
+    def _record(self, job):
+        """Under _lock: an ended job goes to the day journal. First the jobs that still wait for it, in their order,
+        then this one; refused, it waits behind them, and memory keeps it for day_rows."""
+        if self._journal is None or job.state not in jr.ENDED_STATES or job.id in self._saved:
+            return
+        self._late.pop(job.id, None)  # its row changed
+        self._supersede(job.id)
+        self._write_unsaved()
+        if _journal_end(self._journal, job, set()):
+            self._saved.add(job.id)
+            return
+        self._late[job.id] = job
+        if len(self._late) > UNSAVED_CAP:
+            oldest = next(iter(self._late))
+            del self._late[oldest]
+            _log.warning("day journal: %d ended jobs wait for a write, %s is dropped", UNSAVED_CAP, oldest)
+
+    def _write_unsaved(self, end=None):
+        """Under _lock: one try per waiting job, in order; a refused one keeps its place. No new try after end."""
+        shut = set()
+        for job in list(self._late.values()):
+            if end is not None and time.monotonic() >= end:
+                break
+            if _journal_end(self._journal, job, shut):
+                del self._late[job.id]
+                if job.id in self._jobs:
+                    self._saved.add(job.id)
+
+    def write_unsaved(self, timeout):
+        """The host's stop: one more try for the waiting jobs within timeout seconds. True when none waits."""
+        end = time.monotonic() + timeout
+        if not self._lock.acquire(timeout=max(0.0, timeout)):
+            return False
+        try:
+            self._write_unsaved(end)
+            return not self._late
+        finally:
+            self._lock.release()
+
+    def _supersede(self, job_id):
+        """Under _lock: job_id is the latest end of its run, so an older one loses to it and to the file from now on
+        and is not written any more: behind this one it would win there (the later line does)."""
+        run, mine = _RUN_JOB.fullmatch(job_id), self._order.get(job_id, 0)
+        for other, number in list(self._order.items()) if run else ():
+            same = _RUN_JOB.fullmatch(other)
+            if same and same[1] == run[1] and number < mine:
+                self._order[other] = -1
+                self._late.pop(other, None)
+                if other in self._jobs:
+                    self._saved.add(other)  # nothing left to write
 
     def _prune(self):
         ended = [i for i, j in self._jobs.items() if j.state in jr.ENDED_STATES]
         for job_id in ended[:max(0, len(ended) - jr.DONE_LIMIT)]:
-            del self._jobs[job_id]
+            del self._jobs[job_id]  # one without a line in the day journal stays in _late
             self._handles.pop(job_id, None)
             self._sent.discard(job_id)
             self._cancelled.discard(job_id)
+            self._saved.discard(job_id)
+        for job_id in [i for i in self._order if i not in self._jobs and i not in self._late]:
+            del self._order[job_id]
 
     def recovered(self, roots):
         """UNKVIS2R2: one terminal "unknown_outcome" brain_turn row per {turn: root} that startup
         recovery read; never through the engine, never stoppable, an id already held is kept.
-        The count added, or Refused."""
+        Each one goes to the day journal; memory keeps the newest DONE_LIMIT. The count memory kept, or Refused."""
         if type(roots) is not dict:
             return Refused("bad roots")
         now = self._now()
         if now is None:
             return Refused("clock_error")
-        added = 0
         with self._lock:
-            fresh = {}  # root -> turn, first turn wins; filtered before the cap so bad rows never crowd out good ones
+            fresh = {}  # root -> turn, first turn wins; bad rows are dropped, so they never crowd out good ones
             for turn, root in list(roots.items()):
                 if turn_jobs.turn_ok(turn) and jr._id_ok(root) and root not in self._jobs and root not in fresh:
                     fresh[root] = turn
-            for root, turn in list(fresh.items())[-jr.DONE_LIMIT:]:  # roots arrive oldest first: keep the newest
+            for root, turn in fresh.items():  # roots arrive oldest first: _prune keeps the newest
                 job = jr.make_unknown_outcome(root, "brain_turn", title("Tur " + turn[6:], "brain_turn"), now, now)
                 if type(job) is jr.Job:
-                    self._jobs[root] = job
-                    added += 1
+                    self._hold(job)
+                    self._record(job)
             self._prune()
-        return added
+            return sum(root in self._jobs for root in fresh)
 
     def recovered_work(self, run_ids):
         """JOBPROC1: one terminal "unknown_outcome" work_run row per run the start-up recovery child
-        interrupted: its in-flight step's outcome is unknown and it is never retried. The count, or Refused."""
+        interrupted: its in-flight step's outcome is unknown and it is never retried.
+        The id carries the run key, so day_rows counts the run once. The count memory kept, or Refused."""
         if type(run_ids) is not list:
             return Refused("bad runs")
         now = self._now()
         if now is None:
             return Refused("clock_error")
-        added = 0
         with self._lock:
-            fresh = dict.fromkeys(r for r in run_ids if type(r) is str and _RUN_ID.fullmatch(r))
-            for run_id in list(fresh)[-jr.DONE_LIMIT:]:
-                job_id = "work_run-" + secrets.token_hex(8)
+            ids, fresh = [], dict.fromkeys(r for r in run_ids if type(r) is str and _RUN_ID.fullmatch(r))
+            for run_id in fresh:
+                job_id = _new_id("work_run", run_id)
                 job = jr.make_unknown_outcome(job_id, "work_run", title(run_id, "work_run"), now, now)
                 if type(job) is jr.Job:
-                    self._jobs[job_id] = job
-                    added += 1
+                    self._hold(job)
+                    self._record(job)
+                    ids.append(job_id)
             self._prune()
-        return added
+            return sum(job_id in self._jobs for job_id in ids)
 
     def end(self, job_id, ok):
         """The job ended on its own: done/failed, or stopped when a stop reached it."""
@@ -199,6 +374,32 @@ class Sources:
         """Job records (feed jr.build_view)."""
         with self._lock:
             return list(self._jobs.values())
+
+    def _conv_jobs(self):
+        """The hook for a subclass's own job records (conv_job_source); takes no lock of this class."""
+        return []
+
+    def day_rows(self, wall):
+        """Rows for day_summary.summarize_at, a merge by job: the day journal, over it the records in memory
+        (their state wins), then a subclass's own rows; or Refused when the journal cannot be read."""
+        if self._journal is None:
+            return [(j.title, j.state, j.started, j.ended) for j in self.jobs()]
+        with self._lock:  # one moment for the file, the memory and the subclass rows
+            rows, held, late = _stored(self._journal, wall), dict(self._jobs), dict(self._late)
+            order = dict(self._order)
+            try:
+                more = list(self._conv_jobs())
+            except Exception:  # noqa: BLE001 - the board never costs the day its own jobs
+                more = []
+        if isinstance(rows, Refused):
+            return rows
+        for job_id, job in {**late, **held}.items():
+            title_, _state, started, _ended = rows.get(job_id, (job.title, None, job.started, None))
+            ended = None if job.ended is None else max(job.ended, started)
+            rows[job_id] = (title_, job.state, started, ended)  # the file's title is the screened one
+        for job in more:
+            rows.setdefault(job.id, (job.title, job.state, job.started, job.ended))
+        return _by_job(rows, order)
 
     # send_to_phone: cancel only before sending started; no recall afterwards.
     def sending(self, job_id):
@@ -248,6 +449,7 @@ def make(talk_state, clock=time.time, limit=js.DEFAULT_LIMIT):
     for kind in NO_CANCEL_KINDS:
         sources.register(kind, _not_stoppable)
     sources.register("phone_media", _not_stoppable)  # refused until PhoneMedia binds its own stopper
+    sources._journal = talk_state  # no I/O until the first ended job
     sources._links = turn_jobs.FileTurnLinks(talk_state)  # no I/O until the first linked turn
     return sources
 
@@ -605,6 +807,9 @@ class WorkRuns:
         self._sources, self._code, self._launch, self._available = sources, code, launch, available
         self._clock, self._wait, self._poll, self._boot = clock, wait, poll, boot
         self._lock, self._halt, self._live, self._closed, self._bad = threading.Lock(), threading.Event(), {}, False, None
+        self._watchers = []  # (run id, thread) of each watcher that may still write its job's end
+        self._starting = None  # the run id whose start() holds _lock
+        self._unclosed = False  # a child's close failed; it stays set, for a second close of that child says nothing
         try:
             self._db, self._leases = Path(root).joinpath(*WORK_DB), Path(root) / "build" / "work_leases"
             self._state = Path(state)
@@ -627,6 +832,22 @@ class WorkRuns:
         except Exception:  # noqa: BLE001
             return False
 
+    def _shut(self, proc):
+        """Close a child; a failed close is kept for close_all."""
+        ok = _close(proc)
+        if not ok:
+            self._unclosed = True
+        return ok
+
+    @contextlib.contextmanager
+    def _launching(self, run_id):
+        """Under _lock: close_all names run_id while its start() is still in here."""
+        self._starting = run_id
+        try:
+            yield
+        finally:
+            self._starting = None
+
     def _spawn(self, mode, report, extra=()):
         argv = [sys.executable, "-I", "-c", self._code, "--mode", mode, "--db", str(self._db),
                 "--state", str(self._state), "--lease-dir", str(self._leases), "--boot", self._boot,
@@ -637,7 +858,7 @@ class WorkRuns:
         except Exception:  # noqa: BLE001
             return Refused("spawn_failed")
         if not callable(getattr(proc, "alive", None)) or not callable(getattr(proc, "close", None)):
-            _close(proc)
+            self._shut(proc)
             return Refused("spawn_failed")
         return proc
 
@@ -649,7 +870,7 @@ class WorkRuns:
             return Refused(self._bad)
         if not self._ready():
             return Refused("not_available")
-        with self._lock:
+        with self._lock, self._launching(run_id):
             if self._closed:
                 return Refused("closed")
             if run_id in self._live:
@@ -666,9 +887,11 @@ class WorkRuns:
                 return proc
             self._live[run_id] = (job_id, proc)
             try:
-                threading.Thread(target=self._watch, args=(run_id, job_id, proc, report), daemon=True).start()
+                thread = threading.Thread(target=self._watch, args=(run_id, job_id, proc, report), daemon=True)
+                thread.start()
+                self._watchers = [w for w in self._watchers if w[1].is_alive()] + [(run_id, thread)]
             except Exception:  # noqa: BLE001
-                _close(proc)
+                self._shut(proc)
                 self._live.pop(run_id, None)
                 self._sources.end(job_id, False)
                 return Refused("spawn_failed")
@@ -680,15 +903,17 @@ class WorkRuns:
                 self._halt.wait(self._poll)
         except Exception:  # noqa: BLE001
             pass
-        _close(proc)
+        self._shut(proc)
         got = _take(report)
-        with self._lock:
-            self._live.pop(run_id, None)
         try:
             snapshot_path(self._reports, job_id).unlink(missing_ok=True)
         except OSError:
             pass
-        self._sources.end(job_id, got is not None and got["end"] == "done")
+        with self._lock:  # the run is busy until its end is recorded: a new start is then always the later job
+            try:
+                self._sources.end(job_id, got is not None and got["end"] == "done")
+            finally:
+                self._live.pop(run_id, None)
 
     def detail(self):
         """At most DETAIL_CAP job_detail rows, newest run first, or a typed refusal.
@@ -763,7 +988,7 @@ class WorkRuns:
         except Exception:  # noqa: BLE001
             finished = False
         finally:
-            _close(proc)
+            self._shut(proc)
         got = _take(report) if finished else None
         if got is None or got["end"] != "done":
             return Refused("recover_failed")
@@ -771,10 +996,28 @@ class WorkRuns:
             return Refused("recover_record_failed")  # K95: the unknown_outcome rows must not vanish silently
         return list(got["runs"])
 
-    def close_all(self):
-        """Service stop: closing each job object kills its child. True when every close went through."""
+    def close_all(self, timeout=CLOSE_TIMEOUT):
+        """Service stop: closing each job object kills its child; at most timeout seconds in all for the lock and the
+        watchers, whose last step writes the day journal. True when every close went through and every watcher
+        ended; Refused("still_running: <run ids>") when one did not or a start() is still in its launch (that
+        child is closed by its watcher); False for a failed close of any child, also an earlier one.
+        A timeout that is no number up to CLOSE_TIMEOUT_CAP counts as the default; a negative one is no wait."""
+        if type(timeout) not in (int, float) or not timeout <= CLOSE_TIMEOUT_CAP:  # nan too; before any other step
+            timeout = CLOSE_TIMEOUT
+        end = time.monotonic() + max(0.0, timeout)
         self._halt.set()
-        with self._lock:
-            self._closed = True
-            procs = [proc for _job, proc in self._live.values()]
-        return all([_close(proc) for proc in procs])
+        locked = self._lock.acquire(timeout=max(0.0, end - time.monotonic()))
+        self._closed = True  # also without the lock: no later start() passes
+        live, watchers = list(self._live.values()), self._watchers  # start() replaces the list, never changes it
+        if locked:
+            self._lock.release()
+        for _job, proc in live:
+            self._shut(proc)
+        for _run, thread in watchers:
+            thread.join(max(0.0, end - time.monotonic()))
+        starting = None if locked else self._starting  # read before _watchers: start() fills that one first
+        left = [run_id for run_id, thread in (watchers if locked else self._watchers) if thread.is_alive()]
+        left = list(dict.fromkeys(left + ([starting] if starting is not None else [])))
+        if left:
+            return Refused("still_running: " + ", ".join(left))
+        return not self._unclosed

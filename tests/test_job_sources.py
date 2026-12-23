@@ -1,5 +1,7 @@
 """JOBSRC1: real job sources and stoppers (temp dirs and fakes only)."""
 
+import contextlib
+import itertools
 import json
 import os
 import pathlib
@@ -11,6 +13,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
+from jarvis import day_summary, dora_screen, job_day
 from jarvis import job_registry as jr
 from jarvis import job_sources as src
 from jarvis import turn_jobs as tj
@@ -656,6 +659,7 @@ class WorkDetailTest(Base):
         args = {"launch": launch, "available": lambda: True, "poll": 60, "redact": talk_redact.redact,
                 "now": lambda: self.AT + timedelta(seconds=5), **more}
         runs = src.WorkRuns(sources or self.sources, self.dir, self.dir / "state", "0123456789abcdef", **args)
+        self.addCleanup(join_watchers)  # runs after close_all: an ended run writes its journal row
         self.addCleanup(runs.close_all)
         return runs
 
@@ -842,3 +846,922 @@ class WorkDetailTest(Base):
         self.assertEqual(self.runs.correct(one, "c1", "başka"), src.Refused("id taken"))
         self.assertEqual((self.stored("r1"), self.stored("r2")), ([("c1", "daha kısa yaz")], []))
         self.assertEqual(self.record(one).state, "running")
+
+
+TR = timezone(timedelta(hours=3))
+
+
+def join_watchers():
+    """A hang guard over close_all's own bounded wait: a watcher's last step writes the day journal."""
+    for thread in threading.enumerate():
+        if thread.name.endswith("(_watch)"):
+            thread.join(30)
+            if thread.is_alive():
+                raise AssertionError("a watcher still runs")
+
+
+def wall(day, h, m):
+    return datetime(2026, 12, day, h, m, tzinfo=TR).timestamp()
+
+
+def deny_list(test, folder):
+    """A temp screen list, so a journal title never depends on the repo's own list."""
+    path = pathlib.Path(folder) / "deny.json"
+    path.write_text(json.dumps({"version": 1, "shapes": [], "words": ["yasakkelime"]}), encoding="utf-8")
+    patch = mock.patch.object(dora_screen, "DENY_PATH", path)
+    patch.start()
+    test.addCleanup(patch.stop)
+
+
+class DayJournalTest(unittest.TestCase):
+    """AC9JOURNALWIRE1: ended jobs go to the day journal; day_rows gives each job of the day once."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name) / "state"
+        self.dir.mkdir()
+        deny_list(self, tmp.name)
+        self.now = wall(17, 9, 0)
+        self.sources = self.make()
+
+    def make(self):
+        got = src.make(self.dir, clock=lambda: self.now)
+        self.assertIsInstance(got, src.Sources)
+        return got
+
+    def job(self, text, ok=True, sources=None):
+        sources = sources or self.sources
+        job_id = sources.begin("send_to_phone", text, stoppable=True)
+        self.assertIsInstance(job_id, str)
+        self.assertIsNone(sources.end(job_id, ok))
+        return job_id
+
+    def rows(self, sources=None, at=None):
+        got = (sources or self.sources).day_rows(at or wall(17, 21, 30))
+        self.assertIsInstance(got, list)
+        return [(title, state) for title, state, _started, _ended in got]
+
+    def stored(self):
+        got = job_day.load(self.dir, wall(17, 21, 30))
+        self.assertIsInstance(got, list)
+        return [(title, state) for title, state, _started, _ended in got]
+
+    def test_neg_journal_write_error_does_not_break_job(self):
+        with mock.patch.object(job_day, "_write", side_effect=OSError("disk")) as write:
+            job_id = self.job("rapor")
+            self.assertEqual(write.call_count, 1)
+        self.assertEqual([(j.id, j.state) for j in self.sources.jobs()], [(job_id, "done")])
+        self.assertEqual(self.stored(), [])
+        self.assertEqual(self.rows(), [("rapor", "done")])  # not in the file, so counted from memory
+        self.job("ikinci")  # the next write works again
+        self.assertEqual(sorted(self.rows()), [("ikinci", "done"), ("rapor", "done")])
+
+    def test_neg_blocked_journal_path_refuses_rows_not_the_job(self):
+        (self.dir / "job_day-2026-12-17.jsonl").mkdir()
+        self.job("rapor")
+        self.assertEqual([j.state for j in self.sources.jobs()], ["done"])
+        self.assertIsInstance(self.sources.day_rows(wall(17, 21, 30)), src.Refused)
+
+    def test_neg_bad_wall_is_refused(self):
+        self.job("rapor")
+        each(self, [v for v in HOSTILE_NUMBERS if type(v) is not int and type(v) is not float] + [None, "x", True,
+             float("nan"), float("inf"), 10 ** 30], lambda v: self.assertIsInstance(self.sources.day_rows(v), src.Refused))
+
+    def test_stopped_job_recorded(self):
+        job_id = self.sources.begin("send_to_phone", "gönderi", stoppable=True)
+        self.sources.stop(job_id)  # no end() call follows
+        self.assertEqual([j.state for j in self.sources.jobs()], ["stopped"])
+        self.assertEqual(self.stored(), [("gönderi", "stopped")])
+        self.assertEqual(self.rows(self.make()), [("gönderi", "stopped")])
+
+    def test_only_ended_jobs_are_recorded(self):
+        job_id = self.sources.begin("send_to_phone", "gönderi", stoppable=True)
+        self.assertIsNone(self.sources.sending(job_id))
+        self.sources.stop(job_id)  # already sent: the stop fails and the job runs on
+        self.assertEqual([j.state for j in self.sources.jobs()], ["stop_failed"])
+        self.assertEqual((self.stored(), self.rows()), ([], [("gönderi", "stop_failed")]))
+        self.assertIsNone(self.sources.end(job_id, True))
+        self.assertEqual(len(self.stored()), 1)
+        self.assertEqual(self.rows(), self.stored())
+
+    def test_recovered_rows_are_recorded(self):
+        self.assertEqual(self.sources.recovered({"in:pc:abc": "brain_turn-1"}), 1)
+        self.assertEqual(self.sources.recovered_work(["r1"]), 1)
+        self.assertEqual([state for _title, state in self.stored()], ["unknown_outcome"] * 2)
+        self.assertEqual(self.rows(), self.stored())
+        self.assertEqual(self.rows(self.make()), self.stored())
+
+    def test_running_job_and_subclass_rows_stay_in_the_rows(self):
+        extra = jr.make_job("conv:1", "conveyor_slice", "hat", "running", None, False, int(self.now * 1000), None)
+        self.assertIs(type(extra), jr.Job)
+
+        class More(src.Sources):
+            def _conv_jobs(self):  # the hook conv_job_source fills
+                return [extra]
+        more = object.__new__(More)
+        vars(more).update(vars(self.sources))  # what conv_job_source.attach does
+        self.job("biten", sources=more)
+        self.assertIsInstance(more.begin("send_to_phone", "süren", stoppable=True), str)
+        self.assertEqual(self.rows(more), [("biten", "done"), ("süren", "running"), ("hat", "running")])
+
+    def test_sources_without_a_journal_write_nothing(self):
+        engine = self.sources._engine
+        plain = src.Sources(engine, lambda: self.now)
+        self.job("rapor", sources=plain)
+        self.assertEqual(self.stored(), [])
+        self.assertEqual(self.rows(plain), [("rapor", "done")])
+        self.assertEqual(plain._late, {})  # nothing will ever take it, so nothing waits
+
+    def test_saved_ids_are_pruned_with_the_records(self):
+        for n in range(jr.DONE_LIMIT + 5):
+            self.job(f"iş {n}")
+        self.assertEqual(self.sources._saved, {j.id for j in self.sources.jobs()})
+        self.assertEqual(len(self.sources._saved), jr.DONE_LIMIT)
+        self.assertEqual(len(self.rows()), jr.DONE_LIMIT + 5)
+
+    def test_broken_clock_at_the_end_still_records(self):
+        job_id = self.sources.begin("send_to_phone", "rapor", stoppable=True)
+        self.now = float("nan")
+        self.assertIsNone(self.sources.end(job_id, True))
+        self.assertEqual(self.stored(), [("rapor", "done")])
+
+    def test_refused_title_is_not_written_to_disk(self):
+        self.job("yasakkelime")
+        self.assertEqual(self.stored(), [("", "done")])
+        self.assertNotIn(b"yasakkelime", (self.dir / "job_day-2026-12-17.jsonl").read_bytes())
+
+    def test_race_job_that_ends_during_the_read_is_not_lost(self):
+        """CK10: the reader (phone thread) and an ending job (worker); the file and the memory are one moment."""
+        job_id = self.sources.begin("send_to_phone", "rapor", stoppable=True)
+        real, threads = src._stored, []
+
+        def stored(folder, at):
+            got = real(folder, at)
+            threads.append(threading.Thread(target=self.sources.end, args=(job_id, True)))
+            threads[0].start()
+            threads[0].join(0.3)  # held back by the lock; were it not, the job would now be in neither place
+            return got
+        with mock.patch.object(src, "_stored", stored):
+            self.assertEqual(self.rows(), [("rapor", "running")])
+        threads[0].join(30)
+        self.assertEqual(self.rows(), [("rapor", "done")])
+
+    def test_race_every_job_is_counted_once_while_jobs_end(self):
+        ids = [self.sources.begin("send_to_phone", f"iş {n}", stoppable=True) for n in range(12)]
+        go = threading.Barrier(3)
+
+        def end(part):
+            go.wait(30)
+            for job_id in part:
+                self.sources.end(job_id, True)
+        threads = [threading.Thread(target=end, args=(ids[n::2],)) for n in range(2)]
+        for thread in threads:
+            thread.start()
+        go.wait(30)
+        want = sorted(f"iş {n}" for n in range(12))
+        while any(t.is_alive() for t in threads):
+            self.assertEqual(sorted(title for title, _state in self.rows()), want)
+        self.assertEqual(sorted(self.rows()), [(title, "done") for title in want])
+        self.assertIn("Bugün 12 iş: 12 bitti", day_summary.summarize_at(
+            self.sources.day_rows(wall(17, 21, 30)), wall(17, 21, 30)))
+
+    def failing(self):
+        return mock.patch.object(job_day, "_write", side_effect=OSError("disk"))
+
+    def test_every_recovered_job_is_journalled_before_the_cap(self):
+        """CDX F1: 25 turns and 25 runs recovered at one start; memory keeps the newest 20 of each call."""
+        count = jr.DONE_LIMIT + 5
+        turns = {f"in:pc:{n:04x}": f"brain_turn-{n}" for n in range(count)}
+        self.assertEqual(self.sources.recovered(turns), jr.DONE_LIMIT)
+        self.assertEqual(len(self.rows()), count)
+        self.assertEqual(self.sources.recovered_work([f"r{n}" for n in range(count)]), jr.DONE_LIMIT)
+        self.assertEqual([j.title for j in self.sources.jobs()], [f"r{n}" for n in range(5, count)])
+        self.assertEqual((len(self.rows()), len(self.rows(self.make()))), (2 * count, 2 * count))
+
+    def test_unsaved_ended_jobs_are_never_lost(self):
+        """CDX F2a, CLREV F2: more ended jobs than memory holds while the disk refuses, then it works again."""
+        want = sorted((f"iş {n}", "done") for n in range(jr.DONE_LIMIT + 5))
+        with self.failing():
+            for title, _state in want:
+                self.job(title)
+            self.assertEqual(len(self.sources.jobs()), jr.DONE_LIMIT)
+            self.assertEqual(sorted(self.rows()), want)
+        self.assertEqual(self.stored(), [])
+        self.job("son")
+        self.assertEqual(self.sources._late, {})  # every unsaved one is written with the next end
+        self.assertEqual(sorted(self.rows()), sorted(want + [("son", "done")]))
+        self.assertEqual(len(self.stored()), jr.DONE_LIMIT + 6)  # all that waited, then "son"
+
+    def test_unsaved_recovered_jobs_are_never_lost(self):
+        count = jr.DONE_LIMIT + 5
+        with self.failing():
+            self.sources.recovered_work([f"r{n}" for n in range(count)])
+            self.assertEqual(sorted(self.rows()), sorted((f"r{n}", "unknown_outcome") for n in range(count)))
+
+    def test_neg_refusing_journal_costs_one_retry_per_ended_job(self):
+        """Each try may wait for the journal's lock: an ended job makes its own try and one for the waiting rows of
+        the day, not one per row."""
+        count = 2 * jr.DONE_LIMIT + 5
+        with self.failing() as write:
+            for n in range(count):
+                self.job(f"iş {n}")
+            write.reset_mock()
+            self.job("son")
+            self.assertEqual(write.call_count, 2)
+            self.assertEqual(len(self.rows()), count + 1)
+
+    def test_neg_late_retry_into_an_expired_day_is_counted_nowhere_and_removed_by_the_next_end(self):
+        """CDX FIX2 F9: the file of 17 December refuses for days, so the retry writes that end on the 20th.
+
+        The end is never dropped by the clock (series rule), so its old day file comes back until the next write."""
+        old, day = pathlib.Path(job_day._path(self.dir, "2026-12-17")), wall(20, 21, 30)
+        real = job_day._write
+
+        def write(path, line):
+            return jr.Refused("io") if str(path) == str(old) else real(path, line)
+        with mock.patch.object(job_day, "_write", write):
+            self.job("eski")
+            self.now = wall(20, 9, 0)
+            for n in range(jr.DONE_LIMIT):  # pushes "eski" out of the job list
+                self.job(f"iş {n}")
+        self.assertEqual([j.title for j in self.sources._late.values()], ["eski"])
+        with mock.patch.object(job_day, "_write", side_effect=real) as spy:
+            self.job("yeni")
+        self.assertEqual(self.sources._late, {})
+        self.assertEqual([str(c.args[0]) for c in spy.call_args_list if b'"title":"eski"' in c.args[1]],
+                         [str(old)])  # the late retry made the expired file
+        self.assertFalse(old.exists())  # and the line of "yeni" behind it removed it
+        for sources in (self.sources, self.make()):
+            self.assertNotIn(("eski", "done"), self.rows(sources, day))
+        self.assertIn(f"Bugün {jr.DONE_LIMIT + 1} iş", day_summary.summarize_at(self.sources.day_rows(day), day))
+        self.job("sonraki")
+        self.assertFalse(old.exists())
+        self.assertIn(f"Bugün {jr.DONE_LIMIT + 2} iş", day_summary.summarize_at(self.sources.day_rows(day), day))
+
+    def test_neg_expired_day_file_is_gone_once_every_late_end_is_written(self):
+        """F9 with more than one old end: all are written before the next end, whose own line removes the file."""
+        old, day = pathlib.Path(job_day._path(self.dir, "2026-12-17")), wall(20, 21, 30)
+        with self.failing():
+            for n in range(3):
+                self.job(f"eski {n}")
+        self.now, back = wall(20, 9, 0), 0
+        for n in range(1, jr.DONE_LIMIT + 2):
+            self.job(f"iş {n}")
+            back += old.exists()
+            self.assertIn(f"Bugün {n} iş", day_summary.summarize_at(self.sources.day_rows(day), day))
+        self.assertEqual((back, old.exists(), self.sources._late), (0, False, {}))
+
+    def test_neg_one_refused_write_then_restart_loses_no_job(self):
+        """CDX PSR2 F1: the next recorded end writes the refused one first, not only once it leaves memory."""
+        with self.failing():
+            first = self.job("ilk")
+        second = self.job("ikinci")
+        want = [("ilk", "done"), ("ikinci", "done")]
+        self.assertEqual(self.stored(), want)
+        self.assertEqual((self.sources._late, self.sources._saved), ({}, {first, second}))
+        self.assertEqual((self.rows(), self.rows(self.make())), (want, want))
+
+    def test_neg_the_unsaved_list_is_capped(self):
+        """CDX PSR2 F4: past UNSAVED_CAP the oldest falls out, with one warning that names no title."""
+        with self.failing():
+            ids = [self.job(f"gizli {n}") for n in range(200)]
+            self.assertEqual(list(self.sources._late), ids)
+            with self.assertLogs("jarvis.job_sources", "WARNING") as logs:
+                ids.append(self.job("gizli son"))
+        self.assertEqual(list(self.sources._late), ids[1:])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(ids[0], logs.output[0])
+        self.assertNotIn("gizli", logs.output[0])
+        self.job("yeni")
+        self.assertEqual((self.sources._late, len(self.stored())), ({}, 201))
+
+    def test_neg_a_refused_write_keeps_the_list_and_its_order(self):
+        with self.failing():
+            ids = [self.job(f"job {n}") for n in range(3)]
+        real = job_day._write
+
+        def write(path, line):  # one row is refused for its own sake; the ones behind it still go
+            return jr.Refused("too large") if b"job 0" in line or b"job 2" in line else real(path, line)
+        with mock.patch.object(job_day, "_write", write):
+            self.job("job 3")
+        self.assertEqual(list(self.sources._late), [ids[0], ids[2]])
+        self.assertEqual(self.stored(), [("job 1", "done"), ("job 3", "done")])
+
+    def test_neg_a_newer_end_with_a_refused_write_drops_the_older_waiting_one(self):
+        """CDX PSR2 F1: the older end of the run must not land behind the newer line, however far that one got."""
+        self.now = wall(18, 0, 1)
+        self.job_run("r1", True, self.sources)
+        self.now = wall(17, 23, 58)
+        with self.failing():
+            old = self.job_run("r1", True, self.sources)
+        self.now = wall(17, 23, 59)
+        real, shut = job_day._write, str(job_day._path(self.dir, self.file_days()[1]))
+        with mock.patch.object(job_day, "_write",
+                               lambda path, line: jr.Refused("io") if str(path) == shut else real(path, line)):
+            new = self.job_run("r1", False, self.sources)
+        self.assertNotIn(old, self.sources._late)
+        self.assertEqual(list(self.sources._late), [new])
+        self.job("son")
+        for sources in (self.sources, self.make()):
+            for at in (wall(17, 23, 59), wall(18, 21, 30)):
+                self.assertIn(("r1", "failed"), self.rows(sources, at))
+        self.assertIn('"state":"failed"', self.lines(self.file_days()[1])[-1])
+
+    def test_write_unsaved_keeps_its_timeout_and_says_what_waits(self):
+        with self.failing():
+            ids = [self.job("ilk"), self.job("ikinci")]
+            self.assertIs(self.sources.write_unsaved(5.0), False)
+        for timeout in (0.0, -1.0):
+            self.assertIs(self.sources.write_unsaved(timeout), False)
+        self.assertEqual((list(self.sources._late), self.stored()), (ids, []))
+        held, go, got = threading.Event(), threading.Event(), []
+
+        def hold():
+            with self.sources._lock:
+                held.set()
+                go.wait(300)  # longer than both joins below: a caller that waits for the lock never answers
+        self.addCleanup(go.set)
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.assertTrue(held.wait(30))
+        for timeout in (0.0, -1.0):  # a lock wait of -1 would be one without an end
+            caller = threading.Thread(target=lambda t=timeout: got.append(self.sources.write_unsaved(t)), daemon=True)
+            caller.start()
+            caller.join(30)
+        self.assertEqual((got, self.stored()), ([False, False], []))
+        go.set()
+        holder.join(30)
+        self.assertIs(self.sources.write_unsaved(30.0), True)
+        self.assertEqual(self.stored(), [("ilk", "done"), ("ikinci", "done")])
+        self.assertEqual((self.sources._late, self.sources._saved), ({}, set(ids)))
+        self.assertIs(self.make().write_unsaved(5.0), True)
+
+    def test_neg_a_waiting_end_that_a_stop_replaces_writes_one_line(self):
+        """The worker ends while its stopper runs; writing that end and the stop would put the job in twice."""
+        waited = []
+
+        def stopper(job):
+            with self.failing():
+                self.sources.end(job.id, False)
+            waited.extend(self.sources._late)
+            return src.js.CONFIRMED
+        self.assertIsNone(self.sources.register("send_to_phone", stopper))
+        job_id = self.sources.begin("send_to_phone", "rapor", stoppable=True)
+        self.sources.stop(job_id)
+        self.assertEqual(waited, [job_id])
+        self.assertEqual((self.sources._late, self.stored()), ({}, [("rapor", "stopped")]))
+        self.assertEqual(len(self.lines("2026-12-17")), 1)
+
+    def test_neg_saved_ids_do_not_grow_with_late_writes(self):
+        """A job that already left memory is written from the list; its id is not kept."""
+        with self.failing():
+            for n in range(jr.DONE_LIMIT + 5):
+                self.job(f"iş {n}")
+        self.job("son")
+        self.assertEqual(self.sources._saved, {j.id for j in self.sources.jobs()})
+
+    def test_neg_unreadable_journal_is_refused_with_the_reason_of_load(self):
+        """The reader that keeps the ids names each fault as job_day.load does; no fault gives a short list."""
+        self.job("rapor")
+        at = wall(17, 21, 30)
+        path = next(pathlib.Path(p) for p in (job_day._path(self.dir, d) for d in job_day._days(at)) if os.path.exists(p))
+        good = path.read_bytes()
+        cases = (("bad time", good, "17.12", None), ("unreadable", good + b"{}\n", at, None),
+                 ("too large", good, at, mock.patch.object(job_day, "_read", return_value=jr.Refused("too large"))),
+                 ("io", good, at, mock.patch.object(job_day, "_read", side_effect=OSError("disk"))))
+        for reason, data, when, fault in cases:
+            with self.subTest(reason=reason), fault or contextlib.nullcontext():
+                path.write_bytes(data)
+                self.assertEqual(job_day.load(self.dir, when).reason, reason)
+                self.assertEqual(src.journal_rows(self.dir, when), src.Refused(reason))
+
+    def test_later_state_wins_when_its_write_fails(self):
+        """CDX F2b: a job already in the journal gets a new state that the disk refuses."""
+        job_id = self.job("rapor", ok=False)
+        self.assertEqual(self.stored(), [("rapor", "failed")])
+        with self.failing(), self.sources._lock:
+            self.sources._set(self.sources._jobs[job_id], "stopped", int(self.now * 1000))
+        self.assertEqual((self.stored(), self.rows()), ([("rapor", "failed")], [("rapor", "stopped")]))
+
+    def test_write_that_reports_failure_after_its_line_counts_once(self):
+        """CDX F2c: the line is in the file, the append says no."""
+        real = job_day._write
+
+        def write(path, line):
+            self.assertIsNone(real(path, line))
+            return jr.Refused("io")
+        with mock.patch.object(job_day, "_write", write):
+            self.job("rapor")
+        self.assertEqual((self.stored(), self.rows()), ([("rapor", "done")], [("rapor", "done")]))
+
+    def test_recovered_turn_replaces_its_stored_row_when_the_write_fails(self):
+        """CLREV F2: the earlier process journalled the same turn id."""
+        self.assertEqual(self.sources.recovered({"in:pc:abc": "brain_turn-1"}), 1)
+        path = self.dir / "job_day-2026-12-17.jsonl"
+        path.write_bytes(path.read_bytes().replace(b"unknown_outcome", b"failed"))
+        after = self.make()
+        with self.failing():
+            self.assertEqual(after.recovered({"in:pc:abc": "brain_turn-1"}), 1)
+        self.assertEqual([state for _title, state in self.rows(after)], ["unknown_outcome"])
+
+    def test_running_jobs_of_one_summary_ran_together(self):
+        """CDX F3 / CK10: A ends and B starts after the snapshot was taken, whatever jobs() says later."""
+        one = self.sources.begin("send_to_phone", "A", stoppable=True)
+        real, hits = self.sources.jobs, []
+
+        def jobs():
+            hits.append(self.sources.end(one, True))
+            self.sources.begin("send_to_phone", "B", stoppable=True)
+            return real()
+        with mock.patch.object(self.sources, "jobs", jobs):
+            self.assertEqual(self.rows(), [("A", "running")])
+        self.assertEqual(hits, [])
+
+    def test_neg_broken_subclass_hook_keeps_the_own_rows(self):
+        self.job("rapor")
+        with mock.patch.object(src.Sources, "_conv_jobs", side_effect=OSError("board"), create=True):
+            self.assertEqual(self.rows(), [("rapor", "done")])
+
+    def test_one_run_counts_once_with_its_latest_row(self):
+        """The run key joins the jobs of one run id; a late write of the older row never wins, other runs stay."""
+        first = self.sources.begin("work_run", "r1", stoppable=True)
+        with self.failing():
+            self.sources.end(first, False)
+        self.now += 60
+        self.assertEqual(self.sources.recovered_work(["r1", "r2", "R1"]), 3)
+        self.assertEqual(sorted(self.rows()), sorted((t, "unknown_outcome") for t in ("r1", "r2", "R1")))
+        with self.sources._lock:
+            self.sources._record(self.sources._jobs[first])  # the older row lands after the newer one
+        after = self.make()
+        self.assertEqual(sorted(self.rows(after)), sorted((t, "unknown_outcome") for t in ("r1", "r2", "R1")))
+
+    def runs(self, sources, child, **more):
+        args = {"launch": lambda _argv: child, "available": lambda: True, "poll": 60,
+                "redact": talk_redact.redact, **more}
+        runs = src.WorkRuns(sources, self.dir.parent, self.dir, "0123456789abcdef", **args)
+        self.addCleanup(join_watchers)
+        self.addCleanup(runs.close_all)
+        return runs
+
+    def test_run_ended_by_a_service_stop_counts_once_after_the_restart(self):
+        """CLREV F1, CDX F4: the stop journals the run as failed, the next start recovers the same run."""
+        runs = self.runs(self.sources, Child())
+        self.assertIs(type(runs.start("r1")), str)
+        self.assertIs(runs.close_all(), True)
+        self.assertEqual(self.stored(), [("r1", "failed")])  # close_all waited for the watcher's last write
+        self.now += 60
+        after = self.make()
+        self.assertEqual(after.recovered_work(["r1"]), 1)
+        self.assertEqual(self.rows(after), [("r1", "unknown_outcome")])
+        self.assertEqual(self.rows(self.make()), [("r1", "unknown_outcome")])
+
+    def test_neg_close_all_names_a_run_that_still_runs(self):
+        """CDX F4: the wait is bounded; the budget is 0 here, so nothing depends on time."""
+        go = threading.Event()
+        self.addCleanup(go.set)  # before join_watchers: cleanups run last in, first out
+        real = self.sources.end
+
+        def end(job_id, ok):
+            go.wait(30)
+            return real(job_id, ok)
+        runs = self.runs(self.sources, Child())
+        self.addCleanup(go.set)
+        with mock.patch.object(self.sources, "end", end):
+            self.assertIs(type(runs.start("r1")), str)
+            self.assertEqual(runs.close_all(0.0), src.Refused("still_running: r1"))
+            go.set()
+            self.assertIs(runs.close_all(30.0), True)
+        self.assertEqual(self.rows(), [("r1", "failed")])
+
+    def test_run_started_again_counts_its_last_state_whatever_the_clock_did(self):
+        """FIXR2 F1: recovered as unknown, then started again; the clock steps back, stands still or goes on."""
+        ends = {"done": lambda s, i: s.end(i, True), "failed": lambda s, i: s.end(i, False),
+                "stopped": lambda s, i: s.stop(i), "running": lambda s, i: None}
+        for n, (step, state) in enumerate(itertools.product((-3600, 0, 3600), ends)):
+            with self.subTest(step=step, state=state):
+                self.now, run = wall(17, 9, 0), f"r{n}"
+                sources = self.make()
+                self.assertIsNone(sources.register("work_run", lambda job: src.js.CONFIRMED))
+                self.assertEqual(sources.recovered_work([run]), 1)
+                self.now += step
+                ends[state](sources, sources.begin("work_run", run, stoppable=True))
+                self.assertEqual([r for r in self.rows(sources) if r[0] == run], [(run, state)])
+                if state != "running":  # a restart reads the same from the file alone
+                    self.assertEqual([r for r in self.rows(self.make()) if r[0] == run], [(run, state)])
+
+    def test_later_line_of_the_journal_wins_when_the_clock_stepped_back(self):
+        """FIXR2 F1 in the file: two processes ended the same run, the second one with an earlier clock."""
+        for ok in (False, True):
+            self.job_run("r1", ok, self.make())
+            self.now -= 60
+        self.assertEqual(self.rows(self.make()), [("r1", "done")])
+        self.assertEqual([row[:2] for row in src.journal_rows(self.dir, wall(17, 21, 30))], [("r1", "done")])
+
+    def job_run(self, run, ok, sources):
+        job_id = sources.begin("work_run", run, stoppable=True)
+        self.assertIsNone(sources.end(job_id, ok))
+        return job_id
+
+    def test_late_row_wins_over_an_older_journal_row(self):
+        """FIXR2 F2: the row waits in _late, the file holds this run's older row with a later start time."""
+        self.job_run("r1", False, self.make())
+        self.now -= 3600
+        with self.failing():
+            self.assertEqual(self.sources.recovered_work(["r1"]), 1)
+            for n in range(jr.DONE_LIMIT):
+                self.job(f"iş {n}")
+            self.assertEqual([j.title for j in self.sources._late.values()],
+                             ["r1"] + [f"iş {n}" for n in range(jr.DONE_LIMIT)])
+            self.assertIn(("r1", "unknown_outcome"), self.rows())
+            self.assertNotIn(("r1", "failed"), self.rows())
+            self.assertEqual(len(self.rows()), jr.DONE_LIMIT + 1)
+
+    def test_older_late_row_is_not_written_after_the_newer_one(self):
+        """The later line wins in the file, so an older row of the run must not land behind the newer one."""
+        with self.failing():
+            self.job_run("r1", False, self.sources)
+            for n in range(jr.DONE_LIMIT):
+                self.job(f"iş {n}")
+        self.assertEqual([j.title for j in self.sources._late.values()],
+                         ["r1"] + [f"iş {n}" for n in range(jr.DONE_LIMIT)])
+        self.now -= 3600
+        self.assertEqual(self.sources.recovered_work(["r1"]), 1)
+        self.assertNotIn("r1", [j.title for j in self.sources._late.values()])
+        self.assertNotIn(("r1", "failed"), self.stored())
+        for sources in (self.sources, self.make()):
+            self.assertEqual([state for title, state in self.rows(sources) if title == "r1"], ["unknown_outcome"])
+
+    def test_older_late_row_is_not_written_after_the_newer_one_in_the_same_pass(self):
+        """Both rows of the run wait and one retry pass writes the newer first: the older one is skipped."""
+        for n in range(jr.DONE_LIMIT - 1, jr.DONE_LIMIT + 3):  # refused retries turn the queue: either row comes first
+            with self.subTest(others=n):
+                sources, run = self.make(), f"r{n}"
+                with self.failing():
+                    self.job_run(run, False, sources)
+                    self.job_run(run, True, sources)
+                    for i in range(n):
+                        self.job_run(f"x{n}-{i}", True, sources)
+                self.job_run(f"x{n}-last", True, sources)
+                for each in (sources, self.make()):
+                    self.assertEqual([state for title, state in self.rows(each) if title == run], ["done"])
+
+    def test_older_held_row_does_not_win_when_the_newer_one_left_memory(self):
+        """The run's first job ends last and is pruned first; the older row that memory still holds is not newer."""
+        first = self.sources.begin("work_run", "r1", stoppable=True)
+        self.assertEqual(self.sources.recovered_work(["r1"]), 1)
+        self.assertIsNone(self.sources.end(first, True))
+        for n in range(jr.DONE_LIMIT - 1):
+            self.job(f"iş {n}")
+        self.assertNotIn(first, [j.id for j in self.sources.jobs()])
+        self.assertIn(("r1", "unknown_outcome"), [(j.title, j.state) for j in self.sources.jobs()])
+        for sources in (self.sources, self.make()):
+            self.assertEqual([state for title, state in self.rows(sources) if title == "r1"], ["done"])
+
+    def test_neg_a_second_stop_is_no_change_of_state(self):
+        """Stopping an ended job again neither makes its row the newest nor writes a second line."""
+        self.assertIsNone(self.sources.register("work_run", lambda job: src.js.CONFIRMED))
+        first = self.sources.begin("work_run", "r1", stoppable=True)
+        self.sources.stop(first)
+        self.now -= 60
+        self.job_run("r1", True, self.sources)
+        self.sources.stop(first)
+        self.assertEqual(self.rows(), [("r1", "done")])
+        self.assertEqual(self.rows(self.make()), [("r1", "done")])
+        self.assertEqual(len((self.dir / "job_day-2026-12-17.jsonl").read_bytes().splitlines()), 2)
+
+    def test_order_numbers_leave_with_their_records(self):
+        with self.failing():
+            for n in range(jr.DONE_LIMIT + 5):
+                self.job(f"iş {n}")
+        self.assertEqual(set(self.sources._order), {j.id for j in self.sources.jobs()} | set(self.sources._late))
+        for n in range(3):
+            self.job(f"son {n}")
+        self.assertEqual(self.sources._late, {})
+        self.assertEqual(set(self.sources._order), {j.id for j in self.sources.jobs()})
+
+    def test_neg_close_all_bad_timeout_still_closes_every_child(self):
+        """FIXR2 F7: a timeout that is no usable number counts as the default; the children are closed first."""
+        bad = [None, "5", True, [], 5j, 10 ** 400, 1e300, float("inf"), float("nan")]
+        usable = [-1, -10 ** 400, float("-inf"), 0, 0.0, 30, 30.0]
+        for timeout in bad + usable:
+            with self.subTest(timeout=str(timeout)[:12]):
+                child, waits = Child(), []
+                runs = self.runs(self.make(), child)
+                self.assertIs(type(runs.start("r1")), str)
+                watcher = runs._watchers[0][1]
+                real = watcher.join
+
+                def join(left, real=real, waits=waits):
+                    waits.append(left)
+                    real(30)
+                with mock.patch.object(watcher, "join", join):
+                    try:
+                        self.assertIs(runs.close_all(timeout), True)
+                        self.assertTrue(runs._halt.is_set())
+                    finally:
+                        runs._halt.set()  # a close_all that raised must not leave its watcher running
+                self.assertTrue(runs._closed and child.live is False)
+                if timeout in usable:
+                    self.assertTrue(0 <= waits[0] <= max(0, timeout))
+                else:
+                    self.assertTrue(0 <= waits[0] <= src.CLOSE_TIMEOUT)
+
+    def test_neg_run_starts_again_only_after_its_end_is_recorded(self):
+        """FIXR3 F1: a second start comes in while the first run's end is written; the running job stays the latest."""
+        first, second = Child(), Child()
+        first.live = False
+        children = iter([first, second])
+        runs = self.runs(self.sources, None, launch=lambda _argv: next(children), poll=0.001)
+        real, begin, begun, got, seen = self.sources.end, self.sources.begin, threading.Event(), [], []
+        again = threading.Thread(target=lambda: got.append(runs.start("r1")))
+
+        def began(*args, **more):
+            if threading.current_thread() is again:
+                begun.set()
+            return begin(*args, **more)
+
+        def end(job_id, ok):
+            if not seen:
+                seen.append((runs._lock.locked(), "r1" in runs._live))
+                again.start()
+                begun.wait(0.5)  # only a start that does not wait for this end sets it
+            return real(job_id, ok)
+        with mock.patch.object(self.sources, "end", end), mock.patch.object(self.sources, "begin", began):
+            self.assertIs(type(runs.start("r1")), str)
+            runs._watchers[0][1].join(30)
+            again.join(30)
+            self.assertEqual((seen, [type(g) for g in got]), ([(True, True)], [str]))
+            self.assertEqual([j.state for j in self.sources.jobs()], ["failed", "running"])
+            self.assertEqual(self.rows(), [("r1", "running")])
+            self.assertIs(runs.close_all(30.0), True)
+        self.assertEqual(self.rows(), [("r1", "failed")])
+
+    def test_neg_a_failing_end_still_frees_the_run(self):
+        runs = self.runs(self.sources, Child())
+        with mock.patch.object(self.sources, "end", side_effect=RuntimeError("x")), \
+                mock.patch.object(threading, "excepthook"):
+            self.assertIs(type(runs.start("r1")), str)
+            self.assertIs(runs.close_all(30.0), True)
+        self.assertEqual(runs._live, {})
+
+    def lines(self, day):
+        path = pathlib.Path(job_day._path(self.dir, day))
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+    def file_days(self):
+        return job_day._days(wall(18, 12, 0))  # (17 December, 18 December)
+
+    def back_over_midnight(self, *, restart=False):
+        """r1 ends done at 00:01, the clock steps back over midnight, r1 ends failed at 23:59."""
+        self.now = wall(18, 0, 1)
+        self.job_run("r1", True, self.sources)
+        if restart:
+            self.sources = self.make()
+        self.now = wall(17, 23, 59)
+        self.job_run("r1", False, self.sources)
+
+    def test_neg_clock_back_over_midnight_keeps_the_later_end_after_a_restart(self):
+        """FIXR3 F2: the later end stands in the earlier day's file; the order of writing decides, not the date."""
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.setUp()
+                self.back_over_midnight(restart=restart)
+                for sources in (self.sources, self.make()):
+                    for at in (wall(17, 23, 59), wall(18, 0, 2), wall(18, 21, 30)):
+                        self.assertEqual(self.rows(sources, at), [("r1", "failed")])
+                self.assertEqual(list(src.journal_rows(self.dir, wall(18, 21, 30)))[0][:2], ("r1", "failed"))
+
+    def test_the_next_end_after_the_clock_goes_on_wins_again(self):
+        self.back_over_midnight()
+        self.now = wall(18, 0, 5)
+        self.job_run("r1", True, self.make())
+        self.assertEqual(self.rows(self.make(), wall(18, 21, 30)), [("r1", "done")])
+
+    def test_neg_only_a_run_with_a_row_in_the_next_file_is_written_twice(self):
+        self.back_over_midnight()
+        before, after = self.file_days()
+        self.job_run("r2", False, self.sources)
+        self.job("rapor")
+        self.assertEqual((len(self.lines(before)), len(self.lines(after))), (3, 2))
+        self.assertEqual(sorted(self.rows(self.make(), wall(18, 21, 30))),
+                         [("r1", "failed"), ("r2", "failed"), ("rapor", "done")])
+
+    def test_neg_second_write_refused_is_tried_again_without_a_double_line(self):
+        self.now = wall(18, 0, 1)
+        self.job_run("r1", True, self.sources)
+        self.now = wall(17, 23, 59)
+        real, calls = job_day._write, []
+
+        def write(*args):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError("disk")
+            return real(*args)
+        with mock.patch.object(job_day, "_write", write):
+            self.job_run("r1", False, self.sources)
+            self.assertEqual(self.rows(at=wall(18, 21, 30)), [("r1", "failed")])
+            for n in range(src.jr.DONE_LIMIT + 2):  # each ended job tries it again
+                self.job(f"j{n}")
+        before, after = self.file_days()
+        self.assertEqual((len(self.lines(before)), len(self.lines(after))), (src.jr.DONE_LIMIT + 3, 2))
+        for sources in (self.sources, self.make()):
+            self.assertIn(("r1", "failed"), self.rows(sources, wall(18, 21, 30)))
+
+    def test_neg_next_file_that_refuses_for_good_keeps_the_own_day_row_once(self):
+        """A full or read-only next-day file: the end still stands in its own day, and retries add no second line."""
+        self.now = wall(18, 0, 1)
+        self.job_run("r1", True, self.sources)
+        self.now = wall(17, 23, 59)
+        before, after = self.file_days()
+        real, shut, refused = job_day._write, str(job_day._path(self.dir, after)), []
+
+        def write(path, line):
+            if str(path) != shut:
+                return real(path, line)
+            refused.append(1)
+            return src.Refused("too large")
+        with mock.patch.object(job_day, "_write", write):
+            self.job_run("r1", False, self.sources)
+            for n in range(src.jr.DONE_LIMIT + 3):
+                self.job(f"j{n}")
+        self.assertGreaterEqual(len(refused), 3)  # the end and at least two retries
+        self.assertEqual((len(self.lines(before)), len(self.lines(after))), (src.jr.DONE_LIMIT + 4, 1))
+        self.assertIn(("r1", "failed"), self.rows(self.make(), wall(17, 23, 59)))
+
+    def test_neg_an_unreadable_next_day_file_keeps_the_job_unsaved(self):
+        """CDX PSR2 F2: "cannot be read" is not "is not there": the next day's file may hold an earlier end."""
+        def fail(_path):
+            raise OSError("held")
+        for name, answer in (("refused", lambda _path: jr.Refused("unreadable")), ("raises", fail)):
+            with self.subTest(name):
+                self.setUp()
+                before, after = self.file_days()
+                self.now = wall(18, 0, 1)
+                self.job_run("r1", False, self.sources)
+                self.now = wall(17, 23, 59)
+                real, shut = job_day._read, str(job_day._path(self.dir, after))
+                with mock.patch.object(job_day, "_read",
+                                       lambda path: answer(path) if str(path) == shut else real(path)):
+                    job_id = self.job_run("r1", True, self.sources)
+                    self.assertEqual((list(self.sources._late), job_id in self.sources._saved), ([job_id], False))
+                    self.assertEqual((len(self.lines(before)), len(self.lines(after))), (1, 1))
+                self.job("son")  # readable again
+                self.assertEqual((self.sources._late, job_id in self.sources._saved), ({}, True))
+                self.assertEqual((len(self.lines(before)), len(self.lines(after))), (2, 2))
+                self.assertIn(("r1", "done"), self.rows(self.make(), wall(18, 21, 30)))
+
+    def test_neg_a_bad_line_in_the_next_day_file_keeps_the_job_unsaved(self):
+        """A line nobody can read may be the run's earlier end; a row of the run in the file decides again."""
+        path = pathlib.Path(job_day._path(self.dir, self.file_days()[1]))
+        path.write_text("{bad}\n", encoding="utf-8")
+        self.now = wall(17, 23, 59)
+        job_id = self.job_run("r1", True, self.sources)
+        self.assertEqual((list(self.sources._late), self.sources._saved), ([job_id], set()))
+        path.unlink()
+        self.assertIs(self.sources.write_unsaved(30.0), True)
+        self.assertEqual((len(self.lines(self.file_days()[0])), self.lines(self.file_days()[1])), (1, []))
+
+    def test_neg_a_torn_next_day_file_keeps_its_own_reason(self):
+        """Only "io" shuts a day for the rest of a pass; a torn file answers at once and says "unreadable"."""
+        pathlib.Path(job_day._path(self.dir, self.file_days()[1])).write_text('{"id"', encoding="utf-8")
+        self.now = wall(17, 23, 59)
+        job_id = self.job_run("r1", True, self.sources)
+        self.assertEqual(list(self.sources._late), [job_id])
+        job, shut = self.sources._late[job_id], set()
+        self.assertEqual(src._run_last(self.dir, job, wall(18, 12, 0)), src.Refused("unreadable"))
+        self.assertEqual((src._journal_end(self.dir, job, shut), shut), (False, set()))
+
+    def test_neg_an_unreadable_own_day_file_writes_no_second_line(self):
+        """The end stands in its own day and waits only for the next one; a retry that cannot see that adds nothing."""
+        before, after = self.file_days()
+        paths = [str(job_day._path(self.dir, day)) for day in (before, after)]
+        real, held = job_day._read, {paths[1]}
+        self.now = wall(17, 23, 59)
+        with mock.patch.object(job_day, "_read",
+                               lambda path: jr.Refused("io") if str(path) in held else real(path)):
+            job_id = self.job_run("r1", True, self.sources)
+            self.assertEqual((list(self.sources._late), len(self.lines(before))), ([job_id], 1))
+            held.clear()
+            held.add(paths[0])
+            self.assertIs(self.sources.write_unsaved(30.0), False)
+            self.assertEqual((list(self.sources._late), len(self.lines(before))), ([job_id], 1))
+            held.clear()
+            self.assertIs(self.sources.write_unsaved(30.0), True)
+        self.assertEqual((self.sources._late, len(self.lines(before)), self.lines(after)), ({}, 1, []))
+
+    def test_neg_a_bad_line_in_the_own_day_file_does_not_stop_the_write(self):
+        path = pathlib.Path(job_day._path(self.dir, self.file_days()[0]))
+        path.write_text("{bad}\n", encoding="utf-8")
+        self.now = wall(17, 23, 59)
+        job_id = self.job_run("r1", True, self.sources)
+        self.assertEqual((self.sources._late, self.sources._saved), ({}, {job_id}))
+        self.assertEqual(len(self.lines(self.file_days()[0])), 2)
+
+    def test_neg_a_day_file_that_answers_io_is_tried_once_in_a_pass(self):
+        """Each try may wait for the journal's lock, so many waiting jobs of one day must not add up."""
+        self.now = wall(18, 0, 1)
+        self.job_run("r1", True, self.sources)
+        self.now = wall(17, 23, 59)
+        _before, after = self.file_days()
+        real, shut, tried = job_day._write, str(job_day._path(self.dir, after)), []
+
+        def write(path, line):
+            if str(path) == shut:
+                tried.append(1)
+                raise OSError("disk")
+            return real(path, line)
+        with mock.patch.object(job_day, "_write", write):
+            self.job_run("r1", False, self.sources)
+            self.now = wall(18, 0, 2)
+            waiting = [self.job(f"iş {n}") for n in range(4)]
+            tried.clear()
+            self.assertIs(self.sources.write_unsaved(30.0), False)
+        self.assertEqual(len(tried), 1)
+        self.assertEqual(list(self.sources._late)[1:], waiting)
+        self.assertIs(self.sources.write_unsaved(30.0), True)
+        self.assertEqual(self.lines(after)[1].count('"failed"'), 1)
+
+    def test_neg_unreadable_next_file_does_not_stop_the_write(self):
+        before, after = self.file_days()
+        pathlib.Path(job_day._path(self.dir, after)).write_text("{bad\n", encoding="utf-8")
+        self.now = wall(17, 23, 59)
+        self.job_run("r1", False, self.sources)
+        self.assertEqual((len(self.lines(before)), self.lines(after)), (1, ["{bad"]))
+        self.assertEqual(self.rows(self.make(), wall(17, 23, 59)), [("r1", "failed")])
+
+    def test_neg_close_all_does_not_wait_for_a_start_in_a_slow_launch(self):
+        """FIXR3 F7: the launch holds the lock; close_all names the run and its child is closed once it is there."""
+        inside, go, child, got = threading.Event(), threading.Event(), Child(), []
+
+        def launch(_argv):
+            inside.set()
+            go.wait(30)
+            return child
+        runs = self.runs(self.sources, None, launch=launch)
+        self.addCleanup(go.set)
+        starter = threading.Thread(target=lambda: got.append(runs.start("r1")))
+        starter.start()
+        self.assertTrue(inside.wait(30))
+        closer = threading.Thread(target=lambda: got.append(runs.close_all(0.0)))
+        closer.start()
+        closer.join(30)
+        self.assertEqual(got, [src.Refused("still_running: r1")])
+        go.set()
+        starter.join(30)
+        self.assertIs(runs.close_all(30.0), True)
+        self.assertIs(child.live, False)
+        self.assertEqual(runs.start("r2"), src.Refused("closed"))
+        self.assertEqual(self.rows(), [("r1", "failed")])
+
+    def test_neg_failed_close_of_a_watcher_is_reported(self):
+        """FIXR3 F8: the watcher closes first; the child's second close says nothing (OwnedProcess does the same)."""
+        class Stuck(Child):
+            calls = 0
+
+            def close(self):
+                self.calls += 1
+                if self.calls == 1:
+                    raise OSError("close")
+        child = Stuck()
+        child.live = False
+        runs = self.runs(self.sources, child)
+        self.assertIs(type(runs.start("r1")), str)
+        runs._watchers[0][1].join(30)
+        self.assertEqual(runs._live, {})
+        self.assertIs(runs.close_all(30.0), False)
+        self.assertIs(runs.close_all(30.0), False)
+        self.assertEqual(self.rows(), [("r1", "failed")])
+
+    def test_neg_failed_close_of_a_child_that_cannot_be_watched_is_reported(self):
+        child = mock.Mock(spec=["close"], close=mock.Mock(side_effect=OSError("close")))
+        runs = self.runs(self.sources, child)
+        self.assertEqual(runs.start("r1"), src.Refused("spawn_failed"))
+        self.assertIs(runs.close_all(30.0), False)
+
+    def test_neg_a_child_without_a_watcher_is_closed_and_a_failed_close_is_reported(self):
+        for error in (None, OSError("close")):
+            with self.subTest(error=error):
+                child = mock.Mock(spec=["alive", "close"], close=mock.Mock(side_effect=error))
+                sources = self.make()
+                runs = self.runs(sources, child)
+                with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")):
+                    self.assertEqual(runs.start("r1"), src.Refused("spawn_failed"))
+                child.close.assert_called_once_with()
+                self.assertEqual((runs._live, [j.state for j in sources.jobs()]), ({}, ["failed"]))
+                self.assertIs(runs.close_all(30.0), error is None)
+
+    def test_neg_a_run_without_a_job_record_is_not_launched(self):
+        launched = []
+        runs = self.runs(self.sources, None, launch=launched.append)
+        with mock.patch.object(self.sources, "begin", return_value=src.Refused("clock_error")):
+            self.assertEqual(runs.start("r1"), src.Refused("no_jobs"))
+        self.assertEqual((launched, runs._live), ([], {}))
+
+    def test_neg_failed_close_of_the_recover_child_is_reported(self):
+        child = mock.Mock(alive=mock.Mock(return_value=False), close=mock.Mock(side_effect=[OSError("close"), None]))
+        runs = self.runs(self.sources, child)
+        runs._db = self.dir / "ledger"
+        runs._db.write_text("", encoding="utf-8")
+        self.assertIsInstance(runs.recover(), src.Refused)
+        self.assertIs(runs.close_all(30.0), False)

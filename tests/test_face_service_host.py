@@ -6,15 +6,17 @@ import socket
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
 
 from unittest import mock
 
-from jarvis import brain_choice, brain_port, brain_standby, job_sources, run_registry, talk_tg_wire, talk_tts, tts_engine
+from jarvis import brain_choice, brain_port, brain_standby, job_day, job_sources, run_registry, talk_tg_wire, talk_tts, tts_engine
 from jarvis.face import dictation, local_service, port, service_config, service_host, wire
 from tests import test_jarvis_ctl as ctl
 from tests.adversarial import each, narrow_stdout
+from tests.test_job_sources import deny_list
 
 DEVICE = NS(device_id="a" * 16)
 REMOTE = "100.64.0.1"
@@ -271,6 +273,38 @@ class HostTest(unittest.TestCase):
         self.assertEqual(jobs["dictation"], ("dictation", "done"))
         self.assertEqual(host.stop(2.0), "stopped")
 
+    def test_phone_step_gets_the_job_of_the_earlier_process(self):
+        """AC9JOURNALWIRE1: the phone thread of a restarted host hands the phone step the journal's day summary."""
+        deny_list(self, self.root)
+        (self.root / "talk" / "state").mkdir(parents=True)  # the real lock step makes it; the fake one does not
+        tr, real = timezone(timedelta(hours=3)), job_sources.make
+        morning, evening = (datetime(2026, 12, 17, h, m, tzinfo=tr).timestamp() for h, m in ((9, 0), (21, 30)))
+
+        def started(wall):
+            seen, stepped = [], threading.Event()
+
+            def step(lines, *_a, **_k):
+                seen.extend(x["text"] for x in lines if x["key"].startswith("reply:daysum-"))
+                stepped.set()
+            tg = dict.fromkeys(service_host.TELEGRAM_KEYS, object())
+            tg["redact"] = None
+            host, _ = self.host(cfg=config(telegram_enabled=True), telegram=lambda *_a: tg, phone_step=step,
+                                phone_interval=0.01, wall=lambda: wall, screen=lambda _t: (True, ""))
+            with mock.patch.object(job_sources, "make", lambda state: real(state, clock=lambda: morning)):
+                self.assertIsNone(host.start())
+            self.addCleanup(host.stop, 5.0)
+            self.assertTrue(stepped.wait(60))  # a hang guard; the tick runs before the step on the same thread
+            return host, seen
+        first, seen = started(morning)
+        self.assertIsNone(first._jobs.end(first._jobs.begin("send_to_phone", "rapor", stoppable=True), True))
+        self.assertEqual(first.stop(5.0), "stopped")
+        self.assertEqual(seen, [])  # before 21:30: no summary
+        host, seen = started(evening)
+        self.assertEqual(host._jobs.jobs(), [])  # nothing in memory: the row can only come from the journal
+        self.assertEqual(host.stop(5.0), "stopped")
+        self.assertEqual(set(seen), {"Bugün 1 iş: 1 bitti\n• rapor — bitti"})
+        self.assertEqual(host._counts["day_tick_errors"], 0)
+
     def test_jobs_kwarg_is_the_one_sources_or_none(self):
         """FACEJOBS1D F2: the service gets the host's one Sources, or None when job_sources.make refused."""
         for refused in (False, True):
@@ -484,6 +518,77 @@ class HostTest(unittest.TestCase):
         self.assertEqual((code, lines[-1]), (0, "stopped"))
         self.assertEqual((seen[0][0], seen[0][1][-1], seen[1]), (2, "start_failure: lock already_running", True))
         self.assertEqual(run_registry.read_all(self.root).records[0].pid, 101)
+
+    def test_stop_gives_the_work_runs_its_remaining_time_and_reports_a_live_watcher(self):
+        given, answers = [], [job_sources.Refused("still_running: r1"), True]
+        host = self.host()[0]
+        self.assertIsNone(host.start())
+        host._work = NS(close_all=lambda timeout: given.append(timeout) or answers.pop(0))
+        self.assertEqual(host.stop(1.0), "still_running")
+        self.assertEqual(host.stop(1.0), "stopped")
+        self.assertTrue(all(0.0 <= t <= 1.0 for t in given) and len(given) == 2, given)
+        self.assertGreater(given[0], 0.0)  # what is left of the stop, not a constant
+
+    def unsaved_host(self, *titles):
+        """A started host whose job journal refused the ends of titles; the disk works again."""
+        host = self.host()[0]
+        self.assertIsNone(host.start())
+        host._jobs._clock = lambda: 1_700_000_000  # the day journal() reads
+        (self.root / "talk" / "state").mkdir()  # the real local service makes it at start; this one is a fake
+        with mock.patch.object(job_day, "_write", side_effect=OSError("disk")):
+            for title in titles:
+                self.end_job(host, title)
+        self.assertEqual(self.journal(), [])
+        return host
+
+    def end_job(self, host, title):
+        job_id = host._jobs.begin("send_to_phone", title, stoppable=True)
+        self.assertIsInstance(job_id, str)
+        self.assertIsNone(host._jobs.end(job_id, True))
+
+    def journal(self):
+        got = job_day.load(self.root / "talk" / "state", 1_700_000_000)
+        self.assertIsInstance(got, list)
+        return [row[:2] for row in got]
+
+    def test_host_stop_writes_the_unsaved_jobs(self):
+        host = self.unsaved_host("ilk", "ikinci")
+        self.assertEqual(host.stop(30.0), "stopped")
+        self.assertEqual(self.journal(), [("ilk", "done"), ("ikinci", "done")])
+
+    def test_neg_host_stop_writes_the_unsaved_jobs_before_it_waits_for_a_sender(self):
+        host, given = self.unsaved_host("ilk"), []
+        self.addCleanup(host.stop, 30.0)  # after a failed assert: before the folder goes
+        self.addCleanup(setattr, host, "_thread", host._thread)
+        host._thread = NS(join=lambda timeout: given.append(self.journal()), is_alive=lambda: True)
+        self.assertEqual(host.stop(30.0), "still_running")
+        self.assertEqual(given, [[("ilk", "done")]])
+
+    def test_neg_host_stop_writes_the_job_its_own_service_stop_ended(self):
+        host = self.unsaved_host()
+        stop = host._service.stop
+
+        def ends_one(*args, **kw):
+            with mock.patch.object(job_day, "_write", side_effect=OSError("disk")):
+                self.end_job(host, "son")
+            return stop(*args, **kw)
+        host._service = NS(stop=ends_one)
+        self.assertEqual(host.stop(30.0), "stopped")
+        self.assertEqual(self.journal(), [("son", "done")])
+
+    def test_neg_host_stop_goes_on_when_the_unsaved_write_raises(self):
+        host, stopped = self.unsaved_host("ilk"), []
+        stop = host._service.stop
+        host._service = NS(stop=lambda *args, **kw: stopped.append(1) or stop(*args, **kw))
+        with mock.patch.object(host._jobs, "write_unsaved", side_effect=RuntimeError("x")) as write:
+            self.assertEqual(host.stop(30.0), "stopped")
+        self.assertEqual((stopped, write.call_count), ([1], 2))
+
+    def test_neg_host_stop_without_job_sources_is_still_a_stop(self):
+        host = self.host()[0]
+        self.assertIsNone(host.start())
+        host._jobs = job_sources.Refused("io")
+        self.assertEqual(host.stop(30.0), "stopped")
 
 
 class Brain:
