@@ -4,7 +4,10 @@
 ``Refusal``; it never opens the ledger. ``main`` (child side) opens the ledger it is given and calls
 ``core.clarify_turn`` unchanged. The brief lives in the ledger, so a crashed child loses one turn, not
 the brief. What the core keeps in memory only (an idea not yet confirmed) and what the ledger cannot
-know (which read-back was really shown) is kept by the parent and sent along with each turn.
+know (which read-back was really shown) is kept by the parent and sent along with each turn. The
+window says what it displayed with ``ContractDialog.shown``: a read-back that was only returned is
+not shown yet, and a "evet" then brings it again. A turn reads its run once and saves only while the
+ledger still stands there: when another writer comes between, the turn fails and nothing is approved.
 
 A typed "evet" stays the read-back approval. For small and medium jobs it comes before the plan
 exists: it approves the example texts, not the check commands. Nothing is wired yet: the caller
@@ -45,7 +48,8 @@ _HASH = re.compile(r"[0-9a-f]{64}", re.ASCII)
 @dataclass(frozen=True)
 class Answer:
     """One answered turn. reply None = ordinary chat, the dialog leaves the message alone.
-    examples and brief_hash are set only while a read-back waits for its "evet"."""
+    examples and brief_hash are set only while a read-back waits for its "evet"; once the window
+    displays such a reply it says so with ``ContractDialog.shown``."""
     reply: str | None
     examples: tuple[clarify.AcceptanceExample, ...] = ()
     brief_hash: str | None = None
@@ -73,12 +77,19 @@ def _request_ok(got):
                  or type(got["seen"]) is str and _HASH.fullmatch(got["seen"]) is not None))
 
 
+def _unique(pairs):
+    got = dict(pairs)
+    if len(got) != len(pairs):
+        raise ValueError("duplicate key")
+    return got
+
+
 def _read_json(path, cap):
-    """The JSON value of a file of at most cap bytes, else None."""
+    """The JSON value of a file of at most cap bytes, else None. A key given twice makes it None."""
     try:
         with open(path, "rb") as f:
             raw = f.read(cap + 1)
-        return json.loads(raw.decode("utf-8")) if len(raw) <= cap else None
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique) if len(raw) <= cap else None
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -166,6 +177,36 @@ def _work(pairs, propose, plan_model, now):
         return "answered", _turn(core, request, propose, plan_model, now())
 
 
+def _pin(core, request):
+    """Read the open run once, for the whole turn. Every save of this core then goes through only while
+    the ledger still stands where it was read or last saved here; otherwise it raises, nothing saved."""
+    memory, seqs = core.memory, {}
+    read, save_new, save_at = memory.work_events, memory.append_work_run, memory.append_work_run_at
+
+    def events(run_id):
+        got = read(run_id)
+        seqs[run_id] = got[-1].seq if got else 0
+        return got
+
+    memory.work_events = events
+    try:
+        active = core._clarify_active(request["conversation_id"], request["boot_id"])
+    finally:
+        memory.work_events = read
+    held = {"active": active, "version": None if active is None else seqs[active[0].run_id]}
+
+    def append_run(run, *, event_kind=None, event_payload=None, prior=None):
+        if held["version"] is None:  # a new run
+            seq = save_new(run, event_kind=event_kind, event_payload=event_payload, prior=prior)
+        else:
+            seq = save_at(run, version=held["version"], event_kind=event_kind, event_payload=event_payload)
+        held.update(version=seq, active=(run, clarify.state_from_dict(event_payload["clarify"])))
+        return seq
+
+    memory.append_work_run = append_run
+    core._clarify_active = lambda *_: held["active"]
+
+
 def _open_state(core, request):
     """(there is a clarify run, its state while it is still being clarified)."""
     # The core's own lookup, so this can never disagree with clarify_turn about which run is open.
@@ -179,6 +220,7 @@ def _open_state(core, request):
 def _turn(core, request, propose, plan_model, at):
     conversation_id, text = request["conversation_id"], request["text"]
     same = {"turn": request["turn"], "boot_id": request["boot_id"], "at": at}
+    _pin(core, request)
     found, state = _open_state(core, request)
     if not found and request["pending"] is not None:
         # The idea waits for its first "evet" in the core's memory only: tell this core about it.
@@ -222,7 +264,7 @@ def _read_report(path):
             clarify.ProjectBrief(), {"acceptance_examples": got["examples"]}).acceptance_examples
     except ValueError:
         return bad
-    if bool(examples) != (brief_hash is not None) or brief_hash is not None and reply is None:
+    if bool(examples) != (brief_hash is not None) or brief_hash is not None and not (reply or "").strip():
         return bad  # a read-back always has text and examples, and only a read-back has examples
     return Answer(reply, tuple(examples), brief_hash)
 
@@ -232,7 +274,8 @@ class ContractDialog:
 
     command is the argv prefix that ends in ``main`` with the real models; the three paths are added
     to it. work_dir takes one private directory per turn, removed when the turn ends. The user's text
-    goes through a file there, never through the command line. One turn at a time."""
+    goes through a file there, never through the command line. One turn at a time. After the window
+    has displayed a read-back it calls ``shown``; without that a "evet" approves nothing."""
 
     def __init__(self, db, work_dir, boot_id, command, *, timeout_s=TIMEOUT_S,
                  launch=owned_process.launch_owned, clock=time.monotonic, sleep=time.sleep):
@@ -241,6 +284,22 @@ class ContractDialog:
         self._lock = threading.Lock()
         self._left = []  # private folders that were still held when their turn ended
         self._kept = {}  # conversation id -> (idea without its first "evet", brief hash last shown)
+        self._offered = {}  # conversation id -> brief hash of the read-back the last answer carried
+
+    def shown(self, conversation_id, brief_hash):
+        """The window displayed the read-back of the last Answer. True, or a Refusal; never raises."""
+        if (not _text_ok(conversation_id, ID_CAP) or type(brief_hash) is not str
+                or not _HASH.fullmatch(brief_hash)):
+            return Refusal("bad_request", "conversation id or brief hash")
+        if not self._lock.acquire(blocking=False):
+            return Refusal("busy", "another turn is running")
+        try:
+            if self._offered.get(conversation_id) != brief_hash:
+                return Refusal("not_offered", "not the read-back of the last answer")
+            self._kept[conversation_id] = None, brief_hash
+            return True
+        finally:
+            self._lock.release()
 
     def turn(self, conversation_id, text, turn):
         """An Answer, or a Refusal; never raises on bad input. turn is the conversation's increasing
@@ -260,9 +319,13 @@ class ContractDialog:
             got = self._run(request)
             if type(got) is Answer:  # after a crash the old values stay: they are what was shown
                 pending = text if got.reply == clarify.CONFIRM_PROMPT else None
+                seen = got.brief_hash if got.brief_hash == request["seen"] else None
                 self._kept.pop(conversation_id, None)
-                if pending is not None or got.brief_hash is not None:
-                    self._kept[conversation_id] = pending, got.brief_hash
+                self._offered.pop(conversation_id, None)
+                if pending is not None or seen is not None:
+                    self._kept[conversation_id] = pending, seen
+                if got.brief_hash is not None:
+                    self._offered[conversation_id] = got.brief_hash
             return got
         except Exception as exc:  # noqa: BLE001 - only the type: the text may carry paths
             return Refusal("failed", type(exc).__name__)

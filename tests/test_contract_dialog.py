@@ -5,12 +5,13 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 from jarvis import clarify, contract_dialog as cd, conversation, owned_process
 from jarvis.memory import SQLiteMemoryStore
-from jarvis.work_ledger import RunState
+from jarvis.work_ledger import EventKind, RunState
 from tests.test_work_clarify_dialog import CONV, IDEA, REST, ROUND1, T0
 from tests.test_work_plan import example
 
@@ -108,12 +109,15 @@ class Case(unittest.TestCase):
             Path(argv[-1]).unlink()
         return self.proc
 
-    def say(self, text, *, turn=None):
+    def say(self, text, *, turn=None, show=True):
+        """One turn. With show the window displays a read-back and says so; without it the display fails."""
         if turn is None:
             self.number += 1
             turn = self.number
         got = self.dialog.turn(CONV, text, turn)
         self.assertEqual(list(self.work.iterdir()), [], "the private folder of the turn stays behind")
+        if show and type(got) is cd.Answer and got.brief_hash is not None:
+            self.assertIs(self.dialog.shown(CONV, got.brief_hash), True)
         return got
 
     def lost(self, text):
@@ -233,6 +237,160 @@ class DialogTests(Case):
         self.assertEqual(self.say("evet"), cd.Answer(
             "Plan hazır (küçük); onaylanan özete bağlı olarak inşa aşamasına geçti."))
         self.assertEqual(self.states(), [RunState.BUILDING])
+
+
+class ShownTests(Case):
+    """PK2DIALOG1: a "evet" counts only for the brief that was really shown."""
+
+    def other_writer(self, platform="Linux"):
+        """A second process saves another read-back of the same run, in the same second."""
+        run, = self.memory.work_runs_open()
+        saved = [json.loads(e.payload_json) for e in self.memory.work_events(run.run_id)]
+        state = clarify.state_from_dict([p for p in saved if "clarify" in p][-1]["clarify"])
+        brief = replace(state.brief, platform=platform)
+        hash_ = clarify.brief_hash(brief)
+        state = replace(state, brief=brief, readback=clarify.ReadBack(hash_, state.readback.shown_turn))
+        self.memory.append_work_run(run, event_kind=EventKind.RUN_STATE, event_payload={
+            "conversation_id": CONV, "clarify": clarify.state_to_dict(state), "from": run.state.value,
+            "to": run.state.value, "boot_id": BOOT}, prior=run)
+        return hash_
+
+    def clarify_turn(self, *, before=lambda: None, after=lambda: None):
+        """The core's turn with another writer right before or right after it."""
+        from jarvis.core import AgentCore
+        real = AgentCore.clarify_turn
+
+        def turn(core, *args, **kw):
+            before()
+            reply = real(core, *args, **kw)
+            after()
+            return reply
+
+        return mock.patch.object(AgentCore, "clarify_turn", turn)
+
+    def not_approved(self):
+        self.assertEqual(self.states(), [RunState.CLARIFYING])
+        self.assertNotIn("plan", self.models.kinds)
+
+    def test_yes_refused_when_brief_changed_between(self):
+        self.to_readback()
+        with self.clarify_turn(before=self.other_writer):
+            got = self.say("evet")
+        self.assertIsInstance(got, cd.Refusal)
+        self.assertEqual(got.code, "failed")
+        self.not_approved()
+        got = self.say("evet")  # the other brief was never shown: it is shown first
+        self.assertIn("Linux", got.reply)
+        self.not_approved()
+        self.assertIn("inşa aşamasına geçti", self.say("evet").reply)
+
+    def test_a_correction_is_refused_when_brief_changed_between(self):
+        self.to_readback()
+        with self.clarify_turn(before=self.other_writer):
+            self.assertEqual(self.say(CORRECTION).code, "failed")
+        self.assertIn("Linux", self.say("evet").reply)  # the other writer's brief is not overwritten
+        self.not_approved()
+
+    def test_reply_and_hash_from_one_read(self):
+        for text in (IDEA, "evet", PART1):
+            self.say(text)
+        others = []
+        with self.clarify_turn(after=lambda: others.append(self.other_writer())):
+            got = self.say(REST_TEXT)
+        self.assertIn("Windows", got.reply)
+        self.assertNotEqual([got.brief_hash], others)
+        got = self.say("evet")
+        self.assertEqual([got.brief_hash], others)
+        self.assertIn("Linux", got.reply)
+        self.not_approved()
+
+    def test_failed_display_is_not_shown(self):
+        for text in (IDEA, "evet", PART1):
+            self.say(text)
+        first = self.say(REST_TEXT, show=False)
+        for _ in range(2):  # however often it fails, a "evet" only brings the read-back again
+            got = self.say("evet", show=False)
+            self.assertEqual((got.reply, got.brief_hash), (first.reply, first.brief_hash))
+            self.not_approved()
+        self.assertIs(self.dialog.shown(CONV, got.brief_hash), True)
+        self.say("evet")
+        self.assertEqual(self.states(), [RunState.BUILDING])
+
+    def test_a_readback_once_shown_stays_shown(self):
+        shown = self.to_readback()
+        self.assertEqual(self.say("evet", turn=self.number, show=False).brief_hash, shown.brief_hash)
+        self.say("evet")
+        self.assertEqual(self.states(), [RunState.BUILDING])
+
+    def test_shown_takes_only_the_last_readback(self):
+        old = self.to_readback()
+        for conversation_id, hash_ in ((CONV, HASH), ("another", old.brief_hash)):
+            self.assertEqual(self.dialog.shown(conversation_id, hash_).code, "not_offered")
+        self.say(CORRECTION)  # the read-back is gone
+        self.assertEqual(self.dialog.shown(CONV, old.brief_hash).code, "not_offered")
+        self.assertEqual(self.dialog._kept, {})
+
+    def test_shown_refuses_odd_input(self):
+        hash_ = self.to_readback().brief_hash
+        kept = dict(self.dialog._kept)
+        deep = []
+        for _ in range(3000):
+            deep = [deep]
+        for odd in (None, b"x", 7, True, [], {}, deep, "", " \n", "\ud800", "c" * (cd.ID_CAP + 1)):
+            with self.subTest(type(odd).__name__):
+                self.assertEqual(self.dialog.shown(odd, hash_).code, "bad_request")
+        for odd in (None, b"x", 7, [], deep, "", hash_[1:], hash_ + "\n", hash_.upper(), "٠" * 64):
+            with self.subTest(type(odd).__name__):
+                self.assertEqual(self.dialog.shown(CONV, odd).code, "bad_request")
+        self.assertEqual(self.dialog._kept, kept)
+
+    def test_shown_during_a_turn_is_busy(self):
+        hash_ = self.to_readback().brief_hash
+        inner = []
+
+        def launch(argv):
+            inner.append(self.dialog.shown(CONV, hash_))
+            return self.launch(argv)
+
+        self.dialog._launch = launch
+        self.say("selam", show=False)
+        self.assertEqual(inner, [cd.Refusal("busy", "another turn is running")])
+        self.assertIsInstance(self.dialog.shown("another", hash_), cd.Refusal)
+        self.assertIsInstance(self.say("selam"), cd.Answer)  # shown gave its lock back
+
+    def report(self, raw):
+        dialog = self.make(launch=lambda argv: Path(argv[-1]).write_bytes(raw) and Proc())
+        return dialog.turn(CONV, "evet", 1)
+
+    def test_empty_reply_refused(self):
+        body = {"end": "answered", "examples": [{"text": "t", "check": "c", "manual": False}], "brief_hash": HASH}
+        for reply in ("", "  \n", "\u2003"):
+            with self.subTest(repr(reply)):
+                got = self.report(json.dumps({**body, "reply": reply}).encode())
+                self.assertIsInstance(got, cd.Refusal)
+                self.assertEqual(got.code, "bad_report")
+
+    def test_duplicate_key_refused(self):
+        report = (b'{"end": "answered", "reply": "r", "brief_hash": "' + HASH.encode()
+                  + b'", "examples": [{"text": "t", "check": "c", "manual": false}]}')
+        self.assertIsInstance(self.report(report), cd.Answer)
+        for name, old, new in (("top", b'"reply": "r"', b'"reply": "x", "reply": "r"'),
+                               ("same value", b'"reply": "r"', b'"reply": "r", "reply": "r"'),
+                               ("escaped", b'"reply": "r"', b'"repl\\u0079": "x", "reply": "r"'),
+                               ("nested", b'"text": "t"', b'"text": "x", "text": "t"')):
+            with self.subTest(name):
+                got = self.report(report.replace(old, new))
+                self.assertIsInstance(got, cd.Refusal)
+                self.assertEqual(got.code, "bad_report")
+        ask, out = self.dir / "request.json", self.dir / "report.json"
+        good = json.dumps({"conversation_id": CONV, "text": "selam", "turn": 1, "boot_id": BOOT,
+                           "pending": None, "seen": None})
+        for raw, end in ((good, "answered"), (good.replace('"turn": 1', '"turn": 2, "turn": 1'), "bad_request")):
+            ask.write_text(raw, "ascii")
+            cd.main(["--db", str(self.db), "--request", str(ask), "--report", str(out)],
+                    propose=self.models.propose, plan_model=self.models.plan, now=lambda: T0)
+            self.assertEqual(json.loads(out.read_bytes())["end"], end)
+            out.unlink()
 
 
 class ParentTests(Case):
