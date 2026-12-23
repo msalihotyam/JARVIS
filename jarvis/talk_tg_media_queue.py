@@ -228,7 +228,7 @@ class MediaQueue:
         self._end = 0  # the file size this object last read or wrote
         self._fresh_line = False  # the file ends mid-line: the next append starts a new one
         self._cut = None  # where an unusable torn tail starts: the next write cuts it off
-        self._try_at = 0  # below this file size a compaction cannot free enough: not tried
+        self._packed = 0  # the size the last compaction pass reached: only what is past it can still be freed
         self._counts = dict.fromkeys(COUNT_KEYS, 0)
         self._broken = None
         with self._lock:
@@ -370,9 +370,10 @@ class MediaQueue:
         if len(data) > MAX_LINE:
             return Refused("too_long")  # a reload would skip it: never write what cannot be read back
         refused = self._append_once(data + b"\n", room)
-        if refused == Refused("file_full"):
+        if refused == Refused("file_full") and self._broken is None:
+            over = self._end + self._fresh_line + len(data) + 1 + room - MAX_FILE  # what the line lacks
             try:
-                if self._compact():
+                if self._compact(over):
                     refused = self._append_once(data + b"\n", room)
             except OSError:
                 return Refused("write_failed")  # the old file stands; the caller may try again
@@ -394,15 +395,15 @@ class MediaQueue:
             except OSError:  # the line is fsynced or rolled back already; the handle is not trusted: refuse until reload
                 self._broken = "write_failed"
 
-    def _compact(self):
-        """Rewrite the file denser: True once replaced, False when too little would be gained.
+    def _compact(self, over):
+        """Rewrite the file denser: True once replaced, False when too little would be gained (over always is enough).
 
         Every line stays, in order; one this reader cannot read is copied byte for byte. OSError leaves the old
         file in place. Runs under the writer lock with no handle open (Windows replaces no open file).
         """
-        if self._end < self._try_at:
+        least = min(MAX_FILE // 64, over)  # near the cap room for the one pending line is worth a rewrite too
+        if self._end - self._packed < least:  # new lines free at most their own size
             return False
-        least = MAX_FILE // 64  # a full rewrite must buy room for many appends, not for one
         path = os.path.realpath(self._path)  # an 8.3 alias would become the new file's name
         tmp = path + ".compact"
         try:
@@ -425,9 +426,10 @@ class MediaQueue:
                         inside = not piece.endswith(b"\n")
                         out.write(kept)
                         written += len(kept)
-                    gain = self._end - written
-                    if gain < least:
-                        self._try_at = self._end + least - gain  # new lines free at most their own size
+                    if read != self._end:  # shortened under the copy, even if it is whole again by now
+                        raise OSError("queue file shrank while read")
+                    if self._end - written < least:
+                        self._packed = written
                         return False
                     out.flush()
                     os.fsync(out.fileno())
@@ -442,7 +444,7 @@ class MediaQueue:
                 except OSError:
                     pass
         _sync_dir(path)
-        self._end, self._try_at = written, written + least
+        self._end = self._packed = written
         return True
 
     def _dense(self, piece):

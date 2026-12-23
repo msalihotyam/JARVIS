@@ -769,7 +769,57 @@ class CrashTest(Base):
             self.assertOldFile(before)
             with mock.patch.object(self.q, "_dense", side_effect=AssertionError("read again")):
                 self.assertRefused(self.q.move(1, "fetching"), "file_full")
-            self.assertEqual(self.q._try_at, len(before) + 1)
+            self.assertEqual(self.q._packed, len(before) - 4)
+
+    def test_gain_that_just_fits_the_pending_line_is_used(self):
+        self.q.put(10, wire.Document(7, 10, 1700000000, "f", None, None, "ş" * 6))  # 24 bytes to gain
+        for uid in range(11, 30):
+            self.q.put(uid, doc())
+        before, line = self.path.read_bytes(), b'{"u":10,"s":"fetching"}\n'
+        self.assertEqual(len(line), 24)
+        with mock.patch.object(mq, "MAX_FILE", len(before) - 1):  # one byte more than there is to gain
+            self.assertGreater(mq.MAX_FILE // 64, 24)
+            self.assertRefused(self.q.move(10, "fetching"), "file_full")
+            self.assertOldFile(before)
+        self.reopen()  # forgets that pass: only the rewrite can tell the queue is packed
+        with mock.patch.object(mq, "MAX_FILE", len(before)):
+            self.assertEqual(self.q.move(10, "fetching").state, "fetching")
+            self.assertEqual(self.path.read_bytes(), before.replace(b"\\u015f", "ş".encode()) + line)
+            with mock.patch.object(self.q, "_opened", side_effect=[self.q._opened(True)]):  # packed: not read again
+                self.assertRefused(self.q.move(10, "failed", reason="gone"), "file_full")
+
+    def test_needed_gain_counts_the_new_line_start_and_the_reserve(self):
+        self.q.put(10, wire.Document(7, 10, 1700000000, "f", None, None, "ş" * 6))  # 24 bytes to gain
+        for uid in range(11, 30):
+            self.q.put(uid, doc())
+        whole = self.path.read_bytes()
+        put = len(whole.splitlines(True)[-1]) + 21 * mq._RESERVE  # entry 30's line, room for all 21 to finish
+        for before, need, act in ((whole[:-1], 25, lambda: self.q.move(10, "fetching")),  # its 24 and a newline first
+                                  (whole, put, lambda: self.q.put(30, doc()))):
+            self.path.write_bytes(before)
+            self.reopen()
+            with self.subTest(need), mock.patch.object(mq, "MAX_FILE", len(before) + need - 25):  # one byte short
+                self.assertRefused(act(), "file_full")
+                self.assertOldFile(before)
+                mq.MAX_FILE += 1
+                self.assertIsInstance(act(), mq.Entry)
+
+    def test_nothing_is_rewritten_after_a_close_error(self):
+        before, opened = self.grown(), self.q._opened
+
+        def opened_bad(write):
+            f, st = opened(write)
+            real = f.close
+
+            def close():
+                real()
+                raise OSError("close")
+            f.close = close
+            return f, st
+        with mock.patch.object(self.q, "_opened", opened_bad):
+            self.assertRefused(self.q.move(3, "fetching"), "file_full")
+        self.assertOldFile(before)
+        self.assertRefused(self.q.move(3, "fetching"), "write_failed")  # until a reload
 
     def test_compaction_copies_what_it_cannot_read_byte_for_byte(self):
         esc = b"\\u015f"
@@ -823,6 +873,55 @@ class CrashTest(Base):
                 self.assertRefused(self.q.move(3, "fetching"), "write_failed")
             self.assertOldFile(left)
             cut()
+
+    def test_short_read_during_compaction_is_not_replaced(self):
+        before = self.grown()
+        held, opened = self.entries(), self.q._opened
+        for size in (0, before.index(b"\n") + 1, len(before) // 2, len(before) - 1):  # none, one line, mid-line, no last newline
+            def opened_short(write, size=size):
+                f, st = opened(write)
+                if not write:
+                    os.truncate(self.path, size)
+                    real = f.readline
+
+                    def readline(cap):
+                        got = real(cap)
+                        if not got:  # read to its end: whole again before anything looks at its size
+                            self.path.write_bytes(before)
+                        return got
+                    f.readline = readline
+                return f, st
+            with self.subTest(size), mock.patch.object(self.q, "_opened", opened_short):
+                self.assertRefused(self.q.move(3, "fetching"), "write_failed")
+            self.assertOldFile(before)
+        self.assertEqual(self.entries(), held)
+        self.assertEqual(self.q.move(3, "fetching").state, "fetching")  # the whole file is compacted as usual
+        self.assertLess(self.path.stat().st_size, len(before))
+
+    def test_compaction_never_writes_into_a_copy_it_did_not_make(self):
+        before = self.grown()
+        victim, tmp, real = self.state.parent / "victim", str(self.path) + ".compact", os.unlink
+        victim.write_bytes(b"not ours")
+
+        def plant(path, *a, **k):  # another name of a foreign file lands right after the leftover check
+            try:
+                real(path, *a, **k)
+            finally:
+                os.link(victim, tmp)
+        with mock.patch.object(mq.os, "unlink", plant):
+            self.assertRefused(self.q.move(3, "fetching"), "write_failed")
+        self.assertEqual((victim.read_bytes(), self.path.read_bytes()), (b"not ours", before))
+        self.assertEqual(self.q.move(3, "fetching").state, "fetching")  # that name is removed, the foreign file stays
+        self.assertEqual(victim.read_bytes(), b"not ours")
+        self.assertFalse(os.path.exists(tmp))
+
+    def test_compaction_through_an_alias_keeps_the_file_name(self):
+        before = self.grown()
+        if os.name == "nt":  # another case is an alias there, as an 8.3 short name is; elsewhere it is another file
+            self.reopen(self.path.with_name(self.path.name.upper()))
+        self.assertEqual(self.q.move(3, "fetching").state, "fetching")
+        self.assertLess(self.path.stat().st_size, len(before))
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), [mq.QUEUE_NAME, mq.QUEUE_NAME + ".lock"])
 
     def test_same_size_file_put_in_its_place_is_not_replaced(self):
         before = self.grown()
