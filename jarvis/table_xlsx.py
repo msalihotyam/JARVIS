@@ -21,6 +21,7 @@ MAX_ROWS = 1_000  # the head counts as a row
 MAX_COLS = 100
 MAX_CELLS = 50_000
 MAX_CELL_UNITS = 32_767  # Excel's own limit, in UTF-16 units
+MAX_CELL_LINE_FEEDS = 253  # Excel's own limit
 MAX_TOTAL_CHARS = 1_000_000
 
 MAX_WIDTH = 60
@@ -73,10 +74,8 @@ def table_bytes(head: object, rows: object) -> bytes | Refused:
     table has none), `rows` a list of such lists. Never raises on bad input."""
     if type(head) not in (list, tuple) or type(rows) not in (list, tuple):
         return Refused("bad_table")
-    if len(rows) + bool(head) > MAX_ROWS:
-        return Refused("too_many_rows")
-    table = [head, *rows] if head else list(rows)
-    refused = _check(table)
+    table = _copied(head, rows)
+    refused = table if type(table) is Refused else _check(table)
     if refused is not None:
         return refused
     lines = [[text.replace("\r\n", "\n").replace("\r", "\n") for text in row]
@@ -84,16 +83,30 @@ def table_bytes(head: object, rows: object) -> bytes | Refused:
     return _pack(_sheet(lines))
 
 
-def _check(table: list) -> Refused | None:
+def _copied(head: list | tuple, rows: list | tuple) -> list | Refused:
+    """The head and the rows as own lists. Each list of the caller is read
+    once, one entry past its cap at most, and only the copy is checked: a
+    change made meanwhile cannot get past a check."""
+    head = head[:MAX_COLS + 1]
+    source = [*([head] if head else []), *rows[:MAX_ROWS + 1]]
+    if len(source) > MAX_ROWS:
+        return Refused("too_many_rows")
+    table = []
     cells = 0
-    for row in table:
+    for row in source:
         if type(row) not in (list, tuple):
             return Refused("bad_table")
-        if len(row) > MAX_COLS:
+        copy = row[:MAX_COLS + 1]
+        if len(copy) > MAX_COLS:
             return Refused("too_many_columns")
-        cells += len(row)
+        cells += len(copy)
         if cells > MAX_CELLS:
             return Refused("too_many_cells")
+        table.append(copy)
+    return table
+
+
+def _check(table: list) -> Refused | None:
     chars = 0
     for row in table:
         for text in row:
@@ -106,6 +119,10 @@ def _check(table: list) -> Refused | None:
                 return Refused("bad_text")
             if len(text.encode("utf-16-le")) // 2 > MAX_CELL_UNITS:
                 return Refused("cell_too_long")
+            # CR LF is one line end; each line end becomes one line feed.
+            if (text.count("\n") + text.count("\r") - text.count("\r\n")
+                    > MAX_CELL_LINE_FEEDS):
+                return Refused("too_many_line_feeds")
     return None if chars else Refused("empty_table")
 
 

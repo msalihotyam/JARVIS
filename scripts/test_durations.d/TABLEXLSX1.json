@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_table_xlsx.FileTests": 3.0, "tests.test_table_xlsx.RefusalTests": 1.0}}
+{"version": 1, "classes": {"tests.test_table_xlsx.FileTests": 4.0, "tests.test_table_xlsx.RefusalTests": 0.1}}
