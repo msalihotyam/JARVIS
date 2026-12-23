@@ -2,7 +2,8 @@
 never overwritten; a schema-10 database opens; every state file here reads back what it wrote.
 
 Three behaviours count as "refused, not overwritten", one per kind of file:
-- one-document files: the reader and the writer both answer a typed refusal and the bytes stay the same;
+- one-document files: the reader and the writer both answer a typed refusal and the bytes stay the same (the
+  Telegram offset is held back by its inbox only: its bare writer replaces any file, see the F4 test);
 - append-only logs: the unknown line is skipped and counted, and later writes only add behind the old bytes;
 - the PC conversation: the unreadable file is moved aside byte for byte and the person is told its name.
 Temp folders only, injected clocks, no network.
@@ -39,12 +40,12 @@ class Clock:
 class Client:
     """A Telegram client that only counts its calls: nothing here reaches a network."""
 
-    def __init__(self):
-        self.calls = []
+    def __init__(self, updates=()):
+        self.calls, self.updates = [], updates
 
     def call(self, *args, **kwargs):
         self.calls.append((args, kwargs))
-        return telegram_client.Ok([])
+        return telegram_client.Ok(list(self.updates))
 
 
 def dump(doc):
@@ -65,9 +66,26 @@ def both(raw):
     return {"version 2": with_version_2(raw), "new key": with_new_key(raw)}
 
 
+def temp_folders():
+    """Where a test folder may go: the usual TEMP first, then folders whose names hold no user name."""
+    if os.name != "nt":
+        return tempfile.gettempdir(), "/tmp"
+    return tempfile.gettempdir(), os.environ.get("PUBLIC", "C:\\Users\\Public"), os.environ.get("SystemDrive", "C:") + "\\"
+
+
+def plain_temp(folders):
+    """A temp folder in the first of folders where talk_home takes a talk root (plain ASCII, no protected name)."""
+    for folder in folders:
+        tmp = tempfile.TemporaryDirectory(dir=folder)
+        if isinstance(talk_home.layout(os.path.join(os.path.realpath(tmp.name), "app1", "talk")), talk_home.Layout):
+            return tmp
+        tmp.cleanup()
+    raise RuntimeError("no plain ASCII temp folder for the talk root")
+
+
 class AppStateBackTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = plain_temp(temp_folders())
         self.addCleanup(tmp.cleanup)
         self.tmp = pathlib.Path(os.path.realpath(tmp.name))
         self.made = 0
@@ -316,6 +334,76 @@ class AppStateBackTest(unittest.TestCase):
             store.append(role="user", kind="user", text="merhaba")
             again, told = conversation.ConversationStore.open(path)
             self.assertEqual((again.state, told), (store.state, ""))
+
+    # POLT2: the values themselves after going back, one test per item of CDX-E7STATE1.
+
+    def test_talk_root_is_built_in_a_plain_ascii_temp_folder(self):  # F2
+        odd, plain = self.tmp / "ge\u00e7ici", self.tmp / "plain"
+        odd.mkdir()
+        plain.mkdir()
+        with plain_temp((str(odd), str(plain))) as made:
+            self.assertEqual(pathlib.Path(os.path.realpath(made)).parent, plain)
+        with self.assertRaisesRegex(RuntimeError, "no plain ASCII temp folder"):
+            plain_temp((str(odd),))
+        self.assertEqual(list(odd.iterdir()), [])  # a folder that does not fit is not left behind
+
+    def test_paired_key_still_opens_after_going_back(self):  # F3
+        root = self.root()
+        reg = devices.Registry(root)
+        paired = reg.pair(reg.issue_code(1000.0), "phone", 1001.0)
+        self.assertIsInstance(paired, devices.Paired)
+        self.assertEqual(devices.Registry(root).check(paired.key, 1002.0), paired.device.id)
+
+    def test_finding_bare_offset_writer_replaces_a_newer_file(self):  # F4, a finding: see build/reports/POLT2.md
+        path, forms, _ = self.offset(self.root())
+        for label, newer in forms.items():
+            with self.subTest(form=label):
+                path.write_bytes(newer)
+                client = Client([{"update_id": 41, "poll": {}}])  # an inbox that read on would store 42
+                with contextlib.closing(talk_tg_wire.OffsetFile(path)) as store:
+                    box = talk_tg_in.TgInbox(client, store, CHAT, Clock(), enabled=True, results=(
+                        telegram_client.Ok, telegram_client.Refused, telegram_client.Failed))
+                    self.assertEqual((box.take(4), box.ack(41)), ([], False))
+                    self.assertEqual(path.read_bytes(), newer)  # the inbox, take and ack, leaves the newer file alone
+                    # The writer itself does not look first. When it learns to refuse, turn these two lines around.
+                    self.assertIs(store.save(telegram_offset.dump_state(42)), True)
+                    self.assertEqual(telegram_offset.load_state(store.load()), 42)
+
+    def test_media_queue_refuses_the_newer_id(self):  # F5
+        path, open_queue, write, _, _, _ = self.media_queue(self.root())
+        self.close_after(open_queue(), lambda log: write(log, 1))
+        line = json.loads(path.read_bytes().splitlines()[0].replace(b"1", b"9"))
+        got = []
+        for label, extra, want in (("known form", {}, talk_tg_media_queue.Entry),
+                                   ("newer form", {"added_later": True}, talk_tg_media_queue.Refused)):
+            with self.subTest(form=label):  # the known form shows that id 9 is refused for the new key alone
+                path.write_bytes(dump({**line, **extra}) + b"\n")
+                self.close_after(open_queue(), lambda log: got.append(log.get(9)))
+                self.assertIsInstance(got[-1], want)
+        self.assertEqual(got[-1], talk_tg_media_queue.Refused("unknown"))
+
+    def test_newer_conversation_put_under_an_open_store_is_set_aside(self):  # F7: the branch in flush()
+        path = self.root() / "conversation.json"
+        store, _ = conversation.ConversationStore.open(path)
+        store.append(role="user", kind="user", text="merhaba")
+        body = {"version": 2, "state": json.loads(path.read_bytes())["state"]}
+        newer = dump({**body, "integrity": conversation._integrity(body)})
+        path.write_bytes(newer)
+        store.append(role="user", kind="user", text="yeni")
+        self.assertEqual([k.read_bytes() for k in path.parent.glob("conversation.corrupt-*.json")], [newer])
+        self.assertIn("unknown conversation schema version", store.diagnostic)
+        self.assertEqual([t.text for t in conversation.read_verified(path)[0].turns], ["merhaba", "yeni"])
+
+    def test_topic_binding_survives(self):  # F8
+        again = talk_topics.open_store(self.topics(self.root())[0])
+        self.assertEqual(again.topic_of(TURN), "Ev")
+
+    def test_appended_turn_is_in_the_reopened_conversation(self):  # F9
+        path = self.root() / "conversation.json"
+        store, _ = conversation.ConversationStore.open(path)
+        store.append(role="user", kind="user", text="merhaba")
+        again, _ = conversation.ConversationStore.open(path)
+        self.assertEqual([(t.role, t.kind, t.text) for t in again.state.turns], [("user", "user", "merhaba")])
 
 
 if __name__ == "__main__":
