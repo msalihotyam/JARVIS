@@ -209,7 +209,10 @@ def _held(requests):
 
 def _copy(line, run):
     """BRAINOUTCHIP1: a clean reply gains one last line naming the written files; a held reply, a flagged
-    names line or one the outbound guard refuses leaves the reply's own copy unchanged."""
+    names line or one the outbound guard refuses leaves the reply's own copy unchanged.
+
+    PPTG1: only the first line of a failed reply's word is checked against _WORDS, because its one producer
+    (LocalService.fail_word_for) puts nothing but its fixed retry line after it."""
     text = _FIXED.get(line.kind, line.text)
     if line.kind == "failed" and callable(run.words):  # FAILSHOW1: the window's short word for the kept code
         word = _call(lambda: run.words(line.key))

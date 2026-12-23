@@ -1,6 +1,7 @@
 """TALKDLV1: Telegram text out sends the phone copy of each reply at most once (fake ports only)."""
 
 import ast
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -461,6 +462,18 @@ class KnownWordTest(unittest.TestCase):
             with self.subTest(code=code):
                 text = local_service.fail_text(code)
                 self.assertEqual(self.sent(text), [text])
+
+    def test_fail_word_for_hands_out_only_the_pinned_texts(self):
+        """The second line is not checked on the way out, so every text the producer can give is pinned here."""
+        hint = "\nYüksek çabayla denenebilir."
+        pinned = {"meşgul", "beyin hatası", "Dora kapısı", "çok adım sürdü, sonuç çıkmadı", "tur bütçesi doldu",
+                  "bilinmeyen hata", "zaman aşımı" + hint, "boş yanıt" + hint, "okunamadı" + hint}
+        codes = {*local_service.FAIL_WORDS, *local_service.QUALITY_CODES, "no-such-code", None, 7}
+        ask = local_service.LocalService.fail_word_for
+        got = {ask(types.SimpleNamespace(_fail_codes={"in:pc:x": code}), "reply:x") for code in codes}
+        got |= {ask(types.SimpleNamespace(_fail_codes={}), key) for key in ("reply:x", "x", None)}
+        self.assertEqual(got, pinned)
+        self.assertIn("fail_word_for", out._copy.__doc__)  # the check names the producer it relies on
 
     def test_resend_passes_words(self):
         def again(**kw):
