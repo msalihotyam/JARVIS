@@ -292,6 +292,65 @@ class ParentTest(_Base):
         self.assertEqual(self.open(os.path.join(self.dir, "none", "sub", "cards.jsonl")).cards, {})
 
     @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_junction_with_an_odd_name_is_not_followed(self):
+        """lstat of such a folder looks at another name and finds nothing, the open goes through it."""
+        self.make(self.open())
+        before = self.data()
+
+        def check(name):
+            link = os.path.join(self.dir, name)
+            self.junction(self.folder, "\\\\?\\" + link)
+            for folder in (link, "\\\\?\\" + link, link.replace("\\", "/")):
+                self.assert_refused("not_plain_file", os.path.join(folder, "cards.jsonl"))
+                self.assert_refused("not_plain_file", os.path.join(folder, "new.jsonl"))
+                self.assertEqual(cs._CardFile(os.path.join(folder, "new.jsonl")).save(b"x\n", 0),
+                                 cs.Refused("not_plain_file"))
+                self.assertEqual(cs._CardFile(os.path.join(folder, "cards.jsonl")).save(b"x\n", len(before)),
+                                 cs.Refused("not_plain_file"))
+
+        each(self, ["name ", "two  ", "dot.", "dot.. ", "nul", "CON", "aux.d"], check)
+        self.assertEqual(os.listdir(self.folder), ["cards.jsonl"])
+        self.assertEqual(self.data(), before)
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_relative_path_below_a_junction_with_an_odd_name_is_refused(self):
+        os.mkdir(os.path.join(self.folder, "sub"))
+
+        def check(name):
+            link = os.path.join(self.dir, name)
+            self.junction(self.folder, "\\\\?\\" + link)
+            with contextlib.chdir(os.path.join(link, "sub")):
+                for path in ("cards.jsonl", os.path.splitdrive(link)[0] + "cards.jsonl"):
+                    self.assert_refused("not_plain_file", path)
+                    self.assertEqual(cs._CardFile(path).save(b"x\n", 0), cs.Refused("not_plain_file"))
+
+        each(self, ["name ", "nul"], check)
+        self.assertEqual(os.listdir(os.path.join(self.folder, "sub")), [])
+
+    def test_odd_name_anywhere_in_the_path_is_refused(self):
+        names = ["name ", "name.", "a. .", " ", ".", "..", "...", "nul", "Nul.txt", "nul .txt", "nul:s", "name :s",
+                 "CON", "prn", "aux", "com0", "COM1", "com\u00b9", "lpt9", "lpt\u00b3.a.b", "CONIN$", "conout$", "clock$"]
+
+        def check(name):
+            for path in (os.path.join(self.folder, name, "cards.jsonl"), os.path.join(self.folder, name),
+                         os.path.join(self.folder, name, "sub", "cards.jsonl"), name, "C:" + name):
+                self.assert_refused("not_plain_file", path)
+                self.assertEqual(cs._CardFile(path).save(b"x\n", 0), cs.Refused("not_plain_file"))
+
+        each(self, names, check)
+        self.assertEqual(os.listdir(self.folder), [])
+
+    def test_name_that_only_looks_odd_still_opens(self):
+        def check(name):
+            folder = os.path.join(self.folder, name)
+            os.mkdir(folder)
+            for path in [os.path.join(folder, name)] + ["\\\\?\\" + os.path.join(folder, "ext")] * (os.name == "nt"):
+                card = self.make(self.open(path))
+                self.assertEqual(self.open(path).cards, {card.card_id: card})
+
+        each(self, ["a b.c", " lead", ".hidden", "null", "console", "com10", "com", "x.nul", "nul_", "conin"], check)
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
     def test_parent_turned_junction_refuses_an_open_store(self):
         store = self.open()
         card = self.make(store)

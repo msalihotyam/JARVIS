@@ -4,7 +4,9 @@ One ASCII JSON object per line, each a talk_card log record ("created" or "tap":
 card id, digest, expiry, single-use status). Lines are only ever appended; an
 existing record is never rewritten. open_store() reads the file back (a plain
 file only: no symlink, junction, hard link or folder, and no symlink or junction
-among the folders above it, looked at again once the file is open; at most MAX_BYTES; whole printable-ASCII lines, no duplicate key, no NaN) and rebuilds the cards with
+among the folders above it, looked at again once the file is open; no name in the
+path that ends in a space or a dot or is a Windows device name; at most MAX_BYTES;
+whole printable-ASCII lines, no duplicate key, no NaN) and rebuilds the cards with
 talk_card.rebuild(); anything else fails closed: a Refused and no cards.
 
 Every change goes through one funnel (CardStore._apply): reread and rebuild the
@@ -29,6 +31,9 @@ from jarvis import talk_card
 MAX_BYTES = 1024 * 1024
 _LINES = re.compile(rb"(?:[\x20-\x7e]+\n)*")
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+# a name Windows reads in one way at the end of a path and in another in the middle of it
+_ODD_NAME = re.compile(r".*[ .]|(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3])(?: *\..*)?",
+                       re.IGNORECASE | re.DOTALL)
 _FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
 # shortcut: one lock per process; the service is the only writer process, a second one is out of design
 _LOCK = threading.Lock()
@@ -180,8 +185,13 @@ def _refused(reason):
 
 
 def _linked_parent(path):
-    """True when a folder above path is a symlink or junction, or cannot be looked at (a missing one is neither)."""
-    path = os.path.abspath(path)
+    """True when a folder above path is a symlink or junction, or cannot be looked at (a missing one is neither).
+
+    Also True for a path with an odd name in it: lstat would look at another folder than the open goes through.
+    """
+    given, path = path, os.path.abspath(path)
+    if _odd_name(given) or _odd_name(path):  # as given, and with the current folder
+        return True
     while (folder := os.path.dirname(path)) != path:
         path = folder
         try:
@@ -193,6 +203,10 @@ def _linked_parent(path):
         if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE:
             return True
     return False
+
+
+def _odd_name(path):
+    return any(_ODD_NAME.fullmatch(name) for name in re.split(r"[\\/:]", path))
 
 
 def _in_place(path, fd):
