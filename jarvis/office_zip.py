@@ -13,12 +13,13 @@ size, and every XML part is parsed with expat, which stops at a DOCTYPE.
 Refused on purpose, even when the file is harmless: every external target (web
 links included), every embedded object (the workbook behind a chart included),
 macros, signatures and encryption. Field codes and mail-merge settings inside
-the document text are NOT judged here.
+the document text are NOT judged here, nor are links inside an SVG part.
 """
 from __future__ import annotations
 
 import posixpath
 import re
+import string
 import struct
 import zlib
 from collections.abc import Callable
@@ -33,6 +34,8 @@ MAX_MANIFEST = 1024 * 1024     # [Content_Types].xml and each .rels part
 MAX_ELEMENTS = 2_000_000       # over all XML parts of one file
 MAX_ATTRIBUTES = 256           # of one element, namespace declarations included
 MAX_DEPTH = 200
+MAX_TAG = 1024 * 1024          # of one unfinished tag, comment or instruction
+_CHUNK = 64 * 1024             # fed to expat at once, so MAX_TAG is overrun by less than this
 
 _OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ZIP = b"PK\x03\x04"
@@ -40,6 +43,7 @@ _END = struct.Struct("<4s4H2LH")
 _CENTRAL = struct.Struct("<4s4x2H4x3L4H6xL")
 _LOCAL = struct.Struct("<4s2x2H4x3L2H")
 _ENCRYPTED = 0x2041            # traditional, strong, masked headers
+_FIELD = struct.Struct("<2H")   # head of one record in an extra field
 _FLAGS = 0x080E                # deflate level, data descriptor, UTF-8 name
 _DESCRIPTOR = 0x0008
 _REAL_NAMES = (0x0001, 0x7075)  # zip64 sizes, a second (Unicode) name
@@ -70,6 +74,9 @@ _MARKS = {
     "embedded": ("/embeddings/", "oleobject", "activex", "afchunk"),
 }
 _EMBEDDED_ENDS = ("/package", "/control")
+# A target that leaves the file, or that a lenient URL reader could take for one:
+# control characters are dropped by such readers, escapes are decoded.
+_AWAY = re.compile(r"//|[^!-~]|.*(?:[\x00-\x1f\x7f:\\]|%(?:2[fF]|3[aA]|5[cC]))", re.S)
 
 
 @dataclass(frozen=True)
@@ -164,8 +171,13 @@ def _screen(text: str) -> None:
     for reason, marks in _MARKS.items():
         if any(mark in lower for mark in marks):
             raise _No(reason)
-    if lower.endswith(_EMBEDDED_ENDS):
+    if _bare(lower).endswith(_EMBEDDED_ENDS):
         raise _No("embedded")
+
+
+def _bare(kind: str) -> str:
+    """A type without the space, slash or hash that some readers ignore."""
+    return kind.strip().rstrip("/#" + string.whitespace)
 
 
 # --- the archive ------------------------------------------------------------
@@ -198,7 +210,7 @@ def _members(raw: bytes) -> list[_Member]:
         if name.casefold() in seen:
             raise _No("duplicate")
         seen.add(name.casefold())
-        _extra(raw[pos + nlen:pos + nlen + xlen])
+        _extra(raw, pos + nlen, pos + nlen + xlen)
         pos += nlen + xlen + clen
         total += usize
         if total > MAX_UNZIPPED:
@@ -219,19 +231,20 @@ def _name(raw: bytes) -> str:
     return name
 
 
-def _extra(extra: bytes) -> None:
+def _extra(raw: bytes, at: int, stop: int) -> None:
     """Refuse an extra field that is broken or gives the entry other values."""
-    while extra:
-        ident, size = struct.unpack_from("<2H", extra)
-        if ident in _REAL_NAMES or 4 + size > len(extra):
+    while at < stop:
+        ident, size = _FIELD.unpack_from(raw, at)
+        at += _FIELD.size + size
+        if ident in _REAL_NAMES or at > stop:
             raise _No("not_office:zip")
-        extra = extra[4 + size:]
 
 
 def _starts(raw: bytes, members: list[_Member]) -> dict[str, int]:
     """Where each member's data begins; headers must agree, bytes not be shared."""
     starts: dict[str, int] = {}
     spans: list[tuple[int, int]] = []
+    extras: list[tuple[int, int]] = []
     for m in members:
         sig, flags, method, crc, csize, usize, nlen, xlen = _LOCAL.unpack_from(raw, m.at)
         body = m.at + _LOCAL.size
@@ -242,6 +255,7 @@ def _starts(raw: bytes, members: list[_Member]) -> dict[str, int]:
         if (crc, csize, usize) != sizes and not (late and (crc, csize, usize) == (0, 0, 0)):
             raise _No("not_office:zip")
         starts[m.name] = body + nlen + xlen
+        extras.append((body + nlen, starts[m.name]))
         stop = starts[m.name] + m.csize
         if late:
             bare = struct.pack("<3L", *sizes)
@@ -257,6 +271,8 @@ def _starts(raw: bytes, members: list[_Member]) -> dict[str, int]:
     for (_, stop), (after, _) in zip(spans, spans[1:] + [(directory, directory)]):
         if stop > after:
             raise _No("not_office:zip")
+    for at, stop in extras:  # only now: no two share bytes, so the walk is bounded by the file
+        _extra(raw, at, stop)
     return starts
 
 
@@ -309,7 +325,12 @@ def _xml(data: bytes, left: list[int], on_start: _Start | None = None) -> None:
     parser.StartDoctypeDeclHandler = doctype
     parser.StartElementHandler = start
     parser.EndElementHandler = stop
-    parser.Parse(data, True)
+    parser.SetReparseDeferralEnabled(False)  # else CurrentByteIndex lags; MAX_TAG bounds the rescans
+    for at in range(0, len(data), _CHUNK):
+        parser.Parse(data[at:at + _CHUNK], False)
+        if min(at + _CHUNK, len(data)) - parser.CurrentByteIndex > MAX_TAG:
+            raise _No("too_large:xml")
+    parser.Parse(b"", True)
 
 
 def _rows(data: bytes, root: str, left: list[int]) -> list[tuple[str, dict[str, str]]]:
@@ -338,6 +359,8 @@ def _content_types(data: bytes, left: list[int]) -> dict[str, str]:
     types: dict[str, str] = {}
     for tag, row in _rows(data, "Types", left):
         kind = row["ContentType"].casefold()
+        if not kind.strip():  # would fall back to the Default, or name no type at all
+            raise _No("not_office:types")
         _screen(kind)
         key = "." + row["Extension"] if tag == "Default" else row["PartName"]
         if key.casefold() in types:
@@ -359,11 +382,9 @@ def _relationships(data: bytes, left: list[int]) -> list[str]:
     mains: list[str] = []
     for _, row in _rows(data, "Relationships", left):
         _screen(row["Type"])
-        target = row["Target"].strip()
-        if row["TargetMode"] != "Internal":
+        target = row["Target"].strip(" ")
+        if row["TargetMode"] != "Internal" or _AWAY.match(target):
             raise _No("external")
-        if ":" in target or "\\" in target or target.startswith("//"):
-            raise _No("external")
-        if row["Type"] == _MAIN_REL:
+        if _bare(row["Type"]) == _MAIN_REL:
             mains.append(target)
     return mains

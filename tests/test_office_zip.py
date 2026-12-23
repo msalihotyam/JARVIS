@@ -58,9 +58,9 @@ def pack(*members: dict, **end) -> bytes:
             packed = body
         crc, usize = m.get("crc", zlib.crc32(body)), m.get("usize", len(body))
         sizes = m.get("local", (crc, len(packed), usize))
-        at = m.get("at", len(out))
+        at, lextra = m.get("at", len(out)), m.get("lextra", b"")
         out += struct.pack("<4s5H3L2H", b"PK\x03\x04", 20, m.get("lflags", flags), m.get("lmethod", method),
-                           0, 0, *sizes, len(nb), 0) + m.get("lname", nb) + packed + m.get("desc", b"")
+                           0, 0, *sizes, len(nb), m.get("lxlen", len(lextra))) + m.get("lname", nb) + lextra + packed + m.get("desc", b"")
         extra, note = m.get("extra", b""), m.get("note", b"")
         central += struct.pack("<4s6H3L5H2L", m.get("sig", b"PK\x01\x02"), 20, 20, flags, method, 0, 0, crc,
                                len(packed), usize, len(nb), len(extra), len(note), m.get("disk", 0), 0, 0,
@@ -164,6 +164,29 @@ class ContractTests(Gate):
                 self.refused("external", docx(links=rels(rel("hyperlink", target, extra))))
         self.refused("external", docx(root=rels(rel("officeDocument", "word/document.xml", ' TargetMode="External"'))))
 
+    def test_internal_target_that_a_lenient_reader_takes_outside(self):
+        for target in ("/&#9;/host/x", "&#9;//host/x", "/&#10;/host/x", "/&#13;/host/x", "x&#9;.png", "/&#127;/host/x",
+                       "%2F%2Fhost/x", "%2f/host/x", "/%2Fhost/x", "file%3A//x", "http%3a%2f%2fhost", "%5C%5chost/x",
+                       "\u200b//host/x", "\ufeff//host/x", "\u00a0//host/x", "\u3000//host/x", " \u200b//host/x",
+                       "\u015f.png"):
+            with self.subTest(target=target):
+                self.refused("external", docx(links=rels(rel("image", target))))
+        for target in ("media/image1.png", " media/image1.png ", "/word/media/image1.png", "media/a%20b.png",
+                       "media/\u015f.png", "../x.png", "#bookmark", ""):
+            with self.subTest(target=target):
+                self.assertEqual(check(docx(links=rels(rel("image", target))), "a.docx"), "docx")
+
+    def test_relationship_type_with_an_ignored_ending(self):
+        for kind in ("package", "control", "Package"):
+            for end in ("/", " ", "#", "//", "/#", "/ ", " /", "&#9;", "\u00a0"):
+                with self.subTest(kind=kind, end=end):
+                    self.refused("embedded", docx(links=rels(rel(kind + end, "x.png"))))
+        self.refused("signed", docx(links=rels(rel("_xmlsignatures/", "x.png"))))
+        self.assertEqual(check(docx(links=rels(rel("packages", "x.png"))), "a.docx"), "docx")
+        main = rel("officeDocument", "word/document.xml")
+        for end in ("/", " ", "#"):  # still a second main part
+            self.refused("not_office:main", docx(root=rels(main, rel("officeDocument" + end, "word/document.xml"))))
+
     def test_encryption(self):
         self.refused("encrypted", OLE + bytes(600) + "EncryptedPackage".encode("utf-16-le"))
         for bit in (0x1, 0x40, 0x2000):
@@ -261,11 +284,43 @@ class ArchiveTests(Gate):
                 self.bad(docx(member("word/x.xml", **lie)))
 
     def test_extra_field(self):
-        for extra in (b"\1\0\0\0", b"\x75\x70\0\0", b"\x20\xa2\5\0abc", b"\x20\xa2\0"):
-            with self.subTest(extra=extra):
-                self.bad(docx(member("word/x.xml", extra=extra)))
-        fine = docx(member("word/x.xml", extra=b"\x20\xa2\3\0abc"))
-        self.assertEqual(check(fine, "a.docx"), "docx")
+        one = b"\x20\xa2\3\0abc"
+        for side in ("extra", "lextra"):
+            for extra in (b"\1\0\0\0", b"\x75\x70\0\0", b"\x20\xa2\5\0abc", b"\x20\xa2\0", one + b"\1\0\0\0",
+                          one + b"\x75\x70\1\0a", one + b"\0", one + b"\x20\xa2\4\0abc"):
+                with self.subTest(side=side, extra=extra):
+                    self.bad(docx(member("word/x.xml", **{side: extra})))
+            for extra in (one, one + one, bytes(4), one + bytes(8)):
+                with self.subTest(side=side, extra=extra):
+                    self.assertEqual(check(docx(member("word/x.xml", **{side: extra})), "a.docx"), "docx")
+
+    def test_extra_field_is_walked_without_copies(self):
+        class Watched(bytes):
+            copies = 0
+
+            def __getitem__(self, key):
+                Watched.copies += 1
+                return super().__getitem__(key)
+
+        office_zip._extra(Watched(65532), 0, 65532)
+        self.assertEqual(Watched.copies, 0)
+
+    def walked(self, raw: bytes) -> tuple[object, int]:
+        field = mock.Mock(size=4)
+        field.unpack_from.side_effect = struct.Struct("<2H").unpack_from
+        with mock.patch.object(office_zip, "_FIELD", field):
+            return check(raw, "a.docx"), field.unpack_from.call_count
+
+    def test_extra_field_costs_one_step_for_each_record(self):
+        for side in ("extra", "lextra"):
+            with self.subTest(side=side):
+                self.assertEqual(self.walked(docx(member("word/x.xml", **{side: bytes(4000)}))), ("docx", 1000))
+
+    def test_local_extra_fields_that_share_bytes_are_not_walked(self):
+        # each header claims the later headers as its extra field
+        nested = [member(f"word/x{i}.xml", b"", method=0, lxlen=20_000) for i in range(50)]
+        raw = docx(*nested, member("word/z.xml", bytes(60_000), method=0))
+        self.assertEqual(self.walked(raw), (Refused("not_office:zip"), 0))
 
     def test_local_header_repeats_the_central_entry(self):
         for lie in ({"lflags": 2}, {"lmethod": 0}, {"lname": b"word/y.xml"}, {"local": (1, 2, 3)},
@@ -320,6 +375,61 @@ class PartTests(Gate):
         with mock.patch.object(office_zip, "MAX_ELEMENTS", 9):
             self.refused("too_large:xml", docx())
 
+    def test_one_unfinished_tag_is_capped(self):
+        big = b"x" * (office_zip.MAX_TAG + 2 * office_zip._CHUNK)
+        blank = b" " * len(big)
+        # each part is broken after the long tag: the cap must answer first
+        for body in (b"<a b='" + big + b"'/><", b"<" + big + b"/><", b"<a" + blank + b"/><", b"<a></a" + blank + b"><",
+                     b"<a><b/><c d='" + big, b"<!--" + big + b"--><", b"<?p " + big + b"?><",
+                     ("<a b='" + "x" * (len(big) // 2) + "'/><").encode("utf-16")):
+            with self.subTest(body=body[:12]):
+                self.refused("too_large:xml", docx(body=body))
+
+    def test_a_tag_of_many_attributes_is_refused_before_they_are_built(self):
+        body = b"<a " + b" ".join(b"a%d=''" % i for i in range(400_000)) + b"/>"
+        tracemalloc.start()
+        try:
+            with self.assertRaisesRegex(office_zip._No, "too_large:xml"):
+                office_zip._xml(body, [10])
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+    def test_xml_is_fed_in_chunks(self):
+        fed: list[int] = []
+        real = office_zip.expat.ParserCreate
+
+        class Parser:
+            def __init__(self):
+                object.__setattr__(self, "inner", real())
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+            def __setattr__(self, name, value):
+                setattr(self.inner, name, value)
+
+            def Parse(self, data, final):
+                fed.append(len(data))
+                return self.inner.Parse(data, final)
+
+        with mock.patch.object(office_zip.expat, "ParserCreate", Parser):
+            office_zip._xml(b"<a>" + b"x" * 200_000 + b"</a>", [10])
+        self.assertEqual(sum(fed), 200_007)
+        self.assertLessEqual(max(fed), 64 * 1024)
+
+    def test_long_parts_of_short_tags_and_long_text_pass(self):
+        size = office_zip.MAX_TAG
+        for body in (b"<a>" + b"x" * (3 * size) + b"</a>", b"<a><![CDATA[" + b"x" * (3 * size) + b"]]></a>",
+                     b"<a>" + b"<b c='d'/>" * (2 * size // 10) + b"</a>", b"<a b='" + b"x" * (size - 9) + b"'/>",
+                     b"<a>" + (b"<b c='" + b"x" * (size // 2) + b"'/>") * 5 + b"</a>",
+                     # a legal tag that expat would look at again only after another 1 MiB, if it deferred
+                     b"<a>" + b" " * 56000 + b"<b c='" + b"x" * 1000000 + b"'/>" + b"<b/>" * (size // 2) + b"</a>",
+                     ("<a>" + "\u015f" * size + "</a>").encode("utf-8")):
+            with self.subTest(body=body[:12]):
+                self.assertEqual(check(docx(body=body), "a.docx"), "docx")
+
     def test_siblings_are_not_depth(self):
         self.assertEqual(check(docx(body=b"<a>" + b"<b/>" * 500 + b"</a>"), "a.docx"), "docx")
 
@@ -356,6 +466,13 @@ class PartTests(Gate):
         self.refused("duplicate", docx(types=types('<Default Extension="PNG" ContentType="image/gif"/>')))
         self.refused("duplicate", docx(types=types(
             '<Override PartName="/Word/document.xml" ContentType="application/xml"/>')))
+
+    def test_an_empty_type_is_refused(self):
+        for empty in ("", " ", "&#9;", "\u00a0"):
+            for row in (f'<Override PartName="/word/media/image1.png" ContentType="{empty}"/>',
+                        f'<Default Extension="gif" ContentType="{empty}"/>'):
+                with self.subTest(row=row):
+                    self.refused("not_office:types", docx(types=types(row)))
 
     def test_types_ignore_case(self):
         row = '<Default Extension="GIF" ContentType="image/gif"/>'
