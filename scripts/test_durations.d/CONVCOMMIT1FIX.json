@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_conveyor_collect.TestNoHalfReports": 3.5, "tests.test_conveyor_collect.TestRecollect": 2.2, "tests.test_conveyor_collect.TestCommitGate": 12.2}}

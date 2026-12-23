@@ -771,10 +771,79 @@ class TestRebaseRun(TestRebaseAuto):
         self.assertEqual(self.whys("rebase_auto_dropped"), ["the member left the train"])
 
     def test_neg_start_time_in_the_future_does_not_keep_a_run_open(self):
+        for step, bad, open_ in ((self.LIMIT, {}, False), (1, {"mono": None}, False), (1, {"mono": "1"}, False),
+                                 (-1, {}, False), (self.LIMIT - 1, {}, True)):  # only a young monotonic age keeps it
+            with self.subTest(step=step, bad=bad):
+                self.tearDown()
+                self.setUp()
+                self.c.mono = lambda: 100.0
+                ap = self.open_run()
+                ap["rebase_run"].update(bad)
+                self.t -= 5000
+                self.c.mono = lambda: 100.0 + step
+                self.one(ap)
+                self.assertEqual((self.procs.ended, "rebase_run" in ap), ([] if open_ else [4001], open_))
+
+    def test_run_is_on_disk_before_it_starts(self):
+        seen, inner = [], self.c.popen
+        self.c.popen = lambda argv, **k: seen.append(self.c.auto_state()["rebase_run"]) or inner(argv, **k)
         ap = self.open_run()
-        self.t -= 5000
+        self.assertEqual(seen, [{**ap["rebase_run"], "pid": None, "born": None}])
+        ap["rebase_run"] = dict(seen[0])  # the pass stopped right after the start
         self.one(ap)
-        self.assertEqual((self.procs.ended, "rebase_run" in ap), ([4001], False))
+        self.assertEqual((ap["rebase_run"], len(self.runs), self.removes()), (seen[0], 1, []))
+        self.past_limit(ap)
+        self.assert_skipped(ap, "the run ended without a result")
+
+    def test_neg_run_that_was_not_reserved_does_not_start(self):
+        inner = self.c.write_atomic
+        self.c.write_atomic = lambda path, text: '"rebase_run"' not in text and inner(path, text)
+        ap = self.train(self.stale())
+        self.assertEqual(self.runs, [])
+        self.assert_skipped(ap, "OSError: the run record was not reserved")
+
+    def test_save_in_the_middle_of_a_pass_keeps_what_the_pass_settled(self):
+        ap = self.open_run()
+        self.touched = {"scripts/a.py", "scripts/b.py"}
+        self.backlog(self.source("A", ["scripts/a.py"]), self.source("B", ["scripts/b.py"]))
+        ap["train_ready"].append(self.mem("B", "2" * 40, ["scripts/b.py"], 2))
+        self.assertTrue(self.c.write_atomic(self.c.auto_file, json.dumps({"since": 0, **ap})))
+        self.end(1)
+        os.makedirs(os.path.join(self.wt, ".git"))
+        self.hold, self.rm_rc = True, 255  # A's run was red, its worktree is still there; B's run starts
+        self.one(ap)
+        disk = self.c.auto_state()
+        self.assertEqual((disk["rebase_run"]["src"], list(disk["rebase_wt"])), ("B", ["A-auto"]))
+        self.assertEqual([m.get("rebased", {}).get("state") for m in disk["train_ready"]], ["skip", None])
+
+    def test_neg_outcome_of_an_earlier_pass_is_not_saved_again(self):
+        ap = self.open_run()
+        self.end(1)
+        self.c.rebase_tick(ap)
+        self.assertEqual(self.mine(ap).pop("rebased")["state"], "skip")  # taken: the member has no outcome now
+        self.c.rebase_tick(ap)  # the next pass of the same process settles nothing
+        self.assertNotIn("rebased", self.mine(self.c.rebase_disk(ap, json.loads(json.dumps(ap)))))
+
+    def test_neg_result_for_another_run_line_is_not_taken(self):
+        ap = self.open_run()
+        self.end()
+        self.backlog(self.source("A", ["scripts/a.py"], run=RUN.replace("test_mod_a", "test_mod_c")))
+        self.one(ap)
+        self.assertEqual(self.whys("rebase_auto_dropped"), ["the result is for other test modules"])
+        self.assert_skipped(ap, "already tried on this main")
+
+    def test_branch_that_is_there_counts_only_at_the_same_commit(self):
+        for got, taken in (((0, NEW + "\n"), True), ((0, OLD + "\n"), False), ((1, NEW), False), ((1, ""), False)):
+            with self.subTest(got=got):
+                self.tearDown()
+                self.setUp()
+                ap, inner, self.branch_rc = self.open_run(), self.c.cmd, 128
+                self.end()
+                ref = ["--verify", "--quiet", f"refs/heads/rebase-auto/A-{ORIGIN[:12]}"]
+                self.c.cmd = lambda a, *x, **k: got if list(a)[-3:] == ref else inner(a, *x, **k)
+                self.one(ap)
+                self.assertEqual((len(self.kinds("rebase_auto")), self.whys()),
+                                 (1, []) if taken else (0, ["git branch rc=128"]))
 
     # ---- what the run left behind ----------------------------------------
     def past_limit(self, ap):
@@ -1157,6 +1226,10 @@ class TestRebaseRun(TestRebaseAuto):
             subprocess.run([*head, conveyor.REBASE_RUN_PY, str(rc), sys.executable, "-c", "raise SystemExit(3)"],
                            timeout=90)
             self.assertEqual(rc.read_bytes(), b"3")
+            Path(d, "y.tmp").write_bytes(b"other")  # a file (or link) of someone else: not written, no result
+            subprocess.run([*head, conveyor.REBASE_RUN_PY, str(Path(d, "y")), sys.executable, "-c", ""],
+                           timeout=90, stderr=subprocess.DEVNULL)
+            self.assertEqual((Path(d, "y.tmp").read_bytes(), Path(d, "y").exists()), (b"other", False))
 
     def test_neg_windows_refusal_is_an_error_and_no_answer(self):
         """An unread start time or a refused ending raises; it is never taken as a time or as ended."""
