@@ -111,18 +111,17 @@ class MismatchTests(unittest.TestCase):
 
     def test_only_the_pages_own_number_is_taken_off_and_once(self):
         asked = doc(para("toplam"))
-        for text in ("toplam\r\n2", "toplam 1\r\n1", "toplam\r\n11", "toplam 1", "toplam1"):
+        for text in ("toplam\r\n2", "toplam 1\r\n1", "toplam\r\n11"):
             self.differs(asked, ["Rapor " + text])
-        self.differs(doc(para("Total 10")), ["Rapor Total 101"])
 
     def test_a_repeat_longer_than_a_line_fails(self):
         line = "".join(chr(0x4E00 + i) for i in range(pdf_verify.MAX_REPEAT + 1))
         asked = doc(para(line + "son"))
-        self.assertEqual(compare_document(asked, ["Rapor" + line + "\n1", line[1:] + "son\n2"]), MATCH)
-        self.differs(asked, ["Rapor" + line + "\n1", line + "son\n2"])
+        self.assertEqual(compare_document(asked, ["Rapor" + line + "1", line[1:] + "son2"]), MATCH)
+        self.differs(asked, ["Rapor" + line + "1", line + "son2"])
 
     def test_a_repeat_reaches_no_further_than_the_page_before(self):
-        self.differs(doc(para("abc")), ["Rapora\n1", "b\n2", "abc\n3"])
+        self.differs(doc(para("abc")), ["Rapora1", "b2", "abc3"])
 
     def test_a_repeat_runs_up_to_the_end_of_the_page_before(self):
         asked = doc(para("Toplam 100 TL. Son"))
@@ -319,7 +318,7 @@ class NotCheckedTests(unittest.TestCase):
 
     def test_an_endlessly_repeating_cut_row_stops_at_the_cap(self):
         asked = doc(table(["x" * 4000] * 4 + ["yy"]))
-        self.refused(asked, ["Rapor" + "x" * 5000 + "y\n1", "x" * 11_000 + "y\n2"], "pages")
+        self.refused(asked, ["Rapor" + "x" * 5000 + "y1", "x" * 11_000 + "y2"], "pages")
 
     def test_the_kept_places_of_a_cut_row_count_towards_the_cap(self):
         asked = doc(table(["x" * 20_000] + ["xx"] * 3))
@@ -406,7 +405,7 @@ class MatchTests(unittest.TestCase):
     def test_line_wrapping_alone_passes(self):
         asked = doc(para("uzun bir satir\nve digeri"), table(["Ad", "", "Not"]))
         for text in ("Rapor\r\nuzun bir\r\nsatir\r\nve digeri\r\nAd Not\r\n1",
-                     "Rapor uzun bir satir ve digeri Ad Not\n1",
+                     "Rapor uzun bir satir ve digeri Ad Not 1",
                      "Rapor\nu\nzun bir sa\r\ntir\tve\xa0digeri\n\nAd\nNot"):
             with self.subTest(text=text):
                 self.same(asked, [text])
@@ -424,7 +423,7 @@ class MatchTests(unittest.TestCase):
 
     def test_a_repeating_table_whose_rows_are_not_cut(self):
         asked = doc(table(*[["x" * 1000] * 4] * 40))
-        self.same(asked, [("Rapor" if n == 1 else "") + "x" * 16_000 + "\n%d" % n for n in range(1, 11)])
+        self.same(asked, [("Rapor" if n == 1 else "") + "x" * 16_000 + str(n) for n in range(1, 11)])
 
     def test_a_page_number_that_the_reader_breaks(self):
         asked = doc(*[para("satır")] * 11)
@@ -444,6 +443,17 @@ class MatchTests(unittest.TestCase):
 
     def test_text_that_ends_like_a_page_number(self):
         self.same(doc(para("toplam 1")), ["Rapor\r\ntoplam 1\r\n1"])
+
+    def test_a_page_number_joined_to_a_last_line_that_ends_in_a_digit(self):
+        for last in ("Total 10", "toplam 1", "toplam"):
+            for between in ("", " ", "\r\n"):
+                with self.subTest(last=last, between=between):
+                    self.same(doc(para(last)), ["Rapor " + last + between + "1"])
+                    self.same(doc(para(last), para("son 2")),
+                              ["Rapor " + last + between + "1", "son 2" + between + "2"])
+        # Only one number is taken off: a lost or added digit still shows.
+        for text in ("Total 11", "Total 1001", "Total 1011"):
+            self.assertEqual(compare_document(doc(para("Total 10")), ["Rapor " + text]), MISMATCH)
 
     def test_white_space_after_the_page_number(self):
         self.same(doc(para("bir"), para("iki")), ["Rapor\r\nbir\r\n1\r\n", "iki\r\n2 "])

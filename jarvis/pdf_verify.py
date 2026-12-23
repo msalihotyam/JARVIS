@@ -17,8 +17,8 @@ White space is left out on both sides, because a PDF does not store it: the
 reader makes it up from glyph positions, drops blank lines, joins short
 paragraphs with a space and can break a line inside a word. So these are NOT
 proved: a lost space or empty paragraph, and where one cell ends and the next
-begins. The page number that printing puts on a line of its own at the end of a
-page is taken off.
+begins. The page number that printing puts at the end of a page is taken off,
+also when the reader joins it to the last line.
 
 A line that lies on a page boundary is written to both pages. So a page may
 start with the last characters of the page before, up to MAX_REPEAT of them and
@@ -294,15 +294,10 @@ def _page_texts(pages):
         room -= len(_text(page, "pages"))
     if room < 0:
         raise _Bad("pages")
-    texts = []
-    for number, page in enumerate(pages, 1):
-        text = _bare(page.replace(_LINE_END_HYPHEN, "-"), "pages")
-        page = page.rstrip()
-        last = page[max(map(page.rfind, "\r\n" + _LINE_END_HYPHEN)) + 1:]
-        if len("".join(last.split())) <= len(str(number)):  # a line can break in the number
-            text = text.removesuffix(str(number))
-        texts.append(text)
-    return texts
+    return [
+        _bare(page.replace(_LINE_END_HYPHEN, "-"), "pages").removesuffix(str(number))
+        for number, page in enumerate(pages, 1)
+    ]
 
 
 def _asked_texts(asked):
