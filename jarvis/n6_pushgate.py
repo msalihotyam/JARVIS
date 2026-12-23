@@ -23,6 +23,26 @@ and nothing is pushed; a failure after it started is a block whose reason
 names the push. Git runs through an injected runner; this module starts no
 process and reads no file or environment. Nothing calls it with the pinned
 URL yet: the conveyor gate stays the only live main push path (R19 rollback clause).
+
+What the gate cannot read itself it is told in the required ``facts``
+(N6PUSHFACTS1, ``facts_refusal``). Compared with ``push_checks`` and the stop
+flags of ``push_gate`` in ``scripts/conveyor.py``:
+
+Same rule here:
+- key 1 names exactly this sha; a fast-forward of the remote main read here
+- CI success for the sha; no ``uv.lock`` in the diff; ``SCHEMA_VERSION = 10`` at both revisions
+- a train lands only on the main it was built on (``train_start``)
+- no push while PAUSE is set or the breaker is open (``pause``, ``breaker``)
+- no push on the CI result of a stacked candidate (``ci_scope``)
+- the CI branch key 1 names is the one the lane pushed (``ci_branch``)
+Here only:
+- protected paths need a manual key; the approving lane is not the author
+- key 1 is not from the future and not older than the commit
+- the exact remote address and git config, read twice; the path tricks of n6_pushpaths
+- the candidate ref is read again before the push, the pinned remote main after it
+There only:
+- the approval file and its folder are no links (this module reads no file)
+- local main holds the candidate, and the local fast-forward before the push
 """
 # pyright: strict
 
@@ -35,7 +55,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from jarvis import n6_pushpaths
 from jarvis.n6_ffrehearse import Git
@@ -64,6 +84,8 @@ _KEY1_HEADER_RE = re.compile(
 _REF_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}")
 _LANE_RE = re.compile(r"[A-Za-z0-9._-]{1,80}")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+# what only the caller can know; every key is required and no other is taken
+FACT_KEYS = ("train_start", "pause", "breaker", "ci_scope", "ci_branch")
 # one "git ls-remote <url> refs/heads/main" line; group 2 is set when the ref only ends in that name
 _MAIN_RECORD_RE = re.compile(r"([0-9a-f]{40})\t(refs/(?:[^\x00-\x20\x7f~^:?*\[\\]+/)?)?refs/heads/main")
 
@@ -114,9 +136,43 @@ def key1_refusal(name: object, record: object) -> tuple[str | None, re.Match[str
     return None, h
 
 
+def facts_refusal(facts: object, ci: str) -> tuple[str | None, str]:
+    """-> (None, train start) when every fact is there and clear, else (why, ""). Never raises.
+
+    ``train_start``: the main sha the train was built on (the caller of this
+    function compares it with the remote main). ``pause`` and ``breaker``:
+    exactly False. ``ci_scope``: ``"alone"``, or ``"stacked"`` when the result
+    also rests on a candidate below whose own CI is not success.
+    ``ci_branch``: the branch the lane itself pushed; ``ci`` is the one key 1 names.
+    """
+    if type(facts) is not dict:
+        return "facts are missing or not a dict", ""
+    given = dict(cast("dict[object, object]", facts))
+    for key in FACT_KEYS:
+        if key not in given:
+            return f"facts: {key} is missing", ""
+    if len(given) != len(FACT_KEYS):
+        return "facts: a key the gate does not know", ""
+    start, scope, branch = given["train_start"], given["ci_scope"], given["ci_branch"]
+    if type(start) is not str or not _SHA_RE.fullmatch(start):
+        return "facts: train_start is not a full sha", ""
+    for key in ("pause", "breaker"):
+        if type(given[key]) is not bool:
+            return f"facts: {key} is not True or False", ""
+        if given[key]:
+            return f"facts: {key} is set", ""
+    if type(scope) is not str or scope not in ("alone", "stacked"):
+        return "facts: ci_scope is not alone or stacked", ""
+    if scope == "stacked":
+        return "facts: ci_scope is stacked: the CI result is not of this candidate alone", ""
+    if type(branch) is not str or branch != ci:
+        return "facts: ci_branch is not the branch key 1 names", ""
+    return None, start
+
+
 def push_main(git: Git, repo: object, remote: object, candidate: object, approval_name: object,
               approval: object, author_lane: object, ci_state: Callable[[str, str], object],
-              now: Callable[[], object]) -> Verdict:
+              now: Callable[[], object], facts: object) -> Verdict:
     """Push ``candidate`` to ``remote`` main only when key 1 and key 2 both hold. Never raises.
 
     ``remote`` is an absolute local ``Path`` (the temp rehearsal remote) or the
@@ -126,10 +182,12 @@ def push_main(git: Git, repo: object, remote: object, candidate: object, approva
     runner also owes the config pins, the ``<sha>^{commit}`` form of the push and
     the look at the remote after it; the gate then does none of them.
     ``ci_state(sha, ci_branch)`` must return exactly ``"success"``; ``now()`` is
-    the clock in epoch seconds.
+    the clock in epoch seconds. ``facts`` holds exactly ``FACT_KEYS`` as
+    ``facts_refusal`` describes them, read by the caller right before this call.
     """
     try:
-        sha = _push_main(git, repo, remote, candidate, approval_name, approval, author_lane, ci_state, now)
+        sha = _push_main(git, repo, remote, candidate, approval_name, approval, author_lane, ci_state, now,
+                         facts)
     except _Stop as stop:
         return Verdict(stop.status, stop.reason)
     except Exception as exc:  # noqa: BLE001 - fail closed; the push and the look after it are wrapped
@@ -248,7 +306,7 @@ def _check_pinned(git: Git, repo: Path) -> None:
 
 def _push_main(git: Git, repo: object, remote: object, candidate: object, approval_name: object,
                approval: object, author_lane: object, ci_state: Callable[[str, str], object],
-               now: Callable[[], object]) -> str:
+               now: Callable[[], object], facts: object) -> str:
     pinned = type(remote) is str and remote == PINNED_REMOTE
     if not isinstance(repo, Path) or not repo.is_absolute() \
             or not (pinned or (isinstance(remote, Path) and remote.is_absolute())):
@@ -265,6 +323,9 @@ def _push_main(git: Git, repo: object, remote: object, candidate: object, approv
         raise _refuse(why or "key 1 invalid")
     if h["lane"] == author_lane:
         raise _refuse("key 1 lane is the author lane: a lane cannot approve its own commit")
+    why, train_start = facts_refusal(facts, h["ci"])
+    if why is not None:
+        raise _refuse(why)
     at, clock = _at_epoch(h["at"]), now()
     if at is None:
         raise _refuse("key 1 at= is not a real time")
@@ -291,6 +352,8 @@ def _push_main(git: Git, repo: object, remote: object, candidate: object, approv
     rc = _run(git, repo, "merge-base", "--is-ancestor", om, sha)[0]
     if rc != 0:
         raise _block("not a fast-forward of remote main" if rc == 1 else "merge-base failed")
+    if train_start != om:
+        raise _refuse("facts: train_start is not the remote main")
     state = ci_state(sha, h["ci"])
     if type(state) is not str or state != "success":
         raise _block("CI is not success for this sha")

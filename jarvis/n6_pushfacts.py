@@ -3,6 +3,15 @@
 The receipt is compared with the conveyor's gate, so both must have seen the same evidence: the
 gate hands over what it used (candidate, main, CI answer, train), and a fact that is not at hand,
 unreadable or of the wrong type means no receipt, never a refusal. Commit subjects are not read.
+
+The push gate's own facts (n6_pushgate.FACT_KEYS) are put together here and must pass its
+facts_refusal, or there is no receipt. Where each one comes from:
+- train_start: the manifest of the train the gate names; it must be the main the gate read.
+- ci_branch: the CI branch in the gate's facts; push_checks refuses it when lanes.json records
+  another branch for this sha.
+- pause, breaker, ci_scope: the gate has no key for them. It says them by handing over facts at
+  all: push_facts is set on the last line of push_checks, after its refusal of a stacked CI, and
+  push_deferred lets no approval that far while PAUSE or the breaker is on.
 A receipt is an observation, never a permission.
 """
 from __future__ import annotations
@@ -23,6 +32,7 @@ from jarvis.n6_ffrehearse import _linked  # pyright: ignore[reportPrivateUsage]
 from jarvis.n6_pushgate import (
     _LANE_RE,  # pyright: ignore[reportPrivateUsage]
     _SHA_RE,  # pyright: ignore[reportPrivateUsage]
+    facts_refusal,
     key1_refusal,
 )
 from jarvis.n6_pushjudge import (
@@ -123,7 +133,11 @@ def _judge(cmd: Cmd, root: Path, box: Path, key1: Path, sha: str, facts: object,
     if record is None:
         raise NoReceipt("key 1 is gone")
     header = key1_refusal(key1.name, record.encode("utf-8"))[1]  # an invalid one is for the judge to refuse
-    authors = _authors(root, train, main)
+    start, authors = _authors(root, train, main)
+    why = facts_refusal({"train_start": start, "pause": False, "breaker": False, "ci_scope": "alone",
+                         "ci_branch": "ci/" + ci}, "ci/" + key1.name.removeprefix(f"push-{sha}-"))[0]
+    if why:
+        raise NoReceipt(why)
     author = header["lane"] if header and header["lane"] in authors else authors[0]  # key 2 has room for one
     seconds = git("show", "-s", "--format=%ct", sha).strip()
     if not re.fullmatch(r"[0-9]{1,12}", seconds):
@@ -144,8 +158,8 @@ def _judge(cmd: Cmd, root: Path, box: Path, key1: Path, sha: str, facts: object,
     return judge_push(root, inbox, out, Candidate(sha, main, ci, row, pending, diff, tree), lambda: clock)
 
 
-def _authors(root: Path, train: str, main: str) -> list[str]:
-    """The lanes whose commits the train carries, from the manifest the conveyor wrote for it."""
+def _authors(root: Path, train: str, main: str) -> tuple[object, list[str]]:
+    """The start sha of the train and the lanes whose commits it carries, from the manifest the conveyor wrote for it."""
     if not _LANE_RE.fullmatch(train):
         raise NoReceipt("the push has no train manifest")
     path = root / "build" / "conveyor" / "trains" / f"{train}.json"
@@ -163,4 +177,4 @@ def _authors(root: Path, train: str, main: str) -> list[str]:
     authors = [m.get("src") if type(m) is dict else None for m in members] if type(members) is list else []
     if not authors or any(type(a) is not str or not _LANE_RE.fullmatch(a) for a in authors):
         raise NoReceipt("train manifest names no author lanes")
-    return authors
+    return manifest["start"], authors

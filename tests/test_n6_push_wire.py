@@ -297,12 +297,79 @@ class PushWireTests(tc.Base):
         self.assertEqual(self.receipt(), self.seen[0])
         self.assertEqual([p.name for p in self.n6.iterdir()], ["ffpush"])  # no staging folder is left
 
+    def test_neg_paused_open_breaker_or_stacked_never_reaches_the_receipt(self):
+        """The three facts the gate has no key for: it hands nothing over while one of them is against the push."""
+        def pause():
+            (self.base / "PAUSE").write_text("", encoding="utf-8")
+
+        def breaker():
+            (self.base / "autopilot.json").write_text(json.dumps({"breaker": {"reason": "x", "since": self.t}}),
+                                                      encoding="utf-8")
+
+        def stacked():
+            path = self.base / "lanes.json"
+            lanes = json.loads(path.read_text(encoding="utf-8"))
+            lanes["INT1"] = {"id": "", "name": "INT1", "status": "CI_PENDING", "finished": True,
+                             "ci": {"sha": tc.SHA_A, "branch": "ci/int1", "state": "pending", "since": self.t}}
+            path.write_text(json.dumps(lanes), encoding="utf-8")
+            self.git = tc.StackGit([ORIGIN, tc.SHA_A, MAIN])
+            answer_facts(self.git, self.t - 3600)
+
+        for name, hold in (("clear", lambda: None), ("PAUSE", pause), ("breaker", breaker), ("stacked", stacked)):
+            with self.subTest(name), mock.patch.object(facts, "leave_receipt") as left:
+                self.again()
+                hold()
+                self.approve()
+                self.c.push_gate()
+                if name == "clear":
+                    left.assert_called_once()
+                    self.assertEqual(self.git.pushes(), [PUSH])
+                    continue
+                left.assert_not_called()
+                self.assertEqual((self.git.pushes(), self.receipt()), ([], None))
+                blocked = [e["reason"] for e in self.events() if e["event"] == "push_blocked"]
+                self.assertEqual(blocked, [f"stacked on INT1 {tc.SHA_A[:7]} whose CI is pending"] if name == "stacked" else [])
+
     def test_import_root_is_added_once(self):
         root = str(conveyor.ROOT)
         with mock.patch.object(sys, "path", [p for p in sys.path if p != root]):
             for _ in range(2):
                 self.c.n6_receipt(self.root / f"push-{MAIN}-p2b", MAIN)
                 self.assertEqual(sys.path.count(root), 1)
+
+
+class RealCiRowTests(tc.AutopilotBase):
+    """The judge reads the two CI events as the conveyor wrote them, not a copy of their shape."""
+
+    def test_judge_accepts_the_real_ci_row(self):
+        sha = tc.SHA_A
+        self.git = self.c.cmd = tc.StackGit([ORIGIN, sha, tc.SHA_B])
+        self.drop("INT1.md", tc.INT_HDR.format("INT1") + "INTEGRATE\n")
+        self.c.pass_once()
+        self.git.main = sha
+        self.t += 60
+        self.finish("INT1", "CI_PENDING", f"NEW MAIN SHA: {sha}\nCI: pushed ci/int1, run in progress\n")
+        self.git.ci(sha)
+        self.c.pass_once()
+        (row,), (pending,) = self.ev("ci_result"), self.ev("ci_pending")
+        self.assertEqual((row["result"], row["check_names"]), ("success", ["tests"]))
+
+        inbox, out = self.root / "n6in", self.root / "build" / "n6out"
+        inbox.mkdir()
+        conveyor.write_key1(inbox, sha, "ci/int1", "INT1", "conveyor", ("ci",), now=self.t - 60)
+        (inbox / f"key2-{sha}.json").write_text(json.dumps({
+            "sha": sha, "main": ORIGIN, "author_lane": "AUTHOR1", "commit_time": int(self.t) - 3600,
+            "fast_forward": True, "schema_main": [judge.SCHEMA_LINE], "schema_candidate": [judge.SCHEMA_LINE]}),
+            encoding="utf-8")
+        diff, tree = git_bytes("jarvis/core.py")
+
+        def ask(ci_row):
+            out.mkdir(exist_ok=True)
+            return judge.judge_push(self.root, inbox, out, judge.Candidate(sha, ORIGIN, "int1", ci_row, pending, diff, tree),
+                                    lambda: self.t)
+        self.assertEqual(ask(row), judge.Outcome("pass", "key 1 and key 2 held", True))
+        (out / f"{sha}.json").unlink()
+        self.assertEqual(ask({**row, "other": 1}), judge.Outcome("refused", "CI row malformed", True))
 
 
 class ShadowReadTests(tc.AutopilotBase):
@@ -420,6 +487,17 @@ class PushFactsTests(tc.Base):
                 self.none("clock gave no time", now=lambda clock=clock: clock)
         with self.assertRaisesRegex(facts.NoReceipt, "sha malformed"):
             facts.leave_receipt(self.git, self.root, self.key, "../x", self.gate, lambda: self.t, 60)
+
+    def test_neg_the_push_gates_own_facts_must_hold(self):
+        """The facts go through the push gate's own check; one it refuses means no receipt."""
+        with mock.patch.object(facts, "facts_refusal", wraps=facts.facts_refusal) as seen:
+            self.ask()
+        seen.assert_called_once_with({"train_start": ORIGIN, "pause": False, "breaker": False, "ci_scope": "alone",
+                                      "ci_branch": "ci/p2b"}, "ci/p2b")
+        for start in ("short", ORIGIN[:39], ORIGIN.upper() + "0", ""):
+            with self.subTest(start):
+                manifest(self.root, "AUTHOR1", start=start)
+                self.none("^facts: train_start is not a full sha$", gate={**self.gate, "main": start})
 
     def test_neg_bad_manifest_gives_no_receipt(self):
         good = json.loads(self.manifest.read_text(encoding="utf-8"))
