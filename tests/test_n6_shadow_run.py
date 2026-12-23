@@ -1871,7 +1871,10 @@ class Phase4CleanupTest(unittest.TestCase):
                      {**picked, "evidence": {**ev, "picks": [self.HEAD]}, "commits": [self.HEAD]},
                      {"commits": []}, {"now": "yesterday"}, {"event": "cleanup_other"}, {"truncated": True},
                      {"lane": 5}, {"lane": ""}, {"ts": 5}, {"ts": ""}, {"head": 5},
-                     {"decision": []}, {"decision": {"event": "other"}}]:
+                     {"decision": []}, {"decision": {"event": "other"}},
+                     # N6INBOXPACK1RL3RBFIX F5: a removal without picks names the head as its main sha, no other one
+                     {"main_shas": [m]}, {"main_shas": [self.HEAD.upper()]}, {"main_shas": [5]}, {"main_shas": [None]},
+                     {"main_shas": [[self.HEAD]]}, {"main_shas": [self.HEAD] * 2}]:
             with self.subTest(over=over):
                 self.ledger(self.snap(**over))
                 self.assertEqual(run.cleanup_inbox(self.root), 0)

@@ -3257,14 +3257,27 @@ class TestCleanupSnapshot(unittest.TestCase):
     def test_neg_pair_on_main_answers_none_when_git_is_odd(self):
         m, c = "1" * 40, "a" * 40
 
-        def pair(log=(0, f"\x01{m}\n\0a.py\0"), tree=(0, "a.py\0")):
-            ns = types.SimpleNamespace(cmd=lambda args, *a, **k: log if "log" in args else tree)
+        def pair(**over):
+            said = {"log": (0, f"\x01{m}\0\na.py\0"), "revs": (0, m + "\n"),
+                    "lane_log": (0, f"\x01{c}\0\na.py\0"), "lane_revs": (0, c + "\n"), **over}
+            ns = types.SimpleNamespace(cmd=lambda args, *a, **k: said[
+                {"ref..main": "", "main..ref": "lane_"}[args[-1]] + ("log" if "log" in args else "revs")])
+            ns.paths_log = lambda span: conveyor.Conveyor.paths_log(ns, span)
             return conveyor.Conveyor.pair_on_main(ns, "ref", "main", [c])
         self.assertEqual(pair(), [{"commit": c, "main": m, "how": "content"}])
-        for case in [{"log": (1, f"\x01{m}\n\0a.py\0")}, {"log": (0, "\x01" + "Z" * 40 + "\n\0a.py\0")},
-                     {"tree": (1, "a.py\0")}, {"tree": (0, "b.py\0")}]:
+        x, z = "2" * 40, "Z" * 40
+        for case in [{"log": (1, f"\x01{m}\0\na.py\0")}, {"log": (0, f"\x01{z}\0\na.py\0")},
+                     {"revs": (1, m + "\n")}, {"revs": (0, "")}, {"revs": (0, x + "\n")}, {"revs": (0, f"{m}\n{x}\n")},
+                     {"log": (0, f"\x01{m}\0\nb\x01{x}\0\na.py\0")},  # RL3RBFIX F2: a file name that looks like a record
+                     {"log": (0, "")}, {"log": (0, ""), "revs": (0, "")},
+                     {"lane_log": (1, f"\x01{c}\0\na.py\0")}, {"lane_log": (0, f"\x01{c}\0\nb.py\0")},
+                     {"lane_log": (0, f"\x01{c}")}, {"lane_revs": (128, "")},
+                     {"lane_log": (0, f"\x01{x}\0\na.py\0"), "lane_revs": (0, x + "\n")}]:  # not the commits asked for
             with self.subTest(case=case):
                 self.assertIsNone(pair(**case))
+        lead = {"lane_log": (0, f"\x01{c}\0\n\nfoo\0"), "revs": (0, f"{m}\n{x}\n"),  # a name may start with a newline
+                "log": (0, f"\x01{m}\0\nfoo\0\x01{x}\0\n\nfoo\0")}
+        self.assertEqual(pair(**lead), [{"commit": c, "main": x, "how": "content"}])
 
     def test_removal_proof_fills_picks(self):
         """N6P4INBOX2FIX2 F1: the snapshot carries the pairs remove_worktree's own proof used."""
@@ -5208,8 +5221,13 @@ class TestPreserved(Base):
 
     def test_f1_neg_no_main_commit_on_the_paths_removes_without_proof(self):
         """RLFIX4 F1: git answered every pairing question and no main commit touches the lane's paths."""
-        other = (0, f"\x01{self.g('rev-parse', 'main')}\n\0other.txt\0")
-        self.assert_removed_unproven(other, ["git", "log", "--reverse"])
+        real = self.c.paths_log
+
+        def other(span):
+            log = real(span)
+            return [(sha, {"other.txt"}) for sha, _ in log] if span.endswith("..refs/heads/main") else log
+        with mock.patch.object(self.c, "paths_log", other):
+            self.assert_removed_unproven(None, ["git"])
 
     def test_f12_neg_unknown_row_names_the_exception_that_stopped_the_pairing(self):
         """RL2 F12: the class name only: the text of an OSError can hold an absolute path."""
@@ -5417,7 +5435,7 @@ class TestPreserved(Base):
         self.assertEqual(self.named("cleanup_refused"), [])
 
     # N6INBOXPACK1RLFIX3 F1: a row counts only when the decision and what happened are known and fit together
-    BASE, CHERRY = [*conveyor.GIT_PIN, "merge-base"], [*conveyor.GIT_PIN, "cherry"]
+    BASE, CHERRY = [*conveyor.GIT_PIN, "merge-base", "--is-ancestor"], [*conveyor.GIT_PIN, "cherry"]
 
     def assert_unknown(self, note, counted=0):
         """The newest row is no removal and no refusal, says why, and gives the judge nothing."""
@@ -5511,6 +5529,153 @@ class TestPreserved(Base):
             want.append("cleanup_refused")
             self.assertEqual(self.attempt(ln), want)  # every answer there: a kept row
             self.assertEqual(self.judged(removed=False)[1], ("agree", "preserve", "preserve"))
+
+    # N6INBOXPACK1RL3RBFIX F1: a kept row is counted only when content is missing on both main refs
+
+    NOTE = "decision None; ref gone None; merge-base rc=1"
+
+    def two_commit_lane(self):
+        """Lane A finished with two commits (g.txt, then g.txt and h.txt); its tip, the base and the row to clean up."""
+        base = self.g("rev-parse", "main")
+        for files in ({"g.txt": "1\n2\n3\n4\n5\n"}, {"g.txt": "1\n2\n3\n4\n5\nend\n", "h.txt": "more\n"}):
+            for n, text in files.items():
+                (self.wt / n).write_text(text)
+            self.g("add", *files, cwd=self.wt)
+            self.g("commit", "-q", "-m", "work", cwd=self.wt)
+        self.origin_main()
+        self.finished(agent={"cwd": str(self.wt)})
+        self.t += conveyor.CLEANUP_S + 1
+        ln = {**self.lanes()["A"], "worktree": str(self.wt), "cleanup": {"branch": "lane-a"}}
+        return self.g("rev-parse", "lane-a"), base, ln
+
+    def mains(self, base, commits, local=True, origin=True):
+        """main = base plus one commit per files dict; a ref that is not named stays at the base."""
+        self.g("checkout", "-q", "-B", "main", base)
+        for files in commits:
+            self.main_commit(files)
+        self.origin_main("main" if origin else base)
+        if not local:
+            self.g("checkout", "-q", "-B", "main", base)
+
+    G, H = {"g.txt": "1\n2\n3\n4\n5\nend\n"}, {"h.txt": "more\n"}
+    LANDED = {"squash": [{**G, **H}], "split": [G, H], "squash with more": [{**G, **H, "k.txt": "k\n"}],
+              "squash, main went on": [{**G, **H}, {"g.txt": "0\n1\n2\n3\n4\n5\nend\n"}],  # other lines of the file
+              "squash, same lines changed": [{**G, **H}, {"g.txt": "1\n2\n3\n4\n5\nEND\n"}],
+              "squash, main repeats its line": [{**G, **H}, {"g.txt": "end\n1\n2\n3\n4\n5\nend\n"}]}
+
+    def test_f1_neg_landed_under_other_commits_is_unknown_and_not_counted(self):
+        tip, base, ln = self.two_commit_lane()
+        self.g("config", "merge.default", "union")  # no merge setting may make landed work look missing
+        self.g("config", "merge.renormalize", "true")
+        want = []
+        for there in (True, False):  # the worktree step, then the retry on the stored branch
+            if not there:
+                self.g("worktree", "remove", str(self.wt))
+            for how, commits in self.LANDED.items():
+                with self.subTest(there=there, how=how):
+                    self.mains(base, commits, origin=False)  # local main ahead of origin/main
+                    want.append("unknown")
+                    self.assertEqual(self.attempt(ln), want)
+                    self.assertIn("not provably on main" if not there else "commits not on main (first",
+                                  ln["cleanup"]["reason"])
+                    self.assertEqual((self.g("rev-parse", "lane-a"), self.wt.exists()), (tip, there))
+                    self.assert_unknown(self.NOTE)
+
+    def test_f1_neg_landed_on_origin_main_only_is_unknown_and_not_counted(self):
+        """The same gap in merged_equivalent: local main behind, the work on origin/main under other commits."""
+        tip, base, ln = self.two_commit_lane()
+        for n, how in enumerate(("squash, main went on", "squash, same lines changed"), 1):
+            with self.subTest(how=how):
+                self.mains(base, self.LANDED[how], local=False)
+                self.assertEqual(self.attempt(ln), ["unknown"] * n)
+                self.assertEqual((self.g("rev-parse", "lane-a"), self.wt.exists()), (tip, True))
+                self.assert_unknown(self.NOTE)
+
+    def test_f1_neg_picked_lane_main_built_on_is_unknown_and_not_counted(self):
+        """Every cherry line is "-", the paths differ: the content is there, under later main edits."""
+        tip, base, ln = self.two_commit_lane()
+        self.g("cherry-pick", "-x", f"{base}..{tip}")
+        self.main_commit({"g.txt": "0\n1\n2\n3\n4\n5\nend\n"})
+        self.assertEqual(self.attempt(ln), ["unknown"])
+        self.assertIn("content not on main (g.txt)", ln["cleanup"]["reason"])
+        self.assertEqual(self.g("rev-parse", "lane-a"), tip)
+        self.assert_unknown(self.NOTE)
+
+    def test_f1_partly_landed_lane_is_kept_and_counted(self):
+        tip, base, ln = self.two_commit_lane()
+        want = []
+        for commits in ([self.G], [self.H], [{"k.txt": "k\n"}], []):
+            with self.subTest(commits=commits):
+                self.mains(base, commits)
+                want.append("cleanup_refused")
+                self.assertEqual(self.attempt(ln), want)
+                self.assertEqual(self.g("rev-parse", "lane-a"), tip)
+                self.assertEqual(self.judged(removed=False)[1], ("agree", "preserve", "preserve"))
+
+    def test_f1_neg_no_answer_about_the_content_is_unknown_and_not_counted(self):
+        late = conveyor.subprocess.TimeoutExpired("git", 120)
+        tip, base, ln = self.two_commit_lane()
+        self.main_commit({"k.txt": "k\n"})
+        self.origin_main()
+        self.assertEqual(self.attempt(ln), ["cleanup_refused"])  # every answer there
+        reason, want, pin = ln["cleanup"]["reason"], ["cleanup_refused"], conveyor.GIT_PIN
+        main, span = self.g("rev-parse", "main"), f"{base}..{self.g('rev-parse', 'main')}"
+        bad = ((128, "fatal"), (1, ""), (0, ""), (0, "garbage\n"), late, OSError("no git"))
+        for head, more in (([*pin, "rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}"],
+                            ((1, main + "\n"), (0, main.upper() + "\n"))),
+                           ([*pin, "merge-base", "--all", main], ((1, base + "\n"), (0, f"{base}\n{tip}\n"))),
+                           ([*pin, "diff", "--name-only", "--ignore-submodules=none", "--no-renames", "-z", base],
+                            ((1, "g.txt\0"), (0, "g.txt"))),
+                           ([*pin, "log", "--reverse", "-m"], ((1, f"\x01{main}\0\nk.txt\0"), (0, f"\x01{tip}\0\nk.txt\0"))),
+                           ([*pin, "rev-list", "--reverse", span], ((1, main + "\n"), (0, f"{main}\n{tip}\n")))):
+            for answer in (*bad, *more):
+                with self.subTest(git=head[-1], answer=str(answer)):
+                    want.append("unknown")
+                    self.assertEqual(self.attempt(ln, (head, answer, False)), want)
+                    self.assertEqual((self.g("rev-parse", "lane-a"), ln["cleanup"]["reason"]), (tip, reason))
+                    self.assert_unknown(self.NOTE, counted=1)
+
+    def test_f1_content_missing_reads_main_merges_and_refuses_two_merge_bases(self):
+        tip, base, _ = self.two_commit_lane()
+
+        def commit(tree, *parents):
+            return self.g("commit-tree", tree, *(a for p in parents for a in ("-p", p)), "-m", "m")
+        side = commit(f"{base}^{{tree}}", base)
+        self.main_commit({"k.txt": "k\n"})
+        k = self.g("rev-parse", "main")
+        self.main_commit({**self.G, **self.H})
+        landed = self.g("rev-parse", "main^{tree}")
+        for name, main, ref, want in (
+                ("a merge without the work", commit(f"{k}^{{tree}}", k, side), tip, True),
+                ("the work is the merge's own content", commit(landed, k, side), tip, False),
+                ("two merge bases", commit(f"{k}^{{tree}}", k, f"{tip}~1"), commit(f"{tip}^{{tree}}", tip, k), False)):
+            with self.subTest(name):
+                self.assertIs(self.c.content_missing(main, ref), want)
+
+    def test_f3_one_log_call_for_many_commits(self):
+        """RL3RBFIX F3: the pairing asks git the same number of questions for 1 and for 12 lane commits."""
+        calls, real = [], self.c.cmd
+
+        def cmd(argv, *a, **kw):
+            calls.append(argv)
+            return real(argv, *a, **kw)
+        base = self.g("rev-parse", "main")
+        counts = []
+        for n in (1, 12):
+            for i in range(n):
+                (self.wt / f"n{n}_{i}.txt").write_text("w\n")
+                self.g("add", "-A", cwd=self.wt)
+                self.g("commit", "-q", "-m", "w", cwd=self.wt)
+            self.g("checkout", "-q", "-B", "main", base)
+            self.g("cherry-pick", "-x", f"{base}..lane-a")
+            tip = self.g("rev-parse", "lane-a")
+            lane = self.g("rev-list", "--reverse", f"main..{tip}").split()
+            calls.clear()
+            with mock.patch.object(self.c, "cmd", cmd):
+                pairs = self.c.pair_on_main(tip, "refs/heads/main", lane)
+            self.assertEqual([p["main"] for p in pairs], self.g("rev-list", "--reverse", f"{tip}..main").split())
+            counts.append(len(calls))
+        self.assertEqual(counts, [4, 4])
 
     def test_f1_neg_keep_of_a_moved_tip_is_unknown_and_not_counted(self):
         """The facts name the first commit, the decision is about the second one: no counted row."""
@@ -5652,9 +5817,9 @@ class TestPreserved(Base):
         """N6P4INBOX2FIX3 F5: an OSError on the pairing log only drops the proof; the branch is deleted."""
         self.assert_removed_unproven(OSError(206, "too long"), ["git", "log", "--reverse"], "pairing OSError; ")
 
-    def test_f5_neg_timeout_on_diff_tree_removes_without_proof(self):
-        """N6P4INBOX2FIX3 F5: a SubprocessError while pairing (a diff-tree timeout) only drops the proof."""
-        self.assert_removed_unproven(conveyor.subprocess.TimeoutExpired("git", 120), ["git", "diff-tree"],
+    def test_f5_neg_timeout_on_rev_list_removes_without_proof(self):
+        """N6P4INBOX2FIX3 F5: a SubprocessError while pairing (a rev-list timeout) only drops the proof."""
+        self.assert_removed_unproven(conveyor.subprocess.TimeoutExpired("git", 120), ["git", "rev-list", "--reverse"],
                                      "pairing TimeoutExpired; ")
 
     def test_f3_two_commits_on_one_file_pair_to_their_own_picks(self):
@@ -16414,6 +16579,16 @@ class TestTrainHold(TestChain):
         self.assertEqual(self.judge_fields(self.mem("A", 1, ["scripts/a.py"], self.t + 2)),
                          {"picks": ["1" * 40], "key": "auto", "protected": False})
         self.assertEqual(self.judge_fields(self.mem("A", 1, ["scripts/a.py"], self.t))["age_s"], 0)
+
+    def test_f4_neg_age_only_from_real_times_not_ahead_of_now(self):
+        """N6INBOXPACK1RL3RBFIX F4: one time that is none leaves the field out, also next to a good one."""
+        good = self.mem("B", 2, ["scripts/b.py"], self.t - 3)
+        for at in (True, False, None, "5", [5], float("nan"), float("inf"), float("-inf"), self.t + 0.5, self.t + 2, 10**400):
+            for ms in ([self.mem("A", 1, ["scripts/a.py"], at)], [self.mem("A", 1, ["scripts/a.py"], at), good]):
+                with self.subTest(at=str(at)[:20], n=len(ms)):
+                    row = self.judge_fields(*ms)
+                    self.assertNotIn("age_s", row)
+                    self.assertEqual((row["key"], len(row["picks"])), ("auto", len(ms)))  # the other fields stay
 
     def test_key1_path_is_protected_change_for_one_path(self):
         ps = [p for c in ProtAlias1Test.CLASSES.values() for p in c] + list(ProtAlias1Test.SAFE) + [
