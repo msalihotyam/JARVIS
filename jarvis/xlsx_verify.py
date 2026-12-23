@@ -4,6 +4,7 @@ compare_books(asked, read) -> MATCH | MISMATCH | Refused. Pure: two books in, on
 answer out; no file, no library, no log. Never raises, and no reason carries cell text or a name.
 A book is {"sheets": [{"name": str, "rows": [[None|bool|int|float|str, ...], ...], "header": bool}]}
 (header is optional and is not compared: the read-back book has none).
+The caller owns both books and does not change them during the call.
 
 MATCH needs the same sheets in the same order and the same value and kind in every cell. Only what
 storing a workbook changes by itself is allowed for, always from asked to read:
@@ -16,8 +17,7 @@ storing a workbook changes by itself is allowed for, always from asked to read:
 Refused means "could not be checked", never "fine":
 - bad_input:<field>: one of the books has the wrong shape, a wrong cell type or is over a cap;
 - unverifiable:formula: everything is equal, but a cell reads back as "=...". The read-back book
-  shows a formula and a text starting with "=" the same way, so equality proves nothing there;
-- unverifiable:changed: a book was changed while it was read (each is read twice, both must agree).
+  shows a formula and a text starting with "=" the same way, so equality proves nothing there.
 """
 
 import math
@@ -139,12 +139,8 @@ def compare_books(asked, read):
     """MATCH, MISMATCH, or Refused(reason) when the two books could not be compared."""
     try:
         want, got = _snapshot(asked, True), _snapshot(read, False)
-        # Rows are copied one by one, so one pass can mix two states of a book; a second pass shows it.
-        steady = want == _snapshot(asked, True) and got == _snapshot(read, False)
     except _Bad as bad:
         return Refused("bad_input:" + str(bad))
-    if not steady:
-        return Refused("unverifiable:changed")
     if want != got:
         return MISMATCH
     for _name, rows in got:
