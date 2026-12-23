@@ -343,73 +343,104 @@ def _has_dialled_country(text: str) -> bool:
 # phone shapes. A label glued to the first group ("Tel0049", "Tel2:05 32") hides nothing.
 # "," and ";" part the values of a list. Dates, clock times, IPv4 and MAC addresses are
 # taken out first; a clock time is two digits, a colon, two digits and nothing looser.
-_JOINED_NOT_PHONE = re.compile(
+# What is dialled ("+" or "00" and a country code, or 0 5xx) is no date, time or list.
+_JOINED_DATE = (
     r"(?<![\d+])(?<!\d[.,/-])(?:"
     r"\d\d?([ ./-])(?:[0-2]?\d|3[01])\1(?:19|20)\d\d(?!\d|\.\d)"  # 22.12.2026
     r"|" + _DATE_DAY + r"([./-])" + _DATE_MONTH + r"\2\d\d(?!\d|[./-]\d)"  # 22.12.26
     r"|(?:19|20)\d\d([./-])\d\d?\3\d\d?(?!\d)"  # 2026-12-22
     r"|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?!\d+\.\d+\.\d+\.\d)|(?![\d.]))){4}"  # 90.200.100.20
-    r"|\d\d([:-])\d\d(?:\4\d\d){4}(?![\d:-]))"  # 00-60-52-12-34-56
+)
+_JOINED_NOT_DATE = (
+    r"(?<![\d+])(?<!\d[.,/-])\d\d(?P<mac>[:-])\d\d(?:(?P=mac)\d\d){4}(?![\d:-])"  # 00-60-52-12-34-56
     r"|(?<!\d)(?<!\d:)(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?![\d:])"  # 12:05
     r"|(?<=\.\d{3})\s[\s./-]?(?:[01]\d|2[0-3])[./][0-5]\d(?!\d)"  # 250.500 14.30
 )
+_JOINED_NOT_PHONE = re.compile(_JOINED_DATE + ")|" + _JOINED_NOT_DATE)
+_JOINED_NOT_DIALLED = re.compile(_JOINED_NOT_DATE)
 _JOINED_SHAPE = re.compile(
     r"0(?!500|512)[1-9]\d{9}"
     r"|90[2-589]\d{9}"
     r"|(?:\+|00)(?:" + _COUNTRY_CODE.pattern + r")(?<=\d)\d*"
 )
-# Digits that are dialled: multiples of five are no excuse for them.
 _JOINED_DIALLED = re.compile(r"\+|00(?:" + _COUNTRY_CODE.pattern + r")|05")
+# A first group that is dialled: its number is read with the dates left in.
+_DIALLED_START = re.compile(r"\+(?:" + _COUNTRY_CODE.pattern + r")|00\d*|05\d*")
+_LONE_ZERO = re.compile(r"0[^\w,;+%]{1,5}5\d\d(?!\d)")  # "0 (532) 12.3.2045"
 _JOINED_GAP = re.compile(r"[^\w,;+%]{1,5}|_{1,5}|[^\w,;+%]_[^\w,;+%]")
+_JOINED_PLUS = re.compile(r"\+\s?$|(?<!\+)\+(?:" + _JOINED_GAP.pattern + r")$")
+_UTC_OFFSET = re.compile(r"(?:GMT|UTC)\+(?:\d|1[0-4])", re.IGNORECASE)  # "GMT+1 22.12.2026"
+_TOLERANCE = re.compile(r"\+\s?/\s?-")  # "+/- 12 500 000" is dialled by nobody
+_SIGNED_AMOUNTS = re.compile(r"\d{1,3}(?:\.\d{3})+\s?/\s?-\d{1,3}(?:\.\d{3})+(?!\d)")  # "+12.500 / -11.250"
+_YEAR = re.compile(r"\+?(?:19|20)\d\d")
 _LABEL_WITH_DIGIT = re.compile(r"\d(?:[a-f]+|x)$", re.IGNORECASE)  # "9da4b9a", "0x": a hash is no label
 _HEX_TAIL = re.compile(r"[a-f]+(?![^\W\d_])", re.IGNORECASE)  # "0049151234f", not "902123456789dan"
 
 
-def _joined_is_ordinary(groups: list[str], gaps: list[str]) -> bool:
-    """Values, times, amounts and file numbers whose digits add up to a phone shape."""
+def _joined_is_ordinary(groups: list[str], gaps: list[str], dialled: bool) -> bool:
+    """Values, times, amounts and file numbers whose digits add up to a phone shape.
+    Dialled digits are excused only as a file number or an amount."""
     if len(groups) == 1:
         return groups[0].startswith("+20") and len(groups[0]) == 9  # build+20261222
     first, second, last = groups[0], groups[1], groups[-1]
     values = groups[1:]
-    return (
-        (
-            not _JOINED_DIALLED.match("".join(groups))
-            and all(int(value) % 5 == 0 and (len(value) < 4 or value[0] == "0") for value in values)  # 0 250 10 20 500
-        )
+    if not dialled and (
+        all(int(value) % 5 == 0 and (len(value) < 4 or value[0] == "0") for value in values)  # 0 250 10 20 500
         or (len(groups) >= 5 and all(int(a) < int(b) for a, b in zip(groups, values, strict=False)))
-        or all(re.fullmatch(r"(?:[01]\d|2[0-3])[0-5]\d", value) for value in values)  # 0030 1412 1533
-        # "05.10 250 1500" and "00.30 06.45": a date or time before other values
+        or all(re.fullmatch(r"(?:[01]\d|2[0-3])[0-5]\d", value) for value in values)  # 031 1412 1533
+        # "03.10 250 1500": a date or time before other values
         or (
             len(first) == len(second) == 2
             and (gaps[0] in (".", "/") or gaps[0] == "-" and int(second) <= 12)
             and gaps[1:2] != gaps[:1]
         )
         or (len(first) == 2 and re.fullmatch(r"(?:19|20)\d\d", second) is not None)  # 01/2026-12345
-        or (len(groups) == 3 and len(first) == 4 and first[0] == "0" and first[1] != "0" and last[:2] == "20" and len(last) == 4)
+    ):
+        return True
+    return (
+        (len(groups) == 3 and len(first) == 4 and first[0] == "0" and first[1] != "0" and last[:2] == "20" and len(last) == 4)
         or (len(groups) == 3 and second[:2] == "20" and len(second) == 4 and last[0] == "0")  # 0049 2026 000123
         or (gaps[0] == "." and all(len(value) == 3 for value in values))  # +47.500 - 52.500
     )
 
 
 def _has_joined_phone(text: str) -> bool:
-    text = _JOINED_NOT_PHONE.sub("x", text)
+    return _joined_phone_in(_JOINED_NOT_PHONE.sub("x", text), False) or _joined_phone_in(
+        _JOINED_NOT_DIALLED.sub("x", text), True
+    )
+
+
+def _joined_phone_in(text: str, dialled_only: bool) -> bool:
     found = list(re.finditer(r"\d+", text))
     for index, match in enumerate(found):
         start = match.start()
-        signed = re.search(r"\+\s?$", text[max(0, start - 2) : start])
+        signed = _JOINED_PLUS.search(text, max(0, start - 6), start)
         plus = len(signed[0]) if signed else 0
+        after_number = plus > 0 and text[max(0, start - plus - 20) : start - plus].rstrip()[-1:].isdigit()
+        if match[0].startswith("0") or after_number and match[0].startswith("90"):
+            plus = 0  # "GSM+: 0532 ...", "Daire 5 + (90) 212 ...": complete without the sign
         if not plus and not match[0].startswith(("0", "90")):
             continue
+        lone_zero = _LONE_ZERO.match(text, start) is not None
+        if dialled_only and not lone_zero and not _DIALLED_START.fullmatch("+" * bool(plus) + match[0]):
+            continue
+        if dialled_only and _UTC_OFFSET.fullmatch(text, max(0, start - plus - 3), match.end()):
+            continue
         before = text[max(0, start - plus - 20) : start - plus]
-        if plus and before.rstrip()[-1:].isdigit():
+        if plus and after_number:
             continue  # "12 + 45 ..." is a sum
+        near = before
+        if signed is not None and not re.fullmatch(r"\+\s?", signed[0]):
+            near = text[max(0, start - 20) : start]  # "3/+-90 212 ...": the signs part it from the number before
         # "120/90 212 ..." goes on from the number before it; "5/0532 ..." is a door and a mobile number
-        if re.search(r"(?<![^\W_])\d+[.,/-]$", before) and not re.fullmatch(r"05\d\d", match[0]):
+        if re.search(r"(?<![^\W_])\d+[.,/-]$", near) and not re.fullmatch(r"05\d\d", match[0]):
             continue
-        if _LABEL_WITH_DIGIT.search(before):
+        if _LABEL_WITH_DIGIT.search(near):
             continue
-        if match[0] == "0" and text[match.end() : match.end() + 1] == ".":
+        if match[0] == "0" and re.match(r"\.(?!\s+5\d\d(?!\d))", text[match.end() : match.end() + 9]):
             continue  # 0.850 123 45 67
+        tolerance = plus > 0 and signed is not None and _TOLERANCE.match(signed[0]) is not None
+        word_plus = plus > 0 and (before[-1:].isalpha() or before[-1:] == "+")
         digits, groups, gaps = "+" * bool(plus), [], []
         for at in range(index, len(found)):
             group, end = found[at][0], found[at].end()
@@ -422,14 +453,19 @@ def _has_joined_phone(text: str) -> bool:
                 and (digits[0] != "+" and digits[:2] != "00" or 8 <= len(digits.lstrip("+").removeprefix("00")) <= 14)
                 and not re.match(r"[.,]\d{1,3}(?!\d|\s\d)", text[end : end + 6])
                 and not (len(groups) == 1 and _HEX_TAIL.match(text, end))
-                and not _joined_is_ordinary(groups, gaps)
+                and not (word_plus and all(_YEAR.fullmatch(value) for value in groups))  # C++ (2017) 2020
+                and not _joined_is_ordinary(groups, gaps, not tolerance and _JOINED_DIALLED.match(digits) is not None)
             ):
                 return True
             if at + 1 == len(found):
                 break
             gap = text[end : found[at + 1].start()]
-            if not _JOINED_GAP.fullmatch(gap) or re.search(r"/\s?-$", gap):  # "/ -11.250" is a signed value
+            if not _JOINED_GAP.fullmatch(gap):
                 break
+            if re.search(r"/\s?-$", gap) and (
+                not (digits == "00" or _JOINED_DIALLED.match(digits)) or _SIGNED_AMOUNTS.match(text, start)
+            ):
+                break  # "/ -11.250" is a signed value, "+49 / -151 23456789" is dialled
             gaps.append(gap)
     return False
 
