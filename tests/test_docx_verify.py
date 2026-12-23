@@ -333,6 +333,31 @@ class MatchTests(Case):
                 self.matches(before, steps, doc(table([par("new", right)])))
                 self.differs(before, steps, doc(table([par("new", wrong)])))
 
+    def test_cell_written_twice_keeps_the_format_of_the_first_write(self):
+        for first, second in ((BOLD, ""), ("", BOLD)):  # right and wrong format of the last write
+            empty_run = f"<w:r>{second}</w:r>" + run("old", first)
+            two_texts = run("ab", second) + run("old", first)
+            for name, runs, steps in (
+                ("emptied", empty_run, [cell(""), cell()]),
+                ("emptied twice", empty_run, [cell(""), cell(""), cell()]),
+                ("filled between", empty_run, [cell("x"), cell(""), cell()]),
+                ("emptied by replace", empty_run, [cell("x"), replace("x", ""), cell()]),
+                ("first run emptied before", two_texts, [replace("ab", ""), cell(""), cell()]),
+            ):
+                with self.subTest(name, first=first):
+                    before = doc(table([f"<w:p>{runs}</w:p>"]))
+                    self.matches(before, steps, doc(table([par("new", first)])))
+                    self.differs(before, steps, doc(table([par("new", second)])))
+
+    def test_cell_emptied_by_replace_takes_the_format_of_its_first_run(self):
+        for first, second in ((BOLD, ""), ("", BOLD)):
+            before = doc(table([f"<w:p>{run('ab', first)}{run('old', second)}</w:p>"]))
+            for order in (("ab", "old"), ("old", "ab")):  # the editor leaves the emptied runs in place
+                with self.subTest(order, first=first):
+                    steps = [replace(order[0], ""), replace(order[1], ""), cell()]
+                    self.matches(before, steps, doc(table([par("new", first)])))
+                    self.differs(before, steps, doc(table([par("new", second)])))
+
     def test_steps_see_what_earlier_steps_made(self):
         self.matches(doc(par("A")), [add(text="old"), replace(), delete()], doc(par("new")))
 

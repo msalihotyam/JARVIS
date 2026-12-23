@@ -241,7 +241,8 @@ class _Model:
             raise _Stop(NO_TARGET)
         paragraph, start = found[0]
         old = paragraph.chars()[start : start + len(find)]
-        _swap(paragraph, old, old[0], step["text"], paragraph.items[old[0]][2])
+        style = paragraph.items[old[0]][2]
+        _write(paragraph, old, old[0], step["text"], style, paragraph.first_run)  # emptied runs stay in place
 
     def add_paragraph(self, step):
         named, holder = self._named(step["after"])
@@ -252,8 +253,7 @@ class _Model:
         if step["format"] == "same":
             new.props = named.props
             style = ((), named.items[named.chars()[0]][2][1])
-        new.first_run = style
-        _swap(new, [], 0, step["text"], style)
+        _write(new, [], 0, step["text"], style, style)
         holder.insert(_place(named, holder) + 1, new)
         self.paragraphs.append((new, holder))
 
@@ -275,7 +275,8 @@ class _Model:
         paragraph = inside[0]
         old = paragraph.chars()
         style = paragraph.items[old[0]][2] if old else paragraph.first_run or paragraph.mark
-        _swap(paragraph, old, old[0] if old else len(paragraph.items), step["text"], style)
+        at = old[0] if old else len(paragraph.items)
+        _write(paragraph, old, at, step["text"], style, style)  # only the run with the new text is left
 
 
 def _nth(found, number):
@@ -302,12 +303,16 @@ def _has_section(props):
     return props is not None and any(kid[0] == _W + "sectPr" for kid in props[3])
 
 
-def _swap(paragraph, old, at, text, style):
-    """Take the characters at the places `old` out and put text in at place `at`; marks between them stay."""
+def _write(paragraph, old, at, text, style, first_run):
+    """Take the characters at the places `old` out and put text in at place `at`; marks between them stay.
+
+    first_run is the format of the first run after this step: a later step may write into an emptied paragraph.
+    """
     gone = set(old)
     new = [(char, _NEW.get(char), style) for char in text]
     kept = [item for place, item in enumerate(paragraph.items) if place >= at and place not in gone]
     paragraph.items[at:] = new + kept
+    paragraph.first_run = first_run
     paragraph.read()
 
 
