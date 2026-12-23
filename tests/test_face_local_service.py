@@ -23,6 +23,7 @@ from jarvis.face import voice_cmd as vc
 from jarvis.face.local_service import Inbox, KeyedFile, LocalService
 from jarvis.face.port import LOCAL_DEVICE, Command, Refusal, ViewModel, validate
 from jarvis.job_registry import Job, build_view
+from jarvis.talk_boundary import LogLine
 from jarvis.talk_focus import Action, Decision, Focus, Intent, Proposal
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
@@ -1730,6 +1731,140 @@ class CorrectionTests(Case):
         self.assertTrue(until(lambda: len(runs.calls) == 8))
         self.assertEqual(sorted(words for _job, words in self.calls(runs)), [f"{d}{n}" for d in "ab" for n in range(4)])
         self.assertEqual(len({ident for _job, ident, _words in runs.calls}), 8)
+
+
+LOCAL_NOW = 1_798_013_159.0  # 23 Dec 2026, 11:05 at +180 minutes
+SAAT = "Saat 11:05."
+
+
+class LocalTurnTests(Case):
+    """E1LOCALWIRE1: every reason the service has not to answer a time or date question itself."""
+
+    ENTRY = "in:pc:b-1"
+
+    def local(self, words="saat kaç", *, lines=(), kind="text", stored=True, source="typed", before=None, **parts):
+        state = {"_no_local": set(), "_voice_pending": {}, "_view": SimpleNamespace(open_cards=frozenset()),
+                 "_attach": None, "_wall": lambda: LOCAL_NOW, "_tz": lambda _now: 180, "_turn_topics": lambda: None,
+                 **parts}
+        own = self.line(self.ENTRY, words, 9, kind)
+        lines = None if lines is None else {line.key: line for line in (*lines, own)}
+        return ls._Thinking._local(SimpleNamespace(_s=SimpleNamespace(**state)), words, self.ENTRY,
+                                   own if stored else None, lines, (self.ENTRY, source), before)
+
+    @staticmethod
+    def line(key, words, at=1, kind=None):
+        return LogLine(key=key, kind=kind or ("reply" if key.startswith("reply:") else "text"), text=words, time=at)
+
+    def pair(self, n, reply, kind="reply", ask="soru"):
+        return self.line(f"in:pc:q-{n}", ask, 2 * n), self.line(f"reply:q-{n}", reply, 2 * n + 1, kind)
+
+    def test_each_doubt_alone_leaves_the_turn_to_the_brain(self):
+        def boom(*_a):
+            raise OSError("no")
+        files = lambda value: SimpleNamespace(for_entry=lambda _entry: value)  # noqa: E731
+        self.assertEqual(SAAT, self.local())
+        self.assertEqual(SAAT, self.local(_attach=files(()), _no_local={"b-2"}))
+        self.assertEqual("Bugün 23 Aralık 2026, Çarşamba.", self.local("bugün ayın kaçı", source="phone"))
+        doubts = {
+            "a brain without the history": {"lines": None}, "no stored line": {"stored": False},
+            "a retry": {"kind": "retry"}, "a turn taken up after a restart": {"source": "recovered"},
+            "a turn that runs": {"before": ("in:pc:b-0", "typed")}, "a marked turn": {"_no_local": {"b-1"}},
+            "a voice question": {"_voice_pending": {"dev": object()}},
+            "an open card": {"_view": SimpleNamespace(open_cards=frozenset({"card-1"}))},
+            "unreadable attachments": {"_attach": SimpleNamespace(for_entry=boom)},
+            "an attachment": {"_attach": files((object(),))}, "attachments of a wrong type": {"_attach": files(None)},
+            "no clock": {"_wall": None}, "a failing clock": {"_wall": boom}, "a clock with no number": {
+                "_wall": lambda: "11:05"}, "no offset": {"_tz": None}, "a failing offset": {"_tz": boom},
+            "an odd offset": {"_tz": lambda _now: 180.0}, "failing topics": {"_turn_topics": boom},
+            "an unknown topic": {"_turn_topics": lambda: lambda _key: None}}
+        for name, change in doubts.items():
+            with self.subTest(name):
+                self.assertIsNone(self.local(**change))
+
+    def test_offset_is_read_for_the_same_moment(self):
+        seen = []
+        self.assertEqual(SAAT, self.local(_tz=lambda now: seen.append(now) or 180))
+        self.assertEqual([LOCAL_NOW], seen)
+
+    def test_only_an_open_question_in_the_last_line_waits(self):
+        for reply, waits in {"Hangisi?": True, "Tamam.\nHangisi? \n": True, "Hangisi? 🙂": True, "“Olur mu?”": True,
+                             "Neden mi? Çünkü.\nBu kadar.": False, "Tamam.": False, "": False}.items():
+            with self.subTest(reply):
+                self.assertEqual(None if waits else SAAT, self.local(lines=self.pair(1, reply)))
+
+    def test_the_newest_reply_decides(self):
+        self.assertEqual(SAAT, self.local(lines=self.pair(1, "Hangisi?") + self.pair(2, "Tamam.")))
+        self.assertIsNone(self.local(lines=self.pair(2, "Hangisi?") + self.pair(1, "Tamam.")))
+
+    def test_a_brain_without_earlier_turns_ends_the_check_before_any_store_is_read(self):
+        topics = mock.Mock(return_value=None)
+        self.assertIsNone(self.local(lines=None, _turn_topics=topics))
+        topics.assert_not_called()
+
+    def test_a_failed_turn_or_a_reply_without_its_question_does_not_end_the_wait(self):
+        failed = self.pair(2, "Yanıt alınamadı.", kind="system")
+        self.assertIsNone(self.local(lines=self.pair(1, "Hangisi?") + failed))
+        summary = self.line("reply:daysum-2026-12-23", "Gün özeti", 8)  # the day tick's own line: it has no question
+        self.assertIsNone(self.local(lines=(*self.pair(1, "Hangisi?"), summary)))
+        self.assertEqual(SAAT, self.local(lines=(*self.pair(1, "Tamam."), summary)))
+
+    def test_only_the_same_conversation_counts(self):
+        topics = {self.ENTRY: "a", "in:pc:q-1": "a", "in:pc:q-2": "b"}
+        both = {"lines": self.pair(1, "Tamam.") + self.pair(2, "Hangisi?"), "_turn_topics": lambda: topics.get}
+        self.assertEqual(SAAT, self.local(**both))  # the question waits in conversation b
+        topics[self.ENTRY] = "b"
+        self.assertIsNone(self.local(**both))
+
+    def test_a_retried_reply_belongs_to_the_conversation_of_its_question(self):
+        topics = {self.ENTRY: "a", "in:pc:q-1": "a", "in:pc:q-2": "b"}
+        retry = (self.line("in:pc:q-3", "q-1", 6, "retry"), self.line("reply:q-3", "Hangisi?", 7))
+        self.assertIsNone(self.local(lines=self.pair(1, "Tamam.") + retry, _turn_topics=lambda: topics.get))
+
+    def port(self):
+        self.calls = []
+
+        def runner(argv, stdin, timeout):
+            self.calls.append(stdin)
+            return 0, b"beyin", "s-1", False
+        return ls._PortBrain(BrainPort(runner, lambda *_: ("brain",), object(), {}, Tick().now, 30.0, 1000))
+
+    def ask(self, svc, words, reply, calls):
+        entry = svc.send(text(words)).entry_id
+        self.assertTrue(until(lambda: "reply:" + entry[6:] in svc._core.lines), words)
+        self.assertEqual((reply, calls), (svc._core.lines["reply:" + entry[6:]].text, len(self.calls)), words)
+
+    def test_the_turn_that_ends_a_voice_question_goes_to_the_brain_and_the_next_does_not(self):
+        feed = FakeFeed({"board": VOICE_BOARD, "remaining": None,
+                         "topics": pane_values.topics({"group": "g", "topics": []})})
+        svc = self.service(self.port(), wall=lambda: LOCAL_NOW, tz=lambda _now: 180, feed=feed, feed_clock=lambda: 0.0,
+                           jobs=VoiceJobs(("j1", "A", "running", True)), requests=conv_request.Writer(self.tmp(), token=None))
+        self.assertTrue(until(lambda: svc.feed_counters()["changes"] >= 1))
+        svc.send(text("iptal"))
+        self.assertTrue(svc._voice_pending)
+        self.ask(svc, "saat kaç", "beyin", 1)
+        self.assertTrue(until(lambda: not svc._no_local, 300))  # the mark goes with its turn
+        self.ask(svc, "saat kaç", SAAT, 1)
+
+    def test_attachments_that_could_not_be_bound_go_to_the_brain(self):
+        def boom(*_a):
+            raise OSError("no")
+        for name, bind in {"raises": boom, "refuses": lambda *_a: SimpleNamespace(reason="x"),
+                           "none": lambda *_a: None}.items():
+            with self.subTest(name):
+                files = SimpleNamespace(pending=lambda _d: (), bind=bind, for_entry=lambda _e: ())
+                svc = self.service(self.port(), wall=lambda: LOCAL_NOW, tz=lambda _now: 180, attachments=files)
+                self.ask(svc, "saat kaç", "beyin", 1)
+                self.assertTrue(until(lambda: not svc._no_local, 300))
+                files.bind = lambda *_a: ()
+                self.ask(svc, "saat kaç", SAAT, 1)
+
+    def test_a_refused_send_leaves_no_mark(self):
+        inbox = Inbox()
+        files = SimpleNamespace(pending=lambda _d: (), bind=lambda *_a: None, for_entry=lambda _e: ())
+        svc = self.service(self.port(), inbox=inbox, wall=lambda: LOCAL_NOW, tz=lambda _now: 180, attachments=files)
+        with mock.patch.object(inbox, "put", side_effect=OSError("no")):
+            self.assertIsInstance(svc.send(text("saat kaç")), Refusal)
+        self.assertEqual(set(), svc._no_local)
 
 
 if __name__ == "__main__":

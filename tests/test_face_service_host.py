@@ -1129,6 +1129,164 @@ class SpeakerHostTest(unittest.TestCase):
         self.assertFalse(closers[0].is_alive())
 
 
+LOCAL_NOW = 1_798_013_159.0  # 2026-12-23 08:05:59 UTC, a Wednesday; 11:05 at the +180 minutes of LOCAL_TZ
+LOCAL_TZ = 180
+SAAT, GUN = "Saat 11:05.", "Bugün 23 Aralık 2026, Çarşamba."
+
+
+class LocalAnswerTest(unittest.TestCase):
+    """E1LOCALWIRE1: on the service that service_host.build makes, reached over the real server (Nitro window) and
+    in process (Predator window), the time and the date are answered without a brain turn."""
+
+    def built(self, answer="Tamam.", **parts):
+        from tests import test_face_host_parity as parity, test_face_local_service as local  # parity imports us
+        self.calls = calls = []
+
+        def runner(argv, stdin, timeout):
+            calls.append(stdin.decode("utf-8"))
+            return 0, answer.encode("utf-8"), "s-1", False
+
+        def brain():
+            return brain_port.BrainPort(runner, lambda *_: ("brain",), object(), {}, local.Tick().now, 30.0, 1000)
+        with mock.patch.object(parity, "ROWS", ()):
+            self.run_ = parity.ParityCase.start(self, brain=brain, wall=lambda: LOCAL_NOW,
+                                                **{"tz": lambda _now: LOCAL_TZ, **parts})
+        self.svc = self.run_.svc
+        return self.run_
+
+    def send(self, side, words, shown=True):
+        """One typed turn of that side's window -> its reply text, read back in the same window."""
+        from tests.test_face_net_server import req
+        if side == "remote":
+            command = wire.encode_command(port.Command("send_text", text=words))
+            status, body = self.run_.ask(req("POST", "/command", command, self.run_.key))
+            self.assertEqual(status, 200)
+            entry = wire.decode_command_response(body, send_text=True)[1]["turn"]
+        else:
+            entry = self.run_.service.send({"name": "send_text", "text": words}, port.LOCAL_DEVICE).entry_id
+        return self.reply(entry, side, shown)
+
+    def reply(self, entry, side="local", shown=True):
+        self.assertRegex(str(entry), r"^in:pc:")
+        key = "reply:" + entry[6:]
+        self.assertTrue(until(lambda: key in self.svc._core.lines), entry)
+        if not shown:
+            return self.svc._core.lines[key].text
+        view = self.run_.remote_view if side == "remote" else self.run_.local_view
+        self.assertTrue(until(lambda: any(r.entry_id == key for r in view().rows)), entry)
+        return next(r.text for r in view().rows if r.entry_id == key)
+
+    def test_time_question_is_answered_without_a_brain_start(self):
+        self.built()
+        self.assertEqual(self.send("remote", "saat kaç"), SAAT)
+        self.assertEqual(self.send("local", "Saat kaç?"), SAAT)
+        self.assertEqual(self.send("local", "bugün ayın kaçı"), GUN)
+        self.assertEqual(self.calls, [])
+
+    def test_spoken_date_question_is_answered_without_a_brain_start(self):
+        """The dictated words of a window, then a voice message of the phone: both reach the same turn path."""
+        spoken = NS(status="done", text="Bugün ayın kaçı?", truncated=False, reason="")
+        from tests import test_face_host_parity as parity
+        said = []
+        run = self.built(tts=lambda: (NS(speak=lambda t: said.append(t) or b"RIFF"), ""))
+        with mock.patch.object(parity.Transcriber, "result", lambda _self, _id: spoken):
+            run.service.sink("audio", "a.wav", parity.AUDIO["local"].encode("ascii"))
+            self.assertTrue(until(lambda: any(t.state == "done" for t in run.local_view().transcripts)))
+            words = next(t.text for t in run.local_view().transcripts)
+        self.assertEqual(self.send("local", words), GUN)
+        self.svc._inbox.put({"id": "tg.7", "kind": "text", "text": words})  # a phone transcript's item
+        self.assertEqual(self.reply("in:pc:tg.7"), GUN)
+        self.assertEqual(self.calls, [])
+        row = next(r.entry_id for r in run.local_view().rows if r.text == GUN)
+        got = run.service.send({"name": "speak_request", "entry_id": row}, port.LOCAL_DEVICE)
+        self.assertNotIsInstance(got, port.Refusal)
+        self.assertTrue(until(lambda: said))  # read aloud like a brain reply
+        self.assertIn("yirmi üç Aralık", said[0])
+
+    def test_neg_greeting_and_thanks_go_to_the_brain(self):
+        self.built()
+        for n, words in enumerate(("merhaba", "günaydın", "teşekkürler", "tşk"), 1):
+            self.assertEqual(self.send("remote" if n % 2 else "local", words), "Tamam.", words)
+            self.assertEqual(len(self.calls), n, words)
+
+    def test_neg_not_asked_while_a_question_waits(self):
+        self.built("Hangi şehir için bakayım?")
+        for side in ("remote", "local"):
+            self.send(side, "hava nasıl")
+            before = len(self.calls)
+            self.assertEqual(self.send(side, "saat kaç"), "Hangi şehir için bakayım?", side)
+            self.assertEqual(len(self.calls), before + 1, side)
+
+    def test_neg_not_asked_with_an_open_card(self):
+        self.built()
+        card = {"id": "c1", "kind": "approval_card", "who": "jarvis", "ts": LOCAL_NOW, "text": "Onay",
+                "card_id": "card-1", "state": "PENDING", "after": ""}
+        self.svc._voice_rows = [card]  # the row a wired card would add to the conversation
+        self.send("local", "merhaba")
+        self.assertEqual(self.svc._view.open_cards, {"card-1"})
+        for n, side in enumerate(("remote", "local"), 2):
+            self.assertEqual(self.send(side, "saat kaç"), "Tamam.", side)
+            self.assertEqual(len(self.calls), n, side)
+        card["state"] = "APPROVED"  # settled: its buttons are gone
+        self.send("local", "tamam mı")
+        self.assertEqual(self.svc._view.open_cards, frozenset())
+        self.assertEqual(self.send("local", "saat kaç"), SAAT)
+
+    def test_neg_attachment_error_goes_to_the_brain(self):
+        self.built()
+        index = self.svc._attach
+        self.assertIsNotNone(index)
+        with mock.patch.object(index, "for_entry", side_effect=OSError("index")):
+            sent = self.run_.service.send({"name": "send_text", "text": "saat kaç"}, port.LOCAL_DEVICE).entry_id
+            self.assertTrue(until(lambda: "reply:" + sent[6:] in self.svc._core.lines))
+        self.assertEqual(self.reply(sent), "Tamam.")
+        with mock.patch.object(index, "bind", side_effect=OSError("index")):
+            self.assertEqual(self.send("remote", "saat kaç"), "Tamam.")
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.send("remote", "saat kaç"), SAAT)
+
+    def test_next_brain_turn_sees_the_local_pair(self):
+        self.built()
+        self.assertEqual(self.send("local", "saat kaç"), SAAT)
+        self.assertEqual(self.send("local", "peki yarın"), "Tamam.")
+        self.assertEqual(len(self.calls), 1)
+        self.assertRegex(self.calls[0], r"(?s)user:\n[^\n]*\nsaat kaç.*jarvis:\n[^\n]*\nSaat 11:05\..*peki yarın")
+
+    def test_neg_dora_refused_text_gets_no_local_answer(self):
+        self.built()
+        with mock.patch.object(brain_port.dora_screen, "screen", lambda text, _deny=None: ("saat" not in text, "deny")):
+            for side in ("remote", "local"):
+                self.send(side, "saat kaç", shown=False)
+        self.assertEqual({line.text for line in self.svc._core.lines.values()}, {local_service.DORA_NOTE})  # note and reply
+        self.assertFalse([k for k, line in self.svc._core.lines.items() if "saat" in line.text.casefold()])
+        self.assertEqual(self.send("local", "saat kaç"), SAAT)  # the same words, once the screen passes them
+
+    def test_local_answer_is_logged_and_acked_once(self):
+        """CK10: both windows ask at the same moment; each turn has one reply line and leaves the inbox once."""
+        run, acks = self.built(), []
+        real = self.svc._inbox.ack
+        self.svc._inbox.ack = lambda item: acks.append(item) or real(item)
+        barrier, got = threading.Barrier(2), {}
+
+        def ask(side):
+            barrier.wait(10)
+            got[side] = self.send(side, "saat kaç")
+        threads = [threading.Thread(target=ask, args=(side,)) for side in ("remote", "local")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(got, {"remote": SAAT, "local": SAAT})
+        lines = self.svc._core.lines
+        turns = [k for k in lines if k.startswith("in:pc:")]
+        self.assertEqual(len(turns), 2)
+        self.assertTrue(until(lambda: len(acks) >= 2))
+        self.assertEqual(sorted(acks), sorted(k[6:] for k in turns))
+        self.assertEqual(sum(k.startswith("reply:") for k in lines), 2)
+        self.assertEqual(sum(r.text == SAAT for r in run.local_view().rows), 2)
+        self.assertEqual(self.calls, [])
+
+
 class StaticTest(unittest.TestCase):
     def test_imports_and_forbidden_text(self):
         source = Path(service_host.__file__).read_text(encoding="utf-8")

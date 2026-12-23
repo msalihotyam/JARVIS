@@ -65,12 +65,15 @@ def _upload(run, kind, name, body):
     return wire.decode_blob_response(raw)[1] if status == 200 else None
 
 
+LOCAL_ANSWER = "Saat 11:00."  # E1LOCALWIRE1: NOW at the injected offset of +180 minutes
 CSV_ANSWER = "```csv\nad,adet\nelma,3\n```"  # STUDIOCSV1: the fake brain answers with one csv fence
 
 
-class CsvBrain(Brain):
-    def ask(self, *_a, **_k):
-        return brain_port.Reply(CSV_ANSWER, False, brain_port.Counters(0, 0.0, 0, 0))
+def _csv_port():
+    """E1LOCALWIRE1: the same answer from a real BrainPort over a fake runner; only such a brain has local answers."""
+    def runner(argv, stdin, timeout):
+        return 0, CSV_ANSWER.encode(), "s-1", False
+    return brain_port.BrainPort(runner, lambda *_a: ("brain",), object(), {}, lambda: 0.0, 30.0, 1000)
 
 
 def _command(run, side, command):
@@ -107,6 +110,12 @@ def act_csv(run, side):
     _command(run, side, Command("send_text", text=f"{side} tablo"))
     want = {"remote": 1, "local": 2}[side]  # remote acts first; each send gets its own answer row; runs before attachments (a send binds draft chips)
     until(lambda: sum(r.text == CSV_ANSWER for r in run.local_view().rows) >= want)
+
+
+def act_local(run, side):
+    _command(run, side, Command("send_text", text="saat kaç"))
+    want = {"remote": 1, "local": 2}[side]
+    until(lambda: sum(r.text == LOCAL_ANSWER for r in run.local_view().rows) >= want)
 
 
 def act_job_detail(run, side):
@@ -166,6 +175,10 @@ def probe_csv_table(_run, _side, view):
     return len(answers) == 2 and blocks == [(want,)] * 2
 
 
+def probe_local(_run, _side, view):
+    return sum(r.text == LOCAL_ANSWER for r in view.rows) == 2  # both sides' questions, in both views
+
+
 def probe_job_detail(_run, _side, view):
     return [row["preview"] for row in view.job_detail] == ["ilk satır"]  # shown on both sides (Salih, 22 Dec)
 
@@ -193,6 +206,8 @@ ROWS = (
         "the device's conveyor_requests carry its request", None, act_conv, probe_conv),
     Row("csv_table", "parts['brain'] answer row -> md_blocks.parse, as view.blocks_of (STUDIOCSV1)",
         "a ```csv answer row reads as one table block", None, act_csv, probe_csv_table),
+    Row("local_answer", "parts['tz'] and wall -> brain_local.answer before the brain (E1LOCALWIRE1)",
+        "each side's \"saat kaç\" is answered with the time", None, act_local, probe_local),
     Row("attachments", "file_blobs.FileBlobs + talk_attach_index.AttachIndex behind attach_blob (ATTINTAKE1S)",
         "an attached file is a draft chip with its attachment id", None, act_attach, probe_attach),
     Row("job_detail", "parts['work'] -> job_sources.WorkRuns.detail, polled by the service (AC3WIRE1)",
@@ -219,8 +234,10 @@ def parity(run, views=None):
 
 
 class ParityCase(unittest.TestCase):
-    def start(self, tts=_speaking_tts, inbox=INBOX):
-        """The real host over a temp root; fakes for the store, listener, brain, dictation engine and tts only."""
+    def start(self, tts=_speaking_tts, inbox=INBOX, **more):
+        """The real host over a temp root; fakes for the store, listener, brain, dictation engine and tts only.
+
+        more: further parts of a caller (E1LOCALWIRE1), put over the ones below."""
         servers, lines, ticks = [], [], itertools.count(1000, 10)
 
         def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
@@ -234,8 +251,8 @@ class ParityCase(unittest.TestCase):
 
         store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
                    save=lambda _key: None, save_address=lambda *_a: None)
-        parts = {"store": lambda: store, "brain": CsvBrain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
-                 "dictation": lambda _talk: Transcriber(), "tts": tts, "serve": serve}
+        parts = {"store": lambda: store, "brain": _csv_port, "tz": lambda _now: 180, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
+                 "dictation": lambda _talk: Transcriber(), "tts": tts, "serve": serve, **more}
         root = make_root(self)
         seed(root / "talk" / "inbox", inbox)  # deferred proposals: read by the host's own pane feed
         host = service_host.build(root, service_config.ServiceConfig(port=47123), parts)
@@ -287,7 +304,7 @@ class HostParityTests(ParityCase):
         names = [row.name for row in ROWS]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual({"pane_feed", "proposals", "speaker", "jobs", "outbox", "dictation", "conv_receipts",
-                          "attachments", "csv_table", "job_detail", "phone_ready", "topics"}, set(names))
+                          "attachments", "csv_table", "local_answer", "job_detail", "phone_ready", "topics"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)

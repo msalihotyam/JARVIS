@@ -1,4 +1,4 @@
-"""E1LOCAL1: jarvis.brain_local, the fixed answers without a model turn. Every clock value here is a constant."""
+"""E1LOCAL1: jarvis.brain_local, the time and the date without a model turn. Every clock value here is a constant."""
 import ast
 import builtins
 import json
@@ -19,7 +19,6 @@ def utc(*parts):
 
 
 NOW = utc(2026, 12, 23, 11, 5, 59)  # 14:05 in Istanbul, a Wednesday
-HELLO = "Merhaba! Nasıl yardımcı olabilirim?"
 
 
 def ask(text, attachments=(), now=NOW, tz=TZ):
@@ -51,7 +50,7 @@ class NegativeTests(unittest.TestCase):
                   "berlinde bugün günlerden ne", "orada saat kaç")
 
     def test_neg_attachment_is_none(self):
-        for text in ("saat kaç", "bugün günlerden ne", "merhaba", "teşekkürler"):
+        for text in ("saat kaç", "bugün günlerden ne"):
             with self.subTest(text=text):
                 self.assertIsNotNone(ask(text))
                 self.assertIsNone(ask(text, attachments=("a1",)))
@@ -59,7 +58,7 @@ class NegativeTests(unittest.TestCase):
     def test_neg_attachment_wrong_type_is_none(self):
         for value in (None, False, 0, "", [], {}, frozenset(), Hostile()):
             with self.subTest(kind=type(value).__name__):
-                self.assertIsNone(ask("merhaba", attachments=value))
+                self.assertIsNone(ask("saat kaç", attachments=value))
 
     def test_neg_l0_action_is_none(self):
         actions = [*router_tr._L0_ACTION, "jarvis kapat", "iptal lütfen", "Durdur!"]
@@ -74,7 +73,7 @@ class NegativeTests(unittest.TestCase):
                 with self.subTest(name=name, error=type(error).__name__), \
                         mock.patch.object(router_tr, name, side_effect=error):
                     self.assertIsNone(ask("saat kaç"))
-                    self.assertIsNone(ask("merhaba"))
+                    self.assertIsNone(ask("bugün günlerden ne"))
         for odd in (None, "L0", ("L0", "time.now")):
             with self.subTest(odd=odd), mock.patch.object(router_tr, "route", return_value=odd):
                 self.assertIsNone(ask("saat kaç"))
@@ -153,11 +152,16 @@ class NegativeTests(unittest.TestCase):
         # NFC alone would turn these into "K" and ";"
         self.none("saat \u212aaç", "saat kaç\u037e")
 
-    def test_neg_army_short_name_with_question_mark_is_none(self):
-        self.none("TSK?", "tsk ?", "Tsk?!", "?tsk", "tsk, jarvis?", "Jarvis? TSK")
-        for text in ("tsk", "TSK!", "tşk", "tsk jarvis"):
-            with self.subTest(text=text):
-                self.assertEqual(ask(text), "Rica ederim!")
+    def test_neg_greeting_and_thanks_alone_are_none(self):
+        # E1LOCALWIRE1: each of these had a fixed reply once; the brain answers them
+        said = ("teşekkürler", "teşekkür ederim", "çok teşekkürler", "çok teşekkür ederim", "sağol", "sağ ol",
+                "çok sağol", "çok sağ ol", "sağolun", "sağ olun", "sağolasın", "sağ olasın", "tşk", "tsk",
+                "eline sağlık", "merhaba", "merhabalar", "selam", "selamlar", "slm", "mrb", "hey", "hey jarvis",
+                "selamün aleyküm", "günaydın", "tünaydın", "iyi akşamlar", "iyi günler", "iyi geceler",
+                "görüşürüz", "hoşça kal", "hoşçakal", "güle güle")
+        for text in said:
+            self.none(text, bl._ascii(text), text + " jarvis", "Jarvis, " + text + "!", text + " \U0001f642")
+        self.none("GÜNAYDIN JARVIS", "İYİ AKŞAMLAR", "TSK!", "TSK?", "teşekkürler\U0001f64f", "sağ ol \u2764\ufe0f")
 
     def test_neg_name_twice_beside_a_greeting_is_none(self):
         self.none("jarvis hey jarvis", "hey jarvis jarvis", "jarvis merhaba jarvis")
@@ -166,14 +170,14 @@ class NegativeTests(unittest.TestCase):
         class Text(str):
             pass
 
-        for value in (None, 5, True, b"merhaba", ["merhaba"], Text("merhaba"), Hostile()):
+        for value in (None, 5, True, b"saat kac", ["saat kaç"], Text("saat kaç"), Hostile()):
             with self.subTest(kind=type(value).__name__):
                 self.assertIsNone(ask(value))
 
     def test_neg_long_text_is_none(self):
-        self.assertEqual(ask("merhaba".ljust(bl.MAX_TEXT)), HELLO)
+        self.assertEqual(ask("saat kaç".ljust(bl.MAX_TEXT)), "Saat 14:05.")
         with mock.patch.object(router_tr, "normalize", side_effect=AssertionError("read")) as read:
-            self.assertIsNone(ask("merhaba".ljust(bl.MAX_TEXT + 1)))
+            self.assertIsNone(ask("saat kaç".ljust(bl.MAX_TEXT + 1)))
         read.assert_not_called()
 
     def test_neg_bad_clock_is_none(self):
@@ -214,25 +218,6 @@ class AnswerTests(unittest.TestCase):
         self.assertEqual(months, ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos",
                                   "Eylül", "Ekim", "Kasım", "Aralık"])
 
-    def test_greeting_and_thanks(self):
-        for text, reply in (("merhaba", HELLO), ("Selam Jarvis!", HELLO), ("hey jarvis", HELLO),
-                            ("GÜNAYDIN JARVIS", "Günaydın! Nasıl yardımcı olabilirim?"),
-                            ("selamün aleyküm", "Aleyküm selam! Nasıl yardımcı olabilirim?"),
-                            ("iyi akşamlar", "İyi akşamlar!"), ("iyi geceler", "İyi geceler!"),
-                            ("görüşürüz", "Görüşürüz!"), ("hoşça kal", "Görüşürüz!"),
-                            ("teşekkürler", "Rica ederim!"), ("Teşekkür ederim.", "Rica ederim!"),
-                            ("sağ ol jarvis", "Rica ederim!")):
-            with self.subTest(text=text):
-                self.assertEqual(ask(text), reply)
-                self.assertEqual(ask(text, now=None, tz=None), reply)  # these need no clock
-
-    def test_friendly_emoji_may_end_a_greeting_or_thanks(self):
-        for text, reply in (("merhaba \U0001f44b", HELLO), ("Selam Jarvis! \U0001f642\U0001f60a ", HELLO),
-                            ("teşekkürler\U0001f64f", "Rica ederim!"), ("sağ ol \u2764\ufe0f", "Rica ederim!"),
-                            ("teşekkür ederim \u263a", "Rica ederim!"), ("Jarvis, teşekkürler!", "Rica ederim!")):
-            with self.subTest(text=text):
-                self.assertEqual(ask(text), reply)
-
     def test_filler_beside_the_time_question_is_answered(self):
         for text in ("şimdi saat kaç", "saat kaç acaba?", "bana saat kaç", "Hey Jarvis, saat kaç; lütfen!",
                      "'saat kaç'", "\u2019saat kaç\u2019 -"):
@@ -245,24 +230,24 @@ class AnswerTests(unittest.TestCase):
                      "simdi saat kac lutfen", "JARVIS, SAAT KAÇ", "Saat kaç? Bana?"):
             with self.subTest(text=text):
                 self.assertEqual(ask(text), "Saat 14:05.")
-        for text in ("İYİ AKŞAMLAR", "I\u0307yi aks\u0327amlar", "IYI AKSAMLAR", "Iyi aksamlar", "JARVIS, İYİ AKŞAMLAR"):
+        for text in ("HAFTANIN HANGİ GÜNÜNDEYİZ", "haftanın hangI\u0307 gu\u0308nu\u0308ndeyiz?",
+                     "HAFTANIN HANGI GUNUNDEYIZ", "Bugun ayin kaci", "JARVIS, BUGÜN AYIN KAÇI"):
             with self.subTest(text=text):
-                self.assertEqual(ask(text), "İyi akşamlar!")
+                self.assertEqual(ask(text), "Bugün 23 Aralık 2026, Çarşamba.")
 
     def test_every_listed_phrase_is_answered(self):
-        for phrase, (intent, _reply) in bl._PHRASES.items():
+        for phrase, intent in bl._PHRASES.items():
             plain = router_tr.normalize(phrase)
             with self.subTest(phrase=phrase):
                 self.assertEqual(plain, bl._ascii(phrase))
-                self.assertEqual(bl._FORMS[True][0][plain], bl._PHRASES[phrase])
+                self.assertEqual(bl._FORMS[True][0][plain], intent)
                 self.assertEqual(router_tr.route(phrase)[:2], ("L0", intent))
                 self.assertIsNotNone(ask(phrase))
                 self.assertEqual(ask(plain), ask(phrase))
 
     def test_router_corpus(self):
         """The router's own examples: an answer only ever comes for a row of the same read-only intent."""
-        starts = {"time.now": ("Saat ",), "date.today": ("Bugün ",), "thanks": ("Rica ederim!",),
-                  "greet": ("Merhaba!", "Günaydın!", "Tünaydın!", "İyi ", "Aleyküm selam!", "Görüşürüz!")}
+        starts = {"time.now": "Saat ", "date.today": "Bugün "}
         seen = set()
         for line in CORPUS.read_text(encoding="utf-8").splitlines():
             row = json.loads(line) if line.strip() else {}

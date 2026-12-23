@@ -156,7 +156,7 @@ def default_parts() -> dict:
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
             "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs,
-            "screen": dora_screen.screen}
+            "screen": dora_screen.screen, "tz": local_service.local_offset}
 
 
 def build(root, config, parts=None) -> Host:
@@ -345,7 +345,7 @@ class Host:
                                                  speaker=self._speaker, said=said,
                                                  requests=conv_request.Writer(talk / "state"), wall=p["wall"],
                                                  files=files, feed=feed, feed_clock=p["clock"], focus=topics,
-                                                 **{"attachments": self._attach, "runs": self._work, **phone})
+                                                 **{"attachments": self._attach, "runs": self._work, "tz": p["tz"], **phone})
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
             self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word
         except BaseException:

@@ -19,6 +19,7 @@ import threading
 import time
 from pathlib import Path
 
+import jarvis.brain_local as brain_local
 import jarvis.conv_request as conv_request
 import jarvis.correction_target as correction_target
 import jarvis.face.board_src as board_src
@@ -391,6 +392,30 @@ class _PortBrain:
             return self._outputs.get(key, ()) if type(key) is str else ()
 
 
+def local_offset(now):
+    """E1LOCALWIRE1: the local UTC offset in whole minutes at the wall time now."""
+    return time.localtime(now).tm_gmtoff // 60
+
+
+def _waits(lines, entry, topic_of):
+    """E1LOCALWIRE1: the last reply JARVIS gave in entry's conversation asks something, or cannot be told.
+
+    Any "?" in its last line counts, so a smile or a quote after the mark hides no question. Failed and system
+    lines are no replies of JARVIS. topic_of is None when the store keeps no turns: all is one conversation.
+    """
+    topic = None if topic_of is None else topic_of(entry)
+    if topic_of is not None and topic is None:
+        return True  # which conversation this is stays unknown
+    for line in sorted(lines.values(), key=lambda x: (x.time, x.key), reverse=True):
+        turn = lines.get("in:pc:" + line.key[6:]) if line.key.startswith("reply:") else None
+        if turn is None or line.kind != "reply":
+            continue
+        asked = "in:pc:" + turn.text if turn.kind == "retry" else turn.key  # a retry belongs to its target's topic
+        if topic_of is None or topic_of(asked) == topic:
+            return "?" in line.text.rstrip().rpartition("\n")[2]
+    return False
+
+
 def _refeed_turns(lines, entry, screen, same=None):
     """Answered earlier turns, oldest first, as packet turns; each text passes the Dora screen on its own.
 
@@ -534,7 +559,7 @@ class LocalService:
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
-                 files=None, phone=None, phone_ready=None, attachments=None, runs=None):
+                 files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -556,6 +581,8 @@ class LocalService:
         self._head = None  # POLISHB-TURNLANE1RB2 F1: first id of the worker's newest take, until acked
         self._running = None  # TURNLANE1: (in key, "typed" | "phone" | "recovered") of the turn being asked
         self._queued = set()  # TURNQUEUE1R: typed ids sent and not yet acked
+        self._tz = tz  # E1LOCALWIRE1: wall time -> local offset in minutes; None: no turn is answered locally
+        self._no_local = set()  # E1LOCALWIRE1: typed ids that go to the brain whatever they say, until acked
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._ends = {}  # FACECILA4C: device -> absolute entry end index of its paged window; absent = newest
         self._requests, self._wall = requests, wall  # FACECONVCTL1: the conveyor request writer, an injectable wall clock
@@ -623,7 +650,7 @@ class LocalService:
             return cls(Inbox(), log, _PortBrain(brain), _Clock(clock, after),
                        view=view, lock=lock, boot=boot, feed=feed, feed_clock=clock, focus=focus,
                        requests=conv_request.Writer(Path(talk) / "state"), wall=time.time,
-                       files=files, attachments=attachments)
+                       files=files, attachments=attachments, tz=local_offset)
         except BaseException:
             lock.release()
             raise
@@ -1235,6 +1262,7 @@ class LocalService:
             command.text.encode("utf-8")
         except UnicodeError:
             return self._refuse(Refusal("text must be valid unicode"))
+        waited = bool(self._voice_pending)  # E1LOCALWIRE1: read first, _voice ends the question it answers
         handled = self._voice(command, device)  # VOICECMD3: an L0 command acts here only
         if handled is not None:
             return handled
@@ -1246,17 +1274,22 @@ class LocalService:
             self._n += 1
             item = {"id": f"{self._boot}-{self._n:09d}", "kind": "text", "text": command.text}
             self._queued.add(item["id"])  # TURNLANE1 F2: before the put, so an ack the put races with frees it
+            if waited:
+                self._no_local.add(item["id"])
             if self._attach is not None and is_device(device):
                 # ATTBRAIN1FIX F1: bound before the put, so the worker never takes the turn ahead of its chips
                 try:
-                    self._attach.bind(device, "in:pc:" + item["id"])
+                    bound = self._attach.bind(device, "in:pc:" + item["id"])
                 except Exception:  # noqa: BLE001 - a raising bind never drops the turn; it asks without images
-                    pass
+                    bound = None
+                if type(bound) is not tuple:  # E1LOCALWIRE1: refused or raised, so there may be attachments
+                    self._no_local.add(item["id"])
             self._bind_topic("in:pc:" + item["id"])  # TOPICWIRE1: before the put, so the turn never runs unbound
             try:
                 self._inbox.put(item)
             except Exception:
                 self._queued.discard(item["id"])
+                self._no_local.discard(item["id"])
                 item = None
             if item is not None:  # TTSBARGE1: stop only on an accepted text; the core takes it under this lock order
                 self._barge()
@@ -1748,6 +1781,7 @@ class _Taking:
     def ack(self, item_id):
         try:
             self._s._queued.discard(item_id)  # TURNQUEUE1R: an answered turn frees its queue place
+            self._s._no_local.discard(item_id)
         except TypeError:  # an unhashable id from a hostile source
             pass
         if item_id == self._s._head:  # POLISHB-TURNLANE1RB2 F1: the next take names the new head
@@ -1776,11 +1810,34 @@ class _Thinking:
         self._topic = topic
         return lambda key: topic is not None and topic_of(key) == topic
 
+    def _local(self, text, entry, stored, lines, turn, before):
+        """E1LOCALWIRE1: the fixed time or date answer of this turn, or None: the brain is asked as before.
+
+        lines is None for a brain that takes no earlier turns: it would never see this pair, so it is asked.
+        turn is (key, source) of this turn, before the turn that was still running when it began.
+        """
+        s = self._s
+        try:
+            if lines is None:
+                return None
+            if getattr(stored, "kind", None) != "text" or turn[1] == "recovered" or before is not None:
+                return None  # a retry, a turn of an earlier run, or a second turn at once
+            if entry[6:] in s._no_local or s._voice_pending or s._view.open_cards:
+                return None  # a question or a card is or was open, or the attachments could not be bound
+            if _waits(lines, entry, s._turn_topics()):
+                return None
+            files = () if s._attach is None else s._attach.for_entry(entry)
+            now = s._wall()
+            return brain_local.answer(text, files, now, s._tz(now))
+        except Exception:  # noqa: BLE001 - fail closed: also no clock, no offset, unreadable attachments
+            return None
+
     def ask(self, text, entry=""):
         s = self._s
         ident = entry[6:] if type(entry) is str and entry.startswith("in:pc:") else None
         source = "typed" if ident in s._queued else "phone" if ident is not None and ident.startswith("tg.") \
             else "recovered"
+        before = s._running
         s._running, s._busy = (entry, source), True  # TURNLANE1 F1: key and source of the turn in ask
         try:
             ported = bool(entry) and type(s._brain) is _PortBrain
@@ -1792,6 +1849,9 @@ class _Thinking:
                 lines = dict(s._core.lines) if wants else None
                 stored = s._core.lines.get(entry) if ported else None
                 s._publish(model)  # POLISHB-TURNLANE1RB2 F4: under the lock, so no newer view is replaced
+            got = self._local(text, entry, stored, lines, s._running, before)
+            if got is not None:  # E1LOCALWIRE1: no brain call, so the session and its topic stay as they are
+                return got
             same = self._same_topic(entry, stored) if ported else None
             packet = _refeed(lines, entry, text, s._brain.screen, ids, same) if wants else None
             if packet is not None and packet != text and ids:

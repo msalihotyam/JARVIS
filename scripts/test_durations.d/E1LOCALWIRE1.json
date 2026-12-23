@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_local_service.LocalTurnTests": 0.2,
+    "tests.test_face_service_host.LocalAnswerTest": 3.4
+  }
+}
