@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_dfwin2.MainRoutingTests": 0.1,
+  "tests.test_dfwin2.WindowPowerCloseTests": 16.0
+ }
+}
