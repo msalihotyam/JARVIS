@@ -638,7 +638,7 @@ class TestCommitGate(tc.TestReviewAutoFix):
         for error in (OSError("disk full"), conveyor.subprocess.TimeoutExpired("git", 1), ValueError("bad record")):
             def names(sha, error=error):
                 real(sha)
-                self.c.finish = mock.Mock(side_effect=error)
+                self.c.end_lane = mock.Mock(side_effect=error)
             with self.subTest(error=error), mock.patch.object(self, "names", names):
                 self.tearDown()
                 self.setUp()
@@ -652,7 +652,7 @@ class TestCommitGate(tc.TestReviewAutoFix):
         self.tip(self.NEW)
         self.ready()
         self.names(self.NEW)
-        with mock.patch.object(self.c, "finish", side_effect=OSError("locked")):
+        with mock.patch.object(self.c, "end_lane", side_effect=OSError("locked")):
             self.passes(1)
         self.assertEqual((self.ids(), self.moved()), ([], []))
         self.passes(2)
@@ -685,10 +685,50 @@ class TestCommitGate(tc.TestReviewAutoFix):
                 self.tip(self.NEW, *parents)
                 self.held_then_as_today("neither an amend nor a direct child")
 
+    def test_taken_amend_ends_the_lane_once_without_the_reader(self):
+        self.tip(self.NEW)
+        self.ready()
+        first = [(e["status"], e["report"]) for e in self.ev("finish")]
+        self.names(self.NEW)
+        with mock.patch.object(self.c, "read_report") as reader:
+            self.passes(1)
+            self.assertEqual(self.moved(), [("SRC", self.SHA, self.NEW, True)])
+            reader.assert_not_called()
+            ln, ends = self.lanes()["SRC"], self.ev("finish")
+            self.assertEqual([(e["status"], e["report"]) for e in ends], first + [("PASS", ln["report"])])
+            self.assertEqual((ln["finished"], ln["status"], ln["finished_ts"]), (True, "PASS", self.t))
+            self.assertEqual(ln["report_pin"], dict(conveyor.report_pin(ln["report"])[1], decision="PASS"))
+            self.assertIn(self.NEW, self.src_text())
+            self.passes(2)
+        self.assertEqual([e["lane"] for e in self.ev("finish")].count("SRC"), len(first) + 1)
+        self.assertEqual(self.ids(), ["CLREV-SRC"])
+
+    def test_gate_end_keeps_the_reason_and_an_ordinary_finish_its_reading(self):
+        """One event with status and reason either way; only finish() reads, after the event, and only when due."""
+        text = "STATUS: BLOCKED\nFINDINGS: one\n"
+        path = self.root / "why.md"
+        path.write_text(text, encoding="utf-8")
+        for how, status, started, reads in (
+                ("end_lane", "BLOCKED", True, []), ("finish", "BLOCKED", True, [text]),
+                ("finish", "PASS", True, [text]), ("finish", conveyor.CI_PENDING, True, []),
+                ("finish", "BLOCKED", False, [])):
+            with self.subTest(how=how, status=status, started=started):
+                ln = {"id": "WHY", "started_ts": self.t} if started else {"id": "WHY", "finished": True}
+                did = []
+                with mock.patch.object(self.c, "guard_end", lambda n, ln, r, s: s), \
+                        mock.patch.object(self.c, "collect", lambda n, r: r), \
+                        mock.patch.object(self.c, "event", lambda kind, **k: did.append((kind, k))), \
+                        mock.patch.object(self.c, "read_report", lambda n, ln, t: did.append(t)):
+                    getattr(self.c, how)("WHY", ln, path, status, reason="because")
+                self.assertEqual(did, [("finish", {"lane": "WHY", "id": "WHY", "status": status,
+                                                   "report": str(path), "reason": "because"}), *reads])
+                self.assertEqual((ln["finished"], ln["status"], ln["report_pin"]["decision"]), (True, status, status))
+                self.assertEqual(ln.get("findings"), "one" if status == "PASS" else None)
+
     def gate(self, ln=None, named=False):
         """commit_gate on a lane whose report names NEW: (answer, what it did)."""
         p, did = self.names(self.NEW), []
-        with mock.patch.object(self.c, "finish", lambda *a, **k: did.append("finish")), \
+        with mock.patch.object(self.c, "end_lane", lambda *a, **k: did.append("finish")), \
                 mock.patch.object(self.c, "find_report", return_value=(p, self.found)), \
                 mock.patch.object(self.c, "commit_moved", lambda *a: did.append(a[3:])):
             return self.c.commit_gate("SRC", {"working": False} if ln is None else ln, self.SHA, named), did

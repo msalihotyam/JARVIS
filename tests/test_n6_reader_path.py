@@ -23,7 +23,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 CONVEYOR_ROOTS = ("write_key1", "key1_header", "key1_refusal", "key1_validated",
                   "Conveyor.save_lanes", "Conveyor.save_pager", "Conveyor.write_atomic",
                   "Conveyor.ci_runs", "Conveyor.push_gate", "Conveyor.autopilot",
-                  "Conveyor.ci_rerun_claim")
+                  "Conveyor.ci_rerun_claim", "Conveyor.ci_rerun_accepted")
 API_ROOTS = ("main_checkout",)  # conveyor_api.py, imported by key1_check.py
 WHOLE_MODULES = ("key1_check.py",)  # scanned in full
 
@@ -169,7 +169,7 @@ class StaticScanTests(unittest.TestCase):
                      "conveyor.Conveyor.save_lanes", "conveyor.Conveyor.save_pager",
                      "conveyor.Conveyor.write_atomic", "conveyor_api.main_checkout",
                      "conveyor.Conveyor.push_gate", "conveyor.Conveyor.autopilot",
-                     "conveyor.Conveyor.ci_rerun_claim"):
+                     "conveyor.Conveyor.ci_rerun_claim", "conveyor.Conveyor.ci_rerun_accepted"):
             self.assertIn(must, scanned)
         writers = state_writers()  # every lanes/autopilot/push.json writer, found by AST
         self.assertGreaterEqual(writers, {"conveyor.Conveyor.save_lanes", "conveyor.Conveyor.push_gate",
