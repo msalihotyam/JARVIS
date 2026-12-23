@@ -9107,7 +9107,8 @@ class Conveyor:
         for k, v in data.items() if data else ():
             if (not FLAKY_TEST_RE.fullmatch(k) or type(v) is not dict or set(v) != {"fix", "until"}
                     or type(v["fix"]) is not str or not ID_RE.fullmatch(v["fix"])
-                    or type(v["until"]) not in (int, float) or not v["until"] <= now + FLAKY_AHEAD_S):
+                    or type(v["until"]) not in (int, float)
+                    or not float("-inf") < v["until"] <= now + FLAKY_AHEAD_S):  # nan and +-inf are no time
                 data = False
                 break
             if now <= v["until"]:
@@ -9370,8 +9371,17 @@ class Conveyor:
         except Exception as e:
             rc = type(e).__name__
         ci["third"] = True  # this lane's copy of the claim
+        if rc == 0:
+            self.ci_asked(ci, url)
         self.event("ci_flaky_rerun", lane=name, sha=ci["sha"], url=url, rc=rc, listed={t: listed[t] for t in ids})
         return rc == 0
+
+    def ci_asked(self, ci, url):
+        """TRAINRERUN1FIX F5: gh accepted the rerun of the attempt seen in this pass. A wait that has paged
+        may page once more, CI_PAGE_S from now; `since` stays, stacked() reads it."""
+        ci["asked"] = [url, self.ci_attempt]
+        if ci.pop("paged", None) is not None:
+            ci["page_from"] = self.now()
 
     def ci_step(self, name, ln, lanes):
         if "sha" not in (ln.get("ci") or {}):
@@ -9407,6 +9417,11 @@ class Conveyor:
             return self.ci_slow(name, ln, why, error=True)
         if state == "pending":
             return self.ci_slow(name, ln, why)
+        # TRAINRERUN1FIX F5: `gh run rerun` keeps the run's id and url and raises its attempt, so the attempt
+        # that was re-run (or an older one) is no result of the rerun: wait, no claim, no log. ci_slow pages.
+        asked, n = ci.get("asked"), self.ci_attempt
+        if state != "success" and asked and asked[0] == url and type(n) is type(asked[1]) is int and n <= asked[1]:
+            return self.ci_slow(name, ln, f"gh still shows attempt {n}, from before the accepted rerun")
         # cancel-in-progress is not a failure; a first failure may be a flaky shard (CIRERUN): one automatic
         # rerun per sha for either, whichever came first, across lanes and re-dispatches (BREAKERFIX: the sha
         # is recorded in autopilot.json ci_rerun before gh runs); a second red, a rerun that did not start or
@@ -9424,6 +9439,7 @@ class Conveyor:
             self.event("ci_rerun", lane=name, sha=ci["sha"], url=url, rc=rc,
                        reason="first failure" if state == "failure" else "cancelled", **red)
             if rc == 0:
+                self.ci_asked(ln["ci"], url)
                 return self.ci_slow(name, ln, f"the {'failed' if state == 'failure' else 'cancelled'} run was "
                                               "re-run once")
         elif self.flaky_rerun(name, ci, url, ids):  # ids: a failure only
@@ -9462,13 +9478,13 @@ class Conveyor:
 
     def ci_slow(self, name, ln, why, error=False):
         """Still waiting: an error line at most once per CI_ERROR_GAP_S (unreadable gh, git
-        errors) and one page once the wait is CI_PAGE_S old."""
+        errors) and one page once the wait is CI_PAGE_S old (ci_asked: one more after a rerun)."""
         ci = ln.setdefault("ci", {"since": ln.get("finished_ts") or self.now()})
         now = self.now()
         if error and now - ci.get("error_ts", 0) >= CI_ERROR_GAP_S:
             ci["error_ts"] = now
             self.error(f"CI wait {name}: {why}", lane=name)
-        if now - ci.get("since", now) >= CI_PAGE_S and "paged" not in ci:
+        if now - ci.get("page_from", ci.get("since", now)) >= CI_PAGE_S and "paged" not in ci:
             ci["paged"] = now
             self.page(f"{name}: CI {CI_PAGE_S // 3600} saattir sonuçsuz ({why})", to="orch")
 
@@ -9910,9 +9926,11 @@ class Conveyor:
         """CI of exactly `sha` on `branch` (the push gate's one gh query): ("success", run urls,
         None) when the newest run of every REQUIRED_WORKFLOWS for that sha completed success;
         (conclusion, that run's url, reason) when one completed otherwise; ("pending", None,
-        reason) when one is missing or not completed; (None, None, reason) when gh is unreadable."""
+        reason) when one is missing or not completed; (None, None, reason) when gh is unreadable.
+        self.ci_attempt = the attempt of a run that completed otherwise, else None."""
+        self.ci_attempt = None
         rc, out = self.cmd(["gh", "run", "list", "--branch", branch, "--limit", "50",
-                            "--json", "headSha,conclusion,status,workflowName,url"])
+                            "--json", "headSha,conclusion,status,workflowName,url,attempt"])
         try:
             runs = json.loads(out) if rc == 0 else None
         except ValueError:
@@ -9927,6 +9945,7 @@ class Conveyor:
             if not mine or mine[0].get("status") != "completed":
                 return "pending", None, why
             if mine[0].get("conclusion") != "success":
+                self.ci_attempt = mine[0].get("attempt")
                 return str(mine[0].get("conclusion") or "unknown")[:40], str(mine[0].get("url")), why
             urls.append(str(mine[0].get("url")))
         return "success", " ".join(urls), None
@@ -10796,12 +10815,13 @@ def n6_manager(path, owner):
 
 def ci_log_whole(lines, kept, ids):
     """TRAINRERUN1: True = the kept test ids are every failure the log lines name. False: more ids than
-    kept, a red module without one of its tests (crash, timeout), a failure head that gave no id."""
+    kept, a red unit without one of its tests (crash, timeout), a failure head that gave no id. A unit is a
+    module, a class or one method (test_parallel Unit.label), so an id equal to the label is its test."""
     if len(kept) != len(ids):
         return False
     for x in lines:
         m = CI_MOD_RE.search(x)
-        if m and not any(t.startswith(m.group(1) + ".") for t in ids):
+        if m and not any((t + ".").startswith(m.group(1) + ".") for t in ids):
             return False
         if CI_HEAD_RE.search(x) and not CI_TEST_RE.search(x):
             return False

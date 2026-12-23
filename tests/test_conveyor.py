@@ -6416,7 +6416,7 @@ class TestPushGate(Base):
         self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{MAIN}:refs/heads/main"]])
         self.assertFalse(any("--force" in a or "-f" == a for c in self.git.calls for a in c))
         self.assertIn(["gh", "run", "list", "--branch", "ci/p2b", "--limit", "50", "--json",
-                       "headSha,conclusion,status,workflowName,url"], self.git.calls)
+                       "headSha,conclusion,status,workflowName,url,attempt"], self.git.calls)
         self.assertFalse(f.exists())
         self.assertTrue((f.parent / "done" / f.name).is_file())
         (ev,) = [e for e in self.events() if e["event"] == "push"]
@@ -7563,10 +7563,10 @@ class StackGit(FakeGit):
             return 0, "ok"
         return super().__call__(args, timeout)
 
-    def ci(self, sha, conclusion="success"):
-        """The newest `tests` run for sha: completed with `conclusion`."""
+    def ci(self, sha, conclusion="success", **kw):
+        """The newest `tests` run for sha: completed with `conclusion`; kw: more fields (attempt)."""
         self.runs.insert(0, {"headSha": sha, "status": "completed", "conclusion": conclusion,
-                             "workflowName": "tests", "url": f"https://github.com/x/y/actions/runs/{self.line.index(sha)}0"})
+                             "workflowName": "tests", "url": f"https://github.com/x/y/actions/runs/{self.line.index(sha)}0", **kw})
 
 
 SHA_C = "c3" + "0" * 38  # a sibling candidate: a child of ORIGIN off the line
@@ -16597,15 +16597,93 @@ class TestTrainRerun(AutopilotBase):
         self.assertEqual(self.c.flaky_main(), {self.TID: "A"})  # the others stay listed
 
     def test_neg_third_red_run_parks(self):
-        self.flaky()
+        ids = [f"tests.test_r.TestR.test_run{i}" for i in (1, 2, 3)]  # each run has its own failure (F10)
+        self.flaky({t: {"fix": f"FIX{t[-1]}", "until": self.t + 3600} for t in ids})
         self.board()
-        self.red(2)
+        self.red(1, self.log(ids[0]))
+        self.red(1, self.log(ids[1]))
         self.assert_waits(3)
-        self.red(1)
+        self.red(1, self.log(ids[2]))
         self.assert_red(runs=3)
         self.red(2)
         self.assertEqual(len(self.reruns()), 2)  # never a run 4
-        self.assertEqual(self.ev("ci_result")[0]["failed_tests"], [self.TID])  # run 3's own log was read
+        # every run's own log was read, none answered from the cache of an earlier one
+        self.assertEqual([self.ev(e)[0].get("failed_tests") or list(self.ev(e)[0]["listed"])
+                          for e in ("ci_rerun", "ci_flaky_rerun", "ci_result")], [[t] for t in ids])
+
+    def poll(self, conclusion, attempt, polls=3):
+        """gh shows this attempt of the one run (same id and url) as completed for `polls` passes."""
+        self.git.runs.clear()
+        self.git.ci(SHA_A, conclusion, attempt=attempt)
+        for _ in range(polls):
+            self.c.pass_once()
+            self.t += 60
+
+    def test_neg_the_old_result_after_an_accepted_rerun_spends_no_claim(self):
+        """F5: `gh run rerun` keeps the run id; until gh shows the next attempt the lane waits."""
+        for first in ("failure", "cancelled"):
+            with self.subTest(first):
+                self.again()
+                self.flaky()
+                self.board()
+                self.git.fail[("gh", "run", "view")] = (0, self.log(self.TID))
+                self.poll(first, 1)
+                self.assertEqual((self.lanes()[self.TRAIN]["status"], len(self.reruns())), ("CI_PENDING", 1))
+                self.assertNotIn("third", self.auto()["ci_rerun"][SHA_A])
+                self.assertEqual((self.ev("ci_flaky_rerun"), self.ev("ci_result")), ([], []))
+                self.poll("failure", 2)
+                self.assertEqual((self.lanes()[self.TRAIN]["status"], len(self.reruns())), ("CI_PENDING", 2))
+                self.poll("failure", 1)  # an even older answer of gh is no result either
+                self.assertEqual(self.ev("ci_result"), [])
+                self.poll("failure", 3)
+                self.assert_red(runs=3)
+
+    def test_the_old_result_then_green_lands(self):
+        self.flaky()
+        self.board()
+        self.git.fail[("gh", "run", "view")] = (0, self.log(self.TID))
+        self.poll("failure", 1)
+        self.poll("success", 2, polls=1)
+        self.assertEqual((self.lanes()[self.TRAIN]["status"], len(self.reruns())), ("GREEN", 1))
+
+    def test_a_wait_that_paged_pages_once_more_after_an_accepted_rerun(self):
+        """F5: gh that never shows the next attempt must not leave the lane waiting in silence."""
+        def paged():
+            return len([p for p in orch_pages(self.base) if "sonuçsuz" in p])
+        self.flaky()
+        self.board()
+        self.git.fail[("gh", "run", "view")] = (0, self.log(self.TID))
+        self.git.ci(SHA_A, None, status="in_progress")
+        self.c.pass_once()
+        since = self.lanes()[self.TRAIN]["ci"]["since"]
+        self.t = since + 7200
+        self.c.pass_once()
+        self.assertEqual(paged(), 1)
+        self.poll("failure", 1)
+        self.assertEqual(paged(), 1)  # a fresh rerun is not late
+        for _ in range(2):
+            self.t += 7200
+            self.poll("failure", 1)
+            self.assertEqual(paged(), 2)
+        self.assertEqual((self.lanes()[self.TRAIN]["status"], len(self.reruns())), ("CI_PENDING", 1))
+        self.assertEqual(self.lanes()[self.TRAIN]["ci"]["since"], since)  # stacked() reads it
+
+    def test_neg_only_the_attempt_that_was_rerun_is_waited_out(self):
+        """A rerun gh refused, another run and an attempt that is no number are results, as before."""
+        for name, second in (("refused", {"attempt": 1}), ("other run", {"attempt": 1, "url": "https://github.com/x/y/actions/runs/77"}),
+                             ("no attempt", {}), ("true", {"attempt": True}), ("text", {"attempt": "1"})):
+            with self.subTest(name):
+                self.again()
+                self.flaky({})
+                self.board()
+                if name == "refused":
+                    self.git.fail[("gh", "run", "rerun")] = (1, "HTTP 403")
+                self.poll("failure", 1, polls=1)
+                self.assertEqual(self.lanes()[self.TRAIN]["status"], "BLOCKED" if name == "refused" else "CI_PENDING")
+                self.git.runs.clear()
+                self.git.ci(SHA_A, "failure", **second)
+                self.c.pass_once()
+                self.assert_red()
 
     def test_neg_red_run_never_lands(self):
         self.flaky()
@@ -16630,7 +16708,7 @@ class TestTrainRerun(AutopilotBase):
                "no fix": {self.TID: {"until": t + 9}}, "more fields": {self.TID: {**ok, "why": "x"}}}
         bad.update({f"fix {v!r}": {self.TID: {**ok, "fix": v}} for v in ("", "a b", None, 5, ["A"], "A\n")})
         bad.update({f"until {v!r}": {self.TID: {**ok, "until": v}} for v in
-                    (True, None, str(t + 9), [t], float("nan"), float("inf"), t + 48 * 3600 + 1)})
+                    (True, None, str(t + 9), [t], float("nan"), float("inf"), float("-inf"), t + 48 * 3600 + 1)})
         for name, data in bad.items():
             with self.subTest(name):
                 self.flaky(data)
@@ -16667,7 +16745,10 @@ class TestTrainRerun(AutopilotBase):
                 "red module without a test": good + head + "===== FAILED: tests.test_b (timeout) unittest\n",
                 "name prefix is no match": good + head + "===== FAILED: tests.test_face (exit 1) unittest\n",
                 "head without an id": good + head + "ERROR: tests.test_c (unittest.loader._FailedTest.tests.test_c)\n",
-                "setUpClass": good + head + "ERROR: setUpClass (tests.test_c.TestC)\n"}
+                "setUpClass": good + head + "ERROR: setUpClass (tests.test_c.TestC)\n",
+                "one method without its test": good + head + "===== FAILED: tests.test_b.TestB.test_c (timeout) unittest\n",
+                "another method of the class": good + head + f"===== FAILED: {self.TID}_2 (timeout) unittest\n",
+                "method name prefix": good + head + f"===== FAILED: {self.TID[:-1]} (timeout) unittest\n"}
         for name, log in logs.items():
             with self.subTest(name):
                 self.again()
@@ -16688,6 +16769,24 @@ class TestTrainRerun(AutopilotBase):
         self.red(2, log)
         self.assert_waits(3)
         self.assertEqual(self.ev("ci_flaky_rerun")[0]["listed"], {self.TID: "F", self.OTHER: "F"})
+
+    def test_a_unit_of_one_class_or_one_method_is_covered_by_its_test(self):
+        """F3: test_parallel gives a slow class one unit per method; that unit's label is the whole test id."""
+        mod = "FAILED: tests.test_face_view (exit"
+        for label in (self.TID, self.TID.rpartition(".")[0]):
+            with self.subTest(label):
+                self.again()
+                log = self.log(self.TID).replace(mod, f"FAILED: {label} (exit")
+                self.assertIn(f"===== FAILED: {label} (exit 1)", log)
+                self.flaky()
+                self.board()
+                self.red(2, log)
+                self.assert_waits(3)
+        self.again()  # an unlisted test in the same form still parks
+        self.flaky()
+        self.board()
+        self.red(2, self.log(self.OTHER).replace("FAILED: tests.test_a (exit", f"FAILED: {self.OTHER} (exit"))
+        self.assert_red()
 
     def test_neg_run_3_that_does_not_start_is_a_red(self):
         for how in ("rc", "raise"):
