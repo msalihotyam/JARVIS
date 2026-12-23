@@ -119,7 +119,9 @@ def _judge(cmd: Cmd, root: Path, box: Path, key1: Path, sha: str, facts: object,
             raise NoReceipt("git show: jarvis/memory.py came back empty")
         return [x.rstrip() for x in text.splitlines() if x.lstrip().startswith("SCHEMA_VERSION")]
 
-    if type(facts) is not dict or facts.keys() != FACTS | GATE_FACTS or any(type(facts[k]) is not str for k in FACTS):
+    # facts_refusal below gets plain keys, so a key that only equals a name is refused here.
+    if type(facts) is not dict or any(type(k) is not str for k in facts) or facts.keys() != FACTS | GATE_FACTS \
+            or any(type(facts[k]) is not str for k in FACTS):
         raise NoReceipt("the gate handed over no complete facts")
     main, ci, train = facts["main"], facts["ci"], facts["train"]
     if facts["sha"] != sha or key1.name != f"push-{sha}-{ci}" or facts["state"] != "success":
