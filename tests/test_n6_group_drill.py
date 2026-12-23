@@ -1426,6 +1426,121 @@ class PortsAndReaderTests(Base):
                 self.assertIsNone(self.fails_with(lost=1, doubled=0).reason)
 
 
+def ci(result="success", checks=False, required=True, **over):
+    """One ci_watch input in the form scripts/n6_shadow_run.py writes; ``checks``/``required``: is the key there."""
+    ledger = {"event": "ci_result", "lane": "L1", "sha": SHA, "result": result}
+    green = result == "success"
+    finish = {"event": "finish", "lane": "L1", "status": "GREEN" if green else "BLOCKED",
+              "reason": None if green else "CI: https://example.invalid/1 failure"}
+    given = {"sha": SHA, "finish": finish, "events": json.dumps(ledger) + "\n"}
+    if required:
+        given["required"] = ["unit"]
+    if checks:
+        given["checks"] = json.dumps({"total_count": 1, "check_runs": [
+            {"name": "unit", "head_sha": SHA, "status": "completed", "conclusion": result}]})
+    return {**given, **over}
+
+
+class OldCiEventTests(Base):
+    """N6DRILLLEFT1: ci_watch events from before the writers stored what the adapter needs."""
+    CI = "R17R18"
+
+    def ci_event(self, eid, *args, **kwargs):
+        return event(eid, ci(*args, **kwargs), "ci_watch")
+
+    def judged(self):
+        """Six decided events; the first one with "checks" is the first of them."""
+        return [self.ci_event(f"new{number}", checks=True) for number in range(6)]
+
+    def ci_run(self, lines, lost, played):
+        self.fill(lines)
+        result = self.run_drill(self.CI)
+        self.assertIsInstance(result, drill.Drill)
+        self.assertEqual(self.on_disk(self.CI), {**RECEIPT, "group": self.CI, "passed": lost == 0, "lost": lost})
+        self.assertEqual((result.receipt, result.n6 + result.conveyor), (self.on_disk(self.CI), played))
+        return result.reason
+
+    def test_old_ci_event_without_required_is_left_out_by_name(self):
+        old = [self.ci_event("a0", required=False), self.ci_event("a1", "failure", required=False),
+               self.ci_event("a0#required", "failure")]
+        self.assertEqual(self.ci_run([*old, *self.judged()], lost=0, played=7),
+                         "2 old CI events without a required list and 0 old green CI events without checks left out")
+
+    def test_old_green_ci_event_without_checks_is_left_out_by_name(self):
+        old = [self.ci_event(f"b{number}") for number in range(3)]
+        lines = [*old, self.ci_event("a0", required=False), *self.judged()]
+        self.assertEqual(self.ci_run(lines, lost=0, played=6),
+                         "1 old CI events without a required list and 3 old green CI events without checks left out")
+        self.assertIsNone(self.ci_run(self.judged(), lost=0, played=6))
+
+    def test_neg_event_after_the_first_checks_is_still_lost(self):
+        first, *rest = self.judged()
+        for name, line in {"no required": self.ci_event("late", required=False),
+                           "green, no checks": self.ci_event("late")}.items():
+            for place, lines in {"right after it": [first, line, *rest], "last": [first, *rest, line],
+                                 "before it and again after it": [line, first, *rest, line]}.items():
+                with self.subTest(name, place=place):
+                    self.assertIsNone(self.ci_run(lines, lost=1, played=len({*lines}) - 1))
+
+    def test_neg_checks_key_with_a_null_is_already_new(self):
+        lines = [event("null", {**ci(), "checks": None}, "ci_watch"), *self.judged()]
+        self.assertIsNone(self.ci_run(lines, lost=1, played=6))
+
+    def test_neg_red_ci_event_without_checks_is_not_left_out(self):
+        self.assertIsNone(self.ci_run([self.ci_event("red", "failure"), *self.judged()], lost=0, played=7))
+        finish = ci("failure")["finish"]
+        for name, bad in {"undecided red": {**finish, "reason": "no STATUS line"},
+                          "pending": {**finish, "status": "CI_PENDING"}, "status a list": {**finish, "status": ["GREEN"]},
+                          "a text": "GREEN", "null": None, "a list": ["status"]}.items():
+            with self.subTest(name):
+                line = self.ci_event("red", "failure", finish=bad)
+                self.assertIsNone(self.ci_run([line, *self.judged()], lost=1, played=6))
+
+    def test_neg_decided_green_event_without_checks_is_played(self):
+        """The ledger alone says red, the conveyor GREEN: N6 decides that one, so it is no left-over."""
+        line = self.ci_event("split", "failure", finish=ci()["finish"])
+        self.assertEqual(drill._ADAPTERS[self.CI]["ci_watch"](json.loads(line)["inputs"]["ci_watch"])[0], "disagree")
+        self.assertIsNone(self.ci_run([line, *self.judged()], lost=0, played=7))
+
+    def test_neg_without_any_checks_event_nothing_is_left_out(self):
+        red = [self.ci_event(f"red{number}", "failure") for number in range(6)]
+        old = [self.ci_event("a0", required=False), self.ci_event("b0")]
+        self.assertIsNone(self.ci_run([*old, *red], lost=2, played=6))
+
+    def test_neg_input_that_is_no_object_and_one_id_with_two_contents_are_lost(self):
+        for name, given in {"null": None, "a text": "checks", "a list": ["checks"], "a number": 1}.items():
+            with self.subTest(name):
+                # the old event after it is still old: such an input holds no "checks"
+                lines = [event("bad", given, "ci_watch"), self.ci_event("b0"), *self.judged()]
+                self.assertIn("0 old CI events without a required list and 1 old green",
+                              self.ci_run(lines, lost=1, played=6))
+        twice = [self.ci_event("two"), self.ci_event("two", required=False)]
+        self.assertIsNone(self.ci_run([*twice, *self.judged()], lost=1, played=6))
+
+    def test_neg_left_out_ci_events_do_not_count_as_enough(self):
+        self.fill([*(self.ci_event(f"b{number}") for number in range(5)), *self.judged()[:2]])
+        self.refused(self.run_drill(self.CI), "2 events for R17R18, needs 3; 0 old CI events without a required "
+                                              "list and 5 old green CI events without checks left out")
+        self.assertIs(self.on_disk(self.CI)["passed"], False)
+
+    def test_neg_other_groups_are_unchanged(self):
+        """The same old inputs beside another group's own: nothing of that group is left out for them."""
+        def line(eid, inputs):
+            return json.dumps({"event_id": eid, "origin": "live", "inputs": inputs})
+
+        new = line("new", {PORT: AGREE, "ci_watch": ci(checks=True)})
+        for name, old in {"no required": ci(required=False), "green, no checks": ci()}.items():
+            with self.subTest(name):
+                self.fill([line("bad", {PORT: UNKNOWN, "ci_watch": old}), new, *clean()])
+                self.assertIsNone(self.fails_with(lost=1, doubled=0).reason)
+        self.fill([line("r0", {"reader": {**PASSED, "more": 1}, "ci_watch": ci()}),
+                   line("r1", {"reader": PASSED, "ci_watch": ci()}),
+                   line("new", {"reader": BLOCKED, "ci_watch": ci(checks=True)}), *clean(4, BLOCKED, "reader")])
+        result = self.run_drill("R26")
+        self.assertEqual((result.receipt["lost"], result.reason),
+                         (1, "1 events left out: the reader does not judge their status"))
+
+
 class CommandLineTests(Base):
     def run_cli(self, *extra):
         out, err = io.StringIO(), io.StringIO()

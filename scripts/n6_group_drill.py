@@ -15,6 +15,13 @@ for any other. A well-formed reader event with another status is therefore left 
 row of another group; the result's reason says how many were. Every other undecided event is lost, and so is
 an id that has such a content and a second one.
 
+The CI watch (R17R18) cannot judge an event without the list of required checks, and none of a green finish
+without the check runs; the first events were written before the writers stored them. An undecided event whose
+ci_watch input has no "required", or has it, has no "checks" and has a GREEN finish, is therefore left out
+before the play in the same way, and the result's reason says how many there were of each. This holds only for
+old events: one that stands in the inbox after the first ci_watch event with "checks" is never left out, and
+without such an event none is. Every other undecided event is lost here too.
+
 A drill runs only on an inbox that is empty or whose every line is one or more bytes 0x20 to 0x7E with
 its line end (LF or CRLF; the writers emit ASCII JSON) and a whole event: exactly event_id, origin and
 inputs, for this group or under known ports of other groups. With one line that is not, a blank one
@@ -222,13 +229,47 @@ def _events(rows: list[dict[str, Any]], group: str) -> dict[str, str | None]:
     return found
 
 
-def _left_out(group: str, line: str | None) -> bool:
-    """A whole reader event whose status the reader does not judge: the shadow writes no row for it, so there
-    is nothing to hand over."""
-    if group != "R26" or line is None:
-        return False
-    given = json.loads(line)["inputs"].get("reader")
-    return valid(given) and given["status"] not in STATUS_WORDS
+def _old_ci(rows: list[dict[str, Any]]) -> set[str]:
+    """The ids of the ci_watch events that stand only before the first one with "checks"; none without one."""
+    old: set[str] = set()
+    new: set[str] = set()
+    for row in rows:
+        if "ci_watch" in row["inputs"]:
+            given = row["inputs"]["ci_watch"]
+            is_new = bool(new) or (isinstance(given, dict) and "checks" in given)
+            (new if is_new else old).add(row["event_id"])
+    return old - new if new else set()
+
+
+def _left_out(group: str, line: str | None, old_ci: set[str]) -> str | None:
+    """Why there is nothing to hand over, None for an event that is played. "status": a whole reader event whose
+    status the reader does not judge, the shadow writes no row for it. "required" and "checks": what an
+    undecided ci_watch event of ``old_ci`` lacks, "checks" only with a GREEN finish."""
+    if line is None:
+        return None
+    event = json.loads(line)
+    if group == "R26":
+        given = event["inputs"].get("reader")
+        return "status" if valid(given) and given["status"] not in STATUS_WORDS else None
+    if group != "R17R18" or event["event_id"] not in old_ci or _decided(group, line):
+        return None
+    given = event["inputs"]["ci_watch"]
+    if not isinstance(given, dict):
+        return None
+    if "required" not in given:
+        return "required"
+    finish = given.get("finish")  # no "checks" here: an event of old_ci has none
+    return "checks" if isinstance(finish, dict) and finish.get("status") == "GREEN" else None
+
+
+def _why_out(why: list[str]) -> str | None:
+    """How many events were left out, in words; None for none."""
+    if not why:
+        return None
+    if "status" in why:
+        return f"{len(why)} events left out: the reader does not judge their status"
+    return (f"{why.count('required')} old CI events without a required list and "
+            f"{why.count('checks')} old green CI events without checks left out")
 
 
 def _decided(group: str, line: str | None) -> bool:
@@ -471,10 +512,11 @@ def _rehearse(group: str, root: Any, inbox: Any, before: os.stat_result, place: 
         if work is None:
             return Refused("root is not a plain folder")
         try:
-            found = _events(_read_rows(raw, work[0]), group)
-            events = {eid: line for eid, line in found.items() if not _left_out(group, line)}
-            out = len(found) - len(events)
-            reason = f"{out} events left out: the reader does not judge their status" if out else None
+            rows = _read_rows(raw, work[0])
+            found, old_ci = _events(rows, group), _old_ci(rows)
+            out = {eid: why for eid, line in found.items() if (why := _left_out(group, line, old_ci))}
+            events = {eid: line for eid, line in found.items() if eid not in out}
+            reason = _why_out(list(out.values()))
             if len(events) < MIN_EVENTS:
                 few = f"{len(events)} events for {group}, needs {MIN_EVENTS}"
                 return Refused(f"{few}; {reason}" if reason else few)
