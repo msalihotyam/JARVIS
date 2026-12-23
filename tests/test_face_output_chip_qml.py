@@ -3,7 +3,8 @@
 import re
 import unittest
 
-from PySide6.QtCore import Property, Qt, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, Property, Qt, Signal, Slot
+from PySide6.QtGui import QAccessible, QKeyEvent
 from PySide6.QtTest import QTest
 
 from jarvis.face import port, view, wire
@@ -176,6 +177,70 @@ class OutputChipQmlTests(unittest.TestCase):
         self.js(self.one("outputOpen"), "forceActiveFocus()")
         QTest.keyClick(self.view, Qt.Key.Key_Tab)
         self.assertTrue(self.one("outputSave").property("activeFocus"))
+
+    def hidden(self, name):
+        return [i for i in reading.walk(self.root) if i.objectName() == name and not i.isVisible()]
+
+    def test_held_return_saves_once(self):
+        self.show(chip("a.md"))
+        for name, call in (("outputSave", "save"), ("outputOpen", "open")):
+            for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+                with self.subTest(name=name, key=key):
+                    self.face.calls.clear()
+                    self.js(self.one(name), "forceActiveFocus()")
+                    for repeat in (False, True, True, True):
+                        QCoreApplication.sendEvent(self.view, QKeyEvent(
+                            QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier, "", repeat))
+                    pump()
+                    self.assertEqual(self.face.calls, [(call, "reply:1", 0)])
+
+    def test_no_button_without_origin(self):
+        whole = chip("a.md")
+        bad = [{k: v for k, v in whole.items() if k != key} for key in ("name", "origin", "attachmentId")]
+        bad += [{**whole, key: value} for key in ("name", "origin", "attachmentId") for value in (None, 7)]
+        bad += [chip(""), chip("  ")]
+        self.show(*bad)
+        self.assertEqual((len(self.items("outputChip")), self.buttons()), (len(bad), []))
+        for eid in ("reply:", "reply: "):
+            self._close()
+            self.show(whole, eid=eid)
+            self.assertEqual((self.names(), self.buttons()), (["a.md"], []), eid)
+        self._close()
+        self.show(whole)
+        self.assertEqual(len(self.buttons()), 2)
+
+    def test_hidden_button_has_no_focus(self):
+        self.show(chip("a.csv"))
+        (button,) = self.hidden("outputOpen")
+        self.assertFalse(button.isEnabled())
+        self.js(button, "forceActiveFocus()")
+        self.assertFalse(button.property("activeFocus"))
+        save = self.one("outputSave")
+        self.js(save, "forceActiveFocus()")
+        self.assertTrue(save.property("activeFocus"))
+        self.face.put(ready=False)                                     # hidden while it has the focus
+        pump()
+        self.assertEqual((save.isVisible(), save.isEnabled(), save.property("activeFocus")), (False, False, False))
+        QTest.keyClick(self.view, Qt.Key.Key_Return)
+        pump()
+        self.assertEqual(self.face.calls, [])
+
+    def test_disabled_button_ignores_accessible_press(self):
+        link, asked = ["ok"], []
+        row = faces.row("reply:1", chips=(port.Chip(name="a.md", size=None, kind="file"),))
+        real = view.FaceView(faces.Script(lambda: faces.vm(row, link=link[0])), faces.Clock())
+        real.setOutputReady(True)
+        real.outputOpenRequested.connect(lambda *a: asked.append(("open", *a)))
+        real.outputSaveRequested.connect(lambda *a: asked.append(("save", *a)))
+        self.load(face=lambda *_: real)
+        for link[0], calls in (("ok", [("open", "reply:1", 0), ("save", "reply:1", 0)]), ("unreachable", [])):
+            real.refresh()
+            pump()
+            asked.clear()
+            for button in self.buttons():                              # the press a screen reader sends
+                self.assertEqual(button.isEnabled(), link[0] == "ok")
+                QAccessible.queryAccessibleInterface(button).actionInterface().doAction("Press")
+            self.assertEqual((len(self.buttons()), asked, real.last_refusal), (2, calls, None), link[0])
 
     def test_notice_line_only_under_its_own_row(self):
         self.load([jarvis("reply:1", [para("Bir.")], chips=[chip("a.md")]),

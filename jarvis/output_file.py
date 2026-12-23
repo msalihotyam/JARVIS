@@ -51,6 +51,7 @@ def save(folder, name, data):
     """The path that holds `data` under `name` (or "name (2)" ...) in `folder`, or Refused.
 
     Never overwrites. A file that already has a candidate name and the same bytes is the answer.
+    A taken "name (2)" goes on with "name (3)": `read` knows one number, never "name (2) (2)".
     """
     if _bad_name(name):
         return Refused(BAD_NAME)
@@ -61,21 +62,32 @@ def save(folder, name, data):
     folder = _folder(folder)
     if isinstance(folder, Refused):
         return folder
-    stem, kind = os.path.splitext(name)
-    for n in range(1, MAX_SUFFIX + 1):
-        final = name if n == 1 else "%s (%d)%s" % (stem, n, kind)
+    stem, first, kind = _split(name)
+    for n in range(first, MAX_SUFFIX + 1):
+        final = name if n == first else "%s (%d)%s" % (stem, n, kind)
         if len(final) > MAX_NAME:
             break
         path = os.path.join(folder, final)
         there = _read_file(path)
+        if there == Refused(GONE):
+            done = _create(folder, path, data)
+            if done is not None:
+                return done
+            there = _read_file(path)  # taken meanwhile, maybe by the same bytes
         if there == data:
             return path
-        if there != Refused(GONE):  # taken, whatever it is
-            continue
-        done = _create(folder, path, data)
-        if done is not None:
-            return done
+        if there == Refused(FAILED):  # nobody knows what is there: not the same as "taken"
+            return there
     return Refused(NO_FREE_NAME)
+
+
+def _split(name):
+    """(stem, number, ending); a stem without a number from 2 to MAX_SUFFIX is whole and has 1."""
+    stem, kind = os.path.splitext(name)
+    numbered = _NUMBERED.fullmatch(stem)
+    if numbered and 2 <= int(numbered[2]) <= MAX_SUFFIX:
+        return numbered[1], int(numbered[2]), kind
+    return stem, 1, kind
 
 
 def _bad_name(name):
@@ -86,10 +98,7 @@ def _bad_name(name):
     """
     if type(name) is not str or len(name) > MAX_NAME:
         return True
-    stem, kind = os.path.splitext(name)
-    numbered = _NUMBERED.fullmatch(stem)
-    if numbered and 2 <= int(numbered[2]) <= MAX_SUFFIX:
-        stem = numbered[1]
+    stem, _, kind = _split(name)
     return name_refusal(stem + kind, kind) is not None
 
 

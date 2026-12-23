@@ -310,6 +310,53 @@ class SaveTests(Case):
             self.assertEqual(self.save(data=b"old"), self.path("a.csv"))
         self.assertEqual(self.names(), ["a (2).csv", "a.csv"])
 
+    def test_permission_error_is_not_no_free_name(self):
+        real, asked = os.lstat, []
+
+        def lstat(path, *a, **k):
+            if str(path).endswith(".csv"):
+                asked.append(os.path.basename(path))
+                raise PermissionError(13, "x")
+            return real(path, *a, **k)
+        with mock.patch.object(of.os, "lstat", lstat):
+            self.assertEqual(self.save(), R(of.FAILED))
+        self.assertEqual((asked, self.names()), (["a.csv"], []))  # no second name is tried
+
+    def test_permission_error_after_a_taken_name_is_failed(self):
+        self.put("a.csv", b"old")
+        real = open
+
+        def deny(path, *a, **k):
+            if str(path).endswith("a (2).csv"):
+                raise PermissionError(13, "x")
+            return real(path, *a, **k)
+        self.put("a (2).csv", b"locked")
+        with mock.patch.object(builtins, "open", deny):
+            self.assertEqual(self.save(), R(of.FAILED))
+        self.assertEqual(self.names(), ["a (2).csv", "a.csv"])
+
+    def test_equal_file_during_write_reused(self):
+        real = os.rename
+
+        def rename(src, dst):
+            self.put("a.csv", b"new")
+            return real(src, dst)
+        with mock.patch.object(of.os, "rename", rename):
+            self.assertEqual(self.save(), self.path("a.csv"))
+        self.assertEqual(self.names(), ["a.csv"])  # no "a (2).csv" and no .part
+
+    def test_numbered_name_can_be_read_back(self):
+        self.put("r (2).csv", b"old")
+        self.assertEqual(self.save("r (2).csv"), self.path("r (3).csv"))
+        self.assertEqual(of.read(self.root, "r (3).csv"), b"new")
+        self.assertEqual(self.save("r (2).csv"), self.path("r (3).csv"))  # and it is reused
+        self.assertEqual(self.names(), ["r (2).csv", "r (3).csv"])
+
+    def test_the_last_number_has_no_next_name(self):
+        self.put("r (99).csv", b"old")
+        self.assertEqual(self.save("r (99).csv"), R(of.NO_FREE_NAME))
+        self.assertEqual(self.names(), ["r (99).csv"])
+
     def test_save_stops_after_99(self):
         self.put("a.csv", b"old")
         for n in range(2, 99):

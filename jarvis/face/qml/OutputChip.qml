@@ -12,16 +12,16 @@ Item {
     readonly property var t: live && face.tokens ? face.tokens : ({})
     readonly property bool linked: live && face.link === "ok"
     // a file JARVIS made: an attachment carries an id or an origin, or sits on another kind of row
+    // a chip without a name, an origin field or a full row id is no file that could be asked for
     readonly property bool canSave: live && face.outputAvailable === true && entryId.startsWith("reply:")
+        && entryId.trim() !== "reply:" && str("name").trim() !== "" && given("origin") && given("attachmentId")
         && str("kind") === "file" && str("origin") === "" && str("attachmentId") === ""
     readonly property bool canOpen: canSave && openable(str("name").toLowerCase(), face.outputOpenKinds)
     readonly property real hit: t.size_control_min || 0
     readonly property real pad: t.space_10 || 0
 
-    function str(key) {
-        const v = item !== null && typeof item === "object" ? item[key] : undefined
-        return typeof v === "string" ? v : ""
-    }
+    function given(key) { return item !== null && typeof item === "object" && typeof item[key] === "string" }
+    function str(key) { return given(key) ? item[key] : "" }
     function openable(name, kinds) {
         for (let i = 0; i < kinds.length; i++)
             if (name.endsWith(kinds[i]))
@@ -79,13 +79,14 @@ Item {
         property string label
         property string accessibleName: label + " " + nameText.text
         signal activated()
+        function press(event) { if (!event.isAutoRepeat) button.activated() }      // a held key asks once
         width: Math.max(chip.hit, caption.implicitWidth + 2 * chip.pad)
         height: chip.hit
-        enabled: chip.linked
+        enabled: chip.linked && visible                        // hidden: no key and no focus either
         activeFocusOnTab: true
-        Keys.onReturnPressed: button.activated()
-        Keys.onEnterPressed: button.activated()
-        Keys.onSpacePressed: button.activated()
+        Keys.onReturnPressed: event => button.press(event)
+        Keys.onEnterPressed: event => button.press(event)
+        Keys.onSpacePressed: event => button.press(event)
         Accessible.role: Accessible.Button
         Accessible.name: accessibleName
         Accessible.onPressAction: if (button.enabled) button.activated()
