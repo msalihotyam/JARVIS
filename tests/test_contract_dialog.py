@@ -54,7 +54,11 @@ class Models:
 
     def plan(self, context):
         self.kinds.append("plan")
-        return json.dumps({**example(), "project_root": self.root, "connector_classes": [],
+        plan = example()
+        # contract-1 is the one acceptance example of the brief: a plan without its check is refused
+        plan["checks"].append({**plan["checks"][0], "check_id": "contract-1"})
+        plan["slices"][0]["check_ids"].append("contract-1")
+        return json.dumps({**plan, "project_root": self.root, "connector_classes": [],
                            "operation_classes": []})
 
 
@@ -467,6 +471,72 @@ class ChildTests(Case):
                     self.assertEqual(list(self.dir.glob("report-*")), [])
                     self.out.unlink()
                     db.unlink()
+
+    def aliases(self, path):
+        """Other names of one file, which the comparison of the paths may take for a second file."""
+        hard = self.dir / "hard.json"
+        if path.exists():
+            os.link(path, hard)
+        names = {"hard link": str(hard)}
+        if os.name == "nt":
+            plain = str(path.resolve())
+            names |= {"prefix": "\\\\?\\" + plain, "device": "\\\\.\\" + plain,
+                      "slashes": "//?/" + plain.replace("\\", "/"), "prefix, case": "\\\\?\\" + plain.upper()[:-4] + "json",
+                      "share": "\\\\localhost\\" + plain.replace(":", "$", 1),
+                      "long share": "\\\\?\\UNC\\localhost\\" + plain.replace(":", "$", 1)}
+        return names
+
+    def files(self):
+        return {p.name: p.read_bytes() for p in self.dir.iterdir() if p.is_file()}
+
+    def test_no_alias_of_an_input_is_replaced(self):
+        good = json.dumps(self.good).encode()
+        ledger = self.dir / "ledger.json"
+        SQLiteMemoryStore(ledger)
+        for flag, victim, requests in (("--db", ledger, (good, None)), ("--request", self.ask, (good, b"{"))):
+            for request in requests:
+                self.ask.unlink(missing_ok=True)
+                if request is not None:
+                    self.ask.write_bytes(request)
+                names = self.aliases(victim)
+                before = self.files()
+                for name, alias in names.items():
+                    for paths in ({flag: alias, "--report": victim}, {flag: victim, "--report": alias}):
+                        for refuses in {cd._RENAME_REFUSES, False}:  # False: the way of the other systems
+                            with (self.subTest(flag, name=name, request=request, on=paths["--report"] == alias,
+                                               refuses=refuses),
+                                  mock.patch.object(cd, "_RENAME_REFUSES", refuses)):
+                                code = cd.main(self.argv(**paths), propose=print, plan_model=print)
+                                self.assertIn(code, (1, 2))
+                                self.assertTrue(self.files() == before, "a file was changed, added or removed")
+                (self.dir / "hard.json").unlink()
+
+    def test_a_prefixed_input_path_still_works(self):
+        for refuses in {cd._RENAME_REFUSES, False}:
+            for flag, path in (("--db", self.db), ("--request", self.ask), ("--report", self.out)):
+                changes = {flag: "\\\\?\\" + str(path.resolve())} if os.name == "nt" else {}
+                with (self.subTest(flag, refuses=refuses), mock.patch.object(cd, "_RENAME_REFUSES", refuses)):
+                    self.assertEqual(self.end(argv=self.argv(**changes)), "answered")
+                    self.ask.unlink()
+                    self.assertEqual(cd.main(self.argv(**changes), propose=print, plan_model=print), 1)
+                    self.assertEqual(json.loads(self.out.read_bytes())["end"], "bad_request")
+                    self.out.unlink()
+                    self.assertEqual(list(self.dir.glob("report-*")), [])
+
+    def test_a_file_that_appears_before_the_report_is_kept(self):
+        self.ask.write_bytes(json.dumps(self.good).encode())
+        real = cd._publish
+
+        def late(tmp, path):
+            self.out.write_bytes(b"theirs")
+            real(tmp, path)
+
+        for refuses in {cd._RENAME_REFUSES, False}:
+            with (self.subTest(refuses=refuses), mock.patch.object(cd, "_RENAME_REFUSES", refuses),
+                  mock.patch.object(cd, "_publish", late)):
+                self.assertEqual(cd.main(self.argv(), propose=print, plan_model=print), 1)
+                self.assertEqual((self.out.read_bytes(), list(self.dir.glob("report-*"))), (b"theirs", []))
+            self.out.unlink()
 
     def test_a_failed_report_leaves_no_temp_file(self):
         self.ask.write_bytes(json.dumps(self.good).encode())

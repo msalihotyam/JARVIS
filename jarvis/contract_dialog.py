@@ -35,6 +35,7 @@ REPORT_CAP = 4 * 1024 * 1024  # a full read-back and its examples, escaped
 TIMEOUT_S = 1800.0
 MAX_TIMEOUT_S = 4 * 3600.0
 _POLL_S = 0.05
+_RENAME_REFUSES = os.name == "nt"  # elsewhere a rename replaces an existing file
 _FLAGS = {"--db", "--request", "--report"}
 _FIELDS = {"conversation_id", "text", "turn", "boot_id", "pending", "seen"}
 _BOOT = re.compile(r"[0-9a-f]{16}", re.ASCII)
@@ -95,12 +96,22 @@ def _pairs(argv):
     if not pairs["--report"].endswith(".json") or not Path(pairs["--report"]).name:
         return None  # a bare share (\\host\x.json) has no file name
     if len({os.path.normcase(os.path.realpath(v)) for v in pairs.values()}) != 3:
-        return None  # the report must never replace the ledger or the request
+        return None  # only the plain case: some aliases still differ here, see _publish
     return pairs
 
 
+def _publish(tmp, path):
+    """Give the finished temp file its name; an existing path is an OSError, never replaced. Comparing
+    names cannot do this: a \\\\?\\ prefix, a share or a hard link names the ledger another way."""
+    if _RENAME_REFUSES:
+        os.rename(tmp, path)
+    else:
+        os.link(tmp, path)
+        os.unlink(tmp)
+
+
 def _write_report(path, end, answer):
-    """The report as ASCII JSON, written whole: a new file of our own beside it, then replace.
+    """The report as ASCII JSON, written whole: a new file of our own beside it, then its name.
     A guessable temp name could be the ledger."""
     body = {"end": end, "reply": answer.reply, "examples": [asdict(e) for e in answer.examples],
             "brief_hash": answer.brief_hash}
@@ -110,7 +121,7 @@ def _write_report(path, end, answer):
         handle, tmp = tempfile.mkstemp(prefix="report-", suffix=".tmp", dir=Path(path).parent)
         with open(handle, "wb") as f:
             f.write(raw)
-        os.replace(tmp, path)
+        _publish(tmp, path)
         return True
     except (OSError, ValueError, TypeError):
         if tmp is not None:
