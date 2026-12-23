@@ -56,9 +56,9 @@ stderr: jarvis/n6_takeover.py reads the stored stdout and takes only verdict and
 N6E8PEND1: a counted slice without a pair is looked up with the row writer's own function (jarvis/n6_shadow.py
 conveyor_verdict) over --lanes and --events FILE (no default; the conveyor's events.jsonl, with backlog.json and
 autopilot.json beside it). Still before its last review it is waiting: not counted, no refusal, named in an INFO line on
-stderr, for at most ``MAX_WAIT`` after its last N6 run ended. Handed over ("handed to X") it is covered by that heir's pair,
-which counts once, or waits with it; the n6 rows of heirs are read for false PASSes and security too. All else, and every
-gap without --events, blocks by name as before.
+stderr, for at most ``MAX_WAIT`` after its last N6 run ended. Handed over ("handed to X"), the last heir alone decides: its
+pair covers the slice and counts once, or the slice waits with it. An heir on the way covers nothing; the n6 rows of all
+heirs are read for false PASSes and security too. All else, and every gap without --events, blocks by name as before.
 """
 
 from __future__ import annotations
@@ -637,7 +637,7 @@ def e8_readings(kpi_rows: Iterable[KpiRow], limited: Iterable[LimitedEvent], sta
     slices alone. slices: those holding a live conveyor row and a live n6 row, in recorded order; worse: each measure worse in
     any rolling E8_WINDOW window (fewer slices: the whole set); false_pass and security: over every n6 row;
     refused: a counted slice without such a pair, and defects that cannot be counted today from ``lanes``.
-    With ``events`` a slice without a pair can be covered by its heir or be waiting (N6E8PEND1 in the module text) at
+    With ``events`` a slice without a pair can be covered by its last heir or be waiting (N6E8PEND1 in the module text) at
     ``now``; the waiting ones are added to ``waiting``. Without ``now`` none waits: every run ended after it."""
     limited = tuple(limited)
     counted = _counted(limited, start)
@@ -679,10 +679,10 @@ def e8_readings(kpi_rows: Iterable[KpiRow], limited: Iterable[LimitedEvent], sta
     counts, gaps, late = counted & live, list[str](), list[str]()
     for name in sorted(counted - live):
         trail, end = trails.get(name, ([name], "doubt"))
-        heir = next((lane for lane in trail if lane in live), None)
-        waited = now - _EPOCH - ended.get(trail[-1], ended[name])  # an heir N6 did not run waits since the slice's run
-        if heir is not None and end != "doubt":
-            counts.add(heir)  # a set: one pair counts once, whoever it covers
+        last = trail[-1]  # it alone decides: a pair on the way to it covers nothing
+        waited = now - _EPOCH - ended.get(last, ended[name])  # an heir N6 did not run waits since the slice's run
+        if last in live and end != "doubt":
+            counts.add(last)  # a set: one pair counts once, whoever it covers
         elif end == "waiting" and waited > MAX_WAIT:
             late.append(f"{name} ({waited / timedelta(hours=1):.1f} hours)")
         elif end == "waiting" and waited >= timedelta(0):

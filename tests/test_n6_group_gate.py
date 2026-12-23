@@ -2028,6 +2028,43 @@ class E8PendingTests(unittest.TestCase):
                 self.conveyor(self.handed("s10", "h1"), h1=self.DONE)
                 self.assertEqual(self.refused([*kpi_rows(10), *some], runs(IDS[:11])), ([self.GAP + "s10"], []))
 
+    def middle(self, *live, **lanes):
+        """s10 went to h1, h1 to h2: a reading of ten paired slices and s10, with a live pair for each of ``live``."""
+        self.conveyor(self.handed("s10", "h1"), self.handed("h1", "h2"), *lanes.pop("events", ()),
+                      **{"h1": self.DONE, "h2": self.DONE, **lanes})
+        pairs = [dataclasses.replace(r, slice_id=name) for name in live for r in kpi_rows(1)]
+        got = self.reading([*kpi_rows(10), *pairs], runs(IDS[:11]))
+        return got["slices"], got["refused"], self.waiting
+
+    def test_heir_in_the_middle_is_no_cover(self):
+        gap = (10, [self.GAP + "s10"], [])
+        for name, h2 in (("passed", self.DONE), ("blocked", {"finished": True, "status": "BLOCKED"}),
+                         ("not judged", {"finished": True, "status": "GREEN"})):
+            with self.subTest(name):
+                self.assertEqual(self.middle("h1", h2=h2), gap)
+        with self.subTest("a third heir"):
+            more = [self.handed("h2", "h3")]
+            self.assertEqual(self.middle("h1", "h2", events=more, h3=self.DONE), gap)
+            self.assertEqual(self.middle("h3", events=more, h3=self.DONE), (11, [], []))
+        with self.subTest("the last heir has a pair"):  # it alone counts, with or without one in the middle
+            self.assertEqual(self.middle("h2"), (11, [], []))
+            self.assertEqual(self.middle("h1", "h2"), (11, [], []))
+            self.assertEqual(self.middle("h2", h2={"status": "RUNNING"}), (11, [], []))  # a pair decides, also in a new run
+
+    def test_slice_waits_with_its_last_heir_not_the_middle(self):
+        for name, more in (("running", {"h2": {"status": "RUNNING"}}), ("review", {"events": [self.review("h2")]})):
+            with self.subTest(name):
+                self.assertEqual(self.middle("h1", **more), (10, [], ["s10"]))
+        kpi = [*kpi_rows(10), *(dataclasses.replace(r, slice_id="h1") for r in kpi_rows(1))]
+        self.assertEqual(self.refused(kpi, runs(IDS[:11]), T0 + timedelta(hours=25)),
+                         ([self.LATE + "s10 (25.0 hours)"], []))
+
+    def test_middle_heir_that_n6_ran_counts_for_itself_alone(self):
+        self.middle("h1")
+        kpi = [*kpi_rows(10), *(dataclasses.replace(r, slice_id="h1") for r in kpi_rows(1))]
+        got = self.reading(kpi, runs([*IDS[:11], "h1"]))
+        self.assertEqual((got["slices"], got["refused"]), (11, [self.GAP + "s10"]))
+
     def test_handover_circle_refuses(self):
         self.conveyor(self.handed("s10", "h1"), self.handed("h1", "s10"), h1=self.DONE)
         self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
@@ -2141,6 +2178,7 @@ class E8PendingTests(unittest.TestCase):
                 self.conveyor(*events, **lanes)
                 got = self.reading(rows_, runs([*IDS[:10], src]))
                 self.assertEqual((got["false_pass"], got["security"]), (["h1"], 2))
+                self.assertEqual(got["refused"], [self.GAP + "s11"] if name in ("on the way", "n6 row alone") else [])
         self.conveyor(**lanes)  # nobody's heir: not read
         got = self.reading(kpi, runs(IDS[:11]))
         self.assertEqual((got["false_pass"], got["security"]), ([], 0))
