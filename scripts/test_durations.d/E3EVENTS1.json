@@ -1,0 +1,10 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_attn_events.TestNeverDoes": 0.1,
+  "tests.test_attn_events.TestEvents": 0.1,
+  "tests.test_attn_events.TestRaiseOnce": 0.1,
+  "tests.test_attn_events.TestRefusals": 0.1,
+  "tests.test_attn_events.TestContract": 0.1
+ }
+}
