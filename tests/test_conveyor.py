@@ -3979,6 +3979,70 @@ class TestCleanup(Base):
         self.c.pass_once()
         self.assertEqual(len(self.cli("rm")), conveyor.CLEANUP_PER_PASS + 1)
 
+    def budget_lanes(self, slow):
+        """Three removable lanes; the injected monotonic clock moves only when `slow` is called."""
+        lanes = {}
+        for i in range(3):
+            rep = self.report(f"M{i}", "PASS", where=None, mtime=self.t - conveyor.CLEANUP_S)
+            self.fake.agents.append({"id": f"000000a{i}", "name": f"M{i}", "kind": "background",
+                                     "state": "done", "sessionId": f"000000a{i}-x"})
+            lanes[f"M{i}"] = {"id": f"000000a{i}", "finished": True, "status": "PASS", "report": str(rep),
+                              "started_at": conveyor.iso(self.t - 9000)}
+        (self.base / "lanes.json").write_text(json.dumps(lanes))
+        self.mono_t = 1000.0
+        self.c.mono = lambda: self.mono_t
+        real = getattr(self.c, slow)
+
+        def slowed(*a, **k):
+            if self.in_cleanup and (slow != "run" or a[0][0] == "rm"):
+                self.mono_t += self.step
+            return real(*a, **k)
+        self.in_cleanup = False
+        cleanup = self.c.cleanup
+
+        def inside(*a, **k):
+            self.in_cleanup = True
+            try:
+                return cleanup(*a, **k)
+            finally:
+                self.in_cleanup = False
+        for p in (mock.patch.object(self.c, slow, slowed), mock.patch.object(self.c, "cleanup", inside)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_cleanup_stops_at_its_budget(self):
+        self.budget_lanes("run")
+        self.step = conveyor.CLEANUP_BUDGET_S / 2  # two removals use the budget up; the third lane waits
+        self.c.pass_once()
+        self.assertEqual([c[1] for c in self.cli("rm")], ["000000a0", "000000a1"])
+        self.assertNotIn("cleanup", self.lanes()["M2"])
+        self.c.pass_once()
+        self.assertEqual([c[1] for c in self.cli("rm")], ["000000a0", "000000a1", "000000a2"])
+
+    def test_budget_also_holds_for_lanes_with_only_a_worktree_left(self):
+        self.budget_lanes("worktree_step")
+        lanes = self.lanes()
+        for ln in lanes.values():
+            ln["cleanup"] = {"result": "removed", "step": "worktree", "retry_ts": 0}
+        (self.base / "lanes.json").write_text(json.dumps(lanes))
+        self.step = conveyor.CLEANUP_BUDGET_S / 2
+
+        def left():
+            return [n for n, ln in self.lanes().items() if "step" in ln["cleanup"]]
+        self.c.pass_once()
+        self.assertEqual(left(), ["M2"])
+        self.c.pass_once()
+        self.assertEqual(left(), [])
+
+    def test_cleanup_begins_no_lane_after_a_slow_ledger_check(self):
+        self.budget_lanes("ledger_has")
+        self.step = conveyor.CLEANUP_BUDGET_S
+        self.c.pass_once()
+        self.assertEqual(self.cli("rm"), [])
+        self.step = 0
+        self.c.pass_once()
+        self.assertEqual(len(self.cli("rm")), 3)
+
     def test_ledger_prefers_scripts_copy(self):
         c = Conveyor(self.root, self.fake, now=lambda: self.t, cmd=self.git, disk=self.fake_disk,
                      projects=self.root / "projects", mem=lambda: self.memory,
@@ -5443,6 +5507,7 @@ class TestPreserved(Base):
         self.run_cleanup()
         self.assertIs(self.lanes()["A"]["cleanup"]["in_main"], True)
         self.assertEqual(self.cleanup_ids(), [])
+        self.origin_main()  # the push it waited for (PASSBLOCK1: only a change asks the CLI again)
         self.fake.rm_rc = 0
         self.t = self.lanes()["A"]["cleanup"]["retry_ts"]
         self.c.pass_once()
@@ -5571,7 +5636,8 @@ class TestPreserved(Base):
 
 class TestCleanupBackoff(Base):
     """DETOX-CLEANUPBACKOFF1: an unchanged claude rm refusal is retried once a day (one error, one
-    cleanup_refused); a refusal whose unpushed shas changed is retried on the next pass, once."""
+    cleanup_refused); a refusal whose text changed is retried on the next pass, once. PASSBLOCK1: a
+    refusal for unpushed commits is asked again only when git shows a change (looks 1, 3, 7 days)."""
 
     fake_ledger, finished, cli = TestCleanup.fake_ledger, TestCleanup.finished, TestCleanup.cli
     g, run_git, run_cleanup = TestPreserved.g, TestPreserved.run_git, TestPreserved.run_cleanup
@@ -5601,6 +5667,10 @@ class TestCleanupBackoff(Base):
         self.fake.rm_rc = 1
         self.fake.rm_out = self.cli_refusal(f"{sha}@abc1234")
 
+    def refuse_other(self, text):  # not the unpushed-commits refusal: the daily retry stays
+        self.fake.rm_rc = 1
+        self.fake.rm_out = f"claude rm: could not remove the worktree: {text}"
+
     def count(self, event):
         return len([e for e in self.events() if e["event"] == event
                     and (event != "error" or e.get("message", "").startswith("cleanup A"))])
@@ -5609,7 +5679,7 @@ class TestCleanupBackoff(Base):
         self.assertEqual([c for c in self.cli("rm") if "--discard-unpushed" in c], [])
 
     def test_unchanged_refusal_replayed_for_7_days_is_one_error_a_day(self):
-        self.refuse(self.A)
+        self.refuse_other(self.A)
         self.run_cleanup()
         start = self.t
         self.assertRegex(self.lanes()["A"]["cleanup"]["key"], r"\A[0-9a-f]{64}\Z")  # bounded in lanes.json
@@ -5624,10 +5694,10 @@ class TestCleanupBackoff(Base):
         self.no_discard()
 
     def test_changed_refusal_is_retried_at_once_then_backs_off(self):
-        self.refuse(self.A)
+        self.refuse_other(self.A)
         self.run_cleanup()
         self.t = self.lanes()["A"]["cleanup"]["retry_ts"]
-        self.refuse(self.B)  # a new unpushed sha since the last attempt
+        self.refuse_other(self.B)  # another refusal text since the last attempt
         self.c.pass_once()
         self.assertEqual(len(self.cli("rm")), 2)
         self.t += 60
@@ -5645,11 +5715,11 @@ class TestCleanupBackoff(Base):
         self.no_discard()
 
     def test_alternating_refusal_is_at_most_two_a_day(self):
-        self.refuse(self.A)
+        self.refuse_other(self.A)
         self.run_cleanup()
         start = self.t
         while self.t < start + 3 * conveyor.CLEANUP_RETRY_S - 3600:
-            self.refuse(self.B if len(self.cli("rm")) % 2 else self.A)  # every attempt names other shas
+            self.refuse_other(self.B if len(self.cli("rm")) % 2 else self.A)  # every attempt says something else
             self.t += 3600
             self.c.pass_once()
         self.assertEqual(len(self.cli("rm")), 5)  # 1 + 2 a day, never every pass
@@ -5657,7 +5727,7 @@ class TestCleanupBackoff(Base):
 
     def test_key_and_backoff_survive_a_restart(self):
         """GERÇEK KURULUMLAR: the service restarts between cycles; lanes.json carries the key."""
-        self.refuse(self.A)
+        self.refuse_other(self.A)
         self.run_cleanup()
         key = self.lanes()["A"]["cleanup"]["key"]
         self.c.release_lock()
@@ -5673,7 +5743,7 @@ class TestCleanupBackoff(Base):
         self.c.pass_once()
         self.assertEqual(len(self.cli("rm")), 1)  # the restart does not reset the day
         self.t = self.lanes()["A"]["cleanup"]["retry_ts"]
-        self.refuse(self.B)
+        self.refuse_other(self.B)
         self.c.pass_once()
         self.t += 60
         self.c.pass_once()
@@ -5698,6 +5768,12 @@ class TestCleanupBackoff(Base):
                                 if str(v).encode("utf-8", "surrogatepass") == str(v).encode("utf-8", "replace")],
                          check)
         self.no_discard()
+
+    def test_changed_shas_do_not_use_up_the_retry_at_once_of_another_refusal(self):
+        ln = {"cleanup": {}}
+        self.c.retry_cleanup("A", ln, "rm", "r", key="b", prev={"key": "a"}, r=("x" * 8, ["b"], ["b"]))
+        self.assertNotIn("rekeyed", ln["cleanup"])
+        self.assertEqual(ln["cleanup"]["retry_ts"], self.t + conveyor.CLEANUP_LOOK_S[0])
 
     def test_malformed_previous_key_backs_off_the_day(self):
         ln = {"cleanup": {}}
@@ -5749,7 +5825,7 @@ class TestCleanupBackoff(Base):
         """N1: a week of refusals changes no tracked file: git status --short of the lane worktree
         stays empty and the root shows only the conveyor's own untracked state dirs."""
         head = self.g("rev-parse", "HEAD", cwd=self.wt)
-        self.refuse(self.A)
+        self.refuse_other(self.A)
         self.run_cleanup()
         before = [self.g("rev-parse", "HEAD"), self.g("symbolic-ref", "HEAD"), self.g("branch", "--list"),
                   self.g("status", "--short", "--untracked-files=no"), len(self.cli("stop"))]
@@ -5773,6 +5849,177 @@ class TestCleanupBackoff(Base):
         self.assertFalse((self.root / "data" / "jarvis.db").exists())
         self.no_discard()
 
+    def head(self):
+        return self.g("rev-parse", "HEAD", cwd=self.wt).strip()
+
+    def unpushed(self, name="g.txt"):
+        """A lane commit integrated on the local main but not pushed: claude rm refuses it."""
+        (self.wt / name).write_text("work\n")
+        self.g("add", name, cwd=self.wt)
+        self.g("commit", "-q", "-m", name, cwd=self.wt)
+        self.g("cherry-pick", "-x", self.head())
+        self.refuse(self.head())
+        return self.head()
+
+    def look(self):
+        """One pass at the lane's next retry time; the days until the look after it."""
+        self.t = self.lanes()["A"]["cleanup"]["retry_ts"]
+        self.c.pass_once()
+        return (self.lanes()["A"]["cleanup"]["retry_ts"] - self.t) / 86400
+
+    def test_neg_refused_rm_not_asked_again_while_shas_same(self):
+        self.unpushed()
+        self.run_cleanup()
+        start, agents = self.t, len(self.cli("rm"))
+        while self.t < start + 30 * 86400:
+            self.t += 6 * 3600
+            self.c.pass_once()
+        self.assertEqual((agents, len(self.cli("rm"))), (1, 1))
+        self.assertEqual((self.count("error"), self.count("cleanup_refused")), (1, 1))
+        self.assertEqual([round(e["days"]) for e in self.events() if e["event"] == "cleanup_waits"], [3, 7, 7, 7, 7])
+        self.assertTrue(self.wt.exists())
+
+    def test_neg_retry_gap_grows_to_seven_days(self):
+        self.unpushed()
+        self.run_cleanup()
+        self.assertEqual(self.lanes()["A"]["cleanup"]["retry_ts"] - self.t, 86400)
+        self.assertEqual([round(self.look()) for _ in range(5)], [3, 7, 7, 7, 7])
+        for bad in (True, -1, 99, "2", None, 1.0):  # a hand-edited count starts over, never past the cap
+            self.assertEqual(self.c.rm_looks({"looks": bad}), 0, repr(bad))
+        self.assertEqual(self.c.rm_looks({"looks": 2}), 2)
+
+    def test_rm_asked_again_when_shas_changed(self):
+        self.unpushed()
+        self.run_cleanup()
+        self.look()
+        self.assertEqual(len(self.cli("rm")), 1)
+        self.unpushed("more.txt")
+        self.assertEqual(round(self.look()), 1)  # another key: the gaps start over
+        self.assertEqual(len(self.cli("rm")), 2)
+        self.assertEqual(round(self.look()), 3)
+        self.assertEqual(len(self.cli("rm")), 2)
+
+    def test_rm_asked_again_when_the_refused_sha_is_pushed(self):
+        self.unpushed()
+        self.run_cleanup()
+        self.g("update-ref", "refs/remotes/origin/lane-a", self.head())
+        self.fake.rm_rc = 0
+        self.t = self.lanes()["A"]["cleanup"]["retry_ts"]
+        self.c.pass_once()
+        self.assertEqual(len(self.cli("rm")), 2)
+        self.no_discard()
+
+    def test_rm_asked_again_when_head_left_the_refused_set(self):
+        """PASSBLOCK1FIX: the refused sha stays unpushed on its branch, but HEAD is not it any more."""
+        for name, on_main in (("pushed", False), ("unpushed parent", False), ("local main", True)):
+            with self.subTest(head=name):
+                self.tearDown()
+                self.setUp()
+                base = self.head()
+                if name == "pushed":
+                    self.g("update-ref", "refs/remotes/origin/main", base)
+                self.unpushed()
+                self.run_cleanup()
+                self.assertEqual(round(self.look()), 3)
+                self.assertEqual(len(self.cli("rm")), 1)
+                self.g("branch", "keep", cwd=self.wt)
+                self.g("switch", "-q", "-C", "lane-a", "main" if on_main else base, cwd=self.wt)
+                self.look()
+                self.assertEqual(len(self.cli("rm")), 2)
+                self.no_discard()
+
+    def test_neg_head_that_was_never_the_refused_sha_is_no_change(self):
+        """HEAD was pushed already when the CLI refused another sha: the same answer is not asked for at every look."""
+        base = self.head()
+        self.g("update-ref", "refs/remotes/origin/main", base)
+        self.unpushed()
+        self.g("branch", "keep", cwd=self.wt)
+        self.g("switch", "-q", "-C", "lane-a", base, cwd=self.wt)
+        self.run_cleanup()
+        self.assertEqual(self.lanes()["A"]["cleanup"]["head"], "")
+        self.assertEqual([round(self.look()) for _ in range(3)], [3, 7, 7])
+        self.assertEqual(len(self.cli("rm")), 1)
+
+    def test_rm_asked_once_when_head_left_and_the_cli_repeats_itself(self):
+        base = self.head()
+        self.g("update-ref", "refs/remotes/origin/main", base)
+        self.unpushed()
+        self.run_cleanup()
+        self.g("branch", "keep", cwd=self.wt)
+        self.g("switch", "-q", "-C", "lane-a", base, cwd=self.wt)
+        for _ in range(4):
+            self.look()
+        self.assertEqual(len(self.cli("rm")), 2)
+
+    def test_rm_asked_again_when_head_moves_inside_the_refused_set(self):
+        first = self.unpushed()
+        second = self.unpushed("more.txt")
+        self.fake.rm_out = self.cli_refusal(f"{first}@abc1234", f"{second}@abc1234")
+        self.run_cleanup()
+        self.assertEqual(self.lanes()["A"]["cleanup"]["head"], second)
+        self.look()
+        self.assertEqual(len(self.cli("rm")), 1)
+        self.g("branch", "keep", cwd=self.wt)
+        self.g("switch", "-q", "-C", "lane-a", first, cwd=self.wt)
+        self.look()
+        self.assertEqual(len(self.cli("rm")), 2)
+
+    def test_neg_refusal_record_without_a_usable_head(self):
+        sha = self.unpushed()
+        self.run_cleanup()
+        good = self.lanes()["A"]["cleanup"]["refused"]
+        sess = [{"id": self.cli("rm")[0][1], "cwd": str(self.wt)}]
+        for bad in ({}, {"head": None}, {"head": 7}, {"head": [sha]}, {"head": "x"}, {"head": sha + "\n"}):
+            self.assertTrue(self.c.rm_waits("A", {}, {"refused": good, **bad}, sess), repr(bad))
+        self.g("update-ref", "refs/remotes/origin/main", self.g("rev-parse", "HEAD~1", cwd=self.wt).strip())
+        self.g("branch", "keep", cwd=self.wt)
+        self.g("switch", "-q", "-C", "lane-a", "HEAD~1", cwd=self.wt)
+        self.assertFalse(self.c.rm_waits("A", {}, {"refused": good}, sess))
+
+    def test_a_gone_worktree_is_judged_as_before(self):
+        self.unpushed()
+        self.run_cleanup()
+        self.g("worktree", "remove", "--force", str(self.wt))
+        self.look()
+        self.assertIn("preserved", self.lanes()["A"])  # today's own check of the session, not one more look
+        self.assertEqual((self.count("cleanup_waits"), len(self.cli("rm"))), (0, 1))
+
+    def test_rm_asked_again_when_the_discard_proof_holds(self):
+        sha = self.unpushed()
+        sid = self.run_cleanup()
+        self.look()
+        self.assertEqual(self.cli("rm"), [["rm", sid]])
+        self.origin_main()  # main was pushed: rm_discard's proof holds now
+        self.look()
+        self.assertEqual(self.cli("rm")[1:], [["rm", sid], ["rm", sid, "--discard-unpushed", f"{sha}@abc1234"]])
+
+    def test_neg_git_error_at_a_look_is_no_change(self):
+        self.unpushed()
+        self.run_cleanup()
+        run = self.c.cmd
+        self.c.cmd = lambda args, **kw: (128, "fatal") if "--remotes" in args else run(args, **kw)
+        self.assertEqual(round(self.look()), 3)
+        self.assertEqual(len(self.cli("rm")), 1)
+        self.assertEqual(self.count("cleanup_look_error"), 1)
+
+    def test_neg_unreadable_refusal_record_asks_as_before(self):
+        self.unpushed()
+        self.run_cleanup()
+        good = self.lanes()["A"]["cleanup"]["refused"]
+        sess = [{"id": self.cli("rm")[0][1], "cwd": str(self.wt)}]
+        self.assertTrue(self.c.rm_waits("A", {}, {"refused": good}, sess))
+        self.assertFalse(self.c.rm_waits("A", {}, {"refused": good}, [{"id": "other", "cwd": str(self.wt)}]))
+        pad = "x" * conveyor.REFUSED_MAX + good  # still parses: only the cap refuses it
+        self.assertIsNotNone(self.c.rm_refusal(pad))
+        for bad in (None, 7, ["x"], "", good + " tail", pad):
+            self.assertFalse(self.c.rm_waits("A", {}, {"refused": bad}, sess), repr(bad)[:80])
+
+    def test_neg_long_refusal_is_not_kept(self):
+        ln = {"cleanup": {}}
+        toks = [f"{self.A}@abc"] * 100
+        self.c.retry_cleanup("A", ln, "rm", "r", key="k", r=("s", toks, [self.A] * 100))
+        self.assertNotIn("refused", ln["cleanup"])
+        self.assertEqual(ln["cleanup"]["retry_ts"], self.t + 86400)
 
 class TestEarlyStop(Base):
     """A finished lane's live session is `claude stop`ped at once (memory); rm stays at CLEANUP_S."""

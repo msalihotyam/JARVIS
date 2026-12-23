@@ -1,11 +1,18 @@
 """REBASEGATE1: a member origin/main moved under goes back as ONE rebase lane before it can board a train."""
+import contextlib
+import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
+import time
+import types
 import unittest
+import _winapi
 from pathlib import Path
+from unittest import mock
 
 from tests import adversarial
 from tests import test_conveyor as tc
@@ -279,6 +286,30 @@ NEW = "9" * 40  # the replayed commit
 OLD = "1" * 40  # the member's reviewed pick
 
 
+class FakeProcs:
+    """The process table: pid -> start time. A run is ended only when both match."""
+
+    def __init__(self):
+        self.live, self.ended, self.held = {}, [], {}  # held: ended, but an open handle still answers for it
+
+    def tree(self):
+        return {p: (1, "python.exe") for p in self.live}
+
+    def created(self, pid):
+        if pid not in self.live and pid not in self.held:
+            raise OSError("gone")
+        return self.live.get(pid, self.held.get(pid))
+
+    def terminate(self, pid, born):
+        if pid not in self.live:
+            raise OSError("gone")
+        if self.live[pid] != born:
+            return False
+        self.live.pop(pid)
+        self.ended.append(pid)
+        return True
+
+
 class TestRebaseAuto(TestRebaseGate):
     """STACKAUTO1: before an RB lane, a model-free replay of the picks onto origin/main in a temp worktree."""
 
@@ -286,28 +317,61 @@ class TestRebaseAuto(TestRebaseGate):
         super().setUp()
         self.wt = str(self.c.root / ".claude" / "worktrees" / "A-auto")
         self.pick_rc, self.test_rc, self.test_raise, self.new, self.diffs, self.calls = 0, 0, None, [NEW], {}, []
+        self.hold, self.log_text, self.rm_rc, self.branch_rc = False, None, 0, 0
+        self.runs, self.pid, self.killed = [], 4000, []
+        self.procs = self.c.procs = FakeProcs()
+        self.c.popen = self.popen
         inner = self.c.cmd
 
         def cmd(args, *x, **k):  # the replay's git and test runs; everything else as TestRebaseGate fakes it
             a = list(args)
             self.calls.append(a)
+            auto = any("-auto" in str(p) for p in a)  # a replay's worktree, whatever its member
             if "worktree" in a and ("add" in a or "remove" in a):
-                return 0, ""
-            if self.wt in a and "cherry-pick" in a:  # self.wt follows the source stale() set up
+                return (self.rm_rc if "remove" in a else 0), ""
+            if auto and "cherry-pick" in a:
                 return self.pick_rc, "CONFLICT (content)" if self.pick_rc else ""
-            if self.wt in a and "rev-list" in a:
+            if auto and "rev-list" in a:
                 return 0, "".join(s + "\n" for s in self.new)
             if "diff-tree" in a:
                 return 0, self.diffs.get(a[-1], "diff --git a/x b/x\n+x\n")
-            if a[0] == sys.executable:
-                self.test_timeout = k.get("timeout")
-                if self.test_raise:
-                    raise self.test_raise
-                return self.test_rc, "FAILED (failures=1)\n" if self.test_rc else "Ran 4 tests in 0.1s\n\nOK\n"
             if a[:2] == ["git", "branch"]:
-                return 0, ""
+                return self.branch_rc, ""
             return inner(args, *x, **k)
         self.c.cmd = cmd
+
+    def popen(self, argv, **k):
+        """The run's wrapper: it writes the log and, unless the test holds the run open, the exit code."""
+        self.runs.append((argv, k))
+        if self.test_raise:
+            raise self.test_raise
+        self.pid += 1
+        pid, self.procs.live[self.pid] = self.pid, 7000 + self.pid
+        text = self.log_text
+        if text is None:
+            text = "FAILED (failures=1)\n" if self.test_rc else "Ran 4 tests in 0.1s\n\nOK\n"
+        k["stdout"].write(text.encode())
+        if not self.hold:
+            Path(argv[4]).write_text(str(self.test_rc))
+
+        def kill():
+            self.killed.append(pid)
+            self.procs.live.pop(pid)
+        return types.SimpleNamespace(pid=pid, kill=kill)
+
+    def one(self, ap, lanes=None):
+        """One pass, in the order of chain_walk and chain_train."""
+        self.c.chain_pending = []
+        self.c.rebase_tick(ap)
+        self.c.chain_train(lanes or {}, ap, set())
+        return ap
+
+    def train(self, ap, lanes=None):
+        """Passes until the test run that this pass started has been read (or is held open by the test)."""
+        self.c.chain_train(lanes or {}, ap, set())
+        while ap.get("rebase_run") and not self.hold:
+            self.one(ap, lanes)
+        return ap
 
     def stale(self, run=RUN, src="A"):
         self.backlog(self.source(src, ["scripts/a.py"], run=run))
@@ -328,22 +392,25 @@ class TestRebaseAuto(TestRebaseGate):
         ap = self.train(self.stale())
         self.assert_skipped(ap, "cherry-pick conflict rc=1")
         self.assertFalse([a for a in self.calls if a[0] == sys.executable])  # no test run after a conflict
+        self.assertEqual(self.runs, [])
 
     def test_neg_patch_id_change_falls_back(self):
         self.diffs[NEW] = "diff --git a/x b/x\n+y\n"  # the replay changed the pick's content
         ap = self.train(self.stale())
         self.assert_skipped(ap, "patch-id changed")
         self.assertFalse([a for a in self.calls if a[0] == sys.executable])
+        self.assertEqual(self.runs, [])
 
     def test_neg_red_tests_fall_back(self):
         self.test_rc = 1
         ap = self.train(self.stale())
         self.assert_skipped(ap, "tests red rc=1")
         self.assertFalse([a for a in self.calls if a[:2] == ["git", "branch"]])
-        run = next(a for a in self.calls if a[0] == sys.executable)
+        run = self.runs[0][0][5:]
+        self.assertEqual(run[0], sys.executable)
         self.assertEqual(run[1:], [str(Path(self.wt) / "scripts" / "test_parallel.py"),
                                    "tests.test_mod_a", "tests.test_mod_b"])  # the Run line's modules, in the worktree
-        self.assertEqual(self.test_timeout, conveyor.REBASE_AUTO_TEST_S)
+        self.assertEqual(self.c.auto_state()["rebase_run"]["limit"], conveyor.REBASE_AUTO_TEST_S)
 
     def test_replayed_member_gathers_then_boards_with_its_replayed_pick(self):
         """CONVPACK1: STACKAUTO1 and TRAINBATCH1 in one chain_train: the replay runs once, the replayed
@@ -363,6 +430,8 @@ class TestRebaseAuto(TestRebaseGate):
         ap["chain_slices"] = [{"id": "CLREV-X"}]
         lanes = {"CLREV-X": {"status": None}}  # a chain review still running: a train of one waits
         self.c.chain_pending = []
+        self.c.chain_train(dict(lanes), ap, set())  # PASSBLOCK1: starts the test run, a later pass reads it
+        self.c.rebase_tick(ap)
         for _ in range(2):  # the second pass must not replay it again
             self.c.chain_train(dict(lanes), ap, set())
             self.assertFalse(ap.get("train_open"))
@@ -435,12 +504,534 @@ class TestRebaseAuto(TestRebaseGate):
         self.assertEqual(self.git.pushes(), [])
 
 
+class TestRebaseRun(TestRebaseAuto):
+    """PASSBLOCK1: the test run of a clean replay is a child of its own; a pass starts it, a later pass reads it."""
+    LIMIT = conveyor.REBASE_AUTO_TEST_S
+    KEY = "A@" + OLD
+
+    def open_run(self, **k):
+        self.hold = True
+        return self.train(self.stale(**k))
+
+    def mine(self, ap, src="A"):
+        return next(m for m in ap["train_ready"] if m["src"] == src)
+
+    def end(self, rc=0):
+        """The held run ends by itself with this exit code."""
+        self.hold = False
+        Path(self.runs[-1][0][4]).write_text(str(rc))
+        self.procs.live.clear()
+
+    def replayed_is_fresh(self):
+        """The replayed pick sits on origin/main, so nothing landed after its parent."""
+        inner = self.c.cmd
+
+        def cmd(args, *x, **k):
+            a = list(args)
+            if "--parents" in a and a[-1] == NEW:
+                return 0, f"{NEW} {ORIGIN}\n"
+            if "log" in a and any(str(p).startswith(ORIGIN + "..") for p in a):
+                return 0, ""
+            return inner(args, *x, **k)
+        self.c.cmd = cmd
+
+    def whys(self, kind="rebase_auto_skipped"):
+        return [e["why"] for e in self.kinds(kind)]
+
+    def test_neg_member_with_open_rebase_run_is_in_no_train(self):
+        ap = self.open_run()
+        rec = self.c.auto_state()["rebase_run"]  # on disk at once, not only in this pass's memory
+        self.assertEqual(rec, ap["rebase_run"])
+        self.assertEqual((rec["key"], rec["main"], rec["pid"], rec["born"], rec["limit"], rec["started"]),
+                         (self.KEY, ORIGIN, 4001, 11001, self.LIMIT, self.t))
+        self.assertEqual(self.runs[0][0][4], rec["log"] + ".rc")
+        self.assertEqual(Path(rec["log"]).parent, self.base / "rebase-auto")
+        for _ in range(3):
+            self.t += 60
+            self.one(ap)
+            self.assertIsNone(ap.get("train_open"))
+            self.assertEqual([(m["key"], m["picks"]) for m in ap["train_ready"]], [(self.KEY, [OLD])])
+        self.assertEqual((len(self.runs), self.procs.ended, self.kinds("train_queued")), (1, [], []))
+        self.assertEqual(self.kinds("rebase_auto") + self.kinds("rebase_auto_skipped") + self.kinds("rebase_queued"), [])
+        self.assertEqual(self.removes(), [])  # its worktree is in use
+
+    def test_open_rebase_run_does_not_hold_other_members(self):
+        self.hold = True
+        ap = self.stale()
+        self.backlog(self.source("A", ["scripts/a.py"]), self.source("B", ["scripts/b.py"]))
+        ap["train_ready"].append(self.mem("B", "2" * 40, ["scripts/b.py"], 2))
+        self.train(ap)
+        self.assertEqual(ap["train_open"]["members"], ["B@" + "2" * 40])
+        self.assertEqual(self.mine(ap)["picks"], [OLD])
+        self.assertEqual(ap["rebase_run"]["key"], self.KEY)
+
+    def test_neg_red_run_is_a_skip(self):
+        ap = self.open_run()
+        self.end(1)
+        self.one(ap)
+        self.assert_skipped(ap, "tests red rc=1")
+        self.assertNotIn("rebase_run", ap)
+        self.assertEqual(self.removes(), [["git", "worktree", "remove", "--force", self.wt]])
+
+    def test_green_run_gives_todays_result(self):
+        ap = self.open_run()
+        self.end()
+        self.one(ap)
+        self.assertEqual(ap["train_open"]["members"], [self.KEY])
+        m = self.mine(ap)
+        self.assertEqual((m["key"], m["sha"], m["picks"], "untested" in m), (self.KEY, OLD, [NEW], False))
+        self.assertEqual([(e["key"], e["old"], e["new"], e["main"], e["tests"]) for e in self.kinds("rebase_auto")],
+                         [(self.KEY, [OLD], [NEW], ORIGIN, "Ran 4 tests in 0.1s")])
+        self.assertIn(["git", "branch", f"rebase-auto/A-{ORIGIN[:12]}", NEW], self.calls)
+        self.assertEqual(self.kinds("rebase_queued") + self.kinds("rebase_auto_skipped")
+                         + self.kinds("rebase_auto_untested"), [])
+        self.assertNotIn("rebase_run", ap)
+
+    def test_timed_out_run_rides_untested_and_says_so(self):
+        ap = self.open_run()
+        self.t += self.LIMIT - 1
+        self.one(ap)
+        self.assertEqual((self.procs.ended, ap.get("train_open")), ([], None))
+        self.t += 1
+        self.one(ap)
+        self.assertEqual(self.procs.ended, [4001])
+        self.assertEqual(ap["train_open"]["members"], [self.KEY])
+        self.assertEqual((self.mine(ap)["picks"], self.mine(ap)["untested"]), ([NEW], True))
+        self.assertEqual([(e["key"], e["new"], e["tests"]) for e in self.kinds("rebase_auto_untested")],
+                         [(self.KEY, [NEW], "time limit 600 s, no red test")])
+        self.assertEqual(self.kinds("rebase_auto") + self.kinds("rebase_auto_skipped"), [])
+        self.assertEqual(self.removes(), [["git", "worktree", "remove", "--force", self.wt]])
+
+    def red_train(self, ap):
+        tid = ap["train_open"]["id"]
+        self.hold = False
+        self.c.chain_pending = []
+        self.c.chain_train({tid: {"finished": True, "status": "BLOCKED"}}, ap, set())
+        return ap
+
+    def test_neg_untested_member_of_a_red_train_goes_to_rebase(self):
+        self.replayed_is_fresh()
+        ap = self.open_run()
+        self.t += self.LIMIT
+        self.one(ap)
+        self.red_train(ap)
+        self.one(ap)
+        self.assertIn("ARB", self.backlog_ids())
+        self.assertEqual([m["src"] for m in ap["train_ready"]], [])
+        self.assertIsNone(ap.get("train_open"))
+        self.assertEqual((len(self.kinds("rebase_queued")), len(self.runs)), (1, 1))  # no second auto replay
+        self.assertIn("its untested auto replay stood in a red train",
+                      (self.base / "prompts" / "ARB.md").read_text("utf-8"))
+
+    def test_neg_untested_member_leaves_a_red_train_of_two_and_the_other_stays(self):
+        self.replayed_is_fresh()
+        self.hold = True
+        ap = self.stale()
+        self.backlog(self.source("A", ["scripts/a.py"]), self.source("B", ["scripts/b.py"]))
+        self.train(ap)
+        ap["train_ready"].append(self.mem("B", "2" * 40, ["scripts/b.py"], 2))
+        self.t += self.LIMIT
+        self.one(ap)
+        self.assertEqual(sorted(ap["train_open"]["members"]), [self.KEY, "B@" + "2" * 40])
+        self.red_train(ap)
+        self.one(ap)
+        self.assertIn("ARB", self.backlog_ids())
+        self.assertNotIn("BRB", self.backlog_ids())
+        self.assertNotIn("A", [m["src"] for m in ap["train_ready"]])
+
+    def test_tested_member_of_a_red_train_gets_no_rebase_lane(self):
+        self.replayed_is_fresh()
+        ap = self.train(self.stale())
+        self.red_train(ap)
+        self.one(ap)
+        self.assertNotIn("ARB", self.backlog_ids())
+
+    def test_neg_result_for_old_main_is_thrown_away(self):
+        ap = self.open_run()
+        new_main = "8" * 40
+        self.git.origin = new_main
+        self.one(ap)
+        self.assertEqual(self.procs.ended, [4001])
+        self.assertIsNone(ap.get("train_open"))
+        self.assertEqual(self.whys("rebase_auto_dropped"), ["main moved"])
+        self.assertEqual(self.mine(ap)["picks"], [OLD])
+        self.assertEqual((self.kinds("rebase_auto"), self.kinds("rebase_queued")), ([], []))
+        self.assertEqual((len(self.runs), ap["rebase_run"]["main"]), (2, new_main))  # tried under the new main
+
+    def test_neg_finished_result_for_another_main_is_not_taken(self):
+        for bad in ({"main": "8" * 40}, {"key": "B@" + OLD}, {"state": "passed"}, {"state": None}, {"new": []}):
+            with self.subTest(bad=str(bad)[:80]):
+                self.tearDown()
+                self.setUp()
+                ap = self.open_run()
+                rec = ap.pop("rebase_run")
+                self.mine(ap)["rebased"] = {**rec, "state": "green", "why": "", "tests": "", **bad}
+                self.c.chain_train({}, ap, set())
+                self.assertEqual(self.whys("rebase_auto_dropped"), ["the result is not for this main"])
+                self.assertEqual(self.kinds("rebase_auto"), [])
+                self.assertIsNone(ap.get("train_open"))
+                self.assertNotIn("rebased", self.mine(ap) if ap["train_ready"] else {})
+
+    def test_neg_foreign_pid_is_never_ended(self):
+        for case in ("before the limit", "limit", "main moved", "member left"):
+            with self.subTest(case=case):
+                self.tearDown()
+                self.setUp()
+                ap = self.open_run()
+                self.procs.live[4001] = 99  # the pid now belongs to another process
+                if case == "before the limit":
+                    self.one(ap)
+                    self.assert_skipped(ap, "the run ended without a result")  # not kept open by a stranger
+                    continue
+                if case == "limit":
+                    self.t += self.LIMIT * 2
+                elif case == "main moved":
+                    self.git.origin = "8" * 40
+                else:
+                    ap["train_ready"] = []
+                self.one(ap)
+                self.assertEqual((self.procs.ended, self.procs.live.get(4001)), ([], 99))
+                self.assertNotEqual((ap.get("rebase_run") or {}).get("pid"), 4001)
+                self.assertEqual(self.kinds("rebase_auto") + self.kinds("rebase_auto_untested"), [])
+
+    def test_neg_restart_without_result_is_no_pass(self):
+        ap = self.open_run()
+        self.procs.live.clear()
+        self.c.rebase_proc = None
+        self.assertTrue(self.c.write_atomic(self.c.auto_file, json.dumps({"since": 0, **ap})))
+        ap = self.c.auto_state()  # what a restarted conveyor reads
+        self.one(ap)
+        self.assert_skipped(ap, "the run ended without a result")
+        self.assertEqual(self.kinds("rebase_auto") + self.kinds("rebase_auto_untested"), [])
+
+    def test_neg_ended_run_whose_handle_is_still_held_is_not_running(self):
+        """The conveyor's own Popen keeps the handle: Windows still gives the start time of the ended process."""
+        ap = self.open_run()
+        self.procs.held = dict(self.procs.live)
+        self.procs.live.clear()
+        self.one(ap)
+        self.assert_skipped(ap, "the run ended without a result")
+
+    def test_ended_run_of_a_member_that_left_frees_the_slot(self):
+        ap = self.open_run()
+        ap["train_ready"] = []
+        self.procs.live.clear()
+        self.c.rebase_tick(ap)
+        self.assertEqual((self.procs.ended, "rebase_run" in ap), ([], False))
+        self.assertEqual(self.whys("rebase_auto_dropped"), ["the member left the train"])
+
+    # ---- one run at a time, the record ----------------------------------
+    def test_second_stale_member_waits_for_the_first_run(self):
+        self.hold = True
+        ap = self.stale()
+        self.backlog(self.source("A", ["scripts/a.py"]), self.source("B", ["scripts/a.py"]))
+        ap["train_ready"].append(self.mem("B", "2" * 40, ["scripts/a.py"], 2))
+        for _ in range(3):
+            self.one(ap)
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(list(ap["rebase_auto"]), [self.KEY])
+        self.assertEqual([m["src"] for m in ap["train_ready"]], ["A", "B"])
+        self.assertEqual(self.kinds("rebase_queued"), [])
+
+    def test_neg_malformed_record_is_dropped_and_ends_nothing(self):
+        out = str(self.base / "x.log")
+        for bad in ({"key": 1}, {"src": None}, {"main": "x"}, {"pid": True}, {"pid": 0}, {"pid": 2 ** 32}, {"born": True},
+                    {"born": -1}, {"born": 2 ** 63}, {"started": True}, {"started": "1"}, {"limit": False}, {"limit": 1e12},
+                    {"new": []}, {"new": "9" * 40}, {"new": ["x"]}, {"wt": "../A-auto"}, {"wt": "main"}, {"log": out},
+                    {"log": 5}, {"src": "B"}, {"src": "A\0"}, {"src": ""}, {"src": "A", "wt": "B-auto"}, {"started": 1.0},
+                    {"wt": "A-auto-auto"}, {"wt": "A-autoX-auto"}, {"wt": "A-auto-000000000000"}, {"src": "", "wt": "-auto"},
+                    *({"log": str(self.base / "rebase-auto" / n)} for n in
+                      ("\0", "a\0.log", "A.log\0", "\ud800.log", "A.log:x", "NUL", "..", "", "*.log"))):
+            with self.subTest(bad=str(bad)[:80]):
+                self.tearDown()
+                self.setUp()
+                ap = self.open_run()
+                ap["rebase_run"] = {**ap["rebase_run"], **bad}
+                self.t += self.LIMIT * 2
+                self.c.rebase_tick(ap)
+                self.assertNotIn("rebase_run", ap)
+                self.assertEqual(self.whys("rebase_auto_dropped"), ["unreadable run record"])
+                self.assertEqual((self.procs.ended, self.removes(), "rebased" in self.mine(ap)), ([], [], False))
+
+    def test_run_of_a_member_that_left_is_ended(self):
+        ap = self.open_run()
+        ap["train_ready"] = []
+        self.c.rebase_tick(ap)
+        self.assertEqual((self.procs.ended, "rebase_run" in ap), ([4001], False))
+        self.assertEqual(self.whys("rebase_auto_dropped"), ["the member left the train"])
+
+    def test_neg_start_time_in_the_future_does_not_keep_a_run_open(self):
+        ap = self.open_run()
+        self.t -= 5000
+        self.one(ap)
+        self.assertEqual((self.procs.ended, "rebase_run" in ap), ([4001], False))
+
+    # ---- what the run left behind ----------------------------------------
+    def past_limit(self, ap):
+        self.t += self.LIMIT
+        self.one(ap)
+        return ap
+
+    def test_neg_red_test_before_the_limit_is_a_skip(self):
+        for line in ("FAIL: test_x (tests.test_a.T.test_x)", "ERROR: test_x (tests.test_a.T)", "PROBLEM: no tests",
+                     "===== FAILED tests.test_a", "tests.test_a.T.test_x: FAIL alone",
+                     "TIMEOUT: test_a.T after 120s; last test line: none",
+                     "kayıt eskidi: test_b: 1.0s -> 9.0sTIMEOUT: test_a.T after 120s; last test line: none", "NOT ACCOUNTED: test_a: ran 1 of 2",
+                     "MISMATCH: the units differ from the discovered set (1 vs 2)", "TRIPWIRE: data/jarvis.db* changed"):
+            with self.subTest(line=line):
+                self.tearDown()
+                self.setUp()
+                self.log_text = f"start\r\n{line}\r\n"
+                self.assert_skipped(self.past_limit(self.open_run()), "tests red before the time limit")
+
+    def test_lines_of_a_run_with_no_red_test_still_ride_untested(self):
+        self.log_text = ("9 modules, 40 tests discovered\r\nwaiting for a free test worker token (machine budget 4)\r\n"
+                         "kayıt eskidi: test_a.TIMEOUT: 1.0s -> 9.0s\r\nWARNING: load-sensitive list: 0 ids\r\n")
+        self.assertTrue(self.mine(self.past_limit(self.open_run()))["untested"])
+
+    def test_real_test_parallel_timeout_line_is_red(self):
+        """The line as run_unit itself prints it, before any other unit has ended."""
+        from scripts import test_parallel
+        out, proc = io.StringIO(), mock.Mock(pid=1, returncode=1)
+        proc.communicate.side_effect = [subprocess.TimeoutExpired("x", 1), ("", "")]
+        unit = test_parallel.Unit("test_a", ["T"], ["tests.test_a.T.test_x"], 1.0, False)
+        with contextlib.redirect_stdout(out), mock.patch.object(test_parallel.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(test_parallel.subprocess, "run"), \
+                mock.patch.object(test_parallel.os, "killpg", create=True):
+            self.assertFalse(test_parallel.run_unit(sys.executable, unit, {}, None).ok)
+        self.assertRegex(out.getvalue(), conveyor.REBASE_RED_RE)
+
+    def test_neg_log_that_cannot_be_read_is_no_untested_ride(self):
+        ap = self.open_run()
+        os.truncate(ap["rebase_run"]["log"], conveyor.REBASE_LOG_MAX + 1)
+        self.assert_skipped(self.past_limit(ap), "time limit, run log unreadable")
+        self.tearDown()
+        self.setUp()
+        ap = self.open_run()
+        os.remove(ap["rebase_run"]["log"])
+        self.assert_skipped(self.past_limit(ap), "time limit, run log unreadable")
+
+    def test_neg_odd_exit_code_file_is_no_pass(self):
+        for raw in (b"", b"0 0", b"zero", b"\xff\xfe0", b"0" * 40, b"\x00", b"+0"):
+            with self.subTest(raw=raw[:20]):
+                self.tearDown()
+                self.setUp()
+                ap = self.open_run()
+                Path(ap["rebase_run"]["log"] + ".rc").write_bytes(raw)
+                self.procs.live.clear()
+                self.one(ap)
+                self.assert_skipped(ap, "tests red rc=unreadable")
+
+    def test_locked_exit_code_file_is_read_again_then_a_skip(self):
+        ap = self.open_run()
+        os.mkdir(ap["rebase_run"]["log"] + ".rc")  # open() gives an OSError that is not "absent"
+        self.procs.live.clear()
+        with self.assertRaises(OSError):
+            self.c.rebase_tick(ap)
+        self.assertIn("rebase_run", ap)
+        self.assert_skipped(self.past_limit(ap), "tests red rc=unreadable")
+
+    # ---- what must be on disk before a run counts -------------------------
+    def inside(self, caller, name, value):
+        """self.c.<name> answers `value` when `caller` asks, everyone else gets the real answer."""
+        real = getattr(self.c, name)
+        setattr(self.c, name, lambda *a, **k: value if sys._getframe(1).f_code.co_name == caller else real(*a, **k))
+
+    def test_neg_run_that_cannot_be_recorded_is_killed(self):
+        for name, value, why in (("auto_state", None, "OSError: autopilot.json unreadable"),
+                                 ("write_atomic", False, "OSError: the run record was not saved")):
+            with self.subTest(name=name):
+                self.tearDown()
+                self.setUp()
+                self.hold = True
+                ap = self.stale()
+                self.inside("rebase_spawn", name, value)
+                self.c.chain_train({}, ap, set())
+                self.assertEqual((len(self.runs), self.killed, "rebase_run" in ap), (1, [4001], False))
+                self.assertEqual(self.whys(), [why])
+                self.assertEqual(self.removes(), [["git", "worktree", "remove", "--force", self.wt]])
+
+    def test_neg_no_run_without_a_saved_tried_mark(self):
+        for name, value, why in (("auto_state", None, "OSError: autopilot.json unreadable"),
+                                 ("write_atomic", False, "OSError: the tried mark was not saved")):
+            with self.subTest(name=name):
+                self.tearDown()
+                self.setUp()
+                ap = self.stale()
+                self.inside("rebase_auto", name, value)
+                self.c.chain_train({}, ap, set())
+                self.assertEqual((self.runs, self.whys()), ([], [why]))
+
+    def test_neg_branch_failure_after_a_green_run_is_a_skip(self):
+        ap = self.open_run()
+        self.end()
+        self.branch_rc = 128
+        self.one(ap)
+        self.assert_skipped(ap, "git branch rc=128")
+
+    # ---- the temporary worktree ------------------------------------------
+    def test_worktree_that_stays_is_tried_again_and_paged_once_at_the_third_try(self):
+        pages = []
+        self.c.page = lambda text, to="salih": pages.append(text)
+        self.rm_rc = 255
+        ap = self.open_run()
+        self.end(1)
+        os.makedirs(os.path.join(self.wt, ".git"))
+        for want in (0, 0, 1, 1, 1):
+            self.c.rebase_tick(ap)
+            self.assertEqual(len(pages), want)
+        self.assertEqual(ap["rebase_wt"], {"A-auto": 5})
+        self.assertIn("A-auto", pages[0])
+        self.rm_rc = 0
+        self.c.rebase_tick(ap)
+        self.assertFalse(ap.get("rebase_wt"))
+        n = len(self.removes())
+        self.c.rebase_tick(ap)
+        self.assertEqual((len(self.removes()), len(pages)), (n, 1))
+
+    def test_left_folder_goes_only_when_git_has_let_it_go(self):
+        self.rm_rc = 128
+        wt = Path(self.wt)
+        wt.mkdir(parents=True)
+        (wt / "a.txt").write_text("x")
+        (wt / ".git").write_text("gitdir: x")
+        ap = {"rebase_wt": {"A-auto": 1}}
+        self.c.rebase_tick(ap)
+        self.assertTrue((wt / "a.txt").exists())  # still git's: never removed behind its back
+        self.assertEqual(ap["rebase_wt"], {"A-auto": 2})
+        (wt / ".git").unlink()
+        self.c.rebase_tick(ap)
+        self.assertFalse(wt.exists())
+        self.assertFalse(ap.get("rebase_wt"))
+
+    def test_neg_unreadable_git_link_keeps_the_folder(self):
+        self.rm_rc = 128
+        wt = Path(self.wt)
+        wt.mkdir(parents=True)
+        (wt / ".git").write_text("gitdir: x")
+        real = os.lstat
+
+        def lstat(p, *a, **k):
+            if os.fspath(p).endswith(".git"):
+                raise PermissionError(13, "locked")
+            return real(p, *a, **k)
+
+        ap = {"rebase_wt": {"A-auto": 0}}
+        with mock.patch.object(conveyor.os, "lstat", lstat):
+            self.c.rebase_tick(ap)
+        self.assertTrue((wt / ".git").exists())
+        self.assertEqual(ap["rebase_wt"], {"A-auto": 1})
+
+    def test_neg_junction_in_place_of_the_worktree_is_not_followed(self):
+        self.rm_rc = 128
+        target = self.root / "operator"
+        target.mkdir()
+        (target / "keep.txt").write_text("x")
+        Path(self.wt).parent.mkdir(parents=True, exist_ok=True)
+        _winapi.CreateJunction(str(target), self.wt)
+        self.addCleanup(lambda: os.path.lexists(self.wt) and os.rmdir(self.wt))
+        ap = {"rebase_wt": {"A-auto": 0}}
+        self.c.rebase_tick(ap)
+        self.assertTrue((target / "keep.txt").exists())
+        self.assertTrue(os.path.lexists(self.wt))
+        self.assertEqual(ap["rebase_wt"], {"A-auto": 1})
+
+    def test_neg_foreign_worktree_name_is_only_forgotten(self):
+        self.rm_rc = 128
+        keep = self.c.root / ".claude" / "worktrees" / "PASSX1"
+        keep.mkdir(parents=True)
+        for name in ("PASSX1", "../PASSX1", "A-auto/../PASSX1", ""):
+            with self.subTest(name=name):
+                ap = {"rebase_wt": {name: 1}}
+                self.c.rebase_tick(ap)
+                self.assertFalse(ap.get("rebase_wt"))
+                self.assertEqual((self.removes(), keep.exists()), ([], True))
+
+    def test_next_replay_does_not_use_a_worktree_that_is_still_there(self):
+        self.rm_rc, self.hold = 255, True
+        ap = {**self.stale(), "rebase_wt": {"A-auto": 1}}
+        self.c.chain_train({}, ap, set())
+        self.assertEqual(ap["rebase_run"]["wt"], f"A-auto-{ORIGIN[:12]}")
+
+    # ---- the pass --------------------------------------------------------
+    def test_pause_still_ends_a_run_past_its_limit(self):
+        ap = self.open_run()
+        (self.base / "PAUSE").write_text("")
+        self.t += self.LIMIT
+        self.c.chain_walk({}, ap)
+        self.assertEqual((self.procs.ended, self.mine(ap)["rebased"]["state"]), ([4001], "untested"))
+
+    def test_error_in_the_look_does_not_stop_the_pass(self):
+        def broken(ap):
+            raise OSError("disk")
+        self.c.rebase_tick = broken
+        self.c.chain_walk({}, {"since": 0})
+        self.assertEqual([e["message"] for e in self.kinds("error")], ["rebase run: OSError: disk"])
+
+    def test_real_child_is_ended_with_its_workers_and_only_by_its_own_start_time(self):
+        """Real processes: the wrapper, a worker of it, and the ending by pid and start time."""
+        procs = conveyor.WinProcs()
+
+        def wait(what):
+            end = time.monotonic() + 90  # only a stop for a hung machine; nothing is timed
+            while not what():
+                self.assertLess(time.monotonic(), end, "no answer from the child")
+                time.sleep(0.05)
+
+        def gone(pid, born):
+            try:
+                return procs.created(pid) != born
+            except OSError:
+                return True
+        with tempfile.TemporaryDirectory() as d:
+            rc, note = Path(d, "x.log.rc"), Path(d, "pid")
+            code = ("import os,subprocess,sys,time\n"
+                    "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)'])\n"
+                    f"open({str(note) + '.t'!r},'w').write(str(p.pid));os.replace({str(note) + '.t'!r},{str(note)!r})\n"
+                    "time.sleep(120)")
+            head = [sys.executable, "-I", "-c"]
+            run = subprocess.Popen([*head, conveyor.REBASE_RUN_PY, str(rc), sys.executable, "-c", code])
+            try:
+                born = procs.created(run.pid)
+                wait(note.exists)
+                worker = int(note.read_text())
+                wborn = procs.created(worker)
+                self.assertFalse(procs.terminate(run.pid, born + 1))
+                self.assertIsNone(run.poll())
+                self.assertTrue(procs.terminate(run.pid, born))
+                run.wait(90)
+                wait(lambda: gone(worker, wborn))
+                self.assertFalse(rc.exists())  # an ended run leaves no result
+            finally:
+                run.kill()
+                run.wait(90)
+            subprocess.run([*head, conveyor.REBASE_RUN_PY, str(rc), sys.executable, "-c", "raise SystemExit(3)"],
+                           timeout=90)
+            self.assertEqual(rc.read_bytes(), b"3")
+
+    def test_neg_windows_refusal_is_an_error_and_no_answer(self):
+        """An unread start time or a refused ending raises; it is never taken as a time or as ended."""
+        procs = conveyor.WinProcs()
+        for fails in ("GetProcessTimes", "TerminateProcess"):
+            k = mock.Mock()
+            k.OpenProcess.return_value = 7
+            k.GetProcessTimes.return_value = k.TerminateProcess.return_value = 1
+            getattr(k, fails).return_value = 0
+            with self.subTest(fails), mock.patch.object(procs, "k", k):
+                with self.assertRaisesRegex(OSError, fails):
+                    procs.terminate(4242, 0)
+                k.CloseHandle.assert_called_once_with(7)
+
+
 for _n in dir(tt.TestTrain):  # only the rebase-gate tests run here
     if _n.startswith("test_"):
         setattr(TestRebaseGate, _n, None)
 for _n in dir(TestRebaseGate):  # only the auto-replay tests run in TestRebaseAuto
     if _n.startswith("test_") and _n not in TestRebaseAuto.__dict__:
         setattr(TestRebaseAuto, _n, None)
+for _n in dir(TestRebaseAuto):  # and only the test-run tests in TestRebaseRun
+    if _n.startswith("test_") and _n not in TestRebaseRun.__dict__:
+        setattr(TestRebaseRun, _n, None)
 
 if __name__ == "__main__":
     unittest.main()
