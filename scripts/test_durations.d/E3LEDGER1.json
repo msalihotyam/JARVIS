@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_attn_ledger.AlertTests": 1.0, "tests.test_attn_ledger.FileTests": 1.0, "tests.test_attn_ledger.InputTests": 0.5, "tests.test_attn_ledger.OnceTests": 0.8}}
+{"version": 1, "classes": {"tests.test_attn_ledger.AlertTests": 1.3, "tests.test_attn_ledger.FileTests": 1.0, "tests.test_attn_ledger.InputTests": 0.2, "tests.test_attn_ledger.OnceTests": 0.7}}

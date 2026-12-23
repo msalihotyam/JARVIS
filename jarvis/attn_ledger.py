@@ -33,6 +33,7 @@ MAX_N = 9999  # the repeat number of a step, from 1; the caller counts it
 MAX_BYTES = 4 * 1024 * 1024
 _MAX_AT = 1e11  # epoch seconds; a time in milliseconds is above it
 _WAIT_S = 5.0
+_LATE_S = 5.0  # a caller takes its time before it waits for the lock, so its record may be this much too old
 _FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FIELDS = {
     "raised": {"event", "mode", "key", "at", "tier", "replaces"},
@@ -54,9 +55,11 @@ class _Chain:
     first_at: float
     latest_at: float  # the latest time of any record of the chain up to seen
     seen: bool = False
+    back: bool = False  # the clock was set back before seen; stays so when it catches up later
 
-    def note(self, at):
+    def note(self, at, claimed_at=0):
         if not self.seen:  # a release may come after seen; that is no sign of a wrong clock
+            self.back = self.back or at < claimed_at or at < self.latest_at - _LATE_S
             self.latest_at = max(self.latest_at, at)
 
 
@@ -83,10 +86,11 @@ class Alert:
     def seen_after(self):
         """Seconds from the first raise of the chain until seen, however often the alert was updated on the way.
 
-        None when not seen, when a record of the chain is later than seen (the clock was set back), or when these
-        fields cannot come from a ledger.
+        None when not seen, when the clock was set back on the way, or when these fields cannot come from a ledger. Set
+        back: a record of the chain is later than seen, a release is earlier than its claim, or a record is more than
+        _LATE_S earlier than one before it. A smaller step back between other records may be a caller that waited.
         """
-        if not _sound(self) or self.state != "seen":
+        if not _sound(self) or self.state != "seen" or self.chain.back:
             return None
         if self.closed_at < max(self.chain.first_at, self.chain.latest_at, self.raised_at, *self.steps.values()):
             return None
@@ -211,6 +215,8 @@ def _sound(alert):
     a = alert
     if type(a) is not Alert or type(a.steps) is not dict or type(a.chain) is not _Chain:
         return False
+    if type(a.chain.back) is not bool:
+        return False
     if not (_key_ok(a.key) and type(a.tier) is str and a.tier in TIERS and type(a.state) is str):
         return False
     if not all(map(_time_ok, (a.raised_at, a.chain.first_at, a.chain.latest_at, *a.steps.values()))):
@@ -239,6 +245,8 @@ def _whole(alerts):
             old = alerts[alert.replaces] if alert.replaces in before else None
             if old is None or (old.replaced_by, old.closed_at, old.chain) != (key, alert.raised_at, alert.chain):
                 return False
+            if _lowers_urgent(old, alert.tier):
+                return False
         if alert.state == "replaced":
             new = alerts.get(alert.replaced_by)
             if new is None or new.replaces != key:
@@ -265,6 +273,11 @@ def _check(rec):
         raise _Stop("bad_number")
 
 
+def _lowers_urgent(old, tier):
+    """C11: an urgent alert stays urgent until seen."""
+    return old.tier == "A" and tier != "A"
+
+
 def _open_alert(alerts, key):
     alert = alerts.get(key)
     if alert is None:
@@ -283,7 +296,7 @@ def _apply(alerts, rec):
         chain = None
         if rec["replaces"] is not None:
             old = _open_alert(alerts, rec["replaces"])
-            if old.tier == "A" and rec["tier"] != "A":  # C11: an urgent alert stays until seen
+            if _lowers_urgent(old, rec["tier"]):
                 raise _Stop("lowers_urgent")
             old.state, old.closed_at, old.replaced_by = "replaced", at, key
             chain = old.chain
@@ -295,7 +308,7 @@ def _apply(alerts, rec):
             raise _Stop("not_claimed")
         del alert.steps[step]
         alert.released.add((*step, rec["claimed_at"]))
-        alert.chain.note(at)
+        alert.chain.note(at, rec["claimed_at"])
     elif event == "step":
         alert, step = _open_alert(alerts, key), (rec["step"], rec["n"])
         if step in alert.steps:
@@ -405,15 +418,22 @@ def _locked(path):
         _close(fd)
 
 
+def _noted(lock):
+    os.lseek(lock, 0, os.SEEK_SET)
+    return os.read(lock, 64)
+
+
 def _note(lock, size):
     """Best effort: the records are safe without it, a smaller size only proves less until the next _read."""
     with contextlib.suppress(Exception):
+        old, new, good = _noted(lock), b"%012d\n" % size, False
         os.lseek(lock, 0, os.SEEK_SET)
-        whole = False
         try:
-            whole = os.write(lock, b"%012d\n" % size) == 13
+            with contextlib.suppress(Exception):
+                os.write(lock, new)
+            good = _noted(lock) in (old, new)  # a write that failed before the first byte leaves the old proof
         finally:
-            if not whole:  # digits of two sizes are a wrong size; none at all is only no proof
+            if not good:  # digits of two sizes are a wrong size; none at all is only no proof
                 os.ftruncate(lock, 0)
         os.fsync(lock)
 
@@ -433,11 +453,12 @@ def _read(path, lock):
             raw = fh.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise _Stop("too_large")
-    os.lseek(lock, 0, os.SEEK_SET)
-    size = os.read(lock, 64)
-    if size and not re.fullmatch(rb"[0-9]{12}\n", size):
+    size = _noted(lock)
+    if re.fullmatch(rb"[0-9]{0,12}", size):  # none, or a first note that was cut short: no proof
+        size = b"0"
+    elif not re.fullmatch(rb"[0-9]{12}\n", size):
         raise _Stop("corrupt_lock")
-    if len(raw) < int(size or b"0"):
+    if len(raw) < int(size):
         raise _Stop("lost_lines")
     try:
         records = [json.loads(line) for line in raw.decode("ascii").split("\n")[:-1]]
@@ -452,7 +473,7 @@ def _read(path, lock):
             _apply(alerts, rec)
         except _Stop:
             raise _Stop("corrupt_file") from None
-    if len(raw) > int(size or b"0"):  # the last _note failed
+    if len(raw) > int(size):  # the last _note failed
         with contextlib.suppress(Exception):
             fd = _open(path, os.O_WRONLY | os.O_APPEND)
             try:
@@ -465,8 +486,11 @@ def _read(path, lock):
 
 def _append(path, data, size):
     """Returns once data is fsynced; the caller holds the lock and has read size bytes."""
-    fd = _open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    # a ledger that went since it was read is not made anew: this record alone would hide the lost ones
+    fd = _open(path, os.O_WRONLY | os.O_APPEND | (0 if size else os.O_CREAT))
     try:
+        if os.fstat(fd).st_size != size:
+            raise _Stop("changed_file")
         try:
             whole = os.write(fd, data) == len(data)
         except OSError:

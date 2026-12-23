@@ -167,7 +167,7 @@ class InputTests(_Base):
             {"steps": {"ring": T0}}, {"steps": {("ring", 0): T0}}, {"steps": {("ring", True): T0}},
             {"steps": {("sms", 1): T0}}, {"steps": {("ring", 1, 1): T0}}, {"steps": {("ring", 1): float("nan")}},
             {"chain": None}, {"chain": attn_ledger._Chain(True, T0)}, {"chain": attn_ledger._Chain(T0, None)},
-            {"chain": attn_ledger._Chain(T0 - 5, T0)}]
+            {"chain": attn_ledger._Chain(T0 - 5, T0)}, {"chain": attn_ledger._Chain(T0, T0, back=0)}]
         for change in no_time:
             with self.subTest(change):
                 alerts = load(self.path)
@@ -180,6 +180,7 @@ class InputTests(_Base):
             "old gone": lambda a: a.pop("b"), "new gone": lambda a: a.pop("c"),
             "new before old": lambda a: a.update(b=a.pop("b")),
             "closed at another time": lambda a: vars(a["b"]).update(closed_at=T0 + 6),
+            "urgent made less": lambda a: vars(a["b"]).update(tier="A"),
             "replaced by another": lambda a: vars(a["b"]).update(replaced_by="a"),
             "another chain": lambda a: vars(a["c"]).update(chain=attn_ledger._Chain(T0 + 1, T0 + 5)),
             "replaces nothing": lambda a: vars(a["c"]).update(replaces=None, chain=attn_ledger._Chain(T0 + 5, T0 + 5)),
@@ -292,6 +293,35 @@ class FileTests(_Base):
             self.no(mark_seen(path, "job:1", T0 + 1), "not_plain_file")
         self.assertEqual((moved / "alerts.jsonl").read_bytes(), before)
 
+    def test_neg_link_made_after_the_read_is_refused(self):
+        """Faked: Windows does not rename a folder while the lock file in it is open."""
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        before, append, real = self.path.read_bytes(), attn_ledger._append, os.path.realpath
+
+        def late(*args):
+            with mock.patch.object(os.path, "realpath", side_effect=lambda p: real(p) + "x"):
+                append(*args)
+        with mock.patch.object(attn_ledger, "_append", late):
+            self.no(mark_seen(self.path, "job:1", T0 + 1), "not_plain_file")
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_neg_ledger_that_changes_after_the_read_takes_no_record(self):
+        append = attn_ledger._append
+        for name, raw, why in (("gone", None, "unreadable"), ("empty", b"", "changed_file"),
+                               ("longer", lines(rec(), rec("step")), "changed_file")):
+            with self.subTest(name):
+                self.path.write_bytes(lines(rec()))
+                self.lock.write_bytes(b"")
+
+                def late(*args, raw=raw):
+                    self.path.unlink()
+                    if raw is not None:
+                        self.path.write_bytes(raw)
+                    append(*args)
+                with mock.patch.object(attn_ledger, "_append", late):
+                    self.no(claim_step(self.path, "job:1", "ring", 1, T0), why)
+                self.assertEqual(self.path.read_bytes() if self.path.exists() else None, raw)
+
     def test_neg_link_that_differs_only_in_case_is_refused(self):
         self.ok(raise_alert(self.path, "job:1", "A", T0))
         real = os.path.realpath
@@ -320,8 +350,16 @@ class FileTests(_Base):
         def gone(fd, _):
             os.close(fd)
             raise FileNotFoundError("x")
-        with mock.patch.object(attn_ledger, "open", side_effect=gone, create=True):
-            self.no(load(self.path), "unreadable")
+
+        def gone_later(fd, _):
+            os.close(fd)
+            fh = mock.MagicMock()
+            fh.__enter__.return_value.read.side_effect = FileNotFoundError("x")
+            fh.__exit__.return_value = False
+            return fh
+        for fake in (gone, gone_later):
+            with self.subTest(fake.__name__), mock.patch.object(attn_ledger, "open", side_effect=fake, create=True):
+                self.no(load(self.path), "unreadable")
 
     def test_no_ledger_yet_is_empty_and_reading_makes_no_file(self):
         self.assertEqual(load(self.path), {})
@@ -372,7 +410,7 @@ class FileTests(_Base):
                 self.lock.write_bytes(note)
                 with mock.patch.object(os, "fsync", side_effect=OSError("disk")):
                     self.assertEqual(len(self.alert().steps), 1)  # best effort: the read itself is good
-                self.lock.write_bytes(note)
+                self.assertEqual(self.lock.read_bytes(), note)  # what is not on the disk is not proven
                 size = self.path.stat().st_size
                 self.assertEqual(self.synced(lambda: self.alert()), [(self.path.name, size), (self.lock.name, 13)])
                 self.assertEqual(self.lock.read_bytes(), new)
@@ -384,12 +422,55 @@ class FileTests(_Base):
         real = os.write
 
         def half(fd, data):
-            return real(fd, data if data.startswith(b"{") else data[:12])
+            return real(fd, data if data.startswith(b"{") else data[:10])
         with mock.patch.object(os, "write", side_effect=half):
             self.ok(claim_step(self.path, "job:1", "ring", 1, T0))
         self.assertEqual(self.lock.read_bytes(), b"")
         self.assertEqual(len(self.alert().steps), 1)
         self.assertEqual(int(self.lock.read_bytes()), self.path.stat().st_size)
+
+    def test_neg_failed_size_note_keeps_the_old_proof(self):
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        self.ok(claim_step(self.path, "job:1", "ring", 1, T0))
+        old, before, real = self.lock.read_bytes(), self.path.read_bytes(), os.write
+
+        def fails(fd, data):
+            if data.startswith(b"{"):
+                return real(fd, data)
+            raise OSError("disk")
+
+        def half_then_fails(fd, data):
+            if data.startswith(b"{"):
+                return real(fd, data)
+            real(fd, b"9" * 5)
+            raise OSError("disk")
+        with mock.patch.object(os, "write", side_effect=fails):
+            self.ok(claim_step(self.path, "job:1", "voice", 1, T0))
+        self.assertEqual(self.lock.read_bytes(), old)
+        self.path.write_bytes(before[:before.index(b"\n") + 1])  # cut from outside: the ring is gone
+        self.no(claim_step(self.path, "job:1", "ring", 1, T0), "lost_lines")
+        self.path.write_bytes(before)
+        with mock.patch.object(os, "write", side_effect=half_then_fails):
+            self.ok(claim_step(self.path, "job:1", "voice", 1, T0))
+        self.assertEqual(self.lock.read_bytes(), b"")  # digits of two sizes prove nothing
+
+    def test_short_first_size_note_is_no_proof(self):
+        real = os.write
+        for size in (1, 5, 12):
+            with self.subTest(size):
+                self.path.unlink(missing_ok=True)
+                self.lock.write_bytes(b"")
+                with mock.patch.object(os, "write", side_effect=lambda fd, data, size=size: real(
+                        fd, data if data.startswith(b"{") else data[:size])), \
+                        mock.patch.object(os, "ftruncate", side_effect=OSError("disk")):
+                    self.ok(raise_alert(self.path, "job:1", "A", T0))
+                self.assertEqual(len(self.lock.read_bytes()), size)
+                self.assertEqual(self.alert().state, "open")
+                self.assertEqual(self.lock.read_bytes(), b"%012d\n" % self.path.stat().st_size)
+        for note in (b"0000x", b"-1", b" 12", b"0" * 13, b"\n"):
+            with self.subTest(note):
+                self.lock.write_bytes(note)
+                self.all_refuse("corrupt_lock")
 
     def test_no_handle_or_lock_is_left(self):
         opened, closed, real_open, real_close = [], [], os.open, os.close
@@ -504,6 +585,42 @@ class AlertTests(_Base):
                 self.ok(mark_seen(self.path, last, T0 + 20))
                 self.assertEqual((self.alert(last).state, self.alert(last).seen_after), ("seen", None))
         self.assertEqual((daily(load(self.path), T0, T0 + DAY)["seen"]["A"], self.seen_times()), (6, []))
+
+    def test_neg_clock_that_catches_up_again_gives_no_time(self):
+        def claim(key, n, at):
+            return lambda: self.ok(claim_step(self.path, key, "ring", n, at))
+
+        def give_back(key, claimed_at, at):
+            return lambda: self.ok(release_step(self.path, key, "ring", 1, claimed_at, at))
+
+        def update(key, at):
+            return lambda: self.ok(raise_alert(self.path, key + "2", "A", at, replaces=key))
+        cases = {
+            "release": [claim("a", 1, T0 + 600), give_back("a", T0 + 600, T0 + 10)],
+            "release just before its claim": [claim("b", 1, T0 + 600), give_back("b", T0 + 600, T0 + 599.5)],
+            "second claim": [claim("c", 1, T0 + 600), claim("c", 2, T0 + 10)],
+            "claim before the raise": [claim("d", 1, T0 - 60)],
+            "back and forth": [claim("e", 1, T0 + 600), claim("e", 2, T0 + 10), claim("e", 3, T0 + 610)],
+            "update": [claim("f", 1, T0 + 600), update("f", T0 + 10)],
+            "late release of the old alert": [claim("g", 1, T0 + 600), update("g", T0 + 601),
+                                              give_back("g", T0 + 600, T0 + 10)]}
+        for key, (name, runs) in zip("abcdefg", cases.items(), strict=True):
+            with self.subTest(name):
+                self.ok(raise_alert(self.path, key, "A", T0))
+                for run in runs:
+                    run()
+                last = key + "2" if key in "fg" else key
+                self.ok(mark_seen(self.path, last, T0 + 620))
+                self.assertEqual((self.alert(last).state, self.alert(last).seen_after), ("seen", None))
+        self.assertEqual((daily(load(self.path), T0, T0 + DAY)["seen"]["A"], self.seen_times()), (7, []))
+
+    def test_caller_that_waited_for_the_lock_keeps_the_time(self):
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        self.ok(claim_step(self.path, "job:1", "ring", 1, T0 + 10))
+        self.ok(claim_step(self.path, "job:1", "toast", 1, T0 + 5))
+        self.ok(release_step(self.path, "job:1", "ring", 1, T0 + 10, T0 + 10))
+        self.ok(mark_seen(self.path, "job:1", T0 + 20))
+        self.assertEqual(self.seen_times(), [20])
 
     def test_release_after_seen_keeps_the_time(self):
         self.ok(raise_alert(self.path, "job:1", "A", T0))
@@ -627,6 +744,10 @@ class OnceTests(_Base):
         self.no(release_step(self.path, "job:1", "voice", 1, T0 + 1, T0 + 4), "not_claimed")
         self.assertEqual(self.alert().steps, {("voice", 1): T0 + 3})
         self.no(claim_step(self.path, "job:1", "voice", 1, T0 + 5), "already_claimed")
+        self.ok(release_step(self.path, "job:1", "voice", 1, T0 + 3, T0 + 5))
+        self.no(self.claim(), "already_released")  # every time given back counts, not only the last one
+        self.ok(claim_step(self.path, "job:1", "voice", 1, T0 + 6))
+        self.no(release_step(self.path, "job:1", "voice", 1, T0 + 1, T0 + 7), "not_claimed")
 
     def test_neg_other_process_cannot_claim_too(self):
         code = "m._WAIT_S = float(sys.argv[2])\nprint(m.claim_step(sys.argv[1], 'job:1', 'voice', 1, int(sys.argv[3])))"
