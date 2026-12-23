@@ -231,7 +231,7 @@ def _link_below(top: str) -> bool:
                         return True
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
-        except OSError:
+        except (OSError, AttributeError):  # Python 3.11 has no is_junction: unknown counts as a link
             return True
     return False
 
@@ -290,11 +290,13 @@ def _drain(stream: Any, cap: int, sink: bytearray, over: list[bool]) -> None:
 
 def _collect(child: Any, timeout: float, cap: int, clock: Callable[[], float]) -> Result:
     """Wait for the owned child; any fault once it exists is UNKNOWN, never retried (K95)."""
-    deadline = clock() + timeout + _GRACE_S
     out, err, over = bytearray(), bytearray(), [False]
-    readers = [threading.Thread(target=_drain, args=(stream, cap, sink, over), daemon=True)
-               for stream, sink in ((child.stdout, out), (child.stderr, err))]
-    try:
+    deadline = 0.0
+    readers: list[threading.Thread] = []
+    try:  # nothing that can raise stands before this: the finally below is what kills the child
+        deadline = clock() + timeout + _GRACE_S
+        readers = [threading.Thread(target=_drain, args=(stream, cap, sink, over), daemon=True)
+                   for stream, sink in ((child.stdout, out), (child.stderr, err))]
         for reader in readers:
             reader.start()
         code = child.wait(timeout)

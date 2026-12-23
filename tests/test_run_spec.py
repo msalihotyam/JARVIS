@@ -183,6 +183,29 @@ class LinkEscapeTests(Base):
         with mock.patch("jarvis.run_spec.os.scandir", side_effect=PermissionError):
             self.refused(typed_ops.GitDiff(path="docs"), "link_escape")
 
+    def test_missing_is_junction_fails_closed(self):
+        class Entry:  # a plain file as os.DirEntry shows it on Python 3.11
+            name, path = "a.txt", os.path.join(self.wd, "docs", "a.txt")
+
+            def is_symlink(self):
+                return False
+
+            def is_dir(self, follow_symlinks=True):
+                return False
+
+        class NewEntry(Entry):
+            def is_junction(self):
+                return False
+
+        os.makedirs(os.path.join(self.wd, "docs"))
+        for entry, link in ((NewEntry(), False), (Entry(), True)):
+            listing = mock.MagicMock()
+            listing.__enter__.return_value = [entry]
+            with self.subTest(link=link), mock.patch("jarvis.run_spec.os.scandir", return_value=listing):
+                self.assertIs(R._link_below(os.path.join(self.wd, "docs")), link)
+                if link:
+                    self.refused(typed_ops.GitDiff(path="docs"), "link_escape")
+
     def test_script_through_a_link_is_refused_not_a_card(self):
         self.link("s2", os.path.join(self.wd, "scripts"))
         record = typed_ops.ScriptRecord(os.path.join(self.wd, "s2", "job.py"), True)
@@ -259,6 +282,30 @@ class OutcomeTests(Base):
         result, spawn = self.run_fake(typed_ops.GitStatus(), FakeChild(out=b"clean\n", err=b"w", code=3))
         self.assertEqual((result.status, result.exit_code, result.stdout, result.stderr), (R.DONE, 3, "clean\n", "w"))
         self.assertEqual((len(spawn.calls), spawn.child.kills), (1, 1))
+
+    def test_raising_clock_kills_child(self):
+        def ticks(good):
+            """A clock that gives ``good`` readings, then raises."""
+            left = iter([0.0] * good)
+
+            def clock():
+                for value in left:
+                    return value
+                raise RuntimeError("clock")
+            return clock
+        for good in (0, 1, 2):  # the deadline, the first join, the second join
+            with self.subTest(good=good):
+                child = FakeChild()
+                result = R.execute(typed_ops.GitStatus(), self.wd, self.trusted, spawn=FakeSpawn(child), clock=ticks(good))
+                self.assertEqual((result.status, result.reason), (R.UNKNOWN, "lost_child"))
+                self.assertEqual(child.kills, 1)
+
+    def test_child_without_pipes_is_killed(self):
+        child = FakeChild()
+        del child.stderr
+        result, _ = self.run_fake(typed_ops.GitStatus(), child)
+        self.assertEqual((result.status, result.reason), (R.UNKNOWN, "lost_child"))
+        self.assertEqual(child.kills, 1)
 
     def test_output_is_capped(self):
         result, _ = self.run_fake(typed_ops.GitStatus(), FakeChild(out=b"x" * 50), out_cap=10)
@@ -350,6 +397,25 @@ class SpawnOwnedTests(unittest.TestCase):
         with mock.patch.object(cmd_run, "_spawn_owned", return_value=child) as inner:
             self.assertIs(cmd_run.spawn_owned(["git"], "C:\\x"), child)
         inner.assert_called_once_with(["git"], "C:\\x")
+
+
+class SpawnEnvTests(Base):
+    """PPRUN1: what the real owned spawn hands Popen as env; Popen is faked, no process starts."""
+
+    def test_env_reaches_popen(self):
+        if os.name != "nt":
+            return  # reason: job objects are Windows-only; test_parallel allows no new skip
+        env = {"SystemRoot": r"C:\Windows"}
+        with mock.patch.object(cmd_run.subprocess, "Popen", side_effect=OSError("recorded")) as popen:
+            with self.assertRaises(cmd_run._Refused):
+                cmd_run._spawn_owned([self.git, "status"], self.wd, env)
+            popen.assert_called_once()
+            self.assertEqual(popen.call_args.kwargs["env"], {"SystemRoot": r"C:\Windows"})
+            popen.reset_mock()
+            result = R.execute(typed_ops.GitStatus(), self.wd, self.trusted, clock=lambda: 0.0)  # the default spawn
+        self.assertEqual((result.status, result.reason), (R.REFUSED, "spawn_failed"))
+        popen.assert_called_once()
+        self.assertIsNone(popen.call_args.kwargs["env"])  # run_spec names no env: the child inherits
 
 
 class Ledger:
