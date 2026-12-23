@@ -1,0 +1,369 @@
+"""Safety gate for a given .docx or .pptx, run before any library opens it.
+
+``check(raw, name)`` takes the untrusted bytes and the file name and answers
+``"docx"``, ``"pptx"`` or a typed ``Refused``; it never raises. It opens no
+path, starts nothing and changes nothing: ``name`` is read for its ending only.
+
+The archive is read here, not with ``zipfile``, so that every record is bound to
+one meaning: the end record closes the file, the central entries fill their
+directory exactly, each local header repeats its central entry and no two
+members share bytes. Every member is then inflated once, never past its declared
+size, and every XML part is parsed with expat, which stops at a DOCTYPE.
+
+Refused on purpose, even when the file is harmless: every external target (web
+links included), every embedded object (the workbook behind a chart included),
+macros, signatures and encryption. Field codes and mail-merge settings inside
+the document text are NOT judged here.
+"""
+from __future__ import annotations
+
+import posixpath
+import re
+import struct
+import zlib
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import NamedTuple
+from xml.parsers import expat
+
+MAX_INPUT = 32 * 1024 * 1024
+MAX_UNZIPPED = 128 * 1024 * 1024
+MAX_MEMBERS = 4000
+MAX_MANIFEST = 1024 * 1024     # [Content_Types].xml and each .rels part
+MAX_ELEMENTS = 2_000_000       # over all XML parts of one file
+MAX_ATTRIBUTES = 256           # of one element, namespace declarations included
+MAX_DEPTH = 200
+
+_OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_ZIP = b"PK\x03\x04"
+_END = struct.Struct("<4s4H2LH")
+_CENTRAL = struct.Struct("<4s4x2H4x3L4H6xL")
+_LOCAL = struct.Struct("<4s2x2H4x3L2H")
+_ENCRYPTED = 0x2041            # traditional, strong, masked headers
+_FLAGS = 0x080E                # deflate level, data descriptor, UTF-8 name
+_DESCRIPTOR = 0x0008
+_REAL_NAMES = (0x0001, 0x7075)  # zip64 sizes, a second (Unicode) name
+
+# OPC names are ASCII; an encoded dot, slash or backslash is a hidden path.
+_NAME = re.compile(r"(?:(?!%2[ef]|%5c)[a-z0-9 !#$%&'()+,\-./;=@\[\]^_`{}~]){1,255}", re.I)
+
+_TYPES = "[Content_Types].xml"
+_ROOT_RELS = "_rels/.rels"
+_XMLNS = {
+    "Types": "http://schemas.openxmlformats.org/package/2006/content-types",
+    "Relationships": "http://schemas.openxmlformats.org/package/2006/relationships",
+}
+_ROWS = {
+    "Types": {"Default": {"Extension", "ContentType"}, "Override": {"PartName", "ContentType"}},
+    "Relationships": {"Relationship": {"Id", "Type", "Target", "TargetMode"}},
+}
+_MAIN_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+_OOXML = "application/vnd.openxmlformats-officedocument."
+_MAIN = {
+    "docx": _OOXML + "wordprocessingml.document.main+xml",
+    "pptx": _OOXML + "presentationml.presentation.main+xml",
+}
+# Looked for in every member name, content type and relationship type.
+_MARKS = {
+    "macro": ("macroenabled", "vbaproject", "vbadata", "macrosheet"),
+    "signed": ("_xmlsignatures/", "digital-signature"),
+    "embedded": ("/embeddings/", "oleobject", "activex", "afchunk"),
+}
+_EMBEDDED_ENDS = ("/package", "/control")
+
+
+@dataclass(frozen=True)
+class Refused:
+    """Why the file must not be opened: a closed word, then maybe ``:detail``."""
+
+    reason: str
+
+
+class _No(Exception):
+    """A refusal on its way out; never leaves this module."""
+
+
+class _Member(NamedTuple):
+    name: str
+    flags: int
+    method: int
+    crc: int
+    csize: int
+    usize: int
+    at: int
+
+
+def check(raw: object, name: object) -> str | Refused:
+    """``"docx"`` or ``"pptx"`` when the bytes may be opened, else ``Refused``."""
+    try:
+        return _check(raw, name)
+    except _No as no:
+        return Refused(str(no))
+    except (struct.error, zlib.error):
+        return Refused("not_office:zip")
+    except expat.ExpatError:
+        return Refused("not_office:xml")
+    except Exception:  # an unforeseen failure is a refusal, never a pass
+        return Refused("not_office:error")
+
+
+def _check(raw: object, name: object) -> str:
+    if type(raw) is not bytes:
+        raise _No("bad_input:data")
+    if len(raw) > MAX_INPUT:
+        raise _No("too_large")
+    if type(name) is not str:
+        raise _No("bad_input:name")
+    kind = name.casefold().rpartition(".")[2]
+    if kind not in _MAIN:
+        raise _No("bad_input:name")
+    if raw.startswith(_OLE):  # Office wraps an encrypted package in an OLE file
+        raise _No("encrypted" if "EncryptedPackage".encode("utf-16-le") in raw else "not_office:ole")
+
+    members = _members(raw)
+    starts = _starts(raw, members)
+    for member in members:
+        _screen("/" + member.name)
+    manifest = next((m for m in members if m.name == _TYPES), None)
+    if manifest is None:
+        raise _No("not_office:types")
+    left = [MAX_ELEMENTS]
+    types = _content_types(_inflate(raw, manifest, starts), left)
+
+    used: dict[str, str] = {}
+    mains: list[str] = []
+    for member in members:
+        if member is manifest:
+            continue
+        kind_of = _type_of(member.name, types)
+        used[member.name] = kind_of
+        data = _inflate(raw, member, starts)
+        if data.startswith((_OLE, _ZIP)):
+            raise _No("embedded")
+        lower = member.name.casefold()
+        if lower.endswith(".rels"):
+            targets = _relationships(data, left)
+            if member.name == _ROOT_RELS:
+                mains = targets
+        elif lower.endswith(".xml") or kind_of.partition(";")[0].rstrip().endswith("xml"):
+            _xml(data, left)
+
+    if len(mains) != 1:
+        raise _No("not_office:main")
+    main = posixpath.normpath(posixpath.join("/", mains[0]))[1:]
+    if main not in used:
+        raise _No("not_office:main")
+    if used[main] != _MAIN[kind]:
+        raise _No("wrong_kind")
+    return kind
+
+
+def _screen(text: str) -> None:
+    """Refuse a name or type that says macro, signature or embedded object."""
+    lower = text.casefold()
+    for reason, marks in _MARKS.items():
+        if any(mark in lower for mark in marks):
+            raise _No(reason)
+    if lower.endswith(_EMBEDDED_ENDS):
+        raise _No("embedded")
+
+
+# --- the archive ------------------------------------------------------------
+
+def _members(raw: bytes) -> list[_Member]:
+    """The central directory, or a refusal when it can be read two ways."""
+    end = len(raw) - _END.size  # negative for a stub, which unpack_from refuses
+    sig, disk, first_disk, here, count, size, offset, comment = _END.unpack_from(raw, end)
+    if sig != b"PK\x05\x06" or comment:  # a comment could hold a second end record
+        raise _No("not_office:zip")
+    if disk or first_disk or here != count or offset + size != end:
+        raise _No("not_office:zip")
+    if raw[max(0, end - 20):end].startswith(b"PK\x06\x07"):  # zip64 locator
+        raise _No("not_office:zip")
+    if count > MAX_MEMBERS:
+        raise _No("too_large:members")
+    members: list[_Member] = []
+    seen: set[str] = set()
+    total, pos = 0, offset
+    for _ in range(count):
+        sig, flags, method, crc, csize, usize, nlen, xlen, clen, disk, at = _CENTRAL.unpack_from(raw, pos)
+        if sig != b"PK\x01\x02" or disk:
+            raise _No("not_office:zip")
+        if flags & _ENCRYPTED:
+            raise _No("encrypted")
+        if flags & ~_FLAGS or method not in (0, 8):
+            raise _No("not_office:zip")
+        pos += _CENTRAL.size
+        name = _name(raw[pos:pos + nlen])
+        if name.casefold() in seen:
+            raise _No("duplicate")
+        seen.add(name.casefold())
+        _extra(raw[pos + nlen:pos + nlen + xlen])
+        pos += nlen + xlen + clen
+        total += usize
+        if total > MAX_UNZIPPED:
+            raise _No("zip_bomb")
+        members.append(_Member(name, flags, method, crc, csize, usize, at))
+    if pos != end:
+        raise _No("not_office:zip")
+    return members
+
+
+def _name(raw: bytes) -> str:
+    name = raw.decode("latin-1")
+    if not _NAME.fullmatch(name):
+        raise _No("unsafe_name")
+    # "", ".", ".." and Windows' silently dropped trailing dot or space
+    if any(not part or part.endswith((".", " ")) for part in name.split("/")):
+        raise _No("unsafe_name")
+    return name
+
+
+def _extra(extra: bytes) -> None:
+    """Refuse an extra field that is broken or gives the entry other values."""
+    while extra:
+        ident, size = struct.unpack_from("<2H", extra)
+        if ident in _REAL_NAMES or 4 + size > len(extra):
+            raise _No("not_office:zip")
+        extra = extra[4 + size:]
+
+
+def _starts(raw: bytes, members: list[_Member]) -> dict[str, int]:
+    """Where each member's data begins; headers must agree, bytes not be shared."""
+    starts: dict[str, int] = {}
+    spans: list[tuple[int, int]] = []
+    for m in members:
+        sig, flags, method, crc, csize, usize, nlen, xlen = _LOCAL.unpack_from(raw, m.at)
+        body = m.at + _LOCAL.size
+        if (sig, flags, method, raw[body:body + nlen]) != (_ZIP, m.flags, m.method, m.name.encode("ascii")):
+            raise _No("not_office:zip")
+        sizes = (m.crc, m.csize, m.usize)
+        late = bool(flags & _DESCRIPTOR)
+        if (crc, csize, usize) != sizes and not (late and (crc, csize, usize) == (0, 0, 0)):
+            raise _No("not_office:zip")
+        starts[m.name] = body + nlen + xlen
+        stop = starts[m.name] + m.csize
+        if late:
+            bare = struct.pack("<3L", *sizes)
+            if raw.startswith(b"PK\x07\x08" + bare, stop):
+                stop += 16
+            elif raw.startswith(bare, stop):
+                stop += 12
+            else:
+                raise _No("not_office:zip")
+        spans.append((m.at, stop))
+    spans.sort()
+    directory = _END.unpack_from(raw, len(raw) - _END.size)[6]
+    for (_, stop), (after, _) in zip(spans, spans[1:] + [(directory, directory)]):
+        if stop > after:
+            raise _No("not_office:zip")
+    return starts
+
+
+def _inflate(raw: bytes, m: _Member, starts: dict[str, int]) -> bytes:
+    """One member's bytes, never more than one past its declared size."""
+    if m.usize > MAX_MANIFEST and (m.name == _TYPES or m.name.casefold().endswith(".rels")):
+        raise _No("too_large:manifest")
+    data = raw[starts[m.name]:starts[m.name] + m.csize]
+    if m.method == 8:
+        stream = zlib.decompressobj(-15)
+        data = stream.decompress(data, m.usize + 1)
+        if not stream.eof or stream.unused_data:
+            raise _No("not_office:zip")
+    if len(data) != m.usize or zlib.crc32(data) != m.crc:
+        raise _No("not_office:zip")
+    return data
+
+
+# --- the XML ----------------------------------------------------------------
+
+_Start = Callable[[str, "dict[str, str]", int], None]
+
+
+def _xml(data: bytes, left: list[int], on_start: _Start | None = None) -> None:
+    """Parse one part whole; ``left`` counts the elements the file may still have."""
+    parser = expat.ParserCreate()
+    depth = 0
+
+    def declared(_version: str, encoding: str | None, _standalone: int) -> None:
+        if encoding is not None and encoding.casefold() not in ("utf-8", "utf-16", "us-ascii"):
+            raise _No("not_office:xml")
+
+    def doctype(*_args: object) -> None:  # no DTD, so no entity can be defined
+        raise _No("dtd")
+
+    def start(tag: str, attrs: dict[str, str]) -> None:
+        nonlocal depth
+        left[0] -= 1
+        if left[0] < 0 or depth >= MAX_DEPTH or len(attrs) > MAX_ATTRIBUTES:
+            raise _No("too_large:xml")
+        if on_start is not None:
+            on_start(tag, attrs, depth)
+        depth += 1
+
+    def stop(_tag: str) -> None:
+        nonlocal depth
+        depth -= 1
+
+    parser.XmlDeclHandler = declared
+    parser.StartDoctypeDeclHandler = doctype
+    parser.StartElementHandler = start
+    parser.EndElementHandler = stop
+    parser.Parse(data, True)
+
+
+def _rows(data: bytes, root: str, left: list[int]) -> list[tuple[str, dict[str, str]]]:
+    """The rows of a manifest in the one plain form Office writes."""
+    rows: list[tuple[str, dict[str, str]]] = []
+
+    def start(tag: str, attrs: dict[str, str], depth: int) -> None:
+        if depth == 0:
+            if tag != root or attrs.pop("xmlns", None) != _XMLNS[root]:
+                raise _No("not_office:manifest")
+            if not all(key.startswith("xmlns:") for key in attrs):
+                raise _No("not_office:manifest")
+            return
+        if tag == "Relationship":
+            attrs.setdefault("TargetMode", "Internal")
+        if depth != 1 or set(attrs) != _ROWS[root].get(tag):
+            raise _No("not_office:manifest")
+        rows.append((tag, attrs))
+
+    _xml(data, left, start)
+    return rows
+
+
+def _content_types(data: bytes, left: list[int]) -> dict[str, str]:
+    """``.ext`` and ``/part`` to content type, all in lower case."""
+    types: dict[str, str] = {}
+    for tag, row in _rows(data, "Types", left):
+        kind = row["ContentType"].casefold()
+        _screen(kind)
+        key = "." + row["Extension"] if tag == "Default" else row["PartName"]
+        if key.casefold() in types:
+            raise _No("duplicate")
+        types[key.casefold()] = kind
+    return types
+
+
+def _type_of(name: str, types: dict[str, str]) -> str:
+    part = "/" + name.casefold()
+    found = types.get(part) or types.get("." + part.rpartition(".")[2])
+    if not found:
+        raise _No("not_office:types")
+    return found
+
+
+def _relationships(data: bytes, left: list[int]) -> list[str]:
+    """Screen one .rels part; answer the targets that claim to be the main part."""
+    mains: list[str] = []
+    for _, row in _rows(data, "Relationships", left):
+        _screen(row["Type"])
+        target = row["Target"].strip()
+        if row["TargetMode"] != "Internal":
+            raise _No("external")
+        if ":" in target or "\\" in target or target.startswith("//"):
+            raise _No("external")
+        if row["Type"] == _MAIN_REL:
+            mains.append(target)
+    return mains
