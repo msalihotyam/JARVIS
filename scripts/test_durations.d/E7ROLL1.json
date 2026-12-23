@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_app_switch.FileTests": 1.0,
+    "tests.test_app_switch.RefusalTests": 1.0,
+    "tests.test_app_switch.SwitchTests": 3.0
+  }
+}
