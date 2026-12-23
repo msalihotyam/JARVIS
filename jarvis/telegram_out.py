@@ -5,6 +5,8 @@ allowlisted Bot API methods (K30 added answerCallbackQuery; its text arrives alr
 filtered by the caller's TALKREDACT2 step). No token, no URL, no socket: the client that sends
 the body owns the token and the upload. Every bad input becomes a ``Refusal``
 with an ASCII reason code; no exception escapes ``build_request``.
+TGFMT1B: a text action may carry ``entities`` (bold, italic, code, pre; UTF-16 offsets
+into its text). They are checked against the text that is sent, never repaired.
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+
+from jarvis.tg_format import validate_entities
 
 ALLOWED_METHODS = frozenset(
     {"sendMessage", "sendVoice", "sendPhoto", "sendDocument", "answerCallbackQuery"}
@@ -127,6 +131,8 @@ def _build(action: object, configured: object) -> Request:
     silent = action.get("silent", False)
     if not isinstance(silent, bool):
         raise _Refused("bad_silent_type")
+    if "entities" in action and kind != "text":
+        raise _Refused("entities_not_allowed")
 
     body: dict = {"chat_id": configured, "disable_notification": silent}
     stripped: tuple[str, ...] = ()
@@ -136,6 +142,8 @@ def _build(action: object, configured: object) -> Request:
         text, stripped = _clean_text(_required(action, "text"))
         body["text"] = text
         body["link_preview_options"] = {"is_disabled": True}
+        if "entities" in action:
+            body["entities"] = _entities(action["entities"], text, stripped)
         if kind == "approval":
             card_id = _card_id(_required(action, "card_id"))
             button = {"text": APPROVAL_BUTTON, "callback_data": card_id}
@@ -178,6 +186,23 @@ def _clean_text(value: object) -> tuple[str, tuple[str, ...]]:
         raise _Refused("text_too_long")
     _refuse_links(text)  # after the cap: regex input is bounded, all patterns linear
     return text, tuple(sorted(removed))
+
+
+def _entities(value: object, text: str, stripped: tuple[str, ...]) -> list[dict]:
+    """A fresh copy of the entities when every one of them fits the text that is sent."""
+    if stripped:  # characters were removed, so the caller's offsets point elsewhere
+        raise _Refused("entities_text_changed")
+    if type(value) is not list or any(type(entity) is not dict for entity in value):
+        raise _Refused("bad_entities_type")
+    if validate_entities(text, value) is not None:  # link types end here: not in its allowlist
+        raise _Refused("bad_entities")
+    edges, at = {0}, 0
+    for ch in text:
+        at += 2 if ord(ch) > 0xFFFF else 1
+        edges.add(at)
+    if any(not {e["offset"], e["offset"] + e["length"]} <= edges for e in value):
+        raise _Refused("entity_splits_character")
+    return [dict(entity) for entity in value]
 
 
 def _invisible(ch: str) -> bool:

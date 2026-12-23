@@ -8,6 +8,7 @@ from unittest import mock
 
 from jarvis import talk_boundary as tb
 from jarvis import talk_tg_out as out
+from jarvis import talk_tg_wire as wire
 from jarvis.face import local_service
 from jarvis.talk_redact import FIXED_LINE, redact
 from jarvis.telegram_client import Failed, Ok, Refused
@@ -373,7 +374,8 @@ class NegativeTest(unittest.TestCase):
                 imported |= {alias.name for alias in node.names}
             elif isinstance(node, ast.ImportFrom):
                 imported.add(node.module)
-        self.assertEqual(imported, {"dataclasses", "jarvis", "jarvis.talk_mirror", "jarvis.telegram_out"})
+        self.assertEqual(imported, {"dataclasses", "jarvis", "jarvis.talk_mirror", "jarvis.telegram_out",
+                                    "jarvis.tg_format"})
         names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
         names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         self.assertFalse(names & {"print", "open", "logging", "logger", "log_text", "environ", "getenv", "socket"})
@@ -484,6 +486,152 @@ class KnownWordTest(unittest.TestCase):
         self.assertEqual(asked, ["reply:r1"])
         self.assertEqual(self.sent(None, again(words=lambda key: "gizli")), [tb.FAILED_TEXT])
         self.assertEqual(self.sent(None, again()), [tb.FAILED_TEXT])  # no words: as before
+
+
+def flags(test):
+    return lambda text: type("R", (), {"flagged": bool(test(text))})()
+
+
+def marked(body):
+    """[(type, the text it covers)] of one sent body, cut in UTF-16 units as Telegram does."""
+    raw = body["text"].encode("utf-16-le")
+    return [(e["type"], raw[2 * e["offset"]:2 * (e["offset"] + e["length"])].decode("utf-16-le"))
+            for e in body.get("entities", [])]
+
+
+class FormattedCopyTest(unittest.TestCase):
+    """TGFMT1B: a reply's markup goes as entities; any doubt sends exactly the plain copy of before."""
+
+    def bodies(self, text, flt=clean, names=None, **kw):
+        client = Client()
+        out.step([reply(1, text, **kw)], Log(), client, Clock(), S, redact=flt, names=names)
+        self.assertEqual({method for method, _ in client.calls}, {"sendMessage"})
+        return [body for _, body in client.calls]
+
+    def plain(self, text, flt=clean, names=None):
+        """The copy with the formatter switched off."""
+        with mock.patch.object(out, "to_entities", lambda t: (t, [])):
+            return self.bodies(text, flt, names)
+
+    def assert_plain(self, text, flt=clean, names=None):
+        got = self.bodies(text, flt, names)
+        self.assertEqual(got, self.plain(text, flt, names))
+        self.assertFalse([body for body in got if "entities" in body])
+        return got
+
+    def test_neg_secret_reply_has_no_entities(self):
+        for probe in LEAK_PROBES[:4]:
+            for body in self.bodies(f"**bak** `{probe}`", redact):
+                self.assertEqual(body["text"], out.HELD_LINE)
+                self.assertNotIn("entities", body)
+        # flagged only as written: the shown text is never tried instead
+        self.assertEqual([b["text"] for b in self.bodies("**gizli** söz", flags(lambda t: "**" in t))],
+                         [out.HELD_LINE])
+
+    def test_neg_secret_joined_by_dropped_markup_sends_plain(self):
+        got = self.assert_plain("pass**word**: x", flags(lambda t: "password" in t))
+        self.assertEqual(got[0]["text"], "pass**word**: x")
+
+    def test_neg_file_name_flagged_beside_the_shown_text_sends_plain(self):
+        flt = flags(lambda t: "**" not in t and "api.key" in t)
+        got = self.assert_plain("**bak**", flt, lambda key: ("api.key",))
+        self.assertEqual(got[0]["text"], "**bak**\nDosya: api[.]key")
+
+    def test_neg_format_error_sends_plain(self):
+        def boom(text):
+            raise ValueError("format")
+
+        text = "**kalın** yazı"
+        for fake in (boom, lambda t: None, lambda t: ("x",), lambda t: (None, [{}]), lambda t: (5, [{"a": 1}]),
+                     lambda t: ("kalın", [{"type": "bold", "offset": 0, "length": 99}]),
+                     lambda t: ("kalın", [{"type": "text_link", "offset": 0, "length": 5}]),
+                     lambda t: ("kalın", [{"type": "bold"}]), lambda t: ("başka", [])):
+            with mock.patch.object(out, "to_entities", fake):
+                got = self.bodies(text)
+            self.assertEqual([body["text"] for body in got], [text])
+            self.assertNotIn("entities", got[0])
+
+    def test_neg_entity_across_split_is_plain(self):
+        got = self.assert_plain("**ilk** " + "a" * 3980 + " **" + "b" * 60 + "** son")
+        self.assertEqual(len(got), 2)
+        self.assertIn("**ilk**", got[0]["text"])
+
+    def test_neg_tilde_fence_is_plain(self):
+        self.assert_plain("**a**\n~~~\n**kod**\n~~~")
+
+    def test_neg_text_the_outbound_guard_refuses_or_changes_is_plain(self):
+        self.assert_plain("bak evil**.com** son")
+        self.assert_plain("**a\u200bb** son")
+
+    def test_neg_padded_table_never_adds_a_message(self):
+        table = "|a|b|\n|-|-|\n|" + "y" * 25 + "|x|\n" + "|a|b|\n" * 12
+        got = self.assert_plain("k" * 3850 + "\n\n" + table)
+        self.assertEqual(len(got), 1)
+
+    def test_neg_split_that_repeats_a_fence_is_plain(self):
+        got = self.assert_plain("**a**\n```\n" + "satır kod\n" * 600)
+        self.assertGreater(len(got), 1)
+
+    def test_neg_names_line_cut_by_the_split_is_plain(self):
+        names = ("rapor bir.pdf", "rapor iki.pdf")
+        got = self.assert_plain("*a* " * 50 + "k" * 3870, names=lambda key: names)
+        self.assertTrue(got[-1]["text"].endswith("\nDosya: rapor bir[.]pdf, rapor iki[.]pdf"))
+
+    def test_neg_card_line_changed_by_formatting_sends_plain(self):
+        """Through the real card wire: a card's title reaches the phone exactly as it was checked."""
+        self.assertEqual(out._CARD_LINE, wire.PC_LINE)
+
+        def sent(text, title):
+            client = Client()
+            card = {"card_id": "c1", "card_class": "command", "secret": False, "title": title}
+            wire.step([reply(1, text)], Log(), client, Clock(), S, redact=redact, cards=lambda key: [card])
+            return [body for _, body in client.calls]
+
+        table = "|a|b|\n|-|-|\n|1|2|"
+        for text, title in (("**bak**", "`rm` çalıştır"), ("**bak**", "**sil** a"), (table, "x | y")):
+            with self.subTest(title=title):
+                got = sent(text, title)
+                self.assertEqual([body["text"] for body in got], [f"{text}\nOnay PC'de: {title}"])
+                self.assertNotIn("entities", got[0])
+        got = sent("**bak**", "dosyayı sil")
+        self.assertEqual(got[0]["text"], "bak\nOnay PC'de: dosyayı sil")
+        self.assertEqual(got[0]["entities"], [{"type": "bold", "offset": 0, "length": 3}])
+
+    def test_neg_failed_word_is_never_formatted(self):
+        word = sorted(out._WORDS)[0] + "\n**tekrar**"
+        client = Client()
+        out.step([reply(1, "x", kind="failed")], Log(), client, Clock(), S, redact=clean, words=lambda key: word)
+        self.assertEqual([body["text"] for _, body in client.calls], [word])
+        self.assertNotIn("entities", client.calls[0][1])
+
+    def test_neg_copy_that_cannot_be_built_stays_unbuilt(self):
+        run = types.SimpleNamespace(chat_id=4242, redact=clean, names=None, words=None)
+        with mock.patch.object(out, "plan_mirror", lambda entry: []):
+            self.assertIsNone(out._copy(types.SimpleNamespace(key="reply:r1", kind="reply", text="**a**"), run))
+
+    def test_bold_and_code_sent_as_entities(self):
+        (body,) = self.bodies("\U0001f600 **kalın** ve *eğik*, `kod_1` tamam", redact)
+        self.assertEqual(body["text"], "\U0001f600 kalın ve eğik, kod_1 tamam")
+        self.assertEqual(marked(body), [("bold", "kalın"), ("italic", "eğik"), ("code", "kod_1")])
+        self.assertNotIn("parse_mode", body)
+        (table,) = self.bodies("|a|b|\n|-|-|\n|1|2|")
+        self.assertEqual([kind for kind, _ in marked(table)], ["pre"])
+
+    def test_offsets_hold_in_every_part_and_with_file_names(self):
+        text = "\U0001f600 **bir** " + "a" * 3900 + "\n\n\U0001f600\U0001f600 **iki** `üç`"
+        text += "b" * 200
+        got = self.bodies(text, names=lambda key: ("a_b_.md", "_x_.md"))
+        self.assertEqual(len(got), 2)
+        self.assertEqual([marked(body) for body in got], [[("bold", "bir")], [("bold", "iki"), ("code", "üç")]])
+        self.assertTrue(got[0]["text"].startswith("(1/2) "))
+        self.assertTrue(got[1]["text"].endswith("\nDosya: a_b_[.]md, _x_[.]md"))
+
+    def test_plain_reply_request_unchanged(self):
+        for text in ("cevap", "2 * 3 * 4 = 24", "snake_case_ad", "a\n\nb", "x" * 7000, "`açık", "**açık"):
+            got = self.assert_plain(text)
+            self.assertEqual(set(got[0]), {"chat_id", "text", "disable_notification", "link_preview_options"})
+        self.assertEqual(self.bodies("cevap"), [{"chat_id": 4242, "text": "cevap", "disable_notification": True,
+                                                 "link_preview_options": {"is_disabled": True}}])
 
 
 if __name__ == "__main__":

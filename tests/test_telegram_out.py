@@ -400,7 +400,7 @@ class TelegramOutTests(unittest.TestCase):
                 self.assertNotIn(node.func.id, {"open", "__import__", "exec", "eval",
                                                 "compile", "getattr"})
         self.assertEqual(imported, {"__future__", "json", "re", "unicodedata",
-                                    "collections.abc", "dataclasses"})
+                                    "collections.abc", "dataclasses", "jarvis.tg_format"})
 
     def test_refusals_ascii_and_cp1252_printable(self):
         reasons = set(re.findall(r'_Refused\("([^"]+)"\)', SOURCE))
@@ -486,6 +486,66 @@ class MarkdownLabelTests(unittest.TestCase):
         for text in ("Not: tamam", "Not:", "Saat 15:00", "Not:\ttamam"):
             with self.subTest(text=text):
                 self.passes(text)
+
+
+class EntitiesTests(unittest.TestCase):
+    """TGFMT1B: entities ride only on a text message, and only when all of them fit the text that is sent."""
+
+    def refused(self, entities, reason, text="kalın yazı", **extra):
+        self.assertEqual(build_request(text_action(text=text, entities=entities, **extra), CHAT), Refusal(reason))
+
+    def test_neg_link_entity_refused(self):
+        for kind, extra in (("text_link", {"url": "https://evil.example"}), ("url", {}), ("mention", {}),
+                            ("text_mention", {"user": {"id": 1}}), ("email", {}), ("spoiler", {})):
+            entity = {"type": kind, "offset": 0, "length": 5, **extra}
+            self.refused([entity], "bad_entities")
+            self.refused([{"type": "bold", "offset": 0, "length": 5}, entity], "bad_entities")
+        self.refused([{"type": "bold", "offset": 0, "length": 5, "url": "https://evil.example"}], "bad_entities")
+
+    def test_neg_bad_offset_refused(self):
+        for offset, length in ((-1, 2), (0, 0), (0, -1), (0, 11), (10, 1), (10 ** 30, 1), (0, 10 ** 30),
+                               (True, 2), (0, True), (0.0, 2), ("0", 2), (None, 2)):
+            self.refused([{"type": "bold", "offset": offset, "length": length}], "bad_entities")
+        self.refused([{"type": "bold", "offset": 0, "length": 4}, {"type": "italic", "offset": 2, "length": 4}],
+                     "bad_entities")
+        self.refused([{"type": "bold", "offset": 0, "length": 1}] * 101, "bad_entities")
+
+    def test_neg_entities_of_a_wrong_type_refused(self):
+        class Dicts(list):
+            pass
+
+        class Entity(dict):
+            pass
+
+        good = {"type": "bold", "offset": 0, "length": 5}
+        for value in (None, "bold", {}, (good,), 1, Dicts([good])):
+            self.refused(value, "bad_entities_type")
+        for item in (None, "bold", [], Entity(good)):
+            self.refused([good, item], "bad_entities_type")
+
+    def test_neg_entity_inside_a_surrogate_pair_refused(self):
+        text = "a\U0001f600b"  # UTF-16: a=0, emoji=1..3, b=3
+        self.refused([{"type": "bold", "offset": 2, "length": 2}], "entity_splits_character", text=text)
+        self.refused([{"type": "bold", "offset": 0, "length": 2}], "entity_splits_character", text=text)
+        req = build_request(text_action(text=text, entities=[{"type": "bold", "offset": 1, "length": 2}]), CHAT)
+        self.assertEqual(req.body["entities"], [{"type": "bold", "offset": 1, "length": 2}])
+
+    def test_neg_entities_with_removed_characters_refused(self):
+        self.refused([{"type": "bold", "offset": 0, "length": 5}], "entities_text_changed", text="ka\u200blın yazı")
+        self.refused([], "entities_text_changed", text="ka\u200blın yazı")
+
+    def test_neg_entities_on_another_kind_refused(self):
+        action = media_action("voice", entities=[{"type": "bold", "offset": 0, "length": 1}])
+        self.assertEqual(build_request(action, CHAT), Refusal("entities_not_allowed"))
+
+    def test_entities_are_copied_and_a_request_without_them_is_unchanged(self):
+        given = [{"type": "bold", "offset": 0, "length": 5}, {"type": "code", "offset": 6, "length": 4}]
+        req = build_request(text_action(text="kalın yazı", entities=given), CHAT)
+        self.assertEqual(req.body["entities"], given)
+        self.assertIsNot(req.body["entities"][0], given[0])
+        plain = build_request(text_action(text="kalın yazı"), CHAT)
+        self.assertNotIn("entities", plain.body)
+        self.assertEqual({k: v for k, v in req.body.items() if k != "entities"}, dict(plain.body))
 
 
 if __name__ == "__main__":

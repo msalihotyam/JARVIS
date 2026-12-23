@@ -15,6 +15,8 @@ name and the client's out of this file, as in "Telefona gönder"); a missing one
 is refused, never defaulted open. names(reply key) -> file names is optional
 (BRAINOUTCHIP1): a valid answer adds one last "Dosya: ..." line to a reply's copy, names
 only, never a path or the files' content.
+TGFMT1B: a reply's bold, italic, code and small tables go as real formatting; any doubt sends
+the plain copy, the text exactly as written.
 """
 
 from dataclasses import dataclass
@@ -22,6 +24,7 @@ from dataclasses import dataclass
 from jarvis import talk_boundary as tb
 from jarvis.talk_mirror import plan_mirror
 from jarvis.telegram_out import Request, build_request
+from jarvis.tg_format import to_entities
 
 SENT, FAILED, UNKNOWN, NONE = "sent", "failed", "unknown", "none"
 HELD_LINE = "[gizli içerik var; PC'de bak]"  # equals the filter's FIXED_LINE (tested)
@@ -29,6 +32,7 @@ CHART_LINE = "[grafik: PC'de]"  # CHARTFENCE1: a chart fence, valid or not, neve
 GUARD_LINE = "[bu cevap telefona uygun değil; PC'de bak]"  # TGOUTGUARD1: a copy the outbound guard refuses
 VIEW_TEXT = {SENT: "telefon kopyası: gönderildi", FAILED: "telefon kopyası: gönderilemedi",
              UNKNOWN: "telefon kopyası: belirsiz", NONE: ""}
+_CARD_LINE = "Onay PC'de: "  # equals the wire's PC_LINE (tested)
 DEFAULT_BUDGET, DEFAULT_CAP = 100, 20
 _FATAL = (KeyboardInterrupt, SystemExit)
 _CHAT_LIMIT = 2**53
@@ -207,12 +211,77 @@ def _held(requests):
     return requests[0].body.get("text") in (HELD_LINE, GUARD_LINE)  # a refused copy never retries with names
 
 
+def _tail(names):
+    return "\nDosya: " + ", ".join(names)
+
+
+def _defang(names):
+    # "a.md" reads as a bare link to the outbound guard (Telegram links ".md"); "a[.]md" does not
+    return [n.replace(".", "[.]") for n in names]
+
+
+def _units(text):
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2  # Telegram counts offsets in UTF-16 units
+
+
 def _copy(line, run):
-    """BRAINOUTCHIP1: a clean reply gains one last line naming the written files; a held reply, a flagged
-    names line or one the outbound guard refuses leaves the reply's own copy unchanged.
+    """TGFMT1B: the plain copy, or the same reply with its markup sent as entities when nothing is in doubt.
 
     PPTG1: only the first line of a failed reply's word is checked against _WORDS, because its one producer
     (LocalService.fail_word_for) puts nothing but its fixed retry line after it."""
+    plain, text, names = _plain_copy(line, run)
+    if line.kind != "reply" or not plain or _held(plain):  # a held or refused copy is never tried again
+        return plain
+    return _call(lambda: _formatted(line.key, text, names, plain, run)) or plain
+
+
+def _card_lines(text):
+    return [line for line in text.split("\n") if line.startswith(_CARD_LINE)]
+
+
+def _formatted(key, text, names, plain, run):
+    """The formatted requests, or None on any doubt; the filter has already passed the text as written."""
+    text = _charts(text)
+    if any((_fence(line) or "`")[0] == "~" for line in text.split("\n")):
+        return None  # the formatter does not know "~~~" fences and would read their code as markup
+    shown, entities = to_entities(text)
+    if not entities:
+        return None
+    if _card_lines(shown) != _card_lines(text):  # an approval card's line goes out exactly as the wire checked it
+        return None
+    whole = shown + _tail(_defang(names)) if names else shown  # a file name is never read as markup
+    # dropped markup can join a secret the filter did not see ("pass**word**: x"): scan what is shown
+    if not _clean(whole, run.redact) or names and not _clean(shown + _tail(names), run.redact):
+        return None
+    actions = plan_mirror({"id": key, "source": "pc", "who": "jarvis", "kind": "text", "needs_you": False,
+                           "text": whole, "delivered": {"pc": True}})
+    total = len(actions)
+    if total > len(plain):  # a padded table never makes the reply take more messages
+        return None
+    heads = [f"({n}/{total}) " if total > 1 else "" for n in range(1, total + 1)]
+    bodies = [action["text"].removeprefix(head) for action, head in zip(actions, heads)]
+    if "".join(bodies) != whole:  # the split added fence lines: the offsets no longer hold
+        return None
+    if names and not bodies[-1].endswith(_tail(_defang(names))):
+        return None
+    out, start, placed = [], 0, 0
+    for head, body in zip(heads, bodies):
+        end = start + _units(body)
+        mine = [dict(e, offset=e["offset"] - start + _units(head)) for e in entities
+                if start <= e["offset"] and e["offset"] + e["length"] <= end]
+        action = {"chat_id": run.chat_id, "kind": "text", "text": head + body, "silent": True}
+        out.append(build_request(dict(action, entities=mine) if mine else action, run.chat_id))
+        start, placed = end, placed + len(mine)
+    if placed != len(entities):  # one crosses a cut
+        return None
+    return tuple(out) if all(type(request) is Request for request in out) else None
+
+
+def _plain_copy(line, run):
+    """(requests, text, names on it) with the text as written.
+
+    BRAINOUTCHIP1: a clean reply gains one last line naming the written files; a held reply, a flagged
+    names line or one the outbound guard refuses leaves the reply's own copy unchanged."""
     text = _FIXED.get(line.kind, line.text)
     if line.kind == "failed" and callable(run.words):  # FAILSHOW1: the window's short word for the kept code
         word = _call(lambda: run.words(line.key))
@@ -220,21 +289,20 @@ def _copy(line, run):
             text = word  # PPTG1: an unknown word keeps FAILED_TEXT
     plain = _requests(text, line.key, run.chat_id, run.redact)
     if line.kind != "reply" or type(text) is not str or not callable(run.names) or not plain or _held(plain):
-        return plain
+        return plain, text, ()
     got = _call(lambda: run.names(line.key))
     if not _names_ok(got):
-        return plain
-    # "a.md" reads as a bare link to the outbound guard (Telegram links ".md"); "a[.]md" does not
-    tail = "\nDosya: " + ", ".join(n.replace(".", "[.]") for n in got)
+        return plain, text, ()
+    tail = _tail(_defang(got))
     # the "[.]" defang can hide a dotted secret (api.key=..., a JWT) from the filter: scan the raw names too
-    if not _clean(text + tail, run.redact) or not _clean(text + "\nDosya: " + ", ".join(got), run.redact):
-        return plain
+    if not _clean(text + tail, run.redact) or not _clean(text + _tail(got), run.redact):
+        return plain, text, ()
     named = _requests(text + tail, line.key, run.chat_id, run.redact)
     # the names ride whole on the last message and never change how many messages the reply takes
     if (not named or _held(named) or len(named) != len(plain)
             or not str(named[-1].body.get("text")).endswith(tail)):
-        return plain
-    return named
+        return plain, text, ()
+    return named, text, got
 
 
 def _names_ok(names):
