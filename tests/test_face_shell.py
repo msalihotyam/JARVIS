@@ -166,14 +166,18 @@ def _strip_export_dialog(text):
     OpenFile attachFileDialog, in that order; only they are removed."""
     blocks = re.findall(r"\bFileDialog\s*\{[^{}]*\}", text)
     if (len(blocks) != len(DIALOGS) or len(re.findall(r"\bFileDialog\s*\{", text)) != len(DIALOGS)
-            or text.count("fileMode") != len(DIALOGS)):   # no other assignment, inside or outside the blocks
+            or text.count("fileMode") != len(DIALOGS)     # no other assignment, inside or outside the blocks
+            or len(re.findall(r"\boptions\b", text)) != len(DIALOGS)):   # PPQML1: the same for the link option
         return None
     for block, (name, mode) in zip(blocks, DIALOGS):
         line = r"^\s*fileMode:\s*FileDialog\." + mode + r"\s*$"
-        if f'objectName: "{name}"' not in block or not re.search(line, block, re.M):
+        links = r"^\s*options:\s*FileDialog\.DontResolveSymlinks\s*$"    # PPQML1: required in both dialogs
+        if (f'objectName: "{name}"' not in block or not re.search(line, block, re.M)
+                or not re.search(links, block, re.M)):
             return None
-        # FACEEXPORT1FIX3 CDX F6: only the declaration token and the fileMode line go; the body stays scanned
-        body = re.sub(line, "", block, count=1, flags=re.M)
+        # FACEEXPORT1FIX3 CDX F6: only the declaration token, the fileMode line and the options line go; the body
+        # stays scanned
+        body = re.sub(links, "", re.sub(line, "", block, count=1, flags=re.M), count=1, flags=re.M)
         text = text.replace(block, body.replace("FileDialog", "", 1), 1)
     return text.replace("attachFileDialog", "attachPicker")   # the pinned name only; any other FileDialog stays
 
@@ -1022,6 +1026,14 @@ class StaticTests(unittest.TestCase):
         self.assertIsNone(_strip_export_dialog(text + "\n" + block))
         self.assertIsNone(_strip_export_dialog(text.replace("exportDialog.open()", "exportDialog.fileMode = 0; exportDialog.open()")))
         self.assertIsNone(_strip_export_dialog(text.replace('defaultSuffix: "md"', 'defaultSuffix: "md"\n        Component.onCompleted: fileMode = FileDialog.OpenFile')))
+        option = "        options: FileDialog.DontResolveSymlinks\n"
+        first, second, third = text.split(option)    # PPQML1: the link option is required once in each dialog
+        for bad in (first + second + option + third, first + option + second + third,
+                    text.replace("FileDialog.DontResolveSymlinks", "FileDialog.ReadOnly"),
+                    text.replace("exportDialog.open()", "exportDialog.options = 0; exportDialog.open()")):
+            with self.subTest(option=bad.count("options")):
+                self.assertNotEqual(bad, text)
+                self.assertIsNone(_strip_export_dialog(bad))
         stray = _strip_export_dialog(text.replace("exportDialog.open()", "exportDialog.open(); FileDialog.OpenFile"))
         self.assertRegex(stray, QML_BANNED)
         self.assertRegex(_strip_export_dialog(text + "\nFolderDialog {}\n"), QML_BANNED)

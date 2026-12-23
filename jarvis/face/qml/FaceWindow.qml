@@ -516,6 +516,7 @@ Window {
         property string entryId
         property int blockIndex: -1
         fileMode: FileDialog.SaveFile
+        options: FileDialog.DontResolveSymlinks
         nameFilters: ["Markdown (*.md)"]
         defaultSuffix: "md"
         onAccepted: win.notice = face.exportSave(entryId, blockIndex, selectedFile.toString())
@@ -524,6 +525,7 @@ Window {
         id: attachFileDialog
         objectName: "attachFileDialog"
         fileMode: FileDialog.OpenFile
+        options: FileDialog.DontResolveSymlinks
         nameFilters: ["Dosyalar (*.txt *.md *.csv *.json *.xlsx *.docx *.png *.jpg *.pdf *.webp)"]
         onAccepted: win.notice = face.attachFile(selectedFile.toString())
     }
