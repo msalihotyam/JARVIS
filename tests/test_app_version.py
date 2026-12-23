@@ -3,6 +3,7 @@
 Every test owns a fresh temp root; only RealGitTests starts git, on a repository it makes there itself.
 """
 import json
+import ntpath
 import os
 import shutil
 import stat
@@ -39,10 +40,15 @@ class Base(unittest.TestCase):
         if os.name == "nt":
             import _winapi
             _winapi.CreateJunction(target, link)
-            self.addCleanup(os.rmdir, link)
         else:
             os.symlink(target, link, target_is_directory=True)
-            self.addCleanup(os.unlink, link)
+        self.addCleanup(self.unlink, link)
+
+    @staticmethod
+    def unlink(link):
+        """Take a folder link away, never its target; nothing to do when the test already did."""
+        if os.path.lexists(link):
+            (os.rmdir if os.name == "nt" else os.unlink)(link)
 
     def unknown(self, reason, checkout=None):
         """read_commit refuses for this reason, and compare then says UNKNOWN whatever is running."""
@@ -169,6 +175,76 @@ class ReadCommitTests(Base):
         self.assertIs(type(V.read_commit(self.root + "\0x")), V.Refused)
         self.assertEqual(os.listdir(self.root), [])
 
+    def root_refused(self, value):
+        self.assertEqual(V.read_commit(value), V.Refused("root"))
+        self.assertEqual(V.record(value, V.Commit(A), PID, CT), V.Refused("root"))
+        self.assertEqual(V.read_running(value, PID, CT), V.Refused("root"))
+
+    def test_neg_checkout_root_on_a_share_or_device_path_is_refused(self):
+        self.put(".git/HEAD", A + "\n")
+        with mock.patch.object(V.os.path, "realpath", side_effect=AssertionError("the path was opened")):
+            for value in ("\\\\host\\share\\app", "//host/share/app", "\\/host/share/app", "/\\host\\share\\app",
+                          "\\\\?\\" + self.root, "//?/" + self.root, "\\\\.\\" + self.root,
+                          "\\\\?\\UNC\\host\\share\\app"):
+                with self.subTest(value=value):
+                    self.root_refused(value)
+        for real in ("\\\\host\\share\\app", "//host/share/app"):  # a mapped drive or a link to a share
+            with self.subTest(real=real), mock.patch.object(V.os.path, "realpath", return_value=real):
+                self.root_refused(self.root)
+        self.commit_is(A)
+
+    def test_neg_pointer_with_a_drive_but_no_root_is_refused(self):
+        base = "C:\\app"
+        with mock.patch.object(V.os, "path", ntpath):  # the drive rules of Windows on every system
+            for text in ("D:meta", "C:meta", "c:meta/x", "D:", "C:", "D:..\\meta", "D:.", "C:../x"):
+                with self.subTest(text=text):
+                    self.assertIsNone(V._follow(f"gitdir: {text}\n".encode(), b"gitdir: ", base))
+            for text, path in (("D:/meta", "D:/meta"), ("D:\\meta", "D:\\meta"), ("meta", "C:\\app\\meta")):
+                self.assertEqual(V._follow(f"gitdir: {text}\n".encode(), b"gitdir: ", base), path)
+        if os.name == "nt":  # through the public function, on the drive of the checkout itself
+            drive = os.path.splitdrive(self.root)[0]
+            self.put("meta/HEAD", A + "\n")
+            self.put(".git", f"gitdir: {drive}meta\n")
+            self.unknown("gitdir")
+            self.put(".git", "gitdir: meta\n")
+            self.commit_is(A)
+            self.put("meta/HEAD", MAIN)
+            self.put("meta/commondir", f"{drive}.\n")
+            self.unknown("commondir")
+
+    def test_neg_dangling_link_at_the_loose_ref_is_refused(self):
+        self.put(".git/HEAD", "ref: refs/heads/lane/x\n")
+        self.put(".git/packed-refs", f"{A} refs/heads/lane/x\n")
+        self.commit_is(A)
+        heads = os.path.join(self.root, ".git", "refs", "heads")
+        gone = os.path.join(self.tmp, "gone")
+        for name in ("lane", "lane/x"):  # a folder on the way to the ref, then the ref itself
+            with self.subTest(name=name):
+                link = os.path.join(heads, *name.split("/"))
+                os.makedirs(os.path.dirname(link), exist_ok=True)
+                os.mkdir(gone)
+                self.link(gone, link)
+                os.rmdir(gone)
+                self.unknown("dangling link")
+                self.unlink(link)
+        self.commit_is(A)
+
+    def test_neg_head_that_changes_while_the_ref_is_read_is_refused(self):
+        self.put(".git/refs/heads/main", A + "\n")
+        real = V._read_ref
+        for head in ("ref: refs/heads/other\n", B + "\n", ""):
+            def switched(common, name, head=head):
+                found = real(common, name)
+                self.put(".git/HEAD", head)
+                return found
+
+            with self.subTest(head=head):
+                self.put(".git/HEAD", MAIN)
+                with mock.patch.object(V, "_read_ref", side_effect=switched):
+                    self.unknown("HEAD changed")
+        self.put(".git/HEAD", MAIN)
+        self.commit_is(A)
+
 
 class RecordTests(Base):
     def body(self, **kw):
@@ -246,6 +322,29 @@ class RecordTests(Base):
         Path(outside, "running.json").write_text(json.dumps(self.body()), encoding="utf-8")
         self.refused("link")
 
+    def test_neg_link_put_in_after_the_first_check_is_refused(self):
+        outside, folder = os.path.join(self.tmp, "outside"), os.path.dirname(self.file)
+        os.makedirs(outside)
+        os.mkdir(os.path.dirname(folder))
+        read = V._read
+
+        with mock.patch.object(V.os, "makedirs", side_effect=lambda path, exist_ok: self.link(outside, path)):
+            self.assertEqual(V.record(self.root, V.Commit(A), PID, CT), V.Refused("link"))
+        self.assertEqual(os.listdir(outside), ["running.json"])  # the write went through the link, and says so
+        self.unlink(folder)
+
+        def swapped(path, cap):
+            self.link(outside, folder)
+            return read(path, cap)
+
+        with mock.patch.object(V, "_read", side_effect=swapped):
+            self.refused("link")
+
+    def test_neg_tmp_file_that_cannot_be_created_is_a_write_refusal(self):
+        with mock.patch.object(V, "open", side_effect=PermissionError(13, self.root), create=True):
+            self.assertEqual(V.record(self.root, V.Commit(A), PID, CT), V.Refused("write: PermissionError"))
+        self.assertEqual(os.listdir(os.path.dirname(self.file)), [])
+
     def test_record_does_not_disturb_the_process_registry(self):
         self.assertEqual(run_registry.register(self.root, "watch", pid=PID, create_time=CT).__class__, V.Ok)
         self.assertEqual(V.record(self.root, V.Commit(A), PID, CT), V.Ok(self.file))
@@ -269,6 +368,14 @@ class CompareTests(Base):
                                 (V.Running("x", PID, CT), V.Commit(A)), (V.Running(A, PID, CT), V.Commit([]))):
             with self.subTest(running=running, commit=commit):
                 self.assertEqual(V.compare(running, commit), V.UNKNOWN)
+
+    def test_neg_hand_built_running_with_odd_fields_is_unknown(self):
+        for pid, created in ((True, 0), (True, CT), (PID, 0), (PID, True), ("1234", CT), (float(PID), CT), (0, CT),
+                             (4, CT), (2 ** 32, CT), (None, None), (PID, "5678"), (PID, 2 ** 64), (PID, [CT])):
+            with self.subTest(pid=pid, created=created):
+                self.assertEqual(V.compare(V.Running(A, pid, created), V.Commit(A)), V.UNKNOWN)
+                self.assertEqual(V.compare(V.Running(A, pid, created), V.Commit(B)), V.UNKNOWN)
+        self.assertEqual(V.compare(V.Running(A, PID, CT), V.Commit(A)), V.SAME)
 
 
 class RealGitTests(Base):

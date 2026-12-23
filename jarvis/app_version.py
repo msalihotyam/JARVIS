@@ -6,6 +6,7 @@ else is Refused, never guessed. It names the commit only: uncommitted changes in
 record / read_running keep one closed schema-1 record, <realpath(root)>/build/app/running.json. It is not
 in build/run: run_registry.read_all refuses that whole folder on a foreign file. A record left by another
 process never answers for the one asked about (pid AND creation time, as in run_registry).
+The record proves nothing about who wrote it: anyone who can write that file can name any commit.
 compare says OLD when both commits are known and differ; it does not know which of them is newer.
 Stdlib only, no network, no default path; no public function raises (a typed Refused instead).
 """
@@ -17,6 +18,7 @@ import re
 import stat
 import uuid
 from dataclasses import dataclass
+from pathlib import PurePath
 
 from jarvis.run_registry import BOM, FILETIME_MAX, PID_MAX, PID_MIN, Ok, Refused
 
@@ -44,15 +46,29 @@ class Running:
     create_time: int
 
 
+def _remote(text):
+    """Whether text is a share or device path: two separators first, in either spelling."""
+    return text[:2].replace("\\", "/") == "//"
+
+
 def _root(path):
-    """The real path of an absolute str path, else None: a relative one would mean the current folder."""
+    """The real path of an absolute local str path, else None: a relative one would mean the current folder."""
     try:
         text = os.fspath(path)
-        if type(text) is not str or not os.path.isabs(text):
+        if type(text) is not str or not os.path.isabs(text) or _remote(text):  # before anything is opened
             return None
-        return os.path.realpath(text)
+        real = os.path.realpath(text)
+        return None if _remote(real) else real  # a mapped drive or a link can still lead to a share
     except (TypeError, ValueError, OSError):
         return None
+
+
+def _dangling(path):
+    """Whether a missing path is missing because it, or a folder on the way, is a link without a target."""
+    for entry in (path, *PurePath(path).parents):
+        if os.path.lexists(entry):
+            return not os.path.exists(entry)
+    return False
 
 
 def _read(path, cap):
@@ -63,7 +79,7 @@ def _read(path, cap):
         with open(path, "rb") as src:
             raw = src.read(cap + 1)
     except FileNotFoundError:
-        return None
+        return Refused("dangling link") if _dangling(path) else None
     except (OSError, ValueError) as exc:
         return Refused(f"read: {type(exc).__name__}")
     return raw if len(raw) <= cap else Refused("too large")
@@ -89,7 +105,9 @@ def _follow(raw, prefix, base):
         return None
     if not text or any(ord(char) < 32 for char in text):
         return None
-    if text[:2].replace("\\", "/") == "//":  # a network or device path
+    if _remote(text):
+        return None
+    if os.path.splitdrive(text)[0] and not os.path.isabs(text):  # "D:meta": the current folder of that drive
         return None
     return os.path.join(base, text)
 
@@ -131,7 +149,10 @@ def _read_commit(checkout):
         common = _follow(raw, b"", git)
         if common is None:
             return Refused("commondir")
-    return _read_ref(common, ref.group(1))
+    found = _read_ref(common, ref.group(1))
+    if type(found) is Commit and _read(os.path.join(git, "HEAD"), CAP) != head:  # another branch meanwhile
+        return Refused("HEAD changed")
+    return found
 
 
 def _read_ref(common, name):
@@ -236,6 +257,8 @@ def _record(root, commit, pid, create_time):
         except OSError:  # the tmp file was never created
             pass
         return Refused(f"write: {type(exc).__name__}")
+    if _place(real) is None:  # a link was put on the way after the first check
+        return Refused("link")
     return Ok(path)
 
 
@@ -260,6 +283,8 @@ def _read_running(root, pid, create_time):
     if path is None:
         return Refused("link")
     raw = _read(path, CAP)
+    if _place(real) is None:  # a link was put on the way after the first check
+        return Refused("link")
     if type(raw) is not bytes:
         return raw or Refused("no record")
     if raw.startswith(BOM):
@@ -281,5 +306,7 @@ def compare(running, commit):
     if type(running) is not Running or type(commit) is not Commit:
         return UNKNOWN
     if not _is_sha(running.commit) or not _is_sha(commit.sha):
+        return UNKNOWN
+    if _process(running.pid, running.create_time):  # not from read_running
         return UNKNOWN
     return SAME if running.commit == commit.sha else OLD
