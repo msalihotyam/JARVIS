@@ -10,7 +10,8 @@ A view carries "transcripts" (port.Transcript dicts) only when it has any; a bad
 WireError("transcripts"), the wire never repairs one. A blob POST carries
 raw bytes, X-Face-Kind audio|file, X-Face-Name percent-encoded UTF-8, no query string.
 SPEAKBLOB0 (additive, WIRE stays 1): GET /blob/out/<kind>/<id>/<i> with the device key,
-kind "speech", id 32 lowercase hex, i 0..255 without leading zero; 200 audio/wav body,
+kind "speech" (200 audio/wav body) or "output" (CHATFILEGATE1: 200 application/octet-stream
+body), id 32 lowercase hex, i 0..255 without leading zero;
 404 for missing / other device / expired, 409 {"reason":"not_ready"}, 429 busy, 405 not GET,
 414 path over 128 bytes, 400 query / body / % / "..".
 """
@@ -37,14 +38,14 @@ STATUS_NOT_FOUND = 404
 STATUS_SERVER_ERROR = 500
 EMPTY_BODY = frozenset({204, 400, 401, 404, 500})
 OUTBOX_PREFIX = "/blob/out/"  # SPEAKBLOB0 per-device outbox download
-OUTBOX_KINDS = ("speech",)
+OUTBOX_KINDS = ("speech", "output")
 MAX_OUTBOX_PATH = 128
 STATUS_METHOD = 405
 STATUS_NOT_READY = 409
 STATUS_TOO_LONG = 414
 STATUS_BUSY = 429
 OUTBOX_NOT_READY = b'{"reason":"not_ready"}'
-_OUTBOX_RE = re.compile(r"/blob/out/(speech)/([0-9a-f]{32})/(0|[1-9][0-9]{0,2})", re.ASCII)
+_OUTBOX_RE = re.compile(r"/blob/out/(speech|output)/([0-9a-f]{32})/(0|[1-9][0-9]{0,2})", re.ASCII)
 
 
 def parse_outbox_path(path):
@@ -406,7 +407,8 @@ def decode_command(body):
     name, fields = data["name"], data["fields"]
     _check(_one(name, tuple(port.COMMANDS)), "name")
     _check(type(fields) is dict and set(fields) == set(port.COMMANDS[name]), "fields")
-    _check(all(type(v) is str or (f in ("entry_id", "n") and type(v) is int) for f, v in fields.items()), "fields")
+    _check(all(type(v) is str or (f in ("entry_id", "n") and type(v) is int) for f, v in fields.items() if f != "index"), "fields")
+    _check("index" not in fields or type(fields["index"]) is int, "fields")  # CHATFILEGATE1: never a bool, never a string
     _check(name != "conveyor_control" or (type(fields["n"]) is int and 0 <= fields["n"] <= 8 and type(fields["slice"]) is str
                                          and len(fields["slice"]) <= 64 and set(fields["slice"]) <= port._SLICE_CHARS), "fields")
     try:

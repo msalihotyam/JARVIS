@@ -671,6 +671,161 @@ class StaticTests(unittest.TestCase):
 
 urllib_request = net_client.urllib.request
 
+class FakeAnswer:
+    """One answer of size bytes, counted: status, an optional Content-Length, read1 as http.client gives it."""
+
+    def __init__(self, status, size=0, length=None):
+        self.status, self.size, self.length, self.served, self.reads = status, size, length, 0, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def getheader(self, name):
+        return self.length if name == "Content-Length" else None
+
+    def read1(self, n):
+        self.reads += 1
+        part = min(n, self.size - self.served)
+        self.served += part
+        return b"s" * part
+
+
+class FakeOpener:
+    def __init__(self, answer):
+        self.answer, self.reqs = answer, []
+
+    def open(self, request, timeout=None):
+        self.reqs.append(request)
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+
+class FetchOutputTests(unittest.TestCase):
+    """CHATFILEGATE1: fetch_output is one capped GET of this device's own output job; no network here."""
+
+    JOB = "0123456789abcdef" * 2
+
+    def client(self, answer, key=KEY):
+        opener = FakeOpener(answer)
+        return net_client.RemoteService("127.0.0.1", 47123, key, opener=opener), opener
+
+    def test_bad_job_refused_before_any_request(self):
+        svc, opener = self.client(FakeAnswer(200, 3))
+        bad = ("0" * 31, "0" * 33, "A" * 32, "0" * 31 + "\n", "\uff10" * 32, "../" + "0" * 29, "", b"0" * 32, None, 7)
+        for job in bad + tuple(adversarial.HOSTILE_TEXT):
+            with self.subTest(job=repr(job)[:40]):
+                self.assertEqual(svc.fetch_output(job), face_port.Refusal("malformed"))
+
+        class Job(str):
+            pass
+
+        self.assertEqual(svc.fetch_output(Job(self.JOB)), face_port.Refusal("malformed"))
+        self.assertEqual(opener.reqs, [])
+
+    def test_unpaired_sends_nothing(self):
+        svc, opener = self.client(FakeAnswer(200, 3), key=None)
+        self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal("unpaired"))
+        self.assertEqual(opener.reqs, [])
+
+    def test_client_stops_at_cap(self):
+        cap = net_client.MAX_OUTPUT_BYTES
+        self.assertEqual(cap, 2 * 1024 * 1024)
+        told = FakeAnswer(200, cap + 1, str(cap + 1))
+        svc, opener = self.client(told)
+        self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal("too_large"))
+        self.assertEqual((told.reads, len(opener.reqs)), (0, 1))
+        for size in (cap + 1, cap * 4):  # no Content-Length: the read itself stops
+            with self.subTest(size=size):
+                streamed = FakeAnswer(200, size)
+                svc, opener = self.client(streamed)
+                self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal("too_large"))
+                self.assertLessEqual(streamed.served, cap + net_client._CHUNK)
+                self.assertEqual(len(opener.reqs), 1)
+        svc, _opener = self.client(FakeAnswer(200, cap, str(cap)))
+        self.assertEqual(len(svc.fetch_output(self.JOB)), cap)
+
+    def test_every_refusal_is_typed_and_never_retried(self):
+        for status, reason in ((404, "gone"), (410, "gone"), (409, "not_ready"), (429, "busy"), (500, "status"), (302, "status")):
+            with self.subTest(status=status):
+                svc, opener = self.client(FakeAnswer(status))
+                self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal(reason))
+                self.assertEqual(len(opener.reqs), 1)
+        for exc in (OSError("C:/gizli"), RuntimeError("C:/gizli")):
+            with self.subTest(exc=type(exc).__name__):
+                svc, opener = self.client(exc)
+                self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal("unreachable"))
+                self.assertEqual(len(opener.reqs), 1)
+
+    def test_an_error_below_the_call_is_a_refusal_not_a_raise(self):
+        for exc in (RuntimeError("C:/gizli"), net_client.ServiceUnavailable(), net_client.ServiceUnavailable(5)):
+            with self.subTest(exc=repr(exc)):
+                svc, _opener = self.client(FakeAnswer(200, 3))
+                svc._call = mock.Mock(side_effect=exc)
+                self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal("unreachable"))
+                svc._call.assert_called_once()
+
+    def test_401_unpairs(self):
+        svc, opener = self.client(FakeAnswer(401))
+        self.assertIsInstance(svc.fetch_output(self.JOB), face_port.Refusal)
+        self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal("unpaired"))
+        self.assertEqual(len(opener.reqs), 1)
+
+    def test_one_get_of_the_output_path_with_the_key(self):
+        svc, opener = self.client(FakeAnswer(200, 5, "5"))
+        self.assertEqual(svc.fetch_output(self.JOB), b"sssss")
+        (request,) = opener.reqs
+        self.assertEqual((request.get_method(), request.selector), ("GET", "/blob/out/output/%s/0" % self.JOB))
+        self.assertIn(KEY, " ".join(request.headers.values()))
+
+    def test_a_body_that_is_not_its_declared_length_is_refused(self):
+        for size, length in ((5, "100"), (5, "6"), (0, "1"), (5, "4"), (5, "0"), (5, "05000"), (5, None), (0, None)):
+            with self.subTest(size=size, length=length):
+                svc, opener = self.client(FakeAnswer(200, size, length))
+                self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal("unreachable"))
+                self.assertEqual(len(opener.reqs), 1)
+        for size, length in ((5, "5"), (5, "0005"), (0, "0")):
+            with self.subTest(size=size, length=length, good=True):
+                svc, _opener = self.client(FakeAnswer(200, size, length))
+                self.assertEqual(svc.fetch_output(self.JOB), b"s" * size)
+
+    def test_a_cut_off_download_over_a_real_socket_is_refused(self):
+        def chunks(*parts):
+            return lambda out: out.write(b"".join(b"%x\r\n%s\r\n" % (len(p), p) for p in parts))
+
+        fake = _Fake(self)
+        svc = net_client.RemoteService("127.0.0.1", fake.port, KEY)
+        self.addCleanup(svc.close)
+        route = "/blob/out/output/%s/0" % self.JOB
+        big = b"x" * (net_client._CHUNK + 1)
+        chunked = {"Transfer-Encoding": "chunked"}
+        cases = {"early close": ({"Content-Length": "100"}, stream(b"hello")),
+                 "one byte short": ({"Content-Length": "6"}, stream(b"hello")),
+                 "short after a full chunk": ({"Content-Length": str(len(big) + 1)}, stream(big)),
+                 "nothing sent": ({"Content-Length": "5"}, stream(b"")),
+                 "no length": ({}, stream(b"hello")),
+                 "chunked, whole, no length": (chunked, chunks(b"hello", b"")),
+                 "chunked, cut": (chunked, chunks(b"hello"))}
+        for name, (headers, body) in cases.items():
+            with self.subTest(name=name):
+                fake.routes[route] = (200, headers, body)
+                self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal("unreachable"))
+        for body in (b"hello", big, b""):
+            with self.subTest(size=len(body)):
+                fake.routes[route] = (200, {}, body)
+                self.assertEqual(svc.fetch_output(self.JOB), body)
+        self.assertEqual(len(fake.seen(route)), len(cases) + 3)  # one GET each, no retry
+
+    def test_speech_and_refused_answers_need_no_length(self):  # only a 200 output body is compared
+        svc, _opener = self.client(FakeAnswer(200, 5))
+        self.assertEqual(svc.fetch_speech(self.JOB, 0), b"sssss")
+        svc, _opener = self.client(FakeAnswer(404, 5, "100"))
+        self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal("gone"))
+
+
 if __name__ == "__main__":
     unittest.main()
 

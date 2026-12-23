@@ -34,7 +34,8 @@ RETRY_FIRST, RETRY_MAX = 1.0, 60.0
 POLL = 0.1
 REMOTE_COMMANDS = frozenset({"send_text", "stop_job", "set_mode", "talk_start", "talk_stop", "talk_cancel", "transcript_clear",
                              "attach_blob", "detach", "attachment_to_phone", "speak_request", "speak_stop", "conveyor_control",
-                             "show_older", "show_newest", "remaining_add", "remaining_remove"})  # FACECILA4C: paging, the requesting device only
+                             "show_older", "show_newest", "remaining_add", "remaining_remove",  # FACECILA4C: paging, the requesting device only
+                             "output_get"})  # CHATFILEGATE1: a reply's file into the requesting device's own outbox
 ROUTES = frozenset({("POST", "/pair"), ("GET", "/view"), ("POST", "/command"), ("POST", "/blob")})
 JSON_TYPES = frozenset({"application/json", "application/json; charset=utf-8", "application/json;charset=utf-8"})
 BLOB_TYPE = "application/octet-stream"
@@ -45,13 +46,14 @@ _REASONS = {200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized
             405: "Method Not Allowed", 409: "Conflict", 414: "URI Too Long", 429: "Too Many Requests",
             500: "Internal Server Error"}
 _OUT_HEADERS = "Content-Type: audio/wav\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+_KIND_HEADERS = {"speech": _OUT_HEADERS, "output": _OUT_HEADERS.replace("audio/wav", BLOB_TYPE)}
 
 
 class _Out:
-    """An outbox 200 body: the bytes and the device whose read slot is released after the send."""
+    """An outbox 200 body: the bytes, the device whose read slot is released after the send, the kind."""
 
-    def __init__(self, data, device):
-        self.data, self.device = data, device
+    def __init__(self, data, device, kind):
+        self.data, self.device, self.kind = data, device, kind
 
 
 def _log_route(path):
@@ -331,7 +333,7 @@ class Server:
             self._count("crashes")
         finally:
             if isinstance(body, _Out):
-                self._outbox.release(body.device)  # the read slot is held until the bytes are sent
+                self._outbox.release(body.device, body.kind)  # the read slot is held until the bytes are sent
             self._close(conn)
             ms = int(max(0.0, self._monotonic() - started) * 1000)
             try:
@@ -400,7 +402,7 @@ class Server:
     def _send(self, conn, status, body):
         kind = "Content-Type: application/json\r\n"
         if isinstance(body, _Out):
-            body, kind = body.data, _OUT_HEADERS
+            body, kind = body.data, _KIND_HEADERS[body.kind]
         if status in wire.EMPTY_BODY:
             body = b""
         head = (f"HTTP/1.1 {status} {_REASONS.get(status, 'Error')}\r\nContent-Length: {len(body)}\r\n"
@@ -439,12 +441,12 @@ class Server:
         parsed = wire.parse_outbox_path(path)
         if parsed is None or self._outbox is None:
             raise _Bad(wire.STATUS_NOT_FOUND)
-        if self._outbox.acquire(found) is not True:
+        if self._outbox.acquire(found, parsed[0]) is not True:
             return wire.STATUS_BUSY, b""
         data = self._outbox.get(found, *parsed)
         if type(data) is bytes:
-            return wire.STATUS_OK, _Out(data, found)  # the slot is released after the send
-        self._outbox.release(found)
+            return wire.STATUS_OK, _Out(data, found, parsed[0])  # the slot is released after the send
+        self._outbox.release(found, parsed[0])
         if getattr(data, "reason", None) == "not_ready":
             return wire.STATUS_NOT_READY, wire.OUTBOX_NOT_READY
         raise _Bad(wire.STATUS_NOT_FOUND)

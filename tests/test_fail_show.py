@@ -47,7 +47,7 @@ WORD = {"q-busy": "meşgul", "q-timeout": "zaman aşımı\n" + local_service.RET
         "q-raise": "beyin hatası", "q-empty": "boş yanıt\n" + local_service.RETRY_HINT,
         "q-unreadable": "okunamadı\n" + local_service.RETRY_HINT, "q-oversized": "bilinmeyen hata"}
 COMMAND_NAMES = ['attach_blob', 'attach_file', 'attach_screenshot', 'attachment_to_phone', 'card_tap',
-                 'conveyor_control', 'detach', 'pair_code', 'recap', 'remaining_add', 'remaining_remove',
+                 'conveyor_control', 'detach', 'output_get', 'pair_code', 'recap', 'remaining_add', 'remaining_remove',
                  'resize', 'send_text', 'send_to_phone',
                  'set_mode', 'show_newest', 'show_older', 'speak_request', 'speak_stop', 'stop_job', 'talk_cancel',
                  'talk_start', 'talk_stop', 'topic_open', 'transcript_clear']

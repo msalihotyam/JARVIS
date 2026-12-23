@@ -23,6 +23,7 @@ CALL_TIMEOUT = 10
 BACKOFF_MAX = 30
 _CHUNK = 64 * 1024
 MAX_SPEECH_BYTES = 2 * 1024 * 1024  # FACEPLAYQT1's cap (speak_out_qt.MAX_BYTES), enforced by _read while reading
+MAX_OUTPUT_BYTES = 2 * 1024 * 1024  # CHATFILEGATE1: one file, outbox.ITEM_CAP; enforced by _read while reading
 _SPEECH_REFUSED = {404: "gone", 410: "gone", 409: "not_ready", 429: "busy"}  # FACESPEAKBIND1A: never retried
 _AUTH_HEADER = "Authorization"
 _AUTH_SCHEME = "Bearer "
@@ -123,7 +124,7 @@ class RemoteService:
 
     # -- transport ---------------------------------------------------------------------------------
 
-    def _call(self, method, route, body, headers, cap, timeout, key, query=""):
+    def _call(self, method, route, body, headers, cap, timeout, key, query="", told=None):
         head = dict(headers)
         if key is not None:  # the key goes only to self._base; pair() passes none
             head[_AUTH_HEADER] = _AUTH_SCHEME + key
@@ -131,7 +132,10 @@ class RemoteService:
         req = urllib.request.Request(url, data=body, headers=head, method=method)
         try:
             with self._opener.open(req, timeout=timeout) as resp:
-                return resp.status, _read(resp, cap, time.monotonic() + timeout)
+                data = _read(resp, cap, time.monotonic() + timeout)
+                if told is not None:  # the Content-Length _read accepted, or None: the caller compares it
+                    told.append(resp.getheader("Content-Length"))
+                return resp.status, data
         except ServiceUnavailable:
             raise
         except Exception:  # OSError, HTTPException, ValueError, OverflowError (negative chunk size), ...
@@ -244,6 +248,34 @@ class RemoteService:
                 return face_port.Refusal("unpaired")
             status, data = self._call("GET", route, None, {}, MAX_SPEECH_BYTES, CALL_TIMEOUT, key)
             if status == wire.STATUS_OK:
+                return data
+            if status == wire.STATUS_UNAUTHORIZED:
+                return self._unpair(key)
+            return face_port.Refusal(_SPEECH_REFUSED.get(status, "status"))
+        except ServiceUnavailable as exc:
+            return face_port.Refusal(_why(exc) or "unreachable")
+        except Exception:  # noqa: BLE001 - a hostile answer or transport is a refusal, never an exception
+            return face_port.Refusal("unreachable")
+
+    def fetch_output(self, job):
+        """CHATFILEGATE1: the file of this device's own output job as bytes, or a Refusal; never raises.
+        One GET, no retry, no cache: the bytes are only returned, never kept, written or logged.
+        A body that is not exactly its declared Content-Length, or declares none, may be cut off: refused."""
+        try:
+            if type(job) is not str:
+                return face_port.Refusal("malformed")
+            route = "/blob/out/output/%s/0" % job
+            if wire.parse_outbox_path(route) != ("output", job, 0):  # 32 lowercase hex, before any request
+                return face_port.Refusal("malformed")
+            with self._lock:
+                key = self._key
+            if key is None:
+                return face_port.Refusal("unpaired")
+            told = []
+            status, data = self._call("GET", route, None, {}, MAX_OUTPUT_BYTES, CALL_TIMEOUT, key, told=told)
+            if status == wire.STATUS_OK:
+                if told[0] is None or int(told[0]) != len(data):
+                    return face_port.Refusal("unreachable")  # what a chunked body cut early answers too
                 return data
             if status == wire.STATUS_UNAUTHORIZED:
                 return self._unpair(key)

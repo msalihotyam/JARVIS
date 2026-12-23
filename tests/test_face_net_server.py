@@ -260,6 +260,61 @@ class RouteTests(unittest.TestCase):
         self.assertIsNone(h.registry._code)
 
 
+def output_view():
+    """A view whose one reply row has one file chip JARVIS made (local_service._with_turn_chips' form)."""
+    row = port.Row(entry_id="reply:" + "a" * 32, kind="text", who=port.WHO["jarvis"], label="JARVIS", text="Hazır",
+                   time="10:15", chips=(port.Chip(name="rapor.docx", size=None, kind="file"),))
+    return port.ViewModel((row,), "idle", "", "sesli", "ring", frozenset(), link="ok")
+
+
+class OutputGetRemoteTests(unittest.TestCase):
+    """CHATFILEGATE1: output_get through the net door, as the Nitro and as the Predator's own window."""
+
+    FIELDS = {"entry_id": "reply:" + "a" * 32, "index": 0, "job": "0" * 32}
+
+    def ask(self, h, fields, key, peer=TAIL):
+        raw = json.dumps({"wire": 1, "name": "output_get", "fields": fields}).encode()
+        return h.ask(req("POST", "/command", raw, key=key), peer)
+
+    def test_extra_name_or_path_field_is_malformed_and_reaches_nothing(self):
+        h = Harness(self, service=DeviceFake((output_view(),)))
+        _device, key = h.pair()
+        for extra in ({"name": "rapor.docx"}, {"path": "C:\\x\\rapor.docx"}, {"index": True}, {"index": "0"}, {"index": None}):
+            with self.subTest(extra=extra):
+                status, body = self.ask(h, {**self.FIELDS, **extra}, key)
+                self.assertEqual(status, wire.STATUS_MALFORMED)
+                self.assertNotIn(b"rapor", body)
+        self.assertEqual(h.service.commands, [])
+
+    def test_no_key_is_refused(self):
+        h = Harness(self, service=DeviceFake((output_view(),)))
+        self.assertEqual(self.ask(h, self.FIELDS, None)[0], wire.STATUS_UNAUTHORIZED)
+        self.assertEqual(h.service.commands, [])
+
+    def test_both_setups_reach_the_service_as_their_own_device(self):
+        h = Harness(self, local=True, service=DeviceFake((output_view(),)))
+        device, key = h.pair()
+        for who, peer in ((key, TAIL), (h.local[1], net_server.LOOPBACK)):
+            status, body = self.ask(h, self.FIELDS, who, peer)
+            self.assertEqual((status, wire.decode_command_response(body)), (200, (None, None)))
+        self.assertEqual(h.service.devices, [device, h.local[0]])
+        self.assertEqual(h.service.commands, [port.Command("output_get", **self.FIELDS)] * 2)
+        for line in h.lines:
+            self.assertRegex(line, LINE)
+            self.assertNotIn("reply:", line)
+            self.assertNotIn("0" * 32, line)
+
+    def test_routes_unchanged(self):
+        """The bytes ride the speech door's GET /blob/out/<kind>/<job>/0: no route is added for them."""
+        self.assertEqual(net_server.ROUTES, frozenset({("POST", "/pair"), ("GET", "/view"), ("POST", "/command"),
+                                                       ("POST", "/blob")}))
+        h = Harness(self)
+        _device, key = h.pair()
+        for target in ("/output", "/file", "/blob/out/file/" + "0" * 32 + "/0"):
+            with self.subTest(target=target):
+                self.assertEqual(h.ask(req("GET", target, key=key))[0], 404)
+
+
 class BindTests(unittest.TestCase):
     def test_bind_matrix(self):
         never = ("0.0.0.0", "::", "8.8.8.8", "10.0.0.5", "172.16.0.1", "192.168.1.2", "localhost", "127.0.0.2",  # nosec B104 - refused-bind negative case, never bound
@@ -517,7 +572,7 @@ class PeerMapTests(unittest.TestCase):
         self.assertEqual(net_server.REMOTE_COMMANDS, frozenset({
             "send_text", "stop_job", "set_mode", "talk_start", "talk_stop", "talk_cancel", "transcript_clear",
             "attach_blob", "detach", "attachment_to_phone", "speak_request", "speak_stop", "conveyor_control",
-            "show_older", "show_newest", "remaining_add", "remaining_remove"}))
+            "show_older", "show_newest", "remaining_add", "remaining_remove", "output_get"}))
 
     def test_hostile_peer_strings_stay_bounded(self):
         h = Harness(self, max_peers=4)

@@ -222,6 +222,7 @@ COMMANDS = {
     "show_newest": (),
     "remaining_add": ("proposal_id",),  # REMAININGADD1: view class, local and remote
     "remaining_remove": ("item_id",),
+    "output_get": ("entry_id", "index", "job"),  # CHATFILEGATE1: view class, local and remote; no path, no name
 }
 _TOPIC_CHARS = _ID_CHARS | {":"}
 MAX_TOPIC_ID_CHARS = 64
@@ -340,9 +341,11 @@ class ViewModel(_Record):
 
 class Command(_Record):
     __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id", "topic_id",
-                 "attachment_id", "job_id", "action", "slice", "n", "proposal_id", "item_id")
+                 "attachment_id", "job_id", "action", "slice", "n", "proposal_id", "item_id",
+                 "index", "job")
     _defaults = {**dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id")),
-                 "topic_id": "", "attachment_id": "", "job_id": "", "action": "", "slice": "", "n": None, "proposal_id": "", "item_id": ""}
+                 "topic_id": "", "attachment_id": "", "job_id": "", "action": "", "slice": "", "n": None, "proposal_id": "", "item_id": "",
+                 "index": None, "job": ""}
 
 
 def clean(value, limit=MAX_TEXT_CHARS, newlines=True):
@@ -557,6 +560,20 @@ def _phone_entry(entry_id, view):
     )
 
 
+def _output_chip(entry_id, index, view):
+    """CHATFILEGATE1: index names a file chip of one reply row in this view; its name is never read."""
+    if type(entry_id) is not str or not entry_id.startswith("reply:") or not _phone_entry(entry_id, view):
+        return False
+    rows = [row for row in view.rows if row.entry_id == entry_id]
+    if len(rows) != 1 or type(rows[0].chips) is not tuple:  # two rows of one id: which file is a guess
+        return False
+    if type(index) is not int or not 0 <= index < len(rows[0].chips):
+        return False
+    chip = rows[0].chips[index]
+    return (type(chip) is Chip and _known(chip.kind, ("file",)) and _known(chip.origin, ("",))
+            and _known(chip.attachment_id, ("",)))
+
+
 def is_attachment_id(value) -> bool:
     """att_ then 16 lowercase hex chars (no re here: the FACESHELL1 import cap)."""
     return type(value) is str and len(value) == 20 and value[:4] == "att_" and all(ch in _HEX for ch in value[4:])
@@ -577,7 +594,7 @@ def _command(command, view, origin):
     if set(command) != {"name", *fields}:
         return Refusal("unexpected or missing command fields")
     args = {f: command[f] for f in fields}
-    if any(type(value) is not str for field, value in args.items() if field not in ("entry_id", "n")):
+    if any(type(value) is not str for field, value in args.items() if field not in ("entry_id", "n", "index")):
         return Refusal("command fields must be strings")
     if (name == "conveyor_control" or args.get("n") is not None or args.get("action")) and not (  # FACECONVCTL1: n is an int 0..8, never a bool
             args.get("action") in CONTROL_ACTIONS and len(args.get("slice", "")) <= 64
@@ -603,6 +620,10 @@ def _command(command, view, origin):
         return Refusal("job id must follow the job id rule")
     if name == "speak_request" and not _phone_entry(args["entry_id"], view):  # K41-a: the send_to_phone rule
         return Refusal("unknown_entry")
+    if name == "output_get" and not _blob_id(args["job"]):
+        return Refusal("bad_job")
+    if name == "output_get" and not _output_chip(args["entry_id"], args["index"], view):
+        return Refusal("unknown_output")
     if name in ("detach", "attachment_to_phone") and not is_attachment_id(args["attachment_id"]):
         return Refusal("attachment id must be att_ and 16 lowercase hex chars")
     if name == "remaining_add" and not 0 < len(args["proposal_id"]) <= 64:  # REMAININGADD1: an inbox file stem

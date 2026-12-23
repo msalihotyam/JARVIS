@@ -264,7 +264,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual({c["name"] for c in VALID} | {"talk_cancel", "send_to_phone", "pair_code", "transcript_clear",
                                                          "topic_open", "recap", "attach_blob", "detach",
                                                          "attachment_to_phone", "stop_job", "speak_request", "speak_stop", "conveyor_control",
-                                                         "show_older", "show_newest", "remaining_add", "remaining_remove"},  # FACECILA4C
+                                                         "show_older", "show_newest", "remaining_add", "remaining_remove", "output_get"},  # FACECILA4C
                          set(port.COMMANDS))
         vm = view([CARD])
         for command in VALID:
@@ -384,6 +384,112 @@ class CommandTests(unittest.TestCase):
         reasons = [port.validate(c).reason for c in [None, {"name": "x"}, {"name": "send_text", "text": ""}]]
         reasons.append(port.present(None, STATUS, None, "yazili", "small").reason)
         self.assertTrue(all(r.isascii() for r in reasons))
+
+
+REPLY = "reply:" + "a" * 32
+OUTPUT_JOB = "0123456789abcdef" * 2
+
+
+def reply_row(*chips, entry_id=REPLY, kind="text", who="jarvis"):
+    return port.Row(entry_id=entry_id, kind=kind, who=port.WHO[who], label="JARVIS", text="Hazır", time="10:15",
+                    chips=chips)
+
+
+def reply_view(*rows):
+    return port.ViewModel(rows, "idle", "", "yazili", "small", frozenset(), link="ok")
+
+
+def output_chip(name="rapor.docx", **fields):
+    return port.Chip(name=name, size=None, kind="file", **fields)
+
+
+class OutputGetTests(unittest.TestCase):
+    """CHATFILEGATE1: output_get names a reply row and a chip number in this device's own view, nothing else."""
+
+    def ask(self, shown, **fields):
+        command = {"name": "output_get", "entry_id": REPLY, "index": 0, "job": OUTPUT_JOB, **fields}
+        return port.validate(command, shown, "remote", port.LOCAL_DEVICE)
+
+    def refused(self, shown, reason="unknown_output", **fields):
+        self.assertEqual(self.ask(shown, **fields), port.Refusal(reason))
+
+    def test_row_not_in_view_refused(self):
+        good = reply_view(reply_row(output_chip()))
+        self.refused(good, entry_id="reply:" + "b" * 32)
+        self.refused(reply_view())
+        self.refused(None)
+        self.refused(object(), "link")
+        self.assertIsInstance(self.ask(good, entry_id=Liar("reply:" + "b" * 32)), port.Refusal)
+        self.assertIsInstance(self.ask(good, entry_id=alias("reply:x", REPLY)), port.Refusal)
+
+    def test_salih_row_refused(self):
+        self.refused(reply_view(reply_row(output_chip(), who="salih")))
+
+    def test_row_that_is_not_a_reply_refused(self):
+        for other in ("e1", "Reply:1", "xreply:1", 7):
+            with self.subTest(entry_id=other):
+                self.assertIsInstance(self.ask(reply_view(reply_row(output_chip(), entry_id=other)), entry_id=other),
+                                      port.Refusal)
+        self.refused(reply_view(reply_row(output_chip(), entry_id=7)), entry_id=7)  # typed, not a caught crash
+
+    def test_two_rows_with_one_id_refused(self):
+        self.refused(reply_view(reply_row(output_chip("a.docx")), reply_row(output_chip("b.docx"))))
+
+    def test_attachment_chip_refused(self):
+        for chip in (output_chip(attachment_id="att_" + "0" * 16), output_chip(origin="nitro"), output_chip(origin="phone"),
+                     port.Chip(name="a.png", size=None, kind="image"), "rapor.docx", None):
+            with self.subTest(chip=chip):
+                self.refused(reply_view(reply_row(chip)))
+                self.refused(reply_view(reply_row(output_chip(), chip)), index=1)
+
+    def test_index_out_of_range_refused(self):
+        shown = reply_view(reply_row(output_chip("a.docx"), output_chip("b.docx")))
+        for index in (-1, -2, 2, 255, 2**53):
+            with self.subTest(index=index):
+                self.refused(shown, index=index)
+        self.refused(reply_view(reply_row()))
+
+    def test_bool_index_refused(self):
+        class Int(int):
+            pass
+
+        shown = reply_view(reply_row(output_chip("a.docx"), output_chip("b.docx")))
+        each(self, (True, False, "0", 0.0, None, Int(0), [0]) + tuple(v for v in HOSTILE_NUMBERS if type(v) is not int),
+             lambda v: self.assertIsInstance(self.ask(shown, index=v), port.Refusal))
+
+    def test_bad_job_refused(self):
+        shown = reply_view(reply_row(output_chip()))
+        for job in ("", OUTPUT_JOB[:31], OUTPUT_JOB + "0", OUTPUT_JOB.upper(), "../" + "0" * 29, "g" * 32):
+            with self.subTest(job=job):
+                self.refused(shown, "bad_job", job=job)
+        each(self, HOSTILE_TEXT + (None, 7, OUTPUT_JOB + "\n", OUTPUT_JOB.encode(), Liar("x")),
+             lambda v: self.assertIsInstance(self.ask(shown, job=v), port.Refusal))
+
+    def test_extra_name_or_path_field_refused(self):
+        shown = reply_view(reply_row(output_chip()))
+        for extra in ("path", "text", "file", "chip_name"):
+            with self.subTest(extra=extra):
+                self.assertIsInstance(self.ask(shown, **{extra: "rapor.docx"}), port.Refusal)
+        for gone in ("entry_id", "index", "job"):
+            command = {"name": "output_get", "entry_id": REPLY, "index": 0, "job": OUTPUT_JOB}
+            del command[gone]
+            with self.subTest(gone=gone):
+                self.assertIsInstance(port.validate(command, shown), port.Refusal)
+
+    def test_chips_that_are_not_a_tuple_refused(self):
+        row = reply_row(output_chip())
+        object.__setattr__(row, "chips", [output_chip()])
+        self.refused(reply_view(row))
+
+    def test_an_output_chip_is_a_command_without_its_name(self):
+        for origin in ("local", "remote"):
+            for name in ("rapor.docx", "..\\gizli.docx", "a\u202eb"):
+                with self.subTest(origin=origin, name=name):
+                    shown = reply_view(reply_row(output_chip("a.docx"), output_chip(name)))
+                    got = port.validate({"name": "output_get", "entry_id": REPLY, "index": 1, "job": OUTPUT_JOB},
+                                        shown, origin, port.LOCAL_DEVICE)
+                    self.assertEqual(got, port.Command("output_get", entry_id=REPLY, index=1, job=OUTPUT_JOB))
+                    self.assertNotIn(name, repr(got))
 
 
 class FakeServiceTests(unittest.TestCase):

@@ -221,7 +221,7 @@ class CommandTests(WireCase):
         values = {"text": "merhaba", "path": "C:\\x\\y.txt", "mode": "yazili", "card_id": "card-1", "choice": "reject",
                   "size": "large", "entry_id": 3, "blob_id": "0" * 32, "topic_id": "t1",
                   "attachment_id": "att_" + "0" * 16, "job_id": "j1", "action": "set_lanes", "slice": "", "n": 3,
-                  "proposal_id": "rec-1", "item_id": "0" * 16}
+                  "proposal_id": "rec-1", "item_id": "0" * 16, "index": 0, "job": "0" * 32}
         for name, fields in port.COMMANDS.items():
             command = port.Command(name, **{f: values[f] for f in fields})
             out = wire.encode_command(command)
@@ -231,6 +231,17 @@ class CommandTests(WireCase):
         self.assertReason("int_range", wire.encode_command, port.Command("send_to_phone", entry_id=2**53 + 1))
         self.assertReason("fields", wire.encode_command, port.Command("send_text"))
         self.assertReason("command", wire.encode_command, {"name": "send_text", "text": "a"})
+
+    def test_output_get_index_is_an_exact_int_on_the_wire(self) -> None:
+        """CHATFILEGATE1: a bool, text or null index never becomes a Command; nor does a name or a path."""
+        fields = {"entry_id": "reply:1", "index": 0, "job": "0" * 32}
+        for bad in (True, False, "0", "", None, [0], {"n": 0}):
+            with self.subTest(index=bad):
+                self.assertReason("fields", wire.decode_command, body(name="output_get", fields={**fields, "index": bad}))
+        for extra in ("name", "path"):
+            with self.subTest(extra=extra):
+                self.assertReason("fields", wire.decode_command, body(name="output_get", fields={**fields, extra: "x"}))
+        self.assertEqual(wire.decode_command(body(name="output_get", fields=fields)), port.Command("output_get", **fields))
 
     def test_pair_code_result_is_local_only(self) -> None:
         pair = port.Command("pair_code")
@@ -474,6 +485,7 @@ class ContractTests(WireCase):
         for name, fields in sorted(port.COMMANDS.items()):
             for _ in range(15):
                 values = {f: (rng.choice([0, 7, 2**53, 2**53 + 1, "e1", "a\u202eb"]) if f == "entry_id"
+                              else rng.choice([0, 7, 255]) if f == "index"  # its wire type; the rest is refused below
                               else rng.choice(HOSTILE_TEXT + ("x", "card-1", "approve", "large"))) for f in fields}
                 command = port.Command(name, **values)
                 try:
