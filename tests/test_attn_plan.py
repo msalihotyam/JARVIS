@@ -6,7 +6,6 @@ from datetime import datetime
 from pathlib import Path
 
 from jarvis import attn_plan as ap
-from jarvis import attn_tiers
 from jarvis.attn_plan import Alert, Plan, Refusal, Refused, Step
 from jarvis.work_controls import ISTANBUL
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
@@ -34,7 +33,7 @@ def channels(got, alert_id="a1"):
 
 
 def climbed(raised, alert_id="a1"):
-    """An urgent alert whose silent steps are done; the voice is what is left."""
+    """An urgent alert whose first steps are done; the Telegram repeat is what is left."""
     return Alert(alert_id, "A", raised, sent={"ring": raised, "toast": raised, "telegram": raised})
 
 
@@ -47,12 +46,12 @@ class TestNeverDoes(unittest.TestCase):
                         got = run([Alert("a1", tier, NOON, seen=True)], focus, now)
                         self.assertEqual(got, Plan("shadow", (), None, ()))
 
-    def test_neg_b_never_gets_voice(self):
+    def test_neg_b_never_makes_a_sound(self):
         for focus in ap.FOCUS:
             for now in range(NOON, NOON + 86400, 7 * MIN):
                 for sent in ({}, {"ring": NOON}, {"telegram": NOON}):
                     for step in run([Alert("a1", "B", NOON, sent=sent)], focus, now).steps:
-                        self.assertNotEqual(step.channel, "voice")
+                        self.assertIn(step.channel, ("ring", "toast", "telegram"))
                         self.assertFalse(step.sound)
 
     def test_neg_meeting_gives_no_sound(self):
@@ -60,19 +59,19 @@ class TestNeverDoes(unittest.TestCase):
         for now in range(NOON, NOON + 86400, 7 * MIN):
             for step in run(rows, "meeting", now).steps:
                 self.assertFalse(step.sound)
-                self.assertNotEqual(step.channel, "voice")
-        # the urgent one is still shown, and still climbs to a silent Telegram
-        got = run(rows[:1], "meeting", NOON + 5 * MIN)
-        self.assertEqual(channels(got), ["ring", "toast", "telegram"])
+                self.assertIn(step.channel, ap.CHANNELS)
+        # the urgent one is still shown, and still goes to a silent Telegram at once
+        self.assertEqual(channels(run(rows[:1], "meeting", NOON)), ["ring", "toast", "telegram"])
 
     def test_neg_night_holds_b(self):
         for focus in ap.FOCUS:
-            for now in (at(2), at(5), at(8) - 1):
+            for now in (at(2), at(5), at(8), at(10) - 1):
                 with self.subTest(focus=focus, now=now):
                     got = run([Alert("a1", "B", at(1))], focus, now)
-                    self.assertEqual((got.steps, got.wake_at), ((), at(8)))
-        for now in (at(2) - 1, at(8)):
-            self.assertEqual(channels(run([Alert("a1", "B", at(1))], "active", now)), ["ring", "toast"])
+                    self.assertEqual((got.steps, got.wake_at), ((), at(10)))
+        for now in (at(2) - 1, at(10)):
+            self.assertEqual(channels(run([Alert("a1", "B", at(1))], "active", now)),
+                             ["ring", "toast", "telegram"])
 
     def test_neg_b_over_daily_cap_goes_to_summary(self):
         row = [Alert("a1", "B", NOON)]
@@ -80,7 +79,7 @@ class TestNeverDoes(unittest.TestCase):
             for told in (ap.B_PER_DAY, ap.B_PER_DAY + 3):
                 got = run(row, focus, told=told)
                 self.assertEqual((channels(got), got.wake_at), (["summary"], None))
-        self.assertEqual(channels(run(row, told=ap.B_PER_DAY - 1)), ["ring", "toast"])
+        self.assertEqual(channels(run(row, told=ap.B_PER_DAY - 1)), ["ring", "toast", "telegram"])
 
     def test_neg_cap_counts_the_alerts_of_the_same_plan(self):
         rows = [Alert(f"b{i}", "B", NOON - 10 + i) for i in range(6)]
@@ -88,14 +87,14 @@ class TestNeverDoes(unittest.TestCase):
         self.assertEqual([s.channel for s in got.steps], ["telegram"] * 3 + ["summary"] * 3)
         # a B that is not told uses up nothing
         rows = [Alert("b0", "B", NOON - 9, sent={"ring": NOON - 9}), Alert("a1", "B", NOON)]
-        self.assertEqual(channels(run(rows, told=ap.B_PER_DAY - 1)), ["ring", "toast"])
+        self.assertEqual(channels(run(rows, told=ap.B_PER_DAY - 1)), ["ring", "toast", "telegram"])
 
-    def test_neg_unknown_focus_starts_no_voice(self):
+    def test_neg_unknown_focus_holds_b_and_repeats_a(self):
         for focus in ("unknown", "ACTIVE", "", None, 1, ["active"], *HOSTILE_TEXT):
             with self.subTest(focus=repr(focus)[:80]):
                 got = run([climbed(NOON), Alert("b1", "B", NOON), Alert("c1", "C", NOON)],
                           focus, NOON + 30 * MIN)
-                self.assertEqual(got.steps, (Step("c1", "summary", False),))
+                self.assertEqual(got.steps, (Step("a1", "telegram", True), Step("c1", "summary", False)))
                 self.assertEqual(got.wake_at, NOON + 30 * MIN + ap.RECHECK_S)
         got = run([Alert("a1", "A", NOON)], "unknown", NOON + 30 * MIN)
         self.assertEqual(got.steps, (Step("a1", "ring", False), Step("a1", "toast", False),
@@ -108,21 +107,20 @@ class TestNeverDoes(unittest.TestCase):
             def __eq__(self, other):
                 return True
         got = run([climbed(NOON), Alert("b1", "B", NOON)], Yes(), NOON + 30 * MIN)
-        self.assertEqual((got.steps, got.wake_at), ((), NOON + 31 * MIN))
+        self.assertEqual((got.steps, got.wake_at), ((Step("a1", "telegram", True),), NOON + 31 * MIN))
 
-    def test_neg_talking_gives_no_voice_and_a_silent_toast(self):
+    def test_neg_talking_gives_a_silent_toast(self):
         got = run([Alert("a1", "A", NOON), Alert("b1", "B", NOON)], "talking", NOON + 30 * MIN)
         self.assertEqual(got.steps, (Step("a1", "ring", False), Step("a1", "toast", False),
                                      Step("a1", "telegram", True)))
         self.assertEqual(got.wake_at, NOON + 31 * MIN)
 
-    def test_neg_no_room_voice_at_night(self):
-        for focus in ("active", "away"):
-            for now in (at(2), at(8) - 1):
+    def test_neg_night_repeats_a_on_the_phone_only(self):
+        for focus in ap.FOCUS:
+            for now in (at(2) - 1, at(2), at(8), at(10) - 1, at(10)):
                 got = run([climbed(at(1))], focus, now)
-                self.assertEqual((got.steps, got.wake_at), ((), at(8)))
-            for now in (at(2) - 1, at(8)):
-                self.assertEqual(channels(run([climbed(at(1))], focus, now)), ["voice"])
+                self.assertEqual(got.steps, (Step("a1", "telegram", focus != "meeting"),))
+                self.assertEqual(got.wake_at, now + 5 * MIN)
         got = run([Alert("a1", "A", at(3))], "active", at(3, 5))
         self.assertEqual(got.steps, (Step("a1", "ring", False), Step("a1", "toast", False),
                                      Step("a1", "telegram", True)))
@@ -135,7 +133,7 @@ class TestNeverDoes(unittest.TestCase):
 
 
 class TestLadder(unittest.TestCase):
-    def test_a_repeats_until_seen(self):
+    def test_urgent_repeats_every_five_minutes_until_seen(self):
         """A caller that does each step and sleeps until wake_at, for 26 minutes."""
         sent, log, now = {}, [], NOON
         while now < NOON + 26 * MIN:
@@ -145,20 +143,21 @@ class TestLadder(unittest.TestCase):
                 sent[step.channel] = now
             self.assertGreater(got.wake_at, now)
             now = got.wake_at
-        self.assertEqual(log, [("ring", 0, False), ("toast", 0, True), ("telegram", 5, True),
-                               ("voice", 10, True), ("voice", 15, True), ("voice", 20, True),
-                               ("voice", 25, True)])
+        self.assertEqual(log, [("ring", 0, False), ("toast", 0, True), ("telegram", 0, True),
+                               ("telegram", 5, True), ("telegram", 10, True), ("telegram", 15, True),
+                               ("telegram", 20, True), ("telegram", 25, True)])
         self.assertEqual(run([Alert("a1", "A", NOON, True, sent)], "active", now).steps, ())
 
-    def test_voice_repeat_is_not_early_and_wakes_after_the_night(self):
+    def test_telegram_repeat_is_not_early_and_does_not_stop_for_the_night(self):
         row = climbed(NOON)
-        row.sent["voice"] = NOON + 10 * MIN
+        row.sent["telegram"] = NOON + 10 * MIN
         got = run([row], "active", NOON + 15 * MIN - 1)
         self.assertEqual((got.steps, got.wake_at), ((), NOON + 15 * MIN))
+        self.assertEqual(channels(run([row], "active", NOON + 15 * MIN)), ["telegram"])
         got = run([climbed(at(1))], "active", at(1, 57))
-        self.assertEqual((channels(got), got.wake_at), (["voice"], at(8)))
+        self.assertEqual((channels(got), got.wake_at), (["telegram"], at(2, 2)))
 
-    def test_away_goes_to_telegram_first(self):
+    def test_away_goes_to_telegram_only(self):
         got = run([Alert("a1", "A", NOON)], "away")
         self.assertEqual(got.steps, (Step("a1", "telegram", True),))
         self.assertEqual(got.wake_at, NOON + ap.RECHECK_S)  # ring and toast wait for his return
@@ -167,9 +166,14 @@ class TestLadder(unittest.TestCase):
         back = run([Alert("a1", "A", NOON, sent={"telegram": NOON})], "active", NOON + MIN)
         self.assertEqual(channels(back), ["ring", "toast"])
 
-    def test_active_a_waits_five_minutes_for_telegram(self):
-        self.assertEqual(run([Alert("a1", "A", NOON)]).wake_at, NOON + 5 * MIN)
-        self.assertNotIn("telegram", channels(run([Alert("a1", "A", NOON)], now=NOON + 5 * MIN - 1)))
+    def test_urgent_goes_to_telegram_at_once_also_at_the_pc(self):
+        got = run([Alert("a1", "A", NOON)])
+        self.assertEqual(got.steps, (Step("a1", "ring", False), Step("a1", "toast", True),
+                                     Step("a1", "telegram", True)))
+        self.assertEqual(got.wake_at, NOON + 5 * MIN)
+        for focus in ap.FOCUS:
+            for now in (NOON, at(3), at(9, 59)):
+                self.assertIn("telegram", channels(run([Alert("a1", "A", now)], focus, now)))
 
     def test_b_and_c_wait_for_a_natural_pause(self):
         for focus in ("talking", "meeting", "unknown"):
@@ -188,7 +192,7 @@ class TestLadder(unittest.TestCase):
         both = run([Alert("a1", "C", NOON, sent={"ring": NOON, "summary": NOON})], "away")
         self.assertEqual((both.steps, both.wake_at), ((), None))
         night = run([Alert("a1", "C", at(3))], "active", at(3))
-        self.assertEqual((channels(night), night.wake_at), (["summary"], at(8)))
+        self.assertEqual((channels(night), night.wake_at), (["summary"], at(10)))
 
     def test_urgent_first_then_oldest_whatever_the_input_order(self):
         rows = [Alert("c1", "C", NOON - 9), Alert("b2", "B", NOON - 1), Alert("b1", "B", NOON - 1),
@@ -199,6 +203,45 @@ class TestLadder(unittest.TestCase):
 
     def test_nothing_open_means_no_wake(self):
         self.assertEqual(run([]), Plan("shadow", (), None, ()))
+
+
+class TestDecided(unittest.TestCase):
+    """E3NIGHT1: what Salih decided on 23 Dec 2026."""
+
+    def test_neg_seen_urgent_is_not_repeated(self):
+        for focus in ap.FOCUS:
+            for now in (NOON + 5 * MIN, at(26), at(33)):
+                row = climbed(NOON)
+                self.assertIn("telegram", channels(run([row], focus, now)))
+                got = run([Alert("a1", "A", NOON, True, row.sent)], focus, now)
+                self.assertEqual((got.steps, got.wake_at), ((), None))
+
+    def test_neg_voice_is_no_channel(self):
+        self.assertEqual(ap.CHANNELS, ("ring", "toast", "telegram", "summary"))
+        got = run([Alert("a1", "A", NOON, sent={"ring": NOON, "voice": NOON})])
+        self.assertEqual((got.steps, got.refused), ((), (Refused(0, "bad_sent"),)))
+
+    def test_b_goes_to_telegram_once(self):
+        got = run([Alert("a1", "B", NOON)])
+        self.assertEqual(got.steps, (Step("a1", "ring", False), Step("a1", "toast", False),
+                                     Step("a1", "telegram", False)))
+        self.assertIsNone(got.wake_at)
+        for focus in ap.FOCUS:
+            again = run([Alert("a1", "B", NOON, sent={"telegram": NOON})], focus, NOON + 5 * MIN)
+            self.assertEqual((again.steps, again.wake_at), ((), None))
+
+    def test_b_waits_until_ten(self):
+        row = [Alert("a1", "B", at(3))]
+        for focus, want in (("active", ["ring", "toast", "telegram"]), ("away", ["telegram"])):
+            held = run(row, focus, at(9, 59))
+            self.assertEqual((held.steps, held.wake_at), ((), at(10)))
+            self.assertEqual(channels(run(row, focus, at(10))), want)
+
+    def test_neg_toast_makes_no_sound_at_nine_fifty_nine(self):
+        for now, heard in ((at(9, 59), False), (at(10), True)):
+            got = run([Alert("a1", "A", now)], "active", now)
+            self.assertEqual(got.steps, (Step("a1", "ring", False), Step("a1", "toast", heard),
+                                         Step("a1", "telegram", True)))
 
 
 class TestRefusals(unittest.TestCase):
@@ -212,7 +255,7 @@ class TestRefusals(unittest.TestCase):
         """A bad row is listed; the urgent alert next to it is still planned."""
         got = run([raw, Alert("ok", "A", NOON)], now=now)
         self.assertEqual(got.refused, (Refused(0, reason),))
-        self.assertEqual(channels(got, "ok"), ["ring", "toast"])
+        self.assertEqual(channels(got, "ok"), ["ring", "toast", "telegram"])
         self.assertEqual({s.alert_id for s in got.steps}, {"ok"})
         self.assertEqual(got.wake_at, now + ap.RECHECK_S)
 
@@ -239,7 +282,7 @@ class TestRefusals(unittest.TestCase):
     def test_neg_too_many_alerts(self):
         rows = [Alert(f"a{i}", "A", NOON) for i in range(ap.MAX_ALERTS + 1)]
         self.refused(ap.plan(rows, "active", NOON, 0), "too_many")
-        self.assertEqual(len(run(rows[:-1]).steps), 2 * ap.MAX_ALERTS)
+        self.assertEqual(len(run(rows[:-1]).steps), 3 * ap.MAX_ALERTS)
 
     def test_neg_row_that_is_not_an_alert(self):
         class Sub(Alert):
@@ -265,14 +308,14 @@ class TestRefusals(unittest.TestCase):
             self.row(Alert("x", "A", when), "bad_time")
 
     def test_neg_bad_sent(self):
-        for sent in (None, [], [("ring", 1)], {"email": 1}, {"RING": 1}, {1: 1}, {("ring",): 1}):
+        for sent in (None, [], [("ring", 1)], {"email": 1}, {"voice": 1}, {"RING": 1}, {1: 1}, {("ring",): 1}):
             self.row(Alert("x", "A", NOON, sent=sent), "bad_sent")
         for when in (-1, True, 1.5, None, "1"):
             self.row(Alert("x", "A", NOON, sent={"ring": when}), "bad_time")
 
     def test_neg_time_later_than_now_is_not_planned(self):
         self.row(Alert("x", "A", NOON + 1), "time_ahead")
-        self.row(Alert("x", "A", NOON, sent={"ring": NOON, "voice": NOON + 1}), "time_ahead")
+        self.row(Alert("x", "A", NOON, sent={"ring": NOON, "telegram": NOON + 1}), "time_ahead")
 
     def test_neg_every_copy_of_a_double_id_is_refused(self):
         got = run([Alert("x", "A", NOON, seen=True), Alert("ok", "A", NOON), None, Alert("x", "A", NOON)])
@@ -295,10 +338,11 @@ class TestRefusals(unittest.TestCase):
 
 
 class TestContract(unittest.TestCase):
-    def test_open_questions_hold_the_proposals_of_the_map(self):
-        self.assertEqual((ap.SHADOW_TRIAL_DAYS, ap.TELEGRAM_AFTER_S, ap.VOICE_AFTER_S, ap.VOICE_EVERY_S),
-                         (3, 300, 600, 300))
-        self.assertEqual((ap.NIGHT_START_S, ap.NIGHT_END_S, attn_tiers.LOW_DISK_TIER), (7200, 28800, "A"))
+    def test_the_block_holds_the_decided_values(self):
+        self.assertEqual((ap.SHADOW_TRIAL_DAYS, ap.TELEGRAM_EVERY_S, ap.B_PER_DAY), (3, 300, 4))
+        self.assertEqual((ap.NIGHT_START_S, ap.NIGHT_END_S), (7200, 36000))
+        for gone in ("TELEGRAM_AFTER_S", "VOICE_AFTER_S", "VOICE_EVERY_S"):
+            self.assertFalse(hasattr(ap, gone), gone)
 
     def test_istanbul_offset_is_the_one_of_the_house(self):
         self.assertEqual(ap.ISTANBUL_OFFSET_S, ISTANBUL.utcoffset(None).total_seconds())
@@ -314,7 +358,7 @@ class TestContract(unittest.TestCase):
         tree = ast.parse(Path(ap.__file__).read_text(encoding="utf-8"))
         names = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
         names |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-        self.assertEqual(names, {"__future__", "re", "collections", "collections.abc", "dataclasses", "typing"})
+        self.assertEqual(names, {"__future__", "re", "collections", "dataclasses", "typing"})
 
 
 if __name__ == "__main__":

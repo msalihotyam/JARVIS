@@ -21,16 +21,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-# Not decided by Salih yet: question S4 of build/reports/V2GAPE3.md (is critically low
-# disk space a data-loss risk?). The value is the map's proposal.
-LOW_DISK_TIER = "A"
-
 
 @dataclass(frozen=True)
 class Row:
     tier: str  # "A" | "B" | "C"
     text: str
-    dora_text: str  # says that something is there, never what: phone, voice and lock screen show it
+    dora_text: str  # says that something is there, never what: phone and lock screen show it
 
 
 @dataclass(frozen=True)
@@ -56,13 +52,12 @@ TABLE: Mapping[str, Row] = MappingProxyType({
     "data_loss_risk": Row("A", "Acil: veri kaybı riski var.", _DORA_URGENT),
     "deadline_within_hour": Row("A", "Acil: bir işin son tarihine bir saatten az kaldı.", _DORA_URGENT),
     "money": Row("A", "Acil: parayla ilgili bir durum var.", _DORA_URGENT),
-    "low_disk": Row(LOW_DISK_TIER, "Acil: disk alanı kritik düzeyde azaldı.", _DORA_URGENT),
     "job_blocked": Row("B", "Bir iş takıldı, sana ihtiyacı var.", _DORA_WAITING),
     "decision_needed": Row("B", "Kararını bekleyen bir iş var.", _DORA_DECISION),
     "quota_warning": Row("B", "Kota sınırı aşıldı.", _DORA_NOTICE),
     # success or failure: the text must be true for both
     "job_ended": Row("C", "Bir iş sona erdi.", _DORA_ENDED),
-    # the kinds of attn_events (with low_disk above); it reads its tiers from here
+    # the kinds of attn_events; it reads its tiers from here
     "job_done": Row("C", "Bir iş tamamlandı.", _DORA_ENDED),
     "job_failed": Row("C", "Bir iş başarısız oldu.", _DORA_ENDED),
     "job_stopped": Row("C", "Bir iş durduruldu.", _DORA_ENDED),

@@ -3,9 +3,10 @@
 
 plan() answers one question: given the open alerts, what Salih is doing and the
 time, which steps are due now and when must the caller ask again. Tiers:
-A urgent climbs ring + tray notification, Telegram, repeating voice until seen;
-B important is told once (Telegram when away) and never by voice, over the daily
-cap it goes to the evening summary only; C job done is ring + summary.
+A urgent goes to Telegram at once and again every 5 minutes until seen, with ring +
+tray notification when he is at the PC; B important is told once, on Telegram and at
+the PC on ring + tray notification too, over the daily cap it goes to the evening
+summary only; C job done is ring + summary. No tier speaks in the room.
 
 Nothing is sent here. The only mode is "shadow": a plan says what would be
 done. The caller records each step it takes and passes the times back in
@@ -22,25 +23,22 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import cast
 
-# Not decided by Salih yet: questions S1-S3 of build/reports/V2GAPE3.md. The values are
-# the map's proposals; this block is the only place that holds them (S4: attn_tiers.LOW_DISK_TIER).
-SHADOW_TRIAL_DAYS = 3  # S1: length of the silent trial (for the caller; plan() has no use for it)
-TELEGRAM_AFTER_S = 5 * 60  # S2: unseen urgent alert goes to Telegram
-VOICE_AFTER_S = 10 * 60  # S2: then to voice
-VOICE_EVERY_S = 5 * 60  # S2: voice repeats until seen
-NIGHT_START_S, NIGHT_END_S = 2 * 3600, 8 * 3600  # S3: Istanbul 02:00-08:00, no voice, B and C wait
-# No number in C11 or in S1-S4 either; same cap as n6_notify.ASKS_PER_DAY.
+# Decided by Salih, 23 Dec 2026: the phone comes first, the room stays silent. This block is
+# the only place that holds these values.
+SHADOW_TRIAL_DAYS = 3  # length of the silent trial (for the caller; plan() has no use for it)
+TELEGRAM_EVERY_S = 5 * 60  # an urgent alert goes to Telegram at once, then this often until seen
+NIGHT_START_S, NIGHT_END_S = 2 * 3600, 10 * 3600  # Istanbul 02:00-10:00: A on the phone only, B and C wait
+# Not part of that decision; same cap as n6_notify.ASKS_PER_DAY.
 B_PER_DAY = 4
 
 RECHECK_S = 60  # ask again this soon while a step waits for the focus to change
 ISTANBUL_OFFSET_S = 3 * 3600  # fixed +03:00, as work_controls.ISTANBUL
 MODES = ("shadow",)
 TIERS = ("A", "B", "C")  # C11's weekly D suggestions are outside the ladder
-CHANNELS = ("ring", "toast", "telegram", "voice", "summary")
+CHANNELS = ("ring", "toast", "telegram", "summary")
 # The one list of presence words; attn_focus imports them from here. active = at the PC,
 # away = idle or locked, meeting = fullscreen or microphone in another app.
 PRESENT, AWAY, TALKING, MEETING, UNKNOWN = "active", "away", "talking", "meeting", "unknown"
@@ -212,29 +210,15 @@ def _after_night(at: int) -> int:
 
 
 def _urgent(alert: Alert, focus: str, now: int) -> tuple[list[str], list[int]]:
-    due: list[str] = []
+    due = [channel for channel in ("ring", "toast") if channel not in alert.sent]
     waits: list[int] = []
-
-    def add(channel: str, at: int, open_now: Callable[[str], bool]) -> None:
-        if at > now:
-            waits.append(at)
-        elif open_now(focus):
-            due.append(channel)
-        else:
-            waits.append(now + RECHECK_S)
-
-    for channel in ("ring", "toast"):  # nobody sees them when away: they wait for his return
-        if channel not in alert.sent:
-            add(channel, now, lambda f: f != AWAY)
-    if "telegram" not in alert.sent:
-        delay = 0 if focus == AWAY else TELEGRAM_AFTER_S
-        add("telegram", alert.raised_at + delay, lambda f: True)
-    last = alert.sent.get("voice")
-    voice_at = alert.raised_at + VOICE_AFTER_S if last is None else last + VOICE_EVERY_S
-    add("voice", _after_night(max(voice_at, now)), lambda f: f in (PRESENT, AWAY))
-    if "voice" in due:
-        waits.append(_after_night(now + VOICE_EVERY_S))
-    return due, waits
+    if due and focus == AWAY:  # nobody sees them when away: they wait for his return
+        due, waits = [], [now + RECHECK_S]
+    last = alert.sent.get("telegram")
+    if last is None or last + TELEGRAM_EVERY_S <= now:  # day and night, whatever he is doing
+        due.append("telegram")
+        last = now
+    return due, [*waits, last + TELEGRAM_EVERY_S]
 
 
 def _held(focus: str, now: int, open_in: tuple[str, ...]) -> list[int]:
@@ -253,7 +237,7 @@ def _important(alert: Alert, focus: str, now: int, told: int) -> tuple[list[str]
         return [], waits
     if told >= B_PER_DAY:
         return ["summary"], []
-    return ["telegram"] if focus == AWAY else ["ring", "toast"], []
+    return ["telegram"] if focus == AWAY else ["ring", "toast", "telegram"], []
 
 
 def _done(alert: Alert, focus: str, now: int) -> tuple[list[str], list[int]]:
@@ -270,4 +254,4 @@ def _sound(tier: str, channel: str, focus: str, now: int) -> bool:
         return False
     if channel == "toast":  # the room is quiet at night and while he talks
         return focus == PRESENT and _after_night(now) == now
-    return channel in ("telegram", "voice")
+    return channel == "telegram"

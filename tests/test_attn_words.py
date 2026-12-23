@@ -10,7 +10,7 @@ from jarvis import attn_tiers as at
 
 NOON = 20000 * 86400 - 3 * 3600 + 12 * 3600  # in Istanbul
 KINDS = {"job_done": "C", "job_failed": "C", "job_stopped": "C", "job_unknown_outcome": "C",
-         "run_blocked": "B", "run_decision": "B", "quota_limit": "B", "low_disk": "A"}
+         "run_blocked": "B", "run_decision": "B", "quota_limit": "B"}
 
 
 class _Hostile:
@@ -39,7 +39,7 @@ def focus(idle=0, locked=False, screen=5, age=None):
 
 
 def steps(state):
-    """What the plan does at noon with one alert of each tier, A old enough for every channel."""
+    """What the plan does at noon with one alert of each tier, none told yet."""
     rows = [ap.Alert("a", "A", NOON - 3600), ap.Alert("b", "B", NOON), ap.Alert("c", "C", NOON)]
     return [(s.alert_id, s.channel, s.sound) for s in ap.plan(rows, state, NOON, 0).steps]
 
@@ -51,7 +51,7 @@ class AttnWordsTest(unittest.TestCase):
             with self.subTest(kind=type(word).__name__):
                 self.assertEqual(steps(word), unknown)
         self.assertNotEqual(steps("active"), unknown)
-        self.assertNotIn(("a", "voice", True), unknown)
+        self.assertNotIn(("a", "toast", True), unknown)
 
     def test_neg_kind_without_a_row_is_refused(self):
         acted = []
@@ -104,16 +104,17 @@ class AttnWordsTest(unittest.TestCase):
                 row = at.TABLE[kind]
                 self.assertEqual(at.alert_for(kind, False), at.Alert(kind, tier, row.text))
                 self.assertEqual(at.alert_for(kind, True), at.Alert(kind, tier, row.dora_text))
-        self.assertFalse(hasattr(ap, "LOW_DISK_TIER") or hasattr(ae, "LOW_DISK_TIER"))
+        self.assertFalse(any(hasattr(module, "LOW_DISK_TIER") for module in (ap, ae, at)))
 
     def test_quota_text_for_dora_names_no_job(self):
         for kind in ("quota_warning", "quota_limit"):
             self.assertEqual(at.alert_for(kind, True).text, "Dora'da bilmen gereken bir durum var.")
 
-    def test_urgent_alert_keeps_sound_and_voice_when_somebody_is_there(self):
+    def test_only_the_urgent_alert_has_sound_when_somebody_is_there(self):
         self.assertEqual(steps(focus()), [
-            ("a", "ring", False), ("a", "toast", True), ("a", "telegram", True), ("a", "voice", True),
-            ("b", "ring", False), ("b", "toast", False), ("c", "ring", False), ("c", "summary", False)])
+            ("a", "ring", False), ("a", "toast", True), ("a", "telegram", True),
+            ("b", "ring", False), ("b", "toast", False), ("b", "telegram", False),
+            ("c", "ring", False), ("c", "summary", False)])
 
 
 if __name__ == "__main__":

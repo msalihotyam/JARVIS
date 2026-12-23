@@ -11,7 +11,6 @@ TIERS = {
     "data_loss_risk": "A",
     "deadline_within_hour": "A",
     "money": "A",
-    "low_disk": "A",  # open question S4
     "job_blocked": "B",
     "decision_needed": "B",
     "quota_warning": "B",
