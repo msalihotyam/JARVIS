@@ -110,7 +110,9 @@ class StatelessBrainTests(unittest.TestCase):
     """N5DIAG1 F2 / ÖN-2: the brain keeps no history; CLI resume would be a second transcript store."""
 
     def test_production_config_is_not_resumable(self):
-        """ÖN-2: production_config builds BrainConfig(resumable=False); resume needs Salih's ÖN-2 decision."""
+        """ÖN-2: production_config builds BrainConfig(resumable=False); resume needs Salih's ÖN-2 decision.
+        That decision exists (E1RUNTIME1): Salih, 23 Dec 22:36, "1 ok" to the question whether the record of a
+        chat may be kept on this PC's disk (a) while he has said "sıcak tut" and (b) between the steps of one task."""
         tree = _tree(JARVIS / "brain_runtime.py")
         fn = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "production_config"]
         self.assertEqual(len(fn), 1)
@@ -120,8 +122,9 @@ class StatelessBrainTests(unittest.TestCase):
         self.assertEqual(len(kw), 1)
         self.assertIs(type(kw[0]), ast.Constant)
         self.assertIs(kw[0].value, False)
-        # nothing else in the module sets resumable (e.g. a later replace(config, resumable=True))
-        self.assertEqual(len([k for k in ast.walk(tree) if isinstance(k, ast.keyword) and k.arg == "resumable"]), 1)
+        # only adapter's per-turn is_open sets it besides that (e.g. no later replace(config, resumable=True))
+        self.assertEqual([ast.unparse(k.value) for k in ast.walk(tree)
+                          if isinstance(k, ast.keyword) and k.arg == "resumable"], ["False", "is_open"])
 
     def test_brain_session_keeps_no_session_persistence(self):
         """ÖN-2: a non-resumable session passes --no-session-persistence so the CLI keeps no transcript."""
