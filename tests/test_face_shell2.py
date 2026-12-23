@@ -292,7 +292,7 @@ class ShellTests(unittest.TestCase):
         self.assertEqual((geometry.RING,) * 2, (self.win.width(), self.item("ringArea").width()))  # F5-3: 76 hit
         self.assertTrue(self.item("dockRing").isVisible())
         self.assertIsNone(self.win.findChild(QObject, "ringMic"))     # ASTRAFIX6: no separate talk button
-        self.assertEqual("JARVIS'i kapat", self.item("quitItem").property("text"))
+        self.assertEqual("JARVIS'i Kapat", self.item("quitItem").property("text"))
         start = self.at("ringArea")
         QTest.mousePress(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
         for step in (4, 12, 30):

@@ -22,7 +22,7 @@ Window {
     RingWindow {
         id: view
         anchors.fill: parent
-        onQuitAsked: host.quits += 1
+        onCloseAsked: host.quits += 1
     }
 }
 """

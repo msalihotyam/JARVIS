@@ -39,7 +39,7 @@ Window {
     property bool sample: false
     property bool quitting: false
     property bool stowable: false                         // WINTRAY2: set by the shell once its tray is up
-    property bool quitNow: false                          // WINTRAY2: the tray's Kapat; the ring menu's one quit path
+    property bool quitNow: false                          // WINTRAY2: the tray's and the ring menu's one quit path
     onQuitNowChanged: if (quitNow) {                       // reset: a refused quit can be asked again
         quitNow = false
         if (quietMic())
@@ -211,6 +211,16 @@ Window {
         onQuitAsked: {
             win.quitting = true
             Qt.quit()
+        }
+        onCloseAsked: {                                    // RINGCLOSE1: the tray's Kapat (shell.stow), word for word
+            if (win.ctlReady) {
+                win.show()
+                win.raise()
+                win.requestActivate()
+                win.ctlAsk = "stop"
+            } else {
+                win.quitNow = true
+            }
         }
     }
 

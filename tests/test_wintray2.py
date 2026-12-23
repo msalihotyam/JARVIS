@@ -1016,6 +1016,119 @@ class CtlRecordingTests(_Recording):
         self.assertEqual(([1], 1), (self.stops, self.asked.count()))
 
 
+class RingMenuTests(_Recording):
+    """RINGCLOSE1: the ring menu's Kapat is the tray's Kapat: it asks when ctl is ready, else it quits the window."""
+    __test__ = True
+    ready = CtlRecordingTests.ready
+
+    def setUp(self):
+        super().setUp()
+        self.confirmed = QSignalSpy(self.win.ctlConfirmed)
+        self.opened = QSignalSpy(self.item("ctlPopup"), SIGNAL("opened()"))
+        self.addCleanup(lambda: self.item("ringMenu").setProperty("visible", False))
+
+    def choose(self, clicks=1):
+        """A real right click on the ring, then real clicks on the menu's row."""
+        self.go("ring")
+        menu, row = self.item("ringMenu"), self.item("quitItem")
+        QTest.mouseClick(self.win, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier, self.at("ringArea"))
+        wait_until(lambda: menu.property("opened"), CHECK_FLOOR_MS)
+        self.assertTrue(menu.property("opened"))
+        target, spot = row.window(), self.at("quitItem")
+        for _click in range(clicks):
+            QTest.mouseClick(target, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, spot)
+        wait_until(lambda: not menu.property("opened"), CHECK_FLOOR_MS)
+        self.settle()
+
+    def asks(self):
+        wait_until(lambda: self.item("ctlPopup").property("opened"), CHECK_FLOOR_MS)
+        self.assertTrue(self.item("ctlPopup").property("opened"))
+        self.assertEqual("stop", self.item("ctlPopup").property("cmd"))
+        self.stays()                                                          # nothing ends before Evet
+
+    def test_ring_menu_stops_jarvis_when_ctl_is_ready(self):
+        self.record()
+        self.ready()
+        self.choose()
+        self.asks()
+        self.assertEqual(([], "listening"), (self.stops, self.state()))
+        self.click("ctlYes")
+        self.assertEqual([["stop"]], [self.confirmed.at(i) for i in range(self.confirmed.count())])
+        self.assertEqual(([1], 1, 1), (self.stops, self.mic.calls.count("stop"), self.asked.count()))
+        self.assertTrue(self.win.property("quitting"))
+
+    def test_the_question_comes_on_a_shown_and_active_window(self):
+        """As in the tray: a window without the focus would close the question at once (focus loss is Vazgeç)."""
+        self.ready()
+        self.go("ring")
+        other = QWindow()
+        self.addCleanup(other.deleteLater)
+        self.addCleanup(other.close)
+        for way in ("hidden", "behind another window"):
+            with self.subTest(way=way):
+                other.show()
+                other.requestActivate()
+                self.win.setVisible(way != "hidden")
+                wait_until(lambda: not self.win.isActive(), CHECK_FLOOR_MS)
+                self.assertFalse(self.win.isActive())
+                self.item("ringView").closeAsked.emit()
+                wait_until(self.win.isActive, CHECK_FLOOR_MS)
+                self.assertTrue(self.win.isActive())
+                self.asks()
+                self.item("ctlPopup").setProperty("visible", False)
+
+    def test_neg_a_ctl_that_does_not_start_says_so_and_keeps_the_window(self):
+        launch = SimpleNamespace(run=None, _start=lambda _run, _args: None, _exited=None, Refused=port.Refusal)
+        shell.wire_ctl(APP, self.win, launch, True)
+        self.choose()
+        self.asks()
+        self.click("ctlYes")
+        self.stays()
+        self.assertEqual(shell.CTL_FAIL, self.win.property("notice"))
+
+    def test_neg_ring_menu_without_ctl_quits_only_the_window(self):
+        self.choose()
+        self.assertEqual((1, 1), (self.quits.count(), self.asked.count()))
+        self.assertTrue(self.win.property("quitting"))
+        self.assertEqual((0, 0), (self.opened.count(), self.confirmed.count()))   # no question, no ctl
+
+    def test_ring_menu_without_ctl_stops_a_recording_once_before_the_quit(self):
+        self.record()
+        stops = []
+        note = lambda: stops.append(self.mic.calls.count("stop"))  # noqa: E731
+        self.item("ringView").quitAsked.connect(note)
+        self.choose()
+        self.assertEqual(([1], 1, 1), (stops, self.mic.calls.count("stop"), len(self.uploads)))
+        self.assertEqual((1, 1), (self.quits.count(), self.asked.count()))
+        self.send.assert_not_called()
+
+    def test_neg_ring_menu_does_not_quit_when_the_stop_fails(self):
+        self.record()
+        self.failing_stop()
+        self.choose()
+        self.stays()
+        self.choose()                                                         # said once: the next one quits
+        self.assertEqual((1, 1), (self.mic.calls.count("stop"), self.asked.count()))
+
+    def test_ring_menu_and_tray_use_the_same_words(self):
+        self.assertEqual("JARVIS'i Kapat", tray.QUIT)
+        self.assertEqual(tray.QUIT, self.item("quitItem").property("text"))
+        self.assertEqual(tray.QUIT, self.item("quitItem").property("accessibleName"))
+        self.assertEqual(tray.QUIT, self.item("quitButton").property("label"))
+
+    def test_neg_two_fast_clicks_ask_once(self):
+        self.record()
+        self.ready()
+        self.choose(clicks=2)
+        self.item("ringView").closeAsked.emit()                               # a late second one, the question is open
+        self.settle()
+        self.asks()
+        self.assertEqual((1, 0), (self.opened.count(), self.confirmed.count()))
+        self.click("ctlYes")
+        self.win.ctlConfirmed.emit("stop")                                    # a second Evet
+        self.assertEqual(([1], 1), (self.stops, self.asked.count()))          # one process, one quit
+
+
 class EndedTests(unittest.TestCase):
     """The second start when the running shell ends, and what it says without stderr."""
     setUp, main = W.ShellTests.setUp, W.ShellTests.main

@@ -14,6 +14,7 @@ Item {
     signal opened()
     signal moved(int x, int y)
     signal quitAsked()
+    signal closeAsked()                  // RINGCLOSE1: the menu's Kapat; the window answers as it does the tray's
     readonly property var t: face.tokens
     readonly property int slop: 6
     readonly property int hit: 44
@@ -156,7 +157,7 @@ Item {
             id: quitItem
             objectName: "quitItem"
             property string accessibleName: text
-            text: "JARVIS'i kapat"
+            text: "JARVIS'i Kapat"
             implicitHeight: ring.hit
             horizontalPadding: ring.t.space_12
             Accessible.name: accessibleName
@@ -173,7 +174,7 @@ Item {
                 radius: ring.t.radius_8
                 color: quitItem.down ? Theme.pressed : quitItem.highlighted ? Theme.hover : "transparent"
             }
-            onTriggered: ring.quitAsked()
+            onTriggered: ring.closeAsked()
         }
     }
 }
