@@ -267,6 +267,37 @@ def _discover_child(modules: list[str], serial: bool) -> dict:
     return out
 
 
+# -- the workers' console and lifetime (CONWIN1) --------------------------------------
+
+def child_flags() -> int:
+    """creationflags of every program the runner starts. A runner without a console gives each one a
+    hidden console, which its own children inherit; otherwise Windows opens a window per start. A runner
+    with a console shares it as before. (GetConsoleWindow is no test: a hidden console has no window.)"""
+    if os.name != "nt" or ctypes.WinDLL("kernel32").GetConsoleProcessList((wintypes.DWORD * 1)(), 1):
+        return 0
+    return subprocess.CREATE_NO_WINDOW
+
+
+def end_children_with_runner(kernel32=None) -> int | None:
+    """Put this process in a job that ends with it, so no worker outlives a killed runner. Returns the job
+    handle: it is never closed, Windows closes it when this process ends. Only for a runner that is its
+    own process, never for main() called inside another one."""
+    if os.name != "nt":
+        return None
+    k = kernel32 or ctypes.WinDLL("kernel32")
+    k.CreateJobObjectW.restype = k.GetCurrentProcess.restype = ctypes.c_void_p
+    k.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    job = k.CreateJobObjectW(None, None)
+    info = ctypes.create_string_buffer(144)  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 64 bit
+    info[16:20] = (0x2000).to_bytes(4, "little")  # KILL_ON_JOB_CLOSE
+    if not (job and k.SetInformationJobObject(job, 9, info, 144)
+            and k.AssignProcessToJobObject(job, k.GetCurrentProcess())):
+        print("warning: no job object, a killed run may leave its workers behind", file=sys.stderr, flush=True)
+        return None
+    return job
+
+
 def discover_tests(python: str, modules: list[str], serial: bool) -> dict:
     command = [python, str(Path(__file__).resolve()), "--_discover-child", "--_serial" if serial else "--_no-serial", *modules]
     env = dict(os.environ, PYTHONUNBUFFERED="1")
@@ -274,7 +305,8 @@ def discover_tests(python: str, modules: list[str], serial: bool) -> dict:
     for key in ("TEMP", "TMP", "TMPDIR"):
         env[key] = str(base)
     try:
-        done = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        done = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              creationflags=child_flags())
     finally:
         shutil.rmtree(base, ignore_errors=True)
     marker = done.stdout.rfind("\n@@DISCOVERY@@")
@@ -493,7 +525,7 @@ def lock_dir() -> Path:
     """``build/locks`` of the main checkout, shared by every worktree's runs (A1)."""
     try:
         done = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT,
-                              capture_output=True, text=True, encoding="utf-8")
+                              capture_output=True, text=True, encoding="utf-8", creationflags=child_flags())
         common = done.stdout.strip() if done.returncode == 0 else ""
     except OSError:
         common = ""
@@ -924,14 +956,16 @@ def run_unit(python: str, unit: Unit, env: dict[str, str], durations: int | None
         command[4:4] = ["--durations", str(durations)]
     started = time.monotonic()
     proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt")
+                            text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
+                            creationflags=child_flags())
     limit, timed_out = unit_timeout(unit), False
     try:
         out, err = proc.communicate(timeout=limit)
     except subprocess.TimeoutExpired:
         # The whole tree: a hung UI test's helper processes would otherwise keep the pipes open.
         if os.name == "nt":
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
+                           creationflags=child_flags())
         else:
             os.killpg(proc.pid, 9)
         proc.kill()
@@ -1204,7 +1238,7 @@ def _report_failures(broken: list[Result], args, bases: list[Path], rule_d: list
     for key, module in dict.fromkeys(named):
         command = [args.python, "-m", "unittest", f"tests.{module}.{key}"]
         done = subprocess.run(command, cwd=ROOT, env=worker_env(99, bases), capture_output=True, text=True,
-                              encoding="utf-8", errors="replace")
+                              encoding="utf-8", errors="replace", creationflags=child_flags())
         passed = done.returncode == 0
         rule_d.append({"test": f"{module}.{key}", "alone": "PASS" if passed else "FAIL"})
         print(f"  {module}.{key}: {'PASS' if passed else 'FAIL'} alone (first run failed)")
@@ -1384,4 +1418,5 @@ def aggregate(args) -> int:
 
 
 if __name__ == "__main__":
+    end_children_with_runner()
     raise SystemExit(main())
