@@ -42,7 +42,7 @@ _WORD_CAP = 40  # FAILSHOW1: a failed reply's word from words(key) is used only 
 # PPTG1: the window's own failure words; the first line of a failed reply's word must be one of them.
 _WORDS = frozenset(("meşgul", "zaman aşımı", "beyin hatası", "Dora kapısı", "boş yanıt", "okunamadı",
                     "çok adım sürdü, sonuç çıkmadı", "tur bütçesi doldu", "bilinmeyen hata"))
-# TGFMT1BFIX: what may stand around a star or underscore that is surely markup; anything else is doubt
+# TGFMT1BFIX: what may stand around a star that is surely markup; anything else is doubt
 _OPENING, _CLOSING = "([{“‘«", ".,;:!?…)]}\"'”’»"  # between the mark and the space outside it
 _INNER_FIRST, _INNER_LAST = "([\"'`%$#@", ".,;:!?)]\"'`%"  # ASCII signs next to the mark, inside
 _STAND_IN = {"*": "⧆", "_": "⧇"}  # one column wide, no markup, never in a real reply
@@ -298,7 +298,8 @@ def _code_spans(text):
 
 
 def _opens(line, start, end):
-    """The marks line[start:end] when they surely open bold or italic, outermost first, else ()."""
+    """The marks line[start:end] when they stand where bold or italic opens, outermost first, else (); a run with
+    an underscore in it is ("_",)."""
     i, run, after = start, line[start:end], line[end:end + 1]
     while i and line[i - 1] in _OPENING:
         i -= 1
@@ -306,14 +307,9 @@ def _opens(line, start, end):
         return ()
     if not after or after.isspace() or after.isascii() and not after.isalnum() and after not in _INNER_FIRST:
         return ()
-    marks = []
-    while run:
-        size = len(run) - len(run.lstrip(run[0]))
-        if size > (3 if run[0] == "*" else 1):
-            return ()
-        marks += {1: [run[0]], 2: ["**"], 3: ["**", "*"]}[size]
-        run = run[size:]
-    return tuple(marks)
+    if "_" in run:
+        return ("_",)
+    return {1: ("*",), 2: ("**",), 3: ("**", "*")}.get(len(run), ())
 
 
 def _closes(line, start, end):
@@ -331,7 +327,8 @@ def _closes(line, start, end):
 
 
 def _sure_marks(line, base, spans):
-    """The indexes in line of the stars and underscores that are surely markup; line starts at base in the text."""
+    """The indexes in line of the stars that are surely markup, or None when an underscore stands where a mark
+    opens: it may be a name (_refeed), so it is never sure. line starts at base in the text."""
     sure, opened, k = set(), [], 0
     for start, end in _runs(line, "*_"):
         while k < len(spans) and spans[k][1] <= base + start:
@@ -339,6 +336,8 @@ def _sure_marks(line, base, spans):
         if k < len(spans) and spans[k][0] <= base + start:
             continue  # in code: kept as written
         marks = _opens(line, start, end)
+        if marks == ("_",):
+            return None
         if marks:
             for mark in marks:
                 if mark in [other for other, _ in opened]:
@@ -354,7 +353,7 @@ def _sure_marks(line, base, spans):
                 continue
             for mark, at in reversed(opened[depth:]):
                 inner = line[at + len(mark):start]
-                # one star or underscore around no word is arithmetic: "2 *3* 4", "x *(a+b)* y"
+                # one star around no word is arithmetic: "2 *3* 4", "x *(a+b)* y"
                 word = any(a.isalpha() and b.isalpha() for a, b in zip(inner, inner[1:]))
                 if mark == "**" or word and inner[0] != "(":
                     sure.update(range(at, at + len(mark)), range(start, start + len(mark)))
@@ -376,7 +375,10 @@ def _only_markup_dropped(text, shown):
     for line in _flat(text).split("\n"):
         if line.expandtabs(4).startswith("    ") and any(c in line for c in "*_`"):
             return False  # indented code: its marks are no markup
-        sure.update(base + i for i in _sure_marks(line, base, spans))
+        marks = _sure_marks(line, base, spans)
+        if marks is None:
+            return False
+        sure.update(base + i for i in marks)
         base += len(line) + 1
     again, _ = to_entities("".join(c if i in sure else _STAND_IN.get(c, c) for i, c in enumerate(text)))
     for char, stand_in in _STAND_IN.items():

@@ -634,6 +634,20 @@ class FormattedCopyTest(unittest.TestCase):
             "ls *report*.???", "ls *report*?", "ls *report*.*", "ls *report*/", "ls *report*/a", "ls *report*x",
             "ls *report*1", "ls _report_.???", "ls **report**.???", "ls **report**?", "**Bitti**.")
 
+    def test_neg_underscores_of_two_names_are_never_lost(self):
+        """TGFMT1BFIX3: an underscore that opens one name and one that closes a later name are no italic."""
+        self.assert_as_written(
+            "_refeed gereksiz; att_ ile baslayan kimlikler reddediliyor", "_flat ve son_ alanlari",
+            "**Bitti**: _refeed ve att_ kaldi", "- `kod` _refeed, (att_)", "**_refeed ve att_**",
+            "*_refeed* ve *att_*", "_refeed ve att_'in", "**a**\n_refeed; att_", "a._refeed ve att_ **b**",
+            "|a|b|\n|-|-|\n|_refeed ve att_|x|", "_refeed ve att_|x **b**", "**a** \"_refeed\" ve \"att_\"")
+
+    def test_neg_underscore_mark_is_plain(self):
+        """TGFMT1BFIX3: an underscore used as a mark is never sure, so the whole reply goes out as written."""
+        self.assert_as_written(
+            "_eğik söz_", "* madde _eğik söz_", "**kalın _eğik_**", "*_ab cd_ *", "_**ab cd**_", "**Bitti** __ab__",
+            "**Bitti**\n(__init__)", "**Bitti** ___ab cd___", "**a**\r\n_ab cd_", "|a|b|\n|-|-|\n|**Ad**|_soy_|")
+
     def test_neg_other_line_ends_are_line_ends(self):
         """TGFMT1BFIX2 F5: lines end where str.splitlines ends them."""
         ends = [chr(n) for n in range(0x3000) if len(f"a{chr(n)}b".splitlines()) == 2]
@@ -668,9 +682,12 @@ class FormattedCopyTest(unittest.TestCase):
                 ("(**a**), “**b**”", "(a), “b”", [("bold", "a"), ("bold", "b")]),
                 ("**Salih**'in **Dora**’ya", "Salih'in Dora’ya", [("bold", "Salih"), ("bold", "Dora")]),
                 ("- **Ad:** 2*3 = 6", "- Ad: 2*3 = 6", [("bold", "Ad:")]),
-                ("* madde _eğik söz_", "* madde eğik söz", [("italic", "eğik söz")]),
+                ("* madde *eğik söz*", "* madde eğik söz", [("italic", "eğik söz")]),
                 ("***iki***", "iki", [("bold", "iki"), ("italic", "iki")]),
-                ("**kalın _eğik_**", "kalın eğik", [("bold", "kalın eğik"), ("italic", "eğik")]),
+                ("**kalın *eğik* söz**", "kalın eğik söz", [("bold", "kalın eğik söz"), ("italic", "eğik")]),
+                ("**Bitti**: snake_case_ad, son_ ve `_x_`", "Bitti: snake_case_ad, son_ ve _x_",
+                 [("bold", "Bitti"), ("code", "_x_")]),
+                ("**Bitti**\n____", "Bitti\n____", [("bold", "Bitti")]),
                 ("**%50** ve **✅ Tamam**", "%50 ve ✅ Tamam", [("bold", "%50"), ("bold", "✅ Tamam")]),
                 ("**a `*b` c**", "a `*b` c", [("bold", "a `*b` c")]),
                 ("`x*y*z`, `foo`'nun", "x*y*z, foo'nun", [("code", "x*y*z"), ("code", "foo")]),
@@ -680,9 +697,8 @@ class FormattedCopyTest(unittest.TestCase):
                 ("`ls ` *ab cd*", "ls  ab cd", [("code", "ls "), ("italic", "ab cd")]),
                 ("*\u00a0*ab cd*", "*\u00a0ab cd", [("italic", "ab cd")]),
                 ("açık ` bir\niki ` *eğik*", "açık ` bir\niki ` eğik", [("italic", "eğik")]),
-                ("*_ab cd_ *", "*ab cd *", [("italic", "ab cd")]),
                 ("açık ` *eğik*", "açık ` eğik", [("italic", "eğik")]),
-                (table + "|**Ad**|_soy_|", "a   b\n--  ---\nAd  soy", [("pre", "a   b\n--  ---\nAd  soy")])):
+                (table + "|**Ad**|*soy*|", "a   b\n--  ---\nAd  soy", [("pre", "a   b\n--  ---\nAd  soy")])):
             with self.subTest(text=text):
                 (body,) = self.bodies(text, redact)
                 self.assertEqual((body["text"], marked(body)), (shown, marks))
