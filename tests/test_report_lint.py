@@ -2,6 +2,7 @@
 import builtins
 import importlib.util
 import io
+import json
 import os
 import socket
 import subprocess
@@ -20,6 +21,72 @@ _SPEC = importlib.util.spec_from_file_location("report_lint", REPO / "scripts" /
 rl = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(rl)
 CONVEYOR_SRC = (REPO / "scripts" / "conveyor.py").read_text(encoding="utf-8")
+
+# The child's own audit events: what other tests do in the shared checkout meanwhile is not in them. Registered first,
+# the exit report runs last. -B: the interpreter's bytecode cache is not the CLI's writing. The list is closed: it holds
+# what the read-only CLI raises, and every other event is reported, so a way to write that nobody listed is not missed.
+AUDITED = """
+import atexit, json, os, runpy, sys
+seen = []
+READS = ("import", "exec", "compile", "marshal.loads", "sys._getframemodulename", "builtins.id", "object.__getattr__",
+         "object.__setattr__", "os.listdir")
+PLAIN = sum(getattr(os, name, 0) for name in ("O_BINARY", "O_NOINHERIT", "O_CLOEXEC"))  # with these alone: read only
+def harmless(event, args):
+    if event == "open":
+        return not args[2] & ~PLAIN
+    if event == "ctypes.dlopen":
+        return args == ("kernel32",)
+    if event == "ctypes.dlsym":
+        return args[1] == "GetLastError"
+    return event in READS
+def hook(event, args):
+    if not harmless(event, args):
+        seen.append([event, repr(args)[:300]])
+atexit.register(lambda: sys.stderr.write("\\nAUDIT " + json.dumps(seen)))
+sys.addaudithook(hook)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+WRITING_LINES = (  # (a line that makes the CLI write, the event that must report it first)
+    ('open(T / "new", "w").close()', "open"),
+    ('open(T / "old", "a").close()', "open"),
+    ('open(T / "old", "r+b").close()', "open"),
+    ('os.close(os.open(T / "new", os.O_CREAT))', "open"),
+    ('os.close(os.open(T / "old", os.O_WRONLY))', "open"),
+    ('(T / "new").mkdir()', "os.mkdir"),
+    ('os.replace(T / "old", T / "new")', "os.rename"),
+    ('(T / "old").unlink()', "os.remove"),
+    ('(T / "empty").rmdir()', "os.rmdir"),
+    ('os.link(T / "old", T / "new")', "os.link"),
+    ('os.truncate(T / "old", 0)', "os.truncate"),
+    ('os.utime(T / "old", (1, 1))', "os.utime"),
+    ('os.chmod(T / "old", 0o600)', "os.chmod"),
+    ('import sqlite3; sqlite3.connect(T / "new").close()', "sqlite3.connect"),
+    ('import subprocess; subprocess.run([sys.executable, "-c", ""])', "subprocess.Popen"),
+    ('os.system("exit 0")', "os.system"),
+    ('try: os.symlink(T / "old", T / "new")\nexcept OSError: pass', "os.symlink"),  # may lack the privilege
+    ('import shutil; shutil.copyfile(T / "old", T / "new")', "shutil.copyfile"),
+    ('import shutil; shutil.copy(T / "old", T / "new")', "shutil.copyfile"),
+    ('import shutil; shutil.copytree(T / "empty", T / "new")', "shutil.copytree"),
+    ('import shutil; shutil.move(T / "old", T / "new")', "shutil.move"),
+    ('import tempfile; tempfile.mkdtemp(dir=T)', "tempfile.mkdtemp"),
+    ('try: os.close(os.open(T / "old", os.O_TRUNC))\nexcept OSError: pass', "open"),
+)
+WINDOWS_LINES = (
+    ('import shutil; shutil.copy2(T / "old", T / "new")', "_winapi.CopyFile2"),
+    ('import _winapi; _winapi.CopyFile2(str(T / "old"), str(T / "new"), 0)', "_winapi.CopyFile2"),
+    ('os.spawnv(os.P_WAIT, sys.executable, ["python", "-c", "0"])', "os.spawn"),
+    ('import _winapi\nfor h in _winapi.CreateProcess(None, f\'"{sys.executable}" -c 0\', None, None, False, 0, None, None,'
+     ' None)[:2]: _winapi.CloseHandle(h)', "_winapi.CreateProcess"),
+    ('try: os.execv(str(T / "none.exe"), ["none"])\nexcept OSError: pass', "os.exec"),
+    ('try: os.startfile(T / "none")\nexcept OSError: pass', "os.startfile"),
+    ('import _winapi; _winapi.CloseHandle(_winapi.CreateFile(str(T / "new"), 0x40000000, 0, 0, 2, 0, 0))',
+     "_winapi.CreateFile"),
+    ('import _winapi; _winapi.CreateJunction(str(T / "empty"), str(T / "new"))', "_winapi.CreateJunction"),
+    ('os.close(os.open(T / "old", os.O_TEMPORARY))', "open"),  # deletes the file on close
+    ('import ctypes; ctypes.windll.kernel32.CreateDirectoryW(str(T / "new"), None)', "ctypes.dlsym"),
+    ('import ctypes; ctypes.CDLL("msvcrt")', "ctypes.dlopen"),
+)
 
 SHA = "c" * 40
 PROMPT = cl2.KONTROL
@@ -269,16 +336,37 @@ class TestHygiene(Base):
             for bad in ("jarvis.db", "/.jarvis", "/.env", "/data/", "/talk/"):
                 self.assertNotIn(bad, low)
 
+    def cli(self, script, arg):
+        """(exit code, stdout, writes) of the CLI in a child whose audit hook reports what that child itself does."""
+        r = subprocess.run([sys.executable, "-B", "-c", AUDITED, str(script), arg], cwd=REPO, capture_output=True,
+                           text=True, timeout=120, env={**os.environ, "PYTHONPATH": str(REPO / "scripts")})
+        self.assertIn("\nAUDIT ", r.stderr)  # no report is not "nothing written"
+        return r.returncode, r.stdout, json.loads(r.stderr.rpartition("\nAUDIT ")[2])
+
     def test_cli_is_read_only(self):
-        def status():
-            return subprocess.run(["git", "status", "--short"], cwd=REPO, capture_output=True, text=True,
-                                  check=True).stdout
-        before = status()
-        r = subprocess.run([sys.executable, str(REPO / "scripts" / "report_lint.py"), "REPORTLINT-NO-SUCH-LANE"],
-                           cwd=REPO, capture_output=True, text=True, timeout=120)
-        self.assertEqual((r.returncode, r.stdout), (2, "report missing: build/reports/REPORTLINT-NO-SUCH-LANE.md\n"))
-        r = subprocess.run([sys.executable, str(REPO / "scripts" / "report_lint.py"), "../x"],
-                           cwd=REPO, capture_output=True, text=True, timeout=120)
-        self.assertEqual(r.returncode, 2)
-        self.assertEqual(status(), before)
+        script = REPO / "scripts" / "report_lint.py"
+        self.assertEqual(self.cli(script, "REPORTLINT-NO-SUCH-LANE"),
+                         (2, "report missing: build/reports/REPORTLINT-NO-SUCH-LANE.md\n", []))
+        code, _out, writes = self.cli(script, "../x")
+        self.assertEqual((code, writes), (2, []))
         self.assertNotIn("def heartbeat", (REPO / "scripts" / "report_lint.py").read_text(encoding="utf-8"))
+
+    def test_neg_writing_cli_is_caught(self):
+        source = (REPO / "scripts" / "report_lint.py").read_text(encoding="utf-8")
+        main = 'if __name__ == "__main__":'
+        self.assertEqual(source.count(main), 1)
+        for number, (line, event) in enumerate(WRITING_LINES + (WINDOWS_LINES if os.name == "nt" else ())):
+            with self.subTest(line=line):
+                folder = Path(self.root, f"mutant{number}")
+                folder.mkdir()
+                (folder / "old").write_text("x", encoding="utf-8")
+                (folder / "empty").mkdir()
+                mutant = folder / "report_lint.py"
+                mutant.write_text(source.replace(main, f"T = Path(__file__).parent\n{line}\n{main}"), encoding="utf-8")
+                code, out, writes = self.cli(mutant, "REPORTLINT-NO-SUCH-LANE")
+                self.assertEqual((code, out), (2, "report missing: build/reports/REPORTLINT-NO-SUCH-LANE.md\n"))
+                self.assertEqual([w[0] for w in writes][:1], [event], str(writes)[:80])
+        silent = Path(self.root, "silent.py")
+        silent.write_text("import os\nos._exit(2)\n", encoding="utf-8")
+        with self.assertRaises(AssertionError):  # a child that skips its report proves nothing
+            self.cli(silent, "x")
