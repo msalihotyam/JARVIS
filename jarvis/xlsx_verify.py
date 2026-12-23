@@ -6,23 +6,38 @@ A book is {"sheets": [{"name": str, "rows": [[None|bool|int|float|str, ...], ...
 (header is optional and is not compared: the read-back book has none).
 The caller owns both books and does not change them during the call.
 
+Two things a plain value cannot say, and the reader of the file has to add (XLSXRULE1):
+- a cell may be ("text", "=...") or ("formula", "=..."): what the file stores it as. In the asked
+  book a plain "=..." is what the editor makes of it, a text; a formula that was there before the
+  edit has to be marked there, or a formula that turned into a text goes unseen;
+- "date1904": bool next to "sheets": the date system of the book, needed to check a date.
+A number in a cell with a date format reads back as datetime.time (0 <= number < 1), as
+datetime.timedelta (formats like [h]:mm) or as datetime.datetime (the rest); a cell may be one of these.
+
 MATCH needs the same sheets in the same order and the same value and kind in every cell. Only what
 storing a workbook changes by itself is allowed for, always from asked to read:
 - a float is stored with 16 significant digits, and an integral one may come back as an int;
 - "" comes back as None, and empty cells or rows at the end may be missing or added;
 - CRLF and a lone CR are stored as LF;
 - text shaped like "_xHHHH_" comes back with its "_" escaped as "_x005F_". Unescaped it is a
-  MISMATCH: Excel would show another character.
+  MISMATCH: Excel would show another character;
+- a date, time or duration equals the number that the library turns into exactly that value. The
+  library reads these to the millisecond, so a smaller difference is not visible in the read book.
 
 Refused means "could not be checked", never "fine":
 - bad_input:<field>: one of the books has the wrong shape, a wrong cell type or is over a cap;
-- unverifiable:formula: everything is equal, but a cell reads back as "=...". The read-back book
-  shows a formula and a text starting with "=" the same way, so equality proves nothing there.
+- unverifiable:formula: everything is equal, but a cell reads back as "=..." without the mark
+  "text": it is a formula, or nobody said that it is not, so equality proves nothing there;
+- unverifiable:date_system: everything is equal in at least one date system, but the read book does
+  not say which one it has;
+- unverifiable:date: everything is equal, but a date reads back as 28 February 1900 in the 1900
+  system. Days 59 and 60 (Excel's 29 February 1900) both read back as that day.
 """
 
 import math
 import re
 from dataclasses import dataclass
+from datetime import datetime, time, timedelta
 
 MATCH = "match"
 MISMATCH = "mismatch"
@@ -34,6 +49,11 @@ MAX_TOTAL_CELLS = 200_000
 MAX_STR = 32_767
 MAX_TOTAL_CHARS = 2_000_000
 MAX_INT = 10**16  # above 2**53: a float below 1e16 is stored as plain digits and reads back as int
+
+EPOCH_1900 = datetime(1899, 12, 30)
+EPOCH_1904 = datetime(1904, 1, 1)
+DAY_59 = datetime(1900, 2, 28)
+DAY_61 = datetime(1900, 3, 1)
 
 _ESCAPE = re.compile(r"_(?=x[0-9A-Fa-f]{4}_)")
 
@@ -53,11 +73,14 @@ def _stored(value):
         return _ESCAPE.sub("_x005F_", value.replace("\r\n", "\n").replace("\r", "\n"))
     if type(value) is float:
         return float("%.16g" % value)
+    if type(value) is tuple:
+        return (value[0], _stored(value[1]))
     return value
 
 
 def _cell(value):
-    """None, or (kind, value): the kind keeps True apart from 1 and 1 apart from "1"."""
+    """None, or (kind, value): the kind keeps True apart from 1 and 1 apart from "1". A "=..." that
+    nobody marked is of the kind "unmarked"."""
     kind = type(value)
     if value is None:
         return None
@@ -68,7 +91,17 @@ def _cell(value):
     if kind is float and math.isfinite(value):
         return ("number", value)
     if kind is str and len(value) <= MAX_STR:
-        return ("text", value) if value else None
+        return ("unmarked" if value.startswith("=") else "text", value) if value else None
+    if kind is tuple and len(value) == 2 and all(type(part) is str for part in value):
+        mark, text = value
+        if mark in ("text", "formula") and text.startswith("=") and len(text) <= MAX_STR:
+            return (mark, text)
+    if kind is datetime and value.tzinfo is None:
+        return ("date", value)
+    if kind is time and value.tzinfo is None:
+        return ("time", value)
+    if kind is timedelta:
+        return ("duration", value)
     raise _Bad("cell")
 
 
@@ -99,11 +132,13 @@ def _items(value, most, field):
 
 
 def _snapshot(book, asked):
-    """[(name, rows)] in comparable form, without empty cells and rows at the end. Every dict and
-    list is copied once and only the copy is used."""
+    """(date1904 or None, [(name, rows)]) in comparable form, without empty cells and rows at the
+    end. Every dict and list is copied once and only the copy is used."""
     book = _fields(book, "sheets")
-    if set(book) != {"sheets"}:
+    if not {"sheets"} <= set(book) <= {"sheets", "date1904"}:
         raise _Bad("sheets")
+    if type(book.get("date1904", False)) is not bool:
+        raise _Bad("date1904")
     sheets = _items(book["sheets"], MAX_SHEETS, "sheets")
     if not sheets:
         raise _Bad("sheets")
@@ -125,27 +160,86 @@ def _snapshot(book, asked):
             line = []
             for value in row:
                 cell = _cell(value)
-                if type(value) is str:
-                    chars += len(value)
+                text = value[1] if type(value) is tuple else value
+                if type(text) is str:
+                    chars += len(text)
                     if chars > MAX_TOTAL_CHARS:
                         raise _Bad("too_much")
                 line.append(_cell(_stored(value)) if asked else cell)
             kept.append(_trim(line, None))
         out.append((sheet["name"], _trim(kept, [])))
-    return out
+    return book.get("date1904"), out
+
+
+def _as_date(number, date1904):
+    """The date or time the library reads for this number: its own steps, so equal means equal."""
+    day, part = divmod(number, 1)
+    clock = timedelta(milliseconds=round(part * 86400 * 1000))
+    if 0 <= number < 1 and not clock.days:
+        return (datetime.min + clock).time()
+    if not date1904 and 0 < number < 60:
+        day += 1  # Excel's 1900 has a 29 February, day 60
+    return (EPOCH_1904 if date1904 else EPOCH_1900) + timedelta(days=day) + clock
+
+
+def _as_duration(number):
+    whole = timedelta(days=number)
+    if whole.microseconds:
+        return timedelta(seconds=whole.total_seconds() // 1, microseconds=round(whole.microseconds, -3))
+    return whole
+
+
+def _is_date(want, date, date1904):
+    """Is the asked cell this date, time or duration in this date system?"""
+    kind, value = want
+    if kind != "number":
+        return want == date
+    try:
+        shown = _as_duration(value) if date[0] == "duration" else _as_date(value, date1904)
+    except OverflowError:  # no date has this number
+        return False
+    return shown == date[1]
+
+
+def _compare(want, got, date1904):
+    """MATCH, MISMATCH or Refused for one cell. date1904 is None when the read book does not say."""
+    if want is None or got is None:
+        return MATCH if want is got else MISMATCH
+    if got[0] in ("date", "time", "duration"):
+        systems = (False, True) if date1904 is None else (date1904,)
+        if not any(_is_date(want, got, system) for system in systems):
+            return MISMATCH
+        if got[0] == "date" and date1904 is None:
+            return Refused("unverifiable:date_system")
+        if got[0] == "date" and not date1904 and DAY_59 <= got[1] < DAY_61:
+            return Refused("unverifiable:date")
+        return MATCH
+    if got[0] in ("unmarked", "formula") or want[0] in ("unmarked", "formula"):
+        if want[1] != got[1] or {want[0], got[0]} == {"text", "formula"}:
+            return MISMATCH
+        return MATCH if got[0] == "text" else Refused("unverifiable:formula")
+    return MATCH if want == got else MISMATCH
+
+
+def _shape(sheets):
+    return [(name, [len(row) for row in rows]) for name, rows in sheets]
 
 
 def compare_books(asked, read):
     """MATCH, MISMATCH, or Refused(reason) when the two books could not be compared."""
     try:
-        want, got = _snapshot(asked, True), _snapshot(read, False)
+        (asked1904, want), (date1904, got) = _snapshot(asked, True), _snapshot(read, False)
     except _Bad as bad:
         return Refused("bad_input:" + str(bad))
-    if want != got:
+    if _shape(want) != _shape(got) or (None not in (asked1904, date1904) and asked1904 != date1904):
         return MISMATCH
-    for _name, rows in got:
-        for row in rows:
-            for cell in row:
-                if cell is not None and cell[0] == "text" and cell[1].startswith("="):
-                    return Refused("unverifiable:formula")
-    return MATCH
+    answer = MATCH
+    for (_, want_rows), (_, got_rows) in zip(want, got):
+        for want_row, got_row in zip(want_rows, got_rows):
+            for pair in zip(want_row, got_row):
+                one = _compare(*pair, date1904)
+                if one == MISMATCH:  # a real difference wins over what cannot be checked
+                    return MISMATCH
+                if answer == MATCH:
+                    answer = one
+    return answer

@@ -1,10 +1,13 @@
 """XLSXVERIFY1: the asked book against the read-back book. Pure values, no file, no library."""
 
+import datetime
+import decimal
 import unittest
 from unittest import mock
 
-from jarvis import xlsx_verify
+from jarvis import xlsx_edit, xlsx_verify
 from jarvis.xlsx_verify import MATCH, MISMATCH, Refused, compare_books
+from tests import test_xlsx_edit as editor
 
 
 def book(*rows, name="S"):
@@ -264,6 +267,206 @@ class MatchTests(unittest.TestCase):
 
     def test_answers_are_distinct(self):
         self.assertEqual((xlsx_verify.MATCH, xlsx_verify.MISMATCH), ("match", "mismatch"))
+
+
+DAY = "yyyy-mm-dd"
+STAMP = datetime.datetime
+CLOCK = datetime.time
+SPAN = datetime.timedelta
+
+# Every kind of value the editor accepts: (value, number format, 1904 date system, what the file
+# reads back as). The last column was seen with openpyxl 3.1.5 and is seen again where it is installed.
+KINDS = [
+    (None, "General", False, None),
+    (None, DAY, False, None),
+    (True, "General", False, True),
+    (False, DAY, False, False),
+    (7, "General", False, 7),
+    (-(2**53), "0.00", False, -(2**53)),
+    (2.5, "General", False, 2.5),
+    (3.0, "General", False, 3),
+    (0.1 + 0.2, "0%", False, 0.3),
+    ("", "General", False, None),
+    ("elma", "General", False, "elma"),
+    ("elma", DAY, False, "elma"),
+    ("a\r\nb", "General", False, "a\nb"),
+    ("_x0041_", "General", False, "_x005F_x0041_"),
+    ("#N/A", "General", False, "#N/A"),
+    ("=", "General", False, ("text", "=")),
+    ("=1+1", "General", False, ("text", "=1+1")),
+    ("=1+1", DAY, False, ("text", "=1+1")),
+    ("=_x0041_\r", "General", False, ("text", "=_x005F_x0041_\n")),
+    (45000, DAY, False, STAMP(2023, 3, 15)),
+    (45000, DAY, True, STAMP(2027, 3, 16)),
+    (45000.25, "yyyy-mm-dd hh:mm:ss", False, STAMP(2023, 3, 15, 6)),
+    (45000.123456789, DAY, False, STAMP(2023, 3, 15, 2, 57, 46, 667000)),
+    (1, DAY, False, STAMP(1900, 1, 1)),
+    (1, DAY, True, STAMP(1904, 1, 2)),
+    (61, DAY, False, STAMP(1900, 3, 1)),
+    (60, DAY, True, STAMP(1904, 3, 1)),
+    (-1.25, DAY, False, STAMP(1899, 12, 28, 18)),
+    (-693593, DAY, False, STAMP(1, 1, 1)),
+    (2958465, DAY, False, STAMP(9999, 12, 31)),
+    (2957003, DAY, True, STAMP(9999, 12, 31)),
+    (0, DAY, False, CLOCK(0, 0)),
+    (0.5, "hh:mm", False, CLOCK(12, 0)),
+    (0.5, "hh:mm", True, CLOCK(12, 0)),
+    (1 / 3, "hh:mm", False, CLOCK(8, 0)),
+    (1.5, "[h]:mm:ss", False, SPAN(days=1, hours=12)),
+    (1.123456789, "[h]:mm:ss", True, SPAN(days=1, seconds=10666, microseconds=667000)),
+]
+
+
+def dated(value, date1904=False):
+    return {**book([value]), "date1904": date1904}
+
+
+def read_form(wb):
+    """The read-back book: the values of the file, "=" texts marked, the date system named."""
+    sheets = []
+    for ws in wb.worksheets:
+        rows = [[("text", cell.value) if cell.data_type == "s" and cell.value.startswith("=") else cell.value
+                 for cell in row] for row in ws.iter_rows()]
+        sheets.append({"name": ws.title, "rows": rows})
+    return {"sheets": sheets, "date1904": wb.epoch.year == 1904}
+
+
+class EditorKindsTests(unittest.TestCase):
+    """XLSXRULE1: what the editor may write, the verifier can prove."""
+
+    def edited(self, factory, value, number_format="General", date1904=False):
+        wb = factory()
+        wb.worksheets[0].title = "S"
+        wb.worksheets[0].cell(row=1, column=1).number_format = number_format
+        if date1904:
+            wb.epoch = STAMP(1904, 1, 1)
+        return wb, xlsx_edit.apply_steps(wb, [editor.put("A1", value, "S")])
+
+    def test_every_kind_the_editor_accepts_is_verifiable(self):
+        for value, number_format, date1904, read in KINDS:
+            with self.subTest(value=value, number_format=number_format, date1904=date1904):
+                _, answer = self.edited(editor.FakeWorkbook, value, number_format, date1904)
+                self.assertIsInstance(answer, xlsx_edit.Edited)
+                self.assertEqual(compare_books(book([value]), dated(read, date1904)), MATCH)
+                self.assertEqual(compare_books(book([value]), dated("other", date1904)), MISMATCH)
+
+    def test_read_back_forms_are_those_of_the_library(self):
+        factories = editor.FACTORIES[1:]  # empty without openpyxl; the recorded forms are still used above
+        if factories:
+            editor.ReloadTests.setUp(self)
+        for factory in factories:
+            for value, number_format, date1904, read in KINDS:
+                with self.subTest(value=value, number_format=number_format, date1904=date1904):
+                    wb, _ = self.edited(factory, value, number_format, date1904)
+                    actual = read_form(editor.ReloadTests.reload(self, wb))
+                    cell = (actual["sheets"][0]["rows"] or [[None]])[0][0]
+                    self.assertEqual((type(cell), cell), (type(read), read))
+                    self.assertEqual(compare_books(book([value]), actual), MATCH)
+            wb = factory()
+            wb.active.title, wb.active["A1"] = "S", "=1+1"
+            actual = read_form(editor.ReloadTests.reload(self, wb))
+            self.assertEqual(compare_books(book(["=1+1"]), actual), Refused("unverifiable:formula"))
+
+    def test_a_new_kind_in_one_module_has_to_be_in_the_table(self):
+        """One value of every type that could become a kind; each module accepts those of the table only."""
+        pool = [None, True, 1, 1.5, "a", ("text", "=1"), STAMP(2023, 3, 15), CLOCK(8), SPAN(days=1),
+                datetime.date(2023, 3, 15), decimal.Decimal(1), 1j, b"a", bytearray(b"a"), [1], {"a": 1},
+                {1}, frozenset({1}), range(2), object(), Ellipsis]
+        written, read = {type(row[0]) for row in KINDS}, {type(row[3]) for row in KINDS}
+        self.assertLessEqual(written | read, {type(value) for value in pool})
+        for value in pool:
+            with self.subTest(value=value):
+                _, answer = self.edited(editor.FakeWorkbook, value)
+                self.assertEqual(isinstance(answer, xlsx_edit.Edited), type(value) in written)
+                refused = compare_books(book([value]), dated(value)) == Refused("bad_input:cell")
+                self.assertEqual(not refused, type(value) in written | read)
+
+    def test_number_in_a_date_cell_matches(self):
+        self.assertEqual(compare_books(book([45000]), dated(STAMP(2023, 3, 15))), MATCH)
+        self.assertEqual(compare_books(book([45000]), dated(STAMP(2027, 3, 16), True)), MATCH)
+        self.assertEqual(compare_books(book([58, 59.0 - 1]), {**book([STAMP(1900, 2, 27)] * 2), "date1904": False}),
+                         MATCH)
+        almost = 1 - 1e-12  # rounds up to a whole day: the library answers a date, not a time
+        self.assertEqual(compare_books(book([almost]), dated(STAMP(1900, 1, 1))), MATCH)
+
+    def test_kept_date_matches_itself_only(self):
+        for value in (STAMP(2023, 3, 15), CLOCK(8), SPAN(days=2)):
+            self.assertEqual(compare_books(dated(value), dated(value)), MATCH)
+        self.assertEqual(compare_books(dated(CLOCK(8)), dated(CLOCK(9))), MISMATCH)
+        self.assertEqual(compare_books(dated(STAMP(2023, 3, 15)), dated(45000)), MISMATCH)
+
+    def test_neg_wrong_date_does_not_match(self):
+        right = STAMP(2023, 3, 15)
+        for wrong in (right + SPAN(days=1), right - SPAN(days=1), right + SPAN(milliseconds=1),
+                      right + SPAN(microseconds=1), STAMP(2027, 3, 16), CLOCK(0), SPAN(days=45001)):
+            self.assertEqual(compare_books(book([45000]), dated(wrong)), MISMATCH, wrong)
+        self.assertEqual(compare_books(book([45000]), dated(right, True)), MISMATCH)
+        self.assertEqual(compare_books(book([0.5]), dated(CLOCK(12, 0, 0, 1000))), MISMATCH)
+        self.assertEqual(compare_books(book([1]), dated(CLOCK(0))), MISMATCH)
+        for value in (None, "2023-03-15", True, 2**53, 1e300):
+            for read in (right, CLOCK(0), SPAN(days=1)):
+                self.assertEqual(compare_books(book([value]), dated(read)), MISMATCH, value)
+
+    def test_neg_date_without_date_system_is_unverifiable(self):
+        want = Refused("unverifiable:date_system")
+        self.assertEqual(compare_books(book([45000]), book([STAMP(2023, 3, 15)])), want)
+        self.assertEqual(compare_books(book([45000]), book([STAMP(2027, 3, 16)])), want)
+        self.assertEqual(compare_books(book([45000]), book([STAMP(2023, 3, 16)])), MISMATCH)
+        self.assertEqual(compare_books(book([0.5, 1.5]), book([CLOCK(12), SPAN(days=1.5)])), MATCH)
+
+    def test_neg_changed_date_system_is_mismatch(self):
+        self.assertEqual(compare_books(dated(1, False), dated(1, True)), MISMATCH)
+        self.assertEqual(compare_books(dated(1, True), dated(1, True)), MATCH)
+
+    def test_neg_day_59_and_day_60_are_unverifiable(self):
+        want = Refused("unverifiable:date")
+        for number, read in ((59, STAMP(1900, 2, 28)), (60, STAMP(1900, 2, 28)), (60.5, STAMP(1900, 2, 28, 12))):
+            self.assertEqual(compare_books(book([number]), dated(read)), want)
+        self.assertEqual(compare_books(book([60, 1]), {**book([STAMP(1900, 2, 28), 2]), "date1904": False}), MISMATCH)
+
+    def test_1900_leap_gap_is_not_in_the_1904_system(self):
+        self.assertEqual(compare_books(book([-1402]), dated(STAMP(1900, 2, 28), True)), MATCH)
+        self.assertEqual(compare_books(book([-1401]), dated(STAMP(1900, 2, 28), True)), MISMATCH)
+
+    def test_text_with_equals_sign_matches(self):
+        for asked in ("=1+1", ("text", "=1+1")):
+            self.assertEqual(compare_books(book([asked]), book([("text", "=1+1")])), MATCH)
+            self.assertEqual(compare_books(book([asked]), book([("text", "=1+2")])), MISMATCH)
+        self.assertEqual(compare_books(book([("text", "=a\r")]), book([("text", "=a\n")])), MATCH)
+
+    def test_neg_real_formula_is_still_unverifiable(self):
+        want = Refused("unverifiable:formula")
+        for read in ("=1+1", ("formula", "=1+1")):
+            for asked in ("=1+1", ("formula", "=1+1")):
+                self.assertEqual(compare_books(book([asked]), book([read])), want)
+        self.assertEqual(compare_books(book([("text", "=1+1")]), book(["=1+1"])), want)
+        both = book([("text", "=1"), "=2"])  # a marked text does not vouch for its neighbour
+        self.assertEqual(compare_books(book(["=1", "=2"]), both), want)
+
+    def test_neg_formula_and_text_are_not_the_same(self):
+        self.assertEqual(compare_books(book([("formula", "=1")]), book([("text", "=1")])), MISMATCH)
+        self.assertEqual(compare_books(book([("text", "=1")]), book([("formula", "=1")])), MISMATCH)
+
+    def test_neg_bad_marks_and_dates_are_refused(self):
+        class Text(str):
+            pass
+
+        utc = datetime.timezone.utc
+        for value in (("text", "a"), ("text", ""), ("other", "=1"), ("text", 1), (1, "=1"), ("text", Text("=1")),
+                      ("text", "=1", "x"), ("text",), (), ("text", "=" + "a" * 32_767),
+                      STAMP(2023, 3, 15, tzinfo=utc), CLOCK(8, tzinfo=utc)):
+            for asked, read in ((value, "a"), ("a", value)):
+                self.assertEqual(compare_books(book([asked]), book([read])), Refused("bad_input:cell"))
+        for system in (None, 1904, "1904"):
+            self.assertEqual(compare_books(book([1]), dated(1, system)), Refused("bad_input:date1904"))
+        self.assertEqual(compare_books(book([1]), {**book([1]), "more": 1}), Refused("bad_input:sheets"))
+        self.assertEqual(compare_books(book([1]), {"date1904": True}), Refused("bad_input:sheets"))
+
+    def test_marked_text_counts_for_the_total_cap(self):
+        full = book(*[[("text", "=" + "a" * 19_999)]] * 100)
+        self.assertEqual(compare_books(full, full), MATCH)
+        full["sheets"][0]["rows"].append([("text", "=")])
+        self.assertEqual(compare_books(full, full), Refused("bad_input:too_much"))
 
 
 if __name__ == "__main__":
