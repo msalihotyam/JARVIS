@@ -7,6 +7,8 @@ registry -> local_pair.ensure -> LocalService -> loopback server (127.0.0.1, loc
 what started, in reverse order, and returns StartFailure(step, reason).
 SVCCTL4: the identity record belongs to the lock: main's on_lock callback writes it right after the lock is
 won, before the slow steps, so a stop during the start finds this process; a failed start takes it away again.
+E7FRESH1: next to that record it writes the commit its code came from (app_version), read before the start; a
+version that cannot be read or written is one line and the service runs on.
 Telegram (K24) is built by talk_tg_wire only when telegram_live is true and telegram_chat is valid; the bot's
 secret comes from the Windows secret store through it. Off for any other reason: one line with the reason word.
 Every piece comes from parts, so tests inject fakes. Lines printed carry no keys, codes or text.
@@ -21,11 +23,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import (brain_choice, brain_runtime, brain_standby, conv_job_source, conv_request, day_summary, dora_screen, job_sources, run_registry, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
+from jarvis import (app_version, brain_choice, brain_runtime, brain_standby, conv_job_source, conv_request, day_summary, dora_screen, job_sources, run_registry, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
                     talk_topics, talk_tts, tts_engine, voice_decode)
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
+CODE = Path(__file__).resolve().parents[2]  # the checkout this code was loaded from
 PHONE_INTERVAL = 2.0  # no version hook beyond the view push: the loop also wakes on this interval
 PHONE_BUDGET = 100
 BACKOFF_START, BACKOFF_MAX = 0.5, 30.0
@@ -606,7 +609,20 @@ def backoff(delay):
     return min(BACKOFF_MAX, max(BACKOFF_START, delay * 2))
 
 
-def _record(root):
+def _record_version(root, commit):
+    """The commit of this process, tied to its own run_registry record. Never raises, never stops a start."""
+    try:
+        got = run_registry.read_all(root)
+        mine = [r for r in getattr(got, "records", ()) if r.kind == "service_host"]
+        if mine:
+            got = app_version.record(root, commit, mine[0].pid, mine[0].create_time)
+        if type(got) is not app_version.Ok:
+            print(f"app_version: {getattr(got, 'reason', 'no record')}", flush=True)
+    except Exception as exc:  # noqa: BLE001 - the version is a remark, the service is the product
+        print(f"app_version: {type(exc).__name__}", flush=True)
+
+
+def _record(root, commit):
     """SVCCTL4: write this process's service_host record; only the lock winner calls it. Returns the undo,
     or None when nothing was written. An undo that cannot delete leaves a dead pid's record: "bayat"."""
     got = run_registry.register(root, "service_host")
@@ -619,20 +635,24 @@ def _record(root):
             Path(got.path).unlink(missing_ok=True)
         except OSError:
             print("run_registry: undo", flush=True)
-    return undo if got.path else None
+    if not got.path:
+        return None
+    _record_version(root, commit)
+    return undo
 
 
 def main(argv=None, parts=None, quit=None) -> int:
     """Run until Ctrl+C or console close. 0 stopped, 2 start failure, 3 still running after the timeout."""
     parser = argparse.ArgumentParser(prog="python -m jarvis.face.service_host")
-    parser.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
+    parser.add_argument("--root", default=str(CODE))
     root = Path(parser.parse_args(argv).root)
+    commit = app_version.read_commit(CODE)  # before the slow steps: the checkout may move on meanwhile
     config = service_config.load(str(root / "talk" / "state" / "service.json"))
     if _refused(config):
         print("start_failure: config", flush=True)
         return 2
     host = build(root, config, parts)
-    failed = host.start(say=lambda line: print(line, flush=True), on_lock=lambda: _record(root))
+    failed = host.start(say=lambda line: print(line, flush=True), on_lock=lambda: _record(root, commit))
     if failed is not None:
         print(f"start_failure: {failed.step} {failed.reason}", flush=True)
         return 2

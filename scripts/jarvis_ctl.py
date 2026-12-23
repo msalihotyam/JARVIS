@@ -17,6 +17,11 @@ window. Before stop reads the records it waits at most 20 s for that one process
 record (pid and creation time), to end by itself; no record, another creation time or a window that
 stays is "belirsiz" (3) and nothing is ended. The window is only waited for, never terminated.
 
+E7FRESH1: start and status compare the commit the live service recorded for itself (jarvis/app_version.py)
+with the commit of the checkout R. An older service is only named ("eski sürüm çalışıyor"), never ended by
+start: a running turn or job is known only inside the service, so nothing here can tell that it is idle.
+restart loads the new code. An unknown version changes nothing.
+
 Exit codes: 0 done, 2 argv, root or not Windows, 3 a record is invalid or belirsiz (the step that
 saw it ends or starts nothing; an earlier stop, spawn or terminate may already have run), 4 a recorded
 process is still alive after stop, 5 no live service after start, 6 the launcher or the shortcut
@@ -42,7 +47,7 @@ from typing import Callable
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-from jarvis import run_registry  # noqa: E402
+from jarvis import app_version, run_registry  # noqa: E402
 from jarvis.face import launch  # noqa: E402  (SVCCTL4: the port probe and its config)
 
 CMDS = ("start", "stop", "restart", "status", "install-shortcuts")
@@ -50,6 +55,8 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 LOCK = "talk/state/local_service.lock"  # SVCCTL4: under --root; only its pid is read
 UNRECORDED = "kayıtsız servis portu tutuyor"  # SVCCTL4: the port answers, no recorded service_host holds it
+OLD_LINE = "eski sürüm çalışıyor, yeni kod için: JARVIS Yeniden Başlat"  # E7FRESH1
+SHORT = 12  # hex signs of a commit that status prints
 LOCK_CAP = 4096  # bytes of the service lock file read at most; its text {"pid": N, ...} is far shorter
 LOCK_PID = re.compile(r'\{"pid": ([0-9]{1,10})[,}]')  # the closing sign: a cut-off text names no pid
 START_WAIT = 20.0
@@ -294,6 +301,22 @@ def _states(deps, recs):
     return got
 
 
+def _version(root, rec):
+    """E7FRESH1: (the commit the live service rec recorded or None, app_version.SAME | OLD | UNKNOWN)."""
+    running = app_version.read_running(root, rec.pid, rec.create_time)
+    known = type(running) is app_version.Running
+    return running.commit if known else None, app_version.compare(running, app_version.read_commit(root))
+
+
+def _version_text(root, rec) -> str:
+    """What status adds to the line of a live service; "" when it recorded no version."""
+    commit, state = _version(root, rec)
+    if commit is None:
+        return ""
+    word = {app_version.SAME: "", app_version.OLD: " eski"}.get(state, " karşılaştırılamadı")
+    return f" sürüm {commit[:SHORT]}{word}"
+
+
 def _live_service(deps, recs) -> bool | None:
     """Every record probed (fail closed): None when one is ambiguous, else whether a service_host lives."""
     got = _states(deps, recs)
@@ -362,16 +385,20 @@ def _unrecorded(root, deps) -> bool:
 
 
 def start(root, deps) -> int:
-    """A live recorded service gets only the launcher (its window); an unrecorded port holder gets one
-    line and exit 7 (nothing started); otherwise a cold start and a poll."""
+    """A live recorded service gets only the launcher (its window), and one more line when it is older than
+    the checkout; an unrecorded port holder gets one line and exit 7 (nothing started); otherwise a cold
+    start and a poll."""
     recs = _records(deps, root)
     if recs is None:
         return 3
-    live = _live_service(deps, recs)
-    if live is None:
+    got = _states(deps, recs)
+    if got is None:
         return 3
+    live = [r for r, a in got if r.kind == "service_host" and a]
     if live:
         _say(deps, "zaten çalışıyor")
+        if _version(root, live[0])[1] == app_version.OLD:
+            _say(deps, OLD_LINE)
         return _spawn(deps, root)
     if _unrecorded(root, deps):
         return 7
@@ -388,7 +415,8 @@ def status(root, deps) -> int:
     if not recs:
         _say(deps, "kayıt yok")
     for rec, a in got:
-        _say(deps, f"{rec.kind} {rec.pid} {'canlı' if a else 'bayat'}")
+        extra = _version_text(root, rec) if a and rec.kind == "service_host" else ""
+        _say(deps, f"{rec.kind} {rec.pid} {'canlı' if a else 'bayat'}{extra}")
     if not any(r.kind == "service_host" and a for r, a in got) and _unrecorded(root, deps):
         return 7
     return 0

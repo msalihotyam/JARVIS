@@ -997,16 +997,39 @@ class ServiceHostTest(Tmp):
         self.assertEqual(lines[0], "['r']", out.stderr)  # a real recovery child ran from this process
         self.assertEqual(json.loads(lines[-1]), [], out.stderr)
 
+    WORK_SIDE = ("jarvis.core", "jarvis.app", "jarvis.work_driver", "jarvis.dispatch", "jarvis.work_proc")
+
+    def work_side_imports(self, source):
+        """The imported names in source that are a work-side module or lie under one, judged by whole name
+        parts like the test above: jarvis.app_version is not jarvis.app."""
+        names = []
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                names += [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names += [node.module or ""] + [f"{node.module}.{a.name}" for a in node.names]
+        return [n for n in names if any(n == b or n.startswith(b + ".") for b in self.WORK_SIDE)]
+
     def test_service_side_imports_no_work_side_module(self):
-        banned = ("jarvis.core", "jarvis.app", "jarvis.work_driver", "jarvis.dispatch", "jarvis.work_proc")
         paths = [REPO / "jarvis" / "face" / "service_host.py", REPO / "jarvis" / "job_sources.py",
                  *REPO.glob("jarvis/**/local_service.py")]
         for path in paths:
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
-                if isinstance(node, ast.ImportFrom):
-                    names = [node.module or ""] + [f"{node.module}.{a.name}" for a in node.names]
-                self.assertEqual([n for n in names if n.startswith(banned)], [], path)
+            self.assertEqual(self.work_side_imports(path.read_text(encoding="utf-8")), [], path)
+
+    def test_neg_app_and_its_submodules_stay_banned(self):
+        for name in ("app", "core", "work_driver", "dispatch", "work_proc"):
+            full = f"jarvis.{name}"
+            for source, want in ((f"import {full}", [full]), (f"import {full}.x", [f"{full}.x"]),
+                                 (f"import {full} as y", [full]), (f"from jarvis import {name}", [full]),
+                                 (f"from jarvis import app_version, {name}", [full]),
+                                 (f"from {full} import x", [full, f"{full}.x"]),
+                                 (f"from {full}.x import y", [f"{full}.x", f"{full}.x.y"])):
+                with self.subTest(source=source):
+                    self.assertEqual(self.work_side_imports(source), want)
+        for source in ("import jarvis.app_version", "from jarvis import app_version",
+                       "from jarvis.app_version import read_commit"):
+            with self.subTest(source=source):
+                self.assertEqual(self.work_side_imports(source), [])
 
     def test_no_wire_or_phone_start_path(self):
         self.assertIn("work_run", jr.KINDS)
