@@ -96,7 +96,8 @@ class Base(unittest.TestCase):
         report = self.root / "rep.json"
         argv = ["--mode", "run", "--db", str(self.db), "--state", str(self.state),
                 "--lease-dir", str(self.root / "build" / "work_leases"), "--boot", BOOT, "--report", str(report),
-                "--run", "r", "--job", "work_run-1"]
+                "--run", "r", "--job", "work_run-1", "--inbox", str(self.state / "work_runs"),
+                "--snapshot", str(self.state / "work_runs" / "work_run-1.snap.json")]
         code = work_proc.main(argv, drive=self.provider(held=held, **over), held=held,
                               steps=slice_steps(session or self.session))
         return code, job_sources.read_work_report(report)["end"]

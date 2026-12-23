@@ -6,9 +6,11 @@ store on the DB path it is given, holds the DRIVERLEASE1 driver lease for the ru
 FileStopMarkStore mark at every step boundary. Only the exit code and one report line (a small
 JSON file the service validates at byte level) go back; no child text reaches a window.
 
-AC3CHILD1, off unless the caller passes the paths: a snapshot file with the run's row and the preview
+AC3CHILD1, off in main unless the caller passes the paths: a snapshot file with the run's row and the preview
 of its newest checkpoint, written before every step and at the end, and an inbox whose corrections
 join the findings of the next worker task. A correction is data for that prompt: it approves nothing.
+JOBFEED1: a run started as a program has both on, at the paths of its --inbox and --snapshot flags, and
+does not start without them. The redactor is chosen here; no flag names one.
 
 AC2CHILD1: run as a program it passes the work_provider drive and steps. No operator grant and no live
 worker, reviewer or stage manager reach a child yet, so that drive refuses every slice.
@@ -34,16 +36,19 @@ REPORT_CAP = 4096  # == job_sources.REPORT_CAP: the reader drops a longer report
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 _BOOT = re.compile(r"[0-9a-f]{16}", re.ASCII)
 _COMMON = ("--mode", "--db", "--state", "--lease-dir", "--boot", "--report")
-_FLAGS = {"recover": frozenset(_COMMON), "run": frozenset(_COMMON + ("--run", "--job"))}
+_PARTS = frozenset(("--inbox", "--snapshot"))
+_FLAGS = {"recover": frozenset(_COMMON), "run": frozenset(_COMMON + ("--run", "--job")) | _PARTS}
 
 
 def _pairs(argv):
-    """{flag: value} when argv is exactly one known flag set with non-empty values, else None."""
+    """{flag: value} when argv is exactly one known flag set with non-empty values, else None.
+
+    A run that lacks one of _PARTS still parses, so that _values_ok can refuse it in the report."""
     if type(argv) is not list or len(argv) % 2 or not all(type(a) is str for a in argv):
         return None
     pairs = dict(zip(argv[0::2], argv[1::2]))
     flags = _FLAGS.get(pairs.get("--mode"))
-    if flags is None or len(pairs) * 2 != len(argv) or set(pairs) != flags:
+    if flags is None or len(pairs) * 2 != len(argv) or set(pairs) | (flags & _PARTS) != flags:
         return None
     if any(not v or "\x00" in v for v in pairs.values()) or not pairs["--report"].endswith(".json"):
         return None
@@ -54,7 +59,24 @@ def _values_ok(pairs):
     if not _BOOT.fullmatch(pairs["--boot"]):
         return False
     return pairs["--mode"] == "recover" or (_RUN_ID.fullmatch(pairs["--run"]) is not None
-                                            and jr._id_ok(pairs["--job"]))
+                                            and jr._id_ok(pairs["--job"]) and _parts_ok(pairs))
+
+
+def _parts_ok(pairs):
+    """Both parts are given and name the places job_sources.WorkRuns uses in the state folder.
+
+    A run id has no dot, so <job>.snap.json is never a lease file (<run>.json). The ledger can have any
+    name, so it is compared as the real file."""
+    folder, job, snapshot = Path(pairs["--state"]) / "work_runs", pairs["--job"], pairs.get("--snapshot")
+    if not folder.is_absolute() or pairs.get("--inbox") != str(folder):
+        return False  # work_inbox refuses a relative folder: the corrections would be lost without a word
+    if not _RUN_ID.fullmatch(job) or snapshot != str(folder / f"{job}.snap.json"):
+        return False  # a job id may have ":" or ".", a file name here may not (job_sources.snapshot_path)
+    return _real(snapshot) != _real(pairs["--db"])
+
+
+def _real(path):
+    return os.path.normcase(os.path.realpath(path))
 
 
 def _report(path, end, runs):
@@ -208,9 +230,11 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         return None
 
     def snap():
-        """Write the snapshot while this child still holds the run. A failure never reaches the run."""
+        """Write the snapshot while this child still holds the run. A failure never reaches the run.
+        True when a row was built, also when the lease was gone by then and nothing was written."""
         if snapshot is None:
-            return
+            return False
+        row = None
         try:
             from jarvis import work_card
 
@@ -218,6 +242,7 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             n6_lease.fenced(path, lease, time.time(), lambda: work_card.write_snapshot(snapshot, run_id, row))
         except Exception:  # noqa: BLE001 - only the view is lost; the old file stays and grows stale
             pass
+        return type(row) is dict
 
     try:
         end = stopped()  # also before the first step: an empty steps list never ends "done" unchecked
@@ -230,8 +255,7 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             lease = n6_lease.renew(path, lease, DRIVER_TTL_S, time.time())
             if lease is None:
                 return "busy", []
-            snap()
-            if snapshot is not None:
+            if snap():
                 # both again: git may take long to build the preview, so the lease may be another driver's now
                 lease = n6_lease.renew(path, lease, DRIVER_TTL_S, time.time())
                 if lease is None:
@@ -249,8 +273,8 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
 
 def _production(argv):
     """The keyword arguments of main for a real child. Each part is built only when the run asks for it,
-    so a run that is unknown, busy or stopped builds nothing."""
-    held = {}
+    so a run that is unknown, busy or stopped builds nothing. main checks the two paths before it uses them."""
+    held, pairs = {}, _pairs(argv) or {}
 
     def drive(run_id, step):
         from jarvis import work_provider
@@ -268,7 +292,14 @@ def _production(argv):
 
         return work_provider.slice_steps()(core, run_id)
 
-    return {"drive": drive, "steps": steps, "held": held}
+    def redact(text):
+        from jarvis import talk_tg_wire
+
+        return talk_tg_wire.speech_redactor()(text)  # the redactor of the PC speech path
+
+    # shortcut: no git runner reaches a child yet, so the preview in the snapshot is empty.
+    return {"drive": drive, "steps": steps, "held": held, "redact": redact,
+            "inbox": pairs.get("--inbox"), "snapshot": pairs.get("--snapshot")}
 
 
 if __name__ == "__main__":
