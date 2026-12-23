@@ -2,7 +2,7 @@
   "version": 1,
   "classes": {
     "tests.test_n6_pushgate.FactsTests": 24.5,
-    "tests.test_n6_act_push.RestartTests": 40.5,
+    "tests.test_n6_act_push.RestartTests": 117.0,
     "tests.test_n6_push_wire.RealCiRowTests": 1.0
   }
 }

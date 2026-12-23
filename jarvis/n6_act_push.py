@@ -27,7 +27,8 @@ What the caller injects into ``act``:
 A claim that is held although this process never had the sha in hand comes from
 a process that ended in the middle. ``act`` then reads remote main and pushes
 nothing: the sha is there, ``pushed``; it is not, the claim is freed and a later
-call may try again; not readable, the claim stays. Another live process looks
+call may try again; not readable, or no exact ``refs/heads/main`` there (or another
+ref with that ending), the claim stays. Another live process looks
 the same from here, so who wires this runs ``act`` in one process at a time.
 
 Before N6 may push (decision of 23 Dec 2026, series N6PUSHFACTS1; findings of CDX-N6PUSHFACTS1R2):
@@ -68,10 +69,11 @@ _DRIVE = re.compile("[A-Za-z]:")
 _PACK_FILE = re.compile(rf"(pack-{_SHA})\.(pack|idx|rev)")
 _MAIN_LINE = re.compile(rf"{_SHA}\trefs/heads/main")
 _REMOTE = r"(?!-)[^\r\n]+"  # never an option in the remote's place
-# Every git call push_main makes; one pattern per argument, nothing else runs.
+# Every git call push_main makes, and the ls-remote of _on_remote_main; one pattern per argument, nothing else runs.
 _SHAPES = (
     ("rev-parse", "--verify", "--quiet", rf"(?:{_SHA}|FETCH_HEAD)\^\{{commit\}}"),
     ("show", "-s", "--format=%ct", _SHA),
+    ("ls-remote", _REMOTE, "refs/heads/main"),
     ("fetch", "--no-tags", _REMOTE, "refs/heads/main"),
     ("merge-base", "--is-ancestor", _SHA, _SHA),
     ("diff-tree", "-r", "-z", "--raw", "--no-renames", _SHA, _SHA),
@@ -336,7 +338,7 @@ def temp_git(root: Path) -> Git:
             if _RUNNING_REPO.is_relative_to(base) or base.is_relative_to(_RUNNING_REPO):
                 raise GitUnavailable("the temp root overlaps the running checkout")
             local = _git_dir(base, cwd, source=True)
-            remote = _git_dir(base, Path(args[-2])) if args[0] in ("fetch", "push") else None
+            remote = _git_dir(base, Path(args[-2])) if args[0] in ("ls-remote", "fetch", "push") else None
             _ask_git(base, local)  # the first git start, after every look at both folders
             _check_packs(base, local, checked)
             if remote:
@@ -371,6 +373,10 @@ def _on_remote_main(git: Git, repo: object, remote: object, sha: str) -> bool:
     if not isinstance(repo, Path) or not repo.is_absolute() or not isinstance(remote, Path) \
             or not remote.is_absolute() or str(remote).replace("\\", "/").startswith("//"):
         raise GitUnavailable("repo and remote must be absolute local paths")
+    # With no main there, fetch takes a ref that only ends in this name, so the exact line comes first, as in _push.
+    rc, shown = git(repo, "ls-remote", str(remote), "refs/heads/main")
+    if type(rc) is not int or rc != 0 or type(shown) is not str or not _MAIN_LINE.fullmatch(shown):
+        raise GitUnavailable("remote does not show refs/heads/main and no other ref with that ending")
     rc = git(repo, "fetch", "--no-tags", str(remote), "refs/heads/main")[0]
     if type(rc) is not int or rc != 0:
         raise GitUnavailable("fetch failed")
@@ -378,6 +384,8 @@ def _on_remote_main(git: Git, repo: object, remote: object, sha: str) -> bool:
     main = out.strip()
     if type(rc) is not int or rc != 0 or not _SHA_RE.fullmatch(main):
         raise GitUnavailable("no remote main")
+    if main != shown[:40]:
+        raise GitUnavailable("the fetched commit is not the one remote main shows")
     rc = git(repo, "merge-base", "--is-ancestor", sha, main)[0]
     if type(rc) is not int or rc not in (0, 1):
         raise GitUnavailable("merge-base failed")

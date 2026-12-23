@@ -334,6 +334,34 @@ class PushWireTests(tc.Base):
                 blocked = [e["reason"] for e in self.events() if e["event"] == "push_blocked"]
                 self.assertEqual(blocked, [f"stacked on INT1 {tc.SHA_A[:7]} whose CI is pending"] if name == "stacked" else [])
 
+    def test_stop_flag_set_after_the_deferral_step_keeps_the_receipt(self):  # CDX-FIX F2
+        """The push goes out, so its receipt says what the deferral step found, not what came up since."""
+        def pause():
+            (self.base / "PAUSE").write_text("", encoding="utf-8")
+
+        def breaker():
+            self.c.breaker = "x"
+
+        for name, stop in (("PAUSE", pause), ("breaker", breaker)):
+            with self.subTest(name):
+                self.again()
+                self.approve()
+                step, asked = self.c.push_deferred, []
+
+                def deferred(*args, step=step, stop=stop, asked=asked):
+                    answer = step(*args)
+                    asked.append(answer)
+                    if len(asked) == 2:  # once for the pass, once for this approval
+                        stop()
+                    return answer
+
+                with mock.patch.object(self.c, "push_deferred", deferred), \
+                        mock.patch.object(facts, "leave_receipt") as left:
+                    self.c.push_gate()
+                self.assertEqual((asked, self.git.pushes()), ([False, False], [PUSH]))
+                left.assert_called_once()
+                self.assertEqual(left.call_args.args[4], HANDED)
+
     def test_neg_no_receipt_without_the_lanes_own_branch(self):  # CDX F4
         """The approval names a branch the lane never recorded: the push goes as before, the receipt states no such fact."""
         own = {"sha": MAIN, "state": "success"}
@@ -500,6 +528,12 @@ class PushFactsTests(tc.Base):
         for key in ("pause", "breaker", "ci_scope", "ci_branch"):  # CDX F3, F4: nothing here fills one in
             with self.subTest(missing=key):
                 self.none("no complete facts", gate={k: v for k, v in self.gate.items() if k != key})
+        class Name(str):
+            """Equal to the name, with the same hash, but another type."""
+
+        for key in self.gate:  # CDX-FIX F3: a copy with plain keys would hide it
+            with self.subTest(odd_key=key):
+                self.none("no complete facts", gate={Name(k) if k == key else k: v for k, v in self.gate.items()})
         for key, value in {"sha": ORIGIN, "ci": "other", "state": "failure"}.items():
             with self.subTest(key):
                 self.none("another candidate", gate={**self.gate, key: value})

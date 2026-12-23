@@ -9958,9 +9958,9 @@ class Conveyor:
             st["tried"] = self.now()
             sha = url = None
             self.push_paths = []  # filled by push_checks' diff; never a previous approval's range
-            # N6: the stop flags push_deferred just let pass; push_checks adds what it judged by when it passes
-            self.push_facts = {"pause": (self.base / "PAUSE").exists(),
-                               "breaker": bool(self.breaker or ap is None or ap.get("breaker"))}
+            # N6: push_deferred just found neither stop flag (no second look: one set since then did not judge
+            # this push); push_checks adds what it judged by when it passes
+            self.push_facts = {"pause": False, "breaker": False}
             try:
                 why, sha, url = self.push_checks(f.name, lanes)
                 if why is None and sha != f.name[5:45]:
