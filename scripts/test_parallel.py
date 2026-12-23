@@ -269,6 +269,13 @@ def _discover_child(modules: list[str], serial: bool) -> dict:
 
 # -- the workers' console and lifetime (CONWIN1) --------------------------------------
 
+def console_python(exe: str = sys.executable) -> str:
+    """The python.exe beside a GUI Python (pythonw.exe or a renamed copy, as the conveyor's): CREATE_NO_WINDOW does
+    nothing for a GUI Python, so every git its tests start would open a window. No such file: exe itself."""
+    twin = Path(exe).with_name("python.exe")
+    return str(twin) if os.name == "nt" and twin.is_file() else exe
+
+
 def child_flags() -> int:
     """creationflags of every program the runner starts. A runner without a console gives each one a
     hidden console, which its own children inherit; otherwise Windows opens a window per start. A runner
@@ -1090,7 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
                              "TESTSPEED1) or the old UI share kept (rollback); CI always keeps the share")
     parser.add_argument("--durations", type=int, default=0, help="report the N slowest tests")
     parser.add_argument("--no-rerun", action="store_true", help="do not rerun load-sensitive failures alone")
-    parser.add_argument("--python", default=sys.executable, help="interpreter for the workers")
+    parser.add_argument("--python", default=console_python(), help="interpreter for the workers")
     parser.add_argument("--shard", default="", help="I/N: run shard I of N of the deterministic plan (CI)")
     parser.add_argument("--report", default="", help="write a JSON report of what was dispatched and ran")
     parser.add_argument("--write-durations", default="", help="record every test class's seconds to this JSON file")

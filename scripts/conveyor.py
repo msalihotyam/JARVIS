@@ -901,8 +901,14 @@ AUTH_NUDGE = "The Claude login is back; continue your task where you left off."
 AUTH_PAGE = "Claude Code girisi dustu. Terminalde: claude auth login"
 MEM_MARGIN_GB = 1.5  # memory hold hysteresis: release at min_free_mem_gb + this, held MEM_OK_S
 MEM_OK_S = 5 * 60
-MEM_GAP_S = 10 * 60  # after a memory hold at most one start per MEM_GAP_S for MEM_RELEASE_S
+MEM_GAP_S = 10 * 60  # after a memory hold at most one start per MEM_GAP_S for MEM_RELEASE_S, near the limit
 MEM_RELEASE_S = 60 * 60
+# REBASELOG1: that gap is MEM_FAST_S while the newest reading is plainly free: this many points under max_commit_pct
+# and MEM_MARGIN_GB over min_free_mem_gb
+MEM_FAST_S = 60
+MEM_CLEAR_PCT = 5
+MEM_HOLDERS_S = 5  # the read of the biggest memory holders at a hold may take this long
+MEM_HOLDERS_N = 3
 FINDINGS_RE = re.compile(r"(?m)^[\s>#*`-]*FINDINGS:\s*(.*)$")
 CDX_DRY_RE = re.compile(r"(CDX|DRY|CLREV)")  # audit/review lanes: BLOCKED is a finding, not a breaker failure
 CHAIN_SUFFIX_RE = re.compile(r"(?i)(-\d+)?-AFX$|-R$|-S$")  # auto-fix chain lanes: same root (BREAKERV2)
@@ -964,10 +970,24 @@ REBASE_LOG_MAX = 4 * 1024 * 1024  # a run log above this is not read
 # the others after the last unit
 REBASE_RED_RE = re.compile(r"(?m)^(?:FAIL|ERROR|TIMEOUT|PROBLEM|NOT ACCOUNTED|MISMATCH|TRIPWIRE): |^===== FAILED"
                            r"|: FAIL alone|TIMEOUT: \S+ after \d+s; last test line: ")
+# REBASELOG1: its summary line, printed only after the tests ran: without it the log holds no test result
+REBASE_SUM_RE = re.compile(r"\bRan \d+ tests in [\d.]+s wall \(")
+# the names of failing tests: a unittest trace, a unit that also failed alone (rule D), a unit that ran out of time
+REBASE_FAIL_RE = re.compile(r"(?m)^(?:FAIL|ERROR): \S+ \(([\w.<>]+)\)|^[ \t]*([\w.]+): FAIL alone"
+                            r"|TIMEOUT: (\S+) after \d+s; last test line: ")
+REBASE_PASS_RE = re.compile(r"(?m)^[ \t]*([\w.]+): PASS alone")
+REBASE_UNIT_RE = re.compile(r"(?m)^===== FAILED: (\S+)")  # a failed unit without a trace
+REBASE_FAIL_N = 5  # failing ids named in the skip event, each at most REBASE_ID_MAX long
+REBASE_ID_MAX = 160
+REBASE_WHY_MAX = 900  # room for them in the event
 REBASE_WT_TRIES = 3  # a temporary worktree still there after this many tries is one page
 # The run's first process: it puts itself into a kill-on-close job, so when it ends or is ended Windows ends every
 # worker with it, then writes the test exit code to argv[1]. No job -> it ends without a result (never a pass).
-REBASE_RUN_PY = """import ctypes, os, subprocess, sys
+# REBASELOG1: it opens the log (argv[1] without ".rc") itself and hands it on, so the output never depends on the
+# standard handles it was started with (a GUI Python has none).
+REBASE_RUN_PY = """import ctypes, io, os, subprocess, sys
+log = open(sys.argv[1][:-3], "ab", buffering=0)
+sys.stdout = sys.stderr = io.TextIOWrapper(log, encoding="utf-8", errors="backslashreplace", write_through=True)
 k = ctypes.WinDLL("kernel32")
 k.CreateJobObjectW.restype = k.GetCurrentProcess.restype = ctypes.c_void_p
 k.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
@@ -977,7 +997,8 @@ info = ctypes.create_string_buffer(144)  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
 info[16:20] = (0x2000).to_bytes(4, "little")  # KILL_ON_JOB_CLOSE
 if not (job and k.SetInformationJobObject(job, 9, info, 144) and k.AssignProcessToJobObject(job, k.GetCurrentProcess())):
     sys.exit("no job object")
-rc = subprocess.call(sys.argv[2:])
+rc = subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 with open(sys.argv[1] + ".tmp", "w") as f:
     f.write(str(rc))
 os.replace(sys.argv[1] + ".tmp", sys.argv[1])
@@ -1165,6 +1186,13 @@ class WinProcs:
                         ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
                         ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
         self.Entry = Entry
+
+        class Counters(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS_EX2
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                        ("sizes", ctypes.c_size_t * 8), ("PrivateUsage", ctypes.c_size_t),
+                        ("PrivateWorkingSetSize", ctypes.c_size_t), ("SharedCommitUsage", ctypes.c_ulonglong)]
+        self.Counters = Counters
+        k.K32GetProcessMemoryInfo.argtypes = [h, ctypes.POINTER(Counters), wintypes.DWORD]
         k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [h, ctypes.POINTER(Entry)]
 
     def tree(self):
@@ -1214,6 +1242,34 @@ class WinProcs:
         finally:
             self.k.CloseHandle(h)
 
+    def committed(self, pid):
+        """Bytes pid has committed: private plus shared, private alone where Windows does not give the shared part."""
+        h = self._open(pid, 0x1000)  # PROCESS_QUERY_LIMITED_INFORMATION
+        try:
+            for size in (self.ct.sizeof(self.Counters), self.Counters.PrivateWorkingSetSize.offset):  # _EX2, _EX
+                c = self.Counters(cb=size)
+                if self.k.K32GetProcessMemoryInfo(h, self.ct.byref(c), size):
+                    return c.PrivateUsage + c.SharedCommitUsage
+            raise OSError(self.ct.get_last_error(), f"K32GetProcessMemoryInfo {pid}")
+        finally:
+            self.k.CloseHandle(h)
+
+    def holders(self):
+        """REBASELOG1: the MEM_HOLDERS_N programs with the most committed memory, biggest first, processes of one name
+        added up: [{"exe", "gb", "n"}]. Names only; OSError when no process can be read."""
+        sums = {}
+        for pid, (_, exe) in self.tree().items():
+            try:
+                size = self.committed(pid)
+            except OSError:  # gone, or protected
+                continue
+            old = sums.get(exe, (0, 0))
+            sums[exe] = (old[0] + size, old[1] + 1)
+        if not sums:
+            raise OSError("no process could be read")
+        top = sorted(sums.items(), key=lambda x: (-x[1][0], x[0]))[:MEM_HOLDERS_N]
+        return [{"exe": exe, "gb": round(size / 2 ** 30, 1), "n": n} for exe, (size, n) in top]
+
     def set_priority(self, pid, cls):
         h = self._open(pid, 0x0200)  # PROCESS_SET_INFORMATION
         try:
@@ -1237,6 +1293,18 @@ def child_env(**extra):
     """PHONECMDFIX2 F1: the one environment for every child process: this process's plus extra,
     minus the ntfy topics (case-insensitive, Windows env names), so no child can read or log them."""
     return {k: v for k, v in {**os.environ, **extra}.items() if k.upper() not in NTFY_ENV}
+
+
+def console_python():
+    """REBASELOG1: the program of every Python child: the console python.exe beside this interpreter. The conveyor's own
+    exe is a copy of pythonw.exe; below a GUI Python CREATE_NO_WINDOW hides nothing, so each git of a child opens a
+    window. No such file -> OSError (the caller's start fails and says so), never the GUI one."""
+    if os.name != "nt":
+        return sys.executable
+    twin = Path(sys.executable).with_name("python.exe")
+    if not twin.is_file():
+        raise FileNotFoundError(f"no console Python: {twin}")
+    return str(twin)
 
 
 def start_detached(args):
@@ -2392,6 +2460,7 @@ class Conveyor:
         self.memory = None  # (free GB, commit %) this pass, None unknown
         self.mem_hold = False
         self.mem_ok_since = self.mem_released = None  # memory hold hysteresis / throttle
+        self.mem_limits = self.mem_holders = None  # REBASELOG1: govern()'s (min free GB, max commit %) / one read per hold
         self.last_start = 0
         self.mem_unknown_logged = False
         self.idle = idle
@@ -5610,19 +5679,40 @@ class Conveyor:
 
     def hold(self):
         """PAUSE flag, usage guard, low disk, low memory or Claude Code version, an API outage
-        hold, or within MEM_RELEASE_S of a memory hold a start in the last MEM_GAP_S: nothing
-        new starts."""
+        hold, or within MEM_RELEASE_S of a memory hold a start in the last MEM_GAP_S (MEM_FAST_S
+        while memory is plainly free): nothing new starts."""
         return (self.base / "PAUSE").exists() or self.other_hold()
 
     def other_hold(self):
         """APIPAUSE1: every hold() reason except the PAUSE file."""
-        # ponytail: the one-per-10-min throttle runs for MEM_RELEASE_S after a release, not adaptive
         throttled = self.mem_released is not None and self.now() - self.mem_released < MEM_RELEASE_S \
-            and self.now() - self.last_start < MEM_GAP_S
+            and self.now() - self.last_start < (MEM_FAST_S if self.mem_clear() else MEM_GAP_S)
         return self.disk_hold() or self.usage_hold \
             or self.mem_hold or throttled or bool(self.pager_flag("outage")) or bool(self.pager_flag("auth")) \
             or self.cc_hold() or conveyor_api.cut_set() \
             or bool(self.pager_flag("uv_prune_run"))  # uv prune: nothing starts while it runs
+
+    def mem_clear(self):
+        """REBASELOG1: the newest reading is plainly free of both limits; no reading -> False."""
+        if self.memory is None or self.mem_limits is None:
+            return False
+        (free, commit), (min_free, max_commit) = self.memory, self.mem_limits
+        return commit <= max_commit - MEM_CLEAR_PCT and free >= min_free + MEM_MARGIN_GB
+
+    def mem_top(self):
+        """REBASELOG1: the biggest memory holders now, or "unreadable: <why>"; never raises, never longer than
+        MEM_HOLDERS_S (a read that hangs stays behind in its daemon thread)."""
+        box = ["unreadable: time limit"]
+
+        def read():
+            try:
+                box[0] = self.procs.holders()
+            except Exception as e:
+                box[0] = f"unreadable: {type(e).__name__}"
+        t = threading.Thread(target=read, daemon=True)
+        t.start()
+        t.join(MEM_HOLDERS_S)
+        return box[0]
 
     def api_only_pause(self):
         """APIPAUSE1 (Salih, 19 Dec): api_lane.json "run_while_paused" exactly true and PAUSE the ONLY
@@ -5806,8 +5896,10 @@ class Conveyor:
                 self.pager_flag("keep_ask", ws_keep)
         self.max_lanes = 0 if self.usage_hold else n
         self.codex_max, self.jules_max = p["codex_max"], p["jules_max"]  # usage_hold stops them via hold()
-        m = self.memory
+        m, self.mem_limits = self.memory, (p["min_free_mem_gb"], p["max_commit_pct"])
         if m is not None and (m[0] < p["min_free_mem_gb"] or m[1] > p["max_commit_pct"]):
+            if not self.mem_hold:
+                self.mem_holders = None  # a new hold: read them again
             self.mem_hold, self.mem_ok_since = True, None
         elif self.mem_hold:  # hysteresis: release at threshold + MEM_MARGIN_GB held MEM_OK_S
             if m is None or m[0] >= p["min_free_mem_gb"] + MEM_MARGIN_GB:
@@ -5828,7 +5920,12 @@ class Conveyor:
         if (self.pager_flag("pace_band") or ["full_burn", "full_burn", MAX_LANES]) \
                 != [p["mode"], band, self.max_lanes]:
             self.pager_flag("pace_band", [p["mode"], band, self.max_lanes])
-            self.event("pace", **self.pace)
+            nums = {}
+            if self.mem_hold:  # REBASELOG1: what the hold was about, in the event only
+                self.mem_holders = self.mem_holders or self.mem_top()
+                nums = {"free_gb": None if m is None else round(m[0], 1),
+                        "commit_pct": None if m is None else round(m[1], 1), "holders": self.mem_holders}
+            self.event("pace", **self.pace, **nums)
 
     # ---- presence modes (CONV6) ------------------------------------------
     def sense_presence(self, away_after_min):
@@ -7200,7 +7297,7 @@ class Conveyor:
                 try:
                     out.parent.mkdir(parents=True, exist_ok=True)
                     with open(out.parent / "usage.log", "wb") as log:
-                        proc = self.popen([sys.executable, str(script), str(out)], cwd=self.root, env=child_env(),
+                        proc = self.popen([console_python(), str(script), str(out)], cwd=self.root, env=child_env(),
                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                           stderr=log, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 except OSError as e:
@@ -7234,7 +7331,7 @@ class Conveyor:
                 return
             # N6SHADOWEVT1: stderr to a file truncated per run (no pipe, no deadlock); the child keeps its own handle
             with open(self.root / N6_STDERR, "wb") as err:
-                proc = self.popen([sys.executable, str(self.root / "scripts" / "n6_shadow_run.py")], cwd=self.root,
+                proc = self.popen([console_python(), str(self.root / "scripts" / "n6_shadow_run.py")], cwd=self.root,
                                   env=child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=err, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self.n6_proc = (proc, self.now())
@@ -7345,7 +7442,7 @@ class Conveyor:
             if self.mgr is not None and self.mgr.lease is not None:  # FIX F1a: yield so the tick
                 with contextlib.suppress(Exception):  # can take its slice lease; lease_round waits
                     self.mgr.release(self.now())
-            proc = self.popen([sys.executable, str(self.root / "scripts" / "n6_limited_run.py")], cwd=self.root,
+            proc = self.popen([console_python(), str(self.root / "scripts" / "n6_limited_run.py")], cwd=self.root,
                               env=child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self.n6_lim_proc = (proc, self.now())
@@ -7430,7 +7527,7 @@ class Conveyor:
                                  json.dumps(dict(state, date=day, starts=starts + 1, at=now))):
             return  # an unrecorded start could repeat past NIGHT_STARTS
         try:
-            proc = self.popen([sys.executable, str(self.root / "scripts" / "night_lessons_run.py")],
+            proc = self.popen([console_python(), str(self.root / "scripts" / "night_lessons_run.py")],
                               cwd=self.root, env=lane_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as e:
@@ -7500,7 +7597,7 @@ class Conveyor:
         if not self.write_atomic(path, json.dumps({"date": day, "at": now})):
             return  # an unrecorded start could repeat
         try:
-            proc = self.popen([sys.executable, str(script)],
+            proc = self.popen([console_python(), str(script)],
                               cwd=self.root, env=lane_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as e:
@@ -7528,7 +7625,8 @@ class Conveyor:
         if not (night_pid(pid) and night_born(born)) or now - (born / 1e7 - 11644473600) < NIGHT_KILL_S:
             return
         image = self.pid_image(pid)
-        if image and image.lower() != os.path.basename(sys.executable).lower():
+        # python.exe: console_python(); the conveyor's own name: a run started before REBASELOG1
+        if image and image.lower() not in ("python.exe", os.path.basename(sys.executable).lower()):
             image = ""  # another program's pid: never ours, so the record is cleared
         created = self.pid_created(pid) if image else None
         if image is None or (image and created is None):
@@ -7842,7 +7940,8 @@ class Conveyor:
 
     def rebase_take(self, m, om, done):
         """PASSBLOCK1: the ended run of member m on this main: green -> "rebase_auto", untested (time limit, no red
-        test) -> "rebase_auto_untested", both True on the replayed picks; skip -> "rebase_auto_skipped", False."""
+        test; or no test result) -> "rebase_auto_untested", both True on the replayed picks; skip ->
+        "rebase_auto_skipped", False."""
         src, key, why = str(m.get("src")), str(m.get("key")), None
         if done["state"] == "skip":
             why = done.get("why")
@@ -7854,7 +7953,8 @@ class Conveyor:
             except Exception as e:
                 why = f"{type(e).__name__}: {e}"
         if why or done["state"] == "skip":
-            self.event("rebase_auto_skipped", src=src, key=key, sha=m.get("sha"), main=om, why=str(why)[:300])
+            self.event("rebase_auto_skipped", src=src, key=key, sha=m.get("sha"), main=om,
+                       why=str(why)[:REBASE_WHY_MAX])
             return False
         old, m["picks"] = list(m["picks"]), done["new"]
         m.pop("untested", None)
@@ -7867,11 +7967,11 @@ class Conveyor:
     def rebase_spawn(self, src, key, om, new, wt, mods):
         """PASSBLOCK1: start the test run of a clean replay and return its record, already saved in autopilot.json.
         Raises on every failure, with nothing left running."""
-        now = self.now()
+        now, python = self.now(), console_python()
         log = self.rebase_log_path(src, om, now)
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "xb") as f:  # x: a new log has no old result beside it
-            proc = self.popen([sys.executable, "-I", "-c", REBASE_RUN_PY, f"{log}.rc", sys.executable,
+            proc = self.popen([python, "-I", "-c", REBASE_RUN_PY, f"{log}.rc", python,
                                str(wt / "scripts" / "test_parallel.py"), *(p[:-3].replace("/", ".") for p in mods)],
                               cwd=self.root, env=child_env(PYTHONUNBUFFERED="1"), stdin=subprocess.DEVNULL, stdout=f,
                               stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -7908,7 +8008,8 @@ class Conveyor:
     def rebase_tick(self, ap):
         """PASSBLOCK1: one look at the open test run, never a wait. An ended run (or one past its limit, ended here)
         leaves its outcome on its member as m["rebased"] and frees the slot; rebase_auto takes it. No process and no
-        result = skip, never a pass. OSError = not known now, the record stays open for the next pass."""
+        result = skip (untested when the log holds no test result either), never green. OSError = not known now, the
+        record stays open for the next pass."""
         pend = ap.get("rebase_wt")
         for name in list(pend) if isinstance(pend, dict) else ():
             self.rebase_wt_drop(ap, name)
@@ -7948,11 +8049,33 @@ class Conveyor:
                 if log is None:
                     return "skip", "time limit, run log unreadable"
                 if REBASE_RED_RE.search(log):
-                    return "skip", "tests red before the time limit"
+                    return "skip", ": ".join(["tests red before the time limit", *self.rebase_failed(log)])
                 return "untested", f"time limit {r['limit']:.0f} s, no red test"
+        log = self.rebase_log(r)
+        if log is None:
+            return "skip", "run log unreadable"
+        ran = REBASE_SUM_RE.search(log)
+        if ran and rc == 0:  # also after a rule D pass, which leaves FAIL lines
+            return "green", ""
+        failed = self.rebase_failed(log)
+        if failed:
+            return "skip", f"tests red rc={rc}: {failed[0]}"
+        if not ran:  # REBASELOG1: no test ran to its end and none is named: nothing is known against the member
+            return "untested", "no test result"
         if rc is None:
             return "skip", "the run ended without a result"
-        return ("green", "") if rc == 0 else ("skip", f"tests red rc={rc}")
+        return "skip", f"no clean result rc={rc}, no failing test named"
+
+    def rebase_failed(self, log):
+        """REBASELOG1: [the first REBASE_FAIL_N failing ids of a run log as one text], [] when it names none. A test
+        that passed alone (rule D) is not one; a unit's own label stands in only when no test is named at all."""
+        named = [next(g for g in x.groups() if g) for x in REBASE_FAIL_RE.finditer(log)]
+        passed = {x[1].removeprefix("tests.") for x in REBASE_PASS_RE.finditer(log)}
+        ids = {}  # a trace says tests.test_a.T.test_x, the lines of rule D say test_a.T.test_x: one test, first form kept
+        for x in named or [x[1] for x in REBASE_UNIT_RE.finditer(log)]:
+            if x.removeprefix("tests.") not in passed:
+                ids.setdefault(x.removeprefix("tests."), x[:REBASE_ID_MAX])
+        return [", ".join(list(ids.values())[:REBASE_FAIL_N])] if ids else []
 
     def run_alive(self, r):
         """The process that was started, not another one with its pid."""
@@ -8099,6 +8222,14 @@ class Conveyor:
         self.chain_pending.append(dict(src=src, step="REBASE", id=nid, sha=m.get("sha"), main=om))
         return "rebase_queued"
 
+    def train_held(self, keys):
+        """REBASELOG1: say which members are held once per change of that list; the pager keeps it over a restart."""
+        told = sorted(map(str, keys))  # the order of the ready list is no change
+        if (self.pager_flag("train_held") or []) != told:
+            self.pager_flag("train_held", told)  # first: an event that cannot be written is not tried on every pass
+            if keys:
+                self.event("train_held", keys=keys)
+
     def chain_train(self, lanes, ap, ids):
         """TRAIN1 (architecture v2.3 11.1-11.3): the ready set (chain INTs whose reviews passed) lands in
         ONE train INT: oldest first, <= train_max(), pairwise disjoint files, base = origin/main, manifest
@@ -8123,6 +8254,7 @@ class Conveyor:
                 if isinstance(lane, dict):
                     self.pin_ok(p["lane"], lane)
         if not ready and not open_:
+            self.train_held([])
             return
         rc, om = self.cmd(["git", "rev-parse", "--verify", "refs/remotes/origin/main"])
         om = om.strip()
@@ -8177,8 +8309,7 @@ class Conveyor:
         # (not removed, rebased or blamed) instead of boarding a train key 1 can never open
         orig, hold = ready, [m for m in ready if m.get("held") is True
                              or (m.get("tier") == "T2" and m.get("approved") is False)]
-        if hold:
-            self.event("train_held", keys=[m.get("key") for m in hold])
+        self.train_held([m.get("key") for m in hold])
         ready = [m for m in ready if not any(m is h for h in hold)]
         ready = [m for m in ready if not all(self.is_ancestor(p, om) for p in m["picks"])]
         slices = {s.get("id"): s for s in self.load_backlog()[0] if isinstance(s, dict)}

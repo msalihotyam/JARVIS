@@ -617,7 +617,8 @@ def _settle(root: Path | str, n6: Path, ports: Ports, why: _Why) -> list[str]:
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=60,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def _verify(sha: str) -> str | None:

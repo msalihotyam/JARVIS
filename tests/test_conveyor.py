@@ -13,6 +13,7 @@ import subprocess
 import sys
 import types
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -94,6 +95,15 @@ class FakeProcs:
         self.set = []  # (pid, class) calls
         self.fail = set()  # pids whose set_priority raises
         self.tree_error = None
+        self.top = [{"exe": "WindowsTerminal.exe", "gb": 60.2, "n": 1}]
+        self.asked = 0  # holders() calls
+        self.holders_error = None
+
+    def holders(self):
+        self.asked += 1
+        if self.holders_error:
+            raise self.holders_error
+        return self.top
 
     def tree(self):
         if self.tree_error:
@@ -2697,7 +2707,209 @@ class TestConvCap(Base):
                 self.assertEqual([c.args[0] for c in self.c.start_codex.call_args_list], [] if claude else ["AU1"])
 
 
+class TestConsolePython(Base):
+    """REBASELOG1: every Python child of the conveyor is the console python.exe, also when the conveyor itself runs
+    as its GUI copy; without a console Python the start is refused and said."""
+    NIGHT = conveyor.datetime(2026, 12, 23, 23, 0, tzinfo=conveyor.timezone.utc).timestamp()
+
+    def gui(self, twin):
+        """sys.executable = a GUI exe in a fresh folder, with or without a python.exe beside it."""
+        d = Path(tempfile.mkdtemp(dir=self.root))
+        (d / "JARVIS-Konveyor.exe").write_bytes(b"")
+        if twin:
+            (d / "python.exe").write_bytes(b"")
+        return d, mock.patch.object(conveyor.sys, "executable", str(d / "JARVIS-Konveyor.exe"))
+
+    def start_all(self):
+        """Every start site but rebase_spawn (its own test is in tests.test_conveyor_rebasegate)."""
+        from tests.test_n6_limited_run import write_signed
+        self.t = self.NIGHT
+        self.c.free_gb = 100.0
+        scripts, n6 = self.root / "scripts", self.root / "build" / "n6"
+        for d in (scripts, n6, self.base):
+            d.mkdir(parents=True, exist_ok=True)
+        for name in ("usage_ledger.py", "night_review_run.py"):
+            (scripts / name).write_text("", encoding="utf-8")
+        (n6 / "SHADOW_ON").write_text("", encoding="utf-8")
+        write_signed(n6)
+        self.c.usage_ledger(force=True)
+        self.c.n6_due = True
+        self.c.n6_shadow()
+        self.c.n6_limited()
+        self.c.night_tick()
+        self.c.night_proc = None
+        day = conveyor.datetime.fromtimestamp(self.t, conveyor.timezone.utc).strftime("%Y-%m-%d")
+        (self.base / "night_run.json").write_text(json.dumps({"date": day, "starts": 1, "at": self.t, "done": day}),
+                                                  encoding="utf-8")
+        self.c.night_review(self.t)
+
+    def test_every_child_of_the_conveyor_is_a_console_python(self):
+        d, patched = self.gui(twin=True)
+        with patched:
+            self.start_all()
+        want = str(d / ("python.exe" if os.name == "nt" else "JARVIS-Konveyor.exe"))
+        self.assertEqual([(p.argv[0], Path(p.argv[1]).name) for p in self.ledger_procs],
+                         [(want, n) for n in ("usage_ledger.py", "n6_shadow_run.py", "n6_limited_run.py",
+                                              "night_lessons_run.py", "night_review_run.py")])
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self.assertEqual({p.kw.get("creationflags") for p in self.ledger_procs}, {flag})
+
+    def test_neg_missing_console_python_is_refused_with_an_event(self):
+        if os.name != "nt":  # no GUI Python elsewhere: the interpreter itself is right
+            self.assertEqual(conveyor.console_python(), sys.executable)
+            return
+        _, patched = self.gui(twin=False)
+        with patched:
+            with self.assertRaisesRegex(FileNotFoundError, "no console Python"):
+                conveyor.console_python()
+            self.start_all()
+        self.assertEqual(self.ledger_procs, [])
+        said = [(e["event"], str(e.get("error") or e.get("message"))) for e in self.events()]
+        self.assertEqual([n for n, why in said if "FileNotFoundError" in why],
+                         ["error", "n6_shadow", "n6_limited", "night_run", "night_review"])
+
+
 class TestMemoryGuard(Base):
+    # ---- REBASELOG1: the brake after a hold follows the memory ------------
+    def after_hold(self, memory):
+        """A hold that ended, A started at self.t, B waiting; the next reading is `memory`."""
+        self.memory = (1.0, 95.0)
+        self.drop("a.md", HDR.format("A") + "x")
+        self.c.pass_once()
+        self.memory = (32.0, 50.0)
+        self.c.pass_once()
+        self.t += conveyor.MEM_OK_S
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        self.drop("b.md", HDR.format("B") + "x")
+        self.memory = memory
+
+    def started_after(self, memory, seconds):
+        self.tearDown()
+        self.setUp()
+        self.after_hold(memory)
+        self.t += seconds
+        self.c.pass_once()
+        self.assertIsNotNone(self.c.mem_released)
+        return "B" in self.fake.bg_names()
+
+    def test_after_a_memory_hold_free_memory_starts_one_lane_a_minute(self):
+        free = (3.0 + conveyor.MEM_MARGIN_GB, 90.0 - conveyor.MEM_CLEAR_PCT)  # exactly on both margins
+        self.assertFalse(self.started_after(free, conveyor.MEM_FAST_S - 1))
+        self.assertTrue(self.started_after(free, conveyor.MEM_FAST_S))
+        self.drop("c.md", HDR.format("C") + "x")
+        self.t += conveyor.MEM_FAST_S - 1
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A", "B"])  # one a minute, not all at once
+        self.t += 1
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A", "B", "C"])
+
+    def test_neg_near_the_limit_keeps_the_ten_minutes(self):
+        for near in ((32.0, 85.1), (4.4, 50.0)):  # too close to the commit limit; too little free memory
+            with self.subTest(memory=near):
+                self.assertFalse(self.started_after(near, conveyor.MEM_FAST_S))
+                self.assertFalse(self.started_after(near, conveyor.MEM_GAP_S - 1))
+                self.assertTrue(self.started_after(near, conveyor.MEM_GAP_S))
+
+    def test_neg_no_reading_keeps_the_ten_minutes(self):
+        self.assertFalse(self.started_after(None, conveyor.MEM_FAST_S))
+        self.c.mem_limits = None  # no pace read yet either
+        self.c.memory = (32.0, 50.0)
+        self.assertFalse(self.c.mem_clear())
+        self.assertTrue(self.started_after(None, conveyor.MEM_GAP_S))
+
+    def hold_events(self):
+        return [e for e in self.events() if e["event"] == "pace" and e["band"] == "memory hold"]
+
+    def test_memory_hold_event_has_the_numbers(self):
+        self.memory = (2.94, 91.26)
+        self.c.pass_once()
+        self.c.pass_once()
+        self.assertEqual([(e["free_gb"], e["commit_pct"]) for e in self.hold_events()], [(2.9, 91.3)])
+
+    def test_memory_hold_event_names_the_biggest_holders(self):
+        self.memory = (32.0, 50.0)
+        self.c.pass_once()
+        self.assertEqual(self.procs.asked, 0)  # nothing is read without a hold
+        self.memory = (2.0, 95.0)
+        for _ in range(3):
+            self.c.pass_once()
+        self.assertEqual([e["holders"] for e in self.hold_events()], [self.procs.top])
+        self.assertEqual(self.procs.asked, 1)
+        self.assertTrue(all("holders" not in e for e in self.events() if e["event"] == "pace"
+                            and e["band"] != "memory hold"))
+        self.memory = (32.0, 50.0)
+        self.c.pass_once()
+        self.t += conveyor.MEM_OK_S
+        self.c.pass_once()
+        self.memory = (2.0, 95.0)  # a second hold is read again
+        self.c.pass_once()
+        self.assertEqual((self.procs.asked, len(self.hold_events())), (2, 2))
+        f = self.c.base / "pace.json"  # another lane limit inside the hold: a second event, no second read
+        f.write_text(json.dumps({**json.loads(f.read_text(encoding="utf-8")), "max_lanes": 2}), encoding="utf-8")
+        self.c.pass_once()
+        self.assertEqual((self.procs.asked, len(self.hold_events())), (2, 3))
+
+    def test_holders_adds_up_one_name_and_skips_what_it_cannot_read(self):
+        gb = 2 ** 30
+        size = {1: 60 * gb, 2: 3 * gb, 3: 4 * gb, 4: 5 * gb, 5: 2 * gb}
+        names = {1: "WindowsTerminal.exe", 2: "claude.exe", 3: "claude.exe", 4: "chrome.exe", 5: "x.exe", 6: "gone.exe"}
+
+        def committed(pid):
+            if pid not in size:
+                raise OSError("denied")
+            return size[pid]
+        fake = types.SimpleNamespace(tree=lambda: {p: (0, n) for p, n in names.items()}, committed=committed)
+        self.assertEqual(conveyor.WinProcs.holders(fake),
+                         [{"exe": "WindowsTerminal.exe", "gb": 60.0, "n": 1}, {"exe": "claude.exe", "gb": 7.0, "n": 2},
+                          {"exe": "chrome.exe", "gb": 5.0, "n": 1}])
+        size.clear()
+        with self.assertRaisesRegex(OSError, "no process could be read"):
+            conveyor.WinProcs.holders(fake)
+
+    def test_neg_memory_of_a_process_that_cannot_be_read_is_an_error(self):
+        procs = conveyor.real_procs()
+        if procs is None:
+            self.assertNotEqual(os.name, "nt")
+            return
+        closed = []
+        k = types.SimpleNamespace(K32GetProcessMemoryInfo=lambda *a: 0, CloseHandle=closed.append)
+        with mock.patch.object(procs, "k", k), mock.patch.object(procs, "_open", lambda *a: 7):
+            with self.assertRaisesRegex(OSError, "K32GetProcessMemoryInfo 41"):
+                procs.committed(41)
+        self.assertEqual(closed, [7])  # the handle does not stay open
+
+    def test_real_holders_of_this_machine(self):
+        procs = conveyor.real_procs()
+        if procs is None:  # off Windows: mem_top says "unreadable"
+            self.assertNotEqual(os.name, "nt")
+            return
+        self.assertGreater(procs.committed(os.getpid()), 2 ** 20)
+        top = procs.holders()
+        self.assertEqual(len(top), conveyor.MEM_HOLDERS_N)
+        for row in top:
+            self.assertEqual(set(row), {"exe", "gb", "n"})
+            self.assertNotRegex(row["exe"], r"[\\/]")  # a name, no path
+        self.assertEqual(top, sorted(top, key=lambda r: -r["gb"]))
+
+    def test_neg_unreadable_holders_do_not_stop_the_pass(self):
+        self.memory = (2.0, 95.0)
+        self.procs.holders_error = OSError("denied")
+        self.c.pass_once()
+        self.assertEqual([e["holders"] for e in self.hold_events()], ["unreadable: OSError"])
+        self.assertTrue(self.status()["memory_hold"])
+        self.tearDown()
+        self.setUp()
+        self.memory = (2.0, 95.0)
+        never = threading.Event()
+        self.addCleanup(never.set)
+        self.procs.holders = never.wait  # a read that hangs
+        with mock.patch.object(conveyor, "MEM_HOLDERS_S", 0.05):
+            self.c.pass_once()
+        self.assertEqual([e["holders"] for e in self.hold_events()], ["unreadable: time limit"])
+        self.assertTrue(self.status()["memory_hold"])
+
     def test_low_free_memory_holds_and_releases(self):
         self.memory = (2.9, 50.0)
         self.drop("a.md", HDR.format("A") + "x")
@@ -10189,6 +10401,7 @@ class TestConvHeal(AutopilotBase):
         self.c.pass_once()
         self.c.pass_once()
         self.assertIn("A", self.fake.bg_names())
+        self.memory = (4.5, 86.0)  # REBASELOG1: near the commit limit the ten minutes stay
         self.lane("B", age=500)
         self.t += 60
         self.c.pass_once()
@@ -16637,17 +16850,33 @@ class TestTrainHold(TestChain):
         self.assertEqual(board(held), board([]))
         self.assertEqual([k.split("@")[0] for k in board([])[0]], ["B", "D"])
 
-    def test_one_train_held_event_per_pass_with_keys(self):
+    def test_one_train_held_event_per_change_with_keys(self):
         a = self.mem("A", 1, ["scripts/a.py"], 1, held=True)
         h = self.mem("H", 2, ["scripts/h.py"], 2, tier="T2", approved=False)
         b = self.mem("B", 3, ["scripts/b.py"], 3)
         ap = self.train({"train_ready": [a, h, b]})
         self.assertEqual(self.held_events(), [[a["key"], h["key"]]])
-        self.train({"train_ready": [a, h]})  # a second pass: one more event
-        self.assertEqual(self.held_events(), [[a["key"], h["key"]]] * 2)
+        self.train({"train_ready": [a, h]})  # a second pass, the same keys: nothing new
+        self.assertEqual(self.held_events(), [[a["key"], h["key"]]])
         self.train({"train_ready": [self.mem("C", 4, ["scripts/c.py"], 4)]})  # none held: no event
-        self.assertEqual(len(self.held_events()), 2)
+        self.assertEqual(len(self.held_events()), 1)
         self.assertEqual(self.manifest(ap["train_open"]["id"])["held"], [a["key"], h["key"]])
+
+    def test_train_held_is_said_once_per_change(self):
+        a = self.mem("A", 1, ["scripts/a.py"], 1, held=True)
+        h = self.mem("H", 2, ["scripts/h.py"], 2, tier="T2", approved=False)
+        both = [a["key"], h["key"]]
+        for _ in range(3):
+            self.train({"train_ready": [a, h]})
+        self.train({"train_ready": [h, a]})  # another order is no change
+        self.assertEqual(self.held_events(), [both])
+        self.train({"train_ready": [a]})
+        self.train({"train_ready": [a]})
+        self.assertEqual(self.held_events(), [both, [a["key"]]])
+        self.train({"train_ready": []})  # emptied: no event of its own
+        self.assertEqual(self.held_events(), [both, [a["key"]]])
+        self.train({"train_ready": [a]})  # held again: said again
+        self.assertEqual(self.held_events(), [both, [a["key"]], [a["key"]]])
 
     def test_all_held_no_train_no_int_slice(self):
         ready = [self.mem("A", 1, ["scripts/a.py"], 1, held=True),

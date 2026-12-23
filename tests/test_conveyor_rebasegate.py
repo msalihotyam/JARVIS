@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -310,6 +311,13 @@ class FakeProcs:
         return True
 
 
+# what test_parallel.py prints for a green and for a red run
+GREEN = "Ran 4 tests in 0.1s wall (skipped=0, failures=0, errors=0)"
+GREEN_LOG = f"1 modules, 4 tests discovered\n\n{GREEN}\nOK\n"
+RED_ID = "tests.test_mod_a.T.test_x"
+RED_LOG = f"FAIL: test_x ({RED_ID})\n\nRan 4 tests in 0.1s wall (skipped=0, failures=1, errors=0)\nFAILED\n"
+
+
 class TestRebaseAuto(TestRebaseGate):
     """STACKAUTO1: before an RB lane, a model-free replay of the picks onto origin/main in a temp worktree."""
 
@@ -349,7 +357,7 @@ class TestRebaseAuto(TestRebaseGate):
         pid, self.procs.live[self.pid] = self.pid, 7000 + self.pid
         text = self.log_text
         if text is None:
-            text = "FAILED (failures=1)\n" if self.test_rc else "Ran 4 tests in 0.1s\n\nOK\n"
+            text = RED_LOG if self.test_rc else GREEN_LOG
         k["stdout"].write(text.encode())
         if not self.hold:
             Path(argv[4]).write_text(str(self.test_rc))
@@ -404,7 +412,7 @@ class TestRebaseAuto(TestRebaseGate):
     def test_neg_red_tests_fall_back(self):
         self.test_rc = 1
         ap = self.train(self.stale())
-        self.assert_skipped(ap, "tests red rc=1")
+        self.assert_skipped(ap, "tests red rc=1: " + RED_ID)
         self.assertFalse([a for a in self.calls if a[:2] == ["git", "branch"]])
         run = self.runs[0][0][5:]
         self.assertEqual(run[0], sys.executable)
@@ -496,7 +504,7 @@ class TestRebaseAuto(TestRebaseGate):
         self.assertEqual((m["key"], m["sha"], m["picks"]), ("A@" + OLD, OLD, [NEW]))
         ev = self.kinds("rebase_auto")
         self.assertEqual([(e["key"], e["old"], e["new"], e["main"], e["tests"]) for e in ev],
-                         [("A@" + OLD, [OLD], [NEW], ORIGIN, "Ran 4 tests in 0.1s")])
+                         [("A@" + OLD, [OLD], [NEW], ORIGIN, GREEN)])
         self.assertNotIn("ARB", self.backlog_ids())
         self.assertEqual(self.kinds("rebase_queued") + self.kinds("rebase_auto_skipped"), [])
         self.assertIn(["git", "branch", f"rebase-auto/A-{ORIGIN[:12]}", NEW], self.calls)
@@ -519,6 +527,8 @@ class TestRebaseRun(TestRebaseAuto):
     def end(self, rc=0):
         """The held run ends by itself with this exit code."""
         self.hold = False
+        if rc:
+            Path(self.runs[-1][0][4][:-3]).write_text(RED_LOG)
         Path(self.runs[-1][0][4]).write_text(str(rc))
         self.procs.live.clear()
 
@@ -569,7 +579,7 @@ class TestRebaseRun(TestRebaseAuto):
         ap = self.open_run()
         self.end(1)
         self.one(ap)
-        self.assert_skipped(ap, "tests red rc=1")
+        self.assert_skipped(ap, "tests red rc=1: " + RED_ID)
         self.assertNotIn("rebase_run", ap)
         self.assertEqual(self.removes(), [["git", "worktree", "remove", "--force", self.wt]])
 
@@ -581,7 +591,7 @@ class TestRebaseRun(TestRebaseAuto):
         m = self.mine(ap)
         self.assertEqual((m["key"], m["sha"], m["picks"], "untested" in m), (self.KEY, OLD, [NEW], False))
         self.assertEqual([(e["key"], e["old"], e["new"], e["main"], e["tests"]) for e in self.kinds("rebase_auto")],
-                         [(self.KEY, [OLD], [NEW], ORIGIN, "Ran 4 tests in 0.1s")])
+                         [(self.KEY, [OLD], [NEW], ORIGIN, GREEN)])
         self.assertIn(["git", "branch", f"rebase-auto/A-{ORIGIN[:12]}", NEW], self.calls)
         self.assertEqual(self.kinds("rebase_queued") + self.kinds("rebase_auto_skipped")
                          + self.kinds("rebase_auto_untested"), [])
@@ -773,16 +783,21 @@ class TestRebaseRun(TestRebaseAuto):
         return ap
 
     def test_neg_red_test_before_the_limit_is_a_skip(self):
-        for line in ("FAIL: test_x (tests.test_a.T.test_x)", "ERROR: test_x (tests.test_a.T)", "PROBLEM: no tests",
-                     "===== FAILED tests.test_a", "tests.test_a.T.test_x: FAIL alone",
-                     "TIMEOUT: test_a.T after 120s; last test line: none",
-                     "kayıt eskidi: test_b: 1.0s -> 9.0sTIMEOUT: test_a.T after 120s; last test line: none", "NOT ACCOUNTED: test_a: ran 1 of 2",
-                     "MISMATCH: the units differ from the discovered set (1 vs 2)", "TRIPWIRE: data/jarvis.db* changed"):
+        for line, named in (
+                ("FAIL: test_x (tests.test_a.T.test_x)", ": tests.test_a.T.test_x"),
+                ("ERROR: test_x (tests.test_a.T)", ": tests.test_a.T"), ("PROBLEM: no tests", ""),
+                ("===== FAILED tests.test_a", ""), ("===== FAILED: test_a.T (exit 1) python", ": test_a.T"),
+                ("tests.test_a.T.test_x: FAIL alone", ": tests.test_a.T.test_x"),
+                ("TIMEOUT: test_a.T after 120s; last test line: none", ": test_a.T"),
+                ("kayıt eskidi: test_b: 1.0s -> 9.0sTIMEOUT: test_a.T after 120s; last test line: none", ": test_a.T"),
+                ("NOT ACCOUNTED: test_a: ran 1 of 2", ""),
+                ("MISMATCH: the units differ from the discovered set (1 vs 2)", ""),
+                ("TRIPWIRE: data/jarvis.db* changed", "")):
             with self.subTest(line=line):
                 self.tearDown()
                 self.setUp()
                 self.log_text = f"start\r\n{line}\r\n"
-                self.assert_skipped(self.past_limit(self.open_run()), "tests red before the time limit")
+                self.assert_skipped(self.past_limit(self.open_run()), "tests red before the time limit" + named)
 
     def test_lines_of_a_run_with_no_red_test_still_ride_untested(self):
         self.log_text = ("9 modules, 40 tests discovered\r\nwaiting for a free test worker token (machine budget 4)\r\n"
@@ -820,7 +835,7 @@ class TestRebaseRun(TestRebaseAuto):
                 Path(ap["rebase_run"]["log"] + ".rc").write_bytes(raw)
                 self.procs.live.clear()
                 self.one(ap)
-                self.assert_skipped(ap, "tests red rc=unreadable")
+                self.assert_skipped(ap, "no clean result rc=unreadable, no failing test named")
 
     def test_locked_exit_code_file_is_read_again_then_a_skip(self):
         ap = self.open_run()
@@ -829,7 +844,120 @@ class TestRebaseRun(TestRebaseAuto):
         with self.assertRaises(OSError):
             self.c.rebase_tick(ap)
         self.assertIn("rebase_run", ap)
-        self.assert_skipped(self.past_limit(ap), "tests red rc=unreadable")
+        self.assert_skipped(self.past_limit(ap), "no clean result rc=unreadable, no failing test named")
+
+    # ---- REBASELOG1: what an ended run says -------------------------------
+    def ended(self, log, rc):
+        """One pass over a run that ended with this log (bytes, None = no file) and this exit code (None = none)."""
+        self.tearDown()
+        self.setUp()
+        ap = self.open_run()
+        path = Path(ap["rebase_run"]["log"])
+        os.remove(path)
+        if log is not None:
+            path.write_bytes(log)
+        if rc is not None:
+            Path(f"{path}.rc").write_text(str(rc))
+        self.procs.live.clear()
+        self.hold = False
+        self.one(ap)
+        return ap
+
+    def test_neg_empty_log_is_untested_not_red(self):
+        for log, rc in ((b"", 1), (b"", 0), (b"", None), (b"no job object\r\n", 1), (b"no job object\r\n", None),
+                        (b"Traceback (most recent call last):\r\nImportError: x\r\n", 1), (b"\x00\xff\xfe", 1),
+                        (b"2 modules, 4 tests discovered\r\n", 3221225786), (b"Ran 4 tests in 0.1s\n\nOK\n", 0)):
+            with self.subTest(log=log, rc=rc):
+                ap = self.ended(log, rc)
+                self.assertEqual(self.kinds("rebase_auto_skipped") + self.kinds("rebase_auto"), [])
+                self.assertEqual([(e["key"], e["tests"]) for e in self.kinds("rebase_auto_untested")],
+                                 [(self.KEY, "no test result")])
+                self.assertTrue(self.mine(ap)["untested"])
+                self.assertEqual(self.kinds("rebase_queued"), [])  # no RB lane
+
+    def test_neg_log_of_an_ended_run_that_cannot_be_read_is_a_skip(self):
+        self.assert_skipped(self.ended(None, 0), "run log unreadable")
+        with mock.patch.object(conveyor, "REBASE_LOG_MAX", len(GREEN_LOG) - 1):
+            self.assert_skipped(self.ended(GREEN_LOG.encode(), 0), "run log unreadable")
+
+    def test_neg_summary_without_a_clean_exit_is_no_pass(self):
+        for rc, why in ((1, "no clean result rc=1, no failing test named"), (None, "the run ended without a result")):
+            with self.subTest(rc=rc):
+                self.assert_skipped(self.ended(GREEN_LOG.encode(), rc), why)
+
+    def test_neg_named_failure_is_red_and_in_the_event(self):
+        ids = [f"tests.test_mod_a.T.test_{i}" for i in range(7)]
+        log = "".join(f"{'ERROR' if i % 2 else 'FAIL'}: test_{i} ({x})\r\n" for i, x in enumerate(ids))
+        for text in (log, log + log, log + RED_LOG.replace("FAIL: ", "x ")):  # also without a summary, each id once
+            with self.subTest(text=text[-40:]):
+                self.assert_skipped(self.ended(text.encode(), 1), "tests red rc=1: " + ", ".join(ids[:5]))
+
+    def test_neg_long_failing_ids_are_cut_in_the_event(self):
+        log = "".join(f"FAIL: test_x (tests.test_{i}{'a' * 300}.T.test_x)\n" for i in range(9))
+        self.ended(log.encode(), 1)
+        why = self.whys()[0].removeprefix("tests red rc=1: ").split(", ")
+        self.assertEqual([len(x) for x in why], [conveyor.REBASE_ID_MAX] * conveyor.REBASE_FAIL_N)
+
+    def test_red_run_names_only_what_also_failed_alone(self):
+        """Lines as test_parallel.py's rule D prints them: no "tests." there, one there in the trace."""
+        log = ("===== FAILED: test_mod_a.T (exit 1) python -m unittest\n"
+               "FAIL: test_load (tests.test_mod_a.T.test_load)\nFAIL: test_x (tests.test_mod_a.T.test_x)\n"
+               "  test_mod_a.T.test_load: PASS alone (first run failed)\n"
+               "  test_mod_a.T.test_x: FAIL alone (first run failed)\n"
+               "Ran 4 tests in 0.1s wall (skipped=0, failures=2, errors=0)\nFAILED\n")
+        self.assert_skipped(self.ended(log.encode(), 1), "tests red rc=1: tests.test_mod_a.T.test_x")
+        log = "===== FAILED: test_mod_a.T (exit 1) python -m unittest\ncrash\n" + GREEN_LOG  # no trace: the unit
+        self.assert_skipped(self.ended(log.encode(), 1), "tests red rc=1: test_mod_a.T")
+
+    def real_run(self, body, gui_runner):
+        """The conveyor's own start line, run by a Python without a console (as JARVIS-Konveyor.exe is one), on a
+        worktree with two tiny modules. gui_runner: the runner itself has no console Python either."""
+        for sub in ("scripts", "tests"):
+            os.makedirs(os.path.join(self.wt, sub))
+        shutil.copy(conveyor.ROOT / "scripts" / "test_parallel.py", os.path.join(self.wt, "scripts"))
+        Path(self.wt, "tests", "__init__.py").write_text("")
+        for mod, line in (("a", body), ("b", "pass")):
+            Path(self.wt, "tests", f"test_mod_{mod}.py").write_text(
+                f"import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        {line}\n")
+        gui = Path(sys.executable).with_name("pythonw.exe")
+        flags = 0 if gui.exists() else 0x8  # DETACHED_PROCESS: no console for a console Python
+        gui = str(gui) if gui.exists() else sys.executable
+        start = ("import subprocess, sys\nwith open(sys.argv[5][:-3], 'ab') as f:\n"
+                 "    subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,\n"
+                 "                    creationflags=0x08000000)\n")
+
+        def popen(argv, **k):
+            self.runs.append((argv, k))
+            env = {n: v for n, v in k["env"].items() if n not in ("CI", "JARVIS_DB_TRIPWIRE")}
+            subprocess.run([gui, "-c", start, gui if gui_runner else argv[0], *argv[1:]], cwd=self.wt, env=env,
+                           stdin=subprocess.DEVNULL, creationflags=flags, timeout=300)
+            return types.SimpleNamespace(pid=4001, kill=lambda: None)
+        self.c.popen = popen
+        with mock.patch.object(self.procs, "created", lambda pid: 11001):
+            ap = self.train(self.stale())
+        rc = Path(self.runs[0][0][4])
+        return ap, rc.read_text(), Path(str(rc)[:-3]).read_text("utf-8")
+
+    def test_runner_output_reaches_the_log_without_a_console(self):
+        for gui in (False, True):
+            with self.subTest(gui_runner=gui):
+                self.tearDown()
+                self.setUp()
+                ap, rc, log = self.real_run("print('TINY-LINE'); self.fail('TINY-FAIL')", gui)
+                self.assertEqual(rc, "1", log[-300:])
+                for text in ("TINY-LINE", "TINY-FAIL", f"FAIL: test_x ({RED_ID})"):
+                    self.assertIn(text, log)
+                self.assert_skipped(ap, "tests red rc=1: " + RED_ID)
+
+    def test_green_run_without_a_console_rides(self):
+        for gui in (False, True):
+            with self.subTest(gui_runner=gui):
+                self.tearDown()
+                self.setUp()
+                ap, rc, log = self.real_run("print('TINY-LINE')", gui)
+                self.assertEqual(rc, "0", log[-300:])
+                self.assertRegex(self.kinds("rebase_auto")[0]["tests"], r"^Ran 2 tests in [\d.]+s wall \(")
+                self.assertEqual(ap["train_open"]["members"], [self.KEY])
 
     # ---- what must be on disk before a run counts -------------------------
     def inside(self, caller, name, value):
@@ -850,6 +978,27 @@ class TestRebaseRun(TestRebaseAuto):
                 self.assertEqual((len(self.runs), self.killed, "rebase_run" in ap), (1, [4001], False))
                 self.assertEqual(self.whys(), [why])
                 self.assertEqual(self.removes(), [["git", "worktree", "remove", "--force", self.wt]])
+
+    def test_neg_missing_console_python_starts_no_rebase_run(self):
+        """REBASELOG1 item 0: both interpreters of the run are the console python.exe, or nothing starts."""
+        for twin in (True, False):
+            with self.subTest(twin=twin), tempfile.TemporaryDirectory() as d:
+                self.tearDown()
+                self.setUp()
+                self.hold = True
+                gui, console = Path(d) / "JARVIS-Konveyor.exe", Path(d) / "python.exe"
+                gui.write_bytes(b"")
+                if twin:
+                    console.write_bytes(b"")
+                ap = self.stale()
+                with mock.patch.object(tc.conveyor.sys, "executable", str(gui)):
+                    self.c.chain_train({}, ap, set())
+                if twin:
+                    self.assertEqual([(a[0], a[5]) for a, _ in self.runs], [(str(console), str(console))])
+                    self.assertEqual(self.whys(), [])
+                else:
+                    self.assertEqual((self.runs, "rebase_run" in ap), ([], False))
+                    self.assertEqual(self.whys(), [f"FileNotFoundError: no console Python: {console}"])
 
     def test_neg_no_run_without_a_saved_tried_mark(self):
         for name, value, why in (("auto_state", None, "OSError: autopilot.json unreadable"),
