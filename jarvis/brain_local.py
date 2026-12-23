@@ -3,12 +3,14 @@
 answer() gives the reply text, or None: the turn then goes to the brain as today. None is always the safe result, so
 a phrase is answered only when it stands in the closed list below AND router_tr gives it the same L0 intent. A phrase
 that can point back into the talk ("hangi gün", "tarih ne", "saati söyler misin", "peki saat kaç") or can carry a
-consent ("tamam teşekkürler") is left out on purpose. The raw text is checked first: normalize drops a flag or a
-currency sign, and with it the question. Pure: no I/O, no clock read, no log; nothing raises.
+consent ("tamam teşekkürler") is left out on purpose. The raw text is checked first and the spelling is compared as
+written: router_tr.normalize drops a flag, a currency sign, accents and apostrophes, and with them the difference
+between "saat kaç oldu" and "saat kaç öldü". Pure: no I/O, no clock read, no log; nothing raises.
 """
 from __future__ import annotations
 
 import math
+import unicodedata
 from datetime import datetime, timedelta
 
 from jarvis import router_tr
@@ -29,31 +31,35 @@ _PLAIN = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567
 # What may end a greeting or thanks besides: smiling faces, a waving hand, folded hands, a red heart.
 _FRIENDLY = "\U0001f600\U0001f601\U0001f603\U0001f604\U0001f60a\U0001f642\U0001f917\u263a\U0001f44b\U0001f64f\u2764"
 
-# Everything below is in router_tr.normalize form. A filler is skipped only beside a time or date question: beside
-# thanks or a greeting it can be a question of its own ("Teşekkürler. Şimdi?").
-_FILLER = frozenset({"jarvis", "hey", "lutfen", "acaba", "simdi", "bana"})
+_ENDS = "'\u2019.,!?:;-"  # dropped at the two ends of a word, never inside it
+
+# Everything below is in its right Turkish spelling, lower case; _FORMS adds the plain ASCII spelling. A filler is
+# skipped only beside a time or date question: beside thanks or a greeting it can be a question of its own
+# ("Teşekkürler. Şimdi?"). "jarvıs" is what the Turkish lower case makes of "JARVIS".
+_NAMES = ("jarvis", "jarvıs")
+_FILLER = (*_NAMES, "hey", "lütfen", "acaba", "şimdi", "bana")
 _ASKED = {
-    _TIME: ("saat kac", "saat kactir", "saat kac oldu", "saat kac olmus", "su an saat kac", "suan saat kac",
-            "saat su an kac", "tam olarak saat kac"),
-    _DATE: ("bugun gunlerden ne", "gunlerden ne", "bugunun tarihi ne", "bugunun tarihi nedir", "bugun ayin kaci",
-            "bugun hangi gun", "bugun ne gun", "hangi gundeyiz", "ayin kacindayiz", "bugun ayin kacindayiz",
-            "haftanin hangi gunundeyiz"),
+    _TIME: ("saat kaç", "saat kaçtır", "saat kaç oldu", "saat kaç olmuş", "şu an saat kaç", "şuan saat kaç",
+            "saat şu an kaç", "tam olarak saat kaç"),
+    _DATE: ("bugün günlerden ne", "günlerden ne", "bugünün tarihi ne", "bugünün tarihi nedir", "bugün ayın kaçı",
+            "bugün hangi gün", "bugün ne gün", "hangi gündeyiz", "ayın kaçındayız", "bugün ayın kaçındayız",
+            "haftanın hangi günündeyiz"),
 }
 _SAID = {
     "thanks": {
-        "Rica ederim!": ("tesekkurler", "tesekkur ederim", "cok tesekkurler", "cok tesekkur ederim", "sagol", "sag ol",
-                         "cok sagol", "cok sag ol", "sagolun", "sag olun", "sagolasin", "sag olasin", "eyvallah",
-                         "tsk", "eline saglik"),
+        "Rica ederim!": ("teşekkürler", "teşekkür ederim", "çok teşekkürler", "çok teşekkür ederim", "sağol", "sağ ol",
+                         "çok sağol", "çok sağ ol", "sağolun", "sağ olun", "sağolasın", "sağ olasın", "eyvallah",
+                         "tşk", "eline sağlık"),
     },
     "greet": {
         "Merhaba!" + _HELP: ("merhaba", "merhabalar", "selam", "selamlar", "slm", "mrb", "hey", "hey jarvis"),
-        "Aleyküm selam!" + _HELP: ("selamun aleykum",),
-        "Günaydın!" + _HELP: ("gunaydin",),
-        "Tünaydın!" + _HELP: ("tunaydin",),
-        "İyi akşamlar!": ("iyi aksamlar",),
-        "İyi günler!": ("iyi gunler",),
+        "Aleyküm selam!" + _HELP: ("selamün aleyküm",),
+        "Günaydın!" + _HELP: ("günaydın",),
+        "Tünaydın!" + _HELP: ("tünaydın",),
+        "İyi akşamlar!": ("iyi akşamlar",),
+        "İyi günler!": ("iyi günler",),
         "İyi geceler!": ("iyi geceler",),
-        "Görüşürüz!": ("gorusuruz", "hosca kal", "hoscakal", "gule gule"),
+        "Görüşürüz!": ("görüşürüz", "hoşça kal", "hoşçakal", "güle güle"),
     },
 }
 # phrase -> (the router intent it must have, the fixed reply or None when the clock gives it)
@@ -61,7 +67,35 @@ _CLOCKED = {phrase: (intent, None) for intent, phrases in _ASKED.items() for phr
 _PHRASES = dict(_CLOCKED)
 _PHRASES.update({form: (intent, reply) for intent, replies in _SAID.items()
                  for reply, phrases in replies.items() for phrase in phrases
-                 for form in ((phrase,) if "jarvis" in phrase else (phrase, phrase + " jarvis", "jarvis " + phrase))})
+                 for form in ((phrase,) if "jarvis" in phrase else
+                              (phrase, *(f"{phrase} {n}" for n in _NAMES), *(f"{n} {phrase}" for n in _NAMES)))})
+
+
+def _ascii(phrase: str) -> str:
+    return phrase.translate(str.maketrans("çğıöşü", "cgiosu"))
+
+
+# is the text plain ASCII -> (phrases, time and date phrases, fillers). Two tables, so a mixed spelling is in neither.
+_FORMS = {
+    False: (_PHRASES, _CLOCKED, frozenset(_FILLER)),
+    True: ({_ascii(p): v for p, v in _PHRASES.items()}, {_ascii(p): v for p, v in _CLOCKED.items()},
+           frozenset(map(_ascii, _FILLER))),
+}
+
+
+def _find(plain: str):
+    """The (intent, reply) of the phrase that plain spells, or None."""
+    # NFC joins a split accent to its base letter; a stray mark stays and matches nothing.
+    words = [w for w in (w.strip(_ENDS) for w in unicodedata.normalize("NFC", plain).split(" ")) if w]
+    text = " ".join(words)
+    is_ascii = text.isascii()
+    if not is_ascii:
+        text = text.replace("İ", "i").replace("I", "ı")
+    phrases, clocked, filler = _FORMS[is_ascii]
+    words = text.lower().split(" ")
+    if "tsk" in words and "?" in plain:  # the army's short name, asked about
+        return None
+    return phrases.get(" ".join(words)) or clocked.get(" ".join(w for w in words if w not in filler))
 
 
 def _local(now, tz) -> datetime | None:
@@ -90,8 +124,7 @@ def answer(text, attachments, now, tz) -> str | None:
         words = raw.rstrip(_FRIENDLY + " ")
         if not _PLAIN.issuperset(words):
             return None
-        norm = router_tr.normalize(words)
-        found = _PHRASES.get(norm) or _CLOCKED.get(" ".join(w for w in norm.split() if w not in _FILLER))
+        found = _find(words)
         if found is None or (words != raw and found[1] is None):  # no emoji beside a time or date question
             return None
         route = router_tr.route(words)

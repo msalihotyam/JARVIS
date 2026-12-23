@@ -121,6 +121,40 @@ class NegativeTests(unittest.TestCase):
                   "acaba merhaba", "sağol, lütfen", "Lütfen! Merhaba", "günaydın hey", "hey jarvis, şimdi?",
                   "iyi akşamlar jarvis, acaba", "Tesekkurler. Simdi?", "TEŞEKKÜRLER ŞİMDİ")
 
+    def test_neg_other_turkish_word_is_none(self):
+        # router_tr.normalize makes a listed phrase of each of these
+        self.none("Saat kaç öldü?", "saat kaç ölmüş", "Saat kaç? Öldü!", "SAAT KAÇ ÖLDÜ", "saat kaç o\u0308ldu\u0308",
+                  "Çök! Teşekkürler.", "çök sağol", "saat kâç", "şu ân saat kaç", "saat kaçtir", "bugün ayin kaçı",
+                  "bugün hangi gun", "güle gule", "iyı geceler", "mêrhaba", "selâm")
+
+    def test_neg_apostrophe_inside_a_word_is_none(self):
+        self.none("Gül'e, Gül'e!", "Güle, gül'e", "gul'e gul'e", "Gül\u2019e Gül\u2019e", "saat ka'ç", "sa'at kaç",
+                  "mer'haba", "sağ'ol", "teşekkür'ler", "jarvis'e merhaba", "saat kaç jar'vis")
+
+    def test_neg_punctuation_inside_a_word_is_none(self):
+        self.none("saat,kaç", "saat-kaç", "sağ-ol", "mer.haba", "saat kaç?lütfen", "merhaba!jarvis")
+
+    def test_neg_mixed_spelling_is_none(self):
+        self.none("saat kac lütfen", "saat kaç lutfen", "su an saat kaç", "çok tesekkurler", "cok teşekkürler",
+                  "bugun günlerden ne", "gunaydın", "IYI AKŞAMLAR", "simdi saat kaç", "şimdi saat kac")
+
+    def test_neg_stray_combining_mark_is_none(self):
+        self.none("\u0307merhaba", "\u0327saat kaç", "saat \u0327kaç", "mer\u0307haba", "merhaba\u0308",
+                  "saat kaç\u0327", "saat kac\u0327\u0327", "merhaba \u0307", "teşekkürler!\u0306")
+
+    def test_neg_compatible_character_is_none(self):
+        # NFC alone would turn these into "K" and ";"
+        self.none("saat \u212aaç", "saat kaç\u037e")
+
+    def test_neg_army_short_name_with_question_mark_is_none(self):
+        self.none("TSK?", "tsk ?", "Tsk?!", "?tsk", "tsk, jarvis?", "Jarvis? TSK")
+        for text in ("tsk", "TSK!", "tşk", "tsk jarvis"):
+            with self.subTest(text=text):
+                self.assertEqual(ask(text), "Rica ederim!")
+
+    def test_neg_name_twice_beside_a_greeting_is_none(self):
+        self.none("jarvis hey jarvis", "hey jarvis jarvis", "jarvis merhaba jarvis")
+
     def test_neg_text_wrong_type_is_none(self):
         class Text(str):
             pass
@@ -200,16 +234,23 @@ class AnswerTests(unittest.TestCase):
 
     def test_case_punctuation_and_accents(self):
         for text in ("Saat kaç?", "SAAT KAÇ", "saat kac", "  saat   kaç ", "Jarvis, saat kaç oldu?",
-                     "saat kaç lütfen", "saat... kaç...", "şu an saat kaç", "saat kac\u0327"):
+                     "saat kaç lütfen", "saat... kaç...", "şu an saat kaç", "saat kac\u0327", "SAAT KAC OLDU",
+                     "simdi saat kac lutfen", "JARVIS, SAAT KAÇ", "Saat kaç? Bana?"):
             with self.subTest(text=text):
                 self.assertEqual(ask(text), "Saat 14:05.")
+        for text in ("İYİ AKŞAMLAR", "I\u0307yi aks\u0327amlar", "IYI AKSAMLAR", "Iyi aksamlar", "JARVIS, İYİ AKŞAMLAR"):
+            with self.subTest(text=text):
+                self.assertEqual(ask(text), "İyi akşamlar!")
 
     def test_every_listed_phrase_is_answered(self):
         for phrase, (intent, _reply) in bl._PHRASES.items():
+            plain = router_tr.normalize(phrase)
             with self.subTest(phrase=phrase):
-                self.assertEqual(phrase, router_tr.normalize(phrase))
+                self.assertEqual(plain, bl._ascii(phrase))
+                self.assertEqual(bl._FORMS[True][0][plain], bl._PHRASES[phrase])
                 self.assertEqual(router_tr.route(phrase)[:2], ("L0", intent))
                 self.assertIsNotNone(ask(phrase))
+                self.assertEqual(ask(plain), ask(phrase))
 
     def test_router_corpus(self):
         """The router's own examples: an answer only ever comes for a row of the same read-only intent."""
@@ -230,7 +271,7 @@ class AnswerTests(unittest.TestCase):
         tree = ast.parse(Path(bl.__file__).read_text(encoding="utf-8"))
         names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         names |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-        self.assertEqual(names, {"__future__", "math", "datetime", "jarvis"})
+        self.assertEqual(names, {"__future__", "math", "unicodedata", "datetime", "jarvis"})
         attributes = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         self.assertFalse(attributes & {"now", "today", "utcnow", "fromtimestamp"})
 
