@@ -458,6 +458,8 @@ def export_file(path, data, root=ROOT, home=None):
         target = _pick(path, root, home)
         if type(target) is str:
             return "export_" + target
+        if target.suffix.lower() != Path(path).suffix.lower():   # a short name: REPORT~1.CSV can be report.csvx
+            return "export_bad_kind"
         if type(data) is not (bytes if target.name.lower().endswith(".xlsx") else str):
             return "export_bad_text"
         if target.is_dir() or not target.parent.is_dir():

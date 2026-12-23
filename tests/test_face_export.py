@@ -116,10 +116,12 @@ class ExportViewTests(unittest.TestCase):
         self.assertTrue(self.face.exportAvailable)
         url = QUrl.fromLocalFile("C:/tmp/a.md").toString()
         self.assertEqual("kaydedildi", self.face.exportSave("1", -1, url))
-        self.assertEqual("kaydedildi", self.face.exportSave("1", table_index(self.face), url))
+        table = QUrl.fromLocalFile("C:/tmp/a.csv").toString()   # TABLEXLSX2FIX: was a.md, a name no table gets now
+        self.assertEqual("kaydedildi", self.face.exportSave("1", table_index(self.face), table))
         self.assertEqual(ANSWER, self.writes[0][1])
         self.assertTrue(self.writes[1][1].startswith(CSV))
         self.assertEqual(os.path.normcase(QUrl(url).toLocalFile()), os.path.normcase(self.writes[0][0]))
+        self.assertEqual(os.path.normcase(QUrl(table).toLocalFile()), os.path.normcase(self.writes[1][0]))
         self.assertEqual([], self.copied)
 
     def test_loopback_remote_allowed(self):
@@ -346,6 +348,52 @@ class ExcelTableTests(unittest.TestCase):
                 self.assertEqual("export_bad_kind", self.face.exportSave("1", self.index, self.url(name)))
         self.assertEqual([], self.writes)
 
+    def refused(self, block, names):
+        """Every name is refused and a file already under the name it normalizes to keeps its bytes."""
+        self.face.setExporter(self.write)
+        for name in names:
+            with self.subTest(block=block, name=name):
+                raw = self.out.as_posix() + "/" + name
+                target = Path(raw).resolve()
+                if target != self.out:
+                    target.write_bytes(b"old")
+                url = QUrl.fromLocalFile(raw)
+                self.assertEqual("export_bad_kind", self.face.exportSave("1", block, url.toString()))
+                if target != self.out:
+                    self.assertEqual(b"old", target.read_bytes())
+
+    def test_kind_comes_from_the_name_the_writer_uses(self):
+        # TABLEXLSX2FIX CDX F1: a separator after the name hid the ending, and CSV text replaced a workbook
+        self.refused(self.index, ("r.xlsm/", "r.xlsm\\", "r.xls//", "r.XLTX/", "r.xlam/.", "r.csv/../r.xlsb", "r.csv/..",
+                                  "r.xlsx/", "r.csv\\", "r.csv/.", "r.csv.", "r.xlsx "))
+        url = QUrl.fromLocalFile(self.out.as_posix() + "/s.xlsm/../t.csv").toString()
+        self.assertEqual("kaydedildi", self.face.exportSave("1", self.index, url))
+        self.assertTrue((self.out / "t.csv").read_bytes().startswith(CSV.encode("utf-8")))
+
+    def test_short_name_of_another_kind_is_refused(self):
+        # TABLEXLSX2FIX: Windows resolves the short name REPORT~1.CSV to report.csvx; that file must keep its bytes
+        self.face.setExporter(self.write)
+        for typed, real, block in (("REPORT~1.CSV", "report.csvx", self.index), ("REPORT~1.TXT", "report.txtx", -1)):
+            with self.subTest(typed=typed):
+                (self.out / real).write_bytes(b"old")
+                with mock.patch.object(shell, "_pick", return_value=self.out / real):
+                    self.assertEqual("export_bad_kind", self.face.exportSave("1", block, self.url(typed)))
+                self.assertEqual(b"old", (self.out / real).read_bytes())
+        with mock.patch.object(shell, "_pick", return_value=self.out / "report long.csv"):
+            self.assertEqual("kaydedildi", self.face.exportSave("1", self.index, self.url("REPORT~1.CSV")))
+
+    def test_table_takes_only_the_two_offered_endings(self):
+        # TABLEXLSX2FIX CDX F1: a closed list; an ending nobody listed is refused, not filled with CSV text
+        self.refused(self.index, ("r.xla", "r.xlw", "r.xll", "r.ods", "r.v2", "r.md", "r.txt", "r.csvx", "r.xlsx.bak",
+                                  "r", "csv", "xlsx", "r.cſv"))
+
+    def test_answer_never_lands_under_a_table_or_unknown_name(self):
+        self.refused(-1, ("r.xlsm", "r.xls/", "r.xla", "r.ods", "r.csv", "r.docx", "r", "md"))
+        for name in ("r.md", "R.MD", "r.txt"):
+            with self.subTest(name=name):
+                self.assertEqual("kaydedildi", self.face.exportSave("1", -1, self.url(name)))
+                self.assertEqual(ANSWER.encode("utf-8"), (self.out / name).read_bytes())
+
     def test_bad_entries_refused_for_xlsx_and_never_raise(self):
         for entry, block, reason in (("9", self.index, "unknown_entry"), ("1", 99, "unknown_entry"),
                                      ("1", -2, "unknown_entry"), ("1", 0, "not_table"),
@@ -363,7 +411,7 @@ class ExcelTableTests(unittest.TestCase):
 
     def test_answer_never_lands_in_an_xlsx(self):
         self.face.setExporter(self.write)
-        self.assertEqual("export_bad_text", self.face.exportSave("1", -1, self.url("a.xlsx")))
+        self.assertEqual("export_bad_kind", self.face.exportSave("1", -1, self.url("a.xlsx")))
         self.assertEqual([], list(self.out.iterdir()))
 
     def test_table_saves_xlsx_with_widths(self):
@@ -375,14 +423,14 @@ class ExcelTableTests(unittest.TestCase):
         xml = sheet((self.out / "Tablo.XLSX").read_bytes())
         self.assertIn('width="22"', xml)
         self.assertIn('width="6"', xml)
-        self.assertLess(xml.index("ad"), xml.index(long))
+        self.assertLess(xml.index(">ad<"), xml.index(f">{long}<"))   # the cells, not "spreadsheetml"
         self.assertIn("=1+1", xml)          # the text as shown, in a text cell
         self.assertNotIn("<f>", xml)
 
     def test_csv_still_available(self):
         self.face.setExporter(self.write)
         self.assertEqual("kaydedildi", self.face.exportSave("1", self.index, self.url("a.csv")))
-        self.assertTrue((self.out / "a.csv").read_bytes().startswith(CSV.encode("utf-8")))
+        self.assertEqual((CSV + '"ç","2"\r\n').encode("utf-8"), (self.out / "a.csv").read_bytes())
 
 
 class ExportWindowTests(unittest.TestCase):
@@ -423,9 +471,10 @@ class ExportWindowTests(unittest.TestCase):
         self.face.setExporter(lambda path, text: writes.append((path, text)) or "kaydedildi")
         self.face.setConnection("local", "")
         dialog = self.win.findChild(QObject, "exportDialog")
-        target = QUrl.fromLocalFile(os.path.join(tempfile.gettempdir(), "faceexport1fix3.csv"))
-        for name, block, start in (("exportTableButton", table_index(self.face), CSV), ("exportButton", -1, ANSWER)):
+        for name, block, start, end in (("exportTableButton", table_index(self.face), CSV, ".csv"),
+                                        ("exportButton", -1, ANSWER, ".md")):
             with self.subTest(name=name):
+                target = QUrl.fromLocalFile(os.path.join(tempfile.gettempdir(), "faceexport1fix3" + end))
                 QMetaObject.invokeMethod(self.shown(name)[0], "activated")
                 self.assertEqual(("1", block), (dialog.property("entryId"), dialog.property("blockIndex")))
                 dialog.setProperty("selectedFile", target)
@@ -464,6 +513,27 @@ class ExportWindowTests(unittest.TestCase):
         QMetaObject.invokeMethod(self.shown("exportButton")[0], "activated")
         self.assertEqual("md", dialog.property("defaultSuffix"))
         self.assertEqual(["Markdown (*.md)"], list(dialog.property("nameFilters")))
+        QMetaObject.invokeMethod(dialog, "close")
+
+    def test_accepted_name_decides_the_kind(self):
+        # TABLEXLSX2FIX CDX F4: the name the dialog hands over, not the filter alone; no ending gets the filter's
+        from PySide6.QtCore import QMetaObject
+        from PySide6.QtQml import QQmlProperty
+        writes = []
+        self.face.setExporter(lambda path, data: writes.append((Path(path).name, type(data))) or "kaydedildi")
+        self.face.setConnection("local", "")
+        dialog = self.win.findChild(QObject, "exportDialog")
+        QMetaObject.invokeMethod(self.shown("exportTableButton")[0], "activated")
+        for index, typed, saved in ((0, "rapor", ("rapor.xlsx", bytes)), (1, "rapor", ("rapor.csv", str)),
+                                    (0, "rapor.csv", ("rapor.csv", str)), (1, "rapor.xlsx", ("rapor.xlsx", bytes)),
+                                    (0, "rapor.v2", None), (1, "rapor.xlsm", None), (0, "rapor.", None)):
+            with self.subTest(index=index, typed=typed):
+                writes.clear()
+                QQmlProperty(dialog, "selectedNameFilter.index").write(index)
+                dialog.setProperty("selectedFile", QUrl.fromLocalFile(os.path.join(tempfile.gettempdir(), typed)))
+                QMetaObject.invokeMethod(dialog, "accepted")
+                self.assertEqual([saved] if saved else [], writes)
+                self.assertEqual("kaydedildi" if saved else "export_bad_kind", self.win.property("notice"))
         QMetaObject.invokeMethod(dialog, "close")
 
     def test_refused_table_is_said_in_the_window(self):

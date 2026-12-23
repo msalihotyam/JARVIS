@@ -1465,7 +1465,7 @@ class FaceView(QObject):
         out = self.copy_text(entry_id)
         return self._refuse("empty") if out == "" else out
 
-    _EXCEL_LIKE = (".xls", ".xlsm", ".xlsb", ".xlt", ".xltx", ".xltm", ".xlam")   # never CSV text under these names
+    _TABLE_ENDS, _ANSWER_ENDS = (".xlsx", ".csv"), (".md", ".txt")   # any other name is refused, never filled with text
     _EXCEL_FAILED = "Excel dosyası yapılamadı; CSV seçerek kaydedebilirsin"
 
     def _shown_table(self, entry_id, block_index):
@@ -1524,8 +1524,8 @@ class FaceView(QObject):
 
     @Slot(str, int, str, result=str)
     def exportSave(self, entry_id, block_index, url):
-        """The save dialog's accepted file:// URL (-1: the answer as .md); "kaydedildi" or the refusal reason.
-        A table goes out as Excel under a .xlsx name, as CSV otherwise; a refused Excel build is said, never CSV instead."""
+        """The save dialog's accepted file:// URL (-1: the answer, .md or .txt); "kaydedildi" or the refusal reason.
+        A table goes out as Excel under a .xlsx name and as CSV under a .csv name; a refused Excel build is said."""
         try:
             if not self._export_local():
                 return self._refuse("export_local_only").reason
@@ -1535,12 +1535,13 @@ class FaceView(QObject):
             if type(block_index) is not int:   # CDX F3: -1.0 or True from Python must not pass as an index
                 return self._refuse("bad_entry").reason
             path = link.toLocalFile()
+            name = path.lower()   # must end in the ending itself: the writer reads "r.xlsm/" as r.xlsm, so that is refused
+            if not name.endswith(self._ANSWER_ENDS if block_index == -1 else self._TABLE_ENDS):
+                return self._refuse("export_bad_kind").reason
             if block_index == -1:
                 data = self.export_text(entry_id)
-            elif path.lower().endswith(".xlsx"):
+            elif name.endswith(".xlsx"):
                 data = self.export_xlsx(entry_id, block_index)
-            elif path.lower().endswith(self._EXCEL_LIKE):
-                return self._refuse("export_bad_kind").reason
             else:
                 data = self.export_table(entry_id, block_index)
             if isinstance(data, port.Refusal):
