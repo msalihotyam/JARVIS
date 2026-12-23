@@ -139,6 +139,24 @@ class WindowPowerCloseTests(UiTestCase):
                 settle_past_the_deadline(fx)
                 self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)
 
+    def test_a_frame_after_a_passed_deadline_completes_the_minimize_and_the_tray_hide(self) -> None:
+        for what, signal in (("minimize", "minimizeNow()"), ("close", "hiddenToTray()")):
+            with self.subTest(what=what):
+                bridge, root, fx = self.window()
+                at_call = record_call(fx, bridge if what == "close" else fx, signal)
+                fx.powerOff(what)
+                # The timeline and the safety are stopped: only the deadline, seen by a frame, is left to end the run.
+                for name in ("windowPowerRun", "windowPowerSafety"):
+                    fx.findChild(QObject, name).setProperty("running", False)
+                fx.setProperty("due", 1.0)                              # armed, long past
+                root.afterAnimating.emit()                              # what each frame of the window emits
+                self.assertEqual([], at_call)                           # queued, never inside the frame
+                for _turn in range(10):
+                    _APP.processEvents()
+                self.assertEqual([("down", 1.0, 0.0, 1.0, False)], at_call)
+                self.assertEqual("Minimized" if what == "minimize" else "Hidden", root.visibility().name)
+                self.assertEqual((0.0, False), (fx.property("due"), fx.property("pending")))
+
     def test_ambient_off_closes_hides_and_quits_at_once(self) -> None:
         bridge, root, fx = self.window(ambient=False)
         root.close()
