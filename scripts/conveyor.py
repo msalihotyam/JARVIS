@@ -110,6 +110,20 @@ def run_operands(line):
 
 
 N6_HELD_ALL = "held_all"
+N6_JSON_MAX = 4 * 1024 * 1024  # a deps.json larger than this counts as unreadable
+
+
+def n6_started(n6):
+    """The slice ids "started" in N6's deps.json, none without the file; ValueError when it is unreadable,
+    over the cap or of a wrong shape."""
+    data = n6_json(n6 / "deps.json", N6_JSON_MAX)
+    if data is None:
+        return set()
+    rows = data.get("backlog") if data else None
+    if type(rows) is not list or not all(
+            type(e) is dict and type(e.get("id")) is str and type(e.get("state")) is str for e in rows):
+        raise ValueError("deps shape")
+    return {e["id"] for e in rows if e["state"] == "started"}
 
 
 def n6_live_slices(path, now):
@@ -173,6 +187,14 @@ def _alias_suspect(p):
                                    for d in ALIAS_DIRS):
             return f"look-alike of a protected dir {c!r}"
     return None
+
+def key1_path(p):
+    """protected_change's own test for one path (N6INBOXPACK1, shadow only). STATE_DOC needs both texts: the
+    caller asks about it first."""
+    if p.startswith('"') or _alias_suspect(p):
+        return True
+    p = p.strip().replace("\\", "/")
+    return p.lower().startswith(PROTECTED_DIRS) or p.lower() in PROTECTED_FILES or bool(SKIPLIST_RE.search(p))
 
 def protected_path(p):
     """Never staged by the conveyor's codex commit (CODEXCOMMIT): uv.lock, operator data,
@@ -382,6 +404,7 @@ INT_RE = re.compile(r"(?i)^int(?![a-z])")
 INTSEQ_FIELDS = ("id", "picks", "files", "key", "protected", "patch_ids", "age_s", "base", "contracts")
 INTSEQ_MAX_CANDIDATES = 24
 INTSEQ_SNAPSHOT_MAX_BYTES = 32 * 1024  # integration lanes (INT7, int-x): one at a time
+CLEANUP_SNAPSHOT_MAX_BYTES = 4 * 1024  # N6P4INBOX2: one lane's R21 inputs; n6_shadow_run's own cap
 API_SWITCH_MAX = 64 * 1024  # APIPAR1 (CK09): api_lane.json is a few lines; anything bigger is refused
 API_ONLY_PAUSE = "paused (API lane only)"  # APIPAUSE1: status.json band line while run_while_paused applies
 TRAIN_RE = re.compile(r"(?i)^INT-TRAIN\d+$")  # TRAIN1: a train INT (several ready chain slices in one)
@@ -3874,7 +3897,7 @@ class Conveyor:
         name = d.slice_id
         # APILANE2BFIX2 F2: N6 cannot acquire between the fresh check and the started file / record
         with self.n6_claim() as ok:
-            if not ok or self.n6_fresh(name):
+            if not ok or self.n6_fresh(name) or (s.get("n6") is True and not self.n6_fallback(s)):
                 self.api_note("CLOSED", "N6 held")  # deduped: N6 may hold for many passes
                 return False
             if self.not_owner(name):  # APILANE2BFIX2 F4: ownership at the point of spawn
@@ -6537,6 +6560,25 @@ class Conveyor:
             return "held: " + why  # the lint would drop its header
         return None
 
+    def n6_fallback(self, s):
+        """N6INBOXPACK1RL: an n6-marked T1 row is the conveyor's own again while LIMITED_ON is absent.
+        A switch that is there in any form, and an unreadable switch or deps.json, count as not absent;
+        a slice N6 has "started" stays N6's. The live lease is the caller's check (n6_live, n6_fresh)."""
+        if not N6_OFF_STARTS or s.get("tier") != "T1" or INT_RE.match(s["id"]):
+            return False
+        n6 = self.root / "build" / "n6"
+        try:
+            os.lstat(n6 / "LIMITED_ON")
+            return False
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        try:
+            return s["id"] not in n6_started(n6)
+        except ValueError:
+            return False
+
     def pick_slice(self, slices, lanes, busy, skip=()):
         """First dispatchable slice (or None) and a {id: state} view of the backlog;
         a ready slice in skip (its worker's cap is full this pass) is not chosen."""
@@ -6551,7 +6593,7 @@ class Conveyor:
                 view[sid] = "n6_lease"  # N6-08: an N6 manager owns it; never dispatched meanwhile
                 if sid not in skip:
                     self.n6_skip(sid)
-            elif s.get("n6") is True:  # N6-LIMIT1 (O77 B): only N6's claim starts it, via n6_take
+            elif s.get("n6") is True and not self.n6_fallback(s):  # N6-LIMIT1 (O77 B): N6's claim, via n6_take
                 if s.get("tier") == "T1" and not INT_RE.match(sid):
                     view[sid] = "n6"
                 else:
@@ -6737,7 +6779,8 @@ class Conveyor:
                     slices = [x for x in slices if x is not s]  # stays ready; fail closed
                     continue
             with self.n6_claim(paced=getattr(self, "claim_paced", False)) as ok:  # N6-WIRE2FIX F5: N6 cannot acquire until the started file exists
-                if not ok or self.n6_fresh(name):  # N6-08FIX F4: a lease taken earlier in this pass
+                # N6-08FIX F4: a lease taken earlier in this pass; N6INBOXPACK1RL: or the switch came back
+                if not ok or self.n6_fresh(name) or (s.get("n6") is True and not self.n6_fallback(s)):
                     slices = [x for x in slices if x is not s]
                     continue
                 if s.get("worker") == "auto":
@@ -8242,10 +8285,26 @@ class Conveyor:
         dest.parent.mkdir(parents=True, exist_ok=True)
         if not (self.write_atomic(mf, json.dumps(manifest, indent=2)) and self.write_atomic(dest, text)):
             raise OSError(f"{tid} manifest or prompt not written")
+        new.update(self.train_judge_fields(picked, picks, files))
         ap["chain_slices"] = cs + [new]
         ap["train_open"] = {"id": tid, "start": om, "members": [m["key"] for m in picked],
                             "manifest": f"build/conveyor/trains/{tid}.json"}
         self.chain_pending.append(dict(src=",".join(m["src"] for m in picked), step="TRAIN", id=tid, sha=om))
+
+    def train_judge_fields(self, picked, picks, files):
+        """N6INBOXPACK1: what the R31 shadow judge needs of a train row; nothing here acts on them. Never
+        raises: a field that cannot be told is left out, so the judge says unknown."""
+        out = {"picks": picks}
+        try:
+            if STATE_DOC not in [f.strip().replace("\\", "/") for f in files]:
+                protected = any(key1_path(f) for f in files)
+                out.update(key="manual" if protected else "auto", protected=protected)
+            age = int(self.now() - min(m["at"] for m in picked))
+            if age >= 0:
+                out["age_s"] = age
+        except Exception:
+            pass
+        return out
 
     def stamp_check(self, sha):
         """VERIFYSTAMP1: stamp_problem for commit sha, read once with git (no shell). A git failure raises
@@ -10463,18 +10522,144 @@ class Conveyor:
                 ln["cleanup"]["refused"] = text
         self.event("cleanup_refused", lane=name, step=step, reason=reason)
 
+    def cleanup_facts(self, ln):
+        """N6P4INBOX2: the R21 judge's inputs, read before remove_worktree deletes the branch;
+        None when unreadable. Merged here is only ancestry of local main; a cherry-picked lane is
+        proved merged by remove_worktree's own proof, which cleanup_snapshot records
+        (N6P4INBOX2FIX2 F1: no second proof against another ref)."""
+        try:
+            wt = self.worktree_of({"cwd": ln.get("worktree")})
+            if wt is None:
+                return None
+            rel = os.path.relpath(wt, self.root).replace("\\", "/")
+            if os.path.isabs(rel) or ".." in rel.split("/"):
+                return None
+            branch = ln["cleanup"].get("branch")
+            if not branch and wt.exists():
+                branch = self.branch_of(wt)[1]
+            if not isinstance(branch, str) or not branch:
+                return None
+            rc, head = self.cmd([*GIT_PIN, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"])
+            head = head.strip()
+            if rc != 0 or not SHA_RE.fullmatch(head) or len(head) != 40:
+                return None
+            try:
+                rc, _ = self.cmd([*GIT_PIN, "merge-base", "--is-ancestor", head, "refs/heads/main"])
+            except Exception as e:  # noqa: BLE001 - a timeout is no answer; the row still says what happened
+                rc = type(e).__name__
+            pin = ln.get("report_pin") if isinstance(ln.get("report_pin"), dict) else {}
+            receipt = pin.get("sha256")  # N6P4INBOX2FIX3 F4: a sha256 hex digest or nothing
+            receipt = receipt if isinstance(receipt, str) and re.fullmatch(r"[0-9a-f]{64}", receipt) else None
+            status = ln.get("status")  # F4: report_status uppercases any word (CI_PENDING too): a format, not a set
+            status = status if isinstance(status, str) and re.fullmatch(r"[A-Z][A-Z_]{0,31}", status) else None
+            try:
+                report = Path(ln["report"]).is_file()
+            except (KeyError, TypeError, OSError):
+                report = False
+            fin = self.collected_ts(ln)
+            facts = {"worktree": rel, "branch": branch, "head": head, "status": status,
+                     "finished_ts": None if fin is None else
+                     datetime.fromtimestamp(fin, timezone.utc).isoformat(),
+                     "main_shas": [head] if rc == 0 else [], "ancestry": rc,  # for cleanup_snapshot's table, not the row
+                     "evidence": {"report": report, "receipt": receipt, "merged": rc == 0, "picks": {}}}
+            return facts
+        except Exception:  # noqa: BLE001 - a shadow record never stops a cleanup
+            return None
+
+    def cleanup_snapshot(self, name, facts, proof):
+        """N6P4INBOX2: one bounded cleanup_snapshot event carrying the conveyor's own worktree
+        decision (never the reason text: it can hold absolute paths); over the cap only the lane.
+        `proof` is what remove_worktree filled. R21 compares decisions, so a row counts only when
+        the decision and what then happened are both known and fit together (closed table):
+        "delete", the ref is gone and the proof is complete (`whole`): a removal; "keep", the ref
+        is there and merge-base answered "no ancestor": kept; everything else: "unknown" with a
+        note, which R21 does not count.
+        N6P4INBOX2FIX2: a removal's merge evidence is the proof itself (the deleted branch and tip,
+        the main shas that hold the work; pairs become the commits list and picks), never a second
+        proof against another ref and never the facts' own ancestry."""
+        try:
+            if facts is None:
+                return
+            facts = {**facts, "evidence": dict(facts["evidence"])}
+            ancestry, did, gone = facts.pop("ancestry", None), proof.get("decision"), proof.get("gone")
+            same = (proof.get("branch"), proof.get("tip")) == (facts["branch"], facts["head"])
+            pairs, tip, on = proof.get("pairs"), proof.get("tip"), proof.get("main_shas")
+            # RLFIX4 F1: a counted removal needs a main sha for every commit of the branch, or the tip itself on that ref
+            whole = (isinstance(tip, str) and SHA_RE.fullmatch(tip) and isinstance(on, list) and on
+                     and all(isinstance(m, str) and SHA_RE.fullmatch(m) for m in on)
+                     and isinstance(pairs, list)
+                     and all(isinstance(p, dict) and isinstance(p.get("commit"), str)
+                             and SHA_RE.fullmatch(p["commit"]) and p.get("main") in on for p in pairs)
+                     and (pairs[-1]["commit"] == tip if pairs else on == [tip]))
+            if did == "delete" and gone is True and whole:
+                decision = {"event": "cleanup", "result": "removed"}
+                if proof.get("ref"):
+                    facts["proof"] = {k: proof.get(k) for k in ("ref", "how", "note") if k != "note" or k in proof}
+                facts.update(branch=proof.get("branch"), head=tip, main_shas=on)
+                facts["evidence"].update(merged=True, picks={p["commit"]: p["main"] for p in pairs})
+                if pairs:
+                    facts["commits"] = [p["commit"] for p in pairs]
+            elif did == "keep" and gone is False and ancestry == 1 and same:
+                decision = {"event": "cleanup_refused", "step": "worktree"}
+            else:
+                decision = {"event": "unknown", "step": "worktree"}
+                facts["proof"] = {"note": "; ".join([*([proof["note"]] if proof.get("note") else []), f"decision {did}",
+                                                     f"ref gone {gone}", f"merge-base rc={ancestry}",
+                                                     *(["proof not complete"] if did == "delete" and not whole else []),
+                                                     *(["another branch or tip"] if did and not same else [])])}
+            now = datetime.fromtimestamp(self.now(), timezone.utc).isoformat()
+            rec = {"lane": name, "decision": decision, "timeout_s": CLEANUP_S, "now": now, **facts}
+
+            def over():  # F6: measured as the ledger row the reader re-measures (event and ts included)
+                return len(json.dumps({"ts": iso(self.now()), "event": "cleanup_snapshot", **rec},
+                                      ensure_ascii=True)) > CLEANUP_SNAPSHOT_MAX_BYTES
+            if over():
+                rec.pop("proof", None)  # F14: the label goes before the facts the judge reads
+            if over():
+                # F9: the fallback stays bounded: a lane name over 200 chars is left out
+                rec = {"lane": name, "truncated": True} if isinstance(name, str) and len(name) <= 200 else {"truncated": True}
+            self.event("cleanup_snapshot", **rec)
+        except Exception:  # noqa: BLE001 - a shadow record never stops a cleanup
+            pass
+
     def worktree_step(self, name, ln):
-        why = self.remove_worktree(name, ln)
+        facts = self.cleanup_facts(ln)
+        proof = {}
+        why = self.remove_worktree(name, ln, proof)
+        if proof.get("decision") == "keep":
+            ref = f"refs/heads/{proof['branch']}"
+            proof["gone"] = self.ref_gone(ref)
+            try:  # a tip that moved since cleanup_facts: the facts and the decision are about two commits
+                proof["tip"] = self.cmd([*GIT_PIN, "rev-parse", "--verify", "--quiet", ref])[1].strip()
+            except Exception:  # noqa: BLE001 - no answer, so no counted row
+                pass
+        self.cleanup_snapshot(name, facts, proof)
         if why:
             self.retry_cleanup(name, ln, "worktree", why)
         else:
             for k in ("step", "reason", "ts", "retry_ts", "in_main", "registry"):
                 ln["cleanup"].pop(k, None)
 
-    def remove_worktree(self, name, ln):
+    def ref_gone(self, ref):
+        """True: the ref does not exist, False: it does, None: git cannot tell."""
+        try:
+            rc, _ = self.cmd([*GIT_PIN, "show-ref", "--exists", ref])
+        except Exception:  # noqa: BLE001 - a timeout etc. tells nothing
+            return None
+        return {2: True, 0: False}.get(rc)
+
+    def remove_worktree(self, name, ln, proof=None):
         """Remove the lane's worktree (lanes.json ln["worktree"]) when it is clean and its branch
         is all on main (off_main: merges included), then delete that branch under the
-        same proof. None when done or nothing to do, else why not (fail closed: any git error)."""
+        same proof. None when done or nothing to do, else why not (fail closed: any git error).
+        `proof`: a dict that gets what was decided and, apart from it, what then happened (R21).
+        `decision` "delete" comes with the proof that allows it: branch and tip, `ref` (main:
+        off_main, origin/main: merged_equivalent), `how` (ancestor, or content with its pairs) and
+        `main_shas`, the main commits that hold the work ([]: unpaired, no counted row); `gone` is
+        ref_gone's answer after the attempt, `note` what went wrong on the way. `decision` "keep"
+        (with the branch): both main refs answered that work is missing. No `decision`: another
+        reason to stop."""
+        proof = {} if proof is None else proof
         c = ln["cleanup"]
         wt = self.worktree_of({"cwd": ln.get("worktree")})
         try:
@@ -10486,11 +10671,15 @@ class Conveyor:
                 rc, out = self.cmd([*GIT_PIN, "-C", str(wt), "ls-files", "-v"])  # status hides skip/assume edits
                 if rc != 0 or any(not ln_.startswith("H ") for ln_ in out.splitlines()):
                     return f"worktree {wt.name} kept: skip-worktree/assume-unchanged entries (rc={rc})"
-                kept = self.unintegrated({"cwd": str(wt)}, name)
+                said = set()
+                kept = self.unintegrated({"cwd": str(wt)}, name, said)
                 if kept:
+                    if len(said) == 2:
+                        proof.update(decision="keep", branch=kept[1])
                     return kept[0]
                 rc, branch = self.branch_of(wt)
-                if rc != 0 or not branch or branch == "main" or branch.startswith("ci/"):
+                low = branch.lower() if branch else ""  # on Windows refs/heads/Main is the file of main
+                if rc != 0 or not low or low == "main" or low.startswith("ci/"):
                     return f"worktree branch {branch} not removable (rc={rc})"
                 c["branch"] = branch  # a retry after the worktree is gone still knows it
                 rc, out = self.cmd([*GIT_PIN, "worktree", "remove", str(wt)])  # never --force
@@ -10504,21 +10693,53 @@ class Conveyor:
             rc, tip = self.cmd([*GIT_PIN, "rev-parse", "--verify", "--quiet", ref])
             tip = tip.strip()
             if rc != 0 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tip):
+                if self.ref_gone(ref):  # by an attempt whose answer was lost: nothing left to delete or prove
+                    c.pop("branch")
+                    try:
+                        self.event("branch_gone", lane=name, branch=branch)
+                    except Exception:  # noqa: BLE001 - the ref is gone all the same
+                        pass
+                    return None
                 return f"branch {branch} kept: git rev-parse rc={rc}"
             rc, _ = self.cmd([*GIT_PIN, "symbolic-ref", "-q", ref])  # 1 = a plain ref; a symref may point at main
             if rc != 1:
                 return f"branch {branch} kept: symbolic ref or git symbolic-ref rc={rc}"
-            off = self.off_main(branch, tip)
+            pairs, on, said = [], "main", set()
+            off = self.off_main(branch, tip, pairs=pairs, said=said)
+            notes = [] if off else [f"pairing {e}" for e in said]
             if off:
-                same, pairs = self.merged_equivalent(branch, tip)
+                on = "origin/main"
+                same, pairs = self.merged_equivalent(branch, tip, said)
                 if not same:
+                    if len(said) == 2:
+                        proof.update(decision="keep", branch=branch)
                     return f"branch {branch} kept: not provably on main ({off[0]})"
                 self.event("cleanup_equivalent", lane=name, branch=branch, pairs=pairs)
-            rc, out = self.cmd(["git", "update-ref", "--no-deref", "-d", ref, tip])  # only if still the proven tip
-            if rc != 0:
-                return f"git update-ref -d {branch} rc={rc}: {out[-150:]}"
-            c.pop("branch")
-            self.event("branch_deleted", lane=name, branch=branch)
+            proof.update(decision="delete", branch=branch, tip=tip, pairs=pairs, ref=on,
+                         how="content" if pairs else "ancestor",  # F14: no pairs = the tip itself is on that ref
+                         main_shas=list(dict.fromkeys(p["main"] for p in pairs if p)) if pairs else [tip])
+            failed = None
+            try:
+                rc, out = self.cmd(["git", "update-ref", "--no-deref", "-d", ref, tip])  # only if still the proven tip
+                if rc != 0:
+                    failed = f"git update-ref -d {branch} rc={rc}: {out[-150:]}"
+                    notes.append(f"update-ref rc={rc}")
+            except Exception as e:  # noqa: BLE001 - it may have deleted the ref before the timeout
+                failed = f"git failed: {type(e).__name__}"
+                notes.append(f"update-ref {type(e).__name__}")
+            gone = proof["gone"] = self.ref_gone(ref)  # what is, not what the call answered
+            if gone:
+                c.pop("branch")
+                try:
+                    self.event("branch_deleted", lane=name, branch=branch)
+                except Exception as e:  # noqa: BLE001 - the removal stands
+                    notes.append(f"branch_deleted event {type(e).__name__}")
+            if notes:
+                proof["note"] = "; ".join(notes)
+            if gone is None:
+                return f"branch {branch} state unknown after git update-ref"
+            if not gone:
+                return failed or f"branch {branch} kept: still there after git update-ref"
         except Exception as e:  # a timeout etc.
             return f"git failed: {type(e).__name__}"
         return None
@@ -10533,11 +10754,11 @@ class Conveyor:
         home = Path(os.path.normcase(os.path.abspath(self.root / ".claude" / "worktrees")))
         return wt if home in wt.parents else None
 
-    def unintegrated(self, a, name=None):
+    def unintegrated(self, a, name=None, said=None):
         """(reason, branch, first unintegrated sha) when the session's worktree branch is not
         provably all on local main (read-only git in the canonical checkout), else None.
         An off_main reason is overruled only by merged_equivalent (a cleanup_equivalent event).
-        Fail closed: any git error, unknown branch or off_main reason is a reason."""
+        Fail closed: any git error, unknown branch or off_main reason is a reason. `said`: see off_main."""
         wt = self.worktree_of(a)
         if wt is None:
             return None
@@ -10547,9 +10768,9 @@ class Conveyor:
                 return f"git worktree list rc={rc}", None, None
             if not branch:
                 return "worktree branch unknown", None, None
-            off = self.off_main(branch)
+            off = self.off_main(branch, said=said)
             if off:
-                same, pairs = self.merged_equivalent(branch)
+                same, pairs = self.merged_equivalent(branch, None, said)
                 if same:
                     self.event("cleanup_equivalent", lane=name, branch=branch, pairs=pairs)
                     return None
@@ -10557,7 +10778,7 @@ class Conveyor:
             return f"git failed: {type(e).__name__}", None, None
         return (off[0], branch, off[1]) if off else None
 
-    def merged_equivalent(self, branch, tip=None):
+    def merged_equivalent(self, branch, tip=None, said=None):
         """(True, [{commit, main, how}]) when every commit of origin/main..branch is already on
         origin/main under another sha (CLEANPATCH: a cherry-pick, or its hunks landed by a later
         commit), else (False, reason). Every commit needs a 3-way merge of it (base: its parent) that
@@ -10567,12 +10788,17 @@ class Conveyor:
         differing in whitespace is refused). "main" is the latest origin/main commit touching the
         commit's paths, or that patch-id commit. Fail closed: origin/main unknown, any git error or
         unparsable output, a merge, root, empty or binary-only commit is False. A "-" commit that
-        main reverted later still counts (as off_main's cherry step)."""
+        main reverted later still counts (as off_main's cherry step). `said`: a set that gets
+        "origin/main" only when every check answered and a commit is not there (see off_main)."""
         hexsha = r"[0-9a-f]{40}|[0-9a-f]{64}"
+        doubt = []  # checks that git did not answer: a False after one is no answer either
 
         def noop_merge(c, onto, tree):  # c's change (base c^) merged onto `onto` leaves `tree`
             rc, mt = self.cmd([*GIT_PIN, "merge-tree", "--write-tree", f"--merge-base={c}^", onto, c])
-            return rc == 0 and mt.split()[:1] == [tree]
+            got = (mt.split() or [""])[0]
+            if rc not in (0, 1) or not re.fullmatch(hexsha, got):  # 1 = conflicts; the tree id comes first in both
+                doubt.append(c)
+            return rc == 0 and got == tree
         try:
             rc, om = self.cmd([*GIT_PIN, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
             om = om.strip()  # one proof against one sha, though a fetch moves the ref
@@ -10623,17 +10849,21 @@ class Conveyor:
                         return False, f"git rev-list --cherry-mark {c[:7]}...origin/main rc={rc}"
                     for m in (m[1:] for m in marks if m[0] == "="):
                         rc, mtree = self.cmd([*GIT_PIN, "rev-parse", "--verify", "--quiet", f"{m}^{{tree}}"])
-                        if rc == 0 and re.fullmatch(hexsha, mtree.strip()) and noop_merge(c, m, mtree.strip()):
+                        if rc != 0 or not re.fullmatch(hexsha, mtree.strip()):
+                            doubt.append(m)
+                        elif noop_merge(c, m, mtree.strip()):
                             hit = m
                             break
                 if not hit:
+                    if said is not None and not doubt:
+                        said.add("origin/main")
                     return False, f"{branch} has commits not on origin/main (first {c[:7]})"
                 pairs.append({"commit": c, "main": hit, "how": how})
         except Exception as e:  # a timeout etc.
             return False, f"git failed: {type(e).__name__}"
         return True, pairs
 
-    def off_main(self, branch, tip=None):
+    def off_main(self, branch, tip=None, pairs=None, said=None):
         """None when nothing reachable from `branch` is missing on local main, else (reason,
         first unintegrated sha or None). Every non-merge commit of main..branch needs an
         equivalent on main (`git cherry`, which skips merges and ignores whitespace), and the tip
@@ -10643,7 +10873,13 @@ class Conveyor:
         closed: any git error or unparsable output is a reason; this over-keeps a branch whose
         paths main edited later. Any merge commit in main..branch is a reason too (CONVMERGE2:
         a merge pair can add and drop work, so no content check proves a merge). `tip`: prove
-        this sha instead of the branch ref, so a caller deletes exactly what was proven."""
+        this sha instead of the branch ref, so a caller deletes exactly what was proven. `pairs`:
+        a list filled with {commit, main, how: "content"} per commit of main..ref ("main": the
+        oldest local main commit after the previous pair on its paths, see pair_on_main), so a
+        cleanup snapshot records this proof; an unpairable commit or a git error leaves [None].
+        `said`: a set that gets "main" only when git answered that the content is not equal there; a git
+        error, an unparsable answer or a merge commit is a reason too but no such answer. With the answer
+        None it holds only the name of the exception that stopped the pairing, if one did."""
         main, ref = "refs/heads/main", tip or f"refs/heads/{branch}"
         rc, out = self.cmd([*GIT_PIN, "cherry", main, ref])
         if rc != 0:
@@ -10653,13 +10889,16 @@ class Conveyor:
             if not line.startswith(("+ ", "- ")) or not sha:
                 return f"git cherry main {branch}: unparsable {line[:40]!r}", None
             if line[0] == "+":
+                if said is not None:
+                    said.add("main")
                 return f"{branch} has commits not on main (first {sha[:7]})", sha
         rc, out = self.cmd([*GIT_PIN, "rev-list", f"{main}..{ref}"])
         if rc != 0:
             return f"git rev-list main..{branch} rc={rc}", None
-        if not out.split():
+        revs = out.split()
+        if not revs:
             return None
-        sha = out.split()[0]  # the tip
+        sha = revs[0]  # the tip
         rc, out = self.cmd([*GIT_PIN, "log", "-m", "--diff-merges=separate", "--ignore-submodules=none",
                             "--no-renames", "--name-only", "--format=", "-z", f"{main}..{ref}"])
         if rc != 0:
@@ -10671,13 +10910,53 @@ class Conveyor:
             return f"git diff main {branch} rc={rc}", sha
         missing = changed & set(filter(None, out.split("\0")))
         if missing:
+            if said is not None:
+                said.add("main")
             return f"{branch} content not on main ({min(missing)})", sha
         rc, out = self.cmd([*GIT_PIN, "rev-list", "--merges", f"{main}..{ref}"])
         if rc != 0:
             return f"git rev-list --merges main..{branch} rc={rc}", sha
         if out.split():
             return f"{branch} has merge commits (first {out.split()[0][:7]})", out.split()[0]
+        if pairs is not None:  # N6P4INBOX2FIX2: the proof's own commit -> local main pairs, oldest first
+            try:  # N6P4INBOX2FIX3 F5: no path goes on argv; an OSError or timeout only drops the proof
+                found = self.pair_on_main(ref, main, list(reversed(revs)))  # no merges: one chain, newest first
+            except (OSError, subprocess.SubprocessError) as e:
+                found = None
+                if said is not None:
+                    said.add(type(e).__name__)  # for the unknown row's note; never the text, it can hold a path
+            pairs[:] = found or [None]  # unpairable: no complete proof, so cleanup_snapshot writes "unknown", never a guess
         return None
+
+    def pair_on_main(self, ref, main, commits):
+        """N6P4INBOX2FIX3: each lane commit (oldest first) -> the oldest main commit after the previous
+        pair that touches its paths (F3), else the nearest one before it; None when any is unpairable.
+        Paths are matched in Python, never passed on argv (F5: the Windows 32767-char command line)."""
+        # shortcut: path overlap, not patch-id; an unrelated main commit on a shared file can win, upgrade if the judge needs exact picks
+        rc, out = self.cmd([*GIT_PIN, "log", "--reverse", "--no-renames", "--ignore-submodules=none",
+                            "--name-only", "-z", "--format=%x01%H", f"{ref}..{main}"])
+        if rc != 0:
+            return None
+        log = []
+        for rec in out.split("\x01")[1:]:
+            sha, rest = rec[:40], rec[40:]
+            if not SHA_RE.fullmatch(sha):
+                return None
+            log.append((sha, set(filter(None, rest.lstrip("\n\0").split("\0")))))
+        found, at = [], -1
+        for c in commits:
+            rc, out = self.cmd([*GIT_PIN, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
+                                "--no-renames", "--ignore-submodules=none", c])
+            paths = set(filter(None, out.split("\0")))
+            if rc != 0 or not paths:
+                return None
+            order = [*range(at + 1, len(log)), *range(at, -1, -1)]  # forward first, then back (reordered picks)
+            hit = next((i for i in order if log[i][1] & paths), None)
+            if hit is None:
+                return None
+            at = hit
+            found.append({"commit": c, "main": log[hit][0], "how": "content"})
+        return found
 
     def branch_of(self, wt):
         """(rc, the branch checked out at worktree wt or None) from `git worktree list --porcelain`."""
@@ -10857,6 +11136,9 @@ def n6_json(path, cap, pairs=None):
     except (OSError, ValueError, RecursionError, MemoryError):
         return False
     return data if type(data) is dict else False
+
+
+N6_OFF_STARTS = True  # N6INBOXPACK1RL: LIMITED_ON absent = the conveyor starts n6-marked T1 rows itself
 
 
 def n6_limited_on(root):
