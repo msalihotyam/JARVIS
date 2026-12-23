@@ -187,6 +187,30 @@ class JudgeRefusalTests(_Case):
             with self.subTest(row=row):
                 self.recorded("CI row malformed", replace(self.candidate, ci_row=row))
 
+    def test_neg_judge_unknown_key(self) -> None:
+        """Only ``check_names`` may be added to the CI row, and only as a plain list of plain strings."""
+        for names in (["tests"], ["lint", "tests"], []):
+            with self.subTest(names=names):
+                out = self.judge(replace(self.candidate, ci_row={**self.row, "check_names": names}))
+                self.assertEqual(out, m.Outcome("pass", "key 1 and key 2 held", True))
+                (self.receipts / f"{SHA}.json").unlink()
+        good = {**self.row, "check_names": ["tests"]}
+        short = {k: v for k, v in good.items() if k != "url"}
+        for row in ({**self.row, "failed_tests": ["a"]}, {**good, "failed_tests": ["a"]}, {**good, "extra": 1},
+                    {**self.row, "check_name": ["tests"]}, {**self.row, "Check_names": ["tests"]}, {**good, 1: 1}, short):
+            with self.subTest(row=row):
+                self.recorded("CI row malformed", replace(self.candidate, ci_row=row))
+
+        class Names(list):
+            pass
+        for names in (None, "tests", ("tests",), {"tests": 1}, 1, True, [None], ["tests", 1], [["tests"]],
+                      [b"tests"], [_Same("tests")], Names(["tests"])):
+            with self.subTest(names=names):
+                self.recorded("CI row malformed", replace(self.candidate, ci_row={**self.row, "check_names": names}))
+        self.recorded("CI pending row malformed",
+                      replace(self.candidate, ci_pending={**self.pending, "check_names": ["tests"]}))
+        self.recorded("CI is not success for this sha", replace(self.candidate, ci_row={**good, "result": "failure"}))
+
     def test_neg_ci_success_of_another_branch_not_pass(self) -> None:
         for branch in ("ci/other", CI, "ci/" + CI + " ", "CI/" + CI, "", None, 1, ["ci/" + CI], _Same("ci/other")):
             with self.subTest(branch=branch):

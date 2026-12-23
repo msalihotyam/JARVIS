@@ -76,12 +76,18 @@ class GateFixture(unittest.TestCase):
         head = f"KEY1 v1 sha={sha} ci=ci/{ci} lane={lane} {by} checks=tests,lint at={stamp}"
         return f"push-{sha}-{ci}", head.encode("ascii") + b"\nbody\n"
 
+    def facts(self, **kw):
+        return {"train_start": self.remote_main(), "pause": False, "breaker": False,
+                "ci_scope": "alone", "ci_branch": "ci/x", **kw}
+
     def run_gate(self, **kw):
         name, record = self.key()
         args = dict(git=self.rec, repo=self.repo, remote=self.remote, candidate="cand",
                     approval_name=name, approval=record, author_lane=AUTHOR,
                     ci_state=lambda sha, ci: "success", now=lambda: self.ct(self.sha) + 120)
         args.update(kw)
+        if "facts" not in args:
+            args["facts"] = self.facts()
         return m.push_main(**args)
 
     def remote_main(self):
@@ -295,6 +301,83 @@ class GateTest(GateFixture):
         for word in ("subprocess", "import os", "os.environ", "getenv", "socket", "jarvis.face",
                      "open(", "def heartbeat", "project_folders", "--force"):
             self.assertNotIn(word, source.replace("never ``--force``", ""))
+
+
+class FactsTests(GateFixture):
+    """What only the caller knows: every fact is required, exact and clear, or nothing is pushed."""
+
+    def refuse(self, facts, reason, calls=()):
+        self.rec.calls.clear()
+        verdict = self.run_gate(facts=facts)
+        self.assertEqual(verdict, m.Verdict("refused", reason))
+        self.assert_not_pushed(verdict, "refused")
+        self.assertEqual([c[0] for c in self.rec.calls], list(calls))
+
+    def test_neg_gate_without_facts(self):
+        name, record = self.key()
+        with self.assertRaisesRegex(TypeError, "'facts'"):
+            m.push_main(self.rec, self.repo, self.remote, "cand", name, record, AUTHOR,
+                        lambda sha, ci: "success", lambda: self.ct(self.sha) + 120)
+
+        class Dict(dict):
+            pass
+        for bad in (None, True, "alone", [], list(self.facts().items()), Dict(self.facts())):
+            with self.subTest(repr(bad)):
+                self.refuse(bad, "facts are missing or not a dict")
+        for key in m.FACT_KEYS:
+            with self.subTest(missing=key):
+                facts = self.facts()
+                del facts[key]
+                self.refuse(facts, f"facts: {key} is missing")
+        for extra in ("force", 1, None):
+            with self.subTest(extra=extra):
+                self.refuse({**self.facts(), extra: False}, "facts: a key the gate does not know")
+        self.refuse({}, "facts: train_start is missing")
+        self.assertEqual(self.run_gate().status, "pushed")  # the same call with every fact goes through
+
+    def test_neg_stale_train_start(self):
+        for bad in (None, 0, b"a" * 40, "", self.base[:12], self.base.upper() + " ", self.base + "\n", "main"):
+            with self.subTest(repr(bad)):
+                self.refuse(self.facts(train_start=bad), "facts: train_start is not a full sha")
+        asked = []
+        for stale in ("0" * 40, self.sha):
+            with self.subTest(stale):
+                self.refuse(self.facts(train_start=stale), "facts: train_start is not the remote main",
+                            ("rev-parse", "show", "fetch", "rev-parse", "merge-base"))
+        # another train landed first: this one was built on the old main, even though it fast-forwards again
+        old = self.base
+        self.ok(self.repo, "push", "-q", str(self.remote), f"{self.sha}:refs/heads/main")
+        top = self.base = self.sha
+        self.sha = self.commit("c.txt", "c\n")
+        name, record = self.key()
+        verdict = self.run_gate(facts=self.facts(train_start=old),
+                                ci_state=lambda *a: asked.append(a) or "success")
+        self.assertEqual(verdict, m.Verdict("refused", "facts: train_start is not the remote main"))
+        self.assertEqual((self.remote_main(), asked), (top, []))
+        self.assertEqual(self.run_gate(approval_name=name, approval=record).status, "pushed")
+
+    def test_neg_pause_or_breaker(self):
+        for key in ("pause", "breaker"):
+            self.refuse(self.facts(**{key: True}), f"facts: {key} is set")
+            for bad in (None, 0, 1, "", "False", "no", []):
+                with self.subTest(key=key, bad=bad):
+                    self.refuse(self.facts(**{key: bad}), f"facts: {key} is not True or False")
+
+    def test_neg_stacked_ci(self):
+        self.refuse(self.facts(ci_scope="stacked"),
+                    "facts: ci_scope is stacked: the CI result is not of this candidate alone")
+        for bad in (None, True, "", "Alone", "alone ", "success", ["alone"], b"alone"):
+            with self.subTest(repr(bad)):
+                self.refuse(self.facts(ci_scope=bad), "facts: ci_scope is not alone or stacked")
+
+    def test_neg_foreign_branch(self):
+        for bad in (None, True, "", "x", "ci/y", "ci/X", "ci/x ", "origin/ci/x", "refs/heads/ci/x", ["ci/x"], b"ci/x"):
+            with self.subTest(repr(bad)):
+                self.refuse(self.facts(ci_branch=bad), "facts: ci_branch is not the branch key 1 names")
+        name, record = self.key(ci="y")  # key 1 names another branch than the lane pushed
+        self.assertEqual(self.run_gate(approval_name=name, approval=record),
+                         m.Verdict("refused", "facts: ci_branch is not the branch key 1 names"))
+        self.assertEqual(self.remote_main(), self.base)
 
 
 class PinnedRemoteTests(GateFixture):
@@ -694,7 +777,8 @@ class PinnedRemoteTests(GateFixture):
                     self.ok(self.remote, "update-ref", "refs/heads/main", self.base)
             with self.subTest(when):
                 self.rec = Rec(self.offline, hook)
-                self.assert_not_pushed(self.run_gate(**key), "refused", "manual key 1")
+                facts = self.facts(train_start=self.base)  # the remote main the gate itself reads here
+                self.assert_not_pushed(self.run_gate(**key, facts=facts), "refused", "manual key 1")
                 self.assertIn(("diff-tree", "-r", "-z", "--raw", "--no-renames", self.base, sha), self.rec.calls)
 
     def rewind(self, when, target):

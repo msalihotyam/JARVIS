@@ -56,7 +56,8 @@ class Candidate:
 
     ``ci`` is the part after ``ci/``; ``ci_row`` the conveyor's ``ci_result`` event;
     ``ci_pending`` the ``ci_pending`` event that result answers, because only that one
-    names the branch. The rows are matched by lane and sha, not by time: the caller must
+    names the branch; an optional ``check_names`` in ``ci_row`` is checked for its
+    shape only. The rows are matched by lane and sha, not by time: the caller must
     pass the last ``ci_pending`` before the result; ``diff`` and ``tree`` the raw bytes of
     ``git diff-tree -r -z --raw --no-renames main sha`` and ``git ls-tree -r -z sha``.
     """
@@ -179,6 +180,20 @@ def _key2(inbox: Path, sha: str) -> dict[str, Any]:
     return cast(dict[str, Any], facts)
 
 
+def _ci_row(row: object) -> dict[str, Any] | None:
+    """A copy of the ``ci_result`` event; ``check_names``, which the conveyor adds to a success, is checked and dropped.
+
+    It must be a plain list of plain strings and is not used for the decision. Any other extra key: ``None``.
+    """
+    copy = _row(row, CI_ROW_KEYS | {"check_names"})
+    if copy is None:
+        return _row(row, CI_ROW_KEYS)
+    names = copy.pop("check_names")
+    if type(names) is not list or any(type(name) is not str for name in cast(list[object], names)):
+        return None
+    return copy
+
+
 def _row(row: object, keys: frozenset[str]) -> dict[str, Any] | None:
     """A copy of one conveyor event, ``None`` unless it is a plain dict with exactly ``keys``."""
     if type(row) is not dict:
@@ -202,7 +217,7 @@ def _judge(inbox: Path, candidate: Candidate, sha: str, now: Callable[[], object
     """The gate's rules in the gate's order; raises ``_Stop`` on the first that does not hold."""
     ci, main = candidate.ci, candidate.main
     # copied before now() runs: the caller's dicts may change while they are judged
-    result, pending = _row(candidate.ci_row, CI_ROW_KEYS), _row(candidate.ci_pending, CI_PENDING_KEYS)
+    result, pending = _ci_row(candidate.ci_row), _row(candidate.ci_pending, CI_PENDING_KEYS)
     if type(ci) is not str or not _CI_RE.fullmatch(ci):  # before it becomes part of a file name
         raise _Stop("ci name malformed")
     facts = _key2(inbox, sha)

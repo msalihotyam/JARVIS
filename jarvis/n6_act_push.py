@@ -12,7 +12,9 @@ What the caller injects into ``act``:
   ``.on`` field, not its result object.
 - ``claims.claim(sha)``: one atomic test-and-set across threads and processes,
   durable before it returns. ``True`` = taken by this call, ``False`` = already
-  held. ``claims.release(sha)`` drops the claim this call took.
+  held. ``claims.release(sha)`` drops the claim this call took, or one an ended
+  process left behind (below).
+- ``facts``: handed to ``push_main`` as they are; see ``n6_pushgate.facts_refusal``.
 - ``git``: a ``Git`` runner, normally ``temp_git(root)``. It takes a whole
   repository only; a worktree checkout is no valid source or remote.
 - ``repo``: one ``act`` call per source clone, because calls in one clone share
@@ -21,6 +23,12 @@ What the caller injects into ``act``:
   renamed or edited by hand is an accepted limit (decision of 22 Dec 2026, series
   N6ACTPUSH1), because it can end as ``unknown`` with the claim kept, never as a
   false ``pushed``.
+
+A claim that is held although this process never had the sha in hand comes from
+a process that ended in the middle. ``act`` then reads remote main and pushes
+nothing: the sha is there, ``pushed``; it is not, the claim is freed and a later
+call may try again; not readable, the claim stays. Another live process looks
+the same from here, so who wires this runs ``act`` in one process at a time.
 """
 
 from __future__ import annotations
@@ -73,6 +81,10 @@ _PINS = tuple(x for pin in (
     "core.commitGraph=false",
     # A .rev file is a second statement about where objects lie in a pack.
     "pack.readReverseIndex=false") for x in ("-c", pin))
+# The shas whose claim this process took or is resolving. Empty after a restart, which is how
+# an abandoned claim is told from our own; claim and mark are one step under the lock.
+_LOCK = threading.Lock()
+_OURS: set[str] = set()
 # The only config keys a repository may hold: what init and clone write, and keys that
 # move nothing. Any other key can name another remote, store or work tree to write to.
 _CONFIG_KEY = re.compile(
@@ -82,8 +94,8 @@ _CONFIG_KEY = re.compile(
 
 
 class Act(NamedTuple):
-    """``outcome``: ``nothing`` (not N6's), ``refused`` (no push), ``pushed`` or
-    ``unknown`` (a push may have happened; the claim stays for a person)."""
+    """``outcome``: ``nothing`` (not N6's), ``refused`` (no push), ``pushed`` (also when
+    an earlier process pushed it) or ``unknown`` (a push may have happened; the claim stays for a person)."""
 
     outcome: str
     reason: str
@@ -341,10 +353,51 @@ def temp_git(root: Path) -> Git:
     return run
 
 
+def _release(release: Callable[[str], object], sha: str) -> None:
+    with _LOCK:
+        release(sha)
+        _OURS.discard(sha)
+
+
+def _on_remote_main(git: Git, repo: object, remote: object, sha: str) -> bool:
+    """Whether remote main holds ``sha`` now; anything but a clear answer raises."""
+    if not isinstance(repo, Path) or not repo.is_absolute() or not isinstance(remote, Path) \
+            or not remote.is_absolute() or str(remote).replace("\\", "/").startswith("//"):
+        raise GitUnavailable("repo and remote must be absolute local paths")
+    if git(repo, "fetch", "--no-tags", str(remote), "refs/heads/main")[0] != 0:
+        raise GitUnavailable("fetch failed")
+    rc, out = git(repo, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}")
+    main = out.strip()
+    if rc != 0 or not _SHA_RE.fullmatch(main):
+        raise GitUnavailable("no remote main")
+    rc = git(repo, "merge-base", "--is-ancestor", sha, main)[0]
+    if type(rc) is not int or rc not in (0, 1):
+        raise GitUnavailable("merge-base failed")
+    return rc == 0
+
+
+def _resolve_open_claim(git: Git, repo: object, remote: object, sha: str,
+                        release: Callable[[str], object]) -> Act:
+    """The claim an ended process left on ``sha``, settled by what remote main shows. Never pushes."""
+    try:
+        there = _on_remote_main(git, repo, remote, sha)
+    except Exception as exc:  # noqa: BLE001 - not read is not "not there"
+        with _LOCK:
+            _OURS.discard(sha)  # the next call reads again
+        return Act("refused", "claim_open: remote main unreadable: " + type(exc).__name__, sha)
+    if there:
+        return Act("pushed", "found on remote main after a restart", sha)
+    try:
+        _release(release, sha)
+    except Exception:  # noqa: BLE001 - the sha stays claimed; a person looks
+        return Act("refused", "release_failed: not on remote main after a restart", sha)
+    return Act("refused", "claim_freed: not on remote main after a restart", sha)
+
+
 def act(candidate: object, taken_over: Callable[[str], object], claims: object, *, git: Git,
         repo: object, remote: object, approval_name: object, approval: object,
         author_lane: object, ci_state: Callable[[str, str], object],
-        now: Callable[[], object]) -> Act:
+        now: Callable[[], object], facts: object) -> Act:
     """Push ``candidate`` through ``push_main`` at most once; never raises."""
     try:
         yes = taken_over(GROUP)
@@ -359,9 +412,15 @@ def act(candidate: object, taken_over: Callable[[str], object], claims: object, 
         claim, release = claims.claim, claims.release  # type: ignore[attr-defined]
         if not callable(claim) or not callable(release):
             return Act("refused", "claim_failed", candidate)
-        claimed = claim(candidate)
+        with _LOCK:
+            claimed = claim(candidate)
+            abandoned = claimed is False and candidate not in _OURS
+            if claimed is True or abandoned:
+                _OURS.add(candidate)  # a second caller stops here, also while the remote is read
     except Exception:  # noqa: BLE001 - it may have been taken; never act on a maybe
         return Act("refused", "claim_failed", candidate)
+    if abandoned:
+        return _resolve_open_claim(git, repo, remote, candidate, release)
     if claimed is False:
         return Act("refused", "already_claimed", candidate)
     if claimed is not True:
@@ -385,7 +444,7 @@ def act(candidate: object, taken_over: Callable[[str], object], claims: object, 
 
     try:
         verdict = push_main(watched, repo, remote, candidate, approval_name, approval,
-                            author_lane, ci_state, now)
+                            author_lane, ci_state, now, facts)
     except Exception as exc:  # noqa: BLE001 - push_main promises not to; keep the claim if it does
         return Act("unknown", "push_main raised " + type(exc).__name__, candidate)
     if push_started and verdict == Verdict("pushed", verdict.reason, candidate):
@@ -394,7 +453,7 @@ def act(candidate: object, taken_over: Callable[[str], object], claims: object, 
     if push_started or verdict.status not in ("refused", "blocked"):
         return Act("unknown", verdict.reason, candidate)
     try:
-        release(candidate)
+        _release(release, candidate)
     except Exception:  # noqa: BLE001 - the sha stays claimed; a person looks
         return Act("refused", "release_failed: " + verdict.reason, candidate)
     return Act("refused", verdict.reason, candidate)
