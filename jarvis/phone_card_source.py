@@ -9,8 +9,10 @@ not written there today, so the caller that wires this has to add them:
 
 The class is read from the first line of the row's text, where ``card_flow``
 puts the card kind. Only a plan card is answered (Salih, 22 Dec): every other
-card is decided at the PC. The title is plain text and is NOT redacted here;
-the sender runs its key and token filter on it.
+card is decided at the PC. The caller passes the sender's key and token filter
+in: it sees the whole original body before any line split, cleaning or cut,
+because each of those can break a key into a part no later filter knows. A body
+it does not pass makes the card secret.
 """
 
 from __future__ import annotations
@@ -34,11 +36,12 @@ class PhoneCard:
     secret: bool
 
 
-def card_for_reply(rows, reply_key) -> PhoneCard | None:
+def card_for_reply(rows, reply_key, redact) -> PhoneCard | None:
     """The one open phone card under this reply, or None. Never raises.
 
     None also means doubt: two open cards under one reply (whatever their
-    class), or rows of one card that disagree.
+    class), or rows of one card that disagree. redact(body) must answer with
+    flagged exactly False, else the card is secret and has no title.
     """
     if type(rows) not in (list, tuple) or not _is_key(reply_key):
         return None
@@ -65,7 +68,7 @@ def card_for_reply(rows, reply_key) -> PhoneCard | None:
     parts = _SHOWN.fullmatch(text)
     if parts is None or parts[1] not in PHONE_CLASSES:
         return None
-    if secret:
+    if secret or not _passes(parts[2], redact):
         return PhoneCard(card_id, parts[1], "", True)
     title = _title(parts[2])
     return PhoneCard(card_id, parts[1], title, False) if title else None
@@ -78,6 +81,14 @@ def _is_key(value):
 def _same(value, wanted):
     """Equal and of the same exact type: True is not 1, a str subclass is not a str."""
     return type(value) is type(wanted) and value == wanted
+
+
+def _passes(body, redact):
+    """True only when the filter ran on the whole body and found nothing."""
+    try:
+        return redact(body).flagged is False
+    except Exception:  # fail closed: no filter, a broken one or a refusal counts as a find
+        return False
 
 
 def _title(text):

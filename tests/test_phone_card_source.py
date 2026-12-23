@@ -3,7 +3,7 @@
 import unittest
 from types import SimpleNamespace
 
-from jarvis import card_flow
+from jarvis import card_flow, talk_redact
 from jarvis.phone_card_source import TITLE_MAX, PhoneCard, card_for_reply
 
 REPLY, HASH = "reply-1", "ab" * 32
@@ -26,6 +26,11 @@ class _Hostile:
         raise RuntimeError("private")
 
 
+def look(rows, key, redact=talk_redact.redact):
+    """With the real filter unless a test names another one."""
+    return card_for_reply(rows, key, redact)
+
+
 def shown(kind="plan", body="Three slices"):
     return f"{kind} run-7\n{HASH}\n\n{body}"
 
@@ -42,11 +47,21 @@ def without(name):
 
 
 OPEN = PhoneCard(ID, "plan", "Three slices", False)
+SECRET = PhoneCard(ID, "plan", "", True)
+
+# Made-up keys, put together here so no scanner takes this file for a leak.
+KEYS = {
+    "aws": "AKIA" + "Q7RT" * 4,
+    "google": "AIza" + "Sy4bC7d" * 5,
+    "github": "ghp_" + "a1B2c3" * 6,
+    "openai": "sk-" + "a1b2c3d4" * 4,
+    "telegram": "1234567890:" + "AAb3cD5" * 5,
+}
 
 
 class NegativeTests(unittest.TestCase):
     def none(self, *rows, key=REPLY):
-        self.assertIsNone(card_for_reply(list(rows), key))
+        self.assertIsNone(look(list(rows), key))
 
     def test_neg_closed_card_not_returned(self):
         for state in ("APPROVED", "REJECTED", "EXPIRED", "FAILED", "pending", "", None, 1, _Str("PENDING")):
@@ -101,8 +116,8 @@ class NegativeTests(unittest.TestCase):
     def test_neg_secret_card_has_no_title(self):
         for secret in (True, None, 0, "", "False", _Hostile()):
             with self.subTest(secret=type(secret).__name__):
-                self.assertEqual(card_for_reply([row(secret=secret)], REPLY), PhoneCard(ID, "plan", "", True))
-        self.assertEqual(card_for_reply([without("secret")], REPLY), PhoneCard(ID, "plan", "", True))
+                self.assertEqual(look([row(secret=secret)], REPLY), PhoneCard(ID, "plan", "", True))
+        self.assertEqual(look([without("secret")], REPLY), PhoneCard(ID, "plan", "", True))
 
     def test_neg_unreadable_title_not_returned(self):
         self.none(row(text=shown(body=" \n\u202e\u200b\x00\n")))
@@ -120,36 +135,87 @@ class NegativeTests(unittest.TestCase):
     def test_neg_bad_rows_input_returns_none(self):
         for rows in (None, 7, "rows", row(), {ID: row()}, iter([row()]), _Hostile()):
             with self.subTest(rows=type(rows).__name__):
-                self.assertIsNone(card_for_reply(rows, REPLY))
+                self.assertIsNone(look(rows, REPLY))
+
+
+class KeyInTitleTests(unittest.TestCase):
+    """The filter sees the whole original body, so no part of a key gets into the title."""
+
+    def secret(self, body, redact=talk_redact.redact):
+        self.assertEqual(look([row(text=shown(body=body))], REPLY, redact), SECRET)
+
+    def test_neg_whole_key_gives_secret_card(self):
+        for name, key in KEYS.items():
+            with self.subTest(key=name):
+                self.secret("Use " + key + " now")
+
+    def test_neg_key_across_the_cut_gives_secret_card(self):
+        for name, key in KEYS.items():
+            for inside in (1, 5, len(key) // 2, len(key) - 1):  # characters of the key before the cut
+                with self.subTest(key=name, inside=inside):
+                    self.secret("x" * (TITLE_MAX - 2 - inside) + " " + key)
+
+    def test_neg_break_inside_key_gives_secret_card(self):
+        breaks = ("\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029",
+                  "\t", "\x00", "\x07", "\x1f", "\x7f", "\u200b", "\u200d", "\u202e", "\u2060", "\ufeff", "\u00ad")
+        for name, key in KEYS.items():
+            for mark in breaks:
+                for at in (2, len(key) // 2, len(key) - 2):
+                    with self.subTest(key=name, mark=ascii(mark), at=at):
+                        self.secret(key[:at] + mark + key[at:])
+
+    def test_neg_key_below_the_title_line_gives_secret_card(self):
+        self.secret("Three slices\n\nUse " + KEYS["aws"])
+
+    def test_neg_failed_filter_gives_secret_card(self):
+        def broken(_):
+            raise RuntimeError("private")
+
+        answers = [None, "Three slices", talk_redact.Refusal("redaction_failed")]
+        answers += [SimpleNamespace(text="Three slices", flagged=flag) for flag in (True, None, 0, "")]
+        for redact in (None, "redact", broken, *[lambda _, got=got: got for got in answers]):
+            with self.subTest(redact=repr(redact)[:80]):
+                self.secret("Three slices", redact)
+
+    def test_filter_gets_the_original_body_once(self):
+        seen = []
+
+        def redact(text):
+            seen.append(text)
+            return talk_redact.redact(text)
+
+        body = "\n A\tb\u202e c \r\n" + "x" * 200 + "\u2028end"
+        self.assertEqual(look([row(text=shown(body=body))], REPLY, redact).title, "A b c")
+        self.assertEqual(seen, [body])
 
 
 class CardTests(unittest.TestCase):
     def test_pending_plan_card_returned(self):
-        self.assertEqual(card_for_reply([row()], REPLY), OPEN)
-        self.assertEqual(card_for_reply((row(reply_to=12),), 12), OPEN)
+        self.assertEqual(look([row()], REPLY), OPEN)
+        self.assertEqual(look((row(reply_to=12),), 12), OPEN)
 
     def test_repeated_row_is_one_card(self):
-        self.assertEqual(card_for_reply([row(), row()], REPLY), OPEN)
+        self.assertEqual(look([row(), row()], REPLY), OPEN)
 
     def test_closed_card_and_other_replies_do_not_hide_the_open_one(self):
         rows = [row(card_id=OTHER_ID), row(card_id=OTHER_ID, state="REJECTED"),
                 row(card_id="card-" + "3" * 32, reply_to="reply-2"), row()]
-        self.assertEqual(card_for_reply(rows, REPLY), OPEN)
+        self.assertEqual(look(rows, REPLY), OPEN)
 
     def test_bad_row_does_not_stop_the_pass(self):
         bad = [None, 7, "x", [], _Dict(row()), {}, row(card_id=[]), row(kind="message", state="APPROVED")]
-        self.assertEqual(card_for_reply([*bad, row()], REPLY), OPEN)
+        self.assertEqual(look([*bad, row()], REPLY), OPEN)
 
     def test_title_is_one_clean_short_line(self):
         for body, title in (("\n  \n A\tb\u202e c \nsecond", "A b c"), ("x" * TITLE_MAX, "x" * TITLE_MAX),
                             ("x" * (TITLE_MAX + 1), "x" * (TITLE_MAX - 1) + "…")):
             with self.subTest(title=title):
-                self.assertEqual(card_for_reply([row(text=shown(body=body))], REPLY).title, title)
+                self.assertEqual(look([row(text=shown(body=body))], REPLY).title, title)
 
     def test_input_rows_unchanged(self):
         rows = [row(), row(card_id=OTHER_ID, state="REJECTED")]
         before = [dict(r) for r in rows]
-        card_for_reply(rows, REPLY)
+        look(rows, REPLY)
         self.assertEqual(rows, before)
 
 
@@ -162,7 +228,7 @@ class CardFlowRowTests(unittest.TestCase):
                               Tap=lambda *a: a)
         store = SimpleNamespace(
             create=lambda *a: SimpleNamespace(verdict="created", card=SimpleNamespace(card_id=ID)),
-            resolve=lambda tap: SimpleNamespace(verdict="REJECTED"))
+            resolve=lambda tap: SimpleNamespace(verdict="REJECTED", reason=""))
         self.flow = card_flow.CardFlow(
             store=store, card_api=api, check_tap=lambda *a: SimpleNamespace(allowed=True),
             write_row=self.write, actions={"plan": lambda *a: True, "command": lambda *a: True},
@@ -177,14 +243,14 @@ class CardFlowRowTests(unittest.TestCase):
 
     def test_real_rows_open_then_closed(self):
         self.assertEqual(self.flow.create("plan", "Three slices", "run-7", HASH).verdict, card_flow.CREATED)
-        self.assertEqual(card_for_reply(self.under_reply(), REPLY), OPEN)
-        self.assertIsNone(card_for_reply(self.rows, REPLY))  # as written today: no reply key
+        self.assertEqual(look(self.under_reply(), REPLY), OPEN)
+        self.assertIsNone(look(self.rows, REPLY))  # as written today: no reply key
         self.assertEqual(self.flow.tap({"card_id": ID, "choice": "reject"}).verdict, card_flow.REJECTED)
-        self.assertIsNone(card_for_reply(self.under_reply(), REPLY))
+        self.assertIsNone(look(self.under_reply(), REPLY))
 
     def test_real_command_row_not_returned(self):
         self.assertEqual(self.flow.create("command", "Run it", "run-7", HASH).verdict, card_flow.CREATED)
-        self.assertIsNone(card_for_reply(self.under_reply(), REPLY))
+        self.assertIsNone(look(self.under_reply(), REPLY))
 
 
 if __name__ == "__main__":
