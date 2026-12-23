@@ -288,6 +288,23 @@ class SignalTests(Base):
         self.assertEqual(rig.started, [self.child])
         self.assertEqual(self.state()["state"], "stopped")
 
+    def test_stop_wins_over_give_up(self):
+        for name in [n for n in ("SIGINT", "SIGBREAK") if hasattr(signal, n)]:
+            with self.subTest(signal=name):
+                hook, fired = ctrl_c(name)
+                # the stop order arrives while the last allowed child still runs; its exit would be the give-up crash
+                procs = [Proc(CRASH) for _ in range(watch.MAX_RESTARTS)] + [Proc(None, CRASH), Proc(0)]
+                rig = Rig(procs, on_sleep=lambda r: hook(r) if len(r.started) == watch.MAX_RESTARTS + 1 else None)
+                code, out = self.go(rig)
+                self.assertEqual(code, CRASH)  # the child's code, not GAVE_UP
+                self.assertNotIn(watch.GAVE_UP_LINE, out)
+                self.assertEqual(len(out.splitlines()), watch.MAX_RESTARTS)  # only the restart lines
+                self.assertEqual(len(fired), 1)
+                self.assertEqual(len(rig.started), watch.MAX_RESTARTS + 1)
+                body = self.state()
+                self.assertEqual((body["state"], len(body["restarts"]), body["last_code"]),
+                                 ("stopped", watch.MAX_RESTARTS, CRASH))
+
     def test_a_child_alive_after_the_grace_period_is_left_running(self):
         hook, _ = ctrl_c()
         rig = Rig([Proc(None)], on_sleep=hook)

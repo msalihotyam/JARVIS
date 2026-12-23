@@ -40,6 +40,18 @@ class DaySummaryTests(unittest.TestCase):
         self.assertEqual(lines[1:], ["• done — bitti", "• failed — olmadı", "• stopped — durduruldu",
                                      "• running — sürüyor", "• x — durumu belirsiz", "• n — durumu belirsiz"])
 
+    def test_unhashable_state_does_not_raise(self):
+        class NoHash(str):
+            def __hash__(self):
+                raise RuntimeError("no hash")
+
+        good = ("iyi", "done", local(8), local(9))
+        for state in ([], ["done"], {}, set(), ([],), NoHash("done"), None, 1, True, b"done"):
+            for ended in (None, local(11)):
+                with self.subTest(state=type(state).__name__, ended=ended):
+                    self.assertEqual(summarize([("kötü", state, local(10), ended), good], NOW),
+                                     "Bugün 2 iş: 1 bitti, 1 durumu belirsiz\n• iyi — bitti\n• kötü — durumu belirsiz")
+
     def test_local_day_window_edges(self):
         rows = [("dün", "done", local(23, 59, day=16), local(23, 59, day=16)),
                 ("gece", "done", local(0, 0), local(0, 1)),

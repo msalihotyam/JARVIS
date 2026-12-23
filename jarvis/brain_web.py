@@ -25,8 +25,9 @@ Refused = namedtuple("Refused", "code")
 
 
 _LABEL = r"(?!-)[a-z0-9-]{1,63}(?<!-)"
-#: A DNS name: ASCII labels (punycode xn-- included), at least one dot, a top label with a letter (so no IP literal).
-_HOST = re.compile(rf"(?:{_LABEL}\.)+(?=[a-z0-9-]*[a-z]){_LABEL}")
+#: A DNS name: ASCII labels (punycode xn-- included), at least one dot, a top label with a letter
+#: that is not 0x<hex>, which a browser reads as a number (so no IP literal).
+_HOST = re.compile(rf"(?:{_LABEL}\.)+(?!0x[0-9a-f]*\Z)(?=[a-z0-9-]*[a-z]){_LABEL}")
 #: urlsplit silently drops tab/CR/LF (so "a.example\tsecret" parses as host "a.examplesecret"): such a URL is never trusted.
 _RAW_BAD = re.compile(r"[\s\x00-\x1f\x7f\\]")
 

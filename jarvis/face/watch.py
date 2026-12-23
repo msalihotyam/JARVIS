@@ -147,7 +147,7 @@ class Watch:
                 return 2
             now = self.clock()
             self.window = [t for t in self.window if now - t < WINDOW_S]
-            if len(self.window) >= MAX_RESTARTS:
+            if len(self.window) >= MAX_RESTARTS and not self.stop:  # a stop order wins over giving up
                 self.write_state("gave_up", code)
                 _say(GAVE_UP_LINE)
                 return GAVE_UP

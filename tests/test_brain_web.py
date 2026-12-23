@@ -192,6 +192,20 @@ class HostTests(unittest.TestCase):
         only_bad = brain_web.make_searcher(Factory(Adapter(result=found(self.CDX))))("hava durumu istanbul")
         self.assertEqual(only_bad, brain_web.Ok("Hava açık.", (), ()))
 
+    def test_hex_like_last_label_refused(self):
+        # a browser reads a last label 0x<hex> as a number, so such a host is an IPv4 address and not a name
+        bad = ("https://1.0x7f/", "https://0x7f.0x1/", "https://1.0X7F/p", "https://1.2.3.0x4:80/p", "https://127.0x/",
+               "https://news.example.0xff/")
+        for url in bad:
+            with self.subTest(url=url):
+                self.assertEqual(brain_web._host(url), "")
+        out = brain_web.make_searcher(Factory(Adapter(result=found(self.GOOD, *bad))))("hava durumu istanbul")
+        self.assertEqual(out, brain_web.Ok("Hava açık.", (self.GOOD,), ("news.example.com",)))
+        for url, host in (("https://0x7f.example/", "0x7f.example"), ("https://a.0x7g/", "a.0x7g"),
+                          ("https://a.x0x7f/", "a.x0x7f")):  # not a number: still a name
+            with self.subTest(url=url):
+                self.assertEqual(brain_web._host(url), host)
+
     def test_valid_idn_punycode_host_kept(self):  # F1
         urls = ("https://xn--bcher-kva.example/p", "https://WWW.Example-1.co.uk:8443/p?q=1",
                 "https://%s.example/p" % ("a" * 63))

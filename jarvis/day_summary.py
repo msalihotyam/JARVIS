@@ -43,9 +43,11 @@ def _title(value):
 
 
 def _durum(state, ended):
+    if type(state) is not str:  # before any lookup: an unhashable state costs its own row, not the whole day
+        return OTHER
     if ended is None and state in _ENDED_CLAIMS:
         return DURUM["running"]  # ended None means still running: an end claim without an end time is not trusted
-    return DURUM.get(state, OTHER) if isinstance(state, str) else OTHER
+    return DURUM.get(state, OTHER)
 
 
 def _day_start_ms(now, offset_minutes):
