@@ -23,7 +23,7 @@ from jarvis.work_provider import Refused, slice_steps
 from tests.adversarial import HOSTILE_PATH_PARTS, each
 from tests.test_work_clarify_dialog import REST
 from tests.test_work_plan import example
-from tests.test_work_planner import FakePlanner
+from tests.test_work_planner import FakePlanner, covering
 
 BOOT = "0123456789abcdef"
 NOW = datetime(2026, 10, 1, 9, tzinfo=timezone.utc)
@@ -31,7 +31,8 @@ START = int(NOW.timestamp())
 ITEM = item_id({"part": "V2", "work": "tarif defteri", "status": "sırada", "tone": "wait"})
 RUN = "item-" + ITEM
 CLASSES = {key: example()[key] for key in ("connector_classes", "operation_classes")}
-SLICE = example()["slices"][0]
+COVERED = covering("unit", "contract-1")  # contract-1 is the one example of the brief
+SLICE = COVERED["slices"][0]
 
 
 class IntakeBase(unittest.TestCase):
@@ -55,7 +56,7 @@ class IntakeBase(unittest.TestCase):
 
     def plan(self, **changes):
         """A plan reply without declared action classes, so a new folder makes it small."""
-        return json.dumps({**example(), "project_root": self.root, "connector_classes": [],
+        return json.dumps({**example(), **COVERED, "project_root": self.root, "connector_classes": [],
                            "operation_classes": [], "expires_at": START + 7 * 86_400, **changes})
 
     def argv(self, mode, /, **changes):
@@ -547,6 +548,8 @@ class IntakePlanTests(IntakeBase):
         self.assertEqual("building", self.approve(taken["plan_hash"])["end"])
 
     def test_plan_without_slices_is_refused(self):
+        # only a brief of manual examples lets such a plan through the planner's own coverage check
+        self.write_brief(acceptance_examples=[{"text": "looks right", "manual": True}])
         self.assertNotTaken(self.plan(slices=[], child_count=0))
         self.assertEqual("awaiting_approval", self.intake()["end"])
 

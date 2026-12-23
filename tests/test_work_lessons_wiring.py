@@ -3,13 +3,12 @@
 import json
 import tempfile
 import unittest
-from dataclasses import dataclass
 
-from jarvis import work_driver, work_planner
+from jarvis import clarify, work_driver, work_planner
 from jarvis.work_ledger import EventKind, StepState, WorkStep
 from jarvis.work_lessons import FailureClass, FailureKind, planner_lessons
 from tests.test_work_driver import FAIL, KEY_A, PASS, RUN, T0, FakePorts, result, run_drive
-from tests.test_work_planner import FakePlanner
+from tests.test_work_planner import FakePlanner, covering
 from tests.test_work_plan import example
 
 
@@ -27,9 +26,10 @@ class LessonPorts(FakePorts):
         return [e for e in self.log if e[0] == "event" and e[3].get("gate") == "lesson"]
 
 
-@dataclass(frozen=True)
-class Brief:
-    goal: str = "tarif saklamak"
+def Brief():
+    """A brief with one acceptance example, which plan() covers (AC7PLANCOVER1)."""
+    return clarify.ProjectBrief(goal="tarif saklamak", acceptance_examples=(
+        clarify.AcceptanceExample("tarif ekle", "test_add"),))
 
 
 class LessonsWiringTest(unittest.TestCase):
@@ -41,7 +41,7 @@ class LessonsWiringTest(unittest.TestCase):
                           money_actions=False, manual_checks=False, jarvis_repo=False)
 
     def plan(self, **changes):
-        return json.dumps({**example(), "project_root": self.root, "connector_classes": [],
+        return json.dumps({**example(), **covering("unit", "contract-1"), "project_root": self.root, "connector_classes": [],
                            "operation_classes": [], **changes})
 
     def first_run(self):
@@ -113,7 +113,7 @@ class LessonsWiringTest(unittest.TestCase):
         self.assertEqual((led.plan, led.plan_hash, led.size), (base.plan, base.plan_hash, base.size))
         # a plan that follows the lesson out of the root is still refused by validation
         bad = "C:/Windows/evil.py"
-        reply = self.plan(targets=[bad], slices=[{**example()["slices"][0], "targets": [bad]}])
+        reply = self.plan(targets=[bad], slices=[{**covering("unit", "contract-1")["slices"][0], "targets": [bad]}])
         planner = FakePlanner(reply, reply, reply)
         got = work_planner.plan_project(Brief(), self.root, self.facts, planner, lessons=bait)
         self.assertIsInstance(got, work_planner.PlanFailed)

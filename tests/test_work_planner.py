@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from unittest import mock
@@ -35,6 +36,13 @@ class FakePlanner:
         return reply
 
 
+def covering(*check_ids):
+    """The checks and slices of example(), with the slice's one check copied under each id."""
+    base = example()
+    return {"checks": [{**base["checks"][0], "check_id": name} for name in check_ids],
+            "slices": [{**base["slices"][0], "check_ids": list(check_ids)}]}
+
+
 class PlannerTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -50,7 +58,7 @@ class PlannerTests(unittest.TestCase):
 
     def plan(self, **changes):
         # no declared action classes: those alone force large (CDXINT109 F2)
-        return json.dumps({**example(), "project_root": self.root, "connector_classes": [],
+        return json.dumps({**example(), **covering("unit", "contract-1"), "project_root": self.root, "connector_classes": [],
                            "operation_classes": [], **changes})
 
     def checkout(self, name="JARVIS"):
@@ -63,7 +71,7 @@ class PlannerTests(unittest.TestCase):
         """plan_project for root with JARVIS_ROOT = home; every reply targets targets."""
         root = str(root)
         reply = self.plan(project_root=root, targets=list(targets),
-                          slices=[{**example()["slices"][0], "targets": list(targets)}])
+                          slices=[{**covering("unit", "contract-1")["slices"][0], "targets": list(targets)}])
         facts = dict(target_folders=[root], existing_repo=True, outgoing_actions=False,
                      money_actions=False, manual_checks=False, jarvis_repo=True)
         planner = FakePlanner(reply, reply, reply)
@@ -282,7 +290,7 @@ class PlannerTests(unittest.TestCase):
         root, facts = work_planner.brief_facts(self.brief(), large_forced=False)
         for target in ("a%2A.py", "a%3f.py", "a＊.py", "a［1］.py"):
             with self.subTest(target=target):
-                reply = self.plan(slices=[{**example()["slices"][0], "targets": [target]}])
+                reply = self.plan(slices=[{**covering("unit", "contract-1")["slices"][0], "targets": [target]}])
                 planner = FakePlanner(reply, reply, reply)
                 result = work_planner.plan_project(self.brief(), root, facts, planner)
                 self.assertIn(work_planner.Refusal("glob", target), result.refusals)
@@ -323,6 +331,83 @@ class PlannerTests(unittest.TestCase):
         self.assertIsNone(self.say("evet", FakeModel(), planner, boot="boot-2"))
         self.assertEqual(planner.calls, [])
         self.assertIs(self.memory.latest_work_run(run_id).state, RunState.INTERRUPTED)
+
+
+class CoverageTests(unittest.TestCase):
+    """AC7PLANCOVER1: each example that is not manual needs its reserved check in the plan."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = str(Path(tmp.name) / "proj")
+        self.brief = clarify.fill_brief(clarify.ProjectBrief(), {
+            **REST, "goal": "tarif saklamak", "users": "ben", "platform": "Windows",
+            "target_location": self.root,
+            "acceptance_examples": [{"text": "tarif ekle", "check": "test_add"},
+                                    {"text": "ekran güzel", "check": "", "manual": True},
+                                    {"text": "tarif sil", "check": "test_delete"}]})
+
+    def reply(self, *check_ids, **changes):
+        return json.dumps({**example(), **covering(*check_ids), "project_root": self.root,
+                           "connector_classes": [], "operation_classes": [], **changes})
+
+    def ask(self, *replies, brief=None):
+        planner = FakePlanner(*replies)
+        _, facts = work_planner.brief_facts(self.brief, large_forced=True)
+        return work_planner.plan_project(brief or self.brief, self.root, facts, planner), planner
+
+    def test_plan_missing_an_example_is_refused(self):
+        result, planner = self.ask(*[self.reply("unit", "contract-1")] * 3)
+        self.assertIsInstance(result, work_planner.PlanFailed)
+        self.assertEqual([r.code for r in result.refusals], ["uncovered_example"])
+        self.assertEqual(len(planner.calls), 3)
+
+    def test_check_that_no_slice_uses_is_refused(self):
+        unused = self.reply("contract-1", "contract-3", slices=covering("contract-1")["slices"])
+        result, _ = self.ask(*[unused] * 3)
+        self.assertEqual([r.code for r in result.refusals], ["uncovered_example"])
+
+    def test_refusal_names_the_example(self):
+        result, planner = self.ask(self.reply("unit"), self.reply("contract-1", "contract-3"))
+        self.assertEqual(planner.calls[1]["refusals"], [
+            {"code": "uncovered_example",
+             "detail": "example 1: no slice uses a check with id contract-1: tarif ekle"},
+            {"code": "uncovered_example",
+             "detail": "example 3: no slice uses a check with id contract-3: tarif sil"}])
+        self.assertIsInstance(result, work_planner.Planned)
+        self.assertEqual(result.attempts, 2)
+
+    def test_refusal_quotes_a_bounded_example(self):
+        cap = work_planner.MAX_EXAMPLE_CHARS
+        brief = replace(self.brief, acceptance_examples=(
+            clarify.AcceptanceExample("x" * (cap + 1), "test_add"),))
+        result, _ = self.ask(*[self.reply("unit")] * 3, brief=brief)
+        self.assertTrue(result.refusals[0].detail.endswith(": " + "x" * cap))
+
+    def test_duplicate_check_id_is_a_refusal_not_a_crash(self):
+        result, planner = self.ask(*[self.reply("contract-1", "contract-3", "contract-3")] * 3)
+        self.assertIsInstance(result, work_planner.PlanFailed)
+        self.assertIn("duplicate_check", [r.code for r in result.refusals])
+        self.assertEqual(len(planner.calls), 3)
+
+    def test_unreadable_contract_is_refused_before_any_model_call(self):
+        for brief, code in ((replace(self.brief, acceptance_examples=()), "no_examples"),
+                            (object(), "input")):
+            with self.subTest(code=code):
+                result, planner = self.ask(brief=brief)
+                self.assertIsInstance(result, work_planner.PlanFailed)
+                self.assertEqual([r.code for r in result.refusals], [code])
+                self.assertEqual((result.attempts, planner.calls), (0, []))
+
+    def test_covered_plan_passes(self):
+        result, planner = self.ask(self.reply("contract-1", "contract-3"))
+        self.assertIsInstance(result, work_planner.Planned)
+        self.assertEqual(result.attempts, 1)
+        block = planner.calls[0]["contract"]
+        self.assertIs(block["untrusted"], True)
+        self.assertEqual([(i["number"], i["text"], i["manual"], i["check_id"]) for i in block["items"]],
+                         [(1, "tarif ekle", False, "contract-1"), (2, "ekran güzel", True, ""),
+                          (3, "tarif sil", False, "contract-3")])
 
 
 if __name__ == "__main__":
