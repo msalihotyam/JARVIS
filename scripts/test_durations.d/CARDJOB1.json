@@ -1,1 +1,1 @@
-{"version":1,"classes":{"tests.test_card_job.ApprovedTests":0.1,"tests.test_card_job.LedgerTests":0.1,"tests.test_card_job.OnceTests":0.2,"tests.test_card_job.RefusedCardTests":0.1,"tests.test_card_job.RefusedJobTests":0.1}}
+{"version":1,"classes":{"tests.test_card_job.ApprovedTests":0.1,"tests.test_card_job.LedgerTests":0.1,"tests.test_card_job.OnceTests":0.3,"tests.test_card_job.RefusedCardTests":0.1,"tests.test_card_job.RefusedJobTests":0.1}}
