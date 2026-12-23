@@ -480,6 +480,107 @@ class PassTest(LiveWorld):
         self.assertEqual(self.of(got, "w0"), ["telegram"])
         self.assertEqual([self.of(got, f"x{n}") for n in range(5)], [ROUTE] * 4 + [["summary"]])
 
+    def midnight(self):
+        """The first second of the next Istanbul day."""
+        offset = attn_plan.ISTANBUL_OFFSET_S
+        return (NOW + offset) // DAY * DAY + DAY - offset
+
+    def written(self, prefix="old", place="away", at=None, count=4, **more):
+        """Important alerts whose route was written just before midnight and got no step."""
+        at = self.midnight() - 60 if at is None else at
+        got = self.tick(at, place, facts(runs=self.runs(count, at - 60, prefix)), **more)
+        self.assertEqual((got.steps, len(got.raised)), ((), count))
+        rows = [alert for alert in self.ledger().values() if alert.key.startswith(f"run_decision:{prefix}")]
+        self.assertEqual([(alert.steps, alert.released) for alert in rows], [({}, frozenset())] * count)
+        self.assertTrue(all(alert.route and alert.planned_at == at for alert in rows))
+
+    def locked(self, *steps):
+        """The ledger cannot take a claim of these steps now."""
+        real = attn_ledger.claim_step
+
+        def claim(path, key, step, *rest):
+            return attn_ledger.Refused("locked") if step in steps else real(path, key, step, *rest)
+        return mock.patch.object(attn_ledger, "claim_step", side_effect=claim)
+
+    def test_neg_routes_without_a_step_compete_for_the_new_day(self):
+        flagged = {"redact": lambda text: SimpleNamespace(flagged=True, text=text)}
+        for name, more in (("no chat id", {"chat_id": None}), ("flagged", flagged)):
+            with self.subTest(name):
+                self.path += "x"
+                self.calls.clear()
+                self.written(**more)
+                now = self.midnight() + 60
+                got = self.tick(now, "away", facts(runs=self.runs(4, now - 30, "new")))
+                self.assertEqual([self.of(got, f"old{n}") for n in range(4)], [["telegram"]] * 4)
+                self.assertEqual([self.of(got, f"new{n}") for n in range(4)], [["summary"]] * 4)
+                self.assertEqual(self.calls.count("telegram"), attn_plan.B_PER_DAY)
+                for later in (now + 60, now + DAY):
+                    self.assertEqual(self.tick(later, "away").steps, ())
+
+    def test_neg_route_without_a_step_over_the_cap_gets_one_line_only(self):
+        self.written(chat_id=None)
+        now = self.midnight() + 60
+        with self.locked("telegram"):  # still no step: they hold the places of this pass only
+            self.assertEqual(self.tick(now, "away").steps, ())
+        with mock.patch.object(attn_run, "_told_today", return_value=3):
+            got = self.tick(now + 60, "away")
+        self.assertEqual([self.of(got, f"old{n}") for n in range(4)], [["telegram"]] + [["summary"]] * 3)
+        self.assertEqual(attn_run._told_today(self.ledger(), now + 60), 1)
+        for later in (now + 120, now + DAY):  # the written telegram step is not asked again
+            self.assertEqual(self.tick(later).steps, ())
+
+    def test_neg_refused_line_over_the_cap_is_tried_again_as_a_line(self):
+        self.written(count=1, chat_id=None)
+        now = self.midnight() + 60
+        self.answer["summary"] = False
+        with mock.patch.object(attn_run, "_told_today", return_value=4):
+            self.assertEqual(self.took(self.tick(now, "away")), ["summary"])
+        self.answer["summary"] = True
+        self.assertEqual(self.took(self.tick(now + 300)), ["summary"])
+        self.assertEqual(self.tick(now + 600).steps, ())
+
+    def test_neg_route_without_a_step_stays_as_it_was_written(self):
+        self.written(count=1, chat_id=None)
+        self.assertEqual(self.took(self.tick(self.midnight() + 60)), ["telegram"])  # he is at the PC now
+
+    def test_neg_summary_route_without_a_step_takes_no_place(self):
+        before = self.midnight() - 120
+        self.tick(before, found=facts(runs=self.runs(4, before - 60, "full")))
+        with self.locked("summary"):
+            self.written(place="active", count=1)
+        now = self.midnight() + 60
+        got = self.tick(now, found=facts(runs=self.runs(5, now - 30, "new")))
+        self.assertEqual(self.of(got, "old0"), ["summary"])
+        self.assertEqual([self.of(got, f"new{n}") for n in range(5)], [ROUTE] * 4 + [["summary"]])
+
+    def test_neg_missing_step_after_midnight_takes_no_place_of_the_new_day(self):
+        before, now = self.midnight() - 60, self.midnight() + 300
+        self.answer["telegram"] = Refused(403)
+        self.assertEqual(self.took(self.tick(before, found=facts(runs=self.runs(1, before - 60, "old")))), ROUTE)
+        self.answer["telegram"] = Ok({})
+        self.assertEqual(self.took(self.tick(now)), ["telegram"])
+        got = self.tick(now + 60, found=facts(runs=self.runs(5, now, "new")))
+        self.assertEqual([self.of(got, f"new{n}") for n in range(5)], [ROUTE] * 4 + [["summary"]])
+
+    def test_neg_claim_given_back_after_midnight_keeps_its_first_day(self):
+        before, now = self.midnight() - 60, self.midnight() + 300
+        self.answer["telegram"] = Refused(403)
+        with mock.patch.object(attn_ledger, "release_step", return_value=attn_ledger.Refused("locked")):
+            self.tick(before, "away", facts(runs=self.runs(1, before - 60, "old")))
+        self.answer["telegram"] = Ok({})
+        self.assertEqual(self.took(self.tick(now, "away")), ["telegram"])
+        alert, = self.ledger().values()
+        self.assertEqual([at for _, _, at in alert.released], [before])
+        got = self.tick(now + 60, "away", facts(runs=self.runs(5, now, "new")))
+        self.assertEqual([self.of(got, f"new{n}") for n in range(5)], [["telegram"]] * 4 + [["summary"]])
+
+    def test_neg_written_route_decides_when_ring_and_toast_could_not_be_claimed(self):
+        with self.locked("ring", "toast"):
+            self.assertEqual(self.took(self.tick(found=facts(runs=self.runs(1)))), ["telegram"])
+        self.assertEqual(self.took(self.tick(NOW + 60)), ["ring", "toast"])
+        self.assertEqual(self.tick(NOW + 120).steps, ())
+        self.assertEqual(self.calls, ["telegram", "ring", "toast"])
+
     def test_neg_two_passes_at_once_keep_the_cap(self):
         inner = []
 
