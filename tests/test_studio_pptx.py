@@ -214,7 +214,7 @@ class HostileInputTests(unittest.TestCase):
         def check(text):
             with lib_missing():
                 self.assertIn(render(deck(bullets([bul(text)]))), (MISSING, bad("text")))
-                self.assertIn(render(deck(table([[text]]))), (MISSING, bad("cell")))
+                self.assertIn(render(deck(table([[text]]))), (MISSING, bad("cell"), bad("cell_script")))
                 self.assertIn(render(deck(subtitle=text)), (MISSING, bad("subtitle")))
 
         each(self, HOSTILE_TEXT, check)
@@ -507,7 +507,8 @@ class FakeLibraryRenderTests(unittest.TestCase):
             ("words at 12 columns", " ".join(["bcdef"] * 10), 12),
             ("hyphens at 6 columns", "-".join(["abcde"] * 19), 6),
             ("wide letters at 12 columns", "Wa" * 19, 12),
-            ("emoji at 12 columns", "\U0001f600" * 19, 12),
+            ("widest signs at 12 columns", "\u2030" * 19, 12),
+            ("question marks at 2 columns", "\n".join([("b" * 9 + "'" + "b" * 8 + "?") * 3] * 7), 2),
         ):
             with self.subTest(name=name):
                 self.assertEqual(self.render(deck(table([[cell] * columns]))), bad("slide 1 row 1 too tall"))
@@ -532,7 +533,6 @@ class FakeLibraryRenderTests(unittest.TestCase):
             ("-".join(["abcde"] * 10), 6, 10),
             ("\u2013".join(["abcde"] * 10), 6, 10),
             ("ab-cd ab-cd", 6, 2),
-            ("\u6f22\u6f22abc\u6f22", 12, 3),  # a Latin word between East Asian characters moves whole
             ("m\u00fc\u015fteri memnuniyeti", 6, 3),
             ("abcdefg:hijk", 6, 2),
             ("-oboe,\u011fnmha", 6, 3),  # more lines when the comma is no place to break
@@ -540,14 +540,79 @@ class FakeLibraryRenderTests(unittest.TestCase):
             ("a b-cdef", 12, 3),
             ("-ab/cdef", 12, 3),  # more lines when the slash is no place to break
             ("/ab:cdef", 12, 3),  # more lines when the slash is one and the colon is not
-            ("\u6f22abcd\u6f22", 12, 3),
-            ("\U0001f600\U0001f600a", 12, 3),  # an emoji is wider than two characters
+            ("\u2030\u2030a", 12, 3),  # a sign on neither width list counts as four
+            ("\u2264\u2265a", 12, 2),
+            ("\u20ac\u20baa", 12, 2),
+            ("g\u0306u\u0308s\u0327i\u0307", 12, 1),  # a mark takes no width
+            # more lines when a closing sign is a place to break and the apostrophe is not
+            (("b" * 9 + "'" + "b" * 8 + "?") * 3, 2, 3),
+            (("b" * 9 + "'" + "b" * 8 + "!") * 3, 2, 3),
+            (("b" * 9 + "'" + "b" * 8 + ")") * 3, 2, 3),
             (" " * 40, 6, 5),
             ("\t" * 2, 6, 2),
             ("a\n\nb", 6, 3),
         ):
             with self.subTest(cell=ascii(cell), columns=columns):
                 self.assertEqual(self.line_count(cell, columns), lines)
+
+    def test_neg_cell_text_that_cannot_be_measured_is_refused(self):
+        def never(*_):
+            raise AssertionError("a presentation was made")
+
+        for name, text in (
+            ("ideograph", "\u6f22"),
+            ("corner bracket", "\u300c"),
+            ("kana", "\u30ab"),
+            ("hangul", "\uac00"),
+            ("fullwidth Latin", "\uff21"),
+            ("ideographic space", "\u3000"),
+            ("Arabic word", "\u0633\u0644\u0627\u0645"),
+            ("Arabic digit", "\u0663"),
+            ("Hebrew", "\u05d0"),
+            ("Devanagari", "\u0915"),
+            ("Thai", "\u0e01"),
+            ("emoji", "\U0001f600"),
+            ("old emoji", "\u2600"),
+            ("variation selector", "\ufe0f"),
+            ("joiner", "\u200d"),
+            ("zero width space", "\u200b"),
+            ("direction mark", "\u202e"),
+            ("soft hyphen", "\u00ad"),
+            ("private use", "\ue000"),
+            ("acute mark", "e\u0301"),
+            ("Cyrillic mark", "\u0430\u0483"),
+            ("Turkish mark behind another letter", "x\u0306"),
+            ("Turkish mark twice", "g\u0306\u0306"),
+            ("Turkish mark alone", "\u0327"),
+        ):
+            for cell in (text, "abc " + text, text + " abc", "a\n" + text):
+                for rows in ([[cell]], [["a", "b"], ["c", cell]], [[cell, "b"], ["c", "d"]]):
+                    with self.subTest(name=name, cell=ascii(cell), rows=ascii(rows)):
+                        with present(), fake_library(never):
+                            self.assertEqual(render(deck(bullets(), table(rows, header=True))), bad("cell_script"))
+
+    def test_cell_text_that_can_be_measured_is_kept(self):
+        for cell in (
+            "\u00e7\u011f\u0131\u00f6\u015f\u00fc\u00c7\u011e\u0130\u00d6\u015e\u00dc \u00e2\u00ee\u00fb",
+            "g\u0306 i\u0307 o\u0308 U\u0308 c\u0327 S\u0327 a\u0302",
+            "\u018f\u0259 \u00e9\u0219 \u1e9e",
+            "\u0391\u03b8\u03ae\u03bd\u03b1",
+            "\u041c\u043e\u0441\u043a\u0432\u0430",
+            "12.345,67 \u20ac \u20ba $ \u00a3",
+            "\u2264 5 \u2265 \u2260 \u2248 \u2212 \u00d7 \u00f7 \u00b1 + = < >",
+            "2020\u20132024 \u2014 \u201ca\u201d \u2018b\u2019 \u2026 \u2022 %5 \u2030",
+            "m\u00b2 CO\u2082 25 \u00b0C\u00a0\u00a7",
+            "a\tb\nc",
+        ):
+            with self.subTest(cell=ascii(cell)):
+                self.assertEqual(self.tables([[cell]], False)[0][1].cells[0][0].text, cell)
+
+    def test_foreign_text_outside_tables_is_kept(self):
+        text = "\u6f22\u300c \u0633\u0644 \U0001f600"
+        _, body, _ = unpack(self.render(deck(
+            bullets([bul(text)], title=text), table([["a"]], title=text), title=text, subtitle=text)))
+        self.assertEqual([s["title"] for s in body], [text] * 3)
+        self.assertEqual([body[0]["body"], body[1]["body"]], [[[text, 0]]] * 2)
 
     def test_neg_row_higher_than_a_page_is_refused(self):
         tall, most = "x\n" * 200, "\n".join("x" * 18)  # 18 lines = 5.5 inches, the most that fits

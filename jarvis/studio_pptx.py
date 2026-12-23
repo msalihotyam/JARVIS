@@ -45,21 +45,30 @@ CHAR_WIDTH = EMU_PER_INCH * 11 // 80  # 18 pt x 0.55
 
 # characters XML 1.0 cannot carry (tab, LF and CR are not in it)
 _XML_INVALID = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\ud800-\\udfff\\ufffe\\uffff]")
+# all a table cell may hold, a closed list, because only this text can be measured: tab and line breaks, Latin,
+# Greek, Cyrillic, digits, ordinary punctuation, currency and arithmetic signs, and the marks of decomposed
+# Turkish letters behind their own letter
+_CELL = re.compile(
+    "(?:[gG]\u0306|[iI]\u0307|[oOuU]\u0308|[cCsS]\u0327|[aAiIuU]\u0302|["
+    "\\t\\n\\x85\\u2028\\u2029 -~\u00a0-\u00ac\u00ae-\u024f\u0259\u1e00-\u1eff"  # Latin, no soft hyphen
+    "\u0384-\u03e1\u03f0-\u03ff\u1f00-\u1ffe\u0400-\u0481\u048a-\u052f"  # Greek, Cyrillic
+    "\u2010-\u2015\u2018-\u2022\u2026\u2030\u2032\u2033\u2039\u203a\u2044"  # punctuation
+    "\u2070\u2074-\u2079\u2080-\u2089\u20a0-\u20c0"  # raised and lowered digits, currency
+    "\u2211-\u2213\u221a\u221e\u2248\u2260\u2261\u2264\u2265"  # arithmetic
+    "])*"
+)
+_MARK = re.compile("[\u0302\u0306-\u0308\u0327]")  # takes no width of its own
 # closed lists of the characters at most one and at most two CHAR_WIDTH wide (Calibri, bold too); any other
-# one (emoji, symbols, rare scripts) counts as four
+# one counts as four
 _ONE = re.compile("[ -$'-?\\[-ln-vx-~\u00e7\u011f\u0131\u00f6\u015f\u00fc]")
-_TWO = re.compile("[\\x20-\u017f\u0386-\u045f\u2010-\u2026\u20ac\u20ba\u3000-\u302f\u3041-\u30ff\u4e00-\u9fff\uac00-\ud7a3]")
+_TWO = re.compile("[\\x20-\u017f\u0386-\u045f\u2010-\u2026\u20ac\u20ba\u2212\u2248\u2260\u2264\u2265]")
 _TAB = " " * 8
 _WORD = re.compile(" |[^ ]+")
-# where a word wider than a line may break: around each East Asian character and after a hyphen; after a
-# slash or any other sign it is not certain, and fewer places can mean more lines, so each rule is counted
+# where a word wider than a line may break: after a hyphen; after a slash, a closing sign or any other sign it
+# is not certain, and fewer places can mean more lines, so each rule is counted
 _PIECES = [
-    re.compile("[\u2e80-\U0010ffff]|" + rule)
-    for rule in (
-        "[^\\-\u2e80-\U0010ffff]*-|[^\\-\u2e80-\U0010ffff]+",
-        "[^\\-/\u2e80-\U0010ffff]*[\\-/]|[^\\-/\u2e80-\U0010ffff]+",
-        "[^\\W\u2e80-\U0010ffff]+\\W?|\\W",
-    )
+    re.compile(rule)
+    for rule in ("[^\\-]*-|[^\\-]+", "[^\\-/]*[\\-/]|[^\\-/]+", "[^\\-?!)]*[\\-?!)]|[^\\-?!)]+", "\\w+\\W?|\\W")
 ]
 _LINE_BREAK = re.compile("[\\n\\x85\\u2028\\u2029]")
 
@@ -140,6 +149,8 @@ def _slide(slide, budget):
         if type(row) is not list or not 1 <= len(row) <= MAX_CELLS_PER_ROW:
             raise _Bad("rows")
         clean.append([budget.text(cell, "cell", 0, MAX_CELL) for cell in row])
+        if not all(map(_CELL.fullmatch, clean[-1])):
+            raise _Bad("cell_script")  # text whose lines cannot be counted
     return ("table", title, clean, header)
 
 
@@ -190,7 +201,8 @@ def _row_height(row, column):
     """Height the row grows to: that of its cell with the most lines."""
     fit = (column - CELL_SIDES) // CHAR_WIDTH  # 4 at 12 columns, so every character fits on a line
     most = max(
-        sum(max(_lines(line, fit, pieces) for pieces in _PIECES) for line in _LINE_BREAK.split(cell)) for cell in row
+        sum(max(_lines(line, fit, pieces) for pieces in _PIECES) for line in _LINE_BREAK.split(_MARK.sub("", cell)))
+        for cell in row
     )
     return ROW_HEIGHT + (most - 1) * LINE_HEIGHT
 
