@@ -73,6 +73,8 @@ MAX_SPAN = timedelta(microseconds=2**53)  # above it a float does not hold every
 _MAIN_TYPE = office_zip._OOXML + "spreadsheetml.sheet.main+xml"
 _TEMPLATE_TYPE = office_zip._OOXML + "spreadsheetml.template.main+xml"
 _MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main "  # as expat puts it before a name
+MAX_NAMESPACE = 1000  # characters of one namespace name in the workbook part; a real one has under 100
+MAX_EXPANDED = 20_000_000  # names in that part times its longest namespace name, about what expat writes out
 _BOOLEANS = {"0": False, "false": False, "1": True, "true": True}  # the four words of xsd:boolean
 
 _ESCAPE = re.compile(r"_(?=x[0-9A-Fa-f]{4}_)")
@@ -291,22 +293,63 @@ def compare_books(asked, read):
     return answer
 
 
+def _types(data, parts, left):
+    """The Default rows by extension and the Override rows by part name, each in a table of its own.
+
+    An Override has to name a member exactly as the zip spells it, for the library looks it up so."""
+    defaults, overrides = {}, {}
+    for tag, row in office_zip._rows(data, "Types", left):
+        kind = row["ContentType"].casefold()
+        office_zip._screen(kind)
+        if tag == "Default":
+            table, key = defaults, row["Extension"].casefold()
+        else:
+            table, key = overrides, row["PartName"]
+            if not key.startswith("/") or key[1:] not in parts:
+                raise _Bad("part name")
+        if key in table or not kind.strip():
+            raise _Bad("types")
+        table[key] = kind
+    return defaults, overrides
+
+
+def _namespaces():
+    """A check for each start tag that keeps the namespace-aware parser small: it writes the whole
+    namespace name out before every element name and every prefixed attribute name."""
+    names = longest = 0
+
+    def start(_tag, attrs, _depth):
+        nonlocal names, longest
+        names += 1
+        for key, value in attrs.items():
+            if key == "xmlns" or key.startswith("xmlns:"):
+                longest = max(longest, len(value))
+            elif ":" in key:
+                names += 1
+        if longest > MAX_NAMESPACE or names * longest > MAX_EXPANDED:
+            raise _Bad("namespace")
+
+    return start
+
+
 def _workbook_part(data):
     """The bytes of the one part that the types and the root relationships both call the workbook."""
     members = office_zip._members(data)
     starts = office_zip._starts(data, members)
     parts = {member.name: member for member in members}
     left = [office_zip.MAX_ELEMENTS, office_zip.MAX_RELATIONSHIPS]
-    types = office_zip._content_types(office_zip._inflate(data, parts[office_zip._TYPES], starts), left)
+    defaults, overrides = _types(office_zip._inflate(data, parts[office_zip._TYPES], starts), parts, left)
     mains = office_zip._relationships(office_zip._inflate(data, parts[office_zip._ROOT_RELS], starts), left)
     (name,) = [target.removeprefix("/") for target in mains]
     # some programs give the type to the extension; the library then takes the part of the usual name
-    keys = {"/" + name.casefold()} | ({".xml"} if name == "xl/workbook.xml" else set())
-    books = {key for key, kind in types.items() if kind in (_MAIN_TYPE, _TEMPLATE_TYPE)}
-    if office_zip._type_of(name, types) != _MAIN_TYPE or not books <= keys:
+    usual = {"xml"} if name == "xl/workbook.xml" else set()
+    books = [{key for key, kind in table.items() if kind in (_MAIN_TYPE, _TEMPLATE_TYPE)}
+             for table in (defaults, overrides)]
+    kind = overrides.get("/" + name) or (defaults.get("xml") if usual else None)
+    if kind != _MAIN_TYPE or not books[0] <= usual or not books[1] <= {"/" + name}:
         raise _Bad("workbook")
     part = office_zip._inflate(data, parts[name], starts)
-    office_zip._xml(part, left)  # to its end, inside the caps and without a DTD
+    office_zip._xml(part, left, _namespaces())  # to its end, inside the caps and without a DTD
     return part
 
 
@@ -322,14 +365,15 @@ def _date1904(part):
         named = tag.rpartition(" ")[2] == "workbookPr"
         if named and not own and (len(path) == 1 or tag.startswith(_MAIN_NS)):
             raise _Bad("workbookPr")
-        words = [key for key in attrs if key.rpartition(" ")[2].casefold() == "date1904"]
+        # an element of that name counts too: the library fills the attribute from a child of workbookPr
+        words = [key for key in (*attrs, tag) if key.rpartition(" ")[2].casefold() == "date1904"]
         if words and (not own or words != ["date1904"]):
             raise _Bad("date1904")
         if own:
             found.append(_BOOLEANS[attrs["date1904"]] if words else False)
         path.append(tag)
 
-    parser = expat.ParserCreate(namespace_separator=" ")
+    parser = expat.ParserCreate(namespace_separator=" ", intern=None)  # keeps no table of the names
     parser.StartElementHandler = start
     parser.EndElementHandler = lambda _tag: path.pop()
     parser.Parse(part, True)
@@ -340,7 +384,9 @@ def _date1904(part):
 
 def read_date1904(data):
     """True or False as the file says it; Refused when its workbook part is not there, cannot be read
-    to its end, or names the date system twice or with another word."""
+    to its end, or names the date system twice or with another word.
+
+    Limit: a root relationship to "./xl/workbook.xml" is Refused, though the library opens such a file."""
     if type(data) is not bytes or len(data) > office_zip.MAX_INPUT:
         return Refused("bad_input:file")
     try:

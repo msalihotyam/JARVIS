@@ -719,9 +719,79 @@ class EditorKindsTests(unittest.TestCase):
                        '<workbookPr Date1904="1"/>', '<workbookPr xmlns:x="u" x:date1904="1"/>',
                        '<workbookPr xmlns:x="u" date1904="0" x:date1904="1"/>',
                        '<workbookPr xmlns="" date1904="1"/>', '<workbookPr xmlns=""/>', '<workbookPr xmlns="u"/>',
-                       '<x:any xmlns:x="u"><workbookPr/></x:any>', '<calcPr date1904="1"/>'):
+                       '<x:any xmlns:x="u"><workbookPr/></x:any>', '<calcPr date1904="1"/>',
+                       "<workbookPr><date1904>1</date1904></workbookPr>", "<workbookPr><Date1904/></workbookPr>",
+                       '<workbookPr date1904="0"><date1904>1</date1904></workbookPr>',
+                       '<workbookPr date1904="1"><date1904>0</date1904></workbookPr>',
+                       '<workbookPr><date1904 xmlns="">1</date1904></workbookPr>',
+                       '<workbookPr><p:date1904 xmlns:p="u">1</p:date1904></workbookPr>'):
             with self.subTest(inside=inside):
                 self.assertEqual(system_of(inside), Refused("unverifiable:date_system"))
+
+    def test_neg_override_named_xml_stays_refused(self):
+        """A row for a part is not a row for an extension, and it names a member as the zip spells it."""
+        sheet, template = BOOK_TYPE, BOOK_TYPE.replace("sheet.main", "template.main")
+        other = workbook_xml('<workbookPr date1904="1"/>')
+
+        def row(name, kind=sheet):
+            return f'<Override PartName="{name}" ContentType="{kind}"/>'
+
+        def default(extension, kind=sheet):
+            return f'<Default Extension="{extension}" ContentType="{kind}"/>'
+
+        plain = "application/xml"
+        self.assertIs(system_of(""), False)
+        for more, members in (
+                (row(".xml", template), {"xml": other}), (row(".xml"), {"xml": other}), (row(".xml", plain), {}),
+                (row(".xml", template), {".xml": other}), (row("xml", plain), {"xml": other}),
+                (row("/xl/gone.xml", plain), {}), (row("/", plain), {}), (row("", plain), {}),
+                (row("//" + PART, plain), {}), (row("/./" + PART, plain), {}), (row("/XL/other.xml", plain), {}),
+                (row("\\xl/other.xml", plain), {}), (row(" xl/other.xml", plain), {}),
+                (row("/xl/other.xml", plain) * 2, {}), (row("/xl/other.xml", " "), {}),
+                (row("/xl/other.xml", template), {}),
+                (row("/xl/other.xml", "application/vnd.ms-office.vbaProject"), {}),
+                (default("bin", plain) + default("BIN", plain), {}), (default("bin", " "), {}),
+                (default("bin"), {}), (default(".xml"), {}), (default("/" + PART), {})):
+            with self.subTest(more=more, members=[*members]):
+                data = file_of(workbook_xml(), types=types_xml(PART, more=more),
+                               more={"xl/other.xml": other, **members})
+                self.assertEqual(xlsx_verify.read_date1904(data), Refused("unverifiable:date_system"))
+        for name in ("/XL/WORKBOOK.XML", "/xl/Workbook.xml", PART, ".xml"):
+            for target in (PART, name):
+                with self.subTest(name=name, target=target):
+                    data = file_of(workbook_xml(), types=types_xml(more=row(name)), rels=rels_xml(target))
+                    self.assertEqual(xlsx_verify.read_date1904(data), Refused("unverifiable:date_system"))
+        dotted = file_of(workbook_xml(), rels=rels_xml("./" + PART))  # a named limit
+        self.assertEqual(xlsx_verify.read_date1904(dotted), Refused("unverifiable:date_system"))
+        fine = types_xml(PART, more=row("/xl/other.xml", plain) + default("bin", plain))
+        data = file_of(workbook_xml(), types=fine, more={"xl/other.xml": other})
+        self.assertIs(xlsx_verify.read_date1904(data), False)
+
+    def test_neg_long_namespace_stays_refused(self):
+        def names(size, text):
+            return text.replace("LONG", "u" * size)
+
+        forms = ('<a xmlns="LONG"/>', '<a xmlns:p="LONG"/>', '<a><b><p:c xmlns:p="LONG"/></b></a>',
+                 '<a xmlns:p="LONG" p:b="1"/>', '<a xmlns:p="LONG" xmlns="v"/>')
+        for form in forms:
+            with self.subTest(form=form):
+                self.assertIs(system_of(names(1000, form)), False)
+                with mock.patch.object(xlsx_verify, "_date1904", side_effect=AssertionError) as second:
+                    self.assertEqual(system_of(names(1001, form)), Refused("unverifiable:date_system"))
+                second.assert_not_called()
+        # the root, "a", the two of SHEETS and 6 more names, each of up to 100 characters; the main namespace is shorter
+        for inside in ('<a xmlns:p="LONG">' + "<p:b/>" * 6 + "</a>", "<b/>" * 6 + '<a xmlns:p="LONG"/>',
+                       '<a xmlns:p="LONG" ' + " ".join(f'p:b{i}="1"' for i in range(6)) + "/>"):
+            with self.subTest(inside=inside):
+                with mock.patch.object(xlsx_verify, "MAX_EXPANDED", 1000):
+                    self.assertIs(system_of(names(100, inside)), False)
+                with mock.patch.object(xlsx_verify, "MAX_EXPANDED", 999):
+                    self.assertEqual(system_of(names(100, inside)), Refused("unverifiable:date_system"))
+        self.assertEqual((xlsx_verify.MAX_NAMESPACE, xlsx_verify.MAX_EXPANDED), (1000, 20_000_000))
+        expat = xlsx_verify.expat
+        with mock.patch.object(expat, "ParserCreate", wraps=expat.ParserCreate) as create:
+            self.assertIs(system_of(""), False)
+        self.assertIsNone(create.call_args.kwargs.get("intern", "a table of every name"))
 
     def test_forms_of_other_programs_are_read(self):
         """A prefixed root, as the Open XML SDK writes it, and the namesake that Excel puts in its extension list."""
