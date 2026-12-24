@@ -305,8 +305,8 @@ class DocumentTests(Case):
     def test_text_outside_a_text_element_refused(self):
         self.not_modelled(para("a") + "KEEP", para("a", "<w:r/>KEEP"), para("<!--c-->KEEP"), para("<w:r>KEEP</w:r>"))
         self.not_modelled("<w:sdt>KEEP</w:sdt>", para("<w:r><w:drawing/>KEEP</w:r>"))
-        for held in ("<w:instrText>PAGE</w:instrText>", f"<w:drawing>{POSITION}\n</w:drawing>", "<!-- c -->\n"):
-            self.edited(para("a") + "\n " + para(f"<w:r>{held}</w:r>"), replace("a", "x"))
+        for held in (field(), f"<w:r><w:drawing>{POSITION}\n</w:drawing></w:r>", "<w:r><!-- c -->\n</w:r>"):
+            self.edited(para("a") + "\n " + para(held), replace("a", "x"))
 
     def test_joined_text_of_python_docx_elements_is_not_text_outside_a_text_element(self):
         inner = (
@@ -591,7 +591,7 @@ class ReplaceTests(Case):
     def test_paragraph_with_text_of_another_kind_refused(self):
         held = {
             "X": "<m:oMath><m:r><m:t>X</m:t></m:r></m:oMath>",
-            "PAGE": "<w:r><w:instrText>PAGE</w:instrText></w:r>",
+            "PAGE": field(),
             "12": f"<w:r><w:drawing>{POSITION}</w:drawing></w:r>",
             "Q": run("Q", "<w:vanish/>"),
         }
@@ -1004,9 +1004,13 @@ class PlaceTests(Case):
             + style("Bold", "<w:rPr><w:b/></w:rPr>")
             + style("List", "<w:pPr/>", "paragraph")
         )
-        for name in ("Shown", "Below", "Bold", "Unknown"):
+        for name in ("Bold", "Unknown"):
             inner = para(run("a", f'<w:rStyle w:val="{name}"/>'), props='<w:pStyle w:val="List"/>')
             self.assertEqual(lines(self.edited(inner, replace("a", "b"), styles=styles)), ["b"])
+        for name in ("Shown", "Below"):  # Word may toggle the two values: not sure what it shows
+            inner = para(run("a", f'<w:rStyle w:val="{name}"/>'))
+            self.refused("target_not_plain", inner, replace("a", "b"), styles=styles)
+            self.edited(para("a"), replace("a", "b"), styles=styles)  # the style is not in use
         own = para(run("a", '<w:rStyle w:val="H"/><w:vanish w:val="0"/>'))
         self.assertEqual(lines(self.edited(own, replace("a", "b"), styles=styles)), ["b"])
 
@@ -1197,6 +1201,138 @@ class LineTests(Case):
         self.edited(para("total") + para("TOTAL"), delete("TOTAL"))  # no capitals format: they look different
         self.edited(para("total") + para("TOTAL"), delete("TOTAL"), styles=caps)  # the style is not in use
 
+    def test_field_name_is_read_from_its_code_alone(self):
+        data = "<w:fldData>PAGE </w:fldData>"
+        begin = f'<w:r><w:fldChar w:fldCharType="begin">{data}</w:fldChar></w:r>'
+        rest = '<w:r><w:instrText>{}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        rest += run("7") + '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        for name in ("ADVANCE \\l 99", "PAGE"):  # also with a good name: the data is not on the list
+            self.stopped(para("a", begin, rest.format(name)), "a")
+        self.stopped(para("a", f'<w:fldSimple w:instr="PAGE">{data}{run("7")}</w:fldSimple>'), "a")
+        plain = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        for before in (run("PAGE "), "<m:oMath><m:r><m:t>PAGE </m:t></m:r></m:oMath>"):
+            self.stopped(para("a", plain, before, rest.format("ADVANCE")), "a")
+        begin, silent = (plain + f"<w:r><w:instrText>{code}</w:instrText></w:r>" for code in ("PA", "TC x"))
+        inner = silent + '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        self.stopped(para("a", begin, inner, rest.format("GE")), "a")  # a field splits the name
+        self.edited(para("a", plain, rest.format("PAGE")) + para("Z"), delete("Z"))
+
+    def test_field_code_outside_a_field_refused(self):
+        for text in ("KEEP", ""):
+            code = f"<w:r><w:instrText>{text}</w:instrText></w:r>"
+            simple = f'<w:fldSimple w:instr="PAGE">{code}{run("7")}</w:fldSimple>'
+            for part in (code, field(code, run("7")), simple):
+                self.stopped(para("a", part), "a")
+
+    def test_field_that_word_fills_anew_refused(self):
+        simple = '<w:fldSimple w:instr="PAGE"{}>' + run("7") + "</w:fldSimple>"
+        for value in ("1", "true", "on"):
+            dirty = f' w:dirty="{value}"'
+            self.stopped(para("a", simple.format(dirty)), "a")
+            begin = field(run("7")).replace('"begin"', f'"begin"{dirty}')
+            self.stopped(para("a", begin), "a")
+        self.stopped(para("a", '<w:fldSimple w:instr="PAGE"/>'), "a")
+        for value in ("0", "false"):
+            dirty = f' w:dirty="{value}"'
+            self.edited(para("a", simple.format(dirty)) + para("Z"), delete("Z"))
+            begin = field(run("7")).replace('"begin"', f'"begin"{dirty}')
+            self.edited(para("a", begin) + para("Z"), delete("Z"))
+
+    def test_accent_in_its_own_character_counts(self):
+        one, two = "Cafe\u0301", "Caf\u00e9"
+        for here, there in ((one, two), (two, one)):
+            for step in (delete(here), replace(here, "x"), add(here, "x")):
+                self.refused("target_not_unique", para(here) + para(there), step)
+        self.refused("target_missing", para(one + " bar"), replace("Cafe", "x"))
+        for inner, text in (  # the one place that counts is not the one that would be written
+            (para(f"le {one} noir, le\u00a0Cafe vert"), "le Cafe"),
+            (para("Resume\u0301 and ", run("resume", "<w:smallCaps/>")), "Resume"),
+            (para("le Cafe\u200b\u0301 noir, le\u00a0Cafe vert"), "le Cafe"),
+            (para("the m\u0303 sign"), "m"),  # no single character for these two
+            (para("the m\u0303 sign"), "\u0303 sign"),
+            (para("le \u1112\u1161\u11ab, le\u00a0\u1112\u1161 x"), "le \u1112\u1161"),
+        ):
+            self.refused("target_missing", inner, replace(text, "x"))
+        self.edited(para("the m\u0303 sign"), replace("m\u0303", "x"))
+        doc = self.edited(para("a b"), replace("a", one))
+        self.assertEqual(lines(doc), [one + " b"])  # written as it was given
+
+    def test_symbol_counts_as_any_character(self):
+        symbol = '<w:r><w:sym w:font="Symbol" w:char="F02B"/></w:r>'
+        for step in (delete("a+b"), replace("a+b", "x"), add("a+b", "x")):
+            self.refused("target_not_unique", para("a", symbol, "b") + para("a+b"), step)
+        self.edited(para("a", symbol, "c") + para("a+b"), delete("a+b"))
+
+    def test_list_number_counts(self):
+        number = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="{}"/></w:numPr>'
+        by_style = '<w:pStyle w:val="{}"/>'
+        styles = style("L", f"<w:pPr>{number.format(1)}</w:pPr>", "paragraph")
+        styles += style("M", '<w:basedOn w:val="L"/>', "paragraph")
+        styles += style("N", f'<w:basedOn w:val="L"/><w:pPr>{number.format(0)}</w:pPr>', "paragraph")
+        for props in (number.format(1), by_style.format("L"), by_style.format("M")):
+            for step in (delete("1st"), replace("1st", "x"), add("1st", "x")):
+                self.refused("target_not_unique", para("st", props=props) + para("1st"), step, styles=styles)
+        for text in ("1. Item", "a) Item", "2.1 Item"):
+            self.refused("target_not_unique", para("Item", props=number.format(1)) + para(text), delete(text))
+        off = (number.format(0), by_style.format("N"), by_style.format("L") + number.format(0))
+        for props in off:
+            self.edited(para("st", props=props) + para("1st"), delete("1st"), styles=styles)
+        self.edited(para("one", props=number.format(1)) + para("two", props=number.format(1)), delete("one"))
+        for item, text, find in (  # a sign that ends a word or a sentence is no bullet
+            ("elma", "armut, elma ve muz", ", elma"),
+            ("The end", "Done. The rest", ". The"),
+        ):
+            self.edited(para(item, props=number.format(1)) + para(text), replace(find, "x"))
+        for text in ("\u2022 Item", "- Item", "1 Item", "1) Item", "(1) Item", "2.1. Item"):
+            self.refused("target_not_unique", para("Item", props=number.format(1)) + para(text), delete(text))
+        default = styles.replace('w:styleId="L"', 'w:default="1" w:styleId="L"')
+        self.refused("target_not_unique", para("st") + para("1st"), delete("1st"), styles=default)
+
+    def test_note_number_counts(self):
+        for name in ("footnote", "endnote"):
+            note = f'<w:r><w:{name}Reference w:id="2"/></w:r>'
+            for part, text in ((note, "A1B"), (note + note, "A12B")):
+                for step in (delete(text), replace(text, "x"), add(text, "x")):
+                    self.refused("target_not_unique", para("A", part, "B") + para(text), step)
+            self.edited(para("A", note, "C") + para("A1B"), delete("A1B"))
+            self.edited(para("A", note, "B") + para("12"), delete("12"))  # a number alone is none of the text
+            hidden = note.replace("<w:r>", "<w:r><w:rPr><w:vanish/></w:rPr>")
+            self.edited(para("A", hidden, "B") + para("A1B"), delete("A1B"))
+
+    def test_text_shown_in_another_order_refused(self):
+        for sign in "\u202d\u202e":
+            self.stopped(para(f"{sign}ba"), "ab")
+            self.refused("target_not_plain", para("a"), replace("a", f"{sign}x"))
+
+    def test_capitals_count_where_they_are(self):
+        styles = style("P", "<w:rPr><w:caps/></w:rPr>", "paragraph") + style("R", "<w:rPr><w:caps/></w:rPr>")
+        for far in (para("far", props='<w:pStyle w:val="P"/>'), para(run("far", '<w:rStyle w:val="R"/>'))):
+            self.edited(far + para("total") + para("TOTAL"), delete("TOTAL"), styles=styles)
+        near = para(run("total", '<w:rStyle w:val="R"/>'))
+        self.refused("target_not_unique", near + para("TOTAL"), delete("TOTAL"), styles=styles)
+        near, styles = table([cell(para("total"))]) + para("Z"), style("T", "<w:rPr><w:caps/></w:rPr>", "table")
+        self.edited(near + para("TOTAL"), delete("TOTAL"), styles=styles)  # the style is not in use
+        near = near.replace("<w:tblPr/>", '<w:tblPr><w:tblStyle w:val="T"/></w:tblPr>')
+        self.refused("target_not_unique", near + para("TOTAL"), delete("TOTAL"), styles=styles)
+
+    def test_alternatives_in_an_unused_style_refused(self):
+        inner = either("<w:rPr><w:b/></w:rPr>", "<w:rPr/>")
+        for kind in ("character", "paragraph", "table"):
+            self.refused("target_not_plain", para("a"), replace("a", "b"), styles=style("U", inner, kind))
+
+    def test_note_mark_of_its_own_refused(self):
+        for name in ("footnote", "endnote"):
+            for value in ("1", "true"):
+                mark = f'<w:r><w:{name}Reference w:customMarkFollows="{value}" w:id="2"/><w:t>*</w:t></w:r>'
+                inner = para("body", mark, " end")
+                for text in ("*", "body", " end", "body* end"):
+                    for step in (replace(text, ""), replace(text, "x"), delete("body* end"), add("body* end", "x")):
+                        self.refused("target_not_plain", inner, step)
+                self.refused("target_not_unique", inner + para("body* end"), delete("body* end"))
+                self.assertEqual(lines(self.edited(inner + para("c"), replace("c", "d")))[1], "d")
+            counted = mark.replace('"true"', '"0"')
+            self.edited(para("body", counted), replace("body", "x"))
+
     def test_other_names_not_on_the_list_refused(self):
         words = 'xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"'
         for part in (
@@ -1361,7 +1497,7 @@ class NothingHalfDoneTests(Case):
 
 
 class StaticTests(unittest.TestCase):
-    def test_module_imports_only_copy_re_and_dataclasses(self):
+    def test_module_imports_only_four_standard_modules(self):
         tree = ast.parse((ROOT / "jarvis" / "docx_edit.py").read_text(encoding="utf-8"))
         found = set()
         for node in ast.walk(tree):
@@ -1369,7 +1505,7 @@ class StaticTests(unittest.TestCase):
                 found |= {alias.name for alias in node.names}
             elif isinstance(node, ast.ImportFrom):
                 found.add(node.module)
-        self.assertEqual(found, {"copy", "re", "dataclasses"})
+        self.assertEqual(found, {"copy", "re", "dataclasses", "unicodedata"})
 
 
 if __name__ == "__main__":

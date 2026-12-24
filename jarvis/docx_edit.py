@@ -12,7 +12,8 @@ A step is one plain dict with exactly these keys:
   {"op": "set_cell", "table": 1, "row": 1, "column": 1, "text": text}
 "find" is a piece of text inside one paragraph; "after" and "paragraph" are the whole text of a paragraph.
 Each must occur exactly once in the body, tables, content controls and text boxes included; a place that only
-looks the same (other blanks, characters that do not show, small letters shown as capitals) counts too. Tables are
+looks the same (other blanks, characters that do not show, small letters shown as capitals, an accent in a character
+of its own, a symbol, a note number or a list number where the text has a character or a number) counts too. Tables are
 counted from 1 in document order; a table inside a table or a text box is not counted. Later steps see
 earlier ones. In all texts "\\n" is a line break inside the paragraph and "\\t" a tab.
 
@@ -21,15 +22,15 @@ paragraph with format "same" copies paragraph and character format of the named 
 Only plain text is edited. A target is refused when the edit would touch a field result, a content control, a
 text box, a picture, a note or comment mark, a bookmark or a section end. A paragraph that holds text of
 another kind (an equation, a field code, the position of a picture) or hidden text is no target at all; that
-text still counts when a name has to be unique. Nor is one with a field in the code of another field: that is
-refused as "nested_field". set_cell also refuses a row with a merged cell; the other steps edit the text in the
-first cell of a merge like any other.
+text still counts when a name has to be unique. Nor is one with a note mark of its own text, or one with a field in
+the code of another field: that is refused as "nested_field". set_cell also refuses a row with a merged cell; the
+other steps edit the text in the first cell of a merge like any other.
 
 This editor reads only plain documents. Before the first step the whole body, and what the styles part says
 about it, is held against the closed list below. A document with anything else in it is refused as a whole, for
 instance with a drop cap or a text frame, a phonetic guide, a paragraph mark that does not show, a paragraph that
-ends inside a field, a result that Word does not show, or text in the later cells of a merge. See
-_check(), _hidden_styles(), _Paragraph and _Editor.
+ends inside a field, a field that Word will fill anew or whose result it does not show, or text in the later cells
+of a merge. See _check(), _hidden_styles(), _Paragraph and _Editor.
 
 apply_steps() never raises. The steps run on a copy of the body, and the result is put in place in one go at
 the end, so a refusal, EDIT_FAILED included, leaves the document as it was. After success the body element is
@@ -38,6 +39,7 @@ the same object, but paragraphs and tables the caller took from it before are no
 
 import copy
 import re
+import unicodedata
 from dataclasses import dataclass
 
 MAX_STEPS = 200
@@ -126,10 +128,11 @@ _PLAIN_PLACES = _w("body tbl tr tc")  # a paragraph can be edited when all its a
 _BLOCKS = _w("p tbl sdt customXml")
 _NO_CONTENT = _w("pPr rPr proofErr lastRenderedPageBreak")
 _CHARS = {_W + "tab": "\t", _W + "ptab": "\t", _W + "br": "\n", _W + "cr": "\n", _W + "noBreakHyphen": "-"}
-_CHARS[_W + "sym"] = "\ufffd"  # a picture character: it has a place in the text, but no edit may touch it
+_CHARS[_W + "sym"] = "\ufffd"  # a picture character, see _SYMBOL: it has a place in the text, but no edit may touch it
 # tag -> the values that merge nothing
 _MERGED = {_W + "gridSpan": ("1",), _W + "gridBefore": ("0",), _W + "gridAfter": ("0",)}
 _MERGED.update(dict.fromkeys(_w("vMerge hMerge"), ()))
+_NOTES = _w("footnoteReference endnoteReference")
 _FORMATS = _w("pPr rPr tcPr trPr tblPr tblPrEx tblGrid")  # each stands once in its parent
 _FORMAT_FIRST = _w("p r tc tr")  # their format stands before everything else
 _ROWS = _w("tr sdt customXml")  # what holds the rows of a table; its format stands before them
@@ -139,7 +142,7 @@ _PICTURE_TEXT = _w(
     "wp:posOffset wp:align wp14:pctWidth wp14:pctHeight wp14:pctPosHOffset wp14:pctPosVOffset "
     "o:FieldCodes o:LinkType o:LockedField"
 )
-_TEXTS = _w("instrText fldData m:t") | _PICTURE_TEXT  # with w:t all elements that may hold text
+_TEXTS = _w("instrText m:t") | _PICTURE_TEXT  # with w:t all elements that may hold text
 _CAPITALS = _w("caps smallCaps")
 _STYLE_NAMES = _w("pStyle rStyle tblStyle")
 _RUNS = (_W + "r", _M + "r")
@@ -195,8 +198,6 @@ _INSIDE = {  # tag -> what may stand in it, besides what its place allows
     "tc": "tcPr",
     "p": "pPr",
     "r": "rPr",
-    "fldSimple": "fldData",
-    "fldChar": "fldData",
     "customXml": "customXmlPr",
     "smartTag": "smartTagPr",
     "customXmlPr": "placeholder showingPlcHdr attr",
@@ -269,6 +270,15 @@ _FIELD_NAME = re.compile(r"\s*(=|[A-Za-z]+(?![^\s\\]))")
 _LOOK = dict.fromkeys([0xAD, 0x34F, 0x61C, 0x180E, *range(0x200B, 0x2010), *range(0x202A, 0x202F), 0xFEFF])
 _LOOK |= dict.fromkeys([*range(0x2060, 0x2070), *range(0xFE00, 0xFE10)])
 _LOOK |= dict.fromkeys([0xA0, *range(0x2000, 0x200B), 0x202F, 0x205F, 0x3000], " ") | {0x2010: "-", 0x2011: "-"}
+_REORDER = re.compile("[\u202d\u202e]")  # show the text after them in another order
+# Signs for what Word shows but the body does not say. No XML text can hold the two marks.
+_SYMBOL, _NOTE, _LABEL = "\ufffd", "\uffff", "\ufffe"
+_NUMBER = re.compile(r"(?<![0-9])([0-9]{1,3})(?![0-9])")  # may be the number of a note
+_LIST_NUMBER = re.compile(  # the start of a text that may be the number, letter or bullet of a list
+    r"\(?[0-9]{1,3}(?![0-9])(?:\.[0-9]{1,3}(?![0-9]))*[.)]?\s*"
+    r"|\(?(?:[A-Za-z]|[ivxlcdmIVXLCDM]+)[.)]\s*"
+    r"|[^\w\s.,;:!?%)\]}'\"\u2019\u201d\u2026\xbb]\s+"  # no sign that ends a word or a sentence
+)
 
 
 @dataclass(frozen=True)
@@ -313,25 +323,71 @@ def _capitals(holder):
 def _look(text, capitals):
     """The text as it looks on the page; the Turkish capital I with a dot counts as the one without."""
     text = text.translate(_LOOK)
-    return text.upper().replace("\u0130", "I") if capitals else text
+    text = unicodedata.normalize("NFC", text.upper() if capitals else text)
+    return text.replace("\u0130", "I") if capitals else text
+
+
+def _within_character(text, at):
+    """True when this place is between a letter and its accent, or between other parts of one character."""
+    before, after = text[:at].translate(_LOOK), text[at:].translate(_LOOK)
+    joined, *parts = (unicodedata.normalize("NFC", part) for part in (before + after, before, after))
+    return bool(before and after) and (unicodedata.combining(after[0]) > 0 or joined != "".join(parts))
+
+
+def _pattern(look, whole):
+    """Finds this text, as _look gives it, in the signed readings of a paragraph: a symbol may be any character, the
+    mark of a note a number beside letters, the mark of a list the number at the start. At each place only one way can
+    match, so a search never tries one twice."""
+    letters = any(char.isalpha() for char in look)
+
+    def signed(text):
+        parts = _NUMBER.split(text) if letters else [text]  # every second one is a number
+        for index, part in enumerate(parts):
+            chars = "".join(char if char.isspace() else f"[{re.escape(char)}{_SYMBOL}]" for char in part)
+            yield f"(?:{chars}|{_NOTE})" if index % 2 else chars
+
+    label = _LIST_NUMBER.match(look)
+    if label and any(map(str.isalnum, look[label.end() :])):
+        found = f"(?:{''.join(signed(label[0]))}|{_LABEL}){''.join(signed(look[label.end() :]))}"
+    else:
+        found = "".join(signed(look))
+    return re.compile(rf"\A{_LABEL}?{found}\Z" if whole else found)
+
+
+@dataclass(frozen=True)
+class _Styles:
+    """What the styles say, each a map from style id to a truth value. listed[None] is the default paragraph style."""
+
+    hides: dict  # hides text
+    large: dict  # shows small letters as capitals
+    listed: dict  # makes the paragraph an item of a list
+    shown: bool  # small letters may show as capitals anywhere
+
+
+def _numbered(holder):
+    """True or False when the w:pPr of this style or paragraph puts it into a list or takes it out, else None."""
+    number = holder.find(f"{_W}pPr/{_W}numPr/{_W}numId")
+    return None if number is None else number.get(_W + "val") != "0"
 
 
 def _hidden_styles(document, used):
-    """Two values. The second: True when a style in use or the document defaults show small letters as capitals.
-    The first: style id -> True when the style hides text, by its own w:vanish or the nearest one along w:basedOn. A
+    """The _Styles of the document. A style hides text by its own w:vanish or the nearest one along w:basedOn; one with
+    its own that is based on a hiding one is unsure, as Word may toggle it, and stops the document when it is in use. A
     chain that is circular or leads nowhere stops the document. So do alternatives in the styles, document defaults and a
     default style that hide text, a table style in use that hides the text of some cells, and a style in use that
     has something that is not on the closed list, itself or along w:basedOn. used: the style ids in the body."""
-    hides = {None: False}
+    hides, listed = {None: False}, {None: False}
     try:
         root = document.part.part_related_by(_STYLES).element  # document.styles would add a missing part
     except KeyError:  # the document has no styles
-        return hides, False
+        return _Styles({}, {}, {}, False)
     found = root.findall(_W + "style")
     styles = {style.get(_W + "styleId"): style for style in found}
     if root.tag != _W + "styles" or len(styles) < len(found) or None in styles:
         raise _Stop(BAD_DOCUMENT)
     if any(type(child.tag) is str and child.tag not in _w("docDefaults latentStyles style") for child in root):
+        raise _Stop(TARGET_NOT_PLAIN)
+    if next(root.iter(_ALTERNATE), None) is not None:
         raise _Stop(TARGET_NOT_PLAIN)
     refused = {None: False}
     capitals = {None: False}
@@ -343,11 +399,14 @@ def _hidden_styles(document, used):
             chain[name] = _vanish(styles[name])
             base = styles[name].find(_W + "basedOn")
             name = None if base is None else base.get(_W + "val", "")
-        hidden, bad, large = hides[name], refused[name], capitals[name]
+        hidden, bad, large, item = hides[name], refused[name], capitals[name], listed[name]
         for link in reversed(chain):
             style = styles[link]
+            bad = bad or (hidden and chain[link] is not None)
             hides[link] = hidden = hidden if chain[link] is None else chain[link]
             capitals[link] = large = large or _capitals(style)
+            own = _numbered(style)
+            listed[link] = item = item if own is None else own
             table = style.get(_W + "type") == "table"
             refused[link] = bad = bad or _strange_style(style) or (table and any(map(_vanish, style.iter())))
     shown = any(map(_capitals, root.findall(_W + "docDefaults")))
@@ -355,11 +414,14 @@ def _hidden_styles(document, used):
         default = style.get(_W + "default", "0") not in _NOT_HIDDEN
         if (default or name in used) and refused[name] or default and hides[name]:
             raise _Stop(TARGET_NOT_PLAIN)
-        shown = shown or (default or name in used) and capitals[name]
+        kind = style.get(_W + "type", "paragraph")
+        shown = shown or (default or (name in used and kind == "table")) and capitals[name]
+        if default and kind == "paragraph":
+            listed[None] = listed[name]
     for defaults in root.findall(_W + "docDefaults"):
         if _strange_style(defaults) or any(map(_vanish, defaults.iter())):
             raise _Stop(TARGET_NOT_PLAIN)
-    return hides, shown
+    return _Styles(hides, capitals, listed, shown)
 
 
 def _strange_style(style):
@@ -368,15 +430,16 @@ def _strange_style(style):
         tags = [child.tag for child in node if type(child.tag) is str]
         if node.tag in _PROPERTIES and (len(set(tags)) < len(tags) or not _INSIDE[node.tag].issuperset(tags)):
             return True
-        if _ALTERNATE in tags or tags.count(_W + "pPr") > 1 or tags.count(_W + "rPr") > 1:
+        if tags.count(_W + "pPr") > 1 or tags.count(_W + "rPr") > 1:
             return True
     return False
 
 
 def _check_field(code, result):
-    """Stops at a field that is not on the closed list, or that has a result which Word does not show."""
+    """Stops at a field that is not on the closed list, that has a result which Word does not show, or that has none
+    where Word shows one."""
     name = _FIELD_NAME.match(code)
-    if name is None or name[1].upper() not in _FIELDS or (result and name[1].upper() in _SILENT):
+    if name is None or name[1].upper() not in _FIELDS or result == (name[1].upper() in _SILENT):
         raise _Stop(TARGET_NOT_PLAIN)
 
 
@@ -396,7 +459,8 @@ class _Paragraph:
 
     text is everything that was read, bare the same without hidden text, text outside w:t and text in the code of
     a field. Where they differ the paragraph is no target. readings are all texts the user may see: with and
-    without the equations, and with and without the text in the code of a field. Alternatives
+    without the equations, and with and without the text in the code of a field. signed are those that have a sign for
+    a symbol, a note number or the list number; see _pattern(). Alternatives
     that hold text, an equation or a part of a field have no one reading, also when the other one is empty or
     missing: they stop the document. So does a paragraph that ends inside a field or whose end mark does not show:
     the next one goes on in the same line."""
@@ -412,27 +476,37 @@ class _Paragraph:
         self.pieces = []
         self.marks = []  # text positions of things that are no text
         self.open = ""  # a letter for each open field: "c" while its code is read, "r" in its result
-        self._codes = []  # for each field whose code is read: where in _parts it starts
-        self.capitals = False
+        self._codes = []  # for each field whose code is read: its w:instrText, with a sign for all else
         self.nested = False  # a field in the code of another one
+        self.own_mark = False  # a note mark that is text of the paragraph
         self.links = 0
         self._parts = []  # text, level (see _visit), stands in the code of a field
         self._length = 0
         self._words = self._field_marks = 0  # how many were read so far
         self._pictures = 0  # how many are open; see _PICTURE_TEXT
         style = self.node.find(f"{_W}pPr/{_W}pStyle")
-        self._hidden = style is not None and self.styles.get(style.get(_W + "val"), False)  # by its own style
+        name = None if style is None else style.get(_W + "val")
+        self._hidden = self.styles.hides.get(name, False)  # by its own style
+        self.capitals = self.styles.large.get(name, False)
+        listed = _numbered(self.node)
+        if listed is None:
+            listed = self.styles.listed.get(name, self.styles.listed.get(None, False))
         for child in self.node:
             self._visit(child, None, 0, self.plain, 0)
-        self.text, self.bare = self._reading(2, True), self._reading(0, False)
-        self.readings = {self._reading(most, code) for most in (0, 1, 2) for code in (False, True)}
+        self.text, self.bare = self._reading((0, 1, 2), True), self._reading((0,), False)
+        levels = ((0,), (0, 1), (0, 1, 2))
+        self.readings = {self._reading(some, code) for some in levels for code in (False, True)}
+        signed = (_LABEL * listed + self._reading(some, False) for some in ((0, 3), (0, 1, 3)))
+        # two notes side by side look like one number
+        signed = {re.sub(f"{_NOTE}+", _NOTE, reading) for reading in signed}
+        self.signed = {reading for reading in signed if any(sign in reading for sign in (_SYMBOL, _NOTE, _LABEL))}
         self._looks = {}
         mark = self.node.find(_W + "pPr")  # its w:rPr is the format of the end mark
         if self.open or (mark is not None and self._hides(mark)):  # the next paragraph goes on with it
             raise _Stop(TARGET_NOT_PLAIN)
 
-    def _reading(self, most, code):
-        return "".join(text for text, level, in_code in self._parts if level <= most and (code or not in_code))
+    def _reading(self, levels, code):
+        return "".join(text for text, level, in_code in self._parts if level in levels and (code or not in_code))
 
     def _hides(self, run):
         """The level of the text in this run, or of the end mark for w:pPr. Its own w:vanish wins; two styles that
@@ -441,20 +515,25 @@ class _Paragraph:
         if own is not None:
             return 2 if own else 0
         style = run.find(f"{_W}rPr/{_W}rStyle")
-        return (0, 2, 1)[self._hidden + (style is not None and self.styles.get(style.get(_W + "val"), False))]
+        return (0, 2, 1)[self._hidden + (style is not None and self.styles.hides.get(style.get(_W + "val"), False))]
 
-    def _add(self, text, node, run, link, level):
+    def _add(self, text, node, run, link, level, code=False):
+        if text and self.open.endswith("c"):
+            self._codes[-1] += text if code else _SYMBOL
         self.pieces.append(_Piece(self._length, self._length + len(text), node, run, link))
         self._parts.append((text, level, "c" in self.open))
         self._length += len(text)
 
     def _visit(self, node, run, link, plain, level):
-        """level: 0 the user sees the text, 1 may see it (an equation), 2 does not (hidden text, a position)."""
+        """level: 0 the user sees the text, 1 may see it (an equation), 2 does not (hidden text, a position). 3 is only
+        for the sign of a note number."""
         tag = node.tag
         if type(tag) is not str or tag in _NO_CONTENT or tag == _W + "p":  # a text box has its own entries
             return
         if tag == _W + "t":
             text = _raw(node).replace("\n", " ").replace("\r", " ")  # Word shows a line end here as a blank
+            if _REORDER.search(text):
+                raise _Stop(TARGET_NOT_PLAIN)
             self._words += bool(text)
             self._add(text, node if plain and not self.open else None, run, link, level)
             return
@@ -463,32 +542,44 @@ class _Paragraph:
             if tag == _W + "sym" or node.get(_W + "type", "textWrapping") != "textWrapping":
                 self.marks.append(self._length)
             self._words += 1
-            self._add(_CHARS[tag], None, run, link, level)
+            self._add(_CHARS[tag], None, run, link, level, tag != _W + "sym")
             return
+        if tag == _W + "instrText" and "c" not in self.open:  # no code of a field
+            raise _Stop(TARGET_NOT_PLAIN)
         other, equation = _raw(node) if tag in _TEXTS else "", tag.startswith(_M)
         self._words += equation or bool(other and not (self._pictures and tag in _PICTURE_TEXT))
         if other:  # an equation, a field code, the position of a picture
-            self._add(other, None, run, link, max(level, 1) if tag == _M + "t" else 2)
+            self._add(other, None, run, link, max(level, 1) if tag == _M + "t" else 2, tag == _W + "instrText")
         if tag in _RUNS:
             level = max(level, self._hides(node))
         if tag == _W + "r":
             run = node
-            self.capitals = self.capitals or any(map(_capitals, node.findall(_W + "rPr")))
+            style = node.find(f"{_W}rPr/{_W}rStyle")
+            large = style is not None and self.styles.large.get(style.get(_W + "val"), False)
+            self.capitals = self.capitals or large or any(map(_capitals, node.findall(_W + "rPr")))
         elif tag == _W + "hyperlink":
             self.links += 1
             link = self.links
         else:
             self.marks.append(self._length)
             plain = False
+            if tag in _NOTES:
+                if node.get(_W + "customMarkFollows", "0") not in _NOT_HIDDEN:
+                    self.own_mark = True
+                elif level == 0:
+                    self._parts.append((_NOTE, 3, "c" in self.open))
+            if node.get(_W + "dirty", "0") not in _NOT_HIDDEN:  # Word fills this field anew
+                raise _Stop(TARGET_NOT_PLAIN)
             if tag == _W + "fldChar":
                 self._field_marks += 1
                 kind = node.get(_W + "fldCharType")
                 if kind == "begin" and len(self.open) < MAX_FIELDS:
+                    if self.open.endswith("c"):
+                        self._codes[-1] += _SYMBOL
                     self.open += "c"
-                    self._codes.append(len(self._parts))
+                    self._codes.append("")
                 elif self.open.endswith("c") and kind in ("separate", "end"):
-                    code = "".join(text for text, *_ in self._parts[self._codes.pop() :])
-                    _check_field(code, kind == "separate")
+                    _check_field(self._codes.pop(), kind == "separate")
                     self.open = self.open[:-1] + ("r" if kind == "separate" else "")
                 elif self.open and kind == "end":
                     self.open = self.open[:-1]
@@ -505,13 +596,20 @@ class _Paragraph:
         if tag == _ALTERNATE and (self._words, self._field_marks) != before:
             raise _Stop(TARGET_NOT_PLAIN)
 
-    def places(self, text, whole, capitals):
+    def places(self, text, whole, capitals, pattern):
         """How often this text, as _look gives it, can be seen here, two standing for more; whole: as all of the
-        paragraph. The looks of the readings are kept until the next read(), as each step asks every paragraph."""
+        paragraph. pattern() gives the _pattern() of the text, for the signed readings. The looks of the readings are
+        kept until the next read(), as each step asks every paragraph."""
         if capitals not in self._looks:
-            self._looks[capitals] = {_look(reading, capitals) for reading in self.readings}
+            kinds = self.readings, self.signed
+            self._looks[capitals] = [{_look(reading, capitals) for reading in kind} for kind in kinds]
         most = 0
-        for reading in self._looks[capitals]:
+        plain, signed = self._looks[capitals]
+        for reading in signed:
+            found = pattern().search(reading)
+            if found:
+                most = max(most, 1 + (not whole and pattern().search(reading, found.start() + 1) is not None))
+        for reading in plain:
             first = reading.find(text)
             if whole:
                 most = max(most, reading == text)
@@ -523,7 +621,7 @@ class _Paragraph:
         """Stops when this paragraph is no target at all."""
         if self.nested:
             raise _Stop(NESTED_FIELD)
-        if self.text != self.bare:
+        if self.text != self.bare or self.own_mark:
             raise _Stop(TARGET_NOT_PLAIN)
 
     def only_text(self):
@@ -596,13 +694,12 @@ def _check(body):
 class _Editor:
     """The steps, applied to a private copy of the body."""
 
-    def __init__(self, body, count, styles, capitals):
+    def __init__(self, body, count, styles):
         self.body = body
         self.count = count  # elements of the body, grown by every copy
         self.paragraphs = []
         self.tables = []
         self.styles = styles
-        self.capitals = capitals  # a style may show small letters as capitals anywhere
         self._collect(body, True, False, False, False)
 
     def _collect(self, node, plain, in_table, in_paragraph, later):
@@ -626,9 +723,16 @@ class _Editor:
     def _only_one(self, target, text, whole):
         """Stops when the text can be seen in a second place, also where it only looks the same."""
         places, looks = 0, (_look(text, False), _look(text, True))
+        patterns = {}
+
+        def pattern():
+            if capitals not in patterns:
+                patterns[capitals] = _pattern(looks[capitals], whole)
+            return patterns[capitals]
+
         for entry in self.paragraphs:
-            capitals = self.capitals or target.capitals or entry.capitals
-            places += entry.places(looks[capitals], whole, capitals)
+            capitals = self.styles.shown or target.capitals or entry.capitals
+            places += entry.places(looks[capitals], whole, capitals, pattern)
             if places > 1:
                 raise _Stop(TARGET_NOT_UNIQUE)
 
@@ -668,6 +772,8 @@ class _Editor:
         self._only_one(paragraph, find, False)
         paragraph.check()
         end = start + len(find)
+        if _within_character(paragraph.text, start) or _within_character(paragraph.text, end):
+            raise _Stop(TARGET_MISSING)  # the place counted above is another one
         touched = [piece for piece in paragraph.pieces if piece.start < end and piece.end > start]
         if any(piece.node is None for piece in touched):
             raise _Stop(TARGET_NOT_PLAIN)
@@ -843,7 +949,7 @@ def apply_steps(document, steps):
         if body.tag != _W + "body":
             return Refused(BAD_DOCUMENT)
         count, used = _check(body)
-        editor = _Editor(copy.deepcopy(body), count, *_hidden_styles(document, used))
+        editor = _Editor(copy.deepcopy(body), count, _hidden_styles(document, used))
     except _Stop as stop:
         return Refused(stop.reason)
     except Exception:  # not a document, or one that cannot be read
