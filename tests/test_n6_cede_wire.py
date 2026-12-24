@@ -514,7 +514,8 @@ class WireTests(Wire, tc.Base):
                 "n6 lease": (self.c, "n6_fresh", lambda _name: True),
                 "failed": (self.c, "run", lambda args, **kw: (1, "no") if "--bg" in args else run(args, **kw)),
                 "no program": (self.c, "run", no_process(FileNotFoundError)),
-                "locked program": (self.c, "run", no_process(PermissionError))}
+                "locked program": (self.c, "run", no_process(PermissionError)),
+                "refused arguments": (self.c, "run", no_process(ValueError))}
         self.sign(*WIRED)
         self.int_rows()
         for way, (owner, name, fake) in ways.items():
@@ -555,6 +556,91 @@ class WireTests(Wire, tc.Base):
                 self.doCleanups()
                 self.setUp()
                 run = self.c.run
+
+    def test_the_reader_agreement_row_keeps_the_readers_own_word(self):
+        """RLFIX F6: N6's word is a second fact: it stands in the reading, never in the word that is counted."""
+        for status, word in (("BLOCKED", "blocked"), ("STUCK", "stalled")):
+            with self.subTest(status=status):
+                self.sign(*WIRED)
+                reading = self.read_a_report(status, "pass")
+                (row,) = self.ev("reader_n6")
+                self.assertEqual((row["n6"]["kind"], row["n6"]["status"]), ("pass", status))
+                (told,) = self.ev("reader")
+                self.assertEqual((reading["kind"], told["reading"]["kind"]), (word, word))
+            self.fresh()
+
+    def worker(self, kind, start):
+        """The ready INT-3 for the worker `kind`, whose start call is `start`."""
+        self.sign(*WIRED)
+        self.int_rows(worker=kind, **({"linux_ok": True} if kind == "jules" else {}))
+        rows = json.loads((self.base / "backlog.json").read_text(encoding="utf-8"))["slices"]
+        self.backlog(*[r for r in rows if r["id"] == "INT-3"])
+        self.git.fail[("git", "worktree", "add")] = (0, "")
+        fake = mock.Mock(procs={"old": 1})
+        fake.admit.return_value = (15, None)
+        fake.start.side_effect = start
+        setattr(self.c, kind, fake)
+        return fake
+
+    def fresh(self):
+        self.tearDown()
+        self.doCleanups()
+        self.setUp()
+
+    def test_a_worker_launch_that_did_not_happen_frees_the_claim(self):
+        """RLFIX F10: one rule for every worker: raised before a process or a session existed."""
+        for kind in ("codex", "jules"):
+            for error in (FileNotFoundError, PermissionError, ValueError):
+                with self.subTest(kind=kind, error=error.__name__):
+                    fake = self.worker(kind, error("no program"))
+                    self.c.pass_once()
+                    fake.start.assert_called_once()
+                    self.assertEqual((self.held(), self.c.int_open, self.c.start_doubt), ([], None, set()))
+                    self.assertEqual([x[0] for x in self.int_told()], ["starting", "released"])
+                    self.t += 60
+                    self.c.pass_once()
+                    self.assertEqual(fake.start.call_count, 2)  # tried again on the same main
+                self.fresh()
+
+    def test_neg_a_worker_launch_that_may_have_happened_keeps_its_claim(self):
+        """RLFIX F10, the safe side: an unsure error, no id, or an error after the process was made."""
+        def made(error):
+            def start(*_a, **_kw):
+                self.c.codex.procs["new"] = 1
+                raise error("taskkill")
+            return start
+        ways = [(kind, name, start) for kind in ("codex", "jules") for name, start in (
+            ("unsure", RuntimeError("no id")), ("plain OSError", OSError("log not closed")),
+            ("timeout", conveyor.subprocess.TimeoutExpired("x", 60)), ("no id", lambda *_a, **_kw: None))]
+        ways += [("codex", "made " + e.__name__, made(e)) for e in (FileNotFoundError, PermissionError, ValueError)]
+        for kind, name, start in ways:
+            with self.subTest(kind=kind, way=name):
+                fake = self.worker(kind, start)
+                self.c.pass_once()
+                self.assertEqual(self.held(), ["INT-3"])
+                self.assertEqual([x[0] for x in self.int_told()], ["starting", "in_doubt"])
+                self.t += 60
+                self.c.pass_once()
+                fake.start.assert_called_once()  # never a second one on this main
+            self.fresh()
+
+    def test_neg_a_start_whose_timed_out_process_cannot_be_killed_keeps_its_claim(self):
+        """RLFIX F10: subprocess.run kills after a timeout; a refused kill is an error of a live process."""
+        real = self.c.run
+
+        def run(args, **kw):
+            if "--bg" not in args:
+                return real(args, **kw)
+            try:
+                raise conveyor.subprocess.TimeoutExpired("claude", 120)
+            except conveyor.subprocess.TimeoutExpired:
+                raise PermissionError("kill refused")
+        self.sign(*WIRED)
+        self.int_rows()
+        with mock.patch.object(self.c, "run", run):
+            self.c.pass_once()
+        self.assertIn("INT-3", self.held())
+        self.assertIn("INT-3", self.c.start_doubt)
 
     def test_a_claimed_int_is_left_out_and_the_next_one_goes_in_the_same_pass(self):
         """F3: N6's first is claimed on this main; the free INT starts at once, told by one event."""

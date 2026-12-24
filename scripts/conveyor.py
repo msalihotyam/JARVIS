@@ -3833,11 +3833,11 @@ class Conveyor:
     def reading_or_cede(self, name, ln, r, extra, sha256=None):
         """R26: take the reading over, or let N6 judge the reader's word first. N6 speaks only on N6_READS;
         every other report stays the conveyor's, and so does `extra`, the fallback for invalid reader output."""
-        def keep(r=r):
-            ln["reading"] = {**r, "at": iso(self.now())}
-            self.event("reader", lane=name, reading=r, **extra)
+        def keep(said=r):
+            ln["reading"] = {**said, "at": iso(self.now())}
+            self.event("reader", lane=name, reading=said, **extra)
             if not extra:  # N6P4R26: a valid reading only; the invalid-output fallback is no reading
-                self.reader_n6(name, ln, r["kind"])
+                self.reader_n6(name, ln, r["kind"])  # the reader's own word, never the one N6 forwards
 
         def forward(verdict):
             keep({**r, "kind": verdict.kind})
@@ -5434,8 +5434,7 @@ class Conveyor:
                                **trial_env(subagent_model))
         except Exception as e:  # e.g. a timeout: like a failed start, nothing recorded
             self.error(f"dispatch {name}: {type(e).__name__}")
-            if isinstance(e, (FileNotFoundError, PermissionError)):  # no process was made: no session
-                self.start_doubt.discard(name)
+            self.start_failed(name, e)
             return None
         m = BG_ID_RE.search(out)
         if rc != 0 or not m:
@@ -5445,6 +5444,15 @@ class Conveyor:
             return None
         self.start_doubt.discard(name)
         return m.group(1)
+
+    def start_failed(self, name, error, made=False):
+        """N6CEDEWIRE1RLFIX: the one rule for start, start_codex and start_jules after a start call raised.
+        Only these errors, raised before a process or a session existed, end the doubt. With a process `made`,
+        after a timeout (its kill was refused) or with any other error (codex closes its logs after the
+        process is made: a plain OSError) a session may exist and the doubt stays."""
+        late = made or isinstance(error.__context__, subprocess.TimeoutExpired)
+        if isinstance(error, (FileNotFoundError, PermissionError, ValueError)) and not late:
+            self.start_doubt.discard(name)
 
     def lane_rules(self, name, text, rules=None):
         """LANESPLIT: the prompt with the path after its first "LANE RULES:" label (line start or
@@ -5526,6 +5534,7 @@ class Conveyor:
         if rc != 0:
             self.error(f"dispatch {name} rc={rc}", output=out[-300:])
             return None
+        before = set(getattr(self.codex, "procs", ()))
         try:
             self.start_doubt.add(name)
             sid = self.codex.start(name, wt, text)
@@ -5534,6 +5543,8 @@ class Conveyor:
             return sid
         except Exception as e:  # no codex on PATH, a refused argv, an OSError
             self.error(f"dispatch {name}: {type(e).__name__}: {e}")
+            # a process that was made and could not be stopped is still in procs
+            self.start_failed(name, e, made=bool(set(getattr(self.codex, "procs", ())) - before))
             # the worktree is fresh and clean: drop it (never --force) so the next pass re-adds
             for argv in (["git", "worktree", "remove", str(wt)], ["git", "branch", "-D", f"worktree-{name}"]):
                 try:
@@ -5569,6 +5580,7 @@ class Conveyor:
             return sid
         except Exception as e:  # its messages never carry the key (conveyor_workers._call)
             self.error(f"dispatch {name}: {type(e).__name__}: {e}")
+            self.start_failed(name, e)  # its HTTP call fails as RuntimeError only
             for argv in (["git", "worktree", "remove", str(wt)], ["git", "branch", "-D", f"worktree-{name}"]):
                 try:
                     self.cmd(argv)
