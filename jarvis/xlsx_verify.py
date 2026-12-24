@@ -2,6 +2,8 @@
 
 compare_books(asked, read) -> MATCH | MISMATCH | Refused. Pure: two books in, one
 answer out; no file, no library, no log. Never raises, and no reason carries cell text or a name.
+read_date1904(data) -> bool | Refused: the date system that the bytes of an .xlsx name, for the
+"date1904" below. It opens no path and never raises either.
 A book is {"sheets": [{"name": str, "rows": [[None|bool|int|float|str, ...], ...], "header": bool}]}
 (header is optional and is not compared: the read-back book has none).
 The caller owns both books and does not change them during the call.
@@ -13,6 +15,8 @@ Two things a plain value cannot say, and the reader of the file has to add (XLSX
 - in the asked book only, ("stored", text): a text that was in the file before the edit and is kept,
   given as the library read it. It is compared without the escape described below;
 - "date1904": bool next to "sheets": the date system of the book, needed to check a date.
+  A file that names none has the 1900 system, but only read_date1904, which sees the whole workbook
+  part, may say so: a book without the key stays "not known" here.
 A number in a cell with a date format reads back as datetime.time (0 <= number < 1), as
 datetime.timedelta (formats like [h]:mm) or as datetime.datetime (the rest); a cell may be one of these.
 
@@ -45,6 +49,9 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
+from xml.parsers import expat
+
+from jarvis import office_zip
 
 MATCH = "match"
 MISMATCH = "mismatch"
@@ -62,6 +69,11 @@ EPOCH_1904 = datetime(1904, 1, 1)
 DAY_59 = datetime(1900, 2, 28)
 DAY_61 = datetime(1900, 3, 1)
 MAX_SPAN = timedelta(microseconds=2**53)  # above it a float does not hold every microsecond
+
+_MAIN_TYPE = office_zip._OOXML + "spreadsheetml.sheet.main+xml"
+_TEMPLATE_TYPE = office_zip._OOXML + "spreadsheetml.template.main+xml"
+_MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main "  # as expat puts it before a name
+_BOOLEANS = {"0": False, "false": False, "1": True, "true": True}  # the four words of xsd:boolean
 
 _ESCAPE = re.compile(r"_(?=x[0-9A-Fa-f]{4}_)")
 
@@ -277,3 +289,61 @@ def compare_books(asked, read):
                 if answer == MATCH:
                     answer = one
     return answer
+
+
+def _workbook_part(data):
+    """The bytes of the one part that the types and the root relationships both call the workbook."""
+    members = office_zip._members(data)
+    starts = office_zip._starts(data, members)
+    parts = {member.name: member for member in members}
+    left = [office_zip.MAX_ELEMENTS, office_zip.MAX_RELATIONSHIPS]
+    types = office_zip._content_types(office_zip._inflate(data, parts[office_zip._TYPES], starts), left)
+    mains = office_zip._relationships(office_zip._inflate(data, parts[office_zip._ROOT_RELS], starts), left)
+    (name,) = [target.removeprefix("/") for target in mains]
+    # some programs give the type to the extension; the library then takes the part of the usual name
+    keys = {"/" + name.casefold()} | ({".xml"} if name == "xl/workbook.xml" else set())
+    books = {key for key, kind in types.items() if kind in (_MAIN_TYPE, _TEMPLATE_TYPE)}
+    if office_zip._type_of(name, types) != _MAIN_TYPE or not books <= keys:
+        raise _Bad("workbook")
+    part = office_zip._inflate(data, parts[name], starts)
+    office_zip._xml(part, left)  # to its end, inside the caps and without a DTD
+    return part
+
+
+def _date1904(part):
+    """The date system of a whole workbook part; no workbookPr or no attribute is the 1900 system."""
+    found, path = [], []
+
+    def start(tag, attrs):
+        if not path and tag != _MAIN_NS + "workbook":
+            raise _Bad("root")
+        own = len(path) == 1 and tag == _MAIN_NS + "workbookPr"
+        # the library goes by the local name; Excel itself writes one of another namespace deeper down
+        named = tag.rpartition(" ")[2] == "workbookPr"
+        if named and not own and (len(path) == 1 or tag.startswith(_MAIN_NS)):
+            raise _Bad("workbookPr")
+        words = [key for key in attrs if key.rpartition(" ")[2].casefold() == "date1904"]
+        if words and (not own or words != ["date1904"]):
+            raise _Bad("date1904")
+        if own:
+            found.append(_BOOLEANS[attrs["date1904"]] if words else False)
+        path.append(tag)
+
+    parser = expat.ParserCreate(namespace_separator=" ")
+    parser.StartElementHandler = start
+    parser.EndElementHandler = lambda _tag: path.pop()
+    parser.Parse(part, True)
+    if len(found) > 1:
+        raise _Bad("workbookPr")
+    return found[0] if found else False
+
+
+def read_date1904(data):
+    """True or False as the file says it; Refused when its workbook part is not there, cannot be read
+    to its end, or names the date system twice or with another word."""
+    if type(data) is not bytes or len(data) > office_zip.MAX_INPUT:
+        return Refused("bad_input:file")
+    try:
+        return _date1904(_workbook_part(data))
+    except Exception:  # whatever went wrong, the date system is not known
+        return Refused("unverifiable:date_system")

@@ -1,11 +1,13 @@
-"""XLSXVERIFY1: the asked book against the read-back book. Pure values, no file, no library."""
+"""XLSXVERIFY1: the asked book against the read-back book. Pure values; files are built in memory."""
 
 import datetime
 import decimal
+import io
 import unittest
+import zipfile
 from unittest import mock
 
-from jarvis import xlsx_edit, xlsx_verify
+from jarvis import office_zip, xlsx_edit, xlsx_verify
 from jarvis.xlsx_verify import MATCH, MISMATCH, Refused, compare_books
 from tests import test_xlsx_edit as editor
 
@@ -372,6 +374,48 @@ def read_form(wb):
     return {"sheets": sheets, "date1904": wb.epoch.year == 1904}
 
 
+SPREADSHEET = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+MAIN_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+TYPES, RELS, PART = "[Content_Types].xml", "_rels/.rels", "xl/workbook.xml"
+SHEETS = '<sheets><sheet name="S" sheetId="1"/></sheets>'
+
+
+def workbook_xml(inside=SHEETS, uri=SPREADSHEET):
+    return f'<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="{uri}">{inside}</workbook>'
+
+
+BOOK_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+BY_EXTENSION = f'<Default Extension="xml" ContentType="{BOOK_TYPE}"/>'
+
+
+def types_xml(*parts, kind=BOOK_TYPE, more=""):
+    rows = "".join(f'<Override PartName="/{part}" ContentType="{kind}"/>' for part in parts) + more
+    return ('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            f'<Default Extension="rels" ContentType="application/xml"/>{rows}</Types>')
+
+
+def rels_xml(*targets):
+    rows = "".join(f'<Relationship Id="r{at}" Type="{MAIN_REL}" Target="{target}"/>'
+                   for at, target in enumerate(targets))
+    return f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rows}</Relationships>'
+
+
+def file_of(workbook, **changed):
+    """The bytes of an .xlsx with these three parts; types=, rels= or more={name: text} change them."""
+    parts = {TYPES: changed.get("types", types_xml(PART)), RELS: changed.get("rels", rels_xml(PART)),
+             PART: workbook, **changed.get("more", {})}
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for name, text in parts.items():
+            if text is not None:
+                archive.writestr(name, text)
+    return data.getvalue()
+
+
+def system_of(inside):
+    return xlsx_verify.read_date1904(file_of(workbook_xml(inside + SHEETS)))
+
+
 class EditorKindsTests(unittest.TestCase):
     """XLSXRULE1: what the editor may write, the verifier can prove."""
 
@@ -612,6 +656,98 @@ class EditorKindsTests(unittest.TestCase):
         self.assertEqual(compare_books(full, full), MATCH)
         full["sheets"][0]["rows"].append([("text", "=")])
         self.assertEqual(compare_books(full, full), Refused("bad_input:too_much"))
+
+    def test_missing_date1904_means_1900(self):
+        for inside in ("", "<workbookPr/>", '<workbookPr date1904="0"/>', '<workbookPr date1904="false"/>',
+                       '<workbookPr defaultThemeVersion="124226"/>'):
+            with self.subTest(inside=inside):
+                system = system_of(inside)
+                self.assertIs(system, False)
+                self.assertEqual(compare_books(book([45000]), dated(STAMP(2023, 3, 15), system)), MATCH)
+                self.assertEqual(compare_books(book([45000]), dated(STAMP(2027, 3, 16), system)), MISMATCH)
+
+    def test_neg_1904_book_against_1900_book_is_a_mismatch(self):
+        for word in ("1", "true"):
+            system = system_of(f'<workbookPr date1904="{word}"/>')
+            self.assertIs(system, True)
+            self.assertEqual(compare_books(book([45000]), dated(STAMP(2027, 3, 16), system)), MATCH)
+            self.assertEqual(compare_books(book([45000]), dated(STAMP(2023, 3, 15), system)), MISMATCH)
+            same = STAMP(2023, 3, 15)
+            self.assertEqual(compare_books(dated(same, system_of("")), dated(same, system)), MISMATCH)
+
+    def test_neg_unreadable_workbook_part_stays_refused(self):
+        whole, other = workbook_xml(), "xl/other.xml"
+        good = file_of(whole)
+        self.assertIs(xlsx_verify.read_date1904(good), False)
+        flipped = bytearray(good)
+        flipped[good.index(b"sheetId")] ^= 1  # still well-formed: only the check sum tells
+        files = {
+            "part missing": file_of(None), "types missing": file_of(whole, types=None),
+            "relationships missing": file_of(whole, rels=None), "empty part": file_of(""),
+            "part cut": file_of(whole[:-5]), "second root": file_of(whole + "<a/>"),
+            "part damaged": bytes(flipped), "file cut": good[:-30], "no file": b"", "no zip": b"a" * 99,
+            "a DTD": file_of(whole.replace("<workbook", "<!DOCTYPE workbook><workbook", 1)),
+            "other name in the relationship": file_of(whole, rels=rels_xml(other)),
+            "other part in the types": file_of(whole, types=types_xml(other), more={other: whole}),
+            "two parts in the types": file_of(whole, types=types_xml(PART, other), more={other: whole}),
+            "two relationships": file_of(whole, rels=rels_xml(PART, PART)),
+            "no relationship": file_of(whole, rels=rels_xml()),
+            "neither names it": file_of(whole, rels=rels_xml(), types=types_xml()),
+            "another type": file_of(whole, types=types_xml(PART, kind="application/xml")),
+            # the library would take the template, whatever the relationship says
+            "a template beside it": file_of(whole, more={other: whole}, types=types_xml(PART, more=(
+                f'<Override PartName="/{other}" ContentType="{BOOK_TYPE.replace("sheet.main", "template.main")}"/>'))),
+            "type by extension, other name": file_of(
+                None, rels=rels_xml(other), types=types_xml(more=BY_EXTENSION), more={other: whole}),
+            "type by extension, part of another type": file_of(
+                whole, types=types_xml(PART, kind="application/xml", more=BY_EXTENSION)),
+            "another root": file_of(whole.replace("workbook", "worksheet")),
+            "another namespace": file_of(workbook_xml(uri="http://purl.oclc.org/ooxml/spreadsheetml/main")),
+        }
+        for name, data in files.items():
+            with self.subTest(name=name):
+                self.assertEqual(xlsx_verify.read_date1904(data), Refused("unverifiable:date_system"))
+        for data in (None, "a", bytearray(good), io.BytesIO(good)):
+            self.assertEqual(xlsx_verify.read_date1904(data), Refused("bad_input:file"))
+        with mock.patch.object(office_zip, "MAX_INPUT", len(good) - 1):
+            self.assertEqual(xlsx_verify.read_date1904(good), Refused("bad_input:file"))
+
+    def test_neg_doubtful_date1904_stays_refused(self):
+        for inside in ('<workbookPr date1904="0" date1904="0"/>', '<workbookPr date1904="0"/>' * 2,
+                       "<workbookPr/>" * 2, '<workbookPr/><workbookPr date1904="1"/>',
+                       *(f'<workbookPr date1904="{word}"/>' for word in ("", "on", "2", "True", " 1 ", "t", "-0")),
+                       '<workbookPr Date1904="1"/>', '<workbookPr xmlns:x="u" x:date1904="1"/>',
+                       '<workbookPr xmlns:x="u" date1904="0" x:date1904="1"/>',
+                       '<workbookPr xmlns="" date1904="1"/>', '<workbookPr xmlns=""/>', '<workbookPr xmlns="u"/>',
+                       '<x:any xmlns:x="u"><workbookPr/></x:any>', '<calcPr date1904="1"/>'):
+            with self.subTest(inside=inside):
+                self.assertEqual(system_of(inside), Refused("unverifiable:date_system"))
+
+    def test_forms_of_other_programs_are_read(self):
+        """A prefixed root, as the Open XML SDK writes it, and the namesake that Excel puts in its extension list."""
+        for word, want in ((' date1904="1"', True), ("", False)):
+            text = f'<x:workbook xmlns:x="{SPREADSHEET}"><x:workbookPr{word}/></x:workbook>'
+            self.assertIs(xlsx_verify.read_date1904(file_of(text)), want)
+            self.assertIs(xlsx_verify.read_date1904(file_of(text.encode("utf-16"))), want)
+            self.assertIs(xlsx_verify.read_date1904(file_of(text, types=types_xml(more=BY_EXTENSION))), want)
+            self.assertIs(system_of(f'<workbookPr{word}/><extLst><ext uri="a" xmlns:x15="u">'
+                                    '<x15:workbookPr chartTrackingRefBase="1"/></ext></extLst>'), want)
+        self.assertIs(xlsx_verify.read_date1904(file_of(workbook_xml(), rels=rels_xml("/" + PART))), False)
+
+    def test_date_system_of_a_file_of_the_library(self):
+        factories = editor.FACTORIES[1:]  # empty without openpyxl
+        if factories:
+            editor.ReloadTests.setUp(self)
+        for factory in factories:
+            for date1904, stamp in ((False, STAMP(2023, 3, 15)), (True, STAMP(2027, 3, 16))):
+                wb, _ = self.edited(factory, 45000, DAY, date1904)
+                data = io.BytesIO()
+                wb.save(data)
+                self.assertIs(xlsx_verify.read_date1904(data.getvalue()), date1904)
+                read = read_form(editor.ReloadTests.reload(self, wb))
+                self.assertEqual(read["sheets"][0]["rows"], [[stamp]])
+                read["date1904"] = xlsx_verify.read_date1904(data.getvalue())
+                self.assertEqual(compare_books(book([45000]), read), MATCH)
 
 
 if __name__ == "__main__":
