@@ -40,12 +40,14 @@ def card_for_reply(rows, reply_key, redact) -> PhoneCard | None:
     """The one open phone card under this reply, or None. Never raises.
 
     None also means doubt: two open cards under one reply (whatever their
-    class), or rows of one card that disagree. redact(body) must answer with
-    flagged exactly False, else the card is secret and has no title.
+    class), or rows of one card that disagree. A card open under this reply and
+    also under another one, or under none, still counts as open here, so it hides
+    every other card too. redact(body) must answer with flagged exactly False,
+    else the card is secret and has no title.
     """
     if type(rows) not in (list, tuple) or not _is_key(reply_key):
         return None
-    shown, gone = set(), set()
+    shown, gone, elsewhere = set(), set(), set()
     for row in list(rows):
         if type(row) is not dict:
             continue
@@ -56,13 +58,17 @@ def card_for_reply(rows, reply_key, redact) -> PhoneCard | None:
         if type(card_id) is not str or not _CARD_ID.fullmatch(card_id):
             continue
         # One closing row is enough, wherever it stands: a card never opens again.
-        if not _same(row.get("state"), "PENDING") or "failed" in row or not _same(row.get("reply_to"), reply_key):
+        if not _same(row.get("state"), "PENDING") or "failed" in row:
             gone.add(card_id)
+            continue
+        # Open, but not under this reply: that is doubt, not a closing row.
+        if not _same(row.get("reply_to"), reply_key):
+            elsewhere.add(card_id)
             continue
         text = row.get("text")
         shown.add((card_id, text if type(text) is str else "", row.get("secret") is not False))
     found = [card for card in shown if card[0] not in gone]
-    if len(found) != 1:
+    if len(found) != 1 or found[0][0] in elsewhere:
         return None
     card_id, text, secret = found[0]
     parts = _SHOWN.fullmatch(text)

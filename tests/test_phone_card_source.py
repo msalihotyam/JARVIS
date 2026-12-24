@@ -1,6 +1,7 @@
 """PHONECARDSRC1: from a reply to the one card shown under it. Rows in memory only."""
 
 import unittest
+from itertools import permutations
 from types import SimpleNamespace
 
 from jarvis import card_flow, talk_redact
@@ -91,6 +92,21 @@ class NegativeTests(unittest.TestCase):
             for key in (REPLY, "reply-2"):  # the same card, open under two replies: neither can answer it
                 with self.subTest(order=[r["reply_to"] for r in rows], key=key):
                     self.none(*rows, key=key)
+        # A second card, open here and under another reply, hides the first one in every order.
+        trio = {"A": row(), "B": row(card_id=OTHER_ID), "B2": row(card_id=OTHER_ID, reply_to="reply-2")}
+        for order in permutations(trio):
+            with self.subTest(order=order):
+                self.none(*[trio[name] for name in order])
+
+    def test_neg_second_card_with_any_other_reply_value_gives_none(self):
+        bare = without("reply_to")
+        bare["card_id"] = OTHER_ID
+        there = [row(card_id=OTHER_ID, reply_to=value)
+                 for value in (None, "", 1, True, [], _Str(REPLY), REPLY.upper(), REPLY + " ", _Hostile())]
+        for other in (bare, *there):
+            with self.subTest(reply_to=type(other.get("reply_to")).__name__):
+                self.none(row(), row(card_id=OTHER_ID), other)
+                self.none(other, row(card_id=OTHER_ID), row())
 
     def test_neg_row_without_reply_not_returned(self):
         self.none(without("reply_to"))
@@ -208,6 +224,14 @@ class CardTests(unittest.TestCase):
         rows = [row(card_id=OTHER_ID), row(card_id=OTHER_ID, state="REJECTED"),
                 row(card_id="card-" + "3" * 32, reply_to="reply-2"), row()]
         self.assertEqual(look(rows, REPLY), OPEN)
+
+    def test_closed_second_card_under_two_replies_does_not_hide_the_open_one(self):
+        second = [row(card_id=OTHER_ID), row(card_id=OTHER_ID, reply_to="reply-2")]
+        for reply in (REPLY, "reply-2", None):  # the closing row counts wherever it stands
+            closing = row(card_id=OTHER_ID, reply_to=reply, state="REJECTED")
+            with self.subTest(reply=reply):
+                self.assertEqual(look([row(), *second, closing], REPLY), OPEN)
+                self.assertEqual(look([closing, *second, row()], REPLY), OPEN)
 
     def test_bad_row_does_not_stop_the_pass(self):
         bad = [None, 7, "x", [], _Dict(row()), {}, row(card_id=[]), row(kind="message", state="APPROVED")]

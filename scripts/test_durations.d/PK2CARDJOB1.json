@@ -1,1 +1,1 @@
-{"version":1,"classes":{"tests.test_card_flow.RowTests":0.3,"tests.test_card_job.OnceTests":0.3,"tests.test_phone_card_source.NegativeTests":0.1}}
+{"version":1,"classes":{"tests.test_card_flow.RowTests":0.3,"tests.test_card_job.OnceTests":0.3,"tests.test_phone_card_source.CardTests":0.1,"tests.test_phone_card_source.NegativeTests":0.1}}

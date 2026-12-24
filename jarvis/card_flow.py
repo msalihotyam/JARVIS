@@ -20,7 +20,8 @@ Contracts for the caller:
 - created with the reason "card not shown" means: the row write failed, but the
   card had been tapped by then; that tap's own result says what happened.
 - refused with "card not shown" means: the row write failed and the card can never
-  act. A tap that was still being checked at that moment gets the same answer.
+  act. A tap still being checked at that moment gets the same answer when the store
+  takes it or finds the card expired; any other tap gets another refusal.
 
 The durable store decides single use, and a card that was closed here stays
 closed for the life of the process, even if the store file is put back.
