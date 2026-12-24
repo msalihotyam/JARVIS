@@ -665,6 +665,36 @@ class AlertTests(_Base):
                 self.assertIsNone(self.alert("a").seen_after)
                 self.assertEqual(self.seen_times(), [7, 3])  # seen before it, and raised after it: both are right
 
+    def test_many_set_backs_one_pass(self):
+        """Counts the looks at a chain, not the time: a file that steps back at every record stays linear."""
+        looks = [0]
+
+        class Counted(attn_ledger._Chain):
+            def __getattribute__(self, name):
+                looks[0] += name in ("back", "seen")
+                return super().__getattribute__(name)
+
+        def replay(count):
+            """count alerts and an update of each second one, each record 6 s before the one above it."""
+            records = [rec(key="done", at=T0), rec("seen", key="done", at=T0 + 7)]
+            for i in range(count):
+                records.append(rec(key=f"a{i}", at=T0 - 12 * i))
+                if i % 2:
+                    records.append(rec(key=f"b{i}", at=T0 - 12 * i - 6, replaces=f"a{i}"))
+            records.append(rec("seen", key=f"a{count - 1}", at=T0 - 12 * (count - 1) + 9))
+            self.lock.write_bytes(b"")
+            self.path.write_bytes(lines(*records))
+            looks[0] = 0
+            with mock.patch.object(attn_ledger, "_Chain", Counted):
+                alerts = load(self.path)
+            self.assertIs(type(alerts), dict, alerts)
+            return alerts, looks[0]
+        _, few = replay(101)
+        alerts, many = replay(401)
+        self.assertLess(many, 5 * few)  # four times the records; visiting all alerts each time gives sixteen
+        self.assertEqual({key for key, alert in alerts.items() if not alert.chain.back}, {"done", "a400"})
+        self.assertEqual(self.seen_times(), [7, 9])
+
     def test_small_step_back_on_another_alert_keeps_the_time(self):
         self.ok(raise_alert(self.path, "a", "A", T0))
         self.ok(raise_alert(self.path, "b", "A", T0 + 10))

@@ -111,6 +111,18 @@ class TestNeverDoes(unittest.TestCase):
         for reset in (when(NOW), when(NOW - 60)):
             self.assertEqual(quota(reset=reset), Refusal("reset_passed"))
 
+    def test_reset_just_past_is_expired(self):
+        """The exact time decides, not the minute it is rounded to for the id."""
+        now, minute = NOW + 40, NOW + 60  # every reset below is nearest to that minute, which is still to come
+        for past in (0, 0.001, 0.5, 1, 10):
+            for raised in ((), [f"quota_limit:{minute}"]):
+                with self.subTest(past=past, raised=raised):
+                    self.assertEqual(ae.quota_event(97, when(now - past), False, now, raised), Refusal("reset_passed"))
+        for now in (NOW + 5, NOW + 40):  # nearest to a minute that is past, and to one still to come
+            for ahead in (0.5, 20):
+                with self.subTest(now=now, ahead=ahead):
+                    self.assertIs(type(quota(reset=when(now + ahead), now=now)), Event)
+
     def test_neg_running_job_and_moving_run_make_no_event(self):
         for state in ("running", "stopping", "stop_failed"):
             self.assertEqual(ae.job_events([job(state)], NOW), Found((), ()))

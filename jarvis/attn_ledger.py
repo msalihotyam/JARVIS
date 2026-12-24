@@ -528,15 +528,19 @@ def _read(path, lock):
     except (ValueError, RecursionError):
         raise _Stop("corrupt_file") from None
     alerts, latest = {}, 0
+    fresh = []  # chains raised since the last set-back; every older one is seen or marked, so each is visited once
     for rec in records:
         try:
             _check(rec)
             if rec["at"] < latest - _LATE_S:  # the clock was set back: no time that is running now can be known
-                for alert in alerts.values():
-                    alert.chain.back = alert.chain.back or not alert.chain.seen
+                for chain in fresh:
+                    chain.back = chain.back or not chain.seen
+                fresh = []
                 latest = 0  # what is raised from here on is measured by the new clock
             latest = max(latest, rec["at"])
             _apply(alerts, rec)
+            if rec["event"] == "raised":
+                fresh.append(alerts[rec["key"]].chain)
         except _Stop:
             raise _Stop("corrupt_file") from None
     if len(raw) > int(size):  # the last _note failed

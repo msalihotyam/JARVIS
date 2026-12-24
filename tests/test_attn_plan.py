@@ -1,11 +1,13 @@
 """E3PLAN1: the pure attention ladder. Every time is a fixed integer; no clock, no I/O."""
 import ast
 import copy
+import os
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
 
-from jarvis import attn_focus
+from jarvis import attn_focus, attn_ledger
 from jarvis import attn_plan as ap
 from jarvis.attn_plan import Alert, Plan, Refusal, Refused, Step
 from jarvis.work_controls import ISTANBUL
@@ -134,6 +136,18 @@ class TestNeverDoes(unittest.TestCase):
                 got = run([Alert("a1", "B", NOON, sent={channel: NOON})], focus, NOON + 3600)
                 self.assertEqual((got.steps, got.wake_at), ((), None))
 
+    def test_played_ring_is_not_repeated(self):
+        """A ring that stands in the ledger was played: whatever else is missing, it does not ring again."""
+        every = ("ring", "toast", "telegram")
+        for tier, route in (("A", ()), ("B", every), ("C", ())):
+            for focus in ap.FOCUS:
+                for now in (NOON, NOON + 5 * MIN, at(26), at(36)):
+                    with self.subTest(tier=tier, focus=focus, now=now):
+                        got = run([Alert("a1", tier, NOON, sent={"ring": NOON}, route=route)], focus, now)
+                        self.assertNotIn("ring", channels(got))
+        got = run([Alert("a1", "B", NOON, sent={"ring": NOON}, route=every)])
+        self.assertEqual(channels(got), ["toast", "telegram"])
+
 
 class TestLadder(unittest.TestCase):
     def test_urgent_repeats_every_five_minutes_until_seen(self):
@@ -247,6 +261,25 @@ class TestDecided(unittest.TestCase):
         self.assertEqual((held.steps, held.wake_at), ((), NOON + ap.RECHECK_S))
         whole = Alert("old", "B", NOON - 9, sent={"telegram": NOON - 9}, route=("telegram",))
         self.assertEqual((run([whole]).steps, run([whole]).wake_at), ((), None))
+
+    def test_recorded_unplayed_ring_resumed(self):
+        """The ring was written down and did not sound: its claim is given back, and the next plan has it again."""
+        def rows():
+            return [Alert(a.key, a.tier, a.raised_at, sent={step: when for (step, _), when in a.steps.items()},
+                          route=a.route) for a in attn_ledger.load(path).values()]
+        for tier in "ABC":
+            with self.subTest(tier=tier), tempfile.TemporaryDirectory() as tmp:
+                path = Path(os.path.realpath(tmp)) / "alerts.jsonl"
+                self.assertIs(attn_ledger.raise_alert(path, "a1", tier, NOON), True)
+                steps = channels(run(rows()))
+                self.assertEqual(steps[0], "ring")
+                if tier == "B":
+                    self.assertIs(attn_ledger.plan_route(path, "a1", tuple(steps), NOON), True)
+                for step in steps:
+                    self.assertIs(attn_ledger.claim_step(path, "a1", step, 1, NOON), True)
+                self.assertEqual(run(rows()).steps, ())
+                self.assertIs(attn_ledger.release_step(path, "a1", "ring", 1, NOON, NOON + 1), True)
+                self.assertEqual(channels(run(rows(), now=NOON + MIN)), ["ring"])
 
     def test_neg_b_with_a_written_route_only_competes_for_a_place(self):
         def old(raised, route=("telegram",)):

@@ -1,0 +1,6 @@
+{"version": 1, "classes": {}, "tests": {
+  "tests.test_attn_plan.TestNeverDoes.test_played_ring_is_not_repeated": 0.1,
+  "tests.test_attn_plan.TestDecided.test_recorded_unplayed_ring_resumed": 0.1,
+  "tests.test_attn_events.TestNeverDoes.test_reset_just_past_is_expired": 0.1,
+  "tests.test_attn_ledger.AlertTests.test_many_set_backs_one_pass": 0.3
+}}
