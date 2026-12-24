@@ -267,7 +267,8 @@ class CommandTests(unittest.TestCase):
                                                          "topic_open", "recap", "attach_blob", "detach",
                                                          "attachment_to_phone", "stop_job", "speak_request", "speak_stop", "conveyor_control",
                                                          "show_older", "show_newest", "remaining_add", "remaining_remove",
-             "remaining_start", "output_get"},  # FACECILA4C, AC2VIEW1
+             "remaining_start", "output_get",  # FACECILA4C, AC2VIEW1
+             "phone_approve_on", "phone_approve_off"},  # PHONETOGGLESW1
                          set(port.COMMANDS))
         vm = view([CARD])
         for command in VALID:
@@ -281,6 +282,16 @@ class CommandTests(unittest.TestCase):
         for device in (None, "0123456789abcdef", port.LOCAL_DEVICE):
             self.assertEqual(port.Refusal("local_only"), port.validate(start, vm, "remote", device))
         self.assertEqual("remaining_start", port.validate(start, vm).name)
+
+    def test_neg_phone_approve_switch_is_refused_from_the_phone(self):  # PHONETOGGLESW1
+        vm = view([entry()])
+        for name in ("phone_approve_on", "phone_approve_off"):
+            for shown in (vm, None):
+                for device in (None, "0123456789abcdef", port.LOCAL_DEVICE):
+                    with self.subTest(name=name, device=device, shown=shown is not None):
+                        self.assertEqual(port.Refusal("local_only"),
+                                         port.validate({"name": name}, shown, "remote", device))
+            self.assertEqual(name, port.validate({"name": name}, vm).name)
 
     def test_start_command_takes_only_a_host_item_id(self):  # AC2VIEW1
         vm = view([entry()])
