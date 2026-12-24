@@ -24,9 +24,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
+from jarvis import app_home
+
 # Same root as jarvis.settings.PROJECT_ROOT (not imported: that module pulls in
 # the connectors and this one stays pure).
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# The main checkout when this code runs from a marked copy (its data/ is protected too), else the same root.
+_HOME = app_home.find(_PROJECT_ROOT)
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_ITEMS = 50_000
@@ -156,6 +160,8 @@ def content_hash(text: str) -> str:
 def is_protected_path(
     path: str | os.PathLike[str], extra_roots: Iterable[str | os.PathLike[str]] = ()
 ) -> bool:
+    if type(_HOME) is not app_home.Home:  # broken home marker: which data/ is real is unknown
+        return True
     candidate = Path(os.path.abspath(path))
     # \\?\ and UNC spellings dodge the root comparison (and a share is a network read).
     if str(candidate).startswith(("\\\\", "//")):
@@ -167,7 +173,7 @@ def is_protected_path(
         return True
     if candidate.name.lower().endswith(_SECRET_SUFFIXES):
         return True
-    roots = [_PROJECT_ROOT / "data", Path.home() / ".jarvis", *map(Path, extra_roots)]
+    roots = [_PROJECT_ROOT / "data", _HOME.path / "data", Path.home() / ".jarvis", *map(Path, extra_roots)]
     return any(
         _within(candidate, Path(os.path.abspath(root))) or _within(candidate, Path(root).resolve())
         for root in roots

@@ -796,7 +796,8 @@ class PinTests(unittest.TestCase):
                 names.update(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
                 names.add(("jarvis." if node.level else "") + (node.module or ""))
-        self.assertLessEqual(names, {"__future__", "fnmatch", "re", "unicodedata", "dataclasses", "jarvis.risk_table"})
+        self.assertLessEqual(names, {"__future__", "fnmatch", "re", "unicodedata", "dataclasses", "jarvis.risk_table",
+                                     "jarvis.app_home"})
         calls = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
         self.assertFalse(calls & {"open", "eval", "exec", "compile", "__import__", "input", "print"})
 

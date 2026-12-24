@@ -9,7 +9,8 @@ in a new file (an existing --record is refused); a record that cannot be written
 ``--turn <manifest> --att-root <dir>`` (BRAINVIEWSRV1) come together or not at all; with them the
 viewer reads that turn manifest, without them every view is no_attachment.
 ``--out-root <dir>`` (BRAINOUT1, optional, once) is write_output's folder; it must be
-absolute and never equal to, inside or around the repo, data, ~\\.jarvis, --root or --home,
+absolute and never equal to, inside or around the repo, data, ~\\.jarvis, --root or --home (in a
+marked copy also the main checkout and its data; a broken home marker refuses every folder),
 nor under a protected name (the brain's refused list: data, .git, .env*, key/cert/db files)
 (checked before anything starts; the folder is made on the first write). Without it every
 write_output answers no_output_root. A refused --out-root is dropped with one stderr line and the
@@ -26,7 +27,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from jarvis import brain_honey, brain_out, brain_record, brain_tools, brain_view, talk_box_store
+from jarvis import app_home, brain_honey, brain_out, brain_record, brain_tools, brain_view, talk_box_store
 
 FLAGS = ("--root", "--home", "--record")
 PAIR = ("--turn", "--att-root")  # BRAINVIEWSRV1: the turn manifest and the attachment root, both or neither
@@ -78,9 +79,13 @@ def _main(argv, stdin, stdout, err, serve) -> int:
     if "--out-root" in flags:
         out = _lexical(flags["--out-root"])
         repo = Path(__file__).resolve().parents[1]
+        main = app_home.find(repo)  # the main checkout when this is a marked copy, else repo itself
         forbidden = [str(repo), str(repo / "data"), str(Path.home() / ".jarvis"), str(root), str(home)]
+        if type(main) is app_home.Home:
+            forbidden += [str(main.path), str(main.path / "data")]
         # BRAINOUTCHIP1RFIX3: a refused root is dropped, not fatal - the ask goes on, write_output answers no_output_root
-        dropped = out is None or brain_out.root_refusal(str(out), forbidden, brain_tools.protected_name) is not None
+        dropped = (type(main) is not app_home.Home or out is None
+                   or brain_out.root_refusal(str(out), forbidden, brain_tools.protected_name) is not None)
         writer = None if dropped else brain_out.OutputFolder(str(out))
     store = talk_box_store.open_box(str(home), turn=viewer.turn)  # PROPOSEDEDUPE1: dedupe per turn id
     if type(store) is talk_box_store.Refused:

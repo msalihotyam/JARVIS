@@ -31,7 +31,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from jarvis import brain_out, brain_port, job_day, owned_process
+from jarvis import app_home, brain_out, brain_port, job_day, owned_process
 from jarvis import job_registry as jr
 from jarvis import job_stop as js
 from jarvis import turn_jobs, work_card, work_inbox
@@ -466,15 +466,20 @@ def speech_stopper(speaker, sources):
 def out_root(root, home):
     """BRAINOUTCHIP1: brain_out.DEFAULT_ROOT when it is creatable and outside the guarded trees, else None.
 
-    Same forbidden list as brain_serve; "creatable" is a stat-only walk up to the nearest existing ancestor,
+    Same forbidden list as brain_serve (a marked copy's main checkout too; a broken home marker: None);
+    "creatable" is a stat-only walk up to the nearest existing ancestor,
     which must be a folder. The protected-name check is the serve side's alone (BRAINOUTCHIP1RFIX3): a root
     it refuses is dropped there and write_output answers no_output_root. Nothing is made, listed or read
     here. Never raises."""
     try:
         out = os.fspath(brain_out.DEFAULT_ROOT)
         repo = Path(__file__).resolve().parents[1]
+        main = app_home.find(repo)
         forbidden = [str(repo), str(repo / "data"), str(Path.home() / ".jarvis"), str(root), str(home)]
-        if type(out) is not str or not out or brain_out.root_refusal(out, forbidden) is not None:
+        if type(main) is app_home.Home:
+            forbidden += [str(main.path), str(main.path / "data")]
+        if (type(main) is not app_home.Home or type(out) is not str or not out
+                or brain_out.root_refusal(out, forbidden) is not None):
             return None
         probe = os.path.abspath(out)
         while not os.path.lexists(probe):

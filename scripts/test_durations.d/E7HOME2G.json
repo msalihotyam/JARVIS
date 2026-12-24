@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_app_home_paths.GuardTests": 0.2, "tests.test_app_home_paths.DataPathTests": 0.2, "tests.test_app_home_paths.OutRootTests": 0.2, "tests.test_app_home_paths.NoMarkerTests": 0.1}}

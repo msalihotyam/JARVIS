@@ -6,8 +6,9 @@ import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
-from jarvis import work_planner, work_scout
+from jarvis import app_home, work_planner, work_scout
 from jarvis.workers.claude import EMPTY_MCP_CONFIG, WorkerRefused
 from tests.test_work_clarify_dialog import CONV, T0
 from tests import test_work_planner as planner_tests
@@ -91,6 +92,41 @@ class ScoutTests(unittest.TestCase):
         jarvis = work_scout._rule_forms(work_planner.JARVIS_ROOT)[0]
         for rule in (f"Read({jarvis}/data/**)", f"Read({jarvis}/**/.env*)", f"Edit({jarvis}/**/*.db)"):
             self.assertIn(rule, deny)
+
+    def marked_copy(self):
+        """(copy, main) beside the target; both modules see the copy as the checkout that runs."""
+        main, copy = self.target.parent / "main", self.target.parent / "copy"
+        main.mkdir()
+        copy.mkdir()
+        self.assertIsInstance(app_home.write(copy, home=main), app_home.Ok)
+        for module in (work_scout, work_planner):
+            patch = mock.patch.object(module, "JARVIS_ROOT", copy)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return copy, main
+
+    def test_neg_a_marked_copy_denies_data_of_both_checkouts(self):  # E7HOME2
+        homes = self.marked_copy()
+        runner = FakeRunner()
+        self.assertEqual(self.scout(runner), "notes")
+        deny = runner.starts[0]["settings"]["permissions"]["deny"]
+        for home in homes:
+            root = work_scout._rule_forms(home)[0]
+            for tool in ("Read", "Edit"):
+                for tail in ("data", "data/**", "**/.env*", "**/*.db"):
+                    with self.subTest(home=home.name, tool=tool, tail=tail):
+                        self.assertIn(f"{tool}({root}/{tail})", deny)
+
+    def test_neg_a_broken_home_marker_starts_no_scout(self):  # E7HOME2
+        copy, _ = self.marked_copy()
+        self.assertIs(work_scout.should_scout(str(self.target)), True)
+        (copy / app_home.MARKER).write_text("{", encoding="utf-8")
+        runner = FakeRunner()
+        with self.assertRaises(WorkerRefused) as caught:
+            self.scout(runner)
+        self.assertEqual(caught.exception.code, "app_home")
+        self.assertEqual(runner.starts, [])
+        self.assertIs(work_scout.should_scout(str(self.target)), False)
 
     def test_timeout_kills_once_and_refuses(self):
         runner = FakeRunner(codes=())
