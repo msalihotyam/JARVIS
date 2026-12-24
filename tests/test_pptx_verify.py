@@ -828,6 +828,19 @@ class NotCheckedTests(Case):
             self.replaced("Beta", f"<a:endParaRPr {attr}/>")
         self.replaced("<a:pPr><a:buBlip><a:blip r:embed='rId2'/></a:buBlip></a:pPr>", "Beta")
 
+    def test_fill_overlay_in_the_replaced_text_is_refused(self) -> None:
+        fill = '<a:fillOverlay blend="over"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:fillOverlay>'
+        for inner in (f"<a:effectLst>{fill}</a:effectLst>", fill):
+            self.replaced(run("Beta", f"<a:rPr>{inner}</a:rPr>"))
+            self.replaced("Be", run("ta", f"<a:rPr>{inner}</a:rPr>"))
+            self.replaced(f"<a:pPr><a:defRPr>{inner}</a:defRPr></a:pPr>", "Beta")
+            self.replaced("Beta", f"<a:endParaRPr>{inner}</a:endParaRPr>")
+            with self.subTest("in another paragraph it stays", inner=inner):
+                old = Deck().swap(S1, run("Alpha"), run("Alpha", f"<a:rPr>{inner}</a:rPr>"))
+                new = Deck().swap(S1, run("Alpha"), run("Alpha", f"<a:rPr>{inner}</a:rPr>"))
+                self.says(MATCH, new.swap(S1, "Beta", "Gamma"), BULLET, original=old)
+                self.says(MISMATCH, Deck().swap(S1, "Beta", "Gamma"), BULLET, original=old)
+
     def test_loose_text_in_a_format_is_refused(self) -> None:
         for inner in ("loose", '<a:latin typeface="A">x</a:latin>'):
             for odd in (para("Be", run("ta", f"<a:rPr>{inner}</a:rPr>")), para("Beta", f"<a:endParaRPr>{inner}</a:endParaRPr>")):
@@ -1064,6 +1077,38 @@ class EditorStepTests(Case):
             with self.subTest(left_out=steps[n]["op"]):
                 got = compare_decks(RAW, steps[:n] + steps[n + 1:], deck.raw())
                 self.assertNotEqual(MATCH, got)
+
+    def saved(self, deck: Deck) -> Deck:
+        """The deck with the names the library gives on save: slide1, slide2 ... in list order, every old id kept."""
+        parts = [[deck.plain.pop(f"ppt/slides/{end}") for end in (f"{name}.xml", f"_rels/{name}.xml.rels")]
+                 for _, _, name in deck.rows]
+        for n, (slide, links) in enumerate(parts, 1):
+            deck.plain[f"ppt/slides/slide{n}.xml"], deck.plain[f"ppt/slides/_rels/slide{n}.xml.rels"] = slide, links
+        deck.rows = [((259, "rId14") if name == "slide9" else (number, link)) + (f"slide{n}",)
+                     for n, (number, link, name) in enumerate(deck.rows, 1)]
+        return deck
+
+    def test_each_of_the_six_steps_alone_matches_as_the_library_saves_it(self) -> None:
+        moved = Deck()
+        moved.rows = [moved.rows[1], moved.rows[2], moved.rows[0]]
+        pairs = [(TITLE, Deck().swap(S1, "Plan", "New")), (BULLET, Deck().swap(S1, "Beta", "Gamma")),
+                 (CELL, Deck().swap(S2, ">c<", ">x<")), (ADD, Deck().new(1, *FRESH)),
+                 ({"op": "delete_slide", "slide": 2}, Deck().drop(1)), ({"op": "move_slide", "slide": 1, "to": 3}, moved)]
+        results = [self.saved(deck).raw() for _, deck in pairs]
+        for n, (step, _) in enumerate(pairs):
+            for m, result in enumerate([*results, RAW]):
+                with self.subTest(step["op"], result=m):
+                    self.says(MATCH if n == m else MISMATCH, result, step)
+
+    def test_the_six_steps_together_match_as_the_library_saves_them(self) -> None:
+        steps = [TITLE, BULLET, CELL, ADD, {"op": "delete_slide", "slide": 4}, {"op": "move_slide", "slide": 3, "to": 1}]
+        deck = Deck().swap(S1, "Plan", "New").swap(S1, "Beta", "Gamma").swap(S2, ">c<", ">x<").drop(2).new(1, *FRESH)
+        deck.rows.insert(0, deck.rows.pop(2))
+        self.says(MATCH, self.saved(deck), *steps)
+        self.assertEqual([(257, "rId12", "slide1"), (256, "rId11", "slide2"), (259, "rId14", "slide3")], deck.rows)
+        for n in range(len(steps)):
+            with self.subTest(left_out=steps[n]["op"]):
+                self.assertNotEqual(MATCH, compare_decks(RAW, steps[:n] + steps[n + 1:], deck.raw()))
 
     def test_steps_on_an_added_slide_are_followed(self) -> None:
         self.says(MATCH, Deck().new(1, *fresh("New", para("one"), para("two"))), ADD, {**TITLE, "slide": 2})
