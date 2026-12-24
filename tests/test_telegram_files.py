@@ -115,6 +115,18 @@ class TelegramFileTests(unittest.TestCase):
             with self.subTest(mime=mime):
                 self.assertEqual(self.plan(PDF, mime_type=mime, file_name="deck.pptx"), tf.Refusal.MIME_NOT_ALLOWED)
 
+    def test_ending_of_an_unsafe_name_is_compared_before_the_name_is_dropped(self):
+        for name in ("CON.pptm", "CON.exe", "nul.PPTM", "a..pptm", "dir/x.pptm", "dir\\x.exe", "C:x.exe", "x.pptm.",
+                     "x.pptm ", "x.pptm. .", "x.pptm:ads", "x.pptx:y.exe", "x.exe:y.pptx", "REPORT~1.PPTM",
+                     "x\u202extpp.pptm", "x.pp\u200btm", "x.pptm\x00", "a\uff0f.exe", "x\uff0epptm", "a" * 300 + ".pptm"):
+            with self.subTest(name=repr(name)[:40]):
+                self.assertEqual(self.plan(PDF, mime_type=PPTX_MIME, file_name=name), tf.Refusal.MIME_NAME_MISMATCH)
+        for name in ("CON.pptx", "a..pptx", "v1.2/x.pptx", "C:x.pptx", "x.pptx. ", "x.pptx:ads", "x.pptx\u200b",
+                     "a.b/readme", "a" * 300 + ".PPTX", "..", "CON"):
+            with self.subTest(name=repr(name)[:40]):
+                plan = self.plan(PDF, mime_type=PPTX_MIME, file_name=name)
+                self.assertEqual((plan.kind, plan.name_hint), ("pptx", None))
+
     def test_docx_mime_with_a_pptx_name_refused(self):
         docx = next(mime for mime, kind in tf.FILE_MIMES.items() if kind == "docx")
         self.assertEqual(self.plan(PDF, mime_type=docx, file_name="deck.pptx"), tf.Refusal.MIME_NAME_MISMATCH)

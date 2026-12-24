@@ -134,11 +134,23 @@ def _plan(descriptor: object, voice: object, max_bytes: object, max_seconds: obj
     kind = (VOICE_MIMES if voice else FILE_MIMES).get(mime)
     if kind is None:
         return Refusal.MIME_NOT_ALLOWED
-    name = _safe_name(descriptor.get("file_name"))
-    if name is not None and "." in name:
-        if _EXTENSION_KIND.get(name.rsplit(".", 1)[1].lower()) != kind:
-            return Refusal.MIME_NAME_MISMATCH
-    return DownloadPlan(file_id, kind, "." + kind, size, voice, duration, mime, name)
+    supplied = descriptor.get("file_name")
+    if any(_EXTENSION_KIND.get(ending) != kind for ending in _endings(supplied)):
+        return Refusal.MIME_NAME_MISMATCH
+    return DownloadPlan(file_id, kind, "." + kind, size, voice, duration, mime, _safe_name(supplied))
+
+
+def _endings(value: object) -> list[str]:
+    """Every ending the supplied name claims, read before an unsafe name is dropped.
+
+    The last path part counts, on both sides of a drive or stream colon, without
+    the unprintable characters and trailing dots or spaces that Windows ignores.
+    """
+    if type(value) is not str:
+        return []
+    name = unicodedata.normalize("NFKC", value[-MAX_NAME_CHARS:]).replace("\\", "/").rpartition("/")[2]
+    pieces = ("".join(filter(str.isprintable, piece)).rstrip(". ") for piece in name.split(":"))
+    return [piece.rpartition(".")[2].lower() for piece in pieces if "." in piece]
 
 
 def _safe_name(value: object) -> str | None:

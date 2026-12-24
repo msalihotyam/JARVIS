@@ -23,11 +23,13 @@ PDF = b"%PDF-1.4\n%%EOF\n"
 REL = re.compile(r"[0-9a-f]{64}\.[a-z]{2,4}")
 
 
-def deck():
+def deck(kind="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"):
+    types = ('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+             f'<Override PartName="/ppt/presentation.xml" ContentType="{kind}"/></Types>')
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for name in ("[Content_Types].xml", "ppt/presentation.xml", "ppt/slides/slide1.xml"):
-            archive.writestr(name, "<x/>")
+            archive.writestr(name, types if name == "[Content_Types].xml" else "<x/>")
     return buffer.getvalue()
 
 
@@ -108,6 +110,14 @@ class OriginTests(Base):
     def test_pptm_is_refused_and_leaves_no_line(self):
         self.assertEqual(self.idx.add(deck(), "deck.pptm", "telegram", "telegram"), Refused("unsupported_extension"))
         self.assertEqual((self.size(), self.idx.pending("telegram")), (0, ()))
+
+    def test_macro_deck_renamed_pptx_is_refused_and_leaves_no_line(self):
+        macro = deck("application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml")
+        for origin in ("telegram", "local"):
+            device = "telegram" if origin == "telegram" else "pc"
+            with self.subTest(origin=origin):
+                self.assertEqual(self.idx.add(macro, "deck.pptx", origin, device), Refused("invalid_content"))
+                self.assertEqual((self.size(), self.idx.pending(device)), (0, ()))
 
     def test_default_secrets_token(self):
         got = AttachIndex(self.store, self.path, Clock()).add(TXT, "a.txt", "local", "pc")

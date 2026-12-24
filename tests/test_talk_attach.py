@@ -7,8 +7,9 @@ import warnings
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZipFile
 
+from jarvis import office_zip as office_zip_gate
 from jarvis.talk_attach import AttachmentRefused, intake_attachment
 
 
@@ -20,26 +21,88 @@ def office_zip(*names):
     return buffer.getvalue()
 
 
-def deck():
-    """The parts of a one-slide .pptx, in the order PowerPoint's own files keep them."""
-    main = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
-    parts = {
-        "[Content_Types].xml": '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-                               f'<Override PartName="/ppt/presentation.xml" ContentType="{main}"/></Types>',
-        "_rels/.rels": "<Relationships/>",
-        "ppt/presentation.xml": "<p:presentation/>",
-        "ppt/_rels/presentation.xml.rels": "<Relationships/>",
-        "ppt/slides/slide1.xml": "<p:sld/>",
-        "ppt/slideLayouts/slideLayout1.xml": "<p:sldLayout/>",
-        "ppt/slideMasters/slideMaster1.xml": "<p:sldMaster/>",
-        "ppt/theme/theme1.xml": "<a:theme/>",
-        "docProps/app.xml": "<Properties/>",
-    }
+TYPES = "[Content_Types].xml"
+XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+OOXML = "application/vnd.openxmlformats-officedocument."
+MAIN = {
+    "xlsx": ("xl/workbook.xml", OOXML + "spreadsheetml.sheet.main+xml"),
+    "docx": ("word/document.xml", OOXML + "wordprocessingml.document.main+xml"),
+    "pptx": ("ppt/presentation.xml", OOXML + "presentationml.presentation.main+xml"),
+}
+PPT_MACRO = "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"
+
+
+def manifest(overrides, defaults=(("rels", "application/vnd.openxmlformats-package.relationships+xml"),
+                                  ("xml", "application/xml"))):
+    rows = [f'<Default Extension="{ext}" ContentType="{kind}"/>' for ext, kind in defaults]
+    rows += [f'<Override PartName="/{part}" ContentType="{kind}"/>' for part, kind in overrides]
+    return (XML + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            + "".join(rows) + "</Types>")
+
+
+def package(parts, method=ZIP_DEFLATED):
     buffer = io.BytesIO()
-    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
-        for name, text in parts.items():
+    with ZipFile(buffer, "w", method) as archive:
+        for name, text in parts:
             archive.writestr(name, text)
     return buffer.getvalue()
+
+
+def office(kind, *extra, types=None):
+    """A package whose manifest declares ``kind``; ``extra`` adds member names."""
+    return package([(TYPES, types or manifest([MAIN[kind]])), (MAIN[kind][0], "<x/>"), *((n, "<x/>") for n in extra)])
+
+
+def deck():
+    """A well-formed one-slide .pptx, in the order PowerPoint's own files keep the parts."""
+    ns = ('xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+          'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+          'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"')
+    tree = ('<p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+            '<p:grpSpPr/></p:spTree></p:cSld>')
+    colours = ('<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" '
+               'accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" '
+               'folHlink="folHlink"/>')
+    slots = ("dk1", "lt1", "dk2", "lt2", *(f"accent{i}" for i in range(1, 7)), "hlink", "folHlink")
+    fill, line = '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>', "<a:ln/>"
+    font = '<a:latin typeface="Arial"/><a:ea typeface=""/><a:cs typeface=""/>'
+    theme = ('<a:themeElements><a:clrScheme name="x">'
+             + "".join(f'<a:{slot}><a:srgbClr val="000000"/></a:{slot}>' for slot in slots)
+             + f'</a:clrScheme><a:fontScheme name="x"><a:majorFont>{font}</a:majorFont><a:minorFont>{font}</a:minorFont>'
+             f'</a:fontScheme><a:fmtScheme name="x"><a:fillStyleLst>{fill * 3}</a:fillStyleLst><a:lnStyleLst>{line * 3}'
+             '</a:lnStyleLst><a:effectStyleLst>' + "<a:effectStyle><a:effectLst/></a:effectStyle>" * 3
+             + f'</a:effectStyleLst><a:bgFillStyleLst>{fill * 3}</a:bgFillStyleLst></a:fmtScheme></a:themeElements>')
+
+    def rels(*rows):
+        base = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+        return ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + "".join(f'<Relationship Id="rId{i}" Type="{base}{kind}" Target="{target}"/>'
+                          for i, (kind, target) in enumerate(rows, 1)) + "</Relationships>")
+
+    layout, master = "ppt/slideLayouts/slideLayout1.xml", "ppt/slideMasters/slideMaster1.xml"
+    pml = OOXML + "presentationml."
+    declared = [MAIN["pptx"], ("ppt/slides/slide1.xml", pml + "slide+xml"), (layout, pml + "slideLayout+xml"),
+                (master, pml + "slideMaster+xml"), ("ppt/theme/theme1.xml", OOXML + "theme+xml")]
+    parts = {
+        TYPES: manifest(declared),
+        "_rels/.rels": rels(("officeDocument", "ppt/presentation.xml")),
+        "ppt/presentation.xml": f'<p:presentation {ns}><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/>'
+                                '</p:sldMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst>'
+                                '<p:sldSz cx="9144000" cy="6858000"/><p:notesSz cx="6858000" cy="9144000"/>'
+                                '</p:presentation>',
+        "ppt/_rels/presentation.xml.rels": rels(("slideMaster", "slideMasters/slideMaster1.xml"),
+                                                ("slide", "slides/slide1.xml")),
+        "ppt/slides/slide1.xml": f"<p:sld {ns}>{tree}</p:sld>",
+        "ppt/slides/_rels/slide1.xml.rels": rels(("slideLayout", "../slideLayouts/slideLayout1.xml")),
+        layout: f"<p:sldLayout {ns}>{tree}</p:sldLayout>",
+        "ppt/slideLayouts/_rels/slideLayout1.xml.rels": rels(("slideMaster", "../slideMasters/slideMaster1.xml")),
+        master: f'<p:sldMaster {ns}>{tree}{colours}<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/>'
+                "</p:sldLayoutIdLst></p:sldMaster>",
+        "ppt/slideMasters/_rels/slideMaster1.xml.rels": rels(("slideLayout", "../slideLayouts/slideLayout1.xml"),
+                                                             ("theme", "../theme/theme1.xml")),
+        "ppt/theme/theme1.xml": f'<a:theme {ns} name="x">{theme}</a:theme>',
+    }
+    return package((name, text if name == TYPES else XML + text) for name, text in parts.items())
 
 
 PNG = b"\x89PNG\r\n\x1a\ncontent"
@@ -66,12 +129,18 @@ class AttachmentIntakeTests(unittest.TestCase):
             "md": b"# Heading",
             "csv": b"a,b\n1,2\n",
             "json": b'{"x": 1}',
-            "xlsx": office_zip("[Content_Types].xml", "xl/workbook.xml"),
-            "docx": office_zip("[Content_Types].xml", "word/document.xml"),
+            "xlsx": office("xlsx"),
+            "docx": office("docx"),
             "pptx": deck(),
         }
+        real_open = ZipFile.open
+
+        def manifest_only(archive, member, *args, **kwargs):
+            self.assertEqual(member.filename, TYPES)
+            return real_open(archive, member, *args, **kwargs)
+
         for kind, content in formats.items():
-            with self.subTest(kind=kind), patch.object(ZipFile, "open", side_effect=AssertionError):
+            with self.subTest(kind=kind), patch.object(ZipFile, "open", manifest_only):
                 name = f"attached.{kind}"
                 record = intake_attachment(self.root, name, content)
                 digest = sha256(content).hexdigest()
@@ -101,7 +170,7 @@ class AttachmentIntakeTests(unittest.TestCase):
 
     def test_signature_mismatches(self):
         for name, content in (("wrong.png", PDF), ("wrong.txt", PDF),
-                              ("wrong.xlsx", office_zip("[Content_Types].xml", "word/document.xml"))):
+                              ("wrong.xlsx", office("docx"))):
             with self.subTest(name=name):
                 self.assert_refused("kind_mismatch", name, content)
 
@@ -110,15 +179,15 @@ class AttachmentIntakeTests(unittest.TestCase):
         for ext in ("exe", "ps1", "bat", "cmd", "lnk", "js", "zip"):
             with self.subTest(ext=ext):
                 self.assert_refused("unsupported_extension", f"file.{ext}", plain_zip)
-        nul_part = office_zip("[Content_Types].xml", "word/document.xml!suffix").replace(
+        nul_part = package([(TYPES, manifest([MAIN["docx"]])), ("word/document.xml!suffix", "<x/>")]).replace(
             b"word/document.xml!suffix", b"word/document.xml\x00suffix",
         )
-        backslash_part = office_zip("[Content_Types].xml", "word/document.xml").replace(
-            b"word/document.xml", br"word\document.xml",
+        backslash_part = package([(TYPES, manifest([MAIN["docx"]])), ("word!document.xml", "<x/>")]).replace(
+            b"word!document.xml", br"word\document.xml",
         )
+        both = manifest([MAIN["docx"], MAIN["xlsx"]])
         for content in (plain_zip, b"PK\x03\x04truncated", office_zip("word/document.xml"),
-                        nul_part, backslash_part,
-                        office_zip("[Content_Types].xml", "word/document.xml", "xl/workbook.xml")):
+                        nul_part, backslash_part, office("docx", "xl/workbook.xml", types=both)):
             self.assert_refused("invalid_content", "file.docx", content)
 
     def test_pptm_refused(self):
@@ -127,22 +196,100 @@ class AttachmentIntakeTests(unittest.TestCase):
                 self.assert_refused("unsupported_extension", name, deck())
 
     def test_plain_zip_renamed_pptx_refused(self):
-        types, part = "[Content_Types].xml", "ppt/presentation.xml"
+        part = "ppt/presentation.xml"
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)  # zipfile warns about the double part written on purpose
-            twice = office_zip(types, part, part)
+            twice = office("pptx", part)
+        main = manifest([MAIN["pptx"]])
+        both = manifest([MAIN["pptx"], MAIN["docx"]])
         for label, content in (("plain", office_zip("readme.txt")), ("no types", office_zip(part)),
-                               ("no part", office_zip(types, "ppt/slides/slide1.xml")), ("twice", twice),
-                               ("case", office_zip(types, "PPT/presentation.xml")),
-                               ("two kinds", office_zip(types, part, "word/document.xml")),
+                               ("no part", package([(TYPES, main), ("ppt/slides/slide1.xml", "<x/>")])),
+                               ("twice", twice),
+                               ("case", package([(TYPES, main), ("PPT/presentation.xml", "<x/>")])),
+                               ("two kinds", office("pptx", "word/document.xml", types=both)),
                                ("cut", deck()[:-30]), ("not a zip", b"PK\x03\x04truncated")):
             with self.subTest(label):
                 self.assert_refused("invalid_content", "deck.pptx", content)
 
     def test_docx_named_pptx_refused(self):
-        self.assert_refused("kind_mismatch", "deck.pptx", office_zip("[Content_Types].xml", "word/document.xml"))
-        self.assert_refused("kind_mismatch", "deck.pptx", office_zip("[Content_Types].xml", "xl/workbook.xml"))
+        self.assert_refused("kind_mismatch", "deck.pptx", office("docx"))
+        self.assert_refused("kind_mismatch", "deck.pptx", office("xlsx"))
         self.assert_refused("kind_mismatch", "text.docx", deck())
+
+    def test_the_deck_fixture_is_a_package_the_strict_gate_takes(self):
+        self.assertEqual(office_zip_gate.check(deck(), "deck.pptx"), "pptx")
+
+    def test_macro_package_refused_under_any_name(self):
+        vba = "application/vnd.ms-office.vbaProject"
+        part = MAIN["pptx"][0]
+        main = manifest([(part, PPT_MACRO)])
+        cases = {
+            "macro type and part": office("pptx", "ppt/vbaProject.bin", types=main),
+            "macro type only": office("pptx", types=main),
+            "type in another case": office("pptx", types=manifest([(part, PPT_MACRO.upper())])),
+            "type written with a character reference": office("pptx", types=main.replace("macroE", "macro&#69;")),
+            "part under a clean type": office("pptx", "ppt/vbaProject.bin"),
+            "part in another case and folder": office("pptx", "ppt/x/VBAPROJECT.BIN"),
+            "part with a backslash": office("pptx", "ppt!vbaProject.bin").replace(b"ppt!vba", b"ppt\\vba"),
+            "part renamed, type declared": office("pptx", "ppt/a.bin", types=manifest([MAIN["pptx"], ("ppt/a.bin", vba)])),
+            "type by ending": office("pptx", "ppt/a.bin", types=manifest([MAIN["pptx"]], [("bin", vba)])),
+            "word": office("docx", types=manifest([("word/document.xml",
+                                                    "application/vnd.ms-word.document.macroEnabled.main+xml")])),
+            "excel": office("xlsx", "xl/vbaProject.bin"),
+            "excel 4 macro sheet": office("xlsx", "xl/macrosheets/sheet1.xml"),
+        }
+        for label, content in cases.items():
+            for name in ("a.pptx", "a.docx", "a.xlsx", "a.txt"):
+                with self.subTest(label, name=name):
+                    self.assert_refused("invalid_content", name, content)
+
+    def test_package_without_a_declared_main_part_refused(self):
+        main = manifest([MAIN["pptx"]])
+        bad = {
+            "hollow": office_zip(TYPES, "ppt/presentation.xml"),
+            "no main row": office("pptx", types=manifest([])),
+            "slide show type": office("pptx", types=main.replace("presentation.main", "slideshow.main")),
+            "word type on the slide part": office("pptx", types=manifest([(MAIN["pptx"][0], MAIN["docx"][1])])),
+            "declared twice": office("pptx", types=manifest([MAIN["pptx"]] * 2)),
+            "blank type": office("pptx", types=manifest([(MAIN["pptx"][0], " ")], [("xml", MAIN["pptx"][1])])),
+            "DTD": office("pptx", types=main.replace("<Types", "<!DOCTYPE Types><Types", 1)),
+            "not XML": office("pptx", types=main[:-3]),
+            "other namespace": office("pptx", types=main.replace("2006/content-types", "2007/content-types")),
+            "second manifest in another case": office("pptx", "[content_types].xml"),
+            "second main part in another case": office("pptx", "PPT/Presentation.xml"),
+            "declared part missing": package([(TYPES, main), ("ppt/x.xml", "<x/>")]),
+            "manifest packed with bzip2": package([(TYPES, main), (MAIN["pptx"][0], "<x/>")], ZIP_BZIP2),
+        }
+        for label, content in bad.items():
+            with self.subTest(label):
+                self.assert_refused("invalid_content", "a.pptx", content)
+
+    def test_manifest_and_member_caps(self):
+        main = manifest([MAIN["pptx"]])
+        cap = office_zip_gate.MAX_MANIFEST
+        full = office("pptx", types=main + " " * (cap - len(main)))
+        self.assertEqual(intake_attachment(self.root, "a.pptx", full).kind, "pptx")
+        (self.root / f"{sha256(full).hexdigest()}.pptx").unlink()
+        self.assert_refused("invalid_content", "a.pptx", office("pptx", types=main + " " * (cap + 1 - len(main))))
+        two = office("pptx")
+        with patch.object(office_zip_gate, "MAX_MEMBERS", 1):
+            self.assert_refused("invalid_content", "a.pptx", two)
+        with patch.object(office_zip_gate, "MAX_MEMBERS", 2):
+            self.assertEqual(intake_attachment(self.root, "a.pptx", two).kind, "pptx")
+
+    def test_kind_is_the_declared_main_part_not_a_stray_name(self):
+        for kind, stray in (("docx", "ppt/presentation.xml"), ("xlsx", "ppt/presentation.xml"),
+                            ("pptx", "word/document.xml"), ("docx", "xl/workbook.xml")):
+            with self.subTest(kind=kind, stray=stray):
+                self.assertEqual(intake_attachment(self.root, f"a.{kind}", office(kind, stray)).kind, kind)
+        by_ending = office("docx", types=manifest([], [("xml", MAIN["docx"][1])]))  # the form the Open XML SDK writes
+        self.assertEqual(intake_attachment(self.root, "a.docx", by_ending).kind, "docx")
+
+    def test_link_chart_and_embedded_workbook_are_not_judged_here(self):
+        content = office("pptx", "ppt/charts/chart1.xml", "ppt/embeddings/Microsoft_Excel_Sheet1.xlsx",
+                         "_xmlsignatures/sig1.xml")
+        self.assertIsInstance(office_zip_gate.check(content, "a.pptx"), office_zip_gate.Refused)
+        self.assertEqual(intake_attachment(self.root, "a.pptx", content).kind, "pptx")
 
     def test_pptx_over_the_size_cap_refused(self):
         content = deck()
@@ -157,12 +304,12 @@ class AttachmentIntakeTests(unittest.TestCase):
         self.assertEqual((self.root / record.relative_path).read_bytes(), content)
 
     def test_unsupported_zip_version_is_refused(self):
-        content = bytearray(office_zip("[Content_Types].xml", "word/document.xml"))
+        content = bytearray(office("docx"))
         content[content.find(b"PK\x01\x02") + 6] = 0x76
         self.assert_refused("invalid_content", "file.docx", bytes(content))
 
     def test_any_central_directory_read_failure_is_refused(self):
-        content = office_zip("[Content_Types].xml", "word/document.xml")
+        content = office("docx")
         for error in (NotImplementedError, ValueError, EOFError, struct.error, OSError, RuntimeError):
             with self.subTest(error=error), patch("jarvis.talk_attach.zipfile.ZipFile", side_effect=error):
                 self.assert_refused("invalid_content", "file.docx", content)

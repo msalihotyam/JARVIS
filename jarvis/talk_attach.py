@@ -7,15 +7,20 @@ import re
 import stat
 import unicodedata
 import zipfile
+from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
+from jarvis import office_zip
+
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
 _TEXT_KINDS = {"txt", "md", "csv", "json"}
 _OFFICE_PARTS = {"xlsx": "xl/workbook.xml", "docx": "word/document.xml",
                  "pptx": "ppt/presentation.xml"}
+_MANIFEST = "[Content_Types].xml"
+_MAIN_TYPES = {**office_zip._MAIN, "xlsx": office_zip._OOXML + "spreadsheetml.sheet.main+xml"}
 _MAGIC = {b"\x89PNG\r\n\x1a\n": "png", b"\xff\xd8\xff": "jpg", b"%PDF-": "pdf"}
 _ALLOWED_KINDS = _TEXT_KINDS | _OFFICE_PARTS.keys() | set(_MAGIC.values()) | {"webp"}
 _TRIM = re.compile(r"^[\s.]+|[\s.]+$")
@@ -47,17 +52,41 @@ class AttachmentRecord:
 def _office_kind(content: bytes) -> str:
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            names = [info.orig_filename for info in archive.infolist()]
-    except Exception as exc:  # zipfile raises many types on crafted input (NotImplementedError, struct.error, ...)
+            kinds = _declared_kinds(archive)
+    except Exception as exc:  # zipfile and expat raise many types on crafted input
         raise AttachmentRefused("invalid_content") from exc
+    if len(kinds) != 1:
+        raise AttachmentRefused("invalid_content")
+    return kinds[0]
 
-    matches = [kind for kind, part in _OFFICE_PARTS.items() if part in names]
-    if names.count("[Content_Types].xml") != 1 or len(matches) != 1:
-        raise AttachmentRefused("invalid_content")
-    kind = matches[0]
-    if names.count(_OFFICE_PARTS[kind]) != 1:
-        raise AttachmentRefused("invalid_content")
-    return kind
+
+def _declared_kinds(archive: zipfile.ZipFile) -> list[str]:
+    """The kinds whose main part is present and declared as such; ValueError on macros or a doubtful package.
+
+    Only the manifest is opened. Links, charts and embedded objects are not judged here.
+    """
+    members = archive.infolist()
+    names = [info.orig_filename for info in members]
+    folded = Counter(name.casefold() for name in names)  # Office reads part names without case
+    if len(members) > office_zip.MAX_MEMBERS or folded[_MANIFEST.casefold()] != 1:
+        raise ValueError("members")
+    info = members[names.index(_MANIFEST)]
+    # zipfile bounds a read only for these two methods; the others inflate whole blocks.
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) or info.file_size > office_zip.MAX_MANIFEST:
+        raise ValueError("manifest")
+    with archive.open(info) as part:
+        data = part.read(office_zip.MAX_MANIFEST + 1)
+
+    types: dict[str, str] = {}
+    for tag, row in office_zip._rows(data, "Types", [office_zip.MAX_ELEMENTS, office_zip.MAX_RELATIONSHIPS]):
+        key = ("." + row["Extension"] if tag == "Default" else row["PartName"]).casefold()
+        if key in types or not row["ContentType"].strip():
+            raise ValueError("types")
+        types[key] = row["ContentType"].casefold()
+    if any(mark in text for text in (*folded, *types, *types.values()) for mark in office_zip._MARKS["macro"]):
+        raise ValueError("macro")
+    return [kind for kind, part in _OFFICE_PARTS.items()
+            if part in names and folded[part] == 1 and office_zip._type_of(part, types) == _MAIN_TYPES[kind]]
 
 
 def _display_stem(stem: str, limit: int) -> str:
