@@ -256,7 +256,7 @@ def _same_text(want, got):
     (asked, text), (kind, read) = want, got
     if asked == "unmarked" and kind in ("unmarked", "formula"):
         return _stored(read) == text or (kind == "unmarked" and read == text)
-    if asked == "formula":
+    if asked == "formula" and kind in ("unmarked", "formula"):  # a number or bool has no line ends
         return _lines(text) == _lines(read)
     return text == read
 

@@ -55,6 +55,20 @@ class MismatchTests(unittest.TestCase):
             self.differs(book([value]), book(["=1+1"]))
         self.differs(book(["=1+1"]), book([2]))
 
+    def test_neg_formula_read_as_number_or_bool_is_mismatch(self):
+        for mark in ("formula", "text", "stored"):
+            for value in (2, 2.5, 0, -1, True, False):  # what the formula showed, not the formula
+                with self.subTest(mark=mark, value=value):
+                    self.differs(book([(mark, "=1+1")]), book([value]))
+                    self.differs(book(["a", (mark, "=1\r\n+1")]), book(["a", value]))
+
+    def test_neg_formula_read_as_another_kind_is_mismatch(self):
+        for value in (None, "", "2", "1+1", ("text", "=1+1"), datetime.timedelta(1),
+                      datetime.datetime(2023, 3, 15), datetime.datetime(2023, 3, 15, 1).time()):
+            for system in (False, True):
+                with self.subTest(value=value, date1904=system):
+                    self.differs(book([("formula", "=1+1")]), {**book([value]), "date1904": system})
+
     def test_equal_formula_text_is_never_match(self):
         same = book(["a"], [1, "=1+1"])
         self.assertEqual(compare_books(same, same), Refused("unverifiable:formula"))
