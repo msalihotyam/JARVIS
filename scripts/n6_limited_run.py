@@ -45,8 +45,9 @@ N6PACELINE1: a pacing line above 100 (the window is older than pace.json "days")
 as 100, and a tick that hands a slice back or starts nothing although a T1 row is pending
 leaves its reason in build/n6/held_reason.json, written once per change (``_tell``).
 
-N6STOPSRC1: the stop check judges an n6 KPI row only when N6 itself started that slice
-(``_n6_started``); a shadow row of another lane stops N6 only by a security incident.
+N6STOPSRC1/2: the stop check leaves an n6 KPI row out only when the event log proves that
+the conveyor started that slice itself, or when the row is older than the log (``_starts``);
+a slice nobody can tell about is judged. Such a left-out row still stops N6 by a security incident.
 """
 
 from __future__ import annotations
@@ -769,31 +770,65 @@ def _opened_at(root: Path) -> datetime | None:
 _EVENTS_MAX = 256 * 1024 * 1024  # events.jsonl grows for ever (19 MB in its first 11 weeks)
 
 
-def _n6_started(path: Path) -> set[str] | None:
-    """The slices the conveyor started for N6: events.jsonl dispatch events with n6 true, as
-    ``backfill`` reads them. None = cannot be told: the file is missing, unreadable or over the
-    cap, or one line is damaged or odd. Only the NUL fill a crashed append leaves in front of a
-    whole line is dropped, as n6_shadow_run does."""
-    out: set[str] = set()
+def _log_start(ts: object) -> datetime | None:
+    """The conveyor's own ``iso`` stamp (local time, whole seconds); None for any other form."""
+    try:
+        return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S").astimezone()  # pyright: ignore[reportArgumentType]
+    except (TypeError, ValueError, OSError):  # OSError: a year Windows cannot place
+        return None
+
+
+def _starts(path: Path) -> tuple[set[str], set[str], datetime | None] | None:
+    """Who started each slice, from the dispatch lines of events.jsonl: (slices with a whole line
+    that is not N6's, slices with a line that is N6's or that nobody can tell, time of the first
+    event). A slice in neither set has no dispatch line. None = no slice can be told: the file is
+    missing, unreadable or over the cap, one line is damaged or odd, or a line that may be N6's
+    names no slice. Only the NUL fill a crashed append leaves in front of a whole line is dropped,
+    as n6_shadow_run does; in front of the first line it may hide an older event, so no first time."""
+    plain: set[str] = set()
+    judged: set[str] = set()
+    first: datetime | None = None
+    objects: list[list[tuple[str, object]]] = []
+
+    def keep(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        objects.append(pairs)
+        return dict(pairs)
+
+    left, start = _EVENTS_MAX, True
     try:
         with open(path, "rb") as f:
-            if os.fstat(f.fileno()).st_size > _EVENTS_MAX:
-                return None
-            for raw in f:
+            while raw := f.readline(left + 1):  # the bytes read are capped: the log may grow meanwhile
+                left -= len(raw)
+                if left < 0:
+                    return None
+                at_start, start = start, False
                 line = raw.lstrip(b"\0").strip()
                 if not line:
                     continue
-                ev = json.loads(line.decode("utf-8"))
+                objects.clear()
+                ev = json.loads(line.decode("utf-8"), object_pairs_hook=keep)
                 if type(ev) is not dict or type(ev.get("event")) is not str:
                     return None
-                if ev["event"] != "dispatch" or ev.get("n6") is None or ev["n6"] is False:
+                twice = any(len(dict(pairs)) < len(pairs) for pairs in objects)
+                if at_start and raw[:1] == b"{" and not twice:
+                    first = _log_start(ev.get("ts"))
+                top = objects[-1]  # the hook sees the outermost object last
+                if ("event", "dispatch") not in top:
                     continue
-                if ev["n6"] is not True or type(ev.get("lane")) is not str:
+                n6 = ev.get("n6", False)
+                if n6 is not None and type(n6) is not bool:
                     return None
-                out.add(ev["lane"])
+                lanes = {v for k, v in top if k == "lane" and type(v) is str
+                         and n6_kpi._SLICE_ID.fullmatch(v)}  # pyright: ignore[reportPrivateUsage]
+                if n6 is False and not twice:
+                    plain |= lanes
+                elif lanes:
+                    judged |= lanes
+                else:
+                    return None
     except (OSError, ValueError, RecursionError):  # ValueError: bad JSON or UTF-8
         return None
-    return out
+    return plain, judged, first
 
 
 def _stop_inputs(root: Path | str = ROOT) -> dict[str, object]:
@@ -811,11 +846,15 @@ def _stop_inputs(root: Path | str = ROOT) -> dict[str, object]:
     total = sum(r.quota_tokens for r in rows)
     share = 100.0 * sum(r.quota_tokens for r in rows if r.source == "n6") / total if total else 0.0
     # N6STOPSRC1: stops 717c5443 and c546c5b8 judged shadow rows of lanes N6 never ran; the group
-    # gate counts those. A limited event is a second proof that N6 ran the slice.
-    started = _n6_started(root / "build" / "conveyor" / "events.jsonl")
-    if started is not None:
-        ran = started | {e.slice_id for e in done}
-        rows = [r for r in rows if r.source != "n6" or r.slice_id in ran or r.security_incidents > 0]
+    # gate counts those. A limited event is a second proof that N6 ran the slice. N6STOPSRC2: a slice
+    # is left out only on proof; without a dispatch line only if its row is older than the log
+    # (a row is written after its slice ended, so the slice ended before the log began).
+    starts = _starts(root / "build" / "conveyor" / "events.jsonl")
+    if starts is not None:
+        plain, judged, first = starts
+        judged |= {e.slice_id for e in done}
+        rows = [r for r in rows if r.source != "n6" or r.slice_id in judged or r.security_incidents > 0
+                or not (r.slice_id in plain or (first is not None and r.recorded_at < first))]
     # A cleared stop (gate passed) only re-judges evidence newer than it; else an old row re-STOPs forever.
     # K225-1: nor is evidence from before LIMITED opened judged (stop 717c5443 fired on shadow rows).
     rec = _read_json(n6 / "stop.json")

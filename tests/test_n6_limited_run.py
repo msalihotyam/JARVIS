@@ -9,7 +9,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -1160,12 +1160,14 @@ class StopSource(unittest.TestCase):
         self.assertEqual(self.check(), self.STOPS)
 
     def test_neg_a_later_dispatch_by_the_conveyor_does_not_hide_the_n6_one(self):
-        self.log({"event": "dispatch", "lane": "Z-9", "n6": True}, {"event": "dispatch", "lane": "Z-9"})
+        self.log(self.OTHER, {"event": "dispatch", "lane": "Z-9", "n6": True}, {"event": "dispatch", "lane": "Z-9"})
+        self.row(AFTER, defects=1, sid="CLREV-Z-9")
+        self.assertEqual(self.check(), self.GOES)
         self.row(AFTER, defects=1)
         self.assertEqual(self.check(), self.STOPS)
 
     def test_neg_a_limited_event_alone_proves_n6_ran_the_slice(self):
-        self.log(self.OTHER)
+        self.log({"event": "dispatch", "lane": "Z-9"})
         self.row(AFTER, defects=1)
         self.assertEqual(self.check(), self.GOES)
         StopGate.event(self, "r1", "PASS", at=AFTER)
@@ -1229,7 +1231,110 @@ class StopSource(unittest.TestCase):
         conveyor.Conveyor.event(conv, "dispatch", lane="CLREV-Z-9", id="a1", **kw)
         path.write_bytes(path.read_bytes() * 100_000)  # the live log: 94k lines on 24 Dec
         conveyor.Conveyor.event(conv, "dispatch", lane="Z-9", id="a2", n6=True, **kw)
-        self.assertEqual(lr._n6_started(path), {"Z-9"})
+        self.assertEqual(lr._starts(path), (
+            {"CLREV-Z-9"}, {"Z-9"}, datetime.fromtimestamp(1_797_000_000, timezone.utc)))
+
+    def judged(self, raw):
+        """The verdict on a false pass of Z-9 with ``raw`` in the log; an unrelated one goes first."""
+        self.log(self.OTHER, raw=raw + b"\r\n" + json.dumps(self.OTHER).encode() + b"\r\n")
+        (self.n6 / "kpi.db").unlink(missing_ok=True)
+        self.row(AFTER, defects=1, sid="CLREV-Z-9")
+        self.assertEqual(self.check(), self.GOES)
+        self.row(AFTER, defects=1)
+        return self.check()
+
+    def test_neg_a_damaged_dispatch_line_is_judged(self):
+        for name, raw in {"nul fill over it": b"\0" * 60 + b'{"event": "push"}', "only nul": b"\0" * 60,
+                          "event name": b'{"event": "dispatcj", "lane": "Z-9", "n6": true}',
+                          "other lane": b'{"event": "dispatch", "lane": "Z-8"}',
+                          "empty lane": b'{"event": "dispatch", "lane": ""}',
+                          "padded lane": b'{"event": "dispatch", "lane": "Z-9 "}',
+                          "lane is a list": b'{"event": "dispatch", "lane": ["Z-9"]}'}.items():
+            with self.subTest(name):
+                self.assertEqual(self.judged(raw), self.STOPS)
+
+    def test_neg_a_line_that_may_be_n6s_and_names_no_slice_judges_every_row(self):
+        self.row(AFTER, defects=1, sid="CLREV-Z-9")
+        for name, raw in {"empty": b'"lane": "", "n6": true', "padded": b'"lane": "Z-9 ", "n6": true',
+                          "missing, null": b'"n6": null', "twice": b'"lane": "", "lane": ""'}.items():
+            with self.subTest(name):
+                self.log(self.OTHER, raw=b'{"event": "dispatch", ' + raw + b"}\r\n")
+                self.assertEqual(self.check(), self.STOPS)
+
+    def test_neg_no_dispatch_line_is_judged(self):
+        for name, raw in {"none": b"", "other events of it": b'{"event": "finished", "lane": "Z-9"}'}.items():
+            with self.subTest(name):
+                self.assertEqual(self.judged(raw), self.STOPS)
+        self.log()  # an empty log tells nothing about any slice
+        (self.n6 / "kpi.db").unlink()
+        self.row(AFTER, defects=1, sid="CLREV-Z-9")
+        self.assertEqual(self.check(), self.STOPS)
+
+    def test_neg_duplicate_or_odd_n6_value_is_judged(self):
+        whole = b'{"event": "dispatch", "lane": "Z-9"}\r\n'  # a clean line does not heal the odd one
+        for name, raw in {
+                "null": b'"event": "dispatch", "lane": "Z-9", "n6": null',
+                "true, then false": b'"event": "dispatch", "lane": "Z-9", "n6": true, "n6": false',
+                "false twice": b'"event": "dispatch", "lane": "Z-9", "n6": false, "n6": false',
+                "lane twice": b'"event": "dispatch", "lane": "Z-9", "n6": true, "lane": "Z-8"',
+                "event twice": b'"event": "dispatch", "lane": "Z-9", "n6": true, "event": "push"',
+                "inner key twice": b'"event": "dispatch", "lane": "Z-9", "x": {"a": 1, "a": 2}'}.items():
+            with self.subTest(name):
+                self.assertEqual(self.judged(whole + b"{" + raw + b"}\r\n" + whole), self.STOPS)
+
+    def test_a_conveyor_slice_with_a_whole_line_is_left_out(self):
+        for name, raw in {"absent": b'"lane": "Z-9"', "false": b'"lane": "Z-9", "n6": false'}.items():
+            with self.subTest(name):
+                self.assertEqual(self.judged(b'{"event": "dispatch", ' + raw + b"}"), self.GOES)
+
+    # the live log's first line and a live false-pass row (PM26A), with the row's time moved before it
+    FIRST = {"ts": "2026-10-09T01:30:58", "event": "dispatch", "lane": "USAGE1", "id": "9e38d4a8",
+             "model": "sonnet", "effort": "medium", "file": "20261009-013058-USAGE1.md"}
+
+    def old_row(self, seconds):
+        """PM26A's row, ``seconds`` after the first event (local time, as the conveyor writes it)."""
+        at = datetime(2026, 10, 9, 1, 30, 58).astimezone(timezone.utc) + timedelta(seconds=seconds)
+        (self.n6 / "kpi.db").unlink(missing_ok=True)
+        n6_kpi.record(self.n6 / "kpi.db", n6_kpi.KpiRow("PM26A", "n6", True, 1, 0, 0, 0.0043, 0, at))
+        return self.check()
+
+    def test_a_row_older_than_the_log_does_not_stop(self):
+        self.log(self.FIRST)
+        self.assertEqual(self.old_row(-0.000001), self.GOES)
+        self.assertEqual(self.old_row(0), self.STOPS)  # not older: no line of it is a missing line
+
+    def test_neg_a_row_is_not_older_when_the_log_start_or_the_slice_is_in_doubt(self):
+        whole = json.dumps(self.FIRST).encode()
+        n6 = json.dumps({**self.FIRST, "lane": "PM26A", "n6": True}).encode()
+        for name, raw in {"no ts": b'{"event": "push"}', "odd ts": whole.replace(b"T01:30:58", b""),
+                          "number": b'{"ts": 1791500000, "event": "push"}',
+                          "year 1": whole.replace(b"2026-10", b"0001-01"),
+                          "ts twice": b'{"ts": "2026-10-08T00:00:00", ' + whole[1:],
+                          "nul fill first": b"\0" * 60 + whole, "blank line first": b"\r\n" + whole,
+                          "n6 started it": whole + b"\r\n" + n6}.items():
+            with self.subTest(name):
+                self.log(raw=raw + b"\r\n")
+                self.assertEqual(self.old_row(-86400), self.STOPS)
+
+    def test_an_odd_first_time_puts_no_other_slice_in_doubt(self):
+        for ts in (None, "2026-10-09", "0001-01-09T01:30:58"):
+            with self.subTest(ts):
+                self.log({**self.FIRST, "ts": ts})
+                (self.n6 / "kpi.db").unlink(missing_ok=True)
+                self.row(AFTER, defects=1, sid="USAGE1")
+                self.assertEqual(self.check(), self.GOES)
+
+    def test_neg_a_log_that_grows_while_it_is_read_is_read_up_to_the_cap(self):
+        self.log(self.OTHER)
+        path = self.root / "build" / "conveyor" / "events.jsonl"
+        line = path.read_bytes()
+        with open(path, "rb") as small:
+            grown = io.BytesIO(line * 1000)
+            grown.fileno = small.fileno  # the size asked at the start is one line
+            with (mock.patch.object(lr, "_EVENTS_MAX", 10 * len(line)),
+                  mock.patch.object(lr, "open", return_value=contextlib.nullcontext(grown), create=True)):
+                self.assertIsNone(lr._starts(path))
+            self.assertEqual(grown.tell(), 10 * len(line) + 1)
 
     def test_quota_share_still_counts_every_row(self):
         self.log(self.OTHER)
