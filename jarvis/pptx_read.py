@@ -14,6 +14,8 @@ Every line has its own number and label in front, and text from the file never s
   1.4 skipped: object in a table       a part this module does not know, or a second copy of a part that may
                                        stand once; one line for each. In a table it takes the place of a row
                                        or cell, which is counted and stays empty
+  1.4 skipped: unclear hMerge value "x"  an on/off mark (hidden, show, hMerge, vMerge) that is neither on nor
+                                       off; the text it stands on is listed as if the mark were not there
   1.5 notes: What to say               a skipped thing on the notes page has the label "notes skipped"
 Slides come in the order of the presentation, shapes in the order of the file. White space and line breaks
 inside a text become one space. A video is a picture here. Not listed at all: connector lines, comments,
@@ -43,6 +45,8 @@ _P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 _TITLES = ("title", "ctrTitle")
 _FURNITURE = ("dt", "ftr", "hdr", "sldNum", "sldImg")
 _LEVELS = tuple("012345678")
+_FLAGS = {"1": True, "true": True, "0": False, "false": False}  # every way the file format writes on and off
+_PASSED = ("Comment", "ProcessingInstruction")  # the only nodes without a text tag that hold no content
 _DRAWINGML = "http://schemas.openxmlformats.org/drawingml/2006/"
 _KINDS = {
     _DRAWINGML + "chart": "chart",
@@ -97,8 +101,8 @@ _PARTS = {
     _A + "p": _Part(
         "object in a text", many=_tags(_A, "r fld br"), once=_tags(_A, "pPr"), harmless=_tags(_A, "endParaRPr")
     ),
-    _A + "r": _Part("object in a text", many=_tags(_A, "t"), harmless=_tags(_A, "rPr")),
-    _A + "fld": _Part("object in a text", many=_tags(_A, "t"), harmless=_tags(_A, "rPr pPr")),
+    _A + "r": _Part("object in a text", once=_tags(_A, "t"), harmless=_tags(_A, "rPr")),
+    _A + "fld": _Part("object in a text", once=_tags(_A, "t"), harmless=_tags(_A, "rPr pPr")),
     _A + "br": _Part("object in a text", harmless=_tags(_A, "rPr")),
     _P + "graphicFrame": _Part(
         "object beside a table", once=_tags(_A, "graphic"), harmless=_tags(_P, "nvGraphicFramePr xfrm extLst")
@@ -108,6 +112,18 @@ _PARTS = {
     _A + "tbl": _Part("object in a table", many=_tags(_A, "tr"), harmless=_tags(_A, "tblPr tblGrid")),
     _A + "tr": _Part("object in a table row", many=_tags(_A, "tc"), harmless=_tags(_A, "extLst")),
     _A + "tc": _Part("object in a table cell", once=_tags(_A, "txBody"), harmless=_tags(_A, "tcPr extLst")),
+}
+# Where each kind of shape keeps its name and its hidden mark.
+_NAMED = {
+    _P + shape: f"{_P}{place}/{_P}cNvPr"
+    for shape, place in (
+        ("sp", "nvSpPr"),
+        ("grpSp", "nvGrpSpPr"),
+        ("pic", "nvPicPr"),
+        ("graphicFrame", "nvGraphicFramePr"),
+        ("cxnSp", "nvCxnSpPr"),
+        ("contentPart", "nvContentPartPr"),
+    )
 }
 _SPACES = re.compile("[\\s\x00-\x1f\x7f-\x9f]+")
 
@@ -135,14 +151,16 @@ def _clean(text):
     return _SPACES.sub(" ", text).strip()
 
 
-def _off(value):
-    """True when an XML flag that is off by default is not set."""
-    return value in (None, "0", "false")
+def _passed(tag):
+    """True for the tag of a comment or processing instruction: the function of the XML library that makes
+    one. Known by its name, because this module imports no XML library."""
+    return getattr(tag, "__name__", None) in _PASSED
 
 
-def _hidden(node):
-    named = node.find("*/" + _P + "cNvPr")
-    return named is not None and not _off(named.get("hidden"))
+def _named(node):
+    """The element with the name and the hidden mark of a shape, or None."""
+    place = _NAMED.get(node.tag)
+    return None if place is None else node.find(place)
 
 
 class _Page:
@@ -158,8 +176,25 @@ class _Page:
             raise _Stop(BAD_PRESENTATION)
         self._shapes(tree, 0)
 
+    def flag(self, node, name, absent=False):
+        """The only reader of an on/off attribute. An unclear value is named and counts as absent; absent must
+        be the value with which the text is listed."""
+        value = node.get(name)
+        if value is None:
+            return absent
+        on = _FLAGS.get(value.strip(" \t\r\n"))
+        if on is None:
+            self.items.append(("skipped", f'unclear {name} value "{_clean(value)}"'))
+            return absent
+        return on
+
+    def _hidden(self, node):
+        named = _named(node)
+        return named is not None and self.flag(named, "hidden")
+
     def _skip(self, kind, node):
-        named = next(node.iter(_P + "cNvPr"), None)
+        shape = next((inner for inner in node.iter() if inner.tag in _NAMED), None)
+        named = None if shape is None else _named(shape)
         name = "" if named is None else _clean(named.get("name", ""))
         self.items.append(("skipped", f'{kind} "{name}"' if name else kind))
 
@@ -170,13 +205,16 @@ class _Page:
         seen = set()
         for child in node:
             tag = child.tag
-            if type(tag) is not str or tag in part.harmless:  # a comment has no text tag
+            if tag in part.harmless or _passed(tag):
                 continue
             if tag in part.many or (tag in part.once and tag not in seen):
                 seen.add(tag)
                 yield child
                 continue
-            self._skip("hidden object" if _hidden(child) else part.other, child)
+            if type(tag) is not str:  # for example an entity the parser left as it is
+                self.items.append(("skipped", part.other))
+            else:
+                self._skip("hidden object" if self._hidden(child) else part.other, child)
             if gaps:
                 yield None
 
@@ -196,7 +234,7 @@ class _Page:
         if depth > MAX_GROUP_DEPTH:
             raise _Stop(TOO_LARGE)
         for node in self._children(parent):
-            if _hidden(node):
+            if self._hidden(node):
                 self._skip("hidden object", node)
             elif node.tag == _P + "sp":
                 self._shape(node)
@@ -263,7 +301,8 @@ class _Page:
 
     def _cell(self, node):
         body = self._only(node, _A + "txBody")
-        if body is None or not (_off(node.get("hMerge")) and _off(node.get("vMerge"))):
+        merged = [self.flag(node, name) for name in ("hMerge", "vMerge")]  # both, so that each unclear one is named
+        if body is None or any(merged):
             return ""
         return self._joined(body).replace("\\", "\\\\").replace("|", "\\|")
 
@@ -315,7 +354,7 @@ def _list(presentation):
     count = 0
     for number, slide in enumerate(slides, 1):
         page, count = _page(slide.element, "sld", _TITLES, count)
-        hidden = "" if slide.element.get("show") in (None, "1", "true") else " (hidden)"
+        hidden = "" if page.flag(slide.element, "show", absent=True) else " (hidden)"
         out.add(f"slide {number}{hidden}" + (", no title" if page.title is None else f": {page.title}"))
         following = out.page(number, 1, page.items, False)
         if type(slide.has_notes_slide) is not bool:

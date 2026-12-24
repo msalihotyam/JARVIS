@@ -338,6 +338,100 @@ class ClosedTests(Base):
             self.find(slide, tag).insert(0, ET.Comment("c"))
             self.assertEqual(self.listing(slide), want, tag[-20:])
 
+    def test_processing_instructions_are_ignored_in_every_container(self):
+        want = self.listing(self.whole())
+        for tag in pptx_read._PARTS:
+            slide = self.whole()
+            self.find(slide, tag).insert(0, ET.ProcessingInstruction("p", "i"))
+            self.assertEqual(self.listing(slide), want, tag[-20:])
+
+    def test_other_node_without_a_text_tag_is_named_in_every_container(self):
+        """Stand-ins for the entity node of a parser that does not resolve entities."""
+
+        def Entity():
+            """Its tag is the function that makes it, as with a comment."""
+
+        before = self.skipped(self.listing(self.whole()))
+        for tag, part in pptx_read._PARTS.items():
+            for odd in (Entity, None, 7, b"Comment", "comment".encode):
+                with self.subTest(tag=tag[-20:], odd=str(odd)[:40]):
+                    slide = self.whole()
+                    node = ET.Element("x")
+                    node.tag, node.text = odd, "LOST"
+                    self.find(slide, tag).append(node)
+                    self.assertEqual(sorted(self.skipped(self.listing(slide))), sorted([*before, part.other]))
+
+    def test_other_node_in_a_row_takes_the_place_of_a_cell(self):
+        slide = Slide(table([cell(para("A")), cell(para("B"))]))
+        node = ET.Element("x")
+        node.tag = len
+        slide.element.find(f".//{{{A}}}tr").insert(1, node)
+        want = ["1.1 table, 1 rows", "1.1 row 1: A |  | B", "1.2 skipped: object in a table row"]
+        self.assertEqual(self.lines(slide)[1:], want)
+
+
+# Every on/off mark: the value as the file writes it, and what it means (None: unclear).
+FLAGS = {"1": True, "true": True, " true ": True, "&#10;1&#9;": True, "0": False, "false": False, " false ": False}
+FLAGS |= dict.fromkeys(("", " ", "True", "False", "TRUE", "garbage", "on", "yes", "00", "-1", "&#160;1", "&#1633;"))
+
+
+class FlagTests(Base):
+    """Text is left out only for a mark that is clearly on; an unclear mark is named."""
+
+    def unclear(self, name, value):
+        shown = "" if value.strip() == "" else value.replace("&#160;", "").replace("&#1633;", "\u0661")
+        return f'skipped: unclear {name} value "{shown}"'
+
+    def test_merge_marks(self):
+        for name in ("hMerge", "vMerge"):
+            for value, on in FLAGS.items():
+                with self.subTest(name=name, value=value):
+                    lines = self.lines(Slide(table([cell(para("LOST"), extra=f'{name}="{value}"')])))
+                    want = ["1.1 table, 1 rows", "1.1 row 1: " + ("" if on else "LOST")]
+                    want += [f"1.2 {self.unclear(name, value)}"] if on is None else []
+                    self.assertEqual(lines[1:], want)
+
+    def test_two_unclear_merge_marks_are_both_named(self):
+        lines = self.lines(Slide(table([cell(para("LOST"), extra='hMerge="x" vMerge="y"')])))
+        self.assertEqual(lines[2], "1.1 row 1: LOST")
+        self.assertEqual([line[4:] for line in lines[3:]], [self.unclear("hMerge", "x"), self.unclear("vMerge", "y")])
+        lines = self.lines(Slide(table([cell(para("gone"), extra='hMerge="1" vMerge="y"')])))
+        self.assertEqual(lines[2:], ["1.1 row 1: ", f"1.2 {self.unclear('vMerge', 'y')}"])
+
+    def test_hidden_mark_of_a_shape(self):
+        for value, on in FLAGS.items():
+            with self.subTest(value=value):
+                lines = self.lines(Slide(shape(para("LOST"), extra=f'hidden="{value}"')))
+                want = ['1.1 skipped: hidden object "Shape"'] if on else ["1.1 text: LOST"]
+                if on is None:
+                    want = [f"1.1 {self.unclear('hidden', value)}", "1.2 text: LOST"]
+                self.assertEqual(lines[1:], want)
+
+    def test_show_mark_of_a_slide(self):
+        for value, on in FLAGS.items():
+            with self.subTest(value=value):
+                lines = self.lines(Slide(title("T"), extra=f'show="{value}"'))
+                want = ["slide 1 (hidden): T" if on is False else "slide 1: T"]
+                want += [f"1.1 {self.unclear('show', value)}"] if on is None else []
+                self.assertEqual(lines, want)
+
+    def test_name_and_hidden_mark_only_from_their_known_place(self):
+        def fake(extra):
+            return f'<x:new xmlns:x="urn:x"><p:cNvPr id="1" name="Fake" {extra}/></x:new>'
+
+        seen = shape(para("seen")).replace("<p:sp>", "<p:sp>" + fake('hidden="1"'))
+        self.assertEqual(self.lines(Slide(seen))[1:], ["1.1 skipped: object in a shape", "1.2 text: seen"])
+        secret = shape(para("secret"), extra='hidden="1"').replace("<p:sp>", "<p:sp>" + fake('hidden="0"'))
+        self.assertEqual(self.lines(Slide(secret))[1:], ['1.1 skipped: hidden object "Shape"'])
+        photo = picture().replace("<p:pic>", "<p:pic>" + fake(""))
+        self.assertEqual(self.lines(Slide(photo))[1:], ['1.1 skipped: picture "Picture 3"'])
+
+    def test_second_text_of_a_run_is_named_and_not_joined(self):
+        for tag in ("r", "fld"):
+            run = f"<a:p><a:{tag}><a:t>KEEP</a:t><a:t>LOST</a:t></a:{tag}></a:p>"
+            want = ["1.1 skipped: object in a text", "1.2 text: KEEP"]
+            self.assertEqual(self.lines(Slide(shape(run)))[1:], want)
+
 
 class TextTests(Base):
     def test_slide_order_kept(self):
