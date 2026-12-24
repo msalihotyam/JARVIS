@@ -207,7 +207,7 @@ class LinkTests(StoreCase):
                                     ("inner", whole / "app" / "jarvis" / "more", outside)):
             with self.subTest(case):
                 # A new base per round, made without the link's place: a removed folder can stay for a moment.
-                self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"
+                self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"  # covered by test_neg_junction_or_symlink_is_refused
                 shutil.copytree(self.template, self.base, ignore=lambda folder, names: [
                     name for name in names if Path(folder, name) == self.template / place])
                 link = self.base / place

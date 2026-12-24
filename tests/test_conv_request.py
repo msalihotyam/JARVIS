@@ -227,7 +227,7 @@ class WriterTests(unittest.TestCase):
     def test_f2_stored_record_judged_by_own_ttl(self):
         for old, new in ((600, 60), (60, 600), (cr.MAX_TTL, 1)):
             with self.subTest(old=old, new=new):
-                self.new_root()
+                self.new_root()  # covered by test_f2_stored_record_judged_by_own_ttl
                 self.fill(old)
                 self.assertEqual(Writer(self.root, ttl=new).submit("pause", expect=EXPECT, now=NOW + old - 1),
                                  Refused("busy"))  # still live under their own ttl
@@ -250,7 +250,7 @@ class WriterTests(unittest.TestCase):
         real = Path.unlink
         for error in (PermissionError(13, "in use"), OSError(5, "io")):
             with self.subTest(error=type(error).__name__):
-                self.new_root()
+                self.new_root()  # covered by test_f3_locked_expired_file
                 self.fill(600)
 
                 def locked(path, *args, **kwargs):

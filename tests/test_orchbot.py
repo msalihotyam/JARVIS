@@ -226,7 +226,7 @@ class ConvsafeTest(BotCase):
                             (["DFTONE a -> b", "GLUE 1d1ae24"], {"GLUE": "STATUS: PASS\n"}),  # no FILES
                             (["DFTONE a -> b", "../../X9 -> c"], {})):  # never a path read
             with self.subTest(picks=picks):
-                self.new_root()
+                self.new_root()  # covered by test_integration_pick_without_files_asks_salih
                 self.assertEqual(self.integration(picks, DFTONE="FILES: jarvis/a.py\n", **reps),
                                  [("ask_salih_key1", "CONVSAFE", "INT9")])
 
@@ -241,7 +241,7 @@ class ConvsafeTest(BotCase):
                       ["DFTONE a -> b", "", "CONVPACE c -> d"],  # a blank line inside the block
                       []):  # a PICKS header with no pick lines
             with self.subTest(picks=picks):
-                self.new_root()
+                self.new_root()  # covered by test_integration_picks_the_bot_cannot_fully_resolve_ask_salih
                 self.assertEqual(self.integration(picks, **reps), [("ask_salih_key1", "CONVSAFE", "INT9")])
 
     def test_integration_pick_touching_conveyor_asks_salih(self):
@@ -1281,7 +1281,7 @@ class AsksTest(BotCase):
         for status in ({"pid": 200}, {"pid": 200, "updated_at": "2026-10-15T12:05:00"},
                        {"pid": 200, "updated_at": "2026-10-15T12:40:00"}):
             with self.subTest(status=status):
-                self.new_root()
+                self.new_root()  # covered by test_restart_stale_status_never_clears_the_push
                 self.clock.set("2026-10-15T12:00:00")
                 self.push(["scripts/conveyor.py"])
                 self.put("build/conveyor/status.json", status)
@@ -1315,7 +1315,7 @@ class AsksTest(BotCase):
 
         for started in (gone, lambda pid: None):
             with self.subTest(started=started):
-                self.new_root()
+                self.new_root()  # covered by test_restart_unreadable_start_escalates_once
                 self.put("build/conveyor/lanes.json", {"L2": {"files": ["scripts/conveyor.py"]}})
                 self.events({"ts": "2026-10-15T11:05:00", "event": "push", "sha": SHA,
                              "approval": f"push-{SHA}-L2"})
@@ -1350,7 +1350,7 @@ class AsksTest(BotCase):
     def test_t2_lanes_missing_or_not_list_is_unknown_not_idle(self):
         for lanes in ({}, {"lanes": None}, {"lanes": {"L1": "working"}}):
             with self.subTest(lanes=lanes):
-                self.new_root()
+                self.new_root()  # covered by test_t2_lanes_missing_or_not_list_is_unknown_not_idle
                 self.put("build/conveyor/status.json",
                          {"backlog": [{"id": "T2X", "state": "needs_t2_approval"}], **lanes})
                 ds = self.run_bot() + self.run_bot()
@@ -1390,7 +1390,7 @@ class AsksTest(BotCase):
     def test_t2_unreadable_or_live_non_working_lane_is_busy(self):
         for lane in ("L1", {"state": "blocked"}, {"state": "Starting"}, {"state": ["working"]}):
             with self.subTest(lane=lane):
-                self.new_root()
+                self.new_root()  # covered by test_t2_unreadable_or_live_non_working_lane_is_busy
                 self.put("build/conveyor/status.json",
                          {"backlog": [{"id": "T2X", "state": "needs_t2_approval"}], "lanes": [lane]})
                 self.run_bot()
@@ -1465,7 +1465,7 @@ class AsksTest(BotCase):
                           ("build/conveyor/status.json", {"backlog": "nope"}),
                           ("build/conveyor/status.json", {"backlog": [{"state": "needs_t2_approval"}]})):
             with self.subTest(data=data):
-                self.new_root()
+                self.new_root()  # covered by test_malformed_input_gives_no_ask_and_one_escalate
                 self.put(rel, data)
                 ds = self.run_bot() + self.run_bot()
                 self.assertEqual(self.asks(), [])

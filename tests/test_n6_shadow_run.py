@@ -395,7 +395,7 @@ class ShadowRunTest(unittest.TestCase):
     def test_a_packed_refs_failure_keeps_the_loose_ref_evidence(self) -> None:
         for error in (PermissionError("denied"), RuntimeError("boom")):
             with self.subTest(error=type(error).__name__):
-                self.new_root()
+                self.new_root()  # covered by test_a_packed_refs_failure_keeps_the_loose_ref_evidence
                 self.write(".git/HEAD", "ref: refs/heads/main\n")
                 self.write(".git/refs/heads/worktree-A", SHA + "\n")
                 self.on()
@@ -421,7 +421,7 @@ class ShadowRunTest(unittest.TestCase):
     def test_unknown_only_when_neither_ref_source_answers(self) -> None:
         for error, where in ((PermissionError("denied"), "note"), (RuntimeError("boom"), "stderr")):
             with self.subTest(error=type(error).__name__):
-                self.new_root()
+                self.new_root()  # covered by test_unknown_only_when_neither_ref_source_answers
                 self.write(".git/HEAD", "ref: refs/heads/main\n")
                 (self.root / ".git/refs/heads").mkdir(parents=True, exist_ok=True)
                 self.on()
