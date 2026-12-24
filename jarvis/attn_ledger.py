@@ -122,13 +122,16 @@ def load(path):
     return _guarded(run)
 
 
-def raise_alert(path, key, tier, at, replaces=None):
+def raise_alert(path, key, tier, at, replaces=None, now=None):
     """True once the alert is on disk, else Refused ("already_raised" when this key was ever raised before).
 
     replaces names the open alert that this one updates; the old one closes in the same line. All writers here: Refused
     is truthy, so test `is True`. "unknown" means the record may have landed; every other reason means it did not.
+
+    now is for an event that began before it was found: the alert is then dated at, but not before the last record of
+    the ledger, which would read as a clock set back, and never after now.
     """
-    return _commit(path, {"event": "raised", "key": key, "at": at, "tier": tier, "replaces": replaces})
+    return _commit(path, {"event": "raised", "key": key, "at": at, "tier": tier, "replaces": replaces}, now)
 
 
 def plan_route(path, key, steps, at):
@@ -225,13 +228,17 @@ def _hold(path):
     return os.path.normcase(name), fd
 
 
-def _commit(path, record):
+def _commit(path, record, now=None):
     def run():
         rec = {**record, "mode": MODE}
         _check(rec)
+        if now is not None and not _time_ok(now):
+            raise _Stop("bad_time")
         name = _path(path)
         with _locked(name) as lock:
-            alerts, size = _read(name, lock)
+            alerts, size, latest = _read(name, lock)
+            if now is not None:  # under the lock: no other record can come in between
+                rec["at"] = min(now, max(rec["at"], latest))
             _apply(alerts, rec)  # the compare: a second caller stops here
             data = _line(rec)
             if size + len(data) > MAX_BYTES:
@@ -505,7 +512,7 @@ def _line(rec):
 
 
 def _read(path, lock):
-    """(alerts, size in bytes) of the whole ledger; the caller holds the lock."""
+    """(alerts, size in bytes, latest time since the clock was last set back) of the whole ledger, under the lock."""
     try:
         fd = _open(path, os.O_RDONLY)
     except FileNotFoundError:
@@ -552,7 +559,7 @@ def _read(path, lock):
             finally:
                 _close(fd)
             _note(lock, len(raw))
-    return alerts, len(raw)
+    return alerts, len(raw), latest
 
 
 def _append(path, data, size):

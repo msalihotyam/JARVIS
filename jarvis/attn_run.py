@@ -120,8 +120,9 @@ class _Claims:
     """The one claim store: of an event when ``step`` is empty, else of one step of an alert."""
 
     def __init__(self, path: object, now: int, tier: str = "", step: str = "", n: int = 0,
-                 pending: _Pending | None = None) -> None:
+                 pending: _Pending | None = None, at: int = 0) -> None:
         self._path, self._now, self._tier, self._step, self._n = path, now, tier, step, n
+        self._at = at  # when the event began
         self._pending = pending
         self.reason = ""  # why the last claim or release was refused
 
@@ -129,7 +130,7 @@ class _Claims:
         if self._step:
             got = attn_ledger.claim_step(self._path, key, self._step, self._n, self._now)
         else:
-            got = attn_ledger.raise_alert(self._path, key, self._tier, self._now)
+            got = attn_ledger.raise_alert(self._path, key, self._tier, self._at, now=self._now)
         if self._ok(got):
             return True
         if self.reason in _TAKEN:
@@ -186,7 +187,7 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
     waits: list[int] = []
     settled = _settle(path, now, pending, problems, waits)
     known = _load(path)
-    raised = _raise(path, now, _latest(known), _events(facts, now, known, problems), problems, waits)
+    raised = _raise(path, now, _events(facts, now, known, problems), problems, waits)
     alerts = _load(path)
     problems += [f"{step}:given_up" for key, step in settled if key in alerts and _given_up(alerts[key], step)]
     del pending[:len(settled)]  # only now: a pass that stopped before this line names them the next time
@@ -297,21 +298,15 @@ def _events(facts: Facts, now: int, known: dict[str, Any], problems: list[str]) 
     return sorted(new, key=lambda event: (event.tier, event.at, event.id))
 
 
-def _latest(alerts: dict[str, Any]) -> int:
-    """The latest time in the ledger, 0 when it is empty."""
-    return int(max((max(alert.chain.latest_at, alert.closed_at or 0) for alert in alerts.values()), default=0))
-
-
-def _raise(path: object, now: int, latest: int, events: list[attn_events.Event], problems: list[str],
+def _raise(path: object, now: int, events: list[attn_events.Event], problems: list[str],
            waits: list[int]) -> tuple[str, ...]:
     """Record each event at its own time, the oldest first; the ids come back in the order of ``events``.
 
-    A record earlier than one before it reads as a clock set back, so none is dated before ``latest``.
+    The ledger dates none before its last record, which would read as a clock set back.
     """
     raised: set[str] = set()
     for event in sorted(events, key=lambda event: event.at):
-        at = min(now, max(event.at, latest, 1))  # the ledger knows no time 0
-        store = _Claims(path, at, tier=event.tier)
+        store = _Claims(path, now, tier=event.tier, at=max(event.at, 1))  # the ledger knows no time 0
         got = attn_events.raise_once(event, store, lambda _: True)  # the record is the raise
         if isinstance(got, attn_events.Event):
             raised.add(got.id)

@@ -672,7 +672,13 @@ class PassTest(LiveWorld):
 
         def seen():
             self.assertIs(attn_ledger.mark_seen(self.path, A, NOW - 10), True)
-        for name, record, at in (("raised", lambda: None, NOW - 50), ("step", step, NOW - 20), ("seen", seen, NOW - 10)):
+
+        def released():
+            step()
+            self.assertIs(attn_ledger.mark_seen(self.path, A, NOW - 15), True)
+            self.assertIs(attn_ledger.release_step(self.path, A, "ring", 1, NOW - 20, NOW - 5), True)
+        for name, record, at in (("raised", lambda: None, NOW - 50), ("step", step, NOW - 20),
+                                 ("seen", seen, NOW - 10), ("released after seen", released, NOW - 5)):
             with self.subTest(name):
                 self.path += "x"
                 self.urgent("money:1", NOW - 90)
@@ -682,6 +688,21 @@ class PassTest(LiveWorld):
                 self.assertEqual(self.raised()["run_decision"], at)
                 self.assertIs(attn_ledger.mark_seen(self.path, "money:1", NOW + 10), True)
                 self.assertEqual(self.ledger()["money:1"].seen_after, 100)
+
+    def test_neg_event_is_not_dated_before_a_record_written_during_the_pass(self):
+        """He marks another alert as seen after the pass read the ledger and before it writes the event."""
+        self.urgent("money:1", NOW - 90)
+        self.urgent(at=NOW - 80)
+        real = attn_run.attn_events.run_events
+
+        def late(*args):
+            self.assertIs(attn_ledger.mark_seen(self.path, A, NOW - 10), True)
+            return real(*args)
+        with mock.patch.object(attn_run.attn_events, "run_events", side_effect=late):
+            self.tick(found=facts(runs=self.runs(1)))
+        self.assertEqual(self.raised()["run_decision"], NOW - 10)
+        self.assertIs(attn_ledger.mark_seen(self.path, "money:1", NOW + 10), True)
+        self.assertEqual(self.ledger()["money:1"].seen_after, 100)
 
     def test_neg_event_is_not_dated_after_now_when_the_clock_was_set_back(self):
         self.urgent(at=NOW + 100)

@@ -714,6 +714,41 @@ class AlertTests(_Base):
         self.ok(mark_seen(self.path, "d", T0 + 21.5))
         self.assertEqual(self.seen_times(), [20, 7])
 
+    def test_neg_alert_found_late_is_not_dated_before_the_last_record(self):
+        def given_back():
+            self.ok(claim_step(self.path, "b", "ring", 1, T0 + 20))
+            self.ok(mark_seen(self.path, "b", T0 + 30))
+            self.ok(release_step(self.path, "b", "ring", 1, T0 + 20, T0 + 60))
+        for name, record, at in (
+                ("raised", lambda: None, T0 + 10),
+                ("planned", lambda: self.ok(attn_ledger.plan_route(self.path, "b", ("ring",), T0 + 20)), T0 + 20),
+                ("step", lambda: self.ok(claim_step(self.path, "b", "ring", 1, T0 + 30)), T0 + 30),
+                ("seen", lambda: self.ok(mark_seen(self.path, "b", T0 + 40)), T0 + 40),
+                ("released after seen", given_back, T0 + 60)):
+            with self.subTest(name):
+                self.path = self.root / f"{name}.jsonl"
+                self.ok(raise_alert(self.path, "a", "A", T0))
+                self.ok(raise_alert(self.path, "b", "A", T0 + 10))
+                record()
+                self.ok(raise_alert(self.path, "c", "A", T0 + 5, now=T0 + 90))
+                self.assertEqual(self.alert("c").raised_at, at)
+                self.ok(raise_alert(self.path, "d", "A", T0 + 80, now=T0 + 90))
+                self.assertEqual(self.alert("d").raised_at, T0 + 80)  # its own time when that is later
+                self.ok(mark_seen(self.path, "a", T0 + 100))
+                self.assertEqual(self.alert("a").seen_after, 100)
+
+    def test_neg_alert_found_late_after_a_set_back_clock(self):
+        self.ok(raise_alert(self.path, "a", "A", T0 + 1000))
+        self.ok(raise_alert(self.path, "b", "A", T0, now=T0 + 50))  # never after now
+        self.assertEqual(self.alert("b").raised_at, T0 + 50)
+        self.ok(raise_alert(self.path, "c", "A", T0, now=T0 + 70))  # from here on the new clock counts
+        self.assertEqual(self.alert("c").raised_at, T0 + 50)
+
+    def test_neg_bad_now_is_refused(self):
+        each(self, [*(bad for bad in HOSTILE_NUMBERS if bad is not None), 0, -1, T0 * 1000],  # None: not given
+             lambda now: self.no(raise_alert(self.path, "job:1", "A", T0, now=now), "bad_time"))
+        self.assertFalse(self.path.exists())
+
     def test_neg_small_steps_back_add_up(self):
         """The latest time stays the latest: each record is just 3 s earlier than the one before it."""
         self.ok(raise_alert(self.path, "a", "A", T0))
