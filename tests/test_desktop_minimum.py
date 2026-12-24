@@ -22,6 +22,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from jarvis import desktop_win32
 from jarvis.app import TaskInputError, _external_read_payload, decode_task_json, desktop_authority
@@ -380,6 +381,42 @@ class WindowTests(unittest.TestCase):
         desk.fg, desk.refuse_foreground = OTHER.hwnd, True
         with self.assertRaisesRegex(DesktopExecutionUnavailable, "not focused"):
             run("desktop_window_focus", desk)
+
+    @staticmethod
+    def listed(**keep: bool) -> list[tuple[int, str, int, str]]:
+        """What the real lister gives for a readable window 1, an unreadable 2 and a hidden 3."""
+        titles = {1: "Belge", 2: "Dora - Siparişler", 3: "Gizli"}
+
+        def pid_of(hwnd, pid):
+            pid._obj.value = hwnd * 10
+
+        user32 = mock.Mock()
+        user32.EnumWindows.side_effect = lambda each, _: [each(hwnd, 0) for hwnd in titles]
+        user32.GetForegroundWindow.return_value = 1
+        user32.IsWindowVisible.side_effect = lambda hwnd: hwnd != 3
+        user32.IsIconic.return_value = 0
+        user32.GetWindowThreadProcessId.side_effect = pid_of
+        user32.GetWindowTextW.side_effect = lambda hwnd, text, _: setattr(text, "value", titles[hwnd])
+        process = {10: ("C:\\a.exe", 7)}
+        with (
+            mock.patch.object(desktop_win32, "_user32", user32),
+            mock.patch.object(
+                desktop_win32.Win32Desktop, "_process", side_effect=lambda pid: process.get(pid, ("", 0))
+            ),
+        ):
+            found = desktop_win32.Win32Desktop().windows(**keep)
+        return [(window.hwnd, window.image, window.created, window.title) for window in found]
+
+    def test_unread_process_keeps_its_title(self) -> None:
+        self.assertEqual(
+            [(1, "C:\\a.exe", 7, "Belge"), (2, "", 0, "Dora - Siparişler")], self.listed(keep_unread=True)
+        )
+
+    def test_neg_windows_default_is_unchanged(self) -> None:
+        self.assertEqual([(1, "C:\\a.exe", 7, "Belge")], self.listed())
+        self.assertEqual(self.listed(), self.listed(keep_unread=False))
+        with self.assertRaises(TypeError):
+            desktop_win32.Win32Desktop().windows(True)  # keyword only
 
 
 # --------------------------------------------------------------------------

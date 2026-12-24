@@ -411,7 +411,9 @@ class Win32Desktop:
         finally:
             _kernel32.CloseHandle(handle)
 
-    def windows(self) -> list[DesktopWindow]:
+    def windows(self, *, keep_unread: bool = False) -> list[DesktopWindow]:
+        """The visible windows. ``keep_unread`` also keeps one whose process cannot be opened, with an
+        empty image and created 0: a window without an identity, only to be looked at."""
         handles: list[int] = []
         _user32.EnumWindows(
             _WNDENUMPROC(lambda hwnd, _: bool(handles.append(hwnd) or True)), 0
@@ -424,7 +426,7 @@ class Win32Desktop:
             pid = _wt.DWORD()
             _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             image, created = self._process(pid.value)
-            if not image:
+            if not image and not keep_unread:
                 continue
             title, class_name = ctypes.create_unicode_buffer(512), ctypes.create_unicode_buffer(256)
             _user32.GetWindowTextW(hwnd, title, 512)

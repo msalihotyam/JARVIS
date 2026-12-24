@@ -182,6 +182,7 @@ def win(title, image, minimized=False):
     return NS(title=title, image=image, minimized=minimized)
 
 
+HOME = {"USERPROFILE": r"C:\Users\dora-ali"}
 WORD_WIN, DORA_WIN = win(WORD[0], WORD[2]), win(DORA[0], DORA[2])
 
 
@@ -240,11 +241,80 @@ class TestLook(unittest.TestCase):
             desktop.return_value.windows.return_value = [
                 DesktopWindow(1, 2, 3, DORA[2], DORA[0], "Qt", False, False)]
             self.assertEqual(look(), Ask("dora", DORA[0]))
-            desktop.return_value.windows.assert_called_once_with()
+            desktop.return_value.windows.assert_called_once_with(keep_unread=True)
             desktop.side_effect = OSError("no desktop")
             self.assertEqual(look(), UNKNOWN)
         head = Path(dora_shot.__file__).read_text(encoding="utf-8").split("def ")[0]
         self.assertNotIn("import Win32Desktop", head)
+
+    def test_own_profile_prefix_is_no_dora(self):
+        for profile, image in (
+                (r"C:\Users\dora-ali", r"C:\Users\dora-ali\AppData\Local\Programs\code.exe"),
+                (r"C:\Users\dora-ali", r"c:\USERS\Dora-Ali\x.exe"),
+                ("C:\\Users\\dora-ali\\", r"C:\Users\dora-ali\x.exe"),
+                ("C:\\Users\\dora-ali\\\\", r"C:\Users\dora-ali\x.exe"),
+                ("C:/Users/dora-ali", r"C:\Users\dora-ali\x.exe"),
+                (r"C:\Users\dora-ali", "C:/Users/dora-ali/x.exe"),
+                (r"\\srv\home\dora-ali", r"\\srv\home\dora-ali\x.exe")):
+            with self.subTest(profile=profile, image=image):
+                self.assertIsNone(look(lambda image=image: [win("Kod", image)], environ={"USERPROFILE": profile}))
+
+    def test_neg_another_profile_or_a_later_folder_still_asks(self):
+        for title, image in (
+                ("a", r"C:\Users\dora-veli\x.exe"),  # another user
+                ("a", r"C:\Users\dora-ali2\x.exe"),  # the name only begins the same
+                ("a", r"C:\Users\dora-ali"),  # no separator behind it
+                ("a", r"D:\Yedek\C:\Users\dora-ali\x.exe"),  # not at the start
+                ("a", r"D:\Users\dora-ali\x.exe"),
+                ("a", r"C:\Users\dora-ali\Dora\x.exe"),  # the rest counts
+                ("a", r"C:\Users\dora-ali\C:\Users\dora-ali\x.exe"),  # once
+                ("a", r"C:\Users\dora-ali\DoraClient.exe"),
+                (r"C:\Users\dora-ali\not.txt", r"C:\x.exe")):  # a title is asked as it is
+            with self.subTest(title=title, image=image):
+                self.assertEqual(look(lambda t=title, i=image: [win(t, i)], environ=HOME), Ask("dora", title))
+
+    def test_neg_a_missing_or_not_absolute_profile_takes_nothing_off(self):
+        for environ, image in (
+                ({}, r"C:\Users\dora-ali\x.exe"),
+                *(({"USERPROFILE": home}, home + r"\x.exe") for home in (
+                    "", r"Users\dora-ali", r"\Users\dora-ali", "C:dora-ali", "dora-ali")),
+                ({"USERPROFILE": None}, r"C:\Users\dora-ali\x.exe"),
+                ({"USERPROFILE": rb"C:\Users\dora-ali"}, r"C:\Users\dora-ali\x.exe")):
+            with self.subTest(environ=environ):
+                got = look(lambda image=image: [win("a", image)], environ=environ)
+                self.assertEqual(got, Ask("dora", "a") if "dora" in image else None)
+
+    def test_the_profile_comes_from_this_process_by_default(self):
+        with mock.patch.dict("os.environ", HOME):
+            self.assertIsNone(look(lambda: [win("Kod", r"C:\Users\dora-ali\x.exe")]))
+        with mock.patch.dict("os.environ", {"USERPROFILE": r"C:\Users\veli"}):
+            self.assertEqual(look(lambda: [win("Kod", r"C:\Users\dora-ali\x.exe")]), Ask("dora", "Kod"))
+
+    def test_a_cut_title_asks(self):
+        smile = "\U0001f600"  # two of the 511 places Windows counts, one character here
+        for title, want in (
+                ("x" * 510, None), ("x" * 511, UNKNOWN), ("x" * 600, UNKNOWN), ("x" * 508 + "dor", UNKNOWN),
+                (None, None), ("\ud83d", None), (smile * 255, None), (smile * 255 + "x", UNKNOWN), (smile * 255 + "\ud83d", UNKNOWN),
+                ("Dora " + "x" * 506, Ask("dora", "Dora " + "x" * 75)),
+                ("x" * 507 + "dora", Ask("dora", "x" * 80))):
+            with self.subTest(title=ascii(title)[-20:], length=len(title or "")):
+                self.assertEqual(look(lambda title=title: [WORD_WIN, win(title, CALC[2])]), want)
+
+    def test_a_cut_title_neither_hides_a_dora_window_nor_counts_when_minimized(self):
+        cut = "x" * 511
+        self.assertEqual(look(lambda: [win(cut, CALC[2]), DORA_WIN]), Ask("dora", DORA[0]))
+        self.assertIsNone(look(lambda: [win(cut, CALC[2], minimized=True), WORD_WIN]))
+
+    def test_a_window_without_a_read_process_is_asked_by_its_title(self):
+        self.assertEqual(look(lambda: [WORD_WIN, win(DORA[0], "")]), Ask("dora", DORA[0]))
+        self.assertIsNone(look(lambda: [WORD_WIN, win("Görev Yöneticisi", "")]))
+
+    def test_a_list_without_any_read_process_asks(self):
+        unread = win("Hasta listesi", "")
+        for rows in ([unread], [unread, win("", "")], [unread, win(WORD[0], WORD[2], minimized=True)]):
+            with self.subTest(rows=len(rows)):
+                self.assertEqual(look(lambda rows=rows: rows), UNKNOWN)
+        self.assertEqual(look(lambda: [win(DORA[0], "")]), Ask("dora", DORA[0]))
 
 
 if __name__ == "__main__":
