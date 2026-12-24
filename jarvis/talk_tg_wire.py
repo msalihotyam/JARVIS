@@ -39,6 +39,7 @@ TGDOC1: Documents is talk_tg_out's documents port: a file JARVIS wrote, read fro
 put through the phone filter and sent with sendDocument. The service host has to make it too; nothing does that yet.
 TGDOC1FIX: the filter sees every byte of the file raw, with character references resolved and as a reader sees it;
 a container or a page that is not exactly in the form its producer writes is not sent.
+TGDOC1FIX2: a key counts whatever stands glued to it, and the only data a file may embed is a plain picture.
 """
 from __future__ import annotations
 
@@ -60,7 +61,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from xml.parsers import expat
 
-from jarvis import egress_one, job_sources, phone_approve
+from jarvis import contracts, egress_one, job_sources, phone_approve
 from jarvis import talk_boundary as tb
 from jarvis import talk_attach_index, talk_phone_send, talk_redact, talk_tg_in, talk_tg_media_queue, talk_tg_media_work, talk_tg_out
 from jarvis import telegram_client, telegram_offset, telegram_token, tg_status
@@ -110,7 +111,29 @@ _DOC_SOFT = frozenset("ptab sym drawing pict object fldChar footnoteReference en
 _DOC_INLINE = frozenset("a abbr acronym b bdi bdo big cite code data del dfn em font i ins kbd mark nobr q s samp small "
                         "span strike strong sub sup time tt u var wbr".split())
 _DOC_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([nrtbfv])|([/\"'\\]))")  # JSON's and a script's
-_DOC_BASE64 = re.compile("base64,([A-Za-z0-9+/=]{16,})")
+# embedded data, looked for with every escape resolved and all white space and backslashes gone: where a data: link or
+# its data begins, and the one form it may have
+_DOC_LINK = re.compile(r"data:(?=[;,]|[\w.+*-]{1,64}/[\w.+*-]{1,64}[;,])|[;:]base64,", re.ASCII | re.IGNORECASE)
+_DOC_PICTURE = re.compile(r"data:image/(png|jpeg|gif|webp);base64,([a-z0-9+/]+={0,2})(?=[\"'`)<>\]]|\Z)",
+                          re.ASCII | re.IGNORECASE)
+_DOC_SIGNS = {"png": re.compile(rb"\x89PNG\r\n\x1a\n"), "jpeg": re.compile(rb"\xff\xd8\xff"),
+              "gif": re.compile(rb"GIF8[79]a"), "webp": re.compile(rb"RIFF.{4}WEBP", re.DOTALL)}
+_DOC_MARKDOWN = re.compile(r"\\([!-/:-@\[-`{-~])")  # a backslash before punctuation is not shown
+
+
+def _bare(shapes):
+    """The key patterns without the word edge in front or behind: right in a chat's text, but in a file a layout code, a
+    line number or a tag's neighbour can be glued to a key. A look-behind that only marks where a run starts stays: such
+    a pattern skips to the key inside the run by itself."""
+    edge = r"\\b|\(\?<?!\[(?:a-z|A-Za-z)0-9\]\)"
+    return tuple(re.compile(re.sub(rf"\A(?:{edge})|(?:{edge})\Z", "", shape.pattern), shape.flags) for shape in shapes)
+
+
+# the phone filter's own tables, no second list: (asked of the folded lower case, asked of the folded text). Of the
+# table it borrows only the patterns with an edge: the others find a glued key already
+_DOC_KEYS = (_bare(shape for _kind, shape in talk_redact._LOWER_SHAPES),
+             _bare([*(shape for _kind, shape in talk_redact._CASED_SHAPES),
+                    *(shape for shape in contracts._CREDENTIAL_VALUE_PATTERNS if shape.pattern.startswith(r"\b"))]))
 _PIC_NARROW = frozenset("abcdefghijklnopqrstuvxyzçğıöşü0123456789 .,:;'!|()/-")
 _STORE_REASONS = ("not_windows", "read_error", "missing", "malformed")
 
@@ -976,11 +999,17 @@ class _Read(list):
         return ["".join(piece or "" for piece in self)] \
             + ["".join("\n" if piece is None else piece for piece in self)] * (None in self)
 
+    def bare(self):
+        """The same with every tag as nothing and as a space, for the key patterns alone: words run together here."""
+        words = [piece.strip() for piece in self if piece and not piece.isspace()]
+        return ["".join(words), " ".join(words)]
+
 
 def _xml_read(text):
-    """The text of one office part as its reader sees it: the runs of a paragraph joined. What is no shown text (a
-    deleted word, a field's code, a number) is read on its own, so that it is not glued to the text around it."""
-    shown, aside, last, was = _Read(), _Read(), [""], [""]
+    """(the text of one office part as its reader sees it, the same for the key patterns): the runs of a paragraph
+    joined. What is no shown text (a deleted word, a field's code, a number) is read on its own, so that it is not glued
+    to the text around it."""
+    shown, aside, every, last, was = _Read(), _Read(), _Read(), [""], [""]
 
     def edge(tag):
         if tag in _DOC_BLOCK:
@@ -994,12 +1023,14 @@ def _xml_read(text):
         edge(last[0])
         if last[0] == "noBreakHyphen":
             shown.append("-")
+            every.append("-")
 
     def end(tag):
         last[0] = ""
         edge(tag.rpartition(":")[2])
 
     def data(got):
+        every.append(got)
         if last[0] == "t":
             shown.append(got)
         elif got.isspace():
@@ -1014,7 +1045,7 @@ def _xml_read(text):
     parser.buffer_text = True
     parser.StartElementHandler, parser.EndElementHandler, parser.CharacterDataHandler = start, end, data
     parser.Parse(text, True)
-    return shown.ways() + aside.ways()
+    return shown.ways() + aside.ways(), shown.bare() + every.bare()
 
 
 class _Page(HTMLParser):
@@ -1065,29 +1096,48 @@ def _decoded(lines):
     return [" \n".join(form) for form in (plain, loose) if form]
 
 
+def _embedded(text):
+    """The looks at the pictures embedded in text; None when it embeds anything else. Raises for data that is not whole
+    base64."""
+    flat = re.sub(r"[\s\\]+", "", _loose(html.unescape(text)))
+    looks, done = [], 0
+    for link in _DOC_LINK.finditer(flat):
+        if link.start() < done:
+            continue  # the second half of the link just read
+        got = _DOC_PICTURE.match(flat, link.start())
+        if got is None:
+            return None
+        data, done = base64.b64decode(got[2], validate=True), got.end()
+        if not _DOC_SIGNS[got[1].lower()].match(data):
+            return None
+        looks += (_runs(data), *_decoded([_runs(data)]))  # a picture's own notes are XML
+    return looks
+
+
 def _doc_text(name, raw):
-    """([the file as a reader sees it], [the same raw and decoded]) for the filter, or None for a file that is not in
-    the form its kind has. Raises for one that cannot be read at all."""
+    """([the file as a reader sees it], [the same raw and decoded], [as read, for the key patterns alone]), or None for a
+    file that is not in the form its kind has. Raises for one that cannot be read at all."""
     named = _DOC_MEMBERS.get(name[-5:])
     if named is None:
         text = raw.decode("utf-8-sig")
         if len(text) > DOC_TEXT:
             return None  # before it is parsed
-        reads, looks = [text], []
+        reads, looks, bare = [text], [], []
         if name.endswith((".html", ".svg")):
             page = _Page()
             page.feed(text + "\n")
             if page.rawdata:
                 return None  # a tag, comment or script without an end: what a reader sees cannot be told
-            reads, looks = page.out.ways(), [text]
-        for inner in _DOC_BASE64.findall(text):  # a picture inside the page; an .svg one is text
-            inner = _runs(base64.b64decode(inner[:len(inner) // 4 * 4]))
-            looks += [inner, *_decoded([inner])]
-        return reads, looks + [form for form in _decoded([text]) if form != text]
+            reads, looks, bare = page.out.ways(), [text], page.out.bare()
+        elif name.endswith(".md"):
+            looks.append(_DOC_MARKDOWN.sub(r"\1", text))
+        inner = _embedded(text)
+        return None if inner is None else (
+            reads, looks + inner + [form for form in _decoded([text]) if form != text], bare)
     parts = _members(raw, named)
     if parts is None:
         return None
-    reads, looks = [], [_runs(raw)]
+    reads, looks, bare = [], [_runs(raw)], []
     for part, data in parts.items():
         if part.endswith(".jpeg"):
             if not data.startswith(b"\xff\xd8\xff"):
@@ -1097,7 +1147,9 @@ def _doc_text(name, raw):
         text = data.decode("utf-8")
         if "<!" in text:
             return None  # no producer writes a comment, CDATA or DOCTYPE
-        reads += _xml_read(text)
+        read, glued = _xml_read(text)
+        reads += read
+        bare += glued
         # every character but the angle brackets stays; as line ends they keep a tag and a text two words
         bits, size = {}, 0  # each once: a sheet repeats its tags for every cell
         for bit in re.finditer("[^<>]+", text):
@@ -1106,8 +1158,20 @@ def _doc_text(name, raw):
                 size += len(bit[0])
                 if size > DOC_TEXT:
                     return None
+        inner = _embedded("<".join(bits))
+        if inner is None:
+            return None
+        looks += inner
         looks += (form.replace(f'="{_DOC_FONT}"', '=""') for form in (" \n".join(bits), *_decoded(bits)))
-    return ["\n".join(reads)], looks
+    return ["\n".join(reads)], looks, bare
+
+
+def _keyed(text):
+    """Whether a key stands anywhere in text, whatever is glued to it; also with the line ends gone, as the filter does."""
+    folded = talk_redact._fold(text)[1]
+    joined = talk_redact._joined(folded)
+    return any(shape.search(look) for form in {folded, joined}
+               for look, shapes in zip((talk_redact._lower(form), form), _DOC_KEYS) for shape in shapes)
 
 
 def _doc_pieces(text):
@@ -1158,10 +1222,10 @@ class Documents:
 
     def _clean(self, name, raw):
         got = _doc_text(name, raw)
-        if got is None or max(sum(map(len, form)) for form in got) > DOC_TEXT:
+        if got is None or max(sum(map(len, form)) for form in got[:2]) > DOC_TEXT:
             return False
         looks = [*got[0], *(piece for look in got[1] for piece in _doc_pieces(look))]
-        return all(self._redact(look).flagged is False for look in looks)
+        return all(self._redact(look).flagged is False for look in looks) and not any(map(_keyed, [*looks, *got[2]]))
 
     def _send(self, name, raw, chat_id):
         handle, path = tempfile.mkstemp(prefix="tgdoc-", suffix=Path(name).suffix, dir=self._store)

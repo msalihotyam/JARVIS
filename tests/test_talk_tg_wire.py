@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import job_sources, job_stop, talk_redact, talk_tg_in, talk_tg_out, talk_tg_wire
+from jarvis import contracts, job_sources, job_stop, talk_redact, talk_tg_in, talk_tg_out, talk_tg_wire
 from jarvis import studio_deps, studio_xlsx, telegram_client, telegram_offset, telegram_token, tg_status
 from jarvis.face import local_service, md_blocks, tg_render
 from tests.adversarial import each, narrow_stdout
@@ -1311,9 +1311,111 @@ class DocumentsTest(unittest.TestCase):
         body = ("<w:p><w:r><w:t>Sayfa </w:t></w:r><w:r><w:instrText>PAGE</w:instrText></w:r><w:r><w:t>1</w:t></w:r><w:r>"
                 "<w:ptab/><w:t>Ek</w:t></w:r><w:del><w:r><w:delText>eski</w:delText></w:r></w:del></w:p>")
         inner = f"<img src='data:image/svg+xml;base64,{base64.b64encode(chart.encode()).decode()}'>"
-        for name, raw in (("a.html", page.encode()), ("b.html", inner.encode()), ("a.svg", chart.encode()),
+        self.held(("inner svg", "b.html", inner.encode()))  # TGDOC1FIX2: only a plain picture may be embedded
+        for name, raw in (("a.html", page.encode()), ("a.svg", chart.encode()),
                           ("a.docx", docx(body)), ("a.md", "%100 arttı, C:\\yeni\\u12 \\ud83d".encode())):
             self.assertIs(self.sent(name, raw), True, name)
+
+    def test_neg_a_key_in_a_sheets_header_or_footer_is_seen(self):
+        sheet = "<worksheet><sheetData/><headerFooter><%s>%s</%s></headerFooter></worksheet>"
+        keys = (KEY, "ghp_" + "a1B2" * 9, "AKIAIOSFODNN7EXAMPLE")
+        for place in ("oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"):
+            for code in ("&amp;L", "&amp;C", "&amp;R", "&amp;C&amp;12", "&amp;C&amp;KFF0000", "&amp;R&amp;B"):
+                self.held(*((f"{place} {code} {key[:4]}", "a.xlsx",
+                             pack({"xl/worksheets/sheet1.xml": sheet % (place, code + key, place)})) for key in keys))
+        clean = sheet % ("oddHeader", "&amp;CSayfa &amp;P / &amp;N", "oddHeader")
+        self.assertIs(self.sent("a.xlsx", pack({"xl/worksheets/sheet1.xml": clean})), True)
+
+    def test_neg_a_key_glued_to_a_letter_a_digit_or_a_code_is_seen_in_every_kind_of_file(self):
+        keys = (KEY, "ghp_" + "a1B2" * 9, "github_pat_" + "a1B2" * 9, "AKIAIOSFODNN7EXAMPLE", "ABIAIOSFODNN7EXAMPLE",
+                "AIza" + "a1B2C" * 7, "ya29." + "a1B2" * 9, "1//0" + "a1B2" * 9, "Bearer " + "a1B2" * 9,
+                "eyJhbGciOi.eyJzdWIiOi.a1B2a1B2", "1234567890:" + "a1B2C" * 7, "-----BEGIN PRIVATE KEY-----")
+        for key in keys:
+            for front in ("x", "7", "_", "&C", "\\n"):
+                self.assertTrue(talk_tg_wire._keyed(front + key), (front, key[:12]))
+            text = f"C{key}"
+            self.held((key[:12], "a.csv", text.encode()), (key[:12], "a.md", text.encode()),
+                      (key[:12], "a.html", f"<p>{text}</p>".encode()), (key[:12], "a.svg", f"<svg><a b='{text}'/></svg>".encode()),
+                      (key[:12], "a.docx", docx(f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")))
+        self.assertTrue(talk_tg_wire._keyed("AKIAIOSFODNN7EXAMPLEtail"))  # glued behind
+        self.assertTrue(talk_tg_wire._keyed("CAKIAIOSF\r\nODNN7EXAMPLE"))  # and broken by a line end
+        self.assertFalse(talk_tg_wire._keyed("Risk-analiz: disk-alan 12, AKIA kodu, 1234567: not, eyJ"))
+
+    def test_the_key_table_is_made_of_the_phone_filters_own(self):
+        lower, cased = talk_tg_wire._DOC_KEYS
+        self.assertEqual(len(lower), len(talk_redact._LOWER_SHAPES))
+        self.assertEqual(len(cased), len(talk_redact._CASED_SHAPES) + sum(
+            shape.pattern.startswith(r"\b") for shape in contracts._CREDENTIAL_VALUE_PATTERNS))
+        for own, (kind, shape) in zip(lower, talk_redact._LOWER_SHAPES):
+            self.assertTrue(shape.pattern.endswith(own.pattern), kind)
+            self.assertEqual(own.flags, shape.flags)
+        for own in (*lower, *cased):
+            self.assertNotRegex(own.pattern, r"\A(?:\\b|\(\?<!\[(?:a-z|A-Za-z)0-9\]\))|(?:\\b|0-9\]\))\Z")
+
+    def test_neg_only_a_plain_picture_may_be_embedded(self):
+        body = f"<svg><text>padding words</text><text>{KEY}</text></svg>".encode()
+        parted = "<svg><text>%s</text></svg>" % "".join(f"<tspan>{c}</tspan>" for c in KEY)
+        flat, wrapped = base64.b64encode(body).decode(), base64.encodebytes(body).decode()
+        svg = "data:image/svg+xml;base64,"
+        links = {"wrapped": svg + wrapped, "crlf": svg + wrapped.replace("\n", "\r\n"),
+                 "reference": svg + wrapped.replace("\n", "&#10;"), "newline and space": svg + wrapped.replace("\n", "\n  "),
+                 "space first": svg + " " + flat, "capitals": svg.upper() + flat, "space in the type": "data: image/svg+xml ; base64 ," + flat,
+                 "colon reference": svg.replace(":", "&colon;") + flat, "percent": svg.replace(";", "%3B").replace(",", "%2C") + flat,
+                 "parted": svg + base64.b64encode(parted.encode()).decode(),
+                 "docx": "data:application/vnd.openxmlformats;base64," + base64.b64encode(docx()).decode(),
+                 "csv": "data:text/csv;base64," + base64.encodebytes(b"ad,tutar\n" * 9 + KEY.encode()).decode(),
+                 "clean csv": "data:text/csv;base64,YWQsdHV0YXI=", "plain text": "data:text/plain,ad", "no type": "data:,ad",
+                 "no type base64": "data:;base64,YWQ=", "parameter": "data:image/png;name=a.png;base64,YWQ="}
+        for what, link in links.items():
+            self.held((what, "a.html", f'<img src="{link}">'.encode()), (what, "a.svg", f'<svg><image href="{link}"/></svg>'.encode()),
+                      (what, "b.html", f"<style>p {{background: url({link})}}</style>".encode()))
+            self.held((what, "a.docx", docx(**{"word/_rels/document.xml.rels": f'<a Target="{link}"/>'})))
+        for mark in ("\\n", "\\u000a", "\\\n"):
+            self.held((mark, "a.html", f"<script>var a = '{svg}{wrapped.strip().replace(chr(10), mark)}'</script>".encode()))
+
+    def test_only_a_whole_picture_of_its_own_type_is_let_through(self):
+        signs = {"png": b"\x89PNG\r\n\x1a\n", "jpeg": b"\xff\xd8\xff\xe0", "gif": b"GIF89a", "webp": b"RIFF\n\0\0\0WEBPVP8 "}
+        for kind, sign in signs.items():
+            data = sign + bytes(range(16)) * 9
+            flat, wrapped = base64.b64encode(data).decode(), base64.encodebytes(data).decode()
+            for name, form in (("a.html", '<img src="%s">'), ("a.svg", "<svg><image href='%s'/></svg>"), ("a.md", "![x](%s)"),
+                               ("b.html", "<style>p {background: url(%s)}</style>")):
+                for data64 in (flat, wrapped, wrapped.replace("\n", "\r\n")):
+                    self.assertIs(self.sent(name, (form % f"data:image/{kind};base64,{data64}").encode()), True, (name, kind))
+                self.client.got.clear()
+                own = f"data:image/{kind};base64,"
+                other = base64.b64encode(signs["gif" if kind == "png" else "png"] + data).decode()
+                for what, link in (("another's", own + other), ("not whole", own + flat.rstrip("=")[:-1] + "!"),
+                                   ("odd length", own + flat.rstrip("=")[:41]), ("empty", own),
+                                   ("not first", own + base64.b64encode(b" " + data).decode()),
+                                   ("a key inside", own + base64.b64encode(data + b"C" + KEY.encode()).decode()),
+                                   ("the second", f"{own}{flat}' 'data:text/csv;base64,YWQ=")):
+                    self.held((f"{kind} {what}", name, (form % link).encode()))
+
+    def test_neg_a_key_in_a_page_is_seen_with_the_tags_as_nothing_and_as_a_space(self):
+        one, two = KEY[:9], KEY[9:]
+        for what, body in (("line number", f"<span>12</span><span>{one}</span><span>{two}</span>"),
+                           ("bold", f"<p>Anahtar<b>{KEY}</b></p>"), ("cells", f"<td>7</td><td>{one}</td><td>{two}</td>"),
+                           ("lines", f"<div>x{one}</div>\n<div>{two}</div>")):
+            self.held((what, "a.html", f"<pre>{body}</pre>".encode()))
+        self.held(("a text a letter", "a.svg", ("<svg>" + "\n  ".join(f"<text x='{n}'>{c}</text>" for n, c in enumerate("x" + KEY))
+                                                + "</svg>").encode()),
+                  ("deleted with hyphen elements", "a.docx", docx("<w:p><w:del><w:r><w:delText>x%s</w:delText></w:r></w:del></w:p>"
+                                                                  % "</w:delText><w:noBreakHyphen/><w:delText>".join(KEY.split("-")))),
+                  ("rich cell", "a.xlsx", pack({"xl/sharedStrings.xml": f"<si><r><t>No7</t></r><r><t>{one}</t></r>\n<r><t>{two}</t></r></si>"})),
+                  ("two parts of a header", "a.xlsx", pack({"xl/worksheets/sheet1.xml":
+                                                            f"<h><oddHeader>&amp;C{KEY[:5]}</oddHeader><oddFooter>{KEY[5:]}</oddFooter></h>"})))
+        page = talk_tg_wire._Page()
+        page.feed("<p>a <b> b</b></p>\n<p>c</p>\n")
+        self.assertEqual(page.out.bare(), ["abc", "a b c"])
+        self.assertEqual(talk_tg_wire._xml_read("<w:p><w:t>a</w:t><w:x>9</w:x><w:t>b</w:t></w:p>")[1], ["ab", "a b", "a9b", "a 9 b"])
+
+    def test_neg_a_markdown_escape_inside_a_key_is_seen(self):
+        token = "ghp_" + "a1B2" * 9
+        self.held(("github", "a.md", token.replace("_", "\\_").encode()), ("openai", "a.md", KEY.replace("-", "\\-").encode()),
+                  ("bold", "a.md", f"**Anahtar**x{KEY.replace('-', chr(92) + '-')}".encode()),
+                  ("telegram", "a.md", ("1234567890\\:" + "a1B2C" * 7).encode()))
+        self.assertIs(self.sent("a.md", "1\\. madde \\* yıldız \\_alt\\_ C:\\yol".encode()), True)
 
 
 if __name__ == "__main__":
