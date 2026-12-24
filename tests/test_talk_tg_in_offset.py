@@ -286,6 +286,8 @@ PINNED_SITES = [  # (file, owner, kind, receiver); only talk_tg_in._advance touc
     ("jarvis/face/capture.py", "qt_grab_screen", ".save", "QGuiApplication.primaryScreen().grabWindow(0)"),
     ("jarvis/face/connect.py", "pair", ".save", "store"),
     ("jarvis/face/local_pair.py", "ensure", ".save", "store"),
+    ("jarvis/face/service_host.py", "_make_service", ".save", "pick"),  # writes only talk/state/brain_choice.json
+    ("jarvis/face/service_host.py", "save", ".save", "brain_choice"),  # writes only talk/state/brain_choice.json
     ("jarvis/face/shell.py", "main", ".save", "QQuickWindow.grabWindow(win)"),
     ("jarvis/face/shell.py", "ring_moved", ".save", "store"),
     ("jarvis/face/shot_attach.py", "_encode", ".save", "image"),

@@ -221,7 +221,8 @@ class CommandTests(WireCase):
         values = {"text": "merhaba", "path": "C:\\x\\y.txt", "mode": "yazili", "card_id": "card-1", "choice": "reject",
                   "size": "large", "entry_id": 3, "blob_id": "0" * 32, "topic_id": "t1",
                   "attachment_id": "att_" + "0" * 16, "job_id": "j1", "action": "set_lanes", "slice": "", "n": 3,
-                  "proposal_id": "rec-1", "item_id": "0" * 16, "index": 0, "job": "0" * 32}
+                  "proposal_id": "rec-1", "item_id": "0" * 16, "index": 0, "job": "0" * 32,
+                  "family": "opus", "effort": "max"}
         for name, fields in port.COMMANDS.items():
             command = port.Command(name, **{f: values[f] for f in fields})
             out = wire.encode_command(command)
@@ -231,6 +232,15 @@ class CommandTests(WireCase):
         self.assertReason("int_range", wire.encode_command, port.Command("send_to_phone", entry_id=2**53 + 1))
         self.assertReason("fields", wire.encode_command, port.Command("send_text"))
         self.assertReason("command", wire.encode_command, {"name": "send_text", "text": "a"})
+
+    def test_neg_brain_choice_with_a_null_or_extra_field_never_decodes(self) -> None:  # BRAINPICK3A
+        """"" is the CLI's own effort; null, a number, a missing or a third field is no Command."""
+        fields = {"family": "opus", "effort": ""}
+        self.assertEqual(wire.decode_command(body(name="brain_choice", fields=fields)),
+                         port.Command("brain_choice", **fields))
+        for bad in ({**fields, "effort": None}, {**fields, "effort": 1}, {"family": "opus"}, {**fields, "model": "x"}):
+            with self.subTest(fields=bad):
+                self.assertReason("fields", wire.decode_command, body(name="brain_choice", fields=bad))
 
     def test_output_get_index_is_an_exact_int_on_the_wire(self) -> None:
         """CHATFILEGATE1: a bool, text or null index never becomes a Command; nor does a name or a path."""

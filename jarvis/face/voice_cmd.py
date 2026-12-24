@@ -3,7 +3,8 @@
 No I/O, no app or service import. VOICECMD3 wires it into the window's typed/spoken text path (D1 conveyor, D2 confirm).
 
 route: a router_tr.Route (lane, intent, confidence, reason). Only lane "L0" is read; any other lane,
-an unknown intent, close_window, start and correct (unwired until VOICEWIRE1) give None, so the text goes to chat.
+an unknown intent and close_window give None, so the text goes to chat. start and correct only ask here (VOICEWIRE1):
+the caller shows what it understood and acts only after a confirm.
 
 view: a plain read-only mapping, read and never changed:
     {"jobs": ((job_id: str, title: str, state: str, stoppable: bool), ...),  # registry state name, Job.stoppable
@@ -55,6 +56,9 @@ class DaySummary:
 CONTROL = ConveyorControl  # D1 target (map recommendation: conveyor); VOICECMD3 swaps this one name
 ASK_CANCEL = Ask("Hangi işi durdurayım? Durdurulabilir tek bir iş bulamadım.")
 ASK_TOPIC = Ask("Yeni konunun adı ne olsun?")
+ASK_CHANGE = Ask("Hangi konuya geçeyim? Listedeki bir konunun adını yaz.")
+ASK_START = Ask("Yeni iş ne olsun? Tek mesajda yaz.")
+ASK_CORRECT = Ask("Düzeltme ne olsun? Tek mesajda yaz.")
 _MAPPINGS = (dict, type(type.__dict__))  # dict and mappingproxy: no import beyond dataclasses (allow-list)
 _TARGET_STATES = frozenset({"running"})  # stop_failed and unknown_outcome are never targets, never retried
 # The open states, in the order they are said; ended work is never spoken: the pane cuts it, so no count of it is sure.
@@ -98,9 +102,9 @@ def _status(view):
     return StatusText(f"{'en az ' if least else ''}{said}.")
 
 
-def _topic(view):
+def _topic(view, ask=ASK_TOPIC):
     title = view.get("topic")
-    return TopicOpen(title.strip()) if type(title) is str and title.strip() else ASK_TOPIC
+    return TopicOpen(title.strip()) if type(title) is str and title.strip() else ask
 
 
 _DISPATCH = {
@@ -109,7 +113,9 @@ _DISPATCH = {
     "resume": lambda view: Confirm(CONTROL("resume")),  # never acts without a confirm
     "status": _status,
     "new_topic": _topic,
-    "change_topic": _topic,  # ROUTEVOICE1: same flow as new_topic until VOICEWIRE1
+    "change_topic": lambda view: _topic(view, ASK_CHANGE),  # its own question: only a listed topic answers it
+    "start": lambda view: ASK_START,
+    "correct": lambda view: ASK_CORRECT,
     "day_summary": lambda view: DaySummary(),
 }
 

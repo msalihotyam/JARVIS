@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from jarvis.face import devices, net_server, port, wire
+from jarvis.face import devices, net_server, port, remaining, wire
 from tests.adversarial import HOSTILE_JSON, HOSTILE_TEXT, deep_json, each
 
 NOW = 1_000_000.0
@@ -1070,6 +1070,146 @@ class CorrectionBuiltTests(unittest.TestCase):
         thread.join(30)
         self.wait(lambda: len(self.inbox("r1")) >= 6, "six corrections")
         self.assertEqual(sorted(self.inbox("r1")), ["a0", "a1", "a2", "b0", "b1", "b2"])
+
+
+class VoiceWireBuiltTests(unittest.TestCase):
+    """VOICEWIRE1: start, correction and topics with the host's own Kalanlar file, topic store and job source."""
+
+    built, newest = VoiceCmdRemoteTests.built, VoiceCmdRemoteTests.newest
+    say, say_local = VoiceCmdRemoteTests.say, VoiceCmdRemoteTests.say_local
+    chat, chat_remote = VoiceCmdRemoteTests.chat, VoiceCmdRemoteTests.chat_remote
+    chat_local = VoiceCmdRemoteTests.chat_local
+
+    def setUp(self):
+        from tests.test_face_local_service import ls, vc
+        self.ls, self.vc = ls, vc
+        self.run_ = self.built()
+        self.h = Harness(self, service=self.run_.service)
+        (_a, self.phone), (_b, self.nitro) = self.h.pair("phone"), self.h.pair("nitro")
+        self.sides = {"phone": lambda words: self.say(self.h, self.phone, words),
+                      "nitro": lambda words: self.say(self.h, self.nitro, words),
+                      "local": lambda words: self.say_local(self.run_, words)}
+        self.first = len(self.rows())
+
+    def rows(self):
+        # The file, not the pane: a worker poll may show an older snapshot for one more tick.
+        doc, problem = remaining.load_doc(self.run_.svc._feed.state_dir)
+        self.assertIn(problem, ("", "missing"))
+        return [row["work"] for row in doc["rows"]] if doc else []
+
+    def added(self):
+        return self.rows()[self.first:]
+
+    def job(self, job_id):
+        view = self.run_.svc._voice_jobs()
+        return [row["state"] for row in view["running"] + view["done"] if row["id"] == job_id]
+
+    def topics(self):
+        return {t["title"]: t["current"] for t in self.run_.local_view().topics["topics"]}
+
+    def lands_on(self, title, side):
+        """The worker has read the store again: title is the one current topic."""
+        from tests.test_face_local_service import until
+        self.assertTrue(until(lambda: [t for t, now in self.topics().items() if now] == [title]), side)
+
+    def test_remote_start_needs_confirm(self):
+        self.assertEqual(self.sides["phone"]("yeni iş başlat"), self.vc.ASK_START.text)
+        self.assertEqual(self.sides["phone"]("raporu yaz"), self.ls._START_ASK.format("raporu yaz"))
+        self.assertEqual(self.added(), [])  # shown, not written
+        self.chat_remote(self.run_, self.h, self.nitro, "evet yaz")  # a yes from a device that was asked nothing
+        self.chat_local(self.run_, "evet yaz")
+        self.assertEqual(self.added(), [])
+        self.assertEqual(self.sides["phone"]("evet yaz"), self.ls._START_LISTED)
+        self.assertEqual(self.added(), ["raporu yaz"])
+        self.chat_remote(self.run_, self.h, self.phone, "evet yaz")  # one yes, one row
+        self.assertEqual(self.added(), ["raporu yaz"])
+        self.assertEqual(self.run_.svc._voice_jobs()["running"], [])  # listed, not started
+
+    def test_every_side_lists_its_own_start(self):
+        from tests.test_face_local_service import until
+        for side, say in self.sides.items():
+            say("yeni iş başlat")
+            say(side + " işi")
+            self.assertEqual(say("evet yaz"), self.ls._START_LISTED, side)
+        self.assertEqual(self.added(), [side + " işi" for side in self.sides])
+        shown = lambda: [row["work"] for row in self.run_.local_view().remaining["rows"]]  # noqa: E731
+        self.assertTrue(until(lambda: shown() == self.rows()))  # and the window shows the same rows
+
+    def test_every_side_corrects_only_after_its_yes(self):
+        want = []
+        for side, say in self.sides.items():
+            job_id = live_run(self.run_, "run-" + side)
+            self.assertEqual(say("işi düzelt"), self.vc.ASK_CORRECT.text)
+            row = f"Düzeltme ({job_id}): başlığı kısalt"
+            self.assertEqual(say("başlığı kısalt"), self.ls._FIX_CONFIRM.format("run-" + side, row))
+            self.assertEqual((self.job(job_id), self.added()), (["sürüyor"], want), side)  # neither stopped nor listed
+            self.assertEqual(say("evet düzelt"), self.ls._FIX_LISTED, side)
+            want.append(row)
+            self.assertNotEqual(self.job(job_id), ["sürüyor"], side)
+            self.assertEqual(self.added(), want)
+
+    def test_every_side_opens_a_fresh_topic_and_changes_only_to_a_listed_one(self):
+        for side, say in self.sides.items():
+            title = side + " konusu"
+            self.assertEqual(say("konu değiştir"), self.vc.ASK_CHANGE.text)
+            self.assertEqual(say(title), self.ls._VOICE_NO_TOPIC, side)
+            self.assertNotIn(title, self.topics())
+            self.assertEqual(say("yeni konu"), self.vc.ASK_TOPIC.text)
+            self.assertEqual(say(title), self.ls._VOICE_TOPIC, side)
+            self.lands_on(title, side)
+            say("konu değiştir")
+            self.assertEqual(say("genel"), self.ls._VOICE_TOPIC, side)
+            self.lands_on("Genel", side)
+
+    def test_every_side_is_refused_a_screened_or_empty_text(self):
+        job_id, before = live_run(self.run_, "r1"), self.topics()
+        with mock.patch.object(self.run_.svc, "_brain", mock.Mock(screen=lambda words: "gizli rapor" not in words)):
+            for side, say in self.sides.items():
+                for ask, bad, answer in (("yeni konu", "gizli   rapor", self.ls.DORA_NOTE),
+                                         ("yeni konu", "\u200b", self.ls._VOICE_NOT_OPENED),
+                                         ("yeni iş başlat", "giz\u200bli rapor", self.ls.DORA_NOTE),
+                                         ("yeni iş başlat", "\u200b", self.ls._VOICE_BAD_TEXT),
+                                         ("işi düzelt", "gizli   rapor", self.ls.DORA_NOTE),
+                                         ("işi düzelt", "\u2066\u200d", self.ls._VOICE_BAD_TEXT)):
+                    say(ask)
+                    self.assertEqual(say(bad), answer, (side, ask, ascii(bad)))
+                    self.assertEqual(self.run_.svc._voice_pending, {}, (side, ask, ascii(bad)))
+                self.assertEqual((self.job(job_id), self.added(), self.topics()), (["sürüyor"], [], before), side)
+
+    def at_once(self, words):
+        """Every side sends the same words at the same moment."""
+        gate, errors = threading.Barrier(len(self.sides)), []
+
+        def one(key):
+            try:
+                gate.wait(10)
+                if key is None:
+                    self.run_.service.send({"name": "send_text", "text": words}, port.LOCAL_DEVICE)
+                else:
+                    self.h.ask(req("POST", "/command", cmd("send_text", text=words), key=key))
+            except Exception as exc:  # shown by the assert below
+                errors.append(repr(exc))
+        threads = [threading.Thread(target=one, args=(key,)) for key in (self.phone, self.nitro, None)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual((errors, [t for t in threads if t.is_alive()]), ([], []))
+
+    def test_ck10_every_side_says_yes_at_once(self):
+        job_id = live_run(self.run_, "r1")
+        for side, say in self.sides.items():
+            say("yeni iş başlat")
+            say(side + " işi")
+        self.at_once("evet yaz")
+        self.assertEqual(sorted(self.added()), sorted(side + " işi" for side in self.sides))
+        for side, say in self.sides.items():
+            say("işi düzelt")
+            say(side + " başlık")
+        self.at_once("evet düzelt")  # one job: the first yes stops it, the others find it no longer running
+        fixes = [row for row in self.added() if row.startswith(f"Düzeltme ({job_id}): ")]
+        self.assertEqual((len(fixes), len(self.added())), (1, 4))
+        self.assertNotEqual(self.job(job_id), ["sürüyor"])
 
 
 class StaticTests(unittest.TestCase):

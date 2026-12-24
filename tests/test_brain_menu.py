@@ -22,6 +22,14 @@ ROWS = [row("default", list(EFFORT_LADDER)), row("fable", ["high", "low", "mediu
 OFFERED = {"fable": ("low", "medium", "high"), "opus": EFFORT_LADDER, "sonnet": ("low", "medium", "high"), "haiku": ()}
 
 
+def catalog_file(path, models):
+    """path, once it holds these Claude rows as the real catalog writes them."""
+    entry = {"entry": {"id": "claude", "status": "available", "models": models}, "checked_at": 1.0}
+    if not model_catalog.save(path, {"claude": entry}):
+        raise AssertionError("catalog not written")
+    return path
+
+
 class MenuTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -89,6 +97,44 @@ class MenuTest(unittest.TestCase):
             self.assertEqual(brain_menu.menu([row("opus", efforts)]), {})
             self.assertEqual(brain_menu.choose("opus", None, [row("opus", efforts)]), Refused("unknown_model"))
         each(self, [None, 5, "high", {"high": 1}], check)
+
+    def test_neg_full_id_row_without_an_effort_list_is_not_offered(self):
+        def check(efforts):
+            catalog = [row("claude-opus-5", efforts)]
+            self.assertEqual(brain_menu.menu(catalog), {})
+            self.assertEqual(brain_menu.choose("opus", None, catalog), Refused("unknown_model"))
+        each(self, [None, 5, "high", {"high": 1}], check)
+
+    def test_neg_effort_that_is_not_exactly_str_refused(self):
+        class Text(str):
+            pass
+        self.assertEqual(brain_menu.choose("opus", "high", ROWS), ("opus", "high"))
+        self.assertEqual(brain_menu.choose("opus", Text("high"), ROWS), Refused("bad_effort"))
+
+    def test_neg_duplicate_key_makes_the_catalog_unreadable(self):
+        self.assertTrue(self.saved(ROWS))
+        good = self.file.read_text(encoding="utf-8")
+        data = json.loads(good)
+        for path in ((), ("providers",), ("providers", "claude"), ("providers", "claude", "entry"),
+                     ("providers", "claude", "entry", "models", 1)):
+            inner = data
+            for step in path:
+                inner = inner[step]
+            key = next(iter(inner))
+            text = json.dumps(inner)
+            twice = "{%s: %s, %s" % (json.dumps(key), json.dumps(inner[key]), text[1:])
+            whole = json.dumps(data).replace(text, twice, 1)
+            self.assertEqual(json.loads(whole), data)  # json.loads alone hides it
+            self.file.write_text(whole, encoding="utf-8")
+            self.assertEqual(brain_menu.rows(self.file), [], path)
+
+    def test_neg_catalog_over_the_size_cap_is_unreadable(self):
+        got = self.saved(ROWS)
+        raw = self.file.read_bytes()
+        self.file.write_bytes(raw + b" " * (brain_menu.MAX_BYTES - len(raw)))
+        self.assertEqual(brain_menu.rows(self.file), got)
+        self.file.write_bytes(raw + b" " * (brain_menu.MAX_BYTES + 1 - len(raw)))
+        self.assertEqual(brain_menu.rows(self.file), [])
 
     def test_neg_lookalike_or_broken_id_is_not_offered(self):
         def check(model):

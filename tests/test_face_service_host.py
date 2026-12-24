@@ -14,7 +14,7 @@ from types import SimpleNamespace as NS
 
 from unittest import mock
 
-from jarvis import (brain_choice, brain_port, brain_standby, day_summary, job_day, job_sources, phone_card_source, run_registry,
+from jarvis import (brain_choice, brain_menu, brain_port, brain_standby, day_summary, job_day, job_sources, phone_card_source, run_registry,
                     talk_card, talk_card_source, talk_card_store, talk_redact, talk_tg_wire, talk_tts, tts_engine, work_intake)
 from jarvis.core import AgentCore
 from jarvis.face import dictation, local_service, port, service_config, service_host, wire
@@ -24,6 +24,7 @@ from jarvis.registry import ToolRegistry
 from jarvis.work_ledger import RunState
 from tests import test_jarvis_ctl as ctl
 from tests.adversarial import each, narrow_stdout
+from tests.test_brain_menu import ROWS, catalog_file
 from tests.test_job_sources import deny_list
 from tests.test_work_clarify_dialog import REST
 from tests.test_work_plan import example
@@ -773,6 +774,72 @@ class PickRaceTest(unittest.TestCase):
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertTrue(seen)
         self.assertLessEqual(set(seen), {None, *picks})  # None: a read lost to the replace keeps the default
+
+
+class PickSaveTest(unittest.TestCase):
+    """BRAINPICK3A: _Pick.save judges the pair against the catalog of now; begin() loads with the same rows."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.catalog = catalog_file(self.root / "catalog.json", ROWS)
+        self.pick = service_host._Pick(self.root, self.catalog)
+        self.assertEqual(("opus", "max"), self.pick.save("opus", "max"))
+        self.before = brain_choice.path(self.root).read_bytes()
+
+    def assertRefused(self, reason, family, effort, pick=None):
+        self.assertEqual(brain_menu.Refused(reason), (pick or self.pick).save(family, effort))
+        self.assertEqual(self.before, brain_choice.path(self.root).read_bytes())
+
+    def test_neg_unknown_effort_for_family_refused(self):
+        self.assertRefused("bad_effort", "sonnet", "max")  # this catalog gives sonnet low, medium and high
+        self.assertRefused("bad_effort", "haiku", "low")  # and haiku no effort at all
+        self.assertEqual(("sonnet", "high"), self.pick.save("sonnet", "high"))
+
+    def test_neg_a_family_outside_the_menu_is_refused(self):
+        for family in ("opus-next", "gpt", "", None, 5, ["opus"]):
+            with self.subTest(family=family):
+                self.assertRefused("unknown_model", family, "low")
+        self.assertRefused("unknown_model", "opus", "max", service_host._Pick(self.root, self.root / "missing.json"))
+
+    def test_neg_a_failing_write_is_save_failed(self):
+        for error in (PermissionError("held"), OSError("full")):
+            with mock.patch.object(brain_choice.os, "replace", side_effect=error):
+                self.assertRefused("save_failed", "sonnet", "low")
+        self.assertEqual(("opus", "max"), self.pick.begin())
+
+    def test_an_empty_effort_is_the_default_of_the_cli(self):
+        self.assertEqual(("haiku", None), self.pick.save("haiku", ""))
+        self.assertEqual(("haiku", None), self.pick.begin())
+
+    def test_catalog_alias_choice_loads(self):
+        brain_choice.path(self.root).write_text('{"family": "opus-next", "effort": "high"}', encoding="utf-8")
+        self.assertEqual(("opus-next", "high"), self.pick.begin())
+        self.assertIsNone(service_host._Pick(self.root).begin())  # no catalog names it: the default stays
+
+    def test_a_turn_that_starts_during_a_save_reads_a_whole_pick(self):
+        """CK10: the window saves while turns start; with one lock no read is lost and no save fails."""
+        picks, saves, reads, stop = (("opus", "max"), ("sonnet", "low")), [], [], threading.Event()
+        start = threading.Barrier(3)
+
+        def save():
+            start.wait()
+            saves.extend(self.pick.save(*picks[i % 2]) for i in range(100))
+            stop.set()
+
+        def begin():
+            start.wait()
+            while not stop.is_set():
+                reads.append(self.pick.begin())
+        threads = [threading.Thread(target=save), *(threading.Thread(target=begin) for _ in range(2))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual([picks[i % 2] for i in range(100)], saves)
+        self.assertLessEqual(set(reads), set(picks))
 
 
 class BrainWireTest(unittest.TestCase):
@@ -2171,7 +2238,7 @@ class StaticTest(unittest.TestCase):
                 used[node.module] = used.get(node.module, set()) | {a.name for a in node.names}
         self.assertEqual(set(used), {"__future__", "argparse", "secrets", "signal", "sys", "threading", "time", "weakref",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face"})
-        self.assertEqual(used["jarvis"], {"app_version", "brain_choice", "brain_runtime", "brain_standby", "card_flow", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources",
+        self.assertEqual(used["jarvis"], {"app_version", "brain_choice", "brain_menu", "brain_runtime", "brain_standby", "card_flow", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources",
                                           "n6_sensors", "run_registry", "talk_card", "talk_card_source", "talk_card_store",
                                           "talk_attach_index", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine",
                                           "voice_decode", "work_queue", "work_supervisor", "work_usage"})

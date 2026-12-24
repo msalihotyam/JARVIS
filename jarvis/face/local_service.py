@@ -31,6 +31,7 @@ import jarvis.face.voice_cmd as voice_cmd
 import jarvis.owned_process as owned_process
 import jarvis.router_tr as router_tr
 import jarvis.talk_topics_src as talk_topics_src
+import jarvis.voice_job as voice_job
 from jarvis.brain_port import FAILURES, BrainPort, Failure, Reply
 from jarvis.brain_standby import BrainStandby
 from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE, PHONE_STATES,
@@ -561,7 +562,7 @@ class LocalService:
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
                  files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None, day_text=None,
-                 starts=None):
+                 starts=None, brain_choice=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -585,6 +586,7 @@ class LocalService:
         self._queued = set()  # TURNQUEUE1R: typed ids sent and not yet acked
         self._tz = tz  # E1LOCALWIRE1: wall time -> local offset in minutes; None: no turn is answered locally
         self._day_text = day_text  # AC9ASK1: wall -> the host's screened day summary; None: the question stays chat
+        self._brain_choice = brain_choice  # BRAINPICK3A: (family, effort) -> tuple saved, or a Refused; None: no catalog
         self._no_local = set()  # E1LOCALWIRE1: typed ids that go to the brain whatever they say, until acked
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._ends = {}  # FACECILA4C: device -> absolute entry end index of its paged window; absent = newest
@@ -835,6 +837,8 @@ class LocalService:
         if result.name in ("phone_approve_on", "phone_approve_off"):  # PHONETOGGLESW1: a phone is stopped before
             self._phone_approve = result.name == "phone_approve_on"  # send: net_server's list, port's local_only
             return result
+        if result.name == "brain_choice":
+            return self._choose_brain(result)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
 
     def _speak_request(self, command, device, shown):
@@ -1013,20 +1017,49 @@ class LocalService:
                 moved = False
             if not moved:
                 return self._refuse(Refusal("topic_switch_failed"))
-            if type(self._brain) is _PortBrain:
-                self._brain.drop_session()  # TOPICWIRE1: the old topic's session is never resumed
-            last = self._pane
-            shown = [dict(t, current=t.get("id") == command.topic_id) for t in items]
-            self._pane = dict(last or {}, topics=dict(topics, topics=shown))
-            vm = self._rebuild()
-            if type(vm) is not ViewModel:
-                self._pane = last
-            else:
-                self._ends.clear()  # FACECILA4C: a topic change returns every device to the newest
-            self._fed_at = _NEVER_FED  # the next worker wake re-reads the pane from the store
+            vm = self._topic_moved(command.topic_id)
         self._wake.set()
         self._draw(vm)
         return command
+
+    def _topic_moved(self, topic_id):
+        """Under _vlock, once the store has switched: the rebuilt view. topic_id None: no shown row is current."""
+        if type(self._brain) is _PortBrain:
+            self._brain.drop_session()  # TOPICWIRE1: the old topic's session is never resumed
+        last, topics = self._pane, self._view.topics
+        if topics:
+            shown = [dict(t, current=t.get("id") == topic_id) for t in topics.get("topics") or []]
+            self._pane = dict(last or {}, topics=dict(topics, topics=shown))
+        vm = self._rebuild()
+        if type(vm) is not ViewModel:
+            self._pane = last
+        else:
+            self._ends.clear()  # FACECILA4C: a topic change returns every device to the newest
+        self._fed_at = _NEVER_FED  # the next worker wake re-reads the pane from the store
+        return vm
+
+    def _topic_unlisted(self, command, kind):
+        """VOICEWIRE1: the answer names no listed topic. "yeni konu" opens it, "konu değiştir" never does;
+        None -> chat: a store that opens no topics, only marks, or a command word."""
+        opener = getattr(self._focus, "open", None)
+        if not callable(opener) or not _voice_words(command.text) or _is_command(command.text):
+            return None
+        if kind == "change":
+            return self._voice_say(command, _VOICE_NO_TOPIC)
+        title = talk_topics_src._text(command.text.strip())  # as the store writes it; it refuses an empty one itself
+        if title and not self._screened(title):
+            return self._voice_say(command, DORA_NOTE)
+        with self._vlock:
+            try:
+                opened = type(getattr(opener(command.text.strip()), "topic", None)) is str  # a Refused has none
+            except Exception:  # noqa: BLE001
+                opened = False
+            vm = self._topic_moved(None) if opened else None
+        if not opened:
+            return self._voice_say(command, _VOICE_NOT_OPENED)
+        self._wake.set()
+        self._draw(vm)
+        return self._voice_say(command, _VOICE_TOPIC)
 
     def _job_pane(self):
         """FACEJOBS1: JOBVIEW1 output for the jobs field; None without a source or when it cannot be read."""
@@ -1089,7 +1122,8 @@ class LocalService:
         return command
 
     def _voice(self, command, device):
-        """VOICECMD3: an L0 voice command acts only through _stop_job / _conveyor_control / _topic_open.
+        """VOICECMD3: an L0 voice command acts only through _stop_job / _conveyor_control / _topic_open /
+        _topic_unlisted, and VOICEWIRE1's confirmed start and correction through _list_work.
 
         One pending confirm per device; any later message clears it (the pop also makes a confirm run once).
         VOICECMD3RBFIX: one command at a time, judged on the jobs of now. None -> the text goes to the inbox.
@@ -1120,26 +1154,34 @@ class LocalService:
             if kind == "resume":  # D1: the conveyor's resume, never N6's PAUSE
                 done = self._conveyor_control(Command("conveyor_control", action="resume"), key, self._voice_shown(key))
                 return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_RESUMED)
+            if kind == "start":
+                return self._voice_say(command, _START_LISTED if self._list_work(pending[1]) else _VOICE_FAILED)
+            if kind == "fix" and getattr(self._feed, "state_dir", None) is None:
+                return self._voice_say(command, _VOICE_FAILED)  # nowhere to write it: the job is not stopped either
             pane = self._voice_jobs()
             if pane is None:  # unreadable: nothing is known about the job, so the question stays open
                 return self._voice_say(command, _VOICE_FAILED, pending, key)
-            item = next((i for i in pane.get("running", ())
-                         if type(i) is dict and i.get("id") == pending[1]), None)
+            found = [i for i in pane.get("running", ()) if type(i) is dict and i.get("id") == pending[1]]
+            item = found[0] if len(found) == 1 else None  # a repeated id names no one job
             if item is None or item.get("state") != _RUNNING_LABEL or item.get("stoppable") is not True:
-                return self._voice_say(command, _VOICE_GONE)  # finished, stop_failed or unknown: never (re)stopped
+                # finished, stop_failed or unknown: never (re)stopped
+                return self._voice_say(command, _VOICE_GONE if kind == "cancel" else _FIX_LOST)
             done = self._stop_job(Command("stop_job", job_id=pending[1]), {"running": [item]})  # the row judged above
+            if kind == "fix":
+                return self._voice_say(command, self._fix_stopped(done, *pending[1:]))
             return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_STOPPED)
-        if pending == ("topic",):
+        if pending in (("topic",), ("change",)):
             with self._vlock:
                 items = (self._view.topics or {}).get("topics") or []
             hits = [t for t in items if type(t) is dict and type(t.get("title")) is str
                     and _voice_words(t["title"]) == said]
-            if not hits:  # a fresh title has no producer (VOICECMD3 W3): chat, never judged as a command
-                return None
+            if not hits:
+                return self._topic_unlisted(command, pending[0])
             if len(hits) > 1 or not said:  # equal in that form, or marks only: the exact spelling decides
                 hits = [t for t in hits if t["title"].strip() == command.text.strip()]
                 if len(hits) != 1:
-                    return self._voice_say(command, voice_cmd.ASK_TOPIC.text, ("topic",), key)
+                    ask = voice_cmd.ASK_TOPIC if pending == ("topic",) else voice_cmd.ASK_CHANGE
+                    return self._voice_say(command, ask.text, pending, key)
             done = self._topic_open(Command("topic_open", topic_id=hits[0].get("id")))
             return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_TOPIC)
         try:
@@ -1161,12 +1203,22 @@ class LocalService:
             if inner == voice_cmd.ConveyorControl("resume"):
                 return self._voice_say(command, _VOICE_ASK_RESUME, ("resume",), key)
             return None
-        if action == voice_cmd.ASK_TOPIC:
-            return self._voice_say(command, action.text, ("topic",), key)
-        if type(action) in (voice_cmd.Ask, voice_cmd.StatusText):
+        if type(action) is voice_cmd.Ask:
+            return self._voice_say(command, action.text, _VOICE_ASKS.get(action), key)
+        if type(action) is voice_cmd.StatusText:
             return self._voice_say(command, action.text)
         if type(action) is voice_cmd.DaySummary and self._day_text is not None:
             return self._voice_say(command, self._day_answer())
+        if action is None and pending is not None:  # a command word is never the answer to these questions
+            if pending[0] == "start_text":
+                return self._start_ask(command, key)
+            if pending[0] == "fix_text":
+                done = self._fix_target(command, _FIX_PREFIX + command.text, key, "fix_which", self._fix_ask)
+                return self._voice_say(command, _FIX_NO_JOB) if done is None else done
+            if pending[0] == "fix_which":
+                hits = [job for title, job in pending[2] if title == said]
+                if len(hits) == 1:
+                    return self._fix_ask(command, hits[0], pending[1], key)
         return None  # TopicOpen (no title here), chat, DaySummary without a source: the inbox as today
 
     def _day_answer(self):
@@ -1177,6 +1229,48 @@ class LocalService:
             return _VOICE_FAILED
         return text if type(text) is str and text.strip() else _VOICE_FAILED
 
+    def _start_ask(self, command, key):
+        """VOICEWIRE1: show the new work as it would be written; only the confirm writes it."""
+        got = voice_job.start(_clean_text(command.text))  # as the pane shows it: one form for all
+        if type(got) is not voice_job.Proposal:
+            return self._voice_say(command, _VOICE_BAD_TEXT)
+        if not self._screened(got.text):  # a turn's rule holds here too
+            return self._voice_say(command, DORA_NOTE)
+        return self._voice_say(command, _START_ASK.format(got.text), ("start", got.text), key)
+
+    def _fix_ask(self, command, job, text, key):
+        """VOICEWIRE1: show the job and its correction; only the confirm stops and writes."""
+        got = voice_job.correct(job, _clean_text(text))  # one form, as in _start_ask
+        if type(got) is not voice_job.Proposal:  # no proposal, no yes to give
+            lost = getattr(got, "reason", None) == "no running job"  # running, but nothing can stop it
+            return self._voice_say(command, _FIX_LOST if lost else _VOICE_BAD_TEXT)
+        # as it is shown and written, but without our own job id: its digits can look like a private number
+        if not self._screened(got.text):
+            return self._voice_say(command, DORA_NOTE)
+        # the row carries the id, the only link to the stopped job; a row that does not fit is refused, never cut
+        row = voice_job.start(f"Düzeltme ({got.job_id}): {got.text}")
+        if type(row) is not voice_job.Proposal:
+            return self._voice_say(command, _VOICE_BAD_TEXT)
+        name = _clean_text(job.title, MAX_LABEL_CHARS, newlines=False)
+        return self._voice_say(command, _FIX_CONFIRM.format(name, row.text), ("fix", got.job_id, row.text), key)
+
+    def _fix_stopped(self, done, job_id, text):
+        """After the confirmed stop: write the correction only when the job of now is stopping or stopped."""
+        pane = (self._voice_jobs() if type(done) is not Refusal else None) or {}
+        states = [i.get("state") for part in ("running", "done") for i in pane.get(part, ())
+                  if type(i) is dict and i.get("id") == job_id]
+        if len(states) != 1 or _VOICE_STATE.get(states[0]) not in ("stopping", "stopped"):
+            return _FIX_NOT_STOPPED
+        return _FIX_LISTED if self._list_work(text) else _FIX_NOT_LISTED
+
+    def _list_work(self, text):
+        """Write one Kalanlar row; False when it was refused. add() answers a feed without a folder too."""
+        now = self._wall() if callable(self._wall) else None
+        if isinstance(face_proposals.add(getattr(self._feed, "state_dir", None), text, now), face_proposals.Refused):
+            return False
+        self._remaining_redraw(self._feed)
+        return True
+
     def _correction(self, command, key, pending):
         """AC3WIRE1, under _voice_lock: the receipt of a correction for a running work run, or None (judge on).
 
@@ -1184,14 +1278,19 @@ class LocalService:
         nothing. It is only queued here: correct() may wait for the inbox lock, and a send never does.
         """
         if pending is not None and pending[0] == "correct":
-            hits = [job_id for title, job_id in pending[2] if title == _voice_words(command.text)]
+            hits = [job for title, job in pending[2] if title == _voice_words(command.text)]
             if len(hits) == 1:
                 return self._queue_fix(command, hits[0], pending[1])
+        return self._fix_target(command, command.text, key, "correct", self._queue_fix)
+
+    def _fix_target(self, command, text, key, which, one):
+        """The one rule for which job a correction means, typed or spoken: one(command, job, text, key) for a single
+        target, the question (pending kind `which`) for several, None when the text corrects no running job."""
         try:
             jobs = self._jobs.jobs()
         except Exception:  # noqa: BLE001 - decide refuses None for a correction only; other text stays a turn
             jobs = None
-        got = correction_target.decide(command.text, jobs)
+        got = correction_target.decide(text, jobs)
         if type(got) is not correction_target.Decision:
             if got.reason == "bad correction":
                 return self._refuse(Refusal("bad correction"))
@@ -1201,10 +1300,10 @@ class LocalService:
         if not self._screened(got.text):  # the run's worker does not screen it: a turn's rule holds here
             return self._voice_say(command, DORA_NOTE)
         if got.action is correction_target.Action.ATTACH:
-            return self._queue_fix(command, got.jobs[0].id, got.text)
+            return one(command, got.jobs[0], got.text, key)
         names = [_clean_text(job.title, MAX_LABEL_CHARS, newlines=False) for job in got.jobs]
-        asked = tuple((_voice_words(name), job.id) for name, job in zip(names, got.jobs))
-        return self._voice_say(command, _FIX_ASK.format(", ".join(names)), ("correct", got.text, asked), key)
+        asked = tuple((_voice_words(name), job) for name, job in zip(names, got.jobs))
+        return self._voice_say(command, _FIX_ASK.format(", ".join(names)), (which, got.text, asked), key)
 
     def _screened(self, text):
         """The brain's own check of a typed turn (a brain without one: True); a raising check is False."""
@@ -1214,10 +1313,10 @@ class LocalService:
         except Exception:  # noqa: BLE001
             return False
 
-    def _queue_fix(self, command, job_id, text):
+    def _queue_fix(self, command, job, text, key=None):
         self._fix_n += 1
         try:
-            self._fixes.put_nowait((job_id, f"{self._boot}-c{self._fix_n:09d}", text))
+            self._fixes.put_nowait((job.id, f"{self._boot}-c{self._fix_n:09d}", text))
         except queue.Full:
             return self._refuse(Refusal("busy"))
         return self._voice_say(command, _FIX_SENDING)
@@ -1273,7 +1372,7 @@ class LocalService:
         return mine if type(mine) is ViewModel else self._view
 
     def _voice_say(self, command, text, pending=None, key=None):
-        """One system row (only _FIX_ASK and the day text name jobs); the receipt has no turn, so no window waits."""
+        """One system row (only _FIX_ASK, _FIX_CONFIRM and the day text name jobs); the receipt has no turn, so no window waits."""
         with self._send_lock:  # ends a reading as an accepted text does, also when its last chunk is synthesized
             self._barge()
         self._say_row(text, pending, key)
@@ -1499,6 +1598,19 @@ class LocalService:
         self._count("refusals")
         return refusal
 
+    def _choose_brain(self, command):
+        """BRAINPICK3A: save the brain pick for the next turn; the view does not change, the file is the only effect.
+
+        This PC only: net_server judges the origin (REMOTE_COMMANDS, then port.validate). No device check here: this
+        PC's own window sends its paired id over loopback, which looks like any other id to this service."""
+        if self._brain_choice is None:
+            return self._refuse(Refusal("not_available"))
+        try:
+            got = self._brain_choice(command.family, command.effort)
+            return command if type(got) is tuple else self._refuse(Refusal(got.reason))
+        except Exception:  # noqa: BLE001 - a raising saver never reaches the window
+            return self._refuse(Refusal("save_failed"))
+
     def _remaining_edit(self, command):
         """REMAININGADD1: a view-class edit of remaining.json; the pane refreshes at once.
 
@@ -1518,6 +1630,10 @@ class LocalService:
             got = face_proposals.remove(feed.state_dir, command.item_id, now)
         if isinstance(got, face_proposals.Refused):
             return self._refuse(Refusal(got.reason))
+        self._remaining_redraw(feed)
+        return command
+
+    def _remaining_redraw(self, feed):
         try:
             feed.reload_remaining()
             snap = feed.snapshot()
@@ -1528,7 +1644,6 @@ class LocalService:
                 self._draw(vm)
         except Exception:
             pass  # the next feed poll redraws the pane
-        return command
 
     def _count(self, name, exc=None):
         with self._count_lock:  # senders and the worker both count
@@ -1753,7 +1868,10 @@ class LocalService:
 
 
 # VOICECMD3: fixed reply lines; the confirm words; pane label -> registry state for voice_cmd
-_VOICE_CONFIRMS = {"evet durdur": "cancel", "evet devam": "resume"}
+_VOICE_CONFIRMS = {"evet durdur": "cancel", "evet devam": "resume",
+                   "evet yaz": "start", "evet düzelt": "fix", "evet duzelt": "fix"}  # VOICEWIRE1
+_VOICE_ASKS = {voice_cmd.ASK_TOPIC: ("topic",), voice_cmd.ASK_CHANGE: ("change",),  # question -> what its answer is
+               voice_cmd.ASK_START: ("start_text",), voice_cmd.ASK_CORRECT: ("fix_text",)}
 _VOICE_STATE = {label: state for state, label in jobs_view._STATE_TEXT.items()}  # pane label -> registry state
 _RUNNING_LABEL = voice_cmd._STATE_TEXT["running"]
 _CARD_ROWS = 20  # AC2WIRE1: plan cards kept on the screen; memory-only like the voice rows
@@ -1768,6 +1886,18 @@ _VOICE_PAUSED = "Konveyöre duraklatma isteği gönderildi."
 _VOICE_RESUMED = "Konveyöre devam isteği gönderildi."
 _VOICE_TOPIC = "Konu açıldı."
 _VOICE_FAILED = "Bu komutu şu an uygulayamadım."
+_VOICE_NO_TOPIC = "Listede bu adla bir konu yok; konu değişmedi. Yeni bir konu için: yeni konu"  # VOICEWIRE1
+_VOICE_NOT_OPENED = "Bu adla konu açılamadı; konu değişmedi."
+_VOICE_BAD_TEXT = f"Metin boş, okunamıyor ya da {voice_job.MAX_TEXT} karakterlik satıra sığmıyor; hiçbir şey yapılmadı."
+_START_ASK = "Yeni iş olarak anladığım: {}. Kalanlar'a yazayım mı? Onay için: evet yaz"
+_START_LISTED = "Yeni iş Kalanlar'a yazıldı; başlatılmadı."
+_FIX_PREFIX = "düzelt: "  # correction_target's own opening: a spoken correction gets the typed rule and limit
+_FIX_CONFIRM = "{} durdurulacak ve Kalanlar'a şu yazılacak: {}. Onay için: evet düzelt"
+_FIX_NO_JOB = "Düzeltilecek çalışan bir iş yok; hiçbir şey yapılmadı."
+_FIX_LOST = "O iş artık durdurulamaz; hiçbir şey durdurulmadı ve yazılmadı."
+_FIX_NOT_STOPPED = "İşin durduğu doğrulanamadı; düzeltme yazılmadı."
+_FIX_LISTED = "Durdurma isteği gönderildi; düzeltme Kalanlar'a yazıldı."
+_FIX_NOT_LISTED = "Durdurma isteği gönderildi ama düzeltme Kalanlar'a yazılamadı."
 _FIX_SENDING = "Düzeltme çalışan işe iletiliyor."  # AC3WIRE1
 _FIX_STORED = "Düzeltme işin kutusuna yazıldı; iş bir sonraki görevinde okur."
 _FIX_GONE = "O iş artık düzeltme almıyor; düzeltme iletilmedi."
@@ -1785,6 +1915,14 @@ def _voice_key(device):
 def _voice_words(text):
     """What was said or a listed topic title, in the one form both are compared in."""
     return " ".join(text.casefold().split()).rstrip(" .!?")
+
+
+def _is_command(text):
+    """Whether these words are a voice command by themselves; what cannot be judged counts as one."""
+    try:
+        return voice_cmd.decide(router_tr.route(text), {}) is not None
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _voice_row(item):

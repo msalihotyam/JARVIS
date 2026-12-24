@@ -75,6 +75,7 @@ LOCAL_SERVICE_IMPORTS = {"jarvis.face.voice_cmd", "jarvis.router_tr", "__future_
                          "jarvis.brain_port", "jarvis.brain_standby", "jarvis.face.port", "jarvis.talk_boundary", "jarvis.talk_core",
                          # FACEPANEHOOK1 pane feed: board file, topics and remaining doc through pane_feed.
                          "jarvis.face.board_src", "jarvis.face.pane_feed", "jarvis.talk_topics_src", "jarvis.talk_focus",
+                         "jarvis.voice_job",  # VOICEWIRE1: pure rows for a spoken start or correction, no I/O
                          # SPEAKBLOB0 in-memory per-device outbox for the local window's in-process fetch.
                          "jarvis.face.outbox", "jarvis.face.jobs_view", "jarvis.job_registry", "jarvis.conv_request",
                          "jarvis.owned_process",  # AC2WIRE1: start_owned, the one child start
@@ -151,7 +152,7 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
                         "secrets": {"secrets"}, "weakref": {"weakref"},  # AC2WIRE1
                         "dataclasses": {"dataclass"}, "pathlib": {"Path"},
-                        "jarvis": {"app_version", "brain_choice", "brain_runtime", "brain_standby", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources", "run_registry", "talk_attach_index", "talk_boundary", "talk_tg_in",
+                        "jarvis": {"app_version", "brain_choice", "brain_menu", "brain_runtime", "brain_standby", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources", "run_registry", "talk_attach_index", "talk_boundary", "talk_tg_in",
                                    "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine", "voice_decode",
                                    "card_flow", "n6_sensors", "work_queue", "work_supervisor", "work_usage",  # AC2WIRE1
                                    "talk_card", "talk_card_source", "talk_card_store"},  # AC2WIRE1RL

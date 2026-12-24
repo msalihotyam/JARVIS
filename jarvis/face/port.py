@@ -231,6 +231,7 @@ COMMANDS = {
     "remaining_start": ("item_id",),  # AC2VIEW1: Başlat, this PC only; never in net_server.REMOTE_COMMANDS
     "phone_approve_on": (),  # PHONETOGGLESW1: the phone-approve switch, this PC only; never in REMOTE_COMMANDS
     "phone_approve_off": (),
+    "brain_choice": ("family", "effort"),  # BRAINPICK3A: "" effort = the CLI's own default; this PC only, as above
 }
 _TOPIC_CHARS = _ID_CHARS | {":"}
 MAX_TOPIC_ID_CHARS = 64
@@ -352,10 +353,12 @@ class ViewModel(_Record):
 class Command(_Record):
     __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id", "topic_id",
                  "attachment_id", "job_id", "action", "slice", "n", "proposal_id", "item_id",
-                 "index", "job")
+                 "index", "job",
+                 "family", "effort")
     _defaults = {**dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id")),
                  "topic_id": "", "attachment_id": "", "job_id": "", "action": "", "slice": "", "n": None, "proposal_id": "", "item_id": "",
-                 "index": None, "job": ""}
+                 "index": None, "job": "",
+                 "family": "", "effort": ""}
 
 
 def clean(value, limit=MAX_TEXT_CHARS, newlines=True):
@@ -617,7 +620,7 @@ def _command(command, view, origin):
     name = command.get("name")
     if type(name) is not str or name not in COMMANDS:
         return Refusal("unknown command")
-    if name in ("pair_code", "remaining_start", "phone_approve_on", "phone_approve_off") and origin == "remote":
+    if name in ("pair_code", "remaining_start", "phone_approve_on", "phone_approve_off", "brain_choice") and origin == "remote":
         return Refusal("local_only")
     if view is not None and name not in ("resize", "pair_code"):
         if type(view) is not ViewModel or not _known(view.link, ("ok",)):

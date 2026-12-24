@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import dora_screen
+from jarvis import dora_screen, talk_topics
 from jarvis.brain_port import BrainPort, Counters, Failure, Reply
 from jarvis.face import pane_feed, pane_values, wire
 from jarvis import conv_request
@@ -2067,6 +2067,569 @@ class StartCommandTests(Case):
         said = self.say(svc, "durum")
         self.assertIn("1 iş sırada", said)
         self.assertNotIn("sürüyor", said)
+
+
+class StopJobs(WorkJobs):
+    """VOICEWIRE1: work runs whose stop() moves the row to `after`; None raises, "running" leaves it as it is."""
+
+    def __init__(self, *rows, after="stopped", kind="work_run"):
+        super().__init__(*rows)
+        self.after, self.kind = after, kind
+
+    def jobs(self):
+        return [dataclasses.replace(job, kind=self.kind, ended=None if job.state == "stopping" else job.ended)
+                for job in super().jobs()]
+
+    def stop(self, job_id):
+        got = super().stop(job_id)
+        if self.after is None:
+            raise RuntimeError("stop")
+        self.rows[:] = [(i, t, self.after if i == job_id else st, sp) for i, t, st, sp in self.rows]
+        return got
+
+
+class ListFeed(FakeFeed):
+    """A pane feed with a real remaining.json in its own temp folder."""
+
+    def __init__(self, root, store=None):
+        super().__init__(None)
+        self.store = store
+        self.state_dir, self.reloads = Path(root).resolve() / "talk" / "state", 0
+        self.state_dir.mkdir(parents=True)
+
+    def snapshot(self):
+        self.calls += 1
+        now = self.store.focus.topic if self.store else ""
+        rows = [{"id": i, "title": t, "current": t == now} for i, t in zip(IDS, TITLES)] if self.store else []
+        return {"board": VOICE_BOARD, "remaining": None, "topics": pane_values.topics({"group": "g", "topics": rows})}
+
+    def reload_remaining(self):
+        self.reloads += 1
+
+    def listed(self):
+        got = ls.face_proposals.talk_remaining.read_rows(self.state_dir)
+        return [row["work"] for row in got[1]] if type(got) is tuple else []
+
+
+class OpenStore(Store):
+    """A store that can open a topic, as talk_topics.TopicStore does."""
+
+    def __init__(self, mode="switch"):
+        super().__init__(mode)
+        self.opened = []
+
+    def open(self, title):
+        self.opened.append(title)
+        if self.mode == "raise":
+            raise RuntimeError(title)
+        if self.mode == "refuse":
+            return SimpleNamespace(reason="too_many_topics")
+        self.focus = Focus(self.focus.project, title)
+        return self.focus
+
+
+GIZLI = ("gizli rapor", "gizli   rapor", "giz\u200bli rapor", "gizli \u2060 rapor", "çok gizli\u202e rapor",
+         "gizli\u00a0rapor", "giz\u3164li rapor", "gizli\ufe0f rapor")
+UNSEEN = ("\u200b", "\u202e", "\u2066\u200d", "\u3164\u00a0")  # a body of invisible characters only
+
+
+class VoiceWireTests(Case):
+    """VOICEWIRE1: a spoken start, correction and topic; nothing is written or stopped before its own yes."""
+
+    say, chat = VoiceCmdTests.say, VoiceCmdTests.chat
+
+    def wired(self, *rows, after="stopped", kind="work_run", feed=None, screen=None, **kw):
+        self.brain, self.jobs = Brain(), StopJobs(*rows, after=after, kind=kind)
+        self.feed = feed or ListFeed(self.tmp())
+        if screen is not None:
+            self.brain.screen = screen
+        svc = self.service(self.brain, feed=self.feed, feed_clock=lambda: 0.0, wall=lambda: VOICE_NOW,
+                           jobs=self.jobs, **kw)
+        self.assertTrue(until(lambda: svc.feed_counters()["changes"] + svc.feed_counters()["failures"] >= 1))
+        return svc
+
+    def nothing_done(self, svc):
+        self.assertEqual((self.jobs.stops, self.feed.listed(), svc._voice_pending), ([], [], {}))
+
+    def asked_fix(self, svc, words="başlığı kısalt", name="Rapor", job="j1"):
+        self.assertEqual(self.say(svc, "işi düzelt"), vc.ASK_CORRECT.text)
+        self.assertEqual(self.say(svc, words), ls._FIX_CONFIRM.format(name, f"Düzeltme ({job}): {words}"))
+        self.assertEqual((self.jobs.stops, self.feed.listed()), ([], []))
+
+    # start
+
+    def test_start_without_confirm_adds_nothing(self):
+        svc = self.wired(ONE)
+        self.assertEqual(self.say(svc, "yeni iş başlat"), vc.ASK_START.text)
+        self.assertEqual(self.say(svc, "raporu yaz"), ls._START_ASK.format("raporu yaz"))
+        self.chat(svc, "evet")  # not the confirm words, and it clears the question
+        self.chat(svc, "evet yaz")  # so these are plain words now
+        for other in ("evet durdur", "evet devam", "evet düzelt"):
+            self.say(svc, "yeni iş başlat")
+            self.say(svc, "raporu yaz")
+            self.assertEqual(self.say(svc, other), ls._VOICE_NO_PENDING, other)
+        self.nothing_done(svc)
+
+    def test_confirmed_start_lands_in_kalanlar(self):
+        svc = self.wired(ONE)
+        self.say(svc, "yeni iş başlat")
+        self.say(svc, "  raporu   yaz ")
+        self.assertEqual(self.say(svc, "Evet yaz."), ls._START_LISTED)
+        self.assertEqual((self.feed.listed(), self.feed.reloads), (["raporu yaz"], 1))
+        self.assertEqual((self.jobs.stops, self.brain.asked), ([], []))  # listed, not started
+        self.chat(svc, "evet yaz")  # one yes, one row
+        self.assertEqual(self.feed.listed(), ["raporu yaz"])
+
+    def test_start_text_that_does_not_fit_is_refused(self):
+        svc = self.wired()
+        for bad in ("a" * 161, "   ", "\u202e", "\u200b", "\x00"):
+            self.assertEqual(self.say(svc, "yeni iş başlat"), vc.ASK_START.text)
+            got = svc.send(text(bad))
+            self.assertIsNone(getattr(got, "entry_id", None), ascii(bad))
+            self.assertNotIn("start", [p[0] for p in svc._voice_pending.values()], ascii(bad))
+            svc._voice_pending.clear()
+        self.say(svc, "yeni iş başlat")
+        self.assertEqual(self.say(svc, "a" * 161), ls._VOICE_BAD_TEXT)
+        self.say(svc, "yeni iş başlat")
+        self.assertEqual(self.say(svc, "ş" * 160), ls._START_ASK.format("ş" * 160))
+        self.assertEqual(self.say(svc, "evet yaz"), ls._START_LISTED)
+        self.say(svc, "yeni iş başlat")
+        self.assertEqual(self.say(svc, "a\u200b b\x00c"), ls._START_ASK.format("a bc"))  # shown as it will be written
+        self.assertEqual(self.say(svc, "evet yaz"), ls._START_LISTED)
+        self.assertEqual(self.feed.listed(), ["ş" * 160, "a bc"])
+
+    def test_a_command_said_to_an_open_question_is_not_its_text(self):
+        self.assertEqual(vc.decide(ls.router_tr.route("günün özeti"), {}), vc.DaySummary())
+        for ask in ("yeni iş başlat", "işi düzelt"):
+            svc = self.wired(ONE)
+            self.say(svc, ask)
+            self.chat(svc, "günün özeti")  # the day summary as today, no yes to it is offered
+            self.nothing_done(svc)
+
+    def test_start_text_the_screen_refuses_is_not_offered(self):
+        svc = self.wired(screen=lambda words: "gizli" not in words)
+        self.say(svc, "yeni iş başlat")
+        self.assertEqual(self.say(svc, "gizli rapor"), ls.DORA_NOTE)
+        self.nothing_done(svc)
+
+    def test_a_start_that_cannot_be_listed_says_so(self):
+        svc = self.wired(feed=ListFeed(self.tmp()))
+        for n in range(20):
+            ls.face_proposals.add(self.feed.state_dir, f"iş {n}", VOICE_NOW)
+        full = self.feed.listed()
+        self.say(svc, "yeni iş başlat")
+        self.say(svc, "bir fazla")
+        self.assertEqual(self.say(svc, "evet yaz"), ls._VOICE_FAILED)
+        self.assertEqual((len(full), self.feed.listed()), (20, full))
+        self.feed.state_dir = None
+        self.say(svc, "yeni iş başlat")
+        self.say(svc, "bir fazla")
+        self.assertEqual(self.say(svc, "evet yaz"), ls._VOICE_FAILED)
+
+    def test_a_command_is_never_the_text_that_was_asked_for(self):
+        svc = self.wired(ONE)
+        for ask in ("yeni iş başlat", "işi düzelt"):
+            self.say(svc, ask)
+            self.assertEqual(self.say(svc, "yeni konu"), vc.ASK_TOPIC.text, ask)
+            svc._voice_pending.clear()
+        self.nothing_done(svc)
+
+    def test_only_the_asked_device_can_confirm(self):
+        svc = self.wired(ONE)
+        self.say(svc, "yeni iş başlat", VOICE_REMOTE)
+        self.say(svc, "raporu yaz", VOICE_REMOTE)
+        self.chat(svc, "evet yaz")  # the local window was asked nothing
+        self.assertEqual(self.feed.listed(), [])
+        self.assertEqual(self.say(svc, "evet yaz", VOICE_REMOTE), ls._START_LISTED)
+        self.assertEqual(self.feed.listed(), ["raporu yaz"])
+
+    # correct
+
+    def test_correct_without_confirm_neither_stops_nor_adds(self):
+        svc = self.wired(ONE)
+        self.asked_fix(svc)
+        self.chat(svc, "evet")
+        self.chat(svc, "evet düzelt")
+        for other in ("evet durdur", "evet devam", "evet yaz"):
+            self.asked_fix(svc)
+            self.assertEqual(self.say(svc, other), ls._VOICE_NO_PENDING, other)
+        self.nothing_done(svc)
+
+    def test_failed_stop_adds_no_correction(self):
+        for after in (None, "running", "stop_failed", "done"):
+            with self.subTest(after=after):
+                svc = self.wired(ONE, after=after)
+                self.asked_fix(svc)
+                self.assertEqual(self.say(svc, "evet düzelt"), ls._FIX_NOT_STOPPED)
+                self.assertEqual((self.jobs.stops, self.feed.listed()), (["j1"], []))
+        svc = self.wired(ONE)
+        self.asked_fix(svc)
+        self.jobs.rows[:] = [("j1", "Rapor", "running", True)]
+        with mock.patch.object(svc, "_stop_job", side_effect=lambda *_a, **_k: (
+                self.jobs.rows.__setitem__(0, ("j1", "Rapor", "stopped", True)), Refusal("no"))[1]):
+            self.assertEqual(self.say(svc, "evet düzelt"), ls._FIX_NOT_STOPPED)  # a refused stop is no stop of ours
+        self.assertEqual(self.feed.listed(), [])
+
+    def test_confirmed_correction_stops_first_and_lists_the_job_id(self):
+        for after, words in (("stopped", "evet düzelt"), ("stopping", "Evet duzelt.")):
+            with self.subTest(after=after):
+                svc = self.wired(ONE, after=after)
+                self.asked_fix(svc)
+                self.assertEqual(self.say(svc, words), ls._FIX_LISTED)
+                self.assertEqual((self.jobs.stops, self.feed.listed()), (["j1"], ["Düzeltme (j1): başlığı kısalt"]))
+                self.assertEqual(self.brain.asked, [])
+                self.chat(svc, words)  # one yes, one stop, one row
+                self.assertEqual((len(self.jobs.stops), len(self.feed.listed())), (1, 1))
+
+    def test_correction_without_a_place_to_write_stops_nothing(self):
+        svc = self.wired(ONE)
+        self.asked_fix(svc)
+        folder, self.feed.state_dir = self.feed.state_dir, None
+        self.assertEqual(self.say(svc, "evet düzelt"), ls._VOICE_FAILED)
+        self.feed.state_dir = folder
+        self.nothing_done(svc)
+
+    def test_correction_refused_by_the_list_says_the_job_was_stopped(self):
+        svc = self.wired(ONE)
+        for n in range(20):
+            ls.face_proposals.add(self.feed.state_dir, f"iş {n}", VOICE_NOW)
+        self.say(svc, "işi düzelt")
+        self.say(svc, "kısalt")
+        self.assertEqual(self.say(svc, "evet düzelt"), ls._FIX_NOT_LISTED)
+        self.assertEqual((self.jobs.stops, len(self.feed.listed())), (["j1"], 20))
+
+    def test_only_a_running_work_run_is_corrected(self):
+        for kind in ("speech", "dictation", "brain_turn"):
+            svc = self.wired(ONE, kind=kind)
+            self.say(svc, "işi düzelt")
+            self.assertEqual(self.say(svc, "kısalt"), ls._FIX_NO_JOB, kind)
+            self.nothing_done(svc)
+        svc = self.wired(("j1", "Rapor", "done", True))
+        self.say(svc, "işi düzelt")
+        self.assertEqual(self.say(svc, "kısalt"), ls._FIX_NO_JOB)
+        svc = self.wired(("j1", "Rapor", "running", False))
+        self.say(svc, "işi düzelt")
+        self.assertEqual(self.say(svc, "kısalt"), ls._FIX_LOST)
+        self.nothing_done(svc)
+
+    def test_a_correction_row_that_does_not_fit_is_refused_not_cut(self):
+        svc = self.wired(ONE)
+        room = 160 - len("Düzeltme (j1): ")
+        self.say(svc, "işi düzelt")
+        self.assertEqual(self.say(svc, "a" * (room + 1)), ls._VOICE_BAD_TEXT)
+        self.nothing_done(svc)
+        self.asked_fix(svc, "a" * room)
+        self.assertEqual(self.say(svc, "evet düzelt"), ls._FIX_LISTED)
+        self.assertEqual(self.feed.listed(), ["Düzeltme (j1): " + "a" * room])
+
+    def test_a_correction_the_screen_refuses_is_not_offered(self):
+        svc = self.wired(ONE, screen=lambda words: "gizli" not in words)
+        self.say(svc, "işi düzelt")
+        self.assertEqual(self.say(svc, "gizli rapor"), ls.DORA_NOTE)
+        self.nothing_done(svc)
+
+    def test_two_jobs_ask_which_one_and_the_name_answers(self):
+        svc = self.wired(*TWO)
+        ask = ls._FIX_ASK.format("Rapor, Tablo")
+        self.say(svc, "işi düzelt")
+        self.assertEqual(self.say(svc, "kısalt"), ask)
+        self.chat(svc, "ikisi de")  # no job has that name
+        self.nothing_done(svc)
+        self.say(svc, "işi düzelt")
+        self.assertEqual(self.say(svc, "kısalt"), ask)
+        self.assertEqual(self.say(svc, "Tablo"), ls._FIX_CONFIRM.format("Tablo", "Düzeltme (j2): kısalt"))
+        self.assertEqual(self.say(svc, "evet düzelt"), ls._FIX_LISTED)
+        self.assertEqual((self.jobs.stops, self.feed.listed()), (["j2"], ["Düzeltme (j2): kısalt"]))
+
+    def test_two_jobs_with_one_name_are_never_guessed(self):
+        svc = self.wired(ONE, ("j2", "Rapor", "running", True))
+        self.say(svc, "işi düzelt")
+        self.say(svc, "kısalt")
+        self.chat(svc, "Rapor")
+        self.nothing_done(svc)
+
+    def test_a_job_that_is_gone_or_repeated_at_the_yes_is_not_stopped(self):
+        running = {"id": "j1", "state": "çalışıyor", "stoppable": True}
+        for words, asked, lost in (("evet düzelt", None, ls._FIX_LOST), ("evet durdur", "iptal", ls._VOICE_GONE)):
+            for case in ("gone", "ended", "repeated"):
+                with self.subTest(words=words, case=case):
+                    svc = self.wired(ONE)
+                    self.say(svc, asked) if asked else self.asked_fix(svc)
+                    if case == "gone":
+                        self.jobs.rows.clear()
+                    elif case == "ended":
+                        self.jobs.rows[:] = [("j1", "Rapor", "done", True)]
+                    real = svc._voice_jobs()
+                    pane = dict(real, running=[*real["running"], *real["running"]]) if case == "repeated" else real
+                    self.assertTrue(case != "repeated" or pane["running"][0]["id"] == running["id"])
+                    with mock.patch.object(svc, "_voice_jobs", return_value=pane):
+                        self.assertEqual(self.say(svc, words), lost)
+                    self.nothing_done(svc)
+
+    def test_a_job_repeated_after_the_stop_adds_nothing(self):
+        svc = self.wired(ONE)
+        self.asked_fix(svc)
+        real, seen = svc._voice_jobs, []
+
+        def jobs():
+            pane = real()
+            seen.append(pane)
+            return pane if len(seen) == 1 else dict(pane, done=[*pane["done"], *pane["done"]])
+        with mock.patch.object(svc, "_voice_jobs", side_effect=jobs):
+            self.assertEqual(self.say(svc, "evet düzelt"), ls._FIX_NOT_STOPPED)
+        self.assertEqual((len(seen), self.jobs.stops, self.feed.listed()), (2, ["j1"], []))
+
+    def test_unreadable_jobs_stop_nothing_and_keep_the_question(self):
+        svc = self.wired(ONE)
+        self.asked_fix(svc)
+        with mock.patch.object(svc, "_voice_jobs", return_value=None):
+            self.assertEqual(self.say(svc, "evet düzelt"), ls._VOICE_FAILED)
+        self.assertEqual((self.jobs.stops, self.feed.listed()), ([], []))
+        self.assertEqual(self.say(svc, "evet düzelt"), ls._FIX_LISTED)
+
+    def test_two_yes_at_once_stop_and_list_once(self):
+        svc = self.wired(ONE)
+        self.asked_fix(svc)
+        start, got, errors = threading.Barrier(2), [], []
+
+        def confirm():
+            try:
+                start.wait(30)
+                got.append(svc.send(text("evet düzelt")))
+            except Exception as error:  # noqa: BLE001 - a thread's failure must fail the test
+                errors.append(error)
+        threads = [threading.Thread(target=confirm) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual((errors, len(got)), ([], 2))
+        self.assertEqual((self.jobs.stops, self.feed.listed()), (["j1"], ["Düzeltme (j1): başlığı kısalt"]))
+
+    # topics
+
+    def topical(self, mode="switch", store=None):
+        store = store or OpenStore(mode)
+        svc = self.wired(ONE, feed=ListFeed(self.tmp(), store), focus=store)
+        self.assertTrue(until(lambda: len((svc.view().topics or {}).get("topics", [])) == 3))
+        return svc, store
+
+    def test_change_topic_to_unlisted_title_refused(self):
+        svc, store = self.topical()
+        self.assertEqual(self.say(svc, "konu değiştir"), vc.ASK_CHANGE.text)
+        self.assertEqual(self.say(svc, "Delta konu"), ls._VOICE_NO_TOPIC)
+        self.assertEqual((store.opened, store.proposals, current(svc.view())), ([], [], ["tid-a"]))
+        self.nothing_done(svc)
+        self.say(svc, "konu değiştir")
+        self.assertEqual(self.say(svc, "beta konu"), ls._VOICE_TOPIC)  # a listed one still opens
+        self.assertEqual((store.opened, current(svc.view())), ([], ["tid-b"]))
+
+    def test_new_topic_accepts_fresh_title(self):
+        svc, store = self.topical()
+        self.assertEqual(self.say(svc, "yeni konu"), vc.ASK_TOPIC.text)
+        self.assertEqual(self.say(svc, " Delta konu "), ls._VOICE_TOPIC)
+        self.assertEqual((store.opened, store.focus.topic), (["Delta konu"], "Delta konu"))
+        self.assertEqual(current(svc.view()), [])  # no listed row is current any more
+        self.nothing_done(svc)
+        self.chat(svc, "Epsilon konu")  # one question, one title
+
+    def test_a_title_the_store_refuses_leaves_the_topic(self):
+        for mode in ("raise", "refuse"):
+            with self.subTest(mode=mode):
+                svc, store = self.topical(mode)
+                self.say(svc, "yeni konu")
+                self.assertEqual(self.say(svc, "Delta konu"), ls._VOICE_NOT_OPENED)
+                self.assertEqual((store.opened, current(svc.view())), (["Delta konu"], ["tid-a"]))
+
+    def test_marks_a_command_word_or_a_store_without_open_open_nothing(self):
+        for ask in ("yeni konu", "konu değiştir"):
+            svc, store = self.topical()
+            self.say(svc, ask)
+            self.chat(svc, "?!")
+            self.say(svc, ask)
+            self.chat(svc, "durum")
+            self.assertEqual((store.opened, current(svc.view())), ([], ["tid-a"]), ask)
+            svc, store = self.topical(store=Store())
+            self.say(svc, ask)
+            self.chat(svc, "Delta konu")
+            self.assertEqual(store.proposals, [], ask)
+
+    def test_an_unjudged_word_counts_as_a_command(self):
+        self.assertEqual([ls._is_command(w) for w in ("Delta konu", "durum")], [False, True])
+        with mock.patch.object(ls.router_tr, "route", side_effect=RuntimeError):
+            self.assertTrue(ls._is_command("Delta konu"))
+
+    def test_a_title_two_rows_share_asks_the_same_question_again(self):
+        svc, store = self.topical()
+        with mock.patch.dict(globals(), TITLES= ("Alpha konu", "Beta konu", "BETA konu")):
+            svc._fed_at = ls._NEVER_FED
+            svc._wake.set()
+            self.assertTrue(until(lambda: svc.view().topics["topics"][2]["title"] == "BETA konu"))
+            for words, ask in (("konu değiştir", vc.ASK_CHANGE), ("yeni konu", vc.ASK_TOPIC)):
+                self.say(svc, words)
+                self.assertEqual(self.say(svc, "beta konu"), ask.text)
+                self.assertEqual(self.say(svc, "beta konu"), ask.text)  # still the same question
+                self.chat(svc, "?!")
+        self.assertEqual((store.opened, store.proposals), ([], []))
+
+    def test_a_new_topic_never_resumes_the_old_session(self):
+        svc, _store = self.topical()
+        port = mock.Mock(spec=ls._PortBrain)
+        port.screen.return_value = True
+        with mock.patch.object(ls, "type", lambda v: ls._PortBrain if v is port else type(v), create=True), \
+                mock.patch.object(svc, "_brain", port):
+            self.say(svc, "yeni konu")
+            self.say(svc, "Delta konu")
+        port.drop_session.assert_called_once_with()
+
+    def test_odd_input_never_raises_and_does_nothing(self):
+        svc = self.wired(ONE)
+        for ask, head in (("yeni iş başlat", ""), ("işi düzelt", "Düzeltme (j1): ")):
+            for bad in HOSTILE_TEXT + UNSEEN:
+                self.say(svc, ask)
+                svc.send(text(bad))
+                offered = [p[-1] for p in svc._voice_pending.values() if p[0] in ("start", "fix")]
+                clean = ls.voice_job.start(ls._clean_text(bad))  # nothing readable is left: no yes is offered
+                want = [head + clean.text] if type(clean) is ls.voice_job.Proposal else []
+                self.assertIn(offered, ([], want), (ask, ascii(bad)))
+                svc.send(text("evet"))
+        self.nothing_done(svc)
+
+    def refusing(self, *rows, **kw):
+        """A service whose Dora screen refuses "gizli rapor" with one plain space; seen holds what it read."""
+        seen = []
+        return self.wired(*rows, screen=lambda w: seen.append(w) or "gizli rapor" not in w, **kw), seen
+
+    def test_a_new_topic_title_is_screened_as_it_is_stored(self):
+        real = talk_topics.open_store(self.tmp().resolve() / "topics.json")
+        svc, seen = self.refusing(ONE, focus=real)
+        before = (real.topics, real.focus)
+        for bads, answer in ((GIZLI, ls.DORA_NOTE), (UNSEEN, ls._VOICE_NOT_OPENED)):
+            for bad in bads:
+                self.say(svc, "yeni konu")
+                self.assertEqual(self.say(svc, bad), answer, ascii(bad))
+                self.assertEqual((real.topics, real.focus), before, ascii(bad))
+        self.say(svc, "yeni konu")
+        self.assertEqual(self.say(svc, " açık \u200b\u3164\u00a0 rapor "), ls._VOICE_TOPIC)
+        self.assertEqual((real.focus.topic, seen[-1]), ("açık rapor", "açık rapor"))
+
+    def test_start_and_correction_are_screened_as_they_are_written(self):
+        for ask, rows, pick, yes in (("yeni iş başlat", (ONE,), (), "evet yaz"),
+                                     ("işi düzelt", (ONE,), (), "evet düzelt"),
+                                     ("işi düzelt", TWO, ("Rapor",), "evet düzelt")):
+            svc, seen = self.refusing(*rows)
+            for bads, answer in ((GIZLI, ls.DORA_NOTE), (UNSEEN, ls._VOICE_BAD_TEXT)):
+                for bad in bads:
+                    self.say(svc, ask)
+                    got = [self.say(svc, words) for words in (bad, *pick) if svc._voice_pending]
+                    self.assertIn(answer, got, (ask, len(rows), ascii(bad)))
+                    self.nothing_done(svc)
+            self.say(svc, ask)
+            for words in ("açık\u00a0 \u200b\u3164 rapor", *pick):
+                shown = self.say(svc, words)
+            row = ("" if ask == "yeni iş başlat" else "Düzeltme (j1): ") + seen[-1]
+            self.assertIn(row, shown)
+            self.say(svc, yes)
+            self.assertEqual(self.feed.listed(), [row])
+
+    def test_a_job_id_the_real_screen_refuses_stops_no_correction(self):
+        job, real = "work_run-82f3e9c695dc6b8d-1fbf578384855400", lambda w: dora_screen.screen(w)[0]
+        self.assertFalse(real(f"Düzeltme ({job}): başlığı kısalt"))
+        svc = self.wired((job, "Rapor", "running", True), screen=real)
+        self.asked_fix(svc, job=job)
+        self.assertEqual(self.say(svc, "evet düzelt"), ls._FIX_LISTED)
+        self.assertEqual(self.feed.listed(), [f"Düzeltme ({job}): başlığı kısalt"])
+
+    def test_only_an_accepted_proposal_offers_a_correction(self):
+        for got in (ls.voice_job.Refused("bad job"), ls.voice_job.Refused("x"), ls.voice_job.ASK_WHICH, None):
+            svc = self.wired(ONE)
+            self.say(svc, "işi düzelt")
+            with mock.patch.object(ls.voice_job, "correct", return_value=got):
+                self.assertEqual(self.say(svc, "başlığı kısalt"), ls._VOICE_BAD_TEXT, got)
+            self.nothing_done(svc)
+
+
+class VoiceMeetTests(Case):
+    """VOICEPICK1RL: the spoken yes, the plan card and the brain pick live in one service and never answer for each other."""
+
+    say, chat, wired = VoiceCmdTests.say, VoiceCmdTests.chat, VoiceWireTests.wired
+
+    def test_a_spoken_new_job_is_listed_and_never_started(self):
+        fake = StartFake()
+        svc = self.wired(ONE, starts=fake)
+        self.assertIs(svc.can_start, True)
+        self.say(svc, "yeni iş başlat")
+        self.say(svc, "raporu yaz")
+        self.assertEqual((self.feed.listed(), fake.calls), ([], []))
+        self.assertEqual(self.say(svc, "evet yaz"), ls._START_LISTED)
+        self.assertEqual((self.feed.listed(), fake.calls, self.brain.asked), (["raporu yaz"], [], []))
+
+    def test_a_card_and_a_spoken_question_wait_for_their_own_yes(self):
+        fake = StartFake()
+        svc = self.wired(ONE, starts=fake)
+        tap = {"name": "card_tap", "card_id": "card-1", "choice": "approve"}
+        self.assertTrue(fake.show_card(start_card(1)))
+        for yes in ("evet yaz", "evet düzelt", "evet durdur", "evet devam"):
+            self.chat(svc, yes)  # only the card waits: a spoken yes is a plain turn and no tap
+        self.assertEqual((fake.calls, svc.view().open_cards), ([], frozenset({"card-1"})))
+        self.say(svc, "yeni iş başlat")
+        self.say(svc, "raporu yaz")
+        self.assertIsInstance(svc.send(tap), Command)  # the tap answers the card and leaves the spoken question
+        self.assertEqual((fake.calls, self.feed.listed()), ([("tap", "card-1", "approve")], []))
+        self.assertEqual(self.say(svc, "evet yaz"), ls._START_LISTED)
+        self.say(svc, "işi düzelt")
+        self.say(svc, "başlığı kısalt")
+        self.assertIsInstance(svc.send(tap), Command)
+        self.assertEqual((self.jobs.stops, self.feed.listed()), ([], ["raporu yaz"]))
+        self.assertEqual(self.say(svc, "evet yaz"), ls._VOICE_NO_PENDING)  # the yes of a new job is none for a correction
+        self.assertEqual((self.jobs.stops, self.feed.listed()), ([], ["raporu yaz"]))
+        self.assertEqual(fake.calls, [("tap", "card-1", "approve")] * 2)
+        self.assertEqual(svc.view().open_cards, frozenset({"card-1"}))
+
+    def test_no_sentence_changes_the_brain_choice(self):
+        saved = []
+        svc = self.wired(ONE, brain_choice=lambda *a: saved.append(a) or a)
+        for words in ("beyni opus yap", "modeli opus max yap", "brain_choice opus max", "opus max", "evet"):
+            self.chat(svc, words)
+        for ask, yes in (("yeni iş başlat", "evet yaz"), ("işi düzelt", "evet düzelt")):
+            self.say(svc, ask)
+            self.say(svc, "beyni opus max yap")  # the text of a row, no command
+            self.say(svc, yes)
+        self.assertEqual(self.feed.listed(), ["beyni opus max yap", "Düzeltme (j1): beyni opus max yap"])
+        self.assertEqual(saved, [])
+        self.assertIsInstance(svc.send({"name": "brain_choice", "family": "opus", "effort": "max"}), Command)
+        self.assertEqual(saved, [("opus", "max")])  # only the command reaches the saver
+
+
+class BrainChoiceTest(Case):
+    """BRAINPICK3A: the brain pick goes to the host's saver; the view never changes."""
+
+    PICK = Command("brain_choice", family="opus", effort="max")
+
+    def ask_with(self, **kw):
+        svc = self.service(**kw)
+        before = svc.view()
+        got = svc.send({"name": "brain_choice", "family": "opus", "effort": "max"}, device="0123456789abcdef")
+        self.assertEqual(before, svc.view())
+        return got
+
+    def test_neg_no_saver_is_not_available(self):
+        self.assertEqual(Refusal("not_available"), self.ask_with())
+
+    def test_neg_a_raising_saver_is_save_failed(self):
+        def boom(*_a):
+            raise OSError("disk full")
+        self.assertEqual(Refusal("save_failed"), self.ask_with(brain_choice=boom))
+
+    def test_neg_a_saver_that_answers_no_pair_is_refused(self):
+        for answer, reason in ((SimpleNamespace(reason="bad_effort"), "bad_effort"), (None, "save_failed")):
+            with self.subTest(reason=reason):
+                self.assertEqual(Refusal(reason), self.ask_with(brain_choice=lambda *_a, answer=answer: answer))
+
+    def test_a_saved_pick_is_accepted_from_the_paired_window_id(self):
+        saved = []
+        got = self.ask_with(brain_choice=lambda *a: saved.append(a) or a)
+        self.assertEqual((self.PICK, [("opus", "max")]), (got, saved))
 
 
 if __name__ == "__main__":

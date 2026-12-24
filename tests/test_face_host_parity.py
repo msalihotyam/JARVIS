@@ -10,12 +10,14 @@ from __future__ import annotations
 import itertools
 import threading
 import unittest
+from unittest import mock
 from collections import namedtuple
 from types import SimpleNamespace as NS
 
-from jarvis import brain_port
+from jarvis import brain_choice, brain_port
 from jarvis.face import keystore, md_blocks, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
+from tests.test_brain_menu import ROWS as MENU_ROWS, catalog_file
 from tests.test_face_host_feed import FIRST_TOPICS, NOW, lane_ids, make_root
 from tests.test_face_local_service import until
 from tests.test_face_net_server import TAIL, FakeConn, live_run, req
@@ -396,7 +398,7 @@ class EchoBrain(Brain):
 class LocalWindowPinTests(unittest.TestCase):
     """FACEEMPTY1-PIN: the local window keeps its device id and its rows across a host restart."""
 
-    def boot(self, root, saved, ticks, wrap=keystore.DeviceKey):
+    def boot(self, root, saved, ticks, wrap=keystore.DeviceKey, **more):
         """The real host over root; the store fake keeps the paired key in saved, load answers wrap(key)."""
         servers, seen = [], {}
 
@@ -415,7 +417,7 @@ class LocalWindowPinTests(unittest.TestCase):
                    save=lambda key: saved.__setitem__("key", key),
                    save_address=lambda ip, p: saved.__setitem__("addr", (ip, p)))
         parts = {"store": lambda: store, "brain": EchoBrain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
-                 "dictation": lambda _talk: None, "tts": _speaking_tts, "serve": serve}
+                 "dictation": lambda _talk: None, "tts": _speaking_tts, "serve": serve, **more}
         host = service_host.build(root, service_config.ServiceConfig(port=47123), parts)
         self.addCleanup(host.stop, 5.0)  # registered before start: a failed start still stops its workers
         self.assertIsNone(host.start(say=lambda _l: None))
@@ -477,6 +479,77 @@ class LocalWindowPinTests(unittest.TestCase):
         status, _ = run.ask(req("POST", "/command", wire.encode_command(Command("send_text", text="uzak")), key), TAIL)
         self.assertEqual(401, status)
         self.assertEqual(0, len(run.host._service.view(None).rows))  # nothing was sent as the local window
+
+
+class BrainChoiceSetupTests(unittest.TestCase):
+    """BRAINPICK3A on service_host.build: this PC's own window (its paired key over loopback) and
+    port.LOCAL_DEVICE save the pick; a paired phone or Nitro is refused. It shows nothing, so it is no ROWS row."""
+
+    boot = LocalWindowPinTests.boot
+
+    def setUp(self):
+        self.root, self.saved, self.ticks = make_root(self), {}, itertools.count(1000, 10)
+        self.catalog = catalog_file(self.root / "catalog.json", MENU_ROWS)
+        self.file = brain_choice.path(self.root)
+
+    def pick(self, run, family, effort, key=None, peer=net_server.LOOPBACK):
+        raw = wire.encode_command(Command("brain_choice", family=family, effort=effort))
+        status, body = run.ask(req("POST", "/command", raw, key or self.saved["key"]), peer)
+        self.assertEqual(200, status)
+        return wire.decode_command_response(body)
+
+    def assertUnchanged(self, run, reason, *ask, **kw):
+        """Refused for reason; the pick file and what the window shows are as they were."""
+        before, rows = self.file.read_bytes(), run.rows(self.saved["key"])
+        self.assertEqual((port.Refusal(reason), None), self.pick(run, *ask, **kw))
+        self.assertEqual((before, rows), (self.file.read_bytes(), run.rows(self.saved["key"])))
+
+    def booted(self):
+        run = self.boot(self.root, self.saved, self.ticks, catalog=self.catalog)
+        self.assertEqual((None, None), self.pick(run, "opus", "max"))  # {"ok": true}
+        self.assertEqual(("opus", "max"), brain_choice.load(self.root))
+        return run
+
+    def test_neg_invalid_choice_refused_view_unchanged(self):
+        run = self.booted()
+        self.assertUnchanged(run, "unknown_model", "gpt", "max")
+        self.assertUnchanged(run, "bad_effort", "sonnet", "max")
+
+    def test_neg_save_oserror_refused_view_unchanged(self):
+        run = self.booted()
+        with mock.patch.object(brain_choice.os, "replace", side_effect=OSError("full")):
+            self.assertUnchanged(run, "save_failed", "sonnet", "low")
+
+    def test_neg_remote_device_cannot_change_brain(self):
+        run = self.booted()
+        phone = run.host._registry.pair(run.host._registry.issue_code(NOW), "phone", NOW).key
+        self.assertEqual(200, run.rows(phone, TAIL)[0])  # control: this key is served from the tailnet
+        for peer in (TAIL, net_server.LOOPBACK):  # over loopback it is still not this PC's window
+            self.assertUnchanged(run, "local_only", "sonnet", "low", key=phone, peer=peer)
+
+    def test_neg_a_host_without_a_catalog_saves_nothing(self):
+        run = self.boot(self.root, self.saved, self.ticks)
+        self.assertEqual((port.Refusal("not_available"), None), self.pick(run, "opus", "max"))
+        self.assertFalse(self.file.exists())
+
+    def test_the_local_device_saves_the_pick(self):
+        run = self.booted()
+        ask = {"name": "brain_choice", "family": "sonnet", "effort": ""}
+        self.assertEqual("brain_choice", run.host._service.send(ask, device=port.LOCAL_DEVICE).name)
+        self.assertEqual(("sonnet", None), brain_choice.load(self.root))
+
+    def test_saved_choice_used_after_restart(self):
+        self.assertEqual("stopped", self.booted().host.stop(5.0))
+        made, make = [], service_host.make_brain
+
+        def spy(root, settings, attachments=None, pick=None):
+            made.append(pick)
+            return make(root, settings, attachments, pick)
+        with mock.patch.object(service_host, "make_brain", spy):
+            run = self.boot(self.root, self.saved, self.ticks, catalog=self.catalog, brain=None)
+        self.assertEqual([("opus", "max")], [pick.begin() for pick in made])
+        self.assertEqual((None, None), self.pick(run, "haiku", ""))
+        self.assertEqual([("haiku", None)], [pick.begin() for pick in made])  # the running host's next turn too
 
 
 if __name__ == "__main__":

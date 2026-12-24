@@ -46,7 +46,7 @@ WORD = {"q-busy": "meşgul", "q-timeout": "zaman aşımı\n" + local_service.RET
         "q-runner": "beyin hatası", "q-internal": "beyin hatası", "q-unknown": "beyin hatası",
         "q-raise": "beyin hatası", "q-empty": "boş yanıt\n" + local_service.RETRY_HINT,
         "q-unreadable": "okunamadı\n" + local_service.RETRY_HINT, "q-oversized": "bilinmeyen hata"}
-COMMAND_NAMES = ['attach_blob', 'attach_file', 'attach_screenshot', 'attachment_to_phone', 'card_tap',
+COMMAND_NAMES = ['attach_blob', 'attach_file', 'attach_screenshot', 'attachment_to_phone', 'brain_choice', 'card_tap',
                  'conveyor_control', 'detach', 'output_get', 'pair_code',
                  'phone_approve_off', 'phone_approve_on', 'recap', 'remaining_add', 'remaining_remove', 'remaining_start',
                  'resize', 'send_text', 'send_to_phone',

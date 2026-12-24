@@ -268,7 +268,8 @@ class CommandTests(unittest.TestCase):
                                                          "attachment_to_phone", "stop_job", "speak_request", "speak_stop", "conveyor_control",
                                                          "show_older", "show_newest", "remaining_add", "remaining_remove",
              "remaining_start", "output_get",  # FACECILA4C, AC2VIEW1
-             "phone_approve_on", "phone_approve_off"},  # PHONETOGGLESW1
+             "phone_approve_on", "phone_approve_off",  # PHONETOGGLESW1
+             "brain_choice"},  # BRAINPICK3A
                          set(port.COMMANDS))
         vm = view([CARD])
         for command in VALID:
@@ -292,6 +293,24 @@ class CommandTests(unittest.TestCase):
                         self.assertEqual(port.Refusal("local_only"),
                                          port.validate({"name": name}, shown, "remote", device))
             self.assertEqual(name, port.validate({"name": name}, vm).name)
+
+    def test_neg_brain_choice_is_refused_from_a_remote_origin(self):  # BRAINPICK3A
+        vm = view([entry()])
+        pick = {"name": "brain_choice", "family": "opus", "effort": "max"}
+        for device in (None, "0123456789abcdef", port.LOCAL_DEVICE):
+            self.assertEqual(port.Refusal("local_only"), port.validate(pick, vm, "remote", device))
+        self.assertEqual(port.Command("brain_choice", family="opus", effort="max"), port.validate(pick, vm))
+
+    def test_neg_brain_choice_takes_exactly_two_strings(self):  # BRAINPICK3A
+        vm = view([entry()])
+        good = {"name": "brain_choice", "family": "opus", "effort": ""}
+        self.assertEqual("", port.validate(good, vm).effort)
+        for field in ("family", "effort"):
+            for bad in (None, 5, True, ["opus"], {"a": 1}, Liar("opus")):
+                with self.subTest(field=field, bad=repr(bad)[:40]):
+                    self.assertIs(port.Refusal, type(port.validate({**good, field: bad}, vm)))
+            missing = {k: v for k, v in good.items() if k != field}
+            self.assertIs(port.Refusal, type(port.validate(missing, vm)))
 
     def test_start_command_takes_only_a_host_item_id(self):  # AC2VIEW1
         vm = view([entry()])

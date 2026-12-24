@@ -25,7 +25,7 @@ import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import (app_version, brain_choice, brain_runtime, brain_standby, card_flow, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, talk_attach_index, talk_boundary,
+from jarvis import (app_version, brain_choice, brain_menu, brain_runtime, brain_standby, card_flow, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, talk_attach_index, talk_boundary,
                     talk_card, talk_card_source, talk_card_store, talk_tg_in, talk_tg_out, talk_tg_wire, talk_topics, talk_tts, tts_engine, voice_decode, work_queue, work_supervisor, work_usage)
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
@@ -73,14 +73,28 @@ class _Pick:
     Every turn reaches the primary first (BrainStandby), so begin() on the primary's argv reads the file and
     snapshots it; the standby's current() reuses that snapshot, so a pick changed mid-turn waits for the next
     turn. No standby rebuild: brain_honey.prepare only writes the bait and the argv is built per ask.
-    shortcut: a rotation retry inside the primary's ask re-reads the file; pin per ask if that ever matters."""
+    shortcut: a rotation retry inside the primary's ask re-reads the file; pin per ask if that ever matters.
+    BRAINPICK3A: catalog is the provider catalog's path (None: the four families with the whole ladder, no alias
+    id); save() shares begin()'s lock, or a turn that starts during the replace could read no file on Windows."""
 
-    def __init__(self, root):
-        self._root, self._turn = root, None
+    def __init__(self, root, catalog=None):
+        self._root, self._catalog, self._turn = root, catalog, None
+        self._lock = threading.Lock()
+
+    def save(self, family, effort):
+        """The pair once written, else a Refused and the file as it was; effort "" is the CLI's own default."""
+        try:
+            with self._lock:
+                rows = brain_menu.rows(self._catalog)
+                got = brain_menu.choose(family, None if effort == "" else effort, rows)
+                return got if type(got) is not tuple else brain_choice.save(self._root, *got, rows)
+        except Exception:  # noqa: BLE001 - OSError: a full disk, a locked file
+            return brain_menu.Refused("save_failed")
 
     def begin(self):
         try:
-            got = brain_choice.load(self._root)
+            with self._lock:
+                got = brain_choice.load(self._root, brain_menu.rows(self._catalog))
         except Exception:  # noqa: BLE001 - no pick, the config's defaults stay
             got = None
         self._turn = got  # one assignment: a reader sees the old pick or the new one, never a half
@@ -90,11 +104,12 @@ class _Pick:
         return self._turn
 
 
-def make_brain(root, settings, attachments=None):
+def make_brain(root, settings, attachments=None, pick=None):
     """(brain, state): state is "on", "off", "config" or "unavailable"; never raises, starts no session.
 
     The one place a brain is built. Only settings.brain_live is True turns it on; the brain's read root is
-    never taken from the settings file (no brain_root is passed on). attachments is the host's one index (K33)."""
+    never taken from the settings file (no brain_root is passed on). attachments is the host's one index (K33).
+    pick is the host's one _Pick, shared with the command that saves (BRAINPICK3A)."""
     if getattr(settings, "brain_live", None) is not True:
         return _NoBrain(), "off"
     try:
@@ -102,7 +117,7 @@ def make_brain(root, settings, attachments=None):
         code = getattr(config, "code", None)
         if code is not None:
             return _NoBrain(), "unavailable" if code == "unavailable" else "config"
-        pick = _Pick(root)
+        pick = _Pick(root) if pick is None else pick
         roles = iter((pick.begin,))  # BRAINPICK1: the primary (built first) reads the pick, the standby reuses it
 
         def build(**own):  # BRAINSTANDBY1: a warm second port, no ask
@@ -453,7 +468,8 @@ def default_parts() -> dict:
             "day_interval": DAY_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
             "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "cards": _card_pieces,
-            "screen": dora_screen.screen, "tz": local_service.local_offset}
+            "screen": dora_screen.screen, "tz": local_service.local_offset,
+            "catalog": None}  # BRAINPICK3A: the provider catalog's path; None refuses brain_choice "not_available"
 
 
 def build(root, config, parts=None) -> Host:
@@ -602,8 +618,9 @@ class Host:
             pc = local_service.Inbox()
             inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
             # the lock passes to the service here: its worker releases it when it stops
+            pick = _Pick(root, p["catalog"])  # BRAINPICK3A: one pick, read by the brain and saved by the window
             if p["brain"] is None:  # default: built through make_brain, off unless the settings say brain_live
-                brain, state = make_brain(root, self._config, self._attach)
+                brain, state = make_brain(root, self._config, self._attach, pick)
                 say("beyin: " + state)
             else:
                 brain = p["brain"]()
@@ -651,7 +668,9 @@ class Host:
                                                  requests=conv_request.Writer(talk / "state"), wall=p["wall"],
                                                  files=files, feed=feed, feed_clock=p["clock"], focus=topics,
                                                  **{"attachments": self._attach, "runs": self._work, "tz": p["tz"],
-                                                    "day_text": self.day_text, **phone,
+                                                    "day_text": self.day_text,
+                                                    "brain_choice": None if p["catalog"] is None else pick.save,
+                                                    **phone,
                                                     **({} if self._starts is None else {"starts": self._starts})})
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
             self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word

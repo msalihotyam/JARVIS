@@ -260,7 +260,7 @@ class WiringTest(unittest.TestCase):
     def test_one_index_reaches_the_worker_and_the_brain(self):  # GERÇEK KURULUMLAR (K33)
         src = Path(service_host.__file__).read_text(encoding="utf-8")
         self.assertEqual(src.count("talk_attach_index.AttachIndex("), 1)
-        self.assertIn("make_brain(root, self._config, self._attach)", src)
+        self.assertIn("make_brain(root, self._config, self._attach, pick)", src)
         self.assertIn("attach=self._attach)", src)
         self.assertEqual(src.count("build_port("), 1)  # one build site (brain_standby.pair calls it twice)
         self.assertIn("config, root, attachments=attachments, out_root=job_sources.out_root, **own))", src)  # BRAINSTANDBY1: built twice via brain_standby.pair
