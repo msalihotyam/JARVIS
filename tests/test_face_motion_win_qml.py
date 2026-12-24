@@ -23,6 +23,7 @@ WAYS = ("surface", "native")
 SIX = [pair for pair in itertools.permutations(("ring", "reader", "full"), 2)]
 SEEN = QWindow.Visibility
 CARD = {"cardId": "c1", "canDecide": True, "waiting": True}
+JOB = {"id": "j1", "kind": "", "title": "Rapor", "state": "sürüyor", "stoppable": True, "parent": ""}
 
 
 class _Window(unittest.TestCase):
@@ -380,6 +381,46 @@ class ActionTests(_Window):
     def cards(self, on, **change):
         self.face._cards = {"c1": dict(CARD, **change)} if on else {}
         self.face.cardsChanged.emit()
+
+    def jobs(self, on, key="running", **change):
+        self.face._jobs = {"running": [], "queued": [], "done": [], **({key: [dict(JOB, **change)]} if on else {})}
+        self.face.jobsChanged.emit()
+
+    def test_job_stop_is_hit_at_its_final_place_in_the_first_frame_of_full(self):
+        self.jobs(True)
+        self.rest("full")
+        shell2.frame(self, self.win)
+        button = next(i for i in shell2.walk(self.win.contentItem()) if i.objectName() == "jobStop")
+        place = button.mapToScene(QPointF(button.width() / 2, button.height() / 2)).toPoint()  # without motion
+        sent = []
+        self.face._submit = lambda key, command, busy: sent.append(command)
+        for way, start in itertools.product(WAYS, ("ring", "reader")):
+            with self.subTest(way=way, start=start):
+                sent.clear()
+                self.rest(start)
+                self.motion(SLOW, way)
+                self.win.go("full")
+                self.assertEqual((False, self.rect("full")), (self.get("animating"), shell2.geo(self.win)))
+                shell2.frame(self, self.win)
+                QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, place)
+                self.assertEqual([("stop_job", "j1")], [(c["name"], c["job_id"]) for c in sent])
+
+    def test_only_a_job_that_shows_its_stop_button_holds_the_window(self):
+        for held, key, change in ((True, "running", {}), (True, "queued", {"state": "sırada"}),
+                                  (True, "running", {"state": "durdurulamadı"}),
+                                  (False, None, {}), (False, "running", {"stoppable": False}),
+                                  (False, "running", {"id": ""}), (False, "running", {"state": "durduruluyor"}),
+                                  (False, "done", {"state": "bitti"})):
+            with self.subTest(key=key, change=change):
+                self.jobs(key is not None, key, **change)
+                self.rest("full")
+                shell2.frame(self, self.win)
+                shown = [i for i in shell2.walk(self.win.contentItem()) if i.objectName() == "jobStop" and i.isVisible()]
+                self.assertEqual(held, bool(shown))                            # the pane's own answer
+                self.rest("reader")
+                self.motion(SLOW)
+                self.win.go("full")
+                self.assertEqual(not held, self.get("animating"))              # without one it still glides
 
     def test_stop_button_is_hit_at_its_final_place_in_the_first_frame(self):
         self.rest("reader")

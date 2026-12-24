@@ -70,9 +70,9 @@ Window {
     onRecordingChanged: if (recording) { stay(); showNormal() }   // nothing to do for a window on screen
     property bool reducedMotion: t.motion_medium === 0
     property int windowMs: t.motion_window
-    // A stop button (dictation, speech) or a card that waits for a decision is at its final place in the first frame:
-    // while one is there the window changes at once.
-    readonly property bool held: recording || face.speaking === true || waits(face.cards)
+    // A stop button (dictation, speech, a job's Durdur) or a card that waits for a decision is at its final place in
+    // the first frame: while one is there the window changes at once.
+    readonly property bool held: recording || face.speaking === true || waits(face.cards) || stoppable(face.jobs)
     readonly property bool moves: !reducedMotion && windowMs > 0 && !held
     onMovesChanged: if (!moves && animating) settle()
     property bool ctlReady: false                          // WINCTL1: set once by Python; the tray asks only then
@@ -263,6 +263,18 @@ Window {
     }
     function waits(cards) {
         return !!cards && typeof cards === "object" && Object.keys(cards).some(id => !!cards[id] && cards[id].canDecide === true)
+    }
+    function stoppable(jobs) {                             // a job that shows Durdur: the rule of RemainingTab's jobStop
+        for (const key of ["running", "queued", "done"]) {
+            const list = jobs ? jobs[key] : null           // a list from Python is no JS array: length and index
+            for (let i = 0; list && i < list.length; i++) {
+                const job = list[i]
+                if (job && job.stoppable === true && job.id !== ""
+                        && (job.state === "sürüyor" || job.state === "sırada" || job.state === "durdurulamadı"))
+                    return true
+            }
+        }
+        return false
     }
     function unseen() { return visibility === Window.Hidden || visibility === Window.Minimized }
     function listening() {
