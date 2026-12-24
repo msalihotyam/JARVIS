@@ -13,6 +13,7 @@ import io
 import itertools
 import json
 import os
+import re
 import sqlite3
 import struct
 import sys
@@ -105,6 +106,18 @@ def _main(root: Path, *extra: str) -> tuple[int, str]:
 
 def _packet(root: Path) -> Path:
     return root / "build" / "reports" / pack.OUT_NAME
+
+
+COVER = re.compile(r"; entries \d+, sha256 over the full sorted list \(x before every 3 digits\) [0-9a-fx]{64,96},"
+                   r" withheld by the deny screen: 0$", re.M)
+
+
+def _before_n6packdeny1(text: str) -> str:
+    """The packet with its two lines on other slices as they read before N6PACKDENY1; nothing is withheld in it."""
+    old, count = COVER.subn("", text)
+    if count != 2:
+        raise AssertionError(f"{count} lines end with the count and the hash, not 2")
+    return old.replace("    N6 LIMITED SLICES: 0 none\n", "    N6 LIMITED SLICES: 0\n")
 
 
 class JudgePackTest(unittest.TestCase):
@@ -1019,7 +1032,8 @@ class OneProvenReaderTest(unittest.TestCase):
         _ends(self.root, GOOD, {**GOOD, "slice_id": "N6S2", "ended_at": None, "verdict": None, "tokens": None})
         code, said = _main(self.root)
         self.assertEqual(code, 0, said)
-        self.assertEqual(_sha(_packet(self.root).read_bytes()), PACKET_038B506)
+        old = _before_n6packdeny1(_packet(self.root).read_bytes().decode("utf-8"))
+        self.assertEqual(_sha(old.encode("utf-8")), PACKET_038B506)
 
 
 class InputsFolderTest(unittest.TestCase):
@@ -1164,7 +1178,7 @@ class InputsFolderTest(unittest.TestCase):
         lines = text.split("\n")
         old = [line for line in lines if not line.startswith(("M6 SCORE: ", "KPI ROWS: "))]
         self.assertEqual(len(lines) - len(old), 2)
-        self.assertEqual(_sha("\n".join(old).encode("utf-8")),  # measured with the script of 1e39655
+        self.assertEqual(_sha(_before_n6packdeny1("\n".join(old)).encode("utf-8")),  # by the script of 1e39655
                          "ef77802ae8edcb54ac40ef740e6ce13ff5f1b6e246ee8dbed3bdcff0d649068d")
 
     def _line(self, start: str) -> str:
@@ -1230,6 +1244,174 @@ class InputsFolderTest(unittest.TestCase):
         self.assertEqual(code, 0, said)
         for i in range(1000):
             self.assertEqual(pack.screen(f"KPI ROWS: sha256 {pack._hash_cell(b'%d' % i)}")[0], True, i)
+
+
+class DenyWordInAnIdTest(unittest.TestCase):
+    """N6PACKDENY1: a name that holds a deny word is withheld and counted; the packet is still built."""
+
+    SECRET = "ghp_" + "aB3d" * 9  # a made-up value in the token shape, valid as a slice id
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        _fixture(self.root)
+        self.db = self.root / "build" / "n6" / "kpi.db"
+        self._deny("zorgword")
+
+    def _deny(self, word: str) -> None:
+        deny = self.root / "deny.json"
+        deny.write_text(json.dumps({"version": 1, "shapes": [], "words": [word]}), encoding="utf-8")
+        patch = mock.patch.object(dora_screen, "DENY_PATH", deny)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _row(self, sid: str, source: str = "n6") -> None:
+        record(self.db, KpiRow(sid, source, True, 0, 1, 1000, 60.0, 0, AT, origin="sweep"))
+
+    def _rename(self, old: str, new: str) -> None:
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            for table in ("n6_kpi_row", "n6_kpi_origin"):
+                c.execute(f"UPDATE {table} SET slice_id = ? WHERE slice_id = ?", (new, old))
+
+    def _limited(self, sid: str, run: str, verdict: str = "PASS", receipt: str = "0123abcd") -> None:
+        record_limited(self.db, LimitedEvent(sid, run, AT, AT, verdict, receipt))
+
+    def _groups(self, name: str) -> None:
+        data = json.dumps({"groups": {**GROUPS, name: GROUPS["docs/writer-b"]}}).encode("utf-8")
+        base = self.root / "build" / "n6" / "baseline.json"
+        base.write_bytes(data)
+        base.with_name("baseline.json.sha256").write_bytes(f"{_sha(data)}  baseline.json\n".encode("ascii"))
+
+    def _text(self) -> str:
+        code, said = _main(self.root)
+        self.assertEqual(code, 0, said)
+        text = _packet(self.root).read_text(encoding="utf-8")
+        self.assertNotIn("zorg", text.lower())
+        return text
+
+    def _line(self, start: str) -> str:
+        found, = (x for x in self._text().split("\n") if x.startswith(start))
+        return found
+
+    def _refused(self, reason: str) -> None:
+        code, said = _main(self.root)
+        self.assertEqual(code, 2, said[:80])
+        self.assertIn(reason, said)
+        self.assertFalse(_packet(self.root).exists())
+
+    @staticmethod
+    def _hash(*entries: str) -> str:
+        return f"(x before every 3 digits) {pack._hash_cell(chr(10).join(entries).encode('utf-8'))}"
+
+    def test_a_slice_named_after_a_deny_word_is_withheld_and_counted(self) -> None:
+        self._row("ZORGWORD1")
+        self._row("ZORGWORD1", "conveyor")
+        self._row("N6LATER1")
+        full = self._hash("N6LATER1/n6", "OTHER1/n6", "ZORGWORD1/conveyor", "ZORGWORD1/n6")
+        self.assertEqual(self._line("    OUTSIDE SET"),
+                         "    OUTSIDE SET (not counted): N6LATER1/n6 OTHER1/n6; entries 4, sha256 over the full"
+                         f" sorted list {full}, withheld by the deny screen: 2")
+
+    def test_the_hash_covers_the_withheld_entries(self) -> None:
+        self._row("ZORGWORD1")
+        one = self._line("    OUTSIDE SET")
+        self._rename("ZORGWORD1", "ZORGWORD2")
+        for made in _packet(self.root).parent.glob(pack.OUT_NAME + "*"):  # a packet is never overwritten
+            made.rename(made.with_name("first_" + made.name))
+        two = self._line("    OUTSIDE SET")
+        self.assertIn(self._hash("OTHER1/n6", "ZORGWORD1/n6"), one)
+        self.assertEqual(two, one.replace(self._hash("OTHER1/n6", "ZORGWORD1/n6"),
+                                          self._hash("OTHER1/n6", "ZORGWORD2/n6")))
+        self.assertNotEqual(one, two)
+
+    def test_only_withheld_entries_read_none(self) -> None:
+        self._rename("OTHER1", "ZORGWORD1")
+        self.assertRegex(self._line("    OUTSIDE SET"), r": none; entries 1, .* screen: 1$")
+
+    def test_a_limited_slice_named_after_a_deny_word_is_withheld(self) -> None:
+        self._limited("ZORGWORD1", "run2")
+        self._limited("ZORGWORD1", "run3")
+        self.assertEqual(self._line("    N6 LIMITED SLICES"),
+                         "    N6 LIMITED SLICES: 2 CASEB1; entries 2, sha256 over the full sorted list"
+                         f" {self._hash('CASEB1', 'ZORGWORD1')}, withheld by the deny screen: 1")
+
+    def test_a_real_sized_list_of_slices_builds(self) -> None:
+        for number in range(300):
+            self._row(f"N6BULK{number}{'ZORGWORD' if number % 10 == 0 else 'RL'}")
+        self.assertRegex(self._line("    OUTSIDE SET"), r"; entries 301, .* withheld by the deny screen: 30$")
+
+    def test_a_limited_run_that_holds_a_deny_word_is_withheld(self) -> None:
+        self._limited("CASEA1", "zorgword-run", "ZORGWORD")
+        run, verdict = self._hash("zorgword-run"), self._hash("ZORGWORD")
+        text = self._text()
+        self.assertIn(f"n6 limited runs: withheld sha256 {run} verdict=withheld sha256 {verdict} receipt=`0123abcd`",
+                      text)
+        self.assertIn(f"limited run withheld sha256 {run} verdict withheld sha256 {verdict} but the n6 KPI row", text)
+
+    def test_a_receipt_that_holds_a_deny_word_is_withheld(self) -> None:
+        self._limited("CASEA1", "run2", receipt="deadbeef")
+        self._deny("deadbeef")
+        self.assertIn(f"receipt=withheld sha256 {self._hash('deadbeef')}", self._text())
+
+    def test_an_end_row_that_holds_a_deny_word_is_withheld(self) -> None:
+        _ends(self.root, {**GOOD, "slice_id": "ZORGWORD1", "verdict": "ZORGWORD"})
+        line = self._line("SLICE ")
+        self.assertTrue(line.startswith(f"SLICE withheld sha256 {self._hash('ZORGWORD1')} started_at="), line[:80])
+        self.assertIn(f" verdict=withheld sha256 {self._hash('ZORGWORD')} tokens=", line)
+
+    def test_an_end_row_alone_loads_the_deny_list_itself(self) -> None:
+        line = pack._end(SliceEnd(**{**GOOD, "slice_id": "ZORGWORD1"}))
+        self.assertTrue(line.startswith("SLICE withheld sha256 "), line[:80])
+
+    def test_a_baseline_group_that_holds_a_deny_word_is_withheld(self) -> None:
+        self._groups("code/zorgword")
+        name = f"withheld sha256 {self._hash('code/zorgword')}"
+        text = self._text()
+        columns, = (x for x in text.split("\n") if x.startswith("COLUMNS: "))
+        self.assertIn(f"; {name}", columns)
+        self.assertIn(f"; {name}=", text)
+        self.assertIn(f"N6BASE1 {name} is a small sample", text)
+
+    def test_a_missing_measure_of_a_withheld_group_names_the_hash(self) -> None:
+        with mock.patch.dict(GROUPS["docs/writer-b"], {"finish_seconds_median": None}):
+            self._groups("code/zorgword")
+        self.assertRegex(self._text(), re.escape(f"N6BASE1 withheld sha256 {self._hash('code/zorgword')} ")
+                         + r"\w+ is missing")
+
+    def test_neg_a_secret_in_an_id_refuses_the_packet(self) -> None:
+        places = {"limited run": lambda secret: self._limited("CASEA1", secret),
+                  "limited slice": lambda secret: self._limited(secret, "run2"),
+                  "outside slice": self._row,
+                  "baseline group": self._groups,
+                  "end row": lambda secret: _ends(self.root, {**GOOD, "slice_id": secret})}
+        for place, put in places.items():
+            for secret in (self.SECRET, self.SECRET + "-zorgword"):  # a deny word beside it must not withhold it
+                with self.subTest(place=place, size=len(secret)), tempfile.TemporaryDirectory() as tmp:
+                    self.root = Path(tmp).resolve()
+                    self.db = self.root / "build" / "n6" / "kpi.db"
+                    _fixture(self.root)
+                    put(secret)
+                    self._refused("refused: the packet failed the deny/secret screen (secret)")
+
+    def test_neg_a_withheld_row_of_the_set_refuses(self) -> None:
+        self._deny("caseb")
+        self._refused("refused: row 2 of the acceptance set failed the deny/secret screen (deny)")
+
+    def test_neg_a_report_without_the_two_lines_refuses(self) -> None:
+        real = e8.report
+        for start in ("OUTSIDE SET", "N6 LIMITED SLICES"):
+            def cut(*args: object, start: str = start) -> tuple[int, str]:
+                code, text = real(*args)
+                return code, "\n".join(x for x in text.splitlines() if not x.startswith(start))
+            with self.subTest(start), mock.patch.object(e8, "report", cut):
+                self._refused("refused: the E8 report no longer has the two lines that list other slices")
+
+    def test_neg_a_deny_word_in_a_line_of_the_packet_still_refuses(self) -> None:
+        self._row("ZORGWORD1")
+        self._deny("samplenote")
+        with mock.patch.object(pack, "DEFINITION_NOTE", "samplenote"):
+            self._refused("refused: the packet failed the deny/secret screen (deny)")
 
 
 if __name__ == "__main__":

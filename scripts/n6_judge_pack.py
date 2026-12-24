@@ -28,6 +28,12 @@ Nothing here judges the score: an absent or failing one still builds, and the ga
 N6P3SIGN1RL2: this file never opens the KPI database. Its records and the saved copy come only from the proven
 reader in scripts/n6_group_gate.py; what that refuses (a WAL file, a cell of the wrong type, a row its index does
 not show) is refused here as kpi_not_proven.
+
+N6PACKDENY1: a slice named after a deny word never stops the packet. Every id, run id, verdict, receipt and group
+name taken from data is screened alone: one that holds a deny word is not printed, its place reads withheld and
+carries a hash. The E8 report gets the rows of the set only; its two lines that list other slices (OUTSIDE SET,
+N6 LIMITED SLICES) are written here, with the count and one hash over every entry. A deny word in an id of the set
+refuses the packet and names the row; a secret anywhere refuses it, as before.
 """
 
 from __future__ import annotations
@@ -231,25 +237,51 @@ def _exact(field: str, value: float) -> str:
     return str(int(value))
 
 
+def _withheld(text: str, deny: Deny) -> bool:
+    """True when ``text`` holds a deny word. A secret or a doubt refuses: once withheld, the last screen misses it."""
+    ok, why = screen(text, deny)
+    if not ok and why != "deny":
+        raise PackError(f"refused: the packet failed the deny/secret screen ({why})")
+    return not ok
+
+
+def _shown(value: object, deny: Deny) -> str:
+    """One data value as a code span, or its hash when the deny screen withholds it."""
+    text = str(value)
+    if _withheld(text, deny):
+        return f"withheld sha256 (x before every 3 digits) {_hash_cell(text.encode('utf-8'))}"
+    return _v(text)
+
+
+def _listed(entries: list[str], deny: Deny) -> str:
+    """The entries that pass the screen alone, then the count and one hash that cover every entry."""
+    kept = [entry for entry in entries if not _withheld(entry, deny)]
+    digest = _hash_cell("\n".join(sorted(entries)).encode("utf-8"))
+    return (f"{' '.join(kept) or 'none'}; entries {len(entries)}, sha256 over the full sorted list"
+            f" (x before every 3 digits) {digest}, withheld by the deny screen: {len(entries) - len(kept)}")
+
+
 def _end(end: SliceEnd, deny: Deny | None = None) -> str:
     """One n6_slice_end row; a NULL field or an 'eksik' verdict reads 'unknown', never 0.
 
     One bad row never refuses the packet: text that would break the code span or the line check
     reads 'unknown'; an exact number the deny screen flags (a phone/id-shaped digit run) reads
-    'withheld'. A deny/secret hit in text still refuses the packet (whole-packet screen)."""
-    cells = []
+    'withheld', and so does text that holds a deny word. A secret in text refuses the packet."""
+    deny = deny or load_deny()
+    cells: list[str] = []
     for field in SLICE_END_FIELDS:
         value = getattr(end, field)
         if (value is None or (isinstance(value, float) and not math.isfinite(value))
                 or (field == "verdict" and str(value).strip().casefold() == "eksik")):
             cells.append(f"{field}=unknown")
         elif isinstance(value, str):
-            cells.append(f"{field}=unknown" if "`" in value or _unsafe(value) else f"{field}={_v(value)}")
+            cells.append(f"{field}=unknown" if "`" in value or _unsafe(value)
+                         else f"{field}={_shown(value, deny)}")
         else:
             cell = f"{field}={_v(_exact(field, value))}"
             cells.append(cell if screen(cell, deny)[0] else f"{field}=withheld")
     slice_id = str(end.slice_id)
-    return (f"SLICE {'unknown' if '`' in slice_id or _unsafe(slice_id) else _v(slice_id)} "
+    return (f"SLICE {'unknown' if '`' in slice_id or _unsafe(slice_id) else _shown(slice_id, deny)} "
             + " ".join(cells))
 
 
@@ -349,12 +381,25 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
         pinned, slice_ids = e8.load_set(set_path)
     except e8.SetError as error:
         raise PackError(f"refused: acceptance set: {error}") from error
+    deny = load_deny()  # once, not per value
+    for number, slice_id in enumerate(slice_ids, 1):
+        ok, label = screen(slice_id, deny)
+        if not ok:  # the packet is about these rows: none is withheld
+            raise PackError(f"refused: row {number} of the acceptance set failed the deny/secret screen ({label})")
     m6 = load_m6(scenarios or root / "dev" / "n6" / "acceptance" / "m6" / "scenarios.json", root)
     rows, limited, ends = _kpi(kpi_db, root)
     groups, base_sha = _baseline(baseline, root)
-    code, e8_text = e8.report(rows, set_path, limited)
+    # The E8 code and measures come from the set rows only; the two lines on other slices are made here.
+    code, e8_text = e8.report([r for r in rows if r.slice_id in slice_ids], set_path, [])
     if code == 2:
         raise PackError(f"refused: the E8 report refused: {e8_text.splitlines()[0]}")
+    ids = sorted({event.slice_id for event in limited})
+    others = [f"{r.slice_id}/{r.source}" for r in rows if r.slice_id not in slice_ids]
+    listed = {"OUTSIDE SET (not counted): none": f"OUTSIDE SET (not counted): {_listed(others, deny)}",
+              "N6 LIMITED SLICES: 0": f"N6 LIMITED SLICES: {len(ids)} {_listed(ids, deny)}"}
+    e8_lines = [listed.pop(line, line) for line in e8_text.splitlines()]
+    if listed:
+        raise PackError("refused: the E8 report no longer has the two lines that list other slices")
     by = {(r.slice_id, r.source): r for r in rows}
     score = _score_cell(m6_score or root / "build" / "n6" / SCORE_NAME, root)
     runs: dict[str, list[LimitedEvent]] = {}
@@ -379,21 +424,21 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
         lines += [f"CASE {_v(slice_id)}", f"  n6: {_row(n6_row)}",
                   f"  conveyor: {_row(by.get((slice_id, 'conveyor')))}",
                   "  n6 limited runs: " + ("; ".join(
-                      f"{_v(e.run_id)} verdict={_v(e.verdict)} receipt={_v(e.receipt_id)}"
+                      f"{_shown(e.run_id, deny)} verdict={_shown(e.verdict, deny)}"
+                      f" receipt={_shown(e.receipt_id, deny)}"
                       for e in runs.get(slice_id, [])) or "none")]
         for event in runs.get(slice_id, []):
             if n6_row is not None and (event.verdict == "PASS") != n6_row.passed:
-                notes.append(f"{_v(slice_id)}: limited run {_v(event.run_id)} verdict {_v(event.verdict)} but"
-                             f" the n6 KPI row says passed={'yes' if n6_row.passed else 'no'}")
+                notes.append(f"{_v(slice_id)}: limited run {_shown(event.run_id, deny)} verdict"
+                             f" {_shown(event.verdict, deny)} but the n6 KPI row says passed={'yes' if n6_row.passed else 'no'}")
     # An absent and an empty n6_slice_end table both read () from n6_kpi.slice_ends: "veri yok".
-    deny = load_deny()  # once, not per cell
     lines += ["", "## Per-slice end rows (n6_slice_end)"] + ([_end(e, deny) for e in ends] or ["veri yok"])
     lines += _m6(m6, by)
     lines += ["", "## E8 report (output of scripts/n6_e8_report.py, verbatim)",
               f"E8 EXIT CODE: {code} (0 ADVANCE, 1 DO-NOT-ADVANCE, as that report computes it)", ""]
-    lines += [f"    {line}" for line in e8_text.splitlines()]
-    lines += _table(slice_ids, by, groups, notes)
-    reasons = [line[len("REASON: "):] for line in e8_text.splitlines() if line.startswith("REASON: ")]
+    lines += [f"    {line}" for line in e8_lines]
+    lines += _table(slice_ids, by, groups, notes, deny)
+    reasons = [line[len("REASON: "):] for line in e8_lines if line.startswith("REASON: ")]
     disagreements = ([f"E8 reason: {_v(r)}" for r in reasons] + notes + [DEFINITION_NOTE])
     lines += ["", "## Open disagreements (for the judges; none is resolved by code)"]
     lines += [f"{i}. {d}" for i, d in enumerate(disagreements, 1)]
@@ -412,12 +457,13 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
 
 
 def _table(slice_ids: tuple[str, ...], by: dict[tuple[str, str], KpiRow],
-           groups: dict[str, dict[str, object]] | None, notes: list[str]) -> list[str]:
+           groups: dict[str, dict[str, object]] | None, notes: list[str], deny: Deny) -> list[str]:
     """E8 measures over the paired set beside each N6BASE1 group; appends its notes."""
     paired = [s for s in slice_ids if (s, "n6") in by and (s, "conveyor") in by]
     sides = {src: e8._measures([by[(s, src)] for s in paired]) if paired else None  # pyright: ignore[reportPrivateUsage]
              for src in ("n6", "conveyor")}
     names = sorted(groups or {})
+    shown = {name: _shown(name, deny) for name in names}
     if groups is None:
         notes.append("baseline.json is absent: every N6BASE1 column reads missing")
         names = ["N6BASE1"]
@@ -425,7 +471,7 @@ def _table(slice_ids: tuple[str, ...], by: dict[tuple[str, str], KpiRow],
         notes.append("no paired set slice: the n6 and conveyor columns read missing")
     # One labeled line per measure, not a grid: a row of bare numbers joined by " | " reads as a
     # phone number to the deny screen, and a column label between values keeps that from happening.
-    columns = ["n6 (set)", "conveyor (set)", *(names if groups is None else [_v(n) for n in names])]
+    columns = ["n6 (set)", "conveyor (set)", *(names if groups is None else shown.values())]
     lines = ["", "## E8 measures vs N6BASE1 (shown side by side, not compared by code)", "",
              "COLUMNS: " + "; ".join(columns)]
     for measure, key in BASE_KEYS.items():
@@ -433,7 +479,7 @@ def _table(slice_ids: tuple[str, ...], by: dict[tuple[str, str], KpiRow],
         for name in names:
             value = _num(None if groups is None else groups[name].get(key))
             if value == MISSING and groups is not None:
-                notes.append(f"N6BASE1 {_v(name)} {key} is missing")
+                notes.append(f"N6BASE1 {shown[name]} {key} is missing")
             cells.append(value)
         lines.append(f"- {measure}: " + "; ".join(f"{c}={v}" for c, v in zip(columns, cells)))
     for extra in ("n", "small_sample"):
@@ -442,7 +488,7 @@ def _table(slice_ids: tuple[str, ...], by: dict[tuple[str, str], KpiRow],
             value = None if groups is None else groups[name].get(extra)
             cells.append(MISSING if value is None else _v(value))
             if extra == "small_sample" and value is True:
-                notes.append(f"N6BASE1 {_v(name)} is a small sample (n under 10)")
+                notes.append(f"N6BASE1 {shown[name]} is a small sample (n under 10)")
         lines.append(f"- {extra}: " + "; ".join(f"{c}={v}" for c, v in zip(columns, cells)))
     return lines
 

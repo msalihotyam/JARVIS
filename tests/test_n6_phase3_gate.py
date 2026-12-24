@@ -201,6 +201,21 @@ class CompleteRecordTest(Record):
         self.load(blank, files)
         self.assertTrue(self.ask())
 
+    def test_the_gate_builds_the_same_packet_again(self) -> None:
+        deny = self.dir / "deny.json"
+        deny.write_text(json.dumps({"version": 1, "shapes": [], "words": ["zorgword"]}), encoding="utf-8")
+        with mock.patch.object(builder.dora_screen, "DENY_PATH", deny), \
+                mock.patch.object(gate, "_rebuild", _REAL_REBUILD):
+            blank, files = made(outside(slice_id="ZORGWORD1"))
+            self.assertRegex(blank, r"OUTSIDE SET \(not counted\): A/n6 B/n6 C/n6; entries 4, .* deny screen: 1\n")
+            self.assertNotIn("ZORGWORD1", blank)
+            self.load(blank, files)
+            sha = hashlib.sha256(answered(blank).encode("utf-8")).hexdigest()
+            self.assertEqual(self.ask(), gate.Phase3(True, "signed", sha))
+            _, other = made(outside(slice_id="ZORGWORD2"))  # another withheld row is another packet
+            self.load(blank, other)
+            self.assertFalse(self.ask())
+
     def test_a_refusal_is_falsy(self) -> None:
         self.path("packet").unlink()
         self.assertFalse(self.ask())
