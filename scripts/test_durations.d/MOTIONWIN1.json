@@ -1,9 +1,9 @@
 {
   "version": 1,
   "classes": {
-    "tests.test_face_motion_win_qml.ActionTests": 3.6,
+    "tests.test_face_motion_win_qml.ActionTests": 4.5,
     "tests.test_face_motion_win_qml.CardTests": 0.3,
-    "tests.test_face_motion_win_qml.HideTests": 12.2,
-    "tests.test_face_motion_win_qml.MorphTests": 23.0
+    "tests.test_face_motion_win_qml.HideTests": 12.4,
+    "tests.test_face_motion_win_qml.MorphTests": 21.6
   }
 }

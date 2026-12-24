@@ -37,6 +37,8 @@ Item {
         var n = face ? face.notices : null
         return n && typeof n === "object" && n["dict"] && typeof n["dict"] === "object" ? n["dict"] : null
     }
+    // Vazgeç is on screen; the window reads it too (FaceWindow.held).
+    readonly property bool cancelShown: bar.listening || bar.transcribing || bar.reviewing || bar.dictNote !== null
     property bool syncing: false                                    // true while the model's text is written in
     property bool ready: false                                      // TextEdit reports its load-time text unguarded
     implicitHeight: col.implicitHeight
@@ -155,8 +157,7 @@ Item {
             objectName: "hintBox"
             readonly property real padX: bar.t.space_14
             readonly property real room: Math.min(bar.t.size_attach_name_max, col.width - 2 * x) - 2 * padX
-            readonly property bool cancelShown: bar.listening || bar.transcribing || bar.reviewing || bar.dictNote !== null
-        visible: splitCounter.text !== "" || bar.reviewing || cancelShown
+            visible: splitCounter.text !== "" || bar.cancelShown
             x: bar.t.space_14
             width: hintCol.implicitWidth + 2 * padX
             height: hintCol.implicitHeight + 2 * bar.t.space_10
@@ -192,13 +193,13 @@ Item {
                     font.pixelSize: bar.t.type_small_size
                 }
                 Item {                                              // a text line; the 44 px hit overhangs the padding
-                    visible: hintBox.cancelShown
+                    visible: bar.cancelShown
                     width: cancelTalk.width
                     height: bar.t.space_20
                     TextButton {                                    // the small Vazgeç text action, never a bar button
                         id: cancelTalk
                         objectName: "cancelTalk"
-                        visible: hintBox.cancelShown
+                        visible: bar.cancelShown
                         anchors.verticalCenter: parent.verticalCenter
                         pad: 0
                         label: "Vazgeç"

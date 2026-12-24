@@ -13,9 +13,10 @@ from tests import test_face_dicthide as dicthide
 from tests import test_face_shell2 as shell2        # module alias: its TestCase is not collected twice
 
 from PySide6.QtCore import SIGNAL, QObject, QPointF, Qt
-from PySide6.QtGui import QWindow
+from PySide6.QtGui import QIcon, QWindow
 from PySide6.QtTest import QSignalSpy, QTest
 
+from jarvis.face import port
 from tests.helpers import wait_until
 
 SLOW, SHORT, WAIT_MS = 2000, 60, 20000
@@ -75,7 +76,7 @@ class _Window(unittest.TestCase):
             shell2.pump(60)
             seen.append(self.look())
             return seen[-1] == seen[-2] == seen[-3] if len(seen) > 2 else False
-        wait_until(still, WAIT_MS)
+        self.assertTrue(wait_until(still, WAIT_MS), "the scene never settled")
         return seen[-1]
 
     def look(self) -> dict:
@@ -101,6 +102,17 @@ class _Window(unittest.TestCase):
             return o.metaObject().className().split("_")[0]
         return [o for o in self.win.findChildren(QObject) if o.property("running") and (
             kind(o) in ("Arrive", "Leave") or (o.inherits("QQuickNumberAnimation") and o.property("property") == "p"))]
+
+    def listen(self) -> None:
+        self.now = 0.0
+        self.face._clock = lambda: self.now
+        self.mic = dicthide.FakeMic(dicthide.WAV)
+        self.face._service.upload = lambda *_data: dicthide.BLOB
+        self.face.setDictation(lambda: self.mic, True)
+        self.now += 5
+        self.face.talkToggle("button")
+        self.now += 5
+        self.assertEqual("listening", self.face.composer["state"])
 
 
 class MorphTests(_Window):
@@ -133,6 +145,7 @@ class MorphTests(_Window):
                 before = self.get("p")
                 self.win.go(start)
                 self.assertEqual((True, start, before), self.get("animating", "shellState", "p"))   # no jump, no queue
+                self.glides(before, 0)
                 self.ends(start)
                 self.motion(SLOW)
                 self.win.go(end)
@@ -142,7 +155,21 @@ class MorphTests(_Window):
                 before = self.get("p")
                 self.win.go(end)                                               # turned twice
                 self.assertEqual((True, end, before), self.get("animating", "shellState", "p"))
+                self.glides(before, 1)
                 self.ends(end)
+
+    def glides(self, p, to) -> None:
+        """From `p` the picture goes straight to `to`; at rest p is put back to 0, which is no part of the way."""
+        seen = [p]
+
+        def note():
+            if self.running():
+                seen.append(self.get("p"))
+        self.win.pChanged.connect(note)
+        self.assertTrue(wait_until(lambda: not self.get("animating"), WAIT_MS))
+        self.win.pChanged.disconnect(note)
+        self.assertGreater(len(seen), 1)
+        self.assertEqual(sorted(seen, reverse=to == 0), seen)
 
     def test_a_third_state_half_way_starts_from_the_picture(self):
         for way in WAYS:
@@ -243,8 +270,8 @@ class MorphTests(_Window):
         self.assertEqual((1, 1, 0, 0), self.get("sx", "sy", "tx", "ty"))       # no picture is scaled
         a, b, now = self.rect("reader"), self.rect("full"), shell2.geo(self.win)
         self.assertTrue(a[2] < now[2] < b[2], (a, now, b))
-        wait_until(lambda: self.get("p") > 0.5, WAIT_MS)
-        self.assertGreaterEqual(self.get("ink"), 0.6)
+        self.assertTrue(wait_until(lambda: self.get("p") > 0.5, WAIT_MS))
+        self.assertTrue(0.6 <= self.get("ink") < 1, self.get("ink"))           # dimmed, never blank
         self.motion(SHORT)
         self.win.go("reader")
         self.ends("reader")
@@ -440,6 +467,43 @@ class ActionTests(_Window):
                 QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, place)
                 self.assertEqual(["stop"], stops)
 
+    def dictate(self, state) -> None:
+        self.listen()
+        if state == "notice":
+            self.face._service.upload = lambda *_data: port.Refusal("no_engine")
+        if state != "listening":
+            self.face.talkToggle("button")
+        if state == "reviewing":
+            done = port.ViewModel((), "idle", "", "yazili", "normal", link="ok",
+                                  transcripts=(port.Transcript(dicthide.BLOB, "done", "merhaba"),))
+            with mock.patch.object(self.face._service, "view", return_value=done):
+                self.face.refresh()
+
+    def test_dictation_cancel_is_hit_at_its_final_place_in_the_first_frame(self):
+        bar = self.item("composer")
+        button = next(i for i in shell2.walk(bar) if i.objectName() == "cancelTalk")   # the ring's dock has a twin
+        flags = ("listening", "transcribing", "reviewing")
+        turns = (("ring", "reader"), ("reader", "full"), ("full", "reader"))
+        for state, way, (start, end) in itertools.product((*flags, "notice"), WAYS, turns):
+            with self.subTest(state=state, way=way, start=start, end=end):
+                self.dictate(state)
+                self.assertEqual([state == name for name in flags], [bar.property(name) for name in flags])
+                self.assertEqual(state == "notice", "dict" in self.face.property("notices"))
+                self.rest(end)
+                shell2.frame(self, self.win)
+                place = button.mapToScene(QPointF(button.width() / 2, button.height() / 2)).toPoint()  # without motion
+                self.rest(start)
+                self.motion(SLOW, way)
+                self.win.go(end)
+                self.assertEqual((False, self.rect(end)), (self.get("animating"), shell2.geo(self.win)))
+                shell2.frame(self, self.win)
+                flow = self.face._dict._flow                                   # both of the button's ways end here
+                with mock.patch.object(flow, "cancel", wraps=flow.cancel) as cancel:
+                    QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, place)
+                self.assertEqual((1, False), (cancel.call_count, bar.property("cancelShown")))
+                self.win.go(start)
+                self.assertTrue(self.get("animating"))                         # without it the window glides
+
     def test_a_card_or_a_stop_button_puts_the_window_at_rest(self):
         for name, begin in (("speaking", self.speaking), ("card", self.cards)):
             with self.subTest(case=name):
@@ -502,17 +566,6 @@ class HideTests(_Window):
     def setUp(self) -> None:
         super().setUp()
         self.win.setProperty("stowable", True)
-
-    def listen(self) -> None:
-        self.now = 0.0
-        self.face._clock = lambda: self.now
-        self.mic = dicthide.FakeMic(dicthide.WAV)
-        self.face._service.upload = lambda *_data: dicthide.BLOB
-        self.face.setDictation(lambda: self.mic, True)
-        self.now += 5
-        self.face.talkToggle("button")
-        self.now += 5
-        self.assertEqual("listening", self.face.composer["state"])
 
     def leaves(self):
         return [o for o in self.running() if o.metaObject().className().startswith("Leave")]
@@ -582,8 +635,8 @@ class HideTests(_Window):
 
     def back(self, name) -> None:
         self.win.showNormal()
-        wait_until(lambda: len(self.running()) == 1, WAIT_MS)                  # it arrives
-        wait_until(lambda: not self.running(), WAIT_MS)
+        self.assertTrue(wait_until(lambda: len(self.running()) == 1, WAIT_MS), "it did not arrive")
+        self.assertTrue(wait_until(lambda: not self.running(), WAIT_MS))
         self.ends(name)
 
     def test_a_recording_that_starts_half_way_puts_the_window_at_rest(self):
@@ -599,7 +652,10 @@ class HideTests(_Window):
     def test_a_window_wanted_again_during_the_fade_stays(self):
         self.rest("reader")
         self.motion(SHORT)
-        for wanted in (lambda: self.win.go("full"), lambda: self.win.setProperty("ctlAsk", "stop"), self.listen):
+        tray = mock.Mock(**{"picture.return_value": (QIcon(), True)})          # the real show, no icon is made
+        tray_show, _icon = shell2.shell.stow(mock.Mock(), self.win, tray)
+        for wanted in (tray_show, lambda: self.win.go("full"), lambda: self.win.setProperty("ctlAsk", "stop"),
+                       self.listen):
             self.win.close()
             self.assertEqual((True, 1), (self.get("stowing"), len(self.leaves())))
             wanted()

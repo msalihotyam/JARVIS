@@ -662,6 +662,7 @@ def stow(app, win, tray):
     """WINTRAY2: close hides into the tray; Aç (or a second start) shows. WINCTL1: the other two ask in the
     window; one whose service is elsewhere (no ctlReady) has nothing to restart, and Kapat quits it like the ring menu."""
     def show():
+        win.stay()  # a close fade that still runs would hide it again: an active window gets no activation change
         win.show()
         win.raise_()
         win.requestActivate()
