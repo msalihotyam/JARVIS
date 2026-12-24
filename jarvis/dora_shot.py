@@ -90,6 +90,9 @@ def _own_profile(environ: Mapping[str, str]) -> str:
     home = environ.get("USERPROFILE")
     home = home.replace("/", "\\") if isinstance(home, str) else ""
     drive, rest = ntpath.splitdrive(home)
+    if drive and not rest:  # \\server\share alone is absolute too; \\server, C: and \\?\ or \\.\ names are not
+        server, _, share = drive[2:].partition("\\")
+        return drive if drive.startswith("\\\\") and server not in ("", "?", ".") and share else ""
     return home.rstrip("\\") if drive and rest.startswith("\\") else ""
 
 

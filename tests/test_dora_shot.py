@@ -255,7 +255,10 @@ class TestLook(unittest.TestCase):
                 ("C:\\Users\\dora-ali\\\\", r"C:\Users\dora-ali\x.exe"),
                 ("C:/Users/dora-ali", r"C:\Users\dora-ali\x.exe"),
                 (r"C:\Users\dora-ali", "C:/Users/dora-ali/x.exe"),
-                (r"\\srv\home\dora-ali", r"\\srv\home\dora-ali\x.exe")):
+                (r"\\srv\home\dora-ali", r"\\srv\home\dora-ali\x.exe"),
+                (r"\\srv\dora-ali", r"\\srv\dora-ali\x.exe"),  # the share itself is the profile
+                ("\\\\srv\\dora-ali\\", r"\\SRV\Dora-Ali\x.exe"),
+                ("//srv/dora-ali", r"\\srv\dora-ali\x.exe")):
             with self.subTest(profile=profile, image=image):
                 self.assertIsNone(look(lambda image=image: [win("Kod", image)], environ={"USERPROFILE": profile}))
 
@@ -272,6 +275,19 @@ class TestLook(unittest.TestCase):
                 (r"C:\Users\dora-ali\not.txt", r"C:\x.exe")):  # a title is asked as it is
             with self.subTest(title=title, image=image):
                 self.assertEqual(look(lambda t=title, i=image: [win(t, i)], environ=HOME), Ask("dora", title))
+
+    def test_neg_a_share_profile_takes_only_itself_off(self):
+        for home, image in (
+                (r"\\srv\dora-ali", r"\\srv\dora-ali\Dora\x.exe"),  # the rest counts
+                (r"\\srv\dora-ali", r"\\srv\dora-ali2\x.exe"),
+                (r"\\srv\dora-ali", r"\\srv2\dora-ali\x.exe"),
+                (r"\\dora-ali", r"\\dora-ali\c\x.exe"),  # a server without a share is no folder
+                ("\\\\dora-ali\\", r"\\dora-ali\c\x.exe"),
+                (r"\\\dora-ali", r"\\\dora-ali\x.exe"),
+                (r"\\.\dora-ali", r"\\.\dora-ali\x.exe"),  # device names
+                (r"\\?\dora-ali", r"\\?\dora-ali\x.exe")):
+            with self.subTest(home=home, image=image):
+                self.assertEqual(look(lambda i=image: [win("Kod", i)], environ={"USERPROFILE": home}), Ask("dora", "Kod"))
 
     def test_neg_a_missing_or_not_absolute_profile_takes_nothing_off(self):
         for environ, image in (

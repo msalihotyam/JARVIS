@@ -265,7 +265,7 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     if callable(getattr(service, "upload", None)) and callable(getattr(service, "send", None)):
         # SHOTWIRE1: only an uploading service (the paired remote one) gets a shooter; win is bound late, below
         stamp = wall or time.time
-        shooter = shot_attach.ShotAttach(lambda: shot_attach.screen_of(win)(), lambda: win.hide(), lambda: win.show(),
+        shooter = shot_attach.ShotAttach(lambda: shot_attach.screen_of(win)(), lambda: move(win.hide), lambda: move(win.show),
                                          None, service, lambda: _Stamp(stamp()),
                                          ask=look_for_dora, now=clock)
     face = view.FaceView(service, clock, engine, shooter=shooter, wall=wall, first=first)
@@ -336,8 +336,21 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     def panel_settled(panel):
         store.save_card({"slot": slot, "panel": panel})
 
-    def closed():                                       # DORASHOT2: to the ring or the tray, no unanswered screenshot stays
-        if not win.isVisible() or win.property("shellState") == "ring":
+    own_moves = []                                      # not empty: the screenshot hides or shows the window, nobody closed it
+
+    def move(step):
+        own_moves.append(step)
+        try:
+            step()
+        finally:
+            own_moves.pop()
+
+    def hidden():                                       # DORASHOT2: to the ring or the tray, no unanswered screenshot stays
+        if not own_moves and not win.isVisible():
+            face.shotCancel()
+
+    def to_ring():
+        if win.property("shellState") == "ring":
             face.shotCancel()
 
     def card_dropped(x):
@@ -358,8 +371,9 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     place()
     win.setProperty("sample", bool(sample))
     win.panelSettled.connect(panel_settled)
-    win.visibleChanged.connect(closed)
-    win.shellStateChanged.connect(closed)
+    win.visibleChanged.connect(hidden)
+    win.shellStateChanged.connect(to_ring)
+    win.stowingChanged.connect(face.shotCancel)         # the fade to the tray may end while the screenshot hides the window
     win.cardDropped.connect(card_dropped)
     win.go(card["panel"] if start is None else start)
     win.ringMoved.connect(ring_moved)

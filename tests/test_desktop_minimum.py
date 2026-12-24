@@ -17,6 +17,7 @@ that the unrelated application receives nothing.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import tempfile
 import unittest
@@ -24,7 +25,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from jarvis import desktop_win32
+from jarvis import desktop_win32, dora_shot
 from jarvis.app import TaskInputError, _external_read_payload, decode_task_json, desktop_authority
 from jarvis.connectors.desktop_uia import DesktopUiaConnector
 from jarvis.contracts import (
@@ -383,20 +384,28 @@ class WindowTests(unittest.TestCase):
             run("desktop_window_focus", desk)
 
     @staticmethod
-    def listed(**keep: bool) -> list[tuple[int, str, int, str]]:
-        """What the real lister gives for a readable window 1, an unreadable 2 and a hidden 3."""
+    def listed(*, ok: int = 1, error: int = 0, read=desktop_win32.Win32Desktop.windows, **keep: bool):
+        """What the real lister gives for a readable window 1, an unreadable 2 and a hidden 3.
+        ``ok`` is the answer of EnumWindows; with ``error`` the title of window 1 fails with that code."""
         titles = {1: "Belge", 2: "Dora - Siparişler", 3: "Gizli"}
+
+        def text_of(hwnd, text, _):
+            if error and hwnd == 1:
+                ctypes.set_last_error(error)
+                return 0
+            text.value = titles[hwnd]
+            return len(text.value)
 
         def pid_of(hwnd, pid):
             pid._obj.value = hwnd * 10
 
         user32 = mock.Mock()
-        user32.EnumWindows.side_effect = lambda each, _: [each(hwnd, 0) for hwnd in titles]
+        user32.EnumWindows.side_effect = lambda each, _: [each(hwnd, 0) for hwnd in titles] and ok
         user32.GetForegroundWindow.return_value = 1
         user32.IsWindowVisible.side_effect = lambda hwnd: hwnd != 3
         user32.IsIconic.return_value = 0
         user32.GetWindowThreadProcessId.side_effect = pid_of
-        user32.GetWindowTextW.side_effect = lambda hwnd, text, _: setattr(text, "value", titles[hwnd])
+        user32.GetWindowTextW.side_effect = text_of
         process = {10: ("C:\\a.exe", 7)}
         with (
             mock.patch.object(desktop_win32, "_user32", user32),
@@ -404,13 +413,36 @@ class WindowTests(unittest.TestCase):
                 desktop_win32.Win32Desktop, "_process", side_effect=lambda pid: process.get(pid, ("", 0))
             ),
         ):
-            found = desktop_win32.Win32Desktop().windows(**keep)
+            found = read(desktop_win32.Win32Desktop(), **keep)
+        if not isinstance(found, list):
+            return found
         return [(window.hwnd, window.image, window.created, window.title) for window in found]
 
     def test_unread_process_keeps_its_title(self) -> None:
         self.assertEqual(
             [(1, "C:\\a.exe", 7, "Belge"), (2, "", 0, "Dora - Siparişler")], self.listed(keep_unread=True)
         )
+
+    def test_neg_a_failed_list_or_title_is_not_a_complete_one(self) -> None:
+        for bad in ({"ok": 0}, {"error": 5}, {"error": 8}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(OSError):
+                    self.listed(keep_unread=True, **bad)
+                self.assertEqual([(1, "C:\\a.exe", 7, "" if "error" in bad else "Belge")], self.listed(**bad))
+                asked = self.listed(read=lambda _desk: dora_shot.look(environ={}), **bad)  # the screenshot asks
+                self.assertEqual("unknown", asked.reason)
+
+    def test_a_window_without_a_title_or_closed_meanwhile_is_no_failure(self) -> None:
+        ctypes.set_last_error(5)  # left over from another call
+        self.addCleanup(ctypes.set_last_error, 0)
+        self.assertEqual("Belge", self.listed(keep_unread=True)[0][3])
+        self.assertEqual((1, "C:\\a.exe", 7, ""), self.listed(keep_unread=True, error=1400)[0])
+        user32 = mock.Mock(**{"GetWindowTextW.return_value": 0, "EnumWindows.side_effect": lambda each, _: each(1, 0)})
+        user32.GetForegroundWindow.return_value = user32.IsIconic.return_value = 0
+        ctypes.set_last_error(5)
+        with (mock.patch.object(desktop_win32, "_user32", user32),
+              mock.patch.object(desktop_win32.Win32Desktop, "_process", return_value=("C:\\a.exe", 7))):
+            self.assertEqual([""], [w.title for w in desktop_win32.Win32Desktop().windows(keep_unread=True)])
 
     def test_neg_windows_default_is_unchanged(self) -> None:
         self.assertEqual([(1, "C:\\a.exe", 7, "Belge")], self.listed())

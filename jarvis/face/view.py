@@ -443,6 +443,7 @@ class FaceView(QObject):
         self._shooter, self._shot_busy = shooter, False  # an object with take() and busy; None: no screenshots
         self._shoot.connect(self._take, Qt.ConnectionType.QueuedConnection)
         self._shot_asks = False  # DORASHOT2: a finished screenshot waits in the shooter for the user's answer
+        self._shot_closed = False  # the window was closed while a screenshot was being taken: no question for it
         self._shotYes.connect(self._send_shot, Qt.ConnectionType.QueuedConnection)
         self._speak_n = 0  # speak_requests sent: an owed stop from before a newer one is dropped
         self._stopOwed.connect(self._stop_job, Qt.ConnectionType.QueuedConnection)
@@ -848,7 +849,7 @@ class FaceView(QObject):
                 return self._refuse("not_available")
             if self._shot_busy or self._shot_asks or getattr(self._shooter, "busy", False) is True:
                 return None
-            self._shot_busy = True
+            self._shot_busy, self._shot_closed = True, False
             self.shotBusyChanged.emit()
             self._shoot.emit()  # queued, never a thread: take() touches the QWindow
             return None
@@ -867,7 +868,10 @@ class FaceView(QObject):
             result = getattr(self._shooter, name)()
             waits = self._shot_waits()
             why = getattr(result, "reason", None)  # duck-typed refusal: this module never imports the shooter's
-            if not waits and type(why) is str and why:
+            if waits and self._shot_closed:  # the window was closed meanwhile: forget it as "Vazgeç" does
+                waits = False
+                self._shooter.drop_waiting()
+            elif not waits and type(why) is str and why:
                 self._refuse(why)
         except Exception:
             self._refuse("internal")
@@ -901,8 +905,9 @@ class FaceView(QObject):
 
     @Slot()
     def shotCancel(self):
-        """"Vazgeç", or the shell closed the window: the kept picture is forgotten; no question: nothing."""
+        """"Vazgeç", or the shell closed the window: the kept picture is forgotten, one still being taken is not kept."""
         if not self._shot_asks:
+            self._shot_closed = True  # read by a running take only; the next take starts without it
             return
         try:
             self._shooter.drop_waiting()

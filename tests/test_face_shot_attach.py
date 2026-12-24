@@ -454,6 +454,23 @@ class WaitingTests(AskCase):
         self.assertEqual(shot.send_waiting(), sa.Refused("failed"))
         self.assertEqual((self.client.uploads, shot.waiting, shot.busy), ([], False, False))
 
+    def test_neg_a_clock_that_gives_no_number_keeps_and_uploads_nothing(self):
+        for odd in (True, False, None, "1001", float("nan"), float("inf"), float("-inf")):
+            for at_the_take in (False, True):
+                with self.subTest(odd=str(odd)[:20], at_the_take=at_the_take):
+                    shot = self.asked()
+                    if at_the_take:  # the picture's own time is the odd one, then the clock sticks
+                        shot._kept[0] = (*shot._kept[0][:2], odd)
+                    shot._now = lambda odd=odd: odd
+                    if isinstance(shot.send_waiting(), sa.Done):
+                        self.fail("sent")
+                    self.assertEqual((self.client.uploads, shot._kept), ([], []))
+                    shot = self.asked()
+                    if at_the_take:
+                        shot._kept[0] = (*shot._kept[0][:2], odd)
+                    shot._now = lambda odd=odd: odd
+                    self.assertEqual((shot.waiting, shot._kept), (False, []))
+
     def test_client_that_raises_after_the_upload_is_not_tried_again(self):
         shot = self.asked(client=FakeClient(send_raises=OSError("gone")))
         self.assertIsInstance(shot.send_waiting(), sa.Refused)

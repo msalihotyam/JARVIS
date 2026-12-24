@@ -120,7 +120,9 @@ class ShotAttach:
         return fresh
 
     def _fresh(self, asked_at):
-        return 0 <= self._now() - asked_at < ANSWER_SECONDS
+        now = self._now()  # a bool counts as 0 or 1 in the sum, so a stuck clock would keep the picture
+        return (type(now) in (int, float) and type(asked_at) in (int, float)
+                and 0 <= now - asked_at < ANSWER_SECONDS)
 
     def drop_waiting(self):
         self._kept.clear()

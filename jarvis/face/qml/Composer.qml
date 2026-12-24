@@ -34,6 +34,7 @@ Item {
     readonly property string given: typeof c.text === "string" ? c.text : ""
     readonly property string fixes: summary(c.corrections)
     readonly property string shotAsk: face && typeof face.shotQuestion === "string" ? face.shotQuestion : ""   // DORASHOT2: "" = nothing is asked
+    onShotAskChanged: if (shotAsk === "" && (shotSend.focus || shotCancel.focus)) edit.forceActiveFocus()   // a hidden button never keeps the keyboard
     readonly property var dictNote: {                               // the failed-dictation notice, else null
         var n = face ? face.notices : null
         return n && typeof n === "object" && n["dict"] && typeof n["dict"] === "object" ? n["dict"] : null
@@ -356,6 +357,7 @@ Item {
                     Item {                                          // DORASHOT2: the taken picture waits for Salih's answer
                         objectName: "shotQuestion"
                         visible: bar.shotAsk !== ""
+                        enabled: visible
                         width: parent.width
                         height: bar.hit
                         Accessible.role: Accessible.AlertMessage
@@ -385,6 +387,7 @@ Item {
                                 onActivated: face.shotSend()
                             }
                             TextButton {
+                                id: shotCancel
                                 objectName: "shotCancel"
                                 label: "Vazgeç"
                                 keys: true

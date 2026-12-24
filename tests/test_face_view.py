@@ -2449,6 +2449,33 @@ class ShotQuestionTests(unittest.TestCase):  # DORASHOT2
         self.assertEqual(shooter.calls, [("take", True), ("drop", False)])
         self.assertEqual((face.shotQuestion, face.lastRefusal), ("", ""))
 
+    def test_a_close_while_the_picture_is_taken_forgets_it(self):  # DORASHOT2FIX2
+        for queued in (True, False):  # before the take starts, and inside it
+            with self.subTest(queued=queued):
+                shooter = AskingShooter()
+                face = shooter.face = view.FaceView(None, Clock(), shooter=shooter)
+                plain = shooter.take
+                if not queued:
+                    shooter.take = lambda: (plain(), face.shotCancel())[0]
+                face.attachScreenshot()
+                if queued:
+                    face.shotCancel()
+                APP.processEvents()
+                self.assertEqual(shooter.calls, [("take", True), ("drop", True)])
+                self.assertEqual((face.shotQuestion, face.shotBusy, face.lastRefusal), ("", False, ""))
+                shooter.take = plain  # the next one asks again
+                face.attachScreenshot()
+                APP.processEvents()
+                self.assertEqual((face.shotQuestion, len(shooter.calls)), (self.SENTENCE, 3))
+
+    def test_neg_a_close_during_a_take_whose_drop_raises_shows_no_question(self):
+        shooter = AskingShooter(drop=OSError("x"))
+        face = shooter.face = view.FaceView(None, Clock(), shooter=shooter)
+        face.attachScreenshot()
+        face.shotCancel()
+        APP.processEvents()
+        self.assertEqual((face.shotQuestion, face.shotBusy, face.lastRefusal), ("", False, "internal"))
+
     def test_a_drop_that_raises_still_takes_the_row_away(self):
         face, _shooter = self.ask(drop=OSError("x"))
         face.shotCancel()

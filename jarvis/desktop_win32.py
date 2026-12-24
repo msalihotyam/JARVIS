@@ -330,6 +330,7 @@ _PATTERNS = {
 _INVOKE = 3
 _VALUE_SET_VALUE = 3
 _VALUE_IS_READ_ONLY = 5  # slot 4, get_CurrentValue, is never called
+_WINDOW_GONE = 1400  # ERROR_INVALID_WINDOW_HANDLE: it closed while the list was read
 
 _DPI_PER_MONITOR_AWARE_V2 = -4
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -413,11 +414,14 @@ class Win32Desktop:
 
     def windows(self, *, keep_unread: bool = False) -> list[DesktopWindow]:
         """The visible windows. ``keep_unread`` also keeps one whose process cannot be opened, with an
-        empty image and created 0: a window without an identity, only to be looked at."""
+        empty image and created 0: a window without an identity, only to be looked at. Then a list or a
+        title that was not read raises OSError, as the caller must not take it for a complete one."""
         handles: list[int] = []
-        _user32.EnumWindows(
+        listed = _user32.EnumWindows(
             _WNDENUMPROC(lambda hwnd, _: bool(handles.append(hwnd) or True)), 0
         )
+        if keep_unread and not listed:
+            raise OSError("the windows could not be listed")
         foreground = _user32.GetForegroundWindow() or 0
         found = []
         for hwnd in handles:
@@ -429,7 +433,10 @@ class Win32Desktop:
             if not image and not keep_unread:
                 continue
             title, class_name = ctypes.create_unicode_buffer(512), ctypes.create_unicode_buffer(256)
-            _user32.GetWindowTextW(hwnd, title, 512)
+            ctypes.set_last_error(0)  # 0 characters is also the answer for a window without a title
+            if (not _user32.GetWindowTextW(hwnd, title, 512) and keep_unread
+                    and ctypes.get_last_error() not in (0, _WINDOW_GONE)):
+                raise OSError("a window title could not be read")
             _user32.GetClassNameW(hwnd, class_name, 256)
             found.append(
                 DesktopWindow(

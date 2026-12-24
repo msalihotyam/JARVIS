@@ -23,7 +23,8 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from jarvis.dora_shot import Ask  # noqa: E402
-from jarvis.face import local_service, net_server, port, service_config, service_host, shell, shot_attach, wire  # noqa: E402
+from jarvis.face import local_service, net_server, port, service_config, service_host, shell  # noqa: E402
+from jarvis.face import shot_attach, tokens, wire  # noqa: E402
 from jarvis.face.port import Command  # noqa: E402
 from tests.test_face_host_feed import NOW, make_root  # noqa: E402
 from tests.test_face_host_parity import Transcriber, _speaking_tts  # noqa: E402
@@ -75,7 +76,7 @@ class Remote(LocalShape):
 
 class WireCase(unittest.TestCase):
     def build(self, service, answer=None):
-        self.now, self.answer, self.looks = 0.0, answer, []
+        self.now, self.answer, self.looks, self.meanwhile = 0.0, answer, [], lambda: None
         look = mock.patch("jarvis.dora_shot.look", self.look)  # no test lists the real windows
         look.start()
         self.addCleanup(look.stop)
@@ -98,6 +99,7 @@ class WireCase(unittest.TestCase):
 
     def look(self):
         self.looks.append(self.visible[-1:])
+        self.meanwhile()  # what happens to the window while the screenshot has it hidden
         return self.answer
 
     def shoot(self, face):
@@ -313,6 +315,116 @@ class QuestionTest(WireCase):
             APP.sendEvent(win, QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier, "", True))
         APP.processEvents()
         self.assertEqual((face.shotQuestion, service.uploads), (SENTENCE, []))
+
+    def test_an_answered_or_forgotten_question_gives_the_keyboard_back(self):
+        """DORASHOT2FIX2: a hidden button that keeps the focus would send the next picture on a plain Return."""
+        def expire():
+            self.now += 60.0
+            self.face._watch()
+
+        def hide_and_show():
+            self.win.hide()
+            APP.processEvents()
+            self.win.show()
+
+        def ring_and_back():
+            self.win.close()
+            self.assertTrue(until(lambda: self.face.shotQuestion == ""))
+            self.assertTrue(self.win.go("reader"))
+
+        enter = lambda: self.key(Qt.Key.Key_Return)  # noqa: E731
+        for name, sent in (("shotSend", 1), ("shotCancel", 0)):
+            for way, uploads in ((enter, sent), (lambda n=name: self.click(n), sent), (expire, 0),
+                                 (hide_and_show, 0), (ring_and_back, 0)):
+                with self.subTest(button=name, way=getattr(way, "__name__", "click")):
+                    win, face, service = self.asked()
+                    field = find(win, "composerText")
+                    find(win, name).forceActiveFocus()
+                    self.assertTrue(find(win, name).hasActiveFocus())
+                    way()
+                    self.assertEqual((face.shotQuestion, len(service.uploads)), ("", uploads))
+                    win.requestActivate()
+                    self.assertTrue(QTest.qWaitForWindowActive(win, 5000))
+                    self.assertTrue(until(field.hasActiveFocus))
+                    self.key(Qt.Key.Key_X)
+                    self.assertEqual(field.property("text"), "x")
+                    self.key(Qt.Key.Key_Backspace)
+                    self.shoot(face)  # the next picture asks again, and nobody has answered yet
+                    self.assertEqual(face.shotQuestion, SENTENCE)
+                    win.requestActivate()
+                    self.assertTrue(QTest.qWaitForWindowActive(win, 5000))
+                    self.key(Qt.Key.Key_Return)
+                    self.assertEqual((face.shotQuestion, len(service.uploads)), (SENTENCE, uploads))
+                    win.hide()
+
+    def test_neg_a_question_that_ends_while_the_field_is_away_leaves_no_button_armed(self):
+        for name in ("shotSend", "shotCancel"):  # listening and transcribing take the text field away
+            with self.subTest(name):
+                win, face, service = self.asked()
+                field, scroll = find(win, "composerText"), find(win, "composerScroll")
+                find(win, name).forceActiveFocus()
+                scroll.setVisible(False)
+                self.now += 60.0
+                face._watch()
+                self.assertEqual(face.shotQuestion, "")
+                self.shoot(face)
+                win.requestActivate()
+                self.assertTrue(QTest.qWaitForWindowActive(win, 5000))
+                self.key(Qt.Key.Key_Return)
+                self.assertEqual((face.shotQuestion, service.uploads), (SENTENCE, []))
+                scroll.setVisible(True)
+                self.assertTrue(field.hasActiveFocus())
+                win.hide()
+
+    def test_the_end_of_a_question_takes_the_focus_from_nobody_else(self):
+        win, _face, _service = self.asked()
+        other = win.contentItem().childItems()[0]  # any item outside the question
+        other.forceActiveFocus()
+        self.click("shotCancel")
+        self.assertTrue(other.hasActiveFocus())
+
+    def test_a_close_during_the_screenshot_leaves_no_question_and_no_picture(self):
+        def tray():
+            win.setProperty("stowable", True)
+            win.close()
+            self.assertTrue(win.property("stowing"))
+
+        # so long that a fade ends here only because the screenshot hides the window
+        slow = mock.patch.object(tokens, "as_qml_dict", lambda whole=tokens.as_qml_dict: {**whole(), "motion_out": 600000})
+        slow.start()
+        self.addCleanup(slow.stop)
+
+        # (name, before the click, after the click but before the take, inside the take)
+        for name, *steps in (("ring_queued", None, lambda: win.go("ring"), None),
+                             ("ring_inside", None, None, lambda: win.go("ring")),
+                             ("hidden_queued", None, lambda: win.hide(), None),
+                             ("fade_from_queued", None, tray, None),
+                             ("fade_running", tray, None, None)):
+            with self.subTest(name):
+                before, queued, inside = (step or (lambda: None) for step in steps)
+                service = Remote()
+                win, face = self.build(service, Ask("dora", TITLE))
+                self.meanwhile = inside
+                APP.processEvents()  # the window has arrived: its own arrival would end the fade
+                before()
+                with self.grab():
+                    face.attachScreenshot()
+                    queued()
+                    APP.processEvents()
+                self.assertEqual((len(self.looks), face.shotQuestion, face._shooter._kept), (1, "", []))
+                self.assertEqual((service.uploads, face.lastRefusal, face.shotBusy), ([], "", False))
+                self.assertFalse(win.property("stowing"))
+                self.meanwhile = lambda: None
+                win.setProperty("stowable", False)
+                win.show()
+                self.shoot(face)  # the next one asks again
+                self.assertEqual(face.shotQuestion, SENTENCE)
+
+    def test_a_screenshot_from_the_ring_still_asks(self):
+        win, face = self.build(Remote(), Ask("dora", TITLE))
+        win.go("ring")
+        self.shoot(face)
+        self.assertEqual((face.shotQuestion, len(face._shooter._kept)), (SENTENCE, 1))
 
     def test_tab_without_a_question_stays_in_the_field(self):
         win, _face = self.build(Remote())
