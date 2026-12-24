@@ -2,6 +2,7 @@
 import json
 import tempfile
 import unittest
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 
 from jarvis import brain_choice, brain_menu, brain_override, model_catalog
@@ -117,6 +118,25 @@ class MenuTest(unittest.TestCase):
                 self.assertEqual(brain_menu.choose("opus", "low", catalog), Refused("unknown_model"))
             self.assertEqual(brain_menu.menu([second, alias]), {"opus": ("max",)})  # the first alias row decides
         each(self, [{"id": "opus"}, *(row("opus", bad) for bad in (None, 5, "low", {"low": 1}))], check)
+
+    def test_subclass_row_keeps_first_place(self):
+        class Text(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                raise RuntimeError("compared")
+
+        class Row(dict):
+            def get(self, *_):
+                raise RuntimeError("read")
+
+        def check(alias):
+            self.assertEqual(brain_menu.choose("opus", "max", [alias, row("opus", ["max"])]), Refused("unknown_model"))
+            alias = type(alias)(alias) if type(alias) is not defaultdict else defaultdict(list, alias)
+            alias["efforts"] = ["low"]
+            self.assertEqual(brain_menu.menu([alias, row("opus", ["max"])]), {"opus": ("low",)})
+        each(self, [OrderedDict(id="opus"), defaultdict(list, id="opus"), Row(id="opus"), {"id": Text("opus")},
+                    OrderedDict(id=Text("opus"))], check)
 
     def test_full_id_row_without_efforts_is_skipped(self):
         for bad in (None, 5, "low"):

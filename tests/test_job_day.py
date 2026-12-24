@@ -137,6 +137,28 @@ class ContractTests(Base):
         self.put(job())
         self.assertEqual([r[1::2] for r in job_day.load(self.dir, NOON)], [("running", None)])
 
+    def test_job_run_again_after_its_finish_line_is_not_done(self):
+        """A conv job id is used again: today's file repeats yesterday's finish, then holds the new run."""
+        old = NOON - DAY
+        for ended in ("done", "failed", "stopped"):
+            for state in ("running", "stopping", "stop_failed"):
+                self.put(job(ended + state, ended, start=old), wall=old)
+                self.put(job(ended + state, ended, start=old), job(ended + state, state, start=old + 60))
+        rows = job_day.load(self.dir, NOON)
+        self.assertEqual([r[1:] for r in rows],
+                         [(s, old * 1000, None) for s in ("running", "stopping", "stop_failed")] * 3)
+
+    def test_second_run_that_ended_wins_over_the_first(self):
+        self.put(job(state="failed", start=NOON - DAY), wall=NOON - DAY)
+        self.put(job(state="failed", start=NOON - DAY), job(start=NOON), job(state="done", start=NOON))
+        self.assertEqual([r[1::2] for r in job_day.load(self.dir, NOON)], [("done", NOON * 1000 + 5)])
+
+    def test_new_run_in_the_file_read_first_wins_over_the_old_finish(self):
+        """The clock is set back over midnight: today's lines lie in yesterday's file and repeat the finish later."""
+        self.put(job(state="done", start=NOON - 60), job(start=NOON), wall=NOON - DAY)
+        self.put(job(state="done", start=NOON - 60))
+        self.assertEqual([r[1::2] for r in job_day.load(self.dir, NOON)], [("running", None)])
+
     def test_rows_of_one_file_keep_their_order(self):
         self.put(job(state="done", start=NOON), job(state="running", start=NOON - 60))  # clock set back inside the day
         self.assertEqual([r[1::2] for r in job_day.load(self.dir, NOON)], [("running", None)])

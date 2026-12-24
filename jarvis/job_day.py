@@ -111,6 +111,7 @@ def load(folder, wall):
     A job is all its rows: the first start, the first title that is not empty, the newest state and end.
     Newest is the line order inside one file. Between the files it is the later time, as a clock set back over
     midnight puts the newer row in the file read first; when the times do not tell, the later file wins.
+    That time is the newest line's own: a job id can run again, and the first start would date the new run too early.
     One process writes (the service); two reads one after the other can differ by one line.
     """
     try:
@@ -129,12 +130,12 @@ def load(folder, wall):
                     if got is None:
                         return Refused("unreadable")
                     job_id, row = got
-                    of_day[job_id] = _join(of_day.get(job_id, row), row)
-                for job_id, row in of_day.items():
-                    first = rows.get(job_id, row)
-                    older = row[1] != jr.UNKNOWN_OUTCOME and _time(row) < _time(first)
-                    rows[job_id] = _join(first, row, older)
-        return list(rows.values())
+                    of_day[job_id] = _join(of_day.get(job_id, (row,))[0], row), _time(row)
+                for job_id, (row, time) in of_day.items():
+                    first, first_time = rows.get(job_id, (row, time))
+                    older = row[1] != jr.UNKNOWN_OUTCOME and time < first_time
+                    rows[job_id] = _join(first, row, older), time
+        return [row for row, _ in rows.values()]
     except Exception:
         return Refused("io")
 

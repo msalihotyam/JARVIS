@@ -23,10 +23,12 @@ def menu(catalog: Any) -> dict[str, tuple[str, ...]]:
     """{family: its efforts, lowest first} for the families that catalog (the list from rows()) names; never raises.
 
     () is a family that takes no effort setting; a missing key is a family the catalog does not offer.
-    The first alias row decides alone: without an effort list its family is not offered, whatever other rows say."""
+    The first alias row decides alone: without an effort list its family is not offered, whatever other rows say.
+    A subclass of dict or str counts as a row too: skipping it would let a later alias row decide."""
     if type(catalog) not in (list, tuple):
         return {}
-    listed = [(row["id"], row.get("efforts")) for row in catalog if type(row) is dict and type(row.get("id")) is str]
+    listed = [(str.__str__(dict.get(row, "id")), dict.get(row, "efforts")) for row in catalog
+              if isinstance(row, dict) and isinstance(dict.get(row, "id"), str)]
     offered = {}
     for family in brain_override.FAMILIES:
         own = ([efforts for model, efforts in listed if model == family][:1]
