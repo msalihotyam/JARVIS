@@ -24,7 +24,9 @@ from jarvis.face import connect, shell, ui_gc, view  # noqa: E402
 APP = QGuiApplication.instance() or QGuiApplication([])
 
 
-KEPT = []   # views a pool worker may still use after a timeout: held until the process ends, collection stays off
+KEPT = []   # views a pool worker may still use after a timeout: held until the process ends
+TIMED_OUT = threading.Event()   # set by the first such timeout, with or without a view: collection then stays off
+WAIT_S = 30   # for one step of a worker: ample under load, and a worker that raised cannot hang the run
 
 
 def own_views(case):
@@ -39,6 +41,7 @@ def own_views(case):
 
     def release():
         if not QThreadPool.globalInstance().waitForDone(5000):
+            TIMED_OUT.set()
             KEPT.extend(made)
             case.fail("the pool is still busy: its views are kept and collection stays off")
         for face in made:
@@ -46,7 +49,7 @@ def own_views(case):
                 shiboken6.delete(face)
 
     def restore():
-        if not KEPT:
+        if not TIMED_OUT.is_set():
             gc.enable()
 
     if gc.isenabled():
@@ -96,6 +99,8 @@ def live_views():
 
 class CollectorCase(unittest.TestCase):
     def setUp(self):
+        if TIMED_OUT.is_set():   # these tests need collection on, and a pool worker may still use a view
+            self.fail("an earlier test left the pool busy: collection stays off")
         gc.collect()   # what earlier tests dropped goes here, not on a worker
         self.addCleanup(self.no_new_view_is_left, weakref.WeakSet(live_views()))   # registered first, so it runs last
         self.addCleanup(gc.set_threshold, *gc.get_threshold())
@@ -196,14 +201,14 @@ class InstallTests(CollectorCase):
         thread = threading.Thread(target=work)
         thread.start()
         try:
-            holds.wait()
+            self.assertTrue(holds.wait(WAIT_S), "the worker never took the view")
             ui_gc.uninstall()
             self.assertIsNotNone(face(), "the worker still holds it")
             self.assertFalse(gc.isenabled())
             self.assertIsNone(ui_gc._installed)
             self.runs.clear()
             let_go.set()
-            dropped.wait()
+            self.assertTrue(dropped.wait(WAIT_S), "the worker never dropped the view")
             self.assertEqual(self.runs, [], "no collection on the worker")
             gc.collect()   # here, on the UI thread
             self.assertTrue(thread.is_alive())
@@ -296,15 +301,16 @@ class InstallTests(CollectorCase):
 
 
 class OwnViewsTests(CollectorCase):
-    def end_of_a_test(self, done):
-        """One view, then every cleanup of own_views with a pool that is done or not.
+    def end_of_a_test(self, done, makes_a_view=True):
+        """One view or none, then every cleanup of own_views with a pool that is done or not.
         Returns (the view, did the cleanups pass, collection on or off at each delete, KEPT)."""
         case, states, kept, real = unittest.TestCase(), [], [], shiboken6.delete
         own_views(case)
-        face = view.FaceView(SimpleNamespace(), lambda: 0.0)
-        self.addCleanup(lambda: shiboken6.isValid(face) and real(face))
+        face = view.FaceView(SimpleNamespace(), lambda: 0.0) if makes_a_view else None
+        self.addCleanup(lambda: face is not None and shiboken6.isValid(face) and real(face))
         pool = SimpleNamespace(globalInstance=lambda: SimpleNamespace(waitForDone=lambda _ms: done))
-        with mock.patch(f"{__name__}.QThreadPool", pool), mock.patch(f"{__name__}.KEPT", kept), mock.patch.object(
+        with mock.patch(f"{__name__}.QThreadPool", pool), mock.patch(f"{__name__}.KEPT", kept), mock.patch(
+                f"{__name__}.TIMED_OUT", threading.Event()), mock.patch.object(
                 shiboken6, "delete", lambda found: (states.append(gc.isenabled()), real(found))):
             passed = case.doCleanups()
         return face, passed, states, kept
@@ -322,16 +328,44 @@ class OwnViewsTests(CollectorCase):
         self.assertTrue(shiboken6.isValid(face))
         self.assertFalse(gc.isenabled())
 
+    def test_neg_a_busy_pool_without_a_view_keeps_collection_off(self):
+        _none, passed, states, kept = self.end_of_a_test(done=False, makes_a_view=False)
+        self.assertEqual((passed, states, kept), (False, [], []))
+        self.assertFalse(gc.isenabled())
+
+    def test_neg_a_collector_case_after_a_timeout_does_not_turn_collection_on(self):
+        gc.disable()   # as the timeout left it
+        self.runs.clear()
+        case, late = CollectorCase(), threading.Event()
+        late.set()
+        with mock.patch(f"{__name__}.TIMED_OUT", late):
+            try:
+                with self.assertRaisesRegex(self.failureException, "left the pool busy"):
+                    case.setUp()
+                self.assertFalse(gc.isenabled())
+            finally:
+                case.doCleanups()
+        self.assertFalse(gc.isenabled())
+        self.assertEqual(self.runs, [])
+
     def test_neg_a_live_view_left_as_garbage_fails_its_test(self):
         for free in (False, True):
             with self.subTest(free=free):
+                gc.disable()   # the cleanups of case go back to this: off until they end
+                gc.set_threshold(1, 10**6, 10**6)   # and to this: were collection on, the next allocations would collect
                 case = CollectorCase()
                 case.setUp()
                 face = view.FaceView(SimpleNamespace(), lambda: 0.0)
                 if free:
                     shiboken6.delete(face)
+                gc.disable()   # setUp turned it on
+                gc.set_threshold(1, 10**6, 10**6)
+                self.runs.clear()
                 del face   # a cycle: it stays until somebody collects
-                self.assertEqual(case.doCleanups(), free)
+                passed = case.doCleanups()
+                gc.disable()   # else a red assert below would print a list that grows with every collection
+                self.assertEqual(passed, free)
+                self.assertEqual(self.runs, [], "a collection before the guard looked could free the view")
                 gc.collect()
 
 
