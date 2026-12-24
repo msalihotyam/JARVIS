@@ -205,6 +205,10 @@ def _taken(folder: Path, gates: Path, group: str) -> tuple[list[str], list[str]]
     return taken, []
 
 
+def _same_text(path: Path) -> str:
+    return os.path.normcase(str(path).removeprefix("\\\\?\\"))
+
+
 def build(group: str, shadow: Path, drills: Path, takeover: Path, gates: Path) -> Feed | Refused:
     """The gate input for ``group``. Never raises; Refused only for an unknown group or a path no source can have."""
     plain = _group(group)
@@ -219,6 +223,10 @@ def build(group: str, shadow: Path, drills: Path, takeover: Path, gates: Path) -
         checked.append(full)
     # the text that was checked is the one that is read; a half-built Path has a text but no "/"
     shadow, drills, takeover, gates = checked
+    earlier = gate.GROUPS[:gate.GROUPS.index(group)]
+    others = [drills / f"{group}.json", *(takeover / f"{g}.json" for g in earlier), *(gates / f"{g}.txt" for g in earlier)]
+    if _same_text(shadow) in map(_same_text, others):  # read twice, a writer in between could feed both readers
+        return Refused("--shadow: also a drill receipt, takeover record or gate output")
     rows, note = _shadow(shadow)
     notes = [note]
     receipt = _receipt(drills, group)

@@ -753,6 +753,46 @@ class GateFeedPathTests(unittest.TestCase):
         self.assertFalse((elsewhere / "input.json").exists())
         self.assertEqual(json.loads((self.dir / "input.json").read_text(encoding="utf-8")), built.data)
 
+    def test_checked_absolute_sources_are_the_ones_read(self):
+        """The working folder changes at every step from the last check on; the other folder holds nothing."""
+        want, elsewhere, real = self.build(), self.dir / "elsewhere", feed._bytes
+        elsewhere.mkdir()
+        sources = [p.relative_to(self.dir) for p in (self.shadow, self.drills, self.takeover, self.gates)]
+        self.assertEqual((len(want.data["shadow"]), len(want.data["drills"]), len(want.data["taken_over"])), (5, 1, 2))
+        checked_path, seen = feed._checked_path, []
+
+        def check(name, path):
+            full = checked_path(name, path)
+            if name == "--gates":
+                os.chdir(elsewhere)
+            return full
+
+        def read(path, cap):
+            self.assertTrue(path.is_absolute(), path)
+            seen.append(path)
+            return real(path, cap)
+        with chdir(self.dir), mock.patch.object(feed, "_checked_path", check), mock.patch.object(feed, "_bytes", read):
+            got = feed.build(GROUP, *sources)
+            self.assertEqual(Path.cwd().name, "elsewhere")
+        self.assertEqual(got, want)
+        self.assertEqual(seen[:2], [self.shadow, self.drills / f"{GROUP}.json"])
+
+    def test_neg_shadow_that_is_another_source_refused_before_any_read(self):
+        text = "--shadow: also a drill receipt, takeover record or gate output"
+        first = feed.gate.GROUPS[0]
+        receipt = self.drills / f"{GROUP}.json"
+        others = [receipt, self.takeover / f"{first}.json", self.gates / f"{first}.txt",
+                  self.drills / ".." / self.drills.name / receipt.name]
+        if sys.platform == "win32":
+            others += [Path(str(receipt).upper()), Path(f"\\\\?\\{receipt}")]
+        for shadow in others:
+            with self.subTest(str(shadow)[-40:]), mock.patch.object(feed, "_bytes") as read:
+                self.assert_refused(feed.build(GROUP, shadow, self.drills, self.takeover, self.gates), text)
+                read.assert_not_called()
+        # another group's receipt is not read here, so it is only a file with no shadow rows in it
+        self.assertIsInstance(feed.build(GROUP, self.drills / f"{first}.json", self.drills, self.takeover, self.gates),
+                              feed.Feed)
+
     def test_neg_failed_write_removes_the_file_at_the_checked_path(self):
         built = self.build()
 

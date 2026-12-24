@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
+import tracemalloc
 import unittest
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
@@ -197,7 +199,8 @@ class ActCleanTests(unittest.TestCase):
         self.assertEqual(list(res.outcomes), ["#0", "#1", "L1"])
         self.assertIn("lane id not allowed", res.outcomes["#0"].reason)
         self.assertIn("malformed entry", res.outcomes["#1"].reason)
-        self.assertEqual(self.log, [("probe", "L1")] * 2 + [("remove", "L1 worktree-L1")])
+        self.assertEqual(res.outcomes["L1"], self.NOT_PLAIN)  # nobody can tell where junk's worktree is
+        self.assertEqual(self.log, [])
 
     def test_neg_entry_changed_by_the_probe_is_not_followed(self) -> None:
         entry = self.lane()
@@ -388,13 +391,18 @@ class ActCleanTests(unittest.TestCase):
                     self.assertEqual(res.outcomes["L1"].reason, (
                         f"folder unreadable ({error.__name__}): remove {said}" if issubclass(error, OSError)
                         else f"check raised {error.__name__}"))
-                    self.assertEqual(res.outcomes["L2"].action, "removed")
+                    # L1's path cannot be walked now, so it may lead into L2
+                    self.assertEqual(res.outcomes["L2"], m.Outcome(
+                        "refused", f"another entry's worktree path cannot be followed: {error.__name__}")
+                        if issubclass(error, OSError) else m.Outcome("unclear", "check raised RuntimeError"))
+                    self.assertEqual([what for kind, what in self.log if kind == "remove"], ["L1 worktree-L1"])
 
     def test_neg_raising_entry_keeps_the_record_of_the_others(self) -> None:
         res = self.act([self.lane("L1"), _Raising(), self.lane("L2")])
         self.assertTrue(res.acted)
         self.assertEqual(res.outcomes["#1"], m.Outcome("kept", "check raised ValueError"))
-        self.assertEqual([res.outcomes[k].action for k in ("L1", "L2")], ["removed", "removed"])
+        self.assertEqual([res.outcomes[k] for k in ("L1", "L2")], [self.NOT_PLAIN] * 2)
+        self.assertEqual(self.log, [])
 
     def test_planned_lane_removed(self) -> None:
         plan = [self.lane("L1"), self.lane("L2", commits=[C1, H], on_main=[C1, H]),
@@ -433,7 +441,7 @@ class ActCleanTests(unittest.TestCase):
     def test_neg_folder_that_holds_another_entrys_worktree_refused(self) -> None:
         # git status hides an ignored inner worktree and git worktree remove deletes both
         inner = os.path.join(str(self.base), "L1", ".claude", "worktrees", "N1")
-        for worktree in (inner, inner.upper(), os.path.join(str(self.base), "x", "..", "L1", "N1")):
+        for worktree in (inner, inner.upper(), inner.replace("\\", "/")):
             for over in ({}, {"verdict": "preserve"}, {"verdict": "unknown"}, {"head": None}):
                 nested = {**self.lane("L1"), "lane": "N1", "branch": "worktree-N1",
                           "worktree": worktree, **over}
@@ -459,6 +467,8 @@ class ActCleanTests(unittest.TestCase):
                     self.assertEqual(res.outcomes["N1"].action, "refused")
 
     HELD = m.Outcome("refused", "another entry's worktree is inside it")
+    NOT_PLAIN = m.Outcome("refused", "another entry's worktree is not a plain absolute path")
+    LOST = m.Outcome("refused", "another entry's worktree path cannot be followed")
 
     def link(self, target: Path, name: str) -> Path:
         """A junction at ``name`` (under the temp folder), removed before the temp folder is."""
@@ -470,7 +480,8 @@ class ActCleanTests(unittest.TestCase):
 
     def inner(self, worktree: object) -> dict[str, Any]:
         """An entry for the worktree of N1, spelled as ``worktree``."""
-        return {**self.lane("L2"), "lane": "N1", "branch": "worktree-N1", "worktree": str(worktree)}
+        return {**self.lane("L2"), "lane": "N1", "branch": "worktree-N1",
+                "worktree": str(worktree) if isinstance(worktree, Path) else worktree}
 
     def test_neg_inner_worktree_by_an_alias_path_refused(self) -> None:
         entry = self.lane("L1")
@@ -533,46 +544,193 @@ class ActCleanTests(unittest.TestCase):
         self.assertEqual(res.outcomes["L2"].action, "removed")
         self.assertEqual(res.outcomes["L1"], self.HELD)
 
-    def test_neg_path_that_cannot_be_resolved_refuses_by_name(self) -> None:
-        entry, real = self.lane("L1"), os.path.realpath
-        seen: list[str] = []
+    def test_neg_worktree_value_that_is_not_one_plain_path_refused(self) -> None:
+        (self.base / "L1" / "N1").mkdir(parents=True)
+        base, seen, real = str(self.base), list[str](), os.lstat
+        inner = os.path.join(base, "L1", "N1")
+        dotted = os.path.join(base, "x", "..", "L1", "N1")
 
-        def spy(path: Any, **kw: Any) -> str:
+        def spy(path: Any) -> os.stat_result:
             seen.append(str(path))
-            return real(path, **kw)
-        # not a plain local path: the name decides and that path is never looked up
-        for worktree in (r"\\host\share\L1\N1", "\\\\?\\" + str(self.base / "L1" / "N1"),
-                         os.path.join("L1", "N1"), r"\L1\N1", os.path.join(str(self.tmp), "o", "..", "L1", "N1")):
-            with self.subTest(worktree=worktree), mock.patch.object(os.path, "realpath", spy):
-                seen.clear()
-                self.assertEqual(self.act([entry, self.inner(worktree)]).outcomes["L1"], self.HELD)
-                self.assertEqual(set(seen), {entry["worktree"]})
-        outside = self.tmp / "o" / "L1" / "N1"
-        other = self.tmp / "o" / "x" / "N1"
-        for path, answer in ((outside, PermissionError("no")), (outside, OSError("no")), (outside, ValueError("no")),
-                             (outside, r"\\host\share\x\N1"), (other, r"\\host\share\L1\N1"),
-                             (other, "\\\\?\\Volume{0}\\L1\\N1")):
-            def answering(asked: Any, path: Path = path, answer: Any = answer, **kw: Any) -> str:
-                if Path(asked) != path:
-                    return real(asked, **kw)
-                if isinstance(answer, Exception):
-                    if not kw.get("strict"):  # as the real one: only a strict call tells
-                        return str(asked)
-                    raise answer
-                return answer
-            with self.subTest(path=path, answer=answer), mock.patch.object(os.path, "realpath", answering):
-                self.assertEqual(self.act([entry, self.inner(path)]).outcomes["L1"], self.HELD)
+            return real(path)
+
+        class Same(str):  # says that it is the lane's own entry
+            __hash__ = str.__hash__
+
+            def __eq__(self, _other: object) -> bool:
+                return True
+        for worktree in (
+                dotted, dotted.replace("\\", "/"), "\\\\localhost\\C$" + inner[2:], "//localhost/C$" + inner[2:],
+                "\\\\?\\" + inner, "\\\\.\\" + inner, os.path.join(base, ".", "L1", "N1"), inner.encode(), 7, 0, True,
+                None, [inner], {"path": inner}, Same(inner), os.path.join(base, "L1.", "N1"),
+                os.path.join(base, "L1 ", "N1"), os.path.join(base, "L1::$INDEX_ALLOCATION", "N1"),
+                inner + "\0", inner + " ", " " + inner, os.path.join(base, "L\uff11", "N1"), base[:2],
+                r"\\host\share\L1\N1", os.path.join("L1", "N1"), "\\L1\\N1", "~\\N1"):
+            for turn in (1, -1):
+                with self.subTest(worktree=str(worktree)[-60:], turn=turn), mock.patch.object(os, "lstat", spy):
+                    seen.clear()
+                    res = self.act([self.lane("L1"), self.inner(worktree)][::turn])
+                    self.assertEqual(res.outcomes["L1"], self.NOT_PLAIN)
+                    self.assertEqual([at for at in seen if len(at) > len(base) + 3], [])  # never looked up
+        with self.subTest("Path"):
+            res = self.act([self.lane("L1"), {**self.inner(""), "worktree": Path(inner)}])
+            self.assertEqual(res.outcomes["L1"], self.NOT_PLAIN)
+        with self.subTest("no worktree key"):
+            entry = self.inner(inner)
+            del entry["worktree"]
+            self.assertEqual(self.act([self.lane("L1"), entry]).outcomes["L1"], self.NOT_PLAIN)
         self.assertEqual(self.log, [])
 
-    def test_neg_lane_folder_that_cannot_be_resolved_refused(self) -> None:
-        entry, real = self.lane("L1"), os.path.realpath
+    def test_paths_as_git_prints_them_are_understood(self) -> None:
+        """``git worktree list --porcelain`` of a real repository: main, two lanes, one inside another folder."""
+        repo = Path(os.path.realpath(self.tmp)) / "repo"
+        base = repo / ".claude" / "worktrees"
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
 
-        def failing(path: Any, **kw: Any) -> str:
-            if str(path) == entry["worktree"]:
-                raise PermissionError("no")
-            return real(path, **kw)
-        with mock.patch.object(os.path, "realpath", failing):
-            self.assertKept(entry, "refused", "path unreadable: PermissionError")
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=", *args),
+                cwd=repo, env=env, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+        repo.mkdir()
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "c")
+        for lane in ("L1", "L2"):
+            git("worktree", "add", "-q", "-b", f"worktree-{lane}", str(base / lane))
+        git("worktree", "add", "-q", "--detach", str(self.tmp / "review" / "R1"))
+        found = [line.removeprefix("worktree ") for line in git("worktree", "list", "--porcelain").splitlines()
+                 if line.startswith("worktree ")]
+        self.assertEqual([Path(at).name for at in found], ["repo", "L1", "L2", "R1"])
+
+        def plan(paths: list[str]) -> list[dict[str, Any]]:
+            return [self.lane(Path(at).name, worktree=at, verdict="remove" if Path(at).name == "L1" else "keep")
+                    for at in paths]
+        self.stays.add("L1")  # git's own files are in it; the answer of the real remove is not under test
+        res = self.act(plan(found), worktrees=str(base))
+        self.assertIn(("remove", "L1 worktree-L1"), self.log, res.outcomes)
+        self.log.clear()
+        git("worktree", "add", "-q", "--detach", str(base / "L1" / "N1"))
+        inner = [at for at in git("worktree", "list", "--porcelain").splitlines() if at.endswith("/N1")]
+        res = self.act(plan([*found, inner[0].removeprefix("worktree ")]), worktrees=str(base))
+        self.assertEqual((res.outcomes["L1"], self.log), (self.HELD, []))
+
+    def test_neg_chain_of_junctions_through_the_lane_refused(self) -> None:
+        entry, away = self.lane("L1"), self.tmp / "away"
+        (away / "N1").mkdir(parents=True)
+        out = self.link(away, str(self.base / "L1" / "out"))
+        via = self.link(out, "via")  # its own text names the link inside the lane, its end is outside
+        for what, worktree in (("chain", via / "N1"), ("chain end", via), ("longer", self.link(via, "v2") / "N1"),
+                               ("gone below", via / "gone" / "N1")):
+            for turn in (1, -1):
+                with self.subTest(what=what, turn=turn):
+                    res = self.act([entry, self.inner(worktree)][::turn])
+                    self.assertEqual(res.outcomes["L1"], self.HELD)
+        self.assertEqual(self.log, [])
+
+    def test_link_outside_the_lane_is_no_holder(self) -> None:
+        (self.tmp / "away" / "N1").mkdir(parents=True)
+        worktree = self.link(self.link(self.tmp / "away", "b1"), "b2") / "N1"
+        res = self.act([self.lane("L1"), self.inner(worktree)])
+        self.assertEqual(res.outcomes["L1"].action, "removed", res.outcomes)
+
+    def test_neg_link_that_cannot_be_followed_refused(self) -> None:
+        lane, link = self.lane("L1"), self.link(self.tmp, "ln")
+        for target, reason in ((r"\\host\share", ""), ("\\\\?\\UNC\\host\\share", ""), ("away", ""), (r"..\wts", ""),
+                               ("\\\\?\\Volume{0}\\", ""), ("", ""), (str(link), ""),
+                               (PermissionError("no"), ": PermissionError"), (ValueError("no"), ": ValueError")):
+            with self.subTest(target=str(target)[-30:]), mock.patch.object(
+                    os, "readlink", side_effect=target if isinstance(target, Exception) else lambda _at, t=target: t):
+                res = self.act([lane, self.inner(link / "N1")])
+                self.assertEqual(res.outcomes["L1"], m.Outcome("refused", self.LOST.reason + reason))
+        self.assertEqual(self.log, [])
+
+    def test_neg_drive_that_is_an_alias_is_followed(self) -> None:
+        real = os.path.realpath
+        (self.tmp / "away").mkdir()
+        for drive, want in ((str(self.base), self.HELD), (str(self.base / "L1"), self.HELD), (r"\\host\share", self.LOST),
+                            ("Q:\\", self.LOST), (FileNotFoundError("no"), None), (str(self.tmp / "away"), "removed")):
+            def resolve(path: Any, drive: Any = drive, **kw: Any) -> str:
+                if str(path).upper() != "Q:\\":
+                    return real(path, **kw)
+                if isinstance(drive, Exception):
+                    raise drive
+                return "R:\\" if drive == "Q:\\" else drive
+
+            def lstat(path: Any, real_lstat: Any = os.lstat) -> os.stat_result:
+                self.assertNotIn(str(path)[:1].upper(), ("Q", "R"))
+                return real_lstat(path)
+            if drive == "Q:\\":  # an alias of a drive that is not there
+                want = m.Outcome("refused", self.LOST.reason + ": FileNotFoundError")
+            with self.subTest(drive=str(drive)[-30:]), mock.patch.object(os.path, "realpath", resolve), \
+                    mock.patch.object(os, "lstat", lstat):
+                self.log.clear()
+                got = self.act([self.lane("L1"), self.inner("Q:\\L1\\N1")]).outcomes["L1"]
+                if want == "removed":
+                    self.assertEqual(got.action, want)
+                    continue
+                self.assertEqual(got, want or m.Outcome("refused", self.LOST.reason + ": FileNotFoundError"))
+                self.assertEqual(self.log, [])
+
+    def test_neg_part_of_another_entrys_path_that_cannot_be_read_refused(self) -> None:
+        real, part = os.lstat, self.tmp / "o"
+        (part / "x").mkdir(parents=True)
+        no_number = os.stat_result((16895, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        for answer, reason in ((PermissionError("no"), ": PermissionError"), (OSError("no"), ": OSError"),
+                               (ValueError("no"), ": ValueError"), (NotADirectoryError("no"), ": NotADirectoryError"),
+                               (no_number, "")):
+            def lstat(path: Any, answer: Any = answer) -> os.stat_result:
+                if Path(path) != part:
+                    return real(path)
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            with self.subTest(answer=repr(answer)[:30]), mock.patch.object(os, "lstat", lstat):
+                res = self.act([self.lane("L1"), self.inner(part / "x" / "N1")])
+                self.assertEqual(res.outcomes["L1"], m.Outcome("refused", self.LOST.reason + reason))
+        self.assertEqual(self.log, [])
+
+    def test_neg_missing_part_beyond_the_old_path_limit_refused(self) -> None:
+        real, deep = os.lstat, str(self.tmp / "o")
+        os.mkdir(deep)
+        while len(deep) < 300:
+            deep = os.path.join(deep, "d" * 40)
+
+        def lstat(path: Any) -> os.stat_result:  # as without long path support: there, but "not found"
+            if len(str(path)) >= 260:
+                raise FileNotFoundError("too long")
+            return real(self.tmp / "o" if str(path).startswith(str(self.tmp / "o")) else path)
+        with mock.patch.object(os, "lstat", lstat):
+            res = self.act([self.lane("L1"), self.inner(deep)])
+        self.assertEqual(res.outcomes["L1"], self.LOST)
+        self.assertEqual(self.log, [])
+
+    def test_neg_30000_character_path_keeps_memory_small(self) -> None:
+        long = str(self.tmp) + os.sep + os.sep.join("a" * 15_000)
+        lane = self.lane("L1")
+        for what, plan, base in (("missing", [lane, self.inner(long)], str(self.base)),
+                                 ("there", [lane, self.inner(long)], str(self.base)),
+                                 ("worktrees", [{**lane, "worktree": os.path.join(long, "L1")}], long)):
+            real = os.lstat
+
+            def lstat(path: Any, what: str = what) -> os.stat_result:
+                inside = what != "missing" and str(path).startswith(str(self.tmp) + os.sep + "a")
+                return real(self.tmp if inside else path)
+            with self.subTest(what=what), mock.patch.object(os, "lstat", lstat):
+                tracemalloc.start()
+                try:
+                    m.act(plan, lambda _g: True, self.probe, self.remove, worktrees=base)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, 50 * 2**20)
+
+    def test_neg_lane_folder_without_a_file_number_refused(self) -> None:
+        entry, real = self.lane("L1"), os.lstat
+
+        def lstat(path: Any) -> os.stat_result:
+            st = real(path)
+            return os.stat_result((st.st_mode, 0, *st[2:]), {"st_file_attributes": 16}) if str(path) == entry["worktree"] else st
+        with mock.patch.object(os, "lstat", lstat):
+            self.assertKept(entry, "refused", "path unreadable: no file number")
 
     def test_resolver_crash_keeps_the_record_of_earlier_removals(self) -> None:
         plan, real = [self.lane("L2"), self.lane("L1"), self.lane("L3")], os.path.realpath
@@ -608,7 +766,7 @@ class ActCleanTests(unittest.TestCase):
             return found
 
         def taken(_group: str) -> bool:
-            if turn == 0 and self.log.count(("probe", "L1")) == 2:
+            if turn == 0 and self.log.count(("probe", "L1")) == 1:
                 change()
             return True
         return probe, taken
@@ -619,8 +777,7 @@ class ActCleanTests(unittest.TestCase):
             for turn in (1, -1):
                 with self.subTest(worktree=worktree, turn=turn):
                     res = self.act([self.lane("L1"), self.inner(worktree)][::turn])
-                    self.assertEqual(res.outcomes["L1"], m.Outcome(
-                        "refused", "another entry's worktree path is not absolute"))
+                    self.assertEqual(res.outcomes["L1"], self.NOT_PLAIN)
                     self.assertEqual(self.log, [])
 
     def test_neg_junction_in_the_middle_of_another_entrys_path_refused(self) -> None:
@@ -635,23 +792,27 @@ class ActCleanTests(unittest.TestCase):
                 self.assertEqual(self.act([entry, self.inner(spelled)]).outcomes["L1"], self.HELD)
         self.assertEqual(self.log, [])
 
-    def test_neg_parent_that_does_not_resolve_locally_refused_by_name(self) -> None:
-        real, via = os.path.realpath, self.tmp / "via"
-        (via / "L1" / "N1").mkdir(parents=True)
-        (via / "N1").mkdir()
-        for answer, worktree in ((PermissionError("no"), via / "L1" / "N1"),
-                                 ("\\\\host\\share\\L1", via / "N1")):
-            def resolve(path: Any, *, strict: Any = False, answer: Any = answer) -> Any:
-                if str(path) != str(via):
-                    return real(path, strict=strict)
-                if isinstance(answer, Exception):
-                    if strict:
-                        raise answer
-                    return str(path)  # as the real one: only strict says that a part could not be read
-                return answer
-            with self.subTest(answer=answer), mock.patch.object(m.os.path, "realpath", resolve):
-                self.assertEqual(self.act([self.lane("L1"), self.inner(worktree)]).outcomes["L1"], self.HELD)
-                self.assertEqual(self.log, [])
+    def test_neg_state_changed_during_the_last_takeover_question_refused(self) -> None:
+        """Whichever question changes the state, no removal follows it; a question never asked changes nothing."""
+        for change in ({"head": OTHER}, {"clean": False}, {"running": True}, {"branch": "other"}, {"head": None}):
+            for turn in (2, 3):  # question 1 comes before any probe; 3 would follow the last look
+                with self.subTest(change=str(change), turn=turn):
+                    self.log.clear()
+                    self.state.clear()
+                    asked: list[int] = []
+
+                    def taken(_group: str, change: Any = change, asked: list[int] = asked, turn: int = turn) -> bool:
+                        asked.append(len(self.log))
+                        if len(asked) == turn:
+                            self.state["L1"] = {"clean": True, "running": False, "branch": "worktree-L1",
+                                                "head": H, **change}
+                        return True
+                    res = m.act([self.lane("L1")], taken, self.probe, self.remove, worktrees=str(self.base))
+                    self.assertEqual("removed" == res.outcomes["L1"].action, not self.state, res.outcomes)
+                    self.assertEqual(("remove", "L1 worktree-L1") in self.log, not self.state)
+                    self.assertEqual(asked, [0, 1])  # never after the last look
+                    if not self.state:
+                        (self.base / "L1").mkdir(exist_ok=True)
 
     def test_parent_that_is_not_there_is_no_doubt(self) -> None:
         res = self.act([self.lane("L1"), self.inner(self.tmp / "gone" / "L1" / "N1")])
