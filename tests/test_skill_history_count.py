@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import importlib.util
 import os
 import sqlite3
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
+from unittest import mock
 
 from jarvis.contracts import DataClassification, SessionState, TaskStatus
 from jarvis.memory import SQLiteMemoryStore
@@ -67,12 +70,12 @@ class SkillHistoryCountTests(unittest.TestCase):
             draft = build_drafts(run)[0]
             store.add_draft(draft)
             store.approve_draft(draft.draft_id, project_id=None)
-        connection = sqlite3.connect(self.db)
-        connection.execute("PRAGMA journal_mode = DELETE")
-        connection.close()
+        with contextlib.closing(sqlite3.connect(self.db)) as connection:
+            connection.execute("PRAGMA journal_mode = DELETE")
         self.assertEqual(os.listdir(self.dir), ["jarvis.db"])
 
     def run_script(self) -> tuple[int, str, str]:
+        gc.collect()  # garbage of an earlier test warns here, not into the captured stderr
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = shc.main(["--db", str(self.db)])
@@ -112,6 +115,24 @@ class SkillHistoryCountTests(unittest.TestCase):
             "skill_rows_broken": 0,
         })
 
+    def test_garbage_of_an_earlier_test_never_reaches_the_captured_stderr(self) -> None:
+        self.build()
+        real_main = shc.main
+
+        def main(argv: list[str]) -> int:
+            gc.collect()  # the unlucky moment: a collection while stderr is captured
+            return real_main(argv)
+
+        outer = io.StringIO()
+        with warnings.catch_warnings(), contextlib.redirect_stderr(outer), mock.patch.object(shc, "main", main):
+            warnings.simplefilter("always", ResourceWarning)
+            leak: list[object] = [sqlite3.connect(":memory:")]
+            leak.append(leak)  # a cycle: only the collector frees it
+            del leak
+            code, _, err = self.run_script()
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("unclosed database", outer.getvalue())  # the leak was real
+
     def test_a_non_read_only_open_is_refused(self) -> None:
         self.build()
         uri = shc.read_only_uri(self.db)
@@ -128,15 +149,16 @@ class SkillHistoryCountTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad[-24:]), self.assertRaises(ValueError):
                 shc.connect(bad)
-        with shc.connect(uri) as connection, self.assertRaises(sqlite3.OperationalError):
+        with contextlib.closing(shc.connect(uri)) as connection, self.assertRaises(sqlite3.OperationalError):
             connection.execute("CREATE TABLE x (y)")
+        with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):  # "with connection" alone leaves it open
+            connection.execute("SELECT 1")
         self.assertEqual(os.listdir(self.dir), ["jarvis.db"])
 
     def test_a_wal_database_or_side_files_are_not_run(self) -> None:
         self.build()
-        connection = sqlite3.connect(self.db)
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.close()
+        with contextlib.closing(sqlite3.connect(self.db)) as connection:
+            connection.execute("PRAGMA journal_mode = WAL")
         self.assertEqual(os.listdir(self.dir), ["jarvis.db"])
         code, out, err = self.run_script()
         self.assertEqual((code, out), (2, ""))
@@ -154,23 +176,22 @@ class SkillHistoryCountTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn(CANARY, out + err)
         # Now every TEXT column of every row carries it (append-only triggers and CHECKs off).
-        connection = sqlite3.connect(self.db)
-        connection.execute("PRAGMA ignore_check_constraints = ON")
-        for (trigger,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
-            connection.execute(f'DROP TRIGGER "{trigger}"')
-        seeded = 0
-        tables = connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-        for (table,) in tables:
-            for column in connection.execute(f'PRAGMA table_info("{table}")').fetchall():
-                if "TEXT" in column[2].upper():
-                    connection.execute(
-                        f'UPDATE "{table}" SET "{column[1]}" = "{column[1]}" || ? '  # nosec B608 - temp DB's own schema names
-                        f'WHERE "{column[1]}" IS NOT NULL',
-                        (" " + CANARY,),
-                    )
-                    seeded += 1
-        connection.commit()
-        connection.close()
+        with contextlib.closing(sqlite3.connect(self.db)) as connection:
+            connection.execute("PRAGMA ignore_check_constraints = ON")
+            for (trigger,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+                connection.execute(f'DROP TRIGGER "{trigger}"')
+            seeded = 0
+            tables = connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            for (table,) in tables:
+                for column in connection.execute(f'PRAGMA table_info("{table}")').fetchall():
+                    if "TEXT" in column[2].upper():
+                        connection.execute(
+                            f'UPDATE "{table}" SET "{column[1]}" = "{column[1]}" || ? '  # nosec B608 - temp DB's own schema names
+                            f'WHERE "{column[1]}" IS NOT NULL',
+                            (" " + CANARY,),
+                        )
+                        seeded += 1
+            connection.commit()
         self.assertGreater(seeded, 20)
         code, out, err = self.run_script()
         self.assertEqual(code, 0)
