@@ -12,8 +12,9 @@ A step is one plain dict with exactly these keys:
   {"op": "move_slide", "slide": 1, "to": 1}                                    "to" is its new place
 Slides are counted from 1 as they stand when the step runs: later steps see earlier ones. Tables are counted
 from 1 in the order of the slide's XML, those in a group included. "bullet" is the whole text of a paragraph
-and must occur exactly once on the slide, title, tables, text boxes and groups included. In all texts "\\n" is
-a line break inside the paragraph and "\\t" a tab.
+and must occur exactly once on the slide, title, tables, text boxes and groups included; the text is what its
+runs and fields show, no extension data and no equation. In all texts "\\n" is a line break inside the paragraph
+and "\\t" a tab.
 
 Titles, bullets and cells are edited only where they are plain: a title or content placeholder or a table that
 stands directly on the slide, a title or cell of one paragraph, a paragraph of runs and line breaks. A slide
@@ -22,9 +23,9 @@ format of the first run it replaces, or of the paragraph end when there is no ru
 A new slide uses the first "title and content" layout of the deck, all slide masters searched; its bullets are
 of the first level. It may be the first slide: a deck without a slide list is accepted.
 Adding, deleting or moving is refused in a deck with sections or custom shows, whose lists name the slides, and
-when the file holds a slide that is not in the slide list, or when a listed one does not stand as
-/ppt/slides/slideN.xml. A slide that would stay in the file, because a kept part or a second link of the
-presentation leads to it or to its notes, is not deleted, nor is the last slide.
+when the file holds a part under /ppt/slides/, in capitals or not, that is not in the slide list, or when a
+listed slide does not stand as /ppt/slides/slideN.xml. A slide that would stay in the file, because a kept part
+or a second link of the presentation leads to it or to its notes, is not deleted, nor is the last slide.
 
 apply_steps() never raises. The text steps run on copies, and all slides are put in place at the end; a new
 slide is made by the library and taken out again when a later step is refused. So a refusal, EDIT_FAILED
@@ -44,6 +45,7 @@ MAX_TOTAL_CHARS = 500_000  # characters of all texts in one call
 MAX_ELEMENTS = 30_000  # XML elements of one edited slide, before and after
 MAX_DEPTH = 200  # nesting of XML elements in one edited slide
 MAX_LAYOUTS = 10_000  # layouts looked at in one call
+MAX_PLACEHOLDERS = 1_000  # placeholders of the layout of a new slide; the library makes a shape for each
 
 BAD_DOCUMENT = "bad_input:document"
 BAD_STEPS = "bad_input:steps"
@@ -132,39 +134,37 @@ def _raw(node):
 
 
 def _words(paragraph):
-    """All text in the paragraph, whatever holds it; comments are not text."""
+    """The visible text: the a:t of the runs and fields that stand directly in the paragraph, a:br as a break."""
     parts = []
-    _collect(paragraph, parts)
+    for child in paragraph:
+        if child.tag == _A + "br":
+            parts.append("\n")
+        elif child.tag in (_A + "r", _A + "fld"):
+            for words in child.findall(_A + "t"):
+                parts += [_raw(words), *(node.tail or "" for node in words)]  # a comment may split it
     return "".join(parts)
 
 
-def _collect(node, parts):
-    if type(node.tag) is not str:
-        return
-    whole = node.tag == _A + "t"  # elsewhere blanks are only the layout of the XML
-    text = _raw(node)
-    if node.tag == _A + "br":
-        parts.append("\n")
-    elif whole or text.strip(_BLANK):
-        parts.append(text)
-    for child in node:  # not deeper than MAX_DEPTH, see _Slide.open
-        _collect(child, parts)
-        tail = child.tail or ""
-        if whole or tail.strip(_BLANK):
-            parts.append(tail)
-
-
 def _measure(tree):
-    """The number of elements in the tree, when it is within the limits."""
-    count = depth = 0
-    level = [tree]
+    """The size of the tree in elements, when it is within the limits; 100 characters of the namespaces that its
+    elements declare count as one, and so do 100 namespaces in force, the first ten at each element free."""
+    count = chars = depth = 0
+    level = [(tree, {})]
     while level:
         count += len(level)
         depth += 1
         if count > MAX_ELEMENTS or depth > MAX_DEPTH:
             raise _Stop(SLIDE_TOO_LARGE)
-        level = [child for node in level for child in node]
-    return count
+        below = []
+        for node, known in level:
+            names = _names(node)
+            new = [(prefix or "") + (uri or "") for prefix, uri in names.items() if known.get(prefix) != uri]
+            chars += max(0, len(names) - 10) + sum(map(len, new))
+            if count + chars // 100 > MAX_ELEMENTS:
+                raise _Stop(SLIDE_TOO_LARGE)
+            below += [(child, names) for child in node]
+        level = below
+    return count + chars // 100
 
 
 def _weight(style, place):
@@ -183,7 +183,7 @@ def _weight(style, place):
 
 
 def _chars(node):
-    name = len(node.tag) if type(node.tag) is str else 0
+    name = len(node.tag if type(node.tag) is str else getattr(node, "target", None) or "")
     values = sum(len(key) + len(value) for key, value in node.attrib.items())
     return name + values + len(_raw(node)) + len(node.tail or "")
 
@@ -218,7 +218,7 @@ class _Slide:
 
     def open(self):
         if self.tree is None:
-            self.count = _measure(self.live) + _spaces(_names(self.live), {}) // 100
+            self.count = _measure(self.live)
             self.tree = copy.deepcopy(self.live)
         return self.tree
 
@@ -252,8 +252,9 @@ class _Slide:
     def _styled(self, name, style):
         new = self.tree.makeelement(_A + name, {})
         if style is not None:
-            props = self.tree.makeelement(_A + "rPr", dict(style.attrib))
-            props.extend(copy.deepcopy(child) for child in style)
+            props = copy.deepcopy(style)  # whole: a value may use a prefix that only this element declares
+            props.tag = _A + "rPr"
+            props.tail = None
             new.append(props)
         return new
 
@@ -317,7 +318,8 @@ class _Editor:
         if self.root.tag != _P + "presentation":
             raise _Stop(BAD_DOCUMENT)
         lists = self.root.findall(_P + "sldIdLst")
-        entries = [entry for found in lists for entry in found]
+        self.children = [node for found in lists for node in found]  # comments included
+        entries = [node for node in self.children if type(node.tag) is str]
         if len(lists) > 1 or any(entry.tag != _P + "sldId" for entry in entries):
             raise _Stop(BAD_DOCUMENT)
         self.list = lists[0] if lists else None  # a deck without slides may have none; the library adds it
@@ -372,7 +374,10 @@ class _Editor:
     def add_slide(self, step):
         if step["after"] > len(self.order):
             raise _Stop(SLIDE_MISSING)
-        self.presentation.slides.add_slide(self._layout())
+        layout = self._layout()
+        for found in self.root.findall(_P + "sldIdLst"):  # the library takes a comment for an entry
+            found[:] = [node for node in found if type(node.tag) is str]
+        self.presentation.slides.add_slide(layout)
         self.list = _only(self.root, _P + "sldIdLst")
         slide = self._slide(self.list[-1])
         self.slides.append(slide)
@@ -399,6 +404,8 @@ class _Editor:
             self.layout = next((layout for layout in looked_at if layout.element.get("type") == "obj"), None)
         if self.layout is None:
             raise _Stop(LAYOUT_MISSING)
+        if sum(1 for _ in self.layout.element.iter(_P + "ph")) > MAX_PLACEHOLDERS:
+            raise _Stop(SLIDE_TOO_LARGE)
         return self.layout
 
     def delete_slide(self, step):
@@ -414,7 +421,11 @@ class _Editor:
         self.order.insert(step["to"] - 1, slide)
 
     def check(self):
-        """Refuse a new slide order that something outside the slide list would not follow."""
+        """Refuse a result over the limits, or a new slide order that something outside the slide list would not
+        follow."""
+        for slide in self.slides:
+            if slide.tree is not None:
+                _measure(slide.tree)
         if not self._reordered():
             return
         if any(type(node.tag) is str and node.tag.endswith(_GROUPS) for node in self.root.iter()):
@@ -423,7 +434,7 @@ class _Editor:
             raise _Stop(SLIDE_MISPLACED)  # links are written from the old folder after a new name
         parts = list(self.part.package.iter_parts())
         listed = {id(slide.part) for slide in self.slides}
-        if any(part.partname.startswith("/ppt/slides/") and id(part) not in listed for part in parts):
+        if any(part.partname.casefold().startswith("/ppt/slides/") and id(part) not in listed for part in parts):
             raise _Stop(SLIDE_NOT_LISTED)  # its name would clash with the new names
         if self._gone():
             self._check_gone(self._gone())
@@ -461,7 +472,8 @@ class _Editor:
             if slide.tree is not None:
                 slide.live[:] = list(slide.tree)
         if self._reordered():
-            self.list[:] = [slide.entry for slide in self.order]
+            comments = [node for node in self.children if type(node.tag) is not str]
+            self.list[:] = [slide.entry for slide in self.order] + comments
             self.part.rename_slide_parts([slide.rid for slide in self.order])
             for slide in self._gone():
                 self.part.drop_rel(slide.rid)
@@ -469,7 +481,7 @@ class _Editor:
     def undo(self):
         """Put everything back that commit() or a step that added a slide changed."""
         for found in self.root.findall(_P + "sldIdLst"):  # a new one stays, the library holds on to it
-            found[:] = [slide.entry for slide in self.original]
+            found[:] = self.children
         for slide in self.original:
             slide.live[:] = slide.before
             link = self.part.rels.get(slide.rid)
