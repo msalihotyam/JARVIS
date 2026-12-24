@@ -20,6 +20,8 @@ CHART = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 SPACES = f'xmlns:a="{A}" xmlns:p="{P}" xmlns:mc="{MC}"'
 LEFT = "skipped: text in an unexpected place"
 ASIDE = "skipped: date, footer or slide number"
+STYLE = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"  # the table style of every new table
+LOOK = f'<a:tblPr firstRow="1" bandRow="1"><a:tableStyleId>{STYLE}</a:tableStyleId></a:tblPr>'
 # What the library joins into a .text of its own, which the XML node does not have.
 JOINED = {f"{{{A}}}tc": ("txBody",), f"{{{A}}}txBody": ("p",), f"{{{A}}}p": ("r", "fld", "br")}
 JOINED |= {f"{{{A}}}r": ("t",), f"{{{A}}}fld": ("t",)}
@@ -99,16 +101,27 @@ def cell(*paragraphs, extra=""):
 
 def table(*rows):
     body = "".join(f'<a:tr h="1">{"".join(row)}</a:tr>' for row in rows)
-    return frame("http://schemas.openxmlformats.org/drawingml/2006/table", f"<a:tbl><a:tblGrid/>{body}</a:tbl>")
+    uri = "http://schemas.openxmlformats.org/drawingml/2006/table"
+    return frame(uri, f"<a:tbl>{LOOK}<a:tblGrid/>{body}</a:tbl>")
+
+
+def appear(*names):
+    """The timing of a slide where shape 2 appears on a click, with the names of the changed properties."""
+    names = "".join(f"<p:attrName>{name}</p:attrName>" for name in names)
+    target = '<p:tgtEl><p:spTgt spid="2"/></p:tgtEl>'
+    change = f'<p:cBhvr><p:cTn id="6" dur="1"/>{target}<p:attrNameLst>{names}</p:attrNameLst></p:cBhvr>'
+    change = f'<p:set>{change}<p:to><p:strVal val="visible"/></p:to></p:set>'
+    root = f'<p:cTn id="1" nodeType="tmRoot"><p:childTnLst>{change}</p:childTnLst></p:cTn>'
+    return f"<p:timing><p:tnLst><p:par>{root}</p:par></p:tnLst></p:timing>"
 
 
 def group(*shapes, extra=""):
     return f"<p:grpSp>{named('GrpSp', 'Group', extra)}<p:grpSpPr/>{''.join(shapes)}</p:grpSp>"
 
 
-def page(tag, shapes, extra=""):
+def page(tag, shapes, extra="", after=""):
     tree = f"<p:spTree>{named('GrpSp', '')}<p:grpSpPr/>{''.join(shapes)}</p:spTree>"
-    return parse(f"<p:{tag} {SPACES} {extra}><p:cSld>{tree}</p:cSld></p:{tag}>")
+    return parse(f"<p:{tag} {SPACES} {extra}><p:cSld>{tree}</p:cSld>{after}</p:{tag}>")
 
 
 ORDINARY = ["slide 1: Değerleme Özeti", "1.1 text: Birinci madde", "1.2 text: İkinci madde"]
@@ -125,8 +138,8 @@ def ordinary():
 class Slide:
     """Like the library: asking for a notes page that is not there would make one."""
 
-    def __init__(self, *shapes, notes=None, extra=""):
-        self.element = page("sld", shapes, extra)
+    def __init__(self, *shapes, notes=None, extra="", after=""):
+        self.element = page("sld", shapes, extra, after)
         self.has_notes_slide = notes is not None
         self._notes = notes
 
@@ -528,6 +541,10 @@ class TextTests(Base):
             lines, ["slide 1: Last in file", "1.1 text: a", "1.2 text, level 2: b", "1.3 text: c", "1.4 text: d"]
         )
 
+    def test_animated_slide_has_no_skipped_line(self):
+        slide = Slide(title("T"), shape(para("a")), after=appear("style.visibility"))
+        self.assertEqual(self.lines(slide), ["slide 1: T", "1.1 text: a"])
+
     def test_titles(self):
         second = shape(para("Two"), place="ctrTitle")
         self.assertEqual(self.lines(Slide(title("One"), second)), ["slide 1: One", "1.1 text: Two"])
@@ -625,11 +642,28 @@ class AccountingTests(Base):
     def test_ordinary_slide_has_no_skipped_line(self):
         self.assertEqual(self.lines(*ordinary()), ORDINARY)
 
-    def test_ordinary_slide_of_the_real_library_has_no_skipped_line(self):
+    def test_ordinary_slide_as_the_library_writes_it_has_no_skipped_line(self):
+        """Always the XML the library writes for ORDINARY, copied by hand, and the library too where there is one."""
+        head = '<p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr>{}</p:nvPr>'
+        one = "<p:sp><p:nvSpPr>" + head + "</p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{}</p:txBody></p:sp>"
+        text = "<a:p><a:r><a:t>{}</a:t></a:r></a:p>".format
+        cells = "".join(
+            f"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>{text(name)}</a:txBody><a:tcPr/></a:tc>"
+            for name in ("Yıl", "Değer")
+        )
+        cells = f'<a:tblGrid><a:gridCol w="50"/><a:gridCol w="50"/></a:tblGrid><a:tr h="100">{cells}</a:tr>'
+        cells = frame("http://schemas.openxmlformats.org/drawingml/2006/table", f"<a:tbl>{LOOK}{cells}</a:tbl>")
+        cells = cells.replace(
+            "<p:cNvGraphicFramePr/>", '<p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr>'
+        )
+        after = "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"
+        mark, points = '<p:ph type="title"/>', text("Birinci madde") + text("İkinci madde")
+        first = one.format(mark, text("Değerleme Özeti")), one.format('<p:ph idx="1"/>', points)
+        slides = Slide(*first, after=after), Slide(one.format(mark, text("Tablo")), cells, after=after)
+        self.assertEqual(self.lines(*slides), ORDINARY)
         try:  # In-body branch instead of a skip: the runner allows only listed skips.
             pptx = importlib.import_module("pptx")
         except ImportError:
-            self.assertRaises(ImportError, importlib.import_module, "pptx")
             return
         deck = pptx.Presentation()
         first = deck.slides.add_slide(deck.slide_layouts[1])
@@ -644,6 +678,56 @@ class AccountingTests(Base):
         deck.save(file)
         file.seek(0)
         self.assertEqual(self.lines(*pptx.Presentation(file).slides), ORDINARY)
+
+    def known(self, tag, value):
+        """The lines after the title of a slide with a table and an animation, with value as the text of tag."""
+        slide = Slide(table([cell(para("a"))]), after=appear("style.visibility"))
+        slide.element.find(f".//{tag}").text = value
+        return self.lines(slide)[3:]
+
+    def test_table_style_id_is_not_text(self):
+        tag = f"{{{A}}}tableStyleId"
+        for value in (STYLE, STYLE.lower(), f"\n  {STYLE}\n", "{00000000-0000-0000-0000-000000000000}", "", None):
+            with self.subTest(value=value):
+                self.assertEqual(self.known(tag, value), [])
+        others = [f"{STYLE} LOST", f"LOST {STYLE}", f"LOST{STYLE}", STYLE + STYLE, f"{STYLE} {STYLE}", STYLE[1:-1]]
+        others += [STYLE[:-1], STYLE.replace("-", ""), STYLE.replace("5C", "5G"), STYLE.replace("5C", "５C"), "LOST"]
+        for value in (*others, "{LOST}", "style.visibility"):
+            with self.subTest(value=value):
+                self.assertEqual(self.known(tag, value), [f"1.2 {LEFT} (1)"])
+
+    def test_animation_property_name_is_not_text(self):
+        tag = f"{{{P}}}attrName"
+        names = "style.visibility ppt_x ppt_y ppt_w ppt_c r image fillcolor xshear fill.type stroke.on ScaleX"
+        names += " style.fontSize style.textDecorationUnderline fill.color2 imageData.cropTop shadow.offset.x"
+        for value in (*names.split(), "3d.view.rotation.x", " ppt_x\n", "", None):
+            with self.subTest(value=value):
+                self.assertEqual(self.known(tag, value), [])
+        others = ["LOST text", "ppt_x LOST", "ppt_x, ppt_y", "ppt_x\nppt_y", "LOST.", ".x", "a..b", "a-b", "2026"]
+        others += ["3.5", "LOST", "Satislar.yilda.artti", "Satislar.2026", "sifre_1234", "ppt_xy"]
+        others += ["style", "style.a.b.c.d", "style." + "a" * 31]
+        for value in (*others, "Değer", "x:y", STYLE):
+            with self.subTest(value=value):
+                self.assertEqual(self.known(tag, value), [f"1.2 {LEFT} (1)"])
+
+    def test_several_property_names_are_each_looked_at(self):
+        slide = Slide(after=appear("ppt_x", "ppt_y", "LOST text", "ppt_w", "LOST too"))
+        self.assertEqual(self.lines(slide)[1:], [f"1.1 {LEFT} (2)"])
+
+    def test_only_the_own_text_of_an_id_is_passed_over(self):
+        for tag, value in ((f"{{{A}}}tableStyleId", STYLE), (f"{{{P}}}attrName", "ppt_x")):
+            for put in ("tail", "parent", "child", "child tail"):
+                with self.subTest(tag=tag, put=put):
+                    slide = Slide(table([cell(para("a"))]), after=appear("style.visibility"))
+                    node = slide.element.find(f".//{tag}")
+                    if put == "tail":
+                        node.tail = value
+                    elif put == "parent":
+                        slide.element.find(f".//{tag}/..").text = value
+                    else:
+                        node.append(parse(f"<a:x {SPACES}/>"))
+                        setattr(node[0], put.split()[-1].replace("child", "text"), value)
+                    self.assertEqual(self.lines(slide)[3:], [f"1.2 {LEFT} (1)"])
 
     def test_text_is_read_as_the_xml_has_it(self):
         slide = Slide(shape("<a:p>LOST<a:r>LOST<a:t>x</a:t></a:r><a:br>LOST</a:br></a:p>"))
@@ -733,7 +817,8 @@ class AccountingTests(Base):
                         way = "named"
                     else:
                         way = "counted"
-                    more = 1 if way == "counted" and not (old or "").strip() else 0
+                    known = place == "text" and old in (STYLE, "style.visibility")  # not counted without LOST
+                    more = 1 if way == "counted" and (known or not (old or "").strip()) else 0
                     self.assertEqual(now, left + more, f"{way}: {place} of {str(node.tag)[-20:]}")
                     ways[way] += 1
         self.assertGreater(min(ways.values()), 100, ways)

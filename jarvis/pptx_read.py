@@ -18,7 +18,8 @@ Every line has its own number and label in front, and text from the file never s
                                        off; the text it stands on is listed as if the mark were not there
   1.5 skipped: text in an unexpected place (2)  how many pieces of text on the page no other line shows or
                                        names. Loose text between the parts counts, and so does the text of a
-                                       merged-away cell and of a header placeholder
+                                       merged-away cell and of a header placeholder. The id of a table style
+                                       and the property names of an animation are no text (see _IDS)
   1.5 skipped: date, footer or slide number (3)  how many pieces of text these placeholders of the page hold
   1.6 notes: What to say               a skipped thing on the notes page has the label "notes skipped"
 Slides come in the order of the presentation, shapes in the order of the file. White space and line breaks
@@ -130,6 +131,16 @@ _NAMED = {
         ("contentPart", "nvContentPartPr"),
     )
 }
+# The only elements of a slide whose own text is an id or a name of the file format and not what the slide says.
+# The whole text must have the form given here; anything more or else in it, below it or after it is counted.
+_IDS = {
+    _A + "tableStyleId": re.compile(r"\{[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}"),
+    # ppt_x, style.visibility, 3d.view.rotation.x: a name outside these families is counted, so no sentence gets by
+    _P + "attrName": re.compile(
+        r"ppt_[a-z]|r|image|fillcolor|[xy]shear|Scale[XY]"
+        r"|(style|fill|stroke|shadow|skew|extrusion|imageData|3d)(\.[A-Za-z][A-Za-z0-9]{0,29}){1,3}"
+    ),
+}
 _SPACES = re.compile("[\\s\x00-\x1f\x7f-\x9f]+")
 
 
@@ -154,6 +165,12 @@ class _Stop(Exception):
 
 def _clean(text):
     return _SPACES.sub(" ", text).strip()
+
+
+def _is_id(tag, text):
+    """True for the text of an element that holds an id or a property name, when it is one and nothing else."""
+    form = _IDS.get(tag)
+    return form is not None and form.fullmatch(_clean(text)) is not None
 
 
 def _raw(node, name="text"):
@@ -200,7 +217,8 @@ class _Page:
 
     def _left_over(self, root):
         """How many pieces of text (text or tail of any node, not only white space) in root no line shows or
-        names. It looks at every node and asks no list of known parts, so no text can be lost without a line."""
+        names. It looks at every node and asks no list of known parts, so no text can be lost without
+        a line; only an id (_IDS) is passed over."""
         left, nodes = 0, [root]
         while nodes:
             node = nodes.pop()
@@ -208,6 +226,8 @@ class _Page:
                 continue
             # an entity the parser left as it is has its text only in its own class
             pieces = [_raw(node) if type(node.tag) is str else node.text or ""]
+            if _is_id(node.tag, pieces[0]):
+                pieces.clear()
             for child in node:
                 pieces.append(_raw(child, "tail"))
                 nodes.append(child)
