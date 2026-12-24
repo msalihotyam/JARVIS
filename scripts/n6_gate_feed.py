@@ -34,13 +34,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for jarvis
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import n6_group_gate as gate  # noqa: E402
-from jarvis.n6_takeover import is_taken_over  # noqa: E402
+from jarvis.n6_takeover import GATE_CAP, is_taken_over  # noqa: E402
 from n6_accept import Refused, _json, _read_capped  # noqa: E402
 from n6_shadow_run import PORTS, REHEARSAL_PORTS  # noqa: E402
 
 # shortcut: the append-only history (~200 bytes a row) stops being readable past this, rotate it before ~80k rows
 SHADOW_CAP = 16 * 1024 * 1024
-RECORD_CAP = 64 * 1024  # takeover record and gate output; jarvis/n6_takeover.py has its own caps
+RECORD_CAP = 64 * 1024  # takeover record; the gate output is read up to its owner's GATE_CAP
 ROW_KEYS = frozenset({"group", "event_id", "n6_decision", "conveyor_decision", "safe", "origin", "port"})
 DRILL_KEYS = frozenset({"group", "passed", "kind", "lost", "doubled", "ts"})
 _PORT_GROUPS = frozenset((port, group) for port, group, _ in PORTS)
@@ -164,8 +164,8 @@ def _receipt(folder: Path, group: str) -> dict[str, Any] | Refused:
 def _takeover(folder: Path, gates: Path, group: str) -> Refused | None:
     """None when jarvis.n6_takeover accepts the group's record, else why it does not count."""
     output = gates / f"{group}.txt"
-    for name, path in (("", folder / f"{group}.json"), ("gate output ", output)):
-        raw = _bytes(path, RECORD_CAP)  # the owner follows a hard link and a junction folder, this feed never does
+    for name, path, cap in (("", folder / f"{group}.json", RECORD_CAP), ("gate output ", output, GATE_CAP)):
+        raw = _bytes(path, cap)  # the owner follows a hard link and a junction folder, this feed never does
         if isinstance(raw, Refused):
             return Refused(f"{name}{raw.reason}")
     answer = is_taken_over(group, folder, output)

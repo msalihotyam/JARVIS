@@ -391,13 +391,46 @@ class GateFeedTests(unittest.TestCase):
         output = self.gates / "R21.txt"
         output.write_bytes(OUTPUTS["R21"] + b"\n")
         self.assert_no_takeover("gate_hash_mismatch")
-        output.write_bytes(b"x" * 65537)
-        self.assert_no_takeover("gate output R21.txt: over 65536 bytes")
+        output.write_bytes(b"x" * 1048577)
+        self.assert_no_takeover("gate output R21.txt: over 1048576 bytes")
         output.write_bytes(OUTPUTS["R17R18"])  # a real output, signed, but R21 is not READY in it
         dump(self.takeover / "R21.json", record("R21", gate_sha256=record("R17R18")["gate_sha256"]))
         self.assert_no_takeover("gate_not_ready")
         output.unlink()
         self.assert_no_takeover("gate output missing")
+
+    def sign(self, group, raw):
+        """Store ``raw`` as the group's gate output with a record that signs exactly these bytes."""
+        (self.gates / f"{group}.txt").write_bytes(raw)
+        dump(self.takeover / f"{group}.json", record(group, gate_sha256=hashlib.sha256(raw).hexdigest()))
+
+    def test_ready_gate_output_of_80k_is_taken_over_and_later_groups_are_read(self):
+        unsafe = [{"group": "R26", "event_id": f"R26-{n:05}", "n6_decision": "go", "conveyor_decision": "stop",
+                   "safe": False, "origin": "live"} for n in range(8200)]
+        for i, group in enumerate(("R17R18", "R21")):
+            with self.subTest(group):
+                raw = gate_output(i, r26=unsafe)  # the real gate names every unsafe event of a later group
+                self.assertGreater(len(raw), 80 * 1024)
+                self.assertLess(len(raw), 128 * 1024)
+                self.sign(group, raw)
+                self.assertIs(feed.is_taken_over(group, self.takeover, self.gates / f"{group}.txt").on, True)
+                built = self.build()
+                self.assertEqual(built.data["taken_over"], ["R17R18", "R21"], built.notes)
+                self.assertEqual(self.judge()[0], gate.READY)
+
+    def test_gate_output_is_read_up_to_the_owners_cap(self):
+        raw = OUTPUTS["R21"]
+        self.assertTrue(raw.endswith(b"\n"))
+        full = raw[:-1] + b"x" * (1048576 - len(raw)) + b"\n"  # one long last reason
+        self.sign("R21", full)
+        self.assertEqual(self.judge()[0], gate.READY)
+        self.sign("R21", full[:-1] + b"x\n")  # signed and well formed, only one byte too long
+        self.assert_no_takeover("gate output R21.txt: over 1048576 bytes")
+
+    def test_neg_takeover_record_over_64k_not_ready(self):
+        path = self.takeover / "R21.json"
+        path.write_bytes(path.read_bytes().ljust(65537))  # the larger cap is for the gate output only
+        self.assert_no_takeover("R21.json: over 65536 bytes")
 
     def test_neg_linked_takeover_source_not_ready(self):
         other = self.dir / "other"
