@@ -86,7 +86,9 @@ class PreflightTests(Base):
     def test_wired_into_the_lint_and_prompt_paths(self):
         self.assertIn("self.guard_lint(s, text)", inspect.getsource(conveyor.Conveyor.backlog_lint))
         self.assertIn("self.guard_discover(s, out)", inspect.getsource(conveyor.Conveyor.checklist_text))
-        self.assertIn("status = self.guard_end(name, ln, report, status)", inspect.getsource(conveyor.Conveyor.finish))
+        self.assertIn("status = self.guard_end(name, ln, report, status)", inspect.getsource(conveyor.Conveyor.end_lane))
+        first = inspect.getsource(conveyor.Conveyor.finish).splitlines()[1].strip()  # the line after the def
+        self.assertEqual(first, "due = self.end_lane(name, ln, report, status, **why)")
 
 
 class LaneEndTests(Base):
