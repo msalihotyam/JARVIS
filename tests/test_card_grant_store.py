@@ -622,6 +622,94 @@ class MarkTest(_Base):
                 self.assertEqual(self.states(), ["issued"])
 
 
+class TornMarkTest(_Base):
+    """PK3CARD1: two cut mark writes into one slot, the newest whole mark in the other one."""
+
+    RECORDS = (issued(1), issued(2), issued(3))
+
+    def two_cuts(self, before, record, first=40, second=20):
+        """Another process is cut while it writes the known mark again, then this one while it writes the next mark."""
+        self.put(*before)
+        real, mine = os.write, dict(card_grant_store._SEEN)
+        restart()
+        with mock.patch.object(os, "write", side_effect=lambda fd, data: real(fd, data[:first])):
+            self.assertEqual(load(self.path), Refused("write_failed"))
+        card_grant_store._SEEN.update(mine)
+        with mock.patch.object(os, "write", side_effect=lambda fd, data: real(fd, data[:second])):
+            self.assertEqual(commit(self.path, record), Refused("unknown"))
+        restart()
+
+    def locked(self, *slots):
+        """The three records with these slots in the lock file, seen by a new process."""
+        self.path.write_bytes(lines(*self.RECORDS))
+        self.lock.write_bytes(b"".join(slots))
+        restart()
+
+    def test_no_whole_mark_still_refused(self):
+        one, two, three = marks(*self.RECORDS)
+        cut, twice = two[:40] + one[40:], three[:20] + two[20:40] + one[40:]
+        for name, slots in {"one cut each": (cut, three[:40] + two[40:]), "two cuts each": (twice, twice),
+                            "two cuts then one": (twice, cut), "nothing in the other": (twice,),
+                            "nuls in the other": (twice, b"\0" * 74), "the whole one cut": (twice, two[:73])}.items():
+            for order in (slots, slots[::-1]):
+                with self.subTest(slots=name, first=order[0][:12]):
+                    self.locked(*order)
+                    self.refuses("corrupt_log")
+
+    def test_changed_mark_still_refused(self):
+        one, two, three = marks(*self.RECORDS)
+        good = three[:20] + two[20:40] + one[40:]
+        for name, slot in {
+                "changed byte in the start": good[:12] + b"x" + good[13:],
+                "changed byte in the middle": good[:30] + b"x" + good[31:],
+                "changed byte where the end begins": good[:40] + b"x" + good[41:],
+                "changed byte in the end": good[:60] + b"x" + good[61:],
+                "junk end": good[:40] + b"x" * 34, "nuls inside": good[:40] + b"\0" * 10 + good[50:],
+                "junk after nuls": good[:40] + b"\0" * 33 + b"x",
+                "middle of an older mark": three[:20] + one[20:40] + b"\0" * 34,
+                "three cuts": three[:15] + two[15:30] + three[30:45] + one[45:],
+                "piece of the empty mark": good[:40] + b"0" * 10 + good[50:],
+                "start of an unknown mark": marks(*self.RECORDS, issued(4))[-1][:20] + two[20:40] + one[40:],
+        }.items():
+            for slots in ((two, slot), (slot, two)):
+                with self.subTest(slot=name, first=slots[0][:12]):
+                    self.locked(*slots)
+                    self.refuses("corrupt_log")
+
+    def test_used_grant_not_usable_after_recovery(self):
+        for name, back in {"last line lost": lines(issued(1), issued(2)), "whole ledger": None}.items():
+            with self.subTest(name):
+                self.path = self.root / f"{name}.jsonl"
+                self.two_cuts((issued(1), issued(2)), consumed(1))
+                if back is not None:  # the spent line is gone, the start of its mark is not
+                    self.path.write_bytes(back)
+                    self.refuses("corrupt_log")
+                    continue
+                self.assertEqual(self.states(), ["consumed", "issued"])
+                for record in (consumed(1), consumed(1, at=300.0), issued(1)):
+                    self.assertIs(type(commit(self.path, record)), Refused)
+                self.assertEqual(self.states(), ["consumed", "issued"])
+                self.path.write_bytes(lines(issued(1), issued(2)))  # recovery wrote the mark that knows the spent line
+                restart()
+                self.refuses("corrupt_log")
+
+    def test_two_torn_marks_recover_from_whole_one(self):
+        for before in (1, 2, 9):  # the slot was absent, held an older mark, and the count gets one digit more
+            for first, second in ((40, 20), (73, 1), (40, 7), (9, 8), (20, 40), (20, 0)):
+                with self.subTest(before=before, first=first, second=second):
+                    self.path = self.root / f"{before}-{first}-{second}.jsonl"
+                    records = [issued(n) for n in range(1, before + 2)]
+                    self.two_cuts(records[:-1], records[-1], first, second)
+                    self.assertIn(marks(*records[:-1])[-1], self.lock.read_bytes())
+                    self.assertEqual(self.states(), ["issued"] * (before + 1))  # the line landed and counts
+                    self.assertIn(marks(*records)[-1], self.lock.read_bytes())
+                    self.put(issued(20))
+        one, two, three = marks(*self.RECORDS)
+        self.path = self.root / "nuls.jsonl"
+        self.locked(two, three[:20] + two[20:40] + b"\0" * 34)
+        self.assertEqual(self.states(), ["issued"] * 3)
+
+
 CHILD = """
 import json, os, sys, time
 from jarvis import card_grant_store as store

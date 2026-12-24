@@ -366,6 +366,24 @@ class ShownTests(Case):
         self.assertIn("Linux", got.reply)
         self.not_approved()
 
+    def test_brief_hash_equals_windows_hash(self):
+        for text in (IDEA, "evet", PART1):
+            self.say(text)
+        hashes = []
+
+        def after():
+            run, = self.memory.work_runs_open()
+            saved = [json.loads(e.payload_json) for e in self.memory.work_events(run.run_id)]
+            brief = clarify.state_from_dict([p for p in saved if "clarify" in p][-1]["clarify"]).brief
+            self.assertIn("Windows", brief.platform)
+            hashes.extend((clarify.brief_hash(brief), self.other_writer()))
+
+        with self.clarify_turn(after=after):
+            got = self.say(REST_TEXT)
+        self.assertIn("Windows", got.reply)
+        self.assertEqual(got.brief_hash, hashes[0])
+        self.assertNotEqual(*hashes)
+
     def test_failed_display_is_not_shown(self):
         for text in (IDEA, "evet", PART1):
             self.say(text)

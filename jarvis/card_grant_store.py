@@ -7,7 +7,7 @@ file: a ledger that cannot be read in full cannot prove that a grant is unspent.
 
 "<ledger>.lock" is locked over that whole step, so one process at a time reads and writes. It also holds the mark:
 how many lines were seen and a hash over them, so a ledger that lost lines is refused. The mark has two slots and a
-write goes to the one without the newest mark, so a write cut short leaves the older mark to read; only the very first
+write goes to the one without the newest mark, so writes cut short leave the older mark to read; only the very first
 mark has no older one. Never delete, empty or restore the lock file: a new process cannot tell when both files were
 changed, so an older copy of both reads as whole and a grant spent since then reads as unspent. A name ending in
 ".lock" is no ledger: it could be the lock of another one.
@@ -240,9 +240,11 @@ def _mark(lines):
     return _marks(lines)[-1]
 
 
-def _torn(slot, marks):
-    """True for what a cut write leaves: the start of one of these marks, then nothing, NULs or the mark before it."""
+def _torn(slot, marks, newest):
+    """True for what cut writes leave: the start of one of these marks, then nothing, NULs or the mark before it.
+    A piece of the newest whole mark may stand between: a write of that mark was cut here, then the write after it."""
     k = max(len(os.path.commonprefix([slot, mark])) for mark in marks)
+    k += len(os.path.commonprefix([slot[k:], newest[k:]]))
     return not slot[k:].strip(b"\0") or any(slot[k:] == mark[k:] for mark in marks)
 
 
@@ -307,7 +309,8 @@ def _load(path, fd):
         return Refused("unreadable")
     slots, mark = (old[:_SLOT], old[_SLOT:]), marks[-1]
     newest = max((slot for slot in slots if slot in marks), default=b"")  # the count comes first and has a fixed width
-    if len(old) > 2 * _SLOT or old and not (newest and all(slot in marks or _torn(slot, marks) for slot in slots)):
+    if len(old) > 2 * _SLOT or old and not (
+            newest and all(slot in marks or _torn(slot, marks, newest) for slot in slots)):
         return Refused("corrupt_log")
     if mine and mine not in marks:
         return Refused("corrupt_log")

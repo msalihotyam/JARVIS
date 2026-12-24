@@ -394,6 +394,30 @@ class OnceTests(_Base):
         self.assert_result(inner[0], card_flow.APPROVED)
         self.assertEqual((len(self.calls), self.states()), (1, [talk_card.PENDING, talk_card.APPROVED]))
 
+    def test_waiting_card_survives_many_closed(self):
+        real, inner = talk_card_store.open_store(self.path), []
+
+        def resolve(tap):
+            out = real.resolve(tap)
+            if tap.card_id == slow and not inner:  # this tap waits here while its card and more than the cap close
+                inner.append(None)
+                self.put_back(created_only)
+                for card_id in (slow, *others):
+                    inner.append(flow.tap(self.entry(card_id)))
+            return out
+
+        flow = self.make(store=SimpleNamespace(create=real.create, resolve=resolve))
+        with mock.patch.object(card_flow, "MAX_CLOSED", 2):
+            waiting, slow, *others = [self.card(flow) for _ in range(5)]
+            created_only = self.data()
+            self.assert_result(flow.tap(self.entry(slow)), card_flow.REFUSED, "already resolved")
+            for got in inner[1:]:
+                self.assert_result(got, card_flow.APPROVED)
+            self.assertEqual(len(self.calls), 4)
+            self.assert_result(flow.tap(self.entry(slow)), card_flow.REFUSED, "unknown card")  # the cap still holds
+            self.assert_result(flow.tap(self.entry(waiting)), card_flow.APPROVED)
+        self.assertEqual(len(self.calls), 5)
+
     def test_neg_only_the_newest_closed_cards_are_remembered(self):
         self.assertEqual(card_flow.MAX_CLOSED, 256)
         with mock.patch.object(card_flow, "MAX_CLOSED", 2):

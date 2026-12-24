@@ -64,13 +64,14 @@ class Result:
     card_id: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Bound:
     kind: str
     shown: str
     ref: str
     ref_hash: str
     action: object
+    claimed: bool = False  # a tap that waits still holds this object when its id has left the closed ones
 
 
 def _refused(reason, card_id=None, note=""):
@@ -164,7 +165,7 @@ class CardFlow:
         if out.verdict not in (self._api.APPROVED, self._api.REJECTED) and not expired:
             return _refused(out.reason, card_id)
         # The one claim, before anything acts and never given back: whatever the store says later, this card is done.
-        lost = self._claim(card_id)
+        lost = self._claim(card_id, bound)
         if lost:
             return _refused(lost, card_id)
         if expired:
@@ -181,12 +182,13 @@ class CardFlow:
             return self._close(card_id, bound, "FAILED", Result(FAILED, reason, card_id=card_id))
         return self._close(card_id, bound, self._api.APPROVED, Result(APPROVED, card_id=card_id))
 
-    def _claim(self, card_id):
+    def _claim(self, card_id, bound):
         """Turn a live card into a closed one in one step; "" when that worked, else why it is not live any more."""
         with self._lock:
             if self._bound.pop(card_id, None) is None:
-                # Only a claim closes a card. Not live and not closed: create took it back, its row was never written.
-                return "already resolved" if card_id in self._closed else "card not shown"
+                # Only a claim closes a card. Not live and not claimed: create took it back, its row was never written.
+                return "already resolved" if bound.claimed else "card not shown"
+            bound.claimed = True
             self._closed[card_id] = True
             if len(self._closed) > MAX_CLOSED:
                 del self._closed[next(iter(self._closed))]
