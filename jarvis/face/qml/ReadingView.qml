@@ -16,6 +16,7 @@ Item {
     property bool unseen: false                 // something arrived while the user was scrolled up
     property bool settling: false               // true while the view itself moves to the bottom
     property int freshFrom: -1                  // MOTIONMSG1: the index of the first row just sent, until the list has made it
+    property bool wasEmpty: false               // PK3READ1: the view has stood without a row, so a row at 0 is a first message
     property var collapsedIds: ({})             // Daralt state per entryId: off-screen delegates die, this map does not
     // FACESTRIP1: face.newer / face.answerId are view.py's bounded int / str; a face without them is never paged
     readonly property bool paged: typeof face.newer === "number" && face.newer > 0
@@ -113,11 +114,17 @@ Item {
     }
     // MOTIONMSG1: a turn just sent: at most it and its reply, at the very end, right after a real turn. A first load,
     // another topic or page starts at the top or after the fold line; view.py updates `newer` after the rows.
+    // PK3READ1: the first message of all has no turn before it: one row alone, into a view that stood empty. A topic
+    // change takes the old rows out and puts the new ones in within one turn, so noteEmpty never sees it empty.
     function sent(first, last) {
+        if (!following || paged || last !== face.rows.rowCount() - 1)
+            return false
+        if (first === 0)
+            return wasEmpty && last === 0
         var before = list.itemAtIndex(first - 1)
-        return following && !paged && last - first < 2 && last === face.rows.rowCount() - 1
-            && before !== null && before.kind !== "earlier"
+        return last - first < 2 && before !== null && before.kind !== "earlier"
     }
+    function noteEmpty() { wasEmpty = face.rows.rowCount() === 0 }
     function arrived() {
         if (following)
             Qt.callLater(view.followEnd)
@@ -125,18 +132,21 @@ Item {
             unseen = true
     }
     function scrollBy(dy) {
+        endGlide.settle()                       // PK3READ1: the user's own scroll wins over the glide
         list.contentY = Math.max(list.originY - list.topMargin, Math.min(endY(), list.contentY + dy))
     }
-    Component.onCompleted: Qt.callLater(view.toEnd)
+    Component.onCompleted: { Qt.callLater(view.toEnd); Qt.callLater(view.noteEmpty) }
 
     Connections {
         target: face.rows
         function onRowsInserted(parent, first, last) {
             view.freshFrom = view.sent(first, last) ? first : -1
+            view.wasEmpty = false
             view.arrived()
         }
+        function onRowsRemoved() { Qt.callLater(view.noteEmpty) }
         function onDataChanged() { view.arrived() }
-        function onModelReset() { view.arrived() }
+        function onModelReset() { view.wasEmpty = false; Qt.callLater(view.noteEmpty); view.arrived() }
     }
 
     ListView {
@@ -163,6 +173,7 @@ Item {
             objectName: "readingScroll"
             property string accessibleName: qsTr("Dikey kaydırma çubuğu")
             Accessible.name: accessibleName
+            onPressedChanged: if (pressed) endGlide.settle()
             policy: T.ScrollBar.AsNeeded
             background: null
             visible: size < 1
@@ -198,7 +209,7 @@ Item {
                 width: view.column
                 sourceComponent: row.kind === "earlier" ? earlier
                     : row.who === "salih" ? salih : row.who === "jarvis" ? jarvis : null
-                onLoaded: if (row.who === "salih" && view.freshFrom >= 0) item.arrive()
+                onLoaded: if (row.who === "salih" && view.freshFrom >= 0 && row.index >= view.freshFrom) item.arrive()
             }
             Component {
                 id: salih

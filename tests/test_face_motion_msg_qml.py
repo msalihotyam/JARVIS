@@ -289,6 +289,42 @@ class MessageMotion(unittest.TestCase):
         self.root.metaObject().invokeMethod(self.root, "toEnd")
         self.plays_nothing("new")
 
+    def test_old_user_row_does_not_arrive(self):
+        self.open(chat(30), motion_medium=SLOW)
+        self.assertIsNone(self.row("s2"))         # far above: not made (s0 is, the list always keeps its current item)
+        self.rows.add(salih("new", "yeni"))
+        self.assertGreaterEqual(self.root.property("freshFrom"), 0)
+        self.scroll_up()                          # same turn: the old rows are made while the new one is still fresh
+        self.assertIsNotNone(self.row("s2"))
+        self.plays_nothing("s0", "s2")
+
+    def test_loaded_history_does_not_arrive(self):
+        self.open([], motion_medium=SLOW)
+        self.assertTrue(self.root.property("wasEmpty"))
+        self.rows.add(salih("h1", "bir"), jarvis("h2", [para("iki")]))   # a history into a view that stood empty
+        self.plays_nothing("h1", "h2")
+        self.rows.cut(0, 1)                       # another topic: old rows out, its only row in, in one turn
+        self.rows.add(salih("t1", "bir"))
+        self.plays_nothing("t1")
+        self.rows.reset([])                       # stood empty, then reset and filled at once
+        self.settled()
+        self.rows.reset([])
+        self.rows.add(salih("r1", "bir"))
+        self.plays_nothing("r1")
+
+    def test_first_row_after_a_one_row_topic_was_filled_does_not_arrive(self):
+        self.open([], motion_medium=SLOW)
+        self.rows.add(jarvis("a", [para("bir")]))
+        self.rows.cut(0, 0)                       # filled and emptied again in one turn: it did not stand empty
+        self.rows.add(salih("b", "iki"))
+        self.plays_nothing("b")
+
+    def test_first_row_on_an_older_page_does_not_arrive(self):
+        self.open([], motion_medium=SLOW)
+        self.face.page(1)
+        self.rows.add(salih("old", "eski"))
+        self.plays_nothing("old")
+
     def test_no_motion_when_the_window_says_so_or_the_token_is_zero(self):
         for reduced, changes in ((True, {}), (False, OFF)):
             with self.subTest(reduced=reduced):
@@ -323,6 +359,18 @@ class MessageMotion(unittest.TestCase):
             self.face.put(**ON)
             self.rows.add(jarvis(f"answer{n}", [para("cevap")]))
             self.settled()
+
+    def test_first_message_arrives(self):
+        self.open([], motion_medium=SLOW)
+        for n in range(2):                        # a new chat, and one that has been emptied
+            self.rows.add(salih(f"first{n}", "ilk"))
+            self.half(self.slide(f"first{n}"))
+            self.assertEqual(["salihSlide"], self.moving())
+            self.assertTrue(self.at_end())
+            self.rows.cut(0, 0) if n == 0 else self.rows.reset([])
+            self.settled()
+        self.rows.add(salih("again", "ilk"))      # and after a reset
+        self.half(self.slide("again"))
 
     def test_a_note_right_after_the_message_does_not_stop_it(self):
         self.open(chat(2), motion_medium=SLOW)
@@ -394,6 +442,32 @@ class MessageMotion(unittest.TestCase):
             self.assertTrue(self.at_end())
             self.face.put(motion_medium=SLOW)
 
+    def glide_half_way(self):
+        self.open(chat(8), motion_medium=SLOW)
+        self.click(self.pill())
+        glide = self.helper("endGlide", self.root)
+        self.half(glide)
+        return glide, glide.property("target")
+
+    def test_scroll_ends_glide(self):
+        glide, content = self.glide_half_way()
+        at = self.flick.property("contentY")
+        where = self.point(self.flick)
+        QTest.wheelEvent(self.win, QPointF(where), QPoint(0, 120))
+        self.until(lambda: self.flick.property("contentY") < at, "the wheel scrolls")
+        self.assertFalse(glide.property("running"))
+        self.assertEqual(REST, self.picture(content))
+        self.assertFalse(self.root.property("following"))
+
+    def test_scroll_bar_press_ends_glide(self):
+        glide, content = self.glide_half_way()
+        bar = self.named("readingScroll")
+        QTest.mousePress(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.point(bar))
+        self.assertTrue(bar.property("pressed"))
+        self.assertFalse(glide.property("running"))
+        self.assertEqual(REST, self.picture(content))
+        QTest.mouseRelease(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.point(bar))
+
     def test_quote_button_of_a_selection_made_during_the_glide_ends_at_its_line(self):
         self.open(chat(8), motion_medium=SLOW)
         self.click(self.pill())
@@ -448,6 +522,13 @@ class MessageMotion(unittest.TestCase):
             self.assertEqual([], self.moving())
             self.assertEqual((0.0, REST), (actions.opacity(), self.picture(fade)))
             self.face.put(motion_fast=SLOW)
+
+    def test_quick_reply_flag_held(self):         # both ways on motion_fast alone: the other two tokens are off
+        row, _actions, _fade, into, out = self.answer(motion_fast=SLOW, motion_medium=0, motion_out=0)
+        self.move(self.point(row))
+        self.half(into)
+        self.move(QPoint(1, 1))
+        self.half(out)
 
     # -- all three -----------------------------------------------------------------------------------------------
 
