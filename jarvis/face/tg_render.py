@@ -271,10 +271,7 @@ def _draw(spec: dict) -> bytes:
         return [*out, text]
 
     def cell_font(r: int, c: int) -> QFont:
-        out = font(24, "DemiBold" if r == 0 else "Medium" if c == 0 and len(spec["header"]) > 1 else "Normal")
-        if r == 0:
-            out.setCapitalization(QFont.Capitalization.AllUppercase)
-        return out
+        return font(24, "DemiBold" if r == 0 else "Medium" if c == 0 and len(spec["header"]) > 1 else "Normal")
 
     pad = 24
 

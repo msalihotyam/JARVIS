@@ -583,7 +583,7 @@ class PicturesTest(unittest.TestCase):
         key = "sk-ant-api03-" + "A" * 40
         split = key[:4] + "**" + key[4:9] + "**" + key[9:]
         escaped = "".join(f"\\u{ord(c):04x}" for c in key)
-        sources = [BIG.replace("Kalem 7", split), BIG.replace("| AD |", f"| {split} |"),
+        sources = [BIG.replace("Kalem 7", split), BIG.replace("| Ad |", f"| {split} |"),
                    BIG.replace("Kalem 7", "pass`word`: hunter2xyz"),  # short enough for a picture
                    CHART.replace("Ciro", escaped), CHART.replace('"a"', f'"{escaped}"'),
                    CHART.replace('"s"', f'"{escaped}"'),
@@ -654,7 +654,7 @@ class PicturesTest(unittest.TestCase):
     def test_neg_a_table_with_a_cell_over_24_reaches_the_phone_as_its_whole_text(self):
         cells = ("Ödeme 14 Ocak 2027 tarihine kadar bekliyor", "Bankadan IBAN'ı sor, tutar 12.450 TL, sonra 3. şubeyi ara")
         body = "| İş | Not |\n| --- | --- |\n| " + " | ".join(cells) + " |"
-        head = BIG.replace("| TUTAR |", "| TUTAR (KDV VE KARGO DAHIL) |")
+        head = BIG.replace("| Tutar |", "| Tutar (KDV ve kargo dahil) |")
         for table in (body, head):
             texts, photos = self.told("Özet:\n\n" + table)
             self.assertEqual(photos, 0)
@@ -667,7 +667,7 @@ class PicturesTest(unittest.TestCase):
         link = "[fatura](https://ornek.test/f/12)"
         for cell in ("x" * 25, "x" * 24 + "**y**", "a" * 20 + "`" + "b" * 5 + "`", "a b\t" * 6 + "z", "ş" * 25, "🟢" * 25,
                      link, "![plan](https://ornek.test/p.png)", "kısa\u2028" + "x" * 25, "x" * 25 + "\u2029kısa"):
-            for old in ("Kalem 7 ", "DURUM"):
+            for old in ("Kalem 7 ", "Durum"):
                 self.assertIsNone(self.pics().draw(BIG.replace(old, cell + " ")), (old, cell))
         self.assertEqual(self.blocks, [])
 
@@ -685,7 +685,7 @@ class PicturesTest(unittest.TestCase):
     def test_neg_a_table_with_characters_the_font_joins_to_an_arrow_is_not_drawn(self):
         for cell in ("A->B", "a <- b", "a=>b", "-->", "<--", "<->", "<==", "<=>", "==>", "x\x9cy"):
             self.assertIsNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), ascii(cell))
-        self.assertIsNone(self.pics().draw(BIG.replace("| DURUM |", "| A->B |")))
+        self.assertIsNone(self.pics().draw(BIG.replace("| Durum |", "| A->B |")))
         for cell in ("a - b", "<= 5", ">= 5", "!=", "==", "2x3", "A→B"):
             self.assertIsNotNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), ascii(cell))
 
@@ -698,12 +698,10 @@ class PicturesTest(unittest.TestCase):
             "for n in ('Inter-Regular.ttf', 'Inter-SemiBold.ttf'): QFontDatabase.addApplicationFont(str(fonts / n))\n"
             "for weight in ('Normal', 'Medium', 'DemiBold'):\n"
             "    font = QFont('Inter'); font.setPixelSize(24); font.setWeight(getattr(QFont.Weight, weight))\n"
-            "    head = weight == 'DemiBold'\n"
-            "    if head: font.setCapitalization(QFont.Capitalization.AllUppercase)\n"
             "    have = QFontMetricsF(font)\n"
             "    for c in map(chr, range(32, 0x3000)):\n"
             "        if w._PIC_CHARS.fullmatch(c) and not (\n"
-            "                have.inFontUcs4(ord(c)) and have.horizontalAdvance(c) <= w._advance(c, head)):\n"
+            "                have.inFontUcs4(ord(c)) and have.horizontalAdvance(c) <= w._advance(c)):\n"
             "            print(weight, hex(ord(c)))\n"
             "print('done')\n")
         got = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
@@ -718,16 +716,24 @@ class PicturesTest(unittest.TestCase):
         for cell in ("a_b_c", "5 * 3 * 2", "C:\\dir", "~~eski~~", "***", "\"a\", b"):
             self.assertEqual(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), PNG, cell)
 
-    def test_neg_a_header_the_picture_draws_in_other_letters_keeps_the_text(self):
+    def test_a_header_is_drawn_as_written(self):
         def table(*head):
             return "| " + " | ".join(head) + " |\n| --- | --- |\n| 1 | 2 |"
-        for head in (("mW", "MW"), ("MW", "mW"), ("ı", "I"), ("İ", "i"), ("SIFIR", "sıfır"), ("ß", "SS"), ("**A**", "B")):
-            self.assertIsNone(self.pics().draw(table(*head)), head)
-        big = BIG.replace("| AD | TUTAR |", "| mW | MW |")
+        for head in (("mW", "MW"), ("MW", "mW"), ("ı", "I"), ("İ", "i"), ("SIFIR", "sıfır"), ("ß", "SS"),
+                     ("Ay", "Satış"), ("I", "İ"), ("MW", "KW"), ("", "2026")):
+            self.blocks.clear()
+            self.assertEqual(self.pics().draw(table(*head)), PNG, head)
+            self.assertEqual(tuple("".join(part.text for part in cell) for cell in self.blocks[0].header), head)
+        for head in ("| mW | MW |", "| Ay | Satış |"):
+            texts, photos = self.told(BIG.replace("| Ad | Tutar |", head))
+            self.assertEqual((texts, photos), (["[tablo: yukarıda, 1. resim]"], 1))
+
+    def test_neg_a_header_the_markup_changes_keeps_the_text(self):
+        for head in ("**A**", "a\\|b", "`a`", "__init__"):
+            big = BIG.replace("| Ad |", f"| {head} |")
+            self.assertIsNone(self.pics().draw(big), head)
         texts, photos = self.told(big)
         self.assertEqual(("".join(texts), photos), (big, 0))
-        for head in (("I", "İ"), ("MW", "KW"), ("", "2026")):
-            self.assertEqual(self.pics().draw(table(*head)), PNG, head)
 
     def test_neg_a_cell_is_compared_in_its_own_place(self):
         rows = "| A | B |\n| --- | --- |\n| {} | {} |\n| 1 | 2 |"
@@ -769,7 +775,7 @@ class PicturesTest(unittest.TestCase):
         self.assertEqual((self.client.got, list(self.folder.iterdir())), ([], []))
 
     def test_an_ordinary_table_of_40_rows_stays_a_picture(self):
-        rows = ["| TARİH | AÇIKLAMA | TUTAR |", "| --- | --- | --- |"]
+        rows = ["| Tarih | Açıklama | Tutar |", "| --- | --- | --- |"]
         rows += [f"| {n % 28 + 1:02}.03.2026 | elektrik faturası | 1.250,00 TL |" for n in range(40)]
         texts, photos = self.told("\n".join(rows))
         self.assertEqual((photos, texts), (1, ["[tablo: yukarıda, 1. resim]"]))
@@ -777,7 +783,7 @@ class PicturesTest(unittest.TestCase):
     def test_neg_a_table_too_tall_for_the_picture_is_not_drawn(self):
         def grid(cols, rows, cell):
             line = "| " + " | ".join([cell] * cols) + " |"
-            return "\n".join(["| " + " | ".join(["A"] * cols) + " |", "| --- " * cols + "|"] + [line] * rows)
+            return "\n".join(["| " + " | ".join(["a"] * cols) + " |", "| --- " * cols + "|"] + [line] * rows)
         self.assertEqual(self.pics().draw(grid(3, 40, "x" * 12)), PNG)  # 40 rows of one line each
         self.assertEqual(self.pics().draw(grid(8, 11, "W" * 24)), PNG)  # 112 + 11 * (52 + 5 * 30)
         self.blocks.clear()

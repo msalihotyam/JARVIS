@@ -756,20 +756,20 @@ def _shown(block):
     return "\n".join(rows) + "\n" + " ".join(str(part) for part in chart if part not in (None, ""))
 
 
-def _advance(char, head=False):
-    """At least as wide as the picture draws one of _PIC_CHARS (24 px font, a header in upper case; measured)."""
-    if char in _PIC_NARROW and not head:
+def _advance(char):
+    """At least as wide as the picture draws one of _PIC_CHARS (24 px font, header and body; measured)."""
+    if char in _PIC_NARROW:
         return 18
     return 26 if char < "\x80" else 34 if char < "\u0250" else 44
 
 
-def _pieces(line, room, head=False):
+def _pieces(line, room):
     """How many lines at most the picture makes of one cell line: cut at a blank, or anywhere in a longer word."""
     count = 1
     while line:
         size = used = 0
         for char in line:
-            used += _advance(char, head)
+            used += _advance(char)
             if used > room:
                 break
             size += 1
@@ -794,7 +794,6 @@ def _written(source, block):
         rows = [line.strip().removeprefix("|").removesuffix("|").split("|") for line in lines]
         del rows[1:2]  # the line of dashes
     drawn = [["".join(inline.text for inline in cell) for cell in row] for row in (block.header, *block.rows)]
-    drawn[0] = [text.upper() for text in drawn[0]]  # tg_render draws the header all upper case
     return drawn == [[cell.strip() for cell in row] for row in rows]
 
 
@@ -802,7 +801,7 @@ def _whole(block):
     """True when the picture of a table surely holds all its text; False on any doubt."""
     room = int((PIC_WIDTH - PIC_PAD * 2) / len(block.header) - PIC_GAP)
     height = PIC_PAD * 2 + PIC_HEAD + PIC_ROW * len(block.rows)
-    for number, row in enumerate((block.header, *block.rows)):
+    for row in (block.header, *block.rows):
         tallest = 1
         for cell in row:
             if any(inline.href and inline.href != inline.text for inline in cell):
@@ -812,7 +811,7 @@ def _whole(block):
             if max(map(len, lines)) > PIC_LINE_CHARS or not all(map(_PIC_CHARS.fullmatch, lines)) \
                     or _PIC_ARROW.search(text):
                 return False  # cut with an ellipsis, or an empty box or an arrow in place of characters
-            tallest = max(tallest, sum(_pieces(line, room, number == 0) for line in lines))
+            tallest = max(tallest, sum(_pieces(line, room) for line in lines))
         height += PIC_LINE * (tallest - 1)
     return height <= PIC_HEIGHT  # a taller table loses the last lines of its cells
 

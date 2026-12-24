@@ -824,7 +824,7 @@ class FormattedCopyTest(unittest.TestCase):
 
 CHART = "\n".join(["```chart", '{"type":"bar","title":"Ciro","labels":["a","b"],"series":[{"name":"s","values":[1,2]}]}',
                    "```"])
-BIG = "\n".join(["| AD | TUTAR | DURUM |", "| --- | --- | --- |", *(f"| Kalem {n} | {n * 10} | tamam |" for n in range(20))])
+BIG = "\n".join(["| Ad | Tutar | Durum |", "| --- | --- | --- |", *(f"| Kalem {n} | {n * 10} | tamam |" for n in range(20))])
 SMALL = "\n".join(["| Ad | Tutar |", "| --- | --- |", "| kira | 10 |"])
 PNG = b"\x89PNG fake"
 

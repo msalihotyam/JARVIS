@@ -687,10 +687,17 @@ class TgRenderTextTests(unittest.TestCase):
         parsed = md_blocks.parse("| ad | b | c | d |\n|:--|:-:|--:|---|\n| x | y | z | w |\n| x | y | z | w |\n").blocks[0]
         (texts, _, _, lines), (single, *_) = _child(_RECORD, [tg_render._payload(b) for b in (parsed, _table(1, 1))])
         self.assertEqual([t[6] for t in texts], ["left", "center", "right", "left"] * 3)
-        self.assertEqual({tuple(t[i] for i in (5, 8, 9)) for t in texts[:4]}, {(COLOR["text3"], "DemiBold", "AllUppercase")})
+        self.assertEqual({tuple(t[i] for i in (5, 8, 9)) for t in texts[:4]}, {(COLOR["text3"], "DemiBold", "MixedCase")})
         self.assertEqual([(t[5], t[8]) for t in texts[4:8]], [(COLOR["text1"], "Medium")] + [(COLOR["text_soft"], "Normal")] * 3)
         self.assertEqual(single[1][5], COLOR["text_soft"])  # one column alone is no row name
         self.assertEqual([line[4] for line in lines], [COLOR["line1"]] * 2)  # above each body row
+
+    def test_a_table_header_is_drawn_as_written(self) -> None:
+        for head in (["mW", "MW"], ["Ay", "Satış"], ["ı", "I", "i", "İ"], ["ß", "SS"]):
+            with self.subTest(head=head):
+                source = f"| {' | '.join(head)} |\n{'| --- ' * len(head)}|\n{'| x ' * len(head)}|"
+                (texts, *_), = _child(_RECORD, [tg_render._payload(md_blocks.parse(source).blocks[0])])
+                self.assertEqual([(t[0], t[9]) for t in texts[:len(head)]], [(text, "MixedCase") for text in head])
 
     def test_table_draws_a_text_over_24_characters_shortened(self) -> None:
         head, cell = "i" * 25, "l" * 60  # narrow: the column has room for all of it
