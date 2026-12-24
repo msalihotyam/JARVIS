@@ -120,7 +120,9 @@ def _judge(cmd: Cmd, root: Path, box: Path, key1: Path, sha: str, facts: object,
         return [x.rstrip() for x in text.splitlines() if x.lstrip().startswith("SCHEMA_VERSION")]
 
     # facts_refusal below gets plain keys, so a key that only equals a name is refused here.
-    if type(facts) is not dict or any(type(k) is not str for k in facts) or facts.keys() != FACTS | GATE_FACTS \
+    # One copy, taken before now() runs: what is checked here is what the judge gets.
+    facts = dict(facts) if type(facts) is dict else None
+    if facts is None or any(type(k) is not str for k in facts) or facts.keys() != FACTS | GATE_FACTS \
             or any(type(facts[k]) is not str for k in FACTS):
         raise NoReceipt("the gate handed over no complete facts")
     main, ci, train = facts["main"], facts["ci"], facts["train"]

@@ -48,19 +48,26 @@ class Claims:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.held: set[str] = set()
+        self.remotes: dict[str, object] = {}
         self.released: list[str] = []
 
-    def claim(self, sha: str) -> object:
+    def claim(self, sha: str, remote: object = None) -> object:
         with self.lock:
             if sha in self.held:
                 return False
             self.held.add(sha)
+            self.remotes[sha] = remote
             return True
+
+    def remote_of(self, sha: str) -> object:
+        with self.lock:
+            return self.remotes.get(sha)
 
     def release(self, sha: str) -> None:
         with self.lock:
             self.released.append(sha)
             self.held.remove(sha)
+            self.remotes.pop(sha, None)
 
 
 class Rec:
@@ -1332,6 +1339,7 @@ class RestartTests(RepoCase):
         self.restart()
         self.claims = Claims()
         self.claims.held.add(self.sha)
+        self.claims.remotes[self.sha] = str(self.remote)
         self.rec.calls.clear()
 
     def land(self) -> None:
@@ -1487,9 +1495,9 @@ class RestartTests(RepoCase):
         """The store's method ``name``, with a line in ``log`` for each call."""
         real = getattr(self.claims, name)
 
-        def call(sha: str) -> object:
+        def call(sha: str, *remote: object) -> object:
             log.append(name)
-            return real(sha)
+            return real(sha, *remote)
 
         return mock.patch.object(self.claims, name, call)
 
@@ -1518,6 +1526,82 @@ class RestartTests(RepoCase):
                 self.assertEqual(self.act(**over),
                                  Act("refused", "claim_open: remote main unreadable: GitUnavailable", self.sha))
                 self.assertEqual((self.rec.calls, self.claims.held, self.claims.released), ([], {self.sha}, []))
+
+    def test_neg_an_answer_that_is_no_tuple_is_refused(self) -> None:  # CDX-N6PUSHFACTS1FIX2 F3
+        """Indexed blindly, bytes that start with a zero byte read as "it worked"."""
+        order = ["ls-remote", "fetch", "rev-parse", "merge-base"]
+        texts = {"ls-remote": self.base + "\trefs/heads/main", "fetch": "", "rev-parse": self.base, "merge-base": ""}
+        for call in order:
+            text = texts[call]
+            for rc in (0, 1):
+                for bad in (bytes([rc, 0]), bytearray([rc, 0]), [rc, text], {0: rc, 1: text}, None, rc, (), (rc,),
+                            (rc, text, ""), (rc, text.encode()), (rc, None), (bool(rc), text), (float(rc), text),
+                            (str(rc), text), type("T", (tuple,), {})((rc, text)), (rc, type("S", (str,), {})(text))):
+                    def git(cwd: Path, *args: str, call: str = call, bad: Any = bad) -> Any:
+                        self.rec.calls.append(args)
+                        return bad if args[0] == call else (0, texts[args[0]])
+
+                    with self.subTest(call=call, bad=bad):
+                        self.stays_open(order[:order.index(call) + 1], git=git)
+
+    def test_the_claim_records_the_remote_as_the_gate_names_it(self) -> None:  # F5
+        self.assertEqual(self.act().outcome, "pushed")
+        self.assertEqual(self.claims.remotes, {self.sha: str(self.remote)})
+        odd = type("P", (type(Path()),), {})(self.remote)
+        for remote, name in ((self.remote, str(self.remote)), (m.PINNED_REMOTE, m.PINNED_REMOTE), (None, None),
+                             (str(self.remote), None), (Path("remote.git"), None), (Path("//host/share/r.git"), None),
+                             (type("S", (str,), {})(m.PINNED_REMOTE), None), (m.PINNED_REMOTE + "/", None), (odd, None)):
+            with self.subTest(remote=remote):
+                self.assertEqual(m._remote_id(remote), name)
+
+    def test_neg_another_remote_never_frees_a_claim(self) -> None:  # F5
+        """The first remote has the sha; the second one does not, or has it too."""
+        self.land()
+        other = self.seeded(self.root / "other.git")
+        for there in (False, True):
+            if there:
+                self.git("push", "-q", str(other), f"{self.sha}:refs/heads/main")
+                self.pack(other)
+            for asked in (other, m.PINNED_REMOTE):
+                with self.subTest(there=there, asked=asked):
+                    self.open_claim()
+                    self.assertEqual(self.act(remote=asked), Act(
+                        "refused", "claim_open_other_remote: the claim was made for another remote; ask with that one", self.sha))
+                    self.assertEqual((self.claims.held, self.claims.released, self.rec.calls), ({self.sha}, [], []))
+                    self.assertEqual(self.claims.remotes, {self.sha: str(self.remote)})
+                    self.assertEqual(self.act(), Act("pushed", "found on remote main after a restart", self.sha))
+
+    def test_neg_the_pinned_remote_settles_no_open_claim_from_here(self) -> None:
+        self.open_claim()
+        self.claims.remotes[self.sha] = m.PINNED_REMOTE
+        self.assertEqual(self.act(remote=m.PINNED_REMOTE),
+                         Act("refused", "claim_open: remote main unreadable: GitUnavailable", self.sha))
+        self.assertEqual((self.claims.held, self.claims.released, self.rec.calls), ({self.sha}, [], []))
+
+    def test_neg_a_claim_without_a_remote_is_never_freed(self) -> None:  # F5
+        """Nor settled, whether the sha is on the asked remote or not."""
+        want = Act("refused", "claim_open_no_remote: the claim names no remote; a person must check and settle it", self.sha)
+        for landed in (False, True):
+            if landed:
+                self.land()
+            for left in (None, "", b"x", self.remote, type("S", (str,), {})(self.remote)):
+                with self.subTest(landed=landed, left=left):
+                    self.open_claim()
+                    self.claims.remotes[self.sha] = left
+                    for _ in range(2):  # asking again changes nothing
+                        self.assertEqual(self.act(), want)
+                        self.assertEqual((self.claims.held, self.claims.released, self.rec.calls), ({self.sha}, [], []))
+                    self.assertNotIn("\n", want.reason)
+
+    def test_neg_store_that_cannot_tell_the_remote(self) -> None:  # F5
+        self.open_claim()
+        with mock.patch.object(self.claims, "remote_of", side_effect=OSError("disk")):
+            self.assertEqual(self.act(), Act("refused", "claim_failed", self.sha))
+        self.assertEqual((self.claims.held, self.claims.released, self.rec.calls, m._OURS), ({self.sha}, [], [], set()))
+        self.claims = Claims()
+        with mock.patch.object(self.claims, "remote_of", None):
+            self.assertEqual(self.act(), Act("refused", "claim_failed", self.sha))
+        self.assertEqual((self.claims.held, self.rec.calls), (set(), []))  # never taken without a way back
 
     def test_neg_second_caller_while_the_open_claim_is_read(self) -> None:
         self.land()
@@ -1549,8 +1633,8 @@ class RestartTests(RepoCase):
 
         worker = threading.Thread(target=second)
 
-        def claim(sha: str) -> object:
-            answer = take(sha)
+        def claim(sha: str, *remote: object) -> object:
+            answer = take(sha, *remote)
             if threading.current_thread() is not worker:
                 lock.log.append("claim")
                 worker.start()

@@ -749,6 +749,21 @@ class HardeningTests(_Case):
                 self.recorded("CI pending row is not the one this result answers",
                               replace(self.candidate, ci_pending={**self.pending, **changed}))
 
+    def test_neg_a_str_subclass_key_is_refused(self) -> None:
+        full = {**self.row, "check_names": ["tests"]}
+        for odd in full:  # equal to the name and with its hash, but another type
+            with self.subTest(row=odd):
+                self.recorded("CI row malformed", replace(
+                    self.candidate, ci_row={_Same(k) if k == odd else k: v for k, v in full.items()}))
+        for odd in self.row:
+            with self.subTest(row_without_names=odd):
+                self.recorded("CI row malformed", replace(
+                    self.candidate, ci_row={_Same(k) if k == odd else k: v for k, v in self.row.items()}))
+        for odd in self.pending:
+            with self.subTest(pending=odd):
+                self.recorded("CI pending row malformed", replace(
+                    self.candidate, ci_pending={_Same(k) if k == odd else k: v for k, v in self.pending.items()}))
+
     def test_neg_bytes_subclass_with_its_own_decode_not_pass(self) -> None:
         good_diff, good_tree = self.candidate.diff, self.candidate.tree
         bad_diff, bad_tree = (b.replace(b"a.py", b"\xff.py") for b in (good_diff, good_tree))

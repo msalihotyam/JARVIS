@@ -10,9 +10,12 @@ What the caller injects into ``act``:
 - ``taken_over(group)``: the takeover record check. Only the exact answer
   ``True`` for ``R19R20`` lets anything happen, so pass the record check's
   ``.on`` field, not its result object.
-- ``claims.claim(sha)``: one atomic test-and-set across threads and processes,
-  durable before it returns. ``True`` = taken by this call, ``False`` = already
-  held. ``claims.release(sha)`` drops the claim this call took, or one an ended
+- ``claims.claim(sha, remote)``: one atomic test-and-set across threads and processes,
+  durable before it returns; it records ``remote`` with the claim in the same step.
+  ``True`` = taken by this call, ``False`` = already held. ``remote`` is the pinned URL
+  or the path as text, ``None`` for a remote that is neither (``push_main`` refuses it).
+  ``claims.remote_of(sha)`` gives that text back, ``None`` when the claim names none.
+  ``claims.release(sha)`` drops the claim this call took, or one an ended
   process left behind (below).
 - ``facts``: handed to ``push_main`` as they are; see ``n6_pushgate.facts_refusal``.
 - ``git``: a ``Git`` runner, normally ``temp_git(root)``. It takes a whole
@@ -28,7 +31,11 @@ A claim that is held although this process never had the sha in hand comes from
 a process that ended in the middle. ``act`` then reads remote main and pushes
 nothing: the sha is there, ``pushed``; it is not, the claim is freed and a later
 call may try again; not readable, or no exact ``refs/heads/main`` there (or another
-ref with that ending), the claim stays. Another live process looks
+ref with that ending), the claim stays. Only the remote the claim was made for can
+settle it: a question with another remote, or a claim that names none (written before
+the remote was recorded), is refused without a git call and the claim stays. The text
+is compared as it is, so another spelling of one path is another remote, and a new
+repository at the same path is not told apart. Another live process looks
 the same from here, so who wires this runs ``act`` in one process at a time.
 
 Before N6 may push (decision of 23 Dec 2026, series N6PUSHFACTS1; findings of CDX-N6PUSHFACTS1R2):
@@ -52,7 +59,7 @@ from typing import NamedTuple
 
 from jarvis import owned_process
 from jarvis.n6_ffrehearse import Git, GitUnavailable
-from jarvis.n6_pushgate import Verdict, push_main
+from jarvis.n6_pushgate import PINNED_REMOTE, Verdict, push_main
 from jarvis.trusted_exec import resolve_trusted_executable, trusted_environment
 from jarvis.work_checks import CheckRefused, _drain, _spawn_owned
 
@@ -368,39 +375,64 @@ def _release(release: Callable[[str], object], sha: str) -> None:
         _OURS.discard(sha)
 
 
-def _on_remote_main(git: Git, repo: object, remote: object, sha: str) -> bool:
-    """Whether remote main holds ``sha`` now; anything but a clear answer raises."""
-    if not isinstance(repo, Path) or not repo.is_absolute() or not isinstance(remote, Path) \
-            or not remote.is_absolute() or str(remote).replace("\\", "/").startswith("//"):
+def _remote_id(remote: object) -> str | None:
+    """The remote as the gate names it: the pinned URL or an absolute local path; ``None`` for anything else."""
+    if type(remote) is str:
+        return PINNED_REMOTE if remote == PINNED_REMOTE else None
+    if type(remote) is not type(Path()) or not remote.is_absolute():
+        return None
+    name = str(remote)
+    return None if name.replace("\\", "/").startswith("//") else name
+
+
+def _answer(got: object) -> tuple[int, str]:
+    """One git answer, only as an exact pair of int and str; any other shape raises."""
+    if type(got) is not tuple or len(got) != 2 or type(got[0]) is not int or type(got[1]) is not str:
+        raise GitUnavailable("git gave no (int, str) answer")
+    return got[0], got[1]
+
+
+def _on_remote_main(git: Git, repo: object, remote: str | None, sha: str) -> bool:
+    """Whether remote main holds ``sha`` now; anything but a clear answer raises. ``remote`` is a ``_remote_id``."""
+    if not isinstance(repo, Path) or not repo.is_absolute() or remote is None or remote == PINNED_REMOTE:
         raise GitUnavailable("repo and remote must be absolute local paths")
     # With no main there, fetch takes a ref that only ends in this name, so the exact line comes first, as in _push.
-    rc, shown = git(repo, "ls-remote", str(remote), "refs/heads/main")
-    if type(rc) is not int or rc != 0 or type(shown) is not str or not _MAIN_LINE.fullmatch(shown):
+    rc, shown = _answer(git(repo, "ls-remote", remote, "refs/heads/main"))
+    if rc != 0 or not _MAIN_LINE.fullmatch(shown):
         raise GitUnavailable("remote does not show refs/heads/main and no other ref with that ending")
-    rc = git(repo, "fetch", "--no-tags", str(remote), "refs/heads/main")[0]
-    if type(rc) is not int or rc != 0:
+    if _answer(git(repo, "fetch", "--no-tags", remote, "refs/heads/main"))[0] != 0:
         raise GitUnavailable("fetch failed")
-    rc, out = git(repo, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}")
+    rc, out = _answer(git(repo, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"))
     main = out.strip()
-    if type(rc) is not int or rc != 0 or not _SHA_RE.fullmatch(main):
+    if rc != 0 or not _SHA_RE.fullmatch(main):
         raise GitUnavailable("no remote main")
     if main != shown[:40]:
         raise GitUnavailable("the fetched commit is not the one remote main shows")
-    rc = git(repo, "merge-base", "--is-ancestor", sha, main)[0]
-    if type(rc) is not int or rc not in (0, 1):
+    rc = _answer(git(repo, "merge-base", "--is-ancestor", sha, main))[0]
+    if rc not in (0, 1):
         raise GitUnavailable("merge-base failed")
     return rc == 0
 
 
-def _resolve_open_claim(git: Git, repo: object, remote: object, sha: str,
+def _left_open(sha: str, reason: str) -> Act:
+    with _LOCK:
+        _OURS.discard(sha)  # the next call reads again
+    return Act("refused", reason, sha)
+
+
+def _resolve_open_claim(git: Git, repo: object, remote: str | None, made_for: object, sha: str,
                         release: Callable[[str], object]) -> Act:
-    """The claim an ended process left on ``sha``, settled by what remote main shows. Never pushes."""
+    """The claim an ended process left on ``sha``, settled by what remote main shows. Never pushes.
+
+    ``made_for`` is the remote the claim records; only a question with that one gets to the remote."""
+    if type(made_for) is not str or not made_for:
+        return _left_open(sha, "claim_open_no_remote: the claim names no remote; a person must check and settle it")
+    if remote is not None and made_for != remote:
+        return _left_open(sha, "claim_open_other_remote: the claim was made for another remote; ask with that one")
     try:
         there = _on_remote_main(git, repo, remote, sha)
     except Exception as exc:  # noqa: BLE001 - not read is not "not there"
-        with _LOCK:
-            _OURS.discard(sha)  # the next call reads again
-        return Act("refused", "claim_open: remote main unreadable: " + type(exc).__name__, sha)
+        return _left_open(sha, "claim_open: remote main unreadable: " + type(exc).__name__)
     if there:
         return Act("pushed", "found on remote main after a restart", sha)
     try:
@@ -424,19 +456,21 @@ def act(candidate: object, taken_over: Callable[[str], object], claims: object, 
     # A branch name could move between two calls, so only a full sha can be claimed.
     if type(candidate) is not str or not _SHA_RE.fullmatch(candidate):
         return Act("refused", "candidate_not_a_sha")
+    asked = _remote_id(remote)
     try:
-        claim, release = claims.claim, claims.release  # type: ignore[attr-defined]
-        if not callable(claim) or not callable(release):
+        claim, release, remote_of = claims.claim, claims.release, claims.remote_of  # type: ignore[attr-defined]
+        if not callable(claim) or not callable(release) or not callable(remote_of):
             return Act("refused", "claim_failed", candidate)
         with _LOCK:
-            claimed = claim(candidate)
+            claimed = claim(candidate, asked)
             abandoned = claimed is False and candidate not in _OURS
+            made_for = remote_of(candidate) if abandoned else None
             if claimed is True or abandoned:
                 _OURS.add(candidate)  # a second caller stops here, also while the remote is read
     except Exception:  # noqa: BLE001 - it may have been taken; never act on a maybe
         return Act("refused", "claim_failed", candidate)
     if abandoned:
-        return _resolve_open_claim(git, repo, remote, candidate, release)
+        return _resolve_open_claim(git, repo, asked, made_for, candidate, release)
     if claimed is False:
         return Act("refused", "already_claimed", candidate)
     if claimed is not True:

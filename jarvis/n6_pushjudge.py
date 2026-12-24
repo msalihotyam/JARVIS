@@ -195,11 +195,13 @@ def _ci_row(row: object) -> dict[str, Any] | None:
 
 
 def _row(row: object, keys: frozenset[str]) -> dict[str, Any] | None:
-    """A copy of one conveyor event, ``None`` unless it is a plain dict with exactly ``keys``."""
+    """A copy of one conveyor event, ``None`` unless it is a plain dict with exactly ``keys``, each a plain str."""
     if type(row) is not dict:
         return None
-    copy = dict(cast(dict[str, Any], row))
-    return copy if copy.keys() == keys else None
+    copy = dict(cast(dict[object, Any], row))
+    if any(type(key) is not str for key in copy):  # a subclass can equal the name and still be another key
+        return None
+    return cast(dict[str, Any], copy) if copy.keys() == keys else None
 
 
 def _refusal(inbox: Path, candidate: Candidate, sha: str, now: Callable[[], object]) -> str | None:

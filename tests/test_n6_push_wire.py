@@ -456,7 +456,7 @@ class PushFactsTests(tc.Base):
     def leave(self, gate=None, now=None):
         facts.leave_receipt(self.git, self.root, self.key, MAIN, gate or self.gate, now or (lambda: self.t), 60)
 
-    def ask(self):
+    def ask(self, now=None):
         """(the Candidate, key 2, key 1's bytes, the clock) the judge gets."""
         got = []
 
@@ -467,8 +467,28 @@ class PushFactsTests(tc.Base):
             return judge.judge_push(root, inbox, out, candidate, now)
 
         with mock.patch.object(facts, "judge_push", judged):
-            self.leave()
+            self.leave(now=now)
         return got
+
+    def test_facts_are_copied_before_the_clock_is_asked(self):  # CDX-FACTS1FIX2 F4
+        want = self.ask()[:2]
+        first = dict(self.gate)
+
+        def changed(key):
+            def now():
+                self.gate[key] = "changed"
+                return self.t
+            return now
+
+        def emptied():
+            self.gate.clear()
+            return self.t
+
+        for name, now in {**{key: changed(key) for key in first}, "all gone": emptied}.items():
+            with self.subTest(name):
+                self.gate = dict(first)
+                self.assertEqual(self.ask(now)[:2], want)
+                self.assertNotEqual(self.gate, first)  # the clock did change the caller's dict
 
     def none(self, reason, **kw):
         """No receipt, for that reason, and the judge is not asked."""
