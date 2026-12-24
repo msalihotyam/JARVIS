@@ -257,7 +257,7 @@ _PANES = (
 _FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available", "dictation_available")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B,
 # FACESPEAKBIND1A, DICTAVAIL1): written only when not the default, so dictation_available only while False;
 # a non-bool flag refuses the whole view (0 == False would hide it)
-_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", "newer", "proposals", "waiting", "remaining_ids", "job_detail", "warm", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
+_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", "newer", "proposals", "waiting", "remaining_ids", "job_detail", "warm", "alert", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
 
 FOLDED_MAX = 2**31 - 1
@@ -304,6 +304,7 @@ def _view(data):
     _check("remaining_ids" not in data or (type(data["remaining_ids"]) is list and data["remaining_ids"] != []
                                            and port.is_canonical_remaining_ids(tuple(data["remaining_ids"]))), "view")  # REMAININGADD1Q
     _check("warm" not in data or (data["warm"] is not None and port.is_canonical_warm(data["warm"])), "view")  # E1SHOW1: absent means no source
+    _check("alert" not in data or (data["alert"] is not None and port.is_canonical_alert(data["alert"])), "view")  # E3PORT1: absent means no alert
     panes = _panes(data)
     _check("job_detail" not in data or (type(data["job_detail"]) is list and data["job_detail"] != []
                                         and port.is_canonical_job_detail(tuple(data["job_detail"]), panes.get("jobs"))), "view")  # AC3PORT1
@@ -357,6 +358,7 @@ def encode_view(boot, version, view, waits=True):
     _check(port.is_canonical_remaining_ids(view.remaining_ids), "view")  # REMAININGADD1Q
     _check(port.is_canonical_job_detail(view.job_detail, view.jobs), "view")  # AC3PORT1
     _check(port.is_canonical_warm(view.warm), "view")  # E1SHOW1: None is omitted below, likewise
+    _check(port.is_canonical_alert(view.alert), "view")  # E3PORT1: likewise
     _check(_folded(view.folded), "view")  # FACECILA4C: 0 is omitted below, so the newest view's bytes stay as before
     _check(_folded(view.newer), "view")  # FACECILA4D K72: likewise
     _check(port.is_waiting(view.waiting), "view")  # TURNQUEUE1R: 0 is omitted below, likewise
