@@ -1411,9 +1411,11 @@ def shared_rows(*texts, kind="shared"):
 
 
 def names_part(*names, more="", sheets=("S1",)):
-    """The workbook part with defined names: (name, localSheetId or None, text)."""
-    return workbook_part("<definedNames>%s</definedNames>%s" % ("".join('<definedName name="%s"%s>%s</definedName>' % (
-        name, "" if sheet is None else ' localSheetId="%s"' % sheet, text) for name, sheet, text in names), more), sheets)
+    """The workbook part with defined names: (name, localSheetId or None, text, other attributes if any)."""
+    return workbook_part("<definedNames>%s</definedNames>%s" % ("".join('<definedName name="%s"%s %s>%s</definedName>' % (
+        name, "" if sheet is None else ' localSheetId="%s"' % sheet,
+        other[0] if other else 'hidden="1"' if name == "_xlnm._FilterDatabase" else "", text)
+        for name, sheet, text, *other in names), more), sheets)
 
 
 def editable_bytes(changes=None, **parts):
@@ -1449,6 +1451,20 @@ class DeriveRefusalTests(unittest.TestCase):  # XLSXDERIVE1: decided on the file
         manifest = studio_xlsx.validate_zip(raw)
         self.assertIsInstance(manifest, dict)
         return studio_xlsx._editable(manifest)
+
+    def test_refuses_a_sheet_that_repeats_a_single_element(self):  # CDX-XLSXDERIVE1RLFIX3 F3
+        for name, more in (("sheetPr", ""), ("dimension", ' ref="A1"'), ("sheetViews", ""), ("sheetFormatPr", ""),
+                           ("sheetData", ""), ("autoFilter", ' ref="A1:B2"'), ("mergeCells", ""), ("dataValidations", ""),
+                           ("hyperlinks", ""), ("printOptions", ""), ("pageMargins", ""), ("pageSetup", "")):
+            one = "<%s%s/>" % (name, more)
+            with self.subTest(name=name):
+                self.assertNotIsInstance(self.scanned(editable_bytes(sheet=sheet_part(after=one * (name != "sheetData")))),
+                                         Refused)
+                self.refused(editable_bytes(sheet=sheet_part(after=one * (1 + (name != "sheetData")))), "not_editable:content")
+        self.refused(editable_bytes(sheet=sheet_part(after='<pageMargins/><x:y xmlns:x="%s"/><pageMargins/>' % MAIN_NS)),
+                     "not_editable:content")
+        self.assertNotIsInstance(self.scanned(editable_bytes(sheet=sheet_part(
+            before="<cols/><cols/>", after='<conditionalFormatting sqref="A1"/><conditionalFormatting sqref="B1"/>'))), Refused)
 
     STYLES = (("fonts", "<font/>", 20_000), ("fills", "<fill/>", 20_000), ("borders", "<border/>", 20_000),
               ("cellStyleXfs", "<xf/>", 20_000), ("cellStyles", "<cellStyle/>", 20_000), ("numFmts", "<numFmt/>", 20_000),
@@ -2897,9 +2913,64 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
                 with zipfile.ZipFile(io.BytesIO(out)) as z:
                     saved = fromstring(z.read("xl/workbook.xml")).iter("{%s}definedName" % MAIN_NS)
                 got = {(one.get("name"), one.get("localSheetId")): one.text for one in saved}
-                for name, at, text in names:
+                for name, at, text, *_ in names:
                     self.assertEqual(got[name, at].replace("'S1'", "S1").replace("$", ""),
                                      text.replace("'S1'", "S1").replace("$", ""))
+
+    def test_derive_compares_every_attribute_of_a_defined_name(self):  # CDX-XLSXDERIVE1RLFIX3 F2, F1
+        if self.absent():
+            return
+        filtered, area, titles = "_xlnm._FilterDatabase", "_xlnm.Print_Area", "_xlnm.Print_Titles"
+        text, on = "S1!$A$1:$B$2", '<autoFilter ref="A1:B2"/>'
+        for name, where, more in (
+                (filtered, text, 'hidden="1" comment="Keep me"'), (filtered, text, 'hidden="0"'), (filtered, text, 'comment=""'),
+                (area, text, 'comment="Keep me"'), (area, text, 'comment="0"'), (area, text, 'hidden="1"'),
+                (area, text, 'hidden="true"'), (area, text, 'description="d"'), (titles, "S1!$1:$2", 'comment="Keep me"'),
+                (filtered, text + "$", 'hidden="1"'), (filtered, "S1!$$A$1:$B$2", 'hidden="1"')):  # a "$" that marks nothing
+            with self.subTest(name=name, where=where, more=more):
+                self.assertEqual(self.named((name, "0", where, more), after=on), self.LOST)
+        for name, sheet, more in ((filtered, "0", 'function="false" hidden="true" vbProcedure="false"'),  # LibreOffice
+                                  (area, "0", 'function="false" hidden="false" vbProcedure="false"'), (area, "0", 'xlm="0"'),
+                                  ("Rate", None, 'comment="Keep me" hidden="1"'), ("Rate", "0", 'comment="true"')):
+            with self.subTest(name=name, more=more):
+                out = self.named((name, sheet, text, more), after=on)
+                with zipfile.ZipFile(io.BytesIO(out)) as z:
+                    saved = {n.get("name"): n for n in fromstring(z.read("xl/workbook.xml")).iter("{%s}definedName" % MAIN_NS)}
+                self.assertEqual(saved[name].get("comment"), re.search('comment="(.*?)"|$', more)[1])
+
+    def test_derive_refuses_a_row_or_column_saved_another_way(self):  # CDX-XLSXDERIVE1RLFIX3 F7
+        if self.absent():
+            return
+        import openpyxl
+        def file(row="", col='width="9"'):
+            return editable_bytes(book=workbook_part("<calcPr/>"), sheet=sheet_part(
+                '<row r="1"><c r="A1"><v>1</v></c></row><row r="3" %s/>' % row, before='<cols><col min="2" max="3" %s/></cols>' % col))
+        for more in ('ht="0" customHeight="1"', 'ht="0"', 'ht="0.0" customHeight="1" outlineLevel="1"', 'customHeight="1"',
+                     'ht="0" hidden="0"'):
+            with self.subTest(row=more):
+                self.lost(file(more))
+        for more, want in (('ht="30" customHeight="1"', (30, False, 0, False)), ('ht="15.75"', (15.75, False, 0, False)),
+                           ('hidden="1"', (None, True, 0, False)), ('ht="0" hidden="1" customHeight="1"', (None, True, 0, False)),
+                           ('ht="12" hidden="true" outlineLevel="2"', (12, True, 2, False)),
+                           ('outlineLevel="1" collapsed="1"', (None, False, 1, True)),
+                           ('hidden="0" customHeight="0" collapsed="false"', (None, False, 0, False))):
+            with self.subTest(row=more):
+                line = self.derived(file(more))[1]["S1"].row_dimensions[3]
+                self.assertEqual((line.ht, bool(line.hidden), line.outlineLevel or 0, bool(line.collapsed)), want)
+        for more in ('width="9.5"', 'width="9.5" customWidth="1" hidden="1"', 'width="0" hidden="1" customWidth="1"',
+                     'width="9" outlineLevel="1" collapsed="1"'):
+            with self.subTest(col=more):
+                self.derived(file(col=more))
+        self.derived(raw := file('ht="30" customHeight="1" hidden="1" outlineLevel="1"', 'width="9" hidden="1" outlineLevel="1"'))
+        save = openpyxl.Workbook.save
+        for lines, at, name, value in (("row", 3, "height", 31), ("row", 3, "hidden", False), ("row", 3, "outlineLevel", 2),
+                                       ("row", 1, "hidden", True), ("column", "B", "hidden", False),
+                                       ("column", "B", "outlineLevel", 0), ("column", "B", "collapsed", True)):
+            def saving(wb, target):
+                setattr(getattr(wb["S1"], lines + "_dimensions")[at], name, value)
+                return save(wb, target)
+            with self.subTest(lines=lines, name=name), mock.patch.object(openpyxl.Workbook, "save", saving):
+                self.lost(raw)
 
     def test_derive_refuses_a_user_name_the_library_changed(self):  # CDX-XLSXDERIVE1RLFIXR2 F11
         if self.absent():
@@ -2968,6 +3039,9 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
         self.assertEqual(kept, [("P0", "a  b"), ("P1", 5), ("P2", 0.1), ("P3", True),
                                 ("P4", datetime.datetime(2026, 1, 2, 3, 4, 5))])
         self.lost(custom_file(("", "filetime", "2026-01-02T03:04:05.5Z")))  # openpyxl drops the fraction
+        for value in ("0.3", "1.50", "1E3", "-2", "0.30000000000000004", "-1.0000000000000002E-5", "12345678901234567"):
+            with self.subTest(r8=value):  # CDX-XLSXDERIVE1RLFIX3 F6: openpyxl writes 16 digits
+                (self.lost if len(value) > 16 else self.derived)(custom_file(("", "r8", value)))
         save = openpyxl.Workbook.save
         for at, name, value in ((0, "value", "a b"), (1, "value", 6), (2, "name", "Q"), (3, "value", False)):
             def saving(wb, target):

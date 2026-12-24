@@ -86,12 +86,17 @@ their order (XLSXDERIVE1RLFIX2): openpyxl sorts the ranges of a print area, writ
 puts the title rows before the columns, so a file that says it another way refuses. It writes the name
 _FilterDatabase from the sheet's filter: one with no filter would be lost and refuses, and one it adds for
 a filter without a name is accepted, the source loses nothing (XLSXDERIVE1RLFIX3).
+Every other attribute of a defined name (a comment, hidden) and the height, hidden, outline level and
+collapsed mark of each row and column are compared, a custom property of type r8 as the same double, and a
+worksheet that repeats an element the schema allows once is not_editable:content (XLSXDERIVE1RLFIX4).
 Dates stay dates. Not kept, and accepted: stored formula results (Excel calculates them on opening),
 the application properties, author stamps (fixed as in render_xlsx), what Excel notes about itself in
 the extension lists of the workbook and the styles, in a header or footer all but one font, size and
 color per section, backupFile, filterPrivacy, updateLinks and defaultThemeVersion of the workbook, the
-format of a blank cell hidden in a merged range. calcId and fullCalcOnLoad are for the calculation on
-opening. The creator of the source stays.
+format of a blank cell hidden in a merged range, the aca and ca marks of an array formula, whether Excel
+fitted a row height or column width itself (customHeight, customWidth). A number a step writes is stored
+with 16 digits. The limits of the dxfs are checked after the load. calcId and fullCalcOnLoad are for the
+calculation on opening. The creator of the source stays.
 _quiet leaves its warnings filter in place for the process.
 More reasons: not_editable:relation, :part, :content, :names, :lost, :calcPr (no calcPr in the workbook),
 edit_failed, too_large, and those of xlsx_edit.apply_steps.
@@ -1272,7 +1277,9 @@ def _properties(body):
     def close(path, name):
         if len(path) == 2:
             text = _shown("".join(buf), own[0])
-            found[-1] += name[1], text if name[1] == "lpwstr" else _spelled(name[1], text)
+            exact = name[1] == "r8" and _NUMBER.fullmatch(text)  # _spelled has 16 digits
+            found[-1] += name[1], text if name[1] == "lpwstr" else \
+                repr(float(text)) if exact else _spelled(name[1], text)
 
     _gate(body, visit, buf, close)
     return found
@@ -1292,7 +1299,10 @@ def _book_counts(body):
         if len(path) == 2 and path[1] == _SHEETS:
             sheets.append((attrs.get("name"), attrs.get(_REL_ID)))
         if len(path) == 2 and path[1] == (_MAIN_NS, "definedNames"):
-            names.append([attrs.get("name", ""), attrs.get("localSheetId"), ""])
+            more = frozenset((key, {"true": "1", "false": "0"}.get(value, value) if key in _NAME_FLAGS else value)
+                             for key, value in attrs.items() if key not in ("name", "localSheetId"))
+            names.append([attrs.get("name", ""), attrs.get("localSheetId"), "",
+                          more - {(key, "0") for key in _NAME_FLAGS}])
 
     def close(path, name):
         if len(path) == 2 and path[1] == (_MAIN_NS, "definedNames"):
@@ -1300,7 +1310,7 @@ def _book_counts(body):
 
     _gate(body, visit, buf, close)
     whole = {"names": 0, "areas": 0, "titles": 0, "properties": 0}
-    for name, sheet, text in names:
+    for name, sheet, text, _ in names:
         if sheet is not None and not (_DIGITS.fullmatch(sheet) and int(sheet[-9:]) < len(sheets)):
             raise _No("not_editable:names")
         if not name.casefold().startswith("_xlnm."):
@@ -1317,10 +1327,10 @@ def _book_counts(body):
 
 
 def _names(names):
-    """{(sheet number or None, name): [the references of each entry, in order]} of the defined names. In a
-    reserved one openpyxl writes quotes around the sheet name and the dollar signs its own way: taken out."""
+    """{(sheet number or None, name): [the references of each entry, in order, more]} of the defined names. In a
+    reserved one openpyxl writes quotes around the sheet name and the "$" of a column or row its own way: taken out."""
     found = {}
-    for name, sheet, text in names:
+    for name, sheet, text, *more in names:
         said = [text]
         if name.startswith("_xlnm."):
             said = []
@@ -1328,8 +1338,8 @@ def _names(names):
                 title, _, cells = reference.rpartition("!")
                 if title[:1] == title[-1:] == "'":
                     title = title[1:-1]
-                said.append((title, cells.replace("$", "")))
-        found.setdefault((sheet and int(sheet), name), []).append(said)
+                said.append((title, re.sub(r"\$(?=\w)", "", cells)))
+        found.setdefault((sheet and int(sheet), name), []).append(said + more)
     return found
 
 
@@ -1338,13 +1348,16 @@ def _sheet_counts(body, cover):
     cell with a value in file order ((t, text, si) of its f for a formula), and {header or footer element: text}."""
     buf, data = [], (_MAIN_NS, "sheetData")
     counts = {"cells": 0, "errors": 0, "rules": 0, "validations": 0, "tables": 0}
-    cell, cells, headers = {}, [], {}
+    cell, cells, headers, once = {}, [], {}, set()
 
     def visit(path, name, attrs):
         del buf[:]
         _plain(name)
-        if len(path) == 1 and name not in _KEPT_SHEET:
-            raise _No("not_editable:content")
+        if len(path) == 1:
+            if name not in _KEPT_SHEET or name in once:
+                raise _No("not_editable:content")  # of two openpyxl keeps one
+            if name[1] not in ("cols", "conditionalFormatting"):  # the only two the schema lets repeat
+                once.add(name)
         if len(path) > 1 and path[1] == data:
             if len(path) > 5 or name[1] not in (("row",), ("c",), ("f", "v", "is"), ("t",))[len(path) - 2] \
                     or len(path) == 5 and path[4][1] != "is":
@@ -1552,6 +1565,7 @@ _BOOK_DEFAULTS = {  # what the schema says for a missing attribute of _settings;
     "iterateCount": 100.0, "iterateDelta": 0.001}
 _BOOK_ACCEPTED = frozenset(("backupFile", "filterPrivacy", "updateLinks", "defaultThemeVersion",  # see the docstring
                             "calcId", "fullCalcOnLoad"))
+_NAME_FLAGS = ("hidden", "function", "vbProcedure", "xlm", "publishToServer", "workbookParameter")  # of a definedName
 _ZERO_COUNTS = frozenset(("locked", "outline", "theme", "indexed", "val"))  # where 0 is not the default
 
 
@@ -1694,14 +1708,26 @@ def _range(text):
     return first + end
 
 
+def _line(attrs):
+    """What a row or col says besides style and width. Beside an ht openpyxl always writes customHeight, which
+    Excel leaves out for a height it fitted itself, so there it does not count; nor in a hidden row, where
+    the ht of 0 does not count either: openpyxl drops it and the row stays hidden."""
+    said = {key: _spelled(key, attrs[key]) for key in ("ht", "hidden", "outlineLevel", "collapsed", "customHeight")
+            if key in attrs}
+    if "ht" in said or said.get("hidden"):
+        said.pop("customHeight", None)
+    return frozenset(pair for pair in said.items() if pair[1] or pair[0] == "ht" and not said.get("hidden"))
+
+
 def _sheet_facts(body, strings, rels=None, dxfs=None):
     """What one worksheet part says, without the spelling: {(row, column): (value, style number)} with
     value None for no value and ("text", "") for an empty text, the style numbers of whole rows and
     columns, {column: width}, {cell of a merged range: its outer sides}, {ranges: rules}, the validations
     and {cell: [(target, place)] of its links}; rels: _relations of the part. A link whose range starts
-    in a merged range but not at its first cell raises ValueError: openpyxl drops it."""
+    in a merged range but not at its first cell raises ValueError: openpyxl drops it. "lines" is
+    {("row" or "col", number): _line}."""
     buf, cell, rule, data = [], {}, {}, (_MAIN_NS, "sheetData")
-    cells, rows, columns, merged, rules, validations, widths, links = {}, {}, {}, {}, {}, [], {}, {}
+    cells, rows, columns, merged, rules, validations, widths, links, lines = {}, {}, {}, {}, {}, [], {}, {}, {}
     starts, at, own = set(), [0, 0, 0], [{}]  # of the links; the row, the cell's column, the last column of a col
 
     def visit(path, name, attrs):
@@ -1711,6 +1737,8 @@ def _sheet_facts(body, strings, rels=None, dxfs=None):
             at[:2] = int(attrs.get("r", at[0] + 1)), 0
             if attrs.get("customFormat") in ("1", "true"):
                 rows[at[0]] = int(attrs.get("s", "0"))
+            if said := _line(attrs):
+                lines["row", at[0]] = said
         elif len(path) == 3 and path[1] == data:
             row, column = _coordinate(attrs["r"]) if "r" in attrs else (at[0], at[1] + 1)
             if row != at[0] or (row, column) in cells:
@@ -1727,6 +1755,8 @@ def _sheet_facts(body, strings, rels=None, dxfs=None):
             if first <= at[2]:
                 raise ValueError  # in order and apart, so the work is one step for each column
             at[2] = last
+            if said := _line(attrs):
+                lines.update(dict.fromkeys((("col", column) for column in range(first, last + 1)), said))
             style, width = int(attrs.get("style", "0")), float("%.16g" % float(attrs.get("width", "0")))
             if style:  # 0 says what no style says
                 columns.update(dict.fromkeys(range(first, last + 1), style))
@@ -1775,7 +1805,7 @@ def _sheet_facts(body, strings, rels=None, dxfs=None):
     if any(start in merged and not merged[start][0] for start in starts):
         raise ValueError
     return {"cells": cells, "rows": rows, "columns": columns, "merged": merged, "rules": rules,
-            "validations": validations, "widths": widths, "links": links}
+            "validations": validations, "widths": widths, "links": links, "lines": lines}
 
 
 def _fact(cell, strings):
@@ -1873,7 +1903,7 @@ _UNREAD = (_No, ValueError, OverflowError, LookupError, TypeError)  # _facts of 
 
 def _untouched(before, after, asked, shared, known):
     """Whether the saved workbook says of everything no step asked for what the source says: each cell's
-    value and format, the formats of rows and columns, the column widths, the merged ranges, the links, the
+    value and format, the _line and format of rows and columns, the column widths, the merged ranges, the links, the
     rules, every dxf that anything refers to, the validations, the settings, the
     properties and the defined names. A cell a step has written keeps the format
     it had in the source; one that was not there has the whole format of its row, else of its column.
@@ -1890,7 +1920,7 @@ def _untouched(before, after, asked, shared, known):
                 return False
         for name, source in sheets.items():
             result = saved[name]
-            if any(source[key] != result[key] for key in ("merged", "rules", "validations", "widths")):
+            if any(source[key] != result[key] for key in ("merged", "rules", "validations", "widths", "lines")):
                 return False
             for address in source["links"].keys() | result["links"].keys():
                 if address not in asked[name] and source["merged"].get(address, (True,))[0] \
