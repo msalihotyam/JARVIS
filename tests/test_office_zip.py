@@ -592,9 +592,14 @@ class ReadingTests(Gate):
 
     def test_the_order_of_the_archive_and_the_form_of_the_target_do_not_matter(self):
         self.reads(docx(*chart()[::-1], types=chart_types()), charts=1)
-        for target in ("/word/embeddings/Sheet1.xlsx", "../Embeddings/sheet1.XLSX", " ../embeddings/Sheet1.xlsx "):
+        for target in ("/word/embeddings/Sheet1.xlsx", "../Embeddings/sheet1.XLSX", " ../embeddings/Sheet1.xlsx ",
+                       "../../word/embeddings/Sheet1.xlsx"):
             with self.subTest(target=target):
                 self.reads(docx(*chart(target=target), types=chart_types()), charts=1)
+        for book in ("Microsoft Excel (1) - a..b.xlsx", ".x.xlsx", "Tablo%20%C3%A7.xlsx", "a&amp;b,[1]=~.xlsx"):
+            with self.subTest(book=book):
+                self.reads(docx(*chart(book=book.replace("&amp;", "&"), target="../embeddings/" + book),
+                                types=chart_types()), charts=1)
 
     def test_what_check_accepts_is_readable(self):
         self.reads(docx())
@@ -665,6 +670,44 @@ class ReadingTests(Gate):
         for kind in ("package/", "Package", "oleObject"):
             with self.subTest(kind=kind):
                 self.unread("embedded", docx(*chart(kind=kind), types=chart_types()))
+
+    def test_neg_workbook_target_that_leaves_the_file_refused(self):
+        # each one folds back to the name of the workbook when its ".." parts are resolved as a path
+        for target in ("https://evil.example/../../../embeddings/Sheet1.xlsx", "file:///../../embeddings/Sheet1.xlsx",
+                       "file://host/../../../embeddings/Sheet1.xlsx", "file:/../../embeddings/Sheet1.xlsx",
+                       "\\\\host\\share/../../embeddings/Sheet1.xlsx", "javascript:x/../../embeddings/Sheet1.xlsx",
+                       "ms-excel:ofe|u|x/../../embeddings/Sheet1.xlsx", "///word/embeddings/Sheet1.xlsx",
+                       "a&#10;b/../../embeddings/Sheet1.xlsx", " file:/../../embeddings/Sheet1.xlsx",
+                       "x%3A/../../embeddings/Sheet1.xlsx", "//word/embeddings/Sheet1.xlsx"):
+            with self.subTest(target=target):
+                self.assertEqual(check_for_reading(docx(*chart(target=target), types=chart_types()), "a.docx"),
+                                 Refused("external"))
+                self.assertEqual(check_for_reading(deck(target=target.replace("word", "ppt")), "a.pptx"),
+                                 Refused("external"))
+
+    def test_neg_workbook_target_that_is_not_a_plain_path_refused(self):
+        for target in ("x?/../../embeddings/Sheet1.xlsx", "x#/../../embeddings/Sheet1.xlsx",
+                       "x\u00e9/../../embeddings/Sheet1.xlsx", "a b/../../embeddings/Sheet1.xlsx",
+                       "x/../../embeddings/Sheet1.xlsx", "../x/../embeddings/Sheet1.xlsx",
+                       "/x/../word/embeddings/Sheet1.xlsx", "/../word/embeddings/Sheet1.xlsx",
+                       "../embeddings/./Sheet1.xlsx", "../embeddings//Sheet1.xlsx", "..//embeddings/Sheet1.xlsx",
+                       "../embeddings/Sheet1.xlsx/", "../embeddings/Sheet1.xlsx/.", "../embeddings/x/../Sheet1.xlsx",
+                       "../embeddings/\u017fheet1.xlsx", "../embeddings/Sheet1.xlsx?x", "../embeddings/Sheet1.xlsx#x", ""):
+            with self.subTest(target=target):
+                self.unread("embedded", docx(*chart(target=target), types=chart_types()))
+        # one step above the root, and far above it
+        for climb in (3, 6):
+            with self.subTest(climb=climb):
+                self.unread("embedded", docx(*chart(target="../" * climb + "word/embeddings/Sheet1.xlsx"),
+                                             types=chart_types()))
+
+    def test_neg_workbook_name_that_another_reader_takes_for_a_second_one_refused(self):
+        # the member has this very name, but a hash or ";" ends the path and an escape is decoded
+        for book in ("Sheet1.xlsx#.xlsx", "Sheet1.xlsx;.xlsx", "Sheet%31.xlsx", "Sheet1.xlsx%23.xlsx",
+                     "Sheet1.xlsx%00.xlsx", "%252e%252e%252fx.xlsx", "Sheet1%.xlsx", "Sheet1%2.xlsx",
+                     "Sheet1%8g.xlsx"):
+            with self.subTest(book=book):
+                self.unread("embedded", docx(*chart(book=book, target="../embeddings/" + book), types=chart_types()))
 
     def test_neg_only_a_plain_workbook_in_its_own_place(self):
         for kind in ("application/vnd.ms-excel.sheet.binary.main", OOXML + "oleObject", OOXML + "wordprocessingml.document"):
