@@ -33,6 +33,7 @@ TGPHOTO1: Pictures is talk_tg_out's pictures port: a chart or large table drawn 
 given and sent with sendPhoto. No Telegram module imports the face package, so the service host has to make it (with
 md_blocks.parse and tg_render.render) and hand it to talk_tg_out.step and resend; nothing does that yet.
 TGPHOTO1FIX: the picture stands in for the table's text, so a table it would not show whole stays text.
+TGPHOTO1FIX2: it stays text too unless the picture shows every cell as the source has it, compared cell by cell.
 """
 from __future__ import annotations
 
@@ -68,9 +69,8 @@ _PIC_BREAK = re.compile("\r\n|[\n\r\u2028\u2029\ufdd0\ufdd1]")  # where the pict
 _PIC_CHARS = re.compile("[ -~\xa0-\xac\xae-\u0148\u014a-\u017f\u0391-\u03a1\u03a3-\u03c9\u0400-\u045f\u2010-\u2027"
                         "\u2030-\u203a\u20ac\u20ba\u2122\u2190-\u2199\u2212\u221e\u2248\u2260\u2264\u2265\u2605\u2606"
                         "\u26a0\u2713\u2717]*")
+_PIC_ARROW = re.compile("->|<-|=>|<==")  # the font draws these, and longer ones with them, as one arrow
 _PIC_NARROW = frozenset("abcdefghijklnopqrstuvxyzçğıöşü0123456789 .,:;'!|()/-")
-# a code span as it is, or bold and italic standing alone as words: only there is a star surely markup
-_PIC_MARKUP = re.compile(r"(`[^`|\n]*`)|(?<![^\s|(])(\*\*?)(?![\s*])([^*|\n]*)(?<!\s)\2(?=[).,:;!?]*(?:[\s|]|$))")
 _STORE_REASONS = ("not_windows", "read_error", "missing", "malformed")
 
 
@@ -781,11 +781,21 @@ def _pieces(line, room, head=False):
     return count
 
 
-def _kept(source, block):
-    """True when the parser dropped no star, underscore or backslash of a table but clear markup: 2*3*4 is not 234."""
-    left = _PIC_MARKUP.sub(lambda m: m[1] or m[3], source.replace("\\|", "|"))
-    shown = "".join(inline.text for row in (block.header, *block.rows) for cell in row for inline in cell)
-    return all(left.count(mark) == shown.count(mark) for mark in "*_\\")
+def _written(source, block):
+    """True when the picture shows every cell of a table, header too, exactly as source has it in that place.
+
+    The cells of source are cut here at every separator and nothing in them is read: markup, a link, an escape or a
+    quote the parser took out, and a csv row it padded or cut, all leave a cell or a row that differs."""
+    lines = source.replace("\r\n", "\n").replace("\r", "\n").strip("\n").split("\n")
+    mark = {"csv": ",", "tsv": "\t"}.get(lines[0].strip(" `~").lower())
+    if mark:
+        rows = [line.split(mark) for line in lines[1:-1] if line]
+    else:
+        rows = [line.strip().removeprefix("|").removesuffix("|").split("|") for line in lines]
+        del rows[1:2]  # the line of dashes
+    drawn = [["".join(inline.text for inline in cell) for cell in row] for row in (block.header, *block.rows)]
+    drawn[0] = [text.upper() for text in drawn[0]]  # tg_render draws the header all upper case
+    return drawn == [[cell.strip() for cell in row] for row in rows]
 
 
 def _whole(block):
@@ -797,10 +807,11 @@ def _whole(block):
         for cell in row:
             if any(inline.href and inline.href != inline.text for inline in cell):
                 return False  # the picture shows a link's words, not its address
-            text = "".join(inline.text for inline in cell).replace("\t", " ").replace("\x9c", " ")
+            text = "".join(inline.text for inline in cell).replace("\t", " ")
             lines = _PIC_BREAK.split(text)
-            if max(map(len, lines)) > PIC_LINE_CHARS or not all(map(_PIC_CHARS.fullmatch, lines)):
-                return False  # cut with an ellipsis, or an empty box in place of a character
+            if max(map(len, lines)) > PIC_LINE_CHARS or not all(map(_PIC_CHARS.fullmatch, lines)) \
+                    or _PIC_ARROW.search(text):
+                return False  # cut with an ellipsis, or an empty box or an arrow in place of characters
             tallest = max(tallest, sum(_pieces(line, room, number == 0) for line in lines))
         height += PIC_LINE * (tallest - 1)
     return height <= PIC_HEIGHT  # a taller table loses the last lines of its cells
@@ -815,9 +826,14 @@ class Pictures:
     def __init__(self, client, redact, folder, halt, *, parse, render, jobs=None):
         self._client, self._redact, self._folder, self._halt = client, redact, folder, halt
         self._parse, self._render, self._jobs = parse, render, jobs
+        for left in Path(folder).glob("tgphoto-????????.png"):  # mkstemp's names: a file _send could not remove
+            try:
+                left.unlink()
+            except OSError:
+                pass  # still held: the next start tries again
 
     def draw(self, source):
-        """PNG bytes of the one chart or table in source, or None; a table only when its picture holds all its text."""
+        """PNG bytes of the one chart or table in source, or None; a table only when its picture shows it as written."""
         try:
             return self._draw(source)
         except Exception:  # noqa: BLE001 - no exception text: it could carry the reply
@@ -832,7 +848,7 @@ class Pictures:
         # dropped markup and JSON escapes can join a secret the filter did not see in the source
         if self._redact(_shown(doc.blocks[0])).flagged is not False:
             return None
-        if doc.blocks[0].kind == "table" and not (_kept(source, doc.blocks[0]) and _whole(doc.blocks[0])):
+        if doc.blocks[0].kind == "table" and not (_written(source, doc.blocks[0]) and _whole(doc.blocks[0])):
             return None
         got = self._render(doc.blocks[0])
         return got if type(got) is bytes and len(got) <= telegram_client.UPLOAD_CAPS["sendPhoto"] else None
@@ -851,6 +867,8 @@ class Pictures:
                 file.write(picture)
 
             def upload(_title=None):
+                if self._halt.is_set():  # set while the job gate waited
+                    raise RuntimeError("halt")  # the job ends as failed, send() answers False
                 return self._client.upload("sendPhoto", chat_id, path, "resim.png")
 
             sent = upload() if self._jobs is None else self._jobs.send_to_phone("resim", upload)

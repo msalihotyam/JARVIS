@@ -583,7 +583,7 @@ class PicturesTest(unittest.TestCase):
         key = "sk-ant-api03-" + "A" * 40
         split = key[:4] + "**" + key[4:9] + "**" + key[9:]
         escaped = "".join(f"\\u{ord(c):04x}" for c in key)
-        sources = [BIG.replace("Kalem 7", split), BIG.replace("| Ad |", f"| {split} |"),
+        sources = [BIG.replace("Kalem 7", split), BIG.replace("| AD |", f"| {split} |"),
                    BIG.replace("Kalem 7", "pass`word`: hunter2xyz"),  # short enough for a picture
                    CHART.replace("Ciro", escaped), CHART.replace('"a"', f'"{escaped}"'),
                    CHART.replace('"s"', f'"{escaped}"'),
@@ -654,7 +654,7 @@ class PicturesTest(unittest.TestCase):
     def test_neg_a_table_with_a_cell_over_24_reaches_the_phone_as_its_whole_text(self):
         cells = ("Ödeme 14 Ocak 2027 tarihine kadar bekliyor", "Bankadan IBAN'ı sor, tutar 12.450 TL, sonra 3. şubeyi ara")
         body = "| İş | Not |\n| --- | --- |\n| " + " | ".join(cells) + " |"
-        head = BIG.replace("| Tutar |", "| Tutar (KDV ve kargo dahil) |")
+        head = BIG.replace("| TUTAR |", "| TUTAR (KDV VE KARGO DAHIL) |")
         for table in (body, head):
             texts, photos = self.told("Özet:\n\n" + table)
             self.assertEqual(photos, 0)
@@ -667,12 +667,12 @@ class PicturesTest(unittest.TestCase):
         link = "[fatura](https://ornek.test/f/12)"
         for cell in ("x" * 25, "x" * 24 + "**y**", "a" * 20 + "`" + "b" * 5 + "`", "a b\t" * 6 + "z", "ş" * 25, "🟢" * 25,
                      link, "![plan](https://ornek.test/p.png)", "kısa\u2028" + "x" * 25, "x" * 25 + "\u2029kısa"):
-            for old in ("Kalem 7 ", "Durum"):
+            for old in ("Kalem 7 ", "DURUM"):
                 self.assertIsNone(self.pics().draw(BIG.replace(old, cell + " ")), (old, cell))
         self.assertEqual(self.blocks, [])
 
     def test_a_table_its_picture_holds_whole_is_drawn(self):
-        for cell in ("x" * 24, "**" + "x" * 24 + "**", "`" + "x" * 24 + "`", "x" * 24 + "\u2028" + "y" * 24, "₺ → ✓ Şğıİ €", "",
+        for cell in ("x" * 24, "x" * 24 + "\u2028" + "y" * 24, "₺ → ✓ Şğıİ €", "",
                      "x" * 24 + "\ufdd0" + "y" * 24):
             self.assertEqual(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), PNG, cell)
 
@@ -681,6 +681,13 @@ class PicturesTest(unittest.TestCase):
             self.assertIsNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), ascii(cell))
         texts, photos = self.told(BIG.replace("Kalem 7 ", "✅ "))
         self.assertEqual((photos, "".join(texts).count("✅")), (0, 1))
+
+    def test_neg_a_table_with_characters_the_font_joins_to_an_arrow_is_not_drawn(self):
+        for cell in ("A->B", "a <- b", "a=>b", "-->", "<--", "<->", "<==", "<=>", "==>", "x\x9cy"):
+            self.assertIsNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), ascii(cell))
+        self.assertIsNone(self.pics().draw(BIG.replace("| DURUM |", "| A->B |")))
+        for cell in ("a - b", "<= 5", ">= 5", "!=", "==", "2x3", "A→B"):
+            self.assertIsNotNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), ascii(cell))
 
     def test_every_character_the_check_lets_through_has_a_glyph_no_wider_than_counted(self):
         code = (
@@ -703,15 +710,66 @@ class PicturesTest(unittest.TestCase):
                              cwd=Path(talk_tg_wire.__file__).parents[1], env={**os.environ, "QT_QPA_PLATFORM": "offscreen"})
         self.assertEqual(got.stdout.split(), ["done"], got.stderr[-500:])
 
-    def test_neg_a_table_whose_own_stars_or_backslashes_the_parser_drops_is_not_drawn(self):
+    def test_neg_a_table_with_a_cell_the_markup_changes_is_not_drawn(self):
         for cell in ("2*3*4=24", "5*x + 3*y", "(a)*(b)*(c)", "*.py,*.md", "__init__.py", "__init__", "\\\\srv\\dosya", "C:\\*.txt",
-                     "`f **b** c` 2**3**4"):
+                     "`f **b** c` 2**3**4", "2*3*4 [ *y* ](bad)", "ls *log*", "echo `date`", "**Toplam**:", "*not*", "(**x**)",
+                     "a\\|b", "`2*3*4`", "**1.250** TL", "~~eski~~ *yeni*", "`a` ve \\`b\\`", "\\*x\\*"):
             self.assertIsNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), cell)
-        for cell in ("**Toplam**:", "*not*", "(**x**)", "a_b_c", "5 * 3 * 2", "C:\\dir", "a\\|b", "`2*3*4`", "**1.250** TL"):
+        for cell in ("a_b_c", "5 * 3 * 2", "C:\\dir", "~~eski~~", "***", "\"a\", b"):
             self.assertEqual(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), PNG, cell)
 
+    def test_neg_a_header_the_picture_draws_in_other_letters_keeps_the_text(self):
+        def table(*head):
+            return "| " + " | ".join(head) + " |\n| --- | --- |\n| 1 | 2 |"
+        for head in (("mW", "MW"), ("MW", "mW"), ("ı", "I"), ("İ", "i"), ("SIFIR", "sıfır"), ("ß", "SS"), ("**A**", "B")):
+            self.assertIsNone(self.pics().draw(table(*head)), head)
+        big = BIG.replace("| AD | TUTAR |", "| mW | MW |")
+        texts, photos = self.told(big)
+        self.assertEqual(("".join(texts), photos), (big, 0))
+        for head in (("I", "İ"), ("MW", "KW"), ("", "2026")):
+            self.assertEqual(self.pics().draw(table(*head)), PNG, head)
+
+    def test_neg_a_cell_is_compared_in_its_own_place(self):
+        rows = "| A | B |\n| --- | --- |\n| {} | {} |\n| 1 | 2 |"
+        doc = md_blocks.parse(rows.format("x", "y"))
+        for source in (rows.format("y", "x"), rows.format("x", "z"), rows.format("x", "y") + "\n| 3 | 4 |"):
+            self.assertIs(talk_tg_wire._written(source, doc.blocks[0]), False)  # the first has the same totals
+        self.assertIs(talk_tg_wire._written(rows.format("x", "y"), doc.blocks[0]), True)
+
+    def test_neg_a_csv_row_unlike_its_header_is_not_drawn(self):
+        for name, mark in (("csv", ","), ("TSV", "\t")):
+            for row in ("1,2,LOST", "1", "1,2,", '"1,5",2', '"1",2'):
+                self.assertIsNone(self.pics().draw(f"```{name}\nA,B\n1,2\n{row}\n```".replace(",", mark)), (name, row))
+            self.assertEqual(self.pics().draw(f"```{name}\nA,B\n1,2\n\n3,4\n```".replace(",", mark)), PNG)
+
+    def test_neg_halt_while_the_job_gate_waits_uploads_nothing(self):
+        def gate(text, send):
+            self.halt.set()
+            return send(text)
+        self.assertIs(self.pics(jobs=NS(send_to_phone=gate)).send(PNG, CHAT), False)
+        self.assertEqual((self.client.got, list(self.folder.iterdir())), ([], []))
+
+    def test_a_picture_file_left_behind_goes_at_the_next_start(self):
+        with mock.patch.object(os, "unlink", side_effect=PermissionError("x")):
+            self.pics().send(PNG, CHAT)
+        others = {"tgphoto-notlar.png", "tgphoto-abcdefgh.txt", "resim.png"}
+        for name in others:
+            (self.folder / name).write_bytes(b"x")
+        self.assertEqual(len(list(self.folder.iterdir())), 4)
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("x")):
+            self.pics()  # still held: no error
+        self.pics()
+        self.assertEqual({one.name for one in self.folder.iterdir()}, others)
+
+    def test_neg_a_second_start_during_a_send_ends_as_not_sent(self):
+        def gate(text, send):
+            self.pics()  # sweeps the waiting file: the reply keeps its text
+            return send(text)
+        self.assertIs(self.pics(jobs=NS(send_to_phone=gate)).send(PNG, CHAT), False)
+        self.assertEqual((self.client.got, list(self.folder.iterdir())), ([], []))
+
     def test_an_ordinary_table_of_40_rows_stays_a_picture(self):
-        rows = ["| Tarih | Açıklama | Tutar |", "| --- | --- | --- |"]
+        rows = ["| TARİH | AÇIKLAMA | TUTAR |", "| --- | --- | --- |"]
         rows += [f"| {n % 28 + 1:02}.03.2026 | elektrik faturası | 1.250,00 TL |" for n in range(40)]
         texts, photos = self.told("\n".join(rows))
         self.assertEqual((photos, texts), (1, ["[tablo: yukarıda, 1. resim]"]))
@@ -719,7 +777,7 @@ class PicturesTest(unittest.TestCase):
     def test_neg_a_table_too_tall_for_the_picture_is_not_drawn(self):
         def grid(cols, rows, cell):
             line = "| " + " | ".join([cell] * cols) + " |"
-            return "\n".join(["| " + " | ".join(["a"] * cols) + " |", "| --- " * cols + "|"] + [line] * rows)
+            return "\n".join(["| " + " | ".join(["A"] * cols) + " |", "| --- " * cols + "|"] + [line] * rows)
         self.assertEqual(self.pics().draw(grid(3, 40, "x" * 12)), PNG)  # 40 rows of one line each
         self.assertEqual(self.pics().draw(grid(8, 11, "W" * 24)), PNG)  # 112 + 11 * (52 + 5 * 30)
         self.blocks.clear()
