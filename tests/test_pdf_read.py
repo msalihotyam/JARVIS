@@ -798,6 +798,89 @@ class SilentLossTests(unittest.TestCase):
                     for order in ((good, bad), (bad, good), (bad, bad)):
                         self.refused(pages(*order), reason)
 
+    def test_form_with_the_resources_object_of_one_page(self):
+        """The page whose resources the form has as its own says nothing about a page with others."""
+        said = b"BT /F1 12 Tf 72 600 Td (Total 12) Tj ET"
+        state = b"/ExtGState<</G<</Font[3 0 R 0]>>>>"
+        for name, content, more, reason in (
+            ("gs", b"/G gs " + said, state, "unsupported"), ("gs in a form", b"/Z Do", state, "unsupported"),
+            ("BI", b"BI /W 1 /H 1 /BPC 8 /CS /G ID x EI " + said, b"/ColorSpace<</DeviceGray[/CalGray<<>>]>>", "unsupported"),
+            ("ActualText", b"/Span /P BDC " + said + b" EMC",
+             b"/Properties<</P<</ActualText(" + b"z" * 900 + b")>>>>", "too_complex"),
+        ):
+            def pages(*numbers):  # 9: the resources of the form too, 10: with more in them
+                own = b"/Font<</F1 3 0 R>>/XObject<</X 8 0 R/Z 11 0 R>>"
+                data = pdf(b"/X Do", b"/X Do", resources=b"/R", extra=[
+                    form(content, b"/Resources 9 0 R"), b"<<" + own + b">>", b"<<" + own + more + b">>",
+                    form(b"/G gs " + said, b"/Resources 9 0 R")])
+                old = b"/Resources<</Font<</F1 3 0 R>>/R>>"
+                for number in numbers:
+                    data = data.replace(old, (b"/Resources %d 0 R" % number).ljust(len(old)), 1)
+                return data
+
+            with self.subTest(name), mock.patch.object(pdf_read, "MAX_PAGE_CHARS", 800):
+                self.assertEqual(read_pdf(pages(9, 9)).pages, ("Total 12", "Total 12"))
+                for order in ((9, 10), (10, 9), (10, 10)):
+                    self.refused(pages(*order), reason)
+
+    def test_form_without_resources_uses_those_of_the_form_that_draws_it(self):
+        """On one page the same form is fine where the page draws it, and not where another form does."""
+        def page(content, state):
+            return pdf(content, resources=b"/XObject<</X 6 0 R/Z 7 0 R>>", extra=[
+                form(b"/G gs BT /F1 12 Tf 72 600 Td (Total 12) Tj ET"),
+                form(b"/X Do", b"/Resources<</Font<</F1 3 0 R>>/XObject<</X 6 0 R>>/ExtGState<</G<<" + state + b">>>>>>")])
+
+        for content in (b"/X Do", b"/Z Do", b"/X Do /Z Do", b"/Z Do /X Do"):
+            with self.subTest(content):
+                self.assertIsInstance(read_pdf(page(content, b"/LW 1")), PdfText)
+                if b"Z" in content:
+                    self.refused(page(content, b"/Font[3 0 R 0]"), "unsupported")
+                else:
+                    self.assertEqual(read_pdf(page(content, b"/Font[3 0 R 0]")).pages, ("Total 12",))
+
+    def test_resource_that_is_not_a_dictionary(self):
+        """QtPdf takes the dictionary of a stream where the format wants a plain one."""
+        font = b"/Font<</F1 3 0 R>>"
+        said = b" " + show(b"One")
+        glyph = b"/Type/Font/Subtype/Type3/FontBBox[0 0 9 9]/FontMatrix[1 0 0 1 0 0]/FirstChar 97/LastChar 97" \
+                b"/Widths[9]/Encoding<</Differences[97/a]>>"
+        tile = b"/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 9 9]/XStep 9/YStep 9"
+        image = b"BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"
+        # name: the content, the resources with object 6 in them, what object 6 holds, object 7
+        for name, content, resources, held, *extra in (
+            ("graphics states", b"/G gs" + said, font + b"/ExtGState 6 0 R", b"/G<</LW 1>>"),
+            ("state", b"/G gs" + said, font + b"/ExtGState<</G 6 0 R>>", b"/LW 1"),
+            ("state without a name", b"gs" + said, font + b"/ExtGState<</G 6 0 R>>", b"/LW 1"),
+            ("property lists", b"/Span /P BDC" + said + b" EMC", font + b"/Properties 6 0 R", b"/P<</MCID 1>>"),
+            ("property list", b"/Span /P BDC" + said + b" EMC", font + b"/Properties<</P 6 0 R>>", b"/MCID 1"),
+            ("forms", b"/X Do", font + b"/XObject 6 0 R", b"/X 7 0 R", form(show(b"One"))),
+            ("fonts", said, b"/Font 6 0 R", b"/F1 3 0 R"),
+            ("font", said, b"/Font<</F1 6 0 R>>", b"/Type/Font/Subtype/Type1/BaseFont/Helvetica"),
+            ("colours", image + said, font + b"/ColorSpace 6 0 R", b"/Q[/CalGray<<>>]"),
+            ("patterns", said, font + b"/Pattern 6 0 R", b"/P 7 0 R", stream(b"q Q", tile)),
+            ("of the page", said, None, font),
+            ("of a form", b"/X Do", b"/XObject<</X 7 0 R>>", font, form(show(b"One"), b"/Resources 6 0 R")),
+            ("of a pattern", said, font + b"/Pattern<</P 7 0 R>>", font, stream(b"q Q", tile + b"/Resources 6 0 R")),
+            ("of a drawn font", said, b"/Font<</F1 3 0 R/F2 7 0 R>>", font,
+             b"<<" + glyph + b"/CharProcs<</a 8 0 R>>/Resources 6 0 R>>", stream(b"9 0 d0")),
+            ("drawn glyphs", said, b"/Font<</F1 3 0 R/F2 7 0 R>>", b"/a 8 0 R",
+             b"<<" + glyph + b"/CharProcs 6 0 R>>", stream(b"9 0 d0")),
+        ):
+            def page(value):
+                new = b"/Resources 6 0 R" if resources is None else b"/Resources<<" + resources + b">>"
+                return pdf(content, swap=(b"/Resources<<" + font + b">>", new), extra=[value, *extra])
+
+            with self.subTest(name):
+                self.assertEqual(read_pdf(page(b"<<" + held + b">>")).pages, ("One",))
+                for value in (stream(b"", held), b"[<<" + held + b">>]", b"3"):
+                    self.refused(page(value), "broken")
+
+    def test_font_of_a_state_that_is_a_stream(self):
+        for states in (b"/ExtGState 6 0 R", b"/ExtGState<</G 7 0 R>>"):
+            with self.subTest(states):
+                self.refused(pdf(show(b"Name:") + b" BT /F1 12 Tf /G gs 72 600 Td (Total 12) Tj ET", resources=states, extra=[
+                    stream(b"", b"/G<</Font[3 0 R 0]>>"), stream(b"", b"/Font[3 0 R 0]")]), "broken")
+
     def test_state_without_a_name_after_a_clear_name(self):
         """A name belongs to the next operator only: a later gs without one can mean any state."""
         states = b"/ExtGState<</N<</LW 1>>/G<</Font[3 0 R 12]>>>>"
