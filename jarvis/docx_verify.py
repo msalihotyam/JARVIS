@@ -25,11 +25,14 @@ Refused means "not checked", never "fine":
 - bad_input:steps: the steps have a wrong shape or are over a cap;
 - unverifiable:original, unverifiable:result: this document cannot be read;
 - unverifiable:too_large: a document is over a cap;
-- unverifiable:split_text: a text element (w:t, w:delText) of a document holds a comment, a processing
-  instruction or an element, so its text is in pieces; looked for before anything is compared;
+- unverifiable:split_text: an element of a document holds text next to a comment, a processing instruction or
+  an element, so its text is in pieces (in w:t and w:delText no such node is allowed at all); looked for before
+  anything is compared;
+- unverifiable:namespace: an attribute names namespaces by their prefix (Requires of mc:Choice, mc:Ignorable and
+  the like) and a prefix has no known namespace; with known ones the namespaces are compared too;
 - unverifiable:target: it is not clear what a step means: its text is not in the document or is there twice,
-  there is no such cell, the cell has not exactly one paragraph, more than text would go with a paragraph, or
-  a paragraph would be added at the end of a section.
+  there is no such cell, the cell has not exactly one paragraph, more than text would go with a paragraph or
+  with replaced text, or a paragraph would be added at the end of a section.
 Not checked here: whether a step is allowed (the editor decides), and parts of the file the library does not
 load. Rows and cells are counted as they stand directly in the table; a merged cell counts once.
 """
@@ -41,15 +44,16 @@ MISMATCH = "mismatch"
 
 MAX_STEPS = 200
 MAX_TEXT = 20_000  # characters of one text in a step
-MAX_ELEMENTS = 1_000_000  # XML elements in the main part
-MAX_DEPTH = 200  # nesting of XML elements in the main part
-MAX_CHARS = 2_000_000  # characters of text in the main part
+MAX_ELEMENTS = 1_000_000  # XML elements in the main part, counted from the body as the editor does
+MAX_DEPTH = 200  # nesting of XML elements in the main part, the body is 1
+MAX_CHARS = 2_000_000  # characters of text in the main part; only here, each one costs memory in the model
 
 BAD_STEPS = "bad_input:steps"
 NO_ORIGINAL = "unverifiable:original"
 NO_RESULT = "unverifiable:result"
 TOO_LARGE = "unverifiable:too_large"
 SPLIT_TEXT = "unverifiable:split_text"
+NO_NAMESPACE = "unverifiable:namespace"
 NO_TARGET = "unverifiable:target"
 
 _TEXT_KEYS = {  # op -> its text keys; True when the text may be empty
@@ -64,9 +68,18 @@ _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _P, _R, _T, _TBL = _W + "p", _W + "r", _W + "t", _W + "tbl"
 _LINK = _W + "hyperlink"
 _UNSEEN = (_W + "proofErr", _W + "lastRenderedPageBreak")
+_SYMBOL = _W + "sym"  # a picture character: it has a place in the text, but no step may take it out
 _CHARS = {_W + "tab": "\t", _W + "ptab": "\t", _W + "br": "\n", _W + "cr": "\n", _W + "noBreakHyphen": "-"}
+_CHARS[_SYMBOL] = "\ufffd"
 _NEW = {"\n": (_W + "br", ()), "\t": (_W + "tab", ())}
 _NO_FORMAT = ((), None)
+_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_PREFIXED = {  # attributes whose value names namespaces by prefix: "w14 wp14", "w14:*", "q:Name"
+    "Requires",
+    "{http://www.w3.org/2001/XMLSchema-instance}type",
+    *(_MC + name for name in ("Ignorable", "MustUnderstand", "ProcessContent")),
+    *(_MC + name for name in ("PreserveElements", "PreserveAttributes")),
+}
 _XML_SPACE = " \t\r\n"  # only these are hidden at an edge; a non-breaking or wide space is always shown
 
 
@@ -110,12 +123,27 @@ class _Paragraph:
 
 
 def _attrs(element):
-    return tuple(sorted(element.attrib.items()))
+    """The attributes; one that names prefixes goes with their namespaces, which decide what it means."""
+    found = element.attrib.items()
+    return tuple(sorted((name, _bound(element, value) if name in _PREFIXED else value) for name, value in found))
+
+
+def _bound(element, value):
+    known = getattr(element, "nsmap", None) or {}
+    spaces = tuple(known.get(item.partition(":")[0]) for item in value.split())
+    if None in spaces:
+        raise _Stop(NO_NAMESPACE)
+    return (value, spaces)
+
+
+def _pieces(element):
+    """The text of an element, cut where a child node stands."""
+    return [element.text or "", *(child.tail or "" for child in element)]
 
 
 def _text(element):
-    """Text of an element without children; between children there is only layout of the XML."""
-    return "" if len(element) else element.text or ""
+    """Text of an element without child elements; between those there is only layout of the XML (_measure)."""
+    return "" if any(type(child.tag) is str for child in element) else "".join(_pieces(element))
 
 
 def _freeze(element):
@@ -126,15 +154,17 @@ def _freeze(element):
 
 
 def _measure(root):
-    """Refuse a tree that is too large, too deep or has a text element in pieces, before anything recurses."""
-    count = 0
-    stack = [(root, 1)]
+    """Refuse a tree that is too large, too deep or has text in pieces, before anything recurses."""
+    count = -1  # the root is not counted, the body has depth 1
+    stack = [(root, 0)]
     while stack:
         element, depth = stack.pop()
         count += 1
         if count > MAX_ELEMENTS or depth > MAX_DEPTH:
             raise _Stop(TOO_LARGE)
-        if element.tag in (_T, _W + "delText") and len(element):
+        if len(element) and (
+            element.tag in (_T, _W + "delText") or any(piece.strip(_XML_SPACE) for piece in _pieces(element))
+        ):
             raise _Stop(SPLIT_TEXT)
         stack.extend((child, depth + 1) for child in element)
 
@@ -296,13 +326,15 @@ def _place(paragraph, holder):
 
 
 def _is_text(item):
-    """Is this only text, or the edge of a link? A page or column break is more than text."""
+    """Is this only text, or the edge of a link? A symbol, a page or a column break is more than text."""
     if type(item) is not tuple:
         return False
     char, made_of, _ = item
     if not char:
         return made_of[0] == _LINK
-    return type(made_of) is not tuple or dict(made_of[1]).get(_W + "type", "textWrapping") == "textWrapping"
+    if type(made_of) is not tuple:
+        return True
+    return made_of[0] != _SYMBOL and dict(made_of[1]).get(_W + "type", "textWrapping") == "textWrapping"
 
 
 def _has_section(props):
@@ -314,6 +346,8 @@ def _write(paragraph, old, at, text, style, first_run):
 
     first_run is the format of the first run after this step: a later step may write into an emptied paragraph.
     """
+    if not all(_is_text(paragraph.items[place]) for place in old):  # the editor takes out only text
+        raise _Stop(NO_TARGET)
     gone = set(old)
     new = [(char, _NEW.get(char), style) for char in text]
     kept = [item for place, item in enumerate(paragraph.items) if place >= at and place not in gone]

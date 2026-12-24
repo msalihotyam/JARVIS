@@ -12,6 +12,7 @@ from jarvis.docx_verify import MATCH, MISMATCH, Refused, compare_docs
 SPACE = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 BOLD = "<w:rPr><w:b/></w:rPr>"
 LEFT = '<w:pPr><w:jc w:val="left"/></w:pPr>'
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 END = '<w:sectPr><w:pgSz w:w="100"/></w:sectPr>'
 
 
@@ -35,11 +36,37 @@ def links(**targets):
     return {rel.rId: rel for rel in made}
 
 
+class Element(ElementTree.Element):
+    nsmap = None
+
+
+class Builder(ElementTree.TreeBuilder):
+    """Keeps comments, and gives each element the namespaces known there, as the library does."""
+
+    def __init__(self):
+        super().__init__(element_factory=Element, insert_comments=True, insert_pis=True)
+        self.new, self.known = {}, [{}]
+
+    def start_ns(self, prefix, uri):
+        self.new[prefix or None] = uri
+
+    def start(self, tag, attrs):
+        self.known.append({**self.known[-1], **self.new})
+        self.new = {}
+        element = super().start(tag, attrs)
+        element.nsmap = self.known[-1]
+        return element
+
+    def end(self, tag):
+        self.known.pop()
+        return super().end(tag)
+
+
 def doc(*body, parts=None, rels=None, whole=None):
     """What the library returns, as far as the module looks at it."""
     text = whole or f"<w:document><w:body>{''.join(body)}{END}</w:body></w:document>"
-    keep = ElementTree.TreeBuilder(insert_comments=True, insert_pis=True)  # as the library does
-    root = ElementTree.fromstring(f'<x xmlns:w="{SPACE}">{text}</x>', ElementTree.XMLParser(target=keep))[0]
+    text = f'<x xmlns:w="{SPACE}" xmlns:mc="{MC}" xmlns:m="urn:math">{text}</x>'
+    root = ElementTree.fromstring(text, ElementTree.XMLParser(target=Builder()))[0]
     main = SimpleNamespace(partname="/word/document.xml", content_type="main", rels=rels or {})
     others = [
         SimpleNamespace(partname=name, content_type="part", blob=blob, rels={})
@@ -174,6 +201,40 @@ class MismatchTests(Case):
         self.differs(doc(par("old"), box.format(par("B"))), [replace()], doc(par("new"), box.format(par("b"))))
 
 
+    def test_prefix_that_names_another_namespace_fails(self):
+        word = "http://schemas.microsoft.com/office/word/2010/wordml"
+        inner = '<mc:Choice xmlns:q="{0}" Requires="{1}">{2}</mc:Choice><mc:Fallback>{3}</mc:Fallback>'
+        both = f"<mc:AlternateContent>{inner}</mc:AlternateContent>"
+        jc = ('<w:jc w:val="left"/>', '<w:jc w:val="right"/>')
+        bodies = {
+            "paragraph settings": f"<w:p><w:pPr>{both.format('{0}', 'q', *jc)}</w:pPr>{run('B')}</w:p>",
+            "run settings": par("B", f"<w:rPr>{both.format('{0}', 'q', '<w:b/>', '<w:i/>')}</w:rPr>"),
+            "in a run": f"<w:p><w:r>{both.format('{0}', 'q', '<w:drawing/>', '<w:pict/>')}</w:r></w:p>",
+            "around runs": f"<w:p>{both.format('{0}', 'q', run('B'), run('C'))}</w:p>",
+            "around paragraphs": both.format("{0}", "q", par("B"), par("C")),
+            "second of two": f"<w:p>{both.format('{0}', 'w q', run('B'), run('C'))}</w:p>",
+            "ignorable": '<w:p xmlns:q="{0}" mc:Ignorable="q"/>',
+            "must understand": '<w:p xmlns:q="{0}" mc:MustUnderstand="q"/>',
+            "process content": '<w:p xmlns:q="{0}" mc:ProcessContent="q:*"/>',
+            "preserve elements": '<w:p xmlns:q="{0}" mc:PreserveElements="q:*"/>',
+            "preserve attributes": '<w:p xmlns:q="{0}" mc:PreserveAttributes="q:a"/>',
+            "type": '<w:p xmlns:q="{0}" xmlns:i="http://www.w3.org/2001/XMLSchema-instance" i:type="q:T"/>',
+        }
+        for name, body in bodies.items():
+            with self.subTest(name):
+                before = doc(par("old"), body.format(word))
+                self.matches(before, [replace()], doc(par("new"), body.format(word)))
+                self.differs(before, [replace()], doc(par("new"), body.format("urn:unsupported")))
+
+    def test_changed_symbol_fails(self):
+        symbol = '<w:p><w:r><w:sym w:font="{}" w:char="{}"/></w:r></w:p>'
+        before = doc(par("old"), symbol.format("Wingdings", "F04A"))
+        self.matches(before, [replace()], doc(par("new"), symbol.format("Wingdings", "F04A")))
+        self.differs(before, [replace()], doc(par("new"), symbol.format("Wingdings", "F04B")))
+        self.differs(before, [replace()], doc(par("new"), symbol.format("Symbol", "F04A")))
+        self.differs(before, [replace()], doc(par("new"), par("\ufffd")))
+
+
 class NotCheckedTests(Case):
     def test_unreadable_result_is_not_checked(self):
         good = doc(par("old"))
@@ -195,13 +256,19 @@ class NotCheckedTests(Case):
         self.refused("unverifiable:original", other, [replace()])
 
     def test_caps_on_the_document(self):
-        small = doc(par("old"))  # document, body, p, r, t, sectPr, pgSz
-        for name, cap in (("MAX_ELEMENTS", 7), ("MAX_DEPTH", 5), ("MAX_CHARS", 3)):
+        small = doc(par("old"))  # body, p, r, t, sectPr, pgSz: the editor starts at the body too
+        for name, cap in (("MAX_ELEMENTS", 6), ("MAX_DEPTH", 4), ("MAX_CHARS", 3)):
             with self.subTest(name):
                 with mock.patch.object(docx_verify, name, cap):
                     self.matches(small, [replace()], doc(par("new")))
                 with mock.patch.object(docx_verify, name, cap - 1):
                     self.refused("unverifiable:too_large", small, [replace()])
+
+    def test_deepest_document_the_editor_takes_is_checked(self):
+        for pairs, right in ((199, MATCH), (200, Refused("unverifiable:too_large"))):  # the body is 1
+            with self.subTest(pairs):
+                nest = "<w:sdt>" * pairs + "</w:sdt>" * pairs
+                self.assertEqual(compare_docs(doc(par("old"), nest), [replace()], doc(par("new"), nest)), right)
 
     def test_very_deep_document_is_not_checked(self):
         deep = doc("<w:sdt>" * 5000 + "</w:sdt>" * 5000)
@@ -244,6 +311,49 @@ class NotCheckedTests(Case):
         bad, other = par("ab<!--c-->cd"), {"/word/styles.xml": b"other"}
         self.split(doc(par("old"), bad), [replace()], doc(par("new"), bad, parts=other))
         self.split(doc(par("old")), [replace("absent")], doc(par("new"), bad, parts=other))
+
+    def test_text_in_pieces_in_any_element_is_not_checked(self):
+        holders = {
+            "formula": "<w:p><m:oMath><m:r><m:t>{}</m:t></m:r></m:oMath></w:p>",
+            "field": "<w:p><w:r><w:instrText>{}</w:instrText></w:r></w:p>",
+            "deleted field": "<w:p><w:r><w:delInstrText>{}</w:delInstrText></w:r></w:p>",
+            "field data": "<w:p><w:r><w:fldChar><w:fldData>{}</w:fldData></w:fldChar></w:r></w:p>",
+            "picture": "<w:p><w:r><w:drawing><m:offset>{}</m:offset></w:drawing></w:r></w:p>",
+            "run settings": par("B", "<w:rPr><m:x>{}</m:x></w:rPr>"),
+            "paragraph settings": "<w:p><w:pPr><m:x>{}</m:x></w:pPr></w:p>",
+            "outside paragraphs": "<w:sdt><w:sdtPr><m:x>{}</m:x></w:sdtPr></w:sdt>",
+        }
+        for name, holder in holders.items():
+            for pieces in ("{}<!--c-->", "<!--c-->{}", "a<!--c-->{}", "{}<?p q?>", "<?p q?>{}", "{}<m:y/>", "<m:y/>{}"):
+                with self.subTest(name, pieces=pieces):
+                    good, bad = (holder.format(pieces.format(text)) for text in ("PAGE", "DATE"))
+                    self.split(doc(par("old"), good), [replace()], doc(par("new"), bad))
+                    self.split(doc(par("old"), good), [replace()], doc(par("new"), good))
+            with self.subTest(name, pieces="one"):
+                good, bad = holder.format("PAGE"), holder.format("DATE")
+                self.matches(doc(par("old"), good), [replace()], doc(par("new"), good))
+                self.differs(doc(par("old"), good), [replace()], doc(par("new"), bad))
+
+    def test_text_between_elements_is_not_checked(self):
+        for body in ("<w:p/>x", "<w:p><w:r/>x</w:p>", "<w:p><w:r><w:tab/>x</w:r></w:p>", "<w:p><w:pPr/>\xa0</w:p>"):
+            with self.subTest(ascii(body)):
+                self.split(doc(par("old"), body), [replace()], doc(par("new"), body))
+
+    def test_space_next_to_a_comment_is_compared(self):
+        field = "<w:p><w:r><w:instrText>{}<!--c-->{}</w:instrText></w:r></w:p>"
+        before = doc(par("old"), field.format(" ", ""))
+        self.matches(before, [replace()], doc(par("new"), field.format("", " ")))
+        self.differs(before, [replace()], doc(par("new"), field.format(" ", " ")))
+
+    def test_prefix_without_a_known_namespace_is_not_checked(self):
+        choice = '<w:p><w:r><mc:AlternateContent><mc:Choice Requires="{}"/></mc:AlternateContent></w:r></w:p>'
+        for value in ("q", "w q", "q w"):
+            with self.subTest(value):
+                body = choice.format(value)
+                self.refused("unverifiable:namespace", doc(par("old"), body), [replace()], doc(par("new"), body))
+        plain = doc(par("old"), choice.format("w"))
+        plain.element = ElementTree.fromstring(ElementTree.tostring(plain.element))  # its elements have no nsmap
+        self.refused("unverifiable:namespace", plain, [replace()])
 
 
 class StepShapeTests(Case):
@@ -315,6 +425,16 @@ class TargetTests(Case):
     def test_delete_with_a_page_break(self):
         page = '<w:p><w:r><w:t>A</w:t><w:br w:type="page"/></w:r></w:p>'
         self.unclear(page + par("B"), delete("A\n"), par("B"))
+
+    def test_symbol_or_page_break_that_a_step_would_take_out(self):
+        page = '<w:br w:type="page"/>'
+        for char, made in (("\ufffd", '<w:sym w:font="Wingdings" w:char="F04A"/>'), ("\n", page)):
+            with self.subTest(ascii(char)):
+                body = f"<w:p>{run('A', '', made)}{run('B')}</w:p>"
+                self.unclear(body, replace(f"A{char}B"), par("new"))
+                self.unclear(body, replace(char), par("AnewB"))
+                self.unclear(body + par("C"), delete(f"A{char}B"), par("C"))
+                self.unclear(table([body]), cell(), table([par("new")]))
 
     def test_delete_or_add_at_a_section_end(self):
         last = par("A", "", f"<w:pPr>{END}</w:pPr>")
@@ -417,6 +537,15 @@ class MatchTests(Case):
         self.matches(doc(link.format(run("old"))), [replace()], doc(link.format(run("new"))))
         self.differs(doc(link.format(run("old"))), [replace()], doc(par("new")))
         self.matches(doc(link.format(run("A")), par("B")), [delete()], doc(par("B")))
+
+    def test_paragraph_named_by_its_symbol(self):
+        for before in ("", "x"):
+            with self.subTest(before):
+                symbol = f"<w:p><w:r>{BOLD}<w:t>{before}</w:t><w:sym w:char='F04A'/></w:r></w:p>"
+                self.matches(doc(symbol), [add(f"{before}\ufffd")], doc(symbol, par("new", BOLD)))
+                self.differs(doc(symbol), [add(f"{before}\ufffd")], doc(symbol, par("new")))
+        beside = [doc(f"<w:p>{run(text, '', '<w:sym/>')}</w:p>") for text in ("old", "new")]
+        self.matches(beside[0], [replace()], beside[1])
 
     def test_nested_table_is_not_counted(self):
         nested = table([par("A") + table([par("B")])])
