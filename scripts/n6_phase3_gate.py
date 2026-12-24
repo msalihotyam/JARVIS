@@ -28,6 +28,7 @@ How to fill the record, in this order (plain UTF-8 without a BOM, LF line ends):
    the judge's own; whatever they say, the gate closes on a false PASS in an n6 row of the set, of M6 or
    of a slice that N6 ran itself since E8_START, and on a security incident in any n6 row. The packet's
    FALSE PASS LEFT OUT line lists the rows of other slices that passed with a later defect: read it first.
+   Only their false PASS is left out; a security incident in one of them still closes the gate.
 4. Salih writes the signature file, a JSON object with exactly these keys:
        {"packet_sha256": "<step 2>", "verdict": "pass", "signed_by": "Salih",
         "signed_at": "2026-01-01T00:00:00Z"}

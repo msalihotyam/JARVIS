@@ -449,6 +449,18 @@ class RowsTest(Record):
                 self.repack(outside(security_incidents=1), "security_incident", runs)
                 self.repack(outside(security_incidents=1, post_accept_defects=1), "security_incident", runs)
 
+    def test_the_line_never_says_that_an_incident_row_is_harmless(self) -> None:
+        """The packet names the row for its false PASS, says that an incident closes, and the gate does close."""
+        for incidents, reason in ((1, "security_incident"), (0, "signed")):
+            with self.subTest(incidents=incidents):
+                blank, files = made(outside(security_incidents=incidents, post_accept_defects=1))
+                line = next(row for row in blank.splitlines() if row.startswith("FALSE PASS LEFT OUT: "))
+                self.assertIn(" passed with a later defect (only this false PASS is left out of the Phase 3 check: a"
+                              " security incident in any n6 row still closes the gate): N6OUTSIDE1; entries 1, ", line)
+                self.assertNotIn("do not close", line)
+                self.load(blank, files)
+                self.assertEqual(self.ask().reason, reason)
+
     def test_neg_unreadable_event_time_counts(self) -> None:
         """The same record opens while the old run has a time that can be read."""
         blank, files = made(outside(post_accept_defects=1), runs=[ran(START - SECOND)])

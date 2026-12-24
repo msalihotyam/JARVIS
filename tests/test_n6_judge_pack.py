@@ -1358,7 +1358,8 @@ class DenyWordInAnIdTest(unittest.TestCase):
         self.assertEqual(pack.judged(["CASEA1"], "ABC", limited, start), {"CASEA1", "A", "B", "C", "OWN1"})
         self.assertEqual(self._line("FALSE PASS LEFT OUT"),
                          "FALSE PASS LEFT OUT: 3 n6 rows, not of the set, not of M6 and not run by N6 itself since"
-                         " 2026-12-23T09:30:00+03:00, passed with a later defect and do not close the Phase 3 gate:"
+                         " 2026-12-23T09:30:00+03:00, passed with a later defect (only this false PASS is left out of the"
+                         " Phase 3 check: a security incident in any n6 row still closes the gate):"
                          " OLD1 OLD2; entries 3, sha256 over the full sorted list"
                          f" {self._hash('OLD1', 'OLD2', 'ZORGWORD1')}, withheld by the deny screen: 1;"
                          f" rows sha256 (x before every 3 digits) {pack._rows_cell(left)}")

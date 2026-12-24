@@ -36,7 +36,8 @@ N6 LIMITED SLICES) are written here, with the count and one hash over every entr
 refuses the packet and names the row; a secret anywhere refuses it, as before.
 
 N6P3SCOPE1: the Phase 3 gate looks for a false PASS only in the rows of the set, of M6 and of the slices that N6 ran
-itself since E8_START. The FALSE PASS LEFT OUT line shows every row that this rule keeps from closing the gate.
+itself since E8_START. The FALSE PASS LEFT OUT line shows every row whose false PASS this rule leaves out; a security
+incident in any n6 row, also in one of these, still closes the gate.
 """
 
 from __future__ import annotations
@@ -388,10 +389,12 @@ def judged(slice_ids: Iterable[str], m6_ids: Iterable[str], limited: Iterable[Li
 
 
 def _left_out(by: dict[tuple[str, str], KpiRow], inside: set[str], deny: Deny) -> str:
-    """The n6 rows with a false PASS that do not close the gate: how many, their ids, one hash over their values."""
+    """The n6 rows whose false PASS does not close the gate: how many, their ids, one hash over their values.
+    N6P3SCOPE1FIX: a security incident in such a row does close it, so the line may not call the row harmless."""
     rows = {key: row for key, row in by.items() if key[1] == "n6" and key[0] not in inside and false_pass(row)}
     return (f"FALSE PASS LEFT OUT: {len(rows)} n6 rows, not of the set, not of M6 and not run by N6 itself since"
-            f" {E8_START.isoformat()}, passed with a later defect and do not close the Phase 3 gate:"
+            f" {E8_START.isoformat()}, passed with a later defect (only this false PASS is left out of the"
+            " Phase 3 check: a security incident in any n6 row still closes the gate):"
             f" {_listed([key[0] for key in rows], deny)}; rows sha256 (x before every 3 digits) {_rows_cell(rows)}")
 
 
