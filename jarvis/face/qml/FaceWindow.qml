@@ -250,8 +250,12 @@ Window {
         freed = false
     }
     onPChanged: if (animating && morph.native && !freed) {
-        const r = mix(morph.a, morph.b, p)
-        setGeometry(Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height))
+        const r = whole(mix(morph.a, morph.b, p))
+        setGeometry(r.x, r.y, r.width, r.height)
+    }
+    function whole(r) {                                    // in whole pixels, edge by edge: never wider than its way
+        const left = Math.round(r.x), top = Math.round(r.y)
+        return {x: left, y: top, width: Math.round(r.x + r.width) - left, height: Math.round(r.y + r.height) - top}
     }
     function here() { return {x: x, y: y, width: width, height: height} }
     function mix(a, b, k) {
@@ -286,6 +290,8 @@ Window {
         return false
     }
     function crosses(a, b, d) {                            // is the window over screen d at some moment from a to b
+        a = whole(a)                                       // the pixels the window is given
+        b = whole(b)
         const right = d.virtualX + d.width, bottom = d.virtualY + d.height
         const over = [[right - a.x, right - b.x], [a.x + a.width - d.virtualX, b.x + b.width - d.virtualX],
                       [bottom - a.y, bottom - b.y], [a.y + a.height - d.virtualY, b.y + b.height - d.virtualY]]
