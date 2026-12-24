@@ -1,8 +1,9 @@
 """Apply edit steps to a loaded Word document that the caller hands in (V2 AC5, slice DOCXEDIT1).
 
-Pure: no library import, no file, no network, no log. Of the document only document.element.body is used,
-an lxml or ElementTree element. Headers, footers, footnotes and comments are other parts: they are neither
-read nor changed here, and tracked changes in them are not seen.
+Pure: no library import, no file, no network, no log. Of the document only document.element.body is changed,
+an lxml or ElementTree element; the styles part is only read, for the styles that hide text. Headers, footers,
+footnotes and comments are other parts: they are neither read nor changed here, and tracked changes in them are
+not seen.
 
 A step is one plain dict with exactly these keys:
   {"op": "replace_text", "find": text, "text": text}             text may be "" to take the words out
@@ -19,9 +20,10 @@ paragraph with format "same" copies paragraph and character format of the named 
 Only plain text is edited. A target is refused when the edit would touch a field result, a content control, a
 text box, a picture, a note or comment mark, a bookmark or a section end. A paragraph that holds text of
 another kind (an equation, a field code, the position of a picture) or hidden text is no target at all; that
-text still counts when a name has to be unique. set_cell also refuses a row with a merged cell; the other steps
-edit the text of a merged cell like any other. A document that holds something this editor does not model, see
-_check() and _Paragraph, is refused as a whole before the first step.
+text still counts when a name has to be unique. Nor is one with a field in the code of another field: that is
+refused as "nested_field". set_cell also refuses a row with a merged cell; the other steps edit the text of a
+merged cell like any other. A document that holds something this editor does not model, see _check(),
+_hidden_styles() and _Paragraph, is refused as a whole before the first step.
 
 apply_steps() never raises. The steps run on a copy of the body, and the result is put in place in one go at
 the end, so a refusal, EDIT_FAILED included, leaves the document as it was. After success the body element is
@@ -52,6 +54,7 @@ TRACKED_CHANGES = "tracked_changes"
 TARGET_MISSING = "target_missing"
 TARGET_NOT_UNIQUE = "target_not_unique"
 TARGET_NOT_PLAIN = "target_not_plain"
+NESTED_FIELD = "nested_field"
 MERGED_CELL = "merged_cell"
 PARAGRAPH_NEEDED = "paragraph_needed"
 EDIT_FAILED = "edit_failed"
@@ -69,6 +72,7 @@ _SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _W14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_STYLES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
 _ALTERNATE = _MC + "AlternateContent"
 _BLANK = " \t\r\n"  # what XML calls white space; a no-break space is text
 
@@ -103,6 +107,7 @@ _PROPERTIES = _w("pPr trPr tcPr")  # the steps look for section ends and merged 
 _M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 # Element -> the only parents it may have. The steps look for these elements there and nowhere else.
 _PARENTS = {
+    _W + "body": (None,),
     _W + "pPr": _w("p"),
     _W + "rPr": _w("r pPr sdtPr sdtEndPr") | _w("r ctrlPr", (_M,)),
     _W + "tcPr": _w("tc"),
@@ -112,9 +117,22 @@ _PARENTS = {
 }
 _PARENTS.update(dict.fromkeys(_w("trPr tblPrEx"), _w("tr")))
 _PARENTS.update(dict.fromkeys(_w("tblPr tblGrid"), _w("tbl")))
-_PARENTS.update(dict.fromkeys(_MERGED, _w("trPr tcPr")))
+_PARENTS.update(dict.fromkeys(_w("gridSpan vMerge hMerge"), _w("tcPr")))
+_PARENTS.update(dict.fromkeys(_w("gridBefore gridAfter"), _w("trPr")))
 _FORMAT_FIRST = _w("p r tc tr")  # their format stands before everything else
+_ROWS = _w("tr sdt customXml") | {_ALTERNATE}  # what holds the rows of a table; its format stands before them
 _PICTURES = _w("drawing pict object")
+# The text in these elements of a picture is a position, a size or a setting, no word.
+_PICTURE_TEXT = (
+    _w("posOffset align", ("{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}",))
+    | _w(
+        "pctWidth pctHeight pctPosHOffset pctPosVOffset",
+        ("{http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing}",),
+    )
+    | _w("FieldCodes LinkType LockedField", ("{urn:schemas-microsoft-com:office:office}",))
+)
+# Without children these may hold blanks that only lay out the XML.
+_HOLDERS = _PICTURES | _w("r hyperlink sdt sdtContent customXml smartTag fldSimple dir bdo")
 _RUNS = (_W + "r", _M + "r")
 _NOT_HIDDEN = ("0", "false", "off")  # values that switch w:vanish off
 
@@ -148,19 +166,49 @@ def _raw(node):
 
 def _foreign(node):
     """The characters of an element that is no w:t. Blanks count too, unless they only lay out the XML: in an
-    element of Word that holds no text, or between the children of another one."""
+    empty container of Word, or before the children of any element."""
     text, tag = _raw(node), node.tag
     if text.strip(_BLANK) or tag == _M + "t" or tag in _HOLDS_TEXT:
         return text
-    return "" if tag.startswith(_W) or any(type(child.tag) is str for child in node) else text
+    return "" if tag in _HOLDERS or any(type(child.tag) is str for child in node) else text
 
 
-def _hides(run):
-    """True when the text of this run is hidden text."""
-    style = run.find(_W + "rPr")
-    return style is not None and any(
-        mark.get(_W + "val") not in _NOT_HIDDEN for mark in style.iter(_W + "vanish")
+def _vanish(holder):
+    """What w:vanish says in the w:rPr of this run or style: hidden, not hidden, or None without one."""
+    style = holder.find(_W + "rPr")
+    marks = [] if style is None else [mark.get(_W + "val") for mark in style.iter(_W + "vanish")]
+    return any(mark not in _NOT_HIDDEN for mark in marks) if marks else None
+
+
+def _hidden_styles(document):
+    """Style id -> True when the style hides text, by its own w:vanish or the nearest one along w:basedOn. None
+    stands for the default paragraph style. A chain that is circular or leads nowhere stops the document."""
+    hides = {None: False}
+    try:
+        root = document.part.part_related_by(_STYLES).element  # document.styles would add a missing part
+    except KeyError:  # the document has no styles
+        return hides
+    found = root.findall(_W + "style")
+    styles = {style.get(_W + "styleId"): style for style in found}
+    if root.tag != _W + "styles" or len(styles) < len(found) or None in styles:
+        raise _Stop(BAD_DOCUMENT)
+    for name in styles:
+        chain = {}
+        while name not in hides:
+            if name in chain or name not in styles:
+                raise _Stop(BAD_DOCUMENT)
+            chain[name] = _vanish(styles[name])
+            base = styles[name].find(_W + "basedOn")
+            name = None if base is None else base.get(_W + "val", "")
+        hidden = hides[name]
+        for link in reversed(chain):
+            hides[link] = hidden = hidden if chain[link] is None else chain[link]
+    hides[None] = any(
+        hides[name]
+        for name, style in styles.items()
+        if style.get(_W + "type") == "paragraph" and style.get(_W + "default", "0") not in _NOT_HIDDEN
     )
+    return hides
 
 
 @dataclass(frozen=True)
@@ -175,69 +223,79 @@ class _Piece:
 
 
 class _Paragraph:
-    """One w:p with its text. depth is the number of fields that are open where it starts.
+    """One w:p with its text. depth has a letter for each field that is open where it starts: "c" while its code
+    is read, "r" in its result. styles comes from _hidden_styles().
 
-    text is everything that was read, bare the same without hidden text and text outside w:t, shown what the
-    user sees: bare and the equations. Where text and bare differ the paragraph is no target. Alternatives
+    text is everything that was read, bare the same without hidden text, text outside w:t and text in the code of
+    a field. Where they differ the paragraph is no target. readings are all texts the user may see: with and
+    without the equations, and with and without the text in the code of a field. Alternatives
     that hold text, an equation or a part of a field have no one reading, also when the other one is empty or
     missing: they stop the document."""
 
-    def __init__(self, node, parent, plain, depth):
+    def __init__(self, node, parent, plain, depth, styles):
         self.node = node
         self.parent = parent
         self.plain = plain  # stands in the body or a cell, not in a content control or text box
         self.depth = depth
+        self.styles = styles
         self.read()
 
     def read(self):
         self.pieces = []
         self.marks = []  # text positions of things that are no text
         self.open = self.depth
+        self.nested = "c" in self.depth[:-1]  # a field in the code of another one
         self.links = 0
-        self._parts = []
-        self._bare = []
-        self._shown = []
+        self._parts = []  # text, level (see _visit), stands in the code of a field
         self._length = 0
         self._words = self._field_marks = 0  # how many were read so far
-        self._pictures = 0  # how many are open; the text in them (a position, a size) is no word
+        self._pictures = 0  # how many are open; see _PICTURE_TEXT
         for child in self.node:
-            self._visit(child, None, 0, self.plain, False)
-        self.text = "".join(self._parts)
-        self.bare = "".join(self._bare)
-        self.shown = "".join(self._shown)
+            self._visit(child, None, 0, self.plain, 0)
+        self.text = self._reading(2, True)
+        self.bare = self._reading(0, False)
+        self.readings = {self.text, *(self._reading(most, code) for most in (0, 1) for code in (False, True))}
 
-    def _add(self, text, node, run, link, hidden, equation=False):
+    def _reading(self, most, code):
+        return "".join(text for text, level, in_code in self._parts if level <= most and (code or not in_code))
+
+    def _hides(self, run):
+        """The level of the text in this run. Its own w:vanish wins; two styles that hide undo each other."""
+        own = _vanish(run)
+        if own is not None:
+            return 2 if own else 0
+        block, style = self.node.find(f"{_W}pPr/{_W}pStyle"), run.find(f"{_W}rPr/{_W}rStyle")
+        by_block = self.styles.get(None if block is None else block.get(_W + "val"), self.styles[None])
+        return (0, 2, 1)[by_block + (style is not None and self.styles.get(style.get(_W + "val", ""), False))]
+
+    def _add(self, text, node, run, link, level):
         self.pieces.append(_Piece(self._length, self._length + len(text), node, run, link))
-        self._parts.append(text)
+        self._parts.append((text, level, "c" in self.open))
         self._length += len(text)
-        if not hidden:
-            self._shown.append(text)
-            if not equation:
-                self._bare.append(text)
 
-    def _visit(self, node, run, link, plain, hidden):
+    def _visit(self, node, run, link, plain, level):
+        """level: 0 the user sees the text, 1 may see it (an equation), 2 does not (hidden text, a position)."""
         tag = node.tag
         if type(tag) is not str or tag in _NO_CONTENT or tag == _W + "p":  # a text box has its own entries
             return
         if tag == _W + "t":
             text = _raw(node)
             self._words += bool(text)
-            self._add(text, node if plain and not self.open else None, run, link, hidden)
+            self._add(text, node if plain and not self.open else None, run, link, level)
             return
         if tag in _CHARS:
             # a symbol, or a page or column break
             if tag == _W + "sym" or node.get(_W + "type", "textWrapping") != "textWrapping":
                 self.marks.append(self._length)
             self._words += 1
-            self._add(_CHARS[tag], None, run, link, hidden)
+            self._add(_CHARS[tag], None, run, link, level)
             return
         other, equation = _foreign(node), tag.startswith(_M)
-        self._words += equation or bool(other and not self._pictures)
+        self._words += equation or bool(other and not (self._pictures and tag in _PICTURE_TEXT))
         if other:  # an equation, a field code, the position of a picture
-            equation = tag == _M + "t"
-            self._add(other, None, run, link, hidden or not equation, equation)
+            self._add(other, None, run, link, max(level, 1) if tag == _M + "t" else 2)
         if tag in _RUNS:
-            hidden = hidden or _hides(node)
+            level = max(level, self._hides(node))
         if tag == _W + "r":
             run = node
         elif tag == _W + "hyperlink":
@@ -249,13 +307,24 @@ class _Paragraph:
             if tag == _W + "fldChar":
                 self._field_marks += 1
                 kind = node.get(_W + "fldCharType")
-                self.open = max(0, self.open + {"begin": 1, "end": -1}.get(kind, 0))
+                if kind == "begin":
+                    self.open += "c"
+                elif kind in ("separate", "end"):
+                    self.open = self.open[:-1] + ("r" if self.open and kind == "separate" else "")
+            self.nested |= "c" in (self.open if tag == _W + "fldSimple" else self.open[:-1])
         before = self._words, self._field_marks
         self._pictures += tag in _PICTURES
         for child in node:
-            self._visit(child, run, link, plain, hidden)
+            self._visit(child, run, link, plain, level)
         self._pictures -= tag in _PICTURES
         if tag == _ALTERNATE and (self._words, self._field_marks) != before:
+            raise _Stop(TARGET_NOT_PLAIN)
+
+    def check(self):
+        """Stops when this paragraph is no target at all."""
+        if self.nested:
+            raise _Stop(NESTED_FIELD)
+        if self.text != self.bare:
             raise _Stop(TARGET_NOT_PLAIN)
 
     def only_text(self):
@@ -283,6 +352,8 @@ def _modelled(node, parent, alternate, closed, properties):
         return False  # Word drops outer spaces that are not marked
     if (closed or tag.startswith(_W) and tag not in _HOLDS_TEXT) and text.strip(_BLANK):
         return False
+    if closed and (tag == _M + "t" or tag in _HOLDS_TEXT):  # blanks too: no reading has them
+        return False
     if parent in _WRONG_PARENTS.get(tag, ()) or (closed and tag in _CONTENT):
         return False
     if tag in _PARENTS and parent not in _PARENTS[tag]:  # where no step looks
@@ -290,8 +361,8 @@ def _modelled(node, parent, alternate, closed, properties):
     seen = set()
     for child in node:
         if child.tag in _FORMATS and (
-            child.tag in seen or (tag in _FORMAT_FIRST and seen - {_W + "tblPrEx"})  # the steps read the first one
-        ):
+            child.tag in seen or seen & _ROWS or (tag in _FORMAT_FIRST and seen - {_W + "tblPrEx"})
+        ):  # the steps read the first one
             return False
         if type(child.tag) is str:
             seen.add(child.tag)
@@ -323,12 +394,13 @@ def _check(body):
 class _Editor:
     """The steps, applied to a private copy of the body."""
 
-    def __init__(self, body, count):
+    def __init__(self, body, count, styles):
         self.body = body
         self.count = count  # elements of the body, grown by every copy
         self.paragraphs = []
         self.tables = []
-        self._fields = 0
+        self.styles = styles
+        self._fields = ""
         self._collect(body, True, False, False)
 
     def _collect(self, node, plain, in_table, in_paragraph):
@@ -340,7 +412,7 @@ class _Editor:
             if alternate:  # only one of them is shown, so each starts from the same fields
                 self._fields = fields
             if child.tag == _W + "p":
-                paragraph = _Paragraph(child, node, plain, 0 if in_paragraph else self._fields)
+                paragraph = _Paragraph(child, node, plain, "" if in_paragraph else self._fields, self.styles)
                 self.paragraphs.append(paragraph)
                 if not in_paragraph:
                     self._fields = paragraph.open
@@ -363,14 +435,12 @@ class _Editor:
         return twin
 
     def _named(self, text):
-        found = [index for index, entry in enumerate(self.paragraphs) if text in (entry.text, entry.shown, entry.bare)]
+        found = [index for index, entry in enumerate(self.paragraphs) if text in entry.readings]
         if not found:
             raise _Stop(TARGET_MISSING)
         if len(found) > 1:
             raise _Stop(TARGET_NOT_UNIQUE)
-        named = self.paragraphs[found[0]]
-        if named.text != named.bare:
-            raise _Stop(TARGET_NOT_PLAIN)
+        self.paragraphs[found[0]].check()
         return found[0]
 
     def replace_text(self, step):
@@ -378,8 +448,8 @@ class _Editor:
         found = None
         for paragraph in self.paragraphs:
             at = paragraph.text.find(find)
-            if at < 0 and paragraph.text != paragraph.bare:  # good enough to count it: it is refused below
-                at = max(paragraph.shown.find(find), paragraph.bare.find(find))
+            if at < 0:  # any place is good enough to count it: with more than one reading it is refused below
+                at = max(reading.find(find) for reading in paragraph.readings)
             while at >= 0:
                 if found:
                     raise _Stop(TARGET_NOT_UNIQUE)
@@ -388,8 +458,7 @@ class _Editor:
         if not found:
             raise _Stop(TARGET_MISSING)
         paragraph, start = found
-        if paragraph.text != paragraph.bare:
-            raise _Stop(TARGET_NOT_PLAIN)
+        paragraph.check()
         end = start + len(find)
         touched = [piece for piece in paragraph.pieces if piece.start < end and piece.end > start]
         if any(piece.node is None for piece in touched):
@@ -425,7 +494,7 @@ class _Editor:
         node.append(run)
         _write_run(run, step["text"])
         named.parent.insert(list(named.parent).index(named.node) + 1, node)
-        self.paragraphs.insert(index + 1, _Paragraph(node, named.parent, True, 0))
+        self.paragraphs.insert(index + 1, _Paragraph(node, named.parent, True, "", self.styles))
 
     def delete_paragraph(self, step):
         index = self._named(step["paragraph"])
@@ -453,6 +522,7 @@ class _Editor:
                 raise _Stop(MERGED_CELL)
         node = _nth(cell, "p", _w("tcPr"), 1)
         paragraph = next(entry for entry in self.paragraphs if entry.node is node)
+        paragraph.check()
         if len(cell.findall(_W + "p")) > 1 or paragraph.links or not paragraph.only_text():
             raise _Stop(TARGET_NOT_PLAIN)
         runs = node.findall(_W + "r")
@@ -466,7 +536,7 @@ class _Editor:
             if style is not None:
                 run.append(self._copy(style))
             node.append(run)
-        if _hides(run):  # and so would be the new text
+        if paragraph._hides(run):  # and so would be the new text
             raise _Stop(TARGET_NOT_PLAIN)
         for child in list(run):
             if child.tag != _W + "rPr":
@@ -564,7 +634,7 @@ def apply_steps(document, steps):
         if body.tag != _W + "body":
             return Refused(BAD_DOCUMENT)
         count = _check(body)
-        editor = _Editor(copy.deepcopy(body), count)
+        editor = _Editor(copy.deepcopy(body), count, _hidden_styles(document))
     except _Stop as stop:
         return Refused(stop.reason)
     except Exception:  # not a document, or one that cannot be read

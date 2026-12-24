@@ -20,13 +20,31 @@ SPACES = (
     'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" '
     'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
 )
+PLACED = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 BOLD = "<w:b/>"
+HIDE = "<w:rPr><w:vanish/></w:rPr>"
+SHOW = '<w:rPr><w:vanish w:val="0"/></w:rPr>'
 
 
-def document(inner):
+def styled(body, styles=None):
+    """Stand-in for a document of python-docx: its body, and its styles part when it has one."""
+
+    def related(kind):
+        if styles is None or not kind.endswith("/relationships/styles"):
+            raise KeyError(kind)
+        return SimpleNamespace(element=ET.fromstring(f"<w:styles {SPACES}>{styles}</w:styles>"))  # nosec B314
+
+    return SimpleNamespace(element=SimpleNamespace(body=body), part=SimpleNamespace(part_related_by=related))
+
+
+def style(name, inner="", kind="character", more=""):
+    return f'<w:style w:type="{kind}" w:styleId="{name}"{more}>{inner}</w:style>'
+
+
+def document(inner, styles=None):
     parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))  # nosec B314
     body = ET.fromstring(f"<w:body {SPACES}>{inner}</w:body>", parser)  # nosec B314
-    return SimpleNamespace(element=SimpleNamespace(body=body))
+    return styled(body, styles)
 
 
 def run(text, props=""):
@@ -114,7 +132,7 @@ def twin(node, kind):
 
 
 def like_docx(inner):
-    return SimpleNamespace(element=SimpleNamespace(body=twin(document(inner).element.body, DocxElement)))
+    return styled(twin(document(inner).element.body, DocxElement))
 
 
 def replace(find, text):
@@ -134,18 +152,18 @@ def put(table_number, row, column, text):
 
 
 class Case(unittest.TestCase):
-    def refused(self, reason, inner, *steps):
+    def refused(self, reason, inner, *steps, styles=None):
         """The step is refused alone and behind a good first step, and the document stays as it was."""
         for before in ([], [replace("FIRST", "ZZ")]):
-            doc = document(para("FIRST") + inner)
+            doc = document(para("FIRST") + inner, styles)
             old = source(doc)
             blocks = list(doc.element.body)
             self.assertEqual(apply_steps(doc, before + list(steps)), Refused(reason))
             self.assertEqual(source(doc), old)
             self.assertTrue(all(a is b for a, b in zip(blocks, doc.element.body, strict=True)))
 
-    def edited(self, inner, *steps):
-        doc = document(inner)
+    def edited(self, inner, *steps, styles=None):
+        doc = document(inner, styles)
         self.assertEqual(apply_steps(doc, list(steps)), Edited(len(steps)))
         return doc
 
@@ -516,7 +534,7 @@ class ReplaceTests(Case):
     def test_edit_after_the_edited_document_was_saved_and_loaded(self):
         for text, find in (("b", "bc"), ("", "ac")):  # the first edit leaves an empty text element
             doc = self.edited(para("ab", "XY", "cd"), replace("bXY", text))
-            loaded = SimpleNamespace(element=SimpleNamespace(body=ET.fromstring(source(doc))))  # nosec B314
+            loaded = styled(ET.fromstring(source(doc)))  # nosec B314
             self.assertIn(None, [node.text for node in loaded.element.body.iter(W + "t")])
             self.assertEqual(apply_steps(loaded, [replace(find, "Z")]), Edited(1))
             self.assertEqual(lines(loaded), ["aZd" if text else "Zd"])
@@ -727,14 +745,15 @@ class CellTests(Case):
         for mark in ('<w:gridSpan w:val="2"/>', "<w:vMerge/>"):
             inner = table([cell(para("a"), props=mark), cell(para("b"))])
             self.refused("merged_cell", inner, put(1, 1, 2, "x"))
-        for mark in ("<w:gridSpan/>", '<w:gridAfter w:val="1"/>', '<w:vMerge w:val=""/>', '<w:hMerge w:val="1"/>'):
+        for mark in ("<w:gridSpan/>", '<w:vMerge w:val=""/>', '<w:hMerge w:val="1"/>'):
             self.refused("merged_cell", table([cell(para("a"), props=mark)]), put(1, 1, 1, "x"))
-        shifted = table([cell(para("a"))]).replace("<w:tr>", "<w:tr><w:trPr><w:gridBefore/></w:trPr>")
-        self.refused("merged_cell", shifted, put(1, 1, 1, "x"))
+        for mark in ("<w:gridBefore/>", '<w:gridAfter w:val="1"/>'):
+            self.refused("merged_cell", table([f"<w:trPr>{mark}</w:trPr>", cell(para("a"))]), put(1, 1, 1, "x"))
 
     def test_values_that_merge_nothing(self):
-        for mark in ('<w:gridSpan w:val="1"/>', '<w:gridBefore w:val="0"/>', '<w:gridAfter w:val="0"/>'):
-            self.assertEqual(lines(self.edited(table([cell(para("a"), props=mark)]), put(1, 1, 1, "x"))), ["x"])
+        row = '<w:trPr><w:gridBefore w:val="0"/><w:gridAfter w:val="0"/></w:trPr>'
+        inner = table([row, cell(para("a"), props='<w:gridSpan w:val="1"/>')])
+        self.assertEqual(lines(self.edited(inner, put(1, 1, 1, "x"))), ["x"])
 
     def test_row_or_cell_in_a_control_refused(self):
         held = "<w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt>"
@@ -825,6 +844,163 @@ class PlaceTests(Case):
         ):
             self.stopped(para("a", either(inside, "")), para("a", either("", inside)))
 
+    def test_section_end_in_a_nested_body_refused(self):
+        end = "<w:body><w:sectPr/></w:body>"
+        self.stopped(
+            para("a", props=end),
+            para("a", props=f"<w:rPr>{end}</w:rPr>"),
+            para("a", end),
+            para("a") + table([cell(para("b"), props=end)]),
+            para("a") + end,
+        )
+
+    def test_unknown_text_in_a_picture_of_an_alternative_refused(self):
+        for inside in (
+            '<w:drawing><x:a xmlns:x="urn:x">lost</x:a></w:drawing>',
+            '<w:pict><x:a xmlns:x="urn:x"><x:b>lost</x:b></x:a></w:pict>',
+            '<w:object><x:align xmlns:x="urn:x">left</x:align></w:object>',
+            "<w:drawing><m:posOffset>12</m:posOffset></w:drawing>",
+            "<w:pict><w:posOffset>12</w:posOffset></w:pict>",
+        ):
+            self.stopped(para("a", either(inside, "")), para("a", either("", inside)))
+
+    def test_picture_text_of_word_in_an_alternative_stays_editable(self):
+        sizes = "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"
+        for inside in (
+            f'<w:drawing><p:align xmlns:p="{PLACED}">left</p:align></w:drawing>',
+            f'<w:drawing><s:pctWidth xmlns:s="{sizes}">0</s:pctWidth></w:drawing>',
+            '<w:object><o:LinkType xmlns:o="urn:schemas-microsoft-com:office:office">Picture</o:LinkType></w:object>',
+        ):
+            doc = self.edited(para("a") + para(either(inside, "<w:pict/>")), replace("a", "b"))
+            self.assertEqual(lines(doc), ["b", ""])
+
+    def test_blank_of_an_unknown_element_makes_a_paragraph_no_target(self):
+        for blank in (
+            "<w:other> </w:other>",
+            "<w:r><w:other>\t</w:other></w:r>",
+            '<w:r><w:other xml:space="preserve"> </w:other></w:r>',
+            "<w:smartTag><w:other> </w:other></w:smartTag>",
+        ):
+            seen = "A\tB" if "\t" in blank else "A B"
+            mixed = para("A", blank, "B")
+            for step in (delete(seen), replace(seen, "C"), add(seen, "C")):
+                with self.subTest(blank=blank, op=step["op"]):
+                    self.refused("target_not_plain", mixed, step)
+        laid_out = para("A", "<w:r> </w:r>", "<w:hyperlink>\n</w:hyperlink>", "B")
+        self.assertEqual(lines(self.edited(laid_out, replace("AB", "C"))), ["C"])
+
+    def test_text_element_in_properties_refused(self):
+        equation = "<m:oMath><m:r><m:t> </m:t></m:r></m:oMath>"
+        for lost in ("<m:t> </m:t>", "<m:t/>", equation, "<w:t> </w:t>", "<w:instrText> </w:instrText>"):
+            self.stopped(
+                para("a", props=lost),
+                para("a", props=f"<w:rPr>{lost}</w:rPr>"),
+                para(run("a", lost)),
+                para("a") + table([cell(para("b"), props=lost)]),
+            )
+
+    def test_merge_mark_of_the_other_properties_refused(self):
+        for mark in ("gridSpan", "vMerge", "hMerge"):
+            self.stopped(para("a") + table([f'<w:trPr><w:{mark} w:val="1"/></w:trPr>', cell(para("b"))]))
+        for mark in ("gridBefore", "gridAfter"):
+            self.stopped(para("a") + table([cell(para("b"), props=f'<w:{mark} w:val="0"/>')]))
+
+    def test_table_format_behind_a_row_refused(self):
+        row = f"<w:tr>{cell(para('b'))}</w:tr>"
+        for before in (row, f"<w:sdt><w:sdtContent>{row}</w:sdtContent></w:sdt>", f"<w:customXml>{row}</w:customXml>"):
+            for late in ("<w:tblPr/>", "<w:tblGrid/>"):
+                self.stopped(para("a") + f"<w:tbl>{before}{late}</w:tbl>")
+        self.stopped(para("a") + f"<w:tbl><w:tblPr/>{row}<w:tblGrid/>{row}</w:tbl>")
+
+    def test_field_in_the_code_of_a_field_is_no_target(self):
+        simple = f'<w:fldSimple w:instr="PAGE">{run("1")}</w:fldSimple>'
+        begin, rest = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>', field(run("B")).split("</w:r>", 1)[1]
+        for inner in (field(run("1")), simple, f"<w:hyperlink>{field(run('1'))}</w:hyperlink>", begin + simple + rest):
+            mixed = para("A", begin + inner + rest)
+            names = ["AB", "A1BB"] if inner.endswith(rest) and inner != field(run("1")) else ["AB", "A1B"]
+            for name in names:
+                for step in (delete(name), replace(name, "C"), add(name, "C")):
+                    with self.subTest(inner=inner[:60], name=name, op=step["op"]):
+                        self.refused("target_not_unique", mixed + para(name), step)
+                        self.refused("nested_field", mixed, step)
+            self.refused("nested_field", mixed, replace("1", "2"))
+            self.refused("nested_field", table([cell(mixed)]), put(1, 1, 1, "x"))
+
+    def test_field_in_the_code_of_a_field_over_paragraphs(self):
+        begin, rest = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>', field().split("</w:r>", 1)[1]
+        inner = para(begin) + para(field(run("1"))) + para("x", rest) + para("Z")
+        self.refused("nested_field", inner, replace("1", "2"))
+        self.refused("target_not_unique", inner + para("1"), delete("1"))
+        self.assertEqual(lines(self.edited(inner, replace("Z", "Y")))[-1], "Y")
+        in_result = para("a", field(run("b"), field(run("c"))))  # a table of contents: the inner field is in the result
+        self.refused("target_not_plain", in_result, delete("abc"))
+
+    def test_text_hidden_by_a_style_is_no_target(self):
+        base = '<w:basedOn w:val="{}"/>'
+        styles = (
+            style("H", HIDE)
+            + style("On", '<w:rPr><w:vanish w:val="true"/></w:rPr>')
+            + style("Child", base.format("H"))
+            + style("Grand", base.format("Child") + "<w:rPr><w:b/></w:rPr>")
+            + style("P", HIDE, "paragraph")
+            + style("PChild", base.format("P"), "paragraph")
+        )
+        used = [para("A", run("H", f'<w:rStyle w:val="{name}"/>'), "B") for name in ("H", "On", "Child", "Grand")]
+        used.append(para("A", "<w:hyperlink>" + run("H", '<w:rStyle w:val="H"/>') + "</w:hyperlink>", "B"))
+        shown = [f"<w:r>{SHOW}<w:t>{text}</w:t></w:r>" for text in "AB"]
+        used += [para(shown[0], "H", shown[1], props=f'<w:pStyle w:val="{name}"/>') for name in ("P", "PChild")]
+        for mixed in used:
+            for step in (delete("AB"), replace("AB", "C"), add("AB", "C")):
+                with self.subTest(mixed=mixed[:200], op=step["op"]):
+                    self.refused("target_not_unique", mixed + para("AB"), step, styles=styles)
+                    self.refused("target_not_plain", mixed, step, styles=styles)
+        for props in ('<w:pStyle w:val="P"/>', '<w:pStyle w:val="PChild"/>'):
+            self.refused("target_not_plain", table([cell(para(props=props))]), put(1, 1, 1, "x"), styles=styles)
+        empty = para('<w:r><w:rPr><w:rStyle w:val="Child"/></w:rPr></w:r>')
+        self.refused("target_not_plain", table([cell(empty)]), put(1, 1, 1, "x"), styles=styles)
+
+    def test_text_hidden_by_the_default_paragraph_style_is_no_target(self):
+        for on in ("1", "true"):
+            styles = style("Normal", HIDE, "paragraph", f' w:default="{on}"')
+            self.refused("target_not_plain", para("a"), delete("a"), styles=styles)
+        styles = style("Normal", HIDE, "paragraph", ' w:default="0"') + style("C", HIDE, more=' w:default="1"')
+        self.assertEqual(lines(self.edited(para("a"), replace("a", "b"), styles=styles)), ["b"])
+
+    def test_two_hiding_styles_count_with_and_without_the_text(self):
+        styles = style("H", HIDE) + style("P", HIDE, "paragraph")
+        shown = [f"<w:r>{SHOW}<w:t>{text}</w:t></w:r>" for text in "AB"]
+        mixed = para(shown[0], run("H", '<w:rStyle w:val="H"/>'), shown[1], props='<w:pStyle w:val="P"/>')
+        for name in ("AB", "AHB"):
+            self.refused("target_not_unique", mixed + para(name), delete(name), styles=styles)
+            self.refused("target_not_plain", mixed, delete(name), styles=styles)
+
+    def test_style_that_does_not_hide_stays_editable(self):
+        base = '<w:basedOn w:val="H"/>'
+        styles = (
+            style("H", HIDE)
+            + style("Shown", base + SHOW)
+            + style("Below", '<w:basedOn w:val="Shown"/>')
+            + style("Bold", "<w:rPr><w:b/></w:rPr>")
+            + style("List", "<w:pPr/>", "paragraph")
+        )
+        for name in ("Shown", "Below", "Bold", "Unknown"):
+            inner = para(run("a", f'<w:rStyle w:val="{name}"/>'), props='<w:pStyle w:val="List"/>')
+            self.assertEqual(lines(self.edited(inner, replace("a", "b"), styles=styles)), ["b"])
+        own = para(run("a", '<w:rStyle w:val="H"/><w:vanish w:val="0"/>'))
+        self.assertEqual(lines(self.edited(own, replace("a", "b"), styles=styles)), ["b"])
+
+    def test_style_chain_that_cannot_be_read_refused(self):
+        for styles in (
+            style("A", '<w:basedOn w:val="A"/>'),
+            style("A", '<w:basedOn w:val="B"/>') + style("B", '<w:basedOn w:val="A"/>'),
+            style("A", '<w:basedOn w:val="Gone"/>'),
+            style("A", "<w:basedOn/>"),
+            style("A") + style("A", HIDE),
+            "<w:style/>",
+        ):
+            with self.subTest(styles=styles):
+                self.refused("bad_input:document", para("a"), delete("a"), styles=styles)
+
     def test_what_word_writes_stays_editable(self):
         fonts = '<w:rFonts w:ascii="Cambria Math"/>'
         placed = (
@@ -833,7 +1009,7 @@ class PlaceTests(Case):
             f"<w:p>\n  <w:pPr>\n    <w:rPr/>\n  </w:pPr>\n  {run('a', BOLD)}\n</w:p>{para('Z')}"
             "<w:p><m:oMath><m:f><m:fPr><m:ctrlPr><w:rPr/></m:ctrlPr></m:fPr><m:num><m:r><m:rPr/>"
             f"<w:rPr>{fonts}</w:rPr><m:t>x</m:t></m:r></m:num></m:f></m:oMath></w:p>"
-            '<w:p><mc:AlternateContent><mc:Choice><w:drawing><p:posOffset xmlns:p="urn:p">12</p:posOffset>'
+            f'<w:p><mc:AlternateContent><mc:Choice><w:drawing><p:posOffset xmlns:p="{PLACED}">12</p:posOffset>'
             "</w:drawing></mc:Choice><mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent></w:p>"
             '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tblPrEx/>'
             f"<w:trPr><w:cantSplit/></w:trPr>{cell(para('c'), props='<w:tcW/>')}</w:tr></w:tbl>"
@@ -878,7 +1054,7 @@ class NothingHalfDoneTests(Case):
             Body.fail = 0
             body = Body(document(self.INNER).element.body)
             blocks = list(body)
-            doc = SimpleNamespace(element=SimpleNamespace(body=body))
+            doc = styled(body)
             self.assertEqual(apply_steps(doc, [replace("a", "x")]), Refused("edit_failed"))
             if not always:
                 self.assertTrue(all(a is b for a, b in zip(blocks, body, strict=True)))
