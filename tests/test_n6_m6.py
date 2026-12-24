@@ -1,5 +1,6 @@
 """N6M6SCEN1: the three pinned M6 scenarios, their sha256 pin and the scorer (fake worker only)."""
 import ast
+import builtins
 import contextlib
 import copy
 import hashlib
@@ -42,6 +43,21 @@ def _tree_sha(path: Path) -> str:
         if p.is_file():
             h.update(str(p.relative_to(path)).encode() + p.read_bytes())
     return h.hexdigest()
+
+
+MODULES = {"__future__", "argparse", "hashlib", "json", "os", "re", "secrets", "subprocess", "sys",
+           "tempfile", "pathlib", "time", "datetime", "n6_group_gate", "jarvis.work_checks", "jarvis.work_evidence",
+           "jarvis.work_regress", "jarvis.work_review", "jarvis.workers.base"}
+
+
+def _foreign_imports(source: str) -> set:
+    """Imports outside MODULES; of the package jarvis itself only the pair (jarvis, n6_kpi) is allowed."""
+    nodes = list(ast.walk(ast.parse(source)))
+    found = {a.name for n in nodes if isinstance(n, ast.Import) for a in n.names} - MODULES
+    for n in nodes:
+        if isinstance(n, ast.ImportFrom) and (n.level or n.module not in MODULES):
+            found |= {("." * n.level + (n.module or ""), a.name) for a in n.names}
+    return found - {("jarvis", "n6_kpi")}
 
 
 class M6RunTests(unittest.TestCase):
@@ -205,13 +221,16 @@ class M6PinAndScoreTests(unittest.TestCase):
                                              "post_accept_failures missing", "OVERALL FAIL"])
 
     def test_no_network_model_or_clock_imports_and_app_never_imports_runner(self):
-        tree = ast.parse((ROOT / "scripts" / "n6_m6_run.py").read_text(encoding="utf-8"))
-        names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-        names |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-        allowed = {"__future__", "argparse", "hashlib", "json", "os", "re", "secrets", "subprocess", "sys",
-                   "tempfile", "pathlib", "time", "datetime", "jarvis", "n6_group_gate", "jarvis.work_checks", "jarvis.work_evidence",
-                   "jarvis.work_regress", "jarvis.work_review", "jarvis.workers.base"}
-        self.assertEqual(names - allowed, set())
+        source = (ROOT / "scripts" / "n6_m6_run.py").read_text(encoding="utf-8")
+        self.assertEqual(_foreign_imports(source), set())
+        for line, name in (("from jarvis import providers", ("jarvis", "providers")),
+                           ("from jarvis import n6_kpi, web_search as n6", ("jarvis", "web_search")),
+                           ("from jarvis import *", ("jarvis", "*")), ("import jarvis", "jarvis"),
+                           ("import jarvis.n6_kpi", "jarvis.n6_kpi"), ("from . import n6_kpi", (".", "n6_kpi")),
+                           ("from .jarvis import n6_kpi", (".jarvis", "n6_kpi")), ("import socket", "socket"),
+                           ("def f():\n    from jarvis import app", ("jarvis", "app"))):
+            with self.subTest(line=line):
+                self.assertEqual(_foreign_imports(f"{source}\n{line}\n"), {name})
         users = [p for p in (ROOT / "jarvis").rglob("*.py") if "n6_m6" in p.read_text(encoding="utf-8")]
         self.assertEqual(users, [])
 
@@ -301,13 +320,28 @@ class M6KpiTests(unittest.TestCase):
     def test_neg_main_checkout_unknown(self):
         git = self.work / ".git"
         good = git.read_bytes()
+        (self.main / "bare" / "worktrees" / "W").mkdir(parents=True)  # a real folder, but in no .git
+        (self.main / ".git" / "worktrees" / "file").write_bytes(b"")
         for raw in (b"", b"gitdir: \n", b"x" + good, good + b"y\n", good.replace(b"worktrees/W", b"modules/W"),
-                    b"gitdir: " + b"./" * 2500 + good[8:]):
+                    b"gitdir: " + b"./" * 2500 + good[8:],
+                    b"gitdir: Q:/no/.git/worktrees/W\n", b"gitdir: a\0/worktrees/W\n",
+                    b"gitdir: C:/worktrees/W\n", b"gitdir: C:/W\n", b"gitdir: C:/\n",
+                    good.replace(b"/.git/", b"/a\0/../.git/"), good.replace(b"worktrees/W", b"worktrees/X"),
+                    good.replace(b"/.git/", b"/bare/"), good.replace(b"worktrees/W", b"worktrees/file")):
             with self.subTest(raw=raw[:60]):
                 git.write_bytes(raw)
                 self.refused(self.db, "main checkout")
+                self.refused(self.live[1], "main checkout|live KPI database")
         git.unlink()
         self.refused(self.db, "--kpi: ")
+
+    def test_neg_a_network_pointer_is_refused_before_any_file_call(self):
+        seen = self.watch()
+        for text in (r"\\m6host\share\.git\worktrees\W", "//m6host/share/.git/worktrees/W"):
+            with self.subTest(text=text):
+                (self.work / ".git").write_bytes(f"gitdir: {text}\n".encode())
+                self.refused(self.db, "main checkout")
+                self.assertEqual(seen, [])
 
     def test_main_checkout_itself_and_a_relative_gitdir(self):
         (self.work / ".git").write_bytes(b"gitdir: ../../../.git/worktrees/W\n")
@@ -327,6 +361,51 @@ class M6KpiTests(unittest.TestCase):
         for path in ("", "a\0b", str(self.packet / "\u015f\ud800.db")):
             with self.subTest(path=ascii(path)):
                 self.refused(path, "--kpi: ")
+
+    def watch(self):
+        """The file calls that saw a name with "m6host" in it; each of them fails, so none leaves this machine."""
+        seen = []
+
+        def spy(name, real):
+            def call(*args, **kwargs):
+                if any("m6host" in str(arg) for arg in args):
+                    seen.append(name)
+                    raise FileNotFoundError(name)
+                return real(*args, **kwargs)
+            return call
+        for owner, name in ((os, "stat"), (os, "lstat"), (os, "open"), (io, "open"), (builtins, "open"),
+                            (os.path, "samefile"), (os.path, "realpath"), (m6, "proven")):
+            self.patch(owner, name, spy(name, getattr(owner, name)))
+        return seen
+
+    def test_neg_network_and_device_names_are_refused_before_any_file_call(self):
+        seen = self.watch()
+        with self.assertRaises(FileNotFoundError):
+            os.path.samefile("m6host", self.db)
+        self.assertEqual(seen, ["samefile"])  # the watch sees
+        seen.clear()
+        for name in (r"\\m6host\share\x.db", "//m6host/share/x.db", r"\/m6host\share\x.db", r"/\m6host/share/x.db",
+                     r"\\?\UNC\m6host\share\x.db", "//?/UNC/m6host/share/x.db", r"\\?\C:\m6host\x.db",
+                     r"\\.\pipe\m6host", "//./pipe/m6host", r"\??\UNC\m6host\share\x.db", "/??/UNC/m6host/share/x.db",
+                     r"C:\m6host\NUL", "C:/m6host/con", r"C:\m6host\Com1.db", "aux .m6host", r"C:\NUL\m6host.db",
+                     "lpt\u00b9.m6host", "CONOUT$.m6host", "PRN:m6host", r"C:\m6host.db:stream", "C:m6host.db::$DATA"):
+            with self.subTest(name=ascii(name)):
+                self.refused(name, "--kpi: .*UNC")
+                self.refused(self.db, "--out: .*UNC", "--out", name)
+                self.assertEqual(seen, [])
+        for name in ("NUL", "nul:", "COM1", r"\\", "//"):
+            with self.subTest(name=name):
+                self.refused(name, "--kpi: .*UNC")
+                self.refused(self.db, "--out: .*UNC", "--out", name)
+
+    def test_names_that_only_look_like_devices_are_taken(self):
+        self.passing()
+        for name in ("console.db", "nul-copy.db", "com10.db", "x.con", "auxiliary.db", "com0.db", "lpt0.db"):
+            with self.subTest(name=name):
+                path, out_file = self.packet / name, self.packet / f"{name}.txt"
+                n6_kpi.record(path, self.row("CASEA1"))
+                code, out = _main("--kpi", str(path), "--out", str(out_file))
+                self.assertEqual((code, out), (0, "OVERALL PASS\nKPI ROWS A, B, C written\n"))
 
     def test_neg_file_beside_the_database(self):
         for suffix in ("-wal", "-shm", "-journal"):
@@ -349,6 +428,33 @@ class M6KpiTests(unittest.TestCase):
 
     def test_neg_out_is_the_database(self):
         self.refused(self.db, "name the same file", "--out", str(self.db))
+
+    def test_neg_out_is_a_side_file_of_the_database(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.packet)
+        folder = self.tmp / "folder"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(self.packet), str(folder))
+        else:
+            folder.symlink_to(self.packet, target_is_directory=True)
+        for suffix in ("-wal", "-shm", "-journal"):
+            side = f"{self.db}{suffix}"
+            names = [side, f"copy.db{suffix}", str(self.packet / "no" / ".." / f"copy.db{suffix}"),
+                     str(folder / f"copy.db{suffix}")]
+            if os.name == "nt":
+                names += [side.upper(), f"{side}.", f"{side} "]
+                names += [f"{self.packet}{odd}\\copy.db{suffix}" for odd in (" ", "...", "\\ ", "\\...")]
+            for name in names:
+                with self.subTest(name=name):
+                    self.refused(self.db, "a side file of --kpi", "--out", name)
+                    self.refused("copy.db", "a side file of --kpi", "--out", name)
+
+    def test_out_beside_the_database_under_another_name_is_taken(self):
+        self.passing()
+        out_file = self.packet / "copy.db-score"
+        self.assertEqual(_main("--kpi", str(self.db), "--out", str(out_file))[0], 0)
+        self.assertEqual(out_file.read_text(encoding="utf-8"), "OVERALL PASS\n")
 
     def test_a_failed_run_writes_no_row(self):
         accepted_b = {**self.results(), "B": self.results()["A"]}
@@ -415,7 +521,7 @@ class M6KpiTests(unittest.TestCase):
         self.assertEqual(got, {"A": {"x": 1, "seconds": 1.5}, "B": None, "C": {"x": 3, "seconds": 4.0}})
 
     def test_without_the_option_nothing_changes(self):
-        for name in ("kpi_path", "kpi_rows", "write_kpi", "live_kpis"):
+        for name in ("kpi_path", "kpi_rows", "write_kpi", "live_kpis", "_not_local"):
             self.patch(m6, name, side_effect=AssertionError(name))
         out_file = self.packet / "score.txt"
         for ok, code in ((True, 0), (False, 1)):

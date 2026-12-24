@@ -10,7 +10,8 @@ hidden post-accept check. No network, no model; nothing is written under ``dev/n
 
 ``--kpi PATH`` (N6P3ROWS1) is the only use of a database: after OVERALL PASS it adds the n6 rows A, B and C
 to PATH, a copy made for the judge packet, all three or none. A PATH it cannot take is refused (exit 2)
-before a scenario runs; rows that cannot be written are exit 2 too, and PATH keeps its bytes.
+before a scenario runs; rows that cannot be written are exit 2 too, and PATH keeps its bytes. PATH has one
+writer: it is a private copy for one packet, so no lock guards it against another process.
 
 KPIs: ``accepted_per_quota`` = accepted slices / fake worker sessions (writer attempts plus
 review sessions); ``post_accept_failures`` = accepted slices whose hidden check fails. A reading
@@ -42,7 +43,7 @@ from jarvis.work_evidence import PASS, InvocationRecord, receipt_verdict  # noqa
 from jarvis.work_regress import RETRY_CAP, RegressionVerdict, root_cause_ok  # noqa: E402
 from jarvis.work_review import BLOCKING, review_slice  # noqa: E402
 from jarvis.workers.base import AgentProfile, WorkerResult  # noqa: E402
-from n6_group_gate import proven  # noqa: E402
+from n6_group_gate import _SIDE_FILES, proven  # noqa: E402  # pyright: ignore[reportPrivateUsage]
 
 SCENARIOS = ROOT / "dev" / "n6" / "acceptance" / "m6" / "scenarios.json"
 ACCEPTANCE = ROOT / "dev" / "n6" / "acceptance"
@@ -54,6 +55,9 @@ PINNED_SHA = "a9531bcaaa23fcc04ee5c0c1e28b3e9dcc904ac560d5f427d32dd606ca1afc2a"
 GIT_SUBCOMMANDS = frozenset({"init", "add", "commit", "rev-parse", "diff", "status"})
 _DATE = "2026-11-24T23:30:00+00:00"  # fixed commit dates: deterministic SHAs, no clock read
 _NAME = re.compile(r"[a-z_][a-z0-9_]*\.py")
+# After the drive letter: a stream or \??\ name, or a part that Windows can take for a device.
+_ODD_NAME = re.compile(r"[:?]|(?:^|\\)(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9\u00b9\u00b2\u00b3])"
+                       r" *(?:\.[^\\]*)?(?:\\|\Z)", re.IGNORECASE)
 
 
 class Refused(Exception):
@@ -91,6 +95,12 @@ def out_path(raw: str) -> Path:
     return path
 
 
+def _not_local(raw: str) -> bool:
+    """A UNC, device, extended or stream name, by its text alone: a file call on it could reach the network."""
+    text = raw.replace("/", "\\")
+    return os.path.abspath(text).startswith("\\\\") or bool(_ODD_NAME.search(re.sub(r"\A[A-Za-z]:", "", text)))
+
+
 def live_kpis() -> tuple[Path, ...]:
     """The live KPI databases: of this checkout and, in a worktree, of the main one. Doubt is a refusal."""
     roots, git = [ROOT], ROOT / ".git"
@@ -98,8 +108,10 @@ def live_kpis() -> tuple[Path, ...]:
         with git.open("rb") as handle:
             raw = handle.read(GIT_FILE_CAP + 1)
         found = re.fullmatch(rb"gitdir: ([^\r\n]+)\r?\n?", raw)
-        gitdir = (ROOT / os.fsdecode(found[1])).resolve() if found and len(raw) <= GIT_FILE_CAP else None
-        if gitdir is None or gitdir.parent.name != "worktrees":
+        text = os.fsdecode(found[1]) if found and len(raw) <= GIT_FILE_CAP else "\0"
+        gitdir = None if "\0" in text or _not_local(text) else (ROOT / text).resolve()
+        if (gitdir is None or gitdir.parent.name != "worktrees" or gitdir.parent.parent.name != ".git"
+                or not gitdir.is_dir()):
             raise Refused("the main checkout, and so its live KPI database, cannot be told from .git")
         roots.append(gitdir.parents[2])
     return tuple(root / "build" / "n6" / "kpi.db" for root in roots)
@@ -132,6 +144,11 @@ def kpi_path(raw: str, out: Path | None) -> Path:
             raise Refused("--kpi: this is the live KPI database; give a copy of it")
         if out is not None and _same_file(path, out):
             raise Refused("--kpi and --out name the same file")
+        if out is not None:  # the folders as files, the last names as text: Windows drops a last dot or space of each
+            real, score = Path(os.path.realpath(path)), Path(os.path.abspath(out))
+            beside = {os.path.normcase(real.name + suffix) for suffix in _SIDE_FILES}
+            if os.path.normcase(score.name) in beside and _same_file(score.parent, real.parent):
+                raise Refused("--out names a side file of --kpi")
         with proven(path) as copy:  # regular file, no link, nothing beside it, a sound KPI database
             _no_rows_yet(copy)
     except (OSError, ValueError) as exc:  # GateError is a ValueError
@@ -149,7 +166,9 @@ def kpi_rows(results: dict, now: datetime) -> list[n6_kpi.KpiRow]:
 
 
 def write_kpi(path: Path, rows: list[n6_kpi.KpiRow]) -> None:
-    """All rows or none: they go into a private copy, which then takes the place of ``path`` in one step."""
+    """All rows or none: they go into a private copy, which then takes the place of ``path`` in one step.
+
+    One writer: a row that another process adds to ``path`` meanwhile would be lost."""
     part = None
     try:
         with proven(path) as found:
@@ -365,6 +384,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kpi", help="after OVERALL PASS add the n6 rows A, B and C to this copy of the KPI database")
     args = parser.parse_args(argv)
     try:
+        for option, raw in (("--kpi", args.kpi), ("--out", args.out)):
+            if args.kpi is not None and raw and _not_local(raw):  # before any file call
+                raise Refused(f"{option}: a UNC, device, extended or stream name")
         out = out_path(args.out) if args.out else None
         scenarios = load_scenarios(args.scenarios)
         kpi = kpi_path(args.kpi, out) if args.kpi is not None else None
