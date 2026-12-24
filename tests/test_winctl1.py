@@ -643,6 +643,7 @@ class TrayTests(_Window):
                                                             self.win.property("shellState"), self.win.visibility()))
         still = lambda: not self.win.property("animating")  # noqa: E731
         self.assertTrue(T.wait_until(still, T.CHECK_FLOOR_MS))
+        self.assertTrue(T.wait_until(self.popup, T.CHECK_FLOOR_MS))            # MOTIONFW2: opened is said after the enter
         self.assertEqual((SEEN.Windowed, "reader", True), (self.seen(), self.win.property("shellState"), self.popup()))
         self.assertGreater(self.win.width(), self.item("ctlPopup").property("width"))
         self.press("ctlNo")

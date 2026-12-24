@@ -49,6 +49,7 @@ Window {
     property bool freed: false                             // a rect is being set: the size lock is open
     property bool stowing: false                           // the fade before hide()
     property var displays: Qt.application.screens
+    readonly property real popScale: 0.98                  // a popup is never smaller while it comes or goes
     readonly property real dim: 0.6                        // the content is never fainter: stop and approval stay readable
     readonly property real ink: !animating || morph.card ? 1
         : p < 0.5 ? morph.ink + (dim - morph.ink) * 2 * p
@@ -118,6 +119,31 @@ Window {
         return names.length > 0 ? "Süren: " + names.join(" · ") : ""
     }
     property string notice: ""
+    onNoticeChanged: {
+        noticeIn.settle()
+        if (notice !== "")
+            noticeIn.play()
+    }
+    // MOTIONFW2: the reading area moves when another topic is open. The id says so, not the model: a refresh of the
+    // same topic is still. FaceView gives the rows before the topics, so the new rows are in when this runs.
+    readonly property string topicNow: {
+        const open = face.topics.items.find(it => it.current === true)
+        return open === undefined ? "" : open.topicId
+    }
+    property string topicSeen: ""
+    onTopicNowChanged: {
+        const was = topicSeen
+        if (topicNow === "")                               // no answer for a moment: the last one is still known
+            return
+        topicSeen = topicNow
+        if (was === "" || was === topicNow)
+            return
+        const ids = face.topics.items.map(it => it.topicId), old = ids.indexOf(was)
+        topicIn.settle()
+        // from below when it is lower in the list; one that left the list was older, so the new one is above it
+        topicIn.dy = old >= 0 && ids.indexOf(topicNow) > old ? t.space_8 : -t.space_8
+        topicIn.play()
+    }
     signal ringMoved(int x, int y)
     signal cardDropped(int x)
     signal panelSettled(string panel)
@@ -130,6 +156,8 @@ Window {
     readonly property var panelRect: rects[shellState === "ring" ? lastPanel : shellState] !== undefined
         ? rects[shellState === "ring" ? lastPanel : shellState] : null
     readonly property var curve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
+    readonly property var curveOut: [t.motion_out_x1, t.motion_out_y1, t.motion_out_x2, t.motion_out_y2, 1, 1]
+    readonly property bool popMoves: !reducedMotion && visible && visibility !== Window.Minimized
 
     title: "JARVIS"
     color: "transparent"
@@ -356,6 +384,26 @@ Window {
         }
     }
 
+    Arrive {
+        id: topicIn
+        target: reading
+        fromOpacity: win.dim
+        off: win.held                                      // a stop button or an open card stands still
+    }
+    Arrive {
+        id: drawerIn
+        target: drawer.contentItem
+        dx: drawer.leftEdge ? -win.t.space_12 : win.t.space_12
+        fromOpacity: win.dim
+        off: win.held
+    }
+    Arrive {
+        id: noticeIn
+        target: copyNotice
+        dy: win.t.space_4                                  // it sits on the footer: from below
+        fromOpacity: win.dim
+    }
+
     RingWindow {
         id: ringItem
         x: win.surface ? win.ringRect.x - win.rect.x : 0
@@ -459,6 +507,8 @@ Window {
                 drawer.leftEdge = left
                 drawer.opener = opener
                 drawer.open()
+                drawerIn.settle()
+                drawerIn.play()                            // its place and focus are final already
             }
             onFullToggled: win.go(win.shellState === "full" ? "reader" : "full")
             onShrink: win.go("ring")
@@ -469,7 +519,8 @@ Window {
             id: ctlPopup
             objectName: "ctlPopup"
             property string cmd: ""
-            anchors.centerIn: parent
+            x: Math.round((parent.width - width) / 2)      // no centerIn: it places the scaled size and stays off by it
+            y: Math.round((parent.height - height) / 2)
             width: Math.min(panel.width - 2 * win.t.space_16, win.t.size_control_min * 8)
             padding: win.t.space_16
             modal: true
@@ -477,11 +528,41 @@ Window {
             closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
             background: Rectangle { color: win.t.color_side; radius: win.t.radius_12; border.width: 1; border.color: win.t.color_line2 }
             Overlay.modal: Rectangle { color: Qt.rgba(6 / 255, 9 / 255, 24 / 255, 128 / 255) }
-            enter: Transition {}
-            exit: Transition {}
-            onOpened: ctlNo.forceActiveFocus()             // Enter on a fresh question keeps JARVIS running
-            onClosed: win.putBack()                        // Vazgeç, Esc, a click outside, focus loss
+            // MOTIONFW2: no fade when Vazgeç takes the window back to the ring or to hidden: that happens at once
+            readonly property bool takesBack: win.ctlFrom !== null
+                && (win.ctlFrom.ring || win.ctlFrom.seen !== Window.Windowed)
+            enter: win.popMoves ? popIn : null             // null and not `enabled`: a popup plays a disabled one
+            exit: win.popMoves && !takesBack ? popOut : null
+            Transition {
+                id: popIn
+                PopMotion { property: "opacity"; to: 1 }
+                PopMotion { property: "scale"; to: 1 }
+            }
+            Transition {
+                id: popOut
+                PopMotion { property: "opacity"; to: 0; out: true }
+                PopMotion { property: "scale"; to: win.popScale; out: true }
+            }
+            property bool leaving: false
+            onAboutToShow: {
+                if (!leaving || !win.popMoves) {           // one that comes back half way goes on from its picture
+                    opacity = win.popMoves ? 0 : 1
+                    scale = win.popMoves ? win.popScale : 1
+                }
+                leaving = false
+                ctlNo.forceActiveFocus()                   // Enter on a fresh question keeps JARVIS running
+            }
+            onAboutToHide: {
+                leaving = true                             // answered: the picture that fades takes no second click
+                if (!takesBack)
+                    win.ctlFrom = null
+            }
+            onClosed: {
+                leaving = false
+                win.putBack()                              // Vazgeç, Esc, a click outside, focus loss
+            }
             contentItem: Column {
+                enabled: !ctlPopup.leaving
                 spacing: win.t.space_12
                 Text {
                     objectName: "ctlQuestion"
@@ -540,6 +621,7 @@ Window {
             enter: Transition {}
             exit: Transition {}
             onClosed: {
+                drawerIn.settle()
                 if (opener && opener.visible)
                     opener.forceActiveFocus()
                 opener = null
@@ -623,24 +705,29 @@ Window {
             anchors.top: parent.top
             anchors.bottom: parent.bottom
         }
-        ReadingView {
+        Item {                                             // the morph's ink is here, the topic's motion on the reader
+            id: readingSlot
             opacity: win.ink
-            id: reading
-            visible: face.serviceOff !== true
             anchors.top: header.bottom
             anchors.bottom: footer.top
             anchors.horizontalCenter: middle.horizontalCenter
             width: Math.min(middle.width - 2, win.t.size_reader_width - 2)
-            axisWidth: win.bar
-            topGap: win.full ? win.t.space_20 : win.t.space_16
+            ReadingView {
+                id: reading
+                visible: face.serviceOff !== true
+                anchors.fill: parent
+                axisWidth: win.bar
+                topGap: win.full ? win.t.space_20 : win.t.space_16
+            }
         }
 
         ServiceOff {
             visible: face.serviceOff === true  // LOCALOFF1: in place of the reader while no service answers
-            anchors.fill: reading
+            anchors.fill: readingSlot
             opacity: win.ink
         }
         Text {
+            id: copyNotice
             objectName: "copyNotice"
             visible: win.notice !== ""
             anchors.bottom: footer.top
@@ -702,6 +789,12 @@ Window {
         onAccepted: win.notice = face.attachFile(selectedFile.toString())
     }
 
+    component PopMotion: NumberAnimation {
+        property bool out: false
+        duration: out ? win.t.motion_out : win.t.motion_medium
+        easing.type: Easing.BezierSpline
+        easing.bezierCurve: out ? win.curveOut : win.curve
+    }
     component AskButton: AbstractButton {
         id: ask
         implicitWidth: label.implicitWidth + 2 * win.t.space_16
@@ -713,6 +806,14 @@ Window {
         background: Rectangle {
             radius: win.t.radius_8
             color: ask.down ? win.t.color_pressed : ask.hovered ? win.t.color_hover : win.t.color_surface2
+            Behavior on color {
+                enabled: win.popMoves
+                ColorAnimation {
+                    duration: win.t.motion_fast
+                    easing.type: Easing.BezierSpline
+                    easing.bezierCurve: win.curve
+                }
+            }
             border.width: ask.visualFocus ? win.t.space_2 : 0
             border.color: win.t.color_focus
         }
