@@ -150,6 +150,114 @@ class PruneTests(PruneCase):
         self.assertEqual(pr.prune(self.root, OUT).removed, (zip_name(0),))
 
 
+class RecheckTests(PruneCase):
+    """PK2PRUNE1: only the file that was looked at is deleted. Zips 3 and 4 are the ones to go."""
+
+    KEPT = tuple(map(zip_name, (0, 1, 2)))
+
+    def setUp(self):
+        super().setUp()
+        for number in range(5):
+            self.put(zip_name(number), number)
+
+    def prune_after(self, step, change):
+        """prune() with ``change`` run right after its own ``step`` (a function of the module) is done."""
+        real = getattr(pr, step)
+
+        def then_change(*args):
+            result = real(*args)
+            change()
+            return result
+
+        with mock.patch.object(pr, step, then_change):
+            return pr.prune(self.root, OUT)
+
+    def test_file_swapped_before_unlink_kept(self):
+        """Same name, size and time, but another file."""
+        spare = self.put("spare", 4)
+        result = self.prune_after("_zips", lambda: os.replace(spare, self.folder / zip_name(4)))
+        self.assertEqual(result, pr.Pruned(self.KEPT, (zip_name(3),), (zip_name(4),)))
+        self.assertEqual(self.names(), sorted((*self.KEPT, zip_name(4))))
+
+    def test_file_rewritten_before_unlink_kept(self):
+        """The same file with a new time: it may be the newest zip now."""
+        result = self.prune_after("_zips", lambda: self.put(zip_name(4), -9))
+        self.assertEqual(result, pr.Pruned(self.KEPT, (zip_name(3),), (zip_name(4),)))
+        self.assertIn(zip_name(4), self.names())
+
+    def test_file_gone_before_unlink_is_stuck_and_the_rest_goes(self):
+        result = self.prune_after("_zips", (self.folder / zip_name(3)).unlink)
+        self.assertEqual(result, pr.Pruned(self.KEPT, (zip_name(4),), (zip_name(3),)))
+
+    def test_hard_linked_zip_kept(self):
+        """It is not ours, so it does not take one of the three places either."""
+        for number in (1, 4):
+            os.link(self.folder / zip_name(number), self.tmp / f"other{number}")
+        self.assertEqual(pr.prune(self.root, OUT), pr.Pruned(tuple(map(zip_name, (0, 2, 3))), (), ()))
+        self.assertEqual(self.names(), sorted(map(zip_name, range(5))))
+
+    def test_hard_link_made_before_unlink_kept(self):
+        result = self.prune_after("_zips", lambda: os.link(self.folder / zip_name(4), self.tmp / "other"))
+        self.assertEqual(result, pr.Pruned(self.KEPT, (zip_name(3),), (zip_name(4),)))
+        self.assertIn(zip_name(4), self.names())
+
+    def test_folder_swapped_refused(self):
+        """The old folder's own zips are moved into the new one, so only the folder tells them apart."""
+        moved = self.tmp / "moved"
+
+        def swap():
+            self.folder.rename(moved)
+            self.folder.mkdir()
+            for path in list(moved.iterdir()):
+                path.rename(self.folder / path.name)
+
+        self.assertEqual(self.prune_after("_zips", swap),
+                         fp.Refusal("the folder was replaced during the run; zips deleted before that: 0"))
+        self.assertEqual(self.names(), sorted(map(zip_name, range(5))))
+
+    def test_folder_moved_away_after_a_delete_refused(self):
+        real_unlink = os.unlink
+
+        def unlink(path):
+            real_unlink(path)
+            self.folder.rename(self.tmp / "moved")
+
+        with mock.patch.object(pr.os, "unlink", unlink):
+            result = pr.prune(self.root, OUT)
+        self.assertEqual(result, fp.Refusal("the folder was replaced during the run; zips deleted before that: 1"))
+        self.assertEqual(self.names(self.tmp / "moved"), sorted((*self.KEPT, zip_name(4))))
+
+    def test_folder_turned_into_a_link_before_the_listing_refused(self):
+        """A junction put there after the path check: its target's zips are not ours."""
+        talk = self.root / "talk"
+        self.folder.rename(talk)
+        self.folder.mkdir()
+
+        def link():
+            self.folder.rmdir()
+            self.junction(self.folder, talk)
+
+        self.assertEqual(self.prune_after("_folder", link),
+                         fp.Refusal("the folder was replaced during the run; zips deleted before that: 0"))
+        self.assertEqual(self.names(talk), sorted(map(zip_name, range(5))))
+
+    def test_look_alike_folder_refused(self):
+        """In a case-sensitive build folder FACE_PACK is another folder, but the two paths compare equal."""
+        other = self.root / "build" / "FACE_PACK"
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        real_lstat = os.lstat
+
+        def lstat(path):
+            return real_lstat(elsewhere if str(path) == str(other) else path)
+
+        for real in (other, other / "sub"):
+            with self.subTest(real=real.name), mock.patch.object(pr, "_out_dir", lambda root, out, real=real: real), \
+                    mock.patch.object(pr.os, "lstat", lstat):
+                self.assertEqual(pr.prune(self.root, OUT), fp.Refusal("the folder is not build/face_pack"))
+        self.assertEqual(self.names(), sorted(map(zip_name, range(5))))
+
+
 class CliTests(PruneCase):
     def run_main(self, *argv):
         out = io.StringIO()
@@ -174,6 +282,19 @@ class CliTests(PruneCase):
                 self.assertEqual(self.run_main(*argv), (2, ""))
         code, out = self.run_main("--root", str(self.root), "--out", "talk")
         self.assertEqual((code, out), (2, "refused: --out must be inside build/face_pack\n"))
+
+    def test_odd_argument_refused(self):
+        for number in range(5):
+            self.put(zip_name(number), number)
+        root = str(self.root)
+        for argv in (5, [5], ["--root", 5, "--out", OUT], [b"--root", root, "--out", OUT], [Path("--root"), root]):
+            with self.subTest(argv=argv):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(pr.main(argv), 2)
+                self.assertRegex(out.getvalue(), r"\Arefused: bad arguments: \w+\n\Z")
+        self.assertEqual(self.run_main("--root", root, "--out", None)[0], 2)
+        self.assertEqual(len(self.names()), 5)
 
 
 if __name__ == "__main__":

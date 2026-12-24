@@ -37,6 +37,10 @@ Reply with JSON only: exactly one JSON object, no prose before or after it, no c
 Shape: {"status": "pass", "items": []} when all five checks hold, otherwise {"status": "fix", "items": [{"check": "...", "detail": "..."}]}.
 "fix" needs at least one item and at most 12 items. Each item has exactly the keys "check" (at most 40 characters) and "detail" (at most 300 characters)."""
 
+# for a slice whose owned files owned_check() decides: SYSTEM without check 3; the other checks keep their numbers
+SYSTEM_NO_OWNED = "\n".join(line for line in SYSTEM.split("\n") if not line.startswith("3. ")).replace(
+    "these five things", "these four things").replace("all five checks", "all four checks")
+
 _TEMPLATE = "<spec>\n{spec}\n</spec>\n<report>\n{report}\n</report>\n<diff_stat>\n{diff_stat}\n</diff_stat>\n<precheck>\n{precheck}\n</precheck>"
 
 
@@ -74,13 +78,15 @@ def model_for(tier):
     return MODEL_T2 if type(tier) is str and tier == "T2" else MODEL
 
 
-def build(spec_text, report_text, diff_stat, precheck, model=MODEL):
-    """Request for the four texts, each cut to its cap (marker included), or Refused("bad_input")."""
+def build(spec_text, report_text, diff_stat, precheck, model=MODEL, ask_owned=True):
+    """Request for the four texts, each cut to its cap (marker included), or Refused("bad_input").
+    Only ask_owned=False leaves out check 3 (owned files)."""
     texts = {"spec": spec_text, "report": report_text, "diff_stat": diff_stat, "precheck": precheck}
     if not all(type(t) is str for t in texts.values()) or type(model) is not str or model not in PRICES:
         return Refused("bad_input")
     user = _TEMPLATE.format(**{k: _cut(t, CAPS[k]) for k, t in texts.items()})
-    return Request(model, SYSTEM, ({"role": "user", "content": user},), MAX_TOKENS, TEMPERATURE)
+    system = SYSTEM_NO_OWNED if ask_owned is False else SYSTEM
+    return Request(model, system, ({"role": "user", "content": user},), MAX_TOKENS, TEMPERATURE)
 
 
 def _path(entry):
@@ -91,10 +97,10 @@ def _path(entry):
 
 def owned_check(files, diff_stat):
     """Check 3 done deterministically: ["changed, not owned: <path>", ...] for the changed files that no entry of
-    `files` (the backlog row's "files" list) covers, or None when that list is unusable: it never guesses. An entry
-    is an exact path; "dir/" and globs own the files under them ('*' crosses '/'). A durations file and anything
-    under build/reports/ are always allowed; an owned file that did not change is no problem."""
-    if type(files) is not list or not all(type(f) is str for f in files):
+    `files` (the backlog row's "files" list) covers, or None when that list or the diff stat is unusable: it never
+    guesses. An entry is an exact path; "dir/" and globs own the files under them ('*' crosses '/'). A durations
+    file and anything under build/reports/ are always allowed; an owned file that did not change is no problem."""
+    if type(diff_stat) is not str or type(files) is not list or not all(type(f) is str for f in files):
         return None
     owned = [f.strip().replace("\\", "/").removeprefix("./").lower() for f in files if f.strip()]
     if not owned:
@@ -177,11 +183,12 @@ def _skip(reason):
     return Skipped(reason)
 
 
-def run(spec_text, report_text, diff_stat, precheck, *, send, ledger, timeout=TIMEOUT_S, model=MODEL):
+def run(spec_text, report_text, diff_stat, precheck, *, send, ledger, timeout=TIMEOUT_S, model=MODEL,
+        ask_owned=True):
     """Verdict, or Skipped(reason) whenever the pre-review cannot run cleanly: the normal review then
     runs as today. ledger.allows(ENVELOPE, worst_usd) must return True before sending;
-    ledger.charge(ENVELOPE, tokens_in, tokens_out, usd) books every attempt after it."""
-    req = build(spec_text, report_text, diff_stat, precheck, model)
+    ledger.charge(ENVELOPE, tokens_in, tokens_out, usd) books every attempt after it. ask_owned: see build()."""
+    req = build(spec_text, report_text, diff_stat, precheck, model, ask_owned)
     # bool, str, complex, nan, +-inf, 0 and anything over TIMEOUT_S are refused before any send
     if isinstance(req, Refused) or type(timeout) not in (int, float) or not 0 < timeout <= TIMEOUT_S:
         return _skip("input")
@@ -219,10 +226,9 @@ def run(spec_text, report_text, diff_stat, precheck, *, send, ledger, timeout=TI
     return verdict
 
 
-def _tighten(result, files, diff_stat):
-    """`result`, or a "fix" when owned_check finds a problem. Tighten only; a Skipped stays Skipped."""
-    problems = owned_check(files, diff_stat) if isinstance(result, Verdict) else None
-    if not problems:
+def _tighten(result, problems):
+    """`result`, or a "fix" when owned_check found `problems`. Tighten only; a Skipped stays Skipped."""
+    if not problems or not isinstance(result, Verdict):
         return result
     item = ("3. owned_files (deterministic)", _cut("; ".join(problems), DETAIL_MAX))
     return Verdict("fix", result.items[:MAX_ITEMS - 1] + (item,))
@@ -232,9 +238,12 @@ def run_tier(spec_text, report_text, diff_stat, precheck, *, tier, send, ledger,
     """(result, fallback) for a slice tier (PRESCREENSONNET1). Not "T2": run() exactly as before, fallback None.
     "T2": run() on MODEL_T2; when its send raised `budget_error` (the broker's refusal: nothing was sent) it
     runs ONCE more on MODEL and fallback is the refusal's text (<= 120 chars); any other outcome is final.
-    `files` is the backlog row's "files" list: a changed file outside it turns the verdict into "fix"."""
+    `files` is the backlog row's "files" list: a changed file outside it turns the verdict into "fix", and the
+    model is asked about owned files only when that list cannot decide it."""
+    problems = owned_check(files, diff_stat)
+    texts, ask = (spec_text, report_text, diff_stat, precheck), problems is None
     if model_for(tier) != MODEL_T2:
-        return _tighten(run(spec_text, report_text, diff_stat, precheck, send=send, ledger=ledger), files, diff_stat), None
+        return _tighten(run(*texts, send=send, ledger=ledger, ask_owned=ask), problems), None
     refusals = []
 
     def guarded(req):
@@ -244,8 +253,8 @@ def run_tier(spec_text, report_text, diff_stat, precheck, *, tier, send, ledger,
             refusals.append(str(e)[:120])
             raise
 
-    first = run(spec_text, report_text, diff_stat, precheck, send=guarded, ledger=ledger, model=MODEL_T2)
+    first = run(*texts, send=guarded, ledger=ledger, model=MODEL_T2, ask_owned=ask)
     if not refusals or first != Skipped("send"):
-        return _tighten(first, files, diff_stat), None
-    second = run(spec_text, report_text, diff_stat, precheck, send=send, ledger=ledger)
-    return _tighten(second, files, diff_stat), refusals[0]
+        return _tighten(first, problems), None
+    second = run(*texts, send=send, ledger=ledger, ask_owned=ask)
+    return _tighten(second, problems), refusals[0]

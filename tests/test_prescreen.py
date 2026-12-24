@@ -388,6 +388,49 @@ class OwnedCheckTest(unittest.TestCase):
         for tier in ("T1", "T2"):
             self.assertEqual(self._run(ROW_FILES, "z.py", reply="nope", tier=tier), ps.Skipped("bad_reply"))
 
+    def test_none_diff_stat(self):  # PK2PRUNE1: no public function raises
+        for stat in (None, b"scripts/a.py", 7, ["scripts/a.py"]):
+            with self.subTest(stat=stat):
+                self.assertIsNone(ps.owned_check(ROW_FILES, stat))
+                self.assertEqual(self._run(ROW_FILES, stat), ps.Skipped("input"))
+
+
+class AskOwnedTest(unittest.TestCase):
+    """PK2PRUNE1: the model gets check 3 only when owned_check cannot decide it."""
+
+    def sent(self, files, tier="T1", send=None):
+        send = send or FakeSend(PASS)
+        ps.run_tier("s", "r", "scripts/a.py", "p", tier=tier, send=send, ledger=FakeLedger(), budget_error=Budget,
+                    files=files)
+        return [(r.model, r.system) for r in send.calls]
+
+    def test_owned_files_not_asked(self):
+        self.assertEqual(self.sent(ROW_FILES), [(HAIKU, ps.SYSTEM_NO_OWNED)])
+        self.assertEqual(self.sent(ROW_FILES, "T2"), [(SONNET, ps.SYSTEM_NO_OWNED)])
+        self.assertEqual(self.sent(ROW_FILES, "T2", TierSend(Budget("day cap"))),
+                         [(SONNET, ps.SYSTEM_NO_OWNED), (HAIKU, ps.SYSTEM_NO_OWNED)])
+
+    def test_unusable_row_list_is_still_asked(self):
+        for files in (None, [], ["scripts/a.py", None]):
+            with self.subTest(files=files):
+                self.assertEqual(self.sent(files), [(HAIKU, ps.SYSTEM)])
+                self.assertEqual(self.sent(files, "T2"), [(SONNET, ps.SYSTEM)])
+
+    def test_text_differs_by_check_three_only(self):
+        want = [line.replace("five", "four") for line in ps.SYSTEM.split("\n") if not line.startswith("3. ")]
+        got = ps.SYSTEM_NO_OWNED.split("\n")
+        self.assertEqual(got, want)
+        self.assertEqual(len(got), len(ps.SYSTEM.split("\n")) - 1)
+        self.assertEqual([line[:2] for line in got if line[1:3] == ". "], ["1.", "2.", "4.", "5."])
+        self.assertNotIn("owned", ps.SYSTEM_NO_OWNED)
+        self.assertNotIn("five", ps.SYSTEM_NO_OWNED)
+
+    def test_only_false_leaves_the_check_out(self):
+        for ask in (True, None, 0, ""):
+            with self.subTest(ask=ask):
+                self.assertIs(ps.build("s", "r", "d", "p", ask_owned=ask).system, ps.SYSTEM)
+        self.assertIs(ps.build("s", "r", "d", "p", ask_owned=False).system, ps.SYSTEM_NO_OWNED)
+
 
 class StaticTest(unittest.TestCase):
     def test_no_network_subprocess_or_environment(self):

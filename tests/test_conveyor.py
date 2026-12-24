@@ -15521,9 +15521,11 @@ class TestPrescreenGate(TestReviewAutoFix):
     def screen(self, result):
         from unittest import mock
         self.calls = []
+        self.asked = []
 
-        def run(spec, report, diff_stat, precheck, *, send, ledger):
+        def run(spec, report, diff_stat, precheck, *, send, ledger, ask_owned):
             self.calls.append((spec, diff_stat, callable(send)))
+            self.asked.append(ask_owned)
             ledger.charge("prescreen", 1, 1, 0.25)
             if isinstance(result, Exception):
                 raise result
@@ -15547,6 +15549,7 @@ class TestPrescreenGate(TestReviewAutoFix):
         self.assertIn("scripts/a.py", diff)
         self.assertEqual(diff.count("build/reports/SRC.md"), 1)  # U1RULE2B-PS: the gitignored report is named once
         self.assertTrue(has_send)
+        self.assertEqual(self.asked, [False])  # PK2PRUNE1: the row has a file list, so code decides check 3
         self.assertEqual(self.day(), {"runs": 1, "pass": 1, "usd": 0.25})
         self.assertNotIn("Run:", json.dumps(self.state()["prescreen"]))
         self.finish("CLREV-SRC", "BLOCKED", extra=self.PICK + self.FIX)  # the review still found a MAJOR
