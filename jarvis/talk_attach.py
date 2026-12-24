@@ -14,7 +14,8 @@ from uuid import uuid4
 
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
 _TEXT_KINDS = {"txt", "md", "csv", "json"}
-_OFFICE_PARTS = {"xlsx": "xl/workbook.xml", "docx": "word/document.xml"}
+_OFFICE_PARTS = {"xlsx": "xl/workbook.xml", "docx": "word/document.xml",
+                 "pptx": "ppt/presentation.xml"}
 _MAGIC = {b"\x89PNG\r\n\x1a\n": "png", b"\xff\xd8\xff": "jpg", b"%PDF-": "pdf"}
 _ALLOWED_KINDS = _TEXT_KINDS | _OFFICE_PARTS.keys() | set(_MAGIC.values()) | {"webp"}
 _TRIM = re.compile(r"^[\s.]+|[\s.]+$")

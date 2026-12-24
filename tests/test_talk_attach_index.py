@@ -2,12 +2,14 @@
 
 import ast
 import hashlib
+import io
 import json
 import os
 import random
 import re
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +21,14 @@ TXT = b"hello"
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(16)
 PDF = b"%PDF-1.4\n%%EOF\n"
 REL = re.compile(r"[0-9a-f]{64}\.[a-z]{2,4}")
+
+
+def deck():
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name in ("[Content_Types].xml", "ppt/presentation.xml", "ppt/slides/slide1.xml"):
+            archive.writestr(name, "<x/>")
+    return buffer.getvalue()
 
 
 class Clock:
@@ -84,6 +94,20 @@ class OriginTests(Base):
 
     def test_telegram(self):
         self.check(PDF, "doc.pdf", "telegram", "telegram", "pdf")
+
+    def test_pptx_from_every_origin_survives_a_reload(self):
+        for i, (origin, device) in enumerate((("local", "predator-window"), ("remote", "nitro-window"),
+                                              ("telegram", "telegram"))):
+            with self.subTest(origin=origin):
+                self.idx = AttachIndex(self.store, self.dir / "state" / f"a{i}.jsonl", Clock(), token=Tokens())
+                self.check(deck(), "deck.pptx", origin, device, "pptx")
+                again = AttachIndex(self.store, self.dir / "state" / f"a{i}.jsonl", Clock(), token=Tokens())
+                self.assertEqual(again.pending(device), self.idx.pending(device))
+                self.assertEqual(again.counts()["corrupt"], 0)
+
+    def test_pptm_is_refused_and_leaves_no_line(self):
+        self.assertEqual(self.idx.add(deck(), "deck.pptm", "telegram", "telegram"), Refused("unsupported_extension"))
+        self.assertEqual((self.size(), self.idx.pending("telegram")), (0, ()))
 
     def test_default_secrets_token(self):
         got = AttachIndex(self.store, self.path, Clock()).add(TXT, "a.txt", "local", "pc")

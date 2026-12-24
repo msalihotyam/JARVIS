@@ -12,6 +12,7 @@ PDF = {"file_id": "BQACAgQAAx0", "file_size": 2048, "mime_type": "application/pd
        "file_name": "report.pdf"}
 VOICE = {"file_id": "AwACAgQAAx0", "file_size": 4096, "duration": 12, "mime_type": "audio/ogg"}
 MIB = 1024 * 1024
+PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 
 class TelegramFileTests(unittest.TestCase):
@@ -39,7 +40,7 @@ class TelegramFileTests(unittest.TestCase):
         self.assertEqual(self.plan(VOICE, duration=0).duration, 0)
 
     def test_kind_allowlist(self):
-        expected = {"png", "jpg", "webp", "pdf", "txt", "md", "csv", "json", "xlsx", "docx"}
+        expected = {"png", "jpg", "webp", "pdf", "txt", "md", "csv", "json", "xlsx", "docx", "pptx"}
         self.assertEqual(set(tf.FILE_MIMES.values()), expected)
         self.assertEqual(set(tf.VOICE_MIMES.values()), {"ogg", "opus"})
         for mime, kind in tf.FILE_MIMES.items():
@@ -104,6 +105,29 @@ class TelegramFileTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self.plan(PDF, file_name=name), tf.Refusal.MIME_NAME_MISMATCH)
         self.assertEqual(self.plan(VOICE, file_name="note.opus"), tf.Refusal.MIME_NAME_MISMATCH)
+
+    def test_pptm_refused(self):
+        for name in ("deck.pptm", "deck.PPTM", "deck.pptx.pptm", "deck.potx", "deck.zip", "deck.docx"):
+            with self.subTest(name=name):
+                self.assertEqual(self.plan(PDF, mime_type=PPTX_MIME, file_name=name), tf.Refusal.MIME_NAME_MISMATCH)
+        for mime in ("application/vnd.ms-powerpoint.presentation.macroEnabled.12", "application/vnd.ms-powerpoint",
+                     "application/zip", PPTX_MIME + ".main+xml"):
+            with self.subTest(mime=mime):
+                self.assertEqual(self.plan(PDF, mime_type=mime, file_name="deck.pptx"), tf.Refusal.MIME_NOT_ALLOWED)
+
+    def test_docx_mime_with_a_pptx_name_refused(self):
+        docx = next(mime for mime, kind in tf.FILE_MIMES.items() if kind == "docx")
+        self.assertEqual(self.plan(PDF, mime_type=docx, file_name="deck.pptx"), tf.Refusal.MIME_NAME_MISMATCH)
+
+    def test_pptx_over_the_size_cap_refused(self):
+        self.assertEqual(self.plan(PDF, mime_type=PPTX_MIME, file_name="deck.pptx", file_size=20 * MIB + 1),
+                         tf.Refusal.SIZE_OVER_CAP)
+
+    def test_real_pptx_accepted(self):
+        for name in ("deck.pptx", "Deck.PPTX", None):
+            with self.subTest(name=name):
+                plan = self.plan(PDF, mime_type=PPTX_MIME, file_name=name, file_size=20 * MIB)
+                self.assertEqual((plan.kind, plan.extension, plan.name_hint), ("pptx", ".pptx", name))
 
     def test_bad_file_id_refused(self):
         for file_id in (None, "", "i" * 257, "abc\n", "a\x00b", "a\x1bb", "a\u200bb",

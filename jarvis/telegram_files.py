@@ -31,6 +31,7 @@ FILE_MIMES = {
     "application/json": "json",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
 }
 VOICE_MIMES = {"audio/ogg": "ogg", "audio/opus": "opus"}
 _EXTENSION_KIND = {

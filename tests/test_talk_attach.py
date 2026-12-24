@@ -3,10 +3,11 @@ import stat
 import struct
 import tempfile
 import unittest
+import warnings
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from jarvis.talk_attach import AttachmentRefused, intake_attachment
 
@@ -16,6 +17,28 @@ def office_zip(*names):
     with ZipFile(buffer, "w") as archive:
         for name in names:
             archive.writestr(name, b"")
+    return buffer.getvalue()
+
+
+def deck():
+    """The parts of a one-slide .pptx, in the order PowerPoint's own files keep them."""
+    main = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+    parts = {
+        "[Content_Types].xml": '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                               f'<Override PartName="/ppt/presentation.xml" ContentType="{main}"/></Types>',
+        "_rels/.rels": "<Relationships/>",
+        "ppt/presentation.xml": "<p:presentation/>",
+        "ppt/_rels/presentation.xml.rels": "<Relationships/>",
+        "ppt/slides/slide1.xml": "<p:sld/>",
+        "ppt/slideLayouts/slideLayout1.xml": "<p:sldLayout/>",
+        "ppt/slideMasters/slideMaster1.xml": "<p:sldMaster/>",
+        "ppt/theme/theme1.xml": "<a:theme/>",
+        "docProps/app.xml": "<Properties/>",
+    }
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+        for name, text in parts.items():
+            archive.writestr(name, text)
     return buffer.getvalue()
 
 
@@ -45,6 +68,7 @@ class AttachmentIntakeTests(unittest.TestCase):
             "json": b'{"x": 1}',
             "xlsx": office_zip("[Content_Types].xml", "xl/workbook.xml"),
             "docx": office_zip("[Content_Types].xml", "word/document.xml"),
+            "pptx": deck(),
         }
         for kind, content in formats.items():
             with self.subTest(kind=kind), patch.object(ZipFile, "open", side_effect=AssertionError):
@@ -96,6 +120,41 @@ class AttachmentIntakeTests(unittest.TestCase):
                         nul_part, backslash_part,
                         office_zip("[Content_Types].xml", "word/document.xml", "xl/workbook.xml")):
             self.assert_refused("invalid_content", "file.docx", content)
+
+    def test_pptm_refused(self):
+        for name in ("deck.pptm", "deck.PPTM", "deck.pptx.pptm", "deck.potx", "deck.ppsx", "deck.ppt"):
+            with self.subTest(name=name):
+                self.assert_refused("unsupported_extension", name, deck())
+
+    def test_plain_zip_renamed_pptx_refused(self):
+        types, part = "[Content_Types].xml", "ppt/presentation.xml"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # zipfile warns about the double part written on purpose
+            twice = office_zip(types, part, part)
+        for label, content in (("plain", office_zip("readme.txt")), ("no types", office_zip(part)),
+                               ("no part", office_zip(types, "ppt/slides/slide1.xml")), ("twice", twice),
+                               ("case", office_zip(types, "PPT/presentation.xml")),
+                               ("two kinds", office_zip(types, part, "word/document.xml")),
+                               ("cut", deck()[:-30]), ("not a zip", b"PK\x03\x04truncated")):
+            with self.subTest(label):
+                self.assert_refused("invalid_content", "deck.pptx", content)
+
+    def test_docx_named_pptx_refused(self):
+        self.assert_refused("kind_mismatch", "deck.pptx", office_zip("[Content_Types].xml", "word/document.xml"))
+        self.assert_refused("kind_mismatch", "deck.pptx", office_zip("[Content_Types].xml", "xl/workbook.xml"))
+        self.assert_refused("kind_mismatch", "text.docx", deck())
+
+    def test_pptx_over_the_size_cap_refused(self):
+        content = deck()
+        self.assert_refused("too_large", "deck.pptx", content, max_bytes=len(content) - 1)
+        self.assertEqual(intake_attachment(self.root, "deck.pptx", content, max_bytes=len(content)).kind, "pptx")
+
+    def test_real_pptx_accepted(self):
+        content = deck()
+        record = intake_attachment(self.root, "Sunum Ocak.PPTX", content)
+        self.assertEqual((record.kind, record.bytes), ("pptx", len(content)))
+        self.assertEqual(record.relative_path, f"{sha256(content).hexdigest()}.pptx")
+        self.assertEqual((self.root / record.relative_path).read_bytes(), content)
 
     def test_unsupported_zip_version_is_refused(self):
         content = bytearray(office_zip("[Content_Types].xml", "word/document.xml"))
