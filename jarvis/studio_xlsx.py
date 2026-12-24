@@ -48,23 +48,66 @@ cell's v or f and a cell has at most one f (not_xlsx:cell) (XLSXBOUND1FIX).
 openpyxl then reads, read-only and without macros or external links, a stored zip rebuilt from the
 validated XML parts only. The book has the shape render_xlsx takes; formula cells keep
 their text; a cell type render_xlsx refuses and anything over the caps above is refused, never cut.
+A sheet's relationship is of the worksheet Type (not_xlsx:sheet_type); a number format is at most
+MAX_FORMAT_CODE long and, times the cell formats, within MAX_FORMAT_WORK (too_large:format_code,
+too_large:formats) (XLSXDERIVE1). A date, time or duration cell reads as its ISO 8601 text.
 Reasons: bad_input:data, not_xlsx:<check>, too_large:<cap>, macro, bad_input:<field>, load_failed.
+
+derive_xlsx(data, steps) -> bytes | Refused (XLSXDERIVE1): a changed copy of an untrusted .xlsx, by the
+steps of xlsx_edit. After validate_zip, _editable refuses what openpyxl would drop in silence, and the
+loaded workbook must hold as many cells, rules, names and tables as the file, and each cell value and
+header or footer text as it would be written must be the one of the file (_kept, _header_text), else
+not_editable:lost (XLSXDERIVE1FIX): a number that is not finite, serial 60 as a date, an escaped "_x000D_",
+an ISO date cell (t="d"), a header text outside a section. The same for formulas (XLSXDERIVE1FIX2): the
+text must be equal, a CR refuses, and a shared formula, which openpyxl copies into its other cells,
+takes only the tokens of _span: a defined name in one refuses. openpyxl's warnings quote cells: silenced.
+openpyxl's tokenizer scans the rest of a shared formula at each "[", so before the load a formula is at
+most MAX_FORMULA long (too_large:formula) and all shared ones cost at most MAX_FORMULA_WORK
+(too_large:formulas) (XLSXDERIVE1FIX3).
+After the save the source and the result are read by the same reader (_facts) and compared
+(_untouched): each cell no step names (value with an empty text told apart from none, formula, format;
+a text of only spaces loses its xml:space, so it refuses too),
+the formats of rows and columns, the merged ranges, and each conditional format and validation with its
+ranges in their order; a difference is not_editable:lost (XLSXDERIVE1FIX4), and so are dxfs over
+MAX_DXF_ITEMS, all together, or MAX_DXF_DEPTH, and fonts, fills, borders and cell formats over
+MAX_STYLE_WORK, before any comparison (XLSXDERIVE1FIX9). Before the load the records of the styles
+part are counted, an empty one like a full one: over MAX_CELL_FORMATS, MAX_STYLE_RECORDS or
+MAX_STYLE_ELEMENTS it is too_large:part (XLSXDERIVE1FIX10). not_editable:lost too are the format of a written
+cell, the links (cell, target, place) and the column widths; each number no step names stays the same
+double, also under a date (_same writes the digits openpyxl would cut) (XLSXDERIVE1FIX5).
+Every dxf that an attribute of any part refers to (_looks: a table style, a table and its columns, a
+color filter) is compared like the one of a rule; openpyxl drops a bold, italic or underline that says off
+and an alignment of 0, so a table or table style with one refuses. A cell a step makes gets the whole
+style of its row, else of its column (_inherit), and is compared with it (XLSXDERIVE1RL).
+Dates stay dates. Not kept, and accepted: stored formula results (Excel calculates them on opening),
+the application properties, author stamps (fixed as in render_xlsx), what Excel notes about itself in
+the extension lists of the workbook and the styles, in a header or footer all but one font, size and
+color per section, backupFile, filterPrivacy and updateLinks of the workbook, the format of a blank cell
+hidden in a merged range, a _FilterDatabase name of a sheet with no filter. The creator of the source stays.
+_quiet leaves its warnings filter in place for the process.
+More reasons: not_editable:relation, :part, :content, :names, :lost, :calcPr (no calcPr in the workbook),
+edit_failed, too_large, and those of xlsx_edit.apply_steps.
 """
 
+import bisect
+import collections
 import contextlib
+import copy
 import datetime
 import gc
 import io
 import math
 import os
+import posixpath
 import re
 import struct
 import threading
+import warnings
 import zipfile
 import zlib
 from xml.parsers import expat
 
-from jarvis import studio_deps
+from jarvis import studio_deps, xlsx_edit
 from jarvis.studio_deps import Refused
 
 MAX_SHEETS = 20
@@ -93,6 +136,18 @@ MAX_ELEMENTS_PART = 4 * MAX_TOTAL_CELLS + 2 * MAX_ROWS + 100_000  # c + v/f/is/t
 MAX_DEPTH = 64  # element nesting per part; OOXML parts stay under 20 levels
 MAX_NAMES_PART = 2_000  # distinct raw names (xmlns:p included) and, apart, distinct resolved names per part; parsers cache each one
 MAX_TAG_BYTES = 256 * 1024  # bytes fed past the latest parser event (a tag still buffered): expat builds every attribute of a tag before the handler runs
+MAX_FORMAT_CODE = 255  # characters of one number format, the longest Excel knows
+MAX_FORMAT_WORK = 1_000_000  # longest number format times the xf records of the styles part
+MAX_DXF_ITEMS = 20_000  # elements plus attributes of all dxfs of a file derive_xlsx takes; 500 dxfs with font, number format, fill and border have 18,000
+MAX_DXF_DEPTH = 32  # their nesting, the dxf not counted
+MAX_STYLE_WORK = 500_000  # the same for all fonts, fills, borders and cell formats, each element counted once per level down to it; about 30,000 cell formats as Excel writes them
+MAX_CELL_FORMATS = 65_000  # cell formats (cellXfs) of a file derive_xlsx takes, about Excel's own limit
+MAX_STYLE_RECORDS = 20_000  # records of each other table in _STYLE_TABLES
+MAX_STYLE_ELEMENTS = 400_000  # elements of its whole styles part
+MAX_FORMULA = 8192  # characters of one formula derive_xlsx takes, Excel's limit
+MAX_FORMULA_WORK = 3_000_000  # sum over the shared formulas of a file of (count of "[" + 1) times length; openpyxl's tokenizer is quadratic in "[" and slow on the rest
+MAX_PRINT_TEXT = 2_000  # characters of one print area or print titles name; openpyxl's pattern is quadratic
+MAX_HEADER_TEXT = 255  # characters of one header or footer, Excel's limit; openpyxl's pattern is cubic
 PARSE_CHUNK = 64 * 1024  # bytes per expat Parse call, so MAX_TAG_BYTES is checked while a tag is still buffered
 
 SHEET_KEYS = frozenset({"name", "rows", "header"})
@@ -124,7 +179,48 @@ _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _XML_NS = "http://www.w3.org/XML/1998/namespace"
 _XMLNS_NS = "http://www.w3.org/2000/xmlns/"
 _REL_ID = (_REL_NS, "id")
+_SHEET_REL = _REL_NS + "/worksheet"
+# derive_xlsx: relationship Type -> the only part name openpyxl reads (or rewrites) that kind under
+_ROOT_PARTS = {
+    _REL_NS + "/officeDocument": "xl/workbook.xml",
+    _PKG_REL_NS + "/metadata/core-properties": "docProps/core.xml",
+    _REL_NS + "/extended-properties": "docProps/app.xml",
+    _REL_NS + "/custom-properties": "docProps/custom.xml"}
+_BOOK_PARTS = {
+    _REL_NS + "/styles": "xl/styles.xml",
+    _REL_NS + "/theme": "xl/theme/theme1.xml",
+    _REL_NS + "/sharedStrings": "xl/sharedStrings.xml",
+    _REL_NS + "/calcChain": "xl/calcChain.xml"}  # not rewritten: a cache Excel builds again
+# derive_xlsx: the children of a worksheet and of the workbook that openpyxl writes back; the last
+# four of the workbook hold only what Excel notes about itself
+_KEPT_SHEET = frozenset((_MAIN_NS, name) for name in (
+    "sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetProtection",
+    "autoFilter", "mergeCells", "conditionalFormatting", "dataValidations", "hyperlinks",
+    "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "tableParts"))
+_HEADER = (_MAIN_NS, "headerFooter")
+_HEADERS = frozenset((_MAIN_NS, when + where) for when in ("odd", "even", "first") for where in ("Header", "Footer"))
+_ESCAPED = re.compile("_x([0-9A-Fa-f]{4})_")  # one character in the text of a file
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+# a header text: group 1 is a font, size or color, group 2 the start of a section, else shown as it is
+_HEADER_CODE = re.compile(
+    r"""(&"[^"]*"|&[0-9]+\ ?|&K(?:[0-9A-Fa-f]{6}|[0-9]{2}[+-][0-9]{3}))|&([LCR])|&.|.""", re.DOTALL)
+# a shared formula: the names of functions, and the operands openpyxl moves right or not at all
+_FUNCTION = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*\(")
+_REFERENCE = re.compile(
+    r"(?:(?:'(?:[^']|'')+'|(?:[^'!,:$\s#]+:)?[^'!,:$\s#]+)!)?({0}{1}(?::{0}{1})?|{0}:{0}|{1}:{1})".format(
+        r"\$?[A-Za-z]{1,3}", r"\$?[1-9][0-9]{0,6}"))
+_REFERENCE_END = re.compile(r"(\$?)([A-Za-z]+)(?:(\$?)([0-9]+))?|(\$?)([0-9]+)")
+_STRUCTURED = re.compile(r"[^\W\d][\w.]*\[(?:[^\[\]:!]|\[[^\[\]:!]*\](?::(?=\[))?)*\]|\[[^\[\]:!]*\]")
+_GRID_ROWS, _GRID_COLUMNS = 1048576, 16384
+_KEPT_BOOK = frozenset({"workbookPr", "workbookProtection", "bookViews", "sheets", "definedNames", "calcPr",
+                        "fileVersion", "revisionPtr", "AlternateContent", "extLst"})
 _SHEETS = (_MAIN_NS, "sheets")
+_PRINT_SHEET = r"(?:'(?:[^',]|'')+'|[^'!,:$\s]+)!"
+_PRINT_AREA = re.compile(r"{0}{1}(?:,{0}{1})*".format(
+    _PRINT_SHEET, r"\$[A-Z]{1,3}\$[0-9]{1,7}(?::\$[A-Z]{1,3}\$[0-9]{1,7})?"))
+_PRINT_TITLE = re.compile(r"!\$(?:[0-9]{1,7}:\$[0-9]{1,7}|[A-Z]{1,3}:\$[A-Z]{1,3})(?:,|$)")
+_PRINT_TITLES = re.compile(r"{0}{1}|{0}{2}|{0}{1},{0}{2}|{0}{2},{0}{1}".format(
+    _PRINT_SHEET, r"\$[0-9]{1,7}:\$[0-9]{1,7}", r"\$[A-Z]{1,3}:\$[A-Z]{1,3}"))
 _ROW, _V, _F = (_MAIN_NS, "row"), (_MAIN_NS, "v"), (_MAIN_NS, "f")
 _CELL_REF = re.compile("([A-Z]{1,3})([1-9][0-9]{0,6})")  # A1 reference; the digit limit keeps int() small
 _DIGITS = re.compile("0*([0-9]{1,9})")  # a shared-string index or count; group 1 drops leading zeros, longer ones are not trusted
@@ -266,7 +362,7 @@ def _widths(rows):
     return {c: min(size + WIDTH_MARGIN, MAX_WIDTH) for c, size in longest.items() if size}
 
 
-def _build(snapshot):
+def _workbook(snapshot):
     import openpyxl
     from openpyxl.styles import Font
     from openpyxl.utils import get_column_letter
@@ -296,6 +392,10 @@ def _build(snapshot):
     props.created = FIXED_TIME
     props.modified = FIXED_TIME
     props.lastModifiedBy = None
+    return wb
+
+
+def _build(wb):
     buffer = io.BytesIO()
     wb.save(buffer)
     return _normalise(buffer.getvalue())
@@ -319,6 +419,21 @@ def _remove_new_temp_files(register, known):
             register.remove(path)
 
 
+def _saved(make, failed):
+    """The bytes of the workbook make() returns, or Refused(failed / "too_large")."""
+    with _LOCK:
+        register = _temp_register()
+        known = set(register)
+        try:
+            data = _build(make())
+            return data if len(data) <= MAX_OUTPUT else Refused("too_large")
+        except Exception:
+            pass  # cleaned up below, once the traceback no longer holds the writer
+        gc.collect()  # the failed writer holds its temp file open in a reference cycle
+        _remove_new_temp_files(register, known)
+        return Refused(failed)
+
+
 def render_xlsx(book):
     """Workbook bytes for book, or Refused(reason). Never raises; writes no file."""
     try:
@@ -328,20 +443,7 @@ def render_xlsx(book):
         refused = studio_deps.require("xlsx")
         if refused is not None:
             return refused
-        with _LOCK:
-            register = _temp_register()
-            known = set(register)
-            try:
-                data = _build(snapshot)
-            except Exception:
-                data = None
-            if data is None:
-                gc.collect()  # the failed writer holds its temp file open in a reference cycle
-                _remove_new_temp_files(register, known)
-                return Refused("render_failed")
-        if len(data) > MAX_OUTPUT:
-            return Refused("too_large")
-        return data
+        return _saved(lambda: _workbook(snapshot), "render_failed")
     except Exception:  # any library or unexpected error: typed refusal, nothing partial
         return Refused("render_failed")
 
@@ -649,18 +751,58 @@ def _content_types(xml, names):
     return records
 
 
+def _relations(body):
+    """{Id: attributes} of one .rels part, {} without one."""
+    rels = {}
+
+    def visit(path, name, attrs):
+        # openpyxl takes every direct child of the root as a Relationship, so nothing else may be there
+        if (len(path), name) not in ((0, (_PKG_REL_NS, "Relationships")), (1, (_PKG_REL_NS, "Relationship"))):
+            raise _No("not_xlsx:rels")
+        if path:
+            if not attrs.get("Id") or attrs["Id"] in rels:
+                raise _No("not_xlsx:rels")
+            rels[attrs["Id"]] = attrs
+            if len(rels) > 2 * MAX_MEMBERS:
+                raise _No("too_large:records")
+
+    if body is not None:
+        _gate(body, visit)
+    return rels
+
+
+def _styles(body):
+    """openpyxl matches the number format of every cell format against patterns whose time grows with
+    the square of its length, on each load: the length is capped, and so is longest length times xf
+    count. Every formatCode and every xf counts, wherever it sits."""
+    longest, formats = 0, 0
+
+    def visit(path, name, attrs):
+        nonlocal longest, formats
+        longest = max(longest, len(attrs.get("formatCode", "")))
+        if longest > MAX_FORMAT_CODE:
+            raise _No("too_large:format_code")
+        formats += name[1] == "xf"
+
+    _gate(body, visit)
+    if longest * formats > MAX_FORMAT_WORK:
+        raise _No("too_large:formats")
+
+
 def _sheets(xml, records):
     """Z3: the workbook part's root is the main-namespace workbook with exactly one main-namespace
     sheets element as a direct child (a sheets element of another namespace there refuses, as
     openpyxl reads children by local name; one deeper, as in extLst, is ignored). Every child of
     it is a declaration (openpyxl takes them all), has no child element and is bounded before
     openpyxl sees it; each names by r:id, matched as (namespace, local name), a relationship that is a direct child
-    of the rels root, has a non-empty unique Id and points at a part present in the file."""
+    of the rels root, has a non-empty unique Id and points at a part present in the file. Its Type is
+    exactly the worksheet one: openpyxl follows the drawings and pictures of a chart sheet even in a
+    read-only load, at a cost no other check bounds."""
     pins = [attrs for local, attrs in records
             if local == "Override" and attrs.get("ContentType") in _WORKBOOK_TYPES]
     if len(pins) != 1 or pins[0].get("PartName") != "/xl/workbook.xml" or "xl/workbook.xml" not in xml:
         raise _No("not_xlsx:workbook")
-    seen, found, rels = [], [], {}
+    seen, found = [], []
 
     def workbook(path, name, attrs):
         if not path and name != (_MAIN_NS, "workbook") or len(path) == 1 and name[1] == "sheets" \
@@ -677,22 +819,10 @@ def _sheets(xml, records):
             if len(found) > MAX_SHEETS:
                 raise _No("too_large:sheets")
 
-    def relationship(path, name, attrs):
-        # openpyxl takes every direct child of the root as a Relationship, so nothing else may be there
-        if (len(path), name) not in ((0, (_PKG_REL_NS, "Relationships")), (1, (_PKG_REL_NS, "Relationship"))):
-            raise _No("not_xlsx:rels")
-        if path:
-            if not attrs.get("Id") or attrs["Id"] in rels:
-                raise _No("not_xlsx:rels")
-            rels[attrs["Id"]] = attrs
-            if len(rels) > 2 * MAX_MEMBERS:
-                raise _No("too_large:records")
-
     _gate(xml["xl/workbook.xml"], workbook)
     if len(seen) != 1:
         raise _No("not_xlsx:workbook")
-    if "xl/_rels/workbook.xml.rels" in xml:
-        _gate(xml["xl/_rels/workbook.xml.rels"], relationship)
+    rels = _relations(xml.get("xl/_rels/workbook.xml.rels"))
     parts = []
     for attrs in found:
         rel = rels.get(attrs.get(_REL_ID)) or {}
@@ -700,6 +830,8 @@ def _sheets(xml, records):
         part = target[1:] if target.startswith("/") else "xl/" + target
         if not rel or rel.get("TargetMode") == "External" or part not in xml:
             raise _No("not_xlsx:sheet_target")
+        if rel.get("Type") != _SHEET_REL:
+            raise _No("not_xlsx:sheet_type")
         parts.append(part)
     return parts
 
@@ -867,6 +999,8 @@ def validate_zip(raw):
         strings = _shared_strings(xml, records)
         for part in parts:
             _cells(xml[part], strings)
+        if "xl/styles.xml" in xml:  # the one name openpyxl reads styles from
+            _styles(xml["xl/styles.xml"])
         return manifest
     except _No as no:
         return Refused(no.args[0])
@@ -882,6 +1016,20 @@ def _rebuild(manifest):
             if name.casefold().endswith((".xml", ".rels")):
                 out.writestr(zipfile.ZipInfo(name, date_time=ZIP_TIME), body)
     return buf.getvalue()
+
+
+def _iso(value):
+    """ISO 8601 text of a date cell's value (a day without a time is shown as the day alone); any
+    other value as it is."""
+    if isinstance(value, datetime.datetime):
+        return value.date().isoformat() if value.time() == datetime.time() else value.isoformat()
+    if isinstance(value, (datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, datetime.timedelta):  # a [h]:mm cell
+        minutes, seconds = divmod(abs(value), datetime.timedelta(minutes=1))
+        left = f"{seconds.total_seconds():.6f}".rstrip("0").rstrip(".")
+        return f"{'-' if value < datetime.timedelta() else ''}PT{minutes // 60}H{minutes % 60}M{left}S"
+    return value
 
 
 def _read(wb):
@@ -900,6 +1048,7 @@ def _read(wb):
             cells += len(row)
             if cells > MAX_TOTAL_CELLS:
                 return _bad("too_much")
+            row = [_iso(value) for value in row]
             for value in row:
                 if type(value) is str:
                     if len(value) > MAX_STR:
@@ -907,11 +1056,17 @@ def _read(wb):
                     chars += len(value)
             if chars > MAX_TOTAL_CHARS:
                 return _bad("too_much")
-            rows.append(list(row))
+            rows.append(row)
         out.append({"name": ws.title, "rows": rows})
     book = {"sheets": out}
     snapshot = _validate(book)  # names, cell types, row widths and totals as render_xlsx takes them
     return snapshot if isinstance(snapshot, Refused) else book
+
+
+def _quiet():
+    """openpyxl's warnings quote cell values and places; none may reach stderr or a log. A filter for
+    the process, not catch_warnings, which is not safe with threads."""
+    warnings.filterwarnings("ignore", module=r"openpyxl\.")
 
 
 def load_xlsx(data):
@@ -925,6 +1080,7 @@ def load_xlsx(data):
             return refused
         import openpyxl
 
+        _quiet()
         wb = openpyxl.load_workbook(io.BytesIO(_rebuild(manifest)), read_only=True, keep_vba=False,
                                     keep_links=False, data_only=False)
         try:
@@ -933,3 +1089,834 @@ def load_xlsx(data):
             wb.close()
     except Exception:  # any library or unexpected error
         return Refused("load_failed")
+
+
+_STYLE_TABLES = ("fonts", "fills", "borders", "cellStyleXfs", "cellStyles", "numFmts", "dxfs")
+
+
+def _style_records(body):
+    """derive_xlsx: openpyxl makes objects of up to about 1 KB for each record of a styles table, an empty
+    one too, so they are counted before it loads the file; nothing is kept. openpyxl finds a table by its
+    local name and takes each direct child, so the count does the same; tables of one name count together."""
+    elements, records = 0, dict.fromkeys(_STYLE_TABLES, 0) | {"cellXfs": 0}
+
+    def visit(path, name, attrs):
+        nonlocal elements
+        elements += 1
+        if len(path) == 2 and path[1][1] in records:
+            records[path[1][1]] += 1
+            cap = MAX_CELL_FORMATS if path[1][1] == "cellXfs" else MAX_STYLE_RECORDS
+            if records[path[1][1]] > cap:
+                raise _No("too_large:part")
+        if elements > MAX_STYLE_ELEMENTS:
+            raise _No("too_large:part")
+
+    _gate(body, visit)
+
+
+def _editable(manifest):
+    """derive_xlsx: refuse (raise _No) every file openpyxl would write back with something missing.
+    A closed list, so an unknown thing refuses: each part is reached by a relationship named here,
+    each element of a sheet, a table and the shared strings is one openpyxl keeps. Returns
+    ({sheet name: counts}, file counts) as scanned, which _counted gives again after the load, and
+    ({sheet name: (cells, headers)}, shared strings), which _same compares with the load."""
+    known, area = {"[Content_Types].xml"}, [0]
+
+    def links(owner):
+        folder, name = posixpath.split(owner)
+        rels = posixpath.join(folder, "_rels", name + ".rels")
+        known.add(rels)
+        found = []
+        for attrs in _relations(manifest.get(rels)).values():
+            kind, target, part = attrs.get("Type", ""), attrs.get("Target", ""), None
+            if attrs.get("TargetMode") != "External":
+                if any(word in (kind + target).casefold() for word in _MACRO_WORDS):
+                    raise _No("macro")  # a macro part under an innocent name
+                part = target[1:] if target.startswith("/") else posixpath.normpath(posixpath.join(folder, target))
+                if part not in manifest:
+                    raise _No("not_editable:relation")
+                known.add(part)
+            found.append((kind, part))
+        return found
+
+    def cover(ref):  # openpyxl makes a cell object for each cell of such a range
+        first, colon, end = ref.partition(":")
+        first, end = _coordinate(first), _coordinate(end if colon else first)
+        if first is None or end is None or first[0] > end[0] or first[1] > end[1]:
+            raise _No("not_editable:content")
+        area[0] += (end[0] - first[0] + 1) * (end[1] - first[1] + 1)
+        if area[0] > MAX_TOTAL_CELLS:
+            raise _No("too_large:cells")
+
+    if any(link not in _ROOT_PARTS.items() for link in links("")):
+        raise _No("not_editable:relation")
+    sheets, whole = _book_counts(manifest["xl/workbook.xml"])
+    found = links("xl/workbook.xml")
+    parts = [part for kind, part in found if kind == _SHEET_REL]
+    if any(link[0] != _SHEET_REL and link not in _BOOK_PARTS.items() for link in found) \
+            or len(parts) != len(sheets) or len(set(parts)) != len(parts):
+        raise _No("not_editable:relation")
+    rels = _relations(manifest["xl/_rels/workbook.xml.rels"])
+    counts, held, strings, work = {}, {}, [], 0
+    for name, rel in sheets:
+        target = rels[rel]["Target"]
+        part = target[1:] if target.startswith("/") else posixpath.normpath("xl/" + target)
+        found = links(part)
+        tables = [table for kind, table in found if kind == _REL_NS + "/table" and table]
+        if len(tables) + sum(link == (_REL_NS + "/hyperlink", None) for link in found) != len(found):
+            raise _No("not_editable:relation")
+        counts[name], *held[name] = _sheet_counts(manifest[part], cover)
+        work += sum((cell[1].count("[") + 1) * len(cell[1]) for cell in held[name][0]
+                    if len(cell) == 3 and cell[0] == "shared")
+        if work > MAX_FORMULA_WORK:
+            raise _No("too_large:formulas")
+        if counts[name]["tables"] != len(tables):
+            raise _No("not_editable:relation")
+        for table in tables:
+            if links(table):
+                raise _No("not_editable:relation")
+            _table(manifest[table], cover)
+    if len(counts) != len(sheets):
+        raise _No("not_editable:relation")
+    if "xl/sharedStrings.xml" in known:
+        strings = _strings(manifest["xl/sharedStrings.xml"])
+    if "docProps/custom.xml" in known:
+        whole["properties"] = _properties(manifest["docProps/custom.xml"])
+    if not known.issuperset(manifest):
+        raise _No("not_editable:part")  # a picture, a chart, a comment, a pivot, printer settings ...
+    if "xl/styles.xml" in manifest:  # the one name openpyxl reads styles from
+        _style_records(manifest["xl/styles.xml"])
+    return counts, whole, (held, strings)
+
+
+def _formula_text(buf):
+    """The text of a formula. openpyxl writes a CR in it as it is, and the next reader makes it a LF."""
+    text = "".join(buf)
+    if len(text) > MAX_FORMULA:
+        raise _No("too_large:formula")
+    if "\r" in text:
+        raise _No("not_editable:lost")
+    return text
+
+
+def _table(body, cover):
+    """Refuse a table part that openpyxl would not write back whole."""
+    buf = []
+
+    def visit(path, name, attrs):
+        del buf[:]
+        _plain(name)
+        if not path:
+            cover(attrs.get("ref", ""))
+
+    def close(path, name):
+        _formula_text(buf)
+        del buf[:]  # else the parent's close sees the text of its last child again
+
+    _gate(body, visit, buf, close)
+
+
+def _plain(name):
+    if name[0] != _MAIN_NS or name[1] == "extLst":
+        raise _No("not_editable:content")
+
+
+def _strings(body, shown=lambda text, attrs: text):
+    """The shared strings. openpyxl flattens rich text and drops phonetic text: a string is si/t alone.
+    shown(text, attributes of its element) is the text to give."""
+    buf, found, own = [], [], [{}]
+
+    def visit(path, name, attrs):
+        del buf[:]
+        own[0] = attrs
+        if len(path) > 2 or name != (_MAIN_NS, ("sst", "si", "t")[len(path)]):
+            raise _No("not_editable:content")
+        if len(path) == 1:
+            found.append("")
+
+    def close(path, name):
+        if len(path) == 2:
+            found[-1] += shown("".join(buf), own[0])
+
+    _gate(body, visit, buf, close)
+    return found
+
+
+def _properties(body):
+    """How many custom properties; openpyxl drops one of another type and puts its name in a warning."""
+    count = [0]
+
+    def visit(path, name, attrs):
+        count[0] += len(path) == 1
+        if len(path) == 2 and name[1] not in ("lpwstr", "i4", "r8", "bool", "filetime"):
+            raise _No("not_editable:content")
+
+    _gate(body, visit)
+    return count[0]
+
+
+def _book_counts(body):
+    """([(sheet name, relationship Id)], counts) of the workbook part. A print range openpyxl cannot
+    read is dropped with a warning that quotes it, and its pattern for titles is quadratic: only the
+    plain form, bounded, passes."""
+    buf, sheets, names = [], [], []
+
+    def visit(path, name, attrs):
+        del buf[:]
+        if len(path) == 1 and (name[1] not in _KEPT_BOOK or name[0] != _MAIN_NS
+                               and name[1] not in ("revisionPtr", "AlternateContent")):  # these have their own
+            raise _No("not_editable:content")
+        if len(path) == 2 and path[1] == _SHEETS:
+            sheets.append((attrs.get("name"), attrs.get(_REL_ID)))
+        if len(path) == 2 and path[1] == (_MAIN_NS, "definedNames"):
+            names.append([attrs.get("name", ""), attrs.get("localSheetId"), ""])
+
+    def close(path, name):
+        if len(path) == 2 and path[1] == (_MAIN_NS, "definedNames"):
+            names[-1][2] = _formula_text(buf)
+
+    _gate(body, visit, buf, close)
+    whole = {"names": 0, "areas": 0, "titles": 0, "properties": 0}
+    for name, sheet, text in names:
+        if sheet is not None and not (_DIGITS.fullmatch(sheet) and int(sheet[-9:]) < len(sheets)):
+            raise _No("not_editable:names")
+        if not name.casefold().startswith("_xlnm."):
+            whole["names"] += 1
+        elif sheet is None or len(text) > MAX_PRINT_TEXT:
+            raise _No("not_editable:names")
+        elif name == "_xlnm.Print_Area" and _PRINT_AREA.fullmatch(text):
+            whole["areas"] += 1
+        elif name == "_xlnm.Print_Titles" and _PRINT_TITLES.fullmatch(text):
+            whole["titles"] += 1 + (len(_PRINT_TITLE.findall(text)) > 1)
+        elif name != "_xlnm._FilterDatabase":  # openpyxl writes that one anew from the sheet's filter
+            raise _No("not_editable:names")
+    return sheets, whole
+
+
+def _sheet_counts(body, cover):
+    """What one worksheet part holds that openpyxl could lose in silence: counts, the (t, text) of each
+    cell with a value in file order ((t, text, si) of its f for a formula), and {header or footer element: text}."""
+    buf, data = [], (_MAIN_NS, "sheetData")
+    counts = {"cells": 0, "errors": 0, "rules": 0, "validations": 0, "tables": 0}
+    cell, cells, headers = {}, [], {}
+
+    def visit(path, name, attrs):
+        del buf[:]
+        _plain(name)
+        if len(path) == 1 and name not in _KEPT_SHEET:
+            raise _No("not_editable:content")
+        if len(path) > 1 and path[1] == data:
+            if len(path) > 5 or name[1] not in (("row",), ("c",), ("f", "v", "is"), ("t",))[len(path) - 2] \
+                    or len(path) == 5 and path[4][1] != "is":
+                raise _No("not_editable:content")
+            if len(path) == 3:
+                cover("A1")
+                cell.update(t=attrs.get("t", "n"), full=False, formula=None, v="", inline="", seen=set())
+            elif name == _F:
+                cell.update(full=True, formula=(attrs.get("t"), "", attrs.get("si")))
+            elif len(path) == 4:
+                if name in cell["seen"]:
+                    raise _No("not_editable:content")  # openpyxl reads only the first v or is
+                cell["seen"].add(name)
+                cell["full"] |= name[1] == "is"
+        elif len(path) > 1 and path[1] == _HEADER:
+            if len(path) > 2 or name not in _HEADERS or name[1] in headers:
+                raise _No("not_editable:content")
+        elif name[1] in ("mergeCell", "hyperlink"):
+            cover(attrs.get("ref", ""))
+        for key, local in (("rules", "cfRule"), ("validations", "dataValidation"), ("tables", "tablePart")):
+            counts[key] += name[1] == local
+
+    def close(path, name):
+        if len(path) == 4 and path[1] == data:
+            text = "".join(buf)
+            if name == _F:
+                kind, _, index = cell["formula"]
+                if not text and kind not in ("shared", "dataTable"):
+                    raise _No("not_editable:content")  # openpyxl would write the formula "="
+                cell["formula"] = (kind, _formula_text(buf), index)
+            if name == _V:
+                cell["v"] = text
+                cell["full"] |= bool(text)
+        elif len(path) == 5 and path[1] == data:
+            cell["inline"] += "".join(buf)
+        elif len(path) == 2 and path[1] == _HEADER:
+            headers[name[1]] = "".join(buf)
+            if len(headers[name[1]]) > MAX_HEADER_TEXT:
+                raise _No("not_editable:content")
+        elif name[1] in ("formula", "formula1", "formula2"):  # of a rule or a validation
+            _formula_text(buf)
+        elif len(path) == 3 and path[1] == data:
+            if cell["full"]:
+                cells.append(cell["formula"] or (
+                    cell["t"], cell["inline" if cell["t"] == "inlineStr" else "v"]))
+            counts["cells"] += cell["full"]
+            counts["errors"] += cell["full"] and cell["t"] == "e" and not cell["formula"]
+
+    _gate(body, visit, buf, close)
+    return counts, cells, headers
+
+
+def _counted(wb):
+    """The counts of _editable for the workbook openpyxl has loaded."""
+    counts = {}
+    for ws in wb.worksheets:
+        cells = [cell for cell in ws._cells.values() if cell.value is not None]
+        counts[ws.title] = {
+            "cells": len(cells), "errors": sum(cell.data_type == "e" for cell in cells),
+            "rules": sum(len(ranges.rules) for ranges in ws.conditional_formatting),
+            "validations": len(ws.data_validations.dataValidation), "tables": len(ws.tables)}
+    return counts, {
+        "names": len(wb.defined_names) + sum(len(ws.defined_names) for ws in wb.worksheets),
+        "areas": sum(bool(ws.print_area) for ws in wb.worksheets),
+        "titles": sum(bool(ws.print_title_rows) + bool(ws.print_title_cols) for ws in wb.worksheets),
+        "properties": len(wb.custom_doc_props)}
+
+
+def _decoded(text):
+    """The text a reader shows: each _xHHHH_ is one character, taken once from the left."""
+    return _ESCAPED.sub(lambda found: chr(int(found.group(1), 16)), text)
+
+
+def _header_text(text):
+    """[section letter, shown text] of a header or footer; text before any section is in the center."""
+    sections = [["C", ""]]
+    for code in _HEADER_CODE.finditer(_decoded(text)):
+        if code.group(2):
+            sections.append([code.group(2), ""])
+        elif not code.group(1):
+            sections[-1][1] += code.group()
+    return [section for section in sections if section[1]]
+
+
+def _kept(kind, text, value, epoch):
+    """Whether openpyxl, holding value for a cell of type kind with this text, writes the same value.
+    A closed list: another type is not kept. May raise ValueError or OverflowError for one it cannot write."""
+    from openpyxl.utils.datetime import to_excel
+
+    if kind == "n":
+        if not _NUMBER.fullmatch(text.strip()):
+            return False
+        number = float(text)
+        if isinstance(value, (datetime.date, datetime.time, datetime.timedelta)):
+            return abs(to_excel(value, epoch) - number) < 1e-8  # openpyxl rounds to the millisecond
+        if type(value) not in (int, float):
+            return False
+        return math.isfinite(number) and float(value) == number
+    if kind == "b":
+        return text in ("0", "1") and value is (text == "1")
+    # openpyxl writes a CR as it is, and the next reader makes it a LF
+    return kind in ("s", "str", "inlineStr", "e") and type(value) is str and "\r" not in value \
+        and _decoded(value) == _decoded(text)
+
+
+def _span(text):
+    """The (last row, last column) that the relative references of a shared formula reach, 0 without
+    one, or None for one that openpyxl might copy wrongly. A closed list of tokens: it moves
+    each name shaped like a cell (YTD2020), and drops the sheet of a name and a run of spaces."""
+    from openpyxl.formula.tokenizer import Token, Tokenizer
+
+    formula = Tokenizer("=" + text)
+    if formula.render() != "=" + text:
+        return None
+    rows, columns = [0], [0]
+    for token in formula.items:
+        value = token.value
+        if token.type == Token.FUNC:
+            if value != ")" and not _FUNCTION.fullmatch(value):
+                return None
+        elif token.type == Token.OPERAND and token.subtype == Token.RANGE:
+            reference = _REFERENCE.fullmatch(value)
+            if reference is None:
+                if not _STRUCTURED.fullmatch(value):
+                    return None
+                continue
+            for end in reference.group(1).split(":"):
+                column_fixed, letters, row_fixed, row, only_fixed, only = _REFERENCE_END.fullmatch(end).groups()
+                row, row_fixed = int(row or only or 1), row_fixed or only_fixed or not (row or only)
+                column = _coordinate((letters or "A").upper() + "1")[1]
+                if row > _GRID_ROWS or column > _GRID_COLUMNS:
+                    return None  # a name: no such cell
+                if not row_fixed:
+                    rows.append(row)
+                if letters and not column_fixed:
+                    columns.append(column)
+        elif token.type == Token.OPERAND:
+            if token.subtype == Token.NUMBER and not _NUMBER.fullmatch(value) \
+                    or token.subtype == Token.TEXT and "\n" in value:
+                return None
+    return max(rows), max(columns)
+
+
+def _same_formula(source, cell, masters):
+    """Whether openpyxl writes the formula of the file; masters: {si: (row, column, _span)} so far."""
+    kind, text, index = source
+    if kind == "dataTable":
+        return not text  # openpyxl keeps its attributes only
+    if kind == "array":
+        return cell.value.text == "=" + text
+    if kind != "shared" or index not in masters:
+        if kind == "shared":
+            masters[index] = cell.row, cell.column, _span(text)
+            if masters[index][2] is None:
+                return False
+        return cell.value == "=" + text
+    row, column, (last_row, last_column) = masters[index]  # the gate: a later cell, so never above it
+    return (not last_row or last_row + cell.row - row <= _GRID_ROWS) \
+        and (not last_column or last_column + cell.column - column <= _GRID_COLUMNS)  # left of A: load_failed
+
+
+def _same(wb, held, strings):
+    """Whether each cell value, formula and header and footer text openpyxl would write is the one in the
+    file. The counts of the cells are equal already, and openpyxl holds them in file order. A number gets
+    the text to write: openpyxl cuts it to 16 digits, a date to the millisecond and the sign of -0."""
+    try:
+        for ws in wb.worksheets:
+            cells, headers = held[ws.title]
+            loaded = [cell for cell in ws._cells.values() if cell.value is not None]
+            masters = {}
+            for source, cell in zip(cells, loaded, strict=True):
+                formula = len(source) == 3
+                if formula != (cell.data_type == "f") or formula and not _same_formula(source, cell, masters):
+                    return False
+                if formula:
+                    continue
+                kind, text = source
+                if not _kept(kind, strings[int(text)] if kind == "s" else text, cell.value, wb.epoch):
+                    return False
+                if kind == "n":
+                    number = float(text)
+                    short = "%.16g" % number  # as openpyxl writes it
+                    cell._value = short if repr(float(short)) == repr(number) else repr(number)
+                    cell.data_type = "n"  # a date too: its serial
+            for name, text in headers.items():
+                if _header_text(str(getattr(ws.HeaderFooter, name))) != _header_text(text):
+                    return False
+    except (ValueError, OverflowError):
+        return False
+    return True
+
+
+_STYLE_GROUPS = ("fonts", "fills", "borders", "cellXfs")
+_SIDES = frozenset(("top", "bottom", "left", "right"))
+_FLAGS = frozenset(("b", "i", "strike", "outline", "shadow", "condense", "extend"))  # font elements: bare means on
+_BARE = {**{name: {"val": "1"} for name in _FLAGS}, "u": {"val": "single"}, "gradientFill": {"type": "linear"}}
+_DEFAULTS = frozenset((  # an attribute that says what its absence says; openpyxl adds or drops it
+    ("horizontal", "general"), ("vertical", "bottom"), ("type", "linear"), ("locked", 1.0), ("outline", 1.0),
+    ("aboveAverage", 1.0), ("operator", "between"), ("errorStyle", "stop"), ("imeMode", "noControl")))
+_ZERO_COUNTS = frozenset(("locked", "outline", "theme", "indexed", "val"))  # where 0 is not the default
+
+
+def _shown(text, attrs):
+    """The text of a t or v element. XML lets a reader drop text of only spaces that has no xml:space, and
+    openpyxl leaves that mark out for such a text (also for one of no-break spaces with a space around)."""
+    if attrs.get((_XML_NS, "space")) == "preserve" or text.strip():
+        return text
+    return text.strip(" \t\r\n")
+
+
+def _spelled(key, value):
+    if key == "rgb":
+        return value[-6:].upper()  # the alpha is not used
+    if value in ("true", "false"):
+        return float(value == "true")
+    return float("%.16g" % float(value)) if _NUMBER.fullmatch(value) else value
+
+
+def _attributes(attrs, *skipped):
+    """The unprefixed attributes as a set in one spelling: 1 is true, 11.0 is 11 and a number has the
+    16 digits openpyxl writes (the tint of a border Excel wrote has 17); defaults left out."""
+    found = set()
+    for key, value in attrs.items():
+        if type(key) is not str or key in skipped or value == "none":
+            continue
+        value = _spelled(key, value)
+        if (key, value) not in _DEFAULTS and (value != 0.0 or key in _ZERO_COUNTS):
+            found.add((key, value))
+    return frozenset(found)
+
+
+def _formats(body, known, dxfs=None):
+    """What each style number of a cell means, as (number format, font, fill, border, the alignment and
+    protection, the xf's flags), equal for two parts that number their fonts and fills differently.
+    A font, fill or border is the set of its elements, each with its ancestors, or None when the part has none.
+    known: {part: the same part}, shared by the two workbooks, so equal parts are one object and a large
+    fill is neither built nor compared again for each style or cell that uses it.
+    dxfs, a dict, gets {number: every element of that dxf as (the entry of its parent or None, name,
+    attributes)}, so descendants share their ancestors and no dxf costs depth times attributes. A dxf changes only what it
+    names, so here each attribute counts, one that says off or none too; only the spelling does not.
+    ValueError for dxfs over MAX_DXF_ITEMS, all together, or MAX_DXF_DEPTH. The saved copy has the same limit,
+    and openpyxl writes defaults out, so a source a little under it can refuse too.
+    ValueError also for the other four sections over MAX_STYLE_WORK: there each element keeps its ancestors."""
+    from openpyxl.styles.colors import COLOR_INDEX
+    from openpyxl.styles.numbers import BUILTIN_FORMATS
+
+    codes, palette, stack = {}, [], []
+    groups = {name: [] for name in _STYLE_GROUPS}
+    looks, held = [], [0, 0]  # held: elements plus attributes of all dxfs so far, levels plus attributes of the groups
+
+    def visit(path, name, attrs):
+        if len(path) > 1 and path[1] == (_MAIN_NS, "dxfs"):
+            if len(path) == 2:
+                looks.append(set())
+            held[0] += 1 + len(attrs)
+            if held[0] > MAX_DXF_ITEMS or len(path) - 2 > MAX_DXF_DEPTH:
+                raise ValueError("dxf")
+            attrs = {**_BARE.get(name[1], {}), **attrs}
+            stack[len(path) - 2:] = [(stack[len(path) - 3] if len(path) > 2 else None, name, frozenset(
+                (key, value if key == "formatCode" else _spelled(key, value)) for key, value in attrs.items()))]
+            looks[-1].add(stack[-1])
+            return
+        if len(path) < 2 or name[0] != _MAIN_NS or any(above[1] == "extLst" for above in (*path, name)):
+            return
+        section = path[1][1]
+        if section == "numFmts":
+            codes[int(attrs["numFmtId"])] = attrs["formatCode"]
+        elif section == "colors" and name[1] == "rgbColor":
+            palette.append(attrs["rgb"][-6:].upper())
+        elif section in groups:
+            held[1] += len(path) - 1 + len(attrs)
+            if held[1] > MAX_STYLE_WORK:
+                raise ValueError("styles")
+            if len(path) == 2:
+                groups[section].append((attrs, set()))
+            else:
+                attrs = {**_BARE.get(name[1], {}), **attrs}
+            own = _attributes(attrs)
+            if name[1] in _FLAGS:
+                own -= {("val", 0.0)}
+            stack[len(path) - 2:] = [(name[1], own)]
+            if own and len(path) > 2 or len(path) == 2 and section == "borders":
+                groups[section][-1][1].add(tuple(stack))
+
+    if body is not None:
+        _gate(body, visit)
+    colors = [palette[at] if at < len(palette) else color[-6:] for at, color in enumerate(COLOR_INDEX)]
+
+    def color(pair):  # a file may have its own palette
+        if pair[0] == "indexed" and pair[1] < len(colors):
+            return "rgb", colors[int(pair[1])]
+        return pair
+
+    def one(part):
+        return known.setdefault(part, part)
+
+    parts = {section: [one(frozenset(tuple((name, frozenset(map(color, own))) for name, own in chain[1:])
+                                     or (("whole", chain[0][1]),) for chain in chains))
+                       for _, chains in groups[section]] for section in _STYLE_GROUPS[:3]}
+
+    if dxfs is not None:
+        colored = {None: None}  # of one dxf: each element once, for all its descendants
+
+        def shared(entry):
+            if entry not in colored:
+                colored[entry] = shared(entry[0]), entry[1], frozenset(map(color, entry[2]))
+            return colored[entry]
+
+        looks.reverse()
+        while looks:  # each read form goes as soon as its dxf is converted
+            dxfs[len(dxfs)] = one(frozenset(map(shared, looks.pop())))
+            colored = {None: None}
+
+    def entry(section, index):
+        return parts[section][index] if parts[section] else None
+
+    found = []
+    for attrs, chains in groups["cellXfs"] or [({}, set())]:
+        number, font, fill, border = (int(attrs.get(key, "0")) for key in ("numFmtId", "fontId", "fillId", "borderId"))
+        code = codes.get(number, BUILTIN_FORMATS.get(number, str(number)))
+        found.append((
+            (code, number if number in (14, 22) and number not in codes else None),  # these two follow the locale
+            entry("fonts", font), entry("fills", fill), entry("borders", border),
+            one(frozenset(chain[1:] for chain in chains)),
+            one(_attributes({key: attrs[key] for key in ("quotePrefix", "pivotButton") if key in attrs}))))
+    return found
+
+
+def _areas(text):
+    return tuple(_range(part) for part in text.split())
+
+
+def _range(text):
+    """(first row, first column, last row, last column) of a range of cells."""
+    first, colon, end = text.partition(":")
+    first, end = _coordinate(first), _coordinate(end if colon else first)
+    if first is None or end is None:
+        raise ValueError
+    return first + end
+
+
+def _sheet_facts(body, strings, rels=None, dxfs=None):
+    """What one worksheet part says, without the spelling: {(row, column): (value, style number)} with
+    value None for no value and ("text", "") for an empty text, the style numbers of whole rows and
+    columns, {column: width}, {cell of a merged range: its outer sides}, {ranges: rules}, the validations
+    and {cell: [(target, place)] of its links}; rels: _relations of the part. A link whose range starts
+    in a merged range but not at its first cell raises ValueError: openpyxl drops it."""
+    buf, cell, rule, data = [], {}, {}, (_MAIN_NS, "sheetData")
+    cells, rows, columns, merged, rules, validations, widths, links = {}, {}, {}, {}, {}, [], {}, {}
+    starts, at, own = set(), [0, 0, 0], [{}]  # of the links; the row, the cell's column, the last column of a col
+
+    def visit(path, name, attrs):
+        del buf[:]
+        own[0] = attrs
+        if len(path) == 2 and path[1] == data:
+            at[:2] = int(attrs.get("r", at[0] + 1)), 0
+            if attrs.get("customFormat") in ("1", "true"):
+                rows[at[0]] = int(attrs.get("s", "0"))
+        elif len(path) == 3 and path[1] == data:
+            row, column = _coordinate(attrs["r"]) if "r" in attrs else (at[0], at[1] + 1)
+            if row != at[0] or (row, column) in cells:
+                raise ValueError
+            at[1] = column
+            cell.clear()
+            cell.update(t=attrs.get("t", "n"), s=int(attrs.get("s", "0")))
+        elif len(path) == 4 and path[1] == data:
+            cell[name[1]] = ""
+            if name == _F:
+                cell["f"] = attrs
+        elif name[1] == "col":
+            first, last = int(attrs["min"]), min(int(attrs["max"]), _GRID_COLUMNS)
+            if first <= at[2]:
+                raise ValueError  # in order and apart, so the work is one step for each column
+            at[2] = last
+            style, width = int(attrs.get("style", "0")), float("%.16g" % float(attrs.get("width", "0")))
+            if style:  # 0 says what no style says
+                columns.update(dict.fromkeys(range(first, last + 1), style))
+            if width or "width" in attrs and attrs.get("hidden") not in ("1", "true"):
+                widths.update(dict.fromkeys(range(first, last + 1), width))  # openpyxl drops the 0 of a hidden one
+        elif name[1] == "mergeCell":
+            top, left, bottom, right = _range(attrs["ref"])
+            for row in range(top, bottom + 1):
+                for column in range(left, right + 1):
+                    merged[row, column] = (row, column) == (top, left), frozenset(
+                        side for side, outer in (("top", row == top), ("bottom", row == bottom),
+                                                 ("left", column == left), ("right", column == right)) if outer)
+        elif name[1] == "hyperlink":
+            top, left, bottom, right = _range(attrs["ref"])
+            starts.add((top, left))
+            target = (rels or {})[attrs[_REL_ID]]["Target"] if _REL_ID in attrs else None
+            for row in range(top, bottom + 1):
+                for column in range(left, right + 1):
+                    links.setdefault((row, column), []).append((target, attrs.get("location")))
+        elif name[1] == "conditionalFormatting":
+            rule["of"] = rules.setdefault(_areas(attrs["sqref"]), [])
+        elif name[1] == "cfRule":
+            look = (dxfs or {})[int(attrs["dxfId"])] if "dxfId" in attrs else None
+            rule["of"].append([_attributes(attrs, "dxfId"), look])
+        elif name[1] == "dataValidation":
+            validations.append([_areas(attrs["sqref"]), _attributes(attrs, "sqref")])
+
+    def close(path, name):
+        text = "".join(buf)
+        if len(path) >= 4 and path[1] == data:
+            if name == _F:
+                cell["f"] = cell["f"], text
+            elif name == _V:
+                cell["v"] = _shown(text, own[0])
+            elif len(path) == 5:
+                cell["is"] += _shown(text, own[0])
+            del buf[:]
+        elif len(path) == 3 and path[1] == data:
+            cells[at[0], at[1]] = _fact(cell, strings), cell["s"]
+        elif name[1] == "formula":
+            rule["of"][-1].append(text)
+        elif name[1] in ("formula1", "formula2") and text:
+            validations[-1].append((name[1], text))
+
+    _gate(body, visit, buf, close)
+    if any(start in merged and not merged[start][0] for start in starts):
+        raise ValueError
+    return {"cells": cells, "rows": rows, "columns": columns, "merged": merged, "rules": rules,
+            "validations": validations, "widths": widths, "links": links}
+
+
+def _fact(cell, strings):
+    """(kind, value) of one cell, or None; the stored result of a formula is not compared."""
+    if "f" in cell:
+        attrs, text = cell["f"]
+        kind = attrs.get("t", "normal")
+        if kind == "array":
+            return "array", _range(attrs["ref"]), text
+        if kind == "dataTable":
+            return kind, _attributes(attrs, "ca", "t")
+        return "formula", text
+    kind, text = cell["t"], cell.get("is" if cell["t"] == "inlineStr" else "v")
+    if text is None or not text and kind not in ("str", "inlineStr"):
+        return None
+    if kind in ("s", "str", "inlineStr"):
+        return "text", _decoded(strings[int(text)] if kind == "s" else text)
+    return kind, repr(float(text)) if kind == "n" else text  # repr: the same double, and -0 is not 0
+
+
+def _looks(body, dxfs):
+    """How often each reference of one part to a dxf occurs, as (where it stands, the type and name of its
+    element, what the dxf says or None for a missing one): any attribute whose name ends in dxfId, so
+    no list of places. One in an extension list counts the dxfs of that extension, so it is left out."""
+    found = {}
+
+    def visit(path, name, attrs):
+        for key, value in attrs.items():
+            local = key if type(key) is str else key[1]
+            if local.lower().endswith("dxfid") and not any(above[1] == "extLst" for above in path):
+                look = (*path, name), local, attrs.get("type"), attrs.get("name"), dxfs.get(int(value))
+                found[look] = found.get(look, 0) + 1
+
+    _gate(body, visit)
+    return frozenset(found.items())
+
+
+def _facts(manifest, known):
+    """({sheet name: _sheet_facts}, _formats, the _looks of every part that has some) of a workbook."""
+    rels = _relations(manifest["xl/_rels/workbook.xml.rels"])
+    strings = _strings(manifest["xl/sharedStrings.xml"], _shown) if "xl/sharedStrings.xml" in manifest else []
+    sheets, dxfs = {}, {}
+    formats = _formats(manifest.get("xl/styles.xml"), known, dxfs)
+    for name, rel in _book_counts(manifest["xl/workbook.xml"])[0]:
+        target = rels[rel]["Target"]
+        part = target[1:] if target.startswith("/") else posixpath.normpath("xl/" + target)
+        own = "%s/_rels/%s.rels" % posixpath.split(part)
+        sheets[name] = _sheet_facts(manifest[part], strings, _relations(manifest.get(own)), dxfs)
+    looks = [_looks(body, dxfs) for part, body in manifest.items() if part.casefold().endswith(".xml")]
+    return sheets, formats, collections.Counter(filter(None, looks))  # openpyxl gives the parts new names
+
+
+def _same_format(one, other, seen, place=None):
+    """Whether two entries of _formats look the same; None is a part the source does not have. In a merged
+    range openpyxl moves borders between the cells, so there only the outer sides count, and a cell
+    under the first one (place: is it the first, its outer sides) shows nothing else. seen: the borders
+    compared so far."""
+    first, outer = place = place or (True, _SIDES)
+    if one[3] is not None and one[3] is not other[3]:
+        pair = one[3], other[3], place
+        if pair not in seen:
+            left, right = ({chain for chain in border if chain[0][0] in outer or first and chain[0][0] not in _SIDES}
+                           for border in (one[3], other[3]))
+            seen[pair] = left == right
+        if not seen[pair]:
+            return False
+    return not first or one[0] == other[0] and all(  # _formats has made equal parts one object
+        a is None or a is b for a, b in zip(one[1:3] + one[4:], other[1:3] + other[4:]))
+
+
+def _untouched(before, after, asked, shared):
+    """Whether the saved workbook says of everything no step asked for what the source says: each cell's
+    value and format, the formats of rows and columns, the column widths, the merged ranges, the links, the
+    rules, every dxf that anything refers to, and the validations. A cell a step has written keeps the format
+    it had in the source; one that was not there has the whole format of its row, else of its column.
+    asked and shared: {sheet name: addresses of the steps} and {sheet name: {address: formula}}."""
+    known, seen = {}, {}
+    try:
+        (sheets, formats, looks), (saved, saved_formats, saved_looks) = _facts(before, known), _facts(after, known)
+        if looks != saved_looks:
+            return False
+        for name, source in sheets.items():
+            result = saved[name]
+            if any(source[key] != result[key] for key in ("merged", "rules", "validations", "widths")):
+                return False
+            for address in source["links"].keys() | result["links"].keys():
+                if address not in asked[name] and source["merged"].get(address, (True,))[0] \
+                        and source["links"].get(address) != result["links"].get(address):
+                    return False  # under the first cell of a merged range openpyxl writes none
+            for lines in ("rows", "columns"):
+                one, other = source[lines], result[lines]
+                for line in one.keys() | other.keys():
+                    if not _same_format(formats[one.get(line, 0)], saved_formats[other.get(line, 0)], seen) or (
+                            lines == "rows" and source["columns"] and (line in one) != (line in other)):
+                        return False  # a row's format hides the one of a column
+            for address in source["cells"].keys() | result["cells"].keys():
+                written = address in asked[name]
+                (value, style), (other, other_style) = (
+                    facts["cells"].get(address) or (None, facts["rows"].get(
+                        address[0], facts["columns"].get(address[1], 0))) for facts in (source, result))
+                if value == ("formula", "") and not written:  # a cell of a shared formula, checked by _same
+                    value = "formula", shared[name][address]
+                place = None if written and address not in source["cells"] else source["merged"].get(address)
+                if not written and value != other \
+                        or not _same_format(formats[style], saved_formats[other_style], seen, place):
+                    return False
+    except (_No, ValueError, OverflowError, LookupError, TypeError):  # something this reader does not know
+        return False
+    return True
+
+
+def _asked(wb, before, steps):
+    """{sheet name: the addresses the steps have written}; before: the addresses with a value until then."""
+    asked = {ws.title: {address for address, cell in ws._cells.items() if cell.value is not None}
+             - before.get(ws.title, set()) for ws in wb.worksheets}
+    for step in steps:
+        if step["op"] == "set_cell":
+            asked[step["sheet"]].add(_coordinate(step["cell"]))
+    return asked
+
+
+def _inherit(wb, old, asked):
+    """Gives each new cell with a value the whole style of its row, else of its column, as a spreadsheet
+    program does when one types there. False when that style shows a date and the number is none.
+    old: {sheet name: the addresses that had a cell before the steps}; asked: see _untouched."""
+    last = xlsx_edit.MAX_DATE + xlsx_edit.DAY_END - (xlsx_edit.DATE_SHIFT if wb.epoch.year == 1904 else 0)
+    for ws in wb.worksheets:
+        columns = sorted(ws.column_dimensions.values(), key=lambda line: line.min)
+        for address in asked[ws.title] - old.get(ws.title, set()):
+            cell, row = ws._cells[address], ws.row_dimensions.get(address[0])
+            at = bisect.bisect(columns, address[1], key=lambda line: line.min)
+            line = row if row is not None and row.has_style else columns[at - 1] if at else None
+            if cell.value is None or line is None or line is not row and line.max < address[1]:
+                continue  # an empty cell is not written, so its line shows
+            if type(cell.value) in (int, float) and not xlsx_edit.MIN_DATE <= cell.value <= last \
+                    and xlsx_edit._is_date_format(line.number_format):
+                return False
+            cell._style = copy.copy(line._style)
+    return True
+
+
+def derive_xlsx(data, steps):
+    """The bytes of a changed copy of data (untrusted .xlsx bytes) after the steps of
+    xlsx_edit.apply_steps, or Refused(reason). All or nothing: a refused step gives no bytes. Never
+    raises; data itself stays as it is; writes no file."""
+    try:
+        manifest = validate_zip(data)
+        if isinstance(manifest, Refused):
+            return manifest
+        try:
+            *expected, held = _editable(manifest)
+        except _No as no:
+            return Refused(no.args[0])
+        refused = studio_deps.require("xlsx")
+        if refused is not None:
+            return refused
+        import openpyxl
+
+        _quiet()
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(_rebuild(manifest)), read_only=False, keep_vba=False,
+                                        keep_links=False, data_only=False)
+        except Exception:
+            return Refused("load_failed")
+        if _counted(wb) != tuple(expected) or not _same(wb, *held):
+            return Refused("not_editable:lost")
+        filled = {ws.title: {address for address, cell in ws._cells.items() if cell.value is not None}
+                  for ws in wb.worksheets}
+        shared = {ws.title: {address: cell.value[1:] for address, cell in ws._cells.items()
+                             if cell.data_type == "f" and type(cell.value) is str} for ws in wb.worksheets}
+        old = {ws.title: set(ws._cells) - {
+            (merged.min_row, merged.min_col) for merged in ws.merged_cells.ranges  # openpyxl adds a missing one
+            if not ws._cells[merged.min_row, merged.min_col].has_style} for ws in wb.worksheets}
+        done = xlsx_edit.apply_steps(wb, steps)
+        if not isinstance(done, xlsx_edit.Edited):
+            return Refused(done.reason)
+        if wb.calculation is None:  # nowhere to ask for the calculation below
+            return Refused("not_editable:calcPr")
+        asked = _asked(wb, filled, steps)
+        if not _inherit(wb, old, asked):
+            return Refused(xlsx_edit.OUTSIDE_DATES)
+        wb.template = False  # the copy of a template is a workbook
+        wb.calculation.fullCalcOnLoad = True  # openpyxl stores no formula results
+        out = _saved(lambda: wb, "edit_failed")
+        if isinstance(out, Refused):
+            return out
+        saved = validate_zip(out)
+        if isinstance(saved, Refused):
+            return saved
+        return out if _untouched(manifest, saved, asked, shared) else Refused("not_editable:lost")
+    except Exception:  # any library or unexpected error: typed refusal, nothing partial
+        return Refused("edit_failed")
