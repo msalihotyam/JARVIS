@@ -960,7 +960,7 @@ class WorkRuns:
             if run_id is None:
                 return Refused("not_owned")
             state = next((j.state for j in self._sources.jobs() if j.id == job_id), None)
-            if state != "running" or not _alive(proc):  # the same rule as correction_target
+            if state not in ("running", "stop_failed") or not _alive(proc):  # the same rule as correction_target
                 return Refused("not_running")
             got = work_inbox.append(self._reports, run_id, correction_id, text)
         return None if got is None else Refused(got.reason)

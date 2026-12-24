@@ -1,8 +1,10 @@
 """AC3TARGET1: which running job a text belongs to (pure; one temp dir for the real job sources)."""
 
+import pathlib
 import tempfile
 import unicodedata
 import unittest
+from unittest import mock
 
 from jarvis import job_registry as jr
 from jarvis import job_sources
@@ -138,6 +140,39 @@ class AttachTests(unittest.TestCase):
             self.assertEqual((got.action, {j.id for j in got.jobs}), (Action.ASK, {first, second}))
             sources.end(first, True)
             self.assertEqual([j.id for j in decide(FIX, sources.jobs()).jobs], [second])
+
+    def test_the_run_whose_stop_failed_stores_the_correction(self):
+        class Child:
+            live = True
+
+            def alive(self):
+                return self.live
+
+            def close(self):
+                self.live = False
+        child, answer = Child(), ["no known answer"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            sources = job_sources.make(tmp, clock=lambda: 1000.0)
+            with mock.patch.object(job_sources.WorkRuns, "_stopper", lambda *_a: answer[0]):
+                runs = job_sources.WorkRuns(sources, root, root / "state", "0123456789abcdef", launch=lambda _argv: child,
+                                            available=lambda: True, poll=60)  # the watcher does not look again
+            self.addCleanup(runs.close_all)
+            job_id = runs.start("run-1")
+            self.assertEqual(sources.stop(job_id).state, "stop_failed")
+            got = decide(FIX, sources.jobs())
+            self.assertEqual((got.action, [(j.id, j.state) for j in got.jobs]), (Action.ATTACH, [(job_id, "stop_failed")]))
+            self.assertIsNone(runs.correct(job_id, "c1", got.text))
+            reports = root / "state" / "work_runs"
+            self.assertEqual([(c.id, c.text) for c in work_inbox.read(reports, "run-1")], [("c1", "başlığı kısalt")])
+            child.live = False  # a dead child stays refused in this state too
+            self.assertEqual(runs.correct(job_id, "c2", got.text), job_sources.Refused("not_running"))
+            child.live, answer[0] = True, js.PENDING  # the second stop is taken
+            self.assertEqual(sources.stop(job_id).state, "stopping")
+            self.assertEqual(decide(FIX, sources.jobs()).action, Action.NORMAL)
+            self.assertEqual(runs.correct(job_id, "c2", got.text), job_sources.Refused("not_running"))
+            self.assertEqual(len(work_inbox.read(reports, "run-1")), 1)
+            runs.close_all()
 
 
 if __name__ == "__main__":
