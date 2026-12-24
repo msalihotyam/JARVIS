@@ -2,7 +2,7 @@
 
 import ast
 import copy
-import importlib
+import importlib.util
 import io
 import unittest
 import xml.etree.ElementTree as ET
@@ -160,8 +160,17 @@ class Slide:
         return SimpleNamespace(element=page("notes", self._notes))
 
 
+def presentation(inner):
+    """The element of the presentation part."""
+    return parse(f"<p:presentation {SPACES}>{inner}</p:presentation>")
+
+
+def ids(number):
+    return "<p:sldIdLst>" + '<p:sldId id="256"/>' * number + "</p:sldIdLst>"
+
+
 def deck(*slides):
-    return SimpleNamespace(slides=slides)
+    return SimpleNamespace(element=presentation(ids(len(slides))), slides=slides)
 
 
 class Base(unittest.TestCase):
@@ -186,7 +195,7 @@ class RefusedTests(Base):
     def test_endless_slides_refused(self):
         slide, asked = Slide(), []
         slides = iter(lambda: asked.append(1) or slide, None)
-        self.refused(SimpleNamespace(slides=slides), "too_many_slides")
+        self.refused(SimpleNamespace(element=presentation(ids(3)), slides=slides), "too_many_slides")
         self.assertEqual(len(asked), pptx_read.MAX_SLIDES + 1)
 
     def test_too_much_text_refused(self):
@@ -256,12 +265,91 @@ class RefusedTests(Base):
         self.refused(deck(Slide(group(nested))), "presentation_too_large")
 
     def test_no_presentation_refused(self):
-        for value in (None, 1, True, "deck.pptx", b"PK", [], {}, object(), deck(None), SimpleNamespace(slides=None)):
+        for value in (None, 1, True, "deck.pptx", b"PK", [], {}, object(), deck(None)):
             self.refused(value, "bad_input:presentation")
+        self.refused(SimpleNamespace(slides=()), "bad_input:presentation")
+        self.refused(SimpleNamespace(element=presentation(""), slides=None), "bad_input:presentation")
 
     def test_text_instead_of_slides_refused(self):
         for value in ("", b"", bytearray(), "slides", b"slides"):
-            self.refused(SimpleNamespace(slides=value), "bad_input:presentation")
+            whole = SimpleNamespace(element=presentation(ids(len(value))), slides=value)
+            self.refused(whole, "bad_input:presentation")
+
+    def test_slide_ids_the_library_does_not_look_at_refused(self):
+        """Always with the slides the library gives for it: those of the first p:sldIdLst right inside."""
+        one, two, none = ids(1), ids(2), ids(0)
+        nested = '<p:sldIdLst><p:sldId id="1"><p:sldId id="2"/></p:sldId></p:sldIdLst>'
+        choice = "<mc:AlternateContent><mc:Choice>{}</mc:Choice></mc:AlternateContent>".format
+        cases = {
+            "empty list first": (none + two, 0),
+            "empty list last": (two + none, 2),
+            "two filled lists": (one + two, 1),
+            "same list twice": (one + one, 1),
+            "three lists": (none + none + one, 0),
+            "two empty lists": (none + none, 0),
+            "far apart": (f"{none}<p:sldSz/><!--c--><p:notesSz/>{one}", 0),
+            "in an alternative": (choice(one), 0),
+            "beside an alternative": (one + choice(one), 1),
+            "in an extension": (f"{one}<p:extLst><p:ext>{one}</p:ext></p:extLst>", 1),
+            "in another list": (f"<p:custShowLst>{one}</p:custShowLst>", 0),
+            "list in the list": (f"<p:sldIdLst>{one}</p:sldIdLst>", 0),
+            "id without a list": ('<p:sldId id="1"/>' + one, 1),
+            "id in an id": (nested, 1),
+            "id in an alternative": (f"<p:sldIdLst>{choice('<p:sldId/>')}</p:sldIdLst>", 0),
+            "unknown thing in the list": ("<p:sldIdLst><p:sldId/><p:other/></p:sldIdLst>", 1),
+        }
+        for name, (inner, given) in cases.items():
+            with self.subTest(name=name):
+                whole = SimpleNamespace(element=presentation(inner), slides=[Slide(title("T"))] * given)
+                self.refused(whole, "bad_input:presentation")
+
+    def test_slides_that_do_not_match_the_ids_refused(self):
+        for named, given in ((0, 1), (1, 0), (2, 1), (1, 2)):
+            with self.subTest(named=named, given=given):
+                whole = SimpleNamespace(element=presentation(ids(named)), slides=[Slide(title("T"))] * given)
+                self.refused(whole, "bad_input:presentation")
+
+    def test_presentation_part_of_another_kind_refused(self):
+        slide = Slide(title("T"))
+        for element in (None, "p", slide.element, parse(f"<p:x {SPACES}>{ids(1)}</p:x>"), presentation(ids(1))[0]):
+            self.refused(SimpleNamespace(element=element, slides=[slide]), "bad_input:presentation")
+
+    def test_too_many_slide_ids_refused_before_the_library_builds_the_slides(self):
+        class Whole:
+            element = presentation(ids(pptx_read.MAX_SLIDES + 1))
+            asked = 0
+
+            @property
+            def slides(self):
+                self.asked += 1
+                return [Slide()] * (pptx_read.MAX_SLIDES + 1)
+
+        whole = Whole()
+        self.refused(whole, "too_many_slides")
+        whole.element = presentation(ids(1) + ids(0))
+        self.refused(whole, "bad_input:presentation")
+        with mock.patch.object(pptx_read, "MAX_ELEMENTS", 3):
+            self.refused(whole, "presentation_too_large")
+        self.assertEqual(whole.asked, 0)
+
+    def test_text_cap_counts_what_is_put_between_the_pieces_while_reading(self):
+        run, many = "<a:r><a:t>{}</a:t></a:r>".format, 100
+        pages = {  # each piece takes two characters or more in the line, but only one is its own
+            "space after": shape(f"<a:p>{run('x ') * many}</a:p>"),
+            "space before": shape(f"<a:p>{run(' x') * many}</a:p>"),
+            "breaks": shape(f"<a:p>{(run('x') + '<a:br/>') * many}</a:p>"),
+            "title paragraphs": shape(para("x") * many, place="title"),
+            "cell paragraphs": table([cell(para("x") * many)]),
+            "cells": table([cell(para("x"))] * many),
+            "bars": table([cell(para("|"))] * many),
+            "backslashes": table(*[[cell(para("\\"))]] * many),
+        }
+        for name, shapes in pages.items():
+            with self.subTest(name=name):
+                slide, read = Slide(shapes), mock.Mock(side_effect=pptx_read._raw)
+                with mock.patch.object(pptx_read, "MAX_TOTAL_CHARS", many), mock.patch.object(pptx_read, "_raw", read):
+                    self.refused(deck(slide), "too_many_chars")
+                self.assertLess(read.call_count, 60)
 
     def test_page_of_another_kind_refused(self):
         slide = Slide(title("T"))
@@ -640,7 +728,21 @@ class TextTests(Base):
 
     def test_shape_without_text_and_empty_presentation(self):
         self.assertEqual(self.lines(Slide(f"<p:sp>{named('Sp')}</p:sp>")), ["slide 1, no title"])
-        self.assertEqual(list_slides(deck()), Listed(0, ""))
+        for inner in ("", ids(0), "<!--c--><p:sldSz/>"):
+            self.assertEqual(list_slides(SimpleNamespace(element=presentation(inner), slides=())), Listed(0, ""))
+
+    def test_other_parts_that_name_slides_are_no_second_slide_list(self):
+        """Sections and custom shows, as PowerPoint writes them, name slides that p:sldIdLst has."""
+        section = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+        inner = (
+            '<p:sldMasterIdLst><p:sldMasterId id="1"/></p:sldMasterIdLst><!--c--><p:sldIdLst><!--c-->'
+            '<p:sldId id="256"><p:extLst/></p:sldId></p:sldIdLst><p:sldSz/><p:notesSz/><p:custShowLst>'
+            '<p:custShow name="S" id="0"><p:sldLst><p:sld/></p:sldLst></p:custShow></p:custShowLst>'
+            f'<mc:AlternateContent/><p:extLst><p:ext><s:sectionLst xmlns:s="{section}"><s:section name="A">'
+            '<s:sldIdLst><s:sldId id="256"/></s:sldIdLst></s:section></s:sectionLst></p:ext></p:extLst>'
+        )
+        got = list_slides(SimpleNamespace(element=presentation(inner), slides=[Slide(title("T"))]))
+        self.assertEqual(got, Listed(1, "slide 1: T"))
 
     def test_presentation_is_not_changed(self):
         slide = Slide(title("T"), table([cell(para("a|b"))]), picture())
@@ -692,7 +794,7 @@ class AccountingTests(Base):
         self.assertEqual(self.lines(*ordinary()), ORDINARY)
 
     def test_ordinary_slide_as_the_library_writes_it_has_no_skipped_line(self):
-        """Always the XML the library writes for ORDINARY, copied by hand, and the library too where there is one."""
+        """The XML the library writes for ORDINARY, copied by hand."""
         head = '<p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr>{}</p:nvPr>'
         one = "<p:sp><p:nvSpPr>" + head + "</p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{}</p:txBody></p:sp>"
         text = "<a:p><a:r><a:t>{}</a:t></a:r></a:p>".format
@@ -710,10 +812,14 @@ class AccountingTests(Base):
         first = one.format(mark, text("Değerleme Özeti")), one.format('<p:ph idx="1"/>', points)
         slides = Slide(*first, after=after), Slide(one.format(mark, text("Tablo")), cells, after=after)
         self.assertEqual(self.lines(*slides), ORDINARY)
-        try:  # In-body branch instead of a skip: the runner allows only listed skips.
-            pptx = importlib.import_module("pptx")
-        except ImportError:
-            return
+
+    if importlib.util.find_spec("pptx"):  # no test at all without the library: the runner allows only listed skips
+
+        def test_ordinary_deck_of_the_library_itself_has_no_skipped_line(self):
+            self.assertEqual(list_slides(self.library_deck()), Listed(2, "\n".join(ORDINARY)))
+
+    def library_deck(self):
+        pptx = importlib.import_module("pptx")
         deck = pptx.Presentation()
         first = deck.slides.add_slide(deck.slide_layouts[1])
         first.shapes.title.text = "Değerleme Özeti"
@@ -726,7 +832,7 @@ class AccountingTests(Base):
         file = io.BytesIO()
         deck.save(file)
         file.seek(0)
-        self.assertEqual(self.lines(*pptx.Presentation(file).slides), ORDINARY)
+        return pptx.Presentation(file)
 
     def known(self, tag, value):
         """The lines after the title of a slide with a table and an animation, with value as the text of tag."""
@@ -758,6 +864,54 @@ class AccountingTests(Base):
         for value in (*others, "Değer", "x:y", STYLE):
             with self.subTest(value=value):
                 self.assertEqual(self.known(tag, value), [f"1.2 {LEFT} (1)"])
+
+    def test_id_beside_its_place_is_text(self):
+        """The same id, counted once any step of the way from the page down to it is another one."""
+        look, name = f"<a:tableStyleId>{STYLE}</a:tableStyleId>", "<p:attrName>style.Do.Not.Share</p:attrName>"
+        for put in (look, name):
+            for tag in ("bodyPr", "pPr", "rPr", "tcPr", "tblGrid"):
+                with self.subTest(put=put, tag=tag):
+                    slide = Slide(table([cell(para("a", "<a:pPr/>"))]))
+                    slide.element.find(f".//{{{A}}}{tag}").append(parse(put.replace(">", f" {SPACES}>", 1)))
+                    self.assertEqual(self.lines(slide)[3:], [f"1.2 {LEFT} (1)"])
+        for tag in (f"{{{A}}}tableStyleId", f"{{{P}}}attrName"):
+            for step in range(1, 20):
+                slide = Slide(table([cell(para("a"))]), after=appear("ppt_x"))
+                self.assertNotIn("skipped", "".join(self.lines(slide)))
+                above = {child: node for node in slide.element.iter() for child in node}
+                node = slide.element.find(f".//{tag}")
+                for _ in range(step - 1):
+                    node = above[node]
+                if node not in above:
+                    break
+                between = parse(f"<p:extLst {SPACES}/>")
+                between.append(node)
+                above[node][list(above[node]).index(node)] = between
+                with self.subTest(tag=tag, step=step):
+                    got = list_slides(deck(slide))
+                    self.assertTrue(got == Refused("bad_input:presentation") or "skipped: " in got.text, got)
+            self.assertIn(step, (9, 10))  # so many elements stand on the way
+
+    def test_property_name_is_no_text_wherever_a_time_node_may_stand(self):
+        """Each way the file format allows from the timing down to a property name, and the same way cut short."""
+        change = "<p:set><p:cBhvr>{}<p:attrNameLst><p:attrName>{}</p:attrName></p:attrNameLst></p:cBhvr></p:set>"
+        for way in (
+            "tnLst par cTn childTnLst",
+            "tnLst seq cTn subTnLst",
+            "tnLst excl cTn childTnLst",
+            "bldLst bldP tmplLst tmpl tnLst",
+            "bldLst bldP tmplLst tmpl tnLst par cTn childTnLst",
+            "tnLst video cMediaNode cTn childTnLst",
+            "tnLst audio cMediaNode cTn subTnLst",
+            "tnLst set cBhvr cTn childTnLst",
+        ):
+            for tags, lines in ((way.split(), []), (way.split()[1:], [f"1.1 {LEFT} (1)"])):
+                inner = change.format("<p:cTn/>", "style.visibility")
+                for tag in reversed(tags):
+                    inner = f"<p:{tag}>{inner}</p:{tag}>"
+                with self.subTest(tags=tags):
+                    slide = Slide(after=f"<p:timing>{inner}</p:timing>")
+                    self.assertEqual(self.lines(slide)[1:], lines)
 
     def test_several_property_names_are_each_looked_at(self):
         slide = Slide(after=appear("ppt_x", "ppt_y", "LOST text", "ppt_w", "LOST too"))

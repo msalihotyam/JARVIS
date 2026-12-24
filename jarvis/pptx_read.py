@@ -1,10 +1,13 @@
 """List what a loaded PowerPoint presentation says, as numbered text (slice PPTXREAD1).
 
 Pure: no library import, no file, no network, no log. The caller hands in the loaded presentation; used are
-only presentation.slides and, per slide, .element, .has_notes_slide and .notes_slide.element. Nothing is saved
-here and no text is changed, but the library does more than read: presentation.slides may rename slide parts or
-add an empty slide id list in memory. notes_slide is asked for only where one exists, because the library would
-else make one.
+only presentation.element, presentation.slides and, per slide, .element, .has_notes_slide and
+.notes_slide.element. Nothing is saved here and no text is changed, but the library does more than read:
+presentation.slides may rename slide parts or add an empty slide id list in memory. notes_slide is asked for
+only where one exists, because the library would else make one.
+
+The library takes the slides from the first p:sldIdLst right inside p:presentation and tells nobody of another
+one. A presentation with a slide id at any other place is refused, so that no slide is lost without a word.
 
 Every line has its own number and label in front, and text from the file never starts a line:
   slide 1: Title                       "slide 2, no title" without one; "slide 3 (hidden): ..." when hidden
@@ -21,7 +24,8 @@ Every line has its own number and label in front, and text from the file never s
   1.5 skipped: text in an unexpected place (2)  how many pieces of text on the page no other line shows or
                                        names. Loose text between the parts counts, and so does the text of a
                                        merged-away cell and of a header placeholder. The id of a table style
-                                       and the property names of an animation are no text (see _IDS)
+                                       and the property names of an animation are no text where the
+                                       file format puts them (see _IDS and _WAY)
   1.5 skipped: date, footer or slide number (3)  how many pieces of text these placeholders of the page hold
   1.6 notes: What to say               a skipped thing on the notes page has the label "notes skipped"
 Slides come in the order of the presentation, shapes in the order of the file. White space and line breaks
@@ -39,7 +43,7 @@ from itertools import islice
 
 MAX_SLIDES = 300
 MAX_TOTAL_CHARS = 500_000  # characters of the whole listing, numbers and labels included
-MAX_ELEMENTS = 1_000_000  # XML elements of all slides and notes pages
+MAX_ELEMENTS = 1_000_000  # XML elements of all slides and notes pages, and as many of the presentation part
 MAX_GROUP_DEPTH = 20  # groups inside groups
 
 BAD_PRESENTATION = "bad_input:presentation"
@@ -143,6 +147,34 @@ _IDS = {
         r"|(style|fill|stroke|shadow|skew|extrusion|imageData|3d)(\.[A-Za-z][A-Za-z0-9]{0,29}){1,3}"
     ),
 }
+# The only way from a page down to those elements: what may stand in what. Beside it they are text like any other.
+_TIMES = _tags(_P, "par seq excl")
+_CHANGES = _tags(_P, "anim animClr animEffect animMotion animRot animScale set cmd")
+_PLAYS = _tags(_P, "audio video")
+_WAY = {
+    _P + "sld": _tags(_P, "cSld timing"),
+    _P + "notes": _tags(_P, "cSld"),
+    _P + "cSld": _tags(_P, "spTree"),
+    **dict.fromkeys(_tags(_P, "spTree grpSp"), _tags(_P, "grpSp graphicFrame")),
+    _P + "graphicFrame": _tags(_A, "graphic"),
+    _A + "graphic": _tags(_A, "graphicData"),
+    _A + "graphicData": _tags(_A, "tbl"),
+    _A + "tbl": _tags(_A, "tblPr"),
+    _A + "tblPr": _tags(_A, "tableStyleId"),
+    _P + "timing": _tags(_P, "tnLst bldLst"),
+    _P + "bldLst": _tags(_P, "bldP"),
+    _P + "bldP": _tags(_P, "tmplLst"),
+    _P + "tmplLst": _tags(_P, "tmpl"),
+    _P + "tmpl": _tags(_P, "tnLst"),
+    **dict.fromkeys(_tags(_P, "tnLst childTnLst subTnLst"), _TIMES + _CHANGES + _PLAYS),
+    **dict.fromkeys(_TIMES, _tags(_P, "cTn")),
+    **dict.fromkeys(_PLAYS, _tags(_P, "cMediaNode")),
+    _P + "cMediaNode": _tags(_P, "cTn"),
+    _P + "cTn": _tags(_P, "childTnLst subTnLst"),
+    **dict.fromkeys(_CHANGES, _tags(_P, "cBhvr")),
+    _P + "cBhvr": _tags(_P, "cTn attrNameLst"),
+    _P + "attrNameLst": _tags(_P, "attrName"),
+}
 _SPACES = re.compile("[\\s\x00-\x1f\x7f-\x9f]+")
 
 
@@ -202,6 +234,42 @@ def _inside(node):
     return node if walk is None else walk()
 
 
+class _Budget:
+    """The characters a listing may still take."""
+
+    def __init__(self):
+        self._spent = 0
+
+    def spend(self, number):
+        self._spent += number
+        if self._spent > MAX_TOTAL_CHARS:
+            raise _Stop(TOO_MANY_CHARS)
+
+
+class _Words:
+    """Pieces of text put together the way _clean() writes the whole. Each character is spent as soon as it is
+    sure to be listed: white space between two pieces with the second one, white space at the ends never."""
+
+    def __init__(self, spend):
+        self._spend = spend
+        self._pieces = []
+        self._gap = False
+
+    def add(self, text):
+        text = _SPACES.sub(" ", text)
+        words = text.strip()
+        if words:
+            if self._pieces and (self._gap or text[0] == " "):
+                words = " " + words
+            self._spend(len(words))
+            self._pieces.append(words)
+        if text:
+            self._gap = text[-1] == " "
+
+    def __str__(self):
+        return "".join(self._pieces)
+
+
 class _Page:
     """The title and the (label, text) items of one slide or notes page. An item with label "row" belongs to
     the table before it."""
@@ -212,7 +280,7 @@ class _Page:
         self.items = []
         self._listed = set()  # the a:t elements whose text is in a line, and the bodies counted in _aside
         self._aside = 0  # pieces of text in the date, footer and slide number placeholders
-        self._chars = 0  # of the texts taken so far
+        self._spend = _Budget().spend  # for the texts of this page, so that it is refused while it is read
         self._skipped = set()  # the nodes named in a "skipped" line, each with all that is in it
         tree = self._only(root, _P + "cSld", _P + "spTree")
         if tree is None:
@@ -227,19 +295,19 @@ class _Page:
     def _left_over(self, root):
         """How many pieces of text (text or tail of any node, not only white space) in root no line shows or
         names. It looks at every node and asks no list of known parts, so no text can be lost without
-        a line; only an id (_IDS) is passed over."""
-        left, nodes = 0, [root]
+        a line; only an id (_IDS) at the end of its way (_WAY) from the page is passed over."""
+        left, nodes = 0, [(root, True)]
         while nodes:
-            node = nodes.pop()
+            node, on_way = nodes.pop()
             if node in self._listed or node in self._skipped or _passed(node.tag):
                 continue
             # an entity the parser left as it is has its text only in its own class
             pieces = [_raw(node) if type(node.tag) is str else node.text or ""]
-            if _is_id(node.tag, pieces[0]):
+            if on_way and _is_id(node.tag, pieces[0]):
                 pieces.clear()
             for child in _inside(node):
                 pieces.append(_raw(child, "tail"))
-                nodes.append(child)
+                nodes.append((child, on_way and child.tag in _WAY.get(node.tag, ())))
             left += sum(1 for piece in pieces if _clean(piece))
         return left
 
@@ -336,41 +404,37 @@ class _Page:
             self.title = self._joined(body) or None
             return
         for paragraph in self._children(body):
-            level, text = self._paragraph(paragraph)
+            words = _Words(self._spend)
+            level, text = self._paragraph(paragraph, words), str(words)
             if level not in _LEVELS:
                 raise _Stop(BAD_PRESENTATION)
             if text:
                 self.items.append(("text" if level == "0" else f"text, level {int(level) + 1}", text))
 
-    def _paragraph(self, node):
-        """The level as the file writes it, and the text."""
-        level, parts = "0", []
+    def _paragraph(self, node, words):
+        """Add the text to the words; the level as the file writes it."""
+        level = "0"
         for child in self._children(node):
             if child.tag == _A + "pPr":
                 level = child.get("lvl", "0")
                 continue
             if child.tag == _A + "br":
-                parts.append(" ")
+                words.add(" ")
             for piece in self._children(child):
-                parts.append(self._take(_raw(piece)))
+                words.add(_raw(piece))
                 for inner in _inside(piece):
                     if not _passed(inner.tag):  # the text in it would be lost
                         raise _Stop(BAD_PRESENTATION)
-                    parts.append(self._take(_raw(inner, "tail")))
+                    words.add(_raw(inner, "tail"))
                 self._listed.add(piece)
-        return level, _clean("".join(parts))
-
-    def _take(self, text):
-        """The text of one piece. Refuses a page as soon as its pieces alone are too long for the listing; white
-        space at their ends may fall away later, so it does not count."""
-        text = _SPACES.sub(" ", text)
-        self._chars += len(text.strip())
-        if self._chars > MAX_TOTAL_CHARS:
-            raise _Stop(TOO_MANY_CHARS)
-        return text
+        return level
 
     def _joined(self, body):
-        return " ".join(filter(None, (self._paragraph(paragraph)[1] for paragraph in self._children(body))))
+        words = _Words(self._spend)
+        for paragraph in self._children(body):
+            self._paragraph(paragraph, words)
+            words.add(" ")
+        return str(words)
 
     def _frame(self, node):
         at = len(self.items)  # things skipped in or beside the table come behind it
@@ -384,14 +448,21 @@ class _Page:
         self.items[at:at] = [("table", f"{len(rows)} rows"), *rows]
 
     def _row(self, node):
-        return " | ".join("" if cell is None else self._cell(cell) for cell in self._children(node, gaps=True))
+        cells = []
+        for cell in self._children(node, gaps=True):
+            if cells:
+                self._spend(len(" | "))
+            cells.append("" if cell is None else self._cell(cell))
+        return " | ".join(cells)
 
     def _cell(self, node):
         body = self._only(node, _A + "txBody")
         merged = [self.flag(node, name) for name in ("hMerge", "vMerge")]  # both, so that each unclear one is named
         if body is None or any(merged):
             return ""
-        return self._joined(body).replace("\\", "\\\\").replace("|", "\\|")
+        text = self._joined(body)
+        self._spend(text.count("\\") + text.count("|"))
+        return text.replace("\\", "\\\\").replace("|", "\\|")
 
 
 class _Lines:
@@ -399,12 +470,10 @@ class _Lines:
 
     def __init__(self):
         self.lines = []
-        self._chars = 0
+        self._spend = _Budget().spend
 
     def add(self, line):
-        self._chars += len(line) + 1
-        if self._chars > MAX_TOTAL_CHARS:
-            raise _Stop(TOO_MANY_CHARS)
+        self._spend(len(line) + 1)
         self.lines.append(line)
 
     def page(self, slide, first, items, notes):
@@ -422,24 +491,51 @@ class _Lines:
         return number + 1
 
 
+def _count(root, count, tags=()):
+    """The number of elements read so far with all of root added, and the elements in root with these tags."""
+    found = []
+    for node in root.iter():
+        count += 1
+        if count > MAX_ELEMENTS:
+            raise _Stop(TOO_LARGE)
+        if node.tag in tags:
+            found.append(node)
+    return count, found
+
+
 def _page(element, tag, titles, count):
     """The slide or notes page as a _Page, and the number of elements read so far."""
     if element.tag != _P + tag:
         raise _Stop(BAD_PRESENTATION)
-    for _ in element.iter():
-        count += 1
-        if count > MAX_ELEMENTS:
-            raise _Stop(TOO_LARGE)
+    count, _ = _count(element, count)
     return _Page(element, titles), count
 
 
+def _slide_ids(root):
+    """How many slides the presentation part names. Refuses it when one of them stands where the library does
+    not look (see the top), or when there are too many."""
+    if root.tag != _P + "presentation":
+        raise _Stop(BAD_PRESENTATION)
+    _, found = _count(root, 0, _tags(_P, "sldIdLst sldId"))
+    lists = [part for part in _inside(root) if part.tag == _P + "sldIdLst"]
+    ids = [slide for part in lists for slide in _inside(part) if not _passed(slide.tag)]
+    if len(lists) > 1 or found != lists + ids:
+        raise _Stop(BAD_PRESENTATION)
+    if len(ids) > MAX_SLIDES:
+        raise _Stop(TOO_MANY_SLIDES)
+    return len(ids)
+
+
 def _list(presentation):
+    named = _slide_ids(presentation.element)  # first, because the library builds all slides at once
     slides = presentation.slides
     if isinstance(slides, (str, bytes, bytearray)):  # an empty one would look like an empty deck
         raise _Stop(BAD_PRESENTATION)
     slides = list(islice(slides, MAX_SLIDES + 1))
     if len(slides) > MAX_SLIDES:
         raise _Stop(TOO_MANY_SLIDES)
+    if len(slides) != named:
+        raise _Stop(BAD_PRESENTATION)
     out = _Lines()
     count = 0
     for number, slide in enumerate(slides, 1):
