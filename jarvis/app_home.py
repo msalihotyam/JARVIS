@@ -28,6 +28,9 @@ CAP = 4096  # bytes of a marker read at most
 BOM = b"\xef\xbb\xbf"
 _LOCAL = re.compile(r"[A-Za-z]:\\")  # a drive path; never relative, UNC, device or rooted without a drive
 _LOCAL_DRIVES = (2, 3, 6)  # GetDriveTypeW: removable, fixed, RAM disk; not 4, a drive mapped to a share
+# One colon only (a second one names a stream, or another drive), and no character Windows gives no file.
+_PLAIN = re.compile(r'[A-Za-z]:[\\/][^:<>"|?*\x00-\x1f]*')
+_OWN_DRIVES = (2, 3)  # GetDriveTypeW: removable, fixed
 _NO_FILE = 2  # ERROR_FILE_NOT_FOUND: the folder is there, the name is not; 3 = the folder is not there
 _BUSY = 32  # ERROR_SHARING_VIOLATION
 _NAME_SURROGATE = 0x20000000  # reparse tag bit: the entry stands for another path (symlink, junction)
@@ -174,6 +177,19 @@ def _parse(raw, code):
 def _drive_type(root):
     """Windows' own record of the drive; it does not ask the share behind a mapped drive."""
     return int(ctypes.WinDLL("kernel32").GetDriveTypeW(ctypes.c_wchar_p(root)))
+
+
+def plain_local(text):
+    """Whether text is surely a full path on a drive of this computer; asked before any file access, and
+    itself none. It says what a good path is, not what a bad one is: X:\\folder\\... with either slash, and
+    no part that Windows would change or drop (one with a dot or a blank at its end, so no ".." either).
+    Everything else is False: a share, a device prefix, a stream, a relative path, a mapped drive.
+    A link in the path is not looked at. A system without drive letters has no such path: False."""
+    if os.name != "nt" or type(text) is not str or not _PLAIN.fullmatch(text):
+        return False
+    if any(part.endswith((".", " ")) for part in re.split(r"[\\/]", text)):
+        return False
+    return _drive_type(text[:2] + "\\") in _OWN_DRIVES
 
 
 def _through_link(text):

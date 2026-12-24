@@ -24,7 +24,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import telegram_wire as wire
+from jarvis import app_home, telegram_wire as wire
 
 if os.name == "nt":
     import msvcrt
@@ -233,9 +233,10 @@ class MediaQueue:
         self._broken = None
         with self._lock:
             try:
-                self._path = Path(os.path.abspath(path))  # bound once: a later cwd change moves nothing
-                if os.path.splitdrive(self._path)[0].startswith(("\\\\", "//")):
-                    self._broken = "path"  # a UNC share: never contacted, no lock file opened
+                text = os.path.join(os.getcwd(), path)
+                self._path = Path(os.path.abspath(text))  # bound once: a later cwd change moves nothing
+                if os.name == "nt" and not app_home.plain_local(text):  # the text: abspath drops a ".."
+                    self._broken = "path"  # maybe a share: never contacted, no lock file opened
                     return
                 _checked(self._path)  # before the lock file: a refused path leaves nothing behind
                 self._held = _lock_writer(self._path)  # any OSError (folder missing...) refuses the open

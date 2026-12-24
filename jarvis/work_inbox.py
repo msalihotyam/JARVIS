@@ -22,7 +22,6 @@ TEXT_CAP = 4096  # UTF-8 bytes of one correction
 MAX_CORRECTIONS = 64  # per run, acknowledged ones included
 Refused = jr.Refused
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")  # == job_sources._RUN_ID (pinned by test)
-_DRIVE_ROOT = re.compile(r"[A-Za-z]:[\\/]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")  # all but tab, newline and return
 
 
@@ -49,11 +48,8 @@ def _path(root, run_id):
     root = os.fspath(root)
     if not os.path.isabs(root):
         return Refused("bad root")
-    # By shape, before any call that could reach a share; isabs takes a UNC root, and before 3.13 a drive-less one.
-    if os.name == "nt" and not _DRIVE_ROOT.match(root):
-        return Refused("bad root")
-    # A drive letter can stand for a share too; Windows' own record tells without asking the share.
-    if os.name == "nt" and app_home._drive_type(root[:2] + "\\") not in app_home._LOCAL_DRIVES:
+    # Before any call that could reach a share; isabs takes a UNC root, and before 3.13 a drive-less one.
+    if os.name == "nt" and not app_home.plain_local(root):
         return Refused("bad root")
     # NTFS ignores case: the places of the capitals keep "Abc" and "abc" in two files ("." is in no run id).
     capitals = sum(1 << n for n, char in enumerate(run_id) if char.isupper())

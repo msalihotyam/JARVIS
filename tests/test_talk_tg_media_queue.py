@@ -11,9 +11,11 @@ import threading
 import unittest
 from unittest import mock
 
+from jarvis import app_home
 from jarvis import talk_tg_media_queue as mq
 from jarvis import telegram_wire as wire
 from tests import adversarial
+from tests.test_work_planner import NOT_PLAIN, generated_forms
 
 MODULE = pathlib.Path(mq.__file__)
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -655,6 +657,30 @@ class CrashTest(Base):
             q = mq.MediaQueue("\\\\server\\share\\" + mq.QUEUE_NAME)
         self.assertRefused(q.put(1, doc()), "path")
 
+    @unittest.skipUnless(os.name == "nt", "Windows path rules")
+    def test_no_path_but_a_plain_local_one_reaches_a_file_call(self):  # PK3INTAKE1FIX F1
+        touched = AssertionError("touched")
+
+        def refused(paths, kind):
+            with mock.patch.object(app_home, "_drive_type", return_value=kind), \
+                    mock.patch.object(mq.os, "stat", side_effect=touched), \
+                    mock.patch.object(mq.os, "lstat", side_effect=touched), \
+                    mock.patch.object(mq.os.path, "realpath", side_effect=touched), \
+                    mock.patch.object(mq.os, "open", side_effect=touched), \
+                    mock.patch.object(mq, "_lock_writer", side_effect=touched) as lock:
+                for path in paths:
+                    with self.subTest(path=path, kind=kind):
+                        self.assertRefused(mq.MediaQueue(path).put(1, doc()), "path")
+                lock.assert_not_called()
+
+        refused((*NOT_PLAIN, *generated_forms(), "..\\" + mq.QUEUE_NAME), 3)
+        for kind in (4, 0, 1, 5, 6):
+            refused(("Z:\\" + mq.QUEUE_NAME, pathlib.Path("Z:/talk") / mq.QUEUE_NAME), kind)
+        self.q.close()
+        for kind in (2, 3):
+            with mock.patch.object(app_home, "_drive_type", return_value=kind), mq.MediaQueue(self.path) as q:
+                self.assertRefused(q.get(1), "unknown")  # open and read, with nothing in it
+
     def test_close_error_after_a_durable_write_keeps_the_line_and_refuses(self):
         class Bad(io.FileIO):
             def close(self):
@@ -976,7 +1002,7 @@ class StaticTest(unittest.TestCase):
                 names |= {(node.module or "").split(".")[0]} | {a.name for a in node.names}
         self.assertLessEqual(names, {"__future__", "annotations", "heapq", "json", "os", "re", "stat", "threading",
                                      "dataclasses", "dataclass", "pathlib", "Path", "jarvis", "telegram_wire",
-                                     "msvcrt", "fcntl"})
+                                     "msvcrt", "fcntl", "app_home"})  # app_home: standard library only
         attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         self.assertFalse(attrs & {"environ", "getenv", "system", "popen", "socket", "urlopen"})
 

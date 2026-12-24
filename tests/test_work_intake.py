@@ -23,7 +23,7 @@ from jarvis.work_provider import Refused, slice_steps
 from tests.adversarial import HOSTILE_PATH_PARTS, each
 from tests.test_work_clarify_dialog import REST
 from tests.test_work_plan import example
-from tests.test_work_planner import FakePlanner, covering
+from tests.test_work_planner import NOT_PLAIN, FakePlanner, covering, generated_forms
 
 BOOT = "0123456789abcdef"
 NOW = datetime(2026, 10, 1, 9, tzinfo=timezone.utc)
@@ -293,6 +293,71 @@ class IntakeRefusalTests(IntakeBase):
         self.assertEqual(0, self.asked)
         self.assertIsNone(self.memory.latest_work_run(RUN))
 
+    def refused_untouched(self, command, flag, forms, kind=3):
+        """Each form is a wrong command line, and no file call is made for it: every one is written down."""
+        touched, planner = [], FakePlanner(self.plan())
+
+        def seen(name):
+            def call(path, *_args, **_kwargs):
+                touched.append((name, path))
+                raise OSError(name)
+            return call
+        for form in forms:
+            argv = self.argv(command, plan_hash="0" * 64) if command == "approve" else self.argv(command)
+            argv[argv.index(flag) + 1] = form
+            with self.subTest(form, flag=flag, kind=kind), \
+                    mock.patch.object(app_home, "_drive_type", return_value=kind), \
+                    mock.patch.object(os, "stat", seen("stat")), mock.patch.object(os, "lstat", seen("lstat")), \
+                    mock.patch.object(os.path, "realpath", seen("realpath")), \
+                    mock.patch.object(os.path, "samefile", seen("samefile")), \
+                    mock.patch.object(work_intake, "SQLiteMemoryStore", seen("ledger")), \
+                    mock.patch.object(work_intake, "open", seen("open"), create=True):
+                code = work_intake.main(argv, plan_model=planner)
+            with self.subTest(form, flag=flag, kind=kind):
+                self.assertEqual((2, []), (code, touched))
+            touched.clear()
+        self.assertEqual(0, len(planner.calls))
+        self.assertFalse(self.report_path.exists())
+        self.assertIsNone(self.memory.latest_work_run(RUN))
+
+    def test_no_path_but_a_plain_local_one_reaches_a_file_call(self):
+        forms = NOT_PLAIN + tuple(generated_forms())
+        self.assertGreater(len(set(forms)), 300)
+        for command, flag in (("intake", "--brief"), ("intake", "--db"), ("intake", "--report"),
+                              ("approve", "--db"), ("approve", "--report")):
+            self.refused_untouched(command, flag, forms)
+        self.assertEqual([], [form for form in forms if app_home.plain_local(form)])
+
+    def test_drive_that_is_not_fixed_or_removable_is_refused(self):
+        for kind in (4, 0, 1, 5, 6):  # a share; unknown, no such drive, a CD, a RAM disk
+            for flag in ("--brief", "--db", "--report"):
+                self.refused_untouched("intake", flag, (r"Z:\b.json", "z:/x/b.json", "Z:b.json"), kind)
+
+    def test_relative_name_is_judged_with_the_folder_it_is_in(self):
+        for cwd in (r"\\host\share", r"\\?\C:\x", r"\\.\C:\..\UNC\host\share"):
+            with mock.patch.object(work_intake.os, "getcwd", return_value=cwd):
+                self.refused_untouched("intake", "--brief", ("b.json", r"x\b.json"))
+        self.refused_untouched("intake", "--brief", (r"..\b.json", "../b.json", "./b.json", "x/../b.json"))
+
+    def test_plain_local_answers_true_only_for_a_plain_text(self):
+        good = ("C:\\", "C:/", "c:\\a\\b.json", "C:/a b/.git/b.json", "C:\\a/b\\", "C:\\USERS~1\\\u015eule\\b..c")
+        for kind in (2, 3):
+            with mock.patch.object(app_home, "_drive_type", return_value=kind) as asked:
+                self.assertEqual([], [text for text in good if app_home.plain_local(text) is not True])
+                self.assertEqual({"C:\\", "c:\\"}, {call.args[0] for call in asked.call_args_list})
+
+        class Text(str):
+            pass
+        with mock.patch.object(app_home, "_drive_type", return_value=3):
+            for odd in (None, b"C:\\a", Path("C:\\a"), Text("C:\\a"), 3, ["C:\\a"], ""):
+                with self.subTest(odd=repr(odd)):
+                    self.assertIs(app_home.plain_local(odd), False)
+        # Another system has no kernel32 to ask: the answer is no, not an AttributeError.
+        with mock.patch.object(app_home.os, "name", "posix"), \
+                mock.patch.object(app_home, "_drive_type", side_effect=AssertionError("asked")):
+            answers = [app_home.plain_local(text) for text in good]
+        self.assertEqual([False] * len(good), answers)
+
     def test_unc_brief_refused_before_file_access(self):
         unc = (r"\\host\share\b.json", "//host/share/b.json", r"\/host\share\b.json", r"\\?\UNC\host\share\b.json",
                r"\\.\UNC\host\share\b.json", "//?/UNC/host/share/b.json", r"\??\UNC\host\share\b.json",
@@ -313,11 +378,16 @@ class IntakeRefusalTests(IntakeBase):
         self.assertIsNone(self.memory.latest_work_run(RUN))
 
     def test_local_brief_is_not_taken_for_a_network_one(self):
-        for form in (str(self.brief_path), "\\\\?\\" + str(self.brief_path), "b.json", "NUL", r"\\.\NUL"):
-            with self.subTest(form):
-                self.assertIs(work_intake._on_network(form), False)
+        full = str(self.brief_path)
+        with mock.patch.object(work_intake.os, "getcwd", return_value=str(self.dir)):
+            for form in (full, full.replace("\\", "/"), self.brief_path.name):
+                with self.subTest(form):
+                    pairs = work_intake._pairs(self.argv("intake", brief=form))
+                    self.assertTrue(os.path.samefile(full, pairs["--brief"]))
+                    self.assertTrue(os.path.isabs(pairs["--brief"]))
+        self.refused_untouched("intake", "--brief", ("\\\\?\\" + full, r"\\.\NUL"))
         with mock.patch.object(work_intake.os, "name", "posix"):  # there a backslash is a letter of the name
-            self.assertIs(work_intake._on_network(r"\\host\share\b.json"), False)
+            self.assertIsNotNone(work_intake._pairs(self.argv("intake", brief=r"\\.\NUL")))
 
     def test_brief_swapped_for_device_refused(self):
         good, reads = self.brief_path.read_bytes(), []
@@ -457,14 +527,16 @@ class IntakeTargetTests(IntakeBase):
         for name in (".jarvis", ".git", "data"):
             with self.subTest(name):
                 real = self.protected(name)
-                self.assertRefusedAs(real, self.dir / (name + ".") / "sub")
-                self.assertRefusedAs(real.parent / "new", self.dir / (name + ".") / "new")
-                self.assertRefusedAs(real.parent, str(real.parent) + ".")
+                self.assertNoTarget(self.dir / (name + ".") / "sub")
+                self.assertNoTarget(self.dir / (name + ".") / "new")
+                self.assertNoTarget(str(real.parent) + ".")
+                self.assertRefusedAs(real, real)
 
     def test_trailing_space_alias_of_a_protected_folder(self):
         real = self.protected(".jarvis")
         self.assertNoTarget(str(self.dir) + "\\.jarvis \\sub")  # not found as written, there once joined
-        self.assertRefusedAs(real.parent / "new", str(self.dir) + "\\.jarvis \\new")
+        self.assertNoTarget(str(self.dir) + "\\.jarvis \\new")
+        self.assertRefusedAs(real.parent / "new", real.parent / "new")
 
     def test_stream_alias_of_a_protected_folder(self):
         self.protected(".jarvis")
@@ -513,7 +585,7 @@ class IntakeTargetTests(IntakeBase):
 
     def test_joined_path_is_proved_without_the_colon_rule(self):
         targets = self.second_drive_names()
-        with mock.patch.object(work_intake, "_DRIVE_PATH", re.compile(r"[A-Za-z]:[\\/].*", re.DOTALL)):
+        with mock.patch.object(app_home, "_PLAIN", re.compile(r"[A-Za-z]:[\\/].*", re.DOTALL)):
             for target in targets:
                 with self.subTest(target):
                     self.assertNoTarget(target)
@@ -573,7 +645,24 @@ class IntakeTargetTests(IntakeBase):
     def test_other_spelling_is_stored_as_the_real_folder(self):
         real = self.dir / "Tarif Defteri"
         real.mkdir()
-        self.assertTakenAs(real, str(self.dir / "x" / ".." / "TARIF defteri").replace("\\", "/") + "/")
+        self.assertTakenAs(real, str(self.dir / "TARIF defteri").replace("\\", "/") + "/")
+
+    def test_target_with_a_parent_step_is_refused_unopened(self):
+        with mock.patch("os.path.realpath", side_effect=AssertionError("opened")):
+            for target in (f"{self.dir}\\x\\..\\proj", f"{self.dir}/x/../proj", f"{self.dir}\\..", f"{self.dir}\\.\\proj"):
+                with self.subTest(target):
+                    self.assertIsNone(work_intake._real_target(target))
+
+    def test_target_on_a_mapped_drive_is_refused_unopened(self):
+        with mock.patch.object(app_home, "_drive_type", return_value=4), \
+                mock.patch("os.path.realpath", side_effect=AssertionError("opened")):
+            self.assertIsNone(work_intake._real_target("Z:\\proj"))
+
+    def test_link_that_ends_on_a_mapped_drive_is_refused(self):
+        with mock.patch.object(app_home, "_drive_type", lambda root: 4 if root == "Z:\\" else 3), \
+                mock.patch("os.path.realpath", return_value="Z:\\proj"), \
+                mock.patch("os.path.isdir", return_value=True):
+            self.assertIsNone(work_intake._real_target(self.root))
 
     def test_new_folder_keeps_its_name_in_the_real_parent(self):
         (self.dir / "Kitap").mkdir()

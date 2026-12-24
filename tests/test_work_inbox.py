@@ -12,6 +12,7 @@ from jarvis import app_home
 from jarvis import job_registry as jr
 from jarvis import job_sources, work_inbox
 from jarvis.work_inbox import Correction, Refused, ack, append, read
+from tests.test_work_planner import NOT_PLAIN, generated_forms
 
 RUN = "run-1"
 
@@ -74,10 +75,10 @@ class RefusalTests(InboxCase):
             with self.subTest(root=root):
                 for got in (append(root, RUN, "c1", "t"), read(root, RUN), ack(root, RUN, "c1")):
                     self.assertEqual(got, Refused("bad root"))
-        for root in (None, 5, "C:\\a\x00b" if os.name == "nt" else "/a\x00b"):
+        for root, why in ((None, "io"), (5, "io"), ("C:\\a\x00b", "bad root") if os.name == "nt" else ("/a\x00b", "io")):
             with self.subTest(root=root):
                 for got in (append(root, RUN, "c1", "t"), read(root, RUN), ack(root, RUN, "c1")):
-                    self.assertEqual(got, Refused("io"))
+                    self.assertEqual(got, Refused(why))
 
     def refused_unopened(self, roots):
         """Each root is refused by its shape: nothing is opened, so no share is ever reached."""
@@ -93,13 +94,20 @@ class RefusalTests(InboxCase):
                                "\\\\.\\" + self.root, Path("//host/share/inbox")))
 
     def test_mapped_network_drive_refused(self):
-        for kind in (4, 0, 1, 5):  # a share; unknown, no such drive and a CD are not trusted either
+        for kind in (4, 0, 1, 5, 6):  # a share; unknown, no such drive, a CD and a RAM disk are not trusted either
             with self.subTest(kind=kind), mock.patch.object(app_home, "_drive_type", return_value=kind) as asked:
                 self.refused_unopened(("Z:\\inbox", "z:/inbox", "Z:\\", Path("Z:/inbox")))
                 self.assertEqual({call.args for call in asked.call_args_list}, {("Z:\\",), ("z:\\",)})
-        for kind in (2, 3, 6):
+        for kind in (2, 3):
             with self.subTest(kind=kind), mock.patch.object(app_home, "_drive_type", return_value=kind):
                 self.assertEqual(read(self.root, RUN), ())
+
+    def test_no_root_but_a_plain_local_one_reaches_a_file_call(self):  # PK3INTAKE1FIX F1
+        touched = AssertionError("touched")
+        with mock.patch.object(app_home, "_drive_type", return_value=3), \
+                mock.patch.object(os, "stat", side_effect=touched), mock.patch.object(os, "lstat", side_effect=touched), \
+                mock.patch.object(os.path, "realpath", side_effect=touched):
+            self.refused_unopened((*NOT_PLAIN, *generated_forms(), self.root + ".", self.root + " "))
 
     def test_driveless_root_refused(self):
         roots = ("\\", "/", "\\inbox", "/inbox", Path("/inbox"), "C:", "C:inbox", "1:\\inbox")

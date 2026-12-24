@@ -43,6 +43,36 @@ def covering(*check_ids):
             "slices": [{**base["slices"][0], "check_ids": list(check_ids)}]}
 
 
+NOT_PLAIN = (
+    # the reported four: Windows drops the drive that os.path.abspath keeps
+    "\\\\.\\C:\\..\\UNC\\host\\share\\b.json", "//./C:/../UNC/host/share/b.json", "\\\\.\\C:\\..\\Z:\\b.json",
+    "\\\\.\\C:\\..\\GLOBALROOT\\Device\\Mup\\host\\s\\b.json",
+    # the same class under other names
+    "\\\\?\\C:\\..\\UNC\\host\\share\\b.json", "\\??\\C:\\..\\UNC\\host\\share\\b.json", "\\\\.\\C:\\b.json",
+    "\\\\?\\C:\\b.json", "\\\\.\\UNC\\host\\share\\b.json", "\\\\host\\share\\b.json", "/\\host/share/b.json",
+    "\\\\.\\pipe\\b.json", "\\\\?\\GLOBALROOT\\Device\\Mup\\host\\s\\b.json", "C:\\x\\..\\b.json", "C:\\..\\b.json",
+    # a stream, a second drive, a part Windows would shorten, no drive letter
+    "C:\\x\\b.json:s.json", "C:\\x\\C:\\b.json", "C:\\x.\\b.json", "C:\\x \\b.json", "C:\\.\\b.json", "1:\\b.json",
+    "\u00c7:\\b.json", "C:\\x\\b?.json", "C:\\x\\b\n.json")
+
+
+def generated_forms():
+    """Every prefix form times ".." in each place times both slashes (and the two mixed); sorted, no twins."""
+    prefixes = ("", "\\", "\\\\", "\\\\?\\", "\\\\.\\", "\\??\\", "\\\\?\\UNC\\", "\\\\.\\UNC\\",
+                "\\\\?\\GLOBALROOT\\Device\\Mup\\", "\\\\.\\GLOBALROOT\\Device\\Mup\\")
+    bodies = (("C:", "x", "b.json"), ("Z:", "x", "b.json"), ("host", "share", "b.json"),
+              ("C:", "UNC", "host", "share", "b.json"))
+    forms = set()
+    for prefix in prefixes:
+        for body in bodies:
+            for place in range(len(body)):
+                text = prefix + "\\".join((*body[:place], "..", *body[place:]))
+                head = len(prefix) or 1
+                forms |= {text, text.replace("\\", "/"), text[:head] + text[head:].replace("\\", "/"),
+                          text[:head].replace("\\", "/") + text[head:]}
+    return sorted(forms)
+
+
 class PlannerTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -302,11 +332,41 @@ class PlannerTests(unittest.TestCase):
 
     def test_other_spellings_of_the_checkout_overlap(self):  # V4, V5
         home = self.checkout()
-        for root in (str(home / "jarvis").upper(), str(home / "jarvis").lower(),
-                     str(home / "jarvis") + ".", str(home / "jarvis") + " ",
-                     str(home) + ". \\jarvis"):
+        for root in (str(home / "jarvis").upper(), str(home / "jarvis").lower()):
             with self.subTest(root=root):
                 self.assertRefused(self.overlap(home, root, "memory.py"), "self_target")
+        # Windows drops the end of these names, so they are not plain: refused before the planner is asked
+        for root in (str(home / "jarvis") + ".", str(home / "jarvis") + " ", str(home) + ". \\jarvis"):
+            with self.subTest(root=root):
+                self.assertRefused(self.overlap(home, root, "memory.py"), "root_unresolvable", calls=0)
+
+    def refused_untouched(self, root):
+        """checkout_relation refuses root and asks no file call about it."""
+        touched = AssertionError("touched")
+        with mock.patch.object(os, "stat", side_effect=touched), mock.patch.object(os, "lstat", side_effect=touched), \
+                mock.patch.object(os.path, "realpath", side_effect=touched), \
+                mock.patch("builtins.open", side_effect=touched):
+            with self.assertRaisesRegex(ValueError, "plain path"):
+                work_planner.checkout_relation(root)
+
+    def test_no_root_but_a_plain_local_one_reaches_a_file_call(self):  # PK3INTAKE1FIX F1
+        forms = generated_forms()
+        self.assertGreater(len(forms), 300)
+        with mock.patch.object(app_home, "_drive_type", return_value=3):  # every drive letter a fixed one
+            for root in (*NOT_PLAIN, *forms, "", "x", "\\x", "C:x", None, 5, Path(self.root)):
+                with self.subTest(root=root):
+                    self.refused_untouched(root)
+        for root in NOT_PLAIN[:4]:
+            with self.subTest(root=root):
+                self.assertRefused(self.overlap(self.checkout(), root, "a.py"), "root_unresolvable", calls=0)
+
+    def test_root_on_a_drive_that_is_not_fixed_or_removable_is_refused(self):  # PK3INTAKE1FIX F1
+        for kind in (4, 0, 1, 5, 6):
+            with self.subTest(kind=kind), mock.patch.object(app_home, "_drive_type", return_value=kind):
+                self.refused_untouched("Z:\\proj")
+        for kind in (2, 3):
+            with self.subTest(kind=kind), mock.patch.object(app_home, "_drive_type", return_value=kind):
+                self.assertEqual(work_planner.checkout_relation(self.root), (None, ""))
 
     def test_short_name_of_the_checkout_overlaps(self):  # V6
         home = self.checkout("JARVIS-checkout-long")

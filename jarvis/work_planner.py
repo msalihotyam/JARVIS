@@ -10,7 +10,6 @@ starts a worker or writes into the project.
 
 import json
 import os
-import re
 import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -86,9 +85,9 @@ def checkout_relation(root: str) -> tuple[str | None, str]:
 def _relations(root: str) -> list[tuple[str | None, str]]:
     """Every checkout_relation of root: one "inside" per checkout it is in (a
     target must pass under each prefix), or a single ancestor or None."""
-    # drive paths only: a UNC or device root would reach the network on stat
-    if type(root) is not str or not re.match(r"[A-Za-z]:[\\/]", root) or not os.path.isabs(root):
-        raise ValueError("root is not an absolute drive path")
+    # judged before any file access: a UNC or device root, or a mapped drive, would reach the network on stat
+    if not app_home.plain_local(root):
+        raise ValueError("root is not a plain path on a local drive")
     main = app_home.find(JARVIS_ROOT)
     if type(main) is not app_home.Home:
         raise ValueError("app_home")

@@ -1,4 +1,4 @@
 {"version": 1, "classes": {
-  "tests.test_work_planner.PlannerTests": 6.0,
+  "tests.test_work_planner.PlannerTests": 10.7,
   "tests.test_work_scout.ScoutTests": 2.0
 }}

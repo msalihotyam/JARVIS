@@ -37,9 +37,6 @@ ENDS = GOOD_ENDS + (
 BRIEF_CAP = 64 * 1024  # bytes of brief JSON
 APPROVAL_TTL_S = 86_400  # as long as the core's read-back approval; the plan's own expiry can shorten it
 PLAN_MAX_S = 30 * 86_400  # a plan that lives longer is a wrong answer, not a plan
-# One colon, after the drive letter. A second one names a stream, or a drive that os.path.join would
-# take for the start of the path.
-_DRIVE_PATH = re.compile(r"[A-Za-z]:[\\/][^:]*")
 # A last name Windows gives no new folder. Blank ends are judged on the whole real path.
 _BAD_NAME = re.compile(
     r'[<>"|?*\x00-\x1f\x7f-\x9f]|\.\Z'
@@ -61,7 +58,8 @@ def _utc_now():
 
 
 def _pairs(argv):
-    """{flag: value} when argv is exactly one known flag set with non-empty values, else None."""
+    """{flag: value} when argv is exactly one known flag set with non-empty values, else None.
+    Every path is a full one, and on Windows surely on a local drive: no file is touched before that."""
     if type(argv) is not list or not all(type(a) is str for a in argv):
         return None
     pairs = dict(zip(argv[0::2], argv[1::2]))
@@ -70,34 +68,23 @@ def _pairs(argv):
         return None
     if any(not v or "\x00" in v for v in pairs.values()) or not pairs["--report"].endswith(".json"):
         return None
-    try:  # the report replaces its file, so it may name none that this call reads
-        if "--brief" in pairs and _on_network(pairs["--brief"]):
-            return None  # it cannot be compared with the report without asking the share
+    try:
+        for flag in {"--brief", "--db", "--report"} & set(pairs):
+            pairs[flag] = os.path.join(os.getcwd(), pairs[flag])
+            if os.name == "nt" and not app_home.plain_local(pairs[flag]):
+                return None
+        # the report replaces its file, so it may name none that this call reads
         same = any(_same_file(pairs["--report"], pairs[flag]) for flag in ("--brief", "--db") if flag in pairs)
     except (OSError, ValueError):
         return None
     return None if same else pairs
 
 
-def _on_network(path):
-    """Whether path may lead to a share, told from its name and Windows' own drive record: no file is touched."""
-    if os.name != "nt":
-        return False
-    if path.replace("/", "\\").startswith("\\??\\"):
-        return True  # abspath takes this native prefix for a folder; opening the path does not
-    full = os.path.abspath(path)
-    name = full[4:] if full.startswith(("\\\\?\\", "\\\\.\\")) else full
-    if name[1:3] == ":\\":
-        return app_home._drive_type(name[:3]) not in app_home._LOCAL_DRIVES
-    # What is left is a share, or a lone device name such as \\.\NUL, which _read_brief refuses.
-    return not full.startswith("\\\\.\\") or "\\" in name or ":" in name
-
-
 def _same_file(one, other):
     if os.path.normcase(os.path.realpath(one)) == os.path.normcase(os.path.realpath(other)):
         return True
     try:
-        return os.path.samefile(one, other)  # a name with a device prefix keeps it in its real path
+        return os.path.samefile(one, other)  # one file can have two names (a hard link)
     except OSError:
         return False  # one of them is not there
 
@@ -182,9 +169,9 @@ def _read_brief(path):
 
 def _real_target(text):
     """The one real path of a folder, or of a new folder directly in one that exists; None when there is
-    none. Drive paths only: judging a UNC path would reach the network, and a relative one would land in
-    this process's folder. Windows has many names for one folder, so only this path is judged and used."""
-    if not _DRIVE_PATH.fullmatch(text):
+    none. Plain local paths only: judging a UNC path would reach the network, and a relative one would land
+    in this process's folder. Windows has many names for one folder, so only this path is judged and used."""
+    if not app_home.plain_local(text):
         return None
     try:
         try:
@@ -205,7 +192,7 @@ def _real_target(text):
     except (OSError, ValueError):
         return None
     # no network folder behind a link, no stream name, and no blank end that brief_facts would strip
-    return real if re.fullmatch(r"[A-Za-z]:\\[^:]*", real) and real == real.strip() else None
+    return real if app_home.plain_local(real) and real == real.strip() else None
 
 
 def _planning(core, run_id):
