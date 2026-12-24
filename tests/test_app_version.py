@@ -246,6 +246,46 @@ class ReadCommitTests(Base):
         self.commit_is(A)
 
 
+    def test_ref_changed_during_read_refused(self):
+        self.put(".git/HEAD", MAIN)
+        real = V._read_ref
+        for after in (B + "\n", "broken", None):
+            def moved(common, name, after=after):
+                found = real(common, name)
+                if after is None:
+                    Path(common, "refs/heads/main").unlink(missing_ok=True)
+                else:
+                    self.put(".git/refs/heads/main", after)
+                return found
+
+            with self.subTest(after=after):
+                self.put(".git/refs/heads/main", A + "\n")
+                with mock.patch.object(V, "_read_ref", side_effect=moved):
+                    self.unknown("ref changed")
+        self.put(".git/refs/heads/main", B + "\n")
+        self.commit_is(B)
+
+    def test_neg_file_replaced_or_gone_while_it_is_read_is_refused(self):
+        self.put(".git/HEAD", MAIN)
+        ref = self.put(".git/refs/heads/main", A + "\n")
+        stat_now, seen = os.stat, []
+        for error in (None, FileNotFoundError()):
+            def later(path, *args, error=error, **kw):
+                if os.fspath(path) != str(ref):
+                    return stat_now(path, *args, **kw)
+                seen.append(path)
+                if len(seen) % 2:  # the look before the file is opened
+                    return stat_now(path, *args, **kw)
+                if error:
+                    raise error
+                return stat_now(ref.parent.parent.parent / "HEAD")
+
+            with self.subTest(error=error), mock.patch.object(V.os, "stat", later):
+                self.unknown("file changed")
+        self.assertEqual(len(seen), 4)
+        self.commit_is(A)
+
+
 class RecordTests(Base):
     def body(self, **kw):
         return {"schema": 1, "commit": A, "pid": PID, "create_time": CT, "root": self.root, **kw}
@@ -348,6 +388,29 @@ class RecordTests(Base):
 
         with mock.patch.object(V, "_read", side_effect=swapped):
             self.refused("link")
+
+    def test_link_placed_during_read_refused(self):
+        """The link is there only while the file is opened: both looks at the path find the real folder."""
+        folder = os.path.dirname(self.file)
+        outside, aside = os.path.join(self.tmp, "outside"), os.path.join(self.tmp, "aside")
+        os.makedirs(outside)
+        Path(outside, "running.json").write_text(json.dumps(self.body(commit=B)), encoding="utf-8")
+        self.put("build/app/running.json", json.dumps(self.body()))
+
+        link = os.path.join(self.tmp, "link")
+        self.link(outside, link)
+
+        def through_link(path, mode):
+            os.rename(folder, aside)
+            os.rename(link, folder)
+            src = open(path, mode)
+            os.rename(folder, link)
+            os.rename(aside, folder)
+            return src
+
+        with mock.patch.object(V, "open", through_link, create=True):
+            self.assertEqual(V.read_running(self.root, PID, CT), V.Refused("file changed"))
+        self.assertEqual(V.read_running(self.root, PID, CT), V.Running(A, PID, CT))
 
     def test_neg_tmp_file_that_cannot_be_created_is_a_write_refusal(self):
         with mock.patch.object(V, "open", side_effect=PermissionError(13, self.root), create=True):

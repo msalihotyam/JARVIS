@@ -178,6 +178,33 @@ class FileTests(SwitchCase):
             with self.subTest(name), patch.object(app_switch.os, name, side_effect=PermissionError("private")):
                 self.unchanged(lambda: activate(self.file, C, whole, newer), "not_written")
 
+    def test_non_os_error_from_activation_refused(self):
+        errors = (RuntimeError("private"), ValueError("private"), MemoryError(), RecursionError("private"))
+        self.put(B, A)
+        for name in ("replace", "fsync"):
+            for error in errors:
+                with self.subTest(name, error=type(error)), patch.object(app_switch.os, name, side_effect=error):
+                    self.unchanged(lambda: activate(self.file, C, whole, newer), "not_written")
+                    self.unchanged(lambda: go_back(self.file, whole), "not_written")
+        self.put(A, None, B)
+        with patch.object(app_switch.os, "replace", side_effect=errors[0]):
+            self.unchanged(lambda: release(self.file), "not_written")
+        with patch.object(app_switch, "_locked", side_effect=errors[0]):
+            self.unchanged(lambda: release(self.file), "not_written")
+
+    def test_neg_a_path_object_that_fails_is_a_bad_path(self):
+        class Odd(os.PathLike):
+            def __fspath__(self):
+                raise RuntimeError("private")
+
+        self.every("bad_path", Odd())
+
+    def test_previous_and_held_together_refused(self):
+        raw = json.dumps({"schema": 1, "active": C, "previous": B, "held": A}).encode()
+        self.file.write_bytes(raw)
+        self.every("broken_state")
+        self.assertEqual(self.file.read_bytes(), raw)
+
     def test_neg_a_second_switch_at_the_same_time_is_refused(self):
         self.put(B, A)
         inner = []

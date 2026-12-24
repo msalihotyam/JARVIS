@@ -95,6 +95,16 @@ class PruneTests(StoreCase):
             self.assertEqual(self.prune(1, 0).removed, (self.commits[2], self.commits[3]))
         self.assertEqual(self.listed(), [1, 0])
 
+    def test_active_old_copy_not_reported_removed(self):
+        rest = [self.base / f".old-{self.commits[index]}-00000000" for index in (3, 2, 0)]
+        for folder, index in zip(rest, (3, 2, 0)):  # an earlier prune was cut off, then the commit was copied again
+            shutil.copytree(self.base / self.commits[index], folder)
+        self.assertEqual(self.prune(3, 2), Pruned((self.commits[0],), ()))  # once, when its live copy went too
+        self.assertFalse(any(folder.exists() for folder in rest))
+        self.assertEqual(self.listed(), [3, 2, 1])
+        for index in (3, 2):
+            self.assertEqual(check_copy(self.base, self.commits[index]).commit, self.commits[index])
+
     def test_neg_folder_without_our_valid_manifest_is_never_deleted(self):
         good = json.loads(self.manifest(0).read_text("utf-8"))
         name = next(iter(good["files"]))

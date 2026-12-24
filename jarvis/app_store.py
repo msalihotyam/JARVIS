@@ -55,6 +55,7 @@ class AppCopy:
 
 @dataclass(frozen=True, slots=True)
 class Pruned:
+    #: Commits that no longer have a copy here. The rest of an older copy may go while a new one stays.
     removed: tuple[str, ...]
     #: Commits whose copy should go but stayed: a file in it is open, or it holds files that are not ours.
     stuck: tuple[str, ...]
@@ -162,7 +163,8 @@ def prune(base: str | Path, *, active: str, previous: str | None,
     for name, commit in going:
         try:
             _delete(root, name, commit, allowed)
-            removed.append(commit)
+            if not os.path.lexists(root / commit):  # only a leftover of it went: the copy itself is still here
+                removed.append(commit)
         except (_No, *_FAILURES):
             stuck.append(commit)
     return Pruned(tuple(removed), tuple(stuck))

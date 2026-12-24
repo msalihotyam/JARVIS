@@ -71,6 +71,14 @@ def _dangling(path):
     return False
 
 
+def _still(src, path):
+    """Whether path still names the file that is open as src."""
+    try:
+        return os.path.samestat(os.fstat(src.fileno()), os.stat(path))
+    except OSError:  # gone meanwhile: not the same as never there
+        return False
+
+
 def _read(path, cap):
     """The bytes of a regular file, None when there is none, Refused for everything else."""
     try:
@@ -78,6 +86,8 @@ def _read(path, cap):
             return Refused("not a file")
         with open(path, "rb") as src:
             raw = src.read(cap + 1)
+            if not _still(src, path):  # a link that came and went, or another file put in its place
+                return Refused("file changed")
     except FileNotFoundError:
         return Refused("dangling link") if _dangling(path) else None
     except (OSError, ValueError) as exc:
@@ -150,6 +160,8 @@ def _read_commit(checkout):
         if common is None:
             return Refused("commondir")
     found = _read_ref(common, ref.group(1))
+    if type(found) is Commit and _read_ref(common, ref.group(1)) != found:  # a commit or a pack meanwhile
+        return Refused("ref changed")
     if type(found) is Commit and _read(os.path.join(git, "HEAD"), CAP) != head:  # another branch meanwhile
         return Refused("HEAD changed")
     return found

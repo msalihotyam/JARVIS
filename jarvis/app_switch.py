@@ -165,7 +165,9 @@ def _place(file: object) -> Path:
         if not path.parent.is_dir():
             raise _No("no_folder")
         return path
-    except (TypeError, ValueError, OSError):
+    except _No:
+        raise
+    except Exception:  # a path object is the caller's code: it may raise anything
         raise _No("bad_path") from None
 
 
@@ -211,6 +213,8 @@ def _state(body: object) -> State | None:
     named = [one for one in commits if one is not None]
     if commits[0] is None or len(set(named)) != len(named):
         return None
+    if commits[1] is not None and commits[2] is not None:  # going back sets held and empties previous
+        return None
     return State(*cast("list[str | None]", commits))
 
 
@@ -226,7 +230,9 @@ def _switch(file: object, change: Callable[[State], tuple[State, str | None]]) -
             if new != old:
                 _write(path, new)
             return new, note
-    except OSError:
+    except _No:
+        raise
+    except Exception:  # not only OSError: every failure here is an answer, and the old state stays
         raise _No("not_written") from None
 
 
