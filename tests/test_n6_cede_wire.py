@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import sys
+import unittest
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -987,3 +990,112 @@ class WireCleanTests(Wire, tc.Base):
         with mock.patch.object(self.c, "remove_worktree", return_value=None) as removed:
             self.assertIsNone(self.c.remove_or_cede("A", {"cleanup": {}}, {}, {}))
         self.assertEqual((removed.call_count, self.turns()), (1, []))
+
+    def fail_once(self, on):
+        """git `on` fails one time (rc 128), then git answers again."""
+        real, left = self.run_git, [1]
+
+        def cmd(args, **kw):
+            plain = ["git", *args[len(conveyor.GIT_PIN):]] if args[:len(conveyor.GIT_PIN)] == conveyor.GIT_PIN else args
+            if left and plain[:len(on)] == on:
+                left.pop()
+                return 128, "injected"
+            return real(args, **kw)
+        self.c.cmd = cmd
+        return left
+
+    def branch_only(self):
+        """The first attempt removes the folder and then fails on the branch: what the lane keeps."""
+        left = self.fail_once(["git", "symbolic-ref"])
+        self.run_cleanup()
+        if left:  # N6 lets a lane that ended just now wait
+            self.later()
+        self.assertEqual(left, [])
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(self.lanes()["A"]["cleanup"]["branch"], "lane-a")
+        self.assertIn("lane-a", self.g("branch", "--list", "lane-a"))
+
+    def later(self):
+        self.t += conveyor.CLEANUP_RETRY_S + 1
+        self.c.pass_once()
+
+    def finishes(self):
+        self.branch_only()
+        self.later()
+        self.assertEqual(self.g("branch", "--list", "lane-a"), "")
+        left = self.lanes()["A"]["cleanup"]
+        self.assertEqual({k: left.get(k) for k in ("branch", "step", "reason", "retry_ts")},
+                         dict.fromkeys(("branch", "step", "reason", "retry_ts")))
+        self.assertEqual((len(self.ev("worktree_removed")), len(self.ev("branch_deleted"))), (1, 1))
+
+    def test_branch_only_retry_finishes_without_a_record(self):
+        self.finishes()
+
+    def test_branch_only_retry_finishes_with_a_record(self):
+        self.sign(*WIRED)
+        self.finishes()
+
+    def test_neg_branch_only_retry_keeps_a_branch_that_is_not_on_main(self):
+        self.sign(*WIRED)
+        self.branch_only()
+        tip = self.g("commit-tree", "-p", "lane-a", "-m", "late work", self.g("write-tree").strip()).strip()
+        self.g("update-ref", "refs/heads/lane-a", tip)
+        self.later()
+        self.assertEqual(self.g("rev-parse", "lane-a").strip(), tip)
+        self.assertIn("not provably on main", self.lanes()["A"]["cleanup"]["reason"])
+
+    def test_neg_a_folder_that_is_not_surely_gone_is_n6s(self):
+        """Only FileNotFoundError says gone: a folder nobody can read stays N6's question."""
+        self.sign(*WIRED)
+        self.g("worktree", "remove", str(self.wt))
+        real = os.lstat
+        for error in (PermissionError, NotADirectoryError, OSError, ValueError):
+            def lstat(p, *a, _error=error, **kw):
+                if os.path.normcase(str(p)) == os.path.normcase(str(self.wt)):
+                    raise _error("no answer")
+                return real(p, *a, **kw)
+            ln = {"cleanup": {"branch": "lane-a", "ts": error.__name__}, "worktree": str(self.wt)}
+            with self.subTest(error=error.__name__), mock.patch.object(conveyor.os, "lstat", lstat), \
+                    mock.patch.object(self.c, "remove_worktree", return_value=None) as removed:
+                self.assertIn("N6 did not remove the worktree", self.c.remove_or_cede("A", ln, None, {}) or "")
+                self.assertEqual(removed.call_count, 0)
+
+    def dangle(self):
+        """A link whose target is gone stands where the worktree was."""
+        import _winapi
+        self.sign(*WIRED)
+        self.g("worktree", "remove", str(self.wt))
+        target = self.root / "target"
+        target.mkdir()
+        _winapi.CreateJunction(str(target), str(self.wt))
+        target.rmdir()
+
+    def test_neg_a_path_no_system_call_takes_ends_no_pass(self):
+        """A NUL in the kept path: a reason or a removal, never an error that stops the cleanup of all lanes."""
+        ln = {"cleanup": {"branch": "lane-a"}, "worktree": str(self.wt) + "\0x"}
+        with mock.patch.object(self.c, "remove_worktree", return_value=None) as removed:
+            self.assertIsNone(self.c.remove_or_cede("A", ln, None, {}))
+        self.assertEqual(removed.call_count, 1)
+
+    def test_a_branch_without_a_worktree_path_goes_direct(self):
+        self.sign(*WIRED)
+        with mock.patch.object(self.c, "remove_worktree", return_value=None) as removed:
+            self.assertIsNone(self.c.remove_or_cede("A", {"cleanup": {"branch": "lane-a"}}, None, {}))
+        self.assertEqual((removed.call_count, self.turns()), (1, []))
+
+    @unittest.skipUnless(sys.platform == "win32", "a junction is a Windows link")
+    def test_a_dangling_link_with_no_branch_kept_goes_direct(self):
+        """No attempt has begun: remove_worktree answers for the link, as before."""
+        self.dangle()
+        ln = {"cleanup": {}, "worktree": str(self.wt)}
+        with mock.patch.object(self.c, "remove_worktree", return_value=None) as removed:
+            self.assertIsNone(self.c.remove_or_cede("A", ln, None, {}))
+        self.assertEqual((removed.call_count, self.turns()), (1, []))
+
+    @unittest.skipUnless(sys.platform == "win32", "a junction is a Windows link")
+    def test_neg_a_dangling_link_is_not_a_gone_folder(self):
+        self.dangle()
+        ln = {"cleanup": {"branch": "lane-a"}, "worktree": str(self.wt)}
+        with mock.patch.object(self.c, "remove_worktree", return_value=None) as removed:
+            self.assertIn("N6 did not remove the worktree", self.c.remove_or_cede("A", ln, None, {}) or "")
+        self.assertEqual(removed.call_count, 0)

@@ -11380,10 +11380,21 @@ class Conveyor:
     def remove_or_cede(self, name, ln, facts, proof):
         """R21: remove_worktree's answer, by the conveyor or on N6's decision (`facts`: cleanup_facts).
         N6 decides whether, remove_worktree's own guards stay and still say how. Not removed is always a
-        reason, so retry_cleanup asks again later: its stamp makes that attempt's key a new one."""
+        reason, so retry_cleanup asks again later: its stamp makes that attempt's key a new one.
+        A worktree that is gone is no question for N6, which only judges a folder: what is left is the
+        branch remove_worktree wrote down when it started, and its guards decide on that alone."""
         c, wt, why = ln["cleanup"], self.worktree_of({"cwd": ln.get("worktree")}), []
-        if not c.get("branch") and (wt is None or not os.path.exists(wt)):
-            return self.remove_worktree(name, ln, proof)  # nothing to remove, nobody to ask
+        gone = wt is None or not os.path.exists(wt)
+        if gone and wt is not None and c.get("branch"):
+            try:
+                os.lstat(wt)
+                gone = False  # a dangling link is still there
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):  # ValueError: a path no system call takes
+                gone = False  # no answer is not "gone"
+        if gone:
+            return self.remove_worktree(name, ln, proof)  # no folder to remove, nobody to ask
 
         def act(*_):
             why[:] = [self.remove_worktree(name, ln, proof)]
