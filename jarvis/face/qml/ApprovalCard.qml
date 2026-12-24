@@ -35,6 +35,24 @@ Rectangle {
     Accessible.role: Accessible.Grouping
     Accessible.name: "Onay: " + title
 
+    // MOTIONCARD1: a card that waits comes in once. The card only fades and the request text slides, so every
+    // button is at its place from the first frame; a decided card (history) stands still.
+    // Read from the record alone (not cardId): two properties change one after the other when a card is replaced.
+    readonly property string arrival: c.waiting === true ? str(c.cardId) : ""
+    Arrive {
+        objectName: "cardArrive"
+        target: root
+        fromOpacity: 2 / (2 + 1)                       // R7: 0.6 or more, it can be pressed and read at once
+        once: root.arrival !== "" ? "card:" + root.arrival : ""
+    }
+    Arrive {
+        objectName: "cardSlide"
+        target: request
+        fromOpacity: 1
+        dy: root.t.space_8
+        once: root.arrival !== "" ? "request:" + root.arrival : ""
+    }
+
     component Chip: Rectangle {
         id: chip
         property alias label: chipText.text

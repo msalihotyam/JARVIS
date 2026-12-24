@@ -20,6 +20,7 @@ from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage  # noqa: E402
 from PySide6.QtQuick import QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
+import jarvis.face.view  # noqa: E402, F401  registers the Theme singleton
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 from tests import qml_contract  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402

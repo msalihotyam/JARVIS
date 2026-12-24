@@ -36,6 +36,10 @@ QtObject {
     property var start: null                           // [opacity, scale, x, y] at progress 0
     property var end: null                             // the same at progress 1
 
+    // MOTIONCARD1: the arrival of one record. The item plays by itself when it is made or gets another
+    // `once`, and only the first time this window shows that key: a rebuilt item stands still. "" = never.
+    property string once: ""
+
     readonly property Component shiftMaker: Component {
         Translate {
             objectName: "motionShift"
@@ -93,6 +97,13 @@ QtObject {
         run.start()
     }
 
+    // The key is claimed before the picture moves, also with reduced motion: it is never played later.
+    function arriveOnce() {
+        if (once === "" || !win || win.reducedMotion === undefined || !Theme.claimArrival(once))
+            return
+        play()
+    }
+
     // The end state now: the picture is whole again and nothing runs.
     function settle() {
         draw([1, 1, 0, 0])
@@ -112,5 +123,7 @@ QtObject {
     onProgressChanged: draw(start.map((a, i) => a + (end[i] - a) * progress))
     onStillChanged: if (still) settle()
     onTargetChanged: settle()
+    onOnceChanged: arriveOnce()                        // while the item is made it has no window: see below
+    Component.onCompleted: arriveOnce()
     Component.onDestruction: settle()
 }

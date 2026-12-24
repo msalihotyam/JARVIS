@@ -47,7 +47,16 @@ Item {
             border.color: root.t.color_accent_line
             Accessible.role: Accessible.Grouping
             Accessible.name: root.title !== "" ? "Anlık görünüm, " + root.title : "Anlık görünüm"
-            Component.onCompleted: forceActiveFocus()       // Escape reaches only what has the focus
+            Component.onCompleted: {
+                forceActiveFocus()                          // Escape reaches only what has the focus
+                arrive.play()                               // MOTIONCARD1: a view is made anew each time it opens
+            }
+            Arrive {
+                id: arrive
+                objectName: "holoArrive"
+                target: card
+                dy: root.t.space_8
+            }
             Keys.onEscapePressed: root.closeCard()
             Keys.onUpPressed: scroll(-root.t.size_control_min)
             Keys.onDownPressed: scroll(root.t.size_control_min)

@@ -6,6 +6,15 @@ pragma Singleton
 import QtQuick
 
 QtObject {
+    // MOTIONCARD1: the keys of what has already arrived in this window. True only for the first caller of a key.
+    readonly property var arrivals: ({})
+    function claimArrival(key) {
+        if (arrivals[key] === true)
+            return false
+        arrivals[key] = true
+        return true
+    }
+
     readonly property color canvas: face.tokens.color_canvas
     readonly property color side: face.tokens.color_side
     readonly property color panel: face.tokens.color_panel

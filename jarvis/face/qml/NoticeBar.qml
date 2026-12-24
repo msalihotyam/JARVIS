@@ -33,6 +33,20 @@ Rectangle {
     Accessible.role: isError ? Accessible.AlertMessage : Accessible.StaticText
     Accessible.name: [strong, body, mono, tail].filter(function (s) { return s !== "" }).join(" ")
 
+    // MOTIONCARD1: a notice has no id, so its words are the key. `mono` can be a secret: it is never kept.
+    // Read from the record alone: a key put together from the properties above is half old when a notice is replaced.
+    function arrivalKey(m) {
+        var words = [str(m.strong), str(m.text), m.kind === "secret" ? str(m.tail) : "", str(m.actionId)].join("|")
+        return words !== "|||" ? "notice:" + str(m.kind) + "|" + words : ""
+    }
+    Arrive {
+        objectName: "noticeArrive"
+        target: bar
+        fromOpacity: 2 / (2 + 1)                       // R7: 0.6 or more, it can be pressed and read at once
+        dy: bar.t.space_8
+        once: bar.arrivalKey(bar.n)
+    }
+
     Row {
         id: content
         objectName: "noticeRow"

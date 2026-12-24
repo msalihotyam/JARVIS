@@ -36,6 +36,14 @@ Rectangle {
     Accessible.role: Accessible.StaticText
     Accessible.name: nameText.text + " " + sizeText.text
 
+    // MOTIONCARD1: a draft chip comes in once; the chips of a sent message are part of that message.
+    Arrive {
+        objectName: "chipArrive"
+        target: chip
+        dy: chip.t.space_4 || 0
+        once: chip.draft && chip.itemId !== "" ? "chip:" + chip.itemId : ""
+    }
+
     Text {
         id: nameText
         objectName: "chipName"
