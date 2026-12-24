@@ -590,6 +590,7 @@ class LocalService:
         self._ends = {}  # FACECILA4C: device -> absolute entry end index of its paged window; absent = newest
         self._requests, self._wall = requests, wall  # FACECONVCTL1: the conveyor request writer, an injectable wall clock
         self._phone, self._phone_ready, self._attach = phone, phone_ready, attachments  # PHONESENDSVC1: host-wired
+        self._phone_approve = False  # PHONETOGGLESW1: memory only, so every start is off; only send() writes it
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
         self._notes = _notes(log)  # RECOVERWIRE1R: written before the service exists, so read once
         self._fail_codes = {}  # FAILCODE1: entry ("in:pc:<id>") -> brain failure code, memory only
@@ -667,6 +668,10 @@ class LocalService:
         if type(key) is not str or not key.startswith("reply:"):
             return UNKNOWN_FAIL_WORD
         return fail_text(self._fail_codes.get("in:pc:" + key[6:]))
+
+    def phone_approve_on(self):
+        """PHONETOGGLESW1: True only while the switch is on at this PC; anything else is False; never raises."""
+        return getattr(self, "_phone_approve", False) is True
 
     def view(self, device=None):
         """The latest ViewModel. VIEWDEV1: None is the common view (private fields empty) and never blocks;
@@ -827,6 +832,9 @@ class LocalService:
             return self._remaining_edit(result)
         if result.name in _START_COMMANDS:
             return self._start_or_tap(result)
+        if result.name in ("phone_approve_on", "phone_approve_off"):  # PHONETOGGLESW1: a phone is stopped before
+            self._phone_approve = result.name == "phone_approve_on"  # send: net_server's list, port's local_only
+            return result
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
 
     def _speak_request(self, command, device, shown):

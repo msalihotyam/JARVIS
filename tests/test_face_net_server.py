@@ -194,7 +194,7 @@ class RouteTests(unittest.TestCase):
         h = Harness(self, local=True)
         _device, key = h.pair()
         for peer in (TAIL, net_server.LOOPBACK):  # a remote device on 127.0.0.1 stays remote
-            for name in ("attach_screenshot", "pair_code"):
+            for name in ("attach_screenshot", "pair_code", "phone_approve_on", "phone_approve_off"):
                 status, body = h.ask(req("POST", "/command", cmd(name), key=key), peer)
                 refusal, result = wire.decode_command_response(body)
                 self.assertEqual((status, refusal, result), (200, port.Refusal("local_only"), None))
