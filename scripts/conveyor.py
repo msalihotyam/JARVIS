@@ -3041,6 +3041,8 @@ class Conveyor:
             ln["grew_late"] = True
             return
         found = self.find_report(name, ln.get("report_since") or self.started_ts(ln), cwd)
+        if "guard_end" in ln and found and found[1] in GOOD:
+            return  # GUARDHOLD2: heal() owns a guard hold (guard_take, just before in this pass)
         if found and str(found[0]) == src and found[1] != INTERIM and self.once(f"recollect:{name}:{ln['id']}"):
             self.finish(name, ln, *found)
             self.event("recollect", lane=name, id=ln["id"], old_size=pin["size"], new_size=size)
@@ -3799,7 +3801,10 @@ class Conveyor:
 
     def reader_n6(self, name, ln, kind):
         """N6P4R26: shadow-only R26 input: the slice id, the reading word and the lane status, words
-        only (never the report text, summary, next, raw reply or key). Never raises."""
+        only (never the report text, summary, next, raw reply or key). Never raises. GUARDHOLD1: no
+        event for a guard_end BLOCKED: the reader sees the report text only and cannot know that reason."""
+        if "guard_end" in ln and ln.get("status") == "BLOCKED":
+            return
         try:
             words = {"report": ln.get("id"), "kind": kind, "status": ln.get("status")}
             self.event("reader_n6", lane=name,
@@ -4091,7 +4096,11 @@ class Conveyor:
     def guard_end(self, name, ln, report, status):
         """SPECGUARD3 lane end: a passing report whose COMMIT/PARENT diff reaches a guard test that
         is not in its RUNS line is BLOCKED with the reason, never a silent pass. SPECGUARD3FIX: the
-        report is read once (guard_report); an unreadable, vanished or oversized one is BLOCKED."""
+        report is read once (guard_report); an unreadable, vanished or oversized one is BLOCKED.
+        GUARDHOLD1: each call is a new judgement (an older block is forgotten); a block keeps the hash
+        of the report it read (guard_end_sha), so heal() can tell the same report from a changed one."""
+        ln.pop("guard_end", None)
+        ln.pop("guard_end_sha", None)
         if status not in GOOD or not report:
             return status  # no report at all: the existing report checks own that
         text, why = self.guard_report(report)
@@ -4103,9 +4112,58 @@ class Conveyor:
             why = got if isinstance(got, str) else guard_tests.lane_end(text, got[0])
         if not why:
             return status
+        if name.startswith(("CLREV-", "CDX-", "REV2-")):  # GUARDHOLD2: a review names another lane's commit
+            self.event("guard_note", lane=name, reason=why)  # and may run no tests: noted, never blocked
+            return status
         ln["guard_end"] = why
+        ln["guard_end_sha"] = self.guard_sha(text)
         self.event("guard_end", lane=name, reason=why)
         return "BLOCKED"
+
+    @staticmethod
+    def guard_sha(text):
+        """GUARDHOLD1: sha256 of the report text guard_end judged; None for one it could not read."""
+        return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def guard_holds(self, name, ln, path, status, lanes=()):
+        """GUARDHOLD1: True while a guard_end block stands against the lane's own passing report: the
+        report is the one guard_end read, or it changed and guard_end blocks it again. A row without a
+        hash (written by an older version) is judged again. GUARDHOLD2: the changed report is taken over
+        as it is judged (guard_take)."""
+        if "guard_end" not in ln:
+            return False
+        if ln.get("guard_end_sha", "") == self.guard_sha(self.guard_report(path)[0]):
+            return True
+        return not self.guard_take(name, ln, path, status, lanes)
+
+    def guard_take(self, name, ln, path, status, lanes):
+        """GUARDHOLD2 (CLREV-GUARDHOLD1 F1): judge the changed report of a guard-held lane and take that very
+        report over with regrown()'s own steps (settled, built_on, end_lane, lift_report_refusal), so the
+        chain reads what guard_end judged. True only when it passed and is the collected copy. Not to be
+        taken over (unreadable, still being written, built on, not copied): nothing is judged, the hold
+        stays and the next pass looks again. finished_ts stays, as for any healed lane (no key 1)."""
+        got = report_pin(path)
+        if got is None:
+            return False
+        if not self.settled(ln, path, ln.get("working")):
+            return False
+        ap = self.auto_state()
+        if ap is None:
+            return False  # nobody knows what stands on it
+        if self.built_on(name, {str(r.get("id")) for r in self.load_backlog()[0]} | set(lanes), ap):
+            return False  # regrown() says so, once
+        if self.collect(name, path) != self.reports / f"{name}.md":
+            return False  # collect() logged why
+        old = dict(ln)
+        self.end_lane(name, ln, path, status)  # no reading: heal() drops the old one
+        if (ln.get("report_pin") or {}).get("sha256") != got[1]["sha256"]:  # rewritten under our hands
+            ln.clear()
+            ln.update(old)
+            return False
+        if "finished_ts" in old:
+            ln["finished_ts"] = old["finished_ts"]
+        self.lift_report_refusal(ln)
+        return "guard_end" not in ln
 
     def api_launch(self, lanes, slices, view, busy):
         """APILANE2: at most max_lanes (APIPAR1: 1..4, default 1) overflow (api) lanes, only with build/conveyor/api_lane.json
@@ -4697,20 +4755,23 @@ class Conveyor:
     def heal(self, name, ln, lanes, conts=None):
         """A DROPPED/BLOCKED lane whose own report (also one written before the drop) or whose
         continuation lane (<name><n>) is GOOD shows that PASS. Never a CI-red or interim-timeout
-        BLOCKED; finished_ts stays, so the autopilot never re-reads it (no key 1)."""
+        BLOCKED; finished_ts stays, so the autopilot never re-reads it (no key 1). GUARDHOLD1: the own
+        report never lifts a guard_end BLOCKED that still holds (guard_holds)."""
         if ln.get("ci_why") or ln.get("interim_timeout"):
             return False
+        was = ln["status"]
         found = self.find_report(name, self.started_ts(ln))
         # a digit-final name (INT4) has no numeric continuation: INT41 is another lane
-        by = name if found and found[1] in GOOD else next(
+        own = found and found[1] in GOOD and not self.guard_holds(name, ln, *found, lanes)
+        by = name if own else next(
             (n for n in (lanes if conts is None else conts.get(name, ())) if not name[-1:].isdigit()
              and re.fullmatch(re.escape(name) + r"\d+", n)
              and lanes[n].get("status") in GOOD and not lanes[n].get("ci_why")), None)
         if by is None:
             return False
-        was = ln["status"]
         ln.update(status=found[1] if by == name else lanes[by]["status"], healed_by=by)
-        ln.pop("reading", None)
+        for k in ("reading", "guard_end", "guard_end_sha"):
+            ln.pop(k, None)
         self.event("heal", lane=name, was=was, status=ln["status"], by=by)
         return True
 
@@ -7224,10 +7285,10 @@ class Conveyor:
             elif ln.get("status") in BAD or ln.get("status") in ("STUCK", "MISSING"):
                 why.append(f"STATUS {ln['status']}")
                 for k, lead in (("ci_why", ""), ("resume_refused", "resume in place refused: "),
-                                ("interim_timeout", ""), ("codex_unverified", ""),
+                                ("interim_timeout", ""), ("guard_end", ""), ("codex_unverified", ""),
                                 ("codex_commit", "conveyor commit refused: ")):
                     if ln.get(k):
-                        why.append(lead + ln[k])
+                        why.append(f"{lead}{ln[k]}")
             elif ln.get("status") not in GOOD | {CI_PENDING}:  # CONVFIX61: unknown status pages (fail-closed)
                 why.append(f"STATUS {ln.get('status')}")
             else:

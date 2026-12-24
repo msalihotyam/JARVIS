@@ -10637,6 +10637,320 @@ class TestConvHeal(AutopilotBase):
         self.assertNotIn("F2", self.attn())
 
 
+class GuardHoldBase(AutopilotBase):
+    """GUARDHOLD1: a lane whose diff reaches a guard test that its report does not name."""
+
+    OFF = "tests.test_" + "talk" + "_tg_in" + "_offset"  # the guard test the diff below reaches
+    P, C = "a" * 40, "b" * 40
+    WHY = f"guard end: {OFF} not in the run that executed"
+
+    def setUp(self):
+        super().setUp()
+        self.key = KEY
+        self.reply = answer({"kind": "pass", "summary": "testler yeşil", "next": "entegre et"})
+        self.git.fail[("git", "diff", "--name-status", "-z", "--no-renames", self.P, self.C)] = (
+            0, "M\0jarvis/studio.py\0")
+        for sha, text in ((self.P, "def f(x):\n    return x\n"), (self.C, "def f(x):\n    x.save()\n")):
+            self.git.fail[("git", "show", f"{sha}:jarvis/studio.py")] = (0, text)
+
+    def body(self, *modules):
+        return (f"COMMIT: {self.C}\nPARENT: {self.P}\n"
+                f"RUNS: python scripts/test_parallel.py {' '.join(('tests.test_studio', *modules))} -> 5 OK\n")
+
+    def start(self, name="GX"):
+        self.drop(f"{name}.md", HDR.format(name) + "TASK\n")
+        self.c.pass_once()
+
+    def write(self, *modules, name="GX", status="PASS"):
+        rep = self.report(name, status, where=name, mtime=self.t, extra=self.body(*modules))
+        self.t += 60
+        self.c.pass_once()
+        return rep
+
+    def blocked(self, name="GX"):
+        self.start(name)
+        rep = self.write(name=name)
+        self.held(name)
+        return rep
+
+    def held(self, name="GX", events=1):
+        ln = self.lanes()[name]
+        self.assertEqual((ln["status"], ln.get("guard_end")), ("BLOCKED", self.WHY))
+        self.assertEqual(([e["lane"] for e in self.ev("guard_end")], self.ev("heal")), ([name] * events, []))
+
+    def healed(self, name="GX", by="GX"):
+        ln = self.lanes()[name]
+        self.assertEqual((ln["status"], ln["healed_by"]), ("PASS", by))
+        self.assertEqual([k for k in ln if k.startswith("guard_end")], [])
+        self.assertEqual([(e["lane"], e["by"]) for e in self.ev("heal")], [(name, by)])
+
+    def set_lane(self, name, **kw):
+        data = self.lanes()
+        data[name].update(kw)
+        (self.base / "lanes.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def passes(self, n=3):
+        for _ in range(n):
+            self.t += 60
+            self.c.pass_once()
+
+
+class TestGuardHold(GuardHoldBase):
+    """GUARDHOLD1 (H81, H82): a guard_end BLOCKED holds until the report changes or a continuation lane is good."""
+
+    def test_neg_guard_end_block_is_not_healed_by_the_same_report(self):
+        rep = self.blocked()
+        self.passes()
+        self.held()
+        os.utime(rep, (self.t, self.t))  # a new date is not a new report: only the content counts
+        self.passes(1)
+        self.held()
+
+    def test_neg_guard_end_block_survives_a_restart(self):
+        self.blocked()
+        self.c.release_lock()
+        self.c = Conveyor(self.root, self.fake, now=lambda: self.t,
+                          send=lambda text, **kw: self.pushes.append(text) or "sent",
+                          post=self.fake_post, key=lambda: self.key,
+                          cmd=self.git, disk=self.fake_disk, projects=self.root / "projects",
+                          mem=lambda: self.memory, idle=lambda: self.idle, procs=self.procs,
+                          net=lambda: self.net, popen=self.fake_popen)
+        self.assertTrue(self.c.acquire_lock())
+        self.passes()
+        self.held()
+
+    def test_neg_int_lane_is_still_guarded(self):
+        self.blocked("INT9")
+        self.passes()
+        self.held("INT9")
+
+    def test_neg_guard_blocked_lane_writes_no_reader_n6_event(self):
+        self.blocked()
+        self.assertEqual(self.lanes()["GX"]["reading"]["kind"], "pass")  # the reader did read it
+        self.assertEqual(self.ev("reader_n6"), [])
+
+    def test_neg_changed_report_that_still_misses_the_module_stays_blocked(self):
+        self.blocked()
+        self.write("tests.test_other")
+        self.held(events=2)  # judged again, once
+        self.passes()
+        self.held(events=2)
+
+    def test_neg_unreadable_report_stays_blocked(self):
+        self.start()
+        with mock.patch.object(self.c, "guard_report", return_value=(None, "guard end: report unreadable")):
+            self.write()
+            self.passes()
+            ln = self.lanes()["GX"]
+        self.assertEqual((ln["status"], ln["guard_end"], ln["guard_end_sha"]),
+                         ("BLOCKED", "guard end: report unreadable", None))
+        self.assertEqual((len(self.ev("guard_end")), self.ev("heal")), (1, []))
+
+    def test_neg_block_without_a_usable_hash_is_judged_again(self):
+        self.blocked()  # rows of an older version have no hash; a damaged one has a wrong type
+        want = self.lanes()["GX"]["guard_end_sha"]
+        for i, bad in enumerate((None, "", 7, ["x"]), 2):
+            self.set_lane("GX", guard_end_sha=bad)
+            self.passes(1)
+            self.held(events=i)
+            self.assertEqual(self.lanes()["GX"]["guard_end_sha"], want)
+        data = self.lanes()
+        del data["GX"]["guard_end_sha"]
+        (self.base / "lanes.json").write_text(json.dumps(data), encoding="utf-8")
+        self.passes(2)
+        self.held(events=6)
+
+    def test_changed_report_that_names_the_module_is_healed(self):
+        self.blocked()
+        self.write(self.OFF)
+        self.healed()
+        self.assertNotIn("GX", self.attn())
+
+    def test_good_continuation_lane_heals_a_guard_block(self):
+        self.blocked()
+        self.start("GX2")
+        self.write(self.OFF, name="GX2")
+        self.passes(1)
+        self.healed(by="GX2")
+
+    def test_review_lane_is_not_guard_blocked(self):
+        for name in ("CLREV-GX", "CDX-GX"):
+            rep = self.report(name, "PASS", where=name, mtime=self.t, extra=self.body())
+            ln = {}
+            self.assertEqual((self.c.guard_end(name, ln, rep, "PASS"), ln), ("PASS", {}))
+        self.start("CLREV-GY")
+        self.write(name="CLREV-GY")
+        self.assertEqual(self.lanes()["CLREV-GY"]["status"], "PASS")
+        self.assertEqual(self.ev("guard_end"), [])
+
+    def test_own_blocked_report_still_writes_reader_n6(self):
+        self.start()
+        self.write(status="BLOCKED")
+        self.assertEqual([e["n6"]["status"] for e in self.ev("reader_n6")], ["BLOCKED"])
+        self.assertNotIn("guard_end", self.lanes()["GX"])
+
+    def test_own_blocked_report_forgets_an_older_guard_block(self):
+        ln = {"guard_end": self.WHY, "guard_end_sha": "x"}
+        self.assertEqual((self.c.guard_end("GX", ln, "r.md", "BLOCKED"), ln), ("BLOCKED", {}))
+
+    def test_lane_without_a_guard_block_is_not_judged_by_guard_holds(self):
+        ln = {"status": "BLOCKED"}  # its own report said BLOCKED: heal() reads the new report as before
+        self.assertIs(self.c.guard_holds("GX", ln, self.root / "absent.md", "PASS"), False)
+        self.assertEqual((ln, self.ev("guard_end")), ({"status": "BLOCKED"}, []))
+
+    def test_guard_reason_reaches_attention(self):
+        self.blocked()
+        (item,) = [x for x in self.status()["attention"] if x["id"] == "GX"]
+        self.assertIn(self.WHY, item["reason"])
+        self.set_lane("GX", guard_end=["odd"])  # a damaged row never stops the pass
+        self.passes(1)
+        self.assertIn("GX", self.attn())
+
+
+class TestGuardTake(GuardHoldBase):
+    """GUARDHOLD2: a healed guard hold takes the judged report over, or holds; a review lane is only noted."""
+
+    def judged(self, *modules, text=None):
+        """GUARDHOLD2: write a second report that names the guard module; no pass. Gives its path and bytes."""
+        rep = self.report("GX", "PASS", where="GX", mtime=self.t, extra=self.body(self.OFF, *modules))
+        if text is not None:
+            rep.write_bytes(text)
+            os.utime(rep, (self.t, self.t))
+        self.t += 60
+        return rep, rep.read_bytes()
+
+    def kept(self, old):
+        """The hold stands and the lane still shows the report that was judged; nothing was judged again."""
+        self.held()
+        ln = self.lanes()["GX"]
+        keys = ("report", "report_src", "report_pin", "guard_end_sha", "finished_ts", "reading")
+        self.assertEqual({k: ln.get(k) for k in keys}, {k: old.get(k) for k in keys})
+        self.assertEqual((self.ev("recollect"), len(self.ev("finish"))), ([], 1))
+
+    def test_healed_guard_lane_stores_the_judged_report(self):
+        self.blocked()
+        self.set_lane("GX", chain_refused=conveyor.NO_COMMIT_LINE)  # about the older report's own text
+        old = self.lanes()["GX"]
+        rep = self.report("GX", "PASS", where="GX", mtime=self.t,
+                          extra=self.body(self.OFF) + "FINDINGS: one open point\n")
+        self.t += 60
+        self.c.pass_once()
+        self.healed()
+        ln, want = self.lanes()["GX"], rep.read_bytes()
+        self.assertEqual(Path(ln["report"]), self.root / "build" / "reports" / "GX.md")
+        self.assertEqual((Path(ln["report"]).read_bytes(), Path(ln["report_src"])), (want, rep))
+        self.assertIn(self.OFF, want.decode("utf-8"))
+        self.assertEqual((ln["report_pin"]["sha256"], ln["report_pin"]["size"], ln["report_pin"]["decision"]),
+                         (hashlib.sha256(want).hexdigest(), len(want), "PASS"))
+        self.assertEqual((ln["findings"], ln["finished_ts"]), ("one open point", old["finished_ts"]))
+        self.assertNotIn("reading", ln)
+        self.assertNotIn("chain_refused", ln)
+        self.assertEqual([e["was"] for e in self.ev("heal")], ["BLOCKED"])
+        n = len(self.ev("finish"))
+        self.passes()  # taken over once
+        self.assertEqual((len(self.ev("finish")), self.ev("recollect"), self.ev("report_changed")), (n, [], []))
+
+    def test_neg_unreadable_new_report_keeps_the_hold(self):
+        self.blocked()
+        old = self.lanes()["GX"]
+        good = self.judged()[1]
+        for name, bad in (("not UTF-8", good + b"\xff\xfe\n"), ("UTF-8 surrogate", good + b"\xed\xa0\x80\n"),
+                          ("over the cap", good + b"x" * conveyor.REPORT_PIN_MAX)):
+            with self.subTest(name):
+                rep, _ = self.judged(text=bad)
+                self.assertEqual(self.c.find_report("GX")[1], "PASS")  # read as a passing report
+                self.passes(2)
+                self.kept(old)
+        self.judged()
+        self.passes(1)
+        self.healed()
+
+    def test_neg_report_that_cannot_be_copied_keeps_the_hold(self):
+        self.blocked()
+        old = self.lanes()["GX"]
+        self.judged()
+        with mock.patch.object(self.c, "collect", side_effect=lambda name, src: src):  # what it gives on OSError
+            self.passes(2)
+            self.kept(old)
+        self.passes(1)
+        self.healed()
+
+    def test_neg_report_still_being_written_keeps_the_hold(self):
+        self.blocked()
+        old = self.lanes()["GX"]
+        self.judged()  # a minute old, but this pass sees it for the first time
+        for a in self.fake.agents:
+            if a.get("name") == "GX":
+                a["status"] = "busy"
+        self.c.pass_once()
+        self.assertIs(self.lanes()["GX"]["working"], True)
+        self.kept(old)  # neither heal() nor regrown() takes it
+        self.passes(1)
+        self.healed()
+
+    def test_neg_report_under_a_review_keeps_the_hold(self):
+        self.blocked()
+        old = self.lanes()["GX"]
+        self.backlog({"id": "CLREV-GX", "files": [], "approved": False})
+        self.judged()
+        self.passes()
+        self.kept(old)
+        self.assertEqual([e["lane"] for e in self.ev("report_grew_late")], ["GX"])
+
+    def test_neg_unknown_autopilot_state_keeps_the_hold(self):
+        self.blocked()
+        rep, _ = self.judged()
+        ln = self.lanes()["GX"]
+        old = dict(ln)
+        with mock.patch.object(self.c, "auto_state", return_value=None):  # nobody knows what stands on it
+            self.assertIs(self.c.guard_take("GX", ln, rep, "PASS", {"GX": ln}), False)
+        self.assertEqual(ln, old)
+
+    def test_neg_report_rewritten_during_the_takeover_keeps_the_hold(self):
+        self.blocked()
+        rep, _ = self.judged()
+        ln, real = self.lanes()["GX"], self.c.guard_end
+        old = dict(ln)
+
+        def judge(*a):
+            got = real(*a)
+            self.report("GX", "PASS", where="GX", mtime=self.t, extra=self.body("tests.test_other"))
+            return got
+        with mock.patch.object(self.c, "guard_end", judge):
+            self.assertIs(self.c.guard_take("GX", ln, rep, "PASS", {"GX": ln}), False)
+        self.assertEqual(ln, old)
+        self.passes(1)
+        self.held(events=2)  # the last text is judged for itself
+
+    def test_neg_code_lane_without_the_guard_run_is_blocked(self):
+        for name in ("GX", "GXFIX", "GXRB", "GXRL2", "CLREVX"):  # CLREVX: no review, only a like name
+            with self.subTest(name):
+                self.t += 3 * 3600  # three BLOCKED lanes within 2 h stop the conveyor (breaker)
+                self.start(name)
+                self.write(name=name)
+                ln = self.lanes()[name]
+                self.assertEqual((ln["status"], ln["guard_end"]), ("BLOCKED", self.WHY))
+        self.assertEqual((len(self.ev("guard_end")), self.ev("guard_note")), (5, []))
+
+    def test_neg_int_lane_is_judged(self):
+        self.start("INT-GX")
+        self.write(name="INT-GX")
+        self.held("INT-GX")
+        self.assertEqual(self.ev("guard_note"), [])
+
+    def test_review_lane_without_the_guard_run_keeps_its_status_and_leaves_a_note(self):
+        names = ("CLREV-GY", "CDX-GY", "REV2-GY")
+        for name in names:
+            with self.subTest(name):
+                self.start(name)
+                self.write(name=name)
+                self.passes(2)
+                ln = self.lanes()[name]
+                self.assertEqual((ln["status"], [k for k in ln if k.startswith("guard_end")]), ("PASS", []))
+        self.assertEqual([(e["lane"], e["reason"]) for e in self.ev("guard_note")], [(n, self.WHY) for n in names])
+        self.assertEqual((self.ev("guard_end"), self.ev("heal")), ([], []))
+
+
 class TestConvHealAutoFix(AutopilotBase):
     def setUp(self):
         super().setUp()
@@ -12179,6 +12493,30 @@ class TestChain(AutopilotBase):
         self.assertEqual((self.ev("chain"), self.ev("chain_refused")), ([], []))
         self.assertFalse(self.prompt("CLREV-SRC").exists())
         self.no_authority()
+
+    def test_healed_guard_lane_sends_the_judged_commit_to_review(self):
+        g, new = GuardHoldBase, "d" * 40  # GUARDHOLD2 (F1): report 2 names another commit than report 1
+        for sha in (self.SHA, new):
+            self.git.fail[("git", "diff", "--name-status", "-z", "--no-renames", g.P, sha)] = (
+                0, "M\0jarvis/studio.py\0")
+            self.git.fail[("git", "show", f"{sha}:jarvis/studio.py")] = (0, "def f(x):\n    x.save()\n")
+        self.git.fail.update({
+            ("git", "show", f"{g.P}:jarvis/studio.py"): (0, "def f(x):\n    return x\n"),
+            self.PIN + ("rev-parse", "--verify", "--quiet", f"{new}^{{commit}}"): (0, new + "\n"),
+            ("git", "merge-base", "--is-ancestor", new, ORIGIN): (1, "")})
+        self.start()
+        runs = f"PARENT: {g.P}\nRUNS: python scripts/test_parallel.py tests.test_studio"
+        self.finish("SRC", "PASS", extra=f"{self.PICK}{runs} -> 5 OK\n")
+        self.assertEqual((self.lanes()["SRC"]["status"], self.lanes()["SRC"]["guard_end"]), ("BLOCKED", g.WHY))
+        self.nothing()
+        self.git.fail[self.PIN + ("rev-list",)] = (0, f"{new} {self.git.main}\n")
+        self.finish("SRC", "PASS", extra=f"COMMIT: {new}\n{runs} {g.OFF} -> 9 OK\n")
+        self.c.pass_once()
+        self.assertEqual((self.lanes()["SRC"]["status"], self.ids()), ("PASS", ["CLREV-SRC"]))
+        text = self.prompt("CLREV-SRC").read_text(encoding="utf-8")
+        self.assertIn(new, text)
+        self.assertNotIn(self.SHA, text)
+        self.assertEqual([(e["src"], e["sha"]) for e in self.ev("chain")], [("SRC", new)])
 
     def test_second_pass_no_duplicate(self):
         self.start()
