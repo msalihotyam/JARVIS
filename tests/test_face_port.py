@@ -269,7 +269,8 @@ class CommandTests(unittest.TestCase):
                                                          "show_older", "show_newest", "remaining_add", "remaining_remove",
              "remaining_start", "output_get",  # FACECILA4C, AC2VIEW1
              "phone_approve_on", "phone_approve_off",  # PHONETOGGLESW1
-             "brain_choice"},  # BRAINPICK3A
+             "brain_choice",  # BRAINPICK3A
+             "alert_seen"},  # E3PORT1
                          set(port.COMMANDS))
         vm = view([CARD])
         for command in VALID:

@@ -232,6 +232,7 @@ COMMANDS = {
     "phone_approve_on": (),  # PHONETOGGLESW1: the phone-approve switch, this PC only; never in REMOTE_COMMANDS
     "phone_approve_off": (),
     "brain_choice": ("family", "effort"),  # BRAINPICK3A: "" effort = the CLI's own default; this PC only, as above
+    "alert_seen": ("alert_id",),  # E3PORT1: "Gördüm" for the alert the view shows; not in REMOTE_COMMANDS yet
 }
 _TOPIC_CHARS = _ID_CHARS | {":"}
 MAX_TOPIC_ID_CHARS = 64
@@ -321,6 +322,7 @@ class ViewModel(_Record):
         "dictation_available",
         "job_detail",
         "warm",
+        "alert",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -338,6 +340,7 @@ class ViewModel(_Record):
         "dictation_available": True,  # DICTAVAIL1: False only when the service has no STT engine; shared
         "job_detail": (),  # AC3PORT1: progress rows for ids in jobs, () = none; shared
         "warm": None,  # E1SHOW1: {"on", "minutes"} of the warm brain, None = no source, no chip; shared
+        "alert": None,  # E3PORT1: {"id", "tier", "text", "step"} of the one alert to show, None = no alert; shared
     }
 
     def __init__(self, *args, **kwargs):
@@ -354,11 +357,11 @@ class Command(_Record):
     __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id", "topic_id",
                  "attachment_id", "job_id", "action", "slice", "n", "proposal_id", "item_id",
                  "index", "job",
-                 "family", "effort")
+                 "family", "effort", "alert_id")
     _defaults = {**dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id")),
                  "topic_id": "", "attachment_id": "", "job_id": "", "action": "", "slice": "", "n": None, "proposal_id": "", "item_id": "",
                  "index": None, "job": "",
-                 "family": "", "effort": ""}
+                 "family": "", "effort": "", "alert_id": ""}
 
 
 def clean(value, limit=MAX_TEXT_CHARS, newlines=True):
@@ -501,13 +504,17 @@ def _pane(name, value, normalize, canonical):
 def present(entries, status, focus, mode, window, link="unknown", transcripts=(),
             board=None, remaining=None, topics=None, topic_switch=False, recap=False, jobs=None,
             speech_available=False, proposals=None, waiting=0, job_detail=(),
-            warm=None):
+            warm=None, alert=None):
     """View model of the window's last N entries, or a Refusal. Never raises."""
     try:
         if not is_waiting(waiting):
             return Refusal("waiting")
         if not is_canonical_warm(warm):
             return Refusal("warm")
+        if type(alert) is dict:
+            alert = dict(alert)  # E3PORT1: copied before the check, so the checked value is the shown one
+        if not is_canonical_alert(alert):
+            return Refusal("alert")
         if not (type(entries) is list or type(entries) is tuple):  # identity: `in` uses a metaclass __eq__
             return Refusal("entries must be a list")
         if not _plain(status) or not _known(status.get("ring"), RING_STATES):
@@ -548,6 +555,7 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
             open_cards, link, _transcripts(transcripts), *panes, **flags, jobs=jobs, proposals=tuple(pane_values.proposals(proposals)), remaining_ids=row_ids,
             waiting=waiting, job_detail=_job_detail(job_detail, jobs),
             warm=None if warm is None else dict(warm),
+            alert=alert,
         )
     except Exception:
         return Refusal("view model could not be built")
@@ -577,6 +585,27 @@ def is_canonical_warm(value) -> bool:
     if type(on) is not bool or type(minutes) is not int:
         return False
     return 0 <= minutes <= (WARM_MINUTES_MAX if on else 0)
+
+
+ALERT_TIERS = ("A", "B", "C")  # E3PORT1: attn_plan.TIERS and CHANNELS (no import of them here; a test keeps them equal)
+ALERT_STEPS = ("ring", "toast", "telegram", "summary")
+MAX_ALERT_CHARS = 200  # the text is one fixed sentence of attn_tiers
+
+
+def is_canonical_alert(value) -> bool:
+    """E3PORT1: None (no alert) or exactly {"id", "tier", "text", "step"}; nothing is repaired. Never raises."""
+    if value is None:
+        return True
+    if not _plain(value) or set(value) != {"id", "tier", "text", "step"}:
+        return False
+    alert_id, text = value["id"], value["text"]
+    if type(alert_id) is not str or not 0 < len(alert_id) <= MAX_LABEL_CHARS or not set(alert_id) <= _TOPIC_CHARS:
+        return False
+    if not _known(value["tier"], ALERT_TIERS) or not _known(value["step"], ALERT_STEPS):
+        return False
+    if type(text) is not str or len(text) > MAX_ALERT_CHARS or not text.strip():
+        return False
+    return clean(text, len(text), newlines=False) == text
 
 
 def _phone_entry(entry_id, view):
@@ -672,6 +701,10 @@ def _command(command, view, origin):
         plain = type(cards) is frozenset and all(type(c) is str for c in cards)
         if not plain or args["card_id"] not in cards:
             return Refusal("card is not open in the view")
+    if name == "alert_seen":  # E3PORT1: only the alert this view shows can be marked as seen
+        alert = view.alert if type(view) is ViewModel else None
+        if alert is None or not is_canonical_alert(alert) or args["alert_id"] != alert["id"]:
+            return Refusal("unknown_alert")
     return Command(name, **args)
 
 

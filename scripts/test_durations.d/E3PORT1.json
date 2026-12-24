@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_e3_port.AlertSeenTests": 0.2,
+    "tests.test_e3_port.AlertValueTests": 0.2,
+    "tests.test_e3_port.AlertWireTests": 0.2,
+    "tests.test_e3_port.SetupTests": 0.2
+  }
+}
