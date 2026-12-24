@@ -9,7 +9,9 @@ restarts. A torn last line (a crash mid-write) is ignored and counted; any other
 too) is skipped and counted. After a restart the worker resumes unfinished(), and the core pages finished()
 by update_id to offer each done item again (it dedupes by item id). When an append no longer fits MAX_FILE,
 the file is first rewritten with the same lines in the same order, non-ASCII text as UTF-8 bytes instead of
-escapes; the rewrite replaces the file in one step, so a crash leaves the old one whole. Single writer (K33): one open MediaQueue
+escapes; the rewrite replaces the file in one step, so a crash leaves the old one whole. When the append still does
+not fit, one more rewrite leaves out the lines of the oldest done entries (_old_done): never an open or failed
+entry, one of the KEEP_DONE last finished or one younger than KEEP_S. Single writer (K33): one open MediaQueue
 per path holds an OS lock on <path>.lock until close(); a second one is refused queue_busy. No public method
 raises: a refusal is Refused(reason) with one ASCII reason word.
 """
@@ -17,10 +19,12 @@ from __future__ import annotations
 
 import heapq
 import json
+import logging
 import os
 import re
 import stat
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,6 +42,9 @@ MAX_TEXT = 4000  # the inbox text cap
 MAX_STR = 4096
 MAX_LINE = 256 * 1024  # escaped worst case: three 4096-char astral fields at 12 bytes a char
 MAX_FILE = 64 * 1024 * 1024  # an append that does not fit even after a compaction is refused "file_full"
+KEEP_DONE = 1000  # the last finished done entries never go: the dedupe by update_id needs them
+KEEP_S = 30 * 24 * 3600  # nor does one younger than this
+DROP_RESERVE = 1024 * 1024  # freed past what the append lacks, so the next ones need no rewrite
 STATES = ("queued", "fetching", "transcribing", "done", "failed")
 OPEN = ("queued", "fetching", "transcribing")
 COUNT_KEYS = ("written", "corrupt", "torn", "refused")
@@ -57,6 +64,7 @@ _REASON = re.compile(r"[a-z0-9_]{1,40}", re.ASCII)
 # keeps this much room per open entry, so an accepted entry can always finish.
 _RESERVE = 12 * MAX_TEXT + 256
 _JUNCTION = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+_log = logging.getLogger(__name__)
 _LOCK = threading.Lock()  # shared by every instance: two objects on one file never interleave a write
 
 
@@ -217,10 +225,11 @@ class MediaQueue:
     closed. The path is made absolute once and checked before the lock file opens; a path whose folder is
     missing, or whose lock file cannot be opened, is refused unreadable at open. A write that still finds the file at another size than this object last left it (a foreign raw
     append) is refused as file_changed and the object refuses until it is closed and reopened. Usable as a
-    context manager; after close() every call is Refused("closed").
+    context manager; after close() every call is Refused("closed"). clock gives the unix time in seconds.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, clock=time.time):
+        self._clock = clock
         self._lock = _LOCK
         self._held = None  # the writer-lock fd, held until close()
         self._entries = {}  # update_id -> Entry, in put order
@@ -376,6 +385,11 @@ class MediaQueue:
             try:
                 if self._compact(over):
                     refused = self._append_once(data + b"\n", room)
+                if refused == Refused("file_full") and self._broken is None:
+                    over = self._end + self._fresh_line + len(data) + 1 + room - MAX_FILE
+                    gone = self._old_done(over)
+                    if gone and self._compact(over, gone):
+                        refused = self._append_once(data + b"\n", room)
             except OSError:
                 return Refused("write_failed")  # the old file stands; the caller may try again
         if refused is not None:
@@ -396,14 +410,54 @@ class MediaQueue:
             except OSError:  # the line is fsynced or rolled back already; the handle is not trusted: refuse until reload
                 self._broken = "write_failed"
 
-    def _compact(self, over):
+    def _old_done(self, over):
+        """The update_ids of the oldest done entries whose lines free over plus DROP_RESERVE bytes, or as many as may
+        go when those still free over, else none. OSError when the file is not the one memory holds.
+
+        A line carries no write time: a done entry is as young as its message or the newest message queued
+        before its done line, whichever is later (a message dated past the clock says nothing on others).
+        """
+        now = self._clock()
+        cutoff = now - KEEP_S
+        if not any(e.state == "done" and e.descriptor.date <= cutoff for e in self._entries.values()):
+            return frozenset()  # without reading the file: a full queue answers every put this way
+        size, done, newest, read, inside = {}, {}, 0, 0, False
+        src, _ = self._opened(False)
+        with src:
+            while piece := src.readline(MAX_LINE + 1):
+                read += len(piece)
+                if read > self._end:
+                    raise OSError("queue file grew while read")
+                line = None if inside else self._decode(piece.removesuffix(b"\n"))
+                inside = not piece.endswith(b"\n")
+                if line is None:
+                    continue
+                uid = line["u"]
+                size[uid] = size.get(uid, 0) + len(self._dense(piece))  # what the rewrite would write for it
+                if line["s"] == "queued" and type(line["d"]["date"]) is int and newest < line["d"]["date"] <= now:
+                    newest = line["d"]["date"]
+                elif line["s"] == "done" and getattr(self._entries.get(uid), "state", None) == "done":
+                    done.pop(uid, None)
+                    done[uid] = newest  # in the order they finished
+        gone, freed = set(), 0
+        for uid in list(done)[:max(0, len(done) - KEEP_DONE)]:
+            if max(done[uid], self._entries[uid].descriptor.date) > cutoff:
+                continue
+            gone.add(uid)
+            freed += size[uid]
+            if freed >= over + DROP_RESERVE:
+                break
+        return frozenset(gone) if freed >= over else frozenset()
+
+    def _compact(self, over, gone=frozenset()):
         """Rewrite the file denser: True once replaced, False when too little would be gained (over always is enough).
 
-        Every line stays, in order; one this reader cannot read is copied byte for byte. OSError leaves the old
-        file in place. Runs under the writer lock with no handle open (Windows replaces no open file).
+        Every line stays, in order, but those of the update_ids in gone (_old_done), which memory forgets too; one
+        this reader cannot read is copied byte for byte. OSError leaves the old file in place. Runs under the
+        writer lock with no handle open (Windows replaces no open file).
         """
         least = min(MAX_FILE // 64, over)  # near the cap room for the one pending line is worth a rewrite too
-        if self._end - self._packed < least:  # new lines free at most their own size
+        if not gone and self._end - self._packed < least:  # new lines free at most their own size
             return False
         path = os.path.realpath(self._path)  # an 8.3 alias would become the new file's name
         tmp = path + ".compact"
@@ -429,6 +483,8 @@ class MediaQueue:
                         if read > self._end:
                             raise OSError("queue file grew while read")
                         kept = piece if inside else self._dense(piece)
+                        if gone and not inside and (self._decode(piece.removesuffix(b"\n")) or {}).get("u") in gone:
+                            kept = b""
                         inside = not piece.endswith(b"\n")
                         out.write(kept)
                         written += len(kept)
@@ -451,6 +507,10 @@ class MediaQueue:
                     pass
         _sync_dir(path)
         self._end = self._packed = written
+        for uid in gone:
+            del self._entries[uid]
+        if gone:
+            _log.warning("phone media queue full: %d old done records dropped", len(gone))
         return True
 
     def _dense(self, piece):

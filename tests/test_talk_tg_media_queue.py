@@ -990,6 +990,163 @@ class CrashTest(Base):
         self.assertEqual([self.q.get(i).text for i in range(1, n)], [self.TURKISH * 10] * (n - 1))
         self.assertEqual(self.q.counts["corrupt"], 0)
 
+    # TGQUEUE2: a full queue drops its oldest done records
+    NOW, DAY = 1800000000, 86400
+    OLD = NOW - 90 * DAY
+
+    @staticmethod
+    def item(uid, state="done", date=OLD, text="x" * 1000):
+        """The raw lines the queue writes for one document that reached state."""
+        rows = [{"u": uid, "s": "queued", "k": "document", "d": {
+            "chat_id": 7, "message_id": 1, "date": date, "file_id": "f", "file_size": None, "mime_type": None,
+            "caption": None}}]
+        rows += [{"u": uid, "s": "fetching"}] if state != "queued" else []
+        rows += {"done": [{"u": uid, "s": "done", "t": text}], "failed": [{"u": uid, "s": "failed", "r": "x"}]}.get(state, [])
+        return b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n" for r in rows)
+
+    def full(self, raw, over=1, **consts):
+        """The queue on raw, over bytes short of taking new(); consts are module constants for this test."""
+        self.q.close()
+        self.path.write_bytes(raw)
+        self.q = mq.MediaQueue(self.path, clock=lambda: self.NOW)
+        self.addCleanup(self.q.close)
+        held = len(self.q.pending(200)) + len(self.q.unfinished(200))
+        consts["MAX_FILE"] = len(raw) + len(self.item(9999, "queued")) + (held + 1) * mq._RESERVE - over
+        for name, value in consts.items():
+            patch = mock.patch.object(mq, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return raw
+
+    def new(self):
+        return self.q.put(9999, wire.Document(7, 1, self.OLD, "f", None, None, None))
+
+    def gone(self, uids):
+        return [u for u in uids if self.q.get(u) == mq.Refused("unknown")]
+
+    def test_a_full_queue_drops_only_old_done_records_and_takes_the_new_item(self):
+        one = len(self.item(1000, text="x" * 4000))  # every uid here has four digits
+        uids = range(1000, 2400)  # real constants: 1,000 stay, 1 MB is freed past the need
+        raw = self.full(b"".join(self.item(u, text="x" * 4000) for u in uids), over=5)
+        with self.assertLogs(mq.__name__, "WARNING") as logs:
+            self.assertEqual(self.new().state, "queued")
+        count = -(-(5 + 1024 * 1024) // one)
+        self.assertEqual(logs.output, ["WARNING:%s:phone media queue full: %d old done records dropped"
+                                       % (mq.__name__, count)])
+        for _ in range(2):  # in memory, then as a restart reads it
+            self.assertEqual((len(self.gone(uids)), self.gone(uids)[-1]), (count, uids[count - 1]))
+            self.assertEqual(self.q.get(9999).state, "queued")
+            self.assertEqual(self.q.counts["corrupt"], 0)
+            self.reopen()
+        self.assertTrue(self.path.read_bytes() == raw[count * one:] + self.item(9999, "queued"))  # 5 MB: no diff
+
+    def test_neg_open_and_failed_items_never_go(self):
+        stay = [self.item(1, "queued"), self.item(2, "fetching"), self.item(3, "failed"),
+                self.item(4, "queued") + b'{"u":4,"s":"done","t":"early"}\n',  # a done line that did not follow: open
+                b'{"u":77,"s":"done","t":"nobody"}\n', b"not json\n",
+                self.item(78, "queued", date="soon"),  # a date of the wrong type: counted, copied, ages nothing
+                b"y" * mq.MAX_LINE + b'y{"u":5,"s":"fetching"}\n']  # an overlong line is no line of item 5
+        self.full(b"".join(stay) + self.item(5) + self.item(6), KEEP_DONE=0)
+        self.assertEqual(self.new().state, "queued")
+        self.assertEqual(self.path.read_bytes(), b"".join(stay) + self.item(9999, "queued"))
+        self.assertEqual(self.gone(range(1, 7)), [5, 6])
+        self.assertEqual([self.q.get(u).state for u in (1, 2, 3, 4)], ["queued", "fetching", "failed", "queued"])
+
+    def test_neg_the_newest_thousand_and_the_last_thirty_days_stay(self):
+        uids = range(2000, 995, -1)  # finished in this order: the update_id does not decide
+        self.full(b"".join(self.item(u, text="x") for u in uids))
+        self.assertEqual(self.new().state, "queued")
+        self.assertEqual(len(self.gone(uids)), 5)
+        self.assertEqual(self.gone(uids), [2000, 1999, 1998, 1997, 1996])  # 1,005 records less the last 1,000
+        edge = self.NOW - 30 * self.DAY
+        self.full(self.item(1, date=edge + 1) + self.item(2) + self.item(3, date=edge), KEEP_DONE=0)
+        self.assertRefused(self.new(), "file_full")  # 2 and 3 finished after a message younger than 30 days
+        self.full(self.item(3, date=edge) + self.item(2) + self.item(1, date=edge + 1) + self.item(4), KEEP_DONE=0)
+        self.assertEqual(self.new().state, "queued")
+        self.assertEqual(self.gone((1, 2, 3, 4)), [2, 3])
+        self.full(self.item(1, date=self.NOW + 9) + self.item(2), KEEP_DONE=0)
+        self.assertEqual(self.new().state, "queued")
+        self.assertEqual(self.gone((1, 2)), [2])  # a date past the clock keeps its own record only
+
+    def test_neg_nothing_to_drop_is_still_file_full(self):
+        for name, raw, over, keep in (
+                ("open and failed", self.item(1, "queued") + self.item(2, "failed"), 1, 0),
+                ("the last ones", self.item(1) + self.item(2), 1, 2),
+                ("young", self.item(1, date=self.NOW), 1, 0),
+                ("too little", self.item(1) + self.item(2), 2 * len(self.item(1)) + 1, 0)):
+            with self.subTest(name), self.assertNoLogs(mq.__name__):
+                before = self.full(raw, over, KEEP_DONE=keep)
+                self.assertRefused(self.new(), "file_full")
+                self.assertOldFile(before)
+                self.assertEqual(self.gone((1, 2)), [] if b'"u":2,' in raw else [2])
+        self.full(self.item(1) + self.item(2), 2 * len(self.item(1)), KEEP_DONE=0)
+        self.assertEqual(self.new().state, "queued")  # just enough, the reserve is not
+
+    def test_neg_an_overlong_line_that_ends_like_a_line_frees_nothing(self):
+        size = len(self.item(1))
+        self.full(self.item(1) + b"y" * mq.MAX_LINE + b'y{"u":1,"s":"fetching"}\n', KEEP_DONE=0)
+        self.assertEqual(self.q._old_done(size), {1})
+        self.assertEqual(self.q._old_done(size + 1), frozenset())
+
+    def test_neg_nothing_is_dropped_once_the_queue_is_broken(self):
+        self.full(self.item(1, text="\u0131" * 1000) + self.item(2), 4001, KEEP_DONE=0)  # the first rewrite frees 4000
+        real, calls = self.q._append_once, []
+
+        def close_fails(data, room):
+            calls.append(1)
+            got = real(data, room)
+            if len(calls) == 2:
+                self.q._broken = "write_failed"
+            return got
+        with mock.patch.object(self.q, "_append_once", close_fails):
+            self.assertRefused(self.new(), "file_full")
+        self.assertEqual(len(calls), 2)
+        self.reopen()
+        self.assertEqual(self.gone((1, 2)), [])
+
+    def test_a_done_item_out_of_the_queue_reads_no_file_when_none_is_old(self):
+        self.full(self.item(1, date=self.NOW), KEEP_DONE=0)
+        with mock.patch.object(self.q, "_opened", side_effect=AssertionError("read")):
+            self.assertEqual(self.q._old_done(1), frozenset())
+
+    def test_neg_a_queue_file_that_grows_under_the_search_is_left_alone(self):
+        raw = self.full(self.item(1) + self.item(2), KEEP_DONE=0)
+        real = self.q._opened
+
+        def grow(write):
+            with open(self.path, "ab") as f:
+                f.write(self.item(3))
+            return real(write)
+        with mock.patch.object(self.q, "_opened", side_effect=grow), self.assertRaisesRegex(OSError, "grew"):
+            self.q._old_done(1)
+        self.assertEqual(self.path.read_bytes(), raw + self.item(3))
+
+    def test_neg_a_crash_in_the_rewrite_keeps_the_old_file(self):
+        class Crash(BaseException):
+            pass
+        before = self.full(self.item(1) + self.item(2) + self.item(3), KEEP_DONE=1)
+        held, real = self.entries(), self.q._compact
+        limit = mq.MAX_FILE
+        for step, error in (("fsync", Crash), ("replace", Crash), ("fsync", OSError), ("replace", OSError)):
+            def broken(over, gone=frozenset(), step=step, error=error):
+                if not gone:
+                    return real(over)
+                with mock.patch.object(mq.os, step, side_effect=error()):
+                    return type(self.q)._compact(self.q, over, gone)
+            with self.subTest(step=step, error=error), mock.patch.object(self.q, "_compact", broken):
+                if error is Crash:
+                    with self.assertRaises(Crash):
+                        self.new()
+                else:
+                    self.assertRefused(self.new(), "write_failed")
+            self.assertOldFile(before)
+            self.assertEqual(self.entries(), held)  # memory still holds what the file holds
+        self.reopen()
+        self.assertEqual((self.entries(), self.q.counts["corrupt"], mq.MAX_FILE), (held, 0, limit))
+        self.q._clock = lambda: self.NOW
+        self.assertEqual(self.new().state, "queued")
+        self.assertEqual(self.gone((1, 2, 3)), [1, 2])
+
 
 class StaticTest(unittest.TestCase):
     def test_no_network_subprocess_or_environment_use(self):
@@ -1002,7 +1159,7 @@ class StaticTest(unittest.TestCase):
                 names |= {(node.module or "").split(".")[0]} | {a.name for a in node.names}
         self.assertLessEqual(names, {"__future__", "annotations", "heapq", "json", "os", "re", "stat", "threading",
                                      "dataclasses", "dataclass", "pathlib", "Path", "jarvis", "telegram_wire",
-                                     "msvcrt", "fcntl", "app_home"})  # app_home: standard library only
+                                     "msvcrt", "fcntl", "app_home", "logging", "time"})  # app_home: standard library only
         attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         self.assertFalse(attrs & {"environ", "getenv", "system", "popen", "socket", "urlopen"})
 
