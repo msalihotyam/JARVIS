@@ -30,7 +30,7 @@ import warnings
 import zipfile
 import zlib
 from unittest import mock
-from xml.etree.ElementTree import canonicalize
+from xml.etree.ElementTree import canonicalize, fromstring
 
 from jarvis import studio_xlsx
 from jarvis.studio_deps import STUDIO_MISSING, Refused
@@ -1410,10 +1410,10 @@ def shared_rows(*texts, kind="shared"):
                                              '<c r="A%d"><f>%s</f></c>' % (at, text)) for at, text in enumerate(texts, 1))
 
 
-def names_part(*names):
+def names_part(*names, more="", sheets=("S1",)):
     """The workbook part with defined names: (name, localSheetId or None, text)."""
-    return workbook_part("<definedNames>%s</definedNames>" % "".join('<definedName name="%s"%s>%s</definedName>' % (
-        name, "" if sheet is None else ' localSheetId="%s"' % sheet, text) for name, sheet, text in names))
+    return workbook_part("<definedNames>%s</definedNames>%s" % ("".join('<definedName name="%s"%s>%s</definedName>' % (
+        name, "" if sheet is None else ' localSheetId="%s"' % sheet, text) for name, sheet, text in names), more), sheets)
 
 
 def editable_bytes(changes=None, **parts):
@@ -2815,6 +2815,76 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
                           ("merged", self.cell_file(self.ONE + '<c r="B1" s="1"/>', after=merge))):
             with self.subTest(name=name):
                 self.assertEqual(self.derived(raw)[1]["S1"]["B2"].value, 7)
+
+    def named(self, *names, sheets=("S1",), after=""):
+        """derive_xlsx of a workbook with these defined names (names_part), each sheet with the XML after."""
+        parts = {"xl/worksheets/sheet%d.xml" % at: sheet_part('<row r="1"><c r="A1"><v>1</v></c></row>', after)
+                 for at in range(1, len(sheets) + 1)}
+        return studio_xlsx.derive_xlsx(editable_bytes(
+            parts, book=names_part(*names, more="<calcPr/>", sheets=sheets),
+            rels=rels_part(*(("worksheet", part[3:]) for part in parts))), [{**STEP, "sheet": sheets[0]}])
+
+    def test_derive_refuses_a_defined_name_saved_another_way(self):  # CDX-XLSXDERIVE1RLFIXR2 F11
+        if self.absent():
+            return
+        area, titles, names = "_xlnm.Print_Area", "_xlnm.Print_Titles", "_xlnm._FilterDatabase"
+        for why, name, text in (
+                ("two ranges out of order", area, "'S1'!$D$1:$F$10,'S1'!$A$1:$B$10"),
+                ("three columns C, B, A", area, "S1!$C$1:$C$9,S1!$B$1:$B$9,S1!$A$1:$A$9"),
+                ("a range twice", area, "S1!$A$1:$B$2,S1!$A$1:$B$2"),
+                ("a range twice, apart", area, "S1!$A$1:$B$2,S1!$D$1,S1!$A$1:$B$2"),
+                ("another sheet", area, "S2!$A$1:$B$2"), ("columns before rows", titles, "S1!$A:$B,S1!$1:$2"),
+                ("not the range of the filter", names, "S1!$A$1:$B$3"), ("a reserved word", "Criteria", "S1!$A$1")):
+            with self.subTest(why=why):
+                self.assertEqual(self.named((name, "0", text), sheets=("S1", "S2"), after='<autoFilter ref="A1:B2"/>'),
+                                 self.LOST)
+        self.assertEqual(self.named((area, "0", "S1!$A$1:$B$2"), (area, "1", "S2!$D$1,S2!$A$1"), sheets=("S1", "S2")),
+                         self.LOST)
+
+    def test_derive_keeps_the_references_of_a_defined_name(self):  # CDX-XLSXDERIVE1RLFIXR2 F11
+        if self.absent():
+            return
+        area, titles, after = "_xlnm.Print_Area", "_xlnm.Print_Titles", '<autoFilter ref="A1:B2"/>'
+        for names, sheet, after in (
+                ([(area, "0", "S1!$A$1:$C$9")], "S1", ""), ([(area, "0", "'S1'!$B$2")], "S1", ""),
+                ([(area, "0", "S1!$A$1:$B$9,S1!$D$1:$F$9")], "S1", ""),
+                ([(titles, "0", "S1!$1:$2,S1!$A:$B")], "S1", ""), ([(titles, "0", "S1!$A:$B")], "S1", ""),
+                ([(area, "0", "'a''b $c'!$A$1:$B$2"), (titles, "0", "'a''b $c'!$1:$1")], "a'b $c", ""),
+                ([("_xlnm._FilterDatabase", "0", "S1!$A$1:$B$2"), (area, "0", "S1!$A$1:$B$2")], "S1", after),
+                ([(area, "0", "S1!$A$1")], "S1", after),
+                ([("_xlnm._FilterDatabase", "0", "S1!A1:B2")], "S1", after),
+                ([("Two", None, "S1!$D$1:$E$2,S1!$A$1:$B$2,S1!$A$1:$B$2"), ("Two", "0", "S1!$B$1,S1!$A$1"),
+                  ("Rate", None, "0.19")], "S1", "")):
+            with self.subTest(names=names):
+                out = self.named(*names, sheets=(sheet,), after=after)
+                self.assertIsInstance(out, bytes, str(out)[:80])
+                with zipfile.ZipFile(io.BytesIO(out)) as z:
+                    saved = fromstring(z.read("xl/workbook.xml")).iter("{%s}definedName" % MAIN_NS)
+                got = {(one.get("name"), one.get("localSheetId")): one.text for one in saved}
+                for name, at, text in names:
+                    self.assertEqual(got[name, at].replace("'S1'", "S1").replace("$", ""),
+                                     text.replace("'S1'", "S1").replace("$", ""))
+
+    def test_derive_refuses_a_user_name_the_library_changed(self):  # CDX-XLSXDERIVE1RLFIXR2 F11
+        if self.absent():
+            return
+        import openpyxl
+        load, save, raw = openpyxl.load_workbook, openpyxl.Workbook.save, editable_bytes(
+            book=names_part(("Two", None, "S1!$D$1,S1!$A$1"), more="<calcPr/>"))
+        for text, sheet, taken in (("S1!$D$1,S1!$A$1", None, True), ("S1!$A$1,S1!$D$1", None, False),
+                                   ("S1!$D$1", None, False), ("S1!$D$1,S1!A$1", None, False),
+                                   ("S1!$D$1,S1!$A$1", "S1", False), (None, None, False), ("", None, False)):
+            def change(wb):
+                name = wb.defined_names["Two"] if text == "" else wb.defined_names.pop("Two")
+                if text is not None:  # None: the name is gone; "": a second one is there
+                    (wb[sheet] if sheet else wb).defined_names.add(type(name)(
+                        "Two" if text else "More", attr_text=text or "S1!$A$1"))
+                return wb
+            for owner, name, changing in ((openpyxl, "load_workbook", lambda *a, **k: change(load(*a, **k))),
+                                          (openpyxl.Workbook, "save", lambda wb, to: save(change(wb), to))):
+                with self.subTest(text=text, sheet=sheet, when=name), mock.patch.object(owner, name, changing):
+                    out = studio_xlsx.derive_xlsx(raw, [STEP])
+                    self.assertEqual(type(out) if taken else out, bytes if taken else self.LOST, str(out)[:80])
 
     def settings_file(self, book="", view="", calc=""):
         return editable_bytes(book=workbook_part("<calcPr %s/>" % calc).replace(

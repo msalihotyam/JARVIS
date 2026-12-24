@@ -81,7 +81,9 @@ and an alignment of 0, so a table or table style with one refuses. A cell a step
 style of its row, else of its column (_inherit), and is compared with it (XLSXDERIVE1RL).
 The attributes of workbookPr, calcPr and each workbookView (_settings) and the name, type and value of each
 custom property are compared too; a property linked to a cell (linkTarget) is not_editable:content
-(XLSXDERIVE1RLFIX).
+(XLSXDERIVE1RLFIX). Each defined name of the file (_names) is compared by sheet, name and its references in
+their order (XLSXDERIVE1RLFIX2): openpyxl sorts the ranges of a print area, writes a repeated one once and
+puts the title rows before the columns, so a file that says it another way refuses.
 Dates stay dates. Not kept, and accepted: stored formula results (Excel calculates them on opening),
 the application properties, author stamps (fixed as in render_xlsx), what Excel notes about itself in
 the extension lists of the workbook and the styles, in a header or footer all but one font, size and
@@ -1154,7 +1156,7 @@ def _editable(manifest):
 
     if any(link not in _ROOT_PARTS.items() for link in links("")):
         raise _No("not_editable:relation")
-    sheets, whole = _book_counts(manifest["xl/workbook.xml"])
+    sheets, whole, _ = _book_counts(manifest["xl/workbook.xml"])
     found = links("xl/workbook.xml")
     parts = [part for kind, part in found if kind == _SHEET_REL]
     if any(link[0] != _SHEET_REL and link not in _BOOK_PARTS.items() for link in found) \
@@ -1274,9 +1276,9 @@ def _properties(body):
 
 
 def _book_counts(body):
-    """([(sheet name, relationship Id)], counts) of the workbook part. A print range openpyxl cannot
-    read is dropped with a warning that quotes it, and its pattern for titles is quadratic: only the
-    plain form, bounded, passes."""
+    """([(sheet name, relationship Id)], counts, the names for _names) of the workbook part. A print
+    range openpyxl cannot read is dropped with a warning that quotes it, and its pattern for titles is
+    quadratic: only the plain form, bounded, passes."""
     buf, sheets, names = [], [], []
 
     def visit(path, name, attrs):
@@ -1308,7 +1310,24 @@ def _book_counts(body):
             whole["titles"] += 1 + (len(_PRINT_TITLE.findall(text)) > 1)
         elif name != "_xlnm._FilterDatabase":  # openpyxl writes that one anew from the sheet's filter
             raise _No("not_editable:names")
-    return sheets, whole
+    return sheets, whole, names
+
+
+def _names(names):
+    """{(sheet number or None, name): [the references of each entry, in order]} of the defined names. In a
+    reserved one openpyxl writes quotes around the sheet name and the dollar signs its own way: taken out."""
+    found = {}
+    for name, sheet, text in names:
+        said = [text]
+        if name.startswith("_xlnm."):
+            said = []
+            for reference in text.split(","):
+                title, _, cells = reference.rpartition("!")
+                if title[:1] == title[-1:] == "'":
+                    title = title[1:-1]
+                said.append((title, cells.replace("$", "")))
+        found.setdefault((sheet and int(sheet), name), []).append(said)
+    return found
 
 
 def _sheet_counts(body, cover):
@@ -1810,12 +1829,13 @@ def _settings(body):
 
 def _facts(manifest, known):
     """({sheet name: _sheet_facts}, _formats, [the _looks of every part that has some, _settings,
-    _properties]) of a workbook."""
+    _properties], _names) of a workbook."""
     rels = _relations(manifest["xl/_rels/workbook.xml.rels"])
     strings = _strings(manifest["xl/sharedStrings.xml"], _shown) if "xl/sharedStrings.xml" in manifest else []
     sheets, dxfs = {}, {}
     formats = _formats(manifest.get("xl/styles.xml"), known, dxfs)
-    for name, rel in _book_counts(manifest["xl/workbook.xml"])[0]:
+    listed, _, names = _book_counts(manifest["xl/workbook.xml"])
+    for name, rel in listed:
         target = rels[rel]["Target"]
         part = target[1:] if target.startswith("/") else posixpath.normpath("xl/" + target)
         own = "%s/_rels/%s.rels" % posixpath.split(part)
@@ -1823,7 +1843,8 @@ def _facts(manifest, known):
     looks = [_looks(body, dxfs) for part, body in manifest.items() if part.casefold().endswith((".xml", ".rels"))]
     custom = manifest.get("docProps/custom.xml")
     return sheets, formats, [collections.Counter(filter(None, looks)),  # openpyxl gives the parts new names
-                             _settings(manifest["xl/workbook.xml"]), _properties(custom) if custom else []]
+                             _settings(manifest["xl/workbook.xml"]), _properties(custom) if custom else []], \
+        _names(names)
 
 
 def _same_format(one, other, seen, place=None):
@@ -1850,16 +1871,20 @@ _UNREAD = (_No, ValueError, OverflowError, LookupError, TypeError)  # _facts of 
 def _untouched(before, after, asked, shared, known):
     """Whether the saved workbook says of everything no step asked for what the source says: each cell's
     value and format, the formats of rows and columns, the column widths, the merged ranges, the links, the
-    rules, every dxf that anything refers to, the validations, the settings and the
-    properties. A cell a step has written keeps the format
+    rules, every dxf that anything refers to, the validations, the settings, the
+    properties and the defined names. A cell a step has written keeps the format
     it had in the source; one that was not there has the whole format of its row, else of its column.
     before: the _facts of the source, made with known; after: the parts of the result; asked and shared:
     {sheet name: addresses of the steps} and {sheet name: {address: formula}}."""
     seen = {}
     try:
-        (sheets, formats, rest), (saved, saved_formats, saved_rest) = before, _facts(after, known)
+        (sheets, formats, rest, names), (saved, saved_formats, saved_rest, saved_names) = before, _facts(after, known)
         if rest != saved_rest:
             return False
+        for key in names.keys() | saved_names.keys():  # the name of a filter goes and comes with the filter
+            if names.get(key) != saved_names.get(key) and (
+                    key[1] != "_xlnm._FilterDatabase" or key in names and key in saved_names):
+                return False
         for name, source in sheets.items():
             result = saved[name]
             if any(source[key] != result[key] for key in ("merged", "rules", "validations", "widths")):
