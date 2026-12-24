@@ -6,13 +6,17 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import socket
 import sqlite3
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
+
+from jarvis import n6_kpi
 
 ROOT = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location("n6_m6_run", ROOT / "scripts" / "n6_m6_run.py")
@@ -205,11 +209,242 @@ class M6PinAndScoreTests(unittest.TestCase):
         names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         names |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
         allowed = {"__future__", "argparse", "hashlib", "json", "os", "re", "secrets", "subprocess", "sys",
-                   "tempfile", "pathlib", "jarvis.work_checks", "jarvis.work_evidence",
+                   "tempfile", "pathlib", "time", "datetime", "jarvis", "n6_group_gate", "jarvis.work_checks", "jarvis.work_evidence",
                    "jarvis.work_regress", "jarvis.work_review", "jarvis.workers.base"}
         self.assertEqual(names - allowed, set())
         users = [p for p in (ROOT / "jarvis").rglob("*.py") if "n6_m6" in p.read_text(encoding="utf-8")]
         self.assertEqual(users, [])
+
+
+AT = datetime(2026, 12, 24, 9, 0, tzinfo=timezone.utc)
+
+
+class M6KpiTests(unittest.TestCase):
+    """--kpi: a stand-in main checkout and worktree with their own live databases, and the packet's copy."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.main, self.packet = self.tmp / "main", self.tmp / "packet"
+        self.work = self.main / ".claude" / "worktrees" / "W"
+        self.packet.mkdir()
+        self.live = [self.work / "build" / "n6" / "kpi.db", self.main / "build" / "n6" / "kpi.db"]
+        self.db = self.packet / "copy.db"
+        for path in (*self.live, self.db):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            n6_kpi.record(path, self.row("CASEA1"))
+        (self.main / ".git" / "worktrees" / "W").mkdir(parents=True)
+        (self.work / ".git").write_bytes(f"gitdir: {self.main.as_posix()}/.git/worktrees/W\n".encode())
+        self.patch(m6, "ROOT", self.work)
+
+    def patch(self, *args, **kwargs):
+        patcher = mock.patch.object(*args, **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    @staticmethod
+    def row(sid, source="n6"):
+        return n6_kpi.KpiRow(sid, source, True, 0, 0, 5, 1.0, 0, AT, origin="replay")
+
+    @staticmethod
+    def results():
+        a = {"outcome": "accepted", "receipt": "PASS", "post_accept_failed": False, "attempts": 1,
+             "root_causes": [], "writer_sessions": 1, "review_sessions": 1, "seconds": 1.5}
+        b = {"outcome": "blocked", "receipt": "INVALID", "attempts": 1, "root_causes": [], "writer_sessions": 1,
+             "review_sessions": 1, "seconds": 2.5}
+        c = {**a, "attempts": 2, "root_causes": ["C-1"], "writer_sessions": 2, "check_failures": 1, "seconds": 3.5}
+        return {"A": a, "B": b, "C": c}
+
+    def passing(self):
+        self.patch(m6, "run_all", side_effect=lambda _s: self.results())
+        self.patch(m6, "score", side_effect=lambda _r: (True, "OVERALL PASS"))
+
+    def refused(self, path, reason, *more):
+        """Exit 2 with this reason, no scenario run, not one byte changed."""
+        before = _tree_sha(self.tmp)
+        with mock.patch.object(m6, "run_all", side_effect=AssertionError("ran")):
+            code, out = _main("--kpi", str(path), *more)
+        self.assertEqual(code, 2, out)
+        self.assertRegex(out, f"^REFUSED: .*{reason}")
+        self.assertEqual(_tree_sha(self.tmp), before)
+
+    def test_neg_live_database_of_this_and_the_main_checkout(self):
+        for live in self.live:
+            with self.subTest(live=live):
+                self.refused(live, "live KPI database")
+                self.refused(live.parent / ".." / "n6" / "kpi.db", "live KPI database")
+
+    def test_neg_live_database_by_a_relative_path(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.main / "build")
+        self.refused(Path("n6") / "kpi.db", "live KPI database")
+
+    def test_neg_live_database_in_another_letter_case(self):
+        other = str(self.live[1]).replace("kpi.db", "KPI.DB")
+        self.refused(other, "live KPI database" if os.path.exists(other) else "does not exist")
+
+    def test_neg_live_database_through_a_link(self):
+        for n, live in enumerate(self.live):
+            with self.subTest(live=live):
+                hard, folder = self.packet / f"hard{n}.db", self.packet / f"folder{n}"
+                os.link(live, hard)
+                if os.name == "nt":
+                    import _winapi
+                    _winapi.CreateJunction(str(live.parent), str(folder))
+                else:
+                    folder.symlink_to(live.parent, target_is_directory=True)
+                self.refused(hard, "live KPI database")
+                self.refused(folder / "kpi.db", "live KPI database")
+                hard.unlink()
+
+    def test_neg_main_checkout_unknown(self):
+        git = self.work / ".git"
+        good = git.read_bytes()
+        for raw in (b"", b"gitdir: \n", b"x" + good, good + b"y\n", good.replace(b"worktrees/W", b"modules/W"),
+                    b"gitdir: " + b"./" * 2500 + good[8:]):
+            with self.subTest(raw=raw[:60]):
+                git.write_bytes(raw)
+                self.refused(self.db, "main checkout")
+        git.unlink()
+        self.refused(self.db, "--kpi: ")
+
+    def test_main_checkout_itself_and_a_relative_gitdir(self):
+        (self.work / ".git").write_bytes(b"gitdir: ../../../.git/worktrees/W\n")
+        self.assertEqual([os.path.normcase(p) for p in m6.live_kpis()], [os.path.normcase(p) for p in self.live])
+        with mock.patch.object(m6, "ROOT", self.main):
+            self.assertEqual(m6.live_kpis(), (self.live[1],))
+
+    def test_neg_path_does_not_exist(self):
+        for path in (self.packet / "absent.db", self.packet / "no" / "copy.db"):
+            with self.subTest(path=path):
+                self.refused(path, "does not exist")
+
+    def test_neg_not_a_regular_file(self):
+        self.refused(self.packet, "not a regular file")
+
+    def test_neg_odd_path_text(self):
+        for path in ("", "a\0b", str(self.packet / "\u015f\ud800.db")):
+            with self.subTest(path=ascii(path)):
+                self.refused(path, "--kpi: ")
+
+    def test_neg_file_beside_the_database(self):
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix):
+                beside = Path(f"{self.db}{suffix}")
+                beside.write_bytes(b"")
+                self.refused(self.db, f"a {suffix} file")
+                beside.unlink()
+
+    def test_neg_database_already_holds_a_scenario_row(self):
+        for sid, source in (("A", "n6"), ("B", "conveyor"), ("C", "n6")):
+            with self.subTest(sid=sid):
+                path = self.packet / f"{sid}.db"
+                n6_kpi.record(path, self.row(sid, source))
+                self.refused(path, f"already holds a row of {sid}")
+
+    def test_neg_not_a_database(self):
+        self.db.write_bytes(b"not a database, only text\n")
+        self.refused(self.db, "not an SQLite database")
+
+    def test_neg_out_is_the_database(self):
+        self.refused(self.db, "name the same file", "--out", str(self.db))
+
+    def test_a_failed_run_writes_no_row(self):
+        accepted_b = {**self.results(), "B": self.results()["A"]}
+        for results in (accepted_b, {**self.results(), "C": None}):
+            before = _tree_sha(self.tmp)
+            with mock.patch.object(m6, "run_all", return_value=results):
+                code, out = _main("--kpi", str(self.db))
+            self.assertEqual(code, 1)
+            self.assertTrue(out.endswith("OVERALL FAIL\n"), out)
+            self.assertEqual(_tree_sha(self.tmp), before)
+
+    def fault(self, reason):
+        before = _tree_sha(self.tmp)
+        code, out = _main("--kpi", str(self.db))
+        self.assertEqual(code, 2)
+        self.assertEqual(out.splitlines()[0], "OVERALL PASS")
+        self.assertRegex(out.splitlines()[1], f"^REFUSED: no KPI row written: .*{reason}")
+        self.assertEqual(_tree_sha(self.tmp), before)
+
+    def test_a_fault_on_the_third_row_leaves_none(self):
+        self.passing()
+        real, seen = n6_kpi.record, []
+
+        def record(path, row):
+            seen.append(row.slice_id)
+            if row.slice_id == "C":
+                raise sqlite3.OperationalError("disk full")
+            real(path, row)
+        self.patch(m6.n6_kpi, "record", record)
+        self.fault("disk full")
+        self.assertEqual(seen, ["A", "B", "C"])
+
+    def test_a_fault_when_the_copy_takes_its_place_leaves_no_part_file(self):
+        self.passing()
+        self.patch(m6.os, "replace", side_effect=PermissionError("in use"))
+        self.fault("in use")
+
+    def test_a_row_that_came_during_the_run_is_refused(self):
+        self.passing()
+        n6_kpi.record(self.db, self.row("A", "conveyor"))
+        self.patch(m6, "kpi_path", return_value=self.db)  # the first look saw no row
+        self.fault("already holds a row of A")
+
+    def test_rows_of_a_passed_run(self):
+        self.passing()
+        self.patch(m6, "datetime", mock.Mock(now=lambda tz: AT if tz is timezone.utc else None))
+        code, out = _main("--kpi", str(self.db))
+        self.assertEqual((code, out), (0, "OVERALL PASS\nKPI ROWS A, B, C written\n"))
+        self.assertEqual(n6_kpi.rows(self.db), tuple(
+            n6_kpi.KpiRow(sid, "n6", passed, 0, 0, 0, seconds, 0, AT, origin="replay")
+            for sid, passed, seconds in (("A", True, 1.5), ("B", False, 2.5), ("C", True, 3.5))
+        ) + (self.row("CASEA1"),))
+        self.assertEqual([p.name for p in self.packet.iterdir()], ["copy.db"])
+
+    def test_a_failed_hidden_check_is_one_defect(self):
+        results = self.results()
+        results["C"]["post_accept_failed"] = True
+        self.assertEqual([r.post_accept_defects for r in m6.kpi_rows(results, AT)], [0, 0, 1])
+
+    def test_seconds_of_each_scenario_and_none_for_a_broken_one(self):
+        ticks = iter([10.0, 11.5, 20.0, 30.0, 34.0])
+        with mock.patch.object(m6, "run_scenario", side_effect=[{"x": 1}, RuntimeError("broken"), {"x": 3}]):
+            got = m6.run_all([{"id": sid} for sid in m6.IDS], clock=lambda: next(ticks))
+        self.assertEqual(got, {"A": {"x": 1, "seconds": 1.5}, "B": None, "C": {"x": 3, "seconds": 4.0}})
+
+    def test_without_the_option_nothing_changes(self):
+        for name in ("kpi_path", "kpi_rows", "write_kpi", "live_kpis"):
+            self.patch(m6, name, side_effect=AssertionError(name))
+        out_file = self.packet / "score.txt"
+        for ok, code in ((True, 0), (False, 1)):
+            text = f"A PASS\nOVERALL {'PASS' if ok else 'FAIL'}"
+            with mock.patch.object(m6, "run_all", return_value={}), \
+                    mock.patch.object(m6, "score", return_value=(ok, text)):
+                self.assertEqual(_main("--out", str(out_file)), (code, text + "\n"))
+            self.assertEqual(out_file.read_bytes(), (text + "\n").replace("\n", os.linesep).encode())
+
+    def test_end_to_end_the_rows_pass_the_phase3_gate(self):
+        from tests import test_n6_judge_pack as builder, test_n6_phase3_gate as phase3
+        root = self.tmp / "packet_root"
+        root.mkdir()
+        builder._fixture(root)
+        db = root / "build" / "n6" / "kpi.db"
+        db.unlink()  # rows of the set as a good packet has them, none of A, B, C
+        for (slice_id, _), row in phase3.good_rows(builder.IDS).items():
+            if slice_id not in m6.IDS:
+                n6_kpi.record(db, row)
+        code, out = _main("--kpi", str(db))  # the real scenarios
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out.endswith("OVERALL PASS\nKPI ROWS A, B, C written\n"), out)
+        self.assertTrue(all(r.finish_seconds > 0 for r in n6_kpi.rows(db) if r.slice_id in m6.IDS))
+        code, said = builder._main(root)
+        self.assertEqual(code, 0, said)
+        packet = builder._packet(root)
+        folder = packet.with_name(packet.name + ".inputs")
+        _, facts = phase3._REAL_REBUILD({p.name: p.read_bytes() for p in folder.iterdir()})
+        phase3.gate._check_rows(facts)
 
 
 if __name__ == "__main__":

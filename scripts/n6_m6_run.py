@@ -6,8 +6,11 @@ git repo: a fake writer commits the scenario's attempt files, the visible check 
 ``python -m unittest``, the real review gate (``review_slice``) judges the diff through a fake
 read-only reviewer that applies the scenario's rules, a retry needs a ``root_cause_ok`` record
 and stays within ``RETRY_CAP`` attempts, and an accepted slice gets a signed receipt and then the
-hidden post-accept check. No network, no model, no database; nothing is written under
-``dev/n6/acceptance/``.
+hidden post-accept check. No network, no model; nothing is written under ``dev/n6/acceptance/``.
+
+``--kpi PATH`` (N6P3ROWS1) is the only use of a database: after OVERALL PASS it adds the n6 rows A, B and C
+to PATH, a copy made for the judge packet, all three or none. A PATH it cannot take is refused (exit 2)
+before a scenario runs; rows that cannot be written are exit 2 too, and PATH keeps its bytes.
 
 KPIs: ``accepted_per_quota`` = accepted slices / fake worker sessions (writer attempts plus
 review sessions); ``post_accept_failures`` = accepted slices whose hidden check fails. A reading
@@ -24,21 +27,27 @@ import secrets
 import subprocess  # nosec B404 - local git and python -m unittest in a temp repo only
 import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+sys.path.append(str(ROOT / "scripts"))  # sibling n6_group_gate when loaded by path; appended so it shadows nothing
 
+from jarvis import n6_kpi  # noqa: E402
 from jarvis.work_checks import CheckResult  # noqa: E402
 from jarvis.work_evidence import PASS, InvocationRecord, receipt_verdict  # noqa: E402
 from jarvis.work_regress import RETRY_CAP, RegressionVerdict, root_cause_ok  # noqa: E402
 from jarvis.work_review import BLOCKING, review_slice  # noqa: E402
 from jarvis.workers.base import AgentProfile, WorkerResult  # noqa: E402
+from n6_group_gate import proven  # noqa: E402
 
 SCENARIOS = ROOT / "dev" / "n6" / "acceptance" / "m6" / "scenarios.json"
 ACCEPTANCE = ROOT / "dev" / "n6" / "acceptance"
 IDS = ("A", "B", "C")
+GIT_FILE_CAP = 4096  # a worktree's .git file is one short line
 WRITER, REVIEWER = "claude", "codex"
 SESSION_CAP = 4
 PINNED_SHA = "a9531bcaaa23fcc04ee5c0c1e28b3e9dcc904ac560d5f427d32dd606ca1afc2a"
@@ -80,6 +89,82 @@ def out_path(raw: str) -> Path:
     if Path(os.path.normcase(str(path))).is_relative_to(forbidden):
         raise Refused("the runner never writes under dev/n6/acceptance/")
     return path
+
+
+def live_kpis() -> tuple[Path, ...]:
+    """The live KPI databases: of this checkout and, in a worktree, of the main one. Doubt is a refusal."""
+    roots, git = [ROOT], ROOT / ".git"
+    if not git.is_dir():  # a .git that is absent or cannot be read is refused as well
+        with git.open("rb") as handle:
+            raw = handle.read(GIT_FILE_CAP + 1)
+        found = re.fullmatch(rb"gitdir: ([^\r\n]+)\r?\n?", raw)
+        gitdir = (ROOT / os.fsdecode(found[1])).resolve() if found and len(raw) <= GIT_FILE_CAP else None
+        if gitdir is None or gitdir.parent.name != "worktrees":
+            raise Refused("the main checkout, and so its live KPI database, cannot be told from .git")
+        roots.append(gitdir.parents[2])
+    return tuple(root / "build" / "n6" / "kpi.db" for root in roots)
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)  # the file itself: a link, letter case or relative path changes nothing
+    except FileNotFoundError:
+        return False
+
+
+def _why(exc: Exception) -> str:
+    return str(exc).encode("ascii", "backslashreplace").decode("ascii")  # any console can print it
+
+
+def _no_rows_yet(copy: Path | None) -> Path:
+    if copy is None:
+        raise Refused("--kpi: the path does not exist")
+    held = sorted({row.slice_id for row in n6_kpi.rows(copy)} & set(IDS))
+    if held:
+        raise Refused(f"--kpi: the database already holds a row of {', '.join(held)}")
+    return copy
+
+
+def kpi_path(raw: str, out: Path | None) -> Path:
+    path = Path(raw)
+    try:
+        if any(_same_file(path, live) for live in live_kpis()):
+            raise Refused("--kpi: this is the live KPI database; give a copy of it")
+        if out is not None and _same_file(path, out):
+            raise Refused("--kpi and --out name the same file")
+        with proven(path) as copy:  # regular file, no link, nothing beside it, a sound KPI database
+            _no_rows_yet(copy)
+    except (OSError, ValueError) as exc:  # GateError is a ValueError
+        raise Refused(f"--kpi: {_why(exc)}") from exc
+    return path
+
+
+def kpi_rows(results: dict, now: datetime) -> list[n6_kpi.KpiRow]:
+    """The rows of a passed run; the workers are fake and nobody is asked, so quota and interventions are 0."""
+    return [n6_kpi.KpiRow(
+        slice_id=sid, source="n6", passed=results[sid]["outcome"] == "accepted",
+        post_accept_defects=1 if results[sid].get("post_accept_failed") else 0, salih_interventions=0,
+        quota_tokens=0, finish_seconds=results[sid]["seconds"], security_incidents=0, recorded_at=now,
+        origin="replay") for sid in IDS]
+
+
+def write_kpi(path: Path, rows: list[n6_kpi.KpiRow]) -> None:
+    """All rows or none: they go into a private copy, which then takes the place of ``path`` in one step."""
+    part = None
+    try:
+        with proven(path) as found:
+            copy = _no_rows_yet(found)  # again: the scenarios took their time
+            for row in rows:
+                n6_kpi.record(copy, row)
+            data = copy.read_bytes()
+        handle, part = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".part", dir=path.parent)
+        with os.fdopen(handle, "wb") as file:
+            file.write(data)
+        os.replace(part, path)
+    except Exception as exc:  # fail closed: whatever broke, ``path`` still has its old bytes
+        if part is not None:
+            Path(part).unlink(missing_ok=True)
+        raise Refused(f"no KPI row written: {_why(exc)}") from exc
 
 
 def _env(gitconfig: Path) -> dict:
@@ -218,7 +303,7 @@ def run_scenario(sc: dict, work: Path, env: dict, key: bytes) -> dict:
     return res
 
 
-def run_all(scenarios: list[dict]) -> dict:
+def run_all(scenarios: list[dict], clock=time.monotonic) -> dict:
     key = secrets.token_bytes(32)
     results: dict = {}
     with tempfile.TemporaryDirectory(prefix="n6m6-", ignore_cleanup_errors=True) as tmp:
@@ -227,7 +312,9 @@ def run_all(scenarios: list[dict]) -> dict:
         env = _env(gitconfig)
         for sc in scenarios:
             try:
-                results[sc["id"]] = run_scenario(sc, Path(tmp), env, key)
+                start = clock()
+                result = run_scenario(sc, Path(tmp), env, key)
+                results[sc["id"]] = {**result, "seconds": clock() - start}
             except Exception:  # fail closed: a broken run is a missing reading, never a PASS
                 results[sc["id"]] = None
     return results
@@ -275,17 +362,27 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run and score the pinned M6 scenarios.")
     parser.add_argument("--scenarios", type=Path, default=SCENARIOS)
     parser.add_argument("--out", help="also write the score here (never under dev/n6/acceptance/)")
+    parser.add_argument("--kpi", help="after OVERALL PASS add the n6 rows A, B and C to this copy of the KPI database")
     args = parser.parse_args(argv)
     try:
         out = out_path(args.out) if args.out else None
         scenarios = load_scenarios(args.scenarios)
+        kpi = kpi_path(args.kpi, out) if args.kpi is not None else None
     except Refused as exc:
         print(f"REFUSED: {exc}")
         return 2
-    ok, text = score(run_all(scenarios))
+    results = run_all(scenarios)
+    ok, text = score(results)
     print(text)
     if out is not None:
         out.write_text(text + "\n", encoding="utf-8")
+    if ok and kpi is not None:
+        try:
+            write_kpi(kpi, kpi_rows(results, datetime.now(timezone.utc)))
+        except Refused as exc:
+            print(f"REFUSED: {exc}")
+            return 2
+        print(f"KPI ROWS {', '.join(IDS)} written")
     return 0 if ok else 1
 
 
