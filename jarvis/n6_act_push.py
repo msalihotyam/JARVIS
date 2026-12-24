@@ -2,8 +2,9 @@
 
 Not wired: nothing in the app or the scripts calls this. ``n6_pushgate.push_main``
 decides everything (both keys, the ancestor rule, CI, the forbidden diff) and
-keeps refusing named and network remotes. This module adds only a git runner
-for it and ``act``, which calls it at most once per sha.
+takes only a local path or the pinned address. This module adds the git runners
+for it and ``act``, which calls it at most once per sha and lets through only the
+push that ``n6_pushgate.push_args`` names for that sha and remote.
 
 What the caller injects into ``act``:
 
@@ -11,15 +12,23 @@ What the caller injects into ``act``:
   ``True`` for ``R19R20`` lets anything happen, so pass the record check's
   ``.on`` field, not its result object.
 - ``claims.claim(sha, remote)``: one atomic test-and-set across threads and processes,
-  durable before it returns; it records ``remote`` with the claim in the same step.
+  durable before it returns; it records ``remote`` and the calling process (so that
+  another process with the same number is told apart) with the claim in the same step.
   ``True`` = taken by this call, ``False`` = already held. ``remote`` is the pinned URL
   or the path as text, ``None`` for a remote that is neither (``push_main`` refuses it).
   ``claims.remote_of(sha)`` gives that text back, ``None`` when the claim names none.
-  ``claims.release(sha)`` drops the claim this call took, or one an ended
-  process left behind (below).
+  ``claims.release(sha)`` drops the claim this process owns.
+- ``claims.adopt(sha)``: one atomic step on a held claim. ``True`` = this process owns
+  it now, because its owner is proven to have ended or already was this process. Any
+  other answer = another process may still work on it, or the claim is not held any
+  more; the owner stays as it was.
+- ``claims.settle(sha)`` records durably that the sha stands on the claim's remote, and
+  raises when it cannot; the claim stays held for good. ``claims.settled(sha)`` is
+  exactly ``True`` after that, in every process, and exactly ``False`` before.
 - ``facts``: handed to ``push_main`` as they are; see ``n6_pushgate.facts_refusal``.
-- ``git``: a ``Git`` runner, normally ``temp_git(root)``. It takes a whole
-  repository only; a worktree checkout is no valid source or remote.
+- ``git``: a ``Git`` runner: ``temp_git(root)`` for a temporary local remote,
+  ``pinned_git(root)`` for the pinned address (its calls to the remote are still switched
+  off). Both take a whole repository only; a worktree checkout is no valid source or remote.
 - ``repo``: one ``act`` call per source clone, because calls in one clone share
   its FETCH_HEAD; who wires this makes a fresh ``git clone --no-local`` for each call.
 - ``remote``: a bare repository our own code just made; one whose folders were
@@ -27,23 +36,17 @@ What the caller injects into ``act``:
   N6ACTPUSH1), because it can end as ``unknown`` with the claim kept, never as a
   false ``pushed``.
 
-A claim that is held although this process never had the sha in hand comes from
-a process that ended in the middle. ``act`` then reads remote main and pushes
-nothing: the sha is there, ``pushed``; it is not, the claim is freed and a later
-call may try again; not readable, or no exact ``refs/heads/main`` there (or another
+A claim that is held although this process never had the sha in hand is refused
+when it is settled, and when ``adopt`` does not give it to this process. Else a process
+that ended in the middle left it. ``act`` then reads remote main and pushes nothing: the
+sha is there, ``pushed`` and settled; it is not, the claim is freed and a later call may
+try again; not readable, or no exact ``refs/heads/main`` there (or another
 ref with that ending), the claim stays. Only the remote the claim was made for can
 settle it: a question with another remote, or a claim that names none (written before
 the remote was recorded), is refused without a git call and the claim stays. The text
 is compared as it is, so another spelling of one path is another remote, and a new
-repository at the same path is not told apart. Another live process looks
-the same from here, so who wires this runs ``act`` in one process at a time.
-
-Before N6 may push (decision of 23 Dec 2026, series N6PUSHFACTS1; findings of CDX-N6PUSHFACTS1R2):
-
-- F1: a claim another live process holds looks abandoned and could be freed: keep one process, or record its owner.
-- F2: a settled claim is remembered only in this process, so a later one says ``pushed`` again: record it as done.
-- F6: merge-base peels an annotated tag, so a tag's sha could be reported as ``pushed``: require a commit object.
-- F7: a shallow source could answer 1 for a sha that landed and free its claim: refuse a shallow source.
+repository at the same path is not told apart. A claim made for the pinned address is
+never read or freed here: it stays for a person.
 """
 
 from __future__ import annotations
@@ -59,7 +62,7 @@ from typing import NamedTuple
 
 from jarvis import owned_process
 from jarvis.n6_ffrehearse import Git, GitUnavailable
-from jarvis.n6_pushgate import PINNED_REMOTE, Verdict, push_main
+from jarvis.n6_pushgate import _CONFIG_KEYS, PINNED_REMOTE, Verdict, push_args, push_main
 from jarvis.trusted_exec import resolve_trusted_executable, trusted_environment
 from jarvis.work_checks import CheckRefused, _drain, _spawn_owned
 
@@ -77,16 +80,26 @@ _PACK_FILE = re.compile(rf"(pack-{_SHA})\.(pack|idx|rev)")
 _MAIN_LINE = re.compile(rf"{_SHA}\trefs/heads/main")
 _REMOTE = r"(?!-)[^\r\n]+"  # never an option in the remote's place
 # Every git call push_main makes, and the ls-remote of _on_remote_main; one pattern per argument, nothing else runs.
-_SHAPES = (
+_READS = (
     ("rev-parse", "--verify", "--quiet", rf"(?:{_SHA}|FETCH_HEAD)\^\{{commit\}}"),
     ("show", "-s", "--format=%ct", _SHA),
-    ("ls-remote", _REMOTE, "refs/heads/main"),
-    ("fetch", "--no-tags", _REMOTE, "refs/heads/main"),
     ("merge-base", "--is-ancestor", _SHA, _SHA),
     ("diff-tree", "-r", "-z", "--raw", "--no-renames", _SHA, _SHA),
     ("ls-tree", "-r", "-z", _SHA),
     ("show", rf"{_SHA}:jarvis/memory\.py"),
+)
+_SHAPES = (
+    *_READS,
+    ("ls-remote", _REMOTE, "refs/heads/main"),
+    ("fetch", "--no-tags", _REMOTE, "refs/heads/main"),
     ("push", _REMOTE, rf"{_SHA}:refs/heads/main"),
+)
+_PINNED_SHAPES = (
+    *_READS,
+    ("config", "--includes", "-z", "--get-regexp", re.escape(_CONFIG_KEYS)),
+    ("ls-remote", re.escape(PINNED_REMOTE), "refs/heads/main"),
+    ("fetch", "--no-tags", re.escape(PINNED_REMOTE), "refs/heads/main"),
+    ("push", *(re.escape(a).replace("SHA", _SHA) for a in push_args(PINNED_REMOTE, "SHA"))),
 )
 _PINS = tuple(x for pin in (
     "maintenance.auto=false", "log.showSignature=false", "push.followTags=false",
@@ -118,9 +131,9 @@ class Act(NamedTuple):
     sha: str = ""
 
 
-def _shape_ok(args: tuple[str, ...]) -> bool:
+def _shape_ok(args: tuple[str, ...], shapes: tuple[tuple[str, ...], ...] = _SHAPES) -> bool:
     return any(len(args) == len(shape) and all(type(a) is str and re.fullmatch(p, a)
-               for p, a in zip(shape, args, strict=True)) for shape in _SHAPES)
+               for p, a in zip(shape, args, strict=True)) for shape in shapes)
 
 
 class NotPushed(GitUnavailable):
@@ -211,6 +224,8 @@ def _refuse_links(found: Path, source: bool = False) -> None:
                         raise GitUnavailable("repository holds a link")
     if any((found / rel).exists() for rel in (".git", "info/grafts", "objects/info/alternates")):
         raise GitUnavailable("repository names a second repository or history")
+    if source and (found / "shallow").exists():  # cut history: merge-base would deny a sha that landed
+        raise GitUnavailable("the source is a shallow clone")
 
 
 def _git_dir(root: Path, place: Path, source: bool = False) -> Path:
@@ -333,14 +348,29 @@ def temp_git(root: Path) -> Git:
     contract): on a call push_main never makes, a path outside ``root``, a
     timeout or too much output. push_main turns that into a blocked verdict.
     """
+    return _runner(root, _SHAPES)
 
+
+def pinned_git(root: Path) -> Git:
+    """The runner a live push would use: the calls ``push_main`` makes for ``PINNED_REMOTE``, no other.
+
+    The source is held to the same rules as in ``temp_git``, and its config is read
+    for the gate. The three calls that go to the remote (fetch, ls-remote, push) are refused
+    before any git starts: switching them on is a decision of its own, not made yet.
+    """
+    return _runner(root, _PINNED_SHAPES)
+
+
+def _runner(root: Path, shapes: tuple[tuple[str, ...], ...]) -> Git:
     checked: dict[str, list[tuple[str, int, int]]] = {}  # by name: Path keys fold case
 
     def run(cwd: Path, *args: str) -> tuple[int, str]:
         sent: list[bool] = []
         try:
-            if not _shape_ok(args):
+            if not _shape_ok(args, shapes):
                 raise GitUnavailable("not a push_main git call")
+            if PINNED_REMOTE in args:
+                raise GitUnavailable("calls to the pinned remote are not switched on")
             base = _plain(Path(root))
             if _RUNNING_REPO.is_relative_to(base) or base.is_relative_to(_RUNNING_REPO):
                 raise GitUnavailable("the temp root overlaps the running checkout")
@@ -408,6 +438,10 @@ def _on_remote_main(git: Git, repo: object, remote: str | None, sha: str) -> boo
         raise GitUnavailable("no remote main")
     if main != shown[:40]:
         raise GitUnavailable("the fetched commit is not the one remote main shows")
+    # merge-base peels a tag to its commit, and a tag's sha never is what main holds.
+    rc, out = _answer(git(repo, "rev-parse", "--verify", "--quiet", sha + "^{commit}"))
+    if rc != 0 or out.strip() != sha:
+        raise GitUnavailable("the claimed sha is not a commit here")
     rc = _answer(git(repo, "merge-base", "--is-ancestor", sha, main))[0]
     if rc not in (0, 1):
         raise GitUnavailable("merge-base failed")
@@ -420,8 +454,17 @@ def _left_open(sha: str, reason: str) -> Act:
     return Act("refused", reason, sha)
 
 
+def _pushed(settle: Callable[[str], object], reason: str, sha: str) -> Act:
+    """``sha`` is shown on the remote; record that, so that no later process reports or reads it again."""
+    try:
+        settle(sha)
+    except Exception:  # noqa: BLE001 - the push is real and the claim stays held, so nothing is repeated
+        reason = "settle_failed: " + reason
+    return Act("pushed", reason, sha)
+
+
 def _resolve_open_claim(git: Git, repo: object, remote: str | None, made_for: object, sha: str,
-                        release: Callable[[str], object]) -> Act:
+                        release: Callable[[str], object], settle: Callable[[str], object]) -> Act:
     """The claim an ended process left on ``sha``, settled by what remote main shows. Never pushes.
 
     ``made_for`` is the remote the claim records; only a question with that one gets to the remote."""
@@ -434,7 +477,7 @@ def _resolve_open_claim(git: Git, repo: object, remote: str | None, made_for: ob
     except Exception as exc:  # noqa: BLE001 - not read is not "not there"
         return _left_open(sha, "claim_open: remote main unreadable: " + type(exc).__name__)
     if there:
-        return Act("pushed", "found on remote main after a restart", sha)
+        return _pushed(settle, "found on remote main after a restart", sha)
     try:
         _release(release, sha)
     except Exception:  # noqa: BLE001 - the sha stays claimed; a person looks
@@ -459,18 +502,27 @@ def act(candidate: object, taken_over: Callable[[str], object], claims: object, 
     asked = _remote_id(remote)
     try:
         claim, release, remote_of = claims.claim, claims.release, claims.remote_of  # type: ignore[attr-defined]
-        if not callable(claim) or not callable(release) or not callable(remote_of):
+        adopt, settle, settled = claims.adopt, claims.settle, claims.settled  # type: ignore[attr-defined]
+        if not all(callable(f) for f in (claim, release, remote_of, adopt, settle, settled)):
             return Act("refused", "claim_failed", candidate)
         with _LOCK:
             claimed = claim(candidate, asked)
             abandoned = claimed is False and candidate not in _OURS
+            adopted = adopt(candidate) if abandoned else None
+            done = settled(candidate) if abandoned else None  # after adopt: the owner may settle until then
             made_for = remote_of(candidate) if abandoned else None
             if claimed is True or abandoned:
                 _OURS.add(candidate)  # a second caller stops here, also while the remote is read
     except Exception:  # noqa: BLE001 - it may have been taken; never act on a maybe
         return Act("refused", "claim_failed", candidate)
     if abandoned:
-        return _resolve_open_claim(git, repo, asked, made_for, candidate, release)
+        if done is True:
+            return _left_open(candidate, "already_settled: recorded as standing on remote main")
+        if done is not False:
+            return _left_open(candidate, "claim_failed")
+        if adopted is not True:
+            return _left_open(candidate, "claim_open_owner: another process may still work on this sha")
+        return _resolve_open_claim(git, repo, asked, made_for, candidate, release, settle)
     if claimed is False:
         return Act("refused", "already_claimed", candidate)
     if claimed is not True:
@@ -482,8 +534,8 @@ def act(candidate: object, taken_over: Callable[[str], object], claims: object, 
         nonlocal push_started
         if args[0] != "push":
             return git(cwd, *args)
-        # push_main peels a tag sha to its commit; only the claimed sha itself may go out.
-        if args[-1] != f"{candidate}:refs/heads/main":
+        # push_main peels a tag sha to its commit; only the claimed sha itself may go out, to the claim's remote.
+        if args[1:] != push_args(asked or "", candidate):  # "" is never a remote the gate sends
             raise NothingSent("the push is not for the claimed sha")
         before, push_started = push_started, True
         try:
@@ -498,7 +550,7 @@ def act(candidate: object, taken_over: Callable[[str], object], claims: object, 
     except Exception as exc:  # noqa: BLE001 - push_main promises not to; keep the claim if it does
         return Act("unknown", "push_main raised " + type(exc).__name__, candidate)
     if push_started and verdict == Verdict("pushed", verdict.reason, candidate):
-        return Act("pushed", verdict.reason, candidate)
+        return _pushed(settle, verdict.reason, candidate)
     # A failed push does not prove the remote stayed put: keep the claim.
     if push_started or verdict.status not in ("refused", "blocked"):
         return Act("unknown", verdict.reason, candidate)

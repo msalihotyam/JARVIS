@@ -302,6 +302,19 @@ class GateTest(GateFixture):
                      "open(", "def heartbeat", "project_folders", "--force"):
             self.assertNotIn(word, source.replace("never ``--force``", ""))
 
+    def test_neg_bad_ci_ref_name_refuses(self):
+        for bad in (".x", ".", "x.", "x..y", "..", "x.lock", "x.LOCK", "x.y.Lock"):
+            with self.subTest(bad):  # key 1's name, its record and the facts agree, so only the name is wrong
+                name, record = self.key(ci=bad)
+                rec = Rec(self.g)
+                self.assertEqual(self.run_gate(git=rec, approval_name=name, approval=record,
+                                               facts=self.facts(ci_branch="ci/" + bad)),
+                                 m.Verdict("refused", "ci branch is not a name git takes"))
+                self.assertEqual((rec.calls, self.remote_main()), ([], self.base))
+        name, record = self.key(ci="x.y-1.locks")
+        self.assertEqual(self.run_gate(approval_name=name, approval=record,
+                                       facts=self.facts(ci_branch="ci/x.y-1.locks")).status, "pushed")
+
 
 class _Text(str):
     """Equal to the str it was made from, yet not exactly a str."""

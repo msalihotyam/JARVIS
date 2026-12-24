@@ -43,9 +43,6 @@ Here only:
 There only:
 - the approval file and its folder are no links (this module reads no file)
 - local main holds the candidate, and the local fast-forward before the push
-
-Before N6 may push (CDX-N6PUSHFACTS1R2):
-- F9: a CI branch name git would not take passes when both sides name it: validate the ref name
 """
 # pyright: strict
 
@@ -115,6 +112,18 @@ def _block(reason: str) -> _Stop:
     return _Stop("blocked", reason)
 
 
+def _ci_ref_ok(name: str) -> bool:
+    """Whether git takes ``refs/heads/ci/<name>``; the header regex already left only ``[A-Za-z0-9._-]``."""
+    return not (name.startswith(".") or name.endswith(".") or ".." in name or name.lower().endswith(".lock"))
+
+
+def push_args(remote: str, sha: str) -> tuple[str, ...]:
+    """What follows ``git push`` for this sha: the one form ``push_main`` sends and its caller lets through."""
+    if remote == PINNED_REMOTE:  # flags outrank config that changes even later; "^{commit}" is no ref name
+        return "--no-follow-tags", "--no-recurse-submodules", PINNED_REMOTE, sha + "^{commit}:refs/heads/main"
+    return remote, sha + ":refs/heads/main"
+
+
 def key1_refusal(name: object, record: object) -> tuple[str | None, re.Match[str] | None]:
     """-> (None, header) for a valid key 1 record, else (why, None). Never raises."""
     if record is None:
@@ -136,6 +145,8 @@ def key1_refusal(name: object, record: object) -> tuple[str | None, re.Match[str
         return "first line is not a KEY1 v1 header (a worker or template key is refused)", None
     if h["sha"] != m.group(1) or h["ci"] != f"ci/{m.group(2)}":
         return "header sha/ci do not match the approval name", None
+    if not _ci_ref_ok(m.group(2)):
+        return "ci branch is not a name git takes", None
     return None, h
 
 
@@ -376,11 +387,8 @@ def _push_main(git: Git, repo: object, remote: object, candidate: object, approv
         raise _refuse("candidate changed after the checks")
     if pinned:  # race: the config changed after the checks
         _check_pinned(git, repo)
-    args = (str(remote), sha + ":refs/heads/main")
-    if pinned:  # the flags outrank config that changes even later; "^{commit}" is never read as a ref name
-        args = ("--no-follow-tags", "--no-recurse-submodules", PINNED_REMOTE, sha + "^{commit}:refs/heads/main")
     try:
-        rc = _run(git, repo, "push", *args)[0]
+        rc = _run(git, repo, "push", *push_args(PINNED_REMOTE if pinned else str(remote), sha))[0]
     except Exception as exc:  # noqa: BLE001 - the outcome is unknown, never reported as pushed
         raise _block("push outcome unknown: " + type(exc).__name__) from exc
     if rc != 0 and pinned:  # the runner gives no error text: a refusal and a lost connection look the same
