@@ -24,6 +24,7 @@ PLACED = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing
 BOLD = "<w:b/>"
 HIDE = "<w:rPr><w:vanish/></w:rPr>"
 SHOW = '<w:rPr><w:vanish w:val="0"/></w:rPr>'
+POSITION = f'<wp:positionH xmlns:wp="{PLACED}"><wp:posOffset>12</wp:posOffset></wp:positionH>'
 
 
 def styled(body, styles=None):
@@ -304,7 +305,7 @@ class DocumentTests(Case):
     def test_text_outside_a_text_element_refused(self):
         self.not_modelled(para("a") + "KEEP", para("a", "<w:r/>KEEP"), para("<!--c-->KEEP"), para("<w:r>KEEP</w:r>"))
         self.not_modelled("<w:sdt>KEEP</w:sdt>", para("<w:r><w:drawing/>KEEP</w:r>"))
-        for held in ("<w:instrText>PAGE</w:instrText>", "<w:drawing><mc:x>12</mc:x>\n</w:drawing>", "<!-- c -->\n"):
+        for held in ("<w:instrText>PAGE</w:instrText>", f"<w:drawing>{POSITION}\n</w:drawing>", "<!-- c -->\n"):
             self.edited(para("a") + "\n " + para(f"<w:r>{held}</w:r>"), replace("a", "x"))
 
     def test_joined_text_of_python_docx_elements_is_not_text_outside_a_text_element(self):
@@ -425,7 +426,7 @@ class DocumentTests(Case):
             inner = para(run("b", props))
             self.not_modelled(inner, para("b", props=f"<w:rPr>{props}</w:rPr>"), para("b", props=props))
             self.refused("target_not_plain", inner, delete("b"))
-        self.edited(para("a") + para(run("b", "<m:x> \n</m:x>")), delete("b"))
+        self.edited(para("a") + para(run("b", "<w:lang> \n</w:lang>")), delete("b"))
 
     def test_section_break_in_wrapper_not_removed(self):
         for props in ("<m:wrap><w:sectPr/></m:wrap>", "<m:a><m:b><w:sectPr/></m:b></m:a>"):
@@ -450,7 +451,7 @@ class DocumentTests(Case):
         inner = opened + either(para(end), para(end)) + para("out") + para(end) + para("behind")
         for step in (replace("out", "x"), delete("out"), add("out", "x")):
             self.refused("target_not_plain", inner, step)
-        self.edited(inner, replace("behind", "x"))
+        self.refused("target_not_plain", inner, replace("behind", "x"))
 
     def test_alternatives_that_leave_other_fields_open_refused(self):
         begin, middle, end = (f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>' for kind in ("begin", "separate", "end"))
@@ -465,14 +466,16 @@ class DocumentTests(Case):
             self.edited(para("a") + para("b") + "<w:sectPr/>", replace("a", "b2"))
 
     def test_copied_format_counts_against_the_element_cap(self):
-        inner = para("a", props="<w:x/>" * 100)  # 105 elements with the body, 101 in each copy
+        tabs = "<w:tabs>" + "<w:tab/>" * 99 + "</w:tabs>"
+        inner = para("a", props=tabs)  # 105 elements with the body, 101 in each copy
         steps = [add("a", f"n{number}", "same") for number in range(3)]
         with mock.patch.object(docx_edit, "MAX_ELEMENTS", 105 + 3 * 101):
             self.edited(inner, *steps)
         with mock.patch.object(docx_edit, "MAX_ELEMENTS", 104 + 3 * 101):
             self.assertEqual(apply_steps(document(inner), steps), Refused("document_too_large"))
-        styled = para(run("a", "<w:x/>" * 9))
-        empty = table([cell(para(props=f"<w:rPr>{'<w:x/>' * 9}</w:rPr>"))])
+        nine = "<w:b/><w:bCs/><w:i/><w:iCs/><w:caps/><w:strike/><w:color/><w:sz/><w:szCs/>"
+        styled = para(run("a", nine))
+        empty = table([cell(para(props=f"<w:rPr>{nine}</w:rPr>"))])
         for inner, step in ((styled, add("a", "b", "same")), (empty, put(1, 1, 1, "b"))):
             size = len(list(document(inner).element.body.iter()))
             with mock.patch.object(docx_edit, "MAX_ELEMENTS", size + 10):
@@ -481,9 +484,11 @@ class DocumentTests(Case):
                 self.assertEqual(apply_steps(document(inner), [step]), Refused("document_too_large"))
 
     def test_deep_nesting_refused(self):
-        deep = "<w:sdt>" * 200 + "</w:sdt>" * 200
-        self.refused("document_too_large", deep, replace("a", "b"))
-        self.edited(para("a") + "<w:sdt>" * 199 + "</w:sdt>" * 199, replace("a", "b"))
+        def deep(number):
+            return "<w:customXml>" * number + "</w:customXml>" * number
+
+        self.refused("document_too_large", deep(200), replace("a", "b"))
+        self.edited(para("a") + deep(199), replace("a", "b"))
 
 
 class ReplaceTests(Case):
@@ -552,7 +557,7 @@ class ReplaceTests(Case):
         self.assertEqual([node.get(docx_edit._SPACE) for node in texts], ["preserve"] * 3)
 
     def test_text_in_merged_cells_can_be_replaced(self):
-        for mark in ('<w:gridSpan w:val="2"/>', "<w:vMerge/>"):
+        for mark in ('<w:gridSpan w:val="2"/>', '<w:vMerge w:val="restart"/>'):
             doc = self.edited(table([cell(para("a"), props=mark)]), replace("a", "x"), add("x", "y"), delete("x"))
             self.assertEqual(lines(doc), ["y"])
 
@@ -587,7 +592,7 @@ class ReplaceTests(Case):
         held = {
             "X": "<m:oMath><m:r><m:t>X</m:t></m:r></m:oMath>",
             "PAGE": "<w:r><w:instrText>PAGE</w:instrText></w:r>",
-            "12": "<w:r><w:drawing><m:posOffset>12</m:posOffset></w:drawing></w:r>",
+            "12": f"<w:r><w:drawing>{POSITION}</w:drawing></w:r>",
             "Q": run("Q", "<w:vanish/>"),
         }
         for text, part in held.items():
@@ -636,7 +641,7 @@ class ReplaceTests(Case):
         self.refused("target_not_plain", inner, replace("entry", "x"))
         self.refused("target_not_plain", inner, delete("entry"))
         self.refused("target_not_plain", inner, add("entry", "x"))
-        self.edited(inner, replace("behind", "x"))
+        self.refused("target_not_plain", inner, replace("behind", "x"))
 
     def test_target_half_inside_a_link_refused(self):
         inner = para("see ", f"<w:hyperlink>{run('this page')}</w:hyperlink>", " now")
@@ -743,11 +748,12 @@ class CellTests(Case):
         self.assertEqual(lines(self.edited(box + table([cell(para("a"))]), put(1, 1, 1, "x")))[-1], "x")
 
     def test_merged_cells_refused(self):
-        for mark in ('<w:gridSpan w:val="2"/>', "<w:vMerge/>"):
+        for mark in ('<w:gridSpan w:val="2"/>', '<w:vMerge w:val="restart"/>'):
             inner = table([cell(para("a"), props=mark), cell(para("b"))])
             self.refused("merged_cell", inner, put(1, 1, 2, "x"))
-        for mark in ("<w:gridSpan/>", '<w:vMerge w:val=""/>', '<w:hMerge w:val="1"/>'):
-            self.refused("merged_cell", table([cell(para("a"), props=mark)]), put(1, 1, 1, "x"))
+        self.refused("merged_cell", table([cell(para("a"), props="<w:gridSpan/>")]), put(1, 1, 1, "x"))
+        for mark in ("<w:vMerge/>", '<w:vMerge w:val=""/>', '<w:hMerge w:val="1"/>'):
+            self.refused("merged_cell", table([cell(para(), props=mark)]), put(1, 1, 1, "x"))
         for mark in ("<w:gridBefore/>", '<w:gridAfter w:val="1"/>'):
             self.refused("merged_cell", table([f"<w:trPr>{mark}</w:trPr>", cell(para("a"))]), put(1, 1, 1, "x"))
 
@@ -831,11 +837,12 @@ class PlaceTests(Case):
         )
 
     def test_blank_from_elsewhere_makes_a_paragraph_no_target(self):
-        for blank in ("<m:oMath><m:r><m:t> </m:t></m:r></m:oMath>", '<x:a xmlns:x="urn:x"> </x:a>'):
-            mixed = para("A", blank, "B")
-            for step in (delete("A B"), replace("A B", "C"), add("A B", "C")):
-                self.refused("target_not_unique", mixed + para("A B"), step)
-                self.refused("target_not_plain", mixed, step)
+        equation = para("A", "<m:oMath><m:r><m:t> </m:t></m:r></m:oMath>", "B")
+        foreign = para("A", '<x:a xmlns:x="urn:x"> </x:a>', "B")  # not on the list: the whole document is refused
+        for step in (delete("A B"), replace("A B", "C"), add("A B", "C")):
+            self.refused("target_not_unique", equation + para("A B"), step)
+            self.refused("target_not_plain", equation, step)
+            self.refused("target_not_plain", foreign + para("A B"), step)
 
     def test_alternatives_with_an_equation_or_foreign_text_refused(self):
         for inside in (
@@ -872,7 +879,7 @@ class PlaceTests(Case):
             f'<w:drawing><s:pctWidth xmlns:s="{sizes}">0</s:pctWidth></w:drawing>',
             '<w:object><o:LinkType xmlns:o="urn:schemas-microsoft-com:office:office">Picture</o:LinkType></w:object>',
         ):
-            doc = self.edited(para("a") + para(either(inside, "<w:pict/>")), replace("a", "b"))
+            doc = self.edited(para("a") + para(f"<w:r>{either(inside, '<w:pict/>')}</w:r>"), replace("a", "b"))
             self.assertEqual(lines(doc), ["b", ""])
 
     def test_blank_of_an_unknown_element_makes_a_paragraph_no_target(self):
@@ -919,7 +926,8 @@ class PlaceTests(Case):
 
     def test_field_in_the_code_of_a_field_is_no_target(self):
         simple = f'<w:fldSimple w:instr="PAGE">{run("1")}</w:fldSimple>'
-        begin, rest = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>', field(run("B")).split("</w:r>", 1)[1]
+        begin = '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>IF </w:instrText></w:r>'
+        rest = field(run("B")).split("</w:r>", 1)[1]
         for inner in (field(run("1")), simple, f"<w:hyperlink>{field(run('1'))}</w:hyperlink>", begin + simple + rest):
             mixed = para("A", begin + inner + rest)
             names = ["AB", "A1BB"] if inner.endswith(rest) and inner != field(run("1")) else ["AB", "A1B"]
@@ -934,9 +942,8 @@ class PlaceTests(Case):
     def test_field_in_the_code_of_a_field_over_paragraphs(self):
         begin, rest = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>', field().split("</w:r>", 1)[1]
         inner = para(begin) + para(field(run("1"))) + para("x", rest) + para("Z")
-        self.refused("nested_field", inner, replace("1", "2"))
-        self.refused("target_not_unique", inner + para("1"), delete("1"))
-        self.assertEqual(lines(self.edited(inner, replace("Z", "Y")))[-1], "Y")
+        for step in (replace("1", "2"), delete("1"), replace("Z", "Y")):  # a paragraph ends inside a field
+            self.refused("target_not_plain", inner, step)
         in_result = para("a", field(run("b"), field(run("c"))))  # a table of contents: the inner field is in the result
         self.refused("target_not_plain", in_result, delete("abc"))
 
@@ -953,7 +960,8 @@ class PlaceTests(Case):
         used = [para("A", run("H", f'<w:rStyle w:val="{name}"/>'), "B") for name in ("H", "On", "Child", "Grand")]
         used.append(para("A", "<w:hyperlink>" + run("H", '<w:rStyle w:val="H"/>') + "</w:hyperlink>", "B"))
         shown = [f"<w:r>{SHOW}<w:t>{text}</w:t></w:r>" for text in "AB"]
-        used += [para(shown[0], "H", shown[1], props=f'<w:pStyle w:val="{name}"/>') for name in ("P", "PChild")]
+        marks = [f'<w:pStyle w:val="{name}"/>{SHOW}' for name in ("P", "PChild")]  # the end mark itself is shown
+        used += [para(shown[0], "H", shown[1], props=mark) for mark in marks]
         for mixed in used:
             for step in (delete("AB"), replace("AB", "C"), add("AB", "C")):
                 with self.subTest(mixed=mixed[:200], op=step["op"]):
@@ -977,12 +985,12 @@ class PlaceTests(Case):
         for step in (delete("a"), replace("a", "b"), add("a", "b")):
             self.refused("target_not_plain", unknown, step, styles=styles)
         known = para("a", props='<w:pStyle w:val="Own"/>')
-        self.assertEqual(lines(self.edited(known, replace("a", "b"), styles=styles)), ["b"])
+        self.refused("target_not_plain", known, replace("a", "b"), styles=styles)  # a default style that hides
 
     def test_two_hiding_styles_count_with_and_without_the_text(self):
         styles = style("H", HIDE) + style("P", HIDE, "paragraph")
         shown = [f"<w:r>{SHOW}<w:t>{text}</w:t></w:r>" for text in "AB"]
-        mixed = para(shown[0], run("H", '<w:rStyle w:val="H"/>'), shown[1], props='<w:pStyle w:val="P"/>')
+        mixed = para(shown[0], run("H", '<w:rStyle w:val="H"/>'), shown[1], props=f'<w:pStyle w:val="P"/>{SHOW}')
         for name in ("AB", "AHB"):
             self.refused("target_not_unique", mixed + para(name), delete(name), styles=styles)
             self.refused("target_not_plain", mixed, delete(name), styles=styles)
@@ -1020,10 +1028,8 @@ class PlaceTests(Case):
             f"<w:sdt><w:sdtPr><w:rPr>{BOLD}</w:rPr></w:sdtPr><w:sdtEndPr><w:rPr/></w:sdtEndPr><w:sdtContent>"
             f"{para('s', props='<w:rPr/><w:sectPr/>')}</w:sdtContent></w:sdt>"
             f"<w:p>\n  <w:pPr>\n    <w:rPr/>\n  </w:pPr>\n  {run('a', BOLD)}\n</w:p>{para('Z')}"
-            "<w:p><m:oMath><m:f><m:fPr><m:ctrlPr><w:rPr/></m:ctrlPr></m:fPr><m:num><m:r><m:rPr/>"
-            f"<w:rPr>{fonts}</w:rPr><m:t>x</m:t></m:r></m:num></m:f></m:oMath></w:p>"
-            f'<w:p><mc:AlternateContent><mc:Choice><w:drawing><p:posOffset xmlns:p="{PLACED}">12</p:posOffset>'
-            "</w:drawing></mc:Choice><mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent></w:p>"
+            f"<w:p><m:oMath><m:r><m:rPr/><w:rPr>{fonts}</w:rPr><m:t>x</m:t></m:r></m:oMath></w:p>"
+            f"<w:p><w:r>{either(f'<w:drawing>{POSITION}</w:drawing>', '<w:pict/>')}</w:r></w:p>"
             '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tblPrEx/>'
             f"<w:trPr><w:cantSplit/></w:trPr>{cell(para('c'), props='<w:tcW/>')}</w:tr></w:tbl>"
             '<w:tbl><w:bookmarkStart w:id="1"/><w:tblPr/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/><w:sectPr/>'
@@ -1033,130 +1039,227 @@ class PlaceTests(Case):
 
 
 MARK = "<w:rPr><w:vanish/><w:specVanish/></w:rPr>"  # the end mark Word writes for a style separator
+BEGIN = '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r>'
 
 
 class LineTests(Case):
-    """Paragraphs that stand on one line because the end mark between them does not show."""
+    """What joins, hides or stacks text is not on the list of the editor and stops the whole document."""
 
-    STYLES = (
-        style("H", HIDE)
-        + style("P", HIDE, "paragraph")
-        + style("PChild", '<w:basedOn w:val="P"/>', "paragraph")
-        + style("Shown", SHOW, "paragraph")
-    )
-    HIDDEN_MARKS = (
-        MARK,
-        HIDE,
-        '<w:rPr><w:rStyle w:val="H"/></w:rPr>',
-        '<w:pStyle w:val="P"/>',
-        '<w:pStyle w:val="PChild"/><w:rPr><w:b/></w:rPr>',
-    )
+    def stopped(self, inner, *names, styles=None):
+        """Every edit is refused: on the text itself, on the parts of it, and on plain text far from it."""
+        body = inner + para("Z") + table([cell(para("c"))]) + para("end")
+        steps = [put(1, 1, 1, "x")]
+        for name in ("Z", *names):
+            steps += [delete(name), replace(name, "x"), add(name, "x")]
+        for step in steps:
+            with self.subTest(inner=inner[:80], step=step):
+                self.refused("target_not_plain", body, step, styles=styles)
 
-    def head(self, mark=MARK, text="Head."):
-        """A paragraph with a hidden end mark; its text shows whatever its style says."""
-        return para(f"<w:r>{SHOW}<w:t>{text}</w:t></w:r>", props=mark)
+    def test_drop_cap_refused(self):
+        for kind in ("drop", "margin"):
+            cap = f'<w:framePr w:dropCap="{kind}" w:lines="3" w:wrap="around"/>'
+            dear = para("D", props=cap) + para("ear reader")
+            self.stopped(dear, "D", "ear reader")
+            self.stopped(dear + para("Dear reader"), "Dear reader")
+            self.stopped(dear + para("Dear Bob"), "Dear")
+            self.stopped(para("P", props=cap) + para("aris is large.") + para("We left Paris."), "Paris")
+        self.stopped(para("a", props='<w:framePr w:w="2000" w:hAnchor="page"/>') + para("b"), "a", "b")  # a text frame
 
-    def test_joined_name_is_not_unique(self):
-        for mark in self.HIDDEN_MARKS:
-            line = self.head(mark) + para("Body")
-            for step in (delete("Head.Body"), add("Head.Body", "x"), add("Head.Body", "x", "same")):
-                with self.subTest(mark=mark, op=step["op"]):
-                    self.refused("target_not_unique", line + para("Head.Body"), step, styles=self.STYLES)
-                    self.refused("target_not_unique", para("Head.Body") + line, step, styles=self.STYLES)
-                    self.refused("target_not_unique", line + line, step, styles=self.STYLES)
-                    self.refused("target_not_plain", line, step, styles=self.STYLES)
-            for find in ("Head.Body", ".B"):
-                self.refused("target_not_unique", line + para("Head.Body"), replace(find, "x"), styles=self.STYLES)
-                self.refused("target_not_plain", line, replace(find, "x"), styles=self.STYLES)
+    def test_phonetic_guide_refused(self):
+        def ruby(small, base):
+            parts = f"<w:rubyPr/><w:rt>{run(small)}</w:rt><w:rubyBase>{run(base)}</w:rubyBase>"
+            return f"<w:r><w:ruby>{parts}</w:ruby></w:r>"
 
-    def test_no_paragraph_of_a_line_is_a_target(self):
-        for mark in self.HIDDEN_MARKS:
-            inner = self.head(mark) + para("Body") + para("Next")
-            for name in ("Head.", "Body"):
-                for step in (delete(name), replace(name, "x"), add(name, "x"), add(name, "x", "same")):
-                    with self.subTest(mark=mark, name=name, op=step["op"]):
-                        self.refused("target_not_plain", inner, step, styles=self.STYLES)
-            doc = self.edited(para("a") + inner, delete("Next"), add("a", "b", "same"), styles=self.STYLES)
-            self.assertEqual(lines(doc), ["a", "b", "Head.", "Body"])
+        guides = ruby("tk", "XY") + ruby("dg", "ZQ")
+        self.stopped(para("at ", guides, " now") + para("XYZQ"), "XYZQ")
+        self.stopped(para(guides) + para("XYZQ"), "XYZQ")
+        self.stopped(para(ruby("", "")))
 
-    def test_mark_hidden_by_the_default_paragraph_style(self):
-        styles = style("Normal", HIDE, "paragraph", ' w:default="1"') + style("Shown", SHOW, "paragraph")
-        inner = self.head("") + para("Body", props='<w:pStyle w:val="Shown"/>')
-        self.refused("target_not_plain", inner, delete("Body"), styles=styles)
-        self.refused("target_not_plain", inner, delete("Head.Body"), styles=styles)
-        self.refused("target_not_plain", inner + self.head("", "a"), add("a", "x"), styles=styles)
-        plain = para("a", props='<w:pStyle w:val="Shown"/>')  # the new text itself would be hidden
-        self.refused("target_not_plain", plain, add("a", "x"), styles=styles)
-        self.assertEqual(lines(self.edited(plain, add("a", "x", "same"), styles=styles)), ["a", "x"])
+    def test_hidden_paragraph_mark_refused(self):
+        styles = style("H", HIDE) + style("P", HIDE, "paragraph") + style("C", '<w:basedOn w:val="P"/>', "paragraph")
+        marks = [MARK, HIDE, "<w:rPr><w:specVanish/></w:rPr>", '<w:rPr><w:vanish w:val="1"/></w:rPr>']
+        marks += ['<w:rPr><w:rStyle w:val="H"/></w:rPr>', '<w:pStyle w:val="P"/>', '<w:pStyle w:val="C"/>']
+        for mark in marks:
+            head = para(f"<w:r>{SHOW}<w:t>Head</w:t></w:r>", props=mark)
+            self.stopped(head + para("Body") + para("HeadBody"), "HeadBody", "Head", "Body", styles=styles)
+            content = f"<w:sdt><w:sdtContent>{head}</w:sdtContent></w:sdt>"
+            self.stopped(content + para("Body"), "Body", styles=styles)
+            self.stopped(table([cell(para("d")), cell(head)]) + para("Body"), "Body", styles=styles)
 
-    def test_line_of_three_paragraphs(self):
-        inner = self.head(text="A") + self.head(text="B") + para("C")
-        for name in ("A", "B", "C", "ABC"):
-            self.refused("target_not_plain", inner, delete(name))
-        self.refused("target_not_unique", inner + para("ABC"), delete("ABC"))
+    def test_hidden_text_before_a_hidden_mark_refused(self):
+        self.stopped(para(run("a", "<w:vanish/>"), props=HIDE) + para("aa"), "aa")
+        secret = para(run("secret", "<w:vanish/>"), props=HIDE)
+        body = secret + para("Body") + para("Next") + para("secretNext")
+        self.stopped(body, "Body", "secretNext")
+        self.refused("target_not_plain", body, delete("Body"), delete("secretNext"))
 
-    def test_line_goes_through_a_content_control(self):
-        inside = f"<w:sdt><w:sdtContent>{para('Body')}</w:sdtContent></w:sdt>"
-        self.refused("target_not_unique", self.head() + inside + para("Head.Body"), delete("Head.Body"))
-        self.refused("target_not_plain", self.head() + inside, replace("Head.", "x"))
-        inside = f"<w:sdt><w:sdtContent>{self.head()}</w:sdtContent></w:sdt>"
-        self.refused("target_not_unique", inside + para("Body") + para("Head.Body"), delete("Head.Body"))
-        self.refused("target_not_plain", inside + para("Body"), delete("Body"))
+    def test_paragraph_that_ends_inside_a_field_refused(self):
+        self.stopped(para("a", BEGIN) + para("b"), "a", "b")
+        self.stopped(para(BEGIN) * 50)
+        self.stopped(para("b", '<w:r><w:fldChar w:fldCharType="end"/></w:r>'), "b")
+        box = f"<w:r><w:pict><v:textbox xmlns:v='urn:schemas-microsoft-com:vml'><w:txbxContent>{para(BEGIN)}"
+        self.stopped(para(box + "</w:txbxContent></v:textbox></w:pict></w:r>"))
 
-    def test_mark_in_the_code_of_a_field(self):
-        begin, code, separate, end = field().split("</w:r>")[:4]
-        begin, code, rest = begin + "</w:r>", code + "</w:r>", separate + "</w:r>" + end + "</w:r>"
-        inner = para("Up", begin, code) + para(rest, "on")
-        self.refused("target_not_unique", inner + para("Upon"), delete("Upon"))
-        self.refused("target_not_unique", para("Up", begin, code, rest, "on") + para("Upon"), delete("Upon"))
-        self.refused("target_not_unique", inner + para("Upon"), replace("Upon", "x"))
-        for name in ("Upon", "Up", "on"):
+    def test_field_depth_is_capped(self):
+        def nested(number):
+            inner = run("1")
+            for _ in range(number):
+                inner = field(inner)
+            return para(inner) + para("Z")
+
+        doc = self.edited(nested(docx_edit.MAX_FIELDS), replace("Z", "Y"))
+        self.assertEqual(lines(doc)[-1], "Y")
+        self.stopped(nested(docx_edit.MAX_FIELDS + 1))
+
+    def test_hidden_text_and_a_field_result_count_together(self):
+        mixed = para("A", run("H", "<w:vanish/>"), field(run("7")), "B")
+        for name in ("AH7B", "A7B"):
             for step in (delete(name), replace(name, "x"), add(name, "x")):
-                with self.subTest(name=name, op=step["op"]):
-                    self.refused("target_not_plain", inner, step)
-        over = para("Up", begin, code) + table([cell(para("c"))]) + para(rest, "on")
-        self.refused("target_not_unique", over + para("Upcon"), delete("Upcon"))
+                self.refused("target_not_unique", mixed + para(name), step)
+                self.refused("target_not_plain", mixed, step)
 
-    def test_mark_in_the_code_of_a_field_in_a_text_box(self):
-        begin, code, separate, end = (part + "</w:r>" for part in field().split("</w:r>")[:4])
-        for middle in (para(code), para(field(run("7")), code)):
-            box = para("Up", begin, code) + middle + para(separate, end, "on")
-            anchor = para(f"<w:r><w:pict><w:txbxContent>{box}</w:txbxContent></w:pict></w:r>")
-            for step in (delete("Upon"), replace("Upon", "x"), add("Upon", "x")):
-                with self.subTest(op=step["op"]):
-                    self.refused("target_not_unique", anchor + para("Upon"), step)
-            self.edited(para(begin, separate) + anchor + para(end) + para("a"), replace("a", "x"))
-            self.refused("target_not_plain", para(begin, separate) + anchor + para("a", end), delete("a"))
-        apart = f"<w:r><w:pict><w:txbxContent>{para('Up') + para('on')}</w:txbxContent></w:pict></w:r>"
-        self.edited(para(begin) + para(apart) + para(separate, end) + para("Upon"), delete("Upon"))
+    def test_style_is_looked_up_once_per_paragraph(self):
+        calls = []
 
-    def test_line_into_or_out_of_an_alternative_refused(self):
-        both = either(para("Body"), para("Body"))
-        self.refused("target_not_plain", self.head() + both, replace("FIRST", "x"))
-        for choice in (self.head(), para("x")):
-            self.refused("target_not_plain", either(choice, self.head()) + para("Body"), replace("FIRST", "x"))
+        class Counting(DocxElement):
+            def makeelement(self, tag, attrib):
+                return Counting(tag, attrib)
 
-    def test_mark_that_joins_nothing_the_user_sees_stays_editable(self):
-        for mark in (MARK, HIDE):
-            hidden = para(run("secret", "<w:vanish/>"), props=mark)
-            for before in (para(props=mark), hidden, para('<w:bookmarkStart w:id="1"/>', props=mark)):
-                for step in (replace("Body", "x"), add("Body", "x"), delete("Body")):
-                    self.edited(before + para("Body") + para("Next"), step)
-            gone = hidden + para("Body") + para("Next")  # a deleted paragraph no longer counts on its line
-            doc = self.edited(gone, delete("Body"), add("Next", "secretBody"), delete("secretBody"))
-            self.assertEqual(lines(doc), ["secret", "Next"])
-            self.refused("target_not_plain", self.head(mark) + para(), add("Head.", "x"))
-        shown = '<w:rPr><w:vanish w:val="0"/></w:rPr>'
-        doc = self.edited(para("Head.", props=shown) + para("Body") + para("Head.Body"), delete("Head.Body"))
-        self.assertEqual(lines(doc), ["Head.", "Body"])
+            def __deepcopy__(self, memo):
+                return twin(self, Counting)
 
-    def test_line_ends_at_a_cell_and_a_table(self):
-        last = para("c", props=HIDE)
-        inner = table([cell(last), cell(para("d"))]) + para("e") + para("g")
-        doc = self.edited(inner, put(1, 1, 1, "x"), delete("e"), add("d", "f"))
-        self.assertEqual(lines(doc), ["x", "d", "f", "g"])
-        doc = self.edited(para("a", props=HIDE) + table([cell(para("c"))]) + para("ac"), replace("ac", "x"))
-        self.assertEqual(lines(doc), ["a", "c", "x"])
+            def find(self, *args, **kwargs):
+                calls.append(self.tag.rsplit("}")[-1] == "p")
+                return super().find(*args, **kwargs)
+
+        counts = []
+        for number in (5, 50):
+            doc = document(para("a", "<w:r/>" * number))
+            doc.element.body = twin(doc.element.body, Counting)
+            calls.clear()
+            self.assertEqual(docx_edit.apply_steps(doc, [replace("a", "b")]), docx_edit.Edited(1))
+            counts.append(sum(calls))
+        self.assertGreater(counts[0], 0)
+        self.assertEqual(counts[0], counts[1])
+
+    def test_alternatives_in_the_styles_part_refused(self):
+        hiding = style("P", HIDE, "paragraph")
+        for styles in (either(hiding, ""), either("", hiding), style("P", either(HIDE, ""), "paragraph")):
+            self.stopped(para("a", props='<w:pStyle w:val="P"/>'), "a", styles=styles)
+
+    def test_marks_and_runs_in_the_wrong_place_refused(self):
+        bookmark = '<w:bookmarkStart w:id="1" w:name="x"/>'
+        self.stopped(para("a", props=bookmark), "a")
+        self.stopped(run("loose") + para("loose"), "loose")
+        self.stopped(table([cell(run("loose"), para("loose"))]), "loose")
+        self.stopped("<w:hyperlink>" + run("a") + "</w:hyperlink>")
+
+    def test_later_cell_of_a_merge_with_any_text_refused(self):
+        for merge in ("vMerge", "hMerge"):
+            for part in ("<w:noBreakHyphen/>", "<w:tab/>", "<w:br/>", '<w:sym w:font="A" w:char="F041"/>', "<w:t>-</w:t>"):
+                rows = [cell(para("top"), props=f'<w:{merge} w:val="restart"/>')]
+                rows = rows, [cell(para(f"<w:r>{part}</w:r>"), props=f"<w:{merge}/>")]
+                for step in (add("-", "NEW"), replace("Z", "x")):
+                    with self.subTest(merge=merge, part=part[:40], op=step["op"]):
+                        self.refused("target_not_plain", table(*rows) + para("Z"), step)
+
+    def test_result_that_word_does_not_show_refused(self):
+        for name in ("SET x 1", "ASK x", "XE x", "TC x", "TA x", "RD x", "NEXT"):
+            code = f"<w:r><w:instrText>{name}</w:instrText></w:r>"
+            shown = field(run("res")).replace("<w:r><w:instrText>PAGE</w:instrText></w:r>", code)
+            mark = BEGIN.replace("PAGE", name) + '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+            simple = f'<w:fldSimple w:instr="{name}">{run("res")}</w:fldSimple>'
+            for inner in (shown, simple):
+                with self.subTest(name=name, inner=inner[:40]):
+                    self.refused("target_not_plain", para("a", inner, "b") + para("ab"), delete("ab"))
+            with self.subTest(name=name, result=False):  # as Word writes an index entry
+                self.edited(para("a", mark) + para("Z"), delete("Z"))
+
+    def test_text_that_looks_the_same_counts(self):
+        caps = '<w:style w:type="paragraph" w:styleId="C"><w:rPr><w:caps/></w:rPr></w:style>'
+        caps += '<w:style w:type="paragraph" w:styleId="S"><w:basedOn w:val="C"/></w:style>'
+        by_style = '<w:pStyle w:val="S"/>'
+        for one, two, styles in (
+            (para(run("total", "<w:caps/>")), "TOTAL", None),
+            (para(run("total", "<w:smallCaps/>")), "TOTAL", None),
+            (para(run("bilgi", "<w:caps/>")), "B\u0130LG\u0130", None),
+            (para("total", props=by_style), "TOTAL", caps),
+            (para("a\nb"), "a b", None),
+            (para("a\u00a0b"), "a b", None),
+            (para("ab\u200bcd"), "abcd", None),
+            (para("ab\u00adcd"), "abcd", None),
+        ):
+            for step in (delete(two), replace(two, "x"), add(two, "x")):
+                with self.subTest(two=two, one=one[:60], op=step["op"]):
+                    self.refused("target_not_unique", one + para(two), step, styles=styles)
+        both = para(run("total", "<w:caps/>"), " TOTAL")
+        self.refused("target_not_unique", both, replace("TOTAL", "x"))
+        self.edited(para("total") + para("TOTAL"), delete("TOTAL"))  # no capitals format: they look different
+        self.edited(para("total") + para("TOTAL"), delete("TOTAL"), styles=caps)  # the style is not in use
+
+    def test_other_names_not_on_the_list_refused(self):
+        words = 'xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"'
+        for part in (
+            f'<w:bdo w:val="rtl">{run("ab")}</w:bdo>',
+            f'<w:dir w:val="rtl">{run("ab")}</w:dir>',
+            run("a", '<w:fitText w:val="10"/>'),
+            run("a", '<w:eastAsianLayout w:combine="1"/>'),
+            run("a", "<w:webHidden/>"),
+            "<m:oMath><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath>",
+        ):
+            self.stopped(para("x", part, "y"))
+        for code in (r"EQ \o(a,b)", "SYMBOL 65", "ADVANCE \\d5", "NOSUCHFIELD", ""):
+            self.stopped(para(field(run("1")).replace("PAGE", code)))
+        self.stopped(para("a", props=f"<w15:collapsed {words}/>") + para("b"), "b")
+        self.stopped(table(["<w:trPr><w:hidden/></w:trPr>", cell(para("a"))]))
+        first = cell(para("a"), props='<w:vMerge w:val="restart"/>')
+        self.stopped(table([first], [cell(para("b"), props="<w:vMerge/>")]))
+        for inner in ('<w:pPr><w:framePr w:dropCap="drop"/></w:pPr>', "<w:rPr><w:specVanish/></w:rPr>"):
+            used = para("a", props='<w:pStyle w:val="P"/>')
+            self.stopped(used + para("b"), "b", styles=style("P", inner, "paragraph"))
+
+    def test_plain_marks_and_unused_styles_stay_editable(self):
+        for value in ("0", "false", "off"):
+            shown = f'<w:rPr><w:vanish w:val="{value}"/></w:rPr>'
+            doc = self.edited(para("a", props=shown) + para("b"), replace("a", "x"), delete("b"))
+            self.assertEqual(lines(doc), ["x"])
+        styles = style("Frame", '<w:pPr><w:framePr w:dropCap="drop"/></w:pPr>', "paragraph")
+        self.assertEqual(lines(self.edited(para("a"), replace("a", "x"), styles=styles)), ["x"])
+        merged = table([cell(para("a"), props='<w:vMerge w:val="restart"/>')], [cell(para(), props="<w:vMerge/>")])
+        self.assertEqual(lines(self.edited(merged + para("b"), replace("b", "x"))), ["a", "", "x"])
+
+    def test_ordinary_document_stays_editable(self):
+        art = "http://schemas.openxmlformats.org/drawingml/2006/"
+        picture = (  # as python-docx writes it
+            f'<w:r><w:drawing><wp:inline xmlns:wp="{PLACED}" xmlns:a="{art}main" xmlns:pic="{art}picture">'
+            '<wp:extent cx="1" cy="1"/><wp:docPr id="1" name="Picture 1"/><wp:cNvGraphicFramePr>'
+            '<a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="x">'
+            '<pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="a.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill>'
+            '<a:blip/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/>'
+            '<a:ext cx="1" cy="1"/></a:xfrm><a:prstGeom prst="rect"/></pic:spPr></pic:pic></a:graphicData>'
+            "</a:graphic></wp:inline></w:drawing></w:r>"
+        )
+        item = '<w:pStyle w:val="ListBullet"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+        body = (
+            para("Title", props='<w:pStyle w:val="Heading1"/>')
+            + para('<w:proofErr w:type="spellStart"/>', "Helo ", run("bold", "<w:b/>"), '<w:proofErr w:type="spellEnd"/>')
+            + para("one", props=item)
+            + para("gone")
+            + para('<w:bookmarkStart w:id="1" w:name="m"/>', "marked", '<w:bookmarkEnd w:id="1"/>')
+            + para("see ", f"<w:hyperlink>{run('link')}</w:hyperlink>", "<w:r><w:lastRenderedPageBreak/></w:r>")
+            + para(picture)
+            + para("noted", '<w:r><w:footnoteReference w:id="2"/></w:r>')
+            + '<w:sdt><w:sdtPr><w:alias w:val="n"/><w:id w:val="5"/><w:text/></w:sdtPr>'
+            + f"<w:sdtContent>{para('box')}</w:sdtContent></w:sdt>"
+            + table([cell(para("c"), props='<w:tcW w:w="1" w:type="dxa"/>')])
+            + '<w:sectPr><w:headerReference w:type="default"/><w:footerReference w:type="default"/><w:pgSz/></w:sectPr>'
+        )
+        styles = style("Heading1", "<w:rPr><w:b/></w:rPr>", "paragraph") + style("ListBullet", "", "paragraph")
+        steps = [replace("Helo", "Hello"), add("one", "two", "same"), delete("gone"), put(1, 1, 1, "d")]
+        doc = self.edited(body, *steps, styles=styles)
+        self.assertEqual(
+            lines(doc), ["Title", "Hello bold", "one", "two", "marked", "see link", "", "noted", "box", "d"]
+        )
 
 
 class HiddenByTheDocumentTests(Case):
