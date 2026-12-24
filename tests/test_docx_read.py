@@ -184,8 +184,8 @@ class NamedTests(Base):
         box = "<w:{0}><w:txbxContent>{1}</w:txbxContent></w:{0}>".format
         for inner in (f"<w:p><w:r>{forms(box('drawing', text(1)), box('pict', text(2)))}</w:r></w:p>",
                       f"<w:p><w:r><w:drawing>{forms(box('x', text(1)), box('x', text(2)))}</w:drawing></w:r></w:p>"):
-            self.assertEqual(self.read(inner).notes, (("tracked changes", 1), ("comments", 1), ("text box", 1)), inner)
-        self.assertEqual(self.read(forms(text(1), text(2) * 2)).notes, (("tracked changes", 1), ("comments", 1)))
+            self.assertEqual(self.read(inner).notes, (("tracked changes", 1), ("comments", 2), ("text box", 1)), inner)
+        self.assertEqual(self.read(forms(text(1), text(2) * 2)).notes, (("tracked changes", 1), ("comments", 2)))
         self.assertEqual(self.read(forms("<x:new/>", text(2) * 2)).notes, (("tracked changes", 2), ("comments", 1)))
 
     def test_form_with_known_content_is_read(self):
@@ -213,12 +213,75 @@ class NamedTests(Base):
             (f"<w:p><w:r>{forms(reference, reference)}<w:t>a</w:t></w:r></w:p>", (("comments", 1),)),
             (f"<w:p>{forms('<w:bookmarkStart/>', '')}{run('a')}</w:p>", ()),
             (para("a") + f"<w:sectPr>{forms('<w:headerReference/>', '')}</w:sectPr>", (("headers and footers", 1),)),
-            (f"<w:p><w:r>{forms(reference, '<w:t>a</w:t>')}</w:r></w:p>", ()),
+            (f"<w:p><w:r>{forms(reference, '<w:t>a</w:t>')}</w:r></w:p>", (("comments", 1),)),
         ):
             result = self.read(inner)
             self.assertEqual((result.text.split("\n")[-1], result.notes), ("[1] paragraph: a", notes), inner)
         merged = table([cell(para("a"), forms("<w:gridSpan/>", ""))])
         self.assertEqual(self.read(merged).notes, (("merged cell marks", 1),))
+
+    def test_comment_counted_in_the_form_that_is_not_read(self):
+        mark = '<w:r><w:rPr><w:rStyle/></w:rPr><w:commentReference w:id="1"/></w:r>'
+        start = '<w:commentRangeStart w:id="1"/>'
+        for inner in (
+            f"<w:p>{forms(start, run('a'))}</w:p>",
+            f"<w:p>{forms(mark, run('a'))}</w:p>",  # the form Word gives a comment mark: in a run of its own
+            f"<w:p>{forms(run('a'), run('b') + mark)}</w:p>",
+            f"<w:p>{forms(run('a'), forms(mark, '<x:new/>'))}</w:p>",
+            f"<w:p>{forms('<w:ins>' + mark + '</w:ins>', run('a'))}</w:p>",
+            forms(f"<w:p>{start}{mark}</w:p>", para("a")),
+            forms(f'<w:p><w:pPr><w:tabs><w:tab w:val="left"/></w:tabs></w:pPr>{mark}</w:p>', para("a")),  # no tab character
+            f"<w:p>{start}{forms('<w:r/>' + mark, run('a'))}</w:p>",
+        ):
+            self.assertEqual(self.lines(inner), ["! comments: 1 (their text is not listed)", "[1] paragraph: a"], inner)
+        self.assertEqual(self.lines(f"<w:p>{forms('<w:r><w:commentRangeEnd/></w:r>', run('a'))}</w:p>"),
+                         ["[1] paragraph: a"])
+        self.assertEqual(self.lines(f"<w:p>{forms('<w:r/>', run('a'))}</w:p>"), ["[1] empty paragraph"])  # no comment mark
+        for inner, line in (  # beside anything to show, or with nothing to show in the other form, Choice stays
+            (f"<w:p>{forms(mark + run('a'), run('b'))}</w:p>", "[1] paragraph: a"),
+            (f"<w:p>{forms(mark + PICTURE, run('b'))}</w:p>", "[1] paragraph: [picture skipped]"),
+            (forms(f"<w:tbl><w:tr>{cell('<w:p>' + mark + '</w:p>')}</w:tr></w:tbl>", para("b")), '  row 1: [""]'),
+            (f"<w:p>{forms(mark, '<w:r/>')}</w:p>", "[1] empty paragraph"),
+        ):
+            result = self.read(inner)
+            self.assertEqual((result.text.split("\n")[-1], result.notes[0]), (line, ("comments", 1)), inner)
+
+    def test_deleted_text_outside_a_deletion_marked(self):
+        text = "<w:r><w:delText>{}</w:delText></w:r>".format
+        for inner, listed in (
+            (text("APPROVED"), "[deleted: APPROVED]"),
+            (f"<w:ins>{text('x')}</w:ins>", "[inserted: [deleted: x]]"),
+            (f"<w:del>{text('x')}</w:del>{text('y')}", "[deleted: x][deleted: y]"),
+            (f"<w:del><w:ins>{text('x')}</w:ins>{text('y')}</w:del>", "[deleted: [inserted: x]y]"),
+            (f"<w:moveFrom>{text('x')}</w:moveFrom>", "[deleted: x]"),
+            (run("a") + text("") + text("]"), r"a[deleted: \]]"),
+        ):
+            self.assertEqual(self.lines(f"<w:p>{inner}</w:p>")[-1], f"[1] paragraph: {listed}", inner)
+        self.assertEqual(self.lines(table([cell(f"<w:p>{text('x')}</w:p>")]))[-1], '  row 1: ["[deleted: x]"]')
+
+    def test_properties_read_through_the_form_choice(self):
+        row = "<w:tbl><w:tr>{}" + cell(para("a")) + "</w:tr></w:tbl>"
+        gone = "<w:trPr><w:del/></w:trPr>"
+        for props in (forms(gone, ""), forms("<x:new/>", gone), forms(forms(gone, ""), "<w:trPr/>")):
+            result = self.read(row.format(props))
+            self.assertEqual(result.text.split("\n")[-1], '  row 1 (deleted): ["a"]', props)
+            self.assertEqual(result.notes, (("tracked changes", 1),), props)
+        self.assertEqual(self.lines(row.format(forms(gone.replace("del", "ins"), gone)))[-1], '  row 1 (inserted): ["a"]')
+        level, number = '<w:ilvl w:val="1"/>', '<w:numId w:val="3"/>'
+        numbering = f"<w:numPr>{level}{number}</w:numPr>"
+        for inner, kind in (
+            (para("a", props=forms(numbering, "")), "list item 2"),
+            (para("a", props=forms("<x:new/>", numbering)), "list item 2"),
+            (para("a", props=f"<w:numPr>{forms(level, '')}{forms(number, '')}</w:numPr>"), "list item 2"),
+            (f"<w:p>{forms(f'<w:pPr>{numbering}</w:pPr>', '')}{run('a')}</w:p>", "list item 2"),
+            (para("a", "Item", forms('<w:numPr><w:numId w:val="0"/></w:numPr>', numbering)), "paragraph"),
+            (para("a", props=forms('<w:pStyle w:val="Balk1"/>', "")), "heading 1"),
+            (para("a", props=forms('<w:outlineLvl w:val="1"/>', "")), "heading 2"),
+            (para("a", props=f"<w:pPrChange><w:pPr>{numbering}</w:pPr></w:pPrChange>"), "paragraph"),
+        ):
+            self.assertEqual(self.lines(inner)[-1], f"[1] {kind}: a", inner)
+        style = '<w:style w:type="paragraph" w:styleId="Own">' + forms(f"<w:pPr>{numbering}</w:pPr>", "") + "</w:style>"
+        self.assertEqual(list_docx(document(para("a", "Own"), style)).text.split("\n")[-1], "[1] list item 2: a")
 
     def test_form_order_and_nested_forms(self):
         behind = f"<mc:Fallback>{run('b')}</mc:Fallback><mc:Choice>{run('a')}</mc:Choice>"

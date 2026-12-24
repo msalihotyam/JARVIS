@@ -80,7 +80,11 @@ _NOTES = {_W + "footnoteReference": "footnote", _W + "endnoteReference": "endnot
 _DRAWN = {_PICTURE: "picture", _IMAGE: "picture", **dict.fromkeys(_CHARTS, "chart"), _W + "txbxContent": "text box"}
 # what the reader lists or names by its kind when it meets it, and all it knows: also what it only counts or passes over
 _LISTED = _w("p tbl tr tc r t delText drawing pict").union(_CHARS, _MARKED, _NOTES)
-_KNOWN = _LISTED.union(_DRAWN, _TRACKED, _COMMENTS, _MARGINS, _MERGED, _SILENT)
+_KNOWN = _LISTED.union(_DRAWN, _TRACKED, _COMMENTS, _MARGINS, _MERGED, _SILENT, _w("pStyle outlineLvl numPr ilvl numId"))
+# what makes a form more than bare comment marks: text, pictures, tables, notes; not the runs and paragraphs around them
+_SHOWN = _LISTED.union(_DRAWN) - _w("p r") - frozenset(_MARKED)
+_COMMENT_MARKS = _COMMENTS | _w("commentRangeEnd")
+_TAB_STOPS = _W + "tabs"  # settings; the w:tab in it is no tab character
 _UNSEEN = ("Comment", "ProcessingInstruction")  # the functions both XML libraries give as the tag of such a node
 _ESCAPES = str.maketrans({"\\": "\\\\", "[": "\\[", "]": "\\]"})
 _DIGITS = {str(number): number for number in range(9)}
@@ -123,7 +127,7 @@ def _holds(form, content, anywhere):
                 if level == MAX_FORM_STEPS:
                     return True
                 waiting += [(inner, level + 1, top) for inner in _forms(child)]
-            else:
+            elif child.tag != _TAB_STOPS:
                 waiting.append((child, level, top and child.tag in _WRAPPERS))
     return False
 
@@ -133,8 +137,12 @@ def _form(alternate):
 
     What can be listed goes before what is only counted or passed over: a form of bare marks never hides text.
     A picture, chart or text box is counted at any depth, so it is looked for at any depth from the start.
+    A form that shows nothing but comment marks, in runs or not, steps back when another form has text to show.
     """
     forms = _forms(alternate)
+    shown = [_holds(form, (), _SHOWN) for form in forms]
+    if any(shown):
+        forms = [form for form, shows in zip(forms, shown) if shows or not _holds(form, (), _COMMENT_MARKS)]
     return next((form for content, anywhere in ((_LISTED, _DRAWN), ((), _LISTED), ((), _KNOWN))
                  for form in forms if _holds(form, content, anywhere)), None)
 
@@ -167,8 +175,18 @@ def _children(parent):
             yield child
 
 
-def _value(parent, path):
-    found = None if parent is None else parent.find(path)
+def _prop(parent, tag):
+    """The first child with this tag, also in the form of an AlternateContent that _children takes."""
+    for child in () if parent is None else parent:
+        if child.tag == tag:
+            return child
+        if child.tag == _ALTERNATE and (found := _prop(_form(child), tag)) is not None:
+            return found
+    return None
+
+
+def _value(parent, tag):
+    found = _prop(parent, tag)
     return None if found is None else found.get(_VAL)
 
 
@@ -181,7 +199,7 @@ class _Styles:
             name = style.get(_W + "styleId")
             title = (_value(style, _W + "name") or "")[:MAX_STYLE_NAME].lower()
             match = _HEADING.fullmatch(title)
-            props = style.find(_W + "pPr")
+            props = _prop(style, _W + "pPr")
             outline = _value(props, _W + "outlineLvl")
             if outline is None:
                 outline = str(int(match[1]) - 1) if match else "title" if title == "title" else None
@@ -209,7 +227,7 @@ class _Styles:
 
 def _list_level(props):
     """0..8, -1 when the list was switched off here, None when nothing is said."""
-    numbering = None if props is None else props.find(_W + "numPr")
+    numbering = _prop(props, _W + "numPr")
     if numbering is None:
         return None
     if _value(numbering, _W + "numId") == "0":
@@ -224,6 +242,7 @@ class _Reader:
         self.size = -1  # of the joined lines: a line break less than there are lines
         self.blocks = 0
         self.skipped = {}
+        self.deleted = False  # inside a mark that already says so
 
     def add(self, line):
         self.size += len(line) + 1
@@ -248,7 +267,7 @@ class _Reader:
 
     def paragraph(self, element):
         text = self.inline(element)
-        kind = self.kind(element.find(_W + "pPr"))
+        kind = self.kind(_prop(element, _W + "pPr"))
         if not text:
             self.add(f"[{self.blocks}] empty {kind}")
             return
@@ -275,12 +294,17 @@ class _Reader:
         tag = child.tag
         if tag == _W + "r":
             return self.inline(child)
-        if tag in (_W + "t", _W + "delText"):
+        if tag == _W + "t" or tag == _W + "delText" and self.deleted:
             return self.text(child)
+        if tag == _W + "delText":  # deleted text without the w:del around it that Word writes
+            inner = self.text(child)
+            return f"[deleted: {inner}]" if inner else ""
         if tag in _CHARS:
             return _CHARS[tag]
         if tag in _MARKED:
+            outer, self.deleted = self.deleted, self.deleted or _MARKED[tag] == "deleted"
             inner = self.inline(child)
+            self.deleted = outer
             return f"[{_MARKED[tag]}: {inner}]" if inner else ""
         if tag in _SILENT:
             return ""
@@ -316,7 +340,7 @@ class _Reader:
                     cells.append(self.cell(child))
                 elif child.tag not in _SILENT:
                     self.skip("other content")
-            props = row.find(_W + "trPr")
+            props = _prop(row, _W + "trPr")
             words = {_MARKED[prop.tag] for prop in _children(() if props is None else props) if prop.tag in _MARKED}
             mark = "".join(f" ({word})" for word in sorted(words, reverse=True))
             self.add(f"  row {number}{mark}: " + json.dumps(cells, ensure_ascii=False))
@@ -334,15 +358,16 @@ class _Reader:
 
 
 def _survey(body):
-    """Counts of what can sit anywhere in what is read: (tracked changes, comments, headers and footers, merged cells)."""
+    """Counts of what can sit anywhere in what is read: (tracked changes, comments, headers and footers, merged cells).
+
+    Comments are counted in every form, also in one that is not read: the reader lists nothing in their place.
+    """
     tracked = margins = merged = 0
-    comments = set()
+    comments = {element.get(_ID) for element in body.iter() if element.tag in _COMMENTS}
     for element in _everything(body):
         tag = element.tag
         if tag in _TRACKED:
             tracked += 1
-        elif tag in _COMMENTS:
-            comments.add(element.get(_ID))
         elif tag in _MARGINS:
             margins += 1
         elif tag in _MERGED:
