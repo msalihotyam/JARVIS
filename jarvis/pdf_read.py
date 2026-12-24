@@ -16,7 +16,9 @@ seen here, so the text may still be wrong or incomplete: damage inside a stream 
 and keeps its length, and a font that maps its glyphs to wrong characters.
 
 The time is bounded by limits on the work, not by a clock: the limits come from measured files (see
-MAX_PAGE_WORK), and only a separate process that can be ended would be a hard limit. Refused reasons:
+MAX_PAGE_WORK), and only a separate process that can be ended would be a hard limit. The check counts
+its own work too (MAX_STEPS), before it does it, and the length of the text QtPdf would build
+(MAX_PAGE_CHARS). Refused reasons:
 - bad_input:data: not exactly bytes (a path, a bytearray and a file object are refused, not read);
 - too_large: over MAX_BYTES; checked before anything looks at the content;
 - encrypted: the file has an encryption entry, also when it opens without a password. A plain PDF
@@ -24,8 +26,10 @@ MAX_PAGE_WORK), and only a separate process that can be ended would be a hard li
 - pdf_view_missing: QtPdf is not installed;
 - broken: the check found a missing or damaged piece, the page counts differ, QtPdf cannot open it, or
   QtPdf fails while reading;
-- unsupported: a piece uses a form that is not checked here (an LZW or RunLength stream, for example);
-- too_complex: over MAX_PAGE_WORK, MAX_WORK, MAX_DECODED or MAX_DEPTH;
+- unsupported: a piece uses a form that is not checked here (an LZW or RunLength stream, an inline image
+  with a filter or a palette, a name over MAX_NAME, for example);
+- too_complex: over MAX_PAGE_WORK, MAX_WORK, MAX_PAGE_CHARS, MAX_STEPS, MAX_DECODED, MAX_DEPTH or
+  MAX_FORM_DEPTH;
 - too_many_pages: over MAX_PAGES; checked before any page is read;
 - too_much_text: over MAX_CHARS in total; reading stops at the page that goes over;
 - no_text: not one page has text. This is never a PdfText.
@@ -51,8 +55,17 @@ MAX_WORK = 16 * 1024 * 1024  # all pages together
 SHOWS_SQUARE = 150
 DRAW_WORK = 64  # one drawn form, whatever its size
 MAX_DECODED = 32 * 1024 * 1024  # all decoded streams together
-MAX_DEPTH = 64  # nesting of objects, forms and marked content
+MAX_DEPTH = 64  # nesting of objects and marked content
+MAX_FORM_DEPTH = 40  # QtPdf leaves out what a form deeper than this draws
 MAX_STRING = 32767  # QtPdf drops the rest of a longer string
+MAX_NAME = 254  # QtPdf cuts a longer name, and then does not find what it names
+MAX_OBJECTS = 4 * 1024 * 1024  # object numbers
+# What the check itself does: about one step for one token of a page, more for costlier pieces.
+MAX_STEPS = 4_000_000
+# The text of one page before QtPdf builds it: string bytes, each time they are drawn, times the longest
+# text one code of a font stands for. QtPdf also spells out ligatures; a font that maps its codes to them
+# with a range is not seen here and can give up to 18 times as much.
+MAX_PAGE_CHARS = 200_000
 
 # The name /Encrypt. Any letter of a PDF name may be written as #hh.
 _ENCRYPT = re.compile(
@@ -155,16 +168,17 @@ class _Ref(NamedTuple):
 
 class _Stream(NamedTuple):
     info: dict
-    raw: bytes
+    raw: bytes | memoryview
 
 
 class _Cost(NamedTuple):
     work: int = 0
     shows: int = 0
-    fonts: frozenset[int] = frozenset()  # with drawn glyphs; read once for each page
-
-    def plus(self, other: "_Cost") -> "_Cost":
-        return _Cost(self.work + other.work, self.shows + other.shows, self.fonts | other.fonts)
+    chars: int = 0  # text, before growth
+    growth: int = 1  # the longest text for one code, over all fonts
+    height: int = 0  # levels of forms below this content
+    fonts: frozenset[tuple[int, int]] = frozenset()  # with drawn glyphs; read once for each page
+    page: int = 0  # the page whose own resources were used; the cost is true for that page only
 
 
 _END = rb"(?![^\x00\t\n\x0c\r ()<>\[\]{}/%])"  # the end of a name, number or keyword
@@ -179,31 +193,31 @@ _TOKEN = re.compile(
 _PAREN = re.compile(rb"\\.|[()]", re.DOTALL)
 _ESCAPE = re.compile(rb"\\(?:[0-7]{1,3}|\r\n|.)", re.DOTALL)
 _HEX_NAME = re.compile(rb"#([0-9A-Fa-f]{2})")
-_NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
+_NUMBER = re.compile(rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)")
 _SECTION = re.compile(rb"[\x00\t\n\x0c\r ]*(\d+) +(\d+) *(?:\r\n|\n|\r)")
 _ROW = re.compile(rb"(\d{10}) (\d{5}) ([nf])(?: \r| \n|\r\n)")
 _DRAW = rb"/(?P<draw>" + _REGULAR + rb"*)" + _SPACE + rb"+Do" + _END
 _CONTENT = re.compile(
-    rb"%[^\r\n]*|" + _DRAW + rb"|/" + _REGULAR + rb"*|" + _PLAIN_STRING
-    + rb"|(?P<open>\()|<<|<(?P<hex>[^<>]*)>|(?P<word>" + _REGULAR + rb"+)", re.DOTALL)
+    rb"%[^\r\n]*|" + _DRAW + rb"|/(?P<name>" + _REGULAR + rb"*)|" + _PLAIN_STRING
+    + rb"|(?P<open>\()|<<|<(?P<hex>[^>]*)>?|(?P<word>" + _REGULAR + rb"+)", re.DOTALL)
 _SHOWS = (b"Tj", b"TJ", b"'", b'"')
-_HIDDEN = re.compile(_DRAW + rb"|(?:BMC|BDC)" + _END)
-_HIDDEN_SHOW = re.compile(rb"(?:T[jJ]|['\"])" + _END)
-_IMAGE_END = re.compile(rb"[\x00\t\n\x0c\r ]EI" + _END)
+_BLANKS = b"\x00\t\n\x0c\r "
+_LOOSE = re.compile(rb"[\x80\xff]")  # QtPdf ends a name or an operator of a page at these bytes
+_CODES = re.compile(rb"<<|<(?P<hex>[^>]*)>?")
+_NOT_HEX = re.compile(rb"[^0-9A-Fa-f]+")
+_IMAGE_END = re.compile(rb"[\x00\t\n\x0c\r ]*EI" + _END)
+_IMAGE_KEYS = {
+    b"W": b"W", b"Width": b"W", b"H": b"H", b"Height": b"H", b"BPC": b"BPC", b"BitsPerComponent": b"BPC",
+    b"CS": b"CS", b"ColorSpace": b"CS", b"IM": b"IM", b"ImageMask": b"IM", b"D": b"D", b"Decode": b"D",
+    b"I": b"I", b"Interpolate": b"I",
+}
+_COLOURS = {b"G": 1, b"DeviceGray": 1, b"RGB": 3, b"DeviceRGB": 3, b"CMYK": 4, b"DeviceCMYK": 4}
 
 
 def _name(raw: bytes) -> _Name:
+    if len(raw) > MAX_NAME:  # as written: QtPdf cuts it before it reads the #xx in it
+        raise _Stop("unsupported")
     return _Name(_HEX_NAME.sub(lambda match: bytes([int(match[1], 16)]), raw))
-
-
-def _string_end(data: bytes, at: int) -> int:
-    """The position after the string that opens at ``at`` and has parentheses inside."""
-    depth = 0
-    for match in _PAREN.finditer(data, at):
-        depth += {b"(": 1, b")": -1}.get(match[0], 0)
-        if depth == 0:
-            return match.end()
-    raise _Stop("broken")
 
 
 def _need(value: Any, kind: type) -> Any:
@@ -221,7 +235,11 @@ class _File:
         self.objects: dict[int, Any] = {}
         self.packs: dict[int, tuple[bytes, list[int]]] = {}
         self.costs: dict[tuple[int, int], _Cost | None] = {}
-        self.fonts: dict[int, _Cost] = {}
+        self.fonts: dict[tuple[int, int], _Cost] = {}
+        self.growths: dict[int, int] = {}
+        self.given: dict[tuple[int, int], _Cost] = {}  # what the fonts of these resources cost
+        self.spoken: dict[int, int] = {}
+        self.steps = 0
         self.seen: set[int] = set()  # what streams() has been through
         self.decoded = 0
         self.size = 0
@@ -235,13 +253,35 @@ class _File:
         whole = 0
         for page, resources in pages:
             cost = self.page_cost(page, resources)
-            for font in cost.fonts:
-                cost = cost.plus(self.fonts[font])
-            work = cost.work + cost.shows * cost.shows // SHOWS_SQUARE
+            work, shows, growth = cost.work, cost.shows, cost.growth
+            used, left = set(cost.fonts), list(cost.fonts)
+            while left:  # the glyphs of a font may use other fonts
+                font = self.fonts[left.pop()]
+                self.spend(4 + 4 * len(font.fonts))
+                work, shows, growth = work + font.work, shows + font.shows, max(growth, font.growth)
+                left.extend(font.fonts - used)
+                used |= font.fonts
+            work += shows * shows // SHOWS_SQUARE
             whole += work
-            if work > MAX_PAGE_WORK or whole > MAX_WORK:
+            if work > MAX_PAGE_WORK or whole > MAX_WORK or cost.chars * growth > MAX_PAGE_CHARS:
                 raise _Stop("too_complex")
         return len(pages)
+
+    def spend(self, steps: int) -> None:
+        """Counts work of the check itself; called before the work, or after one piece of it."""
+        self.steps += steps
+        if self.steps > MAX_STEPS:
+            raise _Stop("too_complex")
+
+    def string_end(self, data: bytes, at: int) -> int:
+        """The position after the string that opens at ``at`` and has parentheses inside."""
+        depth = 0
+        for match in _PAREN.finditer(data, at):
+            self.spend(1)
+            depth += {b"(": 1, b")": -1}.get(match[0], 0)
+            if depth == 0:
+                return match.end()
+        raise _Stop("broken")
 
     # objects
 
@@ -252,6 +292,7 @@ class _File:
         match = _TOKEN.match(data, _SKIP.match(data, at).end())  # type: ignore[union-attr]
         if match is None:
             raise _Stop("broken")
+        self.spend(4 + (match.end() - at) // 16)
         kind, at = match.lastgroup, match.end()
         if kind == "name":
             return _name(match["name"]), at
@@ -260,7 +301,8 @@ class _File:
         if kind in ("text", "hex"):
             return match[kind], at
         if kind == "open":
-            end = _string_end(data, match.start())
+            end = self.string_end(data, match.start())
+            self.spend((end - at) // 16)
             return data[at:end - 1], end
         if kind == "word":
             word = match["word"]
@@ -302,13 +344,14 @@ class _File:
         length = _need(self.get(value.get(b"Length")), int)
         if length < 0 or self.parse(self.data, at + length)[0] != b"endstream":
             raise _Stop("broken")
-        return _Stream(value, self.data[at:at + length])
+        return _Stream(value, memoryview(self.data)[at:at + length])  # streams may overlap: no copy yet
 
     def get(self, value: Any) -> Any:
         """The value itself, or what a reference leads to (None when there is no such object)."""
         for _ in range(MAX_DEPTH):
             if type(value) is not _Ref:
                 return value
+            self.spend(1)
             value = self.load(value.number)
         raise _Stop("broken")
 
@@ -339,6 +382,9 @@ class _File:
         pack = _need(self.load(number), _Stream)
         body = self.decode(pack)
         first, count = _need(self.get(pack.info.get(b"First")), int), _need(self.get(pack.info.get(b"N")), int)
+        if first < 0:
+            raise _Stop("broken")
+        self.spend(min(first, len(body)))
         heads = [int(word) for word in body[:first].split()]
         if len(heads) != 2 * count:
             raise _Stop("broken")
@@ -374,9 +420,13 @@ class _File:
     def table(self, at: int) -> dict:
         free = []
         while section := _SECTION.match(self.data, at):
+            self.spend(8 + (section.end() - at) // 16)
             at = section.end()
-            first = int(section[1])
-            for number in range(first, first + int(section[2])):
+            first, count = int(section[1]), int(section[2])
+            if first + count > MAX_OBJECTS or 20 * count > len(self.data) - at:
+                raise _Stop("broken")
+            self.spend(8 * count)
+            for number in range(first, first + count):
                 row = _ROW.match(self.data, at)
                 if row is None:
                     raise _Stop("broken")
@@ -405,8 +455,9 @@ class _File:
         body, at = self.decode(found), 0
         index = info.get(b"Index", [0, info.get(b"Size")])
         for first, count in zip(index[::2], index[1::2], strict=True):
-            if count < 0 or at + count * sum(widths) > len(body):
+            if not 0 <= first <= first + count <= MAX_OBJECTS or at + count * sum(widths) > len(body):
                 raise _Stop("broken")
+            self.spend(8 + 8 * count)
             for number in range(first, first + count):
                 fields = []
                 for width in widths:
@@ -423,27 +474,39 @@ class _File:
         filters, options = (self.get(stream.info.get(key)) for key in (b"Filter", b"DecodeParms"))
         filters = [] if filters is None else filters if type(filters) is list else [filters]
         options = options if type(options) is list else [options] * len(filters)
+        self.spend(8)
+        if not filters:
+            self.count(len(stream.raw))
+            return bytes(stream.raw)
         body = stream.raw
         for name, option in zip(map(self.get, filters), map(self.get, options), strict=True):
+            ascii85 = name in (b"ASCII85Decode", b"A85")
+            self.spend(8 + len(body) // (4 if ascii85 else 16))
+            body = bytes(body)
             if name in (b"FlateDecode", b"Fl"):
                 body = self.inflate(body, option or {})
-            elif name in (b"ASCII85Decode", b"A85"):
-                body = body.strip(b"\x00\t\n\x0c\r ")
+            elif ascii85:
+                body = body.strip(_BLANKS)
                 if not body.endswith(b"~>"):
                     raise _Stop("broken")
-                body = base64.a85decode(body.removeprefix(b"<~")[:-2], ignorechars=b"\x00\t\n\x0c\r ")
+                if len(body) + 4 * body.count(b"z") > MAX_DECODED - self.decoded:  # one z is four bytes
+                    raise _Stop("too_complex")
+                body = base64.a85decode(body.removeprefix(b"<~")[:-2], ignorechars=_BLANKS)
             elif name in (b"ASCIIHexDecode", b"AHx"):
                 digits, end, _ = body.partition(b">")
-                digits = b"".join(digits.split())
+                digits = digits.translate(None, _BLANKS)
                 if not end:
                     raise _Stop("broken")
                 body = bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode("ascii"))
             else:
                 raise _Stop("unsupported")
-        self.decoded += len(body)
+            self.count(len(body))
+        return bytes(body)
+
+    def count(self, size: int) -> None:
+        self.decoded += size
         if self.decoded > MAX_DECODED:
             raise _Stop("too_complex")
-        return body
 
     def inflate(self, body: bytes, option: dict) -> bytes:
         room = MAX_DECODED - self.decoded
@@ -454,7 +517,7 @@ class _File:
         if not engine.eof or engine.unused_data.strip(b"\x00\t\n\x0c\r "):
             raise _Stop("broken")
         predictor = self.get(option.get(b"Predictor", 1))
-        if predictor == 1:
+        if predictor == 1 or not out:
             return out
         colours, bits, columns = (
             self.get(option.get(key, usual)) for key, usual in ((b"Colors", 1), (b"BitsPerComponent", 8), (b"Columns", 1)))
@@ -462,6 +525,7 @@ class _File:
             raise _Stop("unsupported")
         if len(out) % (columns + 1):
             raise _Stop("broken")
+        self.spend(len(out) // 4 + len(out) // (columns + 1))
         rows, above = [], bytes(columns)
         for at in range(0, len(out), columns + 1):
             row = out[at + 1:at + 1 + columns]
@@ -516,25 +580,40 @@ class _File:
 
     def content_cost(self, body: bytes, resources: dict, page: dict, depth: int) -> _Cost:
         """What this content costs, with every form it draws; checks all of it on the way."""
-        if depth > MAX_DEPTH:
+        if depth > MAX_FORM_DEPTH:
             raise _Stop("too_complex")
-        cost = _Cost(len(body)).plus(self.resource_cost(resources, page, depth))
-        shows = marks = at = 0
+        given = self.resource_cost(resources, page, depth)
+        work, growth, fonts = len(body), given.growth, set(given.fonts)
+        shows = chars = height = used = marks = at = 0
         while match := _CONTENT.search(body, at):
-            if cost.work > MAX_PAGE_WORK:
+            self.spend(1)
+            if work > MAX_PAGE_WORK:
                 raise _Stop("too_complex")
             at, kind = match.end(), match.lastgroup
             if kind == "draw":
-                cost = cost.plus(self.drawn_cost(_name(match["draw"]), resources, page, depth))
+                if _LOOSE.search(match["draw"]):
+                    raise _Stop("unsupported")
+                drawn = self.drawn_cost(_name(match["draw"]), resources, page, depth)
+                self.spend(8 + 4 * len(drawn.fonts))
+                fonts |= drawn.fonts
+                work, shows, chars = work + drawn.work, shows + drawn.shows, chars + drawn.chars
+                growth, height, used = max(growth, drawn.growth), max(height, drawn.height), used or drawn.page
+            elif kind == "name":
+                if _LOOSE.search(match["name"]):
+                    raise _Stop("unsupported")
+                _name(match["name"])
             elif kind in ("text", "open"):
                 if kind == "open":
-                    at = _string_end(body, match.start())
+                    at = self.string_end(body, match.start())
                 length = at - match.start() - 2
                 if length > MAX_STRING and len(_ESCAPE.sub(b"x", body[match.start() + 1:at - 1])) > MAX_STRING:
                     raise _Stop("unsupported")
+                chars += length + 2  # QtPdf may start a new line for each string
             elif kind == "hex":
-                if len(b"".join(match["hex"].split())) > 2 * MAX_STRING:
+                digits = len(match["hex"].translate(None, _BLANKS))
+                if digits > 2 * MAX_STRING:
                     raise _Stop("unsupported")
+                chars += digits // 2 + 2
             elif kind == "word":
                 word = match["word"]
                 if word in _SHOWS:
@@ -543,69 +622,158 @@ class _File:
                     marks += 1
                     if marks > MAX_DEPTH:
                         raise _Stop("too_complex")
+                    if word == b"BDC":  # its /ActualText takes the place of what is shown
+                        chars += self.actual_text(resources)
+                        if resources is not page and (more := self.actual_text(page)):
+                            chars, used = chars + more, id(page)
                 elif word == b"EMC":
                     marks = max(marks - 1, 0)
                 elif word == b"Do":  # without a name before it
                     raise _Stop("broken")
-                elif word == b"ID":  # the bytes of an inline image
-                    end = _IMAGE_END.search(body, at)
-                    if end is None:
-                        raise _Stop("broken")
-                    if _HIDDEN.search(body, at, end.start()):  # QtPdf may see the end of the image earlier
-                        raise _Stop("unsupported")
-                    shows += len(_HIDDEN_SHOW.findall(body, at, end.start()))
-                    at = end.end()
-        return cost.plus(_Cost(0, shows))
+                elif word == b"BI":
+                    at = self.image_end(body, at, resources, page)
+                    used = used if resources is page else id(page)
+                elif len(word) > MAX_NAME or _LOOSE.search(word):
+                    raise _Stop("unsupported")
+        return _Cost(work, shows, chars, growth, height, frozenset(fonts), used)
+
+    def image_end(self, body: bytes, at: int, resources: dict, page: dict) -> int:
+        """The position after the inline image whose BI ends at ``at``.
+
+        QtPdf takes the length of the data from the entries, and what follows it is content again. So the
+        entries are a closed list, and EI has to stand exactly where the data ends."""
+        entries: dict[bytes, Any] = {}
+        while True:
+            key, at = self.parse(body, at)
+            if type(key) is _Word:
+                break
+            value, at = self.parse(body, at)
+            name = _IMAGE_KEYS.get(key) if type(key) is _Name else None
+            if name is None or name in entries:
+                raise _Stop("unsupported")
+            entries[name] = value
+        if key != b"ID" or body[at:at + 1] not in (b" ", b"\t", b"\r", b"\n", b"\x0c", b"\x00"):
+            raise _Stop("unsupported" if at < len(body) else "broken")
+        width, height = _need(entries.get(b"W"), int), _need(entries.get(b"H"), int)
+        if width < 1 or height < 1:
+            raise _Stop("broken")
+        bits = 1
+        if b"CS" in entries:
+            colour, bits = entries[b"CS"], entries.get(b"BPC")
+            if type(colour) is not _Name or colour not in _COLOURS or type(bits) is not int:
+                raise _Stop("unsupported")
+            if bits not in (1, 2, 4, 8, 16) or entries.get(b"IM") not in (None, False):
+                raise _Stop("unsupported")
+            for place in (resources, page):  # the file may give the name another meaning
+                named = self.get(place.get(b"ColorSpace")) or {}
+                if any(same in named for same, parts in _COLOURS.items() if parts == _COLOURS[colour]):
+                    raise _Stop("unsupported")
+            bits *= _COLOURS[colour]
+        at += 1 + height * ((width * bits + 7) // 8)
+        if at >= len(body):
+            raise _Stop("broken")
+        end = _IMAGE_END.match(body, at)
+        if end is None:
+            raise _Stop("unsupported")
+        return end.end()
+
+    def actual_text(self, resources: dict) -> int:
+        """The length of the longest /ActualText that this content can name."""
+        if id(resources) not in self.spoken:
+            longest = 0
+            for value in (self.get(resources.get(b"Properties")) or {}).values():
+                self.spend(4)
+                marked = self.get(value)
+                text = self.get(marked.get(b"ActualText")) if type(marked) is dict else None
+                longest = max(longest, len(text) if type(text) is bytes else 0)
+            self.spoken[id(resources)] = longest
+        return self.spoken[id(resources)]
 
     def drawn_cost(self, name: _Name, resources: dict, page: dict, depth: int) -> _Cost:
+        used = 0
         for place in (resources, page):
             if name in (found := self.get(place.get(b"XObject")) or {}):
                 form = _need(self.get(found[name]), _Stream)
                 break
+            used = id(page)
         else:
             raise _Stop("broken")
         kind = self.get(form.info.get(b"Subtype"))
         if kind == b"Image":  # no text in it
-            return _Cost(DRAW_WORK)
+            return _Cost(DRAW_WORK, page=used)
         if kind != b"Form":
             raise _Stop("broken")
         own = self.get(form.info.get(b"Resources"))
         own = resources if own is None else _need(own, dict)
         key = (id(form), id(own))
-        if key not in self.costs:
-            self.costs[key] = None  # being counted: a form that draws itself comes back to this
-            self.costs[key] = self.content_cost(self.decode(form), own, page, depth + 1)
-        cost = self.costs[key]
-        if cost is None:
+        cost = self.costs.get(key, _Cost(page=-1))
+        if cost is None:  # being counted: the form draws itself
             raise _Stop("broken")
-        return cost.plus(_Cost(DRAW_WORK))
+        if cost.page not in (0, id(page)):
+            self.costs[key] = None
+            self.costs[key] = cost = self.content_cost(self.decode(form), own, page, depth + 1)
+        if depth + 1 + cost.height > MAX_FORM_DEPTH:  # counted before, where it was drawn less deep
+            raise _Stop("too_complex")
+        return cost._replace(work=cost.work + DRAW_WORK, height=cost.height + 1, page=used or cost.page)
 
     def resource_cost(self, resources: dict, page: dict, depth: int) -> _Cost:
-        """Checks the fonts and colours this content has; their glyphs are the only cost."""
-        for key in (b"ColorSpace", b"Shading"):
-            self.streams(resources.get(key))
-        drawn: set[int] = set()
+        """Checks the fonts and colours this content has, once; ``fonts`` and ``growth`` are what it costs."""
+        key = (id(resources), id(page))
+        if key in self.given:
+            return self.given[key]
+        for name in (b"ColorSpace", b"Shading"):
+            self.streams(resources.get(name))
+        drawn: set[tuple[int, int]] = set()
+        fresh, growth = [], 1
         for value in (self.get(resources.get(b"Font")) or {}).values():
+            self.spend(4)
             font = self.dictionary(value)
+            growth = max(growth, self.growth(font))
             glyphs = self.get(font.get(b"CharProcs")) or {}
             if glyphs:
-                drawn.add(id(font))
-            if id(font) in self.fonts:
-                continue
-            self.fonts[id(font)] = total = _Cost()  # a glyph may name its own font
-            self.streams(font)
-            own = self.get(font.get(b"Resources")) or page
+                own = self.get(font.get(b"Resources")) or page
+                name = (id(font), id(own))
+                drawn.add(name)
+                if name not in self.fonts:
+                    self.fonts[name] = _Cost()
+                    fresh.append((name, glyphs, own))
+        self.given[key] = given = _Cost(growth=growth, fonts=frozenset(drawn))  # a glyph may come back to this
+        for name, glyphs, own in fresh:
+            total = _Cost()
+            fonts: set[tuple[int, int]] = set()
             for glyph in glyphs.values():
                 body = self.decode(_need(self.get(glyph), _Stream))
-                total = total.plus(self.content_cost(body, own, page, depth + 1))
-            self.fonts[id(font)] = total
-            drawn |= total.fonts
-        return _Cost(fonts=frozenset(drawn))
+                cost = self.content_cost(body, own, own, depth + 1)
+                self.spend(4 + 4 * len(cost.fonts))
+                fonts |= cost.fonts
+                total = _Cost(total.work + cost.work, total.shows + cost.shows, growth=max(total.growth, cost.growth))
+            self.fonts[name] = total._replace(fonts=frozenset(fonts))
+        return given
+
+    def growth(self, font: dict) -> int:
+        """Checks the streams of a font, and gives the length of the longest text one code stands for."""
+        if id(font) not in self.growths:
+            self.streams(font)
+            longest = 1
+            table = self.get(font.get(b"ToUnicode"))
+            if type(table) is _Stream:
+                body = self.decode(table)
+                self.spend(len(body) // 4)
+                for code in _CODES.finditer(body):
+                    self.spend(1)
+                    digits = _NOT_HEX.sub(b"", code["hex"] or b"")
+                    if len(digits) > 4 * MAX_PAGE_CHARS:
+                        raise _Stop("too_complex")
+                    text = bytes.fromhex(digits[:len(digits) // 4 * 4].decode("ascii")).decode("utf-16-be", "replace")
+                    longest = max(longest, len(text), len(unicodedata.normalize("NFKC", text)))
+            self.growths[id(font)] = longest
+        return self.growths[id(font)]
 
     def streams(self, value: Any) -> None:
         """Decodes every stream this value leads to."""
         stack = [value]
         while stack:
+            self.spend(2)
             value = stack.pop()
             if type(value) is _Ref:
                 if value.number in self.seen:

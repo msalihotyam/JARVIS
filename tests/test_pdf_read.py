@@ -72,7 +72,7 @@ def nested_forms(levels):
     return pdf(b"/X Do " * 10, resources=b"/XObject<</X 6 0 R>>", extra=[*extra, form(show(b"abcdefghij"))])
 
 
-def compressed_pdf(count=1):
+def compressed_pdf(count=1, blanks=0):
     """One page with its objects in an object stream and a cross-reference stream (PDF 1.5 form)."""
     bodies = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Count %d/Kids[4 0 R]>>" % count, HELVETICA,
               b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 3 0 R>>>>/Contents 5 0 R>>"]
@@ -80,6 +80,7 @@ def compressed_pdf(count=1):
     for number, item in enumerate(bodies, 1):
         heads += b"%d %d " % (number, len(body))
         body += item + b" "
+    heads += b" " * blanks
     out = b"%PDF-1.7\n"
     rows = [(0, 0, 0)] + [(2, 6, i) for i in range(4)]
     for number, item in ((5, flate(show(b"Packed"))),
@@ -349,6 +350,256 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(read_pdf(data), Refused("unsupported"))
 
 
+class OwnWorkTests(unittest.TestCase):
+    """The check counts its own work and the text QtPdf would build. No test here measures time."""
+
+    def refused_before_qtpdf(self, data, reason="too_complex"):
+        with mock.patch("PySide6.QtPdf.QPdfDocument", side_effect=AssertionError("started")):
+            self.assertEqual(read_pdf(data), Refused(reason))
+
+    def steps(self, data):
+        file = pdf_read._File(data)
+        file.check()
+        return file.steps
+
+    def limited(self, data, name, limit):
+        """Read with this limit, refused before QtPdf with one less."""
+        with mock.patch.object(pdf_read, name, limit):
+            self.assertIsInstance(read_pdf(data), PdfText)
+        with mock.patch.object(pdf_read, name, limit - 1):
+            self.refused_before_qtpdf(data)
+
+    def test_steps_are_a_limit(self):
+        for name, data in {"plain": pdf(show(b"One")), "packed": compressed_pdf()}.items():
+            with self.subTest(name):
+                self.limited(data, "MAX_STEPS", self.steps(data))
+
+    def test_each_kind_of_work_is_counted(self):
+        """1000 more of one thing cost at least so many more steps; every counter has its own row."""
+        glyphs = b"<</Type/Font/Subtype/Type3/FontBBox[0 0 9 9]/FontMatrix[1 0 0 1 0 0]/FirstChar 97/LastChar 97" \
+                 b"/Widths[9]/Encoding<</Differences[97/a]>>/CharProcs<<%s>>>>"
+        mapped = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 6 0 R>>"
+        one = show(b"One")
+
+        def names(count, value):
+            return b"".join(b"/G%d " % i + value for i in range(count))
+
+        for name, least, build in (
+            ("long string", 62, lambda n: pdf(one, trailer=b"/A(" + b"z" * n + b")")),
+            ("long string with parentheses", 62, lambda n: pdf(one, trailer=b"/A(()" + b"z" * n + b")")),
+            ("heads of an object stream", 1000, lambda n: compressed_pdf(blanks=n)),
+            ("sections", 8000, lambda n: pdf(one).replace(b"\nxref\n", b"\nxref\n" + b"0 0\n" * n)),
+            ("rows", 8000, lambda n: pdf(one, extra=[b"null"] * n)),
+            ("empty streams", 61_000, lambda n: pdf(one, resources=b"/ColorSpace[" + b"6 0 R " * 9 + b"]", extra=[
+                b"[" + b"".join(b"%d 0 R " % (7 + i) for i in range(n)) + b"]"] + [stream(b"")] * n)),
+            ("encoded bytes", 125, lambda n: pdf(stream(b"20" * n + b">", b"/Filter/ASCIIHexDecode"))),
+            ("predictor", 1500, lambda n: pdf(flate(b"\0 " * n, b"/DecodeParms<</Predictor 12/Columns 1>>"))),
+            ("words", 1000, lambda n: pdf(b"q " * n)),
+            ("drawn forms", 10_000, lambda n: pdf(b"/X Do " * n, resources=b"/XObject<</X 6 0 R>>", extra=[form(b"")])),
+            ("properties", 12_000, lambda n: pdf(b"/P /P BDC", resources=b"/Properties<<" + names(n, b"null") + b">>")),
+            ("fonts", 13_000, lambda n: pdf(one, resources=b"/XObject<<>>", swap=(
+                b"/F1 3 0 R", b"/F1 3 0 R" + names(n, b"3 0 R")))),
+            ("glyphs", 25_000, lambda n: pdf(one, font=glyphs % names(n, b"6 0 R"), extra=[stream(b"")])),
+            ("fonts with glyphs", 108_000, lambda n: pdf(one, swap=(b"/F1 3 0 R", b"".join(
+                b"/G%d %d 0 R" % (i, 7 + i) for i in range(n // 10))), extra=[stream(b"")] + [glyphs % b"/a 6 0 R"] * (n // 10))),
+            ("character map", 250, lambda n: pdf(one, font=mapped, extra=[stream(b" " * n)])),
+            ("codes of a character map", 1500, lambda n: pdf(one, font=mapped, extra=[stream(b"<>" * n)])),
+            ("values", 6000, lambda n: pdf(one, resources=b"/ColorSpace[" + b"null " * n + b"]")),
+        ):
+            with self.subTest(name):
+                self.assertGreaterEqual(self.steps(build(1010)) - self.steps(build(10)), least)
+
+    def test_refused_before_the_work(self):
+        short = pdf(stream(b"z" * 300 + b"~>", b"/Filter/ASCII85Decode"))
+        with mock.patch.object(pdf_read, "MAX_DECODED", 1000), \
+                mock.patch.object(base64, "a85decode", side_effect=AssertionError("decoded")):
+            self.refused_before_qtpdf(short)
+        font = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 6 0 R>>"
+        with mock.patch.object(pdf_read, "MAX_PAGE_CHARS", 10):  # nothing is shown: the code alone is too long
+            self.refused_before_qtpdf(pdf(b"", font=font, extra=[stream(b"<" + b"0" * 41 + b">")]))
+
+    def test_end_of_an_inline_image_is_not_searched_for(self):
+        self.refused_before_qtpdf(pdf(b"BI /W 1 /H 1 ID " + b"/%" * 20000), "unsupported")
+        few, many = (self.steps(pdf(b"BI /W 24 /H %d ID " % n + b" EI" * n + b" EI " + show(b"One")))
+                     for n in (10, 100_000))
+        self.assertLess(many - few, 100_000)
+
+    def test_strings_with_parentheses_are_counted(self):
+        few, many = (self.steps(pdf(b"BT /F1 9 Tf (" + b"()" * n + b") Tj ET")) for n in (10, 1010))
+        self.assertGreaterEqual(many - few, 2000)
+
+    def test_rows_of_a_cross_reference_stream(self):
+        for rows, given, reason in ((1_000_000, 1_000_000, "too_complex"), (9_000_000, 9_000_000, "broken"),
+                                    (4_000_000, 10, "broken")):
+            with self.subTest(rows):
+                table = flate(bytes(3 * given if given < rows else 3 * min(rows, 1_000_000)),
+                              b"/Type/XRef/Size 3/W[1 1 1]/Root 1 0 R/Index[0 %d]" % rows)
+                self.refused_before_qtpdf(b"%PDF-1.7\n7 0 obj\n" + table + b"\nendobj\nstartxref\n9\n%%EOF", reason)
+
+    def test_rows_of_a_cross_reference_table(self):
+        for count in (100_000, 9_000_000):
+            with self.subTest(count):
+                self.refused_before_qtpdf(
+                    b"%%PDF-1.7\nxref\n0 %d\ntrailer<</Size 9/Root 1 0 R>>\nstartxref\n9\n%%%%EOF" % count, "broken")
+
+    def test_older_sections_that_share_one_cross_reference_stream(self):
+        out = bytearray(b"%PDF-1.7\n7 0 obj\n" + flate(bytes(3000), b"/Type/XRef/Size 3/W[1 1 1]/Index[0 1000]"
+                                                       b"/Root 1 0 R") + b"\nendobj\n")
+        before = b""
+        for _ in range(1000):
+            here = len(out)
+            out += b"xref\n0 0\ntrailer<</Size 1/Root 1 0 R/XRefStm 9" + before + b">>\n"
+            before = b"/Prev %d" % here
+        self.refused_before_qtpdf(bytes(out) + b"startxref\n%d\n%%%%EOF" % here)
+
+    def test_fonts_are_not_counted_again_for_each_form(self):
+        def steps(count):
+            names = b"".join(b"/X%d %d 0 R" % (i, 6 + i) for i in range(count))
+            fonts = b"".join(b"/G%d 3 0 R" % i for i in range(count))
+            draw = b"".join(b"/X%d Do " % i for i in range(count))
+            data = pdf(draw + show(b"One"), resources=b"/XObject<<" + names + b">>",
+                       swap=(b"/F1 3 0 R", b"/F1 3 0 R" + fonts), extra=[form(b"")] * count)
+            return self.steps(data)
+
+        self.assertLess(steps(200), 3 * steps(100))  # with each font for each form it is four times
+
+    def test_text_that_grows_from_a_character_map(self):
+        font = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 6 0 R>>"
+        for name, target, growth in (("long", b"0042" * 100, 100), ("ligature", b"FB03", 3), ("array", b"", 50)):
+            with self.subTest(name):
+                cmap = b"1 beginbfchar <41> <" + target + b"> endbfchar"
+                if name == "array":
+                    cmap = b"1 beginbfrange <41> <41> [<" + b"0042" * growth + b">] endbfrange"
+                data = pdf(show(b"A" * 10), font=font, extra=[stream(cmap)])
+                self.assertEqual(len(read_pdf(data).pages[0]), 10 * growth)
+                self.limited(data, "MAX_PAGE_CHARS", 12 * growth)
+
+    def test_text_of_a_page_without_growth(self):
+        self.limited(pdf(show(b"abcd")), "MAX_PAGE_CHARS", 6)
+        self.limited(pdf(b"BT /F1 9 Tf 9 9 Td <61626364> Tj ET"), "MAX_PAGE_CHARS", 6)
+        twice = pdf(b"/X Do /X Do", resources=b"/XObject<</X 6 0 R>>", extra=[form(show(b"abcd"))])
+        self.limited(twice, "MAX_PAGE_CHARS", 12)
+
+    def test_text_put_in_the_place_of_what_is_shown(self):
+        properties = b"/Properties<</P <</ActualText(" + b"z" * 1000 + b")>>>>"
+        data = pdf(b"/Span /P BDC " + show(b"a") + b" EMC", resources=properties)
+        self.assertIsInstance(read_pdf(data), PdfText)
+        with mock.patch.object(pdf_read, "MAX_PAGE_CHARS", 1000):
+            self.refused_before_qtpdf(data)
+
+    def test_one_character_map_shared_by_many_fonts_is_counted_for_each(self):
+        font = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 6 0 R>>"
+        names = b"".join(b"/G%d %d 0 R" % (i, 7 + i) for i in range(400))
+        self.refused_before_qtpdf(pdf(show(b"One"), swap=(b"/F1 3 0 R", b"/F1 3 0 R" + names),
+                                      extra=[flate(b"<0041> " * 50_000)] + [font] * 400))
+
+
+class SilentLossTests(unittest.TestCase):
+    """QtPdf reads these files only in part, without a word. Each is refused, and its neighbour is read."""
+
+    X = b"/XObject<</X 6 0 R>>"
+
+    def refused(self, data, reason="unsupported"):
+        self.assertEqual(read_pdf(data), Refused(reason))
+
+    def with_form(self, content, resources=X):
+        return pdf(content, resources=resources, extra=[form(show(b"DEEP"))])
+
+    def test_form_depth(self):
+        def chain(levels):
+            inner = [form(b"/X Do", b"/Resources<</XObject<</X %d 0 R>>>>" % (7 + i)) for i in range(levels - 1)]
+            last = form(show(b"DEEP"), b"/Resources<</Font<</F1 3 0 R>>>>")
+            return pdf(b"/X Do", resources=self.X, extra=[*inner, last])
+
+        self.assertEqual(read_pdf(chain(40)).pages, ("DEEP",))
+        self.refused(chain(41), "too_complex")
+
+    def test_form_that_was_seen_before_is_drawn_deeper(self):
+        """Object 6 is the head of 30 levels: first drawn by the page, then from 10 levels down."""
+        def chain(first, levels, after):
+            return [form(b"/X Do", b"/Resources<</XObject<</X %d 0 R>>>>" % (
+                first + i + 1 if i < levels - 1 else after)) for i in range(levels)]
+
+        text = form(show(b"DEEP"), b"/Resources<</Font<</F1 3 0 R>>>>")
+        for more, good in ((10, True), (11, False)):
+            with self.subTest(more):
+                data = pdf(b"/X Do 1 0 0 1 0 -99 cm /Y Do", resources=b"/XObject<</X 6 0 R/Y 36 0 R>>",
+                           extra=[*chain(6, 29, 35), text, *chain(36, more, 6)])
+                if good:
+                    self.assertEqual(read_pdf(data).pages[0].count("DEEP"), 2)
+                else:
+                    self.refused(data, "too_complex")
+
+    def test_name_that_qtpdf_cuts(self):
+        """What counts is the length as written, on the page and in the resources."""
+        for start in (b"n", b"#6e"):
+            for size in (254, 255):
+                name = start + b"n" * (size - len(start))
+                plain = name.replace(b"#6e", b"n")
+                for drawn, named in ((name, plain), (plain, name)):
+                    with self.subTest((size, drawn[:3], named[:3])):
+                        data = self.with_form(b"/" + drawn + b" Do", b"/XObject<</" + named + b" 6 0 R>>")
+                        if size == 254:
+                            self.assertEqual(read_pdf(data).pages, ("DEEP",))
+                        else:
+                            self.refused(data)
+        self.refused(pdf(b"1" * 255 + b" w " + show(b"One")))
+
+    def test_inline_image_of_another_length(self):
+        for head, size in ((b"/W 9 /H 9", 1), (b"/W 60 /H 1", 1), (b"/W 9 /H 1", 9), (b"/W 1 /H 1", 2),
+                           (b"/W 1 /H 1 /BPC 8 /CS /RGB", 1), (b"/W 1 /H 1 /BPC 8 /CS /G", 3),
+                           (b"/Width 1 /Height 1 /BitsPerComponent 16 /ColorSpace /DeviceCMYK", 4)):
+            with self.subTest(head):
+                self.refused(self.with_form(b"BI " + head + b" ID " + b"x" * size + b" EI /X Do " + show(b"One")
+                                            + b" " * 99))
+
+    def test_inline_image_of_the_right_length(self):
+        for head, size in ((b"/W 1 /H 1", 1), (b"/W 9 /H 2 /IM true", 4), (b"/W 9 /H 1 /BPC 8", 2),
+                           (b"/W 1 /H 1 /BPC 8 /CS /RGB", 3), (b"/W 3 /H 1 /BPC 4 /CS /G", 2),
+                           (b"/Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceCMYK", 4)):
+            with self.subTest(head):
+                data = self.with_form(b"BI " + head + b" ID " + b"x" * size + b" EI /X Do")
+                self.assertEqual(read_pdf(data).pages, ("DEEP",))
+
+    def test_inline_image_with_entries_that_are_not_checked(self):
+        for head in (b"/F /AHx", b"/Filter /Fl", b"/W 1", b"/Width 1", b"/L 1", b"/CS /I /BPC 8", b"/CS /G",
+                     b"/CS /G /BPC 3", b"/CS [/I /RGB 1 (abcdef)] /BPC 8", b"/CS /G /BPC 8 /IM true"):
+            with self.subTest(head):
+                self.refused(self.with_form(b"BI /W 1 /H 1 " + head + b" ID x EI /X Do"))
+        self.refused(self.with_form(b"BI /W 1 /H 1 XX x EI /X Do"))
+        self.refused(self.with_form(b"BI /W 9 /H 99 ID x EI /X Do"), "broken")
+        for head in (b"/W 1", b"/W 0 /H 1", b"/W 1 /H -1", b"/W (1) /H 1"):
+            with self.subTest(head):
+                self.refused(self.with_form(b"BI " + head + b" ID x EI /X Do"), "broken")
+        named = self.X + b"/ColorSpace<</DeviceGray[/CalGray<<>>]>>"
+        self.refused(self.with_form(b"BI /W 1 /H 1 /BPC 8 /CS /G ID x EI /X Do", named))
+
+    def test_bytes_that_end_a_word_only_for_qtpdf(self):
+        self.assertEqual(read_pdf(self.with_form(b"/X\x00Do")).pages, ("DEEP",))
+        for byte in (b"\x80", b"\xff"):
+            for content in (b"/X Do" + byte, b"/X" + byte + b"Do", b"/X" + byte + b" Do", byte + b"/X Do", b"q" + byte + b"/X Do"):
+                with self.subTest(content):
+                    self.refused(self.with_form(content))
+
+    def test_hexadecimal_string_ends_where_qtpdf_ends_it(self):
+        read = read_pdf(self.with_form(b"BT /F1 9 Tf 9 700 Td <41<(> Tj ET /X Do BT /F1 9 Tf 9 9 Td (B) Tj ET"))
+        self.assertEqual(read.pages[0].split(), ["A", "DEEP", "B"])
+
+    def test_form_that_uses_the_resources_of_each_page(self):
+        name = b"/XObject<</X 8 0 R>>"
+        data = pdf(b"/X Do", b"/X Do", resources=name, extra=[form(show(b"DEEP"))])
+        self.assertEqual(read_pdf(data).pages, ("DEEP", "DEEP"))
+
+    def test_many_fonts_with_drawn_glyphs(self):
+        """A glyph is not a form: fonts next to each other do not make the page deep."""
+        glyphs = b"<</Type/Font/Subtype/Type3/FontBBox[0 0 9 9]/FontMatrix[1 0 0 1 0 0]/FirstChar 97/LastChar 97" \
+                 b"/Widths[9]/Encoding<</Differences[97/a]>>/CharProcs<</a 6 0 R>>>>"
+        names = b"".join(b"/G%d %d 0 R" % (i, 7 + i) for i in range(60))
+        data = pdf(show(b"One"), swap=(b"/F1 3 0 R", b"/F1 3 0 R" + names),
+                   extra=[stream(b"9 0 d0 0 0 9 9 re f")] + [glyphs] * 60)
+        self.assertEqual(read_pdf(data), PdfText(1, ("One",), ()))
+
+
 class StructureTests(unittest.TestCase):
     """Each check of _File by itself: read_pdf would often refuse the same file later for another reason."""
 
@@ -393,6 +644,7 @@ class StructureTests(unittest.TestCase):
         packed = compressed_pdf()
         self.assertEqual(pdf_read._File(packed).check(), 1)
         self.check_stops(packed, b"/N 4", b"/N 3")
+        self.check_stops(packed, b"/First %d" % 20, b"/First -9")
 
     def test_header_and_cross_reference_table(self):
         good = pdf(show(b"One"))
