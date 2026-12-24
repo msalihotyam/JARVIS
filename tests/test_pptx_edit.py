@@ -5,6 +5,7 @@ import copy
 import importlib
 import io
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -536,7 +537,7 @@ class DocumentTests(Case):
         with big, mock.patch.object(pptx_edit, "MAX_ELEMENTS", 400):
             self.edited(Deck(FULL), add(0, "x", "a", "b"))
             self.assertEqual(apply_steps(Deck(FULL), [add(0, "x", *"abcdefgh")]), Refused("slide_too_large"))
-        with big, mock.patch.object(pptx_edit, "MAX_ELEMENTS", 100):
+        with big, mock.patch.object(pptx_edit, "MAX_ELEMENTS", 150):
             with mock.patch.object(pptx_edit._Slide, "write") as write:
                 self.assertEqual(apply_steps(Deck(FULL), [add(0, "x", "a", "b")]), Refused("slide_too_large"))
             self.assertEqual(write.call_count, 1)  # the title only: the paragraph was not copied
@@ -598,6 +599,60 @@ class DocumentTests(Case):
                 with mock.patch.object(pptx_edit, "MAX_ELEMENTS", size - 1), self.assertRaises(pptx_edit._Stop):
                     pptx_edit._measure(tree)
 
+    def test_namespace_that_many_elements_inherit_is_charged_at_each(self):
+        rows = para("a") * 60
+        for names in ({f"n{index}": "u" * 1000 for index in range(8)}, {"n" * 8000: "u"}, {None: "u" * 8000}):
+            with mock.patch.object(PptxElement, "nsmap", names, create=True):
+                with self.subTest(len(names)), mock.patch.object(pptx_edit, "MAX_ELEMENTS", 3000):
+                    deck = Deck(title() + body(rows), kind=PptxElement)
+                    before = state(deck)
+                    with mock.patch.object(pptx_edit.copy, "deepcopy", side_effect=AssertionError("copied")):
+                        self.assertEqual(apply_steps(deck, [set_title(1, "x")]), Refused("slide_too_large"))
+                    self.assertEqual(state(deck), before)
+                    self.edited(Deck(title(), kind=PptxElement), set_title(1, "x"))  # few elements hold it
+
+    def test_measure_holds_the_namespaces_of_one_branch_only(self):
+        class Names(dict):
+            __hash__ = object.__hash__
+
+        tree = PptxElement(P + "spTree")
+        for _ in range(50):
+            tree.append(PptxElement(A + "tc"))
+            tree[-1].append(PptxElement(A + "p"))
+        alive, most = weakref.WeakSet(), []
+
+        def names(node):
+            new = Names(x="u")
+            alive.add(new)
+            most.append(len(alive))
+            return new
+
+        with mock.patch.object(PptxElement, "nsmap", property(names), create=True):
+            self.assertEqual(pptx_edit._measure(tree), 101)
+        self.assertLessEqual(max(most), 5)
+
+    def test_texts_and_values_are_charged_before_the_slide_is_copied(self):
+        long = "y" * 8000
+        kinds = {
+            "text": body(para(long)),
+            "tail": f"<p:pic/>{long}",
+            "comment": f"<!--{long}-->",
+            "value": f"<p:pic descr='{long}'/>",
+        }
+        for kind in (ET.Element, PptxElement):
+            for name, inner in kinds.items():
+                with self.subTest(name), mock.patch.object(pptx_edit, "MAX_ELEMENTS", 80):
+                    deck = Deck(title() + inner, kind=kind)
+                    before = state(deck)
+                    with mock.patch.object(pptx_edit.copy, "deepcopy", side_effect=AssertionError("copied")):
+                        self.assertEqual(apply_steps(deck, [set_title(1, "x")]), Refused("slide_too_large"))
+                    self.assertEqual(state(deck), before)
+                    self.edited(Deck(title() + inner.replace(long, "y" * 500), kind=kind), set_title(1, "x"))
+
+    def test_joined_text_of_the_library_is_charged_once(self):
+        tree = Deck(body(para("y" * 1000)), kind=PptxElement).tree(1)
+        self.assertEqual(pptx_edit._measure(tree), sum(1 for _ in tree.iter()) + 10)
+
     def test_weighing_a_style_stops_at_the_limit(self):
         style = PptxElement(A + "rPr")
         for _ in range(50):
@@ -637,6 +692,17 @@ class PlainTests(Case):
             para("<a:r><a:t>a<a:x/></a:t></a:r>"),
         )
         self.refused("target_not_plain", Deck(body(para("a", "<a:fld><a:t>1</a:t></a:fld>"))), set_bullet(1, "a1", "x"))
+
+    def test_shape_with_a_link_of_its_own_refused(self):
+        named = "<p:cNvPr id='2' name='x'/>"
+        for link in ("<a:hlinkClick r:id='rId1'/>", "<a:hlinkClick r:id='' action='ppaction://x'/>", "<a:hlinkHover r:id='rId1'/>"):
+            linked = f"<p:cNvPr id='2' name='x'>{link}</p:cNvPr>"
+            head, points = title().replace(named, linked), body(para("one")).replace(named, linked)
+            with self.subTest(link):
+                self.refused("target_not_plain", Deck(head), set_title(1, "x"))
+                self.refused("target_not_plain", Deck(points), set_bullet(1, "one", "x"))
+                self.edited(Deck(title() + points + body(para("two"))), set_title(1, "x"), set_bullet(1, "two", "y"))
+                self.edited(Deck(head + body(para("two"))), set_bullet(1, "two", "y"))
 
     def test_comment_inside_a_text_is_not_read(self):
         for split in ("o<!--comment-->ne", "o<?pi comment?>ne", "<!--c-->one", "one<!--c-->"):

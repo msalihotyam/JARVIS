@@ -18,8 +18,10 @@ and "\\t" a tab.
 
 Titles, bullets and cells are edited only where they are plain: a title or content placeholder or a table that
 stands directly on the slide, a title or cell of one paragraph, a paragraph of runs and line breaks. A slide
-number or date field, a link, an equation, a merged cell or one that it covers is refused. The new text takes the
-format of the first run it replaces, or of the paragraph end when there is no run; the bullet level stays.
+number or date field, a link, an equation, a merged cell or one that it covers is refused; so is a title or
+content placeholder that is a link itself, but a link on the frame of a table is not looked at. The new text
+takes the format of the first run it replaces, or of the paragraph end when there is no run; the bullet level
+stays.
 A new slide uses the first "title and content" layout of the deck, all slide masters searched; its bullets are
 of the first level. It may be the first slide: a deck without a slide list is accepted.
 Adding, deleting or moving is refused in a deck with sections or custom shows, whose lists name the slides, and
@@ -100,7 +102,7 @@ _PARTS = {  # what an editable paragraph may be made of
     _A + "br": (_A + "rPr",),
     _A + "t": (),
 }
-_LINKS = (_A + "hlinkClick", _A + "hlinkMouseOver")
+_LINKS = (_A + "hlinkClick", _A + "hlinkMouseOver", _A + "hlinkHover")  # the last one is of shapes
 _GROUPS = ("}custShow", "}section")
 
 
@@ -146,24 +148,27 @@ def _words(paragraph):
 
 
 def _measure(tree):
-    """The size of the tree in elements, when it is within the limits; 100 characters of the namespaces that its
-    elements declare count as one, and so do 100 namespaces in force, the first ten at each element free."""
-    count = chars = depth = 0
-    level = [(tree, {})]
-    while level:
-        count += len(level)
-        depth += 1
-        if count > MAX_ELEMENTS or depth > MAX_DEPTH:
+    """The size of the tree in elements, when it is within the limits. As one element count 100 characters of texts,
+    values and namespaces declared, 100 namespaces in force, the first ten at each element free, and 100 characters
+    of the namespaces in force, the first 3000 at each element free: the library lists them anew for each element.
+    Depth first, so that only the lists of one branch are held."""
+    count = chars = 0
+    branch = [(iter([tree]), {})]
+    while branch:
+        nodes, known = branch[-1]
+        node = next(nodes, None)
+        if node is None:
+            branch.pop()
+            continue
+        count += 1
+        names = _names(node)
+        held = {prefix: len(prefix or "") + len(uri or "") for prefix, uri in names.items()}
+        chars += max(0, len(names) - 10) + max(0, sum(held.values()) - 3000)
+        chars += sum(size for prefix, size in held.items() if known.get(prefix) != names[prefix])
+        chars += len(_raw(node)) + len(node.tail or "") + sum(map(len, node.attrib.values()))
+        if len(branch) > MAX_DEPTH or count + chars // 100 > MAX_ELEMENTS:
             raise _Stop(SLIDE_TOO_LARGE)
-        below = []
-        for node, known in level:
-            names = _names(node)
-            new = [(prefix or "") + (uri or "") for prefix, uri in names.items() if known.get(prefix) != uri]
-            chars += max(0, len(names) - 10) + sum(map(len, new))
-            if count + chars // 100 > MAX_ELEMENTS:
-                raise _Stop(SLIDE_TOO_LARGE)
-            below += [(child, names) for child in node]
-        level = below
+        branch.append((iter(node), names))
     return count + chars // 100
 
 
@@ -265,13 +270,14 @@ class _Slide:
             raise _Stop(TARGET_MISSING)
         if len(titles) > 1:
             raise _Stop(TARGET_NOT_UNIQUE)
-        if not any(shape is titles[0] for shape in self.tree):
+        if not any(shape is titles[0] for shape in self.tree) or _linked(titles[0]):
             raise _Stop(TARGET_NOT_PLAIN)
         return _one_paragraph(titles[0].find(_P + "txBody"))
 
     def bodies(self):
-        """The text bodies of the content placeholders that stand directly on the slide."""
+        """The text bodies of the content placeholders without a link that stand directly on the slide."""
         shapes = [shape for shape in self.open().findall(_P + "sp") if _placeholder(shape) in _BODIES]
+        shapes = [shape for shape in shapes if not _linked(shape)]
         return [body for shape in shapes for body in shape.findall(_P + "txBody")]
 
 
@@ -285,6 +291,11 @@ def _only(parent, tag):
 def _placeholder(shape):
     mark = shape.find(f"{_P}nvSpPr/{_P}nvPr/{_P}ph")
     return None if mark is None else mark.get("type", "obj")
+
+
+def _linked(shape):
+    """Whether the shape itself, not its text, is a link."""
+    return any(node.tag in _LINKS for own in shape.findall(_P + "nvSpPr") for node in own.iter())
 
 
 def _one_paragraph(body):
