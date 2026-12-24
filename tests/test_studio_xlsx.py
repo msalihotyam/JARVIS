@@ -2048,6 +2048,29 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
     def lost(self, raw):
         self.assertEqual(studio_xlsx.derive_xlsx(raw, [STEP]), self.LOST)
 
+    def kept_or_lost(self, raw, text, mark, refuses):
+        """openpyxl writes a cell with its lxml writer when lxml is installed, else with its etree one, and only the first
+        marks a text of spaces. With the writer of this machine and with each of the two, derive_xlsx refuses, or the text
+        of A1 and its xml:space are in the file as they were. `refuses` is the one of the two whose save is a loss."""
+        import openpyxl
+        from openpyxl.cell import _writer as cells
+        from openpyxl.worksheet import _writer as sheets
+        refused = []
+        for name, write in (("installed", sheets.write_cell), ("etree", cells.etree_write_cell), ("lxml", cells.lxml_write_cell)):
+            with self.subTest(text=text, mark=mark, writer=name):
+                with mock.patch.object(sheets, "write_cell", write):
+                    out = studio_xlsx.derive_xlsx(raw, [STEP])
+                if out == self.LOST:
+                    refused.append(name)
+                    continue
+                self.assertIsInstance(out, bytes, out)
+                self.assertEqual(openpyxl.load_workbook(io.BytesIO(out))["S1"]["A1"].value, text)
+                with zipfile.ZipFile(io.BytesIO(out)) as z:
+                    cell = fromstring(z.read("xl/worksheets/sheet1.xml")).find(".//{%s}c[@r='A1']" % MAIN_NS)
+                self.assertEqual([(t.text, t.get("{http://www.w3.org/XML/1998/namespace}space"))
+                                  for t in cell.iter("{%s}t" % MAIN_NS)], [(text, mark)])
+        self.assertEqual([name for name in refused if name != "installed"], [refuses])
+
     def test_derive_refuses_a_shared_formula_with_a_name(self):  # CLREV-XLSXDERIVE1FIX F1 (a)
         if self.absent():
             return
@@ -2118,19 +2141,21 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
                 self.lost(raw)
                 sheet = self.derived(raw, [{**STEP, "cell": "A1"}])[1]["S1"]  # the step replaces it
                 self.assertEqual(sheet["A1"].value, STEP["value"])
-        for cell in ('<c r="A1"/>', '<c r="A1" s="1"/>', '<c r="A1" t="str"><v> </v></c>'):  # no value, and a space
+        for cell in ('<c r="A1"/>', '<c r="A1" s="1"/>'):  # no value
             with self.subTest(cell=cell):
                 self.derived(self.cell_file(cell))
+        self.kept_or_lost(self.cell_file('<c r="A1" t="str"><v> </v></c>'), " ", None, "lxml")
 
-    def test_derive_refuses_a_text_of_spaces_that_loses_its_mark(self):  # the save leaves xml:space out
+    def test_derive_refuses_a_text_of_spaces_that_loses_its_mark(self):  # openpyxl without lxml leaves xml:space out
         if self.absent():
             return
         inline = '<c r="A1" t="inlineStr"><is><t%s>%s</t></is></c>'
         for text in (" ", "   ", "&#9;", " \u00a0 "):
-            with self.subTest(text=text):
-                self.lost(self.cell_file('<c r="A1" t="s"><v>0</v></c>', strings=(text,)))
-                self.lost(self.cell_file(inline % (' xml:space="preserve"', text)))
-        for mark, text in ((' xml:space="preserve"', " x "), (' xml:space="preserve"', "\u00a0"), ("", " x "), ("", " ")):
+            for raw in (self.cell_file('<c r="A1" t="s"><v>0</v></c>', strings=(text,)),
+                        self.cell_file(inline % (' xml:space="preserve"', text))):
+                self.kept_or_lost(raw, text.replace("&#9;", "\t"), "preserve", "etree")
+        self.kept_or_lost(self.cell_file(inline % ("", " ")), " ", None, "lxml")  # here a mark would be the change
+        for mark, text in ((' xml:space="preserve"', " x "), (' xml:space="preserve"', "\u00a0"), ("", " x ")):
             with self.subTest(mark=mark, text=text):
                 self.assertEqual(self.derived(self.cell_file(inline % (mark, text)))[1]["S1"]["A1"].value, text)
 
