@@ -18,8 +18,8 @@ Every line has its own number and label in front, and text from the file never s
                                        off; the text it stands on is listed as if the mark were not there
   1.5 skipped: text in an unexpected place (2)  how many pieces of text on the page no other line shows or
                                        names. Loose text between the parts counts, and so does the text of a
-                                       merged-away cell and of a date, footer, header or slide number
-                                       placeholder
+                                       merged-away cell and of a header placeholder
+  1.5 skipped: date, footer or slide number (3)  how many pieces of text these placeholders of the page hold
   1.6 notes: What to say               a skipped thing on the notes page has the label "notes skipped"
 Slides come in the order of the presentation, shapes in the order of the file. White space and line breaks
 inside a text become one space. A video is a picture here. Not listed at all: connector lines, comments and
@@ -47,7 +47,8 @@ TOO_LARGE = "presentation_too_large"
 _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 _TITLES = ("title", "ctrTitle")
-_FURNITURE = ("dt", "ftr", "hdr", "sldNum", "sldImg")
+_ASIDE = ("dt", "ftr", "sldNum")  # placeholders left out on purpose, with a line of their own
+_FURNITURE = (*_ASIDE, "hdr", "sldImg")
 _LEVELS = tuple("012345678")
 _FLAGS = {"1": True, "true": True, "0": False, "false": False}  # every way the file format writes on and off
 _PASSED = ("Comment", "ProcessingInstruction")  # the only nodes without a text tag that hold no content
@@ -155,6 +156,15 @@ def _clean(text):
     return _SPACES.sub(" ", text).strip()
 
 
+def _raw(node, name="text"):
+    """The text or tail as it stands in the XML, "" for none. python-pptx gives its paragraphs, runs and fields a
+    text of its own, put together from what is inside them, so the most basic class that has the name is asked."""
+    own = None
+    for kind in type(node).__mro__:
+        own = kind.__dict__.get(name, own)
+    return (own.__get__(node) if hasattr(own, "__get__") else getattr(node, name)) or ""
+
+
 def _passed(tag):
     """True for the tag of a comment or processing instruction: the function of the XML library that makes
     one. Known by its name, because this module imports no XML library."""
@@ -175,30 +185,33 @@ class _Page:
         self.title = None
         self._titles = titles
         self.items = []
-        self._listed = set()  # the a:t elements whose text is in a line
+        self._listed = set()  # the a:t elements whose text is in a line, and the bodies counted in _aside
+        self._aside = 0  # pieces of text in the date, footer and slide number placeholders
         self._skipped = set()  # the nodes named in a "skipped" line, each with all that is in it
         tree = self._only(root, _P + "cSld", _P + "spTree")
         if tree is None:
             raise _Stop(BAD_PRESENTATION)
         self._shapes(tree, 0)
-        left = self._left_over(root)
+        if self._aside:
+            self.items.append(("skipped", f"date, footer or slide number ({self._aside})"))
+        left = self._left_over(root) + bool(_clean(_raw(root, "tail")))
         if left:
             self.items.append(("skipped", f"text in an unexpected place ({left})"))
 
     def _left_over(self, root):
-        """How many pieces of text (text or tail of any node, not only white space) no line shows or names.
-        It looks at the whole page and asks no list of known parts, so no text can be lost without a line."""
-        left = 1 if _clean(root.tail or "") else 0
-        nodes = [root]
+        """How many pieces of text (text or tail of any node, not only white space) in root no line shows or
+        names. It looks at every node and asks no list of known parts, so no text can be lost without a line."""
+        left, nodes = 0, [root]
         while nodes:
             node = nodes.pop()
             if node in self._listed or node in self._skipped or _passed(node.tag):
                 continue
-            pieces = [node.text]
+            # an entity the parser left as it is has its text only in its own class
+            pieces = [_raw(node) if type(node.tag) is str else node.text or ""]
             for child in node:
-                pieces.append(child.tail)
+                pieces.append(_raw(child, "tail"))
                 nodes.append(child)
-            left += sum(1 for piece in pieces if _clean(piece or ""))
+            left += sum(1 for piece in pieces if _clean(piece))
         return left
 
     def flag(self, node, name, absent=False):
@@ -281,6 +294,9 @@ class _Page:
         filled = self._only(parts.get(_P + "spPr"), _A + "blipFill")
         body = parts.get(_P + "txBody")
         kind = None if place is None else place.get("type")
+        if kind in _ASIDE and body is not None:
+            self._aside += self._left_over(body)
+            self._listed.add(body)
         if kind in _FURNITURE:
             return
         if filled is not None:
@@ -307,11 +323,11 @@ class _Page:
             if child.tag == _A + "br":
                 parts.append(" ")
             for piece in self._children(child):
-                parts.append(piece.text or "")
+                parts.append(_raw(piece))
                 for inner in piece:
                     if not _passed(inner.tag):  # the text in it would be lost
                         raise _Stop(BAD_PRESENTATION)
-                    parts.append(inner.tail or "")
+                    parts.append(_raw(inner, "tail"))
                 self._listed.add(piece)
         return level, _clean("".join(parts))
 
