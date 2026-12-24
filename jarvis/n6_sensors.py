@@ -1,11 +1,13 @@
-"""N6 read-only host sensors: free RAM, commit charge and free disk (shadow).
+"""N6 read-only host sensors: free RAM, commit charge and free disk.
 
 Readers are injectable callables; the defaults use the stdlib only (ctypes
 GlobalMemoryStatusEx on Windows, shutil.disk_usage). Off Windows the RAM
 reading is unknown. Every bad value (raise, None, bool, NaN, inf, negative,
 commit outside 0..100) becomes None, and memory_hold turns None into a wait.
-This module reads; it never starts, stops or signals a process. Nothing in the
-running app imports it yet.
+This module reads; it never starts, stops or signals a process. In the
+app only jarvis/face/service_host.py uses it: it takes ``sense`` and
+``release_timer`` for the check before an approved work run starts. Outside
+the app, scripts/n6_limited_run.py uses it.
 """
 from __future__ import annotations
 

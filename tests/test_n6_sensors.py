@@ -3,6 +3,7 @@
 Readers are injected; no clock, no network, no real process is touched.
 """
 
+import ast
 import math
 import re
 import unittest
@@ -194,11 +195,23 @@ class SensorHoldTests(unittest.TestCase):
 
 
 class SensorShadowAndParityTests(unittest.TestCase):
-    def test_nothing_in_the_app_imports_the_sensors(self):
+    def test_only_the_service_host_imports_the_sensors(self):
         users = [p.relative_to(ROOT).as_posix() for p in (ROOT / "jarvis").rglob("*.py")
                  if p.name != "n6_sensors.py"
                  and "n6_sensors" in p.read_text(encoding="utf-8", errors="replace")]
-        self.assertEqual(users, [])
+        self.assertEqual(users, ["jarvis/face/service_host.py"])
+        # The host takes two names and nothing else: no alias, no from-import of
+        # a name, no hand-over of the module itself.
+        nodes = list(ast.walk(ast.parse(
+            (ROOT / "jarvis" / "face" / "service_host.py").read_text(encoding="utf-8"))))
+        imports = [(getattr(n, "module", None), a.name, a.asname) for n in nodes
+                   if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names
+                   if "n6_sensors" in f"{getattr(n, 'module', None)}.{a.name}"]
+        attrs = {id(n.value): n.attr for n in nodes if isinstance(n, ast.Attribute)}
+        used = {attrs.get(id(n), "the module itself") for n in nodes
+                if isinstance(n, ast.Name) and n.id == "n6_sensors"}
+        self.assertEqual((imports, used), ([("jarvis", "n6_sensors", None)],
+                                           {"sense", "release_timer"}))
 
     def test_limits_match_conveyor_text(self):
         text = (ROOT / "scripts" / "conveyor.py").read_text(encoding="utf-8")
