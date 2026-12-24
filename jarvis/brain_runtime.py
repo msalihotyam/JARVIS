@@ -220,7 +220,10 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
             proc.stdout = _Tap(proc.stdout, arrivals)  # only Windows' communicate reads through stdout.read()
         job = _job_for(proc)  # BRAINJOB1: a hard kill of this process still ends the CLI tree; None: runs as before
         if suspended and not _resume(proc):  # resumed exactly once, job or not; never left suspended
-            proc.kill()
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001, S110 - closing the job below still ends it  # nosec B110
+                pass
             _close_job(job)
             try:
                 proc.communicate(timeout=KILL_SECONDS)
@@ -356,26 +359,28 @@ def _resume(proc):
                         ("tpDeltaPri", wintypes.LONG), ("dwFlags", wintypes.DWORD)]
 
         k32 = owned_process._kernel32
-        k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
-        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        k32.Thread32First.argtypes = k32.Thread32Next.argtypes = (wintypes.HANDLE, ctypes.POINTER(Entry))
-        k32.Thread32First.restype = k32.Thread32Next.restype = wintypes.BOOL
-        k32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-        k32.OpenThread.restype = wintypes.HANDLE
-        snap = k32.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+        # PPBRAIN1: k32["name"] is a new function object each time (k32.name is one shared by every user of the
+        # handle), so these prototypes are this call's own and owned_process' handle is left as it was.
+        snapshot, open_thread = k32["CreateToolhelp32Snapshot"], k32["OpenThread"]
+        first, following = k32["Thread32First"], k32["Thread32Next"]
+        snapshot.argtypes, snapshot.restype = (wintypes.DWORD, wintypes.DWORD), wintypes.HANDLE
+        first.argtypes = following.argtypes = (wintypes.HANDLE, ctypes.POINTER(Entry))
+        first.restype = following.restype = wintypes.BOOL
+        open_thread.argtypes, open_thread.restype = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD), wintypes.HANDLE
+        snap = snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
         if snap in (None, ctypes.c_void_p(-1).value):
             snap = None
             return False
         entry, tids = Entry(), []
         entry.dwSize = ctypes.sizeof(Entry)
-        more = k32.Thread32First(wintypes.HANDLE(snap), ctypes.byref(entry))
+        more = first(wintypes.HANDLE(snap), ctypes.byref(entry))
         while more:
             if entry.th32OwnerProcessID == proc.pid:
                 tids.append(entry.th32ThreadID)
-            more = k32.Thread32Next(wintypes.HANDLE(snap), ctypes.byref(entry))
+            more = following(wintypes.HANDLE(snap), ctypes.byref(entry))
         if len(tids) != 1:  # a process started suspended has its main thread only
             return False
-        thread = k32.OpenThread(0x2, False, tids[0])  # THREAD_SUSPEND_RESUME
+        thread = open_thread(0x2, False, tids[0])  # THREAD_SUSPEND_RESUME
         return bool(thread) and k32.ResumeThread(wintypes.HANDLE(thread)) != owned_process._RESUME_FAILED
     except Exception:  # noqa: BLE001 - not resumed: the caller kills it
         return False
@@ -466,8 +471,23 @@ def _needs_you(record, counts):
         return False
 
 
+class _DuplicateKey(ValueError):
+    """A JSON object of the CLI's stdout names one key twice."""
+
+
+def _no_dupes(pairs):
+    """object_pairs_hook: the object as a dict; _DuplicateKey when a key is named twice (json keeps the last)."""
+    made = dict(pairs)
+    if len(made) != len(pairs):
+        raise _DuplicateKey("duplicate key")
+    return made
+
+
 def _last_result(out, limit):
-    """The last {"type": "result"} event of the stdout as a dict, or None."""
+    """The last {"type": "result"} event of the stdout as a dict, or None. Only a line that is no JSON at all and an
+    event of another type are passed over. Any other line met on the way (a doubled key, too deep, a huge number, no
+    object with a type name) ends the search with None (PPBRAIN1): it may be the real last result, so no earlier one
+    stands in."""
     if type(out) is not bytes or len(out) > limit:
         return None
     try:
@@ -476,10 +496,14 @@ def _last_result(out, limit):
         return None
     for line in reversed(text.split("\n")):  # not splitlines: U+2028 may sit unescaped inside a JSON string
         try:
-            payload = json.loads(line)
-        except (ValueError, RecursionError):
+            payload = json.loads(line, object_pairs_hook=_no_dupes)
+        except json.JSONDecodeError:
             continue
-        if isinstance(payload, dict) and payload.get("type") == "result":
+        except (ValueError, RecursionError):  # _DuplicateKey too
+            return None
+        if not isinstance(payload, dict) or type(payload.get("type")) is not str:
+            return None
+        if payload["type"] == "result":
             return payload
     return None
 
@@ -587,13 +611,14 @@ def _timings(out, arrivals, t0, spawned, ended, limit):
     """BRAINWARM1: (spawn_ms, init_ms, tool_ms, first_out_ms, total_ms), ms from t0 (just before Popen).
     init: the first system/init event's line. tool: the same moment, only when that event lists the tool server
     as "connected" (the CLI reports its tool servers there; nothing later says so). first_out: the first
-    assistant event's line. An event not seen, or a line with no arrival time, is -1, never guessed."""
+    assistant event's line. An event not seen, or a line with no arrival time, is -1, never guessed.
+    A line with a doubled key is not an event: it is skipped like a broken one (PPBRAIN1)."""
     found = {}
     if type(out) is bytes and len(out) <= limit:
         for raw, at in zip(out.split(b"\n"), arrivals):  # the tap notes one time per b"\n" too
             try:
-                event = json.loads(raw)
-            except (ValueError, RecursionError):
+                event = json.loads(raw, object_pairs_hook=_no_dupes)
+            except (ValueError, RecursionError):  # _DuplicateKey too: a doubled line is not an event
                 continue
             if not isinstance(event, dict):
                 continue

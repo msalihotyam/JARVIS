@@ -1549,6 +1549,43 @@ class JobTest(Base):
         self.assertEqual(failure.code, "runner_failed")
         self.assertEqual(self.procs[0].killed, 1)
 
+    def test_kill_oserror_still_closes_job(self):  # PPBRAIN1: a kill that raises must not keep the job open
+        runner, argv_for = self.adapter()
+        kernel, self.resume_ok = FakeKernel(), False
+        with mock.patch.object(FakeProc, "kill", side_effect=OSError("access denied")) as kill, \
+                self.assertRaisesRegex(RuntimeError, "could not be resumed"):
+            self.run_once(runner, argv_for, kernel)
+        kill.assert_called_once_with()
+        self.assertEqual(kernel.log, self.joined() + [("close", 77)])  # closed once, which ends the suspended CLI
+        self.assertEqual([kwargs["input"] for _argv, kwargs in self.calls], [None])  # the packet never went in
+        self.assertEqual(self.calls[0][1]["timeout"], br.KILL_SECONDS)  # still one bounded reap
+        self.assertFalse(runner.cancel())
+
+    def test_shared_kernel32_argtypes_unchanged(self):  # PPBRAIN1: owned_process' handle keeps its own prototypes
+        if sys.platform != "win32":  # no skip: off Windows there is no kernel32 and nothing is resumed
+            self.assertIs(REAL_RESUME(SimpleNamespace(pid=1)), False)
+            return
+        names = ("CreateToolhelp32Snapshot", "Thread32First", "Thread32Next", "OpenThread", "ResumeThread", "CloseHandle")
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # fresh: no earlier test has typed its functions
+        # another user's own prototype: on purpose not the one _resume needs, or a shared write would leave no trace
+        kernel.OpenThread.argtypes = (ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64)
+        kernel.OpenThread.restype = ctypes.c_uint64
+
+        def prototypes():
+            return {name: (getattr(kernel, name).argtypes, getattr(kernel, name).restype) for name in names}
+        before = prototypes()
+        proc = subprocess.Popen([sys.executable, "-I", "-c", "pass"], stdin=subprocess.DEVNULL,
+                                creationflags=br.owned_process._CREATE_SUSPENDED | NO_CONSOLE_WINDOW)
+        try:
+            with mock.patch.object(br.owned_process, "_kernel32", kernel):
+                self.assertIs(REAL_RESUME(proc), True)
+            self.assertEqual(proc.wait(60), 0)  # it really ran: every private prototype was right
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(60)
+        self.assertEqual(prototypes(), before)
+
     def test_resume_never_raises(self):
         def check(pid):
             self.assertIs(REAL_RESUME(SimpleNamespace(pid=pid)), False)  # no such single suspended thread
@@ -1564,6 +1601,107 @@ REAL_CLOSE_JOB = br._close_job
 def end_pid(pid):
     """Test cleanup: ends a process a failed test left behind (Popen is no longer patched here)."""
     subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)
+
+
+class DuplicateKeyTest(Base):
+    """PPBRAIN1: a CLI line that names a key twice is refused by both stdout readers, never half believed."""
+    DOUBLED = (
+        b'{"type":"result","is_error":true,"is_error":false,"result":"cevap"}',
+        b'{"type":"result","is_error":false,"result":"bir","result":"iki"}',
+        b'{"type":"result","is_error":false,"result":"cevap","result":"cevap"}',  # the same value twice
+        b'{"type":"system","\\u0074ype":"result","is_error":false,"result":"cevap"}',  # an escaped spelling
+        b'{"type":"result","is_error":false,"result":"cevap","usage":{"input_tokens":1,"input_tokens":2}}',  # nested
+        b'{"type":"result","is_error":false,"result":"cevap","x":[{"a":1,"a":1}]}',  # nested in a list
+    )
+
+    def test_duplicate_key_refused_first_reader(self):
+        for line in self.DOUBLED:
+            for before in (b"", result_line("eski") + b"\n"):  # no fall back to an earlier good result
+                with self.subTest(line=line, before=before):
+                    out = before + line + b"\n"
+                    self.assertIsNone(br._last_result(out, 10 ** 6))
+                    self.assertIsNone(br._result(out, 10 ** 6))
+                    self.outcome, self.procs = (0, out), []
+                    failure = self.port().ask(PACKET)
+                    self.assertEqual((type(failure), getattr(failure, "code", None)), (brain_port.Failure, "exit"))
+                    self.assertEqual(len(self.procs), 1)
+        # as before: a line that is no JSON is still passed over, and one name in two objects is no double
+        good = result_line("cevap", usage={"type": 1}, x=[{"a": 1}, {"a": 1}])
+        self.assertEqual(br._result(good + b"\nnot json\n", 10 ** 6), b"cevap")
+
+    def refused(self, line):
+        """No answer from stdout that ends in this line, alone or after an earlier good result."""
+        for before in (b"", result_line("eski") + b"\n"):
+            for after in (b"", b"\n", b"\nnot json\n", b'\n{"type":"system"}\n'):
+                out = before + line + after
+                self.assertTrue(br._last_result(out, 10 ** 6) is None, (line[:80], before[:80], after))
+                self.assertTrue(br._result(out, 10 ** 6) is None, (line[:80], before[:80], after))
+        self.outcome, self.procs = (0, result_line("eski") + b"\n" + line + b"\n"), []
+        failure = self.port().ask(PACKET)
+        self.assertEqual((type(failure), getattr(failure, "code", None)), (brain_port.Failure, "exit"), line[:80])
+        self.assertEqual(len(self.procs), 1)
+
+    def test_too_deep_line_ends_the_search(self):  # PPBRAIN1FIX F1: RecursionError comes before the object hook
+        lists, objects = b"[" * 100000 + b"]" * 100000, b'{"a":' * 100000 + b"1" + b"}" * 100000
+        with self.assertRaises(RecursionError):
+            json.loads(lists)
+        each(self, (
+            b'{"type":"result","is_error":true,"is_error":false,"result":"cevap","x":' + lists + b"}",  # doubled
+            b'{"type":"result","is_error":true,"result":"cevap","x":' + lists + b"}",
+            b'{"type":"result","is_error":true,"result":"cevap","x":' + objects + b"}",
+            lists, b"[" * 100000,  # no object at all; and never closed
+        ), self.refused)
+
+    def test_huge_number_line_ends_the_search(self):  # PPBRAIN1FIX F2: a plain ValueError, no JSONDecodeError
+        digits = b"9" * 5000
+        with self.assertRaises(ValueError) as caught:
+            json.loads(digits)
+        self.assertNotIsInstance(caught.exception, json.JSONDecodeError)
+        each(self, (
+            b'{"type":"result","is_error":true,"is_error":false,"result":"cevap","x":' + digits + b"}",  # doubled
+            b'{"type":"result","is_error":true,"result":"cevap","num_turns":' + digits + b"}",
+            b'{"type":"result","is_error":true,"result":"cevap","usage":{"input_tokens":-' + digits + b"}}",
+            digits,
+        ), self.refused)
+
+    def test_wrong_type_line_ends_the_search(self):  # series decision: JSON, but no event with a type name
+        each(self, (b"null", b"true", b"7", b"NaN", b'"result"', b"[]", b'[{"type":"result"}]', b"{}",
+                    b'{"is_error":true,"result":"cevap"}', b'{"type":null}', b'{"type":["result"]}', b'{"type":1}'),
+             self.refused)
+
+    def test_only_a_line_that_is_no_json_is_passed_over(self):
+        good = result_line("cevap")
+        each(self, (b"", b"\r", b"   ", b"not json", b"{oops", good[:-1], b"\xef\xbb\xbf" + good,  # cut; BOM
+                    b'{"type":"assistant"}', b'{"type":"Result"}'),  # and an event of another type
+             lambda line: self.assertEqual(br._result(good + b"\n" + line + b"\n", 10 ** 6), b"cevap"))
+        for bad in (b"[" * 100000, b"9" * 5000, b"null"):  # before the last result it is never reached
+            self.assertEqual(br._result(bad + b"\n" + good, 10 ** 6), b"cevap", bad[:80])
+
+    def test_a_last_line_cut_by_the_limit_gives_no_answer(self):
+        out = result_line("eski") + b"\n" + result_line("cevap")
+        self.assertEqual(br._result(out, len(out)), b"cevap")
+        for limit in (len(out) - 1, len(result_line("eski")) + 1, len(result_line("eski"))):
+            self.assertIsNone(br._result(out, limit), limit)
+
+    def test_duplicate_key_refused_second_reader(self):
+        server = '{"name":"%s","status":"connected"}' % bs.TOOL_SERVER_NAME
+        init = ('{"type":"system","subtype":"init","mcp_servers":[%s]}' % server).encode()
+        first = b'{"type":"assistant"}'
+
+        def timings(*lines):
+            arrivals = [float(n) for n in range(1, len(lines) + 1)]
+            return br._timings(b"\n".join(lines), arrivals, 0.0, 0.5, 9.0, 10 ** 6)
+        doubled = (
+            init.replace(b'"subtype":"init"', b'"subtype":"x","subtype":"init"'),
+            init.replace(b'"status":"connected"', b'"status":"failed","status":"connected"'),  # nested
+            b'{"type":"assistant","type":"assistant"}',
+        )
+        for line in doubled:
+            for lines, want in (((line,), (-1, -1, -1)), ((line, init, first), (2000, 2000, 3000)),
+                                ((init, line, first), (1000, 1000, 3000)), ((first, line, init), (3000, 3000, 1000))):
+                with self.subTest(lines=lines):  # the doubled line is no event: its own time is never reported
+                    self.assertEqual(timings(*lines), (500, *want, 9000))
+        self.assertEqual(timings(b"not json", init, first), (500, 2000, 2000, 3000, 9000))  # as before
 
 
 class LimitTest(Base):
