@@ -1,6 +1,7 @@
 """PPTXREAD1: the slides, titles, bullets and tables of a loaded presentation as numbered text."""
 
 import ast
+import copy
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -223,6 +224,121 @@ class SkippedTests(Base):
         self.assertEqual(self.lines(slide), ["slide 1, no title"])
 
 
+def lost(kind):
+    """A child no container knows, with text in it."""
+    text = para("LOST")
+    if kind == "unknown":
+        return ET.fromstring(f'<x:new xmlns:x="urn:x" {SPACES}>{text}</x:new>')
+    choice = f"<mc:Choice>{text}</mc:Choice><mc:Fallback>{text}</mc:Fallback>"
+    return ET.fromstring(f"<mc:AlternateContent {SPACES}>{choice}</mc:AlternateContent>")
+
+
+class ClosedTests(Base):
+    """No container loses a child without a line that says so."""
+
+    def whole(self):
+        """A slide with notes that holds every container, and the two page elements."""
+        words = "<a:p><a:pPr/><a:r><a:t>keep</a:t></a:r><a:br/><a:fld><a:t>on</a:t></a:fld></a:p>"
+        body = shape(words, place="body", fill="<a:blipFill/>")
+        slide = Slide(body, group(shape(para("in"))), table([cell(para("a")), cell(para("b"))]))
+        slide.notes = page("notes", [shape(para("said"))])
+        slide.has_notes_slide = True
+        return slide
+
+    def listing(self, slide):
+        slide = SimpleNamespace(
+            element=slide.element, has_notes_slide=True, notes_slide=SimpleNamespace(element=slide.notes)
+        )
+        return self.lines(slide)
+
+    def find(self, slide, tag):
+        for root in (slide.element, slide.notes):
+            for unread in [n for n in root.iter() if n.tag.endswith("}nvGrpSpPr")]:
+                unread.clear()  # it has a nvPr of its own, which is never read
+            for node in root.iter(tag):
+                return node
+        self.fail(f"no {tag[-20:]} in the test slide: add it to whole()")
+
+    def skipped(self, lines):
+        return [line.split("skipped: ")[1] for line in lines if "skipped: " in line]
+
+    def test_unknown_child_of_every_container_is_named(self):
+        before = self.skipped(self.listing(self.whole()))
+        self.assertEqual(before, ['picture "Shape"'])
+        for tag, part in pptx_read._PARTS.items():
+            for kind in ("unknown", "alternate"):
+                for first in (True, False):
+                    with self.subTest(tag=tag[-20:], kind=kind, first=first):
+                        slide = self.whole()
+                        node = self.find(slide, tag)
+                        node.insert(0 if first else len(node), lost(kind))
+                        lines = self.listing(slide)
+                        self.assertEqual(sorted(self.skipped(lines)), sorted([*before, part.other]))
+                        self.assertIn("text: keep on", "\n".join(lines))
+
+    def test_second_copy_of_every_single_part_is_named(self):
+        for tag, part in pptx_read._PARTS.items():
+            for single in part.once:
+                with self.subTest(tag=tag[-20:], single=single[-20:]):
+                    slide = self.whole()
+                    nodes = [*slide.element.iter(tag), *slide.notes.iter(tag)]
+                    parent = next((node for node in nodes if node.find(single) is not None), None)
+                    self.assertIsNotNone(parent, "add it to whole()")
+                    before = self.skipped(self.listing(slide))
+                    parent.append(copy.deepcopy(parent.find(single)))
+                    after = self.skipped(self.listing(slide))
+                    self.assertEqual(len(after), len(before) + 1)
+                    self.assertTrue(any(line.startswith(part.other) for line in after))
+
+    def test_wrapped_paragraph_keeps_its_place(self):
+        body = shape(para("one"), ET.tostring(lost("alternate"), "unicode"), para("two"))
+        want = ["1.1 text: one", "1.2 skipped: object in a text", "1.3 text: two"]
+        self.assertEqual(self.lines(Slide(body))[1:], want)
+
+    def test_wrapped_row_and_cell_are_counted(self):
+        gap = ET.tostring(lost("alternate"), "unicode")
+        rows = table([cell(para("a")), gap, cell(para("b"))], [cell(para("c"))])
+        rows = rows.replace("</a:tr><a:tr", f"</a:tr>{gap}<a:tr")
+        want = ["1.1 table, 3 rows", "1.1 row 1: a |  | b", "1.1 row 2: ", "1.1 row 3: c"]
+        want += ["1.2 skipped: object in a table row", "1.3 skipped: object in a table"]
+        self.assertEqual(self.lines(Slide(rows))[1:], want)
+
+    def test_unknown_child_named_where_the_text_is_not_listed(self):
+        gap = ET.tostring(lost("unknown"), "unicode")
+        date = shape(para("7"), place="dt").replace("</p:sp>", f"{gap}</p:sp>")
+        self.assertEqual(self.lines(Slide(date))[1:], ["1.1 skipped: object in a shape"])
+        merged = cell(para("x"), extra='hMerge="1"').replace("</a:tc>", f"{gap}</a:tc>")
+        want = ["1.1 table, 1 rows", "1.1 row 1: ", "1.2 skipped: object in a table cell"]
+        self.assertEqual(self.lines(Slide(table([merged])))[1:], want)
+        heading = title("T").replace("</p:txBody>", f"{gap}</p:txBody>")
+        self.assertEqual(self.lines(Slide(heading)), ["slide 1: T", "1.1 skipped: object in a text"])
+
+    def test_frame_without_a_table_has_one_line(self):
+        inner = ET.tostring(lost("unknown"), "unicode")
+        self.assertEqual(self.lines(Slide(frame(CHART, inner)))[1:], ['1.1 skipped: chart "Frame"'])
+
+    def test_hidden_unknown_shape_is_named_as_hidden(self):
+        ink = named("ContentPart", "Ink", 'hidden="1"')
+        part = f"<p:contentPart>{ink}</p:contentPart>"
+        self.assertEqual(self.lines(Slide(part))[1:], ['1.1 skipped: hidden object "Ink"'])
+
+    def test_page_of_the_other_kind_refused(self):
+        slide = self.whole()
+        slide.element, slide.notes = slide.notes, slide.element
+        both = SimpleNamespace(element=slide.element, has_notes_slide=False)
+        self.assertEqual(pptx_read.list_slides(deck(both)), pptx_read.Refused(pptx_read.BAD_PRESENTATION))
+        notes = SimpleNamespace(element=slide.notes)
+        wrong = SimpleNamespace(element=slide.notes, has_notes_slide=True, notes_slide=notes)
+        self.assertEqual(pptx_read.list_slides(deck(wrong)), pptx_read.Refused(pptx_read.BAD_PRESENTATION))
+
+    def test_comments_are_ignored_in_every_container(self):
+        want = self.listing(self.whole())
+        for tag in pptx_read._PARTS:
+            slide = self.whole()
+            self.find(slide, tag).insert(0, ET.Comment("c"))
+            self.assertEqual(self.listing(slide), want, tag[-20:])
+
+
 class TextTests(Base):
     def test_slide_order_kept(self):
         lines = self.lines(*(Slide(title(name)) for name in ("Zeta", "Alpha", "Mid")))
@@ -316,6 +432,12 @@ class StaticTests(unittest.TestCase):
         names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
         names |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
         self.assertEqual(names, {"re", "dataclasses", "itertools"})
+
+    def test_no_container_is_read_by_the_wanted_tag(self):
+        source = Path(pptx_read.__file__).read_text(encoding="utf-8")
+        self.assertNotIn(".findall(", source)
+        self.assertEqual(source.count(".find("), 1)  # the hidden mark, never text
+        self.assertEqual(source.count(".iter("), 2)  # the element count and the name of a skipped thing
 
 
 if __name__ == "__main__":
