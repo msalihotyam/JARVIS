@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_pptx_read.RefusedTests": 0.1,
+    "tests.test_pptx_read.SkippedTests": 0.02,
+    "tests.test_pptx_read.TextTests": 0.02,
+    "tests.test_pptx_read.StaticTests": 0.01
+  }
+}
