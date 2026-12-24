@@ -188,6 +188,43 @@ class InstallTests(CollectorCase):
         gc.collect()   # here, on the UI thread
         self.assertIsNone(face())
 
+    def test_a_view_from_before_install_does_not_keep_collection_off(self):
+        old = view.FaceView(SimpleNamespace(), lambda: 0.0)   # as an earlier test module leaves one behind
+        for _ in range(2):   # the second round meets timers that are marked already
+            ui_gc.install(APP)
+            ui_gc.uninstall()
+            self.assertTrue(gc.isenabled())
+        self.assertTrue(shiboken6.isValid(old))
+
+    def test_neg_a_new_view_beside_an_old_one_keeps_collection_off(self):
+        old = view.FaceView(SimpleNamespace(), lambda: 0.0)
+        ui_gc.install(APP)
+        new = view.FaceView(SimpleNamespace(), lambda: 0.0)
+        ui_gc.uninstall()
+        self.assertFalse(gc.isenabled())
+        self.assertTrue(shiboken6.isValid(old) and shiboken6.isValid(new))
+
+    def test_neg_a_new_timer_in_the_place_of_a_dead_old_one_keeps_collection_off(self):
+        old = [ui_gc.QTimer() for _ in range(50)]
+        ui_gc.install(APP)
+        old.clear()   # their ids are free again
+        new = [ui_gc.QTimer() for _ in range(50)]
+        ui_gc.uninstall()
+        self.assertFalse(gc.isenabled())
+        self.assertEqual(len(new), 50)
+
+    def test_an_expired_proxy_does_not_break_install_or_uninstall(self):
+        class Gone:
+            pass
+        gone = Gone()
+        proxy = weakref.proxy(gone)
+        del gone
+        with self.assertRaises(ReferenceError):
+            isinstance(proxy, ui_gc.QTimer)
+        ui_gc.install(APP)
+        ui_gc.uninstall()
+        self.assertTrue(gc.isenabled())
+
     def test_uninstall_order_pinned(self):
         for timers, last in (([], ["enable"]), ([ui_gc.QTimer()], [])):
             with self.subTest(timers=len(timers)):

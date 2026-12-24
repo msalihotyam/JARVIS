@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_face_ui_gc.OwnViewsTests": 0.2}}
+{"version": 1, "classes": {"tests.test_face_ui_gc.OwnViewsTests": 0.2}, "tests": {"tests.test_face_ui_gc.InstallTests.test_a_view_from_before_install_does_not_keep_collection_off": 0.16, "tests.test_face_ui_gc.InstallTests.test_neg_a_new_view_beside_an_old_one_keeps_collection_off": 0.08, "tests.test_face_ui_gc.InstallTests.test_neg_a_new_timer_in_the_place_of_a_dead_old_one_keeps_collection_off": 0.07, "tests.test_face_ui_gc.InstallTests.test_an_expired_proxy_does_not_break_install_or_uninstall": 0.08}}

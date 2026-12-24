@@ -29,6 +29,11 @@ def tick() -> None:
         gc.collect(generation)
 
 
+def _timers():
+    """Every live QTimer. By type(): isinstance() asks the object, and an expired weakref.proxy raises then."""
+    return [found for found in gc.get_objects() if issubclass(type(found), QTimer)]
+
+
 def install(app) -> None:
     """Call on the UI thread. A second call changes nothing, so uninstall() still knows the first state."""
     global _installed
@@ -37,21 +42,24 @@ def install(app) -> None:
     timer = QTimer()
     timer.timeout.connect(tick)
     timer.start(TICK_MS)
+    for found in _timers():   # a mark on the object, not its id(): a later timer can get the id of a dead one
+        found.before_ui_gc = True
     _installed = timer, gc.isenabled()
     gc.disable()
 
 
 def uninstall() -> None:
     """Call on the UI thread. Frees what is dropped here first: automatic collection may then run on any thread.
-    A view that something still holds (a pool task) outlives that; collection then stays off, or a worker could
-    destroy it later. shortcut: nobody turns it on again, the process is ending; add that if one ever lives on."""
+    A view made since install() that something still holds (a pool task) outlives that; collection then stays off, or a
+    worker could destroy it later. Timers from before install() do not count: they already lived with collection on.
+    shortcut: nobody turns it on again, the process is ending; add that if one ever lives on."""
     global _installed
     if _installed is None:
         return
     (timer, was_on), _installed = _installed, None
     timer.stop()
     gc.collect()
-    if was_on and not any(isinstance(found, QTimer) and found is not timer for found in gc.get_objects()):
+    if was_on and all(hasattr(found, "before_ui_gc") for found in _timers()):
         gc.enable()
 
 
