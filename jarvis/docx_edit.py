@@ -17,9 +17,11 @@ earlier ones. In all texts "\\n" is a line break inside the paragraph and "\\t" 
 A replacement takes the format of the first run it touches; every other run keeps its text and format. A new
 paragraph with format "same" copies paragraph and character format of the named one, "plain" has none.
 Only plain text is edited. A target is refused when the edit would touch a field result, a content control, a
-text box, a picture, a note or comment mark, a bookmark or a section end. set_cell also refuses a row with a
-merged cell; the other steps edit the text of a merged cell like any other. A document that holds something
-this editor does not model, see _check(), is refused as a whole before the first step.
+text box, a picture, a note or comment mark, a bookmark or a section end. A paragraph that holds text of
+another kind (an equation, a field code, the position of a picture) or hidden text is no target at all; that
+text still counts when a name has to be unique. set_cell also refuses a row with a merged cell; the other steps
+edit the text of a merged cell like any other. A document that holds something this editor does not model, see
+_check() and _Paragraph, is refused as a whole before the first step.
 
 apply_steps() never raises. The steps run on a copy of the body, and the result is put in place in one go at
 the end, so a refusal, EDIT_FAILED included, leaves the document as it was. After success the body element is
@@ -66,7 +68,8 @@ _BREAKS = re.compile("([\n\t])")
 _SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _W14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
-_ALTERNATE = "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"
+_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_ALTERNATE = _MC + "AlternateContent"
 _BLANK = " \t\r\n"  # what XML calls white space; a no-break space is text
 
 
@@ -95,6 +98,8 @@ _HOLDS_TEXT = _w("t delText instrText delInstrText fldData binData")
 _WRONG_PARENTS = {_W + "p": _w("p r hyperlink"), _W + "r": _w("r")}
 _CLOSED = _NO_CONTENT | frozenset(_CHARS)  # _visit() does not look inside these
 _CONTENT = _w("p r tbl")
+_PROPERTIES = _w("pPr trPr tcPr")  # the steps look for section ends and merged cells among their children
+_ALTERNATIVES = _w("Choice Fallback", (_MC,))
 
 
 @dataclass(frozen=True)
@@ -115,6 +120,21 @@ class _Stop(Exception):
         self.reason = reason
 
 
+def _raw(node):
+    """The text of the element itself. python-docx gives w:p, w:r and w:hyperlink a .text of their joined
+    content, so this asks the class that first defined .text: the one of lxml or ElementTree."""
+    own = None
+    for kind in type(node).__mro__:
+        own = kind.__dict__.get("text", own)
+    return (own.__get__(node) if hasattr(own, "__get__") else node.text) or ""
+
+
+def _hides(run):
+    """True when the text of this run is hidden text."""
+    style = run.find(_W + "rPr")
+    return style is not None and next(style.iter(_W + "vanish"), None) is not None
+
+
 @dataclass(frozen=True)
 class _Piece:
     """Text of one paragraph from one element; node is None when that element is no editable w:t."""
@@ -127,7 +147,11 @@ class _Piece:
 
 
 class _Paragraph:
-    """One w:p with its text. depth is the number of fields that are open where it starts."""
+    """One w:p with its text. depth is the number of fields that are open where it starts.
+
+    text is everything that was read, bare the same without hidden text and text outside w:t. Where the two
+    differ the paragraph is no target. Alternatives that both hold text, or that hold a part of a field, have
+    no one reading: they stop the document."""
 
     def __init__(self, node, parent, plain, depth):
         self.node = node
@@ -142,31 +166,42 @@ class _Paragraph:
         self.open = self.depth
         self.links = 0
         self._parts = []
+        self._bare = []
         self._length = 0
+        self._words = self._field_marks = 0  # how many were read so far
         for child in self.node:
-            self._visit(child, None, 0, self.plain)
+            self._visit(child, None, 0, self.plain, False)
         self.text = "".join(self._parts)
+        self.bare = "".join(self._bare)
 
-    def _add(self, text, node, run, link):
+    def _add(self, text, node, run, link, hidden):
         self.pieces.append(_Piece(self._length, self._length + len(text), node, run, link))
         self._parts.append(text)
         self._length += len(text)
+        if not hidden:
+            self._bare.append(text)
 
-    def _visit(self, node, run, link, plain):
+    def _visit(self, node, run, link, plain, hidden):
         tag = node.tag
         if type(tag) is not str or tag in _NO_CONTENT or tag == _W + "p":  # a text box has its own entries
             return
         if tag == _W + "t":
-            self._add(node.text or "", node if plain and not self.open else None, run, link)
+            text = _raw(node)
+            self._words += bool(text)
+            self._add(text, node if plain and not self.open else None, run, link, hidden)
             return
         if tag in _CHARS:
             # a symbol, or a page or column break
             if tag == _W + "sym" or node.get(_W + "type", "textWrapping") != "textWrapping":
                 self.marks.append(self._length)
-            self._add(_CHARS[tag], None, run, link)
+            self._words += 1
+            self._add(_CHARS[tag], None, run, link, hidden)
             return
+        if _raw(node).strip(_BLANK):  # an equation, a field code, the position of a picture
+            self._add(_raw(node), None, run, link, True)
         if tag == _W + "r":
             run = node
+            hidden = hidden or _hides(node)
         elif tag == _W + "hyperlink":
             self.links += 1
             link = self.links
@@ -174,15 +209,23 @@ class _Paragraph:
             self.marks.append(self._length)
             plain = False
             if tag == _W + "fldChar":
+                self._field_marks += 1
                 kind = node.get(_W + "fldCharType")
                 self.open = max(0, self.open + {"begin": 1, "end": -1}.get(kind, 0))
+        field_marks = self._field_marks
+        filled = 0  # children with text
         for child in node:
-            self._visit(child, run, link, plain)
+            words = self._words
+            self._visit(child, run, link, plain, hidden)
+            filled += self._words > words
+        if tag == _ALTERNATE and (filled > 1 or self._field_marks > field_marks):
+            raise _Stop(TARGET_NOT_PLAIN)
 
     def only_text(self):
         """True when nothing but text would be lost with the content of this paragraph."""
         return (
             self.plain
+            and self.text == self.bare
             and not self.marks
             and not self.depth
             and self.node.find(f"{_W}pPr/{_W}sectPr") is None
@@ -190,9 +233,9 @@ class _Paragraph:
         )
 
 
-def _modelled(node, parent, alternate, closed):
+def _modelled(node, parent, alternate, closed, properties):
     """False when the steps would not see this element, or not see all of it."""
-    tag, text = node.tag, node.text or ""
+    tag, text = node.tag, _raw(node)
     if parent is not None and (node.tail or "").strip(_BLANK):
         return False
     if type(tag) is not str:  # a comment or processing instruction
@@ -205,25 +248,28 @@ def _modelled(node, parent, alternate, closed):
         return False
     if parent in _WRONG_PARENTS.get(tag, ()) or (closed and tag in _CONTENT):
         return False
-    return not (alternate and tag == _W + "tbl")
+    if parent in _ALTERNATIVES and (tag in _PROPERTIES or tag == _W + "rPr"):
+        return False
+    return not (alternate and tag == _W + "tbl" or properties and tag == _ALTERNATE)
 
 
 def _check(body):
     """The number of elements. Refuses a body that is too large or too deep, has tracked changes or holds
     something that is not modelled. No recursion here."""
     count = 0
-    stack = [(body, None, 1, False, False)]
+    stack = [(body, None, 1, False, False, False)]
     tracked = strange = False
     while stack:
-        node, parent, depth, alternate, closed = stack.pop()
+        node, parent, depth, alternate, closed, properties = stack.pop()
         count += 1
         if count > MAX_ELEMENTS or depth > MAX_DEPTH:
             raise _Stop(DOCUMENT_TOO_LARGE)
         tag = node.tag
         tracked = tracked or tag in _TRACKED
-        strange = strange or not _modelled(node, parent, alternate, closed)
+        strange = strange or not _modelled(node, parent, alternate, closed, properties)
         alternate, closed = alternate or tag == _ALTERNATE, closed or tag in _CLOSED
-        stack.extend((child, tag, depth + 1, alternate, closed) for child in node)
+        properties = properties or tag in _PROPERTIES
+        stack.extend((child, tag, depth + 1, alternate, closed, properties) for child in node)
     if tracked or strange:
         raise _Stop(TRACKED_CHANGES if tracked else TARGET_NOT_PLAIN)
     return count
@@ -264,11 +310,14 @@ class _Editor:
         return twin
 
     def _named(self, text):
-        found = [index for index, paragraph in enumerate(self.paragraphs) if paragraph.text == text]
+        found = [index for index, entry in enumerate(self.paragraphs) if text in (entry.text, entry.bare)]
         if not found:
             raise _Stop(TARGET_MISSING)
         if len(found) > 1:
             raise _Stop(TARGET_NOT_UNIQUE)
+        named = self.paragraphs[found[0]]
+        if named.text != named.bare:
+            raise _Stop(TARGET_NOT_PLAIN)
         return found[0]
 
     def replace_text(self, step):
@@ -276,6 +325,8 @@ class _Editor:
         found = None
         for paragraph in self.paragraphs:
             at = paragraph.text.find(find)
+            if at < 0 and paragraph.text != paragraph.bare:
+                at = paragraph.bare.find(find)  # good enough to count it: this paragraph is refused below
             while at >= 0:
                 if found:
                     raise _Stop(TARGET_NOT_UNIQUE)
@@ -284,6 +335,8 @@ class _Editor:
         if not found:
             raise _Stop(TARGET_MISSING)
         paragraph, start = found
+        if paragraph.text != paragraph.bare:
+            raise _Stop(TARGET_NOT_PLAIN)
         end = start + len(find)
         touched = [piece for piece in paragraph.pieces if piece.start < end and piece.end > start]
         if any(piece.node is None for piece in touched):
@@ -293,9 +346,9 @@ class _Editor:
         if any(start < mark < end for mark in paragraph.marks):
             raise _Stop(TARGET_NOT_PLAIN)
         first = touched[0]
-        old = first.node.text
+        old = _raw(first.node)
         for piece in touched[1:]:
-            _set_text(piece.node, (piece.node.text or "")[end - piece.start :])  # an empty w:t has None
+            _set_text(piece.node, _raw(piece.node)[end - piece.start :])  # an empty w:t has None
         _fill(first.run, first.node, old[: start - first.start], step["text"], old[end - first.start :])
         paragraph.read()
 
@@ -360,6 +413,8 @@ class _Editor:
             if style is not None:
                 run.append(self._copy(style))
             node.append(run)
+        if _hides(run):  # and so would be the new text
+            raise _Stop(TARGET_NOT_PLAIN)
         for child in list(run):
             if child.tag != _W + "rPr":
                 run.remove(child)

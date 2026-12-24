@@ -1,6 +1,8 @@
 """Tests for jarvis/docx_edit.py: edit steps on a loaded document, built here as real WordprocessingML."""
 
 import ast
+import importlib
+import io
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -15,7 +17,8 @@ W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 SPACES = (
     'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
     'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
-    'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"'
+    'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" '
+    'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
 )
 BOLD = "<w:b/>"
 
@@ -49,6 +52,13 @@ def field(*parts):
     return marks[0] + "<w:r><w:instrText>PAGE</w:instrText></w:r>" + marks[1] + "".join(parts) + marks[2]
 
 
+def either(choice, fallback):
+    return (
+        f"<mc:AlternateContent><mc:Choice>{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback>"
+        "</mc:AlternateContent>"
+    )
+
+
 def source(doc):
     return ET.tostring(doc.element.body, encoding="unicode")
 
@@ -64,6 +74,47 @@ def lines(doc):
         "".join(signs.get(node.tag, node.text or "") for node in p.iter() if node.tag in signs or node.tag == W + "t")
         for p in doc.element.body.iter(W + "p")
     ]
+
+
+OWN_TEXT = ET.Element.__dict__["text"]
+
+
+class DocxElement(ET.Element):
+    """Stand-in for the elements of python-docx: .text of w:p, w:r and w:hyperlink is their joined content."""
+
+    @property
+    def text(self):
+        if self.tag == W + "r":
+            signs = {W + "tab": "\t", W + "ptab": "\t", W + "br": "\n", W + "cr": "\n", W + "noBreakHyphen": "-"}
+            return "".join(signs.get(child.tag, child.text or "") for child in self if child.tag in {W + "t", *signs})
+        if self.tag in (W + "p", W + "hyperlink"):
+            return "".join(child.text for child in self if child.tag in (W + "r", W + "hyperlink"))
+        return OWN_TEXT.__get__(self)
+
+    @text.setter
+    def text(self, value):
+        if self.tag in (W + "p", W + "r", W + "hyperlink"):
+            raise AttributeError("text")
+        OWN_TEXT.__set__(self, value)
+
+    def makeelement(self, tag, attrib):
+        return DocxElement(tag, attrib)
+
+    def __deepcopy__(self, memo):
+        return twin(self, DocxElement)
+
+
+def twin(node, kind):
+    """A copy of the tree with elements of this class."""
+    new = kind(node.tag, dict(node.attrib))
+    OWN_TEXT.__set__(new, OWN_TEXT.__get__(node))
+    new.tail = node.tail
+    new.extend([twin(child, kind) for child in node])
+    return new
+
+
+def like_docx(inner):
+    return SimpleNamespace(element=SimpleNamespace(body=twin(document(inner).element.body, DocxElement)))
 
 
 def replace(find, text):
@@ -238,6 +289,87 @@ class DocumentTests(Case):
         for held in ("<w:instrText>PAGE</w:instrText>", "<w:drawing><mc:x>12</mc:x>\n</w:drawing>", "<!-- c -->\n"):
             self.edited(para("a") + "\n " + para(f"<w:r>{held}</w:r>"), replace("a", "x"))
 
+    def test_joined_text_of_python_docx_elements_is_not_text_outside_a_text_element(self):
+        inner = (
+            para("one ", f"<w:hyperlink>{run('link')}</w:hyperlink>", "<w:r><w:tab/></w:r>", run("old", BOLD))
+            + para("gone")
+            + table([cell(para("x")), cell(para())])
+            + "<w:sectPr/>"
+        )
+        steps = [
+            replace("old", "new\n2"),
+            replace("link", "page"),
+            add("one page\tnew\n2", "next", "same"),
+            delete("gone"),
+            put(1, 1, 1, "y"),
+            put(1, 1, 2, "z"),
+        ]
+        doc = like_docx(inner)
+        self.assertEqual(doc.element.body[0].text, "one link\told")
+        self.assertEqual(apply_steps(doc, steps), Edited(6))
+        self.assertEqual(lines(doc), ["one page\tnew\n2", "next", "y", "z"])
+        self.assertEqual(shape(twin(doc.element.body, ET.Element)), shape(self.edited(inner, *steps).element.body))
+
+    def test_text_outside_a_text_element_refused_in_python_docx_elements(self):
+        for inner in (para("a", "<w:r/>KEEP"), para("<w:r>KEEP</w:r>"), para("<w:hyperlink>KEEP</w:hyperlink>")):
+            self.assertEqual(apply_steps(like_docx(para("b") + inner), [replace("b", "x")]), Refused("target_not_plain"))
+
+    def test_document_of_python_docx_or_its_stand_in(self):
+        """Runs on python-docx where it is installed and on the stand-in elsewhere."""
+        try:
+            docx = importlib.import_module("docx")
+        except ImportError:
+            docx = None
+        if docx:
+            made = docx.Document()
+            made.add_paragraph("one old line", style="List Bullet")
+            made.add_paragraph("gone")
+            made.add_table(rows=1, cols=2).cell(0, 0).text = "x"
+            file = io.BytesIO()
+            made.save(file)
+            doc = docx.Document(file)
+        else:
+            rows = table([cell(para("x")), cell(para())])
+            doc = like_docx(para("one old line", props='<w:pStyle w:val="ListBullet"/>') + para("gone") + rows)
+        steps = [replace("old", "new"), add("one new line", "two", "same"), delete("gone"), put(1, 1, 2, "y")]
+        self.assertEqual(apply_steps(doc, steps), Edited(4))
+        if docx:
+            file = io.BytesIO()
+            doc.save(file)
+            doc = docx.Document(file)
+        self.assertEqual(lines(doc), ["one new line", "two", "x", "y"])
+        styles = [node.get(W + "val") for node in doc.element.body.iter(W + "pStyle")]
+        self.assertEqual(styles, ["ListBullet", "ListBullet"])
+
+    def test_alternatives_in_properties_refused(self):
+        def row(row_props, cell_props):
+            held = cell(para("b"), props=cell_props)
+            return f"<w:tbl><w:tblPr/><w:tr><w:trPr>{row_props}</w:trPr>{held}</w:tr></w:tbl>"
+
+        end, before, span = "<w:sectPr/>", '<w:gridBefore w:val="1"/>', '<w:gridSpan w:val="2"/>'
+        self.not_modelled(para("b", props=either(end, end)), para("b", props=either(end, "")))
+        self.not_modelled(para("b", props=f"<w:rPr>{either(end, end)}</w:rPr>"))
+        self.not_modelled(row(either(before, before), ""), row("", either(span, "")))
+        # the properties themselves in the alternatives
+        self.not_modelled(f"<w:p>{either(f'<w:pPr>{end}</w:pPr>', '')}{run('b')}</w:p>")
+        self.not_modelled(para(f"<w:r>{either('', '<w:rPr><w:vanish/></w:rPr>')}<w:t>b</w:t></w:r>"))
+
+    def test_alternatives_with_more_than_one_reading_refused(self):
+        begin, code, middle, result, end = (f"<w:r>{part}</w:r>" for part in (
+            '<w:fldChar w:fldCharType="begin"/>', "<w:instrText>PAGE</w:instrText>",
+            '<w:fldChar w:fldCharType="separate"/>', "<w:t>7</w:t>", '<w:fldChar w:fldCharType="end"/>',
+        ))
+        self.not_modelled(para("a", either(run("b"), run("b"))), para("a", either(run("b"), "<w:r><w:tab/></w:r>")))
+        self.not_modelled(para(f"<w:r>{either('<w:t>b</w:t>', '<w:t>c</w:t>')}</w:r>"))
+        self.not_modelled(para(begin, code, begin, code, middle, result, either(end, end), "out", end))
+        self.not_modelled(para(begin, code, middle, result, either(end, "")))
+
+    def test_alternatives_with_one_reading_edited_around(self):
+        box = "<w:pict><w:txbxContent>{}</w:txbxContent></w:pict>".format(para("b", field(run("7"))))
+        for inner in (para("a", f"<w:r>{either(box, box)}</w:r>"), para("a", either(run("b"), ""))):
+            self.assertEqual(lines(self.edited(para("one") + inner, replace("one", "x")))[0], "x")
+            self.assertEqual(lines(self.edited(para("one") + inner, replace("a", "x")))[1][0], "x")
+
     def test_element_cap(self):
         with mock.patch.object(docx_edit, "MAX_ELEMENTS", 6):
             self.refused("document_too_large", para("a"), replace("a", "b"))
@@ -361,7 +493,30 @@ class ReplaceTests(Case):
     def test_field_result_refused(self):
         self.refused("target_not_plain", para("page ", field(run("7"))), replace("7", "8"))
         self.refused("target_not_plain", f"<w:p><w:fldSimple>{run('7')}</w:fldSimple></w:p>", replace("7", "8"))
-        self.assertEqual(lines(self.edited(para(field(run("7")), " of 9"), replace("9", "8"))), ["7 of 8"])
+        self.refused("target_not_plain", para(field(run("7")), " of 9"), replace("9", "8"))  # holds a field code
+
+    def test_paragraph_with_text_of_another_kind_refused(self):
+        held = {
+            "X": "<m:oMath><m:r><m:t>X</m:t></m:r></m:oMath>",
+            "PAGE": "<w:r><w:instrText>PAGE</w:instrText></w:r>",
+            "12": "<w:r><w:drawing><m:posOffset>12</m:posOffset></w:drawing></w:r>",
+            "Q": run("Q", "<w:vanish/>"),
+        }
+        for text, part in held.items():
+            with self.subTest(text=text):
+                inner = para("a", part, "b")
+                for name in ("ab", f"a{text}b"):
+                    for step in (replace(name, "x"), delete(name), add(name, "x"), add(name, "x", "same")):
+                        self.refused("target_not_plain", inner, step)
+                for find in ("a", "b", text):
+                    self.refused("target_not_plain", inner, replace(find, "x"))
+                self.refused("target_not_plain", table([cell(inner)]), put(1, 1, 1, "x"))
+                # the same words in another paragraph are not the only ones
+                self.refused("target_not_unique", para(text) + inner, replace(text, "x"))
+                self.refused("target_not_unique", para("ab") + inner, delete("ab"))
+                self.refused("target_not_unique", para(text) + para(part), delete(text))
+                self.refused("target_not_unique", para(text, part), replace(text, "x"))
+                self.edited(para("c") + inner, replace("c", "x"))
 
     def test_field_over_several_paragraphs_refused(self):
         whole = field("<w:r/></w:p>", para("entry"), "<w:p>")
@@ -497,6 +652,11 @@ class CellTests(Case):
         link = para(f"<w:hyperlink>{run('a')}</w:hyperlink>")
         for blocks in ((para("a"), para("b")), (para("a", "<w:r><w:drawing/></w:r>"),), (link,)):
             self.refused("target_not_plain", table([cell(*blocks)]), put(1, 1, 1, "x"))
+
+    def test_empty_cell_with_a_hidden_format_refused(self):
+        hidden = "<w:rPr><w:vanish/></w:rPr>"
+        for block in (para(props=hidden), para(f"<w:r>{hidden}</w:r>")):  # the new text would be hidden too
+            self.refused("target_not_plain", table([cell(block)]), put(1, 1, 1, "x"))
 
 
 class NothingHalfDoneTests(Case):
