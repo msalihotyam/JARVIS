@@ -16,6 +16,7 @@ P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 CHART = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 SPACES = f'xmlns:a="{A}" xmlns:p="{P}" xmlns:mc="{MC}"'
+LEFT = "skipped: text in an unexpected place"
 
 
 def para(text, properties=""):
@@ -141,6 +142,10 @@ class RefusedTests(Base):
         for value in (None, 1, True, "deck.pptx", b"PK", [], {}, object(), deck(None), SimpleNamespace(slides=None)):
             self.refused(value, "bad_input:presentation")
 
+    def test_text_instead_of_slides_refused(self):
+        for value in ("", b"", bytearray(), "slides", b"slides"):
+            self.refused(SimpleNamespace(slides=value), "bad_input:presentation")
+
     def test_page_of_another_kind_refused(self):
         slide = Slide(title("T"))
         slide.element = page("sldLayout", [title("T")])
@@ -221,7 +226,7 @@ class SkippedTests(Base):
         shapes += [shape(para("7"), place=kind) for kind in ("dt", "ftr", "hdr", "sldNum", "sldImg")]
         slide = Slide(*shapes)
         slide.element.find(f".//{{{P}}}spTree").append(ET.Comment("c"))
-        self.assertEqual(self.lines(slide), ["slide 1, no title"])
+        self.assertEqual(self.lines(slide), ["slide 1, no title", f"1.1 {LEFT} (5)"])
 
 
 def lost(kind):
@@ -306,9 +311,9 @@ class ClosedTests(Base):
     def test_unknown_child_named_where_the_text_is_not_listed(self):
         gap = ET.tostring(lost("unknown"), "unicode")
         date = shape(para("7"), place="dt").replace("</p:sp>", f"{gap}</p:sp>")
-        self.assertEqual(self.lines(Slide(date))[1:], ["1.1 skipped: object in a shape"])
+        self.assertEqual(self.lines(Slide(date))[1:], ["1.1 skipped: object in a shape", f"1.2 {LEFT} (1)"])
         merged = cell(para("x"), extra='hMerge="1"').replace("</a:tc>", f"{gap}</a:tc>")
-        want = ["1.1 table, 1 rows", "1.1 row 1: ", "1.2 skipped: object in a table cell"]
+        want = ["1.1 table, 1 rows", "1.1 row 1: ", "1.2 skipped: object in a table cell", f"1.3 {LEFT} (1)"]
         self.assertEqual(self.lines(Slide(table([merged])))[1:], want)
         heading = title("T").replace("</p:txBody>", f"{gap}</p:txBody>")
         self.assertEqual(self.lines(Slide(heading)), ["slide 1: T", "1.1 skipped: object in a text"])
@@ -389,6 +394,7 @@ class FlagTests(Base):
                     lines = self.lines(Slide(table([cell(para("LOST"), extra=f'{name}="{value}"')])))
                     want = ["1.1 table, 1 rows", "1.1 row 1: " + ("" if on else "LOST")]
                     want += [f"1.2 {self.unclear(name, value)}"] if on is None else []
+                    want += [f"1.2 {LEFT} (1)"] if on else []
                     self.assertEqual(lines[1:], want)
 
     def test_two_unclear_merge_marks_are_both_named(self):
@@ -396,7 +402,7 @@ class FlagTests(Base):
         self.assertEqual(lines[2], "1.1 row 1: LOST")
         self.assertEqual([line[4:] for line in lines[3:]], [self.unclear("hMerge", "x"), self.unclear("vMerge", "y")])
         lines = self.lines(Slide(table([cell(para("gone"), extra='hMerge="1" vMerge="y"')])))
-        self.assertEqual(lines[2:], ["1.1 row 1: ", f"1.2 {self.unclear('vMerge', 'y')}"])
+        self.assertEqual(lines[2:], ["1.1 row 1: ", f"1.2 {self.unclear('vMerge', 'y')}", f"1.3 {LEFT} (1)"])
 
     def test_hidden_mark_of_a_shape(self):
         for value, on in FLAGS.items():
@@ -453,6 +459,7 @@ class TextTests(Base):
                 "1.5 notes table, 1 rows",
                 "1.5 notes row 1: a",
                 '1.6 notes skipped: picture "Picture 3"',
+                f"1.7 notes {LEFT} (1)",
             ],
         )
 
@@ -488,6 +495,7 @@ class TextTests(Base):
         lines = self.lines(Slide(rows, table(), shape(para("after"))))
         want = ["1.1 table, 4 rows", "1.1 row 1: a b | x\\|y\\\\", "1.1 row 2: wide | ", "1.1 row 3:  |  | "]
         want += ["1.1 row 4: ", "1.2 skipped: object in a text", "1.3 table, 0 rows", "1.4 text: after"]
+        want += [f"1.5 {LEFT} (2)"]
         self.assertEqual(lines[1:], want)
 
     def test_text_never_starts_a_line(self):
@@ -518,6 +526,107 @@ class TextTests(Base):
         before = ET.tostring(slide.element)
         self.lines(slide)
         self.assertEqual(ET.tostring(slide.element), before)
+
+
+class AccountingTests(Base):
+    """Every piece of text of a page is listed, lies under a node with a "skipped" line, or is counted."""
+
+    def test_text_under_a_part_that_is_passed_over_is_counted(self):
+        run = "<a:r><a:t>LOST</a:t></a:r>"
+        for tag in ("pPr", "endParaRPr", "rPr", "bodyPr"):
+            with self.subTest(tag=tag):
+                slide = Slide(shape(para("keep", "<a:pPr/>")))
+                slide.element.find(f".//{{{A}}}{tag}").append(ET.fromstring(f"<a:x {SPACES}>{run}</a:x>"))
+                self.assertEqual(self.lines(slide)[1:], ["1.1 text: keep", f"1.2 {LEFT} (1)"])
+
+    def test_loose_text_is_counted(self):
+        for tag, place in (("t", "tail"), ("r", "text"), ("p", "text"), ("tc", "text"), ("tbl", "tail")):
+            with self.subTest(tag=tag, place=place):
+                slide = Slide(table([cell(para("keep"))]))
+                setattr(slide.element.find(f".//{{{A}}}{tag}"), place, "LOST")
+                self.assertEqual(self.lines(slide)[2:], ["1.1 row 1: keep", f"1.2 {LEFT} (1)"])
+
+    def test_loose_text_beside_a_skipped_thing_is_counted(self):
+        slide = Slide(shape(para("over"), fill="<a:blipFill>in</a:blipFill>LOST"), picture() + "LOST")
+        want = ['1.1 skipped: picture "Shape"', "1.2 text: over", '1.3 skipped: picture "Picture 3"', f"1.4 {LEFT} (2)"]
+        self.assertEqual(self.lines(slide)[1:], want)
+
+    def test_white_space_and_comments_are_not_counted(self):
+        slide = Slide(" \n\t", shape(para("x")), "\n")
+        body = slide.element.find(f".//{{{P}}}txBody")
+        body.extend([ET.Comment("c"), ET.ProcessingInstruction("p", "i")])
+        self.assertEqual(self.lines(slide)[1:], ["1.1 text: x"])
+        body[-1].tail = "LOST"
+        self.assertEqual(self.lines(slide)[1:], ["1.1 text: x", f"1.2 {LEFT} (1)"])
+
+    def test_comment_inside_a_text_is_passed_over_and_its_tail_kept(self):
+        slide = Slide(shape(para("one ")))
+        text = slide.element.find(f".//{{{A}}}t")
+        for node, tail in ((ET.Comment("c"), "two "), (ET.ProcessingInstruction("p", "i"), "three")):
+            node.tail = tail
+            text.append(node)
+        self.assertEqual(self.lines(slide)[1:], ["1.1 text: one two three"])
+
+    def fixtures(self):
+        """Every different page that the other tests of this module hand in, taken while they run."""
+        pages, real = {}, pptx_read._page
+
+        def key(node):
+            return (str(node.tag), str(node.attrib), node.text, node.tail, tuple(key(child) for child in node))
+
+        def record(element, tag, titles, count):
+            answer = real(element, tag, titles, count)  # a refused page shows nothing, so nothing can vanish
+            pages.setdefault(key(element), (copy.deepcopy(element), titles))
+            return answer
+
+        suite = unittest.TestSuite()
+        for tests in (RefusedTests, SkippedTests, ClosedTests, FlagTests, TextTests):
+            suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(tests))
+        with mock.patch.object(pptx_read, "_page", record):
+            suite.run(unittest.TestResult())
+        return list(pages.values())
+
+    def read(self, root, titles):
+        """The listed text, the number of pieces left over and the outermost named nodes."""
+        page = pptx_read._Page(root, titles)
+        skipped = [text for label, text in page.items if label == "skipped" and not text.startswith("unclear ")]
+        left = [text for text in skipped if text.startswith(LEFT[9:])]
+        self.assertLessEqual(len(left), 1)
+        named, nodes = [], [root]
+        while nodes:
+            node = nodes.pop()
+            if node in page._skipped:
+                named.append(node)
+            else:
+                nodes.extend(node)
+        self.assertEqual(len(named), len(skipped) - len(left))  # one line for each named node
+        text = "\n".join([page.title or "", *(text for _, text in page.items)])
+        return text, int(left[0].split("(")[1][:-1]) if left else 0, named
+
+    def test_no_text_vanishes_wherever_it_stands(self):
+        """The acceptance test of the series: LOST at the text and the tail of every element of every page."""
+        ways = dict.fromkeys(("listed", "counted", "named"), 0)
+        for root, titles in self.fixtures():
+            _, left, named = self.read(root, titles)
+            inside = {inner for node in named for inner in node.iter()}
+            for node in root.iter():
+                for place in ("text", "tail"):
+                    if place == "text" and node.tag in (ET.Comment, ET.ProcessingInstruction):
+                        continue
+                    old = getattr(node, place)
+                    setattr(node, place, (old or "") + " LOST-HERE")
+                    text, now, _ = self.read(root, titles)
+                    setattr(node, place, old)
+                    if "LOST-HERE" in text:
+                        way = "listed"
+                    elif node in inside and not (place == "tail" and node in named):
+                        way = "named"
+                    else:
+                        way = "counted"
+                    more = 1 if way == "counted" and not (old or "").strip() else 0
+                    self.assertEqual(now, left + more, f"{way}: {place} of {str(node.tag)[-20:]}")
+                    ways[way] += 1
+        self.assertGreater(min(ways.values()), 100, ways)
 
 
 class StaticTests(unittest.TestCase):
