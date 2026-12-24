@@ -17,7 +17,9 @@ Refused(code); a validator returns True to accept, or a Refused(code); store
 returns the record name; a viewer's turn() returns the turn id and its
 view(attachment_id, turn) returns (mime, base64 text), else a refusal whose
 reason becomes the code; a writer's write(name, kind, text) returns the final
-file name, else a refusal whose code becomes the code; a searcher(query) returns an
+file name, else a refusal whose code becomes the code, and its state is then "verified" or
+"unverified" when it read the file back (the record's reason, and a line of the answer), else no
+state is told; a searcher(query) returns an
 object with answer (str), urls and domains (str sequences), else a refusal whose code
 becomes the code. Anything else is a fixed-text tool error.
 """
@@ -123,7 +125,7 @@ class Tools:
     validate: Callable  # (record bytes) -> True | Refused
     store: Callable  # (record bytes) -> record name str
     viewer: object = None  # turn() -> str | refusal; view(attachment_id, turn) -> (mime, base64) | refusal
-    writer: object = None  # write(name, kind, text) -> final file name str | refusal (.code)
+    writer: object = None  # write(name, kind, text) -> final file name str | refusal (.code); .state: see _state
     honey: object = None  # HONEYTOK1: hit(value) -> True when the value carries the bait token
     searcher: object = None  # WEB1: (query) -> answer/urls/domains | refusal (.code)
 
@@ -464,7 +466,9 @@ class Session:
             return self._fail("tool_failed")
         if type(out) is str and 0 < len(out) <= MAX_OUT_NAME:
             self._target = out
-            return {"content": [{"type": "text", "text": "written: " + out}], "isError": False}
+            self._code = _state(writer)  # the "ok" call's reason
+            said = "written: " + out + ("\ncheck: " + self._code if self._code else "")
+            return {"content": [{"type": "text", "text": said}], "isError": False}
         code = getattr(out, "code", None)
         return self._refuse(Refused(code)) if type(code) is str else self._fail("bad_result")
 
@@ -496,6 +500,16 @@ def serve(reader, writer, tools, hook=None):
         # error is out first; one more chunk may end the line, a line still unended ends the session
         if oversize and not reader.readline(MAX_LINE_BYTES + 1).endswith(b"\n"):
             return session
+
+
+def _state(writer):
+    """The writer's word on the file it just wrote: exactly "verified" or "unverified", else "" (nothing
+    was checked). The file has landed, so a state that cannot be read does not fail the call."""
+    try:
+        state = writer.state
+        return state if type(state) is str and state in ("verified", "unverified") else ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _bait(honey, *values):

@@ -700,6 +700,41 @@ class WriteOutputTests(unittest.TestCase):
         self.assertEqual(seen, [("write_output", "ok", "", "rapor (2).md", D(**self.ARGS))])
         self.assertNotIn("SECRET-BODY", repr(seen))
 
+    def test_the_state_is_the_ok_reason_and_a_line_of_the_answer(self):  # XLSXCHECK1
+        for state in ("verified", "unverified"):
+            with self.subTest(state=state):
+                writer = Writer("t.xlsx")
+                writer.state = state
+                reply, seen, _ = self.hooked(writer)
+                self.assertEqual((reply["result"]["isError"], text_of(reply)),
+                                 (False, ["written: t.xlsx\ncheck: " + state]))
+                self.assertEqual(seen, [("write_output", "ok", state, "t.xlsx", D(**self.ARGS))])
+
+    def test_any_other_state_is_not_told(self):  # XLSXCHECK1
+        class Word(str):
+            pass
+
+        class Raises(Writer):
+            @property
+            def state(self):
+                raise RuntimeError("SECRET-BODY")
+        writers = [Raises("t.xlsx")]
+        for state in ("", "VERIFIED", "verified ", "match", "SECRET-BODY", Word("verified"), None, True, 5, ["verified"], {}):
+            writers.append(Writer("t.xlsx"))
+            writers[-1].state = state
+        for writer in writers:
+            with self.subTest(writer=repr(writer.__dict__.get("state", "raises"))):
+                reply, seen, _ = self.hooked(writer)
+                self.assertEqual((reply["result"]["isError"], text_of(reply)), (False, ["written: t.xlsx"]))
+                self.assertEqual(seen, [("write_output", "ok", "", "t.xlsx", D(**self.ARGS))])
+
+    def test_a_refused_write_records_its_code_not_a_state(self):  # XLSXCHECK1
+        writer = Writer(bt.Refused("check_mismatch"))
+        writer.state = "verified"
+        reply, seen, _ = self.hooked(writer)
+        self.assertTrue(reply["result"]["isError"])
+        self.assertEqual(seen, [("write_output", "refused", "check_mismatch", "", D(**self.ARGS))])
+
     def test_refusal_error_and_bad_results(self):
         class Refusal(NamedTuple):
             code: str
