@@ -62,7 +62,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force build | Out-Null
-          Set-Content -Encoding utf8 build/ci-pins.txt "PySide6==6.11.2", "openpyxl==3.1.5", "et_xmlfile==2.0.0"
+          Set-Content -Encoding utf8 build/ci-pins.txt "PySide6==6.11.2", "openpyxl==3.1.5", "et_xmlfile==2.0.0", "python-docx==1.2.0", "python-pptx==1.0.2", "lxml==6.2.1", "typing-extensions==4.16.0", "pillow==13.0.0", "xlsxwriter==3.3.7"
 
       # v7.0.0; its own pip cache, keyed on OS + Python + sha256 of the pins.
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -71,7 +71,7 @@ jobs:
           cache: pip
           cache-dependency-path: build/ci-pins.txt
 
-      - name: Install PySide6, openpyxl and et_xmlfile
+      - name: Install PySide6, openpyxl, et_xmlfile, python-docx, python-pptx, lxml, typing-extensions, pillow and xlsxwriter
         shell: pwsh
         run: python -m pip install -r build/ci-pins.txt
 
@@ -124,7 +124,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force build | Out-Null
-          Set-Content -Encoding utf8 build/ci-pins.txt "PySide6==6.11.2", "openpyxl==3.1.5", "et_xmlfile==2.0.0"
+          Set-Content -Encoding utf8 build/ci-pins.txt "PySide6==6.11.2", "openpyxl==3.1.5", "et_xmlfile==2.0.0", "python-docx==1.2.0", "python-pptx==1.0.2", "lxml==6.2.1", "typing-extensions==4.16.0", "pillow==13.0.0", "xlsxwriter==3.3.7"
 
       # v7.0.0
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -134,7 +134,7 @@ jobs:
           cache-dependency-path: build/ci-pins.txt
 
       # Discovery imports every test module.
-      - name: Install PySide6, openpyxl and et_xmlfile
+      - name: Install PySide6, openpyxl, et_xmlfile, python-docx, python-pptx, lxml, typing-extensions, pillow and xlsxwriter
         shell: pwsh
         run: python -m pip install -r build/ci-pins.txt
 
@@ -236,7 +236,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p build
-          printf 'PySide6==6.11.2\nopenpyxl==3.1.5\net_xmlfile==2.0.0\n' > build/ci-pins.txt
+          printf 'PySide6==6.11.2\nopenpyxl==3.1.5\net_xmlfile==2.0.0\npython-docx==1.2.0\npython-pptx==1.0.2\nlxml==6.2.1\ntyping-extensions==4.16.0\npillow==13.0.0\nxlsxwriter==3.3.7\n' > build/ci-pins.txt
 
       # v7.0.0
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -245,7 +245,7 @@ jobs:
           cache: pip
           cache-dependency-path: build/ci-pins.txt
 
-      - name: Install PySide6, openpyxl and et_xmlfile
+      - name: Install PySide6, openpyxl, et_xmlfile, python-docx, python-pptx, lxml, typing-extensions, pillow and xlsxwriter
         shell: bash
         run: python -m pip install -r build/ci-pins.txt
 

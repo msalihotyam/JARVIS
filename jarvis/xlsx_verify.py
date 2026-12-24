@@ -24,9 +24,11 @@ MATCH needs the same sheets in the same order and the same value and kind in eve
 storing a workbook changes by itself is allowed for, always from asked to read:
 - a float is stored with 16 significant digits, and an integral one may come back as an int;
 - "" comes back as None, and empty cells or rows at the end may be missing or added;
-- CRLF and a lone CR are stored as LF;
+- CRLF and a lone CR are stored as LF. In a formula and in a cell marked "stored" they may also come back
+  as they were: the library keeps them when it writes with lxml. Both are the same formula or text here;
 - text shaped like "_xHHHH_" comes back with its "_" escaped as "_x005F_". Unescaped it is a
-  MISMATCH: Excel would show another character. A cell marked "formula" or "stored" is stored without this;
+  MISMATCH: Excel would show another character. A cell marked "formula" or "stored" is stored without
+  this, and so is every formula: an asked "=..." without a mark is escaped only where it reads back as a text;
 - a date, time or duration equals the number that the library turns into exactly that value. The
   library reads these to the millisecond, so a smaller difference is not visible in the read book.
 
@@ -117,13 +119,15 @@ def _cell(value):
     if kind is float and math.isfinite(value):
         return ("number", value)
     if kind is str and len(value) <= MAX_STR:
-        return ("unmarked" if value.startswith("=") else "text", value) if value else None
+        if value.startswith("="):
+            return ("unmarked", _lines(value))
+        return ("text", value) if value else None
     if kind is tuple and len(value) == 2 and all(type(part) is str for part in value):
         mark, text = value
         if mark in ("text", "formula") and text.startswith("=") and len(text) <= MAX_STR:
             return (mark, _lines(text) if mark == "formula" else text)
         if mark == "stored" and 0 < len(text) <= MAX_STR:
-            return ("text", _lines(text))  # as the file already keeps it: not escaped once more
+            return (mark, text)  # as the file already keeps it: not escaped once more
     if kind is datetime and value.tzinfo is None:
         return ("date", value)
     if kind is time and value.tzinfo is None:
@@ -244,6 +248,15 @@ def _compare_duration(want, got):
     return MATCH if shown == got[1] else MISMATCH
 
 
+def _same_text(want, got):
+    """Is the asked "=..." the one read? Without a mark it is wanted as a text (escaped) or as a formula
+    (not escaped); what was read decides, and where that has no mark either both are possible."""
+    (asked, text), (kind, read) = want, got
+    if asked == "unmarked" and kind in ("unmarked", "formula"):
+        return _stored(read) == text or (kind == "unmarked" and read == text)
+    return text == read
+
+
 def _compare(want, got, date1904):
     """MATCH, MISMATCH or Refused for one cell. date1904 is None when the read book does not say.
     The caller has already checked that a date or time fits a date system."""
@@ -257,8 +270,10 @@ def _compare(want, got, date1904):
         if got[0] == "date" and not date1904 and DAY_59 <= got[1] <= DAY_61:
             return Refused("unverifiable:date")
         return MATCH
+    if want[0] == "stored":  # a CR in it is kept with lxml and comes back as LF without
+        want = ("text", want[1] if got[1] == want[1] else _lines(want[1]))
     if got[0] in ("unmarked", "formula") or want[0] in ("unmarked", "formula"):
-        if want[1] != got[1] or {want[0], got[0]} == {"text", "formula"}:
+        if not _same_text(want, got) or {want[0], got[0]} == {"text", "formula"}:
             return MISMATCH
         return MATCH if got[0] == "text" else Refused("unverifiable:formula")
     return MATCH if want == got else MISMATCH

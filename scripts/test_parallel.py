@@ -31,7 +31,8 @@ The serial run stays the reference when a result is disputed.
   ``--aggregate DIR --shards N`` checks all the shard reports against a fresh
   discovery and the same plan and prints one combined summary, and with
   ``--write-durations`` records CI's own seconds for the next plan. It prints
-  every skip with its reason and fails on any skip not on ``ALLOWED_SKIPS``.
+  every skip with its reason and fails on any skip not on ``ALLOWED_SKIPS``
+  (a local run also accepts ``LOCAL_ALLOWED_SKIPS``; CI never does).
   XFAIL1: an expected failure or an unexpected success counts as a skip that is not on it.
 * CONVUI: the UI units of one run at a time on this machine (Salih 2026-10-12,
   "arayuz testleri sirayla"). TESTLOCK: a run's non-UI units go first, without
@@ -143,6 +144,15 @@ ALLOWED_SKIPS = {
         "no trusted CLI is installed on this machine",
     "tests.test_trusted_exec.LegitimateAvailabilityTests.test_a_real_resolution_survives_a_spawn_shaped_revalidation":
         "no trusted CLI is installed on this machine",
+}
+
+#: CIOFFICE1: accepted only in a run on this machine, whose Python has no python-docx and python-pptx. CI
+#: installs both, so there each of these is red like any other skip.
+LOCAL_ALLOWED_SKIPS = {
+    "tests.test_office_real.WordTests.test_word_round_trip_with_the_real_library":
+        "NOT PROVEN: python-docx is not installed in this Python; the real-library checks did not run",
+    "tests.test_office_real.PowerPointTests.test_powerpoint_round_trip_with_the_real_library":
+        "NOT PROVEN: python-pptx is not installed in this Python; the real-library checks did not run",
 }
 
 
@@ -1511,7 +1521,11 @@ def _write_report(path: Path, shard, units, results, wall, green, rule_d, discov
 def _gate_skips(shard: str, report: dict) -> list[str]:
     """V2.1 C-5: print every skip with its reason; a problem for each one not on ALLOWED_SKIPS
     (same id and reason), and when the skips cannot all be named. PK3CI1: an entry that is no
-    [id, reason] list is a named problem too, never an exception."""
+    [id, reason] list is a named problem too, never an exception. CIOFFICE1: LOCAL_ALLOWED_SKIPS count
+    only for a local run outside CI (CI's os-shadow job runs without a shard, so its label is "local" too)."""
+    accepted = dict(ALLOWED_SKIPS)
+    if shard == "local" and not os.environ.get("CI"):
+        accepted.update(LOCAL_ALLOWED_SKIPS)
     skips = report.get("skips")
     problems = []
     if not isinstance(skips, list) or len(skips) != report["skipped"]:
@@ -1523,7 +1537,7 @@ def _gate_skips(shard: str, report: dict) -> list[str]:
             continue
         test, reason = entry
         # A shard report is JSON: a null reason equals what .get() gives for an unlisted id, so both must be text.
-        allowed = type(test) is str and type(reason) is str and ALLOWED_SKIPS.get(test) == reason
+        allowed = type(test) is str and type(reason) is str and accepted.get(test) == reason
         print(f"  skipped{'' if allowed else ' (NOT ALLOWED)'}: {test}: {reason}")
         if not allowed:
             problems.append(f"{shard}: {test} skipped ({reason}) and is not on the allowed-skip list")

@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_test_parallel.CiPinsTest": 0.08, "tests.test_ci_skips.LocalOnlySkipTests": 0.1, "tests.test_office_real.ProbeTests": 0.1, "tests.test_office_real.WordTests": 1.0, "tests.test_office_real.PowerPointTests": 1.0}}
