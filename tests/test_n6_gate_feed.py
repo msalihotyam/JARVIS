@@ -11,12 +11,13 @@ import inspect
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import tracemalloc
 import unittest
 from collections import UserString
-from contextlib import chdir, redirect_stdout
+from contextlib import chdir, contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -590,6 +591,26 @@ class GateFeedTests(unittest.TestCase):
             self.assertEqual(self.judge()[0], gate.READY)
         self.assertEqual(list(temp.iterdir()), [])
 
+    def test_copies_left_behind_are_named(self):
+        """A copy held open keeps the folder on Windows; the answer is the same, with a note that names it."""
+        want, left = self.build(), []
+
+        @contextmanager
+        def kept(**_):  # as TemporaryDirectory ends when it ignores that a file could not go
+            left.append(tempfile.mkdtemp(dir=self.dir))
+            self.addCleanup(shutil.rmtree, left[-1])
+            yield left[-1]
+        for bad in (False, True):
+            if bad:
+                (self.takeover / "R21.json").write_bytes(b"[]")
+                want = self.build()
+                self.assertEqual(want.data["taken_over"], ["R17R18"])
+            with self.subTest(refused_record=bad), mock.patch.object(feed.tempfile, "TemporaryDirectory", kept):
+                got = self.build()
+            self.assertTrue(Path(left[-1]).is_dir())
+            self.assertEqual(got, feed.Feed(want.data, (*want.notes, f"temp folder not removed: {left[-1]}")))
+        self.assertEqual(len(left), 2)
+
 
 class GateFeedPathTests(unittest.TestCase):
     """N6GATEFEED1RL: a path no source can have, and links at --out."""
@@ -776,6 +797,25 @@ class GateFeedPathTests(unittest.TestCase):
             self.assertEqual(Path.cwd().name, "elsewhere")
         self.assertEqual(got, want)
         self.assertEqual(seen[:2], [self.shadow, self.drills / f"{GROUP}.json"])
+
+    def test_relative_sources_belong_to_one_folder(self):
+        """The working folder changes right after the first source was checked: the others do not follow it."""
+        want, elsewhere, checked_path = self.build(), self.dir / "elsewhere", feed._checked_path
+        elsewhere.mkdir()
+        sources = [p.relative_to(self.dir) for p in (self.shadow, self.drills, self.takeover, self.gates)]
+
+        def check(name, path):
+            full = checked_path(name, path)
+            os.chdir(elsewhere)
+            return full
+        with chdir(self.dir), mock.patch.object(feed, "_checked_path", check):
+            got = feed.build(GROUP, *sources)
+        self.assertEqual(got, want)
+
+    def test_neg_no_working_folder_refused(self):
+        with mock.patch.object(feed.os, "getcwd", side_effect=FileNotFoundError("gone")):
+            self.assert_refused(feed.build(GROUP, self.shadow, self.drills, self.takeover, self.gates),
+                                "no working folder: FileNotFoundError")
 
     def test_neg_shadow_that_is_another_source_refused_before_any_read(self):
         text = "--shadow: also a drill receipt, takeover record or gate output"

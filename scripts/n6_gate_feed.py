@@ -15,7 +15,7 @@ The signed restart file (``--restarts``, optional) goes to the gate as it is; it
 
 The E8 reading is left to the gate: the input has no "e8" key and the verdict printed here says
 "no E8 reading". Read-only except for an explicit ``--out`` (a new file only) and that temp folder,
-which is removed again; no network, no DB, no process. CLI exit: 0 printed, 2 refused.
+which is removed again (a note says so when it could not be); no network, no DB, no process. CLI exit: 0 printed, 2 refused.
 """
 
 from __future__ import annotations
@@ -193,16 +193,20 @@ def _group(group: object) -> str | Refused:
 def _taken(folder: Path, gates: Path, group: str) -> tuple[list[str], list[str]]:
     """The groups before ``group`` that are taken over, and the notes on the first that is not."""
     taken: list[str] = []
+    notes: list[str] = []
     try:
         with tempfile.TemporaryDirectory(prefix="n6_gate_feed_", ignore_cleanup_errors=True) as copies:
             for earlier in gate.GROUPS[:gate.GROUPS.index(group)]:
                 refused = _takeover(folder, gates, earlier, Path(copies))
                 if refused is not None:  # takeover is in order, so no later record can count either
-                    return taken, [f"takeover record {earlier} not there: {refused.reason}; later groups not read"]
+                    notes.append(f"takeover record {earlier} not there: {refused.reason}; later groups not read")
+                    break
                 taken.append(earlier)
     except OSError as error:  # no temp folder
         return [], [f"takeover records not there: no temp folder: {_kind(error)}"]
-    return taken, []
+    if os.path.lexists(copies):  # a file in it is held open: it decides nothing, but it is still there
+        notes.append(f"temp folder not removed: {copies}")
+    return taken, notes
 
 
 def _same_text(path: Path) -> str:
@@ -216,8 +220,14 @@ def build(group: str, shadow: Path, drills: Path, takeover: Path, gates: Path) -
         return plain
     group = plain
     checked: list[Path] = []
+    try:
+        where = os.getcwd()  # asked once: all relative sources belong to one folder
+    except OSError as error:
+        return Refused(f"no working folder: {_kind(error)}")
     for name, path in (("--shadow", shadow), ("--drills", drills), ("--takeover", takeover), ("--gates", gates)):
-        full = _checked_path(name, path)
+        full = _checked_path(name, path)  # the text as given first: below a folder NUL is a plain name
+        if not isinstance(full, Refused):
+            full = _checked_path(name, Path(os.path.join(where, path)))
         if isinstance(full, Refused):
             return full
         checked.append(full)
