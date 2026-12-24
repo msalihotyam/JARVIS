@@ -252,9 +252,21 @@ class StaticContract(unittest.TestCase):
 
     def test_no_hex_and_no_bare_sizes(self) -> None:
         self.assertIsNone(re.search(r"#[0-9A-Fa-f]{3,8}\b", self.src))
+        self.sizes(self.code)
+
+    def test_stop_opacity_061_fails_guard(self) -> None:
+        named = "readonly property real stopOpacity: 0.6"
+        for wrong in ("0.61", "0.62", "0.60", "0.6.1", "0.6 + 0.1", "0.6 * 2", "0.5", "1"):
+            code = self.code.replace(named, named[:-3] + wrong)
+            self.assertNotEqual(self.code, code)
+            with self.subTest(wrong), self.assertRaises(AssertionError):
+                self.sizes(code)
+
+    def sizes(self, code: str) -> None:
         named = "readonly property real stopOpacity: 0.6"         # spec R7 of MOTIONPAGE1; no token holds it
-        self.assertEqual(1, self.code.count(named))
-        code = self.code.replace(named, "")
+        self.assertEqual(1, code.count(named))
+        self.assertRegex(code, re.compile(re.escape(named) + r'[ \t]*(?:"")?$', re.M))    # exact: nothing after 0.6
+        code = code.replace(named, "")
         self.assertLessEqual(set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?", code)), {"0", "1", "2"})
 
     def test_no_timer_hold_or_banned_api(self) -> None:

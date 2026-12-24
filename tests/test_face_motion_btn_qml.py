@@ -53,6 +53,14 @@ Window {
 """
 GROW = DOCK.replace(b"width: 640; height: 360", b"width: 120 + Math.ceil(dock.stripWidth); height: 360"
                     ).replace(b"RingDock {", b"RingDock { id: dock;")         # as wide as its strip, like RingWindow
+# The window of the ring state: the hit square plus the growth that RingWindow.qml itself asks for (its own lines).
+_GROWTH = re.search(r"readonly property int growLeft:.*?readonly property int growUp:[^\n]*",
+                    (QML_DIR / "RingWindow.qml").read_text(encoding="utf-8"), re.S)[0].encode()
+RING = DOCK.replace(b"width: 640; height: 360", b"""readonly property var t: face.tokens
+    readonly property int hitSquare: t.size_ring + 2 * t.space_4
+    """ + _GROWTH + b"""
+    width: hitSquare + growLeft; height: hitSquare + growUp""").replace(
+        b"RingDock {", b"RingDock { id: dock; frameMargin: parent.Window.window.t.space_4;")
 
 
 def _prop(name: str, signal):
@@ -267,11 +275,50 @@ class Microphone(Base):
     def at_once(self, word: str, tone_colour: str) -> None:
         dot, text = self.find("statusDot"), self.find("statusWord")
         self.assertEqual([word], [i.property("text") for i in [text, *text.childItems()] if i.property("text")][:1])
+        self.shown(dot), self.shown(text)
         for item in (self.helper(dot).property("target"), self.helper(text).property("target")):
             self.assertEqual(REST, picture(item))
             self.assertFalse(self.helper(item).property("running"))
         colours = {c.property("color").name() for c in [dot, *dot.childItems()] if c.property("color") is not None}
         self.assertIn(self.face.values["tokens"][tone_colour].lower(), colours)
+
+    def shown(self, item) -> None:
+        """The item is drawn in full: visible, with a size, and nothing around it is faded."""
+        self.assertTrue(item.isVisible(), item.objectName())
+        self.assertGreater(min(item.width(), item.height()), 0, item.objectName())
+        up = item
+        while up is not None:
+            self.assertEqual(1, up.opacity(), f"{item.objectName()} in {up.objectName()}")
+            up = up.parentItem()
+
+    def test_status_word_and_dot_visible(self) -> None:
+        self.slow(BAR)
+        for ring, word in (("listening", "Dinliyor"), ("thinking", "Düşünüyor"), ("listening", "Dinliyor"),
+                           ("idle", "Hazır")):
+            self.face.put("ring", ring)
+            if ring != "listening":                                            # only a calm word may fade in
+                self.quiet_now()
+            for name in ("statusDot", "statusWord"):
+                self.shown(self.find(name))
+            self.assertEqual(word, self.find("statusWord").property("text"))
+
+    def test_listening_composer_holds_stop_button(self) -> None:
+        self.slow(RING)
+        small = self.win.width()
+        for _round in (1, 2):
+            self.face.mic("listening", talkLabel="Dinliyorum")
+            self.laid_out()
+            self.assertGreater(self.win.width(), small)
+            stop = self.find("cancelTalk")
+            self.shown(stop)
+            first, last = stop.mapToScene(QPointF(0, 0)), stop.mapToScene(QPointF(stop.width(), stop.height()))
+            self.assertGreaterEqual(min(first.x(), first.y()), 0)
+            self.assertLessEqual(last.x(), self.win.width())
+            self.assertLessEqual(last.y(), self.win.height())
+            self.face.mic("idle")
+            self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)        # the composer box that was closed
+            self.laid_out()
+            self.assertEqual(small, self.win.width())
 
     def test_listening_colour_word_and_dot_change_in_the_same_frame(self) -> None:
         self.slow(BAR)
@@ -354,7 +401,7 @@ class Microphone(Base):
             self.assertEqual((REST, REST), (picture(word.property("target")), picture(dot.property("target"))))
 
     def test_stop_button_works_in_the_first_frame(self) -> None:
-        for source in (DOCK, GROW, BAR):
+        for source in (DOCK, GROW, RING, BAR):
             self.slow(source)
             for n in (1, 2):
                 self.face.mic("listening", talkLabel="Dinliyorum")
@@ -531,7 +578,8 @@ class Dock(Base):
         self.assertGreater(self.win.width(), small)
         self.assertEqual([(True, self.win.width()), (False, self.win.width())], seen)
 
-    def test_no_colour_stays_half_way_in_a_window_that_shows_no_motion(self) -> None:
+    def stopped_half_way(self):
+        """Every hover colour under every way to end the motion: the drawn item and its two end colours, just after."""
         for source, name, full in ((BAR, "talkFace", "color_hover"), (DOCK, "answerRead", "color_surface2"),
                                    (DOCK, "answerOpen", "color_surface2")):
             for stop in (lambda: self.win.hide(), lambda: self.win.showMinimized(),
@@ -548,7 +596,24 @@ class Dock(Base):
                 ends = {argb("transparent"), argb(self.colour(full))}
                 self.until(lambda: argb(drawn.property("color")) not in ends, "half way")
                 stop()
-                self.assertIn(argb(drawn.property("color")), ends, name)
+                yield name, item, drawn, ends, argb(self.colour(full))
+
+    def test_no_colour_stays_half_way_in_a_window_that_shows_no_motion(self) -> None:
+        for name, _item, drawn, ends, _full in self.stopped_half_way():
+            self.assertIn(argb(drawn.property("color")), ends, name)
+
+    def test_colour_stays_after_motion_off(self) -> None:
+        for name, item, drawn, ends, full in self.stopped_half_way():
+            root = item.parentItem() if name == "talkFace" else item           # the talk button's area lies beside its face
+            areas = [o for o in root.findChildren(QObject) if o.metaObject().indexOfProperty("containsMouse") >= 0]
+            self.assertEqual(1, len(areas), name)
+            seen: list = []
+            link = drawn.colorChanged.connect(lambda: seen.append(argb(drawn.property("color"))))
+            QTest.qWait(100)                             # a colour that still moves is seen at its first step
+            drawn.disconnect(link)
+            self.assertLessEqual(set(seen), ends, name)
+            self.assertEqual(full if areas[0].property("containsMouse") else argb("transparent"),
+                             argb(drawn.property("color")), name)
 
     def test_nothing_runs_when_the_window_is_hidden(self) -> None:
         for source, act in ((DOCK, lambda: self.find("dock").setProperty("answerShown", True)), (BAR, lambda: self.face.modeSet("yazili")),
