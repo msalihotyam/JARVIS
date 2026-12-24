@@ -37,22 +37,28 @@ TGPHOTO1FIX2: it stays text too unless the picture shows every cell as the sourc
 
 TGDOC1: Documents is talk_tg_out's documents port: a file JARVIS wrote, read from the output folder it is given,
 put through the phone filter and sent with sendDocument. The service host has to make it too; nothing does that yet.
+TGDOC1FIX: the filter sees every byte of the file raw, with character references resolved and as a reader sees it;
+a container or a page that is not exactly in the form its producer writes is not sent.
 """
 from __future__ import annotations
 
+import base64
 import html
-import io
 import os
 import re
 import secrets
 import stat
+import struct
 import tempfile
 import threading
+import urllib.parse
 import weakref
-import zipfile
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
+from xml.parsers import expat
 
 from jarvis import egress_one, job_sources, phone_approve
 from jarvis import talk_boundary as tb
@@ -80,9 +86,31 @@ _PIC_ARROW = re.compile("->|<-|=>|<==")  # the font draws these, and longer ones
 _DOC_NAME = re.compile(r'[^\\/:*?"<>|\x00-\x1f]{1,95}\.(?:csv|md|html|svg|docx|xlsx)')
 DOC_PARTS, DOC_UNPACKED, DOC_TEXT = 1000, 32 * 2**20, 4 * 2**20  # members, their bytes, characters to screen
 _DOC_FONT = "\uff2d\uff33 \uff30\u30b4\u30b7\u30c3\u30af"  # in every .xlsx theme; the filter sees a look-alike word
-_DOC_TAG = re.compile("<[^<>]*>")
-_DOC_BLOCK = re.compile(r"</?(?:\w+:)?(?:p|br|tab|cr|tc|tr|row|c|si|div|li|td|th|h[1-6]|text|title)\b[^<>]*>")
-_DOC_VALUE = re.compile("=\\s*(?:\"([^\"]*)\"|'([^']*)')")
+DOC_PIECE, DOC_KEY = 2**18, 2**13  # the raw look goes in pieces that overlap by more than the longest key
+# the only members a .docx or .xlsx may have: what the two producers' libraries write, and Word's own text parts
+_DOC_MEMBERS = {
+    ".docx": re.compile(
+        r"\[Content_Types\]\.xml|_rels/\.rels|docProps/(?:(?:app|core|custom)\.xml|thumbnail\.jpeg)"
+        r"|word/(?:document|styles|stylesWithEffects|settings|webSettings|fontTable|numbering|footnotes|endnotes"
+        r"|comments|(?:header|footer)\d{1,2}|theme/theme1)\.xml|word/_rels/document\.xml\.rels"
+        r"|customXml/(?:item|itemProps)\d\.xml|customXml/_rels/item\d\.xml\.rels", re.ASCII),
+    ".xlsx": re.compile(
+        r"\[Content_Types\]\.xml|_rels/\.rels|docProps/(?:app|core|custom)\.xml"
+        r"|xl/(?:workbook|styles|sharedStrings|theme/theme1|worksheets/sheet\d{1,3})\.xml"
+        r"|xl/_rels/workbook\.xml\.rels|xl/worksheets/_rels/sheet\d{1,3}\.xml\.rels", re.ASCII)}
+_ZIP_END = struct.Struct("<4s4H2LH")  # mark, disk, directory's disk, entries here, entries, size, start, comment
+_ZIP_ENTRY = struct.Struct("<4s4x2H4x3L4H6xL")  # mark, flags, method, crc, packed, full, name, extra, comment, disk, at
+_ZIP_HEAD = struct.Struct("<4s2x2H4x3L2H")  # mark, flags, method, crc, packed, full, name, extra
+# readable text among other bytes: UTF-8 and Latin-1 write it alike, UTF-16 with a zero byte beside each character
+_DOC_RUN = re.compile(rb"[\x20-\x7e]{10,}|(?:[\x20-\x7e]\x00){9,}[\x20-\x7e]?")
+_DOC_BLOCK = frozenset(
+    "p br tab cr tc tr row c si rPh div li td th h1 h2 h3 h4 h5 h6 text title script style".split())
+# what can stand between two words or inside one: the text is read both ways. In a page it is every tag but these
+_DOC_SOFT = frozenset("ptab sym drawing pict object fldChar footnoteReference endnoteReference commentReference".split())
+_DOC_INLINE = frozenset("a abbr acronym b bdi bdo big cite code data del dfn em font i ins kbd mark nobr q s samp small "
+                        "span strike strong sub sup time tt u var wbr".split())
+_DOC_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([nrtbfv])|([/\"'\\]))")  # JSON's and a script's
+_DOC_BASE64 = re.compile("base64,([A-Za-z0-9+/=]{16,})")
 _PIC_NARROW = frozenset("abcdefghijklnopqrstuvxyzçğıöşü0123456789 .,:;'!|()/-")
 _STORE_REASONS = ("not_windows", "read_error", "missing", "malformed")
 
@@ -894,42 +922,201 @@ class Pictures:
         return type(sent) is telegram_client.Ok
 
 
-def _office_xml(raw):
-    """The XML of every part of a .docx or .xlsx as one text, or None for a part that cannot be screened."""
-    out, left = [], DOC_UNPACKED
-    with zipfile.ZipFile(io.BytesIO(raw)) as pack:
-        parts = pack.infolist()
-        if len(parts) > DOC_PARTS:
+def _members(raw, named):
+    """Every member of a .docx or .xlsx, unpacked, as {name: bytes}; None unless the file is that and nothing else:
+    members back to back from the first byte, the directory right behind them and then the end, no comment, no extra
+    field, each name once and in the closed list."""
+    mark, disk, first, here, count, size, start, note = _ZIP_END.unpack(raw[-_ZIP_END.size:])
+    if (mark, disk, first, note) != (b"PK\5\6", 0, 0, 0) or here != count or count > DOC_PARTS \
+            or start + size + _ZIP_END.size != len(raw):
+        return None
+    out, at, entry, left = {}, 0, start, DOC_UNPACKED
+    for _ in range(count):
+        mark, flags, how, crc, packed, full, long, extra, note, disk, where = _ZIP_ENTRY.unpack_from(raw, entry)
+        entry += _ZIP_ENTRY.size
+        name = raw[entry:entry + long]
+        entry += long
+        if (mark, flags, extra, note, disk, where) != (b"PK\1\2", 0, 0, 0, 0, at) or full > left \
+                or _ZIP_HEAD.unpack_from(raw, at) != (b"PK\3\4", 0, how, crc, packed, full, long, 0):
             return None
-        for part in parts:
-            if part.filename.endswith((".jpeg", ".png")):
-                continue  # a picture has no text the filter could read
-            if not part.filename.endswith((".xml", ".rels")):
-                return None
-            with pack.open(part) as file:
-                data = file.read(left + 1)
-            left -= len(data)
-            if left < 0:
-                return None
-            out.append(data.decode("utf-8"))
-    text = "\n".join(out)
-    return None if "<!" in text else text  # a comment or CDATA would hide text from the tag patterns
+        at += _ZIP_HEAD.size
+        if raw[at:at + long] != name:
+            return None
+        at += long
+        data, at, name = raw[at:at + packed], at + packed, name.decode("ascii")
+        if name in out or not named.fullmatch(name) or how not in (0, 8):
+            return None
+        if how == 8:
+            undo = zlib.decompressobj(-15)
+            data = undo.decompress(data, full + 1)
+            if not undo.eof or undo.unused_data:
+                return None  # more than it says, or bytes behind the packed ones
+        if len(data) != full or zlib.crc32(data) != crc:
+            return None
+        left -= full
+        out[name] = data
+    return out if (at, entry) == (start, start + size) else None
+
+
+def _runs(data):
+    """The readable text in bytes that are no text, one run a line; the space keeps two of them from being one word."""
+    return " \n".join(run.replace(b"\0", b"").decode("ascii") for run in _DOC_RUN.findall(data))
+
+
+class _Read(list):
+    """What a reader sees, piece by piece; None where two pieces may be one word or two."""
+
+    def append(self, piece):
+        if len(self) >= DOC_TEXT:
+            raise ValueError("too long")  # a small file can unpack to millions of tags
+        if piece is not None or self and self[-1] not in (None, "\n"):
+            super().append(piece)
+
+    def ways(self):
+        return ["".join(piece or "" for piece in self)] \
+            + ["".join("\n" if piece is None else piece for piece in self)] * (None in self)
+
+
+def _xml_read(text):
+    """The text of one office part as its reader sees it: the runs of a paragraph joined. What is no shown text (a
+    deleted word, a field's code, a number) is read on its own, so that it is not glued to the text around it."""
+    shown, aside, last, was = _Read(), _Read(), [""], [""]
+
+    def edge(tag):
+        if tag in _DOC_BLOCK:
+            shown.append("\n")
+            aside.append("\n")
+        elif tag in _DOC_SOFT:
+            shown.append(None)
+
+    def start(tag, _attrs):
+        last[0] = tag.rpartition(":")[2]
+        edge(last[0])
+        if last[0] == "noBreakHyphen":
+            shown.append("-")
+
+    def end(tag):
+        last[0] = ""
+        edge(tag.rpartition(":")[2])
+
+    def data(got):
+        if last[0] == "t":
+            shown.append(got)
+        elif got.isspace():
+            return  # the line ends between two elements are not text
+        else:
+            if was[0] != last[0]:
+                aside.append("\n")
+            aside.append(got)
+            shown.append(None)
+        was[0] = last[0]
+    parser = expat.ParserCreate()  # raises on anything that is not well formed: not sent
+    parser.buffer_text = True
+    parser.StartElementHandler, parser.EndElementHandler, parser.CharacterDataHandler = start, end, data
+    parser.Parse(text, True)
+    return shown.ways() + aside.ways()
+
+
+class _Page(HTMLParser):
+    """The text of a page as its reader sees it: tags and comments dropped, blocks on lines of their own."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.line = _Read(), None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("text", "tspan"):  # a picture's text: another height is another line
+            at = dict(attrs)
+            line, step = at.get("y", self.line), at.get("dy") or "0"
+            if tag == "text" or line != self.line or not re.fullmatch(r"[-+]?[0.]+[a-z%]*", step):
+                self.out.append("\n")
+            elif "x" in at:
+                self.out.append(None)
+            self.line = line
+        else:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if tag in _DOC_BLOCK:
+            self.out.append("\n")
+        elif tag not in _DOC_INLINE and tag != "tspan":
+            self.out.append(None)
+
+    def handle_data(self, data):
+        self.out.append(data)
+
+    def unknown_decl(self, data):
+        self.out.append(data.removeprefix("CDATA["))  # shown in an .svg
+
+
+def _loose(text):
+    """text with the escapes of a web address and of a script resolved."""
+    def one(got):
+        code = got[1] or got[2]
+        return chr(int(code, 16)) if code else " " if got[3] else got[4]
+    text = _DOC_ESCAPE.sub(one, urllib.parse.unquote(text))
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")  # an emoji is two escapes
+
+
+def _decoded(lines):
+    """The lines that say something else once character references, and then escapes too, are resolved."""
+    plain = [html.unescape(line) for line in lines if "&" in line]
+    loose = [_loose(html.unescape(line)) for line in lines if "%" in line or "\\" in line]
+    return [" \n".join(form) for form in (plain, loose) if form]
 
 
 def _doc_text(name, raw):
-    """Everything a reader of the file can see, for the filter; None when that cannot be told."""
-    if name.endswith((".csv", ".md")):
-        return raw.decode("utf-8-sig")
-    office = name.endswith((".docx", ".xlsx"))
-    text = _office_xml(raw) if office else raw.decode("utf-8-sig")
-    if text is None:
+    """([the file as a reader sees it], [the same raw and decoded]) for the filter, or None for a file that is not in
+    the form its kind has. Raises for one that cannot be read at all."""
+    named = _DOC_MEMBERS.get(name[-5:])
+    if named is None:
+        text = raw.decode("utf-8-sig")
+        if len(text) > DOC_TEXT:
+            return None  # before it is parsed
+        reads, looks = [text], []
+        if name.endswith((".html", ".svg")):
+            page = _Page()
+            page.feed(text + "\n")
+            if page.rawdata:
+                return None  # a tag, comment or script without an end: what a reader sees cannot be told
+            reads, looks = page.out.ways(), [text]
+        for inner in _DOC_BASE64.findall(text):  # a picture inside the page; an .svg one is text
+            inner = _runs(base64.b64decode(inner[:len(inner) // 4 * 4]))
+            looks += [inner, *_decoded([inner])]
+        return reads, looks + [form for form in _decoded([text]) if form != text]
+    parts = _members(raw, named)
+    if parts is None:
         return None
-    values = dict.fromkeys(html.unescape(one or two) for one, two in _DOC_VALUE.findall(text))
-    values.pop(_DOC_FONT, None)  # this exact value only
-    # " \n" below: the filter also reads the text without line ends, and two values are never one word
-    # tags dropped joins a word cut over several runs; tags as line ends keeps separate words apart
-    views = (_DOC_TAG.sub("", _DOC_BLOCK.sub("\n", text)), _DOC_TAG.sub("\n", text))
-    return "\n".join(([] if office else [text]) + [html.unescape(view) for view in views] + [" \n".join(values)])
+    reads, looks = [], [_runs(raw)]
+    for part, data in parts.items():
+        if part.endswith(".jpeg"):
+            if not data.startswith(b"\xff\xd8\xff"):
+                return None
+            looks += (_runs(data), *_decoded([_runs(data)]))  # a picture's own notes are XML
+            continue
+        text = data.decode("utf-8")
+        if "<!" in text:
+            return None  # no producer writes a comment, CDATA or DOCTYPE
+        reads += _xml_read(text)
+        # every character but the angle brackets stays; as line ends they keep a tag and a text two words
+        bits, size = {}, 0  # each once: a sheet repeats its tags for every cell
+        for bit in re.finditer("[^<>]+", text):
+            if bit[0] not in bits:
+                bits[bit[0]] = None
+                size += len(bit[0])
+                if size > DOC_TEXT:
+                    return None
+        looks += (form.replace(f'="{_DOC_FONT}"', '=""') for form in (" \n".join(bits), *_decoded(bits)))
+    return ["\n".join(reads)], looks
+
+
+def _doc_pieces(text):
+    """text in pieces that overlap, so that a key across a cut is whole in one of them."""
+    at = 0
+    while len(text) - at > DOC_PIECE:
+        yield text[at:at + DOC_PIECE].rstrip()  # a word at the cut is no word at a line's end
+        at += DOC_PIECE - DOC_KEY
+    yield text[at:]
 
 
 class Documents:
@@ -970,8 +1157,11 @@ class Documents:
         return raw if 0 < len(raw) <= cap else None
 
     def _clean(self, name, raw):
-        text = _doc_text(name, raw)
-        return text is not None and len(text) <= DOC_TEXT and self._redact(text).flagged is False
+        got = _doc_text(name, raw)
+        if got is None or max(sum(map(len, form)) for form in got) > DOC_TEXT:
+            return False
+        looks = [*got[0], *(piece for look in got[1] for piece in _doc_pieces(look))]
+        return all(self._redact(look).flagged is False for look in looks)
 
     def _send(self, name, raw, chat_id):
         handle, path = tempfile.mkstemp(prefix="tgdoc-", suffix=Path(name).suffix, dir=self._store)

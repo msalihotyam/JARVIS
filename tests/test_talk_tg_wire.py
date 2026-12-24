@@ -1,14 +1,18 @@
 """TGWIRE1C: talk_tg_wire builds the phone pieces only behind K24; fake client and fake store reader only."""
+import base64
 import dataclasses
 import io
 import os
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 import zipfile
+import zlib
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
@@ -850,6 +854,24 @@ def docx(body="<w:p><w:r><w:t>Aylık ra</w:t></w:r><w:r><w:t>por</w:t></w:r></w:
     return pack({**parts, **more})
 
 
+def reform(raw, note=b"", more=b"", front=b"", gap=b"", behind=b""):
+    """The same container with a member's note, a member's extra field, or bytes before, between or behind; every
+    offset is right, so an ordinary reader opens it."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as file:
+        infos = file.infolist()
+        bodies = [file.read(info) for info in infos]
+    new = io.BytesIO(front)
+    new.seek(0, 2)
+    with zipfile.ZipFile(new, "a", zipfile.ZIP_DEFLATED) as file:
+        for info, body in zip(infos, bodies):
+            info.comment, info.extra = note, more
+            file.writestr(info, body)
+            if gap:
+                file.fp.write(gap)
+                file.start_dir = file.fp.tell()
+    return new.getvalue() + behind
+
+
 class DocumentsTest(unittest.TestCase):
     """TGDOC1: the documents port over the output folder and sendDocument; every doubt is False and no upload."""
 
@@ -949,11 +971,11 @@ class DocumentsTest(unittest.TestCase):
         one = "<a>x</a>"
         for name, raw in (("a.md", b"\xff\xfea\x00"), ("a.html", b"\xe7"), ("a.docx", b"not a zip"),
                           ("b.docx", docx(**{"word/vba.bin": b"x"})), ("c.docx", docx("<!-- x -->")),
-                          ("d.docx", docx("<![CDATA[x]]>")), ("e.docx", docx(**{"word/x.xml": b"\xe7"})),
+                          ("d.docx", docx("<![CDATA[x]]>")), ("e.docx", docx(**{"word/styles.xml": b"\xe7"})),
                           ("f.docx", docx()[:-30])):
             self.assertIs(self.sent(name, raw), False, name)
         self.assertEqual(self.client.got, [])
-        whole = {"a.xml": one, "b.xml": one}
+        whole = {"xl/workbook.xml": one, "xl/styles.xml": one}
         with mock.patch.multiple(talk_tg_wire, DOC_PARTS=2, DOC_UNPACKED=16):
             self.assertIs(self.sent("a.xlsx", pack(whole)), True)
         for cap in ({"DOC_PARTS": 1}, {"DOC_UNPACKED": 15}):
@@ -961,6 +983,10 @@ class DocumentsTest(unittest.TestCase):
                 self.assertIs(self.sent("a.xlsx", pack(whole)), False, cap)
         with mock.patch.object(talk_tg_wire, "DOC_TEXT", 4):
             self.assertEqual((self.sent("a.md", b"12345"), self.sent("a.md", b"1234")), (False, True))
+            self.assertIs(self.sent("a.docx", docx()), False)
+            with mock.patch.object(talk_tg_wire, "_Page", side_effect=AssertionError("parsed")) as page:
+                self.assertIs(self.sent("a.html", b"<b>12"), False)
+            page.assert_not_called()  # refused before it is parsed
         self.assertEqual((talk_tg_wire.DOC_PARTS, talk_tg_wire.DOC_UNPACKED, talk_tg_wire.DOC_TEXT),
                          (1000, 32 * 2**20, 4 * 2**20))
 
@@ -1069,6 +1095,225 @@ class DocumentsTest(unittest.TestCase):
     def test_a_text_file_with_a_web_address_is_sent(self):
         for name in ("a.md", "a.csv", "a.html", "a.svg"):
             self.assertIs(self.sent(name, "<p>Kaynak: https://example.com/a?b=1 çğış</p>".encode()), True, name)
+
+    def held(self, *files):
+        for what, name, raw in files:
+            self.assertIs(self.sent(name, raw), False, what)
+        self.assertEqual(self.client.got, [])
+
+    def test_neg_a_container_with_anything_besides_its_members_is_held_back(self):
+        key, good, extra = KEY.encode(), docx(), struct.pack("<2H", 0x7075, len(KEY)) + KEY.encode()
+        noted = io.BytesIO(good)
+        with zipfile.ZipFile(noted, "a") as file:
+            file.comment = key
+        forms = {"comment": noted.getvalue(), "front, offsets off": key + good, "front": reform(good, front=key),
+                 "between": reform(good, gap=key), "behind": good + key, "member note": reform(good, note=key),
+                 "member extra": reform(good, more=extra)}
+        for what, raw in forms.items():
+            with self.subTest(what), zipfile.ZipFile(io.BytesIO(raw)) as file:
+                self.assertIsNone(file.testzip())  # an ordinary reader opens it
+        self.assertIs(self.sent("ok.docx", reform(good)), True)
+        self.client.got.clear()
+        self.held(*((what, "a.docx", raw) for what, raw in forms.items()))
+        # the form decides, not the key: the same places with harmless bytes
+        self.held(("front", "a.docx", reform(good, front=b"x")), ("between", "a.docx", reform(good, gap=b"x")),
+                  ("behind", "a.docx", good + b"x"), ("note", "a.docx", reform(good, note=b"x")),
+                  ("extra", "a.docx", reform(good, more=b"\x75\x70\1\0x")),
+                  ("comment", "a.docx", good[:-2] + b"\1\0x"), ("comment cut", "a.docx", good[:-2] + b"\1\0"),
+                  ("before the end", "a.docx", good[:-22] + b"x" + good[-22:]))
+
+    def test_neg_a_member_that_is_not_in_the_closed_list_is_held_back(self):
+        for name in (f"word/{KEY}.xml", "word/media/a.png", "word/media/image1.jpeg", "word/x.xml", "notes.txt",
+                     "word/", "Word/styles.xml", "word/styles.xml ", "word/styles.xml\n", "../word/styles.xml",
+                     "word/header123.xml", "word/header\u0661.xml", "xl/workbook.xml", "word/embeddings/a.xlsx"):
+            self.held((ascii(name), "a.docx", docx(**{name: "<a>x</a>"})))
+        sheet = {"xl/worksheets/sheet1.xml": "<c><v>1</v></c>"}
+        self.held(("docx part", "a.xlsx", pack({**sheet, "word/document.xml": "<a>x</a>"})),
+                  ("picture", "a.xlsx", pack({**sheet, "xl/media/image1.png": KEY})))
+
+    def test_neg_two_members_of_one_name_are_held_back(self):
+        raw = io.BytesIO(docx())
+        with zipfile.ZipFile(raw, "a") as file, self.assertWarns(UserWarning):
+            file.writestr("word/document.xml", "<a>x</a>")
+        self.held(("twice", "a.docx", raw.getvalue()))
+
+    def test_neg_a_member_that_is_not_what_the_directory_says_is_held_back(self):
+        body = b"<a>x</a>"
+        raw = pack({"xl/workbook.xml": body})
+        packed = zlib.compressobj(9, zlib.DEFLATED, -15)
+        packed = packed.compress(body) + packed.flush()
+        head, name = struct.Struct("<4s5H3L2H"), b"xl/workbook.xml"
+
+        def made(data=packed, full=len(body), crc=zlib.crc32(body), how=8, flags=0, local=name, count=1, where=0,
+                 listed=0):
+            one = head.pack(b"PK\3\4", 20, flags, how, 0, 33, crc, len(data), full, len(name), 0) + local + data
+            two = struct.pack("<4s6H3L5H2L", b"PK\1\2", 20, 20, flags or listed, how, 0, 33, crc, len(data), full,
+                              len(name), 0, 0, 0, 0, 0, where) + name
+            return one + two + struct.pack("<4s4H2LH", b"PK\5\6", 0, 0, count, count, len(two), len(one), 0)
+        for good in (raw, made(), made(data=body, how=0)):
+            self.assertIs(self.sent("a.xlsx", good), True)
+        self.client.got.clear()
+        self.held(*(("%r" % kw, "a.xlsx", made(**kw)) for kw in (
+            {"data": packed + KEY.encode()}, {"data": packed + b"x"}, {"where": 1},
+            {"full": 7}, {"full": 9}, {"crc": 1}, {"how": 12}, {"flags": 1}, {"listed": 1},
+            {"flags": 8}, {"flags": 0x800}, {"local": b"xl/" + b"A" * 12}, {"count": 0}, {"count": 2},
+            {"data": packed[:-1]}, {"data": body + b"x", "how": 0})))
+
+    def test_neg_a_picture_is_a_picture_and_is_looked_through(self):
+        jpeg, code = b"\xff\xd8\xff\xe1", "".join(f"&#x{ord(c):x};" for c in KEY)
+        for what, data in (("text", KEY.encode()), ("no signature", b"x"), ("png", b"\x89PNG\r\n\x1a\n"),
+                           ("utf-8", jpeg + KEY.encode()), ("utf-16le", jpeg + KEY.encode("utf-16le")),
+                           ("utf-16be", jpeg + KEY.encode("utf-16be")), ("references", jpeg + code.encode())):
+            self.held((what, "a.docx", docx(**{"docProps/thumbnail.jpeg": data})))
+        noise = jpeg + bytes(range(256)) * 200
+        self.assertIs(self.sent("a.docx", docx(**{"docProps/thumbnail.jpeg": noise})), True)
+
+    def test_neg_a_page_is_read_as_a_reader_sees_it(self):
+        one, two = KEY[:9], KEY[9:]
+        code = "".join(f"&#{ord(c)};" for c in KEY)
+        for what, body in (("tag with >", f"<p>{one}<b title='>'>{two}</b></p>"),
+                           ("comment with >", f"<p>{one}<!-- a > b -->{two}</p>"),
+                           ("unquoted references", f"<a title={code}>x</a>"), ("wbr", f"<p>{one}<wbr>{two}</p>"),
+                           ("references in a comment", f"<!-- {code} --><p>x</p>"),
+                           ("a tag over lines", f"<p>{one}<b\n title='x'\n>{two}</b></p>"),
+                           ("script", f"<script>var a = '{KEY}'</script>")):
+            self.held((what, "a.html", body.encode()))
+        self.held(("svg", "a.svg", f"<svg><text>{one}<tspan dx='1'>{two}</tspan></text></svg>".encode()),
+                  ("svg cdata", "a.svg", f"<svg><text>{one}<![CDATA[{two}]]></text></svg>".encode()),
+                  ("md references", "a.md", code.encode()), ("csv references", "a.csv", code.encode()))
+
+    def test_neg_a_page_without_an_end_is_held_back(self):
+        for body in ("<p>x</p><b title='", "<p>x</p><!-- a", "<p>x</p><b", "<p>x</p></b", "<p>x</p><![CDATA[ a"):
+            self.held((body, "a.html", body.encode()), (body, "a.svg", body.encode()))
+
+    def test_neg_an_office_text_is_read_as_a_reader_sees_it(self):
+        one, two = KEY[:9], KEY[9:]
+        run, code = "<w:r>\n  <w:t>%s</w:t>\n </w:r>", "".join(f"&#{ord(c)};" for c in KEY)
+        self.held(("runs over lines", "a.docx", docx(f"<w:p>\n {run % one}\n {run % two}\n</w:p>")),
+                  ("a tag with >", "a.docx", docx(f'<w:p>{run % one}<w:x w:a=">"/>{run % two}</w:p>')),
+                  ("hyphen element", "a.docx", docx("<w:p><w:r><w:t>sk</w:t><w:noBreakHyphen/><w:t>%s</w:t></w:r></w:p>"
+                                                    % KEY[3:])),
+                  ("instruction", "a.docx", docx(f"<?x {KEY}?>")),
+                  ("attribute references", "a.docx", docx(f'<w:p w:a="{code}"/>')),
+                  ("not well formed", "a.docx", docx("<w:p>")))
+
+    def test_neg_what_stands_before_a_key_in_two_runs_is_not_glued_to_it(self):
+        def run(text):
+            return f"<w:r><w:t>{text}</w:t></w:r>"
+        runs = run(KEY[:7]) + run(KEY[7:])
+        anchor = ('<w:r><w:drawing><wp:anchor xmlns:wp="u"><wp:positionV><wp:posOffset>0</wp:posOffset></wp:positionV>'
+                  "</wp:anchor></w:drawing></w:r>")
+        for what, body in (
+                ("deleted", f"<w:del><w:r><w:delText>eski</w:delText></w:r></w:del><w:ins>{runs}</w:ins>"),
+                ("field", f"<w:r><w:instrText>PAGE</w:instrText></w:r>{runs}"),
+                ("drawing", anchor + runs), ("drawing after a word", run("Anahtar") + anchor + runs),
+                ("tab", run("Anahtar") + "<w:r><w:ptab/></w:r>" + runs),
+                ("symbol", run("Anahtar") + '<w:r><w:sym w:font="Wingdings" w:char="F0E0"/></w:r>' + runs),
+                ("deleted in two", f"<w:del><w:r><w:delText>{KEY[:7]}</w:delText></w:r><w:r><w:delText>{KEY[7:]}"
+                                   "</w:delText></w:r></w:del>"),
+                ("a deleted word between", run("Anahtar") + "<w:r><w:delText>eski</w:delText></w:r>" + runs),
+                ("a number before the deleted", anchor + f"<w:r><w:delText>{KEY[:7]}</w:delText></w:r><w:r>"
+                                                         f"<w:delText>{KEY[7:]}</w:delText></w:r>"),
+                ("drawing inside", run(KEY[:7]) + anchor + run(KEY[7:]))):
+            self.held((what, "a.docx", docx(f"<w:p>{body}</w:p>")))
+
+    def test_neg_what_stands_before_a_key_in_a_page_is_not_glued_to_it(self):
+        spans = f"<span>{KEY[:7]}</span><span>{KEY[7:]}</span>"
+        for one, two in (("dt", "dd"), ("figcaption", "pre"), ("section", "section"), ("header", "blockquote"),
+                         ("caption", "article"), ("summary", "code"), ("option", "option"), ("button", "button"),
+                         ("label", "label"), ("x-a", "x-b")):
+            self.held((one, "a.html", f"<{one}>Anahtar</{one}><{two}>{spans}</{two}>".encode()))
+        self.held(("hr", "a.html", f"Anahtar<hr>{spans}".encode()),
+                  ("img", "a.html", f"<b>Anahtar</b><img src=a.png>{spans}".encode()),
+                  ("img inside", "a.html", f"<p>{KEY[:7]}<img src=a.png>{KEY[7:]}</p>".encode()))
+        letters = "".join(f"<tspan>{c}</tspan>" for c in KEY)
+        for what, body in (("dy", f"<tspan x='0' dy='0'>Anahtar</tspan><tspan x='0' dy='14'>{KEY[:7]}</tspan>"
+                                  f"<tspan>{KEY[7:]}</tspan>"),
+                           ("y", f"<tspan x='0' y='0'>Anahtar</tspan><tspan x='0' y='14'>{KEY[:7]}</tspan>"
+                                 f"<tspan>{KEY[7:]}</tspan>"),
+                           ("x", f"<tspan x='0'>Anahtar</tspan><tspan x='90'>{KEY[:7]}</tspan><tspan>{KEY[7:]}</tspan>"),
+                           ("dy alone", f"Anahtar<tspan dy='14'>{KEY[:7]}</tspan><tspan>{KEY[7:]}</tspan>"),
+                           ("y alone", f"Anahtar<tspan y='14'>{KEY[:7]}</tspan><tspan>{KEY[7:]}</tspan>"),
+                           ("letters", f"<tspan x='0'>Anahtar</tspan><tspan x='0' dy='1.2em'></tspan>{letters}")):
+            self.held((what, "a.svg", f"<svg><text>{body}</text></svg>".encode()))
+
+    def test_neg_a_key_behind_an_escape_or_in_an_inner_picture_is_seen(self):
+        link, short = f"mailto:a@b.co?body=Anahtar%20{KEY}", "mailto:a@b.co?body=x%20AKIAIOSFODNN7EXAMPLE"
+        inner = f"<svg><text>{KEY}</text></svg>"
+        code = base64.b64encode("".join(f"&#{ord(c)};" for c in KEY).encode()).decode()
+        whole, percent = base64.b64encode(inner.encode()).decode(), urllib.parse.quote(inner)
+        rels = {"word/_rels/document.xml.rels": f'<a Target="{link}"/>'}
+        self.held(("link", "a.html", f"<a href='{link}'>x</a>".encode()), ("md link", "a.md", f"[x]({link})".encode()),
+                  ("short", "a.html", f"<a href='{short}'>x</a>".encode()), ("rels", "a.docx", docx(**rels)),
+                  ("percent", "a.html", f"<img src='data:image/svg+xml,{percent}'>".encode()),
+                  ("base64", "a.html", f"<img src='data:image/svg+xml;base64,{whole}'>".encode()),
+                  ("base64 references", "a.html", f"<img src='data:image/svg+xml;base64,{code}'>".encode()),
+                  ("base64 md", "a.md", f"![x](data:image/svg+xml;base64,{whole})".encode()))
+        for mark in ("\\n", "\\t", "\\u003e", "\\x3e", '\\"'):
+            self.held((mark, "a.html", ('<script>var d = {"n": "Anahtar%s%s"};</script>' % (mark, KEY)).encode()),
+                      (mark, "b.html", ("<script>var d = 'x%sAKIAIOSFODNN7EXAMPLE';</script>" % mark).encode()))
+
+    def test_neg_a_file_of_nothing_but_tags_is_given_up_early(self):
+        for tags in ("<p>" * 60 + "</p>" * 60, "<a>" + "<p/>" * 60 + "</a>"):
+            with mock.patch.object(talk_tg_wire, "DOC_TEXT", 100), self.assertRaisesRegex(ValueError, "too long"):
+                talk_tg_wire._xml_read(tags)
+        many = "<a>" + "".join(f"<b{n}/>" for n in range(60)) + "</a>"
+        with mock.patch.object(talk_tg_wire, "DOC_TEXT", 100), \
+                mock.patch.object(talk_tg_wire, "_decoded", side_effect=AssertionError("went on")) as later:
+            self.assertIsNone(talk_tg_wire._doc_text("a.xlsx", pack({"xl/workbook.xml": many})))
+        later.assert_not_called()
+        # no part is over the cap, all of them together are
+        parts = {f"xl/worksheets/sheet{n}.xml": f"<c><v>{'x' * 300}</v></c>" for n in (1, 2)}
+        look = mock.Mock(return_value=NS(flagged=False))
+        with mock.patch.object(talk_tg_wire, "DOC_TEXT", 500):
+            self.assertIs(self.sent("a.xlsx", pack(parts), redact=look), False)
+            del parts["xl/worksheets/sheet2.xml"]
+            self.assertIs(self.sent("a.xlsx", pack(parts), redact=look), True)
+
+    def test_a_key_across_the_border_of_two_pieces_is_seen(self):
+        with mock.patch.multiple(talk_tg_wire, DOC_PIECE=200, DOC_KEY=80):
+            for at in range(100, 260, 7):
+                self.held((at, "a.html", (" " * at + f"<!--{KEY}-->" + " " * 300).encode()))
+        self.assertGreater(talk_tg_wire.DOC_PIECE, 2 * talk_tg_wire.DOC_KEY)
+        text = "".join(chr(97 + n % 26) for n in range(1000))
+        with mock.patch.multiple(talk_tg_wire, DOC_PIECE=200, DOC_KEY=80):
+            pieces = list(talk_tg_wire._doc_pieces(text))
+        self.assertEqual(pieces[0] + "".join(piece[80:] for piece in pieces[1:]), text)
+
+    def test_every_member_is_shown_to_the_filter_raw_decoded_and_as_read(self):
+        seen = []
+
+        def look(text):
+            seen.append(text)
+            return NS(flagged=False)
+        raw = docx("<w:p><w:r><w:t>a&#98;</w:t></w:r><w:r><w:t>c</w:t></w:r></w:p>",
+                   **{"docProps/app.xml": "<x y='q&#49;'/>", "docProps/thumbnail.jpeg": b"\xff\xd8\xff picture &#50;0"})
+        self.assertIs(self.sent("a.docx", raw, redact=look), True)
+        self.assertIn("\nabc\n", seen[0])
+        for part in ("a&#98;", "ab", "x y='q&#49;'/", "x y='q1'/", " picture &#50;0", " picture 20", "docProps/thumbnail.jpeg"):
+            self.assertTrue(any(part in text for text in seen[1:]), part)
+
+    def test_clean_files_of_every_kind_are_sent(self):
+        page = ("<!doctype html><html><head><meta charset='utf-8'><style>p > b {color: red}</style></head><body>"
+                "<h1>Aylık rapor</h1><!-- giriş --><p>Token sayısı &amp; tutar<br>12 &lt; 15</p></body></html>\n")
+        words = "<w:p><w:r><w:t>Satış &amp; gider arttı: 12 &lt; 15</w:t></w:r></w:p>"
+        settings = '<w:settings><w:zoom w:percent="100"/></w:settings>'
+        for name, raw in (("a.html", page.encode()), ("a.md", "# Başlık\n\n* a < b\n<!-- not\n".encode()),
+                          ("a.svg", b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><text>a</text></svg>'),
+                          ("a.docx", docx(words, **{"word/settings.xml": settings, "word/header1.xml": "<w:hdr/>"}))):
+            self.assertIs(self.sent(name, raw), True, name)
+
+    def test_clean_files_with_escapes_fields_and_pictures_are_sent(self):
+        page = ("<p>Tutar %20 arttı</p><a href='https://example.com/a%20b?c=%C5%9F'>x</a><hr><dl><dt>Ad</dt><dd>Ali</dd></dl>"
+                '<script>var d = {"n": "Sat\\u0131\\u015f\\n12", "e": "\\ud83d\\ude00", "p": "C:\\\\yol"};</script>')
+        chart = ("<svg><text x='1' y='2'>Ocak</text><text><tspan x='0' dy='0'>bir</tspan><tspan x='0' dy='14'>iki</tspan>"
+                 "</text></svg>")
+        body = ("<w:p><w:r><w:t>Sayfa </w:t></w:r><w:r><w:instrText>PAGE</w:instrText></w:r><w:r><w:t>1</w:t></w:r><w:r>"
+                "<w:ptab/><w:t>Ek</w:t></w:r><w:del><w:r><w:delText>eski</w:delText></w:r></w:del></w:p>")
+        inner = f"<img src='data:image/svg+xml;base64,{base64.b64encode(chart.encode()).decode()}'>"
+        for name, raw in (("a.html", page.encode()), ("b.html", inner.encode()), ("a.svg", chart.encode()),
+                          ("a.docx", docx(body)), ("a.md", "%100 arttı, C:\\yeni\\u12 \\ud83d".encode())):
+            self.assertIs(self.sent(name, raw), True, name)
 
 
 if __name__ == "__main__":
