@@ -52,6 +52,18 @@ def marks(*records):
     return card_grant_store._marks([lines(record) for record in records])[1:]
 
 
+def two_cut_slots(m, n):
+    """Every slot one or two cut writes leave when mark n is whole in the other slot and line n + 1 landed."""
+    return {m[n + 1][:last] + (m[n][:first] + old[first:])[last:]
+            for old in (b"", b"\0" * 74, m[n - 1] if n > 1 else b"") for first in range(75) for last in range(75)}
+
+
+def torn_before(slot, m):
+    """What _torn said before PK3CARD1 (cd5f1d2): one cut, over nothing, NULs or a mark."""
+    k = max(len(os.path.commonprefix([slot, mark])) for mark in m)
+    return not slot[k:].strip(b"\0") or any(slot[k:] == mark[k:] for mark in m)
+
+
 def link_folder(target, link):
     """A link to a folder that needs no extra rights."""
     if os.name == "nt":
@@ -708,6 +720,115 @@ class TornMarkTest(_Base):
         self.path = self.root / "nuls.jsonl"
         self.locked(two, three[:20] + two[20:40] + b"\0" * 34)
         self.assertEqual(self.states(), ["issued"] * 3)
+
+    def test_count_rewritten_downward_with_lost_line_refused(self):
+        one, two, three = marks(*self.RECORDS)
+        for digit in (b"0", b"1"):
+            slot = three[:7] + digit + two[8:40] + one[40:]
+            for slots in ((two, slot), (slot, two)):
+                with self.subTest(digit=digit, first=slots[0][:12]):
+                    self.locked(*slots)
+                    self.path.write_bytes(lines(*self.RECORDS[:2]))
+                    self.refuses("corrupt_log")
+
+    def test_whole_newer_mark_with_a_changed_digit_refused(self):
+        m = card_grant_store._marks([lines(r) for r in self.RECORDS])
+        legal, tried = two_cut_slots(m, 2), 0
+        for i in range(73):
+            slot = m[3][:i] + m[2][i:i + 1] + m[3][i + 1:]
+            if slot in legal or torn_before(slot, m):  # whole, or a count that reads as start of 2, end of 3
+                continue
+            tried += 1
+            for slots in ((m[2], slot), (slot, m[2])):
+                with self.subTest(changed=i, first=slots[0][:12]):
+                    self.locked(*slots)
+                    self.refuses("corrupt_log")
+        self.assertGreater(tried, 50)
+
+    def test_two_cuts_a_line_too_far_or_over_the_empty_mark_refused(self):
+        one, _, three = marks(*self.RECORDS)
+        empty = card_grant_store._mark([])
+        for name, slots, left in (("mark of line 3 over mark 1", (one, three[:20] + one[20:40]), 3),
+                                  ("a piece of the empty mark", (empty, one[:20] + empty[20:40]), 1)):
+            with self.subTest(slots=name):
+                self.locked(*slots)
+                self.path.write_bytes(lines(*self.RECORDS[:left]))
+                self.refuses("corrupt_log")
+
+    def test_swapped_last_line_that_reads_as_two_cuts_is_accepted(self):
+        """Pinned, not wanted: the slot is byte for byte what two cuts leave for the line that is there now."""
+        first = self.RECORDS[:2]
+        two = marks(*first)[-1]
+        # the lost line's mark has its first hash digit in common with mark 2, the new line's mark has not
+        lost = next(r for r in map(issued, range(3, 250)) if marks(*first, r)[-1][9] == two[9])
+        new = next(r for r in map(issued, range(3, 250)) if marks(*first, r)[-1][9] != two[9])
+        slot = marks(*first, lost)[-1][:10] + two[10:40] + marks(*first)[0][40:]
+        self.assertIn(slot, two_cut_slots(card_grant_store._marks([lines(r) for r in (*first, new)]), 2))
+        for slots in ((two, slot), (slot, two)):
+            with self.subTest(first=slots[0][:12]):
+                self.locked(*slots)
+                self.path.write_bytes(lines(*first, new))
+                self.assertEqual(self.states(), ["issued"] * 3)
+
+
+class TornTableTest(_Base):
+    """PK3CARD1FIX: past what was accepted before PK3CARD1 there are only pure cuts with every ledger line there."""
+
+    COUNTS = (1, 2, 8, 9, 10, 99, 100)  # of the whole mark in the other slot
+    CUTS = (0, 1, 6, 7, 8, 9, 40, 73, 74)
+
+    def marks_to(self, n):
+        return card_grant_store._marks([lines(issued(i)) for i in range(1, n + 1)])
+
+    def test_every_state_of_this_file_and_every_pure_cut(self):
+        real, seen = card_grant_store._torn, []
+
+        def spy(slot, m, newest):
+            seen.append((slot, tuple(m), newest))
+            return real(slot, m, newest)
+
+        load_tests = unittest.defaultTestLoader.loadTestsFromTestCase
+        with mock.patch.object(card_grant_store, "_torn", spy):
+            for case in (MarkTest, TornMarkTest, WriterTest):
+                load_tests(case).run(unittest.TestResult())
+        self.assertGreater(len(set(seen)), 100)
+        for slot, m, newest in set(seen):
+            with self.subTest(slot=slot[:12], lines=len(m) - 1):
+                got, n = real(slot, m, newest), m.index(newest)
+                if got != torn_before(slot, m):
+                    self.assertTrue(got and n == len(m) - 2 and slot in two_cut_slots(m, n))
+        for n in self.COUNTS:
+            m = self.marks_to(n + 1)
+            for slot in two_cut_slots(m, n):
+                self.assertTrue(real(slot, m, m[n]), (n, slot[:12]))
+                if real(slot, m[:-1], m[n]) != torn_before(slot, m[:-1]):  # the last line is lost
+                    self.fail(f"lost line {n + 1}: {slot[:12]}")
+
+    def test_pure_cuts_load_in_both_slot_orders(self):
+        for n in self.COUNTS:
+            m, whole = self.marks_to(n + 1), lines(*map(issued, range(1, n + 2)))
+            for old in (b"\0" * 74, m[n - 1])[:n]:
+                for first, last in itertools.product(self.CUTS, (0, 7, 8, 9, 20, 74)):
+                    slot = m[n + 1][:last] + (m[n][:first] + old[first:])[last:]
+                    for slots in ((m[n], slot), (slot, m[n])):
+                        with self.subTest(n=n, first=first, last=last, order=slots[0] == slot):
+                            self.path.write_bytes(whole)
+                            self.lock.write_bytes(b"".join(slots))
+                            restart()
+                            self.assertEqual(len(self.states()), n + 1)
+
+    def test_one_changed_byte_adds_no_state(self):
+        for n in (1, 2, 9):
+            m = self.marks_to(n + 1)
+            legal = two_cut_slots(m, n)
+            starts = {m[n + 1][:last] + (m[n][:first] + m[n - 1][first:])[last:]
+                      for first, last in itertools.product(self.CUTS, repeat=2)}
+            for slot, i in itertools.product(starts, range(74)):
+                for byte in {mark[i] for mark in m} | {0, 120}:
+                    bad = slot[:i] + bytes([byte]) + slot[i + 1:]
+                    for left in (m, m[:-1]):  # every line there, the last one lost
+                        if card_grant_store._torn(bad, left, m[n]) != torn_before(bad, left):
+                            self.assertTrue(left is m and bad in legal, (n, i, byte, len(left), slot[:12]))
 
 
 CHILD = """

@@ -241,11 +241,17 @@ def _mark(lines):
 
 
 def _torn(slot, marks, newest):
-    """True for what cut writes leave: the start of one of these marks, then nothing, NULs or the mark before it.
-    A piece of the newest whole mark may stand between: a write of that mark was cut here, then the write after it."""
+    """True for what cut writes leave: the start of one of these marks, then nothing, NULs or the end of one of them.
+    Two cuts: the start of the last mark, a piece of newest, then nothing, NULs or the end of the mark before newest.
+    A last line swapped for one whose mark starts the same passes: the bytes equal such a legal two-cut state."""
     k = max(len(os.path.commonprefix([slot, mark])) for mark in marks)
+    if not slot[k:].strip(b"\0") or any(slot[k:] == mark[k:] for mark in marks):
+        return True
+    if len(marks) < 3 or newest != marks[-2]:  # the mark of no line is never written
+        return False
+    k = len(os.path.commonprefix([slot, marks[-1]]))
     k += len(os.path.commonprefix([slot[k:], newest[k:]]))
-    return not slot[k:].strip(b"\0") or any(slot[k:] == mark[k:] for mark in marks)
+    return not slot[k:].strip(b"\0") or any(slot[k:] == mark[k:] for mark in marks[1:-2][-1:])
 
 
 def _save(path, fd, mark, at):
