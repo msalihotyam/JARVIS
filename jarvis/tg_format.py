@@ -149,7 +149,7 @@ def _width(text):
             continue
         elif _WIDE.match(ch) and not _NARROW.match(ch):
             total, last = total + 2, 2
-        elif ch.isprintable() or _SPACE.match(ch):
+        elif ch.isprintable() or _SPACE.match(ch) or _NARROW.match(ch):  # an older Python does not know every sign
             total, last = total + 1, 1
         else:
             return None

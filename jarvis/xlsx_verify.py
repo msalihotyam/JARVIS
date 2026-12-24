@@ -10,6 +10,8 @@ Two things a plain value cannot say, and the reader of the file has to add (XLSX
 - a cell may be ("text", "=...") or ("formula", "=..."): what the file stores it as. In the asked
   book a plain "=..." is what the editor makes of it, a text; a formula that was there before the
   edit has to be marked there, or a formula that turned into a text goes unseen;
+- in the asked book only, ("stored", text): a text that was in the file before the edit and is kept,
+  given as the library read it. It is compared without the escape described below;
 - "date1904": bool next to "sheets": the date system of the book, needed to check a date.
 A number in a cell with a date format reads back as datetime.time (0 <= number < 1), as
 datetime.timedelta (formats like [h]:mm) or as datetime.datetime (the rest); a cell may be one of these.
@@ -20,7 +22,7 @@ storing a workbook changes by itself is allowed for, always from asked to read:
 - "" comes back as None, and empty cells or rows at the end may be missing or added;
 - CRLF and a lone CR are stored as LF;
 - text shaped like "_xHHHH_" comes back with its "_" escaped as "_x005F_". Unescaped it is a
-  MISMATCH: Excel would show another character. A cell marked "formula" is stored without this;
+  MISMATCH: Excel would show another character. A cell marked "formula" or "stored" is stored without this;
 - a date, time or duration equals the number that the library turns into exactly that value. The
   library reads these to the millisecond, so a smaller difference is not visible in the read book.
 
@@ -106,6 +108,8 @@ def _cell(value):
         mark, text = value
         if mark in ("text", "formula") and text.startswith("=") and len(text) <= MAX_STR:
             return (mark, _lines(text) if mark == "formula" else text)
+        if mark == "stored" and 0 < len(text) <= MAX_STR:
+            return ("text", _lines(text))  # as the file already keeps it: not escaped once more
     if kind is datetime and value.tzinfo is None:
         return ("date", value)
     if kind is time and value.tzinfo is None:
@@ -170,6 +174,8 @@ def _snapshot(book, asked):
             line = []
             for value in row:
                 cell = _cell(value)
+                if not asked and type(value) is tuple and value[0] == "stored":
+                    raise _Bad("cell")  # what the file stores needs no such mark
                 text = value[1] if type(value) is tuple else value
                 if type(text) is str:
                     chars += len(text)

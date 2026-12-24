@@ -618,6 +618,14 @@ class FakeLibraryRenderTests(unittest.TestCase):
                 # more lines when the space is a place to break and the apostrophe is not
                 self.assertEqual(self.line_count(("b" * 9 + "'" + "b" * 8 + ch) * 3, 2), 3)
 
+    def test_thin_space_rule(self):
+        """A space may stay with the piece before it instead of starting a line; the most lines count."""
+        thin = "\u2009"
+        for cell, columns, lines in (("/a" + thin * 2, 12, 3), ("!a" + thin * 2, 12, 3), ("-a" + thin * 2, 12, 3),
+                                     ("-a/" + thin + "-!" + thin * 2, 12, 5), ("-a/!" + thin * 2, 8, 3)):
+            with self.subTest(cell=ascii(cell), columns=columns):
+                self.assertEqual(self.line_count(cell, columns), lines)
+
     def test_cell_text_that_can_be_measured_is_kept(self):
         for cell in (
             "\u00e7\u011f\u0131\u00f6\u015f\u00fc\u00c7\u011e\u0130\u00d6\u015e\u00dc \u00e2\u00ee\u00fb",

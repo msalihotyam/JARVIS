@@ -4,6 +4,7 @@ import random
 import re
 import sys
 import unittest
+from unittest import mock
 
 from jarvis import tg_format
 from jarvis.tg_format import validate_entities
@@ -597,6 +598,16 @@ class TgTableTests(unittest.TestCase):
         # the padding of the next column follows the same width
         self.assertEqual(table_to_pre(table(["abc", "n"], ["\U0001f700", "1"], ["\U0001f680", "2"])),
                          "abc  n\n---  -\n\U0001f700    1\n\U0001f680   2")
+
+    def test_unprintable_narrow_sign_width(self):
+        """An older Python does not know every narrow sign; the sign still has its width of one."""
+        sign = next(chr(c) for c in range(0x1f6d8, 0x1faff) if not chr(c).isprintable())
+        with mock.patch.object(tg_format, "_NARROW", re.compile("[" + sign + "]")):
+            self.assertEqual(table_to_pre(table(["h"], [sign])), "h\n-\n" + sign)
+            self.assertIsNotNone(table_to_pre(table(["h"], [sign * 32])))
+            self.refused(table(["h"], [sign * 33]))
+            self.assertEqual(table_to_pre(table(["abc", "n"], [sign, "1"])), "abc  n\n---  -\n" + sign + "    1")
+            self.refused(table(["h"], [sign + "\u200b"]))  # any other unprintable sign has no known width
 
     def test_table_becomes_pre_entity(self):
         text = "\n".join(["**Özet** 😀"] + table(["Ad", "Not"], ["Ali", "✅"], ["Ece", "*5*"]) + ["", "_son_"])

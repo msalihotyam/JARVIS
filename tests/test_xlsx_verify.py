@@ -72,6 +72,34 @@ class MismatchTests(unittest.TestCase):
         self.differs(book(["_x0041_"]), book(["_x0041_"]))
         self.differs(book(["_x0041_"]), book(["A"]))
 
+    def test_unescaped_text_mismatch_reported(self):
+        """A text the edit wrote has to come back escaped; one that was kept has to come back as it was."""
+        for text in ("a_x000D_\nb", "_x0041_", "=_x0041_"):
+            with self.subTest(text=text):
+                read = ("text", text) if text.startswith("=") else text
+                escaped = text.replace("_x", "_x005F_x")
+                self.differs(book([text]), book([read]))
+                self.differs(book([("stored", text)]), book([("text", escaped) if text[0] == "=" else escaped]))
+                self.differs(book([("stored", text)]), book([text.replace("0", "1")]))
+                self.differs(book([("stored", text), 1]), book([read, 2]))
+                self.assertEqual(compare_books(book([("stored", text)]), book([read])), MATCH)
+        self.differs(book([("stored", "=1")]), book([("formula", "=1")]))
+        self.differs(book([("stored", "1")]), book([1]))
+        self.assertEqual(compare_books(book([("stored", "a\r\nb")]), book(["a\nb"])), MATCH)
+
+    def test_stored_mark_is_for_the_asked_book_only(self):
+        self.assertEqual(compare_books(book(["a"]), book([("stored", "a")])), Refused("bad_input:cell"))
+
+    def test_stored_mark_needs_a_text(self):
+        for bad in ("", 1, None, b"a", ("stored", "a")):
+            with self.subTest(bad=bad):
+                self.assertEqual(compare_books(book([("stored", bad)]), book(["a"])), Refused("bad_input:cell"))
+
+    def test_stored_text_has_the_length_cap(self):
+        longest = "a" * xlsx_verify.MAX_STR
+        self.assertEqual(compare_books(book([("stored", longest)]), book([longest])), MATCH)
+        self.assertEqual(compare_books(book([("stored", longest + "a")]), book([longest])), Refused("bad_input:cell"))
+
 
 class BadInputTests(unittest.TestCase):
     def refused(self, bad, field):
@@ -385,6 +413,21 @@ class EditorKindsTests(unittest.TestCase):
                     actual = read_form(editor.ReloadTests.reload(self, wb))
                     self.assertEqual(compare_books(book([number]), actual), Refused("unverifiable:date"))
 
+    def test_kept_text_of_a_real_file_is_verified(self):
+        factories = editor.FACTORIES[1:]  # empty without openpyxl
+        if factories:
+            editor.ReloadTests.setUp(self)
+        for factory in factories:
+            wb = factory()
+            wb.active.title, wb.active["A1"] = "S", "a_x000D_\nb"
+            before = editor.ReloadTests.reload(self, wb)
+            kept = before.active["A1"].value
+            self.assertIsInstance(xlsx_edit.apply_steps(before, [editor.put("B1", "new", "S")]), xlsx_edit.Edited)
+            actual = read_form(editor.ReloadTests.reload(self, before))
+            self.assertEqual(compare_books(book([("stored", kept), "new"]), actual), MATCH)
+            self.assertEqual(compare_books(book([kept, "new"]), actual), MISMATCH)
+            self.assertEqual(compare_books(book([("stored", kept), "old"]), actual), MISMATCH)
+
     def test_a_new_kind_in_one_module_has_to_be_in_the_table(self):
         """One value of every type that could become a kind; each module accepts those of the table only."""
         pool = [None, True, 1, 1.5, "a", ("text", "=1"), STAMP(2023, 3, 15), CLOCK(8), SPAN(days=1),
@@ -450,6 +493,17 @@ class EditorKindsTests(unittest.TestCase):
         self.assertEqual(xlsx_verify._as_date(45000, False), xlsx_verify._as_date(43538, True))
         self.assertEqual(compare_books(book([45000] * 2), book([STAMP(2023, 3, 15)] * 2)),
                          Refused("unverifiable:date_system"))
+
+    def test_real_date_system_mismatch_refused(self):
+        """A date that only the other date system explains is never a match."""
+        old, new = STAMP(2023, 3, 15), STAMP(2027, 3, 16)  # 45000 in the 1900 and in the 1904 system
+        for read, system in ((old, False), (new, True)):
+            with self.subTest(system=system):
+                self.assertEqual(compare_books(book([45000]), dated(read, system)), MATCH)
+                self.assertEqual(compare_books(book([45000]), dated(read, not system)), MISMATCH)
+                self.assertEqual(compare_books(dated(45000, system), dated(read, system)), MATCH)
+                self.assertEqual(compare_books(dated(45000, not system), dated(read, system)), MISMATCH)
+                self.assertEqual(compare_books(dated(read, not system), dated(read, system)), MISMATCH)
 
     def test_neg_duration_too_large_for_the_library_is_unverifiable(self):
         want, read = Refused("unverifiable:duration_size"), SPAN(days=200_000, seconds=16)

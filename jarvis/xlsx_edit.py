@@ -3,8 +3,9 @@
 Pure: no library import, no file, no network, no log. Of the workbook only create_sheet, sheetnames,
 worksheets, read_only, write_only, data_only, epoch, _cell_styles and _number_formats are used; of a sheet title,
 cell, merged_cells, tables and _cells. _cells is private, but it is the only way to look at the cells of a sheet
-without creating new ones; a sheet without it (streaming modes) is refused. The other two private ones are the
-only place that tells the format of a cell without a style of its own.
+without creating new ones; a sheet without it (streaming modes) is refused. _cell_styles and _number_formats are
+the only place that tells the format of a cell without a style of its own, and a cell's _style the only one that
+tells an East Asian built-in date format.
 
 A step is one plain dict with exactly these keys:
   {"op": "set_cell", "sheet": name, "cell": "B3", "value": value}
@@ -43,7 +44,8 @@ DATE_SHIFT = 1_462  # days between the 1900 and the 1904 date system
 DAY_END = 1 - 1 / 86_400_000  # part of the last day that is accepted; its last millisecond may round up to year 10000
 MAX_FORMAT = 255  # longest number format Excel knows
 FIRST_CUSTOM_FORMAT = 164  # number formats below it are built in and have no text in the workbook
-BUILTIN_DATES = frozenset([*range(14, 23), 45, 46, 47])  # the built-in ones that show a date or time
+# the built-in ones that show a date or time; 27-36 and 50-58 are the East Asian ones
+BUILTIN_DATES = frozenset([*range(14, 23), *range(27, 37), 45, 46, 47, *range(50, 59)])
 
 BAD_WORKBOOK = "bad_input:workbook"
 BAD_STEPS = "bad_input:steps"
@@ -330,6 +332,8 @@ class _Plan:
         cell = sheet.cells.get((row, column))
         if cell is None or not getattr(cell, "has_style", True):
             number_format = self._default_format()  # saved without a style, so read back with the default one
+        elif getattr(getattr(cell, "_style", None), "numFmtId", None) in BUILTIN_DATES:
+            number_format = "yyyy"  # the library has no text for the East Asian ones and says "General"
         else:
             number_format = cell.number_format or ""
         if len(number_format) > MAX_FORMAT:

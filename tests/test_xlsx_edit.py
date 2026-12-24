@@ -380,6 +380,26 @@ class RefusalTests(unittest.TestCase):
                 self.assertEqual(apply_steps(wb, [put("A9", 4_000_000), append([[4_000_000]])]), Edited(2))
         self.refused("number_format_too_long", put("A9", 4_000_000), make=lambda: self.default_format("y" * 256))
 
+    def test_builtin_east_asian_dates(self):
+        """Built-in formats 27-36 and 50-58 show a date; the library knows no text for them."""
+        def styled(number):
+            wb = filled(FakeWorkbook)
+            cell = wb.worksheets[0].cell(row=4, column=1)
+            cell.number_format, cell._style = "General", types.SimpleNamespace(numFmtId=number)
+            return wb
+
+        for number in (*range(27, 37), *range(50, 59)):
+            with self.subTest(number=number):
+                for factory in FACTORIES:
+                    self.refused("number_outside_dates", put("A9", 4_000_000),
+                                 make=lambda: self.default_format(number, factory))
+                self.refused("number_outside_dates", put("A4", 4_000_000), make=lambda: styled(number))
+                self.assertEqual(apply_steps(styled(number), [put("A4", 45_000)]), Edited(1))
+        for number in (0, 23, 26, 37, 44, 48, 49, 59, 163):  # the neighbours are no dates
+            with self.subTest(number=number):
+                self.assertEqual(apply_steps(self.default_format(number), [put("A9", 4_000_000)]), Edited(1))
+                self.assertEqual(apply_steps(styled(number), [put("A4", 4_000_000)]), Edited(1))
+
     def test_bad_default_format_is_a_typed_refusal(self):
         wb = self.default_format("yyyy")
         wb._number_formats.clear()
@@ -742,6 +762,13 @@ class ReloadTests(unittest.TestCase):
                     self.assertEqual(self.reload(wb).active["A1"].value.date(), datetime.date(9999, 12, 31))
                 self.refused("number_outside_dates", make("yyyy-mm-dd", epoch), put("A1", last + 0.999999999))
         self.assertEqual(apply_steps(make("yyyy-mm-dd"), [put("A1", "4000000"), put("A1", True), put("A1", None)]), Edited(3))
+        for number in (27, 31, 36, 50, 58):  # East Asian built-in dates; the library calls them "General"
+            with self.subTest(number=number):
+                wb = make("0.00")
+                wb.active["A1"]._style.numFmtId = number
+                wb = self.reload(wb)
+                self.assertEqual(wb.active["A1"]._style.numFmtId, number)
+                self.refused("number_outside_dates", wb, put("A1", 4_000_000))
         # a missing cell takes the book's default style; a 1904 book starts at year 1 too
         wb = self.book(lambda ws: None)
         wb._cell_styles[0].numFmtId = 14
