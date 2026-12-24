@@ -62,8 +62,8 @@ an ISO date cell (t="d"), a header text outside a section. The same for formulas
 text must be equal, a CR refuses, and a shared formula, which openpyxl copies into its other cells,
 takes only the tokens of _span: a defined name in one refuses. openpyxl's warnings quote cells: silenced.
 openpyxl's tokenizer scans the rest of a shared formula at each "[", so before the load a formula is at
-most MAX_FORMULA long (too_large:formula) and all shared ones cost at most MAX_FORMULA_WORK
-(too_large:formulas) (XLSXDERIVE1FIX3).
+most MAX_FORMULA long (too_large:formula) and all shared ones, each further cell like its master, cost at
+most MAX_FORMULA_WORK (too_large:formulas) (XLSXDERIVE1FIX3).
 After the save the source and the result are read by the same reader (_facts) and compared
 (_untouched): each cell no step names (value with an empty text told apart from none, formula, format;
 a text of only spaces loses its xml:space, so it refuses too),
@@ -79,11 +79,15 @@ Every dxf that an attribute of any part refers to (_looks: a table style, a tabl
 color filter) is compared like the one of a rule; openpyxl drops a bold, italic or underline that says off
 and an alignment of 0, so a table or table style with one refuses. A cell a step makes gets the whole
 style of its row, else of its column (_inherit), and is compared with it (XLSXDERIVE1RL).
+The attributes of workbookPr, calcPr and each workbookView (_settings) and the name, type and value of each
+custom property are compared too; a property linked to a cell (linkTarget) is not_editable:content
+(XLSXDERIVE1RLFIX).
 Dates stay dates. Not kept, and accepted: stored formula results (Excel calculates them on opening),
 the application properties, author stamps (fixed as in render_xlsx), what Excel notes about itself in
 the extension lists of the workbook and the styles, in a header or footer all but one font, size and
-color per section, backupFile, filterPrivacy and updateLinks of the workbook, the format of a blank cell
-hidden in a merged range, a _FilterDatabase name of a sheet with no filter. The creator of the source stays.
+color per section, backupFile, filterPrivacy, updateLinks and defaultThemeVersion of the workbook, the
+format of a blank cell hidden in a merged range, a _FilterDatabase name of a sheet with no filter. calcId and
+fullCalcOnLoad are for the calculation on opening. The creator of the source stays.
 _quiet leaves its warnings filter in place for the process.
 More reasons: not_editable:relation, :part, :content, :names, :lost, :calcPr (no calcPr in the workbook),
 edit_failed, too_large, and those of xlsx_edit.apply_steps.
@@ -145,7 +149,7 @@ MAX_CELL_FORMATS = 65_000  # cell formats (cellXfs) of a file derive_xlsx takes,
 MAX_STYLE_RECORDS = 20_000  # records of each other table in _STYLE_TABLES
 MAX_STYLE_ELEMENTS = 400_000  # elements of its whole styles part
 MAX_FORMULA = 8192  # characters of one formula derive_xlsx takes, Excel's limit
-MAX_FORMULA_WORK = 3_000_000  # sum over the shared formulas of a file of (count of "[" + 1) times length; openpyxl's tokenizer is quadratic in "[" and slow on the rest
+MAX_FORMULA_WORK = 3_000_000  # sum over the cells with a shared formula of (count of "[" + 1) times length, of the master for the others; openpyxl's tokenizer is quadratic in "[" and slow on the rest
 MAX_PRINT_TEXT = 2_000  # characters of one print area or print titles name; openpyxl's pattern is quadratic
 MAX_HEADER_TEXT = 255  # characters of one header or footer, Excel's limit; openpyxl's pattern is cubic
 PARSE_CHUNK = 64 * 1024  # bytes per expat Parse call, so MAX_TAG_BYTES is checked while a tag is still buffered
@@ -1166,8 +1170,13 @@ def _editable(manifest):
         if len(tables) + sum(link == (_REL_NS + "/hyperlink", None) for link in found) != len(found):
             raise _No("not_editable:relation")
         counts[name], *held[name] = _sheet_counts(manifest[part], cover)
-        work += sum((cell[1].count("[") + 1) * len(cell[1]) for cell in held[name][0]
-                    if len(cell) == 3 and cell[0] == "shared")
+        masters = {}  # openpyxl translates the whole master once more for each further cell
+        for cell in held[name][0]:
+            if len(cell) == 3 and cell[0] == "shared":
+                cost = (cell[1].count("[") + 1) * len(cell[1])
+                work += max(cost, masters.get(cell[2], 0))
+                if cost:
+                    masters.setdefault(cell[2], cost)
         if work > MAX_FORMULA_WORK:
             raise _No("too_large:formulas")
         if counts[name]["tables"] != len(tables):
@@ -1181,7 +1190,7 @@ def _editable(manifest):
     if "xl/sharedStrings.xml" in known:
         strings = _strings(manifest["xl/sharedStrings.xml"])
     if "docProps/custom.xml" in known:
-        whole["properties"] = _properties(manifest["docProps/custom.xml"])
+        whole["properties"] = len(_properties(manifest["docProps/custom.xml"]))
     if not known.issuperset(manifest):
         raise _No("not_editable:part")  # a picture, a chart, a comment, a pivot, printer settings ...
     if "xl/styles.xml" in manifest:  # the one name openpyxl reads styles from
@@ -1243,16 +1252,25 @@ def _strings(body, shown=lambda text, attrs: text):
 
 
 def _properties(body):
-    """How many custom properties; openpyxl drops one of another type and puts its name in a warning."""
-    count = [0]
+    """[[name, type, value]] of the custom properties. openpyxl drops one of another type and puts its name
+    in a warning, and it empties one that is linked to a cell."""
+    found, buf, own = [], [], [{}]
 
     def visit(path, name, attrs):
-        count[0] += len(path) == 1
-        if len(path) == 2 and name[1] not in ("lpwstr", "i4", "r8", "bool", "filetime"):
+        del buf[:]
+        own[0] = attrs
+        if len(path) == 1:
+            found.append([attrs.get("name")])
+        if "linkTarget" in attrs or len(path) == 2 and name[1] not in ("lpwstr", "i4", "r8", "bool", "filetime"):
             raise _No("not_editable:content")
 
-    _gate(body, visit)
-    return count[0]
+    def close(path, name):
+        if len(path) == 2:
+            text = _shown("".join(buf), own[0])
+            found[-1] += name[1], text if name[1] == "lpwstr" else _spelled(name[1], text)
+
+    _gate(body, visit, buf, close)
+    return found
 
 
 def _book_counts(body):
@@ -1504,6 +1522,14 @@ _BARE = {**{name: {"val": "1"} for name in _FLAGS}, "u": {"val": "single"}, "gra
 _DEFAULTS = frozenset((  # an attribute that says what its absence says; openpyxl adds or drops it
     ("horizontal", "general"), ("vertical", "bottom"), ("type", "linear"), ("locked", 1.0), ("outline", 1.0),
     ("aboveAverage", 1.0), ("operator", "between"), ("errorStyle", "stop"), ("imeMode", "noControl")))
+_BOOK_DEFAULTS = {  # what the schema says for a missing attribute of _settings; 0 for every other one
+    **dict.fromkeys(("showBorderUnselectedTables", "showInkAnnotation", "saveExternalLinkValues", "autoCompressPictures",
+                     "dateCompatibility", "showHorizontalScroll", "showVerticalScroll", "showSheetTabs",
+                     "autoFilterDateGrouping", "fullPrecision", "calcCompleted", "calcOnSave", "concurrentCalc"), 1.0),
+    "showObjects": "all", "visibility": "visible", "tabRatio": 600.0, "calcMode": "auto", "refMode": "A1",
+    "iterateCount": 100.0, "iterateDelta": 0.001}
+_BOOK_ACCEPTED = frozenset(("backupFile", "filterPrivacy", "updateLinks", "defaultThemeVersion",  # see the docstring
+                            "calcId", "fullCalcOnLoad"))
 _ZERO_COUNTS = frozenset(("locked", "outline", "theme", "indexed", "val"))  # where 0 is not the default
 
 
@@ -1765,8 +1791,26 @@ def _looks(body, dxfs):
     return frozenset(found.items())
 
 
+def _settings(body):
+    """[(element, its attributes that do not say what their absence says)] of workbookPr, calcPr and each
+    workbookView of the workbook part, in order; an element that says nothing is left out."""
+    found = []
+
+    def visit(path, name, attrs):
+        if len(path) == 1 and name[1] in ("workbookPr", "calcPr") or len(path) == 2 and name[1] == "workbookView":
+            said = {(key, _spelled(key, value)) for key, value in attrs.items()
+                    if type(key) is str and key not in _BOOK_ACCEPTED}
+            said = {(key, value) for key, value in said if value != _BOOK_DEFAULTS.get(key, 0.0)}
+            if said:
+                found.append((name[1], said))
+
+    _gate(body, visit)
+    return found
+
+
 def _facts(manifest, known):
-    """({sheet name: _sheet_facts}, _formats, the _looks of every part that has some) of a workbook."""
+    """({sheet name: _sheet_facts}, _formats, [the _looks of every part that has some, _settings,
+    _properties]) of a workbook."""
     rels = _relations(manifest["xl/_rels/workbook.xml.rels"])
     strings = _strings(manifest["xl/sharedStrings.xml"], _shown) if "xl/sharedStrings.xml" in manifest else []
     sheets, dxfs = {}, {}
@@ -1776,8 +1820,10 @@ def _facts(manifest, known):
         part = target[1:] if target.startswith("/") else posixpath.normpath("xl/" + target)
         own = "%s/_rels/%s.rels" % posixpath.split(part)
         sheets[name] = _sheet_facts(manifest[part], strings, _relations(manifest.get(own)), dxfs)
-    looks = [_looks(body, dxfs) for part, body in manifest.items() if part.casefold().endswith(".xml")]
-    return sheets, formats, collections.Counter(filter(None, looks))  # openpyxl gives the parts new names
+    looks = [_looks(body, dxfs) for part, body in manifest.items() if part.casefold().endswith((".xml", ".rels"))]
+    custom = manifest.get("docProps/custom.xml")
+    return sheets, formats, [collections.Counter(filter(None, looks)),  # openpyxl gives the parts new names
+                             _settings(manifest["xl/workbook.xml"]), _properties(custom) if custom else []]
 
 
 def _same_format(one, other, seen, place=None):
@@ -1798,16 +1844,21 @@ def _same_format(one, other, seen, place=None):
         a is None or a is b for a, b in zip(one[1:3] + one[4:], other[1:3] + other[4:]))
 
 
-def _untouched(before, after, asked, shared):
+_UNREAD = (_No, ValueError, OverflowError, LookupError, TypeError)  # _facts of something it does not know
+
+
+def _untouched(before, after, asked, shared, known):
     """Whether the saved workbook says of everything no step asked for what the source says: each cell's
     value and format, the formats of rows and columns, the column widths, the merged ranges, the links, the
-    rules, every dxf that anything refers to, and the validations. A cell a step has written keeps the format
+    rules, every dxf that anything refers to, the validations, the settings and the
+    properties. A cell a step has written keeps the format
     it had in the source; one that was not there has the whole format of its row, else of its column.
-    asked and shared: {sheet name: addresses of the steps} and {sheet name: {address: formula}}."""
-    known, seen = {}, {}
+    before: the _facts of the source, made with known; after: the parts of the result; asked and shared:
+    {sheet name: addresses of the steps} and {sheet name: {address: formula}}."""
+    seen = {}
     try:
-        (sheets, formats, looks), (saved, saved_formats, saved_looks) = _facts(before, known), _facts(after, known)
-        if looks != saved_looks:
+        (sheets, formats, rest), (saved, saved_formats, saved_rest) = before, _facts(after, known)
+        if rest != saved_rest:
             return False
         for name, source in sheets.items():
             result = saved[name]
@@ -1834,7 +1885,7 @@ def _untouched(before, after, asked, shared):
                 if not written and value != other \
                         or not _same_format(formats[style], saved_formats[other_style], seen, place):
                     return False
-    except (_No, ValueError, OverflowError, LookupError, TypeError):  # something this reader does not know
+    except _UNREAD:
         return False
     return True
 
@@ -1852,7 +1903,7 @@ def _asked(wb, before, steps):
 def _inherit(wb, old, asked):
     """Gives each new cell with a value the whole style of its row, else of its column, as a spreadsheet
     program does when one types there. False when that style shows a date and the number is none.
-    old: {sheet name: the addresses that had a cell before the steps}; asked: see _untouched."""
+    old: {sheet name: the addresses with a cell in the source}; asked: see _untouched."""
     last = xlsx_edit.MAX_DATE + xlsx_edit.DAY_END - (xlsx_edit.DATE_SHIFT if wb.epoch.year == 1904 else 0)
     for ws in wb.worksheets:
         columns = sorted(ws.column_dimensions.values(), key=lambda line: line.min)
@@ -1898,15 +1949,17 @@ def derive_xlsx(data, steps):
                   for ws in wb.worksheets}
         shared = {ws.title: {address: cell.value[1:] for address, cell in ws._cells.items()
                              if cell.data_type == "f" and type(cell.value) is str} for ws in wb.worksheets}
-        old = {ws.title: set(ws._cells) - {
-            (merged.min_row, merged.min_col) for merged in ws.merged_cells.ranges  # openpyxl adds a missing one
-            if not ws._cells[merged.min_row, merged.min_col].has_style} for ws in wb.worksheets}
         done = xlsx_edit.apply_steps(wb, steps)
         if not isinstance(done, xlsx_edit.Edited):
             return Refused(done.reason)
         if wb.calculation is None:  # nowhere to ask for the calculation below
             return Refused("not_editable:calcPr")
-        asked = _asked(wb, filled, steps)
+        asked, known = _asked(wb, filled, steps), {}
+        try:
+            before = _facts(manifest, known)
+        except _UNREAD:
+            return Refused("not_editable:lost")
+        old = {name: facts["cells"].keys() for name, facts in before[0].items()}  # wb has more: merged ranges
         if not _inherit(wb, old, asked):
             return Refused(xlsx_edit.OUTSIDE_DATES)
         wb.template = False  # the copy of a template is a workbook
@@ -1917,6 +1970,6 @@ def derive_xlsx(data, steps):
         saved = validate_zip(out)
         if isinstance(saved, Refused):
             return saved
-        return out if _untouched(manifest, saved, asked, shared) else Refused("not_editable:lost")
+        return out if _untouched(before, saved, asked, shared, known) else Refused("not_editable:lost")
     except Exception:  # any library or unexpected error: typed refusal, nothing partial
         return Refused("edit_failed")

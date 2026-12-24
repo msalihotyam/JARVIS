@@ -1427,6 +1427,17 @@ def editable_bytes(changes=None, **parts):
     return xlsx_bytes(base)
 
 
+def custom_file(*properties):
+    """A workbook derive_xlsx takes with custom properties P0, P1 ...: (more attributes, type, XML of the value)."""
+    return editable_bytes({
+        "_rels/.rels": rels_part(("officeDocument", "xl/workbook.xml"), ("custom-properties", "docProps/custom.xml")),
+        "docProps/custom.xml": '<Properties xmlns="%s/custom-properties" xmlns:v="%s/docPropsVTypes">%s</Properties>' % (
+            (REL_NS.replace("relationships", "").rstrip("/"),) * 2 + ("".join(
+                '<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="%d" name="P%d"%s><v:%s>%s</v:%s></property>'
+                % (i + 2, i, more, kind, value, kind) for i, (more, kind, value) in enumerate(properties)),))},
+        book=workbook_part("<calcPr/>"))
+
+
 class DeriveRefusalTests(unittest.TestCase):  # XLSXDERIVE1: decided on the file, before openpyxl
     def refused(self, raw, reason):
         with mock.patch.object(studio_xlsx.studio_deps, "require") as require:
@@ -1623,6 +1634,12 @@ class DeriveRefusalTests(unittest.TestCase):  # XLSXDERIVE1: decided on the file
                 else:
                     self.assertEqual(self.scanned(raw)[1]["properties"], 1)
 
+    def test_derive_refuses_a_custom_property_linked_to_a_cell(self):  # CDX-XLSXDERIVE1RL F2
+        for kind, value in (("lpwstr", "hello"), ("r8", "5"), ("i4", "5"), ("lpwstr", "")):
+            for link in ("N", ""):
+                with self.subTest(kind=kind, value=value, link=link):
+                    self.refused(custom_file((' linkTarget="%s"' % link, kind, value)), "not_editable:content")
+
     def test_derive_refuses_workbook_content_openpyxl_drops(self):
         for element in ("externalReferences", "pivotCaches", "customWorkbookViews", "webPublishing", "fileSharing"):
             with self.subTest(element=element):
@@ -1688,6 +1705,16 @@ class DeriveRefusalTests(unittest.TestCase):  # XLSXDERIVE1: decided on the file
             self.scanned(few)
         with mock.patch.object(studio_xlsx, "MAX_FORMULA_WORK", 74):
             self.refused(few, "too_large:formulas")
+
+    def test_derive_charges_each_further_cell_like_its_master(self):  # CDX-XLSXDERIVE1RL F6
+        master = shared("A1", "0", "A1:A4", "1+1") + shared("B1", "1", "B1:B4", "10+10")
+        for more, work in (("", 8), (shared("A2"), 11), (shared("A2") + shared("B2", "1"), 16)):
+            raw = editable_bytes(sheet=sheet_part('<row r="1">%s</row><row r="2">%s</row>' % (master, more)))
+            with self.subTest(more=more):
+                with mock.patch.object(studio_xlsx, "MAX_FORMULA_WORK", work):
+                    self.scanned(raw)
+                with mock.patch.object(studio_xlsx, "MAX_FORMULA_WORK", work - 1):
+                    self.refused(raw, "too_large:formulas")
 
 
 class FormatAndRelationTests(unittest.TestCase):  # XLSXDERIVE1: the limits of REVDOWN1 rows 287, 288 and the gaps
@@ -2502,6 +2529,16 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
         self.assertIsInstance(out, bytes, str(out)[:80])
         ws = openpyxl.load_workbook(io.BytesIO(out))["S1"]
         self.assertEqual((ws["B2"].number_format, ws["B5"].number_format), ("0.00", "0%"))
+        merge = '<mergeCells count="1"><mergeCell ref="B2:C2"/></mergeCells>'
+        with zipfile.ZipFile(io.BytesIO(self.cell_file(self.ONE, "0%", after=merge))) as z:  # CDX-XLSXDERIVE1RL F5
+            source = {name: z.read(name).decode() for name in z.namelist()}
+        for cells, want in (('<c r="B2"><v>2</v></c>', "General"), ('<c r="B2"/>', "General"), ("", "0%"),
+                            ("<c/><c><v>2</v></c>", "General"), ('<c r="C2"/>', "0%")):
+            with self.subTest(cells=cells):
+                sheet = source["xl/worksheets/sheet1.xml"].replace("<sheetData>", column + "<sheetData>").replace(
+                    "</sheetData>", '<row r="2">%s</row></sheetData>' % cells)
+                cell = self.derived(xlsx_bytes({**source, "xl/worksheets/sheet1.xml": sheet}))[1]["S1"]["B2"]
+                self.assertEqual((cell.value, cell.number_format), (7, want))
         with mock.patch.object(studio_xlsx, "_inherit", return_value=True):  # the comparison sees it too
             self.assertEqual(studio_xlsx.derive_xlsx(xlsx_bytes(parts), [{**STEP, "cell": "C2"}]), self.LOST)
         parts["xl/styles.xml"] = parts["xl/styles.xml"].replace('<xf numFmtId="164"', '<xf numFmtId="170"')
@@ -2520,7 +2557,7 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
             ws.add_table(Table(name="T", displayName="T", ref="A1:B3", tableStyleInfo=TableStyleInfo(name="Own")))
             fill(wb, ws)
         with zipfile.ZipFile(io.BytesIO(self.made(both))) as z:
-            parts = {name: z.read(name).decode() for name in z.namelist()}
+            parts = {name: z.read(name).decode().replace(" />", "/>") for name in z.namelist()}  # two spellings
         styles, dxfs = parts["xl/styles.xml"], "".join("<dxf>%s</dxf>" % look for look in looks)
         styles = re.sub("<(dxfs|tableStyles)[^>]*?(/>|>.*?</\\1>)", "", styles, flags=re.S)
         self.assertEqual(styles.count("</styleSheet>"), 1)
@@ -2549,12 +2586,12 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
         import openpyxl
         color = '<filterColumn colId="0"><colorFilter dxfId="0"/></filterColumn></autoFilter>'
         sort = '<sortState ref="A2:B3"><sortCondition ref="A2:A3" sortBy="cellColor" dxfId="0"/></sortState>'
-        column, filtered = '<tableColumn id="1" ', '<autoFilter ref="A1:B3" />'
+        column, filtered = '<tableColumn id="1" ', '<autoFilter ref="A1:B3"/>'
         files = {"style": {"style": '<tableStyleElement type="wholeTable" dxfId="0"/>'},
                  "sheet color": {"sheet": ("</sheetData>", '</sheetData><autoFilter ref="D1:E3">' + color)},
                  "sheet sort": {"sheet": ("</sheetData>", '</sheetData><autoFilter ref="D1:E3">' + sort.replace(
                      "A2", "D2").replace("B3", "E3").replace("A3", "D3") + "</autoFilter>")},
-                 "table color": {"table": (filtered, filtered.replace(" />", ">") + color)},
+                 "table color": {"table": (filtered, filtered.replace("/>", ">") + color)},
                  "table sort": {"table": (filtered, filtered + sort)}}
         for name in ("headerRowDxfId", "dataDxfId", "totalsRowDxfId", "headerRowBorderDxfId", "tableBorderDxfId",
                      "totalsRowBorderDxfId"):
@@ -2585,6 +2622,17 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
         self.assertNotEqual(looks('<b name="q" dxfId="0"/>'), looks('<b name="r" dxfId="0"/>'))
         with self.assertRaises(ValueError):
             looks('<b dxfId="x"/>')
+
+    def test_a_dxf_reference_in_a_relations_part_is_compared(self):  # CDX-XLSXDERIVE1RL F3
+        if self.absent():
+            return
+        with zipfile.ZipFile(io.BytesIO(self.table_file(self.LOOK))) as z:
+            parts = {name: z.read(name).decode() for name in z.namelist()}
+        self.derived(xlsx_bytes(parts))
+        for part in ("_rels/.rels", "xl/_rels/workbook.xml.rels"):
+            with self.subTest(part=part):
+                self.lost(xlsx_bytes({**parts, part: parts[part].replace(
+                    "<Relationships ", '<Relationships xmlns:p="urn:p" p:laterDxfId="0" ', 1)}))
 
     FORMAT = ("font", "fill", "border", "alignment", "protection", "number_format")
 
@@ -2650,7 +2698,9 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
             {key: (line.height, *self.format_of(line)) for key, line in ws.row_dimensions.items() if line.has_style or line.height},
             sorted(map(str, ws.merged_cells.ranges)), [repr(table) for table in ws.tables.values()],
             [(str(area.sqref), [repr(rule) for rule in area.rules]) for area in ws.conditional_formatting],
-            repr(ws.freeze_panes)] for ws in wb}
+            repr(ws.freeze_panes), [repr(check) for check in ws.data_validations.dataValidation], ws.print_area,
+            [(cell.coordinate, cell.hyperlink.target, cell.hyperlink.location) for row in ws for cell in row
+             if getattr(cell, "hyperlink", None)], ws.oddHeader.center.text, ws.oddFooter.left.text] for ws in wb}
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             styles = canonicalize(z.read("xl/styles.xml").decode())  # quotes and blanks say nothing
         names = {name: value.attr_text for name, value in wb.defined_names.items()}
@@ -2662,9 +2712,14 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
         from openpyxl.comments import Comment
         from openpyxl.formatting.rule import CellIsRule
         from openpyxl.workbook.defined_name import DefinedName
+        from openpyxl.worksheet.datavalidation import DataValidation
 
         def fill(wb, ws):
             self.dressed(ws.column_dimensions["E"], "Arial", "0.00")
+            ws["F1"], ws["F2"], ws.print_area = datetime.datetime(2026, 3, 4, 5, 6), "site", "A1:H8"
+            ws["F2"].hyperlink = "https://example.com/a"
+            ws.add_data_validation(DataValidation("list", formula1='"a,b"', sqref="F4:F5", allow_blank=True))
+            ws.oddHeader.center.text, ws.oddFooter.left.text = "Report &P", "kept"
             self.dressed(ws.row_dimensions[6], "Verdana", "0%")
             self.dressed(ws["A8"], "Courier", "#,##0.0")
             ws["A8"], ws["G1"], ws["B8"] = 1234.5, "wide", "=SUM(A2:A3)"
@@ -2678,11 +2733,16 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
         raw = self.table_file(self.LOOK, italic, style=whole, sheet=rule, fill=fill)
         before = self.seen(raw)
         self.assertIn('<b val="1"', before[2][1])
-        for step, named in ((STEP, {"B2"}), ({**STEP, "cell": "A8", "value": 2}, {"A8"}), ({**STEP, "cell": "G1", "value": "x"}, {"G1"}),
-                            ({**STEP, "cell": "E4"}, {"E4"}), ({**STEP, "cell": "J6", "value": 0.5}, {"J6"}),
-                            ({**STEP, "cell": "B8", "value": None}, {"B8"}),
-                            ({"op": "append_rows", "sheet": "S1", "rows": [[1, None, "x"], [2]]}, {"A9", "C9", "A10"}),
-                            ({"op": "add_sheet", "name": "S3"}, set())):
+        self.assertEqual(before[0]["S1", "F1"][0], datetime.datetime(2026, 3, 4, 5, 6))
+        self.assertEqual((len(before[1]["S1"][6]), before[1]["S1"][7:]), (1, [
+            "'S1'!$A$1:$H$8", [("F2", "https://example.com/a", None)], "Report &P", "kept"]))
+        for step, named in ((STEP, {"B2": 7}), ({**STEP, "cell": "A8", "value": 2}, {"A8": 2}),
+                            ({**STEP, "cell": "G1", "value": "x"}, {"G1": "x"}),
+                            ({**STEP, "cell": "E4"}, {"E4": 7}), ({**STEP, "cell": "J6", "value": 0.5}, {"J6": 0.5}),
+                            ({**STEP, "cell": "B8", "value": None}, {"B8": None}),
+                            ({"op": "append_rows", "sheet": "S1", "rows": [[1, None, "x"], [2]]},
+                             {"A9": 1, "C9": "x", "A10": 2}),
+                            ({"op": "add_sheet", "name": "S3"}, {})):
             with self.subTest(step=str(step)[:80]):
                 after = self.seen(self.derived(raw, [step])[0])
                 if step["op"] == "add_sheet":
@@ -2691,7 +2751,10 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
                 changed = {key for key in before[0].keys() | after[0].keys() if before[0].get(key) != after[0].get(key)}
                 self.assertEqual(changed, {("S1", cell) for cell in named})
                 self.assertEqual(after[1:], before[1:])
-                for cell in named - {"E4", "J6", "A9", "C9", "A10"}:  # a cell that was there keeps its format
+                for cell, value in named.items():
+                    now = after[0].get(("S1", cell), (None,))[0]
+                    self.assertEqual((type(now), now), (type(value), value), cell)
+                for cell in named.keys() - {"E4", "J6", "A9", "C9", "A10"}:  # a cell that was there keeps its format
                     self.assertEqual(after[0].get(("S1", cell), before[0]["S1", cell])[1:], before[0]["S1", cell][1:])
         # what openpyxl would change, or the module does not carry, refuses instead of coming back changed
         self.lost(self.table_file(self.OFF, italic, style=whole, sheet=rule, fill=fill))
@@ -2745,12 +2808,67 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
         merge = '<mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>'
         scoped = '<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">S1!$A$1:$B$2' \
                  '</definedName></definedNames><calcPr/>'
-        book = workbook_part("<calcPr/>").replace("<sheets>", '<workbookPr backupFile="1" filterPrivacy="1" updateLinks="never"/><sheets>')
+        book = workbook_part("<calcPr/>").replace("<sheets>", '<workbookPr backupFile="1" filterPrivacy="1" updateLinks="never" '
+                                                       'defaultThemeVersion="124226"/><sheets>')
         for name, raw in (("double", self.cell_file('<c r="A1"><v>9007199254740993</v></c>')),
                           ("filter", editable_bytes(book=workbook_part(scoped))), ("workbookPr", editable_bytes(book=book)),
                           ("merged", self.cell_file(self.ONE + '<c r="B1" s="1"/>', after=merge))):
             with self.subTest(name=name):
                 self.assertEqual(self.derived(raw)[1]["S1"]["B2"].value, 7)
+
+    def settings_file(self, book="", view="", calc=""):
+        return editable_bytes(book=workbook_part("<calcPr %s/>" % calc).replace(
+            "<sheets>", "<workbookPr %s/><bookViews><workbookView %s/></bookViews><sheets>" % (book, view)))
+
+    def test_derive_refuses_a_workbook_setting_openpyxl_drops(self):  # CDX-XLSXDERIVE1RL F1
+        if self.absent():
+            return
+        for said, default in (('showObjects="none"', "all"),
+                              ('showObjects="placeholders"', "all"), ('autoCompressPictures="0"', "1"),
+                              ('showInkAnnotation="0"', "true"), ('saveExternalLinkValues="0"', "1"),
+                              ('hidePivotFieldList="1"', "0"), ('showBorderUnselectedTables="false"', "1"),
+                              ('promptedSolutions="1"', "false"), ('publishItems="1"', "0")):
+            with self.subTest(said=said):
+                self.lost(self.settings_file(said))
+                self.derived(self.settings_file('%s="%s"' % (said.split("=")[0], default)))
+
+    def test_derive_takes_the_settings_excel_writes(self):
+        if self.absent():
+            return
+        import openpyxl
+        view = 'xWindow="-120" yWindow="-120" windowWidth="29040" windowHeight="15840" tabRatio="700"'
+        book, calc = 'date1904="1" codeName="ThisWorkbook" defaultThemeVersion="166925"', 'calcId="191029" iterate="1"'
+        raw = self.settings_file(book, view + ' xr2:uid="{0}" xmlns:xr2="urn:q"', calc)
+        wb = self.derived(raw)[1]
+        self.assertEqual((wb.code_name, wb.epoch.year, wb.views[0].xWindow, wb.views[0].tabRatio, wb.calculation.iterate),
+                         ("ThisWorkbook", 1904, -120, 700, True))
+        self.derived(self.settings_file(calc='calcId="191029"', view=view, book='defaultThemeVersion="166925"'))
+        save = openpyxl.Workbook.save
+        for place, name, value in (("calculation", "iterate", False), ("calculation", "calcMode", "manual"),
+                                   ("view", "tabRatio", 600), ("view", "xWindow", 0), ("book", "code_name", "x")):
+            def saving(wb, target):
+                setattr({"calculation": wb.calculation, "view": wb.views[0], "book": wb}[place], name, value)
+                return save(wb, target)
+            with self.subTest(name=name), mock.patch.object(openpyxl.Workbook, "save", saving):
+                self.lost(raw)
+
+    def test_derive_keeps_the_custom_properties_or_refuses(self):  # CDX-XLSXDERIVE1RL F2
+        if self.absent():
+            return
+        import openpyxl
+        raw = custom_file(("", "lpwstr", "a  b"), ("", "i4", "5"), ("", "r8", "0.1"), ("", "bool", "true"),
+                          ("", "filetime", "2026-01-02T03:04:05Z"))
+        kept = [(each.name, each.value) for each in self.derived(raw)[1].custom_doc_props.props]
+        self.assertEqual(kept, [("P0", "a  b"), ("P1", 5), ("P2", 0.1), ("P3", True),
+                                ("P4", datetime.datetime(2026, 1, 2, 3, 4, 5))])
+        self.lost(custom_file(("", "filetime", "2026-01-02T03:04:05.5Z")))  # openpyxl drops the fraction
+        save = openpyxl.Workbook.save
+        for at, name, value in ((0, "value", "a b"), (1, "value", 6), (2, "name", "Q"), (3, "value", False)):
+            def saving(wb, target):
+                setattr(wb.custom_doc_props.props[at], name, value)
+                return save(wb, target)
+            with self.subTest(at=at), mock.patch.object(openpyxl.Workbook, "save", saving):
+                self.lost(raw)
 
     def test_derive_compares_only_what_no_step_names(self):
         if self.absent():
