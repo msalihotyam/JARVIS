@@ -13,7 +13,8 @@ import xml.etree.ElementTree as ET
 from unittest import mock
 
 from jarvis import docx_read
-from jarvis.docx_read import BAD_DOCUMENT, LEGEND, READ_FAILED, TOO_MUCH_TEXT, Listing, Refused, list_docx
+from jarvis.docx_read import (
+    BAD_DOCUMENT, LEGEND, READ_FAILED, TOO_COMPLEX, TOO_MUCH_TEXT, Listing, Refused, list_docx)
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 SPACES = (
@@ -98,6 +99,36 @@ class RefusalTests(Base):
         with mock.patch.object(docx_read, "_survey") as survey:  # refused while reading, not after all is read
             self.assertEqual(list_docx(document(big)), Refused(TOO_MUCH_TEXT))
         survey.assert_not_called()
+
+    def test_too_many_looks_refused_wherever_they_go(self):
+        many = "<w:bookmarkEnd/>" * 300
+        for inner in (many, f"<w:p>{many}</w:p>", f"<w:p><w:r>{forms(many, run('a'))}</w:r></w:p>",
+                      f"<w:p><w:r><w:drawing>{many}</w:drawing></w:r></w:p>", f"<w:p><w:r><w:t>a{many}</w:t></w:r></w:p>",
+                      f"<w:p><w:pPr>{many}</w:pPr></w:p>", f"<w:sectPr>{many}</w:sectPr>", table([cell(many)])):
+            with mock.patch.object(docx_read, "MAX_VISITS", 299):
+                self.assertEqual(list_docx(document(inner)), Refused(TOO_COMPLEX), inner[:80])
+            with mock.patch.object(docx_read, "MAX_VISITS", 300 * 6):
+                self.assertIs(type(list_docx(document(inner))), Listing, inner[:80])
+
+    def test_looks_are_counted_for_one_call(self):
+        walks = []
+        make = docx_read._Walk
+        with mock.patch.object(docx_read, "_Walk", side_effect=lambda: walks.append(make()) or walks[-1]):
+            self.read(table([cell(para("a"))]) + f"<w:p>{forms(run('b'), run('c'))}</w:p>")
+        needed = walks[0].visits
+        inner = table([cell(para("a"))]) + f"<w:p>{forms(run('b'), run('c'))}</w:p>"
+        with mock.patch.object(docx_read, "MAX_VISITS", needed):
+            for _ in range(2):  # the second call starts at nothing again
+                self.assertIs(type(list_docx(document(inner))), Listing)
+        with mock.patch.object(docx_read, "MAX_VISITS", needed - 1):
+            self.assertEqual(list_docx(document(inner)), Refused(TOO_COMPLEX))
+
+    def test_too_many_looks_refused_at_the_real_cap(self):
+        self.assertEqual(docx_read.MAX_VISITS, 400_000)
+        body = xml("body", "<w:p/>")
+        body.extend([body[0]] * 400_000)
+        doc = types.SimpleNamespace(element=types.SimpleNamespace(body=body), styles=document("").styles)
+        self.assertEqual(list_docx(doc), Refused(TOO_COMPLEX))
 
     def test_not_a_document_refused(self):
         strict = types.SimpleNamespace(element=types.SimpleNamespace(
@@ -286,12 +317,23 @@ class NamedTests(Base):
     def test_form_order_and_nested_forms(self):
         behind = f"<mc:Fallback>{run('b')}</mc:Fallback><mc:Choice>{run('a')}</mc:Choice>"
         nested = "<x:new/>"
-        for _ in range(docx_read.MAX_FORM_STEPS):
+        for _ in range(12):
             nested = forms(nested, "<x:old/>")
         for inner in (f"<mc:AlternateContent>{behind}</mc:AlternateContent>", forms(nested, run("a"))):
             self.assertEqual(self.lines(f"<w:p>{inner}</w:p>"), ["[1] paragraph: a"], inner)
-        self.assertEqual(self.lines(f"<w:p>{forms(forms(nested, ''), run('a'))}</w:p>"),  # too far in: named, not silent
-                         ["! skipped: other content 1", "[1] paragraph: [other content skipped]"])
+
+    def test_nested_forms_are_decided_by_what_they_list(self):
+        mark = "[other content skipped]"
+        for depth in (1, 4, 5, 6, 12):
+            for core, listed in (("<x:new/>", "K"), ("<w:r/>", ""), ("<x:new/><w:r/>", "K"), (run("a"), "a"),
+                                 ("<w:r><w:ruby><w:rt/></w:ruby></w:r>", "K"), (f"<w:ins>{run('a')}</w:ins>", "[inserted: a]")):
+                nested = core
+                for _ in range(depth):
+                    nested = forms(nested, "")
+                lines = self.lines(f"<w:p>{run('z')}{forms(nested, run('K'))}</w:p>")
+                self.assertEqual(lines[-1], f"[1] paragraph: z{listed}", (depth, core))
+                lines = self.lines(f"<w:p>{run('z')}{forms(nested, '')}</w:p>")
+                self.assertEqual(lines[-1], f"[1] paragraph: z{listed.replace('K', mark)}", (depth, core))
 
     def test_row_with_several_marks_names_each_once(self):
         row = "<w:tbl><w:tr><w:trPr>{}</w:trPr>" + cell(para("a")) + "</w:tr></w:tbl>"
@@ -410,8 +452,10 @@ class NamedTests(Base):
             ("<w:del><w:r><w:delText>x</w:delText></w:r></w:del>", True),
         ):
             form = xml("r", choice)
-            alone = docx_read._Reader(None).inline(form).replace(mark, "").replace("[inserted: ]", "")
-            self.assertEqual((docx_read._shows(form) == 2, alone != ""), (content, content), choice)
+            walk = docx_read._Walk()
+            walk.decide(form)
+            alone = docx_read._Reader(walk, None).inline(form).replace(mark, "").replace("[inserted: ]", "")
+            self.assertEqual((walk.ask(form, "inline") == 2, alone != ""), (content, content), choice)
             result = self.read(f"<w:p>{run('a')}{forms(choice, run('K'))}{run('z')}</w:p>")
             self.assertEqual("[1] paragraph: aKz" in result.text, not content, choice)
 
@@ -430,17 +474,87 @@ class NamedTests(Base):
             self.assertEqual(lines[-1], f"[1] paragraph: {listed}", choice)
 
     def test_forms_nested_far_do_not_multiply_the_work(self):
-        for wrap in ("<w:r>{}</w:r>", "<w:r><w:ruby><w:rubyBase>{}</w:rubyBase></w:ruby></w:r>", "{}"):
-            calls = []
-            for depth in (20, 40):
-                inner = run("K")
+        """Counted in readers made: one for each form (and w:ruby) asked, however the forms are nested."""
+        for wrap in ("{}", "<w:r>{}</w:r>", "<w:r><w:ruby><w:rubyBase>{}</w:rubyBase></w:ruby></w:r>",
+                     "<w:r><w:ruby><w:rt>{}</w:rt></w:ruby></w:r>", "<w:tabs>{}</w:tabs>", "<w:pPr>{}</w:pPr>",
+                     "<w:rPr>{}</w:rPr>", "<w:t>{}</w:t>", "<w:ins>{}</w:ins>", "<w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt>",
+                     "<w:r><w:drawing>{}</w:drawing></w:r>", "<w:r><w:pict><w:txbxContent>{}</w:txbxContent></w:pict></w:r>",
+                     "<x:new>{}</x:new>", "<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", "<w:p>{}</w:p>",
+                     "<w:rubyBase><w:r><w:ruby>{}</w:ruby></w:r></w:rubyBase>"):
+            made, visits = [], []
+            for depth in (10, 30):
+                inner = run("K") + f"<w:rubyBase>{run('K')}</w:rubyBase>"
                 for _ in range(depth):
-                    inner = wrap.format(forms(inner, run("b")))
-                with mock.patch.object(docx_read, "_shows", side_effect=docx_read._shows) as shows:
-                    result = self.read(f"<w:p>{inner}</w:p>")
-                self.assertEqual(result.text.split("\n")[-1], "[1] paragraph: K", wrap)
-                calls.append(shows.call_count)
-            self.assertLess(calls[1], 3 * calls[0], wrap)  # twice as deep: about twice the work
+                    inner = forms(wrap.format(inner), "<w:r/>")
+                with mock.patch.object(docx_read, "_Reader", side_effect=docx_read._Reader) as readers:
+                    self.read(f"<w:p>{inner}</w:p>")
+                made.append(readers.call_count)
+                walk = docx_read._Walk()
+                walk.decide(xml("p", inner))
+                visits.append(walk.visits)
+            self.assertLess(made[1], 4 * made[0], wrap)  # three times as deep: about three times the work
+            self.assertLess(visits[1], 4 * visits[0], wrap)
+
+    def test_form_in_a_ruby_is_read_as_the_ruby_reads_it(self):
+        base = "<w:rubyBase>{}</w:rubyBase>".format
+        for choice, listed in (
+            ("<x:new/>", "K"),
+            ("<w:new/>", "K"),
+            (run("x"), "K"),  # text beside the base is only marked
+            ("<w:t>x</w:t>", "K"),
+            (base("<x:new/>"), "K"),
+            (base("<w:ruby/>"), "K"),
+            (f"<w:smartTag>{run('x')}</w:smartTag>", "K"),
+            (forms("<x:new/>", ""), "K"),
+            (base(run("L")), "L"),
+            (f"<w:smartTag>{base(run('L'))}</w:smartTag>", "L"),
+            (forms(base(run("L")), ""), "L"),
+        ):
+            for ruby in (forms(choice, base(run("K"))), f"<w:sdt>{forms(choice, base(run('K')))}</w:sdt>"):
+                lines = self.lines(f"<w:p>{run('a')}<w:r><w:ruby>{ruby}</w:ruby></w:r>{run('z')}</w:p>")
+                self.assertEqual(lines, [f"[1] paragraph: a{listed}z"], ruby)
+
+    def test_form_is_read_as_the_place_it_stands_in(self):
+        paragraph, row = "<w:p>{}</w:p>".format, "<w:tr>{}</w:tr>".format
+        tbl = "<w:tbl>{}</w:tbl>".format
+        k, x, grid = run("K"), run("x"), table([cell(para("x"))])
+        for place, bad, good, listed in (
+            (paragraph, (para("x"), grid, "<pic:pic/>", cell(para("x")), f"<w:rubyBase>{x}</w:rubyBase>",
+                         "<w:txbxContent/>", forms(para("x"), "")), k, ["[1] paragraph: K"]),
+            (lambda form: paragraph(f"<w:r>{form}</w:r>"), (para("x"), grid, "<c:chart/>"), "<w:t>K</w:t>", ["[1] paragraph: K"]),
+            (lambda form: paragraph(f"<w:ins>{form}</w:ins>"), (para("x"),), k, ["[1] paragraph: [inserted: K]"]),
+            (str, (x, "<w:t>x</w:t>", PICTURE, f"<w:ins>{x}</w:ins>", cell(para("x")), forms(x, "")), para("K"),
+             ["[1] paragraph: K"]),
+            (lambda form: tbl(row(f"<w:tc>{form}</w:tc>")), (x, "<w:tr/>", "<w:br/>"), para("K"), ['  row 1: ["K"]']),
+            (lambda form: tbl(row(form)), (para("x"), x, grid), cell(para("K")), ['  row 1: ["K"]']),
+            (tbl, (para("x"), cell(para("x")), x), row(cell(para("K"))), ['  row 1: ["K"]']),
+            (lambda form: paragraph(f"<w:r><w:drawing>{form}</w:drawing></w:r>"), (x, para("x"), grid, "<w:t>x</w:t>"),
+             "<pic:pic/>", ["[1] paragraph: [picture skipped]"]),
+        ):
+            for choice in bad:
+                lines = self.lines(place(forms(choice, good)))
+                self.assertEqual(lines[-1:], listed, choice)
+                self.assertNotIn("other content", "".join(lines), choice)
+
+    def test_text_directly_in_a_ruby_marked(self):
+        base = f"<w:rubyBase>{run('K')}</w:rubyBase>"
+        mark = "[other content skipped]"
+        for inner, listed in (
+            ("TXT", mark),
+            ("TXT" + base, "K" + mark),
+            (base + "TXT", "K" + mark),
+            (f"<w:rubyPr/>TXT{base}", "K" + mark),
+            (f"<!--c-->TXT{base}", "K" + mark),
+            (f"<w:smartTag>TXT{base}</w:smartTag>", "K" + mark),
+            (f"<w:smartTag>{base}</w:smartTag>TXT", "K" + mark),
+            (forms("TXT" + base, ""), "K" + mark),
+            (forms(base, "") + "TXT", "K" + mark),
+            (f"A{base}B<w:rt>{run('kan')}</w:rt>C", "K" + mark),  # one mark for all of it
+            (f" \n<w:rubyPr/>\t{base}\n ", "K"),
+        ):
+            result = self.read(f"<w:p>{run('a')}<w:r><w:ruby>{inner}</w:ruby></w:r>{run('z')}</w:p>")
+            self.assertEqual(result.text.split("\n")[-1], f"[1] paragraph: a{listed}z", inner)
+            self.assertEqual(result.notes, (("other content", 1),) if mark in listed else (), inner)
 
     def test_comment_mark_in_a_ruby_reading_steps_back(self):
         for reading in ("", run("kan")):

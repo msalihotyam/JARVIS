@@ -24,6 +24,7 @@ holds for the decoded JSON string), so document text cannot pass for a mark eith
 What is not listed as text is named: in its place in square brackets and with its count at the top. Between two
 rows of a table that is an indented line of its own, between two cells an entry of its own. Of text with a reading
 above it (w:ruby) the text is listed and the reading, when there is one, is what is named.
+A document that takes more than MAX_VISITS looks at its elements is refused, never listed in part.
 """
 
 import json
@@ -32,11 +33,12 @@ from dataclasses import dataclass
 
 MAX_CHARS = 500_000  # characters of the whole answer, the lines at the top included
 MAX_STYLE_NAME = 256  # characters of a style name that are looked at
-MAX_FORM_STEPS = 4  # AlternateContent inside AlternateContent that is opened to choose a form
+MAX_VISITS = 400_000  # elements looked at in one call; one looked at again, for another question, counts again
 MAX_STYLE_STEPS = 20  # styles followed from one style to the one it is based on; also ends a circle
 
 BAD_DOCUMENT = "bad_input:document"
 TOO_MUCH_TEXT = "too_much_text"
+TOO_COMPLEX = "too_complex"
 READ_FAILED = "read_failed"
 
 LEGEND = "! marks in [ ] are the reader's; document text is written with \\\\ for \\, \\[ for [ and \\] for ]"
@@ -85,10 +87,12 @@ _DRAWN = {_PICTURE: "picture", _IMAGE: "picture", **dict.fromkeys(_CHARTS, "char
 _LISTED = _w("p tbl tr tc r t delText drawing pict ruby").union(_CHARS, _MARKED, _NOTES)
 _KNOWN = _LISTED.union(_DRAWN, _TRACKED, _COMMENTS, _MARGINS, _MERGED, _SILENT,
                        _w("pStyle outlineLvl numPr ilvl numId"))
-_BLOCKS = _w("tbl tr tc").union(_DRAWN)  # shown by a line, an entry or a mark also when empty
 _RUBY, _BASE = _W + "ruby", _W + "rubyBase"
 _YIELDS = _COMMENTS | _w("commentRangeEnd ruby")  # a form with one of these and nothing to show steps back
 _TAB_STOPS = _W + "tabs"  # settings; the w:tab in it is no tab character
+# what the reader does with the children of an element; one that is not named here is read as the place it stands in
+_PLACES = {**dict.fromkeys(_w("body tc txbxContent"), "block"), **dict.fromkeys(_w("p r rubyBase rt"), "inline"),
+           _W + "tbl": "table", _W + "tr": "row", _RUBY: "ruby", **dict.fromkeys(_w("drawing pict object"), "drawing")}
 _UNSEEN = ("Comment", "ProcessingInstruction")  # the functions both XML libraries give as the tag of such a node
 _ESCAPES = str.maketrans({"\\": "\\\\", "[": "\\[", "]": "\\]"})
 _DIGITS = {str(number): number for number in range(9)}
@@ -112,129 +116,188 @@ class _TooMuch(Exception):
     pass
 
 
+class _TooComplex(Exception):
+    pass
+
+
 class _Listed(Exception):
     """The reader that was only asked whether there is something to list has met it."""
 
 
-def _forms(alternate):
-    return [form for tag in ("Choice", "Fallback") for form in alternate if form.tag == _MC + tag]
+class _Loose:
+    """Stands for text directly in a parent that holds only elements; no part of the reader knows its tag."""
+    tag = "text"
 
 
-def _holds(form, content, anywhere):
-    """Whether the form has one of `content` as its content (in wrappers too) or one of `anywhere` at any depth.
+class _Walk:
+    """Every step through the elements of one list_docx call: each is counted, each AlternateContent is decided once.
 
-    This looks at names only; whether there is text to list is what _shows asks the reader.
-    An AlternateContent nested too far counts as one unopened, so nesting does not multiply the work.
+    An AlternateContent holds the same content in several forms. decide() must have seen the tree before the rest is
+    used; the answers are remembered by the element itself, so nesting does not multiply the work.
     """
-    waiting = [(form, 0, content)]
-    while waiting:
-        parent, level, wanted = waiting.pop()
+
+    def __init__(self):
+        self.visits = 0
+        self.chosen = {}  # AlternateContent: the form to read, None when all are unknown
+        self.shown = {}  # AlternateContent, a form of it or a w:ruby: what the reader gives for it, see ask
+        self.names = {}  # AlternateContent or a form of it: the known tags (of its content, wrappers opened; at any depth)
+
+    def over(self, parent):
         for child in parent:
-            if child.tag in anywhere or child.tag in wanted:
-                return True
-            if child.tag == _ALTERNATE:
-                if level == MAX_FORM_STEPS:
-                    return True
-                waiting += [(inner, level + 1, wanted) for inner in _forms(child)]
-            elif child.tag != _TAB_STOPS:
-                waiting.append((child, level, wanted if child.tag in _WRAPPERS else ()))
-    return False
-
-
-def _shows(form):
-    """What the reader gives for the form: 2 content, 1 only marks of other content, 0 nothing.
-
-    The reader itself is run, up to the first thing it lists, so the answer cannot differ from the listing.
-    A form with AlternateContent nested too far in it is not tried: it counts as content.
-    """
-    if _holds(form, (), ()):
-        return 2
-    reader = _Reader(None, asked=True)
-    try:
-        reader.form(form)
-    except _Listed:
-        return 2
-    return 1 if reader.skipped else 0
-
-
-def _form(alternate):
-    """AlternateContent holds the same content in several forms: the one to read, None when all are unknown.
-
-    What can be listed goes before what is only counted or passed over: a form of bare marks never hides text.
-    A form of which the reader names only other content steps back when another form has content, and one that shows
-    nothing but holds comment marks or a w:ruby, in runs or not, when another form shows anything.
-    """
-    forms = _forms(alternate)
-    shown = [_shows(form) for form in forms]
-    best = max(shown, default=0)
-    forms = [form for form, shows in zip(forms, shown)
-             if shows == best or shows == 0 and not _holds(form, (), _YIELDS)]
-    return next((form for content, anywhere in ((_LISTED, _DRAWN), ((), _LISTED), ((), _KNOWN))
-                 for form in forms if _holds(form, content, anywhere)), None)
-
-
-def _everything(parent, closed=frozenset()):
-    """Every element below parent in no special order; of an AlternateContent only the form _children takes.
-
-    An element whose tag is in `closed` is given, what it holds is not.
-    """
-    waiting = list(parent)
-    while waiting:
-        element = waiting.pop()
-        if element.tag == _ALTERNATE:
-            element = _form(element)
-            if element is None:
-                continue
-        else:
-            yield element
-            if element.tag in closed:
-                continue
-        waiting.extend(element)
-
-
-def _children(parent):
-    """The child elements in order; wrappers (content controls, links) are replaced by what they hold."""
-    for child in parent:
-        tag = child.tag
-        if type(tag) is not str:  # an XML comment or processing instruction
-            continue
-        if tag in _WRAPPERS:
-            yield from _children(child)
-        elif tag == _ALTERNATE and (form := _form(child)) is not None:
-            yield from _children(form)
-        else:  # also an AlternateContent of unknown forms: the caller names it as other content
+            self.visits += 1
+            if self.visits > MAX_VISITS:
+                raise _TooComplex
             yield child
 
+    def decide(self, root):
+        """Decide every AlternateContent below root, the inner ones first; returns the ids of all comments met.
 
-def _prop(parent, tag):
-    """The first child with this tag, also in the form of an AlternateContent that _children takes."""
-    for child in () if parent is None else parent:
-        if child.tag == tag:
-            return child
-        if child.tag == _ALTERNATE and (found := _prop(_form(child), tag)) is not None:
-            return found
-    return None
+        Comments are counted in every form, also in one that is not read: the reader lists nothing in their place.
+        """
+        found, comments = [], set()
+        waiting = [(root, _PLACES.get(root.tag, "inline"))]
+        while waiting:
+            parent, place = waiting.pop()
+            for child in self.over(parent):
+                if child.tag in _COMMENTS:
+                    comments.add(child.get(_ID))
+                elif child.tag == _ALTERNATE:
+                    found.append((child, place))
+                # in a drawing only pictures, charts and text boxes are looked for, whatever stands around them
+                inside = place if place == "drawing" and child.tag not in _DRAWN else _PLACES.get(child.tag, place)
+                waiting.append((child, inside))
+        for alternate, place in reversed(found):
+            self.choose(alternate, place)
+        return comments
 
+    def choose(self, alternate, place):
+        """What can be listed goes before what is only counted or passed over: a form of bare marks never hides text.
 
-def _value(parent, tag):
-    found = _prop(parent, tag)
-    return None if found is None else found.get(_VAL)
+        A form of which the reader names only other content steps back when another form has content, and one that
+        shows nothing but holds comment marks or a w:ruby, in runs or not, when another form shows anything.
+        """
+        children = list(self.over(alternate))
+        forms = [form for tag in ("Choice", "Fallback") for form in children if form.tag == _MC + tag]
+        best = max([self.ask(form, place) for form in forms], default=0)
+        names = [self.name(form) for form in forms]
+        self.names[alternate] = tuple(frozenset().union(*sets) for sets in zip(*names)) or (frozenset(), frozenset())
+        left = [(form, content, anywhere) for form, (content, anywhere) in zip(forms, names)
+                if self.shown[form] == best or self.shown[form] == 0 and not anywhere & _YIELDS]
+        self.chosen[alternate] = form = next(
+            (form for first, second in ((_LISTED, _DRAWN), ((), _LISTED), ((), _KNOWN))
+             for form, content, anywhere in left if content.intersection(first) or anywhere.intersection(second)), None)
+        self.shown[alternate] = 1 if form is None else self.shown[form]
+
+    def name(self, form):
+        content, anywhere = set(), set()
+        waiting = [(form, True)]
+        while waiting:
+            parent, near = waiting.pop()
+            for child in self.over(parent):
+                inner, below = self.names[child] if child.tag == _ALTERNATE else ({child.tag} & _KNOWN,) * 2
+                anywhere |= below
+                if near:
+                    content |= inner
+                if child.tag not in (_ALTERNATE, _TAB_STOPS):
+                    waiting.append((child, near and child.tag in _WRAPPERS))
+        return content, anywhere
+
+    def ask(self, element, place):
+        """What the reader gives for the element there: 2 content, 1 only marks of other content, 0 nothing.
+
+        The reader itself is run, up to the first thing it lists, so the answer cannot differ from the listing.
+        """
+        if element not in self.shown:
+            reader = _Reader(self, None, asked=True)
+            try:
+                reader.form(element, place)
+                self.shown[element] = 1 if reader.skipped else 0
+            except _Listed:
+                self.shown[element] = 2
+        return self.shown[element]
+
+    def children(self, parent, met=None, loose=False):
+        """The child elements in order; wrappers (content controls, links) are replaced by what they hold.
+
+        An AlternateContent is replaced by its form, or, with `met`, not opened: met gets what is shown for it.
+        With `loose`, text directly in the parent or in what is replaced is given as a _Loose.
+        """
+        if loose and (parent.text or "").strip():
+            yield _Loose
+        for child in self.over(parent):
+            tag = child.tag
+            if loose and (child.tail or "").strip():
+                yield _Loose
+            if type(tag) is not str:  # an XML comment or processing instruction
+                continue
+            if tag in _WRAPPERS:
+                yield from self.children(child, met, loose)
+            elif tag != _ALTERNATE or self.chosen[child] is None:  # the caller names one of unknown forms as other content
+                yield child
+            elif met is None:
+                yield from self.children(self.chosen[child], None, loose)
+            else:
+                met(self.shown[child])
+
+    def everything(self, parent, closed=frozenset(), met=None):
+        """Every element below parent in no special order; an AlternateContent as in children.
+
+        An element whose tag is in `closed` is given, what it holds is not.
+        """
+        waiting = list(self.over(parent))
+        while waiting:
+            element = waiting.pop()
+            if element.tag == _ALTERNATE:
+                if met is not None:
+                    met(self.shown[element])
+                    continue
+                element = self.chosen[element]
+                if element is None:
+                    continue
+            else:
+                yield element
+                if element.tag in closed:
+                    continue
+            waiting.extend(self.over(element))
+
+    def prop(self, parent, tag):
+        """The first child with this tag, also in the form of an AlternateContent that children takes."""
+        for child in () if parent is None else self.over(parent):
+            if child.tag == tag:
+                return child
+            if child.tag == _ALTERNATE and (found := self.prop(self.chosen[child], tag)) is not None:
+                return found
+        return None
+
+    def value(self, parent, tag):
+        found = self.prop(parent, tag)
+        return None if found is None else found.get(_VAL)
+
+    def list_level(self, props):
+        """0..8, -1 when the list was switched off here, None when nothing is said."""
+        numbering = self.prop(props, _W + "numPr")
+        if numbering is None:
+            return None
+        if self.value(numbering, _W + "numId") == "0":
+            return -1
+        return _DIGITS.get(self.value(numbering, _W + "ilvl"), 0)
 
 
 class _Styles:
-    def __init__(self, root):
+    def __init__(self, walk, root):
+        walk.decide(root)
         self.by_id = {}
         self.default = None
         self.known = {}
         for style in root.findall(_W + "style"):
             name = style.get(_W + "styleId") or style  # without an id its own key: no other style can name it as parent
-            title = (_value(style, _W + "name") or "")[:MAX_STYLE_NAME].lower()
+            title = (walk.value(style, _W + "name") or "")[:MAX_STYLE_NAME].lower()
             match = _HEADING.fullmatch(title)
-            props = _prop(style, _W + "pPr")
-            outline = _value(props, _W + "outlineLvl")
+            props = walk.prop(style, _W + "pPr")
+            outline = walk.value(props, _W + "outlineLvl")
             if outline is None:
                 outline = str(int(match[1]) - 1) if match else "title" if title == "title" else None
-            self.by_id[name] = outline, _list_level(props), _value(style, _W + "basedOn")
+            self.by_id[name] = outline, walk.list_level(props), walk.value(style, _W + "basedOn")
             if style.get(_W + "type") == "paragraph" and style.get(_W + "default") in ("1", "true", "on"):
                 self.default = name
 
@@ -256,18 +319,9 @@ class _Styles:
         return -1 if outline == "title" else _DIGITS.get(outline), level
 
 
-def _list_level(props):
-    """0..8, -1 when the list was switched off here, None when nothing is said."""
-    numbering = _prop(props, _W + "numPr")
-    if numbering is None:
-        return None
-    if _value(numbering, _W + "numId") == "0":
-        return -1
-    return _DIGITS.get(_value(numbering, _W + "ilvl"), 0)
-
-
 class _Reader:
-    def __init__(self, styles, asked=False):
+    def __init__(self, walk, styles, asked=False):
+        self.walk = walk
         self.styles = styles
         self.asked = asked  # only whether there is something to list: _Listed is raised at the first of it
         self.lines = []
@@ -294,19 +348,40 @@ class _Reader:
         self.skipped[what] = self.skipped.get(what, 0) + 1
         return "[" + what + " skipped]"
 
-    def form(self, form):
-        """One form of an AlternateContent, for _shows; it can stand in a body, a table, a paragraph or a drawing."""
-        for child in _children(form):
-            if child.tag == _W + "p":
-                self.inline(child)
-            elif child.tag in _BLOCKS or child.tag not in _KNOWN and any(
-                    part.tag in _DRAWN for part in _everything(child, (_RUBY,))):  # a group in a drawing
-                self.listed(child.tag)
-            else:
-                self.piece(child)
+    def met(self, shows):
+        """An AlternateContent or a w:ruby for which the answer is remembered."""
+        if shows == 2:
+            raise _Listed
+        if shows:
+            self.skip("other content")
+        return ""
+
+    def form(self, form, place):
+        """What an asked reader does with a form that stands in this place: what the reader does there with its children.
+
+        A w:ruby is taken as itself, not as a form.
+        """
+        if form.tag == _RUBY:
+            self.ruby(form)
+        elif place == "inline":
+            self.inline(form)
+        elif place == "drawing":
+            for part in self.walk.everything(form, met=self.met):
+                if part.tag in _DRAWN:
+                    self.listed(part.tag)
+                elif type(part.tag) is str:  # passed over there, so a form with nothing else steps back for a picture
+                    self.skip("other content")
+        else:
+            for child in self.walk.children(form, self.met, loose=place == "ruby"):
+                if child.tag == {"block": _W + "p", "ruby": _BASE}.get(place):
+                    self.inline(child)
+                elif child.tag == {"block": _W + "tbl", "table": _W + "tr", "row": _W + "tc"}.get(place):
+                    self.listed(child.tag)
+                elif child.tag not in _SILENT and (place, child.tag) != ("ruby", _W + "rubyPr"):
+                    self.skip("other content")
 
     def body(self, body):
-        for child in _children(body):
+        for child in self.walk.children(body):
             if child.tag == _W + "p":
                 self.blocks += 1
                 self.paragraph(child)
@@ -318,7 +393,7 @@ class _Reader:
 
     def paragraph(self, element):
         text = self.inline(element)
-        kind = self.kind(_prop(element, _W + "pPr"))
+        kind = self.kind(self.walk.prop(element, _W + "pPr"))
         if not text:
             self.add(f"[{self.blocks}] empty {kind}")
             return
@@ -328,18 +403,18 @@ class _Reader:
             self.add("  | " + line)
 
     def kind(self, props):
-        outline, level = self.styles.look(_value(props, _W + "pStyle"))
-        own = _value(props, _W + "outlineLvl")
+        outline, level = self.styles.look(self.walk.value(props, _W + "pStyle"))
+        own = self.walk.value(props, _W + "outlineLvl")
         if own is not None:
             outline = _DIGITS.get(own)
         if outline is not None:
             return "title" if outline == -1 else f"heading {outline + 1}"
-        own = _list_level(props)
+        own = self.walk.list_level(props)
         level = level if own is None else own
         return "paragraph" if level is None or level == -1 else f"list item {level + 1}"
 
     def inline(self, parent):
-        return "".join(self.piece(child) for child in _children(parent))
+        return "".join(self.piece(child) for child in self.walk.children(parent, self.met if self.asked else None))
 
     def piece(self, child):
         tag = child.tag
@@ -362,18 +437,19 @@ class _Reader:
         if tag in (_W + "drawing", _W + "pict"):
             return self.drawing(child)
         if tag == _RUBY:
-            return self.ruby(child)
+            return self.met(self.walk.ask(child, "inline")) if self.asked else self.ruby(child)
         return self.skip(_NOTES.get(tag, "other content"))
 
     def ruby(self, element):
         """Every base in order, then one mark for the reading above it; without a base the mark is all there is."""
-        parts = [part for part in _children(element) if part.tag != _W + "rubyPr" and part.tag not in _SILENT]
+        parts = [part for part in self.walk.children(element, loose=True)
+                 if part.tag != _W + "rubyPr" and part.tag not in _SILENT]
         bases = [self.inline(part) for part in parts if part.tag == _BASE]
         return "".join(bases) + ("" if bases and len(bases) == len(parts) else self.skip("other content"))
 
     def text(self, element):
         parts = [self.listed((element.text or "").translate(_ESCAPES))]
-        for child in element:
+        for child in self.walk.over(element):
             if getattr(child.tag, "__name__", None) not in _UNSEEN:  # an element or an entity: not text we can read
                 parts.append(self.skip("other content"))
             parts.append(self.listed((child.tail or "").translate(_ESCAPES)))
@@ -381,12 +457,12 @@ class _Reader:
 
     def drawing(self, element):
         self.listed(element.tag)  # there is always a mark for it
-        found = [_DRAWN[part.tag] for part in _everything(element) if part.tag in _DRAWN]
+        found = [_DRAWN[part.tag] for part in self.walk.everything(element) if part.tag in _DRAWN]
         found.sort(key=("picture", "chart", "text box").index)
         return "".join(self.skip(what) for what in found or ["drawing"])
 
     def table(self, element):
-        parts = [child for child in _children(element) if child.tag not in _SILENT]
+        parts = [child for child in self.walk.children(element) if child.tag not in _SILENT]
         self.add(f"[{self.blocks}] table, {sum(part.tag == _W + 'tr' for part in parts)} rows")
         number = 0
         for row in parts:
@@ -395,19 +471,19 @@ class _Reader:
                 continue
             number += 1
             cells = []
-            for child in _children(row):
+            for child in self.walk.children(row):
                 if child.tag == _W + "tc":
                     cells.append(self.cell(child))
                 elif child.tag not in _SILENT:
                     cells.append(self.skip("other content"))
-            props = _prop(row, _W + "trPr")
-            words = {_MARKED[prop.tag] for prop in _children(() if props is None else props) if prop.tag in _MARKED}
+            props = self.walk.prop(row, _W + "trPr")
+            words = {_MARKED[prop.tag] for prop in self.walk.children(() if props is None else props) if prop.tag in _MARKED}
             mark = "".join(f" ({word})" for word in sorted(words, reverse=True))
             self.add(f"  row {number}{mark}: " + json.dumps(cells, ensure_ascii=False))
 
     def cell(self, element):
         parts = []
-        for child in _children(element):
+        for child in self.walk.children(element):
             if child.tag == _W + "p":
                 parts.append(self.inline(child))
             elif child.tag == _W + "tbl":
@@ -417,36 +493,34 @@ class _Reader:
         return _BREAKS.sub("\n", "\n".join(parts))
 
 
-def _survey(body):
-    """Counts of what can sit anywhere in what is read: (tracked changes, comments, headers and footers, merged cells).
+def _survey(walk, body):
+    """Counts of what can sit anywhere in what is read: (tracked changes, headers and footers, merged cells).
 
-    Comments are counted in every form, also in one that is not read: the reader lists nothing in their place.
     Merge marks are counted as the cells are now, not as they were before a tracked change.
     """
-    tracked = margins = 0
-    comments = {element.get(_ID) for element in body.iter() if element.tag in _COMMENTS}
-    for element in _everything(body):
-        tag = element.tag
-        if tag in _TRACKED:
-            tracked += 1
-        elif tag in _MARGINS:
-            margins += 1
-    merged = sum(element.tag in _MERGED for element in _everything(body, _OLD_CELL))
-    return tracked, len(comments), margins, merged
+    tracked = margins = merged = 0
+    for element in walk.everything(body, _OLD_CELL):
+        merged += element.tag in _MERGED
+        for part in (element, *(walk.everything(element) if element.tag in _OLD_CELL else ())):
+            tracked += part.tag in _TRACKED
+            margins += part.tag in _MARGINS
+    return tracked, margins, merged
 
 
 def _list(document):
     body = getattr(getattr(document, "element", None), "body", None)
     if getattr(body, "tag", None) != _W + "body":
         return Refused(BAD_DOCUMENT)
-    reader = _Reader(_Styles(document.styles.element))
+    walk = _Walk()
+    reader = _Reader(walk, _Styles(walk, document.styles.element))
+    comments = walk.decide(body)
     reader.body(body)
-    tracked, comments, margins, merged = _survey(body)
+    tracked, margins, merged = _survey(walk, body)
     notes = []
     head = [LEGEND]
     for what, count, hint in (
         ("tracked changes", tracked, "inserted and deleted text is marked in place"),
-        ("comments", comments, "their text is not listed"),
+        ("comments", len(comments), "their text is not listed"),
         ("headers and footers", margins, "their text is not listed"),
         ("merged cell marks", merged, "a merged cell is listed once, so columns can shift"),
     ):
@@ -463,10 +537,12 @@ def _list(document):
 
 
 def list_docx(document):
-    """Listing, or Refused(BAD_DOCUMENT | TOO_MUCH_TEXT | READ_FAILED)."""
+    """Listing, or Refused(BAD_DOCUMENT | TOO_MUCH_TEXT | TOO_COMPLEX | READ_FAILED)."""
     try:
         return _list(document)
     except _TooMuch:
         return Refused(TOO_MUCH_TEXT)
+    except _TooComplex:
+        return Refused(TOO_COMPLEX)
     except Exception:  # a damaged or foreign object; never a raise, never half a listing
         return Refused(READ_FAILED)
