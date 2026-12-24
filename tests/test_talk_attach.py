@@ -53,6 +53,59 @@ def office(kind, *extra, types=None):
     return package([(TYPES, types or manifest([MAIN[kind]])), (MAIN[kind][0], "<x/>"), *((n, "<x/>") for n in extra)])
 
 
+VBA = "application/vnd.ms-office.vbaProject"
+RELS = "application/vnd.openxmlformats-package.relationships+xml"
+
+
+def macro_packages():
+    """Every macro package that both readers must refuse, whatever the file is called."""
+    part = MAIN["pptx"][0]
+    main = manifest([(part, PPT_MACRO)])
+    return {
+        "macro type and part": office("pptx", "ppt/vbaProject.bin", types=main),
+        "macro type only": office("pptx", types=main),
+        "type in another case": office("pptx", types=manifest([(part, PPT_MACRO.upper())])),
+        "type written with a character reference": office("pptx", types=main.replace("macroE", "macro&#69;")),
+        "part under a clean type": office("pptx", "ppt/vbaProject.bin"),
+        "part in another case and folder": office("pptx", "ppt/x/VBAPROJECT.BIN"),
+        "part with a backslash": office("pptx", "ppt!vbaProject.bin").replace(b"ppt!vba", b"ppt\\vba"),
+        "part renamed, type declared": office("pptx", "ppt/a.bin", types=manifest([MAIN["pptx"], ("ppt/a.bin", VBA)])),
+        "type by ending": office("pptx", "ppt/a.bin", types=manifest([MAIN["pptx"]], [("bin", VBA)])),
+        "word": office("docx", types=manifest([("word/document.xml",
+                                                "application/vnd.ms-word.document.macroEnabled.main+xml")])),
+        "excel": office("xlsx", "xl/vbaProject.bin"),
+        "excel 4 macro sheet": office("xlsx", "xl/macrosheets/sheet1.xml"),
+        "vba data": office("docx", "word/vbaData.xml"),
+        "macro type behind a prefix": office("pptx", types=prefixed(main)),
+        "row without its part": office("pptx", types=manifest([MAIN["pptx"], ("ppt/vbaProject.bin", "image/png")])),
+        **{f"{name} as a picture": office("docx", name, types=manifest([MAIN["docx"], (name, "image/png")]))
+           for name in ("word/vbaProject.bin", "word/media/vbaProject.bin", "word/media/vbaData.xml",
+                        "word/vbaProject.png", "word/media/vbaProject.bin/[0].piece")},
+        "marked media part of another type": office("docx", "word/media/vbaProject.dat", types=manifest(
+            [MAIN["docx"], ("word/media/vbaProject.dat", "application/octet-stream")])),
+        "marked media part without a type": office("docx", "word/media/vbaProject.dat"),
+    }
+
+
+def encrypted_packages():
+    stream = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(504) + "EncryptedPackage".encode("utf-16-le")
+    found = {"OLE container": stream}
+    for flag in (0x1, 0x40):
+        content = bytearray(office("docx"))
+        for magic, at in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+            struct.pack_into("<H", content, content.find(magic) + at, flag)
+        found[f"flag {flag:#x}"] = bytes(content)
+    return found
+
+
+def prefixed(text, prefix="ct"):
+    """The same manifest with its namespace bound to a prefix."""
+    text = text.replace("xmlns=", f"xmlns:{prefix}=")
+    for tag in ("Types", "Default", "Override"):
+        text = text.replace(f"<{tag} ", f"<{prefix}:{tag} ").replace(f"</{tag}>", f"</{prefix}:{tag}>")
+    return text
+
+
 def deck():
     """A well-formed one-slide .pptx, in the order PowerPoint's own files keep the parts."""
     ns = ('xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -220,25 +273,7 @@ class AttachmentIntakeTests(unittest.TestCase):
         self.assertEqual(office_zip_gate.check(deck(), "deck.pptx"), "pptx")
 
     def test_macro_package_refused_under_any_name(self):
-        vba = "application/vnd.ms-office.vbaProject"
-        part = MAIN["pptx"][0]
-        main = manifest([(part, PPT_MACRO)])
-        cases = {
-            "macro type and part": office("pptx", "ppt/vbaProject.bin", types=main),
-            "macro type only": office("pptx", types=main),
-            "type in another case": office("pptx", types=manifest([(part, PPT_MACRO.upper())])),
-            "type written with a character reference": office("pptx", types=main.replace("macroE", "macro&#69;")),
-            "part under a clean type": office("pptx", "ppt/vbaProject.bin"),
-            "part in another case and folder": office("pptx", "ppt/x/VBAPROJECT.BIN"),
-            "part with a backslash": office("pptx", "ppt!vbaProject.bin").replace(b"ppt!vba", b"ppt\\vba"),
-            "part renamed, type declared": office("pptx", "ppt/a.bin", types=manifest([MAIN["pptx"], ("ppt/a.bin", vba)])),
-            "type by ending": office("pptx", "ppt/a.bin", types=manifest([MAIN["pptx"]], [("bin", vba)])),
-            "word": office("docx", types=manifest([("word/document.xml",
-                                                    "application/vnd.ms-word.document.macroEnabled.main+xml")])),
-            "excel": office("xlsx", "xl/vbaProject.bin"),
-            "excel 4 macro sheet": office("xlsx", "xl/macrosheets/sheet1.xml"),
-        }
-        for label, content in cases.items():
+        for label, content in macro_packages().items():
             for name in ("a.pptx", "a.docx", "a.xlsx", "a.txt"):
                 with self.subTest(label, name=name):
                     self.assert_refused("invalid_content", name, content)
@@ -286,10 +321,70 @@ class AttachmentIntakeTests(unittest.TestCase):
         self.assertEqual(intake_attachment(self.root, "a.docx", by_ending).kind, "docx")
 
     def test_link_chart_and_embedded_workbook_are_not_judged_here(self):
-        content = office("pptx", "ppt/charts/chart1.xml", "ppt/embeddings/Microsoft_Excel_Sheet1.xlsx",
-                         "_xmlsignatures/sig1.xml")
+        """F4: the package holds one real external link relationship."""
+        base = "http://schemas.openxmlformats.org/"
+        link = (XML + f'<Relationships xmlns="{base}package/2006/relationships"><Relationship Id="rId1" '
+                f'Type="{base}officeDocument/2006/relationships/hyperlink" Target="https://example.org/" '
+                'TargetMode="External"/></Relationships>')
+        extra = ("ppt/charts/chart1.xml", "ppt/embeddings/Microsoft_Excel_Sheet1.xlsx", "_xmlsignatures/sig1.xml")
+        content = package([(TYPES, manifest([MAIN["pptx"]])), (MAIN["pptx"][0], "<x/>"),
+                           ("ppt/_rels/presentation.xml.rels", link), *((name, "<x/>") for name in extra)])
         self.assertIsInstance(office_zip_gate.check(content, "a.pptx"), office_zip_gate.Refused)
         self.assertEqual(intake_attachment(self.root, "a.pptx", content).kind, "pptx")
+        with self.assertRaisesRegex(office_zip_gate._No, "external"):
+            office_zip_gate._relationships(link.encode(), [10, 10])
+
+    def test_macro_word_in_a_picture_name_accepted(self):
+        for name in ("word/media/MacroEnabledHelp.png", "word/media/vbaProject.png", "word/media/macroSheet help.png"):
+            for types in (manifest([MAIN["docx"]], [("png", "image/png")]),
+                          manifest([MAIN["docx"], (name, "image/png")])):
+                with self.subTest(name=name, types=types[-90:]):
+                    content = office("docx", name, types=types)
+                    self.assertEqual(intake_attachment(self.root, "a.docx", content).kind, "docx")
+
+    def test_untyped_stray_part_accepted(self):
+        types = manifest([MAIN["docx"]], [("rels", RELS)])
+        content = office("docx", "ppt/presentation.xml", types=types)
+        self.assertEqual(intake_attachment(self.root, "a.docx", content).kind, "docx")
+
+    def test_neg_untyped_main_part_refused(self):
+        self.assert_refused("invalid_content", "a.docx", office("docx", types=manifest([], [("rels", RELS)])))
+
+    def test_manifest_with_a_namespace_prefix_accepted(self):
+        for kind in MAIN:
+            for prefix in ("ct", "x"):
+                with self.subTest(kind=kind, prefix=prefix):
+                    content = office(kind, types=prefixed(manifest([MAIN[kind]]), prefix))
+                    self.assertEqual(intake_attachment(self.root, f"a.{kind}", content).kind, kind)
+
+    def test_neg_manifest_prefix_of_another_namespace_refused(self):
+        good = prefixed(manifest([MAIN["docx"]]))
+        bad = {
+            "other namespace": good.replace("2006/content-types", "2007/content-types"),
+            "prefix not declared": good.replace("xmlns:ct=", "xmlns:other="),
+            "row outside the namespace": good.replace("<ct:Override ", "<Override "),
+            "row in another namespace": good.replace("<ct:Override ", '<o:Override xmlns:o="urn:x" '),
+            "prefixed attribute": good.replace("PartName=", "ct:PartName="),
+            "attribute on the root": good.replace("<ct:Types ", '<ct:Types a="b" '),
+            "other root": good.replace("ct:Types", "ct:Type"),
+        }
+        for label, types in bad.items():
+            with self.subTest(label):
+                self.assertNotEqual(types, good)
+                self.assert_refused("invalid_content", "a.docx", office("docx", types=types))
+
+    def test_neg_refused_forms_stay_refused_by_both_readers(self):
+        for label, content in {**macro_packages(), **encrypted_packages()}.items():
+            for name in ("a.docx", "a.pptx", "a.xlsx"):
+                with self.subTest(label, name=name):
+                    with self.assertRaises(AttachmentRefused):
+                        intake_attachment(self.root, name, content)
+                    self.assertIsInstance(office_zip_gate.check(content, name), office_zip_gate.Refused)
+        for ending in ("docm", "pptm", "xlsm", "dotm", "potm", "exe", "js", "ps1", "vbs", "bat", "cmd"):
+            with self.subTest(ending=ending):
+                self.assert_refused("unsupported_extension", f"a.{ending}", deck())
+                self.assertIsInstance(office_zip_gate.check(deck(), f"a.{ending}"), office_zip_gate.Refused)
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_pptx_over_the_size_cap_refused(self):
         content = deck()

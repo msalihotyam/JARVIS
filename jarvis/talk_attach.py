@@ -21,6 +21,7 @@ _OFFICE_PARTS = {"xlsx": "xl/workbook.xml", "docx": "word/document.xml",
                  "pptx": "ppt/presentation.xml"}
 _MANIFEST = "[Content_Types].xml"
 _MAIN_TYPES = {**office_zip._MAIN, "xlsx": office_zip._OOXML + "spreadsheetml.sheet.main+xml"}
+_MACRO_NAMES = tuple(mark for mark in office_zip._MARKS["macro"] if mark != "macroenabled")  # that one is in types only
 _MAGIC = {b"\x89PNG\r\n\x1a\n": "png", b"\xff\xd8\xff": "jpg", b"%PDF-": "pdf"}
 _ALLOWED_KINDS = _TEXT_KINDS | _OFFICE_PARTS.keys() | set(_MAGIC.values()) | {"webp"}
 _TRIM = re.compile(r"^[\s.]+|[\s.]+$")
@@ -60,6 +61,21 @@ def _office_kind(content: bytes) -> str:
     return kinds[0]
 
 
+def _type_or_none(name: str, types: dict[str, str]) -> str:
+    try:
+        return office_zip._type_of(name, types)
+    except office_zip._No:  # a stray part without a type does not decide for the file
+        return ""
+
+
+def _macro_name(name: str, types: dict[str, str]) -> bool:
+    """A known macro part name, unless it is a declared picture in a media folder."""
+    if not any(mark in name for mark in _MACRO_NAMES):
+        return False
+    return ("/media/" not in name or ".bin" in name or ".xml" in name
+            or not _type_or_none(name, types).startswith("image/"))
+
+
 def _declared_kinds(archive: zipfile.ZipFile) -> list[str]:
     """The kinds whose main part is present and declared as such; ValueError on macros or a doubtful package.
 
@@ -78,15 +94,18 @@ def _declared_kinds(archive: zipfile.ZipFile) -> list[str]:
         data = part.read(office_zip.MAX_MANIFEST + 1)
 
     types: dict[str, str] = {}
-    for tag, row in office_zip._rows(data, "Types", [office_zip.MAX_ELEMENTS, office_zip.MAX_RELATIONSHIPS]):
+    for tag, row in office_zip._rows(data, "Types", [office_zip.MAX_ELEMENTS, office_zip.MAX_RELATIONSHIPS],
+                                     prefixed=True):
         key = ("." + row["Extension"] if tag == "Default" else row["PartName"]).casefold()
         if key in types or not row["ContentType"].strip():
             raise ValueError("types")
         types[key] = row["ContentType"].casefold()
-    if any(mark in text for text in (*folded, *types, *types.values()) for mark in office_zip._MARKS["macro"]):
+    if any(mark in kind for kind in types.values() for mark in office_zip._MARKS["macro"]):
+        raise ValueError("macro")
+    if any(_macro_name(name.removeprefix("/"), types) for name in (*folded, *types)):
         raise ValueError("macro")
     return [kind for kind, part in _OFFICE_PARTS.items()
-            if part in names and folded[part] == 1 and office_zip._type_of(part, types) == _MAIN_TYPES[kind]]
+            if part in names and folded[part] == 1 and _type_or_none(part, types) == _MAIN_TYPES[kind]]
 
 
 def _display_stem(stem: str, limit: int) -> str:

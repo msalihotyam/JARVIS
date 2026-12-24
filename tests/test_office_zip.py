@@ -442,6 +442,31 @@ class PartTests(Gate):
         self.assertEqual(sum(fed), 200_007)
         self.assertLessEqual(max(fed), 64 * 1024)
 
+    def test_reader_works_without_reparse_deferral_switch(self):
+        real = office_zip.expat.ParserCreate
+
+        class Parser:
+            def __init__(self):
+                object.__setattr__(self, "inner", real())
+
+            def __getattr__(self, name):
+                if name == "SetReparseDeferralEnabled":
+                    raise AttributeError(name)
+                return getattr(self.inner, name)
+
+            def __setattr__(self, name, value):
+                setattr(self.inner, name, value)
+
+        with mock.patch.object(office_zip.expat, "ParserCreate", Parser):
+            self.assertEqual(check(docx(), "a.docx"), "docx")
+            self.refused("dtd", docx(body=b"<!DOCTYPE a><a/>"))
+
+    def test_neg_manifest_with_a_prefix_stays_refused_here(self):
+        good = types().decode().replace("xmlns=", "xmlns:ct=")
+        for tag in ("Types", "Default", "Override"):
+            good = good.replace(f"<{tag} ", f"<ct:{tag} ").replace(f"</{tag}>", f"</ct:{tag}>")
+        self.refused("not_office:manifest", docx(types=good.encode()))
+
     def test_long_parts_of_short_tags_and_long_text_pass(self):
         size = office_zip.MAX_TAG
         for body in (b"<a>" + b"x" * (3 * size) + b"</a>", b"<a><![CDATA[" + b"x" * (3 * size) + b"]]></a>",

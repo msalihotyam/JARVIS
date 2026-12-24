@@ -299,9 +299,12 @@ def _inflate(raw: bytes, m: _Member, starts: dict[str, int]) -> bytes:
 _Start = Callable[[str, "dict[str, str]", int], None]
 
 
-def _xml(data: bytes, left: list[int], on_start: _Start | None = None) -> None:
-    """Parse one part whole; ``left[0]`` counts the elements the file may still have."""
-    parser = expat.ParserCreate()
+def _xml(data: bytes, left: list[int], on_start: _Start | None = None, spaces: bool = False) -> None:
+    """Parse one part whole; ``left[0]`` counts the elements the file may still have.
+
+    With ``spaces`` a tag arrives as "namespace name", whatever prefix the file uses.
+    """
+    parser = expat.ParserCreate(namespace_separator=" ") if spaces else expat.ParserCreate()
     depth = 0
 
     def declared(_version: str, encoding: str | None, _standalone: int) -> None:
@@ -328,7 +331,8 @@ def _xml(data: bytes, left: list[int], on_start: _Start | None = None) -> None:
     parser.StartDoctypeDeclHandler = doctype
     parser.StartElementHandler = start
     parser.EndElementHandler = stop
-    parser.SetReparseDeferralEnabled(False)  # else CurrentByteIndex lags; MAX_TAG bounds the rescans
+    if hasattr(parser, "SetReparseDeferralEnabled"):  # an older expat never defers
+        parser.SetReparseDeferralEnabled(False)  # else CurrentByteIndex lags; MAX_TAG bounds the rescans
     for at in range(0, len(data), _CHUNK):
         parser.Parse(data[at:at + _CHUNK], False)
         if min(at + _CHUNK, len(data)) - parser.CurrentByteIndex > MAX_TAG:
@@ -336,16 +340,21 @@ def _xml(data: bytes, left: list[int], on_start: _Start | None = None) -> None:
     parser.Parse(b"", True)
 
 
-def _rows(data: bytes, root: str, left: list[int]) -> list[tuple[str, dict[str, str]]]:
-    """The rows of a manifest in the one plain form Office writes.
+def _rows(data: bytes, root: str, left: list[int], prefixed: bool = False) -> list[tuple[str, dict[str, str]]]:
+    """The rows of a manifest in the one plain form Office writes; ``prefixed`` also takes a namespace prefix.
 
     ``left[1]`` counts the relationships the file may still have.
     """
     rows: list[tuple[str, dict[str, str]]] = []
 
     def start(tag: str, attrs: dict[str, str], depth: int) -> None:
+        space = None
+        if prefixed:
+            space, _, tag = tag.rpartition(" ")
+            if space != _XMLNS[root]:
+                raise _No("not_office:manifest")
         if depth == 0:
-            if tag != root or attrs.pop("xmlns", None) != _XMLNS[root]:
+            if tag != root or (space or attrs.pop("xmlns", None)) != _XMLNS[root]:
                 raise _No("not_office:manifest")
             if not all(key.startswith("xmlns:") for key in attrs):
                 raise _No("not_office:manifest")
@@ -359,7 +368,7 @@ def _rows(data: bytes, root: str, left: list[int]) -> list[tuple[str, dict[str, 
             raise _No("not_office:manifest")
         rows.append((tag, attrs))
 
-    _xml(data, left, start)
+    _xml(data, left, start, prefixed)
     return rows
 
 

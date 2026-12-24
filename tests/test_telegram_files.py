@@ -127,6 +127,29 @@ class TelegramFileTests(unittest.TestCase):
                 plan = self.plan(PDF, mime_type=PPTX_MIME, file_name=name)
                 self.assertEqual((plan.kind, plan.name_hint), ("pptx", None))
 
+    def test_version_before_a_colon_is_not_an_ending(self):
+        for name in ("Rapor v1.2: son.pdf", "Rapor 1.2:son.pdf", "Dr. Ali: rapor.pdf", "son.pdf: v1.2"):
+            with self.subTest(name=name):
+                plan = self.plan(PDF, file_name=name)
+                self.assertIsInstance(plan, tf.DownloadPlan)
+                self.assertEqual((plan.kind, plan.name_hint), ("pdf", None))
+
+    def test_neg_ending_at_a_colon_still_counts(self):
+        for name in ("x.exe:y.pdf", "x.pptm:ads", "x.pdf:y.exe", "Rapor v1.2: son.exe", "x.pdf:y. exe", "C:x. pptm",
+                     "x.exe :y.pdf", "x.ps1:1.2", "x.mp3:y.pdf", "report.2"):
+            with self.subTest(name=name):
+                self.assertEqual(self.plan(PDF, file_name=name), tf.Refusal.MIME_NAME_MISMATCH)
+
+    def test_neg_ending_before_long_padding_refused(self):
+        for name in ("a.pptm" + " " * 300, "a.exe" + "." * 300, "a.exe" + ". " * 300, "a.js" + "\u3000" * 300,
+                     "a.ps1" + "\u2026" * 300, "a.pptm" + "\u200b" * 300, "a.pptm:" + " " * 300):
+            for mime in (PPTX_MIME, "application/pdf"):
+                with self.subTest(name=repr(name)[:12], mime=mime[-12:]):
+                    self.assertEqual(self.plan(PDF, mime_type=mime, file_name=name), tf.Refusal.MIME_NAME_MISMATCH)
+        for name in ("a.pdf" + " " * 300, " " * 300, "." * 300):
+            with self.subTest(name=name[:6]):
+                self.assertIsNone(self.plan(PDF, file_name=name).name_hint)
+
     def test_docx_mime_with_a_pptx_name_refused(self):
         docx = next(mime for mime, kind in tf.FILE_MIMES.items() if kind == "docx")
         self.assertEqual(self.plan(PDF, mime_type=docx, file_name="deck.pptx"), tf.Refusal.MIME_NAME_MISMATCH)

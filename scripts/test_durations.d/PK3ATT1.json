@@ -1,0 +1,5 @@
+{"version": 1, "classes": {
+  "tests.test_office_zip.PartTests": 0.5,
+  "tests.test_talk_attach.AttachmentIntakeTests": 1.0,
+  "tests.test_telegram_files.TelegramFileTests": 0.3
+}}

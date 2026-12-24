@@ -145,12 +145,23 @@ def _endings(value: object) -> list[str]:
 
     The last path part counts, on both sides of a drive or stream colon, without
     the unprintable characters and trailing dots or spaces that Windows ignores.
+    In a name with a colon ("Rapor v1.2: son.pdf") an ending of digits only, or
+    one with a space before the last colon, is prose and does not count.
     """
     if type(value) is not str:
         return []
-    name = unicodedata.normalize("NFKC", value[-MAX_NAME_CHARS:]).replace("\\", "/").rpartition("/")[2]
-    pieces = ("".join(filter(str.isprintable, piece)).rstrip(". ") for piece in name.split(":"))
-    return [piece.rpartition(".")[2].lower() for piece in pieces if "." in piece]
+    end = len(value)
+    while end and not _shown(value[end - 1]).strip(". "):  # before the cut, or padding hides the ending
+        end -= 1
+    name = unicodedata.normalize("NFKC", value[max(0, end - MAX_NAME_CHARS):end])
+    pieces = [_shown(piece).rstrip(". ") for piece in name.replace("\\", "/").rpartition("/")[2].split(":")]
+    found = [(at, piece.rpartition(".")[2].lower()) for at, piece in enumerate(pieces, 1) if "." in piece]
+    return [ending for at, ending in found if len(pieces) == 1
+            or not ending.isdigit() and (at == len(pieces) or " " not in ending)]
+
+
+def _shown(text: str) -> str:
+    return "".join(filter(str.isprintable, unicodedata.normalize("NFKC", text)))
 
 
 def _safe_name(value: object) -> str | None:
