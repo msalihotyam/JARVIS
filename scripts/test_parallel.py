@@ -166,38 +166,148 @@ def ui_modules(names: list[str]) -> set[str]:
 STATE_CAP = 1 << 20   # the state file is ~6 KB; anything this big is not the file we expect
 
 
+# an item line in any Markdown form (indented, quoted, other bullet): each one counts, only column 0 "- " is parsed
+_ITEM_LINE = re.compile(r"[\s>]*(?:[-*+]|\d+[.)])\s+Load-sensitive list")
+# a line that ends the item's plain text although Markdown may keep it inside the item
+_ITEM_BREAK = re.compile(r"\s*(?:[-*+](?:\s|$)|\d+[.)](?:\s|$)|#{1,6}(?:\s|$)|[>|]|([-=*_~`])\1\1)")
+# "``" and "<!--" (what follows may be no text), a code span with no or one balanced pair, a single bracket or "`"
+_ITEM_MARK = re.compile(r"``+|<!--|`[^`()]*(?:\([^`()]*\)[^`()]*)?`(?!`)|\\?[()`]")
+# a class or def of a test file; the indent stays on its own line, or a run of blank lines costs quadratic time
+_DEFINITION = re.compile(r"^[ \t]*(class|def) (\w+)", re.MULTILINE)
+
+
+def _load_sensitive_item(text: str) -> tuple[str, bool]:
+    """The file's only "Load-sensitive list" item on one line; ValueError with the line numbers when there is
+    not exactly one item line. What stands around it (fence, comment, HTML) is not read. It ends at the next
+    bullet or heading, or at a paragraph that is not indented. True: it was cut earlier, at a line that may
+    or may not belong to it (kept behind a mark, so that it can be named)."""
+    lines = re.split(r"\r\n?|\n", text)
+    found = [number for number, line in enumerate(lines, 1) if _ITEM_LINE.match(line)]
+    if len(found) != 1 or not lines[found[0] - 1].startswith("- Load-sensitive list"):
+        raise ValueError(f"item lines: {', '.join(map(str, found)) or 'none'}; needs exactly one, at column 0")
+    item, blank = [lines[found[0] - 1]], False
+    for line in lines[found[0]:]:
+        if re.match(r"(?:-|#{1,6})(?:\s|$)", line):
+            break
+        elif not line.strip():
+            blank = True
+        elif blank and not line[0].isspace():
+            break
+        elif blank or _ITEM_BREAK.match(line):
+            return re.sub(r"\s+", " ", " ".join([*item, "\xb6", line])), True
+        else:
+            item.append(line)
+    return re.sub(r"\s+", " ", " ".join(item)), False
+
+
+def _mark_reasons(item: str, unclear: bool) -> tuple[str, bool, bool]:
+    """``item`` with each closed (possibly nested) bracket as one NUL mark; an unclosed one stays text. Then:
+    is it unclear where a reason ends, and is there a ")" that closes nothing."""
+    out, kept, depth, code, extra = [], 0, 0, False, False
+    for m in _ITEM_MARK.finditer(item):
+        mark = m[0]
+        if mark == "`":
+            code = not code
+        elif mark[-1] not in "()":   # a balanced span changes nothing; the other marks may hide a bracket
+            unclear = unclear or mark[0] != "`" or mark[1] == "`"
+        else:
+            unclear = unclear or code or mark[0] == "\\"
+            if mark[-1] == "(":
+                if not depth:
+                    out.append(item[kept:m.start()])
+                    kept = m.start()
+                depth += 1
+            elif depth:
+                depth -= 1
+                if not depth:
+                    out.append("\0")
+                    kept = m.end()
+            else:
+                extra = True
+    return "".join([*out, item[kept:]]), unclear or extra, extra
+
+
 def load_sensitive() -> set[str]:
     """Entries the orchestrator listed as load-sensitive: ``module`` (every test in it),
     ``module.Class`` or ``module.Class.test_name``. Only the "Load-sensitive list" item of the state
-    file counts, never an id mentioned elsewhere in it. An entry that names no test under tests/ is
-    kept but printed as a WARNING line."""
+    file counts (none, or a second item line anywhere: no ids and a WARNING), and in it only the exact id
+    each entry starts with, never an id in reason text; the first text that is no entry ends the list and
+    is named on stderr. When it is unclear where a reason ends (a ")" that closes nothing, a bracket in a
+    code span, an item cut at a doubtful line), no id after the item's first closed bracket
+    counts. An entry that names no test under tests/ is kept but printed as a WARNING line."""
     try:
-        raw = STATE.read_bytes()
-        if len(raw) > STATE_CAP:
-            raise ValueError(f"{len(raw)} bytes, over {STATE_CAP}")
-        text = raw.decode("utf-8")
+        size = STATE.stat().st_size if os.path.isfile(STATE) else 0   # no file: open() words that in ASCII
+        if size > STATE_CAP:   # refused before a single byte is read
+            raise ValueError(f"{size} bytes, over {STATE_CAP}")
+        with STATE.open("rb") as f:
+            raw = f.read(STATE_CAP + 1)
+        if len(raw) > STATE_CAP:   # grew between stat and read
+            raise ValueError(f"over {STATE_CAP} bytes")
+        if b"\0" in raw:   # no text file, and NUL is the mark of a closed bracket below
+            raise ValueError("holds a NUL byte")
+        text = raw.decode("utf-8-sig")   # a BOM must not hide an item on line 1 from the count
     except (OSError, ValueError) as exc:   # UnicodeDecodeError is a ValueError
         print(f"WARNING: load-sensitive list: {STATE} not readable ({exc}); 0 ids", flush=True)
         return set()
-    section = re.search(r"^- Load-sensitive list.*?(?=^- |^#|\Z)", text, re.MULTILINE | re.DOTALL)
-    flat = re.sub(r"\s+", " ", section.group(0)) if section else ""
-    # a path such as scripts/test_parallel.py is not an entry: no word, '/', '\' or '.' around it
-    ids = set(re.findall(r"(?<![\w/\\.])(test_\w+(?:\.\w+){0,2})(?![\w/\\.])", flat))
+    try:
+        item = _load_sensitive_item(text)
+    except ValueError as exc:
+        print(f"WARNING: load-sensitive list: {STATE} {exc}; 0 ids", flush=True)
+        return set()
+    flat, unclear, extra = _mark_reasons(*item)
+    # left to right: exact id, reason mark, then "," or "and" before the next id. Any other text ends the
+    # list for good, so an id after it never counts, whatever separator stands before that id
+    # a name that a line end may have cut is no id: a bare one with "." and more text behind it ("test_ui. A.test_x"),
+    # any one followed by ".name" or by ". name.name"
+    entry = re.compile(r"(`)?(test_\w+(?:\.\w+){0,2})(?(1)`|(?! ?\. ?[^ ]))(?: ?\0)*(?! ?\0| ?::| ?\.(?:\w| \w+\.\w))"
+                       r"(?=[ ,]|[.;:](?: |$)|$|(?<=\0)[)`]) ?")
+    separator = re.compile(r"(?:, ?and(?= |$)|,|and(?= |$)) ?")
+    module_end = re.compile(r"[.;](?: |$)|$")
+    header = re.match(r"- Load-sensitive list[ \0]*: ?", flat)
+    ids, at = set(), header.end() if header else 0
+    joined, rest = [], at   # modules before a bare "and": entries only if an entry follows; rest: first unused text
+    limit = flat.find("\0") if unclear and "\0" in flat else len(flat)   # the header's own bracket counts as well
+    while at <= limit and (m := entry.match(flat, at)):
+        sep = separator.match(flat, m.end())
+        module = "." not in m[2]
+        if module and not sep and not module_end.match(flat, m.end()):
+            break   # "`test_ui` ids rerun too" is prose about a module, not the module's entry
+        joined.append(m[2])
+        at = sep.end() if sep else m.end()
+        if not (module and sep and sep[0].startswith("and")):
+            ids.update(joined)
+            joined, rest = [], at
+        if not sep:
+            break
+    ignored = flat[rest:].replace("\0", "(...)").strip(" .")
+    if ignored or unclear:   # an unclear bracket may have swallowed entries: never silent
+        why = ' (the item holds an extra ")")' if extra else " (unclear where a reason ends)" if unclear else ""
+        print(f"WARNING: load-sensitive list: no exact id, ignored from here on: {ignored[:200]!r}{why}",
+              file=sys.stderr, flush=True)
     print(f"{'' if ids else 'WARNING: '}load-sensitive list: {len(ids)} ids from {STATE}", flush=True)
-    for entry in sorted(ids):
-        if not _names_a_test(entry):
-            print(f"WARNING: load-sensitive entry matches no test: {entry}", flush=True)
+    modules: dict[str, set[tuple[str, str]] | OSError | None] = {}
+    for test_id in sorted(ids):
+        if _names_a_test(test_id, modules) is False:
+            print(f"WARNING: load-sensitive entry matches no test: {test_id}", flush=True)
     return ids
 
 
-def _names_a_test(entry: str) -> bool:
+def _names_a_test(entry: str, modules: dict[str, set[tuple[str, str]] | OSError | None]) -> bool | None:
+    """None: the module file could not be read, so the entry is not validated (warned here). ``modules`` keeps
+    what each file defines (None: no such file), so a file is read once however many entries name it."""
     module, *rest = entry.split(".")
-    path = TESTS / f"{module}.py"
-    if not path.is_file():
-        return False
-    source = path.read_text(encoding="utf-8", errors="replace")
-    return all(re.search(rf"^\s*{kind} {re.escape(name)}\b", source, re.MULTILINE)
-               for kind, name in zip(("class", "def"), rest))
+    if module not in modules:
+        path = TESTS / f"{module}.py"
+        try:   # is_file() itself can raise (name too long); the file can vanish or be locked after it
+            modules[module] = set(_DEFINITION.findall(path.read_text(
+                encoding="utf-8", errors="replace"))) if path.is_file() else None
+        except OSError as exc:
+            modules[module] = exc
+    defined = modules[module]
+    if isinstance(defined, OSError):
+        print(f"WARNING: load-sensitive entry not validated: {entry} ({defined})", flush=True)
+        return None
+    return defined is not None and set(zip(("class", "def"), rest)) <= defined
 
 
 def _listed(allowed: set[str], module: str, key: str) -> bool:
