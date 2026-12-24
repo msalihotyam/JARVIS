@@ -34,9 +34,14 @@ given and sent with sendPhoto. No Telegram module imports the face package, so t
 md_blocks.parse and tg_render.render) and hand it to talk_tg_out.step and resend; nothing does that yet.
 TGPHOTO1FIX: the picture stands in for the table's text, so a table it would not show whole stays text.
 TGPHOTO1FIX2: it stays text too unless the picture shows every cell as the source has it, compared cell by cell.
+
+TGDOC1: Documents is talk_tg_out's documents port: a file JARVIS wrote, read from the output folder it is given,
+put through the phone filter and sent with sendDocument. The service host has to make it too; nothing does that yet.
 """
 from __future__ import annotations
 
+import html
+import io
 import os
 import re
 import secrets
@@ -44,6 +49,7 @@ import stat
 import tempfile
 import threading
 import weakref
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,6 +76,13 @@ _PIC_CHARS = re.compile("[ -~\xa0-\xac\xae-\u0148\u014a-\u017f\u0391-\u03a1\u03a
                         "\u2030-\u203a\u20ac\u20ba\u2122\u2190-\u2199\u2212\u221e\u2248\u2260\u2264\u2265\u2605\u2606"
                         "\u26a0\u2713\u2717]*")
 _PIC_ARROW = re.compile("->|<-|=>|<==")  # the font draws these, and longer ones with them, as one arrow
+# a file JARVIS wrote: a plain name directly in the output folder, with one of the kinds it writes
+_DOC_NAME = re.compile(r'[^\\/:*?"<>|\x00-\x1f]{1,95}\.(?:csv|md|html|svg|docx|xlsx)')
+DOC_PARTS, DOC_UNPACKED, DOC_TEXT = 1000, 32 * 2**20, 4 * 2**20  # members, their bytes, characters to screen
+_DOC_FONT = "\uff2d\uff33 \uff30\u30b4\u30b7\u30c3\u30af"  # in every .xlsx theme; the filter sees a look-alike word
+_DOC_TAG = re.compile("<[^<>]*>")
+_DOC_BLOCK = re.compile(r"</?(?:\w+:)?(?:p|br|tab|cr|tc|tr|row|c|si|div|li|td|th|h[1-6]|text|title)\b[^<>]*>")
+_DOC_VALUE = re.compile("=\\s*(?:\"([^\"]*)\"|'([^']*)')")
 _PIC_NARROW = frozenset("abcdefghijklnopqrstuvxyzçğıöşü0123456789 .,:;'!|()/-")
 _STORE_REASONS = ("not_windows", "read_error", "missing", "malformed")
 
@@ -873,6 +886,105 @@ class Pictures:
                 return self._client.upload("sendPhoto", chat_id, path, "resim.png")
 
             sent = upload() if self._jobs is None else self._jobs.send_to_phone("resim", upload)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass  # still held by a scanner: the answer below stays true
+        return type(sent) is telegram_client.Ok
+
+
+def _office_xml(raw):
+    """The XML of every part of a .docx or .xlsx as one text, or None for a part that cannot be screened."""
+    out, left = [], DOC_UNPACKED
+    with zipfile.ZipFile(io.BytesIO(raw)) as pack:
+        parts = pack.infolist()
+        if len(parts) > DOC_PARTS:
+            return None
+        for part in parts:
+            if part.filename.endswith((".jpeg", ".png")):
+                continue  # a picture has no text the filter could read
+            if not part.filename.endswith((".xml", ".rels")):
+                return None
+            with pack.open(part) as file:
+                data = file.read(left + 1)
+            left -= len(data)
+            if left < 0:
+                return None
+            out.append(data.decode("utf-8"))
+    text = "\n".join(out)
+    return None if "<!" in text else text  # a comment or CDATA would hide text from the tag patterns
+
+
+def _doc_text(name, raw):
+    """Everything a reader of the file can see, for the filter; None when that cannot be told."""
+    if name.endswith((".csv", ".md")):
+        return raw.decode("utf-8-sig")
+    office = name.endswith((".docx", ".xlsx"))
+    text = _office_xml(raw) if office else raw.decode("utf-8-sig")
+    if text is None:
+        return None
+    values = dict.fromkeys(html.unescape(one or two) for one, two in _DOC_VALUE.findall(text))
+    values.pop(_DOC_FONT, None)  # this exact value only
+    # " \n" below: the filter also reads the text without line ends, and two values are never one word
+    # tags dropped joins a word cut over several runs; tags as line ends keeps separate words apart
+    views = (_DOC_TAG.sub("", _DOC_BLOCK.sub("\n", text)), _DOC_TAG.sub("\n", text))
+    return "\n".join(([] if office else [text]) + [html.unescape(view) for view in views] + [" \n".join(values)])
+
+
+class Documents:
+    """talk_tg_out's documents port (TGDOC1). out_folder is where JARVIS writes its files (job_sources.out_root),
+    store_folder lies inside the client's store root and holds a copy only while it is uploaded; redact is the phone
+    filter, halt the host's stop event, jobs the Sources whose gate the upload goes through. A web address in a file
+    is no reason to hold it back; a key or token is. Never raises; no reason is told or logged."""
+
+    def __init__(self, client, redact, out_folder, store_folder, halt, *, jobs=None):
+        self._client, self._redact, self._halt, self._jobs = client, redact, halt, jobs
+        self._out, self._store = out_folder, store_folder
+        for left in Path(store_folder).glob("tgdoc-????????.*"):  # mkstemp's names: a copy _send could not remove
+            try:
+                left.unlink()
+            except OSError:
+                pass  # still held: the next start tries again
+
+    def send(self, name, chat_id):
+        """One upload, no retry; True only when Telegram took it."""
+        try:
+            if self._halt.is_set() or type(name) is not str or not _DOC_NAME.fullmatch(name):
+                return False
+            raw = self._read(name)
+            return raw is not None and self._clean(name, raw) and self._send(name, raw, chat_id)
+        except Exception:  # noqa: BLE001 - no exception text: it could carry a path or the file
+            return False
+
+    def _read(self, name):
+        """The file's bytes, or None: only a regular file (no link) directly in the output folder, 20 MiB at most."""
+        path, cap = os.path.join(self._out, name), telegram_client.UPLOAD_CAPS["sendDocument"]
+        seen = os.lstat(path)
+        if not stat.S_ISREG(seen.st_mode):
+            return None
+        with open(path, "rb") as file:
+            if not os.path.samestat(seen, os.fstat(file.fileno())):
+                return None  # swapped for a link after the look
+            raw = file.read(cap + 1)
+        return raw if 0 < len(raw) <= cap else None
+
+    def _clean(self, name, raw):
+        text = _doc_text(name, raw)
+        return text is not None and len(text) <= DOC_TEXT and self._redact(text).flagged is False
+
+    def _send(self, name, raw, chat_id):
+        handle, path = tempfile.mkstemp(prefix="tgdoc-", suffix=Path(name).suffix, dir=self._store)
+        try:
+            with os.fdopen(handle, "wb") as file:
+                file.write(raw)  # the bytes that were screened, whatever happens to the file meanwhile
+
+            def upload(_title=None):
+                if self._halt.is_set():  # set while the job gate waited
+                    raise RuntimeError("halt")  # the job ends as failed, send() answers False
+                return self._client.upload("sendDocument", chat_id, path, name)
+
+            sent = upload() if self._jobs is None else self._jobs.send_to_phone("dosya", upload)
         finally:
             try:
                 os.unlink(path)

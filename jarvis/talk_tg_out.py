@@ -20,6 +20,10 @@ the plain copy, the text exactly as written. A star, underscore or backtick that
 TGPHOTO1: pictures is optional: draw(source) -> PNG bytes | None and send(picture, chat_id) -> bool. With it a
 clean reply's charts and its tables too large for text go as pictures before the text, under the same one attempt
 record; one that is not drawn or not sent stays CHART_LINE or the table as written. Without it nothing changes.
+
+TGDOC1: documents is optional: send(name, chat_id) -> bool. With it the files named on a clean reply's "Dosya:" line
+follow the text as documents, each tried once under the same one attempt record; one that is refused or not sent
+stays a name. Without it nothing changes.
 """
 
 from dataclasses import dataclass, replace
@@ -107,7 +111,7 @@ class _Run:
     def __init__(self, delivery_log, client, chat_id, budget, now, redact, names=None):
         self.log, self.client, self.chat_id, self.left, self.now = delivery_log, client, chat_id, budget, now
         self.redact, self.names, self.words = redact, names, None
-        self.budget, self.pictures = budget, None
+        self.budget, self.pictures, self.documents, self.shown = budget, None, None, ()
 
     def _spend(self, need):
         if self.left < need:
@@ -141,6 +145,11 @@ class _Run:
         """One picture, one try; True only when the port says it arrived."""
         self._spend(1)
         return _call(lambda: self.pictures.send(picture, self.chat_id)) is True
+
+    def document(self, name):
+        """One file, one try; the reply is already there, so what the port says changes nothing."""
+        self._spend(1)
+        _call(lambda: self.documents.send(name, self.chat_id))
 
 
 def _call(fn):
@@ -252,6 +261,7 @@ def _copy(line, run):
     PPTG1: only the first line of a failed reply's word is checked against _WORDS, because its one producer
     (LocalService.fail_word_for) puts nothing but its fixed retry line after it."""
     plain, text, names = _plain_copy(line, run)
+    run.shown = names  # the names this copy shows: only these files may follow it
     if line.kind != "reply" or not plain or _held(plain):  # a held or refused copy is never tried again
         return plain
     return _call(lambda: _formatted(line.key, text, names, plain, run)) or plain
@@ -521,10 +531,23 @@ def _told(line, run, base, sent):
     return copy if copy and not _held(copy) and len(copy) <= len(base) else base
 
 
-def _attempt(run, suffix, requests, line=None, pictures=None):
+def _documents(line, run, base, pictures):
+    """The names whose files follow the text of this reply: () for a copy that is held, refused or shows no names."""
+    if run.documents is None or line.kind != "reply" or not base or _held(base) or not _clean(line.text, run.redact):
+        return ()  # the whole text as written, chart sources included, has passed the filter
+    used = 2 + len(base) + len(pictures)
+    # a file costs one unit like a message; what one whole step cannot pay for stays a name
+    files = tuple(dict.fromkeys(run.shown))[:max(0, run.budget - 1 - used)]
+    if files and run.left < used + len(files):
+        raise _Stop  # the next step has the budget: nothing is recorded or sent now
+    return files
+
+
+def _attempt(run, suffix, requests, line=None, pictures=None, documents=()):
     """Attempt record first, then the send, then the outcome. None when the record already existed.
 
-    TGPHOTO1: the pictures of line go first; the first one that fails ends them, and the text says which came."""
+    TGPHOTO1: the pictures of line go first; the first one that fails ends them, and the text says which came.
+    TGDOC1: the documents go last, after the outcome is recorded, and only behind a text that arrived."""
     pictures = pictures or {}
     got = run.mark("attempt:" + suffix, "attempt", 2 + len(requests or ()))
     if got == "exists":
@@ -548,6 +571,9 @@ def _attempt(run, suffix, requests, line=None, pictures=None):
             break
     if result != UNKNOWN:
         run.mark(result + ":" + suffix, result)
+    if result == SENT:
+        for name in documents:
+            run.document(name)
     return result
 
 
@@ -593,20 +619,22 @@ def _open(reply_lines, delivery_log, client, clock, settings, redact, names=None
 
 
 def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None,
-         pictures=None):
+         pictures=None, documents=None):
     """Send the phone copy of each reply without a delivery record, oldest first, within budget.
     words: optional reply key -> short word for a failed reply (FAILSHOW1); None keeps FAILED_TEXT.
-    pictures: optional port for charts and large tables (TGPHOTO1); None keeps them text."""
+    pictures: optional port for charts and large tables (TGPHOTO1); None keeps them text.
+    documents: optional port for the files a reply names (TGDOC1); None sends the names only."""
     return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact, names, words,
-                    pictures)
+                    pictures, documents)
 
 
-def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None, pictures=None):
+def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None, pictures=None,
+          documents=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, cap = got
-    run.words, run.pictures = words, pictures
+    run.words, run.pictures, run.documents = words, pictures, documents
     order = sorted((line.time, k) for k, line in replies.items()
                    if "attempt:" + k not in keys and "skipped:" + k not in keys)
     # A notice covers the replies read up to its anchor (log position, not time: a late write can
@@ -631,7 +659,8 @@ def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None
             skipped, done = skipped + 1, done + 1
         for k in fresh:
             base = _copy(replies[k], run)
-            result = _attempt(run, k, base, replies[k], _pictures(replies[k], run, base))
+            drawn = _pictures(replies[k], run, base)
+            result = _attempt(run, k, base, replies[k], drawn, _documents(replies[k], run, base, drawn))
             done += 1
             if result is not None:
                 outcomes.append((k, result))
@@ -641,18 +670,19 @@ def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None
 
 
 def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None,
-           pictures=None):
+           pictures=None, documents=None):
     """The only way to try a reply again: a numbered new attempt, same order and words as step()."""
     return _guarded(_resend, key, reply_lines, delivery_log, client, clock, settings, redact, names, words,
-                    pictures)
+                    pictures, documents)
 
 
-def _resend(key, reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None, pictures=None):
+def _resend(key, reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None, pictures=None,
+            documents=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, _ = got
-    run.words, run.pictures = words, pictures
+    run.words, run.pictures, run.documents = words, pictures, documents
     if type(key) is not str or key not in replies:
         return Refusal("no_such_reply")
     n = max(_numbers(key, keys), default=0) + 1
@@ -660,8 +690,9 @@ def _resend(key, reply_lines, delivery_log, client, clock, settings, redact, nam
         return Refusal("attempt_limit")  # status() could not see a longer attempt number
     try:
         base = _copy(replies[key], run)
-        result = _attempt(run, key if n == 1 else f"{key}#{n}", base, replies[key],
-                          _pictures(replies[key], run, base))
+        drawn = _pictures(replies[key], run, base)
+        result = _attempt(run, key if n == 1 else f"{key}#{n}", base, replies[key], drawn,
+                          _documents(replies[key], run, base, drawn))
     except _Stop:
         return Refusal("log_unknown")
     if result is None:

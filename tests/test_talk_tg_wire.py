@@ -1,17 +1,20 @@
 """TGWIRE1C: talk_tg_wire builds the phone pieces only behind K24; fake client and fake store reader only."""
 import dataclasses
+import io
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
 from jarvis import job_sources, job_stop, talk_redact, talk_tg_in, talk_tg_out, talk_tg_wire
-from jarvis import telegram_client, telegram_offset, telegram_token, tg_status
+from jarvis import studio_deps, studio_xlsx, telegram_client, telegram_offset, telegram_token, tg_status
 from jarvis.face import local_service, md_blocks, tg_render
 from tests.adversarial import each, narrow_stdout
 from tests.test_talk_tg_in import CHAT, text
@@ -814,6 +817,258 @@ class PicturesTest(unittest.TestCase):
             self.assertEqual(wire._PIC_BREAK.split(cell), tg_render._lines(cell), ascii(cell))
         one = tg_render.render(md_blocks.parse("| a |\n| --- |\n| b |").blocks[0], timeout_s=60.0)
         self.assertEqual(int.from_bytes(one[20:24], "big"), wire.PIC_PAD * 2 + wire.PIC_HEAD + wire.PIC_ROW)
+
+
+KEY = "sk-ant-api03-" + "A" * 40
+FONT = "\uff2d\uff33 \uff30\u30b4\u30b7\u30c3\u30af"
+
+
+def pack(parts):
+    """A .docx or .xlsx container of these parts."""
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as file:
+        for name, body in parts.items():
+            file.writestr(name, body)
+    return raw.getvalue()
+
+
+def docx(body="<w:p><w:r><w:t>Aylık ra</w:t></w:r><w:r><w:t>por</w:t></w:r></w:p>", **more):
+    """The parts Word files have, by hand: python-docx is not installed where the suite runs."""
+    head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    office = "http://schemas.openxmlformats.org/"
+    parts = {
+        "[Content_Types].xml": f'{head}<Types xmlns="{office}package/2006/content-types"/>',
+        "_rels/.rels": f'{head}<Relationships><Relationship Id="rId1" Type="{office}x" Target="word/document.xml"/>'
+                       "</Relationships>",
+        "word/document.xml": f'{head}<w:document xmlns:w="{office}wordprocessingml/2006/main"><w:body>{body}</w:body>'
+                             "</w:document>",
+        "word/_rels/document.xml.rels": f'{head}<Relationships><Relationship Id="rId9" TargetMode="External" '
+                                        'Target="https://example.com/satis?id=7"/></Relationships>',
+        "word/theme/theme1.xml": f'{head}<a:theme><a:font script="Jpan" typeface="{FONT}"/></a:theme>',
+        "docProps/core.xml": f"{head}<cp:coreProperties><dc:title>Rapor</dc:title></cp:coreProperties>",
+        "docProps/thumbnail.jpeg": b"\xff\xd8\xff\xe0 picture"}
+    return pack({**parts, **more})
+
+
+class DocumentsTest(unittest.TestCase):
+    """TGDOC1: the documents port over the output folder and sendDocument; every doubt is False and no upload."""
+
+    def setUp(self):
+        no_socket(self)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root, self.out, self.store = Path(tmp.name), Path(tmp.name) / "out", Path(tmp.name) / "store"
+        self.out.mkdir()
+        self.store.mkdir()
+        self.halt, self.client = threading.Event(), Uploads()
+
+    def docs(self, client=None, redact=talk_redact.redact, **kw):
+        return talk_tg_wire.Documents(client or self.client, redact, self.out, self.store, self.halt, **kw)
+
+    def sent(self, name, raw, **kw):
+        (self.out / name).write_bytes(raw)
+        got = self.docs(**kw).send(name, CHAT)
+        self.assertEqual(list(self.store.iterdir()), [])
+        return got
+
+    def reply(self, *names, docs=None):
+        """One reply that names these files goes through the real send path; the texts and uploads it made."""
+        talk_tg_out.step([reply(1)], Log(), self.client, NOW, {"enabled": True, "chat_id": CHAT},
+                         redact=talk_redact.redact, names=lambda _key: names, documents=docs or self.docs())
+        return self.client.calls, [(got[0], got[3]) for got in self.client.got]
+
+    def test_neg_path_outside_output_folder_refused(self):
+        (self.root / "gizli.md").write_bytes(b"x")
+        (self.out / "alt").mkdir()
+        (self.out / "alt" / "a.md").write_bytes(b"x")
+        outside = str(self.root / "gizli.md")
+        for name in ("../gizli.md", "..\\gizli.md", outside, outside.replace("\\", "/"), "alt/a.md", "alt\\a.md",
+                     "/gizli.md", "\\\\127.0.0.1\\c$\\a.md", "//?/" + outside, "C:gizli.md", "a.md:b.md"):
+            with mock.patch.object(os, "lstat", side_effect=AssertionError("path touched")) as look:
+                self.assertIs(self.docs().send(name, CHAT), False, name)
+            look.assert_not_called()  # refused by the name alone
+        self.assertEqual(self.client.got, [])
+
+    def test_neg_missing_file_sends_names_only(self):
+        self.assertEqual(self.reply("yok.md"), (["cevap\nDosya: yok[.]md"], []))
+
+    def test_neg_file_over_20_mib_not_sent(self):
+        self.assertEqual(telegram_client.UPLOAD_CAPS["sendDocument"], 20 * 1024 * 1024)
+        with open(self.out / "big.md", "wb") as file:
+            os.truncate(file.fileno(), 20 * 1024 * 1024 + 1)
+        with mock.patch.object(talk_tg_wire, "_doc_text", side_effect=AssertionError("read whole")) as look:
+            self.assertIs(self.docs().send("big.md", CHAT), False)
+        look.assert_not_called()
+        with mock.patch.dict(telegram_client.UPLOAD_CAPS, {"sendDocument": 4}):
+            self.assertEqual((self.sent("a.md", b"12345"), self.sent("a.md", b"1234")), (False, True))
+
+    def test_neg_an_odd_name_is_refused(self):
+        class Text(str):
+            pass
+        (self.out / "a.md").write_bytes(b"x")
+        for name in (Text("a.md"), None, 7, b"a.md", ["a.md"], "", "a", ".md", "a.MD", "a.exe", "a.md.exe", "a.md ",
+                     "a.md\n", "a\n.md", "a\x00.md", "a*.md", "CON", "x" * 96 + ".md"):
+            self.assertIs(self.docs().send(name, CHAT), False, repr(name)[:80])
+        self.assertEqual(self.client.got, [])
+        self.assertIs(self.docs().send("a.md", CHAT), True)
+
+    def test_neg_a_link_or_a_swapped_file_is_refused(self):
+        (self.out / "a.md").write_bytes(b"x")
+        (self.out / "b.md").write_bytes(b"y")
+        real, other = os.lstat(self.out / "a.md"), os.lstat(self.out / "b.md")
+        link = NS(st_mode=stat.S_IFLNK | 0o777, st_ino=real.st_ino, st_dev=real.st_dev)
+        self.assertTrue(os.path.samestat(link, real))  # only the kind of file differs
+        for seen in (link, other):
+            with mock.patch.object(os, "lstat", return_value=seen):
+                self.assertIs(self.docs().send("a.md", CHAT), False)
+        self.assertEqual(self.client.got, [])
+        self.assertIs(self.docs().send("a.md", CHAT), True)
+
+    def test_neg_an_empty_file_is_not_sent(self):
+        self.assertIs(self.sent("a.md", b""), False)
+        self.assertEqual(self.client.got, [])
+
+    def test_neg_a_key_in_a_file_holds_it_back(self):
+        code = "".join(f"&#{ord(c)};" for c in KEY)
+        runs = f"<w:p><w:r><w:t>{KEY[:9]}</w:t></w:r><w:r><w:t>{KEY[9:]}</w:t></w:r></w:p>"
+        files = [("a.csv", f"ad;{KEY}\n"), ("a.md", f"x\n{KEY}\n"), ("a.html", f"<p>{KEY}</p>"),
+                 ("b.html", f"<p>{KEY[:9]}<b>{KEY[9:]}</b></p>"), ("c.html", f"<p>{code}</p>"),
+                 ("d.html", f"<a title='{code}'>x</a>"), ("e.html", f"<p>x</p><!-- {KEY} -->"),
+                 ("a.svg", f"<svg><text>{KEY}</text></svg>"), ("f.md", f"\ufeff{KEY}")]
+        for name, body in files:
+            self.assertIs(self.sent(name, body.encode()), False, name)
+        for name, raw in (("a.docx", docx(runs)), ("b.docx", docx(f"<w:p><w:r><w:t>{code}</w:t></w:r></w:p>")),
+                          ("c.docx", docx(**{"docProps/core.xml": f"<a><b>{KEY}</b></a>"})),
+                          ("d.docx", docx(**{"word/_rels/document.xml.rels": f'<a Target="{KEY}"/>'})),
+                          ("e.docx", docx(**{"docProps/app.xml": f"<a><x>ab1</x><y>{KEY}</y></a>"})),
+                          ("a.xlsx", pack({"xl/worksheets/sheet1.xml": f"<c><v>{KEY}</v></c>"}))):
+            self.assertIs(self.sent(name, raw), False, name)
+        self.assertEqual(self.client.got, [])
+
+    def test_neg_a_file_the_filter_cannot_read_is_held_back(self):
+        one = "<a>x</a>"
+        for name, raw in (("a.md", b"\xff\xfea\x00"), ("a.html", b"\xe7"), ("a.docx", b"not a zip"),
+                          ("b.docx", docx(**{"word/vba.bin": b"x"})), ("c.docx", docx("<!-- x -->")),
+                          ("d.docx", docx("<![CDATA[x]]>")), ("e.docx", docx(**{"word/x.xml": b"\xe7"})),
+                          ("f.docx", docx()[:-30])):
+            self.assertIs(self.sent(name, raw), False, name)
+        self.assertEqual(self.client.got, [])
+        whole = {"a.xml": one, "b.xml": one}
+        with mock.patch.multiple(talk_tg_wire, DOC_PARTS=2, DOC_UNPACKED=16):
+            self.assertIs(self.sent("a.xlsx", pack(whole)), True)
+        for cap in ({"DOC_PARTS": 1}, {"DOC_UNPACKED": 15}):
+            with mock.patch.multiple(talk_tg_wire, **cap):
+                self.assertIs(self.sent("a.xlsx", pack(whole)), False, cap)
+        with mock.patch.object(talk_tg_wire, "DOC_TEXT", 4):
+            self.assertEqual((self.sent("a.md", b"12345"), self.sent("a.md", b"1234")), (False, True))
+        self.assertEqual((talk_tg_wire.DOC_PARTS, talk_tg_wire.DOC_UNPACKED, talk_tg_wire.DOC_TEXT),
+                         (1000, 32 * 2**20, 4 * 2**20))
+
+    def test_neg_only_a_plain_clean_answer_of_the_filter_counts(self):
+        def boom(_text):
+            raise RuntimeError(KEY)
+        for flt in (lambda _t: talk_redact.Refusal("too_long"), lambda _t: NS(flagged=0), lambda _t: NS(flagged=None),
+                    lambda _t: None, boom):
+            self.assertIs(self.sent("a.md", b"x", redact=flt), False)
+        # a file that gives no text is held back whatever the filter says about nothing
+        self.assertIs(self.sent("a.docx", docx(**{"word/x.bin": b"x"}), redact=lambda _t: NS(flagged=False)), False)
+        self.assertEqual(self.client.got, [])
+
+    def test_only_the_exact_theme_font_is_left_out_of_the_screened_text(self):
+        for value, clean in ((FONT, True), (FONT + "x", False)):
+            raw = docx(**{"word/theme/theme1.xml": f'<a:font typeface="{value}"/>'})
+            self.assertIs(self.sent("a.docx", raw), clean, ascii(value))
+        self.assertIs(self.sent("b.docx", docx(f"<w:p><w:r><w:t>{FONT}</w:t></w:r></w:p>")), False)  # as text it counts
+
+    def test_neg_a_stopping_host_sends_nothing(self):
+        self.halt.set()
+        with mock.patch.object(os, "lstat", side_effect=AssertionError("path touched")) as look:
+            self.assertIs(self.sent("a.md", b"x"), False)
+        look.assert_not_called()
+        self.halt.clear()
+
+        def gate(_title, send):
+            self.halt.set()  # the host stops while the job gate waits
+            return send(None)
+        self.assertIs(self.sent("a.md", b"x", jobs=NS(send_to_phone=gate)), False)
+        self.assertEqual(self.client.got, [])
+
+    def test_neg_only_telegrams_ok_is_true_and_there_is_one_try(self):
+        def boom():
+            raise RuntimeError("x")
+        for answer, want in ((lambda: telegram_client.Ok({}), True), (lambda: None, False), (lambda: True, False),
+                             (lambda: telegram_client.Refused("x"), False), (boom, False)):
+            client = Uploads(answer)
+            self.assertIs(self.sent("a.md", b"x", client=client), want)
+            self.assertEqual(len(client.got), 1)
+
+    def test_the_upload_goes_through_the_job_gate(self):
+        titles = []
+
+        def gate(title, send):
+            titles.append(title)
+            return send(title)
+        self.assertIs(self.sent("a.md", b"x", jobs=NS(send_to_phone=gate)), True)
+        self.assertEqual((titles, len(self.client.got)), (["dosya"], 1))
+        shut = NS(send_to_phone=lambda _title, _send: job_sources.Refused("busy"))
+        self.assertIs(self.sent("a.md", b"x", jobs=shut), False)
+        self.assertEqual(len(self.client.got), 1)
+
+    def test_neg_a_held_copy_changes_no_answer_and_the_next_start_removes_it(self):
+        (self.out / "a.md").write_bytes(b"x")
+        with mock.patch.object(os, "unlink", side_effect=PermissionError("x")):
+            self.assertIs(self.docs().send("a.md", CHAT), True)
+        left = list(self.store.iterdir())
+        self.assertEqual(len(left), 1)
+        mine = self.store / "tgdoc-notes.md"  # another name than mkstemp's: not ours
+        mine.write_bytes(b"x")
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("x")):
+            self.docs()  # still held: no exception
+        self.assertEqual(len(list(self.store.iterdir())), 2)
+        self.docs()
+        self.assertEqual(list(self.store.iterdir()), [mine])
+
+    def test_neg_a_missing_store_or_output_folder_is_false(self):
+        for out, store in ((self.root / "yok", self.store), (self.out, self.root / "yok")):
+            (self.out / "a.md").write_bytes(b"x")
+            port = talk_tg_wire.Documents(self.client, talk_redact.redact, out, store, self.halt)
+            self.assertIs(port.send("a.md", CHAT), False)
+        self.assertEqual(self.client.got, [])
+
+    def test_race_a_file_rewritten_during_the_send_goes_as_screened(self):  # CK10
+        def gate(_title, send):
+            (self.out / "a.md").write_bytes(KEY.encode())  # the brain writes the file again after the check
+            return send(None)
+        self.assertIs(self.sent("a.md", b"temiz", jobs=NS(send_to_phone=gate)), True)
+
+        def screen(text):
+            (self.out / "a.md").write_bytes(KEY.encode())  # or right after the filter has read it
+            return talk_redact.redact(text)
+        self.assertIs(self.sent("a.md", b"temiz", redact=screen), True)
+        self.assertEqual([got[2] for got in self.client.got], [b"temiz"] * 2)
+
+    def test_docx_sent_as_document(self):
+        raw = docx()  # with a web address in it: no reason to hold it back
+        (self.out / "Aylık rapor.docx").write_bytes(raw)
+        texts, files = self.reply("Aylık rapor.docx")
+        self.assertEqual((texts, files), (["cevap\nDosya: Aylık rapor[.]docx"], [("sendDocument", "Aylık rapor.docx")]))
+        self.assertEqual((self.client.got[0][1], self.client.got[0][2]), (CHAT, raw))
+        self.assertEqual(list(self.store.iterdir()), [])
+
+    def test_a_real_spreadsheet_in_real_size_is_sent(self):
+        rows = [["Şehir", "Tutar", "Kaynak"]] + [[f"Satır {n}", n, f"https://example.com/{n}"] for n in range(500)]
+        raw = studio_xlsx.render_xlsx({"sheets": [{"name": "Satış", "header": True, "rows": rows}]})
+        if type(raw) is bytes:
+            self.assertIs(self.sent("satis.xlsx", raw), True)
+            rows[250][0] = KEY
+            raw = studio_xlsx.render_xlsx({"sheets": [{"name": "Satış", "header": True, "rows": rows}]})
+            self.assertIs(self.sent("satis.xlsx", raw), False)
+        else:  # no openpyxl on this machine
+            self.assertEqual(raw, studio_deps.Refused(studio_deps.STUDIO_MISSING))
+
+    def test_a_text_file_with_a_web_address_is_sent(self):
+        for name in ("a.md", "a.csv", "a.html", "a.svg"):
+            self.assertIs(self.sent(name, "<p>Kaynak: https://example.com/a?b=1 çğış</p>".encode()), True, name)
 
 
 if __name__ == "__main__":

@@ -1049,5 +1049,200 @@ class PictureTest(unittest.TestCase):
         self.assertEqual((got.outcomes, got.pending), ((("reply:r1", "sent"), ("reply:r2", "sent")), 0))
 
 
+class Docs:
+    """A documents port: each send is recorded and answered from a function."""
+
+    def __init__(self, send=lambda: True, events=None):
+        self.result, self.sent, self.events = send, [], events if events is not None else []
+
+    def send(self, name, chat_id):
+        self.sent.append((name, chat_id))
+        self.events.append(("document", name))
+        return self.result()
+
+
+FILES = ("rapor.docx", "tablo.xlsx")
+
+
+class DocumentTest(unittest.TestCase):
+    """TGDOC1: the files a sent reply names follow it as documents; every doubt leaves the names only."""
+
+    def go(self, docs, files=FILES, text="cevap", settings=S, flt=clean, kind="reply", client=None, **kw):
+        log, fake, events = ports()
+        docs.events, client = events, client or fake
+        got = out.step([reply(1, text, kind)], log, client, Clock(), settings, redact=flt, names=lambda _key: files,
+                       documents=docs, **kw)
+        return got, [body["text"] for _method, body in client.calls], events
+
+    def test_neg_more_than_five_files_sends_names_only(self):
+        many = tuple(f"n{n}.md" for n in range(6))
+        docs = Docs()
+        got, texts, _ = self.go(docs, many)
+        log, client, _ = ports()
+        out.step([reply(1)], log, client, Clock(), S, redact=clean, names=lambda _key: many)
+        self.assertEqual((docs.sent, texts), ([], [body["text"] for _method, body in client.calls]))  # today's copy
+        self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
+        self.go(docs, many[:5])
+        self.assertEqual(docs.sent, [(name, 4242) for name in many[:5]])
+
+    def test_neg_document_sent_at_most_once(self):
+        def boom():
+            raise OSError("x")
+        for result in (lambda: True, lambda: False, lambda: None, lambda: 1, boom):
+            log, client, _ = ports()
+            docs = Docs(result)
+            for _ in range(3):
+                got = out.step([reply(1)], log, client, Clock(), S, redact=clean, names=lambda _key: FILES,
+                               documents=docs)
+                self.assertNotIsInstance(got, out.Refusal)
+            self.assertEqual(docs.sent, [(name, 4242) for name in FILES])  # one failed file does not stop the next
+            self.assertEqual((len(client.calls), got.pending), (1, 0))
+
+    def test_neg_no_attempt_record_no_document(self):
+        for mode in ("failed", "unknown", "raises", "landed", "exists"):
+            log, client, _ = ports(fault=lambda key: mode)
+            docs = Docs()
+            out.step([reply(1)], log, client, Clock(), S, redact=clean, names=lambda _key: FILES, documents=docs)
+            self.assertEqual((docs.sent, client.calls), ([], []), mode)
+
+    def test_neg_two_hosts_at_once_send_one_document(self):  # CK10
+        lock, both = threading.Lock(), threading.Barrier(2)
+
+        class Shared(Log):
+            def append(self, key, line):
+                with lock:
+                    return super().append(key, line)
+
+        def names(_key):
+            both.wait(60)  # both hosts read the log before either one records its attempt
+            return FILES[:1]
+        log, client, docs = Shared(), Client(), Docs()
+        hosts = [threading.Thread(target=out.step, args=([reply(1)], log, client, Clock(), S),
+                                  kwargs={"redact": clean, "names": names, "documents": docs}) for _ in range(2)]
+        for host in hosts:
+            host.start()
+        for host in hosts:
+            host.join()
+        self.assertEqual((docs.sent, len(client.calls)), ([(FILES[0], 4242)], 1))
+
+    def test_neg_secret_reply_sends_no_document(self):
+        docs = Docs()
+        for text in ("anahtar sk-ant-api03-" + "A" * 40, "api_key: sk-ant-api03-" + "B" * 40):
+            self.go(docs, text=text, flt=redact)
+        self.assertEqual(docs.sent, [])
+        self.go(docs, flt=redact)
+        self.assertEqual(len(docs.sent), 2)  # the same filter lets a clean reply's files through
+
+    def test_neg_a_reply_not_clean_or_held_sends_no_document(self):
+        def dirty(text):  # only the bare reply is refused, the copy with its "Dosya:" line passes
+            return types.SimpleNamespace(flagged=text == "cevap")
+        for flt in (dirty, lambda text: types.SimpleNamespace(flagged="Dosya" not in text)):
+            docs = Docs()
+            self.go(docs, flt=flt)
+            self.assertEqual(docs.sent, [])
+        docs = Docs()
+        with mock.patch.object(out, "_held", lambda _base: True):
+            self.go(docs)
+        with mock.patch.object(out, "_held", lambda _base: False):  # the bare text alone is reason enough
+            self.go(docs, flt=dirty)
+        self.assertEqual(docs.sent, [])
+
+    def test_neg_a_refused_or_held_copy_never_waits_for_a_document_budget(self):
+        run = types.SimpleNamespace(documents=Docs(), shown=FILES, redact=clean, budget=9, left=0)
+        line = types.SimpleNamespace(kind="reply", text="cevap")
+
+        def base(text):
+            return (types.SimpleNamespace(body={"text": text}),)
+        with self.assertRaises(out._Stop):  # a copy that goes waits for the step that can pay for its files
+            out._documents(line, run, base("cevap"), {})
+        for refused in (None, (), base(out.HELD_LINE), base(out.GUARD_LINE)):
+            self.assertEqual(out._documents(line, run, refused, {}), ())
+
+    def test_neg_other_kinds_send_no_document(self):
+        for kind in ("failed", "refused"):
+            docs = Docs()
+            self.go(docs, kind=kind)
+            self.assertEqual(docs.sent, [], kind)
+        plain = out._plain_copy
+        with mock.patch.object(out, "_plain_copy", lambda line, run: plain(line, run)[:2] + (FILES,)):
+            for kind in ("failed", "refused"):  # even if such a copy came to carry names
+                docs = Docs()
+                self.go(docs, kind=kind)
+                self.assertEqual(docs.sent, [], kind)
+
+    def test_neg_names_the_copy_does_not_show_send_no_document(self):
+        for files in ((), None, list(FILES), "a.md", ("../a.md",), ("C:a.md",), (7,)):
+            docs = Docs()
+            _, texts, _ = self.go(docs, files)
+            self.assertEqual((docs.sent, texts), ([], ["cevap"]), files)
+        docs = Docs()  # no room for the line of names: no file nobody was told about
+        _, texts, _ = self.go(docs, text="x" * 3995)
+        self.assertEqual(docs.sent, [])
+        self.assertNotIn("Dosya", "".join(texts))
+
+    def test_neg_only_a_sent_text_is_followed_by_documents(self):
+        for answer in (Failed("timeout"), Refused("x"), None):
+            docs = Docs()
+            got, _, _ = self.go(docs, client=Client(result=lambda: answer))
+            self.assertNotEqual(got.outcomes, (("reply:r1", "sent"),))
+            self.assertEqual(docs.sent, [])
+
+    def test_the_documents_follow_the_text_and_its_result_record(self):
+        docs = Docs(lambda: False)
+        got, texts, events = self.go(docs, FILES + FILES[:1])
+        self.assertEqual(got.outcomes, (("reply:r1", "sent"),))  # a lost file does not change the reply's outcome
+        self.assertEqual(texts, ["cevap\nDosya: rapor[.]docx, tablo[.]xlsx, rapor[.]docx"])
+        self.assertEqual(events[-2:], [("document", name) for name in FILES])  # a name told twice goes once
+        self.assertEqual([one[0] for one in events[:-2]].count("document"), 0)
+
+    def test_neg_the_budget_counts_the_documents(self):
+        five, small = tuple(f"n{n}.md" for n in range(5)), dict(S, budget=8)
+        docs = Docs()
+        self.go(docs, five, settings=small)
+        self.assertEqual(docs.sent, [(name, 4242) for name in five[:4]])  # read, attempt, text, result, four files
+        log, client, _ = ports()
+        docs, lines = Docs(), [reply(1, "bir"), reply(2, "iki")]
+        files = {"reply:r1": (), "reply:r2": five}
+        for sent, pending in ((0, 1), (4, 0)):  # the second reply waits whole for the next step
+            got = out.step(lines, log, client, Clock(), small, redact=clean, names=files.get, documents=docs)
+            self.assertEqual((len(docs.sent), got.pending, len(client.calls)), (sent, pending, 2 - pending))
+        run = out._Run(None, None, 4242, 0, 1000, clean)
+        run.documents = docs
+        with self.assertRaises(out._Stop):
+            run.document("a.md")
+        self.assertEqual(len(docs.sent), 4)
+
+    def test_neg_pictures_and_documents_share_the_budget(self):
+        docs, pics = Docs(), Pics()
+        self.go(docs, tuple(f"n{n}.md" for n in range(5)), text=CHART, settings=dict(S, budget=8), pictures=pics)
+        self.assertEqual((len(pics.sent), len(docs.sent)), (1, 3))
+        seen = set()
+        for budget in range(8, 17):  # what is left after r1 pays for all of r2 or r2 waits, never for a part of it
+            log, client, _ = ports()
+            docs = Docs()
+            out.step([reply(1), reply(2, CHART)], log, client, Clock(), dict(S, budget=budget), redact=clean,
+                     names=lambda key: ("a.md", "b.md", "c.md") if key.endswith("r2") else (), pictures=Pics(),
+                     documents=docs)
+            seen.add(len(docs.sent))
+        self.assertEqual(seen, {0, 3})
+
+    def test_resend_is_a_new_attempt_with_its_own_documents(self):
+        log, client, _ = ports()
+        docs = Docs()
+        for _ in range(2):
+            got = out.resend("reply:r1", [reply(1)], log, client, Clock(), S, redact=clean, names=lambda _key: FILES,
+                             documents=docs)
+            self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
+        self.assertEqual((len(docs.sent), len(client.calls)), (4, 2))
+        self.assertIn("attempt:reply:r1#2", log.keys())
+
+    def test_neg_without_the_port_nothing_changes(self):
+        log, client, _ = ports()
+        lines = [reply(1, "bir"), reply(2, "iki")]
+        got = out.step(lines, log, client, Clock(), dict(S, budget=8), redact=clean, names=lambda _key: FILES)
+        self.assertEqual(([b["text"] for _m, b in client.calls], got.pending),
+                         (["bir\nDosya: rapor[.]docx, tablo[.]xlsx", "iki\nDosya: rapor[.]docx, tablo[.]xlsx"], 0))
+
+
 if __name__ == "__main__":
     unittest.main()
