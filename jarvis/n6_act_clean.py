@@ -4,12 +4,12 @@
 Nothing in scripts/ or jarvis/ calls this yet. ``act`` does nothing unless the injected
 ``taken_over`` check answers exactly ``True`` for group ``R21`` (fail closed), and asks it again
 right before each removal: a takeover lost meanwhile keeps the worktree. It never runs
-git itself: the caller injects ``probe(worktree, branch)`` (the live state, read just before
+git itself: the caller injects ``probe(worktree, branch)`` (the live state, read twice just before
 each removal) and ``remove(worktree, branch)`` (``git worktree remove`` without ``--force``,
 then ``git branch -d``, never ``-D``; ``True`` only when both worked, ``False`` when one did
 not). No file is read or written here; the only filesystem touch is ``os.lstat`` on the path
-components (link check) and on the worktree after its removal, and ``os.path.realpath`` on the
-named worktrees (where each really is).
+components (link check, folder identity) and on the worktree after its removal, and
+``os.path.realpath`` on the named worktrees and their parents (where each really is).
 
 Plan entry (exact keys): ``lane``, ``verdict`` (only ``remove`` acts), ``worktree``, ``branch``,
 ``head`` (40 hex), ``commits`` (None, or the branch commits oldest first ending at ``head``)
@@ -20,14 +20,18 @@ entries (whatever their verdicts, compared as the planner's one-owner check does
 whole plan; a lane id that ``n6_cleanup._LANE`` does not fully match is recorded as ``#<index>``.
 An entry whose folder holds another entry's worktree is refused: git calls it clean (the inner
 one is ignored) and deletes both. Folders are compared by full path, as spelled and as resolved
-(so a junction or drive alias is seen), before the probe and again right before the removal;
-where a path cannot be resolved for sure, the same folder name refuses. An inner worktree that
+(so a junction or drive alias is seen; each parent on its own too, so also one in the middle of a
+path), before the probe and again right before the removal; where a path cannot be resolved for
+sure, the same folder name refuses, and another entry's path that is not absolute refuses always.
+shortcut: a junction whose own target text leads through a second link in the lane shows only its
+end; needs a walk link by link if lanes ever hold such links. An inner worktree that
 no entry names is not seen here, so ``probe`` must answer ``clean`` False when one lies inside.
 Each ``remove`` entry must hold: branch not protected and well formed; worktree directly under
 the ``worktrees`` folder (absolute, by the planner's root rule; spelled exactly as given here) and
 named exactly as the lane; on main by the plan's own proof; and, one at a time just before its
 removal: an existing directory with no link or reparse point in any path component; the probe says
-clean, not running, same branch and head. Any doubt keeps the worktree and records why.
+clean, not running, same branch and head; then a second probe and the folder's identity (device and
+file number) both read as before. Any doubt keeps the worktree and records why.
 
 The outcome of a removal is what is on the disk, not what ``remove`` answered (``git branch -d``
 refuses a cherry-picked branch after its folder is gone): folder gone is ``removed`` and the
@@ -98,6 +102,15 @@ def _linked(path: Path) -> str | None:
     return None
 
 
+def _identity(path: Path) -> tuple[int, int] | str:
+    """Which folder is at ``path`` now, or why that cannot be read."""
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError) as exc:
+        return f"path unreadable: {type(exc).__name__}"
+    return st.st_dev, st.st_ino
+
+
 def _holds(taken_over: Callable[[str], object]) -> bool:
     try:
         return taken_over(GROUP) is True
@@ -114,20 +127,28 @@ def _real(path: Path) -> Path:
 
 
 def _holders(worktree: str) -> set[str]:
-    """Casefolded paths of the folders ``worktree`` is or lies inside, as spelled and as resolved.
+    """Casefolded paths of the folders ``worktree`` is or lies inside, as spelled and as resolved;
+    each parent is resolved on its own, as the end does not show a folder that a junction left again.
     In doubt (a network, relative or ".." spelling, which is not looked up; a path that does not
     resolve to a plain local one) also their bare names, which no full path equals."""
     path = Path(worktree)
     names = {_leaf(str(p)) for p in path.parents}
     if _root(worktree) is None or not path.is_absolute():
         return names
-    marks = {str(p).casefold() for p in path.parents}
-    try:
-        real = _real(path)
-    except (OSError, ValueError):
-        return marks | names
-    marks |= {str(p).casefold() for p in (real, *real.parents)}
-    return marks if _root(str(real)) else marks | names | {_leaf(str(p)) for p in (real, *real.parents)}
+    marks, doubt = {str(p).casefold() for p in path.parents}, False
+    for at in (path, *reversed(path.parents)):  # the parents from the top down
+        try:
+            real = _real(path) if at is path else Path(os.path.realpath(at, strict=True))
+        except FileNotFoundError:
+            break  # nothing below it exists either, and the whole path is resolved already
+        except (OSError, ValueError):
+            doubt = True
+            continue
+        marks |= {str(p).casefold() for p in (real, *real.parents)}
+        if _root(str(real / "x")) is None:  # "x": the planner's rule has no bare drive root
+            doubt = True
+            names |= {_leaf(str(p)) for p in (real, *real.parents)}
+    return marks | names if doubt else marks
 
 
 def _held(job: _Job, named: list[str]) -> str | None:
@@ -138,6 +159,8 @@ def _held(job: _Job, named: list[str]) -> str | None:
         return f"path unreadable: {type(exc).__name__}"
     if any(not marks.isdisjoint(_holders(other)) for other in named if other != job.worktree):
         return "another entry's worktree is inside it"  # git would delete both, exit 0
+    if any(not Path(other).is_absolute() for other in named if other != job.worktree):
+        return "another entry's worktree path is not absolute"  # it may be inside: nobody can tell
     return None
 
 
@@ -203,19 +226,28 @@ def _one(job: _Job, named: list[str], taken_over: Callable[[str], object],
     """Re-check one entry against the live state just before its removal; any doubt keeps it."""
     if why := _linked(job.path) or _held(job, named):
         return Outcome("refused", why)
-    found = _probe(probe, job.worktree, job.branch)
-    if isinstance(found, str):
-        return Outcome("kept", found)
-    if found["clean"] is not True:
-        return Outcome("kept", "worktree is not clean")
-    if found["running"] is not False:
-        return Outcome("kept", "a running lane uses it")
-    if found["branch"] != job.branch or found["head"] != job.head:
-        return Outcome("kept", "state changed since the plan: branch or head moved")
-    if not _holds(taken_over):  # again: earlier removals and the probe take time
-        return Outcome("kept", f"takeover lost: group {GROUP} check did not answer True")
-    if why := _held(job, named) or _linked(job.path):  # again, last: the disk may have changed meanwhile
-        return Outcome("refused", why)
+    folder, first = _identity(job.path), None
+    if isinstance(folder, str):
+        return Outcome("refused", folder)
+    for _ in range(2):  # the second look, right before the removal, must read as the first
+        found = _probe(probe, job.worktree, job.branch)
+        if first is not None and found != first:
+            return Outcome("refused", "changed between the probe and the removal")
+        if isinstance(found, str):
+            return Outcome("kept", found)
+        if found["clean"] is not True:
+            return Outcome("kept", "worktree is not clean")
+        if found["running"] is not False:
+            return Outcome("kept", "a running lane uses it")
+        if found["branch"] != job.branch or found["head"] != job.head:
+            return Outcome("kept", "state changed since the plan: branch or head moved")
+        first = found
+        if not _holds(taken_over):  # again: earlier removals and the probe take time
+            return Outcome("kept", f"takeover lost: group {GROUP} check did not answer True")
+        if why := _held(job, named) or _linked(job.path):  # again, last: the disk may have changed meanwhile
+            return Outcome("refused", why)
+        if _identity(job.path) != folder:
+            return Outcome("refused", "another folder is there now than before the probe")
     branch = "unclear"
     try:
         done = remove(job.worktree, job.branch)

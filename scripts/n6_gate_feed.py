@@ -4,7 +4,8 @@ Sources, each an explicit path with no default: the Phase 4 shadow history (phas
 n6_shadow_run.feed), the drill receipt ``<drills>/<group>.json``, the takeover records
 ``<takeover>/<group>.json`` of the groups before it and the gate outputs ``<gates>/<group>.txt`` they
 sign. A record counts only when the module that owns it accepts it: jarvis.n6_takeover is asked for a
-takeover; the drill tool and the shadow writer have no strict reader, so their full rule stands here
+takeover, on a private temp copy of the bytes that were read here, so a file changed meanwhile
+decides nothing; the drill tool and the shadow writer have no strict reader, so their full rule stands here
 with its lines. Accepted rows go on with their own origin and the gate decides. A source that is
 missing or refused goes in as "not there" and is named in a note, so it can only make the gate say
 NOT_READY.
@@ -13,18 +14,20 @@ The signed restart file (``--restarts``, optional) goes to the gate as it is; it
 ``--out`` JSON, so a gate run on that JSON needs its own ``--restarts``.
 
 The E8 reading is left to the gate: the input has no "e8" key and the verdict printed here says
-"no E8 reading". Read-only except for an explicit ``--out`` (a new file only); no network, no DB,
-no process. CLI exit: 0 printed, 2 refused.
+"no E8 reading". Read-only except for an explicit ``--out`` (a new file only) and that temp folder,
+which is removed again; no network, no DB, no process. CLI exit: 0 printed, 2 refused.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import itertools
 import json
 import os
 import re
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -65,8 +68,9 @@ def _kind(value: object) -> str:
     return type.__dict__["__name__"].__get__(type(value))
 
 
-def _path_refusal(name: str, path: object) -> Refused | None:
-    """Refused unless ``path`` is a Path below a drive or share root; looks at the text only, never at the disk."""
+def _checked_path(name: str, path: object) -> Path | Refused:
+    """The absolute path that was checked, for the caller to open; Refused unless ``path`` is a Path below
+    a drive or share root. Looks at the text only, never at the disk."""
     if type(path) is not type(Path()):  # a subclass or a mock may answer os.fspath with anything
         return Refused(f"{name}: not a path: {_kind(path)}")
     try:
@@ -77,7 +81,7 @@ def _path_refusal(name: str, path: object) -> Refused | None:
         return Refused(f"{name}: a drive root, share root or device")
     if re.search("[:?]", str(full)[len(full.anchor):]):  # link:s hides the link from islink; \??\ is a device prefix
         return Refused(f"{name}: a stream or device name")
-    return None
+    return full
 
 
 def _bytes(path: Path, cap: int) -> bytes | Refused:
@@ -161,14 +165,20 @@ def _receipt(folder: Path, group: str) -> dict[str, Any] | Refused:
     return record if _drill_ok(record) else Refused("holds a value it must not")
 
 
-def _takeover(folder: Path, gates: Path, group: str) -> Refused | None:
-    """None when jarvis.n6_takeover accepts the group's record, else why it does not count."""
+def _takeover(folder: Path, gates: Path, group: str, copies: Path) -> Refused | None:
+    """None when jarvis.n6_takeover accepts the group's record, else why it does not count.
+
+    ``copies`` gets the bytes read here and keeps them: the owner reads the earlier groups' files again."""
     output = gates / f"{group}.txt"
     for name, path, cap in (("", folder / f"{group}.json", RECORD_CAP), ("gate output ", output, GATE_CAP)):
         raw = _bytes(path, cap)  # the owner follows a hard link and a junction folder, this feed never does
         if isinstance(raw, Refused):
             return Refused(f"{name}{raw.reason}")
-    answer = is_taken_over(group, folder, output)
+        try:
+            (copies / path.name).write_bytes(raw)
+        except OSError as error:
+            return Refused(f"{name}not copied: {_kind(error)}")
+    answer = is_taken_over(group, copies, copies / output.name)
     return None if answer.on is True else Refused(answer.reason)
 
 
@@ -180,30 +190,42 @@ def _group(group: object) -> str | Refused:
     return plain if plain in gate.GROUPS else Refused(f"unknown group: {plain}")
 
 
+def _taken(folder: Path, gates: Path, group: str) -> tuple[list[str], list[str]]:
+    """The groups before ``group`` that are taken over, and the notes on the first that is not."""
+    taken: list[str] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="n6_gate_feed_", ignore_cleanup_errors=True) as copies:
+            for earlier in gate.GROUPS[:gate.GROUPS.index(group)]:
+                refused = _takeover(folder, gates, earlier, Path(copies))
+                if refused is not None:  # takeover is in order, so no later record can count either
+                    return taken, [f"takeover record {earlier} not there: {refused.reason}; later groups not read"]
+                taken.append(earlier)
+    except OSError as error:  # no temp folder
+        return [], [f"takeover records not there: no temp folder: {_kind(error)}"]
+    return taken, []
+
+
 def build(group: str, shadow: Path, drills: Path, takeover: Path, gates: Path) -> Feed | Refused:
     """The gate input for ``group``. Never raises; Refused only for an unknown group or a path no source can have."""
     plain = _group(group)
     if isinstance(plain, Refused):
         return plain
     group = plain
+    checked: list[Path] = []
     for name, path in (("--shadow", shadow), ("--drills", drills), ("--takeover", takeover), ("--gates", gates)):
-        refused = _path_refusal(name, path)
-        if refused is not None:
-            return refused
+        full = _checked_path(name, path)
+        if isinstance(full, Refused):
+            return full
+        checked.append(full)
     # the text that was checked is the one that is read; a half-built Path has a text but no "/"
-    shadow, drills, takeover, gates = (Path(os.path.abspath(p)) for p in (shadow, drills, takeover, gates))
+    shadow, drills, takeover, gates = checked
     rows, note = _shadow(shadow)
     notes = [note]
     receipt = _receipt(drills, group)
     if isinstance(receipt, Refused):
         notes.append(f"drill receipt {group} not there: {receipt.reason}")
-    taken: list[str] = []
-    for earlier in gate.GROUPS[:gate.GROUPS.index(group)]:
-        refused = _takeover(takeover, gates, earlier)
-        if refused is not None:  # takeover is in order, so no later record can count either
-            notes.append(f"takeover record {earlier} not there: {refused.reason}; later groups not read")
-            break
-        taken.append(earlier)
+    taken, why = _taken(takeover, gates, group)
+    notes += why
     return Feed({"shadow": rows, "drills": [] if isinstance(receipt, Refused) else [receipt], "taken_over": taken},
                 tuple(notes))
 
@@ -231,17 +253,17 @@ def write(feed: Feed, out: Path) -> Refused | None:
     """Writes the gate input to a new file, never raises; an existing path (a source, a link) is never touched."""
     if type(feed) is not Feed:
         return Refused(f"not a feed: {_kind(feed)}")
-    refused = _path_refusal("--out", out)
-    if refused is not None:
-        return refused
+    full = _checked_path("--out", out)
+    if isinstance(full, Refused):
+        return full
     # shortcut: a link made between this check and the open is followed, use a handle-based open if --out gets untrusted
-    full = Path(os.path.abspath(out))
-    # "x" follows a dangling link and creates its target; a linked folder above moves the file elsewhere
-    if any(os.path.islink(part) or os.path.isjunction(part) for part in (full, *full.parents)):
-        return Refused("--out not written: a link")
     try:
+        # "x" follows a dangling link and creates its target; a linked folder above moves the file elsewhere
+        # chain: one parent at a time, all of them at once is gigabytes for a path of 30,000 characters
+        if any(os.path.islink(part) or os.path.isjunction(part) for part in itertools.chain((full,), full.parents)):
+            return Refused("--out not written: a link")
         text = json.dumps(feed.data, allow_nan=False)  # before the open, so a failure leaves no half file
-        f = open(out, "x", encoding="utf-8")
+        f = open(full, "x", encoding="utf-8")
         made = os.fstat(f.fileno())
     except Exception as error:  # noqa: BLE001 - fail closed on whatever ``data`` holds
         return Refused(f"--out not written: {_kind(error)}")
@@ -250,8 +272,8 @@ def write(feed: Feed, out: Path) -> Refused | None:
             f.write(text + "\n")
     except Exception as error:  # noqa: BLE001 - a full disk, often seen only at close
         with contextlib.suppress(OSError):
-            if os.path.samestat(made, os.lstat(out)):  # by now the name may be somebody else's file
-                os.unlink(out)
+            if os.path.samestat(made, os.lstat(full)):  # by now the name may be somebody else's file
+                os.unlink(full)
         return Refused(f"--out not written: {_kind(error)}")
     return None
 

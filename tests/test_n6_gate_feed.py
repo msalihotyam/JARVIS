@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from collections import UserString
 from contextlib import chdir, redirect_stdout
@@ -538,6 +539,57 @@ class GateFeedTests(unittest.TestCase):
         self.assertEqual(signed_check(gate, written["shadow"], {GROUP: GOOD_E8}, written["drills"],
                                       written["taken_over"])[GROUP], (gate.READY, []))
 
+    # -- the bytes that were read decide ----------------------------------------------------------
+
+    def test_bytes_that_were_read_and_checked_decide(self):
+        real, folders = feed.is_taken_over, []
+
+        def swapping(group, folder, gate_file):  # the files change after the feed read them
+            folders.extend((Path(folder), Path(gate_file).parent))
+            for path in (self.takeover / f"{group}.json", self.gates / f"{group}.txt"):
+                path.write_bytes(b"{}")
+            return real(group, folder, gate_file)
+        with mock.patch.object(feed, "is_taken_over", swapping):
+            self.assertEqual(self.judge()[0], gate.READY)
+        self.assertEqual(len(folders), 4)
+        self.assertTrue({self.takeover, self.gates}.isdisjoint(folders), folders)
+
+    def test_neg_record_made_good_after_the_read_does_not_count(self):
+        real, path = feed.is_taken_over, self.takeover / "R21.json"
+        dump(path, record("R21", revoked=True))
+
+        def mending(group, folder, gate_file):
+            if group == "R21":
+                dump(path, record("R21"))
+            return real(group, folder, gate_file)
+        with mock.patch.object(feed, "is_taken_over", mending):
+            self.assertEqual(self.judge()[0], gate.NOT_READY)
+        self.assertEqual(self.judge()[0], gate.READY)  # the record on the disk is good by now
+
+    def test_neg_bytes_that_cannot_be_copied_do_not_count(self):
+        real = Path.write_bytes
+        for name, why in (("R21.json", "not copied: PermissionError"),
+                          ("R21.txt", "gate output not copied: PermissionError")):
+            def write_bytes(path, data, name=name):
+                if path.name == name:
+                    raise PermissionError("no")
+                return real(path, data)
+            with self.subTest(name), mock.patch.object(Path, "write_bytes", write_bytes):
+                self.assert_no_takeover(why)
+
+    def test_neg_no_temp_folder_means_no_takeover(self):
+        with mock.patch.object(feed.tempfile, "TemporaryDirectory", side_effect=PermissionError("no")):
+            built = self.build()
+        self.assertEqual(built.data["taken_over"], [])
+        self.assertIn("takeover records not there: no temp folder: PermissionError", built.notes)
+
+    def test_copies_are_removed_again(self):
+        temp = self.dir / "temp"
+        temp.mkdir()
+        with mock.patch.object(tempfile, "tempdir", str(temp)):
+            self.assertEqual(self.judge()[0], gate.READY)
+        self.assertEqual(list(temp.iterdir()), [])
+
 
 class GateFeedPathTests(unittest.TestCase):
     """N6GATEFEED1RL: a path no source can have, and links at --out."""
@@ -686,7 +738,53 @@ class GateFeedPathTests(unittest.TestCase):
         self.assertEqual(json.loads(out.read_text(encoding="utf-8")), built.data)
         for good in (r"\\?\C:\f.json", r"\\?\c:\f.json", r"\\?\UNC\srv\share\f.json", r"\\?\unc\srv\share\f.json"):
             with self.subTest(good):  # the text only: no share is contacted
-                self.assertIsNone(feed._path_refusal("--out", Path(good)))
+                self.assertEqual(feed._checked_path("--out", Path(good)), Path(os.path.abspath(good)))
+
+    # -- the path that was checked is opened --------------------------------------------------------
+
+    def test_checked_absolute_path_is_the_one_opened(self):
+        built, elsewhere = self.build(), self.dir / "n6"
+
+        def moving(path):  # the working directory changes between the check and the open
+            os.chdir(elsewhere)
+            return False
+        with chdir(self.dir), mock.patch.object(feed.os.path, "islink", moving):
+            self.assertIsNone(feed.write(built, Path("input.json")))
+        self.assertFalse((elsewhere / "input.json").exists())
+        self.assertEqual(json.loads((self.dir / "input.json").read_text(encoding="utf-8")), built.data)
+
+    def test_neg_failed_write_removes_the_file_at_the_checked_path(self):
+        built = self.build()
+
+        def opener(*args, **kwargs):
+            f = open(*args, **kwargs)
+            f.write = mock.Mock(side_effect=OSError("disk full"))
+            os.chdir(self.dir / "n6")
+            return f
+        with chdir(self.dir), mock.patch.object(feed, "open", opener, create=True):
+            self.assert_refused(feed.write(built, Path("input.json")), "--out not written: OSError")
+        self.assertFalse((self.dir / "input.json").exists())
+
+    def test_neg_30000_character_path_does_not_build_every_parent_at_once(self):
+        built, root = self.build(), Path(self.dir.anchor)
+        out = root / "\\".join(["a"] * 15_000)
+        self.assertGreater(len(str(out)), 29_999)
+        with mock.patch.object(feed.os.path, "islink", return_value=True):  # the walk ends at its first step
+            tracemalloc.start()
+            try:
+                result = feed.write(built, out)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        self.assert_refused(result, "--out not written: a link")
+        self.assertLess(peak, 50 * 2**20)  # every parent at once: about 1 GiB
+
+    def test_neg_walk_that_raises_is_a_refusal(self):
+        for error in (MemoryError, ValueError, OSError):
+            with self.subTest(error.__name__), mock.patch.object(feed.os.path, "islink", side_effect=error):
+                out = self.dir / "input.json"
+                self.assert_refused(feed.write(self.build(), out), f"--out not written: {error.__name__}")
+                self.assertFalse(out.exists())
 
     def test_neg_full_disk_leaves_no_file(self):
         built, out, seen = self.build(), self.dir / "input.json", []
