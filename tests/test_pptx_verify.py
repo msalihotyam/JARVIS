@@ -518,6 +518,29 @@ class MatchTests(Case):
 
 
 class NotCheckedTests(Case):
+    def test_every_plain_format_is_followed(self) -> None:
+        colour = ('<a:schemeClr val="tx1"><a:lumMod val="65000"/><a:lumOff val="35000"/><a:alpha val="5"/></a:schemeClr>')
+        fill = f"<a:solidFill>{colour}</a:solidFill>"
+        inner = (f'<a:ln w="9" cap="flat" cmpd="sng" algn="ctr">{fill}<a:prstDash val="solid"/><a:miter lim="8"/><a:headEnd type="none" '
+                 f'w="med" len="med"/></a:ln><a:gradFill flip="none" rotWithShape="1"><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/>'
+                 f'</a:gs></a:gsLst><a:lin ang="5" scaled="1"/><a:tileRect/></a:gradFill><a:effectLst><a:outerShdw blurRad="3" dist="3" '
+                 f'dir="2" algn="tl" rotWithShape="0"><a:prstClr val="black"/></a:outerShdw></a:effectLst><a:highlight><a:srgbClr '
+                 f'val="FFFF00"/></a:highlight><a:uLnTx/><a:uFillTx/><a:latin typeface="Arial" panose="020B" pitchFamily="34" '
+                 f'charset="0"/><a:ea typeface="+mn-ea"/><a:cs typeface="Arial"/><a:sym typeface="A"/>')
+        attrs = ('kumimoji="0" lang="tr-TR" altLang="en-US" sz="2400" b="1" i="1" u="sng" strike="noStrike" kern="1200" cap="none" '
+                 'spc="0" normalizeH="0" baseline="0" noProof="0" dirty="0" err="1" smtClean="0"')
+        start = (f'<a:pPr marL="1" marR="0" lvl="1" indent="-1" algn="l" defTabSz="9" rtl="0" eaLnBrk="1" fontAlgn="auto" '
+                 f'latinLnBrk="0" hangingPunct="1"><a:lnSpc><a:spcPct val="90000"/></a:lnSpc><a:spcBef><a:spcPts val="1"/></a:spcBef>'
+                 f'<a:spcAft><a:spcPts val="0"/></a:spcAft><a:buClr>{colour}</a:buClr><a:buSzPct val="9"/><a:buFont typeface="A"/>'
+                 f'<a:buChar char="-"/><a:tabLst><a:tab pos="1" algn="l"/></a:tabLst><a:defRPr sz="1">{fill}</a:defRPr></a:pPr>')
+        look, end = f"<a:rPr {attrs}>{inner}</a:rPr>", f"<a:endParaRPr {attrs}>{inner}</a:endParaRPr>"
+        for step, name, old, text in ((TITLE, S1, para(run("Plan", BOLD)), "New"), (BULLET, S1, para("Beta"), "Gamma"),
+                                      (CELL, S2, para("c"), "x")):
+            with self.subTest(step["op"]):
+                before = Deck().swap(name, old, para(start, run("Be", look), run("ta", BOLD), end))
+                self.says(MATCH, Deck().swap(name, old, para(start, run(text, look), end)), step, original=before)
+                self.says(MISMATCH, Deck().swap(name, old, para(start, run(text, BOLD), end)), step, original=before)
+
     def refused(self, reason: str, *steps: object, original: object = RAW) -> None:
         self.assertEqual(Refused(reason), compare_decks(original, list(steps), RAW), str(steps)[:80])
 
@@ -621,6 +644,82 @@ class NotCheckedTests(Case):
         fld = '<a:fld id="{1}" type="slidenum"><a:t>3</a:t></a:fld>'
         self.refused(pptx_verify.NO_TARGET, {**BULLET, "bullet": "3"}, original=Deck().swap(S1, para("Beta"), para(fld)).raw())
         self.refused(pptx_verify.NO_TARGET, TITLE, original=Deck().swap(S1, para(run("Plan", BOLD)), para(fld)).raw())
+
+    def replaced(self, *parts: str) -> None:
+        """A title, a bullet and a cell of these parts are not replaced, though the result shows just the new text."""
+        odd = para(*parts)
+        for step, name, old, text in ((TITLE, S1, para(run("Plan", BOLD)), "New"), (BULLET, S1, para("Beta"), "Gamma"),
+                                      (CELL, S2, para("c"), "x")):
+            with self.subTest(step["op"], odd=odd):
+                self.says(pptx_verify.NO_TARGET, Deck().swap(name, old, para(text)), step, original=Deck().swap(name, old, odd))
+
+    def test_link_in_the_replaced_text_is_refused(self) -> None:
+        jump = '<a:{} r:id="{}" action="ppaction://hlink{}"/>'
+        for tag in ("hlinkClick", "hlinkMouseOver"):
+            for link in (jump.format(tag, "", "showjump?jump=nextslide"), jump.format(tag, "rId7", "sldjump")):
+                look = f"<a:rPr>{link}</a:rPr>"
+                self.replaced("Be", run("ta", look))                             # a later run
+                self.replaced(run("Be", look), "ta")
+                self.replaced(run("Beta", look))
+                self.replaced("Beta", run("", look))                             # a run without text
+                self.replaced(f"<a:pPr><a:defRPr>{link}</a:defRPr></a:pPr>", "Beta")
+                self.replaced(f"<a:pPr>{link}</a:pPr>", "Beta")
+                self.replaced("Beta", f"<a:endParaRPr>{link}</a:endParaRPr>")
+                self.replaced("Be", run("ta", f"<a:rPr><a:ln><a:solidFill>{link}</a:solidFill></a:ln></a:rPr>"))
+
+    def test_link_on_a_line_break_is_refused(self) -> None:
+        link = '<a:br><a:rPr><a:{} r:id="" action="ppaction://hlinkshowjump?jump=nextslide"/></a:rPr></a:br>'
+        for tag in ("hlinkClick", "hlinkMouseOver"):
+            odd = para("Be", link.format(tag), "ta")
+            for step, name, old, text in ((TITLE, S1, para(run("Plan", BOLD)), "New"), (CELL, S2, para("c"), "x"),
+                                          ({**BULLET, "bullet": "Be\nta"}, S1, para("Beta"), "Gamma")):
+                with self.subTest(step["op"], tag=tag):
+                    self.says(pptx_verify.NO_TARGET, Deck().swap(name, old, para(text)), step,
+                              original=Deck().swap(name, old, odd))
+
+    def test_anything_unknown_in_the_replaced_text_is_refused(self) -> None:
+        for inner in ("<a:extLst><a:ext uri='x'/></a:extLst>", "<a:blipFill><a:blip r:embed='rId2'/></a:blipFill>",
+                      "<a:solidFill><a:srgbClr val='FF0000'><a:x/></a:srgbClr></a:solidFill>", "<p:latin typeface='A'/>",
+                      "<a:latin typeface='A' x='1'/>", "<!--x-->", "<?x y?>", "<x:hlinkClick xmlns:x='urn:x'/>", "<a:rPr/>"):
+            self.replaced("Be", run("ta", f"<a:rPr>{inner}</a:rPr>"))
+            self.replaced(f"<a:pPr><a:defRPr>{inner}</a:defRPr></a:pPr>", "Beta")
+            self.replaced("Beta", f"<a:endParaRPr>{inner}</a:endParaRPr>")
+        for attr in ('x="1"', 'bmk="b"', 'r:id="rId2"', 'xml:lang="en"'):
+            self.replaced("Be", run("ta", f"<a:rPr {attr}/>"))
+            self.replaced(f"<a:pPr {attr}/>", "Beta")
+            self.replaced("Beta", f"<a:endParaRPr {attr}/>")
+        self.replaced("<a:pPr><a:buBlip><a:blip r:embed='rId2'/></a:buBlip></a:pPr>", "Beta")
+
+    def test_loose_text_in_a_format_is_refused(self) -> None:
+        for inner in ("loose", '<a:latin typeface="A">x</a:latin>'):
+            for odd in (para("Be", run("ta", f"<a:rPr>{inner}</a:rPr>")), para("Beta", f"<a:endParaRPr>{inner}</a:endParaRPr>")):
+                with self.subTest(odd=odd):
+                    self.refused(pptx_verify.NO_TARGET, CELL, original=Deck().swap(S2, para("c"), odd).raw())
+
+    def test_attribute_on_the_replaced_paragraph_is_refused(self) -> None:
+        odd = '<a:p x="1">' + run("Beta") + "</a:p>"
+        self.refused(pptx_verify.NO_TARGET, BULLET, original=Deck().swap(S1, para("Beta"), odd).raw())
+
+    def test_link_in_another_paragraph_stays(self) -> None:
+        link = para(run("Alpha", '<a:rPr><a:hlinkClick r:id="" action="ppaction://hlinkshowjump?jump=nextslide"/></a:rPr>'))
+        old, new, lost = (Deck().swap(S1, "Beta", text) for text in ("Beta", "Gamma", "Gamma"))
+        for deck in (old, new):
+            deck.swap(S1, para("Alpha"), link)
+        self.says(MATCH, new, BULLET, original=old)
+        self.says(MISMATCH, lost, BULLET, original=old)
+
+    def test_loose_text_in_the_replaced_paragraph_is_refused(self) -> None:
+        for step, name, old in ((TITLE, S1, para(run("Plan", BOLD))), (BULLET, S1, para("Beta")), (CELL, S2, para("c"))):
+            with self.subTest(step["op"]):
+                self.says(pptx_verify.NO_TARGET, RAW, step, original=Deck().swap(name, old, "<a:p>Beta</a:p>"))
+
+    def test_paragraph_format_that_is_not_first_is_refused(self) -> None:
+        self.replaced("Beta", '<a:pPr lvl="1"/>')
+        self.replaced("<a:pPr/>", '<a:pPr lvl="1"/>', "Beta")
+
+    def test_end_format_that_is_not_last_is_refused(self) -> None:
+        self.replaced('<a:endParaRPr lang="en"/>', "Beta")
+        self.replaced("Beta", '<a:endParaRPr lang="en"/>', "<a:endParaRPr/>")
 
     def test_deleted_slide_with_a_link_to_it_is_refused(self) -> None:
         deck = Deck()

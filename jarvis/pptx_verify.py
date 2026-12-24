@@ -18,6 +18,8 @@ number is the one at the moment of the step, so after the steps before it:
 A bullet is the one paragraph of the slide that says just the old text at that moment. No such paragraph, or more than
 one, is refused; so is one outside a text placeholder that stands directly on the slide. "\\n" is a line break.
 
+Text is replaced only in a paragraph of plain runs and breaks; what their formats may hold is a closed list (_PLAIN).
+A link, a field, a picture or anything unknown in it, at any depth, is refused: its loss would not be seen.
 New text takes the format of the first run it replaces, or else the end format of the paragraph. An added slide has
 the first layout of type "obj", with an empty copy of its placeholders (date, footer and number left out), and the
 title and the bullets, a paragraph each, in them. Text steps on it are followed like on any other.
@@ -140,13 +142,14 @@ class _Node:
     """One element. The runs of a paragraph become "#run" and "#break" nodes whose only child
     is the "#format". No element of a file can have such a name."""
 
-    __slots__ = ("tag", "attrs", "text", "kids", "first", "said")
+    __slots__ = ("tag", "attrs", "text", "kids", "first", "said", "plain")
 
     def __init__(self, tag: str, attrs: dict[str, str], text: str = "", kids: list[_Node] | None = None) -> None:
         self.tag, self.attrs, self.text = tag, attrs, text
         self.kids: list[_Node] = [] if kids is None else kids
         self.first: _Node | None = None  # of a paragraph: the format of its first run, with text or without
         self.said: str | None = None     # of a paragraph on an opened slide: its words
+        self.plain = False               # of a paragraph: found to hold nothing but plain text
 
 
 def _same(one: _Node, two: _Node) -> bool:
@@ -443,12 +446,86 @@ def _write(paragraph: _Node, text: str) -> None:
     paragraph.first, paragraph.said = look, text
 
 
-def _rewrite(paragraph: _Node, text: str) -> None:
-    """Refuse to replace a field, a formula or a comment: what becomes of it is not agreed."""
+_COLOUR = "srgbClr schemeClr prstClr sysClr scrgbClr hslClr"
+_FILL = "noFill solidFill gradFill pattFill"
+_LETTERS = ("kumimoji lang altLang sz b i u strike kern cap spc normalizeH baseline noProof dirty err smtClean smtId",
+            f"ln {_FILL} effectLst highlight uLnTx uLn uFillTx uFill latin ea cs sym rtl")
+_LINE = ("w cap cmpd algn", f"{_FILL} prstDash custDash round bevel miter headEnd tailEnd")
+_FONT = ("typeface panose pitchFamily charset", "")
+_SPACE = ("", "spcPct spcPts")
+_VALUE = ("val", "")
+_SHIFTS = " ".join(["tint shade", *(one + end for one in ("alpha", "hue", "sat", "lum", "red", "green", "blue")
+                                    for end in ("", "Off", "Mod"))])
+_TONES = f"{_SHIFTS} comp inv gray gamma invGamma"
+_SHADOW = "blurRad dist dir sx sy kx ky algn rotWithShape"
+
+# All that may stand in a paragraph whose text is replaced: element: (its attributes, its children). What refers to
+# something else (a link, a picture, an extension) is left out on purpose.
+_PLAIN: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    name: (frozenset(attrs.split()), frozenset(_A + kid for kid in kids.split())) for names, (attrs, kids) in {
+        "#format endParaRPr defRPr": _LETTERS,
+        "pPr": ("marL marR lvl indent algn defTabSz rtl eaLnBrk fontAlgn latinLnBrk hangingPunct",
+                "lnSpc spcBef spcAft buClrTx buClr buSzTx buSzPct buSzPts buFontTx buFont buNone buAutoNum buChar "
+                "tabLst defRPr"),
+        "lnSpc spcBef spcAft": _SPACE,
+        "spcPct spcPts buSzPct buSzPts rtl prstDash": _VALUE,
+        "buClrTx buSzTx buFontTx buNone uLnTx uFillTx noFill round bevel comp inv gray gamma invGamma": ("", ""),
+        "buAutoNum": ("type startAt", ""),
+        "buChar": ("char", ""),
+        "tabLst": ("", "tab"),
+        "tab": ("pos algn", ""),
+        "latin ea cs sym buFont": _FONT,
+        "ln uLn": _LINE,
+        "uFill": ("", _FILL),
+        "custDash": ("", "ds"),
+        "ds": ("d sp", ""),
+        "miter": ("lim", ""),
+        "headEnd tailEnd": ("type w len", ""),
+        "solidFill highlight buClr fgClr bgClr": ("", _COLOUR),
+        "gradFill": ("flip rotWithShape", "gsLst lin path tileRect"),
+        "gsLst": ("", "gs"),
+        "gs": ("pos", _COLOUR),
+        "lin": ("ang scaled", ""),
+        "path": ("path", "fillToRect"),
+        "fillToRect tileRect": ("l t r b", ""),
+        "pattFill": ("prst", "fgClr bgClr"),
+        "srgbClr schemeClr prstClr": ("val", _TONES),
+        "sysClr": ("val lastClr", _TONES),
+        "scrgbClr": ("r g b", _TONES),
+        "hslClr": ("hue sat lum", _TONES),
+        _SHIFTS: _VALUE,
+        "effectLst": ("", "blur glow innerShdw outerShdw prstShdw reflection softEdge"),
+        "blur": ("rad grow", ""),
+        "glow": ("rad", _COLOUR),
+        "innerShdw": ("blurRad dist dir", _COLOUR),
+        "outerShdw": (_SHADOW, _COLOUR),
+        "prstShdw": ("prst dist dir", _COLOUR),
+        "reflection": (f"{_SHADOW} stA stPos endA endPos fadeDir", ""),
+        "softEdge": ("rad", ""),
+    }.items() for name in (one if one[0] == "#" else _A + one for one in names.split())}
+
+
+def _is_plain(paragraph: _Node) -> bool:
     tags = [kid.tag for kid in paragraph.kids]
-    if paragraph.text or not set(tags) <= {"#run", "#break", _A + "pPr", _A + "endParaRPr"} \
+    if paragraph.attrs or paragraph.text or not set(tags) <= {"#run", "#break", _A + "pPr", _A + "endParaRPr"} \
             or _A + "pPr" in tags[1:] or _A + "endParaRPr" in tags[:-1]:
+        return False
+    # a "#run" and a "#break" are of the plain form themselves; their one child is the format
+    todo = [one for kid in paragraph.kids for one in (kid.kids if kid.tag[0] == "#" else [kid])]
+    while todo:
+        node = todo.pop()
+        attrs, kids = _PLAIN[node.tag]
+        if node.text or not attrs.issuperset(node.attrs) or any(kid.tag not in kids for kid in node.kids):
+            return False
+        todo.extend(node.kids)
+    return True
+
+
+def _rewrite(paragraph: _Node, text: str) -> None:
+    """Refuse to replace what is more than plain text: what becomes of the rest is not agreed."""
+    if not paragraph.plain and not _is_plain(paragraph):
         raise _Stop(NO_TARGET)
+    paragraph.plain = True  # and stays so, whatever is written
     _write(paragraph, text)
 
 
