@@ -66,6 +66,7 @@ def _upload(run, kind, name, body):
 
 
 LOCAL_ANSWER = "Saat 11:00."  # E1LOCALWIRE1: NOW at the injected offset of +180 minutes
+DAY_ANSWER = "Bugün kayıtlı iş yok."  # AC9ASK1: the day text of an empty journal
 CSV_ANSWER = "```csv\nad,adet\nelma,3\n```"  # STUDIOCSV1: the fake brain answers with one csv fence
 
 
@@ -116,6 +117,12 @@ def act_local(run, side):
     _command(run, side, Command("send_text", text="saat kaç"))
     want = {"remote": 1, "local": 2}[side]
     until(lambda: sum(r.text == LOCAL_ANSWER for r in run.local_view().rows) >= want)
+
+
+def act_day(run, side):
+    _command(run, side, Command("send_text", text="bugün ne yaptın"))
+    want = {"remote": 1, "local": 2}[side]
+    until(lambda: sum(r.text == DAY_ANSWER for r in run.local_view().rows) >= want)
 
 
 def act_job_detail(run, side):
@@ -179,6 +186,10 @@ def probe_local(_run, _side, view):
     return sum(r.text == LOCAL_ANSWER for r in view.rows) == 2  # both sides' questions, in both views
 
 
+def probe_day(_run, _side, view):
+    return sum(r.text == DAY_ANSWER for r in view.rows) == 2  # both sides' questions, in both views
+
+
 def probe_job_detail(_run, _side, view):
     return [row["preview"] for row in view.job_detail] == ["ilk satır"]  # shown on both sides (Salih, 22 Dec)
 
@@ -208,6 +219,8 @@ ROWS = (
         "a ```csv answer row reads as one table block", None, act_csv, probe_csv_table),
     Row("local_answer", "parts['tz'] and wall -> brain_local.answer before the brain (E1LOCALWIRE1)",
         "each side's \"saat kaç\" is answered with the time", None, act_local, probe_local),
+    Row("day_answer", "Host.day_text -> the service's day_text before the brain (AC9ASK1)",
+        "each side's \"bugün ne yaptın\" is answered from the day journal", None, act_day, probe_day),
     Row("attachments", "file_blobs.FileBlobs + talk_attach_index.AttachIndex behind attach_blob (ATTINTAKE1S)",
         "an attached file is a draft chip with its attachment id", None, act_attach, probe_attach),
     Row("job_detail", "parts['work'] -> job_sources.WorkRuns.detail, polled by the service (AC3WIRE1)",
@@ -304,7 +317,7 @@ class HostParityTests(ParityCase):
         names = [row.name for row in ROWS]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual({"pane_feed", "proposals", "speaker", "jobs", "outbox", "dictation", "conv_receipts",
-                          "attachments", "csv_table", "local_answer", "job_detail", "phone_ready", "topics"}, set(names))
+                          "attachments", "csv_table", "local_answer", "day_answer", "job_detail", "phone_ready", "topics"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)

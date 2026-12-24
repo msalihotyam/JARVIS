@@ -1498,6 +1498,53 @@ class VoiceCmdTests(Case):
         self.assertIsInstance(svc.send({"name": "show_older"}, VOICE_REMOTE), Command)
         self.assertEqual(svc.view(VOICE_REMOTE).rows[0].text, "soru 0")
 
+    def test_neg_day_question_fault_is_a_fixed_line_not_a_turn(self):
+        def fault(_wall):
+            raise RuntimeError("gizli")
+        for source in (fault, 7, "abc", lambda: "no argument"):  # raising, not callable, wrong arity
+            with self.subTest(source=repr(source)[:80]):
+                svc, _ = self.voice(day_text=source)
+                self.assertEqual(self.say(svc, "Bugün ne yaptın?"), ls._VOICE_FAILED)
+                self.assertEqual(self.brain.asked, [])
+
+    def test_neg_day_question_with_a_broken_clock_is_a_fixed_line(self):
+        def fault():
+            raise OSError("clock")
+        for clock in (fault, None):
+            with self.subTest(clock=repr(clock)[:80]):
+                svc, _ = self.voice(day_text=lambda _wall: "Bugün 1 iş: 1 bitti")
+                svc._wall = clock
+                self.assertEqual(self.say(svc, "bugün ne yaptın"), ls._VOICE_FAILED)
+                self.assertEqual(self.brain.asked, [])
+
+    def test_neg_day_text_of_another_type_or_blank_is_never_shown(self):
+        class Text(str):
+            pass
+        for got in (None, True, 5, b"x", ["x"], Text("x"), "", " \n\t"):
+            with self.subTest(got=repr(got)):
+                svc, _ = self.voice(day_text=lambda _wall, got=got: got)
+                self.assertEqual(self.say(svc, "bugün ne yaptın"), ls._VOICE_FAILED)
+                self.assertEqual(self.brain.asked, [])
+
+    def test_neg_day_question_without_a_source_stays_chat(self):
+        svc, _ = self.voice()
+        self.chat(svc, "bugün ne yaptın")
+
+    def test_neg_other_words_never_ask_for_the_day_text(self):
+        asked = []
+        svc, _ = self.voice(day_text=lambda wall: asked.append(wall) or "x")
+        for words in ("dün ne yaptın", "bugün ne yaptın anlat bakalım", "bugün ne yapacaksın"):
+            self.chat(svc, words)
+        self.say(svc, "durum")
+        self.assertEqual(asked, [])
+
+    def test_day_question_is_asked_at_the_services_wall_time_each_time(self):
+        asked = []
+        svc, _ = self.voice(day_text=lambda wall: asked.append(wall) or f"Bugün {len(asked)} iş\n• rapor — bitti")
+        self.assertEqual(self.say(svc, "Bugün ne yaptın?"), "Bugün 1 iş\n• rapor — bitti")
+        self.assertEqual(self.say(svc, "günün özeti", device=VOICE_REMOTE), "Bugün 2 iş\n• rapor — bitti")
+        self.assertEqual((asked, self.brain.asked), ([VOICE_NOW, VOICE_NOW], []))
+
 
 class WorkJobs(VoiceJobs):
     """AC3WIRE1: the same stand-in source whose rows are work runs."""

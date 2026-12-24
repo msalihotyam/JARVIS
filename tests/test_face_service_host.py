@@ -12,7 +12,7 @@ from types import SimpleNamespace as NS
 
 from unittest import mock
 
-from jarvis import brain_choice, brain_port, brain_standby, job_day, job_sources, run_registry, talk_tg_wire, talk_tts, tts_engine
+from jarvis import brain_choice, brain_port, brain_standby, day_summary, job_day, job_sources, run_registry, talk_tg_wire, talk_tts, tts_engine
 from jarvis.face import dictation, local_service, port, service_config, service_host, wire
 from tests import test_jarvis_ctl as ctl
 from tests.adversarial import each, narrow_stdout
@@ -1237,6 +1237,7 @@ class SpeakerHostTest(unittest.TestCase):
 LOCAL_NOW = 1_798_013_159.0  # 2026-12-23 08:05:59 UTC, a Wednesday; 11:05 at the +180 minutes of LOCAL_TZ
 LOCAL_TZ = 180
 SAAT, GUN = "Saat 11:05.", "Bugün 23 Aralık 2026, Çarşamba."
+DAY_TEXT = "Bugün 1 iş: 1 bitti\n• rapor — bitti"
 
 
 class LocalAnswerTest(unittest.TestCase):
@@ -1389,6 +1390,154 @@ class LocalAnswerTest(unittest.TestCase):
         self.assertEqual(sorted(acks), sorted(k[6:] for k in turns))
         self.assertEqual(sum(k.startswith("reply:") for k in lines), 2)
         self.assertEqual(sum(r.text == SAAT for r in run.local_view().rows), 2)
+        self.assertEqual(self.calls, [])
+
+
+class DayAskTest(LocalAnswerTest.__base__):
+    """AC9ASK1: "Bugün ne yaptın?" on the service that service_host.build makes, from the Nitro window (the real
+    server) and the Predator window (in process), is answered by the host's own day text."""
+
+    make = LocalAnswerTest.built
+
+    def built(self, **parts):
+        """The built host; one job ended by an earlier process is in today's journal and in no memory."""
+        run = self.make(**parts)
+        self.root = Path(run.host._root)
+        deny_list(self, self.root)
+        self.state = self.root / "talk" / "state"
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.job("rapor")
+        self.assertEqual(run.host._jobs.jobs(), [])
+        return run
+
+    def job(self, title):
+        old = job_sources.make(self.state, clock=lambda: LOCAL_NOW - 3600)
+        self.assertIsInstance(old, job_sources.Sources)
+        self.assertIsNone(old.end(old.begin("send_to_phone", title, stoppable=True), True))
+
+    def ask(self, side, words="Bugün ne yaptın?"):
+        """The text of the one new row in that side's own window; the receipt names no turn to wait for."""
+        from tests.test_face_net_server import req
+        run = self.run_
+        view = run.remote_view if side == "remote" else run.local_view
+
+        def rows():
+            return {r.entry_id: r.text for r in view().rows if str(r.entry_id).startswith("voice:")}
+        before = rows()
+        if side == "remote":
+            status, body = run.ask(req("POST", "/command", wire.encode_command(port.Command("send_text", text=words)),
+                                       run.key))
+            self.assertEqual((status, wire.decode_command_response(body)), (200, (None, None)))
+        else:
+            self.assertIsNone(run.service.send({"name": "send_text", "text": words}, port.LOCAL_DEVICE).entry_id)
+        new = [text for key, text in rows().items() if key not in before]
+        self.assertEqual(len(new), 1, new)
+        return new[0]
+
+    def daysum(self):
+        return [x["key"] for x in self.run_.host._log.read() if str(x.get("key")).startswith("reply:daysum-")]
+
+    def test_neg_screen_refusal_gives_fixed_line(self):
+        def fault(_text):
+            raise RuntimeError("x")
+        for name, screen in (("refused", lambda _t: (False, "deny")), ("raises", fault), ("odd", lambda _t: 1)):
+            self.built(screen=screen)
+            for side in ("remote", "local"):
+                with self.subTest(screen=name, side=side):
+                    self.assertEqual(self.ask(side), day_summary.REFUSED)
+            self.assertEqual(self.calls, [])
+
+    def test_neg_a_denied_title_of_the_journal_never_reaches_a_window(self):
+        self.built()  # the real screen over a temp list
+        self.job("yasakkelime")  # denied when it is written: the journal keeps no title
+        for side in ("remote", "local"):
+            self.assertEqual(self.ask(side), "Bugün 2 iş: 2 bitti\n• (başlıksız) — bitti\n• rapor — bitti", side)
+        deny = self.root / "deny.json"  # "rapor" is denied only now, after it was written
+        deny.write_text(deny.read_text(encoding="utf-8").replace("yasakkelime", "rapor"), encoding="utf-8")
+        for side in ("remote", "local"):
+            self.assertEqual(self.ask(side), day_summary.REFUSED, side)
+        self.assertEqual(self.calls, [])
+
+    def test_neg_unreadable_journal_gives_fixed_line(self):
+        self.built()
+        path, = self.state.glob("job_day-*.jsonl")
+        with open(path, "ab") as f:
+            f.write(b"{broken\n")
+        for side in ("remote", "local"):
+            self.assertEqual(self.ask(side), day_summary.REFUSED, side)
+        self.assertEqual(self.calls, [])
+
+    def test_neg_asking_does_not_mark_2130_as_sent(self):
+        now = [LOCAL_NOW + 11 * 3600]  # 22:05 local, after the 21:30 minute
+        run = self.built()
+        run.host._p["wall"] = self.svc._wall = lambda: now[0]
+        for side in ("remote", "local"):
+            self.assertEqual(self.ask(side), DAY_TEXT, side)
+        self.assertFalse((self.state / "day_tick.txt").exists())
+        self.assertEqual(self.daysum(), [])
+        run.host._day_tick()  # the evening text still goes out, once, and asking after it changes nothing
+        self.assertEqual(self.daysum(), ["reply:daysum-2026-12-23"])
+        self.assertEqual(self.ask("local"), DAY_TEXT)
+        run.host._day_tick()
+        self.assertEqual((self.daysum(), run.host._counts["day_tick_errors"]), (["reply:daysum-2026-12-23"], 0))
+        self.assertEqual((self.state / "day_tick.txt").read_text(encoding="ascii"), "2026-12-23")
+
+    def test_neg_question_does_not_reach_model(self):
+        self.built()
+        for side in ("remote", "local"):
+            for words in ("Bugün ne yaptın?", "Jarvis, bugün neler yaptın", "günün özeti"):
+                self.assertEqual(self.ask(side, words), DAY_TEXT, (side, words))
+        self.assertEqual(self.calls, [])
+        self.assertEqual([i for i in self.svc._inbox.take(10) if i.get("kind") == "text"], [])
+
+    def test_today_question_answers_from_journal(self):
+        run = self.built()
+        for side in ("remote", "local"):
+            self.assertEqual(self.ask(side), DAY_TEXT, side)
+        self.assertEqual(run.host.day_text(LOCAL_NOW), DAY_TEXT)  # the same text as the 21:30 one
+        self.job("tablo")  # a later answer reads the journal again
+        self.assertEqual(self.ask("local"), "Bugün 2 iş: 2 bitti\n• rapor — bitti\n• tablo — bitti")
+        self.assertEqual(self.calls, [])
+
+    def test_spoken_today_question_answers_from_journal(self):
+        """The dictated words of a window, sent as that window sends them."""
+        from tests import test_face_host_parity as parity
+        run = self.built()
+        spoken = NS(status="done", text="Bugün ne yaptın?", truncated=False, reason="")
+        with mock.patch.object(parity.Transcriber, "result", lambda _self, _id: spoken):
+            run.service.sink("audio", "a.wav", parity.AUDIO["local"].encode("ascii"))
+            self.assertTrue(until(lambda: any(t.state == "done" for t in run.local_view().transcripts)))
+            words = next(t.text for t in run.local_view().transcripts)
+        self.assertEqual(self.ask("local", words), DAY_TEXT)
+        self.assertEqual(self.calls, [])
+
+    def test_phone_text_is_not_answered_here_and_stays_a_turn(self):
+        """Windows only: a Telegram text goes from the inbox to the brain and never through the voice path."""
+        self.built()
+        self.svc._inbox.put({"id": "tg.7", "kind": "text", "text": "Bugün ne yaptın?"})
+        self.assertTrue(until(lambda: "reply:tg.7" in self.svc._core.lines))
+        self.assertEqual((len(self.calls), self.svc._voice_n), (1, 0))
+
+    def test_two_windows_asking_at_once_get_one_answer_each(self):
+        run = self.built()
+        start, errors = threading.Barrier(3), []
+
+        def work(call):
+            try:
+                start.wait(5)
+                call()
+            except Exception as error:  # noqa: BLE001 - a thread's failure must fail the test
+                errors.append(error)
+        words = {"name": "send_text", "text": "bugün ne yaptın"}
+        calls = [lambda d=d: run.service.send(dict(words), d) for d in (port.LOCAL_DEVICE, run.device)]
+        calls.append(lambda: run.host.day_text(LOCAL_NOW))  # the 21:30 thread reads the same journal
+        threads = [threading.Thread(target=work, args=(c,)) for c in calls]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual((errors, [t.is_alive() for t in threads]), ([], [False] * 3))
+        self.assertEqual([r["text"] for r in self.svc._voice_rows], [DAY_TEXT] * 2)
         self.assertEqual(self.calls, [])
 
 

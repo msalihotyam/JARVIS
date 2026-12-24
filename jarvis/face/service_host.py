@@ -345,7 +345,8 @@ class Host:
                                                  speaker=self._speaker, said=said,
                                                  requests=conv_request.Writer(talk / "state"), wall=p["wall"],
                                                  files=files, feed=feed, feed_clock=p["clock"], focus=topics,
-                                                 **{"attachments": self._attach, "runs": self._work, "tz": p["tz"], **phone})
+                                                 **{"attachments": self._attach, "runs": self._work, "tz": p["tz"],
+                                                    "day_text": self.day_text, **phone})
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
             self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word
         except BaseException:

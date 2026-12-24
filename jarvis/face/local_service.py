@@ -559,7 +559,7 @@ class LocalService:
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
-                 files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None):
+                 files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None, day_text=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -582,6 +582,7 @@ class LocalService:
         self._running = None  # TURNLANE1: (in key, "typed" | "phone" | "recovered") of the turn being asked
         self._queued = set()  # TURNQUEUE1R: typed ids sent and not yet acked
         self._tz = tz  # E1LOCALWIRE1: wall time -> local offset in minutes; None: no turn is answered locally
+        self._day_text = day_text  # AC9ASK1: wall -> the host's screened day summary; None: the question stays chat
         self._no_local = set()  # E1LOCALWIRE1: typed ids that go to the brain whatever they say, until acked
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._ends = {}  # FACECILA4C: device -> absolute entry end index of its paged window; absent = newest
@@ -1142,7 +1143,17 @@ class LocalService:
             return self._voice_say(command, action.text, ("topic",), key)
         if type(action) in (voice_cmd.Ask, voice_cmd.StatusText):
             return self._voice_say(command, action.text)
-        return None  # DaySummary, TopicOpen (no title here) and chat: the inbox as today
+        if type(action) is voice_cmd.DaySummary and self._day_text is not None:
+            return self._voice_say(command, self._day_answer())
+        return None  # TopicOpen (no title here), chat, DaySummary without a source: the inbox as today
+
+    def _day_answer(self):
+        """AC9ASK1: the host's day text of now; a fault or no text is the fixed line, never a turn of the brain."""
+        try:
+            text = self._day_text(self._wall())
+        except Exception:  # noqa: BLE001 - a raising source or clock never reaches the window
+            return _VOICE_FAILED
+        return text if type(text) is str and text.strip() else _VOICE_FAILED
 
     def _correction(self, command, key, pending):
         """AC3WIRE1, under _voice_lock: the receipt of a correction for a running work run, or None (judge on).
@@ -1240,7 +1251,7 @@ class LocalService:
         return mine if type(mine) is ViewModel else self._view
 
     def _voice_say(self, command, text, pending=None, key=None):
-        """One system row (only _FIX_ASK names jobs); the receipt has no turn, so no window waits."""
+        """One system row (only _FIX_ASK and the day text name jobs); the receipt has no turn, so no window waits."""
         with self._send_lock:  # ends a reading as an accepted text does, also when its last chunk is synthesized
             self._barge()
         self._say_row(text, pending, key)
