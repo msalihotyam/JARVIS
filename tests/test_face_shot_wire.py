@@ -1,8 +1,12 @@
 """SHOTWIRE1: shell.build gives the paired (uploading) window one ShotAttach; a local window gets none."""
 from __future__ import annotations
 
+import contextlib
+import io
 import itertools
+import logging
 import os
+import sys
 import threading
 import time
 import unittest
@@ -12,11 +16,13 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtGui import QImage  # noqa: E402
-from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
+from PySide6.QtCore import QEvent, QObject, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QImage, QKeyEvent  # noqa: E402
+from PySide6.QtQml import QQmlApplicationEngine, QQmlProperty  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from jarvis.dora_shot import Ask  # noqa: E402
 from jarvis.face import local_service, net_server, port, service_config, service_host, shell, shot_attach, wire  # noqa: E402
 from jarvis.face.port import Command  # noqa: E402
 from tests.test_face_host_feed import NOW, make_root  # noqa: E402
@@ -24,6 +30,7 @@ from tests.test_face_host_parity import Transcriber, _speaking_tts  # noqa: E402
 from tests.test_face_local_service import until  # noqa: E402
 from tests.test_face_net_server import TAIL, FakeConn, req  # noqa: E402
 from tests.test_face_service_host import Brain  # noqa: E402
+from tests.test_face_composer_qml import find  # noqa: E402
 from tests.test_face_shell import SHELL_PY_IMPORTS, _import_ok  # noqa: E402
 
 APP = QApplication.instance() or QApplication([])
@@ -67,10 +74,14 @@ class Remote(LocalShape):
 
 
 class WireCase(unittest.TestCase):
-    def build(self, service):
+    def build(self, service, answer=None):
+        self.now, self.answer, self.looks = 0.0, answer, []
+        look = mock.patch("jarvis.dora_shot.look", self.look)  # no test lists the real windows
+        look.start()
+        self.addCleanup(look.stop)
         engine = QQmlApplicationEngine()
         with mock.patch.object(shot_attach, "_settle_once", lambda: None):  # bound at ShotAttach construction
-            win, face = shell.build(engine, service, lambda: 0.0, shell.MemoryStore(), AREA, 1.0, wall=lambda: WALL)
+            win, face = shell.build(engine, service, lambda: self.now, shell.MemoryStore(), AREA, 1.0, wall=lambda: WALL)
 
         def close():
             win.setProperty("quitting", True)
@@ -84,6 +95,15 @@ class WireCase(unittest.TestCase):
         self.seen, self.visible = [], []
         win.visibleChanged.connect(self.visible.append)
         return win, face
+
+    def look(self):
+        self.looks.append(self.visible[-1:])
+        return self.answer
+
+    def shoot(self, face):
+        with self.grab():
+            face.attachScreenshot()
+            APP.processEvents()
 
     def grab(self, raises=False):
         def screen_of(window):
@@ -121,6 +141,7 @@ class PairedWindowTest(WireCase):
             APP.processEvents()
         self.assertEqual((len(service.uploads), service.sent, face.lastRefusal, face.shotBusy),
                          (1, [{"name": "attach_blob", "blob_id": "blob-1"}], "", False))
+        self.assertEqual((face.shotQuestion, len(self.looks)), ("", 1))  # DORASHOT2: looked once, nothing asked
         self.assertTrue(win.isVisible())
 
     def test_grab_raises_shows_again_and_uploads_nothing(self):  # negative: grab raises
@@ -165,9 +186,201 @@ class LocalWindowTest(WireCase):
         face.attachScreenshot()
         APP.processEvents()
         self.assertEqual((face.lastRefusal, service.sent), ("not_available", []))
+        self.assertEqual((face.shotQuestion, self.looks), ("", []))  # DORASHOT2: no picture, no question
+
+
+TITLE = "Dora Schrank - Konto 4711"
+SENTENCE = "Ekranda Dora var gibi, göndereyim mi?"
+SENT = [{"name": "attach_blob", "blob_id": "blob-1"}]
+
+
+class QuestionTest(WireCase):
+    """DORASHOT2: a Dora window on the screen; the picture leaves only after "Gönder"."""
+
+    def asked(self, answer=Ask("dora", TITLE)):
+        self.service = Remote()
+        self.win, self.face = self.build(self.service, answer)
+        self.shoot(self.face)
+        self.assertEqual(self.face.shotQuestion, SENTENCE)
+        self.assertEqual((self.service.uploads, self.service.sent, self.face.lastRefusal), ([], [], ""))
+        self.win.requestActivate()
+        self.assertTrue(QTest.qWaitForWindowActive(self.win, 5000))
+        return self.win, self.face, self.service
+
+    def click(self, name):
+        item = find(self.win, name)
+        QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint())
+        APP.processEvents()
+
+    def key(self, key):
+        QTest.keyClick(self.win, key)
+        APP.processEvents()
+
+    def forgotten(self):
+        self.assertEqual((self.face.shotQuestion, self.face._shooter.waiting), ("", False))
+        self.assertEqual(self.face._shooter.send_waiting(), shot_attach.Refused("not_waiting"))
+        self.assertEqual((self.service.uploads, self.service.sent), ([], []))
+
+    def test_our_window_comes_back_while_the_question_stands(self):
+        win, face, _service = self.asked()
+        self.assertEqual(self.looks, [[False]])  # looked once, while our window was hidden
+        self.assertEqual(self.visible, [False, True])
+        self.assertTrue(win.isVisible())
+        self.assertFalse(face.shotBusy)
+        self.assertTrue(find(win, "shotQuestion").isVisible())
+        self.assertEqual(find(win, "shotQuestionText").property("text"), SENTENCE)
+
+    def test_title_is_in_no_property_and_no_log(self):
+        lines, out = [], io.StringIO()
+        handler = logging.Handler(0)
+        handler.emit = lambda record: lines.append(record.getMessage() + repr(record.__dict__))
+        root, level = logging.getLogger(), logging.getLogger().level
+        root.addHandler(handler)
+        root.setLevel(0)
+        self.addCleanup(root.setLevel, level)
+        self.addCleanup(root.removeHandler, handler)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            win, face, service = self.asked()
+            texts, stack, count = [], [face, win, win.contentItem()], 0
+            while stack:
+                item = stack.pop()
+                count += 1
+                meta = item.metaObject()
+                for i in range(meta.propertyCount()):
+                    if meta.property(i).typeName() in ("QString", "QVariant", "QVariantList", "QVariantMap", "QJSValue"):
+                        try:
+                            texts.append(str(item.property(meta.property(i).name())))
+                        except RuntimeError:  # a view's own model has no Python type
+                            self.assertIn(meta.property(i).name(), ("model", "contentModel"))
+                texts.append(str(QQmlProperty.read(item, "Accessible.name")))
+                stack += item.childItems() if hasattr(item, "childItems") else item.findChildren(QObject)
+            self.assertIn(SENTENCE, texts)  # the walk does reach the question
+            self.assertGreater(count, 50)
+            self.click("shotSend")
+        self.assertEqual((len(service.uploads), service.sent), (1, SENT))
+        for word in ("Schrank", "4711"):
+            self.assertFalse(any(word in text for text in texts))
+            self.assertFalse(any(word in line for line in lines))
+            self.assertFalse(word in out.getvalue())
+            self.assertFalse(word in repr([row[:2] for row in service.uploads]) or word in repr(service.sent))
+            self.assertFalse(any(word.encode() in row[2] for row in service.uploads))
+
+    def test_send_button_uploads_once_and_the_row_goes(self):
+        win, face, service = self.asked()
+        self.click("shotSend")
+        self.assertEqual((len(service.uploads), service.sent, face.shotQuestion, face.lastRefusal), (1, SENT, "", ""))
+        self.assertTrue(service.uploads[0][2].startswith(b"\x89PNG"))
+        self.assertFalse(find(win, "shotQuestion").isVisible())
+        self.assertEqual(self.seen, [win])  # the same picture: no second grab
+        face.shotSend()
+        APP.processEvents()
+        self.assertEqual(len(service.uploads), 1)
+
+    def test_cancel_button_forgets_without_a_message(self):
+        win, face, _service = self.asked()
+        self.click("shotCancel")
+        self.assertEqual(face.lastRefusal, "")
+        self.assertFalse(find(win, "shotQuestion").isVisible())
+        self.forgotten()
+
+    def test_keyboard_reaches_both_buttons(self):
+        for key, steps, uploads in ((Qt.Key.Key_Return, 1, 1), (Qt.Key.Key_Enter, 1, 1),
+                                    (Qt.Key.Key_Return, 2, 0), (Qt.Key.Key_Enter, 2, 0)):
+            with self.subTest(key=key.name, steps=steps):
+                win, face, service = self.asked()
+                find(win, "composerText").forceActiveFocus()
+                for name in ("shotSend", "shotCancel")[:steps]:
+                    self.key(Qt.Key.Key_Tab)
+                    self.assertTrue(find(win, name).hasActiveFocus())
+                self.key(key)
+                self.assertEqual((len(service.uploads), face.shotQuestion), (uploads, ""))
+                win.hide()
+
+    def test_a_client_without_the_check_asks(self):
+        """The packed client ships without jarvis.dora_shot: the window starts, and it asks instead of sending."""
+        service = Remote()
+        _win, face = self.build(service)
+        with mock.patch.dict(sys.modules, {"jarvis.dora_shot": None}):
+            self.shoot(face)
+            self.assertRaises(LookupError, shell.look_for_dora)  # said on purpose, not by an unbound name
+        self.assertEqual((face.shotQuestion, service.uploads, self.looks), (SENTENCE, [], []))
+
+    def test_a_held_key_does_not_answer(self):
+        win, face, service = self.asked()
+        find(win, "shotSend").forceActiveFocus()
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            APP.sendEvent(win, QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier, "", True))
+        APP.processEvents()
+        self.assertEqual((face.shotQuestion, service.uploads), (SENTENCE, []))
+
+    def test_tab_without_a_question_stays_in_the_field(self):
+        win, _face = self.build(Remote())
+        win.requestActivate()
+        self.assertTrue(QTest.qWaitForWindowActive(win, 5000))
+        field = find(win, "composerText")
+        field.forceActiveFocus()
+        self.assertTrue(field.hasActiveFocus())
+        QTest.keyClick(win, Qt.Key.Key_Tab)
+        self.assertFalse(find(win, "shotSend").hasActiveFocus() or find(win, "shotCancel").hasActiveFocus())
+        self.assertEqual((field.hasActiveFocus(), field.property("text")), (True, "\t"))  # as before the question existed
+
+    def test_screenshot_entry_is_off_while_the_question_stands(self):
+        win, face, service = self.asked()
+        menu, entry = find(win, "attachMenu"), find(win, "attachShot")
+        self.assertFalse(entry.isEnabled())
+        menu.setProperty("shown", True)
+        with self.grab():
+            menu.pick()
+            face.attachScreenshot()  # the slot itself holds too
+            APP.processEvents()
+        self.assertEqual((len(self.looks), menu.property("shown"), face.shotQuestion), (1, True, SENTENCE))
+        self.click("shotCancel")
+        self.assertTrue(entry.isEnabled())
+        self.answer = None
+        with self.grab():
+            menu.pick()
+            APP.processEvents()
+        self.assertEqual((len(self.looks), len(service.uploads)), (2, 1))
+
+    def test_no_answer_for_60_seconds_takes_the_row_away(self):
+        _win, face, _service = self.asked()
+        self.now = 59.5
+        face._watch()
+        self.assertEqual(face.shotQuestion, SENTENCE)
+        self.now = 60.0
+        face._watch()
+        self.forgotten()
+
+    def test_late_send_uploads_nothing(self):  # the click beats the timer that would take the row away
+        _win, face, service = self.asked()
+        self.now = 60.0
+        self.click("shotSend")
+        self.assertEqual((service.uploads, face.shotQuestion, face.lastRefusal), ([], "", "not_waiting"))
+
+    def test_window_to_the_tray_or_to_the_ring_forgets(self):
+        win, _face, _service = self.asked()
+        win.hide()
+        self.forgotten()
+        win, _face, _service = self.asked()
+        win.close()  # the reader closes to the ring, the window itself stays visible
+        self.assertEqual((win.isVisible(), win.property("shellState")), (True, "ring"))
+        self.assertTrue(until(lambda: self.face.shotQuestion == ""))
+        self.forgotten()
+
+    def test_unreadable_window_list_asks_the_same_sentence(self):
+        _win, _face, service = self.asked(Ask("unknown", ""))
+        self.click("shotSend")
+        self.assertEqual(len(service.uploads), 1)
 
 
 class ImportAllowanceTest(unittest.TestCase):
+    def test_only_the_shell_may_look_for_a_dora_window(self):  # DORASHOT2
+        self.assertEqual(SHELL_PY_IMPORTS["jarvis.dora_shot"], {"jarvis.dora_shot"})
+        self.assertTrue(_import_ok("shell.py", "jarvis.dora_shot", {"jarvis.dora_shot"}))
+        for name in ("view.py", "shot_attach.py", "other.py"):
+            self.assertFalse(_import_ok(name, "jarvis.dora_shot", {"jarvis.dora_shot"}))
+
     def test_shell_gains_only_shot_attach_and_only_for_shell(self):  # acceptance 4
         self.assertEqual(SHELL_PY_IMPORTS["jarvis.face.shot_attach"], {"jarvis.face.shot_attach"})
         self.assertTrue(_import_ok("shell.py", "jarvis.face.shot_attach", {"jarvis.face.shot_attach"}))

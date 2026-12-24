@@ -1,12 +1,14 @@
 """FACESHOTCAP1: the window's own screenshot -> in-memory encode -> file blob -> attach_blob."""
 from __future__ import annotations
 
+import dataclasses
 import os
 import random
 import re
 import unittest
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace as NS
 from unittest import mock
 from urllib.parse import unquote
 
@@ -14,6 +16,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"  # an inherited platform must not wi
 
 from PySide6.QtGui import QColor, QGuiApplication, QImage  # noqa: E402
 
+from jarvis.dora_shot import Ask  # noqa: E402
 from jarvis.face import net_client, port, wire  # noqa: E402
 from jarvis.face import shot_attach as sa  # noqa: E402
 from tests import adversarial  # noqa: E402
@@ -268,7 +271,7 @@ class PublicSurfaceTests(unittest.TestCase):
     def test_public_surface_is_exact(self):
         public = {n for n, v in vars(sa).items() if not n.startswith("_") and callable(v) and getattr(
             v, "__module__", "") == sa.__name__}
-        self.assertEqual(public, {"Done", "Refused", "ShotAttach", "screen_of", "send_blob"})
+        self.assertEqual(public, {"Done", "Refused", "ShotAttach", "Waiting", "screen_of", "send_blob"})
         for gone in ("settle_once", "shrink", "encode", "file_name"):
             self.assertFalse(hasattr(sa, gone), gone)
 
@@ -367,6 +370,171 @@ class RealSetupTests(unittest.TestCase):
                     shot, _, _ = rig(client=upload_refused)
                     self.assertEqual(shot.take(), sa.Refused(reason))
                     self.assertEqual(upload_refused.commands, [])
+
+
+
+DORA_TITLE = "Dora - gizli müşteri"
+
+
+class Seconds:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class AskCase(unittest.TestCase):
+    """DORASHOT2: a shooter with an ask callable and an injected clock."""
+
+    def make(self, answer=None, client=None, image=None, **raises):
+        shot, self.events, self.client = rig(image, client, **raises)
+        self.answer, self.now = answer, Seconds()
+
+        def ask():
+            self.events.append("ask")
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+        shot._ask, shot._now = ask, self.now
+        built = sa.ShotAttach(shot._grab, shot._hide, shot._show, shot._wait, self.client, shot._clock,
+                              ask=ask, now=self.now)
+        return built
+
+    def asked(self, **kw):
+        shot = self.make(Ask("dora", DORA_TITLE), **kw)
+        self.assertEqual(shot.take(), sa.Waiting("dora", DORA_TITLE))
+        self.assertIs(shot.waiting, True)
+        return shot
+
+
+class WaitingTests(AskCase):
+    def test_no_dora_window_sends_at_once(self):
+        shot = self.make(None)
+        self.assertEqual(shot.take(), sa.Done())
+        self.assertEqual(self.events, ["hide", "wait", "grab", "ask", "show", "clock"])  # asked while hidden
+        self.assertEqual((len(self.client.uploads), len(self.client.commands), shot.waiting), (1, 1, False))
+        self.assertEqual(shot.send_waiting(), sa.Refused("not_waiting"))
+        self.assertEqual(len(self.client.uploads), 1)
+
+    def test_dora_window_uploads_nothing_before_the_answer(self):
+        shot = self.asked()
+        self.assertEqual(self.events, ["hide", "wait", "grab", "ask", "show", "clock"])
+        self.now.t += sa.ANSWER_SECONDS - 1
+        self.assertIs(shot.waiting, True)
+        self.assertEqual((self.client.uploads, self.client.commands, shot.busy), ([], [], False))
+
+    def test_send_uploads_the_kept_picture_once(self):
+        shot = self.asked()
+        self.assertEqual(shot.send_waiting(), sa.Done())
+        self.assertEqual(self.events.count("grab"), 1)  # the same picture, not a new one
+        plain, _, reference = rig()
+        plain.take()
+        self.assertEqual(self.client.uploads, reference.uploads)
+        self.assertEqual([c.blob_id for c in self.client.commands], [BLOB])
+        self.assertIs(shot.waiting, False)
+        self.assertEqual(shot.send_waiting(), sa.Refused("not_waiting"))
+        self.assertEqual(len(self.client.uploads), 1)
+
+    def test_second_send_or_take_during_the_upload_sends_nothing_more(self):
+        shot, inner = self.asked(), []
+        upload = self.client.upload
+
+        def slow(kind, name, data):
+            inner.extend((shot.send_waiting(), shot.take(), shot.waiting))
+            return upload(kind, name, data)
+        self.client.upload = slow
+        self.assertEqual(shot.send_waiting(), sa.Done())
+        self.assertEqual(inner, [sa.Refused("busy"), sa.Refused("busy"), False])
+        self.assertEqual((len(self.client.uploads), shot.busy), (1, False))
+
+    def test_a_clock_that_raises_uploads_nothing(self):
+        shot = self.asked()
+        shot._now = lambda: 1 / 0
+        self.assertEqual(shot.send_waiting(), sa.Refused("failed"))
+        self.assertEqual((self.client.uploads, shot.waiting, shot.busy), ([], False, False))
+
+    def test_client_that_raises_after_the_upload_is_not_tried_again(self):
+        shot = self.asked(client=FakeClient(send_raises=OSError("gone")))
+        self.assertIsInstance(shot.send_waiting(), sa.Refused)
+        self.assertEqual((len(self.client.uploads), shot.waiting, shot.busy), (1, False, False))
+        self.assertEqual(shot.send_waiting(), sa.Refused("not_waiting"))
+        self.assertEqual(len(self.client.uploads), 1)
+
+    def test_cancel_uploads_nothing_and_forgets(self):
+        shot = self.asked()
+        shot.drop_waiting()
+        self.assertEqual((shot.waiting, shot._kept), (False, []))
+        self.assertEqual(shot.send_waiting(), sa.Refused("not_waiting"))
+        self.assertEqual((self.client.uploads, self.client.commands), ([], []))
+        shot.drop_waiting()  # nothing kept: still quiet
+
+    def test_no_answer_forgets_after_60_seconds(self):
+        self.assertEqual(sa.ANSWER_SECONDS, 60)
+        for name, step in (("exactly 60", 60), ("later", 3600), ("clock went back", -1), ("nan", float("nan"))):
+            with self.subTest(name):
+                shot = self.asked()
+                self.now.t += step
+                self.assertEqual(shot.send_waiting(), sa.Refused("not_waiting"))  # nobody looked at waiting first
+                shot = self.asked()
+                self.now.t += step
+                self.assertIs(shot.waiting, False)
+                self.assertEqual(shot._kept, [])  # the picture itself is gone, not only the answer
+                self.assertEqual(self.client.uploads, [])
+
+    def test_new_shot_replaces_the_waiting_one(self):
+        shot = self.asked()
+        first = shot._kept[0][1]
+        shot._grab = lambda: flat(40, 30)
+        self.assertEqual(shot.take(), sa.Waiting("dora", DORA_TITLE))
+        self.assertEqual(len(shot._kept), 1)
+        second = shot._kept[0][1]
+        self.assertNotEqual(first, second)
+        self.assertEqual(shot.send_waiting(), sa.Done())
+        self.assertEqual([data for _, _, data in self.client.uploads], [second])
+
+    def test_new_shot_that_fails_or_needs_no_question_forgets_the_waiting_one(self):
+        shot = self.asked()
+        shot._grab = lambda: None
+        self.assertEqual(shot.take(), sa.Refused("grab_failed"))
+        self.assertEqual((shot._kept, shot.waiting), ([], False))
+        shot = self.asked()
+        self.answer = None
+        self.assertEqual(shot.take(), sa.Done())
+        self.assertEqual((shot._kept, len(self.client.uploads)), ([], 1))
+
+    def test_doubtful_answer_still_asks_and_never_carries_a_foreign_value(self):
+        class NoTitle:
+            reason = "dora"
+        odd = {"raises": (OSError("x"), sa.Waiting("unknown", "")), "false": (False, sa.Waiting("unknown", "")),
+               "unknown": (Ask("unknown", ""), sa.Waiting("unknown", "")),
+               "no title": (NoTitle(), sa.Waiting("unknown", "")),
+               "odd reason": (NS(reason=["dora"], title="t"), sa.Waiting("unknown", "t")),
+               "odd title": (NS(reason="dora", title=7), sa.Waiting("dora", ""))}
+        for name, (answer, want) in odd.items():
+            with self.subTest(name):
+                shot = self.make(answer)
+                self.assertEqual(shot.take(), want)
+                self.assertEqual(self.client.uploads, [])
+                self.assertEqual(shot.send_waiting(), sa.Done())  # he decides, nothing refuses
+
+    def test_window_is_back_and_nothing_waits_when_a_step_fails(self):
+        shot = self.make(Ask("dora", DORA_TITLE), grab=RuntimeError("no screen"))
+        self.assertEqual(shot.take(), sa.Refused("grab_failed"))
+        self.assertEqual((self.events[-1], shot.waiting), ("show", False))
+
+    def test_ask_without_a_clock_sends_nothing(self):
+        client = FakeClient()
+        shot = sa.ShotAttach(lambda: flat(9, 9), lambda: None, lambda: None, lambda: None, client, lambda: WHEN,
+                             ask=lambda: Ask("dora", DORA_TITLE))
+        self.assertEqual(shot.take(), sa.Refused("failed"))
+        self.assertEqual((client.uploads, shot.waiting, shot.busy), ([], False, False))
+
+    def test_waiting_record_is_frozen_and_does_not_print_the_title(self):
+        waiting = sa.Waiting("dora", DORA_TITLE)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            waiting.title = "x"
+        self.assertNotIn("gizli", f"{waiting} {waiting!r} {[waiting]}")
 
 
 if __name__ == "__main__":

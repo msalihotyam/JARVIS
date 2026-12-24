@@ -2386,5 +2386,123 @@ class WarmChipTest(unittest.TestCase):
         self.assertEqual((seen, face.warm["minutes"]), ([1], 4))
 
 
+class AskingShooter:
+    """A shooter whose finished picture waits for an answer; every call is noted with the busy flag it saw."""
+    busy = False
+
+    def __init__(self, drop=None):
+        self.waiting, self.calls, self.drop, self.face = False, [], drop, None
+
+    def take(self):
+        self.calls.append(("take", self.face.shotBusy))
+        self.waiting = True
+        return SimpleNamespace(reason="screen", title="Geheim")
+
+    def send_waiting(self):
+        self.calls.append(("send", self.face.shotBusy))
+        self.waiting = False
+
+    def drop_waiting(self):
+        self.calls.append(("drop", self.face.shotBusy))
+        self.waiting = False
+        if self.drop:
+            raise self.drop
+
+
+class ShotQuestionTests(unittest.TestCase):  # DORASHOT2
+    SENTENCE = "Ekranda Dora var gibi, göndereyim mi?"
+
+    def ask(self, **kw):
+        shooter = AskingShooter(**kw)
+        face = shooter.face = view.FaceView(None, Clock(), shooter=shooter)
+        self.changes = []
+        face.shotQuestionChanged.connect(lambda: self.changes.append(face.shotQuestion))
+        self.assertEqual(face.shotQuestion, "")
+        face.attachScreenshot()
+        APP.processEvents()
+        return face, shooter
+
+    def test_a_waiting_picture_shows_the_sentence_once_and_blocks_a_second_shot(self):
+        face, shooter = self.ask()
+        self.assertEqual((face.shotQuestion, self.changes), (self.SENTENCE, [self.SENTENCE]))
+        self.assertFalse(face.shotBusy)
+        face.attachScreenshot()
+        APP.processEvents()
+        self.assertEqual(shooter.calls, [("take", True)])
+
+    def test_a_double_send_sends_once_and_is_busy_meanwhile(self):
+        face, shooter = self.ask()
+        face.shotSend()
+        self.assertEqual((face.shotQuestion, face.shotBusy), ("", True))
+        face.shotSend()
+        face.shotCancel()  # too late: the answer was Gönder
+        APP.processEvents()
+        self.assertEqual(shooter.calls, [("take", True), ("send", True)])
+        self.assertEqual((face.shotBusy, face.lastRefusal), (False, ""))
+
+    def test_cancel_drops_once(self):
+        face, shooter = self.ask()
+        face.shotCancel()
+        face.shotCancel()
+        face.shotSend()
+        APP.processEvents()
+        self.assertEqual(shooter.calls, [("take", True), ("drop", False)])
+        self.assertEqual((face.shotQuestion, face.lastRefusal), ("", ""))
+
+    def test_a_drop_that_raises_still_takes_the_row_away(self):
+        face, _shooter = self.ask(drop=OSError("x"))
+        face.shotCancel()
+        self.assertEqual((face.shotQuestion, face.lastRefusal), ("", "internal"))
+
+    def test_answers_without_a_question_reach_no_shooter(self):
+        shooter = AskingShooter()
+        for face in (view.FaceView(None, Clock(), shooter=shooter), view.FaceView(None, Clock())):
+            shooter.face = face
+            face.shotSend()
+            face.shotCancel()
+            APP.processEvents()
+            self.assertEqual((shooter.calls, face.shotQuestion, face.shotBusy), ([], "", False))
+
+    def test_a_shooter_that_forgot_takes_the_row_away_on_the_next_watch(self):
+        face, shooter = self.ask()
+        face._watch()
+        self.assertEqual(face.shotQuestion, self.SENTENCE)
+        shooter.waiting = False
+        face._watch()
+        self.assertEqual((face.shotQuestion, self.changes), ("", [self.SENTENCE, ""]))
+
+    def test_a_waiting_that_cannot_be_read_takes_the_row_away(self):
+        class Breaking(AskingShooter):
+            def __getattribute__(self, name):
+                if name == "waiting" and object.__getattribute__(self, "broken"):
+                    raise OSError("x")
+                return object.__getattribute__(self, name)
+            broken = False
+
+        shooter = Breaking()
+        face = shooter.face = view.FaceView(None, Clock(), shooter=shooter)
+        face.attachScreenshot()
+        APP.processEvents()
+        self.assertEqual(face.shotQuestion, self.SENTENCE)
+        shooter.broken = True
+        face._watch()
+        self.assertEqual(face.shotQuestion, "")
+
+    def test_only_a_true_waiting_shows_the_question(self):
+        class Raising(AskingShooter):
+            waiting = property(lambda self: 1 / 0, lambda self, value: None)
+
+        class Odd(AskingShooter):
+            waiting = property(lambda self: "yes", lambda self, value: None)
+
+        for kind in (Raising, Odd):
+            with self.subTest(kind=kind.__name__):
+                shooter = kind()
+                face = shooter.face = view.FaceView(None, Clock(), shooter=shooter)
+                face.attachScreenshot()
+                APP.processEvents()
+                self.assertEqual((shooter.calls, face.shotQuestion, face.shotBusy), ([("take", True)], "", False))
+
+
 if __name__ == "__main__":
     unittest.main()

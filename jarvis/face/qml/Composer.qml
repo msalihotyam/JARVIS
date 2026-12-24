@@ -33,6 +33,7 @@ Item {
     readonly property bool canSend: c.canSend === true && !!face && face.link !== "unreachable"
     readonly property string given: typeof c.text === "string" ? c.text : ""
     readonly property string fixes: summary(c.corrections)
+    readonly property string shotAsk: face && typeof face.shotQuestion === "string" ? face.shotQuestion : ""   // DORASHOT2: "" = nothing is asked
     readonly property var dictNote: {                               // the failed-dictation notice, else null
         var n = face ? face.notices : null
         return n && typeof n === "object" && n["dict"] && typeof n["dict"] === "object" ? n["dict"] : null
@@ -92,6 +93,7 @@ Item {
         property real size: t.type_small_size
         property real pad: t.space_12
         property real pill: implicitHeight
+        property bool keys: false                                   // DORASHOT2: opt-in, Tab reaches it and Enter presses it
         readonly property int motionMs: t.motion_fast
         readonly property var motionCurve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
         signal activated()
@@ -100,10 +102,20 @@ Item {
         Accessible.role: Accessible.Button
         Accessible.name: accessibleName
         Accessible.onPressAction: tb.activated()
+        activeFocusOnTab: keys
+        Keys.onPressed: (event) => {
+            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                event.accepted = true
+                if (!event.isAutoRepeat)                            // a held Enter answers once
+                    tb.activated()
+            }
+        }
         Rectangle {
             anchors.centerIn: parent
             width: parent.width
             height: tb.pill
+            border.width: tb.keys && tb.activeFocus ? tb.t.space_2 : 0
+            border.color: Theme.focus
             radius: tb.t.space_10                                   // 10 px (FACETOKENS1 EK)
             color: area.containsMouse ? tb.t.color_surface2 : "transparent"
             Behavior on color {
@@ -341,6 +353,53 @@ Item {
                             color: bar.t.color_line1
                         }
                     }
+                    Item {                                          // DORASHOT2: the taken picture waits for Salih's answer
+                        objectName: "shotQuestion"
+                        visible: bar.shotAsk !== ""
+                        width: parent.width
+                        height: bar.hit
+                        Accessible.role: Accessible.AlertMessage
+                        Accessible.name: bar.shotAsk
+                        RowLayout {
+                            x: bar.t.space_16 + 2
+                            width: parent.width - x - bar.t.space_8
+                            height: parent.height
+                            spacing: bar.t.space_10
+                            Text {
+                                objectName: "shotQuestionText"
+                                Layout.fillWidth: true
+                                text: bar.shotAsk
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                maximumLineCount: 1
+                                color: bar.t.color_text2
+                                font.pixelSize: bar.t.type_small_size
+                            }
+                            TextButton {
+                                id: shotSend
+                                objectName: "shotSend"
+                                label: "Gönder"
+                                keys: true
+                                pad: bar.t.space_10
+                                pill: bar.t.space_16 * 2
+                                onActivated: face.shotSend()
+                            }
+                            TextButton {
+                                objectName: "shotCancel"
+                                label: "Vazgeç"
+                                keys: true
+                                pad: bar.t.space_10
+                                pill: bar.t.space_16 * 2
+                                onActivated: face.shotCancel()
+                            }
+                        }
+                        Rectangle {                                 // full-width divider
+                            anchors.bottom: parent.bottom
+                            width: parent.width
+                            height: 1
+                            color: bar.t.color_line1
+                        }
+                    }
                     Flow {                                          // FACEATTCHIP1: the draft's chips above the input; full variant only
                         id: draftFlow
                         objectName: "draftChips"
@@ -419,6 +478,8 @@ Item {
                                 onSelectionStartChanged: bar.caret()
                                 onSelectionEndChanged: bar.caret()
                                 onTextChanged: if (bar.ready && !bar.syncing) face.textEdited(text)
+                                KeyNavigation.priority: KeyNavigation.BeforeItem   // the field would write the Tab itself
+                                KeyNavigation.tab: bar.shotAsk !== "" ? shotSend : null   // otherwise Tab stays the field's own key
                                 Keys.onPressed: (event) => {
                                     if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
                                             && (event.modifiers & ~Qt.KeypadModifier) === Qt.NoModifier) {
@@ -516,7 +577,7 @@ Item {
                                     onShownChanged: shown ? menuIn.play() : menuIn.settle()   // MOTIONBTN1: rises from its button
                                     onVisibleChanged: if (!visible) menuIn.settle()           // also hidden with a parent
                                     Arrive { id: menuIn; target: attachMenu; dy: bar.t.space_4 }
-                                    function pick() { if (!visible) return; shown = false; face.attachScreenshot() }
+                                    function pick() { if (!visible || !attachShot.enabled) return; shown = false; face.attachScreenshot() }
                                     function pickFile() { if (!visible || !attachFile.visible) return; shown = false; bar.attachRequested() }
                                     visible: shown && attachBtn.enabled
                                     width: bar.t.size_attach_menu_w
@@ -535,6 +596,7 @@ Item {
                                         y: bar.t.space_6
                                         width: parent.width
                                         height: bar.hit
+                                        enabled: bar.shotAsk === ""                         // DORASHOT2: one picture waits at a time
                                         Accessible.role: Accessible.MenuItem
                                         Accessible.name: "Ekran görüntüsü"
                                         Accessible.onPressAction: attachMenu.pick()
@@ -543,7 +605,7 @@ Item {
                                             anchors.verticalCenter: parent.verticalCenter
                                             text: "Ekran görüntüsü"
                                             textFormat: Text.PlainText
-                                            color: shotArea.containsMouse ? bar.t.color_text1 : bar.t.color_text2
+                                            color: !attachShot.enabled ? bar.t.color_text3 : shotArea.containsMouse ? bar.t.color_text1 : bar.t.color_text2
                                             Behavior on color { ColorAnimation { objectName: "attachShotMotion"; duration: bar.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: bar.motionCurve } }
                                             font.pixelSize: bar.t.type_control_size
                                         }

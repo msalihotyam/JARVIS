@@ -208,6 +208,7 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "jarvis.face.tray": {"jarvis.face.tray"},  # WINTRAY2: lazy, real-app gate only
                     "jarvis.first_answer": {"jarvis.first_answer"},  # FIRSTANSWIRE1: the first-answer clock (lazy)
                     "jarvis.face.appid": {"jarvis.face.appid"},  # APPID1: the taskbar identity (lazy)
+                    "jarvis.dora_shot": {"jarvis.dora_shot"},  # DORASHOT2: ask before a screenshot with a Dora window
                     "jarvis.run_registry": {"jarvis.run_registry"}}  # WINCLOSE2: the shell identity record (lazy)
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
 SHELL_PY_LAZY = ("jarvis.face", {"local_service"})

@@ -247,6 +247,15 @@ class _Stamp:
         return time.strftime(fmt, time.localtime(self.seconds))
 
 
+def look_for_dora():
+    """DORASHOT2: ShotAttach's question. A client that cannot look raises, and ShotAttach asks then."""
+    try:
+        import jarvis.dora_shot as dora_shot  # lazy; the client-only face pack ships without it
+    except ImportError:
+        raise LookupError("this client has no window check") from None
+    return dora_shot.look()
+
+
 def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start=None, wall=None, first=None):
     """Load FaceWindow with ONE FaceView as the "face" context object; return (window, face)."""
     live = work_areas is None or scale is None
@@ -257,7 +266,8 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
         # SHOTWIRE1: only an uploading service (the paired remote one) gets a shooter; win is bound late, below
         stamp = wall or time.time
         shooter = shot_attach.ShotAttach(lambda: shot_attach.screen_of(win)(), lambda: win.hide(), lambda: win.show(),
-                                         None, service, lambda: _Stamp(stamp()))
+                                         None, service, lambda: _Stamp(stamp()),
+                                         ask=look_for_dora, now=clock)
     face = view.FaceView(service, clock, engine, shooter=shooter, wall=wall, first=first)
     engine.rootContext().setContextProperty("face", face)
     face.setExporter(export_file)                       # FACEEXPORT1: refused unless local or loopback
@@ -326,6 +336,10 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     def panel_settled(panel):
         store.save_card({"slot": slot, "panel": panel})
 
+    def closed():                                       # DORASHOT2: to the ring or the tray, no unanswered screenshot stays
+        if not win.isVisible() or win.property("shellState") == "ring":
+            face.shotCancel()
+
     def card_dropped(x):
         nonlocal slot
         area = shown["rects"]["full"]  # the ring's logical work area even for a drop on another screen
@@ -344,6 +358,8 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     place()
     win.setProperty("sample", bool(sample))
     win.panelSettled.connect(panel_settled)
+    win.visibleChanged.connect(closed)
+    win.shellStateChanged.connect(closed)
     win.cardDropped.connect(card_dropped)
     win.go(card["panel"] if start is None else start)
     win.ringMoved.connect(ring_moved)

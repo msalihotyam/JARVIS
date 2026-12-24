@@ -5,6 +5,12 @@ then shrink, encode in memory, upload as a "file" blob and send attach_blob.
 One take at a time; bytes never touch the disk; no public name raises
 (helpers are private and run only inside take()'s guard). The
 chip comes from the next view; take() only returns Done() or Refused(reason).
+
+DORASHOT2: with an ``ask`` callable take() calls it right after the grab, while our window is
+still hidden. None = upload as before; anything else (or a raise) keeps the finished picture in
+memory and returns Waiting(reason, title). send_waiting() uploads that picture once,
+drop_waiting() forgets it; so do a new take() and ANSWER_SECONDS without an answer
+(``now`` = seconds that only grow, needed together with ``ask``).
 """
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ MAX_BYTES = 5 * 1024 * 1024
 JPEG_QUALITY = 85
 SETTLE_MS = 150
 NAME_HEAD = "Ekran görüntüsü "
+ANSWER_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -28,6 +35,16 @@ class Done:
 @dataclass(frozen=True)
 class Refused:
     reason: str
+
+
+@dataclass(frozen=True, repr=False)
+class Waiting:
+    """The picture waits for an answer. The title belongs to a foreign window: never show or log it."""
+    reason: str
+    title: str
+
+    def __repr__(self):
+        return f"Waiting({self.reason!r})"
 
 
 def _settle_once(ms=SETTLE_MS):
@@ -79,20 +96,57 @@ def _file_name(when, ext):
 
 
 class ShotAttach:
-    def __init__(self, grab, hide, show, wait, client, clock):
+    def __init__(self, grab, hide, show, wait, client, clock, ask=None, now=None):
         self._grab, self._hide, self._show = grab, hide, show
         self._wait = wait if wait is not None else _settle_once
         self._client, self._clock = client, clock
+        self._ask, self._now = ask, now
+        self._kept = []  # at most one (name, data, asked at); memory only
         self._busy = False
 
     @property
     def busy(self):
         return self._busy
 
+    @property
+    def waiting(self):
+        """True while a picture waits for an answer; one that waited too long is forgotten here."""
+        try:
+            fresh = self._fresh(self._kept[0][2])
+        except Exception:
+            fresh = False
+        if not fresh:
+            self._kept.clear()
+        return fresh
+
+    def _fresh(self, asked_at):
+        return 0 <= self._now() - asked_at < ANSWER_SECONDS
+
+    def drop_waiting(self):
+        self._kept.clear()
+
+    def send_waiting(self):
+        """Upload the kept picture, one attempt: it is taken out first and never put back."""
+        if self._busy:
+            return Refused("busy")
+        self._busy = True
+        try:
+            name, data, asked_at = self._kept.pop()
+            if not self._fresh(asked_at):
+                return Refused("not_waiting")
+            return send_blob(self._client, name, data)
+        except IndexError:
+            return Refused("not_waiting")
+        except Exception:
+            return Refused("failed")
+        finally:
+            self._busy = False
+
     def take(self):
         if self._busy:
             return Refused("busy")
         self._busy = True
+        self._kept.clear()
         try:
             return self._take()
         except Exception:
@@ -101,11 +155,12 @@ class ShotAttach:
             self._busy = False
 
     def _snap(self):
-        image = None
+        image = question = None
         try:
             self._hide()
             self._wait()
             image = self._grab()
+            question = self._question()
         except Exception:
             image = None
         finally:
@@ -115,20 +170,37 @@ class ShotAttach:
                 pass
         if image is not None and not isinstance(image, QImage) and hasattr(image, "toImage"):
             image = image.toImage()
-        return image if isinstance(image, QImage) and not image.isNull() else None
+        return (image if isinstance(image, QImage) and not image.isNull() else None), question
+
+    def _question(self):
+        """None = nothing to ask, else the Waiting that take() returns; doubt asks."""
+        if self._ask is None:
+            return None
+        try:
+            answer = self._ask()
+            if answer is None:
+                return None
+            title = answer.title
+            return Waiting("dora" if answer.reason == "dora" else "unknown", title if type(title) is str else "")
+        except Exception:
+            return Waiting("unknown", "")
 
     def _take(self):
         upload = getattr(self._client, "upload", None)
         if not callable(upload):
             return Refused("not_available")
-        image = self._snap()
+        image, question = self._snap()
         if image is None:
             return Refused("grab_failed")
         encoded = _fit(_shrink(image))
         if isinstance(encoded, Refused):
             return encoded
         data, ext = encoded
-        return send_blob(self._client, _file_name(self._clock(), ext), data)
+        name = _file_name(self._clock(), ext)
+        if question is None:
+            return send_blob(self._client, name, data)
+        self._kept.append((name, data, self._now()))
+        return question
 
 
 def send_blob(client, name, data):

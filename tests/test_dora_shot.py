@@ -5,10 +5,14 @@ import dataclasses
 import typing
 import unittest
 from collections import namedtuple
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
 from unittest import mock
 
 from jarvis import dora_shot
-from jarvis.dora_shot import MAX_TITLE, Ask, ask_first
+from jarvis.desktop import DesktopWindow
+from jarvis.dora_shot import MAX_TITLE, Ask, ask_first, look
 from jarvis.dora_window import MAX_FIELD, Refused, load_terms
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT
 
@@ -172,6 +176,75 @@ class TestUnknown(unittest.TestCase):
                     self.assertLessEqual(len(got.title), MAX_TITLE)
                 seen.add(got and got.reason)
         self.assertEqual(seen, {None, "dora", "unknown"})
+
+
+def win(title, image, minimized=False):
+    return NS(title=title, image=image, minimized=minimized)
+
+
+WORD_WIN, DORA_WIN = win(WORD[0], WORD[2]), win(DORA[0], DORA[2])
+
+
+class TestLook(unittest.TestCase):
+    """DORASHOT2: look() reads the screen and asks the rule above."""
+
+    def test_visible_dora_window_asks_and_others_do_not(self):
+        self.assertEqual(look(lambda: [WORD_WIN, DORA_WIN]), Ask("dora", DORA[0]))
+        self.assertIsNone(look(lambda: (WORD_WIN, win("", CALC[2]))))
+
+    def test_failed_window_list_asks(self):
+        class NoFields:
+            minimized = False
+
+        def fails():
+            raise OSError("no desktop")
+        lists = {"raises": fails, "none": lambda: None, "empty": lambda: [], "text": lambda: "abc",
+                 "generator": lambda: (w for w in [WORD_WIN]), "no fields": lambda: [WORD_WIN, NoFields()],
+                 "nothing read": lambda: [win(None, None)], "not callable": 5}
+        for name, lister in lists.items():
+            with self.subTest(name):
+                self.assertEqual(look(lister), UNKNOWN)
+
+    def test_minimized_dora_window_does_not_ask(self):
+        self.assertIsNone(look(lambda: [win(DORA[0], DORA[2], minimized=True), WORD_WIN]))
+
+    def test_minimized_that_is_not_a_bool_asks(self):
+        for odd in (None, 0, 1, "", "False", *(n for n in HOSTILE_NUMBERS if type(n) is not bool)):
+            with self.subTest(minimized=repr(odd)[:40]):
+                self.assertEqual(look(lambda odd=odd: [WORD_WIN, win(CALC[0], CALC[2], odd)]), UNKNOWN)
+
+    def test_the_rule_gets_title_file_name_and_image(self):
+        seen = []
+        with mock.patch.object(dora_shot, "ask_first", side_effect=lambda rows, terms: seen.append((rows, terms))):
+            look(lambda: [WORD_WIN, win("a", "C:/x/y.exe"), win("b", "z.exe"), win(None, None)])
+        self.assertEqual(seen, [([(WORD[0], "winword.exe", WORD[2]), ("a", "y.exe", "C:/x/y.exe"),
+                                  ("b", "z.exe", "z.exe"), (None, None, None)], ())])
+
+    def test_term_list_is_read_only_when_a_path_is_given(self):
+        kartal = win("Kartal raporu", r"C:\x.exe")
+        with TemporaryDirectory() as folder:
+            terms = Path(folder).resolve() / "terms.txt"
+            terms.write_text("kartal\n", encoding="utf-8")
+            loaded = load_terms(terms)
+            if isinstance(loaded, Refused):
+                loaded = load_terms(str(terms))
+            self.assertNotIsInstance(loaded, Refused)
+            self.assertEqual(look(lambda: [kartal], str(terms)), Ask("dora", "Kartal raporu"))
+            self.assertIsNone(look(lambda: [WORD_WIN], str(terms)))
+            self.assertEqual(look(lambda: [WORD_WIN], str(Path(folder).resolve() / "missing.txt")), UNKNOWN)
+        with mock.patch.object(dora_shot, "load_terms", side_effect=AssertionError("read")):
+            self.assertIsNone(look(lambda: [kartal]))
+
+    def test_default_list_is_the_desktops_and_is_made_only_on_call(self):
+        with mock.patch("jarvis.desktop_win32.Win32Desktop") as desktop:
+            desktop.return_value.windows.return_value = [
+                DesktopWindow(1, 2, 3, DORA[2], DORA[0], "Qt", False, False)]
+            self.assertEqual(look(), Ask("dora", DORA[0]))
+            desktop.return_value.windows.assert_called_once_with()
+            desktop.side_effect = OSError("no desktop")
+            self.assertEqual(look(), UNKNOWN)
+        head = Path(dora_shot.__file__).read_text(encoding="utf-8").split("def ")[0]
+        self.assertNotIn("import Win32Desktop", head)
 
 
 if __name__ == "__main__":

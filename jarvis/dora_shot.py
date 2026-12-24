@@ -7,16 +7,18 @@ there is no refusal here, and the answer "Gönder" always sends.
 the caller; None in a field = the caller could not read it, and a list with nothing but None
 was not read at all. ``terms``: what ``dora_window.load_terms`` returned. Doubt about the list
 or the terms asks ("unknown"); a window that is merely untitled or unfamiliar does not.
-Nothing here raises, opens or lists a window, reads a file, logs or touches the network.
+DORASHOT2: ``look()`` lists the windows on the screen itself (titles and image paths, nothing is
+opened) and answers with ``ask_first``. No public name raises, logs or touches the network.
 """
 from __future__ import annotations
 
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import islice
 from typing import Literal
 
-from jarvis.dora_window import is_dora
+from jarvis.dora_window import is_dora, load_terms
 
 MAX_TITLE = 80
 # controls, format (bidi, zero-width), lone surrogates, line / paragraph separators
@@ -61,4 +63,35 @@ def ask_first(windows: object, terms: object) -> Ask | None:
                 return Ask("dora", _clean(title))
         return None
     except Exception:  # doubt asks, it never blocks and never raises
+        return _UNKNOWN
+
+
+def _visible(windows: object) -> list[tuple[object, object, object]] | None:
+    """(title, file name of the image, image) of each window that is not minimized; None = not read."""
+    if not isinstance(windows, (tuple, list)):
+        return None
+    rows: list[tuple[object, object, object]] = []
+    for window in tuple(windows):
+        if type(window.minimized) is not bool:
+            return None
+        if not window.minimized:
+            image = window.image
+            name = image.replace("/", "\\").rpartition("\\")[2] if isinstance(image, str) else image
+            rows.append((window.title, name, image))
+    return rows
+
+
+def look(list_windows: Callable[[], object] | None = None, terms_path: object = None) -> Ask | None:
+    """The question for the screen as it is now: Ask, or None = send without a question.
+
+    ``list_windows`` returns records with title, image and minimized (default: the desktop's visible
+    windows). ``terms_path`` is an extra term list; None = only the built-in term."""
+    try:
+        if list_windows is None:
+            from jarvis.desktop_win32 import Win32Desktop  # only when a screenshot is taken
+
+            list_windows = Win32Desktop().windows
+        terms = () if terms_path is None else load_terms(terms_path)
+        return ask_first(_visible(list_windows()), terms)
+    except Exception:  # a list that cannot be read asks
         return _UNKNOWN

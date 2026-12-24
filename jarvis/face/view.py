@@ -27,6 +27,7 @@ EARLIER_ID = "\x00earlier"  # a real row with this id is dropped: keys stay uniq
 TIMEOUT_SECONDS = 5.0
 FIRST_WAIT = 50  # FIRSTANSWIRE1: turns waiting for their first text, no more than the clock keeps
 NO_ENGINE_HINT = "Dikte motoru kurulu değil"  # DICTAVAIL1: the dimmed Konuş control's tooltip / accessible hint
+SHOT_QUESTION = "Ekranda Dora var gibi, göndereyim mi?"  # DORASHOT2
 PANE_TICK_MS = 30_000  # age labels only; the timer never calls the service
 WATCH_TICK_MS = 250  # FACEREFRESH1: one cached view read per tick; a pull only when it changed (<= 1 s to show)
 _UNSEEN = object()  # the watch marker no read equals: the next tick pulls
@@ -376,6 +377,7 @@ class FaceView(QObject):
     answerIdChanged = Signal()  # FACECILA4D K74
     _answer_id = ""  # FACECILA4D K74: the reply row bound to the turn this device last sent
     shotBusyChanged = Signal()
+    shotQuestionChanged = Signal()  # DORASHOT2
     jobsChanged = Signal()  # FACEJOBS1
     jobDetailChanged = Signal()  # AC3UI1
     warmChanged = Signal()  # E1SHOW1
@@ -386,6 +388,7 @@ class FaceView(QObject):
     outputOpenRequested = Signal(str, int)  # to the shell: the reply row's id and the chip's index, never a name or path
     outputSaveRequested = Signal(str, int)
     _shoot = Signal()  # queued to _take: one later call on the UI thread
+    _shotYes = Signal()  # queued to _send_shot
     _stopOwed = Signal(int, object)  # queued to _stop_job: the service's stop leaves after the press handler
 
     def __init__(self, service, now, parent=None, *, shooter=None, speech_out=None, wall=None, first=None):
@@ -439,6 +442,8 @@ class FaceView(QObject):
         self._watch_timer.start()
         self._shooter, self._shot_busy = shooter, False  # an object with take() and busy; None: no screenshots
         self._shoot.connect(self._take, Qt.ConnectionType.QueuedConnection)
+        self._shot_asks = False  # DORASHOT2: a finished screenshot waits in the shooter for the user's answer
+        self._shotYes.connect(self._send_shot, Qt.ConnectionType.QueuedConnection)
         self._speak_n = 0  # speak_requests sent: an owed stop from before a newer one is dropped
         self._stopOwed.connect(self._stop_job, Qt.ConnectionType.QueuedConnection)
         self._draft_chips, self._phone_ready = [], False  # the last good ViewModel's, as QML maps / identity True
@@ -508,6 +513,7 @@ class FaceView(QObject):
 
     def _watch(self):
         """FACEREFRESH1: pull once when the service view differs from the last pulled read; sample/unpaired never."""
+        self._show_shot_question(self._shot_asks and self._shot_waits())  # DORASHOT2: gone when nobody answered
         if not (type(self._mode) is str and self._mode in ("remote", "local")):
             return
         try:
@@ -840,7 +846,7 @@ class FaceView(QObject):
         try:
             if self._shooter is None:
                 return self._refuse("not_available")
-            if self._shot_busy or getattr(self._shooter, "busy", False) is True:
+            if self._shot_busy or self._shot_asks or getattr(self._shooter, "busy", False) is True:
                 return None
             self._shot_busy = True
             self.shotBusyChanged.emit()
@@ -850,16 +856,59 @@ class FaceView(QObject):
             return self._refuse("internal")
 
     def _take(self):
+        self._run_shot("take")
+
+    def _send_shot(self):
+        self._run_shot("send_waiting")
+
+    def _run_shot(self, name):
+        waits = False
         try:
-            result = self._shooter.take()
+            result = getattr(self._shooter, name)()
+            waits = self._shot_waits()
             why = getattr(result, "reason", None)  # duck-typed refusal: this module never imports the shooter's
-            if type(why) is str and why:
+            if not waits and type(why) is str and why:
                 self._refuse(why)
         except Exception:
             self._refuse("internal")
         finally:
             self._shot_busy = False
             self.shotBusyChanged.emit()
+            self._show_shot_question(waits)
+
+    # --- DORASHOT2: the one question before a screenshot with a Dora window on it; the window's title never comes here ---
+
+    def _shot_waits(self):
+        try:
+            return getattr(self._shooter, "waiting", False) is True
+        except Exception:
+            return False
+
+    def _show_shot_question(self, asks):
+        if asks != self._shot_asks:
+            self._shot_asks = asks
+            self.shotQuestionChanged.emit()
+
+    @Slot()
+    def shotSend(self):
+        """"Gönder": the kept picture goes out once, queued on this thread; no question: nothing."""
+        if not self._shot_asks:
+            return
+        self._show_shot_question(False)
+        self._shot_busy = True
+        self.shotBusyChanged.emit()
+        self._shotYes.emit()
+
+    @Slot()
+    def shotCancel(self):
+        """"Vazgeç", or the shell closed the window: the kept picture is forgotten; no question: nothing."""
+        if not self._shot_asks:
+            return
+        try:
+            self._shooter.drop_waiting()
+        except Exception:
+            self._refuse("internal")
+        self._show_shot_question(False)
 
     @Slot(str)
     def detach(self, attachment_id):
@@ -2073,6 +2122,7 @@ class FaceView(QObject):
     draftChips = Property("QVariantList", lambda self: [dict(d) for d in self._draft_chips], notify=draftChipsChanged)
     phoneReady = Property(bool, lambda self: self._phone_ready, notify=phoneReadyChanged)
     shotBusy = Property(bool, lambda self: self._shot_busy, notify=shotBusyChanged)
+    shotQuestion = Property(str, lambda self: SHOT_QUESTION if self._shot_asks else "", notify=shotQuestionChanged)
     levels = Property("QVariantList", lambda self: list(self._levels), notify=dictChanged)
     lastRefusal = Property(str, lambda self: self.last_refusal.reason if self.last_refusal else "",
                            notify=lastRefusalChanged)

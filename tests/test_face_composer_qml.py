@@ -408,6 +408,7 @@ FACE_NAMES = {"fileAttachAvailable", "draftChips", "shotBusy", "attachScreenshot
               "textEdited", "send", "talkToggle", "talkCancel", "modeSet", "undoCorrections",
               "notices", "noticeAction", "composerCursor",   # FACEVIEWDICT1FIX: dict notice + caret
               "speechAvailable", "speaking", "stopSpeaking",  # FACESPEAKBIND1B: selector gate + Sustur
+              "shotQuestion", "shotSend", "shotCancel",  # DORASHOT2: the question before a screenshot is sent
               "talkReady", "talkHint"}  # DICTAVAIL1: dictation readiness + reason hint
 
 
@@ -449,7 +450,8 @@ class StaticContract(unittest.TestCase):
                 for pattern in (r"\bBehavior\s+on\s+(?!(?:color|border\.color|opacity)\b)", r"PressAndHold",
                                 r"\bConnections\b", r"\bStates?\s*\{", r"face(?:\.\w+)+\s*=(?!=)"):
                     self.assertIsNone(re.search(pattern, code), pattern)
-                self.assertEqual(len(re.findall(r"\bKeys\.", code)), 1 if name == "Composer.qml" else 0)
+                # DORASHOT2: the field's handler and TextButton's (the question's two buttons are keyboard reachable)
+                self.assertEqual(len(re.findall(r"\bKeys\.", code)), 2 if name == "Composer.qml" else 0)
         keys = set(re.findall(r"Qt\.Key_(\w+)", _view("Composer.qml")))
         self.assertEqual(keys, {"Return", "Enter"})                    # no other key is bound
 
