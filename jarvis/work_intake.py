@@ -17,6 +17,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -91,7 +92,8 @@ def _report(path, end, facts):
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         line = (json.dumps({"end": end, **facts}, ensure_ascii=True) + "\n").encode("ascii")
-        tmp = target.with_name(f"{target.name}.{secrets.token_hex(8)}.tmp")
+        # Without the target's name: that may already be as long as a name can be.
+        tmp = target.with_name(f"report.{secrets.token_hex(8)}.tmp")
         with open(tmp, "xb") as out:  # a file of its own, never one that waits there
             try:
                 out.write(line)
@@ -147,6 +149,8 @@ def _unique(pairs):
 def _read_brief(path):
     """The complete brief in the JSON file, or None."""
     try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None  # a console or another device would wait for input
         with open(path, "rb") as f:
             raw = f.read(BRIEF_CAP + 1)
         if len(raw) > BRIEF_CAP:

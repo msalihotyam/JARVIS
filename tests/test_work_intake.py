@@ -278,6 +278,21 @@ class IntakeRefusalTests(IntakeBase):
         self.assertEqual({"end": "bad_brief"}, self.intake(brief=str(self.dir / "none.json")))
         self.assertIsNone(self.memory.latest_work_run(RUN))
 
+    def test_console_device_refused(self):
+        opened = []
+
+        def spy(path, *args, **kwargs):  # never the real device: a console would wait for a key
+            opened.append(path)
+            raise OSError("opened")
+
+        for device in ("CON", "con", "CONIN$", "NUL", r"\\.\NUL", str(self.dir / "NUL")):
+            with self.subTest(device), mock.patch.object(work_intake, "open", spy, create=True):
+                self.assertIsNone(work_intake._read_brief(device))
+                self.assertEqual([], opened)
+        self.assertEqual({"end": "bad_brief"}, self.intake(brief="NUL"))
+        self.assertEqual(0, self.asked)
+        self.assertIsNone(self.memory.latest_work_run(RUN))
+
     def test_refused_plan_leaves_no_run(self):
         self.assertEqual({"end": "plan_failed"}, self.intake(*["not a plan"] * 3))
         self.assertIsNone(self.memory.latest_work_run(RUN))
@@ -616,6 +631,14 @@ class IntakePlanTests(IntakeBase):
         os.link(other, str(self.report_path) + ".tmp")
         self.assertEqual("awaiting_approval", self.intake()["end"])
         self.assertEqual("keep", other.read_text(encoding="utf-8"))
+
+    def test_long_target_name_still_written(self):
+        for length in (235, 255):  # 255 is the longest name; 235 was the first that failed
+            with self.subTest(length):
+                self.report_path = self.dir / ("r" * (length - 5) + ".json")
+                self.assertTrue(work_intake._report(str(self.report_path), "failed", {}))
+                self.assertEqual({"end": "failed"}, json.loads(self.report_path.read_text(encoding="ascii")))
+                self.assertEqual([], list(self.dir.glob("*.tmp")))
 
     def test_report_temp_file_is_new_and_is_not_left_behind(self):
         taken = []

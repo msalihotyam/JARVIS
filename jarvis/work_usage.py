@@ -73,11 +73,14 @@ def _rows(lines: list[bytes], now: float) -> Iterator[tuple[float, float]]:
 def read_usage(status_path: str | Path, ledger_path: str | Path, *, now: float) -> tuple[Reading, ...]:
     """The reading at epoch ``now``, or ``()`` when unknown. Never raises."""
     try:
+        if isinstance(now, bool):  # it would count as epoch 0 or 1
+            return ()
         status_file, ledger = Path(status_path), Path(ledger_path)
         if _bad_folder(status_file) or _bad_folder(ledger):  # a UNC path would use the network
             return ()
         with status_file.open("rb") as fh:
-            data = _object(fh.read(MAX_BYTES + 1), MAX_BYTES)
+            raw = fh.read(MAX_BYTES + 1)
+        data = _object(raw, MAX_BYTES)
         # In an auth hold the conveyor keeps rewriting updated_at around an old percentage.
         if data is None or data.get("usage_stale") is not False:
             return ()

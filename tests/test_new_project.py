@@ -89,6 +89,12 @@ class NewProjectTests(unittest.TestCase):
         self.parent.write_text("a file, not a folder", encoding="utf-8")
         self.assertEqual(create(self.parent, "shop"), Refused("not_created"))
 
+    def test_runtime_error_from_path_refused(self):
+        with patch.object(Path, "resolve", side_effect=RuntimeError("symlink loop")) as resolve:
+            self.assertEqual(create(self.parent, "shop"), Refused("not_created"))
+        resolve.assert_called()
+        self.assertEqual(os.listdir(self.home), [])
+
     def test_git_that_changed_after_it_was_found_is_refused_not_raised(self):
         git = resolve_trusted_executable("git", workspace=(self.home,))
         other = TrustedExecutable(git.path, (0, 0, 0, 0))

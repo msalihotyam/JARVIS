@@ -42,5 +42,5 @@ def create(parent: object, name: object) -> Path | Refused:
     try:
         # The parent as workspace also refuses a git planted inside it.
         return StageManager(parent).create_repo(parent / name)
-    except (StageError, TrustedExecutableError, OSError, ValueError):
+    except (StageError, TrustedExecutableError, OSError, RuntimeError, ValueError):
         return Refused("not_created")

@@ -161,6 +161,32 @@ class ReadUsageTests(unittest.TestCase):
                                  ("slices.jsonl", size - cap - 1, (cap + 1,))])
         self.assertEqual(len(got), 1)
 
+    def test_usage_parsed_after_close(self):
+        self.path.write_bytes(status())
+        real_open, real_object, files, parsed = Path.open, work_usage._object, [], []
+
+        def opened(path, *args, **kwargs):
+            files.append(real_open(path, *args, **kwargs))
+            return files[-1]
+
+        def parse(data, cap):
+            parsed.append([fh.closed for fh in files])
+            return real_object(data, cap)
+
+        with mock.patch.object(Path, "open", opened), mock.patch.object(work_usage, "_object", parse):
+            self.assertEqual(len(self.read()), 1)
+        self.assertEqual(parsed, [[True], [True, True]])  # the status, then the one ledger row
+
+    def test_bool_now_refused(self):
+        """At epoch 0 and 1 the files give a reading, so only the type of ``now`` refuses."""
+        self.path.write_bytes(status(updated_at="1970-01-01T00:00:00Z",
+                                     pace={"window_start": "1969-12-30T00:00:00Z"}))
+        self.put(row(end="1970-01-01T00:00:00Z"))
+        for flag in (False, True):
+            with self.subTest(flag):
+                self.assertEqual(len(self.read(int(flag))), 1)
+                self.assertEqual(self.read(flag), ())
+
     def test_paths_have_no_default(self):
         params = inspect.signature(read_usage).parameters
         self.assertEqual(list(params), ["status_path", "ledger_path", "now"])
