@@ -8,6 +8,13 @@ or None for a page without text, whose number (from 1) is then also in no_text_p
 without text when it shows no character that can be read: nothing at all (a scan), only blanks, or
 only glyphs that QtPdf cannot map to a character. There is no OCR.
 
+PdfText.left_out says what else a page may show that is not in the text; it is empty for a whole file.
+Annotations and form fields are reported there, not read, and the caller has to tell the user:
+- annotation: an annotation that can show text (a comment, a stamp, text typed onto the page, a button
+  with a caption), or one that cannot be read for sure or within the limits. Links and popups do not count;
+- form_field: a form field with a value.
+A file that has text only there is no_text.
+
 Before QtPdf sees the file, _File checks it here, in plain Python: the cross-reference data, the page
 tree, and every stream the text depends on (page contents, the forms they draw, fonts). QtPdf repairs
 or skips a damaged piece without a word, and it blocks every Python thread while it reads one page, so
@@ -17,8 +24,9 @@ and keeps its length, and a font that maps its glyphs to wrong characters.
 
 The time is bounded by limits on the work, not by a clock: the limits come from measured files (see
 MAX_PAGE_WORK), and only a separate process that can be ended would be a hard limit. The check counts
-its own work too (MAX_STEPS), before it does it, and the length of the text QtPdf would build
-(MAX_PAGE_CHARS). Refused reasons:
+its own work too (MAX_STEPS, annotations apart), before it does it, and the length of the text QtPdf
+would build (MAX_PAGE_CHARS). An accepted limit: a small crafted file can still cost time and memory. The
+user attaches the file himself, and the caller has its own time limit. Refused reasons:
 - bad_input:data: not exactly bytes (a path, a bytearray and a file object are refused, not read);
 - too_large: over MAX_BYTES; checked before anything looks at the content;
 - encrypted: the file has an encryption entry, also when it opens without a password. A plain PDF
@@ -27,7 +35,9 @@ its own work too (MAX_STEPS), before it does it, and the length of the text QtPd
 - broken: the check found a missing or damaged piece, the page counts differ, QtPdf cannot open it, or
   QtPdf fails while reading;
 - unsupported: a piece uses a form that is not checked here (an LZW or RunLength stream, an inline image
-  with a filter or a palette, a name over MAX_NAME, for example);
+  with a filter or a palette, a name over MAX_NAME, a tiling pattern that shows text, for example), or
+  page content has a form that QtPdf reads only in part: an array that is not closed or has an array in
+  it, or one of several content parts that ends inside a comment;
 - too_complex: over MAX_PAGE_WORK, MAX_WORK, MAX_PAGE_CHARS, MAX_STEPS, MAX_DECODED, MAX_DEPTH or
   MAX_FORM_DEPTH;
 - too_many_pages: over MAX_PAGES; checked before any page is read;
@@ -39,6 +49,8 @@ import base64
 import re
 import unicodedata
 import zlib
+from bisect import bisect_left
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -83,6 +95,7 @@ class PdfText:
     page_count: int
     pages: tuple[str | None, ...]
     no_text_pages: tuple[int, ...]
+    left_out: tuple[str, ...] = ()  # of "annotation" and "form_field", in this order
 
 
 def read_pdf(data: object) -> PdfText | Refused:
@@ -101,7 +114,8 @@ def read_pdf(data: object) -> PdfText | Refused:
     except ImportError:
         return Refused("pdf_view_missing")
     try:
-        checked = _File(data).check()
+        file = _File(data)
+        checked = file.check()
     except _Stop as stop:
         return Refused(stop.reason)
     except Exception:  # a shape the check did not expect is a damaged file
@@ -115,7 +129,7 @@ def read_pdf(data: object) -> PdfText | Refused:
             document.load(buffer)
             if document.status() != QtPdf.QPdfDocument.Status.Ready:
                 return Refused("broken")
-            return _pages(document, checked)
+            return _pages(document, checked, tuple(sorted(file.left_out)))
         finally:
             document.close()  # before the buffer it reads from
             buffer.close()
@@ -123,7 +137,7 @@ def read_pdf(data: object) -> PdfText | Refused:
         return Refused("broken")
 
 
-def _pages(document, checked: int) -> PdfText | Refused:
+def _pages(document, checked: int, left_out: tuple[str, ...] = ()) -> PdfText | Refused:
     count = document.pageCount()
     if count != checked:
         return Refused("broken")
@@ -140,7 +154,7 @@ def _pages(document, checked: int) -> PdfText | Refused:
     empty = tuple(number for number, text in enumerate(pages, 1) if text is None)
     if len(empty) == count:
         return Refused("no_text")
-    return PdfText(count, tuple(pages), empty)
+    return PdfText(count, tuple(pages), empty, left_out)
 
 
 def _readable(text: str) -> bool:
@@ -198,9 +212,11 @@ _SECTION = re.compile(rb"[\x00\t\n\x0c\r ]*(\d+) +(\d+) *(?:\r\n|\n|\r)")
 _ROW = re.compile(rb"(\d{10}) (\d{5}) ([nf])(?: \r| \n|\r\n)")
 _DRAW = rb"/(?P<draw>" + _REGULAR + rb"*)" + _SPACE + rb"+Do" + _END
 _CONTENT = re.compile(
-    rb"%[^\r\n]*|" + _DRAW + rb"|/(?P<name>" + _REGULAR + rb"*)|" + _PLAIN_STRING
-    + rb"|(?P<open>\()|<<|<(?P<hex>[^>]*)>?|(?P<word>" + _REGULAR + rb"+)", re.DOTALL)
+    rb"(?P<note>%[^\r\n]*)|" + _DRAW + rb"|/(?P<name>" + _REGULAR + rb"*)|" + _PLAIN_STRING
+    + rb"|(?P<array>[\[\]])|(?P<open>\()|<<|<(?P<hex>[^>]*)>?|(?P<word>" + _REGULAR + rb"+)", re.DOTALL)
+_NOTE = re.compile(rb"%[^\r\n]*")
 _SHOWS = (b"Tj", b"TJ", b"'", b'"')
+_DRAWS = re.compile(rb"(?<!" + _REGULAR + rb")(?:T[fjJ]|Do|['\"])" + _END)  # sets a font, shows text, draws a form
 _BLANKS = b"\x00\t\n\x0c\r "
 _LOOSE = re.compile(rb"[\x80\xff]")  # QtPdf ends a name or an operator of a page at these bytes
 _CODES = re.compile(rb"<<|<(?P<hex>[^>]*)>?")
@@ -238,6 +254,8 @@ class _File:
         self.fonts: dict[tuple[int, int], _Cost] = {}
         self.growths: dict[int, int] = {}
         self.given: dict[tuple[int, int], _Cost] = {}  # what the fonts of these resources cost
+        self.tiles: set[tuple[int, int]] = set()  # patterns that were checked, with their resources
+        self.left_out: set[str] = set()
         self.spoken: dict[int, int] = {}
         self.steps = 0
         self.seen: set[int] = set()  # what streams() has been through
@@ -265,6 +283,7 @@ class _File:
             whole += work
             if work > MAX_PAGE_WORK or whole > MAX_WORK or cost.chars * growth > MAX_PAGE_CHARS:
                 raise _Stop("too_complex")
+        self.annotations(pages)
         return len(pages)
 
     def spend(self, steps: int) -> None:
@@ -575,22 +594,89 @@ class _File:
             return _Cost()
         contents = self.get(contents)
         parts = contents if type(contents) is list else [contents]
-        body = b" ".join(self.decode(_need(self.get(part), _Stream)) for part in parts)
-        return self.content_cost(body, resources, resources, 0)
+        bodies = [self.decode(_need(self.get(part), _Stream)) for part in parts]
+        joints, end = [], -1
+        for body in bodies[:-1]:
+            end += len(body) + 1
+            joints.append(end)
+        return self.content_cost(b" ".join(bodies), resources, resources, 0, joints)
 
-    def content_cost(self, body: bytes, resources: dict, page: dict, depth: int) -> _Cost:
-        """What this content costs, with every form it draws; checks all of it on the way."""
+    def annotations(self, pages: list[tuple[dict, dict]]) -> None:
+        """Notes in left_out what the annotations of the pages may show; nothing of it is read.
+
+        They have MAX_STEPS of their own, and no failure here refuses the file: text that QtPdf reads whole
+        stays readable, and what was not looked at counts as an annotation."""
+        before, self.steps = self.steps, 0
+        try:
+            for page, _ in pages:
+                found = page.get(b"Annots")
+                try:
+                    entries = [] if found is None else _need(self.get(found), list)
+                except Exception:
+                    entries = [None]
+                for entry in entries:
+                    self.spend(4)
+                    try:
+                        kind = self.annotation(_need(self.get(entry), dict))
+                    except Exception:
+                        kind = "annotation"
+                    if kind:
+                        self.left_out.add(kind)
+        except _Stop:  # over MAX_STEPS
+            self.left_out.add("annotation")
+        self.steps += before
+
+    def annotation(self, entry: dict) -> str:
+        """What this annotation leaves out of the text, or an empty string."""
+        def filled(holder: dict, key: bytes) -> bool:
+            value = holder.get(key)  # a reference to a missing object is not empty for sure
+            return value is not None and self.get(value) not in (b"", b"\xfe\xff", [], {})
+
+        kind = _need(self.get(entry.get(b"Subtype")), _Name)
+        if kind in (b"Link", b"Popup"):
+            return ""
+        if kind in (b"FreeText", b"Stamp"):
+            return "annotation"
+        if kind == b"Widget":
+            field = entry
+            for _ in range(MAX_DEPTH):  # a field gets its value from the fields above it
+                self.spend(4)
+                if field.get(b"V") is not None:
+                    if filled(field, b"V"):
+                        return "form_field"
+                    break
+                if field.get(b"Parent") is None:
+                    break
+                field = _need(self.get(field[b"Parent"]), dict)
+            else:
+                raise _Stop("broken")
+            if entry.get(b"MK") is not None and filled(_need(self.get(entry[b"MK"]), dict), b"CA"):  # a caption
+                return "annotation"
+        return "annotation" if filled(entry, b"AP") or filled(entry, b"Contents") else ""
+
+    def content_cost(self, body: bytes, resources: dict, page: dict, depth: int, joints: Sequence[int] = ()) -> _Cost:
+        """What this content costs, with every form it draws; checks all of it on the way.
+
+        joints are the places in body where one part of the content of a page ends.
+        """
         if depth > MAX_FORM_DEPTH:
             raise _Stop("too_complex")
         given = self.resource_cost(resources, page, depth)
         work, growth, fonts = len(body), given.growth, set(given.fonts)
         shows = chars = height = used = marks = at = 0
+        array = False
         while match := _CONTENT.search(body, at):
             self.spend(1)
             if work > MAX_PAGE_WORK:
                 raise _Stop("too_complex")
             at, kind = match.end(), match.lastgroup
-            if kind == "draw":
+            if kind in ("note", "draw"):
+                self.notes(body, match.start(), at, joints)
+            if kind == "array":
+                if array and match[0] == b"[":
+                    raise _Stop("unsupported")
+                array = match[0] == b"["
+            elif kind == "draw":
                 if _LOOSE.search(match["draw"]):
                     raise _Stop("unsupported")
                 drawn = self.drawn_cost(_name(match["draw"]), resources, page, depth)
@@ -631,18 +717,28 @@ class _File:
                 elif word == b"Do":  # without a name before it
                     raise _Stop("broken")
                 elif word == b"BI":
-                    at = self.image_end(body, at, resources, page)
+                    at = self.image_end(body, at, resources, page, joints)
                     used = used if resources is page else id(page)
                 elif len(word) > MAX_NAME or _LOOSE.search(word):
                     raise _Stop("unsupported")
+        if array:
+            raise _Stop("unsupported")
         return _Cost(work, shows, chars, growth, height, frozenset(fonts), used)
 
-    def image_end(self, body: bytes, at: int, resources: dict, page: dict) -> int:
+    def notes(self, body: bytes, start: int, end: int, joints: Sequence[int]) -> None:
+        """Refuses a comment in this piece of body that hides the start of the next part."""
+        for note in _NOTE.finditer(body, start, end) if joints else ():
+            joint = bisect_left(joints, note.start())
+            if joint < len(joints) and joints[joint] < note.end():
+                raise _Stop("unsupported")
+
+    def image_end(self, body: bytes, at: int, resources: dict, page: dict, joints: Sequence[int] = ()) -> int:
         """The position after the inline image whose BI ends at ``at``.
 
         QtPdf takes the length of the data from the entries, and what follows it is content again. So the
         entries are a closed list, and EI has to stand exactly where the data ends."""
         entries: dict[bytes, Any] = {}
+        start = at
         while True:
             key, at = self.parse(body, at)
             if type(key) is _Word:
@@ -652,6 +748,7 @@ class _File:
             if name is None or name in entries:
                 raise _Stop("unsupported")
             entries[name] = value
+        self.notes(body, start, at, joints)
         if key != b"ID" or body[at:at + 1] not in (b" ", b"\t", b"\r", b"\n", b"\x0c", b"\x00"):
             raise _Stop("unsupported" if at < len(body) else "broken")
         width, height = _need(entries.get(b"W"), int), _need(entries.get(b"H"), int)
@@ -748,7 +845,25 @@ class _File:
                 fonts |= cost.fonts
                 total = _Cost(total.work + cost.work, total.shows + cost.shows, growth=max(total.growth, cost.growth))
             self.fonts[name] = total._replace(fonts=frozenset(fonts))
+        for value in (self.get(resources.get(b"Pattern")) or {}).values():
+            self.spend(4)
+            self.pattern(self.get(value), page, depth)
         return given
+
+    def pattern(self, pattern: Any, page: dict, depth: int) -> None:
+        """Refuses a tiling pattern that shows text: QtPdf draws it, but leaves it out of the text."""
+        if type(pattern) is not _Stream:  # a shading
+            return
+        named = self.get(pattern.info.get(b"Resources"))
+        own = named or page
+        if (id(pattern), id(own)) in self.tiles:
+            return
+        self.tiles.add((id(pattern), id(own)))
+        body = self.decode(pattern)
+        words = set(_DRAWS.findall(body))  # without these no text, so an image in a filter is no reason to refuse
+        if b"Do" in words or b"Tf" in words and len(words) > 1 or named and named.get(b"Pattern"):
+            if self.content_cost(body, own, own, depth + 1).shows:
+                raise _Stop("unsupported")
 
     def growth(self, font: dict) -> int:
         """Checks the streams of a font, and gives the length of the longest text one code stands for."""

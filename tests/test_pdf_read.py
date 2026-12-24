@@ -404,10 +404,27 @@ class OwnWorkTests(unittest.TestCase):
                 b"/G%d %d 0 R" % (i, 7 + i) for i in range(n // 10))), extra=[stream(b"")] + [glyphs % b"/a 6 0 R"] * (n // 10))),
             ("character map", 250, lambda n: pdf(one, font=mapped, extra=[stream(b" " * n)])),
             ("codes of a character map", 1500, lambda n: pdf(one, font=mapped, extra=[stream(b"<>" * n)])),
+            ("fonts of a drawn form", 67_000, lambda n: pdf(b"/X Do " * 100, resources=b"/XObject<</X 6 0 R>>", extra=[
+                form(b"", b"/Resources<</Font<<" + b"".join(b"/G%d %d 0 R" % (i, 8 + i) for i in range(n // 10))
+                     + b">>>>"), stream(b"")] + [glyphs % b"/a 7 0 R"] * (n // 10))),
+            ("annotations", 9000, lambda n: pdf(one, swap=(
+                b"/Contents 5 0 R", b"/Contents 5 0 R/Annots[" + b"6 0 R " * n + b"]"), extra=[b"<</Subtype/Link>>"])),
+            ("fields above a field", 60_000, lambda n: pdf(one, swap=(
+                b"/Contents 5 0 R", b"/Contents 5 0 R/Annots[" + b"6 0 R " * n + b"]"), extra=[
+                    b"<</Subtype/Widget/Parent 7 0 R>>"] + [b"<</Parent %d 0 R>>" % (8 + i) for i in range(9)] + [b"<<>>"])),
+            ("patterns", 12_000, lambda n: pdf(one, resources=b"/Pattern<<" + names(n, b"null") + b">>")),
             ("values", 6000, lambda n: pdf(one, resources=b"/ColorSpace[" + b"null " * n + b"]")),
         ):
             with self.subTest(name):
                 self.assertGreaterEqual(self.steps(build(1010)) - self.steps(build(10)), least)
+
+    def test_pattern_with_many_names_is_checked_once(self):
+        def named(count):
+            names = b"".join(b"/P%d 6 0 R" % i for i in range(count))
+            return pdf(show(b"One"), resources=b"/Pattern<<" + names + b">>",
+                       extra=[stream(b"q Q " * 5000 + b"/X Do", b"/PatternType 1/Resources<</XObject<</X 7 0 R>>>>"),
+                              form(b"")])
+        self.assertLess(self.steps(named(20)) - self.steps(named(1)), 5000)
 
     def test_refused_before_the_work(self):
         short = pdf(stream(b"z" * 300 + b"~>", b"/Filter/ASCII85Decode"))
@@ -599,6 +616,174 @@ class SilentLossTests(unittest.TestCase):
                    extra=[stream(b"9 0 d0 0 0 9 9 re f")] + [glyphs] * 60)
         self.assertEqual(read_pdf(data), PdfText(1, ("One",), ()))
 
+    def left_out(self, *entries, extra=(), array=b"/Annots[%s]"):
+        data = pdf(show(b"Name:"), extra=extra, swap=(b"/Contents 5 0 R", b"/Contents 5 0 R" + array % b"".join(entries)))
+        read = read_pdf(data)
+        self.assertEqual(read, PdfText(1, ("Name:",), (), getattr(read, "left_out", None)))
+        return read.left_out
+
+    def test_annotation_that_can_show_text_is_reported(self):
+        shown = form(show(b"Salih"), b"/Resources<</Font<</F1 3 0 R>>>>")
+        for name, entry in (
+            ("free text", b"<</Subtype/FreeText/Rect[9 9 99 99]/Contents(Salih)/AP<</N 6 0 R>>>>"),
+            ("free text without a look", b"<</Subtype/FreeText>>"),
+            ("stamp", b"<</Subtype/Stamp/Rect[9 9 99 99]/AP<</N 6 0 R>>>>"),
+            ("stamp without a look", b"<</Subtype/Stamp>>"),
+            ("comment", b"<</Subtype/Text/Contents(Salih)>>"),
+            ("note on marked text", b"<</Subtype/Highlight/Contents<FEFF0053>>>"),
+            ("look alone", b"<</Subtype/Square/Contents()/AP<</N 6 0 R>>>>"),
+            ("unknown kind", b"<</Subtype/New/Contents(Salih)>>"),
+            ("button with a caption", b"<</Subtype/Widget/FT/Btn/AP<</N 6 0 R>>>>"),
+            ("caption alone", b"<</Subtype/Widget/FT/Btn/MK<</CA(Submit order)>>>>"),
+            ("own object", b"7 0 R"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.left_out(entry, extra=[shown, b"<</Subtype/FreeText>>"]), ("annotation",))
+
+    def test_annotation_without_text_is_not_reported(self):
+        for name, entry in (
+            ("link", b"<</Subtype/Link/Contents(Salih)/A<</S/URI/URI(http://a.example)>>>>"),
+            ("popup", b"<</Subtype/Popup/Contents(Salih)/AP<</N 6 0 R>>>>"),
+            ("mark without a note", b"<</Subtype/Highlight/Contents()>>"),
+            ("empty note with its mark", b"<</Subtype/Highlight/Contents(\xfe\xff)/AP<<>>>>"),
+            ("field without a value", b"<</Subtype/Widget/FT/Tx/V()>>"),
+            ("button without a caption", b"<</Subtype/Widget/FT/Btn/MK<</BC[0]/CA()>>>>"),
+            ("field with null", b"<</Subtype/Widget/FT/Tx/V null>>"),
+            ("no entries", b""),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.left_out(entry, extra=[form(b"")]), ())
+        self.assertEqual(self.left_out(b"", array=b"/Annots null%s"), ())
+
+    def test_value_of_a_form_field_is_reported(self):
+        for name, entry in (
+            ("text", b"<</Subtype/Widget/FT/Tx/V(Salih)>>"),
+            ("text and look", b"<</Subtype/Widget/FT/Tx/V(Salih)/AP<</N 6 0 R>>>>"),
+            ("name", b"<</Subtype/Widget/FT/Btn/V/Yes>>"),
+            ("list", b"<</Subtype/Widget/FT/Ch/V[(a)(b)]>>"),
+            ("stream", b"<</Subtype/Widget/FT/Tx/V 6 0 R>>"),
+            ("value of the parent", b"<</Subtype/Widget/Parent 7 0 R>>"),
+            ("value two levels up", b"<</Subtype/Widget/Parent 8 0 R>>"),
+        ):
+            with self.subTest(name):
+                extra = [form(b""), b"<</FT/Tx/V(Salih)>>", b"<</Parent 7 0 R>>"]
+                self.assertEqual(self.left_out(entry, extra=extra), ("form_field",))
+
+    def test_both_kinds_are_reported_once_and_in_order(self):
+        field, note = b"<</Subtype/Widget/V(a)>>", b"<</Subtype/FreeText>>"
+        self.assertEqual(self.left_out(field, note, field, note), ("annotation", "form_field"))
+        two = pdf(show(b"One"), show(b"Two"), swap=(b"/Contents 7 0 R", b"/Contents 7 0 R/Annots[" + field + b"]"))
+        self.assertEqual(read_pdf(two), PdfText(2, ("One", "Two"), (), ("form_field",)))
+
+    def test_annotation_that_cannot_be_read_is_reported(self):
+        for name, entry in (
+            ("missing object", b"99 0 R"), ("damaged object", b"6 0 R"), ("null", b"null"), ("number", b"9"),
+            ("no kind", b"<</Contents(Salih)>>"), ("kind is no name", b"<</Subtype(Link)>>"),
+            ("note is missing", b"<</Subtype/Highlight/Contents 99 0 R>>"),
+            ("parent is missing", b"<</Subtype/Widget/Parent 99 0 R>>"),
+            ("caption is missing", b"<</Subtype/Widget/MK 99 0 R>>"),
+            ("parent in a ring", b"<</Subtype/Widget/Parent 7 0 R>>"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.left_out(entry, extra=[b"<</Subtype", b"<</Parent 7 0 R>>"]), ("annotation",))
+        for array in (b"/Annots 99 0 R%s", b"/Annots 6 0 R%s", b"/Annots<<>>%s", b"/Annots(a)%s"):
+            with self.subTest(array):
+                self.assertEqual(self.left_out(array=array, extra=[b"<</Subtype"]), ("annotation",))
+        self.assertEqual(self.left_out(array=b"/Annots 6 0 R%s", extra=[b"[<</Subtype/Link>>]"]), ())
+
+    def test_annotations_over_a_limit_do_not_refuse_the_file(self):
+        deep = b"[" * 70 + b"]" * 70
+        self.assertEqual(self.left_out(array=b"/Annots 6 0 R%s", extra=[deep]), ("annotation",))
+        self.assertEqual(self.left_out(b"6 0 R", extra=[b"<</Subtype/Link/A" + deep + b">>"]), ("annotation",))
+        with mock.patch.object(pdf_read, "MAX_STEPS", 1000):
+            for count, found in ((100, ()), (150, ("annotation",))):
+                with self.subTest(count):
+                    many = [b"[" + b"7 0 R " * count + b"]", b"<</Subtype/Link>>"]
+                    self.assertEqual(self.left_out(array=b"/Annots 6 0 R%s", extra=many), found)
+            self.refused(pdf(b"q Q " * 600), "too_complex")
+
+    def test_annotations_have_their_own_count(self):
+        file = pdf_read._File(pdf(show(b"One") + b" q Q" * 200, swap=(b"/Contents 5 0 R", b"/Contents 5 0 R/Annots 6 0 R"),
+                                  extra=[b"[" + b"7 0 R " * 100 + b"]", b"<</Subtype/Link>>"]))
+        with mock.patch.object(pdf_read, "MAX_STEPS", 1000):
+            self.assertEqual(file.check(), 1)
+        self.assertEqual(file.left_out, set())
+        self.assertGreater(file.steps, 1000)
+
+    def tiled(self, *extra, entries=b""):
+        """Object 6 is the pattern that fills a box on the page, the others follow."""
+        tile = stream(extra[0], b"/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 99 99]/XStep 99/YStep 99" + entries)
+        return pdf(show(b"Name:") + b" /Pattern cs /P scn 0 0 99 99 re f", resources=b"/Pattern<</P 6 0 R>>",
+                   extra=[tile, *extra[1:]])
+
+    def test_pattern_that_shows_text(self):
+        font = b"/Resources<</Font<</F1 3 0 R>>>>"
+        glyphs = b"<</Type/Font/Subtype/Type3/FontBBox[0 0 9 9]/FontMatrix[1 0 0 1 0 0]/FirstChar 97/LastChar 97" \
+                 b"/Widths[9]/Encoding<</Differences[97/a]>>/CharProcs<</a 8 0 R>>>>"
+        for name, data in (
+            ("text", self.tiled(show(b"Salih"), entries=font)),
+            ("fonts of the page", self.tiled(show(b"Salih"))),
+            ("array", self.tiled(b"BT /F1 9 Tf [(Salih)]TJ ET", entries=font)),
+            ("next line", self.tiled(b"BT /F1 9 Tf (Salih)' ET", entries=font)),
+            ("next line with spaces", self.tiled(b'BT /F1 9 Tf 0 0 <53> " ET', entries=font)),
+            ("form", self.tiled(b"/X Do", form(show(b"Salih"), font), entries=b"/Resources<</XObject<</X 7 0 R>>>>")),
+            ("glyphs", self.tiled(show(b"a"), glyphs, stream(b"9 0 d0 0 0 9 9 re f"),
+                                  entries=b"/Resources<</Font<</F1 7 0 R>>>>")),
+            ("pattern in a pattern", self.tiled(
+                b"/Pattern cs /Q scn 0 0 9 9 re f", stream(show(b"Salih"), b"/PatternType 1" + font),
+                entries=b"/Resources<</Pattern<</Q 7 0 R>>>>")),
+        ):
+            with self.subTest(name):
+                self.refused(data)
+        self.refused(self.tiled(b"q", entries=b"/Filter/FlateDecode"), "broken")
+
+    def test_pattern_without_text(self):
+        filtered = b"BI /W 1 /H 1 /F /AHx ID 00> EI"
+        packed = zlib.compress(b"'" + bytes(range(128, 159)))
+        self.assertIn(b"'", packed)
+        for name, data in (
+            ("lines", self.tiled(b"0 0 m 9 9 l S")),
+            ("inline image that is not checked", self.tiled(filtered)),
+            ("byte of an image that looks like an operator", self.tiled(b"q BI /W 16 /H 16 /IM true /F/Fl ID " + packed + b"\nEI Q")),
+            ("operator without a font", self.tiled(filtered + b" T* (a) Tj /ToDo gs")),
+            ("font without an operator", self.tiled(filtered + b" BT /F1 9 Tf ET")),
+            ("names itself", self.tiled(b"/Pattern cs /P scn 0 0 9 9 re f", entries=b"/Resources<</Pattern<</P 6 0 R>>>>")),
+            ("form", self.tiled(b"/X Do", form(b"0 0 9 9 re f"), entries=b"/Resources<</XObject<</X 7 0 R>>>>")),
+            ("shading", pdf(show(b"Name:"), resources=b"/Pattern<</P<</PatternType 2/Shading<<>>>>>>")),
+        ):
+            with self.subTest(name):
+                self.assertEqual(read_pdf(data), PdfText(1, ("Name:",), ()))
+
+    def test_array_that_is_not_closed(self):
+        for content in (show(b"A") + b" [ " + show(b"B"), b"BT /F1 9 Tf 9 700 Td [(A) TJ T* (B) Tj ET",
+                        b"[(A)", show(b"A") + b" ["):
+            with self.subTest(content):
+                self.refused(pdf(content))
+        self.refused(self.with_form(b"/X Do", self.X).replace(b"(DEEP) Tj ET", b"(DEEP)[Tj ET"))
+
+    def test_array_in_an_array(self):
+        self.refused(pdf(b"BT /F1 9 Tf 9 700 Td (A) Tj [(ab)[(cd)](ef)] TJ ET"))
+        good = pdf(b"[3 2] 0 d BT /F1 9 Tf 9 700 Td [(ab) -9 (c[d)] TJ [(ef)] TJ ET [] 0 d")
+        self.assertEqual(read_pdf(good).pages[0].replace(" ", ""), "abc[def")
+
+    def test_content_part_that_ends_in_a_comment(self):
+        def parts(first, second=show(b"B")):
+            return pdf(first, swap=(b"/Contents 5 0 R", b"/Contents[5 0 R 6 0 R]"), extra=[stream(second)])
+
+        for first in (show(b"A") + b" % end", show(b"A") + b"%", show(b"A") + b" /X % end"):
+            with self.subTest(first):
+                self.refused(parts(first))
+        self.refused(parts(b"/X % end", b"\n Do"))
+        lost = b"ID \x00 EI Q BT /F1 12 Tf 72 600 Td (LOST) Tj ET\nID \x00 EI Q"
+        self.refused(parts(show(b"A") + b" q BI /W 1 /H 1 /IM true % end", lost))
+        image = show(b"A") + b" q BI /W 1 /H 1 % a\n/IM true ID % EI Q"
+        self.assertEqual(read_pdf(parts(image)).pages[0].replace("\r\n", ""), "AB")
+        for first in (show(b"A") + b" % end\n", show(b"A") + b" % end\r", show(b"A % A"), show(b"A") + b" % a\n%\n"):
+            with self.subTest(first):
+                self.assertTrue(read_pdf(parts(first)).pages[0].endswith("B"))
+        self.assertEqual(read_pdf(parts(show(b"A"), show(b"B") + b" % end")).pages[0].replace("\r\n", ""), "AB")
+        self.assertEqual(read_pdf(pdf(show(b"A") + b" % end")).pages, ("A",))
+
 
 class StructureTests(unittest.TestCase):
     """Each check of _File by itself: read_pdf would often refuse the same file later for another reason."""
@@ -686,6 +871,8 @@ class StructureTests(unittest.TestCase):
         self.check_stops(pdf(b"/X Do", resources=name, extra=[stream(b"", b"/Subtype/PS")]))
         with mock.patch.object(pdf_read, "MAX_PAGE_WORK", 2):
             self.stops(pdf_read._File(b"").content_cost, b"q Q", {}, {}, 0, reason="too_complex")
+        self.assertEqual(pdf_read._File(b"").content_cost(b"", {}, {}, 40).work, 0)
+        self.stops(pdf_read._File(b"").content_cost, b"", {}, {}, 41, reason="too_complex")
 
     def test_what_qtpdf_says_is_checked_too(self):
         with mock.patch.object(pdf_read._File, "check", return_value=0):
