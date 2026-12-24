@@ -96,12 +96,25 @@ _MERGED = {_W + "gridSpan": ("1",), _W + "gridBefore": ("0",), _W + "gridAfter":
 _MERGED.update(dict.fromkeys(_w("vMerge hMerge"), ()))
 _HOLDS_TEXT = _w("t delText instrText delInstrText fldData binData")
 _WRONG_PARENTS = {_W + "p": _w("p r hyperlink"), _W + "r": _w("r")}
-_CLOSED = _NO_CONTENT | frozenset(_CHARS)  # _visit() does not look inside these
+_FORMATS = _w("pPr rPr tcPr trPr tblPr tblPrEx tblGrid")  # each stands once in its parent
+_CLOSED = _NO_CONTENT | _FORMATS | frozenset(_CHARS)  # nothing inside these is read as content
 _CONTENT = _w("p r tbl")
 _PROPERTIES = _w("pPr trPr tcPr")  # the steps look for section ends and merged cells among their children
-_SOUGHT = _w("sectPr") | frozenset(_MERGED)  # those section ends and merged cells
-_ALTERNATIVES = _w("Choice Fallback", (_MC,))
 _M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+# Element -> the only parents it may have. The steps look for these elements there and nowhere else.
+_PARENTS = {
+    _W + "pPr": _w("p"),
+    _W + "rPr": _w("r pPr sdtPr sdtEndPr") | _w("r ctrlPr", (_M,)),
+    _W + "tcPr": _w("tc"),
+    _W + "sectPr": _w("body pPr"),
+    _W + "tr": _w("tbl sdtContent customXml"),
+    _W + "tc": _w("tr sdtContent customXml"),
+}
+_PARENTS.update(dict.fromkeys(_w("trPr tblPrEx"), _w("tr")))
+_PARENTS.update(dict.fromkeys(_w("tblPr tblGrid"), _w("tbl")))
+_PARENTS.update(dict.fromkeys(_MERGED, _w("trPr tcPr")))
+_FORMAT_FIRST = _w("p r tc tr")  # their format stands before everything else
+_PICTURES = _w("drawing pict object")
 _RUNS = (_W + "r", _M + "r")
 _NOT_HIDDEN = ("0", "false", "off")  # values that switch w:vanish off
 
@@ -131,6 +144,15 @@ def _raw(node):
     for kind in type(node).__mro__:
         own = kind.__dict__.get("text", own)
     return (own.__get__(node) if hasattr(own, "__get__") else node.text) or ""
+
+
+def _foreign(node):
+    """The characters of an element that is no w:t. Blanks count too, unless they only lay out the XML: in an
+    element of Word that holds no text, or between the children of another one."""
+    text, tag = _raw(node), node.tag
+    if text.strip(_BLANK) or tag == _M + "t" or tag in _HOLDS_TEXT:
+        return text
+    return "" if tag.startswith(_W) or any(type(child.tag) is str for child in node) else text
 
 
 def _hides(run):
@@ -177,6 +199,7 @@ class _Paragraph:
         self._shown = []
         self._length = 0
         self._words = self._field_marks = 0  # how many were read so far
+        self._pictures = 0  # how many are open; the text in them (a position, a size) is no word
         for child in self.node:
             self._visit(child, None, 0, self.plain, False)
         self.text = "".join(self._parts)
@@ -208,10 +231,11 @@ class _Paragraph:
             self._words += 1
             self._add(_CHARS[tag], None, run, link, hidden)
             return
-        if _raw(node).strip(_BLANK):  # an equation, a field code, the position of a picture
+        other, equation = _foreign(node), tag.startswith(_M)
+        self._words += equation or bool(other and not self._pictures)
+        if other:  # an equation, a field code, the position of a picture
             equation = tag == _M + "t"
-            self._words += equation
-            self._add(_raw(node), None, run, link, hidden or not equation, equation)
+            self._add(other, None, run, link, hidden or not equation, equation)
         if tag in _RUNS:
             hidden = hidden or _hides(node)
         if tag == _W + "r":
@@ -227,8 +251,10 @@ class _Paragraph:
                 kind = node.get(_W + "fldCharType")
                 self.open = max(0, self.open + {"begin": 1, "end": -1}.get(kind, 0))
         before = self._words, self._field_marks
+        self._pictures += tag in _PICTURES
         for child in node:
             self._visit(child, run, link, plain, hidden)
+        self._pictures -= tag in _PICTURES
         if tag == _ALTERNATE and (self._words, self._field_marks) != before:
             raise _Stop(TARGET_NOT_PLAIN)
 
@@ -259,12 +285,16 @@ def _modelled(node, parent, alternate, closed, properties):
         return False
     if parent in _WRONG_PARENTS.get(tag, ()) or (closed and tag in _CONTENT):
         return False
-    if parent in _ALTERNATIVES and (tag in _PROPERTIES or tag == _W + "rPr"):
+    if tag in _PARENTS and parent not in _PARENTS[tag]:  # where no step looks
         return False
-    if properties and tag in _SOUGHT and parent not in _PROPERTIES:  # in a wrapper, where no step looks
-        return False
-    if tag == _W + "pPr" and parent != _W + "p":
-        return False
+    seen = set()
+    for child in node:
+        if child.tag in _FORMATS and (
+            child.tag in seen or (tag in _FORMAT_FIRST and seen - {_W + "tblPrEx"})  # the steps read the first one
+        ):
+            return False
+        if type(child.tag) is str:
+            seen.add(child.tag)
     return not (alternate and tag == _W + "tbl" or properties and tag == _ALTERNATE)
 
 

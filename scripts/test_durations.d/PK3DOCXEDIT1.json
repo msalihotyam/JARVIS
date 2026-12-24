@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_docx_edit.DocumentTests": 0.1, "tests.test_docx_edit.ReplaceTests": 0.05}}
+{"version": 1, "classes": {"tests.test_docx_edit.PlaceTests": 0.1}}

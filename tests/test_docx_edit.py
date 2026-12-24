@@ -752,6 +752,97 @@ class CellTests(Case):
             self.refused("target_not_plain", table([cell(block)]), put(1, 1, 1, "x"))
 
 
+class PlaceTests(Case):
+    """Properties count only where the steps read them, and text only as one reading."""
+
+    def stopped(self, *inners):
+        for inner in inners:
+            for step in (delete("Z"), replace("a", "b"), put(1, 1, 1, "b")):
+                with self.subTest(inner=inner[:80], op=step["op"]):
+                    self.refused("target_not_plain", inner + para("Z") + table([cell(para("c"))]), step)
+
+    def test_section_end_out_of_place_refused(self):
+        end = "<w:sectPr/>"
+        for inside in (
+            f"<w:tcPr>{end}</w:tcPr>",
+            f"<w:trPr>{end}</w:trPr>",
+            f"<w:sdt><w:tcPr>{end}</w:tcPr></w:sdt>",
+            f"<w:pPr>{end}</w:pPr>",
+            f"<w:rPr>{end}</w:rPr>",
+            f"<w:numPr>{end}</w:numPr>",
+        ):
+            self.stopped(para("a", props=inside))
+        self.stopped(
+            para(run("a", f"<w:sdt>{end}</w:sdt>")),
+            para("a") + table([cell(para("b"), props=end)]),
+            para("a", end),
+            para("a", props="<w:keepNext/>").replace("</w:pPr>", f"</w:pPr><w:pPr>{end}</w:pPr>"),
+            para("a", f"<w:pPr>{end}</w:pPr>"),
+        )
+
+    def test_merge_mark_out_of_place_refused(self):
+        span = '<w:gridSpan w:val="2"/>'
+        marks = f"<w:tcPr>{span}</w:tcPr>"
+        for props in (f"<w:sdt>{marks}</w:sdt>", marks, f"<w:shd>{span}</w:shd>", f"<w:pPr>{span}</w:pPr>"):
+            self.stopped(para("a") + table([cell(para("b"), props=props)]))
+        self.stopped(
+            para("a") + table([f"<w:tc><w:tcPr/>{marks}{para('b')}</w:tc>"]),
+            para("a") + table([f"<w:tc>{para('b')}{marks}</w:tc>"]),
+            para("a") + table([f"<w:trPr/><w:trPr>{span}</w:trPr>", cell(para("b"))]),
+            para("a") + table([cell(para("b")), f"<w:trPr>{span}</w:trPr>"]),
+            para("a", props="<w:vMerge/>"),
+            para("a") + f"<w:tbl><w:tblPr/><w:tblPr/><w:tr>{cell(para('b'))}</w:tr></w:tbl>",
+        )
+
+    def test_repeated_or_late_run_format_refused(self):
+        hidden = "<w:rPr><w:vanish/></w:rPr>"
+        self.stopped(
+            para(f"<w:r><w:rPr/>{hidden}<w:t>a</w:t></w:r>"),
+            para(f"<w:r><w:t>a</w:t>{hidden}</w:r>"),
+            para(f"<w:hyperlink>{hidden}{run('a')}</w:hyperlink>"),
+        )
+
+    def test_text_in_a_wrapper_under_properties_refused(self):
+        extra = '<x:a xmlns:x="urn:x"><x:b>lost</x:b></x:a>'
+        self.stopped(
+            para("a") + table([cell(para("b"), props=extra)]),
+            para("a") + table([f"<w:trPr>{extra}</w:trPr>", cell(para("b"))]),
+            para("a", props=extra),
+        )
+
+    def test_blank_from_elsewhere_makes_a_paragraph_no_target(self):
+        for blank in ("<m:oMath><m:r><m:t> </m:t></m:r></m:oMath>", '<x:a xmlns:x="urn:x"> </x:a>'):
+            mixed = para("A", blank, "B")
+            for step in (delete("A B"), replace("A B", "C"), add("A B", "C")):
+                self.refused("target_not_unique", mixed + para("A B"), step)
+                self.refused("target_not_plain", mixed, step)
+
+    def test_alternatives_with_an_equation_or_foreign_text_refused(self):
+        for inside in (
+            "<m:oMath><m:r><m:t> </m:t></m:r></m:oMath>",
+            "<m:oMath><m:rad/></m:oMath>",
+            '<x:a xmlns:x="urn:x">lost</x:a>',
+        ):
+            self.stopped(para("a", either(inside, "")), para("a", either("", inside)))
+
+    def test_what_word_writes_stays_editable(self):
+        fonts = '<w:rFonts w:ascii="Cambria Math"/>'
+        placed = (
+            f"<w:sdt><w:sdtPr><w:rPr>{BOLD}</w:rPr></w:sdtPr><w:sdtEndPr><w:rPr/></w:sdtEndPr><w:sdtContent>"
+            f"{para('s', props='<w:rPr/><w:sectPr/>')}</w:sdtContent></w:sdt>"
+            f"<w:p>\n  <w:pPr>\n    <w:rPr/>\n  </w:pPr>\n  {run('a', BOLD)}\n</w:p>{para('Z')}"
+            "<w:p><m:oMath><m:f><m:fPr><m:ctrlPr><w:rPr/></m:ctrlPr></m:fPr><m:num><m:r><m:rPr/>"
+            f"<w:rPr>{fonts}</w:rPr><m:t>x</m:t></m:r></m:num></m:f></m:oMath></w:p>"
+            '<w:p><mc:AlternateContent><mc:Choice><w:drawing><p:posOffset xmlns:p="urn:p">12</p:posOffset>'
+            "</w:drawing></mc:Choice><mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent></w:p>"
+            '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tblPrEx/>'
+            f"<w:trPr><w:cantSplit/></w:trPr>{cell(para('c'), props='<w:tcW/>')}</w:tr></w:tbl>"
+            '<w:tbl><w:bookmarkStart w:id="1"/><w:tblPr/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/><w:sectPr/>'
+        )
+        doc = self.edited(placed, replace("a", "b"), put(1, 1, 1, "d"), delete("Z"))
+        self.assertEqual([line for line in lines(doc) if line], ["s", "b", "d"])
+
+
 class NothingHalfDoneTests(Case):
     INNER = para("a") + para("b") + table([cell(para("c"))]) + para("end")
 
