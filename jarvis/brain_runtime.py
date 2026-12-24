@@ -220,15 +220,22 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
             proc.stdout = _Tap(proc.stdout, arrivals)  # only Windows' communicate reads through stdout.read()
         job = _job_for(proc)  # BRAINJOB1: a hard kill of this process still ends the CLI tree; None: runs as before
         if suspended and not _resume(proc):  # resumed exactly once, job or not; never left suspended
+            killed = False
             try:
                 proc.kill()
-            except Exception:  # noqa: BLE001, S110 - closing the job below still ends it  # nosec B110
+                killed = True
+            except Exception:  # noqa: BLE001, S110 - closing the job or ending the tree still ends it  # nosec B110
                 pass
-            _close_job(job)
-            try:
-                proc.communicate(timeout=KILL_SECONDS)
-            except Exception:  # noqa: BLE001, S110 - the call fails closed below either way  # nosec B110
-                pass
+            finally:  # PK3BRAINRT1: a KeyboardInterrupt inside kill skips neither the close nor the reap
+                try:
+                    _close_job(job)
+                    if job is None and not killed:
+                        _end_tree(proc)  # no job whose close ends it
+                finally:  # _end_tree kills again, so it can be interrupted too
+                    try:
+                        proc.communicate(timeout=KILL_SECONDS)
+                    except Exception:  # noqa: BLE001, S110 - the call fails closed below either way  # nosec B110
+                        pass
             raise RuntimeError("brain CLI could not be resumed")  # BrainPort maps this to runner_failed
         with guard:
             live["proc"], live["cancelled"] = proc, False

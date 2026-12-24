@@ -1552,14 +1552,61 @@ class JobTest(Base):
     def test_kill_oserror_still_closes_job(self):  # PPBRAIN1: a kill that raises must not keep the job open
         runner, argv_for = self.adapter()
         kernel, self.resume_ok = FakeKernel(), False
+        self.during = lambda: kernel.log.append(("reap",))  # PK3BRAINRT1 F3: the close and the reap in one log
         with mock.patch.object(FakeProc, "kill", side_effect=OSError("access denied")) as kill, \
                 self.assertRaisesRegex(RuntimeError, "could not be resumed"):
             self.run_once(runner, argv_for, kernel)
         kill.assert_called_once_with()
-        self.assertEqual(kernel.log, self.joined() + [("close", 77)])  # closed once, which ends the suspended CLI
+        # closed once, which ends the suspended CLI, and only then reaped
+        self.assertEqual(kernel.log, self.joined() + [("close", 77), ("reap",)])
         self.assertEqual([kwargs["input"] for _argv, kwargs in self.calls], [None])  # the packet never went in
         self.assertEqual(self.calls[0][1]["timeout"], br.KILL_SECONDS)  # still one bounded reap
         self.assertFalse(runner.cancel())
+
+    NO_JOB = {"create fails": {"job": 0}, "limit fails": {"set_ok": False}, "assign fails": {"assign_ok": False}}
+
+    def unresumed(self, kernel, kills, raises):
+        """One call whose resume fails while proc.kill() does kills in turn; the steps after the failed resume:
+        close, tree (_end_tree) and reap, in order."""
+        self.kills, self.procs, self.calls, self.resume_ok = [], [], [], False
+        runner, argv_for = self.adapter()
+        self.during = lambda: kernel.log.append(("reap",))
+        real = br._end_tree
+
+        def end_tree(proc):
+            kernel.log.append(("tree", proc.pid))
+            real(proc)
+        with mock.patch.object(FakeProc, "kill", side_effect=kills), \
+                mock.patch.object(br, "_end_tree", side_effect=end_tree), self.assertRaises(raises):
+            self.run_once(runner, argv_for, kernel)
+        self.assertEqual([(kw["input"], kw["timeout"]) for _argv, kw in self.calls], [(None, br.KILL_SECONDS)])
+        self.assertFalse(runner.cancel())  # never registered as the live call
+        return kernel.log[kernel.log.index(self.RESUMED) + 1:]
+
+    def test_neg_no_job_and_a_failing_kill_ends_the_tree_before_the_reap(self):  # PK3BRAINRT1 F1
+        for name, over in self.NO_JOB.items():
+            with self.subTest(case=name):
+                steps = self.unresumed(FakeKernel(**over), OSError("access denied"), RuntimeError)
+                self.assertEqual(steps, [("tree", FakeProc.pid), ("reap",)])
+                self.assertEqual([argv[1:] for argv in self.kills],  # the real _end_tree ran
+                                 [["/F", "/T", "/PID", str(FakeProc.pid)]] * int(sys.platform == "win32"))
+
+    def test_neg_tree_end_only_without_a_job_and_after_a_failed_kill(self):  # PK3BRAINRT1 F1: nothing wider
+        self.assertEqual(self.unresumed(FakeKernel(), OSError("access denied"), RuntimeError),
+                         [("close", 77), ("reap",)])  # the closed job ended it
+        self.assertEqual(self.unresumed(FakeKernel(job=0), [None], RuntimeError), [("reap",)])  # the kill ended it
+        self.assertEqual(self.kills, [])
+
+    def test_neg_keyboard_interrupt_in_kill_still_closes_and_reaps(self):  # PK3BRAINRT1 F2
+        for stop in (KeyboardInterrupt, SystemExit):
+            with self.subTest(stop=stop):  # the interrupt still goes up, after the cleanup
+                self.assertEqual(self.unresumed(FakeKernel(), [stop()], stop), [("close", 77), ("reap",)])
+                self.assertEqual(self.unresumed(FakeKernel(job=0), [stop(), None], stop),
+                                 [("tree", FakeProc.pid), ("reap",)])
+
+    def test_neg_keyboard_interrupt_in_the_tree_end_still_reaps(self):  # PK3BRAINRT1 F2: _end_tree kills again
+        self.assertEqual(self.unresumed(FakeKernel(job=0), [OSError("access denied"), KeyboardInterrupt()],
+                                        KeyboardInterrupt), [("tree", FakeProc.pid), ("reap",)])
 
     def test_shared_kernel32_argtypes_unchanged(self):  # PPBRAIN1: owned_process' handle keeps its own prototypes
         if sys.platform != "win32":  # no skip: off Windows there is no kernel32 and nothing is resumed
@@ -1653,6 +1700,8 @@ class DuplicateKeyTest(Base):
         ), self.refused)
 
     def test_huge_number_line_ends_the_search(self):  # PPBRAIN1FIX F2: a plain ValueError, no JSONDecodeError
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(4300)  # PK3BRAINRT1 F4: this machine's limit must not decide the result
         digits = b"9" * 5000
         with self.assertRaises(ValueError) as caught:
             json.loads(digits)
@@ -1663,6 +1712,16 @@ class DuplicateKeyTest(Base):
             b'{"type":"result","is_error":true,"result":"cevap","usage":{"input_tokens":-' + digits + b"}}",
             digits,
         ), self.refused)
+
+    def test_huge_number_test_sets_the_digit_limit_and_puts_it_back(self):  # PK3BRAINRT1 F4
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        for limit in (0, 6000):  # no limit; one above the test's number
+            with self.subTest(limit=limit):
+                sys.set_int_max_str_digits(limit)
+                result = unittest.TestResult()
+                type(self)("test_huge_number_line_ends_the_search").run(result)
+                self.assertEqual((result.testsRun, result.failures, result.errors), (1, [], []))
+                self.assertEqual(sys.get_int_max_str_digits(), limit)
 
     def test_wrong_type_line_ends_the_search(self):  # series decision: JSON, but no event with a type name
         each(self, (b"null", b"true", b"7", b"NaN", b'"result"', b"[]", b'[{"type":"result"}]', b"{}",
