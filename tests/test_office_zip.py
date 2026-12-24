@@ -13,7 +13,7 @@ import zlib
 from unittest import mock
 
 from jarvis import office_zip
-from jarvis.office_zip import Refused, check
+from jarvis.office_zip import Readable, Refused, check, check_for_reading
 
 PKG = "http://schemas.openxmlformats.org/package/2006/"
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
@@ -533,6 +533,199 @@ class PartTests(Gate):
             self.refused("not_office:main", docx(root=root))
         self.refused("not_office:main", docx(root=rels(rel("image", "word/media/image1.png")), links=rels(main)))
         self.refused("wrong_kind", docx(root=rels(rel("officeDocument", "word/media/image1.png"))))
+
+
+BOOK = OOXML + "spreadsheetml.sheet"
+CHART_TYPE = OOXML + "drawingml.chart+xml"
+AWAY = ' TargetMode="External"'
+SHEET = b"PK\x03\x04 not a real workbook: whoever opens it fails"
+
+
+def chart_types(main: str = DOCX, part: str = "/word/document.xml", top: str = "word", book: str = BOOK) -> bytes:
+    return types(f'<Default Extension="xlsx" ContentType="{book}"/>',
+                 f'<Override PartName="/{top}/charts/chart1.xml" ContentType="{CHART_TYPE}"/>', main=main, part=part)
+
+
+def chart(*more: str, top: str = "word", target: str = "../embeddings/Sheet1.xlsx", kind: str = "package",
+          mode: str = "", sheet: bytes = SHEET, book: str = "Sheet1.xlsx", **kw) -> list[dict]:
+    """A chart, its relationships (``more`` after the workbook's) and the workbook, in that order."""
+    return [
+        member(f"{top}/charts/chart1.xml", b"<c:chartSpace xmlns:c='urn:c'/>"),
+        member(f"{top}/charts/_rels/chart1.xml.rels", rels(rel(kind, target, mode), *more)),
+        member(f"{top}/embeddings/{book}", sheet, **kw),
+    ]
+
+
+def deck(*extra: dict, links: bytes | None = None, **swap) -> bytes:
+    return pack(
+        member("[Content_Types].xml", chart_types(PPTX, "/ppt/presentation.xml", "ppt")),
+        member("_rels/.rels", rels(rel("officeDocument", "ppt/presentation.xml"))),
+        member("ppt/presentation.xml"),
+        member("ppt/slides/slide1.xml"),
+        member("ppt/slides/_rels/slide1.xml.rels", links or rels(rel("chart", "../charts/chart1.xml"))),
+        *(extra or chart(top="ppt", **swap)))
+
+
+class ReadingTests(Gate):
+    """``check_for_reading``: two things more than ``check``, and nothing else."""
+
+    def reads(self, raw: bytes, links: int = 0, charts: int = 0, name: str = "a.docx") -> None:
+        self.assertEqual(check_for_reading(raw, name), Readable(name.rpartition(".")[2], links, charts))
+
+    def unread(self, reason: str, raw: object, name: object = "a.docx") -> None:
+        self.assertEqual(check_for_reading(raw, name), Refused(reason))
+        self.assertIsInstance(check(raw, name), Refused)
+
+    def test_a_document_with_web_links_is_readable(self):
+        targets = ("https://example.org/a?b=c&amp;d#e", "http://example.org", "mailto:a@example.org?subject=x%20y",
+                   "HTTPS://EXAMPLE.ORG/", "https://example.org/a b", "https://\u00f6rnek.example/\u015f")
+        self.reads(docx(links=rels(*[rel("hyperlink", t, AWAY, f"rId{i}") for i, t in enumerate(targets)])), links=6)
+        # links are counted over all parts, a place inside the document is not one of them
+        notes = member("word/_rels/footnotes.xml.rels", rels(rel("hyperlink", targets[0], AWAY)))
+        self.reads(docx(notes, links=rels(rel("hyperlink", targets[1], AWAY), rel("hyperlink", "#top"))), links=2)
+
+    def test_a_deck_with_a_chart_is_readable(self):
+        self.reads(deck(), charts=1, name="a.pptx")
+        self.reads(deck(links=rels(rel("chart", "../charts/chart1.xml"),
+                                   rel("hyperlink", "https://example.org", AWAY, "rId2"))), 1, 1, "a.pptx")
+        self.reads(docx(*chart(), types=chart_types()), charts=1)
+
+    def test_the_order_of_the_archive_and_the_form_of_the_target_do_not_matter(self):
+        self.reads(docx(*chart()[::-1], types=chart_types()), charts=1)
+        for target in ("/word/embeddings/Sheet1.xlsx", "../Embeddings/sheet1.XLSX", " ../embeddings/Sheet1.xlsx "):
+            with self.subTest(target=target):
+                self.reads(docx(*chart(target=target), types=chart_types()), charts=1)
+
+    def test_what_check_accepts_is_readable(self):
+        self.reads(docx())
+        self.reads(docx(links=rels(rel("image", "missing.xlsx"))))  # no workbook in the file, so nothing to guard
+        self.reads(docx(chart()[0], types=chart_types()), charts=1)  # a chart that has no workbook
+        self.assertEqual(check(docx(chart()[0], types=chart_types()), "a.docx"), "docx")
+
+    def test_neg_check_still_refuses_both(self):
+        for target in ("https://example.org/", "http://example.org/", "mailto:a@example.org"):
+            self.refused("external", docx(links=rels(rel("hyperlink", target, AWAY))))
+        self.refused("embedded", deck(), "a.pptx")
+        self.refused("embedded", docx(*chart(), types=chart_types()))
+        self.refused("embedded", docx(*chart()[:2], types=chart_types()))
+
+    def test_neg_external_image_template_and_data_link_refused(self):
+        for kind in ("image", "attachedTemplate", "frame", "subDocument", "externalLink", "mailMergeSource", "video",
+                     "officeDocument", "Hyperlink", "hyperlink/", "http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink"):
+            with self.subTest(kind=kind):
+                self.unread("external", docx(links=rels(rel(kind, "https://example.org/x", AWAY))))
+        # the data of a chart that lives in another file, beside its own workbook or not
+        for kind in ("oleObject", "package"):
+            with self.subTest(kind=kind):
+                self.unread("embedded", docx(*chart(rel(kind, "https://example.org/x.xlsx", AWAY, "rId2")),
+                                             types=chart_types()))
+        self.unread("embedded", docx(*chart(mode=AWAY), types=chart_types()))
+
+    def test_neg_file_unc_and_script_targets_refused(self):
+        for target in ("file:///C:/a.docx", "\\\\host\\share", "//host/share", "javascript:alert(1)", "ms-word:ofe|u|https://x",
+                       "ms-msdt:/id", "ftp://example.org/", "data:text/html,x", "vbscript:x", "a.docx", "#top", "",
+                       "https:", "https://", "https:///x", "https:/example.org", "https:\\\\host\\x", "https://\\host",
+                       "https://host\\x", "https://?x", "mailto:", "mailto:?x", " https://example.org",
+                       "&#9;https://example.org", "https://a&#10;b", "https://a&#127;b", "https://a&#133;b",
+                       "http\u017f://example.org", "xhttps://example.org", "file:x?https://example.org"):
+            with self.subTest(target=target):
+                self.unread("external", docx(links=rels(rel("hyperlink", target, AWAY))))
+        for mode in ("", ' TargetMode="Internal"', ' TargetMode="external"', ' TargetMode="External "'):
+            with self.subTest(mode=mode):
+                self.unread("external", docx(links=rels(rel("hyperlink", "https://example.org/", mode))))
+
+    def test_neg_workbook_without_a_chart_refused(self):
+        sheet = chart()[2]
+        own = rels(rel("package", "embeddings/Sheet1.xlsx"))
+        self.unread("embedded", docx(sheet, types=chart_types()))  # nobody names it
+        self.unread("embedded", docx(sheet, links=own, types=chart_types()))
+        self.unread("embedded", docx(*chart(), links=own, types=chart_types()))  # a chart and the document
+        self.unread("embedded", docx(*chart(), root=rels(rel("officeDocument", "word/document.xml"),
+                                                         rel("package", "word/embeddings/Sheet1.xlsx")), types=chart_types()))
+        # a second one that the chart does not name, and a chart that names none that is there
+        self.unread("embedded", docx(*chart(), member("word/embeddings/Sheet2.xlsx", SHEET), types=chart_types()))
+        self.unread("embedded", docx(*chart(target="../embeddings/Sheet2.xlsx"), types=chart_types()))
+        self.unread("embedded", docx(*chart(target="../media/image1.png")[:2], types=chart_types()))
+        # the relationships of a chart count only from the place that is the chart's own
+        stray = member("word/charts/chart1.xml.rels", rels(rel("package", "../embeddings/Sheet1.xlsx")))
+        self.unread("embedded", docx(chart()[0], stray, sheet, types=chart_types()))
+        # nor from a folder whose name only ends like the right one and, cut, spells the chart's
+        glued = types(f'<Default Extension="xlsx" ContentType="{BOOK}"/>',
+                      f'<Override PartName="/word/xchart1.xml" ContentType="{CHART_TYPE}"/>')
+        stray = member("word/x_rels/chart1.xml.rels", rels(rel("package", "embeddings/Sheet1.xlsx")))
+        self.unread("embedded", docx(member("word/xchart1.xml"), stray, sheet, types=glued))
+        # a part is a chart by its type, not by its name
+        plain = types(f'<Default Extension="xlsx" ContentType="{BOOK}"/>')
+        self.unread("embedded", docx(*chart(), types=plain))
+
+    def test_neg_workbook_used_as_something_else_refused(self):
+        for target in ("embeddings/Sheet1.xlsx", "/word/embeddings/sheet1.XLSX", "embeddings/Sheet1%2Exlsx"):
+            with self.subTest(target=target):
+                self.unread("embedded", docx(*chart(), links=rels(rel("image", target)), types=chart_types()))
+        for kind in ("package/", "Package", "oleObject"):
+            with self.subTest(kind=kind):
+                self.unread("embedded", docx(*chart(kind=kind), types=chart_types()))
+
+    def test_neg_only_a_plain_workbook_in_its_own_place(self):
+        for kind in ("application/vnd.ms-excel.sheet.binary.main", OOXML + "oleObject", OOXML + "wordprocessingml.document"):
+            with self.subTest(kind=kind):
+                self.unread("embedded", docx(*chart(), types=chart_types(book=kind)))
+        self.unread("macro", docx(*chart(), types=chart_types(book="application/vnd.ms-excel.sheet.macroEnabled.12")))
+        for book in ("Sheet1.png", "Sheet1.xlsx.png", "a/Sheet1.xlsx", "_rels/Sheet1.xlsx.rels", "oleObject1.xlsx"):
+            with self.subTest(book=book):
+                self.unread("embedded", docx(*chart(book=book, target="../embeddings/" + book), types=chart_types()))
+        self.unread("macro", docx(*chart(book="vbaProject.xlsx", target="../embeddings/vbaProject.xlsx"), types=chart_types()))
+        # another ending stays refused, also when the manifest calls the part a workbook
+        png = types(f'<Override PartName="/word/embeddings/Sheet1.png" ContentType="{BOOK}"/>',
+                    f'<Override PartName="/word/charts/chart1.xml" ContentType="{CHART_TYPE}"/>')
+        self.unread("embedded", docx(*chart(book="Sheet1.png", target="../embeddings/Sheet1.png"), types=png))
+        media = member("word/media/Sheet1.xlsx", SHEET)
+        self.unread("embedded", docx(*chart(target="../media/Sheet1.xlsx")[:2], media, types=chart_types()))
+
+    def test_neg_ole_beside_a_chart_refused(self):
+        for name in ("word/embeddings/oleObject1.png", "word/activeX/activeX1.xml", "word/afchunk.xml"):
+            with self.subTest(name=name):
+                self.unread("embedded", docx(*chart(), member(name), types=chart_types()))
+        for kind in ("oleObject", "control", "aFChunk"):
+            with self.subTest(kind=kind):
+                self.unread("embedded", docx(*chart(), links=rels(rel(kind, "x.png")), types=chart_types()))
+        for data in (OLE + b"x", SHEET):
+            self.unread("embedded", docx(*chart(), member("word/media/image2.png", data), types=chart_types()))
+        # an encrypted or old workbook is an OLE file under the name of a workbook
+        for data in (OLE + b"x", b"", b"<a/>"):
+            self.unread("embedded", docx(*chart(sheet=data), types=chart_types()))
+
+    def test_neg_other_refusals_stay(self):
+        link = rels(rel("hyperlink", "https://example.org", AWAY))
+        self.unread("macro", docx(member("word/vbaProject.png"), links=link))
+        self.unread("signed", docx(member("_xmlsignatures/a.xml"), links=link))
+        self.unread("dtd", docx(body=b"<!DOCTYPE a><a/>", links=link))
+        self.unread("wrong_kind", docx(links=link), "a.pptx")
+        self.unread("bad_input:data", None)
+        many = rels(*[rel("hyperlink", "https://example.org", AWAY, f"r{i}") for i in range(3)])
+        with mock.patch.object(office_zip, "MAX_RELATIONSHIPS", 3):  # with the one of the root
+            self.unread("too_large:xml", docx(links=many))
+
+    def test_the_workbook_is_measured_and_never_opened(self):
+        # junk after four bytes: whatever opened or parsed it would fail
+        with mock.patch.object(office_zip, "_xml", wraps=office_zip._xml) as parsed:
+            self.reads(docx(*chart(), types=chart_types()), charts=1)
+        self.assertNotIn(SHEET, [call.args[0] for call in parsed.call_args_list])
+        self.unread("zip_bomb", docx(*chart(usize=office_zip.MAX_UNZIPPED), types=chart_types()))
+        for lie in ({"usize": 10}, {"crc": 1}):
+            with self.subTest(lie=lie):
+                self.unread("not_office:zip", docx(*chart(**lie), types=chart_types()))
+
+    def test_the_answer_holds_no_target(self):
+        token = "s3cr3t"
+        good = check_for_reading(docx(links=rels(rel("hyperlink", f"https://example.org/?t={token}", AWAY))), "a.docx")
+        self.assertEqual(vars(good), {"kind": "docx", "links": 1, "charts": 0})
+        for kind, target, mode in (("hyperlink", f"ftp://example.org/{token}", AWAY),
+                                   ("image", f"https://example.org/{token}", AWAY), ("package", f"{token}.xlsx", "")):
+            with self.subTest(kind=kind):
+                bad = check_for_reading(docx(links=rels(rel(kind, target, mode))), "a.docx")
+                self.assertIsInstance(bad, Refused)
+                self.assertNotIn(token, repr(bad))
 
 
 if __name__ == "__main__":
