@@ -169,6 +169,17 @@ class N6KpiTests(unittest.TestCase):
     def test_limited_events_without_the_table_is_empty(self):
         self.assertEqual(n6_kpi.limited_events(self.db), ())
 
+    def test_limited_times_are_the_stored_text(self):
+        self.assertEqual(n6_kpi.limited_times(self.db), ())  # no table yet
+        for run in ("7", "8"):
+            n6_kpi.record_limited(self.db, self._limited(run_id=run))
+        self.assertEqual(n6_kpi.limited_times(self.db), (("S1", T0.isoformat(), T0.isoformat()),) * 2)
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE n6_limited_event SET started_at = '2026-01-01t00:00:00+0300 ', ended_at = '+02:61'"
+                      " WHERE run_id = '8'")
+        self.assertEqual(n6_kpi.limited_times(self.db), (("S1", T0.isoformat(), T0.isoformat()),
+                                                         ("S1", "2026-01-01t00:00:00+0300 ", "+02:61")))
+
     def test_neg_malformed_limited_event_is_refused(self):
         for over in ({"receipt_id": "NOT-HEX!"}, {"receipt_id": ""}, {"run_id": ""},
                      {"verdict": "pass"}, {"started_at": datetime(2026, 1, 1)},

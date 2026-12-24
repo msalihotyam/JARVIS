@@ -37,7 +37,8 @@ refuses the packet and names the row; a secret anywhere refuses it, as before.
 
 N6P3SCOPE1: the Phase 3 gate looks for a false PASS only in the rows of the set, of M6 and of the slices that N6 ran
 itself since E8_START. The FALSE PASS LEFT OUT line shows every row whose false PASS this rule leaves out; a security
-incident in any n6 row, also in one of these, still closes the gate.
+incident in any n6 row, also in one of these, still closes the gate. A run whose stored start or end is not in the
+one form its writer makes counts as N6's own whatever time Python reads in it, so such a row is never left out.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -63,9 +65,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # and the sibling E8 r
 import n6_e8_report as e8  # noqa: E402
 from jarvis.dora_screen import Deny, load_deny, screen  # noqa: E402
 from jarvis.n6_kpi import (  # noqa: E402
-    ORIGINS, SLICE_END_FIELDS, SOURCES, KpiRow, LimitedEvent, SliceEnd)
+    ORIGINS, SLICE_END_FIELDS, SOURCES, KpiRow, LimitedEvent, SliceEnd, limited_times)
 from n6_group_gate import (  # noqa: E402
-    GateError, _counted, proven, records)  # pyright: ignore[reportPrivateUsage]
+    GateError, _counted, _read, proven, records)  # pyright: ignore[reportPrivateUsage]
 
 MISSING = "missing"
 # Same value as scripts/n6_m6_run.PINNED_SHA (N6M6SCEN1); a scenario edit with a recomputed
@@ -169,16 +171,20 @@ def _guard(out: Path, root: Path) -> Path:
     return out.resolve()
 
 
-def _kpi(db: Path, root: Path) -> tuple[tuple[KpiRow, ...], tuple[LimitedEvent, ...], tuple[SliceEnd, ...]]:
-    """Rows, limited events and slice end rows of ``db``, from the proven reader."""
+def _kpi(db: Path, root: Path) -> tuple[
+        tuple[KpiRow, ...], tuple[LimitedEvent, ...], tuple[SliceEnd, ...], tuple[tuple[str, str, str], ...]]:
+    """Rows, limited events, slice end rows and the events' stored times of ``db``, all from one proven copy."""
     _not_operator(db, root)
     try:
-        found = records(db)
+        with proven(db) as copy:
+            if copy is not None:
+                copy = copy.resolve()  # a short 8.3 TEMP name is no plain path for records()
+                found = records(copy)
+                if found is not None:
+                    return *found, _read("n6_limited_event", limited_times, copy)
     except GateError as error:
         raise KpiNotProven(error) from None
-    if found is None:
-        raise PackError(f"refused: no KPI database {db.name}")
-    return found
+    raise PackError(f"refused: no KPI database {db.name}")
 
 
 def _baseline(path: Path, root: Path) -> tuple[dict[str, dict[str, object]] | None, str]:
@@ -374,6 +380,7 @@ class Facts:
     rows: dict[tuple[str, str], KpiRow]  # by (slice_id, source)
     e8_code: int
     limited: tuple[LimitedEvent, ...]
+    times: tuple[tuple[str, str, str], ...]  # limited_times()
 
 
 def false_pass(row: KpiRow) -> bool:
@@ -381,11 +388,22 @@ def false_pass(row: KpiRow) -> bool:
     return row.passed and row.post_accept_defects > 0
 
 
+# The one form in which the writer of the limited events stores a time: isoformat() of an aware datetime ("Z" too).
+_STORED_TIME = re.compile(
+    r"[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{6})?"
+    r"(Z|[+-](0[0-9]|1[0-4]):[0-5][0-9])")
+
+
+def _odd_times(times: Iterable[tuple[str, str, str]]) -> set[str]:
+    """The slices with a stored start or end in any other form: Python may read a wrong time in it ("+02:61")."""
+    return {sid for sid, *texts in times if not all(_STORED_TIME.fullmatch(text) for text in texts)}
+
+
 def judged(slice_ids: Iterable[str], m6_ids: Iterable[str], limited: Iterable[LimitedEvent],
-           start: datetime) -> set[str]:
-    """The slices whose n6 row may hold no false PASS: the set, M6, and what N6 ran itself since ``start``
-    by the rule of the group gate. An event without a readable time never gets here: records() refuses it."""
-    return {*slice_ids, *m6_ids, *_counted(limited, start)}
+           times: Iterable[tuple[str, str, str]], start: datetime) -> set[str]:
+    """The slices whose n6 row may hold no false PASS: the set, M6, what N6 ran itself since ``start`` by the
+    rule of the group gate, and every slice with an odd stored time in ``times`` (limited_times())."""
+    return {*slice_ids, *m6_ids, *_counted(limited, start), *_odd_times(times)}
 
 
 def _left_out(by: dict[tuple[str, str], KpiRow], inside: set[str], deny: Deny) -> str:
@@ -419,7 +437,7 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
         if not ok:  # the packet is about these rows: none is withheld
             raise PackError(f"refused: row {number} of the acceptance set failed the deny/secret screen ({label})")
     m6 = load_m6(scenarios or root / "dev" / "n6" / "acceptance" / "m6" / "scenarios.json", root)
-    rows, limited, ends = _kpi(kpi_db, root)
+    rows, limited, ends, times = _kpi(kpi_db, root)
     groups, base_sha = _baseline(baseline, root)
     # The E8 code and measures come from the set rows only; the two lines on other slices are made here.
     code, e8_text = e8.report([r for r in rows if r.slice_id in slice_ids], set_path, [])
@@ -448,7 +466,7 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
              f"BASELINE: {_v(baseline.name)} sha256 {base_sha}",
              f"M6 SCORE: {SCORE_NAME} sha256 (x before every 3 digits) {score}",
              f"KPI ROWS: every loaded value of every row, sha256 (x before every 3 digits) {_rows_cell(by)}",
-             _left_out(by, judged(slice_ids, [s["id"] for s in m6], limited, E8_START), deny), "",
+             _left_out(by, judged(slice_ids, [s["id"] for s in m6], limited, times, E8_START), deny), "",
              "## Per-case inputs and observed verdicts"]
     if not slice_ids:
         lines.append("none: the pinned set lists no slice")
@@ -486,7 +504,7 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
     ok, label = screen(text)
     if not ok:
         raise PackError(f"refused: the packet failed the deny/secret screen ({label})")
-    return text, Facts(tuple(slice_ids), by, code, tuple(limited))
+    return text, Facts(tuple(slice_ids), by, code, limited, times)
 
 
 def _table(slice_ids: tuple[str, ...], by: dict[tuple[str, str], KpiRow],

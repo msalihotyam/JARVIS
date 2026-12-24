@@ -95,8 +95,9 @@ def ran(ended: datetime, sid: str = "N6OUTSIDE1", run: str = "run1") -> LimitedE
 
 def made(change: Callable[[Rows], object] = lambda rows: None, ids: tuple[str, ...] = builder.IDS,
          baseline: bool = True, score: bytes | None = builder.SCORE,
-         runs: Sequence[LimitedEvent] = ()) -> tuple[str, dict[str, bytes]]:
-    """The packet and its inputs folder as the real command writes them, from these KPI rows and this score."""
+         runs: Sequence[LimitedEvent] = (), stored: Sequence[str] = ()) -> tuple[str, dict[str, bytes]]:
+    """The packet and its inputs folder as the real command writes them, from these KPI rows and this score.
+    ``stored``: SQL on the KPI database before the command reads it, for cells that no writer of ours makes."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         builder._fixture(root, ids=ids, baseline=baseline)
@@ -111,6 +112,9 @@ def made(change: Callable[[Rows], object] = lambda rows: None, ids: tuple[str, .
             record(db, row)
         for event in runs:
             record_limited(db, event)
+        with contextlib.closing(sqlite3.connect(db)) as c, c:
+            for statement in stored:
+                c.execute(statement)
         code, said = builder._main(root)
         if code != 0:
             raise AssertionError(said)
@@ -474,6 +478,59 @@ class RowsTest(Record):
                     files, f"UPDATE n6_limited_event SET ended_at = {value} WHERE slice_id = 'N6OUTSIDE1'"))
                 self.reindex()
                 self.off("kpi_not_proven")
+
+    def timed(self, value: str, column: str = "ended_at", run: str = "run1") -> str:
+        return f"UPDATE n6_limited_event SET {column} = '{value}' WHERE slice_id = 'N6OUTSIDE1' AND run_id = '{run}'"
+
+    def test_neg_odd_time_text_that_python_reads_counts(self) -> None:
+        """Each of these ends before the start once it is converted, so only the stored text can close the gate."""
+        old = [ran(START - SECOND), ran(START - timedelta(days=1), run="run2")]
+        for value in ("2026-12-23T09:00:00+02:61", "2026-12-23T09:00:00+0300", "2026-12-23t06:00:00+00:00",
+                      # forms that no report named
+                      "2026-12-23 06:00:00+00:00", "20261223T060000+00:00", "2026-12-23T09:00:00+03",
+                      "2026-12-23T06:00:00,000000+00:00", "2026-12-23T06:00:00.5+00:00", "2026-W52-3T06:00:00+00:00",
+                      "2026-12-23T06:00+00:00", "2026-12-23T09:00:00+03:00:30",
+                      "2026-12-23T06:00:00.0000001+00:00"):
+            with self.subTest(value):
+                read = datetime.fromisoformat(value)
+                self.assertTrue(START - timedelta(hours=1) <= read < START, read)
+                self.load(*made(outside(post_accept_defects=1), runs=old, stored=[self.timed(value)]))
+                self.off("false_pass")
+        with self.subTest("the start of a run, and beside a run in the right form"):
+            self.load(*made(outside(post_accept_defects=1), runs=old,
+                            stored=[self.timed("2026-12-22T05:00:00+0000", "started_at", "run2")]))
+            self.off("false_pass")
+
+    def test_neg_time_text_that_python_refuses_closes(self) -> None:
+        """The proven reader refuses these before the text is judged; the packet cannot be made either."""
+        blank, files = made(outside(post_accept_defects=1), runs=[ran(START - SECOND)])
+        for value in ("2026-12-23T09:00:00+3:00", "2026-12-23T06:00:00", "2026-12-23T06:00:00+00:00 ",
+                      "2026-12-23T06:00:0\uff10+00:00", "2026-12-23T09:00:00+2:00", "2026-12-23T06:00:00z"):
+            for column in ("started_at", "ended_at"):
+                with self.subTest(value, column=column):
+                    self.load(blank, with_sql(files, self.timed(value, column)))
+                    self.reindex()
+                    self.off("kpi_not_proven")
+                    with self.assertRaisesRegex(AssertionError, "kpi_not_proven|n6_limited_event"):
+                        made(outside(post_accept_defects=1), runs=[ran(START - SECOND)],
+                             stored=[self.timed(value, column)])
+
+    def test_neg_offset_of_fifteen_hours_closes(self) -> None:
+        """"+15:00" closes from the text alone, also where the reader takes it."""
+        self.load(*made(outside(post_accept_defects=1), runs=[ran(START - SECOND)],
+                        stored=[self.timed("2026-12-23T21:00:00+15:00")]))
+        self.off("false_pass")
+
+    def test_canonical_time_text_opens_as_before(self) -> None:
+        for value in ("2026-12-23T09:00:00+03:00", "2026-12-23T06:00:00Z", "2026-12-23T06:00:00.000001Z",
+                      "2026-12-23T20:00:00+14:00", "2026-12-23T05:59:59-00:30"):
+            with self.subTest(value):
+                self.load(*made(outside(post_accept_defects=1), runs=[ran(START - SECOND)], stored=[self.timed(value)]))
+                self.assertEqual(self.ask().reason, "signed")
+        with self.subTest("the text of the start itself: by the instant, as before"):
+            self.load(*made(outside(post_accept_defects=1), runs=[ran(START - SECOND)],
+                            stored=[self.timed("2026-12-23T09:30:00+03:00")]))
+            self.off("false_pass")
 
     def test_neg_the_start_cannot_be_moved_by_an_input(self) -> None:
         later = START + timedelta(days=1)

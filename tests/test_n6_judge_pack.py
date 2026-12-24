@@ -1353,9 +1353,10 @@ class DenyWordInAnIdTest(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.db)) as c, c:  # a slice of the set: never left out
             c.execute("UPDATE n6_kpi_row SET post_accept_defects = 1 WHERE slice_id = 'CASEA1' AND source = 'n6'")
         loaded, limited, _ = pack.records(self.db)
+        times = pack.limited_times(self.db)
         rows = {(r.slice_id, r.source): r for r in loaded}
         left = {(sid, "n6"): rows[(sid, "n6")] for sid in ("OLD1", "OLD2", "ZORGWORD1")}
-        self.assertEqual(pack.judged(["CASEA1"], "ABC", limited, start), {"CASEA1", "A", "B", "C", "OWN1"})
+        self.assertEqual(pack.judged(["CASEA1"], "ABC", limited, times, start), {"CASEA1", "A", "B", "C", "OWN1"})
         self.assertEqual(self._line("FALSE PASS LEFT OUT"),
                          "FALSE PASS LEFT OUT: 3 n6 rows, not of the set, not of M6 and not run by N6 itself since"
                          " 2026-12-23T09:30:00+03:00, passed with a later defect (only this false PASS is left out of the"
@@ -1363,6 +1364,38 @@ class DenyWordInAnIdTest(unittest.TestCase):
                          " OLD1 OLD2; entries 3, sha256 over the full sorted list"
                          f" {self._hash('OLD1', 'OLD2', 'ZORGWORD1')}, withheld by the deny screen: 1;"
                          f" rows sha256 (x before every 3 digits) {pack._rows_cell(left)}")
+
+    def test_a_row_whose_run_has_an_odd_stored_time_is_not_left_out(self) -> None:
+        end = pack.E8_START - timedelta(seconds=1)
+        begin = end - timedelta(hours=1)
+        for sid in ("OLD1", "OLD2"):
+            record(self.db, KpiRow(sid, "n6", True, 1, 1, 1000, 60.0, 0, AT, origin="sweep"))
+            record_limited(self.db, LimitedEvent(sid, "run1", begin, end, "PASS", "0123abcd"))
+
+        def left_out(number: int) -> str:
+            out = _packet(self.root).with_name(f"packet{number}.md")  # a packet is never overwritten
+            code, said = _main(self.root, "--out", str(out))
+            self.assertEqual(code, 0, said)
+            found, = (x for x in out.read_text(encoding="utf-8").split("\n") if x.startswith("FALSE PASS LEFT OUT"))
+            return found
+
+        numbers = itertools.count()
+        line = left_out(next(numbers))
+        self.assertIn(" OLD1 OLD2; entries 2, ", line)
+        for column in ("started_at", "ended_at"):
+            for text, listed in (("2026-12-23T09:29:59+03:00", " OLD1 OLD2; entries 2, "),
+                                 ("2026-12-23T06:29:59Z", " OLD1 OLD2; entries 2, "),
+                                 ("2026-12-23T06:29:59.000000-00:00", " OLD1 OLD2; entries 2, "),
+                                 ("2026-12-23T09:00:00+02:61", " OLD1; entries 1, "),
+                                 ("2026-12-23 09:29:59+03:00", " OLD1; entries 1, ")):
+                with self.subTest(text, column=column):
+                    with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+                        c.execute("UPDATE n6_limited_event SET started_at = ?, ended_at = ? WHERE slice_id = 'OLD2'",
+                                  (begin.isoformat(), end.isoformat()))
+                        c.execute(f"UPDATE n6_limited_event SET {column} = ? WHERE slice_id = 'OLD2'", (text,))
+                    now = left_out(next(numbers))
+                    self.assertIn(listed, now)
+                    self.assertEqual(now == line, "entries 2" in listed)
 
     def test_no_row_left_out_reads_none(self) -> None:
         self.assertRegex(self._line("FALSE PASS LEFT OUT"), r"^FALSE PASS LEFT OUT: 0 n6 rows, .*: none; entries 0, ")

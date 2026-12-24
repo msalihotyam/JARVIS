@@ -196,6 +196,17 @@ def limited_events(database_path: str | Path) -> tuple[LimitedEvent, ...]:
     )
 
 
+def limited_times(database_path: str | Path) -> tuple[tuple[str, str, str], ...]:
+    """slice_id, started_at and ended_at of every n6_limited event as stored, not converted; () without the table."""
+    with closing(sqlite3.connect(database_path)) as connection:
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                              " AND name = 'n6_limited_event'").fetchone() is None:
+            return ()
+        fetched = connection.execute("SELECT slice_id, started_at, ended_at"
+                                     " FROM n6_limited_event ORDER BY slice_id, run_id").fetchall()
+    return tuple((str(r[0]), str(r[1]), str(r[2])) for r in fetched)  # pyright: ignore[reportAny]
+
+
 # N6KPIROW1B (G07/R32): one end row per slice in N6's own record. Every measure column is
 # nullable: NULL means the reading is missing, never 0. Its own additive table (schema stays 10).
 _SLICE_END_SQL = """
