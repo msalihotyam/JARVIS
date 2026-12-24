@@ -19,10 +19,11 @@ Titles, bullets and cells are edited only where they are plain: a title or conte
 stands directly on the slide, a title or cell of one paragraph, a paragraph of runs and line breaks. A slide
 number or date field, a link, an equation or a merged cell is refused. The new text takes the format of the
 first run it replaces, or of the paragraph end when there is no run; the bullet level stays.
-A new slide uses the first "title and content" layout of the deck; its bullets are of the first level.
+A new slide uses the first "title and content" layout of the deck, all slide masters searched; its bullets are
+of the first level. It may be the first slide: a deck without a slide list is accepted.
 Adding, deleting or moving is refused in a deck with sections or custom shows, whose lists name the slides, and
-when the file holds a slide that is not in the slide list. A slide that another kept part links to is not
-deleted, nor is the last slide.
+when the file holds a slide that is not in the slide list. A slide that would stay in the file, because a kept
+part or a second link of the presentation leads to it or to its notes, is not deleted, nor is the last slide.
 
 apply_steps() never raises. The text steps run on copies, and all slides are put in place at the end; a new
 slide is made by the library and taken out again when a later step is refused. So a refusal, EDIT_FAILED
@@ -116,7 +117,9 @@ class _Stop(Exception):
 
 def _raw(node):
     """The text of the element itself. python-pptx gives some elements a .text of their joined content, so
-    this asks the class that first defined .text: the one of lxml or ElementTree."""
+    this asks the class that first defined .text: the one of lxml or ElementTree. A comment has its own."""
+    if type(node.tag) is not str:
+        return node.text or ""
     own = None
     for kind in type(node).__mro__:
         own = kind.__dict__.get("text", own)
@@ -124,15 +127,26 @@ def _raw(node):
 
 
 def _words(paragraph):
-    """All text in the paragraph, whatever holds it."""
+    """All text in the paragraph, whatever holds it; comments are not text."""
     parts = []
-    for node in paragraph.iter():
-        text = _raw(node)
-        if node.tag == _A + "br":
-            parts.append("\n")
-        elif node.tag == _A + "t" or text.strip(_BLANK):
-            parts.append(text)
+    _collect(paragraph, parts)
     return "".join(parts)
+
+
+def _collect(node, parts):
+    if type(node.tag) is not str:
+        return
+    whole = node.tag == _A + "t"  # elsewhere blanks are only the layout of the XML
+    text = _raw(node)
+    if node.tag == _A + "br":
+        parts.append("\n")
+    elif whole or text.strip(_BLANK):
+        parts.append(text)
+    for child in node:  # not deeper than MAX_DEPTH, see _Slide.open
+        _collect(child, parts)
+        tail = child.tail or ""
+        if whole or tail.strip(_BLANK):
+            parts.append(tail)
 
 
 def _measure(tree):
@@ -149,10 +163,14 @@ def _measure(tree):
 
 
 def _weight(style):
-    """What a copy of this format costs, in elements; 100 characters of values count as one."""
-    if style is None:
-        return 0
-    return sum(1 + sum(map(len, node.attrib.values())) // 100 for node in style.iter())
+    """What a copy of this element costs, in elements; 100 characters of its names, values and text count as one."""
+    return 0 if style is None else sum(1 + _chars(node) // 100 for node in style.iter())
+
+
+def _chars(node):
+    name = len(node.tag) if type(node.tag) is str else 0
+    values = sum(len(key) + len(value) for key, value in node.attrib.items())
+    return name + values + len(_raw(node)) + len(node.tail or "")
 
 
 class _Slide:
@@ -264,10 +282,13 @@ class _Editor:
         self.part = presentation.part
         if self.root.tag != _P + "presentation":
             raise _Stop(BAD_DOCUMENT)
-        self.list = _only(self.root, _P + "sldIdLst")
-        if any(entry.tag != _P + "sldId" for entry in self.list):
+        lists = self.root.findall(_P + "sldIdLst")
+        entries = [entry for found in lists for entry in found]
+        if len(lists) > 1 or any(entry.tag != _P + "sldId" for entry in entries):
             raise _Stop(BAD_DOCUMENT)
-        self.slides = [self._slide(entry) for entry in self.list]  # as they were, then the added ones
+        self.listed = bool(lists)  # a deck without slides may have no list; the library adds it
+        self.list = lists[0] if lists else None
+        self.slides = [self._slide(entry) for entry in entries]  # as they were, then the added ones
         if len({id(slide.part) for slide in self.slides}) != len(self.slides):
             raise _Stop(BAD_DOCUMENT)
         self.original = list(self.slides)
@@ -312,10 +333,13 @@ class _Editor:
     def add_slide(self, step):
         if step["after"] > len(self.order):
             raise _Stop(SLIDE_MISSING)
-        layouts = [layout for layout in self.presentation.slide_layouts if layout.element.get("type") == "obj"]
+        masters = self.presentation.slide_masters
+        layouts = [layout for master in masters for layout in master.slide_layouts]
+        layouts = [layout for layout in layouts if layout.element.get("type") == "obj"]
         if not layouts:
             raise _Stop(LAYOUT_MISSING)
         self.presentation.slides.add_slide(layouts[0])
+        self.list = _only(self.root, _P + "sldIdLst")
         slide = self._slide(self.list[-1])
         self.slides.append(slide)
         self.order.insert(step["after"], slide)
@@ -325,8 +349,10 @@ class _Editor:
         slide.write(slide.title(), step["title"])
         paragraph = _one_paragraph(bodies[0])
         for bullet in step["bullets"][1:]:
+            slide.count += _weight(paragraph)
+            if slide.count > MAX_ELEMENTS:
+                raise _Stop(SLIDE_TOO_LARGE)
             another = copy.deepcopy(paragraph)
-            slide.count += _measure(another)
             slide.write(another, bullet)
             bodies[0].append(another)
         for bullet in step["bullets"][:1]:
@@ -354,12 +380,27 @@ class _Editor:
         listed = {id(slide.part) for slide in self.slides}
         if any(part.partname.startswith("/ppt/slides/") and id(part) not in listed for part in parts):
             raise _Stop(SLIDE_NOT_LISTED)  # its name would clash with the new names
-        gone = {id(slide.part) for slide in self._gone()}
-        leaving = {id(self.part)} | gone  # these links go away with the slide
-        for slide in self._gone():
-            leaving |= {id(part) for kind, part in _links(slide.part) if kind.endswith("/notesSlide")}
-        for part in parts:
-            if id(part) not in leaving and any(id(target) in gone for _, target in _links(part)):
+        if self._gone():
+            self._check_gone(self._gone())
+
+    def _check_gone(self, slides):
+        """Refuse when one of these slides, or its notes, would still be reached after its entry is taken out."""
+        rids = {slide.rid for slide in slides}
+        entries = {id(slide.entry) for slide in slides}
+        for node in self.root.iter():
+            used = {value for name, value in node.attrib.items() if name.startswith(_RID[:-2])}
+            if used & rids and id(node) not in entries:
+                raise _Stop(SLIDE_IN_USE)
+        gone = {id(slide.part) for slide in slides}
+        leaving = [slide.part for slide in slides]
+        for slide in slides:
+            notes = [link.target_part for link in _links(slide.part) if link.reltype.endswith("/notesSlide")]
+            leaving += [part for part in notes if any(id(link.target_part) in gone for link in _links(part))]
+        going = {id(self.part.rels[rid]) for rid in rids}  # the links that go away with the slides
+        going |= {id(link) for part in leaving for link in _links(part)}
+        targets = {id(part) for part in leaving}
+        for link in self.part.package.iter_rels():
+            if not link.is_external and id(link.target_part) in targets and id(link) not in going:
                 raise _Stop(SLIDE_IN_USE)
 
     def _reordered(self):
@@ -367,7 +408,8 @@ class _Editor:
         return self.order != self.original or self.slides != self.original
 
     def _gone(self):
-        return [slide for slide in self.slides if slide not in self.order]
+        kept = {id(slide) for slide in self.order}
+        return [slide for slide in self.slides if id(slide) not in kept]
 
     def commit(self):
         for slide in self.slides:
@@ -381,10 +423,16 @@ class _Editor:
 
     def undo(self):
         """Put everything back that commit() or a step that added a slide changed."""
-        self.list[:] = [slide.entry for slide in self.original]
+        if self.listed:
+            self.list[:] = [slide.entry for slide in self.original]
+        else:
+            for found in self.root.findall(_P + "sldIdLst"):
+                self.root.remove(found)
         for slide in self.original:
             slide.live[:] = slide.before
-            slide.entry.set(_RID, self.part.relate_to(slide.part, slide.kind))
+            link = self.part.rels.get(slide.rid)
+            if link is None or link.is_external or link.target_part is not slide.part:
+                slide.entry.set(_RID, self.part.relate_to(slide.part, slide.kind))
         kept = self.rids | {slide.entry.get(_RID) for slide in self.original}
         for rid in set(self.part.rels) - kept:
             self.part.drop_rel(rid)
@@ -393,8 +441,8 @@ class _Editor:
 
 
 def _links(part):
-    """Type and target of every link from this part to another part of the file."""
-    return [(link.reltype, link.target_part) for link in part.rels.values() if not link.is_external]
+    """Every link from this part to another part of the file."""
+    return [link for link in part.rels.values() if not link.is_external]
 
 
 def _text(text, may_be_empty=False):
