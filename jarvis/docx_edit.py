@@ -21,9 +21,12 @@ Only plain text is edited. A target is refused when the edit would touch a field
 text box, a picture, a note or comment mark, a bookmark or a section end. A paragraph that holds text of
 another kind (an equation, a field code, the position of a picture) or hidden text is no target at all; that
 text still counts when a name has to be unique. Nor is one with a field in the code of another field: that is
-refused as "nested_field". set_cell also refuses a row with a merged cell; the other steps edit the text of a
-merged cell like any other. A document that holds something this editor does not model, see _check(),
-_hidden_styles() and _Paragraph, is refused as a whole before the first step.
+refused as "nested_field". A paragraph whose end mark does not show (a style separator, a hidden mark, a mark
+in a field code) stands on one line with the next one: the text of the line counts too when a name has to be
+unique, and when more than one of its paragraphs shows something, none of them is a target. set_cell also
+refuses a row with a merged cell; the other steps edit the text of a merged cell like any other. A document that
+holds something this editor does not model, see _check(), _hidden_styles(), _Paragraph and _Editor, is refused
+as a whole before the first step.
 
 apply_steps() never raises. The steps run on a copy of the body, and the result is put in place in one go at
 the end, so a refusal, EDIT_FAILED included, leaves the document as it was. After success the body element is
@@ -135,6 +138,11 @@ _PICTURE_TEXT = (
 _HOLDERS = _PICTURES | _w("r hyperlink sdt sdtContent customXml smartTag fldSimple dir bdo")
 _RUNS = (_W + "r", _M + "r")
 _NOT_HIDDEN = ("0", "false", "off")  # values that switch w:vanish off
+_TABLE = ("table",)  # stands for the default table style; no style id is a tuple
+_SHOWS_NOTHING = _w("bookmarkStart bookmarkEnd commentRangeStart commentRangeEnd permStart permEnd")
+_APART = _w("tbl tc txbxContent")  # no line goes on into one of these or out of it
+# The readings of a paragraph: the highest level of text in it (see _visit), and with the code of fields or not.
+_WAYS = ((2, True), (0, False), (0, True), (1, False), (1, True))
 
 
 @dataclass(frozen=True)
@@ -181,9 +189,11 @@ def _vanish(holder):
 
 
 def _hidden_styles(document):
-    """Style id -> True when the style hides text, by its own w:vanish or the nearest one along w:basedOn. None
-    stands for the default paragraph style. A chain that is circular or leads nowhere stops the document."""
-    hides = {None: False}
+    """Style id -> True when the style hides text, by its own w:vanish or the nearest one along w:basedOn; a table
+    style also when it or a base hides the text of some cells. None stands for the default paragraph style, _TABLE
+    for the default table style. A chain that is circular or leads nowhere stops the document, and so do document
+    defaults and a default character style that hide text."""
+    hides = {None: False, _TABLE: False}
     try:
         root = document.part.part_related_by(_STYLES).element  # document.styles would add a missing part
     except KeyError:  # the document has no styles
@@ -198,16 +208,22 @@ def _hidden_styles(document):
             if name in chain or name not in styles:
                 raise _Stop(BAD_DOCUMENT)
             chain[name] = _vanish(styles[name])
+            if styles[name].get(_W + "type") == "table":
+                parts = [styles[name], *styles[name].findall(_W + "tblStylePr")]
+                chain[name] = any(_vanish(part) for part in parts) or None
             base = styles[name].find(_W + "basedOn")
             name = None if base is None else base.get(_W + "val", "")
         hidden = hides[name]
         for link in reversed(chain):
             hides[link] = hidden = hidden if chain[link] is None else chain[link]
-    hides[None] = any(
-        hides[name]
+    defaults = {
+        style.get(_W + "type")
         for name, style in styles.items()
-        if style.get(_W + "type") == "paragraph" and style.get(_W + "default", "0") not in _NOT_HIDDEN
-    )
+        if hides[name] and style.get(_W + "default", "0") not in _NOT_HIDDEN
+    }
+    if "character" in defaults or any(_vanish(part) for part in root.iter(_W + "rPrDefault")):
+        raise _Stop(TARGET_NOT_PLAIN)
+    hides[None], hides[_TABLE] = "paragraph" in defaults, "table" in defaults
     return hides
 
 
@@ -230,7 +246,10 @@ class _Paragraph:
     a field. Where they differ the paragraph is no target. readings are all texts the user may see: with and
     without the equations, and with and without the text in the code of a field. Alternatives
     that hold text, an equation or a part of a field have no one reading, also when the other one is empty or
-    missing: they stop the document."""
+    missing: they stop the document.
+
+    line holds the paragraphs that stand on one line with this one, itself included: all but the last of them have
+    an end mark that does not show (joins)."""
 
     def __init__(self, node, parent, plain, depth, styles):
         self.node = node
@@ -238,6 +257,7 @@ class _Paragraph:
         self.plain = plain  # stands in the body or a cell, not in a content control or text box
         self.depth = depth
         self.styles = styles
+        self.line = [self]
         self.read()
 
     def read(self):
@@ -250,17 +270,21 @@ class _Paragraph:
         self._length = 0
         self._words = self._field_marks = 0  # how many were read so far
         self._pictures = 0  # how many are open; see _PICTURE_TEXT
+        self.shows = False  # something in it may be seen
         for child in self.node:
             self._visit(child, None, 0, self.plain, 0)
-        self.text = self._reading(2, True)
-        self.bare = self._reading(0, False)
-        self.readings = {self.text, *(self._reading(most, code) for most in (0, 1) for code in (False, True))}
+        self.ways = [self._reading(*way) for way in _WAYS]
+        self.text, self.bare = self.ways[:2]
+        self.readings = set(self.ways)
+        properties = self.node.find(_W + "pPr")  # its w:rPr is the format of the end mark
+        self.joins = "c" in self.open or self._hides(self.node if properties is None else properties) > 0
 
     def _reading(self, most, code):
         return "".join(text for text, level, in_code in self._parts if level <= most and (code or not in_code))
 
     def _hides(self, run):
-        """The level of the text in this run. Its own w:vanish wins; two styles that hide undo each other."""
+        """The level of the text in this run, or of the end mark for w:pPr. Its own w:vanish wins; two styles that
+        hide undo each other."""
         own = _vanish(run)
         if own is not None:
             return 2 if own else 0
@@ -272,6 +296,7 @@ class _Paragraph:
         self.pieces.append(_Piece(self._length, self._length + len(text), node, run, link))
         self._parts.append((text, level, "c" in self.open))
         self._length += len(text)
+        self.shows |= bool(text) and level < 2
 
     def _visit(self, node, run, link, plain, level):
         """level: 0 the user sees the text, 1 may see it (an equation), 2 does not (hidden text, a position)."""
@@ -303,6 +328,7 @@ class _Paragraph:
             link = self.links
         else:
             self.marks.append(self._length)
+            self.shows |= level < 2 and tag not in _SHOWS_NOTHING
             plain = False
             if tag == _W + "fldChar":
                 self._field_marks += 1
@@ -324,7 +350,7 @@ class _Paragraph:
         """Stops when this paragraph is no target at all."""
         if self.nested:
             raise _Stop(NESTED_FIELD)
-        if self.text != self.bare:
+        if self.text != self.bare or sum(entry.shows for entry in self.line) > 1:
             raise _Stop(TARGET_NOT_PLAIN)
 
     def only_text(self):
@@ -401,6 +427,7 @@ class _Editor:
         self.tables = []
         self.styles = styles
         self._fields = ""
+        self._last = None  # the paragraph before this place, when a line may go on from it
         self._collect(body, True, False, False)
 
     def _collect(self, node, plain, in_table, in_paragraph):
@@ -411,19 +438,45 @@ class _Editor:
         for child in node:
             if alternate:  # only one of them is shown, so each starts from the same fields
                 self._fields = fields
+                self._no_line_goes_on()
             if child.tag == _W + "p":
-                paragraph = _Paragraph(child, node, plain, "" if in_paragraph else self._fields, self.styles)
+                paragraph = _Paragraph(child, node, plain, self._fields, self.styles)
                 self.paragraphs.append(paragraph)
-                if not in_paragraph:
-                    self._fields = paragraph.open
+                if self._last is not None and self._last.joins:
+                    paragraph.line = self._last.line
+                    paragraph.line.append(paragraph)
+                self._fields, self._last = "", None  # a text box in it has fields and lines of its own
                 self._collect(child, False, in_table, True)
+                self._fields, self._last = paragraph.open, paragraph
             else:
                 table = child.tag == _W + "tbl"
+                if table:
+                    self._check_table_style(child)
                 if table and not in_table and not in_paragraph:
                     self.tables.append(child)
+                self._set_apart(child)
                 self._collect(child, plain, in_table or table, in_paragraph)
+                self._set_apart(child)
             ends.add(self._fields)
-        if alternate and len(ends) > 1:
+        if alternate:
+            self._no_line_goes_on()
+            if len(ends) > 1:
+                raise _Stop(TARGET_NOT_PLAIN)
+
+    def _check_table_style(self, table):
+        """The style may hide the text of some cells only, so a table with such a style stops the document."""
+        style = table.find(f"{_W}tblPr/{_W}tblStyle")
+        if self.styles.get(_TABLE if style is None else style.get(_W + "val", ""), self.styles[_TABLE]):
+            raise _Stop(TARGET_NOT_PLAIN)
+
+    def _set_apart(self, node):
+        """Ends the line where a table, cell or text box starts or ends; only the code of a field goes on."""
+        if node.tag in _APART and self._last is not None and "c" not in self._last.open:
+            self._last = None
+
+    def _no_line_goes_on(self):
+        """Stops the document when a line goes on into one of several alternatives or out of it."""
+        if self._last is not None and self._last.joins:
             raise _Stop(TARGET_NOT_PLAIN)
 
     def _copy(self, node):
@@ -434,12 +487,25 @@ class _Editor:
         twin.tail = None
         return twin
 
+    def _over_marks(self, holds):
+        """In how many lines only the joined text of several paragraphs holds what is looked for. holds() answers
+        for some readings."""
+        lines = [entry.line for entry in self.paragraphs if len(entry.line) > 1 and entry.line[0] is entry]
+        return sum(
+            holds(["".join(texts) for texts in zip(*(entry.ways for entry in line), strict=True)])
+            and not any(holds(entry.readings) for entry in line)
+            for line in lines
+        )
+
     def _named(self, text):
         found = [index for index, entry in enumerate(self.paragraphs) if text in entry.readings]
-        if not found:
+        joined = self._over_marks(lambda readings: text in readings)
+        if not found and not joined:
             raise _Stop(TARGET_MISSING)
-        if len(found) > 1:
+        if len(found) + joined > 1:
             raise _Stop(TARGET_NOT_UNIQUE)
+        if joined:
+            raise _Stop(TARGET_NOT_PLAIN)
         self.paragraphs[found[0]].check()
         return found[0]
 
@@ -455,8 +521,11 @@ class _Editor:
                     raise _Stop(TARGET_NOT_UNIQUE)
                 found = (paragraph, at)
                 at = paragraph.text.find(find, at + 1)  # overlapping places count too
-        if not found:
+        joined = self._over_marks(lambda readings: any(find in reading for reading in readings))
+        if not found and not joined:
             raise _Stop(TARGET_MISSING)
+        if joined:
+            raise _Stop(TARGET_NOT_UNIQUE if found or joined > 1 else TARGET_NOT_PLAIN)
         paragraph, start = found
         paragraph.check()
         end = start + len(find)
@@ -478,7 +547,7 @@ class _Editor:
         index = self._named(step["after"])
         named = self.paragraphs[index]
         properties = named.node.find(_W + "pPr")
-        if not named.plain or named.open:
+        if not named.plain or named.open or named.joins:  # behind such a mark the new text would join its line
             raise _Stop(TARGET_NOT_PLAIN)
         if properties is not None and properties.find(_W + "sectPr") is not None:  # would open the next section
             raise _Stop(TARGET_NOT_PLAIN)
@@ -493,8 +562,11 @@ class _Editor:
                 run.append(self._copy(style))
         node.append(run)
         _write_run(run, step["text"])
+        new = _Paragraph(node, named.parent, True, "", self.styles)
+        if new.joins or new.text != new.bare:  # a style hides the new text or its end mark
+            raise _Stop(TARGET_NOT_PLAIN)
         named.parent.insert(list(named.parent).index(named.node) + 1, node)
-        self.paragraphs.insert(index + 1, _Paragraph(node, named.parent, True, "", self.styles))
+        self.paragraphs.insert(index + 1, new)
 
     def delete_paragraph(self, step):
         index = self._named(step["paragraph"])
@@ -509,6 +581,7 @@ class _Editor:
             raise _Stop(PARAGRAPH_NEEDED)
         named.parent.remove(named.node)
         del self.paragraphs[index]
+        named.line.remove(named)  # by identity: _Paragraph has no __eq__
 
     def set_cell(self, step):
         if step["table"] > len(self.tables):

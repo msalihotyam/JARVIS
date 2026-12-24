@@ -453,9 +453,10 @@ class DocumentTests(Case):
         self.edited(inner, replace("behind", "x"))
 
     def test_alternatives_that_leave_other_fields_open_refused(self):
-        begin, end = (f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>' for kind in ("begin", "end"))
+        begin, middle, end = (f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>' for kind in ("begin", "separate", "end"))
         only = f"<mc:AlternateContent><mc:Choice>{para(end)}</mc:Choice></mc:AlternateContent>"
-        self.not_modelled(para(begin) + either(para(end), "") + para("b"), para(begin) + only + para("b"))
+        for opened in (para(begin), para(begin, middle)):  # in the code of the field, in its result
+            self.not_modelled(opened + either(para(end), "") + para("b"), opened + only + para("b"))
 
     def test_element_cap(self):
         with mock.patch.object(docx_edit, "MAX_ELEMENTS", 6):
@@ -912,6 +913,10 @@ class PlaceTests(Case):
                 self.stopped(para("a") + f"<w:tbl>{before}{late}</w:tbl>")
         self.stopped(para("a") + f"<w:tbl><w:tblPr/>{row}<w:tblGrid/>{row}</w:tbl>")
 
+    def test_table_format_outside_a_table_refused(self):
+        for lost in ("<w:tblPr/>", "<w:tblGrid/>"):
+            self.stopped(para("a") + lost, para("a") + table([cell(para("b") + lost)]))
+
     def test_field_in_the_code_of_a_field_is_no_target(self):
         simple = f'<w:fldSimple w:instr="PAGE">{run("1")}</w:fldSimple>'
         begin, rest = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>', field(run("B")).split("</w:r>", 1)[1]
@@ -963,8 +968,16 @@ class PlaceTests(Case):
         for on in ("1", "true"):
             styles = style("Normal", HIDE, "paragraph", f' w:default="{on}"')
             self.refused("target_not_plain", para("a"), delete("a"), styles=styles)
-        styles = style("Normal", HIDE, "paragraph", ' w:default="0"') + style("C", HIDE, more=' w:default="1"')
+        styles = style("Normal", HIDE, "paragraph", ' w:default="0"') + style("C", HIDE)
         self.assertEqual(lines(self.edited(para("a"), replace("a", "b"), styles=styles)), ["b"])
+
+    def test_unknown_paragraph_style_counts_as_a_hiding_default_style(self):
+        styles = style("Normal", HIDE, "paragraph", ' w:default="1"') + style("Own", SHOW, "paragraph")
+        unknown = para("a", props='<w:pStyle w:val="Gone"/>')
+        for step in (delete("a"), replace("a", "b"), add("a", "b")):
+            self.refused("target_not_plain", unknown, step, styles=styles)
+        known = para("a", props='<w:pStyle w:val="Own"/>')
+        self.assertEqual(lines(self.edited(known, replace("a", "b"), styles=styles)), ["b"])
 
     def test_two_hiding_styles_count_with_and_without_the_text(self):
         styles = style("H", HIDE) + style("P", HIDE, "paragraph")
@@ -1017,6 +1030,182 @@ class PlaceTests(Case):
         )
         doc = self.edited(placed, replace("a", "b"), put(1, 1, 1, "d"), delete("Z"))
         self.assertEqual([line for line in lines(doc) if line], ["s", "b", "d"])
+
+
+MARK = "<w:rPr><w:vanish/><w:specVanish/></w:rPr>"  # the end mark Word writes for a style separator
+
+
+class LineTests(Case):
+    """Paragraphs that stand on one line because the end mark between them does not show."""
+
+    STYLES = (
+        style("H", HIDE)
+        + style("P", HIDE, "paragraph")
+        + style("PChild", '<w:basedOn w:val="P"/>', "paragraph")
+        + style("Shown", SHOW, "paragraph")
+    )
+    HIDDEN_MARKS = (
+        MARK,
+        HIDE,
+        '<w:rPr><w:rStyle w:val="H"/></w:rPr>',
+        '<w:pStyle w:val="P"/>',
+        '<w:pStyle w:val="PChild"/><w:rPr><w:b/></w:rPr>',
+    )
+
+    def head(self, mark=MARK, text="Head."):
+        """A paragraph with a hidden end mark; its text shows whatever its style says."""
+        return para(f"<w:r>{SHOW}<w:t>{text}</w:t></w:r>", props=mark)
+
+    def test_joined_name_is_not_unique(self):
+        for mark in self.HIDDEN_MARKS:
+            line = self.head(mark) + para("Body")
+            for step in (delete("Head.Body"), add("Head.Body", "x"), add("Head.Body", "x", "same")):
+                with self.subTest(mark=mark, op=step["op"]):
+                    self.refused("target_not_unique", line + para("Head.Body"), step, styles=self.STYLES)
+                    self.refused("target_not_unique", para("Head.Body") + line, step, styles=self.STYLES)
+                    self.refused("target_not_unique", line + line, step, styles=self.STYLES)
+                    self.refused("target_not_plain", line, step, styles=self.STYLES)
+            for find in ("Head.Body", ".B"):
+                self.refused("target_not_unique", line + para("Head.Body"), replace(find, "x"), styles=self.STYLES)
+                self.refused("target_not_plain", line, replace(find, "x"), styles=self.STYLES)
+
+    def test_no_paragraph_of_a_line_is_a_target(self):
+        for mark in self.HIDDEN_MARKS:
+            inner = self.head(mark) + para("Body") + para("Next")
+            for name in ("Head.", "Body"):
+                for step in (delete(name), replace(name, "x"), add(name, "x"), add(name, "x", "same")):
+                    with self.subTest(mark=mark, name=name, op=step["op"]):
+                        self.refused("target_not_plain", inner, step, styles=self.STYLES)
+            doc = self.edited(para("a") + inner, delete("Next"), add("a", "b", "same"), styles=self.STYLES)
+            self.assertEqual(lines(doc), ["a", "b", "Head.", "Body"])
+
+    def test_mark_hidden_by_the_default_paragraph_style(self):
+        styles = style("Normal", HIDE, "paragraph", ' w:default="1"') + style("Shown", SHOW, "paragraph")
+        inner = self.head("") + para("Body", props='<w:pStyle w:val="Shown"/>')
+        self.refused("target_not_plain", inner, delete("Body"), styles=styles)
+        self.refused("target_not_plain", inner, delete("Head.Body"), styles=styles)
+        self.refused("target_not_plain", inner + self.head("", "a"), add("a", "x"), styles=styles)
+        plain = para("a", props='<w:pStyle w:val="Shown"/>')  # the new text itself would be hidden
+        self.refused("target_not_plain", plain, add("a", "x"), styles=styles)
+        self.assertEqual(lines(self.edited(plain, add("a", "x", "same"), styles=styles)), ["a", "x"])
+
+    def test_line_of_three_paragraphs(self):
+        inner = self.head(text="A") + self.head(text="B") + para("C")
+        for name in ("A", "B", "C", "ABC"):
+            self.refused("target_not_plain", inner, delete(name))
+        self.refused("target_not_unique", inner + para("ABC"), delete("ABC"))
+
+    def test_line_goes_through_a_content_control(self):
+        inside = f"<w:sdt><w:sdtContent>{para('Body')}</w:sdtContent></w:sdt>"
+        self.refused("target_not_unique", self.head() + inside + para("Head.Body"), delete("Head.Body"))
+        self.refused("target_not_plain", self.head() + inside, replace("Head.", "x"))
+        inside = f"<w:sdt><w:sdtContent>{self.head()}</w:sdtContent></w:sdt>"
+        self.refused("target_not_unique", inside + para("Body") + para("Head.Body"), delete("Head.Body"))
+        self.refused("target_not_plain", inside + para("Body"), delete("Body"))
+
+    def test_mark_in_the_code_of_a_field(self):
+        begin, code, separate, end = field().split("</w:r>")[:4]
+        begin, code, rest = begin + "</w:r>", code + "</w:r>", separate + "</w:r>" + end + "</w:r>"
+        inner = para("Up", begin, code) + para(rest, "on")
+        self.refused("target_not_unique", inner + para("Upon"), delete("Upon"))
+        self.refused("target_not_unique", para("Up", begin, code, rest, "on") + para("Upon"), delete("Upon"))
+        self.refused("target_not_unique", inner + para("Upon"), replace("Upon", "x"))
+        for name in ("Upon", "Up", "on"):
+            for step in (delete(name), replace(name, "x"), add(name, "x")):
+                with self.subTest(name=name, op=step["op"]):
+                    self.refused("target_not_plain", inner, step)
+        over = para("Up", begin, code) + table([cell(para("c"))]) + para(rest, "on")
+        self.refused("target_not_unique", over + para("Upcon"), delete("Upcon"))
+
+    def test_mark_in_the_code_of_a_field_in_a_text_box(self):
+        begin, code, separate, end = (part + "</w:r>" for part in field().split("</w:r>")[:4])
+        for middle in (para(code), para(field(run("7")), code)):
+            box = para("Up", begin, code) + middle + para(separate, end, "on")
+            anchor = para(f"<w:r><w:pict><w:txbxContent>{box}</w:txbxContent></w:pict></w:r>")
+            for step in (delete("Upon"), replace("Upon", "x"), add("Upon", "x")):
+                with self.subTest(op=step["op"]):
+                    self.refused("target_not_unique", anchor + para("Upon"), step)
+            self.edited(para(begin, separate) + anchor + para(end) + para("a"), replace("a", "x"))
+            self.refused("target_not_plain", para(begin, separate) + anchor + para("a", end), delete("a"))
+        apart = f"<w:r><w:pict><w:txbxContent>{para('Up') + para('on')}</w:txbxContent></w:pict></w:r>"
+        self.edited(para(begin) + para(apart) + para(separate, end) + para("Upon"), delete("Upon"))
+
+    def test_line_into_or_out_of_an_alternative_refused(self):
+        both = either(para("Body"), para("Body"))
+        self.refused("target_not_plain", self.head() + both, replace("FIRST", "x"))
+        for choice in (self.head(), para("x")):
+            self.refused("target_not_plain", either(choice, self.head()) + para("Body"), replace("FIRST", "x"))
+
+    def test_mark_that_joins_nothing_the_user_sees_stays_editable(self):
+        for mark in (MARK, HIDE):
+            hidden = para(run("secret", "<w:vanish/>"), props=mark)
+            for before in (para(props=mark), hidden, para('<w:bookmarkStart w:id="1"/>', props=mark)):
+                for step in (replace("Body", "x"), add("Body", "x"), delete("Body")):
+                    self.edited(before + para("Body") + para("Next"), step)
+            gone = hidden + para("Body") + para("Next")  # a deleted paragraph no longer counts on its line
+            doc = self.edited(gone, delete("Body"), add("Next", "secretBody"), delete("secretBody"))
+            self.assertEqual(lines(doc), ["secret", "Next"])
+            self.refused("target_not_plain", self.head(mark) + para(), add("Head.", "x"))
+        shown = '<w:rPr><w:vanish w:val="0"/></w:rPr>'
+        doc = self.edited(para("Head.", props=shown) + para("Body") + para("Head.Body"), delete("Head.Body"))
+        self.assertEqual(lines(doc), ["Head.", "Body"])
+
+    def test_line_ends_at_a_cell_and_a_table(self):
+        last = para("c", props=HIDE)
+        inner = table([cell(last), cell(para("d"))]) + para("e") + para("g")
+        doc = self.edited(inner, put(1, 1, 1, "x"), delete("e"), add("d", "f"))
+        self.assertEqual(lines(doc), ["x", "d", "f", "g"])
+        doc = self.edited(para("a", props=HIDE) + table([cell(para("c"))]) + para("ac"), replace("ac", "x"))
+        self.assertEqual(lines(doc), ["a", "c", "x"])
+
+
+class HiddenByTheDocumentTests(Case):
+    """Text can also be hidden by document defaults, the default character style and a table style."""
+
+    def tables(self, name="T"):
+        style_of = f'<w:tblPr><w:tblStyle w:val="{name}"/></w:tblPr>' if name else "<w:tblPr/>"
+        return f"<w:tbl>{style_of}<w:tr>{cell(para('c'))}</w:tr></w:tbl>" + para("a")
+
+    def test_document_defaults_and_default_character_style_that_hide_refused(self):
+        for styles in (
+            f"<w:docDefaults><w:rPrDefault>{HIDE}</w:rPrDefault></w:docDefaults>",
+            style("C", HIDE, more=' w:default="1"'),
+            style("H", HIDE) + style("C", '<w:basedOn w:val="H"/>', more=' w:default="true"'),
+        ):
+            for step in (put(1, 1, 1, "x"), replace("a", "x"), delete("a"), add("a", "x")):
+                with self.subTest(styles=styles, op=step["op"]):
+                    self.refused("target_not_plain", self.tables(""), step, styles=styles)
+
+    def test_table_style_that_hides_refused(self):
+        part = f'<w:tblStylePr w:type="firstRow">{HIDE}</w:tblStylePr>'
+        base = '<w:basedOn w:val="B"/>'
+        for name, styles in (
+            ("T", style("T", HIDE, "table")),
+            ("T", style("T", part, "table")),
+            ("T", style("T", base, "table") + style("B", HIDE, "table")),
+            ("T", style("T", base + SHOW, "table") + style("B", part, "table")),
+            ("", style("T", HIDE, "table", ' w:default="1"')),
+            ("Gone", style("T", HIDE, "table", ' w:default="1"')),
+        ):
+            for step in (put(1, 1, 1, "x"), replace("c", "x"), delete("a")):
+                with self.subTest(name=name, styles=styles, op=step["op"]):
+                    self.refused("target_not_plain", self.tables(name), step, styles=styles)
+                    outer = table([cell(self.tables(name))])
+                    self.refused("target_not_plain", outer, step, styles=styles)
+
+    def test_styles_that_hide_nothing_here_stay_editable(self):
+        plain = "<w:docDefaults><w:rPrDefault><w:rPr><w:b/></w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults>"
+        styles = (
+            plain
+            + style("C", "<w:rPr><w:b/></w:rPr>", more=' w:default="1"')
+            + style("Normal", "", "paragraph", ' w:default="1"')
+            + style("TableNormal", "<w:tblPr/>", "table", ' w:default="1"')
+            + style("T", '<w:basedOn w:val="TableNormal"/><w:tblStylePr w:type="firstRow"/>', "table")
+            + style("Unused", HIDE, "table")
+        )
+        for name in ("", "T", "Gone"):
+            doc = self.edited(self.tables(name), put(1, 1, 1, "x"), replace("a", "b"), styles=styles)
+            self.assertEqual(lines(doc), ["x", "b"])
 
 
 class NothingHalfDoneTests(Case):
