@@ -16,6 +16,14 @@ links included), every embedded object (the workbook behind a chart included),
 macros, signatures and encryption. Field codes and mail-merge settings inside
 the document text are NOT judged here, nor are links inside an SVG part or
 the markup of a VML drawing (.vml).
+
+``check_for_reading(raw, name)`` is for a caller that only takes the text out
+and never edits, writes or follows anything. It allows two things more: a
+hyperlink to a web or mail address, and the .xlsx workbook that hangs on a
+chart. It judges a link by its relationship alone: the markup could still use
+the id of a link in another place, so its caller must not fetch any target.
+The workbook is unpacked from the outer archive to be measured and is never
+opened itself, so nothing is said about what is inside.
 """
 from __future__ import annotations
 
@@ -25,8 +33,9 @@ import string
 import struct
 import zlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
+from urllib.parse import unquote
 from xml.parsers import expat
 
 MAX_INPUT = 32 * 1024 * 1024
@@ -81,12 +90,40 @@ _EMBEDDED_ENDS = ("/package", "/control")
 # control characters are dropped by such readers, escapes are decoded.
 _AWAY = re.compile(r"//|[^!-~]|.*(?:[\x00-\x1f\x7f:\\]|%(?:2[fF]|3[aA]|5[cC]))", re.S)
 
+# What only a reader is allowed. The types are compared whole, the way Office writes them.
+_LINK_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+_BOOK_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package"
+_CHART = _OOXML + "drawingml.chart+xml"
+_BOOK = _OOXML + "spreadsheetml.sheet"
+_BOOK_NAME = re.compile(r"(?:word|ppt)/embeddings/[^/]+\.xlsx", re.I)
+# A host or mailbox must follow; no control character or backslash anywhere.
+_WEB = re.compile(r"(?:https?://|mailto:)[^\x00-\x20\x7f-\xa0\\/?#][^\x00-\x1f\x7f-\x9f\\]*", re.I | re.A)
+
 
 @dataclass(frozen=True)
 class Refused:
     """Why the file must not be opened: a closed word, then maybe ``:detail``."""
 
     reason: str
+
+
+@dataclass(frozen=True)
+class Readable:
+    """The file may be read; it has ``links`` web or mail targets and ``charts`` chart parts."""
+
+    kind: str
+    links: int
+    charts: int
+
+
+@dataclass
+class _Let:
+    """What a reader is let through, gathered while the parts are judged."""
+
+    links: int = 0
+    charts: int = 0
+    books: set[str] = field(default_factory=set)  # members, in lower case
+    hung: list[tuple[str, str]] = field(default_factory=list)  # (part, target) of each package relationship
 
 
 class _No(Exception):
@@ -105,8 +142,22 @@ class _Member(NamedTuple):
 
 def check(raw: object, name: object) -> str | Refused:
     """``"docx"`` or ``"pptx"`` when the bytes may be opened, else ``Refused``."""
+    return _answer(raw, name, None)
+
+
+def check_for_reading(raw: object, name: object) -> Readable | Refused:
+    """``check`` for a caller that only reads: web links and chart workbooks pass and are counted.
+
+    The answer holds no target, because a link can carry a token.
+    """
+    let = _Let()
+    kind = _answer(raw, name, let)
+    return kind if isinstance(kind, Refused) else Readable(kind, let.links, let.charts)
+
+
+def _answer(raw: object, name: object, let: _Let | None) -> str | Refused:
     try:
-        return _check(raw, name)
+        return _check(raw, name, let)
     except _No as no:
         return Refused(str(no))
     except (struct.error, zlib.error):
@@ -117,7 +168,7 @@ def check(raw: object, name: object) -> str | Refused:
         return Refused("not_office:error")
 
 
-def _check(raw: object, name: object) -> str:
+def _check(raw: object, name: object, let: _Let | None) -> str:
     if type(raw) is not bytes:
         raise _No("bad_input:data")
     if len(raw) > MAX_INPUT:
@@ -132,8 +183,12 @@ def _check(raw: object, name: object) -> str:
 
     members = _members(raw)
     starts = _starts(raw, members)
+    if let is not None:
+        let.books = {m.name.casefold() for m in members if _BOOK_NAME.fullmatch(m.name)}
+    books = let.books if let is not None else set()
     for member in members:
-        _screen("/" + member.name)
+        book = member.name.casefold() in books
+        _screen("/" + (posixpath.basename(member.name) if book else member.name))
     manifest = next((m for m in members if m.name == _TYPES), None)
     if manifest is None:
         raise _No("not_office:types")
@@ -148,11 +203,15 @@ def _check(raw: object, name: object) -> str:
         kind_of = _type_of(member.name, types)
         used[member.name] = kind_of
         data = _inflate(raw, member, starts)
+        lower = member.name.casefold()
+        if lower in books:  # measured by _inflate; neither opened nor parsed
+            if kind_of != _BOOK or not data.startswith(_ZIP):
+                raise _No("embedded")
+            continue
         if data.startswith((_OLE, _ZIP)):
             raise _No("embedded")
-        lower = member.name.casefold()
         if lower.endswith(".rels"):
-            targets = _relationships(data, left)
+            targets = _relationships(data, left, let, _owner(lower))
             if member.name == _ROOT_RELS:
                 mains = targets
         elif lower.endswith(".xml") or kind_of.partition(";")[0].rstrip().endswith("xml"):
@@ -165,7 +224,29 @@ def _check(raw: object, name: object) -> str:
         raise _No("not_office:main")
     if used[main] != _MAIN[kind]:
         raise _No("wrong_kind")
+    if let is not None:
+        _books_hang_on_charts(let, {part.casefold(): kind_of for part, kind_of in used.items()})
     return kind
+
+
+def _books_hang_on_charts(let: _Let, used: dict[str, str]) -> None:
+    """Refuse a package that is not a chart's workbook, and a workbook no chart names."""
+    let.charts = sum(kind_of == _CHART for kind_of in used.values())
+    named: set[str] = set()
+    for part, target in let.hung:
+        if used.get(part) != _CHART:
+            raise _No("embedded")
+        named.add(posixpath.normpath(posixpath.join("/", posixpath.dirname(part), target))[1:].casefold())
+    if named != let.books:
+        raise _No("embedded")
+
+
+def _owner(rels: str) -> str:
+    """The part a ``_rels/<part>.rels`` member speaks for; "" for the root or a stray one."""
+    folder, _, base = rels.rpartition("/")
+    if folder.rpartition("/")[2] != "_rels":
+        return ""
+    return folder.removesuffix("_rels") + base.removesuffix(".rels")
 
 
 def _screen(text: str) -> None:
@@ -395,14 +476,23 @@ def _type_of(name: str, types: dict[str, str]) -> str:
     return found
 
 
-def _relationships(data: bytes, left: list[int]) -> list[str]:
+def _relationships(data: bytes, left: list[int], let: _Let | None = None, owner: str = "") -> list[str]:
     """Screen one .rels part; answer the targets that claim to be the main part."""
     mains: list[str] = []
     for _, row in _rows(data, "Relationships", left):
-        _screen(row["Type"])
         target = row["Target"].strip(" ")
+        if let is not None:
+            if (row["Type"], row["TargetMode"]) == (_LINK_REL, "External") and _WEB.fullmatch(row["Target"]):
+                let.links += 1
+                continue
+            if (row["Type"], row["TargetMode"]) == (_BOOK_REL, "Internal"):  # judged when every part is known
+                let.hung.append((owner, target))
+                continue
+        _screen(row["Type"])
         if row["TargetMode"] != "Internal" or _AWAY.match(target):
             raise _No("external")
+        if let is not None and let.books and ".xlsx" in unquote(target).casefold():
+            raise _No("embedded")  # a workbook used as something else
         if _bare(row["Type"]) == _MAIN_REL:
             mains.append(target)
     return mains
