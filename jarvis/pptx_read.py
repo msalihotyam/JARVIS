@@ -3,12 +3,14 @@
 Pure: no library import, no file, no network, no log. The caller hands in the loaded presentation; used are
 only presentation.element, presentation.slides and, per slide, .element, .has_notes_slide and
 .notes_slide.element. Nothing is saved here and no text is changed, but the library does more than read:
-presentation.slides may rename slide parts or add an empty slide id list in memory. notes_slide is asked for
-only where one exists, because the library would else make one.
+presentation.slides may rename slide parts in memory. notes_slide is asked for only where one exists, because
+the library would else make one.
 
 The library takes the slides from the first p:sldIdLst right inside p:presentation and tells nobody of another
-one. A presentation with a slide id at any other place is refused, so that no slide is lost without a word, and
-so is one whose presentation part holds an entity the parser left unresolved: slide ids may be in it.
+one. So that no slide is lost without a word, the presentation part must hold exactly one sldIdLst, of whatever
+namespace: that one, with every sldId in it. Any other presentation is refused, also one without a list. Only
+what stands in a p:extLst under names of another namespace is let be: the sections of PowerPoint name slides
+there again. An entity the parser left unresolved is refused anywhere in that part: slide ids may be in it.
 
 Every line has its own number and label in front, and text from the file never starts a line:
   slide 1: Title                       "slide 2, no title" without one; "slide 3 (hidden): ..." when hidden
@@ -498,36 +500,51 @@ class _Lines:
         return number + 1
 
 
-def _count(root, count, tags=()):
-    """The number of elements read so far with all of root added, and the elements in root with these tags and
-    the entities the parser left in it."""
-    found = []
-    for node in root.iter():
+def _count(root, count):
+    """The number of elements read so far with all of root added."""
+    for _ in root.iter():
         count += 1
         if count > MAX_ELEMENTS:
             raise _Stop(TOO_LARGE)
-        if node.tag in tags or _entity(node.tag):
-            found.append(node)
-    return count, found
+    return count
 
 
 def _page(element, tag, titles, count):
     """The slide or notes page as a _Page, and the number of elements read so far."""
     if element.tag != _P + tag:
         raise _Stop(BAD_PRESENTATION)
-    count, _ = _count(element, count)
+    count = _count(element, count)
     return _Page(element, titles), count
 
 
+def _slide_names(root):
+    """Every sldIdLst and sldId of the presentation part in the order of the file, of whatever namespace; those
+    of another namespace than p: only outside p:extLst (see the top). Refuses an entity at any place."""
+    found = []
+    left = [(root, False)]  # an element and whether it stands in a p:extLst
+    while left:
+        node, aside = left.pop()
+        if _entity(node.tag):
+            raise _Stop(BAD_PRESENTATION)
+        if _passed(node.tag):
+            continue
+        space, _, name = node.tag.rpartition("}")
+        if name in ("sldIdLst", "sldId") and (not aside or space + "}" == _P):
+            found.append(node)
+        aside = aside or node.tag == _P + "extLst"
+        left.extend([(child, aside) for child in _inside(node)][::-1])
+    return found
+
+
 def _slide_ids(root):
-    """How many slides the presentation part names. Refuses it when one of them stands where the library does
-    not look (see the top), when an entity may hide one, or when there are too many."""
+    """How many slides the presentation part names. Refuses it when it does not hold the one list the library
+    reads with all slide ids in it (see the top), or when there are too many."""
     if root.tag != _P + "presentation":
         raise _Stop(BAD_PRESENTATION)
-    _, found = _count(root, 0, _tags(_P, "sldIdLst sldId"))
+    _count(root, 0)
     lists = [part for part in _inside(root) if part.tag == _P + "sldIdLst"]
     ids = [slide for part in lists for slide in _inside(part) if not _passed(slide.tag)]
-    if len(lists) > 1 or found != lists + ids or any(_entity(node.tag) for node in found):
+    if len(lists) != 1 or any(slide.tag != _P + "sldId" for slide in ids) or _slide_names(root) != lists + ids:
         raise _Stop(BAD_PRESENTATION)
     if len(ids) > MAX_SLIDES:
         raise _Stop(TOO_MANY_SLIDES)

@@ -16,6 +16,8 @@ from jarvis.pptx_read import Listed, Refused, list_slides
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+STRICT = "http://purl.oclc.org/ooxml/presentationml/main"
+SECTIONS = "http://schemas.microsoft.com/office/powerpoint/2010/main"
 CHART = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 SPACES = f'xmlns:a="{A}" xmlns:p="{P}" xmlns:mc="{MC}"'
 LEFT = "skipped: text in an unexpected place"
@@ -302,6 +304,54 @@ class RefusedTests(Base):
             with self.subTest(name=name):
                 whole = SimpleNamespace(element=presentation(inner), slides=[Slide(title("T"))] * given)
                 self.refused(whole, "bad_input:presentation")
+
+    def test_slide_ids_of_another_namespace_refused(self):
+        """The library does not see them. given is what it finds beside them."""
+        one = ids(1)
+        for space in (STRICT, SECTIONS, "urn:x", ""):
+            whole, one_id = (f'<{tag} xmlns="{space}"/>' for tag in ("sldIdLst", "sldId"))
+            filled = f'<sldIdLst xmlns="{space}"><sldId id="1"/><sldId id="2"/></sldIdLst>'
+            choice = f"<mc:AlternateContent><mc:Choice>{filled}</mc:Choice></mc:AlternateContent>"
+            extension = "<{0}extLst{1}><p:ext>{2}</p:ext></{0}extLst>".format
+            cases = {
+                "the only list": (filled, 0),
+                "the only list and empty": (whole, 0),
+                "before the list": (filled + one, 1),
+                "behind the list": (one + filled, 1),
+                "empty behind the list": (one + whole, 1),
+                "beside an empty list": (ids(0) + filled, 0),
+                "in an alternative": (one + choice, 1),
+                "among the custom shows": (f"{one}<p:custShowLst>{filled}</p:custShowLst>", 1),
+                "around the list": (f'<x:sldIdLst xmlns:x="urn:y">{one}</x:sldIdLst>', 0),
+                "list in the list": (f"<p:sldIdLst>{filled}</p:sldIdLst>", 0),
+                "list in a slide id": (f"<p:sldIdLst><p:sldId>{filled}</p:sldId></p:sldIdLst>", 1),
+                "id in the list": (f"<p:sldIdLst><p:sldId/>{one_id}</p:sldIdLst>", 1),
+                "id in the list and counted as a slide": (f"<p:sldIdLst><p:sldId/>{one_id}</p:sldIdLst>", 2),
+                "id in a slide id": (f"<p:sldIdLst><p:sldId>{one_id}</p:sldId></p:sldIdLst>", 1),
+                "id without a list": (one + one_id, 1),
+                "in an extension list of another namespace": (one + extension("", ' xmlns="urn:x"', filled), 1),
+                "behind an extension list": (one + extension("p:", "", "") + filled, 1),
+            }
+            for name, (inner, given) in cases.items():
+                with self.subTest(name=name, space=space):
+                    deck = SimpleNamespace(element=presentation(inner), slides=[Slide(title("T"))] * given)
+                    self.refused(deck, "bad_input:presentation")
+
+    def test_presentation_without_a_slide_id_list_refused_before_the_slides_are_asked_for(self):
+        class Whole:
+            asked = 0
+
+            @property
+            def slides(self):
+                self.asked += 1
+                return ()
+
+        whole = Whole()
+        for inner in ("", "<!--c--><p:sldSz/>", "<p:extLst><p:ext/></p:extLst>"):
+            with self.subTest(inner=inner):
+                whole.element = presentation(inner)
+                self.refused(whole, "bad_input:presentation")
+        self.assertEqual(whole.asked, 0)
 
     def test_entity_anywhere_in_the_presentation_part_refused(self):
         """What an entity the parser left stands for is unknown: a slide id or a whole list may be in it. The mark
@@ -806,21 +856,33 @@ class TextTests(Base):
 
     def test_shape_without_text_and_empty_presentation(self):
         self.assertEqual(self.lines(Slide(f"<p:sp>{named('Sp')}</p:sp>")), ["slide 1, no title"])
-        for inner in ("", ids(0), "<!--c--><p:sldSz/>"):
+        for inner in (ids(0), "<!--c--><p:sldIdLst><!--c--></p:sldIdLst><p:sldSz/>"):
             self.assertEqual(list_slides(SimpleNamespace(element=presentation(inner), slides=())), Listed(0, ""))
 
     def test_other_parts_that_name_slides_are_no_second_slide_list(self):
         """Sections and custom shows, as PowerPoint writes them, name slides that p:sldIdLst has."""
-        section = "http://schemas.microsoft.com/office/powerpoint/2010/main"
         inner = (
             '<p:sldMasterIdLst><p:sldMasterId id="1"/></p:sldMasterIdLst><!--c--><p:sldIdLst><!--c-->'
             '<p:sldId id="256"><p:extLst/></p:sldId></p:sldIdLst><p:sldSz/><p:notesSz/><p:custShowLst>'
             '<p:custShow name="S" id="0"><p:sldLst><p:sld/></p:sldLst></p:custShow></p:custShowLst>'
-            f'<mc:AlternateContent/><p:extLst><p:ext><s:sectionLst xmlns:s="{section}"><s:section name="A">'
+            f'<mc:AlternateContent/><p:extLst><p:ext><s:sectionLst xmlns:s="{SECTIONS}"><s:section name="A">'
             '<s:sldIdLst><s:sldId id="256"/></s:sldIdLst></s:section></s:sectionLst></p:ext></p:extLst>'
         )
         got = list_slides(SimpleNamespace(element=presentation(inner), slides=[Slide(title("T"))]))
         self.assertEqual(got, Listed(1, "slide 1: T"))
+
+    def test_sections_at_any_depth_of_an_extension_list_are_no_second_slide_list(self):
+        named_again = f'<s:x xmlns:s="{SECTIONS}"><s:sldIdLst><s:sldId id="256"/></s:sldIdLst><s:sldId/></s:x>'
+        extension = f"<p:extLst><p:ext><p:extLst/>{named_again}</p:ext></p:extLst>"
+        for inner in (
+            ids(1) + extension,
+            extension + ids(1),
+            f"<p:sldIdLst><p:sldId>{extension}</p:sldId></p:sldIdLst>",
+            f"{ids(1)}<p:extLst><p:ext><mc:AlternateContent>{extension}</mc:AlternateContent></p:ext></p:extLst>",
+        ):
+            with self.subTest(inner=inner):
+                got = list_slides(SimpleNamespace(element=presentation(inner), slides=[Slide(title("T"))]))
+                self.assertEqual(got, Listed(1, "slide 1: T"))
 
     def test_presentation_is_not_changed(self):
         slide = Slide(title("T"), table([cell(para("a|b"))]), picture())
@@ -1182,7 +1244,7 @@ class StaticTests(unittest.TestCase):
     def test_docstring_says_what_reading_may_change(self):
         text = " ".join(pptx_read.__doc__.split())
         self.assertNotIn("The presentation is not changed", text)
-        self.assertIn("presentation.slides may rename slide parts or add an empty slide id list in memory", text)
+        self.assertIn("presentation.slides may rename slide parts in memory", text)
 
     def test_only_pure_imports(self):
         tree = ast.parse(Path(pptx_read.__file__).read_text(encoding="utf-8"))

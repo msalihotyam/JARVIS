@@ -1,11 +1,11 @@
 {
   "version": 1,
   "classes": {
-    "tests.test_pptx_read.RefusedTests": 0.06,
+    "tests.test_pptx_read.RefusedTests": 0.07,
     "tests.test_pptx_read.SkippedTests": 0.01,
     "tests.test_pptx_read.ClosedTests": 0.2,
     "tests.test_pptx_read.FlagTests": 0.05,
-    "tests.test_pptx_read.TextTests": 0.02,
+    "tests.test_pptx_read.TextTests": 0.01,
     "tests.test_pptx_read.StaticTests": 0.01
   }
 }
