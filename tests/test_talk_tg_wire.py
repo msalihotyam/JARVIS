@@ -1,6 +1,8 @@
 """TGWIRE1C: talk_tg_wire builds the phone pieces only behind K24; fake client and fake store reader only."""
 import dataclasses
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -582,6 +584,7 @@ class PicturesTest(unittest.TestCase):
         split = key[:4] + "**" + key[4:9] + "**" + key[9:]
         escaped = "".join(f"\\u{ord(c):04x}" for c in key)
         sources = [BIG.replace("Kalem 7", split), BIG.replace("| Ad |", f"| {split} |"),
+                   BIG.replace("Kalem 7", "pass`word`: hunter2xyz"),  # short enough for a picture
                    CHART.replace("Ciro", escaped), CHART.replace('"a"', f'"{escaped}"'),
                    CHART.replace('"s"', f'"{escaped}"'),
                    CHART.replace('"title"', f'"range_label":"{escaped[:240]}","title"')]
@@ -638,6 +641,115 @@ class PicturesTest(unittest.TestCase):
         self.assertEqual(self.client.calls, ["Rapor\n\n[tablo: yukarıda, 2. resim]\n\n[grafik: yukarıda, 1. resim]"])
         self.assertEqual(list(self.folder.iterdir()), [])
         self.trip.assert_not_called()
+
+    def told(self, answer):
+        """What the phone gets for answer through step and the real renderer: (sent texts, number of pictures)."""
+        client = Uploads()
+        pics = self.pics(client=client, render=lambda block: tg_render.render(block, timeout_s=60.0))
+        got = talk_tg_out.step([reply(1, answer)], Log(), client, NOW, {"enabled": True, "chat_id": CHAT},
+                               redact=talk_redact.redact, pictures=pics)
+        self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
+        return client.calls, len(client.got)
+
+    def test_neg_a_table_with_a_cell_over_24_reaches_the_phone_as_its_whole_text(self):
+        cells = ("Ödeme 14 Ocak 2027 tarihine kadar bekliyor", "Bankadan IBAN'ı sor, tutar 12.450 TL, sonra 3. şubeyi ara")
+        body = "| İş | Not |\n| --- | --- |\n| " + " | ".join(cells) + " |"
+        head = BIG.replace("| Tutar |", "| Tutar (KDV ve kargo dahil) |")
+        for table in (body, head):
+            texts, photos = self.told("Özet:\n\n" + table)
+            self.assertEqual(photos, 0)
+            self.assertEqual("".join(texts), "Özet:\n\n" + table)
+        texts, photos = self.told(body + "\n\nara\n\n" + BIG + "\n\n" + CHART)  # the others stay pictures, well numbered
+        self.assertEqual(photos, 2)
+        self.assertEqual("".join(texts), body + "\n\nara\n\n[tablo: yukarıda, 2. resim]\n\n[grafik: yukarıda, 1. resim]")
+
+    def test_neg_a_table_its_picture_would_not_hold_whole_is_not_drawn(self):
+        link = "[fatura](https://ornek.test/f/12)"
+        for cell in ("x" * 25, "x" * 24 + "**y**", "a" * 20 + "`" + "b" * 5 + "`", "a b\t" * 6 + "z", "ş" * 25, "🟢" * 25,
+                     link, "![plan](https://ornek.test/p.png)", "kısa\u2028" + "x" * 25, "x" * 25 + "\u2029kısa"):
+            for old in ("Kalem 7 ", "Durum"):
+                self.assertIsNone(self.pics().draw(BIG.replace(old, cell + " ")), (old, cell))
+        self.assertEqual(self.blocks, [])
+
+    def test_a_table_its_picture_holds_whole_is_drawn(self):
+        for cell in ("x" * 24, "**" + "x" * 24 + "**", "`" + "x" * 24 + "`", "x" * 24 + "\u2028" + "y" * 24, "₺ → ✓ Şğıİ €", "",
+                     "x" * 24 + "\ufdd0" + "y" * 24):
+            self.assertEqual(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), PNG, cell)
+
+    def test_neg_a_table_with_a_character_the_font_lacks_is_not_drawn(self):
+        for cell in ("✅", "❌ iptal", "🔴", "日本", "█", "⚠️", "\u200b", "\xad", "\ufdfd"):
+            self.assertIsNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), ascii(cell))
+        texts, photos = self.told(BIG.replace("Kalem 7 ", "✅ "))
+        self.assertEqual((photos, "".join(texts).count("✅")), (0, 1))
+
+    def test_every_character_the_check_lets_through_has_a_glyph_no_wider_than_counted(self):
+        code = (
+            "import sys; from pathlib import Path; sys.path.insert(0, '.')\n"
+            "from PySide6.QtGui import QFont, QFontDatabase, QFontMetricsF, QGuiApplication\n"
+            "from jarvis import talk_tg_wire as w; from jarvis.face import tg_render\n"
+            "app = QGuiApplication([]); fonts = Path(tg_render.__file__).with_name('fonts')\n"
+            "for n in ('Inter-Regular.ttf', 'Inter-SemiBold.ttf'): QFontDatabase.addApplicationFont(str(fonts / n))\n"
+            "for weight in ('Normal', 'Medium', 'DemiBold'):\n"
+            "    font = QFont('Inter'); font.setPixelSize(24); font.setWeight(getattr(QFont.Weight, weight))\n"
+            "    head = weight == 'DemiBold'\n"
+            "    if head: font.setCapitalization(QFont.Capitalization.AllUppercase)\n"
+            "    have = QFontMetricsF(font)\n"
+            "    for c in map(chr, range(32, 0x3000)):\n"
+            "        if w._PIC_CHARS.fullmatch(c) and not (\n"
+            "                have.inFontUcs4(ord(c)) and have.horizontalAdvance(c) <= w._advance(c, head)):\n"
+            "            print(weight, hex(ord(c)))\n"
+            "print('done')\n")
+        got = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+                             cwd=Path(talk_tg_wire.__file__).parents[1], env={**os.environ, "QT_QPA_PLATFORM": "offscreen"})
+        self.assertEqual(got.stdout.split(), ["done"], got.stderr[-500:])
+
+    def test_neg_a_table_whose_own_stars_or_backslashes_the_parser_drops_is_not_drawn(self):
+        for cell in ("2*3*4=24", "5*x + 3*y", "(a)*(b)*(c)", "*.py,*.md", "__init__.py", "__init__", "\\\\srv\\dosya", "C:\\*.txt",
+                     "`f **b** c` 2**3**4"):
+            self.assertIsNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), cell)
+        for cell in ("**Toplam**:", "*not*", "(**x**)", "a_b_c", "5 * 3 * 2", "C:\\dir", "a\\|b", "`2*3*4`", "**1.250** TL"):
+            self.assertEqual(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), PNG, cell)
+
+    def test_an_ordinary_table_of_40_rows_stays_a_picture(self):
+        rows = ["| Tarih | Açıklama | Tutar |", "| --- | --- | --- |"]
+        rows += [f"| {n % 28 + 1:02}.03.2026 | elektrik faturası | 1.250,00 TL |" for n in range(40)]
+        texts, photos = self.told("\n".join(rows))
+        self.assertEqual((photos, texts), (1, ["[tablo: yukarıda, 1. resim]"]))
+
+    def test_neg_a_table_too_tall_for_the_picture_is_not_drawn(self):
+        def grid(cols, rows, cell):
+            line = "| " + " | ".join([cell] * cols) + " |"
+            return "\n".join(["| " + " | ".join(["a"] * cols) + " |", "| --- " * cols + "|"] + [line] * rows)
+        self.assertEqual(self.pics().draw(grid(3, 40, "x" * 12)), PNG)  # 40 rows of one line each
+        self.assertEqual(self.pics().draw(grid(8, 11, "W" * 24)), PNG)  # 112 + 11 * (52 + 5 * 30)
+        self.blocks.clear()
+        for cols, rows, cell in ((8, 12, "W" * 24), (8, 40, "bir iki üç dört beş altı"), (3, 40, "x\u2028y"),
+                                 (2, 40, "\ufdd1".join("abc")), (1, 5, "\r".join("x" * 80))):
+            self.assertIsNone(self.pics().draw(grid(cols, rows, cell)), (cols, rows))
+        self.assertEqual(self.blocks, [])
+        self.assertGreaterEqual(talk_tg_wire._pieces("abc", 0), 3)  # a very narrow column: the count still ends
+
+    def test_the_picture_is_never_taller_than_the_check_counts(self):
+        words = "| WWWWWWWW WWWWWWWW WWWWW | @%@%@%@%@%@%@%@%@%@%@%@% | ŞĞÜÖİÇŞĞÜÖİÇ |" + " bir iki üç dört |" * 5
+        table = "\n".join([words, "| --- " * 8 + "|"] + [words] * 9)
+        block = md_blocks.parse(table).blocks[0]
+        with mock.patch.object(talk_tg_wire, "PIC_HEIGHT", 0):
+            self.assertIs(talk_tg_wire._whole(block), False)
+        png = tg_render.render(block, timeout_s=60.0)
+        height = int.from_bytes(png[20:24], "big")
+        self.assertIs(talk_tg_wire._whole(block), True)
+        with mock.patch.object(talk_tg_wire, "PIC_HEIGHT", height - 1):
+            self.assertIs(talk_tg_wire._whole(block), False)
+
+    def test_the_table_numbers_are_the_renderers(self):
+        wire = talk_tg_wire
+        self.assertEqual((wire.PIC_LINE_CHARS, wire.PIC_WIDTH, wire.PIC_HEIGHT, wire.PIC_HEAD, wire.PIC_ROW, wire.PIC_LINE),
+                         (tg_render.ELIDE, tg_render.WIDTH, tg_render.MAX_HEIGHT, tg_render.HEAD, tg_render.ROW,
+                          tg_render.LINE))
+        for cell in ("a\r\nb", "a\rb", "a\nb", "a\u2028b", "a\u2029b", "a\ufdd0b", "a\ufdd1b", "a\x0bb", "a\x85b"):
+            self.assertEqual(wire._PIC_BREAK.split(cell), tg_render._lines(cell), ascii(cell))
+        one = tg_render.render(md_blocks.parse("| a |\n| --- |\n| b |").blocks[0], timeout_s=60.0)
+        self.assertEqual(int.from_bytes(one[20:24], "big"), wire.PIC_PAD * 2 + wire.PIC_HEAD + wire.PIC_ROW)
 
 
 if __name__ == "__main__":

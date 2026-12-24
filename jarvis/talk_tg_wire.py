@@ -32,6 +32,7 @@ thread from the service's job list, through the same gated send; it is never hel
 TGPHOTO1: Pictures is talk_tg_out's pictures port: a chart or large table drawn by the renderer it is
 given and sent with sendPhoto. No Telegram module imports the face package, so the service host has to make it (with
 md_blocks.parse and tg_render.render) and hand it to talk_tg_out.step and resend; nothing does that yet.
+TGPHOTO1FIX: the picture stands in for the table's text, so a table it would not show whole stays text.
 """
 from __future__ import annotations
 
@@ -59,6 +60,17 @@ QUEUE_NAME = "telegram_media.jsonl"
 MEDIA_TAKEN_NAME = "telegram_media_taken.txt"
 INTAKE_NAME = "telegram_intake.txt"
 KEYS = ("client", "tg_inbox", "delivery_log", "chat_id", "redact")
+# tg_render's table picture, in pixels; the tests hold these equal to the renderer's own numbers
+PIC_LINE_CHARS, PIC_WIDTH, PIC_HEIGHT, PIC_PAD, PIC_GAP = 24, 1080, 2400, 24, 24
+PIC_HEAD, PIC_ROW, PIC_LINE = 64, 52, 30
+_PIC_BREAK = re.compile("\r\n|[\n\r\u2028\u2029\ufdd0\ufdd1]")  # where the picture starts a new line in a cell
+# characters the picture's bundled font has; any other one is drawn as the same empty box
+_PIC_CHARS = re.compile("[ -~\xa0-\xac\xae-\u0148\u014a-\u017f\u0391-\u03a1\u03a3-\u03c9\u0400-\u045f\u2010-\u2027"
+                        "\u2030-\u203a\u20ac\u20ba\u2122\u2190-\u2199\u2212\u221e\u2248\u2260\u2264\u2265\u2605\u2606"
+                        "\u26a0\u2713\u2717]*")
+_PIC_NARROW = frozenset("abcdefghijklnopqrstuvxyzçğıöşü0123456789 .,:;'!|()/-")
+# a code span as it is, or bold and italic standing alone as words: only there is a star surely markup
+_PIC_MARKUP = re.compile(r"(`[^`|\n]*`)|(?<![^\s|(])(\*\*?)(?![\s*])([^*|\n]*)(?<!\s)\2(?=[).,:;!?]*(?:[\s|]|$))")
 _STORE_REASONS = ("not_windows", "read_error", "missing", "malformed")
 
 
@@ -744,6 +756,56 @@ def _shown(block):
     return "\n".join(rows) + "\n" + " ".join(str(part) for part in chart if part not in (None, ""))
 
 
+def _advance(char, head=False):
+    """At least as wide as the picture draws one of _PIC_CHARS (24 px font, a header in upper case; measured)."""
+    if char in _PIC_NARROW and not head:
+        return 18
+    return 26 if char < "\x80" else 34 if char < "\u0250" else 44
+
+
+def _pieces(line, room, head=False):
+    """How many lines at most the picture makes of one cell line: cut at a blank, or anywhere in a longer word."""
+    count = 1
+    while line:
+        size = used = 0
+        for char in line:
+            used += _advance(char, head)
+            if used > room:
+                break
+            size += 1
+        if size == len(line):
+            break
+        blank = line.rfind(" ", 1, size + 1)
+        line = line[max(size, 1):] if blank < 0 else line[blank + 1:]
+        count += 1
+    return count
+
+
+def _kept(source, block):
+    """True when the parser dropped no star, underscore or backslash of a table but clear markup: 2*3*4 is not 234."""
+    left = _PIC_MARKUP.sub(lambda m: m[1] or m[3], source.replace("\\|", "|"))
+    shown = "".join(inline.text for row in (block.header, *block.rows) for cell in row for inline in cell)
+    return all(left.count(mark) == shown.count(mark) for mark in "*_\\")
+
+
+def _whole(block):
+    """True when the picture of a table surely holds all its text; False on any doubt."""
+    room = int((PIC_WIDTH - PIC_PAD * 2) / len(block.header) - PIC_GAP)
+    height = PIC_PAD * 2 + PIC_HEAD + PIC_ROW * len(block.rows)
+    for number, row in enumerate((block.header, *block.rows)):
+        tallest = 1
+        for cell in row:
+            if any(inline.href and inline.href != inline.text for inline in cell):
+                return False  # the picture shows a link's words, not its address
+            text = "".join(inline.text for inline in cell).replace("\t", " ").replace("\x9c", " ")
+            lines = _PIC_BREAK.split(text)
+            if max(map(len, lines)) > PIC_LINE_CHARS or not all(map(_PIC_CHARS.fullmatch, lines)):
+                return False  # cut with an ellipsis, or an empty box in place of a character
+            tallest = max(tallest, sum(_pieces(line, room, number == 0) for line in lines))
+        height += PIC_LINE * (tallest - 1)
+    return height <= PIC_HEIGHT  # a taller table loses the last lines of its cells
+
+
 class Pictures:
     """talk_tg_out's pictures port (TGPHOTO1). folder must lie inside the client's store root: the picture is a
     file there only while it is uploaded. parse and render are md_blocks.parse and tg_render.render, redact is the
@@ -755,7 +817,7 @@ class Pictures:
         self._parse, self._render, self._jobs = parse, render, jobs
 
     def draw(self, source):
-        """PNG bytes of the one chart or table in source, or None."""
+        """PNG bytes of the one chart or table in source, or None; a table only when its picture holds all its text."""
         try:
             return self._draw(source)
         except Exception:  # noqa: BLE001 - no exception text: it could carry the reply
@@ -769,6 +831,8 @@ class Pictures:
             return None
         # dropped markup and JSON escapes can join a secret the filter did not see in the source
         if self._redact(_shown(doc.blocks[0])).flagged is not False:
+            return None
+        if doc.blocks[0].kind == "table" and not (_kept(source, doc.blocks[0]) and _whole(doc.blocks[0])):
             return None
         got = self._render(doc.blocks[0])
         return got if type(got) is bytes and len(got) <= telegram_client.UPLOAD_CAPS["sendPhoto"] else None
