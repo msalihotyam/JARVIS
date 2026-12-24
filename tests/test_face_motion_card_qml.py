@@ -55,6 +55,23 @@ PLAIN = HARNESS.replace(b"property bool reducedMotion: false", b"")   # a window
 CARD = {"cardId": "c1", "title": "Klas\u00f6r\u00fc temizle", "body": "Eski yedekler silinecek.", "classLabel": "Plan",
         "waiting": True, "leftLabel": "04:59", "canDecide": True, "lockNote": "", "basisAvailable": True,
         "resultLabel": ""}
+# Real turns: two rows of the conversation, each with its own notice.
+TURNS = HARNESS.replace(b"    HoloCard { x: 20; y: 520 }", b"""
+    property var rows: []
+    Column {
+        Repeater { model: win.rows; SalihTurn { required property var modelData; width: 700; entryId: modelData } }
+        Repeater { model: win.rows; JarvisTurn { required property var modelData; width: 700; entryId: "j" + modelData } }
+    }""")
+CHIPS_ONLY = HARNESS.replace(b"    HoloCard { x: 20; y: 520 }", b"")        # every other picture needs space_4
+# What a listener sees, and what a second caller gets, in the moment the helper turns active.
+WATCHED = HARNESS.replace(b"Arrive { objectName: \"loose\"; once: win.probeKey }", b"""
+    property var seen: []
+    Item { id: box }
+    Arrive {
+        objectName: "loose"; target: box; once: win.probeKey
+        onRunningChanged: if (running) win.seen = win.seen.concat([win.keys(), String(win.claimFirst(win.probeKey))])
+    }""")
+SECRET = {"kind": "secret", "strong": "Kod", "text": "Tek sefer", "mono": "S3CRET-77", "tail": "sakla"}
 DECIDED = dict(CARD, waiting=False, canDecide=False, leftLabel="", resultLabel="Onayland\u0131")
 NOTICE = {"kind": "error", "strong": "Ses yok.", "text": "Mikrofon bulunamad\u0131.", "actionLabel": "Yeniden dene",
           "actionId": "retry"}
@@ -70,10 +87,12 @@ class Face(QObject):
 
     tokensChanged = Signal()
     holoViewChanged = Signal()
+    noticesChanged = Signal()
 
     def __init__(self, values: dict) -> None:
         super().__init__()
         self.values, self.view, self.calls = values, None, []
+        self.by_entry: dict = {}
 
     def put(self, **changes) -> None:
         self.values = {**self.values, **changes}
@@ -85,6 +104,7 @@ class Face(QObject):
 
     tokens = Property("QVariantMap", lambda self: self.values, notify=tokensChanged)
     holoView = Property("QVariant", lambda self: self.view, notify=holoViewChanged)
+    notices = Property("QVariantMap", lambda self: self.by_entry, notify=noticesChanged)
     phoneReady = Property(bool, lambda self: True, constant=True)
 
     @Slot(str, str)
@@ -114,8 +134,9 @@ class Face(QObject):
 
 
 class MotionCard(unittest.TestCase):
-    def open(self, source: bytes = HARNESS, **changes) -> None:
-        self.face = Face({**tokens.as_qml_dict(), **changes})
+    def open(self, source: bytes = HARNESS, without: str = "", **changes) -> None:
+        values = {**tokens.as_qml_dict(), **changes}
+        self.face = Face({name: value for name, value in values.items() if name != without})
         self.engine = engine = QQmlApplicationEngine()
         warnings: list = []
         engine.warnings.connect(lambda found: warnings.extend(w.toString() for w in found))
@@ -324,6 +345,72 @@ class MotionCard(unittest.TestCase):
         self.put(notice=NOTICE)                                               # seen before: replaced back, no motion
         self.put(notice={"kind": "info", "strong": "Kay\u0131t", "text": "tamam", "actionId": "open"})
         self.assertEqual(set(), self.running())
+
+    # -- PK3MOTCARD1 -----------------------------------------------------------------------------------------
+    def notices(self) -> list:
+        """Whether each notice on the screen moves, from the first row to the last."""
+        bars = [i for i in self.items() if i.objectName() == "noticeBar"]
+        return [self.ran(next(c for c in bar.children() if c.objectName() == "noticeArrive")) for bar in bars]
+
+    def test_f1_second_notice_with_the_same_words_moves_too(self) -> None:
+        self.slow(TURNS)
+        self.face.by_entry = dict.fromkeys(("e1", "e2", "je1", "je2"), SECRET)
+        self.put(rows=["e1"])
+        self.assertEqual([True, True], self.notices())                        # one in each kind of turn
+        self.put(rows=["e1", "e2"])                                        # the model rebuilds every row
+        self.assertEqual([False, True, False, True], self.notices())
+        self.assertEqual(4, len(self.keys()))
+
+    def test_neg_f1_rebuilt_notice_of_an_entry_stands_still_and_keeps_no_secret(self) -> None:
+        self.slow(TURNS)
+        self.face.by_entry = dict.fromkeys(("e1", "e2", "je1", "je2"), SECRET)
+        for want in (True, False, False):
+            self.put(rows=["e1", "e2"])
+            self.assertEqual([want] * 4, self.notices())
+            self.put(rows=[])
+        self.assertNotIn("S3CRET-77", self.js("keys()"))
+
+    def test_neg_f1_entry_id_alone_makes_no_key(self) -> None:
+        self.slow(TURNS)
+        self.face.by_entry = dict.fromkeys(("e1", "je1"), {"kind": "info", "strong": "", "text": ""})
+        self.put(rows=["e1"])
+        self.assertEqual([False, False], self.notices())
+        self.assertEqual([], self.keys())
+
+    def test_f2_record_replaced_half_way_starts_again(self) -> None:
+        self.slow()
+        self.put(notice=NOTICE)
+        helper = self.find("noticeArrive")
+        self.until(lambda: 0.2 < helper.property("progress") < 1, "a part of the first arrival")
+        self.put(notice=dict(NOTICE, text="b"))
+        self.assertEqual({"noticeArrive"}, self.running())
+        self.assertEqual(0, helper.property("progress"))                      # no frame has passed since
+        opacity, _scale, _x, y = self.picture("noticeBar")
+        self.assertAlmostEqual(2 / 3, opacity)
+        self.assertEqual(self.face.values["space_8"], y)
+        self.until(lambda: not self.running(), "the end")
+        self.at_rest()
+
+    def test_neg_f2_record_replaced_half_way_by_a_seen_one_stands_whole(self) -> None:
+        self.slow()
+        self.put(notice=NOTICE)
+        self.put(notice=dict(NOTICE, text="b"))
+        self.half("noticeArrive")
+        self.put(notice=NOTICE)
+        self.at_rest()
+
+    def test_f6_chip_arrives_without_the_space_4_token(self) -> None:
+        self.open(CHIPS_ONLY, without="space_4", motion_medium=SLOW, motion_out=SLOW)
+        self.assertNotIn("space_4", self.face.values)
+        self.put(chips=[CHIP])
+        self.assertEqual({"chipArrive"}, self.running())
+        self.assertEqual(0, self.find("chipArrive").property("dy"))
+        self.assertEqual(0, self.picture("attachChip")[3])                    # a warning fails the test at its end
+
+    def test_f7_key_is_held_when_the_helper_first_turns_active(self) -> None:
+        self.slow(WATCHED)
+        self.win.setProperty("probeKey", "x")
+        self.assertEqual("x|false", self.js("seen.join('|')"))                # held, and a second caller is refused
 
     # -- nothing waits ---------------------------------------------------------------------------------------
     def test_approve_click_in_the_first_frame_reaches_the_service(self) -> None:

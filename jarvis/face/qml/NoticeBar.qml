@@ -8,6 +8,7 @@ Rectangle {
     id: bar
     objectName: "noticeBar"
     property var notice
+    property string entryId: ""                 // the turn that shows it, "" outside a turn; never drawn
     readonly property var t: face.tokens
     readonly property var n: notice && typeof notice === "object" ? notice : ({})
     readonly property string kind: n.kind === "error" || n.kind === "secret" ? n.kind : "info"
@@ -33,11 +34,12 @@ Rectangle {
     Accessible.role: isError ? Accessible.AlertMessage : Accessible.StaticText
     Accessible.name: [strong, body, mono, tail].filter(function (s) { return s !== "" }).join(" ")
 
-    // MOTIONCARD1: a notice has no id, so its words are the key. `mono` can be a secret: it is never kept.
+    // MOTIONCARD1: a notice has no id, so its words are the key, after the id of its turn: the same words in another
+    // turn are another arrival. `mono` can be a secret: it is never kept.
     // Read from the record alone: a key put together from the properties above is half old when a notice is replaced.
     function arrivalKey(m) {
         var words = [str(m.strong), str(m.text), m.kind === "secret" ? str(m.tail) : "", str(m.actionId)].join("|")
-        return words !== "|||" ? "notice:" + str(m.kind) + "|" + words : ""
+        return words !== "|||" ? "notice:" + (entryId !== "" ? JSON.stringify(entryId) : "") + str(m.kind) + "|" + words : ""
     }
     Arrive {
         objectName: "noticeArrive"

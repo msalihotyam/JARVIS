@@ -53,7 +53,7 @@ Item {
         y: panel.height + turn.tk.space_12
         width: turn.width
         active: turn.notice !== undefined       // no notice, no NoticeBar object at all
-        sourceComponent: NoticeBar { notice: turn.notice }
+        sourceComponent: NoticeBar { notice: turn.notice; entryId: turn.entryId }
     }
 
     Column {

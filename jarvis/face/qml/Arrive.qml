@@ -123,7 +123,10 @@ QtObject {
     onProgressChanged: draw(start.map((a, i) => a + (end[i] - a) * progress))
     onStillChanged: if (still) settle()
     onTargetChanged: settle()
-    onOnceChanged: arriveOnce()                        // while the item is made it has no window: see below
+    onOnceChanged: {                                   // while the item is made it has no window: see below
+        settle()                                       // another record: the arrival of the old one is over
+        arriveOnce()
+    }
     Component.onCompleted: arriveOnce()
     Component.onDestruction: settle()
 }

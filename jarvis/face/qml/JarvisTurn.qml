@@ -160,6 +160,7 @@ Item {
                 active: turn.notice !== undefined
                 sourceComponent: NoticeBar {
                     notice: turn.notice
+                    entryId: turn.entryId
                     color: isError ? t.color_danger_bg || t.color_danger_surface : t.color_surface1
                     radius: isError && t.radius_16 ? t.radius_16 : t.radius_button
                     border.color: isError ? t.color_danger || t.color_danger_line : t.color_line2
