@@ -21,7 +21,9 @@ in a content control. A line that starts with "!" or "[" is always written here:
 are indented and table cells are JSON strings, so document text cannot pass for a line of its own. A square
 bracket without a backslash is always written here too (LEGEND, the first line, says so; in a table cell that
 holds for the decoded JSON string), so document text cannot pass for a mark either.
-What is not listed as text is named: in its place in square brackets and with its count at the top.
+What is not listed as text is named: in its place in square brackets and with its count at the top. Between two
+rows of a table that is an indented line of its own, between two cells an entry of its own. Of text with a reading
+above it (w:ruby) the text is listed and the reading is what is named.
 """
 
 import json
@@ -65,6 +67,7 @@ _TRACKED = _w("ins del moveFrom moveTo rPrChange pPrChange sectPrChange tblPrCha
 _COMMENTS = _w("commentRangeStart commentReference")
 _MARGINS = _w("headerReference footerReference")
 _MERGED = _w("gridSpan vMerge")
+_OLD_CELL = _w("tcPrChange")  # holds the properties a cell had before a tracked change
 # carries no text of its own; what matters in it (tracked changes, comments, headers) is counted by _survey
 _SILENT = _w("pPr rPr tblPr tblPrEx tblGrid trPr tcPr sectPr sdtPr sdtEndPr customXmlPr smartTagPr fldData "
              "bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd "
@@ -79,7 +82,7 @@ _NOTES = {_W + "footnoteReference": "footnote", _W + "endnoteReference": "endnot
           **dict.fromkeys(_FORMULAS, "formula")}
 _DRAWN = {_PICTURE: "picture", _IMAGE: "picture", **dict.fromkeys(_CHARTS, "chart"), _W + "txbxContent": "text box"}
 # what the reader lists or names by its kind when it meets it, and all it knows: also what it only counts or passes over
-_LISTED = _w("p tbl tr tc r t delText drawing pict").union(_CHARS, _MARKED, _NOTES)
+_LISTED = _w("p tbl tr tc r t delText ruby drawing pict").union(_CHARS, _MARKED, _NOTES)
 _KNOWN = _LISTED.union(_DRAWN, _TRACKED, _COMMENTS, _MARGINS, _MERGED, _SILENT, _w("pStyle outlineLvl numPr ilvl numId"))
 # what makes a form more than bare comment marks: text, pictures, tables, notes; not the runs and paragraphs around them
 _SHOWN = _LISTED.union(_DRAWN) - _w("p r") - frozenset(_MARKED)
@@ -147,8 +150,11 @@ def _form(alternate):
                  for form in forms if _holds(form, content, anywhere)), None)
 
 
-def _everything(parent):
-    """Every element below parent in no special order; of an AlternateContent only the form _children takes."""
+def _everything(parent, closed=frozenset()):
+    """Every element below parent in no special order; of an AlternateContent only the form _children takes.
+
+    An element whose tag is in `closed` is given, what it holds is not.
+    """
     waiting = list(parent)
     while waiting:
         element = waiting.pop()
@@ -158,6 +164,8 @@ def _everything(parent):
                 continue
         else:
             yield element
+            if element.tag in closed:
+                continue
         waiting.extend(element)
 
 
@@ -196,7 +204,7 @@ class _Styles:
         self.default = None
         self.known = {}
         for style in root.findall(_W + "style"):
-            name = style.get(_W + "styleId")
+            name = style.get(_W + "styleId") or style  # without an id its own key: no other style can name it as parent
             title = (_value(style, _W + "name") or "")[:MAX_STYLE_NAME].lower()
             match = _HEADING.fullmatch(title)
             props = _prop(style, _W + "pPr")
@@ -310,6 +318,9 @@ class _Reader:
             return ""
         if tag in (_W + "drawing", _W + "pict"):
             return self.drawing(child)
+        if tag == _W + "ruby":
+            base = _prop(child, _W + "rubyBase")
+            return ("" if base is None else self.inline(base)) + self.skip("other content")  # the reading above it
         return self.skip(_NOTES.get(tag, "other content"))
 
     def text(self, element):
@@ -326,20 +337,20 @@ class _Reader:
         return "".join(self.skip(what) for what in found or ["drawing"])
 
     def table(self, element):
-        rows = []
-        for child in _children(element):
-            if child.tag == _W + "tr":
-                rows.append(child)
-            elif child.tag not in _SILENT:
-                self.skip("other content")
-        self.add(f"[{self.blocks}] table, {len(rows)} rows")
-        for number, row in enumerate(rows, 1):
+        parts = [child for child in _children(element) if child.tag not in _SILENT]
+        self.add(f"[{self.blocks}] table, {sum(part.tag == _W + 'tr' for part in parts)} rows")
+        number = 0
+        for row in parts:
+            if row.tag != _W + "tr":
+                self.add("  " + self.skip("other content"))
+                continue
+            number += 1
             cells = []
             for child in _children(row):
                 if child.tag == _W + "tc":
                     cells.append(self.cell(child))
                 elif child.tag not in _SILENT:
-                    self.skip("other content")
+                    cells.append(self.skip("other content"))
             props = _prop(row, _W + "trPr")
             words = {_MARKED[prop.tag] for prop in _children(() if props is None else props) if prop.tag in _MARKED}
             mark = "".join(f" ({word})" for word in sorted(words, reverse=True))
@@ -361,8 +372,9 @@ def _survey(body):
     """Counts of what can sit anywhere in what is read: (tracked changes, comments, headers and footers, merged cells).
 
     Comments are counted in every form, also in one that is not read: the reader lists nothing in their place.
+    Merge marks are counted as the cells are now, not as they were before a tracked change.
     """
-    tracked = margins = merged = 0
+    tracked = margins = 0
     comments = {element.get(_ID) for element in body.iter() if element.tag in _COMMENTS}
     for element in _everything(body):
         tag = element.tag
@@ -370,8 +382,7 @@ def _survey(body):
             tracked += 1
         elif tag in _MARGINS:
             margins += 1
-        elif tag in _MERGED:
-            merged += 1
+    merged = sum(element.tag in _MERGED for element in _everything(body, _OLD_CELL))
     return tracked, len(comments), margins, merged
 
 

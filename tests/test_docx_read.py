@@ -299,6 +299,30 @@ class NamedTests(Base):
                              (forms("<w:del/>", ""), "(deleted)")):
             self.assertEqual(self.lines(row.format(marks))[-1], f'  row 1 {words}: ["a"]')
 
+    def test_middle_reading_pass_needed(self):
+        for mark in ("<w:proofErr/>", "<w:bookmarkStart/>"):  # known but passed over; the text sits in an unknown element
+            inner = f"<w:p>{forms(mark, '<w:foo>' + run('TXT') + '</w:foo>')}</w:p>"
+            self.assertEqual(self.lines(inner), ["! skipped: other content 1", "[1] paragraph: [other content skipped]"])
+
+    def test_emoji_read_from_its_fallback(self):
+        emoji = forms('<x:symEx x:font="Segoe UI Emoji" x:char="1F60A"/>', "<w:t>\U0001f60a</w:t>")
+        self.assertEqual(self.lines(f"<w:p>{run('a ')}<w:r>{emoji}</w:r></w:p>"), ["[1] paragraph: a \U0001f60a"])
+
+    def test_ruby_base_text_kept(self):
+        ruby = "<w:ruby><w:rubyPr/><w:rt>{}</w:rt>{}</w:ruby>".format
+        base = "<w:rubyBase>{}</w:rubyBase>".format
+        gone = "<w:r><w:delText>old</w:delText></w:r>"
+        for inner, listed in (
+            (ruby(run("kan"), base(run("[K]"))), r"\[K\][other content skipped]"),
+            (ruby(run("kan"), base(run("K") + f"<w:del>{gone}</w:del>")), "K[deleted: old][other content skipped]"),
+            (ruby(run("kan"), forms(base(run("K")), "")), "K[other content skipped]"),
+            (forms(ruby(run("kan"), base(run("K"))), "<w:t>b</w:t>"), "K[other content skipped]"),
+            (ruby(run("kan"), ""), "[other content skipped]"),
+        ):
+            result = self.read(f"<w:p>{run('a')}<w:r>{inner}</w:r>{run('z')}</w:p>")
+            self.assertEqual(result.text.split("\n")[-1], f"[1] paragraph: a{listed}z", inner)
+            self.assertEqual(result.notes[-1], ("other content", 1), inner)
+
     def test_picture_with_fallback_counted_once(self):
         inner = ("<w:p><w:r><mc:AlternateContent><mc:Choice><w:drawing><pic:pic/></w:drawing></mc:Choice>"
                  "<mc:Fallback><w:pict><v:imagedata/></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>")
@@ -323,6 +347,37 @@ class NamedTests(Base):
         for inner in ("<w:tbl><w:new/></w:tbl>", "<w:tbl><w:tr><w:new/></w:tr></w:tbl>",
                       table([cell("<w:altChunk/>")])):
             self.assertEqual(self.read(inner).notes, (("other content", 1),), inner)
+
+    def test_unknown_element_between_rows_marked(self):
+        row = "<w:tr>{}</w:tr>".format
+        a, b = row(cell(para("a"))), row(cell(para("b")))
+        mark = "  [other content skipped]"
+        for rows, listed in (
+            (a + "<w:new/>" + b, ['  row 1: ["a"]', mark, '  row 2: ["b"]']),
+            ("<w:new/>" + a + b + "<w:new/>", [mark, '  row 1: ["a"]', '  row 2: ["b"]', mark]),
+            (a + forms("<x:new/>", "") + b, ['  row 1: ["a"]', mark, '  row 2: ["b"]']),
+            (a + "<w:bookmarkStart/><!-- c -->" + b, ['  row 1: ["a"]', '  row 2: ["b"]']),
+        ):
+            result = self.read(f"<w:tbl><w:tblPr/><w:tblGrid/>{rows}</w:tbl>")
+            lines = result.text.split("\n")
+            self.assertEqual(lines[lines.index("[1] table, 2 rows") + 1:], listed, rows)
+            self.assertEqual(result.notes, (("other content", listed.count(mark)),) if mark in listed else (), rows)
+
+    def test_unknown_element_between_cells_marked(self):
+        cells = [cell(para("a")), "<w:new/>", "<w:bookmarkEnd/>", cell(para("b"))]
+        self.assertEqual(self.lines(table(cells)), [
+            "! skipped: other content 1", "[1] table, 1 rows", '  row 1: ["a", "[other content skipped]", "b"]'])
+
+    def test_tracked_cell_change_not_counted_as_merge(self):
+        span = '<w:gridSpan w:val="2"/><w:vMerge/>'
+        old = f"<w:tcPrChange><w:tcPr>{span}</w:tcPr></w:tcPrChange>"
+        for props, notes in (
+            (old, (("tracked changes", 1),)),
+            (forms(old, ""), (("tracked changes", 1),)),
+            (span + old, (("tracked changes", 1), ("merged cell marks", 2))),
+            (old + span, (("tracked changes", 1), ("merged cell marks", 2))),
+        ):
+            self.assertEqual(self.read(table([cell(para("a"), props)])).notes, notes, props)
 
     def test_headers_and_merged_cells_named(self):
         inner = (table([cell(para("a"), '<w:gridSpan w:val="2"/>'), cell(para("b"), "<w:vMerge/>")])
@@ -355,6 +410,24 @@ class OrderTests(Base):
             (para("a", props='<w:outlineLvl w:val="x"/>'), "paragraph"),
         ):
             self.assertEqual(self.lines(inner), [f"[1] {kind}: a"], inner)
+
+    def test_style_without_id_is_no_parent(self):
+        numbered = "<w:pPr><w:numPr><w:numId w:val='4'/></w:numPr></w:pPr>"
+        body = '<w:style w:type="paragraph" w:styleId="Body"><w:name w:val="Body Text"/></w:style>'
+        based = '<w:basedOn w:val=""/></w:style>'
+        for nameless in ('<w:style w:type="paragraph"><w:name w:val="heading 1"/></w:style>',
+                         f'<w:style w:type="table"><w:name w:val="Grid"/>{numbered}</w:style>',
+                         f'<w:style w:type="paragraph" w:styleId=""><w:name w:val="heading 1"/>{numbered}</w:style>'):
+            for styles in (STYLES + nameless + body, body + nameless, nameless + body.replace("</w:style>", based)):
+                for style in ("Body", None, "missing"):
+                    result = list_docx(document(para("a", style), styles))
+                    self.assertEqual(result.text.split("\n")[1:], ["[1] paragraph: a"], (nameless, style))
+
+    def test_default_style_without_id_still_used(self):
+        nameless = '<w:style w:type="paragraph" w:default="1"><w:name w:val="heading 2"/></w:style>'
+        body = '<w:style w:type="paragraph" w:styleId="Body"><w:name w:val="Body Text"/></w:style>'
+        result = list_docx(document(para("a") + para("b", "Body"), nameless + body))
+        self.assertEqual(result.text.split("\n")[1:], ["[1] heading 2: a", "[2] paragraph: b"])
 
     def test_style_name_lowered_once_and_cut(self):
         seen = []
