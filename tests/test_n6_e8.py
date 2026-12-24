@@ -235,7 +235,9 @@ class N6E8ReportTests(unittest.TestCase):
         shipped = ROOT / "dev" / "n6" / "acceptance" / e8.SET_NAME
         pinned = (shipped.parent / e8.SUMS_NAME).read_text(encoding="ascii").split()[0]
         self.assertEqual(hashlib.sha256(shipped.read_bytes()).hexdigest(), pinned)
-        self.assertEqual(e8.load_set(shipped), (pinned, ()))
+        ids = tuple(json.loads(shipped.read_bytes())["slice_ids"])
+        self.assertEqual(len(ids), 40)
+        self.assertEqual(e8.load_set(shipped), (pinned, ids))
         _, text = e8.report([], shipped)
         self.assertIn(f"PINNED SHA256: {pinned}", text.splitlines())
 

@@ -53,9 +53,11 @@ import n6_judge_pack as pack  # noqa: E402
 from jarvis import n6_gate  # noqa: E402
 from jarvis.n6_gate import _read_obj, _Refused, _utc  # noqa: E402
 
-# The acceptance set Salih agreed (dev/n6/acceptance): its own SHA256SUMS can be rewritten with it,
-# this line cannot. A new set needs a new pin here. The M6 scenario file is pinned by pack.load_m6.
-SET_PINNED_SHA = "c40a789df21d92c1206e4e20b6d0a5be4de12c72db8ae2ee814d42b8a86a4e86"
+# The acceptance set (dev/n6/acceptance): its own SHA256SUMS can be rewritten with it, this line cannot.
+# Filled once by slice N6P3SET1 on 2026-12-24, by the orchestrator's rule and not by choice: every slice that N6 ran
+# itself, first run at or after 2026-12-23T09:30+03:00, with both its n6 and its conveyor KPI row at 2026-12-24
+# 14:52+03:00 (40 slices). A new set needs a new pin here. The M6 scenario file is pinned by pack.load_m6.
+SET_PINNED_SHA = "ecce3ea0215f1ed7da4813a64758b0c710d8c8f622217c003a9796349bbec572"
 PACKET_CAP = 1 << 20
 _BASE_FILES = {pack.e8.SET_NAME, pack.e8.SUMS_NAME, pack.KPI_NAME, pack.M6_NAME, pack.SCORE_NAME}
 INPUT_SETS = (_BASE_FILES | {pack.BASE_NAME, pack.BASE_NAME + ".sha256"}, _BASE_FILES | {pack.BASE_NAME + ".absent"})
