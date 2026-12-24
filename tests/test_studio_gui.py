@@ -4,10 +4,12 @@ Qt allows one application per process and the test process may hold one already,
 test that needs a real one runs a short script in its own Python process.
 """
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import types
 import unittest
@@ -44,8 +46,10 @@ def child(body, platform=None):
     return json.loads(done.stdout)
 
 
-def fake_qt(running=None, families=("Arial",), current=True, fail=None):
+def fake_qt(running=None, families=("Arial",), current=True, fail=None, folders=None):
     """A stand-in PySide6 whose QGuiApplication records how it was made."""
+    if folders is None:
+        folders = [str(Path(importlib.util.find_spec("PySide6").origin).parent / "plugins")]
 
     class App:
         made = []
@@ -61,6 +65,10 @@ def fake_qt(running=None, families=("Arial",), current=True, fail=None):
         @staticmethod
         def instance():
             return App.running
+
+        @staticmethod
+        def libraryPaths():
+            return folders
 
     App.running = App.__new__(App) if running == "gui" else running
     gui = types.ModuleType("PySide6.QtGui")
@@ -102,6 +110,24 @@ class RefusalTests(unittest.TestCase):
             self.assertEqual(studio_gui.ensure_app(), Refused(studio_gui.NO_PLATFORM))
         self.assertEqual(app.made, [])
 
+    def test_missing_windows_plugin_refused(self):
+        with tempfile.TemporaryDirectory() as empty, tempfile.TemporaryDirectory() as full:
+            plugin = Path(full, "platforms", "qwindows.dll")
+            plugin.parent.mkdir()
+            Path(empty, "platforms").mkdir()
+            Path(empty, "platforms", "qminimal.dll").touch()
+            for folders in ([], [empty], [empty, full]):  # full has no plugin yet
+                with self.subTest(len(folders)):
+                    app, qt = fake_qt(folders=folders)
+                    with qt, mock.patch.object(studio_gui.sys, "platform", "win32"):
+                        self.assertEqual(studio_gui.ensure_app(), Refused(studio_gui.NO_PLATFORM))
+                    self.assertEqual(app.made, [])
+            plugin.touch()
+            app, qt = fake_qt(folders=[empty, full])
+            with qt, mock.patch.object(studio_gui.sys, "platform", "win32"):
+                self.assertIs(type(studio_gui.ensure_app()), app)
+            self.assertEqual(len(app.made), 1)
+
     def test_no_font_after_creation_refused(self):
         app, qt = fake_qt(families=())
         with qt, mock.patch.object(studio_gui.sys, "platform", "win32"):
@@ -130,6 +156,14 @@ app = QtCore.QCoreApplication(["t"])
 out(ensure_app().reason)
 """)
         self.assertEqual(got, studio_gui.NOT_GUI_APP)
+
+    @unittest.skipUnless(sys.platform == "win32", "the Windows plugin")
+    def test_missing_plugin_does_not_end_the_process(self):
+        self.assertEqual(child(
+            "from PySide6.QtCore import QCoreApplication\n"
+            "QCoreApplication.setLibraryPaths([])\n"
+            "out(ensure_app().reason)"
+        ), studio_gui.NO_PLATFORM)
 
     def test_no_window_is_created(self):
         got = child("""

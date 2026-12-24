@@ -7,6 +7,7 @@ import io
 import pathlib
 import struct
 import sys
+import types
 import unittest
 import zlib
 from unittest import mock
@@ -357,6 +358,50 @@ class OwnWorkTests(unittest.TestCase):
         with mock.patch("PySide6.QtPdf.QPdfDocument", side_effect=AssertionError("started")):
             self.assertEqual(read_pdf(data), Refused(reason))
 
+    def test_refused_before_any_qtpdf_load(self):
+        """Nothing of QtPdf is touched for a refused file, whatever class it would be read with."""
+        import PySide6
+
+        class Untouched(types.ModuleType):
+            used: list[str] = []
+
+            def __getattr__(self, name):
+                self.used.append(name)
+                raise AssertionError(name)
+
+        view = Untouched("PySide6.QtPdf")
+        with mock.patch.dict(sys.modules, {"PySide6.QtPdf": view}), mock.patch.object(PySide6, "QtPdf", view):
+            for data, reason in ((nested_forms(8), "too_complex"), (pdf(show(b"One"))[:-30], "broken"),
+                                 (pdf(b"BI /W 1 /H 1 /F /LZW ID x EI"), "unsupported")):
+                with self.subTest(reason):
+                    self.assertEqual(read_pdf(data), Refused(reason))
+                    self.assertEqual(view.used, [])
+            read_pdf(pdf(show(b"One")))
+            self.assertEqual(view.used, ["QPdfDocument"])  # a file that passes the check is seen here
+
+    def test_filtered_image_work_is_counted(self):
+        text = b"BI /W 1 /H 1 /F /AHx ID " + b"0" * 160_000 + b"> EI "
+        packed = b"BI /W 1 /H 1 /F /Fl ID " + zlib.compress(b"0" * 160_000) + b" EI "
+        for image in (text, packed):
+            with self.subTest(image[:20]):
+                self.assertGreater(self.steps(pdf(image + show(b"One"))), 10_000)
+
+    def test_graphics_state_work_is_counted(self):
+        def data(content):
+            states = b"".join(b"/G%d<</LW 1>>" % i for i in range(500))
+            tile = stream(content, b"/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 9 9]/XStep 9/YStep 9"
+                                   b"/Resources<</ExtGState<<" + states + b">>>>")
+            return pdf(show(b"One"), resources=b"/Pattern<</P 6 0 R>>", extra=[tile])
+
+        self.assertGreater(self.steps(data(b"/G0 gs")), self.steps(data(b"/G0 xx")) + 900)
+
+    def test_words_of_a_pattern_are_counted(self):
+        def data(content):
+            tile = stream(content, b"/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 9 9]/XStep 9/YStep 9")
+            return pdf(show(b"One"), resources=b"/Pattern<</P 6 0 R>>", extra=[tile])
+
+        self.assertGreater(self.steps(data(b"S " * 5000 + b"Tj")), self.steps(data(b"S " * 5000 + b"xx")) + 4900)
+
     def steps(self, data):
         file = pdf_read._File(data)
         file.check()
@@ -577,6 +622,104 @@ class SilentLossTests(unittest.TestCase):
             with self.subTest(head):
                 data = self.with_form(b"BI " + head + b" ID " + b"x" * size + b" EI /X Do")
                 self.assertEqual(read_pdf(data).pages, ("DEEP",))
+
+    def filtered(self, filters, data, head=b"/W 1 /H 1"):
+        return self.with_form(show(b"One") + b" BI " + head + b" /F " + filters + b" ID " + data + b"EI /X Do")
+
+    def test_filtered_inline_image_page_read(self):
+        packed = zlib.compress(b"x")
+        hidden = zlib.compress(b" EI (NO) Tj " * 3, 0)  # stored, so the data has an EI of its own
+        self.assertIn(b" EI (NO) Tj ", hidden)
+        long = zlib.compress(b"".join(hashlib.sha256(b"%d" % i).digest() for i in range(99)))
+        self.assertGreater(len(long), 3 * pdf_read._FEED)
+        for name, filters, data in (
+            ("flate", b"/Fl", packed + b" "), ("long name", b"/FlateDecode", packed + b"\n"),
+            ("no blank", b"/Fl", packed), ("nothing", b"/Fl", zlib.compress(b"") + b" "),
+            ("EI in the data", b"/Fl", hidden + b" "), ("many pieces", b"/Fl", long + b" "),
+            ("list", b"[/Fl]", packed + b" "), ("two", b"[/A85 /Fl]", base64.a85encode(packed) + b"~> "),
+            ("two, flate first", b"[/Fl /AHx]", zlib.compress(b"00>") + b" "),
+            ("hex", b"/AHx", b"0 0\r\n> "), ("hex long name", b"/ASCIIHexDecode", b"fF0> "),
+            ("hex empty", b"/AHx", b"> "), ("85", b"/A85", b"z(EI~> "), ("85 long name", b"/ASCII85Decode", b"~> "),
+        ):
+            with self.subTest(name):
+                self.assertEqual(read_pdf(self.filtered(filters, data)).pages[0].split(), ["One", "DEEP"])
+        data = self.with_form(b"BI /Width 1 /Height 1 /Filter /Fl ID " + packed + b" EI /X Do")
+        self.assertEqual(read_pdf(data).pages, ("DEEP",))
+
+    def test_filtered_inline_image_that_is_not_checked(self):
+        packed = zlib.compress(b"x")
+        for name, filters, data in (
+            ("other filter", b"/DCT", packed), ("LZW", b"/LZW", packed), ("no name", b"3", packed),
+            ("empty list", b"[]", packed), ("list in a list", b"[[/Fl]]", packed), ("string", b"(Fl)", packed),
+            ("not flate", b"/Fl", b"x "), ("no data", b"/Fl", b""),
+            ("flate cut", b"/Fl", packed[:-6]), ("bad sum", b"/Fl", packed[:-1] + b"~"),
+            ("more after flate", b"/Fl", packed + b" x "), ("hex letter", b"/AHx", b"0g> "),
+            ("hex no end", b"/AHx", b"00 "), ("85 letter", b"/A85", b"v~> "), ("85 no end", b"/A85", b"zz> "),
+            ("parameters", b"/Fl /DP <</Predictor 1>>", packed),
+        ):
+            with self.subTest(name):
+                self.refused(self.filtered(filters, data))
+        self.refused(pdf(b"BI /W 1 /H 1 /F /Fl ID " + packed[:4]))
+
+    def test_filtered_inline_image_of_too_large_a_size(self):
+        """QtPdf loses the place in the data of an image whose declared size is over 4 GB."""
+        stored = zlib.compress(b" EI (NO) Tj ", 0) + b" "
+        self.refused(self.filtered(b"/Fl", stored, b"/W 60000 /H 60000 /BPC 8 /CS /RGB"), "too_complex")
+
+    def test_filtered_inline_image_that_unpacks_to_too_much(self):
+        data = self.filtered(b"/Fl", zlib.compress(b"x" * 90_000) + b" ")
+        self.assertIsInstance(read_pdf(data), PdfText)
+        with mock.patch.object(pdf_read, "MAX_DECODED", 50_000):
+            self.refused(data, "too_complex")
+
+    def test_graphics_state_font_text_reported(self):
+        """QtPdf does not use the font of a graphics state, so the text can be missing or another one."""
+        def page(content, state=b"/Font[3 0 R 12]", extra=(form(show(b"DEEP")),)):
+            return pdf(show(b"Name:") + b" " + content, extra=extra,
+                       resources=self.X + b"/ExtGState<</G<<" + state + b">>/N<</LW 1>>>>")
+
+        text = b" BT 72 600 Td (Salih) Tj ET"
+        own = b"/Resources<</ExtGState<</G<</Font[3 0 R 9]>>/N<</LW 1>>>>>>"
+        for name, data in (
+            ("page", page(b"/G gs" + text)), ("array", page(b"/G gs BT [(Salih)] TJ ET")),
+            ("another state after it", page(b"/G gs /N gs" + text)), ("form after it", page(b"/G gs /X Do")),
+            ("in a form", page(b"/X Do", b"/LW 1", (form(b"/G gs" + text, own),))),
+            ("state of the page in a form", page(b"/X Do", extra=(form(b"/G gs" + text, b"/Resources<<>>"),))),
+            ("in a pattern", self.tiled(b"/G gs" + text, entries=own)),
+        ):
+            with self.subTest(name):
+                self.refused(data)
+        for name, data in (
+            ("no text after it", page(b"/G gs 0 0 9 9 re f")), ("another state", page(b"/N gs")),
+            ("no font in it", page(b"/G gs", b"/Font 3")), ("not there", page(b"/Q gs")),
+            ("form without text", page(b"/G gs /X Do", extra=(form(b"0 0 9 9 re f"),))),
+            ("pattern without text", self.tiled(b"/G gs 0 0 9 9 re f", entries=own)),
+            ("pattern with another state", self.tiled(b"/N gs" + text, entries=b"/Resources<</ExtGState<</N<</LW 1>>>>>>")),
+        ):
+            with self.subTest(name):
+                self.assertEqual(read_pdf(data).pages, ("Name:",))
+        self.assertEqual(read_pdf(page(b"/G gs" + text, b"/Font 3")).pages[0].split(), ["Name:", "Salih"])
+        self.assertEqual(read_pdf(page(b"/N gs" + show(b"B").replace(b"700", b"600"))).pages[0].split(), ["Name:", "B"])
+
+    def test_draw_word_in_comment_not_counted(self):
+        """The image has a filter that is not checked, which is refused as soon as the pattern can show text."""
+        image = b"BI /W 1 /H 1 /F /DCT ID x% EI "
+        shows = b"BT /F1 9 Tf (Salih) Tj ET "
+        for name, content in (
+            ("comment", b"% /X Do BT /F1 9 Tf (a) Tj\n" + image), ("comment at the end", b"q % Tf Tj Do\r" + image),
+            ("name", b"/Do /Tf /Tj " + image),
+        ):
+            with self.subTest(name):
+                self.assertEqual(read_pdf(self.tiled(content)), PdfText(1, ("Name:",), ()))
+        for name, content in (
+            ("after a comment", b"% Do\n" + shows + image), ("after a carriage return", b"% Do\r" + shows + image),
+            ("after a string with a sign", b"/F1 9 Tf (%) Tj " + image),
+            ("after a sign in an image", image + shows), ("form", b"% Tf\n" + image + b"/X Do"),
+        ):
+            with self.subTest(name):
+                self.refused(self.tiled(content))
+        self.refused(self.tiled(b"(% " + shows + image), "broken")  # a string that is not closed
+        self.refused(self.tiled(b"/X Do " + image), "broken")  # a form that is not there
 
     def test_inline_image_with_entries_that_are_not_checked(self):
         for head in (b"/F /AHx", b"/Filter /Fl", b"/W 1", b"/Width 1", b"/L 1", b"/CS /I /BPC 8", b"/CS /G",

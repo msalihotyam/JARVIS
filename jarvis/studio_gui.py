@@ -9,6 +9,7 @@ No window is made, no environment variable is written here and no process is sta
 import sys
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 NOT_MAIN_THREAD = "gui_not_main_thread"
@@ -20,6 +21,7 @@ FAILED = "gui_failed"
 
 # the argument wins over an inherited QT_QPA_PLATFORM; "offscreen" would have no fonts
 _ARGV = ("jarvis", "-platform", "windows")
+_PLUGIN = "platforms/qwindows.dll"  # what Qt loads for it, in one of its library folders
 
 _app: Any = None  # keeps the application alive: Qt ends it when the last Python reference goes
 
@@ -42,6 +44,9 @@ def ensure_app() -> Any:
         app = QtGui.QGuiApplication.instance()
         if app is None:
             if sys.platform != "win32":  # Qt aborts the process on an unknown platform name
+                return Refused(NO_PLATFORM)
+            folders = QtGui.QGuiApplication.libraryPaths()
+            if not any((Path(folder) / _PLUGIN).is_file() for folder in folders):  # nor can it go on without this
                 return Refused(NO_PLATFORM)
             app = _app = QtGui.QGuiApplication(list(_ARGV))
         if not isinstance(app, QtGui.QGuiApplication):

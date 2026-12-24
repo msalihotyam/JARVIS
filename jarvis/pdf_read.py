@@ -35,7 +35,8 @@ user attaches the file himself, and the caller has its own time limit. Refused r
 - broken: the check found a missing or damaged piece, the page counts differ, QtPdf cannot open it, or
   QtPdf fails while reading;
 - unsupported: a piece uses a form that is not checked here (an LZW or RunLength stream, an inline image
-  with a filter or a palette, a name over MAX_NAME, a tiling pattern that shows text, for example), or
+  with a palette, decode parameters or a filter other than Flate, ASCII85 and ASCIIHex, a name over
+  MAX_NAME, a tiling pattern that shows text, text after a graphics state that sets a font, for example), or
   page content has a form that QtPdf reads only in part: an array that is not closed or has an array in
   it, or one of several content parts that ends inside a comment;
 - too_complex: over MAX_PAGE_WORK, MAX_WORK, MAX_PAGE_CHARS, MAX_STEPS, MAX_DECODED, MAX_DEPTH or
@@ -216,7 +217,7 @@ _CONTENT = re.compile(
     + rb"|(?P<array>[\[\]])|(?P<open>\()|<<|<(?P<hex>[^>]*)>?|(?P<word>" + _REGULAR + rb"+)", re.DOTALL)
 _NOTE = re.compile(rb"%[^\r\n]*")
 _SHOWS = (b"Tj", b"TJ", b"'", b'"')
-_DRAWS = re.compile(rb"(?<!" + _REGULAR + rb")(?:T[fjJ]|Do|['\"])" + _END)  # sets a font, shows text, draws a form
+_DRAWS = re.compile(rb"(?<!" + _REGULAR + rb")(?:T[fjJ]|Do|gs|['\"])" + _END)  # sets a font, shows text, draws a form
 _BLANKS = b"\x00\t\n\x0c\r "
 _LOOSE = re.compile(rb"[\x80\xff]")  # QtPdf ends a name or an operator of a page at these bytes
 _CODES = re.compile(rb"<<|<(?P<hex>[^>]*)>?")
@@ -225,8 +226,13 @@ _IMAGE_END = re.compile(rb"[\x00\t\n\x0c\r ]*EI" + _END)
 _IMAGE_KEYS = {
     b"W": b"W", b"Width": b"W", b"H": b"H", b"Height": b"H", b"BPC": b"BPC", b"BitsPerComponent": b"BPC",
     b"CS": b"CS", b"ColorSpace": b"CS", b"IM": b"IM", b"ImageMask": b"IM", b"D": b"D", b"Decode": b"D",
-    b"I": b"I", b"Interpolate": b"I",
+    b"I": b"I", b"Interpolate": b"I", b"F": b"F", b"Filter": b"F",
 }
+_PACKED_TEXT = {  # filters of an inline image whose data ends at a mark
+    b"AHx": re.compile(rb"[0-9A-Fa-f\t\n\r ]*>"), b"A85": re.compile(rb"[!-uz\t\n\r ]*~>"),
+}
+_PACKED_TEXT |= {b"ASCIIHexDecode": _PACKED_TEXT[b"AHx"], b"ASCII85Decode": _PACKED_TEXT[b"A85"]}
+_FEED = 1024  # bytes of an inline image that are unpacked at a time
 _COLOURS = {b"G": 1, b"DeviceGray": 1, b"RGB": 3, b"DeviceRGB": 3, b"CMYK": 4, b"DeviceCMYK": 4}
 
 
@@ -664,11 +670,13 @@ class _File:
         given = self.resource_cost(resources, page, depth)
         work, growth, fonts = len(body), given.growth, set(given.fonts)
         shows = chars = height = used = marks = at = 0
-        array = False
+        array = other = False  # other: a graphics state has set a font, and QtPdf shows text in another one
+        name = None
         while match := _CONTENT.search(body, at):
             self.spend(1)
             if work > MAX_PAGE_WORK:
                 raise _Stop("too_complex")
+            before, name = name, None
             at, kind = match.end(), match.lastgroup
             if kind in ("note", "draw"):
                 self.notes(body, match.start(), at, joints)
@@ -682,12 +690,14 @@ class _File:
                 drawn = self.drawn_cost(_name(match["draw"]), resources, page, depth)
                 self.spend(8 + 4 * len(drawn.fonts))
                 fonts |= drawn.fonts
+                if other and drawn.shows:
+                    raise _Stop("unsupported")
                 work, shows, chars = work + drawn.work, shows + drawn.shows, chars + drawn.chars
                 growth, height, used = max(growth, drawn.growth), max(height, drawn.height), used or drawn.page
             elif kind == "name":
                 if _LOOSE.search(match["name"]):
                     raise _Stop("unsupported")
-                _name(match["name"])
+                name = _name(match["name"])
             elif kind in ("text", "open"):
                 if kind == "open":
                     at = self.string_end(body, match.start())
@@ -703,7 +713,11 @@ class _File:
             elif kind == "word":
                 word = match["word"]
                 if word in _SHOWS:
+                    if other:
+                        raise _Stop("unsupported")
                     shows += 1
+                elif word == b"gs":
+                    other = other or self.sets_font(before, resources, page)
                 elif word in (b"BMC", b"BDC"):
                     marks += 1
                     if marks > MAX_DEPTH:
@@ -735,8 +749,9 @@ class _File:
     def image_end(self, body: bytes, at: int, resources: dict, page: dict, joints: Sequence[int] = ()) -> int:
         """The position after the inline image whose BI ends at ``at``.
 
-        QtPdf takes the length of the data from the entries, and what follows it is content again. So the
-        entries are a closed list, and EI has to stand exactly where the data ends."""
+        QtPdf takes the length of the data from the entries, or from the data itself when a filter packs it,
+        and what follows it is content again. So the entries are a closed list, and EI has to stand exactly
+        where the data ends."""
         entries: dict[bytes, Any] = {}
         start = at
         while True:
@@ -766,13 +781,54 @@ class _File:
                 if any(same in named for same, parts in _COLOURS.items() if parts == _COLOURS[colour]):
                     raise _Stop("unsupported")
             bits *= _COLOURS[colour]
-        at += 1 + height * ((width * bits + 7) // 8)
+        size = height * ((width * bits + 7) // 8)
+        at = self.packed_end(body, at + 1, entries[b"F"], size) if b"F" in entries else at + 1 + size
         if at >= len(body):
             raise _Stop("broken")
         end = _IMAGE_END.match(body, at)
         if end is None:
             raise _Stop("unsupported")
         return end.end()
+
+    def packed_end(self, body: bytes, at: int, filters: Any, size: int) -> int:
+        """Where the data of an inline image with a filter ends. QtPdf undoes the first filter to find it."""
+        first = filters[0] if type(filters) is list and filters else filters
+        if type(first) is not _Name:
+            raise _Stop("unsupported")
+        self.count(size)  # QtPdf looks for EI in the data itself when this is too large for it
+        if first in _PACKED_TEXT:
+            end = _PACKED_TEXT[first].match(body, at)
+            if end is None:
+                raise _Stop("unsupported")
+            self.spend((end.end() - at) // 16)
+            return end.end()
+        if first not in (b"Fl", b"FlateDecode"):
+            raise _Stop("unsupported")
+        engine = zlib.decompressobj()
+        while not engine.eof:
+            part = body[at:at + _FEED]
+            if not part:
+                raise _Stop("unsupported")
+            try:
+                out = len(engine.decompress(part))
+            except zlib.error:
+                raise _Stop("unsupported") from None
+            self.count(out)
+            self.spend(4 + (len(part) + out) // 16)
+            at += len(part)
+        return at - len(engine.unused_data)
+
+    def sets_font(self, name: _Name | None, resources: dict, page: dict) -> bool:
+        """Whether this graphics state, or any of them when the name is not clear, has a font of its own."""
+        for place in (resources, page):
+            states = self.get(place.get(b"ExtGState"))
+            if type(states) is dict:
+                for value in states.values() if name is None else (states.get(name),):
+                    self.spend(2)
+                    state = self.get(value)
+                    if type(state) is dict and type(self.get(state.get(b"Font"))) is list:
+                        return True
+        return False
 
     def actual_text(self, resources: dict) -> int:
         """The length of the longest /ActualText that this content can name."""
@@ -860,10 +916,26 @@ class _File:
             return
         self.tiles.add((id(pattern), id(own)))
         body = self.decode(pattern)
-        words = set(_DRAWS.findall(body))  # without these no text, so an image in a filter is no reason to refuse
-        if b"Do" in words or b"Tf" in words and len(words) > 1 or named and named.get(b"Pattern"):
+        words = self.drawing_words(body)  # without these no text, so an image in a filter is no reason to refuse
+        fonts = b"Tf" in words or b"gs" in words and self.sets_font(None, own, own)
+        if b"Do" in words or fonts and words.intersection(_SHOWS) or named and named.get(b"Pattern"):
             if self.content_cost(body, own, own, depth + 1).shows:
                 raise _Stop("unsupported")
+
+    def drawing_words(self, body: bytes) -> set[bytes]:
+        """The _DRAWS words of a pattern that are not in a comment, a string or a name."""
+        words: set[bytes] = set()
+        at = 0 if _DRAWS.search(body) else len(body)
+        while match := _CONTENT.search(body, at):
+            self.spend(1)
+            at, kind = match.end(), match.lastgroup
+            if kind == "open" or match["word"] == b"BI":  # a % in an image or a string is no comment
+                return words.union(_DRAWS.findall(body, at))
+            if kind == "draw":
+                words.add(b"Do")
+            elif kind == "word":
+                words.update(_DRAWS.findall(match["word"]))
+        return words
 
     def growth(self, font: dict) -> int:
         """Checks the streams of a font, and gives the length of the longest text one code stands for."""
