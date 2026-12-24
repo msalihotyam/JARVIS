@@ -2806,12 +2806,10 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
         if self.absent():
             return
         merge = '<mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>'
-        scoped = '<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">S1!$A$1:$B$2' \
-                 '</definedName></definedNames><calcPr/>'
         book = workbook_part("<calcPr/>").replace("<sheets>", '<workbookPr backupFile="1" filterPrivacy="1" updateLinks="never" '
                                                        'defaultThemeVersion="124226"/><sheets>')
         for name, raw in (("double", self.cell_file('<c r="A1"><v>9007199254740993</v></c>')),
-                          ("filter", editable_bytes(book=workbook_part(scoped))), ("workbookPr", editable_bytes(book=book)),
+                          ("workbookPr", editable_bytes(book=book)),
                           ("merged", self.cell_file(self.ONE + '<c r="B1" s="1"/>', after=merge))):
             with self.subTest(name=name):
                 self.assertEqual(self.derived(raw)[1]["S1"]["B2"].value, 7)
@@ -2827,19 +2825,56 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
     def test_derive_refuses_a_defined_name_saved_another_way(self):  # CDX-XLSXDERIVE1RLFIXR2 F11
         if self.absent():
             return
-        area, titles, names = "_xlnm.Print_Area", "_xlnm.Print_Titles", "_xlnm._FilterDatabase"
+        area, titles = "_xlnm.Print_Area", "_xlnm.Print_Titles"
         for why, name, text in (
                 ("two ranges out of order", area, "'S1'!$D$1:$F$10,'S1'!$A$1:$B$10"),
                 ("three columns C, B, A", area, "S1!$C$1:$C$9,S1!$B$1:$B$9,S1!$A$1:$A$9"),
                 ("a range twice", area, "S1!$A$1:$B$2,S1!$A$1:$B$2"),
                 ("a range twice, apart", area, "S1!$A$1:$B$2,S1!$D$1,S1!$A$1:$B$2"),
                 ("another sheet", area, "S2!$A$1:$B$2"), ("columns before rows", titles, "S1!$A:$B,S1!$1:$2"),
-                ("not the range of the filter", names, "S1!$A$1:$B$3"), ("a reserved word", "Criteria", "S1!$A$1")):
-            with self.subTest(why=why):
-                self.assertEqual(self.named((name, "0", text), sheets=("S1", "S2"), after='<autoFilter ref="A1:B2"/>'),
-                                 self.LOST)
+                ("a reserved word", "Criteria", "S1!$A$1")):
+            with self.subTest(why=why):  # no filter: each refuses for its own name
+                self.assertEqual(self.named((name, "0", text), sheets=("S1", "S2")), self.LOST)
         self.assertEqual(self.named((area, "0", "S1!$A$1:$B$2"), (area, "1", "S2!$D$1,S2!$A$1"), sheets=("S1", "S2")),
                          self.LOST)
+
+    def test_derive_refuses_a_filter_name_the_library_drops_or_changes(self):  # CDX-XLSXDERIVE1RLFIX2 F1
+        if self.absent():
+            return
+        name, one, on = "_xlnm._FilterDatabase", "S1!$A$1:$B$2", '<autoFilter ref="A1:B2"/>'
+        for why, names, after in (
+                ("no filter", [(name, "0", one)], ""), ("no filter, two areas", [(name, "0", one + ",S1!$D$1:$E$2")], ""),
+                ("no filter, no text", [(name, "0", "")], ""), ("no filter, a lost range", [(name, "0", "S1!#REF!")], ""),
+                ("no filter, the second sheet", [(name, "1", "S2!$A$1:$B$2")], ""),
+                ("no filter, a print area is kept", [(name, "0", one), ("_xlnm.Print_Area", "0", one)], ""),
+                ("not the range of the filter", [(name, "0", "S1!$A$1:$B$3")], on),
+                ("two areas, one filter", [(name, "0", one + ",S1!$D$1:$E$2")], on),
+                ("the name twice", [(name, "0", one), (name, "0", one)], on), ("no text", [(name, "0", "")], on),
+                ("the range on another sheet", [(name, "0", "S2!$A$1:$B$2")], on)):
+            with self.subTest(why=why):
+                self.assertEqual(self.named(*names, sheets=("S1", "S2"), after=after), self.LOST)
+        self.assertEqual(self.named((name, "0", "'a$b,c'!$A$1:$B$2"), sheets=("ab,c",), after=on), self.LOST)  # F2
+
+    def test_derive_takes_the_filter_name_the_library_adds(self):  # the source has the filter and no name for it
+        if self.absent():
+            return
+        out = self.named(sheets=("S1", "S2"), after='<autoFilter ref="A1:B2"/>')
+        self.assertIsInstance(out, bytes, str(out)[:80])
+        with zipfile.ZipFile(io.BytesIO(out)) as z:
+            saved = fromstring(z.read("xl/workbook.xml")).iter("{%s}definedName" % MAIN_NS)
+        self.assertEqual([(one.get("name"), one.get("localSheetId"), one.text) for one in saved],
+                         [("_xlnm._FilterDatabase", "0", "'S1'!$A$1:$B$2"), ("_xlnm._FilterDatabase", "1", "'S2'!$A$1:$B$2")])
+
+    def test_names_splits_no_reference_in_a_sheet_name(self):  # CDX-XLSXDERIVE1RLFIX2 F2
+        def said(text):
+            return studio_xlsx._names([("_xlnm._FilterDatabase", "0", text)])[0, "_xlnm._FilterDatabase"]
+        for text, want in (("'a$b,c'!$A$1", [("a$b,c", "A1")]), ("'ab,c'!$A$1", [("ab,c", "A1")]),
+                           ("'a,$b'!$A$1,'a,$b'!$C$1", [("a,$b", "A1"), ("a,$b", "C1")]),
+                           ("'it''s, $'!A1,S1!B2", [("it''s, $", "A1"), ("S1", "B2")]),
+                           ("S1!$A$1,,S1!$B$1,", [("S1", "A1"), ("", ""), ("S1", "B1"), ("", "")]),
+                           ("'a,b!$A$1", [("", "'a"), ("b", "A1")]), ("", [("", "")])):
+            with self.subTest(text=text):
+                self.assertEqual(said(text), [want])
 
     def test_derive_keeps_the_references_of_a_defined_name(self):  # CDX-XLSXDERIVE1RLFIXR2 F11
         if self.absent():
@@ -2853,6 +2888,7 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
                 ([("_xlnm._FilterDatabase", "0", "S1!$A$1:$B$2"), (area, "0", "S1!$A$1:$B$2")], "S1", after),
                 ([(area, "0", "S1!$A$1")], "S1", after),
                 ([("_xlnm._FilterDatabase", "0", "S1!A1:B2")], "S1", after),
+                ([("_xlnm._FilterDatabase", "0", "'a$b,c'!$A$1:$B$2")], "a$b,c", after),
                 ([("Two", None, "S1!$D$1:$E$2,S1!$A$1:$B$2,S1!$A$1:$B$2"), ("Two", "0", "S1!$B$1,S1!$A$1"),
                   ("Rate", None, "0.19")], "S1", "")):
             with self.subTest(names=names):

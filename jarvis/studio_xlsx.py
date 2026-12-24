@@ -83,13 +83,15 @@ The attributes of workbookPr, calcPr and each workbookView (_settings) and the n
 custom property are compared too; a property linked to a cell (linkTarget) is not_editable:content
 (XLSXDERIVE1RLFIX). Each defined name of the file (_names) is compared by sheet, name and its references in
 their order (XLSXDERIVE1RLFIX2): openpyxl sorts the ranges of a print area, writes a repeated one once and
-puts the title rows before the columns, so a file that says it another way refuses.
+puts the title rows before the columns, so a file that says it another way refuses. It writes the name
+_FilterDatabase from the sheet's filter: one with no filter would be lost and refuses, and one it adds for
+a filter without a name is accepted, the source loses nothing (XLSXDERIVE1RLFIX3).
 Dates stay dates. Not kept, and accepted: stored formula results (Excel calculates them on opening),
 the application properties, author stamps (fixed as in render_xlsx), what Excel notes about itself in
 the extension lists of the workbook and the styles, in a header or footer all but one font, size and
 color per section, backupFile, filterPrivacy, updateLinks and defaultThemeVersion of the workbook, the
-format of a blank cell hidden in a merged range, a _FilterDatabase name of a sheet with no filter. calcId and
-fullCalcOnLoad are for the calculation on opening. The creator of the source stays.
+format of a blank cell hidden in a merged range. calcId and fullCalcOnLoad are for the calculation on
+opening. The creator of the source stays.
 _quiet leaves its warnings filter in place for the process.
 More reasons: not_editable:relation, :part, :content, :names, :lost, :calcPr (no calcPr in the workbook),
 edit_failed, too_large, and those of xlsx_edit.apply_steps.
@@ -221,6 +223,7 @@ _GRID_ROWS, _GRID_COLUMNS = 1048576, 16384
 _KEPT_BOOK = frozenset({"workbookPr", "workbookProtection", "bookViews", "sheets", "definedNames", "calcPr",
                         "fileVersion", "revisionPtr", "AlternateContent", "extLst"})
 _SHEETS = (_MAIN_NS, "sheets")
+_NAME_COMMA = re.compile("('[^']*')|,")  # group 1: a quoted stretch, its commas split nothing
 _PRINT_SHEET = r"(?:'(?:[^',]|'')+'|[^'!,:$\s]+)!"
 _PRINT_AREA = re.compile(r"{0}{1}(?:,{0}{1})*".format(
     _PRINT_SHEET, r"\$[A-Z]{1,3}\$[0-9]{1,7}(?::\$[A-Z]{1,3}\$[0-9]{1,7})?"))
@@ -1321,7 +1324,7 @@ def _names(names):
         said = [text]
         if name.startswith("_xlnm."):
             said = []
-            for reference in text.split(","):
+            for reference in _NAME_COMMA.sub(lambda m: m[1] or "\0", text).split("\0"):  # no XML text has a NUL
                 title, _, cells = reference.rpartition("!")
                 if title[:1] == title[-1:] == "'":
                     title = title[1:-1]
@@ -1881,9 +1884,9 @@ def _untouched(before, after, asked, shared, known):
         (sheets, formats, rest, names), (saved, saved_formats, saved_rest, saved_names) = before, _facts(after, known)
         if rest != saved_rest:
             return False
-        for key in names.keys() | saved_names.keys():  # the name of a filter goes and comes with the filter
+        for key in names.keys() | saved_names.keys():  # openpyxl adds the name of a filter that had none
             if names.get(key) != saved_names.get(key) and (
-                    key[1] != "_xlnm._FilterDatabase" or key in names and key in saved_names):
+                    key[1] != "_xlnm._FilterDatabase" or key in names):
                 return False
         for name, source in sheets.items():
             result = saved[name]
