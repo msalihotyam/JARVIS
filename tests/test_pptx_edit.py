@@ -1,0 +1,792 @@
+"""PPTXEDIT1: edit steps on a loaded deck. No python-pptx needed: a stand-in deck on ElementTree is used."""
+
+import ast
+import copy
+import importlib
+import io
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+from xml.etree import ElementTree as ET  # nosec B405
+
+from jarvis import pptx_edit
+from jarvis.pptx_edit import Edited, Refused, apply_steps
+
+ROOT = Path(__file__).resolve().parents[1]
+REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+RID = f"{{{REL}}}id"
+SPACES = f'xmlns:p="{P[1:-1]}" xmlns:a="{A[1:-1]}" xmlns:r="{REL}"'
+OWN_TEXT = ET.Element.__dict__["text"]
+
+
+def parse(xml):
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))  # nosec B314
+    return ET.fromstring(xml, parser)  # nosec B314
+
+
+def run(text, props=""):
+    return f"<a:r>{props}<a:t>{text}</a:t></a:r>"
+
+
+def para(*parts, props="", end=""):
+    return f"<a:p>{props}{''.join(p if p.startswith('<') else run(p) for p in parts)}{end}</a:p>"
+
+
+def holder(mark, *paras):
+    return (
+        f"<p:sp><p:nvSpPr><p:cNvPr id='2' name='x'/><p:cNvSpPr/><p:nvPr>{mark}</p:nvPr></p:nvSpPr><p:spPr/>"
+        f"<p:txBody><a:bodyPr/><a:lstStyle/>{''.join(paras)}</p:txBody></p:sp>"
+    )
+
+
+def title(*paras):
+    return holder('<p:ph type="title"/>', *(paras or (para("Title"),)))
+
+
+def body(*paras):
+    return holder('<p:ph idx="1"/>', *paras)
+
+
+def cell(*paras, props=""):
+    return f"<a:tc {props}><a:txBody><a:bodyPr/><a:lstStyle/>{''.join(paras)}</a:txBody><a:tcPr/></a:tc>"
+
+
+def table(*rows):
+    rows = "".join(f"<a:tr h='1'>{''.join(row)}</a:tr>" for row in rows)
+    return (
+        "<p:graphicFrame><p:nvGraphicFramePr/><a:graphic><a:graphicData uri='t'><a:tbl><a:tblPr/><a:tblGrid/>"
+        f"{rows}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+    )
+
+
+def group(*shapes):
+    return f"<p:grpSp><p:nvGrpSpPr/><p:grpSpPr/>{''.join(shapes)}</p:grpSp>"
+
+
+def slide_xml(inner, root="sld"):
+    tree = f"<p:spTree><p:nvGrpSpPr/><p:grpSpPr/>{inner}</p:spTree>"
+    return f"<p:{root} {SPACES}><p:cSld>{tree}</p:cSld><p:clrMapOvr/></p:{root}>"
+
+
+class PptxElement(ET.Element):
+    """Stand-in for the elements of python-pptx: .text of a:p, a:r, a:br and a:fld is their joined content."""
+
+    @property
+    def text(self):
+        if self.tag == A + "br":
+            return "\v"
+        if self.tag in (A + "p", A + "r", A + "fld"):
+            return "".join(child.text or "" for child in self if child.tag in (A + "r", A + "br", A + "fld", A + "t"))
+        return OWN_TEXT.__get__(self)
+
+    @text.setter
+    def text(self, value):
+        if self.tag in (A + "p", A + "br"):
+            raise AttributeError("text")
+        OWN_TEXT.__set__(self, value)
+
+    def makeelement(self, tag, attrib):
+        return PptxElement(tag, attrib)
+
+    def __deepcopy__(self, memo):
+        return twin(self, PptxElement)
+
+
+def twin(node, kind):
+    """A copy of the tree with elements of this class."""
+    new = kind(node.tag, dict(node.attrib))
+    OWN_TEXT.__set__(new, OWN_TEXT.__get__(node))
+    new.tail = node.tail
+    new.extend([twin(child, kind) for child in node])
+    return new
+
+
+class Part:
+    """Stand-in for a part of the package with its links."""
+
+    def __init__(self, partname, root=None):
+        self.partname = partname
+        self.rels = {}
+        self.slide = SimpleNamespace(element=root)
+
+    def link(self, kind, target, external=False):
+        rid = next(f"rId{n}" for n in range(1, 1000) if f"rId{n}" not in self.rels)
+        self.rels[rid] = SimpleNamespace(reltype=f"{REL}/{kind}", target_part=target, is_external=external)
+        if external:
+            del self.rels[rid].target_part  # the library raises here too
+        return rid
+
+
+class DeckPart(Part):
+    def related_part(self, rid):
+        return self.rels[rid].target_part
+
+    def relate_to(self, part, reltype):
+        for rid, link in self.rels.items():
+            if link.reltype == reltype and not link.is_external and link.target_part is part:
+                return rid
+        return self.link(reltype.rsplit("/", 1)[1], part)
+
+    def drop_rel(self, rid):
+        if sum(node.get(RID) == rid for node in self.slide.element.iter()) < 2:
+            self.rels.pop(rid)
+
+    def rename_slide_parts(self, rids):
+        for number, rid in enumerate(rids, 1):
+            self.related_part(rid).partname = f"/ppt/slides/slide{number}.xml"
+
+    @property
+    def package(self):
+        return SimpleNamespace(iter_parts=self._reachable)
+
+    def _reachable(self):
+        seen, left = [], [self]
+        while left:
+            part = left.pop()
+            if not any(part is one for one in seen):
+                seen.append(part)
+                left += [link.target_part for link in part.rels.values() if not link.is_external]
+        return iter(seen)
+
+
+class Deck:
+    """Stand-in for the presentation object of python-pptx, as far as pptx_edit uses it."""
+
+    NEW = holder('<p:ph type="title"/>', "<a:p/>") + holder('<p:ph idx="1"/>', "<a:p/>")
+
+    def __init__(self, *slides, lists="", layouts=("title", "obj"), kind=ET.Element):
+        self.kind = kind
+        ids = "<p:sldIdLst/>"
+        self.element = twin(parse(f"<p:presentation {SPACES}><p:sldMasterIdLst/>{ids}{lists}</p:presentation>"), kind)
+        self.part = DeckPart("/ppt/presentation.xml", self.element)
+        self.slide_layouts = [SimpleNamespace(element=ET.Element("l", {"type": name})) for name in layouts]
+        self.slides = self
+        self.used = []
+        for inner in slides:
+            self.append(slide_xml(inner))
+
+    @property
+    def ids(self):
+        return self.element.find(P + "sldIdLst")
+
+    def append(self, xml):
+        part = Part(f"/ppt/slides/slide{len(self.ids) + 1}.xml", twin(parse(xml), self.kind))
+        number = max([255] + [int(entry.get("id")) for entry in self.ids]) + 1
+        rid = self.part.link("slide", part)
+        self.ids.append(self.ids.makeelement(P + "sldId", {"id": str(number), RID: rid}))
+        return part
+
+    def add_slide(self, layout):
+        self.used.append(layout)
+        self.append(slide_xml(self.NEW))
+
+    def parts(self):
+        return [self.part.related_part(entry.get(RID)) for entry in self.ids]
+
+    def tree(self, number):
+        return self.parts()[number - 1].slide.element.find(f"{P}cSld/{P}spTree")
+
+
+def shape(node):
+    """Tags, attributes and text without prefixes, to compare parts of a deck."""
+    tag = node.tag if isinstance(node.tag, str) else "comment"
+    return (tag, dict(node.attrib), OWN_TEXT.__get__(node) or "", node.tail or "", [shape(child) for child in node])
+
+
+def state(deck):
+    """All that a refusal must leave alone. A link may get another id, so its target stands for it."""
+    slides = [(id(p), p.partname, [id(c) for c in p.slide.element.iter()], shape(p.slide.element)) for p in deck.parts()]
+    links = sorted((id(link.target_part), link.reltype) for link in deck.part.rels.values() if not link.is_external)
+    return slides, [entry.get("id") for entry in deck.ids], links, len(deck.element)
+
+
+def texts(deck, number=1):
+    """The text of every paragraph of a slide."""
+    return [
+        "".join("\n" if n.tag == A + "br" else n.text or "" for n in p.iter() if n.tag in (A + "br", A + "t"))
+        for p in deck.tree(number).iter(A + "p")
+    ]
+
+
+def heads(deck):
+    return [texts(deck, number)[0] for number in range(1, len(deck.ids) + 1)]
+
+
+def names(deck):
+    return [part.partname.rsplit("/", 1)[1] for part in deck.parts()]
+
+
+def set_title(slide, text):
+    return {"op": "set_title", "slide": slide, "text": text}
+
+
+def set_bullet(slide, bullet, text):
+    return {"op": "set_bullet", "slide": slide, "bullet": bullet, "text": text}
+
+
+def set_cell(slide, number, row, column, text):
+    return {"op": "set_cell", "slide": slide, "table": number, "row": row, "column": column, "text": text}
+
+
+def add(after, head, *bullets):
+    return {"op": "add_slide", "after": after, "title": head, "bullets": list(bullets)}
+
+
+def delete(slide):
+    return {"op": "delete_slide", "slide": slide}
+
+
+def move(slide, to):
+    return {"op": "move_slide", "slide": slide, "to": to}
+
+
+FULL = title() + body(para("one"), para("two")) + table([cell(para("x")), cell("<a:p/>")])
+
+
+class Case(unittest.TestCase):
+    def refused(self, reason, deck, *steps):
+        """Refused alone and behind good steps that touch the deck; it is as before both times."""
+        before = state(deck)
+        last = len(deck.ids)
+        good = [add(last, "new", "b"), set_title(last + 1, "newer"), delete(last + 1)]
+        for plan in (list(steps), good + list(steps)):
+            self.assertEqual(apply_steps(deck, plan), Refused(reason))
+            self.assertEqual(state(deck), before)
+
+    def edited(self, deck, *steps):
+        self.assertEqual(apply_steps(deck, list(steps)), Edited(len(steps)))
+        return deck
+
+
+class Text(str):
+    pass
+
+
+class Number(int):
+    pass
+
+
+class ContractTests(Case):
+    def test_unknown_step_refused(self):
+        for op in ("move", "", None, 1, ["set_title"], Text("set_title"), "check", "commit", "undo", "_gone", "__init__"):
+            self.refused("unknown_step", Deck(FULL), {"op": op, "slide": 1, "text": "x"})
+        self.refused("unknown_step", Deck(FULL), {"slide": 1, "text": "x"})
+
+    def test_slide_missing_refused(self):
+        steps = (set_title(3, "x"), set_bullet(3, "one", "x"), set_cell(3, 1, 1, 1, "x"), add(3, "x"), delete(3))
+        for step in (*steps, move(3, 1), move(1, 3)):
+            self.refused("slide_missing", Deck(FULL, FULL), step)
+
+    def test_target_missing_refused(self):
+        self.refused("target_missing", Deck(body(para("one"))), set_title(1, "x"))
+        for step in (set_bullet(1, "three", "x"), set_bullet(1, "on", "x"), set_bullet(1, "One", "x")):
+            self.refused("target_missing", Deck(FULL), step)
+        for place in ((2, 1, 1), (1, 2, 1), (1, 1, 3)):
+            self.refused("target_missing", Deck(FULL), set_cell(1, *place, "x"))
+
+    def test_target_found_twice_refused(self):
+        step = set_bullet(1, "one", "x")
+        self.refused("target_not_unique", Deck(body(para("one"), para("one"))), step)
+        elsewhere = (title(para("one")), table([cell(para("one"))]), holder("", para("one")), group(body(para("one"))))
+        for other in elsewhere:
+            self.refused("target_not_unique", Deck(body(para("one")) + other), step)
+        self.refused("target_not_unique", Deck(title() + title()), set_title(1, "x"))
+        self.refused("target_not_unique", Deck(title() + group(holder('<p:ph type="ctrTitle"/>'))), set_title(1, "x"))
+
+    def test_failing_step_leaves_nothing_half_done(self):
+        good = [set_title(1, "a"), set_bullet(2, "one", "b"), set_cell(1, 1, 1, 1, "c"), add(0, "d", "e")]
+        good += [delete(2), move(1, 2)]
+        for kind in (ET.Element, PptxElement):
+            deck = Deck(FULL, FULL, FULL, kind=kind)
+            before = state(deck)
+            for number in range(1, len(good) + 1):
+                self.assertEqual(apply_steps(deck, good[:number] + [set_title(9, "x")]), Refused("slide_missing"))
+                self.assertEqual(state(deck), before)
+            self.edited(deck, *good)
+
+    def test_other_slides_unchanged(self):
+        deck = Deck(FULL, FULL, FULL)
+        before = state(deck)[0]
+        self.edited(deck, set_title(2, "a"), set_bullet(2, "one", "b"), set_cell(2, 1, 1, 1, "c"))
+        after = state(deck)[0]
+        self.assertEqual((after[0], after[2]), (before[0], before[2]))
+        self.assertEqual(texts(deck, 2), ["a", "b", "two", "c", ""])
+        self.edited(deck, add(1, "new", "n"), move(3, 1), delete(4))
+        self.assertEqual([part[0] for part in state(deck)[0]][:2], [after[1][0], after[0][0]])
+        self.assertEqual(state(deck)[0][1][2:], after[0][2:])
+
+
+class PlanTests(Case):
+    def test_steps_must_be_a_filled_list(self):
+        deck = Deck(FULL)
+        for steps in (None, "x", {}, 5, [], (), iter([set_title(1, "x")]), {"op": "set_title"}):
+            self.assertEqual(apply_steps(deck, steps), Refused("bad_input:steps"))
+        self.assertEqual(apply_steps(deck, (set_title(1, "x"),)), Edited(1))
+
+    def test_too_many_steps_refused(self):
+        with mock.patch.object(pptx_edit, "MAX_STEPS", 2):
+            self.assertEqual(apply_steps(Deck(FULL), [set_title(1, "x")] * 3), Refused("too_many_steps"))
+            self.assertEqual(apply_steps(Deck(FULL), [set_title(1, "x")] * 2), Edited(2))
+
+    def test_step_must_be_a_plain_dict_with_the_exact_keys(self):
+        class Step(dict):
+            pass
+
+        good = set_title(1, "x")
+        for step in (None, "x", [], Step(good), {**good, "more": 1}, {"op": "set_title", "slide": 1}, {**good, 1: 1}):
+            self.refused("bad_input:step", Deck(FULL), step)
+        odd = {Text(key): value for key, value in good.items()}
+        self.refused("bad_input:step", Deck(FULL), odd)
+        self.refused("bad_input:step", Deck(FULL), {**good, "bullets": []})
+        self.refused("bad_input:step", Deck(FULL), {"op": "add_slide", "after": 0, "title": "x"})
+
+    def test_bad_text_refused(self):
+        for text in (None, 1, b"x", Text("x"), "", "a\x00", "a\x0b", "\ud800", "\ufffe"):
+            for step in (set_title(1, text), set_bullet(1, "one", text), set_bullet(1, text, "x"), add(0, text)):
+                self.refused("bad_input:text", Deck(FULL), step)
+            self.refused("bad_input:text", Deck(FULL), add(0, "x", text))
+            if text != "":
+                self.refused("bad_input:text", Deck(FULL), set_cell(1, 1, 1, 1, text))
+
+    def test_long_text_refused(self):
+        with mock.patch.object(pptx_edit, "MAX_TEXT", 5):
+            self.refused("bad_input:text", Deck(FULL), set_title(1, "123456"))
+            self.edited(Deck(FULL), set_title(1, "12345"))
+
+    def test_bad_bullets_refused(self):
+        for bullets in (None, "ab", ("a",), {"a": 1}):
+            self.refused("bad_input:bullets", Deck(FULL), {**add(0, "x"), "bullets": bullets})
+        with mock.patch.object(pptx_edit, "MAX_BULLETS", 2):
+            self.refused("bad_input:bullets", Deck(FULL), add(0, "x", "a", "b", "c"))
+            self.edited(Deck(FULL), add(0, "x", "a", "b"))
+
+    def test_all_texts_together_are_bounded(self):
+        with mock.patch.object(pptx_edit, "MAX_TOTAL_CHARS", 20):
+            for step in (add(0, "a", "b" * 20), set_bullet(1, "b" * 10, "a" * 11)):
+                self.assertEqual(apply_steps(Deck(FULL), [step]), Refused("too_many_chars"))
+            self.assertEqual(apply_steps(Deck(FULL), [set_title(1, "a" * 11)] * 2), Refused("too_many_chars"))
+            self.edited(Deck(FULL), set_title(1, "a" * 10), set_title(1, "a" * 10))
+
+    def test_bad_position_refused(self):
+        steps = (set_title(1, "x"), set_bullet(1, "one", "x"), set_cell(1, 1, 1, 1, "x"), add(1, "x"), delete(1), move(1, 1))
+        for step in steps:
+            for key in set(step) & {"slide", "table", "row", "column", "to", "after"}:
+                for value in (None, "1", 1.0, True, Number(1), -1, *(() if key == "after" else (0,))):
+                    self.refused("bad_input:position", Deck(FULL, FULL), {**step, key: value})
+
+    def test_steps_of_the_caller_stay_as_they_are(self):
+        steps = [set_title(1, "a\r\nb"), add(0, "c", "d\r")]
+        before = copy.deepcopy(steps)
+        self.edited(Deck(FULL), *steps)
+        self.assertEqual(steps, before)
+
+
+class DocumentTests(Case):
+    def bad(self, deck, spoil=None):
+        if spoil:
+            spoil(deck)
+        self.assertEqual(apply_steps(deck, [set_title(1, "x")]), Refused("bad_input:document"))
+
+    def test_not_a_deck_refused(self):
+        for thing in (None, 1, "x", [], SimpleNamespace(element=None, part=None)):
+            self.bad(thing)
+        self.assertEqual(apply_steps(Deck(), [set_title(1, "x")]), Refused("slide_missing"))
+
+    def test_deck_that_is_not_built_as_expected_refused(self):
+        def second_list(deck):
+            deck.element.append(deck.element.makeelement(P + "sldIdLst", {}))
+
+        def other_entry(deck):
+            deck.ids.append(ET.Comment("x"))
+
+        def other_entry_with_a_link(deck):
+            deck.ids[0].tag = P + "other"
+
+        def same_part_twice(deck):
+            deck.ids.append(copy.deepcopy(deck.ids[0]))
+
+        def lost_link(deck):
+            deck.part.rels.clear()
+
+        def second_tree(deck):
+            deck.parts()[0].slide.element.find(P + "cSld").append(deck.tree(1))
+
+        def second_content(deck):
+            deck.parts()[0].slide.element.append(deck.parts()[0].slide.element[0])
+
+        def other_root(deck):
+            deck.element.tag = P + "other"
+
+        def other_slide(deck):
+            deck.parts()[0].slide.element.tag = P + "notes"
+
+        spoils = (second_list, other_entry, other_entry_with_a_link, same_part_twice, lost_link, second_tree, second_content)
+        for spoil in (*spoils, other_root, other_slide):
+            with self.subTest(spoil.__name__):
+                self.bad(Deck(FULL), spoil)
+        self.bad(Deck(FULL), lambda deck: deck.element.remove(deck.ids))
+
+    def test_large_slide_refused_and_only_when_edited(self):
+        deck = Deck(FULL, title())
+        size = sum(1 for _ in deck.tree(1).iter())
+        with mock.patch.object(pptx_edit, "MAX_ELEMENTS", size - 1):
+            self.assertEqual(apply_steps(deck, [set_title(1, "x")]), Refused("slide_too_large"))
+            self.assertEqual(apply_steps(deck, [set_bullet(1, "none", "x")]), Refused("slide_too_large"))
+            self.edited(deck, set_title(2, "x"))
+
+    def test_deep_slide_refused(self):
+        def depth(node):
+            return 1 + max(map(depth, node), default=0)
+
+        plain, deep = Deck(title()), Deck(title() + group(body(para("a"))))
+        levels = depth(plain.tree(1))
+        self.assertEqual(depth(deep.tree(1)), levels + 1)
+        with mock.patch.object(pptx_edit, "MAX_DEPTH", levels):
+            self.edited(plain, set_title(1, "x"))
+            self.assertEqual(apply_steps(deep, [set_title(1, "x")]), Refused("slide_too_large"))
+
+    def test_growth_of_the_edited_slide_is_bounded(self):
+        size = sum(1 for _ in Deck(title()).tree(1).iter())
+        with mock.patch.object(pptx_edit, "MAX_ELEMENTS", size + 40):
+            self.edited(Deck(title()), set_title(1, "\n" * 9))
+            self.assertEqual(apply_steps(Deck(title()), [set_title(1, "\n" * 10)]), Refused("slide_too_large"))
+            small = Deck(title())
+            steps = [set_title(1, "\n" * 5)] * 2
+            self.assertEqual(apply_steps(small, steps), Refused("slide_too_large"))
+            fat = Deck(title(para(run("a", f"<a:rPr lang='{'x' * 900}'><a:ln/></a:rPr>"))))
+            self.assertEqual(apply_steps(fat, [set_title(1, "\n\n")]), Refused("slide_too_large"))
+
+    def test_growth_of_a_new_slide_is_bounded(self):
+        big = Deck.NEW.replace("<a:p/></p:txBody></p:sp>", f"<a:p><a:pPr>{'<a:tab/>' * 50}</a:pPr></a:p></p:txBody></p:sp>")
+        with mock.patch.object(Deck, "NEW", big), mock.patch.object(pptx_edit, "MAX_ELEMENTS", 400):
+            self.edited(Deck(FULL), add(0, "x", "a"))
+            self.assertEqual(apply_steps(Deck(FULL), [add(0, "x", *"abcdefgh")]), Refused("slide_too_large"))
+
+
+class PlainTests(Case):
+    def not_plain(self, *paras):
+        for paragraph in paras:
+            with self.subTest(paragraph):
+                self.refused("target_not_plain", Deck(title(paragraph)), set_title(1, "x"))
+                self.refused("target_not_plain", Deck(table([cell(paragraph)])), set_cell(1, 1, 1, 1, "x"))
+
+    def test_paragraph_with_more_than_runs_refused(self):
+        link = "<a:rPr><a:hlinkClick r:id='rId1'/></a:rPr>"
+        self.not_plain(
+            para("a", "<a:fld id='1' type='slidenum'><a:t>1</a:t></a:fld>"),
+            para("a", "<a:math/>"),
+            para(run("a", link)),
+            para(run("a", link.replace("Click", "MouseOver"))),
+            para("a", end="<a:endParaRPr><a:hlinkClick/></a:endParaRPr>"),
+            para("a", "<!--c-->"),
+            para("<a:r><a:x/><a:t>a</a:t></a:r>"),
+            para("<a:br><a:t>a</a:t></a:br>"),
+            para("<a:r><a:t>a<a:x/></a:t></a:r>"),
+        )
+        self.refused("target_not_plain", Deck(body(para("a", "<a:fld><a:t>1</a:t></a:fld>"))), set_bullet(1, "a1", "x"))
+
+    def test_stray_text_refused(self):
+        self.not_plain(para("a", "<a:r/>KEEP"), para("<a:r>KEEP</a:r>"), para("<a:br>KEEP</a:br>"), "<a:p>KEEP</a:p>")
+        self.refused("target_not_plain", Deck(body(para("a", "<a:r>KEEP</a:r>"))), set_bullet(1, "aKEEP", "x"))
+        deck = Deck(title(para("a", "<a:r>KEEP</a:r>")), kind=PptxElement)
+        self.refused("target_not_plain", deck, set_title(1, "x"))
+        self.edited(Deck(title("<a:p>\n <a:r> <a:t>a</a:t>\t</a:r>\r\n</a:p>")), set_title(1, "x"))
+
+    def test_properties_in_the_wrong_place_refused(self):
+        self.not_plain("<a:p><a:r/><a:pPr/></a:p>", "<a:p><a:endParaRPr/><a:r/></a:p>")
+
+    def test_title_and_cell_of_one_paragraph_only(self):
+        self.refused("target_not_plain", Deck(title(para("a"), para("b"))), set_title(1, "x"))
+        self.refused("target_not_plain", Deck(table([cell(para("a"), para("b"))])), set_cell(1, 1, 1, 1, "x"))
+        self.refused("target_not_plain", Deck(table(["<a:tc/>"])), set_cell(1, 1, 1, 1, "x"))
+        bare = title().replace("p:txBody", "p:other")
+        self.refused("target_not_plain", Deck(bare), set_title(1, "x"))
+
+    def test_target_that_is_not_directly_on_the_slide_refused(self):
+        self.refused("target_not_plain", Deck(group(title())), set_title(1, "x"))
+        self.refused("target_not_plain", Deck(group(body(para("one")))), set_bullet(1, "one", "x"))
+        self.refused("target_not_plain", Deck(group(table([cell(para("a"))]))), set_cell(1, 1, 1, 1, "x"))
+
+    def test_bullet_outside_a_content_placeholder_refused(self):
+        others = [holder(mark, para("one")) for mark in ("", '<p:ph type="subTitle"/>', '<p:ph type="ftr"/>')]
+        for inner in (title(para("one")), table([cell(para("one"))]), *others):
+            self.refused("target_not_plain", Deck(inner), set_bullet(1, "one", "x"))
+        self.edited(Deck(holder('<p:ph type="body"/>', para("one"))), set_bullet(1, "one", "x"))
+
+    def test_merged_cell_refused(self):
+        for props in ("gridSpan='2'", "rowSpan='2'", "hMerge='1'", "vMerge='true'"):
+            self.refused("merged_cell", Deck(table([cell(para("a"), props=props)])), set_cell(1, 1, 1, 1, "x"))
+        plain = "gridSpan='1' rowSpan='1' hMerge='0' vMerge='false'"
+        self.edited(Deck(table([cell(para("a"), props=plain)])), set_cell(1, 1, 1, 1, "x"))
+
+
+class TextTests(Case):
+    def test_title_bullet_and_cell_get_the_text(self):
+        for kind in (ET.Element, PptxElement):
+            deck = Deck(FULL, kind=kind)
+            self.edited(deck, set_title(1, "a\nb\tc"), set_bullet(1, "one", "0\r1\r\n2"), set_bullet(1, "0\r\n1\r2", "3"))
+            self.edited(deck, set_cell(1, 1, 1, 2, "new"), set_cell(1, 1, 1, 1, ""))
+            self.assertEqual(texts(deck), ["a\nb\tc", "3", "two", "", "new"])
+            self.edited(deck, set_cell(1, 1, 1, 1, "again"))
+            self.assertEqual(texts(deck)[3], "again")
+            self.assertTrue(all(type(node) is kind for node in deck.tree(1).iter()))
+
+    def test_format_of_the_first_run_and_the_level_stay(self):
+        bold, end = '<a:rPr b="1"><a:latin typeface="F"/></a:rPr>', '<a:endParaRPr lang="tr"/>'
+        level = '<a:pPr lvl="2"><a:buNone/></a:pPr>'
+        old = para(run("a", bold), run("b", "<a:rPr i='1'/>"), props=level, end=end)
+        deck = self.edited(Deck(body(old)), set_bullet(1, "ab", "x\ny"))
+        made = para(run("x", bold), f"<a:br>{bold}</a:br>", run("y", bold), props=level, end=end)
+        self.assertEqual(shape(deck.tree(1)), shape(Deck(body(made)).tree(1)))
+
+    def test_format_of_the_paragraph_end_when_there_is_no_run(self):
+        end = '<a:endParaRPr lang="tr"><a:latin typeface="F"/></a:endParaRPr>'
+        deck = self.edited(Deck(title(para(end=end))), set_title(1, "x"))
+        made = para(run("x", end.replace("endParaRPr", "rPr")), end=end)
+        self.assertEqual(shape(deck.tree(1)), shape(Deck(title(made)).tree(1)))
+
+    def test_run_without_format_gets_none(self):
+        deck = self.edited(Deck(title(para("a", end='<a:endParaRPr b="1"/>'))), set_title(1, "x"))
+        self.assertEqual(shape(deck.tree(1)), shape(Deck(title(para("x", end='<a:endParaRPr b="1"/>'))).tree(1)))
+
+    def test_centred_title(self):
+        deck = self.edited(Deck(holder('<p:ph type="ctrTitle"/>', para("a"))), set_title(1, "x"))
+        self.assertEqual(texts(deck), ["x"])
+
+    def test_empty_text_element_after_loading_again(self):
+        deck = Deck(title(para("<a:r><a:t/></a:r>")) + body("<a:p/>", para("a")) + table([cell(para("<a:r><a:t/></a:r>"))]))
+        self.edited(deck, set_title(1, "x"), set_bullet(1, "a", "y"), set_cell(1, 1, 1, 1, "z"))
+        self.assertEqual(texts(deck), ["x", "", "y", "z"])
+
+    def test_tables_are_counted_in_the_order_of_the_slide(self):
+        deck = Deck(table([cell(para("a"))]) + group(table([cell(para("b"))])) + table([cell(para("c"))], [cell(para("d"))]))
+        self.edited(deck, set_cell(1, 3, 2, 1, "x"))
+        self.assertEqual(texts(deck), ["a", "b", "c", "x"])
+
+
+class OrderTests(Case):
+    def deck(self, count=3, **more):
+        return Deck(*(title(para(name)) for name in "abcdefgh"[:count]), **more)
+
+    def test_add_slide(self):
+        for after, order in ((0, "xabc"), (2, "abxc"), (3, "abcx")):
+            deck = self.edited(self.deck(), add(after, "x", "1", "2\n3", "4"))
+            self.assertEqual(heads(deck), list(order))
+            self.assertEqual(texts(deck, after + 1), ["x", "1", "2\n3", "4"])
+            self.assertEqual(names(deck), ["slide1.xml", "slide2.xml", "slide3.xml", "slide4.xml"])
+        self.assertEqual(texts(self.edited(self.deck(), add(0, "x"))), ["x", ""])
+
+    def test_add_uses_the_first_content_layout(self):
+        deck = self.deck(layouts=("title", "obj", "obj"))
+        self.edited(deck, add(0, "x"))
+        self.assertEqual([deck.slide_layouts.index(layout) for layout in deck.used], [1])
+
+    def test_add_without_a_fitting_layout_refused(self):
+        self.refused_plain("layout_missing", self.deck(layouts=("title", "blank")), add(0, "x"))
+        one, two = Deck.NEW.split("</p:sp>")[0] + "</p:sp>", holder('<p:ph idx="1"/>', "<a:p/>")
+        for new in (one, two, one + two + two):
+            with mock.patch.object(Deck, "NEW", new):
+                self.refused_plain("layout_missing", self.deck(), add(0, "x", "b"))
+
+    def refused_plain(self, reason, deck, *steps):
+        before = state(deck)
+        self.assertEqual(apply_steps(deck, list(steps)), Refused(reason))
+        self.assertEqual(state(deck), before)
+
+    def test_delete_slide(self):
+        deck = self.edited(self.deck(), delete(1), delete(2))
+        self.assertEqual((heads(deck), names(deck)), (["b"], ["slide1.xml"]))
+        self.assertEqual(len(deck.part.rels), 1)
+
+    def test_last_slide_is_not_deleted(self):
+        self.refused("slide_needed", self.deck(1), delete(1))
+        self.refused("slide_needed", self.deck(2), delete(1), delete(1))
+
+    def test_move_slide(self):
+        for start, to, order in ((1, 3, "bca"), (3, 1, "cab"), (2, 2, "abc"), (1, 2, "bac")):
+            deck = self.edited(self.deck(), move(start, to))
+            self.assertEqual((heads(deck), names(deck)), (list(order), ["slide1.xml", "slide2.xml", "slide3.xml"]))
+
+    def test_added_slide_deleted_again_leaves_the_deck_as_it_was(self):
+        deck = self.deck()
+        before = state(deck)
+        self.edited(deck, add(1, "x"), delete(2))
+        self.assertEqual(state(deck), before)
+
+    def test_later_steps_see_earlier_ones(self):
+        deck = self.edited(self.deck(), delete(1), add(0, "x", "b"), set_title(2, "y"), set_bullet(1, "b", "z"), move(1, 3))
+        self.assertEqual((heads(deck), texts(deck, 3)), (["y", "c", "x"], ["x", "z"]))
+
+    def test_added_slide_after_a_deletion_gets_a_free_name(self):
+        deck = self.edited(self.deck(), delete(1))
+        self.edited(deck, add(2, "x"), delete(1), add(0, "y"))
+        self.assertEqual((heads(deck), names(deck)), (["y", "c", "x"], ["slide1.xml", "slide2.xml", "slide3.xml"]))
+
+    def test_sections_and_custom_shows_refuse_a_new_order(self):
+        for lists in ("<p:custShowLst><p:custShow/></p:custShowLst>", "<p:extLst><x:section xmlns:x='u'/></p:extLst>"):
+            for step in (add(0, "x"), delete(1), move(1, 2)):
+                self.refused_plain("slides_grouped", self.deck(lists=lists), step)
+            self.edited(self.deck(lists=lists + "<!--c-->"), set_title(1, "x"), move(1, 1))
+        self.edited(self.deck(lists="<!--c-->"), move(1, 2))
+
+    def test_slide_outside_the_list_refused(self):
+        deck = self.deck()
+        deck.part.link("slide", Part("/ppt/slides/slide9.xml"))
+        for step in (add(0, "x"), delete(1), move(1, 2)):
+            self.refused_plain("slide_not_listed", deck, step)
+        self.edited(deck, set_title(1, "x"))
+
+    def test_slide_that_another_part_links_to_is_not_deleted(self):
+        deck = self.deck()
+        deck.parts()[2].link("slide", deck.parts()[0])
+        deck.parts()[2].link("hyperlink", None, external=True)
+        self.refused("slide_in_use", deck, delete(1))
+        self.edited(deck, move(1, 2), delete(3), delete(2))
+
+    def test_slide_with_notes_and_a_link_to_itself_is_deleted(self):
+        deck = self.deck()
+        one, notes = deck.parts()[0], Part("/ppt/notesSlides/notesSlide1.xml")
+        one.link("notesSlide", notes)
+        notes.link("slide", one)
+        one.link("slide", one)
+        self.edited(deck, delete(1))
+        other = self.deck()
+        chart = Part("/ppt/charts/chart1.xml")
+        other.parts()[0].link("chart", chart)
+        chart.link("slide", other.parts()[0])
+        self.refused("slide_in_use", other, delete(1))
+
+
+class RollbackTests(Case):
+    STEPS = [set_title(1, "x"), add(0, "n", "b"), delete(3), move(1, 2)]
+
+    def test_error_inside_a_step(self):
+        for name in ("set_title", "add_slide", "check"):
+            deck = Deck(FULL, FULL, FULL)
+            before = state(deck)
+            with mock.patch.object(pptx_edit._Editor, name, side_effect=RuntimeError("secret")):
+                self.assertEqual(apply_steps(deck, self.STEPS), Refused("edit_failed"))
+            self.assertEqual(state(deck), before)
+
+    def test_error_in_the_library_while_the_slides_are_put_in_place(self):
+        for name in ("rename_slide_parts", "drop_rel"):
+            for late in (False, True):
+                deck = Deck(FULL, FULL, FULL)
+                before = state(deck)
+                work, calls = getattr(deck.part, name), []
+
+                def broken(value, work=work, calls=calls, late=late):
+                    calls.append(value)
+                    if len(calls) > 1:
+                        return work(value)
+                    if late:
+                        work(value)
+                    raise RuntimeError("secret")
+
+                setattr(deck.part, name, broken)
+                self.assertEqual(apply_steps(deck, [*self.STEPS, move(1, 3)]), Refused("edit_failed"))
+                self.assertEqual(state(deck), before)
+
+    def test_link_that_comes_back_under_another_id(self):
+        deck = Deck(*(title(para(name)) for name in "abcd"))
+        self.edited(deck, delete(1))
+        drop = deck.part.drop_rel
+
+        def broken(rid):
+            deck.part.drop_rel = drop
+            drop(rid)
+            raise RuntimeError("secret")
+
+        deck.part.drop_rel = broken
+        self.assertEqual(apply_steps(deck, [delete(2)]), Refused("edit_failed"))
+        self.assertEqual((heads(deck), len(deck.part.rels)), (["b", "c", "d"], 3))
+        self.assertEqual({entry.get(RID) for entry in deck.ids}, set(deck.part.rels))
+
+    def test_undo_that_fails_does_not_raise(self):
+        with mock.patch.object(pptx_edit._Editor, "undo", side_effect=RuntimeError("secret")):
+            self.assertEqual(apply_steps(Deck(FULL), [set_title(2, "x")]), Refused("slide_missing"))
+
+    def test_deck_still_works_after_a_refusal(self):
+        deck = Deck(FULL, FULL)
+        self.assertEqual(apply_steps(deck, [*self.STEPS, delete(9)]), Refused("slide_missing"))
+        self.edited(deck, *self.STEPS)
+        self.assertEqual(heads(deck), ["x", "n"])
+
+
+class ProducerTests(Case):
+    """A deck as jarvis/studio_pptx.py makes it at its caps, by python-pptx where installed, else the stand-in."""
+
+    BULLETS = [f"{n:02d} ".ljust(500, "ş") for n in range(12)]
+    CELLS = 50, 12
+
+    def load(self):
+        rows, columns = self.CELLS
+        try:
+            pptx = importlib.import_module("pptx")
+        except ImportError:
+            level = '<a:pPr lvl="1"/>'
+            grid = table(*([cell(para("c" * 500))] * columns for _ in range(rows)))
+            start = holder('<p:ph type="ctrTitle"/>', para("t")) + holder('<p:ph type="subTitle" idx="1"/>', para("s"))
+            points = title() + body(*(para(text, props=level) for text in self.BULLETS))
+            return Deck(start, *[points] * 98, title() + grid, kind=PptxElement), None
+        deck = pptx.Presentation()
+        deck.slides.add_slide(deck.slide_layouts[0]).shapes.title.text = "t"
+        for _ in range(98):
+            slide = deck.slides.add_slide(deck.slide_layouts[1])
+            slide.shapes.title.text = "Title"
+            slide.placeholders[1].text_frame.text = "\n".join(self.BULLETS)
+            for paragraph in slide.placeholders[1].text_frame.paragraphs:
+                paragraph.level = 1
+        slide = deck.slides.add_slide(deck.slide_layouts[5])
+        slide.shapes.title.text = "Title"
+        grid = slide.shapes.add_table(rows, columns, 0, 0, 9000, 9000).table
+        for place in range(rows * columns):
+            grid.cell(place // columns, place % columns).text = "c" * 500
+        return self.reload(pptx, deck), pptx
+
+    @staticmethod
+    def reload(pptx, deck):
+        file = io.BytesIO()
+        deck.save(file)
+        return pptx.Presentation(file)
+
+    def test_deck_of_the_studio_at_its_caps(self):
+        deck, pptx = self.load()
+        steps = [set_title(1, "first"), set_bullet(2, self.BULLETS[11], "last"), set_cell(100, 1, 50, 12, "")]
+        steps += [add(1, "new", "p", "q"), move(101, 1), delete(4)]
+        self.assertEqual(apply_steps(deck, [*steps, delete(101)]), Refused("slide_missing"))
+        self.assertEqual(apply_steps(deck, steps), Edited(6))
+        if pptx:
+            deck = self.reload(pptx, deck)
+        ids = deck.part._element.sldIdLst if pptx else deck.ids
+        self.assertEqual(len(ids), 100)
+        found = []
+        for entry in list(ids)[:4]:
+            tree = deck.part.related_part(entry.get(RID)).slide.element.find(f"{P}cSld/{P}spTree")
+            found.append(["".join(t.text or "" for t in p.iter(A + "t")) for p in tree.iter(A + "p")])
+        self.assertEqual((found[0][0], found[0][-1], len(found[0])), ("Title", "", 601))
+        self.assertEqual(found[1][0], "first")
+        self.assertEqual(found[2], ["new", "p", "q"])
+        self.assertEqual(found[3], ["Title", *self.BULLETS])
+
+
+class StaticTests(unittest.TestCase):
+    def test_module_imports_only_what_it_needs(self):
+        text = (ROOT / "jarvis" / "pptx_edit.py").read_text(encoding="utf-8")
+        nodes = list(ast.walk(ast.parse(text)))
+        found = {alias.name for node in nodes if isinstance(node, ast.Import) for alias in node.names}
+        found |= {node.module for node in nodes if isinstance(node, ast.ImportFrom)}
+        self.assertEqual(found, {"copy", "re", "dataclasses"})
+        called = {node.func.id for node in nodes if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+        self.assertFalse(called & {"open", "exec", "eval", "__import__", "print"})
+
+    def test_results_carry_only_closed_reasons(self):
+        self.assertEqual((Refused("x").reason, Edited(1).steps), ("x", 1))
+        self.assertEqual(apply_steps(None, [{"op": "secret"}]), Refused("unknown_step"))
+
+
+if __name__ == "__main__":
+    unittest.main()

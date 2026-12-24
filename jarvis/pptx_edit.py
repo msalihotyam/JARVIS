@@ -1,0 +1,469 @@
+"""Apply edit steps to a loaded PowerPoint deck that the caller hands in (V2 AC5, slice PPTXEDIT1).
+
+Pure: no library import, no file, no network, no log. The caller loads the deck with python-pptx and saves it;
+here only the object it handed in is used.
+
+A step is one plain dict with exactly these keys:
+  {"op": "set_title", "slide": 1, "text": text}
+  {"op": "set_bullet", "slide": 1, "bullet": old text, "text": text}
+  {"op": "set_cell", "slide": 1, "table": 1, "row": 1, "column": 1, "text": text}     text may be ""
+  {"op": "add_slide", "after": 0, "title": text, "bullets": [text, ...]}              0 puts it first
+  {"op": "delete_slide", "slide": 1}
+  {"op": "move_slide", "slide": 1, "to": 1}                                    "to" is its new place
+Slides are counted from 1 as they stand when the step runs: later steps see earlier ones. Tables are counted
+from 1 in the order of the slide's XML, those in a group included. "bullet" is the whole text of a paragraph
+and must occur exactly once on the slide, title, tables, text boxes and groups included. In all texts "\\n" is
+a line break inside the paragraph and "\\t" a tab.
+
+Titles, bullets and cells are edited only where they are plain: a title or content placeholder or a table that
+stands directly on the slide, a title or cell of one paragraph, a paragraph of runs and line breaks. A slide
+number or date field, a link, an equation or a merged cell is refused. The new text takes the format of the
+first run it replaces, or of the paragraph end when there is no run; the bullet level stays.
+A new slide uses the first "title and content" layout of the deck; its bullets are of the first level.
+Adding, deleting or moving is refused in a deck with sections or custom shows, whose lists name the slides, and
+when the file holds a slide that is not in the slide list. A slide that another kept part links to is not
+deleted, nor is the last slide.
+
+apply_steps() never raises. The text steps run on copies, and all slides are put in place at the end; a new
+slide is made by the library and taken out again when a later step is refused. So a refusal, EDIT_FAILED
+included, leaves the slides, their order and their part names as they were. After success the shapes the caller
+took from an edited slide before are no longer part of it.
+"""
+
+import copy
+import re
+from dataclasses import dataclass
+
+MAX_STEPS = 200
+MAX_TEXT = 20_000  # characters of one text in a step
+MAX_BULLETS = 100  # bullets of one new slide
+MAX_TOTAL_CHARS = 500_000  # characters of all texts in one call
+MAX_ELEMENTS = 30_000  # XML elements of one edited slide, before and after
+MAX_DEPTH = 200  # nesting of XML elements in one edited slide
+
+BAD_DOCUMENT = "bad_input:document"
+BAD_STEPS = "bad_input:steps"
+BAD_STEP = "bad_input:step"
+BAD_TEXT = "bad_input:text"
+BAD_BULLETS = "bad_input:bullets"
+BAD_POSITION = "bad_input:position"
+UNKNOWN_STEP = "unknown_step"
+TOO_MANY_STEPS = "too_many_steps"
+TOO_MANY_CHARS = "too_many_chars"
+SLIDE_TOO_LARGE = "slide_too_large"
+SLIDE_MISSING = "slide_missing"
+SLIDE_NEEDED = "slide_needed"
+SLIDE_IN_USE = "slide_in_use"
+SLIDES_GROUPED = "slides_grouped"
+SLIDE_NOT_LISTED = "slide_not_listed"
+LAYOUT_MISSING = "layout_missing"
+TARGET_MISSING = "target_missing"
+TARGET_NOT_UNIQUE = "target_not_unique"
+TARGET_NOT_PLAIN = "target_not_plain"
+MERGED_CELL = "merged_cell"
+EDIT_FAILED = "edit_failed"
+
+_TEXT_KEYS = {  # op -> its text keys; True when the text may be empty
+    "set_title": {"text": False},
+    "set_bullet": {"bullet": False, "text": False},
+    "set_cell": {"text": True},
+    "add_slide": {"title": False},
+    "delete_slide": {},
+    "move_slide": {},
+}
+_PLACE_KEYS = {  # op -> its positions and the lowest value of each
+    "set_title": {"slide": 1},
+    "set_bullet": {"slide": 1},
+    "set_cell": {"slide": 1, "table": 1, "row": 1, "column": 1},
+    "add_slide": {"after": 0},
+    "delete_slide": {"slide": 1},
+    "move_slide": {"slide": 1, "to": 1},
+}
+_XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_BLANK = " \t\r\n"  # what XML calls white space; a no-break space is text
+_P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_RID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+_TITLES = ("title", "ctrTitle")
+_BODIES = ("obj", "body")  # "obj" is what a placeholder without a type is
+_PARTS = {  # what an editable paragraph may be made of
+    _A + "p": (_A + "pPr", _A + "r", _A + "br", _A + "endParaRPr"),
+    _A + "r": (_A + "rPr", _A + "t"),
+    _A + "br": (_A + "rPr",),
+    _A + "t": (),
+}
+_LINKS = (_A + "hlinkClick", _A + "hlinkMouseOver")
+_GROUPS = ("}custShow", "}section")
+
+
+@dataclass(frozen=True)
+class Refused:
+    reason: str
+
+
+@dataclass(frozen=True)
+class Edited:
+    steps: int
+
+
+class _Stop(Exception):
+    """Internal: carries one closed reason code, never input text."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _raw(node):
+    """The text of the element itself. python-pptx gives some elements a .text of their joined content, so
+    this asks the class that first defined .text: the one of lxml or ElementTree."""
+    own = None
+    for kind in type(node).__mro__:
+        own = kind.__dict__.get("text", own)
+    return (own.__get__(node) if hasattr(own, "__get__") else node.text) or ""
+
+
+def _words(paragraph):
+    """All text in the paragraph, whatever holds it."""
+    parts = []
+    for node in paragraph.iter():
+        text = _raw(node)
+        if node.tag == _A + "br":
+            parts.append("\n")
+        elif node.tag == _A + "t" or text.strip(_BLANK):
+            parts.append(text)
+    return "".join(parts)
+
+
+def _measure(tree):
+    """The number of elements in the tree, when it is within the limits."""
+    count = depth = 0
+    level = [tree]
+    while level:
+        count += len(level)
+        depth += 1
+        if count > MAX_ELEMENTS or depth > MAX_DEPTH:
+            raise _Stop(SLIDE_TOO_LARGE)
+        level = [child for node in level for child in node]
+    return count
+
+
+def _weight(style):
+    """What a copy of this format costs, in elements; 100 characters of values count as one."""
+    if style is None:
+        return 0
+    return sum(1 + sum(map(len, node.attrib.values())) // 100 for node in style.iter())
+
+
+class _Slide:
+    """One slide of the deck: its entry in the slide list, its part, and the copy the text steps work on."""
+
+    def __init__(self, entry, part, kind):
+        self.entry = entry
+        self.rid = entry.get(_RID)
+        self.part = part
+        self.kind = kind  # the type of the relationship that leads to it
+        self.name = part.partname
+        root = part.slide.element
+        self.live = _only(_only(root, _P + "cSld"), _P + "spTree")
+        if root.tag != _P + "sld":
+            raise _Stop(BAD_DOCUMENT)
+        self.before = list(self.live)
+        self.tree = None
+        self.count = 0
+
+    def open(self):
+        if self.tree is None:
+            self.count = _measure(self.live)
+            self.tree = copy.deepcopy(self.live)
+        return self.tree
+
+    def write(self, paragraph, text):
+        """Replace the content of this paragraph, one of the copy, by text."""
+        tags = [child.tag for child in paragraph]
+        if _A + "pPr" in tags[1:] or _A + "endParaRPr" in tags[:-1]:
+            raise _Stop(TARGET_NOT_PLAIN)
+        for node in paragraph.iter():
+            if any(child.tag not in _PARTS.get(node.tag, (child.tag,)) for child in node) or node.tag in _LINKS:
+                raise _Stop(TARGET_NOT_PLAIN)
+            if (node.tail or "").strip(_BLANK) or (node.tag != _A + "t" and _raw(node).strip(_BLANK)):
+                raise _Stop(TARGET_NOT_PLAIN)
+        end = paragraph.find(_A + "endParaRPr")
+        run = paragraph.find(_A + "r")
+        style = end if run is None else run.find(_A + "rPr")
+        pieces = text.split("\n")
+        self.count += 2 * len(pieces) * (2 + _weight(style))  # a run and a break for each
+        if self.count > MAX_ELEMENTS:
+            raise _Stop(SLIDE_TOO_LARGE)
+        content = [child for child in paragraph if child.tag == _A + "pPr"]
+        for number, piece in enumerate(pieces):
+            if number:
+                content.append(self._styled("br", style))
+            content.append(self._styled("r", style))
+            words = self.tree.makeelement(_A + "t", {})
+            words.text = piece
+            content[-1].append(words)
+        paragraph[:] = content + ([] if end is None else [end])
+
+    def _styled(self, name, style):
+        new = self.tree.makeelement(_A + name, {})
+        if style is not None:
+            props = self.tree.makeelement(_A + "rPr", dict(style.attrib))
+            props.extend(copy.deepcopy(child) for child in style)
+            new.append(props)
+        return new
+
+    def title(self):
+        """The one paragraph of the title."""
+        titles = [shape for shape in self.open().iter(_P + "sp") if _placeholder(shape) in _TITLES]
+        if not titles:
+            raise _Stop(TARGET_MISSING)
+        if len(titles) > 1:
+            raise _Stop(TARGET_NOT_UNIQUE)
+        if not any(shape is titles[0] for shape in self.tree):
+            raise _Stop(TARGET_NOT_PLAIN)
+        return _one_paragraph(titles[0].find(_P + "txBody"))
+
+    def bodies(self):
+        """The text bodies of the content placeholders that stand directly on the slide."""
+        shapes = [shape for shape in self.open().findall(_P + "sp") if _placeholder(shape) in _BODIES]
+        return [body for shape in shapes for body in shape.findall(_P + "txBody")]
+
+
+def _only(parent, tag):
+    found = parent.findall(tag)
+    if len(found) != 1:
+        raise _Stop(BAD_DOCUMENT)
+    return found[0]
+
+
+def _placeholder(shape):
+    mark = shape.find(f"{_P}nvSpPr/{_P}nvPr/{_P}ph")
+    return None if mark is None else mark.get("type", "obj")
+
+
+def _one_paragraph(body):
+    found = [] if body is None else body.findall(_A + "p")
+    if len(found) != 1:
+        raise _Stop(TARGET_NOT_PLAIN)
+    return found[0]
+
+
+def _nth(items, number, reason=TARGET_MISSING):
+    if number > len(items):
+        raise _Stop(reason)
+    return items[number - 1]
+
+
+class _Editor:
+    """The deck during one call. Until commit() only a step that adds a slide changes the deck itself."""
+
+    def __init__(self, presentation):
+        self.presentation = presentation
+        self.root = presentation.element
+        self.part = presentation.part
+        if self.root.tag != _P + "presentation":
+            raise _Stop(BAD_DOCUMENT)
+        self.list = _only(self.root, _P + "sldIdLst")
+        if any(entry.tag != _P + "sldId" for entry in self.list):
+            raise _Stop(BAD_DOCUMENT)
+        self.slides = [self._slide(entry) for entry in self.list]  # as they were, then the added ones
+        if len({id(slide.part) for slide in self.slides}) != len(self.slides):
+            raise _Stop(BAD_DOCUMENT)
+        self.original = list(self.slides)
+        self.order = list(self.slides)  # as the steps leave them
+        self.rids = set(self.part.rels)
+
+    def _slide(self, entry):
+        rid = entry.get(_RID)
+        return _Slide(entry, self.part.related_part(rid), self.part.rels[rid].reltype)
+
+    def _at(self, number):
+        return _nth(self.order, number, SLIDE_MISSING)
+
+    def set_title(self, step):
+        slide = self._at(step["slide"])
+        slide.write(slide.title(), step["text"])
+
+    def set_bullet(self, step):
+        slide = self._at(step["slide"])
+        hits = [node for node in slide.open().iter(_A + "p") if _words(node) == step["bullet"]]
+        if not hits:
+            raise _Stop(TARGET_MISSING)
+        if len(hits) > 1:
+            raise _Stop(TARGET_NOT_UNIQUE)
+        if not any(node is hits[0] for body in slide.bodies() for node in body):
+            raise _Stop(TARGET_NOT_PLAIN)
+        slide.write(hits[0], step["text"])
+
+    def set_cell(self, step):
+        slide = self._at(step["slide"])
+        table = _nth(list(slide.open().iter(_A + "tbl")), step["table"])
+        plain = slide.tree.findall(f"{_P}graphicFrame/{_A}graphic/{_A}graphicData/{_A}tbl")
+        if not any(node is table for node in plain):
+            raise _Stop(TARGET_NOT_PLAIN)
+        cell = _nth(_nth(table.findall(_A + "tr"), step["row"]).findall(_A + "tc"), step["column"])
+        if any(cell.get(name, "1") != "1" for name in ("gridSpan", "rowSpan")) or any(
+            cell.get(name, "0") not in ("0", "false") for name in ("hMerge", "vMerge")
+        ):
+            raise _Stop(MERGED_CELL)
+        slide.write(_one_paragraph(cell.find(_A + "txBody")), step["text"])
+
+    def add_slide(self, step):
+        if step["after"] > len(self.order):
+            raise _Stop(SLIDE_MISSING)
+        layouts = [layout for layout in self.presentation.slide_layouts if layout.element.get("type") == "obj"]
+        if not layouts:
+            raise _Stop(LAYOUT_MISSING)
+        self.presentation.slides.add_slide(layouts[0])
+        slide = self._slide(self.list[-1])
+        self.slides.append(slide)
+        self.order.insert(step["after"], slide)
+        bodies = slide.bodies()
+        if len(bodies) != 1 or not any(_placeholder(shape) in _TITLES for shape in slide.tree.findall(_P + "sp")):
+            raise _Stop(LAYOUT_MISSING)
+        slide.write(slide.title(), step["title"])
+        paragraph = _one_paragraph(bodies[0])
+        for bullet in step["bullets"][1:]:
+            another = copy.deepcopy(paragraph)
+            slide.count += _measure(another)
+            slide.write(another, bullet)
+            bodies[0].append(another)
+        for bullet in step["bullets"][:1]:
+            slide.write(paragraph, bullet)
+
+    def delete_slide(self, step):
+        slide = self._at(step["slide"])
+        if len(self.order) == 1:
+            raise _Stop(SLIDE_NEEDED)
+        self.order.remove(slide)
+
+    def move_slide(self, step):
+        slide = self._at(step["slide"])
+        self._at(step["to"])
+        self.order.remove(slide)
+        self.order.insert(step["to"] - 1, slide)
+
+    def check(self):
+        """Refuse a new slide order that something outside the slide list would not follow."""
+        if not self._reordered():
+            return
+        if any(type(node.tag) is str and node.tag.endswith(_GROUPS) for node in self.root.iter()):
+            raise _Stop(SLIDES_GROUPED)
+        parts = list(self.part.package.iter_parts())
+        listed = {id(slide.part) for slide in self.slides}
+        if any(part.partname.startswith("/ppt/slides/") and id(part) not in listed for part in parts):
+            raise _Stop(SLIDE_NOT_LISTED)  # its name would clash with the new names
+        gone = {id(slide.part) for slide in self._gone()}
+        leaving = {id(self.part)} | gone  # these links go away with the slide
+        for slide in self._gone():
+            leaving |= {id(part) for kind, part in _links(slide.part) if kind.endswith("/notesSlide")}
+        for part in parts:
+            if id(part) not in leaving and any(id(target) in gone for _, target in _links(part)):
+                raise _Stop(SLIDE_IN_USE)
+
+    def _reordered(self):
+        """Whether the slide list has to change; also when an added slide was deleted again."""
+        return self.order != self.original or self.slides != self.original
+
+    def _gone(self):
+        return [slide for slide in self.slides if slide not in self.order]
+
+    def commit(self):
+        for slide in self.slides:
+            if slide.tree is not None:
+                slide.live[:] = list(slide.tree)
+        if self._reordered():
+            self.list[:] = [slide.entry for slide in self.order]
+            self.part.rename_slide_parts([slide.rid for slide in self.order])
+            for slide in self._gone():
+                self.part.drop_rel(slide.rid)
+
+    def undo(self):
+        """Put everything back that commit() or a step that added a slide changed."""
+        self.list[:] = [slide.entry for slide in self.original]
+        for slide in self.original:
+            slide.live[:] = slide.before
+            slide.entry.set(_RID, self.part.relate_to(slide.part, slide.kind))
+        kept = self.rids | {slide.entry.get(_RID) for slide in self.original}
+        for rid in set(self.part.rels) - kept:
+            self.part.drop_rel(rid)
+        for slide in self.original:
+            slide.part.partname = slide.name
+
+
+def _links(part):
+    """Type and target of every link from this part to another part of the file."""
+    return [(link.reltype, link.target_part) for link in part.rels.values() if not link.is_external]
+
+
+def _text(text, may_be_empty=False):
+    if type(text) is not str or len(text) > MAX_TEXT or _XML_INVALID.search(text):
+        raise _Stop(BAD_TEXT)
+    if not text and not may_be_empty:
+        raise _Stop(BAD_TEXT)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _plan(steps):
+    """A checked private copy of every step."""
+    planned = []
+    chars = 0
+    for step in steps:
+        if type(step) is not dict:
+            raise _Stop(BAD_STEP)
+        step = dict(step)
+        if any(type(key) is not str for key in step):
+            raise _Stop(BAD_STEP)
+        op = step.get("op")
+        if type(op) is not str or op not in _TEXT_KEYS:
+            raise _Stop(UNKNOWN_STEP)
+        bullets = {"bullets"} if op == "add_slide" else set()
+        if set(step) != {"op"} | set(_TEXT_KEYS[op]) | set(_PLACE_KEYS[op]) | bullets:
+            raise _Stop(BAD_STEP)
+        for key, may_be_empty in _TEXT_KEYS[op].items():
+            step[key] = _text(step[key], may_be_empty)
+            chars += len(step[key])
+        if bullets:
+            if type(step["bullets"]) is not list or len(step["bullets"]) > MAX_BULLETS:
+                raise _Stop(BAD_BULLETS)
+            step["bullets"] = [_text(bullet) for bullet in step["bullets"]]
+            chars += sum(map(len, step["bullets"]))
+        if chars > MAX_TOTAL_CHARS:
+            raise _Stop(TOO_MANY_CHARS)
+        if any(type(step[key]) is not int or step[key] < lowest for key, lowest in _PLACE_KEYS[op].items()):
+            raise _Stop(BAD_POSITION)
+        planned.append(step)
+    return planned
+
+
+def apply_steps(presentation, steps):
+    """Edited(steps) after all steps were applied to presentation, else Refused(reason). Never raises."""
+    if type(steps) not in (list, tuple):
+        return Refused(BAD_STEPS)
+    if not steps:
+        return Refused(BAD_STEPS)
+    if len(steps) > MAX_STEPS:
+        return Refused(TOO_MANY_STEPS)
+    try:
+        steps = _plan(steps)
+        editor = _Editor(presentation)
+    except _Stop as stop:
+        return Refused(stop.reason)
+    except Exception:  # not a deck, or one that cannot be read
+        return Refused(BAD_DOCUMENT)
+    try:
+        for step in steps:
+            getattr(editor, step["op"])(step)  # op is one of _TEXT_KEYS
+        editor.check()
+        editor.commit()
+        return Edited(len(steps))
+    except _Stop as stop:
+        reason = stop.reason
+    except Exception:  # no detail leaves this module
+        reason = EDIT_FAILED
+    try:
+        editor.undo()
+    except Exception:  # the deck object itself is broken, there is nothing left to try
+        pass
+    return Refused(reason)

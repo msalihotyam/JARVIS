@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_pptx_edit.ContractTests": 0.1,
+    "tests.test_pptx_edit.PlanTests": 0.1,
+    "tests.test_pptx_edit.DocumentTests": 0.1,
+    "tests.test_pptx_edit.PlainTests": 0.1,
+    "tests.test_pptx_edit.TextTests": 0.1,
+    "tests.test_pptx_edit.OrderTests": 0.1,
+    "tests.test_pptx_edit.RollbackTests": 0.1,
+    "tests.test_pptx_edit.ProducerTests": 0.1,
+    "tests.test_pptx_edit.StaticTests": 0.1
+  }
+}
