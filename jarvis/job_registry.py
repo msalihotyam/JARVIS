@@ -7,6 +7,7 @@ network, no model call, nothing is sent by itself. No public function raises:
 every failure is a typed Refused(reason).
 """
 
+import contextlib
 import json
 import os
 import re
@@ -243,10 +244,38 @@ def _open_plain(path, flags):
     return Refused("io")
 
 
+_waits = threading.local()  # .end: time.monotonic() value at which this thread stops waiting for a journal lock
+
+
+@contextlib.contextmanager
+def _lock_deadline(end):
+    """In this thread, no wait of _lock or _held inside the block goes past end (posix: _held only)."""
+    before = getattr(_waits, "end", None)
+    _waits.end = end
+    try:
+        yield
+    finally:
+        _waits.end = before
+
+
+@contextlib.contextmanager
+def _held(lock):
+    """`with lock`, but TimeoutError when _lock_deadline ends first."""
+    end = getattr(_waits, "end", None)
+    if not lock.acquire(timeout=-1 if end is None else max(0.0, end - time.monotonic())):
+        raise TimeoutError("lock")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def _lock(fd):
     """Cross-process exclusive lock; the Windows lock byte lies past FILE_CAP so reads and writes never touch it."""
     if msvcrt:
-        deadline = time.monotonic() + LOCK_WAIT_S
+        deadline, end = time.monotonic() + LOCK_WAIT_S, getattr(_waits, "end", None)
+        if end is not None:
+            deadline = min(deadline, end)
         while True:
             os.lseek(fd, _LOCK_AT, os.SEEK_SET)  # locking() starts at the current position
             try:

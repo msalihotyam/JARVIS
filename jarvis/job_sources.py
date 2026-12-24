@@ -37,7 +37,7 @@ from jarvis import job_stop as js
 from jarvis import turn_jobs, work_card, work_inbox
 
 ELLIPSIS = "…"
-CLOSE_TIMEOUT, CLOSE_TIMEOUT_CAP = 5.0, 3600.0  # seconds of WorkRuns.close_all
+CLOSE_TIMEOUT, CLOSE_TIMEOUT_CAP = 5.0, 3600.0  # seconds of WorkRuns.close_all; the cap also of write_unsaved
 NO_CANCEL_KINDS = ("dictation",)
 UNSAVED_CAP = 200  # ended jobs that wait for the day journal; past it the oldest falls out
 PHONE_MEDIA_TITLES = {"voice": "Telefon sesi", "photo": "Telefon fotoğrafı", "document": "Telefon dosyası"}
@@ -103,7 +103,7 @@ def _run_last(folder, job, wall):
     if run is None:
         return None
     try:
-        with job_day._LOCK:
+        with jr._held(job_day._LOCK):
             lines = job_day._read(job_day._path(folder, job_day._days(wall)[1]))
         if isinstance(lines, jr.Refused):
             return Refused(lines.reason)
@@ -252,12 +252,17 @@ class Sources:
                     self._saved.add(job.id)
 
     def write_unsaved(self, timeout):
-        """The host's stop: one more try for the waiting jobs within timeout seconds. True when none waits."""
+        """The host's stop: one more try for the waiting jobs within timeout seconds, the waits for the
+        journal's locks included. True when none waits; Refused for a timeout that is no number up to the cap."""
+        if type(timeout) not in (int, float) or not timeout <= CLOSE_TIMEOUT_CAP:  # nan too
+            return Refused("bad_timeout")
+        timeout = max(0.0, timeout)
         end = time.monotonic() + timeout
-        if not self._lock.acquire(timeout=max(0.0, timeout)):
+        if not self._lock.acquire(timeout=timeout):
             return False
         try:
-            self._write_unsaved(end)
+            with jr._lock_deadline(end):
+                self._write_unsaved(end)
             return not self._late
         finally:
             self._lock.release()
@@ -746,16 +751,23 @@ _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _BOOT = re.compile(r"[0-9a-f]{16}")
 
 
-def read_work_report(path):
-    """The child's one report line, checked at byte level (another process wrote it); else None."""
+def _report_json(path):
+    """The JSON value of a report file; None when it cannot be read, is too long or repeats a key."""
+    if not isinstance(path, (str, os.PathLike)):  # open() takes a number as a file descriptor and closes it
+        return None
     try:
         with open(path, "rb") as f:
             raw = f.read(REPORT_CAP + 1)
         if len(raw) > REPORT_CAP:
             return None
-        got = json.loads(raw.decode("utf-8"))
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=jr._no_dupes)
     except (OSError, TypeError, ValueError, RecursionError):
         return None
+
+
+def read_work_report(path):
+    """The child's one report line, checked at byte level (another process wrote it); else None."""
+    got = _report_json(path)
     if type(got) is not dict or not {"end", "runs"} <= set(got) <= {"end", "runs", "reason", "lost_notices"}:
         return None
     reason, lost = got.get("reason", "-"), got.get("lost_notices", 1)  # both optional: work_proc._extras
@@ -773,14 +785,7 @@ def read_work_report(path):
 
 def read_intake_report(path):
     """The intake child's {"end", ...facts}, checked at byte level like read_work_report; else None."""
-    try:
-        with open(path, "rb") as f:
-            raw = f.read(REPORT_CAP + 1)
-        if len(raw) > REPORT_CAP:
-            return None
-        got = json.loads(raw.decode("utf-8"))
-    except (OSError, TypeError, ValueError, RecursionError):
-        return None
+    got = _report_json(path)
     if type(got) is not dict or type(got.get("end")) is not str or got["end"] not in INTAKE_ENDS:
         return None
     facts = set(got) - {"end"}

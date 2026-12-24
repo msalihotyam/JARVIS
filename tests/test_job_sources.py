@@ -640,6 +640,36 @@ class WorkReportTest(unittest.TestCase):
                 self.assertIsNone(self.read({"end": "failed", "runs": [], **extra}))
 
 
+class ReportFileTest(unittest.TestCase):
+    """PK3JOBSRC1: what both report readers refuse before they look at the fields."""
+
+    GOOD = ((src.read_work_report, b'{"end": "failed", "runs": []}', b'{"end": "done", "end": "failed", "runs": []}'),
+            (src.read_intake_report, b'{"end": "no_model"}', b'{"end": "building", "end": "no_model"}'))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = pathlib.Path(tmp.name) / "report.json"
+
+    def test_number_as_report_path_refused(self):
+        for read, good, _twice in self.GOOD:
+            self.path.write_bytes(good)
+            with self.subTest(read=read.__name__), open(self.path, "rb") as held:
+                self.assertIsNone(read(held.fileno()))
+                self.assertEqual(held.read(), good)  # neither read nor closed
+            for path in (True, 1.5, None, [], {}, os.fsencode(self.path)):
+                with self.subTest(read=read.__name__, path=path):
+                    self.assertIsNone(read(path))
+            for path in (self.path, str(self.path)):
+                self.assertEqual(read(path), json.loads(good))
+
+    def test_report_with_repeated_key_refused(self):
+        for read, _good, twice in self.GOOD:
+            self.path.write_bytes(twice)
+            with self.subTest(read=read.__name__):
+                self.assertIsNone(read(self.path))
+
+
 class IntakeReportTest(unittest.TestCase):
     """AC2WIRE1: the report of an intake child, {"end", ...facts}."""
 
@@ -1278,6 +1308,68 @@ class DayJournalTest(unittest.TestCase):
         self.assertEqual(self.stored(), [("ilk", "done"), ("ikinci", "done")])
         self.assertEqual((self.sources._late, self.sources._saved), ({}, set(ids)))
         self.assertIs(self.make().write_unsaved(5.0), True)
+
+    def test_bad_timeout_refused(self):
+        with self.failing():
+            job_id = self.job("rapor")
+        for timeout in (None, True, "5", b"5", [], {}, 1j, float("nan"), float("inf"), 10**400,
+                        src.CLOSE_TIMEOUT_CAP + 1):
+            with self.subTest(timeout=timeout):
+                self.assertEqual(self.sources.write_unsaved(timeout), src.Refused("bad_timeout"))
+        for timeout in (float("-inf"), -10**400):  # below zero is no wait, however far
+            self.assertIs(self.sources.write_unsaved(timeout), False)
+        self.assertEqual((list(self.sources._late), self.stored()), ([job_id], []))
+        self.assertIs(self.sources.write_unsaved(src.CLOSE_TIMEOUT_CAP), True)
+
+    def waiting_jobs(self):
+        """One waiting job of each path to the journal: a run reads the day file first, a send only appends."""
+        with self.failing():
+            return [self.job("rapor"), self.job_run("r1", True, self.sources)]
+
+    def test_deadline_covers_registry_lock(self):
+        """Another process holds the day file: the stop gives up at its own deadline, not after LOCK_WAIT_S."""
+        ids, clock = self.waiting_jobs(), mock.Mock(now=100.0)
+
+        def sleep(seconds):
+            clock.now += seconds
+
+        def locking(fd, mode, size):
+            if mode and clock.held:
+                raise PermissionError(13, "held")
+        fake_time = mock.Mock(monotonic=lambda: clock.now, sleep=sleep)
+        fake = mock.Mock(LK_UNLCK=0, LK_NBLCK=2, locking=locking)
+        with mock.patch.object(src, "time", fake_time), mock.patch.object(jr, "time", fake_time), \
+                mock.patch.object(jr, "msvcrt", fake):
+            for order in (ids, ids[::-1]):  # each path is the one that waits once
+                self.sources._late = {i: self.sources._late[i] for i in order}
+                clock.held, start = True, clock.now
+                self.assertIs(self.sources.write_unsaved(5.0), False)
+                self.assertGreaterEqual(clock.now, start + 5.0)
+                self.assertLess(clock.now, start + 5.1)
+                self.assertEqual(list(self.sources._late), order)
+            start = clock.now
+            self.assertIs(self.sources.write_unsaved(60.0), False)
+            self.assertGreaterEqual(clock.now, start + jr.LOCK_WAIT_S)  # a later deadline makes no wait longer
+            self.assertLess(clock.now, start + jr.LOCK_WAIT_S + 0.1)
+            start = clock.now
+            self.job("sonra")  # outside write_unsaved the full wait stands
+            self.assertGreaterEqual(clock.now, start + jr.LOCK_WAIT_S)
+            clock.held = False
+            self.assertIs(self.sources.write_unsaved(5.0), True)
+        self.assertEqual(sorted(self.stored()), [("r1", "done"), ("rapor", "done"), ("sonra", "done")])
+
+    def test_deadline_covers_the_journals_thread_lock(self):
+        ids = self.waiting_jobs()
+        for order in (ids, ids[::-1]):
+            self.sources._late, got = {i: self.sources._late[i] for i in order}, []
+            caller = threading.Thread(target=lambda out=got: out.append(self.sources.write_unsaved(0.5)), daemon=True)
+            with job_day._LOCK:
+                caller.start()
+                caller.join(30)  # a caller that waits for the lock itself never answers here
+                self.assertEqual(got, [False])
+            self.assertEqual(list(self.sources._late), order)
+        self.assertFalse(job_day._LOCK.locked())
+        self.assertIs(self.sources.write_unsaved(30.0), True)
 
     def test_neg_a_waiting_end_that_a_stop_replaces_writes_one_line(self):
         """The worker ends while its stopper runs; writing that end and the stop would put the job in twice."""

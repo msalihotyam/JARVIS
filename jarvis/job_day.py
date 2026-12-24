@@ -52,7 +52,7 @@ def append(folder, job, wall):
         row = {"id": job.id, "kind": job.kind, "title": title, "state": job.state,
                "started": job.started, "ended": job.ended}
         line = json.dumps(row, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
-        with _LOCK:
+        with jr._held(_LOCK):
             got = _write(_path(folder, days[1]), line)
             if got is None:
                 _drop_old(folder, days[0])
