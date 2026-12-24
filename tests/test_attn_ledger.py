@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from jarvis import attn_ledger
-from jarvis.attn_ledger import Refused, claim_step, daily, load, mark_seen, raise_alert, release_step
+from jarvis.attn_ledger import Clock, Refused, claim_step, daily, last_at, load, mark_seen, raise_alert, release_step
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, deep_json, each
 
 T0 = 1_800_000_000
@@ -730,24 +730,70 @@ class AlertTests(_Base):
                 self.ok(raise_alert(self.path, "a", "A", T0))
                 self.ok(raise_alert(self.path, "b", "A", T0 + 10))
                 record()
-                self.ok(raise_alert(self.path, "c", "A", T0 + 5, now=T0 + 90))
+                at_first = last_at(self.path)
+                self.assertEqual(at_first, at)
+                self.ok(raise_alert(self.path, "c", "A", T0 + 5, clock=Clock(T0 + 90, at_first)))
                 self.assertEqual(self.alert("c").raised_at, at)
-                self.ok(raise_alert(self.path, "d", "A", T0 + 80, now=T0 + 90))
+                self.ok(raise_alert(self.path, "d", "A", T0 + 80, clock=Clock(T0 + 90, at_first)))
                 self.assertEqual(self.alert("d").raised_at, T0 + 80)  # its own time when that is later
                 self.ok(mark_seen(self.path, "a", T0 + 100))
                 self.assertEqual(self.alert("a").seen_after, 100)
 
     def test_neg_alert_found_late_after_a_set_back_clock(self):
         self.ok(raise_alert(self.path, "a", "A", T0 + 1000))
-        self.ok(raise_alert(self.path, "b", "A", T0, now=T0 + 50))  # never after now
+        self.ok(raise_alert(self.path, "b", "A", T0, clock=Clock(T0 + 50, T0 + 1000)))  # never after now
         self.assertEqual(self.alert("b").raised_at, T0 + 50)
-        self.ok(raise_alert(self.path, "c", "A", T0, now=T0 + 70))  # from here on the new clock counts
+        self.ok(raise_alert(self.path, "c", "A", T0, clock=Clock(T0 + 70, T0 + 1000)))  # from here on the new clock counts
         self.assertEqual(self.alert("c").raised_at, T0 + 50)
 
     def test_neg_bad_now_is_refused(self):
         each(self, [*(bad for bad in HOSTILE_NUMBERS if bad is not None), 0, -1, T0 * 1000],  # None: not given
-             lambda now: self.no(raise_alert(self.path, "job:1", "A", T0, now=now), "bad_time"))
+             lambda now: self.no(raise_alert(self.path, "job:1", "A", T0, clock=Clock(now)), "bad_time"))
         self.assertFalse(self.path.exists())
+
+    def test_neg_no_record_of_a_pass_is_dated_before_one_written_meanwhile(self):
+        for late in (3, 6, 120):
+            with self.subTest(late):
+                self.path = self.root / f"{late}.jsonl"
+                for key in "abc":
+                    self.ok(raise_alert(self.path, key, "A", T0))
+                clock = Clock(T0 + 10, last_at(self.path))
+                self.ok(mark_seen(self.path, "a", T0 + 10 + late))
+                self.ok(attn_ledger.plan_route(self.path, "b", ("ring",), T0 + 10, clock))
+                self.ok(claim_step(self.path, "b", "ring", 1, T0 + 10, clock))
+                self.assertEqual((clock.at, self.alert("b").steps[("ring", 1)]), (T0 + 10 + late,) * 2)
+                self.ok(release_step(self.path, "b", "ring", 1, clock.at, T0 + 10, clock))
+                self.ok(mark_seen(self.path, "b", T0 + 200))
+                self.ok(mark_seen(self.path, "c", T0 + 200))
+                self.assertEqual(self.seen_times(), [10 + late, 200, 200])
+
+    def test_neg_clock_set_back_is_still_seen_with_a_clock(self):
+        for back, after in ((5, 100), (6, None)):
+            with self.subTest(back):
+                self.path = self.root / f"{back}.jsonl"
+                self.ok(raise_alert(self.path, "a", "A", T0))
+                self.ok(raise_alert(self.path, "b", "A", T0 + 50))
+                clock = Clock(T0 + 50 - back, last_at(self.path))
+                self.ok(claim_step(self.path, "b", "ring", 1, clock.now, clock))
+                self.ok(mark_seen(self.path, "a", T0 + 100))
+                self.assertEqual((clock.at, self.alert("a").seen_after), (T0 + 50 if after else T0 + 44, after))
+
+    def test_neg_record_written_meanwhile_counts_after_a_set_back_clock_too(self):
+        self.ok(raise_alert(self.path, "a", "A", T0 + 1000))
+        clock = Clock(T0 + 10, last_at(self.path))
+        self.ok(raise_alert(self.path, "b", "A", T0 + 10, clock=clock))
+        self.ok(mark_seen(self.path, "a", T0 + 130))
+        self.ok(claim_step(self.path, "b", "ring", 1, T0 + 10, clock))
+        self.assertEqual(clock.at, T0 + 130)
+        self.ok(mark_seen(self.path, "b", T0 + 200))
+        self.assertEqual(self.alert("b").seen_after, 190)
+
+    def test_neg_last_at_without_a_sound_ledger(self):
+        self.assertEqual(last_at(self.path), 0)
+        self.assertFalse(self.path.exists())
+        self.path.write_text("{broken\n", encoding="utf-8")
+        self.assertEqual(last_at(self.path), load(self.path))
+        self.assertIsInstance(last_at(self.path), Refused)
 
     def test_neg_small_steps_back_add_up(self):
         """The latest time stays the latest: each record is just 3 s earlier than the one before it."""

@@ -107,6 +107,20 @@ class Alert:
         return self.closed_at - self.chain.first_at
 
 
+@dataclass
+class Clock:
+    """The one time a pass works with, however long it takes. Other callers may write later records meanwhile."""
+
+    now: float
+    began: float = 0  # last_at() when the pass began
+    at: float = 0  # when the last record written with this clock is dated
+
+    @property
+    def back(self):
+        """The clock was really set back before the pass; a record written during the pass is no sign of that."""
+        return self.now < self.began - _LATE_S
+
+
 class _Stop(Exception):
     """Ends a call with this reason; never leaves the module."""
 
@@ -122,35 +136,48 @@ def load(path):
     return _guarded(run)
 
 
-def raise_alert(path, key, tier, at, replaces=None, now=None):
+def last_at(path):
+    """When the last record is dated (no ledger yet: 0), else Refused."""
+    def run():
+        name = _path(path)
+        if not _there(name) and not _there(name + ".lock"):
+            return 0
+        with _locked(name) as lock:
+            return _read(name, lock)[2]
+    return _guarded(run)
+
+
+def raise_alert(path, key, tier, at, replaces=None, clock=None):
     """True once the alert is on disk, else Refused ("already_raised" when this key was ever raised before).
 
     replaces names the open alert that this one updates; the old one closes in the same line. All writers here: Refused
     is truthy, so test `is True`. "unknown" means the record may have landed; every other reason means it did not.
 
-    now is for an event that began before it was found: the alert is then dated at, but not before the last record of
-    the ledger, which would read as a clock set back, and never after now.
+    clock (here and in the steps) is for a pass, which writes many records at its one now: a record is then dated at,
+    but not before the last record of the ledger, which would read as a clock set back. After a real one its
+    first record is never dated after now.
     """
-    return _commit(path, {"event": "raised", "key": key, "at": at, "tier": tier, "replaces": replaces}, now)
+    return _commit(path, {"event": "raised", "key": key, "at": at, "tier": tier, "replaces": replaces}, clock)
 
 
-def plan_route(path, key, steps, at):
+def plan_route(path, key, steps, at, clock=None):
     """True once it is on disk which steps this open alert gets, else Refused ("already_planned": a route never changes)."""
     return _commit(path, {"event": "planned", "key": key, "at": at,
-                          "steps": list(steps) if type(steps) is tuple else None})
+                          "steps": list(steps) if type(steps) is tuple else None}, clock)
 
 
-def claim_step(path, key, step, n, at):
+def claim_step(path, key, step, n, at, clock=None):
     """True for the one caller that may now send repeat n of this step of an open alert, else Refused."""
-    return _commit(path, {"event": "step", "key": key, "at": at, "step": step, "n": n})
+    return _commit(path, {"event": "step", "key": key, "at": at, "step": step, "n": n}, clock)
 
 
-def release_step(path, key, step, n, claimed_at, at):
+def release_step(path, key, step, n, claimed_at, at, clock=None):
     """Give the claim made at claimed_at back after the output said that nothing was sent.
 
     The step can be claimed again, at another time than claimed_at ("already_released").
     """
-    return _commit(path, {"event": "released", "key": key, "at": at, "step": step, "n": n, "claimed_at": claimed_at})
+    return _commit(path, {"event": "released", "key": key, "at": at, "step": step, "n": n, "claimed_at": claimed_at},
+                   clock)
 
 
 def mark_seen(path, key, at):
@@ -228,23 +255,27 @@ def _hold(path):
     return os.path.normcase(name), fd
 
 
-def _commit(path, record, now=None):
+def _commit(path, record, clock=None):
     def run():
         rec = {**record, "mode": MODE}
         _check(rec)
-        if now is not None and not _time_ok(now):
+        if clock is not None and not _time_ok(clock.now):
             raise _Stop("bad_time")
         name = _path(path)
         with _locked(name) as lock:
             alerts, size, latest = _read(name, lock)
-            if now is not None:  # under the lock: no other record can come in between
-                rec["at"] = min(now, max(rec["at"], latest))
+            if clock is not None:  # under the lock: no other record can come in between
+                rec["at"] = max(min(rec["at"], clock.now), latest)
+                if clock.back and not clock.at:  # its first record; what is later than that one came during the pass
+                    rec["at"] = min(rec["at"], clock.now)
             _apply(alerts, rec)  # the compare: a second caller stops here
             data = _line(rec)
             if size + len(data) > MAX_BYTES:
                 raise _Stop("store_full")
             _append(name, data, size)
             _note(lock, size + len(data))
+            if clock is not None:
+                clock.at = rec["at"]
         return True
     return _guarded(run)
 

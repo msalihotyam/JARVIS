@@ -119,19 +119,20 @@ class _Refuse(Exception):
 class _Claims:
     """The one claim store: of an event when ``step`` is empty, else of one step of an alert."""
 
-    def __init__(self, path: object, now: int, tier: str = "", step: str = "", n: int = 0,
+    def __init__(self, path: object, clock: attn_ledger.Clock, tier: str = "", step: str = "", n: int = 0,
                  pending: _Pending | None = None, at: int = 0) -> None:
-        self._path, self._now, self._tier, self._step, self._n = path, now, tier, step, n
-        self._at = at  # when the event began
+        self._path, self._clock, self._tier, self._step, self._n = path, clock, tier, step, n
+        self._at = at  # when the event began, or when the step was claimed
         self._pending = pending
         self.reason = ""  # why the last claim or release was refused
 
     def claim(self, key: str) -> bool:
         if self._step:
-            got = attn_ledger.claim_step(self._path, key, self._step, self._n, self._now)
+            got = attn_ledger.claim_step(self._path, key, self._step, self._n, self._clock.now, self._clock)
         else:
-            got = attn_ledger.raise_alert(self._path, key, self._tier, self._at, now=self._now)
+            got = attn_ledger.raise_alert(self._path, key, self._tier, self._at, clock=self._clock)
         if self._ok(got):
+            self._at = self._clock.at
             return True
         if self.reason in _TAKEN:
             return False
@@ -140,10 +141,11 @@ class _Claims:
     def release(self, key: str) -> bool:
         if not self._step:
             return False
-        if self._ok(attn_ledger.release_step(self._path, key, self._step, self._n, self._now, self._now)):
+        if self._ok(attn_ledger.release_step(self._path, key, self._step, self._n, self._at, self._clock.now,
+                                             self._clock)):
             return True
         if self._pending is not None and self.reason != "not_claimed":
-            self._pending.append((key, self._step, self._n, self._now))
+            self._pending.append((key, self._step, self._n, self._at))
         return False
 
     def _ok(self, got: object) -> bool:
@@ -185,9 +187,13 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
           dora: object, mode: str, pending: _Pending) -> Result:
     problems: list[str] = []
     waits: list[int] = []
-    settled = _settle(path, now, pending, problems, waits)
+    began = attn_ledger.last_at(path)
+    if isinstance(began, attn_ledger.Refused):
+        raise _Refuse("ledger", began.reason)
+    clock = attn_ledger.Clock(now, began)
+    settled = _settle(path, clock, pending, problems, waits)
     known = _load(path)
-    raised = _raise(path, now, _events(facts, now, known, problems), problems, waits)
+    raised = _raise(path, clock, _events(facts, now, known, problems), problems, waits)
     alerts = _load(path)
     problems += [f"{step}:given_up" for key, step in settled if key in alerts and _given_up(alerts[key], step)]
     del pending[:len(settled)]  # only now: a pass that stopped before this line names them the next time
@@ -195,7 +201,7 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
     focus = seen_as.state
     if focus == attn_plan.UNKNOWN:
         problems.append(f"focus:{seen_as.reason}")
-    words, rows = _rows(alerts, dora, problems)
+    words, rows = _rows(alerts, clock, dora, problems)
     plan = attn_plan.plan(rows, focus, now, _told_today(alerts, now))
     if isinstance(plan, attn_plan.Refusal):
         raise _Refuse("plan", plan.reason)
@@ -209,7 +215,7 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
         alert, channel = alerts[step.alert_id], step.channel
         if alert.tier == "B" and not _route(alert):
             if alert.key not in routed:
-                routed[alert.key] = _write_route(path, now, alert.key, plan.steps, problems, waits)
+                routed[alert.key] = _write_route(path, clock, alert.key, plan.steps, problems, waits)
             if not routed[alert.key]:
                 continue
         if _given_up(alert, channel):
@@ -225,7 +231,7 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
             if fresh.state == attn_plan.UNKNOWN:
                 problems.append(f"focus:{fresh.reason}")
             step = replace(step, sound=attn_plan.sound(alert.tier, channel, fresh.state, now))
-        store = _Claims(path, now, step=channel, n=n, pending=pending)
+        store = _Claims(path, clock, step=channel, n=n, pending=pending)
         state, code = _do(step, words[step.alert_id], store, outputs, mode)
         if code:
             problems.append(f"{channel}:{code}")
@@ -247,30 +253,31 @@ def _load(path: object) -> dict[str, Any]:
     return got
 
 
-def _settle(path: object, now: int, pending: _Pending, problems: list[str],
+def _settle(path: object, clock: attn_ledger.Clock, pending: _Pending, problems: list[str],
             waits: list[int]) -> list[tuple[str, str]]:
     """Give back the claims an earlier pass could not; the (alert id, step) of those that are settled."""
     settled: list[tuple[str, str]] = []
     for key, step, n, claimed_at in pending:
-        got = attn_ledger.release_step(path, key, step, n, claimed_at, now)
+        got = attn_ledger.release_step(path, key, step, n, claimed_at, clock.now, clock)
         reason = "" if got is True else str(getattr(got, "reason", "unknown"))
         if reason and reason != "not_claimed":  # about the file, so the others would be refused too
             problems.append(f"{step}:{reason}")
-            waits.append(now + attn_plan.RECHECK_S)
+            waits.append(int(clock.now) + attn_plan.RECHECK_S)
             break
         settled.append((key, step))
     return settled
 
 
-def _write_route(path: object, now: int, key: str, steps: tuple[attn_plan.Step, ...],
+def _write_route(path: object, clock: attn_ledger.Clock, key: str, steps: tuple[attn_plan.Step, ...],
                  problems: list[str], waits: list[int]) -> bool:
-    got = attn_ledger.plan_route(path, key, tuple(step.channel for step in steps if step.alert_id == key), now)
+    got = attn_ledger.plan_route(path, key, tuple(step.channel for step in steps if step.alert_id == key),
+                                 clock.now, clock)
     if got is True:
         return True
     reason = str(getattr(got, "reason", "unknown"))
     if reason not in _TAKEN:
         problems.append(f"route:{reason}")
-        waits.append(now + attn_plan.RECHECK_S)
+        waits.append(int(clock.now) + attn_plan.RECHECK_S)
     return False
 
 
@@ -298,7 +305,7 @@ def _events(facts: Facts, now: int, known: dict[str, Any], problems: list[str]) 
     return sorted(new, key=lambda event: (event.tier, event.at, event.id))
 
 
-def _raise(path: object, now: int, events: list[attn_events.Event], problems: list[str],
+def _raise(path: object, clock: attn_ledger.Clock, events: list[attn_events.Event], problems: list[str],
            waits: list[int]) -> tuple[str, ...]:
     """Record each event at its own time, the oldest first; the ids come back in the order of ``events``.
 
@@ -306,19 +313,25 @@ def _raise(path: object, now: int, events: list[attn_events.Event], problems: li
     """
     raised: set[str] = set()
     for event in sorted(events, key=lambda event: event.at):
-        store = _Claims(path, now, tier=event.tier, at=max(event.at, 1))  # the ledger knows no time 0
+        store = _Claims(path, clock, tier=event.tier, at=max(event.at, 1))  # the ledger knows no time 0
         got = attn_events.raise_once(event, store, lambda _: True)  # the record is the raise
         if isinstance(got, attn_events.Event):
             raised.add(got.id)
         elif got.reason != "already_raised":
             problems.append(f"raise:{store.reason or got.reason}")
-            waits.append(now + attn_plan.RECHECK_S)
+            waits.append(int(clock.now) + attn_plan.RECHECK_S)
     return tuple(event.id for event in events if event.id in raised)
 
 
-def _rows(alerts: dict[str, Any], dora: object, problems: list[str],
+def _rows(alerts: dict[str, Any], clock: attn_ledger.Clock, dora: object, problems: list[str],
           ) -> tuple[dict[str, attn_tg.Alert], list[attn_plan.Alert]]:
-    """The open alerts with a step left: their words and their rows for the plan."""
+    """The open alerts with a step left: their words and their rows for the plan.
+
+    For the plan, which refuses a time after now, a record written during the pass counts as now. A later time from
+    before a clock set back stays as it is.
+    """
+    def time(at: float) -> int:
+        return int(at if clock.back and at > clock.at else min(at, clock.now))
     words: dict[str, attn_tg.Alert] = {}
     rows: list[attn_plan.Alert] = []
     left = [alert for alert in alerts.values() if alert.state == "open" and not _finished(alert)]
@@ -335,10 +348,10 @@ def _rows(alerts: dict[str, Any], dora: object, problems: list[str],
         sent: dict[str, int] = {}
         for (step, _), at in alert.steps.items():
             if step in attn_plan.CHANNELS:  # the ledger also knows "voice"; the plan would refuse the alert
-                sent[step] = max(int(at), sent.get(step, 0))
+                sent[step] = max(time(at), sent.get(step, 0))
         route = tuple(step for step in _route(alert) if not _given_up(alert, step)) if alert.tier == "B" else ()
         words[alert.key] = attn_tg.Alert(alert.key, alert.tier, said.text, about_dora, kind)
-        rows.append(attn_plan.Alert(alert.key, alert.tier, int(alert.raised_at), sent=sent, route=route,
+        rows.append(attn_plan.Alert(alert.key, alert.tier, time(alert.raised_at), sent=sent, route=route,
                                     begun=bool(_tried(alert))))
     return words, rows
 

@@ -581,8 +581,8 @@ class PassTest(LiveWorld):
         alert, = self.ledger().values()
         self.assertEqual((alert.steps, [step for step, _, _ in alert.released]), ({}, ["telegram"]))
         self.answer["telegram"] = Ok({})
-        got = self.tick(place="away", found=facts(runs=self.runs(3, prefix="b")))
-        self.assertEqual(self.took(got), ["telegram"] * 3)  # it holds one of the four places, not two
+        got = self.tick(place="away", found=facts(runs=self.runs(4, prefix="b")))
+        self.assertEqual(self.took(got), ["telegram"] * 3 + ["summary"])  # it holds one of the four places, not two
         self.assertEqual(self.took(self.tick(NOW + 300, "away")), ["telegram"])  # not one line in the summary
 
     def test_neg_written_route_decides_when_ring_and_toast_could_not_be_claimed(self):
@@ -777,10 +777,63 @@ class PassTest(LiveWorld):
         self.assertEqual((self.took(got), got.problems), (ROUTE, ()))
 
     def test_neg_row_that_the_plan_refuses_is_reported(self):
-        self.urgent(at=NOW + 3)
+        self.urgent(at=NOW + 6)
         got = self.tick()
         self.assertEqual((got.steps, got.problems), ((), ("plan:time_ahead",)))
         self.assertEqual(got.wake_at, NOW + attn_plan.RECHECK_S)
+
+    def test_neg_alert_dated_a_moment_after_now_is_shown(self):
+        self.urgent(at=NOW + 3)
+        got = self.tick()
+        self.assertEqual((self.took(got), got.problems), (ROUTE, ()))
+
+    def test_neg_ledger_that_cannot_be_read_at_the_start_ends_the_pass(self):
+        self.urgent()
+        with mock.patch.object(attn_ledger, "last_at", return_value=attn_ledger.Refused("locked")):
+            self.assertEqual(self.tick(), Refusal("ledger", "locked"))
+        self.assertEqual((self.calls, [dict(alert.steps) for alert in self.ledger().values()]), ([], [{}]))
+
+    def test_neg_seen_time_survives_a_record_written_during_the_pass(self):
+        """He marks another alert as seen while the pass runs: before an event is raised, or during the ring."""
+        real = attn_run.attn_events.run_events
+        for late in (3, 6, 120):
+            for where in ("events", "ring"):
+                with self.subTest(late=late, where=where):
+                    self.path = f"{self.path}.{late}{where}"
+                    self.calls.clear()
+                    self.urgent("money:1")
+                    self.urgent("money:2", tier="C")
+
+                    def seen(got, late=late):
+                        if self.ledger()["money:2"].state == "open":
+                            self.assertIs(attn_ledger.mark_seen(self.path, "money:2", NOW + late), True)
+                        return got
+                    self.answer["ring"] = (lambda _, seen=seen: seen(True)) if where == "ring" else True
+                    during = (lambda *args, seen=seen: seen(real(*args))) if where == "events" else real
+                    with mock.patch.object(attn_run.attn_events, "run_events", side_effect=during):
+                        got = self.tick(found=facts([job()], self.runs(1)))
+                    self.assertEqual([step.channel for step in got.steps if step.alert_id == "money:1"], ROUTE)
+                    self.assertNotIn("plan:time_ahead", got.problems)
+                    self.assertIs(attn_ledger.mark_seen(self.path, "money:1", NOW + 130), True)
+                    self.assertEqual(self.ledger()["money:1"].seen_after, 130)
+
+    def test_neg_step_claimed_after_a_later_record_is_given_back(self):
+        """The claim is dated later than now, so it must be given back at that time, at once or in the next pass."""
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                self.path = f"{self.path}.{locked}"
+                self.calls.clear()
+                self.urgent()
+                self.urgent("money:2", tier="C")
+                self.answer["ring"] = lambda _: attn_ledger.mark_seen(self.path, "money:2", NOW + 6)
+                self.answer["telegram"] = Refused(400)
+                real, held = attn_ledger.release_step, attn_ledger.Refused("locked")
+                with mock.patch.object(attn_ledger, "release_step", side_effect=lambda *a: held if locked else real(*a)):
+                    self.tick()
+                self.answer.update(ring=True, telegram=Ok({}))
+                self.assertEqual(self.took(self.tick(NOW + 60)), [])
+                self.assertNotIn(("telegram", 1), self.ledger()[A].steps)
+                self.assertEqual(self.took(self.tick(NOW + 366)), ["telegram"])
 
     def test_neg_unknown_focus_is_reported(self):
         self.urgent()
