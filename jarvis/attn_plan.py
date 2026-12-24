@@ -277,8 +277,12 @@ def _done(alert: Alert, focus: str, now: int) -> tuple[list[str], list[int]]:
     return due if waits else ["ring", *due], waits
 
 
-def sound(tier: str, channel: str, focus: str, now: int) -> bool:
-    """Only an urgent alert may be heard; in a meeting nothing is."""
+def sound(tier: object, channel: object, focus: object, now: object) -> bool:
+    """Only an urgent alert may be heard; in a meeting nothing is. Bad input is quiet: callers use the answer as a bool."""
+    if type(tier) is not str or type(channel) is not str or type(focus) is not str or focus not in FOCUS:
+        return False
+    if type(now) is not int or not 0 <= now <= MAX_TIME:
+        return False
     if tier != "A" or focus == MEETING:
         return False
     if channel == "toast":  # the room is quiet at night and while he talks

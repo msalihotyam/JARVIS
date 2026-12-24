@@ -1,6 +1,7 @@
 """E3RUN1: the attention engine with the real modules, a TEMP ledger and fake outputs. No clock, no network."""
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -574,6 +575,16 @@ class PassTest(LiveWorld):
         got = self.tick(now + 60, "away", facts(runs=self.runs(5, now, "new")))
         self.assertEqual([self.of(got, f"new{n}") for n in range(5)], [["telegram"]] * 4 + [["summary"]])
 
+    def test_returned_claim_counts_as_begun(self):
+        self.answer["telegram"] = Refused(403)
+        self.tick(place="away", found=facts(runs=self.runs(1, prefix="z")))
+        alert, = self.ledger().values()
+        self.assertEqual((alert.steps, [step for step, _, _ in alert.released]), ({}, ["telegram"]))
+        self.answer["telegram"] = Ok({})
+        got = self.tick(place="away", found=facts(runs=self.runs(3, prefix="b")))
+        self.assertEqual(self.took(got), ["telegram"] * 3)  # it holds one of the four places, not two
+        self.assertEqual(self.took(self.tick(NOW + 300, "away")), ["telegram"])  # not one line in the summary
+
     def test_neg_written_route_decides_when_ring_and_toast_could_not_be_claimed(self):
         with self.locked("ring", "toast"):
             self.assertEqual(self.took(self.tick(found=facts(runs=self.runs(1)))), ["telegram"])
@@ -641,6 +652,46 @@ class PassTest(LiveWorld):
         found = facts(runs=self.runs(1))
         self.assertEqual(self.took(self.tick(place="away", found=found)), ["telegram"])
         self.assertEqual(self.tick(NOW + 60, found=found).steps, ())
+
+    def raised(self):
+        return {key.partition(":")[0]: alert.raised_at for key, alert in self.ledger().items()}
+
+    def test_each_event_claimed_at_its_time(self):
+        old = replace(job(), started=MS - 400_000, ended=MS - 300_000)
+        got = self.tick(found=facts([old], self.runs(1), usage=97))
+        self.assertEqual(self.raised(), {"job_done": NOW - 300, "run_decision": NOW - 60, "quota_limit": NOW})
+        self.assertEqual([key.partition(":")[0] for key in got.raised], ["run_decision", "quota_limit", "job_done"])
+        for key in self.ledger():  # the older record did not come after a newer one
+            self.assertIs(attn_ledger.mark_seen(self.path, key, NOW + 10), True)
+        self.assertEqual({key.partition(":")[0]: alert.seen_after for key, alert in self.ledger().items()},
+                         {"job_done": 310, "run_decision": 70, "quota_limit": 10})
+
+    def test_neg_event_is_not_dated_before_the_last_record(self):
+        def step():
+            self.assertIs(attn_ledger.claim_step(self.path, A, "ring", 1, NOW - 20), True)
+
+        def seen():
+            self.assertIs(attn_ledger.mark_seen(self.path, A, NOW - 10), True)
+        for name, record, at in (("raised", lambda: None, NOW - 50), ("step", step, NOW - 20), ("seen", seen, NOW - 10)):
+            with self.subTest(name):
+                self.path += "x"
+                self.urgent("money:1", NOW - 90)
+                self.urgent(at=NOW - 50)
+                record()
+                self.tick(found=facts(runs=self.runs(1)))
+                self.assertEqual(self.raised()["run_decision"], at)
+                self.assertIs(attn_ledger.mark_seen(self.path, "money:1", NOW + 10), True)
+                self.assertEqual(self.ledger()["money:1"].seen_after, 100)
+
+    def test_neg_event_is_not_dated_after_now_when_the_clock_was_set_back(self):
+        self.urgent(at=NOW + 100)
+        self.tick(found=facts(runs=self.runs(1)))
+        self.assertEqual(self.raised()["run_decision"], NOW)
+
+    def test_neg_event_at_time_zero_is_still_recorded(self):
+        run = WorkRun("r0", RunState.NEEDS_INPUT, when(0), when(0), resume_state=RunState.BUILDING)
+        got = self.tick(found=facts(runs=[run]))
+        self.assertEqual((len(got.raised), self.raised(), got.problems), (1, {"run_decision": 1}, ()))
 
     def test_neg_known_event_is_not_written_again(self):
         self.tick(found=facts([job()]))

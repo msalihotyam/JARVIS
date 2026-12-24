@@ -398,6 +398,35 @@ class TestRefusals(unittest.TestCase):
                                        Refused(3, "duplicate_id")))
         self.assertEqual({s.alert_id for s in got.steps}, {"ok"})
 
+    def test_unsound_plan_input_refused(self):
+        class Yes:
+            __hash__ = None
+
+            def __eq__(self, other):
+                return True
+
+            def __ne__(self, other):
+                return False
+
+        class Boom(Yes):
+            def __eq__(self, other):
+                raise ValueError("private")
+            __ne__ = __eq__
+
+        good = {"tier": "A", "channel": "telegram", "focus": "active", "now": NOON}
+        for channel in ("telegram", "toast"):
+            self.assertIs(ap.sound(**{**good, "channel": channel}), True)
+        for now in (0, ap.MAX_TIME):
+            self.assertIs(ap.sound(**{**good, "now": now}), True)
+        words = (None, 1, "", "x", ["A"], Yes(), Boom(), *HOSTILE_TEXT, *HOSTILE_JSON)
+        times = (-1, ap.MAX_TIME + 1, True, 1.0, "1", None, float("nan"), Yes(), Boom(), *HOSTILE_TEXT, *HOSTILE_JSON)
+        for name, values in (("tier", words), ("channel", words), ("focus", words), ("now", times)):
+            for n, value in enumerate(values):
+                with self.subTest(name=name, n=n):
+                    if name == "now" and type(value) is int and 0 <= value <= ap.MAX_TIME:
+                        continue
+                    self.assertIs(ap.sound(**{**good, name: value}), False)
+
     def test_neg_half_made_alert_does_not_raise(self):
         self.refused(ap.plan([object.__new__(Alert)], "active", NOON, 0), "internal")
         self.assertEqual(Refusal("no such reason").message, ap.REASONS["internal"])

@@ -185,7 +185,8 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
     problems: list[str] = []
     waits: list[int] = []
     settled = _settle(path, now, pending, problems, waits)
-    raised = _raise(path, now, _events(facts, now, _load(path), problems), problems, waits)
+    known = _load(path)
+    raised = _raise(path, now, _latest(known), _events(facts, now, known, problems), problems, waits)
     alerts = _load(path)
     problems += [f"{step}:given_up" for key, step in settled if key in alerts and _given_up(alerts[key], step)]
     del pending[:len(settled)]  # only now: a pass that stopped before this line names them the next time
@@ -296,18 +297,28 @@ def _events(facts: Facts, now: int, known: dict[str, Any], problems: list[str]) 
     return sorted(new, key=lambda event: (event.tier, event.at, event.id))
 
 
-def _raise(path: object, now: int, events: list[attn_events.Event], problems: list[str],
+def _latest(alerts: dict[str, Any]) -> int:
+    """The latest time in the ledger, 0 when it is empty."""
+    return int(max((max(alert.chain.latest_at, alert.closed_at or 0) for alert in alerts.values()), default=0))
+
+
+def _raise(path: object, now: int, latest: int, events: list[attn_events.Event], problems: list[str],
            waits: list[int]) -> tuple[str, ...]:
-    raised: list[str] = []
-    for event in events:
-        store = _Claims(path, now, tier=event.tier)
+    """Record each event at its own time, the oldest first; the ids come back in the order of ``events``.
+
+    A record earlier than one before it reads as a clock set back, so none is dated before ``latest``.
+    """
+    raised: set[str] = set()
+    for event in sorted(events, key=lambda event: event.at):
+        at = min(now, max(event.at, latest, 1))  # the ledger knows no time 0
+        store = _Claims(path, at, tier=event.tier)
         got = attn_events.raise_once(event, store, lambda _: True)  # the record is the raise
         if isinstance(got, attn_events.Event):
-            raised.append(got.id)
+            raised.add(got.id)
         elif got.reason != "already_raised":
             problems.append(f"raise:{store.reason or got.reason}")
             waits.append(now + attn_plan.RECHECK_S)
-    return tuple(raised)
+    return tuple(event.id for event in events if event.id in raised)
 
 
 def _rows(alerts: dict[str, Any], dora: object, problems: list[str],

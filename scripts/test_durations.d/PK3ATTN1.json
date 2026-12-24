@@ -1,0 +1,9 @@
+{"version": 1, "classes": {}, "tests": {
+  "tests.test_attn_ledger.FileTests.test_linked_lock_file_refused": 0.1,
+  "tests.test_attn_plan.TestRefusals.test_unsound_plan_input_refused": 0.1,
+  "tests.test_attn_run.PassTest.test_each_event_claimed_at_its_time": 0.2,
+  "tests.test_attn_run.PassTest.test_neg_event_at_time_zero_is_still_recorded": 0.1,
+  "tests.test_attn_run.PassTest.test_neg_event_is_not_dated_after_now_when_the_clock_was_set_back": 0.1,
+  "tests.test_attn_run.PassTest.test_neg_event_is_not_dated_before_the_last_record": 0.3,
+  "tests.test_attn_run.PassTest.test_returned_claim_counts_as_begun": 0.2
+}}

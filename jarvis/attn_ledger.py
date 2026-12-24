@@ -213,6 +213,7 @@ def _guarded(run):
 
 def _hold(path):
     name = _path(path)
+    _plain(name + ".lock.lock")  # before the open: that would make the file a link points to
     fd = _open(name + ".lock.lock", os.O_RDWR | os.O_CREAT)
     try:
         _os_lock(fd)

@@ -268,6 +268,14 @@ class FileTests(_Base):
                 self.all_refuse("not_plain_file")
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_linked_lock_file_refused(self):
+        real = os.path.realpath
+        linked = mock.patch.object(os.path, "realpath",
+                                   side_effect=lambda p: real(p) + ("x" if p.endswith(".lock.lock") else ""))
+        with linked, attn_ledger.pass_lock(self.path) as held:
+            self.assertEqual(held, Refused("not_plain_file"))
+        self.assertEqual(list(self.root.iterdir()), [])  # refused before the open could make a file
+
     def test_neg_real_link_is_refused(self):
         self.ok(raise_alert(self.path, "job:1", "A", T0))
         link = self.root / "link"
