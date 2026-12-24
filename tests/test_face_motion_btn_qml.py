@@ -14,6 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
 from PySide6.QtCore import Property, QCoreApplication, QEvent, QObject, QPoint, QPointF, Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QColor
 from PySide6.QtQml import QQmlApplicationEngine, QQmlProperty
 from PySide6.QtQuick import QQuickItem  # noqa: F401  lets the tests read items as items
 from PySide6.QtTest import QTest
@@ -50,6 +51,8 @@ Window {
                onAnswerOpened: parent.Window.window.opened += 1 }
 }
 """
+GROW = DOCK.replace(b"width: 640; height: 360", b"width: 120 + Math.ceil(dock.stripWidth); height: 360"
+                    ).replace(b"RingDock {", b"RingDock { id: dock;")         # as wide as its strip, like RingWindow
 
 
 def _prop(name: str, signal):
@@ -119,9 +122,13 @@ class Face(QObject):
 
 
 def picture(item) -> tuple:
-    shift = item.findChild(QObject, "motionShift")
+    shift = item.findChild(QObject, "motionShift", Qt.FindChildOption.FindDirectChildrenOnly)
     x, y = (shift.property("x"), shift.property("y")) if shift is not None else (0.0, 0.0)
     return (item.property("opacity"), item.property("scale"), x, y)
+
+
+def argb(colour) -> str:
+    return QColor(colour).name(QColor.NameFormat.HexArgb)
 
 
 class Base(unittest.TestCase):
@@ -187,6 +194,18 @@ class Base(unittest.TestCase):
 
     def quiet(self) -> None:
         self.until(lambda: not any(h.property("running") for h in self.helpers()), "no motion runs")
+
+    def tint(self):
+        """The hover and press colour that is drawn over the face of the talk button."""
+        face = self.find("talkFace")
+        return next(c for c in face.childItems() if c.metaObject().className().startswith("QQuickRectangle"))
+
+    def colour(self, name: str) -> str:
+        return self.face.values["tokens"][name].lower()
+
+    def hover(self, item) -> None:
+        QTest.mouseMove(self.win, QPoint(2, 2))                                # a move to the same point is dropped
+        QTest.mouseMove(self.win, item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint())
 
     def laid_out(self) -> None:
         """Lets the positioners place what a new state shows; the motion (2000 ms) still runs after it."""
@@ -273,6 +292,7 @@ class Microphone(Base):
         for name, value in (("ring", "listening"), ("status", {"word": "Dinliyor", "tone": "live"})):
             self.face.put("ring", "idle")
             self.face.put("status", {"word": "Hazır", "tone": "ok"})
+            self.app.processEvents()                                          # the update that left listening is over
             self.face.put("status", {"word": "Düşünüyor", "tone": "live"})
             self.half(word)
             self.assertTrue(dot.property("running"))
@@ -288,6 +308,24 @@ class Microphone(Base):
                 self.face.put("ring", ring)
                 self.at_once(word, "color_ok")                      # without a status the dot is green on main too
 
+    def test_a_link_word_in_the_update_that_leaves_or_enters_listening_is_not_faded(self) -> None:
+        self.slow(BAR)
+        dot, word = self.helper(self.find("statusDot")), self.helper(self.find("statusWord"))
+        for order in (("ring", "link"), ("link", "ring")):
+            for before, after in (("live", "unreachable"), ("unreachable", "live")):
+                for ring in ("listening", "idle"):
+                    self.face.put("link", before)
+                    self.face.put("ring", "idle" if ring == "listening" else "listening")
+                    self.app.processEvents()
+                    for name in order:
+                        self.face.put(name, {"ring": ring, "link": after}[name])
+                    for helper in (dot, word):
+                        self.assertEqual((False, REST), (helper.property("running"), picture(helper.property("target"))),
+                                         (order, after, ring))
+                self.app.processEvents()
+                self.face.put("link", before)                                  # the next calm word fades again
+                self.half(word)
+
     def quiet_now(self) -> None:
         for h in self.helpers():
             h.metaObject().invokeMethod(h, "settle")
@@ -300,7 +338,7 @@ class Microphone(Base):
             self.half(word)
             self.assertLess(picture(word.property("target"))[0], 1)
             self.assertTrue(dot.property("running"))
-        self.quiet_now()
+        self.quiet()                                                           # the fade ends by itself
         self.assertEqual((REST, REST), (picture(word.property("target")), picture(dot.property("target"))))
 
     def test_a_step_that_keeps_its_word_fades_nothing(self) -> None:
@@ -316,33 +354,43 @@ class Microphone(Base):
             self.assertEqual((REST, REST), (picture(word.property("target")), picture(dot.property("target"))))
 
     def test_stop_button_works_in_the_first_frame(self) -> None:
-        for source in (DOCK, BAR):
+        for source in (DOCK, GROW, BAR):
             self.slow(source)
             for n in (1, 2):
                 self.face.mic("listening", talkLabel="Dinliyorum")
                 stop = self.find("cancelTalk")
                 self.assertTrue(stop.isVisible() and stop.isEnabled())
                 up = stop
-                while up is not None:                                          # nothing around it is faded or shrunk
-                    self.assertEqual((1.0, 1.0), (up.opacity(), up.scale()), up.objectName())
+                while up is not None:                                          # nothing around it is faded or moved
+                    self.assertEqual(REST, picture(up), up.objectName())
                     up = up.parentItem()
                 self.laid_out()                                                # the first frame that is drawn
-                self.click(stop, final=True)
-                self.assertEqual([("talkCancel",)] * n, self.face.calls)
+                first = stop.mapToScene(QPointF(0, 0))
+                for x in (1, stop.width() - 1):                                # its outer edges
+                    QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                                     (first + QPointF(x, stop.height() / 2)).toPoint())
+                self.assertEqual([("talkCancel",)] * 2 * n, self.face.calls)
+                self.quiet()
+                self.assertEqual(first, stop.mapToScene(QPointF(0, 0)))
                 self.face.mic("idle")
                 self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)    # the composer box that was closed
 
     def test_listening_colour_of_the_talk_button_is_not_animated(self) -> None:
         self.slow(BAR)
-        face = self.find("talkFace")
-        for _round in (1, 2):
+        face, tint = self.find("talkFace"), self.tint()
+        for stays in (False, True, False, True):
+            self.hover(face)
+            self.until(lambda: tint.property("color").alpha() > 0, "the hover colour comes")
+            if not stays:
+                QTest.mouseMove(self.win, QPoint(2, 2))
+                self.assertGreater(tint.property("color").alpha(), 0)          # it still fades out
             self.face.mic("listening")
             self.assertEqual(self.colour("color_accent_surface"), face.property("color").name())
+            self.assertFalse(tint.property("visible") and tint.property("color").alpha())  # nothing over it
             self.face.mic("idle")
             self.assertEqual(0, face.property("color").alpha())
-
-    def colour(self, name: str) -> str:
-        return self.face.values["tokens"][name].lower()
+            self.assertEqual(argb(self.colour("color_hover") if stays else "transparent"), argb(tint.property("color")))
+            QTest.mouseMove(self.win, QPoint(2, 2))
 
 
 class Buttons(Base):
@@ -383,8 +431,8 @@ class Buttons(Base):
         edit, body = self.find("composerText"), self.find("composerBody")
         for _round in (1, 2):
             edit.forceActiveFocus()
-            self.assertEqual((self.face.values["tokens"]["space_2"], self.face.values["tokens"]["color_focus"].lower()),
-                             (QQmlProperty.read(body, "border.width"), QQmlProperty.read(body, "border.color").name()))
+            self.assertEqual((self.face.values["tokens"]["space_2"], argb(self.colour("color_focus"))),
+                             (QQmlProperty.read(body, "border.width"), argb(QQmlProperty.read(body, "border.color"))))
             edit.setFocus(False)
             self.assertEqual(1, QQmlProperty.read(body, "border.width"))
 
@@ -405,6 +453,20 @@ class Buttons(Base):
             self.assertFalse(card.isVisible() or menu.property("running"))
             self.assertEqual(REST, picture(card))
 
+    def test_attach_menu_hidden_half_way_is_at_rest(self) -> None:
+        self.slow(BAR)
+        menu, composer = self.menu(), self.find("composer")
+        card = menu.property("target")
+        for name, on, off in (("visible", True, False), ("enabled", True, False)):
+            self.click(self.find("attachButton"), final=True)
+            self.half(menu)
+            composer.setProperty(name, off)
+            self.assertEqual((False, False, REST), (card.isVisible(), menu.property("running"), picture(card)), name)
+            composer.setProperty(name, on)
+            self.assertEqual((name == "visible", REST), (card.isVisible(), picture(card)), name)
+            if name == "visible":
+                self.click(self.find("attachButton"), final=True)
+
     def test_no_action_waits_for_the_motion(self) -> None:
         self.slow(BAR)
         for button, call in (("attachButton", None), ("attachShot", ("attachScreenshot",)),
@@ -420,9 +482,7 @@ class Buttons(Base):
 
     def test_hover_and_press_of_the_talk_button_end_in_their_colours(self) -> None:
         self.open(BAR)
-        face = self.find("talkFace")
-        tint = next(c for c in face.childItems() if c.metaObject().className().startswith("QQuickRectangle")
-                    and c.width() == face.width() - 2 * QQmlProperty.read(face, "border.width"))
+        face, tint = self.find("talkFace"), self.tint()
         at = face.mapToScene(QPointF(face.width() / 2, face.height() / 2)).toPoint()
         middle = {"button": Qt.MouseButton.LeftButton, "stateKey": Qt.KeyboardModifier.NoModifier, "pos": at}
         for act, name in ((lambda: QTest.mouseMove(self.win, at), "color_hover"),
@@ -449,23 +509,49 @@ class Dock(Base):
     def test_dock_parts_interrupted_half_way_are_at_rest(self) -> None:
         self.slow(DOCK)
         dock = self.find("dock")
-        for name, on, off, faded in (
-                ("dockComposerLoader", lambda: self.face.mic("listening"), lambda: self.face.mic("idle"), False),
-                ("answerStripLoader", lambda: dock.setProperty("answerShown", True),
-                 lambda: dock.setProperty("answerShown", False), True)):
-            helper = self.box(name)
-            for _round in (1, 2):
-                on()
-                self.half(helper)
-                opacity, _, x, _ = picture(helper.property("target"))
-                self.assertGreater(x, 0)
-                self.assertEqual(faded, opacity < 1)
-                off()
-                self.assertFalse(helper.property("running"))
-                self.assertEqual(REST, picture(helper.property("target")))
+        helper = self.box("answerStripLoader")
+        for off in (lambda: dock.setProperty("answerShown", False), lambda: self.face.mic("listening")) * 2:
+            self.face.mic("idle")
+            dock.setProperty("answerShown", True)
+            self.half(helper)
+            opacity, _, x, _ = picture(helper.property("target"))
+            self.assertGreater(x, 0)
+            self.assertLess(opacity, 1)
+            off()
+            self.assertFalse(helper.property("running"))
+            self.assertEqual(REST, picture(helper.property("target")))
+            dock.setProperty("answerShown", False)
+
+    def test_strip_arrives_after_the_window_has_its_size(self) -> None:
+        self.slow(GROW)
+        dock, helper, seen, small = self.find("dock"), self.box("answerStripLoader"), [], self.win.width()
+        helper.runningChanged.connect(lambda: seen.append((helper.property("running"), self.win.width())))
+        dock.setProperty("answerShown", True)
+        self.quiet()
+        self.assertGreater(self.win.width(), small)
+        self.assertEqual([(True, self.win.width()), (False, self.win.width())], seen)
+
+    def test_no_colour_stays_half_way_in_a_window_that_shows_no_motion(self) -> None:
+        for source, name, full in ((BAR, "talkFace", "color_hover"), (DOCK, "answerRead", "color_surface2"),
+                                   (DOCK, "answerOpen", "color_surface2")):
+            for stop in (lambda: self.win.hide(), lambda: self.win.showMinimized(),
+                         lambda: self.win.setProperty("reducedMotion", True)):
+                self.slow(source)
+                if source is DOCK:
+                    self.face.mic("idle", mode="yazili")
+                    self.find("dock").setProperty("answerEntryId", "e1")
+                    self.find("dock").setProperty("answerShown", True)
+                    self.quiet()
+                item = self.find(name)
+                drawn = self.tint() if name == "talkFace" else item
+                self.hover(item)
+                ends = {argb("transparent"), argb(self.colour(full))}
+                self.until(lambda: argb(drawn.property("color")) not in ends, "half way")
+                stop()
+                self.assertIn(argb(drawn.property("color")), ends, name)
 
     def test_nothing_runs_when_the_window_is_hidden(self) -> None:
-        for source, act in ((DOCK, lambda: self.face.mic("listening")), (BAR, lambda: self.face.modeSet("yazili")),
+        for source, act in ((DOCK, lambda: self.find("dock").setProperty("answerShown", True)), (BAR, lambda: self.face.modeSet("yazili")),
                             (BAR, lambda: self.face.put("ring", "thinking"))):
             self.slow(source)
             act()

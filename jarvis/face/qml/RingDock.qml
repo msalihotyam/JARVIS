@@ -107,9 +107,8 @@ Item {
         anchors.bottomMargin: dock.frameMargin
     }
 
-    // MOTIONBTN1: the box and the strip slide out from the ring once their size is set (onLoaded). The box is never
-    // faded: it shows the microphone state and its stop button.
-    Arrive { id: boxIn; target: boxLoader; dx: dock.t.space_4; fromOpacity: 1 }
+    // MOTIONBTN1: the strip slides out from the ring once its size is set (onLoaded). The box is never moved or
+    // faded: it shows the microphone state and its stop button, which can be hit at its place from the first frame.
     Arrive { id: stripIn; target: stripLoader; dx: dock.t.space_4 }
 
     Loader {
@@ -121,8 +120,6 @@ Item {
         anchors.rightMargin: dock.gap
         anchors.bottom: ring.bottom
         onHeightChanged: dock.boxHeight = height
-        onLoaded: boxIn.play()
-        onActiveChanged: if (!active) boxIn.settle()
         sourceComponent: Composer {
             objectName: "dockComposer"
             variant: "mini"

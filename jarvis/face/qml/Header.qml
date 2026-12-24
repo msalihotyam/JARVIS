@@ -28,19 +28,24 @@ Item {
     readonly property int dotSize: t.space_6
     readonly property string mood: typeof face.ring === "string" ? face.ring : "idle"
     // MOTIONBTN1: a new status word and its dot fade in, but a change into or out of listening is in the same frame.
-    // ring and status may come as two signals in either order, so both the mood and the drawn word say "live".
+    // ring and status may come as two signals in either order, so both the mood and the drawn word say "live",
+    // and wasLive holds until this turn of the event loop ends: a link word in the same update is not faded either.
     property bool wasLive: false
+    function isLive() { return mood === "listening" || wordText.text === "Dinliyor" }
+    function turnEnded() { wasLive = isLive() }
     onMoodChanged: statusMoved(false)
     function statusMoved(newWord) {
-        const live = mood === "listening" || wordText.text === "Dinliyor"
-        if (live || wasLive) {
+        if (isLive())
+            wasLive = true
+        if (wasLive) {
             dotIn.settle()
             wordIn.settle()
+            if (!isLive())
+                Qt.callLater(turnEnded)
         } else if (newWord) {
             dotIn.play()
             wordIn.play()
         }
-        wasLive = live
     }
     readonly property string word: face.link === "unreachable" ? "Predator'a ulaşılamıyor"
         : mood === "needs_you" ? "Senden bekliyor"

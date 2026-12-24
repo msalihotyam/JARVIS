@@ -9,6 +9,8 @@ Rectangle {
     readonly property var t: face.tokens
     readonly property int motionMs: t.motion_fast
     readonly property var motionCurve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
+    readonly property var win: Window.window                      // the gate of Arrive.qml: no motion that nobody sees
+    readonly property bool moves: !!win && win.reducedMotion === false && win.visible && win.visibility !== Window.Minimized
     property real minutes: 0
     property string entryId: ""
     signal openAsked()
@@ -52,8 +54,8 @@ Rectangle {
             width: Math.max(strip.t.size_control_min, readLabel.implicitWidth + 2 * strip.t.space_14)
             height: strip.t.size_control_min
             radius: strip.t.radius_button
-            color: readHover.containsMouse ? strip.t.color_surface2 : "transparent"
-            Behavior on color { ColorAnimation { objectName: "answerReadMotion"; duration: strip.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: strip.motionCurve } }
+            color: readFade.enabled, readHover.containsMouse ? strip.t.color_surface2 : "transparent"
+            Behavior on color { id: readFade; enabled: strip.moves; ColorAnimation { objectName: "answerReadMotion"; duration: strip.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: strip.motionCurve } }
             border.width: 1
             border.color: strip.t.color_line2
             Accessible.role: Accessible.Button
@@ -82,8 +84,8 @@ Rectangle {
             width: Math.max(strip.t.size_control_min, label.implicitWidth + 2 * strip.t.space_14)
             height: strip.t.size_control_min
             radius: strip.t.radius_button
-            color: hover.containsMouse ? strip.t.color_surface2 : "transparent"
-            Behavior on color { ColorAnimation { objectName: "answerOpenMotion"; duration: strip.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: strip.motionCurve } }
+            color: openFade.enabled, hover.containsMouse ? strip.t.color_surface2 : "transparent"
+            Behavior on color { id: openFade; enabled: strip.moves; ColorAnimation { objectName: "answerOpenMotion"; duration: strip.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: strip.motionCurve } }
             border.width: 1
             border.color: strip.t.color_line2
             Accessible.role: Accessible.Button

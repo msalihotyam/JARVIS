@@ -511,7 +511,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(re.findall(r"^\s*import\s+(\S+)", self.text, re.M), ["QtQuick", "QtQuick.Shapes"])
         names = set(re.findall(r"\b([a-z]\w*)\.\w+", re.sub(r'"[^"]*"|//[^\n]*', "", self.text)))
         self.assertLessEqual(names, {"face", "dock", "ring", "parent", "c", "t", "l", "anchors", "border",
-                                     "boxIn", "stripIn"})
+                                     "stripIn"})
 
 
 if __name__ == "__main__":

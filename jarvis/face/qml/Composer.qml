@@ -513,6 +513,7 @@ Item {
                                     objectName: "attachMenu"
                                     property bool shown: false
                                     onShownChanged: shown ? menuIn.play() : menuIn.settle()   // MOTIONBTN1: rises from its button
+                                    onVisibleChanged: if (!visible) menuIn.settle()           // also hidden with a parent
                                     Arrive { id: menuIn; target: attachMenu; dy: bar.t.space_4 }
                                     function pick() { if (!visible) return; shown = false; face.attachScreenshot() }
                                     function pickFile() { if (!visible || !attachFile.visible) return; shown = false; bar.attachRequested() }

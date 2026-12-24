@@ -15,6 +15,8 @@ Item {
     readonly property bool still: t.motion_medium === 0
     readonly property int motionMs: t.motion_fast
     readonly property var motionCurve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
+    readonly property var win: Window.window                      // the gate of Arrive.qml: no motion that nobody sees
+    readonly property bool moves: !!win && win.reducedMotion === false && win.visible && win.visibility !== Window.Minimized
     readonly property string phase: typeof face.composer.state === "string" ? face.composer.state : ""
     readonly property bool listening: phase === "listening"
     readonly property real level: {
@@ -86,12 +88,14 @@ Item {
         color: talk.listening ? talk.t.color_accent_surface : "transparent"   // the microphone state: never animated
         border.width: talk.listening ? 1 : 0
         border.color: talk.t.color_accent
-        Rectangle {                                                // MOTIONBTN1: hover and press, inside the border
+        Rectangle {                                                // MOTIONBTN1: hover and press, inside the border;
+            // never over the listening colour. fade.enabled is read first: when it goes off, the end colour is written at once
             anchors.fill: parent
             anchors.margins: parent.border.width
             radius: parent.radius - parent.border.width
-            color: pointer.pressed ? Theme.pressed : pointer.containsMouse ? Theme.hover : "transparent"
-            Behavior on color { ColorAnimation { objectName: "talkTintMotion"; duration: talk.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: talk.motionCurve } }
+            visible: !talk.listening
+            color: fade.enabled, pointer.pressed ? Theme.pressed : pointer.containsMouse ? Theme.hover : "transparent"
+            Behavior on color { id: fade; enabled: talk.moves && !talk.listening; ColorAnimation { objectName: "talkTintMotion"; duration: talk.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: talk.motionCurve } }
         }
     }
     Row {
