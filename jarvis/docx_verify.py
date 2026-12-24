@@ -29,7 +29,8 @@ Refused means "not checked", never "fine":
   an element, so its text is in pieces (in w:t and w:delText no such node is allowed at all); looked for before
   anything is compared;
 - unverifiable:namespace: an attribute names namespaces by their prefix (Requires of mc:Choice, mc:Ignorable and
-  the like) and a prefix has no known namespace; with known ones the namespaces are compared too;
+  the like) and a prefix has no known namespace; with known ones the namespaces are compared too. An xsi:type
+  without a prefix is refused as well, also when the document has a default namespace;
 - unverifiable:target: it is not clear what a step means: its text is not in the document or is there twice,
   there is no such cell, the cell has not exactly one paragraph, more than text would go with a paragraph or
   with replaced text, or a paragraph would be added at the end of a section.
@@ -37,6 +38,7 @@ Not checked here: whether a step is allowed (the editor decides), and parts of t
 load. Rows and cells are counted as they stand directly in the table; a merged cell counts once.
 """
 
+import re
 from dataclasses import dataclass, field
 
 MATCH = "match"
@@ -44,7 +46,7 @@ MISMATCH = "mismatch"
 
 MAX_STEPS = 200
 MAX_TEXT = 20_000  # characters of one text in a step
-MAX_ELEMENTS = 1_000_000  # XML elements in the main part, counted from the body as the editor does
+MAX_ELEMENTS = 1_000_000  # XML elements below the root of the main part; the editor counts the body only
 MAX_DEPTH = 200  # nesting of XML elements in the main part, the body is 1
 MAX_CHARS = 2_000_000  # characters of text in the main part; only here, each one costs memory in the model
 
@@ -74,9 +76,10 @@ _CHARS[_SYMBOL] = "\ufffd"
 _NEW = {"\n": (_W + "br", ()), "\t": (_W + "tab", ())}
 _NO_FORMAT = ((), None)
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_TYPE = "{http://www.w3.org/2001/XMLSchema-instance}type"
 _PREFIXED = {  # attributes whose value names namespaces by prefix: "w14 wp14", "w14:*", "q:Name"
     "Requires",
-    "{http://www.w3.org/2001/XMLSchema-instance}type",
+    _TYPE,
     *(_MC + name for name in ("Ignorable", "MustUnderstand", "ProcessContent")),
     *(_MC + name for name in ("PreserveElements", "PreserveAttributes")),
 }
@@ -125,20 +128,29 @@ class _Paragraph:
 def _attrs(element):
     """The attributes; one that names prefixes goes with their namespaces, which decide what it means."""
     found = element.attrib.items()
-    return tuple(sorted((name, _bound(element, value) if name in _PREFIXED else value) for name, value in found))
+    return tuple(sorted((name, _bound(element, name, value) if name in _PREFIXED else value) for name, value in found))
 
 
-def _bound(element, value):
+def _raw(node, name="text"):
+    """The text or tail as it stands in the XML, "" for none. python-docx gives its paragraphs, runs and links a
+    text of its own, put together from what is inside them, so the most basic class that has the name is asked."""
+    own = None
+    for kind in type(node).__mro__:
+        own = kind.__dict__.get(name, own)
+    return (own.__get__(node) if hasattr(own, "__get__") else getattr(node, name)) or ""
+
+
+def _bound(element, name, value):
     known = getattr(element, "nsmap", None) or {}
-    spaces = tuple(known.get(item.partition(":")[0]) for item in value.split())
-    if None in spaces:
+    spaces = tuple(known.get(item.partition(":")[0]) for item in re.findall(f"[^{_XML_SPACE}]+", value))
+    if None in spaces or (name == _TYPE and ":" not in value):  # alone, a type is a name and not a prefix
         raise _Stop(NO_NAMESPACE)
     return (value, spaces)
 
 
 def _pieces(element):
     """The text of an element, cut where a child node stands."""
-    return [element.text or "", *(child.tail or "" for child in element)]
+    return [_raw(element), *(_raw(child, "tail") for child in element)]
 
 
 def _text(element):
@@ -248,7 +260,7 @@ class _Model:
                 items.append(("", (tag,), style))
 
     def _letters(self, element, style, items):
-        text = element.text or ""
+        text = _raw(element)
         self.count += len(text)
         if self.count > MAX_CHARS:
             raise _Stop(TOO_LARGE)

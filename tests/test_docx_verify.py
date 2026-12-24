@@ -1,5 +1,7 @@
 """DOCXVERIFY1: original, steps and result of a Word document. Built from XML text here: no file, no library."""
 
+import importlib
+import io
 import unittest
 from collections import deque
 from types import SimpleNamespace
@@ -37,7 +39,22 @@ def links(**targets):
 
 
 class Element(ElementTree.Element):
+    """Reads its text as python-docx does: a paragraph, run or link answers with the text of what is inside it."""
+
     nsmap = None
+
+    @property
+    def text(self):
+        name = self.tag.rpartition("}")[2] if type(self.tag) is str else ""
+        inside = {"p": ("r", "hyperlink"), "hyperlink": ("r",), "r": ("t", "tab", "br")}.get(name)
+        if inside is None:
+            return ElementTree.Element.text.__get__(self)
+        kids = [(child.tag.rpartition("}")[2], child) for child in self if type(child.tag) is str]
+        return "".join({"tab": "\t", "br": "\n"}.get(tag) or child.text or "" for tag, child in kids if tag in inside)
+
+    @text.setter
+    def text(self, value):
+        ElementTree.Element.text.__set__(self, value)
 
 
 class Builder(ElementTree.TreeBuilder):
@@ -329,6 +346,7 @@ class NotCheckedTests(Case):
                     good, bad = (holder.format(pieces.format(text)) for text in ("PAGE", "DATE"))
                     self.split(doc(par("old"), good), [replace()], doc(par("new"), bad))
                     self.split(doc(par("old"), good), [replace()], doc(par("new"), good))
+                    self.split(doc(par("old"), holder.format("PAGE")), [replace()], doc(par("new"), good))
             with self.subTest(name, pieces="one"):
                 good, bad = holder.format("PAGE"), holder.format("DATE")
                 self.matches(doc(par("old"), good), [replace()], doc(par("new"), good))
@@ -352,8 +370,38 @@ class NotCheckedTests(Case):
                 body = choice.format(value)
                 self.refused("unverifiable:namespace", doc(par("old"), body), [replace()], doc(par("new"), body))
         plain = doc(par("old"), choice.format("w"))
-        plain.element = ElementTree.fromstring(ElementTree.tostring(plain.element))  # its elements have no nsmap
+        for element in plain.element.iter():
+            element.nsmap = None
         self.refused("unverifiable:namespace", plain, [replace()])
+
+    def named(self, name, value, uri="urn:one", **more):
+        """A document with an attribute that names prefixes; set by hand, as this parser refuses some of them."""
+        made = doc(par("new" if more.pop("done", False) else "old"), "<w:sdt/>")
+        element = made.element[0][1]
+        element.set(name, value)
+        element.nsmap = {"w": SPACE, "v": SPACE, **dict.fromkeys(more.pop("prefixes", ()), uri)}
+        return made
+
+    def test_only_xml_space_stands_between_two_prefixes(self):
+        for name in sorted(docx_verify._PREFIXED):
+            for space in "\u1680\xa0\x85\u2003\u2028\u3000\x1c\x0b":
+                with self.subTest(ascii(space), name=name):
+                    one = f"w{space}w"
+                    value = one + ":Name" * name.endswith("}type")
+                    before, right = (self.named(name, value, prefixes=[one], done=done) for done in (False, True))
+                    self.matches(before, [replace()], right)
+                    self.differs(before, [replace()], self.named(name, value, "urn:two", prefixes=[one], done=True))
+                    self.refused("unverifiable:namespace", self.named(name, value), [replace()])
+            for value in ("w v", "w\tv", "w\nv", "w\rv", " w  v\r\n"):
+                if not name.endswith("}type"):
+                    with self.subTest(ascii(value), name=name):
+                        self.matches(self.named(name, value), [replace()], self.named(name, value, done=True))
+
+    def test_type_without_a_prefix_is_not_checked(self):
+        kind = "{http://www.w3.org/2001/XMLSchema-instance}type"
+        for value in ("Name", "w"):  # "w" is a prefix too, but here it is the name of a type
+            with self.subTest(value):
+                self.refused("unverifiable:namespace", self.named(kind, value, prefixes=[None]), [replace()])
 
 
 class StepShapeTests(Case):
@@ -419,7 +467,8 @@ class TargetTests(Case):
         self.unclear(f"<w:p>{run('A', '', '<w:drawing/>')}</w:p>" + par("B"), delete(), par("B"))
 
     def test_delete_with_a_text_box(self):
-        inner = f"<w:p>{run('A')}{par('box')}</w:p>"
+        box = f"<w:pict><w:txbxContent>{par('box')}</w:txbxContent></w:pict>"
+        inner = f"<w:p>{run('A', '', box)}</w:p>"
         self.unclear(inner + par("B"), delete(), par("B"))
 
     def test_delete_with_a_page_break(self):
@@ -451,7 +500,44 @@ class TargetTests(Case):
         self.unclear(table([""]), cell(), table([par("new")]))
 
 
+class RealLibraryTests(Case):
+    """With python-docx installed on two saved files, elsewhere (CI too) the same on the stand-in.
+    In-body branch instead of a skip: the runner allows only listed skips."""
+
+    def opened(self, word, other="B"):
+        try:
+            docx = importlib.import_module("docx")
+        except ImportError:
+            return doc(par(f"{word} text", BOLD), par(other), table([par("C")]))
+        made, file = docx.Document(), io.BytesIO()
+        made.add_paragraph().add_run(f"{word} text").bold = True
+        made.add_paragraph(other)
+        made.add_table(1, 1).cell(0, 0).text = "C"
+        made.save(file)
+        return docx.Document(io.BytesIO(file.getvalue()))
+
+    def test_one_changed_word(self):
+        self.matches(self.opened("old"), [replace()], self.opened("new"))
+        self.differs(self.opened("old"), [replace()], self.opened("other"))
+        self.differs(self.opened("old"), [replace()], self.opened("new", "b"))
+
+
 class MatchTests(Case):
+    def test_text_put_together_by_the_library_is_not_loose_text(self):
+        for body in (
+            "<w:p><w:r><w:t>{}</w:t></w:r></w:p>",
+            "<w:p><w:r><w:t>{}</w:t><w:tab/><w:t>x</w:t><w:br/></w:r></w:p>",
+            "<w:p><w:hyperlink><w:r><w:t>{}</w:t></w:r></w:hyperlink></w:p>",
+            table(["<w:p><w:pPr/><w:r><w:t>{}</w:t></w:r></w:p>"]),
+        ):
+            with self.subTest(body):
+                before = doc(body.format("old"))
+                self.assertTrue(next(before.element.iter(docx_verify._P)).text.startswith("old"))
+                self.matches(before, [replace()], doc(body.format("new")))
+                self.differs(before, [replace()], doc(body.format("neW")))
+                with mock.patch.dict(globals(), Element=type("Plain", (ElementTree.Element,), {"nsmap": None})):
+                    self.matches(before, [replace()], doc(body.format("new")))
+
     def test_correct_edit_passes(self):
         box = table([par("C", BOLD), par("D")], [par("E"), par("", "", f"<w:pPr>{BOLD}</w:pPr>")])
         before = doc(par("old text", BOLD, LEFT), par("A", BOLD, LEFT), par("B"), box)

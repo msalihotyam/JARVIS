@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_docx_verify.MatchTests": 0.014, "tests.test_docx_verify.MismatchTests": 0.014, "tests.test_docx_verify.NotCheckedTests": 0.038, "tests.test_docx_verify.StepShapeTests": 0.004, "tests.test_docx_verify.TargetTests": 0.003}}
+{"version": 1, "classes": {"tests.test_docx_verify.MatchTests": 0.014, "tests.test_docx_verify.MismatchTests": 0.014, "tests.test_docx_verify.NotCheckedTests": 0.038, "tests.test_docx_verify.RealLibraryTests": 0.002, "tests.test_docx_verify.StepShapeTests": 0.004, "tests.test_docx_verify.TargetTests": 0.003}}
