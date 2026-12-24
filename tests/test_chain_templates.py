@@ -19,10 +19,8 @@ _SPEC = importlib.util.spec_from_file_location("conveyor", ROOT / "scripts" / "c
 conveyor = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(conveyor)
 
-BLOCK = ('REPORT WRITE: write the whole report to "<report>.part" first; do not create, open or write "<report>" itself '
-         'before the end; as the very last command of the run, move "<report>.part" onto "<report>" in one step '
-         '(Move-Item -Force on PowerShell, mv -f on bash); after that move, never touch the report again; '
-         'if the run must stop early, finish "<report>.part" with the blocked verdict and still make that one move.')
+BLOCK = ('REPORT WRITE: C7 (write "<report>.part", then move it onto "<report>" once, as the last command; '
+         'also when the run stops early).')
 THREAT = "\n".join((
     "THREAT MODEL (ÖN FRONT_20261130-0850; severity rule for findings):",
     "- Internal API (callers are only JARVIS's own code: work_*, n6_*, conveyor helpers, pure jarvis/face modules). "
@@ -38,7 +36,7 @@ THREAT = "\n".join((
     "- Security invariants are NOT narrowed by this model: the read-only boundary, allow-lists, no leak of secret content "
     "and the ban on unauthorised live calls can always be MAJOR / BLOCKER.",
 ))
-THREAT_TEMPLATES = ("CLREV", "CDX", "INT")
+THREAT_TEMPLATES = ("CLREV", "CDX")
 DEFINITION = "<report> = build/reports/{ID}.md"
 SAMPLE = {"SRC": "N6-04", "ID": "CDX-N6-04", "SHA": "a" * 40, "MAIN": "b" * 40, "TIER": "T2",
           "BRANCH": "cdx-n6-04", "FILES": "jarvis/x.py, tests/test_x.py",
@@ -128,7 +126,7 @@ class CheckerNegativeTests(unittest.TestCase):
         self.assertTrue(self.broken(self.text.replace(BLOCK + "\n", "")))
 
     def test_one_word_changed_fails(self):
-        self.assertTrue(self.broken(self.text.replace(BLOCK, BLOCK.replace("very last", "very final"))))
+        self.assertTrue(self.broken(self.text.replace(BLOCK, BLOCK.replace("last command", "final command"))))
 
     def test_earlier_direct_write_line_fails(self):
         lines = self.text.splitlines(keepends=True)
@@ -155,6 +153,14 @@ class ThreatModelTests(unittest.TestCase):
                 self.assertEqual(threat_problems(text), [])
                 self.assertEqual(text.count(THREAT), 1)
                 self.assertIn(THREAT, conveyor.fill(text, **SAMPLE))
+
+    def test_int_carries_no_threat_block_and_ends_with_report_write(self):
+        """LANETEXT4: an integration rates no findings, so INT names no severity rule."""
+        text = (TEMPLATES / "INT.md").read_text(encoding="utf-8")
+        self.assertNotIn("THREAT MODEL", text)
+        for line in THREAT.split("\n"):
+            self.assertNotIn(line, text)
+        self.assertEqual(text.splitlines()[-1], BLOCK)
 
     def test_block_has_no_tab_or_trailing_space(self):
         for i, line in enumerate(THREAT.split("\n")):
@@ -286,8 +292,8 @@ KEEPS_MAJOR = ("any security invariant", "read-only boundary", "allow-lists", "s
 CHECK_LINE = "`CHECK: downgraded F<n> per CDXSEV1 self-made data: <why>`"
 GRAVE_WORDS = ("major", "blocker", "blocking", "critical", "high", "medium", "severe", "serious", "fatal", "data loss",
                "P0", "P1", "P2")
-# REVSEV1FIX F4: sha256 of the whole template at base a09f492 (newlines as \n); only the SELF_MADE block may be added.
-BASE_PIN = {"CDX": "158ab2bf3e53d640", "CLREV": "2aa9a35553027330"}
+# REVSEV1FIX F4: sha256 of the whole template without the SELF_MADE block (newlines as \n); re-pinned by LANETEXT4 (C7 line).
+BASE_PIN = {"CDX": "250045b045c87838", "CLREV": "b44a4752be5e8871"}
 
 
 def never_line_mutated(text, item):
@@ -341,7 +347,7 @@ class SelfMadeSeverityTests(unittest.TestCase):
 
     def test_neg_external_boundary_block_unchanged(self):
         external = THREAT.split("\n")[2]
-        for name in (*SELF_MADE_TEMPLATES, "INT"):
+        for name in SELF_MADE_TEMPLATES:
             with self.subTest(template=name):
                 text = (TEMPLATES / f"{name}.md").read_text(encoding="utf-8")
                 self.assertEqual(text.splitlines().count(external), 1)

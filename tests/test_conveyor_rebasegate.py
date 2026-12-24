@@ -101,7 +101,7 @@ class TestRebaseGate(tt.TestTrain):
                   if s["id"] == "ARB")
         self.assertEqual(rb["effort"], "xhigh")
         self.assertTrue(self.text("ARB").startswith(f"@jarvis lane=ARB model=opus effort=xhigh base={ORIGIN}\n"))
-        self.assertIn("SMALL (aim at about 15 minutes; C0).", self.text("ARB"))
+        self.assertIn("(CORE + FIX). SMALL (C0).\n", self.text("ARB"))
 
     def test_member_whose_file_main_changed_gets_rb_lane_train_without_it(self):
         a, b = "1" * 40, "2" * 40

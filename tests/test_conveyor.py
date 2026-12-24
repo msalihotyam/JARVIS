@@ -14820,7 +14820,7 @@ class TestReviewAutoFix(TestChain):  # CONVAUTOFIX3: was TestAutoFix, which shad
         self.assertEqual([x for x in lines if x.startswith("@jarvis")], [lines[0]])
         self.assertEqual(lines[0], "@jarvis lane=SRCFIX model=opus effort=medium base=main")  # MODELROUTE1
         self.assertEqual([x for x in lines if x.startswith("Owned files:")],
-                         ["Owned files: scripts/a.py (new), build/reports/SRCFIX.md (new). Anything else -> STOP (C2)."])
+                         ["Owned files: scripts/a.py (new), build/reports/SRCFIX.md (new). Anything else: C2."])
         self.assertNotIn("EVIL2", txt)
         self.assertNotIn("\x1b", txt)
         self.assertNotIn("\x07", txt)
