@@ -366,6 +366,35 @@ class MorphTests(_Window):
                 self.win.setProperty("reducedMotion", True)
                 self.ends(end)
 
+    def test_only_a_screen_the_way_enters_settles(self):
+        """The way runs down and right; the other screen has its own scale and touches neither end."""
+        def cases(a, b):                                       # name, glides (surface, native), x, y, width, height
+            (ax, ay, *_size), (bx, by, bw, bh) = a, b
+            wide, high = bx + bw - ax, by + bh - ay
+            return (("above", (True, True), ax, ay - 500, wide, 500), ("below", (True, True), ax, by + bh, wide, 500),
+                    ("left", (True, True), ax - 500, ay, 500, high), ("right", (True, True), bx + bw, ay, 500, high),
+                    ("top corner", (False, True), bx, ay, 500, 50), ("low corner", (False, True), ax, by, 50, 500),
+                    ("top entered", (False, False), bx, ay, 500, by - 20 - ay),
+                    ("low entered", (False, False), ax, by, bx - 20 - ax, 500))
+        for way, end, i in itertools.product(WAYS, ("card", "ring"), range(8)):
+            self.rest("reader")
+            panel = "reader" if end == "card" else end
+            goal, size = self.rect(panel), self.rect("reader")[2:]
+            far = sum(size) + 200
+            old = (goal[0] - far, goal[1] - far, *size)
+            name, glides, *other = cases(old, goal)[i]
+            with self.subTest(way=way, end=end, screen=name):
+                keys = ("virtualX", "virtualY", "width", "height", "devicePixelRatio")
+                self.win.setProperty("displays", [dict(zip(keys, (*r, scale))) for r, scale in (
+                    (old, 1), (other, 1.5), (goal, 1))])
+                self.win.setPosition(*old[:2])
+                self.assertEqual(old, shell2.geo(self.win))
+                self.motion(SLOW, way)
+                self.win.snapCard() if end == "card" else self.win.go(end)
+                self.assertEqual((glides[end == "card" or way == "native"], panel), self.get("animating", "shellState"))
+                self.win.setProperty("reducedMotion", True)
+                self.ends(panel)
+
     def test_pane_request_during_motion_applied(self):
         saved = QSignalSpy(self.win, SIGNAL("panelSettled(QString)"))
         for way, (start, first, panel) in itertools.product(WAYS, (
@@ -422,23 +451,15 @@ class MorphTests(_Window):
                 self.rest(start)
                 self.motion(SLOW, way)
                 self.win.go(end)
-                self.half()                                                    # a real sample on the way
-                a, b, before = self.shape(start, way), self.shape(end, way), self.outline(way)
-                self.assertTrue(all(min(i, j) - 1 <= v <= max(i, j) + 1 for i, j, v in zip(a, b, before)), before)
-                self.assertTrue(any(abs(v - i) > 1 and abs(v - j) > 1 for i, j, v in zip(a, b, before)), before)
-                shown = []
-
-                def note(shown=shown, way=way):
-                    if self.running():
-                        shown.append(self.outline(way))
-                self.win.setProperty("windowMs", SHORT)
-                self.win.go(start)                                             # and on from there, in the short time
-                self.win.pChanged.connect(note)
-                self.win.go(end)
-                self.glides(self.get("p"), 1)
-                self.win.pChanged.disconnect(note)
-                for value, real in zip(b, shown[-1]):                          # drawn at its end before settle() puts it there
-                    self.assertAlmostEqual(value, real, delta=1)
+                self.running()[0].setProperty("running", False)                # p is set by hand, no clock
+                a, b = self.shape(start, way), self.shape(end, way)
+                self.assertTrue(any(abs(i - j) > 8 for i, j in zip(a, b)))     # a quarter of the way is no end
+                for p in (0.25, 0.5, 0.75, 1):                                 # at 1 it is drawn before settle() puts it there
+                    self.win.setProperty("p", p)
+                    self.assertTrue(self.get("animating"))
+                    for one, two, real in zip(a, b, self.outline(way)):
+                        self.assertAlmostEqual(one + (two - one) * p, real, delta=1, msg=p)
+                self.win.setProperty("reducedMotion", True)
                 self.ends(end)
 
     def test_native_fade_rises(self):

@@ -181,7 +181,8 @@ Window {
         if (moving && animating && (name === morph.from || name === morph.to)) {   // a second click turns p round
             shellState = name
             slideTo(name === morph.to ? 1 : 0)
-        } else if (!moving || name === shellState || mixed(here(), name === "ring" ? ringRect : rects[name])) {
+        } else if (!moving || name === shellState || mixed(here(), name === "ring" ? ringRect : rects[name],
+                                                                    morphWay === "native")) {
             shellState = name
             settle()
         } else {
@@ -203,7 +204,7 @@ Window {
         }, name)
     }
     function snapCard() {                                  // a dropped card slides to its place with the native window
-        if (!moves || unseen() || target === null || mixed(here(), target))
+        if (!moves || unseen() || target === null || mixed(here(), target, true))
             settle()
         else
             start({from: "", to: shellState, native: true, card: true, ink: 1, ring: 1, a: here(), b: target, union: null},
@@ -270,19 +271,34 @@ Window {
         const r = rects.ring, by = t.space_4
         return {x: r.x + by, y: r.y + by, width: r.width - 2 * by, height: r.height - 2 * by}
     }
-    function mixed(a, b) {                                 // screens of different scale: no one picture fits both
-        const r = join(a, b)                               // the way between counts too: a screen may lie there
+    function mixed(a, b, slides) {                         // screens of different scale: no one picture fits both
+        const from = slides ? a : join(a, b)               // the way between counts too: a screen may lie there
+        const to = slides ? b : from                       // a window that slides touches less than the box of its way
         let seen = 0
         for (let i = 0; i < displays.length; i++) {
             const d = displays[i]
-            const hit = r.x < d.virtualX + d.width && r.x + r.width > d.virtualX
-                        && r.y < d.virtualY + d.height && r.y + r.height > d.virtualY
+            const hit = crosses(from, to, d)
             if (hit && seen !== 0 && seen !== d.devicePixelRatio)
                 return true
             if (hit)
                 seen = d.devicePixelRatio
         }
         return false
+    }
+    function crosses(a, b, d) {                            // is the window over screen d at some moment from a to b
+        const right = d.virtualX + d.width, bottom = d.virtualY + d.height
+        const over = [[right - a.x, right - b.x], [a.x + a.width - d.virtualX, b.x + b.width - d.virtualX],
+                      [bottom - a.y, bottom - b.y], [a.y + a.height - d.virtualY, b.y + b.height - d.virtualY]]
+        let first = 0, last = 1                            // the part of the way where all four are above 0
+        for (const [start, end] of over) {
+            if (start <= 0 && end <= 0)
+                return false
+            if (start <= 0)
+                first = Math.max(first, start / (start - end))
+            else if (end <= 0)
+                last = Math.min(last, start / (start - end))
+        }
+        return first < last
     }
     function stay() {                                      // wanted again during the fade: the window does not hide
         if (!stowing)
