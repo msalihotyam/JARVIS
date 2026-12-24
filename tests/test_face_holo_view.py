@@ -77,6 +77,15 @@ class HoloViewTest(unittest.TestCase):
                 with self.subTest(root=root):
                     self._refused("bad_root", root=root)
 
+    @unittest.skipUnless(os.name == "nt", "only Windows paths have a drive")
+    def test_driveless_root_refused(self):
+        # Python 3.12 and older call these absolute; the newer answer would hide a missing drive check.
+        with mock.patch("os.path.isabs", return_value=True), \
+                mock.patch("os.path.realpath", side_effect=AssertionError("file system touched")):
+            for root in ("\\out", "/out", "\\", "/"):
+                with self.subTest(root=root):
+                    self._refused("bad_root", root=root)
+
     def test_neg_missing_file_refused(self):
         self._refused("not_found", name="gone.md")
         self._refused("not_found", root=os.path.join(self.tmp, "no-root"))

@@ -3,7 +3,8 @@ import QtQuick
 // E2QML1: the instant view card, plain and still. It only draws face.holoView and calls face.holoClose();
 // E2WIRE1 fills and wires both. holoView = {kind, title, text | rows | imageUrl}:
 //   kind "text"  -> text: string
-//   kind "table" -> rows: list of lists of strings, the first row is the header
+//   kind "table" -> rows: list of lists of strings, the first row is the header. Only a real list counts, an object with
+//     number keys does not; a row wider than maxColumns is cut and its last drawn cell says "…"
 //   kind "image" -> imageUrl: file:///X:/... .svg on a local drive, no other address is loaded.
 //     Only the address is checked: Qt also draws a local file that the SVG itself names in <image href>, so the
 //     producer (E2CORE1) must refuse an SVG that refers outside itself.
@@ -16,14 +17,16 @@ Item {
     readonly property var v: face.holoView instanceof Object ? face.holoView : ({})
     readonly property string title: str(v.title)
     readonly property string text: v.kind === "text" && filled(v.text) ? v.text : ""
-    readonly property var rows: v.kind === "table" ? arr(v.rows).filter(r => arr(r).some(filled)) : []
+    readonly property var rows: v.kind === "table" ? arr(v.rows).filter(r => arr(r).some(filled)).map(cut) : []
+    readonly property int maxColumns: t.space_48           // every cell of a row in sight is an item: a count, not a width
     readonly property string imageUrl: v.kind === "image" && localSvg(v.imageUrl) ? v.imageUrl : ""
     readonly property bool shown: text !== "" || rows.length > 0 || imageUrl !== ""
     property real maxWidth: t.size_reading_col_max          // the host may bind less when its window is small
     property real maxBodyHeight: t.size_mini_box
 
     function str(x) { return typeof x === "string" ? x : "" }
-    function arr(x) { return x instanceof Object ? Array.from(x) : [] }
+    function arr(x) { return x instanceof Array ? Array.from(x) : [] }
+    function cut(row) { return row.length > maxColumns ? arr(row).slice(0, maxColumns - 1).concat("…") : row }
     function filled(x) { return str(x).trim() !== "" }
     function localSvg(x) { return /^file:\/\/\/[a-z]:\/[^?#\r\n]+\.svg$/i.test(str(x)) }
     function closeCard() { face.holoClose() }

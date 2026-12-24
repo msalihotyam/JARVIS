@@ -32,6 +32,9 @@ def open_view(current, kind, name, root):
     # Before any file system call: resolving a UNC root would touch the network.
     if type(root) is not str or not os.path.isabs(root) or root.replace("/", "\\").startswith("\\\\"):
         return Refused("bad_root")
+    # Python 3.12 and older call "\\out" absolute, though it means whichever drive is current.
+    if os.name == "nt" and not os.path.splitdrive(root)[0]:
+        return Refused("bad_root")
     if type(name) is not str or any(c in name for c in "/\\:"):
         return Refused("bad_name")
     try:

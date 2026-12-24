@@ -42,14 +42,16 @@ def install(app) -> None:
 
 
 def uninstall() -> None:
-    """Call on the UI thread. Frees what is dropped here first: automatic collection may then run on any thread."""
+    """Call on the UI thread. Frees what is dropped here first: automatic collection may then run on any thread.
+    A view that something still holds (a pool task) outlives that; collection then stays off, or a worker could
+    destroy it later. shortcut: nobody turns it on again, the process is ending; add that if one ever lives on."""
     global _installed
     if _installed is None:
         return
     (timer, was_on), _installed = _installed, None
     timer.stop()
     gc.collect()
-    if was_on:
+    if was_on and not any(isinstance(found, QTimer) and found is not timer for found in gc.get_objects()):
         gc.enable()
 
 

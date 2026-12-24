@@ -34,10 +34,12 @@ def own_views(case):
         made.append(face)
 
     def release():
-        case.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
-        for face in made:
-            if shiboken6.isValid(face):
-                shiboken6.delete(face)
+        try:
+            case.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+        finally:   # a busy pool fails the test, but no view is left for its workers once collection is on again
+            for face in made:
+                if shiboken6.isValid(face):
+                    shiboken6.delete(face)
 
     if gc.isenabled():
         case.addCleanup(gc.enable)   # registered first, so it runs last
@@ -158,6 +160,45 @@ class InstallTests(CollectorCase):
                 self.assertEqual(gc.isenabled(), on)
                 self.assertEqual(gc.get_threshold(), (1234, 5, 6))
 
+    def test_neg_a_view_held_by_a_worker_keeps_collection_off(self):
+        ui_gc.install(APP)
+        held, holds, let_go = [view.FaceView(SimpleNamespace(), lambda: 0.0)], threading.Event(), threading.Event()
+        face = weakref.ref(held[0])
+
+        def work(mine):
+            holds.set()
+            let_go.wait()
+            del mine
+            allocate()   # enough for an automatic collection, were it on
+
+        thread = threading.Thread(target=work, args=(held.pop(),))
+        thread.start()
+        try:
+            holds.wait()
+            ui_gc.uninstall()
+            self.assertIsNotNone(face(), "the worker still holds it")
+            self.assertFalse(gc.isenabled())
+            self.assertIsNone(ui_gc._installed)
+            self.runs.clear()
+        finally:
+            let_go.set()
+            thread.join()
+        self.assertEqual(self.runs, [], "no collection on the worker")
+        del thread
+        gc.collect()   # here, on the UI thread
+        self.assertIsNone(face())
+
+    def test_uninstall_order_pinned(self):
+        for timers, last in (([], ["enable"]), ([ui_gc.QTimer()], [])):
+            with self.subTest(timers=len(timers)):
+                did = []
+                own = mock.Mock(stop=lambda: did.append("stop"))
+                fake = SimpleNamespace(collect=lambda: did.append("collect"), enable=lambda: did.append("enable"),
+                                       get_objects=lambda: did.append("look") or timers)
+                with mock.patch.object(ui_gc, "gc", fake), mock.patch.object(ui_gc, "_installed", (own, True)):
+                    ui_gc.uninstall()
+                self.assertEqual(did, ["stop", "collect", "look"] + last)
+
     def test_uninstall_without_install_changes_nothing(self):
         gc.disable()
         self.runs.clear()
@@ -169,6 +210,24 @@ class InstallTests(CollectorCase):
         ui_gc.install(SimpleNamespace())
         self.assertTrue(gc.isenabled())
         self.assertIsNone(ui_gc._installed)
+
+
+class OwnViewsTests(CollectorCase):
+    def test_neg_a_busy_pool_still_frees_every_view_before_collection_is_on(self):
+        case = unittest.TestCase()
+        own_views(case)
+        face = view.FaceView(SimpleNamespace(), lambda: 0.0)
+        case.addCleanup(lambda: self.assertFalse(gc.isenabled()))
+        states, real = [], shiboken6.delete
+        busy = SimpleNamespace(globalInstance=lambda: SimpleNamespace(waitForDone=lambda _ms: False))
+        with mock.patch(f"{__name__}.QThreadPool", busy), mock.patch.object(
+                shiboken6, "delete", lambda found: (states.append(gc.isenabled()), real(found))):
+            with self.assertRaises(AssertionError):
+                for function, args, kwargs in reversed(case._cleanups[1:]):   # all but the gc.enable registered first
+                    function(*args, **kwargs)
+        self.assertEqual(states, [False])
+        self.assertFalse(shiboken6.isValid(face))
+        self.assertEqual(case._cleanups[0][0], gc.enable)
 
 
 class DueTests(unittest.TestCase):

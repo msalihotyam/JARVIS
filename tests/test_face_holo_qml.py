@@ -266,6 +266,21 @@ class HoloCardTests(unittest.TestCase):
         self.assertEqual([i.property("text") for i in self.items("holoCell")], ["a", "b", "c", "", "d"])
         self.assertAlmostEqual(self.items("holoCell")[0].width(), self.one("holoTable").width() / 3, delta=0.5)
 
+    def test_plain_object_is_no_list(self):
+        for rows in ({"0": ["a"], "length": 1}, {"length": 4000000}, [{"0": "a", "length": 1}], [{"length": 4000000}]):
+            with self.subTest(rows=rows):
+                self.put({**TABLE, "rows": rows})
+                self.assertNothing()
+        self.put({**TABLE, "rows": [["a"], {"0": "b", "length": 1}, ["c"]]})   # only the object is left out
+        self.assertEqual([i.property("text") for i in self.items("holoCell")], ["a", "c"])
+
+    def test_too_many_columns_capped(self):
+        most = TK["space_48"]
+        self.put({**TABLE, "rows": [["x"] * most, ["y"] * (most + 1), [""] * 32000 + ["z"]]})
+        cells = [[i.property("text") for i in walk(row) if i.objectName() == "holoCell"] for row in self.items("holoRow")]
+        self.assertEqual(cells, [["x"] * most, ["y"] * (most - 1) + ["…"], [""] * (most - 1) + ["…"]])
+        self.assertEqual(self.one("holoTable").property("contentWidth"), most * 2 * TK["space_48"])
+
     def test_wide_and_long_table_scrolls_inside_the_card(self):
         self.put({**TABLE, "rows": [["x"] * 40] * 5000})
         table = self.one("holoTable")
