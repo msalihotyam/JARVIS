@@ -17,13 +17,16 @@ first character in the cell, of the named paragraph ("same") or none ("plain").
 MATCH needs, after the steps, the same text with the same format character by character, the same tables,
 pictures, marks and settings in the same places, and every other part of the file (styles, numbering, headers,
 notes, pictures, link targets) unchanged. Allowed for, because nobody sees it: how text is cut into runs, runs
-without content, spelling marks, stored page positions and XML comments. A space at the edge of a text element
-without xml:space="preserve" is not shown by Word; when it starts or stops being shown, that is a MISMATCH.
+without content, spelling marks, stored page positions and XML comments between elements. A space at the edge
+of a text element without xml:space="preserve" is not shown by Word; when it starts or stops being shown, that
+is a MISMATCH.
 
 Refused means "not checked", never "fine":
 - bad_input:steps: the steps have a wrong shape or are over a cap;
 - unverifiable:original, unverifiable:result: this document cannot be read;
 - unverifiable:too_large: a document is over a cap;
+- unverifiable:split_text: a text element (w:t, w:delText) of a document holds a comment, a processing
+  instruction or an element, so its text is in pieces; looked for before anything is compared;
 - unverifiable:target: it is not clear what a step means: its text is not in the document or is there twice,
   there is no such cell, the cell has not exactly one paragraph, more than text would go with a paragraph, or
   a paragraph would be added at the end of a section.
@@ -46,6 +49,7 @@ BAD_STEPS = "bad_input:steps"
 NO_ORIGINAL = "unverifiable:original"
 NO_RESULT = "unverifiable:result"
 TOO_LARGE = "unverifiable:too_large"
+SPLIT_TEXT = "unverifiable:split_text"
 NO_TARGET = "unverifiable:target"
 
 _TEXT_KEYS = {  # op -> its text keys; True when the text may be empty
@@ -122,7 +126,7 @@ def _freeze(element):
 
 
 def _measure(root):
-    """Refuse a tree that is too large or too deep, before anything here recurses."""
+    """Refuse a tree that is too large, too deep or has a text element in pieces, before anything recurses."""
     count = 0
     stack = [(root, 1)]
     while stack:
@@ -130,6 +134,8 @@ def _measure(root):
         count += 1
         if count > MAX_ELEMENTS or depth > MAX_DEPTH:
             raise _Stop(TOO_LARGE)
+        if element.tag in (_T, _W + "delText") and len(element):
+            raise _Stop(SPLIT_TEXT)
         stack.extend((child, depth + 1) for child in element)
 
 

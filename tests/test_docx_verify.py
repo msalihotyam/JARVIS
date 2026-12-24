@@ -38,7 +38,8 @@ def links(**targets):
 def doc(*body, parts=None, rels=None, whole=None):
     """What the library returns, as far as the module looks at it."""
     text = whole or f"<w:document><w:body>{''.join(body)}{END}</w:body></w:document>"
-    root = ElementTree.fromstring(f'<x xmlns:w="{SPACE}">{text}</x>')[0]
+    keep = ElementTree.TreeBuilder(insert_comments=True, insert_pis=True)  # as the library does
+    root = ElementTree.fromstring(f'<x xmlns:w="{SPACE}">{text}</x>', ElementTree.XMLParser(target=keep))[0]
     main = SimpleNamespace(partname="/word/document.xml", content_type="main", rels=rels or {})
     others = [
         SimpleNamespace(partname=name, content_type="part", blob=blob, rels={})
@@ -206,6 +207,44 @@ class NotCheckedTests(Case):
         deep = doc("<w:sdt>" * 5000 + "</w:sdt>" * 5000)
         self.refused("unverifiable:too_large", deep, [replace()])
 
+    def split(self, original, steps, result):
+        self.refused("unverifiable:split_text", original, steps, result)
+
+    def test_node_inside_a_text_element_is_not_checked(self):
+        clean, right = doc(par("old"), par("abcd")), doc(par("new"), par("abcd"))
+        self.matches(clean, [replace()], right)
+        for node in ("<!--c-->", "<?p i?>", "<w:b/>", "<w:t>x</w:t>"):
+            for place in (f"{node}abcd", f"ab{node}cd", f"abcd{node}", node):
+                for name in ("t", "delText"):
+                    with self.subTest(place, name=name):
+                        text = f"<w:p><w:r><w:{name}>{place}</w:{name}></w:r></w:p>"
+                        before, after = doc(par("old"), text), doc(par("new"), text)
+                        self.split(before, [replace()], after)
+                        self.split(before, [replace()], right)
+                        self.split(clean, [replace()], after)
+
+    def test_node_inside_a_text_element_anywhere_is_not_checked(self):
+        text = run("ab<!--c-->cd")
+        box, link = f"<w:r><w:pict><w:p>{text}</w:p></w:pict></w:r>", f"<w:hyperlink>{text}</w:hyperlink>"
+        for inside in (f"<w:p>{box}</w:p>", f"<w:p>{link}</w:p>", table([f"<w:p>{text}</w:p>"])):
+            with self.subTest(inside):
+                self.split(doc(par("old"), inside), [replace()], doc(par("new"), inside))
+
+    def test_wrong_text_behind_a_comment_is_never_a_match(self):
+        before = doc(par("ab<!--c-->cd"))
+        self.split(before, [replace("b", "X\nY")], doc("<w:p><w:r><w:t>aXcd</w:t><w:br/><w:t>Y</w:t></w:r></w:p>"))
+        before = doc(f"<w:p>{run('ab<!--c-->cd')}{run('ef')}</w:p>")
+        self.split(before, [replace("be", "Z")], doc(f"<w:p>{run('aZ<!--c-->cd')}{run('f')}</w:p>"))
+        for text in ("ab<!--c-->{}", "<!--c-->{}", "ab<?p i?>{}"):
+            with self.subTest(text):
+                before, after = doc(par("old"), par(text.format("cd"))), doc(par("new"), par(text.format("XX")))
+                self.split(before, [replace()], after)
+
+    def test_node_inside_a_text_element_comes_before_every_comparison(self):
+        bad, other = par("ab<!--c-->cd"), {"/word/styles.xml": b"other"}
+        self.split(doc(par("old"), bad), [replace()], doc(par("new"), bad, parts=other))
+        self.split(doc(par("old")), [replace("absent")], doc(par("new"), bad, parts=other))
+
 
 class StepShapeTests(Case):
     def bad(self, *steps):
@@ -364,6 +403,12 @@ class MatchTests(Case):
     def test_what_nobody_sees_is_allowed(self):
         cut = f"<w:p><!-- c -->{run('ne')}<w:proofErr/><w:r/>{run('w')}<w:r><w:lastRenderedPageBreak/></w:r></w:p>"
         self.matches(doc(par("old")), [replace()], doc(cut))
+
+    def test_comment_outside_a_text_element_is_allowed(self):
+        for node in ("<!--c-->", "<?p i?>"):
+            with self.subTest(node):
+                text = f"{node}<w:p>{node}<w:r>{node}<w:t>new</w:t>{node}</w:r>{node}</w:p>{node}"
+                self.matches(doc(par("old")), [replace()], doc(text))
 
     def test_text_across_runs_and_in_a_link(self):
         across = f"<w:p>{run('ol', BOLD)}{run('d')}</w:p>"
