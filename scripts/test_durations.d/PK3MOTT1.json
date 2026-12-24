@@ -1,0 +1,6 @@
+{"version": 1, "classes": {}, "tests": {
+  "tests.test_face_motion_btn_qml.Dock.test_colour_stays_after_motion_off": 14.762,
+  "tests.test_face_motion_btn_qml.Microphone.test_listening_composer_holds_stop_button": 0.354,
+  "tests.test_face_motion_btn_qml.Microphone.test_status_word_and_dot_visible": 0.228,
+  "tests.test_face_pane_qml.StaticContract.test_stop_opacity_061_fails_guard": 0.0
+}}
