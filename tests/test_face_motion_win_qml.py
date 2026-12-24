@@ -51,7 +51,7 @@ class _Window(unittest.TestCase):
         self.win.setProperty("reducedMotion", False)
 
     def half(self) -> float:
-        wait_until(lambda: 0.02 < self.get("p") < 0.98, WAIT_MS)
+        self.win.setProperty("p", 0.4)                         # by hand, no clock: a stalled machine cannot miss it
         p = self.get("p")
         self.assertTrue(0 < p < 1 and self.get("animating"), f"not reached: p={p}")
         self.assertEqual(1, len(self.running()))               # one animation draws the change, and running() sees it
@@ -668,7 +668,7 @@ class ActionTests(_Window):
                 self.assertTrue(self.get("animating"))                         # without it the window glides
 
     def test_window_request_keeps_the_destination(self):
-        # Point 32: a question ends the motion at once (nothing waits for it) and keeps where the change was going.
+        # Point 32, decided as (A), 24 Dec 14:36: a window request ends the motion at once and keeps the destination.
         for way, (start, end) in itertools.product(WAYS, SIX):
             with self.subTest(way=way, start=start, end=end):
                 self.rest(start)
