@@ -2898,6 +2898,33 @@ class Phase4HopelessTest(unittest.TestCase):
             self.feed(self.old_seq)
         save.assert_not_called()
 
+    def step_line(self, *events: dict) -> str:
+        steps = run._Steps()
+        run.feed(self.root, list(events), clock=lambda: T0, steps=steps)
+        return steps.line
+
+    def test_hopeless_list_over_cap_not_written_unreadable(self) -> None:
+        with mock.patch.object(run, "HOPELESS_MAX_BYTES", 68):  # one key is 68 bytes: exactly the cap
+            self.feed(self.old_ci, self.old_seq, self.ci | {"event_id": "new"})
+            self.assertEqual(self.rows(), [("ci_watch", "BLOCKED")])  # the live row beside them is judged
+            self.assertFalse(self.cache.exists())
+            self.feed(self.old_seq)
+            one = {self.key("intseq", self.old_seq)}
+            self.assertEqual((self.cache.stat().st_size, run._hopeless(self.cache)), (68, one))
+            self.assertEqual(self.feed(self.old_ci, self.old_seq), ["ci_watch"])  # two keys: the old list stays
+            self.assertEqual(run._hopeless(self.cache), one)
+            self.assertEqual(self.feed(self.old_ci, self.old_seq), ["ci_watch"])
+        self.assertEqual(list(self.cache.parent.glob("*.tmp")), [])
+
+    def test_refused_save_not_printed_as_remembered(self) -> None:
+        with mock.patch.object(run, "HOPELESS_MAX_BYTES", 68):
+            self.assertIn(" remembered=0 write=", self.step_line(self.old_ci, self.old_seq))
+            self.assertIn(" remembered=1 write=", self.step_line(self.old_seq))
+            self.assertIn(" remembered=1 write=", self.step_line(self.old_ci, self.old_seq))  # the old list
+        with mock.patch.object(run.os, "replace", side_effect=PermissionError):
+            self.assertIn(" remembered=1 write=", self.step_line(self.old_ci, self.old_seq))
+        self.assertIn(" remembered=2 write=", self.step_line(self.old_ci, self.old_seq))
+
 
 class StepLogTest(unittest.TestCase):
     """N6SHADOWLOG1: one line per run with the seconds of each step (fake timer, CK12)."""

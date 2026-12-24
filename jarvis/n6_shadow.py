@@ -53,6 +53,7 @@ import json
 import os
 import posixpath
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -326,19 +327,26 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
     index: dict[str, list[str]] = {}
     newest: dict[str, tuple[str, str]] = {}  # lane -> its newest landing step and that step's id
     carried: dict[str, list[str]] = {}  # INT -> the lanes whose work it carries
-    handed: dict[str, dict[str, object]] = {}  # lane whose work a REBASE lane took -> the finishes until then
+    handed: dict[str, int] = {}  # lane whose work a REBASE lane took -> the position of that event
     pushed: set[str] = set()
     refused: dict[str, None] = {}
     checks: dict[tuple[str, str], str] = {}  # (lane, review step) -> its newest child
     trial: set[str] = set()  # lanes whose second review the conveyor may chain after the landing
-    finishes: dict[str, object] = {}  # lane -> the status of its own last finish event
+    finishes: dict[str, list[tuple[int, object]]] = {}  # lane -> position and status of its own finish events
     untold: dict[str, str] = {}  # lane -> its review queued by hand with no result of its own yet, and why
     proven: set[tuple[str, str]] = set()  # (lane, review step) queued by hand that ended PASS
-    for event in with_handovers(snap.events):
+
+    def told(lane: str, name: str) -> tuple[int, object] | None:
+        """The last finish of review ``name`` that counts for ``lane``: until its handover, if it has one."""
+        ends = finishes.get(name, [])
+        last = bisect_left(ends, handed[lane], key=lambda end: end[0]) if lane in handed else len(ends)
+        return ends[last - 1] if last else None
+
+    for at, event in enumerate(with_handovers(snap.events)):
         src, step, child_id = event.get("src"), event.get("step"), str(event.get("id"))
         sha, lane = event.get("sha"), event.get("lane")
         if event.get("event") == "finish" and type(lane) is str:
-            finishes[lane] = event.get("status")
+            finishes.setdefault(lane, []).append((at, event.get("status")))
         if event.get("event") == "push" and type(sha) is str:
             pushed.add(sha)
         if event.get("event") == "chain_refused" and isinstance(src, str):
@@ -360,27 +368,26 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
             trial.update(lanes)
         newest.update({lane: (str(step), child_id) for lane in lanes if lane not in handed})
         if step == "REBASE":
-            until = dict(finishes)
             for member in lanes:
-                handed.setdefault(member, until)
+                handed.setdefault(member, at)
         elif not str(step).startswith("TRAIN"):
             carried[child_id] = lanes
     reviews = review_lanes(snap, lambda lane, name: (
-        lane not in handed or name in handed[lane] or name in index.get(lane, ())))
+        lane not in handed or told(lane, name) is not None or name in index.get(lane, ())))
     for (lane, step), (run, child_id) in reviews.items():
         if snap.lanes.get(lane, {}).get("status") in tuple(BLOCK):
             continue  # a blocked lane has its verdict: a review queued by hand must not make it wait
         parsed = [(c, _review_of(snap, c)) for c in index.get(lane, [])]
         kept = [c for c, of in parsed if of is None or of[:2] != (lane, step) or of[2] >= run]
         if child_id not in kept:  # queued by hand
-            ended = handed.get(lane, finishes)
+            ended = told(lane, child_id)
             if lane not in handed and snap.lanes[child_id].get("finished") is not True:
                 kept.append(child_id)
-            elif child_id not in ended:
+            elif ended is None:
                 untold.setdefault(lane, f"{child_id} without a finish event")  # a late report is waited for first
-            elif ended[child_id] in _LATE:
+            elif ended[1] in _LATE:
                 untold[lane] = f"{child_id}{NO_REPORT}"
-            elif ended[child_id] == "PASS":
+            elif ended[1] == "PASS":
                 proven.add((lane, step))
             else:
                 kept.append(f"{child_id}{_LENT}")

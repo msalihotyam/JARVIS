@@ -760,13 +760,19 @@ def _hopeless(path: Path) -> set[str]:
     return set(keys)
 
 
-def _save_hopeless(path: Path, keys: set[str]) -> None:
+def _save_hopeless(path: Path, keys: set[str]) -> bool:
+    """Whether the file now holds ``keys``. A list ``_hopeless`` would refuse to read is not written: the
+    old one stays, its keys are bound to their inputs."""
+    raw = json.dumps(sorted(keys)).encode("ascii")
+    if len(raw) > HOPELESS_MAX_BYTES:
+        return False
     tmp = path.with_suffix(".tmp")
     try:
-        tmp.write_bytes(json.dumps(sorted(keys)).encode("ascii"))
+        tmp.write_bytes(raw)
         os.replace(tmp, path)
     except OSError:
-        pass  # only a cache: the next pass judges these events again
+        return False  # only a cache: the next pass judges these events again
+    return True
 
 
 def feed(root: Path, events: list[dict[str, Any]], *, clock: Callable[[], datetime],
@@ -840,12 +846,13 @@ def feed(root: Path, events: list[dict[str, Any]], *, clock: Callable[[], dateti
                              "conveyor_decision": conveyor_text, "safe": False,
                              "origin": "rehearsal" if port in REHEARSAL_PORTS else label, "port": port})
     steps.mark(None)
-    steps.add("".join(f" judge_{port}={seconds:.3f}" for port, seconds in spent.items()) + f" remembered={len(kept)}")
+    steps.add("".join(f" judge_{port}={seconds:.3f}" for port, seconds in spent.items()) + " remembered=")
+    # saved first: the line says what the file holds, not what was meant
+    saved = kept == known or _save_hopeless(base / HOPELESS, kept)
+    steps.add(str(len(kept if saved else known)))
     steps.mark("write")
     try:
         base.mkdir(parents=True, exist_ok=True)
-        if kept != known:
-            _save_hopeless(base / HOPELESS, kept)
         with (base / PHASE4).open("a", encoding="utf-8") as out:
             out.writelines(json.dumps(r, sort_keys=True) + "\n" for r in rows_out)
         if errors:

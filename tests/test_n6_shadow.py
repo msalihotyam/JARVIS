@@ -1773,6 +1773,27 @@ class PrescreenAndHandQueuedTests(unittest.TestCase):
                 # a chain row from before the handover names a run of the slice, whenever that run ends
                 self.assert_blocked(run("PASS", "BLOCKED", ok, named, *over, red2), "CDX-LR2")
 
+    def test_handovers_do_not_copy_all_finishes(self) -> None:
+        """The memory of the pass, not its time: a copy per handover took 20 MB and more here."""
+        count = 800
+        lanes: dict[str, dict[str, object]] = {}
+        log: list[dict[str, object]] = []
+        for n in range(count):
+            lanes |= {f"L{n}": self.PASS, f"CDX-L{n}": self.PASS}
+            log += [{"event": "finish", "lane": f"CDX-L{n}", "status": "BLOCKED"},
+                    {"event": "chain", "src": f"L{n}", "step": "REBASE", "id": f"R{n}"},
+                    {"event": "finish", "lane": f"CDX-L{n}", "status": "PASS"}]
+        snap = n6_shadow.Snapshot(lanes, tuple(log), {}, declared={})
+        tracemalloc.start()
+        try:
+            index = n6_shadow.chain_index(snap)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 5_000_000)
+        # the finish before the handover counts, the later PASS does not
+        self.assertEqual(index, {f"L{n}": [f"CDX-L{n}{n6_shadow._LENT}"] for n in range(count)})
+
     def test_a_refused_chain_with_no_review_to_queue_stays_refused(self) -> None:
         both = {"CLREV-L": self.PASS, "CDX-L": self.PASS}
         for steps in (("INT",), (), None):

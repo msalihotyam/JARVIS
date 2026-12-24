@@ -2585,6 +2585,16 @@ class E8PendingTests(unittest.TestCase):
                     self.assertEqual(got, self.reading(kpi_rows(n), runs(IDS[:n])))
                     self.assertEqual(check(shadow, {"R17R18": got}, drills, done)["R17R18"][0], want)
 
+    def test_queued_review_with_finish_event_refused(self):
+        """Its finish event says it ended, whatever the lane file still says: no review to wait for."""
+        ended, passed = self.finish("CDX-s10", "BLOCKED"), self.finish("CDX-s10R2")
+        for log, want in (((ended, passed), ([self.GAP + "s10"], [])), ((passed,), ([], ["s10"]))):
+            with self.subTest(finishes=len(log)):
+                self.conveyor(*log, self.STOPPED, **{"CDX-s10": {"status": "RUNNING"}, "CDX-s10R2": self.DONE})
+                self.declare("CLREV", "CDX")
+                self.assertEqual(self.verdict_of_s10(), ("excluded", "chained check refused chain pending"))
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), want)
+
     def test_a_refused_chain_after_a_pass_waits(self):
         by_hand = {"CDX-s10": {"status": "RUNNING"}}
         for name, made in (("chained", self.stopped),
