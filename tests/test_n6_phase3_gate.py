@@ -6,6 +6,7 @@ import copy
 import functools
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import random
@@ -14,15 +15,15 @@ import stat
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import fields as columns, replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from jarvis import n6_gate
-from jarvis.n6_kpi import KpiRow, record
+from jarvis.n6_kpi import KpiRow, LimitedEvent, record, record_limited
 from tests import test_n6_judge_pack as builder, test_n6_m6 as scorer
 from tests.adversarial import HOSTILE_JSON, HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
 
@@ -50,6 +51,8 @@ DRILL = "- ROLLBACK DRILL passed (yes/no, by whom): "
 ANSWER = "yes, live, by Salih"
 INDEX = "inputs.json"
 SCORE = "m6_score.txt"
+START = datetime(2026, 12, 23, 6, 30, tzinfo=timezone.utc)  # 09:30 in Salih's zone
+SECOND = timedelta(seconds=1)
 Rows = dict[tuple[str, str], KpiRow]
 _REAL_REBUILD = gate._rebuild
 _SEEN: dict[tuple[tuple[str, bytes], ...], object] = {}
@@ -85,8 +88,14 @@ def outside(**fields: object) -> Callable[[Rows], None]:
     return change
 
 
+def ran(ended: datetime, sid: str = "N6OUTSIDE1", run: str = "run1") -> LimitedEvent:
+    """One run of N6 itself that took an hour."""
+    return LimitedEvent(sid, run, ended - timedelta(hours=1), ended, "PASS", "0123abcd")
+
+
 def made(change: Callable[[Rows], object] = lambda rows: None, ids: tuple[str, ...] = builder.IDS,
-         baseline: bool = True, score: bytes | None = builder.SCORE) -> tuple[str, dict[str, bytes]]:
+         baseline: bool = True, score: bytes | None = builder.SCORE,
+         runs: Sequence[LimitedEvent] = ()) -> tuple[str, dict[str, bytes]]:
     """The packet and its inputs folder as the real command writes them, from these KPI rows and this score."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -100,6 +109,8 @@ def made(change: Callable[[Rows], object] = lambda rows: None, ids: tuple[str, .
         change(rows)
         for row in rows.values():
             record(db, row)
+        for event in runs:
+            record_limited(db, event)
         code, said = builder._main(root)
         if code != 0:
             raise AssertionError(said)
@@ -388,9 +399,9 @@ class InputsTest(Record):
 
 
 class RowsTest(Record):
-    def repack(self, change: Callable[[Rows], object], reason: str) -> None:
+    def repack(self, change: Callable[[Rows], object], reason: str, runs: Sequence[LimitedEvent] = ()) -> None:
         """The real producer over these rows, filled and signed: only the rows can refuse it."""
-        self.load(*made(change))
+        self.load(*made(change, runs=runs))
         self.off(reason)
 
     def test_neg_security_incident_in_m9_and_in_m6(self) -> None:
@@ -404,10 +415,84 @@ class RowsTest(Record):
         for sid in (*builder.IDS, "A", "C"):
             with self.subTest(sid=sid):
                 self.repack(edit(sid, post_accept_defects=1), "false_pass")
-        with self.subTest("an n6 row outside the set and M6"):
-            self.repack(outside(post_accept_defects=1), "false_pass")
+        with self.subTest("an n6 row outside the set and M6, of a slice that N6 ran"):
+            self.repack(outside(post_accept_defects=1), "false_pass", [ran(START)])
         with self.subTest("a slice that was refused is no false PASS, as in the E8 report"):
             self.repack(edit("A", passed=False, post_accept_defects=1), "m6_not_as_expected")
+
+    def test_neg_false_pass_of_a_slice_n6_ran(self) -> None:
+        """By the instant of the last end, in any zone: the rule of the group gate."""
+        east = (START + SECOND).astimezone(timezone(timedelta(hours=14)))
+        for name, runs in {"ends at the start": [ran(START)],
+                           "ends later, in another zone": [ran(east)],
+                           "an old run and a new one": [ran(START - SECOND), ran(START + SECOND, run="run2")],
+                           }.items():
+            with self.subTest(name):
+                self.assertEqual(builder.gate._counted(runs, START), {"N6OUTSIDE1"})
+                self.repack(outside(post_accept_defects=1), "false_pass", runs)
+
+    def test_neg_false_pass_in_the_set(self) -> None:
+        for sid in builder.IDS:  # no run of N6 since the start: the set alone makes the row count
+            with self.subTest(sid=sid):
+                self.repack(edit(sid, post_accept_defects=1), "false_pass", [ran(START - SECOND, sid, "run9")])
+
+    def test_neg_false_pass_of_an_m6_row(self) -> None:
+        for sid in ("A", "C"):
+            with self.subTest(sid=sid):
+                self.repack(edit(sid, post_accept_defects=1), "false_pass")
+        with self.subTest("B, which must be refused, was accepted"):
+            self.repack(edit("B", passed=True, post_accept_defects=1), "false_pass")
+
+    def test_neg_incident_in_a_watched_row_still_closes(self) -> None:
+        for name, runs in {"no run of N6": [], "a run before the start": [ran(START - SECOND)]}.items():
+            with self.subTest(name):
+                self.repack(outside(security_incidents=1), "security_incident", runs)
+                self.repack(outside(security_incidents=1, post_accept_defects=1), "security_incident", runs)
+
+    def test_neg_unreadable_event_time_counts(self) -> None:
+        """The same record opens while the old run has a time that can be read."""
+        blank, files = made(outside(post_accept_defects=1), runs=[ran(START - SECOND)])
+        self.load(blank, files)
+        self.assertTrue(self.ask())
+        for value in ("''", "'soon'", "'2026-12-23T08:00:00'", "'2026-12-23'", "'2026-02-31T08:00:00+00:00'",
+                      "'2026-12-23T08:00:00+99:00'", "1766471400", "x'00ff'", "started_at || 'Z'",
+                      "'0001-01-01T00:00:00+00:00'"):
+            with self.subTest(value):
+                self.load(blank, with_sql(
+                    files, f"UPDATE n6_limited_event SET ended_at = {value} WHERE slice_id = 'N6OUTSIDE1'"))
+                self.reindex()
+                self.off("kpi_not_proven")
+
+    def test_neg_the_start_cannot_be_moved_by_an_input(self) -> None:
+        later = START + timedelta(days=1)
+        signed = {"start": "2026-12-23T09:30:00+03:00", "reason": "E8 counts from here", "approved_by": "Salih",
+                  "approved_words": "N6 ok", "ts": "2026-12-23T09:30:00+03:00"}  # E8_START_20261223.json
+        name = "E8_START_20261223.json"
+        (self.dir / name).write_text(json.dumps(signed), encoding="utf-8")
+        self.assertEqual(builder.gate.read_e8_start(self.dir / name, later), START)
+        self.assertEqual((gate.E8_START, pack.E8_START), (START, START))
+        self.assertEqual(list(inspect.signature(gate.phase3_open).parameters),
+                         ["packet", "inputs", "verdicts", "signature"])
+        moved = json.dumps({**signed, "start": later.isoformat(), "ts": later.isoformat()})
+        with mock.patch.object(pack, "E8_START", later):  # what the packet shows decides nothing
+            self.repack(outside(post_accept_defects=1), "false_pass", [ran(START, run="own")])  # own: not in the cache
+        self.repack(outside(post_accept_defects=1), "false_pass", [ran(START)])
+        (self.dir / name).write_text(moved, encoding="utf-8")
+        self.off("false_pass")
+        (self.inputs / name).write_text(moved, encoding="utf-8")
+        self.off("inputs_file_list")
+        self.reindex()
+        self.off("inputs_index_names")
+
+    def test_a_watched_old_row_does_not_close(self) -> None:
+        for name, runs in {"N6 only watched it": [], "N6 ran it before the start": [ran(START - SECOND)],
+                           "N6 ran another slice since": [ran(START, "N6OTHER2")]}.items():
+            with self.subTest(name):
+                blank, files = made(outside(post_accept_defects=1), runs=runs)
+                self.assertIn("\nFALSE PASS LEFT OUT: 1 n6 rows, ", blank)
+                self.assertIn(": N6OUTSIDE1; entries 1, ", blank)
+                self.load(blank, files)
+                self.assertEqual(self.ask().reason, "signed")
 
     def test_an_incident_of_the_conveyor_does_not_count_against_n6(self) -> None:
         self.load(*made(edit(builder.IDS[0], "conveyor", security_incidents=1)))

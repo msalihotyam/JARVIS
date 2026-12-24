@@ -34,6 +34,9 @@ name taken from data is screened alone: one that holds a deny word is not printe
 carries a hash. The E8 report gets the rows of the set only; its two lines that list other slices (OUTSIDE SET,
 N6 LIMITED SLICES) are written here, with the count and one hash over every entry. A deny word in an id of the set
 refuses the packet and names the row; a secret anywhere refuses it, as before.
+
+N6P3SCOPE1: the Phase 3 gate looks for a false PASS only in the rows of the set, of M6 and of the slices that N6 ran
+itself since E8_START. The FALSE PASS LEFT OUT line shows every row that this rule keeps from closing the gate.
 """
 
 from __future__ import annotations
@@ -47,6 +50,7 @@ import shutil
 import sys
 import tempfile
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -59,7 +63,8 @@ import n6_e8_report as e8  # noqa: E402
 from jarvis.dora_screen import Deny, load_deny, screen  # noqa: E402
 from jarvis.n6_kpi import (  # noqa: E402
     ORIGINS, SLICE_END_FIELDS, SOURCES, KpiRow, LimitedEvent, SliceEnd)
-from n6_group_gate import GateError, proven, records  # noqa: E402
+from n6_group_gate import (  # noqa: E402
+    GateError, _counted, proven, records)  # pyright: ignore[reportPrivateUsage]
 
 MISSING = "missing"
 # Same value as scripts/n6_m6_run.PINNED_SHA (N6M6SCEN1); a scenario edit with a recomputed
@@ -68,6 +73,9 @@ M6_PINNED_SHA = "a9531bcaaa23fcc04ee5c0c1e28b3e9dcc904ac560d5f427d32dd606ca1afc2
 M6_CELLS = ("passed", "post_accept_defects", "security_incidents")
 _INT64 = 2**63  # SQLite INTEGER range; anything outside it is not a stored KPI value
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+# "start" of build/n6/signoff/E8_START_20261223.json; scripts/n6_phase3_gate.py holds the same value and a test
+# keeps the two equal. The packet only shows with it, the gate decides with its own.
+E8_START = datetime(2026, 12, 23, 9, 30, tzinfo=timezone(timedelta(hours=3)))
 OUT_NAME = "n6_judge_packet.md"  # not N6JUDGEPACK1.md: that is the lane report
 INPUTS_SUFFIX = ".inputs"
 INPUTS_INDEX = "inputs.json"
@@ -364,6 +372,27 @@ class Facts:
     slice_ids: tuple[str, ...]
     rows: dict[tuple[str, str], KpiRow]  # by (slice_id, source)
     e8_code: int
+    limited: tuple[LimitedEvent, ...]
+
+
+def false_pass(row: KpiRow) -> bool:
+    """Accepted, and a defect was found after that: the same false PASS as the E8 report's."""
+    return row.passed and row.post_accept_defects > 0
+
+
+def judged(slice_ids: Iterable[str], m6_ids: Iterable[str], limited: Iterable[LimitedEvent],
+           start: datetime) -> set[str]:
+    """The slices whose n6 row may hold no false PASS: the set, M6, and what N6 ran itself since ``start``
+    by the rule of the group gate. An event without a readable time never gets here: records() refuses it."""
+    return {*slice_ids, *m6_ids, *_counted(limited, start)}
+
+
+def _left_out(by: dict[tuple[str, str], KpiRow], inside: set[str], deny: Deny) -> str:
+    """The n6 rows with a false PASS that do not close the gate: how many, their ids, one hash over their values."""
+    rows = {key: row for key, row in by.items() if key[1] == "n6" and key[0] not in inside and false_pass(row)}
+    return (f"FALSE PASS LEFT OUT: {len(rows)} n6 rows, not of the set, not of M6 and not run by N6 itself since"
+            f" {E8_START.isoformat()}, passed with a later defect and do not close the Phase 3 gate:"
+            f" {_listed([key[0] for key in rows], deny)}; rows sha256 (x before every 3 digits) {_rows_cell(rows)}")
 
 
 def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path,
@@ -415,7 +444,8 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
              f"CASES: {len(slice_ids)}", f"KPI DATABASE: {_v(kpi_db.name)} (read-only copy)",
              f"BASELINE: {_v(baseline.name)} sha256 {base_sha}",
              f"M6 SCORE: {SCORE_NAME} sha256 (x before every 3 digits) {score}",
-             f"KPI ROWS: every loaded value of every row, sha256 (x before every 3 digits) {_rows_cell(by)}", "",
+             f"KPI ROWS: every loaded value of every row, sha256 (x before every 3 digits) {_rows_cell(by)}",
+             _left_out(by, judged(slice_ids, [s["id"] for s in m6], limited, E8_START), deny), "",
              "## Per-case inputs and observed verdicts"]
     if not slice_ids:
         lines.append("none: the pinned set lists no slice")
@@ -453,7 +483,7 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
     ok, label = screen(text)
     if not ok:
         raise PackError(f"refused: the packet failed the deny/secret screen ({label})")
-    return text, Facts(tuple(slice_ids), by, code)
+    return text, Facts(tuple(slice_ids), by, code, tuple(limited))
 
 
 def _table(slice_ids: tuple[str, ...], by: dict[tuple[str, str], KpiRow],

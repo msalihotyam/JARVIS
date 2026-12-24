@@ -25,7 +25,9 @@ How to fill the record, in this order (plain UTF-8 without a BOM, LF line ends):
         "m6_false_pass": 0, "m9_false_pass": 0}
    ``judge`` is orchestrator, chatgpt or codex. The last two are one provider, so exactly one of
    the two files is the orchestrator's. Any ``verdict`` other than pass is a no. The two counts are
-   the judge's own; a false PASS that the packet's rows show closes the gate whatever they say.
+   the judge's own; whatever they say, the gate closes on a false PASS in an n6 row of the set, of M6 or
+   of a slice that N6 ran itself since E8_START, and on a security incident in any n6 row. The packet's
+   FALSE PASS LEFT OUT line lists the rows of other slices that passed with a later defect: read it first.
 4. Salih writes the signature file, a JSON object with exactly these keys:
        {"packet_sha256": "<step 2>", "verdict": "pass", "signed_by": "Salih",
         "signed_at": "2026-01-01T00:00:00Z"}
@@ -44,6 +46,7 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +61,9 @@ from jarvis.n6_gate import _read_obj, _Refused, _utc  # noqa: E402
 # itself, first run at or after 2026-12-23T09:30+03:00, with both its n6 and its conveyor KPI row at 2026-12-24
 # 14:52+03:00 (40 slices). A new set needs a new pin here. The M6 scenario file is pinned by pack.load_m6.
 SET_PINNED_SHA = "ecce3ea0215f1ed7da4813a64758b0c710d8c8f622217c003a9796349bbec572"
+# The moment N6 began to run slices itself: "start" of build/n6/signoff/E8_START_20261223.json (Salih, "N6 ok"),
+# the file that scripts/n6_group_gate.py reads. A constant on purpose: no argument and no input file can move it.
+E8_START = datetime(2026, 12, 23, 9, 30, tzinfo=timezone(timedelta(hours=3)))
 PACKET_CAP = 1 << 20
 _BASE_FILES = {pack.e8.SET_NAME, pack.e8.SUMS_NAME, pack.KPI_NAME, pack.M6_NAME, pack.SCORE_NAME}
 INPUT_SETS = (_BASE_FILES | {pack.BASE_NAME, pack.BASE_NAME + ".sha256"}, _BASE_FILES | {pack.BASE_NAME + ".absent"})
@@ -172,12 +178,13 @@ def _check_rows(facts: pack.Facts) -> None:
     for sid in M6_PASSED:
         if (sid, "n6") not in facts.rows:
             raise _Refused("m6_no_n6_row")
-    for (_, source), row in facts.rows.items():  # one anywhere fails the phase, not only in the set
+    judged = pack.judged(facts.slice_ids, M6_PASSED, facts.limited, E8_START)
+    for (sid, source), row in facts.rows.items():
         if source != "n6":
             continue
-        if row.security_incidents != 0:
+        if row.security_incidents != 0:  # one anywhere fails the phase, a slice that N6 only watched too
             raise _Refused("security_incident")
-        if row.passed and row.post_accept_defects > 0:  # the same false PASS as the E8 report's
+        if sid in judged and pack.false_pass(row):  # the packet lists the others: FALSE PASS LEFT OUT
             raise _Refused("false_pass")
     for sid, passed in M6_PASSED.items():
         if facts.rows[(sid, "n6")].passed is not passed:

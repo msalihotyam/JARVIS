@@ -19,7 +19,7 @@ import struct
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -113,7 +113,11 @@ COVER = re.compile(r"; entries \d+, sha256 over the full sorted list \(x before 
 
 
 def _before_n6packdeny1(text: str) -> str:
-    """The packet with its two lines on other slices as they read before N6PACKDENY1; nothing is withheld in it."""
+    """The packet with its two lines on other slices as they read before N6PACKDENY1; nothing is withheld in it.
+    The one line of N6P3SCOPE1 is taken out first."""
+    text, count = re.subn(r"^FALSE PASS LEFT OUT: 0 n6 rows, .*\n", "", text, flags=re.M)
+    if count != 1:
+        raise AssertionError(f"{count} lines on the rows left out of the false PASS check, not 1")
     old, count = COVER.subn("", text)
     if count != 2:
         raise AssertionError(f"{count} lines end with the count and the hash, not 2")
@@ -1335,6 +1339,32 @@ class DenyWordInAnIdTest(unittest.TestCase):
         self.assertEqual(self._line("    N6 LIMITED SLICES"),
                          "    N6 LIMITED SLICES: 2 CASEB1; entries 2, sha256 over the full sorted list"
                          f" {self._hash('CASEB1', 'ZORGWORD1')}, withheld by the deny screen: 1")
+
+    def test_the_packet_names_the_rows_left_out(self) -> None:
+        start = pack.E8_START
+        for sid, source, passed, defects, ended in (
+                ("OLD1", "n6", True, 1, None), ("ZORGWORD1", "n6", True, 2, None),
+                ("OLD2", "n6", True, 1, start - timedelta(seconds=1)),
+                ("OWN1", "n6", True, 1, start), ("CLEAN1", "n6", True, 0, None), ("NO1", "n6", False, 1, None),
+                ("CONV1", "conveyor", True, 1, None), ("A", "n6", True, 1, None)):
+            record(self.db, KpiRow(sid, source, passed, defects, 1, 1000, 60.0, 0, AT, origin="sweep"))
+            if ended is not None:
+                record_limited(self.db, LimitedEvent(sid, "run1", AT, ended, "PASS", "0123abcd"))
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:  # a slice of the set: never left out
+            c.execute("UPDATE n6_kpi_row SET post_accept_defects = 1 WHERE slice_id = 'CASEA1' AND source = 'n6'")
+        loaded, limited, _ = pack.records(self.db)
+        rows = {(r.slice_id, r.source): r for r in loaded}
+        left = {(sid, "n6"): rows[(sid, "n6")] for sid in ("OLD1", "OLD2", "ZORGWORD1")}
+        self.assertEqual(pack.judged(["CASEA1"], "ABC", limited, start), {"CASEA1", "A", "B", "C", "OWN1"})
+        self.assertEqual(self._line("FALSE PASS LEFT OUT"),
+                         "FALSE PASS LEFT OUT: 3 n6 rows, not of the set, not of M6 and not run by N6 itself since"
+                         " 2026-12-23T09:30:00+03:00, passed with a later defect and do not close the Phase 3 gate:"
+                         " OLD1 OLD2; entries 3, sha256 over the full sorted list"
+                         f" {self._hash('OLD1', 'OLD2', 'ZORGWORD1')}, withheld by the deny screen: 1;"
+                         f" rows sha256 (x before every 3 digits) {pack._rows_cell(left)}")
+
+    def test_no_row_left_out_reads_none(self) -> None:
+        self.assertRegex(self._line("FALSE PASS LEFT OUT"), r"^FALSE PASS LEFT OUT: 0 n6 rows, .*: none; entries 0, ")
 
     def test_a_real_sized_list_of_slices_builds(self) -> None:
         for number in range(300):
