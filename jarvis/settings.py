@@ -30,8 +30,21 @@ from jarvis.github import (
 from jarvis.browser import browser_raw_destination_refusal
 from jarvis.desktop import desktop_raw_destination_refusal
 from jarvis.gmail import gmail_principal_refusal
+from jarvis import app_home
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+#: A folder name Windows cannot create ("|"): the default database path runs through it when the home
+#: marker is broken, so no database is ever made in the wrong place and nothing here has to raise.
+_REFUSED_HOME = "app_home|refused"
+
+
+def _default_database(code_root: Path) -> Path:
+    """data/jarvis.db of the main checkout, also when this code runs from a marked copy."""
+    home = app_home.find(code_root)
+    root = home.path if type(home) is app_home.Home else code_root / _REFUSED_HOME
+    return root / "data" / "jarvis.db"
+
 
 #: The fixed monthly monetary hard limit. Changing it is a user decision, not
 #: a configuration knob, so it is validated exactly rather than by range. The
@@ -109,7 +122,7 @@ def _finite(name: str, value: float) -> float:
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    memory_database: Path = PROJECT_ROOT / "data" / "jarvis.db"
+    memory_database: Path = _default_database(PROJECT_ROOT)
     #: THE global execution barrier. Not a permission mode, not a gate, and
     #: deliberately not approvable: when it is False nothing may start work,
     #: and no approval, grant, permission mode or paid-API decision can
@@ -717,6 +730,8 @@ def _exact_database(value: object) -> Path:
     candidate = Path(text)
     if not candidate.is_absolute():
         _fail("'memory_database' must be an absolute path.")
+    if _REFUSED_HOME in candidate.parts:  # never persist it: it would outlive the marker's repair
+        _fail("'memory_database' has no home folder: the home marker of this copy is broken.")
     if candidate.is_dir():
         _fail("'memory_database' names a directory, not a database file.")
     return candidate

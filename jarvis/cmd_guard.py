@@ -7,8 +7,10 @@ and the strictest class wins, ORDER). A command with no hit is cmd_plain, a card
 strict tokenizer reads it as ONE plain command matching the short allowlist v1 below (reason
 "allowlisted:<entry>"): shell text is never silent (K180), only a typed operation (jarvis.typed_ops)
 can be. classify never returns cmd_silent_allow. Pure: no I/O, no clock, no state, never runs anything; it
-imports only the standard library and jarvis.risk_table (no connector, no jarvis.core). Command
-text is untrusted model output: obfuscation is refused as cmd_unparseable and never decoded.
+imports only the standard library, jarvis.risk_table and jarvis.app_home (no connector, no jarvis.core).
+The one read is the home marker, once at import: a marked copy protects itself AND the main checkout,
+a broken marker refuses every command. Command text is untrusted model output: obfuscation is refused
+as cmd_unparseable and never decoded.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from jarvis.app_home import Home, find
 from jarvis.risk_table import Lane, resolve
 
 MAX_TEXT_BYTES = 8 * 1024
@@ -273,17 +276,17 @@ def _cut(p):
 
 def _area_parent(q):
     """True when q holds the JARVIS area: a drive or unknown root, the profile, C:\\Users(\\x), or a
-    folder above the repo."""
+    folder above the repo or above the main checkout."""
     if len(q) <= 1:
         return not q or q[0] in ("~", "//") or bool(_DRIVE.match(q[0] + "\\"))
     if len(q) in (2, 3) and q[1] == "users":
         return True
-    return bool(_REPO) and len(q) < len(_REPO) and _REPO[:len(q)] == q
+    return any(root and len(q) < len(root) and root[:len(q)] == q for root in (_REPO, _HOME))
 
 
 def _in_area(p):
     """True when path p is in the JARVIS area, or a wildcard in it could reach the area."""
-    if _REPO and p[:len(_REPO)] == _REPO:
+    if any(root and p[:len(root)] == root for root in (_REPO, _HOME)):
         return True
     for i, seg in enumerate(p[1:], 1):
         if seg.startswith((".env", "jarvis.")) or any(_seg_is(seg, m) for m in _MARKERS):
@@ -312,7 +315,17 @@ def _repo_parts(path):
     return p[:-2] if p and len(p) > 2 and _DRIVE.match(p[0] + "\\") else ()
 
 
+def _home_parts(path):
+    """Segments of the main checkout when this file runs from a marked copy, () without a marker, None
+    when the marker is broken (then _classify refuses every command)."""
+    home = find(path.replace("/", "\\").rsplit("\\", 2)[0])
+    if type(home) is not Home:
+        return None
+    return _parts(_fold(str(home.path)), ()) if home.marked else ()
+
+
 _REPO = _repo_parts(__file__)
+_HOME = _home_parts(__file__)
 
 
 def classify(text, shell_kind, workdir, *, allowed_apps=None, git_root=None, script_record=None) -> Verdict:
@@ -347,6 +360,8 @@ def _classify(text, shell, workdir, extras=(None, None, None)):
     wd = _workdir(workdir)
     if wd is None:
         return _verdict([(UNPARSEABLE, "contract:workdir")])
+    if _HOME is None:
+        return _verdict([(UNPARSEABLE, "app_home")])
     if len(text) > MAX_TEXT_BYTES or len(text.encode("utf-8", "surrogatepass")) > MAX_TEXT_BYTES:
         return _verdict([(UNPARSEABLE, "size")])
     for reason, bad in (("char", _bad_char(text)), ("empty", not text.strip())):

@@ -16,14 +16,15 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from jarvis import n6_deps
+from jarvis import app_home, n6_deps
 from jarvis.work_contract import contract, uncovered
 from jarvis.work_controls import budget_for
 from jarvis.work_lessons import FailureClass, planner_lessons
 from jarvis.work_supervisor import n6_hold
 from jarvis.work_plan import Plan, Refusal, classify, validate
 
-#: The JARVIS checkout; a project root at or under it is the JARVIS repo (I12).
+#: The JARVIS checkout this code runs from; a project root at or under it, or under the main checkout
+#: a marked copy names, is the JARVIS repo (I12).
 JARVIS_ROOT = Path(__file__).resolve().parents[1]
 MAX_REASKS = 2
 #: Model output above this many UTF-8 bytes is refused unparsed.
@@ -73,12 +74,33 @@ def checkout_relation(root: str) -> tuple[str | None, str]:
     checkout-relative "a/b/" form; ("ancestor", "") when it holds the checkout;
     (None, "") otherwise. Paths are resolved first (realpath: case, 8.3 names,
     symlinks, junctions), then compared by name and by file identity, so
-    another spelling of the same tree still overlaps. Raises ValueError or
-    OSError when the root cannot be judged; callers fail closed."""
+    another spelling of the same tree still overlaps. From a marked copy both
+    the copy and its main checkout count, and a root that holds either one is
+    an ancestor, even when it is itself in the main checkout. A root inside both
+    has two prefixes; this names one of them, _relations gives both. Raises
+    ValueError or OSError when the root or the home marker cannot be judged;
+    callers fail closed."""
+    return _relations(root)[0]
+
+
+def _relations(root: str) -> list[tuple[str | None, str]]:
+    """Every checkout_relation of root: one "inside" per checkout it is in (a
+    target must pass under each prefix), or a single ancestor or None."""
     # drive paths only: a UNC or device root would reach the network on stat
     if not re.match(r"[A-Za-z]:[\\/]", root) or not os.path.isabs(root):
         raise ValueError("root is not an absolute drive path")
-    real, home = (Path(os.path.realpath(p)) for p in (root, JARVIS_ROOT))
+    main = app_home.find(JARVIS_ROOT)
+    if type(main) is not app_home.Home:
+        raise ValueError("app_home")
+    found = [_relation(root, checkout) for checkout in dict.fromkeys((Path(JARVIS_ROOT), main.path))]
+    if ("ancestor", "") in found:  # refused outright, so it wins over "inside" the other one
+        return [("ancestor", "")]
+    return [one for one in found if one[0]] or [(None, "")]
+
+
+def _relation(root: str, checkout: Path) -> tuple[str | None, str]:
+    """checkout_relation against one checkout folder."""
+    real, home = (Path(os.path.realpath(p)) for p in (root, checkout))
     names, marks = _names(real), _names(home)
     keys, mark_keys = _keys(names), _keys(marks)
     if keys[:len(marks)] == mark_keys:
@@ -119,14 +141,17 @@ def brief_facts(brief, *, large_forced: bool) -> tuple[str, dict[str, Any]]:
 
 
 def _check(text: str, brief, root: str, facts: dict[str, Any],
-           repo_prefix: str | None) -> Planned | list[Refusal]:
+           repo_prefixes: list[str | None]) -> Planned | list[Refusal]:
     if len(text.encode("utf-8", "replace")) > MAX_PLAN_BYTES:
         return [Refusal("oversized", "plan text over cap")]
     try:
         plan = Plan.from_json(text)
     except (ValueError, TypeError, RecursionError) as exc:
         return [Refusal("schema", str(exc)[:200])]
-    refusals = validate(plan, root, jarvis_repo=facts["jarvis_repo"], repo_prefix=repo_prefix)
+    refusals: list[Refusal] = []
+    for prefix in repo_prefixes:  # each checkout judges every target; one refusal is enough
+        refusals += [r for r in validate(plan, root, jarvis_repo=facts["jarvis_repo"], repo_prefix=prefix)
+                     if r not in refusals]
     size, reasons = classify(facts, plan)
     if size != "large":
         # D3 caps: a small/medium plan may not ask for more than its size grants.
@@ -167,14 +192,15 @@ def plan_project(
     must have a check with the check_id of each item that is not manual, used by
     a slice. A brief without readable examples is refused before any model call."""
     try:
-        relation, prefix = checkout_relation(root)
+        found = _relations(root)
     except (OSError, ValueError) as exc:
         return PlanFailed((Refusal("root_unresolvable", type(exc).__name__),), 0)
+    relation = found[0][0]
     if relation == "ancestor":
         return PlanFailed((Refusal("jarvis_ancestor", root),), 0)
     if relation and facts.get("jarvis_repo") is not True:
         return PlanFailed((Refusal("unknown_fact", "jarvis_repo"),), 0)
-    repo_prefix = prefix if relation else None
+    repo_prefixes = [prefix if one else None for one, prefix in found]
     try:
         guards = [{"failure": p.failure.key, "kind": p.kind.value, "target": p.target, "why": p.why,
                    "slice_id": p.slice.slice_id, "needs_salih": p.needs_salih}
@@ -217,7 +243,7 @@ def plan_project(
         except Exception as exc:  # adapter failures are refusals, never a crash
             refusals = [Refusal("model_error", type(exc).__name__)]
             continue
-        result = _check(text, brief, root, facts, repo_prefix)
+        result = _check(text, brief, root, facts, repo_prefixes)
         if isinstance(result, Planned):
             return Planned(result.plan, result.plan_hash, result.size, result.reasons, attempt)
         refusals = result

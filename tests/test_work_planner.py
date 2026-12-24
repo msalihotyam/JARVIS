@@ -10,7 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
-from jarvis import clarify, work_planner
+from jarvis import app_home, clarify, work_planner
 from jarvis.core import AgentCore
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
@@ -203,6 +203,102 @@ class PlannerTests(unittest.TestCase):
         result, _ = self.overlap(home, home / "projects", "a.py")
         self.assertIsInstance(result, work_planner.Planned)
         self.assertEqual(result.size, "large")
+
+    def marked(self, copy="copies/v1"):
+        """(copy, main): a copy whose marker names the main checkout."""
+        self.dir = Path(os.path.realpath(self.dir))  # a marker names a real path only
+        main, copy = self.checkout("main"), self.checkout(copy)
+        self.assertIsInstance(app_home.write(copy, home=main), app_home.Ok)
+        return copy, main
+
+    def test_neg_a_marked_copy_refuses_its_own_files_and_the_main_checkouts(self):  # E7HOME2
+        copy, main = self.marked()
+        for home in (main, copy):
+            for root, target, code in ((home, "jarvis/memory.py", "self_target"),
+                                       (home / "jarvis", "memory.py", "self_target"),
+                                       (home, "data/x.txt", "protected_path"),
+                                       (home / "data", "x.txt", "protected_path"),
+                                       (str(home / "jarvis").upper(), "memory.py", "self_target")):
+                with self.subTest(home=home.name, root=str(root)[-20:]):
+                    self.assertRefused(self.overlap(copy, root, target), code)
+            self.part1["target_location"] = str(home / "projects")
+            with self.subTest(facts=home.name), mock.patch.object(work_planner, "JARVIS_ROOT", copy):
+                self.assertIs(work_planner.brief_facts(self.brief(), large_forced=False)[1]["jarvis_repo"], True)
+        # a sibling project is still an ordinary one
+        with mock.patch.object(work_planner, "JARVIS_ROOT", copy):
+            self.assertEqual(work_planner.checkout_relation(str(self.dir / "proj")), (None, ""))
+
+    def test_neg_a_root_above_the_copy_or_the_main_checkout_is_an_ancestor(self):  # E7HOME2
+        copy, main = self.marked("main/copies/v1")  # a copy kept inside the main checkout
+        for root in (main, main / "copies", self.dir):
+            with self.subTest(root=root.name):
+                self.assertRefused(self.overlap(copy, root, "a.py"), "jarvis_ancestor", calls=0)
+        copy, main = self.marked("elsewhere/v2")
+        self.assertRefused(self.overlap(copy, copy.parent, "a.py"), "jarvis_ancestor", calls=0)
+
+    def test_neg_an_ancestor_of_the_main_checkout_wins_over_inside_the_copy(self):  # E7HOME2G F8
+        # U+FF2B and K are two NTFS folders with one NFKC key: the root looks like the copy itself
+        self.dir = Path(os.path.realpath(self.dir))
+        copy, main = self.checkout("\uff2b"), self.checkout("K/Main")
+        self.assertIsInstance(app_home.write(copy, home=main), app_home.Ok)
+        for home in (main, copy):
+            with self.subTest(run_from=home.name), mock.patch.object(work_planner, "JARVIS_ROOT", home):
+                self.assertEqual(work_planner.checkout_relation(str(main.parent)), ("ancestor", ""))
+        self.assertRefused(self.overlap(copy, main.parent, "Main/jarvis/memory.py"), "jarvis_ancestor", calls=0)
+
+    def test_neg_both_inside_answers_judge_a_target(self):  # E7HOME2GFIX2 F1
+        # the main checkout is inside the copy by name key ("Main/") and is itself by its own path ("")
+        self.dir = Path(os.path.realpath(self.dir))
+        copy, main = self.checkout("\uff2b"), self.checkout("K/Main")
+        self.assertIsInstance(app_home.write(copy, home=main), app_home.Ok)
+        for run_from in (copy, main):
+            for root, target, code in ((main, "conftest.py", "self_target"), (main, "json.py", "self_target"),
+                                       (main, "setup.py", "self_target"), (main, "jarvis.py", "self_target"),
+                                       (main, "jarvis/memory.py", "self_target"),
+                                       (main / "jarvis", "memory.py", "self_target"),
+                                       (main, "data/x.txt", "protected_path")):
+                with self.subTest(run_from=run_from.name, root=root.name, target=target):
+                    self.assertRefused(self.overlap(run_from, root, target), code)
+            with self.subTest(run_from=run_from.name, root="projects"):  # an ordinary file still plans
+                self.assertIsInstance(self.overlap(run_from, main / "projects", "a.py")[0], work_planner.Planned)
+            with self.subTest(run_from=run_from.name, root="proj"), \
+                    mock.patch.object(work_planner, "JARVIS_ROOT", run_from):  # and a project outside both
+                _, facts = work_planner.brief_facts(self.brief(), large_forced=False)
+                self.assertIs(facts["jarvis_repo"], False)
+                self.assertIsInstance(
+                    work_planner.plan_project(self.brief(), self.root, facts, FakePlanner(self.plan(targets=["conftest.py"]))),
+                    work_planner.Planned)
+
+    def test_neg_the_order_of_the_checkouts_decides_nothing(self):  # E7HOME2GFIX2
+        # nested checkouts: each prefix is asked, whichever of the two answers first
+        outer = self.checkout("outer")
+        inner = self.checkout("outer/copies/v1")
+        for run_from, home in ((inner, outer), (outer, inner)):
+            with self.subTest(run_from=run_from.name), \
+                    mock.patch.object(app_home, "find", return_value=app_home.Home(home, True)):
+                self.assertRefused(self.overlap(run_from, inner, "conftest.py"), "self_target")
+                self.assertIsInstance(self.overlap(run_from, inner / "projects", "a.py")[0], work_planner.Planned)
+
+    def test_neg_an_ancestor_of_either_checkout_wins_in_both_orders(self):  # E7HOME2G F8
+        outer = self.checkout("outer")
+        inner = self.checkout("outer/copies/v1")
+        for root, home in ((inner, outer), (outer, inner)):
+            # find is faked: a real marker refuses a main checkout inside its copy
+            with self.subTest(run_from=root.name), mock.patch.object(work_planner, "JARVIS_ROOT", root), \
+                    mock.patch.object(app_home, "find", return_value=app_home.Home(home, True)):
+                self.assertEqual(work_planner.checkout_relation(str(outer / "copies")), ("ancestor", ""))
+                self.assertEqual(work_planner.checkout_relation(str(outer / "projects")), ("inside", "projects/"))
+                self.assertEqual(work_planner.checkout_relation(str(self.dir / "proj")), (None, ""))
+
+    def test_neg_a_broken_home_marker_refuses_every_root_unasked(self):  # E7HOME2
+        copy, main = self.marked()
+        (copy / app_home.MARKER).write_text("{", encoding="utf-8")
+        for root in (main, copy, self.dir / "proj"):
+            with self.subTest(root=root.name):
+                self.assertRefused(self.overlap(copy, root, "a.py"), "root_unresolvable", calls=0)
+        with mock.patch.object(work_planner, "JARVIS_ROOT", copy):
+            _, facts = work_planner.brief_facts(self.brief(), large_forced=False)
+        self.assertIs(facts["jarvis_repo"], True)
 
     def test_other_spellings_of_the_checkout_overlap(self):  # V4, V5
         home = self.checkout()

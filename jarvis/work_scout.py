@@ -20,6 +20,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from jarvis import app_home
 from jarvis.connectors.claude_code import ClaudeCodeConnector
 from jarvis.work_planner import JARVIS_ROOT, checkout_relation
 from jarvis.workers.claude import (
@@ -89,10 +90,14 @@ def build_argv(command: str, settings: str, max_budget_usd: float = MAX_BUDGET_U
 
 def scout_settings(home: Any, stage: Any, run_dir: Any) -> dict[str, Any]:
     """PM20C settings in plan mode, plus Read/Edit denies for the JARVIS
-    checkout's ``data/`` and protected set wherever the target is."""
+    checkout's ``data/`` and protected set wherever the target is; in a marked
+    copy the main checkout's too. A broken home marker is WorkerRefused."""
+    main = app_home.find(JARVIS_ROOT)
+    if type(main) is not app_home.Home:
+        raise WorkerRefused("app_home")
     settings = worker_settings(home, stage, run_dir)
     paths = []
-    for root in _rule_forms(JARVIS_ROOT):
+    for root in dict.fromkeys((*_rule_forms(JARVIS_ROOT), *_rule_forms(main.path))):
         for name in ("data", _fold("data")):
             paths += [f"{root}/{name}", f"{root}/{name}/**"]
         for name in (*_PROTECTED_GLOBS, *map(_fold, _PROTECTED_GLOBS)):

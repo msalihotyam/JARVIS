@@ -1012,6 +1012,7 @@ class ServiceHostTest(Tmp):
 
     def test_service_side_imports_no_work_side_module(self):
         paths = [REPO / "jarvis" / "face" / "service_host.py", REPO / "jarvis" / "job_sources.py",
+                 REPO / "jarvis" / "app_home.py",
                  *REPO.glob("jarvis/**/local_service.py")]
         for path in paths:
             self.assertEqual(self.work_side_imports(path.read_text(encoding="utf-8")), [], path)
