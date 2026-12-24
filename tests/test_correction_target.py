@@ -2,6 +2,7 @@
 
 import pathlib
 import tempfile
+import threading
 import unicodedata
 import unittest
 from unittest import mock
@@ -142,11 +143,16 @@ class AttachTests(unittest.TestCase):
             self.assertEqual([j.id for j in decide(FIX, sources.jobs()).jobs], [second])
 
     def test_the_run_whose_stop_failed_stores_the_correction(self):
+        here, looked = threading.current_thread(), threading.Event()
+
         class Child:
             live = True
 
             def alive(self):
-                return self.live
+                got = self.live
+                if threading.current_thread() is not here:  # correct() asks too
+                    looked.set()
+                return got
 
             def close(self):
                 self.live = False
@@ -159,6 +165,7 @@ class AttachTests(unittest.TestCase):
                                             available=lambda: True, poll=60)  # the watcher does not look again
             self.addCleanup(runs.close_all)
             job_id = runs.start("run-1")
+            self.assertTrue(looked.wait(30))  # a late first look at the dead child would remove the run
             self.assertEqual(sources.stop(job_id).state, "stop_failed")
             got = decide(FIX, sources.jobs())
             self.assertEqual((got.action, [(j.id, j.state) for j in got.jobs]), (Action.ATTACH, [(job_id, "stop_failed")]))

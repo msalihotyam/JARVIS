@@ -28,7 +28,7 @@ def menu(catalog: Any) -> dict[str, tuple[str, ...]]:
     if type(catalog) not in (list, tuple):
         return {}
     listed = [(str.__str__(dict.get(row, "id")), dict.get(row, "efforts")) for row in catalog
-              if isinstance(row, dict) and isinstance(dict.get(row, "id"), str)]
+              if issubclass(type(row), dict) and issubclass(type(dict.get(row, "id")), str)]
     offered = {}
     for family in brain_override.FAMILIES:
         own = ([efforts for model, efforts in listed if model == family][:1]

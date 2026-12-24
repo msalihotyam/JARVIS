@@ -148,6 +148,31 @@ class ContractTests(Base):
         self.assertEqual([r[1:] for r in rows],
                          [(s, old * 1000, None) for s in ("running", "stopping", "stop_failed")] * 3)
 
+    def test_job_run_again_in_the_second_of_its_finish_is_not_done(self):
+        """Conv times are whole seconds: over midnight the repeated finish line tells the new run, not the time."""
+        for start in (NOON, NOON - 9):  # the same second; a clock set back between the two lines
+            for ended in ("done", "failed", "stopped"):
+                for state in ("running", "stopping", "stop_failed"):
+                    job_id = f"{ended}{state}{start}"
+                    finish = dataclasses.replace(job(job_id, ended), ended=NOON * 1000)
+                    self.put(finish, wall=NOON - DAY)
+                    self.put(finish, job(job_id, state, start=start))
+        rows = job_day.load(self.dir, NOON)
+        self.assertEqual([r[1::2] for r in rows], [(s, None) for s in ("running", "stopping", "stop_failed")] * 6)
+
+    def test_only_a_repeated_finish_before_the_run_tells_a_new_run(self):
+        done = dataclasses.replace(job(state="done", start=NOON - 60), ended=NOON * 1000)
+        for name, today in (("another end", [dataclasses.replace(done, ended=NOON * 1000 - 1), job()]),
+                            ("another state", [dataclasses.replace(done, state="failed"), job()]),
+                            ("finish after the run", [job(start=NOON - 9), done]),
+                            ("no run", [done, dataclasses.replace(done, state="failed", ended=NOON * 1000 - 1)])):
+            with self.subTest(name):
+                self.put(done, wall=NOON - DAY)
+                self.put(*today)
+                self.assertEqual([r[1::2] for r in job_day.load(self.dir, NOON)], [("done", NOON * 1000)])
+                for path in self.dir.iterdir():
+                    path.unlink()
+
     def test_second_run_that_ended_wins_over_the_first(self):
         self.put(job(state="failed", start=NOON - DAY), wall=NOON - DAY)
         self.put(job(state="failed", start=NOON - DAY), job(start=NOON), job(state="done", start=NOON))

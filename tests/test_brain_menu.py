@@ -2,6 +2,7 @@
 import json
 import tempfile
 import unittest
+import weakref
 from collections import OrderedDict, defaultdict
 from pathlib import Path
 
@@ -137,6 +138,17 @@ class MenuTest(unittest.TestCase):
             self.assertEqual(brain_menu.menu([alias, row("opus", ["max"])]), {"opus": ("low",)})
         each(self, [OrderedDict(id="opus"), defaultdict(list, id="opus"), Row(id="opus"), {"id": Text("opus")},
                     OrderedDict(id=Text("opus"))], check)
+
+    def test_neg_proxy_of_a_row_or_id_is_no_row(self):
+        """A weakref proxy says it is a dict or str (isinstance), but dict.get and str.__str__ refuse it."""
+        class Text(str):
+            pass
+        alias, model = OrderedDict(row("opus", ["low"])), Text("opus")
+
+        def check(bad):
+            self.assertEqual(brain_menu.menu([bad]), {})
+            self.assertEqual(brain_menu.choose("opus", "max", [bad, row("opus", ["max"])]), ("opus", "max"))
+        each(self, [weakref.proxy(alias), {**row("opus", ["low"]), "id": weakref.proxy(model)}], check)
 
     def test_full_id_row_without_efforts_is_skipped(self):
         for bad in (None, 5, "low"):

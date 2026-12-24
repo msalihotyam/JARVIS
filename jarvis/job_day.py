@@ -111,6 +111,8 @@ def load(folder, wall):
     A job is all its rows: the first start, the first title that is not empty, the newest state and end.
     Newest is the line order inside one file. Between the files it is the later time, as a clock set back over
     midnight puts the newer row in the file read first; when the times do not tell, the later file wins.
+    Job times can be whole seconds, so when today's file repeats yesterday's finish and then holds a line without an
+    end, the job ran again and the line order decides, not the time.
     That time is the newest line's own: a job id can run again, and the first start would date the new run too early.
     One process writes (the service); two reads one after the other can differ by one line.
     """
@@ -118,7 +120,7 @@ def load(folder, wall):
         days = _days(wall)
         if days is None:
             return Refused("bad time")
-        rows = {}
+        rows, repeated, again = {}, set(), set()
         with _LOCK:
             for day in days:
                 lines = _read(_path(folder, day))
@@ -130,10 +132,15 @@ def load(folder, wall):
                     if got is None:
                         return Refused("unreadable")
                     job_id, row = got
+                    if row[3] is None:
+                        if job_id in repeated:
+                            again.add(job_id)
+                    elif job_id in rows and rows[job_id][0][1::2] == row[1::2]:  # yesterday's state and end
+                        repeated.add(job_id)
                     of_day[job_id] = _join(of_day.get(job_id, (row,))[0], row), _time(row)
                 for job_id, (row, time) in of_day.items():
                     first, first_time = rows.get(job_id, (row, time))
-                    older = row[1] != jr.UNKNOWN_OUTCOME and time < first_time
+                    older = row[1] != jr.UNKNOWN_OUTCOME and job_id not in again and time < first_time
                     rows[job_id] = _join(first, row, older), time
         return [row for row, _ in rows.values()]
     except Exception:
