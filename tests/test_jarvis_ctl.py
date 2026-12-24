@@ -800,7 +800,7 @@ class InstallTests(unittest.TestCase):
         # link by link: the temporary file is saved, then gets the id, then takes the real name
         got = re.findall(r"\$f=Join-Path (\$\w) '([^']*)'; \$t=(?:(?!\$f=).)*?\$s\.Save\(\)\n"
                          r"try \{ \[JarvisLinkId\]::Set\(\$t, '([^']*)'\) \} catch \{ 'NOID' \}\n"
-                         r"for[^\n]*?Move-Item -LiteralPath \$t -Destination \$f -Force; break", s, re.S)
+                         r"for[^\n]*?\[Microsoft\.VisualBasic\.FileIO\.FileSystem\]::MoveFile\(\$t,\$f,\$true\); break", s, re.S)
         self.assertEqual(got, want)
         self.assertEqual((s.count("[JarvisLinkId]::Set"), s.count("Add-Type")), (len(C.LINKS), 1))
         self.assertEqual(s.count("$s.Save()"), len(C.LINKS))

@@ -190,7 +190,10 @@ class Desk:
             if s.startswith(("$ErrorAction", "[Console]", "$w=New-Object", "if(-not (Test-Path -LiteralPath $m)){[void](New-Item",
                              "try { Add-Type -TypeDefinition '")):
                 continue
-            if m := re.fullmatch(r"(\$[dp])=\[Environment\]::GetFolderPath\('(?:Desktop|Programs)'\)", s):
+            if s == ("[void][Reflection.Assembly]::Load('Microsoft.VisualBasic, Version=10.0.0.0, Culture=neutral, "
+                     "PublicKeyToken=b03f5f7f11d50a3a')"):
+                v["MoveFile"] = True
+            elif m := re.fullmatch(r"(\$[dp])=\[Environment\]::GetFolderPath\('(?:Desktop|Programs)'\)", s):
                 v[m[1]] = self.env.get(m[1], self.ENV[m[1]])
             elif m := re.fullmatch(r"if\(-not (\$[dp])\)\{throw '[^']+'\}", s):
                 if not v[m[1]]:
@@ -215,10 +218,10 @@ class Desk:
                     self.files[v["$n"]] = self.files.pop(v["$o"])
                     out.append("MOVED " + v["$n"])
             elif m := re.fullmatch(r"\$f=Join-Path (\$[dm]) '([^']+)'; \$t=Join-Path (\$[dm]) \('j-'\+\[guid\]::NewGuid\(\)"
-                                   r"\.ToString\('N'\)\.Substring\(0,8\)\+'\.lnk'\); \$b=\$null", s):
+                                   r"\.ToString\('N'\)\.Substring\(0,8\)\+'\.lnk'\); \$k=\$null", s):
                 v["$f"], v["$t"] = v[m[1]] + "\\" + m[2], v[m[3]] + "\\j-0.lnk"
-            elif s == ("try { if(Test-Path -LiteralPath $f){$b=[IO.File]::ReadAllBytes($f); "
-                       "$k=[IO.File]::GetAttributes($f); Copy-Item -LiteralPath $f -Destination $t}"):
+            elif s == ("try { if(Test-Path -LiteralPath $f){$q=[IO.File]::OpenRead($f); $z=$q.Length; $q.Close(); "
+                       "if($z -gt 1048576){throw 'link size'}; $k=[IO.File]::GetAttributes($f); Copy-Item -LiteralPath $f -Destination $t}"):
                 if v["$f"] in self.files:
                     self.files[v["$t"]] = self.files[v["$f"]]
             elif s == "$s=$w.CreateShortcut($t)":
@@ -229,13 +232,13 @@ class Desk:
                 self.files[link[0]] = tuple(link[1:])
             elif s == "try { [JarvisLinkId]::Set($t, 'Salih.JARVIS') } catch { 'NOID' }":
                 self.files[v["$t"]]                                            # only a saved link gets the id
-            elif s == ("for($i=1;;$i++){try{Move-Item -LiteralPath $t -Destination $f -Force; break}"
-                       "catch{if($i -ge 10){throw}; Start-Sleep -Milliseconds 100}}; $b=$null; 'SHORTCUT '+$f"):
+            elif v.get("MoveFile") and s == (                                  # its assembly is loaded before
+                    "for($i=1;;$i++){try{[Microsoft.VisualBasic.FileIO.FileSystem]::MoveFile($t,$f,$true); break}"
+                    "catch{if($i -ge 10){throw}; Start-Sleep -Milliseconds 100}}; 'SHORTCUT '+$f"):
                 self.files[v["$f"]] = self.files.pop(v["$t"])
                 out.append("SHORTCUT " + v["$f"])
-            elif s == ("} finally { if($null -ne $b){if(-not (Test-Path -LiteralPath $f)){[IO.File]::WriteAllBytes($f,$b)}; "
-                       "[IO.File]::SetAttributes($f,$k)}"):
-                continue                                                       # $b is $null after the move
+            elif s == "} finally { if($null -ne $k){[IO.File]::SetAttributes($f,$k)}":
+                continue                                                       # this desk has no attributes
             elif s == "if(Test-Path -LiteralPath $t){Remove-Item -LiteralPath $t -Force} }":
                 self.files.pop(v["$t"], None)
             else:

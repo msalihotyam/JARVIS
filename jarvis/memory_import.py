@@ -32,6 +32,19 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # The main checkout when this code runs from a marked copy (its data/ is protected too), else the same root.
 _HOME = app_home.find(_PROJECT_ROOT)
 
+
+def _known_home() -> app_home.Home | None:
+    """The main checkout, None while its marker is broken. Only a refusal is resolved again, and then only a
+    marked answer counts: a marker that is gone now would leave the main data/ unprotected until the next start."""
+    global _HOME
+    if type(_HOME) is not app_home.Home:
+        again = app_home.find(_PROJECT_ROOT)
+        if type(again) is not app_home.Home or not again.marked:
+            return None
+        _HOME = again
+    return _HOME
+
+
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_ITEMS = 50_000
 MAX_ITEM_CHARS = 100_000
@@ -160,7 +173,8 @@ def content_hash(text: str) -> str:
 def is_protected_path(
     path: str | os.PathLike[str], extra_roots: Iterable[str | os.PathLike[str]] = ()
 ) -> bool:
-    if type(_HOME) is not app_home.Home:  # broken home marker: which data/ is real is unknown
+    home = _known_home()
+    if home is None:  # broken home marker: which data/ is real is unknown
         return True
     candidate = Path(os.path.abspath(path))
     # \\?\ and UNC spellings dodge the root comparison (and a share is a network read).
@@ -173,7 +187,7 @@ def is_protected_path(
         return True
     if candidate.name.lower().endswith(_SECRET_SUFFIXES):
         return True
-    roots = [_PROJECT_ROOT / "data", _HOME.path / "data", Path.home() / ".jarvis", *map(Path, extra_roots)]
+    roots = [_PROJECT_ROOT / "data", home.path / "data", Path.home() / ".jarvis", *map(Path, extra_roots)]
     return any(
         _within(candidate, Path(os.path.abspath(root))) or _within(candidate, Path(root).resolve())
         for root in roots

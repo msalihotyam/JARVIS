@@ -8,9 +8,9 @@ strict tokenizer reads it as ONE plain command matching the short allowlist v1 b
 "allowlisted:<entry>"): shell text is never silent (K180), only a typed operation (jarvis.typed_ops)
 can be. classify never returns cmd_silent_allow. Pure: no I/O, no clock, no state, never runs anything; it
 imports only the standard library, jarvis.risk_table and jarvis.app_home (no connector, no jarvis.core).
-The one read is the home marker, once at import: a marked copy protects itself AND the main checkout,
-a broken marker refuses every command. Command text is untrusted model output: obfuscation is refused
-as cmd_unparseable and never decoded.
+The one read is the home marker, at import: a marked copy protects itself AND the main checkout. A broken
+marker refuses every command and is read again on the next one; a good answer is kept. Command text is
+untrusted model output: obfuscation is refused as cmd_unparseable and never decoded.
 """
 
 from __future__ import annotations
@@ -328,6 +328,18 @@ _REPO = _repo_parts(__file__)
 _HOME = _home_parts(__file__)
 
 
+def _home_known():
+    """False while the marker is broken. Only a refusal is resolved again, and then only a marked answer
+    counts: a marker that is gone now would leave the main checkout unprotected until the next start."""
+    global _HOME
+    if _HOME is None:
+        again = _home_parts(__file__)
+        if not again:
+            return False
+        _HOME = again
+    return True
+
+
 def classify(text, shell_kind, workdir, *, allowed_apps=None, git_root=None, script_record=None) -> Verdict:
     """Classify one command text for shell_kind ("powershell" or "cmd") run in workdir.
 
@@ -360,7 +372,7 @@ def _classify(text, shell, workdir, extras=(None, None, None)):
     wd = _workdir(workdir)
     if wd is None:
         return _verdict([(UNPARSEABLE, "contract:workdir")])
-    if _HOME is None:
+    if not _home_known():
         return _verdict([(UNPARSEABLE, "app_home")])
     if len(text) > MAX_TEXT_BYTES or len(text.encode("utf-8", "surrogatepass")) > MAX_TEXT_BYTES:
         return _verdict([(UNPARSEABLE, "size")])

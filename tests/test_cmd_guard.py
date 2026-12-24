@@ -2,9 +2,11 @@
 
 import ast
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from jarvis import cmd_guard
+from jarvis.app_home import Home, Refused
 from jarvis.cmd_guard import (
     AREA, EGRESS, NAMES, ORDER, OUTSIDE, PLAIN, SILENT, TEXT, UNPARSEABLE, ScriptRecord, Verdict, classify,
     shape_key,
@@ -768,6 +770,34 @@ class PathTargetTests(unittest.TestCase):
         for text, shell in POS_ROWS + [(r"Copy-Item -Destination sub\b.txt", PS)]:
             self._pin(PLAIN, text, shell)
             self.assertIsNone(shape_key(text, shell, WD), text)
+
+
+class HomeMarkerTests(unittest.TestCase):
+    """The kept answer about the home marker; tests/test_app_home_paths.py does the same with real markers."""
+
+    def answers(self, kept, found):
+        """classify three commands with the kept answer and what the marker says now -> (reasons, lookups, kept)."""
+        with mock.patch.object(cmd_guard, "_HOME", kept), \
+                mock.patch.object(cmd_guard, "find", side_effect=lambda _root: found) as find:
+            reasons = [classify(text, PS, WD).reasons for text in ("Get-Date", "git status", "Get-Date")]
+            return reasons, find.call_count, cmd_guard._HOME
+
+    def test_broken_marker_still_refuses_commands(self):
+        refused = [("cmd_unparseable:app_home",)] * 3
+        for found in (Refused("marker bad json"), None, Home(Path(r"C:\x"), False), Home(Path(r"C:\main~1"), True)):
+            with self.subTest(found=str(found)[:60]):
+                self.assertEqual(self.answers(None, found), (refused, 3, None))
+
+    def test_good_answer_is_not_resolved_again(self):
+        for kept in ((), ("c:", "depot", "main")):
+            with self.subTest(kept=kept):
+                reasons, lookups, after = self.answers(kept, Refused("marker bad json"))
+                self.assertEqual((lookups, after), (0, kept))
+                self.assertNotIn(("cmd_unparseable:app_home",), reasons)
+        # nor is the answer that came after a refusal: one lookup for three commands
+        reasons, lookups, after = self.answers(None, Home(Path(r"C:\depot\main"), True))
+        self.assertEqual((lookups, after), (1, ("c:", "depot", "main")))
+        self.assertNotIn(("cmd_unparseable:app_home",), reasons)
 
 
 class PinTests(unittest.TestCase):

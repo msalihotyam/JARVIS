@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import _winapi
 from pathlib import Path
 from unittest import mock
 
@@ -122,6 +123,26 @@ class GuardTests(Case):
                 verdict = guard.classify(text, "powershell", WD)
                 self.assertEqual((verdict.lane.value, verdict.reasons), ("forbidden", ("cmd_unparseable:app_home",)))
 
+    def test_repaired_marker_allows_commands(self):
+        for _ in self.broken():
+            guard = self.load("cmd_guard")
+            self.assertEqual(self.reasons(guard, "Get-Date"), ("cmd_unparseable:app_home",))
+            self.mark()  # the same loaded module: no restart
+            self.assertEqual(guard.classify("Get-Date", "powershell", WD).action_class, guard.PLAIN)
+            for folder in (self.main, self.copy):
+                self.assertIn("cmd_jarvis_area:path", self.reasons(guard, f'Get-Content "{folder}\\notes.txt"'))
+
+    def test_neg_marker_deleted_after_a_refusal_still_blocks_commands(self):
+        # deleting is no repair: the main checkout would be unprotected until the next start
+        self.write_marker("{")
+        guard = self.load("cmd_guard")
+        self.marker.unlink()
+        for _ in range(2):
+            self.assertEqual(self.reasons(guard, "Get-Date"), ("cmd_unparseable:app_home",))
+        self.mark()
+        self.assertEqual(guard.classify("Get-Date", "powershell", WD).action_class, guard.PLAIN)
+        self.assertArea(guard, self.main)
+
     def test_neg_home_the_guard_cannot_read_blocks_every_command(self):
         # a real folder with a short-name shape: app_home accepts it, the guard's path reader never does
         self.mark(self.folder("main~1"))
@@ -167,6 +188,41 @@ class DataPathTests(Case):
         for _ in self.broken():
             memory_import = self.load("memory_import")
             self.assertTrue(memory_import.is_protected_path(self.base / "exports" / "x.json"))
+
+    def test_repaired_marker_allows_import(self):
+        export = self.folder("exports") / "x.json"
+        export.write_text('[{"chat_messages": [{"sender": "human", "text": "hi"}]}]', encoding="utf-8")
+        for _ in self.broken():
+            memory_import = self.load("memory_import")
+            with self.assertRaises(memory_import.ProtectedPathError):
+                memory_import.parse_export(export)
+            self.mark()  # the same loaded module: no restart
+            self.assertEqual(len(memory_import.parse_export(export).items), 1)
+            for folder in (self.main, self.copy):
+                self.assertTrue(memory_import.is_protected_path(folder / "data" / "x.json"))
+
+    def test_neg_marker_deleted_after_a_refusal_still_protects_every_import_path(self):
+        self.write_marker("{")
+        memory_import = self.load("memory_import")
+        self.marker.unlink()
+        for _ in range(2):
+            self.assertTrue(memory_import.is_protected_path(self.base / "exports" / "x.json"))
+        self.mark()
+        self.assertFalse(memory_import.is_protected_path(self.base / "exports" / "x.json"))
+        self.assertTrue(memory_import.is_protected_path(self.main / "data" / "x.json"))
+
+    def test_main_data_junction_forbidden(self):
+        # the main checkout's data/ is a junction: the link and the folder it leads to are both protected
+        real, link = self.folder("disk2", "store"), self.main / "data"
+        _winapi.CreateJunction(str(real), str(link))
+        self.addCleanup(os.rmdir, link)
+        self.mark()
+        memory_import = self.load("memory_import")
+        for folder in (link, real):
+            for path in (folder / "x.json", folder / "sub" / "x.json", Path(ascii_upper(folder)) / "x.json"):
+                with self.subTest(path=str(path)[-40:]):
+                    self.assertTrue(memory_import.is_protected_path(path))
+        self.assertFalse(memory_import.is_protected_path(real.parent / "x.json"))
 
 
 class OutCase(Case):

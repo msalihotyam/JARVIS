@@ -426,6 +426,7 @@ def status(root, deps) -> int:
 USAGE = ("kullanım: jarvis_ctl.py {start|stop|restart|status|install-shortcuts} [--root R]"
          " [--from-window PID]")
 OUT_CAP = 1024 * 1024  # bytes of shortcut-script stdout read at most
+LINK_CAP = 1024 * 1024  # bytes of a link that is already there; a real one has a few thousand
 
 
 def parse_argv(argv):
@@ -497,10 +498,11 @@ def shortcut_script(root, target, icon=None):
     MENU) and lists other Desktop .lnk files naming root. A Desktop link with exactly a MENU_CMDS name is
     moved into MENU first, under a free name, so nothing is deleted or overwritten by the move. WScript.Shell
     takes a path through the ANSI code page, so it only sees a temporary ASCII name in the link's own folder (a
-    copy of the link that is there): that file is saved, gets APP_ID (a failed id keeps the link and prints NOID)
-    and moves over the real name. A failure on the way leaves the old link and removes the file; Move-Item -Force
-    deletes the old link before it renames, so its bytes are kept until the move is done. Pure; Refused for a
-    value with a double quote, NUL, CR/LF or a lone surrogate."""
+    copy of the link that is there, at most LINK_CAP bytes): that file is saved, gets APP_ID (a failed id keeps
+    the link and prints NOID) and takes the real name in one step. Move-Item -Force would delete the old link
+    first; MoveFile with overwrite is one MoveFileEx call, so a stop at any point leaves the old or the new link.
+    A failure on the way leaves the old link and removes the file. Pure; Refused for a value with a double quote,
+    NUL, CR/LF or a lone surrogate."""
     if any(_bad(v) for v in (root, target)) or (icon is not None and _bad(icon)):
         return Refused("shortcut")
     lines = ["$ErrorActionPreference='Stop'", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8",
@@ -509,6 +511,8 @@ def shortcut_script(root, target, icon=None):
              f"$m=Join-Path $p {_psq(MENU)}",
              "if(-not (Test-Path -LiteralPath $m)){[void](New-Item -ItemType Directory -Path $m)}",
              "$w=New-Object -ComObject WScript.Shell",
+             "[void][Reflection.Assembly]::Load('Microsoft.VisualBasic, Version=10.0.0.0, Culture=neutral, "
+             "PublicKeyToken=b03f5f7f11d50a3a')",   # part of .NET 4, as Windows PowerShell 5.1 is
              f"try {{ Add-Type -TypeDefinition {_psq(LINK_ID_CS)} }} catch {{}}"]  # no type: each Set below says NOID
     for name, cmd in LINKS:
         at = "$m" if cmd in MENU_CMDS else "$d"
@@ -518,19 +522,19 @@ def shortcut_script(root, target, icon=None):
                       f"{_psq(name[:-4] + ' (')}+$i+').lnk'); $i++}}; "
                       "Move-Item -LiteralPath $o -Destination $n; 'MOVED '+$n}"]
         lines += [f"$f=Join-Path {at} {_psq(name)}; "
-                  f"$t=Join-Path {at} ('j-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'.lnk'); $b=$null",
-                  "try { if(Test-Path -LiteralPath $f){$b=[IO.File]::ReadAllBytes($f); "
+                  f"$t=Join-Path {at} ('j-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'.lnk'); $k=$null",
+                  "try { if(Test-Path -LiteralPath $f){$q=[IO.File]::OpenRead($f); $z=$q.Length; $q.Close(); "
+                  f"if($z -gt {LINK_CAP}){{throw 'link size'}}; "
                   "$k=[IO.File]::GetAttributes($f); Copy-Item -LiteralPath $f -Destination $t}",
                   "$s=$w.CreateShortcut($t)", f"$s.TargetPath={_psq(target)}",
                   f"$s.Arguments={_psq(link_args(root, cmd))}", f"$s.WorkingDirectory={_psq(root)}"]
         if icon is not None:
             lines.append(f"$s.IconLocation={_psq(icon + ',0')}")
         lines += ["$s.Save()", f"try {{ [JarvisLinkId]::Set($t, {_psq(APP_ID)}) }} catch {{ 'NOID' }}",
-                  # a scanner may hold the new file for a moment: ten tries, then the old link comes back
-                  "for($i=1;;$i++){try{Move-Item -LiteralPath $t -Destination $f -Force; break}"
-                  "catch{if($i -ge 10){throw}; Start-Sleep -Milliseconds 100}}; $b=$null; 'SHORTCUT '+$f",
-                  "} finally { if($null -ne $b){if(-not (Test-Path -LiteralPath $f)){[IO.File]::WriteAllBytes($f,$b)}; "
-                  "[IO.File]::SetAttributes($f,$k)}",
+                  # a scanner may hold the new file for a moment: ten tries, then the old link stays
+                  "for($i=1;;$i++){try{[Microsoft.VisualBasic.FileIO.FileSystem]::MoveFile($t,$f,$true); break}"
+                  "catch{if($i -ge 10){throw}; Start-Sleep -Milliseconds 100}}; 'SHORTCUT '+$f",
+                  "} finally { if($null -ne $k){[IO.File]::SetAttributes($f,$k)}",
                   "if(Test-Path -LiteralPath $t){Remove-Item -LiteralPath $t -Force} }"]
     lines += [f"$r={_psq(norm(root).rstrip(chr(92)))}", "$own=@(" + ",".join(_psq(n) for n, _ in LINKS) + ")",
               "$e=(New-Object -ComObject Shell.Application).NameSpace($d)",  # reads a link under any Unicode name

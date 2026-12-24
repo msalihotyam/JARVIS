@@ -116,6 +116,32 @@ class FindTests(_Folders):
             with self.assertRaisesRegex(app_home._Refuse, "marker not a file"):
                 got(self.copy)
 
+    def test_marker_symlink_refused(self):
+        # the link leads to a marker that is valid in itself, so only the look at the link can refuse it
+        self.body()
+        real, lstat = os.path.join(self.base, "real.json"), os.lstat
+        shutil.copyfile(self.marker, real)
+
+        def looked(path, *args, **kwargs):
+            if path == self.marker:
+                return os.stat_result((stat.S_IFLNK | 0o777,) + (0,) * 9)
+            return lstat(path, *args, **kwargs)
+
+        def check():
+            self.refused("marker not a file")
+            self.assertEqual(app_home.write(self.copy, home=self.main), Refused("marker not a file"))
+
+        with self.subTest("fake"), mock.patch.object(app_home.os, "lstat", looked):
+            check()
+        self.assertEqual(app_home.find(self.copy), Home(Path(self.main), True))  # the same file without the link
+        os.remove(self.marker)
+        try:
+            os.symlink(real, self.marker)
+        except OSError:  # no right to make one: the fake above stands for it
+            return
+        with self.subTest("symlink"):
+            check()
+
     def test_neg_marker_swapped_between_the_check_and_the_open_is_refused(self):
         self.body()
         other = os.path.join(self.base, "other.json")
@@ -475,6 +501,23 @@ class WriteTests(_Folders):
             return
         with self.subTest("symlink"):
             check()
+
+    def test_lock_link_not_followed(self):
+        # the lock is deleted on close, so a followed link shows only while the lock is held
+        lock, gone = self.marker + ".lock", os.path.join(self.base, "gone")
+        seen = []
+        with self.fake_link(lock, gone):
+            looked = app_home.os.lstat
+
+            def held(path, *args, **kwargs):
+                if path == lock:
+                    seen.append((os.path.exists(lock), os.path.exists(gone)))
+                return looked(path, *args, **kwargs)
+
+            with mock.patch.object(app_home.os, "lstat", held):
+                self.assertEqual(app_home.write(self.copy, home=self.main), Refused("lock is a link"))
+        self.assertEqual(seen, [(True, False)])
+        self.assertEqual(self.names(), [])
 
     def test_neg_dangling_link_at_the_lock_path_creates_no_target(self):
         lock, gone = self.marker + ".lock", os.path.join(self.base, "gone")

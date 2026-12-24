@@ -128,6 +128,8 @@ class ShortcutTests(unittest.TestCase):
                     want = "$s.IconLocation=" + jarvis_ctl._psq(f"{icon},0")
                     self.assertEqual(seen[0].count(want), len(jarvis_ctl.LINKS))
 
+    MOVE = "[Microsoft.VisualBasic.FileIO.FileSystem]::MoveFile($t,$f,$true)"
+
     def script(self, base, edit=lambda s: s):
         """The real script on two temp folders in place of the Desktop and the Start menu."""
         script = jarvis_ctl.shortcut_script(str(ROOT), sys.executable, str(ICON))
@@ -221,7 +223,7 @@ class ShortcutTests(unittest.TestCase):
             self.links_run(base, self.no_id)
             before = self.files(base)
             self.assertEqual(len(before), len(jarvis_ctl.LINKS))
-            for step in ("$s.TargetPath=", "$s.Save()", "Move-Item -LiteralPath $t"):
+            for step in ("$s.TargetPath=", "$s.Save()", self.MOVE):
                 with self.subTest(step=step):
                     self.assertIn(step, self.script(base))
                     failing = self.script(base, lambda s, at=step: s.replace(at, "throw 'x'; " + at))
@@ -231,6 +233,50 @@ class ShortcutTests(unittest.TestCase):
                     open(Path(base) / "Desktop" / jarvis_ctl.LINKS[0][0], "rb"):
                 self.assertNotEqual(jarvis_ctl.run_ps(self.script(base))[0], 0)
                 self.assertEqual(self.files(base), before)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_link_replaced_in_one_step(self):
+        """The new file is held, so the first try to replace the link fails, and there the install is stopped for good:
+        no finally, no second try. A replacement that first deletes the old link has lost it by then."""
+        with tempfile.TemporaryDirectory() as base:
+            self.links_run(base, self.no_id)
+            before = self.files(base)
+            wait = "Start-Sleep -Milliseconds 100"
+            kill = "[Console]::Out.Flush(); (Get-Process -Id $PID).Kill(); " + wait
+            rc, out = jarvis_ctl.run_ps(self.script(base, lambda s: self.held(s).replace(wait, "'TRY'; " + kill)))
+            self.assertNotEqual(rc, 0)
+            self.assertNotIn(b"SHORTCUT ", out)
+            after = self.files(base)
+            self.assertEqual({k: v for k, v in after.items() if k in before}, before)
+            self.assertEqual(len(after), len(before) + 1, "stopped with the new file still there")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_a_replaced_link_stays_hidden(self):
+        with tempfile.TemporaryDirectory() as base:
+            self.links_run(base, self.no_id)
+            first = Path(base) / "Desktop" / jarvis_ctl.LINKS[0][0]
+            old = first.read_bytes()
+            subprocess.run(["attrib", "+h", "-a", str(first)], check=True, timeout=60)   # saving sets "a" again
+            kept = first.stat().st_file_attributes
+            self.assertEqual(jarvis_ctl.run_ps(self.script(base))[0], 0)
+            self.assertNotEqual(first.read_bytes(), old)
+            self.assertTrue(first.stat().st_file_attributes & 2, "still hidden")
+            self.assertEqual(first.stat().st_file_attributes, kept, "every attribute is put back")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_oversized_old_link_refused(self):
+        with tempfile.TemporaryDirectory() as base:
+            self.links_run(base, self.no_id)
+            first = Path(base) / "Desktop" / jarvis_ctl.LINKS[0][0]
+            small, names = first.read_bytes(), set(self.files(base))
+            os.truncate(first, jarvis_ctl.LINK_CAP + 1)
+            self.assertNotEqual(jarvis_ctl.run_ps(self.script(base))[0], 0)
+            self.assertEqual(first.stat().st_size, jarvis_ctl.LINK_CAP + 1)
+            self.assertTrue(first.read_bytes().startswith(small))
+            self.assertEqual(set(self.files(base)), names, "no copy is left")
+            os.truncate(first, jarvis_ctl.LINK_CAP)   # at the cap it is still read and replaced
+            lines, ids = self.links_run(base)
+            self.assertEqual(ids, self.links(appid.APP_ID))
 
     HOLD = "$h=[IO.File]::Open($t,'Open','Read','ReadWrite'); "   # as a scanner does: no delete, no rename
 
