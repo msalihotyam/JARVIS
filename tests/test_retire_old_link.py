@@ -38,17 +38,23 @@ def named(name: str, signature: int = 0xBEEF0004) -> bytes:
     return item(kind + bytes(11) + b"A\0" + name_block(name, 16, signature))
 
 
-def name_block(name: str, at: int, signature: int = 0xBEEF0004) -> bytes:
-    text = name.encode("utf-16-le") + b"\0\0"
+def unended(kind: bytes, text: str, at: int, end: bytes = b"") -> bytes:
+    """``named`` with a block at ``at`` whose text has only ``end`` for its NUL; the offset comes next."""
+    return item(kind + bytes(11) + b"A" * (at - 15) + b"\0" + name_block(text, at, end=end))
+
+
+def name_block(name: str, at: int, signature: int = 0xBEEF0004, end: bytes = b"\0\0") -> bytes:
+    text = name.encode("utf-16-le") + end
     return (struct.pack("<HHIIIH", 48 + len(text), 9, signature, 0, 0, 46) + bytes(28) + text
             + struct.pack("<H", at))
 
 
-def first_user_item(name: str) -> bytes:
+def first_user_item(name: str, at: int = 66, end: bytes = b"\0\0") -> bytes:
     """The item below the user's folder: Windows puts a folder item into one of another kind."""
-    inner = struct.pack("<H", 22) + b"1" + bytes(9) + b"\x10\0" + b"ABCDEF~1"[:7] + b"\0"
+    short = b"ABCDEF~".ljust(at - 59, b"A") + b"\0"
+    inner = struct.pack("<H", 14 + len(short)) + b"1" + bytes(9) + b"\x10\0" + short
     head = b"t\0" + struct.pack("<H", len(inner) + 6) + b"CFSF" + inner + bytes(2) + DELEGATE
-    return item(head + name_block(name, len(head) + 2))
+    return item(head + name_block(name, len(head) + 2, end=end))
 
 
 def pc_items(target: str, signature: int = 0xBEEF0004) -> list[bytes]:
@@ -311,6 +317,34 @@ class NegativeTests(_Case):
         self.assert_only_the_real_one_is_taken(good, {
             "size": patch(good, block, b"\0\0"), "version": patch(good, block + 2, b"\0"),
             "zero field": patch(good, block + 18, b"\1"), "second text": patch(good, block + 36, b"\1")})
+
+    def test_neg_link_whose_long_name_ends_only_in_the_offset_after_it_is_kept(self):
+        """The two bytes after the text are the block's offset: neither a letter nor the NUL of the name."""
+        good = self.this_pc_link()
+        places = item_places(good)
+        items = [good[at:at + struct.unpack_from("<H", good, at)[0]] for at in places]
+        files = {"file, last letter": unended(b"2", "JARVIS.ex", ord("e")),
+                 "file, no NUL": unended(b"2", "JARVIS.exe", 0x100),
+                 "file, half a NUL": unended(b"2", "JARVIS.exe", 0x100, b"\0")}
+        folders = {"folder, last letter": unended(b"1", "curren", ord("t")),
+                   "folder, no NUL": unended(b"1", "current", 0x100),
+                   "folder, half a NUL": unended(b"1", "current", 0x100, b"\0")}
+        self.assert_only_the_real_one_is_taken(good, {
+            **{name: link_bytes(self.target, items=[*items[:-1], file]) for name, file in files.items()},
+            **{name: link_bytes(self.target, items=[*items[:-2], folder, items[-1]])
+               for name, folder in folders.items()}}, same=("file, half a NUL", "folder, half a NUL"))
+
+    def test_neg_user_folder_link_whose_first_name_ends_only_in_the_offset_after_it_is_kept(self):
+        app = r"C:\Users\nobody\Apps\JARVIS"
+        target = app + r"\current\JARVIS.exe"
+        root, _first, *others = user_items(target)
+        for text, end, at, expected in (("Apps", b"\0\0", 66, Retired(False, None)),
+                                        ("App", b"", ord("s"), Refused("unreadable_link")),
+                                        ("Apps", b"", 0x100, Refused("unreadable_link")),
+                                        ("Apps", b"\0", 0x100, Refused("unreadable_link"))):
+            with self.subTest(text=text, end=end):
+                self.link.write_bytes(link_bytes(target, items=[root, first_user_item(text, at, end), *others]))
+                self.assertEqual(self.run_it(old_app=app, apply=False), expected)
 
     def test_neg_real_link_sent_to_another_folder_by_its_last_blocks_is_kept(self):
         good = self.user_link()

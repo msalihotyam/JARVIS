@@ -217,8 +217,10 @@ def _long_name(item: bytes, block: int) -> str:
     if (kind != _LONG_NAME or version != 9 or block + size != len(item) or start != 46 or zero or second
             or item[-2:] != struct.pack("<H", block)):
         raise ValueError("no long name")
-    text = item[block + start:].decode("utf-16-le", "replace")
-    return text.partition("\0")[0]
+    name, end, _rest = item[block + start:-2].decode("utf-16-le", "replace").partition("\0")
+    if not end:  # the last two bytes are the block's offset, no part of the name
+        raise ValueError("no end of the name")
+    return name
 
 
 def _move(link: Path, archive: Path) -> Path:
