@@ -60,6 +60,8 @@ stderr, for at most ``MAX_WAIT`` after its last N6 run ended. Handed over (a REB
 end whatever state the lanes on it are in, and the last heir alone decides: its pair covers the slice and counts once, or the
 slice waits with it. An heir on the way covers nothing; the n6 rows of all heirs are read for false PASSes and security too.
 An unclear trail (two heirs of one lane, a circle, more than ``MAX_HANDOVERS`` steps) refuses, also for a slice with a pair.
+N6ROWS2: two more ends wait under the same limit: a chain that was refused behind reviews that all ended PASS (the next
+review is queued by hand), and an heir that its event names while no lane state is written for it yet.
 All else, and every gap without --events, blocks by name as before.
 """
 
@@ -592,9 +594,10 @@ def _recount(kpi_rows: Iterable[KpiRow], lanes: dict[str, dict[str, Any]]) -> li
 def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tuple[list[str], str]]:
     """{counted slice: ([slice, heir, heir of the heir, ...], how the trail ends)}. Every recorded handover is followed
     first, whatever state a lane is in; "doubt": two heirs of one lane, a circle or too many steps (the trail then still
-    names every heir). Then the last lane stands by the row writer's own rule. "waiting": it runs, or a check of its chain
-    has no report yet; "ended": no row comes any more, it should be there, or no check is known to be due; "unknown": not
-    in the lane file. Files that cannot be read raise ``GateError``."""
+    names every heir). Then the last lane stands by the row writer's own rule. "waiting": it runs, a check of its chain has
+    no report yet, or its chain was refused and every finished review of it ended PASS; "ended": no row comes any more, it
+    should be there, or no check is known to be due; "queued": an heir that is not in the lane file yet; "unknown": not in
+    the lane file, and no heir with a lane id. Files that cannot be read raise ``GateError``."""
     from jarvis.n6_shadow import (NO_REPORT, chain_index, conveyor_verdict, load, review_lanes, src_lanes,
                                   with_handovers)  # here for the reason given in _recount
 
@@ -624,10 +627,14 @@ def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tupl
             return trail, "doubt"
         last = trail[-1]
         if last not in snap.lanes:
-            return trail, "unknown"
+            return trail, "queued" if len(trail) > 1 and last in queued else "unknown"
         verdict, reason = conveyor_verdict(snap, last, chains=chains)
         check = reason.removeprefix("chained check ").removesuffix(" pending")
+        # by the finish event, not by the lane file, whose status heal() may have lent; finished without one is no PASS
+        said = {finishes.get(name) for name in reviews.get(last, ())
+                if name in finishes or snap.lanes.get(name, {}).get("finished") is True}
         due = (reason == "lane has not finished" or check in named.get(last, ())
+               or check == "refused chain" and said == {"PASS"}
                or check == "declared chain" and not begun.get(last, set()).issuperset(snap.declared.get(last) or ()))
         return trail, "waiting" if verdict == "excluded" and due else "ended"
 
@@ -635,11 +642,21 @@ def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tupl
     named: dict[str, set[str]] = {}  # lane -> its chained checks, as chain_index names them while they are pending
     begun: dict[str, set[str]] = {}  # lane -> the steps of its chain that were started
     carried: dict[str, list[str]] = {}  # INT -> the lanes whose work it carries
+    queued: set[str] = set()  # heirs whose id is a lane id
+    finishes: dict[str, str] = {}  # lane -> the status of its last finish event
+    reviews: dict[str, set[str]] = {}  # lane -> all its reviews, chained or queued by hand, also a run that a later one replaced
+
+    def note(lane: str, review: str) -> bool:
+        reviews.setdefault(lane, set()).add(review)
+        return True
+
     try:
         snap = load("", read=read)
         chains = chain_index(snap)
         for event in with_handovers(snap.events):  # chain_index drops a handover behind a blocked check and keeps one heir only
             step, child = event.get("step"), str(event.get("id"))
+            if event.get("event") == "finish":
+                finishes[str(event.get("lane"))] = str(event.get("status"))
             if event.get("event") != "chain" or type(step) is not str:
                 continue
             landing = step == "REBASE" or step.startswith(("TRAIN", "INT"))
@@ -647,11 +664,15 @@ def _trails(counted: Iterable[str], lanes: Path, events: Path) -> dict[str, tupl
             for member in members:
                 if step == "REBASE":
                     heirs.setdefault(member, {})[child] = None
+                    if type(event.get("id")) is str and _SLICE_ID.fullmatch(child):  # no id is the text "None"
+                        queued.add(child)
+                elif step in ("CLREV", "CDX"):
+                    note(member, child)
                 named.setdefault(member, set()).update((child, f"{step} {child}"))
                 begun.setdefault(member, set()).add("INT" if landing else step)
             if step.startswith("INT"):
                 carried[child] = list(members)
-        for (lane, step), (_, child) in review_lanes(snap).items():  # queued by hand: no chain event names it
+        for (lane, step), (_, child) in review_lanes(snap, note).items():  # queued by hand: no chain event names it
             named.setdefault(lane, set()).update((child, child + NO_REPORT))
             begun.setdefault(lane, set()).add(step)
         return {lane: follow(lane) for lane in counted}
@@ -711,6 +732,8 @@ def e8_readings(kpi_rows: Iterable[KpiRow], limited: Iterable[LimitedEvent], sta
     for name in sorted(counted - live):
         trail, end = trails.get(name, ([name], "doubt"))
         last = trail[-1]  # it alone decides: a pair on the way to it covers nothing
+        if end == "queued":  # a pair of a lane that never ran is a contradiction
+            end = "unknown" if last in live else "waiting"
         waited = now - _EPOCH - max(ended[name], ended.get(last, ended[name]))  # since the later of the two runs
         if last in live and end not in ("doubt", "unknown"):
             counts.add(last)  # a set: one pair counts once, whoever it covers

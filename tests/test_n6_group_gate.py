@@ -2017,11 +2017,13 @@ class E8PendingTests(unittest.TestCase):
 
     def test_heir_without_rows_refuses(self):
         ended = {"heir ended": {"h1": self.DONE}, "heir blocked": {"h1": {"finished": True, "status": "DROPPED"}},
-                 "heir not judged": {"h1": {"finished": True, "status": "GREEN"}}, "heir unknown": {}}
+                 "heir not judged": {"h1": {"finished": True, "status": "GREEN"}}}
         for name, lanes in ended.items():
             with self.subTest(name):
                 self.conveyor(self.handed("s10", "h1"), **lanes)
                 self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+        self.conveyor(self.handed("s10", "h1"))  # N6ROWS2: queued and not started, for a day
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
         # half a pair and a replayed one are no pair
         pair = [dataclasses.replace(r, slice_id="h1") for r in kpi_rows(1)]
         for some in (pair[:1], pair[1:], [pair[0], dataclasses.replace(pair[1], origin="replay")]):
@@ -2257,7 +2259,7 @@ class E8PendingTests(unittest.TestCase):
 
     def test_heir_not_in_the_lane_file_yet(self):
         self.conveyor(self.handed("s00", "s00RB"), self.handed("s10", "s10RB"))  # queued: no lane state is written
-        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))  # s00 has its own pair
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))  # s00 has its own pair
         self.assertEqual(self.refused([*kpi_rows(10), *self.pair("s10RB")], runs(IDS[:11])), ([self.GAP + "s10"], []))
 
     def test_two_heirs_of_one_lane_refuse(self):
@@ -2472,6 +2474,148 @@ class E8PendingTests(unittest.TestCase):
                 snap = n6_shadow.load("", read=self.writer_read)
                 self.assertEqual(n6_shadow.conveyor_verdict(snap, "s10"),
                                  ("excluded", "chained check CLREV-s10 without a report pending"))
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
+
+    # N6ROWS2: a chain refused behind a passed review, and an heir that is queued and not started
+
+    STOPPED = {"event": "chain_refused", "src": "s10", "reason": "CLREV-s10 report has a finding line"}
+    DAY = T0 + timedelta(hours=24)
+    TICK = timedelta(microseconds=1)
+
+    def stopped(self, *events, **lanes):
+        """s10 with CLREV and CDX declared, whose chain was refused behind a CLREV that ended PASS."""
+        self.conveyor(self.review("s10"), self.finish("CLREV-s10"), *events, self.STOPPED,
+                      **{"CLREV-s10": self.DONE, **lanes})
+        self.declare("CLREV", "CDX")
+
+    def verdict_of_s10(self):
+        return n6_shadow.conveyor_verdict(n6_shadow.load("", read=self.writer_read), "s10")
+
+    def test_neg_a_refused_chain_behind_a_blocked_review_is_no_waiting(self):
+        gap, refused = ([self.GAP + "s10"], []), ("excluded", "chained check refused chain pending")
+        by_hand = {"CDX-s10": self.DONE, "CDX-s10R2": self.DONE}
+        for name, events, lanes, writer in (
+                ("the lane file says BLOCKED", [self.finish("CLREV-s10", "BLOCKED")], {"CLREV-s10": self.BLOCKED},
+                 ("block", "chained check CLREV-s10 BLOCKED")),
+                ("healed: only its finish event says BLOCKED", [self.finish("CLREV-s10", "BLOCKED")], {}, refused),
+                ("its finish event gives no verdict", [self.finish("CLREV-s10", "GREEN")], {}, refused),
+                ("queued by hand, blocked", [self.finish("CDX-s10", "BLOCKED")], {"CDX-s10": self.DONE},
+                 ("block", "chained check CDX-s10 BLOCKED"))):
+            with self.subTest(name):
+                self.stopped(*events, **lanes)
+                self.assertEqual(self.verdict_of_s10()[0], writer[0])
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), gap)
+        with self.subTest("a run that a later one replaced was blocked"):
+            self.conveyor(self.finish("CDX-s10", "BLOCKED"), self.finish("CDX-s10R2"), self.STOPPED, **by_hand)
+            self.declare("CLREV", "CDX")
+            self.assertEqual(self.verdict_of_s10(), refused)
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), gap)
+            self.conveyor(self.finish("CDX-s10"), self.finish("CDX-s10R2"), self.STOPPED, **by_hand)
+            self.declare("CLREV", "CDX")
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
+        with self.subTest("a passed review and one without a finish event"):
+            self.conveyor(self.review("s10"), {**self.review("s10"), "id": "CLREV-again"}, self.finish("CLREV-again"),
+                          self.STOPPED, **{"CLREV-s10": self.DONE, "CLREV-again": self.DONE})
+            self.declare("CLREV", "CDX")
+            self.assertEqual(self.verdict_of_s10(), refused)
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), gap)
+        with self.subTest("blocked, under a name that only its chain event ties to the slice"):
+            self.conveyor(self.finish("CLREV-s10"), {**self.review("s10"), "id": "CLREV-again"},
+                          self.finish("CLREV-again", "BLOCKED"), self.STOPPED,
+                          **{"CLREV-s10": self.DONE, "CLREV-again": self.DONE})
+            self.declare("CLREV", "CDX")
+            self.assertEqual(self.verdict_of_s10(), refused)
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), gap)
+        with self.subTest("the slice itself has no verdict: another reason than the refused chain"):
+            self.conveyor(self.finish("CLREV-s10"), s10={"finished": True, "status": "GREEN"},
+                          **{"CLREV-s10": self.DONE})
+            self.declare("CLREV", "CDX")
+            self.assertEqual(self.verdict_of_s10(), ("excluded", "status GREEN is not judged in the shadow stage"))
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), gap)
+        with self.subTest("only the review of another slice passed"):
+            self.conveyor(self.review("s11"), self.finish("CLREV-s11"), self.STOPPED, **{"CLREV-s11": self.DONE})
+            self.declare("CLREV", "CDX")
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), gap)
+
+    def test_neg_a_refused_chain_older_than_a_day_is_refused(self):
+        self.stopped()
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11]), self.DAY), ([], ["s10"]))
+        self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11]), self.DAY + self.TICK),
+                         ([self.LATE + "s10 (24.0 hours)"], []))
+
+    def test_neg_a_queued_heir_older_than_a_day_is_refused(self):
+        for name, events in (("rebase", (self.handed("s10", "s10RB"),)), ("prescreen", self.SRC_PS)):
+            with self.subTest(name):
+                self.conveyor(*events)
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11]), self.DAY), ([], ["s10"]))
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11]), self.DAY + self.TICK),
+                                 ([self.LATE + "s10 (24.0 hours)"], []))
+
+    def test_neg_two_heirs_stay_a_doubt(self):
+        for name, events in (("two rebases", (self.handed("s10", "h1"), self.handed("s10", "h2"))),
+                             ("a prescreen and a rebase", (*self.SRC_PS, self.handed("s10", "h1"))),
+                             ("a circle", (self.handed("s10", "h1"), self.handed("h1", "s10")))):
+            with self.subTest(name):  # no heir is in the lane file
+                self.conveyor(*events)
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+
+    def test_neg_a_queued_heir_without_a_lane_id_is_a_gap(self):
+        for heir in (None, 7, ["h1"], "", "h 1", "h1\n", "../h1", "h" * 65):
+            with self.subTest(heir=heir):
+                self.conveyor(self.handed("s10", heir))
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+        with self.subTest("no id at all"):
+            self.conveyor({"event": "chain", "src": "s10", "step": "REBASE"})
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([self.GAP + "s10"], []))
+
+    def test_neg_an_heir_that_n6_ran_itself_is_no_queued_one(self):
+        self.conveyor(self.handed("s10", "h1"))  # h1 is counted and in no lane file: nothing says who has its work
+        got = self.refused(kpi_rows(10), runs([*IDS[:11], "h1"]))
+        self.assertEqual(got, (["N6-run slice not in the lane file: h1", self.GAP + "h1"], ["s10"]))
+
+    def test_neg_a_waiting_slice_adds_nothing_to_the_count(self):
+        shadow, _, drills, done = inputs()
+        for name, made in (("refused chain", self.stopped), ("queued", lambda: self.conveyor(self.handed("s10", "h1"))),
+                           ("queued prescreen fix", lambda: self.conveyor(*self.SRC_PS))):
+            for n, want in ((9, "NOT_READY"), (10, "READY")):
+                with self.subTest(name, pairs=n):
+                    made()
+                    got = self.reading(kpi_rows(n), runs([*IDS[:n], "s10"]))
+                    self.assertEqual((got["slices"], got["refused"], self.waiting), (n, [], ["s10"]))
+                    self.assertEqual(got, self.reading(kpi_rows(n), runs(IDS[:n])))
+                    self.assertEqual(check(shadow, {"R17R18": got}, drills, done)["R17R18"][0], want)
+
+    def test_a_refused_chain_after_a_pass_waits(self):
+        by_hand = {"CDX-s10": {"status": "RUNNING"}}
+        for name, made in (("chained", self.stopped),
+                           ("the second review was queued by hand", lambda: self.stopped(**by_hand))):
+            with self.subTest(name):
+                made()
+                self.assertEqual(self.verdict_of_s10()[0], "excluded")
+                self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
+        with self.subTest("the first review was queued by hand: no chain event names it"):
+            self.conveyor(self.finish("CLREV-s10"), self.STOPPED, **{"CLREV-s10": self.DONE})
+            self.declare("CLREV", "CDX")
+            self.assertEqual(self.verdict_of_s10(), ("excluded", "chained check refused chain pending"))
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
+        with self.subTest("an older run is still on its way: only finished reviews are asked"):
+            self.conveyor(self.finish("CDX-s10R2"), self.STOPPED,
+                          **{"CDX-s10": {"status": "RUNNING"}, "CDX-s10R2": self.DONE})
+            self.declare("CLREV", "CDX")
+            self.assertEqual(self.verdict_of_s10(), ("excluded", "chained check refused chain pending"))
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
+        with self.subTest("blocked first, passed when it ran again: the last finish event counts"):
+            self.conveyor(self.review("s10"), self.finish("CLREV-s10", "BLOCKED"), self.finish("CLREV-s10"),
+                          self.STOPPED, **{"CLREV-s10": self.DONE})
+            self.declare("CLREV", "CDX")
+            self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
+
+    def test_a_queued_heir_waits(self):
+        for name, events, lanes in (
+                ("rebase", (self.handed("s10", "s10RB"),), {}), ("prescreen", self.SRC_PS, {}),
+                ("behind an heir that ended", (self.handed("s10", "h1"), self.handed("h1", "h2")), {"h1": self.DONE})):
+            with self.subTest(name):
+                self.conveyor(*events, **lanes)
                 self.assertEqual(self.refused(kpi_rows(10), runs(IDS[:11])), ([], ["s10"]))
 
     def test_slice_waits_with_its_heir(self):
