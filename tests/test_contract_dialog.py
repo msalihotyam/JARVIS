@@ -11,7 +11,7 @@ from unittest import mock
 
 from jarvis import clarify, contract_dialog as cd, conversation, owned_process
 from jarvis.memory import SQLiteMemoryStore
-from jarvis.work_ledger import EventKind, RunState
+from jarvis.work_ledger import EventKind, RunState, advance_run
 from tests.test_work_clarify_dialog import CONV, IDEA, REST, ROUND1, T0
 from tests.test_work_plan import example
 
@@ -289,6 +289,68 @@ class ShownTests(Case):
         with self.clarify_turn(before=self.other_writer):
             self.assertEqual(self.say(CORRECTION).code, "failed")
         self.assertIn("Linux", self.say("evet").reply)  # the other writer's brief is not overwritten
+        self.not_approved()
+
+    def between_reads(self, write, *, after=False):
+        """Another writer right before (or right after) the turn's event read; the run is already read."""
+        real, left = SQLiteMemoryStore.work_events, [write]
+
+        def events(memory, run_id):
+            if after:
+                got = real(memory, run_id)
+            if left:
+                left.pop()()
+            return got if after else real(memory, run_id)
+
+        self.addCleanup(lambda: self.assertEqual(left, [], "the other writer never ran"))
+        return mock.patch.object(SQLiteMemoryStore, "work_events", events)
+
+    def mover(self, to):
+        """The main window's process moves the run, as its cancel, pause or interrupt does."""
+        run, = self.memory.work_runs_open()
+        moved = advance_run(run, to, at=T0)
+        kind = EventKind.INTERRUPTED if to is RunState.INTERRUPTED else EventKind.RUN_STATE
+        return lambda: self.memory.append_work_run(moved, event_kind=kind, event_payload={
+            "from": run.state.value, "to": to.value, "boot_id": BOOT}, prior=run)
+
+    def moved_between(self, to, text, *, unseen=False, after=False):
+        self.setUp()  # a ledger of its own
+        self.to_readback()
+        if unseen:
+            self.dialog._kept.clear()
+        run, = self.memory.work_runs_open()
+        self.models.kinds.clear()
+        with self.between_reads(self.mover(to), after=after):
+            got = self.say(text)
+        self.assertEqual(getattr(got, "code", got), "failed")
+        self.assertIs(self.memory.latest_work_run(run.run_id).state, to)
+        last = json.loads(self.memory.work_events(run.run_id)[-1].payload_json)
+        self.assertEqual(last["to"], to.value)  # the other writer's event is the last one
+        self.assertEqual(self.models.kinds, [])  # and no model was asked for a lost turn
+        self.assertEqual(self.say(text), cd.Answer(None))  # the next message is ordinary chat
+        self.assertIs(self.memory.latest_work_run(run.run_id).state, to)
+
+    def test_a_move_between_the_two_reads_is_kept(self):
+        for to in (RunState.CANCELLED, RunState.PAUSED, RunState.INTERRUPTED, RunState.FAILED):
+            for text in ("evet", CORRECTION, "selam", "iptal"):
+                with self.subTest(to=to.value, text=text):
+                    self.moved_between(to, text)
+
+    def test_a_move_between_the_two_reads_is_kept_for_an_unseen_readback(self):
+        for to in (RunState.CANCELLED, RunState.PAUSED, RunState.INTERRUPTED):
+            with self.subTest(to=to.value):
+                self.moved_between(to, "evet", unseen=True)
+
+    def test_a_move_right_after_the_event_read_is_kept(self):
+        for to in (RunState.CANCELLED, RunState.PAUSED, RunState.INTERRUPTED):
+            with self.subTest(to=to.value):
+                self.moved_between(to, "evet", after=True)
+
+    def test_a_brief_changed_between_the_two_reads_is_shown_first(self):
+        self.to_readback()
+        with self.between_reads(self.other_writer):  # the run itself did not move: the turn goes on
+            got = self.say("evet")
+        self.assertIn("Linux", got.reply)
         self.not_approved()
 
     def test_reply_and_hash_from_one_read(self):
