@@ -44,6 +44,9 @@ changed (last set in build/n6/held.json).
 N6PACELINE1: a pacing line above 100 (the window is older than pace.json "days") counts
 as 100, and a tick that hands a slice back or starts nothing although a T1 row is pending
 leaves its reason in build/n6/held_reason.json, written once per change (``_tell``).
+
+N6STOPSRC1: the stop check judges an n6 KPI row only when N6 itself started that slice
+(``_n6_started``); a shadow row of another lane stops N6 only by a security incident.
 """
 
 from __future__ import annotations
@@ -763,6 +766,36 @@ def _opened_at(root: Path) -> datetime | None:
         return None
 
 
+_EVENTS_MAX = 256 * 1024 * 1024  # events.jsonl grows for ever (19 MB in its first 11 weeks)
+
+
+def _n6_started(path: Path) -> set[str] | None:
+    """The slices the conveyor started for N6: events.jsonl dispatch events with n6 true, as
+    ``backfill`` reads them. None = cannot be told: the file is missing, unreadable or over the
+    cap, or one line is damaged or odd. Only the NUL fill a crashed append leaves in front of a
+    whole line is dropped, as n6_shadow_run does."""
+    out: set[str] = set()
+    try:
+        with open(path, "rb") as f:
+            if os.fstat(f.fileno()).st_size > _EVENTS_MAX:
+                return None
+            for raw in f:
+                line = raw.lstrip(b"\0").strip()
+                if not line:
+                    continue
+                ev = json.loads(line.decode("utf-8"))
+                if type(ev) is not dict or type(ev.get("event")) is not str:
+                    return None
+                if ev["event"] != "dispatch" or ev.get("n6") is None or ev["n6"] is False:
+                    continue
+                if ev["n6"] is not True or type(ev.get("lane")) is not str:
+                    return None
+                out.add(ev["lane"])
+    except (OSError, ValueError, RecursionError):  # ValueError: bad JSON or UTF-8
+        return None
+    return out
+
+
 def _stop_inputs(root: Path | str = ROOT) -> dict[str, object]:
     """The evaluator's inputs from the real state; never None. Unreadable status raises (no start)."""
     root = Path(root)
@@ -777,6 +810,12 @@ def _stop_inputs(root: Path | str = ROOT) -> dict[str, object]:
     # to n6 (n6_shadow_run writes 0 for n6 rows); upgrade when a weekly N6 token count exists.
     total = sum(r.quota_tokens for r in rows)
     share = 100.0 * sum(r.quota_tokens for r in rows if r.source == "n6") / total if total else 0.0
+    # N6STOPSRC1: stops 717c5443 and c546c5b8 judged shadow rows of lanes N6 never ran; the group
+    # gate counts those. A limited event is a second proof that N6 ran the slice.
+    started = _n6_started(root / "build" / "conveyor" / "events.jsonl")
+    if started is not None:
+        ran = started | {e.slice_id for e in done}
+        rows = [r for r in rows if r.source != "n6" or r.slice_id in ran or r.security_incidents > 0]
     # A cleared stop (gate passed) only re-judges evidence newer than it; else an old row re-STOPs forever.
     # K225-1: nor is evidence from before LIMITED opened judged (stop 717c5443 fired on shadow rows).
     rec = _read_json(n6 / "stop.json")

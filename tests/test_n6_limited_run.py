@@ -1133,6 +1133,113 @@ class N6Cutoff(unittest.TestCase):
             self.assertIsNone(lr._opened_at(self.root))
 
 
+class StopSource(unittest.TestCase):
+    """N6STOPSRC1: a false pass stops N6 only on a slice N6 itself started. Temp root only."""
+
+    setUp, real, row = LimitedRun.setUp, StopGate.real, N6Cutoff.row
+    STOPS, GOES = V("STOP", "false_pass"), V("CONTINUE", "ok")
+    OTHER = {"event": "dispatch", "lane": "CLREV-Z-9"}  # the lane's own dispatch: not by N6
+
+    def log(self, *events, raw=b""):
+        """events.jsonl in the line form the conveyor appends, then ``raw`` bytes."""
+        conv = self.root / "build" / "conveyor"
+        conv.mkdir(parents=True, exist_ok=True)
+        with open(conv / "events.jsonl", "wb") as f:
+            for ev in events:
+                f.write(json.dumps(ev, ensure_ascii=False).encode("utf-8") + b"\r\n")
+            f.write(raw)
+
+    def check(self):
+        return self.real()("A-1")
+
+    def test_neg_a_false_pass_of_a_slice_n6_ran_still_stops(self):
+        self.log(self.OTHER, {"event": "dispatch", "lane": "Z-9", "n6": True})
+        self.row(AFTER, defects=1, sid="CLREV-Z-9")
+        self.assertEqual(self.check(), self.GOES)
+        self.row(AFTER, defects=1)
+        self.assertEqual(self.check(), self.STOPS)
+
+    def test_neg_a_later_dispatch_by_the_conveyor_does_not_hide_the_n6_one(self):
+        self.log({"event": "dispatch", "lane": "Z-9", "n6": True}, {"event": "dispatch", "lane": "Z-9"})
+        self.row(AFTER, defects=1)
+        self.assertEqual(self.check(), self.STOPS)
+
+    def test_neg_a_limited_event_alone_proves_n6_ran_the_slice(self):
+        self.log(self.OTHER)
+        self.row(AFTER, defects=1)
+        self.assertEqual(self.check(), self.GOES)
+        StopGate.event(self, "r1", "PASS", at=AFTER)
+        self.assertEqual(self.check(), self.STOPS)
+
+    def test_neg_a_security_incident_of_any_row_still_stops(self):
+        for source in ("n6", "conveyor"):
+            with self.subTest(source):
+                self.log(self.OTHER)
+                (self.n6 / "kpi.db").unlink(missing_ok=True)
+                StopGate.kpi(self, "CLREV-Z-9", source, 0, security=1, at=AFTER)
+                self.assertEqual(self.check(), V("STOP", "security_incident"))
+
+    def test_neg_unreadable_events_judge_every_row(self):
+        self.row(AFTER, defects=1, sid="CLREV-Z-9")
+        self.assertEqual(self.check(), self.STOPS)  # no events.jsonl
+        self.log(self.OTHER)
+        self.assertEqual(self.check(), self.GOES)  # readable: the row is not N6's
+        path = self.root / "build" / "conveyor" / "events.jsonl"
+        with mock.patch.object(lr, "_EVENTS_MAX", path.stat().st_size):
+            self.assertEqual(self.check(), self.GOES)  # exactly at the cap
+        with mock.patch.object(lr, "_EVENTS_MAX", path.stat().st_size - 1):
+            self.assertEqual(self.check(), self.STOPS)
+        path.unlink()
+        path.mkdir()  # open() raises an OSError that is not FileNotFoundError
+        self.assertEqual(self.check(), self.STOPS)
+
+    def test_neg_one_damaged_or_odd_line_judges_every_row(self):
+        self.row(AFTER, defects=1, sid="CLREV-Z-9")
+        bad = {"torn": b'{"event": "dispatch", "lane": "Z', "not utf-8": b'{"event": "\xff"}',
+               "too deep": b"[" * 200_000, "not an object": b"[]", "no event name": b'{"lane": "Z-9"}',
+               "event is a number": b'{"event": 1}', "nul inside": b'{"event": "x"}\0',
+               "n6 is 1": b'{"event": "dispatch", "lane": "Z-9", "n6": 1}',
+               "n6 is text": b'{"event": "dispatch", "lane": "Z-9", "n6": "true"}',
+               "n6 lane is a list": b'{"event": "dispatch", "lane": ["Z-9"], "n6": true}',
+               "n6 lane is missing": b'{"event": "dispatch", "n6": true}'}
+        for name, raw in bad.items():
+            with self.subTest(name):
+                self.log(self.OTHER, raw=raw + b"\r\n")
+                self.assertEqual(self.check(), self.STOPS)
+
+    def test_a_nul_fill_and_a_blank_line_are_no_damage(self):
+        fill = b"\0" * 359 + b'{"event": "dispatch", "lane": "Z-9", "n6": true}\r\n\r\n'
+        self.log(self.OTHER, {"event": "push", "n6": {"a": 1}}, dict(self.OTHER, n6=False), raw=fill)
+        self.row(AFTER, defects=1, sid="CLREV-Z-9")
+        self.assertEqual(self.check(), self.GOES)
+        self.row(AFTER, defects=1)
+        self.assertEqual(self.check(), self.STOPS)
+
+    def test_a_late_row_of_an_old_review_lane_does_not_stop(self):
+        write_signed(self.n6)
+        self.log(dict(self.OTHER, ts="2026-11-20T00:00:00"))  # ran before LIMITED, row written after
+        self.row(AFTER, defects=2, sid="CLREV-Z-9")
+        self.assertEqual(self.check(), self.GOES)
+
+    def test_the_conveyors_own_event_lines_in_real_size(self):
+        self.log()
+        path = self.root / "build" / "conveyor" / "events.jsonl"
+        conv = mock.Mock(base=path.parent, now=lambda: 1_797_000_000.0)
+        kw = {"model": "opus", "effort": "high", "file": "Ö.md", "backlog": True, "tier": "T1"}
+        conveyor.Conveyor.event(conv, "dispatch", lane="CLREV-Z-9", id="a1", **kw)
+        path.write_bytes(path.read_bytes() * 100_000)  # the live log: 94k lines on 24 Dec
+        conveyor.Conveyor.event(conv, "dispatch", lane="Z-9", id="a2", n6=True, **kw)
+        self.assertEqual(lr._n6_started(path), {"Z-9"})
+
+    def test_quota_share_still_counts_every_row(self):
+        self.log(self.OTHER)
+        StopGate.kpi(self, "CLREV-Z-9", "n6", 30, at=AFTER)
+        StopGate.kpi(self, "CLREV-Z-9", "conveyor", 70, at=AFTER)
+        self.real()
+        got = lr._stop_inputs(self.root)
+        self.assertEqual((got["n6_share_pct"], [r.source for r in got["rows"]]), (30.0, ["conveyor"]))
+
+
 class DepsSettled(unittest.TestCase):
     """N6DEPDONE1: pending rows the conveyor finished well are settled in sync_backlog; why any
     other row waits is noted when it changes. Temp root only."""
