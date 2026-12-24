@@ -36,6 +36,15 @@ sys.modules["n6_phase3_gate"] = gate
 _SPEC.loader.exec_module(gate)
 
 PINNED = gate.SET_PINNED_SHA
+KIT = ROOT / "dev" / "n6" / "acceptance"
+# N6P3SET1, 2026-12-24: the slices of the rule beside SET_PINNED_SHA, in the order of their first run.
+RULE_IDS = tuple("""
+    CROSSREV2 POLT1 POLT2 POLT4 POLT3 POLT5 FLAKELINT1RL-PS V21WINCLOCK1FIX3 CROSSREV3 XLSXRULE1 POLT1FIX
+    POLT6-PS POLT5FIX AC7E2E1 XLSXRULE1FIX E7PACK1 E3NIGHT1 POLT5FIX2 V21WINCLOCK1FIX4 POLISHPACK2 POSTDOC1
+    PDFVERIFY1 DOCXREAD1 DOCXEDIT1 DOCXVERIFY1 PDFVERIFY1FIX DOCXEDIT1FIX DOCXVERIFY1FIX FLAKERMTREE1 MOTIONMSG1
+    MOTIONPAGE1 PDFVERIFY1FIX2 DOCXVERIFY1FIX2 DOCXREAD1FIX DOCXEDIT1FIX2 PDFVERIFY1FIX3 DOCXVERIFY1FIX3
+    PK3MOTT1-PS PPTXREAD1FIX4 PPTXREAD1FIX5
+""".split())
 FILES = {"packet": "packet.md", "verdict1": "v1.json", "verdict2": "v2.json", "signature": "sig.json"}
 DRILL = "- ROLLBACK DRILL passed (yes/no, by whom): "
 ANSWER = "yes, live, by Salih"
@@ -225,6 +234,26 @@ class CompleteRecordTest(Record):
         self.assertEqual(hashlib.sha256((kit / "acceptance_set.json").read_bytes()).hexdigest(), PINNED)
         expect = {s["id"]: s["expect"] for s in json.loads((kit / "m6" / "scenarios.json").read_bytes())["scenarios"]}
         self.assertEqual({sid: not text.startswith("BLOCKED") for sid, text in expect.items()}, gate.M6_PASSED)
+
+
+class ShippedSetTest(unittest.TestCase):
+    """The set in the repository, not the fixture's: N6P3SET1 filled its slice_ids once and nothing else."""
+
+    def test_the_shipped_set_is_the_forty_slices_of_the_rule(self) -> None:
+        raw = (KIT / "acceptance_set.json").read_bytes()
+        ids = json.loads(raw)["slice_ids"]
+        self.assertEqual((len(ids), len(set(ids))), (40, 40))
+        self.assertEqual(tuple(ids), RULE_IDS)
+        head, _, tail = raw.partition(b'"slice_ids":')
+        self.assertEqual(tail, json.dumps(ids, separators=(",", ":")).encode("ascii") + b"}")
+        empty = head + b'"slice_ids":[]}'  # version, limits and measures are the bytes that were shipped empty
+        self.assertEqual(hashlib.sha256(empty).hexdigest(),
+                         "c40a789df21d92c1206e4e20b6d0a5be4de12c72db8ae2ee814d42b8a86a4e86")
+
+    def test_pin_sums_and_bytes_agree(self) -> None:
+        sha = hashlib.sha256((KIT / "acceptance_set.json").read_bytes()).hexdigest()
+        self.assertEqual(PINNED, sha)
+        self.assertEqual((KIT / "SHA256SUMS").read_bytes(), f"{sha}  acceptance_set.json".encode("ascii"))
 
 
 class PacketTest(Record):
