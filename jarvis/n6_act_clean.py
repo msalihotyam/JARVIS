@@ -9,8 +9,9 @@ never runs git itself: the caller injects ``probe(worktree, branch)`` (the live 
 each removal) and ``remove(worktree, branch)`` (``git worktree remove`` without ``--force``,
 then ``git branch -d``, never ``-D``; ``True`` only when both worked, ``False`` when one did
 not). No file is read or written here; the only filesystem touch is ``os.lstat`` on the path
-components (link check, folder identity) and on the worktree after its removal, and, for the
-other named worktrees, ``os.readlink``, ``os.stat`` and ``os.path.realpath``.
+components (link check, folder identity) and on the worktree after its removal, ``os.scandir`` of
+the folders inside it, and, for the other named worktrees, ``os.readlink``, ``os.stat`` and
+``os.path.realpath``.
 
 Plan entry (exact keys, and ``prunable`` when git gave one): ``lane``, ``verdict`` (only
 ``remove`` acts), ``worktree``, ``branch``, ``head`` (40 hex),
@@ -28,18 +29,22 @@ path taken. Each folder on the walk, and the final one with its parents, is comp
 file number, before the probe and again right before the removal. A path that is not sure refuses:
 not an exact str, not a plain absolute local path (``..``, UNC, ``\\\\?\\``, a stream, a trailing dot),
 a drive that is an alias (subst, mapped) or missing, a link that leads to anything but such a path,
-an unreadable part, a folder that is not there. Only a missing folder of a ``prunable`` entry, with
+an unreadable part, a file, a folder that is not there. Only a missing folder of a ``prunable`` entry, with
 no link on the way, is no doubt; a folder this run removed is no longer asked for. An entry that
-names no worktree at all refuses too: nobody can tell where it is. An inner worktree that no entry
-names is not seen here, nor one moved there by hand (git lists its old path, prunable) or made with
-``--separate-git-dir`` (git lists the store): ``probe`` must answer ``clean`` False when one lies
-inside, ignored folders included.
+names no worktree at all refuses too: nobody can tell where it is. The list cannot tell of an inner
+worktree or repository that no entry names, that was moved there by hand (git lists its old path,
+prunable) or made with ``--separate-git-dir`` (git lists the store). So the disk is asked last: the
+folder is walked once, ignored folders too and no link followed, and any ``.git`` in it but its own
+``.git`` file refuses, as does a folder that cannot be listed (one that Windows cannot name too:
+a last dot or space) or a walk above its fixed limits.
+A store without a ``.git`` entry (a bare repository) is not seen.
 Each ``remove`` entry must hold: branch not protected and well formed; worktree directly under
 the ``worktrees`` folder (absolute, by the planner's root rule; spelled exactly as given here) and
 named exactly as the lane; on main by the plan's own proof; and, one at a time just before its
 removal: an existing directory with no link or reparse point in any path component; the probe says
 clean, not running, same branch and head; then a second probe and the folder's identity (device and
-file number) both read as before. Any doubt keeps the worktree and records why.
+file number) both read as before; then the walk, and the identity once more. Any doubt keeps the
+worktree and records why.
 
 The outcome of a removal is what is on the disk, not what ``remove`` answered (``git branch -d``
 refuses a cherry-picked branch after its folder is gone): folder gone is ``removed`` and the
@@ -53,6 +58,7 @@ from __future__ import annotations
 import itertools
 import os
 import stat
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NamedTuple, cast
@@ -70,6 +76,11 @@ _INSIDE = "another entry's worktree is inside it"  # git would delete both, exit
 _NOT_PLAIN = "another entry's worktree is not a plain absolute path"
 _LOST = "another entry's worktree path cannot be followed"
 _GONE = f"{_LOST}: a folder on it is not there"
+_ENTRIES = 200_000  # a lane folder with more entries is not walked to its end, and stays
+_SECONDS = 20
+_SLOW = f"worktree not searched to its end: too slow (over {_SECONDS} s)"
+_JUNCTION = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT, which ``stat`` names on Windows only
+_clock = time.monotonic
 _OWNED = (("lane", _leaf), ("worktree", _leaf), ("branch", _branch))  # one target, one entry
 
 
@@ -106,6 +117,10 @@ def _shas(value: object) -> list[str] | None:
 def _is_link(st: os.stat_result) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(
         getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _junction(st: os.stat_result) -> bool:
+    return getattr(st, "st_reparse_tag", 0) == _JUNCTION
 
 
 def _linked(path: Path) -> str | None:
@@ -160,6 +175,8 @@ def _final(folder: tuple[int, int], other: str) -> str | None:
     """As ``_holds_it``, asked of the folder that opening ``other`` leads to and of its parents."""
     final = Path(os.path.realpath(other, strict=True))
     opened = os.stat(other)
+    if not stat.S_ISDIR(opened.st_mode):
+        return f"{_LOST}: it is not a folder"
     for part in itertools.chain((final,), final.parents):  # one at a time: a long path has many
         st = os.lstat(part)
         if not st.st_ino or (part is final and not os.path.samestat(st, opened)):
@@ -213,6 +230,38 @@ def _held(job: _Job, folder: tuple[int, int], named: list[_Named]) -> str | None
             continue
         if why := _holds_it(folder, other):
             return why
+    return None
+
+
+def _walk(root: Path) -> str | None:
+    """Why another worktree or repository may live below ``root``, asked of the disk, else None."""
+    start, count, waiting, at = _clock(), 0, [str(root)], str(root)
+    below = len(at) + 1  # cut by hand: ``relpath`` raises on a device name such as ``nul``
+    try:
+        while waiting:
+            at = waiting.pop()
+            with os.scandir(at) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > _ENTRIES:
+                        return f"worktree not searched to its end: too many entries (over {_ENTRIES})"
+                    if _clock() - start > _SECONDS:
+                        return _SLOW
+                    st = entry.stat(follow_symlinks=False)
+                    if entry.name.casefold() == ".git" and not (
+                            at == str(root) and entry.name == ".git" and stat.S_ISREG(st.st_mode)):
+                        return f"another worktree inside: {entry.path[below:]!r:.200}"
+                    if not stat.S_ISDIR(st.st_mode) or _junction(st):
+                        continue  # a file, or a link: what is behind it is not inside
+                    # a cloud folder or the like: its listing may not tell all; and Windows drops a
+                    # last dot or space, so the listing would be that of another folder
+                    if _is_link(st) or entry.name.endswith((".", " ")):
+                        return f"worktree cannot be listed: {entry.path[below:]!r:.200}"
+                    waiting.append(entry.path)
+            if _clock() - start > _SECONDS:  # an empty folder can be slow too
+                return _SLOW
+    except (OSError, ValueError) as exc:
+        return f"worktree cannot be listed: {type(exc).__name__} at {at[below:] or '.'!r:.200}"
     return None
 
 
@@ -304,6 +353,10 @@ def _one(job: _Job, named: list[_Named], taken_over: Callable[[str], object],
             return Outcome("refused", why)
         if _identity(job.path) != folder:
             return Outcome("refused", "another folder is there now than before the probe")
+    if why := _walk(job.path):  # the last look: the disk itself, not what git lists
+        return Outcome("refused", why)
+    if _identity(job.path) != folder:  # the walk takes time as well
+        return Outcome("refused", "another folder is there now than before the probe")
     branch = "unclear"
     try:
         done = remove(job.worktree, job.branch)

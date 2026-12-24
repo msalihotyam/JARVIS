@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import tracemalloc
@@ -591,18 +592,21 @@ class ActCleanTests(unittest.TestCase):
             self.assertEqual(self.act([self.lane("L1"), entry]).outcomes["L1"], self.NOT_PLAIN)
         self.assertEqual(self.log, [])
 
+    def git(self, repo: Path, *args: str) -> str:
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}  # no signing, no hooks of this PC
+        return subprocess.run(
+            ("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=",
+             "-c", "commit.gpgsign=false", *args),
+            cwd=repo, env=env, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+
     def test_paths_as_git_prints_them_are_understood(self) -> None:
         """``git worktree list --porcelain`` of a real repository: main, two lanes, one inside another folder."""
         repo = Path(os.path.realpath(self.tmp)) / "repo"
         base = repo / ".claude" / "worktrees"
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}  # no signing, no hooks of this PC
 
         def git(*args: str) -> str:
-            return subprocess.run(
-                ("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=",
-                 "-c", "commit.gpgsign=false", *args),
-                cwd=repo, env=env, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+            return self.git(repo, *args)
         repo.mkdir()
         git("init", "-q")
         git("commit", "-q", "--allow-empty", "-m", "c")
@@ -998,6 +1002,183 @@ class ActCleanTests(unittest.TestCase):
                 self.assertKept(self.lane(worktree=os.path.join(parent, "L1")), "refused", "not <worktrees>")
                 self.assertTrue((self.base / "L1").is_dir())
         self.assertEqual(self.act([self.lane()]).outcomes["L1"].action, "removed")
+
+    def inside(self, *parts: str, text: str | None = "gitdir: x") -> dict[str, Any]:
+        """The entry of L1 with its own ``.git`` file and one more file (folder when ``text`` is None) below."""
+        entry, at = self.lane("L1"), self.base.joinpath("L1", *parts)
+        (self.base / "L1" / ".git").write_text("gitdir: own", encoding="utf-8")
+        at.parent.mkdir(parents=True, exist_ok=True)
+        if text is None:
+            at.mkdir()
+        else:
+            at.write_text(text, encoding="utf-8")
+        return entry
+
+    def swept(self, worktree: str, branch: str) -> Any:
+        """A remove that deletes the whole tree, as git does with ignored files."""
+        self.log.append(("remove", f"{Path(worktree).name} {branch}"))
+        shutil.rmtree(worktree)
+        return True
+
+    def sweep(self, entry: dict[str, Any]) -> m.Outcome:
+        self.log.clear()
+        return m.act([entry], lambda _g: True, self.probe, self.swept, worktrees=str(self.base)).outcomes["L1"]
+
+    def assertInside(self, entry: dict[str, Any], reason: str) -> None:
+        out = self.sweep(entry)
+        self.assertEqual(out.action, "refused", out.reason)
+        self.assertIn(reason, out.reason)
+        self.assertEqual(self.log, [("probe", "L1")] * 2)  # both looks were fine: only the walk refuses
+        self.assertTrue((self.base / "L1").is_dir())
+
+    def test_neg_a_git_file_below_the_lane_folder_refuses(self) -> None:
+        for parts in (("N1", ".git"), ("a", "b", "c", "N1", ".git"), ("N2", ".GIT"), ("N3", ".Git")):
+            with self.subTest(parts=parts):
+                entry = self.inside(*parts)
+                self.assertInside(entry, f"another worktree inside: {os.path.join(*parts)!r}")
+                (self.base / "L1").joinpath(*parts).unlink()
+
+    def test_neg_a_git_folder_in_an_ignored_folder_refuses(self) -> None:
+        for parts in ((".claude", "worktrees", "N1", ".git"), ("build", ".GIT")):
+            with self.subTest(parts=parts):
+                entry = self.inside(*parts, text=None)
+                (self.base / "L1" / ".gitignore").write_text("build/\n.claude/\n", encoding="utf-8")
+                self.assertInside(entry, "another worktree inside: ")
+                (self.base / "L1").joinpath(*parts).rmdir()
+
+    def test_neg_a_git_folder_or_link_as_the_lanes_own_refuses(self) -> None:
+        entry = self.lane("L1")  # only a plain .git file is a worktree of somebody else's store
+        (self.base / "L1" / ".git").mkdir()
+        self.assertInside(entry, "another worktree inside: '.git'")
+        (self.base / "L1" / ".git").rmdir()
+        (self.tmp / "away").mkdir()
+        (self.base / "L1" / ".GIT").write_text("gitdir: x", encoding="utf-8")  # git writes its own as .git
+        self.assertInside(entry, "another worktree inside: '.GIT'")
+        (self.base / "L1" / ".GIT").unlink()
+        self.link(self.tmp / "away", str(self.base / "L1" / ".git"))
+        self.assertInside(entry, "another worktree inside: '.git'")
+
+    def test_neg_a_worktree_moved_by_hand_below_the_lane_refuses(self) -> None:
+        """Real git: the moved worktree is listed at its old path, prunable, so its entry is no doubt."""
+        repo = Path(os.path.realpath(self.tmp)) / "repo"
+        self.base, old = repo / ".claude" / "worktrees", repo.parent / "review" / "N1"
+        repo.mkdir()
+        self.git(repo, "init", "-q")
+        self.git(repo, "commit", "-q", "--allow-empty", "-m", "c")
+        self.git(repo, "worktree", "add", "-q", "-b", "worktree-L1", str(self.base / "L1"))
+        self.git(repo, "worktree", "add", "-q", "-b", "worktree-N1", str(old))
+        (old / "unsaved.txt").write_text("work", encoding="utf-8")
+        new = self.base / "L1" / "scratch" / "N1"
+        new.parent.mkdir()
+        old.rename(new)
+        listed = self.git(repo, "worktree", "list", "--porcelain").split("\n\n")
+        self.assertEqual([("prunable" in block) for block in listed if "/N1\n" in block], [True], listed)
+        entry = {**self.inner(old), "prunable": True}
+        res = m.act([self.lane("L1"), entry], lambda _g: True, self.probe, self.swept, worktrees=str(self.base))
+        self.assertEqual(res.outcomes["L1"].action, "refused", res.outcomes)
+        self.assertIn("another worktree inside", res.outcomes["L1"].reason)
+        self.assertEqual((new / "unsaved.txt").read_text(encoding="utf-8"), "work")
+
+    def test_neg_an_unlistable_folder_refuses(self) -> None:
+        entry, real = self.inside("a", "b", "x.txt"), os.scandir
+        for at in (self.base / "L1", self.base / "L1" / "a" / "b"):
+            for error in (PermissionError, FileNotFoundError, OSError):
+                def scandir(path: Any, at: Path = at, error: type[OSError] = error) -> Any:
+                    if Path(path) == at:
+                        raise error("no")
+                    return real(path)
+                with self.subTest(at=at.name, error=error.__name__), mock.patch.object(os, "scandir", scandir):
+                    self.assertInside(entry, f"cannot be listed: {error.__name__}")
+
+    def test_neg_a_reparse_folder_that_is_no_link_refuses(self) -> None:
+        entry = self.inside("cloud", "x.txt")
+        real = m._is_link
+        with mock.patch.object(m, "_is_link", lambda st: not st.st_ino or real(st)):  # a listing has no number
+            self.assertInside(entry, "cannot be listed: 'cloud'")
+
+    @unittest.skipUnless(os.name == "nt", "Windows drops a last dot or space and has device names")
+    def test_neg_a_folder_windows_cannot_name_refuses(self) -> None:
+        entry = self.inside("foo", "x.txt")  # what a listing of "foo." or "foo " would really show
+        for name, reason in (("foo.", "cannot be listed: 'foo.'"), ("foo ", "cannot be listed: 'foo '"),
+                             ("nul", "Error at 'nul'")):
+            with self.subTest(name=name):
+                raw = f"\\\\?\\{os.path.realpath(self.base / 'L1')}\\{name}"
+                os.makedirs(raw + "\\N1\\.git")
+                try:
+                    self.assertInside(entry, reason)
+                finally:
+                    for part in ("\\N1\\.git", "\\N1", ""):
+                        if os.path.isdir(raw + part):
+                            os.rmdir(raw + part)
+
+    def test_neg_a_junction_is_not_followed(self) -> None:
+        away = self.tmp / "away"
+        (away / "N1" / ".git").mkdir(parents=True)
+        entry, seen, real = self.inside("x.txt"), list[str](), os.scandir
+        self.link(away, str(self.base / "L1" / "out"))
+        self.link(self.base / "L1", str(self.base / "L1" / "loop"))
+
+        def scandir(path: Any) -> Any:
+            seen.append(str(path))
+            return real(path)
+        self.stays.add("L1")
+        with mock.patch.object(os, "scandir", scandir):
+            self.act([entry])
+        self.assertEqual(seen, [str(self.base / "L1")])  # neither link was opened
+        self.assertIn(("remove", "L1 worktree-L1"), self.log)  # and what is behind them is not inside
+
+    def test_neg_a_lane_folder_above_the_entry_limit_refuses(self) -> None:
+        self.assertEqual((m._ENTRIES, m._SECONDS), (200_000, 20))
+        entry = self.inside("a", "x.txt")  # .git, a, a/x.txt
+        with mock.patch.object(m, "_ENTRIES", 2):
+            self.assertInside(entry, "too many entries")
+        with mock.patch.object(m, "_ENTRIES", 3):
+            self.assertEqual(self.sweep(entry).action, "removed")
+
+    def test_neg_a_walk_above_the_time_limit_refuses(self) -> None:
+        entry = self.inside("a", "x.txt")
+        for late in range(1, 6):  # whichever look at the clock is the late one
+            with self.subTest(late=late):
+                ticks = iter([100.0] * late + [120.1] * 50)
+                with mock.patch.object(m, "_clock", lambda ticks=ticks: next(ticks)):
+                    self.assertInside(entry, "too slow")
+        ticks = iter([100.0] + [120.0] * 50)
+        with mock.patch.object(m, "_clock", lambda: next(ticks)):
+            self.assertEqual(self.sweep(entry).action, "removed")
+
+    def test_neg_folder_replaced_during_the_walk_refused(self) -> None:
+        entry, real = self.lane("L1"), os.scandir
+
+        def scandir(path: Any) -> Any:
+            found = real(path)
+            if not (self.base / "old").exists():
+                found.close()
+                (self.base / "L1").rename(self.base / "old")
+                (self.base / "L1").mkdir()
+                return real(self.base / "old")
+            return found
+        with mock.patch.object(os, "scandir", scandir):
+            self.assertInside(entry, "another folder is there now than before the probe")
+
+    def test_an_ordinary_lane_folder_is_removed(self) -> None:
+        entry = self.inside("jarvis", "sub", "x.py")
+        for name in (".gitignore", ".gitattributes", "x.git", "git", ".git.txt"):
+            (self.base / "L1" / "jarvis" / name).write_text("x", encoding="utf-8")
+        (self.base / "L1" / ".github").mkdir()
+        self.assertEqual(self.sweep(entry).action, "removed")
+        self.assertFalse((self.base / "L1").exists())
+
+    def test_neg_a_file_at_another_entrys_path_refuses(self) -> None:
+        other = self.tmp / "o" / "N1"
+        other.parent.mkdir()
+        other.write_text("not a folder", encoding="utf-8")
+        for over in ({}, {"prunable": True}, {"prunable": False}):
+            for turn in (1, -1):
+                with self.subTest(over=over, turn=turn):
+                    res = self.act([self.lane("L1"), {**self.inner(other), **over}][::turn])
+                    self.assertEqual(res.outcomes["L1"], m.Outcome(
+                        "refused", self.LOST.reason + ": it is not a folder"))
+        self.assertEqual(self.log, [])
 
     def test_module_is_not_wired(self) -> None:
         root = Path(m.__file__).resolve().parents[1]
