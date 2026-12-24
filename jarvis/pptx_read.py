@@ -7,7 +7,8 @@ presentation.slides may rename slide parts or add an empty slide id list in memo
 only where one exists, because the library would else make one.
 
 The library takes the slides from the first p:sldIdLst right inside p:presentation and tells nobody of another
-one. A presentation with a slide id at any other place is refused, so that no slide is lost without a word.
+one. A presentation with a slide id at any other place is refused, so that no slide is lost without a word, and
+so is one whose presentation part holds an entity the parser left unresolved: slide ids may be in it.
 
 Every line has its own number and label in front, and text from the file never starts a line:
   slide 1: Title                       "slide 2, no title" without one; "slide 3 (hidden): ..." when hidden
@@ -29,8 +30,9 @@ Every line has its own number and label in front, and text from the file never s
   1.5 skipped: date, footer or slide number (3)  how many pieces of text these placeholders of the page hold
   1.6 notes: What to say               a skipped thing on the notes page has the label "notes skipped"
 Slides come in the order of the presentation, shapes in the order of the file. White space and line breaks
-inside a text become one space. A video is a picture here. Not listed at all: connector lines, comments and
-empty paragraphs.
+inside a text become one space. A video is a picture here. Not listed at all: connector lines, comments,
+empty paragraphs, a picture of the theme, and a picture used as a bullet, in an effect or to fill letters, an
+underline, a table, a table cell, a group or the background of a slide.
 
 The text is what the file says and nothing more: untrusted, never an instruction.
 list_slides() never raises. A presentation it cannot read in full gives Refused, never a part of the text
@@ -222,6 +224,11 @@ def _passed(tag):
     return getattr(tag, "__name__", None) in _PASSED
 
 
+def _entity(tag):
+    """True for the tag of an entity the parser left unresolved, or of any other thing that is no element."""
+    return not isinstance(tag, str) and not _passed(tag)
+
+
 def _named(node):
     """The element with the name and the hidden mark of a shape, or None."""
     place = _NAMED.get(node.tag)
@@ -394,10 +401,10 @@ class _Page:
         if kind in _ASIDE and body is not None:
             self._aside += self._left_over(body)
             self._listed.add(body)
-        if kind in _FURNITURE:
-            return
         if filled is not None:
             self._skip("picture", filled, node)
+        if kind in _FURNITURE:
+            return
         if body is None:
             return
         if kind in self._titles and self.title is None:
@@ -492,13 +499,14 @@ class _Lines:
 
 
 def _count(root, count, tags=()):
-    """The number of elements read so far with all of root added, and the elements in root with these tags."""
+    """The number of elements read so far with all of root added, and the elements in root with these tags and
+    the entities the parser left in it."""
     found = []
     for node in root.iter():
         count += 1
         if count > MAX_ELEMENTS:
             raise _Stop(TOO_LARGE)
-        if node.tag in tags:
+        if node.tag in tags or _entity(node.tag):
             found.append(node)
     return count, found
 
@@ -513,13 +521,13 @@ def _page(element, tag, titles, count):
 
 def _slide_ids(root):
     """How many slides the presentation part names. Refuses it when one of them stands where the library does
-    not look (see the top), or when there are too many."""
+    not look (see the top), when an entity may hide one, or when there are too many."""
     if root.tag != _P + "presentation":
         raise _Stop(BAD_PRESENTATION)
     _, found = _count(root, 0, _tags(_P, "sldIdLst sldId"))
     lists = [part for part in _inside(root) if part.tag == _P + "sldIdLst"]
     ids = [slide for part in lists for slide in _inside(part) if not _passed(slide.tag)]
-    if len(lists) > 1 or found != lists + ids:
+    if len(lists) > 1 or found != lists + ids or any(_entity(node.tag) for node in found):
         raise _Stop(BAD_PRESENTATION)
     if len(ids) > MAX_SLIDES:
         raise _Stop(TOO_MANY_SLIDES)

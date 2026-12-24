@@ -303,6 +303,42 @@ class RefusedTests(Base):
                 whole = SimpleNamespace(element=presentation(inner), slides=[Slide(title("T"))] * given)
                 self.refused(whole, "bad_input:presentation")
 
+    def test_entity_anywhere_in_the_presentation_part_refused(self):
+        """What an entity the parser left stands for is unknown: a slide id or a whole list may be in it. The mark
+        <x/> says where it stands, given is what the library finds beside it."""
+
+        def Entity():
+            """Like the function of the XML library that is the tag of an entity."""
+
+        cases = {
+            "instead of the list": ("<x/>", 0),
+            "before the list": ("<x/>" + ids(1), 1),
+            "behind the list": (ids(1) + "<x/>", 1),
+            "beside an empty list": (ids(0) + "<x/>", 0),
+            "in the list": ("<p:sldIdLst><p:sldId/><x/></p:sldIdLst>", 1),
+            "in the list and counted as a slide": ("<p:sldIdLst><p:sldId/><x/></p:sldIdLst>", 2),
+            "in a slide id": ("<p:sldIdLst><p:sldId><x/></p:sldId></p:sldIdLst>", 1),
+            "in the list of masters": ("<p:sldMasterIdLst><x/></p:sldMasterIdLst>" + ids(1), 1),
+            "in an extension": (ids(1) + "<p:extLst><p:ext><x/></p:ext></p:extLst>", 1),
+            "in an alternative": ("<mc:AlternateContent><mc:Choice><x/></mc:Choice></mc:AlternateContent>", 0),
+        }
+        for name, (inner, given) in cases.items():
+            for odd in (Entity, None, 7, b"Comment"):
+                with self.subTest(name=name, odd=odd):
+                    root = presentation(inner)
+                    root.find(".//x").tag = odd
+                    whole = SimpleNamespace(element=root, slides=[Slide(title("T"))] * given)
+                    self.refused(whole, "bad_input:presentation")
+
+    def test_comment_anywhere_in_the_presentation_part_is_no_entity(self):
+        for made in (ET.Comment, ET.ProcessingInstruction):
+            root = presentation(ids(1) + "<p:extLst><p:ext/></p:extLst>")
+            for node in list(root.iter()):
+                node.append(made("c"))
+            with self.subTest(made=made.__name__):
+                listed = list_slides(SimpleNamespace(element=root, slides=[Slide(title("T"))]))
+                self.assertEqual(listed, Listed(1, "slide 1: T"))
+
     def test_slides_that_do_not_match_the_ids_refused(self):
         for named, given in ((0, 1), (1, 0), (2, 1), (1, 2)):
             with self.subTest(named=named, given=given):
@@ -416,6 +452,48 @@ class SkippedTests(Base):
     def test_picture_fill_named_and_text_kept(self):
         lines = self.lines(Slide(shape(para("over"), fill="<a:blipFill/>")))
         self.assertEqual(lines[1:], ['1.1 skipped: picture "Shape"', "1.2 text: over"])
+
+    def test_picture_fill_of_a_furniture_placeholder_named(self):
+        picture_line = 'skipped: picture "Shape"'
+        for kind in ("dt", "ftr", "sldNum", "hdr", "sldImg"):
+            left = ASIDE if kind in ("dt", "ftr", "sldNum") else LEFT
+            filled = shape(para("7"), place=kind, fill="<a:blipFill/>")
+            with self.subTest(kind=kind, on="slide"):
+                self.assertEqual(self.lines(Slide(filled))[1:], [f"1.1 {picture_line}", f"1.2 {left} (1)"])
+            with self.subTest(kind=kind, on="notes"):
+                lines = self.lines(Slide(notes=[filled]))
+                self.assertEqual(lines[1:], [f"1.1 notes {picture_line}", f"1.2 notes {left} (1)"])
+            with self.subTest(kind=kind, on="no text"):
+                bare = shape(place=kind, fill="<a:blipFill/>")
+                self.assertEqual(self.lines(Slide(bare))[1:], [f"1.1 {picture_line}"])
+            with self.subTest(kind=kind, on="another fill"):
+                plain = shape(para("7"), place=kind, fill="<a:solidFill/>")
+                self.assertEqual(self.lines(Slide(plain))[1:], [f"1.1 {left} (1)"])
+
+    def test_picture_fills_the_docstring_leaves_out_lose_no_text(self):
+        """The limit the top of the module states: these get no line, and the text beside them stays."""
+        blip = "<a:blipFill/>"
+        letters = f"<a:p><a:pPr><a:buBlip/></a:pPr><a:r><a:rPr>{blip}</a:rPr><a:t>a</a:t></a:r></a:p>"
+        grid = table([cell(para("a"))])
+        effect = f"<a:effectLst><a:fillOverlay>{blip}</a:fillOverlay></a:effectLst>"
+        pages = {
+            "background": Slide(shape(para("a"))),
+            "letters and bullet": Slide(shape(letters)),
+            "underline": Slide(shape(letters.replace(blip, f"<a:uFill>{blip}</a:uFill>"))),
+            "effect": Slide(shape(para("a"), fill=effect)),
+            "group": Slide(group(shape(para("a"))).replace("<p:grpSpPr/>", f"<p:grpSpPr>{blip}</p:grpSpPr>")),
+            "table": Slide(grid.replace("<a:tableStyleId>", f"{blip}<a:tableStyleId>")),
+            "table cell": Slide(grid.replace("<a:tcPr/>", f"<a:tcPr>{blip}</a:tcPr>")),
+        }
+        back = parse(f"<p:bg {SPACES}><p:bgPr>{blip}</p:bgPr></p:bg>")
+        pages["background"].element.find(f"{{{P}}}cSld").insert(0, back)
+        for name, slide in pages.items():
+            with self.subTest(name=name):
+                self.assertIsNotNone(slide.element.find(f".//{{{A}}}blipFill"))
+                text = ["1.1 table, 1 rows", "1.1 row 1: a"] if "table" in name else ["1.1 text: a"]
+                self.assertEqual(self.lines(slide)[1:], text)
+        limit = "a bullet, in an effect or to fill letters, an underline, a table, a table cell, a group or the background"
+        self.assertIn(limit, " ".join(pptx_read.__doc__.split()))
 
     def test_equation_in_a_text_named_as_skipped(self):
         lines = self.lines(Slide(shape("<a:p><a:r><a:t>x is </a:t></a:r><mc:AlternateContent/></a:p>")))
