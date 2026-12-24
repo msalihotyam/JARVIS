@@ -111,6 +111,10 @@ _FAILED_TEST = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([\w.]+)\)", re.MULTILINE)
 _DURATION = re.compile(r"^\s*(\d+\.\d+)s\s+(\S.*)$", re.MULTILINE)
 _SEEN = re.compile(r"\b(\w+) \((tests\.[\w.]+)\)")
 _SKIPPED = re.compile(r" \.\.\. skipped (.*)$", re.MULTILINE)
+#: PK3CI1: a skip of a class or module hook, or of a whole module at import (unittest.loader.ModuleSkipped): it
+#: names no test. unittest writes the name and the outcome together, so a docstring that names a hook is none.
+_HOOK_SKIPPED = re.compile(r"\b(?:(?:setUp|tearDown)(?:Class|Module) \(([\w.<>]+)\)"
+                           r"|[\w.]+ \((unittest\.loader\.ModuleSkipped\.[\w.]+)\)) \.\.\. skipped ")
 
 #: V2.1 C-5: the only skips CI's aggregate accepts, test id -> the reason it must skip with
 #: (a skipped schema-10 rollback proof must never pass as green). Any other skip fails it.
@@ -614,11 +618,12 @@ class Result:
 
 def _skips(output: str) -> list[list[str]]:
     """[test id, reason] for every ``... skipped 'reason'`` line of a -v run; the id is the last
-    one named before it (a test with a docstring prints it on the line before); a skip raised in
-    setUpClass is its class's. XFAIL1FIX: only for a run without a record (_read_record); an expected
-    failure or an unexpected success is then counted but not named, and _gate_skips refuses that."""
-    seen = [(m.start(), m.group(2)) for m in _SEEN.finditer(output)
-            if m.group(1) == "setUpClass" or m.group(2).endswith("." + m.group(1))]
+    one named before it (a test with a docstring prints it on the line before); PK3CI1: a skip raised in
+    a class or module hook, or at import, is that class's or module's, as in the record. XFAIL1FIX: only
+    for a run without a record (_read_record); an expected failure or an unexpected success is then
+    counted but not named, and _gate_skips refuses that."""
+    seen = [(m.start(), m.group(2)) for m in _SEEN.finditer(output) if m.group(2).endswith("." + m.group(1))]
+    seen = sorted(seen + [(m.start(), m.group(1) or m.group(2)) for m in _HOOK_SKIPPED.finditer(output)])
     skips = []
     for match in _SKIPPED.finditer(output):
         named = [test for at, test in seen if at < match.start()]
@@ -1505,12 +1510,18 @@ def _write_report(path: Path, shard, units, results, wall, green, rule_d, discov
 
 def _gate_skips(shard: str, report: dict) -> list[str]:
     """V2.1 C-5: print every skip with its reason; a problem for each one not on ALLOWED_SKIPS
-    (same id and reason), and when the skips cannot all be named."""
+    (same id and reason), and when the skips cannot all be named. PK3CI1: an entry that is no
+    [id, reason] list is a named problem too, never an exception."""
     skips = report.get("skips")
     problems = []
     if not isinstance(skips, list) or len(skips) != report["skipped"]:
         problems.append(f"{shard}: {report['skipped']} skipped, but {len(skips) if isinstance(skips, list) else 'none'} named")
-    for test, reason in skips if isinstance(skips, list) else []:
+    for entry in skips if isinstance(skips, list) else []:
+        if type(entry) is not list or len(entry) != 2:  # a two-key object would unpack into its keys
+            print(f"  skipped (NOT ALLOWED): malformed entry {ascii(entry)[:200]}")
+            problems.append(f"{shard}: malformed skip entry {ascii(entry)[:200]}, not [id, reason]")
+            continue
+        test, reason = entry
         # A shard report is JSON: a null reason equals what .get() gives for an unlisted id, so both must be text.
         allowed = type(test) is str and type(reason) is str and ALLOWED_SKIPS.get(test) == reason
         print(f"  skipped{'' if allowed else ' (NOT ALLOWED)'}: {test}: {reason}")

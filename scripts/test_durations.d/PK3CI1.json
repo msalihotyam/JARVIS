@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_ci_skips.MissingOpenpyxlTests": 4.0, "tests.test_ci_skips.RuleDTests": 0.1, "tests.test_test_parallel.CiPinsTest": 0.1}}

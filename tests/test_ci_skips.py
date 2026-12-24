@@ -175,6 +175,48 @@ class MissingOpenpyxlTests(unittest.TestCase):
                     self.assertEqual(self.gate((test, reason)),
                                      [f"ci: {test} skipped ({reason}) and is not on the allowed-skip list"])
 
+    def malformed(self, entry) -> None:
+        """One bad entry between two allowed ones: one named problem, and the entry after it is still read."""
+        allowed = list(next(iter(tp.ALLOWED_SKIPS.items())))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            problems = tp._gate_skips("ci", {"skipped": 3, "skips": [allowed, entry, allowed]})
+        self.assertEqual(problems, [f"ci: malformed skip entry {ascii(entry)[:200]}, not [id, reason]"])
+        self.assertEqual(out.getvalue().count("  skipped"), 3)
+        self.assertEqual(out.getvalue().count(f"  skipped (NOT ALLOWED): malformed entry {ascii(entry)[:200]}\n"), 1)
+
+    def test_two_key_object_skip_refused(self) -> None:
+        """PK3CI1: a two-key object unpacks into its keys, so an allowed id and reason as keys passed."""
+        for test, reason in tp.ALLOWED_SKIPS.items():
+            for entry in ({test: 1, reason: 2}, {"test": test, "reason": reason}):
+                with self.subTest(entry):
+                    self.malformed(entry)
+
+    def test_malformed_skip_named_not_raised(self) -> None:
+        test, reason = next(iter(tp.ALLOWED_SKIPS.items()))
+        for entry in (None, 1, 1.5, True, "", "ab", test, [], [test], [test, reason, ""], [[test, reason]], {},
+                      {test: reason}, {test: 1, reason: 2, "x": 3}, "\ud800", "x" * 5000):
+            with self.subTest(ascii(entry)[:60]):
+                self.malformed(entry)
+
+    def test_class_and_module_skip_not_credited(self) -> None:
+        """PK3CI1: output without a record; the skip after a passed test is never that test's."""
+        before = "test_a (tests.test_m.Other.test_a) ... ok\n"
+        after = "test_b (tests.test_m.Other.test_b) ... skipped 'own'\n"
+        loader = "unittest.loader.ModuleSkipped.tests.test_m"
+        for line, name in (("setUpClass (tests.test_m.Gated)", "tests.test_m.Gated"),
+                           ("tearDownClass (tests.test_m.Gated)", "tests.test_m.Gated"),
+                           ("setUpClass (tests.test_m.make.<locals>.Gated)", "tests.test_m.make.<locals>.Gated"),
+                           ("setUpModule (tests.test_m)", "tests.test_m"),
+                           ("tearDownModule (tests.test_m)", "tests.test_m"),
+                           (f"tests.test_m ({loader})", loader)):
+            with self.subTest(line):
+                self.assertEqual(tp._skips(f"{before}{line} ... skipped 'no'\n{after}"),
+                                 [[name, "no"], ["tests.test_m.Other.test_b", "own"]])
+        for doc in ("Uses setUpClass (tests.test_m.Gated) first", "setUpModule (tests.test_m)."):  # words, no hook
+            with self.subTest(doc):
+                self.assertEqual(tp._skips(f"test_a (tests.test_m.Other.test_a)\n{doc} ... skipped 'no'\n"),
+                                 [["tests.test_m.Other.test_a", "no"]])
+
 
 #: The tests of a child module: the outcome is what ``{mark}`` and ``{body}`` make of each.
 XF_MODULE = """
@@ -452,6 +494,16 @@ class RuleDTests(unittest.TestCase):
             for broken in ((self.unit("test_a"), other), (other, self.unit("test_a")), (other,)):
                 with self.subTest(case, units=len(broken), first=broken[0] is other):
                     self.assertEqual(self.report(*broken), (False, 0, 0))
+
+    def test_offsetting_unit_counts_refused(self) -> None:
+        """PK3CI1: names and counts must agree in each unit; one name too many here hides none missing there."""
+        short = self.unit("test_a", count=2)
+        one = self.unit("test_b")
+        extra = tp.Result(None, one.command, 1, "FAIL: test_a (tests.test_slow.T.test_a)\n" + one.output, 0.1)
+        self.assertEqual([(len(u.failed), u.failures + u.errors) for u in (short, extra)], [(1, 2), (2, 1)])
+        for broken in ((short, extra), (extra, short), (short,), (extra,)):
+            with self.subTest([len(u.failed) for u in broken]):
+                self.assertEqual(self.report(*broken), (False, 0, 0))
 
     def test_neg_a_listed_failure_is_not_excused_without_a_summary_every_test_or_a_rerun(self) -> None:
         for flag in ("parsed", "accounted"):

@@ -582,6 +582,7 @@ class CiPinsTest(unittest.TestCase):
 
     PINS = ["PySide6==6.11.2", "openpyxl==3.1.5", "et_xmlfile==2.0.0"]
     INSTALL = "run: python -m pip install -r build/ci-pins.txt"
+    SETUP = "- uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
     INSTALL_STEP = "      - name: Install PySide6, openpyxl and et_xmlfile"
     #: job -> its keys, its `if:` lines, its checkout depth, its shell and the two lines that write the pins.
     PWSH = ("pwsh", "New-Item -ItemType Directory -Force build | Out-Null",  # Set-Content writes one item per line
@@ -653,6 +654,23 @@ class CiPinsTest(unittest.TestCase):
         self.assertEqual([line.strip() for line in lines if "ci-pins" in line.lower()],
                          [write, "cache-dependency-path: build/ci-pins.txt", self.INSTALL])
         self.assertEqual(self.pip_lines(job), ["cache: pip", self.INSTALL])
+        # PK3CI1: a second setup-python after the install would run the tests on a Python without the pins
+        self.assertEqual([line.strip() for line in lines if "setup-python" in line.lower()], [self.SETUP])
+
+    def test_second_setup_python_refused(self):
+        jobs = self.jobs()
+        for name in self.JOBS:
+            self.check_job(name, jobs[name])
+            run = f"        {self.INSTALL}\n"
+            for step in (f"      {self.SETUP}\n", f'      {self.SETUP}\n        with:\n          python-version: "3.12"\n',
+                         "      - uses: actions/setup-python@v5\n", '      - uses: "actions/setup-python@v5"\n',
+                         "      - name: again\n        uses: Actions/Setup-Python@v5\n",
+                         "      - {uses: actions/setup-python@v5}\n"):
+                for changed in (jobs[name].replace(run, run + step), jobs[name].rstrip("\n") + "\n" + step):
+                    with self.subTest(name, step=step, at_end=changed.endswith(step)):
+                        self.assertEqual(changed.count(step), jobs[name].count(step) + 1)
+                        with self.assertRaises(AssertionError):
+                            self.check_job(name, changed)
 
     def test_neg_any_change_to_the_pins_or_their_install_is_seen(self):
         pin_step = "      - name: Pin the dependencies\n"
