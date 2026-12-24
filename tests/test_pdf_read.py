@@ -750,6 +750,63 @@ class SilentLossTests(unittest.TestCase):
         data = pdf(b"/X Do", b"/X Do", resources=name, extra=[form(show(b"DEEP"))])
         self.assertEqual(read_pdf(data).pages, ("DEEP", "DEEP"))
 
+    def test_same_form_on_pages_with_other_resources(self):
+        """What a form finds on one page says nothing about the next, whichever page comes first."""
+        font = b"/Resources<</Font<</F1 3 0 R>>>>"
+        said = b"BT /F1 9 Tf 72 700 Td (DEEP) Tj ET"
+        cmap = stream(b"1 beginbfchar <44> <" + b"0042" * 200 + b"> endbfchar")
+        grows = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 9 0 R>>"
+        glyphs = b"<</Type/Font/Subtype/Type3/FontBBox[0 0 9 9]/FontMatrix[1 0 0 1 0 0]/FirstChar 97/LastChar 97" \
+                 b"/Widths[9]/Encoding<</Differences[97/a]>>/CharProcs<</a 10 0 R>>>>"
+        tile = stream(b"/Y Do", b"/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 9 9]/XStep 9/YStep 9")
+        # name: the form, what one page has, what the other has, the reason to refuse it, objects from 9 on
+        for name, drawn, good, bad, reason, extra in (
+            ("Tf", form(said, b"/Resources<<>>"), b"/Font<</F1 3 0 R>>", b"/Font<</F1 10 0 R>>", "too_complex",
+             (cmap, grows)),
+            ("gs", form(b"/G gs " + said, font), b"/ExtGState<</G<</LW 1>>>>", b"/ExtGState<</G<</Font[3 0 R 9]>>>>",
+             "unsupported", ()),
+            ("BI", form(b"BI /W 1 /H 1 /BPC 8 /CS /G ID x EI " + said, font), b"",
+             b"/ColorSpace<</DeviceGray[/CalGray<<>>]>>", "unsupported", ()),
+            ("Do", form(b"/Y Do " + said, font), b"/XObject<</X 8 0 R/Y 9 0 R>>", b"/XObject<</X 8 0 R/Y 10 0 R>>",
+             "unsupported", (form(b"q Q"), form(b"[[]]"))),
+            ("Do in a form", form(b"/Z Do " + said, b"/Resources<</Font<</F1 3 0 R>>/XObject<</Z 9 0 R>>>>"),
+             b"/ExtGState<</G<</LW 1>>>>", b"/ExtGState<</G<</Font[3 0 R 9]>>>>", "unsupported",
+             (form(b"/G gs " + said, font),)),
+            ("ActualText", form(b"/Span /P BDC " + said + b" EMC", font), b"",
+             b"/Properties<</P<</ActualText(" + b"z" * 900 + b")>>>>", "too_complex", ()),
+            ("drawn glyph", form(said, b"/Resources<</Font<</F1 3 0 R/F2 9 0 R>>>>"),
+             b"/XObject<</X 8 0 R/Y 11 0 R>>", b"/XObject<</X 8 0 R/Y 12 0 R>>", "too_complex",
+             (glyphs, stream(b"9 0 d0 /Y Do"), form(b"q Q"), form(b"q " * 5000))),
+            ("pattern", form(said, b"/Resources<</Font<</F1 3 0 R>>/Pattern<</Q 9 0 R>>>>"),
+             b"/XObject<</X 8 0 R/Y 10 0 R>>", b"/XObject<</X 8 0 R/Y 11 0 R>>", "unsupported",
+             (tile, form(b"q Q"), form(said, font))),
+        ):
+            def pages(*each):
+                each = [one if b"/XObject" in one else one + b"/XObject<</X 8 0 R>>" for one in each]
+                each = [one if b"/Font<</F1" in one else one + b"/Font<</F1 3 0 R>>" for one in each]
+                objects = [b"<<" + one + b">>" for one in each]
+                first = 9 + len(extra)
+                data = pdf(b"/X Do", b"/X Do", resources=b"/R", extra=[drawn, *extra, *objects])
+                for i in range(2):  # the resources of page i are an object of their own; lengths stay as they are
+                    old = b"/Resources<</Font<</F1 3 0 R>>/R>>"
+                    data = data.replace(old, (b"/Resources %d 0 R" % (first + i)).ljust(len(old)), 1)
+                return data
+
+            with mock.patch.object(pdf_read, "MAX_PAGE_CHARS", 800), mock.patch.object(pdf_read, "MAX_PAGE_WORK", 5000):
+                with self.subTest(name):
+                    self.assertEqual(read_pdf(pages(good, good)).pages, ("DEEP", "DEEP"))
+                    for order in ((good, bad), (bad, good), (bad, bad)):
+                        self.refused(pages(*order), reason)
+
+    def test_state_without_a_name_after_a_clear_name(self):
+        """A name belongs to the next operator only: a later gs without one can mean any state."""
+        states = b"/ExtGState<</N<</LW 1>>/G<</Font[3 0 R 12]>>>>"
+        self.assertEqual(read_pdf(pdf(b"/N gs " + show(b"One"), resources=states)).pages, ("One",))
+        for between in (b"gs ", b"q gs ", b"1 w gs "):
+            with self.subTest(between):
+                self.refused(pdf(b"/N gs " + between + show(b"One"), resources=states))
+        self.refused(pdf(b"/N q gs " + show(b"One"), resources=states))
+
     def test_many_fonts_with_drawn_glyphs(self):
         """A glyph is not a form: fonts next to each other do not make the page deep."""
         glyphs = b"<</Type/Font/Subtype/Type3/FontBBox[0 0 9 9]/FontMatrix[1 0 0 1 0 0]/FirstChar 97/LastChar 97" \

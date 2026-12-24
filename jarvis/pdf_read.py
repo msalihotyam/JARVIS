@@ -51,7 +51,7 @@ import re
 import unicodedata
 import zlib
 from bisect import bisect_left
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -194,6 +194,23 @@ class _Cost(NamedTuple):
     height: int = 0  # levels of forms below this content
     fonts: frozenset[tuple[int, int]] = frozenset()  # with drawn glyphs; read once for each page
     page: int = 0  # the page whose own resources were used; the cost is true for that page only
+
+
+class _Scope:
+    """Where one content finds what it names: its own resources, then those of the page.
+
+    The resources of the page are reached through of_page() alone, which notes in ``used`` that the answer is
+    true for this page only. So nothing that looks there can forget it.
+    """
+
+    def __init__(self, own: dict, page: dict, used: int = 0) -> None:
+        self.own, self.page = own, page
+        self.used = used  # as _Cost.page
+
+    def of_page(self) -> dict:
+        if self.own is not self.page:
+            self.used = id(self.page)
+        return self.page
 
 
 _END = rb"(?![^\x00\t\n\x0c\r ()<>\[\]{}/%])"  # the end of a name, number or keyword
@@ -668,8 +685,9 @@ class _File:
         if depth > MAX_FORM_DEPTH:
             raise _Stop("too_complex")
         given = self.resource_cost(resources, page, depth)
+        scope = _Scope(resources, page, given.page)
         work, growth, fonts = len(body), given.growth, set(given.fonts)
-        shows = chars = height = used = marks = at = 0
+        shows = chars = height = marks = at = 0
         array = other = False  # other: a graphics state has set a font, and QtPdf shows text in another one
         name = None
         while match := _CONTENT.search(body, at):
@@ -687,13 +705,13 @@ class _File:
             elif kind == "draw":
                 if _LOOSE.search(match["draw"]):
                     raise _Stop("unsupported")
-                drawn = self.drawn_cost(_name(match["draw"]), resources, page, depth)
+                drawn = self.drawn_cost(_name(match["draw"]), scope, depth)
                 self.spend(8 + 4 * len(drawn.fonts))
                 fonts |= drawn.fonts
                 if other and drawn.shows:
                     raise _Stop("unsupported")
                 work, shows, chars = work + drawn.work, shows + drawn.shows, chars + drawn.chars
-                growth, height, used = max(growth, drawn.growth), max(height, drawn.height), used or drawn.page
+                growth, height = max(growth, drawn.growth), max(height, drawn.height)
             elif kind == "name":
                 if _LOOSE.search(match["name"]):
                     raise _Stop("unsupported")
@@ -717,27 +735,31 @@ class _File:
                         raise _Stop("unsupported")
                     shows += 1
                 elif word == b"gs":
-                    other = other or self.sets_font(before, resources, page)
+                    other = other or self.sets_font(before, scope)
                 elif word in (b"BMC", b"BDC"):
                     marks += 1
                     if marks > MAX_DEPTH:
                         raise _Stop("too_complex")
                     if word == b"BDC":  # its /ActualText takes the place of what is shown
-                        chars += self.actual_text(resources)
-                        if resources is not page and (more := self.actual_text(page)):
-                            chars, used = chars + more, id(page)
+                        chars += self.actual_text(scope)
                 elif word == b"EMC":
                     marks = max(marks - 1, 0)
                 elif word == b"Do":  # without a name before it
                     raise _Stop("broken")
                 elif word == b"BI":
-                    at = self.image_end(body, at, resources, page, joints)
-                    used = used if resources is page else id(page)
+                    at = self.image_end(body, at, scope, joints)
                 elif len(word) > MAX_NAME or _LOOSE.search(word):
                     raise _Stop("unsupported")
         if array:
             raise _Stop("unsupported")
-        return _Cost(work, shows, chars, growth, height, frozenset(fonts), used)
+        return _Cost(work, shows, chars, growth, height, frozenset(fonts), scope.used)
+
+    def look(self, kind: bytes, scope: _Scope) -> Iterator[Any]:
+        """The resources of this kind that a content can name, its own first. Stop as soon as the name is found."""
+        if found := self.get(scope.own.get(kind)):
+            yield found
+        if scope.own is not scope.page and (found := self.get(scope.of_page().get(kind))):
+            yield found
 
     def notes(self, body: bytes, start: int, end: int, joints: Sequence[int]) -> None:
         """Refuses a comment in this piece of body that hides the start of the next part."""
@@ -746,7 +768,7 @@ class _File:
             if joint < len(joints) and joints[joint] < note.end():
                 raise _Stop("unsupported")
 
-    def image_end(self, body: bytes, at: int, resources: dict, page: dict, joints: Sequence[int] = ()) -> int:
+    def image_end(self, body: bytes, at: int, scope: _Scope, joints: Sequence[int] = ()) -> int:
         """The position after the inline image whose BI ends at ``at``.
 
         QtPdf takes the length of the data from the entries, or from the data itself when a filter packs it,
@@ -776,8 +798,7 @@ class _File:
                 raise _Stop("unsupported")
             if bits not in (1, 2, 4, 8, 16) or entries.get(b"IM") not in (None, False):
                 raise _Stop("unsupported")
-            for place in (resources, page):  # the file may give the name another meaning
-                named = self.get(place.get(b"ColorSpace")) or {}
+            for named in self.look(b"ColorSpace", scope):  # the file may give the name another meaning
                 if any(same in named for same, parts in _COLOURS.items() if parts == _COLOURS[colour]):
                     raise _Stop("unsupported")
             bits *= _COLOURS[colour]
@@ -818,10 +839,9 @@ class _File:
             at += len(part)
         return at - len(engine.unused_data)
 
-    def sets_font(self, name: _Name | None, resources: dict, page: dict) -> bool:
+    def sets_font(self, name: _Name | None, scope: _Scope) -> bool:
         """Whether this graphics state, or any of them when the name is not clear, has a font of its own."""
-        for place in (resources, page):
-            states = self.get(place.get(b"ExtGState"))
+        for states in self.look(b"ExtGState", scope):
             if type(states) is dict:
                 for value in states.values() if name is None else (states.get(name),):
                     self.spend(2)
@@ -830,50 +850,53 @@ class _File:
                         return True
         return False
 
-    def actual_text(self, resources: dict) -> int:
-        """The length of the longest /ActualText that this content can name."""
-        if id(resources) not in self.spoken:
-            longest = 0
-            for value in (self.get(resources.get(b"Properties")) or {}).values():
-                self.spend(4)
-                marked = self.get(value)
-                text = self.get(marked.get(b"ActualText")) if type(marked) is dict else None
-                longest = max(longest, len(text) if type(text) is bytes else 0)
-            self.spoken[id(resources)] = longest
-        return self.spoken[id(resources)]
+    def actual_text(self, scope: _Scope) -> int:
+        """The length of the longest /ActualText that this content can name, in its own resources and the page's."""
+        total = 0
+        for found in self.look(b"Properties", scope):
+            if id(found) not in self.spoken:
+                longest = 0
+                for value in found.values():
+                    self.spend(4)
+                    marked = self.get(value)
+                    text = self.get(marked.get(b"ActualText")) if type(marked) is dict else None
+                    longest = max(longest, len(text) if type(text) is bytes else 0)
+                self.spoken[id(found)] = longest
+            total += self.spoken[id(found)]
+        return total
 
-    def drawn_cost(self, name: _Name, resources: dict, page: dict, depth: int) -> _Cost:
-        used = 0
-        for place in (resources, page):
-            if name in (found := self.get(place.get(b"XObject")) or {}):
+    def drawn_cost(self, name: _Name, scope: _Scope, depth: int) -> _Cost:
+        for found in self.look(b"XObject", scope):
+            if name in found:
                 form = _need(self.get(found[name]), _Stream)
                 break
-            used = id(page)
         else:
             raise _Stop("broken")
         kind = self.get(form.info.get(b"Subtype"))
         if kind == b"Image":  # no text in it
-            return _Cost(DRAW_WORK, page=used)
+            return _Cost(DRAW_WORK)
         if kind != b"Form":
             raise _Stop("broken")
         own = self.get(form.info.get(b"Resources"))
-        own = resources if own is None else _need(own, dict)
+        own = scope.own if own is None else _need(own, dict)
         key = (id(form), id(own))
         cost = self.costs.get(key, _Cost(page=-1))
         if cost is None:  # being counted: the form draws itself
             raise _Stop("broken")
-        if cost.page not in (0, id(page)):
+        if cost.page not in (0, id(scope.page)):
             self.costs[key] = None
-            self.costs[key] = cost = self.content_cost(self.decode(form), own, page, depth + 1)
+            self.costs[key] = cost = self.content_cost(self.decode(form), own, scope.page, depth + 1)
         if depth + 1 + cost.height > MAX_FORM_DEPTH:  # counted before, where it was drawn less deep
             raise _Stop("too_complex")
-        return cost._replace(work=cost.work + DRAW_WORK, height=cost.height + 1, page=used or cost.page)
+        scope.used = scope.used or cost.page
+        return cost._replace(work=cost.work + DRAW_WORK, height=cost.height + 1)
 
     def resource_cost(self, resources: dict, page: dict, depth: int) -> _Cost:
-        """Checks the fonts and colours this content has, once; ``fonts`` and ``growth`` are what it costs."""
+        """Checks the fonts and colours this content has, once; ``fonts``, ``growth`` and ``page`` are the answer."""
         key = (id(resources), id(page))
         if key in self.given:
             return self.given[key]
+        scope = _Scope(resources, page)
         for name in (b"ColorSpace", b"Shading"):
             self.streams(resources.get(name))
         drawn: set[tuple[int, int]] = set()
@@ -884,13 +907,19 @@ class _File:
             growth = max(growth, self.growth(font))
             glyphs = self.get(font.get(b"CharProcs")) or {}
             if glyphs:
-                own = self.get(font.get(b"Resources")) or page
+                own = self.get(font.get(b"Resources")) or scope.of_page()
                 name = (id(font), id(own))
                 drawn.add(name)
                 if name not in self.fonts:
                     self.fonts[name] = _Cost()
                     fresh.append((name, glyphs, own))
-        self.given[key] = given = _Cost(growth=growth, fonts=frozenset(drawn))  # a glyph may come back to this
+        patterns = []
+        for value in (self.get(resources.get(b"Pattern")) or {}).values():
+            self.spend(4)
+            pattern = self.get(value)
+            if type(pattern) is _Stream:  # not a shading
+                patterns.append((pattern, self.get(pattern.info.get(b"Resources")) or scope.of_page()))
+        self.given[key] = given = _Cost(growth=growth, fonts=frozenset(drawn), page=scope.used)  # a glyph may ask again
         for name, glyphs, own in fresh:
             total = _Cost()
             fonts: set[tuple[int, int]] = set()
@@ -901,23 +930,19 @@ class _File:
                 fonts |= cost.fonts
                 total = _Cost(total.work + cost.work, total.shows + cost.shows, growth=max(total.growth, cost.growth))
             self.fonts[name] = total._replace(fonts=frozenset(fonts))
-        for value in (self.get(resources.get(b"Pattern")) or {}).values():
-            self.spend(4)
-            self.pattern(self.get(value), page, depth)
+        for pattern, own in patterns:
+            self.pattern(pattern, own, depth)
         return given
 
-    def pattern(self, pattern: Any, page: dict, depth: int) -> None:
+    def pattern(self, pattern: _Stream, own: dict, depth: int) -> None:
         """Refuses a tiling pattern that shows text: QtPdf draws it, but leaves it out of the text."""
-        if type(pattern) is not _Stream:  # a shading
-            return
         named = self.get(pattern.info.get(b"Resources"))
-        own = named or page
         if (id(pattern), id(own)) in self.tiles:
             return
         self.tiles.add((id(pattern), id(own)))
         body = self.decode(pattern)
         words = self.drawing_words(body)  # without these no text, so an image in a filter is no reason to refuse
-        fonts = b"Tf" in words or b"gs" in words and self.sets_font(None, own, own)
+        fonts = b"Tf" in words or b"gs" in words and self.sets_font(None, _Scope(own, own))
         if b"Do" in words or fonts and words.intersection(_SHOWS) or named and named.get(b"Pattern"):
             if self.content_cost(body, own, own, depth + 1).shows:
                 raise _Stop("unsupported")
