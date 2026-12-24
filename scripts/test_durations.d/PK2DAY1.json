@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_job_day.ContractTests": 0.77,
+    "tests.test_correction_target.NotATargetTests": 0.01,
+    "tests.test_correction_target.AttachTests": 0.01,
+    "tests.test_brain_view.XlsxTests": 0.5,
+    "tests.test_brain_turn_manifest.BehaviourTests": 0.24,
+    "tests.test_brain_menu.MenuTest": 0.1
+  }
+}

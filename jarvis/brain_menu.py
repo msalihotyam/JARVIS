@@ -22,16 +22,17 @@ def rows(path: Any) -> list[dict[str, Any]]:
 def menu(catalog: Any) -> dict[str, tuple[str, ...]]:
     """{family: its efforts, lowest first} for the families that catalog (the list from rows()) names; never raises.
 
-    () is a family that takes no effort setting; a missing key is a family the catalog does not offer."""
+    () is a family that takes no effort setting; a missing key is a family the catalog does not offer.
+    The first alias row decides alone: without an effort list its family is not offered, whatever other rows say."""
     if type(catalog) not in (list, tuple):
         return {}
-    listed = [(row["id"], row["efforts"]) for row in catalog if type(row) is dict
-              and type(row.get("id")) is str and type(row.get("efforts")) in (list, tuple)]
+    listed = [(row["id"], row.get("efforts")) for row in catalog if type(row) is dict and type(row.get("id")) is str]
     offered = {}
     for family in brain_override.FAMILIES:
         own = ([efforts for model, efforts in listed if model == family][:1]
-               or [efforts for model, efforts in listed if model.startswith("claude-%s-" % family)])
-        if own:
+               or [efforts for model, efforts in listed
+                   if model.startswith("claude-%s-" % family) and type(efforts) in (list, tuple)])
+        if own and type(own[0]) in (list, tuple):
             offered[family] = tuple(e for e in brain_override.EFFORT_LADDER if all(e in efforts for efforts in own))
     return offered
 

@@ -108,7 +108,9 @@ def load(folder, wall):
     """[(title, state, started ms, ended ms | None)], one per job of yesterday and today, or Refused.
 
     The rows fit day_summary.summarize_at. One doubtful line in either file refuses the whole read.
-    A job is all its rows: the first start, the first title that is not empty, the last state and end.
+    A job is all its rows: the first start, the first title that is not empty, the newest state and end.
+    Newest is the line order inside one file. Between the files it is the later time, as a clock set back over
+    midnight puts the newer row in the file read first; when the times do not tell, the later file wins.
     One process writes (the service); two reads one after the other can differ by one line.
     """
     try:
@@ -121,17 +123,31 @@ def load(folder, wall):
                 lines = _read(_path(folder, day))
                 if isinstance(lines, Refused):
                     return lines
+                of_day = {}
                 for line in lines:
                     got = _row(line)
                     if got is None:
                         return Refused("unreadable")
                     job_id, row = got
+                    of_day[job_id] = _join(of_day.get(job_id, row), row)
+                for job_id, row in of_day.items():
                     first = rows.get(job_id, row)
-                    last = first if first[1] == jr.UNKNOWN_OUTCOME else row  # unknown is final
-                    rows[job_id] = (first[0] or row[0], last[1], first[2], last[3])
+                    older = row[1] != jr.UNKNOWN_OUTCOME and _time(row) < _time(first)
+                    rows[job_id] = _join(first, row, older)
         return list(rows.values())
     except Exception:
         return Refused("io")
+
+
+def _time(row):
+    """The latest moment a row tells of; an end is newer than a start at the same moment."""
+    return (row[2], 0) if row[3] is None else (row[3], 1)
+
+
+def _join(first, row, older=False):
+    """first and the row read after it as one row; older = row tells of an earlier state than first."""
+    last = first if older or first[1] == jr.UNKNOWN_OUTCOME else row  # unknown is final
+    return first[0] or row[0], last[1], first[2], last[3]
 
 
 def _read(path):

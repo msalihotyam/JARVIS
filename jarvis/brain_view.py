@@ -155,6 +155,8 @@ class Viewer:
             return Refused("turn_changed")
         entry = manifest[1].get(attachment_id) if type(attachment_id) is str else None
         if entry is None:
+            if kinds is KINDS and not any(e["kind"] in KINDS for e in manifest[1].values()):
+                return Refused("no_attachment")  # only workbooks: the turn has no image at all
             return Refused("unknown_id")
         if entry["kind"] not in kinds:  # before the file is opened
             return Refused("unsupported")

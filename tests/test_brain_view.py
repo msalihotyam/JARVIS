@@ -396,6 +396,18 @@ class XlsxTests(unittest.TestCase):
         self.assertEqual(spy.under(self.box.root), [])
         self.assertNotIn("xlsx", brain_view.KINDS)
 
+    def test_xlsx_only_turn_says_no_attachment(self):
+        viewer = self.box.viewer()
+        for odd in ("img1", "", None, 5, ["x"]):
+            with self.subTest(id=odd):
+                self.assertEqual(viewer.view(odd, "turn-1"), brain_view.Refused("no_attachment"))
+        self.assertEqual(viewer.view("img1", "turn-0"), brain_view.Refused("turn_changed"))
+        self.assertEqual(viewer.view("x", "turn-1"), brain_view.Refused("unsupported"))  # known, but no image
+        self.assertEqual(self.reason("img1"), "unknown_id")  # read_xlsx: there is a workbook, not this one
+        self.box.add("p", png())
+        self.box.write()
+        self.assertEqual(viewer.view("img1", "turn-1"), brain_view.Refused("unknown_id"))  # there is an image
+
     def test_image_is_not_readable_as_xlsx(self):
         self.box.add("p", png())
         self.box.write()

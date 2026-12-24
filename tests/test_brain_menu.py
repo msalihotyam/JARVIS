@@ -108,6 +108,21 @@ class MenuTest(unittest.TestCase):
         catalog = self.saved([row("claude-opus-4-6", ["low"]), row("opus", ["low", "high"]), row("opus", ["max"])])
         self.assertEqual(brain_menu.menu(catalog), {"opus": ("low", "high")})
 
+    def test_alias_without_efforts_keeps_first_place(self):
+        full, second = row("claude-opus-4-6", ["low"]), row("opus", ["max"])
+
+        def check(alias):
+            for catalog in ([alias, full], [full, alias], [alias, second], [alias, full, second]):
+                self.assertEqual(brain_menu.menu(catalog), {})
+                self.assertEqual(brain_menu.choose("opus", "low", catalog), Refused("unknown_model"))
+            self.assertEqual(brain_menu.menu([second, alias]), {"opus": ("max",)})  # the first alias row decides
+        each(self, [{"id": "opus"}, *(row("opus", bad) for bad in (None, 5, "low", {"low": 1}))], check)
+
+    def test_full_id_row_without_efforts_is_skipped(self):
+        for bad in (None, 5, "low"):
+            catalog = [row("claude-opus-5", bad), row("claude-opus-4-6", ["low"])]
+            self.assertEqual(brain_menu.menu(catalog), {"opus": ("low",)})
+
     def test_each_family_lists_only_its_efforts(self):
         catalog = self.saved(ROWS)
         self.assertEqual(brain_menu.menu(catalog), OFFERED)

@@ -2,12 +2,13 @@
 
 Only a text that starts with one of PREFIXES can be a correction. With one running
 work run it attaches, with several JARVIS asks which one, with none it stays a
-normal turn. Any other text is a normal turn whatever is running.
+normal turn. A run whose stop failed still runs, so it counts. Any other text is a normal turn whatever is running.
 
 A correction is data for the next task. It approves nothing and widens nothing.
 Nothing is stored or sent here. No public function raises: a failure is Refused(reason).
 """
 
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 
@@ -32,8 +33,8 @@ class Decision:
 
 
 def _fold(text):
-    """Turkish-aware lower case: İ -> i and I -> ı before lowering."""
-    return text.replace("İ", "i").replace("I", "ı").lower()
+    """Turkish-aware lower case: İ -> i and I -> ı before lowering; a letter typed as base + accent counts too."""
+    return unicodedata.normalize("NFC", text).replace("İ", "i").replace("I", "ı").lower()
 
 
 def decide(text, jobs):
@@ -49,8 +50,8 @@ def decide(text, jobs):
     view = jr.build_view(jobs)
     if isinstance(view, Refused):
         return view
-    # view.running also holds jobs that are being stopped or whose stop failed
-    targets = tuple(j for j in view.running if j.kind == "work_run" and j.state == "running")
+    # view.running also holds jobs that are being stopped: those take no correction
+    targets = tuple(j for j in view.running if j.kind == "work_run" and j.state in ("running", "stop_failed"))
     if not targets:
         return Decision(Action.NORMAL, text)
     body = body.strip()

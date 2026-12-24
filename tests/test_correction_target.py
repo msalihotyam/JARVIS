@@ -1,6 +1,7 @@
 """AC3TARGET1: which running job a text belongs to (pure; one temp dir for the real job sources)."""
 
 import tempfile
+import unicodedata
 import unittest
 
 from jarvis import job_registry as jr
@@ -45,13 +46,22 @@ class NotATargetTests(unittest.TestCase):
 
     def test_finished_or_stopping_job_is_not_a_target(self):
         live = job("live")
-        states = [s for s in jr.STATES if s not in ("running", "scheduled")]
-        self.assertLessEqual({"done", "failed", "stopping", "stopped", "stop_failed", "unknown_outcome"}, set(states))
+        states = [s for s in jr.STATES if s not in ("running", "scheduled", "stop_failed")]
+        self.assertLessEqual({"done", "failed", "stopping", "stopped", "unknown_outcome"}, set(states))
         for state in states:
             other = job("other", state=state)
             with self.subTest(state=state):
                 self.assertEqual(decide(FIX, [other]), Decision(Action.NORMAL, FIX))
                 self.assertEqual(decide(FIX, [other, live]), Decision(Action.ATTACH, "başlığı kısalt", (live,)))
+
+    def test_stop_failed_with_one_running_asks(self):
+        stuck, live = job("stuck", state="stop_failed", started=1), job("live", started=2)
+        for jobs in ([stuck, live], [live, stuck]):
+            self.assertEqual(decide(FIX, jobs), Decision(Action.ASK, "başlığı kısalt", (stuck, live)))
+        self.assertEqual(decide(FIX, [stuck]), Decision(Action.ATTACH, "başlığı kısalt", (stuck,)))
+        for kind in ("brain_turn", "speech"):  # still work runs only
+            other = job("other", kind, "stop_failed")
+            self.assertEqual(decide(FIX, [other, live]), Decision(Action.ATTACH, "başlığı kısalt", (live,)))
 
     def test_brain_turn_is_not_a_target(self):
         live = job("live")
@@ -101,6 +111,17 @@ class AttachTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(decide(text, [one]), Decision(Action.ATTACH, "başlığı kısalt", (one,)))
         self.assertEqual(decide("düzelt: saat 10:30 olsun", [one]).text, "saat 10:30 olsun")
+
+    def test_nfd_prefix_is_a_correction(self):
+        one, body = job("a"), unicodedata.normalize("NFD", "başlığı kısalt")
+        for prefix in ("düzelt", "DÜZELT", "çalışan işe", "ÇALIŞAN İŞE"):
+            nfd = unicodedata.normalize("NFD", prefix)
+            self.assertNotEqual(nfd, prefix)
+            with self.subTest(prefix=prefix):  # the text itself stays as typed
+                self.assertEqual(decide(f"{nfd}: {body}", [one]), Decision(Action.ATTACH, body, (one,)))
+        for text in ("du\u0301zelt: x", "u\u0308düzelt: x", "ｄüzelt: x"):  # another accent, a stray mark, a wide letter
+            with self.subTest(text=text):
+                self.assertEqual(decide(text, [one]), Decision(Action.NORMAL, text))
 
     def test_records_of_the_real_job_sources(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -129,6 +129,16 @@ class BehaviourTests(unittest.TestCase):
         self.assertTrue(tm.clear(str(self.home)))  # the turn is over
         self.assertEqual(viewer.read_xlsx("att_1", "e1"), brain_view.Refused("no_attachment"))
 
+    def test_xlsx_only_turn_lists_the_file_and_no_image(self):
+        (self.home / "data" / "talk_attachments").mkdir(parents=True)
+        recs = [SimpleNamespace(attachment_id="att_1", sha256="c" * 64, bytes=1, kind="xlsx", rel_path="f.xlsx")]
+        self.assertEqual([(a["id"], a["kind"]) for a in self.listed(recs)], [("att_1", "xlsx")])
+        viewer = brain_view.Viewer(*tm.paths(str(self.home)))
+        self.assertEqual(viewer.view("att_9", viewer.turn()), brain_view.Refused("no_attachment"))
+        recs.append(SimpleNamespace(attachment_id="att_2", sha256="c" * 64, bytes=1, kind="png", rel_path="f.png"))
+        self.listed(recs)
+        self.assertEqual(viewer.view("att_9", viewer.turn()), brain_view.Refused("unknown_id"))
+
     def test_broken_source_is_one_log_line_and_no_images(self):
         def boom(entry):
             raise RuntimeError("SECRET-SENTINEL")

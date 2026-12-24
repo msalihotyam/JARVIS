@@ -1,5 +1,6 @@
 """AC9JOURNAL1: the day journal of jobs. Temp folder and an injected clock only."""
 
+import dataclasses
 import json
 import os
 import tempfile
@@ -108,6 +109,42 @@ class ContractTests(Base):
         self.put(job(state="done", title="geç", start=NOON + 5))
         self.assertEqual(job_day.load(self.dir, NOON),
                          [("ilk", "unknown_outcome", (NOON - 9) * 1000, NOON * 1000 + 5)])
+
+    def test_older_row_read_last_does_not_win(self):
+        """The clock is set back over midnight: the newer row lies in the file that is read first."""
+        midnight = NOON - 43_200
+        for state in ("done", "failed", "stopped", "unknown_outcome"):
+            with self.subTest(state=state):
+                self.put(job(state, start=midnight + 5), wall=midnight + 5)
+                self.put(job(state, state, start=midnight + 5), wall=midnight - 60)
+        rows = job_day.load(self.dir, NOON)
+        ms = (midnight + 5) * 1000
+        self.assertEqual(rows, [("kahve listesi", s, ms, ms + 5) for s in ("done", "failed", "stopped", "unknown_outcome")])
+
+    def test_unknown_in_the_later_file_stays_final(self):
+        self.put(job(state="done", start=NOON), wall=NOON - DAY)
+        self.put(job(state="unknown_outcome", start=NOON - 9))
+        self.assertEqual([r[1::2] for r in job_day.load(self.dir, NOON)], [("unknown_outcome", (NOON - 9) * 1000 + 5)])
+
+    def test_end_at_the_moment_of_the_start_is_newer(self):
+        done = job(state="done")
+        self.put(dataclasses.replace(done, ended=done.started), wall=NOON - DAY)
+        self.put(job())
+        self.assertEqual([r[1::2] for r in job_day.load(self.dir, NOON)], [("done", NOON * 1000)])
+
+    def test_job_started_again_the_next_day_is_running(self):
+        self.put(job(state="done", start=NOON - DAY), wall=NOON - DAY)
+        self.put(job())
+        self.assertEqual([r[1::2] for r in job_day.load(self.dir, NOON)], [("running", None)])
+
+    def test_rows_of_one_file_keep_their_order(self):
+        self.put(job(state="done", start=NOON), job(state="running", start=NOON - 60))  # clock set back inside the day
+        self.assertEqual([r[1::2] for r in job_day.load(self.dir, NOON)], [("running", None)])
+
+    def test_later_file_wins_when_the_times_do_not_tell(self):
+        self.put(job(state="stopping", start=NOON - DAY), wall=NOON - DAY)
+        self.put(job(state="stop_failed", start=NOON - DAY))
+        self.assertEqual([r[1] for r in job_day.load(self.dir, NOON)], ["stop_failed"])
 
     def test_neg_screened_title_not_written(self):
         self.put(job(title="Zebra planı", state="done"))
