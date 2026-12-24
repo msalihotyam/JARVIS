@@ -7,26 +7,34 @@ the original and compares that with the result: slides, text, format, pictures, 
   Refused    not checked; never to be read as "fine"
 It never raises, opens no path, changes nothing and needs no PowerPoint library. Reasons carry no text of the file.
 
-Steps are a list of plain dicts with exactly these keys. Positions start at 1; a slide number is the one at the
-moment of the step, so after the steps before it:
-  {"op": "title", "slide": 2, "text": "..."}
-  {"op": "bullet", "slide": 2, "bullet": 1, "text": "..."}   never an empty text, so the numbers do not shift
-  {"op": "cell", "slide": 2, "table": 1, "row": 1, "col": 2, "text": "..."}
-  {"op": "add", "after": 2, "title": "...", "bullets": ["..."]}   after 0 is the front
-  {"op": "delete", "slide": 2}
-  {"op": "move", "slide": 2, "to": 1}   "to" is its number afterwards
-A bullet is a paragraph with text in any shape but the title, date, footer, header and slide number, in the order of
-the file, groups included, hidden shapes not. A table is counted apart from the bullets. "\\n" is a line break.
+Steps are the ones of the slide editor: a list of plain dicts with exactly these keys. Positions start at 1; a slide
+number is the one at the moment of the step, so after the steps before it:
+  {"op": "set_title", "slide": 2, "text": "..."}
+  {"op": "set_bullet", "slide": 2, "bullet": "the whole old text", "text": "..."}
+  {"op": "set_cell", "slide": 2, "table": 1, "row": 1, "column": 2, "text": "..."}   the text may be ""
+  {"op": "add_slide", "after": 2, "title": "...", "bullets": ["..."]}   after 0 is the front
+  {"op": "delete_slide", "slide": 2}
+  {"op": "move_slide", "slide": 2, "to": 1}   "to" is its number afterwards
+A bullet is the one paragraph of the slide that says just the old text at that moment. No such paragraph, or more than
+one, is refused; so is one outside a text placeholder that stands directly on the slide. "\\n" is a line break.
 
-New text takes the format of the first run it replaces, or else the end format of the paragraph; in a title or cell
-the first paragraph stays and the others go. An added slide uses a layout of the original, fills its title and one
-text placeholder, a paragraph per bullet, and holds nothing else. Part names and ids of relationships to slides may
-change, since the library that saves the file numbers them anew.
+New text takes the format of the first run it replaces, or else the end format of the paragraph. An added slide has
+the first layout of type "obj", with an empty copy of its placeholders (date, footer and number left out), and the
+title and the bullets, a paragraph each, in them. Text steps on it are followed like on any other.
+
+Everything in a part is compared, known or not. Only this may differ:
+  - part names of slides, and the numbers of relationships to slides
+  - on an added slide the ids of shapes, the number in a placeholder name of the usual form, the slide id and the
+    number of the relationship to the layout
+  - how a text is cut into runs of one format; a missing or an empty a:rPr; xml:space on a text
+  - the order of attributes, namespace prefixes, white space between elements
+  - content type rows: all of the result must be the original's, a usual default, or name a part that is there
 """
 from __future__ import annotations
 
 import io
 import posixpath
+import re
 import zipfile
 from dataclasses import dataclass, field
 from xml.parsers import expat
@@ -38,7 +46,7 @@ MISMATCH = "mismatch"
 
 MAX_STEPS = 200
 MAX_TEXT = 20_000     # characters of one text
-MAX_BULLETS = 200     # of one added slide
+MAX_BULLETS = 100     # of one added slide
 MAX_NAMESPACE = 500   # characters of one namespace; it is copied into every name
 MAX_MEANING = 1_000_000  # characters of all resolved prefixes of one part
 
@@ -46,6 +54,8 @@ BAD_STEPS = "bad_input:steps"
 NO_ORIGINAL = "unverifiable:original"
 NO_RESULT = "unverifiable:result"
 NO_TARGET = "unverifiable:target"            # the place is not there, or holds more than plain text
+NO_BULLET = "unverifiable:bullet"            # the old text stands nowhere on the slide, or more than once
+NO_LAYOUT = "unverifiable:layout"            # no layout from which the added slide can be foretold
 SPLIT_TEXT = "unverifiable:split_text"       # a comment or element inside a text: readers disagree on it
 BAD_NAMESPACE = "unverifiable:namespace"
 SECTIONS = "unverifiable:sections"           # sections or custom shows list the slides a second time
@@ -55,15 +65,16 @@ _P = "http://schemas.openxmlformats.org/presentationml/2006/main "
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _MC = "http://schemas.openxmlformats.org/markup-compatibility/2006 "
 _SLIDE_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
+_USUAL = {(".rels", "application/vnd.openxmlformats-package.relationships+xml"), (".xml", "application/xml")}
 _BLANK = " \t\r\n"    # white space of XML; a no-break space is text
 
 _KEYS: dict[str, dict[str, type]] = {
-    "title": {"slide": int, "text": str},
-    "bullet": {"slide": int, "bullet": int, "text": str},
-    "cell": {"slide": int, "table": int, "row": int, "col": int, "text": str},
-    "add": {"after": int, "title": str, "bullets": list},
-    "delete": {"slide": int},
-    "move": {"slide": int, "to": int},
+    "set_title": {"slide": int, "text": str},
+    "set_bullet": {"slide": int, "bullet": str, "text": str},
+    "set_cell": {"slide": int, "table": int, "row": int, "column": int, "text": str},
+    "add_slide": {"after": int, "title": str, "bullets": list},
+    "delete_slide": {"slide": int},
+    "move_slide": {"slide": int, "to": int},
 }
 
 
@@ -113,10 +124,9 @@ def _plan(steps: object) -> list[dict]:
                 if len(value) > MAX_BULLETS:
                     raise _Stop(BAD_STEPS)
                 value = [_text(one) for one in value]
+            if value in ("", None) and step["op"] != "set_cell" or kind is list and "" in value:
+                raise _Stop(BAD_STEPS)
             copy[key] = value
-        shown = copy["bullets"] if copy["op"] == "add" else [copy["text"]] if copy["op"] == "bullet" else []
-        if not all(one.strip() for one in shown):
-            raise _Stop(BAD_STEPS)
         out.append(copy)
     return out
 
@@ -130,12 +140,13 @@ class _Node:
     """One element. The runs of a paragraph become "#run" and "#break" nodes whose only child
     is the "#format". No element of a file can have such a name."""
 
-    __slots__ = ("tag", "attrs", "text", "kids", "first")
+    __slots__ = ("tag", "attrs", "text", "kids", "first", "said")
 
     def __init__(self, tag: str, attrs: dict[str, str], text: str = "", kids: list[_Node] | None = None) -> None:
         self.tag, self.attrs, self.text = tag, attrs, text
         self.kids: list[_Node] = [] if kids is None else kids
-        self.first: _Node | None = None  # of a paragraph: the format of its first run with text, else of its first run
+        self.first: _Node | None = None  # of a paragraph: the format of its first run, with text or without
+        self.said: str | None = None     # of a paragraph on an opened slide: its words
 
 
 def _same(one: _Node, two: _Node) -> bool:
@@ -161,8 +172,10 @@ def _format(node: _Node | None) -> _Node:
 def _join_runs(paragraph: _Node) -> None:
     """How a text is cut into runs of one format says nothing, so such runs become one.
 
-    Only a run or a line break of the plain form is taken; any other stays as it is and is compared whole."""
-    spare: _Node | None = None  # the format of the first run, text or none
+    Only a run or a line break of the plain form is taken; any other stays as it is and is compared whole. A run
+    without text is a run: its format is compared like any other."""
+    if paragraph.text:
+        return  # loose text between the runs
     kids: list[_Node] = []
     texts: list[list[str]] = [[]]  # of the run that is last in kids
     for kid in paragraph.kids:
@@ -170,10 +183,7 @@ def _join_runs(paragraph: _Node) -> None:
         if kid.tag == _A + "r" and not kid.attrs and not kid.text and names in ([_A + "t"], [_A + "rPr", _A + "t"]) \
                 and kid.kids[-1].attrs in ({}, _KEEP):
             look = _format(_find(kid, _A + "rPr"))
-            spare = spare or look
             text = kid.kids[-1].text
-            if not text:
-                continue
             paragraph.first = paragraph.first or look
             if kids and kids[-1].tag == "#run" and _same(kids[-1].kids[0], look):
                 texts[-1].append(text)
@@ -186,7 +196,6 @@ def _join_runs(paragraph: _Node) -> None:
     for kid, pieces in zip((kid for kid in kids if kid.tag == "#run"), texts[1:]):
         kid.attrs["text"] = "".join(pieces)
     paragraph.kids = kids
-    paragraph.first = paragraph.first or spare
 
 
 class _Reader:
@@ -206,7 +215,8 @@ class _Reader:
         parser.EndElementHandler = self.end
         parser.CharacterDataHandler = lambda data: self.chars[-1].append(data)
         parser.CommentHandler = lambda data: self.add(_Node("#comment", {}, data))
-        parser.ProcessingInstructionHandler = lambda target, data: self.add(_Node("#instruction", {}, f"{target} {data}"))
+        parser.ProcessingInstructionHandler = lambda target, data: self.add(
+            _Node("#instruction", {}, f"{target} {data}"))
         parser.Parse(blob, True)
 
     def add(self, node: _Node) -> None:
@@ -248,7 +258,7 @@ class _Reader:
         node, text = self.path.pop(), "".join(self.chars.pop())
         if tag == _A + "t" and node.kids:
             raise _Stop(SPLIT_TEXT)
-        if text.strip(_BLANK + "\0") or tag.endswith((" t", " text")):
+        if text.strip(_BLANK + "\0") or tag == _A + "t" or (text and not node.kids):
             node.text = text
         if tag == _A + "p":
             _join_runs(node)
@@ -274,13 +284,13 @@ class _Part:
 @dataclass
 class _Slide:
     entry: _Node                          # its row in the slide list, without the relationship id
-    part: _Part | None                    # None for an added slide
-    said: tuple[str, list[str]] = ("", [])
-    title: _Node | None = None            # the first title with text, else the first
-    titled: bool = False                  # whether that title has text
-    bullets: list[_Node] = field(default_factory=list)
-    tables: list[list[list[_Node]]] = field(default_factory=list)
-    read: bool = False
+    part: _Part
+    added: bool = False
+    read: bool = False                    # the rest is filled when a text step comes
+    titles: list[_Node] = field(default_factory=list)   # title shapes, at any depth
+    texts: list[_Node] = field(default_factory=list)    # paragraphs, at any depth
+    tables: list[_Node] = field(default_factory=list)   # tables, at any depth
+    places: set[int] = field(default_factory=set)       # id() of those of the three that a step may write
 
 
 class _Deck:
@@ -291,9 +301,12 @@ class _Deck:
             raise ValueError  # the caller knows which file it is
         with zipfile.ZipFile(io.BytesIO(raw)) as box:  # type: ignore[arg-type]
             self.blobs = {name.casefold(): box.read(name) for name in box.namelist()}
-        types = _Reader(self.blobs["[content_types].xml"]).top.kids[0]
-        self.kinds = {(row.attrs.get("PartName") or "." + row.attrs.get("Extension", "")).casefold():
-                      row.attrs["ContentType"] for row in types.kids if "ContentType" in row.attrs}
+        self.kinds: dict[str, str] = {}
+        for row in self._rows(self.blobs["[content_types].xml"]):
+            name = (row.attrs.get("PartName") or "." + row.attrs["Extension"]).casefold()
+            if name in self.kinds:
+                raise ValueError  # one name, two meanings
+            self.kinds[name] = row.attrs["ContentType"]
         self.parts: dict[str, _Part] = {}
         self.root = _Part("", "", b"", self._links(""))
         main = next(target for kind, target in self.root.links.values() if kind == _R + "/officeDocument")
@@ -301,14 +314,22 @@ class _Deck:
         self.loose = self._loose()
         self._take_slides()
 
+    @staticmethod
+    def _rows(blob: bytes) -> list[_Node]:
+        """The rows of a manifest. Nothing compares what stands beside them, so there may be nothing."""
+        [top] = _Reader(blob).top.kids
+        if top.attrs or top.text.strip() or any(row.kids or row.text.strip() for row in top.kids):
+            raise ValueError
+        return top.kids
+
     def _links(self, name: str) -> dict[str, tuple[str, str]]:
         folder, base = posixpath.split(name)
         blob = self.blobs.get(posixpath.join(folder, "_rels", base + ".rels"))
         if blob is None:
             return {}
-        rows = [row for row in _Reader(blob).top.kids[0].kids if "Id" in row.attrs]
+        rows = self._rows(blob)
         links = {}
-        for row in rows:
+        for row in rows:  # the check of the zip has refused every link out of the file
             path, _, spot = row.attrs["Target"].partition("#")
             path = posixpath.normpath(posixpath.join("/", folder, path))[1:].casefold()
             links[row.attrs["Id"]] = (row.attrs["Type"] + (spot and "#" + spot), path)
@@ -344,8 +365,11 @@ class _Deck:
             self.listed_twice |= node.tag.endswith((" sectionLst", " custShowLst"))
             todo.extend(node.kids)
         rows = _find(show, _P + "sldIdLst")
-        self.at = None if rows is None else show.kids.index(rows)
         self.slides: list[_Slide] = []
+        self.at = None if rows is None else show.kids.index(rows)
+        before = [_P + name for name in ("sldMasterIdLst", "notesMasterIdLst", "handoutMasterIdLst")]
+        # where the list of a deck without one goes
+        self.free = max((n + 1 for n, kid in enumerate(show.kids) if kid.tag in before), default=0)
         if rows is None:
             return
         if rows.attrs or rows.text:
@@ -359,63 +383,80 @@ class _Deck:
                 raise ValueError  # the link is taken out here, so nothing later compares its type
             self.slides.append(_Slide(row, self.part(name)))
         ids = {slide.entry.attrs["id"] for slide in self.slides}
-        names = {slide.part.name for slide in self.slides if slide.part}
+        names = {slide.part.name for slide in self.slides}
         if len(ids) != len(self.slides) or len(names) != len(self.slides):
             raise ValueError
 
 
-# --- the replay ---------------------------------------------------------------
+# --- texts --------------------------------------------------------------------
 
 def _off(value: str | None) -> bool:
     return value in (None, "0", "false")
 
 
-def _place(shape: _Node) -> tuple[str, str] | None:
-    """Type and number of the placeholder that a shape is, if it is one."""
+def _place(shape: _Node) -> str | None:
+    """The type of the placeholder that a shape is, if it is one."""
     node = _find(shape, _P + "nvSpPr", _P + "nvPr", _P + "ph")
-    return None if node is None else (node.attrs.get("type", "obj"), node.attrs.get("idx", "0"))
+    return None if node is None else node.attrs.get("type", "obj")
 
 
 def _says(paragraph: _Node) -> str:
-    out = []
-    for kid in paragraph.kids:
-        if kid.tag == "#run":
-            out.append(kid.attrs["text"])
-        elif kid.tag == "#break":
+    """All words in it, whatever holds them, in the order of the file. Comments are no words."""
+    out: list[str] = []
+    todo: list[_Node | str] = [paragraph]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, str):
+            out.append(node)
+            continue
+        if node.tag in ("#comment", "#instruction"):
+            continue
+        if node.tag == _A + "p" and node is not paragraph:
+            raise _Stop(NO_TARGET)  # a text in a text
+        if node.tag == "#run":
+            todo += [node.attrs["text"], *node.kids]  # the format comes first
+            continue
+        if node.tag in ("#break", _A + "br"):
             out.append("\n")
-        elif kid.tag in (_A + "fld", _A + "r"):  # a run that was not joined still has a number as a bullet
-            out.extend(one.text for one in kid.kids if one.tag == _A + "t")
+        pieces = node.text.split("\0") if node.text else [""] * (len(node.kids) + 1)
+        line: list[_Node | str] = [pieces[0]]
+        for kid, piece in zip(node.kids, pieces[1:]):
+            line += [kid, piece]
+        todo.extend(one for one in reversed(line)
+                    if not isinstance(one, str) or one.strip(_BLANK) or node.tag == _A + "t")
     return "".join(out)
 
 
-def _paragraphs(body: _Node) -> list[_Node]:
-    return [kid for kid in body.kids if kid.tag == _A + "p"]
+def _paragraphs(body: _Node | None) -> list[_Node]:
+    return [] if body is None else [kid for kid in body.kids if kid.tag == _A + "p"]
 
 
 def _write(paragraph: _Node, text: str) -> None:
+    """A run per line, an empty one too, and a break between two."""
     before = [kid for kid in paragraph.kids if kid.tag == _A + "pPr"]
     after = [kid for kid in paragraph.kids if kid.tag == _A + "endParaRPr"]
     look = paragraph.first or _format(after[0] if after else None)
     lines = []
     for line in text.split("\n"):
-        lines += [_Node("#break", {}, "", [look])] + ([_Node("#run", {"text": line}, "", [look])] if line else [])
+        lines += [_Node("#break", {}, "", [look]), _Node("#run", {"text": line}, "", [look])]
     paragraph.kids = before + lines[1:] + after
+    paragraph.first, paragraph.said = look, text
 
 
-def _plain(paragraphs: list[_Node]) -> None:
+def _rewrite(paragraph: _Node, text: str) -> None:
     """Refuse to replace a field, a formula or a comment: what becomes of it is not agreed."""
-    for paragraph in paragraphs:
-        if any(kid.tag not in ("#run", "#break", _A + "pPr", _A + "endParaRPr") for kid in paragraph.kids):
-            raise _Stop(NO_TARGET)
-
-
-def _write_body(body: _Node, text: str) -> None:
-    old = _paragraphs(body)
-    if not old:
+    tags = [kid.tag for kid in paragraph.kids]
+    if paragraph.text or not set(tags) <= {"#run", "#break", _A + "pPr", _A + "endParaRPr"} \
+            or _A + "pPr" in tags[1:] or _A + "endParaRPr" in tags[:-1]:
         raise _Stop(NO_TARGET)
-    _plain(old)
-    _write(old[0], text)
-    body.kids = [kid for kid in body.kids if kid.tag != _A + "p" or kid is old[0]]
+    _write(paragraph, text)
+
+
+def _rewrite_body(body: _Node | None, text: str) -> None:
+    lines = _paragraphs(body)
+    if len(lines) != 1:
+        raise _Stop(NO_TARGET)
+    _rewrite(lines[0], text)
 
 
 def _pick(items: list, number: int):
@@ -424,185 +465,215 @@ def _pick(items: list, number: int):
     return items[number - 1]
 
 
+# --- the replay ---------------------------------------------------------------
+
+def _new_shape(place: _Node, title: str, bullets: list[str]) -> _Node:
+    """An empty copy of a placeholder of the layout, as the library makes it, with its text."""
+    usual = {"type": "obj", "idx": "0", "orient": "horz", "sz": "full"}  # a usual value is not written
+    attrs = {key: place.attrs[key] for key in usual if place.attrs.get(key, usual[key]) != usual[key]}
+    kind = attrs.get("type", "obj")
+    shape = _Node(_P + "sp", {}, "", [
+        _Node(_P + "nvSpPr", {}, "", [
+            _Node(_P + "cNvPr", {"#numbered": ""}),
+            _Node(_P + "cNvSpPr", {}, "", [_Node(_A + "spLocks", {"noGrp": "1"})]),
+            _Node(_P + "nvPr", {}, "", [_Node(_P + "ph", attrs)])]),
+        _Node(_P + "spPr", {})])
+    if kind in ("title", "ctrTitle", "subTitle", "body", "obj"):
+        lines = {"title": [title], "ctrTitle": [title], "subTitle": []}.get(kind, bullets)
+        body = _Node(_P + "txBody", {}, "", [_Node(_A + "bodyPr", {}), _Node(_A + "lstStyle", {})])
+        for line in lines:
+            body.kids.append(_Node(_A + "p", {}))
+            _write(body.kids[-1], line)
+        if not lines:
+            body.kids.append(_Node(_A + "p", {}))
+        shape.kids.append(body)
+    return shape
+
+
 class _Replay:
     """The steps, done on the model of the original."""
 
     def __init__(self, deck: _Deck) -> None:
         self.deck = deck
         self.gone: set[str] = set()
+        self.layout: _Part | None = None
+        self.count = 0  # of added slides
 
     def _open(self, number: int) -> _Slide:
-        """A slide of the original with its places found, once."""
+        """A slide with its places found, once."""
         slide = _pick(self.deck.slides, number)
-        if slide.part is None:
-            raise _Stop(NO_TARGET)  # the add step itself says what stands there
-        if not slide.read:
-            slide.read = True
-            slide.part.node = slide.part.tree()
-            shapes = _find(slide.part.node, _P + "sld", _P + "cSld", _P + "spTree")
-            todo = [] if shapes is None else shapes.kids[::-1]
-            while todo:
-                shape = todo.pop()
-                if any(not _off(kid.attrs.get("hidden")) for one in shape.kids[:1] for kid in one.kids
-                       if kid.tag == _P + "cNvPr"):
-                    continue
-                if shape.tag == _P + "grpSp":
-                    todo.extend(shape.kids[::-1])
-                elif shape.tag == _P + "graphicFrame":
-                    table = _find(shape, _A + "graphic", _A + "graphicData", _A + "tbl")
-                    if table is not None:
-                        slide.tables.append([[cell for cell in row.kids if cell.tag == _A + "tc"]
-                                             for row in table.kids if row.tag == _A + "tr"])
-                elif shape.tag == _P + "sp":
-                    self._shape(slide, shape)
+        if slide.read:
+            return slide
+        slide.read = True
+        slide.part.node = slide.part.tree()
+        frame = _find(slide.part.node, _P + "sld", _P + "cSld", _P + "spTree")
+        if frame is None:
+            raise _Stop(NO_TARGET)
+        for shape in frame.kids:
+            if shape.tag == _P + "sp":
+                if _place(shape) in ("title", "ctrTitle"):
+                    slide.places.add(id(shape))
+                elif _place(shape) in ("obj", "body"):
+                    slide.places.update(id(one) for one in _paragraphs(_find(shape, _P + "txBody")))
+            elif shape.tag == _P + "graphicFrame":
+                table = _find(shape, _A + "graphic", _A + "graphicData", _A + "tbl")
+                if table is not None:
+                    slide.places.add(id(table))
+        todo = frame.kids[::-1]
+        while todo:
+            node = todo.pop()
+            if node.tag == _A + "p":
+                node.said = _says(node)
+                slide.texts.append(node)
+                continue
+            if node.tag == _P + "sp" and _place(node) in ("title", "ctrTitle"):
+                slide.titles.append(node)
+            elif node.tag == _A + "tbl":
+                slide.tables.append(node)
+            todo.extend(node.kids[::-1])
         return slide
 
-    @staticmethod
-    def _shape(slide: _Slide, shape: _Node) -> None:
-        kind = (_place(shape) or ("", ""))[0]
-        body = _find(shape, _P + "txBody")
-        if body is None or kind in ("dt", "ftr", "hdr", "sldNum"):
-            return
-        said = [one for one in _paragraphs(body) if _says(one).strip()]
-        if kind in ("title", "ctrTitle") and not slide.titled:
-            if said or slide.title is None:
-                slide.title, slide.titled = body, bool(said)
-        else:
-            slide.bullets.extend(said)
-
-    def title(self, step: dict) -> None:
-        body = self._open(step["slide"]).title
-        if body is None:
+    def set_title(self, step: dict) -> None:
+        slide = self._open(step["slide"])
+        if len(slide.titles) != 1 or id(slide.titles[0]) not in slide.places:
             raise _Stop(NO_TARGET)
-        _write_body(body, step["text"])
+        _rewrite_body(_find(slide.titles[0], _P + "txBody"), step["text"])
 
-    def bullet(self, step: dict) -> None:
-        paragraph = _pick(self._open(step["slide"]).bullets, step["bullet"])
-        _plain([paragraph])
-        _write(paragraph, step["text"])
-
-    def cell(self, step: dict) -> None:
-        cell = _pick(_pick(_pick(self._open(step["slide"]).tables, step["table"]), step["row"]), step["col"])
-        body = _find(cell, _A + "txBody")
-        if body is None or not (_off(cell.attrs.get("hMerge")) and _off(cell.attrs.get("vMerge"))):
+    def set_bullet(self, step: dict) -> None:
+        slide = self._open(step["slide"])
+        found = [one for one in slide.texts if one.said == step["bullet"]]
+        if len(found) != 1:
+            raise _Stop(NO_BULLET)
+        if id(found[0]) not in slide.places:
             raise _Stop(NO_TARGET)
-        _write_body(body, step["text"])
+        _rewrite(found[0], step["text"])
+
+    def set_cell(self, step: dict) -> None:
+        slide = self._open(step["slide"])
+        table = _pick(slide.tables, step["table"])
+        if id(table) not in slide.places:
+            raise _Stop(NO_TARGET)
+        row = _pick([kid for kid in table.kids if kid.tag == _A + "tr"], step["row"])
+        cell = _pick([kid for kid in row.kids if kid.tag == _A + "tc"], step["column"])
+        if not (_off(cell.attrs.get("hMerge")) and _off(cell.attrs.get("vMerge"))) \
+                or any(cell.attrs.get(key, "1") != "1" for key in ("gridSpan", "rowSpan")):
+            raise _Stop(NO_TARGET)
+        _rewrite_body(_find(cell, _A + "txBody"), step["text"])
 
     def _order(self) -> list[_Slide]:
         if self.deck.listed_twice:
             raise _Stop(SECTIONS)
         return self.deck.slides
 
-    def add(self, step: dict) -> None:
+    def delete_slide(self, step: dict) -> None:
+        slides = self._order()
+        slide = _pick(slides, step["slide"])
+        del slides[step["slide"] - 1]
+        if not slide.added:
+            self.gone.add(slide.part.name)
+
+    def move_slide(self, step: dict) -> None:
+        slides = self._order()
+        _pick(slides, step["slide"])
+        _pick(slides, step["to"])
+        slides.insert(step["to"] - 1, slides.pop(step["slide"] - 1))
+
+    def _listed(self, part: _Part, top: str, rows: str, row: str) -> list[_Part]:
+        """The parts that a list of relationship ids in a part names, in its order, each once."""
+        part.node = part.tree()
+        found = _find(part.node, _P + top, _P + rows)
+        ids = [one.attrs[_R + " id"] for one in (found.kids if found else ()) if one.tag == _P + row]
+        return [self.deck.part(name) for name in dict.fromkeys(part.links[one][1] for one in ids)]
+
+    def _content(self) -> _Part:
+        """The layout of an added slide: the first of type "obj"."""
+        if self.layout is not None:
+            return self.layout
+        for master in self._listed(self.deck.main, "presentation", "sldMasterIdLst", "sldMasterId"):
+            for layout in self._listed(master, "sldMaster", "sldLayoutIdLst", "sldLayoutId"):
+                layout.node = layout.tree()
+                top = _find(layout.node, _P + "sldLayout")
+                if top is not None and top.attrs.get("type") == "obj":
+                    self.layout = layout
+                    return layout
+        raise _Stop(NO_LAYOUT)
+
+    def add_slide(self, step: dict) -> None:
         slides = self._order()
         if step["after"] > len(slides):
             raise _Stop(NO_TARGET)
-        slides.insert(step["after"], _Slide(_Node(_P + "sldId", {}), None, (step["title"], step["bullets"])))
-
-    def delete(self, step: dict) -> None:
-        slide = _pick(self._order(), step["slide"])
-        self.deck.slides.remove(slide)
-        if slide.part is not None:
-            self.gone.add(slide.part.name)
-
-    def move(self, step: dict) -> None:
-        slides = self._order()
-        slide = _pick(slides, step["slide"])
-        _pick(slides, step["to"])
-        slides.remove(slide)
-        slides.insert(step["to"] - 1, slide)
+        layout = self._content()
+        frame = _find(layout.node, _P + "sldLayout", _P + "cSld", _P + "spTree")
+        shapes, kinds = [], []
+        for shape in frame.kids if frame else ():
+            place = next((ph for kid in shape.kids if (ph := _find(kid, _P + "nvPr", _P + "ph"))), None)
+            if place is None or place.attrs.get("type") in ("dt", "ftr", "sldNum"):
+                continue
+            if shape.tag != _P + "sp":
+                raise _Stop(NO_LAYOUT)
+            shapes.append(_new_shape(place, step["title"], step["bullets"]))
+            kinds.append(place.attrs.get("type", "obj"))
+        if [sum(kind in some for kind in kinds) for some in (("title", "ctrTitle"), ("obj", "body"))] != [1, 1]:
+            raise _Stop(NO_LAYOUT)
+        group = _Node(_P + "nvGrpSpPr", {}, "", [
+            _Node(_P + "cNvPr", {"name": ""}), _Node(_P + "cNvGrpSpPr", {}), _Node(_P + "nvPr", {})])
+        tree = _Node("#document", {}, "", [_Node(_P + "sld", {}, "", [
+            _Node(_P + "cSld", {}, "", [_Node(_P + "spTree", {}, "", [group, _Node(_P + "grpSpPr", {}), *shapes])]),
+            _Node(_P + "clrMapOvr", {}, "", [_Node(_A + "masterClrMapping", {})])])])
+        self.count += 1
+        part = _Part(f"#{self.count}", _SLIDE_TYPE, b"", {"": (_R + "/slideLayout", layout.name)}, tree)
+        slides.insert(step["after"], _Slide(_Node(_P + "sldId", {}), part, added=True))
 
 
 # --- the comparison -----------------------------------------------------------
 
-def _tags(space: str, names: str) -> frozenset[str]:
-    return frozenset(space + name for name in names.split())
+_NUMBERED = re.compile(r"(?:Vertical )?(?:Title|Subtitle|(?:Text|Content|Picture|Chart|Table|Media|ClipArt|SmartArt"
+                       r"|Header) Placeholder) [0-9]{1,9}")
 
 
-# All that an added slide may hold: element, its children, its attributes. What is not here could show something.
-_LOOK = (frozenset[str](), frozenset({"lang", "altLang", "dirty"}))
-_NEW: dict[str, tuple[frozenset[str], frozenset[str]]] = {
-    "#document": (_tags(_P, "sld"), frozenset()),
-    _P + "sld": (_tags(_P, "cSld clrMapOvr"), frozenset()),
-    _P + "cSld": (_tags(_P, "spTree"), frozenset()),
-    _P + "spTree": (_tags(_P, "nvGrpSpPr grpSpPr sp"), frozenset()),
-    _P + "nvGrpSpPr": (_tags(_P, "cNvPr cNvGrpSpPr nvPr"), frozenset()),
-    _P + "nvSpPr": (_tags(_P, "cNvPr cNvSpPr nvPr"), frozenset()),
-    _P + "cNvPr": (frozenset(), frozenset({"id", "name"})),
-    _P + "cNvGrpSpPr": (frozenset(), frozenset()),
-    _P + "cNvSpPr": (_tags(_A, "spLocks"), frozenset()),
-    _A + "spLocks": (frozenset(), frozenset({"noGrp"})),
-    _P + "nvPr": (_tags(_P, "ph"), frozenset()),
-    _P + "ph": (frozenset(), frozenset({"type", "idx", "sz", "orient"})),
-    _P + "grpSpPr": (frozenset(), frozenset()),
-    _P + "spPr": (frozenset(), frozenset()),
-    _P + "sp": (_tags(_P, "nvSpPr spPr txBody"), frozenset()),
-    _P + "txBody": (_tags(_A, "bodyPr lstStyle p"), frozenset()),
-    _A + "bodyPr": (frozenset(), frozenset()),
-    _A + "lstStyle": (frozenset(), frozenset()),
-    _A + "p": (_tags(_A, "pPr endParaRPr") | {"#run", "#break"}, frozenset()),
-    _A + "pPr": (frozenset(), frozenset()),
-    _A + "endParaRPr": _LOOK,
-    "#format": _LOOK,
-    "#run": (frozenset({"#format"}), frozenset({"text"})),
-    "#break": (frozenset({"#format"}), frozenset()),
-    _P + "clrMapOvr": (_tags(_A, "masterClrMapping"), frozenset()),
-    _A + "masterClrMapping": (frozenset(), frozenset()),
-}
+def _number(text: str) -> int:
+    """An id as the library writes it, or -1."""
+    return int(text) if text.isascii() and text.isdecimal() and len(text) < 11 else -1
 
 
-def _is_new(said: tuple[str, list[str]], part: _Part, layout: _Part) -> bool:
-    """Whether the part is a slide on this layout that says just this."""
-    top = part.tree()
+def _unnumber(top: _Node) -> bool:
+    """Take the shape ids and the numbers in names out of an added slide; False when they are not in order."""
+    seen = {-1}
     todo = [top]
     while todo:
         node = todo.pop()
-        kids, attrs = _NEW[node.tag]
-        if node.text or not node.attrs.keys() <= attrs or not all(kid.tag in kids for kid in node.kids):
-            return False
         todo.extend(node.kids)
-    layout.node = layout.tree()  # kept: many added slides can share one layout
-    frame = _find(layout.node, _P + "sldLayout", _P + "cSld", _P + "spTree")
-    places = {_place(shape) for shape in (frame.kids if frame else ()) if shape.tag == _P + "sp"}
-    titles, bodies = [], []
-    tree = _find(top, _P + "sld", _P + "cSld", _P + "spTree")
-    for shape in tree.kids if tree else ():
-        if shape.tag != _P + "sp":
-            continue
-        place = _place(shape)
-        if place is None or place not in places:
-            return False  # without a place in the layout it has no size
-        body = _find(shape, _P + "txBody")
-        lines = [] if body is None else [_says(one) for one in _paragraphs(body)]
-        if not any(lines):
-            continue
-        if place[0] in ("title", "ctrTitle"):
-            titles.append(lines)
-        elif place[0] in ("obj", "body", "subTitle"):
-            bodies.append(lines)
-        else:
-            return False
-    title, bullets = said
-    return titles == ([[title]] if title else []) and bodies == ([bullets] if bullets else [])
+        if node.tag == _P + "cNvPr":
+            number = _number(node.attrs.pop("id", ""))
+            if number in seen:
+                return False
+            seen.add(number)
+            if _NUMBERED.fullmatch(node.attrs.get("name", "")):
+                del node.attrs["name"]
+                node.attrs["#numbered"] = ""
+    return True
+
+
+def _fit(mine: _Slide, its: _Slide) -> bool:
+    """Give an added slide of the model the numbers that the result chose, where they are free to choose."""
+    if not 256 <= _number(its.entry.attrs.pop("id")) < 2 ** 31 or len(its.part.links) != 1:
+        return False
+    mine.part.links = dict(zip(its.part.links, mine.part.links.values()))
+    its.part.node = its.part.tree()
+    return _unnumber(its.part.node)
 
 
 def _agree(want: _Deck, got: _Deck, gone: set[str]) -> bool:
     """Walk both files along their relationships; each part must have one partner that says the same."""
-    if len(want.slides) != len(got.slides) or (want.at is not None and want.at != got.at):
+    if len(want.slides) != len(got.slides):
         return False
+    if got.at != (want.free if want.at is None else want.at) and (want.at, got.at) != (None, None):
+        return False  # without a list on both sides there are no slides on both sides
     todo = [(want.root, got.root)]
-    added: list[tuple[tuple[str, list[str]], _Part]] = []
     for mine, its in zip(want.slides, got.slides):
-        assert its.part is not None  # a deck that was read has no added slide
-        if mine.part is None:
-            number = its.entry.attrs.pop("id")
-            if not number.isdecimal() or not 256 <= int(number) < 2 ** 31:
-                return False
-            added.append((mine.said, its.part))
-        else:
-            todo.append((mine.part, its.part))
-        if not _same(mine.entry, its.entry):
+        if mine.added and not _fit(mine, its) or not _same(mine.entry, its.entry):
             return False
+        todo.append((mine.part, its.part))
     pairs: dict[str, str] = {}
     back: dict[str, str] = {}
     while todo:
@@ -614,7 +685,7 @@ def _agree(want: _Deck, got: _Deck, gone: set[str]) -> bool:
         pairs[a.name], back[b.name] = b.name, a.name
         if a.name in gone:
             raise _Stop(NO_TARGET)  # a slide that others still link to cannot be deleted cleanly
-        if a.kind != b.kind or a.links.keys() != b.links.keys():
+        if a.kind != b.kind or a.links.keys() != b.links.keys() or (a.name != b.name and a.kind != _SLIDE_TYPE):
             return False
         if a.node is not None or a.blob != b.blob:
             if not (a.is_xml() and b.is_xml()) or not _same(a.tree(), b.tree()):
@@ -623,13 +694,10 @@ def _agree(want: _Deck, got: _Deck, gone: set[str]) -> bool:
             if kind != b.links[key][0]:
                 return False
             todo.append((want.part(target), got.part(b.links[key][1])))
-    for said, part in added:
-        links = list(part.links.values())
-        if part.name in back or part.kind != _SLIDE_TYPE or len(links) != 1 or links[0][0] != _R + "/slideLayout":
-            return False
-        if links[0][1] not in back or not _is_new(said, part, want.part(back[links[0][1]])):
-            return False
-    return got.loose.items() <= want.loose.items()
+    parts = got.parts.values()
+    known = _USUAL | want.kinds.items() | {("/" + part.name, part.kind) for part in parts} \
+        | {("." + part.name.rpartition(".")[2], part.kind) for part in parts}
+    return got.kinds.items() <= known and got.loose.items() <= want.loose.items()
 
 
 def compare_decks(original: object, steps: object, result: object) -> str | Refused:
