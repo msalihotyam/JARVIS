@@ -86,15 +86,21 @@ def own_sources(root: Path) -> list[Path]:
 
 
 def imported(source: str) -> list[str]:
-    """Every module the source imports, in any form and at any depth, and each name that can import one."""
+    """Every module and "module:name" an import statement names, in any form and at any depth, and each use of
+    the names in ``doors``, also as an attribute or as a whole string (a key, a getattr argument)."""
+    doors = ("__import__", "__builtins__", "builtins", "eval", "exec", "import_module")
     found: list[str] = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             found += [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
-            found.append("." * node.level + (node.module or ""))
-        elif isinstance(node, ast.Name) and node.id in ("__import__", "__builtins__", "eval", "exec"):
+            found += ["." * node.level + (node.module or "") + ":" + alias.name for alias in node.names]
+        elif isinstance(node, ast.Name) and node.id in doors:
             found.append(node.id)
+        elif isinstance(node, ast.Attribute) and node.attr in doors:
+            found.append("." + node.attr)
+        elif isinstance(node, ast.Constant) and node.value in doors:
+            found.append(repr(node.value))
     return found
 
 
@@ -417,17 +423,27 @@ class NotWiredTests(unittest.TestCase):
 class ImportGuardTests(unittest.TestCase):
     def test_every_import_form_is_seen(self) -> None:
         for source, want in (("import re, socket", ["re", "socket"]), ("import re; import socket", ["re", "socket"]),
-                             ("def f():\n    import socket as s", ["socket"]), ("from socket import (\n    a, b)", ["socket"]),
-                             ("from . import x", ["."]), ("from ..a import x", ["..a"]),
-                             ("if x: from socket import *", ["socket"]), ("y = __import__('socket')", ["__import__"]),
-                             ("exec('import socket')", ["exec"]), ("# import socket\ns = 'import socket'", [])):
+                             ("def f():\n    import socket as s", ["socket"]),
+                             ("from socket import (\n    a, b)", ["socket:a", "socket:b"]),
+                             ("from . import x", [".:x"]), ("from ..a import x", ["..a:x"]),
+                             ("if x: from socket import *", ["socket:*"]),
+                             ("from typing import __builtins__ as b\nb['__import__']('socket')",
+                              ["typing:__builtins__", "'__import__'"]),
+                             ("from typing import sys as s", ["typing:sys"]),
+                             ("import re\nre.__builtins__", ["re", ".__builtins__"]),
+                             ("getattr(re, '__builtins__')", ["'__builtins__'"]),
+                             ("y = __import__('socket')", ["__import__"]),
+                             ("exec('import socket')", ["exec"]), ("eval('x')", ["eval"]),
+                             ("import importlib as i\ni.import_module('socket')", ["importlib", ".import_module"]),
+                             ("sys.modules['builtins']", ["'builtins'"]), ("# import socket\ns = 'import socket'", [])):
             with self.subTest(source=source):
                 self.assertEqual(imported(source), want)
 
     def test_module_imports_only_these(self) -> None:
         source = Path(n6_act_ci.__file__).read_text(encoding="utf-8")
         self.assertEqual(imported(source),
-                         ["__future__", "re", "collections.abc", "typing", "jarvis.n6_ci_watch"])
+                         ["__future__:annotations", "re", "collections.abc:Callable", "typing:Any",
+                          "typing:NamedTuple", "jarvis.n6_ci_watch:CiVerdict"])
         self.assertIsNone(re.search(r"\bopen\(", source))
 
 

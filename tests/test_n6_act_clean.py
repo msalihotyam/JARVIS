@@ -108,6 +108,45 @@ class ActCleanTests(unittest.TestCase):
         self.assertEqual(self.log, [])
         self.assertTrue((self.base / "L1").is_dir())
 
+    def test_neg_takeover_lost_between_removals_keeps_the_rest(self) -> None:
+        for answer in (False, None, 1, "yes", OSError("record unreadable")):
+            with self.subTest(answer=answer):
+                self.log.clear()
+
+                def taken(group: str, answer: Any = answer) -> Any:
+                    self.assertEqual(group, "R21")
+                    if ("remove", "L1 worktree-L1") not in self.log:
+                        return True
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                res = self.act([self.lane("L1"), self.lane("L2"), self.lane("L3")], taken)
+                self.assertTrue(res.acted)
+                lost = m.Outcome("kept", "takeover lost: group R21 check did not answer True")
+                self.assertEqual(res.outcomes["L1"].action, "removed")
+                self.assertEqual([res.outcomes[k] for k in ("L2", "L3")], [lost, lost])
+                self.assertEqual([what for kind, what in self.log if kind == "remove"], ["L1 worktree-L1"])
+
+    def test_neg_takeover_lost_during_the_probe_keeps_the_worktree(self) -> None:
+        self.assertEqual(self.act([self.lane()], lambda g: not self.log).outcomes["L1"].action, "kept")
+        self.assertEqual(self.log, [("probe", "L1")])
+
+    def test_neg_folder_swapped_while_the_takeover_is_asked_refused(self) -> None:
+        entry, away = self.lane(), self.tmp / "away"
+
+        def taken(_group: str) -> bool:
+            if self.log:
+                os.rename(self.base / "L1", away)
+                _junction(away, self.base / "L1")
+            return True
+        try:
+            res = self.act([entry], taken)
+            self.assertEqual(res.outcomes["L1"].action, "refused")
+            self.assertIn("link in path", res.outcomes["L1"].reason)
+            self.assertEqual(self.log, [("probe", "L1")])
+        finally:
+            (os.rmdir if os.name == "nt" else os.unlink)(self.base / "L1")
+
     def test_neg_dirty_worktree_kept(self) -> None:
         self.state["L1"] = {"clean": False}
         self.assertKept(self.lane(), "kept", "not clean")
@@ -406,6 +445,147 @@ class ActCleanTests(unittest.TestCase):
                             "refused", "another entry's worktree is inside it"))
                         self.assertEqual(res.outcomes["L10"].action, "removed")
                         self.assertEqual(self.log, [("probe", "L10"), ("remove", "L10 worktree-L10")])
+
+    def test_outside_folder_named_like_a_lane_is_no_holder(self) -> None:
+        for made in (True, False):  # the same name elsewhere, on the disk or not
+            outside = self.tmp / f"other{made}" / "L1" / "N1"
+            if made:
+                outside.mkdir(parents=True)
+            entry = {**self.lane("L2"), "lane": "N1", "branch": "worktree-N1", "worktree": str(outside)}
+            for turn in (1, -1):
+                with self.subTest(made=made, turn=turn):
+                    res = self.act([self.lane("L1"), entry][::turn])
+                    self.assertEqual(res.outcomes["L1"].action, "removed", res.outcomes)
+                    self.assertEqual(res.outcomes["N1"].action, "refused")
+
+    HELD = m.Outcome("refused", "another entry's worktree is inside it")
+
+    def link(self, target: Path, name: str) -> Path:
+        """A junction at ``name`` (under the temp folder), removed before the temp folder is."""
+        link = self.tmp / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        _junction(target, link)
+        self.addCleanup(lambda: (os.rmdir if os.name == "nt" else os.unlink)(link))
+        return link
+
+    def inner(self, worktree: object) -> dict[str, Any]:
+        """An entry for the worktree of N1, spelled as ``worktree``."""
+        return {**self.lane("L2"), "lane": "N1", "branch": "worktree-N1", "worktree": str(worktree)}
+
+    def test_neg_inner_worktree_by_an_alias_path_refused(self) -> None:
+        entry = self.lane("L1")
+        (self.base / "L1" / "sub" / "N1").mkdir(parents=True)
+        lane = self.base / "L1"
+        for what, worktree in (
+                ("the worktrees folder", self.link(self.base, "a1") / "L1" / "N1"),
+                ("the lane", self.link(lane, "a2") / "N1"),
+                ("the lane, inner one gone", self.link(lane, "a3") / "gone" / "N1"),
+                ("a folder deeper inside", self.link(lane / "sub", "a4") / "N1"),
+                ("the same, named like the lane", self.link(lane / "sub", "o5/L1") / "N1"),
+                ("the inner worktree", self.link(lane / "sub" / "N1", "a6/N1")),
+                ("the lane, as another entry's own", self.link(lane, "a7/N1"))):
+            for turn in (1, -1):
+                with self.subTest(link_to=what, turn=turn):
+                    res = self.act([entry, self.inner(worktree)][::turn])
+                    self.assertEqual(res.outcomes["L1"], self.HELD)
+                    self.assertEqual(self.log, [])
+
+    def test_neg_worktree_spelled_inside_but_led_outside_refused(self) -> None:
+        entry, away = self.lane("L1"), self.tmp / "away"
+        (away / "N1").mkdir(parents=True)
+        worktree = self.link(away, str(self.base / "L1" / "out")) / "N1"
+        for spelled in (str(worktree), str(worktree).upper()):
+            with self.subTest(spelled=spelled):
+                self.assertEqual(self.act([entry, self.inner(spelled)]).outcomes["L1"], self.HELD)
+        self.assertEqual(self.log, [])
+
+    def test_neg_alias_made_during_the_run_refused(self) -> None:
+        # nothing at the outside path when the run starts; a callback of the run makes it lead into L1
+        for when in ("remove", "probe"):
+            with self.subTest(when=when):
+                self.log.clear()
+                plan = [self.lane("L2"), self.lane("L1"), self.inner(self.tmp / when / "x" / "N1")]
+
+                def make(at: str, name: str, when: str = when) -> None:
+                    if (at, name) == (when, "L2" if when == "remove" else "L1"):
+                        self.link(self.base / "L1", f"{when}/x")
+
+                def probe(worktree: str, branch: str) -> Any:
+                    make("probe", Path(worktree).name)
+                    return self.probe(worktree, branch)
+
+                def remove(worktree: str, branch: str) -> Any:
+                    make("remove", Path(worktree).name)
+                    return self.remove(worktree, branch)
+                res = m.act(plan, lambda g: True, probe, remove, worktrees=str(self.base))
+                self.assertEqual(res.outcomes["L2"].action, "removed")
+                self.assertEqual(res.outcomes["L1"], self.HELD)
+                self.assertNotIn(("remove", "L1 worktree-L1"), self.log)
+
+    def test_neg_lane_folder_made_again_during_the_run_refused(self) -> None:
+        plan = [self.lane("L2"), self.lane("L1"), self.inner(self.link(self.base, "alias") / "L1" / "N1")]
+
+        def remove(worktree: str, branch: str) -> Any:
+            os.rmdir(self.base / "L1")
+            (self.base / "L1").mkdir()
+            return self.remove(worktree, branch)
+        res = m.act(plan, lambda g: True, self.probe, remove, worktrees=str(self.base))
+        self.assertEqual(res.outcomes["L2"].action, "removed")
+        self.assertEqual(res.outcomes["L1"], self.HELD)
+
+    def test_neg_path_that_cannot_be_resolved_refuses_by_name(self) -> None:
+        entry, real = self.lane("L1"), os.path.realpath
+        seen: list[str] = []
+
+        def spy(path: Any, **kw: Any) -> str:
+            seen.append(str(path))
+            return real(path, **kw)
+        # not a plain local path: the name decides and that path is never looked up
+        for worktree in (r"\\host\share\L1\N1", "\\\\?\\" + str(self.base / "L1" / "N1"),
+                         os.path.join("L1", "N1"), r"\L1\N1", os.path.join(str(self.tmp), "o", "..", "L1", "N1")):
+            with self.subTest(worktree=worktree), mock.patch.object(os.path, "realpath", spy):
+                seen.clear()
+                self.assertEqual(self.act([entry, self.inner(worktree)]).outcomes["L1"], self.HELD)
+                self.assertEqual(set(seen), {entry["worktree"]})
+        outside = self.tmp / "o" / "L1" / "N1"
+        other = self.tmp / "o" / "x" / "N1"
+        for path, answer in ((outside, PermissionError("no")), (outside, OSError("no")), (outside, ValueError("no")),
+                             (outside, r"\\host\share\x\N1"), (other, r"\\host\share\L1\N1"),
+                             (other, "\\\\?\\Volume{0}\\L1\\N1")):
+            def answering(asked: Any, path: Path = path, answer: Any = answer, **kw: Any) -> str:
+                if Path(asked) != path:
+                    return real(asked, **kw)
+                if isinstance(answer, Exception):
+                    if not kw.get("strict"):  # as the real one: only a strict call tells
+                        return str(asked)
+                    raise answer
+                return answer
+            with self.subTest(path=path, answer=answer), mock.patch.object(os.path, "realpath", answering):
+                self.assertEqual(self.act([entry, self.inner(path)]).outcomes["L1"], self.HELD)
+        self.assertEqual(self.log, [])
+
+    def test_neg_lane_folder_that_cannot_be_resolved_refused(self) -> None:
+        entry, real = self.lane("L1"), os.path.realpath
+
+        def failing(path: Any, **kw: Any) -> str:
+            if str(path) == entry["worktree"]:
+                raise PermissionError("no")
+            return real(path, **kw)
+        with mock.patch.object(os.path, "realpath", failing):
+            self.assertKept(entry, "refused", "path unreadable: PermissionError")
+
+    def test_resolver_crash_keeps_the_record_of_earlier_removals(self) -> None:
+        plan, real = [self.lane("L2"), self.lane("L1"), self.lane("L3")], os.path.realpath
+
+        def crashing(path: Any, **kw: Any) -> str:
+            if ("remove", "L2 worktree-L2") in self.log:
+                raise RuntimeError("odd")
+            return real(path, **kw)
+        with mock.patch.object(os.path, "realpath", crashing):
+            res = self.act(plan)
+        self.assertTrue(res.acted)
+        self.assertEqual([o.action for o in res.outcomes.values()], ["removed", "unclear", "unclear"])
+        self.assertEqual([what for kind, what in self.log if kind == "remove"], ["L2 worktree-L2"])
 
     def test_ancestor_name_is_no_holder(self) -> None:
         self.base = self.tmp / "L1" / "wts"
