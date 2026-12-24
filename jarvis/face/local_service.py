@@ -28,6 +28,7 @@ import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.face.proposals as face_proposals
 import jarvis.face.voice_cmd as voice_cmd
+import jarvis.owned_process as owned_process
 import jarvis.router_tr as router_tr
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import FAILURES, BrainPort, Failure, Reply
@@ -36,7 +37,7 @@ from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LAB
                               SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel, common_view,
                               device_view, is_device, present, validate)
 from jarvis.face.port import clean as _clean_text
-from jarvis.job_registry import build_view
+from jarvis.job_registry import TITLE_CAP, Job, build_view, make_job
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
 from jarvis.talk_core import start
 from jarvis.talk_focus import Action, Decision, Intent, Proposal
@@ -559,7 +560,8 @@ class LocalService:
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
-                 files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None, day_text=None):
+                 files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None, day_text=None,
+                 starts=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -596,6 +598,8 @@ class LocalService:
         self._voice_lock = threading.Lock()  # VOICECMD3RBFIX: one voice command at a time; it also guards _voice_pending
         # AC3WIRE1: runs is the host's work-run source (detail(), correct()); None: no detail, and a correction is plain text
         self._runs, self._detail, self._fixer = _run_source(runs), (), None
+        self._starts, self._cards = _start_source(starts), []  # AC2WIRE1: Başlat, the plan cards (memory only) and the waiting jobs
+        self.can_start = self._starts is not None  # the view shows Başlat only for exactly True
         self._fix_n, self._fixes = 0, queue.Queue(CORRECTIONS_DEPTH)  # (job id, correction id, text)
         self._unread = True  # until the core has read the log once (its now is set then, a failed read leaves it 0)
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
@@ -620,6 +624,8 @@ class LocalService:
         if self._runs is not None:
             self._fixer = threading.Thread(target=self._run_fixes, name="face-work-runs", daemon=True)
             self._fixer.start()
+        if self._starts is not None:
+            self._starts.bind(self._say_row, self._show_card, self._starts_changed)
 
     @classmethod
     def default(cls, root, brain, clock=time.monotonic, view=None, feed=None, focus=None, files=None,
@@ -776,6 +782,8 @@ class LocalService:
             return self._refuse(Refusal("stopped"))
         if type(command) is dict and command.get("name") == "attachment_to_phone" and not self._phone_on():
             return self._refuse(Refusal("kanal kapalı"))  # PHONESENDSVC1: before validate (no chip then)
+        if type(command) is dict and command.get("name") in _START_COMMANDS and device not in ("", None, LOCAL_DEVICE):
+            return self._refuse(Refusal("local_only"))  # AC2WIRE1: work is started and approved on this PC only
         shown = self._view
         if type(command) is dict and command.get("name") in _ATTACH_COMMANDS:
             return self._attach_command(command, device)
@@ -817,6 +825,8 @@ class LocalService:
             return self._page(result, device)
         if result.name in ("remaining_add", "remaining_remove"):
             return self._remaining_edit(result)
+        if result.name in _START_COMMANDS:
+            return self._start_or_tap(result)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
 
     def _speak_request(self, command, device, shown):
@@ -1019,6 +1029,10 @@ class LocalService:
             live = {getattr(j, "id", None) for j in snapshot}
             for gone in [oid for oid in self._stop_reasons if oid not in live]:  # F2: a gone job frees its cap slot
                 del self._stop_reasons[gone]
+            for run_id, title, since in () if self._starts is None else self._starts.waiting():  # AC2WIRE1: "sırada", with the reason
+                job = make_job(run_id, "work_run", title[:TITLE_CAP], "queued", None, False, since, None)
+                if type(job) is Job:  # a refused row is left out; the other jobs stay
+                    snapshot.append(job)
             pane = jobs_view.build(build_view(snapshot), self._stop_reasons)
         except Exception:
             return None
@@ -1123,7 +1137,7 @@ class LocalService:
         try:
             pane = self._voice_jobs()
             shown = pane or ({"skipped": 0} if self._jobs is None else {})  # no source: surely no job
-            rows = tuple(_voice_row(i) for part in ("running", "done") for i in shown.get(part, ()))
+            rows = tuple(_voice_row(i) for part in ("running", "queued", "done") for i in shown.get(part, ()))
             action = voice_cmd.decide(router_tr.route(command.text), {"jobs": rows, "skipped": shown.get("skipped")})
         except Exception:  # noqa: BLE001 - a raising route or pane never blocks chat
             return None
@@ -1256,6 +1270,48 @@ class LocalService:
             self._barge()
         self._say_row(text, pending, key)
         return Command(**{**{s: getattr(command, s) for s in Command.__slots__}, "entry_id": None})
+
+    def _start_or_tap(self, command):
+        """AC2WIRE1: Başlat of a Kalanlar row or a tap on an open plan card; the work goes on in the start object's threads."""
+        try:
+            if command.name == "card_tap":
+                got = self._starts.tap(command.card_id, command.choice)
+            else:
+                with self._vlock:
+                    shown = (self._pane or {}).get("remaining") or {}
+                    rows = zip(shown.get("ids") or (), shown.get("rows") or ())  # the feed rides the row ids inside the document
+                    work = next((r["work"] for item_id, r in rows if item_id == command.item_id), None)
+                if work is None:
+                    return self._refuse(Refusal("unknown_item"))
+                got = self._starts.start(command.item_id, work)
+        except Exception:  # noqa: BLE001 - a broken start object is a refusal, never a dead window
+            return self._refuse(Refusal("not_available"))
+        return command if got is None else self._refuse(Refusal(str(getattr(got, "reason", "not_available"))))
+
+    def _show_card(self, row):
+        """CardFlow's row: True when it is on the screen. An answered row replaces its open one, never the other way round."""
+        with self._vlock:
+            if self._stop.is_set():
+                return False
+            old = next((r for r in self._cards if r["card_id"] == row["card_id"]), None)
+            if old is not None and old["state"] != "PENDING":
+                return False
+            if old is None and len(self._cards) >= _CARD_ROWS:
+                done = next((r for r in self._cards if r["state"] != "PENDING"), None)
+                if done is None:
+                    return False  # every row is an open question: none is dropped for a new one
+                self._cards.remove(done)
+            after = self._newest()
+            new = {**row, "id": f"card:{row['card_id']}", "after": after, "reply_to": after if old is None else old["reply_to"]}
+            self._cards = [r for r in self._cards if r is not old] + [new]
+            vm = self._rebuild()
+        self._draw(vm)
+        return True
+
+    def _starts_changed(self):
+        with self._vlock:
+            vm = self._rebuild()
+        self._draw(vm)
 
     def _say_row(self, text, pending=None, key=None):
         with self._vlock:
@@ -1561,7 +1617,9 @@ class LocalService:
         entries = _entries(self._model, self._notes, self._fail_codes)
         for row in reversed(self._voice_rows):  # newest first: rows after the same entry keep their order
             entries.insert(_anchor_end(row["after"], entries) or 0, row)
-        return entries
+        for row in reversed([r for r in self._cards if r["state"] != "PENDING"]):
+            entries.insert(_anchor_end(row["after"], entries) or 0, row)
+        return entries + [r for r in self._cards if r["state"] == "PENDING"]  # an open question stays last, in reach
 
     def _rebuild(self):
         """Under _vlock: present the last core model; swap only a ViewModel.
@@ -1604,7 +1662,7 @@ class LocalService:
             cur = n if cur is None else cur
             end = min(cur, max(min(n, WINDOW_ROWS[self._window]), cur - PAGE_ROWS))  # F4: never toward newer rows
             if 1 <= end < n:  # FACECILA4D F4: end 0 has no last shown entry (entries[-1] would be the newest)
-                while end > 1 and entries[end - 1]["id"].startswith("voice:"):
+                while end > 1 and entries[end - 1]["id"].startswith(("voice:", "card:")):
                     end -= 1  # never held on a voice row: only the last _VOICE_ROWS exist, a lost anchor jumps
                 self._ends[device] = entries[end - 1]["id"]
         return command
@@ -1690,6 +1748,8 @@ class LocalService:
 _VOICE_CONFIRMS = {"evet durdur": "cancel", "evet devam": "resume"}
 _VOICE_STATE = {label: state for state, label in jobs_view._STATE_TEXT.items()}  # pane label -> registry state
 _RUNNING_LABEL = voice_cmd._STATE_TEXT["running"]
+_CARD_ROWS = 20  # AC2WIRE1: plan cards kept on the screen; memory-only like the voice rows
+_START_COMMANDS = ("remaining_start", "card_tap")
 _VOICE_ROWS = 6  # shortcut: memory-only, last 6 replies; persist them if a restart must keep them
 _VOICE_ASK_STOP = "Çalışan işi durdurayım mı? Onay için: evet durdur"
 _VOICE_ASK_RESUME = "Konveyöre devam edeyim mi? Onay için: evet devam"
@@ -1732,6 +1792,23 @@ def _job_source(jobs):
     try:
         return jobs if callable(getattr(jobs, "jobs", None)) and callable(getattr(jobs, "stop", None)) else None
     except Exception:
+        return None
+
+
+def start_owned(argv):
+    """AC2WIRE1: argv as a child that the OS ends with this process, or None when it cannot be owned or started."""
+    try:
+        return owned_process.launch_owned(argv) if owned_process.ownership_is_available() is True else None
+    except Exception:  # noqa: BLE001 - the caller says "could not be started"
+        return None
+
+
+def _start_source(starts):
+    """The start object when it can start work, else None."""
+    try:
+        calls = (starts.bind, starts.start, starts.tap, starts.waiting)
+        return starts if starts.can_start is True and all(callable(c) for c in calls) else None
+    except Exception:  # noqa: BLE001
         return None
 
 

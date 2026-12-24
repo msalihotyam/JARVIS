@@ -124,6 +124,11 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(view["jobs"], rows)
         self.assertEqual(vc.decide(route("durum"), _view()), vc.StatusText("Süren iş yok."))
 
+    def test_a_waiting_job_is_named_as_waiting(self):
+        run, wait = ("j1", "A", "running", True), ("j2", "B", "queued", False)
+        self.assertEqual(vc.decide(route("durum"), _view(run, wait)), vc.StatusText("1 iş sürüyor, 1 sırada."))
+        self.assertEqual(vc.decide(route("durum"), _view(wait)), vc.StatusText("1 iş sırada."))
+
     def test_status_counts_only_the_open_states(self):
         ended = [(f"d{n}", "A", state, True) for n, state in
                  enumerate(["done"] * 25 + ["failed", "stopped", "stop_failed", "unknown_outcome", "unknown"])]

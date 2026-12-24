@@ -58,7 +58,7 @@ ASK_TOPIC = Ask("Yeni konunun adı ne olsun?")
 _MAPPINGS = (dict, type(type.__dict__))  # dict and mappingproxy: no import beyond dataclasses (allow-list)
 _TARGET_STATES = frozenset({"running"})  # stop_failed and unknown_outcome are never targets, never retried
 # The open states, in the order they are said; ended work is never spoken: the pane cuts it, so no count of it is sure.
-_STATE_TEXT = {"running": "sürüyor", "scheduled": "zamanlanmış", "stopping": "durduruluyor"}
+_STATE_TEXT = {"running": "sürüyor", "queued": "sırada", "scheduled": "zamanlanmış", "stopping": "durduruluyor"}
 
 
 def _jobs(view):

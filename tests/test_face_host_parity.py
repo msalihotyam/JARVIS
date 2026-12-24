@@ -19,7 +19,7 @@ from jarvis.face.port import Command
 from tests.test_face_host_feed import FIRST_TOPICS, NOW, lane_ids, make_root
 from tests.test_face_local_service import until
 from tests.test_face_net_server import TAIL, FakeConn, live_run, req
-from tests.test_face_service_host import Brain
+from tests.test_face_service_host import Brain, IntakeLaunch, WorkLaunch, put_brief, start_parts
 from tests.test_remaining_add import INBOX, SHOWN, seed
 
 SIDES = ("remote", "local")
@@ -194,6 +194,23 @@ def probe_job_detail(_run, _side, view):
     return [row["preview"] for row in view.job_detail] == ["ilk satır"]  # shown on both sides (Salih, 22 Dec)
 
 
+def act_start(run, side):
+    """Başlat at the PC's own window only; both sides then see the one plan card."""
+    if side != "local":
+        return
+    assert until(lambda: run.local_view().remaining_ids)
+    item_id = run.local_view().remaining_ids[0]
+    put_brief(run.root, item_id)
+    got = run.service.send({"name": "remaining_start", "item_id": item_id}, port.LOCAL_DEVICE)
+    assert type(got) is Command, got
+    assert until(lambda: run.local_view().open_cards), [r.text for r in run.local_view().rows]
+
+
+def probe_start(_run, _side, view):
+    cards = [r.entry_id.partition(":")[2] for r in view.rows if str(r.entry_id).startswith("card:")]
+    return len(cards) == 1 and set(cards) == set(view.open_cards)
+
+
 def probe_phone_ready(_run, _side, view):
     return view.phone_ready is True
 
@@ -225,6 +242,8 @@ ROWS = (
         "an attached file is a draft chip with its attachment id", None, act_attach, probe_attach),
     Row("job_detail", "parts['work'] -> job_sources.WorkRuns.detail, polled by the service (AC3WIRE1)",
         "a live run's step row with its redacted preview", None, act_job_detail, probe_job_detail),
+    Row("work_starts", "parts['starts'] over parts['cards'] -> WorkStarts: Başlat -> intake child -> plan card (AC2WIRE1)",
+        "the one open plan card is a row of the view", None, act_start, probe_start),
     Row("phone_ready", "PHONESENDSVC1: not on main, nothing sets phone_ready",
         "phone_ready is True", "not wired", None, probe_phone_ready),
 )
@@ -265,7 +284,10 @@ class ParityCase(unittest.TestCase):
         store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
                    save=lambda _key: None, save_address=lambda *_a: None)
         parts = {"store": lambda: store, "brain": _csv_port, "tz": lambda _now: 180, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
-                 "dictation": lambda _talk: Transcriber(), "tts": tts, "serve": serve, **more}
+                 "dictation": lambda _talk: Transcriber(), "tts": tts, "serve": serve}
+        intake = IntakeLaunch()
+        starts = start_parts(intake, WorkLaunch())
+        parts.update(cards=starts["cards"], starts=starts["starts"], **more)  # the runner stays the host's own
         root = make_root(self)
         seed(root / "talk" / "inbox", inbox)  # deferred proposals: read by the host's own pane feed
         host = service_host.build(root, service_config.ServiceConfig(port=47123), parts)
@@ -285,7 +307,7 @@ class ParityCase(unittest.TestCase):
 
         run = NS(host=host, service=host._service, svc=host._service._inner, servers=servers, lines=lines,
                  ask=ask, key=paired.key, device=paired.device.id, remote_view=remote_view,
-                 local_view=lambda: host._service.view(port.LOCAL_DEVICE))
+                 local_view=lambda: host._service.view(port.LOCAL_DEVICE), root=root, intake=intake)
         self.assertTrue(until(lambda: run.svc.feed_counters()["changes"] >= 1))  # the pane feed published once
         for row in ROWS:
             for side in SIDES:
@@ -317,7 +339,8 @@ class HostParityTests(ParityCase):
         names = [row.name for row in ROWS]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual({"pane_feed", "proposals", "speaker", "jobs", "outbox", "dictation", "conv_receipts",
-                          "attachments", "csv_table", "local_answer", "day_answer", "job_detail", "phone_ready", "topics"}, set(names))
+                          "attachments", "csv_table", "local_answer", "day_answer", "job_detail", "work_starts",
+                          "phone_ready", "topics"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)

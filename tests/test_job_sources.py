@@ -640,6 +640,76 @@ class WorkReportTest(unittest.TestCase):
                 self.assertIsNone(self.read({"end": "failed", "runs": [], **extra}))
 
 
+class IntakeReportTest(unittest.TestCase):
+    """AC2WIRE1: the report of an intake child, {"end", ...facts}."""
+
+    RUN = "item-" + "0a" * 8
+    HASH = "b" * 64
+
+    def read(self, value):
+        raw = value if isinstance(value, bytes) else json.dumps(value).encode("utf-8")
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root) / "report.json"
+            path.write_bytes(raw)
+            return src.read_intake_report(path)
+
+    def waiting(self, **more):
+        return {"end": "awaiting_approval", "run": self.RUN, "plan_hash": self.HASH,
+                "plan_size": "medium", **more}
+
+    def building(self, **more):
+        return {"end": "building", "run": self.RUN, "session": "s-1", "plan_hash": self.HASH, **more}
+
+    def test_a_good_report_is_read_as_written(self):
+        for value in (self.waiting(), self.building(), {"end": "no_model"},
+                      {"end": "plan_failed", "run": self.RUN}):
+            with self.subTest(value=value):
+                self.assertEqual(self.read(value), value)
+
+    def test_a_missing_or_broken_file_is_none(self):
+        self.assertIsNone(src.read_intake_report(pathlib.Path("no-such-dir") / "none.json"))
+        for path in (None, 3, "", "a\0b"):
+            self.assertIsNone(src.read_intake_report(path))
+        for raw in (b"", b"{", b"\xff\xfe{}", b"[" * 20000):
+            with self.subTest(raw=raw[:8]):
+                self.assertIsNone(self.read(raw))
+        each(self, HOSTILE_JSON, lambda value: self.assertIsNone(self.read(
+            value if isinstance(value, bytes) else str(value).encode("utf-8", "replace"))))
+
+    def test_an_oversized_report_is_refused_before_it_is_parsed(self):
+        good = json.dumps(self.waiting()).encode("utf-8")
+        pad = b" " * (src.REPORT_CAP - len(good))
+        self.assertEqual(self.read(good + pad), self.waiting())
+        self.assertIsNone(self.read(good + pad + b" "))
+
+    def test_an_unknown_end_or_no_dict_is_refused(self):
+        for value in ([], "building", 3, None, {}, {"end": "BUILDING"}, {"end": "done"}, {"end": None},
+                      {"end": ["building"]}, {"end": {"a": 1}}, {"run": self.RUN}):
+            with self.subTest(value=value):
+                self.assertIsNone(self.read(value))
+
+    def test_a_missing_or_extra_fact_is_refused(self):
+        for good in (self.waiting(), self.building()):
+            for key in set(good) - {"end"}:
+                with self.subTest(end=good["end"], missing=key):
+                    self.assertIsNone(self.read({k: v for k, v in good.items() if k != key}))
+        self.assertIsNone(self.read(self.waiting(session="s-1")))
+        self.assertIsNone(self.read(self.building(plan_size="small")))
+        self.assertIsNone(self.read({"end": "no_model", "note": "x"}))
+
+    def test_a_fact_of_a_bad_form_is_refused(self):
+        bad = {"run": ("item-" + "0A" * 8, "item-0a", "run-" + "0a" * 8, self.RUN + "\n", 3, None, [self.RUN]),
+               "plan_hash": ("B" * 64, "b" * 63, "b" * 65, 0, None),
+               "plan_size": ("huge", "Small", "", 1, True)}
+        for key, values in bad.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assertIsNone(self.read(self.waiting(**{key: value})))
+        for value in ("", "a b", "s" * 65, "s\n", 1, None):
+            with self.subTest(session=value):
+                self.assertIsNone(self.read(self.building(session=value)))
+
+
 class WorkDetailTest(Base):
     """AC3RUNS1: detail rows from the child's snapshot, and corrections for an owned live run."""
 
@@ -662,6 +732,18 @@ class WorkDetailTest(Base):
         self.addCleanup(join_watchers)  # runs after close_all: an ended run writes its journal row
         self.addCleanup(runs.close_all)
         return runs
+
+    def test_live_count_is_the_number_of_owned_runs(self):
+        self.assertEqual(self.runs.live_count(), 0)
+        for n, run_id in enumerate(("item-" + "1" * 16, "item-" + "2" * 16), 1):
+            self.assertIsInstance(self.runs.start(run_id), str)
+            self.assertEqual(self.runs.live_count(), n)
+        self.runs.close_all()  # the second runner's cleanup joins every watcher, these two included
+        runs = self.make(poll=0.01)
+        self.assertIsInstance(runs.start("item-" + "3" * 16), str)
+        self.assertEqual(runs.live_count(), 1)
+        self.children[-1].live = False  # the child ended: its watcher takes it out of the count
+        self.assertTrue(any(runs.live_count() == 0 or time.sleep(0.01) for _ in range(2000)))
 
     def row(self, run_id, job_id, **more):
         step = WorkStep(run_id, step_key(run_id, 1, "write"), 1, "write", StepState.RUNNING, self.AT)

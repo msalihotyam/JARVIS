@@ -77,6 +77,7 @@ LOCAL_SERVICE_IMPORTS = {"jarvis.face.voice_cmd", "jarvis.router_tr", "__future_
                          "jarvis.face.board_src", "jarvis.face.pane_feed", "jarvis.talk_topics_src", "jarvis.talk_focus",
                          # SPEAKBLOB0 in-memory per-device outbox for the local window's in-process fetch.
                          "jarvis.face.outbox", "jarvis.face.jobs_view", "jarvis.job_registry", "jarvis.conv_request",
+                         "jarvis.owned_process",  # AC2WIRE1: start_owned, the one child start
                          "jarvis.correction_target",  # AC3WIRE1: decides only, from a closed list of phrases
                          "jarvis.brain_local",  # E1LOCALWIRE1: answers the time and the date, reads and starts nothing
         "jarvis.face.proposals"}
@@ -148,9 +149,12 @@ VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens", "status_word", "bo
 # FACEHOST1 service host: exactly what service_host.py imports, module -> imported names.
 SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"}, "signal": {"signal"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
+                        "secrets": {"secrets"}, "weakref": {"weakref"},  # AC2WIRE1
                         "dataclasses": {"dataclass"}, "pathlib": {"Path"},
                         "jarvis": {"app_version", "brain_choice", "brain_runtime", "brain_standby", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources", "run_registry", "talk_attach_index", "talk_boundary", "talk_tg_in",
-                                   "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine", "voice_decode"},
+                                   "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine", "voice_decode",
+                                   "card_flow", "n6_sensors", "work_queue", "work_supervisor", "work_usage",  # AC2WIRE1
+                                   "talk_card", "talk_card_source", "talk_card_store"},  # AC2WIRE1RL
                         "jarvis.face": {"devices", "dictation", "file_blobs", "keystore", "local_pair", "local_service",
                                         "net_server", "service_config"}}
 

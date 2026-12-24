@@ -250,7 +250,8 @@ class SafetyTests(unittest.TestCase):
                 if path != MODULE and "talk_card_source" in path.read_text(
                         encoding="utf-8", errors="replace"):
                     hits.append(str(path))
-        self.assertEqual(hits, [])
+        # AC2WIRE1RLFIX: the service host only, for check_tap; test_talk_card pins its exact names by AST
+        self.assertEqual(hits, [str(ROOT / "jarvis" / "face" / "service_host.py")])
 
     def test_source_guards(self):
         self.assertNotIn("def " + "heartbeat", self.source)

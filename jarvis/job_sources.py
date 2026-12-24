@@ -726,6 +726,15 @@ WORK_CODE = (f"import runpy,sys;sys.path.insert(0,{_TRUSTED_ROOT!r});"
              f"runpy.run_module({WORK_MODULE!r},run_name='__main__',alter_sys=True)")
 WORK_DB = ("data", "jarvis.db")  # under the service root; the child opens it, never this process
 WORK_ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive")  # == work_proc.ENDS
+INTAKE_MODULE = "jarvis.work_intake"  # AC2WIRE1: the plan and approve children; same launch form as WORK_CODE
+INTAKE_CODE = (f"import runpy,sys;sys.path.insert(0,{_TRUSTED_ROOT!r});"
+               f"runpy.run_module({INTAKE_MODULE!r},run_name='__main__',alter_sys=True)")
+INTAKE_KEYS = {"awaiting_approval": {"run", "plan_hash", "plan_size"}, "building": {"run", "session", "plan_hash"}}
+INTAKE_ENDS = ("awaiting_approval", "building", "bad_args", "no_model", "no_db", "already_taken", "bad_brief",
+               "no_target", "plan_failed", "ledger_refused", "unknown_run", "approval_refused",
+               "tasks_incomplete", "failed")  # == work_intake.ENDS
+_INTAKE_FACTS = {"run": re.compile(r"item-[0-9a-f]{16}"), "plan_hash": re.compile(r"[0-9a-f]{64}"),
+                 "plan_size": re.compile(r"small|medium|large"), "session": re.compile(r"[A-Za-z0-9_-]{1,64}")}
 WORK_WAIT = 60.0
 REPORT_CAP = 4096
 REASON_CAP = 200
@@ -758,6 +767,29 @@ def read_work_report(path):
         return None
     runs = got["runs"]
     if type(runs) is not list or len(runs) > RUNS_CAP or not all(type(r) is str and _RUN_ID.fullmatch(r) for r in runs):
+        return None
+    return got
+
+
+def read_intake_report(path):
+    """The intake child's {"end", ...facts}, checked at byte level like read_work_report; else None."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(REPORT_CAP + 1)
+        if len(raw) > REPORT_CAP:
+            return None
+        got = json.loads(raw.decode("utf-8"))
+    except (OSError, TypeError, ValueError, RecursionError):
+        return None
+    if type(got) is not dict or type(got.get("end")) is not str or got["end"] not in INTAKE_ENDS:
+        return None
+    facts = set(got) - {"end"}
+    if got["end"] in INTAKE_KEYS:
+        if facts != INTAKE_KEYS[got["end"]]:
+            return None
+    elif not facts <= set(_INTAKE_FACTS):
+        return None
+    if any(type(got[k]) is not str or not _INTAKE_FACTS[k].fullmatch(got[k]) for k in facts):
         return None
     return got
 
@@ -919,6 +951,11 @@ class WorkRuns:
                 self._sources.end(job_id, got is not None and got["end"] == "done")
             finally:
                 self._live.pop(run_id, None)
+
+    def live_count(self):
+        """How many work-runs have a live child now; one counts from the moment start() returned its id."""
+        with self._lock:
+            return len(self._live)
 
     def detail(self):
         """At most DETAIL_CAP job_detail rows, newest run first, or a typed refusal.

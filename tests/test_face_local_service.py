@@ -1914,5 +1914,160 @@ class LocalTurnTests(Case):
         self.assertEqual(set(), svc._no_local)
 
 
+class StartFake:
+    """AC2WIRE1: a start object stand-in; it records each call and starts nothing."""
+
+    def __init__(self, answer=None, can_start=True):
+        self.answer, self.can_start, self.rows, self.calls = answer, can_start, (), []
+
+    def bind(self, say, show_card, changed):
+        self.say, self.show_card, self.changed = say, show_card, changed
+
+    def _got(self, *call):
+        self.calls.append(call)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def start(self, item_id, title):
+        return self._got("start", item_id, title)
+
+    def tap(self, card_id, choice):
+        return self._got("tap", card_id, choice)
+
+    def waiting(self):
+        return self.rows
+
+
+START_ID = "0123456789abcdef"
+START_PANE = {"board": VOICE_BOARD, "topics": pane_values.topics({"group": "g", "topics": []}),
+              "remaining": {"v": 1, "title": "Kalanlar", "updated": VOICE_NOW, "ids": [START_ID], "rows": [
+                  {"part": "Beyin", "work": "Tarif defteri", "status": "sürüyor", "tone": "normal"}]}}
+
+
+def start_card(n, state="PENDING", **more):
+    return {"kind": "approval_card", "who": "jarvis", "card_id": f"card-{n}", "text": f"Plan {n}", "state": state,
+            "secret": False, **more}
+
+
+class StartOwnedTests(unittest.TestCase):
+    def test_a_child_that_cannot_be_owned_is_not_started(self):
+        with mock.patch.object(ls.owned_process, "launch_owned", return_value="child") as made:
+            for owned, want in ((False, None), (1, None), (None, None), (True, "child")):
+                with mock.patch.object(ls.owned_process, "ownership_is_available", return_value=owned):
+                    self.assertEqual(ls.start_owned(["x"]), want, owned)
+            self.assertEqual(made.call_count, 1)
+
+    def test_a_start_that_raises_is_no_child(self):
+        with mock.patch.object(ls.owned_process, "ownership_is_available", return_value=True), \
+                mock.patch.object(ls.owned_process, "launch_owned", side_effect=OSError("no")):
+            self.assertIsNone(ls.start_owned(["x"]))
+
+
+class StartCommandTests(Case):
+    """AC2WIRE1: Başlat, the plan card and the waiting jobs in the service, over a stand-in start object."""
+
+    voice, say = VoiceCmdTests.voice, VoiceCmdTests.say
+
+    def started(self, *rows, **kw):
+        fake = StartFake(**kw)
+        svc, _jobs = self.voice(*rows, feed=FakeFeed(START_PANE), starts=fake)
+        return svc, fake
+
+    def cards(self, svc):
+        return [(r.entry_id, r.text) for r in svc.view().rows if str(r.entry_id).startswith("card:")]
+
+    def refused(self, got, reason):
+        self.assertIsInstance(got, Refusal)
+        self.assertEqual(got.reason, reason)
+
+    def test_another_device_starts_and_taps_nothing(self):
+        svc, fake = self.started()
+        self.assertTrue(fake.show_card(start_card(1)))
+        for command in ({"name": "remaining_start", "item_id": START_ID},
+                        {"name": "card_tap", "card_id": "card-1", "choice": "approve"}):
+            for device in (VOICE_REMOTE, "x", 7):
+                self.refused(svc.send(command, device=device), "local_only")
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(svc.view().open_cards, frozenset({"card-1"}))
+
+    def test_start_gives_the_row_title_and_an_unknown_row_is_refused(self):
+        svc, fake = self.started()
+        self.refused(svc.send({"name": "remaining_start", "item_id": "f" * 16}), "unknown_item")
+        self.assertEqual(fake.calls, [])
+        self.assertIsInstance(svc.send({"name": "remaining_start", "item_id": START_ID}), Command)
+        self.assertEqual(fake.calls, [("start", START_ID, "Tarif defteri")])
+
+    def test_a_row_that_left_the_pane_after_the_check_is_refused(self):
+        svc, fake = self.started()
+        for pane in (None, {}, {"remaining": None}, {"remaining": {"ids": ["f" * 16], "rows": [{"work": "x"}]}}):
+            svc._pane = pane  # the feed changed between validate and the start
+            self.refused(svc._start_or_tap(Command(name="remaining_start", item_id=START_ID)), "unknown_item")
+        self.assertEqual(fake.calls, [])
+
+    def test_a_refused_or_broken_start_is_a_refusal_with_its_reason(self):
+        for answer, reason in ((Refusal("no_brief"), "no_brief"), (RuntimeError("boom"), "not_available"),
+                               (object(), "not_available")):
+            svc, fake = self.started(answer=answer)
+            self.assertTrue(fake.show_card(start_card(1)))
+            self.refused(svc.send({"name": "remaining_start", "item_id": START_ID}), reason)
+            self.refused(svc.send({"name": "card_tap", "card_id": "card-1", "choice": "approve"}), reason)
+            self.assertEqual(len(fake.calls), 2)
+
+    def test_a_thing_that_cannot_start_is_no_start_object(self):
+        class Raises:
+            def __getattr__(self, name):
+                raise RuntimeError(name)
+        no_tap = StartFake()
+        no_tap.tap = None
+        for starts in (None, object(), Raises(), no_tap, StartFake(can_start=False), StartFake(can_start=1)):
+            svc, _jobs = self.voice(feed=FakeFeed(START_PANE), starts=starts)
+            self.assertIs(svc.can_start, False)
+            self.refused(svc.send({"name": "remaining_start", "item_id": START_ID}), "not_available")
+
+    def test_an_answered_card_never_opens_again(self):
+        svc, fake = self.started()
+        self.assertTrue(fake.show_card(start_card(1)))
+        reply_to = svc._cards[0]["reply_to"]
+        self.say(svc, "durum")  # a newer row: the card keeps the place it was asked at
+        self.assertTrue(fake.show_card(start_card(1, "APPROVED", replaces="card-1", text="Onaylandı")))
+        self.assertFalse(fake.show_card(start_card(1)))
+        self.assertEqual(self.cards(svc), [("card:card-1", "Onaylandı")])
+        self.assertEqual(svc.view().open_cards, frozenset())
+        self.assertEqual(svc._cards[0]["reply_to"], reply_to)
+
+    def test_twenty_cards_are_kept_and_an_open_one_is_never_dropped(self):
+        svc, fake = self.started()
+        for n in range(20):
+            self.assertTrue(fake.show_card(start_card(n)))
+        self.assertFalse(fake.show_card(start_card(20)))  # all are open questions
+        self.assertEqual(len(svc.view().open_cards), 20)
+        self.assertTrue(fake.show_card(start_card(7, "REJECTED", replaces="card-7")))
+        self.assertTrue(fake.show_card(start_card(20)))
+        self.assertEqual({r["card_id"] for r in svc._cards}, {f"card-{n}" for n in range(21)} - {"card-7"})
+
+    def test_a_stopped_service_shows_no_card(self):
+        svc, fake = self.started()
+        svc.stop()
+        self.assertFalse(fake.show_card(start_card(1)))
+        self.assertEqual(svc._cards, [])
+
+    def test_a_waiting_row_the_pane_cannot_hold_leaves_the_others(self):
+        svc, fake = self.started(("j1", "A", "running", True))
+        fake.rows = (("run-1", "Bozuk", "dün"), ("run-2", "Tarif defteri · kota okuması yok ya da eski", VOICE_NOW))
+        fake.changed()
+        jobs = svc.view().jobs
+        self.assertEqual([r["id"] for r in jobs["running"]], ["j1"])
+        self.assertEqual([(r["id"], r["state"]) for r in jobs["queued"]], [("run-2", "sırada")])
+
+    def test_status_answer_calls_a_waiting_job_waiting(self):
+        svc, fake = self.started()
+        fake.rows = (("run-2", "Tarif defteri · kota okuması yok ya da eski", VOICE_NOW),)
+        fake.changed()
+        said = self.say(svc, "durum")
+        self.assertIn("1 iş sırada", said)
+        self.assertNotIn("sürüyor", said)
+
+
 if __name__ == "__main__":
     unittest.main()

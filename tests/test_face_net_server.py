@@ -802,6 +802,26 @@ class VoiceCmdRemoteTests(unittest.TestCase):
         self.chat_remote(run, h, key_b, "evet durdur")
         self.assertEqual(jobs.stops, ["j1"])
 
+    def test_card_tap_from_the_phone_link_is_refused(self):
+        from tests import test_face_host_parity as parity
+        run = self.built()
+        parity.act_start(run, "local")
+        card_id = next(iter(run.local_view().open_cards))
+        self.assertIn(card_id, run.remote_view().open_cards)  # the other device sees the question
+        h = Harness(self, service=run.service)
+        _device, key = h.pair("nitro")
+        children = len(run.intake.calls)
+        item_id = run.local_view().remaining_ids[0]
+        for fields in ({"name": "card_tap", "card_id": card_id, "choice": "approve"},
+                       {"name": "card_tap", "card_id": card_id, "choice": "reject"},
+                       {"name": "remaining_start", "item_id": item_id}):
+            raw = wire.encode_command(port.Command(**fields))
+            status, body = h.ask(req("POST", "/command", raw, key=key))
+            self.assertEqual((status, wire.decode_command_response(body)[0]), (200, port.Refusal("local_only")), fields)
+            self.assertEqual(run.service.send(fields, "a" * 16), port.Refusal("local_only"))  # the service itself too
+        self.assertEqual(run.local_view().open_cards, frozenset({card_id}))
+        self.assertEqual(len(run.intake.calls), children)
+
     def test_status_and_cancel_read_the_jobs_of_now_on_the_built_host(self):
         from jarvis.face import voice_cmd
         run = self.built()

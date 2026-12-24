@@ -300,8 +300,39 @@ class SafetyTests(unittest.TestCase):
         own = ROOT / "jarvis" / "talk_card.py"
         hits = [p for d in ("jarvis", "scripts") for p in (ROOT / d).rglob("*.py")
                 if p != own and "talk_card" in p.read_text(encoding="utf-8", errors="replace")]
-        # CARDSTORE1: the card store is the one sanctioned importer (D5 lifted for it only)
-        self.assertEqual(hits, [ROOT / "jarvis" / "talk_card_store.py"])
+        # CARDSTORE1: the card store (D5 lifted for it only); AC2WIRE1RL: and the service host, with exact names (the test below)
+        self.assertEqual(sorted(hits), [ROOT / "jarvis" / "face" / "service_host.py", ROOT / "jarvis" / "talk_card_store.py"])
+
+    def test_neg_only_the_store_and_the_service_host_name_the_card_module(self):
+        # the same rule on the import graph, not on the text: `from . import`, an alias and a string import count too
+        names = {}
+        for folder in ("jarvis", "scripts"):
+            for path in (ROOT / folder).rglob("*.py"):
+                tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+                got = {a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+                got |= {n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+                got |= {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and type(n.value) is str}
+                if got & {"talk_card", "jarvis.talk_card"}:
+                    names[path.relative_to(ROOT).as_posix()] = path
+        self.assertEqual(sorted(names), ["jarvis/face/service_host.py", "jarvis/talk_card_store.py"])
+
+    def test_neg_service_host_uses_only_the_granted_card_names(self):
+        modules = {"talk_card", "talk_card_store", "talk_card_source"}
+        tree = ast.parse((ROOT / "jarvis" / "face" / "service_host.py").read_text(encoding="utf-8"))
+        imports = [(n.module, a.name, a.asname) for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+                   for a in n.names if "talk_card" in f"{n.module}.{a.name}"]
+        self.assertEqual(sorted(imports), [("jarvis", m, None) for m in sorted(modules)])  # no alias, no name taken out
+        used = [f"{n.value.id}.{n.attr}" for n in ast.walk(tree)
+                if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in modules]
+        self.assertEqual(sorted(used), ["talk_card_source.check_tap", "talk_card_store.open_store"])
+        bare = sorted(n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id in modules)
+        # the card api goes to card_flow whole, once; its two attributes above are the only other uses
+        self.assertEqual(bare, ["talk_card", "talk_card_source", "talk_card_store"])
+        flow = ast.parse((ROOT / "jarvis" / "card_flow.py").read_text(encoding="utf-8"))
+        held = [n for n in ast.walk(flow) if isinstance(n, ast.Attribute) and n.attr == "_api"]
+        reads = [n.attr for n in ast.walk(flow) if isinstance(n, ast.Attribute) and n.value in held]
+        self.assertEqual(set(reads), {"Tap", "verify", "CREATED", "PENDING", "APPROVED", "REJECTED", "EXPIRED"})
+        self.assertEqual(len(held), len(reads) + 1)  # +1: the assignment; the api is not handed on
 
 
 if __name__ == "__main__":

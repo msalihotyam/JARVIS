@@ -16,15 +16,17 @@ Every piece comes from parts, so tests inject fakes. Lines printed carry no keys
 from __future__ import annotations
 
 import argparse
+import secrets
 import signal
 import sys
 import threading
 import time
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import (app_version, brain_choice, brain_runtime, brain_standby, conv_job_source, conv_request, day_summary, dora_screen, job_sources, run_registry, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
-                    talk_topics, talk_tts, tts_engine, voice_decode)
+from jarvis import (app_version, brain_choice, brain_runtime, brain_standby, card_flow, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, talk_attach_index, talk_boundary,
+                    talk_card, talk_card_source, talk_card_store, talk_tg_in, talk_tg_out, talk_tg_wire, talk_topics, talk_tts, tts_engine, voice_decode, work_queue, work_supervisor, work_usage)
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
@@ -34,6 +36,7 @@ PHONE_BUDGET = 100
 BACKOFF_START, BACKOFF_MAX = 0.5, 30.0
 LISTEN_WAIT = 2.0
 DAY_TICK_MINUTE = 21 * 60 + 30  # DAYTICK1: the evening day summary goes out once a day from 21:30 local
+DAY_INTERVAL = 30.0  # DAYTICK2: how often the service's own timer looks at the clock when no phone loop runs
 
 
 def _engine_close(tts):
@@ -149,13 +152,307 @@ def _work_runs(jobs, root, state, boot):
     return job_sources.WorkRuns(jobs, root, state, boot, redact=redact)
 
 
+_random_bytes = secrets.SystemRandom().randbytes  # from the operating system
+_QUEUED = weakref.WeakSet()  # the runners that have their queue
+_QUEUED_LOCK = threading.Lock()
+INTAKE_WAIT_S = 1800.0  # an intake child still running after this is closed
+MAX_INTAKES = 3
+CARD_TTL_S = 86400.0
+PUMP_S = 5.0
+_SIZE = {"small": "küçük", "medium": "orta", "large": "büyük"}
+_HOLD = {"usage_unknown": "kota okuması yok ya da eski", "usage_error": "kota okuması yok ya da eski", "reserve": "kota sınıra yakın",
+         "slots_full": "üç iş zaten sürüyor", "live_unknown": "süren iş sayısı bilinmiyor", "closed": "servis kapanıyor"}
+_WHY = {"no_model": "plan modeli bağlı değil", "already_taken": "bu iş daha önce alınmış", "bad_brief": "proje özeti geçersiz",
+        "no_target": "hedef proje yok", "plan_failed": "plan çıkarılamadı", "timeout": "plan zamanında bitmedi",
+        "spawn_failed": "işlem başlatılamadı", "no_report": "sonuç okunamadı", "queue_full": "sıra dolu", "not_shown": "plan kartı gösterilemedi"}
+
+
+def one_queue(runs, gate, memory):
+    """The one place that builds a WorkQueue, once per runner: each queue has its own lock, so a second one would count its own
+    free places (Refused second_queue). The queue holds its lock over all four callbacks (runs.start, runs.live_count, gate,
+    memory), so none of them may call back into the queue."""
+    try:
+        with _QUEUED_LOCK:
+            if runs in _QUEUED:
+                return job_sources.Refused("second_queue")
+            queue = work_queue.WorkQueue(runs.start, runs.live_count, gate, memory)
+            _QUEUED.add(runs)
+            return queue
+    except Exception:  # noqa: BLE001 - not a runner
+        return job_sources.Refused("bad_runner")
+
+
+def _is_item(value):
+    return type(value) is str and len(value) == 16 and set(value) <= set("0123456789abcdef")
+
+
+def _reason(got):
+    return got if type(got) is str else getattr(got, "reason", "") or "bilinmeyen"
+
+
+class WorkStarts:
+    """AC2WIRE1: Kalanlar "Başlat" -> intake child -> plan card -> approve child -> queue -> work run.
+    Everything waits in memory only: after a restart nothing starts by itself. No public call raises."""
+
+    def __init__(self, runs, folder, db, boot, usage, *, wall, clock, cards, redact, spawn=local_service.start_owned,
+                 sense=n6_sensors.sense, every=PUMP_S):
+        self._folder, self._db, self._boot, self._usage = Path(folder), str(db), boot, usage  # usage: (status_path, ledger_path)
+        self._wall, self._clock, self._redact, self._sense, self._every = wall, clock, redact, sense, every
+        self._spawn_child = spawn
+        self._lock, self._shown_lock, self._halt = threading.Lock(), threading.Lock(), threading.Event()
+        self._closed, self._busy, self._tapping, self._open, self._seq = False, set(), set(), set(), 0
+        self._procs, self._threads, self._titles, self._since, self._shown = [], [], {}, {}, ()
+        self._ok_since, self._held = None, False  # only _memory uses them, under the queue's lock
+        self._ui = None  # (say, show_card, changed) of the service
+        store, card_api, check_tap = cards
+        self._flow = card_flow.CardFlow(store=store, card_api=card_api, check_tap=check_tap, write_row=self._show,
+                                        actions={"plan": self._approve}, clock=wall, random_bytes=_random_bytes, ttl=CARD_TTL_S)
+        self._queue = one_queue(runs, self._gate, self._memory)  # neither callback touches the queue
+        self.can_start = type(self._queue) is work_queue.WorkQueue
+
+    def bind(self, say, show_card, changed):
+        self._ui = (say, show_card, changed)
+        self._spawn(self._pumps)
+
+    # -- called by the service; none of these waits for a child ------------------------------------------------
+
+    def start(self, item_id, title):
+        """None when an intake began for this Kalanlar row, else Refused."""
+        if not self.can_start:
+            return job_sources.Refused("not_available")
+        if not _is_item(item_id) or type(title) is not str:
+            return job_sources.Refused("bad_item")
+        brief = self._folder / "work_briefs" / f"{item_id}.json"
+        try:
+            if not brief.is_file():
+                return job_sources.Refused("no_brief")
+        except (OSError, ValueError):
+            return job_sources.Refused("no_brief")
+        with self._lock:
+            if self._closed:
+                return job_sources.Refused("closed")
+            if item_id in self._busy:
+                return job_sources.Refused("busy")
+            if len(self._busy) >= MAX_INTAKES:
+                return job_sources.Refused("full")
+            self._busy.add(item_id)
+            self._titles[f"item-{item_id}"] = " ".join(title.split())[:80] or "İş"
+        self._spawn(self._intake, item_id, str(brief))
+        return None
+
+    def tap(self, card_id, choice):
+        """None when the tap of an open card is being handled, else Refused. The service takes taps from this PC only."""
+        if type(card_id) is not str or type(choice) is not str or choice not in ("approve", "reject"):
+            return job_sources.Refused("bad_tap")
+        with self._lock:
+            if self._closed:
+                return job_sources.Refused("closed")
+            if card_id not in self._open:
+                return job_sources.Refused("unknown card")
+            if card_id in self._tapping:
+                return job_sources.Refused("busy")
+            self._tapping.add(card_id)
+            self._seq += 1
+            seq = self._seq
+        self._spawn(self._tap, card_id, choice, seq)
+        return None
+
+    def waiting(self):
+        """((run id, title with the reason, waiting since), ...) of the last pump; takes no lock, so a redraw never waits for a start."""
+        return self._shown
+
+    def close(self):
+        """Nothing starts after this; the intake children are killed. True when every thread ended."""
+        with self._lock:
+            self._closed = True
+            self._halt.set()
+            procs, threads = list(self._procs), list(self._threads)
+        for proc in procs:
+            _quiet(proc.close)
+        for thread in threads:
+            if thread is not threading.current_thread():
+                thread.join(5.0)
+        return not any(t.is_alive() for t in threads)
+
+    # -- worker threads ----------------------------------------------------------------------------------------
+
+    def _spawn(self, target, *args):
+        thread = threading.Thread(target=target, args=args, name="work-starts", daemon=True)
+        with self._lock:
+            if self._closed:
+                return
+            self._threads = [t for t in self._threads if t.is_alive()] + [thread]
+            thread.start()  # under the lock: close() never sees a thread that has not started
+
+    def _tell(self, part, *args):
+        """One call into the service; nothing is said once closed."""
+        try:
+            return None if self._ui is None or self._halt.is_set() else self._ui[part](*args)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _child(self, mode, *extra):
+        """The facts of one intake child's report, or a reason string."""
+        report = self._folder / "work_intake" / f"{mode}-{_random_bytes(8).hex()}.json"
+        argv = [sys.executable, "-I", "-c", job_sources.INTAKE_CODE, "--mode", mode, "--db", self._db, "--boot", self._boot,
+                "--report", str(report), *extra]
+        proc = None
+        with self._lock:  # close() cannot miss a child that is being started
+            if self._closed:
+                return "closed"
+            try:
+                report.parent.mkdir(parents=True, exist_ok=True)
+                proc = self._spawn_child(argv)  # None: this process cannot own a child
+                if not callable(proc.alive) or not callable(proc.close):
+                    return "spawn_failed"
+            except Exception:  # noqa: BLE001
+                return "spawn_failed"
+            self._procs.append(proc)
+        try:
+            began = self._clock()
+            while proc.alive():
+                if self._clock() - began > INTAKE_WAIT_S:
+                    return "timeout"
+                if self._halt.wait(0.1):
+                    return "closed"
+            return job_sources.read_intake_report(report) or "no_report"
+        except Exception:  # noqa: BLE001
+            return "no_report"
+        finally:
+            _quiet(proc.close)
+            with self._lock:
+                self._procs = [p for p in self._procs if p is not proc]
+            _quiet(lambda: report.unlink(missing_ok=True))
+
+    def _intake(self, item_id, brief):
+        run = f"item-{item_id}"
+        try:
+            got = self._child("intake", "--item", item_id, "--brief", brief)
+            why = got["end"] if type(got) is dict else got
+            if why == "awaiting_approval":
+                why = "no_report"
+                if got["run"] == run:
+                    made = self._flow.create("plan", f"{self._titles[run]}\nİş boyu: {_SIZE[got['plan_size']]}", run, got["plan_hash"])
+                    if made.verdict == "created":
+                        return
+                    why = "not_shown"
+            self._tell(0, f"“{self._titles[run]}” başlatılamadı: {_WHY.get(why, why)}.")
+        finally:
+            with self._lock:
+                self._busy.discard(item_id)
+
+    def _tap(self, card_id, choice, seq):
+        try:
+            got = self._flow.tap({"card_id": card_id, "choice": choice, "source": "pc", "sequence": seq})
+            if got.verdict == "refused":
+                self._tell(0, f"Kart işlenemedi: {got.reason}.")
+        finally:
+            with self._lock:
+                self._tapping.discard(card_id)
+
+    def _show(self, row):
+        """CardFlow's write_row: True only when the service shows the row. The phone needs "secret" (and "reply_to", which the
+        service adds) to answer a card; a text the redactor flags, or one it cannot read, is secret."""
+        try:
+            secret = self._redact(row["text"]).flagged is not False
+        except Exception:  # noqa: BLE001
+            secret = True
+        pending = row["state"] == "PENDING"
+        with self._lock:
+            (self._open.add if pending else self._open.discard)(row["card_id"])  # before it is shown: a tap may follow at once
+        shown = self._tell(1, {**row, "secret": secret}) is True
+        if pending and not shown:
+            with self._lock:
+                self._open.discard(row["card_id"])
+        return shown
+
+    def _approve(self, run, plan_hash):
+        """The plan card's action: True only when the ledger says this run is building this plan; then it is queued."""
+        got = self._child("approve", "--run", run, "--plan-hash", plan_hash)
+        title = self._titles.get(run, run)
+        if type(got) is not dict or got["end"] != "building" or got["run"] != run or got["plan_hash"] != plan_hash:
+            why = got if type(got) is str else got["end"]
+            self._tell(0, f"“{title}” onayı işlenemedi: {_WHY.get(why, why)}.")
+            return False
+        self._since[run] = int(self._wall())  # a Job takes whole seconds only
+        no = self._queue.submit(run)
+        if no is not None:
+            self._tell(0, f"“{title}” onaylandı ama sıraya alınamadı: {_WHY.get(_reason(no), _reason(no))}.")
+        self._pump()
+        return True
+
+    # -- the queue ---------------------------------------------------------------------------------------------
+
+    def _pumps(self):
+        while not self._halt.wait(self._every):
+            if self._shown:
+                _quiet(self._pump)  # a failed round is tried again; this thread stays
+
+    def _pump(self):
+        done = self._queue.pump()
+        with self._shown_lock:  # one at a time: an older list never replaces a newer one
+            before, self._shown = self._shown, tuple((w.run_id, self._line(w), self._since[w.run_id]) for w in self._queue.waiting())
+            changed = self._shown != before
+        for run, got in done:
+            if type(got) is not str:
+                self._tell(0, f"“{self._titles.get(run, run)}” başlatılamadı: {_WHY.get(_reason(got), _reason(got))}.")
+        if changed or done:
+            self._tell(2)
+
+    def _line(self, item):
+        why = item.reason or ""
+        text = "bellek ya da disk boşluğu bekleniyor" if why.startswith("mem.") else _HOLD.get(why, "boş yer bekleniyor")
+        return f"{self._titles.get(item.run_id, item.run_id)} · {text}"
+
+    def _gate(self):
+        if self._halt.is_set():
+            return work_supervisor.Refused("closed")
+        now = self._wall()
+        return work_supervisor.e6_gate(work_usage.read_usage(*self._usage, now=now), now)
+
+    def _memory(self):
+        now, seen = self._clock(), self._sense()
+        self._ok_since, ok_for = n6_sensors.release_timer(self._ok_since, seen, now)
+        got = work_supervisor.memory_hold(work_supervisor.DEFAULT_POLICY, seen.free_ram_gb, self._held, ok_for,
+                                          commit_pct=seen.commit_pct, disk_free_gb=seen.free_disk_gb)
+        self._held = got.action == "wait"
+        return got
+
+
+def _quiet(call):
+    try:
+        call()
+    except Exception:  # noqa: BLE001
+        return
+
+
+def _work_starts(runs, root, folder, boot, wall, clock, cards, **more):
+    """The start object over this service root, or None without the card pieces: then Başlat stays not_available.
+    cards(path) gives (store, card api, tap check), by default _card_pieces."""
+    try:
+        redact = talk_tg_wire.speech_redactor()
+        usage = (root / "build" / "conveyor" / "status.json", root / "build" / "ledger" / "slices.jsonl")
+        made = WorkStarts(runs, folder, root.joinpath(*job_sources.WORK_DB), boot, usage, wall=wall, clock=clock,
+                          cards=cards(folder / "plan_cards.jsonl"), redact=redact, **more)
+        return made if made.can_start else None
+    except Exception:  # noqa: BLE001 - no store or a bad piece: nothing can be started
+        return None
+
+
+def _card_pieces(path):
+    """AC2WIRE1RL: (store, card api, tap check) over the one card file; None when it cannot open, so nothing can start."""
+    store = talk_card_store.open_store(path)
+    return None if _refused(store) else (store, talk_card, talk_card_source.check_tap)
+
+
 def default_parts() -> dict:
     return {"lock": local_service.InstanceLock.take, "registry": devices.Registry, "store": keystore.default,
             "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
             "brain": None, "telegram": None, "secret_reader": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
+            "day_interval": DAY_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
-            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs,
+            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "cards": _card_pieces,
             "screen": dora_screen.screen, "tz": local_service.local_offset}
 
 
@@ -170,9 +467,11 @@ class Host:
         self._mutex = threading.Lock()
         self._running, self._step = False, ""
         self._lock = self._service = self._log = self._tg = self._thread = self._registry = self._attach = None
+        self._day_thread, self._day_lock = None, threading.Lock()  # DAYTICK2: the timer; one tick at a time
         self._speaker = self._outbox = None
         self._tts = self._closer = None  # F16: the Speaker's engine and the one thread that closes it
         self._boot = ""
+        self._starts = None
         self._work = None  # JOBPROC1: the work-run children (job_sources.WorkRuns)
         self._servers = {}
         self._wake, self._halt = _Wake(), threading.Event()
@@ -265,6 +564,10 @@ class Host:
             self._begin("phone_copy", say)
             self._thread = threading.Thread(target=self._phone, name="face-phone-copy", daemon=True)
             self._thread.start()
+        self._begin("day_timer", say)  # last: from here on it can see whether a phone loop runs
+        timer = threading.Thread(target=self._day_loop, name="face-day-tick", daemon=True)
+        timer.start()  # kept only once it runs: _stop_all joins it, and an unstarted thread cannot be joined
+        self._day_thread = timer
         return None
 
     def _make_service(self, root, say):
@@ -327,6 +630,8 @@ class Host:
                     got = None
                 if type(got) is not list:
                     say("work_run kurtarma: atlandi")
+                if self._work is not None and p.get("starts") is not None:  # AC2WIRE1: the one queue over this runner
+                    self._starts = p["starts"](self._work, Path(root), talk / "state", self._boot, p["wall"], p["clock"], p.get("cards"))
             said = []  # SPEAKPORT1U / K41-b: the list the service fills and the one Speaker reads
             self._speaker = self._make_speaker(say, said, jobs)
             files = file_blobs.FileBlobs()  # ATTINTAKE1R: one store, filled by the sink and taken by the service
@@ -346,7 +651,8 @@ class Host:
                                                  requests=conv_request.Writer(talk / "state"), wall=p["wall"],
                                                  files=files, feed=feed, feed_clock=p["clock"], focus=topics,
                                                  **{"attachments": self._attach, "runs": self._work, "tz": p["tz"],
-                                                    "day_text": self.day_text, **phone})
+                                                    "day_text": self.day_text, **phone,
+                                                    **({} if self._starts is None else {"starts": self._starts})})
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
             self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word
         except BaseException:
@@ -357,6 +663,7 @@ class Host:
         if callable(getattr(stt, "submit", None)) and isinstance(self._jobs, job_sources.Sources):
             stt = job_sources.Dictations(stt, self._jobs, dictation._TRACKED)  # JOBSRC1FIX: upload = job
         self._service = dictation.DictationService(inner, stt, files=files)
+        self._service.can_start = getattr(inner, "can_start", None) is True  # the view reads it on the outer service
         return None
 
     def _make_speaker(self, say, said, jobs):
@@ -462,10 +769,23 @@ class Host:
                 self._counts["phone_errors"] += 1
                 delay = backoff(delay)
 
+    def _day_loop(self):
+        """DAYTICK2: the service's own timer. A living phone loop stays the only caller of _day_tick; without
+        one (Telegram off, or its thread died) this one calls it. It waits first and ends with halt."""
+        while not self._halt.wait(self._p["day_interval"]):
+            phone = self._thread
+            if phone is None or not phone.is_alive():
+                self._day_tick()
+
     def _day_tick(self):
+        """One caller at a time: the check of the sent day and its claim are one step for a second caller."""
+        with self._day_lock:
+            self._day_once()
+
+    def _day_once(self):
         """DAYTICK1: from 21:30 local, once a day, the day summary as one reply line in the talk log; the
         phone step then sends it like any reply. The sent day is written first: a crash between the two
-        loses one summary, never sends two. Any failure is counted and never stops the phone loop."""
+        loses one summary, never sends two. Any failure is counted and never stops the loop that calls it."""
         try:
             wall = self._p["wall"]()
             minute, today = day_summary.local_minute(wall), day_summary.local_day(wall)
@@ -494,7 +814,7 @@ class Host:
             self._day_write(path, today)
             if self._log.append(key, line) not in ("ok", "exists"):
                 raise RuntimeError("append failed")
-        except Exception:  # noqa: BLE001 - counted; the phone step runs either way
+        except Exception:  # noqa: BLE001 - counted; the calling loop goes on either way
             self._counts["day_tick_errors"] += 1
 
     def day_text(self, wall):
@@ -563,6 +883,11 @@ class Host:
                 ok = not self._closer.is_alive() and ok
             except Exception:  # noqa: BLE001 - no thread to close it with: the stop is not done
                 ok = False
+        if self._starts is not None:  # AC2WIRE1: before the runner, so nothing new starts while it closes
+            try:
+                ok = self._starts.close() is True and ok
+            except Exception:  # noqa: BLE001
+                ok = False
         if self._work is not None:  # JOBPROC1: closing each job object kills its work-run child
             try:
                 ok = self._work.close_all(max(0.0, end - time.monotonic())) is True and ok
@@ -573,6 +898,10 @@ class Host:
             self._thread.join(max(0.0, end - time.monotonic()))
             if self._thread.is_alive():
                 return "still_running"  # the sender may be inside a send: the core keeps the lock until it exits
+        if self._day_thread is not None:
+            self._day_thread.join(max(0.0, end - time.monotonic()))
+            if self._day_thread.is_alive():
+                return "still_running"  # inside a tick: it may still write the talk log
         if self._service is not None:
             ok = self._quiet_stop(self._service, max(0.0, end - time.monotonic())) and ok
             self._save_jobs(end)  # the jobs this stop ended
@@ -593,11 +922,11 @@ class Host:
         finally:
             if self._service is None and self._lock is not None:
                 self._lock.release()  # never handed to a service: release it here
-            self._lock = self._service = self._thread = self._tg = None
+            self._lock = self._service = self._thread = self._day_thread = self._tg = None
             self._speaker = self._outbox = self._tts = self._closer = None
 
     def stop(self, timeout=5.0):
-        """Servers, then the phone-copy loop, then the core: "stopped" or "still_running"."""
+        """Servers, then the phone-copy loop and the day timer, then the core: "stopped" or "still_running"."""
         if type(timeout) not in (int, float) or not 0 <= timeout <= 3600:
             timeout = 5.0
         with self._mutex:
@@ -607,7 +936,7 @@ class Host:
                 got = "still_running"
             if got == "stopped":
                 self._running, self._lock, self._service, self._thread, self._tg = False, None, None, None, None
-                self._speaker = self._outbox = self._tts = self._closer = None
+                self._day_thread = self._speaker = self._outbox = self._tts = self._closer = None
             return got
 
     def status(self):

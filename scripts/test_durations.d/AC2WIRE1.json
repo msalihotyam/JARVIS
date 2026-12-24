@@ -1,0 +1,11 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_job_sources.IntakeReportTest": 0.1,
+  "tests.test_face_service_host.WorkStartsTest": 1.0,
+  "tests.test_face_service_host.WorkStartsEndsTest": 1.5,
+  "tests.test_face_service_host.StartHostTest": 5.0,
+  "tests.test_face_local_service.StartOwnedTests": 0.1,
+  "tests.test_face_local_service.StartCommandTests": 0.1
+ }
+}

@@ -336,6 +336,197 @@ class DayJournalTickTests(DayTickTests.__base__):
         self.assertEqual(text.splitlines()[-1], "… ve 5 iş daha")
 
 
+class Watched(dict):
+    """The host's parts; every read of day_interval is one look of the timer, counted and notified."""
+
+    def __init__(self, parts, cond):
+        super().__init__(parts)
+        self.cond, self.looks = cond, 0
+
+    def __getitem__(self, key):
+        if key == "day_interval":
+            with self.cond:
+                self.looks += 1
+                self.cond.notify_all()
+        return super().__getitem__(key)
+
+
+class AppendThenRaise(RaisingLog):
+    def append(self, key, line):
+        self.inner.append(key, line)
+        return super().append(key, line)
+
+
+class DayTimerTests(unittest.TestCase):
+    """DAYTICK2: the service's own timer calls _day_tick when no phone loop runs. Real threads, waited on by
+    events; every timeout is a hang guard only."""
+
+    summaries = DayTickTests.summaries
+
+    def setUp(self):
+        DayTickTests.setUp(self)
+        self.cond, self.ticks, self.events = threading.Condition(), [], []
+
+    def start(self, telegram=False, log=None, before=None, **parts):
+        from tests import test_face_service_host as tsh
+        cfg = tsh.config()
+        if telegram:
+            tg = dict.fromkeys(service_host.TELEGRAM_KEYS, object())
+            tg["redact"] = None
+            cfg = tsh.config(telegram_enabled=True)
+            parts = {"telegram": lambda *_a: tg, "phone_interval": 0.01, "phone_step": lambda *_a, **_k: None, **parts}
+        got, _state = tsh.fakes(self.events, wall=self.wall, day_interval=0.01, screen=lambda _t: (True, ""), **parts)
+        host = service_host.build(self.root, cfg, got)
+        host._p = Watched(host._p, self.cond)
+        tick = host._day_tick
+
+        def seen():
+            tick()
+            with self.cond:
+                self.ticks.append(threading.current_thread().name)
+                self.cond.notify_all()
+        host._day_tick = seen
+        if before is not None:
+            before(host)
+        self.addCleanup(host.stop, 10.0)
+        self.assertIsNone(host.start())
+        return host
+
+    def wall(self):
+        return self.now[0]
+
+    def wait(self, check):
+        with self.cond:
+            self.assertTrue(self.cond.wait_for(check, 60))
+
+    def more_ticks(self, n):
+        want = len(self.ticks) + n
+        self.wait(lambda: len(self.ticks) >= want)
+
+    def test_neg_phone_on_writes_one_summary_not_two(self):
+        host = self.start(telegram=True)
+        self.wait(lambda: len(self.ticks) >= 3 and host._p.looks >= 5)
+        self.assertEqual(host.stop(10.0), "stopped")
+        self.assertEqual(set(self.ticks), {"face-phone-copy"})  # the timer looked, the phone loop alone called
+        self.assertEqual([x["key"] for x in self.summaries()], ["reply:daysum-2026-12-17"])
+
+    def test_neg_busy_phone_loop_stays_the_only_caller(self):
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        self.now[0] = wall(17, 21, 29)
+        host = self.start(telegram=True, phone_step=lambda *_a, **_k: hold.wait(60))
+        self.wait(lambda: len(self.ticks) == 1)
+        self.now[0] = wall(17, 21, 30)
+        looks = host._p.looks
+        self.wait(lambda: host._p.looks >= looks + 4)
+        self.assertEqual((self.ticks, self.summaries()), (["face-phone-copy"], []))
+        hold.set()
+
+    def test_dead_phone_loop_leaves_the_day_to_the_timer(self):
+        self.start(telegram=True, before=lambda host: setattr(host, "_phone", lambda: None))
+        self.more_ticks(2)
+        self.assertEqual((set(self.ticks), len(self.summaries())), ({"face-day-tick"}, 1))
+
+    def test_neg_halt_stops_the_timer(self):
+        self.now[0] = wall(17, 21, 29)
+        host = self.start()
+        self.more_ticks(1)
+        timer = host._day_thread
+        self.assertEqual(host.stop(10.0), "stopped")
+        self.assertFalse(timer.is_alive())
+        self.assertIsNone(host._day_thread)
+        self.assertEqual((self.summaries(), self.state.exists()), ([], False))
+
+    def test_neg_stop_waits_for_a_tick_in_progress(self):
+        inside, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def slow(*_a, **_k):
+            inside.set()
+            go.wait(60)
+            return day_summary.EMPTY
+        with mock.patch.object(day_summary, "summarize_at", slow):
+            host = self.start()
+            self.assertTrue(inside.wait(60))
+            self.assertEqual(host.stop(0.05), "still_running")
+            self.assertNotIn("stop service", self.events)  # the core keeps the lock while the tick may write
+            go.set()
+            self.assertEqual(host.stop(10.0), "stopped")
+        self.assertIn("stop service", self.events)
+
+    def test_neg_tick_error_never_stops_the_service(self):
+        self.now[0] = wall(17, 21, 29)
+        host = self.start()
+        host._p["wall"] = mock.Mock(side_effect=RuntimeError("clock"))
+        self.now[0] = wall(17, 21, 30)
+        self.wait(lambda: host._counts["day_tick_errors"] >= 3)
+        self.assertTrue(host._running and host._day_thread.is_alive())
+        self.assertNotIn("stop service", self.events)
+        host._p["wall"] = self.wall
+        self.more_ticks(2)
+        self.assertEqual(len(self.summaries()), 1)
+
+    def test_neg_failed_timer_start_unwinds_the_service(self):
+        from tests import test_face_service_host as tsh
+        real = threading.Thread.start
+
+        def start(thread):
+            if thread.name == "face-day-tick":
+                raise RuntimeError("can't start new thread")
+            real(thread)
+        got, _state = tsh.fakes(self.events, wall=self.wall)
+        host = service_host.build(self.root, tsh.config(), got)
+        with mock.patch.object(threading.Thread, "start", start):
+            failed = host.start()
+        self.assertEqual((type(failed), failed.step), (service_host.StartFailure, "day_timer"))
+        self.assertIn("stop service", self.events)
+
+    def test_neg_restart_after_the_summary_writes_none(self):
+        first = self.start()
+        self.more_ticks(1)
+        self.assertEqual((first.stop(10.0), len(self.summaries())), ("stopped", 1))
+        with mock.patch.object(day_summary, "summarize_at", side_effect=AssertionError("not asked")) as asked:
+            second = self.start()
+            self.more_ticks(3)
+            self.assertEqual((asked.call_count, second._counts["day_tick_errors"]), (0, 0))
+        self.assertEqual(len(self.summaries()), 1)
+
+    def test_no_telegram_writes_the_summary_once(self):
+        host = self.start()
+        self.more_ticks(4)
+        self.assertEqual(self.summaries(), [{"key": "reply:daysum-2026-12-17", "kind": "reply", "time": 1,
+                                             "text": day_summary.EMPTY}])
+        self.assertEqual((set(self.ticks), host._counts["day_tick_errors"]), ({"face-day-tick"}, 0))
+        self.assertIsNone(host._tg)  # Telegram stays off
+
+    def test_neg_store_that_raises_after_the_append_keeps_the_day(self):
+        host = DayTickTests.host(self, log=AppendThenRaise(self.log))
+        for _ in range(3):
+            host._day_tick()
+        self.assertEqual((host._log.calls, len(self.summaries()), host._counts["day_tick_errors"]), (1, 1, 1))
+
+    def test_neg_second_caller_between_check_and_claim_is_kept_out(self):
+        host = DayTickTests.host(self)
+        first, second, calls = threading.Event(), threading.Event(), []
+
+        def text(*_a, **_k):  # runs after the check of the sent day and before its claim
+            calls.append(1)
+            if len(calls) == 1:
+                first.set()
+                second.wait(0.5)  # only a tick without its lock gets a second caller in here
+            else:
+                second.set()
+            return day_summary.EMPTY
+        with mock.patch.object(day_summary, "summarize_at", text):
+            one, two = (threading.Thread(target=host._day_tick) for _ in range(2))
+            one.start()
+            self.assertTrue(first.wait(60))
+            two.start()
+            one.join(60)
+            two.join(60)
+        self.assertEqual((len(calls), len(self.summaries()), host._counts["day_tick_errors"]), (1, 1, 0))
+
+
 class _Drawn:
     """Each drawn view notifies a Condition, so the test waits on events, not time."""
 
@@ -375,7 +566,7 @@ class DayShowHostTests(unittest.TestCase):
         store = NS(load=lambda *_a: fport.Refusal("missing"), load_address=lambda *_a: fport.Refusal("missing"),
                    save=lambda *_a: None, save_address=lambda *_a: None)
         parts = {"store": lambda: store, "brain": tsh.Brain, "clock": clock, "wall": lambda: wall(17, 21, 30),
-                 "service": service, "serve": serve, "server_options": {},
+                 "service": service, "serve": serve, "server_options": {}, "day_interval": 3600,
                  "dictation": tsh._no_home_dictation, "tts": tsh._no_tts}
         host = service_host.build(Path(tmp.name), service_config.ServiceConfig(), parts)
         self.assertIsNone(host.start())
@@ -437,8 +628,8 @@ class DayShowHostTests(unittest.TestCase):
 
         def started():
             parts = {"store": lambda: store, "brain": tsh.Brain, "clock": clock, "wall": lambda: wall(17, 21, 30),
-                     "service": service, "serve": serve, "server_options": {}, "screen": lambda _t: (True, ""),
-                     "dictation": tsh._no_home_dictation, "tts": tsh._no_tts}
+                     "service": service, "serve": serve, "server_options": {}, "day_interval": 3600,
+                     "screen": lambda _t: (True, ""), "dictation": tsh._no_home_dictation, "tts": tsh._no_tts}
             host = service_host.build(Path(tmp.name), service_config.ServiceConfig(), parts)
             with mock.patch.object(job_sources, "make", lambda state: real(state, clock=lambda: wall(17, 9, 0))):
                 self.assertIsNone(host.start())
@@ -471,6 +662,49 @@ class DayShowHostTests(unittest.TestCase):
         for name, rows in (("local", svc.view(fport.LOCAL_DEVICE).rows), ("remote", wire.decode_view(body)[2].rows)):
             with self.subTest(view=name):
                 self.assertEqual(day(rows), [(fport.WHO["system"], want)])
+
+    def test_no_telegram_summary_is_shown_in_local_and_remote_views(self):
+        """DAYTICK2 / CK13: Telegram off; nobody calls _day_tick here, the service's own timer does."""
+        from jarvis.face import port as fport
+        from jarvis.face import service_config, wire
+        from tests import test_face_service_host as tsh
+        from tests.test_face_net_server import Harness, req
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ticks, cond = [1000.0], threading.Condition()
+
+        def clock():
+            ticks[0] += 0.01
+            return ticks[0]
+
+        def service(*a, view, **k):
+            return local_service.LocalService(*a, view=_Drawn(view, cond), **k)
+
+        def serve(*_a, **_k):
+            listening = threading.Event()
+            listening.set()
+            return NS(listening=listening, stop=lambda *_a: "stopped")
+        store = NS(load=lambda *_a: fport.Refusal("missing"), load_address=lambda *_a: fport.Refusal("missing"),
+                   save=lambda *_a: None, save_address=lambda *_a: None)
+        parts = {"store": lambda: store, "brain": tsh.Brain, "clock": clock, "wall": lambda: wall(17, 21, 30),
+                 "service": service, "serve": serve, "server_options": {}, "day_interval": 0.01,
+                 "screen": lambda _t: (True, ""), "dictation": tsh._no_home_dictation, "tts": tsh._no_tts}
+        host = service_host.build(Path(tmp.name), service_config.ServiceConfig(), parts)
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop, 5.0)
+        svc = host._service
+
+        def day(rows):
+            return [(r.who, r.text) for r in rows if r.text == day_summary.EMPTY]
+        with cond:  # every draw notifies; the timeout is only a hang guard, never asserted on
+            self.assertTrue(cond.wait_for(lambda: day(svc.view(fport.LOCAL_DEVICE).rows), 60))
+        h = Harness(self, service=svc)
+        _dev, key = h.pair("remote")
+        status, body = h.ask(req("GET", "/view?since=0", key=key))
+        self.assertEqual(status, 200)
+        for name, rows in (("local", svc.view(fport.LOCAL_DEVICE).rows), ("remote", wire.decode_view(body)[2].rows)):
+            with self.subTest(view=name):
+                self.assertEqual(day(rows), [(fport.WHO["system"], day_summary.EMPTY)])
 
 
 if __name__ == "__main__":
