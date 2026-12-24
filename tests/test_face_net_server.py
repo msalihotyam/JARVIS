@@ -519,6 +519,67 @@ class PeerMapTests(unittest.TestCase):
         self.fail_auth(h, "100.64.0.4")
         self.assertEqual(list(h.server._peers), ["100.64.0.2", "100.64.0.3", "100.64.0.4"])
 
+    def test_live_failure_count_not_pruned_at_cap(self):  # PPNET1
+        h = Harness(self, max_peers=3)
+        _device, key = h.pair()
+        self.fail_auth(h, TAIL, net_server.MAX_FAILURES)
+        self.fail_auth(h, "100.64.0.2", net_server.MAX_FAILURES)
+        h.mono[0] = net_server.LOCK_SECONDS  # both lockouts are over
+        self.fail_auth(h, TAIL, net_server.MAX_FAILURES - 1)
+        self.fail_auth(h, "100.64.0.3")
+        self.fail_auth(h, "100.64.0.4")  # at the cap: only the address with no failure since its lockout goes
+        self.assertEqual(list(h.server._peers), [TAIL, "100.64.0.3", "100.64.0.4"])
+        self.fail_auth(h, TAIL)  # the kept count reaches the limit, so the right key is refused too
+        self.assertEqual(h.ask(req("GET", "/view?since=0", key=key), TAIL), (401, b""))
+
+    def test_expired_until_reset_on_new_failure(self):  # PPNET1
+        h = Harness(self)
+        self.fail_auth(h, TAIL, net_server.MAX_FAILURES)
+        self.assertEqual(h.server._peers, {TAIL: [0, net_server.LOCK_SECONDS]})
+        h.mono[0] = net_server.LOCK_SECONDS  # the first moment the lock is over
+        self.fail_auth(h, TAIL)
+        self.assertEqual(h.server._peers, {TAIL: [1, float("-inf")]})
+
+    def test_failures_during_a_lockout_keep_the_lock_and_are_not_pruned_after_it(self):  # PPNET1
+        h = Harness(self, max_peers=2)
+        self.fail_auth(h, TAIL, net_server.MAX_FAILURES)
+        h.mono[0] = net_server.LOCK_SECONDS - 1
+        self.fail_auth(h, TAIL, 2)
+        self.assertEqual(h.server._peers, {TAIL: [2, net_server.LOCK_SECONDS]})  # the running lock is not cut short
+        self.fail_auth(h, "100.64.0.2", net_server.MAX_FAILURES)
+        h.mono[0] += net_server.LOCK_SECONDS  # both are over; only the second has no failure since
+        self.fail_auth(h, "100.64.0.3")
+        self.assertEqual(list(h.server._peers), [TAIL, "100.64.0.3"])
+
+    def test_a_running_lock_is_not_pruned_as_expired(self):  # PPNET1
+        h = Harness(self, max_peers=2)
+        self.fail_auth(h, "100.64.0.1")
+        self.fail_auth(h, "100.64.0.2", net_server.MAX_FAILURES)
+        h.mono[0] = net_server.LOCK_SECONDS - 1
+        self.fail_auth(h, "100.64.0.3")  # nothing is over, so the oldest entry goes and the lock stays
+        self.assertEqual(list(h.server._peers), ["100.64.0.2", "100.64.0.3"])
+
+    def test_a_phone_failing_while_others_fill_the_table_keeps_its_exact_count(self):  # PPNET1, CK10
+        h = Harness(self, max_peers=8)
+        for who in [TAIL] + [peer(i) for i in range(7)]:
+            self.fail_auth(h, who, net_server.MAX_FAILURES)
+        h.mono[0] = net_server.LOCK_SECONDS  # a full table of ended lockouts
+        start, statuses = threading.Barrier(5), []
+
+        def fail(who, times):
+            start.wait(30)
+            for _ in range(times):
+                statuses.append(h.ask(req("GET", "/view?since=0"), who))
+        threads = [threading.Thread(target=fail, args=(TAIL, 4), daemon=True)]
+        threads += [threading.Thread(target=fail, args=(peer(100 + i), 1), daemon=True) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(statuses, [(401, b"")] * 8)
+        self.assertEqual(h.server._peers, {who: [n, float("-inf")] for who, n in
+                                           [(TAIL, 4)] + [(peer(100 + i), 1) for i in range(4)]})
+
     def test_a_cap_of_one_keeps_only_the_newest_peer(self):  # AUD3R-S1-PSFIX: a cap below 1 is refused at serve()
         h = Harness(self, max_peers=1)
         self.fail_auth(h, "100.64.0.1", 2)

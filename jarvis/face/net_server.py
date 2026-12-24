@@ -461,11 +461,13 @@ class Server:
         with self._lock:
             now = self._monotonic()
             if peer not in self._peers and len(self._peers) >= self._max_peers:
-                for old in [p for p, (_, until) in self._peers.items() if float("-inf") < until <= now]:
-                    del self._peers[old]  # expired lockouts go first
+                for old in [p for p, (tally, until) in self._peers.items() if not tally and until <= now]:
+                    del self._peers[old]  # expired lockouts go first; one that failed again since is kept
                 if self._peers and len(self._peers) >= self._max_peers:
                     del self._peers[next(iter(self._peers))]  # then the oldest entry (first seen)
             entry = self._peers.setdefault(peer, list(_CLEAN))
+            if entry[1] <= now:
+                entry[1] = _CLEAN[1]  # PPNET1: the old lock is over; a running one keeps its end
             entry[0] += 1
             if entry[0] >= self._max_failures:
                 entry[:] = [0, now + self._lock_seconds]
