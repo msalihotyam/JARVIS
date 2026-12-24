@@ -368,7 +368,9 @@ PACE_DEFAULTS = {"mode": "full_burn", "window_start": None, "days": 7,
                                              "LaptopControl - Çanta"],  # LaptopControl bag profile
                  # CONVCAP: max_lanes paces only Claude-quota lanes; codex/jules lanes have their own caps
                  "codex_max": 1, "jules_max": 2}
-MAX_LANES_CAP = 8  # pace.json max_lanes / lanes_* are clamped to 1..MAX_LANES_CAP; codex/jules_max 0..
+MAX_LANES_CAP = 12  # pace.json max_lanes / lanes_* are clamped to 1..MAX_LANES_CAP (upper clamp only)
+CODEX_MAX_CAP = 8  # pace.json codex_max: 0..this, else the file is rejected; not tied to MAX_LANES_CAP
+JULES_MAX_CAP = 8  # pace.json jules_max: the same
 # Presence modes (CONV6, LaptopControl v1.3 plan Phase A): user idle time picks present/away.
 PRESENT_IDLE_S = 60  # idle under this: present (away: idle >= pace.json away_after_min)
 PRESENCE_HOLD_S = 120  # hysteresis: the new state must hold this long before it counts
@@ -5964,8 +5966,9 @@ class Conveyor:
                     raise ValueError(f"{k} {p[k]!r}")
             for k in lane_keys:  # min_lanes 0 (exactly) = wait for the pace line; the others stay >= 1
                 p[k] = min(MAX_LANES_CAP, max(0 if k == "min_lanes" and p[k] == 0 else 1, int(p[k])))
-            for k in ("codex_max", "jules_max"):  # CONVCAP: rejected, not clamped; 0 stops that worker
-                if isinstance(p[k], bool) or not isinstance(p[k], int) or not 0 <= p[k] <= MAX_LANES_CAP:
+            for k, cap in (("codex_max", CODEX_MAX_CAP), ("jules_max", JULES_MAX_CAP)):
+                # CONVCAP: rejected, not clamped; 0 stops that worker
+                if isinstance(p[k], bool) or not isinstance(p[k], int) or not 0 <= p[k] <= cap:
                     raise ValueError(f"{k} {p[k]!r}")
             if "salih_keep_pct" in p and (isinstance(p["salih_keep_pct"], bool) or
                                           not isinstance(p["salih_keep_pct"], int) or

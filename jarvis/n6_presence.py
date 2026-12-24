@@ -39,7 +39,9 @@ STATES = (PRESENT, AWAY)
 # Copied from scripts/conveyor.py (not importable, must not be wired); a test pins them.
 PRESENT_IDLE_S = 60
 PRESENCE_HOLD_S = 120
-MAX_LANES_CAP = 8
+MAX_LANES_CAP = 12
+CODEX_MAX_CAP = 8
+JULES_MAX_CAP = 8
 PACE_DEFAULTS: dict[str, object] = {
     "lanes_present": 3, "lanes_away": 5, "away_after_min": 10, "power_switch": False}
 POWER_PLANS = {PRESENT: "JarvisWatch", AWAY: "JarvisFocus"}  # the allowlist
@@ -92,7 +94,7 @@ def _conveyor_rejects(p: dict[str, object]) -> bool:
         v = p.get(k, 1)
         if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
             return True
-    if not all(_int_in(p, k, MAX_LANES_CAP) for k in ("codex_max", "jules_max")) or \
+    if not _int_in(p, "codex_max", CODEX_MAX_CAP) or not _int_in(p, "jules_max", JULES_MAX_CAP) or \
             not _int_in(p, "salih_keep_pct", KEEP_MAX) or \
             not isinstance(p.get("salih_keep_window", ""), str) or \
             not _words(cmd) or (p["power_switch"] and not cmd) or \

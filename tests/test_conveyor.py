@@ -2406,22 +2406,29 @@ class TestPaceGovernor(TestUsageGuard):
             self.assertIn(conveyor.PACE_BAD_ID, self.attn())
             self.assertEqual((self.base / "pace.json").read_text(encoding="utf-8"), bad)  # left as is
 
-    def lanes_for_8(self, pct):
-        """Effective max lanes for one reading, eight prompts waiting."""
+    def lanes_for_8(self, pct, names="ABCDEFGH"):
+        """Effective max lanes for one reading, eight prompts waiting (or the given names)."""
         self.ledger(pct)
-        for n in "ABCDEFGH":
+        for n in names:
             self.drop(f"{n}.md", HDR.format(n))
         with mock.patch.object(self.c, "pace_gate", return_value=None):  # PACERAMP1FIX: bands only; gate in TestPaceRamp
             self.c.pass_once()
         return len(self.fake.bg_calls())
 
     def test_max_lanes_clamp(self):
-        for raw, want in ((0, 1), (-4, 1), (1, 1), (5, 5), (6, 6), (7, 7), (8, 8), (9, 8), (40, 8), (4.9, 4)):
+        for raw, want in ((0, 1), (-4, 1), (1, 1), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9),
+                          (12, 12), (40, 12), (4.9, 4)):
             self.fresh()
             self.pace(max_lanes=raw)
-            self.assertEqual(self.lanes_for_8(10), want, raw)
+            self.assertEqual(self.lanes_for_8(10, "ABCDEFGHIJKLM"), want, raw)
             self.assertEqual(self.status()["pace"]["max_lanes"], want)
             self.assertIsNone(self.status()["pace"]["error"])
+
+    def test_neg_thirteen_is_clamped_to_twelve(self):  # LANECAP1: 13 prompts wait, one is left over
+        self.pace(max_lanes=13)
+        self.assertEqual(self.lanes_for_8(10, "ABCDEFGHIJKLM"), 12)
+        self.assertEqual(self.status()["pace"]["max_lanes"], 12)
+        self.assertIsNone(self.status()["pace"]["error"])
 
     def test_max_lanes_not_a_number_is_invalid(self):
         for bad in ('"5"', "true", "null"):
@@ -2509,7 +2516,8 @@ class TestPaceGovernor(TestUsageGuard):
 
     def test_min_lanes_clamped_like_the_other_lane_keys(self):
         self.pace(mode="paced", window_start=conveyor.iso(self.t - 3.5 * 86400), min_lanes=40)
-        self.assertEqual(self.lanes_for_8(80), 8)  # clamped to MAX_LANES_CAP; no max_lanes set
+        # clamped to MAX_LANES_CAP; no max_lanes set
+        self.assertEqual(self.lanes_for_8(80, "ABCDEFGHIJKLM"), 12)
         self.assertIsNone(self.status()["pace"]["error"])
 
     def test_min_lanes_zero_waits_for_the_line_without_a_hold(self):  # PACE0
@@ -2665,7 +2673,7 @@ class TestConvCap(Base):
 
     def test_bad_worker_caps_rejected_like_other_pace_keys(self):
         for key in ("codex_max", "jules_max"):
-            for bad in (-1, True, False, "1", 1.5, None, conveyor.MAX_LANES_CAP + 1):
+            for bad in (-1, True, False, "1", 1.5, None, 9, conveyor.MAX_LANES_CAP):
                 with self.subTest(key=key, value=bad):
                     self.fresh()
                     self.pace(**{key: bad})
@@ -2673,13 +2681,20 @@ class TestConvCap(Base):
                     self.assertTrue(self.status()["pace"]["error"])
                     self.assertIn(conveyor.PACE_BAD_ID, self.attn())
                     self.assertEqual(getattr(self.c, key), conveyor.PACE_DEFAULTS[key])
-            for good in (0, conveyor.MAX_LANES_CAP):
+            for good in (0, 8):  # their own cap, not MAX_LANES_CAP
                 with self.subTest(key=key, value=good):
                     self.fresh()
                     self.pace(**{key: good})
                     self.c.pass_once()
                     self.assertIsNone(self.status()["pace"]["error"])
                     self.assertEqual(getattr(self.c, key), good)
+
+    def test_neg_codex_max_nine_is_rejected(self):  # LANECAP1: the lane cap of 12 is not the codex cap
+        self.pace(codex_max=9, lanes_present=10)
+        self.c.pass_once()
+        self.assertIn("codex_max 9", self.status()["pace"]["error"])
+        self.assertIn(conveyor.PACE_BAD_ID, self.attn())
+        self.assertEqual(self.c.codex_max, conveyor.PACE_DEFAULTS["codex_max"])
 
     def test_unknown_or_auto_worker_counts_as_claude(self):
         self.c.max_lanes, self.c.codex_max, self.c.jules_max = 1, 1, 2
@@ -3149,14 +3164,34 @@ class TestPresence(Base):
         self.assertEqual(self.status()["pace"]["max_lanes"], 5)
 
     def test_lanes_present_away_from_pace_json_and_max_lanes_override(self):
-        self.pace(lanes_present=2, lanes_away=9)
+        self.pace(lanes_present=2, lanes_away=13)
         self.c.pass_once()
         self.assertEqual(self.status()["pace"]["max_lanes"], 2)
         self.go_away()
-        self.assertEqual(self.status()["pace"]["max_lanes"], 8)  # clamped to MAX_LANES_CAP
+        self.assertEqual(self.status()["pace"]["max_lanes"], 12)  # clamped to MAX_LANES_CAP
         self.pace(lanes_present=2, lanes_away=4, max_lanes=1)
         self.c.pass_once()
         self.assertEqual(self.status()["pace"]["max_lanes"], 1)  # a hand-set max_lanes wins
+
+    def test_lanes_away_ten_gives_ten_only_when_away(self):  # LANECAP1
+        self.pace(lanes_present=3, lanes_away=10)
+        for n in "ABCDEFGHIJKLM":
+            self.drop(f"{n}.md", HDR.format(n))
+        self.passes(2)
+        self.assertEqual(len(self.fake.bg_calls()), 3)
+        self.go_away()
+        self.passes(1)
+        self.assertEqual(len(self.fake.bg_calls()), 10)
+        self.assertEqual(self.status()["pace"]["max_lanes"], 10)
+
+    def test_present_stays_at_its_own_number(self):  # LANECAP1: the higher cap raises no number itself
+        self.pace(lanes_present=8, lanes_away=12)
+        for n in "ABCDEFGHIJKLM":
+            self.drop(f"{n}.md", HDR.format(n))
+        self.passes(4)
+        self.assertEqual(self.c.presence, "present")
+        self.assertEqual(len(self.fake.bg_calls()), 8)
+        self.assertEqual(self.status()["pace"]["max_lanes"], 8)
 
     def test_away_still_under_memory_guard_and_paced_bands(self):
         self.go_away()

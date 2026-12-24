@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_conveyor.TestPaceGovernor": 10.0, "tests.test_conveyor.TestPresence": 4.0, "tests.test_conveyor.TestConvCap": 2.0, "tests.test_n6_presence.PresenceTests": 1.0}}

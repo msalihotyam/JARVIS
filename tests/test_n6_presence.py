@@ -39,6 +39,8 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual(p.PRESENT_IDLE_S, conveyor.PRESENT_IDLE_S)
         self.assertEqual(p.PRESENCE_HOLD_S, conveyor.PRESENCE_HOLD_S)
         self.assertEqual(p.MAX_LANES_CAP, conveyor.MAX_LANES_CAP)
+        self.assertEqual(p.CODEX_MAX_CAP, conveyor.CODEX_MAX_CAP)
+        self.assertEqual(p.JULES_MAX_CAP, conveyor.JULES_MAX_CAP)
         self.assertEqual(p.POWER_PLANS, conveyor.POWER_PLANS)
         for k, v in p.PACE_DEFAULTS.items():
             self.assertEqual(v, conveyor.PACE_DEFAULTS[k], k)
@@ -77,20 +79,21 @@ class PresenceTests(unittest.TestCase):
         """Same accept/reject as the real Conveyor.load_pace (it drops a bad file whole)."""
         bad = ({"lanes_present": 2, "mode": "bogus"}, {"away_after_min": 1, "days": 0},
                {"power_switch": True}, {"mode": "paced"}, {"mode": "paced", "window_start": "x"},
-               {"codex_max": 9}, {"jules_max": True}, {"salih_keep_pct": 31},
+               {"codex_max": 9}, {"jules_max": 9}, {"jules_max": True}, {"salih_keep_pct": 31},
                {"salih_keep_window": 1}, {"claude_version": " v"}, {"power_switch_cmd": [""]},
                {"power_switch_query_cmd": []}, {"power_switch_skip_plans": "x"},
                {"autofix_fable": 1}, {"blocked_nudge_min": -1}, {"lanes_present": float("inf")})
         good = ({}, {"lanes_present": 10**400}, {"power_switch": True, "power_switch_cmd": ["x"]},
                 {"mode": "paced", "window_start": "2026-11-01T00:00:00"}, {"codex_max": 0},
-                {"salih_keep_pct": 30, "claude_version": "2.1"}, {"min_lanes": 0, "max_lanes": 1})
+                {"salih_keep_pct": 30, "claude_version": "2.1"}, {"min_lanes": 0, "max_lanes": 1},
+                {"codex_max": 8}, {"jules_max": 8})
         with tempfile.TemporaryDirectory() as tmp:
             fake = SimpleNamespace(base=Path(tmp), now=lambda: T0)
             for raw, ok in [(r, False) for r in bad] + [(r, True) for r in good]:
                 (Path(tmp) / "pace.json").write_text(json.dumps(raw), encoding="utf-8")
                 self.assertEqual(conveyor.Conveyor.load_pace(fake)[1] is None, ok, raw)
                 self.assertEqual(p.read_pace(raw) is not None, ok, raw)
-        self.assertEqual(p.read_pace({"lanes_present": 10**400}).lanes_present, 8)
+        self.assertEqual(p.read_pace({"lanes_present": 10**400}).lanes_present, 12)
 
     # --- hysteresis ---------------------------------------------------------
     def test_hold_boundary_and_one_switch_per_change(self) -> None:
@@ -136,7 +139,7 @@ class PresenceTests(unittest.TestCase):
         top = p.read_pace({"max_lanes": 2, "lanes_away": 7})
         self.assertEqual((p.lane_target(p.PRESENT, top), p.lane_target(p.AWAY, top)), (2, 2))
         clamp = p.read_pace({"lanes_present": -4, "lanes_away": 99, "away_after_min": 0.5})
-        self.assertEqual((clamp.lanes_present, clamp.lanes_away, clamp.away_after_min), (1, 8, 0.5))
+        self.assertEqual((clamp.lanes_present, clamp.lanes_away, clamp.away_after_min), (1, 12, 0.5))
         self.assertEqual(p.read_pace({"lanes_present": 2.9}).lanes_present, 2)
         self.assertIsNotNone(p.read_pace({"min_lanes": 0, "max_lanes": 1}))
 
