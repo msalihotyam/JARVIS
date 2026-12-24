@@ -54,7 +54,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
-# A limit of this reader alone. The attachment caps are higher (20 MiB, talk_attach and telegram_files),
+# A limit of this reader alone. The attachment caps are higher (20 MiB, talk_attach and the Telegram file module),
 # so a caller that reads attachments gets too_large between the two.
 MAX_BYTES = 5 * 1024 * 1024
 MAX_PAGES = 500
