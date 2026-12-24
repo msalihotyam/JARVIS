@@ -27,11 +27,14 @@ SLOW = 2000
 WAIT_S = 20.0
 REST = (1.0, 1.0, 0.0, 0.0)
 STEP = float(tokens.as_qml_dict()["space_8"])
+# Kalanlar can hold a stop button: it stays in place and is never fainter than 0.6 (R7).
+ARRIVALS = (("konveyor", (0.0, 1.0, STEP, 0.0)), ("kalanlar", (0.6, 1.0, 0.0, 0.0)))
 CODE = {"visible": True, "codeText": "482 913", "leftLabel": "4:59", "note": "Kodu diğer bilgisayarda gir."}
 PAIR = {"address": "100.64.0.7", "port": "48117", "code": "1234 5678", "name": "Nitro", "status": "idle",
         "message": "", "errors": {}, "canSubmit": True}
 WINDOW = """
 import QtQuick
+import QtQuick.Controls
 Window {
     id: win
     width: 900; height: 760; visible: true
@@ -56,6 +59,14 @@ PANE = """
         }
     }
 """
+# The real page behind Kalanlar, in a ScrollView as FaceWindow.qml has it.
+REMAINING = PANE.replace('Page { name: "Kalanlar" }', """ScrollView {
+        id: scroll
+        contentWidth: availableWidth
+        contentHeight: Math.max(availableHeight, remaining.implicitHeight)
+        RemainingTab { id: remaining; width: scroll.availableWidth; height: scroll.contentHeight }
+    }""")
+JOB = {"id": "job-1", "title": "Rapor", "state": "sürüyor", "stoppable": True, "reason": ""}
 SERVICE = "ServiceOff { anchors.fill: parent; visible: face.serviceOff }"
 SCREEN = "PairScreen { anchors.fill: parent; visible: win.shown }"
 LOADED = "Loader { anchors.fill: parent; active: win.shown; sourceComponent: PairScreen {} }"
@@ -69,7 +80,8 @@ class Face(QObject):
         super().__init__()
         self.values = {"tokens": {**tokens.as_qml_dict(), **motion}, "pane": {"tab": "kalanlar"},
                        "board": {"rows": "1"}, "serviceOff": False, "serviceNote": "", "serviceStarting": False,
-                       "pair": dict(PAIR), "pairCode": {"visible": False}}
+                       "pair": dict(PAIR), "pairCode": {"visible": False},
+                       "remaining": {}, "jobs": {"running": [JOB], "queued": [], "done": []}}
         self.calls: list = []
 
     def put(self, **values) -> None:
@@ -87,6 +99,12 @@ class Face(QObject):
     serviceStarting = Property(bool, lambda s: s.values["serviceStarting"], notify=changed)
     pair = Property("QVariantMap", lambda s: s.values["pair"], notify=changed)
     pairCode = Property("QVariantMap", lambda s: s.values["pairCode"], notify=changed)
+    remaining = Property("QVariantMap", lambda s: s.values["remaining"], notify=changed)
+    jobs = Property("QVariantMap", lambda s: s.values["jobs"], notify=changed)
+
+    @Slot(str)
+    def stopJob(self, job):
+        self.calls.append(("stopJob", job))
 
     @Slot(str)
     def press(self, name):
@@ -354,24 +372,57 @@ class Pages(unittest.TestCase):
         self.same_end(CARD, "pairCodeArrive", "pairCodeLoader",
                       (lambda: self.face.put(pairCode=CODE), lambda: self.face.put(pairCode={"visible": False})))
 
-    def test_the_new_tab_comes_from_its_own_side(self) -> None:
+    def test_konveyor_slides_in_and_kalanlar_only_fades(self) -> None:
         self.open(PANE, "paneArrive", shown=True, motion_medium=SLOW)
-        for key, side in (("konveyor", STEP), ("kalanlar", -STEP)) * 2:
+        for key, start in ARRIVALS * 2:
             self.tab(key)
             self.assertTrue(self.running())
-            self.assertEqual((0.0, 1.0, side, 0.0), self.picture("panePage"), key)
+            self.assertEqual(start, self.picture("panePage"), key)
             self.finish()
 
     def test_fast_tab_changes_end_on_the_last(self) -> None:
         self.open(PANE, "paneArrive", shown=True, motion_medium=SLOW)
-        for key, side in (("konveyor", STEP), ("kalanlar", -STEP)) * 2:       # each one while the last one runs
+        for key, start in ARRIVALS * 2:                                 # each one while the last one runs
             self.tab(key)
-            self.assertEqual((0.0, 1.0, side, 0.0), self.picture("panePage"), key)
+            self.assertEqual(start, self.picture("panePage"), key)
             self.half()
         self.assertTrue(self.find("paneBodyKalanlar").property("visible"))
         self.assertFalse(self.find("paneBodyKonveyor").property("visible"))
         self.finish()
         self.assertEqual(REST, self.picture("panePage"))
+
+    def test_stop_button_is_whole_from_the_first_frame(self) -> None:
+        """R7 on the real Kalanlar page: all four edges of Durdur are hit where they rest, and it can be seen."""
+        self.open(REMAINING, "paneArrive", shown=True, motion_medium=0)
+        self.scene()
+        stop = self.find("jobStop")
+        rest = stop.mapRectToScene(stop.boundingRect())
+        self.assertTrue(stop.isVisible() and rest.width() > 2 * STEP and rest.height() > 2 * STEP)
+        box = rest.toAlignedRect()
+        self.assertEqual(box, rest.toRect())                                  # whole pixels: the edge is the edge
+        mid = box.center()
+        edges = {"left": QPoint(box.left(), mid.y()), "right": QPoint(box.right(), mid.y()),
+                 "top": QPoint(mid.x(), box.top()), "bottom": QPoint(mid.x(), box.bottom())}
+        self.face.motion(SLOW)
+        for _ in range(2):
+            self.tab("konveyor")
+            self.assertEqual((0.0, 1.0, STEP, 0.0), self.picture("panePage"))  # another page still slides
+            self.tab("kalanlar")
+            self.scene()                                                      # laid out, no time passes
+            for when in ("first frame", "half way"):
+                self.assertTrue(self.running(), when)
+                stop = item = self.find("jobStop")
+                self.assertEqual(rest, stop.mapRectToScene(stop.boundingRect()), when)
+                seen = 1.0
+                while item is not None:
+                    seen *= item.opacity()
+                    item = item.parentItem()
+                self.assertGreaterEqual(seen, 0.6, when)
+                for edge, at in edges.items():
+                    before = len(self.face.calls)
+                    QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at)
+                    self.assertEqual([("stopJob", "job-1")], self.face.calls[before:], (when, edge))
+                self.half()
 
     def test_a_loaded_pair_screen_arrives_too(self) -> None:
         self.open(LOADED, "pairArrive", motion_medium=SLOW)                   # the host is free to use a Loader

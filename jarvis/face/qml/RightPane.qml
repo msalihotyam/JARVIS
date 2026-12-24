@@ -28,13 +28,17 @@ Rectangle {
         loaded = true
     }
 
-    // MOTIONPAGE1: Konveyor is the right tab and comes from the right, Kalanlar from the left. Only a change of
-    // the page plays it, never a new board; a second change starts the new page's own arrival.
+    // MOTIONPAGE1: a new page slides in from the right and fades; one that can hold a stop button (holdsStop)
+    // stays in place and is seen at once, so the button is hit where it rests from the first frame. Only a
+    // change of the page plays it, never a new board; a second change starts the new page's own arrival.
+    readonly property real stopOpacity: 0.6                         // the least a stop button may start at
     property bool loaded: false                                     // the first page is there, it does not arrive
     onActiveChanged: {
         if (!loaded) return
         arrive.settle()
-        arrive.dx = active === "konveyor" ? t.space_8 : -t.space_8
+        const next = active === "konveyor" ? konveyorBody : kalanlarBody
+        arrive.dx = next.holdsStop ? 0 : t.space_8
+        arrive.fromOpacity = next.holdsStop ? stopOpacity : 0
         arrive.play()
     }
     Arrive { id: arrive; objectName: "paneArrive"; target: page }
@@ -220,14 +224,18 @@ Rectangle {
             anchors.fill: parent
 
             Loader {
+                id: kalanlarBody
                 objectName: "paneBodyKalanlar"
+                readonly property bool holdsStop: true              // Durdur of a job
                 anchors.fill: parent
                 active: pane.active === "kalanlar" && pane.kalanlarItem !== null
                 visible: active
                 sourceComponent: pane.kalanlarItem
             }
             Loader {
+                id: konveyorBody
                 objectName: "paneBodyKonveyor"
+                readonly property bool holdsStop: false
                 anchors.fill: parent
                 active: pane.active === "konveyor" && pane.konveyorItem !== null
                 visible: active

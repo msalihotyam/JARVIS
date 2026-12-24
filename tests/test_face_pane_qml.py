@@ -252,7 +252,10 @@ class StaticContract(unittest.TestCase):
 
     def test_no_hex_and_no_bare_sizes(self) -> None:
         self.assertIsNone(re.search(r"#[0-9A-Fa-f]{3,8}\b", self.src))
-        self.assertLessEqual(set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?", self.code)), {"0", "1", "2"})
+        named = "readonly property real stopOpacity: 0.6"         # spec R7 of MOTIONPAGE1; no token holds it
+        self.assertEqual(1, self.code.count(named))
+        code = self.code.replace(named, "")
+        self.assertLessEqual(set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?", code)), {"0", "1", "2"})
 
     def test_no_timer_hold_or_banned_api(self) -> None:
         self.assertIsNone(re.search(r"\bTimer\s*\{", self.code))
