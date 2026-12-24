@@ -558,7 +558,7 @@ class WireTests(Wire, tc.Base):
                 run = self.c.run
 
     def test_the_reader_agreement_row_keeps_the_readers_own_word(self):
-        """RLFIX F6: N6's word is a second fact: it stands in the reading, never in the word that is counted."""
+        """RLFIX F6: N6's word is a second fact: it stands next to the reader's, never in the word that is counted."""
         for status, word in (("BLOCKED", "blocked"), ("STUCK", "stalled")):
             with self.subTest(status=status):
                 self.sign(*WIRED)
@@ -566,8 +566,77 @@ class WireTests(Wire, tc.Base):
                 (row,) = self.ev("reader_n6")
                 self.assertEqual((row["n6"]["kind"], row["n6"]["status"]), ("pass", status))
                 (told,) = self.ev("reader")
-                self.assertEqual((reading["kind"], told["reading"]["kind"]), (word, word))
+                self.assertEqual((reading["kind"], told["reading"]["kind"], reading["n6"]), ("pass", "pass", word))
             self.fresh()
+
+    def read_without_report(self, _status, kind):
+        """R26 on the idle watchdog's path: lane A writes no report, is nudged once and ends STUCK."""
+        self.key = tc.KEY
+        self.reply = tc.answer({"kind": kind, "summary": "ilerlemiyor", "next": "bak"})
+        self.drop("a.md", tc.HDR.format("A"))
+        self.c.pass_once()
+        agent = self.fake.agent("A")
+        for _ in range(2):  # the nudge, then STUCK
+            agent.update(status="idle")
+            self.c.pass_once()
+            self.t += conveyor.IDLE_NO_REPORT_S
+            self.c.pass_once()
+        self.assertEqual((self.lanes()["A"]["status"], self.lanes()["A"].get("report")), ("STUCK", None))
+        return self.lanes()["A"].get("reading")
+
+    def read_column(self, status, kind, *signed, read=None):
+        """One run of the reader: (reading, events but N6's own, N6's own events, Salih's ids, attention items).
+        The reading's "at" is left out: each run has its own clock, and the events carry it as an offset."""
+        self.sign(*signed)
+        reading = (read or self.read_a_report)(status, kind)
+        self.assertIsNotNone(reading, "the reader's reading is lost")
+        reading.pop("at")
+        own = [e for e in self.ev("n6_cede") if e["group"] == "R26"]
+        lines = [x for x in self.log_lines() if '"event": "n6_cede"' not in x]
+        items = self.c.attention(self.lanes())
+        got = reading, lines, own, set(self.c.salih), [(i[0], i[1]) for i in items]
+        self.fresh()
+        return got
+
+    def test_the_readers_reading_is_the_same_with_and_without_a_record(self):
+        """RLFIX2 F1: every reader kind on both statuses N6 judges. Signed adds reading["n6"] and N6's own event."""
+        for status, word in (("BLOCKED", "blocked"), ("STUCK", "stalled")):
+            for kind in conveyor.READER_KINDS:
+                with self.subTest(status=status, kind=kind):
+                    reading, lines, own, salih, items = self.read_column(status, kind)
+                    self.assertEqual((reading["kind"], own, "n6" in reading), (kind, [], False))
+                    self.assertEqual("A" in salih, kind == "needs_salih")  # Salih's own page for it
+                    signed = self.read_column(status, kind, *WIRED)
+                    self.assertEqual({k: v for k, v in signed[0].items() if k != "n6"}, reading)
+                    self.assertEqual(signed[0]["n6"], word)
+                    self.assertEqual(signed[1], lines)  # the "reader" and "reader_n6" payloads included
+                    ((who, reason),) = [(e["who"], e["reason"]) for e in signed[2]]
+                    self.assertEqual((who, reason), ("n6", f"signed; forwarded: {word}"))
+                    self.assertEqual(signed[3:], (salih, items))
+
+    def test_neg_a_refusal_or_failure_of_n6_never_costs_the_reading(self):
+        """RLFIX2 F1: N6 gives no word on it: all is as without a record, but for N6's own event."""
+        real = n6_cede.WIRED["R26"]
+
+        def rewrites(desk, **kw):
+            Path(kw["path"]).write_text("STATUS: BLOCKED\n", encoding="utf-8")
+            return real(desk, **kw)
+
+        for way, status, read, act, why in (
+                ("no report", "STUCK", self.read_without_report, real, "report not exact"),
+                ("rewritten", "BLOCKED", None, rewrites, "report changed"),
+                ("raises", "BLOCKED", None, mock.Mock(side_effect=OSError("x")), "act raised OSError"),
+                ("no status", "STUCK", None, lambda desk, **kw: real(desk, **{**kw, "status": "?"}), "refused")):
+            for kind in ("pass", "needs_salih"):  # every kind: the test above
+                with self.subTest(way=way, kind=kind):
+                    plain = self.read_column(status, kind, read=read)
+                    self.assertEqual((plain[0]["kind"], "A" in plain[3]), (kind, kind == "needs_salih"))
+                    with mock.patch.dict(n6_cede.WIRED, {"R26": act}):
+                        signed = self.read_column(status, kind, *WIRED, read=read)
+                    ((told, reason),) = [(e["who"], e["reason"]) for e in signed[2]]
+                    self.assertEqual(told, "n6")
+                    self.assertIn(why, reason)
+                    self.assertEqual((signed[:2], signed[3:]), (plain[:2], plain[3:]))  # no "n6" in the reading
 
     def worker(self, kind, start):
         """The ready INT-3 for the worker `kind`, whose start call is `start`."""
@@ -686,7 +755,7 @@ class WireTests(Wire, tc.Base):
             Path(kw["path"]).write_text("STATUS: BLOCKED\n", encoding="utf-8")
             return real(desk, **kw)
         with mock.patch.dict(n6_cede.WIRED, {"R26": reader}):
-            self.read_a_report("BLOCKED", "blocked")
+            self.assertNotIn("n6", self.read_a_report("BLOCKED", "blocked"))
         (ev,) = self.ev("n6_cede")
         self.assertEqual((len(seen), len(seen[0]), ev["who"]), (1, 64, "n6"))
         self.assertIn("refused", ev["reason"])

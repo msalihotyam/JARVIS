@@ -3831,21 +3831,22 @@ class Conveyor:
             self.event("reader_error", lane=name, status=type(e).__name__)
 
     def reading_or_cede(self, name, ln, r, extra, sha256=None):
-        """R26: take the reading over, or let N6 judge the reader's word first. N6 speaks only on N6_READS;
-        every other report stays the conveyor's, and so does `extra`, the fallback for invalid reader output."""
-        def keep(said=r):
-            ln["reading"] = {**said, "at": iso(self.now())}
-            self.event("reader", lane=name, reading=said, **extra)
-            if not extra:  # N6P4R26: a valid reading only; the invalid-output fallback is no reading
-                self.reader_n6(name, ln, r["kind"])  # the reader's own word, never the one N6 forwards
+        """R26: take the reading over, then let N6 judge the reader's word. N6 speaks only on N6_READS;
+        every other report stays the conveyor's, and so does `extra`, the fallback for invalid reader output.
+        The reading is kept before N6 is asked and never changed (a needs_salih must reach Salih, also when
+        N6 refuses or fails): N6's word stands next to it."""
+        ln["reading"] = {**r, "at": iso(self.now())}
+        self.event("reader", lane=name, reading=r, **extra)
+        if not extra:  # N6P4R26: a valid reading only; the invalid-output fallback is no reading
+            self.reader_n6(name, ln, r["kind"])
 
         def forward(verdict):
-            keep({**r, "kind": verdict.kind})
+            ln["reading"]["n6"] = verdict.kind  # the n6_cede event of this act names it too
             return True
 
         if extra or ln.get("status") not in N6_READS:
-            return keep()
-        self.cede("R26", (name, ln.get("finished_ts"), self.now(), next(self.cede_n)), keep, lambda: {
+            return
+        self.cede("R26", (name, ln.get("finished_ts"), self.now(), next(self.cede_n)), lambda: None, lambda: {
             "lane": name, "path": str(ln.get("report")), "status": ln.get("status"), "kind": r["kind"],
             "sha256": sha256, "forward": forward})
 
