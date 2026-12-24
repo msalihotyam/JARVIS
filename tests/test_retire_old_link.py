@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from PySide6.QtCore import QFile
+from PySide6.QtCore import QDir, QFile
 
 from scripts import retire_old_link as mod
 from scripts.retire_old_link import Refused, Retired, retire
@@ -25,6 +25,7 @@ USER = bytes.fromhex("471a0359723fa74489c55595fe6b30ee")
 LINK_CLASS = bytes.fromhex("0114020000000000c000000000000046")
 DELEGATE = bytes.fromhex("741a595e96dfd3488d671733bcee28bac5cdfadf9f6756418947c5c76bc0b67f")
 DOCUMENTS = uuid.UUID("FDD39AD0-238F-46AF-ADB4-6C85480369C7").bytes_le
+USERS_FILES = uuid.UUID("F3CE0F7C-4901-4ACC-8648-D5D44B04EF8F").bytes_le
 
 
 def item(body: bytes) -> bytes:
@@ -45,7 +46,7 @@ def name_block(name: str, at: int, signature: int = 0xBEEF0004) -> bytes:
 
 def first_user_item(name: str) -> bytes:
     """The item below the user's folder: Windows puts a folder item into one of another kind."""
-    inner = struct.pack("<H", 22) + b"1" + bytes(11) + b"ABCDEF~1"[:7] + b"\0"
+    inner = struct.pack("<H", 22) + b"1" + bytes(9) + b"\x10\0" + b"ABCDEF~1"[:7] + b"\0"
     head = b"t\0" + struct.pack("<H", len(inner) + 6) + b"CFSF" + inner + bytes(2) + DELEGATE
     return item(head + name_block(name, len(head) + 2))
 
@@ -80,8 +81,34 @@ def item_places(raw: bytes) -> list[int]:
     return places
 
 
+def folder_blocks(special: int, known: bytes) -> bytes:
+    """The two last blocks of a link whose items start at a folder with a root item of 20 bytes."""
+    return struct.pack("<IIiI", 16, 0xA0000005, special, 20) + struct.pack("<II16sI", 28, 0xA000000B, known, 20)
+
+
+def exchange_first_items(raw: bytes, first: list[bytes], keep: int, blocks: bytes = b"") -> bytes:
+    """A link of Windows with other items before its last ``keep`` ones, and ``blocks`` for its own two."""
+    (length,) = struct.unpack_from("<H", raw, 76)
+    ids = b"".join(first) + raw[item_places(raw)[-keep]:78 + length]
+    rest = raw[78 + length:]
+    for sign in (0xA0000005, 0xA000000B):
+        at = rest.find(struct.pack("<I", sign)) - 4
+        if at >= 0:
+            rest = rest[:at] + rest[at + struct.unpack_from("<I", rest, at)[0]:]
+    return raw[:76] + struct.pack("<H", len(ids)) + ids + rest[:-4] + blocks + rest[-4:]
+
+
 def patch(raw: bytes, at: int, new: bytes) -> bytes:
     return raw[:at] + new + raw[at + len(new):]
+
+
+def temp_below_the_user() -> str:
+    """TEMP, or the user's own temp folder if TEMP is elsewhere: a link from the user's folder needs one."""
+    temp, user = (Path(os.path.realpath(path)) for path in (tempfile.gettempdir(), QDir.homePath()))
+    if not temp.is_relative_to(user):
+        temp = user / "AppData" / "Local" / "Temp"
+        temp.mkdir(exist_ok=True)
+    return str(temp)
 
 
 def snapshot(folder: Path) -> dict[str, tuple[int, bytes]]:
@@ -91,7 +118,7 @@ def snapshot(folder: Path) -> dict[str, tuple[int, bytes]]:
 
 class _Case(unittest.TestCase):
     def setUp(self):
-        holder = tempfile.TemporaryDirectory()
+        holder = tempfile.TemporaryDirectory(dir=temp_below_the_user())
         self.addCleanup(holder.cleanup)
         self.base = Path(os.path.realpath(holder.name))
         self.desktop = self.base / "Desktop"
@@ -110,11 +137,14 @@ class _Case(unittest.TestCase):
         self.assertTrue(QFile.link(str(target), str(self.link)))
 
     def user_link(self) -> bytes:
-        """The bytes of a real link; TEMP is below the user's folder, so its items start there."""
+        """A link whose items start at the user's folder; if Windows starts elsewhere, its first items change."""
         self.real_link(self.target)
         raw = self.link.read_bytes()
-        if raw[80:98] != b"\x1f\x49" + USER:
-            self.skipTest("TEMP is not below the user's folder")
+        if raw[80:98] == b"\x1f\x49" + USER:
+            return raw
+        raw = exchange_first_items(raw, user_items(self.target)[:2], len(self.target.split("\\")) - 4,
+                                   folder_blocks(-1, USERS_FILES))
+        self.link.write_bytes(raw)
         return raw
 
     def this_pc_link(self) -> bytes:
@@ -296,6 +326,40 @@ class NegativeTests(_Case):
             "special": good + struct.pack("<5I", 16, 0xA0000005, 5, 45, 0),
             "known": good + struct.pack("<II", 28, 0xA000000B) + DOCUMENTS + struct.pack("<II", 45, 0),
         }, same=("special", "known"))
+
+    def test_neg_user_folder_link_is_tested_whatever_root_windows_wrote(self):
+        """Every test of ``user_link`` runs for a real link that starts elsewhere, too; none is skipped."""
+        self.real_link(self.target)
+        raw, real_link = self.link.read_bytes(), self.real_link
+        first, keep = pc_items(self.target)[:5], len(self.target.split("\\")) - 4
+        others = {"this PC": exchange_first_items(raw, first, keep),
+                  "documents": exchange_first_items(raw, [item(b"\x1f\x50" + DOCUMENTS), first[-1]], keep,
+                                                    folder_blocks(5, DOCUMENTS))}
+        tests = (self.test_neg_user_folder_link_in_other_letter_case_needs_the_same_file,
+                 self.test_neg_real_link_with_an_installer_id_is_kept,
+                 self.test_neg_real_link_with_another_item_type_is_kept,
+                 self.test_neg_real_link_with_an_odd_first_item_is_kept,
+                 self.test_neg_real_link_sent_to_another_folder_by_its_last_blocks_is_kept)
+        for name, other in others.items():
+            def windows_starts_elsewhere(target, other=other):
+                if target == self.target:
+                    self.link.write_bytes(other)
+                else:
+                    real_link(target)
+            with mock.patch.object(self, "real_link", windows_starts_elsewhere):
+                self.assertNotEqual(other[80:98], b"\x1f\x49" + USER)
+                for test in tests:
+                    with self.subTest(name, test=test.__name__):
+                        try:
+                            test()
+                        except unittest.SkipTest as skip:
+                            self.fail(f"skipped: {skip}")
+
+    def test_neg_test_folder_is_below_the_user_wherever_temp_is(self):
+        user = os.path.realpath(QDir.homePath())
+        for temp in (os.environ["SystemRoot"], user, tempfile.gettempdir()):
+            with self.subTest(temp), mock.patch.object(tempfile, "gettempdir", return_value=temp):
+                self.assertTrue(Path(temp_below_the_user()).is_relative_to(user))
 
     def test_neg_path_that_is_too_long_for_windows_is_refused(self):
         self.real_link(self.target)
