@@ -323,6 +323,60 @@ class NamedTests(Base):
             self.assertEqual(result.text.split("\n")[-1], f"[1] paragraph: a{listed}z", inner)
             self.assertEqual(result.notes[-1], ("other content", 1), inner)
 
+    def test_ruby_marked_only_when_something_is_left_out(self):
+        base = "<w:rubyBase>{}</w:rubyBase>".format
+        reading, mark = f"<w:rt>{run('kan')}</w:rt>", "[other content skipped]"
+        for inner, listed in (
+            (base(run("K")), "K"),
+            ("<w:rubyPr/><w:bookmarkStart/>" + base(run("K")), "K"),
+            (base(run("K")) + base(run("L")), "KL"),
+            (reading + base(run("K")) + base(run("L")), "KL" + mark),
+            (reading + forms(base(run("K")), "") + base(run("L")), "KL" + mark),
+            (base(run("K")) + "<w:new/>", "K" + mark),
+            (forms(reading, "") + base(run("K")), "K" + mark),
+            (base(""), ""),
+        ):
+            result = self.read(f"<w:p>{run('a')}<w:r><w:ruby>{inner}</w:ruby></w:r>{run('z')}</w:p>")
+            self.assertEqual(result.text.split("\n")[-1], f"[1] paragraph: a{listed}z", inner)
+            self.assertEqual(result.notes, (("other content", 1),) if mark in listed else (), inner)
+
+    def test_ruby_without_base_text_hides_no_other_form(self):
+        ruby = ("<w:ruby><w:rt>" + run("kan") + "</w:rt>{}</w:ruby>").format
+        base = "<w:rubyBase>{}</w:rubyBase>".format
+        mark = "[other content skipped]"
+        for choice, fallback, listed in (
+            (ruby(""), "<w:t>K</w:t>", "K"),
+            ("<w:ruby/>", "<w:t>K</w:t>", "K"),
+            (ruby(base("")), "<w:t>K</w:t>", "K"),
+            (ruby(base("<w:r/>")), "<w:t>K</w:t>", "K"),
+            (ruby(base("<x:new>" + run("L") + "</x:new>")), "<w:t>K</w:t>", "K"),
+            (f"<w:smartTag>{ruby('')}</w:smartTag>", "<w:t>K</w:t>", "K"),
+            (forms(ruby(""), ""), "<w:t>K</w:t>", "K"),
+            (f"<w:ruby><w:rt>{PICTURE}</w:rt></w:ruby>", "<w:t>K</w:t>", "K"),
+            (ruby(""), ruby(base(run("K"))), "K" + mark),
+            (ruby(""), "", mark),  # nothing better: named, not silent
+            (ruby(base(run("L"))), "<w:t>K</w:t>", "L" + mark),
+            (ruby(base(f"<w:ins>{run('L')}</w:ins>")), "<w:t>K</w:t>", f"[inserted: L]{mark}"),
+            (ruby(base("<w:r><w:br/></w:r>")), "<w:t>K</w:t>", None),
+        ):
+            result = self.read(f"<w:p>{run('a')}<w:r>{forms(choice, fallback)}</w:r>{run('z')}</w:p>")
+            lines = result.text.split("\n")
+            if listed is None:  # a line break is content too
+                self.assertEqual(lines[-2:], ["[1] paragraph: a", f"  | {mark}z"])
+                continue
+            self.assertEqual(lines[-1], f"[1] paragraph: a{listed}z", choice)
+            self.assertEqual(dict(result.notes).get("other content", 0), listed.count(mark), choice)
+
+    def test_comment_mark_in_a_ruby_reading_steps_back(self):
+        for reading in ("", run("kan")):
+            choice = f'<w:r><w:ruby><w:rt>{reading}<w:r><w:commentReference w:id="1"/></w:r></w:rt></w:ruby></w:r>'
+            self.assertEqual(self.lines(f"<w:p>{forms(choice, run('a'))}</w:p>"),
+                             ["! comments: 1 (their text is not listed)", "[1] paragraph: a"], reading)
+
+    def test_ruby_as_the_only_form_is_the_one_read(self):
+        inner = f"<w:p><w:r>{forms('<w:ruby><w:rt><w:ins/></w:rt></w:ruby>', '')}</w:r></w:p>"
+        self.assertEqual(self.read(inner).notes, (("tracked changes", 1), ("other content", 1)))
+
     def test_picture_with_fallback_counted_once(self):
         inner = ("<w:p><w:r><mc:AlternateContent><mc:Choice><w:drawing><pic:pic/></w:drawing></mc:Choice>"
                  "<mc:Fallback><w:pict><v:imagedata/></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>")

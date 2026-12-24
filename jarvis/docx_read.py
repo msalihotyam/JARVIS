@@ -23,7 +23,7 @@ bracket without a backslash is always written here too (LEGEND, the first line, 
 holds for the decoded JSON string), so document text cannot pass for a mark either.
 What is not listed as text is named: in its place in square brackets and with its count at the top. Between two
 rows of a table that is an indented line of its own, between two cells an entry of its own. Of text with a reading
-above it (w:ruby) the text is listed and the reading is what is named.
+above it (w:ruby) the text is listed and the reading, when there is one, is what is named.
 """
 
 import json
@@ -82,11 +82,14 @@ _NOTES = {_W + "footnoteReference": "footnote", _W + "endnoteReference": "endnot
           **dict.fromkeys(_FORMULAS, "formula")}
 _DRAWN = {_PICTURE: "picture", _IMAGE: "picture", **dict.fromkeys(_CHARTS, "chart"), _W + "txbxContent": "text box"}
 # what the reader lists or names by its kind when it meets it, and all it knows: also what it only counts or passes over
-_LISTED = _w("p tbl tr tc r t delText ruby drawing pict").union(_CHARS, _MARKED, _NOTES)
-_KNOWN = _LISTED.union(_DRAWN, _TRACKED, _COMMENTS, _MARGINS, _MERGED, _SILENT, _w("pStyle outlineLvl numPr ilvl numId"))
+_LISTED = _w("p tbl tr tc r t delText drawing pict").union(_CHARS, _MARKED, _NOTES)
+_KNOWN = _LISTED.union(_DRAWN, _TRACKED, _COMMENTS, _MARGINS, _MERGED, _SILENT,
+                       _w("ruby pStyle outlineLvl numPr ilvl numId"))
 # what makes a form more than bare comment marks: text, pictures, tables, notes; not the runs and paragraphs around them
 _SHOWN = _LISTED.union(_DRAWN) - _w("p r") - frozenset(_MARKED)
 _COMMENT_MARKS = _COMMENTS | _w("commentRangeEnd")
+_RUBY, _BASE, _READING = _W + "ruby", _W + "rubyBase", _W + "rt"
+_IN_RUBY = _WRAPPERS.union(_MARKED, _w("rubyBase r"))  # what the reader goes through to the text of a w:ruby
 _TAB_STOPS = _W + "tabs"  # settings; the w:tab in it is no tab character
 _UNSEEN = ("Comment", "ProcessingInstruction")  # the functions both XML libraries give as the tag of such a node
 _ESCAPES = str.maketrans({"\\": "\\\\", "[": "\\[", "]": "\\]"})
@@ -119,19 +122,23 @@ def _holds(form, content, anywhere):
     """Whether the form has one of `content` as its content (in wrappers too) or one of `anywhere` at any depth.
 
     An AlternateContent nested too far counts as one unopened, so nesting does not multiply the work.
+    A w:ruby counts by what its base shows, not by itself: the reading is never listed, so only comment marks are
+    looked for in it.
     """
-    waiting = [(form, 0, True)]
+    waiting = [(form, 0, content, _WRAPPERS)]
     while waiting:
-        parent, level, top = waiting.pop()
+        parent, level, wanted, through = waiting.pop()
         for child in parent:
-            if child.tag in anywhere or top and child.tag in content:
+            if child.tag in anywhere or child.tag in wanted:
                 return True
             if child.tag == _ALTERNATE:
                 if level == MAX_FORM_STEPS:
                     return True
-                waiting += [(inner, level + 1, top) for inner in _forms(child)]
-            elif child.tag != _TAB_STOPS:
-                waiting.append((child, level, top and child.tag in _WRAPPERS))
+                waiting += [(inner, level + 1, wanted, through) for inner in _forms(child)]
+            elif child.tag == _RUBY:
+                waiting.append((child, level, wanted and _SHOWN, _IN_RUBY))
+            elif child.tag != _TAB_STOPS and (child.tag != _READING or anywhere is _COMMENT_MARKS):
+                waiting.append((child, level, wanted if child.tag in through else (), through))
     return False
 
 
@@ -318,10 +325,15 @@ class _Reader:
             return ""
         if tag in (_W + "drawing", _W + "pict"):
             return self.drawing(child)
-        if tag == _W + "ruby":
-            base = _prop(child, _W + "rubyBase")
-            return ("" if base is None else self.inline(base)) + self.skip("other content")  # the reading above it
+        if tag == _RUBY:
+            return self.ruby(child)
         return self.skip(_NOTES.get(tag, "other content"))
+
+    def ruby(self, element):
+        """Every base in order, then one mark for the reading above it; without a base the mark is all there is."""
+        parts = [part for part in _children(element) if part.tag != _W + "rubyPr" and part.tag not in _SILENT]
+        bases = [self.inline(part) for part in parts if part.tag == _BASE]
+        return "".join(bases) + ("" if bases and len(bases) == len(parts) else self.skip("other content"))
 
     def text(self, element):
         parts = [(element.text or "").translate(_ESCAPES)]
