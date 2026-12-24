@@ -1,0 +1,834 @@
+"""N6CEDEWIRE1: the five places of scripts/conveyor.py that ask scripts/n6_cede.py who acts.
+
+Every test runs the conveyor of tests.test_conveyor (temp root, fake claude and git, own clock). Takeover
+records and gate files are written under that temp root; the signed Phase 3 is a patch, nothing else is."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections import OrderedDict
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+from jarvis import n6_presence as presence, n6_reader
+from scripts import n6_cede
+from scripts.n6_phase3_gate import Phase3
+from tests import test_conveyor as tc
+from tests import test_n6_takeover as tk
+
+conveyor = tc.conveyor  # the copy the shared setUp builds; `from scripts import conveyor` is another one
+
+setUpModule = tc.setUpModule
+WIRED = ("R17R18", "R21", "R31", "R26", "R10")
+TID = "tests.test_alpha.AlphaTests.test_one"
+# the ci field ci_step leaves on a red lane, its failed log already read (failed_a1)
+RED_URL = "https://github.com/x/y/actions/runs/10"
+RED = {"state": "failed", "conclusion": "failure", "sha": tc.SHA_A, "failed_a1": [TID],
+       "failed_of": [RED_URL, None], "url": RED_URL}  # failed_of: main (TRAINSLOT1) reads the log again without it
+
+# What main's conveyor at 3b234c8, not wired to n6_cede, wrote for the three runs of the no-record tests: recorded
+# with Wire.log_lines() on that tree (against bf1eaea only early_stop in "pass" is new, main's CONVLAND1).
+# A wanted change of these events is recorded again on such a tree.
+BASE_LOG = {
+    "pass": r'''
+{"effort": "high", "event": "dispatch", "file": "<at>-A.md", "id": "00000001", "lane": "A", "model": "opus", "ts": "<t+0>"}
+{"event": "collect", "lane": "A", "src": "<root>/.claude/worktrees/wt/build/reports/A.md", "ts": "<t+0>"}
+{"event": "finish", "id": "00000001", "lane": "A", "report": "<root>/build/reports/A.md", "status": "PASS", "ts": "<t+0>"}
+{"event": "reader", "lane": "A", "reading": {"kind": "pass", "next": "entegre et", "summary": "testler yeşil"}, "ts": "<t+0>"}
+{"event": "reader_n6", "lane": "A", "n6": {"kind": "pass", "report": "00000001", "status": "PASS"}, "ts": "<t+0>"}
+{"event": "presence", "idle_s": 600, "n6": {"away_after_min": 10, "idle_s": 600, "now": "<t+120>", "pending_since": "<t+0>"}, "state": "away", "ts": "<t+120>", "was": "present"}
+{"event": "power_switch", "output": "ok", "presence": "away", "rc": 0, "ts": "<t+120>"}
+{"band": "full_burn", "days": 7, "error": null, "event": "pace", "limit_pct": 98, "max_lanes": 5, "mode": "full_burn", "pace_line": null, "presence": "away", "ts": "<t+120>", "usage_pct": null, "usage_source": null, "window_start": null}
+{"event": "phone_restart_confirm_skipped", "reason": "no-marker", "ts": "<t+120>"}
+{"candidates": [{"age_s": 20, "base": "main", "files": ["@main-checkout"], "id": "INT-2", "key": "manual", "patch_ids": ["6666666666666666666666666666666666666666"], "picks": ["2222222222222222222222222222222222222222"], "protected": false}, {"age_s": 30, "files": ["@main-checkout"], "id": "INT-3", "key": "manual", "patch_ids": ["7777777777777777777777777777777777777777"], "picks": ["3333333333333333333333333333333333333333"], "protected": false}], "chosen": "INT-2", "event": "intseq_snapshot", "main_sha": "1234567aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ts": "<t+180>"}
+{"backlog": true, "effort": "medium", "event": "dispatch", "file": "<at>-INT-2.md", "id": "00000002", "lane": "INT-2", "model": "sonnet", "route": "slice model", "tier": "T1", "ts": "<t+180>"}
+{"event": "early_stop", "lane": "A", "steps": [{"id": "00000001", "output": "stopped", "rc": 0}], "ts": "<t+180>"}
+lanes: A INT-2
+''',
+    "red": r'''
+{"candidates": [{"base": "main", "id": "INT1"}], "chosen": "INT1", "event": "intseq_snapshot", "main_sha": "1234567aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ts": "<t+0>"}
+{"effort": "medium", "event": "dispatch", "file": "<at>-INT1.md", "id": "00000001", "lane": "INT1", "model": "sonnet", "ts": "<t+0>"}
+{"event": "collect", "lane": "INT1", "src": "<root>/.claude/worktrees/wt/build/reports/INT1.md", "ts": "<t+60>"}
+{"event": "finish", "id": "00000001", "lane": "INT1", "report": "<root>/build/reports/INT1.md", "status": "CI_PENDING", "ts": "<t+60>"}
+{"branch": "ci/int1", "event": "ci_pending", "lane": "INT1", "sha": "<sha>", "ts": "<t+60>"}
+{"event": "ci_rerun", "lane": "INT1", "rc": 1, "reason": "first failure", "sha": "<sha>", "ts": "<t+120>", "url": "https://github.com/x/y/actions/runs/10"}
+{"event": "ci_result", "lane": "INT1", "result": "failure", "sha": "<sha>", "ts": "<t+120>", "url": "https://github.com/x/y/actions/runs/10"}
+{"event": "finish", "id": "00000001", "lane": "INT1", "reason": "CI: https://github.com/x/y/actions/runs/10 failure", "status": "BLOCKED", "ts": "<t+120>"}
+{"event": "reader_disabled", "ts": "<t+120>"}
+{"event": "auto_fix", "files": ["jarvis/core.py", "scripts/conveyor.py"], "fix": "INT1-AFX", "lane": "INT1", "rerun": "INT1-R", "tests": 0, "ts": "<t+120>"}
+{"event": "phone_restart_confirm_skipped", "reason": "no-marker", "ts": "<t+120>"}
+{"candidates": [{"base": "main", "files": ["jarvis/core.py", "scripts/conveyor.py"], "id": "INT1-AFX"}], "chosen": "INT1-AFX", "event": "intseq_snapshot", "main_sha": "<sha>", "ts": "<t+120>"}
+{"backlog": true, "effort": "high", "event": "dispatch", "file": "<at>-INT1-AFX.md", "id": "00000002", "lane": "INT1-AFX", "model": "opus", "route": "slice model", "tier": "T1", "ts": "<t+120>"}
+{"event": "priority", "failed": [], "lane": "INT1-AFX", "pids": 0, "presence": "present", "ts": "<t+180>"}
+lanes: INT1 INT1-AFX
+''',
+    "clean": r'''
+{"effort": "high", "event": "dispatch", "file": "<at>-A.md", "id": "00000001", "lane": "A", "model": "opus", "ts": "<t+0>"}
+{"event": "collect", "lane": "A", "src": "<root>/.claude/worktrees/wt/build/reports/A.md", "ts": "<t+0>"}
+{"event": "finish", "id": "00000001", "lane": "A", "report": "<root>/build/reports/A.md", "status": "PASS", "ts": "<t+0>"}
+{"event": "reader_disabled", "ts": "<t+0>"}
+{"event": "cleanup", "lane": "A", "result": "removed", "steps": [{"cmd": "stop", "id": "00000001", "output": "stopped", "rc": 0}, {"cmd": "rm", "id": "00000001", "output": "removed", "rc": 0}], "ts": "<t+3600>"}
+{"branch": "lane-a", "event": "worktree_removed", "lane": "A", "path": "<root>/.claude/worktrees/a", "ts": "<t+3600>"}
+{"branch": "lane-a", "event": "branch_deleted", "lane": "A", "ts": "<t+3600>"}
+{"branch": "lane-a", "decision": {"event": "cleanup", "result": "removed"}, "event": "cleanup_snapshot", "evidence": {"merged": true, "picks": {}, "receipt": "daceff495307e2fc85bbb40cb531bff1c81745bd1e6a5c1c2619397c1b4ed2a3", "report": true}, "finished_ts": "<t+0>", "head": "<sha>", "lane": "A", "main_shas": ["<sha>"], "now": "<t+3600>", "proof": {"how": "ancestor", "ref": "main"}, "status": "PASS", "timeout_s": 3600, "ts": "<t+3600>", "worktree": ".claude/worktrees/a"}
+{"event": "phone_restart_confirm_skipped", "reason": "no-marker", "ts": "<t+90001>"}
+lanes: A
+''',
+}
+
+
+class Wire:
+    """Mixed into a conveyor Base: a signed Phase 3, a fresh memory and records under the temp root."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(n6_cede, "_CONVEYOR_ACTED", OrderedDict()),
+                  mock.patch.object(n6_cede, "phase3_open", lambda *a, **k: Phase3(True, "signed"))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.n6 = self.root / "build" / "n6"
+
+    def sign(self, *groups):
+        """A valid takeover record for each of `groups`: gate output, its hash, Salih's name, before now."""
+        for d in ("takeover", "gates"):
+            (self.n6 / d).mkdir(parents=True, exist_ok=True)
+        ts = datetime.fromtimestamp(self.t - 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for i, g in enumerate(tk.GROUPS):
+            if g in groups:
+                gate = tk.gate_output(i)
+                (self.n6 / "gates" / f"{g}.txt").write_bytes(gate)
+                (self.n6 / "takeover" / f"{g}.json").write_text(json.dumps(
+                    {"group": g, "gate_sha256": hashlib.sha256(gate).hexdigest(), "approved_by": "Salih",
+                     "ts": ts, "revoked": False}), encoding="utf-8")
+
+    def ev(self, kind):
+        return [e for e in self.events() if e["event"] == kind]
+
+    def log_lines(self):
+        """Every event of this run with its whole payload, one JSON line each, then the background lanes.
+        Clock values become seconds after the first event, the temp root <root>, a real commit <sha>."""
+        evs = self.events()
+        t0 = datetime.fromisoformat(evs[0]["ts"]).timestamp()
+        roots = sorted({str(self.root), str(self.root.resolve())}, key=len, reverse=True)
+
+        def norm(v):
+            if isinstance(v, dict):
+                return {k: norm(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [norm(x) for x in v]
+            if isinstance(v, float) and abs(v - t0) < 86400:
+                return f"<t{v - t0:+.0f}>"
+            if not isinstance(v, str):
+                return v
+            if re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)?", v):
+                return f"<t{datetime.fromisoformat(v).timestamp() - t0:+.0f}>"
+            for r in roots:
+                v = re.sub(re.escape(r), "<root>", v, flags=re.I)
+            v = re.sub(r"\b[0-9a-f]{40}\b", lambda m: m[0] if m[0] == tc.MAIN or len(set(m[0])) == 1 else "<sha>", v)
+            return re.sub(r"\d{8}-\d{6}-", "<at>-", v).replace("\\", "/")
+        return [json.dumps(norm(e), sort_keys=True, ensure_ascii=False) for e in evs] + [
+            "lanes: " + " ".join(self.fake.bg_names())]
+
+    def same_as_base(self, scenario):
+        """The run just made left what the conveyor of the base commit left (BASE_LOG), payloads included,
+        and no trace of n6_cede."""
+        new, old = self.log_lines(), BASE_LOG[scenario].strip().split("\n")
+        for i, (a, b) in enumerate(zip(new, old)):
+            at = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), 0)
+            self.assertTrue(a == b, f"line {i}, char {at}: {a[at:at + 80]!r} was {b[at:at + 80]!r}")
+        self.assertEqual(len(new), len(old))
+        self.assertFalse((self.n6 / "cede").exists())
+
+    def turns(self):
+        """(group, who) of every n6_cede event."""
+        return [(e["group"], e["who"]) for e in self.ev("n6_cede")]
+
+    def read_a_report(self, status="PASS", kind="pass"):
+        """R26: lane A ends with `status` and the reader answers `kind`."""
+        self.key = tc.KEY
+        self.reply = tc.answer({"kind": kind, "summary": "testler yeşil", "next": "entegre et"})
+        self.drop("a.md", tc.HDR.format("A"))
+        self.c.pass_once()
+        self.report("A", status)
+        self.c.pass_once()
+        return self.lanes()["A"].get("reading")
+
+    def go_away(self):
+        """R10: the power switch is on and Salih leaves."""
+        (self.base / "pace.json").write_text(json.dumps({
+            "power_switch": True, "power_switch_cmd": ["LC.exe", "--activate", "{plan}"],
+            "power_switch_query_cmd": ["LCQ.exe", "--status"]}), encoding="utf-8")
+        self.git.fail[("LC.exe",)] = (0, "ok")
+        self.git.fail[("LCQ.exe",)] = (0, tc.OWN_ACTIVE)
+        self.git.fail[("powercfg",)] = (0, tc.OWN_ACTIVE)
+        self.idle = 600
+        for _ in range(3):
+            self.c.pass_once()
+            self.t += 60
+        self.assertEqual(self.status()["presence"]["state"], "away")
+
+    def switched(self):
+        return [c for c in self.git.calls if c[0] == "LC.exe"]
+
+    def red_ci(self, **ci):
+        """R17R18: the blocked branch of one integration lane whose own CI run is red."""
+        ln = {"finished_ts": 7.0, "ci": {**RED, **ci}}
+        chains = {}
+
+        def fix(name, ln, chains, _ap):
+            chains[name] = "queued"
+            ln["auto_fix"] = "auto-fix queued"
+        with mock.patch.object(self.c, "auto_fix", side_effect=fix) as fixed:
+            self.c.fix_or_cede("INT1", ln, chains, {})
+            self.c.fix_or_cede("INT1", ln, chains, {})  # a lost state file: the same red comes again
+        return fixed.call_count, ln, chains
+
+    def int_rows(self, **second):
+        """R31: two ready integration slices; backlog order is INT-2 then INT-3, N6's order INT-3 first."""
+        def row(i, age, **kw):
+            return {"id": f"INT-{i}", "picks": [str(i) * 40], "files": ["@main-checkout"], "key": "manual",
+                    "protected": False, "patch_ids": [str(i + 4) * 40], "age_s": age, **kw}
+        self.backlog(row(2, 20), row(3, 30, **second))
+
+
+class WireTests(Wire, tc.Base):
+
+    def test_neg_no_record_pass_is_unchanged(self):
+        """R26, R10 and R31: same events, payloads and lanes as the base commit left."""
+        self.assertEqual(self.read_a_report()["kind"], "pass")
+        self.go_away()
+        self.int_rows()
+        self.c.pass_once()
+        self.same_as_base("pass")
+        self.assertEqual(self.c.fix_or_cede("X", {}, {}, {}), None)
+        self.assertEqual((self.turns(), self.ev("error")), ([], []))
+
+    def test_neg_one_group_record_leaves_the_others(self):
+        self.sign("R17R18")
+        self.assertEqual(self.read_a_report()["kind"], "pass")
+        self.go_away()
+        self.assertEqual(self.switched(), [["LC.exe", "--activate", "JarvisFocus"]])
+        self.int_rows()
+        self.c.pass_once()
+        self.assertIn("INT-2", self.fake.bg_names())
+        self.assertEqual(self.turns(), [])
+        self.assertEqual(self.red_ci()[0], 1)
+        self.assertEqual({g for g, _ in self.turns()}, {"R17R18"})
+
+    def test_neg_r31_no_record_conveyor_sequences(self):
+        self.int_rows()
+        self.c.pass_once()
+        self.assertIn("INT-2", self.fake.bg_names())  # backlog order, not N6's age order
+        self.assertNotIn("INT-3", self.fake.bg_names())
+        self.assertIsNone(self.c.int_open)
+
+    def test_neg_r26_no_record_conveyor_reads(self):
+        with mock.patch.dict(n6_cede.WIRED, {"R26": self.fail}):
+            r = self.read_a_report("BLOCKED", "blocked")
+        self.assertEqual((r["kind"], r["summary"]), ("blocked", "testler yeşil"))
+        self.assertEqual([e["lane"] for e in self.ev("reader")], ["A"])
+
+    def test_neg_r10_no_record_conveyor_keeps_power(self):
+        with mock.patch.dict(n6_cede.WIRED, {"R10": self.fail}):
+            self.go_away()
+        self.assertEqual(self.switched(), [["LC.exe", "--activate", "JarvisFocus"]])
+
+    def test_each_ceded_group_acts_once(self):
+        """R21 has its own test on a real worktree (WireCleanTests)."""
+        self.sign(*WIRED)
+        self.assertEqual(self.read_a_report("BLOCKED", "blocked")["kind"], "blocked")
+        self.assertEqual(len(self.ev("reader")), 1)
+        plan = presence.PowerProposal(presence.AWAY, "JarvisFocus", True)
+        with mock.patch.object(self.c, "power_approval",
+                               lambda ref: (presence.PowerApproval(plan, ref), self.t)):
+            self.go_away()
+        self.assertEqual(self.switched(), [["LC.exe", "--activate", "JarvisFocus"]])
+        fixes, ln, chains = self.red_ci()
+        self.assertEqual((fixes, chains, ln["auto_fix"]), (1, {"INT1": "queued"}, "auto-fix queued"))
+        self.int_rows()
+        self.c.pass_once()
+        self.assertIn("INT-3", self.fake.bg_names())  # N6's order: the older one first
+        self.assertNotIn("INT-2", self.fake.bg_names())
+        self.assertIsNone(self.c.int_open)  # it became a lane: N6's claim on it is not given back
+        acted = [g for g, who in self.turns() if who == "n6"]
+        self.assertEqual(sorted(acted), ["R10", "R17R18", "R26", "R31"])
+        self.assertEqual(self.ev("error"), [])
+
+    def test_ceded_power_without_an_approval_switches_nothing(self):
+        self.sign(*WIRED)
+        self.go_away()
+        self.assertEqual(self.switched(), [])
+        self.assertEqual(self.turns(), [("R10", "n6")])
+
+    def test_unusable_module_leaves_the_act_with_the_conveyor(self):
+        self.sign(*WIRED)
+        with mock.patch.object(n6_cede, "desk_at", side_effect=ValueError("no desk")):
+            self.assertEqual(self.read_a_report("BLOCKED", "blocked")["kind"], "blocked")
+        (ev,) = self.ev("error")
+        self.assertIn("n6_cede R26: ValueError: no desk", json.dumps(ev))
+
+    def test_raising_facts_start_nothing_and_are_reported(self):
+        self.sign(*WIRED)
+        act = mock.Mock()
+        who, answer = self.c.cede("R26", ("A", 1), act, mock.Mock(side_effect=OSError("gone")))
+        self.assertEqual((who, answer, act.call_count), ("n6", None, 0))
+        self.assertEqual(self.turns(), [("R26", "n6")])
+
+    def test_neg_ceded_reader_leaves_other_reports_with_the_conveyor(self):
+        """N6 speaks on blocked and stalled reports only: a PASS keeps its reading as before."""
+        self.assertEqual(set(conveyor.N6_READS), set(n6_reader.STATUS_WORDS))
+        self.sign(*WIRED)
+        self.assertEqual(self.read_a_report()["kind"], "pass")
+        self.assertEqual((len(self.ev("reader")), self.turns()), (1, []))
+
+    def test_neg_invalid_reader_output_stays_with_the_conveyor(self):
+        self.sign(*WIRED)
+        ln = {"status": "BLOCKED", "finished_ts": 1.0}
+        self.c.reading_or_cede("A", ln, {"kind": "needs_orchestrator"}, {"raw": "?"})
+        self.assertEqual((ln["reading"]["kind"], self.turns()), ("needs_orchestrator", []))
+
+    def test_neg_blocked_without_a_red_ci_goes_the_old_way(self):
+        self.sign(*WIRED)
+        for ci in ({"state": "success"}, {"sha": None}):
+            with self.subTest(ci=ci):
+                self.assertEqual(self.red_ci(**ci)[0], 2)  # auto_fix itself says "never a second"
+        self.assertEqual(self.turns(), [])
+
+    def test_red_ci_that_n6_refuses_is_noted_on_the_lane(self):
+        self.sign(*WIRED)
+        fixes, ln, chains = self.red_ci(failed_a1=[])
+        self.assertEqual((fixes, chains), (0, {}))
+        self.assertIn("N6 has this group and queued no fix", ln["auto_fix"])
+
+    def test_neg_a_ci_field_that_is_no_mapping_goes_the_old_way(self):
+        self.sign(*WIRED)
+        for ci in ("failed", ["failed"], 5):
+            with self.subTest(ci=ci), mock.patch.object(self.c, "auto_fix") as fixed:
+                self.c.fix_or_cede("INT1", {"finished_ts": 7.0, "ci": ci}, {}, {})
+                fixed.assert_called_once()
+        self.assertEqual(self.turns(), [])
+
+    def test_neg_no_record_leaves_no_note_of_n6_on_the_lane(self):
+        ln = {"finished_ts": 7.0, "ci": dict(RED)}
+        with mock.patch.object(self.c, "auto_fix") as fixed:
+            self.c.fix_or_cede("INT1", ln, {}, {})
+        fixed.assert_called_once()
+        self.assertEqual(ln, {"finished_ts": 7.0, "ci": RED})
+
+    def test_neg_a_fix_that_was_not_queued_is_not_told_as_queued(self):
+        """auto_fix that skips, or finds the lane's one chain already there, queued nothing."""
+        self.sign(*WIRED)
+        reasons = []
+        for sha, had, queues in ((tc.SHA_A, {}, True), (tc.SHA_B, {}, False), ("c" * 40, {"INT1": "old"}, False)):
+            chains = dict(had)
+            with mock.patch.object(self.c, "auto_fix",
+                                   side_effect=lambda n, _l, ch, _a, q=queues: ch.update({n: "new"}) if q else None):
+                self.c.fix_or_cede("INT1", {"finished_ts": 7.0, "ci": {**RED, "sha": sha}}, chains, {})
+            reasons.append(self.ev("n6_cede")[-1]["reason"])
+        self.assertEqual(reasons, ["signed; queued: queued"] + ["signed; refused: queue_failed"] * 2)
+
+    def test_neg_stacked_red_ci_is_refused_with_its_reason(self):
+        """A stacked failure has no test ids (ci_step): N6 refuses, nobody acts for it, the event says why."""
+        self.sign(*WIRED)
+        ln = {"finished_ts": 7.0, "ci": {"state": "failed", "sha": tc.SHA_A, "stacked_on": "INT0"}}
+        with mock.patch.object(self.c, "auto_fix") as fixed:
+            self.c.fix_or_cede("INT1", ln, {}, {})
+        fixed.assert_not_called()
+        (ev,) = self.ev("n6_cede")
+        self.assertEqual((ev["group"], ev["who"]), ("R17R18", "n6"))
+        self.assertIn("no_failing_ids", ev["reason"])
+        self.assertIn("N6 has this group and queued no fix", ln["auto_fix"])
+
+    def test_neg_a_cancelled_run_reads_no_log_and_is_refused(self):
+        self.sign(*WIRED)
+        self.assertEqual(self.red_ci(conclusion="cancelled")[0], 0)
+        self.assertIn("no_failing_ids", self.ev("n6_cede")[0]["reason"])
+
+    def test_neg_a_crash_after_the_claim_keeps_the_sha_until_a_new_one(self):
+        """N6 queued the fix and the process died before the state was saved: the same sha stays claimed
+        for good, as an event with a reason; the sha of the next attempt is a new key."""
+        self.sign(*WIRED)
+
+        def red(sha, finished_ts):
+            chains = {}
+            ln = {"finished_ts": finished_ts, "ci": {**RED, "sha": sha}}
+            with mock.patch.object(self.c, "auto_fix", side_effect=lambda n, _l, ch, _a: ch.update({n: 1})) as fixed:
+                self.c.fix_or_cede("INT1", ln, chains, {})
+            return fixed.call_count, self.ev("n6_cede")[-1]["who"], self.ev("n6_cede")[-1]["reason"]
+
+        self.assertEqual(red(tc.SHA_A, 7.0)[:2], (1, "n6"))
+        self.t += 30 * 86400
+        self.sign(*WIRED)
+        for finished_ts, who in ((7.0, "nobody"), (8.0, "n6")):  # the same key, then a new finished_ts
+            with self.subTest(finished_ts=finished_ts):
+                fixes, by, reason = red(tc.SHA_A, finished_ts)
+                self.assertEqual((fixes, by), (0, who))
+                self.assertIn("already_claimed", reason)
+        self.assertEqual(red("b" * 40, 9.0)[:2], (1, "n6"))
+        self.assertIn("a new candidate sha", " ".join(n6_cede.__doc__.split()))
+
+    def test_ceded_order_without_a_choice_starts_no_integration(self):
+        self.sign(*WIRED)
+        self.int_rows()
+        with mock.patch.dict(n6_cede.WIRED, {"R31": lambda _desk, **_kw: n6_cede.Acted(False, "nothing")}):
+            self.c.pass_once()
+        self.assertEqual([n for n in self.fake.bg_names() if n.startswith("INT")], [])
+        self.assertIsNone(self.c.int_open)
+
+    def test_order_without_a_choice_asks_once_per_slice_and_lets_other_lanes_go(self):
+        self.sign(*WIRED)
+        self.int_rows()
+        ints = json.loads((self.base / "backlog.json").read_text(encoding="utf-8"))["slices"]
+        self.backlog(*ints, {"id": "B", "files": ["b.py"]})
+        with mock.patch.dict(n6_cede.WIRED, {"R31": lambda _desk, **_kw: n6_cede.Acted(False, "nothing")}):
+            self.c.pass_once()
+        self.assertEqual([n for n in self.fake.bg_names() if n in ("INT-2", "INT-3", "B")], ["B"])
+        self.assertEqual(self.turns(), [("R31", "n6")] * 2)
+
+    def test_neg_order_never_offers_a_capped_or_waiting_slice(self):
+        self.sign(*WIRED)
+        self.int_rows()
+        rows = json.loads((self.base / "backlog.json").read_text(encoding="utf-8"))["slices"]
+        for state, capped in (("ready", {"INT-3"}), ("waits: files", set())):  # INT-3 would be N6's first
+            with self.subTest(state=state):
+                got = self.c.int_choice(rows[0], rows, {"INT-2": "ready", "INT-3": state}, {}, capped)
+                self.assertEqual((got or {}).get("id"), "INT-2")
+                self.c.int_release()
+
+    def test_choice_that_did_not_start_is_asked_again(self):
+        self.sign(*WIRED)
+        rows, view = self.two_ready()
+        for _ in range(2):  # the first choice never became a lane
+            self.c.int_release()  # as every turn of dispatch_backlog begins
+            self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-3")
+        self.c.int_open = None  # it started
+        self.c.int_release()
+        self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-2")
+
+    def two_ready(self):
+        self.int_rows()
+        return (json.loads((self.base / "backlog.json").read_text(encoding="utf-8"))["slices"],
+                {"INT-2": "ready", "INT-3": "ready"})
+
+    def held(self):
+        """The INT claims on disk, by INT."""
+        return sorted(p.read_text(encoding="utf-8").split(" ")[0] for p in (self.n6 / "cede" / "seq").glob("*.claim"))
+
+    def int_told(self):
+        return [(e["state"], e["lane"], e.get("reason")) for e in self.ev("n6_int_claim")]
+
+    def restart(self):
+        self.c.release_lock()
+        self.t += 1
+        self.c = conveyor.Conveyor(
+            self.root, self.fake, now=lambda: self.t, send=lambda text, **kw: self.pushes.append(text) or "sent",
+            post=self.fake_post, key=lambda: self.key, cmd=self.git, disk=self.fake_disk,
+            projects=self.root / "projects", mem=lambda: self.memory, idle=lambda: self.idle, procs=self.procs,
+            net=lambda: self.net, popen=self.fake_popen)
+        self.assertTrue(self.c.acquire_lock())
+
+    def test_a_restart_frees_the_claim_of_an_int_that_never_started(self):
+        """F1: the conveyor died between N6's claim and the start; the next one frees it, once."""
+        self.sign(*WIRED)
+        rows, view = self.two_ready()
+        self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-3")
+        self.assertEqual(self.held(), ["INT-3"])
+        self.restart()
+        self.c.pass_once()
+        self.assertIn("INT-3", self.fake.bg_names())
+        self.assertEqual(self.int_told(), [("released", "INT-3", None), ("starting", "INT-3", None)])
+        self.assertEqual(self.held(), ["INT-3"])  # its own claim now
+        self.restart()
+        self.t += 60
+        self.c.pass_once()
+        self.assertEqual([x for x in self.int_told() if x[0] == "released"], [("released", "INT-3", None)])
+        self.assertIn("INT-3", self.held())
+
+    def test_neg_a_restart_keeps_a_claim_whose_int_may_have_started(self):
+        """F1, the safe side: a dispatch, a begun start, a doubt or an events file nobody can read."""
+        main = self.c.main_head()
+        for kind, kw in (("dispatch", {}), ("n6_int_claim", {"state": "starting", "main": main}),
+                         ("n6_int_claim", {"state": "in_doubt", "main": main}), (None, {})):
+            with self.subTest(kind=kind, **kw):
+                self.sign(*WIRED)
+                rows, view = self.two_ready()
+                self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-3")
+                if kind:
+                    self.c.event(kind, lane="INT-3", **kw)
+                self.restart()
+                with mock.patch.object(conveyor, "EVENTS_SCAN_MAX_BYTES", 1 << 20 if kind else 1):
+                    self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-2")
+                self.assertEqual(self.held(), ["INT-2", "INT-3"])
+                self.assertNotIn("released", [x[0] for x in self.int_told()])
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+
+    def test_neg_a_restart_keeps_a_claim_when_a_bad_log_line_names_its_int(self):
+        """F1: a dispatch line glued to a torn one, or over the line cap, is no proof that nothing started."""
+        good = '{"event": "dispatch", "lane": "INT-3"'
+        for name, line in (("torn", '{"event": "pa' + good + "}"),
+                           ("long", good + ', "pad": "' + "x" * conveyor.EVENTS_LINE_MAX + '"}')):
+            with self.subTest(name):
+                self.sign(*WIRED)
+                rows, view = self.two_ready()
+                self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-3")
+                with open(self.c.base / "events.jsonl", "a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+                self.restart()
+                self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-2")
+                self.assertEqual(self.held(), ["INT-2", "INT-3"])
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+
+    def test_neg_a_released_start_does_not_hold_the_claim_of_a_later_one(self):
+        self.sign(*WIRED)
+        rows, view = self.two_ready()
+        self.c.event("n6_int_claim", state="starting", lane="INT-3", main=self.c.main_head())
+        self.c.event("n6_int_claim", state="released", lane="INT-3", main=self.c.main_head())
+        self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-3")
+        self.restart()
+        self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-3")
+
+    def test_every_way_out_without_a_start_frees_the_claim(self):
+        """F1: capped, prompt gone, header refused, N6 took the files, start failed: nothing stays on disk."""
+        real, run, header = self.c.slice_text, self.c.run, conveyor.check_header
+
+        def gone(s, *a):  # readable for the choice, gone for the dispatch
+            if self.c.int_open:
+                raise FileNotFoundError("prompt")
+            return real(s, *a)
+
+        def no_process(error):
+            def start(args, **kw):
+                if "--bg" in args:
+                    raise error("claude.exe")
+                return run(args, **kw)
+            return start
+        ways = {"capped": (self.c, "cap_full", lambda _lanes, _worker: True), "prompt": (self.c, "slice_text", gone),
+                "header": (conveyor, "check_header",  # another model than the backlog was judged with
+                           lambda text, *a: ({"model": "x"}, []) if self.c.int_open else header(text, *a)),
+                "n6 lease": (self.c, "n6_fresh", lambda _name: True),
+                "failed": (self.c, "run", lambda args, **kw: (1, "no") if "--bg" in args else run(args, **kw)),
+                "no program": (self.c, "run", no_process(FileNotFoundError)),
+                "locked program": (self.c, "run", no_process(PermissionError))}
+        self.sign(*WIRED)
+        self.int_rows()
+        for way, (owner, name, fake) in ways.items():
+            with self.subTest(way=way):
+                with mock.patch.object(owner, name, side_effect=fake) as faked:
+                    self.c.pass_once()
+                self.assertTrue(faked.called)
+                self.assertEqual((self.held(), self.c.int_open), ([], None))
+                self.assertEqual(self.fake.bg_names(), [])
+                self.t += 60
+        self.assertEqual({x[1] for x in self.int_told() if x[0] == "released"}, {"INT-2", "INT-3"})
+        self.t += 60
+        self.c.pass_once()
+        self.assertIn("INT-3", self.fake.bg_names())
+
+    def test_neg_a_start_that_may_have_made_a_session_keeps_its_claim(self):
+        """F1, the safe side: the start call timed out, or answered without an id."""
+        run = self.c.run
+        for way in ("timeout", "no id"):
+            with self.subTest(way=way):
+                self.sign(*WIRED)
+                self.int_and({"id": "B", "files": ["b.py"]}, skip=1)
+
+                def start(args, **kw):
+                    if "--bg" not in args or "INT-3" not in args:
+                        return run(args, **kw)
+                    if way == "timeout":
+                        raise conveyor.subprocess.TimeoutExpired(args, 60)
+                    return 0, "started"
+                with mock.patch.object(self.c, "run", side_effect=start):
+                    self.c.pass_once()
+                self.assertEqual(self.held(), ["INT-3"])
+                self.assertEqual([x[0] for x in self.int_told()], ["starting", "in_doubt"])
+                self.t += 60
+                self.c.pass_once()
+                self.assertNotIn("INT-3", self.fake.bg_names())  # never a second one on this main
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                run = self.c.run
+
+    def test_a_claimed_int_is_left_out_and_the_next_one_goes_in_the_same_pass(self):
+        """F3: N6's first is claimed on this main; the free INT starts at once, told by one event."""
+        self.sign(*WIRED)
+        self.int_rows()
+        self.c.event("dispatch", lane="INT-3")
+        n6_cede.desk_at(self.root, self.c.now, self.c.event)  # makes the folders
+        self.assertEqual(n6_cede.Claims(self.n6 / "cede" / "seq").claim(n6_cede.event_key("INT-3", self.c.main_head())), True)
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["INT-2"])
+        self.t += 60
+        self.c.pass_once()
+        self.assertEqual([x for x in self.int_told() if x[0] == "left_out"],
+                         [("left_out", "INT-3", "already_claimed")])
+
+    def test_an_unreadable_prompt_leaves_out_only_its_own_int(self):
+        """F4: the prompt of N6's first is gone after the backlog was judged; the other INT starts."""
+        self.sign(*WIRED)
+        rows, view = self.two_ready()
+        real = self.c.slice_text
+        for error in (FileNotFoundError("x"), PermissionError("x"), UnicodeDecodeError("utf-8", b"x", 0, 1, "x"),
+                      ValueError("x")):
+            with self.subTest(error=type(error).__name__):
+                def text(s, *a, error=error):
+                    if s["id"] == "INT-3":
+                        raise error
+                    return real(s, *a)
+                with mock.patch.object(self.c, "slice_text", side_effect=text):
+                    for _ in range(2):
+                        self.c.int_release()
+                        self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-2")
+                self.assertEqual([x for x in self.int_told() if x[0] == "left_out"][-1],
+                                 ("left_out", "INT-3", "prompt: " + type(error).__name__))
+        self.assertEqual(len([x for x in self.int_told() if x[0] == "left_out"]), 4)
+
+    def test_neg_a_report_rewritten_while_it_is_read_is_not_forwarded(self):
+        """F6: N6 gets the digest of the text the reader saw, not of the file as it is afterwards."""
+        self.sign(*WIRED)
+        real, seen = n6_cede.WIRED["R26"], []
+
+        def reader(desk, **kw):
+            seen.append(kw["sha256"])
+            Path(kw["path"]).write_text("STATUS: BLOCKED\n", encoding="utf-8")
+            return real(desk, **kw)
+        with mock.patch.dict(n6_cede.WIRED, {"R26": reader}):
+            self.read_a_report("BLOCKED", "blocked")
+        (ev,) = self.ev("n6_cede")
+        self.assertEqual((len(seen), len(seen[0]), ev["who"]), (1, 64, "n6"))
+        self.assertIn("refused", ev["reason"])
+
+    def int_and(self, other, skip=0):
+        """The ready INT slices from `skip` on, then one more slice. With INT-3 alone no second question of
+        the same pass gives the claim back first."""
+        self.int_rows()
+        ints = json.loads((self.base / "backlog.json").read_text(encoding="utf-8"))["slices"]
+        self.backlog(*ints[skip:], other)
+
+    def test_neg_a_capped_choice_is_given_back_though_a_codex_lane_started(self):
+        self.sign(*WIRED)
+        self.int_and({"id": "CX1", "worker": "codex"}, skip=1)
+        with mock.patch.object(self.c, "start_codex", side_effect=lambda n, b, t, row=None: "cx-" + n) as codex, \
+                mock.patch.object(self.c, "cap_full", side_effect=lambda _lanes, worker: worker == "claude"):
+            self.c.pass_once()
+        self.assertEqual([c.args[0] for c in codex.call_args_list], ["CX1"])
+        self.assertEqual(self.fake.bg_names(), [])
+        self.t += 60
+        self.c.pass_once()
+        self.assertIn("INT-3", self.fake.bg_names())  # a Claude place came free on the same main
+        self.assertIsNone(self.c.int_open)
+
+    def test_neg_a_failed_start_is_given_back_though_another_lane_started(self):
+        self.sign(*WIRED)
+        self.int_and({"id": "B", "files": ["b.py"]}, skip=1)
+        start = self.c.start
+        with mock.patch.object(self.c, "start", side_effect=lambda n, *a, **kw:
+                               None if n.startswith("INT") else start(n, *a, **kw)):
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["B"])
+        self.t += 60
+        self.c.pass_once()
+        self.assertIn("INT-3", self.fake.bg_names())
+        self.assertIsNone(self.c.int_open)
+
+    def test_neg_a_claim_that_cannot_be_released_yet_is_given_back_later(self):
+        """F2: the pending release waits on its own; the other INT is offered meanwhile."""
+        self.sign(*WIRED)
+        rows, view = self.two_ready()
+        self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-3")
+        with mock.patch.object(n6_cede.Claims, "release", side_effect=PermissionError):  # held by another handle
+            for _ in range(3):
+                self.c.int_release()
+            self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-2")
+        self.assertEqual(self.int_told(), [("release_failed", "INT-3", "PermissionError"),
+                                           ("left_out", "INT-3", "already_claimed")])
+        self.c.int_release()
+        self.assertEqual(self.held(), [])
+        self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-3")
+
+    def test_neg_a_second_failed_release_is_told_again(self):
+        """F1: "starting" after a release would be the last word: a restart would keep a claim nobody uses."""
+        self.sign(*WIRED)
+        rows, view = self.two_ready()
+        for _ in range(2):
+            self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-3")
+            self.c.event("n6_int_claim", state="starting", lane="INT-3", main=self.c.main_head())
+            with mock.patch.object(n6_cede.Claims, "release", side_effect=PermissionError):
+                self.c.int_release()
+            self.assertEqual(self.held(), ["INT-3"])
+            self.assertEqual(self.int_told()[-1], ("release_failed", "INT-3", "PermissionError"))
+            self.c.int_release()
+            self.assertEqual(self.held(), [])
+
+    def test_neg_a_release_whose_event_was_lost_is_told_later(self):
+        """F1: the event log is locked while "released" is written: the release stays open until it is told."""
+        self.sign(*WIRED)
+        rows, view = self.two_ready()
+        self.assertEqual(self.c.int_choice(rows[0], rows, view, {}, set())["id"], "INT-3")
+        with mock.patch.object(self.c, "event", side_effect=PermissionError), self.assertRaises(PermissionError):
+            self.c.int_release()
+        self.assertEqual((self.held(), self.int_told()), ([], []))
+        self.c.int_release()
+        self.assertEqual([x[:2] for x in self.int_told()], [("released", "INT-3")])
+        self.assertEqual(self.c.int_pending, [])
+
+    def test_neg_a_started_choice_keeps_its_claim_when_another_lane_starts_too(self):
+        self.sign(*WIRED)
+        self.int_and({"id": "B", "files": ["b.py"]})
+        with mock.patch.object(n6_cede, "reopen", side_effect=n6_cede.reopen) as back:
+            self.c.pass_once()
+            self.t += 60
+            self.c.pass_once()
+        self.assertEqual(sorted(self.fake.bg_names()), ["B", "INT-3"])
+        back.assert_not_called()
+
+
+class WirePushTests(Wire, tc.AutopilotBase):
+
+    def test_neg_main_push_still_two_key(self):
+        """Every group signed, R19R20 too: no key 1 = no push, a lane-shaped key 1 is refused."""
+        self.sign(*tk.GROUPS)
+        self.c.pass_once()
+        self.assertEqual(self.git.pushes(), [])
+        d = self.root / "build" / "approvals"
+        d.mkdir(parents=True, exist_ok=True)
+        name = f"push-{tc.MAIN}-p2b"
+        (d / name).write_text("integration report read, ok\n", encoding="utf-8")
+        self.c.pass_once()
+        self.assertEqual(self.git.pushes(), [])
+        self.assertTrue((d / "done" / f"{name}.refused").is_file())
+        (ev,) = self.ev("push_refused")
+        self.assertIn("not a KEY1 v1 header", ev["reason"])
+        self.assertNotIn("R19R20", n6_cede.WIRED)
+
+    def test_ceded_groups_leave_the_keyed_push_to_the_conveyor(self):
+        self.sign(*tk.GROUPS)
+        self.int_lane()
+        self.finish("INT9", "GREEN", tc.GREEN)
+        self.assertEqual(self.approvals(), [f"done/push-{tc.MAIN}-p2b"])
+        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{tc.MAIN}:refs/heads/main"]])
+
+    def real_red_ci(self, log=(0, f"ERROR: test_one ({TID})\n")):
+        """R17R18 end to end: INT1 pushes its ci branch, GitHub says failure, the pass reads that itself."""
+        self.git = self.c.cmd = tc.StackGit([tc.ORIGIN, tc.SHA_A, tc.SHA_B])
+        self.git.diff = "jarvis/core.py\nscripts/conveyor.py\n"
+        self.git.fail[("gh", "run", "view")] = log
+        self.drop("INT1.md", tc.INT_HDR.format("INT1") + "INTEGRATE\n")
+        self.c.pass_once()
+        self.git.main = tc.SHA_A
+        self.t += 60
+        self.finish("INT1", "CI_PENDING", f"NEW MAIN SHA: {tc.SHA_A}\nCI: pushed ci/int1, run in progress\n")
+        self.git.ci(tc.SHA_A, "failure")
+        for _ in range(3):  # later passes see the same red run again
+            self.c.pass_once()
+            self.t += 60
+        self.assertEqual(self.lanes()["INT1"]["status"], "BLOCKED")
+        return [c for c in self.git.calls if c[:3] == ["gh", "run", "view"]]
+
+    def test_a_real_red_ci_gets_its_fix_lane_from_n6_once(self):
+        """The ids come from the failed log: nothing on the way to this hook has put them in the lane."""
+        self.sign("R17R18")
+        self.assertEqual(self.real_red_ci(), [["gh", "run", "view", "10", "--log-failed"]])
+        self.assertEqual(self.turns(), [("R17R18", "n6")])
+        (ev,) = self.ev("auto_fix")
+        self.assertEqual((ev["lane"], ev["fix"], ev["rerun"]), ("INT1", "INT1-AFX", "INT1-R"))
+        self.assertEqual(self.fake.bg_names().count("INT1-AFX"), 1)
+
+    def test_neg_a_real_red_ci_without_a_record_reads_no_log(self):
+        self.assertEqual(self.real_red_ci(), [])
+        self.assertEqual((self.turns(), len(self.ev("auto_fix"))), ([], 1))
+        self.assertEqual(self.fake.bg_names().count("INT1-AFX"), 1)
+        self.assertFalse((self.base / "ci" / "INT1-a1.txt").exists())
+        self.assertNotIn("failed_tests", self.ev("ci_result")[-1])
+
+    def test_neg_no_record_red_ci_is_unchanged(self):
+        self.real_red_ci()
+        self.same_as_base("red")
+
+    def test_neg_a_real_red_ci_with_an_unreadable_log_is_refused_visibly(self):
+        self.sign("R17R18")
+        self.assertEqual(len(self.real_red_ci(log=(1, "HTTP 502"))), 1)
+        (ev,) = self.ev("n6_cede")
+        self.assertEqual((ev["group"], ev["who"]), ("R17R18", "n6"))
+        self.assertIn("no_failing_ids", ev["reason"])
+        self.assertEqual(self.ev("auto_fix"), [])
+        self.assertNotIn("INT1-AFX", self.fake.bg_names())
+        self.assertIn("N6 has this group and queued no fix", self.lanes()["INT1"]["auto_fix"])
+
+
+class WireCleanTests(Wire, tc.Base):
+    """R21 on a real repository and worktree under the temp root."""
+
+    fake_ledger, finished, cli = tc.TestCleanup.fake_ledger, tc.TestCleanup.finished, tc.TestCleanup.cli
+    g, run_git, run_cleanup = tc.TestPreserved.g, tc.TestPreserved.run_git, tc.TestPreserved.run_cleanup
+
+    def setUp(self):
+        super().setUp()
+        self.ledger_runs, self.ledger_error, self.ledger_skip = 0, None, set()
+        self.c.usage_ledger = self.fake_ledger
+        self.ledger = self.root / "build" / "ledger" / "usage.json"
+        self.c.stop_finished = lambda *a: None
+        self.git_fail, self.git_fail_on = None, ["git"]
+        self.c.cmd = self.run_git
+        self.g("init", "-q", "-b", "main")
+        (self.root / "f.txt").write_text("base\n")
+        self.g("add", "f.txt")
+        self.g("commit", "-q", "-m", "base")
+        self.wt = self.root / ".claude" / "worktrees" / "A"
+        self.g("worktree", "add", "-q", "-b", "lane-a", str(self.wt))
+
+    def clean_up(self):
+        with mock.patch.object(self.c, "remove_worktree", wraps=self.c.remove_worktree) as removed:
+            self.run_cleanup()
+            for _ in range(3):
+                self.t += conveyor.CLEANUP_RETRY_S + 1
+                self.c.pass_once()
+        return removed.call_count
+
+    def test_neg_no_record_cleanup_is_unchanged(self):
+        self.assertEqual(self.clean_up(), 1)
+        self.same_as_base("clean")
+
+    def test_neg_r21_no_record_conveyor_cleans(self):
+        with mock.patch.dict(n6_cede.WIRED, {"R21": self.fail}):
+            self.assertEqual(self.clean_up(), 1)
+        self.assertFalse(self.wt.exists())
+        self.assertEqual((self.turns(), self.ev("error")), ([], []))
+
+    def test_ceded_cleanup_removes_once(self):
+        self.sign(*WIRED)
+        self.assertEqual(self.clean_up(), 1)
+        self.assertFalse(self.wt.exists())
+        self.assertEqual([t for t in self.turns() if t[0] == "R21"][-1], ("R21", "n6"))
+        self.assertEqual(self.ev("error"), [])
+
+    def test_ceded_cleanup_keeps_a_dirty_worktree_and_says_so(self):
+        self.sign(*WIRED)
+        (self.wt / "note.txt").write_text("work\n")
+        self.assertEqual(self.clean_up(), 0)
+        self.assertTrue((self.wt / "note.txt").is_file())
+        self.assertIn("N6 did not remove the worktree", json.dumps(self.lanes()["A"]["cleanup"]))
+
+    def test_neg_a_no_of_n6_after_the_removal_is_a_reason(self):
+        self.sign(*WIRED)
+
+        def half(_desk, *, remove, **_kw):
+            remove("wt", "branch")
+            return n6_cede.Acted(False, "half")
+        ln = {"cleanup": {"branch": "lane-a"}, "worktree": str(self.wt)}
+        with mock.patch.dict(n6_cede.WIRED, {"R21": half}), \
+                mock.patch.object(self.c, "remove_worktree", return_value=None):
+            self.assertEqual(self.c.remove_or_cede("A", ln, {}, {}), "N6 did not remove the worktree: half")
+
+    def test_neg_nothing_to_remove_asks_nobody(self):
+        self.sign(*WIRED)
+        with mock.patch.object(self.c, "remove_worktree", return_value=None) as removed:
+            self.assertIsNone(self.c.remove_or_cede("A", {"cleanup": {}}, {}, {}))
+        self.assertEqual((removed.call_count, self.turns()), (1, []))

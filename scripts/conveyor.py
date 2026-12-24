@@ -407,6 +407,7 @@ MIN_LANES = 2  # pace.json min_lanes default (not written; capped by the lane ca
 INT_RE = re.compile(r"(?i)^int(?![a-z])")
 # N6P4INBOX3: the R31 snapshot at an INT dispatch (shadow only; jarvis/n6_intseq.py candidate keys)
 INTSEQ_FIELDS = ("id", "picks", "files", "key", "protected", "patch_ids", "age_s", "base", "contracts")
+N6_READS = ("BLOCKED", "STUCK")  # N6CEDEWIRE1: the statuses jarvis/n6_reader2.py judges (STATUS_WORDS); a test holds them equal
 INTSEQ_MAX_CANDIDATES = 24
 INTSEQ_SNAPSHOT_MAX_BYTES = 32 * 1024  # integration lanes (INT7, int-x): one at a time
 CLEANUP_SNAPSHOT_MAX_BYTES = 4 * 1024  # N6P4INBOX2: one lane's R21 inputs; n6_shadow_run's own cap
@@ -2429,6 +2430,16 @@ def lint_slice(s, prompt_text, exists, known_ids, owned=True, kind=None):
     return None
 
 
+def report_text(path):
+    """(text, sha256 of the very bytes it was read from) of a lane report, (None, None) when unreadable."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None, None
+    text = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return text, hashlib.sha256(raw).hexdigest()
+
+
 class Conveyor:
     def __init__(self, root=ROOT, runner=real_runner, now=time.time, send=ntfy_send,
                  post=anthropic_post, key=reader_key, cmd=real_cmd, disk=shutil.disk_usage,
@@ -2476,6 +2487,13 @@ class Conveyor:
         self.idle_s = None  # seconds since the last user input this pass, None unknown
         self.idle_unknown_logged = False
         self.presence = "present"  # never persisted: a restart starts present
+        self.cede_n = itertools.count()  # N6CEDEWIRE1: see cede()
+        self.int_open = None  # N6CEDEWIRE1: (INT, main) N6 chose and that has not started yet; see int_choice()
+        self.int_pending = []  # (INT, main) whose claim must go and could not be removed yet; see int_release()
+        self.int_taken = set()  # (INT, main) whose claim is there: not offered to N6 again
+        self.int_told = set()  # what int_note() has logged once
+        self.int_checked = False  # int_leftovers() has looked at the claims an earlier process left
+        self.start_doubt = set()  # lanes whose start call may have started a session without an id
         self.presence_pending = None  # (state, since) of a change not yet held PRESENCE_HOLD_S
         self.procs = procs if procs is not None else real_procs()
         self.net = net
@@ -2729,6 +2747,23 @@ class Conveyor:
             self.event("intseq_snapshot", **rec)
         except Exception:  # noqa: BLE001 - a shadow record never stops a dispatch
             pass
+
+    def cede(self, group, key, act, facts):
+        """N6CEDEWIRE1: ask scripts/n6_cede.py who acts for `group`; ("conveyor"|"n6"|"nobody", the answer).
+        `act` is what the conveyor does without N6 and `facts` gives N6's inputs, read only when N6 acts. A
+        key names one attempt: the same key twice means nobody acts, so a site whose event may come again
+        adds self.now() and next(self.cede_n). A module that cannot be used leaves the act here."""
+        try:
+            if str(ROOT) not in sys.path:
+                sys.path.append(str(ROOT))
+            from scripts import n6_cede
+            desk = n6_cede.desk_at(self.root, self.now, self.event)
+            key = n6_cede.event_key(*key)
+        except Exception as e:  # noqa: BLE001 - the act must not be lost with the module
+            self.error(f"n6_cede {group}: {type(e).__name__}: {e}"[:200])
+            return "conveyor", act()
+        turn = n6_cede.decide(group, desk, key, act, facts)
+        return turn.who, turn.answer
 
     def error(self, msg, **kw):
         self.last_error = f"{iso(self.now())} {msg}"
@@ -3701,11 +3736,12 @@ class Conveyor:
     def finish(self, name, ln, report, status, **why):
         due = self.end_lane(name, ln, report, status, **why)
         if due:
-            self.read_report(name, ln, due[0])
+            self.read_report(name, ln, *due)
 
     def end_lane(self, name, ln, report, status, **why):
         """CONVLAND1FIX2: finish() without the advisory reader, for commit_gate: the autopilot's decision path
-        may not name the reader (R26 NEG). Gives (report text or None,) when a reading is due, else None."""
+        may not name the reader (R26 NEG). Gives report_text's (text, sha256) when a reading is
+        due, else None."""
         quiet = ln.get("finished") and "started_ts" not in ln  # a v0 lane already freed: no page
         status = self.guard_end(name, ln, report, status)  # SPECGUARD3: lane end
         ln["finished"] = True
@@ -3729,14 +3765,11 @@ class Conveyor:
         ln["finished_ts"] = self.now()  # since of its attention item (bad STATUS, non-pass reading)
         if status == CI_PENDING:
             return None  # read when ci_wait turns it GREEN or BLOCKED
-        try:
-            text = Path(ln["report"]).read_text(encoding="utf-8-sig", errors="replace")
-        except OSError:
-            text = None
+        text, sha256 = report_text(ln["report"])
         found = status in GOOD and text and FINDINGS_RE.search(text)
         if found and found[1].strip(" `*").lower() not in NONE_WORDS:
             ln["findings"] = found[1].strip()[:300]  # CONVHEAL: an attention item, no page/breaker
-        return (text,)
+        return text, sha256
 
     # ---- report reader (advisory) -------------------------------------
     def api_spent(self, month):
@@ -3754,9 +3787,10 @@ class Conveyor:
                 continue
         return total
 
-    def read_report(self, name, ln, text):
+    def read_report(self, name, ln, text, sha256=None):
         """Advisory reading of a finished/STUCK lane's report. Never changes status,
-        never raises; only sets ln["reading"] and logs (never pages: attention() lists it)."""
+        never raises; only sets ln["reading"] and logs (never pages: attention() lists it).
+        `sha256`: of the file bytes `text` came from (report_text), for N6's side of R26."""
         try:
             key = self.key()
             if not key:
@@ -3792,12 +3826,28 @@ class Conveyor:
                 r = {"kind": "needs_orchestrator", "summary": "reader: invalid output", "next": ""}
                 extra = {"raw": redacted(reply_text(resp) or "", key),
                          "stop_reason": str(resp.get("stop_reason"))[:40]}
+            self.reading_or_cede(name, ln, r, extra, sha256)  # N6CEDEWIRE1 R26
+        except Exception as e:  # advisory: the conveyor goes on
+            self.event("reader_error", lane=name, status=type(e).__name__)
+
+    def reading_or_cede(self, name, ln, r, extra, sha256=None):
+        """R26: take the reading over, or let N6 judge the reader's word first. N6 speaks only on N6_READS;
+        every other report stays the conveyor's, and so does `extra`, the fallback for invalid reader output."""
+        def keep(r=r):
             ln["reading"] = {**r, "at": iso(self.now())}
             self.event("reader", lane=name, reading=r, **extra)
             if not extra:  # N6P4R26: a valid reading only; the invalid-output fallback is no reading
                 self.reader_n6(name, ln, r["kind"])
-        except Exception as e:  # advisory: the conveyor goes on
-            self.event("reader_error", lane=name, status=type(e).__name__)
+
+        def forward(verdict):
+            keep({**r, "kind": verdict.kind})
+            return True
+
+        if extra or ln.get("status") not in N6_READS:
+            return keep()
+        self.cede("R26", (name, ln.get("finished_ts"), self.now(), next(self.cede_n)), keep, lambda: {
+            "lane": name, "path": str(ln.get("report")), "status": ln.get("status"), "kind": r["kind"],
+            "sha256": sha256, "forward": forward})
 
     def reader_n6(self, name, ln, kind):
         """N6P4R26: shadow-only R26 input: the slice id, the reading word and the lane status, words
@@ -5377,17 +5427,23 @@ class Conveyor:
             self.event("dispatch_refused", lane=name, reason=why)
             return None
         text = self.lane_rules(name, text, rules)
+        self.start_doubt.add(name)  # N6CEDEWIRE1FIX3: from here a session may exist without its id
         try:
             rc, out = self.run(["--bg", "--name", name, "--model", model, "--effort", effort,
                                 *trial_args(advisor), "--settings", SETTINGS, "--strict-mcp-config", text],
                                **trial_env(subagent_model))
         except Exception as e:  # e.g. a timeout: like a failed start, nothing recorded
             self.error(f"dispatch {name}: {type(e).__name__}")
+            if isinstance(e, (FileNotFoundError, PermissionError)):  # no process was made: no session
+                self.start_doubt.discard(name)
             return None
         m = BG_ID_RE.search(out)
         if rc != 0 or not m:
             self.error(f"dispatch {name} rc={rc}", output=out[-300:])
+            if rc != 0:
+                self.start_doubt.discard(name)
             return None
+        self.start_doubt.discard(name)
         return m.group(1)
 
     def lane_rules(self, name, text, rules=None):
@@ -5471,7 +5527,11 @@ class Conveyor:
             self.error(f"dispatch {name} rc={rc}", output=out[-300:])
             return None
         try:
-            return self.codex.start(name, wt, text)
+            self.start_doubt.add(name)
+            sid = self.codex.start(name, wt, text)
+            if sid:
+                self.start_doubt.discard(name)
+            return sid
         except Exception as e:  # no codex on PATH, a refused argv, an OSError
             self.error(f"dispatch {name}: {type(e).__name__}: {e}")
             # the worktree is fresh and clean: drop it (never --force) so the next pass re-adds
@@ -5502,7 +5562,11 @@ class Conveyor:
             self.error(f"dispatch {name} rc={rc}", output=out[-300:])
             return None
         try:
-            return self.jules.start(name, sha, text, files)
+            self.start_doubt.add(name)
+            sid = self.jules.start(name, sha, text, files)
+            if sid:
+                self.start_doubt.discard(name)
+            return sid
         except Exception as e:  # its messages never carry the key (conveyor_workers._call)
             self.error(f"dispatch {name}: {type(e).__name__}: {e}")
             for argv in (["git", "worktree", "remove", str(wt)], ["git", "branch", "-D", f"worktree-{name}"]):
@@ -6102,7 +6166,7 @@ class Conveyor:
             self.pager_flag("cc_version", False)
         self.nudge_s = p["blocked_nudge_min"] * 60
         if self.sense_presence(p["away_after_min"]):
-            self.power_switch(p)
+            self.power_or_cede(p)  # N6CEDEWIRE1 R10
         line, top = None, p.get("max_lanes") or p[f"lanes_{self.presence}"]
         ws_keep, kp = p.get("window_start"), p.get("salih_keep_pct")
         # CONVRESERVE: the orchestrator's keep counts only inside the window it was written for
@@ -6215,9 +6279,24 @@ class Conveyor:
                        "pending_since": since, "now": self.now()})
         return True
 
+    def power_or_cede(self, p):
+        """R10: a presence change (sense_presence said so) switches the plan here, or in N6's gate."""
+        at, was = self.now(), "away" if self.presence == "present" else "present"
+        ref = f"{self.presence} {at}"
+        self.cede("R10", (ref,), lambda: self.power_switch(p), lambda: {
+            "presence": self.presence, "was": was, "pace": p, "ref": ref, "approval": self.power_approval(ref),
+            "query": lambda: self.cmd(p["power_switch_query_cmd"], timeout=POWER_QUERY_TIMEOUT_S),
+            "idle_s": self.idle, "switch": lambda _plan: self.power_switch(p)})
+
+    def power_approval(self, ref):
+        """(the operator's approval for this presence change, its time). There is no source for one yet, so
+        N6's power gate refuses every switch: a ceded R10 leaves the plan as it is."""
+        return None, None
+
     def power_switch(self, p):
         """Phase B hook (off by default): on a presence change run power_switch_cmd ("{plan}" ->
-        JarvisWatch / JarvisFocus) once; a failure is an event and attention item, no retry."""
+        JarvisWatch / JarvisFocus) once; a failure is an event and attention item, no retry. The
+        command's rc, None when it was not run."""
         if not p["power_switch"]:
             return
         skip = self.power_skip_reason(p)
@@ -6235,6 +6314,7 @@ class Conveyor:
             self.pager_flag("power_switch_fail", [f"{self.presence}: rc={rc}", self.now()])
         elif self.pager_flag("power_switch_fail"):
             self.pager_flag("power_switch_fail", False)
+        return rc
 
     def power_skip_reason(self, p):
         """None when the active power plan (power_switch_query_cmd output) is one the switch may
@@ -6932,6 +7012,135 @@ class Conveyor:
         except ValueError:
             return False
 
+    def int_choice(self, s, slices, view, lanes, capped):
+        """R31: which ready integration slice goes first: `s` (backlog order), or the one N6's order puts
+        first, or None when N6 starts none. N6 sees the ready rows as intseq_snapshot writes them. Each
+        candidate counts alone: one whose prompt cannot be read or whose claim is not to be had is left out
+        with one event, and N6 is asked again without it. A choice that became no lane: int_release()."""
+        main, out = self.main_head(), set()
+        by_id = {x["id"]: x for x in slices if INT_RE.match(str(x.get("id"))) and x["id"] not in capped
+                 and view.get(x["id"]) == "ready"}
+
+        def facts():
+            self.int_leftovers()
+            rows = []
+            for i, x in by_id.items():
+                if i in out or (i, main) in self.int_taken:
+                    continue
+                try:
+                    base = self.slice_text(x, lanes)[1]
+                except Exception as e:  # noqa: BLE001 - this prompt only, never the other candidates
+                    self.int_note("left_out", i, main, f"prompt: {type(e).__name__}")
+                    continue
+                # "main" and a short sha of it are the main this lane would start on
+                base = main if main and (base == "main" or sha_matches(base, main)) else base
+                rows.append({**{k: x[k] for k in INTSEQ_FIELDS if k in x}, "base": base})
+            return {"rows": rows, "main_sha": main, "max_batch": self.train_max(), "start": picked.append,
+                    "refused": refused}
+
+        def refused(head, why):
+            out.add(head)
+            if why == "already_claimed":
+                self.int_taken.add((head, main))
+            self.int_note("left_out", head, main, why)
+
+        while True:  # each further turn has one candidate less
+            picked, before = [], len(out)
+            who, answer = self.cede("R31", (main, s["id"], self.now(), next(self.cede_n)), lambda: s, facts)
+            if who == "conveyor":
+                return answer
+            if picked:
+                self.int_open = (picked[0], main)
+                self.start_doubt.discard(picked[0])  # a doubt of an older start is not about this claim
+                return by_id[picked[0]]
+            if len(out) == before:
+                return None
+
+    def int_note(self, state, head, main, reason=None):
+        """One n6_int_claim event per state, INT, main and reason in this process."""
+        if (state, head, main, reason) not in self.int_told:
+            self.int_told.add((state, head, main, reason))
+            self.event("n6_int_claim", state=state, lane=head, main=main, reason=reason)
+
+    def int_release(self):
+        """R31: a claim lives only while its INT can still start. Called before every choice and so after
+        every way out of a dispatch turn: the claim of an INT that did not start goes; one that may have
+        started stays. A claim that cannot be removed now is tried again here and stops no question."""
+        if self.int_open:
+            head, main = self.int_open
+            if head in self.start_doubt:
+                self.int_taken.add((head, main))
+                self.event("n6_int_claim", state="in_doubt", lane=head, main=main)
+            else:
+                self.int_pending.append((head, main))
+            self.int_open = None
+        for head, main in list(self.int_pending):
+            try:
+                from scripts import n6_cede  # cede() has loaded it
+                n6_cede.reopen(n6_cede.desk_at(self.root, self.now, self.event), head, main)
+            except Exception as e:  # noqa: BLE001 - kept, and only this INT waits for it
+                self.int_note("release_failed", head, main, type(e).__name__)
+                continue
+            # told first: were the event lost, a restart would read an older "starting" as the last word
+            self.event("n6_int_claim", state="released", lane=head, main=main)
+            self.int_pending.remove((head, main))
+            self.int_taken.discard((head, main))
+            self.int_told = {t for t in self.int_told if t[:3] != ("release_failed", head, main)}
+
+    def int_leftovers(self):
+        """R31, once per process and before its first claim: free each claim an earlier process left for an
+        INT that never started. It stays when events.jsonl has a dispatch of that INT, or says that its start
+        had begun, or cannot be read whole (safe side: such a claim counts only until main moves)."""
+        if self.int_checked:
+            return
+        from scripts import n6_cede  # cede() has loaded it
+        try:
+            held, odd = n6_cede.open_claims(n6_cede.desk_at(self.root, self.now, self.event))
+        except OSError as e:
+            return self.int_note("check_failed", None, None, type(e).__name__)
+        self.int_checked = True
+        for name in odd:
+            self.int_note("kept", None, None, f"not a claim: {name}")
+        if not held:
+            return
+        began = self.int_began({head for head, _ in held})
+        for head, main in held:
+            if began is None:
+                self.int_note("kept", head, main, "events.jsonl cannot be read whole")
+            elif head not in began and (head, main) not in began:
+                self.int_pending.append((head, main))
+        self.int_release()
+
+    def int_began(self, heads):
+        """The heads with a dispatch event and the (head, main) whose last n6_int_claim word is "starting" or
+        "in_doubt"; None when events.jsonl cannot be read or is over EVENTS_SCAN_MAX_BYTES."""
+        try:
+            with open(self.base / "events.jsonl", "rb") as fh:
+                raw = fh.read(EVENTS_SCAN_MAX_BYTES + 1)
+        except OSError:
+            return None
+        if len(raw) > EVENTS_SCAN_MAX_BYTES:
+            return None
+        began = set()
+        for line in raw.split(b"\n"):
+            if b'"dispatch"' not in line and b'"n6_int_claim"' not in line:
+                continue
+            try:
+                e = json.loads(line.decode("utf-8", "replace")) if len(line) <= EVENTS_LINE_MAX else None
+                kind, head, item = e.get("event"), e.get("lane"), (e.get("lane"), e.get("main"))
+                if head not in heads:
+                    continue
+            except Exception:  # noqa: BLE001 - a torn or over-long line may be the dispatch of an INT it names
+                began.update(h for h in heads if h.encode() in line)
+                continue
+            if kind == "dispatch":
+                began.add(head)
+            elif kind == "n6_int_claim" and e.get("state") in ("starting", "in_doubt"):
+                began.add(item)
+            elif kind == "n6_int_claim" and e.get("state") in ("released", "release_failed"):
+                began.discard(item)
+        return began
+
     def pick_slice(self, slices, lanes, busy, skip=()):
         """First dispatchable slice (or None) and a {id: state} view of the backlog;
         a ready slice in skip (its worker's cap is full this pass) is not chosen."""
@@ -7081,6 +7290,7 @@ class Conveyor:
         started, first_pick, capped = False, True, set()
         rows = None  # ready rows of the last judging not tried yet; None: judge again
         while True:
+            self.int_release()  # N6CEDEWIRE1FIX3: whatever ended the last turn without a start
             if rows is None:
                 s, view = self.pick_slice(slices, lanes, busy, capped)
                 rows = list(self.ready_rows[1:])
@@ -7099,6 +7309,11 @@ class Conveyor:
                     self.pager_flag("n6_turn_used", False)  # start failure), the turn N6 yielded is spent
                     self.pager_flag("n6_yielded", False)
                 return self.api_launch(lanes, slices, view, busy) or started  # APILANE2: overflow, after normal lanes
+            if INT_RE.match(s["id"]) and (first := s["id"]) and not (  # N6CEDEWIRE1 R31
+                    s := self.int_choice(s, slices, view, lanes, capped)):
+                capped.add(first)  # N6 chose none: the next choice of the same judging
+                rows = judged
+                continue
             name = s["id"]
             try:
                 text, base = self.slice_text(s, lanes)
@@ -7150,6 +7365,8 @@ class Conveyor:
                 trial = {} if worker in ("codex", "jules") else \
                     {k: s[k] for k in ("advisor", "subagent_model") if k in s}
                 text = self.checklist_text(name, s, text)
+                if self.int_open:  # on disk before the start: a crash in between keeps the claim
+                    self.event("n6_int_claim", state="starting", lane=name, main=self.int_open[1])
                 if worker == "jules":
                     sid = self.start_jules(name, base, text, s.get("files", []))
                 else:
@@ -7158,6 +7375,7 @@ class Conveyor:
                 if not sid:
                     slices = [x for x in slices if x is not s]  # retry next pass
                     continue
+                self.int_open = None  # it started: N6's claim on it stays
                 dest = self.started_path(name)
                 dest.write_text(text, encoding="utf-8")
                 rewritten = old not in ("main", base) and self.rewrite_prompt(s, old, base)  # CONVBASE1
@@ -7970,7 +8188,7 @@ class Conveyor:
                 elif train or not self.chain_int_rerun(name, ln, ap):
                     self.auto_approve(name, ln, lanes, ap)
             elif st == "BLOCKED" and role is None and not name.endswith("-R") and not train:
-                self.auto_fix(name, ln, chains, ap)
+                self.fix_or_cede(name, ln, chains, ap)  # N6CEDEWIRE1 R17R18
         ap["bad"] = [x for x in ap.get("bad", []) if self.now() - x[1] < BREAKER_WINDOW_S]
         if len(ap["bad"]) >= BREAKER_BAD:
             self.open_breaker(ap, f"{len(ap['bad'])} lanes finished BLOCKED/STOP/FAIL within 2 h: "
@@ -9837,12 +10055,13 @@ class Conveyor:
             except Exception as e:  # a git/gh timeout etc.: fail closed, keep waiting
                 self.ci_slow(name, ln, f"check error: {type(e).__name__}", error=True)
 
-    def ci_failed_log(self, name, ci, url):
+    def ci_failed_log(self, name, ci, url, any_lane=False):
         """H32: the failed log of a train's red run, asked once per attempt -> at most CI_LOG_IDS test ids;
-        the lines that matter go to ci/<lane>-a<attempt>.txt. Reads only, decides nothing, never raises."""
+        the lines that matter go to ci/<lane>-a<attempt>.txt. Reads only, decides nothing, never raises.
+        `any_lane`: an integration lane that is no train too; only N6's side of R17R18 asks for that."""
         m = CI_RUN_RE.fullmatch(str(url))
         key = "failed_a3" if ci.get("third") else "failed_a2" if ci.get("rerun") else "failed_a1"
-        if not TRAIN_RE.match(name) or not m:
+        if not (any_lane or TRAIN_RE.match(name)) or not m:
             return []
         of, seen = [url, self.ci_attempt], key in ci
         if seen and ci.get("failed_of") == of:  # TRAINSLOT1: the ids of this very run and attempt
@@ -9989,11 +10208,8 @@ class Conveyor:
             ln["ci_why"] = why
         self.event("finish", lane=name, id=ln["id"], status=status, reason=why)
         self.n6_due = True
-        try:
-            text = Path(ln["report"]).read_text(encoding="utf-8-sig", errors="replace")
-        except OSError:
-            text = None
-        self.read_report(name, ln, text)
+        text, sha256 = report_text(ln["report"])
+        self.read_report(name, ln, text, sha256)
 
     def ci_slow(self, name, ln, why, error=False):
         """Still waiting: an error line at most once per CI_ERROR_GAP_S (unreadable gh, git
@@ -10047,6 +10263,30 @@ class Conveyor:
                 else:
                     out.append((n, c))
         return out
+
+    def fix_or_cede(self, name, ln, chains, ap):
+        """R17R18: the fix lane of a red CI, started here or on N6's decision. An integration lane that
+        was BLOCKED for another reason than its own CI run is not N6's and goes the old way. ci_step reads
+        the failed log of trains only and no train comes here, so N6's side reads it, after its claim."""
+        def act():
+            return self.auto_fix(name, ln, chains, ap)
+
+        def queue():
+            had = name in chains
+            act()
+            return not had and name in chains
+
+        def facts():
+            own = ci.get("conclusion") == "failure"  # a stacked or cancelled run has no failed log of its own
+            ids = self.ci_failed_log(name, ci, ci.get("url"), any_lane=True) if own else []
+            return {"lane": name, "sha": ci["sha"], "test_ids": ids, "queue_fix": queue}
+
+        ci = ln.get("ci")
+        if not isinstance(ci, dict) or ci.get("state") != "failed" or not ci.get("sha"):
+            return act()
+        who, _ = self.cede("R17R18", (name, ci["sha"], ln.get("finished_ts")), act, facts)
+        if who != "conveyor" and "auto_fix" not in ln:
+            ln["auto_fix"] = "auto-fix skipped: N6 has this group and queued no fix (n6_cede in the event log)"
 
     def auto_fix(self, name, ln, chains, ap):
         """One fix-forward chain per integration lane name, never a second: <INT>-AFX then
@@ -11101,7 +11341,7 @@ class Conveyor:
     def worktree_step(self, name, ln):
         facts = self.cleanup_facts(ln)
         proof = {}
-        why = self.remove_worktree(name, ln, proof)
+        why = self.remove_or_cede(name, ln, facts, proof)  # N6CEDEWIRE1 R21
         if proof.get("decision") == "keep":
             ref = f"refs/heads/{proof['branch']}"
             proof["gone"] = self.ref_gone(ref)
@@ -11123,6 +11363,33 @@ class Conveyor:
         except Exception:  # noqa: BLE001 - a timeout etc. tells nothing
             return None
         return {2: True, 0: False}.get(rc)
+
+    def remove_or_cede(self, name, ln, facts, proof):
+        """R21: remove_worktree's answer, by the conveyor or on N6's decision (`facts`: cleanup_facts).
+        N6 decides whether, remove_worktree's own guards stay and still say how. Not removed is always a
+        reason, so retry_cleanup asks again later: its stamp makes that attempt's key a new one."""
+        c, wt, why = ln["cleanup"], self.worktree_of({"cwd": ln.get("worktree")}), []
+        if not c.get("branch") and (wt is None or not os.path.exists(wt)):
+            return self.remove_worktree(name, ln, proof)  # nothing to remove, nobody to ask
+
+        def act(*_):
+            why[:] = [self.remove_worktree(name, ln, proof)]
+            return why[0] is None
+
+        def probe(worktree, _branch):
+            git = [*GIT_PIN, "-C", worktree]
+            rc, out = self.cmd([*git, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])
+            head_rc, head = self.cmd([*git, "rev-parse", "--verify", "HEAD"])
+            at_rc, at = self.branch_of(wt)
+            return {"clean": rc == 0 and not out.strip(), "running": not ln.get("finished"),
+                    "branch": at if at_rc == 0 else None, "head": head.strip() if head_rc == 0 else None}
+
+        key = (name, (facts or {}).get("head"), c.get("ts") or "first", ln.get("finished_ts"))
+        who, answer = self.cede("R21", key, act, lambda: {
+            "lane": name, "facts": facts, "timeout_s": CLEANUP_S, "root": self.root, "probe": probe, "remove": act})
+        if why and (who == "conveyor" or why[0] or getattr(answer, "happened", None) is True):
+            return why[0]
+        return f"N6 did not remove the worktree: {getattr(answer, 'detail', None) or who}"[:200]
 
     def remove_worktree(self, name, ln, proof=None):
         """Remove the lane's worktree (lanes.json ln["worktree"]) when it is clean and its branch

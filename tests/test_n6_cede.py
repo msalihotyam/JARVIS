@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import json
 import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -19,7 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import n6_cifix, n6_intseq
+from jarvis import n6_act_reader, n6_cifix, n6_intseq
 from jarvis import n6_presence as presence
 from jarvis.n6_ci_watch import CiVerdict
 from jarvis.n6_takeover import Takeover
@@ -90,14 +92,14 @@ class Base(tk.Base):
     def no_open(self, error=PermissionError):
         return mock.patch.object(n6_cede, "open", side_effect=error, create=True)
 
-    def full_disk(self):
+    def full_disk(self, error=None):
         """The receipt is created, then writing it fails."""
         real = open
 
         def full(*args, **kw):
             handle = mock.MagicMock(wraps=real(*args, **kw))
             handle.__exit__.side_effect = lambda *_: handle.close()
-            handle.write.side_effect = OSError("disk full")
+            handle.write.side_effect = error or OSError("disk full")
             return handle
         return mock.patch.object(n6_cede, "open", full, create=True)
 
@@ -534,6 +536,32 @@ class ReceiptTests(Base):
             self.assert_conveyor("no_receipt_half_OSError", desk=self.desk(phase3=lambda: OFF))
         self.assertEqual((self.turn().reason, self.ran), ("already_claimed", ["conveyor"]))
 
+    def test_an_earlier_receipt_does_not_stop_a_group_nobody_signed_for(self):  # CDX-FIX2 F5
+        self.record_path(CI).unlink()
+        self.turn()
+        half = next(self.receipts.iterdir())
+        for raw in (half.read_bytes(), b"", half.read_bytes()[:20]):  # whole, and as a crash leaves it
+            with self.subTest(raw=raw[:9]):
+                half.write_bytes(raw)
+                self.ran.clear()
+                self.assert_conveyor("receipt_of_an_earlier_call")
+
+    def test_neg_a_receipt_of_n6_stops_the_conveyor_without_a_record_too(self):
+        self.turn()
+        self.assertEqual(self.ran, ["n6"])
+        self.record_path(CI).unlink()
+        self.assert_nobody("already_claimed")
+        receipt = next(self.receipts.iterdir())
+        receipt.write_bytes(b" " * (n6_cede.RECEIPT_MAX + 1))  # too big to say who it names
+        self.assert_nobody("already_claimed")
+        with mock.patch.object(n6_cede, "_n6_took", return_value=False):
+            self.assertEqual(self.turn().who, "conveyor")
+
+    def test_neg_a_record_that_is_there_but_not_valid_keeps_the_old_answer(self):
+        self.turn(desk=self.desk(phase3=lambda: OFF))
+        self.assertEqual(self.ran, ["conveyor"])
+        self.assert_nobody("already_claimed", desk=self.desk(phase3=lambda: OFF))
+
     def test_neg_a_half_receipt_that_cannot_be_removed_is_reported(self):
         with self.full_disk(), mock.patch.object(Path, "unlink", side_effect=PermissionError):
             self.assert_nobody("no_receipt_half_OSError; receipt not released PermissionError")
@@ -635,6 +663,76 @@ class ReceiptTests(Base):
 
 MAIN = "b" * 40
 SHA = "a" * 40
+
+
+class LiveTests(Base):
+    """What the module needs before a call site uses it (CDX-N6CEDECORE1FIX F1, F4, F5, F8)."""
+
+    def test_neg_an_emptied_receipts_folder_frees_no_key(self):  # F1
+        off = self.desk(phase3=lambda: OFF)
+        self.assert_conveyor("phase3_x", desk=off)
+        for path in self.receipts.iterdir():
+            path.unlink()
+        self.assert_nobody("conveyor_acted_before")
+        self.assertEqual(self.files(), [])
+
+    def test_a_certain_no_of_the_conveyor_frees_its_key(self):  # F4
+        for number, desk in enumerate((self.desk(phase3=lambda: OFF),
+                                       self.desk(phase3=lambda: OFF, receipts=self.root / "absent"))):
+            with self.subTest(number=number):
+                self.ran.clear()
+                self.turn(f"k{number}", desk=desk, conveyor=lambda: Acted(False, "nothing"))
+                self.assertEqual((self.turn(f"k{number}").who, self.ran), ("n6", ["n6"]))
+
+    def test_neg_an_unknown_end_of_the_conveyor_keeps_its_key(self):
+        self.turn(desk=self.desk(phase3=lambda: OFF, receipts=self.root / "absent"),
+                  conveyor=lambda: Acted(None, "not known"))
+        self.assert_nobody("conveyor_acted_before")
+
+    def test_neg_a_no_never_frees_the_entry_of_another_call(self):  # F4: only its own token
+        off = self.desk(phase3=lambda: OFF, receipts=self.root / "absent")
+
+        def outer():
+            self.turn(desk=off)  # the same key again, and this one acts
+            return Acted(False, "the outer call did nothing")
+        self.turn(desk=off, conveyor=outer)
+        self.assertEqual(self.ran, ["conveyor"])
+        self.assert_nobody("conveyor_acted_before")
+
+    def test_neg_a_later_no_never_frees_an_earlier_act(self):
+        off = self.desk(phase3=lambda: OFF, receipts=self.root / "absent")
+        self.turn(desk=off)
+        self.turn(desk=off, conveyor=lambda: Acted(False, "nothing this time"))
+        self.assert_nobody("conveyor_acted_before")
+
+    def test_neg_a_refused_conveyor_attempt_is_not_remembered(self):  # F8
+        def n6():
+            self.assertEqual(self.turn(desk=self.desk(phase3=lambda: OFF)).reason, "already_claimed")
+            return Acted(False, "nothing")
+        self.assertEqual(self.turn(n6=n6).who, "n6")
+        self.assertEqual((self.turn().who, self.ran), ("n6", ["n6"]))
+
+    def test_neg_unc_and_device_folders_build_no_desk(self):  # F5
+        with mock.patch.object(Path, "is_dir", side_effect=AssertionError("looked")):
+            for folder in ("\\\\srv\\share\\x", "//srv/share/x", "\\\\?\\C:\\x", "\\\\.\\C:\\x"):
+                with self.subTest(folder=folder), self.assertRaisesRegex(ValueError, "UNC or device path"):
+                    n6_cede.desk_at(Path(folder), lambda: 0.0, mock.Mock())
+
+    def test_quiet_hides_only_the_conveyor_without_a_record(self):
+        def broken():
+            raise OSError("x")
+        quiet = self.desk(quiet=True)
+        self.turn("signed", desk=quiet)
+        self.turn("signed", desk=quiet)
+        self.turn("unsigned", desk=self.desk(quiet=True, phase3=lambda: OFF))
+        self.assertEqual([e["who"] for e in self.events], ["n6", "nobody", "conveyor"])
+        self.record_path(CI).unlink()
+        self.turn("none", desk=quiet)
+        with self.assertRaises(OSError):
+            self.turn("raised", desk=quiet, conveyor=broken)
+        self.assertEqual(len(self.events), 3)
+        self.turn("loud")
+        self.assertEqual(self.events[-1]["reason"], n6_cede.NO_RECORD)
 
 
 class Claims(set):
@@ -751,6 +849,313 @@ class AdapterTests(Base):
         self.assertEqual(self.turn(SHA, n6=self.ci).who, "nobody")
 
 
+class ReadTests(Base):
+    """R26: the reader act module behind its adapter and its builder."""
+
+    def setUp(self):
+        super().setUp()
+        (self.receipts / "reader").mkdir()
+        self.path = self.root.resolve() / "L1.md"
+        self.path.write_bytes(b"STATUS: BLOCKED\n")
+        self.words: list[tuple[str, str]] = []
+
+    def read(self, answer=True, desk=None, **changes):
+        def forward(verdict):
+            self.words.append((verdict.kind, verdict.reader))
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        facts = {"lane": "L1", "path": str(self.path), "status": "BLOCKED", "kind": "stalled", "forward": forward}
+        if "sha256" not in changes:
+            facts["sha256"] = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        return n6_cede.WIRED["R26"](desk or self.desk(), **{**facts, **changes})
+
+    def assert_not_sent(self, detail, **kw):
+        got = self.read(**kw)
+        self.assertEqual((got.happened, got.detail, self.words), (False, detail, []))
+
+    def test_done_once_with_the_word_of_n6(self):
+        self.assertIs(self.read().happened, True)
+        self.assertEqual(self.words, [("blocked", "stalled")])
+        got = self.read()
+        self.assertEqual((got.happened, len(self.words)), (None, 1), got)  # an earlier call sent it
+
+    def test_neg_a_record_revoked_before_the_effect(self):
+        got = self.read(desk=self.desk(phase3=lambda: OFF))
+        self.assertEqual((got.happened, self.words), (False, []), got)
+
+    def test_neg_the_end_of_forward(self):
+        self.assertIs(self.read(False).happened, False)
+        self.assertIsNone(self.read(OSError("after the act")).happened)
+
+    def test_neg_report_that_cannot_be_read(self):
+        self.assert_not_sent("refused: report file is not the lane's", path=str(self.path) + ".x")
+        read = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        self.path.unlink()
+        self.assert_not_sent("refused: report not readable: FileNotFoundError", sha256=read)
+
+    def test_neg_report_over_the_cap(self):
+        cap = n6_act_reader.MAX_BYTES
+        self.path.write_bytes(b"x" * (cap + 1))
+        self.assert_not_sent("refused: report too big")
+        self.path.write_bytes(b"x" * cap)
+        self.assertIs(self.read().happened, True)
+
+    def test_neg_a_report_rewritten_after_it_was_read(self):  # CDX-FIX2 F6
+        read = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        self.path.write_bytes(b"STATUS: PASS\n")
+        self.assert_not_sent("refused: report changed", sha256=read)
+        self.assertEqual(list((self.receipts / "reader").iterdir()), [])
+
+    def test_neg_odd_words(self):
+        for changes in ({"kind": "great"}, {"kind": None}, {"status": 1}, {"status": None}, {"lane": "L2"},
+                        {"lane": "../L1"}, {"sha256": None}, {"sha256": "A" * 64}, {"sha256": b"a" * 64}):
+            with self.subTest(changes=changes):
+                got = self.read(**changes)
+                self.assertEqual((got.happened, self.words), (False, []), got)
+
+
+class DeskTests(unittest.TestCase):
+    """The conveyor's desk, its keys and its claims."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def at(self):
+        return n6_cede.desk_at(self.root, lambda: 1_000.0, lambda *_a, **_k: None)
+
+    def test_neg_without_a_records_folder_nothing_is_made(self):
+        desk = self.at()
+        self.assertEqual((list(self.root.iterdir()), desk.quiet), ([], True))
+        self.assertEqual(ceded(CI, desk).reason, n6_cede.NO_RECORD)
+
+    def test_the_places_of_the_desk(self):
+        n6 = self.root / "build" / "n6"
+        (n6 / "takeover").mkdir(parents=True)
+        desk = self.at()
+        self.assertEqual((desk.records, desk.gates, desk.receipts), (n6 / "takeover", n6 / "gates", n6 / "cede"))
+        self.assertEqual(sorted(p.name for p in desk.receipts.iterdir()), ["ci", "power", "reader", "seq"])
+        self.assertEqual(desk.now(), datetime.fromtimestamp(1_000, UTC))
+        self.assertIs(desk.phase3().on, False)
+
+    def test_the_signed_files_of_phase3(self):
+        with mock.patch.object(n6_cede, "phase3_open") as ask:
+            self.at().phase3()
+        packet, inputs, verdicts, signature = ask.call_args.args
+        self.assertEqual({p.parent for p in (packet, inputs, *verdicts, signature)},
+                         {self.root / "build" / "n6" / "phase3"})
+        self.assertEqual([p.name for p in (packet, inputs, *verdicts, signature)],
+                         ["packet.md", "inputs.json", "verdict1.txt", "verdict2.txt", "signature.json"])
+
+    def test_neg_receipts_that_cannot_be_made_do_not_raise(self):
+        n6 = self.root / "build" / "n6"
+        (n6 / "takeover").mkdir(parents=True)
+        (n6 / "cede").write_text("a file", encoding="utf-8")
+        self.assertEqual(self.at().receipts, n6 / "cede")
+
+    def test_event_key_is_always_usable(self):
+        self.assertEqual(n6_cede.event_key("L1", None, 2.5), "L1 None 2.5")
+        for part in ("x" * (n6_cede.KEY_CAP + 1), "a\nb", "a\x00b", "\ud800"):
+            with self.subTest(part=part[:9]):
+                self.assertRegex(n6_cede.event_key("L1", part), r"\A[0-9a-f]{64}\Z")
+        self.assertNotEqual(n6_cede.event_key("a\nb"), n6_cede.event_key("a\nc"))
+
+    def test_a_claim_is_a_file_and_survives_a_restart(self):
+        self.assertIs(n6_cede.Claims(self.root).claim(SHA), True)
+        self.assertIs(n6_cede.Claims(self.root).claim(SHA), False)
+        n6_cede.Claims(self.root).release(SHA)
+        self.assertIs(n6_cede.Claims(self.root).claim(SHA), True)
+
+    def test_neg_a_claim_that_cannot_be_written_leaves_no_file(self):  # CDX-FIX2 F8
+        for error in (OSError("disk full"), KeyboardInterrupt()):
+            with self.subTest(error=type(error)), Base.full_disk(self, error), self.assertRaises(type(error)):
+                n6_cede.Claims(self.root).claim(SHA)
+            self.assertEqual(list(self.root.iterdir()), [])
+        self.assertIs(n6_cede.Claims(self.root).claim(SHA), True)
+
+    def test_neg_a_failed_claim_never_removes_the_file_of_another(self):
+        self.assertIs(n6_cede.Claims(self.root).claim(SHA), True)
+        with Base.full_disk(self):
+            self.assertIs(n6_cede.Claims(self.root).claim(SHA), False)
+        self.assertEqual([p.read_text(encoding="utf-8") for p in self.root.iterdir()], [SHA])
+
+    def test_neg_claim_with_an_odd_item_or_folder(self):
+        class Text(str):
+            pass
+        for item in (None, 1, True, b"x", "", "a\nb", "x" * (n6_cede.KEY_CAP + 1), Text("x")):
+            with self.subTest(item=str(item)[:9]), self.assertRaisesRegex(ValueError, "claim item"):
+                n6_cede.Claims(self.root).claim(item)
+        for folder in (self.root / "none", Path("//srv/share/x")):
+            with self.subTest(folder=folder), mock.patch.object(n6_cede, "open", create=True) as opened, \
+                    self.assertRaises(OSError):
+                n6_cede.Claims(folder).claim("x")
+            opened.assert_not_called()
+
+
+class BuilderTests(Base):
+    """What each builder makes of the conveyor's facts; the act modules are real."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("ci", "seq", "power"):
+            (self.receipts / name).mkdir()
+        self.top = self.root.resolve()
+        self.refusals: list[tuple[str, str]] = []
+
+    def test_the_question_of_the_act_modules_gets_an_exact_bool(self):  # CROSSREV1 F10
+        self.assertIs(n6_cede._yes(self.desk())(CI), True)
+        self.assertIs(n6_cede._yes(self.desk(phase3=lambda: OFF))(CI), False)
+
+    def test_facts_are_asked_only_when_n6_acts(self):
+        facts = mock.Mock(side_effect=OSError("git"))
+        self.assertEqual(n6_cede.decide(CI, self.desk(phase3=lambda: OFF), "a", self.conveyor, facts).who, "conveyor")
+        facts.assert_not_called()
+        turn = n6_cede.decide(CI, self.desk(), "b", self.conveyor, facts)
+        self.assertEqual((turn.who, turn.answer), ("n6", None))
+        self.assertEqual((facts.call_count, self.ran), (1, ["conveyor"]))
+
+    def ci(self, ids=("tests.test_alpha.AlphaTests.test_one",), answer=True, sha=SHA):
+        return n6_cede.WIRED[CI](self.desk(), lane="INT94", sha=sha, test_ids=list(ids),
+                                 queue_fix=lambda: self.ran.append("fix") or answer)
+
+    def test_ci_queues_once_per_sha(self):
+        self.assertIs(self.ci().happened, True)
+        self.assertIsNone(self.ci().happened)  # another desk, the same receipts folder
+        self.assertEqual(self.ran, ["fix"])
+        self.assertIs(self.ci(answer=False, sha=MAIN).happened, False)
+
+    def test_neg_ci_a_queue_that_cannot_be_called_claims_nothing(self):  # CDX-PK2ACT1 F1
+        test_id = "tests.test_alpha.AlphaTests.test_one"
+        decision = n6_cifix.decide_ci(CiVerdict(SHA, "red", "r", (), (test_id,)), "INT94", "INT94",
+                                      lambda: [{"event": "int_candidate", "int": "INT94", "sha": SHA}], ())
+        self.assertEqual(decision.outcome, "propose")
+        claims = self.receipts / "ci"
+
+        def adapter(queue):
+            return ADAPTERS[CI](self.desk(), decision=decision, queue_fix=queue, seen=n6_cede.Claims(claims))
+
+        def builder(queue):
+            return n6_cede.WIRED[CI](self.desk(), lane="INT94", sha=SHA, test_ids=[test_id], queue_fix=queue)
+        for call in (adapter, builder):
+            for odd in (None, True, "fix", {}):
+                with self.subTest(call=call.__name__, odd=odd):
+                    got = call(odd)
+                    self.assertEqual((got.happened, got.detail), (False, "refused: queue_fix_not_callable"))
+                    self.assertEqual(list(claims.iterdir()), [])
+            with self.subTest(call=call.__name__, odd="the next good call"):
+                self.assertIs(call(lambda *_: True).happened, True)
+                for left in claims.iterdir():
+                    left.unlink()
+
+    def test_neg_ci_without_test_names_queues_nothing(self):
+        answer = self.ci(ids=())
+        self.assertEqual((answer.happened, answer.detail), (False, "nothing: not_proposed: no_failing_ids"))
+        self.assertEqual(self.ran, [])
+
+    def clean(self, facts=None, lane="L1", **changes):
+        tree = self.top / ".claude" / "worktrees" / "L1"
+        tree.mkdir(parents=True, exist_ok=True)
+        full = {"worktree": ".claude/worktrees/l1", "branch": "worktree-L1", "head": SHA, "status": "PASS",
+                "finished_ts": "2026-12-20T09:00:00+00:00", "main_shas": [SHA],
+                "evidence": {"report": True, "receipt": "c" * 64, "merged": True, "picks": {}}, **changes}
+
+        def remove(worktree, _branch):
+            self.ran.append(Path(worktree).name)
+            os.rmdir(worktree)
+            return True
+        return n6_cede.WIRED["R21"](
+            self.desk(), lane=lane, facts=full if facts is None else facts, timeout_s=3600, root=self.top, remove=remove,
+            probe=lambda _w, branch: {"clean": True, "running": False, "branch": branch, "head": SHA})
+
+    def test_clean_finds_the_worktree_of_a_lower_case_path(self):
+        self.assertIs(self.clean().happened, True)
+        self.assertEqual(self.ran, ["L1"])
+
+    def test_neg_clean_never_takes_the_folder_of_another_lane(self):
+        (self.top / ".claude" / "worktrees" / "L2").mkdir(parents=True)  # its own folder is there too
+        got = self.clean(lane="L2")
+        self.assertIs(got.happened, False, got)
+        self.assertEqual(self.ran, [])
+
+    def test_neg_clean_without_facts(self):
+        got = n6_cede.WIRED["R21"](self.desk(), lane="L1", facts=None, timeout_s=1, root=self.top, probe=self.fail,
+                                   remove=self.fail)
+        self.assertEqual((got.happened, got.detail), (False, "no cleanup facts"))
+
+    def test_neg_clean_keeps_what_the_plan_keeps(self):
+        for changes in ({"status": "RUNNING"}, {"finished_ts": NOW.isoformat()}, {"main_shas": []}):
+            with self.subTest(changes=changes):
+                got = self.clean(**changes)
+                self.assertEqual((got.happened, got.detail[:6], self.ran), (False, "kept: ", []), got)
+
+    def seq(self, start=None, rows=("INT-1",)):
+        full = [{"id": name, "picks": ["1" * 40], "files": ["a.py"], "key": "auto", "protected": False,
+                 "patch_ids": ["2" * 40], "age_s": 30, "base": MAIN} for name in rows]
+        return n6_cede.WIRED["R31"](self.desk(), rows=full, main_sha=MAIN, max_batch=1, start=start or self.ran.append,
+                                    refused=lambda *why: self.refusals.append(why))
+
+    def test_seq_starts_once_until_it_is_reopened(self):  # CROSSREV1 F13
+        self.assertIs(self.seq().happened, True)
+        self.assertIsNot(self.seq().happened, True)  # nothing is kept in the process: the claim is a file
+        self.assertEqual((self.ran, self.refusals), (["INT-1"], [("INT-1", n6_cede.ALREADY)]))
+        n6_cede.reopen(self.desk(), "INT-1", MAIN)
+        self.assertIs(self.seq().happened, True)
+        self.assertEqual(self.ran, ["INT-1", "INT-1"])
+
+    def test_neg_seq_a_claim_that_cannot_be_written_is_told_and_gone(self):  # CDX-FIX2 F8
+        with self.full_disk():
+            self.assertIsNot(self.seq().happened, True)
+        self.assertEqual((self.ran, self.refusals), ([], [("INT-1", "claim_OSError")]))
+        self.assertEqual(list((self.receipts / "seq").iterdir()), [])
+        self.assertIs(self.seq().happened, True)
+
+    def test_open_claims_names_what_is_held(self):
+        self.seq()
+        seq = self.receipts / "seq"
+        self.assertEqual(n6_cede.open_claims(self.desk()), ([("INT-1", MAIN)], []))
+        good = f"INT-2 {MAIN}".encode()
+        name = hashlib.sha256(good).hexdigest()
+        for raw in (b"", good[:-1], good + b"\n", good + b" ", b"\xff" + good, good + b"0" * n6_cede.CLAIM_MAX,
+                    f"INT-3 {MAIN}".encode()):
+            with self.subTest(raw=raw[:9]):
+                (seq / f"{name}.claim").write_bytes(raw)
+                self.assertEqual(n6_cede.open_claims(self.desk()), ([("INT-1", MAIN)], [f"{name}.claim"]))
+        (seq / f"{name}.claim").write_bytes(good)
+        self.assertEqual(sorted(n6_cede.open_claims(self.desk())[0]), [("INT-1", MAIN), ("INT-2", MAIN)])
+        self.assertEqual(len(list(seq.iterdir())), 2)  # it removes nothing
+
+    def test_neg_open_claims_without_a_folder(self):
+        (self.receipts / "seq").rmdir()
+        with self.assertRaises(OSError):
+            n6_cede.open_claims(self.desk())
+
+    def test_neg_open_claims_in_a_linked_folder(self):
+        """The claims of another place are not ours to free."""
+        link = SimpleNamespace(st_mode=stat.S_IFLNK)
+        with mock.patch("jarvis.n6_act_power._lstat", return_value=link), self.assertRaisesRegex(OSError, "linked"):
+            n6_cede.open_claims(self.desk())
+
+    def test_neg_seq_reopen_of_nothing_is_quiet(self):
+        n6_cede.reopen(self.desk(), "INT-9", MAIN)
+        self.assertEqual(list((self.receipts / "seq").iterdir()), [])
+
+    def test_neg_power_without_an_approval_switches_nothing(self):
+        got = n6_cede.WIRED["R10"](
+            self.desk(), presence="away", was="present", pace={"power_switch": True}, ref="away 1.0",
+            approval=(None, None), query=lambda: (0, "x (Balanced)"), idle_s=lambda: 9_999, switch=self.fail)
+        self.assertIs(got.happened, False, got)
+
+    def test_neg_power_with_the_flag_off_asks_nothing(self):  # CDX-FIX2 F7
+        for pace in ({"power_switch": False}, {}, {"power_switch": 1}, {"power_switch": "yes"}):
+            with self.subTest(pace=pace):
+                got = n6_cede.WIRED["R10"](
+                    self.desk(), presence="away", was="present", pace=pace, ref="away 1.0", approval=(None, None),
+                    query=self.fail, idle_s=self.fail, switch=self.fail)
+                self.assertEqual((got.happened, got.detail), (False, "power_switch is off"))
+
+
 class BoundaryTests(unittest.TestCase):
     def test_every_group_is_named_once(self):
         self.assertEqual(sorted([*ADAPTERS, *NOT_WIRED]), sorted(GROUPS))
@@ -760,12 +1165,15 @@ class BoundaryTests(unittest.TestCase):
         names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         names |= {f"{n.module}.{a.name}" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
         self.assertEqual({n for n in names if n.startswith("jarvis")}, {
-            "jarvis.n6_act_ci", "jarvis.n6_act_clean", "jarvis.n6_act_power", "jarvis.n6_act_seq",
-            "jarvis.n6_act_power._bad_folder", "jarvis.n6_takeover.GROUPS", "jarvis.n6_takeover.is_taken_over"})
+            "jarvis.n6_act_ci", "jarvis.n6_act_clean", "jarvis.n6_act_power", "jarvis.n6_act_reader",
+            "jarvis.n6_act_seq", "jarvis.n6_cifix", "jarvis.n6_cleanup", "jarvis.n6_intseq", "jarvis.n6_presence",
+            "jarvis.n6_reader2", "jarvis.n6_act_power._bad_folder", "jarvis.n6_ci_watch.CiVerdict",
+            "jarvis.n6_takeover.GROUPS", "jarvis.n6_takeover.is_taken_over"})
         self.assertFalse({n.split(".")[0] for n in names} & {"subprocess", "socket", "urllib", "http", "os", "asyncio"})
 
     def test_nothing_uses_it_yet(self):
-        self.assertEqual(users(ROOT), [])
+        """Nothing but the conveyor (N6CEDEWIRE1)."""
+        self.assertEqual(users(ROOT), ["scripts/conveyor.py"])
 
     def test_neg_a_user_in_a_subfolder_is_found(self):
         with tempfile.TemporaryDirectory() as tmp:

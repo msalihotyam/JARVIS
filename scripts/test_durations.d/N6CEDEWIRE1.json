@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_n6_cede.LiveTests": 2,
+    "tests.test_n6_cede.ReadTests": 1,
+    "tests.test_n6_cede.DeskTests": 1,
+    "tests.test_n6_cede_wire.WireTests": 5,
+    "tests.test_n6_cede_wire.WirePushTests": 2,
+    "tests.test_n6_cede_wire.WireCleanTests": 4
+  }
+}

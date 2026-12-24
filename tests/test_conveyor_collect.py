@@ -1,4 +1,5 @@
 """CONVPACK2 PART 6 (why a train is red) and PART 7 (small notes of CDX-CONVPACK1)."""
+import hashlib
 import json
 import unittest
 from unittest import mock
@@ -708,9 +709,10 @@ class TestCommitGate(tc.TestReviewAutoFix):
         text = "STATUS: BLOCKED\nFINDINGS: one\n"
         path = self.root / "why.md"
         path.write_text(text, encoding="utf-8")
+        due = (text, hashlib.sha256(path.read_bytes()).hexdigest())  # the reading names the bytes it was made of
         for how, status, started, reads in (
-                ("end_lane", "BLOCKED", True, []), ("finish", "BLOCKED", True, [text]),
-                ("finish", "PASS", True, [text]), ("finish", conveyor.CI_PENDING, True, []),
+                ("end_lane", "BLOCKED", True, []), ("finish", "BLOCKED", True, [due]),
+                ("finish", "PASS", True, [due]), ("finish", conveyor.CI_PENDING, True, []),
                 ("finish", "BLOCKED", False, [])):
             with self.subTest(how=how, status=status, started=started):
                 ln = {"id": "WHY", "started_ts": self.t} if started else {"id": "WHY", "finished": True}
@@ -718,7 +720,7 @@ class TestCommitGate(tc.TestReviewAutoFix):
                 with mock.patch.object(self.c, "guard_end", lambda n, ln, r, s: s), \
                         mock.patch.object(self.c, "collect", lambda n, r: r), \
                         mock.patch.object(self.c, "event", lambda kind, **k: did.append((kind, k))), \
-                        mock.patch.object(self.c, "read_report", lambda n, ln, t: did.append(t)):
+                        mock.patch.object(self.c, "read_report", lambda n, ln, *t: did.append(t)):
                     getattr(self.c, how)("WHY", ln, path, status, reason="because")
                 self.assertEqual(did, [("finish", {"lane": "WHY", "id": "WHY", "status": status,
                                                    "report": str(path), "reason": "because"}), *reads])

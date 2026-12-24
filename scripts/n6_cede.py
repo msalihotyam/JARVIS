@@ -1,14 +1,15 @@
 # pyright: strict
-"""N6CEDECORE1: who acts for a group, N6 or the conveyor, and exactly one of them per event key. NOT wired.
+"""N6CEDECORE1: who acts for a group, N6 or the conveyor, and exactly one of them per event key.
 
-Nothing calls this yet; slice N6CEDEWIRE1 connects it to scripts/conveyor.py. ``ceded`` answers on
+scripts/conveyor.py calls this at five sites (``decide``); the push is not one of them. ``ceded`` answers on
 only when the group's takeover record is valid now, Phase 3 is signed now and nothing went wrong.
 ``one_of`` chooses once per (group, key), writes the choice to an exclusive receipt and only then
 runs that one side. ``ADAPTERS`` turns the conveyor's values into the parameters of the act modules.
 
 Never both. N6 acts only with a complete receipt, and any doubt about the record, Phase 3 or the
 clock chooses the conveyor. After that choice:
-- the receipt exists already -> nobody acts, that key was decided before;
+- the receipt exists already -> nobody acts, that key was decided before. A group nobody signed for is
+  the exception: there the conveyor acts as it does today, unless the receipt says N6 took this key;
 - it cannot be taken and the group is ceded -> nobody acts in this call (N6 may have acted before);
   the reason starts with "no_receipt" and the next call asks again;
 - it cannot be taken and the group is not ceded -> the conveyor acts as it does today;
@@ -19,37 +20,50 @@ clock chooses the conveyor. After that choice:
   call remembered is forgotten, so the key is chosen afresh at the next call. Any other answer keeps both.
 At most once, not exactly once: a process that dies between the claim and the act leaves the receipt.
 
+Who frees what such a crash left: no one by itself, and no length of time does. Work goes on with a new key:
+- R17R18: ``ci/`` holds one claim per candidate sha; a new candidate sha is free. For the same sha the
+  orchestrator makes sure that no fix lane exists, then deletes its receipt and its ``ci/`` claim;
+- R31: the claim is per lane and main sha; it no longer counts when main moves. ``reopen`` drops one whose
+  lane certainly did not start; after a restart the conveyor asks ``open_claims`` which are left;
+- R26: ``reader/`` holds one receipt per report, by its bytes; a rewritten report is free;
+- R10 and R21: the next presence change or cleanup retry is a new key.
+Until then each question is answered by an event with its reason ("already_claimed" and the like).
+
 No process, network or git call is made here. Every path, clock, act and event function comes in
-through ``Desk`` and the arguments; there is no default folder. The push gate is not touched.
+through ``Desk`` and the arguments; ``desk_at`` binds them to one checkout. The push gate is not touched.
 ``Desk.phase3`` must be the phase3_open of ``scripts.n6_phase3_gate``: the same file imported as plain
 ``n6_phase3_gate`` has a Phase3 type of its own, which is no signature here.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import re
 import threading
 from collections import OrderedDict
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 from uuid import uuid4
 
-from jarvis import n6_act_ci, n6_act_clean, n6_act_power, n6_act_seq
+from jarvis import (n6_act_ci, n6_act_clean, n6_act_power, n6_act_reader, n6_act_seq, n6_cifix, n6_cleanup,
+                    n6_intseq, n6_presence, n6_reader2)
 from jarvis.n6_act_power import _bad_folder  # pyright: ignore[reportPrivateUsage]
+from jarvis.n6_ci_watch import CiVerdict
 from jarvis.n6_takeover import GROUPS, is_taken_over
-from scripts.n6_phase3_gate import Phase3
+from scripts.n6_phase3_gate import Phase3, phase3_open
 
 NOT_WIRED = {
-    "R26": "not wired here: report reading is advisory and has no act module",
     "R19R20": "not wired here: push stays with the two-key gate",
 }
 KEY_CAP = 500
 MEMORY_CAP = 1000
+RECEIPT_MAX = 8192  # bytes: more than a receipt with the longest key can have
+NO_RECORD = "takeover_record_missing"  # nobody signed anything for the group
 # (group, key) the conveyor was given in this process -> the mark of the turn that may forget it, oldest first
 _CONVEYOR_ACTED: OrderedDict[tuple[object, object], object] = OrderedDict()
 # held from the claim until the memory was asked or written: no other thread decides in between
@@ -65,6 +79,7 @@ class Desk:
     receipts: Path  # an existing folder of its own, one file per (group, key)
     now: Callable[[], datetime]
     event: Callable[..., object]  # event("n6_cede", group=, key=, who=, reason=)
+    quiet: bool = False  # no event when the conveyor acts because the group has no record at all
 
 
 @dataclass(frozen=True)
@@ -177,7 +192,7 @@ def _release(claim: _Claim) -> str:
                 said = "; receipt not released: another file"
     except OSError as exc:
         said = f"; receipt not released {type(exc).__name__}"
-    with suppress(OSError):  # the name is this call's alone; one that stays is an empty file
+    with contextlib.suppress(OSError):  # the name is this call's alone; one that stays is an empty file
         pin.unlink()
     return said
 
@@ -186,6 +201,17 @@ def _plain(group: object, key: object) -> tuple[object, object]:
     """A str subclass counts as its plain text, the one N6 would come with."""
     return (str.__str__(group) if isinstance(group, str) else group,
             str.__str__(key) if isinstance(key, str) else key)
+
+
+def _n6_took(group: object, key: object, desk: Desk) -> bool:
+    """The receipt that is there names N6, or cannot be read. A half-written one is no act of N6: N6 acts
+    only with a complete receipt. Quotes in a key are escaped, so no key can look like the field."""
+    try:
+        with open(desk.receipts / (hashlib.sha256(f"{group}\n{key}".encode()).hexdigest() + ".json"), "rb") as handle:
+            raw = handle.read(RECEIPT_MAX + 1)
+    except OSError:
+        return True
+    return len(raw) > RECEIPT_MAX or b'"who": "n6"' in raw
 
 
 def _remember(group: object, key: object) -> object | None:
@@ -249,6 +275,8 @@ def one_of(group: object, n6_act: Callable[[], object], conveyor_act: Callable[[
     with _DECIDING:
         claim = _claim(group, key, who, reason, ts, desk)
         problem = claim.problem
+        if problem == "already_claimed" and choice.reason == NO_RECORD and not _n6_took(group, key, desk):
+            problem = "receipt_of_an_earlier_call"  # nobody signed for the group: the path of today
         if choice.on and not problem and (group, key) in _CONVEYOR_ACTED:
             problem = "conveyor_acted_before"
         elif who == "conveyor" and problem != "already_claimed" and not (choice.on and problem):
@@ -258,11 +286,13 @@ def one_of(group: object, n6_act: Callable[[], object], conveyor_act: Callable[[
     if choice.on and problem:
         return _told(desk, group, key, Turn("nobody", problem + _release(claim)))
     reason = problem or reason
+    quiet = desk.quiet and who == "conveyor" and choice.reason == NO_RECORD
     try:
         answer = n6_act() if who == "n6" else conveyor_act()
     except BaseException as exc:
         # the receipt stays: nobody knows how far the act came
-        turn = _told(desk, group, key, Turn(who, f"{reason}; act raised {type(exc).__name__}"))
+        turn = Turn(who, f"{reason}; act raised {type(exc).__name__}")
+        turn = turn if quiet else _told(desk, group, key, turn)
         if who == "n6" and isinstance(exc, Exception):
             return turn
         raise
@@ -271,7 +301,8 @@ def one_of(group: object, n6_act: Callable[[], object], conveyor_act: Callable[[
         if answer.happened is False:
             reason += _release(claim)
             _forget(group, key, mark)
-    return _told(desk, group, key, Turn(who, reason, answer))
+    turn = Turn(who, reason, answer)
+    return turn if quiet else _told(desk, group, key, turn)
 
 
 class _Watched:
@@ -303,6 +334,8 @@ def _acted(did: bool, not_done: bool, detail: str, result: object) -> Acted:
 def _ci(desk: Desk, *, decision: object, queue_fix: Callable[[dict[str, Any]], object],
         seen: object) -> Acted:
     """R17R18: ``decision`` is the CI fix decision (``decide_ci``), ``queue_fix`` starts the fix lane."""
+    if not callable(queue_fix):  # here: wrapped it would pass the act module's own check, and the sha stay claimed
+        return Acted(False, "refused: queue_fix_not_callable")
     queue = _Watched(queue_fix)
     res = n6_act_ci.act(decision, _yes(desk), queue, seen)
     earlier = res.reason in ("already_claimed", "claim_failed")  # another call may have queued it
@@ -345,5 +378,204 @@ def _power(desk: Desk, *, proposal: object, ref: object, approval: object, appro
     return _acted(res.switched, not switched.calls and not earlier, res.reason, res)
 
 
-# group -> adapter(desk, **the conveyor's values); with NOT_WIRED it names every group once
-ADAPTERS: dict[str, Callable[..., Acted]] = {"R17R18": _ci, "R21": _clean, "R31": _seq, "R10": _power}
+def _read(desk: Desk, *, report: object, judge: Callable[[object], object],
+          forward: Callable[[object], object], receipts: Path) -> Acted:
+    """R26: ``report`` is an exact n6_act_reader.Report, ``forward`` records N6's word for it."""
+    sent = _Watched(forward)
+    res = n6_act_reader.act(report, taken_over=_yes(desk), judge=judge, forward=sent,  # type: ignore[arg-type]
+                            receipts=receipts)
+    earlier = res.reason.startswith(("already forwarded or in doubt", "receipt not written")) \
+        or "receipt not released" in res.reason
+    return _acted(res.outcome == "forwarded", (sent.said_no or not sent.calls) and not earlier,
+                  f"{res.outcome}: {res.reason}", res)
+
+
+# group -> adapter(desk, **the act module's values); with NOT_WIRED it names every group once
+ADAPTERS: dict[str, Callable[..., Acted]] = {"R17R18": _ci, "R21": _clean, "R31": _seq, "R26": _read,
+                                             "R10": _power}
+
+
+# --- the conveyor's side: one desk per checkout, one key form, one builder per group ---
+
+APPROVAL_AGE_S = 600  # a power approval older than this is refused
+SEQ = "seq"
+ALREADY = "already_claimed"  # _wire_seq's word for a claim that exists
+CLAIM_MAX = 4 * KEY_CAP  # bytes of a claim file
+_SEQ_ITEM = re.compile(r"(\S+) ([0-9a-f]{40})")
+
+
+class Claims:
+    """One new file per item: a claim that survives a restart. Serves n6_act_ci's ``seen`` and the
+    R31 dispatch (n6_act_seq itself only keeps a dict)."""
+
+    def __init__(self, folder: Path) -> None:
+        self._folder = folder
+
+    def _path(self, item: object) -> Path:
+        if type(item) is not str or not 0 < len(item) <= KEY_CAP or not item.isprintable():
+            raise ValueError("claim item not usable")
+        if why := _bad_folder(self._folder):
+            raise OSError(why)
+        return self._folder / (hashlib.sha256(item.encode()).hexdigest() + ".claim")
+
+    def claim(self, item: str) -> bool:
+        path = self._path(item)
+        try:
+            handle = open(path, "x", encoding="utf-8")  # noqa: SIM115 - the claim: one atomic step
+        except FileExistsError:
+            return False
+        identity = None
+        try:
+            with handle:
+                identity = _identity(path)
+                handle.write(item)
+        except BaseException:  # not held, so nothing starts on it: this call's own file goes again
+            _release(_Claim("", path, identity))
+            raise
+        return True
+
+    def release(self, item: str) -> None:
+        self._path(item).unlink()
+
+
+def event_key(*parts: object) -> str:
+    """The one way a call site builds its key: the parts in order, hashed when one_of could not take them."""
+    key = " ".join(str(part) for part in parts)
+    if len(key) <= KEY_CAP and key.isprintable():
+        return key
+    return hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def desk_at(root: Path, clock: Callable[[], float], event: Callable[..., object]) -> Desk:
+    """The desk of the checkout at ``root``. The receipts folders are made only once somebody made the
+    records folder: with no takeover nothing is written and nothing is logged."""
+    if root.drive.startswith("\\\\"):  # ceded refuses such records too, but is_dir below looks first
+        raise ValueError("a takeover folder is a UNC or device path")
+    base = root / "build" / "n6"
+    phase3, receipts = base / "phase3", base / "cede"
+    desk = Desk(records=base / "takeover", gates=base / "gates", receipts=receipts, event=event, quiet=True,
+                now=lambda: datetime.fromtimestamp(clock(), timezone.utc),
+                phase3=lambda: phase3_open(phase3 / "packet.md", phase3 / "inputs.json",
+                                           [phase3 / "verdict1.txt", phase3 / "verdict2.txt"],
+                                           phase3 / "signature.json"))
+    if desk.records.is_dir():
+        with contextlib.suppress(OSError):  # one_of then finds no folder: the conveyor acts, N6 does not
+            for name in ("ci", SEQ, "reader", "power"):
+                (receipts / name).mkdir(parents=True, exist_ok=True)
+    return desk
+
+
+def _wire_ci(desk: Desk, *, lane: str, sha: object, test_ids: Sequence[str],
+             queue_fix: Callable[[], object]) -> Acted:
+    """``queue_fix`` starts the conveyor's own fix lane and answers whether one was queued.
+    A decision that proposes nothing (no test ids, say) is named in the detail: nobody acts for it."""
+    if not callable(queue_fix):  # before the lambda below hides it from _ci
+        return Acted(False, "refused: queue_fix_not_callable")
+    red = CiVerdict(sha, "red", "the INT's own CI run", (), tuple(test_ids))  # type: ignore[arg-type]
+    ledger = [{"event": "int_candidate", "int": lane, "sha": sha}]
+    decision = n6_cifix.decide_ci(red, lane, "n6", lambda: ledger, ())
+    answer = _ci(desk, decision=decision, queue_fix=lambda _proposal: queue_fix(),
+                 seen=Claims(desk.receipts / "ci"))
+    if decision.outcome == "propose":
+        return answer
+    return answer._replace(detail=f"{answer.detail}: {decision.reason}")
+
+
+def _wire_clean(desk: Desk, *, lane: str, facts: Mapping[str, Any] | None, timeout_s: float, root: Path,
+                probe: Callable[[str, str], object], remove: Callable[[str, str], object]) -> Acted:
+    """``facts`` is Conveyor.cleanup_facts' answer: None when it could not be read."""
+    if facts is None:
+        return Acted(False, "no cleanup facts")
+    worktrees = root / ".claude" / "worktrees"
+    # the conveyor's facts spell the path in lower case, the act step wants the lane's own name
+    named = worktrees / lane if root / facts["worktree"] == worktrees / lane else root / facts["worktree"]
+    entry: dict[str, Any] = {
+        "lane": lane, "verdict": "remove", "worktree": str(named),
+        "branch": facts["branch"], "head": facts["head"], "commits": None, "on_main": list(facts["main_shas"])}
+    row = {**entry, "status": facts["status"], "finished_ts": facts["finished_ts"]}
+    planned = n6_cleanup.plan([row], frozenset(facts["main_shas"]), {lane: facts["evidence"]}, clock=desk.now,
+                              timeout=timedelta(seconds=timeout_s), root=str(root))
+    verdict = planned.get(lane)
+    if verdict is None or verdict.verdict != "remove":
+        return Acted(False, f"kept: {verdict.reason if verdict else 'no plan'}")
+    return _clean(desk, plan=[entry], probe=probe, remove=remove, worktrees=str(worktrees))
+
+
+def _wire_seq(desk: Desk, *, rows: list[dict[str, Any]], main_sha: str, max_batch: int,
+              start: Callable[[str], object], refused: Callable[[str, str], object]) -> Acted:
+    """``start`` takes the id N6 put first. Its claim lasts until main moves or ``reopen``. ``refused``
+    takes the id and the reason when that claim is not to be had: the caller asks again without it."""
+    def dispatch(head: str) -> bool:
+        try:
+            free = Claims(desk.receipts / SEQ).claim(event_key(head, main_sha))
+        except Exception as exc:
+            refused(head, f"claim_{type(exc).__name__}")
+            raise
+        if not free:
+            refused(head, ALREADY)
+            return False
+        start(head)
+        return True
+    return _seq(desk, sequence=n6_intseq.sequence(rows, main_sha, max_batch), judged_on=main_sha,
+                main_sha=main_sha, dispatch=dispatch, seen={})
+
+
+def reopen(desk: Desk, head: str, main_sha: str) -> None:
+    """The lane N6 chose certainly did not start: it may be chosen again on the same main. A claim that is
+    there but cannot be removed raises: the caller still holds the choice and asks again later."""
+    with contextlib.suppress(FileNotFoundError):
+        Claims(desk.receipts / SEQ).release(event_key(head, main_sha))
+
+
+def open_claims(desk: Desk) -> tuple[list[tuple[str, str]], list[str]]:
+    """The (lane, main sha) of every R31 claim there is, and the names of files that are no such claim.
+    Raises OSError when the folder cannot be read. Nothing is removed here."""
+    if why := _bad_folder(desk.receipts / SEQ):
+        raise OSError(why)
+    held: list[tuple[str, str]] = []
+    odd: list[str] = []
+    for path in sorted((desk.receipts / SEQ).glob("*.claim")):
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read(CLAIM_MAX + 1)
+            found = _SEQ_ITEM.fullmatch(raw.decode("utf-8")) if len(raw) <= CLAIM_MAX else None
+        except (OSError, UnicodeDecodeError):
+            found = None
+        if found and path.stem == hashlib.sha256(raw).hexdigest():
+            held.append((found[1], found[2]))
+        else:
+            odd.append(path.name)
+    return held, odd
+
+
+def _wire_read(desk: Desk, *, lane: str, path: str, status: object, kind: object, sha256: object,
+               forward: Callable[[object], object]) -> Acted:
+    """``sha256`` is of the bytes the reader's text came from: the act module compares it with the file as
+    it is now, so a report rewritten meanwhile is not forwarded under the older answer."""
+    report = n6_act_reader.Report(lane, path, sha256, kind, status)  # type: ignore[arg-type]
+    return _read(desk, report=report, judge=n6_reader2.compare, forward=forward,
+                 receipts=desk.receipts / "reader")
+
+
+def _wire_power(desk: Desk, *, presence: str, was: str, pace: Mapping[str, Any], ref: str,
+                approval: tuple[object, object], query: Callable[[], tuple[object, object]],
+                idle_s: Callable[[], object], switch: Callable[[str], object]) -> Acted:
+    """``approval`` is (n6_presence.PowerApproval, its time in seconds), or (None, None)."""
+    if pace.get("power_switch") is not True:  # first: with the flag off not even the query runs
+        return Acted(False, "power_switch is off")
+    limits = n6_presence.read_pace(dict(pace))
+    proposal = n6_presence.propose_power(n6_presence.Signal(presence, True, was), limits)
+    rc, out = query()
+    return _power(desk, proposal=proposal, ref=ref, approval=approval[0], approved_at=approval[1],
+                  pace=limits, query_rc=rc, query_out=out, idle_s=idle_s, switch=switch,
+                  receipts=desk.receipts / "power", now=desk.now().timestamp(), max_age_s=APPROVAL_AGE_S)
+
+
+WIRED: dict[str, Callable[..., Acted]] = {"R17R18": _wire_ci, "R21": _wire_clean, "R31": _wire_seq,
+                                          "R26": _wire_read, "R10": _wire_power}
+
+
+def decide(group: str, desk: Desk, key: object, conveyor_act: Callable[[], object],
+           facts: Callable[[], Mapping[str, Any]]) -> Turn:
+    """``one_of`` for a conveyor call site. ``facts`` (git, a power query) is asked only when N6 acts."""
+    return one_of(group, lambda: WIRED[group](desk, **facts()), conveyor_act, key, desk)

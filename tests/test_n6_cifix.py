@@ -384,7 +384,7 @@ class ShadowTests(unittest.TestCase):
         hits = [str(p.relative_to(ROOT)) for top in ("jarvis", "scripts")
                 for p in (ROOT / top).rglob("*.py")
                 if p.resolve() != own and "n6_cifix" in p.read_text(encoding="utf-8", errors="replace")]
-        self.assertEqual(hits, [])
+        self.assertEqual(hits, [str(Path("scripts/n6_cede.py"))])
 
     def test_module_has_no_io_or_clock_imports(self) -> None:
         source = Path(n6_cifix.__file__).read_text(encoding="utf-8")
