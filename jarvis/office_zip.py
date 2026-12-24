@@ -8,12 +8,14 @@ The archive is read here, not with ``zipfile``, so that every record is bound to
 one meaning: the end record closes the file, the central entries fill their
 directory exactly, each local header repeats its central entry and no two
 members share bytes. Every member is then inflated once, never past its declared
-size, and every XML part is parsed with expat, which stops at a DOCTYPE.
+size, and every part named .xml or .rels, or whose type ends in "xml", is parsed
+with expat, which stops at a DOCTYPE.
 
 Refused on purpose, even when the file is harmless: every external target (web
 links included), every embedded object (the workbook behind a chart included),
 macros, signatures and encryption. Field codes and mail-merge settings inside
-the document text are NOT judged here, nor are links inside an SVG part.
+the document text are NOT judged here, nor are links inside an SVG part or
+the markup of a VML drawing (.vml).
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ MAX_UNZIPPED = 128 * 1024 * 1024
 MAX_MEMBERS = 4000
 MAX_MANIFEST = 1024 * 1024     # [Content_Types].xml and each .rels part
 MAX_ELEMENTS = 2_000_000       # over all XML parts of one file
+MAX_RELATIONSHIPS = 20_000     # over all .rels parts of one file; a real one has some hundred
 MAX_ATTRIBUTES = 256           # of one element, namespace declarations included
 MAX_DEPTH = 200
 MAX_TAG = 1024 * 1024          # of one unfinished tag, comment or instruction
@@ -134,7 +137,7 @@ def _check(raw: object, name: object) -> str:
     manifest = next((m for m in members if m.name == _TYPES), None)
     if manifest is None:
         raise _No("not_office:types")
-    left = [MAX_ELEMENTS]
+    left = [MAX_ELEMENTS, MAX_RELATIONSHIPS]
     types = _content_types(_inflate(raw, manifest, starts), left)
 
     used: dict[str, str] = {}
@@ -297,7 +300,7 @@ _Start = Callable[[str, "dict[str, str]", int], None]
 
 
 def _xml(data: bytes, left: list[int], on_start: _Start | None = None) -> None:
-    """Parse one part whole; ``left`` counts the elements the file may still have."""
+    """Parse one part whole; ``left[0]`` counts the elements the file may still have."""
     parser = expat.ParserCreate()
     depth = 0
 
@@ -334,7 +337,10 @@ def _xml(data: bytes, left: list[int], on_start: _Start | None = None) -> None:
 
 
 def _rows(data: bytes, root: str, left: list[int]) -> list[tuple[str, dict[str, str]]]:
-    """The rows of a manifest in the one plain form Office writes."""
+    """The rows of a manifest in the one plain form Office writes.
+
+    ``left[1]`` counts the relationships the file may still have.
+    """
     rows: list[tuple[str, dict[str, str]]] = []
 
     def start(tag: str, attrs: dict[str, str], depth: int) -> None:
@@ -345,6 +351,9 @@ def _rows(data: bytes, root: str, left: list[int]) -> list[tuple[str, dict[str, 
                 raise _No("not_office:manifest")
             return
         if tag == "Relationship":
+            left[1] -= 1
+            if left[1] < 0:  # before the row is judged or kept
+                raise _No("too_large:xml")
             attrs.setdefault("TargetMode", "Internal")
         if depth != 1 or set(attrs) != _ROWS[root].get(tag):
             raise _No("not_office:manifest")

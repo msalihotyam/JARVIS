@@ -167,6 +167,7 @@ class ContractTests(Gate):
     def test_internal_target_that_a_lenient_reader_takes_outside(self):
         for target in ("/&#9;/host/x", "&#9;//host/x", "/&#10;/host/x", "/&#13;/host/x", "x&#9;.png", "/&#127;/host/x",
                        "%2F%2Fhost/x", "%2f/host/x", "/%2Fhost/x", "file%3A//x", "http%3a%2f%2fhost", "%5C%5chost/x",
+                       "%5C/host/x", "x%5Cy.png", "%5c/host/x", "%2Fhost/x", "x%3Ay", "x%3ay",
                        "\u200b//host/x", "\ufeff//host/x", "\u00a0//host/x", "\u3000//host/x", " \u200b//host/x",
                        "\u015f.png"):
             with self.subTest(target=target):
@@ -374,6 +375,28 @@ class PartTests(Gate):
             self.assertEqual(check(docx(), "a.docx"), "docx")
         with mock.patch.object(office_zip, "MAX_ELEMENTS", 9):
             self.refused("too_large:xml", docx())
+
+    def test_relationship_cap_is_over_the_whole_file(self):
+        with mock.patch.object(office_zip, "MAX_RELATIONSHIPS", 2):  # root 1, links 1; the rows of types are not counted
+            self.assertEqual(check(docx(), "a.docx"), "docx")
+            self.refused("too_large:xml", docx(member("word/_rels/x.xml.RELS", rels(rel("image", "x.png")))))
+            # the row over the cap is counted before it is judged, and nothing after it is read
+            over = rel("image", "x.png")
+            for last in ('<Relationship a="b"/>', over + "<", over + rel("oleObject", "x.png")):
+                with self.subTest(last=last[:40]):
+                    self.refused("too_large:xml", docx(links=rels(over, last)))
+        with mock.patch.object(office_zip, "MAX_RELATIONSHIPS", 1):
+            self.refused("too_large:xml", docx())
+
+    def test_rows_over_the_relationship_cap_are_never_kept(self):
+        self.assertEqual(office_zip.MAX_RELATIONSHIPS, 20_000)
+        row = '<Relationship Id="" Type="" Target=""/>'
+        for over, answer, judged in ((0, "docx", 20_000), (1, Refused("too_large:xml"), 10_001)):
+            raw = docx(member("word/_rels/x.xml.rels", rels(row * (9_999 + over))), links=rels(row * 10_000))
+            with mock.patch.object(office_zip, "_AWAY", mock.Mock(match=mock.Mock(return_value=None))) as away:
+                with self.subTest(over=over):
+                    self.assertEqual(check(raw, "a.docx"), answer)
+                    self.assertEqual(away.match.call_count, judged)  # none of the part that goes over
 
     def test_one_unfinished_tag_is_capped(self):
         big = b"x" * (office_zip.MAX_TAG + 2 * office_zip._CHUNK)

@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_office_zip.ArchiveTests": 0.1, "tests.test_office_zip.ContractTests": 0.4, "tests.test_office_zip.InputTests": 0.1, "tests.test_office_zip.PartTests": 0.9}}
+{"version": 1, "classes": {"tests.test_office_zip.ArchiveTests": 0.1, "tests.test_office_zip.ContractTests": 0.4, "tests.test_office_zip.InputTests": 0.1, "tests.test_office_zip.PartTests": 1.2}}
