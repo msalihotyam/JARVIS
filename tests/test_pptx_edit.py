@@ -510,6 +510,62 @@ class DocumentTests(Case):
                 self.assertEqual(apply_steps(Deck(FULL), [add(0, "x", "a", "b")]), Refused("slide_too_large"))
             self.assertEqual(write.call_count, 1)  # the title only: the paragraph was not copied
 
+    def test_namespaces_that_a_copy_carries_are_charged(self):
+        def spaces(prefix, *tags, uri="u" * 3000):  # as in lxml: every declaration that holds at the element
+            names = property(lambda node: {prefix: uri} if not tags or node.tag in tags else {})
+            return mock.patch.object(PptxElement, "nsmap", names, create=True)
+
+        old = title(para(run("a", "<a:rPr><a:ln/></a:rPr>")))
+        cases = [spaces(prefix, *tags) for prefix in ("x", None) for tags in ((A + "ln",), (A + "rPr", A + "ln"))]
+        cases.append(spaces("x" * 3000, uri="u"))  # known on the slide, but written with each name
+        for number, case in enumerate(cases):
+            with self.subTest(number):
+                with case, mock.patch.object(pptx_edit, "MAX_ELEMENTS", 200):
+                    self.edited(Deck(old, kind=PptxElement), set_title(1, "x"))
+                    with mock.patch.object(pptx_edit._Slide, "_styled", side_effect=AssertionError("copied")):
+                        deck = Deck(old, kind=PptxElement)
+                        self.assertEqual(apply_steps(deck, [set_title(1, "\n\n\n")]), Refused("slide_too_large"))
+        size = sum(1 for _ in Deck(old).tree(1).iter())
+        with mock.patch.object(pptx_edit, "MAX_ELEMENTS", size + 20):
+            self.edited(Deck(old, kind=PptxElement), set_title(1, "x"))
+            with spaces("x", P + "spTree"):
+                deck = Deck(old, kind=PptxElement)
+                self.assertEqual(apply_steps(deck, [set_title(1, "x")]), Refused("slide_too_large"))
+        new = mock.patch.object(Deck, "NEW", title("<a:p/>") + body("<a:p><a:pPr><a:tab/></a:pPr></a:p>"))
+        with new, spaces("x", A + "tab"), mock.patch.object(pptx_edit, "MAX_ELEMENTS", 50):
+            self.edited(Deck(FULL, kind=PptxElement), add(0, "x", "a"))
+            with mock.patch.object(pptx_edit._Slide, "write") as write:
+                deck = Deck(FULL, kind=PptxElement)
+                self.assertEqual(apply_steps(deck, [add(0, "x", "a", "b")]), Refused("slide_too_large"))
+            self.assertEqual(write.call_count, 1)
+
+    def test_namespaces_that_the_slide_has_already_are_not_charged_again(self):
+        old = title(para(run("a", "<a:rPr><a:ln/></a:rPr>")))
+        for known in ({"x": "u" * 3000}, {None: None}):  # None: xmlns=""
+            names = property(lambda node, known=known: known)
+            with mock.patch.object(PptxElement, "nsmap", names, create=True):
+                with self.subTest(len(str(known))), mock.patch.object(pptx_edit, "MAX_ELEMENTS", 200):
+                    self.edited(Deck(old, kind=PptxElement), set_title(1, "\n" * 9))
+        bare = property(lambda node: {None: None} if node.tag == A + "ln" else {None: "u"})
+        with mock.patch.object(PptxElement, "nsmap", bare, create=True):
+            self.edited(Deck(old, kind=PptxElement), set_title(1, "x"))
+        style = PptxElement(A + "rPr")
+        style.append(PptxElement(A + "ln"))
+        own = property(lambda node: {} if node.tag == A + "p" else {"x": "u" * 1000})
+        with mock.patch.object(PptxElement, "nsmap", own, create=True):  # declared on rPr: paid there, not on ln
+            self.assertEqual(pptx_edit._weight(style, PptxElement(A + "p")), 12)
+
+    def test_weighing_a_style_stops_at_the_limit(self):
+        style = PptxElement(A + "rPr")
+        for _ in range(50):
+            style.append(PptxElement(A + "ln"))
+        read = []
+        names = property(lambda node: read.append(node) or {f"x{len(read)}": "u" * 999})
+        with mock.patch.object(PptxElement, "nsmap", names, create=True):
+            with mock.patch.object(pptx_edit, "MAX_ELEMENTS", 30), self.assertRaises(pptx_edit._Stop):
+                pptx_edit._weight(style, PptxElement(A + "p"))
+        self.assertEqual(len(read), 4)  # the place, the style and two of its children
+
     def test_growth_of_a_new_slide_is_bounded(self):
         big = Deck.NEW.replace("<a:p/></p:txBody></p:sp>", f"<a:p><a:pPr>{'<a:tab/>' * 50}</a:pPr></a:p></p:txBody></p:sp>")
         with mock.patch.object(Deck, "NEW", big), mock.patch.object(pptx_edit, "MAX_ELEMENTS", 400):
@@ -590,6 +646,30 @@ class PlainTests(Case):
         plain = "gridSpan='1' rowSpan='1' hMerge='0' vMerge='false'"
         self.edited(Deck(table([cell(para("a"), props=plain)])), set_cell(1, 1, 1, 1, "x"))
 
+    def test_cell_covered_by_another_one_refused_without_a_mark_of_its_own(self):
+        kinds = {  # the format of the cell in row 2, column 2 of 4 x 4 -> the places it covers
+            "gridSpan='2'": [(2, 3)],
+            "rowSpan='2'": [(3, 2)],
+            "rowSpan='0' gridSpan='2'": [(2, 3)],
+            "gridSpan='2' rowSpan='2'": [(2, 3), (3, 2), (3, 3)],
+            "gridSpan='x'": [(2, 3), (2, 4)],
+            "rowSpan=''": [(3, 2), (4, 2)],
+            f"gridSpan='{'9' * 5000}'": [(2, 3), (2, 4)],
+        }
+        places = [(row, column) for row in range(1, 5) for column in range(1, 5)]
+        for props, covered in kinds.items():
+            cells = [cell(para("a"), props=props if place == (2, 2) else "") for place in places]
+            grid = [cells[n : n + 4] for n in (0, 4, 8, 12)]
+            for place in places:
+                with self.subTest(props[:30], place=place):
+                    if place in [(2, 2), *covered]:
+                        self.refused("merged_cell", Deck(table(*grid)), set_cell(1, 1, *place, "x"))
+                    else:
+                        self.edited(Deck(table(*grid)), set_cell(1, 1, *place, "x"))
+        rows = [[cell(para("a"), props="rowSpan='2'")], [cell(para("b")), cell(para("c"))]]  # the first row is shorter
+        self.refused("merged_cell", Deck(table(*rows)), set_cell(1, 1, 2, 1, "x"))
+        self.edited(Deck(table(*rows)), set_cell(1, 1, 2, 2, "x"))
+
 
 class TextTests(Case):
     def test_title_bullet_and_cell_get_the_text(self):
@@ -659,13 +739,34 @@ class OrderTests(Case):
             self.edited(deck, add(0, "x"))
             self.assertIs(deck.used[0], deck.slide_masters[place[0]].slide_layouts[place[1]])
 
+    def test_add_looks_for_a_layout_once_and_no_further_than_needed(self):
+        deck, seen = self.deck(layouts=("title", "blank")), []
+
+        class Layouts(list):
+            def __iter__(self):
+                for layout in list.__iter__(self):
+                    seen.append(layout.element.get("type"))
+                    yield layout
+
+        deck.add_master("title", "obj", "obj")
+        deck.add_master("obj")
+        for master in deck.slide_masters:
+            master.slide_layouts = Layouts(master.slide_layouts)
+        self.edited(deck, add(0, "x"), add(0, "y"))
+        self.assertEqual(seen, ["title", "blank", "title", "obj"])
+        with mock.patch.object(pptx_edit, "MAX_LAYOUTS", 4):
+            self.edited(deck, add(0, "x"))
+        seen.clear()
+        with mock.patch.object(pptx_edit, "MAX_LAYOUTS", 3):
+            self.refused_plain("layout_missing", deck, add(0, "x"))
+        self.assertEqual(seen, ["title", "blank", "title"])
+
     def test_first_slide_of_a_deck_without_a_slide_list(self):
         deck = self.edited(Deck(ids=""), add(0, "x", "1"), add(1, "y"), set_title(1, "z"))
         self.assertEqual((heads(deck), names(deck)), (["z", "y"], ["slide1.xml", "slide2.xml"]))
         deck = Deck(ids="")
         for step, reason in ((set_title(2, "x"), "slide_missing"), (delete(1), "slide_needed")):
-            self.refused_plain(reason, deck, add(0, "x"), step)
-            self.assertIsNone(deck.element.find(P + "sldIdLst"))
+            self.refused_unlisted(reason, deck, add(0, "x"), step)
         self.refused_plain("slide_missing", deck, add(1, "x"))
         self.edited(Deck(), add(0, "x"))
 
@@ -678,8 +779,38 @@ class OrderTests(Case):
             raise RuntimeError("secret")
 
         deck.add_slide = broken
-        self.refused_plain("edit_failed", deck, add(0, "x"))
-        self.assertIsNone(deck.element.find(P + "sldIdLst"))
+        self.refused_unlisted("edit_failed", deck, add(0, "x"))
+
+    def refused_unlisted(self, reason, deck, *steps):
+        """The deck is as before, but for the list that the library made: it stays, empty."""
+        before = state(deck)[:3]
+        self.assertEqual(apply_steps(deck, list(steps)), Refused(reason))
+        self.assertEqual(state(deck)[:3], before)
+        held = [(node.tag, len(node)) for node in deck.element]
+        self.assertEqual(held, [(P + "sldMasterIdLst", 0), (P + "sldIdLst", 0)])
+
+    def test_deck_without_a_slide_list_can_be_edited_after_a_refusal(self):
+        class Holding(Deck):
+            held = None
+
+            @property
+            def ids(self):  # as the library: its slides object keeps the list it saw first
+                self.held = self.element.find(P + "sldIdLst") if self.held is None else self.held
+                return [] if self.held is None else self.held
+
+        deck = Holding(ids="")
+        self.refused_unlisted("slide_missing", deck, add(0, "x"), delete(2))
+        self.edited(deck, add(0, "y", "1"), add(1, "z"))
+        self.assertIs(deck.element.find(P + "sldIdLst"), deck.held)
+        self.assertEqual((heads(deck), names(deck)), (["y", "z"], ["slide1.xml", "slide2.xml"]))
+
+    def test_refused_add_leaves_no_link_when_its_id_was_named_before(self):
+        for count in (1, 2, 3):
+            deck = self.deck(1)
+            for _ in range(count):
+                deck.element.append(deck.element.makeelement(P + "x", {RID: "rId2"}))
+            self.refused_plain("slide_missing", deck, add(0, "x"), delete(9))
+            self.assertEqual(set(deck.part.rels), {"rId1"})
 
     def test_add_without_a_fitting_layout_refused(self):
         self.refused_plain("layout_missing", self.deck(layouts=("title", "blank")), add(0, "x"))
@@ -735,6 +866,19 @@ class OrderTests(Case):
         for step in (add(0, "x"), delete(1), move(1, 2)):
             self.refused_plain("slide_not_listed", deck, step)
         self.edited(deck, set_title(1, "x"))
+
+    def test_slide_part_that_stands_elsewhere_refuses_a_new_order(self):
+        usual = "/ppt/slides/slide1.xml"
+        others = ["/ppt/other/slide1.xml", "/ppt/slides/a/slide1.xml", "/ppt/slides/first.xml", "/ppt/slides/slide.xml"]
+        others += ["/a" + usual, usual + "x", usual + "\n", usual.replace(".", "x"), usual.replace("1", "\u0661")]
+        for name in others:
+            deck = self.deck()
+            deck.parts()[0].partname = name
+            for step in (add(0, "x"), delete(1), delete(2), move(1, 2)):
+                with self.subTest(name, step=step):
+                    self.refused_plain("slide_misplaced", deck, step)
+            self.edited(deck, set_title(1, "x"), move(2, 2))
+            self.assertEqual(deck.parts()[0].partname, name)
 
     def test_slide_that_another_part_links_to_is_not_deleted(self):
         deck = self.deck()

@@ -17,18 +17,20 @@ a line break inside the paragraph and "\\t" a tab.
 
 Titles, bullets and cells are edited only where they are plain: a title or content placeholder or a table that
 stands directly on the slide, a title or cell of one paragraph, a paragraph of runs and line breaks. A slide
-number or date field, a link, an equation or a merged cell is refused. The new text takes the format of the
-first run it replaces, or of the paragraph end when there is no run; the bullet level stays.
+number or date field, a link, an equation, a merged cell or one that it covers is refused. The new text takes the
+format of the first run it replaces, or of the paragraph end when there is no run; the bullet level stays.
 A new slide uses the first "title and content" layout of the deck, all slide masters searched; its bullets are
 of the first level. It may be the first slide: a deck without a slide list is accepted.
 Adding, deleting or moving is refused in a deck with sections or custom shows, whose lists name the slides, and
-when the file holds a slide that is not in the slide list. A slide that would stay in the file, because a kept
-part or a second link of the presentation leads to it or to its notes, is not deleted, nor is the last slide.
+when the file holds a slide that is not in the slide list, or when a listed one does not stand as
+/ppt/slides/slideN.xml. A slide that would stay in the file, because a kept part or a second link of the
+presentation leads to it or to its notes, is not deleted, nor is the last slide.
 
 apply_steps() never raises. The text steps run on copies, and all slides are put in place at the end; a new
 slide is made by the library and taken out again when a later step is refused. So a refusal, EDIT_FAILED
-included, leaves the slides, their order and their part names as they were. After success the shapes the caller
-took from an edited slide before are no longer part of it.
+included, leaves the slides, their order and their part names as they were; a deck that had no slide list may
+hold an empty one. Hand the deck in as loaded: reading presentation.slides before may rename a misplaced slide.
+After success the shapes the caller took from an edited slide before are no longer part of it.
 """
 
 import copy
@@ -41,6 +43,7 @@ MAX_BULLETS = 100  # bullets of one new slide
 MAX_TOTAL_CHARS = 500_000  # characters of all texts in one call
 MAX_ELEMENTS = 30_000  # XML elements of one edited slide, before and after
 MAX_DEPTH = 200  # nesting of XML elements in one edited slide
+MAX_LAYOUTS = 10_000  # layouts looked at in one call
 
 BAD_DOCUMENT = "bad_input:document"
 BAD_STEPS = "bad_input:steps"
@@ -57,6 +60,7 @@ SLIDE_NEEDED = "slide_needed"
 SLIDE_IN_USE = "slide_in_use"
 SLIDES_GROUPED = "slides_grouped"
 SLIDE_NOT_LISTED = "slide_not_listed"
+SLIDE_MISPLACED = "slide_misplaced"
 LAYOUT_MISSING = "layout_missing"
 TARGET_MISSING = "target_missing"
 TARGET_NOT_UNIQUE = "target_not_unique"
@@ -81,6 +85,7 @@ _PLACE_KEYS = {  # op -> its positions and the lowest value of each
     "move_slide": {"slide": 1, "to": 1},
 }
 _XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_SLIDE_NAME = re.compile("/ppt/slides/slide[0-9]+[.]xml")
 _BLANK = " \t\r\n"  # what XML calls white space; a no-break space is text
 _P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -162,15 +167,36 @@ def _measure(tree):
     return count
 
 
-def _weight(style):
-    """What a copy of this element costs, in elements; 100 characters of its names, values and text count as one."""
-    return 0 if style is None else sum(1 + _chars(node) // 100 for node in style.iter())
+def _weight(style, place):
+    """What a copy of this element in that place costs, in elements; 100 characters of its names, values, text
+    and namespaces count as one."""
+    cost = 0
+    todo = [] if style is None else [(style, _names(place))]
+    while todo:
+        node, known = todo.pop()
+        names = _names(node)
+        cost += 1 + (_chars(node) + _spaces(names, known)) // 100
+        if cost > MAX_ELEMENTS:
+            raise _Stop(SLIDE_TOO_LARGE)
+        todo += [(child, names) for child in node]
+    return cost
 
 
 def _chars(node):
     name = len(node.tag) if type(node.tag) is str else 0
     values = sum(len(key) + len(value) for key, value in node.attrib.items())
     return name + values + len(_raw(node)) + len(node.tail or "")
+
+
+def _names(node):
+    """The namespaces in force at the element: prefix -> URI."""
+    return getattr(node, "nsmap", None) or {}
+
+
+def _spaces(names, known):
+    """The characters of these namespaces; of one that is known above only the prefix, _chars has the URI in use."""
+    new = sum(len(uri or "") for prefix, uri in names.items() if known.get(prefix) != uri)
+    return new + sum(len(prefix or "") for prefix in names)
 
 
 class _Slide:
@@ -192,7 +218,7 @@ class _Slide:
 
     def open(self):
         if self.tree is None:
-            self.count = _measure(self.live)
+            self.count = _measure(self.live) + _spaces(_names(self.live), {}) // 100
             self.tree = copy.deepcopy(self.live)
         return self.tree
 
@@ -210,7 +236,7 @@ class _Slide:
         run = paragraph.find(_A + "r")
         style = end if run is None else run.find(_A + "rPr")
         pieces = text.split("\n")
-        self.count += 2 * len(pieces) * (2 + _weight(style))  # a run and a break for each
+        self.count += 2 * len(pieces) * (2 + _weight(style, paragraph))  # a run and a break for each
         if self.count > MAX_ELEMENTS:
             raise _Stop(SLIDE_TOO_LARGE)
         content = [child for child in paragraph if child.tag == _A + "pPr"]
@@ -273,6 +299,14 @@ def _nth(items, number, reason=TARGET_MISSING):
     return items[number - 1]
 
 
+def _spans(cell, name, steps):
+    """Whether the cell reaches so many rows or columns on; a span that cannot be read reaches to the end."""
+    try:
+        return steps < max(1, int(cell.get(name, "1")))
+    except ValueError:
+        return True
+
+
 class _Editor:
     """The deck during one call. Until commit() only a step that adds a slide changes the deck itself."""
 
@@ -286,8 +320,8 @@ class _Editor:
         entries = [entry for found in lists for entry in found]
         if len(lists) > 1 or any(entry.tag != _P + "sldId" for entry in entries):
             raise _Stop(BAD_DOCUMENT)
-        self.listed = bool(lists)  # a deck without slides may have no list; the library adds it
-        self.list = lists[0] if lists else None
+        self.list = lists[0] if lists else None  # a deck without slides may have none; the library adds it
+        self.layout = None
         self.slides = [self._slide(entry) for entry in entries]  # as they were, then the added ones
         if len({id(slide.part) for slide in self.slides}) != len(self.slides):
             raise _Stop(BAD_DOCUMENT)
@@ -323,22 +357,22 @@ class _Editor:
         plain = slide.tree.findall(f"{_P}graphicFrame/{_A}graphic/{_A}graphicData/{_A}tbl")
         if not any(node is table for node in plain):
             raise _Stop(TARGET_NOT_PLAIN)
-        cell = _nth(_nth(table.findall(_A + "tr"), step["row"]).findall(_A + "tc"), step["column"])
+        rows = table.findall(_A + "tr")
+        cell = _nth(_nth(rows, step["row"]).findall(_A + "tc"), step["column"])
         if any(cell.get(name, "1") != "1" for name in ("gridSpan", "rowSpan")) or any(
             cell.get(name, "0") not in ("0", "false") for name in ("hMerge", "vMerge")
         ):
             raise _Stop(MERGED_CELL)
+        for down, row in enumerate(rows[: step["row"]], 1 - step["row"]):  # one above or to the left may cover it
+            for right, other in enumerate(row.findall(_A + "tc")[: step["column"]], 1 - step["column"]):
+                if other is not cell and _spans(other, "rowSpan", -down) and _spans(other, "gridSpan", -right):
+                    raise _Stop(MERGED_CELL)
         slide.write(_one_paragraph(cell.find(_A + "txBody")), step["text"])
 
     def add_slide(self, step):
         if step["after"] > len(self.order):
             raise _Stop(SLIDE_MISSING)
-        masters = self.presentation.slide_masters
-        layouts = [layout for master in masters for layout in master.slide_layouts]
-        layouts = [layout for layout in layouts if layout.element.get("type") == "obj"]
-        if not layouts:
-            raise _Stop(LAYOUT_MISSING)
-        self.presentation.slides.add_slide(layouts[0])
+        self.presentation.slides.add_slide(self._layout())
         self.list = _only(self.root, _P + "sldIdLst")
         slide = self._slide(self.list[-1])
         self.slides.append(slide)
@@ -349,7 +383,7 @@ class _Editor:
         slide.write(slide.title(), step["title"])
         paragraph = _one_paragraph(bodies[0])
         for bullet in step["bullets"][1:]:
-            slide.count += _weight(paragraph)
+            slide.count += _weight(paragraph, bodies[0])
             if slide.count > MAX_ELEMENTS:
                 raise _Stop(SLIDE_TOO_LARGE)
             another = copy.deepcopy(paragraph)
@@ -357,6 +391,15 @@ class _Editor:
             bodies[0].append(another)
         for bullet in step["bullets"][:1]:
             slide.write(paragraph, bullet)
+
+    def _layout(self):
+        if self.layout is None:
+            layouts = (layout for master in self.presentation.slide_masters for layout in master.slide_layouts)
+            looked_at = (layout for _, layout in zip(range(MAX_LAYOUTS), layouts))
+            self.layout = next((layout for layout in looked_at if layout.element.get("type") == "obj"), None)
+        if self.layout is None:
+            raise _Stop(LAYOUT_MISSING)
+        return self.layout
 
     def delete_slide(self, step):
         slide = self._at(step["slide"])
@@ -376,6 +419,8 @@ class _Editor:
             return
         if any(type(node.tag) is str and node.tag.endswith(_GROUPS) for node in self.root.iter()):
             raise _Stop(SLIDES_GROUPED)
+        if not all(_SLIDE_NAME.fullmatch(slide.name) for slide in self.slides):
+            raise _Stop(SLIDE_MISPLACED)  # links are written from the old folder after a new name
         parts = list(self.part.package.iter_parts())
         listed = {id(slide.part) for slide in self.slides}
         if any(part.partname.startswith("/ppt/slides/") and id(part) not in listed for part in parts):
@@ -423,11 +468,8 @@ class _Editor:
 
     def undo(self):
         """Put everything back that commit() or a step that added a slide changed."""
-        if self.listed:
-            self.list[:] = [slide.entry for slide in self.original]
-        else:
-            for found in self.root.findall(_P + "sldIdLst"):
-                self.root.remove(found)
+        for found in self.root.findall(_P + "sldIdLst"):  # a new one stays, the library holds on to it
+            found[:] = [slide.entry for slide in self.original]
         for slide in self.original:
             slide.live[:] = slide.before
             link = self.part.rels.get(slide.rid)
@@ -435,7 +477,7 @@ class _Editor:
                 slide.entry.set(_RID, self.part.relate_to(slide.part, slide.kind))
         kept = self.rids | {slide.entry.get(_RID) for slide in self.original}
         for rid in set(self.part.rels) - kept:
-            self.part.drop_rel(rid)
+            self.part.rels.pop(rid)  # drop_rel keeps one that the deck names twice
         for slide in self.original:
             slide.part.partname = slide.name
 
