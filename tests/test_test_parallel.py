@@ -307,6 +307,28 @@ class AggregateAttemptTest(unittest.TestCase):
         self.assertEqual((code, lines[-1]), (1, "FAILED"))
         self.assertIn("PROBLEM: shard 7/16: no report", lines)
 
+    def test_neg_units_differ_from_the_plan(self):
+        self.others()
+        report = self.report(7)
+        report["units"] = ["tests.other"]                  # the right ids, under a unit the plan does not have
+        self.put("ci-shard-7-a1", report)
+        code, lines = self.run_aggregate()
+        self.assertEqual((code, lines[-1]), (1, "FAILED"))
+        self.assertEqual([ln for ln in lines if ln.startswith("PROBLEM")],
+                         ["PROBLEM: shard 7/16: its units differ from the plan"])
+
+    def test_neg_dispatched_ids_differ_from_the_discovered(self):
+        self.others()
+        report = self.report(7)
+        lost, report["dispatched"] = report["dispatched"][0], ["tests.other.C.t"]  # planned units, same count, another id
+        self.put("ci-shard-7-a1", report)
+        code, lines = self.run_aggregate()
+        self.assertEqual((code, lines[-1]), (1, "FAILED"))
+        self.assertEqual([ln for ln in lines if ln.startswith("PROBLEM")],
+                         ["PROBLEM: the union of dispatched ids is not the discovered set"])
+        self.assertIn("  extra:   tests.other.C.t", lines)
+        self.assertIn(f"  missing: {lost}", lines)
+
     def test_duplicate_within_one_attempt_fails(self):
         self.others()
         self.put("ci-shard-7", self.report(7))

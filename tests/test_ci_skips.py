@@ -2,18 +2,22 @@
 
 Each allowed id names a real test method whose module skips with exactly that reason, and
 no schema-10 rollback proof may ever be allowed to skip. Source is read as text; no test
-module is imported here. Only MissingOpenpyxlTests runs any: two modules, in a child process
-that cannot see openpyxl.
+module is imported here. MissingOpenpyxlTests runs two modules, in a child process that cannot
+see openpyxl; ExpectedFailureTests runs a small module of its own in a temporary folder.
 """
 
+import argparse
 import ast
 import contextlib
 import importlib.util
 import io
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location("test_parallel", ROOT / "scripts" / "test_parallel.py")
@@ -170,6 +174,335 @@ class MissingOpenpyxlTests(unittest.TestCase):
                 with self.subTest(test=test, reason=reason):
                     self.assertEqual(self.gate((test, reason)),
                                      [f"ci: {test} skipped ({reason}) and is not on the allowed-skip list"])
+
+
+#: The tests of a child module: the outcome is what ``{mark}`` and ``{body}`` make of each.
+XF_MODULE = """
+import sys
+import unittest
+
+class T(unittest.TestCase):
+    {mark}
+    def test_plain(self):
+        {body}
+
+    {mark}
+    def test_with_docstring(self):
+        \"\"\"A first line that unittest prints.\"\"\"
+        {body}
+
+    {mark}
+    def test_noisy(self):
+        print("noise", file=sys.stderr)
+        {body}
+
+    def test_z_passes(self):
+        pass
+"""
+XF_IDS = [f"tests.test_xf.T.{name}" for name in ("test_noisy", "test_plain", "test_with_docstring", "test_z_passes")]
+
+#: test_a writes ``{noise}`` and then passes or ends as ``{mark}`` and ``{body}`` say; ``{mark_b}`` is test_b's.
+MARKER_MODULE = """
+import sys
+import unittest
+
+class T(unittest.TestCase):
+    {mark}
+    def test_a(self):
+        {noise}
+        {body}
+
+    {mark_b}
+    def test_b(self):
+        pass
+"""
+MARKER_IDS = ["tests.test_xf.T.test_a", "tests.test_xf.T.test_b"]
+XFAIL = "@unittest.expectedFailure"
+
+
+class ExpectedFailureTests(unittest.TestCase):
+    """XFAIL1: a real child run, then the two gates that read it: CI's aggregate and the local run."""
+
+    def run_module(self, mark: str, body: str) -> tuple:
+        return self.run_source(XF_MODULE.format(mark=mark, body=body), XF_IDS)
+
+    def run_source(self, source: str, ids: list) -> tuple:
+        """(the unit's Result, aggregate's exit code, its output lines)"""
+        discovery = {"modules": {"test_xf": {"split": False, "classes": {"T": ids}}}, "errors": [], "serial": ids}
+        with tempfile.TemporaryDirectory() as tmp:
+            root, reports = Path(tmp), Path(tmp, "reports")
+            (root / "tests").mkdir()
+            reports.mkdir()
+            (root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "tests" / "test_xf.py").write_text(source, encoding="utf-8")
+            units = tp.build_units(discovery, set(), {})
+            with mock.patch.object(tp, "ROOT", root), contextlib.redirect_stdout(io.StringIO()) as out, \
+                    mock.patch.object(tp, "discover", lambda _: ["tests.test_xf"]), \
+                    mock.patch.object(tp, "discover_tests", lambda *a, **k: discovery), \
+                    mock.patch.object(tp, "ui_modules", lambda _: set()), \
+                    mock.patch.object(tp, "load_durations", lambda *a, **k: {}):
+                results = [tp.run_unit(sys.executable, unit, dict(os.environ), None) for unit in units]
+                tp._write_report(reports / "r.json", (1, 1), units, results, 1.0, all(r.ok for r in results), [], discovery)
+                code = tp.aggregate(argparse.Namespace(aggregate=str(reports), shards=1, python=sys.executable,
+                                                       durations=5, write_durations=""))
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0].accounted, results[0].output[-400:])
+        return results[0], code, out.getvalue().splitlines()
+
+    def check_refused(self, result, code: int, lines: list, reason: str, *other: str) -> None:
+        self.assertEqual((code, lines[-1]), (1, "FAILED"))
+        self.assertEqual([ln for ln in lines if ln.startswith("  skipped")],
+                         [f"  skipped (NOT ALLOWED): {test}: {reason}" for test in XF_IDS[:3]])
+        self.assertEqual([ln for ln in lines if ln.startswith("PROBLEM: ")],
+                         [f"PROBLEM: {problem}" for problem in other]
+                         + [f"PROBLEM: shard 1/1: {test} skipped ({reason}) and is not on the allowed-skip list"
+                            for test in XF_IDS[:3]])
+        self.assertIn("Ran 4 tests over 1 shards (discovered 4; skipped=3, failures=0, errors=0)", lines)
+        with contextlib.redirect_stdout(io.StringIO()):   # main() gates a local run with the same call
+            local = tp._gate_skips("local", {"skipped": result.skipped, "skips": result.skips})
+        self.assertEqual(local, [f"local: {test} skipped ({reason}) and is not on the allowed-skip list" for test in XF_IDS[:3]])
+
+    def test_neg_expected_failure_is_red_and_named(self) -> None:
+        result, code, lines = self.run_module("@unittest.expectedFailure", "self.fail('known')")
+        self.assertEqual(result.returncode, 0)            # unittest itself calls this run OK
+        self.check_refused(result, code, lines, "expected failure")
+
+    def test_neg_unexpected_success_is_red_and_named(self) -> None:
+        result, code, lines = self.run_module("@unittest.expectedFailure", "pass")
+        self.check_refused(result, code, lines, "unexpected success", "shard 1/1: red")
+
+    def test_neg_a_marker_after_text_without_a_line_end_is_named(self) -> None:
+        """XFAIL1FIX form (c)."""
+        result, code, lines = self.run_module("@unittest.expectedFailure", "sys.stderr.write('x'); self.fail('known')")
+        self.check_refused(result, code, lines, "expected failure")
+
+    def test_neg_an_outcome_that_cannot_be_named_is_still_red(self) -> None:
+        """A run without a record: its last line counts the outcomes, and the count alone keeps it red."""
+        result, _, _ = self.run_module("@unittest.expectedFailure", "self.fail('known')")
+        result = tp.Result(result.unit, [], 0, result.output, 0.1)
+        self.assertEqual((result.skipped, result.skips), (3, []))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tp._gate_skips("local", {"skipped": result.skipped, "skips": result.skips}),
+                             ["local: 3 skipped, but 0 named"])
+
+    def test_a_passing_module_stays_green(self) -> None:
+        result, code, lines = self.run_module("", "pass")
+        self.assertEqual((code, lines[-1], result.skips), (0, "OK", []))
+        self.assertIn("Ran 4 tests over 1 shards (discovered 4; skipped=0, failures=0, errors=0)", lines)
+
+    def run_noise(self, noise: str, mark: str = "", body: str = "pass", mark_b: str = "") -> tuple:
+        return self.run_source(MARKER_MODULE.format(noise=noise, mark=mark, body=body, mark_b=mark_b), MARKER_IDS)
+
+    def test_neg_text_of_a_passing_test_is_no_outcome(self) -> None:
+        """XFAIL1FIX forms (a) and (b), and the same text in other shapes."""
+        record = "test_b (tests.test_xf.T.test_b) ... "
+        for stream in ("stderr", "stdout"):
+            for text in ("expected failure\\n", "unexpected success\\n", "x ... expected failure\\n",
+                         "x ... skipped 'no'\\n", f"\\n{record}unexpected success\\n", f"\\n{record}skipped 'no'\\n"):
+                with self.subTest(stream, text=text):
+                    result, code, lines = self.run_noise(f'sys.{stream}.write("{text}")')
+                    self.assertEqual((result.skipped, result.skips), (0, []))
+                    self.assertEqual((code, lines[-1]), (0, "OK"))
+
+    def test_neg_text_of_a_passing_test_does_not_take_the_name(self) -> None:
+        """test_a passes, whatever it writes; the one unexpected success is test_b's."""
+        for text in ("expected failure\\n", "x", "unexpected success\\n", "x ... skipped 'no'\\n"):
+            with self.subTest(text):
+                result, code, _ = self.run_noise(f'sys.stderr.write("{text}")', mark_b=XFAIL)
+                self.assertEqual((result.skipped, result.skips), (1, [[MARKER_IDS[1], "unexpected success"]]))
+                self.assertEqual(code, 1)
+
+    def test_neg_a_name_the_test_wrote_is_not_the_name(self) -> None:
+        """XFAIL1FIX form (d)."""
+        name = "test_b (tests.test_xf.T.test_b)"
+        for text in (name, f"{name}\\n", f"\\n{name}\\n", f"\\n{name} ... ", "test_o (tests.test_other.T.test_o) ... ok\\n"
+                     "test_p (tests.test_other.T.test_p) ... "):
+            for mark, body, reason in ((XFAIL, "self.fail('known')", "expected failure"), (XFAIL, "pass", "unexpected success"),
+                                       ("", "self.skipTest('no')", "no")):
+                with self.subTest(text, reason=reason):
+                    result, code, _ = self.run_noise(f'sys.stderr.write("{text}")', mark, body)
+                    self.assertEqual((result.skipped, result.skips), (1, [[MARKER_IDS[0], reason]]))
+                    self.assertEqual(code, 1)
+
+    def test_every_skipped_subtest_is_named(self) -> None:
+        body = "[self.skip_one(i) for i in range(3)]\\n\\n    def skip_one(self, i):\\n        with self.subTest(i=i): self.skipTest(str(i))"
+        result, code, _ = self.run_noise("pass", body=body.replace("\\n", chr(10)))
+        self.assertEqual((result.skipped, result.skips), (3, [[MARKER_IDS[0], str(i)] for i in range(3)]))
+        self.assertEqual(code, 1)
+
+    def test_neg_an_attribute_named_test_case_does_not_take_the_name(self) -> None:
+        """XFAIL1FIX2: only unittest's own subtest stands for another test."""
+        for mark, body, reason in (("", "self.skipTest('no')", "no"), (XFAIL, "self.fail('known')", "expected failure"),
+                                   (XFAIL, "pass", "unexpected success"),
+                                   ("", "with self.subTest(i=1): self.skipTest('no')", "no")):
+            with self.subTest(body, reason=reason):
+                result, code, _ = self.run_noise("self.test_case = unittest.FunctionTestCase(len)", mark, body)
+                self.assertEqual((result.skipped, result.skips), (1, [[MARKER_IDS[0], reason]]))
+                self.assertEqual(code, 1)
+
+    def test_neg_a_list_of_errors_is_no_outcome(self) -> None:
+        """The text of a failure is printed after the last test, which was skipped."""
+        result, _, _ = self.run_noise("pass", body="self.fail('x\\nunexpected success')", mark_b="@unittest.skip('no')")
+        self.assertIn("unexpected success", result.output.splitlines())
+        self.assertEqual((result.failures, result.skipped, result.skips), (1, 1, [[MARKER_IDS[1], "no"]]))
+
+    def test_neg_other_text_around_an_outcome_changes_nothing(self) -> None:
+        """XFAIL1FIX: text written outside the test's own body, each with one skip that is allowed."""
+        skip, bad, known = "self.skipTest('no tool')", "self.skipTest('bad')", "self.fail('known')"
+        a, b = MARKER_IDS
+        allowed, xfail = [a, "no tool"], [b, "expected failure"]
+        for case, extra, body, mark_b, body_b, code, skips in (
+                ("OK at exit", "import atexit; atexit.register(lambda: print('OK', file=sys.stderr))", skip, XFAIL, known, 1, [allowed, xfail]),
+                ("a skip in tearDown", "def tearDown(self): print(\"skipped 'no tool'\", file=sys.stderr)", bad, "", "pass", 1, [[a, "bad"]]),
+                ("a skip in tearDownClass", "tearDownClass = classmethod(lambda c: print(\"skipped 'no tool'\", file=sys.stderr))",
+                 skip, XFAIL, known, 1, [allowed, xfail]),
+                ("ok in tearDownClass", "tearDownClass = classmethod(lambda c: print('ok', file=sys.stderr))", skip, "", "pass", 0, [allowed]),
+                ("another text for the test", "def __str__(self): return super().__str__() + ' [x]' * ('test_b' in self.id())",
+                 "pass", "", skip, 1, [[b, "no tool"]]),
+                ("a docstring", "", skip, "", "'''Copy ... skipped files are listed'''", 0, [allowed]),
+                ("a log line", "", skip, "", "sys.stderr.write(\"skipped 'x.cfg'\\nloading\")", 0, [allowed])):
+            source = MARKER_MODULE.format(noise="pass", mark="", body=body, mark_b=mark_b).replace(
+                "class T(unittest.TestCase):\n", f"class T(unittest.TestCase):\n    {extra}\n")
+            source = source.rstrip().removesuffix("pass") + body_b + "\n"
+            with self.subTest(case), mock.patch.object(tp, "ALLOWED_SKIPS", {a: "no tool"}):
+                result, got, _ = self.run_source(source, MARKER_IDS)
+                self.assertEqual((result.skipped, result.skips, got), (len(skips), skips, code))
+
+    def test_a_skip_in_a_class_or_module_hook_has_its_name(self) -> None:
+        for hook, test in (("setUpClass", "tests.test_xf.T"), ("setUpModule", "tests.test_xf")):
+            line = f"def {hook}(*_): raise unittest.SkipTest('no')"
+            source = "import unittest\n" + (line if hook == "setUpModule" else "") + "\nclass T(unittest.TestCase):\n" + (
+                f"    {hook} = classmethod(lambda c: c.skipTest(c, 'no'))\n" if hook == "setUpClass" else "") + "    def test_a(self): pass\n"
+            with self.subTest(hook), tempfile.TemporaryDirectory() as tmp, mock.patch.object(tp, "ROOT", Path(tmp)):
+                Path(tmp, "tests").mkdir()
+                Path(tmp, "tests", "__init__.py").write_text("", encoding="utf-8")
+                Path(tmp, "tests", "test_xf.py").write_text(source, encoding="utf-8")
+                result = tp.run_unit(sys.executable, tp.Unit("test_xf", [""], MARKER_IDS[:1], None, False), dict(os.environ), None)
+                self.assertEqual((result.skipped, result.skips), (1, [[test, "no"]]))
+
+    def test_neg_a_record_that_cannot_be_read_is_red(self) -> None:
+        """Content the child did not write: the unit is red, whatever its text says."""
+        good = b'[["tests.test_xf.T.test_a", "no"]]'
+        text = "test_a (tests.test_xf.T.test_a) ... ok\n\nRan 1 test in 0.1s\n\nOK\n"
+        unit = tp.Unit("test_xf", [""], MARKER_IDS[:1], None, False)
+
+        def run(content):
+            def popen(command, **_):
+                if content is not None:
+                    Path(command[3]).write_bytes(content)
+                return mock.Mock(returncode=0, communicate=lambda timeout=None: ("", text))
+            with mock.patch.object(tp.subprocess, "Popen", popen), contextlib.redirect_stdout(io.StringIO()) as out:
+                return tp.run_unit("py", unit, {}, None), out.getvalue()
+
+        for content in (b"", b"[", b"{}", b"null", b"[1]", b'[["a"]]', b'[["a", 1]]', b'[["a", "b", "c"]]', b'[["\xff", "b"]]',
+                        b"[" * 200_000, good + b" " * tp._RECORD_MAX):
+            with self.subTest(content[:20], size=len(content)):
+                result, printed = run(content)
+                self.assertFalse(result.ok)
+                self.assertIn("RECORD: tests.test_xf: the outcomes unittest recorded cannot be read (", printed)
+                self.assertIn(printed.partition("\n")[0], result.output)
+        for content, skips in ((good, [[MARKER_IDS[0], "no"]]), (good.ljust(tp._RECORD_MAX), [[MARKER_IDS[0], "no"]]), (b"[]", []), (None, [])):
+            with self.subTest(content and content[:20]):
+                result, printed = run(content)
+                self.assertEqual(result.unrecorded, content is None)
+                self.assertEqual((result.ok, result.skips, result.skipped, printed), (True, skips, len(skips), ""))
+
+
+class RuleDTests(unittest.TestCase):
+    """XFAIL1FIX2: a rerun that passes excuses only units that are red for nothing but the failures they name."""
+
+    PLAIN = "." + "\n" + "-" * 70 + "\nRan 1 test in 0.1s\n\nOK\n"
+
+    def unit(self, name: str = "", *, code: int = 1, count: int = 1, **flags) -> tp.Result:
+        """A unit of one test; ``name`` failed, and the last line counts ``count`` failures."""
+        line = "-" * 70
+        output = (f"FAIL: {name} (tests.test_slow.T.{name})\n{line}\nAssertionError: slow\n\n" if name else "") + (
+            f"{line}\nRan 1 test in 0.1s\n\n" + (f"FAILED (failures={count})\n" if name else "OK\n"))
+        result = tp.Result(None, [sys.executable, "-m", "unittest", "tests.test_slow"], code, output, 0.1)
+        for flag, value in flags.items():
+            self.assertFalse(getattr(result, flag))
+            setattr(result, flag, value)
+        self.assertTrue(result.parsed and result.accounted and not result.ok)
+        return result
+
+    def report(self, *broken: tp.Result, no_rerun: bool = False, code: int = 0, stdout: str = "", stderr: str = PLAIN) -> tuple:
+        rule_d: list = []
+        done = subprocess.CompletedProcess([], code, stdout, stderr)
+        with mock.patch.object(tp, "load_sensitive", lambda: {"test_slow.T.test_a", "test_slow.T.test_b"}), \
+                mock.patch.object(tp.subprocess, "run", return_value=done) as run, \
+                mock.patch.object(tp, "worker_env", return_value={}), contextlib.redirect_stdout(io.StringIO()):
+            green = tp._report_failures(list(broken), argparse.Namespace(no_rerun=no_rerun, python="py"), [], rule_d)
+        self.assertEqual({entry["alone"] for entry in rule_d}, {"PASS" if green else "FAIL"} if rule_d else set())
+        return green, run.call_count, len(rule_d)
+
+    def test_load_sensitive_failures_alone_are_excused(self) -> None:
+        self.assertEqual(self.report(self.unit("test_a")), (True, 1, 1))
+        self.assertEqual(self.report(self.unit("test_a"), self.unit("test_b")), (True, 2, 2))
+
+    def test_neg_a_unit_that_is_red_for_another_reason_stays_red(self) -> None:
+        for case, other in (("record", self.unit(code=0, unread=True)), ("time", self.unit(code=0, timed_out=True)),
+                            ("exit code", self.unit(code=3)), ("exit 1 without a failure", self.unit(code=1)),
+                            ("record and failure", self.unit("test_b", unread=True)),
+                            ("no record and failure", self.unit("test_b", unrecorded=True)),
+                            ("unexpected success and failure", self.unit("test_b", skips=[["tests.test_slow.T.test_x", "unexpected success"]])),
+                            ("time and failure", self.unit("test_b", timed_out=True)),
+                            ("exit code and failure", self.unit("test_b", code=3)),
+                            ("a failure without a name", self.unit("test_b", count=2)),
+                            ("another test", self.unit("test_c"))):
+            for broken in ((self.unit("test_a"), other), (other, self.unit("test_a")), (other,)):
+                with self.subTest(case, units=len(broken), first=broken[0] is other):
+                    self.assertEqual(self.report(*broken), (False, 0, 0))
+
+    def test_neg_a_listed_failure_is_not_excused_without_a_summary_every_test_or_a_rerun(self) -> None:
+        for flag in ("parsed", "accounted"):
+            other = self.unit("test_b")
+            setattr(other, flag, False)
+            for broken in ((self.unit("test_a"), other), (other, self.unit("test_a")), (other,)):
+                with self.subTest(flag, units=len(broken), first=broken[0] is other):
+                    self.assertEqual(self.report(*broken), (False, 0, 0))
+        self.assertEqual(self.report(self.unit("test_a"), no_rerun=True), (False, 0, 0))
+        self.assertEqual(self.report(), (False, 0, 0))
+
+    def test_neg_a_rerun_that_is_no_plain_pass_is_red(self) -> None:
+        """XFAIL1FIX3: exit code 0 alone is no pass."""
+        plain = self.PLAIN
+        for case, done in (
+                ("exit code", {"code": 1}), ("no output", {"stderr": ""}), ("no summary", {"stderr": "OK\n"}),
+                ("no last line", {"stderr": plain.replace("OK\n", "")}),
+                ("no test", {"stderr": plain.replace("1 test", "0 tests")}),
+                ("two tests", {"stderr": plain.replace("1 test", "2 tests")}),
+                ("eleven tests", {"stderr": plain.replace("1 test", "11 tests")}),
+                ("a skip", {"stderr": plain.replace("OK", "OK (skipped=1)")}),
+                ("an expected failure", {"stderr": plain.replace("OK", "OK (expected failures=1)")}),
+                ("an unexpected success", {"stderr": plain.replace("OK", "FAILED (unexpected successes=1)")}),
+                ("a second summary", {"stderr": plain + plain}),
+                ("a skip, then a summary", {"stderr": plain.replace("OK", "OK (skipped=1)") + plain}),
+                ("a summary on stdout", {"stdout": "Ran 3 tests in 0.2s"}),
+                ("a summary on stdout only", {"stdout": plain, "stderr": ""}),
+                ("text after the last line", {"stderr": plain + "Fatal Python error: Aborted\n"})):
+            with self.subTest(case):
+                self.assertEqual(self.report(self.unit("test_a"), **done), (False, 1, 1))
+        self.assertEqual(self.report(self.unit("test_a"), stdout="a log line", stderr="a warning\n" + plain), (True, 1, 1))
+
+    def test_neg_a_flake_in_front_of_a_test_that_does_not_pass_is_red(self) -> None:
+        """XFAIL1FIX3: real children. setUp fails in the first run only; alone the test ends as the case says."""
+        for case, mark, body, green in (("passes", "", "pass", True), ("expected failure", XFAIL, "self.fail('known')", False),
+                                        ("unexpected success", XFAIL, "pass", False), ("skip", "", "self.skipTest('no')", False)):
+            source = MARKER_MODULE.format(noise="pass", mark=mark, body=body, mark_b="").partition("    \n    def test_b")[0].replace(
+                "class T(unittest.TestCase):\n", "class T(unittest.TestCase):\n    def setUp(self):\n        import pathlib\n"
+                "        flag = pathlib.Path(__file__).with_name('ran')\n        if not flag.exists():\n"
+                "            flag.touch()\n            raise OSError('load')\n\n")
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp, mock.patch.object(tp, "ROOT", Path(tmp)), \
+                    mock.patch.object(tp, "load_sensitive", lambda: {"test_xf.T.test_a"}), \
+                    mock.patch.object(tp, "worker_env", lambda *_: dict(os.environ)), contextlib.redirect_stdout(io.StringIO()):
+                Path(tmp, "tests").mkdir()
+                Path(tmp, "tests", "__init__.py").write_text("", encoding="utf-8")
+                Path(tmp, "tests", "test_xf.py").write_text(source, encoding="utf-8")
+                first = tp.run_unit(sys.executable, tp.Unit("test_xf", [""], MARKER_IDS[:1], None, False), dict(os.environ), None)
+                self.assertEqual((first.returncode, first.errors, first.skips, first.unrecorded), (1, 1, [], False))
+                rule_d: list = []
+                got = tp._report_failures([first], argparse.Namespace(no_rerun=False, python=sys.executable), [], rule_d)
+                self.assertEqual((got, rule_d), (green, [{"test": "test_xf.T.test_a", "alone": "PASS" if green else "FAIL"}]))
 
 
 if __name__ == "__main__":

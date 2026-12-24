@@ -73,7 +73,7 @@ class LoadSensitiveTests(unittest.TestCase):
 
     def report(self, test_id: str, returncode: int = 0):
         rule_d = []
-        done = subprocess.CompletedProcess([], returncode, "", "")
+        done = subprocess.CompletedProcess([], returncode, "", "Ran 1 test in 0.1s\n\nOK\n")
         with mock.patch.object(tp.subprocess, "run", return_value=done) as run, \
                 mock.patch.object(tp, "worker_env", return_value={}), \
                 contextlib.redirect_stdout(io.StringIO()):

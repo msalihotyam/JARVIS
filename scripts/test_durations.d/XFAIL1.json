@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_ci_skips.ExpectedFailureTests": 6.5,
+  "tests.test_ci_skips.RuleDTests": 0.1
+ }
+}

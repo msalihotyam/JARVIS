@@ -32,6 +32,7 @@ The serial run stays the reference when a result is disputed.
   discovery and the same plan and prints one combined summary, and with
   ``--write-durations`` records CI's own seconds for the next plan. It prints
   every skip with its reason and fails on any skip not on ``ALLOWED_SKIPS``.
+  XFAIL1: an expected failure or an unexpected success counts as a skip that is not on it.
 * CONVUI: the UI units of one run at a time on this machine (Salih 2026-10-12,
   "arayuz testleri sirayla"). TESTLOCK: a run's non-UI units go first, without
   the lock; its UI processes ask for ``build/locks/ui.json`` of the main checkout
@@ -104,6 +105,7 @@ SPLIT_CLASS_SECONDS = CHUNK_SECONDS / 4
 _UI_MARKERS = re.compile(r"^\s*(?:from|import)\s+(?:PySide6|jarvis\.ui)\b", re.MULTILINE)
 _TEST_IMPORT = re.compile(r"^\s*(?:from|import)\s+tests\.(test_\w+)", re.MULTILINE)
 _RAN = re.compile(r"^Ran (\d+) tests? in ([\d.]+)s", re.MULTILINE)
+_PLAIN_OK = re.compile(r"^Ran 1 test in [\d.]+s\n\nOK\s*\Z", re.MULTILINE)
 _COUNTS = re.compile(r"^(?:OK|FAILED)(?: \(([^)]*)\))?\s*$", re.MULTILINE)
 _FAILED_TEST = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([\w.]+)\)", re.MULTILINE)
 _DURATION = re.compile(r"^\s*(\d+\.\d+)s\s+(\S.*)$", re.MULTILINE)
@@ -577,8 +579,10 @@ def _say(line: str) -> None:
 
 class Result:
     timed_out = False
+    unread = False  # XFAIL1FIX: its record is there but is not one
+    unrecorded = False  # XFAIL1FIX3: it left no record (killed, or the recorder crashed)
 
-    def __init__(self, unit, command, returncode, output, wall):
+    def __init__(self, unit, command, returncode, output, wall, record=None):
         self.unit, self.command, self.returncode, self.output, self.wall = unit, command, returncode, output, wall
         self.label = unit.label if unit is not None else "rerun"
         ran = _RAN.search(output)
@@ -590,8 +594,11 @@ class Result:
                 key, value = part.strip().split("=", 1)
                 counts[key] = int(value)
         self.failures, self.errors, self.skipped = (counts.get(k, 0) for k in ("failures", "errors", "skipped"))
+        self.skipped += counts.get("expected failures", 0) + counts.get("unexpected successes", 0)  # XFAIL1: gated as skips
         self.parsed = bool(ran) and bool(tail)
         self.skips = _skips(output)
+        if record is not None:  # XFAIL1FIX: what unittest itself recorded; the text above can be a test's own
+            self.skipped, self.skips = len(record), record
         # ("Class.test_name", "module") for every FAIL / ERROR line.
         self.failed = [(".".join(path.split(".")[-2:]), path.split(".")[-3] if path.count(".") >= 2 else "")
                        for path in (m.group(2) for m in _FAILED_TEST.finditer(output))]
@@ -602,13 +609,14 @@ class Result:
 
     @property
     def ok(self) -> bool:
-        return self.returncode == 0 and self.parsed and not self.failures and not self.errors and self.accounted and not self.timed_out
+        return self.returncode == 0 and self.parsed and not self.failures and not self.errors and self.accounted and not (self.timed_out or self.unread)
 
 
 def _skips(output: str) -> list[list[str]]:
     """[test id, reason] for every ``... skipped 'reason'`` line of a -v run; the id is the last
     one named before it (a test with a docstring prints it on the line before); a skip raised in
-    setUpClass is its class's."""
+    setUpClass is its class's. XFAIL1FIX: only for a run without a record (_read_record); an expected
+    failure or an unexpected success is then counted but not named, and _gate_skips refuses that."""
     seen = [(m.start(), m.group(2)) for m in _SEEN.finditer(output)
             if m.group(1) == "setUpClass" or m.group(2).endswith("." + m.group(1))]
     skips = []
@@ -1059,12 +1067,64 @@ def unit_timeout(unit: Unit) -> float:
     return 600.0 if unit.seconds is None else max(120.0, 4 * unit.seconds)
 
 
+#: XFAIL1FIX: ``python -m unittest`` that also writes [test id, reason] of every skip, expected failure and
+#: unexpected success from unittest's own result to the file named first: a test can write any text to the
+#: output, also a line that looks like an outcome. A skip in setUpClass or setUpModule is its class's or module's.
+_CHILD = """
+import json, os, re, sys, unittest
+record = sys.argv.pop(1)
+sys.argv[0] = 'python -m unittest'
+if sys.path[:1] == ['']:
+    sys.path[0] = os.getcwd()
+def row(test, reason):
+    name = (test.test_case if isinstance(test, unittest.case._SubTest) else test).id()
+    hook = re.fullmatch(r'(?:setUp|tearDown)(?:Class|Module) \\((.+)\\)', name)
+    return [str(text).encode('utf-8', 'replace').decode() for text in (hook[1] if hook else name, reason)]
+class Runner(unittest.TextTestRunner):
+    def run(self, test):
+        result = super().run(test)
+        rows = [row(t, reason) for t, reason in result.skipped]
+        rows += [row(t, 'expected failure') for t, _ in result.expectedFailures]
+        rows += [row(t, 'unexpected success') for t in result.unexpectedSuccesses]
+        with open(record, 'w', encoding='utf-8') as file:
+            json.dump(rows, file)
+        return result
+unittest.main(module=None, testRunner=Runner)
+"""
+_RECORD_MAX = 4 << 20
+
+
+def _read_record(path: Path) -> list[list[str]] | None:
+    """The rows _CHILD wrote; None when it wrote none (killed or crashed); ValueError for any other content."""
+    try:
+        with open(path, "rb") as file:
+            data = file.read(_RECORD_MAX + 1)
+    except FileNotFoundError:
+        return None
+    if len(data) > _RECORD_MAX:
+        raise ValueError(f"over {_RECORD_MAX} bytes")
+    try:
+        rows = json.loads(data.decode("utf-8"))
+    except RecursionError as exc:
+        raise ValueError("nested too deep") from exc
+    if not isinstance(rows, list) or not all(
+            isinstance(row, list) and len(row) == 2 and all(isinstance(text, str) for text in row) for row in rows):
+        raise ValueError("not a list of [test id, reason]")
+    return rows
+
+
 def run_unit(python: str, unit: Unit, env: dict[str, str], durations: int | None) -> Result:
+    with tempfile.TemporaryDirectory(prefix="jarvis-test-record-", ignore_cleanup_errors=True) as folder:
+        return _run_unit(python, unit, env, durations, Path(folder, "record.json"))
+
+
+def _run_unit(python: str, unit: Unit, env: dict[str, str], durations: int | None, record: Path) -> Result:
     command = [python, "-m", "unittest", "-v", *unit.names]
     if durations is not None:
         command[4:4] = ["--durations", str(durations)]
     started = time.monotonic()
-    proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    proc = subprocess.Popen([python, "-c", _CHILD, str(record), *command[3:]], cwd=ROOT, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
                             creationflags=child_flags())
     limit, timed_out = unit_timeout(unit), False
@@ -1086,8 +1146,17 @@ def run_unit(python: str, unit: Unit, env: dict[str, str], durations: int | None
         line = f"TIMEOUT: {unit.label} after {limit:.0f}s; last test line: {last}"
         _say(line)
         output += f"\n{line}\n"
-    result = Result(unit, command, proc.returncode, output, time.monotonic() - started)
-    result.timed_out = timed_out
+    rows, unread = None, False
+    try:
+        rows = _read_record(record)
+    except (OSError, ValueError) as exc:
+        unread = True
+        line = f"RECORD: {unit.label}: the outcomes unittest recorded cannot be read ({exc})"
+        print(f"{line}\n", end="", flush=True)  # one write: other workers print too
+        output += f"\n{line}\n"
+    result = Result(unit, command, proc.returncode, output, time.monotonic() - started, rows)
+    result.timed_out, result.unread = timed_out, unread
+    result.unrecorded = rows is None and not unread
     # DURSTALE1: a stale record makes unit_timeout too tight; say so (a timeout gives only a lower bound).
     measured = limit if timed_out else result.wall
     if unit.seconds is not None and measured > 2 * unit.seconds:
@@ -1332,13 +1401,25 @@ def _print_set_difference(what: str, got: collections.Counter, expected: collect
         print(f"  missing: {test}")
 
 
+def _plain_pass(done: subprocess.CompletedProcess[str]) -> bool:
+    """XFAIL1FIX3: exit code 0, one summary, of exactly one test, and a bare "OK" as the last line. Exit code 0
+    alone is also a skip, an expected failure or no test at all, and none of these proves that the test passes."""
+    return (done.returncode == 0 and len(_RAN.findall(f"{done.stdout}\n{done.stderr}")) == 1
+            and _PLAIN_OK.search(done.stderr) is not None)
+
+
 def _report_failures(broken: list[Result], args, bases: list[Path], rule_d: list) -> bool:
     """Print every failure; apply rule D. True when the run counts as green."""
     allowed = load_sensitive()
     named = [test for r in broken for test in r.failed]
-    only_known = (not args.no_rerun and bool(named) and all(r.parsed and r.accounted for r in broken)
-                  and all(_listed(allowed, module, key) for key, module in named)
-                  and sum(len(r.failed) for r in broken) == sum(r.failures + r.errors for r in broken))
+    # XFAIL1FIX2: every red unit must be red only for the failures it names. A rerun proves nothing about a unit
+    # whose record is unreadable or missing, that ran out of time, that ended with another exit code than
+    # unittest's 1 or that has an unexpected success.
+    only_known = not args.no_rerun and bool(broken) and all(
+        r.parsed and r.accounted and not (r.timed_out or r.unread or r.unrecorded) and r.returncode == 1
+        and not any(reason == "unexpected success" for _, reason in r.skips)
+        and 0 < len(r.failed) == r.failures + r.errors
+        and all(_listed(allowed, module, key) for key, module in r.failed) for r in broken)
     for result in broken:
         print(f"\n===== FAILED: {result.label} (exit {result.returncode}) {' '.join(result.command[2:])}")
         print(result.output[-6000:] if not result.parsed else _traces(result.output))
@@ -1350,7 +1431,7 @@ def _report_failures(broken: list[Result], args, bases: list[Path], rule_d: list
         command = [args.python, "-m", "unittest", f"tests.{module}.{key}"]
         done = subprocess.run(command, cwd=ROOT, env=worker_env(99, bases), capture_output=True, text=True,
                               encoding="utf-8", errors="replace", creationflags=child_flags())
-        passed = done.returncode == 0
+        passed = _plain_pass(done)
         rule_d.append({"test": f"{module}.{key}", "alone": "PASS" if passed else "FAIL"})
         print(f"  {module}.{key}: {'PASS' if passed else 'FAIL'} alone (first run failed)")
         if not passed:
