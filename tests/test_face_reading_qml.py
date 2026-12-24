@@ -90,6 +90,11 @@ class Rows(QAbstractListModel):
         self._rows.append(dict(row))
         self.endInsertRows()
 
+    def clear(self) -> None:                          # every row out with one signal, not a reset
+        self.beginRemoveRows(QModelIndex(), 0, len(self._rows) - 1)
+        self._rows = []
+        self.endRemoveRows()
+
     def extend_last(self, blocks: list) -> None:      # a streamed answer grows in place
         self._rows[-1]["blocks"] = blocks
         last = self.index(len(self._rows) - 1)
@@ -209,6 +214,19 @@ class ClampFace(Face):
 
 class ClampCardFace(CardFace):
     tokens = Property("QVariantMap", lambda self: CLAMP, constant=True)
+
+
+NO_END = {**face_tokens.as_qml_dict(), "motion_medium": 3_600_000}   # READTEST1: a motion never ends by itself in a test
+
+
+class MotionFace(Face):
+    tokens = Property("QVariantMap", lambda self: NO_END, constant=True)
+
+
+class MotionView(QQuickView):
+    """READTEST1: a window that allows motion; a plain QQuickView has no reducedMotion, so nothing moves in it."""
+
+    reducedMotion = Property(bool, lambda self: False, constant=True)
 
 
 _SEEN: list = []                                  # network, process or live-database events seen while a view is up
@@ -426,8 +444,8 @@ class ReadingViewTests(unittest.TestCase):
         self.assertEqual(self.warnings + _NOISE, [])
         self.assertEqual(_SEEN, [])
 
-    def load(self, rows=(), talk=False, face=Face):
-        self.rows, self.view = Rows(rows), QQuickView()
+    def load(self, rows=(), talk=False, face=Face, view=QQuickView):
+        self.rows, self.view = Rows(rows), view()
         self.face = face(self.rows, talk)
         self.view.engine().warnings.connect(lambda found: self.warnings.extend(w.toString() for w in found))
         self.view.rootContext().setContextProperty("face", self.face)
@@ -811,6 +829,49 @@ class ReadingViewTests(unittest.TestCase):
         self.click(pill)
         self.assertTrue(self.flick.property("atYEnd"))
         self.assertEqual(self.items("newAnswerPill"), [])
+
+    # READTEST1: the arrival of a sent message and the glide to the end, in a window that allows motion.
+
+    def motion(self, name, under=None):           # the one motion helper of that name: a QObject, not an item
+        found = [(i, m) for i in walk(under or self.root)
+                 for m in i.findChildren(QObject, name, Qt.FindChildOption.FindDirectChildrenOnly)]
+        self.assertEqual(len(found), 1, name)
+        self.held = found                         # PySide drops the helper's wrapper together with its parent's
+        return found[0][1]
+
+    def test_old_row_into_a_chat_emptied_in_the_same_turn_does_not_arrive(self):
+        self.load(chat(4), face=MotionFace, view=MotionView)
+        self.rows.clear()                         # another chat: its only row comes in before the event loop runs
+        self.rows.append(salih("old", "eski"))
+        self.assertTrue(self.root.property("following"))   # so only "it did not stand empty" can refuse the row
+        pump()
+        row = self.one("readingRow")
+        self.assertEqual(row.property("entryId"), "old")
+        slide = self.motion("salihSlide", row)
+        self.assertEqual((slide.property("running"), slide.property("progress")), (False, 0.0))
+        self.rows.clear()                         # the other way round: a chat that did stand empty
+        pump()
+        self.rows.append(salih("first", "ilk"))
+        pump()
+        row = self.one("readingRow")
+        self.assertEqual(row.property("entryId"), "first")
+        self.assertTrue(self.motion("salihSlide", row).property("running"))
+
+    def test_scroll_bar_release_leaves_a_glide_running(self):
+        self.load(chat(40), face=MotionFace, view=MotionView)
+        bar, glide = self.one("readingScroll"), self.motion("endGlide")
+        x, y, w, h = self.at(bar)
+        mouse = (self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(int(x + w / 2), int(y + h / 2)))
+        QTest.mousePress(*mouse)
+        self.assertTrue(bar.property("pressed"))
+        self.js(glide, "play()")
+        self.assertTrue(glide.property("running"))
+        QTest.mouseRelease(*mouse)
+        self.assertFalse(bar.property("pressed"))
+        self.assertTrue(glide.property("running"))
+        QTest.mousePress(*mouse)                  # the next press does end it
+        self.assertFalse(glide.property("running"))
+        QTest.mouseRelease(*mouse)
 
     def test_earlier_row_is_one_centred_line(self):
         self.load([{"entryId": "e0", "kind": "earlier", "readMinutes": 6, "time": "09:10 – 09:40"}, salih("s0", "Soru")])
