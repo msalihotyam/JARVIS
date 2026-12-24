@@ -38,8 +38,11 @@ def _host(url):
     if type(url) is not str or not url.isascii() or _RAW_BAD.search(url):
         return ""
     try:
-        host = urlsplit(url).hostname
+        parts = urlsplit(url)
+        host = parts.hostname
     except (ValueError, TypeError, AttributeError):
+        return ""
+    if "[" in parts.netloc:  # an IP literal; the parser hands out "[v1.example]" as the name "v1.example"
         return ""
     return host if type(host) is str and len(host) <= 253 and _HOST.fullmatch(host) else ""
 

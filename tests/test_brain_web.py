@@ -214,6 +214,24 @@ class HostTests(unittest.TestCase):
         out = brain_web.make_searcher(Factory(Adapter(result=found(*urls))))("hava durumu istanbul")
         self.assertEqual(out.urls, urls)
 
+    def test_bracketed_host_name_refused(self):  # L838 F3
+        bad = ("https://[v1.example]/", "https://[v1.example.com]/p", "https://[vf.a.b]:443/", "https://[V1.Example]/",
+               "https://u@[v1.example]/", "https://[news.example.com]/a", "https://[v1.example].com/")
+        for url in bad:
+            with self.subTest(url=url):
+                self.assertEqual(brain_web._host(url), "")
+        out = brain_web.make_searcher(Factory(Adapter(result=found(self.GOOD, *bad))))("hava durumu istanbul")
+        self.assertEqual(out, brain_web.Ok("Hava açık.", (self.GOOD,), ("news.example.com",)))
+
+    def test_ipv6_literal_rule_unchanged(self):  # an address is never a name; brackets after the host are no matter
+        for url in ("https://[::1]/p", "https://[2001:db8::1]:8443/", "https://[::ffff:1.2.3.4]/", "https://[fe80::1%25a.b]/"):
+            with self.subTest(url=url):
+                self.assertEqual(brain_web._host(url), "")
+        for url in ("https://news.example.com/[a]", "https://news.example.com/?q=[v1.example]",
+                    "https://news.example.com/#[::1]"):
+            with self.subTest(url=url):
+                self.assertEqual(brain_web._host(url), "news.example.com")
+
 
 class RoundTripTests(unittest.TestCase):
     def test_real_adapter_argv_is_websearch_only_and_timeout_60(self):  # F2 (N8 stronger)

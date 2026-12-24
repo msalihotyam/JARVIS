@@ -35,6 +35,7 @@ from jarvis import job_registry as jr
 from jarvis import n6_lease
 
 ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive")
+WAITS = "waits"  # internal, never an end word: a stop that only the finish step may settle
 DRIVER_TTL_S = 1800.0  # the work_ports driver lease TTL: one lease file, one driver per run
 RUNS_CAP = 64
 REPORT_CAP = 4096  # == job_sources.REPORT_CAP: the reader drops a longer report whole
@@ -146,7 +147,10 @@ def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None
     that waits for the operator's acceptance and for a run with slices left; "failed" with the reason for
     NEEDS_INPUT, FAILED and every refusal. ``halt`` reads the stop mark and renews the driver lease.
     Once ``finish`` has returned, a stop is applied only to a run that is still ACCEPTING: the result
-    of an INTEGRATING one may be delivered already. None leaves the run as the slices left it."""
+    of an INTEGRATING one may be delivered already. For the same reason a child that finds a stopped run
+    INTEGRATING takes no slice and leaves the stop to ``finish``, which asks ``halt`` only while no claim
+    is open; without ``finish`` it ends "failed" and writes nothing.
+    None leaves the run as the slices left it."""
     pairs = _pairs(argv)
     if pairs is None:
         return 2
@@ -241,7 +245,7 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
     from jarvis.core import AgentCore
     from jarvis.memory import SQLiteMemoryStore
     from jarvis.registry import ToolRegistry
-    from jarvis.work_ledger import RunState
+    from jarvis.work_ledger import EventKind, RunState, WorkLedgerError, advance_run
 
     core = AgentCore(ToolRegistry(), SQLiteMemoryStore(db))
     boot = pairs["--boot"]
@@ -261,18 +265,37 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         held.update(lease_dir=path.parent, held_lease=lease)
     stops = jr.FileStopMarkStore(Path(pairs["--state"]))
 
-    def stopped():
-        """The end when the run must not step on, else None."""
+    def stopped(asked=False):
+        """The end when the run must not step on, else None. ``asked``: by the finish step, so no claim is open;
+        for anyone else a stop on an INTEGRATING run is WAITS ("failed" when the child has no finish step)."""
         marks = stops.load()
         if type(marks) is not set:
             return "failed"  # an unreadable stop file: fail closed, never step blind
+        events = core.memory.work_events(run_id) if job_id in marks else []  # before the run: never newer than it
         run = core.memory.latest_work_run(run_id)
         if job_id in marks:
-            core.advance_project_run(run_id, RunState.INTERRUPTED, boot_id=boot, at=_now_after(run))
-            return "interrupted"
+            if run.state is RunState.INTEGRATING and not asked:
+                if finish is not None:
+                    return WAITS
+                notes["reason"] = "stopped while integrating: the result may be delivered already"
+                return "failed"
+            moved = advance_run(run, RunState.INTERRUPTED, at=_now_after(run))
+            payload = {"from": run.state.value, "to": moved.state.value, "boot_id": boot}
+            try:
+                wrote = n6_lease.fenced(path, lease, time.time(), lambda: core.memory.append_work_run_at(
+                    moved, version=events[-1].seq if events else 0, event_kind=EventKind.INTERRUPTED,
+                    event_payload=payload))
+            except WorkLedgerError:  # a newer version: someone else moved the run, the next child reads the mark
+                wrote = False
+            return "interrupted" if wrote else "busy"
         if run is None or run.state is RunState.INTERRUPTED:
             return "interrupted"  # a newer boot's recovery took the run: stop driving it
         return None
+
+    def before(step):
+        """``stopped()`` for the loop: a stop that waits for the finish step does not keep that step away."""
+        end = stopped()
+        return None if end == WAITS and step is finishing else end
 
     def snap():
         """Write the snapshot while this child still holds the run. A failure never reaches the run.
@@ -304,7 +327,7 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
     def halt(seconds=0.0):
         """None when the finish step may go on; the lease is then renewed for ``seconds`` past its TTL."""
         if not halted:
-            end = stopped()
+            end = stopped(asked=True)
             if end is not None:
                 halted.append(end)
             else:
@@ -343,7 +366,7 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             # The one rule for a stop once finish has returned: only an ACCEPTING run has surely delivered
             # nothing. In INTEGRATING a claim may be open, so the mark waits and the run goes to the next child.
             end = (halted[0] if halted else "interrupted" if now is RunState.INTERRUPTED
-                   else stopped() if now is RunState.ACCEPTING else None)
+                   else before(finishing) if now is RunState.ACCEPTING else None)
             if end is not None:
                 if end == "failed":
                     notes["reason"] = "the stop marks cannot be read"
@@ -355,14 +378,16 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
 
     try:
         end = stopped()  # also before the first step: an empty steps list never ends "done" unchecked
-        if end is not None:
+        if end not in (None, WAITS):
             return end, []
         slices = steps(core, run_id)
         if type(slices) is jr.Refused:
             notes["reason"] = slices.reason
             return "failed", []
         for step in itertools.chain(slices, () if finish is None else (finishing,)):
-            end = stopped()
+            end = before(step)
+            if end == WAITS:
+                continue  # no slice of a stopped run is taken
             if end is not None:
                 return end, []
             lease = n6_lease.renew(path, lease, DRIVER_TTL_S, time.time())
@@ -373,7 +398,9 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
                 lease = n6_lease.renew(path, lease, DRIVER_TTL_S, time.time())
                 if lease is None:
                     return "busy", []
-            end = stopped()
+            end = before(step)
+            if end == WAITS:
+                continue
             if end is not None:
                 return end, []
             end = step()

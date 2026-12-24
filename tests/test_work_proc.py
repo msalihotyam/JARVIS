@@ -603,6 +603,128 @@ class FinishStepTest(Tmp):
         self.state.mkdir(parents=True, exist_ok=True)
         jr.FileStopMarkStore(self.state).append("work_run-1")
 
+    def integrate(self):
+        """A run that an earlier child left INTEGRATING: its claim may be open."""
+        self.accept()
+        AgentCore(ToolRegistry(), SQLiteMemoryStore(self.db)).advance_project_run(
+            "r", RunState.INTEGRATING, boot_id=BOOT, at=NOW)
+
+    def events(self):
+        return [(e.kind, json.loads(e.payload_json)) for e in SQLiteMemoryStore(self.db).work_events("r")]
+
+    def takeover(self):
+        self.assertIsNotNone(n6_lease.acquire(self.leases / "r.json", "other", "r", 60.0, 4102444800.0))
+
+    def test_stop_on_integrating_not_interrupted(self):  # L844 F1
+        slices = [lambda: self.calls.append("slice")]
+        self.integrate()
+        self.mark()
+        before = self.events()
+        self.assertEqual(self.child(*slices), "failed")  # no finish step here: nobody can tell the claim's end
+        self.assertEqual(self.said()["reason"], "stopped while integrating: the result may be delivered already")
+        self.assertEqual((self.calls, self.events()), ([], before))
+        self.assertIs(run_state(self.db), RunState.INTEGRATING)
+        still = self.moving((Refusal("delivery_unknown", "no receipt"),), (Refusal("delivery_unknown", "no receipt"),))
+        self.assertEqual(self.child(*slices, finish=still), "failed")
+        self.assertEqual((self.calls, self.events()), ([RunState.INTEGRATING] * 2, before))
+        self.calls.clear()
+        done = self.moving((RunState.DONE, work_finish.Finished(RunState.DONE)))
+        self.assertEqual(self.child(*slices, finish=done), "done")  # the claim is settled, the stop came too late
+        self.assertEqual(self.calls, [RunState.INTEGRATING])
+        self.assertIs(run_state(self.db), RunState.DONE)
+
+    def test_stop_between_the_two_checks_of_an_integrating_run_takes_no_slice(self):
+        self.integrate()
+        real, renews = n6_lease.renew, []
+
+        def renew(*args):
+            renews.append(1)
+            self.mark()
+            return real(*args)
+        done = self.moving((RunState.DONE, work_finish.Finished(RunState.DONE)))
+        with mock.patch.object(n6_lease, "renew", renew):
+            self.assertEqual(self.child(lambda: self.calls.append("slice"), finish=done), "done")
+        self.assertTrue(renews)
+        self.assertEqual(self.calls, [RunState.INTEGRATING])
+
+    def test_stop_on_integrating_is_written_when_finish_asks(self):
+        self.integrate()
+        self.mark()
+
+        def finish(core, run_id, halt):
+            self.assertEqual(halt(), "interrupted")  # finish asks only while no claim is open
+            return Refusal("stopped", "the caller stopped the finish step")
+        self.assertEqual(self.child(finish=finish), "interrupted")
+        self.assertIs(run_state(self.db), RunState.INTERRUPTED)
+        kind, payload = self.events()[-1]
+        self.assertIs(kind, EventKind.INTERRUPTED)
+        self.assertEqual(payload, {"from": "integrating", "to": "interrupted", "boot_id": BOOT})
+
+    def test_run_that_starts_integrating_during_the_last_stop_check_keeps_its_state(self):
+        real, moved = SQLiteMemoryStore.work_events, []
+
+        def finish(core, run_id, halt):
+            self.mark()
+            return work_finish.Finished(RunState.ACCEPTING)
+
+        def events(store, run_id):  # read only by the stop check, after its caller has seen ACCEPTING
+            if not moved:
+                moved.append(1)
+                AgentCore(ToolRegistry(), store).advance_project_run(run_id, RunState.INTEGRATING, boot_id=BOOT, at=NOW)
+            return real(store, run_id)
+        with mock.patch.object(SQLiteMemoryStore, "work_events", events):
+            self.assertEqual(self.child(self.accept, finish=finish), "done")
+        self.assertEqual(moved, [1])
+        self.assertIs(run_state(self.db), RunState.INTEGRATING)
+
+    def test_interrupted_write_refused_without_lease(self):  # L844 F2
+        def lost():
+            self.mark()
+            self.takeover()
+        before = self.events()
+        self.assertEqual(self.child(lost, lambda: self.calls.append("slice")), "busy")
+        self.assertEqual((self.calls, self.events()), ([], before))
+        self.assertIs(run_state(self.db), RunState.BUILDING)
+
+    def test_interrupted_write_refused_without_lease_when_finish_asks(self):
+        self.integrate()
+        before = self.events()
+
+        def finish(core, run_id, halt):
+            self.mark()
+            self.takeover()
+            self.assertEqual(halt(), "busy")
+            return Refusal("stopped", "the caller stopped the finish step")
+        self.assertEqual(self.child(finish=finish), "busy")
+        self.assertEqual(self.events(), before)
+        self.assertIs(run_state(self.db), RunState.INTEGRATING)
+
+    def test_interrupted_write_refused_on_newer_version(self):  # L844 F2
+        def raced(owner, name, late):
+            """The child's end when another writer moves the run at the first call of ``owner.name``."""
+            self.setUp()
+            self.mark()
+            real, moved = getattr(owner, name), []
+
+            def call(*args):
+                got = real(*args) if late else None
+                if not moved:
+                    moved.append(1)
+                    self.accept()
+                return got if late else real(*args)
+            with mock.patch.object(owner, name, call):
+                end = self.child(lambda: self.calls.append("slice"))
+            self.assertEqual((moved, self.calls), ([1], []))
+            return end
+        for case in ((n6_lease, "fenced", False), (SQLiteMemoryStore, "work_events", True)):  # after / before the read
+            with self.subTest(case=case):
+                self.assertEqual(raced(*case), "busy")
+                self.assertIs(run_state(self.db), RunState.ACCEPTING)
+                self.assertEqual(self.events()[-1][1]["to"], "accepting")
+        # moved before either read: the child has seen the move, so its stop is written from there
+        self.assertEqual(raced(SQLiteMemoryStore, "work_events", False), "interrupted")
+        self.assertEqual(self.events()[-1][1]["from"], "accepting")
+
     def stopped_delivery(self, second, between):
         """The child's end when the first call leaves a claim open; the stop comes in it or ``between`` the calls."""
         real = n6_lease.renew
@@ -956,8 +1078,8 @@ class WorkRecover1Test(Tmp):
             self.assertEqual(self.main([]), (1, {"end": "failed", "runs": []}))
         self.state.mkdir(parents=True)
         jr.FileStopMarkStore(self.state).append("work_run-1")
-        with mock.patch.object(AgentCore, "advance_project_run", autospec=True,
-                               side_effect=AgentCore.advance_project_run) as spy:
+        with mock.patch.object(SQLiteMemoryStore, "append_work_run_at", autospec=True,
+                               side_effect=SQLiteMemoryStore.append_work_run_at) as spy:
             self.assertEqual(self.main([]), (1, {"end": "interrupted", "runs": []}))
         self.assertEqual(spy.call_count, 1)
         self.assertIs(run_state(self.db), RunState.INTERRUPTED)
