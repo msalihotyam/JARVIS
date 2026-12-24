@@ -863,6 +863,23 @@ class RollbackTests(Case):
         self.assertEqual(apply_steps(deck, [set_title(1, "x"), add(0, "n"), delete(9)]), Refused("slide_missing"))
         self.assertEqual([entry.get(RID) for entry in deck.ids], before)
 
+    def test_undo_does_not_keep_an_id_that_now_leads_to_another_slide(self):
+        deck = Deck(*(title(para(name)) for name in "abc"))
+        first, second = list(deck.ids)[:2]
+        deck.ids[:] = [second, first, deck.ids[2]]  # the ids run against the order, so undo hands out rId1 first
+        before = state(deck)
+        drop, calls = deck.part.drop_rel, []
+
+        def broken(rid):
+            drop(rid)
+            calls.append(rid)
+            if len(calls) == 2:
+                raise RuntimeError("secret")
+
+        deck.part.drop_rel = broken
+        self.assertEqual(apply_steps(deck, [delete(1), delete(1)]), Refused("edit_failed"))
+        self.assertEqual((heads(deck), state(deck)), (["b", "a", "c"], before))
+
     def test_undo_that_fails_does_not_raise(self):
         with mock.patch.object(pptx_edit._Editor, "undo", side_effect=RuntimeError("secret")):
             self.assertEqual(apply_steps(Deck(FULL), [set_title(2, "x")]), Refused("slide_missing"))

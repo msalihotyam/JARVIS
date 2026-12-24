@@ -1,14 +1,14 @@
 {
   "version": 1,
   "classes": {
-    "tests.test_pptx_edit.ContractTests": 0.02,
-    "tests.test_pptx_edit.PlanTests": 0.05,
-    "tests.test_pptx_edit.DocumentTests": 0.01,
+    "tests.test_pptx_edit.ContractTests": 0.016,
+    "tests.test_pptx_edit.PlanTests": 0.036,
+    "tests.test_pptx_edit.DocumentTests": 0.008,
     "tests.test_pptx_edit.PlainTests": 0.02,
-    "tests.test_pptx_edit.TextTests": 0.01,
-    "tests.test_pptx_edit.OrderTests": 0.03,
-    "tests.test_pptx_edit.RollbackTests": 0.01,
-    "tests.test_pptx_edit.ProducerTests": 0.05,
-    "tests.test_pptx_edit.StaticTests": 0.01
+    "tests.test_pptx_edit.TextTests": 0.001,
+    "tests.test_pptx_edit.OrderTests": 0.019,
+    "tests.test_pptx_edit.RollbackTests": 0.006,
+    "tests.test_pptx_edit.ProducerTests": 0.03,
+    "tests.test_pptx_edit.StaticTests": 0.006
   }
 }
