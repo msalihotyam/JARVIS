@@ -135,6 +135,16 @@ Item {
         endGlide.settle()                       // PK3READ1: the user's own scroll wins over the glide
         list.contentY = Math.max(list.originY - list.topMargin, Math.min(endY(), list.contentY + dy))
     }
+    // BLOCKVIEW1: the keyboard can stand on a table or a chart; one that Tab reaches outside the shown part is brought into it
+    readonly property Item keyItem: view.Window.activeFocusItem
+    onKeyItemChanged: Qt.callLater(view.showKeyItem)
+    function showKeyItem() {
+        var it = view.keyItem
+        if (!it || it.objectName !== "liveBlock") return
+        var top = it.mapToItem(list, 0, 0).y
+        if (top >= list.height) view.scrollBy(top + Math.min(it.height, list.height) - list.height)
+        else if (top + it.height <= 0) view.scrollBy(top)
+    }
     Component.onCompleted: { Qt.callLater(view.toEnd); Qt.callLater(view.noteEmpty) }
 
     Connections {

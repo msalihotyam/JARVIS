@@ -261,6 +261,23 @@ def _csv_safe(cell):
     return "".join(pieces) + _csv_piece(cell[start:])
 
 
+def _tab_cell(cell):
+    """BLOCKVIEW1: one cell of a tab-separated copy: guarded as in the csv, then no character left that ends it early."""
+    out = " ".join(_csv_safe(cell).replace("\t", " ").splitlines())
+    return '"' + out.replace('"', '""') + '"' if out[:1] == '"' else out   # a leading quote would swallow the next cells
+
+
+def _tab_number(value):
+    """A chart value with the decimal comma the chart shows and no grouping; never in exponent form."""
+    digits, _, power = repr(value).partition("e")
+    whole, _, rest = digits.lstrip("-").partition(".")
+    power = int(power or 0)
+    whole, rest = whole.rjust(1 - power, "0"), rest.ljust(power, "0")      # the point then moves inside the digits
+    at = len(whole) + power
+    whole, rest = (whole + rest)[:at], (whole + rest)[at:].rstrip("0")
+    return ("-" if digits[0] == "-" else "") + (whole.lstrip("0") or "0") + ("," + rest if rest else "")
+
+
 def _command(effect):
     """A composer Effect as a port command dict (attachments go through attachScreenshot and detach, not here)."""
     if effect.name == composer.SEND_TEXT:
@@ -1721,6 +1738,49 @@ class FaceView(QObject):
             return False
         self.copyRequested.emit(out)
         return True
+
+    def _shown_block(self, entry_id, block_index):
+        """The shown rows' own dict of one block (what Blocks.qml draws), or None."""
+        if type(entry_id) is not str or type(block_index) is not int or entry_id == EARLIER_ID:
+            return None
+        cached = self._cache.get(entry_id)
+        if cached is None or not 0 <= block_index < len(cached[1]["blocks"]):
+            return None
+        return cached[1]["blocks"][block_index]
+
+    def copy_table(self, entry_id, block_index):
+        """One shown table, or a chart's numbers, as tab-separated text with the head first, or a Refusal."""
+        try:
+            block = self._shown_block(entry_id, block_index)
+            if block is not None and block["t"] == "chart":   # labels first, one column for each series
+                series = block["series"]
+                head = [""] + [s["name"] for s in series]
+                body = [[label] + [_tab_number(s["values"][i]) for s in series] for i, label in enumerate(block["labels"])]
+            else:
+                table = self._shown_table(entry_id, block_index)
+                if isinstance(table, port.Refusal):
+                    return table
+                head, body = table
+            return "\n".join("\t".join(_tab_cell(cell) for cell in line) for line in ([head] if head else []) + body)
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str, int, result=bool)
+    def copyTable(self, entry_id, block_index):
+        out = self.copy_table(entry_id, block_index)
+        if type(out) is not str or not out.strip():
+            return False
+        self.copyRequested.emit(out)
+        return True
+
+    @Slot(str, int, result="QVariantMap")
+    def shownBlock(self, entry_id, block_index):
+        """BLOCKVIEW1: the table or chart the large view draws; {} once its row has left the shown list."""
+        try:
+            block = self._shown_block(entry_id, block_index)
+            return dict(block) if block is not None and block["t"] in ("table", "chart") else {}
+        except Exception:
+            return {}
 
     @Slot(str)
     def linkActivated(self, url):

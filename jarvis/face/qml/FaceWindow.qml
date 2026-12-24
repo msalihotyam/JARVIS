@@ -772,6 +772,42 @@ Window {
                 onAttachRequested: attachFileDialog.open()
             }
         }
+        BlockView {
+            id: blockView
+            parent: readingSlot
+            onExportAsked: (entryId, blockIndex) => win.openExport(entryId, blockIndex)
+            onMenuAsked: (entryId, blockIndex, from, x, y) => win.openBlockMenu(entryId, blockIndex, from, x, y)
+        }
+        BlockMenu {
+            id: blockMenu
+            parent: panel
+            onExportAsked: (entryId, blockIndex) => win.openExport(entryId, blockIndex)
+        }
+    }
+
+    // BLOCKVIEW1: a JARVIS turn asks for the large view or the menu of one table or chart
+    function openBlock(entryId, blockIndex, from, back) {
+        if (win.shellState !== "ring")
+            blockView.show(entryId, blockIndex, from, back)
+    }
+    function openBlockMenu(entryId, blockIndex, from, x, y) {
+        if (win.shellState !== "ring")
+            blockMenu.show(entryId, blockIndex, from, x, y, win.activeFocusItem)
+    }
+    function refreshBlock() {
+        blockMenu.refresh()
+        blockView.refresh()
+    }
+    onShellStateChanged: if (shellState === "ring") {
+        blockMenu.close()
+        blockView.close()
+    }
+    Connections {                                   // later: a moved row leaves the list and comes back at once
+        target: face.rows
+        function onRowsInserted() { Qt.callLater(win.refreshBlock) }
+        function onRowsRemoved() { Qt.callLater(win.refreshBlock) }
+        function onDataChanged() { Qt.callLater(win.refreshBlock) }
+        function onModelReset() { Qt.callLater(win.refreshBlock) }
     }
 
     // FACEEXPORT1: a JARVIS turn asks for the one save dialog; it is created at load and opened only here

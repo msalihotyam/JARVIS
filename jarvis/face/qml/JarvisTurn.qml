@@ -33,6 +33,16 @@ Item {
         if (w !== null && w !== undefined && typeof w.openExport === "function")
             w.openExport(turn.entryId, blockIndex)
     }
+    function openAsk(blockIndex, from, back) {      // BLOCKVIEW1: the large view and the menu live in the window too
+        const w = turn.Window.window
+        if (w !== null && w !== undefined && typeof w.openBlock === "function")
+            w.openBlock(turn.entryId, blockIndex, from, back)
+    }
+    function menuAsk(blockIndex, from, x, y) {
+        const w = turn.Window.window
+        if (w !== null && w !== undefined && typeof w.openBlockMenu === "function")
+            w.openBlockMenu(turn.entryId, blockIndex, from, x, y)
+    }
 
     function pick(map, key) {                   // a map that is not an object, or a missing key, reads as none
         return map !== null && typeof map === "object" && typeof key === "string" && key !== ""
@@ -97,6 +107,8 @@ Item {
                 blocks: turn.blocks
                 hitMin: turn.hitMin
                 entryId: turn.entryId
+                onOpenAsked: (index, from, back) => turn.openAsk(index, from, back)
+                onMenuAsked: (index, from, x, y) => turn.menuAsk(index, from, x, y)
             }
         }
 

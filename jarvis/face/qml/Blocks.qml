@@ -15,6 +15,51 @@ Column {
     property int hitMin
     property string entryId                             // the turn's row; only the code header's button sends it back
     readonly property real bodySize: salih ? tk.type_turn_size : tk.type_body_size
+    property bool large: false                          // BLOCKVIEW1: the same live table or chart with larger type, in the large view
+    property real largeHeight: 0                        // the most a large block may take; a longer table scrolls inside it
+    property Item scroller: null                        // the large table, moved by wheel and keys
+    signal openAsked(int blockIndex, Item from, Item back)
+    signal menuAsked(int blockIndex, Item from, real x, real y)
+    activeFocusOnTab: large
+    Keys.onPressed: (event) => {
+        if (!large || scroller === null)
+            return
+        const step = hitMin, leaf = scroller.height - hitMin
+        const by = event.key === Qt.Key_Up ? [0, -step] : event.key === Qt.Key_Down ? [0, step]
+            : event.key === Qt.Key_Left ? [-step, 0] : event.key === Qt.Key_Right ? [step, 0]
+            : event.key === Qt.Key_PageUp ? [0, -leaf] : event.key === Qt.Key_PageDown ? [0, leaf]
+            : event.key === Qt.Key_Home ? [0, -scroller.contentHeight] : event.key === Qt.Key_End ? [0, scroller.contentHeight] : null
+        if (by === null)
+            return
+        scrollLarge(by[0], by[1])
+        event.accepted = true
+    }
+
+    function scrollLarge(dx, dy) {
+        if (scroller === null)
+            return
+        scroller.contentX = Math.max(0, Math.min(scroller.contentX + dx, scroller.contentWidth - scroller.width))
+        scroller.contentY = Math.max(0, Math.min(scroller.contentY + dy, scroller.contentHeight - scroller.height))
+    }
+    function live(b) {                                  // the blocks with a large view and a menu
+        return b !== null && typeof b === "object" && (b.t === "table" || b.t === "chart") && pick(b) !== null
+    }
+    function taken(item, x, y, linksOnly) {             // a click here already has a meaning: a link, a scroll bar, words, a selection
+        if (!item.visible || !item.enabled)
+            return false
+        const inside = item.contains(Qt.point(x, y))
+        if (item.objectName === "linkArea" || item.objectName === "sideScroll" || item.objectName === "downScroll")
+            return inside && (item.objectName === "linkArea" || !linksOnly)
+        if (!linksOnly && inside && item.selectedText !== undefined && (item.selectedText !== "" || (item.text !== ""
+                && Math.abs(x - item.positionToRectangle(item.positionAt(x, y)).x) <= item.font.pixelSize / 2)))
+            return true
+        for (var i = 0; i < item.children.length; i++) {
+            const p = item.mapToItem(item.children[i], x, y)
+            if (taken(item.children[i], p.x, p.y, linksOnly))
+                return true
+        }
+        return false
+    }
 
     function arr(x) { return x !== null && typeof x === "object" && typeof x.length === "number" ? x : [] }
     function str(x) { return typeof x === "string" ? x : typeof x === "number" && isFinite(x) ? String(x) : "" }
@@ -64,10 +109,11 @@ Column {
         return n
     }
     function widths(count, full) {                      // canvas frame 1: 160 / flex / 190; a flex column keeps col_status, so a wide table scrolls
-        var first = tk.size_col_status + tk.space_10, last = tk.size_col_part + tk.space_20
+        const grow = large ? tk.type_topics_title_size / tk.type_cell_size : 1   // the fixed columns grow with the type
+        var first = (tk.size_col_status + tk.space_10) * grow, last = (tk.size_col_part + tk.space_20) * grow
         var fixed = count > 2 ? first + last : count > 1 ? first : 0
         var flex = Math.max(1, count - (count > 2 ? 2 : count > 1 ? 1 : 0))
-        var share = Math.max(tk.size_col_status, (full - fixed - tk.space_12 * Math.max(0, count - 1)) / flex)
+        var share = Math.max(tk.size_col_status * grow, (full - fixed - tk.space_12 * Math.max(0, count - 1)) / flex)
         var w = []
         for (var c = 0; c < count; c++)
             w.push(c === 0 && count > 1 ? first : c === count - 1 && count > 2 ? last : share)
@@ -126,6 +172,126 @@ Column {
                 width: well.width
                 sourceComponent: root.pick(well.block)
             }
+            Keys.onPressed: (event) => {                // also reached from a cell that holds the focus
+                const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space
+                if (event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier)))
+                    root.menuAsked(well.blockIndex, well, root.tk.space_12, well.gap + root.tk.space_12)
+                else if (enter && !root.large && tools.item !== null && tools.item.activeFocus)
+                    root.openAsked(well.blockIndex, well, tools.item)
+                else
+                    return
+                event.accepted = true
+            }
+            Loader {
+                id: tools
+                active: root.live(well.block)
+                width: well.width
+                height: well.height
+                sourceComponent: liveTools
+            }
+            Component {
+                id: liveTools
+                Item {                                  // over the block; only passive handlers, so cells and links keep their clicks
+                    id: live
+                    objectName: "liveBlock"
+                    property Item before: null          // what had the focus before the press
+                    property point pressed              // where the left button went down
+                    property bool armed: false          // on a free spot, and not moved since
+                    property string accessibleName: well.block !== null && well.block.t === "chart" ? qsTr("Grafik") : qsTr("Tablo")
+                    activeFocusOnTab: !root.large
+                    Accessible.role: Accessible.Grouping
+                    Accessible.name: accessibleName
+                    function used(at, linksOnly) {
+                        const p = live.mapToItem(load.item, at.x, at.y)
+                        return root.taken(load.item, p.x, p.y, linksOnly)
+                    }
+                    function free(at) {
+                        const onGrow = grow.visible && grow.contains(live.mapToItem(grow, at.x, at.y))
+                        return onGrow ? !used(at, true) : at.y >= well.gap && !used(at, false)
+                    }
+                    HoverHandler { id: over }
+                    PointHandler {                      // it only watches; a TapHandler here would keep the press from the cells
+                        enabled: !root.large
+                        acceptedButtons: Qt.LeftButton
+                        onActiveChanged: {
+                            if (active) {
+                                live.before = live.Window.activeFocusItem
+                                live.pressed = point.position
+                                live.armed = live.free(live.pressed)
+                            } else if (live.armed) {
+                                live.armed = false
+                                if (live.free(point.position))      // a short drag can still end on words
+                                    root.openAsked(well.blockIndex, well, live.before)
+                            }
+                        }
+                        onPointChanged: if (active && Math.hypot(point.position.x - live.pressed.x, point.position.y - live.pressed.y)
+                                            >= Application.styleHints.startDragDistance) live.armed = false
+                    }
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: (point) => {
+                            if (point.position.y >= well.gap)
+                                root.menuAsked(well.blockIndex, well, point.position.x, point.position.y)
+                        }
+                    }
+                    WheelHandler {
+                        enabled: root.large
+                        target: null
+                        onWheel: (event) => {
+                            const by = -(event.pixelDelta.y !== 0 ? event.pixelDelta.y : event.angleDelta.y / 2)
+                            const side = (event.modifiers & Qt.ShiftModifier) !== 0
+                            root.scrollLarge(side ? by : 0, side ? 0 : by)
+                        }
+                    }
+                    WheelHandler {
+                        enabled: root.large
+                        target: null
+                        orientation: Qt.Horizontal
+                        onWheel: (event) => root.scrollLarge(-(event.pixelDelta.x !== 0 ? event.pixelDelta.x : event.angleDelta.x / 2), 0)
+                    }
+                    Rectangle {
+                        objectName: "liveFocus"
+                        visible: live.activeFocus
+                        y: well.gap
+                        width: live.width
+                        height: live.height - well.gap
+                        radius: root.tk.radius_button
+                        color: "transparent"
+                        border.width: 2
+                        border.color: root.tk.color_focus || root.tk.color_accent_line
+                    }
+                    Item {
+                        id: grow
+                        objectName: "blockGrow"
+                        property string accessibleName: qsTr("Büyüt")
+                        visible: !root.large && (over.hovered || live.activeFocus)
+                        x: live.width - width
+                        y: Math.max(0, well.gap - height / 2)
+                        width: root.hitMin
+                        height: root.hitMin
+                        Accessible.role: Accessible.Button
+                        Accessible.name: accessibleName
+                        Accessible.onPressAction: root.openAsked(well.blockIndex, well, live)
+                        HoverHandler { id: overGrow; cursorShape: Qt.PointingHandCursor }
+                        Rectangle {
+                            x: parent.width - width - root.tk.space_4
+                            y: Math.max(0, well.gap - height / 2) - parent.y
+                            width: root.tk.size_chip
+                            height: root.tk.size_chip
+                            radius: root.tk.radius_code
+                            color: root.tk.color_surface2
+                            border.width: 1
+                            border.color: root.tk.color_line2
+                            FaceIcon {
+                                anchors.centerIn: parent
+                                name: "full"
+                                size: root.tk.space_14
+                                color: overGrow.hovered ? root.tk.color_text1 : root.tk.color_text2
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -135,6 +301,7 @@ Column {
         property string text
         property var parts: []
         property real size: tk.type_body_size
+        property real codeSize: tk.type_code_size
         property int weight: Font.Normal
         property color tone: tk.color_text1
         property color strongTone: tone                 // a bold span; the note draws its "Not." in text1
@@ -183,7 +350,7 @@ Column {
                     color: link ? (area.containsMouse ? run.tk.color_link_hover : run.tk.color_link) : modelData.b ? run.strongTone : run.tone
                     selectionColor: run.tk.color_accent_line
                     selectedTextColor: run.tk.color_text1
-                    font.pixelSize: modelData.c ? run.tk.type_code_size : run.size
+                    font.pixelSize: modelData.c ? run.codeSize : run.size
                     font.weight: modelData.b ? Font.DemiBold : run.weight
                     font.italic: modelData.i
                     font.underline: false               // canvas links are colour only (FACEDESIGNQA1 F15)
@@ -255,6 +422,23 @@ Column {
         topPadding: hitMin - face.tokens.space_6 - face.tokens.space_4
         bottomPadding: face.tokens.space_4
         contentItem: Rectangle { implicitHeight: face.tokens.space_6; radius: height / 2; color: face.tokens.color_scroll || face.tokens.color_line2 }
+    }
+    component DownBar: T.ScrollBar {                    // the same bar on its side, for a long table in the large view
+        id: downBar
+        objectName: "downScroll"
+        property int hitMin
+        property string accessibleName: qsTr("Dikey kaydırma çubuğu")
+        Accessible.name: accessibleName
+        policy: T.ScrollBar.AsNeeded
+        background: null
+        width: hitMin
+        leftPadding: hitMin - face.tokens.space_6 - face.tokens.space_4
+        rightPadding: face.tokens.space_4
+        contentItem: Rectangle {
+            implicitWidth: face.tokens.space_6
+            radius: width / 2
+            color: face.tokens.color_scroll || face.tokens.color_line2
+        }
     }
 
     // each block reads its data from the Loader that holds it; a missing one reads as an empty object
@@ -337,7 +521,9 @@ Column {
             readonly property var rows: root.arr(block.rows)
             readonly property var aligns: root.arr(block.align)
             readonly property int count: root.columns(head, rows)
-            readonly property var cols: root.widths(count, width)
+            readonly property real side: root.large ? root.hitMin : 0   // the room of the bar on the right
+            readonly property real natural: grid.height + (contentWidth > width ? root.hitMin : 0)
+            readonly property var cols: root.widths(count, width - side)
             readonly property real full: {
                 var sum = 0
                 for (var i = 0; i < cols.length; i++)
@@ -346,10 +532,12 @@ Column {
             }
             interactive: false
             clip: true
-            contentWidth: full
-            contentHeight: grid.height
-            height: grid.height + (contentWidth > width ? root.hitMin : 0)
+            contentWidth: root.large ? Math.floor(full + side) : full
+            contentHeight: root.large ? natural : grid.height
+            height: root.large ? Math.min(natural, root.largeHeight) : natural
+            Component.onCompleted: if (root.large) root.scroller = box
             T.ScrollBar.horizontal: SideBar { hitMin: root.hitMin }
+            T.ScrollBar.vertical: DownBar { hitMin: root.hitMin; visible: root.large && size < 1; bottomPadding: root.hitMin }
             Column {
                 id: grid
                 Row {
@@ -363,7 +551,7 @@ Column {
                             required property int index
                             width: box.cols[index]
                             text: root.joined(box.head[index])
-                            size: root.tk.type_label_size
+                            size: root.large ? root.tk.type_body_size : root.tk.type_label_size
                             weight: Font.DemiBold
                             tone: root.tk.color_text3
                             caps: true
@@ -390,7 +578,8 @@ Column {
                                     width: box.cols[index]
                                     text: root.joined(line.cells[index])
                                     parts: root.parts(line.cells[index])
-                                    size: root.tk.type_cell_size
+                                    size: root.large ? root.tk.type_topics_title_size : root.tk.type_cell_size
+                                    codeSize: root.large ? root.tk.type_pane_title_size : root.tk.type_code_size
                                     weight: index === 0 && box.count > 1 ? Font.Medium : Font.Normal
                                     tone: index === 0 && box.count > 1 ? root.tk.color_text1 : root.tk.color_text_soft
                                     align: root.alignOf(box.aligns[index])
@@ -633,7 +822,7 @@ Column {
                 return out
             }
             function dotRadius(i, n) { return i === n - 1 ? root.tk.space_10 / 2 : root.tk.space_6 / 2 }
-            FontMetrics { id: metrics; font.pixelSize: root.tk.type_label_size }
+            FontMetrics { id: metrics; font.pixelSize: root.large ? root.tk.type_cell_size : root.tk.type_label_size }
             Text {
                 id: chartTitle
                 objectName: "chartTitle"
@@ -644,7 +833,7 @@ Column {
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
                 color: (root.tk.color_secondary || root.tk.color_text2)
-                font.pixelSize: (root.tk.type_button_size || root.tk.type_label_size)
+                font.pixelSize: root.large ? root.tk.type_h3_size : (root.tk.type_button_size || root.tk.type_label_size)
                 font.weight: Font.Medium
             }
             Text {
@@ -658,7 +847,7 @@ Column {
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
                 color: (root.tk.color_muted || root.tk.color_text3)
-                font.pixelSize: (root.tk.type_caption_size || root.tk.type_label_size)
+                font.pixelSize: root.large ? root.tk.type_cell_size : (root.tk.type_caption_size || root.tk.type_label_size)
             }
             Row {
                 id: metric
@@ -676,7 +865,7 @@ Column {
                     elide: Text.ElideRight
                     textFormat: Text.PlainText
                     color: root.tk.color_text1
-                    font.pixelSize: (root.tk.type_featured_time_size || root.tk.type_label_size * 2)
+                    font.pixelSize: root.large ? root.tk.type_num_size : (root.tk.type_featured_time_size || root.tk.type_label_size * 2)
                     font.weight: (root.tk.type_featured_time_weight || Font.DemiBold)
                 }
                 Item {
@@ -695,7 +884,7 @@ Column {
                         text: badge.text
                         textFormat: Text.PlainText
                         color: badge.tone
-                        font.pixelSize: (root.tk.type_caption_size || root.tk.type_label_size)
+                        font.pixelSize: root.large ? root.tk.type_cell_size : (root.tk.type_caption_size || root.tk.type_label_size)
                     }
                 }
             }
@@ -726,7 +915,7 @@ Column {
                             elide: Text.ElideRight
                             textFormat: Text.PlainText
                             color: root.tk.color_text2
-                            font.pixelSize: root.tk.type_label_size
+                            font.pixelSize: root.large ? root.tk.type_cell_size : root.tk.type_label_size
                         }
                     }
                 }
@@ -738,8 +927,10 @@ Column {
                 y: legend.visible ? legend.y + legend.height + root.tk.space_12
                                   : metric.visible ? metric.y + metric.height + root.tk.space_12 : chartTitle.y + chartTitle.height + root.tk.space_12
                 width: Math.max(1, chart.width - x - root.tk.space_16)
-                height: root.tk.size_col_part
+                height: root.large ? Math.max(root.tk.size_control_min, root.largeHeight - y - root.tk.space_6 - axis.height - root.tk.space_14)
+                    : root.tk.size_col_part
                 onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
                 function yOf(v) { return chart.yAt(v / chart.grid[2]) }
                 function trace(ctx, pts, c) {
                     ctx.beginPath()
@@ -837,7 +1028,7 @@ Column {
                         elide: Text.ElideLeft
                         textFormat: Text.PlainText
                         color: root.tk.color_text3
-                        font.pixelSize: root.tk.type_label_size
+                        font.pixelSize: root.large ? root.tk.type_cell_size : root.tk.type_label_size
                     }
                 }
             }
@@ -861,7 +1052,7 @@ Column {
                         elide: Text.ElideRight
                         textFormat: Text.PlainText
                         color: root.tk.color_text3
-                        font.pixelSize: root.tk.type_label_size
+                        font.pixelSize: root.large ? root.tk.type_cell_size : root.tk.type_label_size
                     }
                 }
             }

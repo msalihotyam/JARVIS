@@ -10,6 +10,7 @@ from jarvis.face import port, view
 from tests import test_face_reading_qml as reading
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 from tests.qml_contract import check_file
+from tests.test_chart_fence import body, fence
 from tests.test_face_reading_qml import QML, Face, jarvis, para, pump, salih
 from tests.test_face_view import Clock, row, vm
 
@@ -64,6 +65,101 @@ class CopyBlockViewTests(unittest.TestCase):
         each(self, [n for n in HOSTILE_NUMBERS if not (type(n) is int and 0 <= n < 3)],
              lambda value: self.refused("1", value))
         self.assertEqual(self.service.touched, [])
+
+
+TABLE_MD = "| Ad | Değer |\n| --- | --- |\n| bir | 1 |\n| iki | **2** |"
+
+
+class CopyTableTests(unittest.TestCase):
+    """BLOCKVIEW1: FaceView.copyTable and shownBlock, both from the shown rows' own cache."""
+
+    def setUp(self):
+        text = f"Önce.\n\n{TABLE_MD}\n\n```py\n{CODE}\n```\n\n" + fence(body())
+        self.service = Spy(port.FakeService(views=(vm(row(1, text=text), row(2, "Salih", "merhaba")),)))
+        self.face = view.FaceView(self.service, Clock())
+        self.service.touched.clear()
+        self.blocks = self.face.rows.rows[0]["blocks"]
+        self.copied = []
+        self.face.copyRequested.connect(self.copied.append)
+
+    def refused(self, entry_id, index):
+        self.assertIs(self.face.copyTable(entry_id, index), False)
+        self.assertIsInstance(self.face.copy_table(entry_id, index), port.Refusal)
+        self.assertEqual({}, self.face.shownBlock(entry_id, index))
+        self.assertEqual([], self.copied)
+
+    def test_the_shown_table_leaves_with_tabs_and_its_head_first(self):
+        self.assertEqual(["p", "table", "code", "chart"], [b["t"] for b in self.blocks])
+        self.assertIs(self.face.copyTable("1", 1), True)
+        self.assertEqual(["Ad\tDeğer\nbir\t1\niki\t2"], self.copied)
+        self.assertEqual([], self.service.touched)          # nothing goes to the service or its gate
+
+    def test_chart_copy_gives_labels_and_series(self):
+        self.assertIs(self.face.copyTable("1", 3), True)
+        self.assertEqual(["\t2026\nOca\t3\nŞub\t4,5"], self.copied)
+        chart = {"t": "chart", "labels": ["a", "=b"],
+                 "series": [{"name": "x", "values": [-1.50, 1e21]}, {"name": "@y", "values": [100, 1e-7]}]}
+        self.blocks[3] = chart
+        self.assertEqual("\tx\t'@y\na\t-1,5\t100\n'=b\t1" + "0" * 21 + "\t0,0000001", self.face.copy_table("1", 3))
+        self.blocks[3] = dict(chart, series=[{"name": "x", "values": [1]}])     # fewer numbers than labels
+        self.assertEqual(port.Refusal("internal"), self.face.copy_table("1", 3))
+
+    def test_neg_copy_refuses_foreign_ids_and_other_blocks(self):
+        for entry_id, index, reason in (("1", 0, "not_table"), ("1", 2, "not_table"), ("2", 0, "not_table"),
+                                        ("9", 1, "unknown_entry"), ("1", 4, "unknown_entry"),
+                                        ("1", -1, "unknown_entry"), (view.EARLIER_ID, 0, "not_table"),
+                                        (None, 1, "bad_entry"), ("1", True, "bad_entry"), ("1", "1", "bad_entry")):
+            with self.subTest(entry_id=entry_id, index=index):
+                self.assertEqual(port.Refusal(reason), self.face.copy_table(entry_id, index))
+                self.refused(entry_id, index)
+        self.face._cache[view.EARLIER_ID] = self.face._cache["1"]       # even if such a row were ever cached
+        self.refused(view.EARLIER_ID, 1)
+        self.refused(view.EARLIER_ID, 3)
+        each(self, HOSTILE_TEXT, lambda value: self.refused(value, 1))
+        each(self, (None, 1, b"1", ["1"]), lambda value: self.refused(value, 1))
+        each(self, (None, True, "1", 1.0, 10**30), lambda value: self.refused("1", value))
+        each(self, [n for n in HOSTILE_NUMBERS if not (type(n) is int and n in (1, 3))],
+             lambda value: self.refused("1", value))
+        self.blocks[1] = {"t": "table", "head": [], "rows": []}
+        self.assertEqual(port.Refusal("empty_table"), self.face.copy_table("1", 1))
+        self.blocks[1] = {"t": "table", "head": [[{"s": " "}]], "rows": []}     # only blanks: nothing to paste
+        self.assertIs(self.face.copyTable("1", 1), False)
+        self.assertEqual([], self.copied)
+
+    def cell(self, text):
+        self.blocks[1] = {"t": "table", "head": [[{"s": "h"}], [{"s": "n"}]], "rows": [[[{"s": text}], [{"s": "son"}]]]}
+        head, *lines = self.face.copy_table("1", 1).split("\n")
+        self.assertEqual(("h\tn", 1), (head, len(lines)))
+        first, *rest = lines[0].split("\t")
+        self.assertEqual(["son"], rest)
+        return first
+
+    def test_neg_a_formula_cell_is_guarded_in_the_copy(self):
+        for text in ("=1+1", "+cmd", "-2+3", "@SUM(A1)", " =1+1", "x\t=1+1", "x\n=1+1"):
+            with self.subTest(text=text):
+                guarded = view._csv_safe(text)
+                self.assertNotEqual(text, guarded)
+                self.assertEqual(" ".join(guarded.replace("\t", " ").splitlines()), self.cell(text))
+        self.assertEqual("-5,2", self.cell("-5,2"))                             # a number stays a number
+
+    def test_neg_no_cell_ends_early_or_swallows_the_next(self):
+        self.assertEqual("a b", self.cell("a\tb"))
+        for end in ("\n", "\r\n", "\r", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"):
+            with self.subTest(end=end):
+                self.assertEqual("a b", self.cell(f"a{end}b"))
+        self.assertEqual('"""a"" b"', self.cell('"a" b'))
+        self.assertEqual('a "b"', self.cell('a "b"'))
+        each(self, HOSTILE_TEXT, self.cell)
+
+    def test_a_ragged_row_keeps_its_own_cells(self):
+        self.blocks[1] = {"t": "table", "head": [[{"s": "h"}]], "rows": [[], [[{"s": "a"}], [{"s": "b"}]]]}
+        self.assertEqual("h\n\na\tb", self.face.copy_table("1", 1))
+
+    def test_the_large_view_reads_only_a_shown_table_or_chart(self):
+        self.assertEqual((self.blocks[1], self.blocks[3]), (self.face.shownBlock("1", 1), self.face.shownBlock("1", 3)))
+        self.assertEqual({}, self.face.shownBlock("1", 0))
+        self.blocks[1] = None                                                   # a broken cache shows nothing
+        self.assertEqual({}, self.face.shownBlock("1", 1))
 
 
 class CopyFace(Face):
