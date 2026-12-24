@@ -193,6 +193,10 @@ def _pin(core, request):
         active = core._clarify_active(request["conversation_id"], request["boot_id"])
     finally:
         memory.work_events = read
+    # The run is read before its events. A cancel or pause between the two is already in the version, so
+    # a save from the older run would undo it: go on only when the run still is what was read first.
+    if active is not None and memory.latest_work_run(active[0].run_id) != active[0]:
+        raise RuntimeError("the run moved while it was read")
     held = {"active": active, "version": None if active is None else seqs[active[0].run_id]}
 
     def append_run(run, *, event_kind=None, event_payload=None, prior=None):
