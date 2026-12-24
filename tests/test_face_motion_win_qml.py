@@ -237,6 +237,68 @@ class MorphTests(_Window):
         self.win.snapCard()                                                    # unseen: at once
         self.assertEqual([], self.running())
 
+    def test_card_drop_moves_on_the_running_clock(self):
+        """Nothing here sets p: the wait is for a middle value that the clock drew, not for a time."""
+        self.rest("reader")
+        x, y, *size = self.rect("reader")
+        self.win.setPosition(x - 200, y)
+        seen = []
+
+        def note():
+            if self.running():
+                seen.append((self.get("p"), shell2.geo(self.win)))
+        self.win.pChanged.connect(note)
+        self.motion(3 * WAIT_MS)                               # longer than the wait: it cannot end unseen
+        self.win.snapCard()
+
+        def middle():
+            return [(p, at) for p, at in seen if 0 < p < 1 and x - 200 < at[0] < x]
+        self.assertTrue(wait_until(middle, WAIT_MS), seen)
+        self.win.pChanged.disconnect(note)
+        for _p, at in middle():
+            self.assertEqual((y, *size), at[1:])
+        self.motion(SHORT)
+        self.win.setProperty("reducedMotion", True)
+        self.ends("reader")
+
+    def test_neg_a_half_pixel_never_makes_the_window_wider(self):
+        """The far edge stays on the screen's last pixel all the way; past it lies a screen of another scale."""
+        keys = ("x", "y", "width", "height")
+        rects = self.win.property("rects")
+        rects = rects.toVariant() if hasattr(rects, "toVariant") else rects
+        for name, a, b in (("x", (585, 100, 1335, 700), (600, 100, 1320, 700)),        # half way 592.5 and 1327.5
+                           ("y", (100, 85, 700, 955), (100, 100, 700, 940)),           # half way 92.5 and 947.5
+                           ("x end between pixels", (585, 100, 1335, 700), (600.4, 100, 1320, 700)),
+                           ("y end between pixels", (100, 85, 700, 955), (100, 100.4, 700, 940))):
+            with self.subTest(name=name):
+                self.rest("reader")
+                past = (1920, 0, 500, 1040) if name[0] == "x" else (0, 1040, 1920, 500)
+                self.win.setProperty("displays", [
+                    dict(zip(("virtualX", "virtualY", "width", "height", "devicePixelRatio"), d))
+                    for d in ((0, 0, 1920, 1040, 1), (*past, 1.5))])
+                self.win.setProperty("freed", True)                            # the size lock, as in put()
+                self.win.setProperty("rects", {**rects, "reader": dict(zip(keys, b))})
+                self.win.setGeometry(*a)
+                self.assertEqual(a, shell2.geo(self.win))
+                self.motion(SLOW)
+                self.win.snapCard()
+                self.assertTrue(self.get("animating"))                         # the way never enters the other screen
+                for tenth in range(1, 10):
+                    self.win.setProperty("p", tenth / 10)
+                    x, y, wide, high = shell2.geo(self.win)
+                    far = (x + wide, y + high)
+                    self.assertEqual((1920, 800) if name[0] == "x" else (800, 1040), far, tenth)
+                self.win.setProperty("reducedMotion", True)
+                self.win.setProperty("rects", {**rects, "reader": dict(zip(keys, b)), "full": dict(zip(keys, b))})
+                self.motion(SLOW, "surface")
+                self.win.go("full")                                            # the box of the way is tested alike
+                self.assertTrue(self.get("animating"))
+                self.win.setProperty("reducedMotion", True)
+                self.win.go("reader")
+                self.win.setProperty("rects", rects)
+                self.win.snap()
+                self.ends("reader")
+
     def test_two_native_rects_per_change_not_one_per_frame(self):
         for start, end in SIX:
             with self.subTest(start=start, end=end):
