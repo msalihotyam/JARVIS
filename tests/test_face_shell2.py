@@ -450,7 +450,7 @@ class ShellTests(unittest.TestCase):
 SHELL_QML = ("FaceWindow.qml", "Header.qml", "RingWindow.qml", "ServiceOff.qml")
 NAMES = {"faceWindow", "panel", "railSlot", "paneSlot", "copyNotice", "footer", "ringView",
          "ringArea", "ringMenu", "quitItem", "header", "headerMark", "focusLabel", "statusDot",
-         "statusWord", "sampleTag", "fullButton", "shrinkButton", "closeButton", "cardDrag","exportDialog", "attachFileDialog",
+         "statusWord", "sampleTag", "warmChip", "fullButton", "shrinkButton", "closeButton", "cardDrag","exportDialog", "attachFileDialog",
          "serviceOff", "serviceOffText", "serviceStart", "ctlPopup", "ctlQuestion",
          "ctlBusy", "ctlYes", "ctlNo"}
 

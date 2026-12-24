@@ -875,5 +875,41 @@ class JobDetailWireTests(WireCase):
         self.assertEqual(tuple(full), pane_view(jobs=JOBS, job_detail=full).job_detail)
 
 
+class WarmWireTests(WireCase):
+    """E1SHOW1: warm on the wire; absent without a source, a bad value refuses the view both ways."""
+
+    WARM = {"on": True, "minutes": 12}
+
+    def test_neg_bad_warm_field_is_refused(self) -> None:
+        view = pane_view(warm=self.WARM)
+        data = json.loads(wire.encode_view("b", 1, view))
+        fields = dict(zip(port.ViewModel.__slots__, view._key()))
+        bad = (0, "x", [], {}, {"on": True}, {"on": 1, "minutes": 5}, {"on": True, "minutes": "5"},
+               {"on": True, "minutes": 31}, {"on": False, "minutes": 5}, {**self.WARM, "session": "s-1"})
+        for value in (None, *bad):  # null is no way to say "no source"
+            with self.subTest(decode=repr(value)):
+                self.assertReason("view", wire.decode_view,
+                                  json.dumps({**data, "view": {**data["view"], "warm": value}}).encode())
+        for value in bad:
+            with self.subTest(encode=repr(value)):
+                self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, "warm": value}))
+        class Odd(dict):
+            """Same bytes and equal to WARM after the round trip, so only the exact type check can refuse it."""
+        self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, "warm": Odd(self.WARM)}))
+
+    def test_neg_missing_warm_field_shows_no_chip(self) -> None:
+        out = wire.encode_view("b", 1, VIEW)
+        self.assertNotIn("warm", json.loads(out)["view"])  # old bytes, so an old window still reads them
+        self.assertIsNone(wire.decode_view(out)[2].warm)
+
+    def test_warm_round_trips(self) -> None:
+        for warm in (self.WARM, {"on": True, "minutes": 0}, {"on": False, "minutes": 0}):
+            with self.subTest(warm=warm):
+                view = pane_view(warm=warm)
+                out = wire.encode_view("b", 1, view)
+                self.assertEqual(warm, json.loads(out)["view"]["warm"])
+                self.assertEqual(("b", 1, view), wire.decode_view(out))
+
+
 if __name__ == "__main__":
     unittest.main()

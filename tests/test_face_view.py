@@ -2269,5 +2269,100 @@ class FirstStampTest(unittest.TestCase):
         self.assertEqual([d["name"] for _, d in r.shared.sent], ["send_text", "speak_request"])
 
 
+class WarmChipTest(unittest.TestCase):
+    """E1SHOW1: face.warm and the header chip that reads it."""
+
+    setUp = own_views
+
+    def made(self, warm=None, link="ok"):
+        return port.present([], {"ring": "idle"}, "Proje", "yazili", "small", link, warm=warm)
+
+    def face(self, *views):
+        return view.FaceView(Script(*[lambda v=v: v for v in views]), lambda: T0)
+
+    def chip(self, face, width=900):
+        """(visible, text, right edge, room of the row) of the chip in a real Header.qml, loaded without a warning."""
+        from PySide6.QtQuick import QQuickView
+        v, warnings = QQuickView(), []
+        v.engine().warnings.connect(lambda found: warnings.extend(w.toString() for w in found))
+        v.rootContext().setContextProperty("face", face)
+        v.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+        v.resize(width, 56)
+        v.setSource(QUrl.fromLocalFile(str(Path(view.__file__).parent / "qml" / "Header.qml")))
+        v.show()
+        APP.processEvents()
+        try:
+            self.assertEqual(v.status(), QQuickView.Status.Ready, warnings)
+            root = v.rootObject()
+            item, word = root.findChild(QObject, "warmChip"), root.findChild(QObject, "statusWord")
+            self.assertEqual(warnings, [])
+            return (item.property("visible"), item.property("text"), item.property("x") + item.property("width"),
+                    word.property("x") + root.property("rowRoom"))
+        finally:
+            v.close()
+            v.deleteLater()
+
+    def test_neg_missing_warm_field_shows_no_chip(self):
+        for face in (self.face(self.made()), self.face(vm()), FallbackFace()):
+            self.assertEqual(self.chip(face)[:2], (False, ""))
+        self.assertEqual(self.face(self.made()).warm, {})
+        face = self.face(self.made({"on": True, "minutes": 5}), self.made())
+        self.assertEqual(face.warm, {"on": True, "minutes": 5})
+        face.refresh()  # the source went away: the old minutes go too
+        self.assertEqual(face.warm, {})
+
+    def test_neg_bad_warm_field_is_refused(self):
+        for bad in (5, "x", [], {}, {"on": True}, {"on": 1, "minutes": 5}, {"on": True, "minutes": 31}):
+            with self.subTest(bad=bad):
+                broken = self.made({"on": True, "minutes": 4})
+                object.__setattr__(broken, "warm", bad)
+                face = self.face(self.made({"on": True, "minutes": 5}), broken)
+                self.assertEqual(face.warm, {"on": True, "minutes": 5})
+                face.refresh()
+                self.assertEqual(face.warm, {})
+
+    def test_neg_chip_has_no_session_id(self):
+        broken = self.made({"on": True, "minutes": 5})
+        object.__setattr__(broken, "warm", {"on": True, "minutes": 5, "session": "s-1"})
+        self.assertEqual(self.chip(self.face(broken))[:2], (False, ""))
+        self.assertEqual(set(self.face(self.made({"on": True, "minutes": 5})).warm), {"on", "minutes"})
+
+    def test_neg_lost_link_shows_no_stale_minutes(self):
+        def gone():
+            raise OSError("down")
+        good = self.made({"on": True, "minutes": 5})
+        face = view.FaceView(Script(lambda: good, gone), lambda: T0)
+        self.assertEqual(face.warm["minutes"], 5)
+        face.refresh()
+        self.assertNotEqual(face.link, "ok")
+        self.assertEqual(face.warm, {})
+        self.assertEqual(self.face(self.made({"on": True, "minutes": 5}, link="unreachable")).warm, {})
+
+    def test_warm_chip_shows_minutes(self):
+        for warm, text in (({"on": True, "minutes": 12}, "Sıcak · 12 dk"), ({"on": True, "minutes": 0}, "Sıcak · 0 dk"),
+                           ({"on": False, "minutes": 0}, "Soğuk")):
+            with self.subTest(warm=warm):
+                self.assertEqual(self.chip(self.face(self.made(warm)))[:2], (True, text))  # the local window
+                sent = wire.decode_view(wire.encode_view("b", 1, self.made(warm)))[2]
+                self.assertEqual(self.chip(self.face(sent))[:2], (True, text))             # the remote window
+
+    def test_chip_stays_inside_a_narrow_header(self):
+        for width in (900, 420, 360):
+            with self.subTest(width=width):
+                _, _, right, room = self.chip(self.face(self.made({"on": True, "minutes": 12})), width)
+                self.assertLessEqual(right, room + 0.5)
+
+    def test_signal_comes_only_on_a_change_and_a_reader_holds_a_copy(self):
+        warm = {"on": True, "minutes": 5}
+        face, seen = self.face(self.made(warm), self.made(warm), self.made({"on": True, "minutes": 4})), []
+        face.warmChanged.connect(lambda: seen.append(1))
+        face.warm["minutes"] = 9
+        self.assertEqual(face.warm, warm)
+        face.refresh()
+        self.assertEqual(seen, [])
+        face.refresh()
+        self.assertEqual((seen, face.warm["minutes"]), ([1], 4))
+
+
 if __name__ == "__main__":
     unittest.main()

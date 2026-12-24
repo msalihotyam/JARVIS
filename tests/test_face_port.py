@@ -1080,5 +1080,39 @@ class JobDetailTests(unittest.TestCase):
             self.assertEqual(((), 0), self.got(empty))
 
 
+WARM = {"on": True, "minutes": 12}
+
+
+class WarmTests(unittest.TestCase):
+    """E1SHOW1: the warm field goes through present() only in its exact, closed shape."""
+
+    def shown(self, **more):
+        return port.present([entry()], STATUS, "Proje", "yazili", "small", "ok", **more)
+
+    def test_neg_bad_warm_field_is_refused(self) -> None:
+        bad = (0, 1, True, "x", [], (), {}, {"on": True}, {"minutes": 5}, {**WARM, "extra": 1}, {**WARM, "on": 1},
+               {**WARM, "on": None}, {**WARM, "minutes": True}, {**WARM, "minutes": 5.0}, {**WARM, "minutes": "5"},
+               {**WARM, "minutes": None}, {**WARM, "minutes": -1}, {**WARM, "minutes": 31}, {"on": False, "minutes": 1},
+               swap_key(WARM, "on"), type("Sub", (dict,), {})(WARM), {**WARM, "minutes": type("N", (int,), {})(5)})
+        for value in bad:
+            with self.subTest(value=repr(value)[:60]):
+                self.assertIs(port.is_canonical_warm(value), False)
+                self.assertEqual(port.Refusal("warm"), self.shown(warm=value))
+
+    def test_neg_chip_has_no_session_id(self) -> None:
+        for key in ("session", "chat", "session_id"):
+            with self.subTest(key=key):
+                self.assertEqual(port.Refusal("warm"), self.shown(warm={**WARM, key: "s-1"}))
+        self.assertEqual({"on", "minutes"}, set(self.shown(warm=WARM).warm))
+
+    def test_warm_is_a_copy_and_absent_by_default(self) -> None:
+        self.assertIsNone(self.shown().warm)
+        for good in (WARM, {"on": True, "minutes": 0}, {"on": True, "minutes": 30}, {"on": False, "minutes": 0}):
+            mine = dict(good)
+            seen = self.shown(warm=mine).warm
+            mine["minutes"] = 7
+            self.assertEqual(good, seen)
+
+
 if __name__ == "__main__":
     unittest.main()

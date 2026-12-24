@@ -310,6 +310,14 @@ def _detail_map(vm):
     return {row["id"]: {key: row[key] for key in ("step", "next", "blocked", "preview")} for row in rows}
 
 
+def _warm_map(vm, link):
+    """E1SHOW1: {on, minutes} for the header chip; {} (no chip) without a source, a good value or a live link."""
+    warm = getattr(vm, "warm", None)
+    if link != "ok" or warm is None or not port.is_canonical_warm(warm):  # minutes of a lost link are stale
+        return {}
+    return dict(warm)
+
+
 class FaceView(QObject):
     """The context object `face`. Every public method returns; failures land in last_refusal."""
 
@@ -353,6 +361,7 @@ class FaceView(QObject):
     shotBusyChanged = Signal()
     jobsChanged = Signal()  # FACEJOBS1
     jobDetailChanged = Signal()  # AC3UI1
+    warmChanged = Signal()  # E1SHOW1
     speechChanged = Signal()  # FACESPEAKBIND1A2
     speakingChanged = Signal()
     outputAvailableChanged = Signal()  # CHATFILEUI1
@@ -378,6 +387,7 @@ class FaceView(QObject):
         self._pane, self._board, self._remaining, self._topics = {"tab": "kalanlar"}, {}, {}, {}
         self._jobs = {}  # FACEJOBS1: JOBVIEW1 output; {} draws no job section
         self._job_detail = {}  # AC3UI1: job id -> what its row shows; {} draws every row as before
+        self._warm = {}  # E1SHOW1: {} draws no chip
         self._proposals, self._remaining_notice = [], ""  # REMAININGADD1Q: [] draws no strip, "" no notice
         self.unavailable = {"topicOpen": 0, "recap": 0}  # flag-off slot calls: counted, no Refusal
         self._flags = {"topic_switch": False, "recap": False}  # the last good ViewModel's two flags
@@ -613,6 +623,7 @@ class FaceView(QObject):
                     ("_topics", self.topicsChanged, topics_view.to_face(getattr(vm, "topics", None), now)),
                     ("_jobs", self.jobsChanged, dict(getattr(vm, "jobs", None) or {})),
                     ("_job_detail", self.jobDetailChanged, _detail_map(vm)),
+                    ("_warm", self.warmChanged, _warm_map(vm, self._link)),
                     ("_proposals", self.proposalsChanged, remaining.proposals_view(getattr(vm, "proposals", None))),
                     ("_conveyor", self.conveyorChanged,
                      board_view.controls(getattr(vm, "board", None), now if wall is None else wall,
@@ -1982,6 +1993,7 @@ class FaceView(QObject):
     jobs = Property("QVariantMap", lambda self: dict(self._jobs), notify=jobsChanged)  # FACEJOBS1
     jobDetail = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._job_detail.items()},
                          notify=jobDetailChanged)  # AC3UI1
+    warm = Property("QVariantMap", lambda self: dict(self._warm), notify=warmChanged)  # E1SHOW1: {on, minutes} or {}
     proposals = Property("QVariantList", lambda self: [dict(p) for p in self._proposals],
                          notify=proposalsChanged)  # REMAININGADD1Q
     remainingNotice = Property(str, lambda self: self._remaining_notice, notify=remainingNoticeChanged)  # REMAININGADD1Q

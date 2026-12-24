@@ -60,7 +60,11 @@ Item {
         - (railButtonVisible ? railButton.width + gap : 0)
         - (full ? 0 : t.size_mark + gap) - gap - dotSize - gap
         - gap - buttons.width - gap)
-    readonly property real textRoom: Math.max(0, rowRoom - (sample ? gap + tag.width : 0))
+    // E1SHOW1: "" (no chip) unless the service said warm or cold
+    readonly property string warmText: !face.warm || typeof face.warm.on !== "boolean" ? ""
+        : face.warm.on ? "Sıcak · " + face.warm.minutes + " dk" : "Soğuk"
+    readonly property real sampleRoom: Math.max(0, rowRoom - (sample ? gap + tag.width : 0))
+    readonly property real textRoom: Math.max(0, sampleRoom - (warmText !== "" ? gap + warmChip.width : 0))
     readonly property real labelRoom: Math.max(0, textRoom - wordText.implicitWidth)
     implicitHeight: headHeight
     height: headHeight
@@ -212,6 +216,19 @@ Item {
             elide: Text.ElideRight
             anchors.verticalCenter: parent.verticalCenter
             text: "örnek veri"
+            textFormat: Text.PlainText
+            color: head.t.color_text3
+            font.family: Theme.sans
+            font.pixelSize: head.t.type_small_size
+        }
+        Text {
+            id: warmChip
+            objectName: "warmChip"
+            visible: head.warmText !== ""
+            width: Math.min(implicitWidth, Math.max(0, head.sampleRoom - head.gap) / 2)
+            elide: Text.ElideRight
+            anchors.verticalCenter: parent.verticalCenter
+            text: head.warmText
             textFormat: Text.PlainText
             color: head.t.color_text3
             font.family: Theme.sans

@@ -317,6 +317,7 @@ class ViewModel(_Record):
         "remaining_ids",
         "dictation_available",
         "job_detail",
+        "warm",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -333,6 +334,7 @@ class ViewModel(_Record):
         "remaining_ids": (),  # REMAININGADD1Q: item ids parallel to remaining["rows"], () = none (old service)
         "dictation_available": True,  # DICTAVAIL1: False only when the service has no STT engine; shared
         "job_detail": (),  # AC3PORT1: progress rows for ids in jobs, () = none; shared
+        "warm": None,  # E1SHOW1: {"on", "minutes"} of the warm brain, None = no source, no chip; shared
     }
 
     def __init__(self, *args, **kwargs):
@@ -493,11 +495,14 @@ def _pane(name, value, normalize, canonical):
 
 def present(entries, status, focus, mode, window, link="unknown", transcripts=(),
             board=None, remaining=None, topics=None, topic_switch=False, recap=False, jobs=None,
-            speech_available=False, proposals=None, waiting=0, job_detail=()):
+            speech_available=False, proposals=None, waiting=0, job_detail=(),
+            warm=None):
     """View model of the window's last N entries, or a Refusal. Never raises."""
     try:
         if not is_waiting(waiting):
             return Refusal("waiting")
+        if not is_canonical_warm(warm):
+            return Refusal("warm")
         if not (type(entries) is list or type(entries) is tuple):  # identity: `in` uses a metaclass __eq__
             return Refusal("entries must be a list")
         if not _plain(status) or not _known(status.get("ring"), RING_STATES):
@@ -537,6 +542,7 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
             rows, status["ring"], clean(focus, MAX_LABEL_CHARS, newlines=False), mode, window,
             open_cards, link, _transcripts(transcripts), *panes, **flags, jobs=jobs, proposals=tuple(pane_values.proposals(proposals)), remaining_ids=row_ids,
             waiting=waiting, job_detail=_job_detail(job_detail, jobs),
+            warm=None if warm is None else dict(warm),
         )
     except Exception:
         return Refusal("view model could not be built")
@@ -548,6 +554,23 @@ WAITING_MAX = 3  # TURNQUEUE1R: the local service's QUEUE_DEPTH
 def is_waiting(value):
     """True for a plain int 0..WAITING_MAX (bool is not int)."""
     return type(value) is int and 0 <= value <= WAITING_MAX
+
+
+WARM_MINUTES_MAX = 30  # E1SHOW1: a warm process is closed after thirty minutes at the latest
+
+
+def is_canonical_warm(value) -> bool:
+    """E1SHOW1: None (no source) or exactly {"on": bool, "minutes": int 0..WARM_MINUTES_MAX}; cold has 0 minutes.
+
+    The keys are closed, so no session or chat id can ride along. Never raises."""
+    if value is None:
+        return True
+    if not _plain(value) or set(value) != {"on", "minutes"}:
+        return False
+    on, minutes = value["on"], value["minutes"]
+    if type(on) is not bool or type(minutes) is not int:
+        return False
+    return 0 <= minutes <= (WARM_MINUTES_MAX if on else 0)
 
 
 def _phone_entry(entry_id, view):
