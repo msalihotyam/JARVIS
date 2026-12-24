@@ -3,9 +3,11 @@
 ``production_config`` picks the CLI, model and brain root; ``build_port`` wires the
 brain session command builder into the runner + argv builder pair BrainPort expects.
 Building starts nothing: no process, no file, no directory, no CLI lookup. Only an
-ask() runs the CLI, once per call, with its own record file under
-``<service root>/talk/state/brain_records``. Every session is fresh and leaves no chat record on disk, unless
-the injected warm getter says True for that turn (E1RUNTIME1; nothing injects one yet).
+ask() runs the CLI, once, each run with its own record file under
+``<service root>/talk/state/brain_records``. The one exception is a resume that ends
+without a reply (no timeout, cancel or CLI limit): BrainPort runs that ask a second
+time, as a fresh session. Every session is fresh and leaves no chat record on disk,
+unless the injected warm getter says True for that turn (E1RUNTIME1; nothing injects one yet).
 Stderr is never read back. The bounded stdout is
 handed back in memory only (BrainPort Reply.cli_json); it is never written or logged.
 Around each ask() brain_turn_manifest writes the turn's image manifest and empties it after (BRAINVIEWSRV1).
@@ -141,13 +143,12 @@ def _is_warm(warm):
         return False
 
 
-def adapter(config, service_root, attachments=None, out_root=None, choice=None, warm=None, fast=None):
+def adapter(config, service_root, attachments=None, out_root=None, choice=None, warm=None):
     """(runner, argv_for, env) for BrainPort, or a brain_session.Refused. env is the one scrubbed mapping both
     sides share. attachments: the injected source with for_entry(entry_id), or None (no images). choice: a
     getter read on each argv_for, returning (alias, effort) or None (BRAINPICK1).
-    warm, fast (E1RUNTIME1): getters read once on each argv_for. warm() True: the CLI keeps the session and
-    resumes the id BrainPort hands over. fast(): this turn's (alias, effort), or None for a normal turn; a fast
-    turn never resumes and keeps nothing, and the session BrainPort holds stays open for the next normal turn."""
+    warm (E1RUNTIME1): a getter read once on each argv_for; True: the CLI keeps the session and resumes the id
+    BrainPort hands over."""
     refused = _refusal(config, service_root)
     if refused is not None:
         return refused
@@ -170,18 +171,14 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
         view = ("--turn", turns[0], "--att-root", turns[1]) if images else ()
         args = ("-I", "-c", SERVE_CODE, "--root", str(config.root), "--home", str(service_root),
                 "--record", str(record), *view, *_out_args(out_root, config.root, service_root))
-        normal, is_warm = _picked(config, choice), _is_warm(warm)
-        turn = _picked(normal, fast)  # the same object when there is no fast pick
-        is_open = is_warm and turn is normal  # the one kind of turn whose session the CLI may keep
-        turn = turn._replace(tool_server_args=args, resumable=is_open)
+        is_open = _is_warm(warm)  # only a warm turn's session may be kept by the CLI
+        turn = _picked(config, choice)._replace(tool_server_args=args, resumable=is_open)
         resumes = is_open and session_id is not None
         command = brain_session.resume(turn, session_id) if resumes else brain_session.build(turn)
         if type(command) is not brain_session.BrainCommand:
             brain_turn_manifest.clear(service_root, quiet=not images)
             raise ValueError("brain command refused: " + str(getattr(command, "code", "unknown")))
-        # held: the id a fast turn hands back untouched, so BrainPort does not lose the open session
-        held = session_id if is_warm and not is_open else None
-        built.append((command, record, entry, images, (is_open, resumes, held)))
+        built.append((command, record, entry, images, (is_open, resumes)))
         argv_for.resumes = resumes
         env.clear()
         env.update(command.env)
@@ -258,7 +255,7 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
         payload = _last_result(out, command.max_output_bytes) if done else None
         rc = proc.returncode if done and type(proc.returncode) is int else -1
         diag = (rc, *_diag(payload))
-        is_open, resumed, held = session
+        is_open, resumed = session
         brain_usage.save(service_root, _usage(payload), len(stdin.decode("utf-8")), text is not None,
                          timings=_timings(out if done else None, arrivals, t0, spawned, ended,
                                           command.max_output_bytes),
@@ -276,7 +273,7 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
                 raise brain_port.LimitStop(LIMITS[diag[1]])
             return _FAILED
         needs_you, names, reasons = _facts(record, runner.counts)
-        kept = payload.get("session_id") if is_open else held  # BrainPort checks its type and form
+        kept = payload.get("session_id") if is_open else None  # BrainPort checks its type and form
         return (0, text, kept, needs_you, out, names, reasons) if names else (0, text, kept, needs_you, out)
 
     live = {"proc": None, "cancelled": False}  # the running call's process; BrainPort runs one call at a time
@@ -640,9 +637,9 @@ def _baited(hit, raw):
 
 def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None,
                context_limit=CONTEXT_LIMIT_CHARS, attachments=None, out_root=None, bait=brain_honey.prepare,
-               choice=None, warm=None, fast=None):
+               choice=None, warm=None):
     """A BrainPort over the brain CLI, or a brain_session.Refused; nothing runs until ask()."""
-    made = adapter(config, service_root, attachments, out_root, choice, warm, fast)
+    made = adapter(config, service_root, attachments, out_root, choice, warm)
     if type(made) is brain_session.Refused:
         return made
     runner, argv_for, env = made

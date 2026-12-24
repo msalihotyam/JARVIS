@@ -643,8 +643,7 @@ class PickArgvTest(Base):
 
 
 class WarmTest(Base):
-    """E1RUNTIME1: warm off is today's argv, byte for byte; warm on resumes BrainPort's id; a fast turn stays outside."""
-    FAST = ("haiku", "low")
+    """E1RUNTIME1: warm off is today's argv, byte for byte; warm on resumes BrainPort's id."""
 
     def made(self, config=None, **over):
         call_id = SimpleNamespace(hex="0123456789abcdef0123456789abcdef")
@@ -677,7 +676,7 @@ class WarmTest(Base):
         return [None, lambda: False, lambda: None, lambda: 1, lambda: "on", lambda: [True], boom, True, "on"]
 
     def test_neg_warm_off_argv_is_unchanged(self):
-        default = br.adapter  # the call as every caller makes it today: no warm, no fast
+        default = br.adapter  # the call as every caller makes it today: no warm
         with mock.patch.object(br.uuid, "uuid4", return_value=SimpleNamespace(hex="0123456789abcdef0123456789abcdef")):
             today = default(self.config(), str(self.home))[1](None, None)
         self.assertIn("--no-session-persistence", today)
@@ -705,29 +704,6 @@ class WarmTest(Base):
         self.assertIn("--no-session-persistence", argv)
         self.assertNotIn("--resume", argv)
 
-    def test_neg_fast_turn_never_resumes(self):
-        runner, argv_for = self.made(warm=lambda: True, fast=lambda: self.FAST)
-        argv = argv_for("sess-1", None)
-        self.assertNotIn("--resume", argv)
-        self.assertIn("--no-session-persistence", argv)  # the fast turn's own chat is not kept
-        self.assertEqual((argv[argv.index("--model") + 1], argv[argv.index("--effort") + 1]), self.FAST)
-        self.assertIs(argv_for.resumes, False)
-        self.assertEqual(argv, self.argv("sess-1", fast=lambda: self.FAST))  # warm changes nothing on a fast turn
-
-    def test_neg_a_fast_turn_without_warm_keeps_no_id(self):
-        runner, argv_for = self.made(fast=lambda: self.FAST)
-        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
-            self.assertIsNone(runner(argv_for("sess-1", None), PACKET.encode("utf-8"), 5)[2])
-
-    def test_neg_a_failed_fast_turn_is_not_run_twice(self):
-        fast = []
-        port = self.warm_port(warm=lambda: True, fast=lambda: fast[0] if fast else None)
-        self.assertIs(type(port.ask(PACKET)), brain_port.Reply)
-        fast.append(self.FAST)
-        self.outcome = (1, b"")
-        self.assertEqual(port.ask(PACKET).code, "exit")
-        self.assertEqual(self.resumed(), [None, None])  # one run per ask: argv held no id, so nothing to retry
-
     def test_neg_bad_session_id_starts_no_process(self):
         runner, argv_for = self.made(warm=lambda: True)
 
@@ -751,17 +727,10 @@ class WarmTest(Base):
         today.remove("--no-session-persistence")
         self.assertEqual(warm, today)  # tools, permission mode, deny settings, tool server: the same, in order
 
-    def test_neg_an_odd_fast_pick_is_a_normal_warm_turn(self):
-        def boom():
-            raise RuntimeError("boom")
-        normal = self.argv("sess-1", warm=lambda: True)
-        each(self, [None, lambda: None, boom, lambda: "haiku", lambda: ("haiku",), lambda: (5, "low"), "haiku"],
-             lambda fast: self.assertEqual(self.argv("sess-1", warm=lambda: True, fast=fast), normal))
-
-    def test_neg_getters_are_read_once_per_argv(self):
-        warm, fast = mock.Mock(side_effect=[True, False]), mock.Mock(side_effect=[None, self.FAST])
-        self.assertIn("--resume", self.argv("sess-1", warm=warm, fast=fast))
-        self.assertEqual((warm.call_count, fast.call_count), (1, 1))
+    def test_neg_warm_is_read_once_per_argv(self):
+        warm = mock.Mock(side_effect=[True, False])
+        self.assertIn("--resume", self.argv("sess-1", warm=warm))
+        self.assertEqual(warm.call_count, 1)
 
     def test_neg_an_odd_id_from_the_cli_is_not_resumed(self):
         def check(odd):
@@ -785,22 +754,18 @@ class WarmTest(Base):
         self.assertIs(argv_for.resumes, True)
 
     def test_warm_session_through_the_port(self):
-        state = {"warm": True, "fast": None}
-        port = self.warm_port(warm=lambda: state["warm"], fast=lambda: state["fast"])
+        state = {"warm": True}
+        port = self.warm_port(warm=lambda: state["warm"])
 
         def ask():
             self.assertIs(type(port.ask(PACKET)), brain_port.Reply)
         ask()
         ask()
-        state["fast"] = self.FAST
-        ask()
-        state["fast"] = None
-        ask()  # the fast turn did not cost the open session
         state["warm"] = False
         ask()
         state["warm"] = True
         ask()  # warm off dropped the id: a new session starts
-        self.assertEqual(self.resumed(), [None, "sess-1", None, "sess-1", None, None])
+        self.assertEqual(self.resumed(), [None, "sess-1", None, None])
 
     def test_a_failed_resume_runs_fresh_once(self):
         port = self.warm_port(warm=lambda: True)
@@ -811,23 +776,19 @@ class WarmTest(Base):
         self.assertEqual(self.usage(), [False, True, False])
 
     def test_warm_turn_is_recorded_warm(self):
-        state = {"warm": True, "fast": None}
-        port = self.warm_port(warm=lambda: state["warm"], fast=lambda: state["fast"])
+        state = {"warm": True}
+        port = self.warm_port(warm=lambda: state["warm"])
         port.ask(PACKET)  # opens the session: nothing was resumed, so it is a cold turn
         port.ask(PACKET)
-        state["fast"] = self.FAST
+        state["warm"] = False
         port.ask(PACKET)
-        state.update(warm=False, fast=None)
-        port.ask(PACKET)
-        self.assertEqual(self.usage(), [False, True, False, False])
+        self.assertEqual(self.usage(), [False, True, False])
 
-    def test_build_port_forwards_warm_and_fast(self):
-        warm, fast = (lambda: True), (lambda: None)
+    def test_build_port_forwards_warm(self):
+        warm = lambda: True  # noqa: E731
         with mock.patch.object(br, "adapter", wraps=br.adapter) as spy:
-            br.build_port(self.config(), str(self.home), warm=warm, fast=fast)
+            br.build_port(self.config(), str(self.home), warm=warm)
         self.assertIs(spy.call_args.args[5], warm)
-        self.assertIs(spy.call_args.args[6], fast)
-
 
 
 class BuildPortTest(Base):

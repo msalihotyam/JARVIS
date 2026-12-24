@@ -1,4 +1,4 @@
-"""BRAINUSAGE1: one int-only usage line per brain ask, appended to <service root>/talk/state/brain_usage.jsonl.
+"""BRAINUSAGE1: one int-only usage line per brain CLI run, appended to <service root>/talk/state/brain_usage.jsonl.
 
 A line is exactly {"t", "in", "out", "cache_w", "cache_r", "packet_chars", "spawn_ms", "init_ms", "tool_ms",
 "first_out_ms", "total_ms", "ok", "rc", "sub", "turns", "err", "gap_s", "warm"}: epoch seconds, the four token counts of the CLI
@@ -7,11 +7,12 @@ start returned, init event, tool server connected, first assistant event, end), 
 (BRAINDIAG1) why not: the CLI exit code (-1 unknown), the result event's subtype as one of SUBTYPES / "other" /
 "none", its num_turns (0..MAX_TURNS, else -1) and its is_error as "false" / "true" / "other" / "none", then
 (WARMTTL1) gap_s, whole seconds from the previous line's t (that turn's end) to this turn's start (t - total_ms), or
-null when there is no readable previous line, total_ms is unknown or the gap would be negative, and warm, whether a
-keep-warm ask made this turn (false until WARMCMD1). Every brain turn is a fresh CLI session and one face brain
-writes this file, so the previous line is the previous turn of the same conversation. No text, id,
-path, model output or tool name is ever written (K27: the CLI JSON itself never reaches disk; sub and err are only
-these fixed words). A count that is missing or not a non-negative int is -1, never guessed.
+null when there is no readable previous line, total_ms is unknown or the gap would be negative, and warm: the run was
+started with --resume, whatever its end. A resume that ends without a reply is run again fresh, so that ask has two
+lines, true then false; a timeout, a cancel or a CLI limit is not run again. One face brain writes this file, so the
+previous line is this brain's previous run. No text, id, path, model output or tool name is ever written (K27: the
+CLI JSON itself never reaches disk; sub and err are only these fixed words). A count that is
+missing or not a non-negative int is -1, never guessed.
 
 Size cap, rule "tail-keep-1MB-at-2MB": when the file has reached CAP_BYTES before an append, only its newest
 KEEP_BYTES are read (one bounded read, whatever the file size), the torn first line is dropped, and the rest
@@ -70,7 +71,7 @@ def _diag(diag):
 
 
 def line(counts, packet_chars, ok, now, timings=NO_TIMINGS, diag=NO_DIAG, gap_s=None, warm=False):
-    """The JSON line (bytes, newline-terminated) for one ask; every value is an int, a bool, null or a fixed word."""
+    """The JSON line (bytes, newline-terminated) for one CLI run; every value is an int, a bool, null or a fixed word."""
     if not isinstance(counts, tuple) or len(counts) != 4:
         counts = (-1, -1, -1, -1)
     if not isinstance(timings, tuple) or len(timings) != len(TIMING_KEYS):
