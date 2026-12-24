@@ -24,9 +24,13 @@ from jarvis.face import connect, shell, ui_gc, view  # noqa: E402
 APP = QGuiApplication.instance() or QGuiApplication([])
 
 
+KEPT = []   # views a pool worker may still use after a timeout: held until the process ends, collection stays off
+
+
 def own_views(case):
     """Use as `setUp = own_views` where pool workers run beside FaceViews: no automatic collection during the test,
-    and every FaceView is destroyed on the test's own thread (the way tests.test_ui frees its Bridges)."""
+    and every FaceView is destroyed on the test's own thread (the way tests.test_ui frees its Bridges).
+    A pool that is still busy fails the test; its views then go to KEPT."""
     made, real = [], view.FaceView.__init__
 
     def tracked(face, *args, **kwargs):
@@ -34,15 +38,19 @@ def own_views(case):
         made.append(face)
 
     def release():
-        try:
-            case.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
-        finally:   # a busy pool fails the test, but no view is left for its workers once collection is on again
-            for face in made:
-                if shiboken6.isValid(face):
-                    shiboken6.delete(face)
+        if not QThreadPool.globalInstance().waitForDone(5000):
+            KEPT.extend(made)
+            case.fail("the pool is still busy: its views are kept and collection stays off")
+        for face in made:
+            if shiboken6.isValid(face):
+                shiboken6.delete(face)
+
+    def restore():
+        if not KEPT:
+            gc.enable()
 
     if gc.isenabled():
-        case.addCleanup(gc.enable)   # registered first, so it runs last
+        case.addCleanup(restore)   # registered first, so it runs last
         gc.disable()
     case.addCleanup(release)
     patcher = mock.patch.object(view.FaceView, "__init__", tracked)
@@ -81,17 +89,27 @@ def allocate(count=3000):
     return [[] for _ in range(count)]
 
 
+def live_views():
+    """Every FaceView Qt still has, garbage included. By type(), as in ui_gc._timers()."""
+    return [found for found in gc.get_objects() if issubclass(type(found), view.FaceView) and shiboken6.isValid(found)]
+
+
 class CollectorCase(unittest.TestCase):
     def setUp(self):
+        gc.collect()   # what earlier tests dropped goes here, not on a worker
+        self.addCleanup(self.no_new_view_is_left, weakref.WeakSet(live_views()))   # registered first, so it runs last
         self.addCleanup(gc.set_threshold, *gc.get_threshold())
         self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
         self.addCleanup(ui_gc.uninstall)
         gc.enable()
         gc.set_threshold(700, 10, 10)
-        gc.collect()   # what earlier tests dropped goes here, not on a worker
         self.runs = []   # (thread, generation) of every collection
         gc.callbacks.append(self.note)
         self.addCleanup(gc.callbacks.remove, self.note)
+
+    def no_new_view_is_left(self, before):
+        left = len([face for face in live_views() if face not in before])
+        self.assertEqual(left, 0, "a live FaceView is left as garbage: the next collection may run on any thread")
 
     def note(self, phase, info):
         if phase == "start":
@@ -162,16 +180,20 @@ class InstallTests(CollectorCase):
 
     def test_neg_a_view_held_by_a_worker_keeps_collection_off(self):
         ui_gc.install(APP)
-        held, holds, let_go = [view.FaceView(SimpleNamespace(), lambda: 0.0)], threading.Event(), threading.Event()
+        held = [view.FaceView(SimpleNamespace(), lambda: 0.0)]
+        holds, let_go, dropped, end = (threading.Event() for _ in range(4))
         face = weakref.ref(held[0])
 
-        def work(mine):
+        def work():
+            mine = held.pop()   # not an argument: Thread keeps those until work() returns
             holds.set()
             let_go.wait()
             del mine
             allocate()   # enough for an automatic collection, were it on
+            dropped.set()
+            end.wait()
 
-        thread = threading.Thread(target=work, args=(held.pop(),))
+        thread = threading.Thread(target=work)
         thread.start()
         try:
             holds.wait()
@@ -180,16 +202,20 @@ class InstallTests(CollectorCase):
             self.assertFalse(gc.isenabled())
             self.assertIsNone(ui_gc._installed)
             self.runs.clear()
+            let_go.set()
+            dropped.wait()
+            self.assertEqual(self.runs, [], "no collection on the worker")
+            gc.collect()   # here, on the UI thread
+            self.assertTrue(thread.is_alive())
+            self.assertIsNone(face(), "the worker dropped it while it was still running")
         finally:
             let_go.set()
+            end.set()
             thread.join()
-        self.assertEqual(self.runs, [], "no collection on the worker")
-        del thread
-        gc.collect()   # here, on the UI thread
-        self.assertIsNone(face())
 
     def test_a_view_from_before_install_does_not_keep_collection_off(self):
         old = view.FaceView(SimpleNamespace(), lambda: 0.0)   # as an earlier test module leaves one behind
+        self.addCleanup(shiboken6.delete, old)
         for _ in range(2):   # the second round meets timers that are marked already
             ui_gc.install(APP)
             ui_gc.uninstall()
@@ -198,8 +224,10 @@ class InstallTests(CollectorCase):
 
     def test_neg_a_new_view_beside_an_old_one_keeps_collection_off(self):
         old = view.FaceView(SimpleNamespace(), lambda: 0.0)
+        self.addCleanup(shiboken6.delete, old)
         ui_gc.install(APP)
         new = view.FaceView(SimpleNamespace(), lambda: 0.0)
+        self.addCleanup(shiboken6.delete, new)
         ui_gc.uninstall()
         self.assertFalse(gc.isenabled())
         self.assertTrue(shiboken6.isValid(old) and shiboken6.isValid(new))
@@ -207,11 +235,29 @@ class InstallTests(CollectorCase):
     def test_neg_a_new_timer_in_the_place_of_a_dead_old_one_keeps_collection_off(self):
         old = [ui_gc.QTimer() for _ in range(50)]
         ui_gc.install(APP)
+        ids = {id(timer) for timer in old}
         old.clear()   # their ids are free again
-        new = [ui_gc.QTimer() for _ in range(50)]
+        new = [ui_gc.QTimer() for _ in range(5000)]   # all held at once, so the allocator runs through its free places
+        new = [timer for timer in new if id(timer) in ids]   # only these: any other new timer keeps it off by itself
+        self.assertTrue(new, "the allocator gave none of 5000 new timers a dead one's place: nothing was tested")
         ui_gc.uninstall()
         self.assertFalse(gc.isenabled())
-        self.assertEqual(len(new), 50)
+
+    def test_a_new_timer_deleted_on_the_qt_side_does_not_keep_collection_off(self):
+        ui_gc.install(APP)
+        dead = ui_gc.QTimer()
+        shiboken6.delete(dead)
+        ui_gc.uninstall()
+        self.assertTrue(gc.isenabled())
+        self.assertFalse(shiboken6.isValid(dead))   # the wrapper was still held
+
+    def test_neg_a_live_new_timer_beside_a_deleted_one_keeps_collection_off(self):
+        ui_gc.install(APP)
+        dead, live = ui_gc.QTimer(), ui_gc.QTimer()   # live was never started: valid, not active
+        shiboken6.delete(dead)
+        ui_gc.uninstall()
+        self.assertFalse(gc.isenabled())
+        self.assertEqual([shiboken6.isValid(timer) for timer in (dead, live)], [False, True])
 
     def test_an_expired_proxy_does_not_break_install_or_uninstall(self):
         class Gone:
@@ -250,21 +296,43 @@ class InstallTests(CollectorCase):
 
 
 class OwnViewsTests(CollectorCase):
-    def test_neg_a_busy_pool_still_frees_every_view_before_collection_is_on(self):
-        case = unittest.TestCase()
+    def end_of_a_test(self, done):
+        """One view, then every cleanup of own_views with a pool that is done or not.
+        Returns (the view, did the cleanups pass, collection on or off at each delete, KEPT)."""
+        case, states, kept, real = unittest.TestCase(), [], [], shiboken6.delete
         own_views(case)
         face = view.FaceView(SimpleNamespace(), lambda: 0.0)
-        case.addCleanup(lambda: self.assertFalse(gc.isenabled()))
-        states, real = [], shiboken6.delete
-        busy = SimpleNamespace(globalInstance=lambda: SimpleNamespace(waitForDone=lambda _ms: False))
-        with mock.patch(f"{__name__}.QThreadPool", busy), mock.patch.object(
+        self.addCleanup(lambda: shiboken6.isValid(face) and real(face))
+        pool = SimpleNamespace(globalInstance=lambda: SimpleNamespace(waitForDone=lambda _ms: done))
+        with mock.patch(f"{__name__}.QThreadPool", pool), mock.patch(f"{__name__}.KEPT", kept), mock.patch.object(
                 shiboken6, "delete", lambda found: (states.append(gc.isenabled()), real(found))):
-            with self.assertRaises(AssertionError):
-                for function, args, kwargs in reversed(case._cleanups[1:]):   # all but the gc.enable registered first
-                    function(*args, **kwargs)
-        self.assertEqual(states, [False])
+            passed = case.doCleanups()
+        return face, passed, states, kept
+
+    def test_every_view_is_freed_before_collection_is_on(self):
+        face, passed, states, kept = self.end_of_a_test(done=True)
+        self.assertEqual((passed, states, kept), (True, [False], []))
         self.assertFalse(shiboken6.isValid(face))
-        self.assertEqual(case._cleanups[0][0], gc.enable)
+        self.assertTrue(gc.isenabled())
+
+    def test_neg_a_busy_pool_keeps_every_view_and_collection_stays_off(self):
+        face, passed, states, kept = self.end_of_a_test(done=False)
+        self.assertEqual((passed, states), (False, []))   # the test fails, nothing is deleted
+        self.assertTrue(len(kept) == 1 and kept[0] is face)
+        self.assertTrue(shiboken6.isValid(face))
+        self.assertFalse(gc.isenabled())
+
+    def test_neg_a_live_view_left_as_garbage_fails_its_test(self):
+        for free in (False, True):
+            with self.subTest(free=free):
+                case = CollectorCase()
+                case.setUp()
+                face = view.FaceView(SimpleNamespace(), lambda: 0.0)
+                if free:
+                    shiboken6.delete(face)
+                del face   # a cycle: it stays until somebody collects
+                self.assertEqual(case.doCleanups(), free)
+                gc.collect()
 
 
 class DueTests(unittest.TestCase):

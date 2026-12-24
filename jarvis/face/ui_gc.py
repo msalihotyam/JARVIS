@@ -29,9 +29,19 @@ def tick() -> None:
         gc.collect(generation)
 
 
+def _on_qt_side(timer) -> bool:
+    """What shiboken6.isValid() says, without that import: a call on a wrapper whose C++ half is gone raises."""
+    try:
+        QTimer.isActive(timer)
+    except RuntimeError:
+        return False
+    return True
+
+
 def _timers():
-    """Every live QTimer. By type(): isinstance() asks the object, and an expired weakref.proxy raises then."""
-    return [found for found in gc.get_objects() if issubclass(type(found), QTimer)]
+    """Every QTimer Qt still has; the wrapper of a deleted one has nothing left that a worker could destroy.
+    By type(): isinstance() asks the object, and an expired weakref.proxy raises then."""
+    return [found for found in gc.get_objects() if issubclass(type(found), QTimer) and _on_qt_side(found)]
 
 
 def install(app) -> None:
