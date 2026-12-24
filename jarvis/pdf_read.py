@@ -193,6 +193,7 @@ class _Cost(NamedTuple):
     growth: int = 1  # the longest text for one code, over all fonts
     height: int = 0  # levels of forms below this content
     fonts: frozenset[tuple[int, int]] = frozenset()  # with drawn glyphs; read once for each page
+    unpacked: int = 0  # what the inline images were charged against MAX_DECODED
 
 
 class _Scope(NamedTuple):
@@ -271,6 +272,7 @@ class _File:
         self.steps = 0
         self.seen: set[int] = set()  # what streams() has been through
         self.decoded = 0
+        self.unpacked = 0  # the part of decoded that is inline images
         self.size = 0
 
     def check(self) -> int:
@@ -682,7 +684,7 @@ class _File:
         given = self.resource_cost(resources, page, depth)
         scope = _Scope(resources, page)
         work, growth, fonts = len(body), given.growth, set(given.fonts)
-        shows = chars = height = marks = at = 0
+        shows = chars = height = marks = unpacked = at = 0
         array = other = False  # other: a graphics state has set a font, and QtPdf shows text in another one
         name = None
         while match := _CONTENT.search(body, at):
@@ -693,6 +695,8 @@ class _File:
             at, kind = match.end(), match.lastgroup
             if kind in ("note", "draw"):
                 self.notes(body, match.start(), at, joints)
+            if kind == "note":  # it does not come between a name and its operator
+                name = before
             if kind == "array":
                 if array and match[0] == b"[":
                     raise _Stop("unsupported")
@@ -707,6 +711,7 @@ class _File:
                     raise _Stop("unsupported")
                 work, shows, chars = work + drawn.work, shows + drawn.shows, chars + drawn.chars
                 growth, height = max(growth, drawn.growth), max(height, drawn.height)
+                unpacked += drawn.unpacked
             elif kind == "name":
                 if _LOOSE.search(match["name"]):
                     raise _Stop("unsupported")
@@ -742,12 +747,14 @@ class _File:
                 elif word == b"Do":  # without a name before it
                     raise _Stop("broken")
                 elif word == b"BI":
+                    held = self.unpacked
                     at = self.image_end(body, at, scope, joints)
+                    unpacked += self.unpacked - held
                 elif len(word) > MAX_NAME or _LOOSE.search(word):
                     raise _Stop("unsupported")
         if array:
             raise _Stop("unsupported")
-        return _Cost(work, shows, chars, growth, height, frozenset(fonts))
+        return _Cost(work, shows, chars, growth, height, frozenset(fonts), unpacked)
 
     def look(self, kind: bytes, scope: _Scope) -> Iterator[dict]:
         """The resources of this kind that a content can name, its own first. Stop as soon as the name is found."""
@@ -811,7 +818,7 @@ class _File:
         first = filters[0] if type(filters) is list and filters else filters
         if type(first) is not _Name:
             raise _Stop("unsupported")
-        self.count(size)  # QtPdf looks for EI in the data itself when this is too large for it
+        self.count_image(size)  # QtPdf looks for EI in the data itself when this is too large for it
         if first in _PACKED_TEXT:
             end = _PACKED_TEXT[first].match(body, at)
             if end is None:
@@ -829,10 +836,17 @@ class _File:
                 out = len(engine.decompress(part))
             except zlib.error:
                 raise _Stop("unsupported") from None
-            self.count(out)
+            size -= out
+            if size < 0:  # more than declared, which is charged already
+                self.count_image(-size)
+                size = 0
             self.spend(4 + (len(part) + out) // 16)
             at += len(part)
         return at - len(engine.unused_data)
+
+    def count_image(self, size: int) -> None:
+        self.count(size)
+        self.unpacked += size
 
     def sets_font(self, name: _Name | None, scope: _Scope) -> bool:
         """Whether this graphics state, or any of them when the name is not clear, has a font of its own."""
@@ -841,6 +855,8 @@ class _File:
                 self.spend(2)
                 if type(self.get(self.resource(states, key).get(b"Font"))) is list:
                     return True
+            if name is not None and self.get(states.get(name)) is not None:
+                break  # the state that is meant, so one of the page with this name is another one
         return False
 
     def actual_text(self, scope: _Scope) -> int:
@@ -874,6 +890,8 @@ class _File:
         if key not in self.costs:
             self.costs[key] = None
             self.costs[key] = self.content_cost(self.decode(form), own, scope.page, depth + 1)
+        elif again := self.costs[key]:
+            self.count(again.unpacked)  # QtPdf unpacks the inline images for each draw
         cost = self.costs[key]
         if cost is None:  # being counted: the form draws itself
             raise _Stop("broken")
@@ -944,7 +962,10 @@ class _File:
             self.spend(1)
             at, kind = match.end(), match.lastgroup
             if kind == "open" or match["word"] == b"BI":  # a % in an image or a string is no comment
-                return words.union(_DRAWS.findall(body, at))
+                for found in _DRAWS.finditer(body, at):
+                    self.spend(1)
+                    words.add(found[0])
+                return words
             if kind == "draw":
                 words.add(b"Do")
             elif kind == "word":

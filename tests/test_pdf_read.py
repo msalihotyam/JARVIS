@@ -402,6 +402,50 @@ class OwnWorkTests(unittest.TestCase):
 
         self.assertGreater(self.steps(data(b"S " * 5000 + b"Tj")), self.steps(data(b"S " * 5000 + b"xx")) + 4900)
 
+    def test_unpacked_inline_image_is_charged_once(self):
+        """The larger of the declared and the real size is charged, not the two together."""
+        def packed(size, head, level=-1):
+            return pdf(b"BI " + head + b" /F /Fl ID " + zlib.compress(b"0" * size, level) + b" EI " + show(b"One"))
+
+        right, small = b"/W 1000 /H 90 /BPC 8 /CS /G", b"/W 1 /H 1".ljust(27)
+        for size, head in ((90_000, small), (1, right), (90_001, right)):
+            with self.subTest((size, head)), mock.patch.object(pdf_read, "MAX_DECODED", 89_999):
+                self.refused_before_qtpdf(packed(size, head))
+        self.assertEqual(self.decoded(packed(90_000, right)), self.decoded(packed(90_000, small)))
+        parts = self.decoded(packed(90_000, right, 0)), self.decoded(packed(90_000, small, 0))  # read in many parts
+        self.assertEqual(*parts)
+        self.assertEqual(self.decoded(packed(90_001, right)), self.decoded(packed(90_000, right)) + 1)
+        with mock.patch.object(pdf_read, "MAX_DECODED", 120_000):
+            self.assertEqual(read_pdf(packed(90_000, right)).pages, ("One",))
+
+    def test_inline_image_of_a_form_is_charged_for_each_draw(self):
+        """QtPdf unpacks it again each time, also when another form draws the form."""
+        image = b"BI /W 1000 /H 90 /BPC 8 /CS /G /F /Fl ID " + zlib.compress(b"0" * 90_000) + b" EI "
+        outer = form(b"/X Do ", b"/Resources<</XObject<</X 7 0 R>>>>")
+        for name, extra in (("form", [form(image)]), ("form in a form", [outer, form(image)])):
+            with self.subTest(name):
+                once, twice, thrice = (self.decoded(pdf(*contents, resources=b"/XObject<</X 6 0 R>>", extra=extra))
+                                      for contents in ((b"/X Do  ",), (b"/X Do /X Do",), (b"/X Do /X Do /X Do",)))
+                self.assertEqual((twice - once) // 1000, 90)
+                self.assertEqual((thrice - once) // 1000, 180)
+                with mock.patch.object(pdf_read, "MAX_DECODED", 150_000):
+                    self.refused_before_qtpdf(pdf(b"/X Do /X Do", resources=b"/XObject<</X 6 0 R>>", extra=extra))
+
+    def test_words_after_an_image_of_a_pattern_are_counted(self):
+        def data(word):
+            tile = stream(b"BI /W 1 /H 1 ID x EI " + word * 5000,
+                          b"/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 9 9]/XStep 9/YStep 9")
+            return pdf(show(b"One"), resources=b"/Pattern<</P 6 0 R>>", extra=[tile])
+
+        with mock.patch.object(pdf_read, "MAX_STEPS", 4000):
+            self.refused_before_qtpdf(data(b"Tj "))
+        self.assertGreater(self.steps(data(b"Tj ")), self.steps(data(b"xx ")) + 4900)
+
+    def decoded(self, data):
+        file = pdf_read._File(data)
+        file.check()
+        return file.decoded
+
     def steps(self, data):
         file = pdf_read._File(data)
         file.check()
@@ -889,6 +933,28 @@ class SilentLossTests(unittest.TestCase):
             with self.subTest(between):
                 self.refused(pdf(b"/N gs " + between + show(b"One"), resources=states))
         self.refused(pdf(b"/N q gs " + show(b"One"), resources=states))
+
+    def test_comment_between_a_state_and_its_operator(self):
+        states = b"/ExtGState<</N<</LW 1>>/G<</Font[3 0 R 12]>>>>"
+        for start in (b"/G % c\n gs ", b"/N q % c\n gs ", b"/N % c\n q gs ", b"/N % c\n gs % c\n gs ", b"% /N\n gs "):
+            with self.subTest(start):
+                self.refused(pdf(start + show(b"One"), resources=states))
+        for start in (b"/N % c\n gs ", b"/N% c\r%/G\n gs "):
+            with self.subTest(start):
+                self.assertEqual(read_pdf(pdf(start + show(b"One"), resources=states)).pages, ("One",))
+
+    def test_state_of_a_form_with_the_name_of_a_state_of_the_page(self):
+        """The state of the form is the one that is meant; the page's counts only when the form has none."""
+        def data(own, content=b"/G gs "):
+            return pdf(b"/X Do", resources=self.X + b"/ExtGState<</G<</Font[3 0 R 12]>>>>", extra=[
+                form(content + show(b"DEEP"), b"/Resources<</Font<</F1 3 0 R>>/ExtGState<<" + own + b">>>>"),
+                b"null"])
+
+        for own in (b"", b"/N<</LW 1>>", b"/G null", b"/G 7 0 R", b"/G<</Font[3 0 R 9]>>"):
+            with self.subTest(own):
+                self.refused(data(own))
+        self.refused(data(b"/G<</LW 1>>", b"gs "))  # without a name it can be any of them
+        self.assertEqual(read_pdf(data(b"/G<</LW 1>>")).pages, ("DEEP",))
 
     def test_many_fonts_with_drawn_glyphs(self):
         """A glyph is not a form: fonts next to each other do not make the page deep."""
