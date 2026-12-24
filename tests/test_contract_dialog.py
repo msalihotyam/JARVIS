@@ -24,6 +24,23 @@ PART1, REST_TEXT, CORRECTION, DIE = "tarif saklamak, ben, Windows", "geri kalanl
 SAME_TURN = "Onay, özetten sonraki ayrı bir mesajla gelmeli; özeti okuyup \"evet\" yazın."
 EXAMPLES = (clarify.AcceptanceExample("tarif ekle", "test_add", False),)
 HASH = "a" * 64
+WINDOWS_READBACK = """Anladığım kadarıyla:
+- Amaç: tarif saklamak
+- Kullanıcılar: ben
+- Platform: Windows
+- Hedef konum: {root}
+- Bitti sayılması için: tarif eklenip aranabiliyor
+  - Örnek: tarif ekle (test_add)
+- Kısıtlar: yok
+- Kapsam dışı: bulut
+- Veri hassasiyeti: düşük
+- Dışarıya gönderim veya para: Hayır
+Doğruysa ayrı bir mesajla "evet" yazın; düzeltmek istediğiniz bir şey varsa onu yazın."""
+OTHER_BRIEF = {  # no field reads as in the brief above
+    "goal": "fatura takibi", "users": "muhasebe", "platform": "Linux", "target_location": "/srv/fatura",
+    "definition_of_done": "fatura kesiliyor", "constraints": "çevrimdışı", "out_of_scope": "mobil",
+    "data_sensitivity": "yüksek", "outgoing_or_money": True,
+    "acceptance_examples": (clarify.AcceptanceExample("fatura kes", "test_invoice", False),)}
 
 
 class Died(BaseException):
@@ -242,12 +259,12 @@ class DialogTests(Case):
 class ShownTests(Case):
     """PK2DIALOG1: a "evet" counts only for the brief that was really shown."""
 
-    def other_writer(self, platform="Linux"):
+    def other_writer(self, platform="Linux", **fields):
         """A second process saves another read-back of the same run, in the same second."""
         run, = self.memory.work_runs_open()
         saved = [json.loads(e.payload_json) for e in self.memory.work_events(run.run_id)]
         state = clarify.state_from_dict([p for p in saved if "clarify" in p][-1]["clarify"])
-        brief = replace(state.brief, platform=platform)
+        brief = replace(state.brief, platform=platform, **fields)
         hash_ = clarify.brief_hash(brief)
         state = replace(state, brief=brief, readback=clarify.ReadBack(hash_, state.readback.shown_turn))
         self.memory.append_work_run(run, event_kind=EventKind.RUN_STATE, event_payload={
@@ -369,18 +386,25 @@ class ShownTests(Case):
     def test_brief_hash_equals_windows_hash(self):
         for text in (IDEA, "evet", PART1):
             self.say(text)
-        hashes = []
+        hashes, briefs = [], []
 
         def after():
             run, = self.memory.work_runs_open()
             saved = [json.loads(e.payload_json) for e in self.memory.work_events(run.run_id)]
             brief = clarify.state_from_dict([p for p in saved if "clarify" in p][-1]["clarify"]).brief
             self.assertIn("Windows", brief.platform)
-            hashes.extend((clarify.brief_hash(brief), self.other_writer()))
+            briefs.append(brief)
+            hashes.extend((clarify.brief_hash(brief), self.other_writer(**OTHER_BRIEF)))
 
         with self.clarify_turn(after=after):
             got = self.say(REST_TEXT)
         self.assertIn("Windows", got.reply)
+        self.assertEqual(set(OTHER_BRIEF), {*clarify.SLOTS, "acceptance_examples"})
+        for theirs in (*(v for v in OTHER_BRIEF.values() if isinstance(v, str)), "fatura kes", "test_invoice", "Evet"):
+            self.assertNotIn(theirs, got.reply)
+        self.assertEqual(got.reply, WINDOWS_READBACK.replace("{root}", str(self.models.root)))
+        self.assertEqual(got.reply, clarify.render_readback(briefs[0]))  # the brief of the hash below
+        self.assertEqual(got.examples, briefs[0].acceptance_examples)
         self.assertEqual(got.brief_hash, hashes[0])
         self.assertNotEqual(*hashes)
 

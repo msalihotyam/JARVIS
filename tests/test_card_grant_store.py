@@ -52,10 +52,14 @@ def marks(*records):
     return card_grant_store._marks([lines(record) for record in records])[1:]
 
 
-def two_cut_slots(m, n):
-    """Every slot one or two cut writes leave when mark n is whole in the other slot and line n + 1 landed."""
+def two_cut_slots(m, n, short=()):
+    """Every slot one or two cut writes leave when mark n is whole in the other slot and line n + 1 landed.
+
+    short: lengths of NUL files shorter than a slot to cut over as well.
+    """
     return {m[n + 1][:last] + (m[n][:first] + old[first:])[last:]
-            for old in (b"", b"\0" * 74, m[n - 1] if n > 1 else b"") for first in range(75) for last in range(75)}
+            for old in (b"", b"\0" * 74, m[n - 1] if n > 1 else b"", *(b"\0" * size for size in short))
+            for first in range(75) for last in range(75)}
 
 
 def torn_before(slot, m):
@@ -776,6 +780,7 @@ class TornTableTest(_Base):
 
     COUNTS = (1, 2, 8, 9, 10, 99, 100)  # of the whole mark in the other slot
     CUTS = (0, 1, 6, 7, 8, 9, 40, 73, 74)
+    SHORT = (1, 10, 41, 73)  # NUL files that end inside the slot
 
     def marks_to(self, n):
         return card_grant_store._marks([lines(issued(i)) for i in range(1, n + 1)])
@@ -799,10 +804,45 @@ class TornTableTest(_Base):
                     self.assertTrue(got and n == len(m) - 2 and slot in two_cut_slots(m, n))
         for n in self.COUNTS:
             m = self.marks_to(n + 1)
-            for slot in two_cut_slots(m, n):
+            for slot in two_cut_slots(m, n, self.SHORT):
                 self.assertTrue(real(slot, m, m[n]), (n, slot[:12]))
                 if real(slot, m[:-1], m[n]) != torn_before(slot, m[:-1]):  # the last line is lost
                     self.fail(f"lost line {n + 1}: {slot[:12]}")
+
+    def short_nul_slots(self, m):
+        """Two cuts over a NUL file that ends inside the slot: mark 3 starts, mark 2 goes on, NULs to the end."""
+        for size, first, last in ((41, 40, 20), (41, 30, 9), (41, 21, 20), (21, 20, 9), (73, 72, 40)):
+            slot = m[3][:last] + m[2][last:first] + b"\0" * (size - first)
+            self.assertIn(slot, two_cut_slots(m, 2, (size,)))
+            self.assertNotIn(slot, two_cut_slots(m, 2))
+            yield size, slot
+
+    def test_short_nul_slot_with_a_lost_line_or_in_front_refused(self):
+        records = (issued(1), issued(2), consumed(1))
+        m = card_grant_store._marks([lines(r) for r in records])
+        for size, slot in self.short_nul_slots(m):
+            for name, left, slots in (("the spent line is lost", records[:2], (m[2], slot)),
+                                      ("two lines are lost", records[:1], (m[2], slot)),
+                                      ("in front of the whole mark", records, (slot, m[2]))):
+                with self.subTest(name, size=size, slot=slot[:12]):
+                    self.path.write_bytes(lines(*left))
+                    self.lock.write_bytes(b"".join(slots))
+                    restart()
+                    self.refuses("corrupt_log")
+
+    def test_short_nul_slot_loads_with_every_line_there(self):
+        """Pinned: refused before PK3CARD1, accepted now; the spent grant stays spent."""
+        records = (issued(1), issued(2), consumed(1))
+        m = card_grant_store._marks([lines(r) for r in records])
+        for size, slot in self.short_nul_slots(m):
+            with self.subTest(size=size, slot=slot[:12]):
+                self.assertFalse(torn_before(slot, m))
+                self.path.write_bytes(lines(*records))
+                self.lock.write_bytes(m[2] + slot)
+                restart()
+                self.assertEqual(self.states(), ["consumed", "issued"])
+                self.assertIs(type(commit(self.path, consumed(1, at=300.0))), Refused)
+                self.assertEqual(self.lock.read_bytes(), m[2] + m[3])  # the torn mark is whole again
 
     def test_pure_cuts_load_in_both_slot_orders(self):
         for n in self.COUNTS:
