@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {},
+  "tests": {
+    "tests.test_face_motion_btn_qml.Dock.test_in_step_refuses_the_other_end_colour": 0.01,
+    "tests.test_face_motion_btn_qml.Microphone.test_shown_refuses_an_item_that_is_not_seen": 3.1
+  }
+}

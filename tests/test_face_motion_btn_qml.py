@@ -13,7 +13,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import Property, QCoreApplication, QEvent, QObject, QPoint, QPointF, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import Property, QCoreApplication, QEvent, QObject, QPoint, QPointF, QRectF, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtQml import QQmlApplicationEngine, QQmlProperty
 from PySide6.QtQuick import QQuickItem  # noqa: F401  lets the tests read items as items
@@ -279,17 +279,71 @@ class Microphone(Base):
         for item in (self.helper(dot).property("target"), self.helper(text).property("target")):
             self.assertEqual(REST, picture(item))
             self.assertFalse(self.helper(item).property("running"))
-        colours = {c.property("color").name() for c in [dot, *dot.childItems()] if c.property("color") is not None}
-        self.assertIn(self.face.values["tokens"][tone_colour].lower(), colours)
+        colours = {argb(c.property("color")) for c in [dot, *dot.childItems()] if c.property("color") is not None}
+        self.assertIn(argb(self.colour(tone_colour)), colours)
 
-    def shown(self, item) -> None:
-        """The item is drawn in full: visible, with a size, and nothing around it is faded."""
+    def shown(self, item, paint: bool = True) -> None:
+        """The item is drawn in full: visible, with a size, in the window, not cut, and nothing around it is faded.
+
+        `paint` = the item is drawn in its own colour, which must be opaque.
+        """
         self.assertTrue(item.isVisible(), item.objectName())
         self.assertGreater(min(item.width(), item.height()), 0, item.objectName())
         up = item
         while up is not None:
             self.assertEqual(1, up.opacity(), f"{item.objectName()} in {up.objectName()}")
             up = up.parentItem()
+        if paint:
+            colour = item.property("color")
+            self.assertIsNotNone(colour, f"{item.objectName()} has no colour")
+            self.assertEqual(255, colour.alpha(), f"{item.objectName()} is painted see-through")
+        box = item.mapRectToScene(QRectF(0, 0, item.width(), item.height()))
+        self.assertGreater(min(box.width(), box.height()), 0, f"{item.objectName()} is scaled away")
+        self.assertTrue(QRectF(0, 0, self.win.width(), self.win.height()).contains(box),
+                        f"{item.objectName()} is outside the window: {box}")
+        up = item.parentItem()
+        while up is not None:
+            if up.clip():
+                self.assertTrue(up.mapRectToScene(QRectF(0, 0, up.width(), up.height())).contains(box),
+                                f"{item.objectName()} is cut by a parent: {box}")
+            up = up.parentItem()
+
+    def test_shown_refuses_an_item_that_is_not_seen(self) -> None:
+        def clear(item) -> None:
+            item.setProperty("color", QColor("transparent"))
+
+        def faint(item) -> None:
+            item.setProperty("color", QColor(1, 2, 3, 254))
+
+        def cut(item) -> None:
+            item.parentItem().setClip(True)
+            item.parentItem().setWidth(item.x() + item.width() / 2)
+
+        def cut_above(item) -> None:                                           # the clip is not in the nearest parent
+            item.parentItem().parentItem().setClip(True)
+            item.parentItem().parentItem().setWidth(item.mapToScene(QPointF(item.width() / 2, 0)).x())
+
+        def move(y: int):                                                      # the header: its row is anchored in it
+            return lambda item: item.parentItem().parentItem().setY(y)
+        for name in ("statusDot", "statusWord"):
+            for fault, said in ((clear, "see-through"), (faint, "see-through"),
+                                (lambda i: i.setX(-1000), "outside the window"),
+                                (lambda i: i.setX(self.win.width()), "outside the window"),
+                                (move(-1000), "outside the window"),
+                                (move(420), "outside the window"),
+                                (lambda i: i.setScale(0), "scaled away"),
+                                (cut, "cut by a parent"), (cut_above, "cut by a parent")):
+                self.slow(BAR)
+                item = self.find(name)
+                self.shown(item)
+                fault(item)
+                with self.subTest(name, said=said), self.assertRaisesRegex(AssertionError, said):
+                    self.shown(item)
+        self.slow(RING)
+        self.face.mic("listening", talkLabel="Dinliyorum")
+        self.laid_out()
+        with self.assertRaisesRegex(AssertionError, "has no colour"):           # no colour to read is no pass
+            self.shown(self.find("cancelTalk"))
 
     def test_status_word_and_dot_visible(self) -> None:
         self.slow(BAR)
@@ -310,7 +364,7 @@ class Microphone(Base):
             self.laid_out()
             self.assertGreater(self.win.width(), small)
             stop = self.find("cancelTalk")
-            self.shown(stop)
+            self.shown(stop, paint=False)                                      # its face is drawn by its children
             first, last = stop.mapToScene(QPointF(0, 0)), stop.mapToScene(QPointF(stop.width(), stop.height()))
             self.assertGreaterEqual(min(first.x(), first.y()), 0)
             self.assertLessEqual(last.x(), self.win.width())
@@ -578,6 +632,18 @@ class Dock(Base):
         self.assertGreater(self.win.width(), small)
         self.assertEqual([(True, self.win.width()), (False, self.win.width())], seen)
 
+    def moving(self, drawn) -> list:
+        """The animations of the drawn item that run."""
+        found = [o for o in drawn.findChildren(QObject)
+                 if all(o.metaObject().indexOfProperty(n) >= 0 for n in ("running", "paused", "loops"))]
+        self.assertTrue(found, drawn.objectName())
+        return [o.objectName() for o in found if o.property("running")]
+
+    def in_step(self, samples: list, full: str, name: str) -> None:
+        """Each sample (hovered, colour): the hover colour while hovered, the rest colour otherwise."""
+        for hovered, colour in samples:
+            self.assertEqual(full if hovered else argb("transparent"), colour, f"{name}, hovered: {hovered}")
+
     def stopped_half_way(self):
         """Every hover colour under every way to end the motion: the drawn item and its two end colours, just after."""
         for source, name, full in ((BAR, "talkFace", "color_hover"), (DOCK, "answerRead", "color_surface2"),
@@ -595,6 +661,7 @@ class Dock(Base):
                 self.hover(item)
                 ends = {argb("transparent"), argb(self.colour(full))}
                 self.until(lambda: argb(drawn.property("color")) not in ends, "half way")
+                self.assertTrue(self.moving(drawn), name)                      # so an empty list later means: stopped
                 stop()
                 yield name, item, drawn, ends, argb(self.colour(full))
 
@@ -602,16 +669,30 @@ class Dock(Base):
         for name, _item, drawn, ends, _full in self.stopped_half_way():
             self.assertIn(argb(drawn.property("color")), ends, name)
 
+    def test_in_step_refuses_the_other_end_colour(self) -> None:
+        rest, full = argb("transparent"), "#ff242834"
+        self.in_step([(True, full), (False, rest)], full, "right")
+        for wrong in ((True, rest), (False, full), (True, "#80242834"), (False, "#80242834")):
+            with self.subTest(wrong), self.assertRaises(AssertionError):
+                self.in_step([(True, full), wrong, (False, rest)], full, "wrong")
+
     def test_colour_stays_after_motion_off(self) -> None:
         for name, item, drawn, ends, full in self.stopped_half_way():
             root = item.parentItem() if name == "talkFace" else item           # the talk button's area lies beside its face
             areas = [o for o in root.findChildren(QObject) if o.metaObject().indexOfProperty("containsMouse") >= 0]
             self.assertEqual(1, len(areas), name)
             seen: list = []
-            link = drawn.colorChanged.connect(lambda: seen.append(argb(drawn.property("color"))))
+
+            def look(seen=seen, area=areas[0], drawn=drawn) -> None:
+                seen.append((bool(area.property("containsMouse")), argb(drawn.property("color"))))
+            look()
+            self.assertEqual([], self.moving(drawn), name)
+            link = drawn.colorChanged.connect(look)
             QTest.qWait(100)                             # a colour that still moves is seen at its first step
             drawn.disconnect(link)
-            self.assertLessEqual(set(seen), ends, name)
+            self.assertEqual([], self.moving(drawn), name)       # else one that has not made a step yet would pass
+            self.assertLessEqual({colour for _, colour in seen}, ends, name)
+            self.in_step(seen, full, name)
             self.assertEqual(full if areas[0].property("containsMouse") else argb("transparent"),
                              argb(drawn.property("color")), name)
 

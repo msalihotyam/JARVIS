@@ -256,7 +256,11 @@ class StaticContract(unittest.TestCase):
 
     def test_stop_opacity_061_fails_guard(self) -> None:
         named = "readonly property real stopOpacity: 0.6"
-        for wrong in ("0.61", "0.62", "0.60", "0.6.1", "0.6 + 0.1", "0.6 * 2", "0.5", "1"):
+        for wrong in ("0.61", "0.62", "0.60", "0.6.1", "0.6 + 0.1", "0.6 * 2", "0.5", "1",
+                      # the expression goes on: on the next line, after a comment or an empty line, in every operator form
+                      '0.6 ""\n        / 2', "0.6\n / 2", "0.6\n\n / 2", '0.6\n ""\n / 2', "0.6\n * 2", "0.6\n - 0",
+                      "0.6\n + 1", "0.6\n ? 0 : 1", "0.6\n && 0", "0.6\n , 0", "0.6\n > 1", "0.6\n in t",
+                      "0.6\n instanceof t", "0.6\n /* */ / 2", "0.6\n [0]", "0.6\n (0)", "0.6\n .x", "0.6\r / 2"):
             code = self.code.replace(named, named[:-3] + wrong)
             self.assertNotEqual(self.code, code)
             with self.subTest(wrong), self.assertRaises(AssertionError):
@@ -266,6 +270,8 @@ class StaticContract(unittest.TestCase):
         named = "readonly property real stopOpacity: 0.6"         # spec R7 of MOTIONPAGE1; no token holds it
         self.assertEqual(1, code.count(named))
         self.assertRegex(code, re.compile(re.escape(named) + r'[ \t]*(?:"")?$', re.M))    # exact: nothing after 0.6
+        # nor on a later line: after comments and empty lines comes a new member, not an operator that goes on
+        self.assertRegex(code, re.escape(named) + r'(?:\s|"")*(?:\}|(?!(?:in|instanceof)\b)[A-Za-z_])')
         code = code.replace(named, "")
         self.assertLessEqual(set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?", code)), {"0", "1", "2"})
 
