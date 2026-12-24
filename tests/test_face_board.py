@@ -148,7 +148,7 @@ class BoardTests(unittest.TestCase):
         result = self.load(payload)
         self.assertIs(result.lanes_running, board.UNKNOWN)
         self.assertEqual(8, result.lanes_max)
-        self.assertEqual(8, len(result.lanes))
+        self.assertEqual(10, len(result.lanes))
         self.assertEqual(5, len(result.queue_head))
         for value in (-0.01, 200.01, float("inf")):
             payload["usage"].update(pct=value, plan_pct=value, projected_pct_at_reset=value)
@@ -161,6 +161,16 @@ class BoardTests(unittest.TestCase):
         result = self.load(payload)
         self.assertEqual((10, 0, 200, 200), (result.lanes_running, result.usage_pct,
                                              result.plan_pct, result.projected_pct))
+
+    def lanes_of(self, count):
+        rows = [{"id": f"L{i}", "title": f"İş {i}", "activity": "Kontrol"} for i in range(count)]
+        return [lane.id for lane in self.load(dict(GOOD, lanes=rows)).lanes]
+
+    def test_twelve_lanes_give_twelve_rows(self):
+        self.assertEqual([f"L{i}" for i in range(12)], self.lanes_of(12))
+
+    def test_neg_a_thirteenth_lane_is_left_out(self):
+        self.assertEqual([f"L{i}" for i in range(12)], self.lanes_of(13))
 
     def test_stale_boundaries(self):
         for age, stale in ((timedelta(minutes=15), False), (timedelta(minutes=15, seconds=1), True),

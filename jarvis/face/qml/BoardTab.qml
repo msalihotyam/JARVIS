@@ -57,7 +57,7 @@ Flickable {
     function count(v) { return typeof v === "number" && isFinite(v) ? String(v) : tab.has(v) ? v : "" }
     function pct(v) { return typeof v === "number" && isFinite(v) && v >= 0 && v <= full ? v : -1 }
     function field(o, k) { return o && typeof o === "object" ? o[k] : undefined }
-    // a Python list arrives as a sequence, not a JS Array; the producer caps lanes at 8 and plan at 6
+    // a Python list arrives as a sequence, not a JS Array; the producer caps lanes at 12 and plan at 6
     function list(v) { return v && typeof v === "object" && typeof v.length === "number" ? Array.prototype.slice.call(v) : [] }
     function joined(a, b) { return [a, b].filter(function (s) { return s.trim() !== "" }).join(" · ") }
 

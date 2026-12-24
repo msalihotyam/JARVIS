@@ -123,8 +123,67 @@ class CtlTests(unittest.TestCase):
         self.req("set_lanes", n=1)
         self.assertEqual(self.one()["reason"], "no_pace")
 
-    def test_set_lanes_9_refused_by_parse_and_receipt_on_board(self):
-        rid = self.req("set_lanes", n=9)
+    def test_set_lanes_nine_to_twelve_reach_pace_unclamped(self):  # ORCH-LANECAP2FIX2 F1
+        pace = self.base / "pace.json"
+        for n in (9, 10, 11, 12):
+            with self.subTest(n=n):
+                pace.write_bytes(crlf({"mode": "full_burn", "max_lanes": 8, "codex_max": 2}))
+                self.req("set_lanes", n=n)
+                self.assertEqual(self.one()["result"], "applied")
+                self.assertEqual(json.loads(pace.read_bytes()),
+                                 {"mode": "full_burn", "max_lanes": n, "codex_max": 2})
+
+    def test_neg_set_lanes_nine_to_twelve_stay_gated(self):
+        pace = self.base / "pace.json"
+        before = crlf({"mode": "full_burn", "max_lanes": 8, "codex_max": 2})
+        pace.write_bytes(before)
+        for n in (9, 12):
+            with self.subTest(n=n):
+                self.req("set_lanes", n=n)
+                self.assertEqual(self.one(gates=lambda: {**OPEN, "breaker": True})["reason"], "breaker_open")
+                self.assertEqual(pace.read_bytes(), before)
+
+    def test_neg_thirteen_negative_and_bool_lanes_leave_pace_alone(self):
+        pace = self.base / "pace.json"
+        before = crlf({"mode": "full_burn", "max_lanes": 4, "codex_max": 2})
+        pace.write_bytes(before)
+        for n in (13, 10**6, -1, True, False, "12", None):
+            with self.subTest(n=n):
+                self.req("set_lanes", n=n)
+                got = self.one()
+                self.assertEqual((got["result"], got["reason"]), ("refused", "n"))
+                self.assertEqual(pace.read_bytes(), before)
+
+    def test_neg_a_target_below_min_lanes_leaves_the_file_unchanged(self):  # CDX-LANECAP2FIX2R2 F2
+        pace = self.base / "pace.json"
+        before = crlf({"mode": "full_burn", "max_lanes": 12, "min_lanes": 10, "codex_max": 2})
+        pace.write_bytes(before)
+        for n in (9, 1, 0):
+            with self.subTest(n=n):
+                rid = self.req("set_lanes", n=n)
+                got = self.one()
+                self.assertEqual((got["result"], got["reason"]), ("refused", "below_min_lanes"))
+                self.assertEqual(pace.read_bytes(), before)
+                board = json.dumps({"control_receipts": ctl.receipts(self.root)}).encode("utf-8")
+                self.assertEqual(conv_receipts.read(board).lookup(rid, NOW, NOW - 10),
+                                 conv_receipts.Refused("below_min_lanes"))
+        self.req("set_lanes", n=10)               # the minimum itself is allowed
+        self.assertEqual(self.one()["result"], "applied")
+        self.assertEqual(json.loads(pace.read_bytes()),
+                         {"mode": "full_burn", "max_lanes": 10, "min_lanes": 10, "codex_max": 2})
+
+    def test_min_lanes_is_read_as_the_conveyor_reads_it(self):  # int part, capped at 12; other kinds are no minimum
+        pace = self.base / "pace.json"
+        for low, n, reason in ((10.9, 10, None), (10.9, 9, "below_min_lanes"), (20, 12, None), (20, 11, "below_min_lanes"),
+                               (0, 1, None), (-3, 1, None), (True, 1, None), ("10", 9, None), (None, 9, None),
+                               (float("nan"), 9, None)):
+            with self.subTest(low=low, n=n):
+                pace.write_bytes(crlf({"mode": "full_burn", "max_lanes": 12, "min_lanes": low, "codex_max": 2}))
+                self.req("set_lanes", n=n)
+                self.assertEqual(self.one()["reason"], reason)
+
+    def test_set_lanes_13_refused_by_parse_and_receipt_on_board(self):
+        rid = self.req("set_lanes", n=13)
         self.req("push")
         out = self.tick()
         self.assertEqual((out[0]["action"], out[0]["result"], out[0]["reason"]), ("set_lanes", "refused", "n"))

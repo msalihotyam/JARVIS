@@ -549,6 +549,7 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
 
 
 WAITING_MAX = 3  # TURNQUEUE1R: the local service's QUEUE_DEPTH
+LANES_MAX = 12  # LANECAP2: scripts/conveyor.py MAX_LANES_CAP; the window's one lane cap
 
 
 def is_waiting(value):
@@ -625,9 +626,9 @@ def _command(command, view, origin):
     args = {f: command[f] for f in fields}
     if any(type(value) is not str for field, value in args.items() if field not in ("entry_id", "n", "index")):
         return Refusal("command fields must be strings")
-    if (name == "conveyor_control" or args.get("n") is not None or args.get("action")) and not (  # FACECONVCTL1: n is an int 0..8, never a bool
+    if (name == "conveyor_control" or args.get("n") is not None or args.get("action")) and not (  # FACECONVCTL1: n is an int 0..LANES_MAX, never a bool
             args.get("action") in CONTROL_ACTIONS and len(args.get("slice", "")) <= 64
-            and set(args.get("slice", "")) <= _SLICE_CHARS and type(args.get("n")) is int and 0 <= args["n"] <= 8):
+            and set(args.get("slice", "")) <= _SLICE_CHARS and type(args.get("n")) is int and 0 <= args["n"] <= LANES_MAX):
         return Refusal("conveyor control fields out of range")
     if name == "send_text" and not (args["text"].strip() and len(args["text"]) <= MAX_SEND_CHARS):
         return Refusal("text must be non-empty and within the cap")

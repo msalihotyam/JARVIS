@@ -25,7 +25,7 @@ from jarvis import conv_request  # noqa: E402
 MAX_PER_ROUND = conv_request.MAX_PENDING  # 32; the 33rd waits for the next round
 MAX_SEEN = 2000
 MAX_RECEIPTS = 20
-MAX_LANES_CAP = 8  # conveyor.MAX_LANES_CAP
+MAX_LANES_CAP = 12  # conveyor.MAX_LANES_CAP
 WINDOW = "pencere:"  # first word of a PAUSE the window wrote; resume removes only these
 USAGE_STOP = 95
 MAX_LEDGER_BYTES = 1 << 20  # the board reads the same tail (conveyor_board.CTL_TAIL_BYTES)
@@ -145,6 +145,9 @@ def _apply(req, root, gates, queued, stop=None):
         if not isinstance(pace, dict):
             return "pace_unreadable"
         target = max(1, min(req.n, MAX_LANES_CAP))  # n=0 is not "stop": pause is
+        low = pace.get("min_lanes")  # hand-set; conveyor.load_pace refuses a file with min_lanes > max_lanes
+        if type(low) in (int, float) and target < MAX_LANES_CAP and low >= target + 1:
+            return "below_min_lanes"
         cur = pace.get("max_lanes")
         if not (type(cur) is int and target <= cur):  # raising (or unknown): gated
             text = _pause_text(pause)

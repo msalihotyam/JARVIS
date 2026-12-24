@@ -12,6 +12,7 @@ MAX_BYTES = 1024 * 1024
 MAX_COUNT = 2**53
 MAX_TEXT = 400
 MAX_AGE = timedelta(minutes=15)
+LANES_MAX = 12  # port.LANES_MAX, pinned equal by a test; copied because this reader imports no face module
 _PATH_PART = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 _RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]|DATA)(?:\..*)?", re.I)
 _ISO_TIMESTAMP = re.compile(
@@ -250,7 +251,7 @@ def read(path: str | Path, now: datetime, *, pano_dir: str | Path = PANO_DIR) ->
         today_passed=_count(today.get("passed")),
         lanes=tuple(Lane(_text(row.get("id")), _text(row.get("title")), _text(row.get("activity")),
                          _text(row.get("model")), _text(row.get("effort")), _timestamp(row.get("started")))
-                    for row in lanes[:8]) if lanes is not UNKNOWN else UNKNOWN,
+                    for row in lanes[:LANES_MAX]) if lanes is not UNKNOWN else UNKNOWN,
         queue_head=tuple(_text(row.get("title")) for row in queue[:5]) if queue is not UNKNOWN else UNKNOWN,
         updated=updated,
         stale=_stale(updated, now),

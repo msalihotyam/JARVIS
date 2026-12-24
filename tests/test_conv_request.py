@@ -80,8 +80,11 @@ class ParseTests(unittest.TestCase):
 
     def test_a4_n2_lanes(self):
         self.assertEqual(parse(raw(action="set_lanes", n=0), NOW).n, 0)
-        self.assertEqual(parse(raw(action="set_lanes", n=8), NOW).n, 8)
-        for bad in (9, -1, True, "3", None):
+        for n in (8, 9, 10, 11, 12):
+            with self.subTest(n=n):
+                self.assertEqual(parse(raw(action="set_lanes", n=n), NOW),
+                                 Request(RID, "set_lanes", None, n, "local", None, NOW, NOW + 600, EXPECT))
+        for bad in (13, -1, True, False, "3", None):
             self.refused(raw(action="set_lanes", n=bad), "n")
         self.refused(raw(action="pause", n=3), "n")
         each(self, HOSTILE_NUMBERS, lambda value: self.refused(
@@ -183,8 +186,24 @@ class WriterTests(unittest.TestCase):
     def test_n3_refused_request_writes_nothing(self):
         writer = Writer(self.root)
         self.assertEqual(writer.submit("stop_slice", expect=EXPECT, now=NOW), Refused("slice"))
-        self.assertEqual(writer.submit("set_lanes", n=9, expect=EXPECT, now=NOW), Refused("n"))
+        self.assertEqual(writer.submit("set_lanes", n=13, expect=EXPECT, now=NOW), Refused("n"))
         self.assertEqual(writer.submit("pause", now=NOW), Refused("expect"))
+        self.assertEqual(self.names(), [])
+
+    def test_nine_to_twelve_lanes_are_written(self):  # ORCH-LANECAP2FIX2 F1
+        writer = Writer(self.root)
+        for n in (9, 10, 11, 12):
+            with self.subTest(n=n):
+                request = writer.submit("set_lanes", n=n, expect=EXPECT, now=NOW)
+                self.assertIsInstance(request, Request)
+                self.assertEqual(parse((self.folder / f"{request.id}.json").read_bytes(), NOW + 1).n, n)
+        self.assertEqual(len(self.names()), 4)
+
+    def test_neg_thirteen_negative_and_bool_lanes_write_nothing(self):
+        writer = Writer(self.root)
+        for n in (13, 10**6, -1, True, False, 12.0, "12", None):
+            with self.subTest(n=n):
+                self.assertEqual(writer.submit("set_lanes", n=n, expect=EXPECT, now=NOW), Refused("n"))
         self.assertEqual(self.names(), [])
 
     def test_n5_same_id_twice(self):

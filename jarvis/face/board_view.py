@@ -87,7 +87,7 @@ def _lanes(values, now):
         rows.append({"id": lane_id, "title": _or_unknown(_board_text(_get(lane, "title"), 60)),
                      "model": _or_unknown(model), "doing": _or_unknown(_board_text(_get(lane, "doing"), 60)),
                      "age": _clean(_or_unknown(age))})
-        if len(rows) == 8:
+        if len(rows) == port.LANES_MAX:
             break
     return rows
 
@@ -230,8 +230,8 @@ def controls(values, now, requests=()):
         strip["controls"] = _fresh(values, now)
         strip["paused"] = values.get("paused") is True
         lanes = values.get("lanes_max")
-        if type(lanes) is int and 0 <= lanes <= 8:
-            strip["lanesUp"] = lanes + 1 if lanes < 8 else -1
+        if type(lanes) is int and 0 <= lanes <= port.LANES_MAX:
+            strip["lanesUp"] = lanes + 1 if lanes < port.LANES_MAX else -1
             strip["lanesDown"] = lanes - 1 if lanes > 0 else -1
         found = conv_receipts.receipts(values.get("control_receipts"))
         rows = {}

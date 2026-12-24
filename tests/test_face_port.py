@@ -8,13 +8,15 @@ nothing in jarvis/ imports it.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import re
 import unicodedata
 import unittest
 from pathlib import Path
 
-from jarvis.face import port
+from jarvis import conv_request
+from jarvis.face import board, port, wire
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1112,6 +1114,56 @@ class WarmTests(unittest.TestCase):
             seen = self.shown(warm=mine).warm
             mine["minutes"] = 7
             self.assertEqual(good, seen)
+
+
+class LaneCapTests(unittest.TestCase):
+    """LANECAP2: the window takes 0 to LANES_MAX lanes, the conveyor's own cap."""
+
+    def ask(self, n):
+        return {"name": "conveyor_control", "action": "set_lanes", "slice": "", "n": n}
+
+    def body(self, n):
+        fields = {"action": "set_lanes", "slice": "", "n": n}
+        return json.dumps({"wire": wire.WIRE, "name": "conveyor_control", "fields": fields}).encode()
+
+    def refused(self, n):
+        self.assertIsInstance(port.validate(self.ask(n)), port.Refusal)
+        with self.assertRaises(wire.WireError):
+            wire.decode_command(self.body(n))
+
+    def test_nine_to_twelve_lanes_pass_port_and_wire(self) -> None:
+        for n in (0, 8, 9, 12):
+            with self.subTest(n=n):
+                command = port.validate(self.ask(n))
+                self.assertIsInstance(command, port.Command)
+                self.assertEqual(command, wire.decode_command(self.body(n)))
+                self.assertEqual(command, wire.decode_command(wire.encode_command(command)))
+
+    def test_neg_thirteen_lanes_refused_in_port_and_wire(self) -> None:
+        for n in (13, -1, 10**6):
+            with self.subTest(n=n):
+                self.refused(n)
+
+    def test_neg_bool_lanes_refused(self) -> None:
+        for n in (True, False):
+            with self.subTest(n=n):
+                self.refused(n)
+
+    def test_window_and_conveyor_have_the_same_cap(self) -> None:
+        def script(name):
+            spec = importlib.util.spec_from_file_location(name + "_lanecap2", ROOT / "scripts" / (name + ".py"))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        cap = script("conveyor").MAX_LANES_CAP
+        caps = {"port": port.LANES_MAX, "board": board.LANES_MAX, "conv_request": conv_request.MAX_LANES,
+                "conveyor_ctl": script("conveyor_ctl").MAX_LANES_CAP}
+        self.assertEqual(12, port.LANES_MAX)
+        for name, value in caps.items():
+            with self.subTest(name=name):
+                self.assertIs(type(value), int)
+                self.assertEqual(cap, value)
 
 
 if __name__ == "__main__":

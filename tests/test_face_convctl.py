@@ -60,10 +60,11 @@ class ConvctlGuardTests(unittest.TestCase):
             with self.subTest(action=action):
                 self.assertIsInstance(validate(ctl(action)), Refusal)
 
-    def test_n_is_a_plain_int_from_0_to_8(self):
+    def test_n_is_a_plain_int_from_0_to_12(self):
         self.assertIsInstance(validate(ctl("set_lanes", n=0)), Command)
         self.assertIsInstance(validate(ctl("set_lanes", n=8)), Command)
-        for n in (-1, 9, True, False, 1.0, "3", None):
+        self.assertIsInstance(validate(ctl("set_lanes", n=12)), Command)
+        for n in (-1, 13, True, False, 1.0, "3", None):
             with self.subTest(n=n):
                 self.assertIsInstance(validate(ctl("set_lanes", n=n)), Refusal)
 
@@ -137,6 +138,25 @@ class ConvctlServiceTests(Case):
         self.assertEqual([r["action"] for r in self.mine(svc, port.LOCAL_DEVICE)], ["pause"] * 3)
         self.assertEqual(svc.view().conveyor_requests, ())
 
+    def test_nine_to_twelve_lanes_pass_the_wire_and_write_a_request(self):  # ORCH-LANECAP2FIX2 F1
+        for device in (port.LOCAL_DEVICE, REMOTE):
+            svc, folder = self.svc()
+            for n in (9, 10, 11, 12):
+                with self.subTest(device=device, n=n):
+                    command = wire.decode_command(wire.encode_command(validate(ctl("set_lanes", n=n))))
+                    self.assertIsInstance(svc.send(ctl(command.action, command.slice, command.n), device=device),
+                                          Command)
+            written = [conv_request.parse(p.read_bytes(), NOW) for p in self.files(folder)]
+            self.assertEqual(sorted(r.n for r in written), [9, 10, 11, 12])
+
+    def test_neg_thirteen_negative_and_bool_lanes_write_no_file(self):
+        svc, folder = self.svc()
+        for device in (port.LOCAL_DEVICE, REMOTE):
+            for n in (13, -1, True, False):
+                with self.subTest(device=device, n=n):
+                    self.assertIsInstance(svc.send(ctl("set_lanes", n=n), device=device), Refusal)
+        self.assertEqual(self.files(folder), [])
+
     def test_unknown_slice_writes_no_file(self):
         svc, folder = self.svc()
         for command in (ctl("hold_slice", slice="S9"), ctl("prio_up", slice=""), ctl("pause", slice="S1"),
@@ -203,7 +223,7 @@ class ConvctlFixTests(unittest.TestCase):
     def test_wire_decode_refuses_bad_n_and_slice(self):  # CDX F2
         good = {"action": "pause", "slice": "S1", "n": 0}
         self.assertEqual(wire.decode_command(wire.encode_command(Command("conveyor_control", **good))).n, 0)
-        for bad in ({"n": "3"}, {"n": 9}, {"n": -1}, {"slice": "Sç1"}, {"slice": "x" * 65}, {"slice": "S 1"}):
+        for bad in ({"n": "3"}, {"n": 13}, {"n": -1}, {"slice": "Sç1"}, {"slice": "x" * 65}, {"slice": "S 1"}):
             with self.subTest(bad=bad):
                 body = json.dumps({"wire": wire.WIRE, "name": "conveyor_control", "fields": {**good, **bad}}).encode()
                 with self.assertRaises(wire.WireError):
@@ -275,6 +295,12 @@ class ConvctlHostTests(unittest.TestCase):
         view = wire.decode_view(body)[2]
         self.assertEqual([r["slice"] for r in view.conveyor_requests], ["S1"])
         self.assertEqual(board_view.controls(view.board, NOW, view.conveyor_requests)["rowStatus"], {"S1": "istendi"})
+        lanes = wire.encode_command(Command("conveyor_control", action="set_lanes", slice="", n=12))
+        status, body = ask(req("POST", "/command", lanes, key))  # ORCH-LANECAP2FIX2 F1
+        self.assertEqual((status, wire.decode_command_response(body)), (200, (None, None)))
+        written = [conv_request.parse(p.read_bytes(), NOW)
+                   for p in (root / "talk" / "state" / "conveyor_requests").glob("*.json")]
+        self.assertEqual([(r.n, r.origin) for r in written if r.action == "set_lanes"], [(12, "remote")])
 
 
 class ConvctlViewClockTests(unittest.TestCase):

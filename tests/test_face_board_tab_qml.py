@@ -671,11 +671,41 @@ class BoardTabTests(unittest.TestCase):
         many = self.board(1_000_000 + 10, lanes=[{"id": f"L{i}"} for i in range(20)],
                           queue_rows=[{"title": f"Q{i}", "state": "ready"} for i in range(20)])
         self.load(many)
-        self.assertEqual((len(self.items("laneRow")), len(self.items("queueRow"))), (8, 8))
+        self.assertEqual((len(self.items("laneRow")), len(self.items("queueRow"))), (12, 8))
         for count in (0, 1, 3):
             with self.subTest(count=count):
                 self.fresh({**FULL, "queue": FULL["queue"][:1] * count})
                 self.assertEqual(len(self.items("queueRow")), count)
+
+    def test_twelve_lanes_fit_the_narrowest_pane(self):    # LANECAP2RL F1: no overlap, the page scrolls down
+        lanes = [{"id": f"LANECAPLONGID{i}", "title": f"Uzun bir dilim başlığı {i}", "model": "opus / high",
+                  "since": 999_400} for i in range(12)]
+        queue = [{"title": f"Q{i}", "state": "ready"} for i in range(8)]
+        self.load(self.board(1_000_000 + 10, lanes=lanes, queue_rows=queue))
+        width, height = 252, 480                  # FaceWindow.paneWidth of a compact window (960 to 1055 wide)
+        self.view.resize(width, height)
+        pump(60)
+        rows = sorted((self.rect(row) for row in self.items("laneRow") + self.items("queueRow")), key=lambda r: r[1])
+        self.assertEqual(len(rows), 20)
+        for (_, y, _, h), (_, below, _, _) in zip(rows, rows[1:]):
+            self.assertGreater(h, 0)
+            self.assertLessEqual(y + h, below + 0.5)
+        texts = [self.rect(i) for row in self.items("laneRow") for i in shown(row)
+                 if i.inherits("QQuickText") and i.property("text")]
+        self.assertGreaterEqual(len(texts), 24)
+        for k, (x, y, w, h) in enumerate(texts):
+            self.assertGreaterEqual(x, 0)
+            self.assertLessEqual(x + w, width + 0.5)
+            for x2, y2, w2, h2 in texts[k + 1:]:
+                self.assertFalse(x + w > x2 + 0.5 and x2 + w2 > x + 0.5 and y + h > y2 + 0.5 and y2 + h2 > y + 0.5)
+        self.assertEqual(self.ev(self.root, "contentWidth"), width)
+        bottom = self.ev(self.root, "contentHeight")
+        self.assertGreater(bottom, height)
+        self.root.setProperty("contentY", bottom - height)
+        pump(30)
+        _, y, _, h = self.rect(max(self.items("queueRow"), key=lambda row: self.rect(row)[1]))
+        self.assertGreaterEqual(y, 0)
+        self.assertLessEqual(y + h, height)
 
     def test_accent_only_in_fill(self):           # negative 5
         plain = [{"label": "FACEPANE1", "current": False}, {"label": "FACESHELL2", "current": False}]

@@ -101,7 +101,16 @@ class BoardViewTests(unittest.TestCase):
         lanes = [None, {"id": _Text("L")}, {"id": "\x00 \n"}]
         lanes += [{"id": f"L{i}", "doing": False, "since": NOW + 1} for i in range(100)]
         self.assertEqual(to_face({"lanes": lanes}, NOW)["lanes"],
-                         [{"id": f"L{i}"} | UNKNOWN_ROW for i in range(8)])
+                         [{"id": f"L{i}"} | UNKNOWN_ROW for i in range(12)])
+
+    def lane_ids(self, count):
+        return [row["id"] for row in to_face({"lanes": [{"id": f"L{i}"} for i in range(count)]}, NOW)["lanes"]]
+
+    def test_twelve_lanes_give_twelve_rows(self):
+        self.assertEqual(self.lane_ids(12), [f"L{i}" for i in range(12)])
+
+    def test_neg_a_thirteenth_lane_is_left_out(self):
+        self.assertEqual(self.lane_ids(13), [f"L{i}" for i in range(12)])
 
     def test_display_text_is_cleaned_and_bounded(self):
         for text in (*HOSTILE_TEXT, "x\ny\t" + "z" * 80):
@@ -209,3 +218,19 @@ class BoardControlsFreshnessTests(unittest.TestCase):
         with ThreadPoolExecutor(8) as pool:
             got = list(pool.map(lambda case: controls(case[0], NOW, case[1]), cases))
         self.assertEqual(got, [controls(values, NOW, requests) for values, requests in cases])
+
+    def test_nine_lanes_keep_both_buttons(self):
+        for lanes in (8, 9, 10, 11):
+            with self.subTest(lanes=lanes):
+                strip = controls(FRESH | {"lanes_max": lanes}, NOW)
+                self.assertEqual((strip["lanesUp"], strip["lanesDown"]), (lanes + 1, lanes - 1))
+
+    def test_twelve_lanes_have_no_up_button(self):
+        strip = controls(FRESH | {"lanes_max": 12}, NOW)
+        self.assertEqual((strip["lanesUp"], strip["lanesDown"]), (-1, 11))
+        strip = controls(FRESH | {"lanes_max": 0}, NOW)
+        self.assertEqual((strip["lanesUp"], strip["lanesDown"]), (1, -1))
+        for odd in (13, -1, True, False, 9.0, "9", None):
+            with self.subTest(odd=odd):
+                strip = controls(FRESH | {"lanes_max": odd}, NOW)
+                self.assertEqual((strip["lanesUp"], strip["lanesDown"]), (-1, -1))
