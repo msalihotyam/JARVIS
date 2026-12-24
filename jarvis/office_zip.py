@@ -96,6 +96,11 @@ _BOOK_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships
 _CHART = _OOXML + "drawingml.chart+xml"
 _BOOK = _OOXML + "spreadsheetml.sheet"
 _BOOK_NAME = re.compile(r"(?:word|ppt)/embeddings/[^/]+\.xlsx", re.I)
+# A path inside the file: from the root or up from the chart, then only plain names,
+# so that no "x/.." is folded away and nothing is left that a URL reader would cut off.
+_BOOK_TARGET = re.compile(r"(?:/|(?:\.\./)*)(?!\.\.?/)[^/?#;]+(?:/(?!\.\.?(?:/|\Z))[^/?#;]+)*")
+# Only a space or a letter beyond ASCII needs an escape; "%31" is a second spelling of "1".
+_ODD_ESCAPE = re.compile(r"%(?!20|[89a-f][0-9a-f])", re.I)
 # A host or mailbox must follow; no control character or backslash anywhere.
 _WEB = re.compile(r"(?:https?://|mailto:)[^\x00-\x20\x7f-\xa0\\/?#][^\x00-\x1f\x7f-\x9f\\]*", re.I | re.A)
 
@@ -485,8 +490,14 @@ def _relationships(data: bytes, left: list[int], let: _Let | None = None, owner:
             if (row["Type"], row["TargetMode"]) == (_LINK_REL, "External") and _WEB.fullmatch(row["Target"]):
                 let.links += 1
                 continue
-            if (row["Type"], row["TargetMode"]) == (_BOOK_REL, "Internal"):  # judged when every part is known
-                let.hung.append((owner, target))
+            if (row["Type"], row["TargetMode"]) == (_BOOK_REL, "Internal"):
+                if _AWAY.match(target):
+                    raise _No("external")
+                if not (target.isascii() and _BOOK_TARGET.fullmatch(target)) or _ODD_ESCAPE.search(target):
+                    raise _No("embedded")
+                if target.count("../") > owner.count("/"):  # above the root, where readers disagree
+                    raise _No("embedded")
+                let.hung.append((owner, target))  # judged when every part is known
                 continue
         _screen(row["Type"])
         if row["TargetMode"] != "Internal" or _AWAY.match(target):
