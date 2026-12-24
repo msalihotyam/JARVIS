@@ -1,6 +1,6 @@
 """BRAINOUTCHIP1: the output root reaches the tool server; written names chip the reply row and end the phone copy.
 
-Temp dirs and fakes only: no model, network, Documents, real home or talk folder; nothing reads a written file back.
+Temp dirs and fakes only: no model, network, Documents, real home or talk folder; no test opens a written file.
 """
 
 import dataclasses
@@ -15,13 +15,14 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import brain_out, brain_port, brain_record, brain_serve, job_sources
+from jarvis import brain_out, brain_port, brain_record, brain_serve, brain_tools, job_sources, studio_xlsx, xlsx_verify
 from jarvis import brain_runtime as br
 from jarvis import talk_tg_out as out
 from jarvis.face import local_service, service_config, service_host, wire
 from jarvis.face import port as fport
 from tests import test_brain_runtime as tbr
 from tests import test_brain_serve as tbs
+from tests import test_brain_tools as tbt
 from tests import test_face_service_host as tsh
 from tests import test_talk_tg_out as ttg
 from tests.test_face_net_server import Harness, req
@@ -153,6 +154,29 @@ class RuntimeOutputsTest(tbr.Base):
 
     def test_two_landed_names_come_back_in_order(self):
         self.assertEqual(self.ask(self.wrote(("write_output", "ok", "a.md"), ("write_output", "ok", "b.csv"))), TWO)
+
+    def test_state_reaches_the_reply(self):
+        """XLSXCHECK1: from the real folder through the real tool and record to the reply; fake producer and reader."""
+        good, bad = {"sheets": [{"name": "S", "rows": [["a", 1]]}]}, {"sheets": [{"name": "S", "rows": [["a", 2]]}]}
+        reads = iter((good, brain_out.Refusal("bad_file"), bad))
+        calls = (("a.xlsx", good), ("b.xlsx", good), ("c.xlsx", good), ("d.docx", {}), ("e.md", {}))
+
+        def write(path):
+            record = brain_record.Writer(str(path), clock=lambda: 1.5)
+            record.start()
+            tools = brain_tools.Tools(None, None, None, None, None, writer=brain_out.OutputFolder(str(self.tmp / "o")))
+            asked = [tbt.INIT] + [dict(tbt.wcall({"name": n, "kind": os.path.splitext(n)[1], "text": json.dumps(v)}), id=i)
+                                  for i, (n, v) in enumerate(calls, 2)]
+            brain_tools.serve(io.BytesIO(b"".join(tbt.line(a) for a in asked)), io.BytesIO(), tools, record)
+            record.close()
+        made = {kind: lambda value: b"PK-made" for kind in (".xlsx", ".docx")}
+        with mock.patch.dict(brain_out._PRODUCERS, made), \
+                mock.patch.object(studio_xlsx, "load_xlsx", lambda data: next(reads)), \
+                mock.patch.object(xlsx_verify, "read_date1904", lambda data: False):
+            self.write = write
+            reply = self.port().ask(tbr.PACKET)
+        self.assertEqual(reply.outputs, ("a.xlsx", "b.xlsx", "d.docx", "e.md"))  # c.xlsx: mismatch, no file
+        self.assertEqual(reply.output_states, ("verified", "unverified", "unknown", "unknown"))
 
     def test_only_valid_landed_names_survive_at_most_ten(self):
         calls = [("write_output", "refused", "r.md"), ("write_output", "ok", "../x.md"),

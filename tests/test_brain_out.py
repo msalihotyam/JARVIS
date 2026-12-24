@@ -1,6 +1,7 @@
 """BRAINOUT1: the output folder writes one new text file, never overwrites, never leaves its root."""
 
 import ast
+import json
 import os
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from jarvis import brain_out as bo
+from jarvis import studio_xlsx, xlsx_verify
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 
 SOURCE = Path(bo.__file__).read_text(encoding="utf-8")
@@ -339,6 +341,134 @@ class RootTests(Case):
         self.assertEqual(bo.root_refusal(str(self.root), self.forbidden, lambda p: 1 / 0), bo.Refusal("bad_root"))
 
 
+class ReadBackTests(Case):
+    """XLSXCHECK1: a made .xlsx is read back before it is named. The producer and the reader are fakes
+    (no openpyxl needed); the comparer is the real one."""
+
+    BOOK = {"sheets": [{"name": "S", "header": True, "rows": [["ad", 5], ["x", 2.5]]}]}
+    READ = {"sheets": [{"name": "S", "rows": [["ad", 5], ["x", 2.5]]}]}
+    DATA = b"PK-made"
+
+    def make(self, read, *, date1904=False, folder=None, name="a.xlsx", book=None, compared=None):
+        """(result, state) of one write; the reader answers `read` (raised when it is an exception)."""
+        def load(data):
+            self.assertEqual(data, self.DATA)  # the made bytes are what is read back
+            if isinstance(read, Exception):
+                raise read
+            return read
+        folder = folder or self.folder()
+        patches = [mock.patch.dict(bo._PRODUCERS, {".xlsx": lambda value: self.DATA}),
+                   mock.patch.object(studio_xlsx, "load_xlsx", load),
+                   mock.patch.object(xlsx_verify, "read_date1904", lambda data: date1904)]
+        if compared is not None:
+            patches.append(mock.patch.object(xlsx_verify, "compare_books", lambda asked, got: compared))
+        for patch in patches:
+            patch.start()
+        try:
+            return folder.write(name, ".xlsx", json.dumps(book or self.BOOK)), folder.state
+        finally:
+            for patch in patches:
+                patch.stop()
+
+    def test_mismatch_writes_no_file(self):
+        for read in ({"sheets": [{"name": "S", "rows": [["ad", 6], ["x", 2.5]]}]},
+                     {"sheets": [{"name": "T", "rows": self.READ["sheets"][0]["rows"]}]},
+                     {"sheets": [{"name": "S", "rows": [["ad", 5]]}]}):
+            with self.subTest(read=read):
+                self.assertEqual(self.make(read), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())  # no file, no placeholder, no folder
+
+    def test_mismatch_counts_as_no_write(self):
+        folder = self.folder(max_writes=1)
+        self.assertEqual(self.make({"sheets": [{"name": "S", "rows": []}]}, folder=folder)[0],
+                         bo.Refusal("check_mismatch"))
+        self.assertEqual(self.make(self.READ, folder=folder), ("a.xlsx", "verified"))
+
+    def test_reader_refusal_is_unverified(self):
+        for i, read in enumerate((studio_xlsx.Refused("bad_file"), RuntimeError("SECRET"), RecursionError(), None, {}, 5)):
+            with self.subTest(read=repr(read)):
+                name = "r%d.xlsx" % i
+                self.assertEqual(self.make(read, name=name), (name, "unverified"))
+                self.assertEqual((self.root / name).read_bytes(), self.DATA)
+
+    def test_comparer_refusal_or_unknown_word_is_unverified(self):
+        for i, word in enumerate((xlsx_verify.Refused("unverifiable:formula"), "perhaps", True, "")):
+            with self.subTest(word=repr(word)):
+                self.assertEqual(self.make(self.READ, name="w%d.xlsx" % i, compared=word)[1], "unverified")
+
+    def test_disk_bytes_differ_is_not_verified(self):
+        real = os.replace
+        for i, other in enumerate((b"PK-else", b"PK-made-and-more", b"PK", b"")):
+            def swap(part, target, other=other):
+                real(part, target)
+                Path(target).write_bytes(other)
+            with self.subTest(other=other), mock.patch.object(bo.os, "replace", swap):
+                name = "d%d.xlsx" % i
+                self.assertEqual(self.make(self.READ, name=name), (name, "unverified"))
+
+    def test_an_unreadable_file_on_disk_is_a_landed_unverified_write(self):
+        real = os.replace
+
+        def gone(part, target):
+            real(part, target)
+            os.unlink(target)
+        folder = self.folder(max_writes=1)
+        with mock.patch.object(bo.os, "replace", gone):
+            self.assertEqual(self.make(self.READ, folder=folder), ("a.xlsx", "unverified"))
+        self.assertEqual(folder.write("b.md", ".md", "x"), bo.Refusal("turn_cap"))  # it counted
+
+    def test_docx_never_says_verified(self):
+        folder = self.folder()
+        self.assertEqual(folder.state, "")
+        self.assertEqual(self.make(self.READ, folder=folder), ("a.xlsx", "verified"))
+        with mock.patch.dict(bo._PRODUCERS, {".docx": lambda value: self.DATA}), \
+                mock.patch.object(studio_xlsx, "load_xlsx", side_effect=AssertionError):
+            self.assertEqual((folder.write("a.docx", ".docx", "{}"), folder.state), ("a.docx", ""))
+            self.assertEqual((folder.write("a.md", ".md", "x"), folder.state), ("a.md", ""))
+
+    def test_a_refusal_clears_the_state_of_the_write_before(self):
+        folder = self.folder()
+        self.assertEqual(self.make(self.READ, folder=folder)[1], "verified")
+        self.assertEqual((folder.write("../a.xlsx", ".xlsx", "{}"), folder.state), (bo.Refusal("bad_name"), ""))
+
+    def test_checked_file_is_verified(self):
+        self.assertEqual(self.make(self.READ), ("a.xlsx", "verified"))
+        self.assertEqual(self.make(self.READ), ("a (2).xlsx", "verified"))
+        self.assertEqual(self.files(), ["a (2).xlsx", "a.xlsx"])
+        self.assertEqual((self.root / "a.xlsx").read_bytes(), self.DATA)
+
+    def test_date_system_is_handed_on_and_its_refusal_only_matters_for_a_date(self):
+        refused = xlsx_verify.Refused("unverifiable:date_system")
+        self.assertEqual(self.make(self.READ, date1904=refused, name="p.xlsx")[1], "verified")
+        asked = {"sheets": [{"name": "S", "rows": [["2026-12-25"]]}]}
+        seen = []
+        real = xlsx_verify.compare_books
+        with mock.patch.object(xlsx_verify, "compare_books", lambda a, r: seen.append(r) or real(a, r)):
+            self.make(asked, date1904=True, book=asked, name="q.xlsx")
+            self.make(asked, date1904=refused, book=asked, name="r.xlsx")
+        self.assertEqual([r.get("date1904") for r in seen], [True, None])
+
+    def test_the_producer_cannot_change_what_is_compared(self):
+        def render(value):
+            value["sheets"][0]["rows"] = []
+            return self.DATA
+        folder = self.folder()
+        with mock.patch.dict(bo._PRODUCERS, {".xlsx": render}), \
+                mock.patch.object(studio_xlsx, "load_xlsx", lambda data: {"sheets": [{"name": "S", "rows": []}]}):
+            self.assertEqual(folder.write("a.xlsx", ".xlsx", json.dumps(self.BOOK)), bo.Refusal("check_mismatch"))
+
+    def test_the_real_producer_and_reader(self):
+        """In-body branch, never a skip: without openpyxl the producer refuses and nothing is written."""
+        rows = [["ad", "sayı", None], ["Ömer <&> \"q\"", 5, 2.5], [True, -1e-7, 0.1], ["", None, "a\nb"], ["007", " x ", 10**12]]
+        folder = self.folder()
+        got = folder.write("g.xlsx", ".xlsx", json.dumps({"sheets": [
+            {"name": "Gider", "header": True, "rows": rows}, {"name": "Boş", "rows": []}]}))
+        if got == bo.Refusal("studio_unavailable"):
+            self.assertEqual((self.files(), folder.state), ([], ""))
+        else:
+            self.assertEqual((got, folder.state), ("g.xlsx", "verified"))
+
+
 class StaticTests(unittest.TestCase):
     def test_no_delete_move_run_or_network(self):
         banned = {"remove", "unlink", "rename", "renames", "rmtree", "rmdir", "removedirs", "startfile",
@@ -363,7 +493,8 @@ class StaticTests(unittest.TestCase):
         nested = [(f.name, getattr(n, "module", None), sorted(a.name for a in n.names))
                   for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
                   for n in ast.walk(f) if isinstance(n, (ast.Import, ast.ImportFrom))]
-        self.assertEqual(nested, [("_produce", "jarvis", ["studio_docx", "studio_xlsx"])])
+        self.assertEqual(nested, [("_produce", "jarvis", ["studio_docx", "studio_xlsx"]),
+                                  ("_check", "jarvis", ["studio_xlsx", "xlsx_verify"])])  # XLSXCHECK1
         for word in ("brain" + "_fs", "brain" + "_tools", "talk" + "_card", "environ", "getenv"):
             self.assertNotIn(word, SOURCE)
 

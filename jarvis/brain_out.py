@@ -7,13 +7,18 @@ studio_docx.render_docx / studio_xlsx.render_xlsx and only that producer makes t
 The text size cap holds before the parse, the same cap holds again for the produced bytes,
 and the write and total caps are shared by all kinds. A producer refusal comes back as its
 own reason ("studio_unavailable" when the studio extra is missing), with nothing written.
+An .xlsx is read back before it is named (XLSXCHECK1): the produced bytes are loaded and compared with
+the book that was asked. Another book -> Refusal("check_mismatch"), nothing written. After the write
+``OutputFolder.state`` is "verified" (it matched, and the file holds exactly the checked bytes) or
+"unverified" (the check could not run, or the file holds other bytes or cannot be read). It is "" for
+every other kind, for a refusal and before the first write: nothing was checked.
 Every name and size check runs before any file system access. An existing name gets
 " (2)", " (3)" ...: the final name is claimed with an O_EXCL empty placeholder, the bytes go
 to ``<final>.<token>.part`` (O_EXCL), then os.replace swaps the part onto our own placeholder.
 Before the swap the placeholder must still be ours (same file id, still empty); if it is not,
-both are left and the next suffix is tried. Nothing is ever deleted, moved away, executed or
-opened for reading; a failure or such a race may leave a placeholder or a .part behind (this
-module has no way to take a file away).
+both are left and the next suffix is tried. Nothing is ever deleted, moved away or executed, and
+only an .xlsx just written is opened for reading; a failure or such a race may leave a placeholder
+or a .part behind (this module has no way to take a file away).
 ``root_refusal(root, forbidden, protected)`` is the start check: the root is never equal to, inside
 or around a forbidden folder (lexical and resolved forms, so a junction cannot hide it), and no
 form of it is a protected name per the caller's ``protected`` policy.
@@ -37,6 +42,7 @@ MAX_TEXT_BYTES = 2 * 1024 * 1024
 MAX_WRITES = 10  # per turn = per brain_serve process (the CLI spawns one per ask)
 MAX_TOTAL_BYTES = 20 * 1024 * 1024  # per turn
 MAX_SUFFIX = 99
+VERIFIED, UNVERIFIED = "verified", "unverified"  # OutputFolder.state after an .xlsx that landed
 
 _NAME = re.compile("[A-Za-z0-9 ._\\-çğıöşüÇĞİÖŞÜ]{1,%d}" % MAX_NAME)
 _RESERVED = frozenset(["CON", "PRN", "AUX", "NUL"]
@@ -76,8 +82,10 @@ class OutputFolder:
         self._token = token if token is not None else (lambda: uuid.uuid4().hex)
         self._writes = 0
         self._total = 0
+        self.state = ""  # of the last write
 
     def write(self, name, kind, text):
+        self.state = ""  # never the state of an earlier write
         try:
             return self._write(name, kind, text)
         except Exception:  # fail closed: no exception text, no path echoed
@@ -107,6 +115,9 @@ class OutputFolder:
             return Refusal("session_cap")
         if type(self._root) is not str or not self._root:
             return Refusal("no_output_root")
+        state = _check(text, data) if kind == ".xlsx" else ""
+        if isinstance(state, Refusal):
+            return state
         os.makedirs(self._root, exist_ok=True)
         stem = name[:-len(kind)]
         for n in range(1, MAX_SUFFIX + 1):
@@ -135,6 +146,9 @@ class OutputFolder:
             os.replace(part, target)  # only ever onto our own empty placeholder
             self._writes += 1
             self._total += len(data)
+            if state == VERIFIED and not _holds(target, data):
+                state = UNVERIFIED  # the checked bytes are not the ones on disk
+            self.state = state
             return final
         return Refusal("no_free_name")
 
@@ -169,6 +183,33 @@ def _produce(kind, text):
     if reason == studio_docx.studio_deps.STUDIO_MISSING:
         return Refusal("studio_unavailable")
     return Refusal(reason if type(reason) is str else "render_failed")
+
+
+def _check(text, data):
+    """VERIFIED when the .xlsx bytes hold the asked book, Refusal when they hold another one, UNVERIFIED
+    when that could not be told. text has passed _produce; it is parsed again, so the producer cannot
+    have changed what is compared. No file system access."""
+    try:
+        from jarvis import studio_xlsx, xlsx_verify  # lazy, as in _produce
+        read = studio_xlsx.load_xlsx(data)  # a Refused is no book: compare_books refuses it in turn
+        date1904 = xlsx_verify.read_date1904(data)
+        if type(date1904) is bool:  # without it only a date cannot be compared
+            read = {**read, "date1904": date1904}
+        found = xlsx_verify.compare_books(json.loads(text), read)
+        if found == xlsx_verify.MISMATCH:
+            return Refusal("check_mismatch")
+        return VERIFIED if found == xlsx_verify.MATCH else UNVERIFIED
+    except Exception:  # a check that breaks says nothing about the file
+        return UNVERIFIED
+
+
+def _holds(path, data):
+    """Does the file hold exactly these bytes? False when it cannot be read: the write has landed."""
+    try:
+        with open(path, "rb") as file:
+            return file.read(len(data) + 1) == data
+    except Exception:
+        return False
 
 
 def root_refusal(root, forbidden, protected=None):
