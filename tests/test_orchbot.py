@@ -1080,6 +1080,7 @@ class FactsTest(BotCase):
                  "build/approvals": ["- unknown (build/approvals)"]}
         for gone, wants in cases.items():
             with self.subTest(gone=gone):
+                self.new_root()  # covered by test_neg_missing_source_rounds_never_remake_a_removed_folder
                 self.fixtures()
                 p = self.root / gone
                 if gone == "pace.json days":
@@ -1099,6 +1100,20 @@ class FactsTest(BotCase):
         b = orchbot.Bot(self.root, now=self.clock, sleep=self.sleeps.append)
         b.st = {"agreement": {"graduation": {"days": "x"}}}
         self.assertIn("- graduation: unknown (shadow.json)\n", b.facts())
+
+    def test_neg_missing_source_rounds_never_remake_a_removed_folder(self):
+        """FLAKERMTREE3: a folder that a round of the test above removed is not made again under its name."""
+        removed = []
+        real = shutil.rmtree
+
+        def rmtree(path, *args, **kw):
+            removed.append(Path(path))
+            return real(path, *args, **kw)
+
+        with mock.patch.object(shutil, "rmtree", rmtree):
+            self.test_each_missing_source_prints_unknown()
+        self.assertEqual([p.name for p in removed], [".git", "reports", "approvals"])
+        self.assertEqual([p for p in removed if p.exists()], [])
 
     def test_size_cap_trims_oldest_report_rows_first(self):
         self.fixtures()

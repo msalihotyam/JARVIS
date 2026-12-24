@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_app_store.PruneTests": 12.2,
+    "tests.test_orchbot.FactsTest": 1.8
+  }
+}

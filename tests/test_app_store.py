@@ -188,7 +188,8 @@ class PruneTests(StoreCase):
     def test_cut_off_deletion_is_not_listed_and_the_next_call_finishes_it(self):
         for step in ("shutil.rmtree", "os.unlink", "os.rmdir"):
             with self.subTest(step):
-                shutil.rmtree(self.base)
+                # A new base per round: a removed folder can stay for a moment.
+                self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"  # covered by test_neg_cut_off_deletion_rounds_never_share_a_base
                 shutil.copytree(self.template, self.base)
                 with patch.object(app_store, step.split(".")[0], wraps=getattr(app_store, step.split(".")[0])) as module:
                     getattr(module, step.split(".")[1]).side_effect = OSError("cut")
@@ -196,6 +197,19 @@ class PruneTests(StoreCase):
                 self.assertEqual(self.listed(), [3, 2, 1])
                 self.assertEqual(self.prune(3, 2), Pruned((self.commits[0],), ()))
                 self.assertEqual(sorted(os.listdir(self.base)), sorted(self.commits[1:]))
+
+    def test_neg_cut_off_deletion_rounds_never_share_a_base(self):
+        """FLAKERMTREE3: no round of the test above copies to a name that was used before."""
+        used = [self.base]
+        real = shutil.copytree
+        def copytree(source, target, *args, **kw):
+            if Path(source) == self.template:
+                used.append(Path(target))
+            return real(source, target, *args, **kw)
+        with patch.object(shutil, "copytree", copytree):
+            self.test_cut_off_deletion_is_not_listed_and_the_next_call_finishes_it()
+        self.assertEqual(len(used), 4)
+        self.assertEqual(len(set(used)), 4)
 
 
 class LinkTests(StoreCase):
