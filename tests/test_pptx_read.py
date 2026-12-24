@@ -50,6 +50,16 @@ class Element(ET.Element):
         return new
 
 
+class Few(Element):
+    """Gives only its first child when asked itself, and all of them when asked for iterchildren()."""
+
+    def __iter__(self):
+        return iter(self[:1])
+
+    def iterchildren(self):
+        return (self[at] for at in range(len(self)))
+
+
 def stands(node, place):
     """The text or tail as it stands in the XML."""
     return getattr(ET.Element, place).__get__(node)
@@ -185,6 +195,45 @@ class RefusedTests(Base):
     def test_text_cap_counts_every_line_exactly(self):
         slides = deck(Slide(title("One"), table([cell(para("a"))])), Slide(notes=[shape(para("b"))]))
         size = len(list_slides(slides).text) + 1
+        with mock.patch.object(pptx_read, "MAX_TOTAL_CHARS", size):
+            self.assertIsInstance(list_slides(slides), Listed)
+        with mock.patch.object(pptx_read, "MAX_TOTAL_CHARS", size - 1):
+            self.refused(slides, "too_many_chars")
+
+    def test_text_cap_stops_the_reading_of_a_page(self):
+        """Refused after the few pieces the cap has room for, not after the whole page was collected."""
+        run, many = "<a:r><a:t>0123456789</a:t></a:r>", 60
+        pages = {
+            "runs": shape(f"<a:p>{run * many}</a:p>"),
+            "fields": shape(f"<a:p>{run.replace('a:r>', 'a:fld>') * many}</a:p>"),
+            "paragraphs": shape(f"<a:p>{run}</a:p>" * many),
+            "shapes": shape(f"<a:p>{run}</a:p>") * many,
+            "title": shape(f"<a:p>{run}</a:p>" * many, place="title"),
+            "cells": table(*[[cell(f"<a:p>{run}</a:p>")]] * many),
+            "tails": shape(para("x")),
+        }
+        for name, shapes in pages.items():
+            for notes in (False, True):
+                with self.subTest(name=name, notes=notes):
+                    root = page("notes" if notes else "sld", [shapes])
+                    if name == "tails":
+                        for _ in range(many):
+                            node = ET.Comment("c")
+                            node.tail = "0123456789"
+                            root.find(f".//{{{A}}}t").append(node)
+                    first = page("sld", []) if notes else root
+                    slide = SimpleNamespace(element=first, has_notes_slide=notes)
+                    slide.notes_slide = SimpleNamespace(element=root)
+                    read = mock.Mock(side_effect=pptx_read._raw)
+                    with mock.patch.object(pptx_read, "MAX_TOTAL_CHARS", 100), mock.patch.object(pptx_read, "_raw", read):
+                        self.refused(deck(slide), "too_many_chars")
+                    self.assertLess(read.call_count, 40)
+
+    def test_text_cap_does_not_count_white_space_that_is_not_listed(self):
+        run = "<a:r><a:t>  a  \n\n   b  </a:t></a:r>"  # "a b " in the line
+        slides = deck(Slide(shape(f"<a:p>{run * 100}</a:p>", para(" " * 500)), table([cell(para("\n" * 500))])))
+        size = len(list_slides(slides).text) + 1
+        self.assertLess(size, 500)
         with mock.patch.object(pptx_read, "MAX_TOTAL_CHARS", size):
             self.assertIsInstance(list_slides(slides), Listed)
         with mock.patch.object(pptx_read, "MAX_TOTAL_CHARS", size - 1):
@@ -743,6 +792,33 @@ class AccountingTests(Base):
             slide.element.find(f".//{{{A}}}bodyPr").append(Entity(lambda: None))
             self.assertEqual(self.lines(slide)[1:], [f"1.1 {line} (1)"])
 
+    def test_class_that_gives_only_some_children_loses_no_text(self):
+        inner = '<p:ext uri="x"/><p:sldIdLst><p:sldId id="1"/><p:sldId id="2">LOST</p:sldId></p:sldIdLst>'
+        shapes = title("T"), shape(para("one"), para("two")), table([cell(para("a")), cell(para("b"), para("c"))])
+        shapes += picture(), group(shape(para("in")), shape(para("side"))), shape(para("24"), para("Dec"), place="dt")
+        slide = Slide(*shapes, after=f"<p:extLst>{inner}</p:extLst>")
+        for at, tail in enumerate((" more", " and more")):
+            slide.element.findall(f".//{{{A}}}t")[1].append(ET.Comment("c"))
+            slide.element.findall(f".//{{{A}}}t")[1][at].tail = tail
+        want = self.lines(slide)
+        self.assertEqual([want[1], *want[-2:]], ["1.1 text: one more and more", f"1.7 {ASIDE} (2)", f"1.8 {LEFT} (1)"])
+        nodes = [node for node in slide.element.iter() if type(node) is Element]
+        for tag in (*sorted({node.tag for node in nodes}), None):
+            with self.subTest(tag=tag):
+                some = [node for node in nodes if tag in (node.tag, None)]
+                for node in some:
+                    node.__class__ = Few
+                self.assertEqual(self.lines(slide), want)
+                for node in some:
+                    node.__class__ = Element
+
+    def test_element_in_a_text_that_its_class_does_not_give_is_refused(self):
+        slide = Slide(shape(para("x")))
+        text = slide.element.find(f".//{{{A}}}t")
+        text.extend([ET.Comment("c"), parse(f"<a:x {SPACES}>LOST</a:x>")])
+        text.__class__ = Few
+        self.refused(deck(slide), "bad_input:presentation")
+
     def test_date_footer_and_slide_number_have_one_line_of_their_own(self):
         number = '<a:p><a:fld id="{1}" type="slidenum"><a:t>7</a:t></a:fld></a:p>'
         shapes = shape(para("24 Dec"), place="dt"), shape(para("ACME"), place="ftr"), shape(number, place="sldNum")
@@ -796,10 +872,10 @@ class AccountingTests(Base):
         text = "\n".join([page.title or "", *(text for _, text in page.items)])
         return text, sum(int(line.split("(")[1][:-1]) for line in left), named
 
-    def test_no_text_vanishes_wherever_it_stands(self):
-        """The acceptance test of the series: LOST at the text and the tail of every element of every page."""
+    def sweep(self, pages):
+        """LOST at the text and the tail of every element of the pages: how often it was listed, counted, named."""
         ways = dict.fromkeys(("listed", "counted", "named"), 0)
-        for root, titles in self.fixtures():
+        for root, titles in pages:
             _, left, named = self.read(root, titles)
             inside = {inner for node in named for inner in node.iter()}
             for node in root.iter():
@@ -807,24 +883,75 @@ class AccountingTests(Base):
                 for place in ("text", "tail"):
                     if place == "text" and node.tag in (ET.Comment, ET.ProcessingInstruction):
                         continue
-                    old = stands(node, place)
+                    old, empty = stands(node, place), left
+                    if (old or "").strip():  # how many are left over without this piece
+                        setattr(node, place, None)
+                        empty = self.read(root, titles)[1]
                     setattr(node, place, (old or "") + " LOST-HERE")
                     text, now, _ = self.read(root, titles)
                     setattr(node, place, old)
-                    if "LOST-HERE" in text:
+                    whole = "".join(" " if ord(sign) < 32 or 127 <= ord(sign) < 160 else sign for sign in old or "")
+                    whole = " ".join(f"{whole} LOST-HERE".split())
+                    if whole in text or whole.replace("\\", "\\\\").replace("|", "\\|") in text:
                         way = "listed"
                     elif node in inside and not (place == "tail" and node in named):
                         way = "named"
                     else:
                         way = "counted"
+                    what, more = f"{way}: {place} of {str(node.tag)[-20:]}: {str(old)[:40]!r}", int(way == "counted")
+                    self.assertEqual(now, empty + more, what)
                     known = place == "text" and old in (STYLE, "style.visibility")  # not counted without LOST
-                    more = 1 if way == "counted" and (known or not (old or "").strip()) else 0
-                    self.assertEqual(now, left + more, f"{way}: {place} of {str(node.tag)[-20:]}")
+                    if (old or "").strip() and not known:
+                        self.assertEqual(left, empty + more, f"before, {what}")
                     ways[way] += 1
+        return ways
+
+    def test_no_text_vanishes_wherever_it_stands(self):
+        """The acceptance test of the series: every piece of every page is listed, counted or named."""
+        pages = self.fixtures()
+        with mock.patch.object(pptx_read, "MAX_TOTAL_CHARS", 2 * pptx_read.MAX_TOTAL_CHARS):  # one page is just full
+            ways = self.sweep(pages)
         self.assertGreater(min(ways.values()), 100, ways)
+
+    def test_the_sweep_sees_a_reader_that_loses_listed_text(self):
+        """Readers that lose a part of an a:t or of a tail in it only when there was text before."""
+        real, mark = pptx_read._raw, " LOST-HERE"
+        root = page("sld", [title("ab"), shape(para("abc"), para("abcd")), table([cell(para("a|b")), cell(para("ef"))])])
+        root.find(f".//{{{A}}}t").append(ET.Comment("c"))
+        root.find(f".//{{{A}}}t")[0].tail = "tail"
+
+        def losing(lose, name):
+            def raw(node, place="text"):
+                text = real(node, place)
+                old = text.removesuffix(mark)
+                listed = node.tag == f"{{{A}}}t" if name == "text" else node.tag is ET.Comment
+                return lose(text, old) if place == name and listed and text != old and old else text
+
+            return raw
+
+        losers = {
+            "marker": lambda text, old: old,
+            "marker of even length": lambda text, old: text if len(old) % 2 else old,
+            "marker of odd length": lambda text, old: old if len(old) % 2 else text,
+            "all": lambda text, old: "",
+            "text before the marker": lambda text, old: mark,
+        }
+        self.sweep([(root, ("title",))])
+        for name, lose in losers.items():
+            for place in ("text", "tail"):
+                if (name, place) == ("marker of odd length", "tail"):
+                    continue  # the one tail here has four letters
+                with self.subTest(name=name, place=place), mock.patch.object(pptx_read, "_raw", losing(lose, place)):
+                    with self.assertRaises(AssertionError):
+                        self.sweep([(root, ("title",))])
 
 
 class StaticTests(unittest.TestCase):
+    def test_docstring_says_what_reading_may_change(self):
+        text = " ".join(pptx_read.__doc__.split())
+        self.assertNotIn("The presentation is not changed", text)
+        self.assertIn("presentation.slides may rename slide parts or add an empty slide id list in memory", text)
+
     def test_only_pure_imports(self):
         tree = ast.parse(Path(pptx_read.__file__).read_text(encoding="utf-8"))
         names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}

@@ -1,8 +1,10 @@
 """List what a loaded PowerPoint presentation says, as numbered text (slice PPTXREAD1).
 
 Pure: no library import, no file, no network, no log. The caller hands in the loaded presentation; used are
-only presentation.slides and, per slide, .element, .has_notes_slide and .notes_slide.element. The presentation
-is not changed: notes_slide is asked for only where one exists, because the library would else make one.
+only presentation.slides and, per slide, .element, .has_notes_slide and .notes_slide.element. Nothing is saved
+here and no text is changed, but the library does more than read: presentation.slides may rename slide parts or
+add an empty slide id list in memory. notes_slide is asked for only where one exists, because the library would
+else make one.
 
 Every line has its own number and label in front, and text from the file never starts a line:
   slide 1: Title                       "slide 2, no title" without one; "slide 3 (hidden): ..." when hidden
@@ -194,6 +196,12 @@ def _named(node):
     return None if place is None else node.find(place)
 
 
+def _inside(node):
+    """Every child as it stands in the XML: the iteration of an element class may leave some out."""
+    walk = getattr(node, "iterchildren", None)
+    return node if walk is None else walk()
+
+
 class _Page:
     """The title and the (label, text) items of one slide or notes page. An item with label "row" belongs to
     the table before it."""
@@ -204,6 +212,7 @@ class _Page:
         self.items = []
         self._listed = set()  # the a:t elements whose text is in a line, and the bodies counted in _aside
         self._aside = 0  # pieces of text in the date, footer and slide number placeholders
+        self._chars = 0  # of the texts taken so far
         self._skipped = set()  # the nodes named in a "skipped" line, each with all that is in it
         tree = self._only(root, _P + "cSld", _P + "spTree")
         if tree is None:
@@ -228,7 +237,7 @@ class _Page:
             pieces = [_raw(node) if type(node.tag) is str else node.text or ""]
             if _is_id(node.tag, pieces[0]):
                 pieces.clear()
-            for child in node:
+            for child in _inside(node):
                 pieces.append(_raw(child, "tail"))
                 nodes.append(child)
             left += sum(1 for piece in pieces if _clean(piece))
@@ -265,7 +274,7 @@ class _Page:
         skipped when the walk comes to it; with gaps it also gives a None in its place."""
         part = _PARTS[node.tag]
         seen = set()
-        for child in node:
+        for child in _inside(node):
             tag = child.tag
             if tag in part.harmless or _passed(tag):
                 continue
@@ -343,13 +352,22 @@ class _Page:
             if child.tag == _A + "br":
                 parts.append(" ")
             for piece in self._children(child):
-                parts.append(_raw(piece))
-                for inner in piece:
+                parts.append(self._take(_raw(piece)))
+                for inner in _inside(piece):
                     if not _passed(inner.tag):  # the text in it would be lost
                         raise _Stop(BAD_PRESENTATION)
-                    parts.append(_raw(inner, "tail"))
+                    parts.append(self._take(_raw(inner, "tail")))
                 self._listed.add(piece)
         return level, _clean("".join(parts))
+
+    def _take(self, text):
+        """The text of one piece. Refuses a page as soon as its pieces alone are too long for the listing; white
+        space at their ends may fall away later, so it does not count."""
+        text = _SPACES.sub(" ", text)
+        self._chars += len(text.strip())
+        if self._chars > MAX_TOTAL_CHARS:
+            raise _Stop(TOO_MANY_CHARS)
+        return text
 
     def _joined(self, body):
         return " ".join(filter(None, (self._paragraph(paragraph)[1] for paragraph in self._children(body))))
