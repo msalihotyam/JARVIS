@@ -501,6 +501,55 @@ class OrderTest(Base):
         self.assertFalse(src.ack("tg.2"))  # not offered by the last take
         self.assertEqual(self.left("talk", "state", "tg_voice"), [])
 
+    def finish(self, *uids):
+        for n in uids:
+            self.q.put(n, doc(n))
+            self.q.move(n, "fetching")
+            self.q.move(n, "done", text="x")
+
+    def test_only_an_id_in_the_saved_cursor_counts_as_taken(self):
+        self.finish(1, 2)
+        self.q.put(3, doc(3))
+        self.q.move(3, "fetching")
+        self.q.move(3, "failed", reason="stopped")
+        cursor = Cursor()
+        src = work.MediaSource(self.q, cursor, stopped=lambda uid: uid == 3)
+        self.assertEqual(len(src.take(5)), 2)
+        self.assertEqual([src.taken(n) for n in (1, 2, 3)], [False] * 3)  # offered or skipped is not taken
+        with mock.patch.object(cursor, "save", return_value=False):
+            self.assertFalse(src.ack("tg.2"))
+        self.assertFalse(src.taken(2))
+        self.assertTrue(src.ack("tg.2"))
+        self.assertEqual([src.taken(n) for n in (1, 2, 4)], [False, True, False])
+        for text, want in (("5 7", [True, False, True]), ("5 7 x", [False] * 3), (None, [False] * 3)):
+            cursor.text = text
+            self.assertEqual([work.MediaSource(self.q, cursor).taken(n) for n in (5, 6, 7)], want)
+
+    def test_an_ack_that_waits_for_the_queue_does_not_block_its_question(self):
+        self.finish(1)
+        src, inside, got = work.MediaSource(self.q, Cursor()), threading.Event(), []
+        src.take(1)
+
+        class Told:  # the ack holds the source's lock when it first asks the queue
+            def __getattr__(_, name):
+                inside.set()
+                return getattr(self.q, name)
+        src._q = Told()
+        ack = threading.Thread(target=lambda: got.append(src.ack("tg.1")), daemon=True)
+
+        def ask():
+            with self.q._lock:  # as a full put holds it
+                ack.start()
+                inside.wait(30)
+                got.append(src.taken(1))
+        put = threading.Thread(target=ask, daemon=True)
+        put.start()
+        for t in (put, ack):
+            t.join(30)
+            self.assertFalse(t.is_alive())
+        self.assertTrue(inside.is_set())
+        self.assertEqual((got, src.taken(1)), ([False, True], True))
+
 
 class SlotTest(Base):
     def test_slot_puts_telegram_first_media_second_and_routes_acks(self):
@@ -751,6 +800,24 @@ class WireTest(tw.Base):
         lookalike = NS(**{f: getattr(good, f) for f in good.__dataclass_fields__})
         for bad in (sub, lookalike, None, telegram_client.plan_download({}, max_bytes=work.FILE_MAX)):
             self.assertIs(w._is_plan(bad), False)
+
+    def test_a_full_queue_on_the_wire_drops_only_what_the_saved_cursor_holds(self):
+        slot = self.build()[0]["tg_inbox"]
+        self.addCleanup(slot.close)
+        q, media = slot._worker._q, slot._media
+        for n in (1, 2):
+            q.put(n, doc(n))
+            q.move(n, "fetching")
+            q.move(n, "done", text="x" * 1000)
+        q._clock = lambda: 1800000000
+        media.take(5)
+        with mock.patch.object(talk_tg_media_queue, "KEEP_DONE", 0), \
+                mock.patch.object(talk_tg_media_queue, "MAX_FILE", q._end + talk_tg_media_queue._RESERVE):
+            self.assertEqual(q.put(3, doc(3)), talk_tg_media_queue.Refused("file_full"))
+            self.assertTrue(media.ack("tg.2"))
+            self.assertEqual(q.put(3, doc(3)).state, "queued")
+        self.assertEqual([e.update_id for e in q.finished(-1, 5)], [1])
+        self.assertEqual([i["id"] for i in media.take(5)], ["tg.1"])
 
     def test_one_queue_handed_to_both_and_the_worker_never_opens_one(self):
         real = talk_tg_media_queue.MediaQueue

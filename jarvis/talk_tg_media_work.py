@@ -753,6 +753,13 @@ class MediaSource:
                     self._after, self._acked = nums[0], set(nums[1:])
         except Exception:  # noqa: BLE001 - an unreadable cursor offers from the start; done ids dedupe downstream
             pass
+        self._saved = (self._after, frozenset(self._acked))  # what the cursor file holds; replaced whole
+
+    def taken(self, uid):
+        """True once the saved cursor holds uid: no restart offers it again. No lock and no queue call: the queue
+        asks under its own lock, while take and ack call the queue under theirs."""
+        after, acked = self._saved
+        return uid <= after or uid in acked
 
     def _was_stopped(self, uid):
         try:
@@ -817,6 +824,7 @@ class MediaSource:
                     return False  # nothing committed: the handle stays usable for a retry
                 self._ids.pop(value, None)
                 self._after, self._acked, self._refused = after, acked, set()
+                self._saved = (after, frozenset(acked))
                 return True
         except Exception:  # noqa: BLE001
             return False

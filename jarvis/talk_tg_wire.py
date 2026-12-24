@@ -611,7 +611,8 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
         return Off("failed")
     state = Path(root) / "talk" / "state"
     store = OffsetFile(state / OFFSET_NAME)
-    queue = talk_tg_media_queue.MediaQueue(state / QUEUE_NAME)  # K33: the one queue, handed to both
+    # K33: the one queue, handed to both; a full one drops only what the media cursor below says the core took
+    queue = talk_tg_media_queue.MediaQueue(state / QUEUE_NAME, taken=lambda uid: media.taken(uid))
     gated = tg if halt is None else Gate(tg, halt)
 
     def send(line):
@@ -650,7 +651,8 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
                                results=(telegram_client.Ok, telegram_client.Refused, telegram_client.Failed),
                                stuck=stuck, notice=send)
 
-    slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME), stopped=worker.stopped), worker, queue, busy=send,
+    media = work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME), stopped=worker.stopped)
+    slot = Background(inbox, store, media, worker, queue, busy=send,
                       intake=IntakeFile(state / INTAKE_NAME), status=status)
     return {"client": tg, "tg_inbox": slot, "delivery_log": keyed(state / DELIVERY_NAME),
             "chat_id": chat, "redact": talk_redact.redact}

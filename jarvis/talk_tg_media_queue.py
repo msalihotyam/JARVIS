@@ -11,7 +11,7 @@ by update_id to offer each done item again (it dedupes by item id). When an appe
 the file is first rewritten with the same lines in the same order, non-ASCII text as UTF-8 bytes instead of
 escapes; the rewrite replaces the file in one step, so a crash leaves the old one whole. When the append still does
 not fit, one more rewrite leaves out the lines of the oldest done entries (_old_done): never an open or failed
-entry, one of the KEEP_DONE last finished or one younger than KEEP_S. Single writer (K33): one open MediaQueue
+entry, one the core has not taken, one of the KEEP_DONE last finished or one younger than KEEP_S. Single writer (K33): one open MediaQueue
 per path holds an OS lock on <path>.lock until close(); a second one is refused queue_busy. No public method
 raises: a refusal is Refused(reason) with one ASCII reason word.
 """
@@ -226,10 +226,13 @@ class MediaQueue:
     missing, or whose lock file cannot be opened, is refused unreadable at open. A write that still finds the file at another size than this object last left it (a foreign raw
     append) is refused as file_changed and the object refuses until it is closed and reopened. Usable as a
     context manager; after close() every call is Refused("closed"). clock gives the unix time in seconds.
+    taken(update_id) is True once a saved cursor says the core took the item (MediaSource.taken); without it no
+    record is ever dropped. It runs under this queue's lock, so it must take no lock and call no queue method.
     """
 
-    def __init__(self, path, clock=time.time):
+    def __init__(self, path, clock=time.time, taken=None):
         self._clock = clock
+        self._taken = taken
         self._lock = _LOCK
         self._held = None  # the writer-lock fd, held until close()
         self._entries = {}  # update_id -> Entry, in put order
@@ -410,18 +413,26 @@ class MediaQueue:
             except OSError:  # the line is fsynced or rolled back already; the handle is not trusted: refuse until reload
                 self._broken = "write_failed"
 
+    def _was_taken(self, uid):
+        try:
+            return self._taken is not None and self._taken(uid) is True
+        except Exception:  # noqa: BLE001 - an unsure check keeps the record
+            return False
+
     def _old_done(self, over):
-        """The update_ids of the oldest done entries whose lines free over plus DROP_RESERVE bytes, or as many as may
-        go when those still free over, else none. OSError when the file is not the one memory holds.
+        """The update_ids of the oldest done entries the core has taken, whose lines free over plus DROP_RESERVE
+        bytes with what the rewrite saves on the other lines, or as many as may go when those still free over, else
+        none. OSError when the file is not the one memory holds.
 
         A line carries no write time: a done entry is as young as its message or the newest message queued
         before its done line, whichever is later (a message dated past the clock says nothing on others).
         """
         now = self._clock()
         cutoff = now - KEEP_S
-        if not any(e.state == "done" and e.descriptor.date <= cutoff for e in self._entries.values()):
+        if not any(e.state == "done" and e.descriptor.date <= cutoff and self._was_taken(e.update_id)
+                   for e in self._entries.values()):
             return frozenset()  # without reading the file: a full queue answers every put this way
-        size, done, newest, read, inside = {}, {}, 0, 0, False
+        size, steps, done, newest, read, spare, inside = {}, {}, {}, 0, 0, 0, False
         src, _ = self._opened(False)
         with src:
             while piece := src.readline(MAX_LINE + 1):
@@ -432,22 +443,30 @@ class MediaQueue:
                 inside = not piece.endswith(b"\n")
                 if line is None:
                     continue
-                uid = line["u"]
-                size[uid] = size.get(uid, 0) + len(self._dense(piece))  # what the rewrite would write for it
-                if line["s"] == "queued" and type(line["d"]["date"]) is int and newest < line["d"]["date"] <= now:
+                uid, state = line["u"], line["s"]
+                dense = len(self._dense(piece))  # what the rewrite would write for it
+                spare += len(piece) - dense
+                if state == "queued" and type(line["d"]["date"]) is int and newest < line["d"]["date"] <= now:
                     newest = line["d"]["date"]
-                elif line["s"] == "done" and getattr(self._entries.get(uid), "state", None) == "done":
-                    done.pop(uid, None)
-                    done[uid] = newest  # in the order they finished
-        gone, freed = set(), 0
+                entry = self._entries.get(uid)
+                if entry is None or entry.state != "done":
+                    continue
+                size[uid] = size.get(uid, 0) + dense
+                if state == "queued":
+                    steps.setdefault(uid, state)
+                elif _follows(entry.kind, steps.get(uid), state):  # a line the replay ignored finishes nothing
+                    steps[uid] = state
+                    if state == "done":
+                        done[uid] = newest  # in the order they finished
+        gone, freed = set(), spare
         for uid in list(done)[:max(0, len(done) - KEEP_DONE)]:
-            if max(done[uid], self._entries[uid].descriptor.date) > cutoff:
+            if max(done[uid], self._entries[uid].descriptor.date) > cutoff or not self._was_taken(uid):
                 continue
             gone.add(uid)
             freed += size[uid]
             if freed >= over + DROP_RESERVE:
                 break
-        return frozenset(gone) if freed >= over else frozenset()
+        return frozenset(gone) if freed >= over else frozenset()  # none gone: the plain rewrite had its turn
 
     def _compact(self, over, gone=frozenset()):
         """Rewrite the file denser: True once replaced, False when too little would be gained (over always is enough).

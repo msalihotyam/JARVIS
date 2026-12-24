@@ -995,6 +995,10 @@ class CrashTest(Base):
     OLD = NOW - 90 * DAY
 
     @staticmethod
+    def taken(uid):  # what the core's saved cursor says; a test puts its own in its place
+        return True
+
+    @staticmethod
     def item(uid, state="done", date=OLD, text="x" * 1000):
         """The raw lines the queue writes for one document that reached state."""
         rows = [{"u": uid, "s": "queued", "k": "document", "d": {
@@ -1008,7 +1012,7 @@ class CrashTest(Base):
         """The queue on raw, over bytes short of taking new(); consts are module constants for this test."""
         self.q.close()
         self.path.write_bytes(raw)
-        self.q = mq.MediaQueue(self.path, clock=lambda: self.NOW)
+        self.q = mq.MediaQueue(self.path, clock=lambda: self.NOW, taken=self.taken)
         self.addCleanup(self.q.close)
         held = len(self.q.pending(200)) + len(self.q.unfinished(200))
         consts["MAX_FILE"] = len(raw) + len(self.item(9999, "queued")) + (held + 1) * mq._RESERVE - over
@@ -1143,9 +1147,63 @@ class CrashTest(Base):
             self.assertEqual(self.entries(), held)  # memory still holds what the file holds
         self.reopen()
         self.assertEqual((self.entries(), self.q.counts["corrupt"], mq.MAX_FILE), (held, 0, limit))
-        self.q._clock = lambda: self.NOW
+        self.q._clock, self.q._taken = (lambda: self.NOW), self.taken
         self.assertEqual(self.new().state, "queued")
         self.assertEqual(self.gone((1, 2, 3)), [1, 2])
+
+    def test_neg_a_done_item_the_core_has_not_taken_never_goes(self):
+        def raises(uid):
+            raise OSError("cursor")
+        for name, taken in (("no one to ask", None), ("not taken", lambda uid: False), ("unsure", lambda uid: 1),
+                            ("no answer", lambda uid: None), ("raises", raises)):
+            with self.subTest(name), self.assertNoLogs(mq.__name__):
+                self.taken = taken
+                before = self.full(self.item(1) + self.item(2), KEEP_DONE=0)
+                with mock.patch.object(self.q, "_decode", side_effect=AssertionError("read")):
+                    self.assertRefused(self.new(), "file_full")
+                self.assertOldFile(before)
+                self.assertEqual([e.update_id for e in self.q.finished(-1, 10)], [1, 2])  # still offered
+        self.taken = lambda uid: uid in (2, 4)
+        self.full(b"".join(self.item(u) for u in range(1, 6)), KEEP_DONE=0)
+        self.assertEqual(self.new().state, "queued")
+        self.assertEqual(self.gone(range(1, 6)), [2, 4])
+        self.full(b"".join(self.item(u) for u in range(1, 6)), 2 * len(self.item(1)) + 1, KEEP_DONE=0)
+        self.assertRefused(self.new(), "file_full")  # the taken ones alone free too little
+
+    def test_what_the_rewrite_saves_counts_towards_the_need(self):
+        old = self.item(2, text="x" * 600)
+        raw = old + self.item(1, date=self.NOW, text="\u0131" * 100)  # written denser it saves 4 bytes a letter
+        raw += b"".join(self.item(u, date=self.NOW) for u in range(100, 130))  # so that 400 is no gain of its own
+        self.full(raw, 400 + len(old), KEEP_DONE=0)
+        self.assertGreater(mq.MAX_FILE // 64, 400)
+        self.assertEqual(self.new().state, "queued")
+        self.assertEqual(self.gone([1, 2, *range(100, 130)]), [2])
+        self.reopen()
+        self.assertEqual((self.gone((1, 2)), self.q.get(1).text), ([2], "\u0131" * 100))
+        self.full(raw, 400 + len(old) + 1, KEEP_DONE=0)
+        self.assertRefused(self.new(), "file_full")
+        self.assertOldFile(raw)
+        self.assertEqual(self.gone((1, 2)), [])
+
+    def test_neg_room_made_by_the_plain_rewrite_drops_nothing_and_appends_once(self):
+        self.full(self.item(1, text="\u0131" * 1000) + self.item(2), KEEP_DONE=0)  # the rewrite alone frees 4000
+        with self.assertNoLogs(mq.__name__):
+            self.assertEqual(self.new().state, "queued")
+        held = self.entries()
+        self.assertEqual(self.gone((1, 2)), [])
+        self.assertEqual(self.path.read_bytes().count(b'"u":9999,'), 1)
+        self.reopen()
+        self.assertEqual((self.entries(), self.q.counts["corrupt"]), (held, 0))
+
+    def test_neg_a_done_line_the_replay_ignores_does_not_finish_an_item(self):
+        again = b'{"u":1,"s":"done","t":"again"}\n'
+        self.full(self.item(1) + self.item(2) + self.item(3, date=self.NOW) + again, KEEP_DONE=0)
+        self.assertEqual(self.new().state, "queued")
+        self.assertEqual(self.gone((1, 2, 3)), [1, 2])  # the repeated line makes 1 no younger
+        first, *rest = self.item(1).splitlines(True)
+        self.full(first + again + self.item(2) + b"".join(rest), KEEP_DONE=1)
+        self.assertEqual(self.new().state, "queued")
+        self.assertEqual(self.gone((1, 2)), [2])  # nor did the early line finish it before 2
 
 
 class StaticTest(unittest.TestCase):
