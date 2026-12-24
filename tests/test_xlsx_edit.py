@@ -346,6 +346,75 @@ class RefusalTests(unittest.TestCase):
         self.assertEqual(apply_steps(self.formatted("0" * 255), [put("A4", 4_000_000)]), Edited(1))
         self.refused("number_outside_dates", put("A4", 4_000_000), make=lambda: self.formatted("y" + "0" * 254))
 
+    def default_format(self, number_format, factory=FakeWorkbook):
+        """A book whose cells without a style have this format; a built-in one is given by its number."""
+        wb = filled(factory)
+        custom = type(number_format) is str
+        style = types.SimpleNamespace(numFmtId=164 if custom else number_format)
+        if factory is FakeWorkbook:
+            wb._cell_styles, wb._number_formats = [style], []
+        else:
+            wb._cell_styles[0].numFmtId = style.numFmtId
+        if custom:
+            wb._number_formats.insert(0, number_format)
+        return wb
+
+    def test_bad_date_in_missing_cell_refused(self):
+        for factory in FACTORIES:
+            for number_format in (14, 22, 45, 47, "yyyy-mm-dd", "[h]:mm"):
+                def make():
+                    return self.default_format(number_format, factory)
+
+                for value in (4_000_000, 2_958_466.0, -4_000_000):
+                    with self.subTest(factory=factory.__name__, number_format=number_format, value=value):
+                        self.refused("number_outside_dates", put("A9", value), make=make)
+                        self.refused("number_outside_dates", append([["x", value]]), make=make)
+                        self.refused("number_outside_dates", add("Yeni"), put("C3", value, "Yeni"), make=make)
+                        self.refused("number_outside_dates", add("Yeni"), append([[value]], "Yeni"), make=make)
+                wb = make()
+                good = [put("A9", 2_958_465), append([[1, "4000000", True, None]])]
+                self.assertEqual(apply_steps(wb, good), Edited(2))
+        for number_format in (0, 2, 13, 23, 44, 48, 49, "0.00", '0 "adet/yd"'):  # no date: any number is fine
+            with self.subTest(number_format=number_format):
+                wb = self.default_format(number_format)
+                self.assertEqual(apply_steps(wb, [put("A9", 4_000_000), append([[4_000_000]])]), Edited(2))
+        self.refused("number_format_too_long", put("A9", 4_000_000), make=lambda: self.default_format("y" * 256))
+
+    def test_bad_default_format_is_a_typed_refusal(self):
+        wb = self.default_format("yyyy")
+        wb._number_formats.clear()
+        before = content(wb), keys(wb)
+        self.assertEqual(apply_steps(wb, [put("A9", 4_000_000)]), Refused("bad_input:workbook"))
+        self.assertEqual((content(wb), keys(wb)), before)
+
+    def test_book_without_styles_has_no_date_default(self):
+        for styles in ([], None):
+            with self.subTest(styles=styles):
+                wb = self.default_format(14)
+                wb._cell_styles = styles
+                self.assertEqual(apply_steps(wb, [put("A9", 4_000_000)]), Edited(1))
+
+    def test_bad_date_in_unstyled_cell_refused(self):
+        wb = self.default_format(14)
+        cell = wb.worksheets[0].cell(row=9, column=1)
+        cell.has_style = False  # made in memory: says General, but is saved without a style
+        self.assertEqual(apply_steps(wb, [put("A9", 4_000_000)]), Refused("number_outside_dates"))
+        cell.has_style = True
+        self.assertEqual(apply_steps(wb, [put("A9", 4_000_000)]), Edited(1))
+
+    def test_1904_book_first_date(self):
+        for epoch, first in ((None, -693_593), (datetime.datetime(1904, 1, 1), -695_055)):
+            def make():
+                wb = self.formatted("yyyy-mm-dd")
+                wb.epoch = epoch
+                return wb
+
+            with self.subTest(epoch=epoch):
+                for value in (first - 1, first - 0.5):
+                    self.refused("number_outside_dates", put("A4", value), make=make)
+                    self.refused("number_outside_dates", append([[value]]), make=make)
+                self.assertEqual(apply_steps(make(), [put("A4", first)]), Edited(1))
+
     def test_each_number_format_is_classified_once(self):
         wb = self.formatted("0.00", 150)
         wb.worksheets[0].cell(row=4, column=150).number_format = "0.000"
@@ -673,6 +742,18 @@ class ReloadTests(unittest.TestCase):
                     self.assertEqual(self.reload(wb).active["A1"].value.date(), datetime.date(9999, 12, 31))
                 self.refused("number_outside_dates", make("yyyy-mm-dd", epoch), put("A1", last + 0.999999999))
         self.assertEqual(apply_steps(make("yyyy-mm-dd"), [put("A1", "4000000"), put("A1", True), put("A1", None)]), Edited(3))
+        # a missing cell takes the book's default style; a 1904 book starts at year 1 too
+        wb = self.book(lambda ws: None)
+        wb._cell_styles[0].numFmtId = 14
+        wb = self.reload(wb)
+        self.refused("number_outside_dates", wb, put("B2", 4_000_000))
+        self.assertEqual(apply_steps(wb, [put("B2", 45_000)]), Edited(1))
+        self.refused("number_outside_dates", wb, put("B2", 4_000_000))  # the cell exists now, without a style
+        self.assertEqual(self.reload(wb).active["B2"].value.year, 2023)
+        wb = self.book(lambda ws: setattr(ws["A1"], "number_format", "yyyy-mm-dd"))
+        wb.epoch = datetime.datetime(1904, 1, 1)
+        self.assertEqual(apply_steps(wb, [put("A1", -695_055)]), Edited(1))
+        self.assertEqual(self.reload(wb).active["A1"].value, datetime.datetime(1, 1, 1))
 
     def test_streaming_workbooks_refused(self):
         data = io.BytesIO()

@@ -1,9 +1,10 @@
 """Apply edit steps to a workbook object that the caller hands in (V2 AC5, slice XLSXEDIT1).
 
 Pure: no library import, no file, no network, no log. Of the workbook only create_sheet, sheetnames,
-worksheets, read_only, write_only, data_only and epoch are used; of a sheet title, cell, merged_cells, tables and
-_cells. _cells is private, but it is the only way to look at the cells of a sheet without creating new
-ones; a sheet without it (streaming modes) is refused.
+worksheets, read_only, write_only, data_only, epoch, _cell_styles and _number_formats are used; of a sheet title,
+cell, merged_cells, tables and _cells. _cells is private, but it is the only way to look at the cells of a sheet
+without creating new ones; a sheet without it (streaming modes) is refused. The other two private ones are the
+only place that tells the format of a cell without a style of its own.
 
 A step is one plain dict with exactly these keys:
   {"op": "set_cell", "sheet": name, "cell": "B3", "value": value}
@@ -36,11 +37,13 @@ MAX_TOTAL_CHARS = 2_000_000  # new characters in one call
 MAX_SCAN = MAX_ROWS * MAX_COLUMNS  # existing cells looked at in one call, all touched sheets together
 MAX_INT = 2**53
 MAX_FLOAT = 9.99999999999999e307
-MIN_DATE = -693_593  # 0001-01-01 as a day number
+MIN_DATE = -693_593  # 0001-01-01 as a day number, 1900 date system
 MAX_DATE = 2_958_465  # 9999-12-31 as a day number, 1900 date system
 DATE_SHIFT = 1_462  # days between the 1900 and the 1904 date system
 DAY_END = 1 - 1 / 86_400_000  # part of the last day that is accepted; its last millisecond may round up to year 10000
 MAX_FORMAT = 255  # longest number format Excel knows
+FIRST_CUSTOM_FORMAT = 164  # number formats below it are built in and have no text in the workbook
+BUILTIN_DATES = frozenset([*range(14, 23), 45, 46, 47])  # the built-in ones that show a date or time
 
 BAD_WORKBOOK = "bad_input:workbook"
 BAD_STEPS = "bad_input:steps"
@@ -230,8 +233,11 @@ class _Plan:
         self.sheets = {ws.title: ws for ws in workbook.worksheets}
         self.known = {}
         self.count = len(workbook.sheetnames)  # two names may be equal when casefolded
+        self.workbook = workbook
+        self.min_date = MIN_DATE
         self.max_date = MAX_DATE
         if getattr(getattr(workbook, "epoch", None), "year", None) == 1904:
+            self.min_date -= DATE_SHIFT
             self.max_date -= DATE_SHIFT
         self.formats = {}  # number format -> shows a date
         self.looked = 0
@@ -319,18 +325,29 @@ class _Plan:
 
     def _check_date(self, sheet, row, column, value):
         """A number that is no date would be read back as an error value from a cell with a date format."""
-        if type(value) not in (int, float) or MIN_DATE <= value <= self.max_date + DAY_END:
+        if type(value) not in (int, float) or self.min_date <= value <= self.max_date + DAY_END:
             return
         cell = sheet.cells.get((row, column))
-        if cell is None:
-            return
-        number_format = cell.number_format or ""
+        if cell is None or not getattr(cell, "has_style", True):
+            number_format = self._default_format()  # saved without a style, so read back with the default one
+        else:
+            number_format = cell.number_format or ""
         if len(number_format) > MAX_FORMAT:
             raise _Stop(FORMAT_TOO_LONG)
         if number_format not in self.formats:
             self.formats[number_format] = _is_date_format(number_format)
         if self.formats[number_format]:
             raise _Stop(OUTSIDE_DATES)
+
+    def _default_format(self):
+        """Number format of the workbook's first cell style, the one of every cell without a style."""
+        styles = getattr(self.workbook, "_cell_styles", None)
+        if not styles:
+            return ""
+        index = styles[0].numFmtId
+        if index < FIRST_CUSTOM_FORMAT:
+            return "yyyy" if index in BUILTIN_DATES else ""
+        return self.workbook._number_formats[index - FIRST_CUSTOM_FORMAT]
 
     def _value(self, value):
         self.cells += 1

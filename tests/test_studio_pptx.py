@@ -591,6 +591,33 @@ class FakeLibraryRenderTests(unittest.TestCase):
                         with present(), fake_library(never):
                             self.assertEqual(render(deck(bullets(), table(rows, header=True))), bad("cell_script"))
 
+    def test_unassigned_greek_not_taken(self):
+        def never(*_):
+            raise AssertionError("a presentation was made")
+
+        unassigned = (
+            "\u038b\u038d\u03a2\u1f16\u1f17\u1f1e\u1f1f\u1f46\u1f47\u1f4e\u1f4f\u1f58\u1f5a\u1f5c\u1f5e\u1f7e\u1f7f"
+            "\u1fb5\u1fc5\u1fd4\u1fd5\u1fdc\u1ff0\u1ff1\u1ff5\u1fff")
+        for ch in unassigned:
+            with self.subTest(cell=ascii(ch)), present(), fake_library(never):
+                self.assertEqual(render(deck(table([["a", "\u0391" + ch]]))), bad("cell_script"))
+        blocks = [*range(0x384, 0x3e2), *range(0x3f0, 0x400), *range(0x1f00, 0x1fff)]
+        for ch in map(chr, blocks):  # every other sign of the blocks stays
+            self.assertEqual(bool(studio_pptx._CELL.fullmatch(ch)), ch not in unassigned, ascii(ch))
+
+    def test_thin_space_cell(self):
+        for ch in "\u200b\u200c\u2060\u3000\ufeff":  # no width, or as wide as an ideograph
+            with self.subTest(cell=ascii(ch)):
+                self.assertEqual(self.render(deck(table([["10" + ch + "000"]]))), bad("cell_script"))
+        for ch in "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f":
+            with self.subTest(cell=ascii(ch)):
+                cell = "10" + ch + "000" + ch + "\u20ba"
+                self.assertEqual(self.tables([[cell]], False)[0][1].cells[0][0].text, cell)
+                self.assertEqual(self.line_count(ch * 2, 12), 1)  # two units each, four on a line
+                self.assertEqual(self.line_count(ch * 3, 12), 2)
+                # more lines when the space is a place to break and the apostrophe is not
+                self.assertEqual(self.line_count(("b" * 9 + "'" + "b" * 8 + ch) * 3, 2), 3)
+
     def test_cell_text_that_can_be_measured_is_kept(self):
         for cell in (
             "\u00e7\u011f\u0131\u00f6\u015f\u00fc\u00c7\u011e\u0130\u00d6\u015e\u00dc \u00e2\u00ee\u00fb",

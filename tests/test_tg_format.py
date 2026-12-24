@@ -579,6 +579,25 @@ class TgTableTests(unittest.TestCase):
             self.assertIsNotNone(table_to_pre(table(["h"], [chr(c) * 16])), hex(c))
             self.refused(table(["h"], [chr(c) * 17]))
 
+    def test_narrow_pictograph_is_one_wide(self):
+        narrow = [0x1f322, 0x1f323, 0x1f394, 0x1f398, 0x1f3f1, 0x1f3f6, 0x1f4fe, 0x1f53e, 0x1f548, 0x1f54f, 0x1f57b,
+                  0x1f588, 0x1f5a3, 0x1f5a9, 0x1f5f9, 0x1f650, 0x1f67f, 0x1f6c6, 0x1f6ea, 0x1f6f2, 0x1f700, 0x1f776,
+                  0x1f780, 0x1f7d8, 0x1f800, 0x1f8ad, 0x1f900, 0x1f90b, 0x1f93b, 0x1f946, 0x1fa00, 0x1fa53, 0x1fa6d]
+        wide = [0x1f321, 0x1f324, 0x1f336, 0x1f3f3, 0x1f3f5, 0x1f3f7, 0x1f4fd, 0x1f4ff, 0x1f53d, 0x1f549, 0x1f54b,
+                0x1f570, 0x1f57a, 0x1f587, 0x1f590, 0x1f595, 0x1f5a4, 0x1f5a5, 0x1f5a8, 0x1f5fa, 0x1f64f, 0x1f680,
+                0x1f6c5, 0x1f6cb, 0x1f6e9, 0x1f6f0, 0x1f6f3, 0x1f7e0, 0x1f7eb, 0x1f90c, 0x1f93a, 0x1f93c, 0x1f947,
+                0x1fa70]
+        cells = [(chr(c), 1) for c in narrow] + [(chr(c), 2) for c in wide]
+        cells += [("\U0001f700\ufe0f", 2), ("\U0001f700\U0001f680", 3)]
+        for cell, width in cells:
+            self.assertEqual(table_to_pre(table(["h"], [cell])), "h\n" + "-" * width + "\n" + cell, ascii(cell))
+        for c in narrow:
+            self.assertIsNotNone(table_to_pre(table(["h"], [chr(c) * 32])), hex(c))
+            self.refused(table(["h"], [chr(c) * 33]))
+        # the padding of the next column follows the same width
+        self.assertEqual(table_to_pre(table(["abc", "n"], ["\U0001f700", "1"], ["\U0001f680", "2"])),
+                         "abc  n\n---  -\n\U0001f700    1\n\U0001f680   2")
+
     def test_table_becomes_pre_entity(self):
         text = "\n".join(["**Özet** 😀"] + table(["Ad", "Not"], ["Ali", "✅"], ["Ece", "*5*"]) + ["", "_son_"])
         plain, ents = to_entities(text)

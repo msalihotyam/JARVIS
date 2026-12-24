@@ -46,12 +46,15 @@ CHAR_WIDTH = EMU_PER_INCH * 11 // 80  # 18 pt x 0.55
 # characters XML 1.0 cannot carry (tab, LF and CR are not in it)
 _XML_INVALID = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\ud800-\\udfff\\ufffe\\uffff]")
 # all a table cell may hold, a closed list, because only this text can be measured: tab and line breaks, Latin,
-# Greek, Cyrillic, digits, ordinary punctuation, currency and arithmetic signs, and the marks of decomposed
-# Turkish letters behind their own letter
+# Greek (assigned letters only), Cyrillic, digits, ordinary punctuation, currency and arithmetic signs, thin and
+# other fixed spaces, and the marks of decomposed Turkish letters behind their own letter
 _CELL = re.compile(
     "(?:[gG]\u0306|[iI]\u0307|[oOuU]\u0308|[cCsS]\u0327|[aAiIuU]\u0302|["
     "\\t\\n\\x85\\u2028\\u2029 -~\u00a0-\u00ac\u00ae-\u024f\u0259\u1e00-\u1eff"  # Latin, no soft hyphen
-    "\u0384-\u03e1\u03f0-\u03ff\u1f00-\u1ffe\u0400-\u0481\u048a-\u052f"  # Greek, Cyrillic
+    "\u0384-\u038a\u038c\u038e-\u03a1\u03a3-\u03e1\u03f0-\u03ff\u1f00-\u1f15\u1f18-\u1f1d\u1f20-\u1f45"  # Greek
+    "\u1f48-\u1f4d\u1f50-\u1f57\u1f59\u1f5b\u1f5d\u1f5f-\u1f7d\u1f80-\u1fb4\u1fb6-\u1fc4\u1fc6-\u1fd3"
+    "\u1fd6-\u1fdb\u1fdd-\u1fef\u1ff2-\u1ff4\u1ff6-\u1ffe\u0400-\u0481\u048a-\u052f"  # Greek, Cyrillic
+    "\u2000-\u200a\u202f\u205f"  # spaces of a fixed width, no zero width one
     "\u2010-\u2015\u2018-\u2022\u2026\u2030\u2032\u2033\u2039\u203a\u2044"  # punctuation
     "\u2070\u2074-\u2079\u2080-\u2089\u20a0-\u20c0"  # raised and lowered digits, currency
     "\u2211-\u2213\u221a\u221e\u2248\u2260\u2261\u2264\u2265"  # arithmetic
@@ -61,15 +64,18 @@ _MARK = re.compile("[\u0302\u0306-\u0308\u0327]")  # takes no width of its own
 # closed lists of the characters at most one and at most two CHAR_WIDTH wide (Calibri, bold too); any other
 # one counts as four
 _ONE = re.compile("[ -$'-?\\[-ln-vx-~\u00e7\u011f\u0131\u00f6\u015f\u00fc]")
-_TWO = re.compile("[\\x20-\u017f\u0386-\u045f\u2010-\u2026\u20ac\u20ba\u2212\u2248\u2260\u2264\u2265]")
+_TWO = re.compile(
+    "[\\x20-\u017f\u0386-\u045f\u2000-\u200a\u202f\u205f\u2010-\u2026\u20ac\u20ba\u2212\u2248\u2260\u2264\u2265]"
+)
 _TAB = " " * 8
 _WORD = re.compile(" |[^ ]+")
 # where a word wider than a line may break: after a hyphen; after a slash, a closing sign or any other sign it
-# is not certain, and fewer places can mean more lines, so each rule is counted
-_PIECES = [
-    re.compile(rule)
-    for rule in ("[^\\-]*-|[^\\-]+", "[^\\-/]*[\\-/]|[^\\-/]+", "[^\\-?!)]*[\\-?!)]|[^\\-?!)]+", "\\w+\\W?|\\W")
-]
+# is not certain, and fewer places can mean more lines, so each rule is counted; the same for a thin space, which
+# some programs break at and others keep together
+_PIECES = [re.compile(rule) for rule in (
+    *(rule.replace("~", space) for space in ("", "\u2000-\u200a\u202f\u205f") for rule in (
+        "[^\\-~]*[\\-~]|[^\\-~]+", "[^\\-/~]*[\\-/~]|[^\\-/~]+", "[^\\-?!)~]*[\\-?!)~]|[^\\-?!)~]+")),
+    "\\w+\\W?|\\W")]
 _LINE_BREAK = re.compile("[\\n\\x85\\u2028\\u2029]")
 
 _KEYS = {

@@ -37,6 +37,19 @@ _WIDE = re.compile(
     "\U0001d300-\U0001d356\U0001d360-\U0001d376\U0001f004\U0001f0cf"
     "\U0001f170\U0001f171\U0001f17e\U0001f17f\U0001f18e\U0001f191-\U0001f19a\U0001f200-\U0001f265"
     "\U0001f300-\U0001faff\U00020000-\U0003fffd]")
+# signs inside the last blocks above that Unicode calls narrow and that are no emoji: one column
+_NARROW = re.compile(
+    "[\U0001f322\U0001f323\U0001f394\U0001f395\U0001f398\U0001f39c\U0001f39d\U0001f3f1\U0001f3f2\U0001f3f6"
+    "\U0001f4fe\U0001f53e-\U0001f548\U0001f54f\U0001f568-\U0001f56e\U0001f571\U0001f572"
+    "\U0001f57b-\U0001f586\U0001f588\U0001f589\U0001f58e\U0001f58f\U0001f591-\U0001f594"
+    "\U0001f597-\U0001f5a3\U0001f5a6\U0001f5a7\U0001f5a9-\U0001f5b0\U0001f5b3-\U0001f5bb"
+    "\U0001f5bd-\U0001f5c1\U0001f5c5-\U0001f5d0\U0001f5d4-\U0001f5db\U0001f5df\U0001f5e0\U0001f5e2"
+    "\U0001f5e4-\U0001f5e7\U0001f5e9-\U0001f5ee\U0001f5f0-\U0001f5f2\U0001f5f4-\U0001f5f9"
+    "\U0001f650-\U0001f67f\U0001f6c6-\U0001f6ca\U0001f6d3\U0001f6d4\U0001f6e6-\U0001f6e8\U0001f6ea"
+    "\U0001f6f1\U0001f6f2\U0001f700-\U0001f776\U0001f77b-\U0001f7d9\U0001f800-\U0001f80b"
+    "\U0001f810-\U0001f847\U0001f850-\U0001f859\U0001f860-\U0001f887\U0001f890-\U0001f8ad"
+    "\U0001f8b0\U0001f8b1\U0001f900-\U0001f90b\U0001f93b\U0001f946\U0001fa00-\U0001fa53"
+    "\U0001fa60-\U0001fa6d]")
 _TONE = re.compile("[\U0001f3fb-\U0001f3ff]")  # skin tone
 # Unicode's Emoji_Modifier_Base: only right after one of these is a skin tone drawn on the emoji
 _TONE_BASE = re.compile(
@@ -134,7 +147,7 @@ def _width(text):
             continue
         elif _TONE.match(ch) and _TONE_BASE.match(before):
             continue
-        elif _WIDE.match(ch):
+        elif _WIDE.match(ch) and not _NARROW.match(ch):
             total, last = total + 2, 2
         elif ch.isprintable() or _SPACE.match(ch):
             total, last = total + 1, 1
