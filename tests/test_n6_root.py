@@ -327,19 +327,23 @@ class N6RootTests(unittest.TestCase):
                 n6_shadow.load(self.home, read=n6.read)
         self.assertEqual(log.stat().st_size, 9 * row)
 
-    def test_own_notes_over_the_cap_give_their_last_whole_lines(self):
+    def test_own_notes_are_given_whole_up_to_the_cap_and_refused_over_it(self):
         n6 = self.n6()
         for text in ("first", "second", "third"):
             n6.note(text)
         size = self.notes.stat().st_size
-        with mock.patch.object(n6_root, "READ_MAX_BYTES", size - 1):
+        with mock.patch.object(n6_root, "READ_MAX_BYTES", size):
             texts = [json.loads(line)["text"] for line in n6.read(self.notes).splitlines()]
-        self.assertEqual(texts, ["second", "third"])
+        self.assertEqual(texts, ["first", "second", "third"])
+        for cap in (size - 1, size // 2, 1):
+            with self.subTest(cap=cap), mock.patch.object(n6_root, "READ_MAX_BYTES", cap), \
+                    self.assertRaisesRegex(PermissionError, f"notes.jsonl: {size} bytes, over the {cap} byte cap$"):
+                n6.read(self.notes)
 
-    def test_neg_only_the_notes_are_read_from_their_end(self):
+    def test_neg_no_file_is_read_from_its_end(self):
         n6, conveyor = self.n6(), self.event_log(b"1\n2\n3\n").parent
         for other in (conveyor / "events.jsonl", conveyor / "backlog.json", conveyor / "old" / "events.jsonl",
-                      self.home / "notes.jsonl", self.home / "n6" / "other.jsonl"):
+                      self.notes, self.home / "notes.jsonl", self.home / "n6" / "other.jsonl"):
             with self.subTest(other=other.name):
                 other.parent.mkdir(exist_ok=True)
                 other.write_bytes(b"1\n2\n3\n")
@@ -382,25 +386,24 @@ class N6RootTests(unittest.TestCase):
         log.write_bytes(b"123\n" * 9)
         taken = []
         with mock.patch.object(n6_root, "READ_MAX_BYTES", 8), self.bytes_read(taken), self.fixed_size(4):
-            for grown in (big, self.event_log(b"123\n" * 9)):
+            for grown in (big, log, self.event_log(b"123\n" * 9)):
                 with self.assertRaisesRegex(PermissionError, ": 9 bytes, over the 8 byte cap"):
                     n6.read(grown)
                 self.assertLessEqual(sum(taken), 9)  # the one byte more is how the growth is seen
                 taken.clear()
-            self.assertEqual(n6.read(log), "123\n" * 2)
-            self.assertLessEqual(sum(taken), 8)
-            taken.clear()
         with mock.patch.object(n6_root, "READ_MAX_BYTES", 8), self.bytes_read(taken), self.fixed_size(12):
-            self.assertEqual(n6.read(log), "123\n")  # 12 bytes at the stat: the cut is at byte 4
-            self.assertLessEqual(sum(taken), 8)
+            with self.assertRaisesRegex(PermissionError, ": 12 bytes, over the 8 byte cap"):
+                n6.read(log)
+            self.assertEqual(sum(taken), 0)  # over the cap at the stat: nothing of it is read
 
-    def test_neg_a_log_that_grows_over_the_cap_gives_no_half_line(self):
+    def test_neg_notes_that_grow_over_the_cap_are_refused(self):
         n6, log = self.n6(), self.notes
         log.parent.mkdir()
         log.write_bytes("1ş\n2ş\n3ş\n".encode())  # a row is four bytes, ş is two
         for cap in (5, 6, 7):
-            with self.subTest(cap=cap), mock.patch.object(n6_root, "READ_MAX_BYTES", cap), self.fixed_size(4):
-                self.assertEqual(n6.read(log), "1ş\n")
+            with self.subTest(cap=cap), mock.patch.object(n6_root, "READ_MAX_BYTES", cap), self.fixed_size(4), \
+                    self.assertRaisesRegex(PermissionError, f": {cap + 1} bytes, over the {cap} byte cap"):
+                n6.read(log)
 
     def test_neg_read_still_refuses_bytes_that_are_not_utf8(self):
         n6, bad = self.n6(), self.home / "bad.txt"
@@ -453,7 +456,7 @@ class N6RootTests(unittest.TestCase):
 
 
 class EventLogOverCapTests(unittest.TestCase):
-    """PK2DRILL1FIX2: a real shadow pass (n6_shadow_run.main) over an event log above the read cap."""
+    """A real shadow pass (n6_shadow_run.main) over an event log or N6 notes above the read cap."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=os.environ.get("TEMP"), ignore_cleanup_errors=True)
@@ -464,7 +467,7 @@ class EventLogOverCapTests(unittest.TestCase):
         rows = [ask] + [{"event": "push", "sha": str(number)} for number in range(20)]
         self.log = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
 
-    def shadow_pass(self, name, cap=None):
+    def shadow_pass(self, name, cap=None, notes=None):
         """(exit code, stderr, root) of one pass over a new root, on a fixed clock."""
         root = self.base / name
         lanes = {"A": {"finished": True, "status": "PASS", "started_ts": "100", "finished_ts": "160"},
@@ -480,6 +483,8 @@ class EventLogOverCapTests(unittest.TestCase):
                           ("build/n6/SHADOW_ON", b"")):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_bytes(data)
+        if notes is not None:
+            (root / "build/n6/notes.jsonl").write_bytes(notes)
 
         class Frozen(datetime):
             @classmethod
@@ -518,6 +523,43 @@ class EventLogOverCapTests(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(root / "build/n6/kpi.db")) as db:
                 dumps.append("\n".join(db.iterdump()).encode("utf-8"))
         self.assertEqual(dumps[0], dumps[1])
+
+    @staticmethod
+    def notes_with_an_old_refusal():
+        """N6 notes with lane A's refusal as the oldest line, so a tail of them would lose it."""
+        texts = ["A refused: denied"] + [f"filler {number} ş" for number in range(200)]
+        return "".join(json.dumps({"at": "2026-11-11T12:00:00+00:00", "text": text}, ensure_ascii=False) + "\n"
+                       for text in texts).encode("utf-8")
+
+    def test_neg_notes_over_the_cap_give_no_row_and_one_line_with_size_and_cap(self):
+        notes = self.notes_with_an_old_refusal()
+        size, log = len(notes), self.log
+        # The harder pass would note a refused branch and print a line for the log's NUL fill before it counts.
+        for name, tail, refused in (("plain", b"", False), ("harder", b"\0" * 8, True)):
+            for cap in (size - 1, size // 2):
+                self.log = log + tail
+                self.assertLess(len(self.log), cap)  # only the notes are over the cap
+                branch = mock.patch.object(runner, "branch_tip", side_effect=PermissionError("denied"))
+                with self.subTest(name, cap=cap), branch if refused else contextlib.nullcontext():
+                    code, err, root = self.shadow_pass(f"{name}{cap}", cap, notes)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(len(err.splitlines()), 1, err)
+                    self.assertTrue(err.startswith("n6_shadow failed: "), err)
+                    self.assertTrue(err.endswith(f"notes.jsonl: {size} bytes, over the {cap} byte cap\n"), err)
+                    self.assertFalse((root / "build/n6/kpi.db").exists())
+                    self.assertEqual((root / "build/n6/notes.jsonl").read_bytes(), notes)
+                    self.assertEqual(len((root / "build/n6" / runner.RUNNER_ERRORS).read_text("utf-8").splitlines()), 1)
+
+    def test_notes_at_the_cap_give_the_refusal_count_of_today(self):
+        notes = self.notes_with_an_old_refusal()
+        for name, cap in (("notes_whole", None), ("notes_at", len(notes))):  # None: the real cap
+            with self.subTest(name):
+                code, err, root = self.shadow_pass(name, cap, notes)
+                self.assertEqual((code, err), (0, ""))
+                counts = {(row.slice_id, row.source): row.security_incidents
+                          for row in kpi_rows(root / "build/n6/kpi.db")}
+                self.assertEqual(counts, {("A", "conveyor"): 0, ("A", "n6"): 1,
+                                          ("B", "conveyor"): 0, ("B", "n6"): 0})
 
 
 if __name__ == "__main__":

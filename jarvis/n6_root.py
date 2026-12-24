@@ -28,10 +28,10 @@ from jarvis.work_ports import build_ports
 # An allowlist, so a port added to build_ports later is refused until it is judged read-only
 # by EFFECT: "applied" is out because work_ports._ref runs update-ref when the ref is absent.
 SIGHT_PORTS = frozenset({"clock", "apply_intent", "tree_hash"})
-# Most bytes of one file ``N6.read`` takes. A bigger file is refused, the conveyor's event log too (18 MB in
-# Dec 2026, about 1.4 MB a day): a lane judged without its oldest events gets KPI rows that are never
-# corrected, so a shadow pass that cannot have the whole log judges no lane. Only of N6's own notes, which
-# decide no verdict, are the last whole lines in the cap read; a count in them starts at the first line read.
+# Most bytes of one file ``N6.read`` takes. A bigger file is refused, the conveyor's event log (18 MB in
+# Dec 2026, about 1.4 MB a day) and N6's own notes (0.9 MB) too: a lane judged without its oldest events, or
+# counted without its oldest refusals, gets KPI rows that are never corrected, so a shadow pass that cannot
+# have the whole of both judges no lane.
 READ_MAX_BYTES = 256 << 20
 # The read-only part of stage_git.ALLOWED (update-ref, worktree, pack/index-pack are out).
 SIGHT_GIT = frozenset({"rev-parse", "cat-file", "ls-tree", "diff-tree", "for-each-ref",
@@ -137,28 +137,17 @@ class N6:
         self._clock = clock
 
     def read(self, path: str | os.PathLike[str]) -> str:
-        """A file, report or local CI result; protected paths and files over the cap are refused, but of
-        N6's own notes (READ_MAX_BYTES) the last whole lines within the cap are given."""
+        """A file, report or local CI result, always whole; protected paths and files over the cap
+        (READ_MAX_BYTES) are refused."""
         checked = _guard(path)
         cap, data = READ_MAX_BYTES, bytearray()
-        # A link can make the notes and the event log one file; that file is the log, whichever name was asked.
-        grows = (checked == Path(self._notes).resolve()
-                 and not any(name.match("events.jsonl") for name in (Path(path), checked)))
         with checked.open("rb") as source:
             _check_opened(source.fileno(), checked)
             size = os.fstat(source.fileno()).st_size  # the size first, so nothing of a refused file is read
-            cut = grows and size > cap
-            if cut:
-                source.seek(size - cap)
-            # A file can grow while it is read: the notes are left there, of any other one byte more tells it.
-            room = cap if grows else cap + 1 if size <= cap else 0
+            room = cap + 1 if size <= cap else 0  # a file can grow while it is read: one byte more tells it
             while (left := room - len(data)) > 0 and (piece := source.read(min(1 << 20, left))):
                 data += piece
-        if grows and size < cap == len(data):
-            del data[data.rfind(b"\n") + 1:]  # it grew to the cap meanwhile: its last line can be half read
-        if cut:
-            del data[:data.find(b"\n") + 1 or None]  # the line the cut went through, or all of it
-        if len(data) > cap or (size > cap and not data):
+        if max(size, len(data)) > cap:
             # Size and cap come last: the runner logs only the end of a failure. Of a file that grew
             # over the cap meanwhile the size is what was read of it.
             raise PermissionError(f"N6 sight refuses {path}: {max(size, len(data))} bytes, over the {cap} byte cap")

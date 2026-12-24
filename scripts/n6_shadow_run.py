@@ -350,6 +350,7 @@ def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str,
             print(f"N6 {lane}: {error}", file=sys.stderr)
             return None
 
+    _read(n6, notes_path)  # over the read cap it fails the pass here, before a lane is judged, noted or printed
     if head is None:
         _git_dir(root)  # global git trouble fails the run once, not as a per-lane unknown
     deadline: float | None = None
@@ -384,7 +385,7 @@ def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str,
         print("n6_shadow: usage.json unreadable: no lane has a token reading this pass",
               file=sys.stderr)
         usage = {}  # R32: every lane's tokens read as missing, so none is judged; retried next pass
-    notes = _read(n6, notes_path)
+    notes = _read(n6, notes_path)  # again: git_head may have noted a refusal in this pass
     done = {(r.slice_id, r.source) for r in read_rows(db)} if db.is_file() else set()
     written = 0
     for rec in result["records"]:
