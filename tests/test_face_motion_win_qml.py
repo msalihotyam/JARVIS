@@ -170,6 +170,7 @@ class MorphTests(_Window):
         self.win.pChanged.disconnect(note)
         self.assertGreater(len(seen), 1)
         self.assertEqual(sorted(seen, reverse=to == 0), seen)
+        self.assertAlmostEqual(to, seen[-1], delta=0.01)       # drawn up to its end: it does not stop short and jump
 
     def test_a_third_state_half_way_starts_from_the_picture(self):
         for way in WAYS:
@@ -316,6 +317,108 @@ class MorphTests(_Window):
                 self.win.go("ring")
                 self.assertTrue(self.get("animating"))                         # the same scale: one picture
                 self.ends("ring")
+
+    def test_card_drop_between_scales_settles(self):
+        self.rest("reader")
+        x, y, *_size = self.rect("reader")
+
+        def screens(second):                                   # the dropped card lies on both, its place on the second
+            return [{"virtualX": 0, "virtualY": 0, "width": x, "height": 1040, "devicePixelRatio": 1},
+                    {"virtualX": x, "virtualY": 0, "width": 1920, "height": 1040, "devicePixelRatio": second}]
+        for second, glides in ((1.5, False), (1, True), (1.5, False)):
+            with self.subTest(second=second):
+                self.rest("reader")
+                self.win.setProperty("displays", screens(second))
+                self.win.setPosition(x - 200, y)
+                self.motion(SLOW)
+                self.win.snapCard()
+                self.assertEqual((glides, int(glides)), (self.get("animating"), len(self.running())))
+                if glides:
+                    self.half()
+                    self.win.setProperty("displays", screens(1.5))             # dropped again, now between two scales
+                    self.win.snapCard()
+                    self.assertEqual((False, []), (self.get("animating"), self.running()))
+                self.ends("reader")
+
+    def test_pane_request_during_motion_applied(self):
+        saved = QSignalSpy(self.win, SIGNAL("panelSettled(QString)"))
+        for way, (start, first, panel) in itertools.product(WAYS, (
+                ("ring", "reader", "full"), ("ring", "full", "reader"), ("reader", "ring", "full"),
+                ("full", "ring", "reader"), ("reader", "ring", "reader"), ("reader", "card", "full"))):
+            with self.subTest(way=way, start=start, first=first, panel=panel):
+                self.rest(start)
+                self.motion(SLOW, way)
+                if first == "card":                                            # a dropped card is on its way
+                    x, y, *_size = self.rect(start)
+                    self.win.setPosition(x - 200, y)
+                    self.win.snapCard()
+                else:
+                    self.win.go(first)
+                self.half()
+                before, count = self.outline(way), saved.count()
+                self.win.setProperty("windowMs", SHORT)
+                self.assertTrue(self.win.go(panel))
+                self.assertEqual((True, panel, count + 1), (*self.get("animating", "shellState"), saved.count()))
+                for old, new in zip(before, self.outline(way)):                # it goes on from the picture
+                    self.assertAlmostEqual(old, new, delta=2)
+                self.assertEqual(panel, self.store.load_card()["panel"])
+                self.ends(panel)
+
+    def test_mid_glide_scale_and_place(self):
+        still = (1, 1, 0, 0)
+        for start, end in (("ring", "reader"), ("ring", "full"), ("reader", "ring"), ("full", "ring"), ("reader", "full")):
+            with self.subTest(start=start, end=end):
+                back = end == "ring"
+                self.rest(end if back else start)
+                self.motion(SLOW, "surface")
+                self.win.go(start if back else end)
+                self.assertEqual(0, self.get("p"))
+                far = self.get("sx", "sy", "tx", "ty")                         # the end of the way that is no panel at rest
+                self.assertTrue(far[0] < 1 and far[1] <= 1 and far != still, far)
+                if "ring" in (start, end):
+                    self.assertTrue(all(a != b for a, b in zip(far, still)), far)
+                if back:
+                    self.rest(start)
+                    self.motion(SLOW, "surface")
+                    self.win.go(end)
+                self.half()
+                now = self.get("sx", "sy", "tx", "ty")
+                p = self.get("p")
+                a, b = (still, far) if back else (far, still)
+                for name, one, two, value in zip(("sx", "sy", "tx", "ty"), a, b, now):
+                    self.assertAlmostEqual(one + (two - one) * p, value, places=3, msg=name)
+                    if one != two:
+                        self.assertTrue(min(one, two) < value < max(one, two), (name, one, value, two))
+
+    def test_last_sample_near_target(self):
+        for way, (start, end) in itertools.product(WAYS, SIX):
+            with self.subTest(way=way, start=start, end=end):
+                self.rest(start)
+                self.motion(SHORT, way)
+                self.win.go(end)
+                self.glides(0, 1)                                              # its last assert: the last sample is the end
+                self.ends(end)
+
+    def test_native_fade_rises(self):
+        for start, end in (("reader", "full"), ("full", "reader"), ("ring", "reader")):
+            with self.subTest(start=start, end=end):
+                self.rest(start)
+                self.motion(SLOW, "native")
+                seen = []
+
+                def note(seen=seen):
+                    if self.running() and self.get("p") > 0.5:
+                        seen.append(self.get("p", "ink"))
+                self.win.pChanged.connect(note)
+                self.win.go(end)
+                self.ends(end)
+                self.win.pChanged.disconnect(note)
+                self.assertGreater(len({p for p, _ink in seen}), 1)
+                for (p, ink), (q, later) in zip(seen, seen[1:]):
+                    if q > p:
+                        self.assertGreater(later, ink)
+                self.assertGreaterEqual(seen[0][1], 0.6)
+                self.assertAlmostEqual(1, seen[-1][1], delta=0.01)
 
     def test_both_off_ways_and_a_missing_ring_rect_change_at_once(self):
         self.motion(0)
@@ -503,6 +606,48 @@ class ActionTests(_Window):
                 self.assertEqual((1, False), (cancel.call_count, bar.property("cancelShown")))
                 self.win.go(start)
                 self.assertTrue(self.get("animating"))                         # without it the window glides
+
+    def test_window_request_keeps_running_change(self):
+        for way, (start, end) in itertools.product(WAYS, SIX):
+            with self.subTest(way=way, start=start, end=end):
+                self.rest(start)
+                self.motion(SLOW, way)
+                self.win.go(end)
+                self.half()
+                self.ask()                                                      # the tray asks half way
+                shown = start if end == "ring" else end                         # the ring has no room for a question
+                self.assertEqual((False, shown), self.get("animating", "shellState"))
+                self.assertTrue(self.item("ctlPopup").property("visible"))
+                self.assertEqual(self.rect(shown), shell2.geo(self.win))
+                self.motion(SHORT)
+                self.item("ctlPopup").close()                                   # Vazgeç: the change that ran is not lost
+                self.ends(end)
+                self.assertEqual(shown, self.store.load_card()["panel"])
+
+    def test_cancel_control_at_ring(self):
+        bar = self.item("composer")
+
+        def button():                                                           # the ring's own cancel, in its dock
+            return next(i for i in shell2.walk(self.item("dockComposer")) if i.objectName() == "cancelTalk")
+        for state, way, start in itertools.product(("listening", "transcribing", "reviewing"), WAYS, ("reader", "full")):
+            with self.subTest(state=state, way=way, start=start):
+                self.dictate(state)
+                self.rest("ring")
+                shell2.frame(self, self.win)
+                self.assertTrue(button().isVisible())
+                size = button().width() / 2, button().height() / 2
+                place, geo = button().mapToScene(QPointF(*size)).toPoint(), shell2.geo(self.win)  # without motion
+                self.rest(start)
+                self.motion(SLOW, way)
+                self.win.go("ring")
+                self.assertEqual((False, "ring", geo), (*self.get("animating", "shellState"), shell2.geo(self.win)))
+                shell2.frame(self, self.win)
+                flow = self.face._dict._flow
+                with mock.patch.object(flow, "cancel", wraps=flow.cancel) as cancel:
+                    QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, place)
+                self.assertEqual((1, False), (cancel.call_count, bar.property("cancelShown")))
+                self.win.go(start)
+                self.assertTrue(self.get("animating"))                          # without it the window glides
 
     def test_a_card_or_a_stop_button_puts_the_window_at_rest(self):
         for name, begin in (("speaking", self.speaking), ("card", self.cards)):

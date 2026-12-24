@@ -203,7 +203,7 @@ Window {
         }, name)
     }
     function snapCard() {                                  // a dropped card slides to its place with the native window
-        if (!moves || unseen() || target === null)
+        if (!moves || unseen() || target === null || mixed(here(), target))
             settle()
         else
             start({from: "", to: shellState, native: true, card: true, ink: 1, ring: 1, a: here(), b: target, union: null},
