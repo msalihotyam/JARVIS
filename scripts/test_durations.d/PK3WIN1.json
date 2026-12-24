@@ -1,7 +1,7 @@
 {
   "version": 1,
   "classes": {
-    "tests.test_face_motion_win_qml.ActionTests": 8.4,
-    "tests.test_face_motion_win_qml.MorphTests": 33.4
+    "tests.test_face_motion_win_qml.ActionTests": 8.8,
+    "tests.test_face_motion_win_qml.MorphTests": 31.2
   }
 }

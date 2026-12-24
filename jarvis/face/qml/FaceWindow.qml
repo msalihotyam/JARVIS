@@ -271,11 +271,12 @@ Window {
         return {x: r.x + by, y: r.y + by, width: r.width - 2 * by, height: r.height - 2 * by}
     }
     function mixed(a, b) {                                 // screens of different scale: no one picture fits both
+        const r = join(a, b)                               // the way between counts too: a screen may lie there
         let seen = 0
         for (let i = 0; i < displays.length; i++) {
             const d = displays[i]
-            const hit = [a, b].some(r => r.x < d.virtualX + d.width && r.x + r.width > d.virtualX
-                                         && r.y < d.virtualY + d.height && r.y + r.height > d.virtualY)
+            const hit = r.x < d.virtualX + d.width && r.x + r.width > d.virtualX
+                        && r.y < d.virtualY + d.height && r.y + r.height > d.virtualY
             if (hit && seen !== 0 && seen !== d.devicePixelRatio)
                 return true
             if (hit)

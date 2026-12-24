@@ -333,12 +333,38 @@ class MorphTests(_Window):
                 self.motion(SLOW)
                 self.win.snapCard()
                 self.assertEqual((glides, int(glides)), (self.get("animating"), len(self.running())))
+                self.assertEqual((x if not glides else x - 200, y), shell2.geo(self.win)[:2])   # at once, no frame between
                 if glides:
                     self.half()
                     self.win.setProperty("displays", screens(1.5))             # dropped again, now between two scales
                     self.win.snapCard()
                     self.assertEqual((False, []), (self.get("animating"), self.running()))
+                    self.assertEqual(self.rect("reader"), shell2.geo(self.win))
                 self.ends("reader")
+
+    def test_a_screen_of_another_scale_on_the_way_settles(self):
+        x, y, wide, _high = self.rect("reader")
+        left = x - wide - 300                                  # the card's old place, clear of the middle screen
+
+        def screens(middle):                                   # the outer two, where it starts and ends, are alike
+            return [{"virtualX": left - 100, "virtualY": 0, "width": wide + 200, "height": 1040, "devicePixelRatio": 1},
+                    {"virtualX": x - 200, "virtualY": 0, "width": 100, "height": 1040, "devicePixelRatio": middle},
+                    {"virtualX": x - 100, "virtualY": 0, "width": 1920, "height": 1040, "devicePixelRatio": 1}]
+        for way, ask, middle in itertools.product(WAYS, ("card", "ring"), (1.5, 1)):
+            with self.subTest(way=way, ask=ask, middle=middle):
+                self.rest("reader")
+                self.win.setProperty("displays", screens(middle))
+                self.win.setPosition(left, y)
+                self.motion(SLOW, way)
+                end = "reader" if ask == "card" else ask
+                self.assertGreater(self.rect(end)[0], x - 100)                 # start and end do not touch the middle
+                self.win.snapCard() if ask == "card" else self.win.go(ask)
+                self.assertEqual((middle == 1, end), self.get("animating", "shellState"))
+                if middle != 1:
+                    self.assertEqual(self.rect(end), shell2.geo(self.win))
+                self.motion(SHORT)
+                self.win.setProperty("reducedMotion", True)
+                self.ends(end)
 
     def test_pane_request_during_motion_applied(self):
         saved = QSignalSpy(self.win, SIGNAL("panelSettled(QString)"))
@@ -364,39 +390,55 @@ class MorphTests(_Window):
                 self.assertEqual(panel, self.store.load_card()["panel"])
                 self.ends(panel)
 
+    def shape(self, name, way="surface") -> tuple:
+        """Where `name` is seen at rest, from its rect alone: the ring's disc or the panel inside its shadow."""
+        x, y, w, h = self.rect(name)
+        by = 0 if way == "native" or name == "full" else self.face.tokens["space_4" if name == "ring" else "space_8"]
+        return (x + by, y + by, w - 2 * by, h - 2 * by)
+
     def test_mid_glide_scale_and_place(self):
-        still = (1, 1, 0, 0)
-        for start, end in (("ring", "reader"), ("ring", "full"), ("reader", "ring"), ("full", "ring"), ("reader", "full")):
+        for start, end in SIX:
             with self.subTest(start=start, end=end):
-                back = end == "ring"
-                self.rest(end if back else start)
+                self.rest(start)
                 self.motion(SLOW, "surface")
-                self.win.go(start if back else end)
-                self.assertEqual(0, self.get("p"))
-                far = self.get("sx", "sy", "tx", "ty")                         # the end of the way that is no panel at rest
-                self.assertTrue(far[0] < 1 and far[1] <= 1 and far != still, far)
-                if "ring" in (start, end):
-                    self.assertTrue(all(a != b for a, b in zip(far, still)), far)
-                if back:
-                    self.rest(start)
-                    self.motion(SLOW, "surface")
-                    self.win.go(end)
+                self.win.go(end)
                 self.half()
-                now = self.get("sx", "sy", "tx", "ty")
-                p = self.get("p")
-                a, b = (still, far) if back else (far, still)
-                for name, one, two, value in zip(("sx", "sy", "tx", "ty"), a, b, now):
-                    self.assertAlmostEqual(one + (two - one) * p, value, places=3, msg=name)
-                    if one != two:
-                        self.assertTrue(min(one, two) < value < max(one, two), (name, one, value, two))
+                p, now = self.get("p"), self.get("sx", "sy", "tx", "ty")
+                a, b, seen = self.shape(start), self.shape(end), self.outline("surface")
+                drawn = tuple(one + (two - one) * p for one, two in zip(a, b))   # half way between the two shapes
+                panel = self.shape(start if end == "ring" else end)              # the panel that is laid out
+                one, two = self.rect(start), self.rect(end)
+                by = panel[0] - self.rect(start if end == "ring" else end)[0]    # its place in the window
+                want = (drawn[2] / panel[2], drawn[3] / panel[3],
+                        drawn[0] - min(one[0], two[0]) - by, drawn[1] - min(one[1], two[1]) - by)
+                for name, value, real in zip(("sx", "sy", "tx", "ty"), want, now):
+                    self.assertAlmostEqual(value, real, places=3, msg=name)
+                for value, real in zip(drawn, seen):
+                    self.assertAlmostEqual(value, real, places=1)
 
     def test_last_sample_near_target(self):
         for way, (start, end) in itertools.product(WAYS, SIX):
             with self.subTest(way=way, start=start, end=end):
                 self.rest(start)
-                self.motion(SHORT, way)
+                self.motion(SLOW, way)
                 self.win.go(end)
-                self.glides(0, 1)                                              # its last assert: the last sample is the end
+                self.half()                                                    # a real sample on the way
+                a, b, before = self.shape(start, way), self.shape(end, way), self.outline(way)
+                self.assertTrue(all(min(i, j) - 1 <= v <= max(i, j) + 1 for i, j, v in zip(a, b, before)), before)
+                self.assertTrue(any(abs(v - i) > 1 and abs(v - j) > 1 for i, j, v in zip(a, b, before)), before)
+                shown = []
+
+                def note(shown=shown, way=way):
+                    if self.running():
+                        shown.append(self.outline(way))
+                self.win.setProperty("windowMs", SHORT)
+                self.win.go(start)                                             # and on from there, in the short time
+                self.win.pChanged.connect(note)
+                self.win.go(end)
+                self.glides(self.get("p"), 1)
+                self.win.pChanged.disconnect(note)
+                for value, real in zip(b, shown[-1]):                          # drawn at its end before settle() puts it there
+                    self.assertAlmostEqual(value, real, delta=1)
                 self.ends(end)
 
     def test_native_fade_rises(self):
@@ -404,21 +446,18 @@ class MorphTests(_Window):
             with self.subTest(start=start, end=end):
                 self.rest(start)
                 self.motion(SLOW, "native")
-                seen = []
-
-                def note(seen=seen):
-                    if self.running() and self.get("p") > 0.5:
-                        seen.append(self.get("p", "ink"))
-                self.win.pChanged.connect(note)
                 self.win.go(end)
+                self.running()[0].setProperty("running", False)                # p is set by hand, no clock
+                self.assertTrue(self.get("animating"))
+                dim = self.get("dim")
+                seen = []
+                for p in (0.5, 0.6, 0.75, 0.9, 1):
+                    self.win.setProperty("p", p)
+                    seen.append(self.get("ink"))
+                    self.assertAlmostEqual(dim + (1 - dim) * (2 * p - 1), seen[-1], places=6)
+                self.assertEqual(sorted(set(seen)), seen)                      # it only rises
+                self.win.setProperty("reducedMotion", True)
                 self.ends(end)
-                self.win.pChanged.disconnect(note)
-                self.assertGreater(len({p for p, _ink in seen}), 1)
-                for (p, ink), (q, later) in zip(seen, seen[1:]):
-                    if q > p:
-                        self.assertGreater(later, ink)
-                self.assertGreaterEqual(seen[0][1], 0.6)
-                self.assertAlmostEqual(1, seen[-1][1], delta=0.01)
 
     def test_both_off_ways_and_a_missing_ring_rect_change_at_once(self):
         self.motion(0)
@@ -607,7 +646,8 @@ class ActionTests(_Window):
                 self.win.go(start)
                 self.assertTrue(self.get("animating"))                         # without it the window glides
 
-    def test_window_request_keeps_running_change(self):
+    def test_window_request_keeps_the_destination(self):
+        # Point 32: a question ends the motion at once (nothing waits for it) and keeps where the change was going.
         for way, (start, end) in itertools.product(WAYS, SIX):
             with self.subTest(way=way, start=start, end=end):
                 self.rest(start)
