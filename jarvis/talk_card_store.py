@@ -33,7 +33,7 @@ _LINES = re.compile(rb"(?:[\x20-\x7e]+\n)*")
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 # a name Windows reads in one way at the end of a path and in another in the middle of it
 _ODD_NAME = re.compile(r".*[ .]|(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3])(?: *\..*)?",
-                       re.IGNORECASE | re.DOTALL)
+                       re.IGNORECASE | re.DOTALL | re.ASCII)
 _FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
 # shortcut: one lock per process; the service is the only writer process, a second one is out of design
 _LOCK = threading.Lock()
@@ -118,7 +118,8 @@ class _CardFile:
 
     def load(self):
         """(records, size) from the file ([], 0 when absent), or a Refused."""
-        if _linked_parent(self._path):
+        parents = _parents(self._path)
+        if parents is None:
             return Refused("not_plain_file")
         try:
             seen = os.lstat(self._path)
@@ -132,7 +133,7 @@ class _CardFile:
             return Refused("too_large")
         try:
             with open(os.open(self._path, os.O_RDONLY | _FLAGS), "rb") as fh:
-                if not _in_place(self._path, fh.fileno()):
+                if not _in_place(self._path, fh.fileno(), parents):
                     return Refused("file_changed")
                 if not _same(seen, os.fstat(fh.fileno())):
                     return Refused("not_plain_file")
@@ -146,7 +147,8 @@ class _CardFile:
 
     def save(self, data, expected_size):
         """Append data if the file is still expected_size bytes long: None, or a Refused."""
-        if _linked_parent(self._path):
+        parents = _parents(self._path)
+        if parents is None:
             return Refused("not_plain_file")
         try:
             seen = os.lstat(self._path)
@@ -167,7 +169,7 @@ class _CardFile:
             return Refused("write_failed")
         try:
             with open(fd, "ab") as fh:
-                if not _in_place(self._path, fh.fileno()):
+                if not _in_place(self._path, fh.fileno(), parents):
                     return Refused("file_changed")  # a file just created there stays, empty
                 now = os.fstat(fh.fileno())
                 if (seen is not None and not _same(seen, now)) or now.st_size != expected_size:
@@ -184,39 +186,45 @@ def _refused(reason):
     return talk_card.Outcome(talk_card.REFUSED, reason)
 
 
-def _linked_parent(path):
-    """True when a folder above path is a symlink or junction, or cannot be looked at (a missing one is neither).
+def _parents(path):
+    """(st_dev, st_ino) of every folder above path (None for a missing one), or None when path is refused.
 
-    Also True for a path with an odd name in it: lstat would look at another folder than the open goes through.
+    Refused: a folder that is a symlink or junction or cannot be looked at, and a path with an odd name in it
+    (lstat would look at another folder than the open goes through).
+    Accepted limit: the walk ends at the root of path; what a subst or mapped drive letter stands for is not seen.
     """
     given, path = path, os.path.abspath(path)
     if _odd_name(given) or _odd_name(path):  # as given, and with the current folder
-        return True
+        return None
+    found = []
     while (folder := os.path.dirname(path)) != path:
         path = folder
         try:
             st = os.lstat(path)
         except FileNotFoundError:
+            found.append(None)
             continue
         except (OSError, ValueError):
-            return True
+            return None
         if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE:
-            return True
-    return False
+            return None
+        found.append((st.st_dev, st.st_ino))
+    return found
 
 
 def _odd_name(path):
     return any(_ODD_NAME.fullmatch(name) for name in re.split(r"[\\/:]", path))
 
 
-def _in_place(path, fd):
-    """True when the open file fd is the plain file at path, below plain folders.
+def _in_place(path, fd, parents):
+    """True when the open file fd is the plain file at path, below the same plain folders as before the open.
 
     Asked after the open and before the first byte: a folder swapped for a junction since the
     first look is seen here, and one swapped back again left another file (or none) at path.
-    Limit: a folder swapped, swapped back and swapped again between these two looks passes.
+    parents is the answer of that first look: a folder replaced while this walk runs is another one.
+    Limit: the same folder, moved behind a junction by two timed swaps, keeps its identity and passes.
     """
-    if _linked_parent(path):
+    if _parents(path) != parents:
         return False
     try:
         return _same(os.lstat(path), os.fstat(fd))

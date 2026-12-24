@@ -1,6 +1,7 @@
 """CARDSTORE1: the insert-only approval card store (restart rebuild, single use, fail closed)."""
 
 import contextlib
+import io
 import itertools
 import json
 import os
@@ -348,7 +349,8 @@ class ParentTest(_Base):
                 card = self.make(self.open(path))
                 self.assertEqual(self.open(path).cards, {card.card_id: card})
 
-        each(self, ["a b.c", " lead", ".hidden", "null", "console", "com10", "com", "x.nul", "nul_", "conin"], check)
+        each(self, ["a b.c", " lead", ".hidden", "null", "console", "com10", "com", "x.nul", "nul_", "conin",
+                    "CON\u0130N$.txt", "con\u0131n$", "cloc\u212a$"], check)  # no ASCII i or k: no device name
 
     @unittest.skipUnless(os.name == "nt", "junctions")
     def test_parent_turned_junction_refuses_an_open_store(self):
@@ -375,7 +377,7 @@ class ParentTest(_Base):
 
     def after_look(self, number, act):
         """act() runs right after the number-th look at the folders has answered."""
-        real, looks = cs._linked_parent, itertools.count(1)
+        real, looks = cs._parents, itertools.count(1)
 
         def look(path):
             answer = real(path)
@@ -383,7 +385,7 @@ class ParentTest(_Base):
                 act()
             return answer
 
-        return mock.patch.object(cs, "_linked_parent", look)
+        return mock.patch.object(cs, "_parents", look)
 
     @contextlib.contextmanager
     def detour(self, number):
@@ -408,6 +410,107 @@ class ParentTest(_Base):
         with self.after_look(number, away), mock.patch.object(os, "open", open_then_back):
             yield other
         self.assertEqual(opened, [self.path])
+
+    @contextlib.contextmanager
+    def two_swaps(self, number):
+        """After that look "state" is a junction to "other". The next look sees other/sub, and before it comes
+        to "state" that is a plain folder again, with a junction "sub" to other/sub in it."""
+        import _winapi
+        sub, other = os.path.dirname(self.path), os.path.join(self.dir, "other")
+        real, steps = os.lstat, []
+
+        def first():
+            os.rename(self.folder, os.path.join(self.dir, "moved"))
+            _winapi.CreateJunction(other, self.folder)
+            steps.append(1)
+
+        def lstat(path):
+            answer = real(path)
+            if path == sub and steps == [1]:
+                steps.append(2)
+                os.rmdir(self.folder)  # the junction only
+                os.mkdir(self.folder)
+                self.junction(os.path.join(other, "sub"), sub)
+            return answer
+
+        with self.after_look(number, first), mock.patch.object(os, "lstat", lstat):
+            yield
+        self.assertEqual(steps, [1, 2])
+
+    def below_sub(self):
+        """The card file is state/sub/cards.jsonl with one card in it, and other/sub holds a copy."""
+        self.path = os.path.join(self.folder, "sub", "cards.jsonl")
+        os.mkdir(os.path.dirname(self.path))
+        store = self.open()
+        card = self.make(store)
+        copy = os.path.join(self.dir, "other", "sub", "cards.jsonl")
+        os.makedirs(os.path.dirname(copy))
+        with open(copy, "wb") as fh:
+            fh.write(self.data())
+        return store, card, copy
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_load_refuses_two_swaps_around_the_second_look(self):
+        self.below_sub()
+        with self.two_swaps(1):
+            self.assert_refused("file_changed")
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_save_refuses_two_swaps_around_the_second_look(self):
+        store, card, copy = self.below_sub()
+        before = self.data()
+        with self.two_swaps(3):  # load looks twice, then save looks
+            out = store.resolve(tap(card.card_id))
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "file_changed"))
+        for path in (copy, os.path.join(self.dir, "moved", "sub", "cards.jsonl")):
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), before)
+
+    def test_another_plain_folder_in_the_place_of_a_parent_is_refused(self):
+        store, card, _ = self.below_sub()
+        before, moved = self.data(), os.path.join(self.dir, "moved")
+
+        def new_top():  # "sub" stays the same folder, only the one above it is another
+            os.rename(self.folder, moved)
+            os.mkdir(self.folder)
+            os.rename(os.path.join(moved, "sub"), os.path.dirname(self.path))
+
+        def other_folder():
+            os.rename(self.folder, moved + "2")
+            os.rename(os.path.join(self.dir, "other"), self.folder)
+
+        with self.after_look(1, new_top):
+            self.assert_refused("file_changed")
+        with self.after_look(3, other_folder):
+            out = store.resolve(tap(card.card_id))
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "file_changed"))
+        self.assertEqual(self.data(), before)  # the other folder's file
+
+    def test_a_refused_load_reads_no_byte(self):
+        self.make(self.open())
+        reads = []
+
+        class Raw(io.FileIO):
+            def readinto(self, buffer):
+                reads.append(len(buffer))
+                return super().readinto(buffer)
+
+            def readall(self):
+                reads.append(-1)
+                return super().readall()
+
+        def spy(fd, mode):
+            self.assertEqual(mode, "rb")
+            return io.BufferedReader(Raw(fd, mode))
+
+        with mock.patch.object(cs, "open", spy, create=True):
+            self.open()
+            self.assertTrue(reads)  # the spy sees the read of a good load
+            reads.clear()
+            with mock.patch.object(cs, "_in_place", return_value=False) as asked:
+                self.assert_refused("file_changed")
+            asked.assert_called_once()
+            self.assertEqual(reads, [])
 
     @unittest.skipUnless(os.name == "nt", "junctions")
     def test_load_refuses_a_parent_swapped_after_the_check(self):
