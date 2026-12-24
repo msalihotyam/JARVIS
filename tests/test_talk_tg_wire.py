@@ -1,4 +1,5 @@
 """TGWIRE1C: talk_tg_wire builds the phone pieces only behind K24; fake client and fake store reader only."""
+import dataclasses
 import os
 import tempfile
 import threading
@@ -9,10 +10,10 @@ from unittest import mock
 
 from jarvis import job_sources, job_stop, talk_redact, talk_tg_in, talk_tg_out, talk_tg_wire
 from jarvis import telegram_client, telegram_offset, telegram_token, tg_status
-from jarvis.face import local_service
+from jarvis.face import local_service, md_blocks, tg_render
 from tests.adversarial import each, narrow_stdout
 from tests.test_talk_tg_in import CHAT, text
-from tests.test_talk_tg_out import reply
+from tests.test_talk_tg_out import BIG, CHART, PNG, Log, reply
 
 SECRET = "123456789:AAH" + "s3cretVALUE_never-shown" * 2
 NOW = NS(now=lambda: 1700000000)
@@ -511,6 +512,132 @@ class WireStoppedTest(unittest.TestCase):
         source = Path(talk_tg_wire.__file__).read_text(encoding="utf-8")
         self.assertEqual(source.count("stopped=worker.stopped"), 1)
         self.assertEqual(source.count("work.MediaSource("), 1)
+
+
+class Uploads:
+    """A client whose upload is recorded with the file's bytes at that moment."""
+
+    def __init__(self, result=lambda: telegram_client.Ok({})):
+        self.result, self.got, self.calls = result, [], []
+
+    def upload(self, method, chat_id, path, name):
+        self.got.append((method, chat_id, Path(path).read_bytes(), name, Path(path).parent))
+        return self.result()
+
+    def call(self, method, body):
+        self.calls.append(body["text"])
+        return telegram_client.Ok({})
+
+
+class PicturesTest(unittest.TestCase):
+    """TGPHOTO1: the pictures port over tg_render and sendPhoto; every doubt is None or False."""
+
+    def setUp(self):
+        self.trip = no_socket(self)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.halt, self.client, self.blocks = threading.Event(), Uploads(), []
+
+    def pics(self, render=None, client=None, **kw):
+        def fake(block):
+            self.blocks.append(block)
+            return PNG
+        return talk_tg_wire.Pictures(client or self.client, talk_redact.redact, self.folder, self.halt,
+                                     parse=md_blocks.parse, render=render or fake, **kw)
+
+    def test_neg_photo_over_10_mib_not_sent(self):
+        self.assertEqual(telegram_client.UPLOAD_CAPS["sendPhoto"], 10 * 1024 * 1024)
+        with mock.patch.dict(telegram_client.UPLOAD_CAPS, {"sendPhoto": len(PNG)}):
+            self.assertEqual(self.pics().draw(CHART), PNG)
+            over = self.pics(render=lambda _b: PNG + b"x")
+            self.assertIsNone(over.draw(CHART))
+            log = Log()
+            talk_tg_out.step([reply(1, CHART)], log, self.client, NOW, {"enabled": True, "chat_id": CHAT},
+                             redact=talk_redact.redact, pictures=over)
+        self.assertEqual((self.client.got, self.client.calls), ([], [talk_tg_out.CHART_LINE]))
+
+    def test_neg_a_refusing_raising_or_odd_renderer_gives_none(self):
+        def boom(_block):
+            raise RuntimeError(CHART)
+        for render in (lambda _b: tg_render.Refused("timeout"), boom, lambda _b: None, lambda _b: "png",
+                       lambda _b: bytearray(PNG)):
+            self.assertIsNone(self.pics(render=render).draw(CHART))
+
+    def test_neg_only_one_whole_chart_or_table_is_drawn(self):
+        wide = "| " + " | ".join("abcdefghijklmnopqrstuvwxyz") + " |\n" + "| --- " * 26 + "|\n"
+        many = BIG + "\n" + "\n".join(f"| k{n} | 1 | x |" for n in range(5000))
+        for source in ("düz metin", "```py\nx\n```", CHART + "\n" + CHART, CHART + "\nson", "", None, 7, b"x",
+                       "```chart\n{}\n```", CHART[:-4], many, wide + "| 1 |\n" * 5000):
+            self.assertIsNone(self.pics().draw(source), str(source)[:80])
+        self.assertEqual(self.blocks, [])
+        doc = md_blocks.parse(CHART)
+        for change in ({"truncated": True}, {"refused": "internal"}):
+            with mock.patch.object(md_blocks, "parse", return_value=dataclasses.replace(doc, **change)):
+                self.assertIsNone(self.pics().draw(CHART))
+        self.assertEqual(self.blocks, [])
+
+    def test_neg_a_secret_only_the_picture_would_show_is_not_drawn(self):
+        key = "sk-ant-api03-" + "A" * 40
+        split = key[:4] + "**" + key[4:9] + "**" + key[9:]
+        escaped = "".join(f"\\u{ord(c):04x}" for c in key)
+        sources = [BIG.replace("Kalem 7", split), BIG.replace("| Ad |", f"| {split} |"),
+                   CHART.replace("Ciro", escaped), CHART.replace('"a"', f'"{escaped}"'),
+                   CHART.replace('"s"', f'"{escaped}"'),
+                   CHART.replace('"title"', f'"range_label":"{escaped[:240]}","title"')]
+        for source in sources:
+            self.assertIs(talk_redact.redact(source).flagged, False, source[:80])  # the source alone looks clean
+            self.assertIsNone(self.pics().draw(source), source[:80])
+        self.assertEqual(self.blocks, [])
+        self.assertEqual([self.pics().draw(source) for source in (CHART, BIG)], [PNG, PNG])
+
+    def test_neg_after_halt_nothing_is_drawn_or_sent(self):
+        self.halt.set()
+        self.assertIsNone(self.pics().draw(CHART))
+        self.assertIs(self.pics().send(PNG, CHAT), False)
+        self.assertEqual((self.blocks, self.client.got), ([], []))
+
+    def test_neg_only_ok_is_sent_and_no_file_stays(self):
+        def boom():
+            raise OSError("x")
+        for result, want in ((lambda: telegram_client.Ok({}), True), (lambda: None, False), (lambda: True, False),
+                             (lambda: telegram_client.Refused("timeout"), False), (boom, False)):
+            client = Uploads(result)
+            self.assertIs(self.pics(client=client).send(PNG, CHAT), want)
+            self.assertEqual(client.got, [("sendPhoto", CHAT, PNG, "resim.png", self.folder)])  # one try
+            self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertIs(self.pics().send("text", CHAT), False)
+        self.assertEqual((self.client.got, list(self.folder.iterdir())), ([], []))
+
+    def test_neg_a_missing_folder_is_false_and_a_held_file_keeps_the_answer(self):
+        with mock.patch.object(os, "unlink", side_effect=PermissionError("x")):
+            self.assertIs(self.pics().send(PNG, CHAT), True)
+        lost = talk_tg_wire.Pictures(self.client, talk_redact.redact, self.folder / "yok", self.halt,
+                                     parse=md_blocks.parse, render=tg_render.render)
+        self.assertIs(lost.send(PNG, CHAT), False)
+        self.assertEqual(len(self.client.got), 1)
+
+    def test_the_upload_goes_through_the_job_gate(self):
+        seen = []
+
+        def gate(text, send):
+            seen.append(text)
+            return send(text)
+        self.assertIs(self.pics(jobs=NS(send_to_phone=gate)).send(PNG, CHAT), True)
+        self.assertEqual((seen, len(self.client.got)), (["resim"], 1))
+        shut = NS(send_to_phone=lambda _text, _send: job_sources.Refused("busy"))
+        self.assertIs(self.pics(jobs=shut).send(PNG, CHAT), False)
+        self.assertEqual(len(self.client.got), 1)
+
+    def test_a_real_chart_and_table_reach_the_client_as_png(self):
+        pics = self.pics(render=lambda block: tg_render.render(block, timeout_s=60.0))
+        got = talk_tg_out.step([reply(1, "Rapor\n\n" + BIG + "\n\n" + CHART)], Log(), self.client, NOW,
+                               {"enabled": True, "chat_id": CHAT}, redact=talk_redact.redact, pictures=pics)
+        self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
+        self.assertEqual([one[2][:8] for one in self.client.got], [b"\x89PNG\r\n\x1a\n"] * 2)
+        self.assertEqual(self.client.calls, ["Rapor\n\n[tablo: yukarıda, 2. resim]\n\n[grafik: yukarıda, 1. resim]"])
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.trip.assert_not_called()
 
 
 if __name__ == "__main__":

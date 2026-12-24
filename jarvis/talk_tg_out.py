@@ -17,14 +17,17 @@ is refused, never defaulted open. names(reply key) -> file names is optional
 only, never a path or the files' content.
 TGFMT1B: a reply's bold, italic, code and small tables go as real formatting; any doubt sends
 the plain copy, the text exactly as written. A star, underscore or backtick that may be no markup is doubt.
+TGPHOTO1: pictures is optional: draw(source) -> PNG bytes | None and send(picture, chat_id) -> bool. With it a
+clean reply's charts and its tables too large for text go as pictures before the text, under the same one attempt
+record; one that is not drawn or not sent stays CHART_LINE or the table as written. Without it nothing changes.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from jarvis import talk_boundary as tb
 from jarvis.talk_mirror import plan_mirror
 from jarvis.telegram_out import Request, build_request
-from jarvis.tg_format import to_entities
+from jarvis.tg_format import _tables, to_entities
 
 SENT, FAILED, UNKNOWN, NONE = "sent", "failed", "unknown", "none"
 HELD_LINE = "[gizli içerik var; PC'de bak]"  # equals the filter's FIXED_LINE (tested)
@@ -34,6 +37,7 @@ VIEW_TEXT = {SENT: "telefon kopyası: gönderildi", FAILED: "telefon kopyası: g
              UNKNOWN: "telefon kopyası: belirsiz", NONE: ""}
 _CARD_LINE = "Onay PC'de: "  # equals the wire's PC_LINE (tested)
 DEFAULT_BUDGET, DEFAULT_CAP = 100, 20
+MAX_PHOTOS = 4  # TGPHOTO1: pictures of one reply
 _FATAL = (KeyboardInterrupt, SystemExit)
 _CHAT_LIMIT = 2**53
 _MAX_DIGITS = 9  # an attempt number suffix "#<n>" has at most this many digits
@@ -103,6 +107,7 @@ class _Run:
     def __init__(self, delivery_log, client, chat_id, budget, now, redact, names=None):
         self.log, self.client, self.chat_id, self.left, self.now = delivery_log, client, chat_id, budget, now
         self.redact, self.names, self.words = redact, names, None
+        self.budget, self.pictures = budget, None
 
     def _spend(self, need):
         if self.left < need:
@@ -132,6 +137,11 @@ class _Run:
             return FAILED  # the server or the client said no to this chunk (earlier chunks may have landed)
         return UNKNOWN  # timeout, broken response, raised: it may have reached the phone
 
+    def photo(self, picture):
+        """One picture, one try; True only when the port says it arrived."""
+        self._spend(1)
+        return _call(lambda: self.pictures.send(picture, self.chat_id)) is True
+
 
 def _call(fn):
     try:
@@ -158,8 +168,9 @@ def _flat(text):
     return text.translate(_BREAKS)
 
 
-def _charts(text):
+def _charts(text, put=None):
     """The text with each chart fence (closed or not, valid or not) as the one line CHART_LINE (pure).
+    put: optional fence source -> the text in its place (TGPHOTO1).
 
     Fences are tracked by the PC reader's rules: another fence's body is code and is copied as is, except a
     closed md/markdown fence, whose body is read one level deep like the PC does.
@@ -167,11 +178,11 @@ def _charts(text):
     if type(text) is not str or "chart" not in text.lower():
         return text
     lines = _flat(text.replace("\r\n", "\n")).split("\n")
-    out = _chart_lines(lines, False)
+    out = _chart_lines(lines, False, put)
     return "\n".join(out) if out != lines else text
 
 
-def _chart_lines(lines, nested):
+def _chart_lines(lines, nested, put=None):
     out, i = [], 0
     while i < len(lines):
         fence = _fence(lines[i])
@@ -184,9 +195,9 @@ def _chart_lines(lines, nested):
         while end < len(lines) and not (len(s := lines[end].strip()) >= size and s == char * len(s)):
             end += 1
         if word == "chart":
-            out.append(CHART_LINE)
+            out.append(put("\n".join(lines[i:end + 1])) if put else CHART_LINE)
         elif word in ("md", "markdown") and not nested and end < len(lines):
-            out += [lines[i], *_chart_lines(lines[i + 1:end], True), lines[end]]
+            out += [lines[i], *_chart_lines(lines[i + 1:end], True, put), lines[end]]
         else:
             out += lines[i:end + 1]
         i = end + 1
@@ -463,8 +474,58 @@ def _names_ok(names):
                     and n.strip(". ") == n for n in names))
 
 
-def _attempt(run, suffix, requests):
-    """Attempt record first, then the send, then the outcome. None when the record already existed."""
+def _swap(text, put):
+    """text with put(word, source, today's text) in place of each chart and of each table too large for text (pure).
+
+    The order is the same on every call: charts first, then tables."""
+    text = _charts(text, lambda source: put("grafik", source, CHART_LINE))
+    if any((_fence(line) or "`")[0] == "~" for line in _flat(text).split("\n")):
+        return text  # the table scan does not know "~~~" fences and would take their code for a table
+    out, at = [], 0
+    for start, (end, pre) in sorted(_tables(text).items()):
+        source = text[start:end]
+        if pre is None and not _card_lines(source):  # an approval card's line always stays text
+            out += [text[at:start], put("tablo", source, source)]
+            at = end
+    return "".join(out) + text[at:]
+
+
+def _pictures(line, run, base):
+    """{place in _swap's order: picture} for a clean reply whose own copy is base. Nothing is sent here."""
+    if run.pictures is None or line.kind != "reply" or not base or _held(base) or not _clean(line.text, run.redact):
+        return {}  # the whole text as written, chart sources included, has passed the filter
+    sources = []
+
+    def note(_word, source, old):
+        sources.append(source)
+        return old
+
+    _call(lambda: _swap(line.text, note))
+    # a picture costs one unit like a message; what one whole step cannot pay for stays text
+    picks = sources[:max(0, min(MAX_PHOTOS, run.budget - 3 - len(base)))]
+    if picks and run.left < 2 + len(base) + len(picks):
+        raise _Stop  # the next step has the budget: nothing is drawn or recorded now
+    drawn = {n: _call(lambda: run.pictures.draw(source)) for n, source in enumerate(picks)}
+    return {n: picture for n, picture in drawn.items() if type(picture) is bytes and picture}
+
+
+def _told(line, run, base, sent):
+    """The reply's copy with each sent picture named in its place, or base when that copy is refused or longer."""
+    places = iter(range(len(line.text)))
+
+    def put(word, _source, old):
+        n = next(places)
+        return f"[{word}: yukarıda, {sent.index(n) + 1}. resim]" if n in sent else old
+
+    copy = _call(lambda: _copy(replace(line, text=_swap(line.text, put)), run))
+    return copy if copy and not _held(copy) and len(copy) <= len(base) else base
+
+
+def _attempt(run, suffix, requests, line=None, pictures=None):
+    """Attempt record first, then the send, then the outcome. None when the record already existed.
+
+    TGPHOTO1: the pictures of line go first; the first one that fails ends them, and the text says which came."""
+    pictures = pictures or {}
     got = run.mark("attempt:" + suffix, "attempt", 2 + len(requests or ()))
     if got == "exists":
         return None
@@ -473,6 +534,13 @@ def _attempt(run, suffix, requests):
     if requests is None:
         run.mark("failed:" + suffix, FAILED)
         return FAILED
+    sent = []
+    for n, picture in pictures.items():
+        if not run.photo(picture):
+            break
+        sent.append(n)
+    if sent:
+        requests = _told(line, run, requests, sent)
     result = SENT
     for request in requests:
         result = run.send(request)
@@ -524,18 +592,21 @@ def _open(reply_lines, delivery_log, client, clock, settings, redact, names=None
         return Refusal("log_unknown")
 
 
-def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None):
+def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None,
+         pictures=None):
     """Send the phone copy of each reply without a delivery record, oldest first, within budget.
-    words: optional reply key -> short word for a failed reply (FAILSHOW1); None keeps FAILED_TEXT."""
-    return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact, names, words)
+    words: optional reply key -> short word for a failed reply (FAILSHOW1); None keeps FAILED_TEXT.
+    pictures: optional port for charts and large tables (TGPHOTO1); None keeps them text."""
+    return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact, names, words,
+                    pictures)
 
 
-def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None):
+def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None, pictures=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, cap = got
-    run.words = words
+    run.words, run.pictures = words, pictures
     order = sorted((line.time, k) for k, line in replies.items()
                    if "attempt:" + k not in keys and "skipped:" + k not in keys)
     # A notice covers the replies read up to its anchor (log position, not time: a late write can
@@ -559,7 +630,8 @@ def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None
                 raise _Stop
             skipped, done = skipped + 1, done + 1
         for k in fresh:
-            result = _attempt(run, k, _copy(replies[k], run))
+            base = _copy(replies[k], run)
+            result = _attempt(run, k, base, replies[k], _pictures(replies[k], run, base))
             done += 1
             if result is not None:
                 outcomes.append((k, result))
@@ -568,24 +640,28 @@ def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None
     return StepResult(tuple(outcomes), skipped, notice, len(order) - done)
 
 
-def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None):
+def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None,
+           pictures=None):
     """The only way to try a reply again: a numbered new attempt, same order and words as step()."""
-    return _guarded(_resend, key, reply_lines, delivery_log, client, clock, settings, redact, names, words)
+    return _guarded(_resend, key, reply_lines, delivery_log, client, clock, settings, redact, names, words,
+                    pictures)
 
 
-def _resend(key, reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None):
+def _resend(key, reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None, pictures=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, _ = got
-    run.words = words
+    run.words, run.pictures = words, pictures
     if type(key) is not str or key not in replies:
         return Refusal("no_such_reply")
     n = max(_numbers(key, keys), default=0) + 1
     if len(str(n)) > _MAX_DIGITS:
         return Refusal("attempt_limit")  # status() could not see a longer attempt number
     try:
-        result = _attempt(run, key if n == 1 else f"{key}#{n}", _copy(replies[key], run))
+        base = _copy(replies[key], run)
+        result = _attempt(run, key if n == 1 else f"{key}#{n}", base, replies[key],
+                          _pictures(replies[key], run, base))
     except _Stop:
         return Refusal("log_unknown")
     if result is None:

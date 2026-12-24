@@ -28,6 +28,10 @@ K24 off returns Off before any queue, thread or source exists.
 
 TGSTATUSWIRE1: a text that is only a status question (tg_status.is_status) is answered once by the intake
 thread from the service's job list, through the same gated send; it is never held for the brain.
+
+TGPHOTO1: Pictures is talk_tg_out's pictures port: a chart or large table drawn by the renderer it is
+given and sent with sendPhoto. No Telegram module imports the face package, so the service host has to make it (with
+md_blocks.parse and tg_render.render) and hand it to talk_tg_out.step and resend; nothing does that yet.
 """
 from __future__ import annotations
 
@@ -730,6 +734,68 @@ class PhoneSender:
             self._index.mark_phone(rec.attachment_id, "sent" if ok else "failed")
             return "ok" if ok else PhoneRefused("failed")
         return run
+
+
+def _shown(block):
+    """Every word the picture of a chart or table block shows, as one text for the filter."""
+    rows = [" | ".join("".join(inline.text for inline in cell) for cell in row) for row in (block.header, *block.rows)]
+    chart = [block.title, block.headline, block.delta, block.unit, block.range_label, *block.labels,
+             *(name for name, _values in block.series)]
+    return "\n".join(rows) + "\n" + " ".join(str(part) for part in chart if part not in (None, ""))
+
+
+class Pictures:
+    """talk_tg_out's pictures port (TGPHOTO1). folder must lie inside the client's store root: the picture is a
+    file there only while it is uploaded. parse and render are md_blocks.parse and tg_render.render, redact is the
+    phone filter, halt the host's stop event, jobs the Sources whose gate the upload goes through (as in
+    PhoneSender). Never raises; no reason is told or logged."""
+
+    def __init__(self, client, redact, folder, halt, *, parse, render, jobs=None):
+        self._client, self._redact, self._folder, self._halt = client, redact, folder, halt
+        self._parse, self._render, self._jobs = parse, render, jobs
+
+    def draw(self, source):
+        """PNG bytes of the one chart or table in source, or None."""
+        try:
+            return self._draw(source)
+        except Exception:  # noqa: BLE001 - no exception text: it could carry the reply
+            return None
+
+    def _draw(self, source):
+        if self._halt.is_set():
+            return None  # stop() does not wait for a drawing
+        doc = self._parse(source)
+        if doc.truncated or doc.refused or len(doc.blocks) != 1 or doc.blocks[0].kind not in ("chart", "table"):
+            return None
+        # dropped markup and JSON escapes can join a secret the filter did not see in the source
+        if self._redact(_shown(doc.blocks[0])).flagged is not False:
+            return None
+        got = self._render(doc.blocks[0])
+        return got if type(got) is bytes and len(got) <= telegram_client.UPLOAD_CAPS["sendPhoto"] else None
+
+    def send(self, picture, chat_id):
+        """One upload, no retry; True only when Telegram took it."""
+        try:
+            return not self._halt.is_set() and self._send(picture, chat_id)
+        except Exception:  # noqa: BLE001 - no exception text: it could carry a path
+            return False
+
+    def _send(self, picture, chat_id):
+        handle, path = tempfile.mkstemp(prefix="tgphoto-", suffix=".png", dir=self._folder)
+        try:
+            with os.fdopen(handle, "wb") as file:
+                file.write(picture)
+
+            def upload(_title=None):
+                return self._client.upload("sendPhoto", chat_id, path, "resim.png")
+
+            sent = upload() if self._jobs is None else self._jobs.send_to_phone("resim", upload)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass  # still held by a scanner: the answer below stays true
+        return type(sent) is telegram_client.Ok
 
 
 def phone_wiring(index, tg, wall, root, *, jobs=None):

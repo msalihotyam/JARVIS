@@ -1,6 +1,7 @@
 """TALKDLV1: Telegram text out sends the phone copy of each reply at most once (fake ports only)."""
 
 import ast
+import threading
 import types
 import unicodedata
 import unittest
@@ -819,6 +820,233 @@ class FormattedCopyTest(unittest.TestCase):
             self.assertEqual(set(got[0]), {"chat_id", "text", "disable_notification", "link_preview_options"})
         self.assertEqual(self.bodies("cevap"), [{"chat_id": 4242, "text": "cevap", "disable_notification": True,
                                                  "link_preview_options": {"is_disabled": True}}])
+
+
+CHART = "\n".join(["```chart", '{"type":"bar","title":"Ciro","labels":["a","b"],"series":[{"name":"s","values":[1,2]}]}',
+                   "```"])
+BIG = "\n".join(["| Ad | Tutar | Durum |", "| --- | --- | --- |", *(f"| Kalem {n} | {n * 10} | tamam |" for n in range(20))])
+SMALL = "\n".join(["| Ad | Tutar |", "| --- | --- |", "| kira | 10 |"])
+PNG = b"\x89PNG fake"
+
+
+class Pics:
+    """A pictures port: draw answers from a function, sends are recorded."""
+
+    def __init__(self, draw=lambda source: PNG, send=lambda: True, events=None):
+        self.answer, self.result, self.drawn, self.sent = draw, send, [], []
+        self.events = events if events is not None else []
+
+    def draw(self, source):
+        self.drawn.append(source)
+        return self.answer(source)
+
+    def send(self, picture, chat_id):
+        self.sent.append((picture, chat_id))
+        self.events.append(("photo",))
+        return self.result()
+
+
+class PictureTest(unittest.TestCase):
+    """TGPHOTO1: charts and large tables of a clean reply go as pictures; every doubt keeps today's text."""
+
+    def go(self, text, pics, settings=S, flt=clean, kind="reply"):
+        log, client, events = ports()
+        pics.events = events
+        got = out.step([reply(1, text, kind)], log, client, Clock(), settings, redact=flt, pictures=pics)
+        return got, [body["text"] for _method, body in client.calls], events
+
+    def today(self, text):
+        log, client, _ = ports()
+        step([reply(1, text)], log, client)
+        return [body["text"] for _method, body in client.calls]
+
+    def test_neg_render_refusal_sends_chart_line(self):
+        def boom(_source):
+            raise RuntimeError("x")
+        for draw in (lambda _s: None, boom, lambda _s: b"", lambda _s: "png", lambda _s: bytearray(PNG)):
+            pics = Pics(draw)
+            got, texts, _ = self.go("önce\n" + CHART + "\n" + BIG, pics)
+            self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
+            self.assertEqual(texts, self.today("önce\n" + CHART + "\n" + BIG))
+            self.assertIn(out.CHART_LINE, texts[0])
+            self.assertEqual((len(pics.drawn), pics.sent), (2, []))
+
+    def test_neg_photo_sent_at_most_once(self):
+        def boom():
+            raise OSError("x")
+        for result in (lambda: True, lambda: False, lambda: None, lambda: 1, boom):
+            log, client, _ = ports()
+            pics = Pics(send=result)
+            for _ in range(3):
+                out.step([reply(1, CHART)], log, client, Clock(), S, redact=clean, pictures=pics)
+            self.assertEqual(pics.sent, [(PNG, 4242)])
+            self.assertEqual(len(client.calls), 1)
+
+    def test_neg_no_attempt_record_no_photo(self):
+        for mode in ("failed", "unknown", "raises", "landed", "exists"):
+            log, client, _ = ports(fault=lambda key: mode)
+            pics = Pics()
+            out.step([reply(1, CHART)], log, client, Clock(), S, redact=clean, pictures=pics)
+            self.assertEqual((pics.sent, client.calls), ([], []), mode)
+
+    def test_neg_two_hosts_at_once_send_one_photo(self):
+        lock, both = threading.Lock(), threading.Barrier(2)
+
+        class Shared(Log):
+            def append(self, key, line):
+                with lock:
+                    return super().append(key, line)
+
+        def draw(_source):
+            both.wait(60)  # both hosts read the log before either one records its attempt
+            return PNG
+        log, client, pics = Shared(), Client(), Pics(draw)
+        hosts = [threading.Thread(target=out.step, args=([reply(1, CHART)], log, client, Clock(), S),
+                                  kwargs={"redact": clean, "pictures": pics}) for _ in range(2)]
+        for host in hosts:
+            host.start()
+        for host in hosts:
+            host.join()
+        self.assertEqual((len(pics.drawn), len(pics.sent), len(client.calls)), (2, 1, 1))
+
+    def test_neg_secret_reply_sends_no_photo(self):
+        key = "sk-ant-api03-" + "A" * 40
+        for text in (CHART.replace("Ciro", key), CHART + "\napi_key: " + key, BIG.replace("Kalem 7", key)):
+            pics = Pics()
+            self.go(text, pics, flt=redact)
+            self.assertEqual((pics.drawn, pics.sent), ([], []))
+        pics = Pics()
+        self.go(CHART, pics, flt=redact)
+        self.assertEqual(len(pics.sent), 1)  # the same filter lets a clean chart through
+
+    def test_neg_other_kinds_and_a_held_or_missing_copy_send_no_photo(self):
+        for kind in ("failed", "refused"):
+            pics = Pics()
+            self.go(CHART, pics, kind=kind)
+            self.assertEqual(pics.drawn, [])
+        pics = Pics()
+        _, texts, _ = self.go(CHART, pics, flt=lambda t: type("R", (), {"flagged": "```" not in t})())
+        self.assertEqual((texts, pics.drawn), ([out.HELD_LINE], []))
+        with mock.patch.object(out, "_copy", return_value=None):
+            got, texts, _ = self.go(CHART, pics)
+        self.assertEqual((got.outcomes, texts, pics.drawn), ((("reply:r1", "failed"),), [], []))
+
+    def test_neg_message_cap_counts_photos(self):
+        log, client, _ = ports()
+        pics, small = Pics(), dict(S, budget=8)
+        lines = [reply(1, "\n".join([CHART] * 4)), reply(2, CHART)]
+        got = out.step(lines, log, client, Clock(), small, redact=clean, pictures=pics)
+        self.assertEqual((got.outcomes, got.pending), ((("reply:r1", "sent"),), 1))
+        self.assertEqual((len(pics.sent), len(client.calls), len(pics.drawn)), (4, 1, 4))  # r2: not even drawn
+        got = out.step(lines, log, client, Clock(), small, redact=clean, pictures=pics)
+        self.assertEqual((got.outcomes, len(pics.sent), len(client.calls)), ((("reply:r2", "sent"),), 5, 2))
+
+    def test_neg_a_long_reply_gets_only_the_photos_its_budget_pays_for(self):
+        text = "\n".join([CHART] * 4) + "\n" + "\n".join(["kelime " * 100] * 9)
+        self.assertEqual(len(self.today(text)), 2)
+        pics = Pics()
+        got, texts, _ = self.go(text, pics, settings=dict(S, budget=8))
+        self.assertEqual((got.outcomes, len(pics.drawn), len(pics.sent), len(texts)), ((("reply:r1", "sent"),), 3, 3, 2))
+
+    def test_neg_a_photo_whose_budget_is_gone_is_not_sent(self):
+        run = out._Run(None, None, 4242, 0, 1000, clean)
+        run.pictures = Pics()
+        with self.assertRaises(out._Stop):
+            run.photo(PNG)
+        self.assertEqual(run.pictures.sent, [])
+
+    def test_neg_at_most_max_photos_of_one_reply(self):
+        pics = Pics()
+        _, texts, _ = self.go("\n".join([CHART] * 6), pics)
+        self.assertEqual((out.MAX_PHOTOS, len(pics.drawn), len(pics.sent)), (4, 4, 4))
+        self.assertEqual(texts[0].split("\n")[3:], ["[grafik: yukarıda, 4. resim]"] + [out.CHART_LINE] * 2)
+
+    def test_neg_the_first_failed_photo_ends_the_photos(self):
+        answers = iter([True, False, True])
+        pics = Pics(send=lambda: next(answers))
+        got, texts, _ = self.go("\n".join([CHART] * 3), pics)
+        self.assertEqual((got.outcomes, len(pics.sent)), ((("reply:r1", "sent"),), 2))
+        self.assertEqual(texts, ["\n".join(["[grafik: yukarıda, 1. resim]"] + [out.CHART_LINE] * 2)])
+
+    def test_neg_only_a_plain_true_counts_as_arrived(self):
+        for odd in (1, "ok", object(), [True], None):
+            pics = Pics(send=lambda odd=odd: odd)
+            _, texts, _ = self.go(CHART, pics)
+            self.assertEqual((len(pics.sent), texts), (1, [out.CHART_LINE]))
+
+    def test_neg_small_table_card_line_and_tilde_fence_stay_text(self):
+        card = BIG.replace("| Kalem 3 | 30", "Onay PC'de: Kalem 3 | 30")
+        self.assertEqual([pre for _end, pre in out._tables(card).values()], [None])  # a large table all the same
+        for text in (SMALL, card, "~~~\n" + BIG + "\n~~~", "```\n" + BIG + "\n```"):
+            pics = Pics()
+            _, texts, _ = self.go(text, pics)
+            self.assertEqual((pics.drawn, texts), ([], self.today(text)))
+
+    def test_neg_a_refused_longer_or_broken_new_text_keeps_todays_text(self):
+        pics = Pics()
+        _, texts, _ = self.go(CHART, pics, flt=lambda t: type("R", (), {"flagged": "yukar" in t})())
+        self.assertEqual((texts, len(pics.sent)), ([out.CHART_LINE], 1))
+        full = CHART + "\n" + "a" * (4000 - len(out.CHART_LINE) - 1)  # the longer line would need a second message
+        self.assertEqual(len(self.today(full)), 1)
+        _, texts, _ = self.go(full, Pics())
+        self.assertEqual(texts, self.today(full))
+        with mock.patch.object(out, "replace", side_effect=RuntimeError("x")):
+            _, texts, _ = self.go(CHART, Pics())
+        self.assertEqual(texts, [out.CHART_LINE])
+
+    def test_neg_a_broken_scan_of_one_reply_does_not_stop_the_pass(self):
+        log, client, _ = ports()
+        pics = Pics()
+        with mock.patch.object(out, "_swap", side_effect=RuntimeError("x")):
+            got = out.step([reply(1, CHART), reply(2, "iki")], log, client, Clock(), S, redact=clean, pictures=pics)
+        self.assertEqual((got.outcomes, pics.drawn), ((("reply:r1", "sent"), ("reply:r2", "sent")), []))
+
+    def test_chart_sent_as_photo(self):
+        pics = Pics()
+        got, texts, events = self.go("önce\n" + CHART + "\nsonra", pics, flt=redact)
+        line = "önce\n[grafik: yukarıda, 1. resim]\nsonra"
+        self.assertEqual((got.outcomes, texts), ((("reply:r1", "sent"),), [line]))
+        self.assertEqual((pics.drawn, pics.sent), ([CHART], [(PNG, 4242)]))
+        self.assertEqual(events[1:], [("append", "attempt:reply:r1", "ok"), ("photo",), ("call", line),
+                                      ("append", "sent:reply:r1", "ok")])
+
+    def test_large_table_sent_as_photo_beside_a_small_one(self):
+        pics = Pics()
+        text = "\n\n".join(["Rapor", BIG, SMALL, CHART])
+        _, texts, _ = self.go(text, pics, flt=redact)
+        self.assertEqual(pics.drawn, [CHART, BIG])  # charts first, whatever the order in the text
+        self.assertIn("[tablo: yukarıda, 2. resim]", texts[0])
+        self.assertIn("[grafik: yukarıda, 1. resim]", texts[0])
+        self.assertIn("kira", texts[0])
+        self.assertNotIn("Kalem", texts[0])
+
+    def test_chart_in_a_markdown_fence_and_crlf(self):
+        for text in ("````md\n" + CHART + "\n````", ("a\n" + CHART).replace("\n", "\r\n")):
+            pics = Pics()
+            _, texts, _ = self.go(text, pics)
+            self.assertEqual((pics.drawn, len(pics.sent)), ([CHART], 1))
+            self.assertIn("[grafik: yukarıda, 1. resim]", texts[0])
+
+    def test_resend_is_a_new_attempt_with_its_own_photo(self):
+        log, client, _ = ports()
+        pics = Pics()
+        for _ in range(2):
+            got = out.resend("reply:r1", [reply(1, CHART)], log, client, Clock(), S, redact=clean, pictures=pics)
+            self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
+        self.assertEqual((len(pics.sent), len(client.calls)), (2, 2))
+        self.assertIn("attempt:reply:r1#2", log.keys())
+
+    def test_neg_without_the_port_nothing_changes(self):
+        for text in (CHART, BIG, SMALL, "düz"):
+            log, client, _ = ports()
+            got = out.step([reply(1, text)], log, client, Clock(), S, redact=clean, pictures=None)
+            self.assertEqual((got.outcomes, [b["text"] for _m, b in client.calls]),
+                             ((("reply:r1", "sent"),), self.today(text)))
+        self.assertEqual(self.today(CHART), [out.CHART_LINE])
+        log, client, _ = ports()  # and no budget is held back for pictures nobody can draw
+        lines = [reply(1, "düz"), reply(2, "\n".join([CHART] * 4))]
+        got = out.step(lines, log, client, Clock(), dict(S, budget=8), redact=clean, pictures=None)
+        self.assertEqual((got.outcomes, got.pending), ((("reply:r1", "sent"), ("reply:r2", "sent")), 0))
 
 
 if __name__ == "__main__":
