@@ -367,6 +367,81 @@ class NamedTests(Base):
             self.assertEqual(lines[-1], f"[1] paragraph: a{listed}z", choice)
             self.assertEqual(dict(result.notes).get("other content", 0), listed.count(mark), choice)
 
+    def test_form_shows_what_the_reader_lists(self):
+        """The choice of a form asks the reader itself: content exactly when the form alone has something listed."""
+        ruby = ("<w:ruby><w:rt>" + run("kan") + "</w:rt>{}</w:ruby>").format
+        base = "<w:rubyBase>{}</w:rubyBase>".format
+        mark = "[other content skipped]"
+        for choice, content in (
+            (ruby("<w:t>x</w:t>"), False),
+            (ruby(run("x")), False),
+            (ruby("<w:br/>"), False),
+            (ruby("<w:r><w:br/></w:r>"), False),
+            (ruby(f"<w:ins>{run('x')}</w:ins>"), False),
+            (ruby(f"<w:hyperlink>{run('x')}</w:hyperlink>"), False),
+            (ruby(base("") + run("x")), False),
+            (ruby(f"<w:r>{base(run('x'))}</w:r>"), False),
+            (ruby(base(base(run("x")))), False),
+            (ruby(base(f"<w:r>{ruby(run('x'))}</w:r>")), False),
+            # not named by the finding
+            (ruby(f"<w:fldSimple>{run('x')}</w:fldSimple>"), False),
+            (ruby("<w:r><w:delText>x</w:delText></w:r>"), False),
+            (ruby("<w:r><w:tab/></w:r>"), False),
+            (ruby(PICTURE), False),
+            (ruby(table([cell(para("x"))])), False),
+            (ruby(forms(run("x"), "")), False),
+            (ruby(base("<w:r><w:t/></w:r>")), False),
+            (f"<x:new>{ruby(base(run('x')))}</x:new>", False),
+            (f"<x:new>{ruby(PICTURE)}</x:new>", False),
+            (f"<w:ins><w:r>{ruby(run('x'))}</w:r></w:ins>", False),
+            (f"<w:ruby>{base('')}</w:ruby>", False),  # no reading either: not even a mark
+            (f"<w:ins><w:r><w:ruby>{base('<w:r/>')}</w:ruby></w:r></w:ins>", False),
+            # with a base that is listed
+            (ruby(base(run("x"))), True),
+            (ruby(run("y") + base(run("x"))), True),
+            (ruby(base("<w:r><w:br/></w:r>")), True),
+            (ruby(base(f"<w:hyperlink>{run('x')}</w:hyperlink>")), True),
+            (ruby(base(f"<w:r>{ruby(base(run('x')))}</w:r>")), True),
+            (ruby(base(PICTURE)), True),
+            (ruby(f"<w:smartTag>{base(run('x'))}</w:smartTag>"), True),
+            (ruby(base('<w:r><w:footnoteReference w:id="2"/></w:r>')), True),
+            ("<w:r><w:delText>x</w:delText></w:r>", True),
+            ("<w:r><w:t><!--c-->x</w:t></w:r>", True),  # text after an XML comment
+            ("<w:del><w:r><w:delText>x</w:delText></w:r></w:del>", True),
+        ):
+            form = xml("r", choice)
+            alone = docx_read._Reader(None).inline(form).replace(mark, "").replace("[inserted: ]", "")
+            self.assertEqual((docx_read._shows(form) == 2, alone != ""), (content, content), choice)
+            result = self.read(f"<w:p>{run('a')}{forms(choice, run('K'))}{run('z')}</w:p>")
+            self.assertEqual("[1] paragraph: aKz" in result.text, not content, choice)
+
+    def test_other_content_steps_back_for_a_run_and_hides_comment_marks(self):
+        ruby = "<w:r><w:ruby><w:rt/></w:ruby></w:r>"
+        comment = '<w:r><w:commentReference w:id="1"/></w:r>'
+        for choice, fallback, listed in (
+            (ruby, run("K"), "aK"),
+            ('<w:r><x:symEx x:char="1F60A"/></w:r>', run("K"), "aK"),
+            (comment, ruby, "a[other content skipped]"),
+            (ruby, comment, "a[other content skipped]"),
+            ("<w:r/>", run("K"), "a"),  # an empty run is the form to read: Word says there is nothing here
+            ("<w:r><w:t/></w:r>", run("K"), "a"),
+        ):
+            lines = self.lines(f"<w:p>{run('a')}{forms(choice, fallback)}</w:p>")
+            self.assertEqual(lines[-1], f"[1] paragraph: {listed}", choice)
+
+    def test_forms_nested_far_do_not_multiply_the_work(self):
+        for wrap in ("<w:r>{}</w:r>", "<w:r><w:ruby><w:rubyBase>{}</w:rubyBase></w:ruby></w:r>", "{}"):
+            calls = []
+            for depth in (20, 40):
+                inner = run("K")
+                for _ in range(depth):
+                    inner = wrap.format(forms(inner, run("b")))
+                with mock.patch.object(docx_read, "_shows", side_effect=docx_read._shows) as shows:
+                    result = self.read(f"<w:p>{inner}</w:p>")
+                self.assertEqual(result.text.split("\n")[-1], "[1] paragraph: K", wrap)
+                calls.append(shows.call_count)
+            self.assertLess(calls[1], 3 * calls[0], wrap)  # twice as deep: about twice the work
+
     def test_comment_mark_in_a_ruby_reading_steps_back(self):
         for reading in ("", run("kan")):
             choice = f'<w:r><w:ruby><w:rt>{reading}<w:r><w:commentReference w:id="1"/></w:r></w:rt></w:ruby></w:r>'

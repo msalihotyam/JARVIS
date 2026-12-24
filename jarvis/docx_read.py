@@ -82,14 +82,12 @@ _NOTES = {_W + "footnoteReference": "footnote", _W + "endnoteReference": "endnot
           **dict.fromkeys(_FORMULAS, "formula")}
 _DRAWN = {_PICTURE: "picture", _IMAGE: "picture", **dict.fromkeys(_CHARTS, "chart"), _W + "txbxContent": "text box"}
 # what the reader lists or names by its kind when it meets it, and all it knows: also what it only counts or passes over
-_LISTED = _w("p tbl tr tc r t delText drawing pict").union(_CHARS, _MARKED, _NOTES)
+_LISTED = _w("p tbl tr tc r t delText drawing pict ruby").union(_CHARS, _MARKED, _NOTES)
 _KNOWN = _LISTED.union(_DRAWN, _TRACKED, _COMMENTS, _MARGINS, _MERGED, _SILENT,
-                       _w("ruby pStyle outlineLvl numPr ilvl numId"))
-# what makes a form more than bare comment marks: text, pictures, tables, notes; not the runs and paragraphs around them
-_SHOWN = _LISTED.union(_DRAWN) - _w("p r") - frozenset(_MARKED)
-_COMMENT_MARKS = _COMMENTS | _w("commentRangeEnd")
-_RUBY, _BASE, _READING = _W + "ruby", _W + "rubyBase", _W + "rt"
-_IN_RUBY = _WRAPPERS.union(_MARKED, _w("rubyBase r"))  # what the reader goes through to the text of a w:ruby
+                       _w("pStyle outlineLvl numPr ilvl numId"))
+_BLOCKS = _w("tbl tr tc").union(_DRAWN)  # shown by a line, an entry or a mark also when empty
+_RUBY, _BASE = _W + "ruby", _W + "rubyBase"
+_YIELDS = _COMMENTS | _w("commentRangeEnd ruby")  # a form with one of these and nothing to show steps back
 _TAB_STOPS = _W + "tabs"  # settings; the w:tab in it is no tab character
 _UNSEEN = ("Comment", "ProcessingInstruction")  # the functions both XML libraries give as the tag of such a node
 _ESCAPES = str.maketrans({"\\": "\\\\", "[": "\\[", "]": "\\]"})
@@ -114,6 +112,10 @@ class _TooMuch(Exception):
     pass
 
 
+class _Listed(Exception):
+    """The reader that was only asked whether there is something to list has met it."""
+
+
 def _forms(alternate):
     return [form for tag in ("Choice", "Fallback") for form in alternate if form.tag == _MC + tag]
 
@@ -121,38 +123,52 @@ def _forms(alternate):
 def _holds(form, content, anywhere):
     """Whether the form has one of `content` as its content (in wrappers too) or one of `anywhere` at any depth.
 
+    This looks at names only; whether there is text to list is what _shows asks the reader.
     An AlternateContent nested too far counts as one unopened, so nesting does not multiply the work.
-    A w:ruby counts by what its base shows, not by itself: the reading is never listed, so only comment marks are
-    looked for in it.
     """
-    waiting = [(form, 0, content, _WRAPPERS)]
+    waiting = [(form, 0, content)]
     while waiting:
-        parent, level, wanted, through = waiting.pop()
+        parent, level, wanted = waiting.pop()
         for child in parent:
             if child.tag in anywhere or child.tag in wanted:
                 return True
             if child.tag == _ALTERNATE:
                 if level == MAX_FORM_STEPS:
                     return True
-                waiting += [(inner, level + 1, wanted, through) for inner in _forms(child)]
-            elif child.tag == _RUBY:
-                waiting.append((child, level, wanted and _SHOWN, _IN_RUBY))
-            elif child.tag != _TAB_STOPS and (child.tag != _READING or anywhere is _COMMENT_MARKS):
-                waiting.append((child, level, wanted if child.tag in through else (), through))
+                waiting += [(inner, level + 1, wanted) for inner in _forms(child)]
+            elif child.tag != _TAB_STOPS:
+                waiting.append((child, level, wanted if child.tag in _WRAPPERS else ()))
     return False
+
+
+def _shows(form):
+    """What the reader gives for the form: 2 content, 1 only marks of other content, 0 nothing.
+
+    The reader itself is run, up to the first thing it lists, so the answer cannot differ from the listing.
+    A form with AlternateContent nested too far in it is not tried: it counts as content.
+    """
+    if _holds(form, (), ()):
+        return 2
+    reader = _Reader(None, asked=True)
+    try:
+        reader.form(form)
+    except _Listed:
+        return 2
+    return 1 if reader.skipped else 0
 
 
 def _form(alternate):
     """AlternateContent holds the same content in several forms: the one to read, None when all are unknown.
 
     What can be listed goes before what is only counted or passed over: a form of bare marks never hides text.
-    A picture, chart or text box is counted at any depth, so it is looked for at any depth from the start.
-    A form that shows nothing but comment marks, in runs or not, steps back when another form has text to show.
+    A form of which the reader names only other content steps back when another form has content, and one that shows
+    nothing but holds comment marks or a w:ruby, in runs or not, when another form shows anything.
     """
     forms = _forms(alternate)
-    shown = [_holds(form, (), _SHOWN) for form in forms]
-    if any(shown):
-        forms = [form for form, shows in zip(forms, shown) if shows or not _holds(form, (), _COMMENT_MARKS)]
+    shown = [_shows(form) for form in forms]
+    best = max(shown, default=0)
+    forms = [form for form, shows in zip(forms, shown)
+             if shows == best or shows == 0 and not _holds(form, (), _YIELDS)]
     return next((form for content, anywhere in ((_LISTED, _DRAWN), ((), _LISTED), ((), _KNOWN))
                  for form in forms if _holds(form, content, anywhere)), None)
 
@@ -251,8 +267,9 @@ def _list_level(props):
 
 
 class _Reader:
-    def __init__(self, styles):
+    def __init__(self, styles, asked=False):
         self.styles = styles
+        self.asked = asked  # only whether there is something to list: _Listed is raised at the first of it
         self.lines = []
         self.size = -1  # of the joined lines: a line break less than there are lines
         self.blocks = 0
@@ -265,9 +282,28 @@ class _Reader:
             raise _TooMuch
         self.lines.append(line)
 
+    def listed(self, text):
+        """Every text and every mark that names known content passes here."""
+        if text and self.asked:
+            raise _Listed
+        return text
+
     def skip(self, what):
+        if what != "other content":
+            self.listed(what)
         self.skipped[what] = self.skipped.get(what, 0) + 1
         return "[" + what + " skipped]"
+
+    def form(self, form):
+        """One form of an AlternateContent, for _shows; it can stand in a body, a table, a paragraph or a drawing."""
+        for child in _children(form):
+            if child.tag == _W + "p":
+                self.inline(child)
+            elif child.tag in _BLOCKS or child.tag not in _KNOWN and any(
+                    part.tag in _DRAWN for part in _everything(child, (_RUBY,))):  # a group in a drawing
+                self.listed(child.tag)
+            else:
+                self.piece(child)
 
     def body(self, body):
         for child in _children(body):
@@ -315,7 +351,7 @@ class _Reader:
             inner = self.text(child)
             return f"[deleted: {inner}]" if inner else ""
         if tag in _CHARS:
-            return _CHARS[tag]
+            return self.listed(_CHARS[tag])
         if tag in _MARKED:
             outer, self.deleted = self.deleted, self.deleted or _MARKED[tag] == "deleted"
             inner = self.inline(child)
@@ -336,14 +372,15 @@ class _Reader:
         return "".join(bases) + ("" if bases and len(bases) == len(parts) else self.skip("other content"))
 
     def text(self, element):
-        parts = [(element.text or "").translate(_ESCAPES)]
+        parts = [self.listed((element.text or "").translate(_ESCAPES))]
         for child in element:
             if getattr(child.tag, "__name__", None) not in _UNSEEN:  # an element or an entity: not text we can read
                 parts.append(self.skip("other content"))
-            parts.append((child.tail or "").translate(_ESCAPES))
+            parts.append(self.listed((child.tail or "").translate(_ESCAPES)))
         return "".join(parts)
 
     def drawing(self, element):
+        self.listed(element.tag)  # there is always a mark for it
         found = [_DRAWN[part.tag] for part in _everything(element) if part.tag in _DRAWN]
         found.sort(key=("picture", "chart", "text box").index)
         return "".join(self.skip(what) for what in found or ["drawing"])
