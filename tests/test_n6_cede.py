@@ -7,6 +7,7 @@ an injected clock and injected acts only.
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
 import tempfile
@@ -34,9 +35,9 @@ OFF = Phase3(False, "x")
 
 
 def users(root):
-    """Every Python file below scripts/ and jarvis/ that names n6_cede."""
+    """Every Python file below scripts/ and jarvis/ that names n6_cede, except the module itself."""
     return sorted(p.relative_to(root).as_posix() for d in ("scripts", "jarvis") for p in (root / d).rglob("*.py")
-                  if p.name != "n6_cede.py" and b"n6_cede" in p.read_bytes())
+                  if p != root / "scripts" / "n6_cede.py" and b"n6_cede" in p.read_bytes())
 
 
 class Base(tk.Base):
@@ -161,6 +162,15 @@ class CededTests(Base):
         for group, why in NOT_WIRED.items():
             self.assertIn("not wired here", why)
             self.assert_kept(why, group)
+
+    def test_unc_records_refused(self):
+        """Even a look at such a path would use the network, so the takeover reader never gets it."""
+        with mock.patch.object(n6_cede, "is_taken_over", side_effect=AssertionError("asked")):
+            for name in ("records", "gates"):
+                for folder in (r"\\server\share\n6", "//server/share/n6", r"\\?\C:\n6", r"\\.\C:\n6"):
+                    with self.subTest(name=name, folder=folder):
+                        self.assert_kept(f"{name}_unc_or_device", desk=self.desk(**{name: Path(folder)}))
+            self.assert_kept("records_unc_or_device", desk=self.desk(records=r"\\server\share\n6"))
 
     def test_neg_revoked_returns_next_tick(self):
         self.assertEqual(self.turn("tick 1").who, "n6")
@@ -310,6 +320,84 @@ class OneOfTests(Base):
         self.assert_nobody("conveyor_acted_before", key="k1")
         self.assert_nobody("conveyor_acted_before", key="k2")
         self.assertEqual(self.ran, ["conveyor", "conveyor"])
+
+    def new_receipts(self):
+        """The receipts folder is replaced by an empty one."""
+        self.receipts.rename(self.root.resolve() / f"old {len(list(self.root.iterdir()))}")
+        self.receipts.mkdir()
+
+    def test_decision_with_receipt_remembered(self):
+        def broken():
+            raise RuntimeError("x")
+        for name, desk in (("not ceded", self.desk(phase3=lambda: OFF)), ("clock", self.desk(now=broken))):
+            with self.subTest(name=name):
+                self.ran.clear()
+                self.assertEqual(self.turn(name, desk=desk).who, "conveyor")
+                self.assertEqual(len(self.files()), 1)
+                self.new_receipts()
+                self.assert_nobody("conveyor_acted_before", key=name)
+                self.assertEqual((self.ran, self.files()), (["conveyor"], []))
+
+    def test_neg_what_the_conveyor_did_not_act_on_is_not_remembered(self):
+        with self.no_open():  # ceded, no clock, no receipt: nobody acted
+            self.assert_nobody("no_receipt_PermissionError", desk=self.desk(now=lambda: "today"))
+        self.assertEqual(self.turn().who, "n6")
+        self.assert_nobody("already_claimed", desk=self.desk(phase3=lambda: OFF))
+        self.assertEqual((self.ran, list(n6_cede._CONVEYOR_ACTED)), (["n6"], []))
+
+    def test_neg_a_refused_conveyor_attempt_does_not_block_n6(self):
+        """While N6 holds the claim the conveyor is refused; N6 then says no, so N6 may try again."""
+        def act():
+            self.assert_nobody("already_claimed", desk=self.desk(phase3=lambda: OFF))
+            return Acted(False, "why")
+        self.assertEqual(self.turn(n6=act).reason, "signed; why")
+        self.assertEqual((self.turn().who, self.ran), ("n6", ["n6"]))
+
+    def test_conveyor_false_clears_key(self):
+        class Text(str):
+            pass
+
+        off = self.desk(phase3=lambda: OFF)
+        for name, broken in (("open", self.no_open), ("half", self.full_disk), ("receipt", contextlib.nullcontext)):
+            with self.subTest(name=name):
+                self.ran.clear()
+                with broken():
+                    self.assertEqual(self.turn(Text(name) if name == "open" else name, desk=off,
+                                               conveyor=lambda: Acted(False, "why")).who, "conveyor")
+                self.assertEqual((self.turn(name).who, self.ran), ("n6", ["n6"]))
+
+    def test_neg_only_a_certain_no_of_the_conveyor_clears_the_key(self):
+        off = self.desk(phase3=lambda: OFF)
+        for i, answer in enumerate((Acted(None, "x"), Acted(True, "x"), Acted(0, "x"), False, None)):
+            with self.subTest(answer=answer):
+                with self.no_open():
+                    self.turn(f"k{i}", desk=off, conveyor=lambda a=answer: a)
+                self.assert_nobody("conveyor_acted_before", key=f"k{i}")
+
+    def test_neg_a_later_no_keeps_an_older_act_in_the_memory(self):
+        off = self.desk(phase3=lambda: OFF)
+        with self.no_open():
+            self.turn(desk=off)  # it acted
+            for _ in range(2):
+                self.turn(desk=off, conveyor=lambda: Acted(False, "why"))
+        self.assert_nobody("conveyor_acted_before")
+
+    def test_neg_a_no_keeps_an_act_that_came_during_it(self):
+        off = self.desk(phase3=lambda: OFF)
+
+        def act():
+            self.turn(desk=off)  # a second tick acts while this one finds nothing to do
+            return Acted(False, "why")
+        with self.no_open():
+            self.turn(desk=off, conveyor=act)
+        self.assert_nobody("conveyor_acted_before")
+        self.assertEqual(self.ran, ["conveyor"])
+
+    def test_a_no_whose_key_left_the_memory_does_not_crash(self):
+        def act():
+            n6_cede._CONVEYOR_ACTED.clear()  # as if MEMORY_CAP other keys came in between
+            return Acted(False, "why")
+        self.assertEqual(self.turn(desk=self.desk(phase3=lambda: OFF), conveyor=act).reason, "phase3_x; why")
 
     def test_the_memory_is_bounded_and_the_oldest_goes_first(self):
         off = self.desk(phase3=lambda: OFF)
@@ -463,6 +551,40 @@ class ReceiptTests(Base):
         self.assertEqual([f["who"] for f in self.files()], ["conveyor"])
         self.assertEqual((self.turn().who, self.ran), ("nobody", ["conveyor"]))
 
+    def test_folder_swapped_before_unlink_kept(self):
+        """The folder is swapped right after the last look, when another call's receipt could be deleted."""
+        real, looks, refused = n6_cede._identity, [], []
+
+        def swapped(path):
+            found = real(path)
+            looks.append(path)
+            if len(looks) == 2:  # the first look is the claim's own
+                try:
+                    self.receipts.rename(self.root.resolve() / "moved")
+                except PermissionError:
+                    refused.append(path)
+                else:
+                    self.receipts.mkdir()
+                    path.write_text('{"who": "conveyor"}', encoding="utf-8")
+            return found
+        with mock.patch.object(n6_cede, "_identity", swapped):
+            got = self.turn(n6=lambda: Acted(False, "why"))
+        if not refused:  # a system that lets a held folder go: then the other receipt must be there
+            self.assertEqual([f["who"] for f in self.files()], ["conveyor"])
+        self.assertEqual((got.reason, looks[1:]), ("signed; why", refused))
+        self.assertEqual(list(self.receipts.iterdir()), [])  # ours is gone and nothing else was left
+        self.assertEqual(self.turn().who, "n6")
+
+    def test_neg_a_receipt_is_kept_when_its_folder_cannot_be_held(self):
+        def act():
+            blocked = self.no_open()
+            blocked.start()
+            self.addCleanup(blocked.stop)
+            return Acted(False, "why")
+        got = self.turn(n6=act)
+        self.assertEqual(got.reason, "signed; why; receipt not released PermissionError")
+        self.assertEqual([f["who"] for f in self.files()], ["n6"])
+
     def test_only_a_certain_no_releases_the_key(self):
         for happened, second in ((False, "n6"), (None, "nobody"), (True, "nobody"), (0, "nobody")):
             with self.subTest(happened=happened):
@@ -493,6 +615,16 @@ class ReceiptTests(Base):
             {"kind": "n6_cede", "group": CI, "key": "k1", "who": "n6", "reason": "signed"},
             {"kind": "n6_cede", "group": CI, "key": "k1", "who": "nobody", "reason": "already_claimed"},
             {"kind": "n6_cede", "group": CI, "key": "k2", "who": "conveyor", "reason": "phase3_x"}])
+
+    def test_huge_number_keeps_event(self):
+        """Python refuses to write such a number as text."""
+        off = self.desk(phase3=lambda: OFF)
+        for group, key, shown in ((CI, 10**5000, (CI, "unprintable")), (10**5000, "k", ("unprintable", "k"))):
+            with self.subTest(shown=shown):
+                got = self.turn(key, group=group, desk=off)
+                self.assertEqual((got.who, got.reported), ("conveyor", True))
+                self.assertEqual((self.events[-1]["group"], self.events[-1]["key"]), shown)
+        self.assertEqual(len(self.events), 2)
 
     def test_neg_broken_event_function_changes_nothing(self):
         def broken(*_, **__):
@@ -637,11 +769,13 @@ class BoundaryTests(unittest.TestCase):
 
     def test_neg_a_user_in_a_subfolder_is_found(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for name in ("scripts/a.py", "jarvis/sub/b.py", "jarvis/sub/deep/c.py", "jarvis/n6_cede.py"):
+            for name in ("scripts/a.py", "scripts/n6_cede.py", "scripts/sub/n6_cede.py", "jarvis/sub/b.py",
+                         "jarvis/sub/deep/c.py", "jarvis/n6_cede.py"):
                 path = Path(tmp, name)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("from scripts import n6_cede\n", encoding="utf-8")
-            self.assertEqual(users(Path(tmp)), ["jarvis/sub/b.py", "jarvis/sub/deep/c.py", "scripts/a.py"])
+            self.assertEqual(users(Path(tmp)), ["jarvis/n6_cede.py", "jarvis/sub/b.py", "jarvis/sub/deep/c.py",
+                                                "scripts/a.py", "scripts/sub/n6_cede.py"])
 
 
 if __name__ == "__main__":

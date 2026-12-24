@@ -11,11 +11,12 @@ clock chooses the conveyor. After that choice:
 - the receipt exists already -> nobody acts, that key was decided before;
 - it cannot be taken and the group is ceded -> nobody acts in this call (N6 may have acted before);
   the reason starts with "no_receipt" and the next call asks again;
-- it cannot be taken and the group is not ceded -> the conveyor acts as it does today, and this
-  process remembers the key (the last MEMORY_CAP ones) and never gives it to N6;
+- it cannot be taken and the group is not ceded -> the conveyor acts as it does today;
+- the conveyor acts, with or without a receipt -> this process remembers the key (the last MEMORY_CAP
+  ones) and never gives it to N6, also when the receipt is gone;
 - an act raises after the claim -> the receipt stays and the other side does not act;
-- an act answers ``Acted`` with ``happened`` exactly False -> the receipt is released, so the key is
-  chosen afresh at the next call. Any other answer keeps it.
+- an act answers ``Acted`` with ``happened`` exactly False -> the receipt is released and what this
+  call remembered is forgotten, so the key is chosen afresh at the next call. Any other answer keeps both.
 At most once, not exactly once: a process that dies between the claim and the act leaves the receipt.
 
 No process, network or git call is made here. Every path, clock, act and event function comes in
@@ -31,10 +32,12 @@ import json
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
+from uuid import uuid4
 
 from jarvis import n6_act_ci, n6_act_clean, n6_act_power, n6_act_seq
 from jarvis.n6_act_power import _bad_folder  # pyright: ignore[reportPrivateUsage]
@@ -47,8 +50,8 @@ NOT_WIRED = {
 }
 KEY_CAP = 500
 MEMORY_CAP = 1000
-# (group, key) the conveyor acted on without a receipt in this process, oldest first
-_CONVEYOR_ACTED: OrderedDict[tuple[object, object], None] = OrderedDict()
+# (group, key) the conveyor was given in this process -> the mark of the turn that may forget it, oldest first
+_CONVEYOR_ACTED: OrderedDict[tuple[object, object], object] = OrderedDict()
 # held from the claim until the memory was asked or written: no other thread decides in between
 _DECIDING = threading.RLock()
 
@@ -94,7 +97,13 @@ def ceded(group: object, desk: Desk) -> Ceded:
             return Ceded(False, "unknown_group")
         if group in NOT_WIRED:
             return Ceded(False, NOT_WIRED[group])
-        taken = is_taken_over(group, desk.records, desk.gates / f"{group}.txt")
+        records, gates = desk.records, desk.gates
+        # by the text alone: the first look at such a path would already use the network
+        if Path(records).drive.startswith("\\\\"):
+            return Ceded(False, "records_unc_or_device")
+        if Path(gates).drive.startswith("\\\\"):
+            return Ceded(False, "gates_unc_or_device")
+        taken = is_taken_over(group, records, gates / f"{group}.txt")
         if taken.on is not True:
             return Ceded(False, f"takeover_{taken.reason}")
         phase3 = desk.phase3()
@@ -153,35 +162,66 @@ def _claim(group: object, key: object, who: str, reason: str, ts: str | None, de
 
 
 def _release(claim: _Claim) -> str:
-    """Remove the receipt this call created, never another file at its path. Returns what to report."""
+    """Remove the receipt this call created, never another file at its path. Returns what to report.
+
+    A file held open in the folder keeps Windows from renaming it (or a folder above it), so the
+    receipt that was looked at is the one that is deleted. POSIX has no such hold."""
     if claim.path is None:
         return ""
+    pin, said = claim.path.with_name(f"{uuid4().hex}.pin"), ""
     try:
-        if _identity(claim.path) != claim.identity:
-            return "; receipt not released: another file"
-        claim.path.unlink()
+        with open(pin, "x", encoding="utf-8"):
+            if _identity(claim.path) == claim.identity:
+                claim.path.unlink()
+            else:
+                said = "; receipt not released: another file"
     except OSError as exc:
-        return f"; receipt not released {type(exc).__name__}"
-    return ""
+        said = f"; receipt not released {type(exc).__name__}"
+    with suppress(OSError):  # the name is this call's alone; one that stays is an empty file
+        pin.unlink()
+    return said
 
 
-def _remember(group: object, key: object) -> None:
-    """Called with _DECIDING held. A str subclass counts as its plain text, the one N6 would come with."""
-    group, key = (str.__str__(v) if isinstance(v, str) else v for v in (group, key))
-    if _unfit(group, key):
-        return  # N6 can never act on it
-    _CONVEYOR_ACTED.pop((group, key), None)
-    _CONVEYOR_ACTED[group, key] = None
+def _plain(group: object, key: object) -> tuple[object, object]:
+    """A str subclass counts as its plain text, the one N6 would come with."""
+    return (str.__str__(group) if isinstance(group, str) else group,
+            str.__str__(key) if isinstance(key, str) else key)
+
+
+def _remember(group: object, key: object) -> object | None:
+    """Called with _DECIDING held. Returns the mark for ``_forget``, None when nothing may be forgotten."""
+    name = _plain(group, key)
+    if _unfit(*name):
+        return None  # N6 can never act on it
+    mark = None if name in _CONVEYOR_ACTED else object()  # an earlier turn may have acted
+    _CONVEYOR_ACTED.pop(name, None)
+    _CONVEYOR_ACTED[name] = mark
     while len(_CONVEYOR_ACTED) > MEMORY_CAP:
         _CONVEYOR_ACTED.popitem(last=False)
+    return mark
+
+
+def _forget(group: object, key: object, mark: object | None) -> None:
+    """The conveyor certainly did nothing: drop the key, unless another turn remembered it too."""
+    name = _plain(group, key)
+    with _DECIDING:
+        if mark is not None and _CONVEYOR_ACTED.get(name) is mark:
+            del _CONVEYOR_ACTED[name]
+
+
+def _shown(value: object) -> str:
+    if type(value) is str and len(value) <= KEY_CAP and value.isprintable():
+        return value
+    try:
+        return ascii(value)[:80]
+    except Exception:  # noqa: BLE001 - such as a number too long for Python to write; the event still goes out
+        return "unprintable"
 
 
 def _told(desk: Desk, group: object, key: object, turn: Turn) -> Turn:
     """Write the decision's one event line. A broken event function never changes who acts."""
     try:
-        shown = [v if type(v) is str and len(v) <= KEY_CAP and v.isprintable() else ascii(v)[:80]
-                 for v in (group, key)]
-        desk.event("n6_cede", group=shown[0], key=shown[1], who=turn.who, reason=turn.reason)
+        desk.event("n6_cede", group=_shown(group), key=_shown(key), who=turn.who, reason=turn.reason)
     except Exception:  # noqa: BLE001 - the act is done; the caller sees reported=False
         return turn._replace(reported=False)
     return turn
@@ -205,13 +245,14 @@ def one_of(group: object, n6_act: Callable[[], object], conveyor_act: Callable[[
     if who == "conveyor" and not callable(conveyor_act):
         _told(desk, group, key, Turn("nobody", f"{reason}; conveyor_act_not_callable"))
         raise TypeError("conveyor_act is not callable")
+    mark = None
     with _DECIDING:
         claim = _claim(group, key, who, reason, ts, desk)
         problem = claim.problem
         if choice.on and not problem and (group, key) in _CONVEYOR_ACTED:
             problem = "conveyor_acted_before"
-        elif not choice.on and problem and problem != "already_claimed":
-            _remember(group, key)  # before the act: one that raises may have acted
+        elif who == "conveyor" and problem != "already_claimed" and not (choice.on and problem):
+            mark = _remember(group, key)  # before the act: one that raises may have acted
     if problem == "already_claimed":
         return _told(desk, group, key, Turn("nobody", problem))
     if choice.on and problem:
@@ -229,6 +270,7 @@ def one_of(group: object, n6_act: Callable[[], object], conveyor_act: Callable[[
         reason = f"{reason}; {answer.detail}"
         if answer.happened is False:
             reason += _release(claim)
+            _forget(group, key, mark)
     return _told(desk, group, key, Turn(who, reason, answer))
 
 
