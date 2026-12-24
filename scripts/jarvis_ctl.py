@@ -49,6 +49,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 from jarvis import app_version, run_registry  # noqa: E402
 from jarvis.face import launch  # noqa: E402  (SVCCTL4: the port probe and its config)
+from jarvis.face.appid import APP_ID  # noqa: E402
 
 CMDS = ("start", "stop", "restart", "status", "install-shortcuts")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -473,11 +474,33 @@ def _bad(v) -> bool:
     return False
 
 
+# APPID1: WScript.Shell cannot write System.AppUserModel.ID; this sets it through the link's property store.
+LINK_ID_CS = (
+    "using System; using System.Runtime.InteropServices; public static class JarvisLinkId { "
+    "[StructLayout(LayoutKind.Sequential, Pack=4)] struct Key { public Guid F; public uint P; } "
+    "[StructLayout(LayoutKind.Sequential)] struct Var { public ushort T, A, B, C; public IntPtr V, W; } "
+    '[ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] '
+    "interface IStore { void GetCount(out uint n); void GetAt(uint i, out Key k); void GetValue(ref Key k, out Var v); "
+    "void SetValue(ref Key k, ref Var v); void Commit(); } "
+    '[DllImport("shell32.dll", CharSet=CharSet.Unicode, PreserveSig=false)] static extern void '
+    "SHGetPropertyStoreFromParsingName(string p, IntPtr c, int f, ref Guid i, out IStore s); "
+    "public static void Set(string path, string id) { "
+    'Guid iid = typeof(IStore).GUID; IStore s; Key k; k.F = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"); k.P = 5; '
+    "SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 2, ref iid, out s); "
+    "Var v = new Var(); v.T = 31; v.V = Marshal.StringToCoTaskMemUni(id); "
+    "try { s.SetValue(ref k, ref v); s.Commit(); } "
+    "finally { Marshal.FreeCoTaskMem(v.V); Marshal.ReleaseComObject(s); } } }")
+
+
 def shortcut_script(root, target, icon=None):
     """The PowerShell text that writes the LINKS (start on the Desktop, MENU_CMDS in the Start menu folder
     MENU) and lists other Desktop .lnk files naming root. A Desktop link with exactly a MENU_CMDS name is
-    moved into MENU first, under a free name, so nothing is deleted or overwritten by the move. Pure;
-    Refused for a value with a double quote, NUL, CR/LF or a lone surrogate."""
+    moved into MENU first, under a free name, so nothing is deleted or overwritten by the move. WScript.Shell
+    takes a path through the ANSI code page, so it only sees a temporary ASCII name in the link's own folder (a
+    copy of the link that is there): that file is saved, gets APP_ID (a failed id keeps the link and prints NOID)
+    and moves over the real name. A failure on the way leaves the old link and removes the file; Move-Item -Force
+    deletes the old link before it renames, so its bytes are kept until the move is done. Pure; Refused for a
+    value with a double quote, NUL, CR/LF or a lone surrogate."""
     if any(_bad(v) for v in (root, target)) or (icon is not None and _bad(icon)):
         return Refused("shortcut")
     lines = ["$ErrorActionPreference='Stop'", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8",
@@ -485,7 +508,8 @@ def shortcut_script(root, target, icon=None):
              "$p=[Environment]::GetFolderPath('Programs')", "if(-not $p){throw 'no start menu'}",
              f"$m=Join-Path $p {_psq(MENU)}",
              "if(-not (Test-Path -LiteralPath $m)){[void](New-Item -ItemType Directory -Path $m)}",
-             "$w=New-Object -ComObject WScript.Shell"]
+             "$w=New-Object -ComObject WScript.Shell",
+             f"try {{ Add-Type -TypeDefinition {_psq(LINK_ID_CS)} }} catch {{}}"]  # no type: each Set below says NOID
     for name, cmd in LINKS:
         at = "$m" if cmd in MENU_CMDS else "$d"
         if cmd in MENU_CMDS:
@@ -493,15 +517,26 @@ def shortcut_script(root, target, icon=None):
                       "if(Test-Path -LiteralPath $o){while(Test-Path -LiteralPath $n){$n=Join-Path $m ("
                       f"{_psq(name[:-4] + ' (')}+$i+').lnk'); $i++}}; "
                       "Move-Item -LiteralPath $o -Destination $n; 'MOVED '+$n}"]
-        lines += [f"$s=$w.CreateShortcut((Join-Path {at} {_psq(name)}))", f"$s.TargetPath={_psq(target)}",
+        lines += [f"$f=Join-Path {at} {_psq(name)}; "
+                  f"$t=Join-Path {at} ('j-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'.lnk'); $b=$null",
+                  "try { if(Test-Path -LiteralPath $f){$b=[IO.File]::ReadAllBytes($f); "
+                  "$k=[IO.File]::GetAttributes($f); Copy-Item -LiteralPath $f -Destination $t}",
+                  "$s=$w.CreateShortcut($t)", f"$s.TargetPath={_psq(target)}",
                   f"$s.Arguments={_psq(link_args(root, cmd))}", f"$s.WorkingDirectory={_psq(root)}"]
         if icon is not None:
             lines.append(f"$s.IconLocation={_psq(icon + ',0')}")
-        lines.append("$s.Save(); 'SHORTCUT '+$s.FullName")
+        lines += ["$s.Save()", f"try {{ [JarvisLinkId]::Set($t, {_psq(APP_ID)}) }} catch {{ 'NOID' }}",
+                  # a scanner may hold the new file for a moment: ten tries, then the old link comes back
+                  "for($i=1;;$i++){try{Move-Item -LiteralPath $t -Destination $f -Force; break}"
+                  "catch{if($i -ge 10){throw}; Start-Sleep -Milliseconds 100}}; $b=$null; 'SHORTCUT '+$f",
+                  "} finally { if($null -ne $b){if(-not (Test-Path -LiteralPath $f)){[IO.File]::WriteAllBytes($f,$b)}; "
+                  "[IO.File]::SetAttributes($f,$k)}",
+                  "if(Test-Path -LiteralPath $t){Remove-Item -LiteralPath $t -Force} }"]
     lines += [f"$r={_psq(norm(root).rstrip(chr(92)))}", "$own=@(" + ",".join(_psq(n) for n, _ in LINKS) + ")",
+              "$e=(New-Object -ComObject Shell.Application).NameSpace($d)",  # reads a link under any Unicode name
               "Get-ChildItem -LiteralPath $d -Filter *.lnk | Where-Object { $own -notcontains $_.Name } | "
-              "ForEach-Object { try { $l=$w.CreateShortcut($_.FullName); "
-              "$t=($l.TargetPath+' '+$l.Arguments).ToLowerInvariant().Replace('/','\\').Replace('\"','')"
+              "ForEach-Object { try { $l=$e.ParseName($_.Name).GetLink; "
+              "$t=($l.Path+' '+$l.Arguments).ToLowerInvariant().Replace('/','\\').Replace('\"','')"
               ".Replace(\"'\",''); if($t.Contains($r)){'OTHER '+$_.FullName} } catch {} }"]
     return "\n".join(lines) + "\n"
 
@@ -519,7 +554,8 @@ def _ps_lines(res):
     if type(res[1]) is not bytes or len(res[1]) > OUT_CAP:
         return None
     try:
-        return res[1].decode("utf-8").lstrip("\ufeff").splitlines()
+        # not splitlines(): a link's name may hold U+0085 or U+2028, never CR or LF
+        return res[1].decode("utf-8").lstrip("\ufeff").replace("\r\n", "\n").removesuffix("\n").split("\n")
     except Exception:
         return None
 
@@ -537,6 +573,8 @@ def install(root, deps) -> int:
             _say(deps, "taşındı: " + ln[6:])
     for path in links:
         _say(deps, "kısayol: " + path)
+    if "NOID" in lines:
+        _say(deps, "kısayola görev çubuğu kimliği yazılamadı; sabitlenen simge pencereyle birleşmez")
     for ln in lines:
         if ln.startswith("OTHER "):
             _say(deps, "R'yi açan başka kısayol: " + ln[6:])

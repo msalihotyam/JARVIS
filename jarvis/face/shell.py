@@ -694,6 +694,13 @@ def stow(app, win, tray):
 @ui_gc.uninstalled_after   # main's frame is gone then: the window it dropped is freed on the UI thread
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
+    try:
+        import jarvis.face.appid as appid  # APPID1: lazy; the client-only face pack ships without it
+    except ImportError:
+        appid = None
+    refused = appid.set_process_id() if appid else None  # before the first window: Windows reads it then
+    if refused is not None:
+        print(f"appid: {refused.reason}", file=sys.stderr)
     app = QApplication.instance() or QApplication(sys.argv[:1])
     ui_gc.install(app)
     QQuickStyle.setStyle("Basic")

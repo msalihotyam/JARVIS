@@ -187,7 +187,8 @@ class Desk:
         steps = script.split("\n")
         tail = next(i for i, s in enumerate(steps) if s.startswith("$r='"))
         for s in steps[:tail]:
-            if s.startswith(("$ErrorAction", "[Console]", "$w=New-Object", "if(-not (Test-Path -LiteralPath $m)){[void](New-Item")):
+            if s.startswith(("$ErrorAction", "[Console]", "$w=New-Object", "if(-not (Test-Path -LiteralPath $m)){[void](New-Item",
+                             "try { Add-Type -TypeDefinition '")):
                 continue
             if m := re.fullmatch(r"(\$[dp])=\[Environment\]::GetFolderPath\('(?:Desktop|Programs)'\)", s):
                 v[m[1]] = self.env.get(m[1], self.ENV[m[1]])
@@ -213,13 +214,30 @@ class Desk:
                         return 1, b""                                          # Move-Item never overwrites
                     self.files[v["$n"]] = self.files.pop(v["$o"])
                     out.append("MOVED " + v["$n"])
-            elif m := re.fullmatch(r"\$s=\$w\.CreateShortcut\(\(Join-Path (\$[dm]) '([^']+)'\)\)", s):
-                link = [v[m[1]] + "\\" + m[2]]
+            elif m := re.fullmatch(r"\$f=Join-Path (\$[dm]) '([^']+)'; \$t=Join-Path (\$[dm]) \('j-'\+\[guid\]::NewGuid\(\)"
+                                   r"\.ToString\('N'\)\.Substring\(0,8\)\+'\.lnk'\); \$b=\$null", s):
+                v["$f"], v["$t"] = v[m[1]] + "\\" + m[2], v[m[3]] + "\\j-0.lnk"
+            elif s == ("try { if(Test-Path -LiteralPath $f){$b=[IO.File]::ReadAllBytes($f); "
+                       "$k=[IO.File]::GetAttributes($f); Copy-Item -LiteralPath $f -Destination $t}"):
+                if v["$f"] in self.files:
+                    self.files[v["$t"]] = self.files[v["$f"]]
+            elif s == "$s=$w.CreateShortcut($t)":
+                link = [v["$t"]]
             elif s.startswith(("$s.TargetPath=", "$s.Arguments=", "$s.WorkingDirectory=", "$s.IconLocation=")):
                 link.append(s)
-            elif s == "$s.Save(); 'SHORTCUT '+$s.FullName":
+            elif s == "$s.Save()":
                 self.files[link[0]] = tuple(link[1:])
-                out.append("SHORTCUT " + link[0])
+            elif s == "try { [JarvisLinkId]::Set($t, 'Salih.JARVIS') } catch { 'NOID' }":
+                self.files[v["$t"]]                                            # only a saved link gets the id
+            elif s == ("for($i=1;;$i++){try{Move-Item -LiteralPath $t -Destination $f -Force; break}"
+                       "catch{if($i -ge 10){throw}; Start-Sleep -Milliseconds 100}}; $b=$null; 'SHORTCUT '+$f"):
+                self.files[v["$f"]] = self.files.pop(v["$t"])
+                out.append("SHORTCUT " + v["$f"])
+            elif s == ("} finally { if($null -ne $b){if(-not (Test-Path -LiteralPath $f)){[IO.File]::WriteAllBytes($f,$b)}; "
+                       "[IO.File]::SetAttributes($f,$k)}"):
+                continue                                                       # $b is $null after the move
+            elif s == "if(Test-Path -LiteralPath $t){Remove-Item -LiteralPath $t -Force} }":
+                self.files.pop(v["$t"], None)
             else:
                 raise AssertionError(s[:80])
         return 0, "".join(x + "\r\n" for x in out).encode("utf-8")
