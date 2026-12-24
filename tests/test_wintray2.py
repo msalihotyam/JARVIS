@@ -1288,6 +1288,7 @@ def imports(path):
 
 TG_RENDER_QTGUI = {"QColor", "QFont", "QFontDatabase", "QGuiApplication", "QImage", "QImageWriter", "QPainter", "QPen"}
 QTGUI_ROWS = {("tray.py", "QIcon"), ("capture.py", "QGuiApplication"), ("shot_attach.py", "QImage"),
+              ("svg_paint.py", "QImage"),
               *(("tg_render.py", name) for name in TG_RENDER_QTGUI)}    # TGRENDER1RLFIX: this file, these 8 names
 
 
@@ -1361,7 +1362,7 @@ class GuardTests(unittest.TestCase):
             self.assertFalse(_import_ok("tg_render.py", "PySide6.QtNetwork", {name}), name)
         for name in ("QApplication", "QWidget", "QMenu", "QSystemTrayIcon"):
             self.assertFalse(_import_ok("tg_render.py", "PySide6.QtWidgets", {name}), name)
-        self.assertEqual({"PySide6.QtCore", "PySide6.QtGui"},
+        self.assertEqual({"PySide6.QtCore", "PySide6.QtGui", "PySide6.QtSvg"},    # QtSvg: CHATPIC1R, one exact row
                          {module for module, _names in imports(FACE / "tg_render.py") if module.startswith("PySide6")})
 
     def test_neg_qtwidgets_only_in_tray_py(self):

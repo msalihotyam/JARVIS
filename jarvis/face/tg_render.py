@@ -4,6 +4,10 @@ render(block) checks the Block against the md_blocks caps, then against the phon
 then draws it in one short-lived child process on the offscreen Qt platform, inside a temporary directory that
 is removed afterwards. A refused block, a failed child or a child past the timeout gives a Refused record,
 never a partial image. Nothing is sent from here and nothing touches the network.
+
+CHATPIC1: render_svg(data, width) draws the .svg of a chart that a model wrote in the same kind of child. svg_check goes
+first and only its own text is drawn, but Qt's SVG code can still end its process or never return on a drawing that no
+check foresees. So that code is loaded in the child alone, and such a drawing is one more Refused.
 """
 from __future__ import annotations
 
@@ -16,7 +20,7 @@ from decimal import Context, Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from jarvis.face import md_blocks
+from jarvis.face import md_blocks, svg_check
 
 WIDTH = 1080
 MAX_HEIGHT = 2400
@@ -133,15 +137,33 @@ def render(block, timeout_s: float = TIMEOUT_S) -> bytes | Refused:
     spec = _payload(block)
     if isinstance(spec, Refused):
         return spec
-    if type(timeout_s) not in (int, float) or not 0 < timeout_s <= MAX_TIMEOUT_S:
-        return Refused("bad_timeout")  # wrong type, NaN, zero, negative or too long: no child is started
-    try:
-        out = _run_child(spec, timeout_s)
-    except (OSError, subprocess.TimeoutExpired):  # temp dir, spec or PNG file, child start, or a child not reaped
-        return Refused("render_failed")
+    out = _start(spec, timeout_s)
     if isinstance(out, bytes) and not out.startswith(PNG_SIGNATURE):
         return Refused("render_failed")  # child wrote no PNG
     return out
+
+
+def render_svg(data, width, timeout_s: float = TIMEOUT_S) -> bytes | Refused:
+    """The .svg of a chart as PNG bytes on white, `width` pixels wide where the caps allow, or Refused(reason): a code of
+    svg_check, bad_width, bad_timeout, timeout, render_failed. Whatever is given, only a MemoryError can come out."""
+    checked = svg_check.check(data)
+    if isinstance(checked, svg_check.Refused):
+        return Refused(checked.code)
+    if type(width) is not int or width < 1:
+        return Refused("bad_width")  # no child is started
+    out = _start({"kind": "svg", "text": checked.decode("utf-8"), "width": min(width, svg_check.MAX_SIDE)}, timeout_s)
+    if isinstance(out, bytes) and not svg_check.whole_png(out):
+        return Refused("render_failed")  # child wrote no whole PNG
+    return out
+
+
+def _start(spec: dict, timeout_s: float) -> bytes | Refused:
+    if type(timeout_s) not in (int, float) or not 0 < timeout_s <= MAX_TIMEOUT_S:
+        return Refused("bad_timeout")  # wrong type, NaN, zero, negative or too long: no child is started
+    try:
+        return _run_child(spec, timeout_s)
+    except (OSError, subprocess.TimeoutExpired):  # temp dir, spec or PNG file, child start, or a child not reaped
+        return Refused("render_failed")
 
 
 def _run_child(spec: dict, timeout_s: float) -> bytes | Refused:
@@ -165,6 +187,8 @@ def _run_child(spec: dict, timeout_s: float) -> bytes | Refused:
                 proc.wait(timeout=5)  # reap it, so its files are closed before the directory goes
         if proc.returncode != 0:
             return Refused("render_failed")  # child exited nonzero
+        if target.stat().st_size > svg_check.MAX_PNG_BYTES:
+            return Refused("render_failed")  # more than one picture can be: never read into this process
         return target.read_bytes()
 
 
@@ -448,13 +472,33 @@ def _draw(spec: dict) -> bytes:
                 painter.drawText(QRectF(68 + s * 250, CHART_HEIGHT - 64, 210, 32), int(left_ | middle),
                                  fit(painter, one["name"], 210))
 
-    rows = table_rows() if spec["kind"] == "table" else []
-    image = QImage(WIDTH, table_height(rows) if rows else CHART_HEIGHT, QImage.Format.Format_RGB32)
-    image.fill(tone["base" if spec["kind"] == "table" else "surface1"])
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    table(painter, rows) if rows else chart(painter)
-    painter.end()
+    def svg(text: str, width: int) -> QImage:
+        """The checked drawing on white; one that Qt does not load has an empty box, and the division by it ends the child."""
+        from PySide6.QtSvg import QSvgRenderer, QtSvg
+
+        drawing = QSvgRenderer()
+        drawing.setOptions(QtSvg.Option.Tiny12FeaturesOnly)
+        drawing.load(text.encode("utf-8"))
+        box, side = drawing.viewBoxF(), svg_check.MAX_SIDE
+        scale = min(width / box.width(), side / box.height())
+        out = QImage(max(1, round(box.width() * scale)), max(1, round(box.height() * scale)), QImage.Format.Format_RGB32)
+        out.fill(0xFFFFFFFF)
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        drawing.render(painter, QRectF(out.rect()))
+        painter.end()
+        return out
+
+    if spec["kind"] == "svg":
+        image = svg(spec["text"], spec["width"])
+    else:
+        rows = table_rows() if spec["kind"] == "table" else []
+        image = QImage(WIDTH, table_height(rows) if rows else CHART_HEIGHT, QImage.Format.Format_RGB32)
+        image.fill(tone["base" if spec["kind"] == "table" else "surface1"])
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        table(painter, rows) if rows else chart(painter)
+        painter.end()
     buffer = QBuffer()
     buffer.open(QIODevice.OpenModeFlag.WriteOnly)
     QImageWriter(buffer, b"PNG").write(image)  # a failed encode leaves no PNG signature, which the parent refuses

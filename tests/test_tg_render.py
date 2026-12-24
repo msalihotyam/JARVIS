@@ -1,6 +1,7 @@
 """TGRENDER1: a large table or chart Block as one PNG, drawn in a short-lived offscreen Qt child process."""
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import math
@@ -16,10 +17,13 @@ from decimal import Inexact, localcontext
 from pathlib import Path
 from unittest import mock
 
-from jarvis.face import md_blocks, tg_render
+from PySide6.QtGui import QColor, QImage
+
+from jarvis.face import md_blocks, svg_check, tg_render
 from jarvis.face.md_blocks import Block, Inline
 from jarvis.face.tg_render import Refused
 from jarvis.face.tokens import TOKENS
+from tests.test_face_svg_check import CHART, FAR_AWAY, FLAT, MISPLACED, png, svg
 
 
 def _cell(text: str) -> tuple:
@@ -803,6 +807,179 @@ class TgRenderTextTests(unittest.TestCase):
             self.assertEqual(tg_render._payload(block), want)
             self.assertIsInstance(tg_render.render(block), bytes)
         self.assertEqual(want["series"][0]["values"], [12345, 0.123456789])
+
+
+RED = svg('<rect width="100%" height="100%" fill="red"/>', 'viewBox="0 0 20 10"')
+_SAYS = "import os,sys;out=sys.stdout.buffer;out.write(bytes.fromhex(sys.argv[1]));out.flush();os._exit(int(sys.argv[2]))"
+
+
+class TgRenderSvgTests(unittest.TestCase):
+    """CHATPIC1: the .svg of a chart is checked here and drawn in the child; whatever the child does, the caller goes on."""
+
+    def drawn(self, data: bytes, width: int):
+        """One picture of the real child, with the longest time there is, for a busy computer."""
+        out = tg_render.render_svg(data, width, timeout_s=tg_render.MAX_TIMEOUT_S)
+        self.assertIsInstance(out, bytes, str(out)[:80])
+        self.assertTrue(svg_check.whole_png(out))
+        image = QImage.fromData(out, "PNG")
+        self.assertEqual((image.width(), image.height()), _size(out))
+        return image
+
+    def child_says(self, png_bytes: bytes, code: int = 0):
+        """The answer when the child writes these bytes and ends with this code."""
+        with mock.patch.object(tg_render, "_CHILD", (sys.executable, "-c", _SAYS, png_bytes.hex(), str(code))):
+            return tg_render.render_svg(RED, 9, timeout_s=tg_render.MAX_TIMEOUT_S)
+
+    def gone(self, spawned: _Spawned, count: int) -> None:
+        """Every child has ended and its folder is removed."""
+        self.assertEqual(len(spawned.calls), count)
+        for proc, kwargs in spawned.calls:
+            self.assertIsNotNone(proc.poll())
+            self.assertFalse(Path(kwargs["cwd"]).exists())
+
+    def test_a_plain_chart_is_drawn(self) -> None:
+        spawned = _Spawned()
+        with mock.patch.object(tg_render.subprocess, "Popen", spawned):
+            image = self.drawn(CHART, 900)
+        self.assertEqual((image.width(), image.height()), (900, 450))
+        self.assertEqual(image.pixelColor(2, 2), QColor("white"))
+        bar, ring, path = (image.pixelColor(*at) for at in ((120, 300), (540, 225), (802, 80)))
+        self.assertGreater(bar.blue(), bar.red() + 60)
+        self.assertEqual(ring, QColor("#e67e22"))
+        self.assertGreater(path.blue(), path.red())
+        self.gone(spawned, 1)
+        self.assertEqual(spawned.calls[0][1]["creationflags"], tg_render.NO_CONSOLE_WINDOW)
+        self.assertEqual(spawned.calls[0][1]["stderr"], subprocess.DEVNULL)  # nothing of the file is said here
+
+    def test_neg_unchecked_drawing_starts_no_child(self) -> None:
+        cases = [("element", svg("<script/>")), ("bad_data", RED.decode()), ("doctype", b"<!DOCTYPE svg>" + RED),
+                 ("size", FLAT), ("size", FAR_AWAY), *((None, data) for data in MISPLACED)]
+        with mock.patch.object(tg_render.subprocess, "Popen", side_effect=AssertionError("started")):
+            for code, data in cases:
+                out = tg_render.render_svg(data, 900)
+                self.assertIsInstance(out, Refused)
+                self.assertIn(out.reason, svg_check.CODES)
+                self.assertIn(code, (None, out.reason))
+
+    def test_neg_bad_width_and_bad_time_start_no_child(self) -> None:
+        with mock.patch.object(tg_render.subprocess, "Popen", side_effect=AssertionError("started")):
+            for width in (0, -1, True, 100.0, "100", None, [], math.nan):
+                self.assertEqual(tg_render.render_svg(RED, width), Refused("bad_width"), repr(width))
+            for limit in (0, -1, True, math.nan, math.inf, "1", None, tg_render.MAX_TIMEOUT_S + 1):
+                self.assertEqual(tg_render.render_svg(RED, 9, timeout_s=limit), Refused("bad_timeout"), repr(limit))
+
+    def test_neg_child_that_dies_is_refused(self) -> None:
+        self.assertEqual(self.child_says(png()), png())  # the stand-in works when it ends well
+        for code in (1, -1073741819, -1073740791):  # an error, an access violation, a broken stack
+            for left in (b"", png()[:20], png()):
+                self.assertEqual(self.child_says(left, code), Refused("render_failed"), code)
+
+    def test_neg_child_that_hangs_is_ended_in_time(self) -> None:
+        spawned = _Spawned()
+        with mock.patch.object(tg_render, "_CHILD", (sys.executable, "-c", "import time; time.sleep(600)")), \
+                mock.patch.object(tg_render.subprocess, "Popen", spawned):
+            self.assertEqual(tg_render.render_svg(RED, 9, timeout_s=0.5), Refused("timeout"))
+        self.gone(spawned, 1)
+
+    def test_neg_child_that_writes_no_whole_png_is_refused(self) -> None:
+        for left in (b"", b"GIF89a", png()[:-1], png()[1:], png() + b"\0", png(1601, 9), png(9, 1601), png(0, 9)):
+            self.assertEqual(self.child_says(left), Refused("render_failed"), left[:30])
+
+    def test_neg_file_over_the_cap_is_never_read(self) -> None:
+        with mock.patch.object(svg_check, "MAX_PNG_BYTES", 100), \
+                mock.patch.object(Path, "read_bytes", side_effect=AssertionError("read")):
+            self.assertEqual(self.child_says(png(more=bytes(100))), Refused("render_failed"))
+
+    def test_neg_no_folder_or_no_process_is_refused(self) -> None:
+        for where, name in ((tg_render, "TemporaryDirectory"), (tg_render.subprocess, "Popen")):
+            with mock.patch.object(where, name, side_effect=OSError("SECRETWORD")):
+                self.assertEqual(tg_render.render_svg(RED, 9), Refused("render_failed"))
+
+    def test_the_two_drawings_of_the_review_leave_the_caller_alive(self) -> None:
+        """With no gate at all Qt gets them in the real child, which may draw, die or hang; here it is an answer in time."""
+        spawned = _Spawned()
+        with mock.patch.object(svg_check, "check", lambda data: data), \
+                mock.patch.object(tg_render.subprocess, "Popen", spawned):
+            for data in (FLAT, FAR_AWAY):
+                out = tg_render.render_svg(data, 300, timeout_s=3)
+                self.assertTrue(out in (Refused("timeout"), Refused("render_failed")) or svg_check.whole_png(out))
+        self.gone(spawned, 2)
+        self.assertEqual(self.drawn(RED, 20).pixelColor(9, 5), QColor("red"))
+
+    def test_neg_drawing_that_qt_cannot_load_is_refused(self) -> None:
+        with mock.patch.object(svg_check, "check", lambda data: data):
+            out = tg_render.render_svg(b"no svg", 9, timeout_s=tg_render.MAX_TIMEOUT_S)
+        self.assertEqual(out, Refused("render_failed"))
+
+    def test_the_child_gets_only_what_the_check_wrote(self) -> None:
+        with mock.patch.object(svg_check, "check", return_value=RED) as looked, \
+                mock.patch.object(tg_render, "_run_child", return_value=png()) as child:
+            self.assertEqual(tg_render.render_svg(b"<svg/>", 10**9), png())
+        looked.assert_called_once_with(b"<svg/>")
+        child.assert_called_once_with({"kind": "svg", "text": RED.decode(), "width": 1600}, tg_render.TIMEOUT_S)
+
+    def test_picture_stays_in_the_pixel_cap(self) -> None:
+        for box, width, size in (("0 0 999999 999999", 10**9, (1600, 1600)), ("0 0 10 40", 1600, (400, 1600)),
+                                 ("0 0 40 10", 5000, (1600, 400)), ("0 0 200 10", 1600, (1600, 80)),
+                                 ("0 0 10 200", 1600, (80, 1600)), ("0 0 200 10", 1, (1, 1))):
+            image = self.drawn(svg("<rect/>", f'viewBox="{box}"'), width)
+            self.assertEqual((image.width(), image.height()), size, box)
+
+    def test_the_new_text_draws_the_same_picture(self) -> None:
+        body = ('<g font-size="20" stroke-width="3" stroke="black"><text x="5" y="30">a<tspan fill="red" font-size="9">b'
+                '</tspan>c</text><path d="M0 40L90,50"/></g><circle cx="50%" cy="70" r="9px" stroke="blue"/>')
+        for data in (CHART, svg(body)):
+            with mock.patch.object(svg_check, "check", lambda same: same):
+                wanted = self.drawn(data, 400)
+            self.assertEqual(self.drawn(data, 400), wanted)
+
+    def test_page_is_white_and_edges_are_smooth(self) -> None:
+        page = self.drawn(svg("", 'viewBox="0 0 9 9"'), 9)
+        self.assertEqual({page.pixelColor(x, y).name() for x in range(9) for y in range(9)}, {"#ffffff"})
+        ring = self.drawn(svg('<circle cx="50" cy="50" r="40"/>'), 100)
+        self.assertGreater(len({ring.pixel(x, y) for x in range(100) for y in range(100)}), 2)
+
+    def test_only_the_small_svg_profile_is_switched_on(self) -> None:
+        """An empty mask hides what it is put on, in the full profile alone."""
+        with mock.patch.object(svg_check, "check", lambda data: data):
+            image = self.drawn(svg('<mask id="m"/><rect width="100" height="100" fill="red" mask="url(#m)"/>'), 20)
+        self.assertEqual(image.pixelColor(9, 9), QColor("red"))
+
+    def test_callers_side_by_side_get_their_own_picture(self) -> None:
+        got, start = {}, threading.Barrier(4)
+        names = ("red", "blue", "lime", "black")
+
+        def work(name: str) -> None:
+            start.wait(30)
+            got[name] = tg_render.render_svg(RED.replace(b"red", name.encode()), 20, timeout_s=tg_render.MAX_TIMEOUT_S)
+
+        workers = [threading.Thread(target=work, args=(name,), daemon=True) for name in names]
+        for one in workers:
+            one.start()
+        for one in workers:
+            one.join(120)
+        self.assertEqual(sorted(got), sorted(names))
+        for name, out in got.items():
+            self.assertIsInstance(out, bytes)
+            self.assertEqual(QImage.fromData(out, "PNG").pixelColor(9, 5), QColor(name))
+
+    def test_qtsvg_is_imported_in_the_child_only(self) -> None:
+        code = ("import sys; from jarvis.face import svg_paint, tg_render; from jarvis.face.svg_check import check; "
+                "tg_render.render_svg(b'', 9); print([name for name in sys.modules if 'QtSvg' in name])")
+        run = subprocess.run([sys.executable, "-c", code], cwd=tg_render.ROOT, capture_output=True, text=True,
+                             timeout=120, check=True, creationflags=tg_render.NO_CONSOLE_WINDOW)
+        self.assertEqual(run.stdout.strip(), "[]")
+        found = []
+        for path in sorted((tg_render.ROOT / "jarvis").rglob("*.py")):
+            source = path.read_text(encoding="utf-8")
+            if "QtSvg" not in source and "QSvg" not in source:
+                continue
+            tree = ast.parse(source)
+            inside = {id(node) for work in ast.walk(tree) if isinstance(work, ast.FunctionDef) and work.name == "_draw"
+                      for node in ast.walk(work)}
+            found += [(path.name, id(node) in inside) for node in ast.walk(tree)
+                      if isinstance(node, (ast.Import, ast.ImportFrom)) and "QtSvg" in ast.unparse(node)]
+        self.assertEqual(found, [("tg_render.py", True)])
 
 
 if __name__ == "__main__":

@@ -225,6 +225,12 @@ TRAY_IMPORTS = {"PySide6.QtGui": {"QIcon"}, "PySide6.QtWidgets": {"QMenu", "QSys
 # UIGC1 collector: exactly what ui_gc.py imports (the collector itself, wraps and one UI-thread timer).
 UI_GC_IMPORTS = {"__future__": {"annotations"}, "functools": {"functools"}, "gc": {"gc"},
                  "PySide6.QtCore": {"QCoreApplication", "QTimer"}}
+# CHATPIC1 picture check and picture store: exactly what each imports (an XML parser without Qt; no QtSvg in either).
+SVG_CHECK_IMPORTS = {"__future__": {"annotations"}, "re": {"re"}, "dataclasses": {"dataclass", "field"},
+                     "html": {"escape"}, "xml.parsers": {"expat"}}
+SVG_PAINT_IMPORTS = {"__future__": {"annotations"}, "re": {"re"}, "threading": {"Lock"},
+                     "PySide6.QtGui": {"QImage"}, "PySide6.QtQuick": {"QQuickImageProvider"},
+                     "jarvis.face.svg_check": {"MAX_SIDE", "Refused", "whole_png"}}
 # SVCLAUNCH1 launcher: exactly what launch.py imports (loopback probe, own-module process start, the config loader).
 LAUNCH_IMPORTS = {"__future__": {"annotations"}, "socket": {"socket"}, "subprocess": {"subprocess"},
                   "sys": {"sys"}, "time": {"time"}, "dataclasses": {"dataclass"}, "pathlib": {"Path"},
@@ -241,7 +247,8 @@ AUTOSTART_IMPORTS = {"__future__": {"annotations"}, "sys": {"sys"}, "dataclasses
 TG_RENDER_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, "sys": {"sys"},
                      "dataclasses": {"dataclass"}, "pathlib": {"Path"},
                      "subprocess": {"subprocess"}, "tempfile": {"TemporaryDirectory"}, "decimal": {"Context", "Decimal"},
-                     "jarvis.face": {"md_blocks"},
+                     "jarvis.face": {"md_blocks", "svg_check"},   # CHATPIC1R: the gate first, then QtSvg in the child
+                     "PySide6.QtSvg": {"QSvgRenderer", "QtSvg"},
                      "PySide6.QtCore": {"QBuffer", "QIODevice", "QPointF", "QRectF", "Qt"},
                      "PySide6.QtGui": {"QColor", "QFont", "QFontDatabase", "QGuiApplication", "QImage",
                                        "QImageWriter", "QPainter", "QPen"},
@@ -260,6 +267,10 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return TRAY_IMPORTS.get(module) == names
     if file_name == "ui_gc.py":  # UIGC1: the exact import lines, nothing else
         return UI_GC_IMPORTS.get(module) == names
+    if file_name == "svg_check.py":  # CHATPIC1: the exact import lines, nothing else
+        return SVG_CHECK_IMPORTS.get(module) == names
+    if file_name == "svg_paint.py":  # CHATPIC1: the exact import lines, nothing else
+        return SVG_PAINT_IMPORTS.get(module) == names
     if file_name == "view.py":  # FACEVIEW1 gap-only
         return module in VIEW_IMPORTS or (module == "jarvis.face" and names <= VIEW_FACE_NAMES)
     if file_name == "service_host.py":  # FACEHOST1 gap-only: the exact import lines, nothing else
@@ -1136,6 +1147,26 @@ class StaticTests(unittest.TestCase):
             self.assertEqual(allowed(Path(base)), {"appid.py", "sub/appid.py"})
         for name in ("shell.py", "autostart.py", "launch.py", "appid2.py", "my_appid.py", "appid.pyw", "new_file.py"):
             self.assertFalse(_import_ok(name, "ctypes", {"ctypes"}), name)
+
+    def test_svg_import_allowances_are_exact_and_only_for_their_file(self) -> None:
+        for name, allowed in (("svg_check.py", SVG_CHECK_IMPORTS), ("svg_paint.py", SVG_PAINT_IMPORTS)):
+            source = (FACE / name).read_text(encoding="utf-8")
+            self.assertEqual({module: set(names) for module, names in _imports(source)}, allowed)
+            for module, names in allowed.items():
+                self.assertTrue(_import_ok(name, module, set(names)), (name, module))
+            for module, names in (("os", {"os"}), ("pathlib", {"Path"}), ("logging", {"logging"}),
+                                  ("threading", {"Thread"}), ("jarvis.face.port", {"Row"}),
+                                  ("jarvis.face", {"view"}), ("PySide6.QtNetwork", {"QNetworkAccessManager"}),
+                                  ("PySide6.QtCore", {"QFile", "QRectF"}), ("PySide6.QtCore", {"QRectF"}),
+                                  ("PySide6.QtGui", {"QGuiApplication", "QImage", "QPainter"}), ("xml.etree", {"ElementTree"}),
+                                  ("PySide6.QtSvg", {"QSvgRenderer"}), ("PySide6.QtSvg", {"QSvgGenerator"}),
+                                  ("PySide6.QtSvg", {"QSvgRenderer", "QtSvg"})):
+                self.assertFalse(_import_ok(name, module, names), (name, module, names))
+        for path in sorted(FACE.glob("*.py")):
+            if path.name != "tg_render.py":   # CHATPIC1R: the one row for QtSvg, used in the child alone
+                self.assertFalse(_import_ok(path.name, "PySide6.QtSvg", {"QSvgRenderer", "QtSvg"}), path.name)
+            if path.name != "svg_check.py":
+                self.assertFalse(_import_ok(path.name, "xml.parsers", {"expat"}), path.name)
 
     def test_shell_py_import_allowance_is_exact_and_only_for_shell_py(self) -> None:
         for module, names in SHELL_PY_IMPORTS.items():
