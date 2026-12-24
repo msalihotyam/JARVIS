@@ -90,7 +90,10 @@ class MismatchTests(unittest.TestCase):
         self.assertEqual(compare_books(book([("stored", "a\r\nb")]), book(["a\nb"])), MATCH)
 
     def test_stored_text_reads_the_same_with_and_without_lxml(self):
-        """A kept text -> how openpyxl reads it back after a save with lxml, and without it."""
+        """A kept text -> how openpyxl reads it back after a save with lxml, and without it.
+
+        The exception is CRLF on Windows without lxml: the file gets two line breaks, so it is no match
+        (test_neg_crlf_without_lxml_is_mismatch); its second form here is that of the other systems."""
         for text, forms in {"a\rb": ("a\rb", "a\nb"), "a\r\nb": ("a\r\nb", "a\nb"), "\r": ("\r", "\n"),
                             "a\rb\nc": ("a\rb\nc", "a\nb\nc"), "_x0041_": ("_x0041_", "_x0041_"),
                             "_x000D_\r": ("_x000D_\r", "_x000D_\n"), "=a\rb": ("=a\rb", "=a\nb"),
@@ -111,6 +114,42 @@ class MismatchTests(unittest.TestCase):
                     self.differs(book([("stored", text)]), book([("text", other) if formula else other]))
         self.differs(book([("stored", "a\nb")]), book(["a\rb"]))  # no way of storing makes a CR
         self.differs(book([("stored", "a\r\nb")]), book(["a\rb"]))
+
+    def test_neg_crlf_without_lxml_is_mismatch(self):
+        """Windows without lxml: the saved file really holds a second line break."""
+        for text, form in (("a\r\nb", "a\n\nb"), ("\r\n", "\n\n"), ("a\r\nb\r\n", "a\n\nb\n\n"),
+                           ("=a\r\nb", "=a\n\nb")):
+            for read in (form, ("text", form), ("formula", form)) if text[0] == "=" else (form,):
+                with self.subTest(text=text, read=read):
+                    self.differs(book([("stored", text)]), book([read]))
+        factories = editor.FACTORIES[1:]  # empty without openpyxl
+        if factories:
+            editor.ReloadTests.setUp(self)
+        for factory in factories:
+            wb = factory()
+            wb.active.title, wb.active["A1"] = "S", "a\r\nb"
+            actual = read_form(editor.ReloadTests.reload(self, wb))
+            [[form]] = actual["sheets"][0]["rows"]
+            self.assertIn(form, ("a\r\nb", "a\nb", "a\n\nb"))
+            want = MISMATCH if form == "a\n\nb" else MATCH
+            self.assertEqual(compare_books(book([("stored", "a\r\nb")]), actual), want)
+
+    def test_neg_stored_formula_text_with_another_line_end_is_mismatch(self):
+        """Only two formulas are the same with another line end; a text never comes back with a new CR."""
+        for end in ("\r", "\r\n"):
+            for asked in (("stored", "=a\nb"), ("text", "=a\nb")):
+                with self.subTest(asked=asked, end=end):
+                    self.differs(book([asked]), book(["=a" + end + "b"]))
+        self.differs(book([("stored", "=a\r\nb")]), book(["=a\rb"]))
+        self.differs(book([("stored", "=a\rb")]), book(["=a\r\nb"]))
+        self.differs(book(["=_x0041_\n"]), book(["=_x005F_x0041_\r"]))  # escaped is a text, and that has no CR
+        # a formula still may have the other line end, on either side
+        for one, two in (("=a\nb", "=a\rb"), ("=a\r\nb", "=a\nb"), ("=a\rb", "=a\r\nb")):
+            for asked in (one, ("formula", one)):
+                for read in (two, ("formula", two)):
+                    with self.subTest(asked=asked, read=read):
+                        self.assertEqual(compare_books(book([asked]), book([read])),
+                                         Refused("unverifiable:formula"))
 
     def test_stored_mark_is_for_the_asked_book_only(self):
         self.assertEqual(compare_books(book(["a"]), book([("stored", "a")])), Refused("bad_input:cell"))
@@ -693,6 +732,13 @@ class EditorKindsTests(unittest.TestCase):
             self.assertEqual(compare_books(book([asked]), book([("text", "=1+1")])), MATCH)
             self.assertEqual(compare_books(book([asked]), book([("text", "=1+2")])), MISMATCH)
         self.assertEqual(compare_books(book([("text", "=a\r")]), book([("text", "=a\n")])), MATCH)
+
+    def test_neg_text_cell_keeps_its_cr(self):
+        """A read cell marked "text" is compared as it was read: its CR is not an asked LF."""
+        for read in ("=a\rb", "=a\r\nb"):
+            for asked in ("=a\nb", ("text", "=a\nb"), ("stored", "=a\nb")):
+                with self.subTest(asked=asked, read=read):
+                    self.assertEqual(compare_books(book([asked]), book([("text", read)])), MISMATCH)
 
     def test_neg_real_formula_is_still_unverifiable(self):
         want = Refused("unverifiable:formula")

@@ -25,7 +25,8 @@ storing a workbook changes by itself is allowed for, always from asked to read:
 - a float is stored with 16 significant digits, and an integral one may come back as an int;
 - "" comes back as None, and empty cells or rows at the end may be missing or added;
 - CRLF and a lone CR are stored as LF. In a formula and in a cell marked "stored" they may also come back
-  as they were: the library keeps them when it writes with lxml. Both are the same formula or text here;
+  as they were: the library keeps them when it writes with lxml. Both are the same formula or text here.
+  Not so a CRLF saved on Windows without lxml: it comes back as two LF, a real second line break: MISMATCH;
 - text shaped like "_xHHHH_" comes back with its "_" escaped as "_x005F_". Unescaped it is a
   MISMATCH: Excel would show another character. A cell marked "formula" or "stored" is stored without
   this, and so is every formula: an asked "=..." without a mark is escaped only where it reads back as a text;
@@ -120,12 +121,12 @@ def _cell(value):
         return ("number", value)
     if kind is str and len(value) <= MAX_STR:
         if value.startswith("="):
-            return ("unmarked", _lines(value))
+            return ("unmarked", value)
         return ("text", value) if value else None
     if kind is tuple and len(value) == 2 and all(type(part) is str for part in value):
         mark, text = value
         if mark in ("text", "formula") and text.startswith("=") and len(text) <= MAX_STR:
-            return (mark, _lines(text) if mark == "formula" else text)
+            return (mark, text)
         if mark == "stored" and 0 < len(text) <= MAX_STR:
             return (mark, text)  # as the file already keeps it: not escaped once more
     if kind is datetime and value.tzinfo is None:
@@ -250,10 +251,13 @@ def _compare_duration(want, got):
 
 def _same_text(want, got):
     """Is the asked "=..." the one read? Without a mark it is wanted as a text (escaped) or as a formula
-    (not escaped); what was read decides, and where that has no mark either both are possible."""
+    (not escaped); what was read decides, and where that has no mark either both are possible.
+    Only two formulas are compared without regard to the kind of line end."""
     (asked, text), (kind, read) = want, got
     if asked == "unmarked" and kind in ("unmarked", "formula"):
         return _stored(read) == text or (kind == "unmarked" and read == text)
+    if asked == "formula":
+        return _lines(text) == _lines(read)
     return text == read
 
 
