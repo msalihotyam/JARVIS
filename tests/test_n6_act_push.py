@@ -1345,7 +1345,7 @@ class ClaimTests(unittest.TestCase):
     def test_neg_another_refspec_is_refused(self) -> None:
         url, flags = m.PINNED_REMOTE, ("--no-follow-tags", "--no-recurse-submodules")
         spec, main = f"{SHA}^{{commit}}:refs/heads/main", "refs/heads/main"
-        cases: list[tuple[object, tuple[str, ...]]] = [(url, (*flags, url, bad)) for bad in (
+        cases: list[tuple[object, tuple[Any, ...]]] = [(url, (*flags, url, bad)) for bad in (
             f"{'b' * 40}^{{commit}}:{main}", f"{SHA}^{{commit}}:refs/heads/x", f"+{spec}", f"{SHA}:{main}",
             f"{SHA}^{{}}:{main}", f"{SHA}^{{tag}}:{main}", f":{main}", spec + "\n", " " + spec, "")]
         cases += [(url, (*flags, url, spec, extra)) for extra in (spec, f"{SHA}:refs/heads/x", "--force")]
@@ -1357,8 +1357,10 @@ class ClaimTests(unittest.TestCase):
         cases += [(LOCAL, (*flags, url, spec)), (LOCAL, (*flags, str(LOCAL), spec)), (LOCAL, (str(LOCAL), spec)),
                   ("origin", (*flags, "origin", spec)), ("origin", ("origin", f"{SHA}:{main}")),
                   (url + "/", (*flags, url, spec)), (None, (*flags, url, spec))]
+        cases += [(remote, args) for remote in (None, "origin", "", url + "/") for args in (  # no remote, no push
+            ("", f"{SHA}:{main}"), (None, f"{SHA}:{main}"), (*flags, "", spec), (*flags, None, spec))]
 
-        def tried(remote: object, args: tuple[str, ...]) -> tuple[Act, set[str], mock.Mock, list[str]]:
+        def tried(remote: object, args: tuple[Any, ...]) -> tuple[Act, set[str], mock.Mock, list[str]]:
             stopped: list[str] = []
 
             def push(git: Any, *rest: object) -> Verdict:
@@ -1581,7 +1583,8 @@ class RestartTests(RepoCase):
         for name, is_open, over, want, held in (
                 ("a refused push", False, {"approval": None}, take + give, set()),
                 ("an open claim that is freed", True, {}, take + give, set()),
-                ("an open claim that is not read", True, {"repo": None}, take + ["lock", "unmark", "unlock"], {self.sha})):
+                ("an open claim that is not read", True, {"git": mock.Mock(side_effect=GitUnavailable("x"))},
+                 take + ["lock", "unmark", "unlock"], {self.sha})):
             with self.subTest(name):
                 self.open_claim()
                 if not is_open:
@@ -1604,21 +1607,154 @@ class RestartTests(RepoCase):
     def test_neg_an_answer_that_is_no_tuple_is_refused(self) -> None:  # CDX-N6PUSHFACTS1FIX2 F3
         """Indexed blindly, bytes that start with a zero byte read as "it worked"."""
         order = ["ls-remote", "fetch", "rev-parse", "rev-parse", "merge-base"]  # main, then the claimed sha
-        texts = {"ls-remote": self.base + "\trefs/heads/main", "fetch": "", "rev-parse": self.base, "merge-base": ""}
-        for call in texts:
-            text = texts[call]
+        texts = [self.base + "\trefs/heads/main", "", self.base, self.sha, ""]
+        for step, text in enumerate(texts):  # each of the two rev-parse calls has its own turn
             for rc in (0, 1):
                 for bad in (bytes([rc, 0]), bytearray([rc, 0]), [rc, text], {0: rc, 1: text}, None, rc, (), (rc,),
                             (rc, text, ""), (rc, text.encode()), (rc, None), (bool(rc), text), (float(rc), text),
                             (str(rc), text), type("T", (tuple,), {})((rc, text)), (rc, type("S", (str,), {})(text))):
-                    def git(cwd: Path, *args: str, call: str = call, bad: Any = bad) -> Any:
+                    def git(cwd: Path, *args: str, step: int = step, bad: Any = bad) -> Any:
                         self.rec.calls.append(args)
-                        if args[-1] == self.sha + "^{commit}":
-                            return 0, self.sha
-                        return bad if args[0] == call else (0, texts[args[0]])
+                        at = len(self.rec.calls) - 1
+                        return bad if at == step else (0, texts[at])
 
-                    with self.subTest(call=call, bad=bad):
-                        self.stays_open(order[:order.index(call) + 1], git=git)
+                    with self.subTest(step=step, call=order[step], bad=bad):
+                        self.stays_open(order[:step + 1], git=git)
+
+    def test_neg_the_claimed_sha_counts_only_from_a_good_answer(self) -> None:  # CDX-N6PUSHFIT1 F4
+        """The text alone is not enough: a failed rev-parse may still print the sha."""
+        order = ["ls-remote", "fetch", "rev-parse", "rev-parse"]
+        texts = [self.base + "\trefs/heads/main", "", self.base]
+        for there in (0, 1):  # what merge-base would say: settle or free
+            for answer in ((1, self.sha), (128, self.sha), (-1, self.sha + "\n"), (0, ""), (0, self.base),
+                           (0, self.sha[:39]), (0, self.sha.upper() + "x"), (0, f"{self.sha}\n{self.sha}")):
+                def git(cwd: Path, *args: str, there: int = there, answer: tuple[int, str] = answer) -> tuple[int, str]:
+                    self.rec.calls.append(args)
+                    at = len(self.rec.calls) - 1
+                    return (0, texts[at]) if at < 3 else answer if at == 3 else (there, "")
+
+                with self.subTest(there=there, answer=answer):
+                    self.stays_open(order, git=git)
+                    self.assertEqual(self.rec.calls[2][-1], "FETCH_HEAD^{commit}")
+                    self.assertEqual(self.rec.calls[3][-1], self.sha + "^{commit}")
+                    self.assertEqual(self.claims.done, set())
+
+    def test_neg_a_refused_adoption_leaves_the_next_claim_its_mark(self) -> None:  # CDX-N6PUSHFIT1 F1
+        """The foreign owner lets go right after it refused us, and a second caller here claims and pushes."""
+        got: dict[str, Act] = {}
+        pushing, go_on = threading.Event(), threading.Event()
+        self.addCleanup(go_on.set)
+
+        def hook(args: tuple[str, ...]) -> None:
+            if args[0] == "push":
+                pushing.set()
+                go_on.wait(HANG)
+
+        second = Rec(temp_git(self.root), hook)
+        worker = threading.Thread(target=lambda: got.update(second=self.act(git=second)))
+
+        class Gap(WatchedLock):
+            def __exit__(lock, *exc: object) -> None:  # self is the test case
+                super().__exit__(*exc)
+                if not worker.ident:
+                    self.claims.alive.clear()
+                    self.claims.held.clear()
+                    worker.start()
+                    self.assertTrue(pushing.wait(HANG))
+
+        self.open_claim()
+        self.claims.alive.add(self.sha)
+        with mock.patch.object(m, "_LOCK", Gap()):
+            got["first"] = self.act()
+            got["third"] = self.act()
+            self.assertEqual((self.claims.held, self.claims.released, m._OURS), ({self.sha}, [], {self.sha}))
+            go_on.set()
+            worker.join(HANG)
+        self.assertFalse(worker.is_alive())
+        self.assertRegex(got["first"].reason, r"\Aclaim_open_owner: ")
+        self.assertEqual(got["third"], Act("refused", "already_claimed", self.sha))
+        self.assertEqual((got["second"].outcome, len(second.pushes()), self.rec.calls), ("pushed", 1, []))
+
+    def test_neg_a_refused_open_claim_is_never_marked(self) -> None:  # CDX-N6PUSHFIT1 F1
+        """No refusal before or at the adoption touches the marks; each one is made under one hold of the lock."""
+        def gone(sha: str) -> bool:
+            self.claims.held.clear()
+            self.claims.remotes.clear()
+            return False
+
+        for name, patched, over in (
+                ("a live owner", {"adopt": mock.Mock(return_value=False)}, {}),
+                ("released meanwhile", {"adopt": gone}, {}),
+                ("adopt raises", {"adopt": mock.Mock(side_effect=OSError("disk"))}, {}),
+                ("settled", {"settled": mock.Mock(return_value=True)}, {}),
+                ("settled at the adoption", {"settled": mock.Mock(side_effect=[False, True])}, {}),
+                ("unclear at the adoption", {"settled": mock.Mock(side_effect=[False, None])}, {}),
+                ("raises after the adoption", {"settled": mock.Mock(side_effect=[False, OSError("disk")])}, {}),
+                ("another remote", {"adopt": mock.Mock(return_value=True)}, {"remote": m.PINNED_REMOTE}),
+                ("no repo", {"adopt": mock.Mock(return_value=True)}, {"repo": None})):
+            with self.subTest(name):
+                self.open_claim()
+                lock = WatchedLock()
+                with mock.patch.object(m, "_LOCK", lock), mock.patch.object(m, "_OURS", Marks(lock.log)), \
+                        mock.patch.multiple(self.claims, **patched):
+                    got = self.act(**over)
+                self.assertEqual((got.outcome, lock.log), ("refused", ["lock", "unlock"]))
+                self.assertRegex(got.reason, r"\A(claim_open|claim_failed\Z|already_settled)")
+                self.assertNotRegex(got.reason, r"\Aclaim_open_no_remote")
+                self.assertEqual((self.claims.released, self.rec.calls), ([], []))
+
+    def test_neg_a_question_that_cannot_settle_takes_nothing_over(self) -> None:  # CDX-N6PUSHFIT1 F2
+        """Ownership moved for nothing would shut out the process that asks with the right remote."""
+        here = str(self.remote)
+        for name, made_for, over in (
+                ("another path", here, {"remote": self.root / "other.git"}),
+                ("the pinned remote", here, {"remote": m.PINNED_REMOTE}),
+                ("a claim for the pinned remote", m.PINNED_REMOTE, {}),
+                ("both pinned", m.PINNED_REMOTE, {"remote": m.PINNED_REMOTE}),
+                ("no usable remote", here, {"remote": here}), ("no remote at all", here, {"remote": None}),
+                ("a claim without a remote", None, {}), ("an empty one", "", {}), ("no text", b"x", {}),
+                ("neither", None, {"remote": None}),
+                ("no repo", here, {"repo": None}), ("a relative repo", here, {"repo": Path("work")})):
+            with self.subTest(name):
+                self.open_claim()
+                self.claims.remotes[self.sha] = made_for
+                with mock.patch.object(self.claims, "adopt", return_value=True) as adopt:
+                    self.assertRegex(self.act(**over).reason, r"\Aclaim_open")
+                adopt.assert_not_called()
+                self.assertEqual((self.claims.held, self.claims.released, self.rec.calls, m._OURS),
+                                 ({self.sha}, [], [], set()))
+        with self.subTest("settled"):
+            self.open_claim()
+            self.claims.settle(self.sha)
+            with mock.patch.object(self.claims, "adopt") as adopt:
+                self.assertRegex(self.act().reason, r"\Aalready_settled: ")
+            adopt.assert_not_called()
+
+    def test_neg_remote_main_is_never_asked_without_local_paths(self) -> None:
+        """The reader holds this rule by itself, not only through its caller."""
+        here = str(self.remote)
+        for repo, remote in ((None, here), (str(self.work), here), (Path("work"), here), (self.work, None),
+                             (self.work, m.PINNED_REMOTE)):
+            with self.subTest(repo=repo, remote=remote), self.assertRaises(GitUnavailable):
+                m._on_remote_main(self.rec, repo, remote, self.sha)
+        self.assertEqual(self.rec.calls, [])
+
+    def test_neg_a_remote_that_changes_at_the_adoption_is_not_read(self) -> None:  # CDX-N6PUSHFIT1 F2
+        """Another claim may have come in between the look and the adoption."""
+        self.land()
+        other, none = "claim_open_other_remote: ", "claim_open_no_remote: "
+        for after, reason in ((m.PINNED_REMOTE, other), (str(self.remote) + "x", other), (None, none), ("", none)):
+            with self.subTest(after=after):
+                self.open_claim()
+
+                def adopt(sha: str, after: object = after) -> bool:
+                    self.claims.remotes[sha] = after
+                    return True
+
+                with mock.patch.object(self.claims, "adopt", adopt):
+                    self.assertEqual(self.act().reason[:len(reason)], reason)
+                self.assertEqual((self.claims.held, self.claims.released, self.claims.done, self.rec.calls, m._OURS),
+                                 ({self.sha}, [], set(), [], set()))
 
     def test_the_claim_records_the_remote_as_the_gate_names_it(self) -> None:  # F5
         self.assertEqual(self.act().outcome, "pushed")

@@ -43,10 +43,12 @@ sha is there, ``pushed`` and settled; it is not, the claim is freed and a later 
 try again; not readable, or no exact ``refs/heads/main`` there (or another
 ref with that ending), the claim stays. Only the remote the claim was made for can
 settle it: a question with another remote, or a claim that names none (written before
-the remote was recorded), is refused without a git call and the claim stays. The text
-is compared as it is, so another spelling of one path is another remote, and a new
-repository at the same path is not told apart. A claim made for the pinned address is
-never read or freed here: it stays for a person.
+the remote was recorded), is refused without a git call and the claim stays. Such a
+question, and one with no absolute local paths, is refused before ``adopt``, so the
+claim stays free for the process that asks right; whether the paths can be read shows
+only after it. The text is compared as it is, so another spelling of one path is another
+remote, and a new repository at the same path is not told apart. A claim made for the
+pinned address is never read or freed here: it stays for a person.
 """
 
 from __future__ import annotations
@@ -422,10 +424,16 @@ def _answer(got: object) -> tuple[int, str]:
     return got[0], got[1]
 
 
-def _on_remote_main(git: Git, repo: object, remote: str | None, sha: str) -> bool:
-    """Whether remote main holds ``sha`` now; anything but a clear answer raises. ``remote`` is a ``_remote_id``."""
+def _local_paths(repo: object, remote: str | None) -> tuple[Path, str]:
+    """``repo`` and the ``_remote_id`` ``remote`` when both have the form of a local path; else raises."""
     if not isinstance(repo, Path) or not repo.is_absolute() or remote is None or remote == PINNED_REMOTE:
         raise GitUnavailable("repo and remote must be absolute local paths")
+    return repo, remote
+
+
+def _on_remote_main(git: Git, repo: object, remote: str | None, sha: str) -> bool:
+    """Whether remote main holds ``sha`` now; anything but a clear answer raises. ``remote`` is a ``_remote_id``."""
+    repo, remote = _local_paths(repo, remote)
     # With no main there, fetch takes a ref that only ends in this name, so the exact line comes first, as in _push.
     rc, shown = _answer(git(repo, "ls-remote", remote, "refs/heads/main"))
     if rc != 0 or not _MAIN_LINE.fullmatch(shown):
@@ -448,10 +456,48 @@ def _on_remote_main(git: Git, repo: object, remote: str | None, sha: str) -> boo
     return rc == 0
 
 
-def _left_open(sha: str, reason: str) -> Act:
-    with _LOCK:
-        _OURS.discard(sha)  # the next call reads again
-    return Act("refused", reason, sha)
+def _unreadable(exc: Exception) -> str:
+    return "claim_open: remote main unreadable: " + type(exc).__name__
+
+
+def _settled_why(done: object) -> str:
+    """The refusal a ``settled`` answer calls for; "" for the exact answer that nothing is settled."""
+    if done is False:
+        return ""
+    return "already_settled: recorded as standing on remote main" if done is True else "claim_failed"
+
+
+def _remote_why(made_for: object, asked: str | None) -> str:
+    """The refusal when ``made_for``, what the claim records, is no remote or another than ``asked``; else "".
+
+    ``asked`` None (no usable remote) is left to ``_local_paths``."""
+    if type(made_for) is not str or not made_for:
+        return "claim_open_no_remote: the claim names no remote; a person must check and settle it"
+    if asked is not None and made_for != asked:
+        return "claim_open_other_remote: the claim was made for another remote; ask with that one"
+    return ""
+
+
+def _adoption_refusal(sha: str, repo: object, asked: str | None, adopt: Callable[[str], object],
+                      settled: Callable[[str], object], remote_of: Callable[[str], object]) -> str:
+    """Take over the open claim on ``sha``; "" only when this process owns it now and may read the remote.
+
+    Runs in one hold of ``_LOCK``. What shows without git that a question cannot settle the claim is
+    checked before ``adopt``, which moves the ownership and would shut out the process that can."""
+    why = _settled_why(settled(sha)) or _remote_why(remote_of(sha), asked)
+    if why:
+        return why
+    try:
+        _local_paths(repo, asked)
+    except Exception as exc:  # noqa: BLE001 - the answer a failed read gives, only earlier
+        return _unreadable(exc)
+    adopted = adopt(sha)
+    why = _settled_why(settled(sha))  # again: the owner may settle until adopt answers
+    if why:
+        return why
+    if adopted is not True:
+        return "claim_open_owner: another process may still work on this sha"
+    return _remote_why(remote_of(sha), asked)  # again: it may be another claim than the one read before
 
 
 def _pushed(settle: Callable[[str], object], reason: str, sha: str) -> Act:
@@ -463,19 +509,15 @@ def _pushed(settle: Callable[[str], object], reason: str, sha: str) -> Act:
     return Act("pushed", reason, sha)
 
 
-def _resolve_open_claim(git: Git, repo: object, remote: str | None, made_for: object, sha: str,
+def _resolve_open_claim(git: Git, repo: object, remote: str | None, sha: str,
                         release: Callable[[str], object], settle: Callable[[str], object]) -> Act:
-    """The claim an ended process left on ``sha``, settled by what remote main shows. Never pushes.
-
-    ``made_for`` is the remote the claim records; only a question with that one gets to the remote."""
-    if type(made_for) is not str or not made_for:
-        return _left_open(sha, "claim_open_no_remote: the claim names no remote; a person must check and settle it")
-    if remote is not None and made_for != remote:
-        return _left_open(sha, "claim_open_other_remote: the claim was made for another remote; ask with that one")
+    """The adopted and marked claim an ended process left on ``sha``, settled by remote main. Never pushes."""
     try:
         there = _on_remote_main(git, repo, remote, sha)
     except Exception as exc:  # noqa: BLE001 - not read is not "not there"
-        return _left_open(sha, "claim_open: remote main unreadable: " + type(exc).__name__)
+        with _LOCK:
+            _OURS.discard(sha)  # this call's own mark; the next call reads again
+        return Act("refused", _unreadable(exc), sha)
     if there:
         return _pushed(settle, "found on remote main after a restart", sha)
     try:
@@ -508,21 +550,17 @@ def act(candidate: object, taken_over: Callable[[str], object], claims: object, 
         with _LOCK:
             claimed = claim(candidate, asked)
             abandoned = claimed is False and candidate not in _OURS
-            adopted = adopt(candidate) if abandoned else None
-            done = settled(candidate) if abandoned else None  # after adopt: the owner may settle until then
-            made_for = remote_of(candidate) if abandoned else None
-            if claimed is True or abandoned:
+            why = _adoption_refusal(candidate, repo, asked, adopt, settled, remote_of) if abandoned else ""
+            # Marked only when this call owns the claim: a mark on a refusal could be taken for, and
+            # dropped with, the mark of a caller that claims the sha once its owner lets go of it.
+            if claimed is True or (abandoned and not why):
                 _OURS.add(candidate)  # a second caller stops here, also while the remote is read
     except Exception:  # noqa: BLE001 - it may have been taken; never act on a maybe
         return Act("refused", "claim_failed", candidate)
+    if why:
+        return Act("refused", why, candidate)
     if abandoned:
-        if done is True:
-            return _left_open(candidate, "already_settled: recorded as standing on remote main")
-        if done is not False:
-            return _left_open(candidate, "claim_failed")
-        if adopted is not True:
-            return _left_open(candidate, "claim_open_owner: another process may still work on this sha")
-        return _resolve_open_claim(git, repo, asked, made_for, candidate, release, settle)
+        return _resolve_open_claim(git, repo, asked, candidate, release, settle)
     if claimed is False:
         return Act("refused", "already_claimed", candidate)
     if claimed is not True:
@@ -535,7 +573,7 @@ def act(candidate: object, taken_over: Callable[[str], object], claims: object, 
         if args[0] != "push":
             return git(cwd, *args)
         # push_main peels a tag sha to its commit; only the claimed sha itself may go out, to the claim's remote.
-        if args[1:] != push_args(asked or "", candidate):  # "" is never a remote the gate sends
+        if asked is None or args[1:] != push_args(asked, candidate):
             raise NothingSent("the push is not for the claimed sha")
         before, push_started = push_started, True
         try:

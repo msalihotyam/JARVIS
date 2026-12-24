@@ -1,1 +1,8 @@
-{"version": 1, "classes": {"tests.test_n6_act_push.PinnedPushTests": 25.0}}
+{"version": 1, "classes": {"tests.test_n6_act_push.PinnedPushTests": 25.0}, "tests": {
+  "tests.test_n6_act_push.RestartTests.test_neg_a_refused_adoption_leaves_the_next_claim_its_mark": 4.0,
+  "tests.test_n6_act_push.RestartTests.test_neg_a_question_that_cannot_settle_takes_nothing_over": 2.8,
+  "tests.test_n6_act_push.RestartTests.test_neg_the_claimed_sha_counts_only_from_a_good_answer": 2.3,
+  "tests.test_n6_act_push.RestartTests.test_neg_a_remote_that_changes_at_the_adoption_is_not_read": 2.0,
+  "tests.test_n6_act_push.RestartTests.test_neg_a_refused_open_claim_is_never_marked": 2.0,
+  "tests.test_n6_act_push.RestartTests.test_neg_remote_main_is_never_asked_without_local_paths": 1.0
+}}
