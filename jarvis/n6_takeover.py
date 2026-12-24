@@ -27,7 +27,7 @@ from jarvis.n6_gate import _Refused
 GROUPS = ("R17R18", "R21", "R31", "R26", "R10", "R19R20")  # scripts/n6_group_gate.py order; a test pins it
 KEYS = frozenset({"group", "gate_sha256", "approved_by", "ts", "revoked"})
 SIGNER = "Salih"
-GATE_CAP = 65536
+GATE_CAP = 1 << 20  # a READY output also names every unsafe event of the groups after it
 _STAMP = (r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{6})?"
           r"[+-][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{6})?)?")
 _COUNT = r"(?:0|[1-9][0-9]{0,8})"

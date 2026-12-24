@@ -190,6 +190,26 @@ class GateFileTest(Base):
         self.gate(FIRST, gate_output(0) + b" " * n6_takeover.GATE_CAP)
         self.assert_off("gate_oversize")
 
+    def test_ready_gate_over_64k_kept(self):
+        raw = gate_output(0, r26=[{"group": "R26", "event_id": f"R26-{n:05}", "n6_decision": "go",
+                                   "conveyor_decision": "stop", "safe": False, "origin": "live"} for n in range(8000)])
+        self.assertGreater(len(raw), 65536)
+        self.gate(FIRST, raw)
+        got = self.ask()
+        self.assertTrue(got.on, got.reason)
+
+    def test_gate_over_new_cap_refused(self):
+        self.assertEqual(n6_takeover.GATE_CAP, 1 << 20)
+        raw = gate_output(0)
+        self.assertTrue(raw.endswith(b"\n"))
+        full = raw[:-1] + b"x" * (n6_takeover.GATE_CAP - len(raw)) + b"\n"  # one long last reason
+        self.assertEqual(len(full), n6_takeover.GATE_CAP)
+        self.gate(FIRST, full)
+        got = self.ask()
+        self.assertTrue(got.on, got.reason)
+        self.gate(FIRST, full[:-1] + b"x\n")  # well formed, only too long
+        self.assert_off("gate_oversize")
+
     def test_neg_gate_not_utf8_off(self):
         self.gate(FIRST, gate_output(0) + b"\xff")
         self.assert_off("gate_not_utf8")

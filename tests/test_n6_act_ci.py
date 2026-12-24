@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import tempfile
@@ -84,6 +85,19 @@ def own_sources(root: Path) -> list[Path]:
     return [p for top in ("jarvis", "scripts") for p in (root / top).rglob("*.py") if p.resolve() == p]
 
 
+def imported(source: str) -> list[str]:
+    """Every module the source imports, in any form and at any depth, and each name that can import one."""
+    found: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            found.append("." * node.level + (node.module or ""))
+        elif isinstance(node, ast.Name) and node.id in ("__import__", "__builtins__", "eval", "exec"):
+            found.append(node.id)
+    return found
+
+
 class _Base(unittest.TestCase):
     def setUp(self) -> None:
         self.asked: list[str] = []
@@ -122,6 +136,43 @@ class NegativeTests(_Base):
         for check in (broken, "not callable"):
             with self.subTest(check=type(check).__name__):
                 self.none_queued(self.go(decided(), check), "refused", "takeover_check_error")
+
+    def test_takeover_lost_after_claim_stops(self) -> None:
+        for second in (False, None, 1, "yes", OSError("record")):
+            for store, reason in ((Claims(), "takeover_lost"), (BadRelease(), "release_failed")):
+                with self.subTest(second=second, reason=reason):
+                    self.seen, held = store, []
+
+                    def check(_group: str, a: object = second, to: list[Any] = held) -> object:
+                        to.append(set(self.seen.held))
+                        if len(to) == 1:
+                            return True
+                        if isinstance(a, Exception):
+                            raise a
+                        return a
+
+                    self.assertEqual(self.go(decided(), check), Act("refused", reason, SHA))
+                    self.assertEqual(held, [set(), {SHA}])  # the second answer is read after the claim
+                    self.assertEqual(self.queued, [])
+                    if reason == "takeover_lost":
+                        self.assertEqual((store.held, store.released), (set(), [SHA]))
+                        self.assertEqual(self.go(decided()).outcome, "queued")  # a later call may act
+                        self.queued.clear()
+
+    def test_missing_queue_fix_spends_nothing(self) -> None:
+        for bad in (None, "x", 1, True):
+            with self.subTest(bad=bad):
+                self.seen = BadClaim(True)  # its claim always takes the sha
+                self.none_queued(act(decided(), self.yes, bad, self.seen),  # type: ignore[arg-type]
+                                 "refused", "queue_fix_not_callable", SHA)
+                self.assertEqual(self.seen.released, [])
+
+    def test_record_none_is_not_yes(self) -> None:
+        restart = decided("red", REC)  # the row is already in the ledger, so the decision writes none
+        self.assertIsNone(restart.record)
+        for decision in (restart, restart._replace(proposal={**(restart.proposal or {}), "sha": SHA2})):
+            with self.subTest(sha=(decision.proposal or {})["sha"][:1]):
+                self.none_queued(self.go(decision), "refused", "bad_record")
 
     def test_neg_second_fix_for_same_sha_refused(self) -> None:
         self.assertEqual(self.go(decided()).outcome, "queued")
@@ -307,7 +358,7 @@ class AcceptanceTests(_Base):
         self.assertEqual(self.go(decision), Act("queued", "queued", SHA))
         self.assertEqual(self.queued, [{"int": "INT94", "sha": SHA, "failing": [ID], "chain": 1,
                                         "note": "no key1, cannot start a chain"}])
-        self.assertEqual((self.seen.held, self.asked), ({SHA}, ["R17R18"]))
+        self.assertEqual((self.seen.held, self.asked), ({SHA}, ["R17R18", "R17R18"]))
         self.queued[0]["failing"].append("x")  # the queue gets its own copy
         self.assertEqual(decision, decided())
 
@@ -315,9 +366,8 @@ class AcceptanceTests(_Base):
         full = [f"{ID}_{i:03}" for i in range(n6_cifix.MAX_IDS)]
         self.assertEqual(self.go(proposed(failing=full)).outcome, "queued")
 
-    def test_restart_without_a_record_queues(self) -> None:
-        decision = decided("red", REC)  # the row is already in the ledger
-        self.assertIsNone(decision.record)
+    def test_restart_with_the_ledger_row_queues(self) -> None:
+        decision = decided("red", REC)._replace(record=dict(REC))  # the caller puts the ledger's row there
         self.assertEqual(self.go(decision), Act("queued", "queued", SHA))
 
     def test_forms_match_the_decision_module(self) -> None:
@@ -363,9 +413,20 @@ class NotWiredTests(unittest.TestCase):
             finally:
                 (os.rmdir if os.name == "nt" else os.unlink)(link)
 
+
+class ImportGuardTests(unittest.TestCase):
+    def test_every_import_form_is_seen(self) -> None:
+        for source, want in (("import re, socket", ["re", "socket"]), ("import re; import socket", ["re", "socket"]),
+                             ("def f():\n    import socket as s", ["socket"]), ("from socket import (\n    a, b)", ["socket"]),
+                             ("from . import x", ["."]), ("from ..a import x", ["..a"]),
+                             ("if x: from socket import *", ["socket"]), ("y = __import__('socket')", ["__import__"]),
+                             ("exec('import socket')", ["exec"]), ("# import socket\ns = 'import socket'", [])):
+            with self.subTest(source=source):
+                self.assertEqual(imported(source), want)
+
     def test_module_imports_only_these(self) -> None:
         source = Path(n6_act_ci.__file__).read_text(encoding="utf-8")
-        self.assertEqual(re.findall(r"^\s*(?:from|import)\s+([\w.]+)", source, re.MULTILINE),
+        self.assertEqual(imported(source),
                          ["__future__", "re", "collections.abc", "typing", "jarvis.n6_ci_watch"])
         self.assertIsNone(re.search(r"\bopen\(", source))
 

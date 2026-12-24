@@ -407,6 +407,17 @@ class ActCleanTests(unittest.TestCase):
                         self.assertEqual(res.outcomes["L10"].action, "removed")
                         self.assertEqual(self.log, [("probe", "L10"), ("remove", "L10 worktree-L10")])
 
+    def test_ancestor_name_is_no_holder(self) -> None:
+        self.base = self.tmp / "L1" / "wts"
+        self.base.mkdir(parents=True)
+        nested = {**self.lane("L1"), "lane": "N1", "branch": "worktree-N1",
+                  "worktree": os.path.join(str(self.base), "L1", "N1")}
+        res = self.act([self.lane("L1"), nested])  # really inside: still refused
+        self.assertEqual(res.outcomes["L1"], m.Outcome("refused", "another entry's worktree is inside it"))
+        self.assertEqual(self.log, [])
+        res = self.act([self.lane("L1"), self.lane("L2")])
+        self.assertEqual([o.action for o in res.outcomes.values()], ["removed", "removed"], res.outcomes)
+
     def test_neg_nul_in_the_worktrees_folder_refused(self) -> None:
         base = f"{self.base}\0"
         res = self.act([self.lane(worktree=os.path.join(base, "L1"))], worktrees=base)
@@ -446,10 +457,13 @@ class ActCleanTests(unittest.TestCase):
         self.assertEqual(res.outcomes["L2"].reason, "plan says preserve")
         self.assertEqual([p.name for p in self.base.iterdir()], ["L2"])
 
-    @unittest.skipUnless(os.name == "nt", "Windows paths ignore case")
-    def test_parent_folder_in_another_case_is_the_same_folder(self) -> None:
-        res = self.act([self.lane(worktree=f"{str(self.base).upper()}{os.sep}L1")])
-        self.assertEqual(res.outcomes["L1"].action, "removed", res.outcomes["L1"].reason)
+    def test_parent_differs_refused(self) -> None:
+        base = str(self.base)
+        for parent in (base.upper(), base.swapcase(), base + "x", str(self.base.parent), os.path.join(base, "L1")):
+            with self.subTest(parent=parent):
+                self.assertKept(self.lane(worktree=os.path.join(parent, "L1")), "refused", "not <worktrees>")
+                self.assertTrue((self.base / "L1").is_dir())
+        self.assertEqual(self.act([self.lane()]).outcomes["L1"].action, "removed")
 
     def test_module_is_not_wired(self) -> None:
         root = Path(m.__file__).resolve().parents[1]

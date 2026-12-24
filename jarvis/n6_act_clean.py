@@ -20,10 +20,10 @@ An entry whose folder holds another entry's worktree is refused: git calls it cl
 one is ignored) and deletes both. One that no entry names is not seen here, so ``probe`` must
 answer ``clean`` False when any other worktree lies inside.
 Each ``remove`` entry must hold: branch not protected and well formed; worktree directly under
-the ``worktrees`` folder (absolute, by the planner's root rule) and named exactly as the lane; on
-main by the plan's own proof; and, one at a time just before its removal: an existing directory
-with no link or reparse point in any path component; the probe says clean, not running, same
-branch and head. Any doubt keeps the worktree and records why.
+the ``worktrees`` folder (absolute, by the planner's root rule; spelled exactly as given here) and
+named exactly as the lane; on main by the plan's own proof; and, one at a time just before its
+removal: an existing directory with no link or reparse point in any path component; the probe says
+clean, not running, same branch and head. Any doubt keeps the worktree and records why.
 
 The outcome of a removal is what is on the disk, not what ``remove`` answered (``git branch -d``
 refuses a cherry-picked branch after its folder is gone): folder gone is ``removed`` and the
@@ -143,9 +143,8 @@ def _checked(rec: Mapping[object, object], base: Path) -> _Job | Outcome:
     if _protected(branch) or _bad_branch(branch):
         return Outcome("refused", f"protected or malformed branch: {branch!r}")
     path = Path(worktree)
-    # exact name: "l1" is another folder than "L1" where per-directory case sensitivity is on
-    if _root(worktree) is None or path.name != lane or (
-            os.path.normcase(path.parent) != os.path.normcase(base)):
+    # exact name and parent: "l1" is another folder than "L1" where per-directory case sensitivity is on
+    if _root(worktree) is None or path.name != lane or str(path.parent) != str(base):
         return Outcome("refused", f"not <worktrees>/{lane}: {worktree}")
     if why := _on_main(rec):
         return Outcome("kept", why)
@@ -209,6 +208,7 @@ def _act(plan: object, taken_over: Callable[[str], object], probe: Callable[[str
         return _refused("worktrees is not an absolute folder")
     base, claimed = Path(cast(str, worktrees)), set[tuple[str, str]]()
     holders: set[str] = set()  # names of the folders that some entry's worktree lies inside
+    above = {base, *base.parents}  # every lane's folder is below these, so none of them is a lane's
     jobs: dict[str, _Job | Outcome] = {}
     for index, entry in enumerate(list(cast("list[object]", plan))):
         key = f"#{index}"  # never a lane id: _LANE has no "#"
@@ -219,7 +219,7 @@ def _act(plan: object, taken_over: Callable[[str], object], probe: Callable[[str
                     return _refused(f"{claim[0]} named by two entries: {claim[1]!r:.80}")
                 claimed.add(claim)
             if isinstance(worktree := rec.get("worktree"), str):
-                holders.update(_leaf(str(folder)) for folder in Path(worktree).parents)
+                holders.update(_leaf(str(folder)) for folder in Path(worktree).parents if folder not in above)
             lane = rec.get("lane")
             if type(lane) is str and _LANE.fullmatch(lane):
                 key = lane

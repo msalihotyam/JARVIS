@@ -3,7 +3,8 @@
 ``act(decision, taken_over, queue_fix, seen)`` queues at most one fix lane per sha and never raises
 an Exception. ``decision`` is one of two typed values:
   the fix decision's result tuple (outcome, reason, proposal, record): only a "propose" queues, and
-  its record, when there is one, must be the ledger row of that same proposal;
+  its record must be the ledger row of that same proposal. None (a restart: the row is already
+  written) is refused, there is nothing to compare: the caller puts the ledger's row there;
   a ``CiVerdict``: never queues. A bare red one is refused because it has not passed the fix cap,
   KNOWN-RED and candidate-sha checks.
 The result tuple does not carry the CI state: green, pending and unknown all arrive as one refusal
@@ -11,7 +12,8 @@ and read "not_proposed" here. A caller that must tell unknown CI apart passes th
 of every state other than red; only that says "ci_unknown".
 
 Injected, no defaults, no file, clock, network or process here:
-  taken_over(group) -> bool   the takeover record check; only an exact True lets anything happen
+  taken_over(group) -> bool   the takeover record check; only an exact True lets anything happen,
+                              and it is asked again after the claim: the record may be revoked
   queue_fix(proposal) -> bool True: queued; False: certainly not queued, a later call may retry.
                               A raise or any other answer is "queue_unknown": a lane may exist
   seen.claim(sha) -> bool     test-and-set in ONE step, atomic across every thread and process that
@@ -19,9 +21,10 @@ Injected, no defaults, no file, clock, network or process here:
                               sha; False: it was already taken
   seen.release(sha)           drops the claim this call took; raises if it cannot
 
-The sha is claimed before queue_fix and given back only on an exact False. So a crash, a raise or
-an unclear answer in queue_fix leaves the sha claimed with zero or one lane, never two; a claim
-left without a lane is cleared by hand.
+The sha is claimed before queue_fix and given back only on its exact False, or when the takeover no
+longer holds after the claim (queue_fix is then never called). So a crash, a raise or an unclear
+answer in queue_fix leaves the sha claimed with zero or one lane, never two; a claim left without
+a lane is cleared by hand.
 """
 
 from __future__ import annotations
@@ -81,9 +84,7 @@ def _proposal(source: object) -> dict[str, Any] | None:
 
 
 def _same_record(record: object, proposal: dict[str, Any]) -> bool:
-    """None (a restart: the row is already written) or exactly the ledger row of this proposal."""
-    if record is None:
-        return True
+    """Exactly the ledger row of this proposal; None (a restart) proves nothing."""
     row = {"event": "fix_proposed", **{k: v for k, v in proposal.items() if k != "note"}}
     return type(record) is dict and record == row and type(record["chain"]) is int
 
@@ -129,6 +130,8 @@ def act(decision: object, taken_over: Callable[[str], object],
     except Exception:  # noqa: BLE001 - any doubt, no lane
         return Act("refused", "bad_decision")
 
+    if not callable(queue_fix):  # before the claim, or the sha stays taken with no lane
+        return Act("refused", "queue_fix_not_callable", sha)
     try:
         claim, release = getattr(seen, "claim", None), getattr(seen, "release", None)
         if not callable(claim) or not callable(release):  # a plain set has no one-step claim
@@ -141,16 +144,23 @@ def act(decision: object, taken_over: Callable[[str], object],
     if claimed is not True:
         return Act("refused", "claim_failed", sha)
 
-    try:
-        queued = queue_fix(judged)
-    except Exception:  # noqa: BLE001 - it may have queued before it raised: the claim stays
-        return Act("refused", "queue_unknown", sha)
-    if queued is True:
-        return Act("queued", "queued", sha)
-    if queued is not False:  # e.g. a lane id: releasing here could queue the sha twice
-        return Act("refused", "queue_unknown", sha)
+    reason = "takeover_lost"
+    try:  # asked again: the record may have been revoked since the first answer
+        held = taken_over(GROUP) is True
+    except Exception:  # noqa: BLE001 - an unreadable record is never a yes
+        held = False
+    if held:
+        reason = "queue_failed"
+        try:
+            queued = queue_fix(judged)
+        except Exception:  # noqa: BLE001 - it may have queued before it raised: the claim stays
+            return Act("refused", "queue_unknown", sha)
+        if queued is True:
+            return Act("queued", "queued", sha)
+        if queued is not False:  # e.g. a lane id: releasing here could queue the sha twice
+            return Act("refused", "queue_unknown", sha)
     try:
         release(sha)
     except Exception:  # noqa: BLE001 - not queued, but the sha stays claimed: say so
         return Act("refused", "release_failed", sha)
-    return Act("refused", "queue_failed", sha)
+    return Act("refused", reason, sha)
