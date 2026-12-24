@@ -2,7 +2,8 @@
 
 Each allowed id names a real test method whose module skips with exactly that reason, and
 no schema-10 rollback proof may ever be allowed to skip. Source is read as text; no test
-module is imported here. MissingOpenpyxlTests runs two modules, in a child process that cannot
+module is imported here. LocalOnlySkipTests does the same for LOCAL_ALLOWED_SKIPS, which CI never
+accepts. MissingOpenpyxlTests runs two modules, in a child process that cannot
 see openpyxl; ExpectedFailureTests runs a small module of its own in a temporary folder.
 """
 
@@ -50,6 +51,48 @@ class AllowListTests(unittest.TestCase):
     def test_a_rollback_proof_is_never_allowed_to_skip(self) -> None:
         self.assertNotIn(ROLLBACK, tp.ALLOWED_SKIPS.values())
         self.assertFalse([t for t in tp.ALLOWED_SKIPS if "rollback" in t.lower()])
+
+
+class LocalOnlySkipTests(unittest.TestCase):
+    """CIOFFICE1: without python-docx and python-pptx the real-library tests skip here; in CI that skip is red."""
+
+    OFFICE = {
+        "tests.test_office_real.WordTests.test_word_round_trip_with_the_real_library":
+            "NOT PROVEN: python-docx is not installed in this Python; the real-library checks did not run",
+        "tests.test_office_real.PowerPointTests.test_powerpoint_round_trip_with_the_real_library":
+            "NOT PROVEN: python-pptx is not installed in this Python; the real-library checks did not run",
+    }
+
+    def gate(self, label, ci, *skips) -> list[str]:
+        with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.dict(os.environ, {"CI": ci}):
+            problems = tp._gate_skips(label, {"skipped": len(skips), "skips": [list(s) for s in skips]})
+        self.assertEqual(out.getvalue().count("  skipped"), len(skips))
+        return problems
+
+    def test_every_local_skip_is_a_real_test_that_skips_with_that_reason(self) -> None:
+        self.assertEqual(tp.LOCAL_ALLOWED_SKIPS, self.OFFICE)  # nothing else gets this easier list
+        tree = ast.parse((ROOT / "tests" / "test_office_real.py").read_text(encoding="utf-8"))
+        for test, reason in self.OFFICE.items():
+            with self.subTest(test):
+                self.assertIn(test.split(".", 2)[2], _methods(tree))
+                self.assertIn(reason, _string_literals(tree))
+
+    def test_neg_office_skip_is_red_in_ci(self) -> None:
+        for test, reason in self.OFFICE.items():
+            self.assertNotIn(test, tp.ALLOWED_SKIPS)
+            # the aggregate, read anywhere, and CI's os-shadow job, a run without a shard
+            for label, ci in (("ci", "true"), ("shard 1/16", "true"), ("shard 1/16", ""), ("local", "true")):
+                with self.subTest(test, label=label, ci=ci):
+                    self.assertEqual(self.gate(label, ci, (test, reason)),
+                                     [f"{label}: {test} skipped ({reason}) and is not on the allowed-skip list"])
+
+    def test_local_run_accepts_exactly_these_skips(self) -> None:
+        self.assertEqual(self.gate("local", "", *self.OFFICE.items(), *tp.ALLOWED_SKIPS.items()), [])
+        (word, word_reason), (slides, slides_reason) = self.OFFICE.items()
+        for test, reason in ((word, slides_reason), (slides, word_reason), (word, word_reason + " "), (word, ""),
+                             (word + "_too", word_reason), (word.rpartition(".")[0], word_reason)):
+            with self.subTest(test, reason=reason):
+                self.assertEqual(len(self.gate("local", "", (test, reason))), 1)
 
 
 NOT_PROVEN = "NOT PROVEN: openpyxl is not installed in this Python; the real-library checks did not run"

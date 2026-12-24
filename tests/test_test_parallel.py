@@ -578,12 +578,16 @@ class RedUnitLineTests(unittest.TestCase):
 
 
 class CiPinsTest(unittest.TestCase):
-    """XLSXCI1: every job that installs the pins gets the same three exact versions, in one pip command."""
+    """XLSXCI1: every job that installs the pins gets the same nine exact versions, in one pip command."""
 
-    PINS = ["PySide6==6.11.2", "openpyxl==3.1.5", "et_xmlfile==2.0.0"]
+    #: CIOFFICE1: Word, PowerPoint, and the three packages that pip would otherwise take in any version for them.
+    OFFICE = ["python-docx==1.2.0", "python-pptx==1.0.2", "lxml==6.2.1",
+              "typing-extensions==4.16.0", "pillow==13.0.0", "xlsxwriter==3.3.7"]
+    PINS = ["PySide6==6.11.2", "openpyxl==3.1.5", "et_xmlfile==2.0.0", *OFFICE]
     INSTALL = "run: python -m pip install -r build/ci-pins.txt"
     SETUP = "- uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
-    INSTALL_STEP = "      - name: Install PySide6, openpyxl and et_xmlfile"
+    INSTALL_STEP = ("      - name: Install PySide6, openpyxl, et_xmlfile, python-docx, python-pptx, lxml, "
+                    "typing-extensions, pillow and xlsxwriter")
     #: job -> its keys, its `if:` lines, its checkout depth, its shell and the two lines that write the pins.
     PWSH = ("pwsh", "New-Item -ItemType Directory -Force build | Out-Null",  # Set-Content writes one item per line
             "Set-Content -Encoding utf8 build/ci-pins.txt " + ", ".join(f'"{pin}"' for pin in PINS))
@@ -605,7 +609,7 @@ class CiPinsTest(unittest.TestCase):
         lines = [line.strip(" ") for line in job.split("\n")]  # a no-break space or form feed stays and is seen
         return [line for line in lines if "pip" in line.lower() and not line.startswith("#")]
 
-    def test_ci_installs_the_exact_openpyxl_pin(self):
+    def test_ci_installs_the_exact_office_pins(self):
         self.check_top(WorkflowArtifactNameTest.TEXT)
         jobs = self.jobs()
         self.assertEqual(list(jobs), ["shard", "aggregate", "types", "os-shadow"])
@@ -709,6 +713,35 @@ class CiPinsTest(unittest.TestCase):
                     self.assertNotEqual(old, new)
                     with self.assertRaises(AssertionError):
                         self.check_job(name, jobs[name].replace(old, new))
+
+    def test_neg_another_package_or_version_refused(self):
+        jobs = self.jobs()
+        for name in self.JOBS:
+            write = self.JOBS[name][-1]
+            join = "\\n" if name == "os-shadow" else '", "'
+            changes = [write.replace(self.PINS[-1], self.PINS[-1] + join + extra)
+                       for extra in ("requests==2.32.5", "python-docx", "lxml==6.2.0")]
+            for pin in self.OFFICE:
+                package, version = pin.split("==")
+                changes += [write.replace(pin, other) for other in (
+                    f"{package}=={version}.1", f"{package}=={version[:-1]}9", f"{package}>={version}", package,
+                    f"{package}-x=={version}")]
+                changes.append(write.replace(join + pin, ""))
+            changes.append(write.replace(join.join(self.OFFICE[:2]), join.join(self.OFFICE[1::-1])))  # one fixed order
+            self.assertEqual(len(set(changes)), 3 + 6 * len(self.OFFICE) + 1)
+            for changed in changes:
+                with self.subTest(name, changed=changed[-80:]):
+                    self.assertEqual(jobs[name].count(write), 1)
+                    self.assertNotEqual(changed, write)
+                    with self.assertRaises(AssertionError):
+                        self.check_job(name, jobs[name].replace(write, changed))
+            step = f"{self.INSTALL_STEP}\n"  # the step says what it installs
+            for package in (pin.split("==")[0] for pin in self.OFFICE):
+                with self.subTest(name, step=package):
+                    self.assertEqual(jobs[name].count(step), 1)
+                    self.assertIn(package, step)
+                    with self.assertRaises(AssertionError):
+                        self.check_job(name, jobs[name].replace(step, step.replace(package, "x")))
 
     def test_neg_a_new_top_level_key_is_seen(self):
         text = WorkflowArtifactNameTest.TEXT

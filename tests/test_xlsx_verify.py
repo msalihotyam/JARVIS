@@ -89,6 +89,29 @@ class MismatchTests(unittest.TestCase):
         self.differs(book([("stored", "1")]), book([1]))
         self.assertEqual(compare_books(book([("stored", "a\r\nb")]), book(["a\nb"])), MATCH)
 
+    def test_stored_text_reads_the_same_with_and_without_lxml(self):
+        """A kept text -> how openpyxl reads it back after a save with lxml, and without it."""
+        for text, forms in {"a\rb": ("a\rb", "a\nb"), "a\r\nb": ("a\r\nb", "a\nb"), "\r": ("\r", "\n"),
+                            "a\rb\nc": ("a\rb\nc", "a\nb\nc"), "_x0041_": ("_x0041_", "_x0041_"),
+                            "_x000D_\r": ("_x000D_\r", "_x000D_\n"), "=a\rb": ("=a\rb", "=a\nb"),
+                            "=_x0041_\r": ("=_x0041_\r", "=_x0041_\n")}.items():
+            others = (text.replace("\r", ""), text.replace("\r", "\r\r"), text.replace("\r", "\n\n"),
+                      text.replace("\r", "_x000D_"), text.replace("_x", "_x005F_x"), text + "\n", text + "c")
+            formula = text.startswith("=")
+            for form in forms:
+                with self.subTest(text=text, form=form):
+                    asked = book([("stored", text)])
+                    self.assertEqual(compare_books(asked, book([("text", form) if formula else form])), MATCH)
+                    self.differs(book([("stored", text), 1]), book([("text", form) if formula else form, 2]))
+                    if formula:  # nobody said that it is a text, or it is none
+                        self.assertEqual(compare_books(asked, book([form])), Refused("unverifiable:formula"))
+                        self.differs(asked, book([("formula", form)]))
+            for other in set(others) - {text, *forms}:
+                with self.subTest(text=text, other=other):
+                    self.differs(book([("stored", text)]), book([("text", other) if formula else other]))
+        self.differs(book([("stored", "a\nb")]), book(["a\rb"]))  # no way of storing makes a CR
+        self.differs(book([("stored", "a\r\nb")]), book(["a\rb"]))
+
     def test_stored_mark_is_for_the_asked_book_only(self):
         self.assertEqual(compare_books(book(["a"]), book([("stored", "a")])), Refused("bad_input:cell"))
 
@@ -416,6 +439,15 @@ def system_of(inside):
     return xlsx_verify.read_date1904(file_of(workbook_xml(inside + SHEETS)))
 
 
+# formula -> how openpyxl reads it back after a save: written with lxml, written without it
+LIBRARY_FORMS = {
+    '="a\rb"': ('="a\rb"', '="a\nb"'),
+    '="a\r\nb"': ('="a\r\nb"', '="a\nb"'),
+    '="_x0041_"': ('="_x0041_"', '="_x0041_"'),
+    '="_x0041_\r"': ('="_x0041_\r"', '="_x0041_\n"'),
+}
+
+
 class EditorKindsTests(unittest.TestCase):
     """XLSXRULE1: what the editor may write, the verifier can prove."""
 
@@ -576,12 +608,51 @@ class EditorKindsTests(unittest.TestCase):
                 actual = read_form(editor.ReloadTests.reload(self, wb))
                 self.assertEqual(actual["sheets"][0]["rows"], [[SPAN(days=200_000, seconds=16)]])
                 self.assertEqual(compare_books(book([number]), actual), Refused("unverifiable:duration_size"))
-            for text in ('="_x0041_"', '="a\rb"'):
+            for text, forms in LIBRARY_FORMS.items():
                 wb = factory()
                 wb.active.title, wb.active["A1"] = "S", text
                 actual = read_form(editor.ReloadTests.reload(self, wb))
-                self.assertEqual(compare_books(book([("formula", text)]), actual),
-                                 Refused("unverifiable:formula"))
+                [[form]] = actual["sheets"][0]["rows"]
+                want = Refused("unverifiable:formula")
+                if "\r\n" in text and form == '="a\n\nb"':
+                    want = MISMATCH  # without lxml, on Windows, the file really gets a second line break
+                else:
+                    self.assertIn(form, forms)  # the forms built by hand are the real ones
+                for asked in (("formula", text), text):
+                    self.assertEqual(compare_books(book([asked]), actual), want, asked)
+
+    def test_formula_answer_is_the_same_with_and_without_lxml(self):
+        for text, forms in LIBRARY_FORMS.items():
+            for form in forms:
+                for read in (form, ("formula", form)):
+                    for asked in (("formula", text), text):
+                        with self.subTest(asked=asked, read=read):
+                            self.assertEqual(compare_books(book([asked]), book([read])),
+                                             Refused("unverifiable:formula"))
+
+    def test_neg_other_formula_is_mismatch_in_both_library_forms(self):
+        for text, others in (('="a\rb"', ('="ab"', '="a b"', '="a\r\rb"', '="a\n\nb"', '="a\rc"', '="a_x000D_b"')),
+                             ('="a\r\nb"', ('="a\n\nb"', '="ab"')),
+                             ('="_x0041_"', ('="_x0042_"', '="A"', '="_x0041_\r"', '="_X0041_"'))):
+            for other in others:
+                for read in (other, ("formula", other)):
+                    for asked in (("formula", text), text):
+                        with self.subTest(asked=asked, read=read):
+                            self.assertEqual(compare_books(book([asked]), book([read])), MISMATCH)
+
+    def test_neg_escaped_mark_in_a_formula_is_another_formula(self):
+        """Only a text is escaped: read back as a formula, "_x005F_x0041_" is not the asked "_x0041_"."""
+        text, escaped = '="_x0041_"', '="_x005F_x0041_"'
+        for asked in (("formula", text), text):
+            self.assertEqual(compare_books(book([asked]), book([("formula", escaped)])), MISMATCH, asked)
+        self.assertEqual(compare_books(book([("formula", text)]), book([escaped])), MISMATCH)
+        # as a text it is what was asked for, and without a mark nobody knows
+        self.assertEqual(compare_books(book([text]), book([("text", escaped)])), MATCH)
+        self.assertEqual(compare_books(book([text]), book([escaped])), Refused("unverifiable:formula"))
+        # an asked text is never excused as a formula
+        for read in (text, ("text", text), ("formula", text)):
+            self.assertEqual(compare_books(book([("text", text)]), book([read])), MISMATCH, read)
+        self.assertEqual(compare_books(book([text]), book([("text", text)])), MISMATCH)
 
     def test_neg_marked_formula_is_not_escaped(self):
         want, text = Refused("unverifiable:formula"), '="_x0041_"'
