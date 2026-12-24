@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from jarvis import work_intake
+from jarvis import app_home, work_intake
 from jarvis.core import AgentCore
 from jarvis.face.proposals import item_id
 from jarvis.memory import SQLiteMemoryStore
@@ -291,6 +291,52 @@ class IntakeRefusalTests(IntakeBase):
                 self.assertEqual([], opened)
         self.assertEqual({"end": "bad_brief"}, self.intake(brief="NUL"))
         self.assertEqual(0, self.asked)
+        self.assertIsNone(self.memory.latest_work_run(RUN))
+
+    def test_unc_brief_refused_before_file_access(self):
+        unc = (r"\\host\share\b.json", "//host/share/b.json", r"\/host\share\b.json", r"\\?\UNC\host\share\b.json",
+               r"\\.\UNC\host\share\b.json", "//?/UNC/host/share/b.json", r"\??\UNC\host\share\b.json",
+               r"\\?\GLOBALROOT\Device\Mup\host\share\b.json")
+        mapped = (r"Z:\b.json", "Z:/b.json", r"\\?\Z:\b.json", r"\\.\Z:\b.json")
+        planner, touched = FakePlanner(self.plan()), AssertionError("file access")
+        for kind, forms in ((3, unc), (4, mapped), (1, mapped)):
+            for form in forms:
+                with self.subTest(form, kind=kind), \
+                        mock.patch.object(app_home, "_drive_type", return_value=kind), \
+                        mock.patch.object(os, "stat", side_effect=touched), \
+                        mock.patch.object(os.path, "realpath", side_effect=touched), \
+                        mock.patch.object(os.path, "samefile", side_effect=touched), \
+                        mock.patch.object(work_intake, "open", side_effect=touched, create=True):
+                    self.assertEqual(2, work_intake.main(self.argv("intake", brief=form), plan_model=planner))
+        self.assertEqual(0, len(planner.calls))
+        self.assertFalse(self.report_path.exists())
+        self.assertIsNone(self.memory.latest_work_run(RUN))
+
+    def test_local_brief_is_not_taken_for_a_network_one(self):
+        for form in (str(self.brief_path), "\\\\?\\" + str(self.brief_path), "b.json", "NUL", r"\\.\NUL"):
+            with self.subTest(form):
+                self.assertIs(work_intake._on_network(form), False)
+        with mock.patch.object(work_intake.os, "name", "posix"):  # there a backslash is a letter of the name
+            self.assertIs(work_intake._on_network(r"\\host\share\b.json"), False)
+
+    def test_brief_swapped_for_device_refused(self):
+        good, reads = self.brief_path.read_bytes(), []
+
+        def swapped(path, mode):  # a regular file at the first look, a pipe when it is opened
+            out, into = os.pipe()
+            os.write(into, good)  # a good brief: only the kind of the open file tells
+            os.close(into)
+            reads.append(path)
+            return open(out, mode)
+
+        with mock.patch.object(work_intake, "_report", return_value=True) as report, \
+                mock.patch.object(work_intake, "open", swapped, create=True):
+            self.assertIsNone(work_intake._read_brief(str(self.brief_path)))
+            planner = FakePlanner(self.plan())
+            self.assertEqual(1, work_intake.main(self.argv("intake"), plan_model=planner))
+        self.assertEqual("bad_brief", report.call_args.args[1])
+        self.assertEqual([str(self.brief_path)] * 2, reads)
+        self.assertEqual(0, len(planner.calls))
         self.assertIsNone(self.memory.latest_work_run(RUN))
 
     def test_refused_plan_leaves_no_run(self):

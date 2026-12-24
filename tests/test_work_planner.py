@@ -347,6 +347,17 @@ class PlannerTests(unittest.TestCase):
         if not made:
             self.skipTest("no junction or symlink support")
 
+    def test_missing_root_refused(self):
+        facts = dict(target_folders=[], existing_repo=False, outgoing_actions=False,
+                     money_actions=False, manual_checks=False, jarvis_repo=True)
+        for root in (None, "", 5, b"C:\\proj", Path(self.root), [self.root]):
+            with self.subTest(root=root):
+                planner = FakePlanner(self.plan())
+                result = work_planner.plan_project(self.brief(), root, facts, planner)
+                self.assertRefused((result, planner), "root_unresolvable", calls=0)
+                with self.assertRaises(ValueError):
+                    work_planner.checkout_relation(root)
+
     def test_relative_root_is_refused_before_any_model_call(self):  # V9
         home = self.checkout()
         for root in ("proj", "\\proj", "C:proj", "\\\\localhost\\c$\\proj",

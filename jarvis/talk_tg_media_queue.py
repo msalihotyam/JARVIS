@@ -417,7 +417,12 @@ class MediaQueue:
             try:
                 read = written = 0
                 inside = False  # in a line longer than one piece: its pieces are no lines of their own
-                with open(fd, "wb", buffering=-1) as out:
+                try:
+                    out = open(fd, "wb", buffering=-1)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with out:
                     while piece := src.readline(MAX_LINE + 1):
                         read += len(piece)
                         if read > self._end:

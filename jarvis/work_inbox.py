@@ -16,7 +16,7 @@ import os
 import re
 from dataclasses import dataclass
 
-from jarvis import job_registry as jr
+from jarvis import app_home, job_registry as jr
 
 TEXT_CAP = 4096  # UTF-8 bytes of one correction
 MAX_CORRECTIONS = 64  # per run, acknowledged ones included
@@ -51,6 +51,9 @@ def _path(root, run_id):
         return Refused("bad root")
     # By shape, before any call that could reach a share; isabs takes a UNC root, and before 3.13 a drive-less one.
     if os.name == "nt" and not _DRIVE_ROOT.match(root):
+        return Refused("bad root")
+    # A drive letter can stand for a share too; Windows' own record tells without asking the share.
+    if os.name == "nt" and app_home._drive_type(root[:2] + "\\") not in app_home._LOCAL_DRIVES:
         return Refused("bad root")
     # NTFS ignores case: the places of the capitals keep "Abc" and "abc" in two files ("." is in no run id).
     capitals = sum(1 << n for n, char in enumerate(run_id) if char.isupper())

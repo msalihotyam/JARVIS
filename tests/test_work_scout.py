@@ -117,6 +117,22 @@ class ScoutTests(unittest.TestCase):
                     with self.subTest(home=home.name, tool=tool, tail=tail):
                         self.assertIn(f"{tool}({root}/{tail})", deny)
 
+    def test_every_main_rule_form(self):
+        _, main = self.marked_copy()
+        runner = FakeRunner()
+        self.assertEqual(self.scout(runner), "notes")
+        deny = runner.starts[0]["settings"]["permissions"]["deny"]
+        roots, fold = work_scout._rule_forms(main), work_scout._fold
+        self.assertGreater(len(roots), 1)
+        protected = work_scout._PROTECTED_GLOBS
+        tails = ["data", fold("data"), *(f"**/{name}" for name in (*protected, *map(fold, protected)))]
+        for root in roots:
+            for tool in ("Edit", "Read"):
+                for tail in tails:
+                    for rule in (f"{tool}({root}/{tail})", f"{tool}({root}/{tail}/**)"):
+                        with self.subTest(rule=rule):
+                            self.assertIn(rule, deny)
+
     def test_neg_a_broken_home_marker_starts_no_scout(self):  # E7HOME2
         copy, _ = self.marked_copy()
         self.assertIs(work_scout.should_scout(str(self.target)), True)

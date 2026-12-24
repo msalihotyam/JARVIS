@@ -758,6 +758,22 @@ class CrashTest(Base):
             self.assertOldFile(before)
         self.assertEqual(self.q.move(3, "fetching").state, "fetching")  # tried again, not given up
 
+    def test_failed_wrap_closes_file(self):
+        before, seen = self.grown(), []
+
+        def no_wrap(file, mode="r", *a, **k):
+            if mode == "wb":
+                seen.append(file)
+                raise OSError("wrap")
+            return open(file, mode, *a, **k)
+        with mock.patch.object(mq, "open", no_wrap, create=True):
+            self.assertRefused(self.q.move(3, "fetching"), "write_failed")
+        self.assertEqual([type(fd) for fd in seen], [int])
+        with self.assertRaises(OSError):
+            os.fstat(seen[0])  # closed: Windows could not remove the copy otherwise
+        self.assertOldFile(before)
+        self.assertEqual(self.q.move(3, "fetching").state, "fetching")
+
     def test_small_gain_leaves_the_file_and_is_not_tried_again_until_it_grew(self):
         self.q.put(1, doc())
         self.q.put(2, wire.Document(7, 2, 1700000000, "f", None, None, "ş"))  # 4 bytes to gain

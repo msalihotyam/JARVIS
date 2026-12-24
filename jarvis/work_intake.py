@@ -23,7 +23,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from jarvis import clarify, work_planner
+from jarvis import app_home, clarify, work_planner
 from jarvis.core import AgentCore
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
@@ -71,10 +71,26 @@ def _pairs(argv):
     if any(not v or "\x00" in v for v in pairs.values()) or not pairs["--report"].endswith(".json"):
         return None
     try:  # the report replaces its file, so it may name none that this call reads
+        if "--brief" in pairs and _on_network(pairs["--brief"]):
+            return None  # it cannot be compared with the report without asking the share
         same = any(_same_file(pairs["--report"], pairs[flag]) for flag in ("--brief", "--db") if flag in pairs)
     except (OSError, ValueError):
         return None
     return None if same else pairs
+
+
+def _on_network(path):
+    """Whether path may lead to a share, told from its name and Windows' own drive record: no file is touched."""
+    if os.name != "nt":
+        return False
+    if path.replace("/", "\\").startswith("\\??\\"):
+        return True  # abspath takes this native prefix for a folder; opening the path does not
+    full = os.path.abspath(path)
+    name = full[4:] if full.startswith(("\\\\?\\", "\\\\.\\")) else full
+    if name[1:3] == ":\\":
+        return app_home._drive_type(name[:3]) not in app_home._LOCAL_DRIVES
+    # What is left is a share, or a lone device name such as \\.\NUL, which _read_brief refuses.
+    return not full.startswith("\\\\.\\") or "\\" in name or ":" in name
 
 
 def _same_file(one, other):
@@ -152,6 +168,8 @@ def _read_brief(path):
         if not stat.S_ISREG(os.stat(path).st_mode):
             return None  # a console or another device would wait for input
         with open(path, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None  # another file took the name after the first look
             raw = f.read(BRIEF_CAP + 1)
         if len(raw) > BRIEF_CAP:
             return None

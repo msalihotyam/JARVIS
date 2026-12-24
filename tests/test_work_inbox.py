@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from jarvis import app_home
 from jarvis import job_registry as jr
 from jarvis import job_sources, work_inbox
 from jarvis.work_inbox import Correction, Refused, ack, append, read
@@ -91,6 +92,15 @@ class RefusalTests(InboxCase):
                                "/\\host/share", "\\\\?\\UNC\\host\\share\\inbox", "\\\\?\\" + self.root,
                                "\\\\.\\" + self.root, Path("//host/share/inbox")))
 
+    def test_mapped_network_drive_refused(self):
+        for kind in (4, 0, 1, 5):  # a share; unknown, no such drive and a CD are not trusted either
+            with self.subTest(kind=kind), mock.patch.object(app_home, "_drive_type", return_value=kind) as asked:
+                self.refused_unopened(("Z:\\inbox", "z:/inbox", "Z:\\", Path("Z:/inbox")))
+                self.assertEqual({call.args for call in asked.call_args_list}, {("Z:\\",), ("z:\\",)})
+        for kind in (2, 3, 6):
+            with self.subTest(kind=kind), mock.patch.object(app_home, "_drive_type", return_value=kind):
+                self.assertEqual(read(self.root, RUN), ())
+
     def test_driveless_root_refused(self):
         roots = ("\\", "/", "\\inbox", "/inbox", Path("/inbox"), "C:", "C:inbox", "1:\\inbox")
         self.refused_unopened(roots)
@@ -103,17 +113,39 @@ class RefusalTests(InboxCase):
                 self.assertIsNone(append(root, RUN, f"c{n}", "t"))
         self.assertEqual(self.ids(), ["c0", "c1", "c2", "c3"])
 
-    def test_cap_before_encode(self):
+    def append_peak(self, text):
+        """(answer, bytes the call took at its peak); memory traced before the call does not count."""
+        started = not tracemalloc.is_tracing()
+        if started:
+            tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            base = tracemalloc.get_traced_memory()[0]
+            got = append(self.root, RUN, "c1", text)
+            return got, tracemalloc.get_traced_memory()[1] - base
+        finally:
+            if started:
+                tracemalloc.stop()
+
+    def check_cap_before_encode(self):
         for name, text in {"wide": "é" * 1_000_000, "padded": " " + "a" * 1_000_000}.items():
             with self.subTest(name):  # memory, not time: a copy of the text would show in the peak
-                tracemalloc.start()
-                try:
-                    got = append(self.root, RUN, "c1", text)
-                    peak = tracemalloc.get_traced_memory()[1]
-                finally:
-                    tracemalloc.stop()
+                got, peak = self.append_peak(text)
                 self.assertEqual(got, Refused("bad text"))
                 self.assertLess(peak, 500_000)
+
+    def test_cap_before_encode_with_tracing_on(self):
+        if not tracemalloc.is_tracing():
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+        held = bytearray(2_000_000)  # traced and alive; the peak was higher still before the call
+        bytearray(4_000_000)
+        self.check_cap_before_encode()
+        self.assertTrue(tracemalloc.is_tracing())  # the caller's tracing is left on
+        self.assertEqual(len(held), 2_000_000)
+
+    def test_cap_before_encode(self):
+        self.check_cap_before_encode()
         self.assertIsNone(append(self.root, RUN, "c1", "a" * work_inbox.TEXT_CAP))
         self.assertEqual(append(self.root, RUN, "c2", "a" * (work_inbox.TEXT_CAP + 1)), Refused("bad text"))
 
