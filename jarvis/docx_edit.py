@@ -99,7 +99,11 @@ _WRONG_PARENTS = {_W + "p": _w("p r hyperlink"), _W + "r": _w("r")}
 _CLOSED = _NO_CONTENT | frozenset(_CHARS)  # _visit() does not look inside these
 _CONTENT = _w("p r tbl")
 _PROPERTIES = _w("pPr trPr tcPr")  # the steps look for section ends and merged cells among their children
+_SOUGHT = _w("sectPr") | frozenset(_MERGED)  # those section ends and merged cells
 _ALTERNATIVES = _w("Choice Fallback", (_MC,))
+_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+_RUNS = (_W + "r", _M + "r")
+_NOT_HIDDEN = ("0", "false", "off")  # values that switch w:vanish off
 
 
 @dataclass(frozen=True)
@@ -132,7 +136,9 @@ def _raw(node):
 def _hides(run):
     """True when the text of this run is hidden text."""
     style = run.find(_W + "rPr")
-    return style is not None and next(style.iter(_W + "vanish"), None) is not None
+    return style is not None and any(
+        mark.get(_W + "val") not in _NOT_HIDDEN for mark in style.iter(_W + "vanish")
+    )
 
 
 @dataclass(frozen=True)
@@ -149,9 +155,10 @@ class _Piece:
 class _Paragraph:
     """One w:p with its text. depth is the number of fields that are open where it starts.
 
-    text is everything that was read, bare the same without hidden text and text outside w:t. Where the two
-    differ the paragraph is no target. Alternatives that both hold text, or that hold a part of a field, have
-    no one reading: they stop the document."""
+    text is everything that was read, bare the same without hidden text and text outside w:t, shown what the
+    user sees: bare and the equations. Where text and bare differ the paragraph is no target. Alternatives
+    that hold text, an equation or a part of a field have no one reading, also when the other one is empty or
+    missing: they stop the document."""
 
     def __init__(self, node, parent, plain, depth):
         self.node = node
@@ -167,19 +174,23 @@ class _Paragraph:
         self.links = 0
         self._parts = []
         self._bare = []
+        self._shown = []
         self._length = 0
         self._words = self._field_marks = 0  # how many were read so far
         for child in self.node:
             self._visit(child, None, 0, self.plain, False)
         self.text = "".join(self._parts)
         self.bare = "".join(self._bare)
+        self.shown = "".join(self._shown)
 
-    def _add(self, text, node, run, link, hidden):
+    def _add(self, text, node, run, link, hidden, equation=False):
         self.pieces.append(_Piece(self._length, self._length + len(text), node, run, link))
         self._parts.append(text)
         self._length += len(text)
         if not hidden:
-            self._bare.append(text)
+            self._shown.append(text)
+            if not equation:
+                self._bare.append(text)
 
     def _visit(self, node, run, link, plain, hidden):
         tag = node.tag
@@ -198,10 +209,13 @@ class _Paragraph:
             self._add(_CHARS[tag], None, run, link, hidden)
             return
         if _raw(node).strip(_BLANK):  # an equation, a field code, the position of a picture
-            self._add(_raw(node), None, run, link, True)
+            equation = tag == _M + "t"
+            self._words += equation
+            self._add(_raw(node), None, run, link, hidden or not equation, equation)
+        if tag in _RUNS:
+            hidden = hidden or _hides(node)
         if tag == _W + "r":
             run = node
-            hidden = hidden or _hides(node)
         elif tag == _W + "hyperlink":
             self.links += 1
             link = self.links
@@ -212,13 +226,10 @@ class _Paragraph:
                 self._field_marks += 1
                 kind = node.get(_W + "fldCharType")
                 self.open = max(0, self.open + {"begin": 1, "end": -1}.get(kind, 0))
-        field_marks = self._field_marks
-        filled = 0  # children with text
+        before = self._words, self._field_marks
         for child in node:
-            words = self._words
             self._visit(child, run, link, plain, hidden)
-            filled += self._words > words
-        if tag == _ALTERNATE and (filled > 1 or self._field_marks > field_marks):
+        if tag == _ALTERNATE and (self._words, self._field_marks) != before:
             raise _Stop(TARGET_NOT_PLAIN)
 
     def only_text(self):
@@ -244,11 +255,15 @@ def _modelled(node, parent, alternate, closed, properties):
         return False
     if tag == _W + "t" and (parent != _W + "r" or (text != text.strip(_BLANK) and node.get(_SPACE) != "preserve")):
         return False  # Word drops outer spaces that are not marked
-    if tag.startswith(_W) and tag not in _HOLDS_TEXT and text.strip(_BLANK):
+    if (closed or tag.startswith(_W) and tag not in _HOLDS_TEXT) and text.strip(_BLANK):
         return False
     if parent in _WRONG_PARENTS.get(tag, ()) or (closed and tag in _CONTENT):
         return False
     if parent in _ALTERNATIVES and (tag in _PROPERTIES or tag == _W + "rPr"):
+        return False
+    if properties and tag in _SOUGHT and parent not in _PROPERTIES:  # in a wrapper, where no step looks
+        return False
+    if tag == _W + "pPr" and parent != _W + "p":
         return False
     return not (alternate and tag == _W + "tbl" or properties and tag == _ALTERNATE)
 
@@ -288,7 +303,12 @@ class _Editor:
 
     def _collect(self, node, plain, in_table, in_paragraph):
         plain = plain and node.tag in _PLAIN_PLACES
+        alternate, fields = node.tag == _ALTERNATE, self._fields
+        # open fields behind each alternative; without a Fallback there may be nothing in this place
+        ends = {fields} if alternate and node.find(_MC + "Fallback") is None else set()
         for child in node:
+            if alternate:  # only one of them is shown, so each starts from the same fields
+                self._fields = fields
             if child.tag == _W + "p":
                 paragraph = _Paragraph(child, node, plain, 0 if in_paragraph else self._fields)
                 self.paragraphs.append(paragraph)
@@ -300,6 +320,9 @@ class _Editor:
                 if table and not in_table and not in_paragraph:
                     self.tables.append(child)
                 self._collect(child, plain, in_table or table, in_paragraph)
+            ends.add(self._fields)
+        if alternate and len(ends) > 1:
+            raise _Stop(TARGET_NOT_PLAIN)
 
     def _copy(self, node):
         self.count += sum(1 for _ in node.iter())
@@ -310,7 +333,7 @@ class _Editor:
         return twin
 
     def _named(self, text):
-        found = [index for index, entry in enumerate(self.paragraphs) if text in (entry.text, entry.bare)]
+        found = [index for index, entry in enumerate(self.paragraphs) if text in (entry.text, entry.shown, entry.bare)]
         if not found:
             raise _Stop(TARGET_MISSING)
         if len(found) > 1:
@@ -325,8 +348,8 @@ class _Editor:
         found = None
         for paragraph in self.paragraphs:
             at = paragraph.text.find(find)
-            if at < 0 and paragraph.text != paragraph.bare:
-                at = paragraph.bare.find(find)  # good enough to count it: this paragraph is refused below
+            if at < 0 and paragraph.text != paragraph.bare:  # good enough to count it: it is refused below
+                at = max(paragraph.shown.find(find), paragraph.bare.find(find))
             while at >= 0:
                 if found:
                     raise _Stop(TARGET_NOT_UNIQUE)

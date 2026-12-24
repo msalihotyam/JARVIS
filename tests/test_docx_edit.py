@@ -1,7 +1,7 @@
 """Tests for jarvis/docx_edit.py: edit steps on a loaded document, built here as real WordprocessingML."""
 
 import ast
-import importlib
+import importlib.util
 import io
 import unittest
 import xml.etree.ElementTree as ET
@@ -315,11 +315,32 @@ class DocumentTests(Case):
             self.assertEqual(apply_steps(like_docx(para("b") + inner), [replace("b", "x")]), Refused("target_not_plain"))
 
     def test_document_of_python_docx_or_its_stand_in(self):
-        """Runs on python-docx where it is installed and on the stand-in elsewhere."""
-        try:
-            docx = importlib.import_module("docx")
-        except ImportError:
-            docx = None
+        """The stand-in, everywhere. The next test runs the same on python-docx."""
+        self.shape_edited(None)
+
+    def test_real_docx_shape_skips_without_package(self):
+        """The real shape is a case of its own in here: without the package it ends as a skip with a reason and
+        never as a pass on the stand-in. test_parallel.py allows no skip of this module itself."""
+
+        def real_shape():
+            try:
+                docx = importlib.import_module("docx")
+            except ImportError:
+                raise unittest.SkipTest("python-docx is not installed") from None
+            self.shape_edited(docx)
+
+        def outcome():
+            result = unittest.TestResult()
+            unittest.FunctionTestCase(real_shape).run(result)
+            self.assertEqual(result.failures + result.errors, [])
+            return [reason for _, reason in result.skipped]
+
+        with mock.patch.object(importlib, "import_module", side_effect=ImportError):
+            self.assertEqual(outcome(), ["python-docx is not installed"])
+        absent = importlib.util.find_spec("docx") is None
+        self.assertEqual(outcome(), ["python-docx is not installed"] if absent else [])
+
+    def shape_edited(self, docx):
         if docx:
             made = docx.Document()
             made.add_paragraph("one old line", style="List Bullet")
@@ -366,9 +387,57 @@ class DocumentTests(Case):
 
     def test_alternatives_with_one_reading_edited_around(self):
         box = "<w:pict><w:txbxContent>{}</w:txbxContent></w:pict>".format(para("b", field(run("7"))))
-        for inner in (para("a", f"<w:r>{either(box, box)}</w:r>"), para("a", either(run("b"), ""))):
+        for inner in (para("a", f"<w:r>{either(box, box)}</w:r>"), para("a", f"<w:r>{either(box, '')}</w:r>")):
             self.assertEqual(lines(self.edited(para("one") + inner, replace("one", "x")))[0], "x")
             self.assertEqual(lines(self.edited(para("one") + inner, replace("a", "x")))[1][0], "x")
+
+    def test_empty_or_equation_alternative_refused(self):
+        equation = "<m:oMath><m:r><m:t>X</m:t></m:r></m:oMath>"
+        only = f"<mc:AlternateContent><mc:Choice>{run('B')}</mc:Choice></mc:AlternateContent>"
+        for part in (either("", run("B")), either(run("B"), ""), only):
+            self.not_modelled(para("A", part, "C"))
+            self.refused("target_not_plain", para("A", part, "C") + para("AC"), replace("AC", "x"))
+        for part in (either(equation, ""), either("", equation), either(equation, equation)):
+            self.not_modelled(para("A", part, "C"))
+            self.refused("target_not_plain", para("A", part, "C") + para("AXC"), replace("AXC", "x"))
+
+    def test_foreign_text_in_run_properties_refused(self):
+        held = "<m:x>KEEP</m:x>"
+        for props in (held, f"<m:y>{held}</m:y>", "<w:instrText>KEEP</w:instrText>"):
+            inner = para(run("b", props))
+            self.not_modelled(inner, para("b", props=f"<w:rPr>{props}</w:rPr>"), para("b", props=props))
+            self.refused("target_not_plain", inner, delete("b"))
+        self.edited(para("a") + para(run("b", "<m:x> \n</m:x>")), delete("b"))
+
+    def test_section_break_in_wrapper_not_removed(self):
+        for props in ("<m:wrap><w:sectPr/></m:wrap>", "<m:a><m:b><w:sectPr/></m:b></m:a>"):
+            self.not_modelled(para("b", props=props))
+            for step in (delete("b"), add("b", "x"), add("b", "x", "same")):
+                self.refused("target_not_plain", para("b", props=props), step)
+        self.refused("target_not_plain", para("b", props="<w:sectPr/>"), delete("b"))
+        self.edited(para("a") + para("b", props="<w:sectPr/>"), replace("a", "x"))
+
+    def test_properties_in_wrapper_refused(self):
+        inner = para("<m:wrap><w:pPr><w:sectPr/></w:pPr></m:wrap>", "b")
+        self.not_modelled(inner)
+        self.refused("target_not_plain", inner, add("b", "x"))
+
+    def test_merged_cell_in_wrapper_refused(self):
+        wrapped = '<m:wrap><w:gridSpan w:val="2"/></m:wrap>'
+        self.refused("target_not_plain", table([cell(para("b"), props=wrapped)]), put(1, 1, 1, "x"))
+
+    def test_field_end_in_both_alternatives_once(self):
+        begin, middle, end = (f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>' for kind in ("begin", "separate", "end"))
+        opened = para(begin, middle, begin, middle)
+        inner = opened + either(para(end), para(end)) + para("out") + para(end) + para("behind")
+        for step in (replace("out", "x"), delete("out"), add("out", "x")):
+            self.refused("target_not_plain", inner, step)
+        self.edited(inner, replace("behind", "x"))
+
+    def test_alternatives_that_leave_other_fields_open_refused(self):
+        begin, end = (f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>' for kind in ("begin", "end"))
+        only = f"<mc:AlternateContent><mc:Choice>{para(end)}</mc:Choice></mc:AlternateContent>"
+        self.not_modelled(para(begin) + either(para(end), "") + para("b"), para(begin) + only + para("b"))
 
     def test_element_cap(self):
         with mock.patch.object(docx_edit, "MAX_ELEMENTS", 6):
@@ -517,6 +586,30 @@ class ReplaceTests(Case):
                 self.refused("target_not_unique", para(text) + para(part), delete(text))
                 self.refused("target_not_unique", para(text, part), replace(text, "x"))
                 self.edited(para("c") + inner, replace("c", "x"))
+
+    def test_hidden_val_zero_is_visible(self):
+        def styled(value):
+            return run("B", f'<w:vanish w:val="{value}"/>')
+
+        secret = run("H", "<w:vanish/>")
+        for value in ("1", "true", "on", "x"):
+            self.refused("target_not_plain", para("A", styled(value)), replace("A", "x"))
+        both = run("B", '<w:vanish w:val="0"/><w:vanish/>')
+        self.refused("target_not_plain", para("A", both), replace("A", "x"))
+        for value in ("0", "false", "off"):
+            seen = para("A", secret, styled(value))
+            self.refused("target_not_unique", seen + para("AB"), replace("AB", "x"))
+            self.refused("target_not_unique", seen + para("AB"), delete("AB"))
+            self.assertEqual(lines(self.edited(para("A", styled(value)), replace("AB", "x"))), ["x"])
+
+    def test_equation_beside_field_reading(self):
+        equation = "<m:oMath><m:r>{}<m:t>{}</m:t></m:r></m:oMath>"
+        hidden = equation.format("<w:rPr><w:vanish/></w:rPr>", "Y")
+        for more in (field(run("7")), run("H", "<w:vanish/>") + run("7"), hidden + run("7")):
+            seen = para("A", equation.format("", "X"), more)
+            for step in (replace("AX7", "x"), delete("AX7"), add("AX7", "x")):
+                self.refused("target_not_unique", seen + para("AX7"), step)
+                self.refused("target_not_plain", seen, step)
 
     def test_field_over_several_paragraphs_refused(self):
         whole = field("<w:r/></w:p>", para("entry"), "<w:p>")
