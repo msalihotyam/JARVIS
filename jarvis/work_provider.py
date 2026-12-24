@@ -11,10 +11,12 @@ import os
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from functools import partial
+from pathlib import PurePath
 from typing import Any
 
 from jarvis.contracts import RunStatus
 from jarvis.job_registry import Refused
+from jarvis.n6_lease import Lease
 from jarvis.work_controls import Budget, Usage
 from jarvis.work_regress import TestResult
 from jarvis.write_stage import StageManager
@@ -35,7 +37,8 @@ def _checks_ok(value: object) -> bool:
 
 _PORT_TYPES: dict[str, Callable[[Any], bool]] = {
     "manager": lambda value: isinstance(value, StageManager),
-    "target": lambda value: isinstance(value, (str, os.PathLike)),
+    # fspath: a PathLike may stand for bytes, which Path() takes no more than bytes itself
+    "target": lambda value: isinstance(value, (str, os.PathLike)) and isinstance(os.fspath(value), str),
     "checks": _checks_ok,
     "base_result": lambda value: isinstance(value, TestResult),
     "locked_fixture_hash": lambda value: type(value) is str,
@@ -79,7 +82,13 @@ def project_drive(*, boot_id: str, clock: Callable[[], datetime], lease: timedel
                 if name in provided and not right(provided[name]):
                     return Refused(f"port_type: {name}")
             if held is not None:
-                provided.update(lease_dir=held["lease_dir"], held_lease=held["held_lease"])
+                lease_dir, held_lease = held["lease_dir"], held["held_lease"]
+                # build_ports refuses these too, but only after the run has moved; a None would drop the lease check.
+                if not isinstance(lease_dir, PurePath):
+                    return Refused("held: lease_dir")
+                if not isinstance(held_lease, Lease):
+                    return Refused("held: held_lease")
+                provided.update(lease_dir=lease_dir, held_lease=held_lease)
             # Last, so deps can never replace the grant, the budget inputs or the boot.
             provided.update(boot_id=boot_id, now=now, clock=clock, lease=lease, granted_targets=grant,
                             usage=usage(run_id), quota_available=quota_available(), large_budget=large_budget)

@@ -3,7 +3,9 @@
 import json
 import os
 import tempfile
+import tracemalloc
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from jarvis import job_registry as jr
@@ -75,6 +77,45 @@ class RefusalTests(InboxCase):
             with self.subTest(root=root):
                 for got in (append(root, RUN, "c1", "t"), read(root, RUN), ack(root, RUN, "c1")):
                     self.assertEqual(got, Refused("io"))
+
+    def refused_unopened(self, roots):
+        """Each root is refused by its shape: nothing is opened, so no share is ever reached."""
+        for root in roots:
+            with self.subTest(root=root), mock.patch.object(jr, "_open_plain", side_effect=OSError) as opened:
+                for got in (append(root, RUN, "c1", "t"), read(root, RUN), ack(root, RUN, "c1")):
+                    self.assertEqual(got, Refused("bad root"))
+                opened.assert_not_called()
+
+    def test_unc_root_refused(self):
+        self.refused_unopened(("\\\\host\\share", "\\\\host\\share\\inbox", "//host/share/inbox", "\\/host\\share\\inbox",
+                               "/\\host/share", "\\\\?\\UNC\\host\\share\\inbox", "\\\\?\\" + self.root,
+                               "\\\\.\\" + self.root, Path("//host/share/inbox")))
+
+    def test_driveless_root_refused(self):
+        roots = ("\\", "/", "\\inbox", "/inbox", Path("/inbox"), "C:", "C:inbox", "1:\\inbox")
+        self.refused_unopened(roots)
+        with mock.patch.object(os.path, "isabs", return_value=True):  # Python before 3.13 takes "\\inbox"
+            self.refused_unopened(roots)
+
+    def test_drive_root_is_accepted(self):
+        for n, root in enumerate((self.root, Path(self.root), self.root.replace("\\", "/"), self.root + "\\")):
+            with self.subTest(root=root):
+                self.assertIsNone(append(root, RUN, f"c{n}", "t"))
+        self.assertEqual(self.ids(), ["c0", "c1", "c2", "c3"])
+
+    def test_cap_before_encode(self):
+        for name, text in {"wide": "é" * 1_000_000, "padded": " " + "a" * 1_000_000}.items():
+            with self.subTest(name):  # memory, not time: a copy of the text would show in the peak
+                tracemalloc.start()
+                try:
+                    got = append(self.root, RUN, "c1", text)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(got, Refused("bad text"))
+                self.assertLess(peak, 500_000)
+        self.assertIsNone(append(self.root, RUN, "c1", "a" * work_inbox.TEXT_CAP))
+        self.assertEqual(append(self.root, RUN, "c2", "a" * (work_inbox.TEXT_CAP + 1)), Refused("bad text"))
 
     def test_bad_correction_id_is_refused(self):
         for cid in ("", "a b", "a\n", "a" * 65, None, 5, ["a"]):
@@ -169,6 +210,20 @@ class StoreTests(InboxCase):
         self.assertIsNone(append(self.root, "abc", "c1", "lower"))
         self.assertEqual(read(self.root, "ABC"), (Correction("c1", "upper"),))
         self.assertEqual(read(self.root, "abc"), (Correction("c1", "lower"),))
+
+    def test_case_twin_run_ids_do_not_share(self):
+        twins = ("abc", "Abc", "aBc", "abC", "ABc", "ABC")
+        big = "a" * work_inbox.TEXT_CAP
+        with mock.patch.object(jr, "FILE_CAP", 3 * work_inbox.TEXT_CAP):  # room for two of them in one file
+            for run in twins:
+                with self.subTest(run=run):
+                    self.assertIsNone(append(self.root, run, "c1", big))
+                    self.assertIsNone(append(self.root, run, "c2", big))
+                    self.assertEqual([c.id for c in read(self.root, run)], ["c1", "c2"])
+        names = os.listdir(self.root)
+        self.assertEqual(len(names), len(twins))
+        self.assertEqual(len({name.lower() for name in names}), len(twins))
+        self.assertIn("inbox-abc.jsonl", names)  # an id without capitals keeps its plain name
 
     def test_same_id_twice_is_stored_once(self):
         self.assertIsNone(append(self.root, RUN, "c1", "t"))

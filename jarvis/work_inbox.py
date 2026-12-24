@@ -1,6 +1,6 @@
 """Correction inbox of one work run (AC3INBOX1).
 
-append() adds a correction to <root>/inbox-<run_id>.jsonl, read() returns those
+append() adds a correction to the run's file in root (_path), read() returns those
 not acknowledged yet, oldest first, and ack() marks one as handed on, after
 which read() never returns it again. The writer and the reader may be different
 processes: the file follows the job_registry rules (plain file, cross-process
@@ -22,6 +22,7 @@ TEXT_CAP = 4096  # UTF-8 bytes of one correction
 MAX_CORRECTIONS = 64  # per run, acknowledged ones included
 Refused = jr.Refused
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")  # == job_sources._RUN_ID (pinned by test)
+_DRIVE_ROOT = re.compile(r"[A-Za-z]:[\\/]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")  # all but tab, newline and return
 
 
@@ -32,7 +33,8 @@ class Correction:
 
 
 def _text_ok(text):
-    if type(text) is not str or not text.strip():
+    # the length first: strip and encode would copy a text of any size
+    if type(text) is not str or len(text) > TEXT_CAP or not text.strip():
         return False
     try:
         size = len(text.encode("utf-8"))
@@ -44,9 +46,15 @@ def _text_ok(text):
 def _path(root, run_id):
     if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
         return Refused("bad run id")
+    root = os.fspath(root)
     if not os.path.isabs(root):
         return Refused("bad root")
-    return os.path.join(root, f"inbox-{run_id}.jsonl")
+    # By shape, before any call that could reach a share; isabs takes a UNC root, and before 3.13 a drive-less one.
+    if os.name == "nt" and not _DRIVE_ROOT.match(root):
+        return Refused("bad root")
+    # NTFS ignores case: the places of the capitals keep "Abc" and "abc" in two files ("." is in no run id).
+    capitals = sum(1 << n for n, char in enumerate(run_id) if char.isupper())
+    return os.path.join(root, f"inbox-{run_id}{f'.{capitals:x}' if capitals else ''}.jsonl")
 
 
 def _row(line, run_id):

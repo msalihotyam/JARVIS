@@ -4,6 +4,7 @@ Only work_driver.drive is faked; build_ports is the real one. No worker, model, 
 or network call runs, the provider's clock is fixed and every path lies under TEMP.
 """
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -169,6 +170,33 @@ class ProjectDriveTests(Base):
                 self.assertIsInstance(self.provider(held=held)("r", None), jr.Refused)
         self.assertIn("refused: drive_deps", self.resume_first(held={}).result.summary)
         self.assertIs(self.run_state(), RunState.BUILDING)
+
+    def test_held_none_refused(self):
+        lease = n6_lease.Lease.__new__(n6_lease.Lease)  # only its type is looked at here
+        good = {"lease_dir": self.root, "held_lease": lease}
+        self.assertIs(self.provider(held=good)("r", None)["held_lease"], lease)
+        for name, values in {"lease_dir": (None, str(self.root), 3), "held_lease": (None, "lease", {})}.items():
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    self.assertEqual(self.provider(held=good | {name: value})("r", None),
+                                     jr.Refused(f"held: {name}"))
+        got = self.resume_first(held={"lease_dir": None, "held_lease": None})
+        self.assertIn("refused: drive_deps", got.result.summary)
+        self.assertIs(self.run_state(), RunState.BUILDING)
+        self.assertEqual(self.driven, [])
+
+    def test_bytes_path_refused(self):
+        with os.scandir(os.fsencode(self.root)) as entries:
+            entry = next(entries)
+        self.assertIsInstance(os.fspath(entry), bytes)
+        self.assertEqual(self.provider(deps=lambda _run, _step: self.deps | {"target": entry})("r", None),
+                         jr.Refused("port_type: target"))
+        got = self.resume_first(deps=lambda _run, _step: self.deps | {"target": entry})
+        self.assertIn("refused: drive_deps", got.result.summary)
+        self.assertIs(self.run_state(), RunState.BUILDING)
+        self.assertEqual(self.driven, [])
+        self.assertIsInstance(self.provider(deps=lambda _run, _step: self.deps | {"target": str(self.root)})(
+            "r", None), dict)
 
     def test_a_failing_or_unusable_input_is_refused_not_raised(self):
         def boom(*_args):
