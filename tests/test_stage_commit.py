@@ -1,6 +1,7 @@
 """Offline stage-commit tests: every repository lives beneath TEMP, every worker is a fake."""
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -121,6 +122,18 @@ class StageCommitTests(unittest.TestCase):
             with self.subTest(index):
                 self.assertRefused(commit_stage(manager, stage, worker, run_id, **kw), "input")
 
+    def test_refuses_bad_timeout(self):
+        (self.stage.path / "a.txt").write_bytes(b"two\n")
+        good = self.manager.timeout
+        for value in (10**1000, 10**400, 1e300, float("inf"), float("nan"), 3601, 0, -1, "30", None, True):
+            with self.subTest(str(type(value)) + str(value)[:9] if type(value) is not int else value.bit_length()):
+                self.manager.timeout = value
+                result = self.commit()
+                self.manager.timeout = good
+                self.assertRefused(result, "input", "timeout")
+        self.manager.timeout = 3600
+        self.assertTrue(self.commit().changed)
+
     def test_refuses_stage_of_another_identity(self):
         (self.stage.path / "a.txt").write_bytes(b"two\n")
         # A full copy outside the stage root has the right branch, base and edits.
@@ -227,6 +240,80 @@ class StageCommitTests(unittest.TestCase):
         self.plain(self.stage.path, f"--work-tree={self.stage.path}", "hash-object", "--path=a.txt",
                    str(self.stage.path / "a.txt"), check=False)
         self.assertTrue(self.marker.exists())
+
+    def rebase(self, run_id, files):
+        """A new stage on a base that also has ``files``."""
+        for name, data in files.items():
+            (self.repo / name).write_bytes(data)
+        self.manager._git(self.repo, "add", "-A")
+        self.manager._git(self.repo, "commit", "-q", "-m", run_id)
+        self.stage = self.manager.create(self.repo, run_id, "slice1")
+
+    def blob(self, commit, name):
+        return stage_git.run(self.stage.path, "cat-file", "-p", f"{commit}:{name}")
+
+    def test_only_line_ends_follow_the_attributes(self):
+        for index, (name, rule) in enumerate(((".gitattributes", b"* text\n"), (".gitattributes", b"* text=auto\n"),
+                                              ("sub/.gitattributes", b"new.txt text eol=lf\n"))):
+            with self.subTest(rule):
+                self.stage = self.manager.create(self.repo, "run-text", f"slice{index}")
+                (self.stage.path / name).write_bytes(rule)
+                (self.stage.path / "sub" / "new.txt").write_bytes(b"new\r\nline\r\n")
+                result = self.commit()
+                self.assertIsInstance(result, Committed, str(result)[:80])
+                self.assertEqual(self.blob(result.commit, "sub/new.txt"), b"new\nline\n")
+
+    def test_line_ends_alone_are_no_change(self):
+        self.rebase("run-lf", {".gitattributes": b"a.txt text eol=lf\n"})
+        (self.stage.path / "a.txt").write_bytes(b"one\r\n")
+        self.assertEqual(self.commit(), Committed(self.stage.base, False))
+        # The checkout itself writes CRLF here; nobody edited anything.
+        self.rebase("run-crlf", {".gitattributes": b"a.txt text eol=crlf\n"})
+        self.assertEqual((self.stage.path / "a.txt").read_bytes(), b"one\r\n")
+        self.assertEqual(self.commit(), Committed(self.stage.base, False))
+
+    def test_ident_and_encoding_do_not_change_the_content(self):
+        ident, wide = b"$Id: hidden payload $\n", "hidden \u011f\n".encode("utf-16")
+        rule = b"[attr]odd ident\na.txt odd\nw.txt text working-tree-encoding=UTF-16\n"
+        for where in ("worker", "base"):
+            with self.subTest(where):
+                if where == "base":
+                    self.rebase("run-base", {".gitattributes": rule})
+                (self.stage.path / ".gitattributes").write_bytes(rule)
+                (self.stage.path / "a.txt").write_bytes(ident)
+                (self.stage.path / "w.txt").write_bytes(wide)
+                result = self.commit()
+                self.assertIsInstance(result, Committed, str(result)[:80])
+                self.assertEqual(self.blob(result.commit, "a.txt"), ident)
+                self.assertEqual(self.blob(result.commit, "w.txt"), wide)
+
+    def test_filter_never_runs_even_when_configured(self):
+        write, _ = self.plant()
+        real = StageManager._git
+
+        def configured(manager, cwd, *args, **kw):
+            return real(manager, cwd, *(("-c", f"filter.x.clean={write}") if "add" in args else ()), *args, **kw)
+        (self.stage.path / ".gitattributes").write_bytes(b"* filter=x\n")
+        (self.stage.path / "a.txt").write_bytes(b"two\n")
+        with patch.object(StageManager, "_git", configured):
+            result = self.commit()
+        self.assertFalse(self.marker.exists())
+        self.assertIsInstance(result, Committed, str(result)[:80])
+        self.assertEqual(self.blob(result.commit, "a.txt"), b"two\n")
+
+    def test_refuses_content_that_git_changed(self):
+        target = self.stage.path / "a.txt"
+        real = StageManager._git
+        for stored, left in ((b"other\n", b"two\n"), (b"one\n", b"two\n"), (b"two\n", b"one\n"),
+                             (b"two\r\n", b"two\n"), (b"two", b"two\r"), (b"a\nb\r\n", b"a\r\nb\r\n")):
+            def swap(manager, cwd, *args, **kw):
+                target.write_bytes(stored if "add" in args else left)
+                try:
+                    return real(manager, cwd, *args, **kw)
+                finally:
+                    target.write_bytes(left)
+            with self.subTest(stored=stored, left=left), patch.object(StageManager, "_git", swap):
+                self.assertRefused(self.commit(), "stage", "git changed the content of a file")
 
     def test_refuses_changed_git_dir(self):
         git_dir = self.stage.path / ".git"
@@ -336,10 +423,13 @@ class StageCommitTests(unittest.TestCase):
                 (folder / "deep.txt").write_bytes(b"deep\n")
                 if edit:
                     (self.stage.path / "a.txt").write_bytes(edit)
-                result = self.commit()
-                if isinstance(result, Refused):  # Python itself cannot walk it: a refusal, never a silent loss.
-                    self.assertRefused(result, "stage")
+                try:
+                    os.lstat(self.stage.path / name / "deep.txt")
+                except OSError:  # Python itself cannot walk it: a refusal, never a silent loss.
+                    self.assertRefused(self.commit(), "stage")
                     continue
+                result = self.commit()
+                self.assertIsInstance(result, Committed, str(result)[:80])
                 self.assertTrue(result.changed)
                 diff = self.manager.diff(self.stage)
                 self.assertIn(b"+deep\n", diff)
@@ -362,21 +452,29 @@ class StageCommitTests(unittest.TestCase):
             with self.subTest(data):
                 (self.stage.path / "a.txt").write_bytes(data)
                 with patch.object(StageManager, "_git", leave_out):
-                    self.assertRefused(self.commit(), "stage", "did not add every file")
+                    self.assertRefused(self.commit(), "stage", "git changed the content of a file")
         self.assertTrue(self.commit().changed)
 
     def test_retry_after_crash_gives_the_same_commit(self):
+        # An old base: a commit that took its time from a clock could not carry this one.
+        body = re.sub(rb"> \d+ ", b"> 1000000000 ", self.manager._git(self.repo, "cat-file", "commit", "HEAD"))
+        old = self.manager._git(self.repo, "hash-object", "-t", "commit", "-w", "--stdin", input=body)
+        self.manager._git(self.repo, "update-ref", "HEAD", old.decode().strip())
+        self.stage = self.manager.create(self.repo, "run-old", "slice1")
         (self.stage.path / "a.txt").write_bytes(b"two\n")
         real = stage_git.run
+        tried = []
 
         def crash(repo, *args, **kw):
             if args[0] == "update-ref":
+                tried.append(args[2])
                 raise OSError("crash")
             return real(repo, *args, **kw)
         with patch.object(stage_git, "run", crash):
             self.assertRefused(self.commit(), "stage", "crash")
         first = self.commit()
-        self.assertTrue(first.changed)
+        self.assertEqual(first, Committed(tried[0], True))
+        self.assertEqual(stage_git.run(self.stage.path, "cat-file", "commit", first.commit).count(b"> 1000000000 "), 2)
         self.assertEqual(self.commit(), first)
         self.assertEqual(self.tip(), first.commit)
 

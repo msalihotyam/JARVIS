@@ -4,6 +4,12 @@
 ``StageManager.diff`` reads only the committed branch tip. The caller is the
 live writer (AC2LIVEWRITER1), once, after its worker has ended.
 
+Each committed file is compared with the file on disk. Git may only read CRLF
+as LF, where a ``.gitattributes`` says so: such a line-end edit alone is
+``changed=False``. No filter runs, and ``ident`` and ``working-tree-encoding``
+are off: where the base uses one of these two, the checkout had rewritten the
+file, and an unedited stage is committed as it lies on disk.
+
 The worker owned the stage's ``.git``, so its config, hooks, attributes and
 index are never consulted: the tree is built in a scratch repository of our own
 that borrows the base from the run repository. The stage only receives the
@@ -18,6 +24,7 @@ the answer is ``changed=False`` when nothing else changed.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -33,6 +40,8 @@ MAX_BYTES = 256 * 1024 * 1024
 _ENTRY_COST = 1024  # Each entry counts this much too, so one cap also bounds their number.
 _FILE_MODE = "false" if os.name == "nt" else "true"
 _MODES = (b"000000", b"100644", b"100755")
+_ATTRIBUTES = b"* -filter -ident -working-tree-encoding\n"  # Wins over every .gitattributes.
+_MAX_TIMEOUT = 3600
 _MESSAGE = "Worker changes, committed by JARVIS after the worker ended"
 
 
@@ -85,6 +94,23 @@ def _files_refusal(root: Path, max_bytes: int) -> int | Refused:
     return files
 
 
+def _blob_id(data: bytes) -> bytes:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest().encode()
+
+
+def _same_content(root: Path, index: bytes, files: int) -> bool:
+    """Whether the index (``ls-files -s -z``) holds every file as it is, or with its CRLF read as LF."""
+    entries = index.split(b"\0")[:-1]
+    if len(entries) != files:
+        return False
+    for entry in entries:
+        meta, name = entry.split(b"\t", 1)
+        data = (root / os.fsdecode(name)).read_bytes()
+        if meta.split()[1] not in (_blob_id(data), _blob_id(data.replace(b"\r\n", b"\n"))):
+            return False
+    return True
+
+
 def _commit(manager: StageManager, stage: Stage, max_bytes: int) -> Committed | Refused:
     git = manager._git  # pyright: ignore[reportPrivateUsage]
     manager._validate(stage)  # pyright: ignore[reportPrivateUsage]
@@ -103,6 +129,8 @@ def _commit(manager: StageManager, stage: Stage, max_bytes: int) -> Committed | 
         info = scratch / ".git" / "objects" / "info"
         info.mkdir(exist_ok=True)
         (info / "alternates").write_bytes(os.fsencode((trusted / ".git" / "objects").as_posix()) + b"\n")
+        (scratch / ".git" / "info").mkdir(exist_ok=True)
+        (scratch / ".git" / "info" / "attributes").write_bytes(_ATTRIBUTES)
         git(scratch, "read-tree", stage.base)
         # -f: an ignore file, which the worker may write, must not hide work from the review.
         # core.longpaths: without it Git for Windows skips a folder whose path is too long and still exits 0.
@@ -114,9 +142,9 @@ def _commit(manager: StageManager, stage: Stage, max_bytes: int) -> Committed | 
             old, new = line[1:7], line[8:14]
             if old not in _MODES or new not in _MODES or old != new and b"000000" not in (old, new):
                 return Refused("mode", line.decode("utf-8", "replace")[-80:])
-        # Whatever else Git leaves out with only a warning must not be missing from the review.
-        if git(scratch, "ls-files", "-z").count(b"\0") != files:
-            return Refused("stage", "git did not add every file")
+        # Whatever else Git changes, or leaves out with only a warning, must not get past the review.
+        if not _same_content(stage.path, git(scratch, "ls-files", "-s", "-z"), files):
+            return Refused("stage", "git changed the content of a file")
         if not raw:
             return Committed(stage.base, False) if tip == stage.base else Refused("tip_moved")
         # The base's own time instead of a clock: a retry after a crash makes the same commit.
@@ -148,6 +176,9 @@ def commit_stage(manager: StageManager, stage: Stage, worker: Worker, run_id: st
             or not _is(worker, Worker) or type(run_id) is not str
             or type(max_bytes) is not int or max_bytes < 1):
         return Refused("input")
+    timeout: object = manager.timeout
+    if type(timeout) not in (int, float) or not 0 < manager.timeout <= _MAX_TIMEOUT:
+        return Refused("input", "the timeout is no number of seconds up to 3600")
     try:
         status: object = worker.status(run_id)
     except Exception as exc:  # A worker may fail in any way; none of them proves that it ended.
