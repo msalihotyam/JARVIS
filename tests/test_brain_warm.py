@@ -24,10 +24,22 @@ class _Str(str):
     pass
 
 
+def begin(state, chat, now, turn=1):
+    return warm.begin(state, chat, now, turn)
+
+
+def finish(state, chat, ok, session_id, now, turn=1):
+    return warm.finish(state, chat, ok, session_id, now, turn)
+
+
+def pinged(state, ok, now, session=SID):
+    return warm.pinged(state, ok, now, session)
+
+
 def opened(now=0.0, chat=A, session=SID):
     """Warm on in `chat`, one good turn done, answer ended at `now`."""
-    state = warm.begin(warm.turn_on(OFF, chat, now), chat, now)
-    return warm.finish(state, chat, True, session, now)
+    state = begin(warm.turn_on(OFF, chat, now), chat, now)
+    return finish(state, chat, True, session, now)
 
 
 class NegativeTests(unittest.TestCase):
@@ -40,32 +52,32 @@ class NegativeTests(unittest.TestCase):
         self.assertEqual(warm.tick(OFF, 0.0), OFF)
 
     def test_neg_a_turn_never_opens_warm(self):
-        self.assertEqual(warm.begin(OFF, A, 0.0), OFF)
-        self.assertEqual(warm.finish(OFF, A, True, SID, 0.0), OFF)
-        self.assertEqual(warm.pinged(OFF, True, 0.0), OFF)
+        self.assertEqual(begin(OFF, A, 0.0), OFF)
+        self.assertEqual(finish(OFF, A, True, SID, 0.0), OFF)
+        self.assertEqual(pinged(OFF, True, 0.0), OFF)
         self.assertEqual(warm.hold(OFF, A, 10, 0.0), Refused("warm_off"))
 
     def test_neg_other_chat_never_gets_this_session(self):
         state = opened()
         self.assertEqual(warm.session_for(state, B, 1.0), "")
-        self.assertEqual(warm.begin(state, B, 1.0), OFF)
+        self.assertEqual(begin(state, B, 1.0), OFF)
         other = warm.turn_on(state, B, 1.0)
         self.assertEqual((other.on, other.chat, other.session), (True, B, ""))
         self.assertEqual(warm.hold(state, B, 10, 1.0), Refused("other_chat"))
 
     def test_neg_other_chat_cannot_end_the_turn(self):
-        running = warm.begin(opened(), A, 1.0)
-        self.assertEqual(warm.finish(running, B, True, "other", 2.0), Refused("other_chat"))
+        running = begin(opened(), A, 1.0)
+        self.assertEqual(finish(running, B, True, "other", 2.0), Refused("other_chat"))
 
     def test_neg_failed_turn_drops_session(self):
-        running = warm.begin(opened(), A, 1.0)
-        state = warm.finish(running, A, False, SID, 2.0)
+        running = begin(opened(), A, 1.0)
+        state = finish(running, A, False, SID, 2.0)
         self.assertEqual((state.on, state.busy, state.session), (True, False, ""))
         self.assertEqual(warm.session_for(state, A, 2.0), "")
         self.assertIsNone(warm.next_ping(state, 2.0))
 
     def test_neg_failed_ping_drops_session(self):
-        state = warm.pinged(opened(), False, 270.0)
+        state = pinged(opened(), False, 270.0)
         self.assertEqual((state.on, state.session), (True, ""))
 
     def test_neg_hold_is_capped_at_25_minutes(self):
@@ -81,18 +93,18 @@ class NegativeTests(unittest.TestCase):
 
     def test_neg_no_ping_after_safety_cut(self):
         # A 20 minute turn: the idle limit alone would allow pings until minute 35.
-        state = warm.finish(warm.begin(opened(), A, 0.0), A, True, SID, 20 * MIN)
+        state = finish(begin(opened(), A, 0.0), A, True, SID, 20 * MIN)
         self.assertEqual(warm.next_ping(state, 20 * MIN), 24.5 * MIN)
         self.assertEqual(warm.closes_at(state), 30 * MIN)
-        state = warm.pinged(state, True, 26 * MIN)
+        state = pinged(state, True, 26 * MIN)
         self.assertIsNone(warm.next_ping(state, 26 * MIN))   # would be due at 30.5
         self.assertIsNone(warm.next_ping(state, 30 * MIN))
 
     def test_neg_safety_cut_counts_during_a_turn(self):
-        running = warm.begin(opened(), A, 0.0)
+        running = begin(opened(), A, 0.0)
         self.assertEqual(warm.tick(running, 30 * MIN - 1), running)
         self.assertEqual(warm.tick(running, 30 * MIN), OFF)
-        self.assertEqual(warm.finish(running, A, True, SID, 30 * MIN), OFF)
+        self.assertEqual(finish(running, A, True, SID, 30 * MIN), OFF)
 
     def test_neg_no_ping_after_ping_limit(self):
         state = opened()._replace(touched=11 * MIN)
@@ -101,36 +113,36 @@ class NegativeTests(unittest.TestCase):
 
     def test_neg_ping_does_not_extend_the_session(self):
         state = opened()
-        self.assertEqual(warm.closes_at(warm.pinged(state, True, 270.0)), warm.closes_at(state))
+        self.assertEqual(warm.closes_at(pinged(state, True, 270.0)), warm.closes_at(state))
 
     def test_neg_nothing_while_a_turn_runs(self):
-        running = warm.begin(opened(), A, 1.0)
+        running = begin(opened(), A, 1.0)
         self.assertEqual(warm.session_for(running, A, 2.0), "")
         self.assertIsNone(warm.next_ping(running, 2.0))
-        self.assertEqual(warm.pinged(running, True, 2.0), Refused("turn_running"))
-        self.assertEqual(warm.begin(running, A, 2.0), Refused("turn_running"))
+        self.assertEqual(pinged(running, True, 2.0), Refused("turn_running"))
+        self.assertEqual(begin(running, A, 2.0), Refused("turn_running"))
 
     def test_neg_finish_without_a_turn_is_refused(self):
-        self.assertEqual(warm.finish(opened(), A, True, "other", 1.0), Refused("no_turn"))
+        self.assertEqual(finish(opened(), A, True, "other", 1.0), Refused("no_turn"))
 
     def test_neg_ping_without_a_session_is_refused(self):
         state = warm.turn_on(OFF, A, 0.0)
         self.assertIsNone(warm.next_ping(state, 0.0))
-        self.assertEqual(warm.pinged(state, True, 1.0), Refused("no_session"))
+        self.assertEqual(pinged(state, True, 1.0), Refused("no_session"))
 
     def test_neg_clock_going_back_closes(self):
         state = opened(now=100.0)
         self.assertEqual(warm.session_for(state, A, 99.0), "")
         self.assertIsNone(warm.next_ping(state, 99.0))
         self.assertEqual(warm.tick(state, 99.0), OFF)
-        self.assertEqual(warm.tick(warm.pinged(state, True, 200.0), 199.0), OFF)
+        self.assertEqual(warm.tick(pinged(state, True, 200.0), 199.0), OFF)
 
     def test_neg_bad_session_id_is_refused(self):
-        running = warm.begin(warm.turn_on(OFF, A, 0.0), A, 0.0)
+        running = begin(warm.turn_on(OFF, A, 0.0), A, 0.0)
         for bad in ("", "--resume", "-a", "a b", "a_b", "a\n", "ş1", "a" * 65, None, 5, b"abc",
                     ["a"], _Str("abc"), _Raises()):
             with self.subTest(bad=type(bad).__name__):
-                self.assertEqual(warm.finish(running, A, True, bad, 1.0),
+                self.assertEqual(finish(running, A, True, bad, 1.0),
                                  Refused("session_id_invalid"))
 
     def test_neg_bad_minutes_are_refused(self):
@@ -139,15 +151,15 @@ class NegativeTests(unittest.TestCase):
                 self.assertEqual(warm.hold(opened(), A, bad, 1.0), Refused("minutes_invalid"))
 
     def test_neg_bad_ok_is_refused(self):
-        running = warm.begin(opened(), A, 1.0)
+        running = begin(opened(), A, 1.0)
         for bad in (1, 0, None, "yes", _Raises()):
             with self.subTest(bad=type(bad).__name__):
-                self.assertEqual(warm.finish(running, A, bad, SID, 2.0), Refused("ok_invalid"))
-                self.assertEqual(warm.pinged(opened(), bad, 2.0), Refused("ok_invalid"))
+                self.assertEqual(finish(running, A, bad, SID, 2.0), Refused("ok_invalid"))
+                self.assertEqual(pinged(opened(), bad, 2.0), Refused("ok_invalid"))
 
     def _calls(self, state, chat, now):
         return (warm.turn_on(state, chat, now), warm.hold(state, chat, 10, now),
-                warm.begin(state, chat, now), warm.finish(state, chat, True, SID, now))
+                begin(state, chat, now), finish(state, chat, True, SID, now))
 
     def test_neg_bad_chat_is_refused(self):
         for bad in ("", "a b", "a\n", "ş", "a" * 65, None, 5, b"a", ["a"], _Str(A), _Raises()):
@@ -160,7 +172,7 @@ class NegativeTests(unittest.TestCase):
         state = opened()
         for bad in (-1, float("nan"), float("inf"), 10 ** 400, True, "1", None, _Raises()):
             with self.subTest(bad=type(bad).__name__):
-                for got in (*self._calls(state, A, bad), warm.pinged(state, True, bad),
+                for got in (*self._calls(state, A, bad), pinged(state, True, bad),
                             warm.tick(state, bad)):
                     self.assertEqual(got, Refused("now_invalid"))
                 self.assertEqual(warm.session_for(state, A, bad), "")
@@ -172,12 +184,13 @@ class NegativeTests(unittest.TestCase):
             "on": (1, None, _Raises()), "busy": (0, None, _Raises()),
             "chat": ("", "a b", None, _Raises()), "session": ("--x", None, _Raises()),
             "spoke": (None, float("nan")), "idle_from": ("0", -1), "touched": (True, _Raises()),
-            "hold_s": (None, float("inf")),
+            "hold_s": (None, float("inf"), 25 * MIN + 1, 10 ** 11),
+            "turn": (None, True, 1.0, -1, 10 ** 13, _Raises()),
         }.items() for value in values]
         for bad in (None, "on", {}, tuple(good), OFF._replace(chat=A),
                     OFF._replace(chat=_Raises()), *forged):
             with self.subTest(bad=type(bad).__name__):
-                for got in (*self._calls(bad, A, 1.0), warm.pinged(bad, True, 1.0),
+                for got in (*self._calls(bad, A, 1.0), pinged(bad, True, 1.0),
                             warm.tick(bad, 1.0)):
                     self.assertEqual(got, Refused("state_invalid"))
                 self.assertEqual(warm.session_for(bad, A, 1.0), "")
@@ -201,7 +214,7 @@ class WarmTests(unittest.TestCase):
     def test_same_chat_gets_its_session(self):
         state = opened()
         self.assertEqual(warm.session_for(state, A, 1.0), SID)
-        state = warm.finish(warm.begin(state, A, 1.0), A, True, "next-id", 2.0)
+        state = finish(begin(state, A, 1.0), A, True, "next-id", 2.0)
         self.assertEqual(warm.session_for(state, A, 3.0), "next-id")
 
     def test_idle_closes_session(self):
@@ -211,7 +224,7 @@ class WarmTests(unittest.TestCase):
         self.assertEqual(warm.session_for(state, A, 20 * MIN), "")
         self.assertEqual(warm.tick(state, 20 * MIN - 1), state)
         self.assertEqual(warm.tick(state, 20 * MIN), OFF)
-        self.assertEqual(warm.begin(state, A, 20 * MIN), OFF)
+        self.assertEqual(begin(state, A, 20 * MIN), OFF)
 
     def test_turn_on_again_keeps_the_session_only_while_open(self):
         again = warm.turn_on(warm.hold(opened(), A, 25, 0.0), A, 10 * MIN)
@@ -226,12 +239,12 @@ class WarmTests(unittest.TestCase):
         state = opened()
         self.assertEqual(warm.next_ping(state, 0.0), 270.0)
         self.assertEqual(warm.next_ping(state, 300.0), 300.0)   # overdue = now
-        self.assertEqual(warm.next_ping(warm.pinged(state, True, 300.0), 300.0), 570.0)
+        self.assertEqual(warm.next_ping(pinged(state, True, 300.0), 300.0), 570.0)
 
     def test_hold_lasts_until_the_next_message(self):
         state = warm.hold(opened(), A, 18, MIN)
         self.assertEqual(warm.closes_at(state), 24 * MIN)
-        back = warm.finish(warm.begin(state, A, 22 * MIN), A, True, SID, 22 * MIN)
+        back = finish(begin(state, A, 22 * MIN), A, True, SID, 22 * MIN)
         self.assertEqual(back.hold_s, 0.0)
         self.assertEqual(warm.closes_at(back), 42 * MIN)
 
@@ -239,8 +252,8 @@ class WarmTests(unittest.TestCase):
         self.assertEqual(warm.closes_at(warm.hold(opened(), A, 1, 0.0)), 20 * MIN)
 
     def test_hold_said_during_a_turn_starts_at_the_answer(self):
-        state = warm.hold(warm.begin(opened(), A, 0.0), A, 20, MIN)
-        state = warm.finish(state, A, True, SID, 3 * MIN)
+        state = warm.hold(begin(opened(), A, 0.0), A, 20, MIN)
+        state = finish(state, A, True, SID, 3 * MIN)
         self.assertEqual(warm.closes_at(state), 28 * MIN)
 
 

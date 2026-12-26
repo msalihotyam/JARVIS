@@ -4,9 +4,10 @@ Nothing here reads a clock, touches a file or starts a process: `now` is passed 
 monotonic clock) and every function returns a new State. The state lives in the caller's memory
 only, so a restart means off. Warm is off until `turn_on` is called.
 
-One turn is: `session_for` -> `begin` -> `finish`. After a Refused from `finish` the turn still
-counts as running, so no session is handed out and no ping is due; end it with
-`finish(..., ok=False, session_id="", ...)` or `turn_off`.
+One turn is: `session_for` -> `begin` -> `finish`. The caller numbers its turns and never uses a
+number twice; `finish` names the number that `begin` got, so a late end of an old turn changes
+nothing. After a Refused from `finish` the turn still counts as running, so no session is handed
+out and no ping is due; end it with `finish(..., ok=False, session_id="", ...)` or `turn_off`.
 """
 
 import re
@@ -37,6 +38,7 @@ class State(NamedTuple):
     idle_from: float = 0.0    # end of the last answer (or the on / hold command)
     touched: float = 0.0      # last turn or ping that used the session
     hold_s: float = 0.0       # "back in N minutes, keep it warm"; 0 = no hold
+    turn: int = 0             # the caller's number of the last turn begun; 0 = none yet
 
 
 OFF = State()
@@ -80,20 +82,22 @@ def session_for(state, chat, now):
     return state.session
 
 
-def begin(state, chat, now):
-    """The user's message starts a turn. A message in another chat closes warm."""
+def begin(state, chat, now, turn):
+    """The user's message starts turn number `turn`. A message in another chat closes warm."""
     bad = _bad(state, now, chat)
     if bad is not None:
         return bad
+    if not _turn(turn) or turn == 0:
+        return Refused("turn_invalid")
     if not _alive(state, now) or state.chat != chat:
         return OFF
     if state.busy:
         return Refused("turn_running")
-    return state._replace(busy=True, spoke=now, hold_s=0.0)
+    return state._replace(busy=True, spoke=now, hold_s=0.0, turn=turn)
 
 
-def finish(state, chat, ok, session_id, now):
-    """The turn ended. A failed turn drops the session but leaves warm on."""
+def finish(state, chat, ok, session_id, now, turn):
+    """Turn number `turn` ended. A failed turn drops the session but leaves warm on."""
     bad = _bad(state, now, chat)
     if bad is not None:
         return bad
@@ -101,12 +105,16 @@ def finish(state, chat, ok, session_id, now):
         return Refused("ok_invalid")
     if ok and not _matches(_SESSION_ID, session_id):
         return Refused("session_id_invalid")
+    if not _turn(turn) or turn == 0:
+        return Refused("turn_invalid")
     if not _alive(state, now):
         return OFF
     if state.chat != chat:
         return Refused("other_chat")
     if not state.busy:
         return Refused("no_turn")
+    if state.turn != turn:
+        return Refused("other_turn")
     return state._replace(busy=False, session=session_id if ok else "", idle_from=now, touched=now)
 
 
@@ -122,8 +130,8 @@ def next_ping(state, now):
     return None if due >= state.spoke + SAFETY_CUT_S else due
 
 
-def pinged(state, ok, now):
-    """A ping ended. It never moves the idle clock; a failed one drops the session."""
+def pinged(state, ok, now, session):
+    """A ping of `session` ended. It never moves the idle clock; a failed one drops the session."""
     bad = _bad(state, now)
     if bad is not None:
         return bad
@@ -135,6 +143,8 @@ def pinged(state, ok, now):
         return Refused("turn_running")
     if not state.session:
         return Refused("no_session")
+    if type(session) is not str or session != state.session:
+        return Refused("other_session")   # a late result of a session that was closed or replaced
     return state._replace(touched=now) if ok else state._replace(session="")
 
 
@@ -180,9 +190,14 @@ def _time(value):
     return type(value) in (int, float) and 0 <= value <= _MAX_NOW   # NaN and inf fail this
 
 
+def _turn(value):
+    return type(value) is int and 0 <= value <= _MAX_NOW
+
+
 def _valid(state):
     return (type(state) is State and type(state.on) is bool and type(state.busy) is bool
             and type(state.chat) is str and type(state.session) is str
             and (_matches(_CHAT_ID, state.chat) if state.on else state.chat == "")
             and (state.session == "" or _matches(_SESSION_ID, state.session))
-            and all(_time(t) for t in (state.spoke, state.idle_from, state.touched, state.hold_s)))
+            and all(_time(t) for t in (state.spoke, state.idle_from, state.touched, state.hold_s))
+            and state.hold_s <= MAX_HOLD_MINUTES * 60.0 and _turn(state.turn))
