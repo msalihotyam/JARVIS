@@ -63,7 +63,7 @@ _CELL = re.compile(
 _MARK = re.compile("[\u0302\u0306-\u0308\u0327]")  # takes no width of its own
 # closed lists of the characters at most one and at most two CHAR_WIDTH wide (Calibri, bold too); any other
 # one counts as four
-_ONE = re.compile("[ -$'-?\\[-ln-vx-~\u00e7\u011f\u0131\u00f6\u015f\u00fc]")
+_ONE = re.compile("[ -$'-?\\[-ln-vx-~\u00e2\u00e7\u00ee\u00f6\u00fb\u00fc\u011f\u0131\u015f]")
 _TWO = re.compile(
     "[\\x20-\u017f\u0386-\u045f\u2000-\u200a\u202f\u205f\u2010-\u2026\u20ac\u20ba\u2212\u2248\u2260\u2264\u2265]"
 )

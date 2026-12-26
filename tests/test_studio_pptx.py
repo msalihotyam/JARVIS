@@ -11,6 +11,7 @@ import pathlib
 import sys
 import tempfile
 import types
+import unicodedata
 import unittest
 import zipfile
 from unittest import mock
@@ -554,6 +555,22 @@ class FakeLibraryRenderTests(unittest.TestCase):
         ):
             with self.subTest(cell=ascii(cell), columns=columns):
                 self.assertEqual(self.line_count(cell, columns), lines)
+
+    def test_circumflex_letters_page_alike_in_both_forms(self):
+        """Word writes "k\u00e2r\u0131" in one form, a text from a Mac may hold the other; both take the same lines."""
+        for wide in "\u00c2\u00ce\u00db\u00c7\u00d6\u00dc\u011e\u0130\u015e":  # a capital stays two units wide
+            for form in ("NFC", "NFD"):
+                with self.subTest(wide=ascii(wide), form=form):
+                    self.assertEqual(self.line_count(unicodedata.normalize(form, wide * 3), 12), 2)
+        for narrow in "\u00e2\u00ee\u00fb\u00e7\u00f6\u00fc\u011f\u015f":
+            for form in ("NFC", "NFD"):
+                with self.subTest(narrow=ascii(narrow), form=form):
+                    self.assertEqual(self.line_count(unicodedata.normalize(form, narrow * 4), 12), 1)
+                    self.assertEqual(self.line_count(unicodedata.normalize(form, narrow * 5), 12), 2)
+        for form in ("NFC", "NFD"):
+            with self.subTest(form=form):
+                cell = unicodedata.normalize(form, "k\u00e2r\u0131")
+                self.assertEqual([len(t.cells) for _, t in self.tables([[cell] * 12] * 13, False)], [13])
 
     def test_neg_cell_text_that_cannot_be_measured_is_refused(self):
         def never(*_):
