@@ -67,7 +67,11 @@ class AskCard:
 
 @dataclass(frozen=True, slots=True)
 class Answer:
-    """What a human said about the listed examples of one exact result."""
+    """What a human said about the listed examples of one exact result.
+
+    One card names only its own examples. ``work_finish.finish_run`` takes this same
+    class, but it wants every number accepted so far with every call.
+    """
 
     run_id: str
     plan_hash: str

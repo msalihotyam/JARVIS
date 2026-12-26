@@ -33,9 +33,11 @@ import tempfile
 from typing import Any
 
 from jarvis import stage_git
+from jarvis.accept_card import Answer
 from jarvis.clarify import ProjectBrief, brief_hash
 from jarvis.work_checks import CheckRefused, run_check
 from jarvis.work_contract import Contract, ContractItem, contract, uncovered
+from jarvis.work_deliver import DeliverRefused
 from jarvis.work_ledger import (
     EventKind, RunState, WorkEvent, WorkLedgerError, WorkRun, advance_run, event_payload_json)
 from jarvis.work_plan import Plan, Refusal
@@ -46,22 +48,6 @@ _HERE = (RunState.ACCEPTING, RunState.INTEGRATING)
 _HELD = (RunState.PAUSED.value, RunState.BLOCKED_BUDGET.value, RunState.INTERRUPTED.value)
 _CHANGED = Refusal("wrong_state", "the run changed since it was read")
 _HALTED = Refusal("stopped", "the caller stopped the finish step")
-
-
-@dataclass(frozen=True, slots=True)
-class Answer:
-    """What a human said about the manual examples of one exact result.
-
-    One cumulative answer: ``accepted`` is the full set of accepted numbers, not only
-    the new ones, because nothing is kept from an earlier call.
-    """
-
-    run_id: str
-    plan_hash: str
-    brief_hash: str
-    commit: str
-    accepted: tuple[int, ...] = ()  # ContractItem.number
-    rejected: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +89,7 @@ def finish_run(
     boot_id: str,
     clock: Callable[[], datetime],
     approval: Callable[[str, datetime], str | None],
-    deliver: Callable[[str, str, str], Delivered | Refusal],
+    deliver: Callable[[str, str, str], Delivered | Refusal | DeliverRefused],
     delivered: Callable[[str, str, str], Delivered | None],
     notify: Callable[[str, str, str | None, int | None], object],
     answer: Answer | None = None,
@@ -123,9 +109,9 @@ def finish_run(
     given path points to later. ``scratch`` is an existing folder for the export.
     ``approval`` returns None only for a valid approval, else the reason. It is not
     asked while an earlier delivery is open; that call only looks the delivery up.
-    ``deliver`` returns a Refusal only when nothing was delivered; ``delivered``
-    looks up an earlier delivery and starts none. Both get the run id, the commit and
-    the resolved folder. ``notify`` gets the point, the key, the step and the number the
+    ``deliver`` returns a Refusal, or the DeliverRefused of work_deliver as it is, only
+    when nothing was delivered; ``delivered`` looks up an earlier delivery and starts
+    none. Both get the run id, the commit and the resolved folder. ``notify`` gets the point, the key, the step and the number the
     notice must take in the ledger (None: the next free one); it raises when that number
     is taken, drops a repeated key and returns True only when it stored the notice.
     ``halt`` is asked before and after every check, before the waiting notice, before the
@@ -154,7 +140,7 @@ class _Call:
     boot_id: str
     clock: Callable[[], datetime]
     approval: Callable[[str, datetime], str | None]
-    deliver: Callable[[str, str, str], Delivered | Refusal]
+    deliver: Callable[[str, str, str], Delivered | Refusal | DeliverRefused]
     delivered: Callable[[str, str, str], Delivered | None]
     notify: Callable[[str, str, str | None, int | None], object]
     answer: Answer | None
@@ -316,6 +302,8 @@ class _Call:
                 receipt = self.deliver(self.run_id, commit, self.root)
             except Exception as exc:  # nobody knows if it happened: the claim stays
                 return Refusal("delivery_unknown", f"the delivery stopped: {type(exc).__name__}")
+            if type(receipt) is DeliverRefused:  # its code names what stands in the way
+                receipt = Refusal("not_delivered", str(receipt))
             if type(receipt) is Refusal:
                 self._give_back(run, commit, attempt)
                 return Refusal("not_delivered", receipt.detail)

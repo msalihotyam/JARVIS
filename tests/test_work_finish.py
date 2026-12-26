@@ -16,13 +16,14 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from jarvis import work_finish
+from jarvis import accept_card, work_finish
 from jarvis.clarify import AcceptanceExample, ProjectBrief, brief_hash
 from jarvis.core import AgentCore
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.notify import NotificationCore
 from jarvis.registry import ToolRegistry
 from jarvis.work_checks import CheckRefused
+from jarvis.work_deliver import DeliverRefused
 from jarvis.work_finish import Answer, Delivered, Finished, finish_run
 from jarvis.work_ledger import EventKind, RunSize, RunState, WorkEvent, WorkLedgerError, WorkRun
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
@@ -943,6 +944,22 @@ class DeliveryTests(FinishCase):
         self.outcome = None  # it said that nothing happened, so it may be tried again
         self.assertIs(RunState.DONE, self.finish().state)
         self.assertEqual(3, len(self.deliveries))
+
+    def test_refusal_of_the_delivery_module_gives_the_claim_back_and_keeps_its_code(self):
+        self.ready()
+        # It is an exception class, but the delivery returns it and does not raise it.
+        refused = mock.Mock(return_value=DeliverRefused("destination_exists", "the folder is taken"))
+        got = self.finish(deliver=refused)
+        self.assert_refused("not_delivered", got, RunState.INTEGRATING)
+        self.assertIn("destination_exists", got.detail)
+        self.assertIn("the folder is taken", got.detail)
+        self.assertNotIn("done", self.points())
+        refused.assert_called_once()
+        self.assertIs(RunState.DONE, self.finish().state)
+        self.assertEqual(1, len(self.deliveries))
+
+    def test_answer_of_the_accept_card_is_the_answer_taken_here(self):
+        self.assertIs(accept_card.Answer, Answer)
 
     def test_answer_while_integrating_is_refused(self):
         for restarted in (False, True):

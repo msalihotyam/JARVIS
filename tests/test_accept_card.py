@@ -306,6 +306,19 @@ class AskTests(_Base):
         self.assertNotEqual(old.text, card.text)
         self.assertEqual((old.kind, old.ref, old.ref_hash), (card.kind, card.ref, card.ref_hash))
 
+    def test_same_result_of_two_runs_makes_two_hashes(self):
+        cards = [accept_card.ask_card(pending(run_id=run)) for run in ("run-7", "run-8")]
+        self.assertEqual(["run-7", "run-8"], [card.ref for card in cards])
+        self.assertNotEqual(cards[0].ref_hash, cards[1].ref_hash)
+
+    def test_unseen_selector_of_the_last_plane_is_escaped(self):
+        for mark in ("\U000e0100", "\U000e01ef"):
+            with self.subTest(mark=ascii(mark)):
+                brief = brief_of((AcceptanceExample(f"tidy{mark}", manual=True),))
+                card = accept_card.ask_card(pending(brief=brief, brief_hash=brief_hash(brief), numbers=(1,)))
+                self.assertNotIn(mark, card.text)
+                self.assertIn(ascii(mark)[1:-1], card.text)
+
     def test_order_and_repeats_make_the_same_card(self):
         self.assertEqual(accept_card.ask_card(pending(numbers=(3, 2, 3))),
                          accept_card.ask_card(pending(numbers=(2, 3))))
