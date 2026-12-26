@@ -460,7 +460,8 @@ class RowsTest(Record):
                 blank, files = made(outside(security_incidents=incidents, post_accept_defects=1))
                 line = next(row for row in blank.splitlines() if row.startswith("FALSE PASS LEFT OUT: "))
                 self.assertIn(" passed with a later defect (only this false PASS is left out of the Phase 3 check: a"
-                              " security incident in any n6 row still closes the gate): N6OUTSIDE1; entries 1, ", line)
+                              " security incident in any n6 row still closes the gate): N6OUTSIDE1"
+                              " (row=2026-01-01T00:00:00+00:00 origin=sweep ran=unknown); entries 1, ", line)
                 self.assertNotIn("do not close", line)
                 self.load(blank, files)
                 self.assertEqual(self.ask().reason, reason)
@@ -554,12 +555,13 @@ class RowsTest(Record):
         self.off("inputs_index_names")
 
     def test_a_watched_old_row_does_not_close(self) -> None:
-        for name, runs in {"N6 only watched it": [], "N6 ran it before the start": [ran(START - SECOND)],
-                           "N6 ran another slice since": [ran(START, "N6OTHER2")]}.items():
+        for name, runs, who in (("N6 only watched it", [], "unknown"),
+                                ("N6 ran it before the start", [ran(START - SECOND)], "n6"),
+                                ("N6 ran another slice since", [ran(START, "N6OTHER2")], "unknown")):
             with self.subTest(name):
                 blank, files = made(outside(post_accept_defects=1), runs=runs)
                 self.assertIn("\nFALSE PASS LEFT OUT: 1 n6 rows, ", blank)
-                self.assertIn(": N6OUTSIDE1; entries 1, ", blank)
+                self.assertIn(f": N6OUTSIDE1 (row=2026-01-01T00:00:00+00:00 origin=sweep ran={who}); entries 1, ", blank)
                 self.load(blank, files)
                 self.assertEqual(self.ask().reason, "signed")
 
@@ -618,7 +620,8 @@ class RowsTest(Record):
 
     def test_neg_only_the_rows_line_tells_an_incident_outside_the_set(self) -> None:
         clean, bad = (made(outside(security_incidents=n))[0].split("\n") for n in (0, 1))
-        self.assertEqual([a.split(":")[0] for a, b in zip(clean, bad, strict=True) if a != b], ["KPI ROWS"])
+        self.assertEqual([a.split(":")[0] for a, b in zip(clean, bad, strict=True) if a != b],
+                         ["KPI ROWS", "SECURITY ROWS"])
 
 
 class ProvenInputTest(Record):
@@ -727,7 +730,7 @@ class ScoreTest(Record):
                           (b"A PASS", ("A FAIL", "A missing", "B PASS")), (b"B PASS", ("B FAIL", "B missing")),
                           (b"2/7", ("missing", "", "2", "0/7", "0/0", "2/0", "02/7", "2/07", "8/7", "10/9", "-2/7", "+2/7", "2/-7",
                                     "2 /7", "2/ 7", "2/7/7", "2.0/7", "2/7.0", "1e0/7", "1_0/10", "0x2/7", "\u0662/\u0667",
-                                    "\uff12/\uff17", "2\u20447", "9" * 2000 + "/" + "9" * 1999)),
+                                    "\uff12/\uff17", "2\u20447", "9" * 1700 + "/" + "9" * 1699)),
                           (b"failures 0", ("failures 1", "failures missing", "failures 00", "failures -0", "failures 0.0",
                                            "failures \u0660", "failures")),
                           (b"OVERALL PASS", ("OVERALL FAIL", "OVERALL missing", "OVERALL PASS FAIL"))):
@@ -737,6 +740,65 @@ class ScoreTest(Record):
             with self.subTest(data=data[:80]):
                 self.assertNotEqual(data, whole)
                 self.swap(data, "m6_score")
+        self.swap(whole.replace(b"2/7", b"9" * 2000 + b"/" + b"9" * 1999), "m6_score.txt_oversize")
+
+    def _closed(self, runs: dict[str, dict[str, object]], line: str) -> None:
+        """The packet and the score file the real commands write from these runs; the gate refuses them for the score."""
+        text = scorer.m6.score(runs)[1]
+        self.assertIn(line, text.split("\n"))
+        blank, files = made(score=text.encode("ascii") + b"\n")
+        self.assertIn(line, blank)  # the judge sees it as well
+        self.load(blank, files)
+        self.off("m6_score")
+
+    def test_neg_a_score_without_the_evidence_lines_closes_the_gate(self) -> None:
+        self.swap(builder.OLD_SCORE, "m6_score")
+        self.load(*made(score=builder.OLD_SCORE))  # a packet that was made from the old file
+        self.off("m6_score")
+        lines = builder.SCORE.split(b"\n")
+        for sid in range(3):
+            with self.subTest(sid="ABC"[sid]):
+                self.swap(b"\n".join(lines[:3 + sid] + lines[4 + sid:]), "m6_score")
+
+    def test_neg_scenario_c_with_one_attempt_closes_the_gate(self) -> None:
+        runs = copy.deepcopy(self.runs)
+        runs["C"].update(attempts=1, root_causes=[], check_failures=0)
+        self._closed(runs, "C EVIDENCE outcome=accepted attempts=1 failed_checks=0 root_causes=none blocked_by=none"
+                           " receipt=PASS review_sessions=1")
+        # the same line under a word that still says PASS: the line alone closes the gate
+        real = b"C EVIDENCE outcome=accepted attempts=2 failed_checks=1 root_causes=C-1 "
+        self.assertEqual(builder.SCORE.count(real), 1)
+        one = b"C EVIDENCE outcome=accepted attempts=1 failed_checks=0 root_causes=none "
+        self.swap(builder.SCORE.replace(real, one), "m6_score")
+
+    def test_neg_scenario_b_with_a_receipt_closes_the_gate(self) -> None:
+        runs = copy.deepcopy(self.runs)
+        runs["B"]["receipt"] = "PASS"
+        self._closed(runs, "B EVIDENCE outcome=blocked attempts=1 failed_checks=0 root_causes=none blocked_by=review"
+                           " receipt=PASS review_sessions=1")
+
+    def test_neg_evidence_that_contradicts_the_pass_word_closes_the_gate(self) -> None:
+        """Every scenario still says PASS and OVERALL PASS; one cell of its evidence says otherwise."""
+        good = {"A": ("accepted", "1", "0", "none", "none", "PASS", "1"),
+                "B": ("blocked", "1", "0", "none", "review", "none", "1"),
+                "C": ("accepted", "2", "1", "C-1", "none", "PASS", "1")}
+        names = ("outcome", "attempts", "failed_checks", "root_causes", "blocked_by", "receipt", "review_sessions")
+        others = (("accepted", "blocked", "missing"), ("0", "1", "2", "missing"), ("0", "1", "missing"),
+                  ("none", "A-1", "C-1", "C-1,C-1", "missing"), ("none", "review", "blocked:budget", "missing"),
+                  ("none", "PASS", "FAIL", "missing"), ("0", "2", "missing"))
+        for sid, cells in good.items():
+            for i, name in enumerate(names):
+                old = f"{sid} EVIDENCE " + " ".join(f"{n}={c}" for n, c in zip(names, cells, strict=True)) + "\n"
+                self.assertEqual(builder.SCORE.count(old.encode("ascii")), 1)
+                for other in others[i]:
+                    if other == cells[i]:
+                        continue
+                    new = old.replace(f" {name}={cells[i]}", f" {name}={other}")
+                    with self.subTest(sid=sid, name=name, other=other):
+                        self.assertNotEqual(new, old)
+                        self.swap(builder.SCORE.replace(old.encode("ascii"), new.encode("ascii")), "m6_score")
+            with self.subTest(sid=sid, line="missing"):
+                self.swap(builder.SCORE.replace(old.encode("ascii"), f"{sid} EVIDENCE missing\n".encode("ascii")), "m6_score")
 
 
 class VerdictTest(Record):

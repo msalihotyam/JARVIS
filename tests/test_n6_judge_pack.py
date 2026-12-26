@@ -34,6 +34,7 @@ gate = sys.modules["n6_group_gate"]  # the one reader of kpi.db; the pack import
 from jarvis import dora_screen  # noqa: E402
 from jarvis.n6_kpi import (KpiError, KpiRow, LimitedEvent, SliceEnd, ensure_slice_end_table,  # noqa: E402
                            record, record_limited, record_slice_end)
+from tests import test_n6_m6 as scorer  # noqa: E402
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each  # noqa: E402
 
 e8 = pack.e8
@@ -54,7 +55,17 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-SCORE = b"A PASS\nB PASS\nC PASS\naccepted_per_quota 2/7\npost_accept_failures 0\nOVERALL PASS\n"
+SCORE = (b"A PASS\nB PASS\nC PASS\n"
+         b"A EVIDENCE outcome=accepted attempts=1 failed_checks=0 root_causes=none blocked_by=none receipt=PASS"
+         b" review_sessions=1\n"
+         b"B EVIDENCE outcome=blocked attempts=1 failed_checks=0 root_causes=none blocked_by=review receipt=none"
+         b" review_sessions=1\n"
+         b"C EVIDENCE outcome=accepted attempts=2 failed_checks=1 root_causes=C-1 blocked_by=none receipt=PASS"
+         b" review_sessions=1\n"
+         b"accepted_per_quota 2/7\npost_accept_failures 0\nOVERALL PASS\n")
+OLD_SCORE = b"A PASS\nB PASS\nC PASS\naccepted_per_quota 2/7\npost_accept_failures 0\nOVERALL PASS\n"  # no evidence line
+LEFT_OUT_END = ("; row= is the time stored in the n6 row; ran=n6: the database holds a limited run of the slice,"
+                " ran=conveyor: it holds none but a KPI row of the conveyor, ran=unknown: neither")
 
 
 def _fixture(root: Path, ids: tuple[str, ...] = IDS, baseline: bool = True) -> None:
@@ -114,7 +125,13 @@ COVER = re.compile(r"; entries \d+, sha256 over the full sorted list \(x before 
 
 def _before_n6packdeny1(text: str) -> str:
     """The packet with its two lines on other slices as they read before N6PACKDENY1; nothing is withheld in it.
-    The one line of N6P3SCOPE1 is taken out first."""
+    The one line of N6P3SCOPE1 and the lines of N6PACKSHOW1 are taken out first."""
+    for form, times in ((r"^SECURITY ROWS: n6 rows read .*\n", 1), (r"^RUN SCORE: .*\n", 1),
+                        (r"^RUN SCORE `[ABC]`: .*\n", 3),
+                        (r"^\n## Token numbers: .*\nCOMPARED: 0 slices with a number in both rows, 0 differ\n", 1)):
+        text, count = re.subn(form, "", text, flags=re.M)
+        if count != times:
+            raise AssertionError(f"{count} of {form}, not {times}")
     text, count = re.subn(r"^FALSE PASS LEFT OUT: 0 n6 rows, .*\n", "", text, flags=re.M)
     if count != 1:
         raise AssertionError(f"{count} lines on the rows left out of the false PASS check, not 1")
@@ -1033,7 +1050,9 @@ class OneProvenReaderTest(unittest.TestCase):
 
     def test_a_good_database_gives_the_packet_bytes_of_038b506(self) -> None:
         # the hash was taken from commit 038b506's own scripts over this same fixture
+        # its hash is a line of that packet: the score file of that commit's fixture
         _ends(self.root, GOOD, {**GOOD, "slice_id": "N6S2", "ended_at": None, "verdict": None, "tokens": None})
+        (self.root / "build" / "n6" / "m6_score.txt").write_bytes(OLD_SCORE)
         code, said = _main(self.root)
         self.assertEqual(code, 0, said)
         old = _before_n6packdeny1(_packet(self.root).read_bytes().decode("utf-8"))
@@ -1250,6 +1269,125 @@ class InputsFolderTest(unittest.TestCase):
             self.assertEqual(pack.screen(f"KPI ROWS: sha256 {pack._hash_cell(b'%d' % i)}")[0], True, i)
 
 
+class ShownEvidenceTest(unittest.TestCase):
+    """N6PACKSHOW1: what the second judge missed on 26 Dec stands in the packet: scenario runs, security, tokens."""
+
+    CAUSE = ("both writers read the same total of the usage ledger, which only grows; the KPI row is written once,"
+             " when the lane is first judged, and is never updated, the end row holds a later reading")
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        _fixture(self.root)
+        self.db = self.root / "build" / "n6" / "kpi.db"
+        self.score = self.db.with_name("m6_score.txt")
+        self.packets = 0
+
+    def _lines(self) -> list[str]:
+        self.packets += 1  # a packet is never overwritten
+        out = _packet(self.root).with_name(f"packet{self.packets}.md")
+        code, said = _main(self.root, "--out", str(out))
+        self.assertEqual(code, 0, said)
+        return out.read_text(encoding="utf-8").split("\n")
+
+    def _said(self) -> list[str]:
+        """The run line of each scenario; each stands right under its expectation."""
+        lines = self._lines()
+        at = [i for i, line in enumerate(lines) if line.startswith("SCENARIO `")]
+        self.assertEqual(len(at), 3)
+        return [lines[i + 1] for i in at]
+
+    def _row(self, sid: str, source: str = "n6", quota: int = 1000, incidents: int = 0) -> None:
+        record(self.db, KpiRow(sid, source, True, 0, 1, quota, 60.0, incidents, AT, origin="sweep"))
+
+    def _end(self, sid: str, tokens: int | None) -> None:
+        _ends(self.root, {**GOOD, "slice_id": sid, "tokens": tokens})
+
+    def _tokens(self) -> list[str]:
+        lines = self._lines()
+        start = lines.index("## Token numbers: slice end rows against the conveyor KPI rows")
+        return lines[start + 1:lines.index("", start)]
+
+    def test_the_packet_shows_the_evidence_of_each_scenario(self) -> None:
+        results = scorer.m6.run_all(scorer.m6.load_scenarios())
+        real = scorer.m6.score(results)[1]
+        words = real.split("\n")
+        for end in ("\n", "\r\n"):
+            with self.subTest(end=end):
+                self.score.write_bytes((real + "\n").replace("\n", end).encode("ascii"))
+                self.assertEqual(self._said(), [f"RUN SCORE `{sid}`: {words[i]}; {words[i + 3]}"
+                                                for i, sid in enumerate("ABC")])
+        self.assertEqual(words[5], "C EVIDENCE outcome=accepted attempts=2 failed_checks=1 root_causes=C-1"
+                                   " blocked_by=none receipt=PASS review_sessions=1")
+        # the runner's words stay the runner's: a bad run is shown as it was
+        results["C"].update(attempts=1, root_causes=[], check_failures=0)
+        self.score.write_bytes(scorer.m6.score(results)[1].encode("ascii") + b"\n")
+        self.assertEqual(self._said()[2], "RUN SCORE `C`: C FAIL; C EVIDENCE outcome=accepted attempts=1 failed_checks=0"
+                                          " root_causes=none blocked_by=none receipt=PASS review_sessions=1")
+
+    def test_neg_a_score_of_another_form_shows_no_evidence(self) -> None:
+        for name, data in {"old": OLD_SCORE, "empty": b"", "one line end differs": SCORE.replace(b"\n", b"\r\n", 1),
+                           "text before": b"x\n" + SCORE, "text after": SCORE + b"C PASS\n",
+                           "scenario of another": SCORE.replace(b"C EVIDENCE", b"A EVIDENCE"),
+                           "a free word": SCORE.replace(b"receipt=PASS", b"receipt=GOOD", 1),
+                           "a long count": SCORE.replace(b"attempts=2", b"attempts=200"),
+                           "a leading zero": SCORE.replace(b"attempts=2", b"attempts=02"),
+                           "no ascii": SCORE.replace(b"C-1", "\u0421-1".encode())}.items():
+            with self.subTest(name):
+                self.assertNotEqual(data, SCORE)
+                self.score.write_bytes(data)
+                self.assertEqual(self._said(), [f"RUN SCORE `{sid}`: evidence missing" for sid in "ABC"])
+        self.score.unlink()
+        self.assertEqual(self._said(), [f"RUN SCORE `{sid}`: evidence missing" for sid in "ABC"])
+
+    def _security(self) -> str:
+        found, = (line for line in self._lines() if line.startswith("SECURITY ROWS: "))
+        return found
+
+    def test_the_packet_counts_every_n6_row_for_security(self) -> None:
+        self._row("N6LATER1")
+        self._row("N6LATER2", "conveyor")  # no n6 row: not counted
+        pairs = [[sid, 0] for sid in sorted((*IDS, "N6LATER1", "OTHER1"))]
+        self.assertEqual(self._security(),
+                         f"SECURITY ROWS: n6 rows read {len(pairs)}, with security_incidents above 0: 0; sha256 over the"
+                         " JSON list of the [id, value] pairs of all of them, sorted by id, withheld ids too"
+                         f" (x before every 3 digits) {pack._hash_cell(json.dumps(pairs).encode('ascii'))}")
+
+    def test_neg_one_security_incident_outside_the_set_is_seen(self) -> None:
+        self._row("N6LATER1")
+        clean = self._security()
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            changed = c.execute("UPDATE n6_kpi_row SET security_incidents = 2 WHERE slice_id = 'N6LATER1'").rowcount
+        self.assertEqual(changed, 1)
+        seen = self._security()
+        self.assertIn(", with security_incidents above 0: 1; ", seen)
+        pairs = [[sid, 2 * (sid == "N6LATER1")] for sid in sorted((*IDS, "N6LATER1", "OTHER1"))]
+        self.assertTrue(seen.endswith(" " + pack._hash_cell(json.dumps(pairs).encode("ascii"))), seen)
+        self.assertNotEqual(seen.rsplit(" ", 1)[1], clean.rsplit(" ", 1)[1])
+
+    def test_token_numbers_that_differ_are_named(self) -> None:
+        for sid, late in (("N6MORE1", 3183462), ("N6LESS1", 999), ("N6SAME1", 1000), ("N6NULL1", None)):
+            self._row(sid, "conveyor")
+            self._end(sid, late)
+        self._row("N6ALONE1")  # an n6 row is no conveyor row
+        self._end("N6ALONE1", 5)
+        self.assertEqual(self._tokens(), [
+            "COMPARED: 3 slices with a number in both rows, 2 differ",
+            "TOKENS DIFFER `N6LESS1` end_row=`999` conveyor_kpi_row=`1000` cause: cause not known",
+            f"TOKENS DIFFER `N6MORE1` end_row=`3183462` conveyor_kpi_row=`1000` cause: {self.CAUSE}"])
+
+    def test_a_token_number_the_screen_flags_is_withheld(self) -> None:
+        flagged = next(n for n in range(5321234567, 5321234667) if not pack.screen(f"end_row={n}")[0])
+        self._row("N6MORE1", "conveyor")
+        self._end("N6MORE1", flagged)
+        self._row("N6LESS1", "conveyor", flagged)
+        self._end("N6LESS1", 7)
+        self.assertEqual(self._tokens()[1:], [
+            "TOKENS DIFFER `N6LESS1` end_row=`7` conveyor_kpi_row=withheld cause: cause not known",
+            f"TOKENS DIFFER `N6MORE1` end_row=withheld conveyor_kpi_row=`1000` cause: {self.CAUSE}"])
+
+
 class DenyWordInAnIdTest(unittest.TestCase):
     """N6PACKDENY1: a name that holds a deny word is withheld and counted; the packet is still built."""
 
@@ -1308,6 +1446,39 @@ class DenyWordInAnIdTest(unittest.TestCase):
     def _hash(*entries: str) -> str:
         return f"(x before every 3 digits) {pack._hash_cell(chr(10).join(entries).encode('utf-8'))}"
 
+    def test_a_deny_word_in_a_new_line_is_withheld(self) -> None:
+        """N6PACKSHOW1: the run of a scenario, the token numbers, the words beside a row that is left out."""
+        score = self.db.with_name("m6_score.txt")
+        score.write_bytes(SCORE.replace(b"blocked_by=review", b"blocked_by=zorgword"))
+        self._row("ZORGWORD1", "conveyor")
+        _ends(self.root, {**GOOD, "slice_id": "ZORGWORD1", "tokens": 5})
+        text = self._text()
+        self.assertIn("\nRUN SCORE `B`: withheld\n", text)
+        self.assertIn("\nRUN SCORE `A`: A PASS; A EVIDENCE outcome=accepted ", text)
+        self.assertIn(f"\nTOKENS DIFFER {pack._shown('ZORGWORD1', dora_screen.load_deny())} end_row=`5`"
+                      " conveyor_kpi_row=`1000` cause: cause not known\n", text)
+
+    def test_a_withheld_row_counts_for_security(self) -> None:
+        """N6PACKSHOW1: a name that the screen withholds never hides its row, nor an incident in it."""
+        self._row("ZORGWORD1")
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE n6_kpi_row SET security_incidents = 3 WHERE slice_id = 'ZORGWORD1'")
+        pairs = [[sid, 3 * (sid == "ZORGWORD1")] for sid in sorted((*IDS, "OTHER1", "ZORGWORD1"))]
+        line = self._line("SECURITY ROWS: ")
+        self.assertIn(f": n6 rows read {len(pairs)}, with security_incidents above 0: 1; ", line)
+        self.assertTrue(line.endswith(" " + pack._hash_cell(json.dumps(pairs).encode("ascii"))), line[-80:])
+
+    def test_the_words_beside_a_row_left_out(self) -> None:
+        for sid, at in (("OLDN6", AT), ("OLDCONV", AT), ("OLDNONE", AT), ("OLDTIME", AT.replace(year=2031))):
+            record(self.db, KpiRow(sid, "n6", True, 1, 0, 0, 0.0, 0, at, origin="sweep"))
+        self._deny("2oei")  # 2031 as the screen folds digits; it stands beside an id: the id stays, its words go
+        self._limited("OLDN6", "r1")
+        self._row("OLDN6", "conveyor")  # the run of N6 itself comes first
+        self._row("OLDCONV", "conveyor")
+        cell = "(row=2026-01-01T00:00:00+00:00 origin=sweep ran="
+        self.assertIn(f"): OLDCONV {cell}conveyor) OLDN6 {cell}n6) OLDNONE {cell}unknown) OLDTIME (withheld); entries 4, ",
+                      self._line("FALSE PASS LEFT OUT: "))
+
     def test_a_slice_named_after_a_deny_word_is_withheld_and_counted(self) -> None:
         self._row("ZORGWORD1")
         self._row("ZORGWORD1", "conveyor")
@@ -1361,9 +1532,11 @@ class DenyWordInAnIdTest(unittest.TestCase):
                          "FALSE PASS LEFT OUT: 3 n6 rows, not of the set, not of M6 and not run by N6 itself since"
                          " 2026-12-23T09:30:00+03:00, passed with a later defect (only this false PASS is left out of the"
                          " Phase 3 check: a security incident in any n6 row still closes the gate):"
-                         " OLD1 OLD2; entries 3, sha256 over the full sorted list"
+                         " OLD1 (row=2026-01-01T00:00:00+00:00 origin=sweep ran=unknown)"
+                         " OLD2 (row=2026-01-01T00:00:00+00:00 origin=sweep ran=n6);"
+                         " entries 3, sha256 over the full sorted list"
                          f" {self._hash('OLD1', 'OLD2', 'ZORGWORD1')}, withheld by the deny screen: 1;"
-                         f" rows sha256 (x before every 3 digits) {pack._rows_cell(left)}")
+                         f" rows sha256 (x before every 3 digits) {pack._rows_cell(left)}{LEFT_OUT_END}")
 
     def test_a_row_whose_run_has_an_odd_stored_time_is_not_left_out(self) -> None:
         end = pack.E8_START - timedelta(seconds=1)
@@ -1380,14 +1553,16 @@ class DenyWordInAnIdTest(unittest.TestCase):
             return found
 
         numbers = itertools.count()
+        old1, old2 = (f" {sid} (row=2026-01-01T00:00:00+00:00 origin=sweep ran=n6)" for sid in ("OLD1", "OLD2"))
+        both, one = f"gate):{old1}{old2}; entries 2, ", f"gate):{old1}; entries 1, "
         line = left_out(next(numbers))
-        self.assertIn(" OLD1 OLD2; entries 2, ", line)
+        self.assertIn(both, line)
         for column in ("started_at", "ended_at"):
-            for text, listed in (("2026-12-23T09:29:59+03:00", " OLD1 OLD2; entries 2, "),
-                                 ("2026-12-23T06:29:59Z", " OLD1 OLD2; entries 2, "),
-                                 ("2026-12-23T06:29:59.000000-00:00", " OLD1 OLD2; entries 2, "),
-                                 ("2026-12-23T09:00:00+02:61", " OLD1; entries 1, "),
-                                 ("2026-12-23 09:29:59+03:00", " OLD1; entries 1, ")):
+            for text, listed in (("2026-12-23T09:29:59+03:00", both),
+                                 ("2026-12-23T06:29:59Z", both),
+                                 ("2026-12-23T06:29:59.000000-00:00", both),
+                                 ("2026-12-23T09:00:00+02:61", one),
+                                 ("2026-12-23 09:29:59+03:00", one)):
                 with self.subTest(text, column=column):
                     with contextlib.closing(sqlite3.connect(self.db)) as c, c:
                         c.execute("UPDATE n6_limited_event SET started_at = ?, ended_at = ? WHERE slice_id = 'OLD2'",

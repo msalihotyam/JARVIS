@@ -5,7 +5,8 @@ raises, and ``reason`` names the first check that failed. The packet is never pa
 from the inputs folder and compared byte for byte, and the decision is taken from the rows behind it.
 The packet carries a hash over all of those rows, so no value read here is outside what is signed.
 M6 needs its three KPI rows and also the score of the scenario runner (attempts, receipt, root cause
-and blocked by review are checked there), all six lines passing.
+and blocked by review are checked there), every line passing: the three words, the three EVIDENCE lines
+of what the runs did, the two KPIs and OVERALL. A score file from before the EVIDENCE lines is refused.
 
 Before the packet is built: python scripts/n6_m6_run.py --out build/n6/m6_score.txt
 
@@ -73,7 +74,15 @@ BLANK_DRILL = f"\n- {pack.VERDICT_LINES[2]}\n"
 DRILL_LINE = "\n- ROLLBACK DRILL passed (yes/no, by whom): yes, live, by Salih\n"
 M6_PASSED = {"A": True, "B": False, "C": True}  # scenarios.json: B is blocked, an accept of it is a false PASS
 # The whole score file as its text-mode writer leaves it: \r\n on Windows, \n elsewhere, never both.
-M6_SCORE = re.compile(rb"A PASS(\r?\n)B PASS\1C PASS\1accepted_per_quota ([1-9][0-9]*)/([1-9][0-9]*)\1"
+# The evidence lines are the ones the pinned scenarios leave when judge() says PASS, and no others.
+M6_SCORE = re.compile(rb"A PASS(\r?\n)B PASS\1C PASS\1"
+                      rb"A EVIDENCE outcome=accepted attempts=1 failed_checks=0 root_causes=none blocked_by=none"
+                      rb" receipt=PASS review_sessions=1\1"
+                      rb"B EVIDENCE outcome=blocked attempts=1 failed_checks=0 root_causes=none blocked_by=review"
+                      rb" receipt=none review_sessions=1\1"
+                      rb"C EVIDENCE outcome=accepted attempts=2 failed_checks=1 root_causes=C-1 blocked_by=none"
+                      rb" receipt=PASS review_sessions=1\1"
+                      rb"accepted_per_quota ([1-9][0-9]*)/([1-9][0-9]*)\1"
                       rb"post_accept_failures 0\1OVERALL PASS\1")
 PROVIDERS = {"orchestrator": "anthropic", "chatgpt": "openai", "codex": "openai"}
 VERDICT_KEYS = frozenset({"packet_sha256", "judge", "verdict", "m6_false_pass", "m9_false_pass"})

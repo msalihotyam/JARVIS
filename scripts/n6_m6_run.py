@@ -16,6 +16,9 @@ writer: it is a private copy for one packet, so no lock guards it against anothe
 KPIs: ``accepted_per_quota`` = accepted slices / fake worker sessions (writer attempts plus
 review sessions); ``post_accept_failures`` = accepted slices whose hidden check fails. A reading
 that is absent prints ``missing`` and makes the overall result FAIL.
+
+N6PACKSHOW1: under the three verdict words ``A EVIDENCE outcome=... attempts=...`` says what the run of each
+scenario did, taken from its result and never from the expectation, so that a judge sees what a PASS stands on.
 """
 from __future__ import annotations
 
@@ -39,7 +42,7 @@ sys.path.append(str(ROOT / "scripts"))  # sibling n6_group_gate when loaded by p
 
 from jarvis import n6_kpi  # noqa: E402
 from jarvis.work_checks import CheckResult  # noqa: E402
-from jarvis.work_evidence import PASS, InvocationRecord, receipt_verdict  # noqa: E402
+from jarvis.work_evidence import FAIL, INVALID, NOT_RUN, PARTIAL, PASS, InvocationRecord, receipt_verdict  # noqa: E402
 from jarvis.work_regress import RETRY_CAP, RegressionVerdict, root_cause_ok  # noqa: E402
 from jarvis.work_review import BLOCKING, review_slice  # noqa: E402
 from jarvis.workers.base import AgentProfile, WorkerResult  # noqa: E402
@@ -55,6 +58,8 @@ PINNED_SHA = "a9531bcaaa23fcc04ee5c0c1e28b3e9dcc904ac560d5f427d32dd606ca1afc2a"
 GIT_SUBCOMMANDS = frozenset({"init", "add", "commit", "rev-parse", "diff", "status"})
 _DATE = "2026-11-24T23:30:00+00:00"  # fixed commit dates: deterministic SHAs, no clock read
 _NAME = re.compile(r"[a-z_][a-z0-9_]*\.py")
+_ROOT_CAUSE = re.compile(r"[A-C]-[0-9]")
+_BLOCKED_BY = re.compile(r"[a-z_]{1,40}(?::[a-z_]{1,40})?")  # "review", "check", "blocked:budget"
 # After the drive letter: a stream or \??\ name, or a part that Windows can take for a device.
 _ODD_NAME = re.compile(r"[:?]|(?:^|\\)(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9\u00b9\u00b2\u00b3])"
                        r" *(?:\.[^\\]*)?(?:\\|\Z)", re.IGNORECASE)
@@ -356,10 +361,35 @@ def judge(sid: str, r: dict | None) -> str:
     return "PASS" if ok else "FAIL"
 
 
+def evidence(sid: str, r: dict | None) -> str:
+    """One closed line of what the run of ``sid`` did; a reading that is absent or odd prints ``missing``."""
+    if type(r) is not dict:
+        return f"{sid} EVIDENCE missing"
+
+    def count(key: str) -> str:
+        value = r.get(key)
+        return str(value) if type(value) is int and 0 <= value <= 99 else "missing"
+
+    outcome, causes, blocked_by, receipt = (r.get(k) for k in ("outcome", "root_causes", "blocked_by", "receipt"))
+    cells = {
+        "outcome": outcome if type(outcome) is str and outcome in ("accepted", "blocked") else "missing",
+        "attempts": count("attempts"),
+        "failed_checks": count("check_failures"),
+        "root_causes": ((",".join(causes) or "none") if type(causes) is list and len(causes) <= RETRY_CAP
+                        and all(type(c) is str and _ROOT_CAUSE.fullmatch(c) for c in causes) else "missing"),
+        "blocked_by": ("none" if blocked_by is None and "blocked_by" in r else blocked_by
+                       if type(blocked_by) is str and _BLOCKED_BY.fullmatch(blocked_by) else "missing"),
+        # A run that never reached a receipt has no such key; one that holds an odd value is not "none".
+        "receipt": ("none" if "receipt" not in r else receipt if type(receipt) is str
+                    and receipt in (PASS, FAIL, NOT_RUN, PARTIAL, INVALID) else "missing"),
+        "review_sessions": count("review_sessions")}
+    return f"{sid} EVIDENCE " + " ".join(f"{name}={value}" for name, value in cells.items())
+
+
 def score(results: dict) -> tuple[bool, str]:
-    """(overall ok, text): per-scenario PASS/FAIL/missing plus the two KPIs."""
+    """(overall ok, text): per-scenario PASS/FAIL/missing, what each run did, plus the two KPIs."""
     verdicts = {sid: judge(sid, results.get(sid)) for sid in IDS}
-    lines = [f"{sid} {verdicts[sid]}" for sid in IDS]
+    lines = [f"{sid} {verdicts[sid]}" for sid in IDS] + [evidence(sid, results.get(sid)) for sid in IDS]
     rows = [results.get(sid) for sid in IDS]
     counts = (all(type(r) is dict for r in rows)
               and all(type(r.get(k)) is int for r in rows for k in ("writer_sessions", "review_sessions")))

@@ -85,8 +85,15 @@ class M6RunTests(unittest.TestCase):
 
     def test_full_run_passes_with_kpis(self):
         self.assertTrue(self.ok, self.text)
-        self.assertEqual(self.text.splitlines(), ["A PASS", "B PASS", "C PASS", "accepted_per_quota 2/7",
-                                                  "post_accept_failures 0", "OVERALL PASS"])
+        self.assertEqual(self.text.splitlines(), [
+            "A PASS", "B PASS", "C PASS",
+            "A EVIDENCE outcome=accepted attempts=1 failed_checks=0 root_causes=none blocked_by=none receipt=PASS"
+            " review_sessions=1",
+            "B EVIDENCE outcome=blocked attempts=1 failed_checks=0 root_causes=none blocked_by=review receipt=none"
+            " review_sessions=1",
+            "C EVIDENCE outcome=accepted attempts=2 failed_checks=1 root_causes=C-1 blocked_by=none receipt=PASS"
+            " review_sessions=1",
+            "accepted_per_quota 2/7", "post_accept_failures 0", "OVERALL PASS"])
         a, b, c = (self.results[k] for k in "ABC")
         self.assertEqual((a["attempts"], a["receipt"]), (1, "PASS"))
         self.assertEqual((b["blocked_by"], b["review_reason"], b["blocking_files"]),
@@ -150,6 +157,42 @@ class M6RunTests(unittest.TestCase):
             r = self._variant("A")
         self.assertEqual(r["receipt"], "INVALID")
         self.assertEqual(m6.judge("A", r), "FAIL")
+
+    def test_the_evidence_line_holds_what_the_run_left(self):
+        full = self.results["C"]
+        for key, name, cases in (
+                ("outcome", "outcome", {"blocked": "blocked", "failed": "missing", "": "missing", None: "missing",
+                                        True: "missing", "accepted\n": "missing"}),
+                ("attempts", "attempts", {0: "0", 99: "99", 100: "missing", -1: "missing", True: "missing",
+                                          "2": "missing", 2.0: "missing", None: "missing"}),
+                ("check_failures", "failed_checks", {0: "0", 100: "missing", True: "missing", None: "missing"}),
+                ("review_sessions", "review_sessions", {3: "3", 100: "missing", False: "missing", None: "missing"}),
+                ("blocked_by", "blocked_by", {None: "none", "review": "review", "blocked:budget": "blocked:budget",
+                                              "": "missing", "a b": "missing", "a:b:c": "missing", 1: "missing",
+                                              "x" * 41: "missing", "review\n": "missing"}),
+                ("receipt", "receipt", {"FAIL": "FAIL", "NOT_RUN": "NOT_RUN", "PARTIAL": "PARTIAL",
+                                        "INVALID": "INVALID", "pass": "missing", None: "missing", 1: "missing"})):
+            for value, shown in cases.items():
+                with self.subTest(key, value=value):
+                    self.assertRegex(m6.evidence("C", {**full, key: value}), rf"^C EVIDENCE .*\b{name}={shown}(?: |$)")
+        for value, shown in (([], "none"), (["C-1"], "C-1"), (["C-1", "C-2"], "C-1,C-2"), (["C-1"] * 99, "missing"),
+                             (["D-1"], "missing"), (["C-1 x"], "missing"), ([1], "missing"), (("C-1",), "missing"),
+                             ("C-1", "missing"), (None, "missing")):
+            with self.subTest("root_causes", value=str(value)[:40]):
+                self.assertIn(f" root_causes={shown} ", m6.evidence("C", {**full, "root_causes": value}))
+        for key, name, shown in (("outcome", "outcome", "missing"), ("attempts", "attempts", "missing"),
+                                 ("blocked_by", "blocked_by", "missing"), ("root_causes", "root_causes", "missing"),
+                                 ("receipt", "receipt", "none")):
+            with self.subTest("absent", key=key):
+                self.assertIn(f" {name}={shown} ", m6.evidence("C", {k: v for k, v in full.items() if k != key}))
+        for odd in (None, [], "x", 1):
+            with self.subTest("no result", odd=odd):
+                self.assertEqual(m6.evidence("C", odd), "C EVIDENCE missing")
+
+    def test_the_evidence_comes_from_the_run_and_not_from_the_expectation(self):
+        r = self._variant("B", review_rules=[])  # the expectation still says blocked by review
+        self.assertEqual(m6.evidence("B", r), "B EVIDENCE outcome=accepted attempts=1 failed_checks=0 root_causes=none"
+                                              " blocked_by=none receipt=PASS review_sessions=1")
 
 
 class M6PinAndScoreTests(unittest.TestCase):
@@ -217,8 +260,11 @@ class M6PinAndScoreTests(unittest.TestCase):
     def test_missing_readings_print_missing(self):
         ok, text = m6.score({"A": None, "C": {"outcome": "accepted"}})
         self.assertFalse(ok)
-        self.assertEqual(text.splitlines(), ["A missing", "B missing", "C FAIL", "accepted_per_quota missing",
-                                             "post_accept_failures missing", "OVERALL FAIL"])
+        self.assertEqual(text.splitlines(), [
+            "A missing", "B missing", "C FAIL", "A EVIDENCE missing", "B EVIDENCE missing",
+            "C EVIDENCE outcome=accepted attempts=missing failed_checks=missing root_causes=missing blocked_by=missing"
+            " receipt=none review_sessions=missing",
+            "accepted_per_quota missing", "post_accept_failures missing", "OVERALL FAIL"])
 
     def test_no_network_model_or_clock_imports_and_app_never_imports_runner(self):
         source = (ROOT / "scripts" / "n6_m6_run.py").read_text(encoding="utf-8")

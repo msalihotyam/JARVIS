@@ -39,6 +39,10 @@ N6P3SCOPE1: the Phase 3 gate looks for a false PASS only in the rows of the set,
 itself since E8_START. The FALSE PASS LEFT OUT line shows every row whose false PASS this rule leaves out; a security
 incident in any n6 row, also in one of these, still closes the gate. A run whose stored start or end is not in the
 one form its writer makes counts as N6's own whatever time Python reads in it, so such a row is never left out.
+
+N6PACKSHOW1: the packet shows what its short words stand on. RUN SCORE repeats, under each scenario, the lines of
+m6_score.txt on it; SECURITY ROWS counts every n6 row that was read; the token section names the slices whose end row
+and conveyor KPI row differ; each id of FALSE PASS LEFT OUT carries the time and the runner its rows give.
 """
 
 from __future__ import annotations
@@ -268,9 +272,10 @@ def _shown(value: object, deny: Deny) -> str:
     return _v(text)
 
 
-def _listed(entries: list[str], deny: Deny) -> str:
-    """The entries that pass the screen alone, then the count and one hash that cover every entry."""
-    kept = [entry for entry in entries if not _withheld(entry, deny)]
+def _listed(entries: list[str], deny: Deny, beside: dict[str, str] | None = None) -> str:
+    """The entries that pass the screen alone, then the count and one hash that cover every entry.
+    ``beside`` holds the words printed after an entry; the count and the hash are over the entries only."""
+    kept = [entry + (beside or {}).get(entry, "") for entry in entries if not _withheld(entry, deny)]
     digest = _hash_cell("\n".join(sorted(entries)).encode("utf-8"))
     return (f"{' '.join(kept) or 'none'}; entries {len(entries)}, sha256 over the full sorted list"
             f" (x before every 3 digits) {digest}, withheld by the deny screen: {len(entries) - len(kept)}")
@@ -337,12 +342,17 @@ def _m6_cell(field: str, value: object) -> str:
     return f"{field}=unknown"
 
 
-def _m6(scenarios: list[dict[str, str]], by: dict[tuple[str, str], KpiRow]) -> list[str]:
+def _m6(scenarios: list[dict[str, str]], by: dict[tuple[str, str], KpiRow], ran: dict[str, str],
+        deny: Deny) -> list[str]:
     lines = ["", f"## M6 scenarios (pinned sha256 {M6_PINNED_SHA}; observed cells only, no verdict)",
-             "KPI rows match by slice_id = scenario id; a scenario with no row reads unknown."]
+             "KPI rows match by slice_id = scenario id; a scenario with no row reads unknown.",
+             f"RUN SCORE: the lines of {SCORE_NAME} on the scenario, as the scenario runner wrote them: its own word,"
+             " then what the run did; no verdict of this packet."]
     for s in scenarios:
         sid = s["id"]
         lines.append(f"SCENARIO {_v(sid)} title={_v(s['title'])} expect={_v(s['expect'])}")
+        said = ran.get(sid, "evidence missing")
+        lines.append(f"RUN SCORE {_v(sid)}: {'withheld' if _withheld(said, deny) else said}")
         found = [(src, by[(sid, src)]) for src in SOURCES if (sid, src) in by]
         lines += [f"  {src}: " + " ".join(_m6_cell(f, getattr(row, f)) for f in (*M6_CELLS, "origin"))
                   for src, row in found] or ["  observed: unknown (no KPI row)"]
@@ -355,22 +365,69 @@ def _hash_cell(data: bytes) -> str:
     return "".join("x" + digest[i:i + 3] for i in range(0, 64, 3))
 
 
-def _score_cell(path: Path, root: Path) -> str:
+_COUNT = r"(?:missing|0|[1-9][0-9]?)"
+_WORD = "(?:PASS|FAIL|missing)"
+# The whole file as scripts/n6_m6_run.py writes it, with one line end throughout: nothing of another text is shown.
+_SCORE_FORM = re.compile((
+    "".join(f"(?P<{sid}>{sid} {_WORD})" + (r"(?P<end>\r?\n)" if sid == "A" else "(?P=end)") for sid in "ABC")
+    + "".join(
+        f"(?P<{sid}_ran>{sid} EVIDENCE (?:missing|outcome=(?:accepted|blocked|missing) attempts={_COUNT}"
+        f" failed_checks={_COUNT} root_causes=(?:none|missing|[A-C]-[0-9](?:,[A-C]-[0-9])*)"
+        r" blocked_by=[a-z_]{1,40}(?::[a-z_]{1,40})? receipt=(?:none|missing|PASS|FAIL|NOT_RUN|PARTIAL|INVALID)"
+        f" review_sessions={_COUNT}))(?P=end)" for sid in "ABC")
+    + "accepted_per_quota (?:missing|[0-9]+/[0-9]+)(?P=end)post_accept_failures (?:missing|[0-9]+)(?P=end)"
+    "(?:B accepted: false PASS(?P=end))?OVERALL (?:PASS|FAIL)(?P=end)").encode("ascii"))
+
+
+def _score_cells(path: Path, root: Path) -> tuple[str, dict[str, str]]:
+    """The hash cell of the score file and, by scenario, its lines on that scenario; none when it has another form."""
     cap = INPUT_CAPS[SCORE_NAME]
     try:
         with _not_operator(path, root).open("rb") as handle:
             raw = handle.read(cap + 1)
     except FileNotFoundError:
-        return MISSING
+        return MISSING, {}
     if len(raw) > cap:
         raise PackError(f"refused: {SCORE_NAME} is larger than {cap} bytes")
-    return _hash_cell(raw)
+    form = _SCORE_FORM.fullmatch(raw)
+    said = {} if form is None else {sid: f"{form[sid].decode('ascii')}; {form[sid + '_ran'].decode('ascii')}"
+                                    for sid in "ABC"}
+    return _hash_cell(raw), said
 
 
 def _rows_cell(by: dict[tuple[str, str], KpiRow]) -> str:
     """One hash over every loaded value of every row, those outside the set too."""
     dump = [asdict(row) for _, row in sorted(by.items())]
     return _hash_cell(json.dumps(dump, default=datetime.isoformat).encode("ascii"))
+
+
+def _security(rows: Iterable[KpiRow]) -> str:
+    """What a zero of security incidents stands on: every n6 row read, a withheld one too."""
+    pairs = sorted((row.slice_id, row.security_incidents) for row in rows if row.source == "n6")
+    return (f"SECURITY ROWS: n6 rows read {len(pairs)}, with security_incidents above 0:"
+            f" {sum(value > 0 for _, value in pairs)}; sha256 over the JSON list of the [id, value] pairs of all of"
+            f" them, sorted by id, withheld ids too (x before every 3 digits)"
+            f" {_hash_cell(json.dumps(pairs).encode('ascii'))}")
+
+
+def _tokens(ends: Iterable[SliceEnd], by: dict[tuple[str, str], KpiRow], deny: Deny) -> list[str]:
+    """One line per slice whose end row and conveyor KPI row hold different token numbers; no row is corrected."""
+    compared, lines = 0, list[str]()
+    for end in ends:
+        row, late = by.get((end.slice_id, "conveyor")), end.tokens
+        if row is None or type(late) is not int:  # a NULL is no number, and no 0
+            continue
+        compared += 1
+        if late == row.quota_tokens:
+            continue
+        cells = [f"{name}={_v(number)}" for name, number in (("end_row", late), ("conveyor_kpi_row", row.quota_tokens))]
+        shown = " ".join(cell if screen(cell, deny)[0] else cell.split("=")[0] + "=withheld" for cell in cells)
+        cause = ("both writers read the same total of the usage ledger, which only grows; the KPI row is written once,"
+                 " when the lane is first judged, and is never updated, the end row holds a later reading"
+                 if late > row.quota_tokens else "cause not known")
+        lines.append(f"TOKENS DIFFER {_shown(end.slice_id, deny)} {shown} cause: {cause}")
+    return ["", "## Token numbers: slice end rows against the conveyor KPI rows",
+            f"COMPARED: {compared} slices with a number in both rows, {len(lines)} differ", *lines]
 
 
 @dataclass(frozen=True)
@@ -406,14 +463,24 @@ def judged(slice_ids: Iterable[str], m6_ids: Iterable[str], limited: Iterable[Li
     return {*slice_ids, *m6_ids, *_counted(limited, start), *_odd_times(times)}
 
 
-def _left_out(by: dict[tuple[str, str], KpiRow], inside: set[str], deny: Deny) -> str:
+def _ran(row: KpiRow, by: dict[tuple[str, str], KpiRow], n6_ran: set[str], deny: Deny) -> str:
+    """The time and the origin of one n6 row and who ran the slice, as far as the rows say it."""
+    who = ("n6" if row.slice_id in n6_ran else "conveyor" if (row.slice_id, "conveyor") in by else "unknown")
+    said = f" (row={row.recorded_at.isoformat(timespec='seconds')} origin={row.origin} ran={who})"
+    return said if screen(row.slice_id + said, deny)[0] else " (withheld)"
+
+
+def _left_out(by: dict[tuple[str, str], KpiRow], inside: set[str], n6_ran: set[str], deny: Deny) -> str:
     """The n6 rows whose false PASS does not close the gate: how many, their ids, one hash over their values.
     N6P3SCOPE1FIX: a security incident in such a row does close it, so the line may not call the row harmless."""
     rows = {key: row for key, row in by.items() if key[1] == "n6" and key[0] not in inside and false_pass(row)}
+    beside = {row.slice_id: _ran(row, by, n6_ran, deny) for row in rows.values()}
     return (f"FALSE PASS LEFT OUT: {len(rows)} n6 rows, not of the set, not of M6 and not run by N6 itself since"
             f" {E8_START.isoformat()}, passed with a later defect (only this false PASS is left out of the"
             " Phase 3 check: a security incident in any n6 row still closes the gate):"
-            f" {_listed([key[0] for key in rows], deny)}; rows sha256 (x before every 3 digits) {_rows_cell(rows)}")
+            f" {_listed([key[0] for key in rows], deny, beside)}; rows sha256 (x before every 3 digits)"
+            f" {_rows_cell(rows)}; row= is the time stored in the n6 row; ran=n6: the database holds a limited run of"
+            " the slice, ran=conveyor: it holds none but a KPI row of the conveyor, ran=unknown: neither")
 
 
 def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path,
@@ -451,7 +518,7 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
     if listed:
         raise PackError("refused: the E8 report no longer has the two lines that list other slices")
     by = {(r.slice_id, r.source): r for r in rows}
-    score = _score_cell(m6_score or root / "build" / "n6" / SCORE_NAME, root)
+    score, ran = _score_cells(m6_score or root / "build" / "n6" / SCORE_NAME, root)
     runs: dict[str, list[LimitedEvent]] = {}
     for event in limited:
         runs.setdefault(event.slice_id, []).append(event)
@@ -466,7 +533,8 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
              f"BASELINE: {_v(baseline.name)} sha256 {base_sha}",
              f"M6 SCORE: {SCORE_NAME} sha256 (x before every 3 digits) {score}",
              f"KPI ROWS: every loaded value of every row, sha256 (x before every 3 digits) {_rows_cell(by)}",
-             _left_out(by, judged(slice_ids, [s["id"] for s in m6], limited, times, E8_START), deny), "",
+             _security(rows),
+             _left_out(by, judged(slice_ids, [s["id"] for s in m6], limited, times, E8_START), set(ids), deny), "",
              "## Per-case inputs and observed verdicts"]
     if not slice_ids:
         lines.append("none: the pinned set lists no slice")
@@ -484,7 +552,8 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
                              f" {_shown(event.verdict, deny)} but the n6 KPI row says passed={'yes' if n6_row.passed else 'no'}")
     # An absent and an empty n6_slice_end table both read () from n6_kpi.slice_ends: "veri yok".
     lines += ["", "## Per-slice end rows (n6_slice_end)"] + ([_end(e, deny) for e in ends] or ["veri yok"])
-    lines += _m6(m6, by)
+    lines += _tokens(ends, by, deny)
+    lines += _m6(m6, by, ran, deny)
     lines += ["", "## E8 report (output of scripts/n6_e8_report.py, verbatim)",
               f"E8 EXIT CODE: {code} (0 ADVANCE, 1 DO-NOT-ADVANCE, as that report computes it)", ""]
     lines += [f"    {line}" for line in e8_lines]
