@@ -1,0 +1,8 @@
+{"version": 1, "classes": {
+  "tests.test_first_use_ppt.ContentTest": 0.2,
+  "tests.test_first_use_ppt.GoodWayTest": 0.2,
+  "tests.test_first_use_ppt.LayoutsTest": 0.1,
+  "tests.test_first_use_ppt.ProgramsTest": 0.2,
+  "tests.test_first_use_ppt.SeveralEditsTest": 0.2,
+  "tests.test_first_use_ppt.StopsTest": 0.2
+}}
