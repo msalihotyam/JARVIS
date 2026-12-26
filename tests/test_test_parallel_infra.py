@@ -149,6 +149,12 @@ class StaleRecordTests(unittest.TestCase):
 
 
 class UiQueueTests(Temp):
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(tp, "is_train", lambda folder: False)  # TRAINPOOL1: also when a train runs this file
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def lock(self, lane):
         with mock.patch.dict(os.environ, {"CONV_LANE": lane}):
             lock = tp.UiLock(self.dir, "test")
@@ -341,9 +347,12 @@ class PoolShareTests(Temp):
     def setUp(self):
         super().setUp()
         self.me = str(os.getpid())
-        patch = mock.patch.object(tp, "pid_alive", lambda pid: pid == os.getpid() or pid >= self.OTHER)
-        patch.start()
-        self.addCleanup(patch.stop)
+        # TRAINPOOL1: the share alone; the train's reserve has its own tests (test_test_parallel.TrainPoolTests)
+        for name, value in (("pid_alive", lambda pid: pid == os.getpid() or pid >= self.OTHER),
+                            ("is_train", lambda folder: False), ("RESERVE", 0)):
+            patch = mock.patch.object(tp, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def others(self, *tokens):
         (self.dir / "pool.json").write_text(json.dumps({str(self.OTHER + i): t for i, t in enumerate(tokens)}), encoding="utf-8")

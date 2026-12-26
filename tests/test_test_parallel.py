@@ -765,5 +765,164 @@ class CiPinsTest(unittest.TestCase):
                                  ["cache: pip", self.INSTALL, line])
 
 
+class TrainPoolTests(unittest.TestCase):
+    """TRAINPOOL1: a train run may take the last RESERVE tokens and stands first in the pool line and the UI line.
+    Another run is an object in this process with another pid; every poll is one call in a fixed order (no clock)."""
+
+    OTHER = 999991
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="jarvis-trainpool-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.made = 0
+        self.patch("pid_alive", lambda pid: pid == os.getpid() or pid >= self.OTHER)
+        self.patch("_say", lambda *args: None)
+
+    def patch(self, name, value):
+        patch = mock.patch.object(tp, name, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def folder(self, name, git="file"):
+        """A checkout: a linked worktree (.git is a file), a main checkout (a directory) or no checkout."""
+        path = Path(tempfile.mkdtemp(dir=self.dir)) / name
+        path.mkdir()
+        if git == "file":
+            (path / ".git").write_text("gitdir: x", encoding="utf-8")
+        elif git == "dir":
+            (path / ".git").mkdir()
+        return path
+
+    def pool(self, name, budget=16):
+        with mock.patch.object(tp, "ROOT", self.folder(name)):
+            pool = tp.TestPool(self.dir, budget)
+        self.made += 1
+        pool.key = str(self.OTHER + self.made)
+        pool.entry.update(pid=self.OTHER + self.made, created=None)
+        return pool
+
+    def poll(self, pool, want=16):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return pool.try_acquire(want)
+
+    def others(self, *tokens):
+        held = {str(self.OTHER + 100 + i): t for i, t in enumerate(tokens)}
+        (self.dir / "pool.json").write_text(json.dumps(held), encoding="utf-8")
+        return held
+
+    def line(self, name="pool-queue.json"):
+        return [e["id"] for e in json.loads((self.dir / name).read_text(encoding="utf-8"))]
+
+    def ui(self, name, lane="FOO"):
+        with mock.patch.object(tp, "ROOT", self.folder(name)), mock.patch.dict(os.environ, {"CONV_LANE": lane}):
+            return tp.UiLock(self.dir, "test")
+
+    def test_neg_another_run_never_takes_the_reserve(self):
+        self.assertEqual(tp.RESERVE, 6)
+        for budget, tokens, want, got in ((16, (), 16, 10), (16, (4,), 16, 6), (16, (9,), 16, 1), (16, (10,), 16, 0),
+                                          (16, (5, 5), 1, 0), (16, (12,), 16, 0), (10, (), 10, 4), (10, (4,), 10, 0),
+                                          (16, (), 3, 3)):
+            with self.subTest(budget=budget, held=tokens, want=want):
+                self.others(*tokens)
+                self.assertEqual(self.pool("trainpool1", budget)._take(want), got)
+
+    def test_neg_a_folder_that_only_contains_the_word_is_no_train(self):
+        for name in ("clrev-int-train829", "xint-train829", "trainpool1", "train829", "inttrain829", "int-trai", "int-829"):
+            with self.subTest(name):
+                self.assertFalse(tp.is_train(self.folder(name)))
+        self.assertFalse(tp.is_train(self.folder("int-train829") / "scripts"))
+        for name in ("int-train829", "INT-TRAIN829", "Int-Train829"):
+            with self.subTest(name):
+                self.assertTrue(tp.is_train(self.folder(name)))
+
+    def test_neg_a_train_name_without_a_worktree_is_no_train(self):
+        for git in ("dir", "none"):
+            with self.subTest(git):
+                self.assertFalse(tp.is_train(self.folder("int-train829", git)))
+
+    def test_neg_no_environment_variable_makes_a_train(self):
+        names = {"CONV_LANE": "INT-TRAIN829"}
+        with mock.patch.dict(os.environ, names):
+            self.assertEqual(self.pool("trainpool1")._take(16), 10)
+        self.assertEqual(self.ui("trainpool1", "INT-TRAIN829").entry["prio"], 0)
+
+    def test_neg_a_small_budget_still_gives_one_token(self):
+        for budget in range(1, 8):
+            with self.subTest(budget):
+                self.others()
+                self.assertEqual(self.pool("trainpool1", budget)._take(8), 1)
+                self.others(1)
+                self.assertEqual(self.pool("trainpool1", budget)._take(8), 0)
+
+    def test_neg_a_held_ui_lock_is_not_taken_away(self):
+        holder, train = self.ui("trainpool1"), self.ui("int-train829")
+        self.assertTrue(holder.try_acquire())
+        before = (self.dir / "ui.json").read_text(encoding="utf-8")
+        self.assertFalse(train.try_acquire())
+        self.assertEqual((self.dir / "ui.json").read_text(encoding="utf-8"), before)
+        holder.release()
+        self.assertTrue(train.try_acquire())
+
+    def test_a_train_takes_the_reserve(self):
+        for tokens, want, got in (((), 16, 16), ((), 10, 10), ((10,), 16, 6), ((5, 5), 4, 4), ((2, 2, 2), 16, 10),
+                                  ((15,), 16, 1), ((16,), 16, 0)):
+            with self.subTest(held=tokens, want=want):
+                held = self.others(*tokens)
+                train = self.pool("int-train829")
+                self.assertEqual(train._take(want), got)
+                after = json.loads((self.dir / "pool.json").read_text(encoding="utf-8"))
+                self.assertEqual(after, {**held, train.key: got} if got else held)  # nobody lost a token
+
+    def test_a_waiting_train_is_first_in_line(self):
+        self.others(16)
+        first, second, train = self.pool("a"), self.pool("b"), self.pool("int-train829")
+        for run in (first, second, train):
+            self.assertEqual(self.poll(run), 0)
+        self.assertEqual(self.line(), [run.entry["id"] for run in (train, first, second)])
+        self.others(8)
+        self.assertEqual(self.poll(first), 0)  # tokens are free, but the train is next
+        self.assertEqual(self.poll(train), 8)
+        self.assertEqual(self.line(), [first.entry["id"], second.entry["id"]])
+
+        holder, integration, ui_train = self.ui("a"), self.ui("b", "INT9"), self.ui("INT-TRAIN829")
+        self.assertTrue(holder.try_acquire())
+        self.assertFalse(integration.try_acquire())
+        self.assertFalse(ui_train.try_acquire())
+        holder.release()
+        self.assertFalse(integration.try_acquire())
+        self.assertTrue(ui_train.try_acquire())
+        ui_train.release()
+        self.assertTrue(integration.try_acquire())
+
+    def test_two_trains_keep_their_order(self):
+        self.others(16)
+        plain, one, two = self.pool("a"), self.pool("int-train829"), self.pool("int-train830")
+        for run in (plain, one, two, two, one):
+            self.assertEqual(self.poll(run), 0)
+        self.assertEqual(self.line(), [run.entry["id"] for run in (one, two, plain)])
+
+        holder, ui_one, ui_two = self.ui("a"), self.ui("int-train829"), self.ui("int-train830")
+        self.assertTrue(holder.try_acquire())
+        for lock in (ui_one, ui_two):
+            self.assertFalse(lock.try_acquire())
+        holder.release()
+        self.assertFalse(ui_two.try_acquire())
+        self.assertTrue(ui_one.try_acquire())
+
+    def test_an_old_line_without_the_mark_is_read_as_before(self):
+        self.others(16)
+        pid = self.OTHER + 50
+        old = [{"id": "old", "pid": pid, "created": None}]
+        odd = [{"id": f"odd{i}", "pid": pid, "created": None, "train": v} for i, v in enumerate((None, 1, "yes", [], {}))]
+        text = json.dumps([*old, *odd, 5, {"train": True}])
+        (self.dir / "pool-queue.json").write_text(text, encoding="utf-8")
+        plain, train = self.pool("a"), self.pool("int-train829")
+        waiting = [e["id"] for e in old + odd]
+        self.assertEqual(self.poll(plain), 0)
+        self.assertEqual(self.line(), [*waiting, plain.entry["id"]])
+        self.assertEqual(self.poll(train), 0)
+        self.assertEqual(self.line(), [train.entry["id"], *waiting, plain.entry["id"]])
+
+
 if __name__ == "__main__":
     unittest.main()

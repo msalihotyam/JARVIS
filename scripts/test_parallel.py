@@ -53,6 +53,9 @@ The serial run stays the reference when a result is disputed.
   runs), so one big run cannot starve the others), gives a token back as each of its
   workers runs out of units (the last one at its end), and the tokens of a pid that is gone are reclaimed.
   No pool under CI.
+* TRAINPOOL1: a train run (``is_train``: its folder is an ``int-train*`` git worktree) stands first in the pool
+  line and in the UI lock line and may take every free token; the other runs leave the last ``RESERVE`` tokens
+  of the budget alone. Nothing is taken away from a run that holds it.
 * TESTSPEED1: when memory or the pool cuts the process count, UI processes are
   filled first (up to the UI default, one plain worker kept when there is room),
   since a UI process also takes the plain units and only it may take UI units;
@@ -759,6 +762,13 @@ def _cas(path: Path, change):
 WORKER_MEM_GB = 1.0
 #: CONVAUTO goal D: worker processes all runs on this machine hold at once (pace.json test_pool_tokens).
 POOL_TOKENS = 10
+#: TRAINPOOL1: the last tokens of the budget, which only a train run may take.
+RESERVE = 6
+
+
+def is_train(folder: Path) -> bool:
+    """TRAINPOOL1: is ``folder`` an integration train's checkout, a git worktree (``.git`` is a file) named int-train*?"""
+    return folder.name.lower().startswith("int-train") and (folder / ".git").is_file()
 
 
 def free_mem_gb() -> float | None:
@@ -811,7 +821,8 @@ def pool_budget(folder: Path) -> int:
 
 class TestPool:
     """CONVAUTO goal D: the machine-wide budget of test worker processes, ``build/locks/pool.json`` = {pid: tokens}.
-    TESTLOCKFIX: waiters line up FIFO in ``pool-queue.json``; only the head of the line may take tokens."""
+    TESTLOCKFIX: waiters line up FIFO in ``pool-queue.json``; only the head of the line may take tokens.
+    TRAINPOOL1: trains stand before the others in it, and only they take the last RESERVE tokens."""
 
     poll = 2.0
     notice = 30.0
@@ -819,7 +830,9 @@ class TestPool:
     def __init__(self, folder: Path, budget: int):
         self.path, self.budget, self.key, self.held = folder / "pool.json", budget, str(os.getpid()), 0
         self.queue, self.told = folder / "pool-queue.json", None
-        self.entry = {"id": f"{os.getpid()}-{id(self)}", "pid": os.getpid(), "created": _created(os.getpid())}
+        self.train = is_train(ROOT)
+        self.entry = {"id": f"{os.getpid()}-{id(self)}", "pid": os.getpid(), "created": _created(os.getpid()),
+                      "train": self.train}
 
     def _held(self, text: str) -> dict[str, int]:
         """The other live runs' tokens (garbage: none; a pid that is gone: reclaimed)."""
@@ -836,15 +849,17 @@ class TestPool:
             held = self._held(text)
             # TESTLOCK: a fair share, ceil(budget / active runs), so one big run cannot starve the others.
             # TESTLOCKFIX: the runs waiting in line (us included) count as active.
-            got = min(want, -(-self.budget // (len(held) + waiting)), self.budget - sum(held.values()))
+            got = min(want, self.budget - sum(held.values()))
+            if not self.train:
+                got = min(got, -(-self.budget // (len(held) + waiting)), max(1, self.budget - RESERVE) - sum(held.values()))
             if got >= 1:
                 held[self.key] = got
             return max(got, 0), json.dumps(held)
         return _cas(self.path, change)
 
     def _line(self, text: str) -> list[dict]:
-        """The live waiters, first come first; us at the end if new (a bad entry dropped alone; empty or
-        garbage: a fresh line)."""
+        """The live waiters, trains first, else first come first; us at the end if new (a bad entry dropped
+        alone; empty or garbage: a fresh line)."""
         def live(e):
             try:
                 return e["id"] == self.entry["id"] or _same_process(int(e["pid"]), e.get("created"))
@@ -856,7 +871,9 @@ class TestPool:
             line = []
         # ponytail: a live process that never releases its pool keeps its place; add a stamp and a stale timeout if seen
         line = [e for e in line if live(e)] if isinstance(line, list) else []
-        return line if any(e["id"] == self.entry["id"] for e in line) else [*line, self.entry]
+        if not any(e["id"] == self.entry["id"] for e in line):
+            line.append(self.entry)
+        return sorted(line, key=lambda e: e.get("train") is not True)  # stable; no mark (an older run): no train
 
     def try_acquire(self, want: int) -> int:
         """One poll of acquire(): tokens if we are first in line and any is free, else 0 (and a notice).
@@ -959,7 +976,7 @@ def _held_for(started_at: object) -> str:
 class UiLock:
     """CONVUI: the machine-wide UI test lock, ``build/locks/ui.json`` (the A1 record plus ``pid`` and
     its process ``created`` time). TESTINFRA: waiters line up FIFO in ``ui-queue.json``, INT*/DRY*
-    lanes first; only the head of the line may take a free lock."""
+    lanes first (TRAINPOOL1: train runs before them); only the head of the line may take a free lock."""
 
     poll = 2.0
     notice = 30.0
@@ -970,7 +987,8 @@ class UiLock:
         lane = os.environ.get("CONV_LANE") or ROOT.name
         stamp = _now().isoformat(timespec="seconds")
         pid, created = os.getpid(), _created(os.getpid())
-        self.entry = {"id": f"{pid}-{id(self)}", "prio": 0 if lane.upper().startswith(("INT", "DRY")) else 1,
+        prio = -1 if is_train(ROOT) else 0 if lane.upper().startswith(("INT", "DRY")) else 1
+        self.entry = {"id": f"{pid}-{id(self)}", "prio": prio,
                       "pid": pid, "created": created, "lane": lane}
         self.record = json.dumps({"lane": lane, "session": self.session, "pid": pid, "created": created,
                                   "id": self.entry["id"], "started_at": stamp, "command": command[:200], "heartbeat": stamp})

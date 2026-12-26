@@ -29,6 +29,7 @@ from pathlib import Path
 spec = importlib.util.spec_from_file_location("tp", sys.argv[1])
 tp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tp)
+tp.RESERVE, tp.is_train = 0, lambda folder: False  # TRAINPOOL1: the budget alone, also when a train runs this file
 pool = tp.TestPool(Path(sys.argv[2]), int(sys.argv[3]))
 pool.poll = 0.02
 got = pool.acquire(int(sys.argv[4]))
@@ -110,6 +111,10 @@ class PoolTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="jarvis-pool-"))
         self.addCleanup(shutil.rmtree, self.dir, True)
+        for name, value in (("RESERVE", 0), ("is_train", lambda folder: False)):  # TRAINPOOL1: as in CHILD
+            patch = mock.patch.object(tp, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def other_run(self):
         """A live process that is not this one (another run's pid)."""
