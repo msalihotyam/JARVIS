@@ -294,6 +294,7 @@ PINNED_SITES = [  # (file, owner, kind, receiver); only talk_tg_in._advance touc
     ("jarvis/face/shot_attach.py", "_encode", ".save", "image"),
     ("jarvis/model_catalog.py", "_refresh_one", "save", ""),
     ("jarvis/n6_outage.py", "step", "save", ""),
+    ("jarvis/pptx_derive.py", "_derive", ".save", "presentation"),  # into memory, no file
     ("jarvis/skill_draft.py", "<module>", "'save'", ""),
     ("jarvis/skill_match.py", "<module>", "'save'", ""),
     ("jarvis/studio_docx.py", "_build", ".save", "document"),

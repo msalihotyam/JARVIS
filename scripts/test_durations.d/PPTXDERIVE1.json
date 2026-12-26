@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_pptx_derive.EditTests": 0.85,
+    "tests.test_pptx_derive.RealLibraryTests": 0.01,
+    "tests.test_pptx_derive.RefusalTests": 0.57
+  }
+}
