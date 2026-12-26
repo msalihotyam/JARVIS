@@ -382,6 +382,31 @@ class OutcomeTests(Base):
         result, _ = self.run_fake(typed_ops.ListDir(), FakeChild(out=b"a.txt\r\nnotes"))
         self.assertEqual((result.stdout.splitlines(), result.truncated), (["a.txt", "notes"], False))
 
+    def test_list_dir_never_shows_a_piece_of_a_name_that_holds_a_line_separator(self):
+        for sep in ("\u2028", "\u2029", "\u0085", "\x0b", "\x0c", "\x1c", "\r"):
+            for name in (f".env{sep}public.txt", f"my{sep}key.pem", f"notes{sep}.env", f"{sep}a", f"a{sep}"):
+                for end in ("\r\n", "\n"):
+                    with self.subTest(name=ascii(name), end=end):
+                        out = f"first.txt{end}{name}{sep}{end}last.txt{end}".encode()
+                        result, _ = self.run_fake(typed_ops.ListDir(), FakeChild(out=out))
+                        self.assertEqual((result.stdout, result.truncated), ("first.txt\nlast.txt", False))
+
+    def test_list_dir_hides_a_separator_name_the_cap_cut_anywhere(self):
+        for sep in ("\u2028", "\u2029", "\u0085"):
+            head = f"a.txt\r\nmy{sep}".encode()
+            out = head + b"key.pem\r\n"
+            for cap in range(len(b"a.txt\r\n"), len(out)):
+                with self.subTest(sep=ascii(sep), cap=cap):
+                    result, _ = self.run_fake(typed_ops.ListDir(), FakeChild(out=out), out_cap=cap)
+                    self.assertEqual((result.stdout, result.truncated), ("a.txt", True))
+
+    def test_list_dir_shows_a_whole_name_when_the_cap_falls_inside_its_line_end(self):
+        for out, cap, kept in ((b"a.txt\r\n", 6, "a.txt"), (b"a.txt\r\nnotes\r\nb.txt\r\n", 13, "a.txt\nnotes"),
+                               (b"a.txt\r\n", 5, ""), (b"a.txt\r\n.env\r\n", 12, "a.txt")):
+            with self.subTest(out=out, cap=cap):
+                result, _ = self.run_fake(typed_ops.ListDir(), FakeChild(out=out), out_cap=cap)
+                self.assertEqual((result.stdout, result.truncated), (kept, True))
+
     def test_timeout_kill_is_unknown_outcome_spawn_once(self):
         child = FakeChild(wait_error=cmd_run.subprocess.TimeoutExpired("git", 1))
         result, spawn = self.run_fake(typed_ops.GitStatus(), child)

@@ -185,15 +185,23 @@ def run_card(text: Any, shell_kind: Any, workdir: Any, forbidden_roots: Any, gra
         committed = False
     if not committed:
         return ShellRun(REFUSED, "grant:not_committed", None, book)
+    started = []
+
+    def spawn_noted(*args: Any, **kwargs: Any) -> Any:
+        child = spawn(*args, **kwargs)
+        started.append(True)
+        return child
+
     try:
         result = cmd_run.run(payload["text"], payload["shell"], payload["folder"], timeout_s,
-                             cmd_run.MAX_TIMEOUT_S, out_cap, spawn=spawn, clock=clock, env=env)
+                             cmd_run.MAX_TIMEOUT_S, out_cap, spawn=spawn_noted, clock=clock, env=env)
     except Exception:  # noqa: BLE001 - run never raises; belt and braces
         result = None
     if result is None:
         status, reason = UNKNOWN, "lost_child"
     elif result.refused_reason is not None and result.exit_code is None:  # with a code it ran: say so
-        status, reason = UNKNOWN, "spawn_refused:" + result.refused_reason
+        # a fault after the spawn (kill_tree raised) comes back as a refusal too, but a child was started
+        status, reason = UNKNOWN, "lost_child" if started else "spawn_refused:" + result.refused_reason
     elif result.timed_out or result.exit_code is None:
         status, reason = UNKNOWN, "timed_out"
     else:

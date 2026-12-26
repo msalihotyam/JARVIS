@@ -229,6 +229,22 @@ class RunCardTest(Base):
                 self.assertEqual(again.reason, "grant:already_consumed")
                 self.assertEqual(spawn2.calls, [])
 
+    def test_a_fault_after_the_spawn_never_says_the_spawn_was_refused(self):
+        no_pipe = FakeChild()
+        del no_pipe.stdout
+        for name, child in (("kill", FakeChild(kill_error=OSError("kill"))), ("pipe", no_pipe),
+                            ("wait", FakeChild(wait_error=OSError("gone"), kill_error=OSError("kill")))):
+            with self.subTest(name):
+                self.committed.clear()
+                _, gid, book = self.carded()
+                out, spawn = self.run_card(gid, book, spawn=EnvSpawn(child))
+                self.assertEqual((out.status, out.reason), (shell_card.UNKNOWN, "lost_child"))
+                self.assertEqual((len(spawn.calls), len(self.committed)), (1, 1))
+                self.assertEqual(self.state(out.book, gid), "unknown_outcome")
+                self.assertFalse(card_grant.can_retry(out.book, gid))
+                again, spawn2 = self.run_card(gid, out.book)
+                self.assertEqual((again.reason, spawn2.calls), ("grant:already_consumed", []))
+
     def test_a_command_that_ended_with_access_denied_is_done_with_its_output(self):
         for code, err in ((5, "no right"), (740, ""), (1, "Access is denied.")):
             with self.subTest(code=code):
