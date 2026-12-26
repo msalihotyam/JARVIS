@@ -41,6 +41,13 @@ def forms(path):
             "stream": text + "::$INDEX_ALLOCATION"}
 
 
+def short(path):
+    """The 8.3 text of an existing ``path``; the same text where the volume keeps none."""
+    import ctypes
+    buffer = ctypes.create_unicode_buffer(1024)
+    return buffer.value if ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, 1024) else str(path)
+
+
 class FakeRunner:
     """Starts nothing; like the real runner it calls verify_cwd() first."""
 
@@ -218,6 +225,115 @@ class CodexReviewWorkerTests(unittest.TestCase):
                      str(self.base / "alias" / "codex.exe")):
             with self.subTest(text=text[len(str(self.base)):]):
                 self.start_refused("exe_in_stage", exe=text)
+
+    # exe, work root and CODEX_HOME: refusal code for a form, refusal code for the stage
+    INPUTS = {"exe": ("command_not_absolute", "exe_in_stage"),
+              "work_root": ("work_root_not_absolute", "work_root_in_stage"),
+              "CODEX_HOME": ("codex_home_not_absolute", "codex_home_in_stage")}
+
+    def given(self, name, text):
+        return {"environ": {name: str(text)}} if name == "CODEX_HOME" else {name: str(text)}
+
+    def way_refused(self, code, name, text):
+        """Refused by the constructor or by start(), with nothing started or left behind."""
+        self.refused(code, lambda: self.worker(**self.given(name, text)).start("review"))
+        self.assertEqual((self.runner.starts, os.listdir(self.root)), ([], []))
+
+    def test_every_way_that_touches_the_stage_is_refused(self):
+        out = self.base / "outside"
+        for folder in (out / "place", self.stage / "longfoldername" / "place"):
+            folder.mkdir(parents=True)
+        sub = self.stage / "longfoldername"
+        link(out, self.stage / "lnk")                      # in the stage, leads out
+        link(self.stage, self.base / "to-stage")           # outside, leads into the stage
+        link(sub, self.base / "to-sub")
+        link(out, sub / "lnk")
+        link(self.stage / "lnk", self.base / "to-lnk")     # outside, through the stage, out again
+        link(self.base / "to-lnk", self.base / "to-to-lnk")
+        ways = {"plain": sub / "place", "stage itself": self.stage, "missing tail": self.stage / "no" / "place",
+                "link in the stage leads out": self.stage / "lnk" / "place",
+                "link in the stage as last part": self.stage / "lnk",
+                "link leads into the stage": self.base / "to-stage" / "longfoldername" / "place",
+                "link into the stage, then out": self.base / "to-stage" / "lnk" / "place",
+                "link below the stage, then out": self.base / "to-sub" / "lnk" / "place",
+                "link to a link in the stage": self.base / "to-lnk" / "place",
+                "two links to a link in the stage": self.base / "to-to-lnk" / "place",
+                "dots": f"{self.root}{os.sep}..{os.sep}stage{os.sep}lnk{os.sep}place"}
+        if os.name == "nt":
+            ways["letter case"] = str(sub / "place").swapcase()
+            ways["letter case, link leads out"] = str(self.stage / "lnk" / "place").swapcase()
+            ways["short name"] = short(sub / "place")
+            ways["short name, link leads out"] = short(sub) + "\\lnk\\place"
+        for name, (form_code, stage_code) in self.INPUTS.items():
+            for way, text in ways.items():
+                with self.subTest(name=name, way=way):
+                    self.way_refused(stage_code, name, text)
+            closed = {"relative": os.path.join("..", "stage", "place")}
+            if os.name == "nt":
+                for way in ("plain", "link in the stage leads out"):
+                    closed.update({f"{way}, {form}": text for form, text in forms(ways[way]).items()})
+            for way, text in closed.items():
+                with self.subTest(name=name, way=way):
+                    self.way_refused(form_code, name, text)
+
+    def test_unreadable_part_of_the_way_refused(self):
+        place = self.base / "locked" / "place"
+        place.mkdir(parents=True)
+        real = {"samefile": os.path.samefile, "lstat": os.lstat}
+        for call, owner in (("samefile", cr.os.path), ("lstat", cr.os)):
+            def denied(path, *args, call=call, **kw):
+                if str(path) == str(place.parent):
+                    raise PermissionError("x")
+                return real[call](path, *args, **kw)
+            for name, (_form, code) in self.INPUTS.items():
+                with self.subTest(call=call, name=name), \
+                        mock.patch.object(cr.os.path, "realpath", os.path.abspath), \
+                        mock.patch.object(owner, call, denied):
+                    self.way_refused(code, name, place)
+
+    def test_stage_is_known_by_the_file_system_too(self):
+        # As with a mapped drive: no text says that this folder is the stage.
+        place = self.base / "mapped" / "place"
+        place.mkdir(parents=True)
+        real = os.path.samefile
+        for name, (_form, code) in self.INPUTS.items():
+            with self.subTest(name=name), mock.patch.object(
+                    cr.os.path, "samefile", lambda a, b: str(a) == str(place.parent) or real(a, b)):
+                self.way_refused(code, name, place)
+
+    def test_drive_mapped_below_the_stage_refused(self):
+        # As with subst: no folder on the way is the stage itself or a link, only the resolved text tells.
+        mapped, sub = self.base / "mapped", self.stage / "sub"
+        for folder in (mapped / "place", sub / "place"):
+            folder.mkdir(parents=True)
+        real = os.path.realpath
+
+        def resolved(path, **kw):
+            return real(str(path).replace(str(mapped), str(sub)), **kw)
+        for name, (_form, code) in self.INPUTS.items():
+            with self.subTest(name=name), mock.patch.object(cr.os.path, "realpath", resolved):
+                self.way_refused(code, name, mapped / "place")
+
+    def test_missing_stage_refused(self):
+        for stage in (self.base / "absent", self.file):
+            with self.subTest(stage=stage.name):
+                self.start_refused("stage_missing", stage=stage)
+
+    def test_program_gets_the_resolved_paths_also_when_a_link_is_turned(self):
+        good, bad, alias = self.base / "good", self.base / "bad", self.base / "alias"
+        good.mkdir()
+        bad.mkdir()
+        link(good, alias)
+
+        def turn(_folder):
+            alias.rmdir() if os.name == "nt" else alias.unlink()
+            link(bad, alias)
+
+        self.runner.before_spawn = turn
+        self.worker(exe=str(alias / "codex.exe"), environ={"CODEX_HOME": str(alias)}).start("review")
+        argv, cwd, env, _stdin = self.runner.starts[0]
+        self.assertEqual((argv[0], env["CODEX_HOME"]), (str(good / "codex.exe"), str(good)))
+        self.assertEqual((os.path.dirname(cwd), argv[argv.index("-C") + 1]), (str(self.root), cwd))
 
     def test_codex_home_is_found_in_any_key_case(self):
         for key in ("Codex_Home", "codex_home", "CODEX_HOMe"):

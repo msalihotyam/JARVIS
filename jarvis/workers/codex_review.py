@@ -15,10 +15,12 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from jarvis.codex import CODEX_DISABLED_FEATURES
@@ -48,6 +50,7 @@ FOLDER_PREFIX = "codex-review-"
 # The one accepted Windows form, drive letter and root. \\?\, \\.\, UNC and stream names can name
 # the same file with other text, and the stage guards compare text.
 DRIVE_FORM = re.compile(r"[A-Za-z]:[\\/][^:]*")
+MOUNT_POINT = 0xA0000003  # reparse tag of a junction; the name in ``stat`` exists on Windows only
 STOP_POLLS, STOP_POLL_S = 50, 0.1  # how long stop() waits for a killed program to end
 
 
@@ -79,14 +82,52 @@ def _real(path: Any, code: str) -> str:
     return _absolute(os.path.realpath(_absolute(path, code)), code)
 
 
-def _new_folder(root: str) -> str:
-    """A fresh empty folder below ``root``, which must be a real directory, not a link."""
+def _clear_of_stage(path: Any, stage: str, form: str, inside: str) -> str:
+    """``path`` with every link resolved, for the caller to use in place of the given text.
+
+    Refuses with ``inside`` when any place on the way touches ``stage`` (resolved, existing):
+    each folder of the given text from the drive down, and each folder of every link target
+    met there. So a way through the stage to somewhere outside refuses too, since the writer
+    can turn a link in the stage. A place that cannot be read refuses; only a place that is
+    not there passes. ``form`` is the code for a path outside the one accepted form.
+    """
+    real = _real(path, form)
+    ways, seen = [_absolute(path, form)], set()
+    while ways:
+        way = Path(os.path.abspath(ways.pop()))
+        for step in map(str, (*reversed(way.parents), way)):
+            if step in seen:
+                continue
+            seen.add(step)
+            if _inside(_real(step, form), stage):
+                raise WorkerRefused(inside)
+            target = ""
+            try:
+                info = os.lstat(step)
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == MOUNT_POINT:
+                    target = os.readlink(step)
+                same = os.path.samefile(step, stage)
+            except FileNotFoundError:
+                same = False
+            except (OSError, ValueError):
+                same = True
+            if same:
+                raise WorkerRefused(inside)
+            if target:
+                # Windows gives a link target back as \\?\C:\...; any other such form refuses.
+                target = target[4:] if target.startswith("\\\\?\\") else target
+                ways.append(_absolute(os.path.join(os.path.realpath(os.path.dirname(step)), target), form))
+    return real
+
+
+def _new_folder(root: str, given: str) -> str:
+    """A fresh empty folder below ``root``, the resolved form of ``given``: a real directory, not a link."""
     if not os.path.isdir(root):
         raise WorkerRefused("work_root_missing")
-    if os.path.normcase(os.path.realpath(root)) != os.path.normcase(os.path.abspath(root)):
+    if os.path.normcase(root) != os.path.normcase(os.path.abspath(given)):
         raise WorkerRefused("work_root_escape")
     try:
-        return tempfile.mkdtemp(prefix=FOLDER_PREFIX, dir=os.path.abspath(root))
+        return tempfile.mkdtemp(prefix=FOLDER_PREFIX, dir=root)
     except OSError:
         raise WorkerRefused("work_folder_failed") from None
 
@@ -164,22 +205,24 @@ class CodexReviewWorker(Worker):
         if len(homes) > 1:
             raise WorkerRefused("codex_home_repeated")
         given = env.pop(homes[0]) if homes else ""
-        codex_home = _real(given or os.path.join(self._home, ".codex"), "codex_home_not_absolute")
-        stage, root = _real(self._stage, "stage_not_absolute"), _real(self._root, "work_root_not_absolute")
-        # The stage holds what the writer made: no program, login or work folder from there.
-        for path, code in ((_real(self._exe, "command_not_absolute"), "exe_in_stage"),
-                           (codex_home, "codex_home_in_stage"), (root, "work_root_in_stage")):
-            if _inside(path, stage):
-                raise WorkerRefused(code)
+        stage = _real(self._stage, "stage_not_absolute")
+        if not os.path.isdir(stage):
+            raise WorkerRefused("stage_missing")  # nothing can be compared with it
+        # The stage holds what the writer made: no program, login or work folder from there or
+        # through there. Only the resolved paths of this check are used below.
+        exe = _clear_of_stage(self._exe, stage, "command_not_absolute", "exe_in_stage")
+        codex_home = _clear_of_stage(given or os.path.join(self._home, ".codex"), stage,
+                                     "codex_home_not_absolute", "codex_home_in_stage")
+        root = _clear_of_stage(self._root, stage, "work_root_not_absolute", "work_root_in_stage")
         if _inside(root, codex_home):
             raise WorkerRefused("work_root_in_codex_home")
-        folder = _new_folder(self._root)
+        folder = _new_folder(root, self._root)
         env = {k: v for k, v in env.items() if k.upper() not in SANDBOX_DIRS}
         env.update(dict.fromkeys(TEMP_KEYS, folder))
         env["CODEX_HOME"] = codex_home  # exactly the checked folder, also when it is the default one
         try:
             # The prompt goes on stdin, never in argv: untrusted text must not parse as a flag.
-            handle = self._runner.start(build_argv(self._exe, folder), folder, env, task,
+            handle = self._runner.start(build_argv(exe, folder), folder, env, task,
                                         lambda: _verify_folder(folder))
         except Exception as exc:
             shutil.rmtree(folder, ignore_errors=True)
