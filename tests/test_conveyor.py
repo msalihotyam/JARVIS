@@ -4388,6 +4388,9 @@ class TestReader(Base):
         self.assertTrue((ack / "A").exists())
 
     def test_reader_key_env_then_registry(self):
+        store = mock.patch.object(conveyor.conveyor_api, "read_credential", lambda target: "")  # an empty store
+        store.start()
+        self.addCleanup(store.stop)
         with mock.patch.dict(os.environ, {"JARVIS_READER_API_KEY": " k1 "}):
             self.assertEqual(conveyor.reader_key(), "k1")
 
@@ -4410,6 +4413,123 @@ class TestReader(Base):
             self.assertEqual(conveyor.reader_key(), "k2")
             Reg.QueryValueEx = staticmethod(mock.Mock(side_effect=FileNotFoundError()))
             self.assertEqual(conveyor.reader_key(), "")
+
+
+class TestReaderKeyStore(Base):
+    """READERKEY1: the reader key comes from the credential store and no child sees a JARVIS_* secret.
+    Every value is made up; the store, the environment value and the registry are fakes."""
+    ENV_KEY = "sk-ant-MADEUP-from-the-environment"
+    SECRETS = ("JARVIS_READER_API_KEY", "jarvis_reader_api_key", "Jarvis_Reader_Api_Key", "JARVIS_BOT_TOKEN",
+               "jarvis_bot_token", "Jarvis_Client_Secret", "JARVIS_DB_PASSWORD", "jarvis_db_Password", "JARVIS_KEY")
+    OTHERS = ("JARVIS_HOME", "jarvis_mode", "JARVIS_KEY_FILE", "JARVIS_TOKENS_MAX", "JARVISKEY", "MY_JARVIS_KEY",
+              "OTHER_TOKEN")
+    finish_a, all_files_text = TestReader.finish_a, TestReader.all_files_text
+
+    def report(self, name, status, where="wt", mtime=None, extra=""):
+        return super().report(name, status, where, self.t + 1 if mtime is None else mtime, extra)
+
+    def store(self, fake):
+        p = mock.patch.object(conveyor.conveyor_api, "read_credential", fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def environ(self, **names):
+        """A plain dict as os.environ: it keeps the case that Windows' own mapping turns into upper case."""
+        p = mock.patch.object(conveyor.os, "environ", {"PATH": "p", **names})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def registry(self, value):
+        """A fake winreg; None = no such value. Returns the list of names read."""
+        read = []
+
+        def query(h, name):
+            read.append(name)
+            if value is None:
+                raise FileNotFoundError(name)
+            return value, 1
+        reg = types.SimpleNamespace(HKEY_CURRENT_USER=1, OpenKey=lambda root, path: contextlib.nullcontext("h"),
+                                    QueryValueEx=query)
+        for p in (mock.patch.object(conveyor.sys, "platform", "win32"), mock.patch.dict(sys.modules, {"winreg": reg})):
+            p.start()
+            self.addCleanup(p.stop)
+        return read
+
+    def test_neg_no_child_env_carries_a_jarvis_secret(self):
+        for name in self.SECRETS:
+            with self.subTest(name=name):
+                extra = {name: "made-up"}
+                with mock.patch.object(conveyor.os, "environ", {"PATH": "p", **extra}):
+                    for env in (conveyor.child_env(), conveyor.lane_env(), conveyor.api_env()):
+                        self.assertEqual(sorted(env), ["PATH"])
+                with mock.patch.object(conveyor.os, "environ", {"PATH": "p"}):
+                    self.assertEqual(sorted(conveyor.child_env(**extra)), ["PATH"])
+                    self.assertEqual(sorted(conveyor.lane_env(**extra)), ["PATH"])
+
+    def test_neg_worker_children_carry_no_jarvis_secret(self):
+        self.environ(**dict.fromkeys(self.SECRETS, "made-up"), KEEP_ME="1")
+        done = subprocess.CompletedProcess([], 3, None, None)
+        with mock.patch("subprocess.run", return_value=done) as run:
+            self.c.codex.run(["taskkill"], capture_output=True, check=False)
+            self.assertEqual(self.c.jules.git(["-C", "w", "status"]), (3, ""))
+        self.assertEqual([c.args[0] for c in run.call_args_list],
+                         [["taskkill"], [*conveyor.GIT_PIN, "-C", "w", "status"]])
+        for c in run.call_args_list:
+            self.assertEqual(sorted(c.kwargs["env"]), ["KEEP_ME", "PATH"])
+
+    def test_neg_store_error_falls_back_and_says_no_value(self):
+        out = io.StringIO()
+        for err in (conveyor.conveyor_api.ApiError(KEY), OSError(KEY), RuntimeError(KEY), ValueError(KEY)):
+            with self.subTest(err=type(err).__name__), contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(out):
+                self.store(mock.Mock(side_effect=err))
+                with mock.patch.object(conveyor.os, "environ", {"JARVIS_READER_API_KEY": self.ENV_KEY}):
+                    self.assertTrue(conveyor.reader_key() == self.ENV_KEY)  # assertTrue: no value in a message
+        self.environ()
+        self.registry(None)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            self.assertEqual(len(conveyor.reader_key()), 0)
+        self.assertEqual(len(out.getvalue()), 0)
+
+    def test_neg_key_never_in_events_or_log(self):
+        used, out = [], io.StringIO()
+
+        def post(key, body):
+            used.append(key)
+            raise RuntimeError("bad key " + key)
+        self.c.post, self.c.key = post, conveyor.reader_key
+        with mock.patch.dict(os.environ, {"JARVIS_READER_API_KEY": self.ENV_KEY}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            self.store(lambda target: KEY)
+            self.finish_a()
+            from_store = len(used)
+            self.store(mock.Mock(side_effect=OSError("store " + KEY)))
+            self.drop("b.md", HDR.format("B"))
+            self.c.pass_once()
+            self.report("B", "PASS")
+            self.t += 700
+            self.c.pass_once()
+        self.assertGreaterEqual(from_store, 1)
+        self.assertGreater(len(used), from_store)
+        self.assertTrue(set(used[:from_store]) == {KEY} and set(used[from_store:]) == {self.ENV_KEY})
+        files = self.all_files_text()
+        self.assertIn(self.base / "events.jsonl", files)
+        for where, text in [*files.items(), ("pushes", " ".join(self.pushes)), ("output", out.getvalue())]:
+            self.assertFalse(KEY in text or self.ENV_KEY in text, where)
+
+    def test_other_jarvis_names_still_reach_the_child(self):
+        self.environ(**dict.fromkeys(self.OTHERS, "v"))
+        for env in (conveyor.child_env(), conveyor.lane_env(), conveyor.child_env(**dict.fromkeys(self.OTHERS, "v"))):
+            self.assertEqual(sorted(env), sorted(["PATH", *self.OTHERS]))
+
+    def test_reader_key_prefers_the_store(self):
+        asked = []
+        self.store(lambda target: asked.append(target) or KEY)
+        self.environ(JARVIS_READER_API_KEY=self.ENV_KEY)
+        read = self.registry(self.ENV_KEY)
+        self.assertTrue(conveyor.reader_key() == KEY)
+        self.assertEqual(asked, ["JARVIS-conveyor-reader"])
+        self.assertEqual(read, [])
 
 
 class TestCleanup(Base):

@@ -11,7 +11,8 @@ checks already pass, queues one fix-forward chain for a BLOCKED one, and opens a
 that holds new product lanes after repeated failures; it never pushes (only the gate does).
 Runtime state lives in build/conveyor/ (gitignored). One pass every 60 s; `--once`
 runs one pass. The one model call is the optional, advisory report reader (Claude
-Haiku over the Anthropic API, key from JARVIS_READER_API_KEY, monthly cap): it only
+Haiku over the Anthropic API, monthly cap; key from the Windows credential store, else
+JARVIS_READER_API_KEY in the environment, else in HKCU\\Environment): it only
 adds a "reading" to status.json and events and may page; it never approves or
 triggers anything.
 See JARVIS_RUNBOOK.md "Konveyor".
@@ -1293,12 +1294,27 @@ def real_procs():
 
 
 NTFY_ENV = ("JARVIS_NTFY_TOPIC", "JARVIS_NTFY_CMD_TOPIC")
+SECRET_ENDS = ("KEY", "TOKEN", "SECRET", "PASSWORD")  # READERKEY1: a JARVIS_* name with such an end reaches no child
 
 
 def child_env(**extra):
     """PHONECMDFIX2 F1: the one environment for every child process: this process's plus extra,
-    minus the ntfy topics (case-insensitive, Windows env names), so no child can read or log them."""
-    return {k: v for k, v in {**os.environ, **extra}.items() if k.upper() not in NTFY_ENV}
+    minus the ntfy topics and every JARVIS_* secret (READERKEY1; case-insensitive, Windows env names),
+    so no child can read or log them."""
+    return {k: v for k, v in {**os.environ, **extra}.items() if k.upper() not in NTFY_ENV
+            and not (k.upper().startswith("JARVIS_") and k.upper().endswith(SECRET_ENDS))}
+
+
+def worker_run(argv, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kw):
+    """READERKEY1: subprocess.run for the codex worker's taskkill, with child_env."""
+    return subprocess.run(argv, env=child_env(), creationflags=creationflags, **kw)
+
+
+def worker_git(args):
+    """READERKEY1: the Jules worker's git, as conveyor_workers._git but with child_env: (returncode, stdout)."""
+    p = subprocess.run([*GIT_PIN, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       check=False, env=child_env(), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return p.returncode, p.stdout or ""
 
 
 def console_python():
@@ -1428,9 +1444,19 @@ def ntfy_send(text, title="JARVIS Konveyor"):
         return "error " + type(e).__name__
 
 
+READER_CRED_TARGET = "JARVIS-conveyor-reader"
+
+
 def reader_key():
-    """JARVIS_READER_API_KEY from the environment, else (Windows) HKCU\\Environment so a
+    """The Windows credential store (READER_CRED_TARGET) first; only when it has none or fails,
+    JARVIS_READER_API_KEY from the environment, else (Windows) HKCU\\Environment so a
     running conveyor picks up a newly set key. Never logged or stored."""
+    try:
+        k = conveyor_api.read_credential(READER_CRED_TARGET)
+    except Exception:  # says nothing: its text could carry the value
+        k = ""
+    if k:
+        return k
     k = os.environ.get("JARVIS_READER_API_KEY", "")
     if not k and sys.platform == "win32":
         try:
@@ -2462,8 +2488,9 @@ class Conveyor:
         self.started = now()
         self.prune = prune  # prune and temp_watch are wired only on the real loop: no test reaches them
         self.temp_watch = temp_watch
-        self.codex = codex if codex is not None else CodexWorker(self.root, popen=popen, now=now)
-        self.jules = jules if jules is not None else JulesWorker(self.root, now=now, git_cmd=GIT_PIN)
+        self.codex = codex if codex is not None else \
+            CodexWorker(self.root, popen=popen, now=now, run=worker_run)
+        self.jules = jules if jules is not None else JulesWorker(self.root, now=now, git=worker_git)
         # session transcripts: <claude config dir>/projects/<project slug>/<sessionId>.jsonl
         self.projects = Path(projects) if projects else \
             Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
