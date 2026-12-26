@@ -44,7 +44,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # tests load this file by path
-from conveyor_workers import JULES_MAX_S, WORKERS, CodexWorker, JulesWorker  # noqa: E402
+from conveyor_workers import JULES_MAX_S, WORKERS, CodexWorker, JulesWorker, _codex_state  # noqa: E402
 import prescreen  # noqa: E402 - PRESCREEN2: the Haiku pre-review before CLREV
 import conveyor_api  # noqa: E402 - CUTSWITCH1: cut_set() is the one cut switch, read in hold()
 import api_lane_policy  # noqa: E402 - APILANE2: the overflow lane decide()
@@ -2330,6 +2330,103 @@ def chain_codex_ran(text):
     low = text.lower()
     return len(marks) == 1 and bool(CHAIN_CODEX_RE.fullmatch(marks[0])) and "did not run" not in low and "usage limit" not in low
 
+# CODEXQUOTA1: the account limit of the CDX review lanes: read, warned about, held and run again
+QUOTA_EVERY_S = 900  # one reading per 15 minutes, plus one right after a report that names the limit
+QUOTA_READ_MAX_S = 60  # hard limit of one reading; a later answer is dropped
+QUOTA_MAX_AGE_S = 3600  # an older state never holds a row
+QUOTA_WEEK_MIN = 7 * 24 * 60  # the weekly window's length in minutes
+QUOTA_JITTER_S = 12 * 3600  # two reset times this close name the same window
+QUOTA_STEPS = (60, 80, 95)
+CDX_RERUN_MAX = 9  # reading and Codex may disagree for ever: no endless reruns
+# CODEXQUOTA1FIX3: the one machine form of a quota stop (chain_templates/CDX.md asks for it). No prose is read: a line
+# that is not exactly one of these keeps the report a verdict. The time is only the forms Codex prints, or an ISO time.
+CDX_CLOCK = r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?: ?[AP]M)?"
+CDX_DAY = (r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12][0-9]|3[01])(?:st|nd|rd|th)?(?:, 20[0-9]{2})?"
+           r"|20[0-9]{2}-[01][0-9]-[0-3][0-9]")
+CDX_STOP_FORMS = {label: re.compile(form) for label, form in {
+    "STATUS": r"BLOCKED",
+    "LABEL": r"Codex gpt-[0-9]{1,2}(?:\.[0-9]{1,2})?(?:-(?:sol|luna|astra|terra))?, read-only sandbox, tools off",
+    "BRANCH": r"none|main|detached",
+    "COMMIT": r"[0-9a-f]{40}",
+    "PARENT": r"[0-9a-f]{40}",
+    "FILES": r"none(?: changed)?",
+    "CODEX RUN": r"rc=[1-9][0-9]{0,9} calls=[0-9]{1,3}",
+    "CODEX STOP": rf"usage_limit(?: until (?:{CDX_CLOCK}|(?:{CDX_DAY})(?:[ T]{CDX_CLOCK})?))?",
+    "FINDINGS": r"none",
+    "CHANGED ASSERTS": r"none",
+    "GIT STATUS": r"(?:clean|none|empty)?",
+    "GIT STATUS --SHORT": r"(?:clean|none|empty)?",
+}.items()}
+CDX_STOP_NEEDS = frozenset(("STATUS", "LABEL", "COMMIT", "CODEX STOP", "FINDINGS"))  # the short form of the template
+
+def cdx_limit_only(text):
+    """CODEXQUOTA1FIX3: True for a CDX report in the closed form of a quota stop; such a report is "not reviewed",
+    never a verdict. Every non-empty line must be "<label>: <value>" of CDX_STOP_FORMS, each label at most once and
+    the five of the short form present. Anything else is a verdict (False, a person looks)."""
+    if not isinstance(text, str) or len(text) > REPORT_PIN_MAX or not text.startswith("STATUS: BLOCKED"):
+        return False
+    seen = set()
+    for x in text.replace("\r\n", "\n").split("\n"):
+        label, sep, value = x.rstrip(" \t").partition(":")
+        if not label and not sep:
+            continue
+        value = value.lstrip(" ")
+        form = CDX_STOP_FORMS.get(label)
+        if form is None or label in seen or not form.fullmatch(value):
+            return False
+        seen.add(label)
+    return CDX_STOP_NEEDS <= seen
+
+def cdx_run_no(src, name):
+    """CODEXQUOTA1: which run of CDX-<src> a lane id is: 1, n for CDX-<src>R<n> (n >= 2), else 0."""
+    if name == f"CDX-{src}":
+        return 1
+    m = re.fullmatch(re.escape(f"CDX-{src}") + r"R([2-9]|[1-9][0-9])", name) if isinstance(name, str) else None
+    return int(m.group(1)) if m else 0
+
+def chain_steps_ok(done, wanted, src):
+    """CODEXQUOTA1: the recorded steps are the plan's own, a CDX step also as one of its reruns."""
+    return len(done) <= len(wanted) and all(
+        d == w or (w == f"CDX-{src}" and cdx_run_no(src, d) > 1) for d, w in zip(done, wanted))
+
+def quota_view(state, now):
+    """CODEXQUOTA1: codex_state()'s answer as ({primary, secondary: {used, reset, week}|None, limit, credits,
+    at}, None), or (None, why) for any other shape: an odd answer is unreadable, never a guess."""
+    if not isinstance(state, dict) or state.get("status") != "available":
+        why = state.get("status") if isinstance(state, dict) else None
+        return None, f"Codex state: {why if isinstance(why, str) else 'malformed'}"[:80]
+    q = state.get("quota")
+    if not isinstance(q, dict):
+        return None, "no quota in the Codex state"
+    at = q.get("checked_at")
+    if type(at) is not int or not 0 <= now - at + 60 <= QUOTA_MAX_AGE_S:  # 60 s: the clocks may differ a little
+        return None, "bad time in the Codex state"
+    if q.get("limit_reached", True) is not True or type(q.get("has_credits", False)) is not bool:
+        return None, "bad limit in the Codex state"
+    out = {"limit": "limit_reached" in q, "credits": q.get("has_credits"), "at": at}
+    for name in ("primary", "secondary"):
+        w = out[name] = q.get(name)
+        if w is None:
+            continue
+        w = w if isinstance(w, dict) else {}
+        used, mins, reset = w.get("used_percent"), w.get("window_minutes"), w.get("resets_at")
+        if (type(used) not in (int, float) or not 0 <= used <= 1000 or type(mins) is not int
+                or type(reset) is not int or not 0 < reset < 1 << 32):
+            return None, f"bad {name} window in the Codex state"
+        out[name] = {"used": used, "reset": reset, "week": mins == QUOTA_WEEK_MIN}
+    if not (out["primary"] or out["secondary"]):
+        return None, "no window in the Codex state"
+    return out, None
+
+def quota_week(v):
+    """CODEXQUOTA1: the weekly window of a quota_view, or None."""
+    return next((w for w in (v["secondary"], v["primary"]) if w and w["week"]), None)
+
+def quota_back(v):
+    """CODEXQUOTA1: when Codex is back: the latest reset of the full windows, else of the known ones."""
+    ws = [w for w in (v["primary"], v["secondary"]) if w]
+    return max(w["reset"] for w in [w for w in ws if w["used"] >= 100] or ws)
+
 def trial_args(advisor):
     """The trial's launch flag: none without an advisor, so that argv stays as it was."""
     return ["--advisor", advisor] if advisor else []
@@ -2548,6 +2645,13 @@ class Conveyor:
         self.codex_max, self.jules_max = PACE_DEFAULTS["codex_max"], PACE_DEFAULTS["jules_max"]
         self.pace = {}
         self.backlog_view = []
+        self.codex_quota = None  # CODEXQUOTA1: () -> codex_state(); set only on the real loop, None = off
+        self.quota_run = None  # the reading under way: {"at", "box", "thread"}; its answer is taken by a later pass
+        self.quota_asked = None  # when the last reading began
+        self.quota_state, self.quota_why = None, "not read yet"  # the newest reading, or None and the reason
+        self.quota_last = None  # the last readable one
+        self.quota_reports = {}  # (CDX lane, finish time) -> its report names the limit
+        self.quota_named = []  # finish times of this week's CDX reports that name the limit
         self.main_sha = False
         self.main_blobs = {}  # a main commit -> the blob ids of its tree (blob_ids)
         self.cc_want = None  # pace.json claude_version (None: no check)
@@ -2882,6 +2986,115 @@ class Conveyor:
             return p.get(key)
         p[key] = value
         self.save_pager(p)
+
+    # ---- CODEXQUOTA1: the Codex account limit ---------------------------
+    def quota_tick(self, lanes):
+        """Take a finished reading, start one when it is due, announce the steps. Never waits for one."""
+        if self.codex_quota is None:
+            return
+        now = self.now()
+        self.quota_scan(lanes, now)
+        run = self.quota_run
+        if run and not run["late"] and "state" in run["box"]:
+            self.quota_run = None
+            view, why = quota_view(run["box"]["state"], now)
+            self.quota_state, self.quota_why = view and dict(view, asked=run["at"]), why
+            if view:
+                self.quota_last = self.quota_state
+                self.quota_steps(view)
+        elif run and not run["late"] and not 0 <= now - run["at"] <= QUOTA_READ_MAX_S:
+            run["late"] = True  # its answer is dropped, and no second one starts while it lives
+            self.quota_state, self.quota_why = None, "Codex state: no answer in time"
+        if self.quota_run and self.quota_run["late"] and not self.quota_run["thread"].is_alive():
+            self.quota_run = None
+        asked = self.quota_asked
+        due = asked is None or not 0 <= now - asked < QUOTA_EVERY_S or any(t > asked for t in self.quota_named)
+        if self.quota_run or not due:
+            return
+        box, reader = {}, self.codex_quota
+
+        def read():
+            try:
+                box["state"] = reader()
+            except Exception as e:
+                box["state"] = {"status": type(e).__name__}
+
+        th = threading.Thread(target=read, name="codex-quota", daemon=True)
+        self.quota_asked, self.quota_run = now, {"at": now, "box": box, "thread": th, "late": False}
+        th.start()
+
+    def quota_scan(self, lanes, now):
+        """The finish times of the last week's CDX lanes whose report names the limit; each report is read once."""
+        seen, named = {}, []
+        for name, ln in lanes.items():
+            t = ln.get("finished_ts") if isinstance(ln, dict) and name.upper().startswith("CDX-") else None
+            if type(t) not in (int, float) or not 0 <= now - t < QUOTA_WEEK_MIN * 60 or ln.get("status") != "BLOCKED":
+                continue
+            hit = self.quota_reports.get((name, t))
+            if hit is None:
+                got = report_pin(ln.get("report") or "")  # bounded, strict UTF-8, never raises
+                if got is None:
+                    continue  # unreadable now: tried again next pass
+                hit = cdx_limit_only(got[0])
+            seen[(name, t)] = hit
+            if hit:
+                named.append(t)
+        self.quota_reports, self.quota_named = seen, named
+
+    def quota_steps(self, view):
+        """One codex_quota event per weekly window and step. The claim is on disk before the event; a claim
+        that was not written sends nothing, and it stays when the event fails."""
+        week = quota_week(view)
+        if not week:
+            return
+        for step in QUOTA_STEPS:
+            if week["used"] < step:
+                break
+            had = self.pager_flag("codex_quota")
+            old = had if isinstance(had, dict) and type(had.get("reset")) is int and isinstance(had.get("steps"), list) else {}
+            same = bool(old) and abs(old["reset"] - week["reset"]) <= QUOTA_JITTER_S
+            steps = list(old["steps"]) if same else []
+            if step in steps:
+                continue
+            self.pager_flag("codex_quota", {"reset": old["reset"] if same else week["reset"], "steps": steps + [step]})
+            if self.pager_unsaved is not None:
+                self.pager_flag("codex_quota", had or {})  # not claimed: nothing sent, asked again next reading
+                return
+            self.event("codex_quota", step=step, percent=week["used"], reset=iso(week["reset"]))
+
+    def quota_hold(self):
+        """Why no CDX-* row starts now, or None. Only a readable state of the last 60 minutes holds one."""
+        v, now = self.quota_state, self.now()
+        if v is None or not 0 <= now - v["asked"] <= QUOTA_MAX_AGE_S:
+            return None
+        if v["credits"] is not False:  # as CodexWorker.admit(): a run could spend purchased credits
+            return "Codex quota, credits could be spent"
+        back = quota_back(v)
+        if now < back and (v["limit"] or any(t > v["asked"] for t in self.quota_named)):
+            return f"Codex quota, back {iso(back)}"
+        return None
+
+    def quota_free(self, since):
+        """True when the limit that stopped a review at `since` is known to be over: a newer reading says so,
+        the reset time the last reading named has passed, or a whole week has."""
+        now, v, last = self.now(), self.quota_state, self.quota_last
+        if self.codex_quota is None or type(since) not in (int, float) or self.quota_hold():
+            return False
+        if last and last["credits"] is not False:
+            return False  # an unreadable state later on is no proof that the credits are gone
+        if v and v["asked"] >= since and not v["limit"]:
+            return True
+        return bool(last and since < quota_back(last) <= now) or now - since >= QUOTA_WEEK_MIN * 60
+
+    def quota_json(self):
+        """status.json's codex_quota fields, or None."""
+        v = self.quota_state
+        if v is None:
+            return None
+        p, s = v["primary"], v["secondary"]
+        return {"used_primary": p and p["used"], "used_secondary": s and s["used"],
+                "reset_primary": p and iso(p["reset"]), "reset_secondary": s and iso(s["reset"]),
+                "limit_reached": v["limit"], "read_at": iso(v["at"])}
 
     # ---- reports ------------------------------------------------------
     def ctl_tick(self):
@@ -3307,6 +3520,10 @@ class Conveyor:
         self.codex_track(lanes)
         self.api_track(lanes)
         self.jules_track(lanes)
+        try:
+            self.quota_tick(lanes)
+        except Exception as e:  # CODEXQUOTA1: a warning that fails never stops the pass
+            self.error(f"codex quota: {type(e).__name__}: {e}"[:300])
         self.lap("workers")
         if self.minute:
             self.ci_wait(lanes)  # before the autopilot: a CI result is acted on in the same pass
@@ -6498,6 +6715,9 @@ class Conveyor:
             if self.breaker and not INT_RE.match(name):
                 held.add(f)  # breaker open: no new product lane; integration/fix lanes go on
                 continue
+            if name.upper().startswith("CDX-") and self.quota_hold():  # CODEXQUOTA1: as slice_hold
+                held.add(f)
+                continue
             if self.cap_full(lanes):  # CONVCAP: waits for a Claude slot; codex/jules backlog lanes go on
                 held.add(f)
                 continue
@@ -7029,6 +7249,8 @@ class Conveyor:
             return "int_busy"
         if self.breaker and not INT_RE.match(sid):
             return "breaker_open"
+        if sid.upper().startswith("CDX-") and (why := self.quota_hold()):
+            return why  # CODEXQUOTA1
         if why := self.slice_lint(s, lanes):
             return "held: " + why  # the lint would drop its header
         return None
@@ -7529,6 +7751,7 @@ class Conveyor:
         QUIET_EXPIRE_S after its time. Loud and global items still wait for an ack."""
         items, self.quiet, self.salih = [], set(), set()
         landed, landed_stems = self.landed_series()
+        reruns = None
         for n, ln in lanes.items():
             if not ln.get("finished") and ln.get("blocked_attention"):  # CONV9, see unblock()
                 items.append((n, f"lane blocked, needs orchestrator: blocked since "
@@ -7570,7 +7793,15 @@ class Conveyor:
             if why:
                 # BREAKERV2: a failed auto-fix chain re-raises its lane, an older ack hides nothing
                 since = max(self.since(ln) or 0, ln.get("chain_failed") or 0, ln.get("chain_refused_at") or 0)
-                sid, *low = series_stems(n) or [n]  # ATTN1FIX: a letter-ending root and its members settle each other
+                if reruns is None and n.startswith("CDX-"):  # CODEXQUOTA1FIX3: read once, only when it is needed
+                    reruns = (self.auto_state() or {}).get("cdx_reruns")
+                    reruns = reruns if isinstance(reruns, dict) else {}
+                src = (reruns or {}).get(n)  # the chain's own record: an id is never read as a rerun by its spelling
+                if not isinstance(src, str) or len(src) > SERIES_ID_MAX:
+                    src = None
+                # ATTN1FIX: a letter-ending root and its members settle each other
+                # a recorded rerun has the series of its source alone: its own spelling may name another slice
+                sid, *low = series_stems(src or n) or [n]
                 if n not in self.salih and max([landed.get(k, -1) for k in (sid, *low)]
                                                + [landed_stems.get(sid, -1)]) >= since:
                     continue  # ATTN1: settled, its series landed after this item
@@ -7727,6 +7958,7 @@ class Conveyor:
             "train_gather": self.gather_view,  # ready members, target and closing time while a train waits
             "usage_pct": self.usage,
             "usage_hold": self.usage_hold,
+            "codex_quota": self.quota_json(), "codex_quota_why": self.quota_why,  # CODEXQUOTA1
             "pace": {**self.pace, "gate": self.pager_flag("pace_gate") or None},  # PACERAMP1: why a start waits
             "disk_hold": self.disk_hold(),
             "disk_free_gb": self.free_gb and round(self.free_gb, 1),
@@ -9175,7 +9407,7 @@ class Conveyor:
         done = []
         if key in chain:
             done = rec.get("steps") if isinstance(rec, dict) else None
-            if (not isinstance(done, list) or not done or done != wanted[:len(done)]
+            if (not isinstance(done, list) or not done or not chain_steps_ok(done, wanted, src)
                     or not isinstance(rec.get("at"), (int, float))):
                 return f"malformed chain record {key}"
         post = len(done) >= len(wanted)  # TEKINC1: a sampled slice's second review, after its train landed
@@ -9194,11 +9426,24 @@ class Conveyor:
                 return f"checklist: {why}"
         polish = []  # U1RULE1/U1RULE2B: (step, MINOR/NIT line) of a T1/T2 chain, checked against its files below
         autos = []  # STUCKFIX1: the same for a PASS review whose prose names a graver severity
+        rerun = None  # CODEXQUOTA1: the new id of a CDX step the usage limit stopped before it reviewed
         for d in [] if post else done:  # every earlier step, so the INT stands on all of its reviews
             prev = lanes.get(d)
             if not prev or not prev.get("finished") or prev.get("hold") or not self.pin_ok(d, prev):
                 return None  # not dispatched yet, still running, or its report changed after the decision
             text = chain_report(prev) if d.startswith("CDX-") else None  # read once (CDXSTATUS1)
+            if (d == done[-1] and prev.get("status") == "BLOCKED" and cdx_limit_only(text)
+                    and chain_commit(text) == sha):
+                if not self.quota_free(prev.get("finished_ts")):
+                    return None  # CODEXQUOTA1: not reviewed; asked again every pass until the limit is over
+                n = cdx_run_no(src, d) + 1
+                while (any(x in ids or x in lanes for x in (f"CDX-{src}R{n}", f"{src}R{n}"))
+                       or self.find_report(f"CDX-{src}R{n}")):
+                    n += 1  # queued by hand (not this chain's step), or the review id of a slice named <src>R<n>
+                if n > CDX_RERUN_MAX:
+                    return f"{d} usage limit: no rerun left"
+                rerun, done = f"CDX-{src}R{n}", done[:-1]
+                break
             if text is not None and chain_status_contradicts(text):  # CDXSTATUS1: fail closed, never guess
                 return f"{d} status/findings contradict"
             if prev.get("status") != "PASS":
@@ -9224,7 +9469,7 @@ class Conveyor:
         if done:
             self.commit_gate(src, ln, sha, True)  # CONVCOMMIT1: a review names sha: the event alone
         step = TEKINC_OTHER[tk["reviewer"]] if post else plan[len(done)]
-        nid = f"{step}-{src}"
+        nid = rerun or f"{step}-{src}"
         main, files = (tk["landed"], list(tk["files"])) if post else self.chain_verify(s, ln, sha)
         if main is None:
             if not post and step != "INT" and s.get("stack") and isinstance(files, str) \
@@ -9445,7 +9690,10 @@ class Conveyor:
         else:
             ap["chain_slices"] = ap.get("chain_slices", []) + [new]
         ap.setdefault("chain", {})[key] = record
-        if tk and not done:
+        if rerun:  # CODEXQUOTA1FIX3: in the same write as the row, so attention() knows the source of this id
+            old = ap.get("cdx_reruns")
+            ap["cdx_reruns"] = {**(old if isinstance(old, dict) else {}), rerun: src}
+        if tk and not done and not rerun:
             ap["tekinc_count"] = tk["n"]
         self.chain_pending.append(event)
         return None
@@ -9637,8 +9885,10 @@ class Conveyor:
             return
         if text is None:
             return skip("no report", key)
-        src = name.split("-", 1)[1]
         chain = ap.get("chain")
+        src = next((k.split("@")[0] for k, r in (chain.items() if isinstance(chain, dict) else ())
+                    if isinstance(r, dict) and isinstance(r.get("steps"), list) and name in r["steps"]
+                    and cdx_run_no(k.split("@")[0], name) > 1), name.split("-", 1)[1])  # CODEXQUOTA1: CDX-<src>R<n>
         # CONVAUTOFIX3 F2: only a review the chain itself recorded as a step; its sha is that record's
         keys = [k for k, r in (chain.items() if isinstance(chain, dict) else ())
                 if k.startswith(src + "@") and isinstance(r, dict) and isinstance(r.get("steps"), list)
@@ -9650,6 +9900,8 @@ class Conveyor:
         series = s.get("series") or src
         if not keys:  # not a chain step, so not counted for O74 (no series tag)
             return skip("review is not a recorded chain step", key)
+        if name.startswith("CDX-") and cdx_limit_only(text):  # CODEXQUOTA1: before the tag, it is no verdict
+            return skip("usage limit: not reviewed", key)
         tag["series"] = series
         sha = keys[-1].split("@", 1)[1]
         if not SHA_RE.fullmatch(sha):
@@ -12030,5 +12282,6 @@ if __name__ == "__main__":
         sys.exit(archive_cli(Conveyor(), "--dry-run" in sys.argv))
     main_conveyor = Conveyor(prune=start_detached, temp_watch=os.environ.get("TEMP"),
                       fetch=ntfy_poll, spawn=restart_task)
+    main_conveyor.codex_quota = _codex_state  # CODEXQUOTA1: only the production loop reads the limits
     main_conveyor.lease = n6_manager  # N6LEASECONV1: the production loop takes the N6 manager lease
     sys.exit(main_conveyor.loop(once="--once" in sys.argv))

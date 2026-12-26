@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import jarvis.codex
 from tests import adversarial
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -678,7 +679,8 @@ class TestInbox(Base):
                                   "preserved", "backlog", "breaker", "band", "attention",
                                   "attention_more", "outage_hold", "uv_prune_hold",
                                   "auth_hold", "usage_stale", "usage_stale_s",
-                                  "pass_ms", "pass_total_ms", "train_gather"})
+                                  "pass_ms", "pass_total_ms", "train_gather",
+                                  "codex_quota", "codex_quota_why"})
         self.assertFalse(s["paused"])
         self.assertIsNone(s["last_error"])
         (lane,) = s["lanes"]
@@ -18627,6 +18629,60 @@ class TestAttentionSettle(Base):
         # stems never match stems: CONVFIX61 does not settle CONVFIX62, nor N6X-PSR2 its sibling N6XFIX2RB
         self.assertEqual(self.ids(lanes), ["CONVFIX62", "N6XFIX2RB"])
 
+    def reruns(self, value):
+        """autopilot.json as the chain leaves it, with this rerun record."""
+        self.c.auto_file.parent.mkdir(parents=True, exist_ok=True)
+        self.c.auto_file.write_text(json.dumps({"since": 1, "cdx_reruns": value}), encoding="utf-8")
+
+    def test_a_recorded_rerun_of_a_codex_review_shares_its_series(self):  # CODEXQUOTA1FIX3 F11
+        t0 = self.t
+        self.landed("CODEXQUOTA1,ASTRA1FR2,N6X", t0 + 100)
+        self.reruns({"CDX-CODEXQUOTA1R2": "CODEXQUOTA1", "CDX-ASTRA1FR2R2": "ASTRA1FR2", "CDX-N6XFIX2R3": "N6XFIX2"})
+        lanes = {n: {"finished_ts": t0, "status": "FAIL"}
+                 for n in ("CDX-CODEXQUOTA1R2", "CODEXQUOTA1R2", "CDX-OTHER1R2", "CDX-ASTRA1FR2", "CDX-ASTRA1FR2R2",
+                           "CDX-N6XFIX2R3")}
+        self.t = t0 + 200
+        self.assertEqual(sorted(self.ids(lanes)), ["CDX-OTHER1R2", "CODEXQUOTA1R2"])
+
+    def test_neg_a_recorded_rerun_is_not_settled_by_the_slice_its_id_spells(self):  # CODEXQUOTA1FIX3 F11
+        t0 = self.t
+        self.reruns({"CDX-ASTRA1FR2": "ASTRA1F"})  # the rerun of ASTRA1F's review; ASTRA1FR2 is another slice
+        lanes = {"CDX-ASTRA1FR2": {"finished_ts": t0, "status": "FAIL"}}
+        self.landed("ASTRA1FR2", t0 + 100)
+        self.t = t0 + 200
+        self.assertEqual(self.ids(lanes), ["CDX-ASTRA1FR2"])
+        self.landed("ASTRA1F", t0 + 150)
+        self.assertEqual(self.ids(lanes), [])
+
+    def test_neg_an_id_is_never_a_rerun_by_its_spelling(self):  # CODEXQUOTA1FIX3 F11: real sources end in R<n>
+        for name, own in (("CDX-ASTRA1FR2", "ASTRA1FR2"), ("CDX-BRAINOUTCANARY1R2", "BRAINOUTCANARY1R2"),
+                          ("CDX-DICTAVAIL1R3", "DICTAVAIL1R3"), ("cdx-N6XR99", "N6XR99"), ("CDX-SRCR2", "SRCR2"),
+                          ("CDX-ASTRA1FR2R2", "ASTRA1FR2R2")):
+            self.assertEqual(conveyor.series_stems(name), [own])
+        t0 = self.t
+        self.landed("ASTRA1F,BRAINOUTCANARY1,DICTAVAIL1", t0 + 100)  # other slices, landed after these reviews
+        names = ["CDX-ASTRA1FR2", "CDX-BRAINOUTCANARY1R2", "CDX-DICTAVAIL1R3"]
+        lanes = {n: {"finished_ts": t0, "status": "FAIL"} for n in names}
+        self.t = t0 + 200
+        self.assertEqual(sorted(self.ids(lanes)), names)  # no autopilot.json at all
+        self.reruns({"CDX-OTHERR2": "ASTRA1F"})
+        self.assertEqual(sorted(self.ids(lanes)), names)
+
+    def test_neg_an_odd_rerun_record_settles_nothing(self):  # CODEXQUOTA1FIX3 F11
+        t0 = self.t
+        self.landed("SRC", t0 + 100)
+        lanes = {"CDX-SRCR2": {"finished_ts": t0, "status": "FAIL"}}
+        self.t = t0 + 200
+        for odd in (None, [], ["CDX-SRCR2"], "SRC", 7, {}, {"CDX-SRCR2": None}, {"CDX-SRCR2": 2}, {"CDX-SRCR2": ["SRC"]},
+                    {"CDX-SRCR2": {"SRC": 1}}, {"CDX-SRCR2": ""}, {"CDX-SRCR2": "FIX" * 5000}, {"cdx-srcr2": "SRC"}):
+            with self.subTest(str(odd)[:40]):
+                self.reruns(odd)
+                self.assertEqual(self.ids(lanes), ["CDX-SRCR2"])
+        self.c.auto_file.write_text("{not json", encoding="utf-8")
+        self.assertIn("CDX-SRCR2", self.ids(lanes))  # beside the item for the torn file itself
+        self.reruns({"CDX-SRCR2": "SRC"})
+        self.assertEqual(self.ids(lanes), [])
+
     def test_neg_junk_and_future_landings_settle_nothing(self):  # ATTN1FIX review: budget, future ts, empty name
         t0 = self.t
         self.landed("A1", t0 + 10)
@@ -19112,6 +19168,708 @@ class TestTrainMax(TestChain):
 
 for _name in [n for n in dir(TestChain) if n.startswith("test")]:
     setattr(TestTrainMax, _name, None)  # inherited TestChain tests stay in TestChain
+
+
+class QuotaFixture:
+    """CODEXQUOTA1: codex_state()'s real answer shape from a fake reader; the clock is the test's."""
+    WEEK = 7 * 24 * 3600
+
+    def quota(self, used=100.0, limit=True, reset=3 * 24 * 3600, credits=False, five=12.0, **kw):
+        q = {"primary": {"used_percent": five, "window_minutes": 300, "resets_at": int(self.t) + 3600},
+             "secondary": {"used_percent": used, "window_minutes": 10080, "resets_at": int(self.t) + reset},
+             "has_credits": credits, "checked_at": int(self.t), **kw}
+        if limit:
+            q["limit_reached"] = True
+        return {"status": "available", "models": [], "quota": {k: v for k, v in q.items() if v is not None}}
+
+    def read(self, state):
+        """One reading: started by one pass, joined here, taken by the next."""
+        self.reads = getattr(self, "reads", 0)
+
+        def reader():
+            self.reads += 1
+            if isinstance(state, Exception):
+                raise state
+            return state
+        self.c.codex_quota = reader
+        self.c.pass_once()
+        run = self.c.quota_run
+        self.assertIsNotNone(run, "no reading was due")
+        run["thread"].join(30)
+        self.c.pass_once()
+        self.assertIsNone(self.c.quota_run)
+
+    def settle(self):
+        """Join a running reading and take its answer; fine when none runs."""
+        if self.c.quota_run:
+            self.c.quota_run["thread"].join(30)
+        self.c.pass_once()
+
+    def at(self, sec):
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(int(sec)))
+
+
+class TestCodexQuota(QuotaFixture, AutopilotBase):
+    """CODEXQUOTA1: the reading, the warning and the hold."""
+    REAL = staticmethod(jarvis.codex.codex_state)  # taken at import, before setUpModule replaces it
+    LIMIT = (f"LABEL: Codex gpt-6.2-sol, read-only sandbox, tools off\nCOMMIT: {'c' * 40}\nCODEX RUN: rc=1 calls=1\n"
+             "CODEX STOP: usage_limit until Dec 27th, 2026 1:33 AM\nFINDINGS: none\n")
+
+    def named(self, extra=None, name="CDX-OLD", status="BLOCKED", ago=0):
+        """A finished CDX lane in lanes.json with its report on disk."""
+        p = self.report(name, status)
+        p.write_text(f"STATUS: {status}\n{self.LIMIT if extra is None else extra}", encoding="utf-8")
+        return {name: {"finished": True, "status": status, "finished_ts": self.t - ago, "report": str(p)}}
+
+    def test_limit_holds_cdx_rows_only(self):
+        self.read(self.quota())
+        back = self.at(self.t + 3 * 24 * 3600)
+        self.drop("CDX-IN.md", HDR.format("CDX-IN") + "body\n")
+        self.drop("cdx-low.md", HDR.format("cdx-low") + "body\n")
+        self.drop("OTHERIN.md", HDR.format("OTHERIN") + "body\n")
+        self.backlog({"id": "CDX-A"}, {"id": "B"})
+        self.c.pass_once()
+        self.c.pass_once()
+        self.assertEqual(sorted(self.fake.bg_names()), ["B", "OTHERIN"])
+        self.assertEqual(self.view()["CDX-A"], f"Codex quota, back {back}")
+        self.assertTrue((self.base / "inbox" / "CDX-IN.md").exists())
+        self.assertEqual(self.status()["codex_quota"], {
+            "used_primary": 12.0, "used_secondary": 100.0, "reset_primary": self.at(self.t + 3600),
+            "reset_secondary": back, "limit_reached": True, "read_at": self.at(self.t)})
+        self.assertIsNone(self.status()["codex_quota_why"])
+        self.assertEqual(self.pushes, [])  # no phone message
+
+    def test_no_limit_starts_cdx_rows(self):
+        self.read(self.quota(used=99.0, limit=False))
+        self.backlog({"id": "CDX-A"})
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["CDX-A"])
+
+    def test_hold_ends_at_reset_and_on_a_fresh_reading(self):
+        self.read(self.quota(reset=1800, five=100.0, primary=None))
+        t = self.t
+        self.t = t + 1799
+        self.assertEqual(self.c.quota_hold(), f"Codex quota, back {self.at(t + 1800)}")
+        self.t = t + 1800
+        self.assertIsNone(self.c.quota_hold())  # by itself, no new reading taken
+        self.read(self.quota())
+        self.assertIsNotNone(self.c.quota_hold())
+        self.t += 900
+        self.read(self.quota(used=3.0, limit=False))
+        self.assertIsNone(self.c.quota_hold())
+
+    def test_back_is_the_last_full_window(self):
+        self.read(self.quota(used=40.0, five=100.0))  # the 5-hour window alone is full
+        self.assertEqual(self.c.quota_hold(), f"Codex quota, back {self.at(self.t + 3600)}")
+
+    def test_neg_stale_or_unreadable_state_holds_nothing(self):
+        self.read(self.quota())
+        t = self.t
+        self.t = t + 3600
+        self.assertIsNotNone(self.c.quota_hold())
+        for off in (3601, -1):  # older than 60 minutes; read in the future (the clock went back)
+            self.t = t + off
+            self.assertIsNone(self.c.quota_hold(), off)
+        self.t = t + 900
+        self.read(OSError("no app-server"))
+        self.assertIsNone(self.status()["codex_quota"])
+        self.assertEqual(self.status()["codex_quota_why"], "Codex state: OSError")
+        self.backlog({"id": "CDX-A"})
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["CDX-A"])
+
+    def test_odd_states_are_unreadable(self):
+        now = self.t
+        win = {"used_percent": 5.0, "window_minutes": 300, "resets_at": int(now) + 9}
+        self.assertIsNone(conveyor.quota_view(self.quota(), now)[1])
+        self.assertIsNone(conveyor.quota_view(self.quota(primary=None), now)[1])
+        for name, bad in {
+            "status": {**self.quota(), "status": "not_logged_in"}, "no quota": {"status": "available"},
+            "list": [], "none": None, "status type": {"status": ["x"]},
+            "no time": self.quota(checked_at=None), "bool time": self.quota(checked_at=True),
+            "old": self.quota(checked_at=int(now) - 3600), "future": self.quota(checked_at=int(now) + 61),
+            "limit": self.quota(limit=False, limit_reached=False), "limit text": self.quota(limit=False, limit_reached="yes"),
+            "credits": self.quota(credits="0"), "no window": self.quota(primary=None, secondary=None),
+            "window list": self.quota(primary=[1]), "used text": self.quota(primary={**win, "used_percent": "5"}),
+            "used bool": self.quota(primary={**win, "used_percent": True}), "nan": self.quota(primary={**win, "used_percent": float("nan")}),
+            "negative": self.quota(primary={**win, "used_percent": -1}), "minutes": self.quota(primary={**win, "window_minutes": 3e2}),
+            "reset text": self.quota(primary={**win, "resets_at": "9"}), "reset negative": self.quota(primary={**win, "resets_at": -1}),
+            "reset huge": self.quota(primary={**win, "resets_at": 1 << 40}),
+        }.items():
+            with self.subTest(name):
+                view, why = conveyor.quota_view(bad, now + 1 if name == "old" else now)
+                self.assertIsNone(view)
+                self.assertTrue(why)
+        adversarial.each(self, adversarial.HOSTILE_TEXT + adversarial.HOSTILE_NUMBERS,
+                         lambda v: self.assertIsNone(conveyor.quota_view({"status": v, "quota": v}, now)[0]))
+
+    def test_real_codex_state_answer(self):  # C14 e: the producer's own shaping of the app-server's answer
+        raw = {"rateLimits": {"primary": {"usedPercent": 7, "windowDurationMins": 300, "resetsAt": int(self.t) + 60},
+                              "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": int(self.t) + 600},
+                              "credits": {"hasCredits": False}, "rateLimitReachedType": "secondary"}}
+        with mock.patch.multiple(jarvis.codex, codex_executable=lambda: "codex", prohibited_env_present=lambda: False,
+                                 _cached_catalog=lambda exe: [], time=types.SimpleNamespace(time=lambda: self.t),
+                                 _app_server=lambda *a, **k: {
+                                     "account/read": {"account": {"type": "chatgpt", "planType": "plus"}},
+                                     "account/rateLimits/read": raw}):
+            state = self.REAL(cached_catalog=True)
+        self.assertEqual(conveyor.quota_view(state, self.t), (
+            {"primary": {"used": 7, "reset": int(self.t) + 60, "week": False},
+             "secondary": {"used": 100, "reset": int(self.t) + 600, "week": True},
+             "limit": True, "credits": False, "at": int(self.t)}, None))
+
+    def test_neg_credits_hold(self):
+        self.read(self.quota(used=5.0, limit=False, credits=True))
+        self.backlog({"id": "CDX-A"}, {"id": "B"})
+        self.c.pass_once()
+        self.assertEqual(self.view()["CDX-A"], "Codex quota, credits could be spent")
+        self.assertEqual(self.fake.bg_names(), ["B"])
+        self.t += 900
+        self.read(self.quota(used=5.0, limit=False, credits=None))  # unknown: as CodexWorker.admit()
+        self.assertEqual(self.c.quota_hold(), "Codex quota, credits could be spent")
+        self.t += 900
+        self.read(self.quota(used=5.0, limit=False))
+        self.assertIsNone(self.c.quota_hold())
+
+    # ---- the event: claimed first, once per window and step
+    def steps(self):
+        return [(e["step"], e["percent"], e["reset"]) for e in self.ev("codex_quota")]
+
+    def view_of(self, **kw):
+        return conveyor.quota_view(self.quota(limit=False, **kw), self.t)[0]
+
+    def test_quota_event_once_per_step(self):
+        back = self.at(self.t + 3 * 24 * 3600)
+        reset = int(self.t) + 3 * 24 * 3600
+        want = []
+        for used, new in ((59.9, []), (60.0, [60]), (79.0, []), (81.5, [80]), (94.9, []), (95.0, [95]), (100.0, [])):
+            self.read(self.quota(used=used, limit=False, reset=reset - int(self.t)))
+            want += [(s, used, back) for s in new]
+            self.assertEqual(self.steps(), want, used)
+            self.t += 900
+        self.c.quota_steps(self.view_of(used=99.0, reset=reset - int(self.t) + 12 * 3600))  # the same window, jitter
+        self.assertEqual(self.steps(), want)
+        self.c.quota_steps(self.view_of(used=61.0, reset=reset - int(self.t) + 7 * 24 * 3600))  # the next window
+        self.assertEqual([s[0] for s in self.steps()], [60, 80, 95, 60])
+        self.assertEqual(self.pushes, [])
+
+    def test_no_event_without_a_weekly_window(self):
+        self.c.quota_steps(self.view_of(secondary=None, five=99.0))
+        self.assertEqual(self.steps(), [])
+
+    def test_event_is_claimed_before_it_is_sent(self):
+        view, real, seen = self.view_of(used=60.0), self.c.event, []
+
+        def event(kind, **kw):
+            if kind == "codex_quota" and not seen:
+                seen.append(json.loads((self.base / "pager.json").read_text(encoding="utf-8"))["codex_quota"]["steps"])
+                self.c.quota_steps(view)  # a second caller between the claim and the event
+            return real(kind, **kw)
+        with mock.patch.object(self.c, "event", event):
+            self.c.quota_steps(view)
+        self.assertEqual((seen, len(self.steps())), ([[60]], 1))
+
+    def test_event_that_raises_keeps_its_claim(self):
+        view, real = self.view_of(used=60.0), self.c.event
+
+        def event(kind, **kw):
+            real(kind, **kw)
+            raise OSError("disk")  # after the line was written: nobody knows
+        with mock.patch.object(self.c, "event", event), self.assertRaises(OSError):
+            self.c.quota_steps(view)
+        self.c.quota_steps(view)
+        self.assertEqual(len(self.steps()), 1)
+
+    def test_neg_unwritten_claim_sends_nothing(self):
+        view, real = self.view_of(used=60.0), self.c.write_atomic
+        self.c.write_atomic = lambda p, t, *a, **k: False if Path(p).name == "pager.json" else real(p, t, *a, **k)
+        self.c.quota_steps(view)
+        self.assertEqual(self.steps(), [])
+        self.c.write_atomic = real
+        self.c.quota_steps(view)  # released, so the next reading announces it
+        self.assertEqual([s[0] for s in self.steps()], [60])
+
+    def test_hand_edited_claims_never_raise(self):
+        for bad in ([], "x", 7, {"reset": "9", "steps": [60]}, {"reset": True, "steps": [60]},
+                    {"reset": int(self.t) + 3 * 24 * 3600, "steps": "60"}, {"steps": [60]},
+                    {"reset": int(self.t) + 3 * 24 * 3600, "steps": 5}):
+            with self.subTest(bad=bad):
+                n = len(self.steps())
+                self.c.pager_flag("codex_quota", bad)
+                self.c.quota_steps(self.view_of(used=60.0))
+                self.assertEqual(len(self.steps()), n + 1)
+
+    # ---- the reading: outside the pass, at most every 15 minutes
+    def test_pass_does_not_wait_for_the_state(self):
+        go, reads = threading.Event(), []
+        self.addCleanup(go.set)
+
+        def reader():
+            reads.append(1)
+            go.wait(120)
+            return self.quota()
+        self.c.codex_quota = reader
+        self.backlog({"id": "CDX-A"})
+        self.c.pass_once()  # returns while the reader is still blocked
+        run = self.c.quota_run
+        self.assertTrue(run["thread"].is_alive() and run["thread"].daemon)
+        self.assertEqual(self.fake.bg_names(), ["CDX-A"])  # no answer yet holds nothing
+        self.assertEqual((self.status()["codex_quota"], self.status()["codex_quota_why"]), (None, "not read yet"))
+        self.t += 60
+        self.c.pass_once()
+        self.assertFalse(run["late"])
+        self.t += 1
+        self.c.pass_once()
+        self.assertEqual(self.status()["codex_quota_why"], "Codex state: no answer in time")
+        self.t += 900
+        self.c.pass_once()  # due again, but the late one still lives: never two at once
+        self.assertEqual((len(reads), self.c.quota_run is run), (1, True))
+        go.set()
+        run["thread"].join(30)
+        self.c.pass_once()  # the late answer is dropped and the next reading starts
+        self.assertIsNot(self.c.quota_run, run)
+        self.assertIsNone(self.c.quota_state)
+        self.settle()
+        self.assertEqual((len(reads), self.c.quota_state["limit"]), (2, True))
+
+    def test_one_reading_per_15_minutes(self):
+        self.read(self.quota())
+        self.t += 899
+        self.c.pass_once()
+        self.assertEqual((self.reads, self.c.quota_run), (1, None))
+        self.t += 1
+        self.c.pass_once()
+        self.settle()
+        self.assertEqual(self.reads, 2)
+        self.t -= 5000  # the clock went back: read again, never wait for it to catch up
+        self.c.pass_once()
+        self.settle()
+        self.assertEqual(self.reads, 3)
+
+    def test_limit_report_is_read_after_once_and_holds(self):
+        self.read(self.quota(used=97.0, limit=False))
+        self.t += 60
+        lanes = self.named()
+        self.c.quota_tick(lanes)
+        self.assertEqual(self.c.quota_hold(), f"Codex quota, back {self.at(self.t - 60 + 3 * 24 * 3600)}")
+        self.c.quota_run["thread"].join(30)
+        for _ in range(3):
+            self.c.quota_tick(lanes)
+        self.assertEqual((self.reads, self.c.quota_run), (2, None))  # once, not on every pass
+        self.assertIsNone(self.c.quota_hold())  # the fresh reading says the limit is not reached
+
+    def test_only_a_recent_blocked_cdx_limit_report_counts(self):
+        self.c.codex_quota = lambda: self.quota()
+        for label, lanes, want in (
+                ("limit", self.named(), 1), ("low", self.named(name="cdx-low"), 1),
+                ("other lane", self.named(name="CLREV-X"), 0), ("passed", self.named(name="CDX-P", status="PASS"), 0),
+                ("limit text of a lane that is not BLOCKED", {"CDX-Q": {**self.named(name="CDX-Q")["CDX-Q"], "status": "PASS"}}, 0),
+                ("finding", self.named("F1 MAJOR usage limit is wrong\n", name="CDX-F"), 0),
+                ("a week old", self.named(name="CDX-W", ago=7 * 24 * 3600), 0), ("future", self.named(name="CDX-Z", ago=-1), 0),
+                ("no report", {"CDX-N": {**self.named(name="CDX-N")["CDX-N"], "report": str(self.root / "none.md")}}, 0),
+                ("odd report", {"CDX-O": {"status": "BLOCKED", "finished_ts": self.t, "report": None}}, 0),
+                ("odd time", {"CDX-T": {**self.named(name="CDX-T")["CDX-T"], "finished_ts": "1"}}, 0),
+                ("odd row", {"CDX-R": [], **self.named()}, 1)):
+            with self.subTest(label):
+                self.c.quota_scan(lanes, self.t)
+                self.assertEqual(len(self.c.quota_named), want)
+
+    def test_report_is_read_once(self):
+        lanes = self.named()
+        with mock.patch.object(conveyor, "report_pin", wraps=conveyor.report_pin) as pin:
+            for _ in range(3):
+                self.c.quota_scan(lanes, self.t)
+        self.assertEqual((pin.call_count, self.c.quota_named), (1, [self.t]))
+
+    def test_quota_error_does_not_stop_the_pass(self):
+        self.backlog({"id": "B"})
+        self.c.codex_quota = lambda: self.quota()
+        with mock.patch.object(self.c, "quota_tick", side_effect=RuntimeError("x")):
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["B"])
+
+    def test_main_wires_the_real_reader(self):
+        with open(conveyor.__file__, encoding="utf-8") as f:
+            self.assertIn("\n    main_conveyor.codex_quota = _codex_state  #", f.read())
+        self.assertEqual(conveyor._codex_state.__module__, "conveyor_workers")
+
+    def test_no_reader_reads_nothing(self):
+        self.c.pass_once()
+        self.assertEqual((self.c.quota_run, self.status()["codex_quota"]), (None, None))
+
+
+class TestCodexQuotaChain(QuotaFixture, TestReviewAutoFix):
+    """CODEXQUOTA1: a CDX step the usage limit stopped is "not reviewed" and is queued once more."""
+    LIMIT = TestCodexQuota.LIMIT
+    LABEL = "LABEL: Codex gpt-6.2-sol, read-only sandbox, tools off\n"
+    # the closed form: with a run line, exactly as the template asks for it, and with every label it knows
+    REAL = ("STATUS: BLOCKED\n" + LIMIT,
+            f"STATUS: BLOCKED\n{LABEL}COMMIT: {'c' * 40}\nCODEX STOP: usage_limit\nFINDINGS: none\n",
+            f"STATUS: BLOCKED\n{LABEL}BRANCH: none\nCOMMIT: {'c' * 40}\nPARENT: {'b' * 40}\nFILES: none\n\n"
+            "CODEX RUN: rc=1 calls=1\nCODEX STOP: usage_limit until 5:50 PM\nFINDINGS: none\nCHANGED ASSERTS: none\n"
+            "GIT STATUS --SHORT: clean\n")
+
+    def to_limit(self):
+        self.start(**self.T2_CHAIN)
+        self.finish("SRC", "PASS", extra=self.PICK)
+        self.finish("CLREV-SRC", "PASS", extra=self.REVPICK)
+        self.finish("CDX-SRC", "BLOCKED", extra=self.LIMIT)
+
+    def state_is(self, asked=0, **kw):
+        """The conveyor's last reading, `asked` seconds from now."""
+        view, why = conveyor.quota_view(self.quota(**kw), self.t)
+        self.assertIsNone(why)
+        self.c.codex_quota = lambda: self.quota(**kw)
+        self.c.quota_state = self.c.quota_last = dict(view, asked=self.t + asked)
+
+    def step(self, text=None, done=("CLREV-SRC", "CDX-SRC"), rec=None, ids=(), ago=60, more=None, **kw):
+        """One chain_step call whose last recorded step is BLOCKED with `text`: (reason, new ids)."""
+        self.commit(("jarvis/x.py",))
+        lanes = {d: self.step_ln(d) for d in done[:-1]}
+        lanes[done[-1]] = {**self.step_ln(done[-1], "BLOCKED"), "finished_ts": self.t - ago}
+        Path(lanes[done[-1]]["report"]).write_text(self.REAL[0] if text is None else text, encoding="utf-8")
+        lanes.update(more or {})
+        s = {"id": "SRC", **self.T2_CHAIN, "files": ["jarvis/x.py"], **kw}
+        self.git.fail.setdefault(self.PIN + ("rev-list",), (0, f"{self.SHA} {self.git.main}\n"))
+        self.src_prompt(s)
+        self.c.chain_pending = []
+        self.ap = {"chain": {f"SRC@{self.SHA}": {"steps": list(done), "at": 1, **(rec or {})}}}
+        why = self.c.chain_step(s, self.src_ln(), lanes, self.ap, set(ids))
+        return why, [x["id"] for x in self.ap.get("chain_slices", [])]
+
+    def test_limit_block_is_rerun_with_a_new_id(self):
+        self.to_limit()
+        self.assertEqual(self.ids(), ["CLREV-SRC", "CDX-SRC"])
+        self.read(self.quota())
+        self.c.pass_once()
+        self.assertEqual(self.ids(), ["CLREV-SRC", "CDX-SRC"])  # held: nothing is queued yet
+        self.t += 900
+        real = self.failing_write("autopilot.json")
+        self.read(self.quota(used=1.0, limit=False))
+        self.assertEqual(self.ids(), ["CLREV-SRC", "CDX-SRC"])  # record and row are one write: neither is there
+        self.assertNotIn("cdx_reruns", self.state())
+        self.c.write_atomic = real
+        for _ in range(3):
+            self.c.pass_once()
+        self.assertEqual(self.ids(), ["CLREV-SRC", "CDX-SRC", "CDX-SRCR2"])
+        self.assertEqual(self.state()["cdx_reruns"], {"CDX-SRCR2": "SRC"})  # CODEXQUOTA1FIX3 F11
+        self.assertEqual(self.state()["chain"][f"SRC@{self.SHA}"]["steps"], ["CLREV-SRC", "CDX-SRCR2"])
+        txt = self.prompt("CDX-SRCR2").read_text(encoding="utf-8")
+        self.assertIn("lane=CDX-SRCR2 ", txt.splitlines()[0])
+        self.assertIn(self.SHA, txt)
+        self.assertIn("build/reports/CDX-SRCR2.md", txt)
+        self.assertIn("CDX-SRCR2", self.fake.bg_names())
+        self.t += 60
+        self.c.codex_quota = lambda: self.quota()
+        self.finish("CDX-SRCR2", "BLOCKED", extra=self.LIMIT)  # and again
+        self.settle()
+        self.assertNotIn("CDX-SRCR3", self.ids())
+        self.t += 900
+        self.read(self.quota(used=1.0, limit=False))
+        self.c.pass_once()
+        self.assertEqual(self.ids()[-1], "CDX-SRCR3")
+        self.assertEqual(self.state()["cdx_reruns"], {"CDX-SRCR2": "SRC", "CDX-SRCR3": "SRC"})
+        self.t += 60
+        self.finish("CDX-SRCR3", "PASS", extra=self.CDXPICK)
+        self.assertEqual(self.ids(), ["CLREV-SRC", "CDX-SRC", "CDX-SRCR2", "CDX-SRCR3", "INT-SRC"])
+        self.assertEqual((self.ev("chain_refused"), self.ev("autofix_queued")), ([], []))
+        # no new phone message: only the old page for a BLOCKED lane nobody acked (no heartbeat file here)
+        self.assertEqual([p for p in self.pushes if "30 dk tepki vermedi: CDX-SRC" not in p], [])
+        self.assertEqual(self.state()["chain"][f"SRC@{self.SHA}"]["steps"],
+                         ["CLREV-SRC", "CDX-SRCR3", "INT-SRC"])
+        self.no_authority()
+
+    def test_real_limit_reports_are_rerun(self):
+        self.state_is(used=1.0, limit=False)
+        for text in self.REAL:
+            with self.subTest(text[:60]):
+                self.assertEqual(self.step(text), (None, ["CDX-SRCR2"]))
+
+    def test_neg_blocked_with_a_finding_is_not_rerun(self):
+        self.state_is(used=1.0, limit=False)
+        ok = self.REAL[0]
+        for label, text in {
+            "major": ok + "F1 MAJOR scripts/a.py:1 - open\n", "blocker": ok + "F2 BLOCKER: x\n", "low": ok + "- f1 major x\n",
+            "rc=0": ok.replace("rc=1", "rc=0"), "second run rc=0": ok + "CODEX RUN: rc=0 calls=1\n",
+            "two statuses": ok + "STATUS: PASS\n", "passed": ok.replace("STATUS: BLOCKED", "STATUS: PASS"),
+            "other reason": ok.replace("usage_limit", "sandbox_error"),
+            "prose": ok.replace("CODEX STOP: usage_limit", "The usage limit code is fine"),
+        }.items():
+            with self.subTest(label):
+                self.assertFalse(conveyor.cdx_limit_only(text))
+                why, new = self.step(text)
+                self.assertTrue(why)
+                self.assertEqual(new, [])
+        for odd in (None, b"STATUS: BLOCKED", 7, [], ""):
+            self.assertFalse(conveyor.cdx_limit_only(odd))
+
+    def refused(self, texts):
+        """Every text holds a verdict or another block reason: never "not reviewed", and no rerun is queued."""
+        self.state_is(used=1.0, limit=False)
+        for text in texts:
+            with self.subTest(text[-90:]):
+                self.assertFalse(conveyor.cdx_limit_only(text))
+                why, new = self.step(text)
+                self.assertTrue(why)
+                self.assertEqual(new, [])
+
+    def test_neg_a_finding_in_any_form_is_a_verdict(self):  # CODEXQUOTA1FIX F1
+        self.refused(self.REAL[0] + x + "\n" for x in (
+            "F1 [MAJOR]: scripts/a.py:1 - open", "F1 (MAJOR): x", "F1. MAJOR: x", "MAJOR: x", "F1 HIGH: x", "CRITICAL: x",
+            # forms the review did not name
+            "P1: x", "1. **P1** x", "F1) x is open", "[F1] x", "F1: x", "F1, MINOR: x", "F1MAJOR x", "Finding 1 - x", "### Finding: x",
+            "2 findings are open", "MINOR: x", "Severity: high", "CHECK: one Major problem is open", "FINDINGS: one open problem",
+            "FINDINGS: none, but see a.py:3", "| F1 | MAJOR | x |", "F1 NIT: x, and a data-loss case",
+            "NOTE: one finding: a.py:3 drops the lock", "OPEN ISSUES: F1: a.py:3 drops the lock", "There is 1 open problem, a.py:3",
+            "F-1: a.py:3", "F#1: x", "RUNS: F 1 is open", "CHECK: sev1 x", "BUG: x", "CHECK: a bug in a.py", "Issue 1: x", "S E V: x",
+            "OPEN ISSUES: Codex found that a retry ignores the usage limit", "CODEX: reviewed the code that reads the usage limit",
+            "\u041cAJOR: x", "\uff261 \uff2dAJOR: x", "\u24bb1: x", "M\u200bAJOR: x", "text\rF1 [x]", "text\x0bF1 x", "text\u2028F1 x"))
+
+    def test_neg_a_grave_word_in_a_fact_line_is_a_verdict(self):  # CODEXQUOTA1FIX2 F1
+        words = ("P0", "P1", "P2", "P3", "[P1]", "blocking", "severe", "serious", "fatal", "data loss", "blocker", "major", "critical",
+                 "high", "medium",
+                 # forms the review did not name
+                 "(P3)", "**p2**", "P-1", "data-loss", "data_loss", "Majors", "MAJOR_", "minor_1", "nits", "bug_7", "a defect:",
+                 "regression:", "vulnerability:", "deadlock:", "crashes:", "unsafe:")
+        self.refused(self.REAL[0] + f"CHECK: partial codex output: {w} Release the lock in scripts/a.py\n" for w in words)
+        self.refused(self.REAL[0] + x + "\n" for x in (
+            "CHECK: blocking defect in the merge gate", "RUNS: codex exec, 1 call, one P1 came back", "NEXT: close the severe one",
+            "NOT DONE: the fatal one is open", "FILES: scripts/a.py (serious)", "CHECK: no finding is P3, two are P1"))
+
+    def test_neg_a_finding_in_an_odd_form_is_a_verdict(self):  # CODEXQUOTA1FIX2 F1: a count or a separator is a word edge
+        self.refused(self.REAL[0] + x + "\n" for x in (
+            "CHECK: MAJOR1: the lock", "CHECK: BLOCKER2 in the gate", "CHECK: 1BLOCKER", "CHECK: MAJORx2", "RUNS: 3P1s", "RUNS: 2xMAJOR",
+            "CHECK: data\u2011loss", "CHECK: data\u2014loss", "CHECK: data/loss", "CHECK: data.loss", "NEXT: close the race-condition",
+            "NEXT: the race_condition", "CHECK: race\u00a0condition", "CHECK: race  condition", "CHECK: dead-lock in the gate",
+            "CHECK: 2 issues in the gate", "NOT DONE: security issue", "CHECK: it crashed", "CHECK: the gate leaked it", "CHECK: buggy lock",
+            "NEXT: fixes slice", "CHECK: scripts/a.py:L12 lock", "CHECK: scripts/a.py line 12", "CHECK: scripts/a.py#L12",
+            "CHECK: codex rc is 0",
+            # a calm phrase never covers what stands beside it
+            "CHECK: findings: none closed, two open", "CHECK: no findings closed, both are open", "NOT DONE: no finding was fixed",
+            "CHECK: no codex finding is closed", "CHECK: effort=major", "CHECK: effort=blocker lock",
+            "NEXT: no fix slice yet, wanted SRCFIX: close the lock", "NEXT: no fix slice exists for it; write SRCFIX",
+            "CHECK: not about a defect but a P1", "CHECK: not a problem, two defects"))
+
+    def test_neg_prose_on_any_line_is_a_verdict(self):  # CODEXQUOTA1FIX3 F1 F3 F4 F5: no line is read for its meaning
+        self.refused(self.REAL[1] + x + "\n" for x in (
+            "CHECK: Retrying a payment charges the customer twice", "CHECK: the timeout path never releases the lock",
+            "CODEX RESULT: CDX-F1-MAJOR", "CHECK: cdx-p1-data-loss-blocker", "CHECK: https://chatgpt.com/major/blocker",
+            "REASON: cdx-p1-data-loss-blocker", "REASON: Codex exec error; usage limit: 40% used", "BLOCK REASON: local file error",
+            "BLOCK REASON: Codex usage limit\nBLOCK REASON: local file error",
+            # forms the review did not name: harmless words, another label, no label, markdown, an indent, another case
+            "CHECK: ok", "NOTE: none", "REASON: Codex usage limit", "NEXT: run it again", "OPEN ISSUES: none", "x", "-", ":",
+            "CDX: none", "- COMMIT: none", "  FILES: none", "\tFILES: none", "> FILES: none", "**FILES:** none", "files: none",
+            "FILES : none", "FILES none", "FILES: the retry charges twice", "BRANCH: cdx-p1-data-loss", "PARENT: none, a.py drops it",
+            "CHANGED ASSERTS: none, but a.py drops it", "GIT STATUS: clean, a.py drops it", "GIT STATUS --SHORT:  M a.py"))
+
+    def test_neg_old_prose_reports_are_no_quota_stop(self):  # the orchestrator reruns those by hand
+        head = f"STATUS: BLOCKED\n{self.LABEL}COMMIT: {'c' * 40}\nCODEX RUN: rc=1 calls=1\n"
+        self.refused([
+            head + "BLOCK REASON: Codex usage limit; it can be tried again at Dec 27th, 2026 1:33 AM.\nFINDINGS: none\n",
+            head + "REASON: Codex weekly usage limit reached\nFINDINGS: none\n",  # F6: the CODEX STOP line says it now
+            head + "OPEN ISSUES: BLOCKED BECAUSE: Codex usage limit\nFINDINGS: none\n",
+            f"STATUS: BLOCKED: Codex exited rc=1, account quota exhausted, reset later\nCOMMIT: {'c' * 40}\n"])
+
+    def test_neg_the_stop_line_stands_once_in_its_form(self):  # CODEXQUOTA1FIX3 F4 F5
+        line = "CODEX STOP: usage_limit"
+        self.refused(self.REAL[1].replace(line, x) for x in (
+            "", f"{line}\n{line}", f"{line}\n{line} until 5:50 PM", "CODEX STOP: usage limit", "CODEX STOP: usage_limit: 40% used",
+            "CODEX STOP: not usage_limit", "CODEX STOP: USAGE_LIMIT", "CODEX STOP: usage_limits", "CODEX STOP: usage_limit?", "CODEX STOP:",
+            "CODEX STOP: none", "CODEX STOP: usage_limit, auth_error", "codex stop: usage_limit", f"- {line}", f"`{line}`",
+            f"{line} until", f"{line} until the lock in a.py is released", f"{line} until F1 is closed", f"{line} until 5:50 PM MAJOR",
+            f"{line} until 25:00", f"{line} until Dec 27th, 2026 1:33 AM, F1 is open", f"{line} until Dec 99th", f"{line} until 40%",
+            f"{line} until 2026-12-27 or later", f"{line} UNTIL 5:50 PM", f"{line} (weekly)", f"{line} until until 5:50 PM"))
+
+    def test_the_stop_line_takes_the_times_codex_prints(self):
+        for x in ("5:50 PM", "5:50PM", "17:50", "Dec 27th", "Dec 27th, 2026", "Dec 27th, 2026 1:33 AM", "Jan 1st, 2027 12:00 PM",
+                  "Dec 27 1:33 AM", "2026-12-27", "2026-12-27 01:33", "2026-12-27T01:33"):
+            for text in (self.REAL[1].replace("usage_limit", f"usage_limit until {x}"),):
+                with self.subTest(x):
+                    self.assertTrue(conveyor.cdx_limit_only(text))
+                    self.assertTrue(conveyor.cdx_limit_only(text.replace("\n", " \r\n")))  # CRLF and an end space are no words
+
+    def test_neg_every_line_of_the_short_form_is_needed_once(self):  # CODEXQUOTA1FIX3
+        lines = self.REAL[2].replace("\n\n", "\n").splitlines()
+        self.refused("\n".join(lines[:i] + [x, x] + lines[i + 1:]) for i, x in enumerate(lines))  # twice
+        short = self.REAL[1].splitlines()
+        self.refused("\n".join(short[:i] + short[i + 1:]) for i in range(len(short)))  # missing
+        for i, x in enumerate(lines):  # the lines the short form does not name may be missing
+            if x not in short and not x.startswith("CODEX STOP"):
+                self.assertTrue(conveyor.cdx_limit_only("\n".join(lines[:i] + lines[i + 1:])), x)
+
+    def test_neg_a_value_outside_its_form_is_a_verdict(self):  # CODEXQUOTA1FIX3 F3
+        ok, sha = self.REAL[2], "c" * 40
+        self.refused(ok.replace(a, z) for a, z in (
+            ("gpt-6.2-sol", "gpt-6-blocker"), ("gpt-6.2-sol", "gpt-6.2-high"), ("gpt-6.2-sol", "cdx-p1-data-loss-blocker"),
+            ("gpt-6.2-sol", "gpt-6.2-sol-major"), ("sol", "broken"), ("gpt-6.2-sol", ""), ("tools off", "tools on"), ("tools off", "tools off; F1 open"),
+            ("read-only sandbox", "danger sandbox"), ("STATUS: BLOCKED", "STATUS: BLOCKED F1"), ("STATUS: BLOCKED", "STATUS: BLOCKED: x"),
+            ("BRANCH: none", "BRANCH: major"), ("BRANCH: none", "BRANCH: cdx-src"), ("BRANCH: none", "BRANCH:"),
+            (sha, sha[:7]), (sha, sha + "c"), (sha, sha.upper()), (sha, f"{sha} F1 open"), ("b" * 40, "a.py drops the lock"),
+            ("FILES: none", "FILES: scripts/a.py"), ("FILES: none", "FILES: none changed, a.py is wrong"),
+            ("FINDINGS: none", "FINDINGS: none closed"), ("FINDINGS: none", "FINDINGS: 0"), ("FINDINGS: none", "FINDINGS:"),
+            ("ASSERTS: none", "ASSERTS: 2"), ("SHORT: clean", "SHORT: ?? a.py"), ("SHORT: clean", "SHORT: dirty"),
+            # other scripts, control characters and other line ends are no part of the form
+            ("FILES: none", "FILES: none\u2028F1 open"), ("FILES: none", "FILES: none\rF1 open"), ("FILES: none", "FILES: none\x0bF1"),
+            ("FILES: none", "FILES: n\u043ene"), ("rc=1", "rc=\u0661"), ("5:50", "\uff15:50"), ("PM", "PM\x00"), ("PM", "PM\u200b")))
+
+    def test_neg_a_fix_slice_line_is_a_verdict(self):  # CODEXQUOTA1FIX F1
+        self.refused(self.REAL[0] + x + "\n" for x in (
+            "FIX SLICE: SRCFIX - close it", "NEXT: FIX SLICE: SRCFIX - x", "- **Fix slice**: SRCFIX", "fix-slice SRCFIX",
+            "FIX_SLICE: SRCFIX", "FIX  SLICES: A, B", "No FIX SLICE: SRCFIX - x", "No fix slice: one line. Fix slice: SRCFIX",
+            "NEXT: there is no fix slice: SRCFIX - x", "NEXT: FIX (SLICE): SRCFIX", "NEXT: FIX-UP SLICE: SRCFIX"))
+
+    def test_neg_a_codex_run_that_ended_well_is_a_verdict(self):  # CODEXQUOTA1FIX F2
+        self.refused(self.REAL[0].replace("CODEX RUN: rc=1 calls=1", x) for x in (
+            "CODEX RUN: rc = 0 calls=1", "CODEX RUN: rc: 0 calls=1",
+            # forms the review did not name
+            "CODEX RUN: rc:0", "CODEX RUN: RC=0", "CODEX RUN: rc==0", "CODEX RUN: rc is 0", "CODEX RUN: rc `0`", "CODEX RUN: rc=00",
+            "CODEX RUN: rc=zero", "CODEX RUN: rc=", "CODEX RUN: calls=1", "**CODEX RUN:** rc=0", "- CODEX-RUN: rc=0",
+            "CODEX RUN: rc=1 then rc=0", "CODEX RUN: rc=1\n> codex run : rc = 0", "CODEX EXIT: 0", "CODEX RESULT: exit code 0",
+            "CODEX RUN: rc=1 exit_code=0", "CODEX RUN: rc=1 calls=1\nRUNS: codex exec rc=0, full review", "CODEX RUN: rc=1\u2212rc=0",
+            "CODEX RUN: rc=1 calls=1\nCODEX_RC: 0", "CODEX RUN: rc=1 calls=1\nREASON: Codex usage limit on call 1, call 2 rc=0",
+            # CODEXQUOTA1FIX3 F2: any other wording, and a value that is no plain exit code
+            "RUNS: Codex exec rc was 0", "RUNS: Codex exec exited with 0", "RUNS: Codex exec returned 0", "RUNS: Codex exec succeeded",
+            "RUNS: exit status zero", "CODEX RUN: rc=1 calls=1\nRUNS: one more run ended well", "CODEX RUN: rc=0 calls=1",
+            "CODEX RUN: rc=01 calls=1", "CODEX RUN: rc=-1 calls=1", "CODEX RUN: rc=1", "CODEX RUN: rc=1 calls=1, then 0",
+            "CODEX RUN: rc=1 calls=1\nCODEX RUN: rc=2 calls=1", "CODEX RUN: ok"))
+        # the same words beside the prose reason of an old report
+        old = f"STATUS: BLOCKED\n{self.LABEL}CODEX RUN: rc=1 calls=1\nREASON: Codex usage limit\nFINDINGS: none\n"
+        self.refused(old + x + "\n" for x in (
+            "RUNS: Codex exec rc was 0", "RUNS: Codex exec exited with 0", "RUNS: Codex exec returned 0"))
+
+    def test_neg_another_block_reason_is_not_a_quota_stop(self):  # CODEXQUOTA1FIX F2
+        lock = self.REAL[1].replace("CODEX STOP: usage_limit", "BLOCK REASON: TEST LOCK: X 12 min")
+        self.refused([lock] + [lock + x + "\n" for x in (
+            "CHECK: usage limit handling reviewed", "RUNS: usage limit tests 4 OK", "OPEN ISSUES: none (no usage limit)",
+            "CODEX STOP: usage_limit", "CODEX STOP: not the usage limit", "NOTE: Codex usage limit", "CHECK: Codex hit its usage limit")])
+
+    def test_a_huge_report_is_no_quota_stop(self):  # CODEXQUOTA1FIX: the size cap comes before every pattern
+        pad = conveyor.REPORT_PIN_MAX - len(self.REAL[0])
+        self.assertTrue(conveyor.cdx_limit_only(self.REAL[0] + "\n" * pad))
+        self.assertFalse(conveyor.cdx_limit_only(self.REAL[0] + "\n" * (pad + 1)))
+
+    def test_a_bad_rerun_record_is_replaced(self):  # CODEXQUOTA1FIX3 F11
+        self.state_is(used=1.0, limit=False)
+        real = self.c.chain_step
+        for old, want in ((None, {}), ([1], {}), ("x", {}), ({"CDX-OLDR2": "OLD"}, {"CDX-OLDR2": "OLD"})):
+            def with_old(s, ln, lanes, ap, ids, old=old):
+                ap["cdx_reruns"] = old
+                return real(s, ln, lanes, ap, ids)
+            with self.subTest(str(old)), mock.patch.object(self.c, "chain_step", with_old):
+                self.assertEqual(self.step(), (None, ["CDX-SRCR2"]))
+                self.assertEqual(self.ap["cdx_reruns"], {**want, "CDX-SRCR2": "SRC"})
+
+    def test_neg_report_of_another_commit_is_not_rerun(self):
+        self.state_is(used=1.0, limit=False)
+        self.assertEqual(self.step(self.REAL[0].replace("c" * 40, "d" * 40)), ("CDX-SRC did not PASS naming ccccccc", []))
+
+    def test_neg_verdict_or_other_step_is_never_run_again(self):
+        self.state_is(used=1.0, limit=False)
+        why, new = self.step(done=("CLREV-SRC",))  # the limit words in a CLREV report
+        self.assertEqual((why, new), ("CLREV-SRC did not PASS naming ccccccc", []))
+        odd = self.root / "limit.md"
+        odd.write_text(self.REAL[0], encoding="utf-8")
+        ln = {**self.step_ln("CDX-SRC", "BLOCKED"), "finished_ts": self.t - 60, "report": str(odd)}
+        # a CDX step that is not the last recorded one: a later step already stands on it
+        self.assertEqual(self.step(done=("CDX-SRC", "CLREV-SRC"), chain=["CDX", "CLREV", "INT"], more={"CDX-SRC": ln}),
+                         ("CDX-SRC did not PASS naming ccccccc", []))
+        why, new = self.step(more={"CDX-SRC": {**ln, "status": "PASS"}})  # the lane itself is not BLOCKED
+        self.assertTrue(why)
+        self.assertEqual(new, [])
+
+    def test_rerun_waits_for_the_end_of_the_limit(self):
+        day = 24 * 3600
+        for label, state, ago, want in (
+                ("held", {}, 60, False), ("credits", {"limit": False, "credits": True}, 60, False),
+                ("held a week later", {}, 7 * day, False), ("stale limited reading", {"asked": -3601}, 3700, False),
+                ("free", {"limit": False}, 60, True), ("older reading", {"limit": False, "asked": -120}, 60, False),
+                ("a week later", {"limit": False, "asked": -8 * day}, 7 * day, True),
+                ("not yet a week", {"limit": False, "asked": -8 * day}, 7 * day - 1, False),
+                ("no finish time", {"limit": False}, None, False)):
+            with self.subTest(label):
+                self.state_is(**state)
+                if ago is None:
+                    self.assertFalse(self.c.quota_free(None))
+                else:
+                    self.assertEqual(self.step(ago=ago), (None, ["CDX-SRCR2"] if want else []))
+        self.state_is(limit=False, credits=True)
+        self.c.quota_state = None  # unreadable since: no proof that the credits are gone
+        self.assertEqual(self.step(ago=8 * day), (None, []))
+        self.state_is(limit=False)
+        self.c.codex_quota = None  # not watched: nothing says the limit is over
+        self.assertEqual(self.step(), (None, []))
+
+    def test_rerun_after_the_reset_time_without_a_new_reading(self):
+        self.state_is(five=100.0, secondary=None)
+        self.c.quota_state = None
+        self.t += 3599
+        self.assertEqual(self.step(ago=3600), (None, []))
+        self.t += 1
+        self.assertEqual(self.step(ago=3601), (None, ["CDX-SRCR2"]))
+        self.assertEqual(self.step(ago=0), (None, []))  # stopped at the reset or later: a new limit
+
+    def test_taken_ids_are_skipped_and_the_reruns_end(self):
+        self.state_is(used=1.0, limit=False)
+        self.assertEqual(self.step(ids={"CDX-SRCR2"}), (None, ["CDX-SRCR3"]))
+        self.assertEqual(self.step(ids={"SRCR2"}), (None, ["CDX-SRCR3"]))  # a slice whose own review has that id
+        self.assertEqual(self.step(more={"CDX-SRCR2": {}}), (None, ["CDX-SRCR3"]))
+        self.assertEqual(self.step(done=("CLREV-SRC", "CDX-SRCR8")), (None, ["CDX-SRCR9"]))
+        self.assertEqual(self.step(done=("CLREV-SRC", "CDX-SRCR9")), ("CDX-SRCR9 usage limit: no rerun left", []))
+        self.report("CDX-SRCR2", "PASS")
+        self.assertEqual(self.step(), (None, ["CDX-SRCR3"]))
+
+    def test_run_numbers_and_recorded_steps(self):
+        for name, n in (("CDX-SRC", 1), ("CDX-SRCR2", 2), ("CDX-SRCR10", 10), ("CDX-SRCR99", 99), ("CDX-SRCR1", 0),
+                        ("CDX-SRCR02", 0), ("CDX-SRCR100", 0), ("CDX-SRCR2\n", 0), ("CDX-SRCR٢", 0), ("CLREV-SRC", 0),
+                        ("CDX-SRC2", 0), (None, 0), (7, 0), ([], 0)):
+            self.assertEqual(conveyor.cdx_run_no("SRC", name), n, name)
+        self.state_is(used=1.0, limit=False)
+        for bad in (["CLREV-SRCR2", "CDX-SRC"], ["CLREV-SRC", "CDX-SRCR1"], ["CLREV-SRC", "CDX-OTHERR2"], ["CDX-SRCR2"],
+                    ["CLREV-SRC", "CDX-SRC", "INT-SRC", "CDX-SRCR2"]):
+            with self.subTest(bad):
+                self.assertEqual(self.step(done=bad), (f"malformed chain record SRC@{self.SHA}", []))
+
+    def test_rerun_of_a_tekinc_review_keeps_its_plan(self):
+        self.state_is(used=1.0, limit=False)
+        tk = {"reviewer": "CDX", "n": 3, "sample": False, "files": ["jarvis/x.py"]}
+        with mock.patch.object(self.c, "tekinc_on", return_value=True):
+            self.assertEqual(self.step(done=("CDX-SRC",), rec={"tekinc": tk}, tier="T1"), (None, ["CDX-SRCR2"]))
+            self.assertEqual(self.ap["chain"][f"SRC@{self.SHA}"]["tekinc"], tk)
+            self.assertNotIn("tekinc_count", self.ap)  # the same review, not a new one of the trial
+            # a chain that starts with CDX but is not in the trial does not enter it by a rerun
+            self.assertEqual(self.step(done=("CDX-SRC",), chain=["CDX", "INT"], tier="T1"), (None, ["CDX-SRCR2"]))
+            self.assertNotIn("tekinc", self.ap["chain"][f"SRC@{self.SHA}"])
+
+    def test_autofix_skips_a_limit_report_and_reads_a_rerun(self):
+        self.ready()
+        key = f"SRC@{self.SHA}"
+        ap = {**self.state(), "chain": {key: {"steps": ["CLREV-SRC", "CDX-SRC"], "at": 1}}}
+        self.blocked(self.LIMIT, ap, "CDX-SRC")
+        self.assertEqual(self.ev("autofix_skipped")[-1]["reason"], "usage limit: not reviewed")
+        self.assertFalse(any("series" in x for x in ap["autofix"].values()))  # not counted as a refused review
+        ap["chain"][key]["steps"] = ["CLREV-SRC", "CDX-SRCR2"]
+        self.blocked(self.PICK + self.FIX, ap, "CDX-SRCR2")
+        self.assertEqual([(e["src"], e["id"]) for e in self.ev("autofix_queued")], [("SRC", "SRCFIX")])
+
+    def test_autofix_limit_rule_is_for_cdx_and_survives_odd_chains(self):
+        self.ready()
+        key = f"SRC@{self.SHA}"
+        rec = {"steps": ["CLREV-SRC", "CDX-SRC"], "at": 1}
+        self.blocked(self.LIMIT, {**self.state(), "chain": {key: rec}}, "CLREV-SRC")
+        self.assertNotIn("usage limit: not reviewed", [e["reason"] for e in self.ev("autofix_skipped")])
+        for label, chain, want in (
+                ("odd records first", {"BAD@1": [], "BAD@2": {"steps": 5}, key: rec}, "usage limit: not reviewed"),
+                ("named by another source first", {f"OTHER@{self.SHA}": {"steps": ["CLREV-OTHER", "CDX-SRC"], "at": 1}, key: rec},
+                 "usage limit: not reviewed"),
+                ("no chain dict", [], "review is not a recorded chain step")):
+            with self.subTest(label):
+                n = len(self.ev("autofix_skipped"))
+                self.blocked(self.LIMIT, {**self.state(), "chain": chain}, "CDX-SRC")
+                self.assertEqual([e["reason"] for e in self.ev("autofix_skipped")[n:]], [want])
+
+
+for _name in [n for n in dir(TestReviewAutoFix) if n.startswith("test") and n not in vars(TestCodexQuotaChain)]:
+    setattr(TestCodexQuotaChain, _name, None)  # inherited helpers only, their tests run once in their own class
 
 
 if __name__ == "__main__":

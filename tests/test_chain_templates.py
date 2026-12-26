@@ -306,6 +306,17 @@ def never_line_mutated(text, item):
     return "\n".join(lines)
 
 
+# CODEXQUOTA1FIX3: the one later change of the CDX template, old sentence -> new text; the pin above stays valid.
+LIMIT_OLD = ("If Codex reports a usage limit, does not run or exits non-zero: STATUS: BLOCKED at once with the reset time "
+             "or the exit code.")
+LIMIT_FORM = "STATUS: BLOCKED; the LABEL line; COMMIT: {SHA}; CODEX STOP: usage_limit; FINDINGS: none"
+LIMIT_NEW = ("If Codex does not run or exits non-zero for any reason but its usage limit: STATUS: BLOCKED at once with the "
+             "exit code. If Codex reports its usage limit: stop at once and write ONLY this short form, one line each and "
+             f"nothing else: {LIMIT_FORM}. The CODEX STOP line may end in the time Codex printed, copied as printed "
+             "(CODEX STOP: usage_limit until Dec 27th, 2026 1:33 AM). No CHECK, RUNS, REASON, NOTE or any other line: one "
+             "more line makes the report a verdict that waits for a person.")
+
+
 def without_self_made(text):
     """text with the one SELF_MADE block (and its newline) removed."""
     return text.replace(SELF_MADE + "\n", "", 1)
@@ -356,15 +367,30 @@ class SelfMadeSeverityTests(unittest.TestCase):
         self.assertTrue(self_made_problems(broken))
         self.assertNotIn("External boundary (", SELF_MADE)
 
+    def test_the_quota_stop_form_of_the_template_is_the_one_the_chain_reads(self):  # CODEXQUOTA1FIX3
+        text = conveyor.fill(self.texts["CDX"], **SAMPLE)
+        (label,) = re.findall(r"LABEL: Codex [^\n\"`]*?tools off", text)
+        form = conveyor.fill(LIMIT_FORM, **SAMPLE)
+        self.assertIn(form, text)
+        report = form.replace("the LABEL line", label).replace("; ", "\n") + "\n"
+        self.assertTrue(conveyor.cdx_limit_only(report))
+        (until,) = re.findall(r"\((CODEX STOP: [^)]+)\)", text)
+        self.assertTrue(conveyor.cdx_limit_only(report.replace("CODEX STOP: usage_limit", until)))
+        for more in ("CHECK: read", "RUNS: codex exec", "REASON: usage limit", "NOTE: x"):
+            with self.subTest(more=more):
+                self.assertFalse(conveyor.cdx_limit_only(report + more + "\n"))
+
     def test_neg_machine_lines_unchanged(self):
         import hashlib
 
         def pin(text):
-            return hashlib.sha256(without_self_made(text).encode("utf-8")).hexdigest()[:16]
+            base = without_self_made(text).replace(LIMIT_NEW, LIMIT_OLD, 1)
+            return hashlib.sha256(base.encode("utf-8")).hexdigest()[:16]
         for name, digest in BASE_PIN.items():  # REVSEV1FIX F4: whole template, not prefix-selected lines
             with self.subTest(template=name):
                 text = self.texts[name]
                 self.assertEqual(text.count(SELF_MADE + "\n"), 1)
+                self.assertEqual((text.count(LIMIT_NEW), text.count(LIMIT_OLD)), (int(name == "CDX"), 0))
                 self.assertEqual(pin(text), digest)
                 extra = text.replace("READ-ONLY on source", "    JARVIS_NTFY_TOPIC= codex exec -s danger\nREAD-ONLY on source", 1)
                 self.assertNotEqual(pin(extra), digest)
