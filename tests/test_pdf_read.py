@@ -625,6 +625,7 @@ class OwnWorkTests(unittest.TestCase):
     def test_text_of_a_page_without_growth(self):
         self.limited(pdf(show(b"abcd")), "MAX_PAGE_CHARS", 6)
         self.limited(pdf(b"BT /F1 9 Tf 9 9 Td <61626364> Tj ET"), "MAX_PAGE_CHARS", 6)
+        self.limited(pdf(b"BT /F1 9 Tf 9 9 Td <61626> Tj ET"), "MAX_PAGE_CHARS", 5)  # half a pair is a character
         twice = pdf(b"/X Do /X Do", resources=b"/XObject<</X 6 0 R>>", extra=[form(show(b"abcd"))])
         self.limited(twice, "MAX_PAGE_CHARS", 12)
 
@@ -1055,6 +1056,12 @@ class SilentLossTests(unittest.TestCase):
             for value in (b"(FEFF)", b"<FEFF0053>", b"<FFFE>", b"<FEFF0>", b"<FE>", rb"(\376\377S)", b"<46454646>"):
                 with self.subTest(entry=entry, value=value):
                     self.assertEqual(self.left_out(entry % value), (kind,))
+            for value in (b"<EFBBBF53>", b"<EFBB>", b"(EFBBBF)", b"(\xef\xbb\xbfS)", rb"(\357\273\277\0)"):
+                with self.subTest(entry=entry, value=value):
+                    self.assertEqual(self.left_out(entry % value), (kind,))
+            for value in (b"<EFBBBF>", b"<efbbbf>", b"<EF BB\nBF >", rb"(\357\273\277)", b"(\xef\xbb\\277)"):
+                with self.subTest(entry=entry, value=value):
+                    self.assertEqual(self.left_out(entry % value), ())
             for value in (b"<FEFF>", b"<feff>", b"<FE\nFF >", b"< >", b"<>", rb"(\376\377)"):
                 with self.subTest(entry=entry, value=value):
                     self.assertEqual(self.left_out(entry % value), ())
@@ -1203,6 +1210,20 @@ class SilentLossTests(unittest.TestCase):
         file = pdf_read._File(b"")
         self.assertRaises(pdf_read._Stop, file.packed_end, whole[:-1] + b"~", 0, pdf_read._Name(b"Fl"), 1)
         self.assertGreaterEqual(file.decoded, 900_000)
+
+    def test_what_an_inline_image_in_a_text_filter_expands_to_is_counted(self):
+        for name, body, size, whole in (
+            (b"A85", b"z" * 1000 + b"~>", 1, 4001), (b"A85", b"!!!!!\n" * 800 + b"~>", 1, 3201), (b"A85", b"z~>", 5000, 5000),
+            (b"ASCII85Decode", b"z!!!!!" * 100 + b"~>", 1, 801), (b"AHx", b"41 " * 1000 + b">", 1, 1000),
+        ):
+            with self.subTest(name, body=body[:6], size=size):
+                file = pdf_read._File(b"")
+                self.assertEqual(file.packed_end(body, 0, pdf_read._Name(name), size), len(body))
+                self.assertEqual((file.decoded, file.unpacked), (whole, whole))
+
+    def test_damaged_inline_image_is_unsupported_also_with_little_left_to_unpack(self):
+        with mock.patch.object(pdf_read, "MAX_DECODED", 100):
+            self.refused(pdf(b"BI /W 1 /H 1 /F /Fl ID " + b"\xff" * 9), "unsupported")
 
     def test_failed_streams_within_the_decode_limit_do_not_refuse_the_file(self):
         for name, body, entries in self.FAULTY:
@@ -1553,7 +1574,17 @@ class StructureTests(unittest.TestCase):
         for data in (b"%PDF-1.7 12 xref\n0 0\ntrailer<</Size 1>>",  # no startxref
                      b"xref\n0 0\ntrailer<</Size 1>>startxref 0", b"startxref null",
                      b" xref\n0 0\ntrailer<</Size 1/Prev 1>>startxref 1"):
-            self.stops(pdf_read._File(data).cross_reference)
+            self.stops(pdf_read._File(data + b" " * 8).cross_reference)
+
+    def test_file_cut_after_its_last_startxref_is_refused(self):
+        """QtPdf reads the older text of such a file."""
+        old = pdf(show(b"Old"))
+        new = old + b"5 0 obj\n" + stream(show(b"New")) + b"\nendobj\n"
+        new += b"xref\n5 1\n%010d 00000 n \ntrailer<</Size 6/Root 1 0 R/Prev %d>>\nstartxref\n%d" % (
+            len(old), old.index(b"\nxref\n") + 1, len(new))
+        for end in (b"", b"\n", b"\n%%", b"\n%%E", b"\n%%EOF", b"\r\n%%EOF\r\n"):
+            with self.subTest(end=end):
+                self.assertEqual(read_pdf(new + end), PdfText(1, ("New",), ()) if len(end) > 3 else Refused("broken"))
 
     def test_cross_reference_stream(self):
         for old, new in ((b"/XRef", b"/XXXX"), (b"/W[1 2 1]", b"/W[1 0 1]"), (b"/W[1 2 1]", b"/W[1 9 1]"),
@@ -1621,6 +1652,66 @@ class StructureTests(unittest.TestCase):
                         except (pdf_read._Stop, ValueError) as error:
                             reasons.add(error.reason if isinstance(error, pdf_read._Stop) else "broken")
                 self.assertEqual(reasons, {"broken", "too_complex"})
+
+    def test_array_behind_many_objects_is_gone_through_once(self):
+        for name, shared in (("array", b"[%s]"), ("dictionary", b"<</A[%s]>>"), ("stream", stream(b"", b"/A[%s]"))):
+            few, many = (pdf_read._File(pdf(b"", resources=b"/ColorSpace[" + b"".join(b"%d 0 R " % (7 + i) for i in range(n))
+                                            + b"]", extra=[shared % (b"0 " * 20_000)] + [b"6 0 R"] * n)) for n in (1, 21))
+            with self.subTest(name):
+                self.assertEqual((few.check(), many.check()), (1, 1))
+                self.assertLess(many.steps - few.steps, 2000)
+        file, items = pdf_read._File(b""), [0] * 100_000
+        file.steps = pdf_read.MAX_STEPS - 1000
+        self.assertLess(self.peak(lambda: self.stops(file.streams, items, reason="too_complex"))[1], 400_000)
+
+    def test_filters_of_a_stream_are_counted_for_each_use(self):
+        file = pdf_read._File(b"")
+        packed = pdf_read._Stream({b"Filter": [pdf_read._Name(b"X")] * 100_000}, memoryview(b""))
+        for uses in (1, 2):
+            self.stops(file.decode, packed, reason="unsupported")
+            self.assertGreaterEqual(file.steps, uses * 100_000)
+        file.steps = pdf_read.MAX_STEPS - 1000
+        self.assertLess(self.peak(lambda: self.stops(file.decode, packed, reason="too_complex"))[1], 400_000)
+
+    def test_string_or_name_is_not_a_keyword_or_a_filter(self):
+        for word in (b"(endstream)", b"/endstream", b"<656e6473747265616d>", b"/end#73tream", b"(end\\163tream)"):
+            with self.subTest(word):
+                body = b"<</Length 2>>stream\nq \n" + word + b" " + show(b"Unchecked") + b"\nendstream"
+                self.stops(pdf_read._File(pdf(body)).check)
+        for text in (b"6 0 /obj 1 endobj", b"6 0(obj)1 endobj", b"6 0 obj 1(endobj)", b"6 0 obj 1/endobj",
+                     b"6 0 obj<</Length 0>>(stream)\nendstream", b"6 0 obj<</Length 0>>/stream\nendstream"):
+            with self.subTest(text):
+                self.stops(pdf_read._File(text).object_at, 0)
+        for name in (b"(FlateDecode)", b"[(FlateDecode)]", b"<466c>", b"[null]"):
+            with self.subTest(name):
+                self.stops(pdf_read._File(pdf(stream(zlib.compress(b"q"), b"/Filter" + name))).check)
+
+    def test_object_number_listed_twice_is_refused(self):
+        data = compressed_pdf().replace(b"/W[1 2 1]", b"/W[1 2 1]/Index[0 7 6 1]")
+        self.stops(pdf_read._File(data).check)
+        data = pdf(show(b"One"))
+        for row in (b"%010d 00000 n \n" % data.index(b"5 0 obj"), b"0000000000 00000 f \n"):
+            with self.subTest(row):
+                self.stops(pdf_read._File(data.replace(b"trailer", b"5 1\n" + row + b"trailer")).check)
+
+    def test_object_that_only_the_stream_beside_its_table_has(self):
+        """QtPdf reads the stream beside a table, but not the one beside the oldest table."""
+        def hybrid(contents, older=b"", row=b"0000000000 00000 f \n"):
+            def build(at, trailer=b""):
+                table = stream(struct.pack(">BIB", 1, at, 0), b"/Type/XRef/Size 8/W[1 4 1]/Root 1 0 R/Index[6 1]")
+                return pdf(show(b"Kept"), trailer=trailer, extra=[stream(b"BT /F1 12 Tf 72 600 Td (Hidden) Tj ET"), table],
+                           swap=(b"/Contents 5 0 R", b"/Contents[" + contents + b"]"))
+            hidden, beside = (build(0).index(b"\n%d 0 obj" % n) + 1 for n in (6, 7))
+            data = build(hidden, b"" if older else b"/XRefStm %d" % beside).replace(b"%010d 00000 n \n" % hidden, row)
+            data = data if row[1:2] != b" " else data.replace(b"xref\n0 8", b"xref\n0 6")
+            return data if not older else data + b"xref\n" + older + b"trailer<</Size 8/Root 1 0 R/Prev %d/XRefStm %d>>\nstartxref\n%d\n%%%%EOF" % (
+                data.index(b"\nxref\n") + 1, beside, len(data))
+
+        self.assertEqual(read_pdf(hybrid(b"5 0 R 6 0 R")), Refused("broken"))
+        self.assertEqual(read_pdf(hybrid(b"5 0 R 6 0 R", row=b"7 1\n")), Refused("broken"))  # no row at all
+        self.assertEqual(read_pdf(hybrid(b"5 0 R")), PdfText(1, ("Kept",), ()))
+        for older in (b"0 0\n", b"6 1\n0000000000 00000 f \n"):
+            self.assertIn("Hidden", read_pdf(hybrid(b"5 0 R 6 0 R", older)).pages[0])
 
     def test_page_tree(self):
         self.check_stops(pdf())

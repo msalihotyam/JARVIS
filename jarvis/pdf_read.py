@@ -250,6 +250,7 @@ _PACKED_TEXT = {  # filters of an inline image whose data ends at a mark
     b"AHx": re.compile(rb"[0-9A-Fa-f\t\n\r ]*>"), b"A85": re.compile(rb"[!-uz\t\n\r ]*~>"),
 }
 _PACKED_TEXT |= {b"ASCIIHexDecode": _PACKED_TEXT[b"AHx"], b"ASCII85Decode": _PACKED_TEXT[b"A85"]}
+_MARKS = {b"FEFF": b"\xfe\xff", b"EFBBBF": b"\xef\xbb\xbf"}  # byte order marks, which are no text
 _FEED = 1024  # bytes of packed data that are unpacked at a time
 _PIECE = 16 * 1024  # bytes that are taken out of a stream before they are counted
 _COLOURS = {b"G": 1, b"DeviceGray": 1, b"RGB": 3, b"DeviceRGB": 3, b"CMYK": 4, b"DeviceCMYK": 4}
@@ -284,7 +285,7 @@ class _File:
         self.left_out: set[str] = set()
         self.spoken: dict[int, int] = {}
         self.steps = 0
-        self.seen: set[int] = set()  # what streams() has been through
+        self.seen: dict[int, Any] = {}  # what streams() has been through, by its id, so it has to stay alive
         self.decoded = 0
         self.unpacked = 0  # the part of decoded that is inline images
         self.size = 0
@@ -353,7 +354,7 @@ class _File:
             return match["text"], at
         if kind == "hex":  # its digits as written, but a string without text is told from the literal (FEFF)
             digits = match["hex"].translate(None, _BLANKS)
-            return (b"\xfe\xff" if digits.upper() == b"FEFF" else match["hex"] if digits else b""), at
+            return _MARKS.get(digits.upper(), match["hex"] if digits else b""), at
         if kind == "open":
             end = self.string_end(data, match.start())
             self.spend((end - at) // 16)
@@ -383,22 +384,27 @@ class _File:
             raise _Stop("broken")
         return dict(zip(keys, items[1::2])), at
 
+    def keyword(self, at: int) -> tuple[_Word, int]:
+        """The keyword at ``at``: a string or a name with the same letters is none, and QtPdf reads on after it."""
+        word, at = self.parse(self.data, at)
+        return _need(word, _Word), at
+
     def object_at(self, at: int, number: int | None = None) -> Any:
         """The body of the ``n g obj`` at this offset; its number has to be the expected one."""
         found, at = self.parse(self.data, at)
         _, at = self.parse(self.data, at)
-        word, at = self.parse(self.data, at)
+        word, at = self.keyword(at)
         if type(found) is not int or number not in (None, found) or word != b"obj":
             raise _Stop("broken")
         value, at = self.parse(self.data, at)
-        word, at = self.parse(self.data, at)
+        word, at = self.keyword(at)
         if word == b"endobj":
             return value
         if word != b"stream" or type(value) is not dict:
             raise _Stop("broken")
         at += 2 if self.data[at:at + 2] == b"\r\n" else 1
         length = _need(self.get(value.get(b"Length")), int)
-        if length < 0 or self.parse(self.data, at + length)[0] != b"endstream":
+        if length < 0 or self.keyword(at + length)[0] != b"endstream":
             raise _Stop("broken")
         return _Stream(value, memoryview(self.data)[at:at + length])  # streams may overlap: no copy yet
 
@@ -475,7 +481,7 @@ class _File:
     def cross_reference(self) -> dict:
         """Fills self.places, the newest entry first, and gives the newest trailer."""
         start = self.data.rfind(b"startxref")
-        if start < 0:
+        if not 0 <= start <= len(self.data) - 17:  # QtPdf misses one so near the end and takes the one before it
             raise _Stop("broken")
         at, newest, seen = self.parse(self.data, start + 9)[0], None, set()
         while at is not None:
@@ -495,7 +501,7 @@ class _File:
         return newest
 
     def table(self, at: int) -> dict:
-        free = []
+        free, listed = [], set()
         while section := _SECTION.match(self.data, at):
             self.spend(8 + (section.end() - at) // 16)
             at = section.end()
@@ -508,16 +514,22 @@ class _File:
                 if row is None:
                     raise _Stop("broken")
                 at = row.end()
+                if number in listed:  # QtPdf takes the last one
+                    raise _Stop("broken")
+                listed.add(number)
                 if row[3] == b"n":
                     self.places.setdefault(number, (1, int(row[1]), 0))
                 else:
                     free.append(number)
-        word, at = self.parse(self.data, at)
+        word, at = self.keyword(at)
         trailer = _need(self.parse(self.data, at)[0], dict)
         if word != b"trailer":
             raise _Stop("broken")
         if b"XRefStm" in trailer:  # a file for old and new readers: the stream has what the table calls free
+            known = set(self.places) if trailer.get(b"Prev") is None else None
             self.table_stream(_need(trailer[b"XRefStm"], int))
+            if known is not None:  # the oldest table: QtPdf leaves its stream out, so that text would be missing
+                self.failed.update(n for n, place in self.places.items() if place and n not in known)
         for number in free:
             self.places.setdefault(number, None)
         return trailer
@@ -533,11 +545,15 @@ class _File:
         index = info.get(b"Index", [0, info.get(b"Size")])
         if type(index) is not list or any(type(n) is not int for n in index) or not any(index[1::2]):
             raise _Stop("broken")  # QtPdf takes an /Index without any entry for one that is not there
+        listed: set[int] = set()
         for first, count in zip(index[::2], index[1::2], strict=True):
             if not 0 <= first <= first + count <= MAX_OBJECTS or at + count * sum(widths) > len(body):
                 raise _Stop("broken")
             self.spend(8 + 8 * count)
             for number in range(first, first + count):
+                if number in listed:  # QtPdf takes the last one
+                    raise _Stop("broken")
+                listed.add(number)
                 fields = []
                 for width in widths:
                     fields.append(int.from_bytes(body[at:at + width], "big"))
@@ -552,14 +568,14 @@ class _File:
         """The decoded bytes. A stream that does not decode to its own end is broken."""
         filters, options = (self.get(stream.info.get(key)) for key in (b"Filter", b"DecodeParms"))
         filters = [] if filters is None else filters if type(filters) is list else [filters]
+        self.spend(8 + len(filters))
         options = options if type(options) is list else [options] * len(filters)
-        self.spend(8)
         if not filters:
             self.count(len(stream.raw))
             return bytes(stream.raw)
         body = stream.raw
         for name, option in zip(map(self.get, filters), map(self.get, options), strict=True):
-            ascii85 = name in (b"ASCII85Decode", b"A85")
+            ascii85 = _need(name, _Name) in (b"ASCII85Decode", b"A85")
             self.spend(8 + len(body) // (4 if ascii85 else 16))
             body = bytes(body)
             if name in (b"FlateDecode", b"Fl"):
@@ -721,9 +737,9 @@ class _File:
                 elif escaped:  # the end of a line stands for nothing
                     one = escaped.strip(b"\r\n")
                 text += one
-                if len(text) > 2:
+                if len(text) > 3:
                     return True
-            return text not in (b"", b"\xfe\xff")
+            return text != b"" and text not in _MARKS.values()
 
         def inherited(key: bytes) -> Any:  # a field gets what it does not have from the fields above it
             field = entry
@@ -813,7 +829,7 @@ class _File:
                 digits = len(match["hex"].translate(None, _BLANKS))
                 if digits > 2 * MAX_STRING:
                     raise _Stop("unsupported")
-                chars += digits // 2 + 2
+                chars += (digits + 1) // 2 + 2
             elif kind == "word":
                 word = match["word"]
                 if word in _SHOWS:
@@ -910,6 +926,10 @@ class _File:
             if end is None:
                 raise _Stop("unsupported")
             self.spend((end.end() - at) // 16)
+            data = end[0].translate(None, _BLANKS)
+            zeros = data.count(b"z")  # one z is four bytes, other characters are four bytes for five
+            out = 4 * zeros + 4 * (len(data) - zeros) // 5 if data.endswith(b"~>") else len(data) // 2
+            self.count_image(max(0, out - size))
             return end.end()
         if first not in (b"Fl", b"FlateDecode"):
             raise _Stop("unsupported")
@@ -921,7 +941,7 @@ class _File:
             try:
                 out = len(engine.decompress(rest, _PIECE))
             except zlib.error:  # what came out before the fault, at most one piece
-                self.count_image(_PIECE)
+                self.count_image(min(_PIECE, MAX_DECODED - self.decoded))
                 raise _Stop("unsupported") from None
             if not out and not rest:
                 raise _Stop("unsupported")
@@ -1087,15 +1107,16 @@ class _File:
             self.spend(2)
             value = stack.pop()
             if type(value) is _Ref:
-                if value.number in self.seen:
-                    continue
-                self.seen.add(value.number)
                 value = self.get(value)
                 if value is None:
                     raise _Stop("broken")
+            if type(value) not in (_Stream, dict, list) or id(value) in self.seen:
+                continue
+            self.seen[id(value)] = value  # objects may be references to one array: it is gone through once
             if type(value) is _Stream:
                 self.decode(value)
                 value = value.info
+            self.spend(len(value))
             if type(value) is dict:
                 stack.extend(item for key, item in value.items() if key not in (b"CharProcs", b"Resources", b"Parent"))
             elif type(value) is list:
