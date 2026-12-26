@@ -39,6 +39,7 @@ from jarvis import turn_jobs, work_card, work_inbox
 ELLIPSIS = "…"
 CLOSE_TIMEOUT, CLOSE_TIMEOUT_CAP = 5.0, 3600.0  # seconds of WorkRuns.close_all; the cap also of write_unsaved
 NO_CANCEL_KINDS = ("dictation",)
+TALK_KINDS = ("dictation", "speech")  # a part of talking to JARVIS, not a piece of work: no line of the day
 UNSAVED_CAP = 200  # ended jobs that wait for the day journal; past it the oldest falls out
 PHONE_MEDIA_TITLES = {"voice": "Telefon sesi", "photo": "Telefon fotoğrafı", "document": "Telefon dosyası"}
 Refused = js.Refused  # the engine reads only its own Refused as a stopper refusal
@@ -225,7 +226,9 @@ class Sources:
 
     def _record(self, job):
         """Under _lock: an ended job goes to the day journal. First the jobs that still wait for it, in their order,
-        then this one; refused, it waits behind them, and memory keeps it for day_rows."""
+        then this one; refused, it waits behind them, and memory keeps it for day_rows. TALK_KINDS never go there."""
+        if job.kind in TALK_KINDS:
+            return
         if self._journal is None or job.state not in jr.ENDED_STATES or job.id in self._saved:
             return
         self._late.pop(job.id, None)  # its row changed
@@ -386,9 +389,10 @@ class Sources:
 
     def day_rows(self, wall):
         """Rows for day_summary.summarize_at, a merge by job: the day journal, over it the records in memory
-        (their state wins), then a subclass's own rows; or Refused when the journal cannot be read."""
+        (their state wins; none of TALK_KINDS), then a subclass's own rows; or Refused when the journal cannot be
+        read."""
         if self._journal is None:
-            return [(j.title, j.state, j.started, j.ended) for j in self.jobs()]
+            return [(j.title, j.state, j.started, j.ended) for j in self.jobs() if j.kind not in TALK_KINDS]
         with self._lock:  # one moment for the file, the memory and the subclass rows
             rows, held, late = _stored(self._journal, wall), dict(self._jobs), dict(self._late)
             order = dict(self._order)
@@ -399,6 +403,8 @@ class Sources:
         if isinstance(rows, Refused):
             return rows
         for job_id, job in {**late, **held}.items():
+            if job.kind in TALK_KINDS:
+                continue
             title_, _state, started, _ended = rows.get(job_id, (job.title, None, job.started, None))
             ended = None if job.ended is None else max(job.ended, started)
             rows[job_id] = (title_, job.state, started, ended)  # the file's title is the screened one

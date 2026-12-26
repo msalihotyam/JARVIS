@@ -59,7 +59,8 @@ class DayTickTests(unittest.TestCase):
         return [x for x in self.log.read() if x["key"].startswith("reply:daysum-")]
 
     def job(self, title):
-        return NS(title=title, state="done", started=int(wall(17, 9, 0) * 1000), ended=int(wall(17, 9, 5) * 1000))
+        return NS(kind="work_run", title=title, state="done", started=int(wall(17, 9, 0) * 1000),
+                  ended=int(wall(17, 9, 5) * 1000))
 
     def test_day_tick_dora_hit_sends_refused_line(self):
         seen = []
@@ -119,7 +120,8 @@ class DayTickTests(unittest.TestCase):
         self.assertEqual((self.summaries(), self.state.exists(), host._counts["day_tick_errors"]), ([], False, 0))
 
     def test_at_2130_appends_one_entry(self):
-        job = NS(title="rapor", state="done", started=int(wall(17, 9, 0) * 1000), ended=int(wall(17, 9, 5) * 1000))
+        job = NS(kind="work_run", title="rapor", state="done", started=int(wall(17, 9, 0) * 1000),
+                 ended=int(wall(17, 9, 5) * 1000))
         self.log.append("in:pc:b-000000001", {"key": "in:pc:b-000000001", "kind": "text", "text": "x", "time": 41})
         host = self.host(FakeSources([job]))
         host._day_tick()
@@ -176,7 +178,7 @@ class DayTickTests(unittest.TestCase):
                 self.assertEqual(self.state.read_text(encoding="ascii"), "2026-12-17")
 
     def test_empty_day_sends_fixed_empty_line(self):
-        old = NS(title="dün", state="done", started=int(wall(16, 9, 0) * 1000), ended=None)
+        old = NS(kind="work_run", title="dün", state="done", started=int(wall(16, 9, 0) * 1000), ended=None)
         self.host(FakeSources([old]))._day_tick()
         self.assertEqual([x["text"] for x in self.summaries()], [day_summary.EMPTY])
 
@@ -573,7 +575,8 @@ class DayShowHostTests(unittest.TestCase):
         self.addCleanup(host.stop, 5.0)
         secret = "sk-" + "ant-" + "x" * 40
         started = int(wall(17, 9, 0) * 1000)
-        host._jobs = FakeSources([NS(title=secret, state="done", started=started, ended=started + 5000)])
+        host._jobs = FakeSources([NS(kind="work_run", title=secret,
+                                     state="done", started=started, ended=started + 5000)])
         host._day_tick()  # the phone thread's tick, on the host's own talk log
         svc = host._service
         self.assertIs(type(svc.send({"name": "send_text", "text": "hi"}, device=fport.LOCAL_DEVICE)), fport.Command)

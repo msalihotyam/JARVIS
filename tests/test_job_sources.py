@@ -1019,6 +1019,47 @@ class DayJournalTest(unittest.TestCase):
         self.assertIsInstance(got, list)
         return [(title, state) for title, state, _started, _ended in got]
 
+    def test_neg_dictation_and_speech_are_no_line_of_the_day(self):
+        self.job("rapor")
+        for kind in ("dictation", "speech"):
+            for ok in (True, False):
+                with self.subTest(kind, ok=ok):
+                    job_id = self.sources.begin(kind, kind, stoppable=False)
+                    self.assertEqual(self.rows(), [("rapor", "done")])  # running: no line either
+                    self.assertIsNone(self.sources.end(job_id, ok))
+                    self.assertEqual({j.id: j.state for j in self.sources.jobs()}[job_id], "done" if ok else "failed")
+                    self.assertEqual((self.stored(), self.rows()), ([("rapor", "done")],) * 2)
+        self.assertEqual(self.rows(self.make()), [("rapor", "done")])
+
+    def test_neg_talk_kinds_do_not_wait_for_the_journal(self):
+        with mock.patch.object(job_day, "_write", side_effect=OSError("disk")) as write:
+            for kind in ("dictation", "speech"):
+                self.assertIsNone(self.sources.end(self.sources.begin(kind, kind, stoppable=False), True))
+            self.assertEqual((write.call_count, self.sources._late), (0, {}))
+
+    def test_neg_talk_kinds_are_no_line_without_a_journal(self):
+        plain = self.make()
+        plain._journal = None  # a source not built by make()
+        for kind in ("dictation", "speech", "send_to_phone"):
+            self.assertIsInstance(plain.begin(kind, kind, stoppable=True), str)
+        self.assertEqual(len(plain.jobs()), 3)
+        self.assertEqual(self.rows(plain), [("send_to_phone", "running")])
+
+    def test_old_talk_row_in_the_file_is_still_read(self):
+        old = jr.make_job("dictation-old", "dictation", "dictation", "done", None, False, int(self.now * 1000),
+                          int(self.now * 1000))
+        self.assertIs(type(old), jr.Job)
+        self.assertNotIsInstance(job_day.append(self.dir, old, self.now), job_day.Refused)
+        self.assertEqual(self.rows(), [("dictation", "done")])
+
+    def test_the_other_kinds_are_still_written(self):
+        kinds = ("brain_turn", "send_to_phone", "phone_media", "work_run")
+        for kind in kinds:
+            self.now += 1
+            self.assertIsNone(self.sources.end(self.sources.begin(kind, kind, stoppable=True), True))
+        self.assertEqual(self.stored(), [(kind, "done") for kind in kinds])
+        self.assertEqual(self.rows(), self.stored())
+
     def test_neg_journal_write_error_does_not_break_job(self):
         with mock.patch.object(job_day, "_write", side_effect=OSError("disk")) as write:
             job_id = self.job("rapor")
