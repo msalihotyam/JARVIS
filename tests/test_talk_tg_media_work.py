@@ -196,7 +196,8 @@ class VoiceTest(Base):
                 self.assertEqual(len(self.lines), 1)
                 self.assertEqual(self.left("talk", "state", "tg_voice"), [])
                 self.assertFalse([n for n in self.left("data", "tg_media") if not n.startswith("2.")])
-                fail = work.VOICE_FAIL if rec.__class__ is wire.VoiceNote else work.FILE_FAIL
+                fail = work.VOICE_FAIL if rec.__class__ is wire.VoiceNote else work.FILE_FAIL + (
+                    "\nbir not" if rec.__class__ is wire.Photo else "")  # what he wrote with it is not lost
                 self.assertEqual(work.MediaSource(self.q, Cursor()).take(1)[0]["text"], fail)
 
     def test_a_broken_send_or_a_raising_client_still_moves_on(self):
@@ -886,7 +887,7 @@ class StoppedByEventTest(Base):
         w = self.worker(Client(get=telegram_client.Refused("stopped")))
         self.q.put(1, photo(1))
         self.assertTrue(w.step())
-        self.assertEqual(self.source(w).take(5), [{"id": "tg.1", "kind": "text", "text": work.FILE_FAIL}])
+        self.assertEqual(self.source(w).take(5), [{"id": "tg.1", "kind": "text", "text": work.FILE_FAIL + "\nbir not"}])
         self.assertFalse(w.stopped(1))
 
     def test_queued_cancel_is_skipped_without_a_line(self):
@@ -914,9 +915,9 @@ class StoppedByEventTest(Base):
         for bad in (True, 1.0, "1", None, -1, 2**64, [1]):
             with self.subTest(bad=bad):
                 self.assertIs(w.stopped(bad), False)
-        self.assertEqual(work.MediaSource(self.q, Cursor(), stopped="nope").take(5)[0]["text"], work.FILE_FAIL)
+        self.assertEqual(work.MediaSource(self.q, Cursor(), stopped="nope").take(5)[0]["text"], work.FILE_FAIL + "\nbir not")
         boom = work.MediaSource(self.q, Cursor(), stopped=lambda uid: 1 / 0)
-        self.assertEqual(boom.take(5)[0]["text"], work.FILE_FAIL)  # an unsure check offers the line
+        self.assertEqual(boom.take(5)[0]["text"], work.FILE_FAIL + "\nbir not")  # an unsure check offers the line
 
     def test_take_during_the_stop_move_offers_nothing(self):
         real, seen, threads = self.q, [], []

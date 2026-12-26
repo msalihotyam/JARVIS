@@ -41,6 +41,7 @@ VOICE_SECONDS = 30 * 60
 PHOTO_MAX = 10 * 1024 * 1024
 FILE_MAX = 20 * 1024 * 1024
 MAX_TEXT = 4000  # the queue's done-text cap
+_CUT = " … [kesildi]"  # ends a text that did not fit: a cut one must not read as the whole
 MEDIA_DIR = ("data", "tg_media")
 VOICE_DIR = ("talk", "state", "tg_voice")
 NOTICE_DIR = ("talk", "state", "tg_media_notice")  # one empty file per failed entry whose phone line is unsent
@@ -126,7 +127,14 @@ def _size(n):
 
 
 def _clip(text):
-    return text.replace("\x00", "")[:MAX_TEXT]
+    text = text.replace("\x00", "")
+    return text if len(text) <= MAX_TEXT else text[:MAX_TEXT - len(_CUT)] + _CUT
+
+
+def _with_caption(text, entry):
+    """text, and under it what Salih wrote with the file."""
+    caption = getattr(entry.descriptor, "caption", None)
+    return _clip(text + ("\n" + caption if type(caption) is str and caption else ""))
 
 
 def _remove(path):
@@ -245,7 +253,7 @@ class Worker:
     """One thread over the handed-in queue: one download at a time, started entries first, then the oldest."""
 
     def __init__(self, queue, client, root, send, transcriber=None, *, is_ok, plan, is_plan, clock=time.monotonic,
-                 timeout=120.0, poll=0.5, attach=None, jobs=None):
+                 timeout=150.0, poll=0.5, attach=None, jobs=None):
         # is_ok(result), plan(desc, ...) and is_plan(p) come from the wire, the only module that may name the client
         self._q, self._client, self._send, self._stt, self._is_ok = queue, client, send, transcriber, is_ok
         self._attach = attach  # the one AttachIndex of the process (K33), or None: no photo is indexed
@@ -444,8 +452,7 @@ class Worker:
         if entry.kind == "photo" and self._attach is not None:
             self._index(final, name, uid)
         label = "[%s: %s, %s]" % ("fotoğraf" if entry.kind == "photo" else "dosya", name, _size(size))
-        caption = getattr(entry.descriptor, "caption", None)
-        return self._done(entry, label + ("\n" + caption if type(caption) is str and caption else ""))
+        return self._done(entry, _with_caption(label, entry))
 
     def _index(self, path, name, uid):
         """Add the stored photo to the index and bind it to "in:pc:tg.<uid>"; the index counts its own refusals.
@@ -463,9 +470,12 @@ class Worker:
             ix = self._attach
             for stale in ix.pending(TG_DEVICE):  # a crash between add and bind must not ride into this turn
                 ix.remove(TG_DEVICE, stale.attachment_id)
+            turn, bound = TG_ENTRY % uid, getattr(ix, "for_entry", None)
+            if bound is not None and bound(turn):
+                return  # a crash between bind and the done move: this turn already has its photo
             ext = {"png": "png", "jpeg": "jpg", "webp": "webp"}[head.kind]  # the index matches name to bytes
             rec = ix.add(data, name.rsplit(".", 1)[0] + "." + ext, TG_DEVICE, TG_DEVICE)
-            if type(getattr(rec, "attachment_id", None)) is str and type(ix.bind(TG_DEVICE, TG_ENTRY % uid)) is not tuple:
+            if type(getattr(rec, "attachment_id", None)) is str and type(ix.bind(TG_DEVICE, turn)) is not tuple:
                 ix.remove(TG_DEVICE, rec.attachment_id)
         except Exception:  # noqa: BLE001
             return
@@ -560,7 +570,8 @@ class Worker:
                 job = self._stt.submit(audio, source="phone")
             if type(job) is not str:
                 return self._fail(entry, _reason(job, "no_engine"), path)
-            end = self._clock() + self._timeout
+            # never shorter than talk_stt waits for the same job: a cold load, or twice the note's length
+            end = self._clock() + self._timeout + 2 * entry.descriptor.duration
             while True:
                 res = self._stt.result(job)
                 status = getattr(res, "status", None)
@@ -794,7 +805,8 @@ class MediaSource:
                             item = entry.item
                         else:
                             fail = VOICE_FAIL if entry.kind == "voice" else FILE_FAIL
-                            item = {"id": "tg.%d" % entry.update_id, "kind": "text", "text": fail}
+                            item = {"id": "tg.%d" % entry.update_id, "kind": "text",
+                                    "text": _with_caption(fail, entry)}
                         self._ids[item["id"]] = entry.update_id
                         out.append(item)
                     if len(out) >= limit or len(got) < 200:
