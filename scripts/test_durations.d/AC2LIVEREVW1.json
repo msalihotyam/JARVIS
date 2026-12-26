@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_workers_codex_review.CodexReviewWorkerTests": 1.0}}
+{"version": 1, "classes": {"tests.test_workers_codex_review.CodexReviewWorkerTests": 0.6}}

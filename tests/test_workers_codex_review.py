@@ -31,6 +31,16 @@ def link(target, path):
         os.symlink(target, path)
 
 
+def forms(path):
+    """Other Windows texts for ``path``; the first five are read by Windows as the same place."""
+    text = str(path)
+    share = "localhost\\" + text[0] + "$" + text[2:]
+    return {"verbatim": "\\\\?\\" + text, "device": "\\\\.\\" + text, "unc": "\\\\" + share,
+            "verbatim unc": "\\\\?\\UNC\\" + share, "verbatim slashes": "//?/" + text.replace("\\", "/"),
+            "nt object": "\\??\\" + text, "no drive": text[2:], "drive relative": text[:2] + text[3:],
+            "stream": text + "::$INDEX_ALLOCATION"}
+
+
 class FakeRunner:
     """Starts nothing; like the real runner it calls verify_cwd() first."""
 
@@ -38,6 +48,7 @@ class FakeRunner:
         self.starts, self.kills, self.codes, self.out, self.seen = [], [], {}, {}, []
         self.before_spawn = None
         self.next_code, self.next_out = None, ""
+        self.dying = 0  # polls that still say "running" after a kill
 
     def start(self, argv, cwd, env, stdin, verify_cwd):
         if self.before_spawn:
@@ -50,6 +61,9 @@ class FakeRunner:
         return handle
 
     def poll(self, handle):
+        if handle in self.kills and self.dying:
+            self.dying -= 1
+            return None
         return self.codes[handle]
 
     def kill(self, handle):
@@ -78,10 +92,11 @@ class CodexReviewWorkerTests(unittest.TestCase):
         self.environ = {"SYSTEMROOT": r"C:\Windows", "TEMP": str(self.stage), "Tmp": str(self.stage),
                         "UV_CACHE_DIR": str(self.stage)}
         self.runner = FakeRunner()
+        self.sleeps = []
 
     def worker(self, prof=None, **kw):
         kw = {"stage": self.stage, "work_root": self.root, "runner": self.runner, "exe": self.exe,
-              "home": self.home, "environ": self.environ, **kw}
+              "home": self.home, "environ": self.environ, "sleep": self.sleeps.append, **kw}
         return cr.CodexReviewWorker(profile() if prof is None else prof, kw.pop("stage"), kw.pop("work_root"), **kw)
 
     def refused(self, code, fn, *args, **kw):
@@ -164,6 +179,81 @@ class CodexReviewWorkerTests(unittest.TestCase):
 
     def test_work_root_in_codex_home_refused(self):
         self.start_refused("work_root_in_codex_home", environ={"CODEX_HOME": str(self.root)})
+
+    @unittest.skipUnless(os.name == "nt", "Windows path forms")
+    def test_other_windows_path_forms_refused(self):
+        inside = self.stage / "codex.exe"
+        inside.write_text("x", encoding="utf-8")
+        for name, code, path in (("exe", "command_not_absolute", inside), ("stage", "stage_not_absolute", self.stage),
+                                 ("work_root", "work_root_not_absolute", self.stage),
+                                 ("home", "home_not_absolute", self.stage)):
+            for form, text in forms(path).items():
+                with self.subTest(name=name, form=form):
+                    self.refused(code, self.worker, **{name: text})
+
+    @unittest.skipUnless(os.name == "nt", "Windows path forms")
+    def test_other_windows_forms_of_codex_home_refused(self):
+        for form, text in forms(self.stage).items():
+            with self.subTest(form=form):
+                self.start_refused("codex_home_not_absolute", environ={"CODEX_HOME": text})
+
+    @unittest.skipUnless(os.name == "nt", "Windows path forms")
+    def test_link_that_leads_out_of_the_drive_form_refused(self):
+        real = os.path.realpath
+        for name, code in (("exe", "command_not_absolute"), ("stage", "stage_not_absolute"),
+                           ("work_root", "work_root_not_absolute"), ("home", "codex_home_not_absolute")):
+            path = str(self.base / f"link-{name}")
+            with self.subTest(name=name), mock.patch.object(
+                    cr.os.path, "realpath",
+                    lambda p, path=path, **kw: r"\\server\share\x" if str(p).startswith(path) else real(p, **kw)):
+                self.start_refused(code, **{name: path})
+
+    @unittest.skipUnless(os.name == "nt", "Windows path forms")
+    def test_drive_forms_of_a_stage_program_are_seen_as_inside(self):
+        (self.stage / "codex.exe").write_text("x", encoding="utf-8")
+        link(self.stage, self.base / "alias")
+        stage = str(self.stage)
+        for text in (stage.upper() + "\\CODEX.EXE", stage.replace("\\", "/") + "/codex.exe",
+                     str(self.base) + "\\work\\..\\stage\\codex.exe", stage + ".\\codex.exe", stage + "\\codex.exe. ",
+                     str(self.base / "alias" / "codex.exe")):
+            with self.subTest(text=text[len(str(self.base)):]):
+                self.start_refused("exe_in_stage", exe=text)
+
+    def test_codex_home_is_found_in_any_key_case(self):
+        for key in ("Codex_Home", "codex_home", "CODEX_HOMe"):
+            with self.subTest(key=key):
+                self.start_refused("codex_home_in_stage", environ={key: str(self.stage / "ch")})
+                self.start_refused("work_root_in_codex_home", environ={key: str(self.root)})
+
+    def test_two_spellings_of_codex_home_refused(self):
+        for first in (str(self.home), ""):
+            with self.subTest(first=first):
+                self.start_refused("codex_home_repeated",
+                                   environ={"CODEX_HOME": first, "Codex_Home": str(self.home)})
+
+    def test_codex_home_that_is_not_absolute_refused(self):
+        for value in (r"..\..\stage\ch", "../../stage/ch", "ch", ".", " ", "~/.codex", str(self.home) + "\0"):
+            with self.subTest(value=value):
+                self.start_refused("codex_home_not_absolute", environ={"CODEX_HOME": value})
+
+    def test_program_gets_exactly_the_checked_codex_home(self):
+        default = str(self.home / ".codex")
+        link(self.home, self.base / "alias")
+        for environ, want in (({}, default), ({"CODEX_HOME": ""}, default),
+                              ({"Codex_Home": str(self.home)}, str(self.home)),
+                              ({"CODEX_HOME": str(self.base / "alias")}, str(self.home))):
+            with self.subTest(environ=list(environ)):
+                self.worker(environ=environ).start("review")
+                env = self.runner.starts[-1][2]
+                self.assertEqual([(k, v) for k, v in env.items() if k.upper() == "CODEX_HOME"],
+                                 [("CODEX_HOME", want)])
+
+    def test_profile_tools_of_other_type_refused(self):
+        for tools in (["Read"], ("Read",), "Read", None, 3, {"Read": 1}):
+            with self.subTest(tools=tools):
+                self.refused("profile_tools", self.worker,
+                             AgentProfile("reviewer", tools, frozenset({"."}), False, 5, 2))
+        self.worker(AgentProfile("reviewer", {"Read"}, frozenset({"."}), False, 5, 2))
 
     def test_folder_changed_before_spawn_refused(self):
         other = self.base / "other"
@@ -283,6 +373,29 @@ class CodexReviewWorkerTests(unittest.TestCase):
         worker.stop(worker.start("review"))
         self.assertEqual(self.runner.kills, [0])
 
+    def test_stop_waits_for_the_end_and_removes_the_folder(self):
+        worker = self.worker()
+        run_id = worker.start("review")
+        self.runner.dying = 3
+        worker.stop(run_id)
+        self.assertEqual(self.sleeps, [cr.STOP_POLL_S] * 3)
+        self.assertEqual(os.listdir(self.root), [])
+        self.assertEqual(worker.collect(run_id).status, "failed")
+
+    def test_stop_wait_is_bounded_and_a_later_call_cleans(self):
+        for later in ("stop", "collect"):
+            with self.subTest(later=later):
+                self.sleeps.clear()
+                worker = self.worker()
+                run_id = worker.start("review")
+                self.runner.dying = cr.STOP_POLLS + 1
+                worker.stop(run_id)
+                self.assertEqual(len(self.sleeps), cr.STOP_POLLS)
+                self.refused("run_still_running", worker.collect, run_id)
+                self.assertEqual(len(os.listdir(self.root)), 1)
+                getattr(worker, later)(run_id)
+                self.assertEqual(os.listdir(self.root), [])
+
     def test_bad_exit_or_failure_event_fails(self):
         self.assertEqual(self.finish(message(REVIEW), code=1).status, "failed")
         for kind in ("turn.failed", "error"):
@@ -320,6 +433,14 @@ class CodexReviewWorkerTests(unittest.TestCase):
         self.runner.next_code = None  # never ends: the gate stops it and gets no review
         self.assertEqual(self.gate(worker).outcome, "review_failed")
         self.assertEqual(self.runner.kills, [1])
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_gate_leaves_no_folder_when_the_program_dies_slowly(self):
+        for dying in (5, cr.STOP_POLLS + 5):  # ends in the first stop, or only in the gate's second one
+            with self.subTest(dying=dying):
+                self.runner.dying = dying
+                self.assertEqual(self.gate(self.worker()).outcome, "review_failed")
+                self.assertEqual(os.listdir(self.root), [])
 
 
 if __name__ == "__main__":
