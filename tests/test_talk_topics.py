@@ -163,6 +163,27 @@ class TopicTests(_Case):
         self.assertEqual(store.open("GENEL").topic, "Genel")
         self.assertEqual(store.topics, ("Genel", "I\u015f\u0131k", "ev"))
 
+    def test_a_title_with_or_without_end_marks_is_one_topic(self):  # FUVOICE1
+        store = self.healthy()
+        store.open("İstanbul gezisi.")
+        store.open("Genel")
+        self.assertEqual(store.open("istanbul gezisi"), Focus(None, "İstanbul gezisi."))
+        self.assertEqual(store.open("İSTANBUL GEZİSİ ?!"), Focus(None, "İstanbul gezisi."))
+        self.assertEqual(store.topics, ("Genel", "İstanbul gezisi."))
+
+    def test_a_listed_title_opens_itself_before_one_that_differs_in_marks(self):  # FUVOICE1
+        doc = {"version": 1, "topics": ["Genel", "A", "A."], "current": 0, "bound": {}}
+        self.put(json.dumps(doc).encode())
+        store = self.healthy()
+        self.assertEqual(store.open("a."), Focus(None, "A."))
+        self.assertEqual(store.open("a"), Focus(None, "A"))
+
+    def test_titles_of_marks_only_stay_apart(self):  # FUVOICE1
+        store = self.healthy()
+        store.open("...")
+        self.assertEqual(store.open("?!"), Focus(None, "?!"))
+        self.assertEqual(store.topics, ("Genel", "...", "?!"))
+
     def test_apply_matches_focus_state(self):
         store, plain = self.healthy(), FocusState(Focus(None, "Genel"))
         steps = [chat("a"), chat("b", candidates=("p",)), chat("c", candidates=()),
