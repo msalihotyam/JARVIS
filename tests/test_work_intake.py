@@ -683,9 +683,9 @@ class IntakeTargetTests(IntakeBase):
 class IntakePlanTests(IntakeBase):
     """Everything approval needs is checked before the run is stored."""
 
-    def assertNotTaken(self, reply):
-        self.assertEqual({"end": "plan_failed"}, self.intake(reply))
-        self.assertEqual(1, self.asked)
+    def assertNotTaken(self, reply, asks=1):
+        self.assertEqual({"end": "plan_failed"}, self.intake(*[reply] * asks))
+        self.assertEqual(asks, self.asked)
         self.assertIsNone(self.memory.latest_work_run(RUN))
 
     def test_expiry_too_far_away_is_refused(self):
@@ -698,14 +698,14 @@ class IntakePlanTests(IntakeBase):
     def test_slice_the_ledger_cannot_name_is_refused(self):
         for bad in ("s_1", "a.b", "-x", "slice 1", "a" * 41):
             with self.subTest(bad):
-                self.assertNotTaken(self.plan(slices=[SLICE, {**SLICE, "slice_id": bad}], child_count=2))
+                self.assertNotTaken(self.plan(slices=[SLICE, {**SLICE, "slice_id": bad}], child_count=2), asks=3)
         taken = self.intake(self.plan(slices=[{**SLICE, "slice_id": "S-1"}]))  # the ledger lowers it
         self.assertEqual("building", self.approve(taken["plan_hash"])["end"])
 
     def test_plan_without_slices_is_refused(self):
         # only a brief of manual examples lets such a plan through the planner's own coverage check
         self.write_brief(acceptance_examples=[{"text": "looks right", "manual": True}])
-        self.assertNotTaken(self.plan(slices=[], child_count=0))
+        self.assertNotTaken(self.plan(slices=[], child_count=0), asks=3)
         self.assertEqual("awaiting_approval", self.intake()["end"])
 
     def test_stop_between_the_ledger_writes_is_carried_on(self):

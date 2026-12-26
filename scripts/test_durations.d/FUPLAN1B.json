@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_first_use_plan.FirstUseTests": 3.6,
+    "tests.test_first_use_plan.ScoutToPlannerTests": 0.2
+  }
+}

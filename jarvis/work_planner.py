@@ -18,6 +18,7 @@ from typing import Any, Callable
 from jarvis import app_home, n6_deps
 from jarvis.work_contract import contract, uncovered
 from jarvis.work_controls import budget_for
+from jarvis.work_ledger import WorkLedgerError, step_key
 from jarvis.work_lessons import FailureClass, planner_lessons
 from jarvis.work_supervisor import n6_hold
 from jarvis.work_plan import Plan, Refusal, classify, validate
@@ -166,6 +167,16 @@ def _check(text: str, brief, root: str, facts: dict[str, Any],
             "uncovered_example",
             f"example {gap.number}: no slice uses a check with id {gap.check_id}: "
             f"{gap.text[:MAX_EXAMPLE_CHARS]}") for gap in gaps)
+    # The ledger keys every slice by its id; a plan it cannot store is asked again here, not dropped later.
+    if not plan.slices:
+        refusals.append(Refusal("no_slices", "the plan needs at least one slice"))
+    for number, piece in enumerate(plan.slices, start=1):
+        try:
+            step_key("plan", 1, piece.slice_id.lower())
+        except WorkLedgerError:
+            refusals.append(Refusal(
+                "bad_slice_id",
+                f"slice {number}: slice_id must be 1 to 40 of a-z, 0-9 and -, with no - at either end"))
     if refusals:
         return refusals
     return Planned(plan, plan.plan_hash, size, tuple(reasons), 0)
@@ -238,6 +249,9 @@ def plan_project(
             }
         try:
             raw = plan_model(json.loads(json.dumps(context)))
+            if type(raw) is Refusal:  # the adapter's own reason, not the TypeError of dumping it
+                refusals = [Refusal("model_error", raw.code)]
+                continue
             text = raw if type(raw) is str else json.dumps(raw, allow_nan=False)
         except Exception as exc:  # adapter failures are refusals, never a crash
             refusals = [Refusal("model_error", type(exc).__name__)]
