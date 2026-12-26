@@ -343,6 +343,40 @@ class CallerDutyTest(LiveWorld):
         self.assertEqual(self.took(self.tick(place="away")), ["telegram"])
         self.assertEqual(self.took(self.tick(NOW + 60, "active")), ["ring", "toast"])
 
+    def test_neg_job_told_in_the_summary_rings_when_he_is_back(self):
+        offset = attn_plan.ISTANBUL_OFFSET_S
+        night = (NOW + offset) // DAY * DAY + DAY + 3 * 3600 - offset
+        for name, place, at, back in (("away", "away", NOW, NOW + 60), ("meeting", "meeting", NOW, NOW + 60),
+                                      ("unknown", "unknown", NOW, NOW + 60),
+                                      ("night", "active", night, night + 8 * 3600)):
+            with self.subTest(name):
+                self.path += "x"
+                self.urgent("job_done:1", at, tier="C")
+                focus_words = ("focus:lock_unreadable",) if place == "unknown" else ()
+                found = facts(reset=when(back + DAY))
+                got = self.tick(at, place, found)
+                self.assertEqual((self.took(got), got.problems), (["summary"], focus_words))
+                got = self.tick(at + 30, place, found)  # still not back: no second line, no problem
+                self.assertEqual((got.steps, got.problems), ((), focus_words))
+                got = self.tick(back, found=found)
+                self.assertEqual((self.took(got), got.problems), (["ring"], ()))
+                got = self.tick(back + 60, found=found)
+                self.assertEqual((got.steps, got.problems), ((), ()))
+
+    def test_neg_ring_refused_after_the_summary_is_tried_again_until_given_up(self):
+        self.urgent("job_done:1", tier="C")
+        self.assertEqual(self.took(self.tick(place="away")), ["summary"])
+        self.answer["ring"] = False
+        got = [self.tick(NOW + 300 * n) for n in range(1, attn_run.TRIES + 2)]
+        self.assertEqual([self.took(one) for one in got], [["ring"]] * attn_run.TRIES + [[]])
+        self.assertEqual([one.problems for one in got], [(), (), ("ring:given_up",), ()])
+
+    def test_neg_summary_line_of_an_urgent_alert_does_not_stop_it(self):
+        self.urgent()
+        self.assertIs(attn_ledger.claim_step(self.path, A, "summary", 1, NOW), True)
+        got = self.tick(NOW + 1)
+        self.assertEqual((self.took(got), got.problems), (ROUTE, ()))
+
     def test_neg_half_done_route_asks_for_the_missing_step_only(self):
         for place, missing in (("active", ["toast", "telegram"]), ("away", ["telegram"])):
             with self.subTest(place):

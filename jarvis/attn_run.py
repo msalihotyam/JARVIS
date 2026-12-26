@@ -370,7 +370,7 @@ def _rows(alerts: dict[str, Any], clock: attn_ledger.Clock, dora: object, output
         if refused and route == ("telegram",):  # also while the step waits for the morning
             problems.append(f"telegram:{refused}")
         rows.append(attn_plan.Alert(alert.key, alert.tier, time(alert.raised_at), sent=sent, route=route,
-                                    begun=bool(_told_at(alert, mute)), phone=not refused, order=order))
+                                    begun=bool(sent or _told_at(alert, mute)), phone=not refused, order=order))
     return words, rows, mute
 
 
