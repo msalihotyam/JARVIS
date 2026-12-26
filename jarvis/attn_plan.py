@@ -14,7 +14,9 @@ done. The caller records each step it takes and passes the times back in
 it acts. A B alert that began keeps its route: with ``Alert.route`` set, plan()
 gives the steps of it that are missing, outside the daily cap. With ``Alert.begun``
 False the route is only written down: it takes a place under the cap like a new
-alert, and over the cap it gets the summary line instead. A row that
+alert, and over the cap it gets the summary line instead. With ``Alert.phone``
+False its text is refused for Telegram: that step is still planned, but it takes no
+place under the cap, because nobody is told by it. A row that
 cannot be trusted is listed in ``Plan.refused`` and the other rows are still
 planned: the caller must show that list, because a refused row may be an urgent
 alert.
@@ -65,6 +67,8 @@ REASONS = {
     "bad_sent": "sent must map known channels to times",
     "bad_route": "route must be a tuple of known channels, each once",
     "bad_begun": "begun must be true or false, and not false when a step was sent",
+    "bad_phone": "phone must be true or false",
+    "bad_order": "order must be an integer, 0 or more",
     "time_ahead": "alert time is later than now",
     "duplicate_id": "alert id is used by more than one row",
     "internal": "plan could not be computed",
@@ -89,7 +93,9 @@ class Alert:
     seen: bool = False
     sent: dict[str, int] = field(default_factory=dict[str, int])
     route: tuple[str, ...] = ()  # of a B alert that began before: the steps planned for it then
-    begun: bool = True  # False: no step of the route was ever recorded
+    begun: bool = True  # False: no recorded step of the route holds a place of the day
+    phone: bool = True  # False: its text is refused for Telegram now
+    order: int = 0  # among alerts of one tier and time: the lower one first
 
 
 @dataclass(frozen=True)
@@ -163,8 +169,9 @@ def _plan(alerts: object, focus: object, now: object, told: object, mode: object
             channels, waits = _urgent(alert, focus, now)
         elif alert.tier == "B":
             channels, waits = _important(alert, focus, now, told)
-            # a line in the summary is not telling
-            told += channels not in ([], ["summary"]) and not (alert.route and alert.begun)
+            # a line in the summary is not telling, and a text that is refused tells nobody
+            tells = [ch for ch in channels if ch != "summary" and (alert.phone or ch != "telegram")]
+            told += bool(tells) and not (alert.route and alert.begun)
         else:
             channels, waits = _done(alert, focus, now)
         steps += [Step(alert.id, ch, sound(alert.tier, ch, focus, now)) for ch in channels]
@@ -173,7 +180,7 @@ def _plan(alerts: object, focus: object, now: object, told: object, mode: object
 
 
 def _rows(alerts: object, now: int) -> tuple[list[Alert], list[Refused]]:
-    """Checked copies in a fixed order (tier, age, id), and the rows left out."""
+    """Checked copies in a fixed order (tier, age, order, id), and the rows left out."""
     if type(alerts) is not list and type(alerts) is not tuple:
         raise _Refuse("bad_alerts")
     rows = list(cast("list[object]", alerts))
@@ -189,7 +196,7 @@ def _rows(alerts: object, now: int) -> tuple[list[Alert], list[Refused]]:
     uses = Counter(alert.id for _, alert in good)
     refused += [Refused(i, "duplicate_id") for i, alert in good if uses[alert.id] > 1]
     kept = [alert for _, alert in good if uses[alert.id] == 1]
-    kept.sort(key=lambda a: (a.tier, a.raised_at, a.id))
+    kept.sort(key=lambda a: (a.tier, a.raised_at, a.order, a.id))
     return kept, sorted(refused, key=lambda r: r.index)
 
 
@@ -225,7 +232,12 @@ def _alert(raw: object, now: int) -> Alert:
     begun = cast(object, raw.begun)
     if type(begun) is not bool or (times and not begun):
         raise _Refuse("bad_begun")
-    return Alert(aid, tier, raised, seen, times, tuple(channels), begun)
+    phone, order = cast("tuple[object, object]", (raw.phone, raw.order))
+    if type(phone) is not bool:
+        raise _Refuse("bad_phone")
+    if type(order) is not int or order < 0:
+        raise _Refuse("bad_order")
+    return Alert(aid, tier, raised, seen, times, tuple(channels), begun, phone, order)
 
 
 def _after_night(at: int) -> int:

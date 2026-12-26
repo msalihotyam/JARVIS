@@ -13,6 +13,9 @@ finished when each step of that route is recorded or given up. It counts on the 
 of its first recorded step only, also when that claim was given back later; a route
 without a recorded step competes for the places of the day of each pass. A step
 that surely did not happen is given up after TRIES.
+A step that was given up holds no place, and a text that is refused for Telegram
+takes none. An open alert that nothing but such steps is left for is named in the
+problems of every pass until it is seen.
 A claim that could not be given back is kept in memory and given back first thing
 in the next pass; after a restart it stands, so the step is not done.
 
@@ -24,7 +27,7 @@ when attn_focus.read_focus answers another state than ``Result.focus``.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from typing import Any, cast
 
@@ -201,8 +204,8 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
     focus = seen_as.state
     if focus == attn_plan.UNKNOWN:
         problems.append(f"focus:{seen_as.reason}")
-    words, rows = _rows(alerts, clock, dora, problems)
-    plan = attn_plan.plan(rows, focus, now, _told_today(alerts, now))
+    words, rows, mute = _rows(alerts, clock, dora, outputs, problems)
+    plan = attn_plan.plan(rows, focus, now, _told_today(alerts, now, mute))
     if isinstance(plan, attn_plan.Refusal):
         raise _Refuse("plan", plan.reason)
     problems += [f"plan:{row.reason}" for row in plan.refused]
@@ -323,9 +326,13 @@ def _raise(path: object, clock: attn_ledger.Clock, events: list[attn_events.Even
     return tuple(event.id for event in events if event.id in raised)
 
 
-def _rows(alerts: dict[str, Any], clock: attn_ledger.Clock, dora: object, problems: list[str],
-          ) -> tuple[dict[str, attn_tg.Alert], list[attn_plan.Alert]]:
-    """The open alerts with a step left: their words and their rows for the plan.
+def _rows(alerts: dict[str, Any], clock: attn_ledger.Clock, dora: object, outputs: Outputs, problems: list[str],
+          ) -> tuple[dict[str, attn_tg.Alert], list[attn_plan.Alert], set[str]]:
+    """The open alerts with a step left, the oldest event first: their words, their rows for the plan and
+    the ids of the important ones whose text is refused for Telegram now.
+
+    Events found by one pass can share one date in the ledger; the order in which they were raised is that of their
+    own times (_raise), so it decides, not the id.
 
     For the plan, which refuses a time after now, a record written during the pass counts as now. A later time from
     before a clock set back stays as it is.
@@ -334,11 +341,17 @@ def _rows(alerts: dict[str, Any], clock: attn_ledger.Clock, dora: object, proble
         return int(at if clock.back and at > clock.at else min(at, clock.now))
     words: dict[str, attn_tg.Alert] = {}
     rows: list[attn_plan.Alert] = []
-    left = [alert for alert in alerts.values() if alert.state == "open" and not _finished(alert)]
-    left.sort(key=lambda alert: (alert.tier, alert.raised_at, alert.key))
+    mute: set[str] = set()
+    left: list[Any] = []
+    for alert in alerts.values():
+        if alert.state == "open" and not _finished(alert):
+            left.append(alert)
+        elif alert.state == "open" and not alert.steps:  # each step was given up: nobody was told
+            problems += [f"{step}:given_up" for step in _steps_of(alert)]
+    left.sort(key=lambda alert: (alert.tier, alert.raised_at))  # stable: else in the order raised
     if len(left) > attn_plan.MAX_ALERTS:  # the plan would refuse them all, the urgent ones too
         problems.append("ledger:too_many")
-    for alert in left[:attn_plan.MAX_ALERTS]:
+    for order, alert in enumerate(left[:attn_plan.MAX_ALERTS]):
         kind = alert.key.partition(":")[0]
         about_dora = kind not in _NOT_DORA and _is_dora(dora, alert.key)
         said = attn_tiers.alert_for(kind, about_dora)
@@ -351,9 +364,20 @@ def _rows(alerts: dict[str, Any], clock: attn_ledger.Clock, dora: object, proble
                 sent[step] = max(time(at), sent.get(step, 0))
         route = tuple(step for step in _route(alert) if not _given_up(alert, step)) if alert.tier == "B" else ()
         words[alert.key] = attn_tg.Alert(alert.key, alert.tier, said.text, about_dora, kind)
+        refused = _text_refused(words[alert.key], outputs) if alert.tier == "B" else ""
+        if refused:
+            mute.add(alert.key)
+        if refused and route == ("telegram",):  # also while the step waits for the morning
+            problems.append(f"telegram:{refused}")
         rows.append(attn_plan.Alert(alert.key, alert.tier, time(alert.raised_at), sent=sent, route=route,
-                                    begun=bool(_tried(alert))))
-    return words, rows
+                                    begun=bool(_told_at(alert, mute)), phone=not refused, order=order))
+    return words, rows, mute
+
+
+def _text_refused(alert: attn_tg.Alert, outputs: Outputs) -> str:
+    """Why this text cannot go to Telegram now, "" = it can. Mode "shadow" checks the text and sends nothing."""
+    got = attn_tg.send_alert(alert, outputs.chat_id, outputs.redact, None, None, "shadow", sound=False)
+    return got.reason if isinstance(got, attn_tg.Refusal) else ""
 
 
 def _tries(alert: Any, channel: str) -> int:
@@ -384,22 +408,36 @@ def _tried(alert: Any) -> set[str]:
     return {name for name, _ in alert.steps} | {name for name, _, _ in alert.released}
 
 
+def _told_at(alert: Any, mute: Collection[str] = ()) -> list[float]:
+    """When the steps were recorded that hold a place of the day.
+
+    None: a line in the summary, and of the steps that did not happen one given up or one whose text is refused.
+    """
+    return [at for (name, _), at in alert.steps.items() if name != "summary"] + [
+        at for name, _, at in alert.released
+        if name != "summary" and not _given_up(alert, name) and not (name == "telegram" and alert.key in mute)]
+
+
+def _steps_of(alert: Any) -> tuple[str, ...]:
+    """Every step this alert can get; () = not known yet, or without end for an urgent one."""
+    return {"B": _route(alert), "C": ("ring", "summary")}.get(alert.tier, ())
+
+
 def _finished(alert: Any) -> bool:
     """No step is left: each step of the route is recorded or given up. An urgent alert ends when it is seen."""
-    route = {"B": _route(alert), "C": ("ring", "summary")}.get(alert.tier, ())
+    route = _steps_of(alert)
     steps = {name for name, _ in alert.steps}
     return bool(route) and all(step in steps or _given_up(alert, step) for step in route)
 
 
-def _told_today(alerts: dict[str, Any], now: int) -> int:
-    """Important alerts whose first recorded step is of this Istanbul day; a line in the summary is not telling."""
+def _told_today(alerts: dict[str, Any], now: int, mute: Collection[str] = ()) -> int:
+    """Important alerts whose first recorded step that holds a place is of this Istanbul day."""
     def day(at: float) -> int:
         return int(at + attn_plan.ISTANBUL_OFFSET_S) // 86400
     told = 0
     for alert in alerts.values():
-        if alert.tier == "B" and _tried(alert) - {"summary"}:
-            first = min([*alert.steps.values(), *(at for _, _, at in alert.released)])
-            told += day(first) == day(now)
+        times = _told_at(alert, mute) if alert.tier == "B" else []
+        told += bool(times) and day(min(times)) == day(now)
     return told
 
 

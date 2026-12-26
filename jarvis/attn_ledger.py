@@ -242,8 +242,7 @@ def _guarded(run):
 
 
 def _hold(path):
-    name = _path(path)
-    _plain(name + ".lock.lock")  # before the open: that would make the file a link points to
+    name = _path(path)  # refuses a link before the open, which would make the file a link points to
     fd = _open(name + ".lock.lock", os.O_RDWR | os.O_CREAT)
     try:
         _os_lock(fd)
@@ -436,7 +435,7 @@ def _path(path):
         ok = os.path.isabs(path) and not path.startswith("//")
     if not ok or path.lower().endswith(".lock") or not _local(path):  # .lock: it may be the lock of another ledger
         raise _Stop("bad_path")
-    for name in (path, path + ".lock"):
+    for name in (path, path + ".lock", path + ".lock.lock"):  # the ledger, its lock and the lock of a pass
         _plain(name)
     return os.path.normpath(path)
 

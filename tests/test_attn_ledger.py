@@ -268,6 +268,13 @@ class FileTests(_Base):
                 self.all_refuse("not_plain_file")
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_neg_link_at_the_pass_lock_name_is_refused(self):
+        real = os.path.realpath
+        with mock.patch.object(os.path, "realpath",
+                               side_effect=lambda p: real(p) + ("x" if p.endswith(".lock.lock") else "")):
+            self.all_refuse("not_plain_file")
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_linked_lock_file_refused(self):
         real = os.path.realpath
         linked = mock.patch.object(os.path, "realpath",

@@ -392,6 +392,26 @@ class TestRefusals(unittest.TestCase):
         self.row(Alert("x", "A", NOON + 1), "time_ahead")
         self.row(Alert("x", "A", NOON, sent={"ring": NOON, "telegram": NOON + 1}), "time_ahead")
 
+    def test_neg_phone_and_order_of_a_wrong_type_are_refused(self):
+        for value in (0, 1, "x", None, [True]):
+            self.row(Alert("x", "B", NOON, phone=value), "bad_phone")
+        for value in (-1, True, 1.0, "1", None):
+            self.row(Alert("x", "B", NOON, order=value), "bad_order")
+
+    def test_neg_an_alert_without_a_phone_takes_no_place_for_it(self):
+        rows = [Alert(f"a{n}", "B", NOON, phone=False, order=n) for n in range(ap.B_PER_DAY)]
+        last = Alert("z", "B", NOON, order=9)
+        self.assertEqual(channels(run([*rows, last], "away"), "z"), ["telegram"])
+        self.assertEqual(channels(run([*rows, last], "active"), "z"), ["summary"])  # they ring at the PC
+        told = [Alert(f"a{n}", "B", NOON, order=n) for n in range(ap.B_PER_DAY)]
+        self.assertEqual(channels(run([*told, last], "away"), "z"), ["summary"])
+
+    def test_the_order_decides_between_equal_times(self):
+        rows = [Alert(f"a{n}", "B", NOON, order=9 - n) for n in range(ap.B_PER_DAY + 1)]
+        got = run(rows, "away")
+        self.assertEqual(channels(got, "a0"), ["summary"])
+        self.assertEqual(channels(got, f"a{ap.B_PER_DAY}"), ["telegram"])
+
     def test_neg_every_copy_of_a_double_id_is_refused(self):
         got = run([Alert("x", "A", NOON, seen=True), Alert("ok", "A", NOON), None, Alert("x", "A", NOON)])
         self.assertEqual(got.refused, (Refused(0, "duplicate_id"), Refused(2, "bad_alert"),

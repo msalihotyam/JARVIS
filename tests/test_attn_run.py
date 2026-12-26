@@ -503,6 +503,66 @@ class PassTest(LiveWorld):
             return attn_ledger.Refused("locked") if step in steps else real(path, key, step, *rest)
         return mock.patch.object(attn_ledger, "claim_step", side_effect=claim)
 
+    def test_neg_an_alert_that_can_never_be_sent_gives_its_place_back(self):
+        flagged = {"redact": lambda text: SimpleNamespace(flagged="kota" not in text.lower(), text=text)}
+        self.assertIn("kota", attn_tiers.alert_for("quota_limit", False).text.lower())
+        self.assertNotIn("kota", attn_tiers.alert_for("run_decision", False).text.lower())
+        for name, answer, more, code in (("text", Ok({}), flagged, "telegram:not_clean"),
+                                         ("403", Refused(403), {}, "telegram:given_up")):
+            with self.subTest(name):
+                self.path += "x"
+                self.calls.clear()
+                self.answer["telegram"] = answer
+                full = facts(runs=self.runs(attn_plan.B_PER_DAY))
+                for n in range(attn_run.TRIES):
+                    got = self.tick(NOW + 300 * n, "away", full, **more)
+                self.assertEqual([word for word in got.problems if word.startswith("telegram:")], [code])
+                now = NOW + 300 * attn_run.TRIES
+                self.answer["telegram"] = Ok({})
+                got = self.tick(now, "away", facts(usage=97), **more)
+                self.assertEqual([(step.alert_id.partition(":")[0], step.channel) for step in got.steps],
+                                 [("quota_limit", "telegram")])
+                for later in (now + 60, now + DAY, self.midnight() + 3 * 3600):  # the last one is in the night
+                    got = self.tick(later, "away", **more)
+                    self.assertEqual(got.steps, ())
+                    self.assertEqual([word for word in got.problems if not word.startswith("quota:")], [code])
+
+    def test_neg_an_alert_that_can_still_be_sent_keeps_its_place(self):
+        self.answer["telegram"] = Refused(403)
+        for n in range(attn_run.TRIES - 1):
+            self.tick(NOW + 300 * n, "away", facts(runs=self.runs(attn_plan.B_PER_DAY)))
+        self.assertEqual(self.took(self.tick(NOW + 301, "away", facts(usage=97))), ["summary"])
+
+    def test_neg_a_refused_step_whose_text_is_refused_later_holds_no_place(self):
+        self.answer["telegram"] = Refused(403)
+        self.tick(NOW, "away", facts(runs=self.runs(attn_plan.B_PER_DAY)))
+        self.answer["telegram"] = Ok({})
+        got = self.tick(NOW + 60, "away", facts(usage=97), redact=lambda text: SimpleNamespace(
+            flagged="kota" not in text.lower(), text=text))
+        self.assertEqual(self.took(got), ["telegram"])
+        self.assertEqual(got.problems.count("telegram:not_clean"), 1)
+
+    def test_neg_a_told_alert_keeps_its_place_when_its_text_is_refused_later(self):
+        self.tick(found=facts(runs=self.runs(attn_plan.B_PER_DAY)))
+        got = self.tick(NOW + 60, found=facts(usage=97), redact=lambda text: SimpleNamespace(
+            flagged="kota" not in text.lower(), text=text))
+        self.assertEqual((self.took(got), got.problems), (["summary"], ()))
+
+    def test_rows_follow_the_time_of_the_event(self):
+        count = attn_plan.B_PER_DAY + 1
+        for name, step in (("own dates", 1), ("one ledger date", 0)):
+            with self.subTest(name):
+                self.path += "x"
+                if not step:  # the ledger dates every event of this pass alike: its last record is later
+                    self.urgent("money:1", NOW - 5)
+                found = [run for n in range(count) for run in self.runs(1, NOW - 600 - n, f"z{n}")]
+                got = self.tick(found=facts(runs=found))
+                for n in range(count):  # the highest number is the oldest; ids say the opposite
+                    self.assertEqual(self.of(got, f"z{n}"), ROUTE if n else ["summary"])
+                told = [step.alert_id for step in got.steps
+                        if step.channel == "ring" and step.alert_id.startswith("run_decision:")]
+                self.assertEqual(told, sorted(told, reverse=True))
+
     def test_neg_routes_without_a_step_compete_for_the_new_day(self):
         flagged = {"redact": lambda text: SimpleNamespace(flagged=True, text=text)}
         for name, more in (("no chat id", {"chat_id": None}), ("flagged", flagged)):
