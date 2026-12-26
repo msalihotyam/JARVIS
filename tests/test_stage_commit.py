@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from jarvis import stage_commit, stage_git
 from jarvis.stage_commit import Committed, Refused, commit_stage
+from jarvis.trusted_exec import TrustedExecutable, TrustedExecutableError
 from jarvis.workers.base import Worker
 from jarvis.write_stage import StageManager
 
@@ -295,6 +296,74 @@ class StageCommitTests(unittest.TestCase):
             (self.stage.path / "a.txt").write_bytes(data)
             self.assertEqual(self.commit(), Refused("tip_moved"))
             self.assertEqual(self.tip(), own)
+
+    def test_refuses_tip_that_moves_before_the_ref_update(self):
+        (self.stage.path / "a.txt").write_bytes(b"two\n")
+        tree = self.manager._git(self.stage.path, "rev-parse", "HEAD^{tree}").decode().strip()
+        own = self.manager._git(self.stage.path, "commit-tree", tree, "-p", self.stage.base,
+                                input=b"worker\n").decode().strip()
+        real = stage_git.run
+
+        def move(repo, *args, **kw):
+            if args[0] == "update-ref":
+                self.manager._git(self.stage.path, "update-ref", "HEAD", own)
+            return real(repo, *args, **kw)
+        with patch.object(stage_git, "run", move):
+            result = self.commit()
+        self.assertIsInstance(result, Refused, str(result)[:80])
+        self.assertEqual(result.reason, "stage")
+        self.assertIn("update-ref", result.detail)
+        self.assertEqual(self.tip(), own)
+
+    def test_refuses_replaced_git(self):
+        (self.stage.path / "a.txt").write_bytes(b"two\n")
+        error = TrustedExecutableError("the tool changed identity after it was accepted")
+        # stage_git finds its own git and types this error itself; the manager's stored one raises it.
+        with (patch.object(stage_git, "run", return_value=b""),
+              patch.object(TrustedExecutable, "argv0", side_effect=error)):
+            self.assertRefused(self.commit(), "stage", "changed identity")
+
+    def test_file_below_too_long_folder_is_committed(self):
+        def long(path):  # The prefix lets Python make these paths on any Windows setting.
+            return Path("\\\\?\\" + str(path)) if os.name == "nt" else path
+        name = "/".join(["d" * 60] * 5)
+        for edit in (None, b"two\n"):  # Alone, and beside an ordinary edit.
+            with self.subTest(edit):
+                self.stage = self.manager.create(self.repo, "run-long", f"slice{edit is None}")
+                folder = long(self.stage.path / name)
+                folder.mkdir(parents=True)
+                self.addCleanup(shutil.rmtree, long(self.stage.path / ("d" * 60)))
+                (folder / "deep.txt").write_bytes(b"deep\n")
+                if edit:
+                    (self.stage.path / "a.txt").write_bytes(edit)
+                result = self.commit()
+                if isinstance(result, Refused):  # Python itself cannot walk it: a refusal, never a silent loss.
+                    self.assertRefused(result, "stage")
+                    continue
+                self.assertTrue(result.changed)
+                diff = self.manager.diff(self.stage)
+                self.assertIn(b"+deep\n", diff)
+                self.assertEqual(diff.count(b"diff --git "), 2 if edit else 1)
+
+    def test_refuses_file_that_git_leaves_out(self):
+        new = self.stage.path / "sub" / "new.txt"
+        new.write_bytes(b"new\n")
+        real = StageManager._git
+
+        def leave_out(manager, cwd, *args, **kw):
+            if "add" not in args:
+                return real(manager, cwd, *args, **kw)
+            aside = new.replace(self.home / "aside")
+            try:
+                return real(manager, cwd, *args, **kw)
+            finally:
+                aside.replace(new)
+        for data in (b"one\n", b"two\n"):  # Alone it looked like no change, beside an edit like a whole commit.
+            with self.subTest(data):
+                (self.stage.path / "a.txt").write_bytes(data)
+                with patch.object(StageManager, "_git", leave_out):
+                    self.assertRefused(self.commit(), "stage", "did not add every file")
+        self.assertTrue(self.commit().changed)
 
     def test_retry_after_crash_gives_the_same_commit(self):
         (self.stage.path / "a.txt").write_bytes(b"two\n")

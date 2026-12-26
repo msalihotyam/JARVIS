@@ -12,7 +12,8 @@ finished pack and one ref update, both through ``stage_git``.
 Limits: the caller names the worker and run that wrote this stage; nothing here
 can tell a wrong pair, and a process that outlived its worker is not detected.
 On Windows a file's executable bit is taken from the base, since the file system
-has none.
+has none, and a rename that only changes the case of a name (a to A) is not seen:
+the answer is ``changed=False`` when nothing else changed.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from pathlib import Path
 
 from jarvis import stage_git
 from jarvis.workers.base import Worker
-from jarvis.write_stage import Stage, StageError, StageManager
+from jarvis.write_stage import Stage, StageManager
 
 MAX_BYTES = 256 * 1024 * 1024
 _ENTRY_COST = 1024  # Each entry counts this much too, so one cap also bounds their number.
@@ -54,9 +55,9 @@ def _is(value: object, kind: type) -> bool:
     return isinstance(value, kind)
 
 
-def _files_refusal(root: Path, max_bytes: int) -> Refused | None:
-    """Refuse links, special files, nested repositories and oversize trees, following nothing."""
-    total = 0
+def _files_refusal(root: Path, max_bytes: int) -> int | Refused:
+    """The number of files; links, special files, nested repositories and oversize trees are refused, not followed."""
+    total = files = 0
     pending = [root]
     while pending:
         folder = pending.pop()
@@ -79,7 +80,9 @@ def _files_refusal(root: Path, max_bytes: int) -> Refused | None:
                     return Refused("link", "not a regular file")
                 elif info.st_nlink != 1:
                     return Refused("link", "hard-linked file")
-    return None
+                else:
+                    files += 1
+    return files
 
 
 def _commit(manager: StageManager, stage: Stage, max_bytes: int) -> Committed | Refused:
@@ -89,9 +92,9 @@ def _commit(manager: StageManager, stage: Stage, max_bytes: int) -> Committed | 
     # Every stage_git call first refuses a .git that could send Git elsewhere;
     # done here so that a changed .git is refused even when no file changed.
     stage_git.run(stage.path, "cat-file", "-e", stage.base, timeout=manager.timeout)
-    refusal = _files_refusal(stage.path, max_bytes)
-    if refusal is not None:
-        return refusal
+    files = _files_refusal(stage.path, max_bytes)
+    if isinstance(files, Refused):
+        return files
     trusted = manager.root.parent / (manager.root.name + "-repos") / stage.branch.split("/")[1]
     stage_git.run(trusted, "cat-file", "-e", stage.base, timeout=manager.timeout)
     with tempfile.TemporaryDirectory(prefix="jarvis-stage-commit-", ignore_cleanup_errors=True) as tmp:
@@ -102,13 +105,18 @@ def _commit(manager: StageManager, stage: Stage, max_bytes: int) -> Committed | 
         (info / "alternates").write_bytes(os.fsencode((trusted / ".git" / "objects").as_posix()) + b"\n")
         git(scratch, "read-tree", stage.base)
         # -f: an ignore file, which the worker may write, must not hide work from the review.
-        git(scratch, "-c", f"core.fileMode={_FILE_MODE}", f"--work-tree={stage.path}", "add", "-A", "-f")
+        # core.longpaths: without it Git for Windows skips a folder whose path is too long and still exits 0.
+        git(scratch, "-c", f"core.fileMode={_FILE_MODE}", "-c", "core.longpaths=true",
+            f"--work-tree={stage.path}", "add", "-A", "-f")
         tree = git(scratch, "write-tree").decode().strip()
         raw = git(scratch, "diff-tree", "-r", "--raw", "--no-renames", stage.base, tree)
         for line in raw.splitlines():  # The rule of StageManager.diff, before anything is written.
             old, new = line[1:7], line[8:14]
             if old not in _MODES or new not in _MODES or old != new and b"000000" not in (old, new):
                 return Refused("mode", line.decode("utf-8", "replace")[-80:])
+        # Whatever else Git leaves out with only a warning must not be missing from the review.
+        if git(scratch, "ls-files", "-z").count(b"\0") != files:
+            return Refused("stage", "git did not add every file")
         if not raw:
             return Committed(stage.base, False) if tip == stage.base else Refused("tip_moved")
         # The base's own time instead of a clock: a retry after a crash makes the same commit.
@@ -148,5 +156,6 @@ def commit_stage(manager: StageManager, stage: Stage, worker: Worker, run_id: st
         return Refused("worker", str(status)[:80] if type(status) is str else "no status")
     try:
         return _commit(manager, stage, max_bytes)
-    except (StageError, stage_git.StageGitError, OSError, ValueError) as exc:
+    # RuntimeError: StageError, StageGitError and the TrustedExecutableError of a replaced git.
+    except (RuntimeError, OSError, ValueError) as exc:
         return Refused("stage", (str(exc) or type(exc).__name__)[:200])
