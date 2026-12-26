@@ -854,6 +854,31 @@ def docx(body="<w:p><w:r><w:t>Aylık ra</w:t></w:r><w:r><w:t>por</w:t></w:r></w:
     return pack({**parts, **more})
 
 
+WEB = "application/vnd.openxmlformats-officedocument.wordprocessingml.webSettings+xml"
+
+
+def _python_docx():
+    """[Content_Types].xml as python-docx 1.2.0 saves a new document (its default template's parts)."""
+    office = "application/vnd.openxmlformats-officedocument."
+    kinds = [("customXml/itemProps1", office + "customXmlProperties+xml"),
+             ("docProps/app", office + "extended-properties+xml"),
+             ("docProps/core", "application/vnd.openxmlformats-package.core-properties+xml"),
+             ("word/document", office + "wordprocessingml.document.main+xml"),
+             *((f"word/{part}", f"{office}wordprocessingml.{part}+xml")
+               for part in ("fontTable", "numbering", "settings", "styles")),
+             ("word/stylesWithEffects", "application/vnd.ms-word.stylesWithEffects+xml"),
+             ("word/theme/theme1", office + "theme+xml"), ("word/webSettings", WEB)]
+    return ("<?xml version='1.0' encoding='UTF-8' standalone='yes'?>\n"
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="jpeg" ContentType="image/jpeg"/>'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            + "".join(f'<Override PartName="/{part}.xml" ContentType="{kind}"/>' for part, kind in kinds) + "</Types>")
+
+
+PYTHON_DOCX = _python_docx()
+
+
 def reform(raw, note=b"", more=b"", front=b"", gap=b"", behind=b""):
     """The same container with a member's note, a member's extra field, or bytes before, between or behind; every
     offset is right, so an ordinary reader opens it."""
@@ -1005,6 +1030,69 @@ class DocumentsTest(unittest.TestCase):
             raw = docx(**{"word/theme/theme1.xml": f'<a:font typeface="{value}"/>'})
             self.assertIs(self.sent("a.docx", raw), clean, ascii(value))
         self.assertIs(self.sent("b.docx", docx(f"<w:p><w:r><w:t>{FONT}</w:t></w:r></w:p>")), False)  # as text it counts
+
+    def types(self, xml, **more):
+        """A Word file whose [Content_Types].xml is this text goes to the phone (True) or is held (False)."""
+        return self.sent("a.docx", docx(**{"[Content_Types].xml": xml}, **more))
+
+    def test_neg_a_key_in_the_content_types_part_is_still_held(self):
+        good = f'<Override PartName="/word/webSettings.xml" ContentType="{WEB}"/>'
+        self.assertIs(self.types(PYTHON_DOCX.replace(good, "")), True)  # control: only the entry below differs
+        for value in (KEY, f"{WEB} {KEY}", f"{WEB};{KEY}", WEB + KEY, KEY + WEB, f"{WEB}+{WEB}", WEB + "x",
+                      WEB.replace("webSettings", "webSettings2"), WEB + " ", " " + WEB, WEB.upper()):
+            with self.subTest(value=value[-60:]):
+                self.assertIs(self.types(PYTHON_DOCX.replace(good, good.replace(WEB, value))), False)
+        for entry in (f'<Override PartName="/word/{KEY}.xml" ContentType="{WEB}"/>',  # as the part name
+                      f'<Default Extension="{KEY}" ContentType="application/xml"/>',
+                      f'<Override x{KEY}="{WEB}"/>', f"<Override>{WEB}</Override>",  # an attribute's name, plain text
+                      f"<Override ContentType='{WEB}'/>",  # no producer writes single quotes
+                      f'<Override a="{WEB}" b="{KEY}" c="{WEB}"/>'):
+            with self.subTest(entry=entry[:60]):
+                self.assertIs(self.types(PYTHON_DOCX.replace(good, entry)), False)
+        self.assertEqual(len(self.client.got), 1)
+
+    def test_neg_a_constant_in_another_part_is_still_looked_at(self):
+        self.assertIs(self.types(PYTHON_DOCX), True)
+        head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        for part in ("word/_rels/document.xml.rels", "docProps/core.xml", "_rels/.rels"):
+            with self.subTest(part=part):
+                xml = f'{head}<Relationships><Relationship Id="rId1" Type="{WEB}" Target="a.xml"/></Relationships>'
+                self.assertIs(self.types(PYTHON_DOCX, **{part: xml}), False)
+        self.assertIs(self.sent("a.md", f'x="{WEB}"'.encode()), False)
+        self.assertEqual(len(self.client.got), 1)
+
+    def test_the_content_types_of_a_python_docx_file_pass(self):
+        self.assertIs(talk_redact.redact(PYTHON_DOCX).flagged, True)  # why the constants are left out at all
+        raw = docx(**{"[Content_Types].xml": PYTHON_DOCX})
+        self.assertIs(self.sent("rapor.docx", raw), True)
+        self.assertEqual([(got[2], got[3]) for got in self.client.got], [(raw, "rapor.docx")])
+
+    def test_every_constant_passes_as_a_whole_value(self):
+        entries = "".join(f'<Default Extension="a" ContentType="{value}"/>' for value in sorted(talk_tg_wire._DOC_TYPES))
+        self.assertIs(self.types(f"<Types>{entries}</Types>"), True)
+        # a document that can run code is no file of these producers: its type is not one of the constants
+        self.assertEqual([v for v in talk_tg_wire._DOC_TYPES if "macro" in v.lower() or "vba" in v.lower()], [])
+
+    def test_neg_stop_sends_nothing(self):
+        """The port the host makes, through the real step: a stop before or during the job gate, no upload."""
+        (self.out / "a.md").write_bytes(b"x")
+        tg = {"client": self.client, "redact": talk_redact.redact}
+        jobs = job_sources.make(self.root / "state")
+        self.assertIsInstance(jobs, job_sources.Sources)
+        for early in (True, False):
+            self.halt.clear()
+            port = talk_tg_wire.documents_wiring(tg, lambda *_a: str(self.out), self.root, self.halt, jobs=jobs)
+            self.assertIs(type(port), talk_tg_wire.Documents)
+            real = job_sources.Sources.send_to_phone
+
+            def gate(me, title, send):
+                self.halt.set()  # the stop comes while the gate opens
+                return real(me, title, send)
+            if early:
+                self.halt.set()
+            with self.subTest(early=early), mock.patch.object(job_sources.Sources, "send_to_phone", gate):
+                self.assertIs(port.send("a.md", CHAT), False)
+        self.assertEqual(self.client.got, [])
 
     def test_neg_a_stopping_host_sends_nothing(self):
         self.halt.set()
@@ -1416,6 +1504,65 @@ class DocumentsTest(unittest.TestCase):
                   ("bold", "a.md", f"**Anahtar**x{KEY.replace('-', chr(92) + '-')}".encode()),
                   ("telegram", "a.md", ("1234567890\\:" + "a1B2C" * 7).encode()))
         self.assertIs(self.sent("a.md", "1\\. madde \\* yıldız \\_alt\\_ C:\\yol".encode()), True)
+
+
+class DocumentsWiringTest(unittest.TestCase):
+    """TGDOCWIRE1: what service_host gets from documents_wiring; every doubt is None and Telegram goes on."""
+
+    def setUp(self):
+        no_socket(self)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root, self.out = Path(tmp.name), Path(tmp.name) / "out"
+        self.out.mkdir()
+        (self.out / "a.md").write_bytes(b"x")
+        self.shared = self.root / "data" / "talk_attachments"
+        self.client, self.halt = Uploads(), threading.Event()
+
+    def made(self, tg="", out_root=None, **kw):
+        tg = {"client": self.client, "redact": talk_redact.redact} if tg == "" else tg
+        return talk_tg_wire.documents_wiring(tg, out_root or (lambda *_a: str(self.out)), self.root, self.halt, **kw)
+
+    def test_neg_without_a_client_no_folder_is_asked_for_or_made(self):
+        class Tg(dict):
+            pass
+        asked = mock.Mock(return_value=str(self.out))
+        for tg in (None, {}, {"client": None, "redact": talk_redact.redact}, Tg(client=self.client, redact=None), [1]):
+            self.assertIsNone(self.made(tg, asked))
+        asked.assert_not_called()
+        self.assertFalse(self.shared.exists())
+
+    def test_neg_without_an_output_folder_nothing_is_built(self):
+        for out in (None, "", 7, self.out):
+            self.assertIsNone(self.made(out_root=lambda *_a, out=out: out), repr(out))
+        self.assertIsNone(self.made(out_root=mock.Mock(side_effect=OSError("x"))))
+        self.assertFalse(self.shared.exists())
+
+    def test_neg_a_folder_that_cannot_be_made_is_no_port(self):
+        self.shared.mkdir(parents=True)
+        (self.shared / "telegram_documents").write_bytes(b"a file stands here")
+        self.assertIsNone(self.made())
+
+    def test_neg_a_foreign_jobs_object_is_not_the_gate(self):
+        gate = mock.Mock()
+        self.assertIs(self.made(jobs=gate).send("a.md", CHAT), True)
+        gate.send_to_phone.assert_not_called()
+
+    def test_a_second_start_finds_the_folder_and_asks_for_the_roots_folder(self):
+        asked = mock.Mock(return_value=str(self.out))
+        for _ in range(2):
+            self.assertIs(self.made(out_root=asked).send("a.md", CHAT), True)
+        self.assertEqual(asked.call_args_list, [mock.call(self.root, self.root)] * 2)
+
+    def test_the_copies_have_a_folder_of_their_own(self):
+        """CDX-TGDOC1FIX2 F1, F2: the sweep and the copy never touch what others keep in the shared folder."""
+        self.shared.mkdir(parents=True)
+        other = self.shared / "tgdoc-abcdefgh.md"
+        other.write_bytes(b"not ours")
+        self.assertIs(self.made().send("a.md", CHAT), True)
+        self.assertEqual(self.client.got[0][4], self.shared / "telegram_documents")
+        self.assertEqual(other.read_bytes(), b"not ours")
+        self.assertEqual(list((self.shared / "telegram_documents").iterdir()), [])
 
 
 if __name__ == "__main__":

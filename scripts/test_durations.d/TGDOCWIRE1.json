@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_host_parity.DocumentsSetupTests": 1.2,
+  "tests.test_talk_tg_wire.DocumentsWiringTest": 0.1
+ }
+}

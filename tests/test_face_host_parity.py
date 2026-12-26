@@ -12,9 +12,10 @@ import threading
 import unittest
 from unittest import mock
 from collections import namedtuple
+from pathlib import Path
 from types import SimpleNamespace as NS
 
-from jarvis import brain_choice, brain_port
+from jarvis import brain_choice, brain_port, talk_redact, talk_tg_wire, telegram_client
 from jarvis.face import keystore, md_blocks, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
 from tests.test_brain_menu import ROWS as MENU_ROWS, catalog_file
@@ -418,7 +419,8 @@ class LocalWindowPinTests(unittest.TestCase):
                    save_address=lambda ip, p: saved.__setitem__("addr", (ip, p)))
         parts = {"store": lambda: store, "brain": EchoBrain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
                  "dictation": lambda _talk: None, "tts": _speaking_tts, "serve": serve, **more}
-        host = service_host.build(root, service_config.ServiceConfig(port=47123), parts)
+        settings = service_config.ServiceConfig(port=47123, telegram_enabled="telegram" in more)
+        host = service_host.build(root, settings, parts)
         self.addCleanup(host.stop, 5.0)  # registered before start: a failed start still stops its workers
         self.assertIsNone(host.start(say=lambda _l: None))
 
@@ -550,6 +552,114 @@ class BrainChoiceSetupTests(unittest.TestCase):
         self.assertEqual([("opus", "max")], [pick.begin() for pick in made])
         self.assertEqual((None, None), self.pick(run, "haiku", ""))
         self.assertEqual([("haiku", None)], [pick.begin() for pick in made])  # the running host's next turn too
+
+
+class DocumentsSetupTests(unittest.TestCase):
+    """TGDOCWIRE1 on service_host.build: a file the reply names goes to the phone once, whichever of the PC's window,
+    a paired phone or Nitro asked. It shows nothing in a window, so it is no ROWS row."""
+
+    boot = LocalWindowPinTests.boot
+
+    def setUp(self):
+        self.root, self.saved, self.ticks = make_root(self), {}, itertools.count(1000, 10)
+        self.out = self.root / "out"
+        self.out.mkdir()
+        self.records, self.sent, self.texts, self.lock = {}, [], [], threading.Lock()
+
+    def telegram(self, uploaded=lambda: telegram_client.Ok({})):
+        """The pieces the real phone step uses: a client that records, and one attempt record per key."""
+        def append(key, line):
+            with self.lock:
+                if key in self.records:
+                    return "exists"
+                self.records[key] = dict(line)
+                return "ok"
+
+        def upload(method, chat, path, name):
+            self.sent.append((method, chat, Path(path).read_bytes(), name))
+            return uploaded()
+
+        def call(method, body):
+            self.texts.append((method, body.get("text")))
+            return telegram_client.Ok({})
+        return {"client": NS(call=call, upload=upload), "chat_id": 12345, "redact": talk_redact.redact,
+                "tg_inbox": NS(take=lambda _n: [], ack=lambda _h: True),
+                "delivery_log": NS(append=append, read=lambda *_a: [dict(r) for r in list(self.records.values())])}
+
+    def booted(self, tg):
+        class Writer(EchoBrain):
+            def ask(me, text, *_a, **_k):
+                name = str(text).strip() + ".md"
+                (self.out / name).write_text("rapor " + name, encoding="utf-8")
+                return brain_port.Reply("yazdim " + str(text), False, brain_port.Counters(0, 0.0, 0, 0),
+                                        outputs=(name,))
+        return self.boot(self.root, self.saved, self.ticks, brain=Writer, telegram=lambda *_a: tg,
+                         phone_interval=0.01, out_root=lambda *_a: str(self.out))
+
+    def ask_from(self, run, setup, text):
+        if setup == "local device":
+            run.host._service.send({"name": "send_text", "text": text}, port.LOCAL_DEVICE)
+            return
+        key, peer = self.saved["key"], net_server.LOOPBACK
+        if setup != "window":
+            key = run.host._registry.pair(run.host._registry.issue_code(NOW), setup, NOW).key
+            peer = TAIL
+        status, _ = run.ask(req("POST", "/command", wire.encode_command(Command("send_text", text=text)), key), peer)
+        self.assertEqual(200, status)
+
+    def settled(self, run, count):
+        """Every file went out, and the phone step went round again after that without sending one twice."""
+        self.assertTrue(until(lambda: len(self.sent) >= count))
+        steps = run.host._counts["phone_steps"]
+        self.assertTrue(until(lambda: run.host._counts["phone_steps"] >= steps + 3))
+
+    def test_a_written_file_goes_to_the_phone_once(self):
+        run = self.booted(self.telegram())
+        setups = ("local device", "window", "nitro", "phone")
+        for n, setup in enumerate(setups):
+            with self.subTest(setup=setup):
+                self.ask_from(run, setup, f"dosya{n}")
+                self.settled(run, n + 1)
+                self.assertEqual(("sendDocument", 12345, f"rapor dosya{n}.md".encode(), f"dosya{n}.md"), self.sent[-1])
+        self.assertEqual(len(setups), len(self.sent))
+        self.assertEqual("stopped", run.host.stop(5.0))
+        again = self.booted(self.telegram())  # the delivery records stay: a restart sends no file again
+        self.settled(again, len(setups))
+        self.assertEqual(len(setups), len(self.sent))
+
+    def test_race_the_window_and_the_phone_ask_at_once(self):
+        run, gate = self.booted(self.telegram()), threading.Barrier(2)
+
+        def ask(setup, text):
+            gate.wait(60)
+            self.ask_from(run, setup, text)
+        threads = [threading.Thread(target=ask, args=pair) for pair in (("window", "bir"), ("phone", "iki"))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.settled(run, 2)
+        self.assertEqual(["bir.md", "iki.md"], sorted(got[3] for got in self.sent))
+
+    def test_neg_an_upload_that_raises_is_not_tried_again(self):
+        def boom():
+            raise RuntimeError("nobody knows whether it arrived")
+        run = self.booted(self.telegram(boom))
+        self.ask_from(run, "window", "bir")
+        self.settled(run, 1)
+        self.assertEqual(1, len(self.sent))
+
+    def test_neg_a_file_with_a_key_stays_on_the_pc(self):
+        run = self.booted(self.telegram())
+        with mock.patch.object(talk_tg_wire.Documents, "send", autospec=True, side_effect=talk_tg_wire.Documents.send) \
+                as send, mock.patch.object(Path, "write_text", lambda me, *_a, **_k: me.write_bytes(
+                    b"anahtar sk-ant-api03-" + b"A" * 40)):
+            self.ask_from(run, "phone", "bir")
+            self.assertTrue(until(lambda: send.call_count >= 1))
+        steps = run.host._counts["phone_steps"]
+        self.assertTrue(until(lambda: run.host._counts["phone_steps"] >= steps + 3))
+        self.assertEqual([], self.sent)
+        self.assertIn("Dosya: bir[.]md", "".join(str(text) for _, text in self.texts))
 
 
 if __name__ == "__main__":

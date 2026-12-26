@@ -416,7 +416,7 @@ class ServiceTest(tw.Base):
                  "server_options": {"auth_delay": 0, "socket_factory":
                                     lambda: fsh.TailnetSocket(binds, {"127.0.0.1", fsh.REMOTE})},
                  "dictation": fsh._no_home_dictation, "tts": fsh._no_tts,
-                 "telegram": lambda *_a, **_k: got, "phone_interval": 0.01}
+                 "telegram": lambda *_a, **_k: got, "phone_interval": 0.01, "out_root": lambda *_a: None}
         config = fsh.service_config.ServiceConfig(remote_bind=fsh.REMOTE, telegram_enabled=True)
         host = fsh.service_host.build(self.root, config, parts)
         self.assertIsNone(host.start())

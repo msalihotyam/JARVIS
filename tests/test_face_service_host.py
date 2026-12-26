@@ -110,7 +110,7 @@ def fakes(log, fault=(None, None), remote_listening=True, stop_result="stopped",
              "store": lambda: piece("store", object()), "pair": lambda *_a: piece("pair", DEVICE),
              "service": lambda *_a, lock=None, **_k: piece("service", None) or Service(log, lock, stop_result),
              "serve": serve, "brain": object, "listen_wait": 0.05, "dictation": _no_home_dictation,
-             "tts": _no_tts, **extra}
+             "tts": _no_tts, "out_root": lambda *_a: None, **extra}  # never the PC's real output folder
     return parts, state
 
 
@@ -316,6 +316,52 @@ class HostTest(unittest.TestCase):
         self.assertEqual(host.stop(5.0), "stopped")
         self.assertEqual(set(seen), {"Bugün 1 iş: 1 bitti\n• rapor — bitti"})
         self.assertEqual(host._counts["day_tick_errors"], 0)
+
+    def test_neg_no_telegram_builds_no_documents_port(self):
+        """TGDOCWIRE1: without Telegram the output folder is not asked for, no port and no folder is made."""
+        asked, tg = [], dict.fromkeys(service_host.TELEGRAM_KEYS, object())
+        for enabled, pieces in ((False, tg), (True, None)):
+            with self.subTest(enabled=enabled), \
+                    mock.patch.object(talk_tg_wire, "Documents", side_effect=AssertionError("built")) as made:
+                host, _ = self.host(cfg=config(telegram_enabled=enabled), telegram=lambda *_a, pieces=pieces: pieces,
+                                    out_root=lambda *_a: asked.append(_a) or str(self.root))
+                self.assertIsNone(host.start())
+                self.addCleanup(host.stop, 5.0)
+                self.assertIsNone(host._documents)
+                self.assertEqual(host.stop(5.0), "stopped")
+                made.assert_not_called()
+        self.assertEqual(asked, [])
+        self.assertFalse((self.root / "data" / "talk_attachments" / "telegram_documents").exists())
+
+    def test_one_documents_port_per_start_from_the_hosts_own_pieces(self):
+        tg = dict.fromkeys(service_host.TELEGRAM_KEYS, object())
+        tg["redact"], asked, stepped = None, [], threading.Event()
+
+        def step(*_a, **kw):
+            self.assertNotIn("documents", kw)  # a test double keeps its call
+            stepped.set()
+        with mock.patch.object(talk_tg_wire, "Documents", side_effect=lambda *a, **kw: (a, kw)) as made:
+            host, _ = self.host(cfg=config(telegram_enabled=True), telegram=lambda *_a: tg, phone_step=step,
+                                phone_interval=0.01, out_root=lambda *a: asked.append(a) or str(self.root / "out"))
+            self.assertIsNone(host.start())
+            self.addCleanup(host.stop, 5.0)
+            self.assertTrue(stepped.wait(60))  # a hang guard
+            self.assertEqual(host._documents, (
+                (tg["client"], None, str(self.root / "out"),
+                 self.root / "data" / "talk_attachments" / "telegram_documents", host._halt), {"jobs": host._jobs}))
+            self.assertIsInstance(host._jobs, job_sources.Sources)
+            self.assertEqual(host.stop(5.0), "stopped")
+            self.assertIsNone(host._documents)
+        self.assertEqual((made.call_count, asked), (1, [(self.root, self.root)]))
+
+    def test_neg_a_failed_start_leaves_no_documents_port(self):
+        tg = dict.fromkeys(service_host.TELEGRAM_KEYS, object())
+        with mock.patch.object(talk_tg_wire, "Documents", return_value=object()) as made:
+            host, _ = self.host(cfg=config(telegram_enabled=True), telegram=lambda *_a: tg,
+                                fault=("loopback", "refuse"), out_root=lambda *_a: str(self.root))
+            self.assertEqual(type(host.start()), service_host.StartFailure)
+        made.assert_called_once()
+        self.assertIsNone(host._documents)
 
     def test_jobs_kwarg_is_the_one_sources_or_none(self):
         """FACEJOBS1D F2: the service gets the host's one Sources, or None when job_sources.make refused."""
@@ -1581,6 +1627,8 @@ class DayAskTest(LocalAnswerTest.__base__):
         """The dictated words of a window, sent as that window sends them."""
         from tests import test_face_host_parity as parity
         run = self.built()
+        # the dictation ends a job of its own, here the day before: on the real date it would drop the fixture's day
+        self.enterContext(mock.patch.object(run.host._jobs, "_clock", lambda: LOCAL_NOW - 86400))
         spoken = NS(status="done", text="Bugün ne yaptın?", truncated=False, reason="")
         with mock.patch.object(parity.Transcriber, "result", lambda _self, _id: spoken):
             run.service.sink("audio", "a.wav", parity.AUDIO["local"].encode("ascii"))

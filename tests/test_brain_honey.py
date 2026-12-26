@@ -599,7 +599,7 @@ class ServiceTests(_Temp):
         tg = {"client": NS(call=call), "tg_inbox": inbox, "delivery_log": NS(append=append, read=read),
               "chat_id": 12345, "redact": lambda _text: NS(flagged=False)}
         hosted = self.host(self.token_runner, service_config.ServiceConfig(port=_free_port(), telegram_enabled=True),
-                           telegram=lambda *_a: tg, phone_interval=0.01)
+                           telegram=lambda *_a: tg, phone_interval=0.01, out_root=lambda *_a: None)
         self.stop_rows(hosted)
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:

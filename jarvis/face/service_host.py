@@ -469,7 +469,8 @@ def default_parts() -> dict:
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
             "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "cards": _card_pieces,
             "screen": dora_screen.screen, "tz": local_service.local_offset,
-            "catalog": None}  # BRAINPICK3A: the provider catalog's path; None refuses brain_choice "not_available"
+            "catalog": None,  # BRAINPICK3A: the provider catalog's path; None refuses brain_choice "not_available"
+            "out_root": job_sources.out_root}  # TGDOCWIRE1: (root, home) -> the folder JARVIS writes files to, or None
 
 
 def build(root, config, parts=None) -> Host:
@@ -483,6 +484,7 @@ class Host:
         self._mutex = threading.Lock()
         self._running, self._step = False, ""
         self._lock = self._service = self._log = self._tg = self._thread = self._registry = self._attach = None
+        self._documents = None
         self._day_thread, self._day_lock = None, threading.Lock()  # DAYTICK2: the timer; one tick at a time
         self._speaker = self._outbox = None
         self._tts = self._closer = None  # F16: the Speaker's engine and the one thread that closes it
@@ -615,6 +617,8 @@ class Host:
             jobs = self._jobs if isinstance(self._jobs, job_sources.Sources) else None  # refused: no jobs anywhere
             self._log, self._tg = log, self._telegram(say, stt, jobs)
             phone = talk_tg_wire.phone_wiring(self._attach, self._tg, p["wall"], self._root, jobs=jobs)  # K39: K24 only
+            # TGDOCWIRE1: one port per start; the phone step sends the files a reply names through it
+            self._documents = talk_tg_wire.documents_wiring(self._tg, p["out_root"], self._root, self._halt, jobs=jobs)
             pc = local_service.Inbox()
             inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
             # the lock passes to the service here: its worker releases it when it stops
@@ -778,8 +782,9 @@ class Host:
                 got = p["phone_step"](self._log.read(), log, client, _Now(p["wall"]),
                                       {"enabled": True, "chat_id": tg["chat_id"], "budget": p["phone_budget"]},
                                       redact=tg["redact"], words=getattr(self, "_words", None),
-                                      # the real step gets the file names; a test double keeps its call
-                                      **({"names": self._names} if p["phone_step"] is talk_tg_out.step else {}))
+                                      # the real step gets the files and their names; a test double keeps its call
+                                      **({"names": self._names, "documents": self._documents}
+                                         if p["phone_step"] is talk_tg_out.step else {}))
                 self._counts["phone_steps"] += 1
                 if getattr(got, "ok", None) is not True:
                     self._counts["phone_refusals"] += 1
@@ -941,7 +946,7 @@ class Host:
         finally:
             if self._service is None and self._lock is not None:
                 self._lock.release()  # never handed to a service: release it here
-            self._lock = self._service = self._thread = self._day_thread = self._tg = None
+            self._lock = self._service = self._thread = self._day_thread = self._tg = self._documents = None
             self._speaker = self._outbox = self._tts = self._closer = None
 
     def stop(self, timeout=5.0):
@@ -955,7 +960,7 @@ class Host:
                 got = "still_running"
             if got == "stopped":
                 self._running, self._lock, self._service, self._thread, self._tg = False, None, None, None, None
-                self._day_thread = self._speaker = self._outbox = self._tts = self._closer = None
+                self._day_thread = self._speaker = self._outbox = self._tts = self._closer = self._documents = None
             return got
 
     def status(self):

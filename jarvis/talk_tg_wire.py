@@ -36,10 +36,12 @@ TGPHOTO1FIX: the picture stands in for the table's text, so a table it would not
 TGPHOTO1FIX2: it stays text too unless the picture shows every cell as the source has it, compared cell by cell.
 
 TGDOC1: Documents is talk_tg_out's documents port: a file JARVIS wrote, read from the output folder it is given,
-put through the phone filter and sent with sendDocument. The service host has to make it too; nothing does that yet.
+put through the phone filter and sent with sendDocument.
 TGDOC1FIX: the filter sees every byte of the file raw, with character references resolved and as a reader sees it;
 a container or a page that is not exactly in the form its producer writes is not sent.
 TGDOC1FIX2: a key counts whatever stands glued to it, and the only data a file may embed is a plain picture.
+TGDOCWIRE1: the service host makes Documents once, with documents_wiring. The long fixed names every Word or Excel file
+has in [Content_Types].xml, which the filter takes for a credential, are left out of the look at that one part.
 """
 from __future__ import annotations
 
@@ -87,6 +89,37 @@ _PIC_ARROW = re.compile("->|<-|=>|<==")  # the font draws these, and longer ones
 _DOC_NAME = re.compile(r'[^\\/:*?"<>|\x00-\x1f]{1,95}\.(?:csv|md|html|svg|docx|xlsx)')
 DOC_PARTS, DOC_UNPACKED, DOC_TEXT = 1000, 32 * 2**20, 4 * 2**20  # members, their bytes, characters to screen
 _DOC_FONT = "\uff2d\uff33 \uff30\u30b4\u30b7\u30c3\u30af"  # in every .xlsx theme; the filter sees a look-alike word
+_DOC_VALUE = re.compile('="([^"<>]*)"')
+# the content types and relationship types python-docx, python-pptx and openpyxl write: public names of the file format,
+# left out of [Content_Types].xml alone and only as a whole attribute value. Any other name stays in the look
+_DOC_TYPES = frozenset((
+    "application/xml", "image/jpeg", "image/png", "image/gif", "image/bmp", "image/tiff", "image/x-emf", "image/x-wmf",
+    "application/vnd.ms-word.stylesWithEffects+xml", "application/vnd.openxmlformats-officedocument.vmlDrawing",
+    "application/vnd.openxmlformats-officedocument.presentationml.printerSettings",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    *(f"application/vnd.openxmlformats-package.{name}+xml" for name in ("relationships", "core-properties")),
+    *(f"application/vnd.openxmlformats-officedocument.{name}+xml" for name in (
+        "theme", "drawing", "extended-properties", "custom-properties", "customXmlProperties", "drawingml.chart",
+        "drawingml.chartshapes",
+        *("wordprocessingml." + part for part in (
+            "document.main", "styles", "settings", "webSettings", "fontTable", "numbering", "footnotes", "endnotes",
+            "comments", "header", "footer")),
+        *("presentationml." + part for part in (
+            "presentation.main", "slide", "slideLayout", "slideMaster", "notesSlide", "notesMaster", "presProps",
+            "viewProps", "tableStyles")),
+        *("spreadsheetml." + part for part in (
+            "sheet.main", "worksheet", "chartsheet", "styles", "sharedStrings", "comments", "table", "externalLink",
+            "pivotTable", "pivotCacheDefinition", "pivotCacheRecords")))),
+    "http://schemas.microsoft.com/office/2007/relationships/stylesWithEffects",
+    *(f"http://schemas.openxmlformats.org/package/2006/relationships/metadata/{name}" for name in (
+        "core-properties", "thumbnail")),
+    *(f"http://schemas.openxmlformats.org/officeDocument/2006/relationships/{name}" for name in (
+        "officeDocument", "extended-properties", "custom-properties", "customXml", "customXmlProps", "theme", "styles",
+        "settings", "webSettings", "fontTable", "numbering", "footnotes", "endnotes", "comments", "header", "footer",
+        "image", "hyperlink", "chart", "drawing", "vmlDrawing", "package", "slide", "slideLayout", "slideMaster",
+        "notesSlide", "notesMaster", "presProps", "viewProps", "tableStyles", "printerSettings", "worksheet",
+        "chartsheet", "sharedStrings", "table", "externalLink", "externalLinkPath", "pivotTable",
+        "pivotCacheDefinition", "pivotCacheRecords"))))
 DOC_PIECE, DOC_KEY = 2**18, 2**13  # the raw look goes in pieces that overlap by more than the longest key
 # the only members a .docx or .xlsx may have: what the two producers' libraries write, and Word's own text parts
 _DOC_MEMBERS = {
@@ -1147,6 +1180,8 @@ def _doc_text(name, raw):
         text = data.decode("utf-8")
         if "<!" in text:
             return None  # no producer writes a comment, CDATA or DOCTYPE
+        if part == "[Content_Types].xml":
+            text = _DOC_VALUE.sub(lambda value: '=""' if value[1] in _DOC_TYPES else value[0], text)
         read, glued = _xml_read(text)
         reads += read
         bare += glued
@@ -1260,6 +1295,25 @@ def phone_wiring(index, tg, wall, root, *, jobs=None):
         return {"phone": sender.claim, "phone_ready": lambda: True, "attachments": index}
     except Exception:  # noqa: BLE001 - phone off, Telegram unchanged
         return {}
+
+
+def documents_wiring(tg, out_root, root, halt, *, jobs=None):
+    """service_host: the one Documents port of this start, or None without a client or an output folder. Its copies get
+    a folder of their own inside the client's store root: Documents removes what an earlier process left there, and
+    nothing else may live or be looked for in it (CDX-TGDOC1FIX2 F1, F2). The client is the bare one, as in
+    phone_wiring: the job gate comes from jobs, the stop check from halt."""
+    try:
+        if type(tg) is not dict or tg.get("client") is None:
+            return None
+        out = out_root(root, root)
+        if type(out) is not str or not out:
+            return None
+        store = Path(root) / "data" / "talk_attachments" / "telegram_documents"
+        store.mkdir(parents=True, exist_ok=True)
+        return Documents(tg["client"], tg["redact"], out, store, halt,
+                         jobs=jobs if isinstance(jobs, job_sources.Sources) else None)
+    except Exception:  # noqa: BLE001 - no documents, Telegram unchanged
+        return None
 
 
 def phone_recover(index, delivery_log):

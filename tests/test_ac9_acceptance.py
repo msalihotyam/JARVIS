@@ -212,7 +212,7 @@ class Ac9AcceptanceTest(unittest.TestCase):
         tg = dict.fromkeys(service_host.TELEGRAM_KEYS, object())
         tg.update(client=NS(call=call), chat_id=4242, redact=clean,
                   delivery_log=local_service.KeyedFile(root / "delivery.jsonl"))
-        return {"telegram": lambda *_a: tg, "phone_interval": 0.01}
+        return {"telegram": lambda *_a: tg, "phone_interval": 0.01, "out_root": lambda *_a: None}
 
     def steps(self, run, count):
         """Wait for that many whole phone rounds from now (the round that runs now is not counted)."""
