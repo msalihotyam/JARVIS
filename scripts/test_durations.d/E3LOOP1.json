@@ -2,6 +2,7 @@
  "version": 1,
  "classes": {
   "tests.test_attn_run.CallerDutyTest": 2.3,
+  "tests.test_attn_run.PassTest": 18.3,
   "tests.test_attn_service.LoopTest": 12.0,
   "tests.test_attn_service.SeenTest": 2.5,
   "tests.test_attn_service.ShapeTest": 0.2

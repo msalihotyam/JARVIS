@@ -110,9 +110,9 @@ class AttnService:
         alerts = cast(Any, attn_ledger).load(self._path)
         if isinstance(alerts, attn_ledger.Refused):
             return alerts
-        rows = [Unseen(alert.key, alert.tier, int(alert.raised_at), max(0, cast(int, now) - int(alert.raised_at)))
-                for alert in alerts.values() if alert.state == "open"]
-        return tuple(sorted(rows, key=lambda row: (row.tier, row.raised_at)))
+        return tuple(Unseen(alert.key, alert.tier, int(alert.raised_at), max(0, cast(int, now) - int(alert.raised_at)))
+                     for alert in sorted(alerts.values(), key=lambda a: (a.tier, a.raised_at))  # by the exact time
+                     if alert.state == "open")
 
     def seen(self, alert_id: object) -> bool | attn_ledger.Refused:
         """True = recorded now. Refused("already_seen") the second time: the first time stands."""
@@ -147,7 +147,7 @@ class AttnService:
                     continue
                 self._last = result
                 self._hold(GAP_S)
-                self._wait(now, result.wake_at)
+            self._wait(now, result.wake_at)
 
     def _hold(self, seconds: int) -> None:
         """Wait this long whatever changes, also when our clock is broken. Only close() notifies during a hold."""
@@ -157,12 +157,17 @@ class AttnService:
         self._holding = False
 
     def _wait(self, began: int, due: int | None) -> None:
-        """Until something changed, the wake time came, or the clock was set back or broke."""
+        """Until something changed, the wake time came, or the clock was set back or broke.
+
+        The clock is asked outside the condition: it may take a lock of its own or call changed() or close().
+        A closed loop asks it no more: close() may be called under that lock.
+        """
         while not self._closed and not self._changed:
             now = self._now()
-            if now is None or now < began or due is not None and now >= due:
-                return
-            self._cond.wait(SLICE_S if due is None else min(due - now, SLICE_S))
+            with self._cond:
+                if self._closed or self._changed or now is None or now < began or due is not None and now >= due:
+                    return
+                self._cond.wait(SLICE_S if due is None else min(due - now, SLICE_S))
 
     def _pass(self, now: int | None) -> tuple[attn_run.Result | None, list[str]]:
         """One pass and its problems; no result = it failed."""

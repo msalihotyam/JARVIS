@@ -567,14 +567,38 @@ class PassTest(LiveWorld):
             self.tick(NOW + 300 * n, "away", facts(runs=self.runs(attn_plan.B_PER_DAY)))
         self.assertEqual(self.took(self.tick(NOW + 301, "away", facts(usage=97))), ["summary"])
 
-    def test_neg_a_refused_step_whose_text_is_refused_later_holds_no_place(self):
-        self.answer["telegram"] = Refused(403)
-        self.tick(NOW, "away", facts(runs=self.runs(attn_plan.B_PER_DAY)))
-        self.answer["telegram"] = Ok({})
-        got = self.tick(NOW + 60, "away", facts(usage=97), redact=lambda text: SimpleNamespace(
-            flagged="kota" not in text.lower(), text=text))
-        self.assertEqual(self.took(got), ["telegram"])
-        self.assertEqual(got.problems.count("telegram:not_clean"), 1)
+    def test_neg_a_refused_step_whose_text_is_refused_later_keeps_its_place(self):
+        flagged = {"redact": lambda text: SimpleNamespace(flagged="kota" not in text.lower(), text=text)}
+        for name, more, code in (("text", flagged, "telegram:not_clean"),
+                                 ("no chat id", {"chat_id": None}, "telegram:not_buildable")):
+            with self.subTest(name):
+                self.path += "x"
+                self.calls.clear()
+                self.tick(place="away", found=facts(runs=self.runs(attn_plan.B_PER_DAY - 1)))
+                self.answer["telegram"] = Refused(403)
+                self.tick(NOW + 1, "away", facts(runs=self.runs(1, prefix="z")))
+                self.answer["telegram"] = Ok({})
+                got = self.tick(NOW + 60, "away", facts(usage=97), **more)
+                self.assertEqual((self.took(got), got.problems), (["summary"], (code,)))
+                self.assertEqual(self.of(self.tick(NOW + 301, "away"), "z0"), ["telegram"])  # the refusal ended
+                self.assertEqual(self.calls.count("telegram"), attn_plan.B_PER_DAY + 1)  # with the one refused
+                self.assertEqual(attn_run._told_today(self.ledger(), NOW), attn_plan.B_PER_DAY)
+
+    def test_neg_a_refused_telegram_step_is_named_while_it_waits(self):
+        with self.locked("telegram"):
+            self.assertEqual(self.took(self.tick(found=facts(runs=self.runs(1)))), ["ring", "toast"])
+        for n, place in enumerate(("meeting", "unknown", "active", "away")):
+            with self.subTest(place):
+                got = self.tick(NOW + 60 + n, place, chat_id=None)
+                self.assertEqual(got.steps, ())
+                self.assertEqual([word for word in got.problems if word.startswith("telegram:")], ["telegram:not_buildable"])
+        self.assertEqual(self.took(self.tick(NOW + 90)), ["telegram"])
+        self.assertEqual(self.tick(NOW + 91, chat_id=None).problems, ())
+
+    def test_neg_a_refused_telegram_step_is_not_named_while_others_are_left(self):
+        with self.locked("toast", "telegram"):
+            self.assertEqual(self.took(self.tick(found=facts(runs=self.runs(1)))), ["ring"])
+        self.assertEqual(self.tick(NOW + 60, "meeting", chat_id=None).problems, ())
 
     def test_neg_a_told_alert_keeps_its_place_when_its_text_is_refused_later(self):
         self.tick(found=facts(runs=self.runs(attn_plan.B_PER_DAY)))

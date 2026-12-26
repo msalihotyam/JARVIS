@@ -158,7 +158,7 @@ class LoopTest(LoopWorld):
         folder = str(Path(self.path).parent)
         for name, tick, changes, now, problem in (
                 ("raises", boom, {}, NOW, "tick:internal"),
-                ("refused", attn_run.tick, {"ledger_path": folder}, NOW, None),
+                ("refused", attn_run.tick, {"ledger_path": folder}, NOW, "tick:unreadable"),
                 ("clock raises", attn_run.tick, {}, OSError("C:/secret"), "clock:bad_time"),
                 ("clock text", attn_run.tick, {}, "1", "clock:bad_time"),
                 ("clock zero", attn_run.tick, {}, 0, "clock:bad_time"),
@@ -170,8 +170,7 @@ class LoopTest(LoopWorld):
                 service = self.begun(**changes)
                 for _ in range(3):
                     self.assertEqual(self.asked(), 60)
-                    self.assertEqual(len(service.problems), 1)
-                    self.assertIn(service.problems[0], (problem,) if problem else (service.problems[0],))
+                    self.assertEqual(service.problems, (problem,))
                     self.assertNotIn("secret", str(service.problems))
                     told = self.gate.told
                     service.changed()  # must not end the wait
@@ -218,6 +217,48 @@ class LoopTest(LoopWorld):
                 self.expire(now)
                 self.assertEqual(self.asked(), then)
                 service.close()
+
+    def test_neg_a_clock_that_calls_back_in_a_wait_loses_nothing(self):
+        for name, passes in (("changed", 2), ("close", 1)):
+            with self.subTest(name):
+                self.now, self.passes, calls = NOW, [], []
+                service = self.service()
+
+                def clock(service=service, name=name, calls=calls):
+                    calls.append(service._cond._is_owned())  # its own lock could be held by a caller of ours
+                    if len(calls) == 2:  # the first question of the long wait
+                        getattr(service, name)()
+                    return NOW
+                service._clock = clock
+                service.start()
+                self.assertEqual(self.asked(), GAP_S)
+                self.expire()
+                if name == "changed":
+                    self.assertEqual(self.asked(), GAP_S)
+                else:
+                    service._thread.join(GUARD_S)
+                    self.assertFalse(self.alive(service))
+                self.assertEqual((len(self.passes), any(calls)), (passes, False))
+                service.close()
+
+    def test_neg_close_may_be_called_under_the_lock_of_the_clock(self):
+        for waits in (1, 2):  # in the hold after a pass, in the long wait
+            with self.subTest(waits=waits):
+                lock, got = threading.Lock(), []
+
+                def clock(lock=lock, got=got):
+                    got.append(lock.acquire(timeout=GUARD_S))
+                    if got[-1]:
+                        lock.release()
+                    return NOW
+                service = self.begun(clock=clock)
+                self.asked()
+                if waits == 2:
+                    self.expire()
+                    self.asked()
+                with lock:
+                    service.close()
+                self.assertNotIn(False, got)
 
     def test_it_wakes_at_the_given_time(self):
         self.urgent()
@@ -390,6 +431,12 @@ class SeenTest(LoopWorld):
             Unseen(A, "A", NOW - 10, 10), Unseen("run_decision:a", "B", NOW - 90, 90),
             Unseen("run_decision:b", "B", NOW - 40, 40), Unseen("job_done:b", "C", NOW - 50, 50)))
         self.assertEqual({row.age_s for row in service.unseen(NOW - 99)}, {0})
+
+    def test_unseen_keeps_the_order_within_one_second(self):
+        for key, at in (("money:a", NOW - 9.2), ("money:b", NOW - 9.8)):
+            self.urgent(key, at)
+        self.assertEqual(self.service().unseen(NOW), (
+            Unseen("money:b", "A", NOW - 10, 10), Unseen("money:a", "A", NOW - 10, 10)))
 
     def test_neg_unseen_refuses_a_bad_time_and_a_broken_ledger(self):
         service = self.service()
