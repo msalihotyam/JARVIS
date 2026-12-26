@@ -1,0 +1,440 @@
+"""E7REL1: newest, back and tidy. Real git, real copies and real locks below TEMP; nothing else is opened."""
+import _winapi
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from jarvis import app_home, app_release, app_store, app_switch
+from jarvis.app_release import EXTRA, Ready, Refused, Tidied, back, newest, tidy
+from jarvis.app_store import check_copy, list_copies, make_copy
+from jarvis.n6_lease import _locked
+from tests.test_app_store import commit, git, new_repo
+
+ABSENT = "f" * 40
+
+
+class ReleaseCase(unittest.TestCase):
+    """``self.base`` holds copies of commits 0 to 3 in that order; 4 and 5 are commits without a copy."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix="E7REL1-", dir=os.environ["TEMP"])
+        cls.addClassCleanup(tmp.cleanup)
+        cls.top = Path(tmp.name).resolve()
+        cls.repo = new_repo(cls.top / "repo")
+        cls.commits = [commit(cls.repo, {"jarvis/a.py": b"a = %d\n" % n, "b.txt": b"b\n"}) for n in range(6)]
+        cls.template = cls.top / "template"
+        cls.template.mkdir()
+        for one in cls.commits[:4]:
+            make_copy(cls.repo, one, cls.template)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="case-", dir=self.top)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.base = self.tmp / "store"
+        shutil.copytree(self.template, self.base)
+        self.file = self.tmp / "switch.json"
+
+    def put(self, active, previous=None, held=None):
+        ids = [None if one is None else self.commits[one] for one in (active, previous, held)]
+        self.file.write_text(json.dumps({"schema": 1, "active": ids[0], "previous": ids[1], "held": ids[2]}))
+
+    def state(self):
+        state = app_switch.read(self.file)
+        return tuple(None if one is None else self.commits.index(one)
+                     for one in (state.active, state.previous, state.held))
+
+    def newest(self, index, **kw):
+        return newest(self.repo, self.base, self.file, self.commits[index], **{"wait": 0, **kw})
+
+    def back(self, **kw):
+        return back(self.base, self.file, **{"wait": 0, **kw})
+
+    def tidy(self, **kw):
+        return tidy(self.base, self.file, **{"wait": 0, **kw})
+
+    def ready(self, index, **kw):
+        return Ready(self.commits[index], self.app(index), **kw)
+
+    def app(self, index):
+        return self.base / self.commits[index] / "app"
+
+    def damage(self, index):
+        (self.app(index) / "b.txt").write_bytes(b"other\n")
+
+    def listed(self):
+        return [self.commits.index(copy.commit) for copy in list_copies(self.base)]
+
+    def tree(self, top=None):
+        """Every file below ``top`` with its bytes, the lock files apart."""
+        top = top or self.tmp
+        return {str(one.relative_to(top)): one.read_bytes() for one in top.rglob("*")
+                if one.is_file() and one.suffix != ".lock"}
+
+    def leftover(self, index):
+        folder = self.base / f".old-{self.commits[index]}-00000000"
+        shutil.copytree(self.base / self.commits[index], folder)
+        return folder
+
+
+class NewestTests(ReleaseCase):
+    def test_neg_a_damaged_copy_never_becomes_active(self):
+        self.put(0)
+        cases = {
+            "copy_changed_file": lambda: self.damage(3),
+            "copy_extra_file": lambda: (self.app(3) / "new.py").write_bytes(b""),
+            "copy_missing_file": lambda: ((self.app(3) / "new.py").unlink(), (self.app(3) / "b.txt").unlink()),
+        }
+        for why, harm in cases.items():
+            with self.subTest(why):
+                harm()
+                self.assertEqual(self.newest(3), self.ready(0, kept_because=why))
+                self.assertEqual(self.state(), (0, None, None))
+
+    def test_neg_a_copy_that_cannot_be_made_leaves_the_last_good_version(self):
+        self.put(1, 0)
+        before = self.tree()
+        for why, repo, one in (("copy_failed", self.repo, ABSENT), ("copy_failed", self.tmp, self.commits[4]),
+                               ("bad_repo", None, self.commits[4]), ("bad_commit", self.repo, "main"),
+                               ("bad_commit", self.repo, None), ("bad_commit", self.repo, [])):
+            with self.subTest(why, commit=one):
+                self.assertEqual(newest(repo, self.base, self.file, one, wait=0), self.ready(1, kept_because=why))
+                self.assertEqual(self.tree(), before)
+
+    def test_neg_without_a_last_good_version_the_failure_is_refused(self):
+        self.assertEqual(newest(self.repo, self.base, self.file, ABSENT, wait=0), Refused("copy_failed"))
+        self.damage(3)
+        self.assertEqual(self.newest(3), Refused("copy_changed_file"))
+        self.assertFalse(self.file.exists())
+
+    def test_neg_a_damaged_active_version_is_not_handed_out(self):
+        self.put(3, 2)
+        self.damage(3)
+        self.assertEqual(self.newest(3), Refused("active_changed_file"))
+        self.assertEqual(newest(self.repo, self.base, self.file, ABSENT, wait=0), Refused("active_changed_file"))
+        self.assertEqual(self.back(), self.ready(2))  # the way out
+
+    def test_neg_a_broken_switch_file_is_refused_and_left(self):
+        self.file.write_bytes(b"{")
+        for result in (self.newest(4), self.back(), self.tidy(),
+                       newest(self.repo, self.base, self.file, ABSENT, wait=0)):
+            self.assertEqual(result, Refused("broken_state"))
+        self.assertEqual(self.file.read_bytes(), b"{")
+        self.assertEqual(self.listed(), [4, 3, 2, 1, 0])
+
+    def test_a_missing_copy_is_made_and_becomes_active(self):
+        self.put(3, 2)
+        self.assertEqual(self.newest(4), self.ready(4))
+        self.assertEqual((self.state(), self.listed()), ((4, 3, None), [4, 3, 2, 1, 0]))
+        self.assertEqual((self.app(4) / "jarvis/a.py").read_bytes(), b"a = 4\n")
+        before = self.tree()
+        self.assertEqual(self.newest(4), self.ready(4))  # a second start changes nothing
+        self.assertEqual(self.tree(), before)
+
+    def test_the_very_first_start_makes_the_only_version(self):
+        shutil.rmtree(self.base)
+        self.base.mkdir()
+        self.assertEqual(self.newest(5), self.ready(5))
+        self.assertEqual((self.state(), self.listed()), ((5, None, None), [5]))
+
+    def test_a_damaged_old_version_is_passed_over_as_the_way_back(self):
+        self.put(3, 2)
+        self.damage(3)
+        self.assertEqual(self.newest(4), self.ready(4, passed_over="copy_changed_file"))
+        self.assertEqual(self.state(), (4, 2, None))
+
+    def test_the_result_says_how_to_start_the_copy(self):
+        self.assertEqual(EXTRA, (app_home.MARKER,))
+        self.put(3, 2)
+        ready = self.newest(3)
+        self.assertEqual(ready.extra, (app_home.MARKER,))
+        child = [sys.executable, "-c", "import a"]
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PYTHON")}
+        subprocess.run(child, cwd=ready.folder / "jarvis", env={**env, **dict(ready.env)}, check=True)
+        (ready.folder / app_home.MARKER).write_bytes(b"{}")
+        self.assertEqual(self.newest(3), ready)
+        subprocess.run(child, cwd=ready.folder / "jarvis", env=env, check=True)
+        self.assertEqual(self.newest(3), Refused("active_extra_file"))  # why the variable is needed
+
+    def test_neg_a_write_that_dies_leaves_a_state_the_next_call_finishes(self):
+        self.put(3, 2)
+        with patch.object(app_switch, "_write", side_effect=OSError):
+            self.assertEqual(self.newest(4), self.ready(3, kept_because="not_written"))
+        self.assertEqual(self.state(), (3, 2, None))
+        real = app_switch._write
+
+        def write_then_raise(*args):
+            real(*args)
+            raise OSError
+        with patch.object(app_switch, "_write", write_then_raise):
+            self.assertEqual(self.newest(4), self.ready(4, kept_because="not_written"))
+        self.assertEqual(self.state(), (4, 3, None))
+        self.assertEqual(self.newest(4), self.ready(4))
+
+
+class BackTests(ReleaseCase):
+    def test_neg_no_previous_changes_nothing(self):
+        for active in (None, 3):
+            with self.subTest(active=active):
+                if active is not None:
+                    self.put(active)
+                before = self.tree()
+                self.assertEqual(self.back(), Refused("no_previous"))
+                self.assertEqual(self.tree(), before)
+
+    def test_neg_a_damaged_previous_version_changes_nothing(self):
+        self.put(3, 2)
+        self.damage(2)
+        before = self.tree()
+        self.assertEqual(self.back(), Refused("copy_changed_file"))
+        self.assertEqual(self.tree(), before)
+
+    def test_back_then_newest_stays_on_the_old_version(self):
+        self.put(3, 2)
+        self.assertEqual(self.back(), self.ready(2))
+        self.assertEqual(self.newest(3), self.ready(2, kept_because="held"))
+        self.assertEqual(self.newest(1), self.ready(2, kept_because="not_newer_than_held"))
+        self.assertEqual(self.state(), (2, None, 3))
+        self.assertEqual(self.back(), Refused("no_previous"))
+
+    def test_a_newer_commit_opens_after_going_back(self):
+        self.put(3, 2)
+        self.back()
+        self.assertEqual(self.newest(4), self.ready(4))
+        self.assertEqual(self.state(), (4, 2, None))
+
+    def test_neg_a_commit_beside_the_held_one_does_not_open(self):
+        self.put(3, 2)
+        self.back()
+        tree = git(self.repo, "rev-parse", self.commits[5] + "^{tree}")
+        beside = git(self.repo, "commit-tree", tree, "-p", self.commits[2], "-m", "x")
+        result = newest(self.repo, self.base, self.file, beside, wait=0)
+        self.assertEqual(result, self.ready(2, kept_because="not_newer_than_held"))
+        self.assertEqual(self.state(), (2, None, 3))
+
+
+class TidyTests(ReleaseCase):
+    def tidied(self, removed=(), stuck=(), leftovers_removed=(), leftovers_stuck=()):
+        return Tidied(*(tuple(self.commits[one] for one in part)
+                        for part in (removed, stuck, leftovers_removed, leftovers_stuck)))
+
+    def test_neg_a_damaged_copy_does_not_count_for_the_three(self):
+        self.put(3)
+        for index in (3, 2):
+            (self.app(index) / "b.txt").unlink()
+        self.assertEqual(self.tidy(), self.tidied())  # only 1 and 0 are whole
+        self.assertEqual(self.listed(), [3, 2, 1, 0])
+        self.newest(4)
+        self.newest(5)
+        self.assertEqual(self.state(), (5, 4, None))
+        self.assertEqual(self.tidy(), self.tidied(removed=[0]))  # 5, 4 and 1 are the three
+        self.assertEqual(self.listed(), [5, 4, 3, 2, 1])
+
+    def test_neg_active_and_previous_are_never_deleted(self):
+        self.put(0, 1)
+        self.newest(0)
+        with patch.object(app_release, "KEEP", 1):
+            self.assertEqual(self.tidy(), self.tidied(removed=[2]))
+        self.assertEqual(self.listed(), [3, 1, 0])
+
+    def test_the_newest_three_whole_copies_stay(self):
+        self.put(3)
+        for index in (3, 0):  # a version that ran has the marker file, and it hinders neither count nor deletion
+            (self.app(index) / app_home.MARKER).write_bytes(b"{}")
+        self.assertEqual(self.tidy(), self.tidied(removed=[0]))
+        self.assertEqual(self.listed(), [3, 2, 1])
+        self.assertEqual(self.tidy(), self.tidied())
+
+    def test_neg_nothing_outside_the_store_folder_is_deleted(self):
+        self.put(3)
+        self.leftover(0)
+        for name in ("old-notes.txt", self.commits[4], f".old-{self.commits[4]}-00000000"):
+            (self.tmp / name).mkdir()
+            (self.tmp / name / "keep.txt").write_bytes(b"x")
+        (self.base / "notes.txt").write_bytes(b"x")
+        (self.base / f".half-{self.commits[4]}-00000000").mkdir()
+        inside = [self.base / self.commits[0], *self.base.glob(".old-*")]
+        gone = {str(one.relative_to(self.tmp)) for top in inside for one in top.rglob("*") if one.is_file()}
+        before = self.tree()
+        self.assertEqual(self.tidy(), self.tidied(removed=[0], leftovers_removed=[0]))
+        self.assertEqual(self.tree(), {name: data for name, data in before.items() if name not in gone})
+        self.assertEqual(before.keys() - self.tree().keys(), gone)
+
+    def test_neg_a_leftover_name_that_is_a_link_is_not_followed(self):
+        self.put(3)
+        target = self.tmp / "target"
+        shutil.copytree(self.base / self.commits[0], target)
+        link = self.base / f".old-{self.commits[0]}-00000000"
+        _winapi.CreateJunction(str(target), str(link))
+        self.addCleanup(lambda: os.path.isjunction(link) and os.rmdir(link))
+        before = self.tree(target)
+        self.assertEqual(self.tidy(), self.tidied(removed=[0], leftovers_stuck=[0]))
+        self.assertEqual(self.tree(target), before)
+
+    def test_a_leftover_folder_is_reported_apart(self):
+        self.put(3, 2)
+        clean, foreign = self.leftover(3), self.leftover(2)
+        (foreign / "app/data.db").write_bytes(b"x")
+        self.assertEqual(self.tidy(), self.tidied(removed=[0], leftovers_removed=[3], leftovers_stuck=[2]))
+        self.assertEqual((clean.exists(), foreign.exists()), (False, True))
+        for index in (3, 2):
+            self.assertEqual(check_copy(self.base, self.commits[index]).commit, self.commits[index])
+
+    def test_neg_a_copy_with_a_foreign_file_stays_whole_and_is_reported(self):
+        self.put(3)
+        (self.app(0) / "data.db").write_bytes(b"x")
+        before = self.tree()
+        self.assertEqual(self.tidy(), self.tidied(stuck=[0]))
+        self.assertEqual(self.tree(), before)
+
+    def test_a_deletion_that_is_cut_off_is_finished_by_the_next_call(self):
+        self.put(3)
+        with patch.object(app_store.shutil, "rmtree", side_effect=OSError):
+            self.assertEqual(self.tidy(), self.tidied(leftovers_stuck=[0]))
+        self.assertEqual(self.listed(), [3, 2, 1])
+        self.assertEqual(self.tidy(), self.tidied(leftovers_removed=[0]))
+        self.assertEqual(list(self.base.glob(".old-*")), [])
+
+    def test_neg_a_store_that_does_not_hold_the_active_version_is_left_alone(self):
+        self.leftover(0)
+        before = self.tree()
+        self.assertEqual(self.tidy(), Refused("active_unknown"))  # no switch file
+        self.assertEqual(self.tree(), before)
+        self.put(4, 3)
+        before = self.tree()
+        self.assertEqual(self.tidy(), Refused("active_unknown"))
+        self.assertEqual(self.tree(), before)
+
+    def test_neg_a_list_that_fails_under_the_lock_deletes_nothing(self):
+        self.put(3)
+        answers = [list_copies(self.base), app_store.StoreRefused("unreadable")]
+        with patch.object(app_release, "list_copies", side_effect=answers):
+            self.assertEqual(self.tidy(), Refused("unreadable"))
+        self.assertEqual(self.listed(), [3, 2, 1, 0])
+
+
+class LockTests(ReleaseCase):
+    def actions(self):
+        return {"newest": lambda **kw: self.newest(4, **kw), "back": self.back, "tidy": self.tidy}
+
+    def test_neg_two_starts_at_once_make_one_copy(self):
+        """The first start stays inside ``make_copy`` until the second one has found the lock taken."""
+        self.put(3, 2)
+        waiting, done, inside, most, made, results = threading.Event(), threading.Event(), [], [], [], []
+
+        def slow(*args):
+            inside.append(1)
+            most.append(len(inside))
+            if len(most) == 1:
+                waiting.wait(60)
+            else:
+                waiting.set()
+            made.append(make_copy(*args))
+            inside.pop()
+            return made[-1]
+
+        def sleep(_seconds):
+            waiting.set()
+            done.wait(60)
+
+        def start():
+            results.append(self.newest(4, wait=1, clock=lambda: 0.0, sleep=sleep))
+            done.set()
+        with patch.object(app_release, "make_copy", slow), \
+                patch.object(app_switch, "_write", wraps=app_switch._write) as write:
+            threads = [threading.Thread(target=start) for _ in range(2)]
+            for one in threads:
+                one.start()
+            for one in threads:
+                one.join(120)
+        self.assertEqual(results, [self.ready(4)] * 2)
+        self.assertEqual(most, [1, 1])  # never both inside
+        self.assertEqual([type(one).__name__ for one in made], ["AppCopy", "StoreRefused"])
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual((self.state(), self.listed()), ((4, 3, None), [4, 3, 2, 1, 0]))
+
+    def test_neg_a_held_lock_refuses_each_action_after_the_wait(self):
+        self.put(3, 2)
+        before = self.tree()
+        for name, action in self.actions().items():
+            with self.subTest(name), _locked(self.base / ".app_release") as mine:
+                self.assertTrue(mine)
+                now, naps = [100.0], []
+
+                def sleep(seconds):
+                    naps.append(seconds)
+                    now[0] += seconds
+                self.assertEqual(action(wait=1, clock=lambda: now[0], sleep=sleep), Refused("busy"))
+                self.assertTrue(1 <= sum(naps) <= 1.5, naps)
+                naps.clear()
+                self.assertEqual(action(wait=0, clock=lambda: now[0], sleep=sleep), Refused("busy"))
+                self.assertEqual(naps, [])
+        self.assertEqual(self.tree(), before)
+
+    def test_the_lock_is_free_again_after_every_action(self):
+        self.put(3, 2)
+        for name, action in self.actions().items():
+            action()
+            with self.subTest(name), _locked(self.base / ".app_release") as mine:
+                self.assertTrue(mine)
+
+    def test_neg_a_bad_wait_is_refused(self):
+        self.put(3, 2)
+        before = self.tree()
+        for wait in (-1, True, None, "1", float("nan"), float("inf"), app_release.MAX_WAIT + 1):
+            for name, action in self.actions().items():
+                with self.subTest(name, wait=wait):
+                    self.assertEqual(action(wait=wait), Refused("bad_wait"))
+        self.assertEqual(self.tree(), before)
+
+    def test_neg_a_bad_store_folder_is_refused_and_not_made(self):
+        self.put(3, 2)
+        missing = self.tmp / "missing"
+        for base, why in ((missing, "base_missing"), ("store", "bad_base"), (None, "bad_base"), (7, "bad_base"),
+                          (self.base / ".." / "store", "bad_base"), (self.file, "base_missing")):
+            for name, action in {"newest": lambda: newest(self.repo, base, self.file, self.commits[4], wait=0),
+                                 "back": lambda: back(base, self.file, wait=0),
+                                 "tidy": lambda: tidy(base, self.file, wait=0)}.items():
+                with self.subTest(name, base=base):
+                    self.assertEqual(action(), Refused(why))
+        self.assertFalse(missing.exists())
+        self.assertEqual(self.state(), (3, 2, None))
+
+    def test_neg_a_bad_switch_file_path_is_refused(self):
+        for file, why in ((None, "bad_path"), (7, "bad_path"), ("switch.json", "bad_path"),
+                          (self.tmp / "missing" / "switch.json", "no_folder")):
+            for name, action in {"newest": lambda: newest(self.repo, self.base, file, self.commits[3], wait=0),
+                                 "back": lambda: back(self.base, file, wait=0),
+                                 "tidy": lambda: tidy(self.base, file, wait=0)}.items():
+                with self.subTest(name, file=file):
+                    self.assertEqual(action(), Refused(why))
+        for file in (None, 7):  # refused before any copy is made
+            self.assertEqual(newest(self.repo, self.base, file, self.commits[4], wait=0), Refused("bad_path"))
+        self.assertEqual(self.listed(), [3, 2, 1, 0])
+
+    def test_neg_no_failure_is_raised(self):
+        self.put(3, 2)
+        before = self.tree()
+        for name, action in self.actions().items():
+            with self.subTest(name), patch.object(app_release, "_checker", side_effect=RuntimeError("C:\\secret")):
+                self.assertEqual(action(), Refused("failed"))
+        self.assertEqual(self.tree(), before)
+
+    def test_nothing_more_is_loaded_than_the_two_modules_need(self):
+        code = ("import sys, jarvis.app_store, jarvis.app_switch\nold = set(sys.modules)\nimport jarvis.app_release\n"
+                "print(sorted(one for one in set(sys.modules) - old if one.startswith('jarvis')))")
+        root = Path(app_release.__file__).parents[1]
+        done = subprocess.run([sys.executable, "-B", "-c", code], cwd=root, capture_output=True, text=True, check=True)
+        self.assertEqual(done.stdout.strip(), "['jarvis.app_release']")
+
+
+if __name__ == "__main__":
+    unittest.main()
