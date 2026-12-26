@@ -96,6 +96,7 @@ _PLACES = {**dict.fromkeys(_w("body tc txbxContent"), "block"), **dict.fromkeys(
 _UNSEEN = ("Comment", "ProcessingInstruction")  # the functions both XML libraries give as the tag of such a node
 _ESCAPES = str.maketrans({"\\": "\\\\", "[": "\\[", "]": "\\]"})
 _DIGITS = {str(number): number for number in range(9)}
+_OPEN = -2  # list level: in a list, but the level is not said here
 _HEADING = re.compile("heading ([1-9])")
 _BREAKS = re.compile("\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 
@@ -274,13 +275,21 @@ class _Walk:
         return None if found is None else found.get(_VAL)
 
     def list_level(self, props):
-        """0..8, -1 when the list was switched off here, None when nothing is said."""
+        """0..8, _OPEN, -1 when the list was switched off here, None when nothing is said."""
         numbering = self.prop(props, _W + "numPr")
         if numbering is None:
             return None
         if self.value(numbering, _W + "numId") == "0":
             return -1
-        return _DIGITS.get(self.value(numbering, _W + "ilvl"), 0)
+        level = self.value(numbering, _W + "ilvl")
+        return _OPEN if level is None else _DIGITS.get(level, 0)
+
+
+def _nearer(own, base):
+    """The list level from what is said here and what the style behind it says."""
+    if own is None:
+        return base
+    return own if own != _OPEN or base in (None, _OPEN) else max(base, 0)
 
 
 class _Styles:
@@ -315,7 +324,7 @@ class _Styles:
                 break
             own_outline, own_level, name = self.by_id[name]
             outline = own_outline if outline is None else outline
-            level = own_level if level is None else level
+            level = _nearer(level, own_level)
         return -1 if outline == "title" else _DIGITS.get(outline), level
 
 
@@ -394,7 +403,7 @@ class _Reader:
     def paragraph(self, element):
         text = self.inline(element)
         kind = self.kind(self.walk.prop(element, _W + "pPr"))
-        if not text:
+        if not _BREAKS.sub("", text):  # also a paragraph that only holds a page break
             self.add(f"[{self.blocks}] empty {kind}")
             return
         first, *rest = _BREAKS.split(text)
@@ -409,9 +418,8 @@ class _Reader:
             outline = _DIGITS.get(own)
         if outline is not None:
             return "title" if outline == -1 else f"heading {outline + 1}"
-        own = self.walk.list_level(props)
-        level = level if own is None else own
-        return "paragraph" if level is None or level == -1 else f"list item {level + 1}"
+        level = _nearer(self.walk.list_level(props), level)
+        return "paragraph" if level is None or level == -1 else f"list item {max(level, 0) + 1}"
 
     def inline(self, parent):
         return "".join(self.piece(child) for child in self.walk.children(parent, self.met if self.asked else None))

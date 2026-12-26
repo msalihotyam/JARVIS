@@ -1299,6 +1299,48 @@ class LineTests(Case):
             hidden = note.replace("<w:r>", "<w:r><w:rPr><w:vanish/></w:rPr>")
             self.edited(para("A", hidden, "B") + para("A1B"), delete("A1B"))
 
+    def test_list_number_of_four_digits_counts(self):
+        listed = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+        for text in ("1000. Item", "1000) Item", "32767. Item", "2.1000 Item"):
+            for step in (delete(text), replace(text, "x"), add(text, "x")):
+                self.refused("target_not_unique", para("Item", props=listed) + para(text), step)
+        self.edited(para("Item", props=listed) + para("100000. Item"), delete("100000. Item"))  # no list counts so far
+        self.edited(para("Item") + para("1000. Item"), delete("1000. Item"))
+
+    def test_note_number_of_four_digits_counts(self):
+        for name in ("footnote", "endnote"):
+            note = f'<w:r><w:{name}Reference w:id="2"/></w:r>'
+            for text in ("A1000B", "A32767B"):
+                for step in (delete(text), replace(text, "x"), add(text, "x")):
+                    self.refused("target_not_unique", para("A", note, "B") + para(text), step)
+            self.edited(para("A", note, "B") + para("A100000B"), delete("A100000B"))
+
+    def test_note_number_in_brackets_counts(self):
+        note = '<w:r><w:endnoteReference w:id="2"/></w:r>'
+        for one, two in ("[]", "()"):
+            text = f"{one}1{two}"
+            for inner in (para(one, note, two), para(f"see {one}", note, f"{two}.")):
+                self.refused("target_not_unique", inner + para(text), replace(text, "x"))
+            for step in (delete(text), add(text, "x")):
+                self.refused("target_not_unique", para(one, note, two) + para(text), step)
+            self.edited(para("A", note, "B") + para(text), replace(text, "x"))
+        self.edited(para("A", note, ".") + para("1."), replace("1.", "x"))  # no brackets: a number alone
+
+    def test_list_item_that_is_only_a_sign_counts(self):
+        listed = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+        for text in ("1. -", "a) \u2014", "\u2022 ?"):
+            for step in (delete(text), replace(text, "x"), add(text, "x")):
+                self.refused("target_not_unique", para(text[-1], props=listed) + para(text), step)
+        for text in ("1.", "12"):  # a number alone is not the text of a list item
+            self.edited(para("Item", props=listed) + para(text), replace(text, "x"))
+
+    def test_greek_capitals_with_accents_in_their_own_characters_count(self):
+        small, apart = "\u1fb4", "\u03b1\u0345\u0301"  # one letter, whole and in parts
+        for here, there in ((small, apart), (apart, small)):
+            inner = para(run(here, "<w:caps/>")) + para(run(there, "<w:caps/>"))
+            for step in (delete(here), replace(here, "x"), add(here, "x")):
+                self.refused("target_not_unique", inner, step)
+
     def test_text_shown_in_another_order_refused(self):
         for sign in "\u202d\u202e":
             self.stopped(para(f"{sign}ba"), "ab")

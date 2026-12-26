@@ -273,9 +273,9 @@ _LOOK |= dict.fromkeys([0xA0, *range(0x2000, 0x200B), 0x202F, 0x205F, 0x3000], "
 _REORDER = re.compile("[\u202d\u202e]")  # show the text after them in another order
 # Signs for what Word shows but the body does not say. No XML text can hold the two marks.
 _SYMBOL, _NOTE, _LABEL = "\ufffd", "\uffff", "\ufffe"
-_NUMBER = re.compile(r"(?<![0-9])([0-9]{1,3})(?![0-9])")  # may be the number of a note
+_NUMBER = re.compile(r"(?<![0-9])([0-9]{1,5})(?![0-9])")  # may be the number of a note; Word counts to 32767
 _LIST_NUMBER = re.compile(  # the start of a text that may be the number, letter or bullet of a list
-    r"\(?[0-9]{1,3}(?![0-9])(?:\.[0-9]{1,3}(?![0-9]))*[.)]?\s*"
+    r"\(?[0-9]{1,5}(?![0-9])(?:\.[0-9]{1,5}(?![0-9]))*[.)]?\s*"
     r"|\(?(?:[A-Za-z]|[ivxlcdmIVXLCDM]+)[.)]\s*"
     r"|[^\w\s.,;:!?%)\]}'\"\u2019\u201d\u2026\xbb]\s+"  # no sign that ends a word or a sentence
 )
@@ -322,9 +322,8 @@ def _capitals(holder):
 
 def _look(text, capitals):
     """The text as it looks on the page; the Turkish capital I with a dot counts as the one without."""
-    text = text.translate(_LOOK)
-    text = unicodedata.normalize("NFC", text.upper() if capitals else text)
-    return text.replace("\u0130", "I") if capitals else text
+    text = unicodedata.normalize("NFC", text.translate(_LOOK))
+    return unicodedata.normalize("NFC", text.upper()).replace("\u0130", "I") if capitals else text
 
 
 def _within_character(text, at):
@@ -336,18 +335,18 @@ def _within_character(text, at):
 
 def _pattern(look, whole):
     """Finds this text, as _look gives it, in the signed readings of a paragraph: a symbol may be any character, the
-    mark of a note a number beside letters, the mark of a list the number at the start. At each place only one way can
-    match, so a search never tries one twice."""
-    letters = any(char.isalpha() for char in look)
+    mark of a note a number beside letters or in brackets, the mark of a list the number at the start. At each place
+    only one way can match, so a search never tries one twice."""
+    noted = any(char.isalpha() or char in "([" for char in look)
 
     def signed(text):
-        parts = _NUMBER.split(text) if letters else [text]  # every second one is a number
+        parts = _NUMBER.split(text) if noted else [text]  # every second one is a number
         for index, part in enumerate(parts):
             chars = "".join(char if char.isspace() else f"[{re.escape(char)}{_SYMBOL}]" for char in part)
             yield f"(?:{chars}|{_NOTE})" if index % 2 else chars
 
     label = _LIST_NUMBER.match(look)
-    if label and any(map(str.isalnum, look[label.end() :])):
+    if label and look[label.end() :]:
         found = f"(?:{''.join(signed(label[0]))}|{_LABEL}){''.join(signed(look[label.end() :]))}"
     else:
         found = "".join(signed(look))

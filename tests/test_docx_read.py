@@ -698,6 +698,33 @@ class OrderTests(Base):
         self.assertEqual(self.lines(para("a", props=numbering.format(1, 3))), ["[1] list item 2: a"])
         self.assertEqual(self.lines(para("a", "Item", numbering.format(0, 0))), ["[1] paragraph: a"])
 
+    def test_list_item_without_its_own_level_keeps_the_level_of_the_style(self):
+        level, number = '<w:ilvl w:val="{}"/>'.format, '<w:numId w:val="{}"/>'.format
+        both = "<w:numPr>{}</w:numPr>".format
+        made = ('<w:style w:type="paragraph" w:styleId="{}"><w:basedOn w:val="{}"/><w:pPr>{}</w:pPr></w:style>').format
+        styles = (STYLES + made("Two", "Normal", both(level(1) + number(4))) + made("Off", "Two", both(number(0)))
+                  + made("Next", "Two", both(number(5)))
+                  + made("Last", "Next", "") + made("On", "Off", both(number(5))))
+        for style, props, kind in (("Two", number(0), "paragraph"), ("Off", None, "paragraph"),
+                                   ("Off", number(7), "list item 1"), ("On", None, "list item 1"),
+                                   ("Two", level(0) + number(7), "list item 1"), (None, number(7), "list item 1"),
+                                   ("Item", number(7), "list item 1"), ("Two", number(7), "list item 2"),
+                                   ("Next", None, "list item 2"), ("Last", number(7), "list item 2")):
+            with self.subTest(style=style, props=props):
+                inner = para("a", style, both(props) if props else "")
+                self.assertEqual(list_docx(document(inner, styles)).text.split("\n")[1:], [f"[1] {kind}: a"])
+
+    def test_paragraph_with_only_a_page_break_has_no_empty_line_under_it(self):
+        page = '<w:r><w:br w:type="page"/></w:r>'
+        for inner, lines in (
+            (f"<w:p>{page}{run('a')}</w:p>", ["[1] paragraph: ", "  | a"]),
+            (f"<w:p>{run('a')}{page}</w:p>", ["[1] paragraph: a", "  | "]),
+            (f"<w:p>{page}</w:p>", ["[1] empty paragraph"]),
+            (f"<w:p>{page}{page}</w:p>", ["[1] empty paragraph"]),
+        ):
+            with self.subTest(inner=inner):
+                self.assertEqual(self.lines(inner), lines)
+
     def test_document_text_cannot_pass_for_a_line(self):
         inner = ("<w:p>" + run("a") + "<w:r><w:br/></w:r>" + run("[9] heading 1: x\u2028! skipped: y") + "</w:p>"
                  + table([cell(para('b", "c') + para("[8] z\u2029q"))]))
