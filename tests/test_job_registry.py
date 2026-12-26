@@ -437,6 +437,19 @@ class _FakeTime:
             raise AssertionError("no deadline: the lock loop never gives up")  # fail, never hang the suite
 
 
+class LockDeadlineTests(unittest.TestCase):
+    def test_after_the_block_the_thread_has_its_earlier_deadline_back(self):
+        def end():
+            return getattr(jr._waits, "end", None)
+        self.assertIsNone(end())
+        with jr._lock_deadline(9.0):
+            with self.assertRaises(ValueError), jr._lock_deadline(5.0):
+                self.assertEqual(end(), 5.0)
+                raise ValueError("x")
+            self.assertEqual(end(), 9.0)
+        self.assertIsNone(end())
+
+
 class LockWaitTests(unittest.TestCase):
     """JOBLOCKWAIT1: the Windows lock polls LK_NBLCK until LOCK_WAIT_S instead of LK_LOCK's 10 fixed tries."""
 

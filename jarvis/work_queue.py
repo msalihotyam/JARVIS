@@ -3,7 +3,7 @@
 Everything it touches is injected: start(run_id), live_count(), gate() (an e6_gate answer)
 and memory() (a memory_hold Decision; its caller owns `held` and the release timer).
 Waiting items live in memory only: a restart starts nothing by itself. Only pump() starts
-work, and nothing calls it by itself. Nothing in the running app imports this yet.
+work, and the queue never calls it by itself: its owner does (face/service_host.WorkStarts).
 """
 from __future__ import annotations
 
@@ -43,10 +43,10 @@ def _known(gate):
 
 
 class WorkQueue:
-    """Public methods never raise; a refusal is work_supervisor.Refused.
+    """Public methods raise no Exception (an exit signal passes); a refusal is work_supervisor.Refused.
 
     One lock is held across start(), so the cap and cancel() hold under concurrent calls.
-    start() must not call back into the queue, and live_count() must count a run as soon
+    start(), live_count(), gate() and memory() must not call back into the queue, and live_count() must count a run as soon
     as start() has returned its job id."""
 
     def __init__(self, start, live_count, gate, memory):
