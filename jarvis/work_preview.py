@@ -6,7 +6,7 @@ Both callables are passed in: ``git(*args)`` runs one read-only plumbing command
 (``rev-parse``, ``diff-tree``, ``ls-tree``, ``cat-file``) in the repository, returns its stdout
 bytes and raises on failure; ``redact(text)`` returns an object with ``flagged``
 and ``text``. This module opens no file, runs no process and makes no network
-call. Nothing in the running app imports it yet.
+call. The job child asks it for the newest checkpoint each time it makes the job's row.
 
 The preview compares the commit with its first parent.
 
@@ -15,7 +15,8 @@ The preview compares the commit with its first parent.
     key name far above it, the other side's lines, bytes already replaced);
   - anything not judged that way (binary, link, submodule, not UTF-8, over the cap,
     unreadable) shows the fixed line instead;
-  - a name is judged raw and shown whole or not at all;
+  - a name is judged raw and whole, then shown or hidden; only the cut at ``PREVIEW_LIMIT``
+    can end inside a shown name;
   - one protected or hidden name closes the whole commit: no file is read, each keeps
     its name line with the counts and gets the fixed line. The content may have moved
     to a plain name, whole, edited or split. A file with the exact content of a
