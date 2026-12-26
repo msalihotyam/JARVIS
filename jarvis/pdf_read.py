@@ -224,6 +224,7 @@ _AFTER_NUMBER = re.compile(_SPACE + rb"*+(?:\d{1,5}+" + _SPACE + rb"*+)?+")  # w
 _NO_HEX_END = re.compile(rb"<[0-9A-Fa-f\x00\t\n\x0c\r ]*+")
 _PAREN = re.compile(rb"\\.|[()]", re.DOTALL)
 _ESCAPE = re.compile(rb"\\(?:[0-7]{1,3}|\r\n|.)", re.DOTALL)
+_CHARACTER = re.compile(_ESCAPE.pattern + rb"|.", re.DOTALL)
 _HEX_NAME = re.compile(rb"#([0-9A-Fa-f]{2})")
 _NUMBER = re.compile(rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)")
 _SECTION = re.compile(rb"[\x00\t\n\x0c\r ]*(\d+) +(\d+) *(?:\r\n|\n|\r)")
@@ -314,7 +315,7 @@ class _File:
 
     def spend(self, steps: int) -> None:
         """Counts work of the check itself; called before the work, or after one piece of it."""
-        self.steps += steps
+        self.steps += max(steps, 0)  # work that is done never comes back
         if self.steps > MAX_STEPS:
             raise _Stop("too_complex")
 
@@ -335,6 +336,7 @@ class _File:
         """The object or keyword at ``at``, and the position after it."""
         if depth > MAX_DEPTH:
             raise _Stop("too_complex")
+        at = at if 0 <= at < len(data) else len(data)  # the file may write any offset; nothing is out there
         start = _SKIP.match(data, at).end()  # type: ignore[union-attr]
         match = _TOKEN.match(data, start)
         if match is None:
@@ -402,12 +404,18 @@ class _File:
 
     def get(self, value: Any) -> Any:
         """The value itself, or what a reference leads to (None when there is no such object)."""
-        for _ in range(MAX_DEPTH):
-            if type(value) is not _Ref:
-                return value
-            self.spend(1)
-            value = self.load(value.number)
-        raise _Stop("broken")
+        first = value
+        try:
+            for _ in range(MAX_DEPTH):
+                if type(value) is not _Ref:
+                    return value
+                self.spend(1)
+                value = self.load(value.number)
+            raise _Stop("broken")
+        except Exception:  # each reference to the first one would go through all of them again
+            self.objects.pop(first.number, None)
+            self.failed.add(first.number)
+            raise
 
     def load(self, number: int) -> Any:
         if number in self.objects:
@@ -702,7 +710,20 @@ class _File:
             if value is None:
                 return False
             value = self.get(value)  # None for a reference to a missing object, which is not empty for sure
-            return value not in ((b"",) if type(value) is _Name else (b"", b"\xfe\xff", rb"\376\377", [], {}))
+            if type(value) is not bytes:
+                return value not in (b"", [], {})
+            text = b""  # what the escapes stand for, but a letter for itself: no control character is empty
+            for match in _CHARACTER.finditer(value):
+                self.spend(1)
+                one, escaped = match[0], match[0][1:]
+                if escaped[:1].isdigit() and escaped[:1] < b"8":
+                    one = bytes([int(escaped, 8) & 255])
+                elif escaped:  # the end of a line stands for nothing
+                    one = escaped.strip(b"\r\n")
+                text += one
+                if len(text) > 2:
+                    return True
+            return text not in (b"", b"\xfe\xff")
 
         def inherited(key: bytes) -> Any:  # a field gets what it does not have from the fields above it
             field = entry
@@ -724,7 +745,7 @@ class _File:
             value = inherited(b"V")
             if filled(value):
                 return "form_field"
-            if value is not None:  # a choice field shows the label that its options give to the value
+            if isinstance(self.get(value), bytes) or filled(inherited(b"I")):  # an empty choice can have a label
                 options = self.get(inherited(b"Opt"))
                 for option in options if type(options) is list else []:
                     self.spend(4)
@@ -892,21 +913,24 @@ class _File:
             return end.end()
         if first not in (b"Fl", b"FlateDecode"):
             raise _Stop("unsupported")
-        engine = zlib.decompressobj()
+        engine, rest = zlib.decompressobj(), b""
         while not engine.eof:
-            part = body[at:at + _FEED]
-            if not part:
-                raise _Stop("unsupported")
+            if not rest:
+                rest = body[at:at + _FEED]
+                at += len(rest)
             try:
-                out = len(engine.decompress(part))
-            except zlib.error:
+                out = len(engine.decompress(rest, _PIECE))
+            except zlib.error:  # what came out before the fault, at most one piece
+                self.count_image(_PIECE)
                 raise _Stop("unsupported") from None
+            if not out and not rest:
+                raise _Stop("unsupported")
             size -= out
             if size < 0:  # more than declared, which is charged already
                 self.count_image(-size)
                 size = 0
-            self.spend(4 + (len(part) + out) // 16)
-            at += len(part)
+            self.spend(4 + (len(rest) + out) // 16)
+            rest = engine.unconsumed_tail
         return at - len(engine.unused_data)
 
     def count_image(self, size: int) -> None:

@@ -1059,6 +1059,27 @@ class SilentLossTests(unittest.TestCase):
                 with self.subTest(entry=entry, value=value):
                     self.assertEqual(self.left_out(entry % value), ())
 
+    def test_empty_string_is_told_by_what_its_escapes_stand_for(self):
+        for value, empty in (
+            (b"(\\376\xff)", True), (b"(\xfe\\377)", True), (b"(\\\xfe\\\xff)", True), (rb"(\776\777)", True),
+            (b"(\\\n)", True), (b"(\\\r\n\\376\\\r\xff\\\n)", True), (b"(\\376\xffS)", False), (rb"(\3767)", False),
+            (rb"(\0)", False), (rb"(\\)", False), (rb"(\n)", False), (rb"(\377\376S)", False), (rb"(\\376\\377)", False),
+        ):
+            with self.subTest(value):
+                for entry, kind in ((b"/Widget/V", "form_field"), (b"/Highlight/Contents", "annotation")):
+                    self.assertEqual(self.left_out(b"<</Subtype" + entry + value + b">>"), () if empty else (kind,))
+        for text, most in ((b"\\101" * 9000, 20), (b"\\\n" * 9000, 9020)):  # it stops at the first letter
+            file = pdf_read._File(b"")
+            file.annotations([({b"Annots": [{b"Subtype": pdf_read._Name(b"Text"), b"Contents": text}]}, {})])
+            self.assertTrue(most - 20 < file.steps <= most, file.steps)
+
+    def test_choice_field_without_a_selection_shows_no_label(self):
+        for value, kinds in ((b"[]", ()), (b"[ %c\n]", ()), (b"<<>>", ()), (b"6 0 R", ()), (b"[]/I[]", ()),
+                             (b"[]/I[0]", ("form_field",)), (b"null/I[0]", ("form_field",)), (b"()", ("form_field",)), (b"7 0 R", ("form_field",)), (b"[()]", ("form_field",))):
+            with self.subTest(value):
+                entry = b"<</Subtype/Widget/FT/Ch/V " + value + b"/Opt[[()(Name)]]>>"
+                self.assertEqual(self.left_out(entry, extra=[b"[]", b"()"]), kinds)
+
     def test_name_is_not_empty_because_it_is_spelled_like_an_empty_string(self):
         for name, kinds in ((b"/#FE#FF", ("form_field",)), (b"/#5C376#5C377", ("form_field",)),
                             (rb"/\376\377", ("form_field",)), (b"/Off", ("form_field",)), (b"/", ())):
@@ -1169,6 +1190,19 @@ class SilentLossTests(unittest.TestCase):
                     self.refused(packed_notes(*[pack] * 20), "too_complex")
                     self.assertGreater(CountedZlib.total, 1_900_000)
                     self.assertLessEqual(CountedZlib.total, 2_000_000 + 16 * 1024)
+
+    def test_what_an_inline_image_puts_out_before_a_fault_is_counted(self):
+        whole = zlib.compress(bytes(900_000))
+        for name, data in (("bad sum", whole[:-1] + b"~"), ("bad block", whole[:400] + b"\xff" * 99), ("cut", whole[:400])):
+            for limit, reason in ((2_000_000, "unsupported"), (100_000, "too_complex")):
+                CountedZlib.total = 0
+                with self.subTest(name, limit=limit), mock.patch.object(pdf_read, "MAX_DECODED", limit), \
+                        mock.patch.object(zlib, "decompressobj", CountedZlib):
+                    self.refused(pdf(b"BI /W 1 /H 1 /F /Fl ID " + data), reason)
+                    self.assertLessEqual(CountedZlib.total, limit + pdf_read._PIECE)
+        file = pdf_read._File(b"")
+        self.assertRaises(pdf_read._Stop, file.packed_end, whole[:-1] + b"~", 0, pdf_read._Name(b"Fl"), 1)
+        self.assertGreaterEqual(file.decoded, 900_000)
 
     def test_failed_streams_within_the_decode_limit_do_not_refuse_the_file(self):
         for name, body, entries in self.FAULTY:
@@ -1352,13 +1386,15 @@ class StructureTests(unittest.TestCase):
         own = not tracemalloc.is_tracing()  # python -X tracemalloc has started it
         if own:
             tracemalloc.start()
+        before, highest = tracemalloc.get_traced_memory()
         try:
             tracemalloc.reset_peak()
-            before = tracemalloc.get_traced_memory()[0]
             return call(), tracemalloc.get_traced_memory()[1] - before
         finally:
             if own:
                 tracemalloc.stop()
+            else:  # who started it gets the earlier peak back
+                bytes(max(0, highest - tracemalloc.get_traced_memory()[0]))
 
     def test_peak_leaves_the_tracing_of_others_alone(self):
         own = not tracemalloc.is_tracing()
@@ -1367,7 +1403,9 @@ class StructureTests(unittest.TestCase):
         try:
             held = bytes(1024 * 1024)
             del held  # the peak of the process is over 1 MB now
+            highest = tracemalloc.get_traced_memory()[1]
             self.assertLess(self.peak(lambda: None)[1], 256 * 1024)
+            self.assertGreaterEqual(tracemalloc.get_traced_memory()[1], highest)
             self.assertGreater(self.peak(lambda: bytes(1024 * 1024))[1], 1024 * 1024 - 1)
             self.assertTrue(tracemalloc.is_tracing())
         finally:
@@ -1409,6 +1447,54 @@ class StructureTests(unittest.TestCase):
                 steps, decoded = file.steps, file.decoded
                 self.stops(file.get, pdf_read._Ref(7 if 7 in places else 6))
                 self.assertEqual((file.steps, file.decoded), (steps + 1, decoded))
+
+    def test_second_reference_to_a_chain_without_a_value_costs_one_step(self):
+        ring = {6: b"6 0 R"}, {6: b"7 0 R", 7: b"6 0 R"}, {6: b"7 0 R", 7: b"8 0 R", 8: b")"}, {n: b"%d 0 R" % (n + 1) for n in range(6, 99)}
+        for chain in ring:
+            data, places = b"", {}
+            for number, body in chain.items():
+                places[number] = (1, len(data), 0)
+                data += b"%d 0 obj %s endobj " % (number, body)
+            packed = {6: (2, 9, 0), 9: (1, 0, 0)}
+            for data, places in ((data, places),
+                                 (b"9 0 obj <</N 1/First 4/Length 9>>stream\n6 0 6 0 R\nendstream endobj", packed)):
+                with self.subTest(data[:40]):
+                    file = pdf_read._File(data)
+                    file.size, file.places = 100, places
+                    self.stops(file.get, pdf_read._Ref(6))
+                    steps = file.steps
+                    self.stops(file.get, pdf_read._Ref(6))
+                    self.assertEqual(file.steps, steps + 1)
+
+    def test_offset_outside_the_file_never_gives_steps_back(self):
+        """Counted in steps: what follows the bad object has to meet the limit as it does without it."""
+        for far in (2, 10 ** 17, 2 ** 64, -1, -10 ** 17, -2 ** 64):
+            file = pdf_read._File(b"")
+            self.stops(file.parse, b"1", far)
+            self.assertEqual(file.steps, 4)
+        self.assertRaises(pdf_read._Stop, file.spend, pdf_read.MAX_STEPS + 1)
+        self.assertRaises(pdf_read._Stop, file.spend, -10 ** 9)  # still used up
+        page = b"/Contents 5 0 R", b"/Contents 5 0 R/Annots[6 0 R " + b"7 0 R " * 50 + b"]"
+        note = b"<</Subtype/Widget/V()/Opt 8 0 R>>"
+        for name, bad in (
+            ("good", b"null"), ("length", b"<</Length 100000000000000000>>stream\n\nendstream"),
+            ("length over 64 bits", b"<</Length %d>>stream\n\nendstream" % 2 ** 64), ("place in the file", b"null"),
+        ):
+            data = pdf(show(b"One"), swap=page, extra=[bad, note, b"[" + b"0 " * 200 + b"]"])
+            if name == "place in the file":
+                row = b"%010d 00000 n" % data.index(b"6 0 obj")
+                self.assertEqual(data.count(row), 1)
+                data = data.replace(row, b"9999999999 00000 n")
+            with self.subTest(name), mock.patch.object(pdf_read, "MAX_STEPS", 9000):
+                self.assertEqual(read_pdf(data), Refused("too_complex"))
+        for head in (b"99999999999999999", b"%d" % 2 ** 64, b"-99999999999999999"):
+            data = b"9 0 obj <</N 1/First 24/Length 24>>stream\n" + (b"6 " + head).ljust(24) + b"\nendstream endobj"
+            file = pdf_read._File(data)
+            file.size, file.places = 10, {6: (2, 9, 0), 9: (1, 0, 0)}
+            with self.subTest(head):
+                file.annotations([({b"Annots": [pdf_read._Ref(6)]}, {})])
+                self.assertTrue(40 < file.steps < 200, file.steps)
+                self.assertEqual(file.left_out, {"annotation"})
 
     def test_object_that_needs_itself_is_broken(self):
         file = pdf_read._File(b"6 0 obj <</Length 6 0 R>>stream\n\nendstream endobj")
