@@ -303,8 +303,9 @@ class WorkTests(unittest.TestCase):
     """Refused for the work they ask for, before QtPdf is started: nothing here measures time."""
 
     def refused_before_qtpdf(self, data):
-        with mock.patch("PySide6.QtPdf.QPdfDocument", side_effect=AssertionError("started")):
+        with mock.patch("PySide6.QtPdf.QPdfDocument", side_effect=AssertionError("started")) as started:
             self.assertEqual(read_pdf(data), Refused("too_complex"))
+        started.assert_not_called()  # read_pdf turns the error itself into a refusal
 
     def test_small_file_with_nested_forms(self):
         self.assertEqual(read_pdf(nested_forms(1)).pages[0].count("abcdefghij"), 10)
@@ -355,8 +356,9 @@ class OwnWorkTests(unittest.TestCase):
     """The check counts its own work and the text QtPdf would build. No test here measures time."""
 
     def refused_before_qtpdf(self, data, reason="too_complex"):
-        with mock.patch("PySide6.QtPdf.QPdfDocument", side_effect=AssertionError("started")):
+        with mock.patch("PySide6.QtPdf.QPdfDocument", side_effect=AssertionError("started")) as started:
             self.assertEqual(read_pdf(data), Refused(reason))
+        started.assert_not_called()
 
     def test_refused_before_any_qtpdf_load(self):
         """Nothing of QtPdf is touched for a refused file, whatever class it would be read with."""
@@ -1004,6 +1006,17 @@ class SilentLossTests(unittest.TestCase):
                 self.assertEqual(self.left_out(entry, extra=[form(b"")]), ())
         self.assertEqual(self.left_out(b"", array=b"/Annots null%s"), ())
 
+    def test_empty_note_or_field_written_as_a_byte_order_mark_is_not_reported(self):
+        places = ((b"<</Subtype/Widget/FT/Tx/V%s>>", "form_field"), (b"<</Subtype/Highlight/Contents%s>>", "annotation"),
+                  (b"<</Subtype/Widget/FT/Btn/MK<</CA%s>>>>", "annotation"))
+        for entry, kind in places:
+            for value in (b"(FEFF)", b"<FEFF0053>", b"<FFFE>", b"<FEFF0>", b"<FE>", rb"(\376\377S)", b"<46454646>"):
+                with self.subTest(entry=entry, value=value):
+                    self.assertEqual(self.left_out(entry % value), (kind,))
+            for value in (b"<FEFF>", b"<feff>", b"<FE\nFF >", b"< >", b"<>", rb"(\376\377)"):
+                with self.subTest(entry=entry, value=value):
+                    self.assertEqual(self.left_out(entry % value), ())
+
     def test_value_of_a_form_field_is_reported(self):
         for name, entry in (
             ("text", b"<</Subtype/Widget/FT/Tx/V(Salih)>>"),
@@ -1110,6 +1123,14 @@ class SilentLossTests(unittest.TestCase):
                 self.refused(pdf(content))
         self.refused(self.with_form(b"/X Do", self.X).replace(b"(DEEP) Tj ET", b"(DEEP)[Tj ET"))
 
+    def test_text_after_a_hexadecimal_string_that_is_not_closed_is_not_lost_without_notice(self):
+        for content in (show(b"A") + b" BT /F1 9 Tf 9 9 Td <42 Tj ET " + show(b"LOST"), show(b"A") + b" <42", show(b"A") + b" <"):
+            with self.subTest(content):
+                self.refused(pdf(content))
+        self.refused(self.with_form(b"/X Do", self.X).replace(b"(DEEP) Tj ET", b"(DEEP) Tj <4"))
+        good = pdf(b"BT /F1 9 Tf 9 700 Td <41> Tj <4 2> Tj <> Tj ET /A <</B<43>>> BDC EMC")
+        self.assertEqual(read_pdf(good).pages[0].replace("\r\n", ""), "AB")
+
     def test_array_in_an_array(self):
         self.refused(pdf(b"BT /F1 9 Tf 9 700 Td (A) Tj [(ab)[(cd)](ef)] TJ ET"))
         good = pdf(b"[3 2] 0 d BT /F1 9 Tf 9 700 Td [(ab) -9 (c[d)] TJ [(ef)] TJ ET [] 0 d")
@@ -1157,6 +1178,17 @@ class StructureTests(unittest.TestCase):
             with self.subTest(data):
                 self.stops(parse, data, 0)
         self.stops(pdf_read._need, 1, bytes)
+
+    def test_file_with_a_comment_inside_a_reference_is_read(self):
+        parse = pdf_read._File(b"").parse
+        for data in (b"5 %c 0 R", b"5 0 %c R", b"5%c\n0 Rx", b"5 0%c\n%R"):
+            with self.subTest(data):
+                self.assertEqual(parse(data, 0), (5, 1))
+        for ref in (b"5 %c\n0 R", b"5%c\n0 R", b"5 0 %c\r\nR", b"5 0%c\nR", b"5 %a\r%b\n 0 %\nR"):
+            with self.subTest(ref):
+                self.assertEqual(parse(ref, 0), ((5,), len(ref)))
+                data = pdf(show(b"One"), swap=(b"/Contents 5 0 R", b"/Contents " + ref))
+                self.assertEqual(read_pdf(data), PdfText(1, ("One",), ()))
 
     def test_object_that_is_not_the_expected_one(self):
         for data in (b"5 0 obj 1 endobj", b"4 0 xxx 1 endobj", b"4 0 obj 1 stream", b"4 0 obj <<>> xxx"):

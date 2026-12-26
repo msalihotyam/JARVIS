@@ -38,7 +38,7 @@ user attaches the file himself, and the caller has its own time limit. Refused r
   with a palette, decode parameters or a filter other than Flate, ASCII85 and ASCIIHex, a name over
   MAX_NAME, a tiling pattern that shows text, text after a graphics state that sets a font, for example), or
   page content has a form that QtPdf reads only in part: an array that is not closed or has an array in
-  it, or one of several content parts that ends inside a comment;
+  it, a hexadecimal string that is not closed, or one of several content parts that ends inside a comment;
 - too_complex: over MAX_PAGE_WORK, MAX_WORK, MAX_PAGE_CHARS, MAX_STEPS, MAX_DECODED, MAX_DEPTH or
   MAX_FORM_DEPTH;
 - too_many_pages: over MAX_PAGES; checked before any page is read;
@@ -209,7 +209,7 @@ _PLAIN_STRING = rb"\((?P<text>[^()\\]*(?:\\.[^()\\]*)*)\)"
 _SKIP = re.compile(_SPACE + rb"*")
 _TOKEN = re.compile(
     rb"(?P<mark><<|>>|\[|\])|<(?P<hex>[0-9A-Fa-f\x00\t\n\x0c\r ]*)>|/(?P<name>" + _REGULAR + rb"*)|"
-    + _PLAIN_STRING + rb"|(?P<open>\()|(?P<ref>\d{1,10})[\x00\t\n\x0c\r ]+\d{1,5}[\x00\t\n\x0c\r ]+R" + _END
+    + _PLAIN_STRING + rb"|(?P<open>\()|(?P<ref>\d{1,10})" + _SPACE + rb"+\d{1,5}" + _SPACE + rb"+R" + _END
     + rb"|(?P<word>" + _REGULAR + rb"+)", re.DOTALL)
 _PAREN = re.compile(rb"\\.|[()]", re.DOTALL)
 _ESCAPE = re.compile(rb"\\(?:[0-7]{1,3}|\r\n|.)", re.DOTALL)
@@ -330,8 +330,11 @@ class _File:
             return _name(match["name"]), at
         if kind == "ref":
             return _Ref(int(match["ref"])), at
-        if kind in ("text", "hex"):
-            return match[kind], at
+        if kind == "text":
+            return match["text"], at
+        if kind == "hex":  # its digits as written, but a string without text is told from the literal (FEFF)
+            digits = match["hex"].translate(None, _BLANKS)
+            return (b"\xfe\xff" if digits.upper() == b"FEFF" else match["hex"] if digits else b""), at
         if kind == "open":
             end = self.string_end(data, match.start())
             self.spend((end - at) // 16)
@@ -650,7 +653,7 @@ class _File:
         """What this annotation leaves out of the text, or an empty string."""
         def filled(holder: dict, key: bytes) -> bool:
             value = holder.get(key)  # a reference to a missing object is not empty for sure
-            return value is not None and self.get(value) not in (b"", b"\xfe\xff", [], {})
+            return value is not None and self.get(value) not in (b"", b"\xfe\xff", rb"\376\377", [], {})
 
         kind = _need(self.get(entry.get(b"Subtype")), _Name)
         if kind in (b"Link", b"Popup"):
@@ -724,6 +727,8 @@ class _File:
                     raise _Stop("unsupported")
                 chars += length + 2  # QtPdf may start a new line for each string
             elif kind == "hex":
+                if not match[0].endswith(b">"):
+                    raise _Stop("unsupported")  # QtPdf takes the rest of the content as its digits
                 digits = len(match["hex"].translate(None, _BLANKS))
                 if digits > 2 * MAX_STRING:
                     raise _Stop("unsupported")
