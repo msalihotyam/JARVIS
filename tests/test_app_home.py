@@ -4,6 +4,8 @@ import json
 import os
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -358,13 +360,13 @@ class WriteTests(_Folders):
             self.assertEqual(src.read(), b"{")
 
     def test_neg_marker_that_appears_during_the_write_is_kept(self):
-        real = os.rename
+        real = os.link
 
         def late(src, dst):
             self.raw(b"theirs")
             real(src, dst)
 
-        with mock.patch.object(app_home.os, "rename", late):
+        with mock.patch.object(app_home.os, "link", late):
             self.assertEqual(app_home.write(self.copy, home=self.main), Refused("write: FileExistsError"))
         with open(self.marker, "rb") as src:
             self.assertEqual(src.read(), b"theirs")
@@ -521,13 +523,20 @@ class WriteTests(_Folders):
 
     def test_neg_dangling_link_at_the_lock_path_creates_no_target(self):
         lock, gone = self.marker + ".lock", os.path.join(self.base, "gone")
+
+        def check():
+            self.assertEqual(app_home.write(self.copy, home=self.main), Refused("lock is a link"))
+            self.assertFalse(os.path.lexists(gone))
+            self.assertEqual(self.names(), [])
+
+        with self.subTest("fake"), self.fake_link(lock, gone):
+            check()
         try:
             os.symlink(gone, lock)
-        except OSError:  # no right to make one
+        except OSError:  # no right to make one: the fake above stands for it
             return
-        self.assertEqual(app_home.write(self.copy, home=self.main), Refused("lock is a link"))
-        self.assertFalse(os.path.lexists(gone))
-        self.assertEqual(self.names(), [])
+        with self.subTest("symlink"):
+            check()
 
     def test_neg_junction_at_the_lock_path_is_refused_and_its_target_survives(self):
         import _winapi
@@ -597,9 +606,28 @@ class WriteTests(_Folders):
         with mock.patch.object(app_home.os, "fsync", side_effect=OSError(28, "full")):
             self.assertEqual(app_home.write(self.copy, home=self.main), Refused("write: OSError"))
         self.assertEqual(self.names(), [])
-        with mock.patch.object(app_home, "open", side_effect=PermissionError, create=True):
+        with mock.patch.object(app_home.tempfile, "NamedTemporaryFile", side_effect=PermissionError):
             self.assertEqual(app_home.write(self.copy, home=self.main), Refused("write: PermissionError"))
         self.assertEqual(self.names(), [])
+
+    def test_rest_of_a_killed_write_goes_with_the_next_one_and_other_files_stay(self):
+        others = [f"x{app_home.MARKER}.12.tmp", f"{app_home.MARKER}.tmp", f"{app_home.MARKER}.123.{'0a' * 16}.tmp"]
+        for name in others:
+            Path(self.copy, name).write_bytes(b"{")
+        killed = ("import os, sys; from jarvis import app_home; os.fsync = lambda fd: os._exit(9); "
+                  "app_home.write(sys.argv[1], home=sys.argv[2])")
+        run = subprocess.run([sys.executable, "-c", killed, self.copy, self.main], timeout=60,
+                             cwd=Path(__file__).resolve().parents[1], capture_output=True)
+        self.assertEqual((run.returncode, run.stderr), (9, b""))
+        self.assertEqual(sorted(os.listdir(self.copy)), sorted(others))  # its own rest went with it
+        self.assertIsInstance(app_home.write(self.copy, home=self.main), Ok)
+        self.assertEqual(sorted(os.listdir(self.copy)), sorted([app_home.MARKER, *others]))
+
+    def test_rest_that_cannot_go_does_not_stop_the_marker(self):
+        rest = f"{app_home.MARKER}.123.{'0a' * 16}.tmp"
+        with open(os.path.join(self.copy, rest), "wb"):  # open: Windows refuses to remove it
+            self.assertIsInstance(app_home.write(self.copy, home=self.main), Ok)
+        self.assertEqual(sorted(os.listdir(self.copy)), sorted([app_home.MARKER, rest]))
 
 
 if __name__ == "__main__":

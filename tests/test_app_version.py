@@ -76,6 +76,53 @@ class ReadCommitTests(Base):
         self.put(".git/HEAD", MAIN)
         self.commit_is(A)  # the same folder with a good HEAD does answer
 
+    def stored(self, sha=A, name="app", body=None):
+        """The code folder of a stored copy below a new folder; its list says body."""
+        code = Path(tempfile.mkdtemp(dir=os.path.realpath(self.tmp)), sha, name)
+        code.mkdir(parents=True)
+        if body is not None:
+            code.with_name("manifest.json").write_bytes(body)
+        return str(code)
+
+    def test_stored_copy_without_git_names_its_own_commit(self):
+        good = {"schema": 1, "commit": A, "order": 1, "files": {}}
+        self.commit_is(A, self.stored(body=json.dumps(good).encode()))
+        for case, body in {
+            "other commit": {**good, "commit": B}, "no commit": {"schema": 1}, "schema": {**good, "schema": 2},
+            "schema bool": {**good, "schema": True}, "no schema": {"commit": A}, "list": [good], "text": A,
+        }.items():
+            with self.subTest(case):
+                self.unknown("copy list", self.stored(body=json.dumps(body).encode()))
+        for body in (b"", b"{", b"\xff\xfe", b"[" * 200_000, b'{"schema": 1, "commit": "%s", "commit": "%s"}' % (
+                B.encode(), A.encode())):
+            with self.subTest(body=body[:20]):
+                self.unknown("copy list", self.stored(body=body))
+        self.unknown("no copy list", self.stored())
+
+    def test_neg_only_a_finished_copy_answers_from_its_list(self):
+        for sha, name in ((f".half-{A}-00000000", "app"), (f".old-{A}-00000000", "app"), (A.upper(), "app"),
+                          ("0" * 40, "app"), (A[:-1], "app"), (A, "src")):
+            with self.subTest(sha=sha, name=name):
+                self.unknown("no .git", self.stored(sha, name, json.dumps({"schema": 1, "commit": sha}).encode()))
+
+    def test_neg_a_manifest_with_another_commit_is_refused(self):
+        for folder, named in ((A, B), (B, A)):
+            with self.subTest(folder=folder[:4]):
+                body = {"schema": 1, "commit": named, "order": 1, "files": {}}
+                self.unknown("copy list", self.stored(folder, body=json.dumps(body).encode()))
+                body["commit"] = folder
+                self.commit_is(folder, self.stored(folder, body=json.dumps(body).encode()))
+
+    def test_neg_git_of_a_folder_comes_before_a_list_beside_it(self):
+        code = self.stored(body=json.dumps({"schema": 1, "commit": A}).encode())
+        os.mkdir(os.path.join(code, ".git"))
+        self.unknown("no HEAD", code)
+
+    def test_neg_oversized_copy_list_is_not_read_whole(self):
+        code = self.stored(body=json.dumps({"schema": 1, "commit": A}).encode())
+        with mock.patch.object(V, "LIST_CAP", 10):
+            self.unknown("too large", code)
+
     def test_neg_branch_name_cannot_leave_the_branch_folder(self):
         self.put(".git/config", A + "\n")
         self.put(".git/refs/heads/x.lock", A + "\n")

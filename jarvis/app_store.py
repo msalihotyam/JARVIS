@@ -10,6 +10,9 @@ someone who can write to ``base``.
 ``prune`` deletes only what ``make_copy`` made. A copy that holds any other file (say, data that
 a program wrote there) stays and is reported. It renames to ``.old-`` first, which Windows refuses
 while a file in the copy is open, and the next ``prune`` finishes a deletion that was cut off.
+It also removes the ``.half-`` folder of a ``make_copy`` that was cut off. While that call is alive
+it holds a lock file beside the folder open, and ``prune`` leaves such a folder alone. Windows
+removes the lock file together with the handle, also when the process is killed.
 
 ``base`` has no default. No public function raises on bad input: it returns ``StoreRefused`` with
 a fixed reason and no path or file name.
@@ -23,6 +26,8 @@ import re
 import secrets
 import shutil
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -39,6 +44,9 @@ _LIST = "manifest.json"
 _MAX_LIST = 16 * 1024 * 1024
 _SHA = re.compile(r"[0-9a-f]{64}")
 _OLD = re.compile(r"\.old-([0-9a-f]{40}|[0-9a-f]{64})-[0-9a-f]{8}")
+_HALF = re.compile(r"\.half-([0-9a-f]{40}|[0-9a-f]{64})-[0-9a-f]{8}")
+#: ERROR_SHARING_VIOLATION: somebody holds the file open.
+_BUSY = 32
 #: Folders at the root of the repository that hold operator data or build output.
 _PRIVATE_ROOTS = frozenset({"data", "data-gws-gmail", "talk", "build"})
 _FAILURES = (StageGitError, ValueError, OSError, RecursionError)
@@ -57,7 +65,8 @@ class AppCopy:
 class Pruned:
     #: Commits that no longer have a copy here. The rest of an older copy may go while a new one stays.
     removed: tuple[str, ...]
-    #: Commits whose copy should go but stayed: a file in it is open, or it holds files that are not ours.
+    #: Commits whose copy, or a leftover of it, should go but stayed: a file in it is open, or it
+    #: holds files that are not ours.
     stuck: tuple[str, ...]
 
 
@@ -68,6 +77,10 @@ class StoreRefused:
 
 class _No(Exception):
     """Internal: carries the fixed reason to the public function."""
+
+
+class _Busy(_No):
+    """Another call is at work in this unfinished folder."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,18 +98,19 @@ def make_copy(repo: str | Path, commit: str, base: str | Path) -> AppCopy | Stor
         names = _committed(repo, commit)
         # Longer than the final name, so a path that is too long fails here, not after the rename.
         half = root / f".half-{commit}-{secrets.token_hex(4)}"
-        half.mkdir()
-        try:
-            export_commit(repo, commit, half / _APP)
-            files = {name: _sha256(half / _APP / name) for name in _files(half / _APP)}
-            if files.keys() != names:
-                raise _No("incomplete")
-            order = 1 + max((copy.order for copy in _copies(root)), default=0)
-            with open(half / _LIST, "x", encoding="utf-8", newline="\n") as out:
-                json.dump({"schema": _SCHEMA, "commit": commit, "order": order, "files": files}, out)
-            os.rename(half, root / commit)  # on Windows this never replaces an existing target
-        finally:
-            shutil.rmtree(half, ignore_errors=True)  # only this call's own unfinished folder
+        with _at_work(half):  # before the folder is there, so prune never sees it without its lock
+            half.mkdir()
+            try:
+                export_commit(repo, commit, half / _APP)
+                files = {name: _sha256(half / _APP / name) for name in _files(half / _APP)}
+                if files.keys() != names:
+                    raise _No("incomplete")
+                order = 1 + max((copy.order for copy in _copies(root)), default=0)
+                with open(half / _LIST, "x", encoding="utf-8", newline="\n") as out:
+                    json.dump({"schema": _SCHEMA, "commit": commit, "order": order, "files": files}, out)
+                os.rename(half, root / commit)  # on Windows this never replaces an existing target
+            finally:
+                shutil.rmtree(half, ignore_errors=True)  # only this call's own unfinished folder
         return AppCopy(commit, root / commit / _APP, order)
     except _No as no:
         return StoreRefused(str(no))
@@ -143,7 +157,8 @@ def prune(base: str | Path, *, active: str, previous: str | None,
     """Delete the oldest copies until ``KEEP`` are left, never ``active`` or ``previous``.
 
     ``active`` must be a listed copy; otherwise the state and this base do not belong together
-    and nothing is deleted. ``extra`` is as in ``check_copy``.
+    and nothing is deleted. ``extra`` is as in ``check_copy``. What a cut-off ``make_copy`` left
+    goes too; it was never a copy, so it is not in ``removed``.
     """
     try:
         root, allowed = _root(base), _extra(extra)
@@ -151,7 +166,9 @@ def prune(base: str | Path, *, active: str, previous: str | None,
         copies = _copies(root)
         if active not in {copy.commit for copy in copies}:
             raise _No("active_unknown")
-        going = [(old, match[1]) for old in sorted(os.listdir(root)) if (match := _OLD.fullmatch(old))]
+        names = sorted(os.listdir(root))
+        halves = [(half, match[1]) for half in names if (match := _HALF.fullmatch(half))]
+        going = [(old, match[1]) for old in names if (match := _OLD.fullmatch(old))]
         spare = [copy.commit for copy in reversed(copies) if copy.commit not in used]
         going += [(commit, commit) for commit in spare[:max(0, len(copies) - KEEP)]]
     except _No as no:
@@ -163,11 +180,62 @@ def prune(base: str | Path, *, active: str, previous: str | None,
     for name, commit in going:
         try:
             _delete(root, name, commit, allowed)
-            if not os.path.lexists(root / commit):  # only a leftover of it went: the copy itself is still here
+            if _gone(root / commit):  # else only a leftover of it went: the copy itself is still here
                 removed.append(commit)
         except (_No, *_FAILURES):
             stuck.append(commit)
-    return Pruned(tuple(removed), tuple(stuck))
+    for name, commit in halves:
+        try:
+            with _at_work(root / name):
+                if not _gone(root / name):  # else its maker ended after the listing above
+                    _drop_half(root, name, commit)
+        except _Busy:
+            continue  # being made right now: not ours to touch, and nothing is wrong with it
+        except (_No, *_FAILURES):
+            stuck.append(commit)
+    return Pruned(tuple(dict.fromkeys(removed)), tuple(dict.fromkeys(stuck)))  # two leftovers of one commit: once
+
+
+def _gone(path: Path) -> bool:
+    """True only when nothing has this name; a look that fails says nothing about it and raises."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return False
+
+
+@contextmanager
+def _at_work(half: Path) -> Iterator[None]:
+    """Hold the lock file of this unfinished folder, opened unshared; ``_Busy`` when another call does."""
+    import _winapi
+    open_always, delete_on_close, no_follow = 4, 0x04000000, 0x00200000
+    try:
+        handle = _winapi.CreateFile(f"{half}.lock", _winapi.GENERIC_WRITE, 0, 0, open_always,
+                                    delete_on_close | no_follow, 0)
+    except OSError as exc:
+        if exc.winerror == _BUSY:
+            raise _Busy("busy") from None
+        raise
+    try:
+        yield
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def _drop_half(root: Path, name: str, commit: str) -> None:
+    """Delete what a cut-off ``make_copy`` left, unless it holds what ``make_copy`` never writes there."""
+    folder = root / name
+    _plain(folder)
+    inside = set(os.listdir(folder))
+    if inside - {_APP, _LIST} or (_LIST in inside and not stat.S_ISREG(os.lstat(folder / _LIST).st_mode)):
+        raise _No("extra_file")
+    if _APP in inside and any(_private(file) for file in _files(folder / _APP)):
+        raise _No("extra_file")
+    # Renamed first, which Windows refuses while a file in it is open: it then stays whole.
+    gone = root / f".half-{commit}-{secrets.token_hex(4)}"
+    os.rename(folder, gone)
+    shutil.rmtree(gone)
 
 
 def _delete(root: Path, name: str, commit: str, allowed: frozenset[str]) -> None:

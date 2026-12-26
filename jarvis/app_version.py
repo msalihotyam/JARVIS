@@ -3,6 +3,7 @@
 read_commit reads the git files itself (no process): .git as a folder or a worktree pointer file, HEAD on
 a branch or detached, a loose ref before packed-refs. Only the exact form git writes is accepted; anything
 else is Refused, never guessed. It names the commit only: uncommitted changes in the files are not seen.
+A copy made by app_store has no .git: there <commit>/manifest.json beside the code folder names the commit.
 record / read_running keep one closed schema-1 record, <realpath(root)>/build/app/running.json. It is not
 in build/run: run_registry.read_all refuses that whole folder on a foreign file. A record left by another
 process never answers for the one asked about (pid AND creation time, as in run_registry).
@@ -27,6 +28,7 @@ SCHEMA = 1
 KEYS = frozenset(("schema", "commit", "pid", "create_time", "root"))
 CAP = 4096  # bytes read at most of the record, a pointer file, HEAD or a loose ref
 PACKED_CAP = 4 * 1024 * 1024  # bytes read at most of packed-refs
+LIST_CAP = 16 * 1024 * 1024  # bytes read at most of a stored copy's list, as in app_store
 
 _SHA = re.compile(r"(?!0{40})[0-9a-f]{40}")  # the all-zero id means "no commit" in git
 _PART = rb"(?![^/\n]*\.lock[/\n])[A-Za-z0-9_+@#=-]+(?:\.[A-Za-z0-9_+@#=-]+)*"  # no "..", no edge dot
@@ -138,7 +140,7 @@ def _read_commit(checkout):
     if not os.path.isdir(git):  # a linked worktree: "gitdir: <folder>"
         raw = _read(git, CAP)
         if type(raw) is not bytes:
-            return raw or Refused("no .git")
+            return raw or _stored(real)
         git = _follow(raw, b"gitdir: ", real)
         if git is None:
             return Refused("gitdir")
@@ -165,6 +167,24 @@ def _read_commit(checkout):
     if type(found) is Commit and _read(os.path.join(git, "HEAD"), CAP) != head:  # another branch meanwhile
         return Refused("HEAD changed")
     return found
+
+
+def _stored(real):
+    """The commit of a finished app_store copy, <commit>/app; an unfinished one has another folder name."""
+    copy, name = os.path.split(real)
+    sha = os.path.basename(copy)
+    if name != "app" or not _is_sha(sha):
+        return Refused("no .git")
+    raw = _read(os.path.join(copy, "manifest.json"), LIST_CAP)
+    if type(raw) is not bytes:
+        return raw or Refused("no copy list")
+    try:
+        body = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
+    except (ValueError, RecursionError):
+        return Refused("copy list")
+    if type(body) is not dict or type(body.get("schema")) is not int or body["schema"] != 1:
+        return Refused("copy list")
+    return Commit(sha) if body.get("commit") == sha else Refused("copy list")
 
 
 def _read_ref(common, name):

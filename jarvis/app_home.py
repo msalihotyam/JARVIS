@@ -7,7 +7,7 @@ written into a copy would be lost with it. No environment variable is read, so a
 redirect the data folder. A reason never holds a path.
 Stdlib only, no network, no process; no public function raises (a typed Refused instead).
 Accepted limits of write(): a foreign program that ignores the lock can swap the marker just before it is taken
-back, or the copy folder for a junction; on FAT and exFAT a marker may not be recognised and then stays.
+back, or the copy folder for a junction; a drive without hard links (FAT, exFAT) gets no marker: a Refused.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import json
 import os
 import re
 import stat
-import uuid
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -263,19 +263,15 @@ def _take_back(path, made):
 
 def _create(path, data):
     """Write path whole or not at all -> the stat of the new file; an existing file is never replaced
-    (rename refuses it on Windows)."""
-    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    (link refuses it). Windows removes the tmp name with its handle, also when we die: one that stayed
+    in the copy would be a file that app_store.check_copy refuses for good."""
+    folder, name = os.path.split(path)
     try:
-        with open(tmp, "xb") as out:
+        with tempfile.NamedTemporaryFile("wb", dir=folder, prefix=f"{name}.", suffix=".tmp") as out:
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-            made = os.fstat(out.fileno())
-        os.rename(tmp, path)
-        return made
+            os.link(out.name, path)
+            return os.fstat(out.fileno())
     except OSError as exc:
-        try:
-            os.remove(tmp)
-        except OSError:  # the tmp file was never created
-            pass
         raise _Refuse(f"write: {type(exc).__name__}") from None

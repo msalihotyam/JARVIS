@@ -105,6 +105,36 @@ class PruneTests(StoreCase):
         for index in (3, 2):
             self.assertEqual(check_copy(self.base, self.commits[index]).commit, self.commits[index])
 
+    def test_two_leftovers_of_one_commit_are_named_once(self):
+        lone = self.commits[0]
+        for tail in ("00000000", "11111111"):  # two deletions of the same commit were cut off
+            shutil.copytree(self.base / lone, self.base / f".old-{lone}-{tail}")
+        for tail in ("22222222", "33333333"):  # and two leftovers that hold a file of somebody else
+            rest = self.base / f".old-{self.commits[1]}-{tail}"
+            shutil.copytree(self.base / self.commits[1], rest)
+            (rest / "app" / "mine.txt").write_text("x")
+        shutil.rmtree(self.base / lone)
+        self.assertEqual(self.prune(3, 2), Pruned((lone,), (self.commits[1],)))
+        self.assertEqual(self.listed(), [3, 2, 1])
+
+    def test_neg_copy_that_cannot_be_looked_up_is_not_called_removed(self):
+        lone = self.commits[0]
+        shutil.copytree(self.base / lone, self.base / f".old-{lone}-00000000")
+        with patch.object(app_store, "KEEP", 4), patch.object(app_store.os, "lstat", self.blind(lone)):
+            result = self.prune(3, 2)
+        self.assertEqual(result, Pruned((), (lone,)))
+        self.assertTrue((self.app(0) / "jarvis/a.py").is_file())
+
+    def blind(self, commit):
+        """An lstat that is refused for the live copy once its leftover is gone."""
+        real, rest = os.lstat, self.base / f".old-{commit}-00000000"
+
+        def look(path, *args, **kwargs):
+            if path == self.base / commit and not rest.exists():
+                raise PermissionError(13, "denied")
+            return real(path, *args, **kwargs)
+        return look
+
     def test_neg_folder_without_our_valid_manifest_is_never_deleted(self):
         good = json.loads(self.manifest(0).read_text("utf-8"))
         name = next(iter(good["files"]))
@@ -208,6 +238,133 @@ class PruneTests(StoreCase):
                 self.assertEqual(self.prune(3, 2), Pruned((self.commits[0],), ()))
                 self.assertEqual(sorted(os.listdir(self.base)), sorted(self.commits[1:]))
 
+    def half(self, index=0, whole=True):
+        """What a make_copy that was cut off leaves: the files, and the list only when all of them were written."""
+        folder = self.base / f".half-{self.commits[index]}-00000000"
+        shutil.copytree(self.base / self.commits[index], folder)
+        if not whole:
+            (folder / "manifest.json").unlink()
+        return folder
+
+    def test_rest_of_a_cut_off_copy_goes_and_is_no_removed_copy(self):
+        for index, whole in ((3, True), (0, False)):
+            self.half(index, whole)
+        (self.base / f".half-{ABSENT}-00000000").mkdir()  # cut off before the first file
+        self.assertEqual(self.prune(3, 2), Pruned((self.commits[0],), ()))
+        self.assertEqual(sorted(os.listdir(self.base)), sorted(self.commits[1:]))
+
+    def test_neg_rest_of_a_cut_off_copy_with_a_foreign_file_stays_and_is_reported(self):
+        for number, place in enumerate(("beside.txt", "app/data/user.db", "app/.env", "app/sub/.env.local")):
+            with self.subTest(place):
+                self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"
+                shutil.copytree(self.template, self.base)
+                foreign = self.half(3) / place
+                foreign.parent.mkdir(exist_ok=True)
+                foreign.write_bytes(b"operator")
+                self.assertEqual(self.prune(3, 2), Pruned((self.commits[0],), (self.commits[3],)))
+                self.assertEqual(foreign.read_bytes(), b"operator")
+                self.assertTrue((foreign.parents[place.count("/")] / "app/jarvis/a.py").is_file())
+
+    def test_neg_folder_with_almost_the_name_of_a_cut_off_copy_stays(self):
+        one = self.commits[0]
+        names = [f".half-{one}", f".half-{one}-0000000", f".half-{one}-00000000x", f"x.half-{one}-00000000",
+                 f".half-{one[:-1]}-00000000", f"-half-{one}-00000000"]
+        for name in names:
+            (self.base / name).mkdir()
+        self.assertEqual(self.prune(3, 2), Pruned((one,), ()))
+        self.assertEqual(sorted(os.listdir(self.base)), sorted([*self.commits[1:], *names]))
+
+    def test_neg_copy_that_is_being_made_stays_whole_and_goes_when_its_maker_is_gone(self):
+        half = self.half(3)
+        with open(half / "app/jarvis/a.py", "rb"):
+            self.assertEqual(self.prune(3, 2), Pruned((self.commits[0],), (self.commits[3],)))
+            self.assertEqual({path.relative_to(half) for path in half.rglob("*")},
+                             {path.relative_to(self.app(3).parent) for path in self.app(3).parent.rglob("*")})
+        self.assertEqual(self.prune(3, 2), Pruned((), ()))
+        self.assertFalse(half.exists())
+
+    def test_neg_prune_never_removes_a_copy_in_the_making(self):
+        """The maker stands between two file operations, with no file open: only its lock tells."""
+        seen, real, sha = [], app_store.export_commit, app_store._sha256
+        shutil.rmtree(self.base / self.commits[0])
+
+        def prune_now():
+            half = [path for path in self.base.glob(".half-*") if path.is_dir()]
+            whole = [sorted(path.rglob("*")) for path in half]
+            seen.append((len(half), self.prune(3, 2), [sorted(path.rglob("*")) for path in half] == whole))
+
+        def export(repo, one, dest):
+            prune_now()  # the folder is there and still empty
+            real(repo, one, dest)
+            prune_now()
+
+        def read(path):
+            prune_now()
+            return sha(path)
+        with patch.object(app_store, "export_commit", export), patch.object(app_store, "_sha256", read):
+            made = make_copy(self.repo, self.commits[0], self.base)
+        self.assertGreater(len(seen), 3)
+        self.assertEqual(set(map(repr, seen)), {repr((1, Pruned((), ()), True))})
+        self.assertEqual(made, check_copy(self.base, self.commits[0]))
+        self.assertEqual(sorted(os.listdir(self.base)), sorted(self.commits))
+
+    def test_neg_copy_that_ends_before_prune_has_its_lock_is_left_alone(self):
+        half, real = self.half(0), app_store._at_work
+        shutil.rmtree(self.base / self.commits[0])
+
+        def maker_ends_first(path):
+            os.rename(half, self.base / self.commits[0])
+            return real(path)
+        with patch.object(app_store, "_at_work", maker_ends_first), patch.object(app_store, "KEEP", 4):
+            self.assertEqual(self.prune(3, 2), Pruned((), ()))
+        self.assertEqual(self.listed(), [3, 2, 1, 0])
+
+    def test_neg_rest_whose_lock_cannot_be_opened_stays_and_is_reported(self):
+        half = self.half(3)
+        lock = self.base / f"{half.name}.lock"
+        lock.mkdir()
+        self.assertEqual(self.prune(3, 2), Pruned((self.commits[0],), (self.commits[3],)))
+        self.assertTrue((half / "app/jarvis/a.py").is_file())
+        lock.rmdir()
+        self.assertEqual(self.prune(3, 2), Pruned((), ()))
+        self.assertEqual(sorted(os.listdir(self.base)), sorted(self.commits[1:]))
+
+    def test_neg_rest_with_a_folder_in_place_of_its_list_stays(self):
+        half = self.half(3, whole=False)
+        (half / "manifest.json").mkdir()
+        (half / "manifest.json/mine.txt").write_bytes(b"operator")
+        self.assertEqual(self.prune(3, 2).stuck, (self.commits[3],))
+        self.assertEqual((half / "manifest.json/mine.txt").read_bytes(), b"operator")
+
+    def test_neg_copy_that_ends_while_its_folder_goes_is_never_listed(self):
+        half, real = self.half(0), shutil.rmtree
+        shutil.rmtree(self.base / self.commits[0])
+        def maker_ends(folder):
+            with self.assertRaises(OSError):  # the last step of make_copy
+                os.rename(half, self.base / self.commits[0])
+            real(folder)
+        with patch.object(app_store.shutil, "rmtree", maker_ends):
+            self.assertEqual(self.prune(3, 2), Pruned((), ()))
+        self.assertEqual(self.listed(), [3, 2, 1])
+
+    def test_two_leftovers_of_one_copy_are_reported_once(self):
+        shutil.rmtree(self.base / self.commits[0])
+        for tail in "01":
+            shutil.copytree(self.template / self.commits[0], self.base / f".old-{self.commits[0]}-{tail * 8}")
+            (self.base / f".old-{ABSENT}-{tail * 8}").mkdir()
+            (self.base / f".old-{ABSENT}-{tail * 8}" / "x").write_bytes(b"x")
+        self.assertEqual(self.prune(3, 2), Pruned((self.commits[0],), (ABSENT,)))
+
+    def test_neg_copy_that_cannot_be_looked_at_is_not_reported_removed(self):
+        (self.base / f".old-{self.commits[3]}-00000000").mkdir()
+        real = os.lstat
+        def denied(path, **kw):
+            if Path(path) == self.base / self.commits[3] and not list(self.base.glob(".old-*")):
+                raise PermissionError
+            return real(path, **kw)
+        with patch.object(app_store.os, "lstat", denied), patch.object(app_store, "KEEP", 4):
+            self.assertEqual(self.prune(3, 2), Pruned((), (self.commits[3],)))
+
     def test_neg_cut_off_deletion_rounds_never_share_a_base(self):
         """FLAKERMTREE3: no round of the test above copies to a name that was used before."""
         used = [self.base]
@@ -268,6 +425,18 @@ class LinkTests(StoreCase):
         self.assertIn(ABSENT, self.prune(3, 2).stuck)
         self.assertTrue(outside.is_dir())
         self.assertTrue(os.path.lexists(self.base / f".old-{ABSENT}-00000000"))
+
+    def test_neg_linked_rest_of_a_cut_off_copy_is_not_followed(self):
+        outside = self.tmp / "outside"
+        shutil.copytree(self.base / self.commits[3], outside)
+        link = self.base / f".half-{ABSENT}-00000000"
+        self.junction(link, outside)
+        inner = self.base / f".half-{self.commits[3]}-00000000"
+        inner.mkdir()
+        self.junction(inner / "app", outside / "app")
+        self.assertEqual(self.prune(3, 2).stuck, tuple(sorted((ABSENT, self.commits[3]))))
+        self.assertTrue((outside / "app/jarvis/a.py").is_file())
+        self.assertTrue(os.path.lexists(link))
 
     def test_neg_base_must_be_an_existing_plain_real_folder(self):
         self.junction(self.tmp / "link", self.base)
@@ -352,7 +521,7 @@ class MakeTests(StoreCase):
             with patch.object(owner, step, during(step)):
                 self.refused("copy_failed", make_copy(self.repo, self.commits[0], base))
             self.assertEqual(os.listdir(base), [], step)  # its own unfinished folder is gone
-        self.assertEqual(seen, [(step, (), 1) for step in ("export_commit", "_sha256", "dump", "rename")])
+        self.assertEqual(seen, [(step, (), 2) for step in ("export_commit", "_sha256", "dump", "rename")])  # with its lock
         # A killed process cleans nothing up: the leftover is not listed and does not block the next call.
         with patch.object(app_store.os, "rename", side_effect=OSError), patch.object(app_store.shutil, "rmtree"):
             make_copy(self.repo, self.commits[0], base)
