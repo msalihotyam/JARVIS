@@ -6,8 +6,9 @@ original and the result, each loaded anew from its bytes. Only a MATCH gives byt
 "checked"; what differs, or could not be compared, gives no bytes. Never raises; no file, network, clock or log, and
 no reason carries document text. The library is imported only after the gate has let the bytes through.
 
-Reasons: those of office_zip.check for data; library_missing; load_failed; those of docx_edit.apply_steps;
-result:<reason of office_zip.check> for the bytes just written; not_editable:lost (the library left out a part of the
+Reasons: those of office_zip.check for data; duplicate (one list of links gives two links the same Id, and the library
+would keep one of them without a word); library_missing; load_failed; those of docx_edit.apply_steps; result:<one of
+the reasons for data> for the bytes just written; not_editable:lost (the library left out a part or a link of the
 file); those of docx_verify.compare_docs (not checked); check_failed (the result is not the original with the steps);
 edit_failed (anything unexpected).
 """
@@ -46,6 +47,9 @@ def _derive(data: object, steps: object) -> Derived | Refused:
     gate = office_zip.check(data, _NAME)
     if isinstance(gate, office_zip.Refused):
         return Refused(gate.reason)
+    parts, links = _contents(data)
+    if len(set(links)) != len(links):
+        return Refused("duplicate")
     try:
         import docx
     except ImportError:
@@ -63,7 +67,11 @@ def _derive(data: object, steps: object) -> Derived | Refused:
     gate = office_zip.check(out, _NAME)
     if isinstance(gate, office_zip.Refused):
         return Refused(f"result:{gate.reason}")
-    if _parts(data) - _parts(out):  # the library never loads a part no link leads to, so compare_docs cannot miss it
+    out_parts, out_links = _contents(out)
+    if len(set(out_links)) != len(out_links):
+        return Refused("result:duplicate")
+    # The library never loads a part no link leads to, nor the links of a part that is not there: compare_docs sees neither
+    if parts - out_parts or set(links) - set(out_links):
         return Refused("not_editable:lost")
     verdict = docx_verify.compare_docs(docx.Document(io.BytesIO(data)), steps, docx.Document(io.BytesIO(out)))
     if isinstance(verdict, docx_verify.Refused):
@@ -73,8 +81,18 @@ def _derive(data: object, steps: object) -> Derived | Refused:
     return Derived(out, CHECKED)
 
 
-def _parts(raw: bytes) -> set[str]:
-    """The names of the parts in the file, without the lists of links, which a writer makes anew."""
+def _contents(raw: bytes) -> tuple[set[str], list[tuple[str, str]]]:
+    """The names of the parts in a file the gate let through, and each link as (its list, its Id).
+
+    A list of links is no part here: a writer makes them anew and leaves out an empty one.
+    """
+    parts: set[str] = set()
+    links: list[tuple[str, str]] = []
     with zipfile.ZipFile(io.BytesIO(raw)) as box:
-        names = box.namelist()
-    return {name for name in names if not name.endswith(".rels")}
+        for name in box.namelist():
+            if name.casefold().endswith(".rels"):
+                left = [office_zip.MAX_ELEMENTS, office_zip.MAX_RELATIONSHIPS]
+                links += [(name, row["Id"]) for _, row in office_zip._rows(box.read(name), "Relationships", left)]
+            else:
+                parts.add(name)
+    return parts, links

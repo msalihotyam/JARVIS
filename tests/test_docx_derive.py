@@ -160,6 +160,67 @@ class RefusalTests(unittest.TestCase):
     def test_lost_part_refused(self):
         self.refused("not_editable:lost", source(par("old"), extra=[member("word/orphan.xml")]), [replace()])
 
+    def test_lost_list_of_links_refused(self):
+        class Drops(FakeDocument):
+            """Leaves out the links of a part that is not in the file, as the library does."""
+
+            def save(self, stream):
+                self.files = {name: blob for name, blob in self.files.items() if "ghost" not in name}
+                super().save(stream)
+
+        for name in ("word/_rels/ghost.xml.rels", "_rels/ghost.xml.rels", "word/_rels/ghost.xml.RELS"):
+            for count in (1, 3):
+                rows = [rel("image", "media/image1.png", ident=f"rId{i}") for i in range(count)]
+                with self.subTest(name, count=count):
+                    given = source(par("old"), extra=[member(name, rels(*rows))])
+                    self.assertEqual(office_zip.check(given, "a.docx"), "docx")
+                    self.refused("not_editable:lost", given, [replace()], Drops)
+
+    def test_lost_row_of_a_kept_list_refused(self):
+        ghost = "word/_rels/ghost.xml.rels"
+        first, second = rel("image", "media/image1.png"), rel("image", "media/image1.png", ident="rId2")
+        given = source(par("old"), extra=[member(ghost, rels(first, second))])
+        renamed = rel("image", "media/image1.png", ident="rid2")
+        for what, left in {"all": rels(), "one": rels(first), "renamed": rels(first, renamed)}.items():
+            class Thins(FakeDocument):
+                kept = left
+
+                def save(self, stream):
+                    self.files[ghost] = self.kept
+                    super().save(stream)
+
+            with self.subTest(what):
+                self.refused("not_editable:lost", given, [replace()], Thins)
+
+    def test_repeated_id_refused_before_the_library_opens_the_file(self):
+        image = rel("image", "media/image1.png")
+        repeats = {
+            "same row twice": [image, image],
+            "other target": [image, rel("image", "styles.xml")],
+            "other type": [image, rel("styles", "media/image1.png")],
+            "not side by side": [image, rel("image", "styles.xml", ident="rId2"), image],
+            "written as a reference": [image, rel("image", "styles.xml", ident="rId&#49;")],
+        }
+        document = mock.Mock(side_effect=AssertionError("opened"))
+        for what, rows in repeats.items():
+            for name in ("word/_rels/styles.xml.rels", "word/_rels/ghost.xml.rels", "word/_rels/styles.xml.RELS"):
+                with self.subTest(what, name=name):
+                    given = source(par("old"), extra=[member(name, rels(*rows))])
+                    self.assertEqual(office_zip.check(given, "a.docx"), "docx")  # the gate lets a repeated Id through
+                    self.refused("duplicate", given, [replace()], document)
+        with mock.patch.dict(sys.modules, {"docx": None}):
+            self.assertEqual(derive_docx(given, [replace()]), Refused("duplicate"))  # not even imported
+        document.assert_not_called()
+
+    def test_repeated_id_in_the_result_refused(self):
+        class Doubles(FakeDocument):
+            def save(self, stream):
+                row = rel("image", "media/image1.png", ident="rId2")
+                self.files["word/_rels/document.xml.rels"] = rels(rel("styles", "styles.xml"), row, row)
+                super().save(stream)
+
+        self.refused("result:duplicate", document=Doubles)
+
     def test_failed_check_returns_no_bytes(self):
         class Meddles(FakeDocument):
             def save(self, stream):
@@ -233,6 +294,12 @@ class EditTests(unittest.TestCase):
             made = derive_docx(source(*lines, par("old"), par("A")), [replace(), delete()])
         self.assertIsInstance(made, Derived)
         self.assertEqual((len(texts(made.data)), texts(made.data)[-1]), (401, "new"))
+
+    def test_ids_that_differ_or_stand_in_two_lists_are_not_repeated(self):
+        rows = [rel("image", "media/image1.png", ident=one) for one in ("rId1", "rid1", "rId1 ", "rId01")]
+        given = source(par("old"), extra=[member("word/_rels/styles.xml.rels", rels(*rows))])
+        with library():
+            self.assertIsInstance(derive_docx(given, [replace()]), Derived)
 
     def test_a_list_of_links_is_no_lost_part(self):
         class Tidy(FakeDocument):

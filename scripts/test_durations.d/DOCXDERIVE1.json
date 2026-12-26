@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_docx_derive.EditTests": 0.12, "tests.test_docx_derive.RealLibraryTests": 0.01, "tests.test_docx_derive.RefusalTests": 0.05}}
+{"version": 1, "classes": {"tests.test_docx_derive.EditTests": 0.11, "tests.test_docx_derive.RealLibraryTests": 0.01, "tests.test_docx_derive.RefusalTests": 0.06}}
