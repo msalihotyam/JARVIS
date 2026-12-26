@@ -18,6 +18,8 @@ Column {
     property bool large: false                          // BLOCKVIEW1: the same live table or chart with larger type, in the large view
     property real largeHeight: 0                        // the most a large block may take; a longer table scrolls inside it
     property Item scroller: null                        // the large table, moved by wheel and keys
+    property real grain: 1                              // BLOCKPNG1: canvas pixels per unit, so a picture of a chart stays sharp
+    property bool painted: false                        // its canvas has drawn once
     signal openAsked(int blockIndex, Item from, Item back)
     signal menuAsked(int blockIndex, Item from, real x, real y)
     activeFocusOnTab: large
@@ -920,7 +922,7 @@ Column {
                     }
                 }
             }
-            Canvas {
+            Item {                                      // the plot's place; the paper below draws it
                 id: plot
                 objectName: "chartPlot"
                 x: yAxis.x + yAxis.width + root.tk.space_8
@@ -929,6 +931,16 @@ Column {
                 width: Math.max(1, chart.width - x - root.tk.space_16)
                 height: root.large ? Math.max(root.tk.size_control_min, root.largeHeight - y - root.tk.space_6 - axis.height - root.tk.space_14)
                     : root.tk.size_col_part
+            }
+            Canvas {
+                id: paper
+                x: plot.x
+                y: plot.y
+                width: plot.width * root.grain
+                height: plot.height * root.grain
+                scale: 1 / root.grain
+                transformOrigin: Item.TopLeft
+                onPainted: root.painted = true
                 onWidthChanged: requestPaint()
                 onHeightChanged: requestPaint()
                 function yOf(v) { return chart.yAt(v / chart.grid[2]) }
@@ -955,11 +967,12 @@ Column {
                 onPaint: {
                     var ctx = getContext("2d"), count = chart.series.length, line = chart.block.type === "line"
                     ctx.reset()
+                    ctx.scale(root.grain, root.grain)
                     if (chart.labels.length < 1)
                         return
                     ctx.fillStyle = (root.tk.color_grid || root.tk.color_text3)
                     for (var g = 0; g <= chart.steps(chart.grid); g++)
-                        for (var gx = 0; gx < width; gx += chart.dash[0] + chart.dash[1])
+                        for (var gx = 0; gx < plot.width; gx += chart.dash[0] + chart.dash[1])
                             ctx.fillRect(gx, Math.round(chart.yAt(chart.grid[0] + g)), chart.dash[0], 1)
                     var bw = chart.slot / (count + 1), base = yOf(0)
                     for (var s = 0; s < count; s++) {
@@ -979,13 +992,13 @@ Column {
                         if (s === 0 && pts.length > 1) {        // area under the first series: tone fading into the surface
                             ctx.save()
                             ctx.globalAlpha = chart.areaAlpha
-                            var fade = ctx.createLinearGradient(0, 0, 0, height)
+                            var fade = ctx.createLinearGradient(0, 0, 0, plot.height)
                             fade.addColorStop(0, tone)
                             fade.addColorStop(1, root.tk.color_surface1)
                             ctx.fillStyle = fade
                             trace(ctx, pts, c)
-                            ctx.lineTo(pts[pts.length - 1][0], height)
-                            ctx.lineTo(pts[0][0], height)
+                            ctx.lineTo(pts[pts.length - 1][0], plot.height)
+                            ctx.lineTo(pts[0][0], plot.height)
                             ctx.closePath()
                             ctx.fill()
                             ctx.restore()

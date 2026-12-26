@@ -782,12 +782,14 @@ Window {
             id: blockView
             parent: readingSlot
             onExportAsked: (entryId, blockIndex) => win.openExport(entryId, blockIndex)
+            onPictureAsked: (entryId, blockIndex, kind) => win.openPicture(entryId, blockIndex, kind)
             onMenuAsked: (entryId, blockIndex, from, x, y) => win.openBlockMenu(entryId, blockIndex, from, x, y)
         }
         BlockMenu {
             id: blockMenu
             parent: panel
             onExportAsked: (entryId, blockIndex) => win.openExport(entryId, blockIndex)
+            onPictureAsked: (entryId, blockIndex, kind) => win.openPicture(entryId, blockIndex, kind)
         }
     }
 
@@ -807,6 +809,7 @@ Window {
     onShellStateChanged: if (shellState === "ring") {
         blockMenu.close()
         blockView.close()
+        face.pictureDrop()                          // a hidden window draws nothing, so its picture would never come
     }
     Connections {                                   // later: a moved row leaves the list and comes back at once
         target: face.rows
@@ -818,8 +821,11 @@ Window {
 
     // FACEEXPORT1: a JARVIS turn asks for the one save dialog; it is created at load and opened only here
     function openExport(entryId, blockIndex) {
-        if (face.exportAvailable !== true)
+        if (face.exportAvailable !== true || face.pictureBusy === true)
             return
+        if (exportDialog.picture !== "")
+            exportDialog.selectedFile = ""          // not the picture's name again
+        exportDialog.picture = ""
         exportDialog.entryId = entryId
         exportDialog.blockIndex = blockIndex
         exportDialog.nameFilters = blockIndex < 0 ? ["Markdown (*.md)"] : ["Excel (*.xlsx)", "CSV (*.csv)"]
@@ -827,17 +833,92 @@ Window {
         exportDialog.defaultSuffix = blockIndex < 0 ? "md" : "xlsx"
         exportDialog.open()
     }
+    // BLOCKPNG1: the block is drawn once more out of sight, Python turns it into bytes, then the same dialog asks where
+    property var drawing: ({})                      // what pictureStart gave: the block and the canvas grain
+    readonly property int pictureFrames: 300
+    function openPicture(entryId, blockIndex, kind) {
+        if (exportDialog.visible)
+            return
+        const found = face.pictureStart(entryId, blockIndex, kind)   // {} while another picture is made
+        if (found.block !== undefined)
+            drawing = found
+    }
+    Connections {
+        target: face
+        function onPictureChanged() { if (face.pictureBusy !== true) win.drawing = ({}) }
+        function onPictureFailed(sentence) { win.notice = sentence }
+        function onPictureReady(name, kind) {
+            win.drawing = ({})
+            exportDialog.picture = kind
+            exportDialog.blockIndex = -1
+            exportDialog.nameFilters = kind === "png" ? ["PNG (*.png)"] : ["JPEG (*.jpg *.jpeg)"]
+            exportDialog.selectedNameFilter.index = 0
+            exportDialog.defaultSuffix = kind
+            exportDialog.selectedFile = exportDialog.currentFolder + "/" + encodeURIComponent(name)
+            exportDialog.open()
+        }
+    }
+    Item {                                          // no size and no input: nothing of it is seen, hovered or focused
+        clip: true
+        enabled: false
+        Loader {
+            id: easel
+            asynchronous: true                      // a long table is built between frames
+            active: win.drawing.block !== undefined
+            onStatusChanged: if (status === Loader.Error) face.pictureGrab(null, 1)
+            sourceComponent: Rectangle {
+                id: sheet
+                width: copy.width + 2 * win.t.space_16
+                height: copy.height + 2 * win.t.space_16
+                color: win.t.color_canvas
+                Blocks {
+                    id: copy
+                    x: win.t.space_16
+                    y: win.t.space_16
+                    large: true
+                    hitMin: win.t.size_control_min
+                    grain: win.drawing.grain || 1
+                    blocks: win.drawing.block === undefined ? [] : [win.drawing.block]
+                    Component.onCompleted: {        // read once: a resized window does not change a picture being made
+                        width = blockView.roomWidth
+                        largeHeight = blocks[0].t === "table" ? Number.MAX_VALUE : blockView.pictureHeight
+                    }
+                }
+                FrameAnimation {                    // two frames at the final size: the rows and the canvas are drawn
+                    property int still: 0
+                    property int seen: 0
+                    running: easel.status === Loader.Ready
+                    onTriggered: {
+                        if (copy.scroller !== null && copy.scroller.contentWidth > copy.width) {
+                            copy.width = copy.scroller.contentWidth
+                            still = 0
+                        } else if (copy.scroller !== null || copy.painted) {
+                            still += 1
+                        }
+                        seen += 1
+                        if (still === 2 || seen > win.pictureFrames) {      // a chart that never paints ends the job
+                            stop()
+                            face.pictureGrab(still === 2 ? sheet : null, sheet.Screen.devicePixelRatio)
+                        }
+                    }
+                }
+            }
+        }
+    }
     FileDialog {                                    // overwriting is confirmed by the dialog itself
         id: exportDialog
         objectName: "exportDialog"
         property string entryId
         property int blockIndex: -1
+        property string picture: ""                 // "png" or "jpg" while it asks for a picture
         fileMode: FileDialog.SaveFile
         options: FileDialog.DontResolveSymlinks
         nameFilters: ["Markdown (*.md)"]
         defaultSuffix: "md"
         selectedNameFilter.onIndexChanged: if (blockIndex >= 0) defaultSuffix = selectedNameFilter.index === 1 ? "csv" : "xlsx"
-        onAccepted: win.notice = face.exportSave(entryId, blockIndex, selectedFile.toString())
+        onAccepted: win.notice = picture !== "" ? face.pictureSave(selectedFile.toString())
+                                                : face.exportSave(entryId, blockIndex, selectedFile.toString())
+        onRejected: face.pictureDrop()
     }
     FileDialog {                                    // FILEATT1: Python reads and checks the picked file
         id: attachFileDialog

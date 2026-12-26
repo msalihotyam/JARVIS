@@ -16,7 +16,13 @@ Popup {
     property real centre: 0                             // over the pressed block; read once, so nothing moves it later
     property bool copied: false
     readonly property bool canExport: block.t === "table" && face.exportAvailable === true
+    readonly property bool canPicture: (block.t === "table" || block.t === "chart") && face.exportAvailable === true
+    readonly property real roomWidth: width - 2 * gap    // what a block has here; its picture is drawn at this width
+    readonly property real roomHeight: parent.height - 3 * gap - body.y
+    // the same under one line of buttons, for a picture: a closed view has not laid its buttons out
+    readonly property real pictureHeight: parent.height - 3 * gap - 2 * t.space_6 - t.size_control_min
     signal exportAsked(string entryId, int blockIndex)
+    signal pictureAsked(string entryId, int blockIndex, string kind)
     signal menuAsked(string entryId, int blockIndex, Item from, real x, real y)
 
     function show(entry, index, from, focused) {
@@ -74,7 +80,7 @@ Popup {
         Text {
             id: title
             x: view.gap
-            height: bar.height
+            height: closeButton.height
             y: bar.y
             verticalAlignment: Text.AlignVCenter
             text: view.block.t === "chart" ? qsTr("Grafik") : qsTr("Tablo")
@@ -82,12 +88,14 @@ Popup {
             color: view.t.color_text2
             font.pixelSize: view.t.type_pane_title_size
         }
-        Row {
+        Flow {                                          // a second line when the words do not fit beside the title
             id: bar
             y: view.t.space_6
-            anchors.right: parent.right
-            anchors.rightMargin: view.t.space_6
+            anchors.right: closeButton.left
+            width: Math.min(copyButton.width + (view.canExport ? exportButton.width : 0) + (view.canPicture ? pngButton.width + jpgButton.width : 0),
+                            closeButton.x - title.x - title.implicitWidth - view.t.space_12)
             ViewButton {
+                id: copyButton
                 objectName: "blockViewCopy"
                 text: view.copied ? qsTr("Kopyalandı") : qsTr("Kopyala")
                 onClicked: view.copied = face.copyTable(view.entryId, view.blockIndex)
@@ -95,26 +103,45 @@ Popup {
                 onActiveFocusChanged: if (!activeFocus) view.copied = false
             }
             ViewButton {
+                id: exportButton
                 objectName: "blockViewExport"
                 visible: view.canExport
                 text: qsTr("Excel olarak indir")
                 onClicked: view.exportAsked(view.entryId, view.blockIndex)
             }
             ViewButton {
-                objectName: "blockViewClose"
-                icon.name: "close"
-                text: qsTr("Kapat")
-                onClicked: view.close()
+                id: pngButton
+                objectName: "blockViewPng"
+                visible: view.canPicture
+                text: qsTr("PNG olarak indir")
+                onClicked: view.pictureAsked(view.entryId, view.blockIndex, "png")
             }
+            ViewButton {
+                id: jpgButton
+                objectName: "blockViewJpg"
+                visible: view.canPicture
+                text: qsTr("JPG olarak indir")
+                onClicked: view.pictureAsked(view.entryId, view.blockIndex, "jpg")
+            }
+        }
+        ViewButton {
+            id: closeButton
+            objectName: "blockViewClose"
+            y: bar.y
+            anchors.right: parent.right
+            anchors.rightMargin: view.t.space_6
+            icon.name: "close"
+            text: qsTr("Kapat")
+            onClicked: view.close()
         }
         Blocks {
             id: body
             objectName: "blockViewBody"
             x: view.gap
             y: bar.y + bar.height + view.t.space_6
-            width: parent.width - 2 * view.gap
+            width: view.roomWidth
             large: true
-            largeHeight: view.parent.height - 2 * view.gap - y - view.gap
+            largeHeight: view.roomHeight
             hitMin: view.t.size_control_min
             entryId: view.entryId
             blocks: view.block.t === undefined ? [] : [view.block]

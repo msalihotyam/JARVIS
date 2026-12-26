@@ -6,6 +6,7 @@ used: what a copy would put on the clipboard is read from ``FaceView.copyRequest
 
 import os
 import re
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,8 +15,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
 from PySide6.QtCore import (Q_ARG, QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, Qt,
-                            qInstallMessageHandler)
-from PySide6.QtGui import QGuiApplication, QWheelEvent
+                            QUrl, qInstallMessageHandler)
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QWheelEvent
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtTest import QTest
 
@@ -692,6 +693,243 @@ class KeyWalkOtherTests(WindowCase):
         self.settle()
         QTest.qWait(60)
         self.assertEqual(self.at(far), where)
+
+
+class PictureCase(WindowCase):
+    """BLOCKPNG1: "PNG olarak indir" and "JPG olarak indir", from the click to the file in a temp folder."""
+
+    ENTRIES = ("blockMenuPng", "blockMenuJpg", "blockViewPng", "blockViewJpg")
+
+    def setUp(self):
+        super().setUp()
+        self.face.setConnection("local", "")
+        self.face.setExporter(shell.export_file)
+        self.face.setPictureEncoder(shell.shot_attach._encode)
+        folder = tempfile.TemporaryDirectory(prefix="BLOCKPNG1-")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.ready, self.failed = [], []
+        self.face.pictureReady.connect(lambda name, kind: self.ready.append((name, kind)))
+        self.face.pictureFailed.connect(self.failed.append)
+        self.settle()
+
+    @property
+    def dialog(self):
+        return self.win.findChild(QObject, "exportDialog")
+
+    def names(self):
+        return [n for n in self.ENTRIES if self.shown(n)]
+
+    def shut(self, box):
+        self.key(Qt.Key_Escape)
+        self.until(lambda: not box.property("visible"))
+
+    def ask(self, index, kind):
+        QMetaObject.invokeMethod(self.win, "openPicture", Q_ARG("QVariant", "2"), Q_ARG("QVariant", index),
+                                 Q_ARG("QVariant", kind))
+
+    def excel(self):
+        QMetaObject.invokeMethod(self.win, "openExport", Q_ARG("QVariant", "2"), Q_ARG("QVariant", 1))
+
+    def wait_dialog(self):
+        self.assertTrue(wait_until(lambda: self.dialog.property("visible"), 30_000), f"no dialog: {self.failed}")
+
+    def answer(self, name):
+        """What the person's "Save" does; the dialog itself is not pressed."""
+        path = self.folder / name
+        self.dialog.setProperty("selectedFile", QUrl.fromLocalFile(str(path)))
+        QMetaObject.invokeMethod(self.dialog, "accepted")
+        QMetaObject.invokeMethod(self.dialog, "close")
+        self.until(lambda: not self.dialog.property("visible"))
+        self.until(self.focused)                                             # the offscreen dialog keeps it for a moment
+        return path
+
+    def focused(self):
+        self.win.requestActivate()
+        return QGuiApplication.focusWindow() is self.win and self.win.activeFocusItem() is not None
+
+    def saved(self, index, kind, name):
+        self.ask(index, kind)
+        self.wait_dialog()
+        path = self.answer(name)
+        self.assertEqual(self.win.property("notice"), "kaydedildi")
+        image = QImage(str(path))
+        self.assertFalse(image.isNull())
+        return path.read_bytes(), image
+
+    def edge_is_solid(self, image, spread=0):
+        """The margin holds the canvas colour of the window and nothing else."""
+        ground = QColor(TOKENS["color_canvas"])
+        margin = 2 * TOKENS["space_16"] - 4                                  # JPEG blocks may touch the last pixels
+        wide, high = image.width(), image.height()
+        points = [(x, y) for x in range(0, wide, 7) for y in (0, margin, high - 1 - margin, high - 1)]
+        points += [(x, y) for y in range(0, high, 7) for x in (0, margin, wide - 1 - margin, wide - 1)]
+        for x, y in points:
+            seen = image.pixelColor(x, y)
+            self.assertEqual(seen.alpha(), 255)
+            off = max(abs(a - b) for a, b in zip(seen.getRgb()[:3], ground.getRgb()[:3], strict=True))
+            self.assertLessEqual(off, spread, (x, y, seen.name()))
+
+
+class PictureTests(PictureCase):
+    def test_neg_the_nitro_window_shows_no_picture_entry(self):
+        for which in (0, 1):                                                 # the table, the chart
+            with self.subTest(which=which):
+                self.face.setConnection("local", "")
+                self.open_menu(which)
+                self.assertEqual(self.names(), ["blockMenuPng", "blockMenuJpg"])
+                tall = self.menu.property("height")
+                self.shut(self.menu)
+                self.open_view(which)
+                self.assertEqual(self.names(), ["blockViewPng", "blockViewJpg"])
+                self.shut(self.view)
+                self.face.setConnection("remote", "10.0.0.5")
+                self.open_menu(which)
+                self.assertEqual(self.names(), [])
+                self.assertLess(self.menu.property("height"), tall)
+                self.shut(self.menu)
+                self.open_view(which)
+                self.assertEqual(self.names(), [])
+                self.shut(self.view)
+                self.ask(1, "png")
+                self.assertFalse(self.face.property("pictureBusy"))
+
+    def test_the_connection_changes_under_an_open_menu_and_view(self):       # CK10: both setups reach one window object
+        for box, opener, entry in ((lambda: self.menu, self.open_menu, "blockMenuPng"),
+                                   (lambda: self.view, self.open_view, "blockViewJpg")):
+            with self.subTest(entry=entry):
+                opener()
+                self.assertTrue(self.shown(entry))
+                self.face.setConnection("remote", "10.0.0.5")
+                self.until(lambda: not self.shown(entry))
+                self.assertTrue(box().property("visible"))
+                self.face.setConnection("local", "")
+                self.until(lambda: self.shown(entry))
+                self.shut(box())
+
+    def test_every_entry_makes_its_own_picture_and_a_second_click_does_nothing(self):
+        for which, entry, wanted in ((0, "blockMenuPng", ("tablo.png", "png")), (1, "blockMenuJpg", ("Satış.jpg", "jpg")),
+                                     (1, "blockViewPng", ("Satış.png", "png")), (0, "blockViewJpg", ("tablo.jpg", "jpg"))):
+            with self.subTest(entry=entry):
+                self.ready.clear()
+                menu = entry.startswith("blockMenu")
+                (self.open_menu if menu else self.open_view)(which)
+                self.click(self.at(self.shown(entry)[0]))
+                self.assertTrue(self.face.property("pictureBusy"))
+                self.ask(3, "png")                                           # a second click while the first is made
+                self.wait_dialog()
+                self.ask(3, "png")                                           # and one while the dialog asks
+                QTest.qWait(60)
+                self.assertEqual(self.ready, [wanted])
+                self.assertTrue(self.dialog.property("selectedFile").toString(QUrl.FullyDecoded).endswith("/" + wanted[0]))
+                self.answer("a." + wanted[1])
+                self.assertEqual([f.name for f in self.folder.iterdir()], ["a." + wanted[1]])
+                (self.folder / ("a." + wanted[1])).unlink()
+                self.assertFalse(self.face.property("pictureBusy"))
+                if not menu:
+                    self.shut(self.view)
+
+    def test_a_picture_and_the_excel_export_do_not_mix(self):
+        self.ask(1, "png")
+        self.excel()                                                         # nothing: the one dialog is taken
+        self.assertFalse(self.dialog.property("visible"))
+        self.wait_dialog()
+        self.assertEqual(self.dialog.property("picture"), "png")
+        self.excel()
+        self.assertEqual(self.dialog.property("picture"), "png")
+        QMetaObject.invokeMethod(self.dialog, "reject")
+        self.until(lambda: not self.dialog.property("visible"))
+        self.assertFalse(self.face.property("pictureBusy"))                  # "Cancel" lets the job go
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.excel()
+        self.until(lambda: self.dialog.property("visible"))
+        self.assertEqual(self.dialog.property("picture"), "")
+        self.assertNotIn(".png", self.dialog.property("selectedFile").toString())
+        self.ask(3, "png")                                                   # the dialog asks for the table: no picture starts
+        self.assertFalse(self.face.property("pictureBusy"))
+        self.answer("t.csv")
+        self.assertIn("elma armut kiraz", (self.folder / "t.csv").read_text("utf-8-sig"))
+
+    def test_a_chart_that_never_paints_ends_the_job(self):
+        with mock.patch.object(type(self.face), "PICTURE_SCALE", -1):        # a canvas without a size never paints
+            self.ask(3, "png")
+            self.assertTrue(wait_until(lambda: self.failed, 30_000))
+        self.assertEqual(self.failed, ["Görsel hazırlanamadı"])
+        self.assertEqual(self.win.property("notice"), "Görsel hazırlanamadı")
+        self.assertFalse(self.face.property("pictureBusy"))
+        self.assertEqual(self.ready, [])
+
+    def test_the_ring_lets_the_picture_go(self):                             # a hidden window draws no frame
+        self.ask(3, "png")
+        self.assertTrue(self.face.property("pictureBusy"))
+        self.win.setProperty("shellState", "ring")
+        self.until(lambda: not self.face.property("pictureBusy"))
+        QTest.qWait(200)
+        self.assertEqual((self.ready, self.failed), ([], []))
+        self.assertFalse(self.dialog.property("visible"))
+
+    def test_too_large_a_picture_is_said_in_the_window(self):
+        with mock.patch.object(type(self.face), "PICTURE_SIDE", 100):
+            self.ask(1, "png")
+            self.assertTrue(wait_until(lambda: self.failed, 30_000))
+        self.assertEqual(self.win.property("notice"), "Görsel çok büyük, kaydedilmedi")
+        self.assertFalse(self.dialog.property("visible"))
+
+    def test_jpg_is_written_with_a_solid_background(self):
+        for index, name in ((1, "tablo.jpg"), (3, "grafik.jpeg")):
+            with self.subTest(name=name):
+                data, image = self.saved(index, "jpg", name)
+                self.assertEqual(data[:3], b"\xff\xd8\xff")
+                self.edge_is_solid(image, spread=3)
+
+    def test_no_menu_or_selection_is_in_the_picture(self):
+        clean = {index: self.saved(index, "png", f"{index}.png")[1] for index in (1, 3)}
+        for index, image in clean.items():
+            self.edge_is_solid(image)
+            self.assertEqual(image.width(), 2 * round(self.view.property("roomWidth") + 2 * TOKENS["space_16"]), index)
+        self.open_view(0)
+        cell = self.cell("elma armut", self.body_item())
+        QMetaObject.invokeMethod(cell, "selectAll")
+        self.assertTrue(cell.property("selectedText"))
+        QTest.mouseMove(self.win, self.at(cell))                             # hovered, selected, under an open view
+        self.assertEqual(self.saved(1, "png", "marked.png")[1], clean[1])
+        self.shut(self.view)
+        self.open_view(1)
+        body_ = self.body_item()
+        QTest.mouseMove(self.win, self.at(body_))
+        QTest.qWait(60)
+        second = body_.y() - 2 * TOKENS["space_6"] - TOKENS["size_control_min"]     # a second line of buttons takes height here
+        self.assertAlmostEqual(clean[3].height(), 2 * (body_.height() + second + 2 * TOKENS["space_16"]), delta=2)
+        self.assertEqual(self.saved(3, "png", "hovered.png")[1], clean[3])
+
+
+class PictureScrollTests(PictureCase):
+    """The table is wider and longer than the large view."""
+
+    ROWS, COLUMNS = 32, 9
+    TEXT = ("| " + " | ".join(f"Uzun başlık {i}" for i in range(COLUMNS)) + " |\n|" + " --- |" * COLUMNS + "\n"
+            + "\n".join("| " + " | ".join(f"uzunca değer {r}.{c}" for c in range(9)) + " |" for r in range(ROWS)))
+
+    def test_png_holds_every_row_of_a_scrolling_table(self):
+        self.click(self.at(self.cell(f"uzunca değer {self.ROWS - 2}.1"), -4))   # the chat stands at its end
+        self.until(lambda: self.view.property("opened"), "the large view did not open")
+        self.settle()
+        box = next(i for i in walk(self.body_item()) if i.objectName() == "tableBox")
+        self.assertGreater(box.property("contentHeight"), box.height())      # it scrolls both ways in the large view
+        self.assertGreater(box.property("contentWidth"), box.width())
+        whole = (box.property("contentWidth"), box.property("contentHeight") - TOKENS["size_control_min"])   # no bar below
+        self.shut(self.view)
+        data, image = self.saved(0, "png", "t.png")
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        margin = 2 * TOKENS["space_16"]
+        self.assertAlmostEqual(image.width(), 2 * whole[0] + 2 * margin, delta=4)
+        self.assertAlmostEqual(image.height(), 2 * whole[1] + 2 * margin, delta=4)
+        self.edge_is_solid(image)
+        for left in (margin, image.width() - margin - 160):                  # the first and the last column
+            bright = [any(image.pixelColor(x, y).lightness() > 120 for x in range(left, left + 160))
+                      for y in range(image.height())]
+            runs = sum(1 for before, now in zip(bright, bright[1:], strict=False) if now and not before)
+            self.assertGreaterEqual(runs, self.ROWS + 1, left)               # the head and every row have words
 
 
 class ContractTests(unittest.TestCase):

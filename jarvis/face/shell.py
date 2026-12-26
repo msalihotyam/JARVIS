@@ -271,6 +271,7 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     face = view.FaceView(service, clock, engine, shooter=shooter, wall=wall, first=first)
     engine.rootContext().setContextProperty("face", face)
     face.setExporter(export_file)                       # FACEEXPORT1: refused unless local or loopback
+    face.setPictureEncoder(shot_attach._encode)         # BLOCKPNG1: the screenshot's own in-memory encoder
     face.setFileAttacher(attach_file)                   # FILEATT1: off unless local or loopback with an uploader
     engine.load(QML)
     roots = engine.rootObjects()
@@ -476,9 +477,24 @@ def attach_file(path, client, root=ROOT, home=None):
         return "internal"
 
 
+_PICTURES = {".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff"}   # BLOCKPNG1: ending -> first bytes
+
+
+def _fits(name, data):
+    """BLOCKPNG1: a picture ending takes only its own picture bytes, .xlsx only other bytes, every other kind only text."""
+    ending = next((e for e in (*_PICTURES, ".xlsx") if name.lower().endswith(e)), "")
+    if not ending:
+        return type(data) is str
+    if type(data) is not bytes:
+        return False
+    if ending in _PICTURES:
+        return data.startswith(_PICTURES[ending])
+    return not data.startswith(tuple(_PICTURES.values()))
+
+
 def export_file(path, data, root=ROOT, home=None):
     """FACEEXPORT1: write data to the file the save dialog picked; the dialog already asked about overwriting.
-    TABLEXLSX2: a .xlsx target takes only bytes, every other kind only text.
+    TABLEXLSX2: a .xlsx target takes only bytes; BLOCKPNG1: .png and .jpg/.jpeg only PNG and JPEG; every other kind only text.
 
     Returns "kaydedildi" or a refusal reason. UNC, ADS, reserved names, folders and anything under the repo
     root, data or ~/.jarvis are refused; a tmp file in the same folder is moved over the target."""
@@ -490,7 +506,7 @@ def export_file(path, data, root=ROOT, home=None):
             return "export_" + target
         if target.suffix.lower() != Path(path).suffix.lower():   # a short name: REPORT~1.CSV can be report.csvx
             return "export_bad_kind"
-        if type(data) is not (bytes if target.name.lower().endswith(".xlsx") else str):
+        if not _fits(target.name, data):
             return "export_bad_text"
         if target.is_dir() or not target.parent.is_dir():
             return "export_not_a_file"

@@ -14,13 +14,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
 from PySide6.QtCore import QObject, QUrl  # noqa: E402
-from PySide6.QtGui import QGuiApplication  # noqa: E402
+from PySide6.QtGui import QColor, QGuiApplication, QImage  # noqa: E402
 from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
 from jarvis import table_xlsx  # noqa: E402
-from jarvis.face import port, shell, view  # noqa: E402
+from jarvis.face import port, shell, shot_attach, view  # noqa: E402
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each  # noqa: E402
+from tests.helpers import wait_until  # noqa: E402
+from tests.test_chart_fence import body, fence  # noqa: E402
 from tests.test_face_view import Clock, row, vm  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
@@ -546,6 +548,364 @@ class ExportWindowTests(unittest.TestCase):
             QMetaObject.invokeMethod(dialog, "accepted")
         QMetaObject.invokeMethod(dialog, "close")
         self.assertEqual("Excel dosyası yapılamadı; CSV seçerek kaydedebilirsin", self.win.property("notice"))
+
+
+PNG, JPG = b"\x89PNG\r\n\x1a\n" + b"rest", b"\xff\xd8\xff\xe0" + b"rest"
+
+
+class PictureFileTests(unittest.TestCase):
+    """BLOCKPNG1: what export_file takes under a picture's ending."""
+
+    setUp, tearDown, save = ExportFileTests.setUp, ExportFileTests.tearDown, ExportFileTests.save
+
+    def test_neg_wrong_bytes_for_the_ending_are_refused(self):
+        wrong = (("a.png", JPG), ("a.jpg", PNG), ("a.jpeg", PNG), ("A.PNG", JPG), ("a.png", b""), ("a.jpg", b""),
+                 ("a.png", PNG[:7]), ("a.jpg", JPG[:2]), ("a.png", b"PK"), ("a.jpg", b" " + JPG), ("a.png", "metin"),
+                 ("a.jpg", "metin"), ("a.xlsx", PNG), ("a.xlsx", JPG), ("a.csv", PNG), ("a.md", JPG), ("a.gif", PNG),
+                 ("png", PNG), ("a.png.txt", PNG))
+        for name, data in wrong:
+            with self.subTest(name=name, data=data):
+                self.assertEqual("export_bad_text", self.save(self.out / name, data))
+        self.assertEqual([], list(self.out.iterdir()))
+
+    def test_neg_a_protected_folder_is_refused(self):
+        for target in (self.root / "data" / "a.png", self.home / ".jarvis" / "a.jpg"):
+            with self.subTest(target=target.name):
+                data = PNG if target.suffix == ".png" else JPG
+                self.assertEqual("export_protected", self.save(target, data))
+                self.assertFalse(target.exists())
+        for path in (r"\\sunucu\pay\a.png", "a.png"):
+            with self.subTest(path=path):
+                self.assertEqual("export_bad_path", self.save(path, PNG))
+
+    def test_right_bytes_are_moved_over_the_target(self):
+        for name, data in (("a.png", PNG), ("a.jpg", JPG), ("a.jpeg", JPG), ("B.JPG", JPG)):
+            with self.subTest(name=name):
+                (self.out / name).write_bytes(b"old")
+                self.assertEqual("kaydedildi", self.save(self.out / name, data))
+                self.assertEqual(data, (self.out / name).read_bytes())
+        self.assertEqual(4, len(list(self.out.iterdir())))          # no temporary file is left
+
+
+class Shot:
+    """What grabToImage gives back; `come` is the moment the pixels arrive."""
+
+    def __init__(self, image):
+        self._image, self.ready, self._calls = image, self, []
+
+    def connect(self, call):
+        self._calls.append(call)
+
+    def image(self):
+        if isinstance(self._image, Exception):
+            raise self._image
+        return self._image
+
+    def come(self):
+        for call in self._calls:
+            call()
+
+
+class Drawn(QObject):
+    """An item of the window: its sides, and the sizes it was asked to be drawn at."""
+
+    def __init__(self, wide=30, high=20, image=None):
+        super().__init__()
+        self.sides, self.asked = (wide, high), []
+        self.shot = Shot(picture() if image is None else image)
+
+    def width(self):
+        return self.sides[0]
+
+    def height(self):
+        return self.sides[1]
+
+    def grabToImage(self, size):
+        self.asked.append((size.width(), size.height()))
+        if isinstance(self.shot, Exception):
+            raise self.shot
+        return self.shot
+
+
+def picture(wide=60, high=40):
+    image = QImage(wide, high, QImage.Format_ARGB32)
+    image.fill(QColor(20, 30, 40))
+    return image
+
+
+class PictureJobTests(unittest.TestCase):
+    """BLOCKPNG1: one picture at a time, from the claim to the write."""
+
+    def setUp(self):
+        self.face = face(ANSWER + "\n\n" + fence(body()))
+        kinds = [b.get("t") for b in self.face.rows.rows[0]["blocks"]]
+        self.table, self.chart = kinds.index("table"), kinds.index("chart")
+        self.ready, self.failed, self.writes = [], [], []
+        self.face.pictureReady.connect(lambda name, kind: self.ready.append((name, kind)))
+        self.face.pictureFailed.connect(self.failed.append)
+        self.face.setExporter(lambda path, data: self.writes.append((path, data)) or "kaydedildi")
+        self.face.setPictureEncoder(shot_attach._encode)        # the one shell.build hands over
+        self.face.setConnection("local", "")
+
+    def start(self, kind="png", block=None):
+        return self.face.pictureStart("1", self.table if block is None else block, kind)
+
+    def make(self, kind="png", block=None, item=None):
+        """Up to the waiting bytes."""
+        self.assertTrue(self.start(kind, block))
+        item = item or Drawn()
+        self.face.pictureGrab(item, 1.0)
+        item.shot.come()
+        self.wait()
+
+    def wait(self):
+        self.assertTrue(wait_until(lambda: self.ready or self.failed, 30000), "no answer about the picture")
+
+    def url(self, name):
+        return QUrl.fromLocalFile(os.path.join(tempfile.gettempdir(), name)).toString()
+
+    def free(self):
+        self.assertFalse(self.face.pictureBusy)
+        self.assertTrue(self.start(), "the next click must work")
+        self.face.pictureDrop()
+
+    def test_neg_too_large_a_picture_is_refused(self):
+        sentence = "Görsel çok büyük, kaydedilmedi"
+        for sides in ((4000.5, 10), (10, 4001)):
+            with self.subTest(sides=sides):                         # before it is drawn
+                self.start()
+                item = Drawn(*sides)
+                self.face.pictureGrab(item, 1.0)
+                self.assertEqual(([], [sentence]), (item.asked, self.failed))
+                self.failed.clear()
+                self.free()
+        for sides in ((8001, 1), (1, 8001)):
+            with self.subTest(real=sides):                          # what came is larger than what was asked
+                self.make(item=Drawn(image=picture(*sides)))
+                self.assertEqual([sentence], self.failed)
+                self.failed.clear()
+                self.free()
+        with mock.patch.object(view.FaceView, "PICTURE_BYTES", 10):
+            self.make()
+        self.assertEqual(([], [sentence]), (self.ready, self.failed))
+        self.assertEqual("picture_too_large", self.face.last_refusal.reason)
+        self.free()
+        self.assertEqual([], self.writes)
+
+    def test_the_largest_picture_is_taken(self):
+        self.assertEqual((8000, 20 * 1024 * 1024), (view.FaceView.PICTURE_SIDE, view.FaceView.PICTURE_BYTES))
+        item = Drawn(4000, 1, picture(8000, 2))
+        self.make(item=item)
+        self.assertEqual(([(8000, 2)], [("tablo.png", "png")]), (item.asked, self.ready))
+        with mock.patch.object(view.FaceView, "PICTURE_BYTES", len(self.face._picture["data"])):
+            self.face.pictureDrop()
+            self.ready.clear()
+            self.make(item=Drawn(4000, 1, picture(8000, 2)))
+        self.assertEqual([("tablo.png", "png")], self.ready)
+
+    def test_the_screen_ratio_is_taken_out_of_the_asked_size(self):
+        for ratio, asked in ((1.0, (200, 100)), (1.25, (160, 80)), (2.0, (100, 50))):
+            with self.subTest(ratio=ratio):
+                self.start()
+                item = Drawn(100, 50)
+                self.face.pictureGrab(item, ratio)
+                self.assertEqual([asked], item.asked)
+                self.face.pictureDrop()
+
+    def test_neg_no_job_for_a_wrong_kind_block_or_window(self):
+        for entry, block, kind in (("1", self.table, "gif"), ("1", self.table, ""), ("1", self.table, "PNG"),
+                                   ("1", 0, "png"), ("1", 99, "png"), ("1", -1, "png"), ("9", self.table, "png"),
+                                   ("", self.table, "png")):
+            with self.subTest(entry=entry, block=block, kind=kind):
+                self.assertEqual({}, self.face.pictureStart(entry, block, kind))
+                self.assertFalse(self.face.pictureBusy)
+                self.assertIsNone(self.face.last_refusal)  # refused on purpose, not by a fault that was caught
+        self.face.setConnection("remote", "10.0.0.5")
+        self.assertEqual({}, self.start())
+        self.assertFalse(self.face.pictureBusy)
+
+    def test_a_second_click_or_drawing_does_nothing(self):
+        self.assertTrue(self.start())
+        first = Drawn()
+        for moment in ("claimed", "drawn", "waiting"):
+            with self.subTest(moment=moment):
+                self.assertEqual({}, self.start("jpg", self.chart))
+                self.assertTrue(self.face.pictureBusy)
+                if moment == "claimed":
+                    self.face.pictureGrab(first, 1.0)
+                elif moment == "drawn":
+                    second = Drawn()
+                    self.face.pictureGrab(second, 1.0)
+                    self.assertEqual([], second.asked)
+                    first.shot.come()
+                    self.wait()
+        self.assertEqual(([("tablo.png", "png")], []), (self.ready, self.failed))
+
+    def test_nothing_is_drawn_without_a_job(self):
+        item = Drawn()
+        self.face.pictureGrab(item, 1.0)
+        self.assertEqual(([], []), (item.asked, self.failed))
+
+    def test_a_dropped_picture_never_comes_back(self):
+        """The first job is dropped at each step; its late answer must not reach the second one."""
+        self.start()
+        late = Drawn()
+        self.face.pictureGrab(late, 1.0)
+        old = self.face._picture
+        self.face.pictureDrop()
+        self.start("jpg", self.chart)
+        made = mock.Mock(return_value=PNG)
+        self.face.setPictureEncoder(made)
+        late.shot.come()
+        view.QThreadPool.globalInstance().waitForDone(30000)
+        made.assert_not_called()
+        self.face._picture_made(old, PNG)
+        self.assertEqual(([], []), (self.ready, self.failed))
+        self.assertTrue(self.face.pictureBusy)
+        self.face._picture_made(old, None)
+        self.assertTrue(self.face.pictureBusy)
+
+    def test_a_failure_lets_the_next_click_work(self):
+        broken = Drawn()
+        broken.shot = RuntimeError("gone")
+        for name, item in (("no item", None), ("grab raises", broken), ("image raises", Drawn(image=RuntimeError("x"))),
+                           ("empty image", Drawn(image=QImage()))):
+            with self.subTest(name=name):
+                self.start()
+                self.face.pictureGrab(item, 1.0)
+                if item is not None and item is not broken:
+                    item.shot.come()
+                self.wait()
+                self.assertEqual((["Görsel hazırlanamadı"], []), (self.failed, self.ready))
+                self.assertEqual("picture_failed", self.face.last_refusal.reason)
+                self.failed.clear()
+                self.free()
+        with mock.patch.object(view.FaceView, "shownBlock", side_effect=RuntimeError("x")):
+            self.assertEqual({}, self.start())
+        self.free()
+
+    def test_the_encoder_is_asked_for_the_kind_and_quality(self):
+        for kind, asked in (("png", ("PNG", -1)), ("jpg", ("JPG", 92))):
+            with self.subTest(kind=kind):
+                encode = mock.Mock(return_value=PNG)
+                self.face.setPictureEncoder(encode)
+                self.make(kind)
+                self.assertEqual([asked], [call.args[1:] for call in encode.call_args_list])
+                self.assertEqual([("tablo." + kind, kind)], self.ready)
+                self.ready.clear()
+                self.face.pictureDrop()
+
+    def test_neg_without_a_working_encoder_the_picture_fails(self):
+        for name, encode in (("none", None), ("raises", mock.Mock(side_effect=ValueError("x"))),
+                             ("nothing", lambda *_: b"")):
+            with self.subTest(name=name):
+                self.face.setPictureEncoder(encode)
+                self.make()
+                self.assertEqual((["Görsel hazırlanamadı"], []), (self.failed, self.ready))
+                self.failed.clear()
+                self.free()
+
+    def test_the_shell_hands_its_encoder_to_the_face(self):
+        engine = QQmlApplicationEngine()
+        win, built = shell.build(engine, shell.sample_service(), lambda: 0.0, shell.MemoryStore(),
+                                 [(0, 0, 1920, 1040)], 1.0, sample=True)
+        try:
+            self.assertIs(shot_attach._encode, built._encode)
+        finally:
+            win.setProperty("quitting", True)
+            win.close()
+            engine.deleteLater()
+            QTest.qWait(10)
+
+    def test_the_window_turns_remote_while_the_picture_is_made(self):       # CK10: both setups reach one face
+        for step in ("pool", "dialog"):
+            with self.subTest(step=step):
+                self.face.setConnection("local", "")
+                self.start()
+                item = Drawn()
+                self.face.pictureGrab(item, 1.0)
+                if step == "pool":
+                    self.face.setConnection("remote", "10.0.0.5")
+                item.shot.come()
+                self.wait()
+                if step == "pool":
+                    self.assertEqual((["Görsel hazırlanamadı"], []), (self.failed, self.ready))
+                else:
+                    self.face.setConnection("remote", "10.0.0.5")
+                    self.assertEqual("export_local_only", self.face.pictureSave(self.url("a.png")))
+                self.assertFalse(self.face.pictureBusy)
+                self.assertEqual([], self.writes)
+                self.failed.clear()
+                self.ready.clear()
+
+    def test_the_accepted_name_must_carry_the_kind(self):
+        for kind, good, bad in (("png", ("a.png", "A.PNG"), ("a.jpg", "a", "a.png.xlsx", "a.md")),
+                                ("jpg", ("a.jpg", "a.jpeg", "a.JPG"), ("a.png", "a", "a.jpg.csv"))):
+            for name in good + bad:
+                with self.subTest(kind=kind, name=name):
+                    self.make(kind)
+                    said = self.face.pictureSave(self.url(name))
+                    self.assertEqual("kaydedildi" if name in good else "export_bad_kind", said)
+                    self.assertEqual(1 if name in good else 0, len(self.writes))
+                    self.writes.clear()
+                    self.ready.clear()
+        self.make()
+        self.assertEqual("export_not_local", self.face.pictureSave("https://ornek.test/a.png"))
+        self.assertEqual([], self.writes)
+
+    def test_a_picture_is_written_once(self):
+        """The job is taken before the write: a second accept inside it, after it or after a raise finds nothing."""
+        inside = []
+
+        def writer(path, data):
+            inside.append(self.face.pictureSave(self.url("b.png")))
+            self.writes.append(data)
+            if len(self.writes) == 2:
+                raise OSError("disk")
+            return "kaydedildi"
+        self.face.setExporter(writer)
+        self.assertEqual("bad_entry", self.face.pictureSave(self.url("a.png")))
+        self.start()
+        self.assertEqual("bad_entry", self.face.pictureSave(self.url("a.png")))     # no bytes yet
+        self.assertTrue(self.face.pictureBusy)
+        self.face.pictureDrop()
+        for said in ("kaydedildi", "internal"):
+            with self.subTest(said=said):
+                self.make()
+                self.assertEqual(said, self.face.pictureSave(self.url("a.png")))
+                self.assertEqual("bad_entry", self.face.pictureSave(self.url("a.png")))
+                self.ready.clear()
+        self.assertEqual((["bad_entry"] * 2, 2), (inside, len(self.writes)))
+        self.assertTrue(self.writes[0].startswith(b"\x89PNG"))
+        self.free()
+
+    def test_neg_no_writer_no_picture(self):
+        self.make()
+        self.face.setExporter(None)
+        self.assertEqual("export_unavailable", self.face.pictureSave(self.url("a.png")))
+
+    def test_the_offered_name(self):
+        for title, name in (("Satış 2026", "Satış 2026"), ("a/b\\c:d*e?", None), ("..", "grafik"), ("CON", "grafik"),
+                            ("com1.x", "grafik"), ("Lpt9", "grafik"), ("<>|", "grafik"), ("son. ", "son"),
+                            ("CONTA", "CONTA"), ("../../x", None)):
+            with self.subTest(title=title):
+                f = face(fence(body(title=title)))
+                f.setConnection("local", "")
+                index = [b.get("t") for b in f.rows.rows[0]["blocks"]].index("chart")
+                self.assertTrue(f.pictureStart("1", index, "jpg"))
+                got = f._picture["name"]
+                self.assertTrue(got.endswith(".jpg") and got[:-4].strip(" ."), got)
+                self.assertFalse(set(got) & set('<>:"/\\|?*'), got)
+                if name is not None:
+                    self.assertEqual(name + ".jpg", got)
+        for text in ("a" * 200, "a\x00b\x1f\n", "\u202egpj.exe", "NUL", "nul.txt", "", " . "):
+            with self.subTest(text=text):
+                got = view._file_name(text)
+                self.assertLessEqual(len(got), 80)
+                self.assertTrue(all(c.isprintable() for c in got), got)
+                self.assertFalse(got.upper().startswith("NUL"), got)
+        self.start()
+        self.assertEqual("tablo.png", self.face._picture["name"])
 
 
 if __name__ == "__main__":

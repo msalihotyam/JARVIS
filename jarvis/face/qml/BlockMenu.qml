@@ -3,7 +3,7 @@ import QtQuick.Controls
 import JarvisFace 1.0
 
 // BLOCKVIEW1: the small menu of one table or chart, in the look of the attach menu. The caller decides whether
-// it may open (show) and hands the export to the window's one save dialog (exportAsked).
+// it may open (show) and hands the export to the window's one save dialog (exportAsked, pictureAsked).
 Popup {
     id: menu
     objectName: "blockMenu"
@@ -15,8 +15,10 @@ Popup {
     property real wantX: 0
     property real wantY: 0
     readonly property bool canExport: block.t === "table" && face.exportAvailable === true
+    readonly property bool canPicture: (block.t === "table" || block.t === "chart") && face.exportAvailable === true
     property var block: ({})
     signal exportAsked(string entryId, int blockIndex)
+    signal pictureAsked(string entryId, int blockIndex, string kind)
 
     function show(entry, index, from, x, y, focused) {
         const found = face.shownBlock(entry, index)
@@ -48,11 +50,15 @@ Popup {
         close()
         exportAsked(entryId, blockIndex)
     }
+    function pickPicture(kind) {
+        close()
+        pictureAsked(entryId, blockIndex, kind)
+    }
 
     x: Math.max(t.space_6, Math.min(wantX, parent.width - width - t.space_6))
     y: Math.max(t.space_6, Math.min(wantY, parent.height - height - t.space_6))
     width: t.size_attach_menu_w
-    height: copyEntry.height + (canExport ? exportEntry.height : 0) + 2 * t.space_6
+    height: copyEntry.height * (1 + (canExport ? 1 : 0) + (canPicture ? 2 : 0)) + 2 * t.space_6
     padding: 0
     modal: true                                         // a click outside only closes it
     dim: false
@@ -81,7 +87,7 @@ Popup {
             text: menu.copied ? qsTr("Kopyalandı") : qsTr("Kopyala")
             onClicked: menu.pickCopy()
             onHoveredChanged: if (!hovered && menu.copied) menu.close()   // "for a moment": until the pointer goes
-            KeyNavigation.down: exportEntry
+            KeyNavigation.down: menu.canExport ? exportEntry : pngEntry
         }
         Entry {
             id: exportEntry
@@ -91,6 +97,26 @@ Popup {
             text: qsTr("Excel olarak indir")
             onClicked: menu.pickExport()
             KeyNavigation.up: copyEntry
+            KeyNavigation.down: pngEntry
+        }
+        Entry {
+            id: pngEntry
+            objectName: "blockMenuPng"
+            visible: menu.canPicture
+            y: menu.canExport ? exportEntry.y + exportEntry.height : exportEntry.y
+            text: qsTr("PNG olarak indir")
+            onClicked: menu.pickPicture("png")
+            KeyNavigation.up: menu.canExport ? exportEntry : copyEntry
+            KeyNavigation.down: jpgEntry
+        }
+        Entry {
+            id: jpgEntry
+            objectName: "blockMenuJpg"
+            visible: menu.canPicture
+            y: pngEntry.y + pngEntry.height
+            text: qsTr("JPG olarak indir")
+            onClicked: menu.pickPicture("jpg")
+            KeyNavigation.up: pngEntry
         }
     }
 

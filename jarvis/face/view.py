@@ -9,8 +9,8 @@ Qt: the link turns unreachable, the rows keep their last good content and Send i
 
 import math
 
-from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, QThreadPool, QTimer, QUrl,
-                            Signal, Slot)
+from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject, Property, QSize, Qt,
+                            QThreadPool, QTimer, QUrl, Signal, Slot)
 from PySide6.QtQml import qmlRegisterSingletonType
 
 from jarvis.face import (board_view, card_view, composer, md_blocks, notice_view, port, pair_form, pair_show,
@@ -268,6 +268,13 @@ def _tab_cell(cell):
     return '"' + out.replace('"', '""') + '"' if out[:1] == '"' else out   # a leading quote would swallow the next cells
 
 
+def _file_name(title):
+    """BLOCKPNG1: a chart title as a Windows file name without an ending, or "" when nothing usable is left."""
+    out = "".join(c for c in title if c.isprintable() and c not in '<>:"/\\|?*')[:80].strip(" .")
+    device = out.split(".")[0].rstrip().upper()         # CON, COM1.x: Windows takes these as devices
+    return "" if device in ("CON", "PRN", "AUX", "NUL") or (device[:3] in ("COM", "LPT") and len(device) == 4) else out
+
+
 def _tab_number(value):
     """A chart value with the decimal comma the chart shows and no grouping; never in exponent form."""
     digits, _, power = repr(value).partition("e")
@@ -359,6 +366,10 @@ class FaceView(QObject):
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
     copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
     exportChanged = Signal()     # FACEEXPORT1: setConnection decides whether this window may save a file
+    pictureChanged = Signal()    # BLOCKPNG1: a picture of a block is being made or waits for its file name
+    pictureReady = Signal(str, str)     # the name to offer and the kind ("png" or "jpg")
+    pictureFailed = Signal(str)  # one short sentence
+    _pictureMade = Signal(object, object)   # the worker's answer: its job and the bytes, or None
     pairChanged = Signal()
     pairCodeChanged = Signal()
     paired = Signal()  # once, when a pairing answer "ok" moves face.pair to done
@@ -453,6 +464,8 @@ class FaceView(QObject):
         self._start_ok = False  # startAvailable; _update_attach owns it
         self._can_start = False  # the service's can_start, read once per setConnection, never on a watch tick
         self._file_attacher, self._file_ok, self._file_busy = None, False, False  # FILEATT1: fileAttachAvailable
+        self._picture = None        # BLOCKPNG1: the one picture job, a dict; None when there is none
+        self._pictureMade.connect(self._picture_made, Qt.ConnectionType.QueuedConnection)
         self._output_ready, self._output_notice = False, {}  # CHATFILEUI1: off until the shell can open and save
         self._speech_ok = self._speaking = False  # FACESPEAKBIND1A2: speechAvailable / speaking
         self._speak_job, self._speak_fed = None, 0
@@ -1535,6 +1548,10 @@ class FaceView(QObject):
         """The shell's disk writer (path, text or .xlsx bytes) -> "kaydedildi" or a reason; anything else keeps export refused."""
         self._exporter = writer if callable(writer) else None
 
+    def setPictureEncoder(self, encode):
+        """BLOCKPNG1: the shell's encoder (image, "PNG" or "JPG", quality) -> bytes; without one a picture fails."""
+        self._encode = encode
+
     def _export_local(self):
         return self._mode == "local" or (self._mode == "remote" and type(self._address) is str
                                          and self._address in self._LOOPBACK)
@@ -1614,14 +1631,11 @@ class FaceView(QObject):
         """The save dialog's accepted file:// URL (-1: the answer, .md or .txt); "kaydedildi" or the refusal reason.
         A table goes out as Excel under a .xlsx name and as CSV under a .csv name; a refused Excel build is said."""
         try:
-            if not self._export_local():
-                return self._refuse("export_local_only").reason
-            link = QUrl(url) if type(url) is str and url else QUrl()
-            if not link.isValid() or not link.isLocalFile():
-                return self._refuse("export_not_local").reason
+            path = self._dialog_path(url)
+            if isinstance(path, port.Refusal):
+                return path.reason
             if type(block_index) is not int:   # CDX F3: -1.0 or True from Python must not pass as an index
                 return self._refuse("bad_entry").reason
-            path = link.toLocalFile()
             name = path.lower()   # must end in the ending itself: the writer reads "r.xlsm/" as r.xlsm, so that is refused
             if not name.endswith(self._ANSWER_ENDS if block_index == -1 else self._TABLE_ENDS):
                 return self._refuse("export_bad_kind").reason
@@ -1633,15 +1647,142 @@ class FaceView(QObject):
                 data = self.export_table(entry_id, block_index)
             if isinstance(data, port.Refusal):
                 return self._EXCEL_FAILED if data.reason.startswith("excel_") else data.reason
-            writer = getattr(self, "_exporter", None)
-            if writer is None:
-                return self._refuse("export_unavailable").reason
-            result = writer(path, data)
-            if result != "kaydedildi":
-                return self._refuse(result if type(result) is str and result else "export_write_failed").reason
-            return result
+            return self._hand_over(path, data)
         except Exception:
             return self._refuse("internal").reason
+
+    def _dialog_path(self, url):
+        """The save dialog's file:// URL as a path, or a Refusal; only a local window saves."""
+        if not self._export_local():
+            return self._refuse("export_local_only")
+        link = QUrl(url) if type(url) is str and url else QUrl()
+        if not link.isValid() or not link.isLocalFile():
+            return self._refuse("export_not_local")
+        return link.toLocalFile()
+
+    def _hand_over(self, path, data):
+        """Give the data to the shell's writer; "kaydedildi" or the refusal reason."""
+        writer = getattr(self, "_exporter", None)
+        if writer is None:
+            return self._refuse("export_unavailable").reason
+        result = writer(path, data)
+        if result != "kaydedildi":
+            return self._refuse(result if type(result) is str and result else "export_write_failed").reason
+        return result
+
+    # BLOCKPNG1: a table or chart as a PNG or JPEG file. The window draws the block off the screen and hands that item
+    # over (pictureGrab); the bytes are made here and wait for the save dialog. One job at a time: _picture is claimed
+    # before anything is drawn, every end lets it go, and an answer for a job that is gone is dropped.
+    PICTURE_SCALE = 2                       # times the size of the large view
+    PICTURE_SIDE = 8000                     # px
+    PICTURE_BYTES = 20 * 1024 * 1024
+    _PICTURE_ENDS = {"png": (".png",), "jpg": (".jpg", ".jpeg")}
+    _PICTURE_LARGE = "Görsel çok büyük, kaydedilmedi"
+    _PICTURE_FAILED = "Görsel hazırlanamadı"
+
+    pictureBusy = Property(bool, lambda self: self._picture is not None, notify=pictureChanged)
+
+    def _picture_end(self, sentence=""):
+        """Let the job go; a sentence is said in the window."""
+        self._picture = None
+        self.pictureChanged.emit()
+        if sentence:
+            self._refuse("picture_too_large" if sentence == self._PICTURE_LARGE else "picture_failed")
+            self.pictureFailed.emit(sentence)
+
+    @Slot(str, int, str, result="QVariantMap")
+    def pictureStart(self, entry_id, block_index, kind):
+        """Claim the one job for a shown table or chart: {"block", "grain"} to draw, or {} (another job, a remote
+        window, an unknown kind, no such block)."""
+        try:
+            if self._picture is not None or not self._export_local() or kind not in self._PICTURE_ENDS:
+                return {}
+            block = self.shownBlock(entry_id, block_index)
+            if not block:
+                return {}
+            title = block["title"] if block["t"] == "chart" else ""
+            name = _file_name(title) or ("grafik" if block["t"] == "chart" else "tablo")
+            self._picture = {"kind": kind, "name": f"{name}.{kind}"}
+            self.pictureChanged.emit()
+            return {"block": block, "grain": self.PICTURE_SCALE}
+        except Exception:
+            self._refuse("internal")
+            return {}
+
+    @Slot(QObject, float)
+    def pictureGrab(self, item, ratio):
+        """The drawn item of the claimed job on a screen of this pixel ratio; pictureReady or pictureFailed follows."""
+        job = self._picture
+        if job is None or "shot" in job:
+            return
+        try:
+            job["shot"] = None
+            wide, high = (-int(-side * self.PICTURE_SCALE // 1) for side in (item.width(), item.height()))
+            if max(wide, high) > self.PICTURE_SIDE:
+                return self._picture_end(self._PICTURE_LARGE)
+            shot = item.grabToImage(QSize(round(wide / ratio), round(high / ratio)))   # Qt multiplies it by ratio
+            job["shot"] = shot              # kept: the result dies with its last reference
+            shot.ready.connect(lambda: self._picture_shot(job))
+        except Exception:                   # nothing was saved, so the next click may try again
+            self._picture_end(self._PICTURE_FAILED)
+
+    def _picture_shot(self, job):
+        """The pixels are here; the slow part (PNG or JPEG) runs in the pool, so the window stays usable."""
+        if job is not self._picture:
+            return
+        try:
+            image, encode, made = job["shot"].image(), self._encode, self._pictureMade
+            how = ("PNG", -1) if job["kind"] == "png" else ("JPG", 92)
+            if max(image.width(), image.height()) > self.PICTURE_SIDE:
+                return self._picture_end(self._PICTURE_LARGE)
+        except Exception:
+            return self._picture_end(self._PICTURE_FAILED)
+
+        def work():
+            try:
+                data = encode(image, *how)
+            except Exception:
+                data = None
+            try:
+                made.emit(job, data)
+            except RuntimeError:            # the window is gone
+                pass
+
+        QThreadPool.globalInstance().start(work)
+
+    @Slot(object, object)
+    def _picture_made(self, job, data):
+        if job is not self._picture:
+            return
+        if not data or not self._export_available():
+            return self._picture_end(self._PICTURE_FAILED)
+        if len(data) > self.PICTURE_BYTES:
+            return self._picture_end(self._PICTURE_LARGE)
+        job["data"], job["shot"] = data, None
+        self.pictureReady.emit(job["name"], job["kind"])
+
+    @Slot(str, result=str)
+    def pictureSave(self, url):
+        """The save dialog's accepted file:// URL for the waiting picture; "kaydedildi" or the refusal reason."""
+        job = self._picture
+        if job is None or "data" not in job:
+            return self._refuse("bad_entry").reason
+        self._picture_end()                 # taken: a second accept finds nothing
+        try:
+            path = self._dialog_path(url)
+            if isinstance(path, port.Refusal):
+                return path.reason
+            if not path.lower().endswith(self._PICTURE_ENDS[job["kind"]]):
+                return self._refuse("export_bad_kind").reason
+            return self._hand_over(path, job["data"])
+        except Exception:
+            return self._refuse("internal").reason
+
+    @Slot()
+    def pictureDrop(self):
+        """The dialog was cancelled, or the window can draw no more."""
+        if self._picture is not None:
+            self._picture_end()
 
     # CHATFILEUI1: "Aç" / "İndir" on a file chip under a reply. The view checks the click and signals the shell; the
     # file itself, its path and the machine it opens on are the shell's. The index is the chip's place in the row.
