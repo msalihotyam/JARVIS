@@ -183,20 +183,44 @@ PUMP_S = 5.0
 _SIZE = {"small": "küçük", "medium": "orta", "large": "büyük"}
 _HOLD = {"usage_unknown": "kota okuması yok ya da eski", "usage_error": "kota okuması yok ya da eski", "reserve": "kota sınıra yakın",
          "slots_full": "üç iş zaten sürüyor", "live_unknown": "süren iş sayısı bilinmiyor", "closed": "servis kapanıyor"}
-_WHY = {"no_model": "plan modeli bağlı değil", "already_taken": "bu iş daha önce alınmış", "bad_brief": "proje özeti geçersiz",
-        "no_target": "hedef proje yok", "plan_failed": "plan çıkarılamadı", "timeout": "plan zamanında bitmedi",
-        "unknown_run": "iş bulunamadı", "spawn_failed": "işlem başlatılamadı", "no_report": "sonuç okunamadı", "queue_full": "sıra dolu", "not_shown": "plan kartı gösterilemedi"}
+_WHY = {word: text for text, words in {  # every reason word a start or its plan card can end with; _why never says the word itself
+    # the intake child
+    "plan modeli bağlı değil": ("no_model",), "bu iş daha önce alınmış": ("already_taken",), "proje özeti geçersiz": ("bad_brief",),
+    "hedef proje yok": ("no_target",), "plan çıkarılamadı": ("plan_failed",), "plan zamanında bitmedi": ("timeout",),
+    "sonuç okunamadı": ("no_report",), "plan kartı gösterilemedi": ("not_shown",), "iş kaydı açılamadı": ("no_db",),
+    "iş kaydına yazılamadı": ("ledger_refused",), "onay iş kaydına işlenemedi": ("approval_refused",),
+    "planın adımları eksik kaydedildi": ("tasks_incomplete",), "plan hâlâ onay bekliyor": ("awaiting_approval",),
+    "iş zaten onaylanmış": ("building",), "plan reddedilmiş": ("rejected",),
+    # the queue and the runner
+    "iş bulunamadı": ("unknown_run", "bad run id"), "işlem başlatılamadı": ("spawn_failed", "start_failed", "start_error", "failed"),
+    "sıra dolu": ("queue_full",), "iş zaten sırada": ("waiting",), "iş zaten başlamış": ("started",), "iş zaten sürüyor": ("busy",),
+    "servis kapanıyor": ("closed",), "iş çalıştırma bu bilgisayarda hazır değil": ("not_available",),
+    "iş listesine eklenemedi": ("no_jobs",), "istek geçersiz": ("bad argument", "bad_args"),
+    # the plan card
+    "kart bulunamadı": ("unknown card",), "kart zaten yanıtlanmış": ("already resolved",), "kartın süresi doldu": ("card expired",),
+    "kart gösterilemedi": ("card not shown",), "bu kart yalnız bilgisayardan yanıtlanır": ("security card needs the pc",),
+    "çok fazla açık kart var": ("store_full",), "kart kaydı bozuk": ("corrupt log", "corrupt_log", "corrupt_file", "malformed card state"),
+    "kart kaydı okunamadı ya da yazılamadı": ("bad_path", "not_plain_file", "unreadable", "too_large", "file_changed", "write_failed"),
+    "kart işlenirken hata oldu": ("internal error", "internal_error"),
+    "yanıt geçersiz": ("not a record", "not a tap record", "malformed card id", "invalid choice", "invalid view", "invalid sequence",
+                       "invalid time", "tap before creation", "card mismatch", "view does not match source", "extra arguments refused",
+                       "invalid card class", "tap cannot carry a class or override"),
+}.items() for word in words}
 
 
-def one_queue(runs, gate, memory):
+def _why(word):
+    return _WHY.get(word, "beklenmeyen bir hata oldu")
+
+
+def one_queue(runs, gate, memory, titles=None):
     """The one place that builds a WorkQueue, once per runner: each queue has its own lock, so a second one would count its own
     free places (Refused second_queue). The queue holds its lock over all four callbacks (runs.start, runs.live_count, gate,
-    memory), so none of them may call back into the queue."""
+    memory), so none of them may call back into the queue. titles: {run id: the title its running row carries}."""
     try:
         with _QUEUED_LOCK:
             if runs in _QUEUED:
                 return job_sources.Refused("second_queue")
-            queue = work_queue.WorkQueue(runs.start, runs.live_count, gate, memory)
+            queue = work_queue.WorkQueue(runs.start if titles is None else lambda run: runs.start(run, titles.get(run)), runs.live_count, gate, memory)
             _QUEUED.add(runs)
             return queue
     except Exception:  # noqa: BLE001 - not a runner
@@ -224,12 +248,13 @@ class WorkStarts:
         self._closed, self._busy, self._tapping, self._open, self._seq = False, set(), set(), set(), 0
         self._procs, self._threads, self._titles, self._since, self._shown = [], [], {}, {}, ()
         self._asked = {}  # card id -> (run, plan hash, wall time its card ends): what a rejection is recorded for
+        self._kept = {}  # row id -> its approved run that did not start: the next "Başlat" queues that run, with no new plan or card
         self._ok_since, self._held = None, False  # only _memory uses them, under the queue's lock
         self._ui = None  # (say, show_card, changed) of the service
         store, card_api, check_tap = cards
         self._flow = card_flow.CardFlow(store=store, card_api=card_api, check_tap=check_tap, write_row=self._show,
                                         actions={"plan": self._approve}, clock=wall, random_bytes=_random_bytes, ttl=CARD_TTL_S)
-        self._queue = one_queue(runs, self._gate, self._memory)  # neither callback touches the queue
+        self._queue = one_queue(runs, self._gate, self._memory, self._titles)  # neither callback touches the queue
         self.can_start = type(self._queue) is work_queue.WorkQueue
 
     def bind(self, say, show_card, changed):
@@ -239,14 +264,14 @@ class WorkStarts:
     # -- called by the service; none of these waits for a child ------------------------------------------------
 
     def start(self, item_id, title):
-        """None when an intake began for this Kalanlar row, else Refused."""
+        """None when an intake began for this Kalanlar row, or its approved run goes to the queue again; else Refused."""
         if not self.can_start:
             return job_sources.Refused("not_available")
         if not _is_item(item_id) or type(title) is not str:
             return job_sources.Refused("bad_item")
         brief = self._folder / "work_briefs" / f"{item_id}.json"
         try:
-            if not brief.is_file():
+            if item_id not in self._kept and not brief.is_file():
                 return job_sources.Refused("no_brief")
         except (OSError, ValueError):
             return job_sources.Refused("no_brief")
@@ -259,7 +284,8 @@ class WorkStarts:
                 return job_sources.Refused("full")
             self._busy.add(item_id)
             self._titles[f"item-{item_id}"] = " ".join(title.split())[:80] or "İş"
-        self._spawn(self._intake, item_id, str(brief))
+            kept = self._kept.pop(item_id, None)
+        self._spawn(*((self._intake, item_id, str(brief)) if kept is None else (self._again, item_id, kept)))
         return None
 
     def tap(self, card_id, choice):
@@ -277,6 +303,18 @@ class WorkStarts:
             self._seq += 1
             seq = self._seq
         self._spawn(self._tap, card_id, choice, seq)
+        return None
+
+    def cancel(self, run_id):
+        """Take this one waiting run out of the queue and say so: None, or Refused when it waits no more. Its approval is kept."""
+        no = self._queue.cancel(run_id)
+        if no is not None:
+            self._tell(0, "Bu iş artık sırada değil; sıradan çıkarılmadı.")
+            return job_sources.Refused(_reason(no))
+        self._keep(run_id)
+        self._refresh()
+        self._tell(0, f"“{self._titles.get(run_id, run_id)}” sıradan çıkarıldı; hiç başlamadı.")
+        self._tell(2)
         return None
 
     def waiting(self):
@@ -362,7 +400,7 @@ class WorkStarts:
                     if made.verdict == "created":
                         return
                     why = "not_shown"
-            self._tell(0, f"“{self._titles[run]}” başlatılamadı: {_WHY.get(why, why)}.")
+            self._tell(0, f"“{self._titles[run]}” başlatılamadı: {_why(why)}.")
         finally:
             with self._lock:
                 self._busy.discard(item_id)
@@ -371,7 +409,7 @@ class WorkStarts:
         try:
             got = self._flow.tap({"card_id": card_id, "choice": choice, "source": "pc", "sequence": seq})
             if got.verdict == "refused":
-                self._tell(0, f"Kart işlenemedi: {got.reason}.")
+                self._tell(0, f"Kart işlenemedi: {_why(got.reason)}.")
             elif got.verdict == "rejected":
                 self._reject(*self._asked[card_id][:2])
         finally:
@@ -412,7 +450,7 @@ class WorkStarts:
         got = self._child("reject", "--run", run, "--plan-hash", plan_hash)
         if type(got) is not dict or got["end"] != "rejected" or got["run"] != run or got["plan_hash"] != plan_hash:
             why = got if type(got) is str else "no_report" if got["end"] == "rejected" else got["end"]
-            self._tell(0, f"“{self._titles.get(run, run)}” reddi kaydedilemedi: {_WHY.get(why, why)}.")
+            self._tell(0, f"“{self._titles.get(run, run)}” reddi kaydedilemedi: {_why(why)}.")
 
     def _approve(self, run, plan_hash):
         """The plan card's action: True only when the ledger says this run is building this plan; then it is queued."""
@@ -420,14 +458,36 @@ class WorkStarts:
         title = self._titles.get(run, run)
         if type(got) is not dict or got["end"] != "building" or got["run"] != run or got["plan_hash"] != plan_hash:
             why = got if type(got) is str else got["end"]
-            self._tell(0, f"“{title}” onayı işlenemedi: {_WHY.get(why, why)}.")
+            self._tell(0, f"“{title}” onayı işlenemedi: {_why(why)}.")
             return False
+        self._submit(run)
+        return True
+
+    def _again(self, item_id, run):
+        """Queue the approved run of this row again: the ledger and the card are not asked a second time."""
+        try:
+            self._titles[run] = self._titles[f"item-{item_id}"]
+            self._submit(run)
+        finally:
+            with self._lock:
+                self._busy.discard(item_id)
+
+    def _submit(self, run):
         self._since[run] = int(self._wall())  # a Job takes whole seconds only
         no = self._queue.submit(run)
         if no is not None:
-            self._tell(0, f"“{title}” onaylandı ama sıraya alınamadı: {_WHY.get(_reason(no), _reason(no))}.")
+            self._not_started(run, _reason(no), "onaylandı ama sıraya alınamadı")
         self._pump()
-        return True
+
+    def _keep(self, run):
+        with self._lock:
+            self._kept[run[5:21]] = run  # "item-<row id>", then maybe "-<n>"
+
+    def _not_started(self, run, why, what):
+        """Say it, and keep the approved run for the next "Başlat", unless it is queued or alive and could run twice."""
+        if why not in ("started", "waiting", "busy"):
+            self._keep(run)
+        self._tell(0, f"“{self._titles.get(run, run)}” {what}: {_why(why)}.")
 
     # -- the queue ---------------------------------------------------------------------------------------------
 
@@ -438,14 +498,18 @@ class WorkStarts:
 
     def _pump(self):
         done = self._queue.pump()
-        with self._shown_lock:  # one at a time: an older list never replaces a newer one
-            before, self._shown = self._shown, tuple((w.run_id, self._line(w), self._since[w.run_id]) for w in self._queue.waiting())
-            changed = self._shown != before
+        changed = self._refresh()
         for run, got in done:
             if type(got) is not str:
-                self._tell(0, f"“{self._titles.get(run, run)}” başlatılamadı: {_WHY.get(_reason(got), _reason(got))}.")
+                self._not_started(run, _reason(got), "başlatılamadı")
         if changed or done:
             self._tell(2)
+
+    def _refresh(self):
+        """Take the queue's list over; True when it changed."""
+        with self._shown_lock:  # one at a time: an older list never replaces a newer one
+            before, self._shown = self._shown, tuple((w.run_id, self._line(w), self._since[w.run_id]) for w in self._queue.waiting())
+            return self._shown != before
 
     def _line(self, item):
         why = item.reason or ""

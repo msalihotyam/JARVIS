@@ -15,8 +15,9 @@ from types import SimpleNamespace as NS
 
 from unittest import mock
 
-from jarvis import (brain_choice, brain_menu, brain_port, brain_standby, day_summary, job_day, job_sources, phone_card_source, run_registry,
-                    talk_card, talk_card_source, talk_card_store, talk_redact, talk_tg_wire, talk_tts, tts_engine, work_intake)
+from jarvis import (brain_choice, brain_menu, brain_port, brain_standby, card_flow, day_summary, job_day, job_sources, phone_card_source, run_registry,
+                    talk_card, talk_card_source, talk_card_store, talk_redact, talk_tg_wire, talk_tts, tts_engine,
+                    work_intake, work_queue)
 from jarvis.core import AgentCore
 from jarvis.face import dictation, keystore, local_pair, local_service, net_server, port, service_config, service_host, wire
 from jarvis.memory import SQLiteMemoryStore
@@ -1729,6 +1730,20 @@ class WorkLaunch:
         return self.children[-1]
 
 
+class NoStart(WorkLaunch):
+    """AC2USE1: the first run cannot get a process, every later one can."""
+
+    def __init__(self):
+        super().__init__()
+        self.failed = []
+
+    def __call__(self, argv, *a, **k):
+        if "run" in argv and not self.failed:
+            self.failed.append(argv)
+            raise OSError("no process")
+        return super().__call__(argv, *a, **k)
+
+
 def card_pieces(path):
     return talk_card_store.open_store(path), talk_card, talk_card_source.check_tap
 
@@ -1764,10 +1779,11 @@ class Runner:
     """A runner whose places are free until the test fills them."""
 
     def __init__(self, live=0, answer="work_run-1"):
-        self.live, self.answer, self.started = live, answer, []
+        self.live, self.answer, self.started, self.titles = live, answer, [], []
 
-    def start(self, run_id):
+    def start(self, run_id, shown=None):
         self.started.append(run_id)
+        self.titles.append(shown)
         return self.answer
 
     def live_count(self):
@@ -2006,7 +2022,7 @@ class WorkStartsEndsTest(StartCase):
         card = self.card(starts)
         with mock.patch.object(starts._flow, "tap", return_value=NS(verdict="refused", reason="already resolved")):
             self.assertIsNone(starts.tap(card, "approve"))
-            self.told(starts, "Kart işlenemedi: already resolved.")
+            self.told(starts, "Kart işlenemedi: kart zaten yanıtlanmış.")
         self.assertEqual((len(self.intake.calls), self.runs.started), (1, []))
 
     def test_an_approve_report_of_another_plan_queues_nothing(self):
@@ -2066,6 +2082,31 @@ class WorkStartsEndsTest(StartCase):
             self.assertIsNone(starts.tap(self.card(starts), "approve"))
             self.told(starts, "“Tarif defteri” onaylandı ama sıraya alınamadı: sıra dolu.")
 
+    def test_a_kept_run_goes_to_the_queue_again_and_a_queued_or_live_one_is_never_kept(self):
+        for word, modes in (("start_failed", ["intake", "approve"]), ("queue_full", ["intake", "approve"]),
+                            ("waiting", ["intake", "approve", "intake"]), ("started", ["intake", "approve", "intake"]),
+                            ("busy", ["intake", "approve", "intake"])):
+            with self.subTest(word=word):
+                self.said.clear()
+                starts = self.make()
+                with mock.patch.object(service_host.work_queue.WorkQueue, "submit", return_value=job_sources.Refused(word)):
+                    self.assertIsNone(starts.tap(self.card(starts), "approve"))
+                    self.told(starts, f"“Tarif defteri” onaylandı ama sıraya alınamadı: {service_host._WHY[word]}.")
+                self.assertTrue(until(lambda: not starts._tapping))
+                self.assertIsNone(starts.start(ITEM, "Tarif defteri"))
+                self.assertTrue(until(lambda: not starts._busy))
+                self.assertEqual([c["--mode"] for c in self.intake.calls], modes)
+                starts.close()
+
+    def test_a_cancel_of_a_run_that_waits_no_more_is_refused_and_keeps_nothing(self):
+        starts = self.make()
+        self.approved(starts)
+        for odd in ("item-" + "0" * 16, None, 7, ["x"], RUN[:-1]):
+            self.said.clear()
+            self.refused(starts.cancel(odd), "not_waiting")
+            self.assertEqual(self.said, ["Bu iş artık sırada değil; sıradan çıkarılmadı."])
+        self.assertEqual((starts._kept, [w[0] for w in starts.waiting()]), ({}, [RUN]))
+
     def test_a_waiting_job_says_why_and_starts_when_the_reason_is_gone(self):
         known_usage(self)
         seen = [service_host.n6_sensors.Reading(free_ram_gb=0.5, commit_pct=99.0, free_disk_gb=1.0)]
@@ -2098,7 +2139,7 @@ class WorkStartsEndsTest(StartCase):
 class StartHostTest(unittest.TestCase):
     """The whole way on service_host.build, tapped at the Predator's own window (port.LOCAL_DEVICE)."""
 
-    def boot(self, root=None, intake=None, default_cards=False, broken_store=False, own=None):
+    def boot(self, root=None, intake=None, default_cards=False, broken_store=False, own=None, work=None, names=("Tarif defteri",)):
         """own: a dict that keeps the key and the server of this PC's own window (AC2WIRE2); nothing binds then."""
         if root is None:
             tmp = tempfile.TemporaryDirectory()
@@ -2107,7 +2148,7 @@ class StartHostTest(unittest.TestCase):
             (root / "talk" / "state").mkdir(parents=True)
             (root / "talk" / "state" / "remaining.json").write_text(json.dumps(
                 {"v": 1, "title": "Kalanlar", "updated": START_NOW, "rows": [
-                    {"part": "Beyin", "work": "Tarif defteri", "status": "sürüyor", "tone": "normal"}]}), encoding="utf-8")
+                    {"part": "Beyin", "work": name, "status": "sürüyor", "tone": "normal"} for name in names]}), encoding="utf-8")
         if broken_store:
             (root / "talk" / "state" / "plan_cards.jsonl").mkdir()  # a folder where the card file belongs
         with socket.socket() as probe:
@@ -2121,7 +2162,7 @@ class StartHostTest(unittest.TestCase):
                 return ticks[0]
         store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
                    save=lambda _key: None, save_address=lambda *_a: None)
-        self.intake, self.work = intake or IntakeLaunch(), WorkLaunch()
+        self.intake, self.work = intake or IntakeLaunch(), work or WorkLaunch()
         parts = {"store": lambda: store, "brain": Brain, "clock": clock, "wall": lambda: START_NOW,
                  "server_options": {"auth_delay": 0}, "dictation": _no_home_dictation, "tts": _no_tts,
                  **start_parts(self.intake, self.work)}
@@ -2157,9 +2198,10 @@ class StartHostTest(unittest.TestCase):
         self.assertTrue(until(lambda: getattr(self.view(), "remaining_ids", ())))
         return self.view().remaining_ids[0]
 
-    def open_card(self):
-        """Press Başlat on the first Kalanlar row and wait for its plan card."""
-        item_id = self.item()
+    def open_card(self, row=0):
+        """Press Başlat on a Kalanlar row (the first one) and wait for its plan card."""
+        self.item()
+        item_id = self.view().remaining_ids[row]
         if not (self.root / "talk" / "state" / "work_briefs" / f"{item_id}.json").exists():
             put_brief(self.root, item_id)
         got = self.press("remaining_start", item_id=item_id)
@@ -2493,6 +2535,186 @@ class StartHostTest(unittest.TestCase):
         self.assertNotIsInstance(self.press("card_tap", card_id=next(iter(cards)), choice="reject"), port.Refusal)
         self.assertTrue(until(lambda: not self.view().open_cards))
         self.assertEqual(self.host._starts.waiting(), waiting)
+
+    # -- AC2USE1: what FUJOBS1 met on the first real way ------------------------------------------------------------
+
+    def texts(self):
+        return [r.text for r in self.view().rows]
+
+    def approve(self, row=0):
+        """Başlat and "yap" on one row -> its run id."""
+        card = self.open_card(row)
+        self.assertNotIsInstance(self.press("card_tap", card_id=card, choice="approve"), port.Refusal)
+        self.assertTrue(until(lambda: not self.view().open_cards))
+        return f"item-{self.view().remaining_ids[row]}"
+
+    def failed_start(self, **kw):
+        """An approved run whose process could not be started -> its row id."""
+        known_usage(self)
+        self.boot(work=NoStart(), **kw)
+        run = self.approve()
+        self.assertTrue(until(lambda: any("başlatılamadı" in t for t in self.texts())), self.texts())
+        self.assertIn("“Tarif defteri” başlatılamadı: işlem başlatılamadı.", self.texts())
+        self.assertEqual((len(self.work.failed), self.work.calls), (1, []))
+        return run[5:]
+
+    def modes(self):
+        return [c["--mode"] for c in self.intake.calls]
+
+    def test_a_failed_start_can_be_started_again(self):
+        item_id = self.failed_start()
+        (self.root / "talk" / "state" / "work_briefs" / f"{item_id}.json").unlink()  # the plan is approved: no brief is read again
+        self.assertNotIsInstance(self.press("remaining_start", item_id=item_id), port.Refusal)
+        self.assertTrue(until(lambda: self.work.calls), self.texts())
+        self.assertIn(f"item-{item_id}", self.work.calls[0])
+        self.assertEqual((self.modes(), self.view().open_cards), (["intake", "approve"], frozenset()))  # approved once, asked once
+
+    def test_neg_a_failed_start_never_runs_twice(self):  # CK10
+        def change(mode, facts):
+            return {"end": "already_taken"} if mode in ("intake", "show") and "approve" in self.modes() else facts  # the ledger of a building run
+        item_id = self.failed_start(intake=IntakeLaunch(change), own={})
+        key, gate, got = self.own["key"], threading.Barrier(8), []
+
+        def start(over_http):
+            gate.wait(10)
+            got.append(self.ask(key, net_server.LOOPBACK, "remaining_start", item_id=item_id) if over_http
+                       else self.press("remaining_start", item_id=item_id))
+        threads = [threading.Thread(target=start, args=(n % 2 == 0,)) for n in range(8)]
+        for step in (threading.Thread.start, threading.Thread.join):
+            for thread in threads:
+                step(thread)
+        self.assertEqual(len(got), 8)
+        self.assertTrue(until(lambda: self.work.calls), self.texts())
+        self.press("remaining_start", item_id=item_id)  # and once more while it runs
+        self.assertTrue(until(lambda: not self.host._starts._busy))
+        self.host._starts._pump()
+        self.assertEqual((len(self.work.calls), self.host._work.live_count(), self.host._starts.waiting()), (1, 1, ()))
+        self.assertEqual(self.modes().count("approve"), 1)
+        self.assertEqual(self.view().open_cards, frozenset())
+
+    def test_stop_cancels_a_queued_job(self):
+        self.boot(own={})  # no usage reading: an approved job waits
+        run = self.approve()
+        for local in (True, False):
+            self.assertTrue(until(lambda: [j["id"] for j in self.view().jobs["queued"]] == [run]), repr(self.view().jobs))
+            self.assertIs(self.view().jobs["queued"][0]["stoppable"], True)
+            if local:
+                self.assertNotIsInstance(self.press("stop_job", job_id=run), port.Refusal)
+            else:
+                registry = self.host._registry
+                other = registry.pair(registry.issue_code(START_NOW), "Nitro", START_NOW)
+                self.assertEqual(self.ask(other.key, TAIL, "stop_job", job_id=run), (200, None))
+            self.assertEqual((self.host._starts.waiting(), self.view().jobs.get("queued", ())), ((), ()))
+            self.assertEqual(self.texts().count("“Tarif defteri” sıradan çıkarıldı; hiç başlamadı."), 1 if local else 2)
+            self.press("remaining_start", item_id=run[5:])  # still approved: Başlat puts it back, without a new card
+            self.assertTrue(until(self.host._starts.waiting), self.texts())
+        self.assertEqual((self.modes(), self.work.calls), (["intake", "approve"], []))
+
+    def test_neg_stop_of_a_queued_job_leaves_the_others(self):  # CK10
+        self.boot(own={}, names=("Tarif defteri", "Ses kuyruğu"))
+        first, second = self.approve(0), self.approve(1)
+        self.assertTrue(until(lambda: len(self.view().jobs["queued"]) == 2), repr(self.view().jobs))
+        registry = self.host._registry
+        nitro = registry.pair(registry.issue_code(START_NOW), "Nitro", START_NOW).key
+        gate, got = threading.Barrier(8), []
+
+        def stop(over_http):
+            gate.wait(10)
+            if over_http:
+                got.append(self.ask(nitro, TAIL, "stop_job", job_id=first)[1] is None)
+            else:
+                got.append(not isinstance(self.press("stop_job", job_id=first), port.Refusal))
+        threads = [threading.Thread(target=stop, args=(n % 2 == 0,)) for n in range(8)]
+        for step in (threading.Thread.start, threading.Thread.join):
+            for thread in threads:
+                step(thread)
+        self.assertEqual((len(got), got.count(True)), (8, 1))
+        for odd in ("item-" + "0" * 16, first, first[5:], second + "-2", second[:-1]):
+            self.assertIsInstance(self.press("stop_job", job_id=odd), port.Refusal, odd)
+        self.assertEqual([w[0] for w in self.host._starts.waiting()], [second])
+        self.assertEqual([j["id"] for j in self.view().jobs["queued"]], [second])
+
+    def test_the_running_row_has_the_title_of_the_job(self):
+        self.boot()
+        self.approve()
+        self.assertTrue(until(lambda: self.view().jobs["queued"]), repr(self.view().jobs))
+        queued = self.view().jobs["queued"][0]["title"]
+        known_usage(self)
+        self.host._starts._next = 0.0
+        self.assertTrue(until(lambda: self.host._starts._pump() or self.view().jobs["running"]), repr(self.view().jobs))
+        row, = self.view().jobs["running"]
+        self.assertEqual((row["title"], queued.partition(" · ")[0]), ("Tarif defteri", "Tarif defteri"))
+
+    def test_a_short_write_is_tried_again(self):
+        known_usage(self)
+        self.boot()
+        self.approve()
+        self.assertTrue(until(lambda: self.view().jobs["running"]), repr(self.view().jobs))
+        real, seen = job_sources.work_inbox.append, []
+        for words, row in ((["short write"], local_service._FIX_STORED), (["too many"], local_service._FIX_FULL)):
+            def append(root, run_id, fix_id, text):
+                seen.append(fix_id)
+                return job_sources.Refused(words.pop()) if words else real(root, run_id, fix_id, text)
+            seen.clear()
+            with mock.patch.object(job_sources.work_inbox, "append", append):
+                self.press("send_text", text="düzelt: başlık")
+                self.assertTrue(until(lambda: row in self.texts()), self.texts())
+            self.assertEqual((len(seen), len(set(seen))), (2 if row == local_service._FIX_STORED else 1, 1))
+
+    def test_every_start_answer_has_a_turkish_text(self):
+        """Every refusal word that the code of a start can return is read out of the source: one without a text is red."""
+        def said(node):
+            """The words an expression can be: a literal, or either side of "a if x else b" and "a or b"."""
+            if isinstance(node, ast.Constant):
+                return {node.value} if type(node.value) is str else set()
+            parts = (node.body, node.orelse) if isinstance(node, ast.IfExp) else node.values if isinstance(node, ast.BoolOp) else ()
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_text":  # the queue's fallback word
+                parts = node.args[1:]
+            return set().union(*map(said, parts))
+
+        def words(module, *skip, only=None, names=()):
+            """The words of the refusals (and of what is assigned to one of `names`) in a module, or only in one of its classes."""
+            found, tops = set(), ast.parse(Path(module.__file__).read_text(encoding="utf-8")).body
+            for top in tops:
+                if only not in (None, getattr(top, "name", "")):
+                    continue
+                for part in top.body if isinstance(top, ast.ClassDef) else [top]:
+                    if getattr(part, "name", "") in skip:
+                        continue
+                    for node in ast.walk(part):
+                        if isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) in (
+                                "Refused", "_refused", "_refuse") and node.args:
+                            found |= said(node.args[0])
+                        elif isinstance(node, ast.Assign) and {getattr(t, "attr", getattr(t, "id", "")) for t in node.targets} & set(names):
+                            found |= said(node.value)
+                        elif names and isinstance(node, ast.Return) and getattr(part, "name", "") == "_child" and node.value:
+                            found |= said(node.value)
+            self.assertTrue(found, module)
+            return found
+        pressed = words(service_host, only="WorkStarts") | {"unknown_item"}
+        # Left out: a run's own later answers, and what only making a card can answer (said as "not_shown").
+        later = ("correct", "recover", "detail")
+        told = (words(service_host, "_line", only="WorkStarts", names=("why",)) - pressed) | {"closed"}
+        told |= set(work_intake.ENDS) - {"done", "approved"}
+        told |= words(job_sources, *later, only="WorkRuns", names=("_bad",)) | words(work_queue, "cancel") | words(talk_card_source)
+        told |= words(card_flow, "_create") | words(talk_card, "create") | words(talk_card_store)
+        for known in ("started", "waiting", "busy", "closed", "no_jobs", "start_error", "start_failed", "not_available", "timeout", "no_report"):
+            self.assertIn(known, told)
+        self.assertEqual(told - set(service_host._WHY), set())
+        self.assertEqual(pressed - set(local_service._START_TEXTS), set())
+        for word, text in (*service_host._WHY.items(), *local_service._START_TEXTS.items()):
+            self.assertTrue(type(text) is str and 5 < len(text) < 120 and word not in text, word)
+        self.assertEqual(service_host._why("brand_new"), "beklenmeyen bir hata oldu")  # never the raw word
+        # and the window gets it: each word that "Başlat" can be answered with leaves its sentence in the talk
+        self.boot()
+        item_id = self.item()
+        for word in sorted(pressed - {"unknown_item", "unknown card", "bad_tap"}):
+            with mock.patch.object(self.host._starts, "start", return_value=job_sources.Refused(word)):
+                self.assertEqual(self.press("remaining_start", item_id=item_id).reason, word)
+            self.assertIn(local_service._START_TEXTS[word], self.texts())
+        with mock.patch.object(self.host._starts, "start", return_value=job_sources.Refused("brand_new")):
+            self.press("remaining_start", item_id=item_id)
+        self.assertEqual(self.texts()[-1], local_service._START_TEXTS["not_available"])
 
 
 class StaticTest(unittest.TestCase):

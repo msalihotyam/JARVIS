@@ -1,0 +1,7 @@
+{
+"version": 1,
+"classes": {
+  "tests.test_face_service_host.StartHostTest": 7.0,
+  "tests.test_face_local_service.StartCommandTests": 0.2
+ }
+}

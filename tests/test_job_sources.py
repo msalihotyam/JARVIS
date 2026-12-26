@@ -793,6 +793,14 @@ class WorkDetailTest(Base):
             self.assertEqual([part for n in at for part in seen[0][n:n + 2]], want)
             runs.close_all()
 
+    def test_a_run_started_with_a_title_shows_it_and_keeps_its_run_id(self):
+        for run_id, shown, title in (("item-" + "1" * 16, "Tarif defteri", "Tarif defteri"), ("item-" + "2" * 16, None, "item-" + "2" * 16),
+                                     ("item-" + "3" * 16, "x" * 500, "x" * (jr.TITLE_CAP - 1) + "…"), ("item-" + "4" * 16, 7, "work_run")):
+            job_id = self.runs.start(run_id, shown)
+            self.assertEqual([j.title for j in self.sources.jobs() if j.id == job_id], [title])
+            self.assertIn(run_id, self.runs._live)  # the title never names the run
+            self.assertEqual(self.runs.start(run_id, "başka"), src.Refused("busy"))
+
     def test_live_count_is_the_number_of_owned_runs(self):
         self.assertEqual(self.runs.live_count(), 0)
         for n, run_id in enumerate(("item-" + "1" * 16, "item-" + "2" * 16), 1):

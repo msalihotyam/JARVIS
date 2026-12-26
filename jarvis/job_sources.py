@@ -192,12 +192,12 @@ class Sources:
         got = self._engine.register(kind, stopper)
         return Refused(got.reason) if got is not None else None
 
-    def begin(self, kind, text, *, stoppable, parent=None, handle=None):
-        """Start a running job; its id, or Refused (e.g. "stopped_root")."""
+    def begin(self, kind, text, *, stoppable, parent=None, handle=None, shown=None):
+        """Start a running job; its id, or Refused (e.g. "stopped_root"). Its title is shown, else text; the id comes from text."""
         now = self._now()
         if now is None:
             return Refused("clock_error")
-        job = jr.make_job(_new_id(kind, text), kind, title(text, kind), "running",
+        job = jr.make_job(_new_id(kind, text), kind, title(text if shown is None else shown, kind), "running",
                           parent, stoppable, now, None)
         if isinstance(job, jr.Refused):
             return Refused(job.reason)
@@ -913,8 +913,8 @@ class WorkRuns:
             return Refused("spawn_failed")
         return proc
 
-    def start(self, run_id):
-        """Start run_id in its own child: the job id, or a typed refusal (one live child per run id)."""
+    def start(self, run_id, shown=None):
+        """Start run_id in its own child: the job id, or a typed refusal (one live child per run id). shown: the row's title."""
         if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
             return Refused("bad run id")
         if self._bad is not None:
@@ -926,7 +926,7 @@ class WorkRuns:
                 return Refused("closed")
             if run_id in self._live:
                 return Refused("busy")
-            job_id = self._sources.begin("work_run", run_id, stoppable=True)
+            job_id = self._sources.begin("work_run", run_id, stoppable=True, shown=shown)
             if type(job_id) is not str:
                 return Refused("no_jobs")
             report = self._reports / f"{job_id}.json"

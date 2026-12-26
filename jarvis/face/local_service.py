@@ -1071,8 +1071,9 @@ class LocalService:
             live = {getattr(j, "id", None) for j in snapshot}
             for gone in [oid for oid in self._stop_reasons if oid not in live]:  # F2: a gone job frees its cap slot
                 del self._stop_reasons[gone]
+            can_cancel = callable(getattr(self._starts, "cancel", None))
             for run_id, title, since in () if self._starts is None else self._starts.waiting():  # AC2WIRE1: "sırada", with the reason
-                job = make_job(run_id, "work_run", title[:TITLE_CAP], "queued", None, False, since, None)
+                job = make_job(run_id, "work_run", title[:TITLE_CAP], "queued", None, can_cancel, since, None)
                 if type(job) is Job:  # a refused row is left out; the other jobs stay
                     snapshot.append(job)
             pane = jobs_view.build(build_view(snapshot), self._stop_reasons)
@@ -1098,6 +1099,9 @@ class LocalService:
         if item is None:
             if any(i["id"] == job_id for i in pane.get("done", ())):
                 return command  # finished: nothing to stop, no mark
+            queued = next((i for i in pane.get("queued", ()) if i["id"] == job_id), None)
+            if queued is not None:
+                return self._cancel_queued(command, queued)
             return self._refuse(Refusal("unknown_job"))
         if item["stoppable"] is not True:
             return self._refuse(Refusal("not_stoppable"))
@@ -1337,7 +1341,7 @@ class LocalService:
     def _deliver(self, job_id, ident, text):
         """Hand one correction to its run; the row that says what is known about it."""
         reason = "io"
-        for _ in range(2):  # "io" leaves the outcome open: the same id again is stored once
+        for _ in range(2):  # these two leave the outcome open: the same id again is stored once
             try:
                 got = self._runs.correct(job_id, ident, text)
             except Exception:  # noqa: BLE001
@@ -1345,8 +1349,10 @@ class LocalService:
             if got is None:
                 return _FIX_STORED
             reason = getattr(got, "reason", None)
-            if reason != "io":
+            if reason not in ("io", "short write"):
                 break
+        if reason in ("too many", "too large"):
+            return _FIX_FULL
         return _FIX_GONE if reason in ("closed", "not_owned", "not_running") else _FIX_UNSURE
 
     def _poll_detail(self):
@@ -1379,6 +1385,21 @@ class LocalService:
         self._say_row(text, pending, key)
         return Command(**{**{s: getattr(command, s) for s in Command.__slots__}, "entry_id": None})
 
+    def _cancel_queued(self, command, item):
+        """AC2USE1: a job that waits in the queue has no process: only this one leaves the queue; the start object says so."""
+        if item["stoppable"] is not True:
+            return self._refuse(Refusal("not_stoppable"))
+        try:
+            gone = self._starts.cancel(item["id"]) is None
+        except Exception:  # noqa: BLE001
+            gone = False
+        return command if gone else self._refuse(Refusal("unknown_job"))
+
+    def _refuse_start(self, reason):
+        """The refusal of a start or a card tap, with its sentence in the talk: the window has no text of its own for it."""
+        self._say_row(_START_TEXTS.get(reason, _START_TEXTS["not_available"]))
+        return self._refuse(Refusal(reason))
+
     def _start_or_tap(self, command):
         """AC2WIRE1: Başlat of a Kalanlar row or a tap on an open plan card; the work goes on in the start object's threads."""
         try:
@@ -1390,11 +1411,11 @@ class LocalService:
                     rows = zip(shown.get("ids") or (), shown.get("rows") or ())  # the feed rides the row ids inside the document
                     work = next((r["work"] for item_id, r in rows if item_id == command.item_id), None)
                 if work is None:
-                    return self._refuse(Refusal("unknown_item"))
+                    return self._refuse_start("unknown_item")
                 got = self._starts.start(command.item_id, work)
         except Exception:  # noqa: BLE001 - a broken start object is a refusal, never a dead window
-            return self._refuse(Refusal("not_available"))
-        return command if got is None else self._refuse(Refusal(str(getattr(got, "reason", "not_available"))))
+            return self._refuse_start("not_available")
+        return command if got is None else self._refuse_start(str(getattr(got, "reason", "not_available")))
 
     def _show_card(self, row):
         """CardFlow's row: True when it is on the screen. An answered row replaces its open one, never the other way round."""
@@ -1896,6 +1917,12 @@ _RUNNING_LABEL = voice_cmd._STATE_TEXT["running"]
 _CARD_LINE = "Onayını bekleyen bir plan kartı var."  # fixed text: nothing of the job reaches the record
 _CARD_ROWS = 20  # AC2WIRE1: plan cards kept on the screen; memory-only like the voice rows
 _START_COMMANDS = ("remaining_start", "card_tap")
+_START_TEXTS = {"unknown_item": "Bu iş Kalanlar listesinde artık yok; başlatılmadı.",
+                "not_available": "İş başlatma şu an kullanılamıyor.", "bad_item": "Bu satır başlatılabilir bir iş değil.",
+                "no_brief": "Bu işin proje özeti yok; başlatılamadı.", "closed": "Servis kapanıyor; işlem yapılmadı.",
+                "busy": "Bu iş için önceki istek sürüyor ya da kartı yanıt bekliyor.",
+                "full": "Aynı anda en fazla üç iş hazırlanır; biri bitince yeniden dene.",
+                "bad_tap": "Kart yanıtı geçersiz; işlem yapılmadı.", "unknown card": "Bu kart artık açık değil; işlem yapılmadı."}
 _VOICE_ROWS = 6  # shortcut: memory-only, last 6 replies; persist them if a restart must keep them
 _VOICE_ASK_STOP = "Çalışan işi durdurayım mı? Onay için: evet durdur"
 _VOICE_ASK_RESUME = "Konveyöre devam edeyim mi? Onay için: evet devam"
@@ -1921,6 +1948,7 @@ _FIX_NOT_LISTED = "Durdurma isteği gönderildi ama düzeltme Kalanlar'a yazıla
 _FIX_SENDING = "Düzeltme çalışan işe iletiliyor."  # AC3WIRE1
 _FIX_STORED = "Düzeltme işin kutusuna yazıldı; iş bir sonraki görevinde okur."
 _FIX_GONE = "O iş artık düzeltme almıyor; düzeltme iletilmedi."
+_FIX_FULL = "İşin düzeltme kutusu dolu; düzeltme iletilmedi."
 _FIX_UNSURE = "Düzeltmenin işe ulaştığı doğrulanamadı."
 _FIX_ASK = "Birden çok iş çalışıyor: {}. Düzeltme hangisi için? İşin adını yaz."
 _STOPPABLE = ("sürüyor", "durdurulamadı")  # the JOBVIEW1 states that draw Durdur (FACEJOBS1)

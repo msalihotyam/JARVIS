@@ -1672,8 +1672,9 @@ class CorrectionTests(Case):
         self.assertEqual(self.calls(runs), [("j2", "başlık")])
 
     def test_an_open_outcome_is_tried_once_more_with_the_same_id(self):
-        refused = SimpleNamespace(reason="io")
-        for answers, row, tries in (((refused,), ls._FIX_STORED, 2), ((refused,) * 3, ls._FIX_UNSURE, 2)):
+        io, short = SimpleNamespace(reason="io"), SimpleNamespace(reason="short write")
+        for answers, row, tries in (((io,), ls._FIX_STORED, 2), ((io,) * 3, ls._FIX_UNSURE, 2), ((short,), ls._FIX_STORED, 2),
+                                    ((short,) * 3, ls._FIX_UNSURE, 2)):
             runs = Runs(*answers)
             svc, _jobs = self.wired(runs, ONE)
             self.assertIsInstance(svc.send(text("düzelt: başlık")), Command)
@@ -1686,6 +1687,7 @@ class CorrectionTests(Case):
         gone, unsure = ls._FIX_GONE, ls._FIX_UNSURE
         for answer, row in ((None, ls._FIX_STORED), *((SimpleNamespace(reason=r), gone) for r in
                             ("closed", "not_owned", "not_running")), (SimpleNamespace(reason="full"), unsure),
+                            (SimpleNamespace(reason="too many"), ls._FIX_FULL), (SimpleNamespace(reason="too large"), ls._FIX_FULL),
                             (RuntimeError("x"), unsure), (object(), unsure), (True, unsure)):
             runs = Runs(answer)
             svc, _jobs = self.wired(runs, ONE)
@@ -2013,6 +2015,33 @@ class StartCommandTests(Case):
             self.refused(svc.send({"name": "remaining_start", "item_id": START_ID}), reason)
             self.refused(svc.send({"name": "card_tap", "card_id": "card-1", "choice": "approve"}), reason)
             self.assertEqual(len(fake.calls), 2)
+
+    def test_each_refused_start_or_tap_says_its_sentence(self):
+        for word, sentence in (*ls._START_TEXTS.items(), ("brand_new", ls._START_TEXTS["not_available"])):
+            svc, fake = self.started(answer=Refusal(word))
+            self.assertTrue(fake.show_card(start_card(1)))
+            for sent in ({"name": "remaining_start", "item_id": START_ID}, {"name": "card_tap", "card_id": "card-1", "choice": "approve"}):
+                before = [r.text for r in svc.view().rows].count(sentence)
+                self.refused(svc.send(sent), word)
+                self.assertEqual([r.text for r in svc.view().rows].count(sentence), before + 1, word)
+
+    def test_stop_of_a_waiting_job_cancels_only_that_one(self):
+        for answer, reason in ((None, None), (Refusal("not_waiting"), "unknown_job"), (RuntimeError("x"), "unknown_job")):
+            svc, fake = self.started(answer=answer)
+            fake.cancel = lambda run_id, fake=fake: fake._got("cancel", run_id)
+            fake.rows = tuple((run, "Tarif defteri · sırada", VOICE_NOW) for run in ("run-1", "run-2"))
+            fake.changed()
+            got = svc.send({"name": "stop_job", "job_id": "run-2"})
+            self.assertIsInstance(got, Command) if reason is None else self.refused(got, reason)
+            self.assertEqual(fake.calls, [("cancel", "run-2")])
+
+    def test_a_waiting_job_without_a_cancel_is_not_stoppable(self):
+        svc, fake = self.started()
+        fake.rows = (("run-1", "Tarif defteri · sırada", VOICE_NOW),)
+        fake.changed()
+        self.assertIs(svc.view().jobs["queued"][0]["stoppable"], False)
+        self.refused(svc.send({"name": "stop_job", "job_id": "run-1"}), "not_stoppable")
+        self.assertEqual(fake.calls, [])
 
     def test_a_thing_that_cannot_start_is_no_start_object(self):
         class Raises:
