@@ -1,10 +1,12 @@
-"""PDF producer from structured content: title, headings, paragraphs, tables.
+"""PDF producer from structured content: title, headings, paragraphs, lists, tables.
 
 render_pdf(doc) returns the PDF bytes or studio_deps.Refused(reason); it never raises.
 The input is checked first by the Word producer's validator (same contract, same bad_input
 reasons), then raw text size ceilings, then a layout budget (lines and table cells) is checked, then the Qt PDF writer is required, then a running QGuiApplication; only then is
 PySide6 imported. The text document is built with text-cursor inserts of plain text only, so no
 markup is ever parsed, and it is written into an in-memory buffer: no file, no network.
+A document without page parts goes through Qt's own print, which numbers every page. With a header, a
+footer or "page_numbers" the pages are painted here, and only "page_numbers": true puts a number on them.
 """
 
 from jarvis import studio_deps, studio_docx
@@ -15,6 +17,10 @@ CREATOR = "JARVIS"
 RESOLUTION = 300  # dpi, fixed so equal input lays out the same
 POINTS = {0: 20, 1: 16, 2: 14, 3: 12}  # heading level -> font size; level 0 is the document title
 BODY_POINTS = 11
+PAGE_POINTS = 9  # header, footer and page number
+MARGIN_CM = 2  # the page margin Qt's own print uses; header and footer sit inside it
+# inside a list item every break becomes a line break, so one item stays one numbered block
+ITEM_BREAKS = ("\r\n", "\n", "\r", "\u2029", "\ufdd0", "\ufdd1")
 # DECISION TAKEN: Qt copies the title as plain text into the XMP metadata stream, so a title can put
 # these bytes in the file; such output is refused (fail closed) rather than the title being altered
 FORBIDDEN = (b"/URI", b"/Launch", b"/JavaScript", b"/EmbeddedFile")
@@ -40,12 +46,18 @@ CEILING_NAMES = {"paragraph": "paragraf", "document": "belge"}
 
 
 def _texts(title, blocks):
-    """Every raw text the document lays out: the title, each heading and paragraph, each table cell."""
+    """Every raw text the document lays out: the title, each heading, paragraph and list item, each table cell,
+    the page header and footer."""
     yield title
     for block in blocks:
         if block[0] == "table":
             for row in block[1]:
                 yield from row
+        elif block[0] == "list":
+            for _, text, _ in block[1]:
+                yield text
+        elif block[0] == "page":
+            yield from filter(None, block[1:3])
         else:
             yield block[1]
 
@@ -93,6 +105,10 @@ def _over_budget(title, blocks):
             rows, width = block[1], max(len(row) for row in block[1])
             cells += len(rows) * width
             lines += len(rows) * width + sum(_extra_lines(text, width) for row in rows for text in row)
+        elif block[0] == "list":  # the indent narrows the line, so an item counts as half a page wide
+            lines += sum(1 + _extra_lines(text, 2) for _, text, _ in block[1])
+        elif block[0] == "page":
+            lines += sum(1 + _extra_lines(text) for text in filter(None, block[1:3]))
         else:
             lines += 1 + _extra_lines(block[1])
     return lines > MAX_LAYOUT_LINES or cells > MAX_LAYOUT_CELLS
@@ -116,6 +132,47 @@ def _formats(QtGui):
     return make(BODY_POINTS, False), make(BODY_POINTS, True), {level: make(size, True) for level, size in POINTS.items()}
 
 
+def _insert_runs(cursor, runs, body):
+    from PySide6 import QtGui
+
+    for text, bold, italic in runs:
+        fmt = QtGui.QTextCharFormat(body)
+        if bold:
+            fmt.setFontWeight(QtGui.QFont.Weight.Bold)
+        if italic:
+            fmt.setFontItalic(True)
+        cursor.insertText(text, fmt)
+
+
+def _one_block(text):
+    for mark in ITEM_BREAKS:
+        text = text.replace(mark, "\u2028")
+    return text
+
+
+def _insert_list(cursor, items, ordered, body):
+    """Items go into one QTextList per open level; going back up closes the deeper ones, so they restart."""
+    from PySide6 import QtGui
+
+    style = QtGui.QTextListFormat.Style
+    styles = ((style.ListDecimal, style.ListLowerAlpha, style.ListLowerRoman) if ordered
+              else (style.ListDisc, style.ListCircle, style.ListSquare))
+    lists = {}
+    for index, (level, text, runs) in enumerate(items):
+        if index:
+            cursor.insertBlock(QtGui.QTextBlockFormat())
+        cursor.setBlockCharFormat(body)  # the marker's look, else that of the text before the list
+        lists = {depth: kept for depth, kept in lists.items() if depth <= level}
+        if level in lists:
+            lists[level].add(cursor.block())
+        else:
+            fmt = QtGui.QTextListFormat()
+            fmt.setStyle(styles[level - 1])
+            fmt.setIndent(level)
+            lists[level] = cursor.createList(fmt)
+        _insert_runs(cursor, [(_one_block(piece), *marks) for piece, *marks in runs or [(text, False, False)]], body)
+
+
 def _document(title, blocks):
     """A QTextDocument made of plain-text inserts only."""
     from PySide6 import QtGui
@@ -125,12 +182,23 @@ def _document(title, blocks):
     document.setMetaInformation(QtGui.QTextDocument.MetaInformation.DocumentTitle, title)
     cursor = QtGui.QTextCursor(document)
     cursor.insertText(title, headings[0])
+    after_list = False
     for block in blocks:
-        cursor.insertBlock()
+        if block[0] == "page":
+            continue  # painted in the margins by _paint
+        if after_list:
+            cursor.insertBlock(QtGui.QTextBlockFormat())  # a plain one would join the list above
+        else:
+            cursor.insertBlock()
+        after_list = block[0] == "list"
         if block[0] == "heading":
             cursor.insertText(block[1], headings[block[2]])
         elif block[0] == "paragraph":
             cursor.insertText(block[1], body)  # "\n" becomes a new block
+        elif block[0] == "runs":
+            _insert_runs(cursor, block[2], body)
+        elif block[0] == "list":
+            _insert_list(cursor, block[1], block[2], body)
         else:
             _, rows, header = block
             width = max(len(row) for row in rows)
@@ -146,6 +214,73 @@ def _document(title, blocks):
     return document
 
 
+def _strip(writer, text, width, right=False):
+    """A small plain-text document for one header, footer or page number."""
+    from PySide6 import QtCore, QtGui
+
+    strip = QtGui.QTextDocument()
+    strip.documentLayout().setPaintDevice(writer)
+    strip.setDocumentMargin(0)
+    option = strip.defaultTextOption()
+    option.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight if right else QtCore.Qt.AlignmentFlag.AlignLeft)
+    strip.setDefaultTextOption(option)
+    fmt = QtGui.QTextCharFormat()
+    fmt.setFontPointSize(PAGE_POINTS)
+    QtGui.QTextCursor(strip).insertText(text, fmt)
+    strip.setTextWidth(width)
+    return strip
+
+
+def _paint(document, writer, header, footer, numbered):
+    """Every page of document, with the page parts drawn inside the margins."""
+    from PySide6 import QtCore, QtGui
+
+    layout = document.documentLayout()
+    layout.setPaintDevice(writer)
+    margin = MARGIN_CM / 2.54 * RESOLUTION
+    width, height = writer.width(), writer.height()
+    frame = document.rootFrame().frameFormat()
+    screen = QtGui.QGuiApplication.primaryScreen()
+    frame.setMargin(MARGIN_CM / 2.54 * (screen.logicalDotsPerInch() if screen else 96))  # the layout scales it to the writer
+    document.rootFrame().setFrameFormat(frame)
+    document.setPageSize(QtCore.QSizeF(width, height))
+    context = QtGui.QAbstractTextDocumentLayout.PaintContext()
+    palette = QtGui.QPalette()
+    palette.setColor(QtGui.QPalette.ColorRole.Text, QtGui.QColor("black"))  # never the app's theme colour
+    context.palette = palette
+    room, gap, inner = margin * 0.8, margin * 0.2, width - 2 * margin
+    top = None if header is None else _strip(writer, header, inner)
+    bottom = None if footer is None else _strip(writer, footer, inner - margin)  # the last margin is the number's
+    if any(strip is not None and strip.size().height() > room for strip in (top, bottom)):
+        raise ValueError("page text does not fit the margin")
+    painter = QtGui.QPainter()
+    if not painter.begin(writer):
+        raise RuntimeError("no painter")
+    try:
+        def draw(layout, x, y, clip):
+            painter.resetTransform()
+            painter.translate(x, y)
+            painter.setClipRect(clip)  # takes the place of the last clip
+            context.clip = clip
+            layout.draw(painter, context)
+
+        for page in range(document.pageCount()):
+            if page and not writer.newPage():
+                raise RuntimeError("no new page")
+            draw(layout, 0, -page * height, QtCore.QRectF(0, page * height, width, height))
+            strips = [(top, margin, room), (bottom, margin, height - margin + gap)]
+            if numbered:
+                strips.append((_strip(writer, str(page + 1), margin, True), width - 2 * margin, height - margin + gap))
+            for strip, x, y in strips:
+                if strip is None:
+                    continue
+                size = strip.size()
+                # a header grows upwards from just above the text, a footer downwards from just below it
+                draw(strip.documentLayout(), x, y - size.height() if strip is top else y, QtCore.QRectF(QtCore.QPointF(0, 0), size))
+    finally:
+        painter.end()  # finishes the file; a painter left open on a dying device aborts the process
+
+
 def _write(title, blocks):
     from PySide6 import QtCore, QtGui
 
@@ -158,7 +293,11 @@ def _write(title, blocks):
     writer.setTitle(title)
     writer.setCreator(CREATOR)
     writer.setDocumentId(QtCore.QUuid())  # a null id, else /ID is random per render
-    document.print_(writer)  # ends the painter, which finishes the file
+    page = next((block for block in blocks if block[0] == "page"), None)
+    if page is None:
+        document.print_(writer)  # ends the painter, which finishes the file
+    else:
+        _paint(document, writer, *page[1:])
     data = bytes(buffer.data())
     buffer.close()
     return data

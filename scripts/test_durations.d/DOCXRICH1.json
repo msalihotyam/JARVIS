@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_studio_docx.RichContractTests": 0.6,
+    "tests.test_studio_docx.RichRealLibraryTests": 0.1,
+    "tests.test_studio_docx.RichRenderTests": 0.1,
+    "tests.test_studio_pdf.RichDocumentTests": 0.1,
+    "tests.test_studio_pdf.RichRefusalTests": 0.2,
+    "tests.test_studio_pdf.RichRenderTests": 3.0
+  }
+}

@@ -1,9 +1,15 @@
-"""Word (.docx) producer from structured content: title, headings, paragraphs, tables.
+"""Word (.docx) producer from structured content: title, headings, paragraphs, lists, tables.
 
 render_docx(doc) returns the document bytes or studio_deps.Refused(reason); it never raises.
 The input is validated first in pure python, then the studio extra is required, and only then
 python-docx is imported. Everything is built in memory: no file, temp file, subprocess or network.
-Text goes in as plain runs, so no field codes, links, macros or embedded objects can be made.
+Text goes in as plain runs, so input can never become a field code, link, macro or embedded object;
+the only field made is the constant page number.
+
+Optional parts, all absent in older documents, which parse and build as before:
+  paragraph or list item: "runs": [{"text": str, "marks": ["bold", "italic"]}] in place of "text"
+  {"type": "list", "items": [{"text" | "runs", "level": 1..3}], "ordered": bool}
+  "page_header", "page_footer" (one line each) and "page_numbers" (bool) beside "title" and "blocks"
 """
 
 import datetime
@@ -28,6 +34,12 @@ MAX_TOTAL_CHARS = 500000
 # DECISION TAKEN: empty cells cost no characters, so the cell count gets its own cap (one full table);
 # a table renders rows x widest row cells (short rows are padded), so that product is what is charged
 MAX_TOTAL_CELLS = MAX_ROWS * MAX_CELLS_PER_ROW
+# DECISION TAKEN: list items and marked runs also cost no characters by themselves; each is charged as one cell
+MAX_LIST_ITEMS = 500
+MAX_LIST_LEVEL = 3
+MAX_RUNS = 200  # marked pieces in one paragraph or list item
+MAX_PAGE_TEXT = 150  # page header or footer, one line
+MARKS = ("bold", "italic")
 
 AUTHOR = "JARVIS"
 FIXED_TIME = datetime.datetime(2000, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc)
@@ -36,9 +48,11 @@ ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 # characters XML 1.0 cannot carry (tab, LF and CR stay allowed)
 _XML_INVALID = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\ud800-\\udfff\\ufffe\\uffff]")
 
+_DOC_KEYS = {"title", "blocks", "page_header", "page_footer", "page_numbers"}
 _KEYS = {
     "heading": ({"type", "text", "level"}, set()),
-    "paragraph": ({"type", "text"}, set()),
+    "paragraph": ({"type"}, {"text", "runs"}),  # one of the two, _content checks
+    "list": ({"type", "items"}, {"ordered"}),
     "table": ({"type", "rows"}, {"header"}),
 }
 
@@ -86,6 +100,67 @@ def _title(doc, budget):
     return title
 
 
+def _charge(budget, count):
+    budget.cells += count
+    if budget.cells > MAX_TOTAL_CELLS:
+        raise _Bad("too_much")
+
+
+def _run(run, budget):
+    """(text, bold, italic) of one marked piece."""
+    if type(run) is not dict or not set(run) <= {"text", "marks"}:
+        raise _Bad("runs")
+    text = budget.text(run.get("text"), "text", 1, MAX_PARAGRAPH)
+    marks = _list(run.get("marks", []), "mark", 0, len(MARKS))
+    if any(type(mark) is not str or mark not in MARKS for mark in marks):
+        raise _Bad("mark")
+    return text, "bold" in marks, "italic" in marks
+
+
+def _content(source, budget, field, low):
+    """(whole text, [run] or None) of a paragraph or list item, which carries either text or runs."""
+    if "runs" not in source:
+        return budget.text(source.get("text"), "text", low, MAX_PARAGRAPH), None
+    if "text" in source:
+        raise _Bad(field)  # both: which one counts would be a guess
+    runs = _list(source["runs"], "runs", 1, MAX_RUNS)
+    _charge(budget, len(runs))
+    runs = [_run(run, budget) for run in runs]
+    text = "".join(run[0] for run in runs)
+    if len(text) > MAX_PARAGRAPH:
+        raise _Bad("text")
+    return text, runs
+
+
+def _item(item, budget):
+    """(level, whole text, [run] or None) of one list item; nesting is a number, so nothing recurses."""
+    if type(item) is not dict or not set(item) <= {"text", "runs", "level"}:
+        raise _Bad("items")
+    level = item.get("level", 1)
+    if type(level) is not int or not 1 <= level <= MAX_LIST_LEVEL:
+        raise _Bad("level")
+    return (level, *_content(item, budget, "items", 1))
+
+
+def _page_text(doc, key, budget):
+    if key not in doc:
+        return None
+    raw = budget.text(doc[key], key, 1, MAX_PAGE_TEXT)
+    if raw.splitlines() != [raw] or not raw.strip():
+        raise _Bad(key)  # more than one line, or blank
+    return raw.strip()
+
+
+def _page(doc, budget):
+    """[] for a document without page parts, else one ("page", header or None, footer or None, numbered)."""
+    if not set(doc) & {"page_header", "page_footer", "page_numbers"}:
+        return []
+    numbered = doc.get("page_numbers", False)
+    if type(numbered) is not bool:
+        raise _Bad("page_numbers")
+    return [("page", _page_text(doc, "page_header", budget), _page_text(doc, "page_footer", budget), numbered)]
+
+
 def _block(block, budget):
     if type(block) is not dict:
         raise _Bad("blocks")
@@ -102,14 +177,20 @@ def _block(block, budget):
             raise _Bad("level")
         return ("heading", text, level)
     if kind == "paragraph":
-        return ("paragraph", budget.text(block.get("text"), "text", 0, MAX_PARAGRAPH))
+        text, runs = _content(block, budget, "paragraph", 0)
+        return ("paragraph", text) if runs is None else ("runs", text, runs)
+    if kind == "list":
+        ordered = block.get("ordered", False)
+        if type(ordered) is not bool:
+            raise _Bad("ordered")
+        items = _list(block.get("items"), "items", 1, MAX_LIST_ITEMS)
+        _charge(budget, len(items))
+        return ("list", [_item(item, budget) for item in items], ordered)
     header = block.get("header", False)
     if type(header) is not bool:
         raise _Bad("header")
     rows = [_list(row, "rows", 1, MAX_CELLS_PER_ROW) for row in _list(block.get("rows"), "rows", 1, MAX_ROWS)]
-    budget.cells += len(rows) * max(len(row) for row in rows)
-    if budget.cells > MAX_TOTAL_CELLS:
-        raise _Bad("too_much")
+    _charge(budget, len(rows) * max(len(row) for row in rows))
     for row in rows:
         for cell in row:
             budget.text(cell, "cell", 0, MAX_CELL)
@@ -117,13 +198,14 @@ def _block(block, budget):
 
 
 def _validate(doc):
-    """(title, [parsed block]) or raises _Bad(field). Pure python, no library."""
-    if type(doc) is not dict or not set(doc) <= {"title", "blocks"}:
+    """(title, [parsed block]) or raises _Bad(field). Pure python, no library.
+    Page parts, when given, are one last ("page", header, footer, numbered) entry in the block list."""
+    if type(doc) is not dict or not set(doc) <= _DOC_KEYS:
         raise _Bad("doc")
     budget = _Budget()
     title = _title(doc, budget)
     blocks = _list(doc.get("blocks"), "blocks", 0, MAX_BLOCKS)
-    return title, [_block(block, budget) for block in blocks]
+    return title, [_block(block, budget) for block in blocks] + _page(doc, budget)
 
 
 def validate(doc):
@@ -135,6 +217,66 @@ def validate(doc):
         return Refused("bad_input:" + bad.field)
     except Exception:  # validation is pure python; anything else is still a refusal, never a raise
         return Refused("render_failed")
+
+
+_W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+# constant markup: only integers and the constants below are ever formatted in, never input text
+_PAGE_FIELD = f'<w:fldSimple {_W} w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+_LEVEL = ('<w:lvl w:ilvl="{level}"><w:start w:val="1"/><w:numFmt w:val="{form}"/><w:lvlText w:val="{mark}"/>'
+          '<w:lvlJc w:val="left"/><w:pPr><w:ind w:left="{left}" w:hanging="360"/></w:pPr></w:lvl>')
+_ORDERED = (("decimal", "%1."), ("lowerLetter", "%2."), ("lowerRoman", "%3."))
+_BULLETS = (("bullet", "\u2022"), ("bullet", "\u25e6"), ("bullet", "\u25aa"))
+
+
+def _numbering_xml(number, ordered):
+    levels = "".join(
+        _LEVEL.format(level=level, form=form, mark=mark, left=720 * (level + 1))
+        for level, (form, mark) in enumerate(_ORDERED if ordered else _BULLETS)
+    )
+    return (f'<w:abstractNum {_W} w:abstractNumId="{number:d}"><w:multiLevelType w:val="multilevel"/>'
+            f'{levels}</w:abstractNum>')
+
+
+def _add_runs(paragraph, runs):
+    for text, bold, italic in runs:
+        run = paragraph.add_run(text)
+        if bold:
+            run.bold = True
+        if italic:
+            run.italic = True
+
+
+def _add_list(document, items, ordered):
+    """Each list gets a numbering definition of its own, so an ordered list always starts at 1."""
+    from docx.oxml import parse_xml
+
+    numbering = document.part.numbering_part.element
+    used = [int(value) for value in numbering.xpath("w:abstractNum/@w:abstractNumId")]
+    number = max(used, default=-1) + 1
+    # the schema wants every w:abstractNum before the first w:num
+    numbering.num_lst[0].addprevious(parse_xml(_numbering_xml(number, ordered)))
+    num_id = numbering.add_num(number).numId
+    for level, text, runs in items:
+        paragraph = document.add_paragraph("", "List Paragraph")
+        _add_runs(paragraph, runs or [(text, False, False)])
+        num_pr = paragraph._p.get_or_add_pPr().get_or_add_numPr()
+        num_pr.get_or_add_ilvl().val = level - 1
+        num_pr.get_or_add_numId().val = num_id
+
+
+def _add_page(document, header, footer, numbered):
+    section = document.sections[0]
+    if header is not None:
+        section.header.paragraphs[0].text = header
+    if footer is not None:
+        section.footer.paragraphs[0].text = footer
+    if numbered:
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.oxml import parse_xml
+
+        line = section.footer.paragraphs[0] if footer is None else section.footer.add_paragraph()
+        line.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        line._p.append(parse_xml(_PAGE_FIELD))
 
 
 def _build(title, blocks):
@@ -153,6 +295,12 @@ def _build(title, blocks):
             document.add_heading(block[1], block[2])
         elif block[0] == "paragraph":
             document.add_paragraph(block[1])  # run text turns "\n" into line breaks
+        elif block[0] == "runs":
+            _add_runs(document.add_paragraph(""), block[2])
+        elif block[0] == "list":
+            _add_list(document, block[1], block[2])
+        elif block[0] == "page":
+            _add_page(document, *block[1:])
         else:
             _, rows, header = block
             width = max(len(row) for row in rows)

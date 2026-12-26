@@ -542,6 +542,253 @@ class UndatedTests(unittest.TestCase):
                 self.assertNotEqual(undated(other), undated(self.PDF))
 
 
+def runs(*pieces):
+    """A paragraph of (text, *marks) pieces."""
+    return {"type": "paragraph", "runs": [{"text": text, "marks": list(marks)} for text, *marks in pieces]}
+
+
+def listing(*items, **extra):
+    """A list of plain texts (level 1) or (text, level) pairs."""
+    pairs = [(item, 1) if type(item) is str else item for item in items]
+    return {"type": "list", "items": [{"text": text, "level": level} for text, level in pairs], **extra}
+
+
+RICH = {
+    **doc(
+        runs(("düz ",), ("kalın ", "bold"), ("eğik ", "italic"), ("ikisi", "bold", "italic")),
+        listing("bir", ("iki", 2), ("üç", 3), ("dört", 2), "beş", ("altı", 2), ordered=True),
+        para("ara"),
+        listing("madde"),
+    ),
+    "page_header": "Üst bilgi", "page_footer": "Alt bilgi", "page_numbers": True,
+}
+LONG = [para("abc def " * 20) for _ in range(200)]  # many pages
+PAGE_OBJECT = re.compile(rb"/Type\s*/Page\b")
+
+
+class RichRefusalTests(PdfCase):
+    """DOCXRICH1: the new parts are refused with the Word producer's reasons, then meet the same early budgets."""
+
+    def test_new_refusals_equal_the_word_producer(self):
+        def check(pair):
+            value, field = pair
+            with lib_missing():
+                self.assertEqual((studio_docx.render_docx(value), render(value)), (bad(field), bad(field)))
+
+        each(self, (
+            (doc(runs(("x", "underline"))), "mark"),
+            (doc(listing(("x", 4))), "level"),
+            (doc(listing(*["x"] * 501)), "items"),
+            (doc({"type": "paragraph", "runs": []}), "runs"),
+            (doc(listing("x", ordered=1)), "ordered"),
+            ({**doc(), "page_header": "a\nb"}, "page_header"),
+            ({**doc(), "page_footer": ""}, "page_footer"),
+            ({**doc(), "page_numbers": 1}, "page_numbers"),
+        ), check)
+
+    def test_new_texts_meet_the_size_ceilings(self):
+        self.assertEqual(studio_pdf._too_long(*studio_docx.validate(doc(runs(("x" * 8001, "bold"))))), PARA_LONG)
+        self.assertEqual(studio_pdf._too_long(*studio_docx.validate(doc(listing("x" * 8001)))), PARA_LONG)
+        for value in (listing("א"), runs(("א",))):  # one right-to-left letter lowers the ceiling for all text
+            self.assertEqual(studio_pdf._too_long(*studio_docx.validate(doc(para("x" * 2001), value))), BIDI_PARA_LONG)
+        for key in ("page_header", "page_footer"):
+            value = {**doc(para("x" * 2001)), key: "א"}
+            self.assertEqual(studio_pdf._too_long(*studio_docx.validate(value)), BIDI_PARA_LONG)
+
+    def test_new_parts_count_toward_the_line_budget(self):
+        room = studio_pdf.MAX_LAYOUT_LINES - 1  # the title is one line
+        for block, lines in (
+            (("list", [(1, "", None)] * 3, False), 3),
+            (("list", [(1, "x" * 60, None)], False), 3),  # half a page wide: two more lines, not one
+            (("runs", "a\nb", [("a\nb", False, False)]), 2),
+            (("page", "x", None, False), 1),
+            (("page", "x", "y", True), 2),
+            (("page", None, None, True), 0),
+        ):
+            with self.subTest(block=block[0], lines=lines):
+                self.assertFalse(studio_pdf._over_budget("t", [("paragraph", "")] * (room - lines) + [block]))
+                self.assertTrue(studio_pdf._over_budget("t", [("paragraph", "")] * (room - lines + 1) + [block]))
+
+
+class RichDocumentTests(PdfCase):
+    """DOCXRICH1: what the text document holds for each new part."""
+
+    def blocks(self, value):
+        """[(text, QTextBlock)] after the title; the document is kept alive on the test."""
+        self.document = studio_pdf._document(*studio_docx.validate(value))
+        block, out = self.document.begin().next(), []
+        while block.isValid():
+            out.append((block.text(), block))
+            block = block.next()
+        return out
+
+    def fragments(self, block):
+        out, step = [], block.begin()
+        while not step.atEnd():
+            fmt = step.fragment().charFormat()
+            out.append((step.fragment().text(), fmt.fontWeight() == QtGui.QFont.Weight.Bold, fmt.fontItalic()))
+            step += 1
+        return out
+
+    def test_marked_runs(self):
+        if not self.needs_qt():
+            return
+        self.assertEqual(self.fragments(self.blocks(RICH)[0][1]), [
+            ("düz ", False, False), ("kalın ", True, False), ("eğik ", False, True), ("ikisi", True, True)])
+
+    def test_list_levels_numbers_and_styles(self):
+        if not self.needs_qt():
+            return
+        style = QtGui.QTextListFormat.Style
+        found = [(text, block.textList().format().indent(), block.textList().itemNumber(block), block.textList().format().style())
+                 for text, block in self.blocks(RICH) if block.textList()]
+        self.assertEqual(found, [
+            ("bir", 1, 0, style.ListDecimal), ("iki", 2, 0, style.ListLowerAlpha), ("üç", 3, 0, style.ListLowerRoman),
+            ("dört", 2, 1, style.ListLowerAlpha), ("beş", 1, 1, style.ListDecimal),
+            ("altı", 2, 0, style.ListLowerAlpha),  # a new sub-list starts again
+            ("madde", 1, 0, style.ListDisc)])
+
+    def test_block_after_a_list_is_no_item(self):
+        if not self.needs_qt():
+            return
+        for after in (para("son"), runs(("son",)), head("son")):
+            text, block = self.blocks(doc(listing("x"), after))[1]
+            self.assertEqual((text, block.textList(), block.blockFormat().indent()), ("son", None, 0))
+
+    def test_two_lists_in_a_row_are_two_lists(self):
+        if not self.needs_qt():
+            return
+        found = self.blocks(doc(listing("a", ordered=True), listing("b", ordered=True)))
+        self.assertEqual([block.textList().itemNumber(block) for _, block in found], [0, 0])
+
+    def test_marked_item(self):
+        if not self.needs_qt():
+            return
+        item = {"runs": [{"text": "a"}, {"text": "b", "marks": ["bold"]}]}
+        (_, block), = self.blocks(doc({"type": "list", "items": [item]}))
+        self.assertEqual(self.fragments(block), [("a", False, False), ("b", True, False)])
+
+    def test_marker_does_not_take_the_look_of_the_text_before(self):
+        if not self.needs_qt():
+            return
+        for before in (runs(("x", "bold", "italic")), head("x")):
+            for _, block in self.blocks(doc(before, listing("a", "b", ("c", 2))))[1:]:
+                fmt = block.charFormat()
+                self.assertEqual((fmt.fontWeight() == QtGui.QFont.Weight.Bold, fmt.fontItalic(), fmt.fontPointSize()),
+                                 (False, False, studio_pdf.BODY_POINTS))
+
+    def test_a_break_inside_an_item_keeps_one_item(self):
+        if not self.needs_qt():
+            return
+        for mark in ("\n", "\r", "\r\n", "\u2028", "\u2029", "\ufdd0", "\ufdd1"):
+            with self.subTest(mark=ascii(mark)):
+                self.assertEqual([text for text, _ in self.blocks(doc(listing(f"a{mark}b", "c")))], ["a\u2028b", "c"])
+
+    def test_markup_in_new_parts_stays_literal(self):
+        if not self.needs_qt():
+            return
+        found = self.blocks(doc(runs((MARKUP, "bold")), listing(MARKUP)))
+        self.assertEqual([text for text, _ in found], [MARKUP, MARKUP])
+        strip = studio_pdf._strip(QtGui.QPdfWriter(QtCore.QBuffer(self.document)), MARKUP, 1000)
+        self.assertEqual(strip.toPlainText(), MARKUP)
+
+    def test_old_documents_are_laid_out_as_before(self):
+        if not self.needs_qt():
+            return
+        found = []
+        for text, block in self.blocks(SAMPLE):
+            piece = block.begin()
+            fmt = None if piece.atEnd() else piece.fragment().charFormat()
+            found.append((text, fmt and fmt.fontPointSize(), fmt and fmt.fontWeight() == QtGui.QFont.Weight.Bold,
+                          block.textList(), block.blockFormat().propertyCount()))
+        text_of = [row for row in found if row[0]]
+        self.assertEqual(text_of, [
+            ("Bir", 16, True, None, 0), ("İki", 14, True, None, 0), ("Üç", 12, True, None, 0),
+            ("satır a", 11, False, None, 0), ("satır b", 11, False, None, 0),
+            ("Ad", 11, True, None, 0), ("Not", 11, True, None, 0), ("Ali", 11, False, None, 0),
+            ("Ayşe", 11, False, None, 0), ("90", 11, False, None, 0), ("x", 11, False, None, 0)])
+
+
+class RichRenderTests(PdfCase):
+    """DOCXRICH1: the finished file, and what is painted in the page margins."""
+
+    def painted(self, value):
+        """(bytes, [(text, right aligned)] of every margin text made)."""
+        with mock.patch.object(studio_pdf, "_strip", wraps=studio_pdf._strip) as strip:
+            data = render(value)
+        self.assert_pdf(data)
+        return data, [(call.args[1], len(call.args) > 3 and call.args[3]) for call in strip.call_args_list]
+
+    def pages(self, data):
+        return len(PAGE_OBJECT.findall(data))
+
+    def test_each_new_part_changes_the_file(self):
+        if not self.needs_qt():
+            return
+        without = undated(render(doc()))
+        for value in (doc(runs(("x", "bold"))), doc(runs(("x", "italic"))), doc(listing("x"))):
+            self.assert_pdf(render(value))
+            self.assertNotEqual(undated(render(value)), without)  # the marks themselves: RichDocumentTests
+        bare = undated(render({**doc(para("x")), "page_numbers": False}))
+        for extra in ({"page_header": "x"}, {"page_footer": "x"}, {"page_numbers": True}):
+            data = render({**doc(para("x")), **extra})
+            self.assert_pdf(data)
+            self.assertNotEqual(undated(data), bare)
+
+    def test_header_footer_and_number_on_every_page(self):
+        if not self.needs_qt():
+            return
+        data, strips = self.painted({**doc(*LONG), "page_header": "Üst", "page_footer": "Alt", "page_numbers": True})
+        count = self.pages(data)
+        self.assertGreater(count, 2)
+        self.assertEqual(strips, [("Üst", False), ("Alt", False)] + [(str(n + 1), True) for n in range(count)])
+
+    def test_no_page_number_unless_asked(self):
+        if not self.needs_qt():
+            return
+        for extra in ({"page_header": "Üst"}, {"page_header": "Üst", "page_numbers": False}):
+            self.assertEqual(self.painted({**doc(), **extra})[1], [("Üst", False)])
+
+    def test_page_parts_keep_the_text_area_of_old_documents(self):
+        if not self.needs_qt():
+            return
+        old, new = render(doc(*LONG)), render({**doc(*LONG), "page_numbers": True})
+        self.assertEqual(self.pages(new), self.pages(old))
+
+    def test_page_text_higher_than_the_margin_is_refused(self):
+        if not self.needs_qt():
+            return
+        for key in ("page_header", "page_footer"):
+            value = {**doc(), key: "W" * studio_docx.MAX_PAGE_TEXT}
+            self.assert_pdf(render(value))
+            with mock.patch.object(studio_pdf, "PAGE_POINTS", 60):
+                self.assertEqual(render(value), Refused("render_failed"))
+
+    def test_error_while_painting_is_a_refusal(self):
+        if not self.needs_qt():
+            return
+        with mock.patch.object(QtGui.QPdfWriter, "newPage", return_value=False):
+            self.assertEqual(render({**doc(*LONG), "page_numbers": True}), Refused("render_failed"))
+        with mock.patch.object(QtGui.QPainter, "begin", return_value=False):
+            self.assertEqual(render({**doc(), "page_numbers": True}), Refused("render_failed"))
+        self.assert_pdf(render(RICH))  # the process and the next render are fine
+
+    def test_old_documents_keep_the_old_print_path(self):
+        if not self.needs_qt():
+            return
+        before = undated(render(SAMPLE))
+        with mock.patch.object(studio_pdf, "_paint", side_effect=AssertionError("painted here")):
+            self.assertEqual(undated(render(SAMPLE)), before)
+            self.assertEqual(render(RICH), Refused("render_failed"))
+
+    def test_rich_sample_renders_the_same_twice(self):
+        if not self.needs_qt():
+            return
+        first = render(RICH)
+        self.assert_pdf(first)
+        self.assertEqual(undated(first), undated(render(RICH)))
+
+
 class StaticTests(unittest.TestCase):
     def setUp(self):
         self.src = SOURCE.read_text(encoding="utf-8")

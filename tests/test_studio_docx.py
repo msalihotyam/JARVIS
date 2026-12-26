@@ -16,6 +16,7 @@ import types
 import unittest
 import zipfile
 from unittest import mock
+from xml.etree import ElementTree
 
 from jarvis import studio_deps, studio_docx
 from jarvis.studio_deps import STUDIO_MISSING, Refused
@@ -556,6 +557,347 @@ class SourceTests(unittest.TestCase):
                 names = [node.module or ""]
             for name in names:
                 self.assertNotIn(name.split(".")[0], banned)
+
+
+def runs(*pieces):
+    """A paragraph of (text, *marks) pieces."""
+    return {"type": "paragraph", "runs": [{"text": text, "marks": list(marks)} for text, *marks in pieces]}
+
+
+def listing(*items, **extra):
+    """A list of plain texts (level 1), (text, level) pairs or raw item dicts."""
+    made = [{"text": i} if type(i) is str else {"text": i[0], "level": i[1]} if type(i) is tuple else i for i in items]
+    return {"type": "list", "items": made, **extra}
+
+
+RICH = {
+    **doc(
+        runs(("düz ",), ("kalın ", "bold"), ("eğik ", "italic"), ("ikisi", "bold", "italic")),
+        listing("bir", ("iki", 2), {"runs": [{"text": "üç", "marks": ["bold"]}], "level": 3}, "dört", ordered=True),
+        para("ara"),
+        listing("madde"),
+    ),
+    "page_header": " Üst bilgi ", "page_footer": "Alt bilgi", "page_numbers": True,
+}
+
+
+class RichContractTests(unittest.TestCase):
+    """DOCXRICH1: marks, lists and page parts are checked before the library probe, each refusal names its field."""
+
+    def check(self, value, expected):
+        with lib_missing():
+            self.assertEqual(render(value), expected)
+
+    def accepted(self, value):
+        self.check(value, MISSING)  # past validation, stopped only by the absent library
+
+    def piece(self, **fields):
+        return doc({"type": "paragraph", "runs": [{"text": "x", **fields}]})
+
+    def test_unknown_mark_refused(self):
+        for mark in ("underline", "Bold", "", "bold ", None, 1, True, ["bold"], {"bold": 1}, StrSub("bold")):
+            for marks in ([mark], ["bold", mark]):
+                self.check(self.piece(marks=marks), bad("mark"))
+                self.check(doc(listing({"runs": [{"text": "x", "marks": marks}]})), bad("mark"))
+        self.accepted(self.piece(marks=["italic", "bold"]))
+
+    def test_marks_must_be_a_short_plain_list(self):
+        for marks in (None, "bold", ("bold",), {"bold"}, {"bold": 1}, ListSub(["bold"]), ["bold", "italic", "bold"]):
+            self.check(self.piece(marks=marks), bad("mark"))
+        self.accepted(self.piece(marks=[]))
+        self.accepted(self.piece())
+
+    def test_nesting_too_deep_refused(self):
+        for level in (4, 0, -1, 10 ** 30, True, 1.0, "1", None, IntSub(1)):
+            self.check(doc(listing(("x", level))), bad("level"))
+        self.accepted(doc(listing(("x", 1), ("x", 2), ("x", 3))))
+
+    def test_nested_items_are_not_a_key(self):
+        self.check(doc(listing({"text": "x", "items": [{"text": "y"}]})), bad("items"))
+        self.check(doc(listing({"items": [{"text": "y"}]})), bad("items"))
+
+    def test_over_the_item_cap_refused(self):
+        self.check(doc(listing(*["x"] * 501)), bad("items"))
+        self.check(doc(listing()), bad("items"))
+        self.accepted(doc(listing(*["x"] * 500)))
+
+    def test_items_exact_shape(self):
+        for items in (None, "ab", ({"text": "x"},), {"text": "x"}, ListSub([{"text": "x"}])):
+            self.check(doc({"type": "list", "items": items}), bad("items"))
+        self.check(doc({"type": "list"}), bad("items"))
+        for item in (None, "x", ["x"], 1, DictSub(text="x"), {"text": "x", "href": "y"}):
+            self.check(doc({"type": "list", "items": [item]}), bad("items"))
+
+    def test_item_text(self):
+        for text in (None, 1, "", "x" * 20001, "a\x00b", StrSub("x")):
+            self.check(doc(listing({"text": text})), bad("text"))
+        self.check(doc(listing({"level": 1})), bad("text"))
+
+    def test_ordered_is_a_bool(self):
+        for ordered in (None, 0, 1, "yes"):
+            self.check(doc(listing("x", ordered=ordered)), bad("ordered"))
+        self.accepted(doc(listing("x", ordered=False)))
+
+    def test_unknown_list_key_refused(self):
+        self.check(doc(listing("x", start=3)), bad("list"))
+
+    def test_text_and_runs_together_refused(self):
+        both = {"text": "x", "runs": [{"text": "x"}]}
+        self.check(doc({"type": "paragraph", **both}), bad("paragraph"))
+        self.check(doc(listing(both)), bad("items"))
+        self.check(doc({"type": "paragraph"}), bad("text"))
+
+    def test_runs_exact_shape_and_cap(self):
+        for value in (None, "x", [], ({"text": "x"},), ListSub([{"text": "x"}]), [None], ["x"], [["x"]],
+                      [DictSub(text="x")], [{"text": "x", "href": "y"}], [{"text": "x"}] * 201):
+            self.check(doc({"type": "paragraph", "runs": value}), bad("runs"))
+        self.accepted(doc(runs(*[("x",)] * 200)))
+
+    def test_run_text(self):
+        for text in (None, 1, "", "x" * 20001, "a\x00b", StrSub("x")):
+            self.check(self.piece(text=text), bad("text"))
+        self.check(doc({"type": "paragraph", "runs": [{"marks": []}]}), bad("text"))
+
+    def test_joined_runs_keep_the_paragraph_limit(self):
+        self.check(doc(runs(("x" * 10000,), ("x" * 10001,))), bad("text"))
+        self.check(doc(listing({"runs": [{"text": "x" * 10000}, {"text": "x" * 10001}]})), bad("text"))
+        self.accepted(doc(runs(("x" * 10000,), ("x" * 10000,))))
+
+    def test_items_and_runs_are_charged_to_the_cell_total(self):
+        full = doc(*[listing(*["x"] * 500) for _ in range(100)])
+        self.accepted(full)
+        self.check(doc(*full["blocks"], listing("x")), bad("too_much"))
+        self.check(doc(*full["blocks"], runs(("x",))), bad("too_much"))
+        self.check(doc(*full["blocks"], table([["x"]])), bad("too_much"))
+
+    def test_rich_text_counts_toward_the_character_total(self):
+        full = doc(*[para("x" * 20000) for _ in range(24)], para("x" * 19995))  # with the title exactly 500000
+        self.accepted(full)
+        for extra in (runs(("x",)), listing("x")):
+            self.check(doc(*full["blocks"], extra), bad("too_much"))
+        self.check({**full, "page_header": "x"}, bad("too_much"))
+
+    def test_page_texts_are_one_short_line(self):
+        for key in ("page_header", "page_footer"):
+            for value in (None, 1, "", " ", "x" * 151, "a\nb", "a\n", "a\rb", "a\u2028b", "a\x85b", "a\x00", StrSub("x"), ["x"]):
+                self.check({**doc(), key: value}, bad(key))
+            self.accepted({**doc(), key: "x" * 150})
+
+    def test_page_numbers_is_a_bool(self):
+        for value in (None, 0, 1, "yes", []):
+            self.check({**doc(), "page_numbers": value}, bad("page_numbers"))
+        self.accepted({**doc(), "page_numbers": False})
+
+    def test_hostile_text_in_every_new_field(self):
+        for text in HOSTILE_TEXT:
+            for value in (doc(runs((text, "bold"))), doc(listing(text)), {**doc(), "page_header": text},
+                          {**doc(), "page_footer": text}):
+                with self.subTest(repr(text)[:40]), lib_missing():
+                    self.assertIsInstance(render(value), Refused)
+
+    def test_parsed_content_of_every_new_part(self):
+        self.assertEqual(studio_docx.validate(RICH), ("Rapor", [
+            ("runs", "düz kalın eğik ikisi",
+             [("düz ", False, False), ("kalın ", True, False), ("eğik ", False, True), ("ikisi", True, True)]),
+            ("list", [(1, "bir", None), (2, "iki", None), (3, "üç", [("üç", True, False)]), (1, "dört", None)], True),
+            ("paragraph", "ara"),
+            ("list", [(1, "madde", None)], False),
+            ("page", "Üst bilgi", "Alt bilgi", True),
+        ]))
+
+    def test_old_documents_parse_as_before(self):
+        self.assertEqual(studio_docx.validate(SAMPLE), ("Rapor", [
+            ("heading", "Bir", 1), ("heading", "İki", 2), ("heading", "Üç", 3),
+            ("paragraph", "satır a\nsatır b"),
+            ("table", [["Ad", "Not"], ["Ali"], ["Ayşe", "90"]], True),
+            ("table", [["x"]], False),
+        ]))
+
+
+class _Number:
+    val = None
+
+
+class _RichPara:
+    """A recorded paragraph with the numbering properties and raw XML the producer sets."""
+
+    def __init__(self, text, style=None):
+        self.kind, self.style, self.runs, self.xml, self.alignment = "paragraph", style, [], [], None
+        self.level, self.number = _Number(), _Number()
+        props = types.SimpleNamespace(get_or_add_ilvl=lambda: self.level, get_or_add_numId=lambda: self.number)
+        self._p = types.SimpleNamespace(
+            append=self.xml.append,
+            get_or_add_pPr=lambda: types.SimpleNamespace(get_or_add_numPr=lambda: props))
+        if text:
+            self.add_run(text)
+
+    def add_run(self, text):
+        self.runs.append(types.SimpleNamespace(text=text, bold=None, italic=None))
+        return self.runs[-1]
+
+    @property
+    def text(self):
+        return "".join(run.text for run in self.runs)
+
+    @text.setter
+    def text(self, value):
+        self.runs = []
+        self.add_run(value)
+
+    def marks(self):
+        return [(run.text, run.bold, run.italic) for run in self.runs]
+
+
+class _Numbering:
+    """numbering.xml as the default template has it: definitions 0 and 4, numbers 1 and 2."""
+
+    def __init__(self):
+        self.order = ["abstract", "abstract", "num", "num"]
+        self.ids, self.made, self.links = ["0", "4"], [], {}
+        self.num_lst = [types.SimpleNamespace(addprevious=self._add_abstract)]
+
+    def xpath(self, path):
+        assert path == "w:abstractNum/@w:abstractNumId", path
+        return list(self.ids)
+
+    def _add_abstract(self, xml):
+        self.order.insert(self.order.index("num"), "abstract")
+        self.made.append(xml)
+        self.ids.append(xml.get(W + "abstractNumId"))
+
+    def add_num(self, number):
+        self.order.append("num")
+        num_id = len(self.links) + 3
+        self.links[num_id] = str(number)
+        return types.SimpleNamespace(numId=num_id)
+
+
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+class _Strip:
+    def __init__(self):
+        self.paragraphs = [_RichPara("")]
+
+    def add_paragraph(self):
+        self.paragraphs.append(_RichPara(""))
+        return self.paragraphs[-1]
+
+
+class _RichDocument(_Document):
+    last = None
+
+    def __init__(self):
+        super().__init__()
+        self.numbering = _Numbering()
+        self.part = types.SimpleNamespace(numbering_part=types.SimpleNamespace(element=self.numbering))
+        self.sections = [types.SimpleNamespace(header=_Strip(), footer=_Strip())]
+        type(self).last = self
+
+    def add_paragraph(self, text, style=None):
+        self.body.append(_RichPara(text, style))
+        return self.body[-1]
+
+    def save(self, stream):
+        with zipfile.ZipFile(stream, "w") as z:
+            z.writestr("[Content_Types].xml", "<Types/>")
+
+
+def rich_library():
+    """The fake library plus the two submodules lists and page numbers need."""
+    oxml, enum, text = (types.ModuleType(name) for name in ("docx.oxml", "docx.enum", "docx.enum.text"))
+    oxml.parse_xml = ElementTree.fromstring
+    text.WD_ALIGN_PARAGRAPH = types.SimpleNamespace(RIGHT="right")
+    root = types.ModuleType("docx")
+    root.Document = _RichDocument
+    return mock.patch.dict(sys.modules, {"docx": root, "docx.oxml": oxml, "docx.enum": enum, "docx.enum.text": text})
+
+
+class RichRenderTests(unittest.TestCase):
+    """DOCXRICH1: each new part reaches the Word library; the real library is checked in RichRealLibraryTests."""
+
+    def build(self, value):
+        with present(), rich_library():
+            self.assertIsInstance(render(value), bytes)
+        return _RichDocument.last
+
+    def test_marked_runs(self):
+        made = self.build(RICH).body[1]
+        self.assertEqual(made.marks(), [("düz ", None, None), ("kalın ", True, None), ("eğik ", None, True),
+                                        ("ikisi", True, True)])
+
+    def test_list_items_levels_and_numbers(self):
+        made = self.build(RICH)
+        items = [block for block in made.body[1:] if block.style == "List Paragraph"]
+        self.assertEqual([(i.text, i.level.val, i.number.val) for i in items],
+                         [("bir", 0, 3), ("iki", 1, 3), ("üç", 2, 3), ("dört", 0, 3), ("madde", 0, 4)])
+        self.assertEqual(items[2].marks(), [("üç", True, None)])
+        self.assertIsNone(made.body[-2].number.val)  # the paragraph between the lists is no item
+
+    def test_each_list_has_its_own_definition_before_every_number(self):
+        numbering = self.build(RICH).numbering
+        self.assertEqual(numbering.links, {3: "5", 4: "6"})  # free ids, one per list, so numbering restarts
+        self.assertEqual(numbering.order, ["abstract"] * 4 + ["num"] * 4)
+        forms = [[level.find(W + "numFmt").get(W + "val") for level in xml.iter(W + "lvl")] for xml in numbering.made]
+        self.assertEqual(forms, [["decimal", "lowerLetter", "lowerRoman"], ["bullet"] * 3])
+        self.assertEqual([level.get(W + "ilvl") for level in numbering.made[0].iter(W + "lvl")], ["0", "1", "2"])
+
+    def test_header_footer_and_page_number(self):
+        section = self.build(RICH).sections[0]
+        self.assertEqual([p.text for p in section.header.paragraphs], ["Üst bilgi"])
+        footer, number = section.footer.paragraphs
+        self.assertEqual((footer.text, footer.xml), ("Alt bilgi", []))
+        self.assertEqual(number.alignment, "right")
+        self.assertEqual([(x.tag, x.get(W + "instr")) for x in number.xml], [(W + "fldSimple", " PAGE ")])
+
+    def test_page_number_alone_uses_the_empty_footer_line(self):
+        section = self.build({**doc(), "page_numbers": True}).sections[0]
+        self.assertEqual([len(p.xml) for p in section.footer.paragraphs], [1])
+        self.assertEqual(section.header.paragraphs[0].runs, [])
+
+    def test_no_page_number_unless_asked(self):
+        for extra in ({}, {"page_numbers": False}, {"page_footer": "x"}):
+            section = self.build({**doc(), **extra}).sections[0]
+            self.assertEqual([p.xml for p in section.footer.paragraphs], [[]])
+
+    def test_input_text_never_reaches_the_markup(self):
+        text = '"/><w:fldSimple w:instr="INCLUDETEXT x"/>'
+        made = self.build({**doc(listing(text, ordered=True), runs((text, "bold"))), "page_footer": text, "page_numbers": True})
+        for xml in (*made.numbering.made, *made.sections[0].footer.paragraphs[1].xml):
+            self.assertNotIn(b"INCLUDETEXT", ElementTree.tostring(xml))
+        self.assertEqual([block.text for block in made.body[1:]], [text, text])
+
+    def test_old_documents_make_the_same_library_calls(self):
+        with present(), fake_library():  # the fake has no numbering, sections or submodules to touch
+            _, body, _ = unpack(render(SAMPLE))
+        self.assertEqual(body, [
+            ["heading", "Rapor", 0], ["heading", "Bir", 1], ["heading", "İki", 2], ["heading", "Üç", 3],
+            ["paragraph", "satır a\nsatır b"],
+            [[["Ad", True], ["Not", True]], [["Ali", None], ["", None]], [["Ayşe", None], ["90", None]]],
+            [[["x", None]]],
+        ])
+
+
+class RichRealLibraryTests(unittest.TestCase):
+    def test_round_trip_or_studio_refusal(self):
+        out = render(RICH)
+        if importlib.util.find_spec("docx") is None:
+            self.assertEqual(out, MISSING)
+            return
+        import docx
+
+        made = docx.Document(io.BytesIO(out))
+        self.assertEqual([p.text for p in made.paragraphs[1:]],
+                         ["düz kalın eğik ikisi", "bir", "iki", "üç", "dört", "ara", "madde"])
+        self.assertEqual([(r.bold, r.italic) for r in made.paragraphs[1].runs],
+                         [(None, None), (True, None), (None, True), (True, True)])
+        numbers = [p._p.pPr.numPr.numId.val for p in made.paragraphs[2:6]]
+        self.assertEqual(len(set(numbers)), 1)
+        self.assertNotIn(made.paragraphs[7]._p.pPr.numPr.numId.val, numbers)
+        section = made.sections[0]
+        self.assertEqual(section.header.paragraphs[0].text, "Üst bilgi")
+        self.assertEqual(section.footer.paragraphs[0].text, "Alt bilgi")
+        self.assertIn(" PAGE ", section.footer.paragraphs[1]._p.xml)
 
 
 if __name__ == "__main__":
