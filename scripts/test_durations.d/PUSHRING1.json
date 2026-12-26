@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_push_ring.RingTests": 1.0, "tests.test_push_ring.AnswerTests": 1.0, "tests.test_push_ring.StopTests": 1.0, "tests.test_push_ring.LimitTests": 1.0, "tests.test_push_ring.KeyTests": 1.0, "tests.test_push_ring.StaticTests": 1.0}}
