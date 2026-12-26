@@ -25,7 +25,7 @@ import stat
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any, Protocol
 
 from jarvis.connectors.claude_code import (
@@ -307,7 +307,25 @@ def _rule_forms(path: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys((rule, rule[:3] + _fold(rule[3:]))))
 
 
-def worker_settings(home: Any, stage: Any, run_dir: Any) -> dict[str, Any]:
+def _denied_roots(roots: Any) -> tuple[str, ...]:
+    """The caller's extra forbidden roots, checked and resolved like the home, or refuse."""
+    # A bare string would be read letter by letter, and an empty one as "no root".
+    if type(roots) not in (tuple, list):
+        raise WorkerRefused("denied_roots_invalid")
+    resolved = []
+    for root in roots:
+        if not isinstance(root, (str, PurePath)) or any(char < " " for char in str(root)):
+            raise WorkerRefused("denied_root_invalid")
+        # Before realpath, which would make a relative root absolute.
+        rule_path(root)
+        # Windows drops a trailing dot or space and opens a stream's file: the rule would name nothing real.
+        if any(part[-1] in ". " or ":" in part for part in PureWindowsPath(root).parts[1:]):
+            raise WorkerRefused("rule_path_unsafe")
+        resolved.append(os.path.realpath(root))
+    return tuple(resolved)
+
+
+def worker_settings(home: Any, stage: Any, run_dir: Any, denied_roots: Any = ()) -> dict[str, Any]:
     """The per-run ``--settings`` content: deterministic for its inputs.
 
     Glob/Grep are denied whole (see WRITER_TOOLS). One path list is denied to
@@ -317,6 +335,9 @@ def worker_settings(home: Any, stage: Any, run_dir: Any) -> dict[str, Any]:
     the stage lives under it (deny beats allow, so that one cannot be written
     without denying the stage too; a stage holding the home is refused at
     start).
+
+    ``denied_roots`` (list or tuple of absolute drive paths) only adds rules:
+    each root and all below it is denied to Edit, Read and, spelled out, Write.
     """
     homes = _rule_forms(home)
     paths = []
@@ -333,6 +354,8 @@ def worker_settings(home: Any, stage: Any, run_dir: Any) -> dict[str, Any]:
     if not _inside(stage, home) or _inside(home, stage):
         paths += [f"{home_rule}/**" for home_rule in homes]
     deny = ["Glob", "Grep", *(f"{tool}({path})" for tool in ("Edit", "Read") for path in dict.fromkeys(paths))]
+    extra = [rule for root in _denied_roots(denied_roots) for form in _rule_forms(root) for rule in (form, f"{form}/**")]
+    deny = list(dict.fromkeys([*deny, *(f"{tool}({path})" for tool in ("Edit", "Read", "Write") for path in extra)]))
     return {
         "permissions": {
             "defaultMode": PERMISSION_MODE,
@@ -368,6 +391,7 @@ class ClaudeWriterWorker(Worker):
         environ: Mapping[str, str] | None = None,
         home: Any = None,
         parent: AgentProfile | None = None,
+        denied_roots: Any = (),
     ) -> None:
         if not os.path.isabs(command):
             raise WorkerRefused("command_not_absolute")
@@ -390,6 +414,7 @@ class ClaudeWriterWorker(Worker):
         self._effort = effort
         self._environ = environ
         self._home = home
+        self._denied_roots = _denied_roots(denied_roots)
         self._runs: dict[str, _Run] = {}
 
     def build_argv(self, settings: str) -> list[str]:
@@ -467,6 +492,9 @@ class ClaudeWriterWorker(Worker):
         # would put the home's secrets inside the child's working dir.
         if _inside(self._home, cwd):
             raise WorkerRefused("stage_contains_home")
+        # The caller's forbidden roots: a stage at or under one is not a place to write.
+        if any(_inside(cwd, root) for root in self._denied_roots):
+            raise WorkerRefused("stage_in_denied_root")
         # Same for the run dir, refused before anything is created in the stage.
         if _inside(os.path.realpath(tempfile.gettempdir()), cwd):
             raise WorkerRefused("run_dir_in_stage")
@@ -477,7 +505,8 @@ class ClaudeWriterWorker(Worker):
                 raise WorkerRefused("run_dir_in_stage")
             settings = os.path.join(run_dir, "settings.json")
             with open(settings, "x", encoding="utf-8") as file:
-                json.dump(worker_settings(self._home, cwd, run_dir), file, indent=1, sort_keys=True)
+                content = worker_settings(self._home, cwd, run_dir, self._denied_roots)
+                json.dump(content, file, indent=1, sort_keys=True)
             argv = self.build_argv(settings)
             check_argv(argv, self._command, settings)
             env = scrubbed_env(self._environ)

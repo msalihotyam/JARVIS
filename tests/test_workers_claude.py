@@ -663,6 +663,131 @@ class SettingsTests(WorkerTestCase):
         self.assertFalse(path.parent.exists())
 
 
+class DeniedRootTests(WorkerTestCase):
+    """AC2LIVERULES1: extra forbidden roots named by the caller."""
+
+    HOME = "C:\\Users\\x"
+    STAGE = "D:\\work\\stage"
+    RUN = "C:\\Temp\\run"
+
+    def deny(self, *roots, stage=STAGE) -> list[str]:
+        return worker_settings(self.HOME, stage, self.RUN, roots)["permissions"]["deny"]
+
+    def both_refuse(self, roots, code: str) -> None:
+        """The constructor and worker_settings refuse ``roots`` with ``code``."""
+        for call in (
+            lambda: self.worker(denied_roots=roots),
+            lambda: worker_settings(self.HOME, self.STAGE, self.RUN, roots),
+        ):
+            with self.assertRaises(WorkerRefused) as caught:
+                call()
+            self.assertEqual(caught.exception.code, code)
+
+    def test_relative_denied_root_refused(self) -> None:
+        for bad in ("repo", ".", "", "C:repo", "\\repo", "~\\repo", Path("repo")):
+            with self.subTest(repr(bad)):
+                self.both_refuse([bad], "rule_path_unsafe")
+                self.both_refuse(["C:\\ok", bad], "rule_path_unsafe")
+
+    def test_unsafe_denied_root_refused(self) -> None:
+        for bad in ("C:\\a\\..\\b", "C:\\a*", "C:\\a(b", "!C:\\a", "\\\\srv\\share\\x", "\\\\?\\C:\\a"):
+            with self.subTest(bad):
+                self.both_refuse((bad,), "rule_path_unsafe")
+
+    def test_denied_root_windows_would_rename_refused(self) -> None:
+        for bad in ("E:\\repo.", "E:\\repo ", "E:\\repo. .", "E:\\repo.\\sub", "E:\\repo:s", "E:\\repo::$DATA"):
+            with self.subTest(bad):
+                self.both_refuse([bad], "rule_path_unsafe")
+
+    def test_same_denied_root_in_other_spellings_gives_the_same_rules(self) -> None:
+        for same in ("E:\\my.repo\\", "E:/my.repo", "e:\\my.repo", "E:\\\\my.repo", "E:\\.\\my.repo"):
+            with self.subTest(same):
+                self.assertEqual(self.deny(same), self.deny("E:\\my.repo"))
+
+    def test_denied_roots_must_be_a_list_or_tuple(self) -> None:
+        for bad in ("", "C:\\repo", None, {}, {"C:\\repo"}, iter(()), 0, Path("C:\\repo")):
+            with self.subTest(repr(bad)):
+                self.both_refuse(bad, "denied_roots_invalid")
+
+    def test_denied_root_of_wrong_type_or_with_control_character_refused(self) -> None:
+        for bad in (None, 1, b"C:\\repo", ["C:\\repo"], "C:\\re\0po", "C:\\repo\n"):
+            with self.subTest(repr(bad)):
+                self.both_refuse([bad], "denied_root_invalid")
+
+    def test_stage_inside_denied_root_refused(self) -> None:
+        inner = self.stage / "pkg" / "deep"
+        inner.mkdir(parents=True)
+        made: list = []
+        mkdtemp = tempfile.mkdtemp
+        tempfile.mkdtemp = lambda *a, **k: made.append(a) or mkdtemp(*a, **k)
+        self.addCleanup(setattr, tempfile, "mkdtemp", mkdtemp)
+        cases = {
+            "equal": (self.stage, self.stage),
+            "child": (self.stage / "pkg", self.stage),
+            "grandchild": (inner, str(self.stage)),
+            "case_differs": (inner, str(self.stage).upper()),
+        }
+        for name, (stage, root) in cases.items():
+            with self.subTest(name):
+                worker = self.worker(stage, denied_roots=[self.root / "other", root])
+                RefusalTests.assert_refused(self, worker, "stage_in_denied_root")
+        self.assertEqual(made, [])
+
+    def test_stage_inside_linked_denied_root_refused(self) -> None:
+        link = self.root / "link"
+        _link_or_skip(self, self.stage, link)
+        RefusalTests.assert_refused(self, self.worker(denied_roots=[link]), "stage_in_denied_root")
+
+    def test_stage_beside_denied_root_starts(self) -> None:
+        self.worker(denied_roots=[self.root / "stag", self.root / "stage2"]).start("task")
+        self.assertEqual(len(self.runner.started), 1)
+
+    def test_denied_root_in_read_edit_write_rules(self) -> None:
+        deny = self.deny("E:\\Repo", Path("F:/b"))
+        for tool in ("Read", "Edit", "Write"):
+            for form in ("//e/Repo", "//e/[rR][eE][pP][oO]", "//f/b", "//f/[bB]"):
+                self.assertIn(f"{tool}({form})", deny)
+                self.assertIn(f"{tool}({form}/**)", deny)
+        # A whole drive: every path below it, and the drive itself.
+        self.assertIn("Write(//e/**)", self.deny("E:\\"))
+        # A root below the stage is denied too, the stage itself is not.
+        below = self.deny(self.STAGE + "\\private")
+        self.assertIn("Write(//d/work/stage/private/**)", below)
+        self.assertNotIn("Write(//d/work/stage/**)", below)
+
+    def test_started_run_denies_the_roots_given_at_construction(self) -> None:
+        contents: list = []
+        self.runner.before = lambda argv: contents.append(json.loads(settings_path(argv).read_text(encoding="utf-8")))
+        roots = [self.root / "repo"]
+        worker = self.worker(denied_roots=roots)
+        roots.clear()
+        worker.start("task")
+        for tool in ("Read", "Edit", "Write"):
+            self.assertIn(f"{tool}({rule_path(self.root / 'repo')}/**)", contents[0]["permissions"]["deny"])
+
+    def test_caller_cannot_remove_a_default_rule(self) -> None:
+        default = self.deny()
+        for roots in (("E:\\repo",), (self.HOME,), (self.RUN, self.HOME + "\\.ssh"), ("C:\\", "D:\\"), ("E:\\r",) * 3):
+            with self.subTest(roots):
+                deny = self.deny(*roots)
+                self.assertEqual(deny[: len(default)], default)
+                self.assertEqual(len(deny), len(set(deny)))
+
+    def test_no_extra_root_keeps_settings_as_before(self) -> None:
+        for stage in (self.STAGE, "C:\\Users\\x\\repo"):
+            before = worker_settings(self.HOME, stage, self.RUN)
+            for none in ((), []):
+                self.assertEqual(worker_settings(self.HOME, stage, self.RUN, none), before)
+            deny = before["permissions"]["deny"]
+            self.assertEqual({rule.split("(")[0] for rule in deny}, {"Glob", "Grep", "Edit", "Read"})
+        contents: list = []
+        self.runner.before = lambda argv: contents.append(settings_path(argv)) or contents.append(
+            json.loads(contents[0].read_text(encoding="utf-8"))
+        )
+        self.worker().start("task")
+        self.assertEqual(contents[1], worker_settings(self.root / "home", self.stage, contents[0].parent))
+
+
 class EnvTests(unittest.TestCase):
     def test_scrub(self) -> None:
         env = scrubbed_env(
