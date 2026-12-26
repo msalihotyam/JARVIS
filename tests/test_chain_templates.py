@@ -311,7 +311,10 @@ LIMIT_OLD = ("If Codex reports a usage limit, does not run or exits non-zero: ST
              "or the exit code.")
 LIMIT_FORM = "STATUS: BLOCKED; the LABEL line; COMMIT: {SHA}; CODEX STOP: usage_limit; FINDINGS: none"
 LIMIT_NEW = ("If Codex does not run or exits non-zero for any reason but its usage limit: STATUS: BLOCKED at once with the "
-             "exit code. If Codex reports its usage limit: stop at once and write ONLY this short form, one line each and "
+             "exit code. If Codex reports its usage limit: stop at once and read the output of every call of this round. "
+             "If any call returned a finding: verify it (step 2) and write the normal STATUS: BLOCKED report with its "
+             "finding lines and the reason, never the short form, which would erase them. Only when no call returned a "
+             "finding: write ONLY this short form, one line each and "
              f"nothing else: {LIMIT_FORM}. The CODEX STOP line may end in the time Codex printed, copied as printed "
              "(CODEX STOP: usage_limit until Dec 27th, 2026 1:33 AM). No CHECK, RUNS, REASON, NOTE or any other line: one "
              "more line makes the report a verdict that waits for a person.")
@@ -379,6 +382,21 @@ class SelfMadeSeverityTests(unittest.TestCase):
         for more in ("CHECK: read", "RUNS: codex exec", "REASON: usage limit", "NOTE: x"):
             with self.subTest(more=more):
                 self.assertFalse(conveyor.cdx_limit_only(report + more + "\n"))
+
+    def test_neg_a_finding_of_an_earlier_call_never_ends_in_the_short_form(self):  # CODEXQUOTA1FIX4 F1
+        text = conveyor.fill(self.texts["CDX"], **SAMPLE)
+        head, short = text.split("write ONLY this short form", 1)
+        self.assertTrue(head.endswith("Only when no call returned a finding: "))  # the condition stands on the order
+        self.assertIn("If any call returned a finding: verify it (step 2) and write the normal STATUS: BLOCKED", head)
+        self.assertNotIn("ONLY this short form", short)  # ordered once
+        (label,) = re.findall(r"LABEL: Codex [^\n\"`]*?tools off", text)
+        report = conveyor.fill(LIMIT_FORM, **SAMPLE).replace("the LABEL line", label).replace("; ", "\n") + "\n"
+        self.assertTrue(conveyor.cdx_limit_only(report))
+        for line in ("F1 MAJOR: a.py:3 - x", "- MAJOR: a.py:3 - x", "F1 MINOR: a.py:3 - x", "FINDINGS: 1 MAJOR",
+                     "FINDINGS: F1 MAJOR a.py:3"):
+            with self.subTest(line=line):  # call 1 found it, call 2 was stopped: a verdict that waits for a person
+                self.assertFalse(conveyor.cdx_limit_only(report + line + "\n"))
+                self.assertFalse(conveyor.cdx_limit_only(report.replace("FINDINGS: none", line)))
 
     def test_neg_machine_lines_unchanged(self):
         import hashlib

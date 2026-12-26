@@ -18683,6 +18683,19 @@ class TestAttentionSettle(Base):
         self.reruns({"CDX-SRCR2": "SRC"})
         self.assertEqual(self.ids(lanes), [])
 
+    def test_neg_an_entry_that_is_no_rerun_of_its_source_settles_nothing(self):  # CODEXQUOTA1FIX4 F13
+        t0 = self.t
+        self.landed("B,SRC", t0 + 100)
+        self.t = t0 + 200
+        for name, src in (("CDX-A", "B"), ("CDX-AR2", "B"), ("CDX-BR2X", "B"), ("CDX-A", "SRC"), ("CDX-SRCR1", "SRC"),
+                          ("CDX-SRCR0", "SRC"), ("CDX-SRCR02", "SRC"), ("CDX-SRCR100", "SRC"), ("CDX-SRC-R2", "SRC"),
+                          ("CLREV-SRCR2", "SRC")):
+            with self.subTest(f"{name} {src}"):
+                self.reruns({name: src})
+                self.assertEqual(self.ids({name: {"finished_ts": t0, "status": "FAIL"}}), [name])
+        self.reruns({"CDX-SRCR2": "SRC"})
+        self.assertEqual(self.ids({"CDX-SRCR2": {"finished_ts": t0, "status": "FAIL"}}), [])
+
     def test_neg_junk_and_future_landings_settle_nothing(self):  # ATTN1FIX review: budget, future ts, empty name
         t0 = self.t
         self.landed("A1", t0 + 10)
@@ -19474,6 +19487,26 @@ class TestCodexQuota(QuotaFixture, AutopilotBase):
                 self.c.quota_scan(lanes, self.t)
                 self.assertEqual(len(self.c.quota_named), want)
 
+    def test_neg_a_huge_time_does_not_stop_the_scan_or_free_a_review(self):  # CODEXQUOTA1FIX4 F7
+        self.read(self.quota(used=1.0, limit=False))
+        for t in (10 ** 400, -10 ** 400, 1 << 80, float("inf"), float("-inf"), float("nan"), True, None, "1", [1]):
+            with self.subTest(str(t)[:20]):
+                bad = {"CDX-HUGE": {**self.named(name="CDX-HUGE")["CDX-HUGE"], "finished_ts": t}}
+                self.c.quota_scan({**bad, **self.named()}, self.t)
+                self.assertEqual(self.c.quota_named, [self.t])
+        week = 7 * 24 * 3600
+        for ago, want in ((week - 1, 1), (week, 0), (0, 1)):
+            self.c.quota_scan(self.named(ago=ago), self.t)
+            self.assertEqual(len(self.c.quota_named), want, ago)
+        for t in (10 ** 400, float("inf"), float("nan"), True):
+            self.assertFalse(self.c.quota_free(t), str(t)[:20])
+        self.assertTrue(self.c.quota_free(self.t))
+        for at in (10 ** 400, -10 ** 400):  # F5: the same sum in the reader of the state
+            self.assertEqual(conveyor.quota_view(self.quota(checked_at=at), self.t), (None, "bad time in the Codex state"))
+        now = int(self.t)
+        for at, ok in ((now + 60, True), (now + 61, False), (now - 3540, True), (now - 3541, False)):
+            self.assertEqual(conveyor.quota_view(self.quota(checked_at=at), now)[1] is None, ok, at - now)
+
     def test_report_is_read_once(self):
         lanes = self.named()
         with mock.patch.object(conveyor, "report_pin", wraps=conveyor.report_pin) as pin:
@@ -19776,6 +19809,132 @@ class TestCodexQuotaChain(QuotaFixture, TestReviewAutoFix):
         why, new = self.step(more={"CDX-SRC": {**ln, "status": "PASS"}})  # the lane itself is not BLOCKED
         self.assertTrue(why)
         self.assertEqual(new, [])
+
+    def post(self, text=None, tek=None, ln=None, rec=None, **kw):
+        """step() after the train of a sampled slice landed and its second review CDX-SRC was stopped."""
+        p = self.root / "second.md"
+        p.write_text(self.REAL[0] if text is None else text, encoding="utf-8")
+        second = {**self.step_ln("CDX-SRC", "BLOCKED"), "finished_ts": self.t - 60, "report": str(p), **(ln or {})}
+        tk = {"reviewer": "CLREV", "n": 4, "sample": True, "files": ["jarvis/x.py"], "landed": "e" * 40,
+              "second": "CDX-SRC", **(tek or {})}
+        return self.step(done=("CLREV-SRC", "INT-SRC"), rec={"tekinc": tk, **(rec or {})}, tier="T1",
+                         more={"CDX-SRC": second, **kw.pop("more", {})}, **kw)
+
+    def rows(self):
+        p = self.root / "build" / "orch" / "tekinc.jsonl"
+        return p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+
+    def test_a_stopped_second_review_after_landing_is_rerun(self):  # CODEXQUOTA1FIX4 F14
+        orch = self.root / "build" / "orch"
+        orch.mkdir(parents=True, exist_ok=True)
+        row = json.dumps({"slice": "SRC", "sha": self.SHA, "reviewer": "CLREV", "second": "CDX",
+                          "missed_blocker": None, "missed_major": None, "missed_minor": None})
+        (orch / "tekinc.jsonl").write_text(row + "\n", encoding="utf-8")
+        self.state_is()
+        self.assertEqual(self.post(), (None, []))  # the limit still holds: asked again next pass
+        self.state_is(used=1.0, limit=False)
+        for text in self.REAL:
+            with self.subTest(text[:60]):
+                self.assertEqual(self.post(text), (None, ["CDX-SRCR2"]))
+        rec = self.ap["chain"][f"SRC@{self.SHA}"]
+        self.assertEqual(rec["steps"], ["CLREV-SRC", "INT-SRC"])  # the finished steps stay as they are
+        self.assertEqual((rec["tekinc"]["second"], rec["tekinc"]["landed"]), ("CDX-SRCR2", "e" * 40))
+        self.assertEqual(self.ap["cdx_reruns"], {"CDX-SRCR2": "SRC"})
+        self.assertNotIn("tekinc_count", self.ap)
+        self.assertEqual(self.rows(), [row])  # still one row of this slice for the orchestrator to fill
+        txt = self.prompt("CDX-SRCR2").read_text(encoding="utf-8")
+        self.assertIn("lane=CDX-SRCR2 ", txt.splitlines()[0])
+        for part in (self.SHA, "build/reports/CDX-SRCR2.md"):
+            self.assertIn(part, txt)
+
+    def test_a_second_review_stopped_again_gets_the_next_id(self):  # CODEXQUOTA1FIX4 F14
+        self.state_is(used=1.0, limit=False)
+        odd = self.root / "again.md"
+        odd.write_text(self.REAL[0], encoding="utf-8")
+        ln = {**self.step_ln("CDX-SRCR2", "BLOCKED"), "finished_ts": self.t - 60, "report": str(odd)}
+        self.assertEqual(self.post(tek={"second": "CDX-SRCR2"}, more={"CDX-SRCR2": ln}), (None, ["CDX-SRCR3"]))
+        self.assertEqual(self.post(tek={"second": "CDX-SRCR9"}, more={"CDX-SRCR9": ln}),
+                         ("CDX-SRCR9 usage limit: no rerun left", []))
+
+    def test_the_first_second_review_is_queued_as_before(self):
+        self.state_is()  # queueing does not wait for the limit, only the start of the row does
+        real = self.c.chain_step
+
+        def first(s, ln, lanes, ap, ids):
+            del ap["chain"][f"SRC@{self.SHA}"]["tekinc"]["second"], lanes["CDX-SRC"]
+            self.find_and_drop("CDX-SRC")
+            return real(s, ln, lanes, ap, ids)
+        with mock.patch.object(self.c, "chain_step", first):
+            self.assertEqual(self.post(), (None, ["CDX-SRC"]))
+        self.assertNotIn("cdx_reruns", self.ap)
+        self.assertEqual(len(self.rows()), 1)
+
+    def find_and_drop(self, name):
+        (self.root / ".claude/worktrees/wt/build/reports" / f"{name}.md").unlink(missing_ok=True)
+
+    def test_neg_a_second_review_with_a_verdict_is_never_run_again(self):  # CODEXQUOTA1FIX4 F14
+        self.state_is(used=1.0, limit=False)
+        ok = self.REAL[0]
+        for label, text, ln in (
+                ("finding beside the stop", ok.replace("FINDINGS: none", "F1 MAJOR: jarvis/x.py:1 - wrong"), {}),
+                ("finding and none", ok + "F1 MAJOR: jarvis/x.py:1 - wrong\n", {}),
+                ("pass report", ok.replace("BLOCKED", "PASS"), {}), ("lane passed", ok, {"status": "PASS"}),
+                ("other stop", ok.replace("usage_limit", "timeout"), {}), ("empty", "", {}),
+                ("another commit", ok.replace("c" * 40, "d" * 40), {}),
+                ("not finished", ok, {"finished": False}), ("held", ok, {"hold": True}),
+                ("no finish time", ok, {"finished_ts": None}), ("no report", ok, {"report": None})):
+            with self.subTest(label):
+                self.assertEqual(self.post(text, ln=ln), (None, []))
+                self.assertEqual(self.ap["chain"][f"SRC@{self.SHA}"]["tekinc"]["second"], "CDX-SRC")
+                self.assertNotIn("cdx_reruns", self.ap)
+        with mock.patch.object(self.c, "pin_ok", return_value=False):  # the report changed after the decision
+            self.assertEqual(self.post(), (None, []))
+        self.assertEqual(self.rows(), [])
+
+    def test_neg_a_second_review_with_a_verdict_is_not_held_over_its_report(self):  # CODEXQUOTA1FIX4 F14
+        self.state_is(used=1.0, limit=False)
+        stop, src = self.REAL[0], self.root / "copy.md"
+        verdict = stop.replace("FINDINGS: none", "F1 MAJOR: jarvis/x.py:1 - wrong")
+        passed = stop.replace("BLOCKED", "PASS")
+        for label, text, status, held in (("finding", verdict, "BLOCKED", False), ("pass", passed, "PASS", False),
+                                          ("stopped", stop, "BLOCKED", True)):
+            for change in ("edited", "copy gone"):
+                with self.subTest(label, change=change):
+                    src.write_text(text, encoding="utf-8")
+                    pin = {"sha256": hashlib.sha256(src.read_bytes()).hexdigest(), "decision": status}
+                    ln = {"status": status, "report_pin": pin, "report_src": str(src)}
+                    if change == "copy gone":
+                        src.unlink()
+                    lanes, real = {}, self.c.chain_step
+
+                    def seen(s, x, ls, ap, ids):
+                        lanes.update(ls)
+                        return real(s, x, ls, ap, ids)
+                    with mock.patch.object(self.c, "chain_step", seen), mock.patch.object(self.c, "event") as ev:
+                        self.assertEqual(self.post(text + ("\n" if change == "edited" else ""), ln=ln), (None, []))
+                    got = lanes["CDX-SRC"]
+                    self.assertEqual(got.get("hold"), "report_changed" if held else None)
+                    self.assertEqual((got.get("status"), got.get("report_pin")), (None, None) if held else (status, pin))
+                    self.assertEqual([c.args[0] for c in ev.call_args_list], ["report_changed"] if held else [])
+
+    def test_a_rerun_does_not_touch_the_sample_rows(self):  # CODEXQUOTA1FIX4 F14: its row exists already
+        self.state_is(used=1.0, limit=False)
+        (self.root / "build" / "orch" / "tekinc.jsonl").mkdir(parents=True)
+        self.assertEqual(self.post(), (None, ["CDX-SRCR2"]))
+
+    def test_neg_only_the_recorded_codex_second_review_is_rerun(self):  # CODEXQUOTA1FIX4 F14
+        self.state_is(used=1.0, limit=False)
+        for second in (None, 7, True, [], ["CDX-SRC"], {}, "", "CDX-OTHER", "CLREV-SRC", "INT-SRC", "SRC", "cdx-src",
+                       "CDX-SRCR1", "CDX-SRCR02", "CDX-SRCR99", "CDX-SRC\n", "CDX-SRCR2"):  # the last one has no lane
+            with self.subTest(repr(second)):
+                self.assertEqual(self.post(tek={"second": second}), (None, []))
+        # Codex reviewed first: the second review is Claude's and has no usage limit form
+        self.assertEqual(self.step(done=("CDX-SRC", "INT-SRC"), tier="T1", rec={"tekinc": {
+            "reviewer": "CDX", "n": 4, "sample": True, "files": ["jarvis/x.py"], "landed": "e" * 40, "second": "CDX-SRC"}}),
+            (None, []))
+        for tek in ({"sample": False}, {"landed": None}, {"landed": "e" * 39}, {"files": "jarvis/x.py"}, {"files": [1]}):
+            with self.subTest(str(tek)):
+                self.assertEqual(self.post(tek=tek), (None, []))
 
     def test_rerun_waits_for_the_end_of_the_limit(self):
         day = 24 * 3600

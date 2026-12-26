@@ -2399,7 +2399,8 @@ def quota_view(state, now):
     if not isinstance(q, dict):
         return None, "no quota in the Codex state"
     at = q.get("checked_at")
-    if type(at) is not int or not 0 <= now - at + 60 <= QUOTA_MAX_AGE_S:  # 60 s: the clocks may differ a little
+    # 60 s: the clocks may differ a little; compared, never subtracted: a huge int does not fit a float
+    if type(at) is not int or not now + 60 - QUOTA_MAX_AGE_S <= at <= now + 60:
         return None, "bad time in the Codex state"
     if q.get("limit_reached", True) is not True or type(q.get("has_credits", False)) is not bool:
         return None, "bad limit in the Codex state"
@@ -3028,7 +3029,8 @@ class Conveyor:
         seen, named = {}, []
         for name, ln in lanes.items():
             t = ln.get("finished_ts") if isinstance(ln, dict) and name.upper().startswith("CDX-") else None
-            if type(t) not in (int, float) or not 0 <= now - t < QUOTA_WEEK_MIN * 60 or ln.get("status") != "BLOCKED":
+            # compared, never subtracted: a huge int in one row must not end the scan
+            if type(t) not in (int, float) or not now - QUOTA_WEEK_MIN * 60 < t <= now or ln.get("status") != "BLOCKED":
                 continue
             hit = self.quota_reports.get((name, t))
             if hit is None:
@@ -3084,7 +3086,7 @@ class Conveyor:
             return False  # an unreadable state later on is no proof that the credits are gone
         if v and v["asked"] >= since and not v["limit"]:
             return True
-        return bool(last and since < quota_back(last) <= now) or now - since >= QUOTA_WEEK_MIN * 60
+        return bool(last and since < quota_back(last) <= now) or since <= now - QUOTA_WEEK_MIN * 60
 
     def quota_json(self):
         """status.json's codex_quota fields, or None."""
@@ -7797,8 +7799,8 @@ class Conveyor:
                     reruns = (self.auto_state() or {}).get("cdx_reruns")
                     reruns = reruns if isinstance(reruns, dict) else {}
                 src = (reruns or {}).get(n)  # the chain's own record: an id is never read as a rerun by its spelling
-                if not isinstance(src, str) or len(src) > SERIES_ID_MAX:
-                    src = None
+                if not isinstance(src, str) or len(src) > SERIES_ID_MAX or cdx_run_no(src, n) < 2:
+                    src = None  # an entry that is no rerun of that source says nothing
                 # ATTN1FIX: a letter-ending root and its members settle each other
                 # a recorded rerun has the series of its source alone: its own spelling may name another slice
                 sid, *low = series_stems(src or n) or [n]
@@ -9411,9 +9413,12 @@ class Conveyor:
                     or not isinstance(rec.get("at"), (int, float))):
                 return f"malformed chain record {key}"
         post = len(done) >= len(wanted)  # TEKINC1: a sampled slice's second review, after its train landed
-        if post and not (tk.get("sample") is True and "second" not in tk and SHA_RE.fullmatch(str(tk.get("landed")))
+        if post and not (tk.get("sample") is True and SHA_RE.fullmatch(str(tk.get("landed")))
                          and isinstance(tk.get("files"), list) and all(isinstance(p, str) for p in tk["files"])
                          if tk else False):
+            return None
+        again = post and "second" in tk  # CODEXQUOTA1FIX4: queued before; only a quota stop of it is run again
+        if again and (TEKINC_OTHER[tk["reviewer"]] != "CDX" or not cdx_run_no(src, tk["second"])):
             return None
         if not done and not self.commit_gate(src, ln, sha, self.built_on(src, set(ids) | set(lanes), ap)):
             return None  # CONVCOMMIT1: the lane's branch is not at the reported commit (yet)
@@ -9427,12 +9432,17 @@ class Conveyor:
         polish = []  # U1RULE1/U1RULE2B: (step, MINOR/NIT line) of a T1/T2 chain, checked against its files below
         autos = []  # STUCKFIX1: the same for a PASS review whose prose names a graver severity
         rerun = None  # CODEXQUOTA1: the new id of a CDX step the usage limit stopped before it reviewed
-        for d in [] if post else done:  # every earlier step, so the INT stands on all of its reviews
+        # every earlier step, so the INT stands on all of its reviews
+        for d in done if not post else [tk["second"]] if again else []:
             prev = lanes.get(d)
-            if not prev or not prev.get("finished") or prev.get("hold") or not self.pin_ok(d, prev):
-                return None  # not dispatched yet, still running, or its report changed after the decision
+            if not prev or not prev.get("finished") or prev.get("hold"):
+                return None  # not dispatched yet or still running
+            if post and not (prev.get("status") == "BLOCKED" and cdx_limit_only(chain_report(prev))):
+                return None  # the second review has its verdict: never run again, nor held here over its report
+            if not self.pin_ok(d, prev):
+                return None  # its report changed after the decision
             text = chain_report(prev) if d.startswith("CDX-") else None  # read once (CDXSTATUS1)
-            if (d == done[-1] and prev.get("status") == "BLOCKED" and cdx_limit_only(text)
+            if ((post or d == done[-1]) and prev.get("status") == "BLOCKED" and cdx_limit_only(text)
                     and chain_commit(text) == sha):
                 if not self.quota_free(prev.get("finished_ts")):
                     return None  # CODEXQUOTA1: not reviewed; asked again every pass until the limit is over
@@ -9442,8 +9452,10 @@ class Conveyor:
                     n += 1  # queued by hand (not this chain's step), or the review id of a slice named <src>R<n>
                 if n > CDX_RERUN_MAX:
                     return f"{d} usage limit: no rerun left"
-                rerun, done = f"CDX-{src}R{n}", done[:-1]
+                rerun, done = f"CDX-{src}R{n}", done if post else done[:-1]
                 break
+            if post:
+                return None  # a usage limit report of another commit: the orchestrator reads it
             if text is not None and chain_status_contradicts(text):  # CDXSTATUS1: fail closed, never guess
                 return f"{d} status/findings contradict"
             if prev.get("status") != "PASS":
@@ -9642,7 +9654,7 @@ class Conveyor:
             dest.parent.mkdir(parents=True, exist_ok=True)
             if not self.write_atomic(dest, text):
                 raise OSError(f"{new['prompt']} not written")
-        if post:  # TEKINC1: one sample row; the orchestrator fills the missed_* counts
+        if post and not again:  # TEKINC1: one sample row (a rerun has it already); the orchestrator fills the missed_* counts
             # TEKINC1PSFIX: after the prompt is written, once per slice@sha, never through a link or a non-file
             row = json.dumps({"slice": src, "sha": sha, "reviewer": tk["reviewer"], "second": step,
                               "missed_blocker": None, "missed_major": None, "missed_minor": None})
