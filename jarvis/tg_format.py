@@ -6,13 +6,15 @@ lengths count UTF-16 code units, as Telegram expects. Anything it does not
 recognise, or cannot close, stays in the text unchanged. A small markdown table
 becomes one "pre" entity of aligned text (table_to_pre); one that is refused
 stays as it was written, markup included. validate_entities lets a sender
-re-check a list before it goes out. No I/O; stdlib only.
+re-check a list before it goes out. A long text is cut into several messages
+later, so MAX_ENTITIES counts per message, not per text. No I/O; stdlib only.
 """
 
 import re
 
 ALLOWED_TYPES = frozenset({"bold", "italic", "code", "pre"})
 MAX_ENTITIES = 100  # Telegram's per-message cap
+_MESSAGE_UNITS = 4096  # Telegram's longest message, in UTF-16 units
 _KEYS = frozenset({"type", "offset", "length"})
 _LANG = re.compile(r"[A-Za-z0-9_+#.-]*")
 _TICKS = re.compile("`+|\n")
@@ -190,7 +192,7 @@ def table_to_pre(lines):
     if cols > MAX_TABLE_COLS or any(len(row) != cols for row in rows):
         return None
     del rows[1]
-    rows = [[_parse(c.replace("\\|", "|"), [MAX_ENTITIES], False)[0] for c in row] for row in rows]
+    rows = [[_parse(c.replace("\\|", "|"), [], 0, 0)[0] for c in row] for row in rows]
     sizes = [[_width(c) for c in row] for row in rows]
     if any(w is None for row in sizes for w in row):
         return None
@@ -264,8 +266,18 @@ def _tables(s):
     return found
 
 
-def _parse(s, room, nested, tables=()):
-    """Return (plain, entities) for s; room = [entities still allowed]; tables from _tables(s)."""
+def _full(starts, at, nested):
+    """True when one more entity at `at` could be the 101st of one message, wherever the text is cut.
+    One outer span never holds more than that either: nesting stays shallow and the work linear."""
+    if nested and len(starts) - nested >= MAX_ENTITIES - 1:
+        return True
+    return len(starts) >= MAX_ENTITIES and at - starts[-MAX_ENTITIES] < _MESSAGE_UNITS
+
+
+def _parse(s, starts, base, nested, tables=()):
+    """Return (plain, entities) for s, which begins at offset base of the whole plain text; starts = where the
+    entities so far begin in it, in order (new ones are added); nested = how many there were with the outer
+    span that holds s, or 0; tables from _tables(s)."""
     out, ents, pos = [], [], 0
     i, n, tokens = 0, len(s), _code_tokens(s)
     memo = {"**": {}, "*": {}, "_": {}}
@@ -278,10 +290,10 @@ def _parse(s, room, nested, tables=()):
     while i < n:
         if i in tables:
             end, body = tables[i]
-            if body is None or room[0] <= 0:
-                body = s[i:end]  # literal, or no entity left: never parsed for markup
+            if body is None or _full(starts, base + pos, nested):
+                body = s[i:end]  # literal, or no entity left here: never parsed for markup
             else:
-                room[0] -= 1
+                starts.append(base + pos)
                 ents.append({"type": "pre", "offset": pos, "length": _u16(body)})
             emit(body)
             i = end
@@ -302,11 +314,12 @@ def _parse(s, room, nested, tables=()):
                     body = body[:-1]
             # Telegram: bold/italic may not contain code or pre, so there the span stays literal;
             # a double-backtick span is not supported and stays literal everywhere
-            if nested or not closed or size == 2 or room[0] <= 0 or (fence and not body.strip()):
+            if nested or not closed or size == 2 or (fence and not body.strip()) \
+                    or _full(starts, base + pos, nested):
                 emit(s[i:end])
                 i = end
                 continue
-            room[0] -= 1
+            starts.append(base + pos)
             ents.append({"type": "pre" if fence else "code", "offset": pos, "length": _u16(body)})
             emit(body)
             i = end
@@ -321,15 +334,15 @@ def _parse(s, room, nested, tables=()):
             close = _find_close(s, after, mark, memo[mark], tables, tokens)
             # every check by index first: a rejected opener must not copy up to a far closer
             ok = (close > after and not s[after].isspace()
-                  and not s[close - 1].isspace() and room[0] > 0
+                  and not s[close - 1].isspace() and not _full(starts, base + pos, nested)
                   and (mark != "_" or i == 0 or not s[i - 1].isalnum()))
             if not ok:
                 emit(mark)
                 i = after
                 continue
             inner = s[after:close]
-            room[0] -= 1
-            sub_plain, sub_ents = _parse(inner, room, True)
+            starts.append(base + pos)
+            sub_plain, sub_ents = _parse(inner, starts, base + pos, nested or len(starts))
             kind = "bold" if mark == "**" else "italic"
             ents.append({"type": kind, "offset": pos, "length": _u16(sub_plain)})
             for e in sub_ents:
@@ -347,7 +360,7 @@ def _parse(s, room, nested, tables=()):
 
 def to_entities(text):
     """Return (plain, entities); unknown or unmatched markup stays as plain text."""
-    plain, ents = _parse(text, [MAX_ENTITIES], False, _tables(text))
+    plain, ents = _parse(text, [], 0, 0, _tables(text))
     ents.sort(key=lambda e: (e["offset"], -e["length"]))
     return plain, ents
 

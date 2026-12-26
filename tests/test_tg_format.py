@@ -36,8 +36,12 @@ def _pre_source(text, i, body):
 
 def loss(text, plain, ents):
     """None when plain is text without the markers of ents (a drawn table aside), else what went wrong."""
-    if validate_entities(plain, ents) is not None:
-        return validate_entities(plain, ents)
+    starts = [e["offset"] for e in ents]
+    for k in range(0, max(len(ents) - 50, 1), 50):  # the cap is per message: a long text is checked in runs of 100
+        if validate_entities(plain, ents[k:k + 100]) is not None:
+            return validate_entities(plain, ents[k:k + 100])
+    if any(later - first < 4096 for first, later in zip(starts, starts[100:])):
+        return "more than 100 entities within one message"
     index, units = {}, 0  # UTF-16 offset -> position in plain
     for k, ch in enumerate(plain + "\0"):
         index[units] = k
@@ -185,6 +189,30 @@ class TgFormatTests(unittest.TestCase):
         self.assertTrue(plain.endswith("a *b* c"))
         too_many = [ent("bold", 0, 1)] * 101
         self.assertIn("more than 100", validate_entities("x", too_many))
+
+    def test_entity_cap_counts_per_message_not_per_text(self):
+        first = "*w* " * 100
+        for one, kind in (("*x*", "italic"), ("**x**", "bold"), ("`x`", "code"), ("```\nx\n```", "pre"),
+                          ("| x |\n| - |\n| 1 |", "pre")):
+            for far, formatted in ((4095, False), (4096, True)):  # from the start of the 100th entity back
+                with self.subTest(one=one, far=far):
+                    plain, ents = to_entities(first + "." * (far - 201) + "\n" + one)
+                    self.assertEqual([e["type"] for e in ents[100:]], [kind] * formatted)
+                    self.assertEqual(plain.endswith(one), not formatted)
+        # offsets are UTF-16 units and a nested span counts at its own place in the whole text
+        self.assertEqual(len(to_entities(first + "😀" * 1948 + "*x*")[1]), 101)
+        self.assertEqual(len(to_entities(first + "😀" * 1947 + ".*x*")[1]), 100)
+        plain, ents = to_entities("*w* " * 99 + "." * 3894 + "**ab *c* d**")
+        self.assertEqual(ents[99:], [ent("bold", 4092, 8)])
+        self.assertTrue(plain.endswith("ab *c* d"))
+        plain, ents = to_entities("*w* " * 99 + "." * 3895 + "**ab *c* d**")
+        self.assertEqual(ents[99:], [ent("bold", 4093, 6), ent("italic", 4096, 1)])
+
+    def test_neg_one_span_holds_at_most_100_entities_however_long(self):
+        plain, ents = to_entities("**" + "*w* " * 99 + "." * 5000 + " *x* y**")
+        self.assertEqual((len(ents), ents[0]["type"], plain[-5:]), (100, "bold", "*x* y"))
+        self.assertEqual(len(to_entities("**" + "*w* " * 98 + "." * 5000 + " *x* y**")[1]), 100)
+        self.assertEqual(len(to_entities("*" * 100000)[1]), 100)  # no recursion per message length
 
     def test_neg_unclosed_runs_scan_linear(self):
         # every failed opener used to rescan to the end of the line (quadratic, ~16x here); 4x text
