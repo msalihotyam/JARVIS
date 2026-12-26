@@ -241,7 +241,7 @@ class MismatchTests(Case):
         deck.plain["ppt/media/image7.png"] = b"\x89PNG x"
         self.says(MISMATCH, deck)
 
-    def test_changed_text_of_a_field_or_line_break_fails(self) -> None:
+    def test_changed_text_around_a_line_break_fails(self) -> None:
         old = Deck().swap(S1, para("Beta"), para("Be", "<a:br/>", "ta"))
         self.says(MISMATCH, Deck().swap(S1, para("Beta"), para("Beta", "<a:br/>")), original=old)
         self.says(MISMATCH, Deck().swap(S1, "Alpha", "A").swap(S1, para("Beta"), para("Be", "ta", "<a:br/>")), original=old)
@@ -773,6 +773,49 @@ class NotCheckedTests(Case):
                     self.says(pptx_verify.BAD_XML, bad)
                     self.says(pptx_verify.BAD_XML, RAW, original=bad)
 
+    def test_long_namespace_is_refused_before_the_part_is_parsed(self) -> None:
+        good, bad = "u" * 256, "u" * 257
+        forms = ('<x xmlns:k="{}"/>', "<x xmlns:k='{}'/>", '<x xmlns="{}"/>', '<x\n\txmlns:k\r\n = \n"{}"/>',
+                 '<x a="1" xmlns:\u00e9="{}"/>')
+        for form in forms:
+            for code in ("utf-8", "utf-16", "utf-16-le", "utf-16-be"):
+                with self.subTest(form, code=code):
+                    last, over = (form.format(uri).encode(code) for uri in (good, bad))
+                    self.assertEqual(len(pptx_verify._Reader(last, [99]).top.kids), 1)
+                    with mock.patch.object(pptx_verify.expat, "ParserCreate") as parser:
+                        with self.assertRaisesRegex(pptx_verify._Stop, pptx_verify.BAD_XML):
+                            pptx_verify._Reader(over, [99])
+                    parser.assert_not_called()
+        for uri in ("&#117;", "u&#x1F600;", "\u0436", "u" * 251 + "\U0001F600", "\u20ac"):  # would widen every name
+            with self.subTest(uri[:6]), self.assertRaisesRegex(pptx_verify._Stop, pptx_verify.BAD_XML):
+                pptx_verify._Reader(f"<x xmlns:k='{uri}'/>".encode("cp1252" if uri == "\u20ac" else "utf-8"), [99])
+        plain, crafted = (self.as_binary(self.binary(body=f'<x xmlns:k="{uri}"/>')) for uri in (good, bad))
+        self.says(MATCH, plain, TITLE, {**TITLE, "text": "Plan"}, original=plain)
+        self.says(pptx_verify.BAD_XML, crafted, TITLE, original=crafted)
+
+    def test_large_part_is_refused_before_it_is_parsed(self) -> None:
+        with mock.patch.object(pptx_verify, "MAX_PART", 50):
+            self.assertEqual(pptx_verify._Reader(b"<x>" + b" " * 43 + b"</x>", [99]).top.kids[0].tag, "x")
+            with mock.patch.object(pptx_verify.expat, "ParserCreate") as parser:
+                with self.assertRaisesRegex(pptx_verify._Stop, pptx_verify.BAD_XML):
+                    pptx_verify._Reader(b"<x>" + b" " * 44 + b"</x>", [99])
+            parser.assert_not_called()
+        self.assertEqual(pptx_verify.MAX_PART, 8 * 1024 * 1024)
+        for name in ("[Content_Types].xml", "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", S1):
+            with self.subTest(name), zipfile.ZipFile(io.BytesIO(RAW)) as box:
+                size = max(len(box.read(one)) for one in box.namelist())
+                with mock.patch.object(pptx_verify, "MAX_PART", size):
+                    self.says(MATCH, RAW, TITLE, {**TITLE, "text": "Plan"})
+                    large = rewrite(RAW, name, box.read(name).decode() + " " * size)
+                    self.says(pptx_verify.BAD_XML, large, TITLE, original=large)
+
+    def test_names_of_a_tag_beyond_the_count_are_not_copied(self) -> None:
+        reader = pptx_verify._Reader(b"<x/>", [9])
+        reader.left[0] = 1
+        with self.assertRaisesRegex(pptx_verify._Stop, pptx_verify.BAD_XML):
+            reader.start("y", {"a": "", "b": ""})
+        self.assertNotIn("a", reader.short)
+
     def test_depth_of_the_xml_is_limited(self) -> None:
         def deep(more: int) -> bytes:  # p:sld, p:cSld and p:spTree are open around it
             return self.as_binary(self.binary(body="<x>" * more + "</x>" * more))
@@ -1019,9 +1062,36 @@ class NotCheckedTests(Case):
     def test_loose_text_between_the_replaced_runs_is_refused(self) -> None:
         deck = Deck().swap(S1, run("Beta"), run("Be") + "loose" + run("ta"))
         self.says(pptx_verify.NO_TARGET, RAW, {**BULLET, "bullet": "Belooseta"}, original=deck)
-        self.says(pptx_verify.NO_BULLET, RAW, BULLET, original=deck)
+        self.says(pptx_verify.NO_TARGET, RAW, BULLET, original=deck)
         deck = Deck().swap(S1, run("Plan", BOLD), run("Pl", BOLD) + "loose" + run("an", BOLD))
         self.says(pptx_verify.NO_TARGET, RAW, TITLE, original=deck)
+
+    def test_bullet_beside_text_that_is_not_in_a_run_field_or_break_is_refused(self) -> None:
+        ext = '<a:extLst><a:ext uri="u">{}</a:ext></a:extLst>'
+        forms = {
+            "format of a run": run("Beta", f"<a:rPr>{ext.format('<x>note</x>')}</a:rPr>"),
+            "text element there": run("Beta", f"<a:rPr>{ext.format('<a:t>note</a:t>')}</a:rPr>"),
+            "format of the paragraph": f"<a:pPr>{ext.format('note')}</a:pPr>" + run("Beta"),
+            "format of the end": run("Beta") + f"<a:endParaRPr>{ext.format('<x>note</x>')}</a:endParaRPr>",
+            "format of a field": f'<a:fld id="1" type="x"><a:rPr>{ext.format("note")}</a:rPr><a:t>Beta</a:t></a:fld>',
+            "choice": run("Be") + f"<mc:AlternateContent {MC}><mc:Choice>{run('ta')}</mc:Choice></mc:AlternateContent>",
+            "unknown element": run("Beta") + "<x>note</x>",
+            "loose": run("Beta") + "note",
+            "loose in a run": "<a:r>note<a:t>Beta</a:t></a:r>",
+            "text without a run": run("Be") + "<a:t>ta</a:t>",
+            "break in a run": "<a:r><a:t>Beta</a:t><a:br/></a:r>",
+            "text in a break": run("Beta") + "<a:br>note</a:br>",
+        }
+        for name, words in forms.items():
+            with self.subTest(name):
+                old = Deck().swap(S1, para("Alpha"), f"<a:p>{words}</a:p>")
+                new = Deck().swap(S1, para("Alpha"), f"<a:p>{words}</a:p>").swap(S1, para("Beta"), para("Gamma"))
+                self.says(pptx_verify.NO_TARGET, new, BULLET, original=old)
+
+    def test_bullet_beside_empty_extension_data_is_found(self) -> None:
+        words = '<a:p><a:r><a:rPr><a:extLst>\n<a:ext uri="u"><x v="Beta"/><a:t/></a:ext></a:extLst></a:rPr><a:t>One</a:t></a:r></a:p>'
+        old, new = (Deck().swap(S1, para("Alpha"), words).swap(S1, para("Beta"), para(text)) for text in ("Beta", "Gamma"))
+        self.says(MATCH, new, BULLET, original=old)
 
     def test_paragraph_format_that_is_not_first_is_refused(self) -> None:
         self.replaced("Beta", '<a:pPr lvl="1"/>')
@@ -1137,10 +1207,16 @@ class PrefixTests(Case):
 
     def test_two_prefixes_of_one_namespace_are_told_apart(self) -> None:
         both = '<p:x xmlns:k="urn:1" xmlns:n="urn:1">{}</p:x><p:pic>'
-        for one, other in (("<k:y/>", "<n:y/>"), ('<p:y k:a="1"/>', '<p:y n:a="1"/>')):
+        for one, other in (("<k:y/>", "<n:y/>"), ('<p:y k:a="1"/>', '<p:y n:a="1"/>'),
+                           ('<k:v n:v="1"/>', '<n:v k:v="1"/>'), ('<n:v k:v="1"/>', '<k:v n:v="1"/>'),
+                           ('<k:v n:a="1" k:b="1"/>', '<n:v k:a="1" k:b="1"/>'),
+                           ('<p:y k:a="1" n:b="1"/>', '<p:y n:a="1" k:b="1"/>')):
             old, new = (Deck().swap(S1, "<p:pic>", both.format(kid)) for kid in (one, other))
             self.says(MATCH, old, original=old)
             self.says(MISMATCH, new, original=old)
+        old, new = (Deck().swap(S1, "<p:pic>", both.format(kid)) for kid in (
+            '<k:v n:v="1" k:a="2"/>', '<k:v k:a="2" n:v="1"/>'))
+        self.says(MATCH, new, original=old)  # the order of attributes says nothing
         # behind the element with the two there is one again
         after = Deck().swap(S1, "<p:pic>", both.format("") + "<p:z/>")
         self.says(MATCH, after, original=after)
@@ -1180,9 +1256,8 @@ class PrefixTests(Case):
         self.says(MISMATCH, other, original=old)
 
     def test_namespace_caps(self) -> None:
-        with mock.patch.object(pptx_verify, "MAX_NAMESPACE", 90):
-            self.says(MISMATCH, self.deck("u" * 90))
-            self.says(pptx_verify.BAD_NAMESPACE, self.deck("u" * 91))
+        self.says(MISMATCH, self.deck("u" * 256))
+        self.says(pptx_verify.BAD_XML, self.deck("u" * 257))
 
 
 class EmptyRunTests(Case):

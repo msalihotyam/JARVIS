@@ -17,6 +17,8 @@ number is the one at the moment of the step, so after the steps before it:
   {"op": "move_slide", "slide": 2, "to": 1}   "to" is its number afterwards
 A bullet is the one paragraph of the slide that says just the old text at that moment. No such paragraph, or more than
 one, is refused; so is one outside a text placeholder that stands directly on the slide. "\\n" is a line break.
+Text counts in runs, fields and line breaks directly in a paragraph. Where a paragraph of the slide has text anywhere
+else, in extension data too, no bullet is looked up: what the slide shows is not known.
 
 Text is replaced only in a paragraph of plain runs and breaks; what their formats may hold is a closed list (_PLAIN).
 A link, a field, a picture or anything unknown in it, at any depth, is refused: its loss would not be seen.
@@ -39,7 +41,8 @@ A part that the original does not have and no step explains is a change, an empt
 A slide id and the number (idx) of a placeholder that an added slide copies are plain digits: no sign, no blank, no
 leading zero. Another spelling is refused in the original and a change in the result. The idx of any other placeholder
 is not read as a number; it has to stay as it is. A DOCTYPE is refused in every part that is read here, and so is a deck
-of which more than MAX_NODES things would be kept, or that goes deeper than MAX_DEPTH.
+of which more than MAX_NODES things would be kept, or that goes deeper than MAX_DEPTH. So is, before it is parsed, a
+part above MAX_PART and one with a namespace, or text that looks like one, that is not plain ASCII within MAX_NAMESPACE.
 """
 from __future__ import annotations
 
@@ -59,7 +62,8 @@ MISMATCH = "mismatch"
 MAX_STEPS = 200
 MAX_TEXT = 20_000     # characters of one text
 MAX_BULLETS = 100     # of one added slide
-MAX_NAMESPACE = 500   # characters of one namespace; it is copied into every name
+MAX_NAMESPACE = 256   # characters of one namespace as written, all of them ASCII; it is copied into every name
+MAX_PART = 8 * 1024 * 1024  # bytes of one part that is parsed
 MAX_TOTAL = 500_000   # characters of all new texts
 MAX_LINES = 7_500     # of the texts of one step; the editor writes no slide with that many
 MAX_PLACES = 100      # placeholders of a layout from which a slide is added
@@ -72,8 +76,7 @@ NO_RESULT = "unverifiable:result"
 NO_TARGET = "unverifiable:target"            # the place is not there, or holds more than plain text
 NO_BULLET = "unverifiable:bullet"            # the old text stands nowhere on the slide, or more than once
 NO_LAYOUT = "unverifiable:layout"            # no layout from which the added slide can be foretold
-BAD_NAMESPACE = "unverifiable:namespace"
-BAD_XML = "unverifiable:xml"                 # a DOCTYPE, or more or deeper XML than is read here
+BAD_XML = "unverifiable:xml"                 # a DOCTYPE, or more, longer or deeper XML than is read here
 SECTIONS = "unverifiable:sections"           # sections or custom shows list the slides a second time
 
 _A = "http://schemas.openxmlformats.org/drawingml/2006/main "
@@ -180,7 +183,7 @@ class _Node:
                  ns: tuple = ()) -> None:
         self.tag, self.attrs, self.text, self.ns = tag, attrs, text, ns
         self.kids: list[_Node] = [] if kids is None else kids
-        self.said: str | None = None     # of a paragraph on an opened slide: its words
+        self.said: str | None = None     # of a paragraph on an opened slide: its words, if they are known
         self.plain = False               # of a paragraph: found to hold nothing but plain text
 
 
@@ -200,6 +203,15 @@ def _find(node: _Node | None, *tags: str) -> _Node | None:
     return node
 
 
+def _has_bad_namespace(blob: bytes) -> bool:
+    """Told from the bytes: the parser copies it into every name of a tag, and one wide character makes them all wide."""
+    wide = "utf-16-be" if blob[:1] in (b"\0", b"\xfe") else "utf-16-le" if blob[1:2] in (b"\0", b"\xfe") else ""
+    if wide:  # the parser tells it by the same two bytes; in all else that it reads, ASCII is itself
+        blob = blob.decode(wide, "replace").encode()
+    return re.search(rb"""(?<=[ \t\r\n])xmlns[^ \t\r\n=]*[ \t\r\n]*=[ \t\r\n]*"""
+                     rb"""(["'])(?!(?:(?!\1|&\#)[\0-\x7f]){0,%d}\1)""" % MAX_NAMESPACE, blob) is not None
+
+
 class _Reader:
     """One XML part as nodes. Comments and instructions are nodes too, so an added one is a change."""
 
@@ -213,6 +225,8 @@ class _Reader:
         self.bound: dict[str, int] = {}              # how many prefixes a namespace has just now
         self.short: dict[str, tuple[str, str]] = {}  # name as the parser gives it: name without prefix, prefix
         self.keep = [False]                          # whether blank text counts, for every open element
+        if len(blob) > MAX_PART or _has_bad_namespace(blob):
+            raise _Stop(BAD_XML)
         parser = expat.ParserCreate(namespace_separator=" ")
         parser.buffer_text = True
         parser.namespace_prefixes = True
@@ -243,8 +257,6 @@ class _Reader:
     def scope(self, prefix: str | None, uri: str | None) -> None:
         self.count(1)
         uri = uri or ""  # xmlns="" takes the default namespace away; no prefix can be taken away
-        if len(uri) > MAX_NAMESPACE:
-            raise _Stop(BAD_NAMESPACE)
         known = self.names.setdefault(prefix, [""])
         if uri != known[-1]:
             self.new.append((prefix, uri))
@@ -258,7 +270,8 @@ class _Reader:
         self.bound[known[-1]] += 1
 
     def start(self, tag: str, attrs: dict[str, str]) -> None:
-        if len(self.path) > MAX_DEPTH:  # the document itself is one of them
+        # the document itself is one of the open; a tag that the count will refuse gets no second copy of its names
+        if len(self.path) > MAX_DEPTH or len(attrs) > self.left[0]:
             raise _Stop(BAD_XML)
         for name in (tag, *attrs):
             if name not in self.short:
@@ -266,7 +279,7 @@ class _Reader:
                 local, _, prefix = rest.partition(" ")
                 self.short[name] = (f"{uri} {local}" if local else uri, prefix)
         # a prefix is told by the declarations, unless its namespace has two of them
-        unsure = sorted(self.short[name] for name in (tag, *attrs) if self.bound.get(name.partition(" ")[0], 0) > 1)
+        unsure = [self.short[name] for name in (tag, *sorted(attrs)) if self.bound.get(name.partition(" ")[0], 0) > 1]
         tag, attrs = self.short[tag][0], {self.short[name][0]: value for name, value in attrs.items()}
         node = _Node(tag, attrs, ns=(*self.new, *unsure))
         self.new.clear()
@@ -418,28 +431,26 @@ def _place(shape: _Node) -> str | None:
     return None if node is None else node.attrs.get("type", "obj")
 
 
-def _says(paragraph: _Node) -> str:
-    """All words in it, whatever holds them, in the order of the file. Comments are no words."""
-    out: list[str] = []
-    todo: list[_Node | str] = [paragraph]
+def _says(paragraph: _Node) -> str | None:
+    """Its words: the texts of the runs and fields, and the line breaks, that stand directly in it. None if there is
+    text anywhere else in it: what a slide shows of that is not known. Comments are no words."""
+    shown: list[_Node] = []
+    for kid in paragraph.kids:
+        shown += [kid] if kid.tag == _A + "br" else [one for one in kid.kids if one.tag == _A + "t"] \
+            if kid.tag in (_A + "r", _A + "fld") else []
+    known, clear, todo = {id(one) for one in shown}, True, [paragraph]
     while todo:
         node = todo.pop()
-        if isinstance(node, str):
-            out.append(node)
-            continue
         if node.tag in ("#comment", "#instruction"):
             continue
         if node.tag == _A + "p" and node is not paragraph or node.tag == _A + "t" and node.kids:
             raise _Stop(NO_TARGET)  # a text in a text, or a text that readers do not agree on
-        if node.tag == _A + "br":
-            out.append("\n")
-        pieces = node.text.split("\0") if node.text else [""] * (len(node.kids) + 1)
-        line: list[_Node | str] = [pieces[0]]
-        for kid, piece in zip(node.kids, pieces[1:]):
-            line += [kid, piece]
-        todo.extend(one for one in reversed(line)
-                    if not isinstance(one, str) or one.strip(_BLANK) or node.tag == _A + "t")
-    return "".join(out)
+        if node.tag == _A + "t" or node.tag == _A + "br" and id(node) not in known:
+            clear &= id(node) in known or node.tag == _A + "t" and not node.text
+        elif node.text.strip(_BLANK + "\0"):
+            clear = False
+        todo.extend(node.kids)
+    return "".join("\n" if one.tag == _A + "br" else one.text for one in shown) if clear else None
 
 
 def _paragraphs(body: _Node | None) -> list[_Node]:
@@ -644,6 +655,8 @@ class _Replay:
 
     def set_bullet(self, step: dict) -> None:
         slide = self._open(step["slide"])
+        if any(one.said is None for one in slide.texts):
+            raise _Stop(NO_TARGET)
         found = [one for one in slide.texts if one.said == step["bullet"]]
         if len(found) != 1:
             raise _Stop(NO_BULLET)
