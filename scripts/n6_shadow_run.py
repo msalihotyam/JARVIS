@@ -312,7 +312,9 @@ def judge(root: Path, *, clock: Callable[[], datetime],
     ``origin`` (live | sweep | replay) is stamped on each note and KPI row for Gate B counting;
     the conveyor spawns this with no arguments, so a plain run is "live". A torn snapshot is
     re-read after each RETRY_BACKOFF pause (``sleep``, default time.sleep) while the pause and
-    the reread fit RETRY_BUDGET_S on ``timer``; still torn or out of budget -> raised."""
+    the reread fit RETRY_BUDGET_S on ``timer``; still torn or out of budget -> raised. Only the
+    reports of lanes with a missing row and a final conveyor verdict are opened; a lane that moved
+    in lanes.json during the read, or leans on one that did, waits for a later pass (N6SNAPFAST1)."""
     if origin not in ("live", "sweep", "replay"):
         raise ValueError(f"origin must be live, sweep or replay, got {origin!r}")
     switch, db, notes_path = _paths(root)
@@ -353,13 +355,24 @@ def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str,
     _read(n6, notes_path)  # over the read cap it fails the pass here, before a lane is judged, noted or printed
     if head is None:
         _git_dir(root)  # global git trouble fails the run once, not as a per-lane unknown
+
+    def recorded() -> set[tuple[str, str]]:
+        return {(r.slice_id, r.source) for r in read_rows(db)} if db.is_file() else set()
+
+    def due(seen: Snapshot) -> list[str]:
+        """The lanes this pass can still judge: a row is missing and the conveyor's verdict is final."""
+        chains = chain_index(seen)
+        return [lane for lane in seen.lanes if any((lane, s) not in before for s in SOURCES)
+                and conveyor_verdict(seen, lane, chains=chains)[0] != "excluded"]
+
+    before = recorded()
     deadline: float | None = None
     cost = 0.0
     for retry, pause in enumerate((*RETRY_BACKOFF, None)):
         tally["torn_retries"] = retry  # rereads actually done before this load
         started = timer()
         try:
-            snap = load(root, read=n6.read, read_bytes=_read_capped)  # once per try: a second load doubled the torn window
+            snap = load(root, read=n6.read, read_bytes=_read_capped, wanted=due)  # once per try: a second load doubled the torn window
             break
         except TornSnapshot:
             now = timer()  # only a tear reads the timer again: the clean path keeps two reads
@@ -370,10 +383,13 @@ def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str,
             (sleep or time.sleep)(pause)
     result = compare(root, clock=clock, read=n6.read, head=head or git_head, snap=snap)
     tally["judged"] = True
-    took = (timer() - started) / max(len(result["records"]), 1)
+    took = (timer() - started) / max(len(snap.lanes), 1)  # of all lanes, as before N6SNAPFAST1
     for number in snap.padded:
         print(f"n6_shadow: events.jsonl line {number}: dropped NUL fill from a crashed append",
               file=sys.stderr)
+    if snap.left:
+        print(f"n6_shadow: {len(snap.left)} lanes left for a later pass: "
+              "lanes.json changed while the snapshot was read", file=sys.stderr)
     for lane, why in sorted(snap.unreadable.items()):
         print(f"N6 {lane}: report unreadable: {why}", file=sys.stderr)
     usage_text = _read(n6, root / "build" / "ledger" / "usage.json")
@@ -386,7 +402,7 @@ def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str,
               file=sys.stderr)
         usage = {}  # R32: every lane's tokens read as missing, so none is judged; retried next pass
     notes = _read(n6, notes_path)  # again: git_head may have noted a refusal in this pass
-    done = {(r.slice_id, r.source) for r in read_rows(db)} if db.is_file() else set()
+    done = recorded()  # again: another run may have written rows meanwhile
     written = 0
     for rec in result["records"]:
         lane, verdict = rec["lane"], rec["verdict"]

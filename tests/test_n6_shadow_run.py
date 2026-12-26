@@ -2447,10 +2447,12 @@ class RunnerFailureTest(unittest.TestCase):
                 self.lane_reads += 1
                 if self.lane_reads % 2 == 1:  # the first read of each load carries its fake cost
                     self.now += self.costs.pop(0) if self.costs else 0.0
-                if self.tears and self.lane_reads % 2 == 1:  # the conveyor's os.replace lands mid-load
+                state = self.root / "build/conveyor/lanes.json"
+                if self.tears and self.lane_reads % 2 == 1:  # the last read of this load finds half a file
                     self.tears -= 1
-                    (self.root / "build/conveyor/lanes.json").write_text(
-                        json.dumps({**self.lanes, f"C{self.lane_reads}": {}}), encoding="utf-8")
+                    state.write_text(json.dumps(self.lanes)[:-1], encoding="utf-8")
+                elif self.lane_reads % 2 == 0:  # and the next load a whole one again
+                    state.write_text(json.dumps(self.lanes), encoding="utf-8")
             return text
         return read
 
@@ -2487,7 +2489,7 @@ class RunnerFailureTest(unittest.TestCase):
         stamp, _, tail = lines[0].partition(" ")
         self.assertEqual(stamp, T0.isoformat())  # CK12: the stamp is main's injected clock
         self.assertLessEqual(len(tail), run.TAIL)
-        self.assertIn("TornSnapshot: lanes.json changed while the snapshot was read", tail)
+        self.assertIn("TornSnapshot: lanes.json does not parse", tail)
         self.assertIn(tail, err)
         self.assertFalse((self.root / "build/n6/kpi.db").exists())  # nothing judged off a torn read
 
@@ -3111,6 +3113,318 @@ class SnapRunTest(unittest.TestCase):
         self.on()
         self.judge()
         self.assertFalse(any(p.name.startswith("A-") for p in (self.root / "build/n6").rglob("*.md")))
+
+
+class SnapFastTest(unittest.TestCase):
+    """N6SNAPFAST1: a pass judges while lanes.json is rewritten, and opens only the reports it needs."""
+    new_root, write, on = ShadowRunTest.new_root, ShadowRunTest.write, ShadowRunTest.on
+
+    def setUp(self) -> None:
+        ShadowRunTest.setUp(self)
+        self.on()
+        self.opened: list[str] = []  # the lane of each report opened
+        self.reads: list[str] = []  # the name of each other file read through N6.read
+
+    def lanes_now(self, lanes: dict[str, object]) -> None:
+        self.write("build/conveyor/lanes.json", json.dumps(lanes))
+
+    def add(self, *lanes: str, **state: object) -> None:
+        """Finished PASS slices that declare no chain, each with a report and its readings."""
+        for lane in lanes:
+            self.lanes[lane] = {**self.lanes["A"], **state}
+            self.write(f"build/reports/{lane}.md", f"STATUS: PASS\nCOMMIT: {SHA}\n")
+        self.lanes_now(self.lanes)
+        self.write("build/conveyor/backlog.json", json.dumps({"slices": [{"id": k} for k in self.lanes]}))
+        self.write("build/ledger/usage.json", json.dumps(
+            {"by_lane": {k: {"total_tokens": 9} for k in self.lanes}}))
+
+    def events(self, *events: dict[str, object]) -> None:
+        self.write("build/conveyor/events.jsonl", "".join(json.dumps(e) + "\n" for e in events))
+
+    def go(self, at_report=None, at_lanes=None, **kw: object) -> str:
+        """One pass, its stderr back. ``at_report`` runs once, when the first report is opened: between
+        the two reads of lanes.json. ``at_lanes(n)`` runs behind the n-th read of lanes.json."""
+        real_read, real_bytes, err, count = run.N6.read, run._read_capped, io.StringIO(), iter(range(1, 99))
+        todo = [at_report] if at_report else []
+
+        def read(n6, path):
+            text = real_read(n6, path)
+            self.reads.append(Path(path).name)
+            if at_lanes and Path(path).name == "lanes.json":
+                at_lanes(next(count))
+            return text
+
+        def read_bytes(path: Path) -> bytes:
+            self.opened.append(path.stem)
+            if todo:
+                todo.pop()()
+            return real_bytes(path)
+        with mock.patch.object(run.N6, "read", read), mock.patch.object(run, "_read_capped", read_bytes), \
+                contextlib.redirect_stderr(err):
+            run.judge(self.root, **{"clock": lambda: T0, "timer": lambda: 0.0, "head": lambda lane: SHA,
+                                    "sleep": lambda s: None, **kw})
+        return err.getvalue()
+
+    def judged(self) -> set[str]:
+        """The lanes with both rows; a lane with one of the two fails here."""
+        got = {(r.slice_id, r.source) for r in rows(self.db)} if self.db.is_file() else set()
+        lanes = {lane for lane, _ in got}
+        self.assertEqual(got, {(lane, s) for lane in lanes for s in run.SOURCES})
+        return lanes
+
+    def passes(self) -> list[dict[str, object]]:
+        text = (self.root / "build/n6/passes.jsonl").read_text(encoding="utf-8")
+        return [json.loads(line) for line in text.splitlines()]
+
+    def test_pass_judges_while_lanes_json_is_rewritten_at_every_read(self) -> None:
+        self.lanes["RUNS"] = {"finished": False, "status": None, "updated_at": 0}
+        self.lanes_now(self.lanes)
+        err = self.go(at_lanes=lambda n: self.lanes_now(
+            {**self.lanes, "RUNS": {**self.lanes["RUNS"], "updated_at": n}, f"NEW{n}": {"finished": False}}))
+        self.assertEqual(self.judged(), {"A", "B"})
+        self.assertEqual(self.reads.count("lanes.json"), 2)  # one load, no reread
+        (line,) = self.passes()
+        self.assertEqual(line, {"at": T0.isoformat(), "origin": "live", "judged": True, "torn_retries": 0})
+        self.assertEqual(err, "n6_shadow: 2 lanes left for a later pass: "
+                              "lanes.json changed while the snapshot was read\n")  # RUNS and NEW1
+
+    def test_neg_lane_that_changed_during_the_read_is_not_judged(self) -> None:
+        self.write("build/reports/A.md", "STATUS: PASS secret report words\n")
+        moved = {"changed": {**self.lanes, "A": {**self.lanes["A"], "status": "BLOCKED"}},
+                 "gone": {"B": self.lanes["B"]},
+                 "1 for true": {**self.lanes, "A": {**self.lanes["A"], "finished": 1}}}
+        for name, after in moved.items():
+            with self.subTest(name):
+                self.new_root()
+                self.on()
+                err = self.go(lambda after=after: self.lanes_now(after))
+                self.assertEqual(self.judged(), {"B"})
+                self.assertNotIn('"A ', self.notes.read_text(encoding="utf-8"))
+                self.assertFalse(any(p.name.startswith("A-") for p in (self.root / "build/n6").rglob("*.md")))
+                self.assertIn("n6_shadow: 1 lanes left for a later pass", err)
+                self.assertNotIn("STATUS", err)
+                self.lanes_now(self.lanes)
+                self.assertNotIn("left for a later pass", self.go())  # a quiet pass says nothing
+                self.assertEqual(self.judged(), {"A", "B"})  # and takes the lane that was left
+
+    def test_neg_unreadable_report_of_a_left_lane_is_not_told(self) -> None:
+        (self.root / "build/reports/A.md").write_bytes(b"\xff\xfe")
+        err = self.go(lambda: self.lanes_now({"B": self.lanes["B"]}))
+        self.assertEqual(self.opened, ["A", "B"])
+        self.assertNotIn("report unreadable", err)
+        self.lanes_now(self.lanes)
+        self.assertIn("N6 A: report unreadable", self.go())
+
+    def test_neg_lane_whose_check_changed_during_the_read_is_not_judged(self) -> None:
+        # each case: the lane that moves, and the chain event (if any) that ties S to it
+        cases = {
+            "review by name": ("CLREV-S", None), "second review by name": ("CDX-S", None),
+            "rerun of a review": ("CDX-SR2", None), "INT by name": ("INT-S", None),
+            "INT rerun": ("INT-S-R1", None), "fix lane": ("SFIX", None), "fix lane, dash": ("S-FIX2", None),
+            "check by event": ("OTHER", {"event": "chain", "src": "S", "step": "CDX", "id": "OTHER"}),
+            "landing step of several": ("TRAIN7", {"event": "chain", "src": "Q,S", "step": "TRAIN",
+                                                   "id": "TRAIN7"})}
+        for name, (check, event) in cases.items():
+            with self.subTest(name):
+                self.new_root()
+                self.on()
+                self.add("S")
+                self.lanes[check] = {"finished": True, "status": "PASS"}
+                self.lanes_now(self.lanes)
+                self.events(*([event] if event else []))
+                moved = {**self.lanes, check: {"finished": True, "status": "BLOCKED"}}
+                self.go(lambda moved=moved: self.lanes_now(moved))
+                self.assertEqual(self.judged(), {"A", "B"})
+                self.assertTrue(self.passes()[-1]["judged"])
+
+    def test_neg_lane_that_leans_on_a_changed_one_at_a_distance_is_not_judged(self) -> None:
+        self.add("S")
+        self.lanes.update({k: {"finished": True, "status": "PASS"} for k in ("SFIX", "CDX-SFIX")})
+        self.lanes_now(self.lanes)
+        self.events({"event": "autofix_queued", "route": "ön tarama", "src": "S", "id": "NEXT"},
+                    {"event": "chain_refused", "reason": "prescreen fix queued", "src": "S"})
+        for check in ("CDX-SFIX", "NEXT"):  # the review of S's fix lane; the lane its prescreen handed S to
+            with self.subTest(check):
+                before = {**self.lanes, check: {"finished": True, "status": "PASS"}}
+                snap = n6_shadow.load(self.root, wanted=lambda seen: seen.lanes, read=self.moving(
+                    before, {**before, check: {"finished": True, "status": "BLOCKED"}}))
+                self.assertIn("S", snap.left)
+                self.assertEqual(snap.judge & {"S", "A", "B"}, {"A", "B"})
+
+    def moving(self, first: object, last: object, *, events: str | None = None):
+        """A plain reader whose lanes.json is ``first`` once, then ``last``; the same for the events."""
+        seen: list[str] = []
+
+        def read(path: Path) -> str:
+            seen.append(path.name)
+            if path.name == "lanes.json":
+                return json.dumps(first if seen.count(path.name) == 1 else last)
+            if path.name == "events.jsonl" and events is not None and seen.count(path.name) > 1:
+                return events
+            return path.read_text(encoding="utf-8")
+        return read
+
+    def test_neg_lane_a_new_landing_step_carries_is_not_judged(self) -> None:
+        # chained during the read: only the event log read again says that the new INT lane carries S
+        self.add("S")
+        chain = {"event": "chain", "src": "Q,S", "step": "TRAIN", "id": "INT-Q"}
+
+        def lands() -> None:
+            self.events(chain)
+            self.lanes_now({**self.lanes, "INT-Q": {"finished": False}})
+        self.go(lands)
+        self.assertEqual(self.judged(), {"A", "B"})
+
+    def test_left_names_only_lanes_of_lanes_json(self) -> None:
+        # the slice GHOST that the new review names is no lane, so it is not counted as one left out
+        snap = n6_shadow.load(self.root, wanted=lambda seen: seen.lanes,
+                              read=self.moving(self.lanes, {**self.lanes, "CDX-GHOST": {"finished": False}}))
+        self.assertEqual((snap.left, snap.judge), ({"CDX-GHOST"}, {"A", "B"}))
+
+    def test_neg_partial_events_line_at_the_second_read_refuses(self) -> None:
+        after = {**self.lanes, "C": {}}
+        with self.assertRaisesRegex(n6_shadow.TornSnapshot, "partial line"):
+            n6_shadow.load(self.root, wanted=lambda seen: seen.lanes,
+                           read=self.moving(self.lanes, after, events='{"event": "fin'))
+
+    def test_old_lanes_with_rows_open_no_report(self) -> None:
+        old = [f"OLD{n}" for n in range(300)]
+        self.add(*old)
+        self.go()
+        self.assertEqual(self.judged(), {"A", "B", *old})
+        self.opened.clear()
+        self.lanes["RUNS"] = {"finished": False}
+        self.add("N1", "N2", "N3", "N4", "N5")
+        self.go()
+        self.assertEqual(sorted(self.opened), ["N1", "N2", "N3", "N4", "N5"])  # once each; RUNS not at all
+        self.assertEqual(self.judged(), {"A", "B", *old, "N1", "N2", "N3", "N4", "N5"})
+        self.opened.clear()
+        self.go()
+        self.assertEqual(self.opened, [])
+
+    def test_lane_with_one_of_its_two_rows_is_opened_and_completed(self) -> None:
+        self.go()
+        (one,) = [r for r in rows(self.db) if (r.slice_id, r.source) == ("A", "conveyor")]
+        shutil.rmtree(self.root / "build/n6")
+        self.on()
+        record(self.db, one)
+        self.go()
+        self.assertEqual(self.judged(), {"A", "B"})
+        self.opened.clear()
+        self.go()
+        self.assertEqual(self.opened, [])
+
+    def test_neg_malformed_lanes_json_still_refuses(self) -> None:
+        good = json.dumps(self.lanes)
+        bad = {"half a file": good[:-1], "a list": "[]", "a lane that is no object": '{"A": 1}',
+               "a hostile name": json.dumps({**self.lanes, "../A": {}})}
+        for name, text in bad.items():
+            for last_only in (False, True):
+                with self.subTest(name, last_only=last_only):
+                    self.write("build/conveyor/lanes.json", good if last_only else text)
+
+                    def at_lanes(n: int, text: str = text, last_only: bool = last_only) -> None:
+                        if last_only:  # each load reads a good file first and the bad one last
+                            self.write("build/conveyor/lanes.json", text if n % 2 else good)
+                    slept: list[float] = []
+                    with self.assertRaises(n6_shadow.TornSnapshot):
+                        self.go(at_lanes=at_lanes, sleep=slept.append)
+                    self.assertEqual(slept, [0.2, 0.5, 1.0])
+                    self.assertFalse(self.db.exists())
+                    self.assertEqual((self.passes()[-1]["judged"], self.passes()[-1]["torn_retries"]),
+                                     (False, 3))
+
+    def test_neg_partial_events_line_still_refuses(self) -> None:
+        with (self.root / "build/conveyor/events.jsonl").open("a", encoding="utf-8") as ledger:
+            ledger.write('{"ts": "x", "event": "fin')
+        slept: list[float] = []
+        with self.assertRaisesRegex(n6_shadow.TornSnapshot, "partial line"):
+            self.go(sleep=slept.append)
+        self.assertEqual(slept, [0.2, 0.5, 1.0])
+        self.assertEqual((self.opened, self.db.exists()), ([], False))
+        self.assertFalse(self.passes()[-1]["judged"])
+
+    def test_other_callers_get_the_full_snapshot(self) -> None:
+        self.go()  # the rows of A and B are there
+        self.lanes["RUNS"] = {"finished": False}
+        self.lanes_now(self.lanes)
+        plain = n6_shadow.load(self.root, read=lambda p: p.read_text(encoding="utf-8"))
+        self.assertEqual(plain.reports, {"A": f"STATUS: PASS\nCOMMIT: {SHA}\n", "B": "STATUS: BLOCKED\n",
+                                         "RUNS": None})
+        self.assertEqual((plain.judge, plain.left), (None, frozenset()))
+        kept = n6_shadow.load(self.root, read=lambda p: p.read_text(encoding="utf-8"),
+                              read_bytes=run._read_capped)
+        self.assertEqual((kept.reports, set(kept.raw)), (plain.reports, {"A", "B"}))
+        # its answers: every lane judged, the same with and without a given snapshot
+        full = n6_shadow.compare(self.root, clock=lambda: T0, head=lambda lane: SHA, snap=plain,
+                                 read=lambda p: p.read_text(encoding="utf-8"))
+        self.assertEqual([r["lane"] for r in full["records"]], ["A", "B", "RUNS"])
+        with self.assertRaisesRegex(n6_shadow.TornSnapshot, "^lanes.json changed while the snapshot was read$"):
+            n6_shadow.load(self.root, read=self.moving(self.lanes, {**self.lanes, "C": {}}))
+
+    def test_a_wanted_lane_is_judged_as_the_full_read_judges_it(self) -> None:
+        self.add("S", "T")
+        self.lanes["CLREV-S"] = {"finished": True, "status": "BLOCKED"}
+        self.lanes_now(self.lanes)
+        self.events({"event": "chain", "src": "S", "step": "CLREV", "id": "CLREV-S"})
+
+        def read(path: Path) -> str:
+            return path.read_text(encoding="utf-8")
+
+        def records(snap: n6_shadow.Snapshot) -> dict[str, object]:
+            return {r["lane"]: r for r in n6_shadow.compare(
+                self.root, clock=lambda: T0, read=read, head=lambda lane: SHA, snap=snap)["records"]}
+        some = n6_shadow.load(self.root, read=read, wanted=lambda seen: ["S", "B", "NOT-A-LANE"])
+        self.assertEqual((some.judge, set(some.reports)), ({"S", "B"}, {"S", "B"}))
+        full = records(n6_shadow.load(self.root, read=read))
+        self.assertEqual(records(some), {k: full[k] for k in ("S", "B")})
+
+    def test_realistic_live_chain_is_judged_agree(self) -> None:
+        """JUDGE CONTRACT: a slice as the conveyor leaves it, landed by cherry-pick (main's sha is another)."""
+        on_main, base = "c" * 40, "d" * 40
+        ci = {"since": 1766700000.0, "sha": SHA, "branch": "ci/int-pm36", "cand": True, "state": "success",
+              "url": "https://ci.invalid/1", "conclusion": "success"}
+        done = {"model": "opus", "effort": "high", "started_ts": 1766690000.5, "finished_ts": 1766693600.25,
+                "finished": True, "status": "PASS"}
+        self.lanes = {
+            "PM36": {**done, "id": "abc12345", "prev_ids": [], "base": base, "state": "working", "prompt": "p.md",
+                     "slice": "PM36", "files": ["jarvis/x.py", "build/reports/PM36.md"], "worker": "codex",
+                     "worktree": str(self.root / "wt/PM36"), "report": "build/reports/PM36.md", "cleanup": {}},
+            **{f"{step}-PM36": {**done, "state": "missing", "files": [f"build/reports/{step}-PM36.md"],
+                                "stopped": True, "updated_at": "2026-12-26T10:00:00Z"} for step in ("CLREV", "CDX")},
+            "INT-PM36": {**done, "status": "GREEN", "files": ["@main-checkout"], "main_at_start": base, "ci": ci}}
+        self.lanes_now(self.lanes)
+        self.write("build/conveyor/backlog.json", json.dumps(
+            {"slices": [{"id": "PM36", "tier": "T2", "depends_on": [], "chain": ["CLREV", "CDX", "INT"]}]}))
+        self.write("build/reports/PM36.md", f"STATUS: PASS\nBRANCH: worktree-PM36\nCOMMIT: {SHA}\nPARENT: {base}\n")
+        self.write("build/ledger/usage.json", json.dumps({"by_lane": {"PM36": {"total_tokens": 123456}}}))
+        chain = [{"event": "chain", "src": "PM36", "step": s, "id": f"{s}-PM36", "sha": SHA}
+                 for s in ("CLREV", "CDX", "INT")]
+        self.events({"event": "dispatch", "lane": "PM36", "id": "abc12345", "model": "opus", "effort": "high"},
+                    {"event": "finish", "lane": "PM36", "id": "abc12345", "status": "PASS"}, *chain[:2],
+                    {"event": "finish", "lane": "CLREV-PM36", "status": "PASS"},
+                    {"event": "finish", "lane": "CDX-PM36", "status": "PASS"}, chain[2],
+                    {"event": "ci_pending", "lane": "INT-PM36", "sha": SHA, "branch": ci["branch"]},
+                    {"event": "ci_result", "lane": "INT-PM36", "sha": SHA, "result": "success"},
+                    {"event": "finish", "lane": "INT-PM36", "status": "GREEN", "reason": None},
+                    {"event": "push", "sha": SHA, "ci_run": ci["url"], "approval": "push-int-pm36"},
+                    {"event": "cleanup_equivalent", "lane": "PM36", "branch": "worktree-PM36",
+                     "pairs": [{"commit": SHA, "main": on_main, "how": "patch-id"}]})
+        ticked = json.loads(json.dumps(self.lanes))
+        ticked["OTHER"] = {"finished": False, "updated_at": "2026-12-26T10:00:30Z"}  # another lane's tick
+        self.go(lambda: self.lanes_now(ticked))
+        got = {(r.slice_id, r.source): r for r in rows(self.db) if r.slice_id == "PM36"}
+        self.assertEqual({k[1]: r.passed for k, r in got.items()}, {"conveyor": True, "n6": True})
+        self.assertEqual(got["PM36", "conveyor"].finish_seconds, 3599.75)
+        self.assertIn("PM36 agree: conveyor pass", self.notes.read_text(encoding="utf-8"))
+
+    def test_n6_time_per_lane_is_the_share_of_all_lanes(self) -> None:
+        self.go()
+        self.add("N1", "N2")
+        ticks = iter([0.0, 2.0])
+        self.go(timer=lambda: next(ticks))
+        got = {(r.slice_id, r.source): r.finish_seconds for r in rows(self.db)}
+        self.assertEqual((got["N1", "n6"], got["N2", "n6"]), (0.5, 0.5))  # 2 s over four lanes
 
 
 if __name__ == "__main__":

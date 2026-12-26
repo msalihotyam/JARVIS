@@ -5,7 +5,10 @@
 ``build/reports/<lane>.md``, and the slices' declared chains in ``build/conveyor/backlog.json`` and
 ``build/conveyor/autopilot.json``) through the REQUIRED injected reader, N6-01 sight's guarded
 ``N6.read`` (this module stays off the app's import graph, so it never imports the root);
-it raises ``TornSnapshot`` when the state moves under it or any part does not parse. ``compare``
+it raises ``TornSnapshot`` when the state moves under it or any part does not parse. With
+``wanted`` (N6SNAPFAST1, the runner's pass) it reads only the reports of the lanes the caller can still
+judge, and a lanes.json that moved leaves out the lanes that moved and those that lean on them
+(``_left``) instead of refusing them all. ``compare``
 then records, per lane in ``lanes.json``, agree / disagree / false_pass / excluded with a reason
 (the orchbot agreement pattern: records plus totals). This module writes nothing at all; the
 caller persists the result through the N6 notes sink (``N6.note``), never under build/conveyor/.
@@ -85,6 +88,7 @@ SNAP_MAX_BYTES = 256 * 1024
 DECLARED_MAX_BYTES = 8 << 20
 _CHILD = ("CLREV-", "CDX-", "INT-")  # conveyor.py names a chained check "<step>-<src>"
 _RERUN = re.compile(r"(.+)R([1-9][0-9]{0,3})")  # "CDX-<src>R<n>": the review of <src> asked again
+_AGAIN = re.compile(r"(.+)(?:R\d+|FIX\d*)")  # a rerun's or FIX lane's name, behind its slice's
 # conveyor.py: the two events it writes when a prescreen finding sends a slice on to a fix lane
 _PRESCREEN_ROUTE = "ön tarama"
 _PRESCREEN_REFUSAL = "prescreen fix queued"
@@ -122,6 +126,8 @@ class Snapshot:
     raw: dict[str, bytes] = field(default_factory=dict)  # lane -> the report bytes read (N6SNAP1)
     # lane -> the chain its slice declares, () = none; no entry or None (two chains, a bad one) = unknown
     declared: dict[str, tuple[str, ...] | None] = field(default_factory=dict)
+    judge: frozenset[str] | None = None  # the lanes ``compare`` may judge; None = all, the full read
+    left: frozenset[str] = frozenset()  # lanes that moved during the read, or lean on one that did
 
 
 def _json(text: str, what: str) -> Any:
@@ -173,45 +179,21 @@ def _declared(conveyor: Path, read: Callable[[Path], str]) -> dict[str, tuple[st
     return found
 
 
-def load(root: str | os.PathLike[str], *, read: Callable[[Path], str],
-         read_bytes: Callable[[Path], bytes] | None = None) -> Snapshot:
-    """One consistent snapshot: lanes.json is read first and last and must not change.
-
-    With ``read_bytes`` (N6SNAP1) each report is read ONCE as bytes (the reader caps them at
-    SNAP_MAX_BYTES + 1): the judged text is decoded from those bytes and the bytes are kept in
-    ``raw``; a report over the cap is unreadable, never parsed."""
-    conveyor = Path(root) / "build" / "conveyor"
-    first = read(conveyor / "lanes.json")
-    lanes = _json(first, "lanes.json")
+def _lanes(text: str) -> dict[str, dict[str, Any]]:
+    """One reading of lanes.json; anything but plain lane names -> state objects is torn."""
+    lanes = _json(text, "lanes.json")
     if not isinstance(lanes, dict) or not all(isinstance(v, dict) for v in lanes.values()):  # pyright: ignore[reportUnknownVariableType]
         raise TornSnapshot("lanes.json is not a lane -> state mapping")
-    lanes = cast(dict[str, dict[str, Any]], lanes)
-    reports: dict[str, str | None] = {}
-    unreadable: dict[str, str] = {}
-    kept: dict[str, bytes] = {}
-    for lane in lanes:  # lanes.json names the lanes, never the reports directory
+    for lane in cast(dict[str, Any], lanes):
         if not _LANE.fullmatch(lane):
             raise TornSnapshot(f"lanes.json names a malformed lane: {lane!r}")
-        path = Path(root) / "build" / "reports" / f"{lane}.md"
-        try:
-            if read_bytes is None:
-                # the conveyor reads reports as utf-8-sig, so a leading BOM is not report text
-                reports[lane] = read(path).removeprefix("﻿")
-            else:
-                data = kept[lane] = read_bytes(path)
-                if len(data) > SNAP_MAX_BYTES:
-                    reports[lane] = None
-                    unreadable[lane] = f"report over {SNAP_MAX_BYTES} bytes"
-                    continue
-                reports[lane] = _decode(data)
-        except FileNotFoundError:
-            reports[lane] = None
-        except (UnicodeDecodeError, OSError) as error:  # one lane's bad report, not the pass
-            reports[lane] = None
-            unreadable[lane] = f"{type(error).__name__}: {error}"
+    return cast(dict[str, dict[str, Any]], lanes)
+
+
+def _events(raw: str) -> tuple[tuple[dict[str, Any], ...], tuple[int, ...]]:
+    """The events of events.jsonl, and the line numbers whose NUL fill was dropped."""
     # A writer that dies mid-append can leave NUL zero fill; the next append lands after it.
     # Only that fill is dropped (leading, or trailing at EOF); any other bad line stays fatal.
-    raw = read(conveyor / "events.jsonl")
     text = raw.rstrip("\x00")
     if raw and not text:
         raise TornSnapshot("events.jsonl is only NUL fill")  # a lost ledger is not an empty one
@@ -229,16 +211,106 @@ def load(root: str | os.PathLike[str], *, read: Callable[[Path], str],
             parsed.append(_json(body, f"events.jsonl line {number}"))
     if raw != text:
         padded.append(len(lines) + 1)  # NUL fill at EOF, reported as the line after the last
-    events = tuple(parsed)
-    if not all(isinstance(e, dict) for e in events):
+    if not all(isinstance(e, dict) for e in parsed):
         raise TornSnapshot("an events.jsonl line is not an object")
+    return cast(tuple[dict[str, Any], ...], tuple(parsed)), tuple(padded)
+
+
+def _named_after(name: str) -> Iterator[str]:
+    """The lanes a lane's bare name points at: its review's or INT's slice ("CDX-S", "INT-S-R2"), the
+    first run of a rerun ("SR2") and the slice of a FIX lane ("SFIX1", "S-FIX1")."""
+    for prefix in _CHILD:
+        if name.startswith(prefix):
+            yield name.removeprefix(prefix)
+    again = _AGAIN.fullmatch(name)
+    if again:
+        yield again[1]
+        yield again[1].removesuffix("-")
+
+
+def _left(before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]],
+          events: tuple[dict[str, Any], ...]) -> frozenset[str]:
+    """The lanes nobody may judge from ``before``: each one whose entry changed, came or went until
+    ``after``, and each one whose verdict or row can lean on such a lane, by a chain event or by name,
+    at any distance. It rather names a lane too many: that lane waits for the next pass."""
+    named = before.keys() | after.keys()
+    # compared as JSON text, for 1 == True == 1.0 in Python and NaN is not even itself
+    todo = [name for name in named if name not in before or name not in after
+            or json.dumps(before[name], sort_keys=True) != json.dumps(after[name], sort_keys=True)]
+    carries: dict[str, set[str]] = {}  # chained child -> the lanes that wait for its result
+    for event in with_handovers(events):
+        if event.get("event") == "chain":
+            carries.setdefault(str(event.get("id")), set()).update(src_lanes(event))
+    left: set[str] = set()
+    while todo:
+        name = todo.pop()
+        if name not in left:
+            left.add(name)
+            todo += [*carries.get(name, ()), *_named_after(name)]
+    return frozenset(left & named)
+
+
+def load(root: str | os.PathLike[str], *, read: Callable[[Path], str],
+         read_bytes: Callable[[Path], bytes] | None = None,
+         wanted: Callable[[Snapshot], Iterable[str]] | None = None) -> Snapshot:
+    """One consistent snapshot: lanes.json is read first and last and must not change.
+
+    With ``read_bytes`` (N6SNAP1) each report is read ONCE as bytes (the reader caps them at
+    SNAP_MAX_BYTES + 1): the judged text is decoded from those bytes and the bytes are kept in
+    ``raw``; a report over the cap is unreadable, never parsed.
+
+    With ``wanted`` it names, from the snapshot without reports, the lanes to judge: only their reports
+    are read, and a lanes.json that changed (but still parses) takes the lanes of ``_left`` out of
+    ``judge`` and of the reports instead of refusing the snapshot."""
+    conveyor = Path(root) / "build" / "conveyor"
+    first = read(conveyor / "lanes.json")
+    lanes = _lanes(first)
+    reports: dict[str, str | None] = {}
+    unreadable: dict[str, str] = {}
+    kept: dict[str, bytes] = {}
+
+    def read_reports(names: Iterable[str]) -> None:
+        for lane in names:
+            path = Path(root) / "build" / "reports" / f"{lane}.md"
+            try:
+                if read_bytes is None:
+                    # the conveyor reads reports as utf-8-sig, so a leading BOM is not report text
+                    reports[lane] = read(path).removeprefix("﻿")
+                else:
+                    data = kept[lane] = read_bytes(path)
+                    if len(data) > SNAP_MAX_BYTES:
+                        reports[lane] = None
+                        unreadable[lane] = f"report over {SNAP_MAX_BYTES} bytes"
+                        continue
+                    reports[lane] = _decode(data)
+            except FileNotFoundError:
+                reports[lane] = None
+            except (UnicodeDecodeError, OSError) as error:  # one lane's bad report, not the pass
+                reports[lane] = None
+                unreadable[lane] = f"{type(error).__name__}: {error}"
+
+    if wanted is None:
+        read_reports(lanes)  # lanes.json names the lanes, never the reports directory
+    events, padded = _events(read(conveyor / "events.jsonl"))
     declared = _declared(conveyor, read)
+    judge: frozenset[str] | None = None
+    if wanted is not None:
+        judge = frozenset(wanted(Snapshot(lanes, events, {}, padded, declared=declared))) & lanes.keys()
+        read_reports(sorted(judge))
     # ponytail: lanes.json is the re-read anchor; events.jsonl is append-only, so a late
     # append only adds evidence. Re-read it too if the ledger is ever rewritten in place.
-    if read(conveyor / "lanes.json") != first:
-        raise TornSnapshot("lanes.json changed while the snapshot was read")
-    return Snapshot(lanes, cast(tuple[dict[str, Any], ...], events), reports, tuple(padded),
-                    unreadable, kept, declared)
+    left: frozenset[str] = frozenset()
+    last = read(conveyor / "lanes.json")
+    if last != first:
+        if judge is None:
+            raise TornSnapshot("lanes.json changed while the snapshot was read")
+        # the event log again, for the chains only: a lane that came during the read may carry an old one
+        left = _left(lanes, _lanes(last), _events(read(conveyor / "events.jsonl"))[0])
+        judge = judge - left
+        for lane in left:  # what was read of a lane that is left out is neither judged, kept nor told
+            for part in (reports, unreadable, kept):
+                part.pop(lane, None)
+    return Snapshot(lanes, events, reports, padded, unreadable, kept, declared, judge, left)
 
 
 def src_lanes(event: dict[str, Any]) -> list[str]:
@@ -568,13 +640,14 @@ def compare(root: str | os.PathLike[str], *, clock: Callable[[], datetime],
             read: Callable[[Path], str],
             head: Callable[[str], str | None] = _no_head,
             snap: Snapshot | None = None) -> dict[str, Any]:
-    """One record per lane in lanes.json, plus totals and the agreement rate over judged lanes;
-    a given ``snap`` is judged as is (the caller loaded it once), else it is loaded here."""
+    """One record per lane in lanes.json (of ``snap.judge`` when it names them), plus totals and the
+    agreement rate over judged lanes; a given ``snap`` is judged as is (the caller loaded it once),
+    else it is loaded here."""
     snap = load(root, read=read) if snap is None else snap
     chains = chain_index(snap)
     ts = clock().isoformat()
     records: list[dict[str, Any]] = []
-    for lane in sorted(snap.lanes):
+    for lane in sorted(snap.lanes if snap.judge is None else snap.judge):
         conveyor, conveyor_reason = conveyor_verdict(snap, lane, chains=chains)
         n6, n6_reason = n6_verdict(snap, lane, head, chains=chains)
         if conveyor == "excluded":
