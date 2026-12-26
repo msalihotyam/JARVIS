@@ -156,7 +156,9 @@ def run_card(text: Any, shell_kind: Any, workdir: Any, forbidden_roots: Any, gra
     Order: every card() check and the digest again, consume the grant (a changed action is
     card_required), ``commit(record)`` must return True, then cmd_run.run once with the
     allow-listed env. After the consume every outcome but done is unknown_outcome and the
-    grant settles; nothing is retried (K95). ``spawn``/``clock`` are injected by tests only.
+    grant settles; nothing is retried (K95). A command that ended with an exit code is done,
+    also when Windows denied it something (``result.refused_reason`` keeps needs_admin).
+    ``spawn``/``clock`` are injected by tests only.
     """
     if not callable(commit):
         return ShellRun(REFUSED, "grant:no_commit", None, book)
@@ -190,7 +192,7 @@ def run_card(text: Any, shell_kind: Any, workdir: Any, forbidden_roots: Any, gra
         result = None
     if result is None:
         status, reason = UNKNOWN, "lost_child"
-    elif result.refused_reason is not None:
+    elif result.refused_reason is not None and result.exit_code is None:  # with a code it ran: say so
         status, reason = UNKNOWN, "spawn_refused:" + result.refused_reason
     elif result.timed_out or result.exit_code is None:
         status, reason = UNKNOWN, "timed_out"

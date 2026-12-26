@@ -342,7 +342,10 @@ def _launch(request: Any, argv: list[str], cwd: str, timeout: float, cap: int, s
     except Exception:  # noqa: BLE001 - a child existed
         return Result(UNKNOWN, "lost_child")
     if result.status == DONE and type(request) is typed_ops.ListDir:
-        kept = "\n".join(line for line in result.stdout.splitlines() if typed_ops.visible(line))
+        lines = result.stdout.splitlines()
+        if result.truncated and not result.stdout.endswith("\n"):
+            del lines[-1:]  # the cap cut this name: it is no real entry, and ".en" would pass where ".env" does not
+        kept = "\n".join(line for line in lines if typed_ops.visible(line))
         return Result(DONE, None, result.exit_code, kept, result.stderr, result.truncated)
     return result
 

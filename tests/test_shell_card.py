@@ -229,6 +229,17 @@ class RunCardTest(Base):
                 self.assertEqual(again.reason, "grant:already_consumed")
                 self.assertEqual(spawn2.calls, [])
 
+    def test_a_command_that_ended_with_access_denied_is_done_with_its_output(self):
+        for code, err in ((5, "no right"), (740, ""), (1, "Access is denied.")):
+            with self.subTest(code=code):
+                _, gid, book = self.carded()
+                out, spawn = self.run_card(gid, book, spawn=EnvSpawn(FakeChild(b"part", err.encode(), code)))
+                self.assertEqual((out.status, out.reason), (shell_card.DONE, None))
+                self.assertEqual((out.result.exit_code, out.result.stdout, out.result.stderr, out.result.refused_reason),
+                                 (code, "part", err, "needs_admin"))
+                self.assertEqual((self.state(out.book, gid), len(spawn.calls)), ("done", 1))
+                self.assertFalse(card_grant.can_retry(out.book, gid))
+
     def test_an_expired_grant_runs_nothing(self):
         _, gid, book = self.carded()
         for at in (1000.0, 5000.0):

@@ -373,6 +373,15 @@ class OutcomeTests(Base):
         result, _ = self.run_fake(typed_ops.ListDir(), child)
         self.assertEqual(result.stdout.splitlines(), ["a.txt", "notes"])
 
+    def test_list_dir_does_not_show_a_name_the_cap_cut(self):
+        for out, cap, names in ((b"a.txt\r\n.env\r\n", 10, ["a.txt"]), (b"a.txt\r\nnotes\r\n", 10, ["a.txt"]),
+                                (b"a.txt\r\nnotes\r\nb.txt\r\n", 14, ["a.txt", "notes"]), (b"long.txt\r\n", 3, [])):
+            with self.subTest(out=out, cap=cap):
+                result, _ = self.run_fake(typed_ops.ListDir(), FakeChild(out=out), out_cap=cap)
+                self.assertEqual((result.stdout.splitlines(), result.truncated), (names, True))
+        result, _ = self.run_fake(typed_ops.ListDir(), FakeChild(out=b"a.txt\r\nnotes"))
+        self.assertEqual((result.stdout.splitlines(), result.truncated), (["a.txt", "notes"], False))
+
     def test_timeout_kill_is_unknown_outcome_spawn_once(self):
         child = FakeChild(wait_error=cmd_run.subprocess.TimeoutExpired("git", 1))
         result, spawn = self.run_fake(typed_ops.GitStatus(), child)
