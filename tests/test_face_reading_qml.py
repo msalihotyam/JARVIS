@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -781,6 +782,25 @@ class ReadingViewTests(unittest.TestCase):
         self.assertEqual({self.font(t).weight() for t in texts}, {QFont.Weight.Normal})
         self.assertEqual({self.js(t, "Number(textFormat)") for t in texts}, {0})
 
+    @contextmanager
+    def button_down(self, at, release_at=None):
+        """The left button is down inside the block; it is released also when an assert in the block fails."""
+        left = (self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QTest.mousePress(*left, at)
+        try:
+            yield
+        finally:
+            QTest.mouseRelease(*left, release_at or at)
+
+    def test_a_failed_assert_still_releases_the_mouse_button(self):
+        self.load(chat(40), face=MotionFace, view=MotionView)
+        bar = self.one("readingScroll")
+        x, y, w, h = self.at(bar)
+        with self.assertRaisesRegex(AssertionError, "in the block"), self.button_down(QPoint(int(x + w / 2), int(y + h / 2))):
+            self.assertTrue(bar.property("pressed"))
+            self.fail("in the block")
+        self.assertFalse(bar.property("pressed"))
+
     def test_text_selects_by_mouse_and_a_drag_never_scrolls(self):
         self.load(chat(40))
         self.assertFalse(self.flick.property("interactive"))
@@ -788,11 +808,10 @@ class ReadingViewTests(unittest.TestCase):
         x, y, w, h = self.at(inside[-1])
         before = self.flick.property("contentY")
         start, end = QPoint(int(x + 2), int(y + h - 4)), QPoint(int(x + w - 4), int(y + 4))
-        QTest.mousePress(self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
-        for step in range(1, 6):
-            QTest.mouseMove(self.view, start + (end - start) * step / 5)
-            pump(10)
-        QTest.mouseRelease(self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, end)
+        with self.button_down(start, end):
+            for step in range(1, 6):
+                QTest.mouseMove(self.view, start + (end - start) * step / 5)
+                pump(10)
         pump()
         self.assertNotEqual(inside[-1].property("selectedText"), "")
         self.assertEqual(self.flick.property("contentY"), before)
@@ -861,17 +880,15 @@ class ReadingViewTests(unittest.TestCase):
         self.load(chat(40), face=MotionFace, view=MotionView)
         bar, glide = self.one("readingScroll"), self.motion("endGlide")
         x, y, w, h = self.at(bar)
-        mouse = (self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(int(x + w / 2), int(y + h / 2)))
-        QTest.mousePress(*mouse)
-        self.assertTrue(bar.property("pressed"))
-        self.js(glide, "play()")
-        self.assertTrue(glide.property("running"))
-        QTest.mouseRelease(*mouse)
+        middle = QPoint(int(x + w / 2), int(y + h / 2))
+        with self.button_down(middle):
+            self.assertTrue(bar.property("pressed"))
+            self.js(glide, "play()")
+            self.assertTrue(glide.property("running"))
         self.assertFalse(bar.property("pressed"))
         self.assertTrue(glide.property("running"))
-        QTest.mousePress(*mouse)                  # the next press does end it
-        self.assertFalse(glide.property("running"))
-        QTest.mouseRelease(*mouse)
+        with self.button_down(middle):            # the next press does end it
+            self.assertFalse(glide.property("running"))
 
     def test_earlier_row_is_one_centred_line(self):
         self.load([{"entryId": "e0", "kind": "earlier", "readMinutes": 6, "time": "09:10 – 09:40"}, salih("s0", "Soru")])

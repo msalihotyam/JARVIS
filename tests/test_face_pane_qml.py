@@ -260,7 +260,8 @@ class StaticContract(unittest.TestCase):
                       # the expression goes on: on the next line, after a comment or an empty line, in every operator form
                       '0.6 ""\n        / 2', "0.6\n / 2", "0.6\n\n / 2", '0.6\n ""\n / 2', "0.6\n * 2", "0.6\n - 0",
                       "0.6\n + 1", "0.6\n ? 0 : 1", "0.6\n && 0", "0.6\n , 0", "0.6\n > 1", "0.6\n in t",
-                      "0.6\n instanceof t", "0.6\n /* */ / 2", "0.6\n [0]", "0.6\n (0)", "0.6\n .x", "0.6\r / 2"):
+                      "0.6\n instanceof t", "0.6\n /* */ / 2", "0.6\n [0]", "0.6\n (0)", "0.6\n .x", "0.6\r / 2",
+                      "0.6\n as Item", "0.6\n as int", "0.6\n as real", "0.6\n as real / 2", '0.6\n ""\n as Item'):
             code = self.code.replace(named, named[:-3] + wrong)
             self.assertNotEqual(self.code, code)
             with self.subTest(wrong), self.assertRaises(AssertionError):
@@ -271,7 +272,7 @@ class StaticContract(unittest.TestCase):
         self.assertEqual(1, code.count(named))
         self.assertRegex(code, re.compile(re.escape(named) + r'[ \t]*(?:"")?$', re.M))    # exact: nothing after 0.6
         # nor on a later line: after comments and empty lines comes a new member, not an operator that goes on
-        self.assertRegex(code, re.escape(named) + r'(?:\s|"")*(?:\}|(?!(?:in|instanceof)\b)[A-Za-z_])')
+        self.assertRegex(code, re.escape(named) + r'(?:\s|"")*(?:\}|(?!(?:in|instanceof|as)\b)[A-Za-z_])')
         code = code.replace(named, "")
         self.assertLessEqual(set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?", code)), {"0", "1", "2"})
 

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "classes": {},
+  "tests": {
+    "tests.test_face_motion_btn_qml.Dock.test_moving_finds_an_animation_of_the_whole_window": 0.2,
+    "tests.test_face_motion_btn_qml.Dock.test_stays_stopped_refuses_a_colour_that_stays_after_the_pointer": 0.6,
+    "tests.test_face_motion_btn_qml.Dock.test_stays_stopped_refuses_a_pointer_that_did_not_leave": 0.3,
+    "tests.test_face_motion_btn_qml.Dock.test_stays_stopped_refuses_an_animation_that_starts_and_ends_in_between": 0.6,
+    "tests.test_face_motion_btn_qml.Microphone.test_shown_refuses_an_item_beside_a_turned_parent": 0.2,
+    "tests.test_face_reading_qml.ReadingViewTests.test_a_failed_assert_still_releases_the_mouse_button": 0.3
+  }
+}

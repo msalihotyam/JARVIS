@@ -9,12 +9,15 @@ import re
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import Property, QCoreApplication, QEvent, QObject, QPoint, QPointF, QRectF, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QColor
+from PySide6.QtCore import (Property, QCoreApplication, QEvent, QObject, QPoint, QPointF, QRectF, QSizeF, Qt, QTimer, QUrl,
+                            Signal, Slot)
+from PySide6.QtGui import QColor, QWindow
 from PySide6.QtQml import QQmlApplicationEngine, QQmlProperty
 from PySide6.QtQuick import QQuickItem  # noqa: F401  lets the tests read items as items
 from PySide6.QtTest import QTest
@@ -51,6 +54,10 @@ Window {
                onAnswerOpened: parent.Window.window.opened += 1 }
 }
 """
+# BAR with two animations that belong to no drawn item: one of the window, one of an item in it.
+STRAY = BAR.replace(b"    Header {", b"""    property QtObject held: ColorAnimation { objectName: "strayWindow"; duration: 60000 }
+    Item { ColorAnimation { objectName: "strayItem"; duration: 60000 } }
+    Header {""")
 GROW = DOCK.replace(b"width: 640; height: 360", b"width: 120 + Math.ceil(dock.stripWidth); height: 360"
                     ).replace(b"RingDock {", b"RingDock { id: dock;")         # as wide as its strip, like RingWindow
 # The window of the ring state: the hit square plus the growth that RingWindow.qml itself asks for (its own lines).
@@ -306,6 +313,10 @@ class Microphone(Base):
             if up.clip():
                 self.assertTrue(up.mapRectToScene(QRectF(0, 0, up.width(), up.height())).contains(box),
                                 f"{item.objectName()} is cut by a parent: {box}")
+                inside = QRectF(0, 0, up.width(), up.height()).adjusted(-0.01, -0.01, 0.01, 0.01)     # rounding only
+                for x, y in ((0, 0), (item.width(), 0), (0, item.height()), (item.width(), item.height())):
+                    at = item.mapToItem(up, QPointF(x, y))         # a turned parent cuts less than its box in the scene
+                    self.assertTrue(inside.contains(at), f"{item.objectName()} is cut by a parent at a corner: {at}")
             up = up.parentItem()
 
     def test_shown_refuses_an_item_that_is_not_seen(self) -> None:
@@ -344,6 +355,23 @@ class Microphone(Base):
         self.laid_out()
         with self.assertRaisesRegex(AssertionError, "has no colour"):           # no colour to read is no pass
             self.shown(self.find("cancelTalk"))
+
+    def test_shown_refuses_an_item_beside_a_turned_parent(self) -> None:
+        for name in ("statusDot", "statusWord"):
+            self.slow(BAR)
+            item, turned = self.find(name), QQuickItem(self.win.contentItem())
+            turned.setSize(QSizeF(240, 240))
+            turned.setPosition(QPointF(280, 90))
+            turned.setRotation(45)
+            turned.setClip(True)
+            item.setParentItem(turned)
+            item.setPosition(QPointF(100, 110))                                # in the middle of it: seen
+            self.shown(item)
+            item.setPosition(QPointF(-item.width() - 5, 110))                  # beside it, but in its box in the scene
+            box = item.mapRectToScene(QRectF(0, 0, item.width(), item.height()))
+            self.assertTrue(turned.mapRectToScene(QRectF(0, 0, 240, 240)).contains(box), name)
+            with self.subTest(name), self.assertRaisesRegex(AssertionError, "cut by a parent at a corner"):
+                self.shown(item)
 
     def test_status_word_and_dot_visible(self) -> None:
         self.slow(BAR)
@@ -632,12 +660,31 @@ class Dock(Base):
         self.assertGreater(self.win.width(), small)
         self.assertEqual([(True, self.win.width()), (False, self.win.width())], seen)
 
-    def moving(self, drawn) -> list:
-        """The animations of the drawn item that run."""
-        found = [o for o in drawn.findChildren(QObject)
-                 if all(o.metaObject().indexOfProperty(n) >= 0 for n in ("running", "paused", "loops"))]
-        self.assertTrue(found, drawn.objectName())
-        return [o.objectName() for o in found if o.property("running")]
+    def animations(self, objects) -> list:
+        return [o for o in objects if all(o.metaObject().indexOfProperty(n) >= 0 for n in ("running", "paused", "loops"))]
+
+    def all_animations(self) -> list:
+        """Those of the items and those that the window itself holds, which are not in its item tree."""
+        held = self.win.findChildren(QObject)
+        self.alive.append(held)
+        return self.animations({id(o): o for o in (*self.objects(), *held)}.values())
+
+    def moving(self, drawn, own: bool = False) -> list:
+        """The animations that run in the whole window, wherever they are declared; `own` = only those of the item."""
+        mine = self.animations(drawn.findChildren(QObject))
+        self.assertTrue(mine, drawn.objectName())
+        found = mine if own else self.all_animations()
+        return sorted({o.objectName() for o in found if o.property("running")})
+
+    def test_moving_finds_an_animation_of_the_whole_window(self) -> None:
+        tint = self.still_hovered()[2]
+        self.assertEqual([], self.moving(tint))
+        for name in ("strayWindow", "strayItem"):
+            stray = next(o for o in self.all_animations() if o.objectName() == name)
+            stray.setProperty("running", True)
+            with self.subTest(name):
+                self.assertEqual(([name], []), (self.moving(tint), self.moving(tint, own=True)))
+            stray.setProperty("running", False)
 
     def in_step(self, samples: list, full: str, name: str) -> None:
         """Each sample (hovered, colour): the hover colour while hovered, the rest colour otherwise."""
@@ -661,7 +708,7 @@ class Dock(Base):
                 self.hover(item)
                 ends = {argb("transparent"), argb(self.colour(full))}
                 self.until(lambda: argb(drawn.property("color")) not in ends, "half way")
-                self.assertTrue(self.moving(drawn), name)                      # so an empty list later means: stopped
+                self.assertTrue(self.moving(drawn, own=True), name)            # so an empty list later means: stopped
                 stop()
                 yield name, item, drawn, ends, argb(self.colour(full))
 
@@ -678,23 +725,84 @@ class Dock(Base):
 
     def test_colour_stays_after_motion_off(self) -> None:
         for name, item, drawn, ends, full in self.stopped_half_way():
-            root = item.parentItem() if name == "talkFace" else item           # the talk button's area lies beside its face
-            areas = [o for o in root.findChildren(QObject) if o.metaObject().indexOfProperty("containsMouse") >= 0]
-            self.assertEqual(1, len(areas), name)
-            seen: list = []
+            self.stays_stopped(name, self.area(item), drawn, ends, full)
 
-            def look(seen=seen, area=areas[0], drawn=drawn) -> None:
-                seen.append((bool(area.property("containsMouse")), argb(drawn.property("color"))))
-            look()
-            self.assertEqual([], self.moving(drawn), name)
-            link = drawn.colorChanged.connect(look)
-            QTest.qWait(100)                             # a colour that still moves is seen at its first step
-            drawn.disconnect(link)
-            self.assertEqual([], self.moving(drawn), name)       # else one that has not made a step yet would pass
-            self.assertLessEqual({colour for _, colour in seen}, ends, name)
-            self.in_step(seen, full, name)
-            self.assertEqual(full if areas[0].property("containsMouse") else argb("transparent"),
-                             argb(drawn.property("color")), name)
+    def area(self, item):
+        root = item.parentItem() if item.objectName() == "talkFace" else item  # the talk button's area lies beside its face
+        areas = [o for o in root.findChildren(QObject) if o.metaObject().indexOfProperty("containsMouse") >= 0]
+        self.assertEqual(1, len(areas), item.objectName())
+        return areas[0]
+
+    def stays_stopped(self, name: str, area, drawn, ends: set, full: str) -> None:
+        """Nothing runs, not even for a moment, and the colour is the one of the pointer, also when the pointer leaves."""
+        seen: list = []
+        turns: list = []
+
+        def look() -> None:
+            seen.append((bool(area.property("containsMouse")), argb(drawn.property("color"))))
+
+        def turn(*_running) -> None:
+            turns.append(1)
+        look()
+        self.assertEqual([], self.moving(drawn), name)
+        runners = self.all_animations()
+        links = [(o, o.runningChanged.connect(turn)) for o in runners]
+        links += [(drawn, drawn.colorChanged.connect(look)), (area, area.hoveredChanged.connect(look))]
+        QTest.qWait(100)                                 # a colour that still moves is seen at its first step
+        QTest.mouseMove(self.win, QPoint(2, 2))          # the pointer leaves; a hidden window may not tell its items
+        if self.win.isVisible() and self.win.visibility() != QWindow.Visibility.Minimized:
+            self.assertFalse(area.property("containsMouse"), f"{name}: the pointer did not leave")
+        QTest.qWait(20)
+        for sender, link in links:
+            sender.disconnect(link)
+        self.assertEqual([], self.moving(drawn), name)           # else one that has not made a step yet would pass
+        self.assertEqual([], turns, f"{name}: an animation started or stopped")
+        self.assertLessEqual({colour for _, colour in seen}, ends, name)
+        self.in_step(seen, full, name)
+        self.assertEqual(full if area.property("containsMouse") else argb("transparent"),
+                         argb(drawn.property("color")), name)
+
+    def still_hovered(self) -> tuple:
+        """The talk button under the pointer, its motion just stopped, as `stays_stopped` takes it."""
+        self.slow(STRAY)
+        face, tint, full = self.find("talkFace"), self.tint(), argb(self.colour("color_hover"))
+        ends = {argb("transparent"), full}
+        self.hover(face)                                                       # the first motion makes its animation
+        self.until(lambda: argb(tint.property("color")) not in ends, "half way")
+        self.win.setProperty("reducedMotion", True)
+        self.assertEqual(full, argb(tint.property("color")))
+        return "talkFace", self.area(face), tint, ends, full
+
+    def test_stays_stopped_refuses_a_colour_that_stays_after_the_pointer(self) -> None:
+        self.stays_stopped(*self.still_hovered())
+        name, area, tint, ends, full = self.still_hovered()
+        self.assertTrue(QQmlProperty.write(tint, "color", QColor(full)))       # its binding is gone, the colour stays
+
+        def later() -> None:                                                   # and goes a moment after the pointer
+            QTimer.singleShot(0, lambda: tint.setProperty("color", QColor("transparent")))
+        area.hoveredChanged.connect(later)
+        with self.assertRaisesRegex(AssertionError, "hovered: False"):
+            self.stays_stopped(name, area, tint, ends, full)
+        self.assertEqual(argb("transparent"), argb(tint.property("color")))    # so its end alone tells nothing
+
+    def test_stays_stopped_refuses_a_pointer_that_did_not_leave(self) -> None:
+        state = self.still_hovered()
+        stuck = SimpleNamespace(qWait=QTest.qWait, mouseMove=lambda *_at: None)
+        with mock.patch.dict(globals(), QTest=stuck), self.assertRaisesRegex(AssertionError, "did not leave"):
+            self.stays_stopped(*state)
+
+    def test_stays_stopped_refuses_an_animation_that_starts_and_ends_in_between(self) -> None:
+        for stray in ("strayWindow", "strayItem"):
+            state = self.still_hovered()
+            motion = next(o for o in self.all_animations() if o.objectName() == stray)
+
+            def blink(motion=motion) -> None:
+                motion.setProperty("running", True)
+                motion.setProperty("running", False)
+            QTimer.singleShot(0, blink)
+            with self.subTest(stray), self.assertRaisesRegex(AssertionError, "started or stopped"):
+                self.stays_stopped(*state)
+            self.assertEqual([], self.moving(state[2]))                        # so the two ends alone tell nothing
 
     def test_nothing_runs_when_the_window_is_hidden(self) -> None:
         for source, act in ((DOCK, lambda: self.find("dock").setProperty("answerShown", True)), (BAR, lambda: self.face.modeSet("yazili")),
