@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 from PySide6.QtCore import (Property, QCoreApplication, QEvent, QObject, QPoint, QPointF, QRectF, QSizeF, Qt, QTimer, QUrl,
                             Signal, Slot)
 from PySide6.QtGui import QColor, QWindow
-from PySide6.QtQml import QQmlApplicationEngine, QQmlProperty
+from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine, QQmlProperty
 from PySide6.QtQuick import QQuickItem  # noqa: F401  lets the tests read items as items
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -372,6 +372,32 @@ class Microphone(Base):
             self.assertTrue(turned.mapRectToScene(QRectF(0, 0, 240, 240)).contains(box), name)
             with self.subTest(name), self.assertRaisesRegex(AssertionError, "cut by a parent at a corner"):
                 self.shown(item)
+
+    def test_shown_refuses_an_item_with_one_corner_out_of_a_turned_parent(self) -> None:
+        for name in ("statusDot", "statusWord"):
+            self.slow(BAR)
+            item, turned = self.find(name), QQuickItem(self.win.contentItem())
+            turned.setSize(QSizeF(240, 240))
+            turned.setPosition(QPointF(280, 90))
+            turned.setRotation(45)
+            turned.setClip(True)
+            wide, high = item.width(), item.height()
+            holder = QQuickItem(turned)                                        # moved in its place: the dot is anchored
+            holder.setSize(QSizeF(wide, high))
+            holder.setRotation(45)                                             # each corner points at one edge
+            item.setParentItem(holder)
+            item.setPosition(QPointF(0, 0))
+            near = (wide + high + abs(wide - high)) / 2 / 8 ** 0.5             # between that corner and the next one
+            corners = [QPointF(x, y) for x, y in ((0, 0), (wide, 0), (0, high), (wide, high))]
+            for first, (x, y) in enumerate(((120, near), (240 - near, 120), (near, 120), (120, 240 - near))):
+                holder.setPosition(QPointF(120 - wide / 2, 120 - high / 2))    # in the middle of it: seen
+                self.shown(item)
+                holder.setPosition(QPointF(x - wide / 2, y - high / 2))
+                out = [i for i, c in enumerate(corners)
+                       if not QRectF(0, 0, 240, 240).contains(item.mapToItem(turned, c))]
+                self.assertEqual([first], out, name)
+                with self.subTest(name, corner=first), self.assertRaisesRegex(AssertionError, "cut by a parent at a corner"):
+                    self.shown(item)
 
     def test_status_word_and_dot_visible(self) -> None:
         self.slow(BAR)
@@ -746,16 +772,26 @@ class Dock(Base):
         look()
         self.assertEqual([], self.moving(drawn), name)
         runners = self.all_animations()
-        links = [(o, o.runningChanged.connect(turn)) for o in runners]
-        links += [(drawn, drawn.colorChanged.connect(look)), (area, area.hoveredChanged.connect(look))]
-        QTest.qWait(100)                                 # a colour that still moves is seen at its first step
-        QTest.mouseMove(self.win, QPoint(2, 2))          # the pointer leaves; a hidden window may not tell its items
-        if self.win.isVisible() and self.win.visibility() != QWindow.Visibility.Minimized:
-            self.assertFalse(area.property("containsMouse"), f"{name}: the pointer did not leave")
-        QTest.qWait(20)
-        for sender, link in links:
-            sender.disconnect(link)
+        told = self.win.isVisible() and self.win.visibility() != QWindow.Visibility.Minimized
+        links: list = []
+        try:
+            links += [(o, o.runningChanged.connect(turn)) for o in runners]
+            links += [(drawn, drawn.colorChanged.connect(look)), (area, area.hoveredChanged.connect(look))]
+            QTest.qWait(100)                             # a colour that still moves is seen at its first step
+            look()
+            self.assertEqual([], self.moving(drawn), f"{name}: runs before the pointer leaves")
+            if told:                                     # a hidden window may not tell its items where the pointer is
+                self.assertTrue(area.property("containsMouse"), f"{name}: the pointer was not there")
+            QTest.mouseMove(self.win, QPoint(2, 2))      # the pointer leaves
+            if told:
+                self.assertFalse(area.property("containsMouse"), f"{name}: the pointer did not leave")
+            QTest.qWait(20)
+        finally:
+            for sender, link in links:
+                sender.disconnect(link)
         self.assertEqual([], self.moving(drawn), name)           # else one that has not made a step yet would pass
+        made = [o.objectName() for o in self.all_animations() if o not in runners]
+        self.assertEqual([], made, f"{name}: an animation was made")          # its start and end were not linked
         self.assertEqual([], turns, f"{name}: an animation started or stopped")
         self.assertLessEqual({colour for _, colour in seen}, ends, name)
         self.in_step(seen, full, name)
@@ -803,6 +839,73 @@ class Dock(Base):
             with self.subTest(stray), self.assertRaisesRegex(AssertionError, "started or stopped"):
                 self.stays_stopped(*state)
             self.assertEqual([], self.moving(state[2]))                        # so the two ends alone tell nothing
+
+    def late(self, tint):
+        """An animation made now under the drawn item; it runs until it is stopped."""
+        part = QQmlComponent(QQmlEngine.contextForObject(tint).engine())
+        part.setData(b'import QtQuick\nNumberAnimation { objectName: "late"; loops: Animation.Infinite; duration: 1000 }',
+                     QUrl())
+        motion = part.create()
+        self.assertIsNotNone(motion, part.errorString())
+        self.alive.append((part, motion))
+        motion.setParent(tint)
+        motion.setProperty("running", True)
+        return motion
+
+    def test_stays_stopped_refuses_an_animation_made_in_the_wait_that_ends_with_the_pointer(self) -> None:
+        state = self.still_hovered()
+        area, tint = state[1:3]
+
+        def start() -> None:
+            motion = self.late(tint)
+            area.hoveredChanged.connect(lambda: motion.setProperty("running", False))
+        QTimer.singleShot(0, start)
+        with self.assertRaisesRegex(AssertionError, "'late'.*runs before the pointer leaves"):
+            self.stays_stopped(*state)
+        self.assertEqual(["late"], self.moving(tint))
+        QTest.mouseMove(self.win, QPoint(2, 2))
+        self.assertEqual([], self.moving(tint))                                # so a look after the pointer tells nothing
+
+    def test_stays_stopped_refuses_an_animation_made_later_that_ends_in_between(self) -> None:
+        state = self.still_hovered()
+        QTimer.singleShot(0, lambda: self.late(state[2]).setProperty("running", False))
+        with self.assertRaisesRegex(AssertionError, "an animation was made"):
+            self.stays_stopped(*state)
+        self.assertEqual([], self.moving(state[2]))
+
+    def test_stays_stopped_refuses_a_pointer_that_was_not_there(self) -> None:
+        state = self.still_hovered()
+        QTest.mouseMove(self.win, QPoint(2, 2))
+        with self.assertRaisesRegex(AssertionError, "the pointer was not there"):
+            self.stays_stopped(*state)
+
+    def test_stays_stopped_refuses_a_colour_that_blinks_without_an_animation(self) -> None:
+        name, area, tint, ends, full = self.still_hovered()
+        self.assertTrue(QQmlProperty.write(tint, "color", QColor(full)))       # its binding is gone
+        area.hoveredChanged.connect(lambda: tint.setProperty("color", QColor("transparent")))
+
+        def blink() -> None:
+            tint.setProperty("color", QColor("#80123456"))
+            tint.setProperty("color", QColor(full))
+        QTimer.singleShot(0, blink)
+        with self.assertRaisesRegex(AssertionError, "#80123456"):
+            self.stays_stopped(name, area, tint, ends, full)
+        self.assertEqual(argb("transparent"), argb(tint.property("color")))    # so its end alone tells nothing
+
+    def test_stays_stopped_leaves_no_link_behind_when_it_fails(self) -> None:
+        name, area, tint, ends, full = self.still_hovered()
+        watched = [(tint, "2colorChanged()"), (area, "2hoveredChanged()")]
+        watched += [(o, "2runningChanged(bool)") for o in self.all_animations()]
+        before = [o.receivers(signal) for o, signal in watched]
+        counts: list = []
+
+        def count(*_at) -> None:                                               # in place of the move: the links are there
+            counts.extend(o.receivers(signal) for o, signal in watched)
+        stuck = SimpleNamespace(qWait=QTest.qWait, mouseMove=count)
+        with mock.patch.dict(globals(), QTest=stuck), self.assertRaisesRegex(AssertionError, "did not leave"):
+            self.stays_stopped(name, area, tint, ends, full)
+        self.assertEqual([n + 1 for n in before], counts)                      # so the count does see a link
+        self.assertEqual(before, [o.receivers(signal) for o, signal in watched])
 
     def test_nothing_runs_when_the_window_is_hidden(self) -> None:
         for source, act in ((DOCK, lambda: self.find("dock").setProperty("answerShown", True)), (BAR, lambda: self.face.modeSet("yazili")),
