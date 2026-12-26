@@ -51,8 +51,8 @@ class RunChild(Child):
         super().__init__(True)
         self.args = dict(zip(argv[argv.index("--mode")::2], argv[argv.index("--mode") + 1::2]))
 
-    def told_to_stop(self, state):
-        return self.args["--job"] in jr.FileStopMarkStore(state).load()
+    def told_to_stop(self):
+        return self.args["--job"] in jr.FileStopMarkStore(Path(self.args["--state"])).load()
 
     def corrections(self):
         return work_inbox.read(self.args["--inbox"], self.args["--run"])
@@ -60,6 +60,8 @@ class RunChild(Child):
     def finish(self, end):
         text = json.dumps({"end": end, "runs": [self.args["--run"]]})
         Path(self.args["--report"]).write_text(text, encoding="utf-8")
+        if job_sources.read_work_report(self.args["--report"]) is None:
+            raise AssertionError(f"no real child reports {end!r}")
         self.live = False
 
 
@@ -79,6 +81,7 @@ class FirstUseTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.db = self.root.joinpath(*job_sources.WORK_DB)
         self.state = self.root / "talk" / "state"
         (self.state / "work_briefs").mkdir(parents=True)
         for item in (A, B, C, D):
@@ -87,7 +90,7 @@ class FirstUseTest(unittest.TestCase):
         reading = mock.patch.object(service_host.work_usage, "read_usage", side_effect=self.read_usage)
         reading.start()
         self.addCleanup(reading.stop)
-        self.children, self.recovered, self.broken = {}, [], False
+        self.children, self.recovered, self.broken, self.dbs = {}, [], False, []
         self.boot(BOOT)
 
     def read_usage(self, *_paths, now):
@@ -97,27 +100,37 @@ class FirstUseTest(unittest.TestCase):
     # -- the service, once per boot ----------------------------------------------------------------------------
 
     def boot(self, boot):
-        self.said, self.rows = [], []
+        """The order of service_host: the runs, their recovery, then the queue over them."""
+        self.said, self.rows, self.starts = [], [], None
         ticks = itertools.count(1_000_000)
         before = set(threading.enumerate())
         self.sources = job_sources.make(self.state, clock=lambda: float(next(ticks)))
         self.runs = job_sources.WorkRuns(self.sources, self.root, self.state, boot, launch=self.launch,
                                          available=lambda: True, poll=0.01)
+        found = self.runs.recover()
         self.starts = service_host.WorkStarts(
-            self.runs, self.state, self.root / "work.db", boot, (self.root / "status.json", self.root / "slices.jsonl"),
+            self.runs, self.state, self.db, boot, (self.root / "status.json", self.root / "slices.jsonl"),
             wall=lambda: WALL, clock=lambda: float(next(ticks)), redact=lambda text: SimpleNamespace(text=text, flagged=False),
-            cards=service_host._card_pieces(self.state / "plan_cards.jsonl"), spawn=intake, sense=room, every=0.01)
+            cards=service_host._card_pieces(self.state / "plan_cards.jsonl"), spawn=self.intake, sense=room, every=0.01)
         self.starts.bind(self.said.append, lambda row: self.rows.append(row) or True, lambda: None)
         self.addCleanup(self.shut, self.starts, self.runs, before)
+        self.assertEqual(found, self.recovered)
 
     def shut(self, starts, runs, before):
-        starts.close()
-        runs.close_all()
-        for thread in set(threading.enumerate()) - before:
+        closed = (starts.close(), runs.close_all())
+        threads = set(threading.enumerate()) - before
+        for thread in threads:
             thread.join(10)
+        self.assertEqual((closed, [t.name for t in threads if t.is_alive()]), ((True, True), []))
+
+    def intake(self, argv):
+        self.dbs.append(argv[argv.index("--db") + 1])
+        return intake(argv)
 
     def launch(self, argv):
+        self.dbs.append(argv[argv.index("--db") + 1])
         if argv[argv.index("--mode") + 1] == "recover":
+            self.assertIsNone(self.starts)  # the queue comes after; a failure here makes recover() refuse
             report = Path(argv[argv.index("--report") + 1])
             report.write_text(json.dumps({"end": "done", "runs": self.recovered}), encoding="utf-8")
             return Child(False)
@@ -144,7 +157,7 @@ class FirstUseTest(unittest.TestCase):
 
     def begin(self, item, title):
         self.approve(item, title)
-        self.until("the job runs", lambda: run_of(item) in self.children and self.state_of(item) == "sürüyor")
+        self.until("the job runs", lambda: self.running(item))
         return self.children[run_of(item)]
 
     # -- what the window shows (local_service._job_pane) -------------------------------------------------------
@@ -159,8 +172,13 @@ class FirstUseTest(unittest.TestCase):
         return got
 
     def state_of(self, item):
-        pane = self.pane()
-        return next((row["state"] for row in (*pane["running"], *pane["done"]) if row["title"] == run_of(item)), None)
+        """What the row of the item's child shows; None before that child is launched."""
+        pane, job = self.pane(), self.job_id(item) if run_of(item) in self.children else None
+        return next((row["state"] for row in (*pane["running"], *pane["done"]) if row["id"] == job), None)
+
+    def running(self, item):
+        """The row runs and its child lives: the row alone is there before the launch."""
+        return self.state_of(item) == "sürüyor" and self.children[run_of(item)].alive()
 
     def job_id(self, item):
         return self.children[run_of(item)].args["--job"]
@@ -177,6 +195,7 @@ class FirstUseTest(unittest.TestCase):
     def test_an_approved_job_runs_and_ends_as_done(self):
         child = self.begin(A, "Rapor yaz")
         self.assertEqual(self.starts.waiting(), ())
+        self.assertEqual(self.dbs, [str(self.db)] * 3)  # intake, approve and run read one ledger
         child.finish("done")
         self.until("the job is done", lambda: self.state_of(A) == "bitti")
         self.assertEqual(self.pane()["running"], [])
@@ -188,12 +207,12 @@ class FirstUseTest(unittest.TestCase):
         self.usage = 99.0
         self.approve(C, "Üç")
         self.until("the third waits", lambda: self.pane().get("queued"))
-        self.until("the reason shows", lambda: "kota" in self.pane()["queued"][0]["title"])
+        self.until("the reason shows", lambda: "kota sınıra yakın" in self.pane()["queued"][0]["title"])
         waiting = self.pane()["queued"]
         self.assertEqual([(row["state"], row["title"].split(" · ")[0]) for row in waiting], [("sırada", "Üç")])
         self.assertNotIn(run_of(C), self.children)
         self.usage = 10.0
-        self.until("the third runs", lambda: self.state_of(C) == "sürüyor")
+        self.until("the third runs", lambda: self.running(C))
         self.until("the waiting row is gone", lambda: self.starts.waiting() == ())
         self.assertEqual(len(self.pane()["running"]), 3)
 
@@ -204,15 +223,15 @@ class FirstUseTest(unittest.TestCase):
         self.until("the reason shows", lambda: "üç iş" in str(self.pane().get("queued")))
         self.assertNotIn(run_of(D), self.children)
         self.children[run_of(A)].finish("done")
-        self.until("the fourth runs", lambda: self.state_of(D) == "sürüyor")
+        self.until("the fourth runs", lambda: self.running(D))
 
     def test_a_stopped_job_shows_stopped_and_the_others_go_on(self):
         child, other = self.begin(A, "Bir"), self.begin(B, "İki")
         result = self.sources.stop(self.job_id(A))
         self.assertNotIsInstance(result, job_sources.Refused)
-        self.assertTrue(child.told_to_stop(self.state))  # the mark one module writes is the one the child reads
-        self.assertFalse(other.told_to_stop(self.state))
-        child.finish("stopped")
+        self.assertTrue(child.told_to_stop())  # the mark one module writes is the one the child reads
+        self.assertFalse(other.told_to_stop())
+        child.finish("interrupted")  # what the real child reports after a stop
         self.until("the job shows stopped", lambda: self.state_of(A) == "durduruldu")
         self.until("its slot is free", lambda: self.runs.live_count() == 1)
         self.assertEqual(self.state_of(B), "sürüyor")
@@ -224,10 +243,10 @@ class FirstUseTest(unittest.TestCase):
         self.until("the fourth waits", lambda: self.pane().get("queued"))
         self.children[run_of(B)].finish("failed")
         self.until("the job shows failed", lambda: self.state_of(B) == "başarısız")
-        self.until("the fourth runs", lambda: self.state_of(D) == "sürüyor")
+        self.until("the fourth runs", lambda: self.running(D))
         self.assertEqual([self.state_of(A), self.state_of(C)], ["sürüyor", "sürüyor"])
 
-    def test_a_job_that_cannot_be_started_is_told_and_does_not_stay_in_the_list(self):
+    def test_a_job_that_cannot_be_started_is_told_and_shows_failed(self):
         self.broken = True
         self.approve(A, "Bir")
         self.until("the failure is told", lambda: self.said)
@@ -235,6 +254,7 @@ class FirstUseTest(unittest.TestCase):
         self.assertNotIn("spawn_failed", self.said[0])
         self.until("no waiting row", lambda: self.starts.waiting() == ())
         self.assertEqual((self.pane()["running"], self.runs.live_count()), ([], 0))
+        self.assertEqual([row["state"] for row in self.pane()["done"]], ["başarısız"])  # it left the queue, not the pane
 
     def test_a_correction_reaches_the_running_job_word_for_word(self):
         child = self.begin(A, "Bir")
@@ -267,25 +287,26 @@ class FirstUseTest(unittest.TestCase):
         self.approve(C, "Üç")
         self.until("the third waits", lambda: self.pane().get("queued"))
         self.assertTrue(self.starts.close())
-        self.runs.close_all()
+        self.assertIs(self.runs.close_all(), True)
         old = dict(self.children)
         self.children.clear()
 
         self.usage = 10.0
-        (self.root / "data").mkdir()
-        (self.root / "data" / "jarvis.db").write_bytes(b"")  # recover() looks only whether the file is there
+        self.db.parent.mkdir()
+        self.db.write_bytes(b"")  # recover() looks only whether the file is there
         self.recovered = [run_of(A)]
         self.boot(NEXT_BOOT)
-        self.assertEqual(self.runs.recover(), [run_of(A)])
-        self.assertEqual(self.state_of(A), "Sonuç bilinmiyor")
+        run_key = old[run_of(A)].args["--job"].rpartition("-")[0]  # each job id of one run starts with it
+        self.assertEqual([(row["id"].rpartition("-")[0], row["state"]) for row in self.pane()["done"]],
+                         [(run_key, "Sonuç bilinmiyor")])
         self.assertEqual(self.pane()["running"], [])
         self.assertEqual((self.starts.waiting(), self.children), ((), {}))
         inbox = old[run_of(A)].args["--inbox"]
         self.assertEqual([c.text for c in work_inbox.read(inbox, run_of(A))], ["kısa tut"])  # the text is not lost
 
         child = self.begin(D, "Dört")
-        self.assertFalse(child.told_to_stop(self.state))  # the old stop mark is for the old job only
-        self.assertTrue(old[run_of(B)].told_to_stop(self.state))
+        self.assertFalse(child.told_to_stop())  # the old stop mark is for the old job only
+        self.assertTrue(old[run_of(B)].told_to_stop())
         child.finish("done")
         self.until("the new job is done", lambda: self.state_of(D) == "bitti")
 
