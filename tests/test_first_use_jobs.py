@@ -8,6 +8,7 @@ import json
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -245,6 +246,17 @@ class FirstUseTest(unittest.TestCase):
         self.until("the job shows failed", lambda: self.state_of(B) == "başarısız")
         self.until("the fourth runs", lambda: self.running(D))
         self.assertEqual([self.state_of(A), self.state_of(C)], ["sürüyor", "sürüyor"])
+
+    def test_a_row_is_found_by_the_job_id_of_its_child_not_by_its_title(self):
+        self.begin(A, "Bir").finish("failed")
+        self.begin(B, "İki")
+        self.until("the job shows failed", lambda: self.state_of(A) == "başarısız")
+        listed, titles = self.sources.jobs, {self.job_id(A): run_of(B), self.job_id(B): run_of(A)}
+        swapped = mock.patch.object(self.sources, "jobs", lambda: [replace(j, title=titles[j.id]) for j in listed()])
+        with swapped:
+            self.assertEqual({row["title"] for row in self.pane()["running"]}, {run_of(A)})
+            self.assertEqual((self.state_of(A), self.state_of(B)), ("başarısız", "sürüyor"))
+            self.assertTrue(self.running(B))
 
     def test_a_job_that_cannot_be_started_is_told_and_shows_failed(self):
         self.broken = True
