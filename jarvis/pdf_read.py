@@ -11,7 +11,7 @@ only glyphs that QtPdf cannot map to a character. There is no OCR.
 PdfText.left_out says what else a page may show that is not in the text; it is empty for a whole file.
 Annotations and form fields are reported there, not read, and the caller has to tell the user:
 - annotation: an annotation that can show text (a comment, a stamp, text typed onto the page, a button
-  with a caption), or one that cannot be read for sure or within the limits. Links and popups do not count;
+  with a caption), or one that cannot be read for sure. Links and popups do not count;
 - form_field: a form field with a value.
 A file that has text only there is no_text.
 
@@ -25,8 +25,10 @@ and keeps its length, and a font that maps its glyphs to wrong characters.
 The time is bounded by limits on the work, not by a clock: the limits come from measured files (see
 MAX_PAGE_WORK), and only a separate process that can be ended would be a hard limit. The check counts
 its own work too (MAX_STEPS, annotations apart), before it does it, and the length of the text QtPdf
-would build (MAX_PAGE_CHARS). An accepted limit: a small crafted file can still cost time and memory. The
-user attaches the file himself, and the caller has its own time limit. Refused reasons:
+would build (MAX_PAGE_CHARS). Whatever a filter puts out counts against MAX_DECODED as it comes out, also
+when its stream is then refused, and a used up limit ends the whole read. An accepted limit: a small
+crafted file can still cost time and memory. The user attaches the file himself, and the caller has its
+own time limit. Refused reasons:
 - bad_input:data: not exactly bytes (a path, a bytearray and a file object are refused, not read);
 - too_large: over MAX_BYTES; checked before anything looks at the content;
 - encrypted: the file has an encryption entry, also when it opens without a password. A plain PDF
@@ -169,6 +171,12 @@ class _Stop(Exception):
         self.reason = reason
 
 
+def _only_one_object(error: Exception) -> None:
+    """Raises a used up limit again: a loop over objects goes on only after damage to one of them."""
+    if isinstance(error, _Stop) and error.reason not in ("broken", "unsupported"):
+        raise error
+
+
 class _Name(bytes):
     pass
 
@@ -241,7 +249,8 @@ _PACKED_TEXT = {  # filters of an inline image whose data ends at a mark
     b"AHx": re.compile(rb"[0-9A-Fa-f\t\n\r ]*>"), b"A85": re.compile(rb"[!-uz\t\n\r ]*~>"),
 }
 _PACKED_TEXT |= {b"ASCIIHexDecode": _PACKED_TEXT[b"AHx"], b"ASCII85Decode": _PACKED_TEXT[b"A85"]}
-_FEED = 1024  # bytes of an inline image that are unpacked at a time
+_FEED = 1024  # bytes of packed data that are unpacked at a time
+_PIECE = 16 * 1024  # bytes that are taken out of a stream before they are counted
 _COLOURS = {b"G": 1, b"DeviceGray": 1, b"RGB": 3, b"DeviceRGB": 3, b"CMYK": 4, b"DeviceCMYK": 4}
 
 
@@ -551,18 +560,24 @@ class _File:
                 body = body.strip(_BLANKS)
                 if not body.endswith(b"~>"):
                     raise _Stop("broken")
-                if len(body) + 4 * body.count(b"z") > MAX_DECODED - self.decoded:  # one z is four bytes
+                most = len(body) + 4 * body.count(b"z")  # one z is four bytes
+                if most > MAX_DECODED - self.decoded:
                     raise _Stop("too_complex")
-                body = base64.a85decode(body.removeprefix(b"<~")[:-2], ignorechars=_BLANKS)
+                try:
+                    body = base64.a85decode(body.removeprefix(b"<~")[:-2], ignorechars=_BLANKS)
+                except ValueError:  # what came out before the fault is lost
+                    self.count(most)
+                    raise _Stop("broken") from None
+                self.count(len(body))
             elif name in (b"ASCIIHexDecode", b"AHx"):
                 digits, end, _ = body.partition(b">")
                 digits = digits.translate(None, _BLANKS)
                 if not end:
                     raise _Stop("broken")
+                self.count((len(digits) + 1) // 2)  # two digits are one byte, also those before a fault
                 body = bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode("ascii"))
             else:
                 raise _Stop("unsupported")
-            self.count(len(body))
         return bytes(body)
 
     def count(self, size: int) -> None:
@@ -571,13 +586,26 @@ class _File:
             raise _Stop("too_complex")
 
     def inflate(self, body: bytes, option: dict) -> bytes:
-        room = MAX_DECODED - self.decoded
-        engine = zlib.decompressobj()
-        out = engine.decompress(body, room + 1)
-        if len(out) > room:
-            raise _Stop("too_complex")
-        if not engine.eof or engine.unused_data.strip(b"\x00\t\n\x0c\r "):
+        """The unpacked bytes. Each piece is counted as it comes out, so before anything is checked; a predictor
+        only makes them fewer."""
+        engine, pieces, at, rest = zlib.decompressobj(), [], 0, b""
+        while not engine.eof:
+            if not rest:
+                rest = body[at:at + _FEED]
+                at += len(rest)
+            try:
+                piece = engine.decompress(rest, _PIECE)
+            except zlib.error:  # what came out before the fault is lost, at most one piece
+                self.count(_PIECE)
+                raise _Stop("broken") from None
+            self.count(len(piece))
+            if not piece and not rest:  # the data ends before the stream does
+                raise _Stop("broken")
+            pieces.append(piece)
+            rest = engine.unconsumed_tail
+        if engine.unused_data.strip(_BLANKS) or body[at:].strip(_BLANKS):
             raise _Stop("broken")
+        out = b"".join(pieces)
         predictor = self.get(option.get(b"Predictor", 1))
         if predictor == 1 or not out:
             return out
@@ -647,26 +675,25 @@ class _File:
     def annotations(self, pages: list[tuple[dict, dict]]) -> None:
         """Notes in left_out what the annotations of the pages may show; nothing of it is read.
 
-        They have MAX_STEPS of their own, and no failure here refuses the file: text that QtPdf reads whole
-        stays readable, and what was not looked at counts as an annotation."""
+        They have MAX_STEPS of their own. One that is damaged or not supported does not refuse the file: text
+        that QtPdf reads whole stays readable, and it counts as an annotation. A used up limit ends the read."""
         before, self.steps = self.steps, 0
-        try:
-            for page, _ in pages:
-                found = page.get(b"Annots")
+        for page, _ in pages:
+            found = page.get(b"Annots")
+            try:
+                entries = [] if found is None else _need(self.get(found), list)
+            except Exception as error:
+                _only_one_object(error)
+                entries = [None]
+            for entry in entries:
+                self.spend(4)
                 try:
-                    entries = [] if found is None else _need(self.get(found), list)
-                except Exception:
-                    entries = [None]
-                for entry in entries:
-                    self.spend(4)
-                    try:
-                        kind = self.annotation(_need(self.get(entry), dict))
-                    except Exception:
-                        kind = "annotation"
-                    if kind:
-                        self.left_out.add(kind)
-        except _Stop:  # over MAX_STEPS
-            self.left_out.add("annotation")
+                    kind = self.annotation(_need(self.get(entry), dict))
+                except Exception as error:
+                    _only_one_object(error)
+                    kind = "annotation"
+                if kind:
+                    self.left_out.add(kind)
         self.steps += before
 
     def annotation(self, entry: dict) -> str:

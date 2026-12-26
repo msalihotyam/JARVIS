@@ -129,6 +129,45 @@ def encrypted_pdf(user_password, name=b"/Encrypt"):
     return pdf(content, trailer=name + entry + b"/ID[" + ident + ident + b"]")
 
 
+def packed_notes(*packs):
+    """One page that says Name:, with one annotation in each of these object streams (whole objects)."""
+    first = 6 + len(packs)
+    notes = b"".join(b"%d 0 R " % (first + i) for i in range(len(packs)))
+    page = (b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 3 0 R>>>>/Contents 5 0 R/Annots["
+            + notes + b"]>>")
+    bodies = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Count 1/Kids[4 0 R]>>", HELVETICA, page, stream(show(b"Name:"))]
+    out, rows = b"%PDF-1.7\n", [(0, 0, 0)]
+    for number, body in enumerate([*bodies, *packs], 1):
+        rows.append((1, len(out), 0))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    rows += [(2, 6 + i, 0) for i in range(len(packs))]
+    rows.append((1, len(out), 0))
+    entries = b"/Type/XRef/Size %d/W[1 4 1]/Root 1 0 R" % len(rows)
+    table = stream(b"".join(struct.pack(">BIB", *row) for row in rows), entries)
+    return out + b"%d 0 obj\n" % (len(rows) - 1) + table + b"\nendobj\nstartxref\n%d\n%%%%EOF\n" % len(out)
+
+
+class CountedZlib:
+    """A decompressobj that adds up what comes out; before an error it may be all that was asked for."""
+
+    real, total = staticmethod(zlib.decompressobj), 0
+
+    def __init__(self):
+        self.engine = self.real()
+
+    def __getattr__(self, name):
+        return getattr(self.engine, name)
+
+    def decompress(self, data, most=0):
+        try:
+            out = self.engine.decompress(data, most)
+        except zlib.error:
+            CountedZlib.total += most
+            raise
+        CountedZlib.total += len(out)
+        return out
+
+
 class RefusedTests(unittest.TestCase):
     def refused(self, data, reason):
         self.assertEqual(read_pdf(data), Refused(reason))
@@ -1041,11 +1080,16 @@ class SilentLossTests(unittest.TestCase):
         self.assertEqual(self.left_out(b"<</Subtype/Widget/Parent 9 0 R>>", extra=extra), ("form_field",))
         self.assertEqual(self.left_out(b"<</Subtype/Widget/FT/Ch/Opt 7 0 R>>", extra=extra), ())
         with mock.patch.object(pdf_read, "MAX_STEPS", 1000):  # the options count as work
-            for count, kinds in ((100, ()), (300, ("annotation",))):
+            for count in (100, 300):
                 file = pdf_read._File(b"")
                 field = {b"Subtype": pdf_read._Name(b"Widget"), b"V": b"", b"Opt": [[b"a", b"b"]] * count}
-                file.annotations([({b"Annots": [field]}, {})])
-                self.assertEqual(tuple(file.left_out), kinds)
+                if count == 100:
+                    file.annotations([({b"Annots": [field]}, {})])
+                    self.assertEqual(file.left_out, set())
+                    continue
+                with self.assertRaises(pdf_read._Stop) as caught:
+                    file.annotations([({b"Annots": [field]}, {})])
+                self.assertEqual(caught.exception.reason, "too_complex")
 
     def test_value_of_a_form_field_is_reported(self):
         for name, entry in (
@@ -1083,16 +1127,60 @@ class SilentLossTests(unittest.TestCase):
                 self.assertEqual(self.left_out(array=array, extra=[b"<</Subtype"]), ("annotation",))
         self.assertEqual(self.left_out(array=b"/Annots 6 0 R%s", extra=[b"[<</Subtype/Link>>]"]), ())
 
-    def test_annotations_over_a_limit_do_not_refuse_the_file(self):
+    def test_annotations_over_a_limit_refuse_the_file(self):
+        """A used up limit ends the whole read: a loop that went on would do the same work for each entry."""
+        def noted(array, *extra):
+            return pdf(show(b"Name:"), extra=extra, swap=(b"/Contents 5 0 R", b"/Contents 5 0 R/Annots" + array))
         deep = b"[" * 70 + b"]" * 70
-        self.assertEqual(self.left_out(array=b"/Annots 6 0 R%s", extra=[deep]), ("annotation",))
-        self.assertEqual(self.left_out(b"6 0 R", extra=[b"<</Subtype/Link/A" + deep + b">>"]), ("annotation",))
+        self.refused(noted(b" 6 0 R", deep), "too_complex")
+        self.refused(noted(b"[6 0 R]", b"<</Subtype/Link/A" + deep + b">>"), "too_complex")
         with mock.patch.object(pdf_read, "MAX_STEPS", 1000):
-            for count, found in ((100, ()), (150, ("annotation",))):
-                with self.subTest(count):
-                    many = [b"[" + b"7 0 R " * count + b"]", b"<</Subtype/Link>>"]
-                    self.assertEqual(self.left_out(array=b"/Annots 6 0 R%s", extra=many), found)
+            for array in (b" 6 0 R", b"[6 0 R]"):  # the array itself, and one entry of it
+                with self.subTest(array):
+                    self.refused(noted(array, b"[" + b"9 " * 300 + b"]"), "too_complex")
+            link = b"<</Subtype/Link>>"
+            self.assertEqual(self.left_out(array=b"/Annots 6 0 R%s", extra=[b"[" + b"7 0 R " * 100 + b"]", link]), ())
+            self.refused(noted(b" 6 0 R", b"[" + b"7 0 R " * 150 + b"]", link), "too_complex")
             self.refused(pdf(b"q Q " * 600), "too_complex")
+
+    FAULTY = (  # 900,000 bytes come out of each of these, and then it is refused
+        ("cut off", zlib.compress(bytes(900_000))[:-4], b""),
+        ("wrong checksum", zlib.compress(bytes(900_000))[:-4] + b"abcd", b""),
+        ("bytes after the end", zlib.compress(bytes(900_000)) + b"x", b""),
+        ("many bytes after the end", zlib.compress(bytes(900_000)) + b" " * 5000 + b"x", b""),
+        ("more than there is room for", zlib.compress(bytes(3_000_000)), b""),
+        ("row of an unknown kind", zlib.compress(b"\1" * 900_000), b"/DecodeParms<</Predictor 12/Columns 9>>"),
+        ("half a row", zlib.compress(bytes(900_000)), b"/DecodeParms<</Predictor 12/Columns 6>>"),
+        ("unknown predictor", zlib.compress(bytes(900_000)), b"/DecodeParms<</Predictor 2>>"),
+    )
+
+    def test_failed_streams_together_stay_inside_the_decode_limit(self):
+        """Counted in bytes that zlib gives out, not in time. Each annotation is in a broken object stream of its own."""
+        for name, body, entries in self.FAULTY:
+            for twice in (False, True):
+                if twice and entries:
+                    continue
+                packed = zlib.compress(body) if twice else body
+                filters = b"/Filter[/FlateDecode/FlateDecode]" if twice else b"/Filter/FlateDecode"
+                pack = stream(packed, b"/Type/ObjStm/N 1/First 4" + filters + entries)
+                CountedZlib.total = 0
+                with self.subTest(name, twice=twice), mock.patch.object(pdf_read, "MAX_DECODED", 2_000_000), \
+                        mock.patch.object(zlib, "decompressobj", CountedZlib):
+                    self.refused(packed_notes(*[pack] * 20), "too_complex")
+                    self.assertGreater(CountedZlib.total, 1_900_000)
+                    self.assertLessEqual(CountedZlib.total, 2_000_000 + 16 * 1024)
+
+    def test_failed_streams_within_the_decode_limit_do_not_refuse_the_file(self):
+        for name, body, entries in self.FAULTY:
+            if len(zlib.decompressobj().decompress(body[:-8])) > 1_000_000:
+                continue
+            pack = stream(body, b"/Type/ObjStm/N 1/First 4/Filter/FlateDecode" + entries)
+            with self.subTest(name), mock.patch.object(pdf_read, "MAX_DECODED", 2_000_000):
+                self.assertEqual(read_pdf(packed_notes(pack, pack)), PdfText(1, ("Name:",), (), ("annotation",)))
+        good = flate(b"9 0 <</Subtype/Link>>", b"/Type/ObjStm/N 1/First 4")
+        self.assertEqual(read_pdf(packed_notes(good.replace(b"9 0", b"7 0"))).left_out, ("annotation",))
+        good = flate(b"7 0 <</Subtype/Link>>", b"/Type/ObjStm/N 1/First 4")
+        self.assertEqual(read_pdf(packed_notes(good)), PdfText(1, ("Name:",), ()))
 
     def test_annotations_have_their_own_count(self):
         file = pdf_read._File(pdf(show(b"One") + b" q Q" * 200, swap=(b"/Contents 5 0 R", b"/Contents 5 0 R/Annots 6 0 R"),
@@ -1311,6 +1399,17 @@ class StructureTests(unittest.TestCase):
             file.annotations([({b"Annots": [pdf_read._Ref(number) for number in range(10, 210)]}, {})])
         self.assertEqual((decode.call_count, file.left_out), (1, {"annotation"}))
 
+    def test_second_reference_to_what_failed_costs_one_step(self):
+        for name, places in (("object", {6: (1, 0, 0)}), ("pack", {6: (2, 9, 0), 9: (1, 0, 0)}),
+                             ("other object of the pack", {6: (2, 9, 0), 7: (2, 9, 1), 9: (1, 0, 0)})):
+            with self.subTest(name):
+                file = pdf_read._File(b"9 0 obj <</N 2/First 4/Length 40>>stream\n1 0 " + b"x " * 18 + b"\nendstream endobj")
+                file.size, file.places = 10, places
+                self.stops(file.get, pdf_read._Ref(6))
+                steps, decoded = file.steps, file.decoded
+                self.stops(file.get, pdf_read._Ref(7 if 7 in places else 6))
+                self.assertEqual((file.steps, file.decoded), (steps + 1, decoded))
+
     def test_object_that_needs_itself_is_broken(self):
         file = pdf_read._File(b"6 0 obj <</Length 6 0 R>>stream\n\nendstream endobj")
         file.size, file.places = 9, {6: (1, 0, 0)}
@@ -1398,6 +1497,44 @@ class StructureTests(unittest.TestCase):
                 self.stops(inflate, zlib.compress(raw), {b"Predictor": predictor, b"Columns": 2}, reason=reason)
         with mock.patch.object(pdf_read, "MAX_DECODED", 1000):
             self.stops(inflate, zlib.compress(b" " * 5000), {}, reason="too_complex")
+
+    def test_unpacked_bytes_are_whole_and_counted_once(self):
+        noise = hashlib.shake_128(b"x").digest(50_000)  # does not pack, so it goes in in many parts
+        piece = 16 * 1024
+        for size in (0, 1, piece - 1, piece, piece + 1, 3 * piece, 50_000):
+            for source in (noise, bytes(50_000)):
+                for after in (b"", b"\r\n", b" " * 3000):
+                    with self.subTest(size=size, noise=source is noise, after=len(after)):
+                        file = pdf_read._File(b"")
+                        self.assertTrue(file.inflate(zlib.compress(source[:size]) + after, {}) == source[:size])
+                        self.assertEqual(file.decoded, size)
+
+    def test_what_a_text_filter_puts_out_is_counted_once(self):
+        for name, body, whole in ((b"A85", base64.a85encode(b"text" * 500) + b"~>", b"text" * 500),
+                                  (b"A85", b"z" * 500 + b"~>", bytes(2000)), (b"AHx", b"41 " * 2000 + b">", b"A" * 2000)):
+            with self.subTest(name, body=body[:6]):
+                file = pdf_read._File(b"")
+                packed = pdf_read._Stream({b"Filter": pdf_read._Name(name)}, memoryview(body))
+                self.assertEqual((file.decode(packed), file.decoded), (whole, 2000))
+
+    def test_what_a_text_filter_put_out_before_a_fault_is_counted(self):
+        for name, body, least in ((b"ASCII85Decode", b"z" * 1000 + b"zz!z~>", 4000), (b"A85", b"!!!!!" * 800 + b"\x7f~>", 3200),
+                                  (b"A85", b"!!!!!" * 800 + b"\xff~>", 3200), (b"ASCIIHexDecode", b"41" * 3000 + b"x1>", 3000),
+                                  (b"AHx", b"41" * 3000 + b"\xff1>", 3000)):
+            with self.subTest(name, body=body[-6:]):
+                file = pdf_read._File(b"")
+                packed = pdf_read._Stream({b"Filter": pdf_read._Name(name)}, memoryview(body))
+                with self.assertRaises((pdf_read._Stop, ValueError)):
+                    file.decode(packed)
+                self.assertGreaterEqual(file.decoded, least)
+                with mock.patch.object(pdf_read, "MAX_DECODED", 12_000):  # so many of them end the read
+                    reasons = set()
+                    for _ in range(9):
+                        try:
+                            file.decode(packed)
+                        except (pdf_read._Stop, ValueError) as error:
+                            reasons.add(error.reason if isinstance(error, pdf_read._Stop) else "broken")
+                self.assertEqual(reasons, {"broken", "too_complex"})
 
     def test_page_tree(self):
         self.check_stops(pdf())
