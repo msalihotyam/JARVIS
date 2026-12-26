@@ -98,8 +98,15 @@ fitted a row height or column width itself (customHeight, customWidth). A number
 with 16 digits. The limits of the dxfs are checked after the load. calcId and fullCalcOnLoad are for the
 calculation on opening. The creator of the source stays.
 _quiet leaves its warnings filter in place for the process.
-More reasons: not_editable:relation, :part, :content, :names, :lost, :calcPr (no calcPr in the workbook),
-edit_failed, too_large, and those of xlsx_edit.apply_steps.
+Four things of a sheet are dropped knowingly (XLSXREAL2), each only in the form that holds nothing of the
+user's: the printer settings of a file that was printed, a drawing part that is a root alone (as Google
+Sheets writes one), phoneticPr and ignoredErrors. A second relationship to such a part, one that leads out
+of the file or to a name another part would have, a relationship the sheet does not use, a part with
+relationships of its own and a drawing with anything in it refuse. A workbook without a calcPr gets one,
+so that the calculation on opening can be asked for. derive_report does the same work and says which of
+these happened: Derived(data, dropped, added), dropped as (sheet name, kind) in the order of the sheets.
+More reasons: not_editable:relation, :part, :content, :names, :lost, edit_failed, too_large, and those of
+xlsx_edit.apply_steps.
 """
 
 import bisect
@@ -118,6 +125,7 @@ import threading
 import warnings
 import zipfile
 import zlib
+from dataclasses import dataclass
 from xml.parsers import expat
 
 from jarvis import studio_deps, xlsx_edit
@@ -210,6 +218,16 @@ _KEPT_SHEET = frozenset((_MAIN_NS, name) for name in (
     "sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetProtection",
     "autoFilter", "mergeCells", "conditionalFormatting", "dataValidations", "hyperlinks",
     "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "tableParts"))
+# derive_xlsx: what a sheet loses knowingly. The two children that only say how Excel shows it, and the two
+# relationship Types with the element that uses the relationship and the only name of the part
+_SPARE = {(_MAIN_NS, "phoneticPr"): "phonetic", (_MAIN_NS, "ignoredErrors"): "ignored_errors"}
+_DRAWING = (_MAIN_NS, "drawing")
+_SPARE_PARTS = {
+    _REL_NS + "/printerSettings": (
+        "printer_settings", (_MAIN_NS, "pageSetup"), re.compile(r"xl/printerSettings/printerSettings[0-9]+\.bin")),
+    _REL_NS + "/drawing": ("empty_drawing", _DRAWING, re.compile(r"xl/drawings/drawing[0-9]+\.xml"))}
+_PRINTER_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings"
+_DRAWING_ROOT = ("http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing", "wsDr")
 _HEADER = (_MAIN_NS, "headerFooter")
 _HEADERS = frozenset((_MAIN_NS, when + where) for when in ("odd", "even", "first") for where in ("Header", "Footer"))
 _ESCAPED = re.compile("_x([0-9A-Fa-f]{4})_")  # one character in the text of a file
@@ -1128,20 +1146,41 @@ def _style_records(body):
     _gate(body, visit)
 
 
+def _holds_nothing(manifest, kind, part):
+    """derive_xlsx: whether a part of a Type in _SPARE_PARTS is what that Type says and holds nothing of the
+    user's: a drawing is its root alone, printer settings (binary, not read) have their content type."""
+    if kind == _REL_NS + "/drawing":
+        buf = []
+
+        def visit(path, name, attrs):
+            del buf[:]
+            if path or name != _DRAWING_ROOT:
+                raise _No("not_editable:relation")
+
+        _gate(manifest[part], visit, buf)
+        return not "".join(buf).strip()
+    records = _content_types(manifest, manifest)
+    said = [attrs.get("ContentType") for record, attrs in records
+            if record == "Override" and attrs.get("PartName", "").casefold() == "/" + part.casefold()]
+    return (said or [attrs.get("ContentType") for record, attrs in records
+                     if record == "Default" and attrs.get("Extension", "").casefold() == "bin"]) == [_PRINTER_TYPE]
+
+
 def _editable(manifest):
     """derive_xlsx: refuse (raise _No) every file openpyxl would write back with something missing.
     A closed list, so an unknown thing refuses: each part is reached by a relationship named here,
     each element of a sheet, a table and the shared strings is one openpyxl keeps. Returns
-    ({sheet name: counts}, file counts) as scanned, which _counted gives again after the load, and
-    ({sheet name: (cells, headers)}, shared strings), which _same compares with the load."""
+    ({sheet name: counts}, file counts) as scanned, which _counted gives again after the load,
+    ({sheet name: (cells, headers)}, shared strings), which _same compares with the load, and what the
+    copy will not have, as [(sheet name, kind)]."""
     known, area = {"[Content_Types].xml"}, [0]
 
     def links(owner):
         folder, name = posixpath.split(owner)
         rels = posixpath.join(folder, "_rels", name + ".rels")
         known.add(rels)
-        found = []
-        for attrs in _relations(manifest.get(rels)).values():
+        found = {}
+        for rel, attrs in _relations(manifest.get(rels)).items():
             kind, target, part = attrs.get("Type", ""), attrs.get("Target", ""), None
             if attrs.get("TargetMode") != "External":
                 if any(word in (kind + target).casefold() for word in _MACRO_WORDS):
@@ -1150,7 +1189,7 @@ def _editable(manifest):
                 if part not in manifest:
                     raise _No("not_editable:relation")
                 known.add(part)
-            found.append((kind, part))
+            found[rel] = kind, part
         return found
 
     def cover(ref):  # openpyxl makes a cell object for each cell of such a range
@@ -1162,24 +1201,41 @@ def _editable(manifest):
         if area[0] > MAX_TOTAL_CELLS:
             raise _No("too_large:cells")
 
-    if any(link not in _ROOT_PARTS.items() for link in links("")):
+    if any(link not in _ROOT_PARTS.items() for link in links("").values()):
         raise _No("not_editable:relation")
     sheets, whole, _ = _book_counts(manifest["xl/workbook.xml"])
-    found = links("xl/workbook.xml")
+    found = links("xl/workbook.xml").values()
     parts = [part for kind, part in found if kind == _SHEET_REL]
     if any(link[0] != _SHEET_REL and link not in _BOOK_PARTS.items() for link in found) \
             or len(parts) != len(sheets) or len(set(parts)) != len(parts):
         raise _No("not_editable:relation")
     rels = _relations(manifest["xl/_rels/workbook.xml.rels"])
-    counts, held, strings, work = {}, {}, [], 0
+    counts, held, strings, work, dropped, gone = {}, {}, [], 0, [], set()
     for name, rel in sheets:
         target = rels[rel]["Target"]
         part = target[1:] if target.startswith("/") else posixpath.normpath("xl/" + target)
         found = links(part)
-        tables = [table for kind, table in found if kind == _REL_NS + "/table" and table]
-        if len(tables) + sum(link == (_REL_NS + "/hyperlink", None) for link in found) != len(found):
+        spare = {rel: link for rel, link in found.items() if link[0] in _SPARE_PARTS}
+        tables = [table for kind, table in found.values() if kind == _REL_NS + "/table" and table]
+        if len(tables) + len(spare) + sum(
+                link == (_REL_NS + "/hyperlink", None) for link in found.values()) != len(found):
             raise _No("not_editable:relation")
-        counts[name], *held[name] = _sheet_counts(manifest[part], cover)
+        for kind, target in spare.values():
+            if not _SPARE_PARTS[kind][2].fullmatch(target or ""):  # None: outside the file
+                raise _No("not_editable:relation")
+            if target in gone or not _holds_nothing(manifest, kind, target):
+                raise _No("not_editable:relation")
+            gone.add(target)
+        uses = {}
+        counts[name], *held[name] = _sheet_counts(manifest[part], cover, uses)
+        for kind, (label, element, _) in _SPARE_PARTS.items():
+            rels_of = [rel for rel, link in spare.items() if link[0] == kind]
+            if rels_of and rels_of != [uses.get(element)]:
+                raise _No("not_editable:relation")
+            if element == _DRAWING and element in uses and not rels_of:
+                raise _No("not_editable:content")
+            dropped += [(name, label)] * len(rels_of)
+        dropped += [(name, label) for element, label in _SPARE.items() if element in uses]
         masters = {}  # openpyxl translates the whole master once more for each further cell
         for cell in held[name][0]:
             if len(cell) == 3 and cell[0] == "shared":
@@ -1202,10 +1258,10 @@ def _editable(manifest):
     if "docProps/custom.xml" in known:
         whole["properties"] = len(_properties(manifest["docProps/custom.xml"]))
     if not known.issuperset(manifest):
-        raise _No("not_editable:part")  # a picture, a chart, a comment, a pivot, printer settings ...
+        raise _No("not_editable:part")  # a picture, a chart, a comment, a pivot ...
     if "xl/styles.xml" in manifest:  # the one name openpyxl reads styles from
         _style_records(manifest["xl/styles.xml"])
-    return counts, whole, (held, strings)
+    return counts, whole, (held, strings), dropped
 
 
 def _formula_text(buf):
@@ -1343,19 +1399,21 @@ def _names(names):
     return found
 
 
-def _sheet_counts(body, cover):
+def _sheet_counts(body, cover, uses):
     """What one worksheet part holds that openpyxl could lose in silence: counts, the (t, text) of each
-    cell with a value in file order ((t, text, si) of its f for a formula), and {header or footer element: text}."""
+    cell with a value in file order ((t, text, si) of its f for a formula), and {header or footer element: text}.
+    uses gets {direct child: its relationship Id or None}."""
     buf, data = [], (_MAIN_NS, "sheetData")
     counts = {"cells": 0, "errors": 0, "rules": 0, "validations": 0, "tables": 0}
-    cell, cells, headers, once = {}, [], {}, set()
+    cell, cells, headers, once, ignored = {}, [], {}, set(), []
 
     def visit(path, name, attrs):
         del buf[:]
         _plain(name)
         if len(path) == 1:
-            if name not in _KEPT_SHEET or name in once:
+            if name not in _KEPT_SHEET and name not in _SPARE and name != _DRAWING or name in once:
                 raise _No("not_editable:content")  # of two openpyxl keeps one
+            uses[name] = attrs.get(_REL_ID)
             if name[1] not in ("cols", "conditionalFormatting"):  # the only two the schema lets repeat
                 once.add(name)
         if len(path) > 1 and path[1] == data:
@@ -1375,6 +1433,10 @@ def _sheet_counts(body, cover):
         elif len(path) > 1 and path[1] == _HEADER:
             if len(path) > 2 or name not in _HEADERS or name[1] in headers:
                 raise _No("not_editable:content")
+        elif len(path) > 1 and (path[1] in _SPARE or path[1] == _DRAWING):
+            if len(path) > 2 or (path[1][1], name[1]) != ("ignoredErrors", "ignoredError"):
+                raise _No("not_editable:content")
+            ignored.append(name)
         elif name[1] in ("mergeCell", "hyperlink"):
             cover(attrs.get("ref", ""))
         for key, local in (("rules", "cfRule"), ("validations", "dataValidation"), ("tables", "tablePart")):
@@ -1407,6 +1469,8 @@ def _sheet_counts(body, cover):
             counts["errors"] += cell["full"] and cell["t"] == "e" and not cell["formula"]
 
     _gate(body, visit, buf, close)
+    if (_MAIN_NS, "ignoredErrors") in uses and not ignored:
+        raise _No("not_editable:content")  # the schema wants one in it, so not a form Excel writes
     return counts, cells, headers
 
 
@@ -1978,16 +2042,32 @@ def _inherit(wb, old, asked):
     return True
 
 
+@dataclass(frozen=True, slots=True)
+class Derived:
+    """The changed copy and what else is different in it. dropped: (sheet name, kind) of what the source had
+    and the copy has not, the kinds printer_settings, empty_drawing, phonetic and ignored_errors; added:
+    "calc_pr" when the source had none. Sheet names are the user's text, not for a log."""
+    data: bytes
+    dropped: tuple[tuple[str, str], ...] = ()
+    added: tuple[str, ...] = ()
+
+
 def derive_xlsx(data, steps):
     """The bytes of a changed copy of data (untrusted .xlsx bytes) after the steps of
     xlsx_edit.apply_steps, or Refused(reason). All or nothing: a refused step gives no bytes. Never
     raises; data itself stays as it is; writes no file."""
+    done = derive_report(data, steps)
+    return done.data if isinstance(done, Derived) else done
+
+
+def derive_report(data, steps):
+    """derive_xlsx with its facts: Derived or Refused(reason)."""
     try:
         manifest = validate_zip(data)
         if isinstance(manifest, Refused):
             return manifest
         try:
-            *expected, held = _editable(manifest)
+            *expected, held, dropped = _editable(manifest)
         except _No as no:
             return Refused(no.args[0])
         refused = studio_deps.require("xlsx")
@@ -2010,8 +2090,9 @@ def derive_xlsx(data, steps):
         done = xlsx_edit.apply_steps(wb, steps)
         if not isinstance(done, xlsx_edit.Edited):
             return Refused(done.reason)
+        added = ()
         if wb.calculation is None:  # nowhere to ask for the calculation below
-            return Refused("not_editable:calcPr")
+            wb.calculation, added = openpyxl.workbook.properties.CalcProperties(), ("calc_pr",)
         asked, known = _asked(wb, filled, steps), {}
         try:
             before = _facts(manifest, known)
@@ -2030,6 +2111,8 @@ def derive_xlsx(data, steps):
         saved = validate_zip(out)
         if isinstance(saved, Refused):
             return saved
-        return out if _untouched(before, saved, asked, shared, known) else Refused("not_editable:lost")
+        if not _untouched(before, saved, asked, shared, known):
+            return Refused("not_editable:lost")
+        return Derived(out, tuple(dropped), added)
     except Exception:  # any library or unexpected error: typed refusal, nothing partial
         return Refused("edit_failed")

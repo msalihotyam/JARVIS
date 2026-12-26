@@ -2387,8 +2387,15 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
     def test_derive_names_a_missing_calc_pr(self):  # CDX-XLSXDERIVE1FIX3 F7
         if self.absent():
             return
-        self.assertEqual(studio_xlsx.derive_xlsx(editable_bytes(), [STEP]), Refused("not_editable:calcPr"))
-        self.derived(editable_bytes(book=workbook_part("<calcPr/>")))
+        for book, added in ((None, ("calc_pr",)), (workbook_part("<calcPr/>"), ())):  # XLSXREAL2: made, not refused
+            with self.subTest(added=added):
+                raw = editable_bytes(book=book) if book else editable_bytes()
+                done = studio_xlsx.derive_report(raw, [STEP])
+                self.assertIsInstance(done, studio_xlsx.Derived, str(done)[:80])
+                self.assertEqual((done.added, done.dropped), (added, ()))
+                out, copy = self.derived(raw)
+                self.assertTrue(copy.calculation.fullCalcOnLoad)
+                self.assertIn(b'fullCalcOnLoad="1"', studio_xlsx.validate_zip(out)["xl/workbook.xml"])
 
     def test_derive_compares_the_saved_file_with_the_source(self):  # the class of F2 and F6, whatever the save does
         if self.absent():

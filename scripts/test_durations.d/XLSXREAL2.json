@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_xlsx_real_files.HostileFormsTests": 1.0,
+    "tests.test_xlsx_real_files.RealFilesTests": 1.5
+  }
+}
