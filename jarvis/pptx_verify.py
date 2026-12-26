@@ -34,6 +34,12 @@ Everything is equal, byte for byte, but for what the library really changes. Onl
     elements, and a namespace declaration that repeats what is in force there anyway; not blank text in a text or
     under xml:space="preserve", no other declaration, no prefix
 A relationship keeps its id, its type and its target; for a slide the target is the slide it means.
+A part that the original does not have and no step explains is a change, an empty relationships file too.
+
+A slide id and the number (idx) of a placeholder that an added slide copies are plain digits: no sign, no blank, no
+leading zero. Another spelling is refused in the original and a change in the result. The idx of any other placeholder
+is not read as a number; it has to stay as it is. A DOCTYPE is refused in every part that is read here, and so is a deck
+of which more than MAX_NODES things would be kept, or that goes deeper than MAX_DEPTH.
 """
 from __future__ import annotations
 
@@ -57,6 +63,8 @@ MAX_NAMESPACE = 500   # characters of one namespace; it is copied into every nam
 MAX_TOTAL = 500_000   # characters of all new texts
 MAX_LINES = 7_500     # of the texts of one step; the editor writes no slide with that many
 MAX_PLACES = 100      # placeholders of a layout from which a slide is added
+MAX_NODES = 500_000   # elements, attributes, comments, instructions and namespace declarations kept of one deck
+MAX_DEPTH = 200       # open elements
 
 BAD_STEPS = "bad_input:steps"
 NO_ORIGINAL = "unverifiable:original"
@@ -65,6 +73,7 @@ NO_TARGET = "unverifiable:target"            # the place is not there, or holds 
 NO_BULLET = "unverifiable:bullet"            # the old text stands nowhere on the slide, or more than once
 NO_LAYOUT = "unverifiable:layout"            # no layout from which the added slide can be foretold
 BAD_NAMESPACE = "unverifiable:namespace"
+BAD_XML = "unverifiable:xml"                 # a DOCTYPE, or more or deeper XML than is read here
 SECTIONS = "unverifiable:sections"           # sections or custom shows list the slides a second time
 
 _A = "http://schemas.openxmlformats.org/drawingml/2006/main "
@@ -100,6 +109,17 @@ class Refused:
 
 class _Stop(Exception):
     """A refusal on its way out; never leaves this module."""
+
+
+class _Odd(Exception):
+    """A number that names something, not in its one usual spelling. Never leaves this module."""
+
+
+def _number(text: str) -> int:
+    """A slide id or the idx of a placeholder. Nothing is put right: readers do not agree on other spellings."""
+    if not re.fullmatch("0|[1-9][0-9]{0,9}", text):
+        raise _Odd
+    return int(text)
 
 
 # --- the steps ----------------------------------------------------------------
@@ -183,7 +203,8 @@ def _find(node: _Node | None, *tags: str) -> _Node | None:
 class _Reader:
     """One XML part as nodes. Comments and instructions are nodes too, so an added one is a change."""
 
-    def __init__(self, blob: bytes) -> None:
+    def __init__(self, blob: bytes, left: list[int]) -> None:
+        self.left = left                             # how much may still be kept: one number for all parts of a deck
         self.top = _Node("#document", {})
         self.path = [self.top]
         self.chars: list[list[str]] = [[]]
@@ -195,6 +216,7 @@ class _Reader:
         parser = expat.ParserCreate(namespace_separator=" ")
         parser.buffer_text = True
         parser.namespace_prefixes = True
+        parser.StartDoctypeDeclHandler = self.doctype
         parser.StartNamespaceDeclHandler = self.scope
         parser.EndNamespaceDeclHandler = self.unscope
         parser.StartElementHandler = self.start
@@ -205,11 +227,21 @@ class _Reader:
             _Node("#instruction", {}, f"{target} {data}"))
         parser.Parse(blob, True)
 
+    def doctype(self, *_: object) -> None:
+        raise _Stop(BAD_XML)
+
+    def count(self, more: int) -> None:
+        self.left[0] -= more
+        if self.left[0] < 0:
+            raise _Stop(BAD_XML)
+
     def add(self, node: _Node) -> None:
+        self.count(1 + len(node.attrs))
         self.path[-1].kids.append(node)
         self.chars[-1].append("\0")  # where the child stood; XML has no such character
 
     def scope(self, prefix: str | None, uri: str | None) -> None:
+        self.count(1)
         uri = uri or ""  # xmlns="" takes the default namespace away; no prefix can be taken away
         if len(uri) > MAX_NAMESPACE:
             raise _Stop(BAD_NAMESPACE)
@@ -226,6 +258,8 @@ class _Reader:
         self.bound[known[-1]] += 1
 
     def start(self, tag: str, attrs: dict[str, str]) -> None:
+        if len(self.path) > MAX_DEPTH:  # the document itself is one of them
+            raise _Stop(BAD_XML)
         for name in (tag, *attrs):
             if name not in self.short:
                 uri, _, rest = name.partition(" ")
@@ -256,10 +290,17 @@ class _Part:
     kind: str
     blob: bytes
     links: dict[str, tuple[str, str]]    # relationship id: type (and spot), name of the target
+    left: list[int]                      # of its deck, for the reader
     node: _Node | None = None            # set where a tree is compared, whatever the bytes are
 
     def tree(self) -> _Node:
-        return self.node or _Reader(self.blob).top
+        return self.node or _Reader(self.blob, self.left).top
+
+
+def _rels(name: str) -> str:
+    """The name of the relationships file of a part."""
+    folder, base = posixpath.split(name)
+    return posixpath.join(folder, "_rels", base + ".rels")
 
 
 @dataclass
@@ -282,6 +323,7 @@ class _Deck:
             raise ValueError  # the caller knows which file it is
         with zipfile.ZipFile(io.BytesIO(raw)) as box:  # type: ignore[arg-type]
             self.blobs = {name.translate(_LOWER): box.read(name) for name in box.namelist()}
+        self.left = [MAX_NODES]
         self.kinds: dict[str, str] = {}
         for row in self._rows(self.blobs["[content_types].xml"]):
             name = (row.attrs.get("PartName") or "." + row.attrs["Extension"]).translate(_LOWER)
@@ -289,23 +331,22 @@ class _Deck:
                 raise ValueError  # one name, two meanings
             self.kinds[name] = row.attrs["ContentType"]
         self.parts: dict[str, _Part] = {}
-        self.root = _Part("", "", b"", self._links(""))
+        self.root = _Part("", "", b"", self._links(""), self.left)
         main = next(target for kind, target in self.root.links.values() if kind == _R + "/officeDocument")
         self.main = self.part(main)
         self.loose = self._loose()
         self._take_slides()
 
-    @staticmethod
-    def _rows(blob: bytes) -> list[_Node]:
+    def _rows(self, blob: bytes) -> list[_Node]:
         """The rows of a manifest. Nothing compares what stands beside them, so there may be nothing."""
-        [top] = _Reader(blob).top.kids
+        [top] = _Reader(blob, self.left).top.kids
         if top.attrs or top.text.strip() or any(row.kids or row.text.strip() for row in top.kids):
             raise ValueError
         return top.kids
 
     def _links(self, name: str) -> dict[str, tuple[str, str]]:
-        folder, base = posixpath.split(name)
-        blob = self.blobs.get(posixpath.join(folder, "_rels", base + ".rels"))
+        folder = posixpath.dirname(name)
+        blob = self.blobs.get(_rels(name))
         if blob is None:
             return {}
         rows = self._rows(blob)
@@ -321,7 +362,7 @@ class _Deck:
     def part(self, name: str) -> _Part:
         if name not in self.parts:
             kind = self.kinds.get("/" + name) or self.kinds.get("." + name.rpartition(".")[2], "")
-            self.parts[name] = _Part(name, kind, self.blobs[name], self._links(name))
+            self.parts[name] = _Part(name, kind, self.blobs[name], self._links(name), self.left)
         return self.parts[name]
 
     def _loose(self) -> dict[str, bytes]:
@@ -331,8 +372,7 @@ class _Deck:
         while todo:
             name = todo.pop()
             if name not in seen:
-                folder, base = posixpath.split(name)
-                seen |= {name, posixpath.join(folder, "_rels", base + ".rels")}
+                seen |= {name, _rels(name)}
                 todo.extend(target for _, target in self.part(name).links.values())
         return {name: blob for name, blob in self.blobs.items() if name not in seen}
 
@@ -353,7 +393,7 @@ class _Deck:
             if row.tag != _P + "sldId" or kind != _R + "/slide":
                 raise ValueError
             self.slides.append(_Slide(row, self.part(name)))
-        ids = {slide.entry.attrs["id"] for slide in self.slides}
+        ids = {_number(slide.entry.attrs["id"]) for slide in self.slides}
         names = {slide.part.name for slide in self.slides}
         if len(ids) != len(self.slides) or len(names) != len(self.slides):
             raise ValueError
@@ -669,6 +709,7 @@ class _Replay:
                         continue
                     if shape.tag != _P + "sp" or place.attrs.get("type", "obj") not in _STEMS:
                         raise _Stop(NO_LAYOUT)
+                    _number(place.attrs.get("idx", "0"))  # the library writes the number that it reads
                     places.append(place)
                 kinds = [place.attrs.get("type", "obj") for place in places]
                 if [sum(kind in some for kind in kinds) for some in (("title", "ctrTitle"), ("obj", "body"))] \
@@ -690,7 +731,7 @@ class _Replay:
             _Node(_P + "cSld", {}, "", [_Node(_P + "spTree", {}, "", [group, _Node(_P + "grpSpPr", {}), *shapes])]),
             _Node(_P + "clrMapOvr", {}, "", [_Node(_A + "masterClrMapping", {})])])])
         self.count += 1
-        part = _Part(f"#{self.count}", _SLIDE_TYPE, b"", {"rId1": (_R + "/slideLayout", layout)}, tree)
+        part = _Part(f"#{self.count}", _SLIDE_TYPE, b"", {"rId1": (_R + "/slideLayout", layout)}, self.deck.left, tree)
         self.deck.parts[part.name] = part
         slides.insert(step["after"], _Slide(_Node(_P + "sldId", {}), part, added=True))
 
@@ -703,7 +744,7 @@ _USUAL_NS = {("a", _A.strip()), ("p", _P.strip()), ("r", _R)}
 def _fit(want: _Deck, mine: _Slide, its: _Slide) -> bool:
     """Give an added slide the two ids that the result chose, where they are free to choose."""
     number, link = its.entry.attrs["id"], its.entry.attrs[_R + " id"]
-    if not re.fullmatch("[1-9][0-9]{2,9}", number) or not 256 <= int(number) < 2 ** 31 or link in want.ids:
+    if not 256 <= _number(number) < 2 ** 31 or link in want.ids:
         return False
     mine.entry.attrs = {"id": number, _R + " id": link}
     want.main.links[link] = (_R + "/slide", mine.part.name)
@@ -739,6 +780,8 @@ def _agree(want: _Deck, got: _Deck, gone: set[str]) -> bool:
             raise _Stop(NO_TARGET)  # a slide that others still link to cannot be deleted cleanly
         if a.kind != b.kind or a.links.keys() != b.links.keys():
             return False
+        if not a.links and _rels(b.name) in got.blobs and _rels(a.name) not in want.blobs:
+            return False  # an empty one shows in no link
         if a.name != b.name and not (a.kind == _SLIDE_TYPE and re.fullmatch(r"ppt/slides/slide[0-9]+\.xml", b.name)):
             return False
         if a.node is not None or a.blob != b.blob:
@@ -768,5 +811,7 @@ def compare_decks(original: object, steps: object, result: object) -> str | Refu
         return MATCH if _agree(want, _Deck(result), replay.gone) else MISMATCH
     except _Stop as stop:
         return Refused(str(stop))
+    except _Odd:
+        return MISMATCH if reason == NO_RESULT else Refused(reason)
     except Exception:  # what cannot be read is not checked, never fine
         return Refused(reason)

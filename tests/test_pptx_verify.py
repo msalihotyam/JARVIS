@@ -246,6 +246,44 @@ class MismatchTests(Case):
         self.says(MISMATCH, Deck().swap(S1, para("Beta"), para("Beta", "<a:br/>")), original=old)
         self.says(MISMATCH, Deck().swap(S1, "Alpha", "A").swap(S1, para("Beta"), para("Be", "ta", "<a:br/>")), original=old)
 
+    def test_changed_text_of_a_field_fails(self) -> None:
+        number = '<a:fld id="{1}" type="slidenum"><a:rPr/><a:t>3</a:t></a:fld>'
+        old = Deck().swap(S1, para("Beta"), para("Be", number))
+        self.says(MATCH, old, original=old)
+        for new in (number.replace(">3<", ">4<"), number.replace("slidenum", "datetime"), run("3"), ""):
+            with self.subTest(new):
+                self.says(MISMATCH, Deck().swap(S1, para("Beta"), para("Be", new) if new else para("Be")), original=old)
+
+    def test_relationships_file_that_the_original_lacks_fails(self) -> None:
+        page = tree("notes")
+        for name in ("ppt/media/_rels/image1.png.rels", "ppt/slideLayouts/_rels/notes1.xml.rels",
+                     "ppt/media/_rels/image9.png.rels", "ppt/_rels/slides.rels"):
+            for step, text in ((None, "Plan"), (TITLE, "New")):
+                with self.subTest(name=name, step=step):
+                    old, new = Deck(), Deck().swap(S1, "Plan", text)
+                    for deck in (old, new):  # a part of XML that links to nothing
+                        deck.plain["ppt/slideLayouts/notes1.xml"] = page
+                        deck.links.append(("rId70", "notesMaster", "slideLayouts/notes1.xml"))
+                    steps = [step] if step else []
+                    self.says(MATCH, new, *steps, original=old)
+                    new.plain[name] = rels()
+                    self.says(MISMATCH, new, *steps, original=old)
+                    new.plain[name] = rels(("rId1", "image", "/ppt/media/image1.png"))
+                    self.says(MISMATCH, new, *steps, original=old)
+
+    def test_slide_id_in_another_spelling_fails(self) -> None:
+        for number in ("0300", "+300", " 300", "300 ", "3_00", "\u0663\u0660\u0660", "3e2", ""):
+            with self.subTest(number):
+                self.says(MISMATCH, Deck().new(1, *FRESH, number=number), ADD)
+                twice = Deck().new(1, *FRESH)
+                twice.rows[2] = (number, *twice.rows[2][1:])
+                self.says(MISMATCH, twice, ADD)
+                old = Deck()
+                old.rows[1] = (number, *old.rows[1][1:])
+                self.says(MISMATCH, old)
+                self.says(pptx_verify.NO_ORIGINAL, old, original=old)
+                self.says(pptx_verify.NO_ORIGINAL, old, ADD, original=old)
+
     def test_odd_run_or_line_break_is_not_joined_away(self) -> None:
         odd = ('<a:r x="1"><a:t>Alpha</a:t></a:r>', "<a:r>y<a:t>Alpha</a:t></a:r>", "<a:fld><a:t>Alpha</a:t></a:fld>",
                "<a:r><!--x--><a:t>Alpha</a:t></a:r>",
@@ -405,7 +443,7 @@ class AddedSlideTests(Case):
         raw = rewrite(raw, "ppt/presentation.xml", main.replace("</p:sldMasterIdLst>", more + "</p:sldMasterIdLst>"))
         read: list[bytes] = []
         real = pptx_verify._Reader
-        with mock.patch.object(pptx_verify, "_Reader", side_effect=lambda blob: read.append(blob) or real(blob)):
+        with mock.patch.object(pptx_verify, "_Reader", side_effect=lambda blob, *more: read.append(blob) or real(blob, *more)):
             self.says(pptx_verify.NO_LAYOUT, raw, ADD, original=raw)
         self.assertEqual(sum(b"<p:sldMaster " in blob for blob in read), 5)
         self.assertEqual(sum(b"<p:sldLayout " in blob for blob in read), 1)
@@ -459,6 +497,22 @@ class AddedSlideTests(Case):
     def test_id_out_of_range_fails(self) -> None:
         for number in (255, 2 ** 31, "x"):
             self.says(MISMATCH, Deck().new(1, *FRESH, number=number), ADD)
+
+    def test_number_of_a_placeholder_is_read_in_plain_digits_only(self) -> None:
+        layout = "ppt/slideLayouts/slideLayout1.xml"
+        for number in ("01", "+1", " 1", "1 ", "\u0661", "1_0", "-1", "x", ""):
+            with self.subTest(number):
+                ph = f'idx="{number}"'
+                result = Deck().new(1, FRESH[0], FRESH[1].replace('idx="1"', ph))
+                self.says(MISMATCH, result, ADD)
+                old = Deck().swap(layout, 'idx="1"', ph)
+                for text in (ph, 'idx="1"'):  # as written, and as a library would write it
+                    result = Deck().swap(layout, 'idx="1"', ph).new(1, FRESH[0], FRESH[1].replace('idx="1"', text))
+                    self.says(pptx_verify.NO_ORIGINAL, result, ADD, original=old)
+                self.says(MATCH, old, original=old)  # nothing is added, so nobody reads the number
+        for number in ("10", "4294967295"):
+            old, new = (Deck().swap(layout, 'idx="1"', f'idx="{number}"') for _ in range(2))
+            self.says(MATCH, new.new(1, FRESH[0], FRESH[1].replace('idx="1"', f'idx="{number}"')), ADD, original=old)
 
     def test_links_other_than_one_layout_fail(self) -> None:
         lay = ("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")
@@ -614,6 +668,13 @@ class MatchTests(Case):
         self.says(MATCH, old, original=old)
         self.says(MATCH, RAW, original=old)
 
+    def test_empty_relationships_file_of_the_original_may_stay_or_go(self) -> None:
+        old, new = Deck(), Deck().swap(S1, "Plan", "New")
+        for deck in (old, new):
+            deck.plain["ppt/media/_rels/image1.png.rels"] = rels()
+        self.says(MATCH, new, TITLE, original=old)
+        self.says(MATCH, Deck().swap(S1, "Plan", "New"), TITLE, original=old)
+
     def test_first_run_gives_the_format_even_without_text(self) -> None:
         italic = '<a:rPr i="1"/>'
         for rest in ("Plan", ""):
@@ -673,6 +734,97 @@ class NotCheckedTests(Case):
                 before = Deck().swap(name, old, para(start, run("Be", look), run("ta", BOLD), end))
                 self.says(MATCH, Deck().swap(name, old, para(start, run(text, look), end)), step, original=before)
                 self.says(MISMATCH, Deck().swap(name, old, para(start, run(text, BOLD), end)), step, original=before)
+
+    def binary(self, head: str = "", body: str = "") -> Deck:
+        """Slide 1 in a member that the check of the zip does not take for XML."""
+        deck = Deck()
+        deck.plain["ppt/slides/slide1.bin"] = head + tree("sld", *ONE, body)
+        deck.plain["ppt/slides/_rels/slide1.bin.rels"] = deck.plain.pop("ppt/slides/_rels/slide1.xml.rels")
+        del deck.plain[S1]
+        return deck
+
+    @staticmethod
+    def as_binary(deck: Deck) -> bytes:
+        raw = deck.raw()
+        with zipfile.ZipFile(io.BytesIO(raw)) as box:
+            links = box.read("ppt/_rels/presentation.xml.rels").decode()
+            kinds = box.read("[Content_Types].xml").decode()
+        raw = rewrite(raw, "ppt/_rels/presentation.xml.rels", links.replace("slide1.xml", "slide1.bin"))
+        return rewrite(raw, "[Content_Types].xml", kinds.replace(
+            "<Default ", '<Default Extension="bin" ContentType="application/octet-stream"/><Default ', 1))
+
+    def test_doctype_is_refused_wherever_xml_is_read(self) -> None:
+        plain = self.as_binary(self.binary())
+        self.says(MATCH, plain, original=plain)
+        for head, body in (('<!DOCTYPE p:sld [<!ENTITY e "Alpha">]>', shape("", para(run("&e;")))),
+                           ("<!DOCTYPE p:sld>", ""), ('<!DOCTYPE p:sld SYSTEM "x.dtd">', ""),
+                           ('<?xml version="1.0"?>\n<!-- x --><!DOCTYPE p:sld []>', "")):
+            with self.subTest(head):
+                bad = self.as_binary(self.binary(head, body))
+                self.says(pptx_verify.BAD_XML, bad, TITLE, original=bad)
+                self.says(pptx_verify.BAD_XML, bad, TITLE, original=plain)
+                self.says(MISMATCH, bad, original=plain)  # not read at all: the bytes differ
+
+    def test_doctype_in_any_part_is_refused_without_the_gate(self) -> None:
+        with mock.patch.object(pptx_verify.office_zip, "check", return_value="pptx"):
+            for name in ("[Content_Types].xml", "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", S1):
+                with self.subTest(name), zipfile.ZipFile(io.BytesIO(RAW)) as box:
+                    bad = rewrite(RAW, name, "<!DOCTYPE x>" + box.read(name).decode())
+                    self.says(pptx_verify.BAD_XML, bad)
+                    self.says(pptx_verify.BAD_XML, RAW, original=bad)
+
+    def test_depth_of_the_xml_is_limited(self) -> None:
+        def deep(more: int) -> bytes:  # p:sld, p:cSld and p:spTree are open around it
+            return self.as_binary(self.binary(body="<x>" * more + "</x>" * more))
+
+        plain, last, over = (deep(more) for more in (0, pptx_verify.MAX_DEPTH - 3, pptx_verify.MAX_DEPTH - 2))
+        self.says(MATCH, last, TITLE, {**TITLE, "text": "Plan"}, original=last)
+        self.says(MISMATCH, last, TITLE, original=plain)
+        self.says(pptx_verify.BAD_XML, over, TITLE, original=plain)
+        self.says(pptx_verify.BAD_XML, over, TITLE, original=over)
+
+    def test_all_that_is_kept_counts(self) -> None:
+        for one in ("<x/>", "<!--x-->", "<?x y?>", '<x xmlns:q="u"/>', '<x q="1"/>', "<x>words</x>"):
+            with self.subTest(one), mock.patch.object(pptx_verify, "MAX_NODES", 2000):
+                few, many = (Deck().swap(S1, "<p:pic>", one * times + "<p:pic>") for times in (100, 2000))
+                self.says(MISMATCH, few, original=RAW)
+                self.says(MATCH, few, {**TITLE, "text": "Plan"}, original=few)
+                self.says(pptx_verify.BAD_XML, many, original=RAW)
+                self.says(pptx_verify.BAD_XML, RAW, TITLE, original=many)
+
+    def test_one_count_holds_for_the_whole_deck(self) -> None:
+        def spread(*names: str) -> Deck:
+            deck = Deck()
+            for name in names:
+                deck.swap(name, "<p:spPr/>", "<p:spPr/>" + "<!--x-->" * 700)
+            return deck
+
+        steps = [{"op": "set_title", "slide": n, "text": "New"} for n in (1, 2, 3)]
+        with mock.patch.object(pptx_verify, "MAX_NODES", 2000):
+            for name in (S1, S2, S3):
+                self.says(MISMATCH, RAW, *steps, original=spread(name))
+            self.says(pptx_verify.BAD_XML, RAW, *steps, original=spread(S1, S2, S3))
+
+    def test_border_of_the_count(self) -> None:
+        blob = b'<x xmlns="u" a="1" b="2"><!--c--><?d e?><f/></x>'  # x, u, a, b, c, d, f
+        self.assertEqual("x", pptx_verify._Reader(blob, [7]).top.kids[0].tag.split()[-1])
+        with self.assertRaises(pptx_verify._Stop):
+            pptx_verify._Reader(blob, [6])
+
+    def test_words_in_a_row_of_the_types_are_refused(self) -> None:
+        with zipfile.ZipFile(io.BytesIO(RAW)) as box:
+            text = box.read("[Content_Types].xml").decode()
+        png = '<Default Extension="png" ContentType="image/png"/>'
+        self.assertIn(png, text)
+        bad = rewrite(RAW, "[Content_Types].xml", text.replace(png, png[:-2] + ">words</Default>"))
+        self.says(pptx_verify.NO_RESULT, bad)
+        self.refused(pptx_verify.NO_ORIGINAL, original=bad)
+
+    def test_namespace_on_the_replaced_run_is_refused(self) -> None:
+        self.replaced('<a:r xmlns:n="urn:n"><a:t>Beta</a:t></a:r>')
+
+    def test_two_texts_in_the_replaced_run_are_refused(self) -> None:
+        self.replaced("<a:r><a:t>Be</a:t><a:t>ta</a:t></a:r>")
 
     def refused(self, reason: str, *steps: object, original: object = RAW) -> None:
         self.assertEqual(Refused(reason), compare_decks(original, list(steps), RAW), str(steps)[:80])
