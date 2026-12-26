@@ -2022,6 +2022,8 @@ def derive_xlsx(data, steps):
             return Refused(xlsx_edit.OUTSIDE_DATES)
         wb.template = False  # the copy of a template is a workbook
         wb.calculation.fullCalcOnLoad = True  # openpyxl stores no formula results
+        for ws in wb.worksheets:  # openpyxl counts the column groups only after it wrote this attribute
+            ws.column_dimensions.max_outline = ws.sheet_format.outlineLevelCol
         out = _saved(lambda: wb, "edit_failed")
         if isinstance(out, Refused):
             return out
