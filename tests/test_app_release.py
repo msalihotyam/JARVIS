@@ -1,5 +1,6 @@
 """E7REL1: newest, back and tidy. Real git, real copies and real locks below TEMP; nothing else is opened."""
 import _winapi
+import contextlib
 import json
 import os
 import shutil
@@ -108,6 +109,17 @@ class NewestTests(ReleaseCase):
             with self.subTest(why, commit=one):
                 self.assertEqual(newest(repo, self.base, self.file, one, wait=0), self.ready(1, kept_because=why))
                 self.assertEqual(self.tree(), before)
+
+    def test_neg_a_bad_repo_is_refused_even_when_the_copy_exists(self):
+        for repo in (None, 7, b"x", "", self.tmp / "missing", self.file, "a\0b", self.tmp,
+                     str(self.base)):  # the last two are folders without git
+            with self.subTest(repo=str(repo)[-20:]):
+                self.file.unlink(missing_ok=True)
+                self.assertEqual(newest(repo, self.base, self.file, self.commits[3], wait=0), Refused("bad_repo"))
+                self.put(1, 0)
+                self.assertEqual(newest(repo, self.base, self.file, self.commits[3], wait=0),
+                                 self.ready(1, kept_because="bad_repo"))
+                self.assertEqual(self.state(), (1, 0, None))
 
     def test_neg_without_a_last_good_version_the_failure_is_refused(self):
         self.assertEqual(newest(self.repo, self.base, self.file, ABSENT, wait=0), Refused("copy_failed"))
@@ -419,6 +431,141 @@ class LockTests(ReleaseCase):
         for file in (None, 7):  # refused before any copy is made
             self.assertEqual(newest(self.repo, self.base, file, self.commits[4], wait=0), Refused("bad_path"))
         self.assertEqual(self.listed(), [3, 2, 1, 0])
+
+    def on_file(self, file):
+        """Each action on ``file``; commit 4 has no copy, so ``newest`` would have to make one."""
+        return {"newest": lambda: newest(self.repo, self.base, file, self.commits[4], wait=0),
+                "back": lambda: back(self.base, file, wait=0), "tidy": lambda: tidy(self.base, file, wait=0)}
+
+    def everything(self):
+        """Every name below the case folder, lock files included."""
+        return sorted(str(one.relative_to(self.tmp)) for one in self.tmp.rglob("*"))
+
+    def refused_in_store(self, file, why="file_in_store"):
+        names, files = self.everything(), self.tree()
+        for name, action in self.on_file(file).items():
+            with self.subTest(name, file=str(file)[-60:]):
+                self.assertEqual(action(), Refused(why))
+                self.assertEqual(self.everything(), names)  # no lock file either
+                self.assertEqual(self.tree(), files)
+
+    def test_neg_a_switch_file_inside_a_copy_is_refused_and_kept(self):
+        """The marker name counts as ours, so ``tidy`` would delete this very file with copy 0."""
+        self.put(3, 2)
+        inside = self.app(0) / app_home.MARKER
+        shutil.copyfile(self.file, inside)
+        self.refused_in_store(inside)
+        self.assertTrue(inside.is_file())
+
+    def test_neg_a_switch_file_in_any_folder_of_the_store_is_refused(self):
+        half = self.base / f".half-{self.commits[4]}-00000000"
+        half.mkdir()
+        (self.base / "notes").mkdir()
+        for folder in (self.base / self.commits[3], self.app(3), self.app(3) / "jarvis", self.leftover(0) / "app",
+                       half, self.base / "notes"):
+            self.refused_in_store(folder / "switch.json")
+        for folder in (self.base / "missing", self.base / self.commits[4] / "app"):
+            self.refused_in_store(folder / "switch.json", "no_folder")
+
+    def test_neg_another_spelling_of_a_path_in_the_store_is_refused(self):
+        inside = self.app(3) / "switch.json"
+        link = self.tmp / "link"
+        _winapi.CreateJunction(str(self.app(3)), str(link))
+        self.addCleanup(os.rmdir, link)
+        outside, way_out = self.tmp / "outside", self.base / "way_out"  # written below the store, found outside it
+        outside.mkdir()
+        _winapi.CreateJunction(str(outside), str(way_out))
+        self.addCleanup(os.rmdir, way_out)
+        for file, why in ((str(inside), "file_in_store"), (str(inside).upper(), "file_in_store"),
+                          (str(inside).replace("\\", "/"), "file_in_store"), (link / "switch.json", "link"),
+                          (self.tmp / "x" / ".." / inside.relative_to(self.tmp), "link"),
+                          (way_out / "switch.json", "link"), (f"\\\\?\\{inside}", "bad_path"),
+                          (f"\\\\localhost\\c$\\{str(inside)[3:]}", "bad_path"), (f"{inside}:x", "bad_path")):
+            self.refused_in_store(file, why)
+
+    def test_a_switch_file_beside_the_copies_or_the_store_works(self):
+        beside = self.tmp / "store2"  # the name only starts like the store
+        beside.mkdir()
+        for file in (self.base / "switch.json", beside / "switch.json"):
+            with self.subTest(file.parent.name):
+                self.file = file
+                self.put(3, 2)
+                self.assertEqual(self.newest(3), self.ready(3))
+                self.assertEqual(self.back(), self.ready(2))
+                self.assertIsInstance(self.tidy(), Tidied)
+                self.assertEqual(self.state(), (2, None, 3))
+
+    def test_neg_a_linked_lock_name_is_refused(self):
+        self.put(3, 2)
+        target, lock = self.tmp / "target", self.base / ".app_release.lock"
+        target.mkdir()
+        _winapi.CreateJunction(str(target), str(lock))
+        for name, action in self.actions().items():
+            with self.subTest(name, link="junction"):
+                self.assertEqual(action(), Refused("lock_linked"))
+        os.rmdir(lock)
+        try:
+            os.symlink(self.tmp / "made.txt", lock)
+        except OSError:
+            return  # this account may not make one; the junction above has shown the same check
+        for name, action in self.actions().items():
+            with self.subTest(name, link="symlink"):
+                self.assertEqual(action(), Refused("lock_linked"))
+        self.assertFalse((self.tmp / "made.txt").exists())
+        self.assertEqual(self.state(), (3, 2, None))
+
+    def test_neg_a_store_removed_during_the_wait_is_not_made_again(self):
+        self.put(3, 2)
+        moved = self.tmp / "moved"
+        for name, action in self.actions().items():
+            with self.subTest(name):
+                answers = [False]
+
+                def taken(path):
+                    return contextlib.nullcontext(answers.pop()) if answers else _locked(path)
+                with patch.object(app_release, "_locked", taken):
+                    result = action(wait=1, clock=lambda: 0.0, sleep=lambda _: self.base.rename(moved))
+                self.assertEqual(result, Refused("base_missing"))
+                self.assertFalse(self.base.exists())
+                moved.rename(self.base)
+
+    def test_neg_another_folder_in_place_of_the_store_is_refused_under_the_lock(self):
+        self.put(3, 2)
+        moved, other = self.tmp / "moved", self.tmp / "other"
+        other.mkdir()
+
+        def remade():
+            """Nothing to do: the lock helper makes the missing folder itself."""
+
+        def junction():
+            _winapi.CreateJunction(str(other), str(self.base))
+        for swap in (remade, junction):
+            for name, action in self.actions().items():
+                with self.subTest(name, swap=swap.__name__):
+                    def taken(path):  # after the last check of the folder, before the lock
+                        self.base.rename(moved)
+                        swap()
+                        return _locked(path)
+                    with patch.object(app_release, "_locked", taken):
+                        result = action()
+                    self.assertEqual(result, Refused("base_changed"))
+                    self.assertEqual(os.listdir(self.base), [".app_release.lock"])  # no copy, nothing else
+                    (self.base / ".app_release.lock").unlink()
+                    os.rmdir(self.base)  # the junction only, not its target
+                    moved.rename(self.base)
+                    self.assertEqual((self.state(), self.listed()), ((3, 2, None), [3, 2, 1, 0]))
+
+    def test_neg_a_clock_without_a_finite_answer_is_refused(self):
+        self.put(3, 2)
+        before = self.tree()
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            for first in ([], [0.0]):  # at the start, and only during the wait
+                for name, action in self.actions().items():
+                    with self.subTest(name, bad=bad, first=first), _locked(self.base / ".app_release"):
+                        answers = [*first, bad]
+                        result = action(wait=1, clock=lambda: answers.pop(0), sleep=self.fail)
+                        self.assertEqual(result, Refused("bad_clock"))
+        self.assertEqual(self.tree(), before)
 
     def test_neg_no_failure_is_raised(self):
         self.put(3, 2)

@@ -1,9 +1,9 @@
 {
   "version": 1,
   "classes": {
-    "tests.test_app_release.NewestTests": 16.0,
-    "tests.test_app_release.BackTests": 12.0,
-    "tests.test_app_release.TidyTests": 13.0,
-    "tests.test_app_release.LockTests": 14.0
+    "tests.test_app_release.NewestTests": 27.0,
+    "tests.test_app_release.BackTests": 21.0,
+    "tests.test_app_release.TidyTests": 22.0,
+    "tests.test_app_release.LockTests": 27.0
   }
 }

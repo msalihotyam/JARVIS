@@ -9,14 +9,16 @@ A version is only handed out after its files were read and compared with their l
 ``env`` set, because a copy that Python wrote bytecode into counts as damaged, and pass ``extra`` to
 every other check of it: the marker file may be there without being listed.
 
-The store folder and the folder of the switch file must exist. No path has a default. No function
-raises: it returns ``Refused`` with a fixed reason and no path. ``stage_git`` and ``n6_lease`` are
-used directly, but both modules above need them anyway, so nothing more can break here.
+The store folder and the folder of the switch file must exist, and the switch file lies in no folder
+of the store: ``tidy`` would delete it with the copy. No path has a default. No function raises:
+it returns ``Refused`` with a fixed reason and no path. ``stage_git`` and ``n6_lease`` are used
+directly, but both modules above need them anyway, so nothing more can break here.
 """
 from __future__ import annotations
 
 import contextlib
 import functools
+import math
 import os
 import time
 from collections.abc import Callable, Generator
@@ -25,9 +27,10 @@ from pathlib import Path
 
 from jarvis.app_store import _OLD, _delete  # pyright: ignore[reportPrivateUsage]
 from jarvis.app_store import KEEP, AppCopy, StoreRefused, check_copy, list_copies, make_copy
+from jarvis.app_switch import _place  # pyright: ignore[reportPrivateUsage]
 from jarvis.app_switch import Activated, SwitchRefused, activate, go_back, read
 from jarvis.n6_lease import _locked  # pyright: ignore[reportPrivateUsage]
-from jarvis.stage_git import run
+from jarvis.stage_git import _linked, run  # pyright: ignore[reportPrivateUsage]
 
 __all__ = ["ENV", "EXTRA", "MAX_WAIT", "Ready", "Refused", "Tidied", "back", "newest", "tidy"]
 
@@ -91,9 +94,11 @@ def newest(repo: str | Path, base: str | Path, file: str | Path, commit: str, *,
 
     try:
         file = _path(file, "bad_path")
-        with _alone(base, wait, clock, sleep) as root:
+        with _alone(base, file, wait, clock, sleep) as root:
             check = _checker(root)
             made = make_copy(repo, commit, root)
+            if made == StoreRefused("exists") and not _is_repo(repo):  # not looked at when the copy exists
+                return _last_good(file, check, "bad_repo")
             if isinstance(made, StoreRefused) and made.reason != "exists":
                 return _last_good(file, check, made.reason)
             done = activate(file, commit, check, newer)
@@ -111,7 +116,7 @@ def back(base: str | Path, file: str | Path, *, wait: float, clock: Callable[[],
     """Go to the previous version. With none, or a damaged one, nothing changes."""
     try:
         file = _path(file, "bad_path")
-        with _alone(base, wait, clock, sleep) as root:
+        with _alone(base, file, wait, clock, sleep) as root:
             check = _checker(root)
             state = go_back(file, check)
             if isinstance(state, SwitchRefused):
@@ -133,7 +138,7 @@ def tidy(base: str | Path, file: str | Path, *, wait: float, clock: Callable[[],
     """
     try:
         file = _path(file, "bad_path")
-        with _alone(base, wait, clock, sleep) as root:
+        with _alone(base, file, wait, clock, sleep) as root:
             state, copies = read(file), list_copies(root)
             if isinstance(state, SwitchRefused):
                 return Refused(state.reason)
@@ -202,22 +207,54 @@ def _path(value: str | Path, reason: str) -> Path:
         raise _No(reason) from None
 
 
+def _is_repo(value: object) -> bool:
+    """Cheap, because every start comes here: git itself is not asked. A number would be an open file."""
+    return isinstance(value, (str, Path)) and os.path.isdir(value) and os.path.isdir(os.path.join(value, ".git"))
+
+
+def _outside(root: Path, file: Path) -> None:
+    """Refuse a switch file in any folder below the store folder; directly in the store folder is fine."""
+    try:
+        place = _place(file)  # a plain local path with no link on the way, so comparing names is enough
+    except Exception as no:  # its fixed reason
+        raise _No(str(no)) from None
+    if Path(os.path.normcase(root)) in Path(os.path.normcase(place)).parent.parents:
+        raise _No("file_in_store")
+
+
+def _now(clock: Callable[[], float]) -> float:
+    now = clock()
+    if not math.isfinite(now):  # NaN would never end the wait
+        raise _No("bad_clock")
+    return now
+
+
 @contextlib.contextmanager
-def _alone(base: str | Path, wait: float, clock: Callable[[], float],
+def _alone(base: str | Path, file: Path, wait: float, clock: Callable[[], float],
            sleep: Callable[[float], None]) -> Generator[Path]:
     """The store folder while no other action runs in it. The lock goes with the process that has it."""
     if type(wait) not in (int, float) or not 0 <= wait <= MAX_WAIT:  # NaN would wait for ever
         raise _No("bad_wait")
     root = _path(base, "bad_base")
     copies = list_copies(root)
-    if isinstance(copies, StoreRefused):  # before the lock: its helper would create a missing folder
+    if isinstance(copies, StoreRefused):
         raise _No(copies.reason)
-    end = clock() + wait
+    _outside(root, file)
+    seen = os.stat(root)
+    end = _now(clock) + wait
     while True:
+        # Before each try, because the lock helper creates a missing folder and follows a link.
+        if not root.is_dir():
+            raise _No("base_missing")
+        with contextlib.suppress(FileNotFoundError):
+            if _linked(os.lstat(root / f"{_LOCK}.lock")):
+                raise _No("lock_linked")
         with _locked(root / _LOCK) as mine:
             if mine:
+                if not os.path.samestat(seen, os.lstat(root)):  # removed and made again, or a link by now
+                    raise _No("base_changed")
                 yield root
                 return
-        if clock() >= end:
+        if _now(clock) >= end:
             raise _No("busy")
         sleep(_STEP)
