@@ -204,12 +204,13 @@ class _Scope(NamedTuple):
 
 _END = rb"(?![^\x00\t\n\x0c\r ()<>\[\]{}/%])"  # the end of a name, number or keyword
 _REGULAR = rb"[^\x00\t\n\x0c\r ()<>\[\]{}/%]"
-_SPACE = rb"(?:[\x00\t\n\x0c\r ]|%[^\r\n]*(?=[\r\n]|\Z))"
+# Each repeat of _SPACE is possessive (++, *+): any other keeps over 100 bytes of state for each blank byte.
+_SPACE = rb"(?:[\x00\t\n\x0c\r ]++|%[^\r\n]*+(?=[\r\n]|\Z))"
 _PLAIN_STRING = rb"\((?P<text>[^()\\]*(?:\\.[^()\\]*)*)\)"
-_SKIP = re.compile(_SPACE + rb"*")
+_SKIP = re.compile(_SPACE + rb"*+")
 _TOKEN = re.compile(
     rb"(?P<mark><<|>>|\[|\])|<(?P<hex>[0-9A-Fa-f\x00\t\n\x0c\r ]*)>|/(?P<name>" + _REGULAR + rb"*)|"
-    + _PLAIN_STRING + rb"|(?P<open>\()|(?P<ref>\d{1,10})" + _SPACE + rb"+\d{1,5}" + _SPACE + rb"+R" + _END
+    + _PLAIN_STRING + rb"|(?P<open>\()|(?P<ref>\d{1,10})" + _SPACE + rb"++\d{1,5}" + _SPACE + rb"++R" + _END
     + rb"|(?P<word>" + _REGULAR + rb"+)", re.DOTALL)
 _PAREN = re.compile(rb"\\.|[()]", re.DOTALL)
 _ESCAPE = re.compile(rb"\\(?:[0-7]{1,3}|\r\n|.)", re.DOTALL)
@@ -217,7 +218,7 @@ _HEX_NAME = re.compile(rb"#([0-9A-Fa-f]{2})")
 _NUMBER = re.compile(rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)")
 _SECTION = re.compile(rb"[\x00\t\n\x0c\r ]*(\d+) +(\d+) *(?:\r\n|\n|\r)")
 _ROW = re.compile(rb"(\d{10}) (\d{5}) ([nf])(?: \r| \n|\r\n)")
-_DRAW = rb"/(?P<draw>" + _REGULAR + rb"*)" + _SPACE + rb"+Do" + _END
+_DRAW = rb"/(?P<draw>" + _REGULAR + rb"*)" + _SPACE + rb"++Do" + _END
 _CONTENT = re.compile(
     rb"(?P<note>%[^\r\n]*)|" + _DRAW + rb"|/(?P<name>" + _REGULAR + rb"*)|" + _PLAIN_STRING
     + rb"|(?P<array>[\[\]])|(?P<open>\()|<<|<(?P<hex>[^>]*)>?|(?P<word>" + _REGULAR + rb"+)", re.DOTALL)

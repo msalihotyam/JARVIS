@@ -7,6 +7,7 @@ import io
 import pathlib
 import struct
 import sys
+import tracemalloc
 import types
 import unittest
 import zlib
@@ -1189,6 +1190,34 @@ class StructureTests(unittest.TestCase):
                 self.assertEqual(parse(ref, 0), ((5,), len(ref)))
                 data = pdf(show(b"One"), swap=(b"/Contents 5 0 R", b"/Contents " + ref))
                 self.assertEqual(read_pdf(data), PdfText(1, ("One",), ()))
+
+    def test_long_run_of_blanks_or_comments_costs_no_memory(self):
+        count = 65536  # one kept state for each of them would be 8 MB or more
+        for unit in (b" ", b"\x00", b"\n", b"\t\x0c", b"\r\n", b"%\n", b"%c\r", b" %\n"):
+            run = unit * count
+            for data, expected in (
+                (run + b"5", 5), (b"5" + run, 5), (b"5 0" + run, 5), (b"5" + run + b"0 R", (5,)),
+                (b"5 0" + run + b"R", (5,)), (b"5" + run + b"0" + run + b"R", (5,)),
+            ):
+                file = pdf_read._File(b"")
+                with self.subTest(unit, data=data[:4], expected=expected):
+                    (value, _), peak = self.peak(lambda: file.parse(data, 0))
+                    self.assertEqual(value, expected)
+                    self.assertLess(peak, 256 * 1024)
+            for data, kind in ((b"/F" + run + b"Do", "draw"), (b"/F" + run + b"Tj", "name")):
+                with self.subTest(unit, kind=kind):
+                    match, peak = self.peak(lambda: pdf_read._CONTENT.search(data))
+                    self.assertEqual(match.lastgroup, kind)
+                    self.assertLess(peak, 256 * 1024)
+
+    @staticmethod
+    def peak(call):
+        """The result of the call, and the most memory in bytes that it held at one time."""
+        tracemalloc.start()
+        try:
+            return call(), tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
 
     def test_object_that_is_not_the_expected_one(self):
         for data in (b"5 0 obj 1 endobj", b"4 0 xxx 1 endobj", b"4 0 obj 1 stream", b"4 0 obj <<>> xxx"):
