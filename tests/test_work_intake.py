@@ -1,5 +1,6 @@
 """AC2INTAKE1: one remaining-work item -> a run awaiting its plan card -> a building run with tasks."""
 
+import ast
 import ctypes
 import json
 import os
@@ -8,9 +9,11 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from jarvis import app_home, work_intake
@@ -60,7 +63,7 @@ class IntakeBase(unittest.TestCase):
                            "operation_classes": [], "expires_at": START + 7 * 86_400, **changes})
 
     def argv(self, mode, /, **changes):
-        own = ({"--item": ITEM, "--brief": str(self.brief_path)} if mode == "intake"
+        own = ({"--item": ITEM, "--brief": str(self.brief_path)} if mode in ("intake", "show")
                else {"--run": RUN, "--plan-hash": "0" * 64})
         pairs = {"--mode": mode, "--db": str(self.db), "--boot": BOOT,
                  "--report": str(self.report_path), **own,
@@ -75,7 +78,7 @@ class IntakeBase(unittest.TestCase):
         self.assertEqual(1, len(lines))
         report = json.loads(lines[0])
         self.assertIn(report["end"], work_intake.ENDS)
-        self.assertEqual(0 if report["end"] in ("awaiting_approval", "building") else 1, code)
+        self.assertEqual(0 if report["end"] in ("awaiting_approval", "building", "rejected") else 1, code)
         return report
 
     def intake(self, *replies, **changes):
@@ -475,9 +478,11 @@ class IntakeBuildTests(IntakeBase):
         self.assertEqual(int(NOW.timestamp()), self.approval()["approved_at"])
 
     def test_real_child_is_silent_and_has_no_plan_model(self):
+        # AC2WIRE2: without a PATH the child finds no claude program, so no model can start
+        env = {key: value for key, value in os.environ.items() if key.upper() != "PATH"}
         done = subprocess.run([sys.executable, "-m", "jarvis.work_intake", *self.argv("intake")],
                               cwd=Path(__file__).resolve().parents[1], capture_output=True,
-                              timeout=120, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+                              timeout=120, env={**env, "PATH": "", "PYTHONDONTWRITEBYTECODE": "1"})
         self.assertEqual((1, b"", b""), (done.returncode, done.stdout, done.stderr))
         self.assertEqual({"end": "no_model"}, json.loads(self.report_path.read_text(encoding="ascii")))
 
@@ -850,6 +855,303 @@ class IntakeApprovalTests(IntakeBase):
         with mock.patch.object(AgentCore, "create_project_slice_tasks", late):
             self.assertEqual({"end": "tasks_incomplete", "run": RUN}, self.approve(plan_hash))
         self.assertIs(RunState.INTERRUPTED, self.state())
+
+
+class FakeRunner:
+    """The runner of the claude program: keeps each start, answers at once with one exit code and reply."""
+
+    def __init__(self, text, code=0):
+        self.text, self.code, self.starts = text, code, []
+
+    def start(self, argv, cwd, env, stdin, verify_cwd):
+        verify_cwd()
+        self.starts.append((argv, Path(cwd), list(Path(cwd).iterdir()), stdin))
+        return self
+
+    def poll(self, _handle):
+        return self.code
+
+    def kill(self, _handle):
+        pass
+
+    def output(self, _handle):
+        return json.dumps({"result": self.text, "is_error": self.code != 0, "subtype": "success"})
+
+
+class IntakePlanModelTests(IntakeBase):
+    """The child's own plan model, over a fake program."""
+
+    PROGRAM = str(Path(sys.executable).resolve())  # an absolute path; only the fake runner gets it
+
+    def setUp(self):
+        super().setUp()
+        kept = {k: v for k, v in os.environ.items() if not k.upper().startswith("ANTHROPIC_")}
+        patch = mock.patch.dict(os.environ, kept, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.looked = 0
+
+    def model(self, runner, command=PROGRAM):
+        def find(environ, _cwd):
+            self.looked += 1
+            self.assertEqual({}, environ)
+            return SimpleNamespace(command=command)
+        return work_intake.PlanModel(find=find, runner=runner)
+
+    def test_neg_no_program_ends_no_model(self):
+        def broken(_environ, _cwd):
+            raise OSError("no such program")
+        runner = FakeRunner(self.plan())
+        for name, find in {
+                "nothing found": lambda *_: None, "refused": lambda *_: Refused("no_claude", "x"),
+                "lookup fails": broken, "empty": lambda *_: SimpleNamespace(command=""),
+                "not text": lambda *_: SimpleNamespace(command=Path(self.PROGRAM)),
+                "relative": lambda *_: SimpleNamespace(command="claude")}.items():
+            with self.subTest(name):
+                model = work_intake.PlanModel(find=find, runner=runner)
+                self.assertEqual({"end": "no_model"}, self.run_main(self.argv("intake"), model))
+                self.assertIsNone(self.memory.latest_work_run(RUN))
+        self.assertEqual([], runner.starts)
+
+    def test_neg_a_refused_call_ends_no_model_and_is_not_repeated(self):
+        runner = FakeRunner(self.plan(), code=1)
+        self.assertEqual({"end": "no_model"}, self.run_main(self.argv("intake"), self.model(runner)))
+        self.assertEqual((1, 1), (len(runner.starts), self.looked))
+        self.assertIsNone(self.memory.latest_work_run(RUN))
+
+    def test_the_found_program_makes_the_plan_within_the_limits(self):
+        runner = FakeRunner(self.plan())
+        report = self.run_main(self.argv("intake"), self.model(runner))
+        self.assertEqual("awaiting_approval", report["end"])
+        (argv, cwd, inside, _stdin), = runner.starts
+        self.assertEqual(self.PROGRAM, argv[0])
+        for flag, value in (("--max-turns", "1"), ("--max-budget-usd", "0.5000"), ("--tools", "")):
+            self.assertEqual(value, argv[argv.index(flag) + 1], flag)
+        self.assertEqual([], inside)
+        self.assertFalse(cwd.exists())  # a private folder of this one call
+
+    def test_one_lookup_serves_every_plan_attempt(self):
+        runner = FakeRunner(self.plan(slices=[], child_count=0))  # a plan that the planner refuses and asks again
+        self.assertEqual({"end": "plan_failed"}, self.run_main(self.argv("intake"), self.model(runner)))
+        self.assertEqual((3, 1), (len(runner.starts), self.looked))
+
+    def test_neg_the_program_is_not_looked_up_for_any_other_run(self):
+        runner = FakeRunner(self.plan())
+        model = self.model(runner)
+        plan_hash = self.intake()["plan_hash"]
+        good = self.brief_path.read_text(encoding="utf-8")
+        ends = [self.run_main(self.argv(mode, **more), model)["end"] for mode, more in (
+            ("show", {}), ("intake", {}), ("approve", {"plan_hash": plan_hash}), ("reject", {"plan_hash": plan_hash}))]
+        self.brief_path.write_text("{}", encoding="utf-8")
+        ends.append(self.run_main(self.argv("intake", item="f" * 16), model)["end"])
+        self.brief_path.write_text(good, encoding="utf-8")
+        self.assertEqual(["awaiting_approval", "already_taken", "building", "approval_refused", "bad_brief"], ends)
+        self.assertEqual((0, []), (self.looked, runner.starts))
+
+    def test_the_program_entry_passes_the_production_plan_model(self):
+        tree = ast.parse(Path(work_intake.__file__).read_text(encoding="utf-8"))
+        entry, = (n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "__name__ == '__main__'")
+        calls, left = [], []
+        names = {**vars(work_intake), "main": lambda *args, **more: calls.append((args, more)) or 7,
+                 "sys": SimpleNamespace(argv=["work_intake", "--mode", "intake"], exit=left.append)}
+        exec(compile(ast.Module(entry.body, []), work_intake.__file__, "exec"), names)  # the entry's own lines, main replaced
+        ((args, more),) = calls
+        self.assertEqual(((["--mode", "intake"],), ["plan_model"], [7]), (args, list(more), left))
+        model = more["plan_model"]
+        self.assertIs(work_intake.PlanModel, type(model))
+        self.assertEqual((None, None), (model._find, model._runner))  # the real lookup and runner, not used before a call
+
+
+class IntakeRunnerTests(unittest.TestCase):
+    """The process runner, over this Python: no shell, no window, no model."""
+
+    def go(self, code, stdin="", cap=1000):
+        runner = work_intake._Runner(cap)
+        self.verified = 0
+
+        def verify():
+            self.verified += 1
+        handle = runner.start([sys.executable, "-I", "-S", "-c", code], os.getcwd(), dict(os.environ), stdin, verify)
+        self.addCleanup(handle[0].wait)
+        self.addCleanup(handle[0].kill)
+        return runner, handle
+
+    def test_text_goes_in_and_comes_out(self):
+        runner, handle = self.go("import sys;sys.stdout.buffer.write(sys.stdin.buffer.read())", "tarif ışık")
+        handle[0].wait(60)
+        self.assertEqual((1, 0, "tarif ışık"), (self.verified, runner.poll(handle), runner.output(handle)))
+
+    def test_neg_output_is_kept_only_to_its_cap(self):
+        runner, handle = self.go("print('x' * 300000)", cap=1000)
+        self.assertEqual(0, handle[0].wait(60))  # read to its end: a full pipe never blocks the program
+        self.assertEqual("x" * 1000, runner.output(handle))
+
+    def test_neg_a_program_that_ends_before_its_input_is_no_error(self):
+        runner, handle = self.go("raise SystemExit(3)", "x" * 5_000_000)
+        with mock.patch.object(threading, "excepthook") as hook:
+            handle[0].wait(60)
+            self.assertEqual("", runner.output(handle))
+            for thread in threading.enumerate():
+                if "_write" in thread.name:
+                    thread.join(60)
+        hook.assert_not_called()
+        self.assertEqual(3, runner.poll(handle))
+
+    def test_neg_a_failed_folder_check_starts_nothing(self):
+        def moved():
+            raise OSError("folder changed")
+        with mock.patch.object(subprocess, "Popen") as popen, self.assertRaises(OSError):
+            work_intake._Runner(10).start(["x"], ".", {}, "", moved)
+        popen.assert_not_called()
+
+    def test_neg_a_program_whose_reader_never_started_is_ended(self):
+        real, made = subprocess.Popen, []
+
+        def popen(*args, **kwargs):
+            made.append(real(*args, **kwargs))
+            return made[0]
+        with mock.patch.object(subprocess, "Popen", popen), \
+                mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")), \
+                self.assertRaises(RuntimeError):
+            self.go("import sys;sys.stdin.read()")
+        self.addCleanup(made[0].stdout.close)
+        self.addCleanup(made[0].stdin.close)
+        self.assertIsNotNone(made[0].poll())
+
+    def test_neg_output_that_stays_open_is_refused_until_the_program_is_ended(self):
+        runner, handle = self.go("import time;time.sleep(600)")
+        with mock.patch.object(work_intake, "_END_S", 0.05), self.assertRaises(OSError):
+            runner.output(handle)
+        self.assertIsNone(runner.poll(handle))
+        runner.kill(handle)
+        self.assertIsNotNone(runner.poll(handle))
+        self.assertEqual("", runner.output(handle))
+
+
+class IntakeCardAgainTests(IntakeBase):
+    """The card of a waiting run after a restart, and the new start after a No."""
+
+    def show(self, **changes):
+        def never(_context):
+            self.fail("a plan was asked")
+        return self.run_main(self.argv("show", **changes), never)
+
+    def reject(self, plan_hash, **changes):
+        return self.run_main(self.argv("reject", plan_hash=plan_hash, **changes))
+
+    def events(self, run_id=RUN):
+        return tuple(self.memory.work_events(run_id))
+
+    def restart(self):
+        self.core.recover_project_runs("f" * 16, now=self.now)
+        self.assertIs(RunState.INTERRUPTED, self.state())
+
+    def test_neg_showing_a_card_again_makes_no_plan_and_no_call(self):
+        for name, large in (("small", False), ("large", True)):
+            with self.subTest(name):
+                first = self.intake(self.plan(**(CLASSES if large else {})))
+                card = {"end": "awaiting_approval", "run": RUN, "plan_hash": first["plan_hash"], "plan_size": name}
+                before = self.events()
+                self.assertEqual([card, card], [self.show(), self.show()])
+                self.assertEqual(before, self.events())
+                self.restart()
+                before = self.events()
+                self.assertEqual(card, self.show(boot="f" * 16))
+                self.assertEqual(before, self.events())
+            self.memory = SQLiteMemoryStore(self.dir / "large.db")
+            self.db, self.core = self.dir / "large.db", AgentCore(ToolRegistry(), self.memory)
+
+    def test_neg_only_a_waiting_run_is_shown(self):
+        self.assertEqual({"end": "already_taken"}, self.show())  # no run
+        plan_hash = self.intake()["plan_hash"]
+        self.approve(plan_hash)
+        self.assertEqual({"end": "already_taken"}, self.show())  # it builds
+        self.restart()
+        self.assertEqual({"end": "already_taken"}, self.show())  # interrupted while it built
+
+    def test_neg_a_rejected_run_is_not_shown(self):
+        self.reject(self.intake()["plan_hash"])
+        self.assertEqual({"end": "already_taken"}, self.show())
+
+    def test_neg_a_brief_that_cannot_be_read_never_makes_the_plan_smaller(self):
+        first = self.intake()
+        self.assertEqual("small", first["plan_size"])
+        self.brief_path.write_text("[]", encoding="utf-8")
+        self.assertEqual({**first, "plan_size": "large"}, self.show())
+
+    def test_an_answer_counts_after_a_restart(self):
+        plan_hash = self.intake()["plan_hash"]
+        self.restart()
+        self.assertEqual("building", self.approve(plan_hash, boot="f" * 16)["end"])
+        self.assertIs(RunState.BUILDING, self.state())
+
+    def test_neg_a_reject_needs_the_waiting_run_and_its_hash(self):
+        self.assertEqual({"end": "unknown_run"}, self.reject("0" * 64))
+        plan_hash = self.intake()["plan_hash"]
+        before = self.events()
+        self.assertEqual({"end": "approval_refused"}, self.reject("0" * 64))
+        self.assertEqual(before, self.events())
+        self.approve(plan_hash)
+        before = self.events()
+        self.assertEqual({"end": "approval_refused"}, self.reject(plan_hash))
+        self.assertEqual((before, RunState.BUILDING), (self.events(), self.state()))
+        self.restart()  # it was interrupted while it built: an approved run is not put back to its card
+        before = self.events()
+        self.assertEqual({"end": "approval_refused"}, self.reject(plan_hash, boot="f" * 16))
+        self.assertEqual((before, RunState.INTERRUPTED), (self.events(), self.state()))
+        with mock.patch.object(AgentCore, "advance_project_run") as move, \
+                mock.patch.object(AgentCore, "reject_project_plan") as end:  # the ledger would refuse too: not even asked
+            self.assertEqual({"end": "approval_refused"}, self.reject(plan_hash, boot="f" * 16))
+        self.assertEqual((0, 0), (move.call_count, end.call_count))
+
+    def test_a_reject_ends_the_run_once(self):
+        plan_hash = self.intake()["plan_hash"]
+        self.restart()
+        self.assertEqual({"end": "rejected", "run": RUN, "plan_hash": plan_hash},
+                         self.reject(plan_hash, boot="f" * 16))
+        self.assertIs(RunState.CANCELLED, self.state())
+        self.assertNoTasks()
+        for again in (self.reject, self.approve):
+            self.assertEqual({"end": "approval_refused"}, again(plan_hash))
+
+    def test_a_ledger_that_refuses_the_reject_is_reported(self):
+        plan_hash = self.intake()["plan_hash"]
+        with mock.patch.object(AgentCore, "reject_project_plan", side_effect=WorkLedgerError("x")):
+            self.assertEqual({"end": "approval_refused"}, self.reject(plan_hash))
+
+    def test_a_rejected_item_gets_a_new_run_and_a_new_plan(self):
+        first = self.intake()
+        self.reject(first["plan_hash"])
+        for number in (2, 3):
+            run_id = f"{RUN}-{number}"
+            again = self.intake(self.plan(goal=f"plan {number}"))
+            self.assertEqual(("awaiting_approval", run_id, 1), (again["end"], again["run"], self.asked))
+            self.assertNotEqual(first["plan_hash"], again["plan_hash"])
+            self.assertEqual((run_id, again["plan_hash"]), (self.show()["run"], self.show()["plan_hash"]))
+            self.assertEqual("rejected", self.reject(again["plan_hash"], run=run_id)["end"])
+        last = self.intake(self.plan(goal="plan 4"))
+        self.assertEqual("building", self.approve(last["plan_hash"], run=RUN + "-4")["end"])
+        self.assertIs(RunState.CANCELLED, self.state())
+
+    def test_neg_a_run_that_was_cancelled_otherwise_is_not_started_anew(self):
+        self.approve(self.intake()["plan_hash"])
+        self.core.advance_project_run(RUN, RunState.CANCELLED, boot_id=BOOT, at=self.now)
+        self.assertEqual({"end": "already_taken"}, self.intake(self.plan(goal="another")))
+        self.assertEqual(0, self.asked)
+
+    def test_neg_one_item_has_a_bounded_number_of_runs(self):
+        with mock.patch.object(work_intake, "MAX_RUNS", 2):
+            for number in (1, 2):
+                report = self.intake(self.plan(goal=f"plan {number}"))
+                self.reject(report["plan_hash"], run=report["run"])
+            self.assertEqual({"end": "already_taken"}, self.intake(self.plan(goal="plan 3")))
+        self.assertEqual(0, self.asked)
+
+    def test_neg_only_the_form_of_a_run_id_is_taken(self):
+        for tail in ("-", "-0", "-1", "-02", "-100", "-2x", "-2-3", "\n"):
+            with self.subTest(tail=tail):
+                self.assertEqual({"end": "bad_args"}, self.approve("0" * 64, run=RUN + tail))
+        self.assertEqual({"end": "unknown_run"}, self.approve("0" * 64, run=RUN + "-99"))
 
 
 if __name__ == "__main__":

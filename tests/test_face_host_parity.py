@@ -214,6 +214,14 @@ def probe_start(_run, _side, view):
     return len(cards) == 1 and set(cards) == set(view.open_cards)
 
 
+def probe_card_line(_run, _side, view):
+    """Every card has exactly one line of its own, and that line stands above it."""
+    ids = [str(r.entry_id) for r in view.rows]
+    cards = [name.partition(":")[2] for name in ids if name.startswith("card:")]
+    return bool(cards) and [name for name in ids if name.startswith("card-line:")] == [f"card-line:{c}" for c in cards] \
+        and all(ids.index(f"card-line:{c}") < ids.index(f"card:{c}") for c in cards)
+
+
 def probe_phone_ready(_run, _side, view):
     return view.phone_ready is True
 
@@ -247,6 +255,8 @@ ROWS = (
         "a live run's step row with its redacted preview", None, act_job_detail, probe_job_detail),
     Row("work_starts", "parts['starts'] over parts['cards'] -> WorkStarts: Başlat -> intake child -> plan card (AC2WIRE1)",
         "the one open plan card is a row of the view", None, act_start, probe_start),
+    Row("card_line", "parts['starts'] -> the service's own log line before the card (AC2WIRE2)",
+        "each open card has one card-line row of its own above it", None, None, probe_card_line),
     Row("phone_ready", "PHONESENDSVC1: not on main, nothing sets phone_ready",
         "phone_ready is True", "not wired", None, probe_phone_ready),
 )
@@ -343,7 +353,7 @@ class HostParityTests(ParityCase):
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual({"pane_feed", "proposals", "speaker", "jobs", "outbox", "dictation", "conv_receipts",
                           "attachments", "csv_table", "local_answer", "day_answer", "job_detail", "work_starts",
-                          "phone_ready", "topics"}, set(names))
+                          "card_line", "phone_ready", "topics"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)

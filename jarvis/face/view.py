@@ -655,9 +655,14 @@ class FaceView(QObject):
         except Exception:
             pass  # labels stay as they were; nothing crosses into Qt
 
+    def _own_window(self):
+        """This PC's own window: local mode, or a link to exactly this PC's own service (AC2WIRE2); that service decides."""
+        return type(self._mode) is str and (self._mode == "local" or (
+            self._mode == "remote" and type(self._address) is str and self._address == LOCAL_ADDRESS))
+
     def _card_map(self, vm, now):
         """cardId -> card_view.to_face for the newest CARD_CAP approval cards, in the view model's order."""
-        local = type(self._mode) is str and self._mode == "local"
+        local = self._own_window()
         rows = getattr(vm, "rows", ())
         newest = {}
         for r in reversed(rows if type(rows) in (tuple, list) else ()):
@@ -674,7 +679,7 @@ class FaceView(QObject):
     def cardTap(self, card_id, choice):
         """Local window only, a known decidable card, approve/reject: port card_tap via validate and the service."""
         try:
-            if type(self._mode) is not str or self._mode != "local":  # read at tap time, not from face.cards
+            if not self._own_window():  # read at tap time, not from face.cards
                 return self._refuse("not_local")
             if type(choice) is not str or choice not in port.CHOICES:
                 return self._refuse("bad_choice")

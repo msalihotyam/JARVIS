@@ -2068,6 +2068,70 @@ class StartCommandTests(Case):
         self.assertIn("1 iş sırada", said)
         self.assertNotIn("sürüyor", said)
 
+    def places(self, svc):
+        """(card id, reply_to) of the cards on the screen; each reply_to is a row of the view before its card."""
+        ids = [r.entry_id for r in svc.view().rows]
+        for row in svc._cards:
+            self.assertLess(ids.index(row["reply_to"]), ids.index(row["id"]))
+        return [(r["card_id"], r["reply_to"]) for r in svc._cards]
+
+    def test_neg_two_cards_never_share_reply_to(self):
+        svc, fake = self.started()  # no turn yet: the core has no entry a card could point at
+        for n in range(3):
+            self.assertTrue(fake.show_card(start_card(n)))
+        self.assertEqual(self.places(svc), [(f"card-{n}", f"card-line:card-{n}") for n in range(3)])
+        self.assertEqual([line["key"] for line in svc._record.read()], [f"card-line:card-{n}" for n in range(3)])
+
+    def test_neg_a_card_whose_line_is_not_in_the_record_is_not_shown(self):
+        svc, fake = self.started()
+        for kw in ({"return_value": "unknown"}, {"return_value": None}, {"return_value": "error"},
+                   {"side_effect": OSError("no")}):
+            with mock.patch.object(svc._record, "append", **kw):
+                self.assertFalse(fake.show_card(start_card(1)), kw)
+            self.assertEqual((svc._cards, svc._card_lines, self.texts(svc)), ([], {}, []))
+        self.assertTrue(fake.show_card(start_card(1)))  # nothing was kept: the same card can be shown later
+
+    def test_the_line_is_written_before_the_card_is_on_the_screen(self):
+        svc, fake = self.started()
+        seen, append = [], svc._record.append
+
+        def first(key, line):
+            seen.append(list(svc._cards))
+            return append(key, line)
+        with mock.patch.object(svc._record, "append", first):
+            self.assertTrue(fake.show_card(start_card(1)))
+            self.assertTrue(fake.show_card(start_card(1, "APPROVED", replaces="card-1")))
+        self.assertEqual(seen, [[]])  # one line for one card, its answer needs none
+        self.assertEqual(self.places(svc), [("card-1", "card-line:card-1")])
+
+    def test_a_card_shown_again_after_a_restart_has_its_old_line(self):
+        path = self.tmp() / "log.jsonl"
+        for _ in range(2):
+            fake = StartFake()
+            svc, _jobs = self.voice(feed=FakeFeed(START_PANE), starts=fake, log=KeyedFile(path))
+            self.assertTrue(fake.show_card(start_card(1)))
+            self.assertEqual(self.places(svc), [("card-1", "card-line:card-1")])
+            svc.stop()
+        self.assertEqual(len(KeyedFile(path).read()), 1)
+
+    def test_a_dropped_card_takes_its_line_along(self):
+        svc, fake = self.started()
+        for n in range(20):
+            self.assertTrue(fake.show_card(start_card(n)))
+        self.assertTrue(fake.show_card(start_card(7, "REJECTED", replaces="card-7")))
+        self.assertTrue(fake.show_card(start_card(20)))
+        self.assertEqual(set(svc._card_lines), {f"card-{n}" for n in range(21)} - {"card-7"})
+        self.assertNotIn("card-line:card-7", [r.entry_id for r in svc.view().rows])
+
+    @mock.patch.object(ls, "IDLE_SECONDS", 3600.0)
+    def test_a_card_said_before_the_first_read_log_follows_its_old_turns(self):
+        svc, fake = self.started()
+        self.assertTrue(until(lambda: svc.counters()["steps"] >= 1))
+        svc._unread = True  # as if the log could not be read yet
+        self.assertTrue(fake.show_card(start_card(1)))
+        svc._publish({"turns": [{"id": "t1", "kind": "text", "state": "reply", "text": "eski", "reply": "cevap"}]})
+        self.assertEqual(self.texts(svc), ["eski", "cevap", ls._CARD_LINE, "Plan 1"])
+
 
 class StopJobs(WorkJobs):
     """VOICEWIRE1: work runs whose stop() moves the row to `after`; None raises, "running" leaves it as it is."""

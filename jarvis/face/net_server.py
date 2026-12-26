@@ -37,6 +37,7 @@ REMOTE_COMMANDS = frozenset({"send_text", "stop_job", "set_mode", "talk_start", 
                              "show_older", "show_newest", "remaining_add", "remaining_remove",  # FACECILA4C: paging, the requesting device only
                              "output_get",  # CHATFILEGATE1: a reply's file into the requesting device's own outbox
                              "topic_open"})  # TOPICWIRE1RL: an id of the shown list only, as from the local window
+_OWN_COMMANDS = frozenset({"remaining_start", "card_tap"})  # AC2WIRE2: this PC's window only, never in REMOTE_COMMANDS
 ROUTES = frozenset({("POST", "/pair"), ("GET", "/view"), ("POST", "/command"), ("POST", "/blob")})
 JSON_TYPES = frozenset({"application/json", "application/json; charset=utf-8", "application/json;charset=utf-8"})
 BLOB_TYPE = "application/octet-stream"
@@ -620,7 +621,10 @@ class Server:
                 # the window service refuses pair_code; only this process's registry can issue a code
                 result = {"code": self._registry.issue_code(self._clock()), "expires_in": devices.CODE_TTL}
             elif type(outcome) is port.Command:
-                outcome = self._service.send(mapping, device=device)
+                # AC2WIRE2: "local" was proven at the door (loopback peer AND the id the service paired for this PC): its own window.
+                # Only its start and card tap go in as the PC itself; every other command keeps the window's own id.
+                own = origin == "local" and name in _OWN_COMMANDS
+                outcome = self._service.send(mapping, device=port.LOCAL_DEVICE if own else device)
                 if (name == "send_text" and type(outcome) is port.Command and type(outcome.entry_id) is str
                         and wire._TURN_RE.fullmatch(outcome.entry_id)):
                     result = {"turn": outcome.entry_id}  # FACECILA4D K74: the window waits for this turn's answer

@@ -530,7 +530,8 @@ class RealFfmpegTest(unittest.TestCase):
 BASE_PROCESS_USERS = {"brain_runtime", "brain_session", "codex", "connectors/claude_code", "desktop_win32", "engine_proc",
                       "face/launch", "github_cli", "gmail_cli", "intent", "n6_ffrehearse", "owned_process", "stage_git",
                       "trusted_exec", "ui/i18n", "work_checks", "write_stage", "voice_decode", "cmd_run"}
-PROCESS_USERS = BASE_PROCESS_USERS | {"face/tg_render"}  # TGRENDER1RL: the one new row (Salih, 22 Dec 2026)
+# TGRENDER1RL: face/tg_render (Salih, 22 Dec 2026). AC2WIRE2RLFIX: work_intake, the "Baslat" work (orchestrator, 24 Dec 2026).
+PROCESS_USERS = BASE_PROCESS_USERS | {"face/tg_render", "work_intake"}
 
 
 class StaticTest(unittest.TestCase):
@@ -550,9 +551,9 @@ class StaticTest(unittest.TestCase):
         self.assertEqual(users, allowed)
         self.assertEqual(named, [])
 
-    def test_neg_process_list_gained_exactly_one_row(self):
+    def test_neg_process_list_gained_exactly_two_rows(self):
         self.assertEqual(len(BASE_PROCESS_USERS), 19)
-        self.assertEqual(PROCESS_USERS - BASE_PROCESS_USERS, {"face/tg_render"})
+        self.assertEqual(PROCESS_USERS - BASE_PROCESS_USERS, {"face/tg_render", "work_intake"})
         self.assertEqual(BASE_PROCESS_USERS - PROCESS_USERS, set())
         # The row is path-only, so the one call it was given for is pinned here: this module as its own child.
         tree = ast.parse((ROOT / "jarvis" / "face" / "tg_render.py").read_text(encoding="utf-8"))
@@ -565,6 +566,29 @@ class StaticTest(unittest.TestCase):
         self.assertNotIn("shell", {k.arg for k in call.keywords})
         child, = [n.value for n in tree.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "_CHILD"]
         self.assertEqual(ast.unparse(child), "(sys.executable, '-B', '-m', 'jarvis.face.tg_render')")
+
+    def test_neg_work_intake_row_is_one_popen_in_the_runner(self):
+        # The row is path-only here too: the one call it was given for is _Runner.start, and nothing else of subprocess.
+        tree = ast.parse((ROOT / "jarvis" / "work_intake.py").read_text(encoding="utf-8"))
+        imports = [ast.unparse(n) for n in ast.walk(tree)
+                   if isinstance(n, (ast.Import, ast.ImportFrom)) and "subprocess" in ast.unparse(n)]
+        self.assertEqual(imports, ["import subprocess"])  # no alias and no from-import that the names below would miss
+        dotted = [n for n in ast.walk(tree)
+                  if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "subprocess"]
+        used = [n.attr for n in dotted]
+        self.assertEqual(used.count("Popen"), 1)
+        self.assertLessEqual(set(used), {"Popen", "PIPE", "DEVNULL"})
+        # The module object itself goes to one place only: the lookup of the window flag.
+        flag = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                and ast.unparse(n) == "getattr(subprocess, 'CREATE_NO_WINDOW', 0)"]
+        names = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "subprocess"]
+        self.assertEqual((len(flag), len(names)), (1, len(dotted) + 1))
+        call, = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "subprocess.Popen"]
+        self.assertEqual([ast.unparse(a) for a in call.args], ["argv"])
+        self.assertFalse({"shell", None} & {k.arg for k in call.keywords})  # None: a ** could carry shell unseen
+        runner, = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_Runner"]
+        start, = [n for n in runner.body if isinstance(n, ast.FunctionDef) and n.name == "start"]
+        self.assertTrue(any(n is call for n in ast.walk(start)), "the call left _Runner.start")
 
 
 if __name__ == "__main__":

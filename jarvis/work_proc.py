@@ -12,8 +12,10 @@ join the findings of the next worker task. A correction is data for that prompt:
 JOBFEED1: a run started as a program has both on, at the paths of its --inbox and --snapshot flags, and
 does not start without them. The redactor is chosen here; no flag names one.
 
-AC2CHILD1: run as a program it passes the work_provider drive and steps. No operator grant and no live
-worker, reviewer or stage manager reach a child yet, so that drive refuses every slice.
+AC2CHILD1: run as a program it passes the work_provider drive and steps. AC2WIRE2: the grant of a slice is
+what run_grant reads in the ledger of the run, and the quota comes from the two files of --usage-status and
+--usage-ledger; a run without them has no known quota. No live worker, reviewer or stage manager reaches a
+child yet, so core still refuses a granted slice for its missing ports.
 
 AC7CHILD1, off unless the caller passes ``finish``: the finish step, after the last slice. The end word
 then comes from the stored state of the run, and the report may also hold a reason and a count of lost
@@ -45,18 +47,20 @@ _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 _BOOT = re.compile(r"[0-9a-f]{16}", re.ASCII)
 _COMMON = ("--mode", "--db", "--state", "--lease-dir", "--boot", "--report")
 _PARTS = frozenset(("--inbox", "--snapshot"))
-_FLAGS = {"recover": frozenset(_COMMON), "run": frozenset(_COMMON + ("--run", "--job")) | _PARTS}
+_USAGE = frozenset(("--usage-status", "--usage-ledger"))  # optional: without them the quota is unknown
+_FLAGS = {"recover": frozenset(_COMMON), "run": frozenset(_COMMON + ("--run", "--job")) | _PARTS | _USAGE}
 
 
 def _pairs(argv):
     """{flag: value} when argv is exactly one known flag set with non-empty values, else None.
 
-    A run that lacks one of _PARTS still parses, so that _values_ok can refuse it in the report."""
+    A run that lacks one of _PARTS still parses, so that _values_ok can refuse it in the report. One that
+    lacks _USAGE is whole: its quota is unknown."""
     if type(argv) is not list or len(argv) % 2 or not all(type(a) is str for a in argv):
         return None
     pairs = dict(zip(argv[0::2], argv[1::2]))
     flags = _FLAGS.get(pairs.get("--mode"))
-    if flags is None or len(pairs) * 2 != len(argv) or set(pairs) | (flags & _PARTS) != flags:
+    if flags is None or len(pairs) * 2 != len(argv) or set(pairs) | (flags & (_PARTS | _USAGE)) != flags:
         return None
     if any(not v or "\x00" in v for v in pairs.values()) or not pairs["--report"].endswith(".json"):
         return None
@@ -413,20 +417,91 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             n6_lease.release(path, lease, time.time())
 
 
+def _latest(core, run_id, key):
+    """The newest payload of the run that has ``key``; StopIteration when there is none."""
+    return next(p for e in reversed(core.memory.work_events(run_id)) if key in (p := json.loads(e.payload_json)))
+
+
+def run_grant(db, run_id, now):
+    """The targets the operator approved for this run, read from its own ledger record; () for anything else.
+
+    core compares a grant with the targets of the plan, and those are names inside the project folder, never
+    the folder itself. So the grant is exactly those names, and only while: the run is BUILDING, its approval
+    is valid at ``now`` and is the operator's for this very plan hash, the stored plan still has that hash,
+    and its project folder is one real local path. Never raises."""
+    try:
+        from jarvis.core import AgentCore, _plan_targets
+        from jarvis.memory import SQLiteMemoryStore
+        from jarvis.registry import ToolRegistry
+        from jarvis.work_intake import _real_target
+        from jarvis.work_ledger import RunState
+        from jarvis.work_plan import Plan, validate
+
+        if not Path(db).is_file():  # the store would make a new file
+            return ()
+        core = AgentCore(ToolRegistry(), SQLiteMemoryStore(Path(db)))
+        if core.memory.latest_work_run(run_id).state is not RunState.BUILDING:
+            return ()
+        if core.project_approval_refusal(run_id, at=now) is not None:
+            return ()
+        bound, approval = _latest(core, run_id, "plan"), _latest(core, run_id, "approval")["approval"]
+        plan, root = Plan.from_dict(bound["plan"]), bound["project_root"]
+        if approval["approver"] != "operator":  # core also takes a read-back for a small run
+            return ()
+        if not plan.plan_hash == bound["plan_hash"] == approval["plan_hash"]:
+            return ()
+        if type(root) is not str or _real_target(root) != root:
+            return ()
+        if validate(plan, root, jarvis_repo=bound["jarvis_repo"]):  # a target outside the run's own folder
+            return ()
+        return _plan_targets(plan)
+    except Exception:  # noqa: BLE001 - an unreadable record grants nothing
+        return ()
+
+
+def quota_known(status, ledger, now):
+    """True only when both usage files give a known quota that the queue would start a run on."""
+    try:
+        from jarvis import work_supervisor, work_usage
+
+        return type(work_supervisor.e6_gate(work_usage.read_usage(status, ledger, now=now), now)) is work_supervisor.E6State
+    except Exception:  # noqa: BLE001 - unknown is not available
+        return False
+
+
+def run_usage(db, run_id):
+    """What the ledger knows the run has used: one session for each attempt of a slice that has started.
+    None when it cannot be read, and core refuses an unknown usage."""
+    from jarvis.memory import SQLiteMemoryStore
+    from jarvis.work_controls import Usage
+    from jarvis.work_ledger import StepState
+
+    # shortcut: no record of model calls exists, so they count as 0; read them here once a worker writes them.
+    try:
+        steps = SQLiteMemoryStore(Path(db)).work_steps(run_id)
+        return Usage(sessions=sum(s.attempt - (s.state is StepState.PENDING) for s in steps))
+    except Exception:  # noqa: BLE001 - an unreadable count is unknown
+        return None
+
+
 def _production(argv):
     """The keyword arguments of main for a real child. Each part is built only when the run asks for it,
     so a run that is unknown, busy or stopped builds nothing. main checks the two paths before it uses them."""
     held, pairs = {}, _pairs(argv) or {}
 
+    def quota():
+        return quota_known(pairs.get("--usage-status"), pairs.get("--usage-ledger"), time.time())
+
     def drive(run_id, step):
         from jarvis import work_provider
 
-        # shortcut: no source for the operator's grant or the live ports exists yet, so the grant is empty
-        # and project_drive refuses; pass both in here when AC2WIRE1 brings them to the child.
+        # shortcut: no source for the live ports exists yet, so core refuses the slice; pass them in deps.
         made = work_provider.project_drive(
-            boot_id=_pairs(argv)["--boot"], clock=lambda: datetime.now(timezone.utc),
-            lease=timedelta(seconds=DRIVER_TTL_S), granted_targets=(), usage=lambda _run: None,
-            quota_available=lambda: False, deps=lambda _run, _step: {}, held=held)
+            boot_id=pairs["--boot"], clock=lambda: datetime.now(timezone.utc),
+            lease=timedelta(seconds=DRIVER_TTL_S),
+            granted_targets=run_grant(pairs["--db"], run_id, datetime.now(timezone.utc)),
+            usage=lambda run: run_usage(pairs["--db"], run) if quota() else None,
+            quota_available=quota, deps=lambda _run, _step: {}, held=held)
         return made(run_id, step) if callable(made) else made
 
     def steps(core, run_id):

@@ -812,6 +812,28 @@ class FaceCardTest(unittest.TestCase):
             self.assertEqual(got, want, mode)
             self.assertEqual(face.lastRefusal, "" if mode == "local" else "not_local")
 
+    def test_neg_a_window_of_another_address_never_decides(self):  # AC2WIRE2 point 5
+        class Text(str):
+            pass
+        for mode, address in (("remote", "nitro"), ("remote", "100.64.0.1"), ("remote", "127.0.0.2"), ("remote", "::1"),
+                              ("remote", "localhost"), ("remote", "127.0.0.1 "), ("remote", ""), ("remote", None),
+                              ("remote", Text("127.0.0.1")), ("unpaired", "127.0.0.1"), ("sample", "127.0.0.1"),
+                              (Text("remote"), "127.0.0.1")):
+            with self.subTest(mode=mode, address=address):
+                face, s = self.make(PLAN)
+                face._mode, face._address = mode, address  # past setConnection's own cleaning
+                self.assertFalse(face._own_window())
+                face.cardTap("plan-1", "approve")
+                self.assertEqual((s.commands, face.lastRefusal), ([], "not_local"))
+
+    def test_the_window_linked_to_this_pcs_own_service_decides(self):  # AC2WIRE2 point 5: the shipped window
+        face, s = self.make(PLAN, mode="unpaired")
+        self.assertFalse(face.cards["plan-1"]["canDecide"])
+        face.setConnection("remote", "127.0.0.1")
+        self.assertTrue(face.cards["plan-1"]["canDecide"])
+        face.cardTap("plan-1", "approve")
+        self.assertEqual([(c.name, c.card_id, c.choice) for c in s.commands], [("card_tap", "plan-1", "approve")])
+
     def test_mode_is_read_again_at_tap_time(self):  # acceptance 5
         face, s = self.make(PLAN)
         self.assertTrue(face.cards["plan-1"]["canDecide"])

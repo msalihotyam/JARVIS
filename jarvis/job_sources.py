@@ -740,11 +740,12 @@ WORK_ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "b
 INTAKE_MODULE = "jarvis.work_intake"  # AC2WIRE1: the plan and approve children; same launch form as WORK_CODE
 INTAKE_CODE = (f"import runpy,sys;sys.path.insert(0,{_TRUSTED_ROOT!r});"
                f"runpy.run_module({INTAKE_MODULE!r},run_name='__main__',alter_sys=True)")
-INTAKE_KEYS = {"awaiting_approval": {"run", "plan_hash", "plan_size"}, "building": {"run", "session", "plan_hash"}}
-INTAKE_ENDS = ("awaiting_approval", "building", "bad_args", "no_model", "no_db", "already_taken", "bad_brief",
+INTAKE_KEYS = {"awaiting_approval": {"run", "plan_hash", "plan_size"}, "building": {"run", "session", "plan_hash"},
+               "rejected": {"run", "plan_hash"}}
+INTAKE_ENDS = ("awaiting_approval", "building", "rejected", "bad_args", "no_model", "no_db", "already_taken", "bad_brief",
                "no_target", "plan_failed", "ledger_refused", "unknown_run", "approval_refused",
                "tasks_incomplete", "failed")  # == work_intake.ENDS
-_INTAKE_FACTS = {"run": re.compile(r"item-[0-9a-f]{16}"), "plan_hash": re.compile(r"[0-9a-f]{64}"),
+_INTAKE_FACTS = {"run": re.compile(r"item-[0-9a-f]{16}(-([2-9]|[1-9][0-9]))?"), "plan_hash": re.compile(r"[0-9a-f]{64}"),
                  "plan_size": re.compile(r"small|medium|large"), "session": re.compile(r"[A-Za-z0-9_-]{1,64}")}
 WORK_WAIT = 60.0
 REPORT_CAP = 4096
@@ -850,7 +851,9 @@ class WorkRuns:
 
     def __init__(self, sources, root, state, boot, *, code=WORK_CODE, launch=None, available=None,
                  clock=time.monotonic, wait=WORK_WAIT, poll=0.05, redact=None, now=_utcnow,
-                 detail_age=DETAIL_AGE):
+                 detail_age=DETAIL_AGE, usage=None):
+        # AC2WIRE2: the queue's own (status file, ledger file); a child without them never has quota
+        self._usage = () if usage is None else ("--usage-status", str(usage[0]), "--usage-ledger", str(usage[1]))
         self._redact, self._now, self._detail_age = redact, now, detail_age
         self._sources, self._code, self._launch, self._available = sources, code, launch, available
         self._clock, self._wait, self._poll, self._boot = clock, wait, poll, boot
@@ -929,7 +932,7 @@ class WorkRuns:
             report = self._reports / f"{job_id}.json"
             # the folder correct() writes to and the file detail() reads; work_proc refuses any other pair
             proc = self._spawn("run", report, ("--run", run_id, "--job", job_id, "--inbox", str(self._reports),
-                                               "--snapshot", str(snapshot_path(self._reports, job_id))))
+                                               "--snapshot", str(snapshot_path(self._reports, job_id)), *self._usage))
             if type(proc) is Refused:
                 self._sources.end(job_id, False)
                 return proc

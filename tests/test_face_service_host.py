@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import socket
+import sys
 import tempfile
 import threading
 import unittest
@@ -17,7 +18,7 @@ from unittest import mock
 from jarvis import (brain_choice, brain_menu, brain_port, brain_standby, day_summary, job_day, job_sources, phone_card_source, run_registry,
                     talk_card, talk_card_source, talk_card_store, talk_redact, talk_tg_wire, talk_tts, tts_engine, work_intake)
 from jarvis.core import AgentCore
-from jarvis.face import dictation, local_service, port, service_config, service_host, wire
+from jarvis.face import dictation, keystore, local_pair, local_service, net_server, port, service_config, service_host, wire
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.n6_usage import Reading
 from jarvis.registry import ToolRegistry
@@ -25,6 +26,7 @@ from jarvis.work_ledger import RunState
 from tests import test_jarvis_ctl as ctl
 from tests.adversarial import each, narrow_stdout
 from tests.test_brain_menu import ROWS, catalog_file
+from tests.test_face_net_server import FakeConn, TAIL, req
 from tests.test_job_sources import deny_list
 from tests.test_work_clarify_dialog import REST
 from tests.test_work_plan import example
@@ -797,6 +799,8 @@ class PickRaceTest(unittest.TestCase):
         brain_choice.save(root, *picks[0])
         pick, seen, stop = service_host._Pick(root), [], threading.Event()
         start = threading.Barrier(3)
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+        sys.setswitchinterval(1e-4)  # threads change places often: the two busy readers do not starve the writer
 
         def writer():
             start.wait()
@@ -1697,8 +1701,10 @@ class IntakeLaunch:
     def __call__(self, argv):
         args = dict(zip(argv[4::2], argv[5::2]))
         self.calls.append(args)
-        if args["--mode"] == "intake":
+        if args["--mode"] in ("intake", "show"):
             facts = {"end": "awaiting_approval", "run": "item-" + args["--item"], "plan_hash": HASH, "plan_size": "small"}
+        elif args["--mode"] == "reject":
+            facts = {"end": "rejected", "run": args["--run"], "plan_hash": args["--plan-hash"]}
         else:
             facts = {"end": "building", "run": args["--run"], "plan_hash": args["--plan-hash"], "session": "s1"}
         facts = self.change(args["--mode"], facts)
@@ -1709,14 +1715,17 @@ class IntakeLaunch:
 
 
 class WorkLaunch:
-    """The runner's launch: every work child stays alive until it is closed."""
+    """The runner's launch: a run's child stays alive until it is closed, the sweep at start is over at once and says so."""
 
     def __init__(self):
         self.calls, self.children = [], []
 
     def __call__(self, argv, *_a, **_k):
         self.calls.append(argv)
-        self.children.append(OwnedChild(live=True))
+        sweep = argv[argv.index("--mode") + 1] == "recover"  # WorkRuns.recover() waits for this child inside host.start()
+        if sweep:
+            Path(argv[argv.index("--report") + 1]).write_text(json.dumps({"end": "done", "runs": []}), encoding="utf-8")
+        self.children.append(OwnedChild(live=not sweep))
         return self.children[-1]
 
 
@@ -1922,7 +1931,34 @@ class WorkStartsTest(StartCase):
         self.assertIsNone(starts.tap(card, "reject"))
         self.assertTrue(until(lambda: self.rows[-1]["state"] != "PENDING"))
         self.assertTrue(until(lambda: getattr(starts.tap(card, "approve"), "reason", "") == "unknown card"))
-        self.assertEqual((len(self.intake.calls), self.runs.started, starts.waiting()), (1, [], ()))
+        self.assertTrue(until(lambda: len(self.intake.calls) == 2))
+        self.assertEqual([(c["--mode"], c.get("--run"), c.get("--plan-hash")) for c in self.intake.calls],
+                         [("intake", None, None), ("reject", RUN, HASH)])  # the No is recorded, nothing is approved
+        self.assertEqual((len(self.intake.calls), self.runs.started, starts.waiting()), (2, [], ()))
+
+    def test_neg_a_row_with_an_open_card_is_busy_until_the_card_ends(self):
+        put = self.folder / "work_briefs" / f"{'f' * 16}.json"
+        put.write_text("{}", encoding="utf-8")
+        starts = self.make()
+        self.card(starts)
+        self.refused(starts.start(ITEM, "Tarif"), "busy")
+        self.assertEqual((len(self.intake.calls), len(self.rows)), (1, 1))
+        self.assertIsNone(starts.start("f" * 16, "Başka"))  # another row is free
+        self.assertTrue(until(lambda: len(self.rows) == 2))
+        starts._wall = lambda: START_NOW + service_host.CARD_TTL_S + 1
+        self.assertIsNone(starts.start(ITEM, "Tarif"))
+
+    def test_neg_a_row_whose_no_is_being_recorded_is_busy(self):
+        starts = self.make()
+        card = self.card(starts)
+        self.intake.live = True  # the child that records the no runs until it is closed
+        self.assertIsNone(starts.tap(card, "reject"))
+        self.assertTrue(until(lambda: len(self.intake.children) == 2))
+        self.refused(starts.start(ITEM, "Tarif"), "busy")
+        self.intake.live = False
+        self.intake.children[-1].close()
+        self.assertTrue(until(lambda: not starts._tapping))
+        self.assertIsNone(starts.start(ITEM, "Tarif"))
 
 
 class WorkStartsEndsTest(StartCase):
@@ -1985,6 +2021,28 @@ class WorkStartsEndsTest(StartCase):
                 self.assertEqual((self.runs.started, starts.waiting()), ([], ()))
                 starts.close()
 
+    def test_neg_a_no_the_ledger_did_not_record_is_said(self):
+        for change, words in (({"run": "item-" + "0" * 16}, "sonuç okunamadı"), ({"plan_hash": "6" * 64}, "sonuç okunamadı"),
+                              ({"end": "failed"}, service_host._WHY.get("failed", "failed")), (None, "sonuç okunamadı")):
+            with self.subTest(change=change):
+                self.said.clear()
+                starts = self.make(intake=IntakeLaunch(
+                    lambda mode, facts, c=change: facts if mode == "intake" else c and {**facts, **c}))
+                self.assertIsNone(starts.tap(self.card(starts), "reject"))
+                self.told(starts, f"“Tarif defteri” reddi kaydedilemedi: {words}.")
+                starts.close()
+
+    def test_neg_a_card_shown_again_for_another_row_is_refused(self):
+        for run in ("item-" + "0" * 16, RUN + "2"):
+            with self.subTest(run=run):
+                self.said.clear()
+                starts = self.make(intake=IntakeLaunch(
+                    lambda mode, facts, r=run: {"end": "already_taken"} if mode == "intake" else {**facts, "run": r}))
+                self.assertIsNone(starts.start(ITEM, "Tarif"))
+                self.told(starts, "“Tarif” başlatılamadı: sonuç okunamadı.")
+                self.assertEqual(([c["--mode"] for c in self.intake.calls], self.rows), (["intake", "show"], []))
+                starts.close()
+
     def test_a_text_the_redactor_flags_or_breaks_on_is_secret(self):
         def broken(_text):
             raise ValueError("no")
@@ -2040,7 +2098,8 @@ class WorkStartsEndsTest(StartCase):
 class StartHostTest(unittest.TestCase):
     """The whole way on service_host.build, tapped at the Predator's own window (port.LOCAL_DEVICE)."""
 
-    def boot(self, root=None, intake=None, default_cards=False, broken_store=False):
+    def boot(self, root=None, intake=None, default_cards=False, broken_store=False, own=None):
+        """own: a dict that keeps the key and the server of this PC's own window (AC2WIRE2); nothing binds then."""
         if root is None:
             tmp = tempfile.TemporaryDirectory()
             self.addCleanup(tmp.cleanup)
@@ -2068,10 +2127,24 @@ class StartHostTest(unittest.TestCase):
                  **start_parts(self.intake, self.work)}
         if default_cards:
             del parts["cards"]  # AC2WIRE1RL: the production default, over this temporary root
+        if own is not None:
+            store.save = lambda key: own.update(key=key)
+            store.load = lambda *_a: keystore.DeviceKey(own["key"]) if "key" in own else port.Refusal("missing")
+
+            def serve(service, registry, bind, port_number, interfaces, sink, local_device=None, **options):
+                own.update(local=local_device, server=net_server.Server(
+                    service, registry, bind, port_number, interfaces, sink, local_device, view_wait=0, poll=0,
+                    clock=lambda: START_NOW, monotonic=lambda: 0.0, sleep=lambda _s: None, log=lambda _l: None,
+                    outbox=options.get("outbox")))
+                ready = threading.Event()
+                ready.set()
+                return NS(listening=ready, stop=lambda *_a: "stopped")
+            parts["serve"] = serve
         self.host = service_host.build(root, service_config.ServiceConfig(port=free), parts)
-        self.assertIsNone(self.host.start())
+        self.said = []
+        self.assertIsNone(self.host.start(self.said.append))
         self.addCleanup(self.host.stop, 5.0)
-        self.root = root
+        self.root, self.own = root, own
         return self.host._service
 
     def view(self):
@@ -2141,6 +2214,153 @@ class StartHostTest(unittest.TestCase):
         refused(card)  # answered with no: it cannot be turned into a yes
         starts._pump()
         self.assertEqual((self.work.calls, starts.waiting()), ([], ()))
+
+    # -- AC2WIRE2 point 5: the shipped window talks to the service over 127.0.0.1 -----------------------------------
+
+    def ask(self, key, peer, name, **fields):
+        """One /command of a window -> (HTTP status, refusal or None)."""
+        conn = FakeConn(req("POST", "/command", wire.encode_command(port.Command(name, **fields)), key))
+        self.own["server"].handle_connection(conn, peer)
+        head, _, body = conn.sent.partition(b"\r\n\r\n")
+        status = int(head.split(b" ")[1])
+        return status, wire.decode_command_response(body)[0] if status == 200 else None
+
+    def stays_refused(self, key, peer, want):
+        """A start and a tap of this window change nothing."""
+        item_id = self.item()
+        put_brief(self.root, item_id)
+        self.assertEqual(self.ask(key, peer, "remaining_start", item_id=item_id), want)
+        self.assertEqual((self.intake.calls, self.view().open_cards), ([], frozenset()))
+        card = self.open_card()
+        for choice in port.CHOICES:
+            self.assertEqual(self.ask(key, peer, "card_tap", card_id=card, choice=choice), want)
+        self.host._starts._pump()
+        self.assertEqual((self.view().open_cards, len(self.intake.calls), self.work.calls), (frozenset({card}), 1, []))
+
+    def test_neg_loopback_with_another_id_is_refused(self):
+        known_usage(self)
+        self.boot(own={})
+        registry = self.host._registry
+        for name in ("phone", local_pair.LOCAL_NAME):  # the name of the own window gives nothing: only its id counts
+            with self.subTest(name=name):
+                other = registry.pair(registry.issue_code(START_NOW), name, START_NOW)
+                self.assertNotEqual(other.device.id, self.own["local"])
+                item_id = self.item()
+                put_brief(self.root, item_id)
+                want = (200, port.Refusal("local_only"))
+                self.assertEqual(self.ask(other.key, net_server.LOOPBACK, "remaining_start", item_id=item_id), want)
+                self.assertEqual(self.intake.calls, [])
+        self.stays_refused(other.key, net_server.LOOPBACK, (200, port.Refusal("local_only")))
+
+    def test_neg_another_device_is_never_taken_for_this_pc_when_its_list_grows(self):
+        known_usage(self)
+        self.boot(own={})
+        registry = self.host._registry
+        other = registry.pair(registry.issue_code(START_NOW), "phone", START_NOW)
+        grown = net_server.REMOTE_COMMANDS | net_server._OWN_COMMANDS  # the first refusal is gone: the origin still counts
+        with mock.patch.object(net_server, "REMOTE_COMMANDS", grown):
+            for peer in (TAIL, net_server.LOOPBACK):
+                with self.subTest(peer=peer):
+                    self.stays_refused(other.key, peer, (200, port.Refusal("local_only")))
+                self.assertNotIsInstance(self.press("card_tap", card_id=next(iter(self.view().open_cards)), choice="reject"),
+                                         port.Refusal)
+                self.assertTrue(until(lambda: len(self.intake.calls) == 2 and not self.host._starts._tapping))  # the no is recorded
+                self.intake.calls.clear()
+
+    def test_neg_the_pair_id_from_another_address_is_refused(self):
+        known_usage(self)
+        self.boot(own={})
+        self.stays_refused(self.own["key"], TAIL, (401, None))
+
+    def test_neg_a_service_that_knows_no_own_window_takes_no_start_from_its_id(self):
+        known_usage(self)
+        self.boot(own={})
+        server = self.own["server"]
+        self.own["server"] = net_server.Server(self.host._service, self.host._registry, net_server.LOOPBACK, 0, (),
+                                               self.host._service.sink, None, view_wait=0, poll=0,
+                                               clock=lambda: START_NOW, monotonic=lambda: 0.0, sleep=lambda _s: None,
+                                               log=lambda _l: None)
+        self.assertIsNot(self.own["server"], server)
+        self.stays_refused(self.own["key"], net_server.LOOPBACK, (200, port.Refusal("local_only")))
+
+    def test_the_pcs_own_window_starts_and_taps(self):
+        known_usage(self)
+        self.boot(own={})
+        item_id, key = self.item(), self.own["key"]
+        put_brief(self.root, item_id)
+        self.assertEqual(self.ask(key, net_server.LOOPBACK, "remaining_start", item_id=item_id), (200, None))
+        self.assertTrue(until(lambda: self.view().open_cards), [r.text for r in self.view().rows])
+        card = next(iter(self.view().open_cards))
+        self.assertEqual(self.ask(key, net_server.LOOPBACK, "card_tap", card_id=card, choice="approve"), (200, None))
+        self.assertTrue(until(lambda: self.work.calls), [r.text for r in self.view().rows])
+        self.assertIn(f"item-{item_id}", self.work.calls[0])
+
+    def test_race_two_windows_of_this_pc_answer_one_card_once(self):  # CK10
+        known_usage(self)
+        self.boot(own={})
+        card, key, got, gate = self.open_card(), self.own["key"], [], threading.Barrier(8)
+
+        def tap(over_http):
+            gate.wait(10)
+            if over_http:
+                got.append(self.ask(key, net_server.LOOPBACK, "card_tap", card_id=card, choice="approve")[1] is None)
+            else:
+                got.append(not isinstance(self.press("card_tap", card_id=card, choice="approve"), port.Refusal))
+        threads = [threading.Thread(target=tap, args=(n % 2 == 0,)) for n in range(8)]
+        for step in (threading.Thread.start, threading.Thread.join):
+            for thread in threads:
+                step(thread)
+        self.assertTrue(until(lambda: self.work.calls), [r.text for r in self.view().rows])
+        self.host._starts._pump()
+        self.assertEqual((len(got), got.count(True), len(self.work.calls)), (8, 1, 1))
+        self.assertEqual([c["--mode"] for c in self.intake.calls], ["intake", "approve"])
+
+    # -- AC2WIRE2 point 3 on the built host, with the real intake code and the real ledger --------------------------
+
+    def real_ledger(self):
+        db = self.root.joinpath(*job_sources.WORK_DB)
+        db.parent.mkdir(parents=True, exist_ok=True)
+        memory = SQLiteMemoryStore(db)
+        target = str(self.root / "tarif")
+        self.plan = json.dumps({**example(), **covering("unit", "contract-1"), "project_root": target, "connector_classes": [],
+                                "operation_classes": [], "expires_at": START_NOW + 7 * 86_400})
+        put_brief(self.root, self.item(), json.dumps(
+            {"goal": "tarif saklamak", "users": "ben", "platform": "Windows", "target_location": target, **REST}))
+        return memory, AgentCore(ToolRegistry(), memory), f"item-{self.item()}"
+
+    def test_a_waiting_card_comes_back_after_a_restart(self):
+        self.boot(intake=self.real_intake)
+        memory, core, run = self.real_ledger()
+        first = self.open_card()
+
+        def plans():
+            return [p["plan_hash"] for e in memory.work_events(run) if "plan" in (p := json.loads(e.payload_json))]
+        (plan_hash,) = plans()
+        self.assertEqual(self.host.stop(5.0), "stopped")
+        core.recover_project_runs("b" * 16, now=datetime.fromtimestamp(START_NOW, timezone.utc))  # what the next work child does first after a restart
+        self.plan = "a second plan would be refused"
+        self.boot(self.root, intake=self.real_intake)
+        self.assertNotIn("work_run kurtarma: atlandi", self.said)  # the sweep's child ended; its time limit was not used up
+        self.assertEqual(self.view().open_cards, frozenset())
+        card = self.open_card()
+        self.assertNotEqual(card, first)
+        self.assertEqual(plans(), [plan_hash])
+        self.assertIsNone(memory.latest_work_run(run + "-2"))
+        self.assertNotIsInstance(self.press("card_tap", card_id=card, choice="approve"), port.Refusal)
+        self.assertTrue(until(lambda: memory.latest_work_run(run).state is RunState.BUILDING), [r.text for r in self.view().rows])
+
+    def test_a_rejected_row_can_start_anew(self):
+        self.boot(intake=self.real_intake)
+        memory, _core, run = self.real_ledger()
+        self.assertNotIsInstance(self.press("card_tap", card_id=self.open_card(), choice="reject"), port.Refusal)
+        self.assertTrue(until(lambda: memory.latest_work_run(run).state is RunState.CANCELLED), [r.text for r in self.view().rows])
+        self.assertTrue(until(lambda: not self.view().open_cards and not self.host._starts._tapping))
+        card = self.open_card()
+        self.assertEqual(memory.latest_work_run(run).state, RunState.CANCELLED)  # the old No stays
+        self.assertEqual(memory.latest_work_run(run + "-2").state, RunState.AWAITING_APPROVAL)
+        self.assertNotIsInstance(self.press("card_tap", card_id=card, choice="approve"), port.Refusal)
+        self.assertTrue(until(lambda: memory.latest_work_run(run + "-2").state is RunState.BUILDING),
+                        [r.text for r in self.view().rows])
 
     def test_unknown_card_tap_is_refused(self):
         self.boot()

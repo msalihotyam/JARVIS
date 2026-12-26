@@ -696,6 +696,20 @@ class IntakeReportTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(self.read(value), value)
 
+    def test_a_rejected_run_and_a_later_try_of_a_row_are_read(self):
+        for run in (self.RUN, self.RUN + "-2", self.RUN + "-99"):
+            for value in (self.waiting(run=run), self.building(run=run),
+                          {"end": "rejected", "run": run, "plan_hash": self.HASH}):
+                with self.subTest(value=value):
+                    self.assertEqual(self.read(value), value)
+
+    def test_neg_a_run_of_another_form_is_refused(self):
+        for tail in ("-1", "-0", "-02", "-100", "-", "-2-2", "-2 ", "-2\n", "/2", "-x"):
+            with self.subTest(tail=tail):
+                self.assertIsNone(self.read(self.waiting(run=self.RUN + tail)))
+        self.assertIsNone(self.read({"end": "rejected", "run": self.RUN}))
+        self.assertIsNone(self.read({"end": "rejected", "plan_hash": self.HASH}))
+
     def test_a_missing_or_broken_file_is_none(self):
         self.assertIsNone(src.read_intake_report(pathlib.Path("no-such-dir") / "none.json"))
         for path in (None, 3, "", "a\0b"):
@@ -762,6 +776,22 @@ class WorkDetailTest(Base):
         self.addCleanup(join_watchers)  # runs after close_all: an ended run writes its journal row
         self.addCleanup(runs.close_all)
         return runs
+
+    def test_a_run_gets_the_two_usage_paths_of_the_service_and_none_without_them(self):
+        for usage, want in (((self.dir / "status.json", self.dir / "usage.jsonl"),
+                             ["--usage-status", str(self.dir / "status.json"),
+                              "--usage-ledger", str(self.dir / "usage.jsonl")]), (None, [])):
+            seen = []
+
+            def launch(argv):
+                seen.append(list(argv))
+                self.children.append(Child())
+                return self.children[-1]
+            runs = self.make(launch=launch, usage=usage)
+            self.assertIsInstance(runs.start("item-" + "1" * 16), str)
+            at = [n for n, part in enumerate(seen[0]) if str(part).startswith("--usage")]
+            self.assertEqual([part for n in at for part in seen[0][n:n + 2]], want)
+            runs.close_all()
 
     def test_live_count_is_the_number_of_owned_runs(self):
         self.assertEqual(self.runs.live_count(), 0)

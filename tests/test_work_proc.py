@@ -25,7 +25,7 @@ from jarvis.job_status import SECRET_LINE
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
 from jarvis.talk_redact import redact as real_redact
-from jarvis.work_ledger import EventKind, RunSize, RunState, StepState, WorkEvent, WorkStep, step_key
+from jarvis.work_ledger import EventKind, RunSize, RunState, StepState, WorkEvent, WorkStep, event_payload_json, step_key
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
 from tests import (test_face_host_feed as tfhf, test_face_service_host as tfsh, test_work_driver as twd,
                    test_work_preview as twp)
@@ -376,6 +376,197 @@ class PartsFlagsTest(Tmp):
         self.assertEqual(got["redact"](text), real_redact(text))
         got = work_proc._production(self.argv(mode="recover"))
         self.assertEqual((got["inbox"], got["snapshot"]), (None, None))
+
+
+def write_usage(root, now, pct=10):
+    """The two usage files as the conveyor writes them, fresh and known -> their paths."""
+    def iso(at):
+        return datetime.fromtimestamp(at, timezone.utc).isoformat()
+    status, ledger = root / "status.json", root / "slices.jsonl"
+    status.write_text(json.dumps({"updated_at": iso(now), "usage_pct": pct, "usage_stale": False,
+                                  "pace": {"window_start": iso(now - 86_400)}}), encoding="utf-8")
+    ledger.write_text(json.dumps({"end": iso(now - 60).replace("+00:00", "Z"), "seven_day": {"start": 1, "end": pct}}) + "\n",
+                      encoding="utf-8")
+    return status, ledger
+
+
+class RunGrantTest(Tmp):
+    """AC2WIRE2 point 2: the grant of a run is what the operator approved for it, and nothing else."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = Path(os.path.realpath(self.root)) / "tarif"
+        self.root.mkdir()
+        self.db = self.root.parent / "ledger" / "work.db"
+        self.db.parent.mkdir()
+        self.memory = SQLiteMemoryStore(self.db)
+        self.core = AgentCore(ToolRegistry(), self.memory)
+
+    def plan(self, **changes):
+        values = dict(goal="repair source", project_root=str(self.root),
+                      slices=(PlanSlice("s1", "repair a", ("src/a.py",), ("c1",)),),
+                      targets=("src/a.py",), connector_classes=(), operation_classes=(),
+                      checks=(PlanCheck("c1", ("python", "-m", "unittest", "tests.test_a"), 60, 4096, ()),),
+                      budgets=PlanBudget(10, 5, 3, 7200, 50), child_count=1, expires_at=4102444800, new_dependencies=())
+        return Plan(**{**values, **changes})
+
+    def build(self, run_id="r", approve=True, expires=timedelta(days=7), **changes):
+        """A run up to its approval; approve=False leaves it at its card."""
+        plan = self.plan(**changes)
+        self.core.create_project_run(run_id, plan, project_root=plan.project_root, jarvis_repo=False, size=RunSize.LARGE,
+                                     boot_id=BOOT, at=NOW)
+        self.core.advance_project_run(run_id, RunState.AWAITING_APPROVAL, boot_id=BOOT, at=NOW)
+        if approve:
+            self.core.approve_project_plan(run_id, plan.plan_hash, approver="operator", boot_id=BOOT, at=NOW,
+                                           expires_at=NOW + expires)
+        return plan
+
+    def record(self, payload, run_id="r"):
+        """One more event in the ledger, as a damaged or foreign writer would leave it."""
+        seq = max(e.seq for e in self.memory.work_events(run_id)) + 1
+        self.memory.append_work_event(WorkEvent(run_id, seq, EventKind.RUN_STATE, NOW, payload_json=event_payload_json(payload)))
+
+    def newest(self, key):
+        return next(p for e in reversed(self.memory.work_events("r")) if key in (p := json.loads(e.payload_json)))
+
+    def grant(self, run_id="r", now=NOW, db=None):
+        return work_proc.run_grant(db or self.db, run_id, now)
+
+    def test_neg_a_run_without_approval_gets_an_empty_grant(self):
+        self.build(approve=False)
+        self.assertEqual(self.grant(), ())
+        # BUILDING with no approval in its record: only a damaged ledger holds that
+        with mock.patch.object(AgentCore, "_approval_gate", return_value=None):
+            self.core.advance_project_run("r", RunState.BUILDING, boot_id=BOOT, at=NOW)
+        self.assertEqual((run_state(self.db), self.grant()), (RunState.BUILDING, ()))
+
+    def test_neg_another_plan_hash_gets_an_empty_grant(self):
+        self.build()
+        other, bound, given = self.plan(goal="another goal"), self.newest("plan"), self.newest("approval")["approval"]
+        for name, payload in {
+                "a plan bound after the approval": {**bound, "plan": other.to_dict(), "plan_hash": other.plan_hash},
+                "a stored plan under the approved hash": {**bound, "plan": other.to_dict()},
+                "an approval of another hash": {"approval": {**given, "plan_hash": other.plan_hash}}}.items():
+            with self.subTest(name):
+                self.record(payload)
+                self.assertEqual(self.grant(), ())
+                # the grant compares the hashes itself: a gate that let it through would give nothing either
+                with mock.patch.object(AgentCore, "project_approval_refusal", return_value=None):
+                    self.assertEqual(self.grant(), ())
+                self.record(bound)
+                self.record({"approval": given})
+                self.assertEqual(self.grant(), ("src/a.py",))
+
+    def test_neg_an_expired_approval_gets_an_empty_grant(self):
+        self.build(expires=timedelta(hours=1))
+        self.assertEqual(self.grant(now=NOW + timedelta(minutes=59)), ("src/a.py",))
+        for now in (NOW + timedelta(hours=1), NOW + timedelta(days=30), NOW - timedelta(days=1), NOW.replace(tzinfo=None),
+                    None, True, "2026-10-01"):
+            with self.subTest(now):
+                self.assertEqual(self.grant(now=now), ())
+
+    def test_neg_a_run_that_is_not_building_gets_an_empty_grant(self):
+        for n, state in enumerate((RunState.PAUSED, RunState.INTERRUPTED, RunState.NEEDS_INPUT, RunState.FAILED,
+                                   RunState.CANCELLED)):
+            with self.subTest(state):
+                self.build(f"r{n}")
+                self.core.advance_project_run(f"r{n}", state, boot_id=BOOT, at=NOW)
+                self.assertIsNone(self.core.project_approval_refusal(f"r{n}", at=NOW))  # only the state says no
+                self.assertEqual(self.grant(f"r{n}"), ())
+        self.assertEqual(self.grant("r-unknown"), ())
+
+    def test_neg_the_grant_never_names_a_second_folder(self):
+        self.build()
+        got = self.grant()
+        self.assertFalse([t for t in got if Path(t).is_absolute() or ".." in Path(t).parts])
+        (self.root.parent / "ikinci").mkdir()
+        bound, given = self.newest("plan"), self.newest("approval")["approval"]
+        cases = [(str(self.root), targets) for targets in (("../other/a.py",), ("C:/Users/a.py",), ("src/a.py", "../b.py"))]
+        cases += [(root, ("src/a.py",)) for root in (str(self.root) + "\\..\\ikinci", str(self.root / "yok" / "yok"), "tarif",
+                                                     "\\\\server\\share\\tarif", str(self.root).replace("\\", "/"), 7, None)]
+        for root, targets in cases:  # a record that no public door of core writes, with a matching approval
+            plan = self.plan(targets=targets, slices=(PlanSlice("s1", "repair a", targets, ("c1",)),),
+                             project_root=root if type(root) is str else str(self.root))
+            with self.subTest(root=root, targets=targets):
+                self.record({**bound, "plan": plan.to_dict(), "plan_hash": plan.plan_hash, "project_root": root})
+                self.record({"approval": {**given, "plan_hash": plan.plan_hash}})
+                self.assertEqual(self.grant(), ())
+                with mock.patch.object(AgentCore, "project_approval_refusal", return_value=None):  # its own check too
+                    self.assertEqual(self.grant(), ())
+        self.record(bound)
+        self.record({"approval": given})
+        self.assertEqual(self.grant(), ("src/a.py",))
+
+    def test_neg_a_read_back_grants_nothing(self):  # core takes one for a small run; it is not the operator's tap
+        self.build(approve=False)
+        plan = self.newest("plan")
+        self.record({**plan, "brief_hash": "b" * 64})
+        self.record({"approval": {"run_id": "r", "plan_hash": plan["plan_hash"], "approver": "readback",
+                                  "brief_hash": "b" * 64, "approved_at": int(NOW.timestamp()),
+                                  "expires_at": int(NOW.timestamp()) + 3600}})
+        with mock.patch.object(AgentCore, "_approval_gate", return_value=None):
+            self.core.advance_project_run("r", RunState.BUILDING, boot_id=BOOT, at=NOW)
+            self.assertEqual(self.grant(), ())
+
+    def test_neg_an_unreadable_record_gets_an_empty_grant(self):
+        self.build()
+        missing = self.root.parent / "none.db"
+        self.assertEqual(self.grant(db=missing), ())
+        self.assertFalse(missing.exists())  # a look must not make a ledger
+        broken = self.root.parent / "broken.db"
+        broken.write_bytes(b"not a database" * 99)
+        for db in (broken, self.root, "", 7):
+            with self.subTest(db):
+                self.assertEqual(work_proc.run_grant(db, "r", NOW), ())
+        for run_id in (None, 7, "", ["r"], "r\0"):
+            with self.subTest(run_id):
+                self.assertEqual(self.grant(run_id), ())
+        self.record({"plan": ["not a plan"], "plan_hash": "x"})
+        self.assertEqual(self.grant(), ())
+
+    def test_the_approved_target_is_granted(self):
+        self.build()
+        self.build("other", targets=("lib/b.py",), slices=(PlanSlice("s1", "b", ("lib/b.py",), ("c1",)),))
+        self.assertEqual((self.grant(), self.grant("other")), (("src/a.py",), ("lib/b.py",)))
+        with mock.patch("jarvis.work_provider.project_drive", return_value="made") as drive, \
+                mock.patch.object(work_proc, "datetime", NS(now=lambda _tz: NOW)):
+            self.assertEqual(work_proc._production(self.argv())["drive"]("r", "s1"), "made")
+        self.assertEqual(drive.call_args.kwargs["granted_targets"], ("src/a.py",))
+        self.assertEqual(drive.call_args.kwargs["deps"]("r", "s1"), {})  # no delivery, push or message part
+
+    def test_neg_unknown_usage_is_not_available(self):
+        self.build()
+        now = NOW.timestamp()
+        status, ledger = write_usage(self.root.parent, now)
+        self.assertIs(work_proc.quota_known(status, ledger, now), True)
+        self.assertEqual(work_proc.run_usage(self.db, "r").sessions, 0)
+        for name, args in {"no files": (None, None, now), "one file": (status, None, now), "old": (status, ledger, now + 9e6),
+                           "no clock": (status, ledger, None), "missing": (status, ledger.with_name("x"), now)}.items():
+            with self.subTest(name):
+                self.assertIs(work_proc.quota_known(*args), False)
+        with mock.patch("jarvis.work_usage.read_usage", side_effect=RuntimeError("x")) as read:
+            self.assertIs(work_proc.quota_known(status, ledger, now), False)
+        read.assert_called_once()
+        write_usage(self.root.parent, now, pct=99)
+        self.assertIs(work_proc.quota_known(status, ledger, now), False)
+        broken = self.root.parent / "broken.db"
+        broken.write_bytes(b"not a database" * 99)
+        self.assertIsNone(work_proc.run_usage(broken, "r"))
+        for extra, pct, want in (([], 10, False), (["--usage-status", str(status), "--usage-ledger", str(ledger)], 10, True),
+                                 (["--usage-status", str(status), "--usage-ledger", str(ledger)], 99, False)):
+            write_usage(self.root.parent, now, pct)
+            with self.subTest(extra=len(extra), pct=pct), mock.patch("jarvis.work_provider.project_drive") as drive, \
+                    mock.patch.object(work_proc, "time", NS(time=lambda: now)):
+                work_proc._production(self.argv() + extra)["drive"]("r", "s1")
+                asked = drive.call_args.kwargs
+                self.assertIs(asked["quota_available"](), want)
+                self.assertEqual(asked["usage"]("r") is not None, want)
+
+    def test_usage_counts_each_started_attempt(self):
+        self.build()
+        steps = [NS(attempt=1, state=StepState.PENDING), NS(attempt=1, state=StepState.ACCEPTED), NS(attempt=3, state=StepState.PENDING)]
+        with mock.patch.object(SQLiteMemoryStore, "work_steps", return_value=steps):
+            self.assertEqual(work_proc.run_usage(self.db, "r").sessions, 3)
 
 
 class FinishStepTest(Tmp):

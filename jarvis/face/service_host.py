@@ -158,13 +158,19 @@ def _no_blob(*_args, **_kwargs):
     return net_server.port.Refusal("not_available")  # this slice stores no blob
 
 
+def _usage_paths(root):
+    """The two files the usage of a run is read from (status, ledger): one place for the queue's gate and for a run's child."""
+    root = Path(root)
+    return root / "build" / "conveyor" / "status.json", root / "build" / "ledger" / "slices.jsonl"
+
+
 def _work_runs(jobs, root, state, boot):
     """AC3WIRE1: the WorkRuns with the real redactor; without one it shows no detail (no_redactor)."""
     try:
         redact = talk_tg_wire.speech_redactor()
     except Exception:  # noqa: BLE001
         redact = None
-    return job_sources.WorkRuns(jobs, root, state, boot, redact=redact)
+    return job_sources.WorkRuns(jobs, root, state, boot, redact=redact, usage=_usage_paths(root))
 
 
 _random_bytes = secrets.SystemRandom().randbytes  # from the operating system
@@ -179,7 +185,7 @@ _HOLD = {"usage_unknown": "kota okuması yok ya da eski", "usage_error": "kota o
          "slots_full": "üç iş zaten sürüyor", "live_unknown": "süren iş sayısı bilinmiyor", "closed": "servis kapanıyor"}
 _WHY = {"no_model": "plan modeli bağlı değil", "already_taken": "bu iş daha önce alınmış", "bad_brief": "proje özeti geçersiz",
         "no_target": "hedef proje yok", "plan_failed": "plan çıkarılamadı", "timeout": "plan zamanında bitmedi",
-        "spawn_failed": "işlem başlatılamadı", "no_report": "sonuç okunamadı", "queue_full": "sıra dolu", "not_shown": "plan kartı gösterilemedi"}
+        "unknown_run": "iş bulunamadı", "spawn_failed": "işlem başlatılamadı", "no_report": "sonuç okunamadı", "queue_full": "sıra dolu", "not_shown": "plan kartı gösterilemedi"}
 
 
 def one_queue(runs, gate, memory):
@@ -217,6 +223,7 @@ class WorkStarts:
         self._lock, self._shown_lock, self._halt = threading.Lock(), threading.Lock(), threading.Event()
         self._closed, self._busy, self._tapping, self._open, self._seq = False, set(), set(), set(), 0
         self._procs, self._threads, self._titles, self._since, self._shown = [], [], {}, {}, ()
+        self._asked = {}  # card id -> (run, plan hash, wall time its card ends): what a rejection is recorded for
         self._ok_since, self._held = None, False  # only _memory uses them, under the queue's lock
         self._ui = None  # (say, show_card, changed) of the service
         store, card_api, check_tap = cards
@@ -246,7 +253,7 @@ class WorkStarts:
         with self._lock:
             if self._closed:
                 return job_sources.Refused("closed")
-            if item_id in self._busy:
+            if item_id in self._busy or self._still_asked(f"item-{item_id}"):
                 return job_sources.Refused("busy")
             if len(self._busy) >= MAX_INTAKES:
                 return job_sources.Refused("full")
@@ -344,10 +351,14 @@ class WorkStarts:
         try:
             got = self._child("intake", "--item", item_id, "--brief", brief)
             why = got["end"] if type(got) is dict else got
+            if why == "already_taken":  # its run may wait for its card since before a restart: the same card again, no new plan
+                got = self._child("show", "--item", item_id, "--brief", brief)
+                why = got["end"] if type(got) is dict else got
             if why == "awaiting_approval":
                 why = "no_report"
-                if got["run"] == run:
-                    made = self._flow.create("plan", f"{self._titles[run]}\nİş boyu: {_SIZE[got['plan_size']]}", run, got["plan_hash"])
+                if got["run"] == run or got["run"].startswith(run + "-"):  # a run of this row, never another's
+                    title = self._titles[got["run"]] = self._titles[run]
+                    made = self._flow.create("plan", f"{title}\nİş boyu: {_SIZE[got['plan_size']]}", got["run"], got["plan_hash"])
                     if made.verdict == "created":
                         return
                     why = "not_shown"
@@ -361,9 +372,13 @@ class WorkStarts:
             got = self._flow.tap({"card_id": card_id, "choice": choice, "source": "pc", "sequence": seq})
             if got.verdict == "refused":
                 self._tell(0, f"Kart işlenemedi: {got.reason}.")
+            elif got.verdict == "rejected":
+                self._reject(*self._asked[card_id][:2])
         finally:
             with self._lock:
                 self._tapping.discard(card_id)
+                if card_id not in self._open:
+                    self._asked.pop(card_id, None)
 
     def _show(self, row):
         """CardFlow's write_row: True only when the service shows the row. The phone needs "secret" (and "reply_to", which the
@@ -373,13 +388,31 @@ class WorkStarts:
         except Exception:  # noqa: BLE001
             secret = True
         pending = row["state"] == "PENDING"
+        head = row["text"].split("\n", 2)  # "plan <run>", the plan hash, then the text (card_flow writes it so)
         with self._lock:
+            if pending:
+                self._asked[row["card_id"]] = (head[0].partition(" ")[2], head[1], self._wall() + CARD_TTL_S)
             (self._open.add if pending else self._open.discard)(row["card_id"])  # before it is shown: a tap may follow at once
         shown = self._tell(1, {**row, "secret": secret}) is True
         if pending and not shown:
             with self._lock:
                 self._open.discard(row["card_id"])
+                self._asked.pop(row["card_id"], None)
         return shown
+
+    def _still_asked(self, run):
+        """Under _lock: a card of this row is open and has not ended, or its answer is being recorded."""
+        now = self._wall()
+        return any((asked == run or asked.startswith(run + "-"))
+                   and (card in self._tapping or card in self._open and now < until)
+                   for card, (asked, _hash, until) in self._asked.items())
+
+    def _reject(self, run, plan_hash):
+        """Record the operator's No in the ledger, so that this row can start anew with a new plan."""
+        got = self._child("reject", "--run", run, "--plan-hash", plan_hash)
+        if type(got) is not dict or got["end"] != "rejected" or got["run"] != run or got["plan_hash"] != plan_hash:
+            why = got if type(got) is str else "no_report" if got["end"] == "rejected" else got["end"]
+            self._tell(0, f"“{self._titles.get(run, run)}” reddi kaydedilemedi: {_WHY.get(why, why)}.")
 
     def _approve(self, run, plan_hash):
         """The plan card's action: True only when the ledger says this run is building this plan; then it is queued."""
@@ -446,7 +479,7 @@ def _work_starts(runs, root, folder, boot, wall, clock, cards, **more):
     cards(path) gives (store, card api, tap check), by default _card_pieces."""
     try:
         redact = talk_tg_wire.speech_redactor()
-        usage = (root / "build" / "conveyor" / "status.json", root / "build" / "ledger" / "slices.jsonl")
+        usage = _usage_paths(root)
         made = WorkStarts(runs, folder, root.joinpath(*job_sources.WORK_DB), boot, usage, wall=wall, clock=clock,
                           cards=cards(folder / "plan_cards.jsonl"), redact=redact, **more)
         return made if made.can_start else None

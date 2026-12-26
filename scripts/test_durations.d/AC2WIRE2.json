@@ -1,0 +1,9 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_work_proc.RunGrantTest": 1.5,
+  "tests.test_work_intake.IntakePlanModelTests": 2.0,
+  "tests.test_work_intake.IntakeRunnerTests": 1.0,
+  "tests.test_work_intake.IntakeCardAgainTests": 2.0
+ }
+}

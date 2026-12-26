@@ -594,6 +594,7 @@ class LocalService:
         self._phone, self._phone_ready, self._attach = phone, phone_ready, attachments  # PHONESENDSVC1: host-wired
         self._phone_approve = False  # PHONETOGGLESW1: memory only, so every start is off; only send() writes it
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
+        self._record, self._card_lines = log, {}  # AC2WIRE2: card id -> the short line written before its card (reply_to)
         self._notes = _notes(log)  # RECOVERWIRE1R: written before the service exists, so read once
         self._fail_codes = {}  # FAILCODE1: entry ("in:pc:<id>") -> brain failure code, memory only
         self._voice_pending, self._voice_rows, self._voice_n = {}, [], 0  # VOICECMD3: device -> pending confirm; reply rows
@@ -1407,9 +1408,14 @@ class LocalService:
                 done = next((r for r in self._cards if r["state"] != "PENDING"), None)
                 if done is None:
                     return False  # every row is an open question: none is dropped for a new one
+            line = self._card_lines.get(row["card_id"]) or self._card_line(row["card_id"])
+            if line is None:
+                return False  # no line of its own in the record: no card without a reply_to
+            if old is None and len(self._cards) >= _CARD_ROWS:
                 self._cards.remove(done)
-            after = self._newest()
-            new = {**row, "id": f"card:{row['card_id']}", "after": after, "reply_to": after if old is None else old["reply_to"]}
+                self._card_lines.pop(done["card_id"], None)
+            self._card_lines[row["card_id"]] = line
+            new = {**row, "id": f"card:{row['card_id']}", "after": line["id"], "reply_to": line["id"]}
             self._cards = [r for r in self._cards if r is not old] + [new]
             vm = self._rebuild()
         self._draw(vm)
@@ -1419,6 +1425,17 @@ class LocalService:
         with self._vlock:
             vm = self._rebuild()
         self._draw(vm)
+
+    def _card_line(self, card_id):
+        """Under _vlock: write the service's short line for this card to the record; its row, or None when it is not there.
+        The key names the card, so two cards never share it. It is a system note, not a turn: the core and the phone drop it."""
+        key = f"card-line:{card_id}"
+        try:
+            if self._record.append(key, {"key": key, "who": "system", "note": "card", "text": _CARD_LINE}) not in ("ok", "exists"):
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        return {"id": key, "kind": "text", "after": self._newest(), "who": "system", "text": _CARD_LINE}
 
     def _say_row(self, text, pending=None, key=None):
         with self._vlock:
@@ -1740,6 +1757,8 @@ class LocalService:
         entries = _entries(self._model, self._notes, self._fail_codes)
         for row in reversed(self._voice_rows):  # newest first: rows after the same entry keep their order
             entries.insert(_anchor_end(row["after"], entries) or 0, row)
+        for row in reversed(list(self._card_lines.values())):
+            entries.insert(_anchor_end(row["after"], entries) or 0, row)
         for row in reversed([r for r in self._cards if r["state"] != "PENDING"]):
             entries.insert(_anchor_end(row["after"], entries) or 0, row)
         return entries + [r for r in self._cards if r["state"] == "PENDING"]  # an open question stays last, in reach
@@ -1854,7 +1873,7 @@ class LocalService:
             self._model = model
             if self._unread and self._writer.now:  # the first read log: rows said before it follow its old turns
                 self._unread = False
-                for row in self._voice_rows:
+                for row in (*self._voice_rows, *self._card_lines.values()):
                     row["after"] = self._newest()
             vm = self._rebuild()
         self._draw(vm)
@@ -1874,6 +1893,7 @@ _VOICE_ASKS = {voice_cmd.ASK_TOPIC: ("topic",), voice_cmd.ASK_CHANGE: ("change",
                voice_cmd.ASK_START: ("start_text",), voice_cmd.ASK_CORRECT: ("fix_text",)}
 _VOICE_STATE = {label: state for state, label in jobs_view._STATE_TEXT.items()}  # pane label -> registry state
 _RUNNING_LABEL = voice_cmd._STATE_TEXT["running"]
+_CARD_LINE = "Onayını bekleyen bir plan kartı var."  # fixed text: nothing of the job reaches the record
 _CARD_ROWS = 20  # AC2WIRE1: plan cards kept on the screen; memory-only like the voice rows
 _START_COMMANDS = ("remaining_start", "card_tap")
 _VOICE_ROWS = 6  # shortcut: memory-only, last 6 replies; persist them if a restart must keep them

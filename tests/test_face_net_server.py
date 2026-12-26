@@ -997,7 +997,7 @@ class CorrectionBuiltTests(unittest.TestCase):
         from tests.test_face_local_service import ls
         live_run(self.run_, "r1")
         live_run(self.run_, "r2")
-        for side, name in (("remote", "r1"), ("local", "r2")):
+        for n, (side, name) in enumerate((("remote", "r1"), ("local", "r2")), 1):
             before = len(self.voice(side))
             self.order(side, f"düzelt: {side} başlık")
             asked = self.voice(side)[before:]
@@ -1006,6 +1006,8 @@ class CorrectionBuiltTests(unittest.TestCase):
             self.assertNotIn(f"{side} başlık", self.inbox("r1") + self.inbox("r2"))
             self.order(side, name)
             self.wait(lambda name=name, side=side: self.inbox(name) == [f"{side} başlık"], side)
+            # The row comes after the inbox write: without this wait it could fall into the next side's count.
+            self.wait(lambda n=n, side=side: self.voice(side).count(ls._FIX_STORED) == n, side)
 
     def test_only_the_device_that_was_asked_can_answer(self):
         live_run(self.run_, "r1")
