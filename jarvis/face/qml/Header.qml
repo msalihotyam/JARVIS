@@ -63,8 +63,27 @@ Item {
     // E1SHOW1: "" (no chip) unless the service said warm or cold
     readonly property string warmText: !face.warm || typeof face.warm.on !== "boolean" ? ""
         : face.warm.on ? "Sıcak · " + face.warm.minutes + " dk" : "Soğuk"
+    // BRAINPICK3B: "" (no chip) unless the service told this PC's window the saved choice
+    readonly property var brainMenuRows: face.brain && face.brain.menu ? face.brain.menu : []
+    readonly property string brainText: !face.brain || typeof face.brain.family !== "string" ? ""
+        : brainName(face.brain.family) + (face.brain.effort ? " · " + effortName(face.brain.effort) : "")
+    onBrainTextChanged: if (brainText === "") brainMenu.close()
+    function pickBrain(family, effort) {                  // not in the entry: an accepted choice rebuilds the entries
+        face.chooseBrain(family, effort)
+        if (face.brainNotice === "")
+            brainMenu.close()
+    }
+    function brainName(family) {
+        return family === "fable" ? "Fable" : family === "opus" ? "Opus"
+            : family === "sonnet" ? "Sonnet" : family === "haiku" ? "Haiku" : ""
+    }
+    function effortName(effort) {
+        return effort === "low" ? "Düşük" : effort === "medium" ? "Orta" : effort === "high" ? "Yüksek"
+            : effort === "xhigh" ? "Çok yüksek" : effort === "max" ? "En yüksek" : "Varsayılan"
+    }
     readonly property real sampleRoom: Math.max(0, rowRoom - (sample ? gap + tag.width : 0))
-    readonly property real textRoom: Math.max(0, sampleRoom - (warmText !== "" ? gap + warmChip.width : 0))
+    readonly property real warmRoom: Math.max(0, sampleRoom - (warmText !== "" ? gap + warmChip.width : 0))
+    readonly property real textRoom: Math.max(0, warmRoom - (brainText !== "" ? gap + brainChip.width : 0))
     readonly property real labelRoom: Math.max(0, textRoom - wordText.implicitWidth)
     implicitHeight: headHeight
     height: headHeight
@@ -98,6 +117,108 @@ Item {
                     width: head.t.space_2
                     height: parent.height
                     color: head.t.color_secondary
+                }
+            }
+        }
+    }
+
+    // BRAINPICK3B: the chip and the menu entries
+    component ChoiceButton: AbstractButton {
+        id: choice
+        property bool current: false
+        hoverEnabled: true
+        focusPolicy: Qt.StrongFocus
+        implicitWidth: choiceLabel.implicitWidth + 2 * head.t.space_8
+        implicitHeight: head.t.size_control_min
+        Keys.onReturnPressed: click()
+        Keys.onEnterPressed: click()
+        background: Rectangle {
+            radius: head.t.radius_8
+            color: choice.down ? head.t.color_pressed : choice.hovered ? head.t.color_hover
+                : choice.current ? head.t.color_surface2 : "transparent"
+            border.width: choice.visualFocus ? head.t.space_2 : 0
+            border.color: head.t.color_focus
+        }
+        contentItem: Text {
+            id: choiceLabel
+            text: choice.text
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            color: choice.current ? head.t.color_text1 : head.t.color_text3
+            font.family: Theme.sans
+            font.pixelSize: head.t.type_small_size
+        }
+    }
+
+    Popup {
+        id: brainMenu
+        objectName: "brainMenu"
+        parent: brainChip
+        y: brainChip.height
+        margins: head.t.space_8                              // keeps the menu inside the window
+        padding: head.t.space_16
+        width: head.t.size_attach_menu_w + 2 * padding
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+        background: Rectangle {
+            color: head.t.color_side
+            radius: head.t.radius_12
+            border.color: head.t.color_line2
+        }
+        contentItem: Flickable {
+            objectName: "brainScroll"
+            implicitHeight: contentHeight
+            contentHeight: brainRows.height
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { id: brainBar }
+            Column {
+                id: brainRows
+                width: parent.width - brainBar.implicitWidth   // the bar never covers an entry
+                spacing: head.t.space_8
+                Text {
+                    objectName: "brainNotice"
+                    visible: text !== ""
+                    width: parent.width
+                    text: typeof face.brainNotice === "string" ? face.brainNotice : ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: head.t.color_error
+                    font.family: Theme.sans
+                    font.pixelSize: head.t.type_small_size
+                }
+                Repeater {
+                    model: head.brainMenuRows
+                    Column {
+                        id: brainFamily
+                        required property var modelData
+                        width: parent.width
+                        Text {
+                            text: head.brainName(brainFamily.modelData.family)
+                            textFormat: Text.PlainText
+                            color: head.t.color_text1
+                            font.family: Theme.sans
+                            font.pixelSize: head.t.type_control_size
+                        }
+                        Flow {
+                            width: parent.width
+                            Repeater {
+                                model: brainFamily.modelData.efforts
+                                ChoiceButton {
+                                    required property string modelData
+                                    objectName: "brainEntry"
+                                    current: brainFamily.modelData.family === face.brain.family
+                                        && modelData === face.brain.effort
+                                    text: head.effortName(modelData)
+                                    Accessible.name: head.brainName(brainFamily.modelData.family) + " · " + text
+                                        + (current ? ", seçili" : "")
+                                    onClicked: head.pickBrain(brainFamily.modelData.family, modelData)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -233,6 +354,24 @@ Item {
             color: head.t.color_text3
             font.family: Theme.sans
             font.pixelSize: head.t.type_small_size
+        }
+        ChoiceButton {
+            id: brainChip
+            objectName: "brainChip"
+            visible: head.brainText !== ""
+            enabled: head.brainMenuRows.length > 0             // nothing to choose: the chip only shows
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, Math.max(0, head.warmRoom - head.gap) / 2)
+            text: head.brainText
+            Accessible.name: "Model: " + head.brainText
+            onClicked: {
+                if (brainMenu.visible) {
+                    brainMenu.close()
+                } else {
+                    face.openBrain()
+                    brainMenu.open()
+                }
+            }
         }
     }
 

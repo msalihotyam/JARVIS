@@ -343,6 +343,35 @@ def _warm_map(vm, link):
     return dict(warm)
 
 
+_BRAIN_FAMILIES = ("fable", "opus", "sonnet", "haiku")  # BRAINPICK3B: the closed lists, in the order the menu shows
+_BRAIN_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _brain_map(raw, shown):
+    """BRAINPICK3B: {family, effort, menu} for the header chip, or {} (no chip).
+
+    A piece of the wrong type closes the whole record; a name outside the closed lists is only not offered.
+    An effort of "" is the model's own default: the single choice of a family without an effort setting."""
+    if shown is not True or type(raw) is not dict:
+        return {}
+    family, effort, menu = raw.get("family"), raw.get("effort"), raw.get("menu")
+    if type(family) is not str or type(effort) is not str or type(menu) is not dict:
+        return {}
+    if family not in _BRAIN_FAMILIES or effort not in ("",) + _BRAIN_EFFORTS:
+        return {}
+    rows = []
+    for name in _BRAIN_FAMILIES:
+        if name not in menu:
+            continue
+        efforts = menu[name]
+        if type(efforts) not in (tuple, list) or any(type(e) is not str for e in efforts):
+            return {}
+        offered = [e for e in _BRAIN_EFFORTS if e in efforts] if efforts else [""]
+        if offered:
+            rows.append({"family": name, "efforts": offered})
+    return {"family": family, "effort": effort, "menu": rows}
+
+
 class FaceView(QObject):
     """The context object `face`. Every public method returns; failures land in last_refusal."""
 
@@ -392,6 +421,8 @@ class FaceView(QObject):
     jobsChanged = Signal()  # FACEJOBS1
     jobDetailChanged = Signal()  # AC3UI1
     warmChanged = Signal()  # E1SHOW1
+    brainChanged = Signal()  # BRAINPICK3B
+    brainNoticeChanged = Signal()  # BRAINPICK3B
     speechChanged = Signal()  # FACESPEAKBIND1A2
     speakingChanged = Signal()
     outputAvailableChanged = Signal()  # CHATFILEUI1
@@ -419,6 +450,9 @@ class FaceView(QObject):
         self._jobs = {}  # FACEJOBS1: JOBVIEW1 output; {} draws no job section
         self._job_detail = {}  # AC3UI1: job id -> what its row shows; {} draws every row as before
         self._warm = {}  # E1SHOW1: {} draws no chip
+        self._brain = {}  # BRAINPICK3B: {} draws no chip
+        self._brain_raw = None  # the service's last answer, never read on a watch tick
+        self._brain_notice = ""
         self._proposals, self._remaining_notice = [], ""  # REMAININGADD1Q: [] draws no strip, "" no notice
         self.unavailable = {"topicOpen": 0, "recap": 0}  # flag-off slot calls: counted, no Refusal
         self._flags = {"topic_switch": False, "recap": False}  # the last good ViewModel's two flags
@@ -661,6 +695,8 @@ class FaceView(QObject):
                     ("_jobs", self.jobsChanged, dict(getattr(vm, "jobs", None) or {})),
                     ("_job_detail", self.jobDetailChanged, _detail_map(vm)),
                     ("_warm", self.warmChanged, _warm_map(vm, self._link)),
+                    ("_brain", self.brainChanged,
+                     _brain_map(self._brain_raw, self._link == "ok" and self._export_local())),
                     ("_proposals", self.proposalsChanged, remaining.proposals_view(getattr(vm, "proposals", None))),
                     ("_conveyor", self.conveyorChanged,
                      board_view.controls(getattr(vm, "board", None), now if wall is None else wall,
@@ -839,6 +875,55 @@ class FaceView(QObject):
         if notice != self._remaining_notice:
             self._remaining_notice = notice
             self.remainingNoticeChanged.emit()
+        return result
+
+    _BRAIN_NOTICES = {  # BRAINPICK3B: a refused choice in Turkish; the raw code is never shown
+        "not_available": "Model seçimi burada kullanılamıyor",
+        "unknown_model": "Bu model sunulmuyor",
+        "bad_effort": "Bu model bu düzeyi desteklemiyor",
+        "save_failed": "Seçim kaydedilemedi",
+        "brain_busy": "Önceki seçim sürüyor",
+        "local_only": "Yalnız bu bilgisayardan seçilebilir",
+    }
+
+    def _read_brain(self):
+        """The saved choice and its menu from the service's optional brain_pick(); a failed read draws no chip."""
+        try:
+            self._brain_raw = self._service.brain_pick()
+        except Exception:  # no such source included
+            self._brain_raw = None
+
+    @Slot()
+    def openBrain(self):
+        """BRAINPICK3B: the chip's menu opens: read the choice again and drop the old notice."""
+        self._brain_result(None)
+        self._read_brain()
+        self._update_panes()
+
+    @Slot(str, str)
+    def chooseBrain(self, family, effort):
+        """BRAINPICK3B: one menu entry: port brain_choice, not optimistic; the chip shows only what was saved."""
+        try:
+            offered = {row["family"]: row["efforts"] for row in self._brain.get("menu", ())}
+            if type(family) is not str or family not in offered:
+                return self._brain_result(self._refuse("unknown_model"))
+            if type(effort) is not str or effort not in offered[family]:
+                return self._brain_result(self._refuse("bad_effort"))
+            result = self._brain_result(self._submit(
+                ("brain",), {"name": "brain_choice", "family": family, "effort": effort}, "brain_busy"))
+            self._read_brain()  # after a refusal too: a lost answer may have been saved
+            self._update_panes()
+            return result
+        except Exception:
+            return self._refuse("internal")
+
+    def _brain_result(self, result):
+        """The notice in the menu: a Turkish line per refusal, "" once a choice was accepted."""
+        reason = getattr(result, "reason", None)
+        notice = "" if result is None else self._BRAIN_NOTICES.get(reason, "İşlem yapılamadı")
+        if notice != self._brain_notice:
+            self._brain_notice = notice
+            self.brainNoticeChanged.emit()
         return result
 
     @Slot()
@@ -1132,6 +1217,7 @@ class FaceView(QObject):
         """The shell's connect Choice (mode, address); status_word reads any non-str as ""."""
         self._mode, self._address = mode, address
         self._can_start = getattr(self._service, "can_start", None) is True  # AC2VIEW1
+        self._read_brain()
         self._seen = _UNSEEN  # the next watch tick pulls under the new mode
         self._speak_job, self._await_turn, self._await_anchor = None, None, None  # new link: no turn of the old link is awaited
         for turn in self._first_wait:
@@ -2254,6 +2340,8 @@ class FaceView(QObject):
     jobDetail = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._job_detail.items()},
                          notify=jobDetailChanged)  # AC3UI1
     warm = Property("QVariantMap", lambda self: dict(self._warm), notify=warmChanged)  # E1SHOW1: {on, minutes} or {}
+    brain = Property("QVariantMap", lambda self: dict(self._brain), notify=brainChanged)  # BRAINPICK3B: _brain_map
+    brainNotice = Property(str, lambda self: self._brain_notice, notify=brainNoticeChanged)
     proposals = Property("QVariantList", lambda self: [dict(p) for p in self._proposals],
                          notify=proposalsChanged)  # REMAININGADD1Q
     remainingNotice = Property(str, lambda self: self._remaining_notice, notify=remainingNoticeChanged)  # REMAININGADD1Q

@@ -2531,5 +2531,201 @@ class ShotQuestionTests(unittest.TestCase):  # DORASHOT2
                 self.assertEqual((shooter.calls, face.shotQuestion, face.shotBusy), ([("take", True)], "", False))
 
 
+class BrainScript(Script):
+    """A service that also tells the saved brain choice; `saved` is its file, `answer` what a send returns."""
+
+    def __init__(self, saved=("opus", "high"), menu=None, link="ok"):
+        super().__init__(*[lambda: vm(link=self.link)] * 20)
+        self.saved, self.link, self.answer, self.reads = saved, link, None, 0
+        self.menu = {"fable": ("low", "high"), "opus": ("high", "max"), "haiku": ()} if menu is None else menu
+
+    def brain_pick(self):
+        self.reads += 1
+        return {"family": self.saved[0], "effort": self.saved[1], "menu": self.menu}
+
+    def send(self, d):
+        self.sent.append(d)
+        if self.answer is None:
+            self.saved = (d["family"], d["effort"])
+            return port.validate(d)
+        return self.answer
+
+
+def brain_face(service, mode="local", address=""):
+    face = view.FaceView(service, lambda: T0)
+    face.setConnection(mode, address)
+    return face
+
+
+class BrainChoiceViewTest(unittest.TestCase):
+    """BRAINPICK3B: face.brain, chooseBrain and the notice."""
+
+    setUp = own_views
+
+    def shown(self, face):
+        return face.brain.get("family"), face.brain.get("effort")
+
+    def test_neg_refused_choice_leaves_chip_unchanged(self):
+        for reason, text in list(view.FaceView._BRAIN_NOTICES.items()) + [("service", "İşlem yapılamadı")]:
+            with self.subTest(reason=reason):
+                service = BrainScript()
+                face = brain_face(service)
+                service.answer = port.Refusal(reason)
+                self.assertEqual(face.chooseBrain("fable", "low").reason, reason)
+                self.assertEqual(self.shown(face), ("opus", "high"))
+                self.assertEqual(face.brainNotice, text)
+                service.answer = None
+                self.assertIsNone(face.chooseBrain("fable", "low"))
+                self.assertEqual((self.shown(face), face.brainNotice), (("fable", "low"), ""))
+
+    def test_neg_choice_outside_the_menu_is_not_sent(self):
+        class Lookalike(str):
+            """Equal to a listed name, but not a plain str."""
+
+        service = BrainScript()
+        face = brain_face(service)
+        for family, effort, reason in (("sonnet", "high", "unknown_model"), ("Opus", "high", "unknown_model"),
+                                       (None, "high", "unknown_model"), ([], "high", "unknown_model"),
+                                       ("opus", "low", "bad_effort"), ("opus", "", "bad_effort"),
+                                       ("opus", None, "bad_effort"), ("haiku", "low", "bad_effort"),
+                                       (Lookalike("opus"), "high", "unknown_model"),
+                                       ("opus", Lookalike("high"), "bad_effort")):
+            with self.subTest(family=family, effort=effort):
+                self.assertEqual(face.chooseBrain(family, effort).reason, reason)
+        self.assertEqual(service.sent, [])
+        self.assertEqual(self.shown(face), ("opus", "high"))
+
+    def test_neg_menu_hides_unsupported_effort(self):
+        face = brain_face(BrainScript(menu={"opus": ["max", "turbo", "high", "high"], "gpt": ("high",),
+                                            "sonnet": ("turbo",), "haiku": ()}))
+        self.assertEqual(face.brain["menu"], [{"family": "opus", "efforts": ["high", "max"]},
+                                              {"family": "haiku", "efforts": [""]}])
+
+    def test_neg_bad_record_draws_no_chip(self):
+        good = {"family": "opus", "effort": "high", "menu": {}}
+        self.assertEqual(view._brain_map(good, True), {"family": "opus", "effort": "high", "menu": []})
+        for bad in (None, 5, "x", [], {}, dict(good, family=None), dict(good, family=[]), dict(good, family="gpt"),
+                    dict(good, effort=None), dict(good, effort={}), dict(good, effort="HIGH"), dict(good, menu=None),
+                    dict(good, menu=[]), dict(good, menu={"opus": "high"}), dict(good, menu={"opus": None}),
+                    dict(good, menu={"opus": ("high", 5)}), dict(good, menu={"opus": ([],)})):
+            with self.subTest(bad=bad):
+                self.assertEqual(view._brain_map(bad, True), {})
+
+    def test_neg_no_source_or_a_raising_one_draws_no_chip(self):
+        self.assertEqual(brain_face(Script(vm)).brain, {})
+        service = BrainScript()
+        face = brain_face(service)
+        service.brain_pick = lambda: 1 / 0
+        face.openBrain()
+        self.assertEqual(face.brain, {})
+        service.brain_pick = "opus"
+        face.openBrain()
+        self.assertEqual(face.brain, {})
+
+    def test_neg_another_machine_sees_no_choice(self):
+        """Setups: Predator local and its own loopback window may choose; a remote window (Nitro) may not."""
+        loop = sorted(view.FaceView._LOOPBACK)[0]
+        for mode, address, seen in (("local", "", True), ("remote", loop, True), ("remote", "192.168.1.20", False),
+                                    ("remote", None, False), (None, None, False)):
+            with self.subTest(mode=mode, address=address):
+                service = BrainScript()
+                face = brain_face(service, mode, address)
+                self.assertEqual(bool(face.brain), seen)
+                self.assertEqual(face.chooseBrain("fable", "low") is None, seen)
+                self.assertEqual(len(service.sent), int(seen))
+
+    def test_neg_lost_link_draws_no_chip(self):
+        service = BrainScript()
+        face = brain_face(service)
+        self.assertTrue(face.brain)
+        service.link = "unreachable"
+        face.refresh()
+        self.assertEqual(face.brain, {})
+        self.assertIsNotNone(face.chooseBrain("fable", "low"))
+        self.assertEqual(service.sent, [])
+
+    def test_neg_second_choice_while_one_is_in_flight_is_refused(self):
+        service, inner = BrainScript(), []
+        face = brain_face(service)
+        send = service.send
+
+        def nested(d):
+            inner.append(face.chooseBrain("haiku", ""))
+            return send(d)
+        service.send = nested
+        self.assertIsNone(face.chooseBrain("fable", "low"))
+        self.assertEqual([r.reason for r in inner], ["brain_busy"])
+        self.assertEqual([d["family"] for d in service.sent], ["fable"])
+        self.assertEqual((self.shown(face), face.brainNotice), (("fable", "low"), ""))
+
+    def test_choice_is_one_brain_choice_command(self):
+        service = BrainScript()
+        face = brain_face(service)
+        self.assertIsNone(face.chooseBrain("haiku", ""))
+        self.assertEqual(service.sent, [{"name": "brain_choice", "family": "haiku", "effort": ""}])
+        self.assertEqual(self.shown(face), ("haiku", ""))
+
+    def test_race_two_windows_show_the_file(self):
+        """The other window saved in between: the chip shows what the service has, never this window's own guess."""
+        service = BrainScript()
+        one, two = brain_face(service), brain_face(service, "remote", sorted(view.FaceView._LOOPBACK)[0])
+        self.assertIsNone(one.chooseBrain("fable", "low"))
+        self.assertEqual(self.shown(two), ("opus", "high"))
+        two.openBrain()
+        self.assertEqual(self.shown(two), ("fable", "low"))
+        send = service.send
+
+        def overtaken(d):
+            answer = send(d)
+            service.saved = ("haiku", "")  # the other window's choice lands right after this one
+            return answer
+        service.send = overtaken
+        self.assertIsNone(one.chooseBrain("opus", "max"))
+        self.assertEqual(self.shown(one), ("haiku", ""))
+
+    def test_a_lost_answer_shows_what_was_saved_once_the_link_is_back(self):
+        service = BrainScript()
+        face = brain_face(service)
+        send = service.send
+
+        def lost(d):
+            send(d)
+            raise OSError("answer lost")
+        service.send = lost
+        self.assertEqual(face.chooseBrain("fable", "low").reason, "service")
+        face.refresh()
+        self.assertEqual(self.shown(face), ("fable", "low"))
+
+    def test_a_refresh_does_not_read_the_choice(self):
+        service = BrainScript()
+        face = brain_face(service)
+        before = service.reads
+        face.refresh()
+        self.assertEqual(service.reads, before)
+
+    def test_opening_the_menu_drops_the_old_notice(self):
+        face = brain_face(BrainScript())
+        face.chooseBrain("sonnet", "high")
+        self.assertNotEqual(face.brainNotice, "")
+        face.openBrain()
+        self.assertEqual(face.brainNotice, "")
+
+    def test_closed_lists_equal_the_brain_modules(self):
+        from jarvis import brain_override
+        self.assertEqual(view._BRAIN_FAMILIES, tuple(brain_override.FAMILIES))
+        self.assertEqual(view._BRAIN_EFFORTS, tuple(brain_override.EFFORT_LADDER))
+
+    def test_the_real_menu_of_a_saved_catalog_is_shown_whole(self):
+        import tempfile
+        from jarvis import brain_menu
+        from tests.test_brain_menu import ROWS, catalog_file
+        with tempfile.TemporaryDirectory() as tmp:
+            offered = brain_menu.menu(brain_menu.rows(catalog_file(Path(tmp) / "provider-catalog.json", ROWS)))
+        self.assertTrue(offered)
+        face = brain_face(BrainScript(menu=offered))
+        self.assertEqual({r["family"]: tuple(r["efforts"]) for r in face.brain["menu"]},
+                         {name: tuple(efforts) or ("",) for name, efforts in offered.items()})
+
+
 if __name__ == "__main__":
     unittest.main()
