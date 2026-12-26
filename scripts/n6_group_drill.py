@@ -27,9 +27,10 @@ requires; the first events were written before their writer stored them all. An 
 one such candidate is therefore left out before the play in the same way, and the result's reason says how
 many there were. This holds only for old events: one that stands in the inbox at or after the first intseq
 event whose candidates all hold every required field is never left out, and without such an event none is.
-An event with another fault beside the missing field is lost: an unexpected field, a candidate that is no
-mapping, a wrong value in a candidate that has every field, or an unreadable main_sha. So is every other
-undecided event.
+An event with another fault beside the missing field is lost: it is left out only if N6 decides it once good
+values stand in for the missing fields. So an unexpected field, a wrong value in any candidate, two candidates
+with one id or one patch-id, an unreadable main_sha, or dispatch records that N6 cannot read or that name none
+of the candidates keep it lost. So is every other undecided event.
 
 A drill runs only on an inbox that is empty or whose every line is one or more bytes 0x20 to 0x7E with
 its line end (LF or CRLF; the writers emit ASCII JSON) and a whole event: exactly event_id, origin and
@@ -69,7 +70,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -92,7 +95,7 @@ from n6_group_gate import GROUPS  # noqa: E402
 from n6_shadow_run import INBOX_MAX_BYTES, PORTS, _jsonl  # noqa: E402
 
 from jarvis.conv_request import _READ_FLAGS, Refused, _linked, _moved, _pairs, _plain, _write  # noqa: E402
-from jarvis.n6_intseq import _OPTIONAL, _REQUIRED, sequence  # noqa: E402
+from jarvis.n6_intseq import _INT, _LANE, _REQUIRED  # noqa: E402
 from jarvis.n6_reader import STATUS_WORDS, valid  # noqa: E402
 
 RECEIPT_MAX_BYTES = 4096
@@ -279,22 +282,44 @@ def _old(rows: list[dict[str, Any]], group: str) -> set[str]:
     return old - new if new else set()
 
 
-def _only_lacks_fields(given: Any) -> bool:
-    """Whether an intseq input has candidates without a required field and no other fault that N6 meets: the
-    adapter reads the other values of such a candidate, and the dispatch records, only after the fields."""
-    held = _candidates(given)
-    lacking = [one for one in held if not _REQUIRED <= one.keys()]
-    if not lacking or not all(one.keys() <= _REQUIRED | _OPTIONAL for one in lacking):
+def _filled(given: dict[str, Any], seed: str) -> dict[str, Any]:
+    """An intseq input with a good value for every required field that a candidate lacks; what it holds stays as
+    it is. ``seed`` is 32 hex digits that the input does not hold, so no value made here repeats one of its own."""
+    held, events = _candidates(given), given.get("events")
+    ids = {one["id"] for one in held if isinstance(one.get("id"), str)}
+    lanes = [one.get("lane") for one in events if isinstance(one, dict) and one.get("event") == "dispatch"] \
+        if isinstance(events, list) else []
+    # a candidate without an id may be the dispatched one
+    free = iter(dict.fromkeys(lane for lane in lanes if isinstance(lane, str) and lane not in ids
+                              and _LANE.fullmatch(lane) and _INT.match(lane)))
+    shas = (f"{seed}{number:08x}" for number in itertools.count())
+    out = []
+    for one in held:
+        pair = one.get("picks", one.get("patch_ids"))  # one patch-id per pick
+        count = len(pair) if isinstance(pair, list) else 1
+        good = {"id": next(free, f"INT-{next(shas)}") if "id" not in one else None,
+                "picks": [next(shas) for _ in range(count)], "patch_ids": [next(shas) for _ in range(count)],
+                "files": ["x"], "key": "manual", "protected": False, "age_s": 0, "base": given.get("main_sha")}
+        out.append({**good, **one})
+    return {**given, "candidates": out}
+
+
+def _only_lacks_fields(group: str, event: dict[str, Any]) -> bool:
+    """Whether an undecided event is undecided only because candidates of its intseq input lack a required
+    field: N6's own adapter decides it with those fields filled in. The adapter reads the other values of such
+    a candidate, and the dispatch records, only after the fields, so nothing else shows a second fault."""
+    given = event["inputs"]["intseq"]
+    if all(_REQUIRED <= one.keys() for one in _candidates(given)):  # true for none: nothing to fill
         return False
-    whole = [one for one in held if _REQUIRED <= one.keys()]
-    return not sequence(whole, given.get("main_sha")).attention  # it names a bad main_sha and a bad candidate
+    seed = hashlib.sha256(json.dumps(event).encode("ascii")).hexdigest()[:32]
+    return _decided(group, json.dumps({**event, "inputs": {**event["inputs"], "intseq": _filled(given, seed)}}))
 
 
 def _left_out(group: str, line: str | None, old: set[str]) -> str | None:
     """Why there is nothing to hand over, None for an event that is played. "status": a whole reader event whose
     status the reader does not judge, the shadow writes no row for it. The others are undecided events of
     ``old``: "required" and "checks" are what a ci_watch event lacks, "checks" only with a GREEN finish;
-    "fields": an intseq event with a candidate that lacks a required field."""
+    "fields": an intseq event whose only fault is a candidate that lacks a required field."""
     if line is None:
         return None
     event = json.loads(line)
@@ -304,7 +329,7 @@ def _left_out(group: str, line: str | None, old: set[str]) -> str | None:
     if event["event_id"] not in old or _decided(group, line):
         return None
     if group == "R31":
-        return "fields" if _only_lacks_fields(event["inputs"]["intseq"]) else None
+        return "fields" if _only_lacks_fields(group, event) else None
     given = event["inputs"]["ci_watch"]
     if not isinstance(given, dict):
         return None

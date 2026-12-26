@@ -1799,6 +1799,58 @@ class OldTrainEventTests(Base):
         twice = [self.line("two", lacking), self.line("two", train("key"))]
         self.assertIsNone(self.train_run([*twice, *self.judged()], lost=1, played=6))
 
+    def test_neg_old_event_with_a_second_fault_is_still_lost(self):
+        """N6DRILLLEFT2FIX: the candidate lacks a field, and N6 could not judge the event with the field either."""
+        def lacks(*fields, **over):
+            """An input whose one candidate lacks ``fields`` and holds ``over``."""
+            return train(*(fields or ("picks",)), **over)
+
+        whole, other = train(), f"{9:040x}"
+        in_it = {"age_s below 0": lacks(age_s=-1), "age_s a truth value": lacks(age_s=True), "key": lacks(key="x"),
+                 "base": lacks(base="zz"), "id": lacks(id=7), "protected": lacks(protected="no"),
+                 "files": lacks(files=["C:/x"]), "contracts": lacks(contracts=5),
+                 "a null that is there": lacks(age_s=None), "patch_ids empty": lacks(patch_ids=[]),
+                 "patch_ids twice the same": lacks(patch_ids=[other, other]),
+                 "picks no sha": lacks("patch_ids", picks=["x"]), "picks a text": lacks("patch_ids", picks=other),
+                 "picks a number": lacks("patch_ids", picks=5),
+                 "protected and key do not go together": lacks(protected=True, key="auto"),
+                 "one of many fields": train("picks", "key", "protected", "patch_ids", age_s=-1)}
+        beside = {"one id": self.both(whole, lacks()),
+                  "one id, both lack a field": self.both(lacks(), train("key", number=2, id="INT1")),
+                  "one patch-id": self.both(whole, train("key", number=2, patch_ids=[f"{101:040x}"])),
+                  "one patch-id, both lack a field": self.both(
+                      lacks(), train("key", number=2, patch_ids=[f"{101:040x}"]))}
+        records = {"a text": "INT1", "a null": None, "a number": 1, "an object": {"event": "dispatch", "lane": "INT1"},
+                   "an empty record": [{}], "a record that is a text": ["INT1"], "no lane": [{"event": "dispatch"}],
+                   "lane a number": [{"event": "dispatch", "lane": 1}],
+                   "lane of no candidate": [{"event": "dispatch", "lane": "INT2"}], "no record": []}
+        cases = {**in_it, **beside, **{f"events: {name}": {**lacks(), "events": value}
+                                       for name, value in records.items()},
+                 "no events key": {name: value for name, value in lacks().items() if name != "events"},
+                 "no id and a lane that is no INT": {**lacks("id"), "events": [{"event": "dispatch", "lane": "X1"}]}}
+        for name, given in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.train_run([self.line("bad", given), *self.judged()], lost=1, played=6))
+
+    def test_old_event_whose_fields_differ_but_are_good_is_left_out(self):
+        two = [f"{number:040x}" for number in (7, 8)]
+        cases = {"no id beside a complete candidate": self.both(train("id"), train(number=2)),
+                 "no id beside the dispatched candidate": self.both(train(), train("id", number=2)),
+                 "no id and one lane that is no INT": self.both(train(), train("id", number=2), events=[
+                     {"event": "dispatch", "lane": lane} for lane in ("X1", "INT1")]),
+                 "no id in two": self.both(train("id"), train("id", number=2)),
+                 "two picks, no patch_ids": train("patch_ids", picks=two),
+                 "two patch_ids, no picks": train("picks", patch_ids=two),
+                 "protected, no key": train("key", protected=True),
+                 "manual, no protected": train("protected", key="manual"),
+                 "auto, no protected": train("protected"), "no field at all": train(*intseq._REQUIRED),
+                 "two that lack all": self.both(train(*self.LACKS), train(*self.LACKS, number=2)),
+                 "another base": train("picks", base=f"{9:040x}")}
+        for name, given in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.train_run([self.line("a", given), *self.judged()], lost=0, played=6),
+                                 "1 old train events without all candidate fields left out")
+
     def test_neg_without_a_complete_event_nothing_is_left_out(self):
         old = [self.line(f"a{number}", train(*self.LACKS)) for number in range(3)]
         self.assertIsNone(self.train_run(old, lost=3, played=0))
