@@ -204,14 +204,16 @@ class _Scope(NamedTuple):
 
 _END = rb"(?![^\x00\t\n\x0c\r ()<>\[\]{}/%])"  # the end of a name, number or keyword
 _REGULAR = rb"[^\x00\t\n\x0c\r ()<>\[\]{}/%]"
-# Each repeat of _SPACE is possessive (++, *+): any other keeps over 100 bytes of state for each blank byte.
+# Each repeat of _SPACE or of an escape is possessive (++, *+): any other keeps over 100 bytes of state for each.
 _SPACE = rb"(?:[\x00\t\n\x0c\r ]++|%[^\r\n]*+(?=[\r\n]|\Z))"
-_PLAIN_STRING = rb"\((?P<text>[^()\\]*(?:\\.[^()\\]*)*)\)"
+_PLAIN_STRING = rb"\((?P<text>[^()\\]*+(?:\\.[^()\\]*+)*+)\)"
 _SKIP = re.compile(_SPACE + rb"*+")
 _TOKEN = re.compile(
     rb"(?P<mark><<|>>|\[|\])|<(?P<hex>[0-9A-Fa-f\x00\t\n\x0c\r ]*)>|/(?P<name>" + _REGULAR + rb"*)|"
     + _PLAIN_STRING + rb"|(?P<open>\()|(?P<ref>\d{1,10})" + _SPACE + rb"++\d{1,5}" + _SPACE + rb"++R" + _END
     + rb"|(?P<word>" + _REGULAR + rb"+)", re.DOTALL)
+_AFTER_NUMBER = re.compile(_SPACE + rb"*+(?:\d{1,5}+" + _SPACE + rb"*+)?+")  # what _TOKEN tries for a reference
+_NO_HEX_END = re.compile(rb"<[0-9A-Fa-f\x00\t\n\x0c\r ]*+")
 _PAREN = re.compile(rb"\\.|[()]", re.DOTALL)
 _ESCAPE = re.compile(rb"\\(?:[0-7]{1,3}|\r\n|.)", re.DOTALL)
 _HEX_NAME = re.compile(rb"#([0-9A-Fa-f]{2})")
@@ -262,7 +264,8 @@ class _File:
         self.data = data
         self.places: dict[int, tuple[int, int, int] | None] = {}  # (1, offset, 0) or (2, object stream, index)
         self.objects: dict[int, Any] = {}
-        self.packs: dict[int, tuple[bytes, list[int]]] = {}
+        self.failed: set[int] = set()  # objects that cannot be read, and those that are being read
+        self.packs: dict[int, tuple[bytes, list[int]] | None] = {}  # None: as failed, for an object stream
         self.costs: dict[tuple[int, int, int], _Cost | None] = {}  # of a form, with its resources and the page's
         self.fonts: dict[tuple[int, int], _Cost] = {}
         self.growths: dict[int, int] = {}
@@ -314,6 +317,7 @@ class _File:
             depth += {b"(": 1, b")": -1}.get(match[0], 0)
             if depth == 0:
                 return match.end()
+        self.spend((len(data) - at) // 16)
         raise _Stop("broken")
 
     # objects
@@ -322,8 +326,11 @@ class _File:
         """The object or keyword at ``at``, and the position after it."""
         if depth > MAX_DEPTH:
             raise _Stop("too_complex")
-        match = _TOKEN.match(data, _SKIP.match(data, at).end())  # type: ignore[union-attr]
+        start = _SKIP.match(data, at).end()  # type: ignore[union-attr]
+        match = _TOKEN.match(data, start)
         if match is None:
+            tried = _NO_HEX_END.match(data, start)
+            self.spend(4 + ((tried.end() if tried else start) - at) // 16)
             raise _Stop("broken")
         self.spend(4 + (match.end() - at) // 16)
         kind, at = match.lastgroup, match.end()
@@ -342,6 +349,8 @@ class _File:
             return data[at:end - 1], end
         if kind == "word":
             word = match["word"]
+            if word.isdigit():  # not a reference, but the blanks and comments after it were gone through
+                self.spend((_AFTER_NUMBER.match(data, at).end() - at) // 16)  # type: ignore[union-attr]
             if not _NUMBER.fullmatch(word):
                 return {b"true": True, b"false": False, b"null": None}.get(word, _Word(word)), at
             return (float(word) if b"." in word else int(word)), at
@@ -397,17 +406,25 @@ class _File:
         place = self.places.get(number)
         if place is None or number >= self.size:
             return None
+        if number in self.failed:  # each reference to it would read it again
+            raise _Stop("broken")
+        self.failed.add(number)
         kind, where, index = place
         if kind == 1:
             value = self.object_at(where, number)
         else:
             if where not in self.packs:
+                self.packs[where] = None
                 self.packs[where] = self.unpack(where)
-            body, heads = self.packs[where]
+            pack = self.packs[where]
+            if pack is None:
+                raise _Stop("broken")
+            body, heads = pack
             if heads[2 * index] != number:
                 raise _Stop("broken")
             value, _ = self.parse(body, heads[2 * index + 1])
         self.objects[number] = value
+        self.failed.discard(number)
         return value
 
     def unpack(self, number: int) -> tuple[bytes, list[int]]:
@@ -497,6 +514,8 @@ class _File:
             raise _Stop("broken")
         body, at = self.decode(found), 0
         index = info.get(b"Index", [0, info.get(b"Size")])
+        if type(index) is not list or any(type(n) is not int for n in index) or not any(index[1::2]):
+            raise _Stop("broken")  # QtPdf takes an /Index without any entry for one that is not there
         for first, count in zip(index[::2], index[1::2], strict=True):
             if not 0 <= first <= first + count <= MAX_OBJECTS or at + count * sum(widths) > len(body):
                 raise _Stop("broken")
@@ -652,9 +671,22 @@ class _File:
 
     def annotation(self, entry: dict) -> str:
         """What this annotation leaves out of the text, or an empty string."""
-        def filled(holder: dict, key: bytes) -> bool:
-            value = holder.get(key)  # a reference to a missing object is not empty for sure
-            return value is not None and self.get(value) not in (b"", b"\xfe\xff", rb"\376\377", [], {})
+        def filled(value: Any) -> bool:
+            if value is None:
+                return False
+            value = self.get(value)  # None for a reference to a missing object, which is not empty for sure
+            return value not in ((b"",) if type(value) is _Name else (b"", b"\xfe\xff", rb"\376\377", [], {}))
+
+        def inherited(key: bytes) -> Any:  # a field gets what it does not have from the fields above it
+            field = entry
+            for _ in range(MAX_DEPTH):
+                self.spend(4)
+                if field.get(key) is not None:
+                    return field[key]
+                if field.get(b"Parent") is None:
+                    return None
+                field = _need(self.get(field[b"Parent"]), dict)
+            raise _Stop("broken")
 
         kind = _need(self.get(entry.get(b"Subtype")), _Name)
         if kind in (b"Link", b"Popup"):
@@ -662,21 +694,19 @@ class _File:
         if kind in (b"FreeText", b"Stamp"):
             return "annotation"
         if kind == b"Widget":
-            field = entry
-            for _ in range(MAX_DEPTH):  # a field gets its value from the fields above it
-                self.spend(4)
-                if field.get(b"V") is not None:
-                    if filled(field, b"V"):
+            value = inherited(b"V")
+            if filled(value):
+                return "form_field"
+            if value is not None:  # a choice field shows the label that its options give to the value
+                options = self.get(inherited(b"Opt"))
+                for option in options if type(options) is list else []:
+                    self.spend(4)
+                    option = self.get(option)
+                    if type(option) is list and len(option) > 1 and not filled(option[0]) and filled(option[1]):
                         return "form_field"
-                    break
-                if field.get(b"Parent") is None:
-                    break
-                field = _need(self.get(field[b"Parent"]), dict)
-            else:
-                raise _Stop("broken")
-            if entry.get(b"MK") is not None and filled(_need(self.get(entry[b"MK"]), dict), b"CA"):  # a caption
+            if entry.get(b"MK") is not None and filled(_need(self.get(entry[b"MK"]), dict).get(b"CA")):  # a caption
                 return "annotation"
-        return "annotation" if filled(entry, b"AP") or filled(entry, b"Contents") else ""
+        return "annotation" if filled(entry.get(b"AP")) or filled(entry.get(b"Contents")) else ""
 
     def content_cost(self, body: bytes, resources: dict, page: dict, depth: int, joints: Sequence[int] = ()) -> _Cost:
         """What this content costs, with every form it draws; checks all of it on the way.
@@ -730,6 +760,8 @@ class _File:
             elif kind == "hex":
                 if not match[0].endswith(b">"):
                     raise _Stop("unsupported")  # QtPdf takes the rest of the content as its digits
+                if _NOT_HEX.search(match["hex"].translate(None, _BLANKS)):
+                    raise _Stop("unsupported")  # the > may belong to a later string, and what is between is lost
                 digits = len(match["hex"].translate(None, _BLANKS))
                 if digits > 2 * MAX_STRING:
                     raise _Stop("unsupported")

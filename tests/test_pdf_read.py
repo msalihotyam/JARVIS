@@ -789,8 +789,10 @@ class SilentLossTests(unittest.TestCase):
                     self.refused(self.with_form(content))
 
     def test_hexadecimal_string_ends_where_qtpdf_ends_it(self):
-        read = read_pdf(self.with_form(b"BT /F1 9 Tf 9 700 Td <41<(> Tj ET /X Do BT /F1 9 Tf 9 9 Td (B) Tj ET"))
+        after = b" Tj ET /X Do BT /F1 9 Tf 9 9 Td (B) Tj ET"
+        read = read_pdf(self.with_form(b"BT /F1 9 Tf 9 700 Td <4\n1\x00>" + after))
         self.assertEqual(read.pages[0].split(), ["A", "DEEP", "B"])
+        self.refused(self.with_form(b"BT /F1 9 Tf 9 700 Td <41<(>" + after))
 
     def test_form_that_uses_the_resources_of_each_page(self):
         name = b"/XObject<</X 8 0 R>>"
@@ -1018,6 +1020,33 @@ class SilentLossTests(unittest.TestCase):
                 with self.subTest(entry=entry, value=value):
                     self.assertEqual(self.left_out(entry % value), ())
 
+    def test_name_is_not_empty_because_it_is_spelled_like_an_empty_string(self):
+        for name, kinds in ((b"/#FE#FF", ("form_field",)), (b"/#5C376#5C377", ("form_field",)),
+                            (rb"/\376\377", ("form_field",)), (b"/Off", ("form_field",)), (b"/", ())):
+            with self.subTest(name):
+                self.assertEqual(self.left_out(b"<</Subtype/Widget/FT/Btn/V" + name + b">>"), kinds)
+
+    def test_choice_field_with_an_empty_value_is_judged_by_its_label(self):
+        extra = [b"<</FT/Ch/Opt 7 0 R>>", b"[8 0 R]", b"[<FEFF>(Salih)]", b"<</V()/Parent 6 0 R>>"]
+        for value in (b"()", b"<FEFF>", rb"(\376\377)", b"< >"):
+            for options, kinds in (
+                (b"[[()(Salih)]]", ("form_field",)), (b"[(a)[(b)(B)][<FEFF>(Salih)]]", ("form_field",)),
+                (rb"[[(\376\377)<53>]]", ("form_field",)), (b"7 0 R", ("form_field",)),
+                (b"[[(a)(Salih)]]", ()), (b"[[()()]]", ()), (b"[[()<FEFF>]]", ()), (b"[()(a)]", ()), (b"[[()]]", ()),
+                (b"[]", ()), (b"null", ()),
+            ):
+                with self.subTest(value=value, options=options):
+                    entry = b"<</Subtype/Widget/FT/Ch/V" + value + b"/Opt " + options + b">>"
+                    self.assertEqual(self.left_out(entry, extra=extra), kinds)
+        self.assertEqual(self.left_out(b"<</Subtype/Widget/Parent 9 0 R>>", extra=extra), ("form_field",))
+        self.assertEqual(self.left_out(b"<</Subtype/Widget/FT/Ch/Opt 7 0 R>>", extra=extra), ())
+        with mock.patch.object(pdf_read, "MAX_STEPS", 1000):  # the options count as work
+            for count, kinds in ((100, ()), (300, ("annotation",))):
+                file = pdf_read._File(b"")
+                field = {b"Subtype": pdf_read._Name(b"Widget"), b"V": b"", b"Opt": [[b"a", b"b"]] * count}
+                file.annotations([({b"Annots": [field]}, {})])
+                self.assertEqual(tuple(file.left_out), kinds)
+
     def test_value_of_a_form_field_is_reported(self):
         for name, entry in (
             ("text", b"<</Subtype/Widget/FT/Tx/V(Salih)>>"),
@@ -1132,6 +1161,12 @@ class SilentLossTests(unittest.TestCase):
         good = pdf(b"BT /F1 9 Tf 9 700 Td <41> Tj <4 2> Tj <> Tj ET /A <</B<43>>> BDC EMC")
         self.assertEqual(read_pdf(good).pages[0].replace("\r\n", ""), "AB")
 
+    def test_hexadecimal_string_that_ends_at_the_mark_of_a_later_one_is_refused(self):
+        for content in (b"<42 Tj (LOST) Tj <43> Tj", b"<42 (LOST) Tj <43> Tj", b"[<42 (LOST)] TJ <43> Tj",
+                        b"<42 Tj /A <</B 1>> BDC EMC", b"<42%c\n> Tj", b"<4G> Tj", b"<LOST> Tj"):
+            with self.subTest(content):
+                self.refused(pdf(show(b"A") + b" BT /F1 9 Tf 9 9 Td " + content + b" ET"))
+
     def test_array_in_an_array(self):
         self.refused(pdf(b"BT /F1 9 Tf 9 700 Td (A) Tj [(ab)[(cd)](ef)] TJ ET"))
         good = pdf(b"[3 2] 0 d BT /F1 9 Tf 9 700 Td [(ab) -9 (c[d)] TJ [(ef)] TJ ET [] 0 d")
@@ -1210,14 +1245,97 @@ class StructureTests(unittest.TestCase):
                     self.assertEqual(match.lastgroup, kind)
                     self.assertLess(peak, 256 * 1024)
 
+    def test_long_run_of_escapes_costs_no_memory(self):
+        for unit in (b"\\n", b"\\(", b"\\\\", b"a\\101"):
+            text = unit * 65536
+            data = b"(" + text + b")"
+            file = pdf_read._File(b"")
+            with self.subTest(unit):
+                (value, _), peak = self.peak(lambda: file.parse(data, 0))
+                self.assertTrue(value == text)
+                self.assertLess(peak, len(text) + 256 * 1024)
+                match, peak = self.peak(lambda: pdf_read._CONTENT.search(data))
+                self.assertEqual((match.lastgroup, match.end()), ("text", len(data)))
+                self.assertLess(peak, 256 * 1024)
+
     @staticmethod
     def peak(call):
         """The result of the call, and the most memory in bytes that it held at one time."""
-        tracemalloc.start()
+        own = not tracemalloc.is_tracing()  # python -X tracemalloc has started it
+        if own:
+            tracemalloc.start()
         try:
-            return call(), tracemalloc.get_traced_memory()[1]
+            tracemalloc.reset_peak()
+            before = tracemalloc.get_traced_memory()[0]
+            return call(), tracemalloc.get_traced_memory()[1] - before
         finally:
-            tracemalloc.stop()
+            if own:
+                tracemalloc.stop()
+
+    def test_peak_leaves_the_tracing_of_others_alone(self):
+        own = not tracemalloc.is_tracing()
+        if own:
+            tracemalloc.start()
+        try:
+            held = bytes(1024 * 1024)
+            del held  # the peak of the process is over 1 MB now
+            self.assertLess(self.peak(lambda: None)[1], 256 * 1024)
+            self.assertGreater(self.peak(lambda: bytes(1024 * 1024))[1], 1024 * 1024 - 1)
+            self.assertTrue(tracemalloc.is_tracing())
+        finally:
+            if own:
+                tracemalloc.stop()
+
+    def test_object_that_cannot_be_read_is_read_once(self):
+        """Counted in calls, not in time: each annotation refers to the same broken object."""
+        lines = b"%c\n" * 50
+        for name, body in (
+            ("comments after two numbers", b"5 0" + lines + b")"), ("comments first", lines + b")"),
+            ("no end of the object", b"5 0" + lines + b"0"), ("string", b"(" + lines), ("hexadecimal string", b"<41" + lines),
+            ("array", b"[5 0" + lines), ("dictionary", b"<</A 5 0" + lines + b">>"),
+        ):
+            calls = 0
+            for refs in (1, 200):
+                file = pdf_read._File(b"6 0 obj " + body)
+                file.size, file.places = 9, {6: (1, 0, 0)}
+                page = {b"Annots": [pdf_read._Ref(6)] * refs}
+                with self.subTest(name, refs=refs), mock.patch.object(file, "parse", wraps=file.parse) as parse:
+                    file.annotations([(page, {})])
+                    calls = parse.call_count if refs == 1 else calls
+                    self.assertEqual((parse.call_count, file.left_out), (calls, {"annotation"}))
+
+    def test_object_stream_that_cannot_be_read_is_unpacked_once(self):
+        file = pdf_read._File(b"9 0 obj <</N 1/First 4/Length 4>>stream\n1 0 \nendstream endobj")
+        file.size, file.places = 300, {9: (1, 0, 0)} | {number: (2, 9, 0) for number in range(10, 210)}
+        with mock.patch.object(file, "decode", side_effect=zlib.error) as decode:
+            file.annotations([({b"Annots": [pdf_read._Ref(number) for number in range(10, 210)]}, {})])
+        self.assertEqual((decode.call_count, file.left_out), (1, {"annotation"}))
+
+    def test_object_that_needs_itself_is_broken(self):
+        file = pdf_read._File(b"6 0 obj <</Length 6 0 R>>stream\n\nendstream endobj")
+        file.size, file.places = 9, {6: (1, 0, 0)}
+        self.stops(file.load, 6)
+        self.assertLess(file.steps, 100)
+
+    def test_what_is_scanned_without_a_result_counts_as_work(self):
+        """Other object numbers may lead to the same bytes, so a list of failed objects is not enough."""
+        run = b"%c\n" * 4000
+        for name, data, value in (
+            ("no reference", b"5 0" + run, 5), ("no second number", b"5" + run + b")", 5),
+            ("no R", b"5" + run + b"0" + run + b"S", 5), ("nothing", run + b")", None),
+            ("string", b"(" + run, None), ("string in a string", b"((" + run + b")", None),
+            ("hexadecimal string", b"<" + b"41 " * 4000, None), ("no hexadecimal string", b"<" + b"41 " * 4000 + b"x>", None),
+        ):
+            file = pdf_read._File(b"")
+            with self.subTest(name):
+                if value is None:
+                    self.stops(file.parse, data, 0)
+                else:
+                    self.assertEqual(file.parse(data, 0)[0], value)
+                self.assertGreaterEqual(file.steps, (len(data) - 8) // 16)
+        file = pdf_read._File(b"")
+        file.parse(b"[5 0 3 7]", 0)
+        self.assertEqual(file.steps, 4 * 6)  # short blanks cost nothing more
 
     def test_object_that_is_not_the_expected_one(self):
         for data in (b"5 0 obj 1 endobj", b"4 0 xxx 1 endobj", b"4 0 obj 1 stream", b"4 0 obj <<>> xxx"):
@@ -1259,6 +1377,19 @@ class StructureTests(unittest.TestCase):
                 data = compressed_pdf()
                 self.assertEqual(data.count(old), 1)
                 self.stops(pdf_read._File(data.replace(old, new)).cross_reference)
+
+    def test_cross_reference_stream_with_an_empty_index_is_refused(self):
+        same = b"/W[1 2 1]/Root 1 0 R"
+        self.assertEqual(compressed_pdf().count(same), 1)
+        for index in (b"[]", b"[ ]", b"[%c\n]", b"<>", b"< >", b"<FEFF>", b"()", b"(ab)", b"[0 0]", b"[0 0 3 0]", b"<<>>",
+                      b"null", b"0", b"/A", b"[0 true]", b"[0 8.0]", b"[0]", b"[0 -8]"):
+            with self.subTest(index):
+                data = compressed_pdf().replace(same, b"/W[1 2 1]/Index " + index + b"/Root 1 0 R")
+                self.stops(pdf_read._File(data).cross_reference)
+        for index in (b"[0 8]", b"[0 3 3 5]", b"[0 8 8 0]"):
+            with self.subTest(index):
+                data = compressed_pdf().replace(same, b"/W[1 2 1]/Index " + index + b"/Root 1 0 R")
+                self.assertEqual(pdf_read._File(data).check(), 1)
 
     def test_decoding(self):
         inflate = pdf_read._File(b"").inflate
