@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_studio_pdf.ContractTests": 1.0,
+    "tests.test_studio_pdf.GuiTests": 1.0,
+    "tests.test_studio_pdf.LayoutBudgetTests": 1.0,
+    "tests.test_studio_pdf.RenderTests": 1.0,
+    "tests.test_studio_pdf.SizeCeilingTests": 15.0,
+    "tests.test_studio_pdf.StaticTests": 1.0,
+    "tests.test_studio_pdf.UndatedTests": 1.0,
+    "tests.test_studio_pdf.ValidateTests": 1.0
+  }
+}

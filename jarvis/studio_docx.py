@@ -126,6 +126,17 @@ def _validate(doc):
     return title, [_block(block, budget) for block in blocks]
 
 
+def validate(doc):
+    """(title, [parsed block]) or Refused("bad_input:<field>" | "render_failed"); never raises.
+    The same contract render_docx checks, for other producers of the same structured content."""
+    try:
+        return _validate(doc)
+    except _Bad as bad:
+        return Refused("bad_input:" + bad.field)
+    except Exception:  # validation is pure python; anything else is still a refusal, never a raise
+        return Refused("render_failed")
+
+
 def _build(title, blocks):
     import docx  # lazy: the studio extra is optional and only needed past validation
 

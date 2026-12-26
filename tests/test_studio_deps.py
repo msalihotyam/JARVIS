@@ -34,6 +34,15 @@ def patched(present):
     return mock.patch.object(importlib.util, "find_spec", side_effect=finder(present))
 
 
+def naming(root, word, own):
+    """Modules under root/jarvis whose text names word, the module itself left out."""
+    return sorted(
+        p.relative_to(root).as_posix()
+        for p in (root / "jarvis").rglob("*.py")
+        if p != own and word in p.read_text(encoding="utf-8", errors="replace")
+    )
+
+
 ALL = set(studio_deps.MODULES.values())
 
 
@@ -310,15 +319,33 @@ class IsolationTests(unittest.TestCase):
         ]
         self.assertEqual(forbidden, [])
 
-    def test_only_brain_out_uses_the_docx_producer(self):
-        own = ROOT / "jarvis" / "studio_docx.py"
-        users = sorted(
-            p.relative_to(ROOT).as_posix()
-            for p in (ROOT / "jarvis").rglob("*.py")
-            if p != own and "studio_docx" in p.read_text(encoding="utf-8", errors="replace")
-        )
+    def assert_docx_users_pinned(self, root):
+        own = root / "jarvis" / "studio_docx.py"
         self.assertTrue(own.is_file())
-        self.assertEqual(users, ["jarvis/brain_out.py"])
+        self.assertEqual(naming(root, "studio_docx", own), ["jarvis/brain_out.py", "jarvis/studio_pdf.py"])
+
+    def test_only_brain_out_and_the_pdf_producer_use_the_docx_producer(self):
+        self.assert_docx_users_pinned(ROOT)
+
+    def test_an_unlisted_module_naming_the_docx_producer_fails_the_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "jarvis" / "face").mkdir(parents=True)
+            for name in ("studio_docx", "brain_out", "studio_pdf"):
+                (root / "jarvis" / f"{name}.py").write_text("from jarvis import studio_docx\n", encoding="utf-8")
+            self.assert_docx_users_pinned(root)  # the listed users alone pass
+            for name in ("studio_other.py", "face/studio_pdf.py"):
+                extra = root / "jarvis" / name
+                with self.subTest(name=name):
+                    extra.write_text("from jarvis import studio_docx\n", encoding="utf-8")
+                    with self.assertRaises(self.failureException):
+                        self.assert_docx_users_pinned(root)
+                    extra.unlink()
+
+    def test_nothing_in_jarvis_uses_the_pdf_producer_yet(self):
+        own = ROOT / "jarvis" / "studio_pdf.py"  # PDFLAND1 lands it unwired
+        self.assertTrue(own.is_file())
+        self.assertEqual(naming(ROOT, "studio_pdf", own), [])
 
 
 if __name__ == "__main__":
