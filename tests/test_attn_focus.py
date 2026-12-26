@@ -170,6 +170,18 @@ class ReaderTest(unittest.TestCase):
             self.assertIs(af.read_locked(FakeWts()), False)
         self.assertEqual([c.args[1] for c in read.call_args_list], [20])
 
+    def test_neg_string_at_is_the_only_way_to_foreign_memory(self):
+        """POLISH E3FOCUS1 F5: a second reader (wstring_at, cast, from_address) could take the names behind the head."""
+        tree = ast.parse(Path(af.__file__).read_text(encoding="utf-8"))
+        used = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name) and node.value.id == "ctypes"}
+        self.assertLessEqual(used, {"POINTER", "WinDLL", "byref", "c_int", "c_int32", "c_uint32", "c_void_p",
+                                    "string_at"})
+        self.assertFalse([node for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                          and node.module == "ctypes"])
+        self.assertEqual([node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+                          and node.attr in ("contents", "from_address", "from_buffer", "string_at")], ["string_at"])
+
     def test_lock_flag_and_buffer_is_freed(self):
         for flags, want in ((0, True), (1, False)):
             fake = FakeWts(flags=flags, size=20)
