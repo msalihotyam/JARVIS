@@ -3186,7 +3186,7 @@ class SnapFastTest(unittest.TestCase):
         (line,) = self.passes()
         self.assertEqual(line, {"at": T0.isoformat(), "origin": "live", "judged": True, "torn_retries": 0})
         self.assertEqual(err, "n6_shadow: 2 lanes left for a later pass: "
-                              "lanes.json changed while the snapshot was read\n")  # RUNS and NEW1
+                              "lanes.json or events.jsonl changed while the snapshot was read\n")  # RUNS and NEW1
 
     def test_neg_lane_that_changed_during_the_read_is_not_judged(self) -> None:
         self.write("build/reports/A.md", "STATUS: PASS secret report words\n")
@@ -3282,10 +3282,11 @@ class SnapFastTest(unittest.TestCase):
         self.assertEqual((snap.left, snap.judge), ({"CDX-GHOST"}, {"A", "B"}))
 
     def test_neg_partial_events_line_at_the_second_read_refuses(self) -> None:
-        after = {**self.lanes, "C": {}}
-        with self.assertRaisesRegex(n6_shadow.TornSnapshot, "partial line"):
-            n6_shadow.load(self.root, wanted=lambda seen: seen.lanes,
-                           read=self.moving(self.lanes, after, events='{"event": "fin'))
+        old = (self.root / "build/conveyor/events.jsonl").read_text(encoding="utf-8")
+        for after in ({**self.lanes, "C": {}}, self.lanes):
+            with self.assertRaisesRegex(n6_shadow.TornSnapshot, "partial line"):
+                n6_shadow.load(self.root, wanted=lambda seen: seen.lanes,
+                               read=self.moving(self.lanes, after, events=old + '{"event": "fin'))
 
     def test_old_lanes_with_rows_open_no_report(self) -> None:
         old = [f"OLD{n}" for n in range(300)]
@@ -3356,9 +3357,10 @@ class SnapFastTest(unittest.TestCase):
                               read_bytes=run._read_capped)
         self.assertEqual((kept.reports, set(kept.raw)), (plain.reports, {"A", "B"}))
         # its answers: every lane judged, the same with and without a given snapshot
-        full = n6_shadow.compare(self.root, clock=lambda: T0, head=lambda lane: SHA, snap=plain,
-                                 read=lambda p: p.read_text(encoding="utf-8"))
-        self.assertEqual([r["lane"] for r in full["records"]], ["A", "B", "RUNS"])
+        given, own = (n6_shadow.compare(self.root, clock=lambda: T0, head=lambda lane: SHA, snap=snap,
+                                        read=lambda p: p.read_text(encoding="utf-8")) for snap in (plain, None))
+        self.assertEqual([r["lane"] for r in given["records"]], ["A", "B", "RUNS"])
+        self.assertEqual(given, own)
         with self.assertRaisesRegex(n6_shadow.TornSnapshot, "^lanes.json changed while the snapshot was read$"):
             n6_shadow.load(self.root, read=self.moving(self.lanes, {**self.lanes, "C": {}}))
 
@@ -3418,13 +3420,83 @@ class SnapFastTest(unittest.TestCase):
         self.assertEqual(got["PM36", "conveyor"].finish_seconds, 3599.75)
         self.assertIn("PM36 agree: conveyor pass", self.notes.read_text(encoding="utf-8"))
 
-    def test_n6_time_per_lane_is_the_share_of_all_lanes(self) -> None:
+    def append(self, *events: dict[str, object]) -> None:
+        with (self.root / "build/conveyor/events.jsonl").open("a", encoding="utf-8") as ledger:
+            ledger.writelines(json.dumps(e) + "\n" for e in events)
+
+    def test_neg_ask_that_comes_while_the_reports_are_read_is_counted(self) -> None:
+        # conveyor.py ci_done appends the event before it saves lanes.json: that file has not moved yet
+        ask = {"event": "reader", "lane": "A", "reading": {"kind": "needs_salih", "summary": "N6 is wrong"}}
+        err = self.go(lambda: self.append(ask))
+        self.assertEqual(self.judged(), {"B"})
+        self.assertNotIn('"A ', self.notes.read_text(encoding="utf-8"))
+        self.assertIn("n6_shadow: 1 lanes left for a later pass", err)
+        self.assertNotIn("left for a later pass", self.go())
+        self.assertEqual(self.judged(), {"A", "B"})
+        got = {r.source: r.salih_interventions for r in rows(self.db) if r.slice_id == "A"}
+        self.assertEqual(got, {"conveyor": 2, "n6": 1})  # the fixture's ask and the late one, which names N6
+
+    def test_neg_lane_a_new_event_touches_is_not_judged(self) -> None:
+        cases = {
+            "the lane": {"event": "finish", "lane": "S"}, "a slice": {"event": "base_refreshed", "slice": "S"},
+            "a list": {"event": "outage_start", "lanes": ["Q", "S"]},
+            "its review": {"event": "finish", "lane": "CDX-S"},
+            "its new check": {"event": "chain", "src": "S", "step": "CDX", "id": "OTHER"},
+            "a landing step": {"event": "chain", "src": "Q,S", "step": "TRAIN", "id": "TRAIN7"},
+            "a check chained before": {"event": "finish", "lane": "OLDCHECK"}}
+        for name, event in cases.items():
+            with self.subTest(name):
+                self.new_root()
+                self.on()
+                self.add("S")
+                self.lanes["OLDCHECK"] = {"finished": True, "status": "PASS"}
+                self.lanes_now(self.lanes)
+                self.events({"event": "chain", "src": "S", "step": "CDX", "id": "OLDCHECK"})
+                self.go(lambda event=event: self.append(event))
+                self.assertEqual(self.judged(), {"A", "B"})
+                self.assertTrue(self.passes()[-1]["judged"])
+
+    def test_new_event_of_no_judged_lane_leaves_none_out(self) -> None:
+        err = self.go(lambda: self.append({"event": "tick", "n": 1, "lane": None}, {"event": "finish", "lane": "GHOST"}))
+        self.assertEqual((self.judged(), err), ({"A", "B"}, ""))
+
+    def test_second_events_text_is_the_snapshots(self) -> None:
+        log = self.root / "build/conveyor/events.jsonl"
+        old, names = log.read_text(encoding="utf-8"), []
+        plain = self.moving(self.lanes, self.lanes, events=old + '\x00\x00{"event": "tick"}\n')
+
+        def read(path: Path) -> str:
+            names.append(path.name)
+            return plain(path)
+
+        def wanted(seen: n6_shadow.Snapshot) -> list[str]:
+            return ["B"] if {"event": "tick"} in seen.events else ["A", "B"]
+        snap = n6_shadow.load(self.root, read=read, wanted=wanted)
+        self.assertEqual((snap.events[-1], snap.padded), ({"event": "tick"}, (old.count("\n") + 1,)))
+        self.assertEqual((snap.judge, set(snap.reports), snap.left), ({"B"}, {"B"}, frozenset()))
+        # one more read of the log behind the reports, before the last read of lanes.json, and no loop
+        self.assertEqual([n for n in names if n in ("lanes.json", "events.jsonl", "A.md", "B.md")],
+                         ["lanes.json", "events.jsonl", "A.md", "B.md", "events.jsonl", "lanes.json"])
+
+    def test_neg_events_rewritten_during_the_read_refuse(self) -> None:
+        self.events({"event": "tick"}, {"event": "tock"})
+        for name, text in {"shorter": '{"event": "tick"}\n', "other": '{"event": "tack"}\n' * 3, "empty": ""}.items():
+            with self.subTest(name), self.assertRaisesRegex(n6_shadow.TornSnapshot, "events.jsonl was rewritten"):
+                n6_shadow.load(self.root, wanted=lambda seen: seen.lanes,
+                               read=self.moving(self.lanes, self.lanes, events=text))
+        self.go(lambda: self.events({"event": "tick"}))  # the pass reads again and judges
+        self.assertEqual((self.judged(), self.passes()[-1]["torn_retries"]), ({"A", "B"}, 1))
+
+    def test_n6_time_per_lane_is_the_share_of_the_judged_lanes(self) -> None:
         self.go()
         self.add("N1", "N2")
         ticks = iter([0.0, 2.0])
         self.go(timer=lambda: next(ticks))
         got = {(r.slice_id, r.source): r.finish_seconds for r in rows(self.db)}
-        self.assertEqual((got["N1", "n6"], got["N2", "n6"]), (0.5, 0.5))  # 2 s over four lanes
+        self.assertEqual((got["N1", "n6"], got["N2", "n6"]), (1.0, 1.0))  # 2 s over two, not over all four
+        none = iter([0.0, 2.0])
+        self.go(timer=lambda: next(none))  # no lane is due: nothing to divide by
+        self.assertTrue(self.passes()[-1]["judged"])
 
 
 if __name__ == "__main__":

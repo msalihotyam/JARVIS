@@ -383,13 +383,13 @@ def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str,
             (sleep or time.sleep)(pause)
     result = compare(root, clock=clock, read=n6.read, head=head or git_head, snap=snap)
     tally["judged"] = True
-    took = (timer() - started) / max(len(snap.lanes), 1)  # of all lanes, as before N6SNAPFAST1
+    took = (timer() - started) / max(len(result["records"]), 1)  # of the lanes this pass judged
     for number in snap.padded:
         print(f"n6_shadow: events.jsonl line {number}: dropped NUL fill from a crashed append",
               file=sys.stderr)
     if snap.left:
         print(f"n6_shadow: {len(snap.left)} lanes left for a later pass: "
-              "lanes.json changed while the snapshot was read", file=sys.stderr)
+              "lanes.json or events.jsonl changed while the snapshot was read", file=sys.stderr)
     for lane, why in sorted(snap.unreadable.items()):
         print(f"N6 {lane}: report unreadable: {why}", file=sys.stderr)
     usage_text = _read(n6, root / "build" / "ledger" / "usage.json")

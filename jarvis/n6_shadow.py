@@ -228,15 +228,28 @@ def _named_after(name: str) -> Iterator[str]:
         yield again[1].removesuffix("-")
 
 
+def _touched(events: Iterable[dict[str, Any]]) -> Iterator[str]:
+    """Every name the events give in a field of their own (lane, src, id, slice, lanes, ...), read
+    without knowing the kinds: a landing step's src is a comma list, ``lanes`` a JSON list. What is
+    no lane of lanes.json drops out in ``_left``."""
+    for event in events:
+        for value in event.values():
+            for part in cast(list[Any], value) if isinstance(value, list) else [value]:
+                if isinstance(part, str):
+                    yield from part.split(",")
+
+
 def _left(before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]],
-          events: tuple[dict[str, Any], ...]) -> frozenset[str]:
+          events: tuple[dict[str, Any], ...], fresh: tuple[dict[str, Any], ...] = ()) -> frozenset[str]:
     """The lanes nobody may judge from ``before``: each one whose entry changed, came or went until
-    ``after``, and each one whose verdict or row can lean on such a lane, by a chain event or by name,
-    at any distance. It rather names a lane too many: that lane waits for the next pass."""
+    ``after`` or that one of the ``fresh`` events (came during the read) names, and each one whose
+    verdict or row can lean on such a lane, by a chain event or by name, at any distance. It rather
+    names a lane too many: that lane waits for the next pass."""
     named = before.keys() | after.keys()
     # compared as JSON text, for 1 == True == 1.0 in Python and NaN is not even itself
     todo = [name for name in named if name not in before or name not in after
             or json.dumps(before[name], sort_keys=True) != json.dumps(after[name], sort_keys=True)]
+    todo += _touched(fresh)
     carries: dict[str, set[str]] = {}  # chained child -> the lanes that wait for its result
     for event in with_handovers(events):
         if event.get("event") == "chain":
@@ -260,8 +273,10 @@ def load(root: str | os.PathLike[str], *, read: Callable[[Path], str],
     ``raw``; a report over the cap is unreadable, never parsed.
 
     With ``wanted`` it names, from the snapshot without reports, the lanes to judge: only their reports
-    are read, and a lanes.json that changed (but still parses) takes the lanes of ``_left`` out of
-    ``judge`` and of the reports instead of refusing the snapshot."""
+    are read. Behind them events.jsonl is read once more, and that text is the snapshot's: an event
+    can come before its lanes.json entry does. A lanes.json that changed (but still parses) and an
+    event that came between the two reads take the lanes of ``_left`` out of ``judge`` and of the
+    reports instead of refusing the snapshot."""
     conveyor = Path(root) / "build" / "conveyor"
     first = read(conveyor / "lanes.json")
     lanes = _lanes(first)
@@ -291,23 +306,32 @@ def load(root: str | os.PathLike[str], *, read: Callable[[Path], str],
 
     if wanted is None:
         read_reports(lanes)  # lanes.json names the lanes, never the reports directory
-    events, padded = _events(read(conveyor / "events.jsonl"))
+    log = read(conveyor / "events.jsonl")
+    events, padded = _events(log)
     declared = _declared(conveyor, read)
     judge: frozenset[str] | None = None
+    fresh: tuple[dict[str, Any], ...] = ()  # the events that came while the reports were read
     if wanted is not None:
         judge = frozenset(wanted(Snapshot(lanes, events, {}, padded, declared=declared))) & lanes.keys()
         read_reports(sorted(judge))
-    # ponytail: lanes.json is the re-read anchor; events.jsonl is append-only, so a late
-    # append only adds evidence. Re-read it too if the ledger is ever rewritten in place.
+        again = read(conveyor / "events.jsonl")
+        if again != log:
+            if not again.startswith(log):  # not only appended to: which events are new is unknown
+                raise TornSnapshot("events.jsonl was rewritten while the snapshot was read")
+            known = len(events)
+            events, padded = _events(again)
+            fresh = events[known:]
+            judge &= frozenset(wanted(Snapshot(lanes, events, {}, padded, declared=declared)))
+    # ponytail: lanes.json is the re-read anchor. An event later than the last read of events.jsonl
+    # is not seen: what is judged is the state at that read, and there is no further loop.
     left: frozenset[str] = frozenset()
     last = read(conveyor / "lanes.json")
-    if last != first:
-        if judge is None:
-            raise TornSnapshot("lanes.json changed while the snapshot was read")
-        # the event log again, for the chains only: a lane that came during the read may carry an old one
-        left = _left(lanes, _lanes(last), _events(read(conveyor / "events.jsonl"))[0])
-        judge = judge - left
-        for lane in left:  # what was read of a lane that is left out is neither judged, kept nor told
+    if last != first and judge is None:
+        raise TornSnapshot("lanes.json changed while the snapshot was read")
+    if judge is not None and (last != first or fresh):
+        left = _left(lanes, _lanes(last), events, fresh)
+        judge -= left
+        for lane in reports.keys() - judge:  # what was read of a lane that is not judged is not kept or told
             for part in (reports, unreadable, kept):
                 part.pop(lane, None)
     return Snapshot(lanes, events, reports, padded, unreadable, kept, declared, judge, left)
