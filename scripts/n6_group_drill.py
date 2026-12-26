@@ -22,6 +22,15 @@ before the play in the same way, and the result's reason says how many there wer
 old events: one that stands in the inbox after the first ci_watch event with "checks" is never left out, and
 without such an event none is. Every other undecided event is lost here too.
 
+The train order (R31) cannot judge an intseq event when a candidate lacks a field that jarvis/n6_intseq.py
+requires; the first events were written before their writer stored them all. An undecided event with at least
+one such candidate is therefore left out before the play in the same way, and the result's reason says how
+many there were. This holds only for old events: one that stands in the inbox at or after the first intseq
+event whose candidates all hold every required field is never left out, and without such an event none is.
+An event with another fault beside the missing field is lost: an unexpected field, a candidate that is no
+mapping, a wrong value in a candidate that has every field, or an unreadable main_sha. So is every other
+undecided event.
+
 A drill runs only on an inbox that is empty or whose every line is one or more bytes 0x20 to 0x7E with
 its line end (LF or CRLF; the writers emit ASCII JSON) and a whole event: exactly event_id, origin and
 inputs, for this group or under known ports of other groups. With one line that is not, a blank one
@@ -83,6 +92,7 @@ from n6_group_gate import GROUPS  # noqa: E402
 from n6_shadow_run import INBOX_MAX_BYTES, PORTS, _jsonl  # noqa: E402
 
 from jarvis.conv_request import _READ_FLAGS, Refused, _linked, _moved, _pairs, _plain, _write  # noqa: E402
+from jarvis.n6_intseq import _OPTIONAL, _REQUIRED, sequence  # noqa: E402
 from jarvis.n6_reader import STATUS_WORDS, valid  # noqa: E402
 
 RECEIPT_MAX_BYTES = 4096
@@ -235,36 +245,72 @@ def _events(rows: list[dict[str, Any]], group: str) -> dict[str, str | None]:
     return found
 
 
-def _old_ci(rows: list[dict[str, Any]]) -> set[str]:
-    """The ids of the ci_watch events that stand only before the first one with "checks"; none without one."""
+def _has_checks(given: Any) -> bool:
+    return isinstance(given, dict) and "checks" in given
+
+
+def _candidates(given: Any) -> list[dict[str, Any]]:
+    """The candidates of an intseq input; [] when they are no list or one of them is no mapping."""
+    raw = given.get("candidates") if isinstance(given, dict) else None
+    return raw if isinstance(raw, list) and all(isinstance(one, dict) for one in raw) else []
+
+
+def _has_fields(given: Any) -> bool:
+    """An intseq input with candidates that all hold every required field."""
+    held = _candidates(given)
+    return bool(held) and all(_REQUIRED <= one.keys() for one in held)
+
+
+# {group: (its port with old events, what the input of a new one shows)}
+_NEW_FORM: dict[str, tuple[str, Callable[[Any], bool]]] = {
+    "R17R18": ("ci_watch", _has_checks), "R31": ("intseq", _has_fields)}
+
+
+def _old(rows: list[dict[str, Any]], group: str) -> set[str]:
+    """The ids of the events that stand only before the group's first one of the new form; none without one."""
+    if group not in _NEW_FORM:
+        return set()
+    port, is_new = _NEW_FORM[group]
     old: set[str] = set()
     new: set[str] = set()
     for row in rows:
-        if "ci_watch" in row["inputs"]:
-            given = row["inputs"]["ci_watch"]
-            is_new = bool(new) or (isinstance(given, dict) and "checks" in given)
-            (new if is_new else old).add(row["event_id"])
+        if port in row["inputs"]:
+            (new if new or is_new(row["inputs"][port]) else old).add(row["event_id"])
     return old - new if new else set()
 
 
-def _left_out(group: str, line: str | None, old_ci: set[str]) -> str | None:
+def _only_lacks_fields(given: Any) -> bool:
+    """Whether an intseq input has candidates without a required field and no other fault that N6 meets: the
+    adapter reads the other values of such a candidate, and the dispatch records, only after the fields."""
+    held = _candidates(given)
+    lacking = [one for one in held if not _REQUIRED <= one.keys()]
+    if not lacking or not all(one.keys() <= _REQUIRED | _OPTIONAL for one in lacking):
+        return False
+    whole = [one for one in held if _REQUIRED <= one.keys()]
+    return not sequence(whole, given.get("main_sha")).attention  # it names a bad main_sha and a bad candidate
+
+
+def _left_out(group: str, line: str | None, old: set[str]) -> str | None:
     """Why there is nothing to hand over, None for an event that is played. "status": a whole reader event whose
-    status the reader does not judge, the shadow writes no row for it. "required" and "checks": what an
-    undecided ci_watch event of ``old_ci`` lacks, "checks" only with a GREEN finish."""
+    status the reader does not judge, the shadow writes no row for it. The others are undecided events of
+    ``old``: "required" and "checks" are what a ci_watch event lacks, "checks" only with a GREEN finish;
+    "fields": an intseq event with a candidate that lacks a required field."""
     if line is None:
         return None
     event = json.loads(line)
     if group == "R26":
         given = event["inputs"].get("reader")
         return "status" if valid(given) and given["status"] not in STATUS_WORDS else None
-    if group != "R17R18" or event["event_id"] not in old_ci or _decided(group, line):
+    if event["event_id"] not in old or _decided(group, line):
         return None
+    if group == "R31":
+        return "fields" if _only_lacks_fields(event["inputs"]["intseq"]) else None
     given = event["inputs"]["ci_watch"]
     if not isinstance(given, dict):
         return None
     if "required" not in given:
         return "required"
-    finish = given.get("finish")  # no "checks" here: an event of old_ci has none
+    finish = given.get("finish")  # no "checks" here: an old event has none
     return "checks" if isinstance(finish, dict) and finish.get("status") == "GREEN" else None
 
 
@@ -274,6 +320,8 @@ def _why_out(why: list[str]) -> str | None:
         return None
     if "status" in why:
         return f"{len(why)} events left out: the reader does not judge their status"
+    if "fields" in why:
+        return f"{len(why)} old train events without all candidate fields left out"
     return (f"{why.count('required')} old CI events without a required list and "
             f"{why.count('checks')} old green CI events without checks left out")
 
@@ -559,8 +607,8 @@ def _rehearse(group: str, root: Any, inbox: Any, before: os.stat_result, place: 
             return Refused("root is not a plain folder")
         try:
             rows = _read_rows(raw, work[0])
-            found, old_ci = _events(rows, group), _old_ci(rows)
-            out = {eid: why for eid, line in found.items() if (why := _left_out(group, line, old_ci))}
+            found, old = _events(rows, group), _old(rows, group)
+            out = {eid: why for eid, line in found.items() if (why := _left_out(group, line, old))}
             events = {eid: line for eid, line in found.items() if eid not in out}
             reason = _why_out(list(out.values()))
             if len(events) < MIN_EVENTS:

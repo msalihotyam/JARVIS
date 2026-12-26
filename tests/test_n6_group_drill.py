@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from jarvis import n6_intseq as intseq
 from tests.test_n6_takeover import GOOD_E8, signed_check
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1701,6 +1702,143 @@ class OldCiEventTests(Base):
         self.fill([line("r0", {"reader": {**PASSED, "more": 1}, "ci_watch": ci()}),
                    line("r1", {"reader": PASSED, "ci_watch": ci()}),
                    line("new", {"reader": BLOCKED, "ci_watch": ci(checks=True)}), *clean(4, BLOCKED, "reader")])
+        result = self.run_drill("R26")
+        self.assertEqual((result.receipt["lost"], result.reason),
+                         (1, "1 events left out: the reader does not judge their status"))
+
+
+def train(*lacks, number=1, **over):
+    """An intseq input as its writer makes it, with one candidate; ``lacks`` are the fields it does not hold."""
+    row = {"id": f"INT{number}", "picks": [f"{number:040x}"], "files": [f"jarvis/x{number}.py"], "key": "auto",
+           "protected": False, "patch_ids": [f"{number + 100:040x}"], "age_s": 5, "base": SHA, **over}
+    return {"candidates": [{name: value for name, value in row.items() if name not in lacks}], "main_sha": SHA,
+            "events": [{"event": "dispatch", "lane": "INT1"}]}
+
+
+class OldTrainEventTests(Base):
+    """N6DRILLLEFT2: intseq events from before their writer stored every candidate field."""
+    TRAIN = "R31"
+    LACKS = ("picks", "key", "protected", "patch_ids", "age_s")  # what the first events of the real inbox lack
+
+    def line(self, eid, given):
+        return event(eid, given, "intseq")
+
+    def judged(self):
+        """Six decided events; the first complete one is the first of them."""
+        return [self.line(f"new{number}", train()) for number in range(6)]
+
+    def train_run(self, lines, lost, played):
+        self.fill(lines)
+        result = self.run_drill(self.TRAIN)
+        self.assertIsInstance(result, drill.Drill)
+        self.assertEqual(self.on_disk(self.TRAIN),
+                         {**RECEIPT, "group": self.TRAIN, "passed": lost == 0, "lost": lost})
+        self.assertEqual((result.receipt, result.n6 + result.conveyor), (self.on_disk(self.TRAIN), played))
+        return result.reason
+
+    def both(self, *candidates, **over):
+        """One input with the candidates of several."""
+        return {**train(), "candidates": [one for given in candidates for one in given["candidates"]], **over}
+
+    def test_old_train_event_without_a_candidate_field_is_left_out_by_name(self):
+        old = [self.line(f"a{number}", train(*self.LACKS)) for number in range(3)]
+        self.assertEqual(self.train_run([*old, *self.judged()], lost=0, played=6),
+                         "3 old train events without all candidate fields left out")
+        for field in sorted(intseq._REQUIRED):
+            with self.subTest(field):
+                self.assertEqual(self.train_run([self.line("a", train(field)), *self.judged()], lost=0, played=6),
+                                 "1 old train events without all candidate fields left out")
+        beside = {"a complete candidate": self.both(train(), train("key", number=2)),
+                  "an optional field": train("key", contracts=["c"])}
+        for name, given in beside.items():
+            with self.subTest(name):
+                self.assertEqual(self.train_run([self.line("a", given), *self.judged()], lost=0, played=6),
+                                 "1 old train events without all candidate fields left out")
+        self.assertIsNone(self.train_run(self.judged(), lost=0, played=6))
+        # a line of another group before the first complete one is stepped over
+        lines = [*clean(1), self.line("a", train("key")), *self.judged()]
+        self.assertEqual(self.train_run(lines, lost=0, played=6),
+                         "1 old train events without all candidate fields left out")
+
+    def test_neg_event_after_the_first_complete_one_is_still_lost(self):
+        first, *rest = self.judged()
+        line = self.line("late", train(*self.LACKS))
+        for place, lines in {"right after it": [first, line, *rest], "last": [first, *rest, line],
+                             "before it and again after it": [line, first, *rest, line]}.items():
+            with self.subTest(place):
+                self.assertIsNone(self.train_run(lines, lost=1, played=6))
+        # complete is about the fields only: an undecided event that holds them all starts the new ones too
+        for name, given in {"a wrong value": train(age_s=-1), "an unexpected field": train(more=1)}.items():
+            with self.subTest(name):
+                self.assertIsNone(self.train_run([self.line("bad", given), line, *rest], lost=2, played=5))
+
+    def test_neg_undecided_for_another_reason_is_still_lost(self):
+        lacking = train(*self.LACKS)
+        plain = {"a wrong value": train(age_s=-1), "an unexpected field": train(more=1),
+                 "no shared id": train(number=2), "main_sha": {**train(), "main_sha": "x"}}
+        no_rows = {"no candidates": {**train(), "candidates": []}, "candidates a null": {**train(), "candidates": None},
+                   "candidates an object": {**train(), "candidates": lacking["candidates"][0]},
+                   "no candidates key": {"main_sha": SHA, "events": []},
+                   "a text": {**train(), "candidates": ["INT1"]}, "null": None, "input a text": "candidates",
+                   "input a list": ["candidates"], "input a number": 1}
+        two = {"no mapping beside it": {**lacking, "candidates": [*lacking["candidates"], "INT2"]},
+               "unexpected field in it": train("key", more=1),
+               "unexpected field beside it": self.both(lacking, train(number=2, more=1)),
+               "a wrong value beside it": self.both(lacking, train(number=2, age_s=-1)),
+               "bad main_sha": {**lacking, "main_sha": "x"},
+               "no main_sha": {name: value for name, value in lacking.items() if name != "main_sha"}}
+        for name, given in {**plain, **no_rows, **two}.items():
+            with self.subTest(name, place="new"):
+                self.assertIsNone(self.train_run([*self.judged(), self.line("bad", given)], lost=1, played=6))
+        for name, given in {**no_rows, **two}.items():
+            with self.subTest(name, place="old"):
+                # the old event after it is still old: such an input is not a complete one
+                lines = [self.line("bad", given), self.line("a", lacking), *self.judged()]
+                self.assertEqual(self.train_run(lines, lost=1, played=6),
+                                 "1 old train events without all candidate fields left out")
+        twice = [self.line("two", lacking), self.line("two", train("key"))]
+        self.assertIsNone(self.train_run([*twice, *self.judged()], lost=1, played=6))
+
+    def test_neg_without_a_complete_event_nothing_is_left_out(self):
+        old = [self.line(f"a{number}", train(*self.LACKS)) for number in range(3)]
+        self.assertIsNone(self.train_run(old, lost=3, played=0))
+        # one complete candidate is not a complete event
+        mixed = self.line("mixed", self.both(train(), train("key", number=2)))
+        self.assertIsNone(self.train_run([*old, mixed], lost=4, played=0))
+
+    def test_neg_decided_old_event_is_played(self):
+        """An adapter that can judge the event without the field: there is nothing to leave out."""
+        judge = drill._ADAPTERS[self.TRAIN]["intseq"]
+        with mock.patch.dict(drill._ADAPTERS[self.TRAIN], {"intseq": lambda given: judge(given) or ("agree", "")}):
+            self.assertIsNone(self.train_run([self.line("a", train("key")), *self.judged()], lost=0, played=7))
+
+    def test_neg_left_out_train_events_do_not_count_as_enough(self):
+        self.fill([*(self.line(f"a{number}", train("key")) for number in range(5)), *self.judged()[:2]])
+        self.refused(self.run_drill(self.TRAIN), "2 events for R31, needs 3; 5 old train events without all "
+                                                 "candidate fields left out")
+        self.assertIs(self.on_disk(self.TRAIN)["passed"], False)
+
+    def test_neg_other_groups_are_unchanged(self):
+        """The same old input beside another group's own: nothing of that group is left out for it."""
+        def line(eid, inputs):
+            return json.dumps({"event_id": eid, "origin": "live", "inputs": inputs})
+
+        old = train(*self.LACKS)
+        self.fill([line("bad", {PORT: UNKNOWN, "intseq": old}), line("new", {PORT: AGREE, "intseq": train()}),
+                   *clean()])
+        self.assertIsNone(self.fails_with(lost=1, doubled=0).reason)
+        # the CI watch keeps its own first event of the new form: a complete train event does not start it
+        self.fill([line("bad", {"ci_watch": ci("failure", finish=None), "intseq": old}),
+                   line("new", {"ci_watch": ci("failure"), "intseq": train()}),
+                   line("b0", {"ci_watch": ci(), "intseq": train()}),
+                   *(line(f"c{number}", {"ci_watch": ci(checks=True)}) for number in range(4))])
+        result = self.run_drill("R17R18")
+        self.assertEqual((result.receipt["lost"], result.reason),
+                         (1, "0 old CI events without a required list and 1 old green CI events without "
+                             "checks left out"))
+        self.fill([line("r0", {"reader": {**PASSED, "more": 1}, "intseq": old}),
+                   line("r1", {"reader": PASSED, "intseq": old}),
+                   line("new", {"reader": BLOCKED, "intseq": train()}), *clean(4, BLOCKED, "reader")])
         result = self.run_drill("R26")
         self.assertEqual((result.receipt["lost"], result.reason),
                          (1, "1 events left out: the reader does not judge their status"))
