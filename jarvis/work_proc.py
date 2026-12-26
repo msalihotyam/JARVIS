@@ -135,7 +135,7 @@ def _report(path, end, runs, notes=None):
 
 
 def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None, git=None, held=None,
-         finish=None):
+         finish=None, answer=None):
     """0 when the end is "done", 1 for any other end, 2 when argv has no trusted report path.
     The end goes to the report file. Never raises.
 
@@ -149,18 +149,22 @@ def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None
     more step after the last one, called when the run is ACCEPTING or INTEGRATING, and once more when it
     left the run INTEGRATING. The end word then comes from the stored state: "done" for DONE, for a run
     that waits for the operator's acceptance and for a run with slices left; "failed" with the reason for
-    NEEDS_INPUT, FAILED and every refusal. ``halt`` reads the stop mark and renews the driver lease.
+    NEEDS_INPUT, FAILED and every refusal. ``halt`` renews the driver lease and then reads the stop mark.
     Once ``finish`` has returned, a stop is applied only to a run that is still ACCEPTING: the result
     of an INTEGRATING one may be delivered already. For the same reason a child that finds a stopped run
-    INTEGRATING takes no slice and leaves the stop to ``finish``, which asks ``halt`` only while no claim
-    is open; without ``finish`` it ends "failed" and writes nothing.
-    None leaves the run as the slices left it."""
+    INTEGRATING leaves the stop to ``finish``: while a claim is open, ``halt`` does not count the stop, so
+    the receipt is looked up first; without ``finish`` it ends "failed" and writes nothing.
+    A child that finds the run ACCEPTING or INTEGRATING takes no slice: only ``finish`` is left. When
+    ``finish`` is None, such a run stays as it is and the child ends "failed" with the reason "no_finish".
+
+    ``answer()`` gives the operator's answer from the accept card, or None while there is none. It is asked,
+    and passed to ``finish`` as ``answer=``, only while the run is ACCEPTING."""
     pairs = _pairs(argv)
     if pairs is None:
         return 2
     notes = {}
     try:
-        extras = (inbox, snapshot, redact, git, held, finish, notes)
+        extras = (inbox, snapshot, redact, git, held, finish, answer, notes)
         end, runs = _work(pairs, drive, steps, *extras) if _values_ok(pairs) else ("bad_args", [])
     except Exception:  # noqa: BLE001 - the child never raises; the report says how it ended
         end, runs = "failed", []
@@ -238,13 +242,14 @@ def _row(memory, run_id, job_id, redact, git):
 
 
 def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None, held=None, finish=None,
-          notes=None):
+          answer=None, notes=None):
     notes = {} if notes is None else notes  # what the report says besides the end word
     db = Path(pairs["--db"])
     if not db.is_file():
         return "no_db", []  # never create a ledger
     if pairs["--mode"] == "run" and (not callable(drive) or not callable(steps)
-                                     or not (finish is None or callable(finish))):
+                                     or not (finish is None or callable(finish))
+                                     or not (answer is None or callable(answer))):
         return "no_drive", []  # before the store opens; only __main__ brings the production pair
     from jarvis.core import AgentCore
     from jarvis.memory import SQLiteMemoryStore
@@ -269,16 +274,24 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         held.update(lease_dir=path.parent, held_lease=lease)
     stops = jr.FileStopMarkStore(Path(pairs["--state"]))
 
+    def claimed(events):
+        """True while a delivery is claimed and nothing says that it did not happen."""
+        from jarvis.work_finish import _claims
+
+        claims, undone = _claims([json.loads(event.payload_json) for event in events])
+        return claims > undone
+
     def stopped(asked=False):
-        """The end when the run must not step on, else None. ``asked``: by the finish step, so no claim is open;
-        for anyone else a stop on an INTEGRATING run is WAITS ("failed" when the child has no finish step)."""
+        """The end when the run must not step on, else None. ``asked``: by the finish step, for which
+        a stop on an INTEGRATING run is WAITS only while a claim is open: its receipt is looked up first. For
+        anyone else it is always WAITS ("failed" when the child has no finish step)."""
         marks = stops.load()
         if type(marks) is not set:
             return "failed"  # an unreadable stop file: fail closed, never step blind
         events = core.memory.work_events(run_id) if job_id in marks else []  # before the run: never newer than it
         run = core.memory.latest_work_run(run_id)
         if job_id in marks:
-            if run.state is RunState.INTEGRATING and not asked:
+            if run.state is RunState.INTEGRATING and (not asked or claimed(events)):
                 if finish is not None:
                     return WAITS
                 notes["reason"] = "stopped while integrating: the result may be delivered already"
@@ -330,12 +343,10 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
 
     def halt(seconds=0.0):
         """None when the finish step may go on; the lease is then renewed for ``seconds`` past its TTL."""
-        if not halted:
+        if not halted and renewed(seconds):  # the lease first: without it the stop is not ours to write
             end = stopped(asked=True)
-            if end is not None:
+            if end not in (None, WAITS):
                 halted.append(end)
-            else:
-                renewed(seconds)
         return halted[0] if halted else None
 
     def state():
@@ -349,15 +360,17 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         got, now = None, state()
         called = now in (RunState.ACCEPTING, RunState.INTEGRATING)
         if called:
-            for _ in range(2):  # bounded: a delivery that is refused again waits for the next child
+            for last in (False, True):  # bounded: a delivery that is refused again waits for the next child
                 try:
-                    got = finish(core, run_id, halt=halt)
+                    told = {"answer": answer()} if answer is not None and now is RunState.ACCEPTING else {}
+                    got = finish(core, run_id, halt=halt, **told)
                 except Exception as exc:  # noqa: BLE001 - the stored state still decides
                     got = Refusal("unavailable", f"the finish step stopped: {type(exc).__name__}")
                 if type(got) in (Finished, LostRefusal) and type(got.lost) is int and got.lost > 0:
                     notes["lost_notices"] = notes.get("lost_notices", 0) + got.lost
                 now = state()
-                if now is not RunState.INTEGRATING or halted or not renewed():  # asks no stop: a claim may be open
+                # The renewal is for the next call only and asks no stop: a claim may be open.
+                if last or now is not RunState.INTEGRATING or halted or not renewed():
                     break
         if now is RunState.DONE:
             return "done"
@@ -384,7 +397,8 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         end = stopped()  # also before the first step: an empty steps list never ends "done" unchecked
         if end not in (None, WAITS):
             return end, []
-        slices = steps(core, run_id)
+        # Past the slices: core refuses each of them, also one whose child died before its task was saved.
+        slices = () if state() in (RunState.ACCEPTING, RunState.INTEGRATING) else steps(core, run_id)
         if type(slices) is jr.Refused:
             notes["reason"] = slices.reason
             return "failed", []
@@ -410,6 +424,9 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             end = step()
             if step is finishing:
                 return end, []
+        if state() in (RunState.ACCEPTING, RunState.INTEGRATING):  # only without a finish step: nothing was delivered
+            notes["reason"] = "no_finish"
+            return "failed", []
         return "done", []
     finally:
         if lease is not None:

@@ -18,7 +18,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from jarvis import (job_registry as jr, job_sources, n6_lease, owned_process, work_card, work_finish, work_inbox,
-                    work_ports, work_proc)
+                    work_ports, work_proc, work_provider)
 from jarvis.core import AgentCore
 from jarvis.face import net_server, port, service_config, service_host, wire
 from jarvis.job_status import SECRET_LINE
@@ -28,7 +28,7 @@ from jarvis.talk_redact import redact as real_redact
 from jarvis.work_ledger import EventKind, RunSize, RunState, StepState, WorkEvent, WorkStep, event_payload_json, step_key
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
 from tests import (test_face_host_feed as tfhf, test_face_service_host as tfsh, test_work_driver as twd,
-                   test_work_preview as twp)
+                   test_work_finish as twf, test_work_preview as twp)
 from tests.adversarial import each
 from tests.test_face_host_parity import Transcriber
 from tests.test_face_local_service import until
@@ -597,8 +597,9 @@ class FinishStepTest(Tmp):
 
     def test_without_finish_the_run_stays_accepting(self):
         with mock.patch.object(work_finish, "finish_run") as real:
-            self.assertEqual(self.child(self.accept), "done")
+            self.assertEqual(self.child(self.accept), "failed")
         real.assert_not_called()
+        self.assertEqual(self.said()["reason"], "no_finish")
         self.assertIs(run_state(self.db), RunState.ACCEPTING)
 
     def test_finish_is_not_called_while_slices_remain(self):
@@ -1047,6 +1048,207 @@ class FinishStepTest(Tmp):
         got = work_proc._production(self.argv())  # other parts may join it, a finish step may not
         self.assertIn("drive", got)
         self.assertNotIn("finish", got)
+        self.assertNotIn("answer", got)
+
+    def test_accepted_slices_without_finish_never_end_done(self):
+        for last in (self.accept, self.integrate):
+            for acts in ([last], []):  # the child that takes the last slice, then one that starts after it
+                with self.subTest(last=last.__name__, acts=len(acts)):
+                    if acts:
+                        self.setUp()
+                    self.assertEqual(self.child(*acts), "failed")
+                    self.assertEqual(self.said(), {"end": "failed", "runs": [], "reason": "no_finish"})
+                    self.assertIs(run_state(self.db), RunState.ACCEPTING if last == self.accept
+                                  else RunState.INTEGRATING)
+        self.setUp()
+        self.assertEqual(self.child(lambda: None), "done")  # slices are left: the next child goes on
+        self.assertEqual(self.said(), {"end": "done", "runs": []})
+
+    def claim(self, word):
+        """What the real finish step stores before ("claimed") and after ("not_delivered") a delivery."""
+        store = SQLiteMemoryStore(self.db)
+        store.append_work_event(WorkEvent("r", store.work_events("r")[-1].seq + 1, EventKind.RUN_STATE, NOW,
+                                          payload_json=event_payload_json({"delivery": word})))
+
+    def test_neg_stop_while_integrating_never_drops_an_open_claim(self):
+        said = []
+
+        def finish(core, run_id, halt):
+            before = self.events()
+            said.append(halt())
+            self.assertEqual(self.events(), before)  # the claim is open: its receipt comes first
+            self.assertIs(run_state(self.db), RunState.INTEGRATING)
+            self.claim("not_delivered")
+            said.append(halt())
+            return Refusal("stopped", "the caller stopped the finish step")
+        self.integrate()
+        self.claim("claimed")
+        self.mark()
+        self.assertEqual(self.child(finish=finish), "interrupted")
+        self.assertEqual(said, [None, "interrupted"])
+        self.assertIs(run_state(self.db), RunState.INTERRUPTED)
+
+    def test_neg_stop_write_needs_the_current_lease(self):
+        def ended(before_halt, want):
+            self.setUp()
+            self.integrate()
+            before = self.events()
+
+            def finish(core, run_id, halt):
+                before_halt()
+                self.assertEqual(halt(), want)
+                return Refusal("stopped", "the caller stopped the finish step")
+            self.assertEqual(self.child(finish=finish), want)
+            self.assertIs(run_state(self.db), RunState.INTEGRATING)
+            return self.events()[len(before):]
+
+        def unreadable():
+            self.takeover()
+            broken = mock.patch.object(jr.FileStopMarkStore, "load", return_value=None)
+            broken.start()
+            self.addCleanup(broken.stop)
+
+        def stopped_and_taken():
+            self.mark()
+            self.takeover()
+
+        def raced():
+            """The claim of another writer lands after the stop was decided and before it is written."""
+            self.mark()
+            real, late = n6_lease.fenced, []
+
+            def fenced(*args):
+                if not late:
+                    late.append(1)
+                    self.claim("claimed")
+                return real(*args)
+            patch = mock.patch.object(n6_lease, "fenced", fenced)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.assertEqual(ended(stopped_and_taken, "busy"), [])
+        self.assertEqual([got[1] for got in ended(raced, "busy")], [{"delivery": "claimed"}])
+        self.doCleanups()
+        self.assertEqual(ended(unreadable, "busy"), [])  # without the lease the marks are not even read
+
+    def test_halt_renews_the_lease_before_it_reads_the_stop(self):
+        order = []
+        real_renew, real_load = n6_lease.renew, jr.FileStopMarkStore.load
+
+        def finish(core, run_id, halt):
+            order.clear()
+            self.assertIsNone(halt())
+            self.calls.append(list(order))
+            return work_finish.Finished(RunState.ACCEPTING)
+        with mock.patch.object(n6_lease, "renew", lambda *a: order.append("renew") or real_renew(*a)), \
+                mock.patch.object(jr.FileStopMarkStore, "load", lambda s: order.append("stop") or real_load(s)):
+            self.assertEqual(self.child(self.accept, finish=finish), "done")
+        self.assertEqual(self.calls, [["renew", "stop"]])
+
+    def test_neg_the_finish_reason_survives_the_last_renew(self):
+        real = n6_lease.renew
+        still = Refusal("delivery_unknown", "still no receipt")
+        finish = self.moving((RunState.INTEGRATING, Refusal("not_delivered", "x")), (still,))
+        with mock.patch.object(n6_lease, "renew", lambda *a: None if len(self.calls) == 2 else real(*a)):
+            self.assertEqual(self.child(self.accept, finish=finish), "failed")
+        self.assertEqual(self.said()["reason"], "delivery_unknown: still no receipt")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_neg_an_answer_outside_accepting_is_not_passed(self):
+        asked = []
+
+        def finish(core, run_id, halt, **told):
+            now = core.memory.latest_work_run(run_id).state
+            self.calls.append((now, told))
+            if now is RunState.ACCEPTING:
+                core.advance_project_run(run_id, RunState.INTEGRATING, boot_id=BOOT, at=NOW)
+            return Refusal("delivery_unknown", "no receipt")
+
+        def answer():
+            asked.append(1)
+            return "yes"
+        self.assertEqual(self.child(self.accept, finish=finish, answer=answer), "failed")
+        self.assertEqual(self.calls, [(RunState.ACCEPTING, {"answer": "yes"}), (RunState.INTEGRATING, {})])
+        self.calls.clear()
+        self.assertEqual(self.child(finish=finish, answer=answer), "failed")  # a restart
+        self.assertEqual(self.calls, [(RunState.INTEGRATING, {})] * 2)
+        self.assertEqual(len(asked), 1)
+
+    def test_answer_that_is_not_callable_is_refused_before_the_store_opens(self):
+        def refused(bad):
+            with mock.patch("jarvis.memory.SQLiteMemoryStore") as store:
+                self.assertEqual(self.child(self.accept, finish=self.finish, answer=bad), "no_drive")
+            store.assert_not_called()
+        each(self, [False, 0, "", "yes", (), {}], refused)
+        self.assertEqual(self.calls, [])
+
+    def test_answer_that_raises_ends_failed_with_a_reason(self):
+        self.assertEqual(self.child(self.accept, finish=self.finish, answer=lambda: 1 / 0), "failed")
+        self.assertEqual(self.said()["reason"], "unavailable: the finish step stopped: ZeroDivisionError")
+        self.assertEqual(self.calls, [])
+
+
+class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module deletes the name
+    """AC7PROC1: a child that starts on an ACCEPTING or INTEGRATING run, with the real finish step."""
+
+    def setUp(self):
+        super().setUp()
+        self.box = Tmp()  # the folders and the argv of a child
+        self.box.setUp()
+        self.addCleanup(self.box.doCleanups)
+
+    def child(self, *acts, answer=None):
+        """The report of a child whose finish step is work_finish.finish_run."""
+        def finish(core, run_id, halt, **told):
+            self.assertEqual(run_id, "r")
+            return self.finish(halt=halt, **told)
+        more = {} if answer is None else {"answer": answer}
+        argv = self.box.argv(db=self.scratch / "finish.sqlite")
+        work_proc.main(argv, drive=lambda *_a: {}, steps=lambda _c, _r: list(acts), finish=finish, **more)
+        return job_sources.read_work_report(self.box.report)
+
+    def not_accepted(self):
+        """The child before died after the run was saved and before its last slice task was: core refuses the slice."""
+        raise work_provider.SliceNotAccepted("not_resumable")
+
+    def test_neg_a_restart_while_integrating_delivers_once(self):
+        class Died(BaseException):
+            pass
+
+        def deliver(*args):
+            self.deliver(*args)
+            raise Died  # delivered, but the child is gone before it saw the receipt
+
+        for name, acts in (("slices accepted", [lambda: None]), ("last slice not saved", [self.not_accepted])):
+            with self.subTest(name):
+                self.setUp()
+                self.ready()
+                with self.assertRaises(Died):
+                    self.finish(deliver=deliver)
+                self.assertIs(self.state(), RunState.INTEGRATING)
+                receipts, self.sent = self.sent, {}
+                for _ in range(2):  # no receipt can be read yet: the claim stays open and nothing is sent again
+                    got = self.child(*acts)
+                    self.assertEqual((got["end"], got["reason"].split(":")[0]), ("failed", "delivery_unknown"))
+                self.assertIs(self.state(), RunState.INTEGRATING)
+                self.sent = receipts
+                self.assertEqual(self.child(*acts), {"end": "done", "runs": []})
+                self.assertIs(self.state(), RunState.DONE)
+                self.assertEqual(self.deliveries, [("r", self.commit)])
+
+    def test_a_restart_while_accepting_asks_again(self):
+        for name, acts in (("slices accepted", [lambda: None]), ("last slice not saved", [self.not_accepted])):
+            with self.subTest(name):
+                self.setUp()
+                self.ready(twf.MANUAL)
+                asked = []
+                self.notify = lambda *a: asked.append(a[0]) or type(self).notify(self, *a)
+                for n in (1, 2):
+                    self.assertEqual(self.child(*acts), {"end": "done", "runs": []})
+                    self.assertEqual((self.state(), len(asked)), (RunState.ACCEPTING, n))
+                self.assertEqual(self.deliveries, [])
+                self.assertEqual(self.child(*acts, answer=lambda: self.answer(accepted=(2,))), {"end": "done", "runs": []})
+                self.assertIs(self.state(), RunState.DONE)
+                self.assertEqual(self.deliveries, [("r", self.commit)])
 
 
 def job(sources, job_id):
