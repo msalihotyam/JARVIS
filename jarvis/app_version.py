@@ -185,10 +185,10 @@ def copy_list(body: object, sha: str) -> tuple[int, dict[str, str]] | None:
         return None
     if type(order) is not int or order < 1 or type(files) is not dict:
         return None
-    hashes = cast("dict[str, object]", files)
+    hashes = cast("dict[object, object]", files)
     if not all(type(one) is str and _HASH.fullmatch(one) for one in hashes.values()):
         return None
-    if not all(_inside(name) for name in hashes):
+    if not all(type(name) is str and _inside(name) for name in hashes):
         return None
     return order, cast("dict[str, str]", hashes)
 

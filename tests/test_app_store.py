@@ -412,6 +412,131 @@ class PruneTests(StoreCase):
                 self.assertEqual(result, Pruned((), (self.commits[3 if half else 0],)))
                 self.assertEqual(len(list(self.base.glob(".*/app/jarvis/a.py"))), 1)
 
+    def outside_tree(self):
+        """A folder outside the store with the same names as copy 0 and as the half-made copy 3."""
+        outside = self.tmp / "outside"
+        shutil.copytree(self.base / self.commits[0], outside)
+        (outside / "names.json").write_bytes(b"operator")
+        return outside, lambda: sorted((str(one), one.is_file() and one.read_bytes()) for one in outside.rglob("*"))
+
+    def start(self, half):
+        """A fresh base with one thing to delete: its commit, and what ``self.prune`` needs."""
+        self.fresh()
+        if half:
+            self.half(3)
+            shutil.rmtree(self.base / self.commits[3])
+        return self.commits[3 if half else 0], (2, 1) if half else (3, 2)
+
+    def test_neg_folder_changed_for_a_link_before_it_is_held_is_never_followed(self):
+        outside, inside = self.outside_tree()
+        before = inside()
+        for place in ("", "app", "app/jarvis"):
+            for half in (True, False):
+                with self.subTest(place, half=half):
+                    one, prune_args = self.start(half)
+                    done = []
+
+                    def swap(folder, place=place, done=done):
+                        if not done:  # the rename of the swap itself goes through here too
+                            done.append(folder / place)
+                            os.rename(folder / place, self.base.parent / "aside")
+                            self.junction(folder / place, outside / place)
+                    with self.meanwhile(swap):
+                        self.assertEqual(self.prune(*prune_args), Pruned((), (one,)))
+                    self.assertEqual(inside(), before)
+                    self.assertTrue(os.path.isjunction(done[0]))
+
+    def test_neg_folder_cannot_be_changed_for_a_link_while_its_files_go(self):
+        outside, inside = self.outside_tree()
+        before, listdir, rename = inside(), os.listdir, os.rename
+        for listed, place in (("", ""), ("app", ""), ("app", "app"), ("app/jarvis", ""), ("app/jarvis", "app"),
+                              ("app/jarvis", "app/jarvis")):
+            for half in (True, False):
+                with self.subTest(listed=listed, place=place, half=half):
+                    one, prune_args = self.start(half)
+                    renamed, refused = [], []
+
+                    def swap(path, listed=listed, place=place, renamed=renamed, refused=refused):
+                        if renamed and not refused and Path(path) == renamed[0] / listed:  # checked, not yet read
+                            try:
+                                rename(renamed[0] / place, self.base.parent / "aside")
+                            except PermissionError:
+                                refused.append(True)
+                            else:
+                                refused.append(False)
+                                self.junction(renamed[0] / place, outside / place)
+                        return listdir(path)
+                    with self.meanwhile(renamed.append), patch.object(app_store.os, "listdir", swap):
+                        result = self.prune(*prune_args)
+                    self.assertEqual(inside(), before)
+                    self.assertEqual((refused, result), ([True], Pruned(() if half else (one,), ())))
+
+    def test_neg_base_changed_for_a_link_is_never_followed(self):
+        # Only a whole copy: the open lock file of a half-made one keeps the base where it is.
+        one, prune_args = self.start(False)
+        aside, outside, moved = self.base.parent / "aside", self.base.parent / "outside", []
+
+        def swap(folder):
+            if not moved:  # the renames of the swap itself go through here too
+                moved.append(folder.name)
+                shutil.copytree(self.base, outside)  # the same names, outside the store
+                os.rename(self.base, aside)
+                self.junction(self.base, outside)
+        with self.meanwhile(swap):
+            self.assertEqual(self.prune(*prune_args), Pruned((), (one,)))
+        for store in (outside, aside):
+            self.assertTrue((store / moved[0] / "app/jarvis/a.py").is_file())
+            self.assertTrue((store / moved[0] / "manifest.json").is_file())
+
+    def test_neg_base_cannot_be_changed_while_files_go(self):
+        listdir, rename = os.listdir, os.rename
+        for half in (True, False):
+            with self.subTest(half=half):
+                one, prune_args = self.start(half)
+                renamed, refused = [], []
+
+                def move(path, renamed=renamed, refused=refused):
+                    if renamed and not refused and Path(path) == renamed[0] / "app":
+                        with self.assertRaises(PermissionError):
+                            rename(self.base, self.base.parent / "aside")
+                        refused.append(True)
+                    return listdir(path)
+                with self.meanwhile(renamed.append), patch.object(app_store.os, "listdir", move):
+                    self.assertEqual(self.prune(*prune_args), Pruned(() if half else (one,), ()))
+                self.assertEqual(refused, [True])
+
+    def test_neg_folder_that_cannot_be_held_loses_nothing(self):
+        for half in (True, False):
+            with self.subTest(half=half):
+                one, prune_args = self.start(half)
+                with patch.object(app_store, "_hold", side_effect=PermissionError):
+                    self.assertEqual(self.prune(*prune_args), Pruned((), (one,)))
+                (rest,) = self.base.glob(".*")
+                self.assertTrue((rest / "app/jarvis/a.py").is_file())
+                self.assertTrue((rest / "manifest.json").is_file())
+                self.assertEqual(self.prune(*prune_args).stuck, ())
+
+    def test_app_put_back_before_the_lists_go_keeps_them_for_the_next_call(self):
+        real = os.rmdir
+        for half in (True, False):
+            with self.subTest(half=half):
+                one, prune_args = self.start(half)
+                added = []
+
+                def rmdir(path, added=added):
+                    real(path)
+                    if Path(path).name == "app" and not added:
+                        added.append(Path(path) / "mine.txt")
+                        os.mkdir(path)
+                        added[0].write_bytes(b"operator")
+                with patch.object(app_store.os, "rmdir", rmdir):
+                    self.assertEqual(self.prune(*prune_args), Pruned((), (one,)))
+                self.assertEqual(added[0].read_bytes(), b"operator")
+                self.assertTrue((added[0].parents[1] / "manifest.json").is_file())
+                added[0].unlink()  # without it the same rest goes
+                self.assertEqual(self.prune(*prune_args).stuck, ())
+                self.assertEqual([one for one in os.listdir(self.base) if one.startswith(".")], [])
+
     def test_folders_nested_deeper_than_calls_can_go_are_deleted(self):
         top, depth = self.base / "deep", 60  # short enough for a machine without long paths
         inner = "d/" * depth
@@ -824,6 +949,25 @@ class MakeTests(StoreCase):
             self.refused("copy_failed", make_copy(self.repo, self.commits[0], base))
         (mine,) = base.rglob("mine.txt")
         self.assertEqual(mine.read_bytes(), b"operator")
+
+    def test_neg_list_too_long_to_be_read_again_is_never_written(self):
+        folder = self.base / self.commits[0]
+        longest = len((folder / "manifest.json").read_bytes())
+        names = len(json.dumps(sorted(json.loads((folder / "manifest.json").read_bytes())["files"])))
+        base = self.tmp / "new"
+        base.mkdir()
+        with patch.object(app_store, "_MAX_LIST", longest - 1), \
+                patch.object(app_store.json, "dump", side_effect=AssertionError("the list was written")):
+            self.refused("list_too_long", make_copy(self.repo, self.commits[0], base))
+        self.assertEqual(os.listdir(base), [])
+        with patch.object(app_store, "_MAX_LIST", names - 1), \
+                patch.object(app_store, "export_commit", side_effect=AssertionError("the export was started")):
+            self.refused("list_too_long", make_copy(self.repo, self.commits[0], base))
+        self.assertEqual(os.listdir(base), [])
+        with patch.object(app_store, "_MAX_LIST", longest):
+            copy = make_copy(self.repo, self.commits[0], base)
+            self.assertIsInstance(copy, AppCopy)
+            self.assertEqual(check_copy(base, self.commits[0]), copy)
 
     def test_neg_data_talk_env_and_build_never_copied(self):
         repo, base = new_repo(self.tmp / "repo"), self.tmp / "new"

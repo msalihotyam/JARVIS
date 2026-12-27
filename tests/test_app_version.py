@@ -125,6 +125,12 @@ class ReadCommitTests(Base):
                 files = {"jarvis/a.py": "0" * 64, name: "0" * 64}
                 self.unknown("copy list", self.stored(body=json.dumps({**good, "files": files}).encode()))
 
+    def test_neg_file_name_that_is_no_text_is_refused(self):
+        good = {"schema": 1, "commit": A, "order": 1}
+        for name in (1, None, True, b"a", ("a",)):
+            with self.subTest(name=name):
+                self.assertIsNone(V.copy_list({**good, "files": {"a": "0" * 64, name: "0" * 64}}, A))
+
     def test_neg_manifest_exchanged_for_a_link_after_the_look_is_refused(self):
         body = json.dumps({"schema": 1, "commit": A, "order": 1, "files": {}}).encode()
         code, other = self.stored(body=body), os.path.dirname(self.stored(sha=B, body=body))

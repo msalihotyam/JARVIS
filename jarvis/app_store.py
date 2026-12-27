@@ -12,6 +12,7 @@ a program wrote there) stays and is reported. It renames to ``.old-`` first, whi
 while a file in the copy is open, and the next ``prune`` finishes a deletion that was cut off. After
 the rename it unlinks one by one the files that belong to the copy, and removes only empty folders,
 the lists last: a file that somebody adds meanwhile stays, and so does its folder, which is reported.
+Each folder is held open while files in it go, so that nobody can put a link to other files in its place.
 It also removes the ``.half-`` folder of a ``make_copy`` that was cut off. While that call is alive
 it holds a lock file beside the folder open, and ``prune`` leaves such a folder alone. Windows
 removes the lock file together with the handle, also when the process is killed. Such a folder says
@@ -31,12 +32,13 @@ import secrets
 import stat
 from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from jarvis.app_version import _pairs, copy_list  # pyright: ignore[reportPrivateUsage]
+from jarvis.open_output import _NOFOLLOW, _held_path, _hold  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
 from jarvis.stage_git import _OID, StageGitError, _linked, export_commit, run  # pyright: ignore[reportPrivateUsage]
 
 __all__ = ["KEEP", "AppCopy", "Pruned", "StoreRefused", "check_copy", "list_copies", "make_copy", "prune"]
@@ -102,20 +104,23 @@ def make_copy(repo: str | Path, commit: str, base: str | Path) -> AppCopy | Stor
         if os.path.lexists(root / commit):
             raise _No("exists")
         names = _committed(repo, commit)
+        planned = _fits(json.dumps(sorted(names)))
         # Longer than the final name, so a path that is too long fails here, not after the rename.
         half = root / f".half-{commit}-{secrets.token_hex(4)}"
         with _at_work(half):  # before the folder is there, so prune never sees it without its lock
             half.mkdir()
             try:
                 with open(half / _NAMES, "x", encoding="utf-8", newline="\n") as out:
-                    out.write(json.dumps(sorted(names)))
+                    out.write(planned)
                 export_commit(repo, commit, half / _APP)
                 files = {name: _sha256(half / _APP / name) for name in _files(half / _APP)}
                 if files.keys() != names:
                     raise _No("incomplete")
                 order = 1 + max((copy.order for copy in _copies(root)), default=0)
+                body = {"schema": _SCHEMA, "commit": commit, "order": order, "files": files}
+                _fits(json.dumps(body))
                 with open(half / _LIST, "x", encoding="utf-8", newline="\n") as out:
-                    json.dump({"schema": _SCHEMA, "commit": commit, "order": order, "files": files}, out)
+                    json.dump(body, out)
                 os.unlink(half / _NAMES)
                 os.rename(half, root / commit)  # on Windows this never replaces an existing target
             finally:
@@ -262,24 +267,65 @@ def _names(folder: Path) -> set[str]:
 
 def _clear(folder: Path, files: AbstractSet[str], lists: AbstractSet[str]) -> None:
     """Delete the app folder, and the lists only once it is gone: the next prune still needs them."""
-    if not _gone(folder / _APP):
-        _remove(folder / _APP, files)
-    _remove(folder, lists)
+    with ExitStack() as held:
+        _seize(held, folder)
+        if not _gone(folder / _APP):
+            _remove(folder / _APP, files)
+        if not _gone(folder / _APP):  # put there again meanwhile
+            raise _No("extra_file")
+        _empty(folder, lists)
+    os.rmdir(folder)
 
 
 def _remove(folder: Path, files: AbstractSet[str]) -> None:
     """Delete these files below ``folder``, then the folders; rmdir refuses when anything else is in one."""
-    folders = [(folder, "")]
-    for place, prefix in folders:  # grows on the way: a loop, because a commit may nest deeper than calls can
-        _plain(place)
-        for name in os.listdir(place):
-            info = os.lstat(place / name)
-            if stat.S_ISDIR(info.st_mode):
-                folders.append((place / name, f"{prefix}{name}/"))
-            elif prefix + name in files and not _linked(info) and info.st_nlink == 1:
-                os.unlink(place / name)
-    for place, _ in reversed(folders):
-        os.rmdir(place)
+    with ExitStack() as held:
+        _seize(held, folder)
+        _empty(folder, files)
+    os.rmdir(folder)
+
+
+def _seize(held: ExitStack, folder: Path) -> None:
+    """Hold ``folder``, a real one that is where its path says. Until ``held`` closes, Windows lets
+    nobody rename or replace it or a folder above it."""
+    fd = _hold(held, str(folder), _NOFOLLOW)
+    info = os.fstat(fd)
+    where = os.path.normcase(_held_path(fd)) == os.path.normcase(f"\\\\?\\{folder}")
+    if not where or _linked(info) or not stat.S_ISDIR(info.st_mode):
+        raise _No("linked")
+
+
+def _empty(top: Path, files: AbstractSet[str]) -> None:
+    """Delete these files below ``top``, which the caller holds, and the folders below it."""
+    with ExitStack() as every:  # closes what is still held after an error
+        # The way down, all of it held: a loop, because a commit may nest deeper than calls can.
+        way = [(top, "", every.enter_context(ExitStack()), _unlink(top, "", files))]
+        while way:
+            place, prefix, held, folders = way[-1]
+            if folders:
+                name = folders.pop()
+                held = every.enter_context(ExitStack())
+                _seize(held, place / name)
+                prefix = f"{prefix}{name}/"
+                way.append((place / name, prefix, held, _unlink(place / name, prefix, files)))
+                continue
+            way.pop()
+            held.close()  # rmdir needs that; the folder above is still held
+            if way:
+                with suppress(OSError):  # not empty: it stays, the rest goes, and the caller's rmdir fails
+                    os.rmdir(place)
+
+
+def _unlink(place: Path, prefix: str, files: AbstractSet[str]) -> list[str]:
+    """Delete these files right in ``place``, which the caller holds; return the folders in it."""
+    folders: list[str] = []
+    for name in os.listdir(place):
+        info = os.lstat(place / name)
+        if stat.S_ISDIR(info.st_mode):
+            folders.append(name)
+        elif prefix + name in files and not _linked(info) and info.st_nlink == 1:
+            os.unlink(place / name)
+    return folders
 
 
 def _delete(root: Path, name: str, commit: str, allowed: frozenset[str]) -> None:
@@ -407,6 +453,13 @@ def _record(folder: Path, commit: str) -> _Record:
     if found is None:
         raise _No("bad_list")
     return _Record(*found)
+
+
+def _fits(text: str) -> str:
+    """The JSON ``text`` (ASCII only), if ``_load`` would read a list of this length again."""
+    if len(text) > _MAX_LIST:
+        raise _No("list_too_long")
+    return text
 
 
 def _load(path: Path) -> object:
