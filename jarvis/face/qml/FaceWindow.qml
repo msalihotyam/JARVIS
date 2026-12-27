@@ -802,16 +802,31 @@ Window {
                     anchors.rightMargin: win.t.space_6
                     anchors.verticalCenter: parent.verticalCenter
                     text: "Gördüm"
-                    // One rule for every input: armed only while ONE alert has stood on the screen for standMs, and
-                    // what is sent is the armed alert. Off = a press that has begun is dropped (Qt lets go of it).
+                    // One rule for every input: armed only while ONE alert has stood on the screen for standMs, the button
+                    // at one place of the window and nothing over it; any change starts the time again. What is sent is the
+                    // armed alert. Off = a press that has begun is dropped (Qt lets go of it).
                     property int standMs: 700
-                    readonly property bool covered: drawer.visible || blockMenu.visible || composer.attachOpen   // they can lie over it
+                    readonly property Item over: Overlay.overlay   // holds every open popup until its last frame
+                    readonly property bool covered: drawer.visible || blockMenu.visible || composer.attachOpen
+                        || (over !== null && over.visibleChildren.length > 0) || attachFileDialog.visible || exportDialog.visible
+                    // Read from the items one by one: mapToItem() would not tell when one of them moves.
+                    readonly property string place: {
+                        let x = 0, y = 0
+                        for (let item = alertSeen; item !== null; item = item.parent) {
+                            x += item.x
+                            y += item.y
+                        }
+                        return [x, y, win.sx, win.sy, win.tx, win.ty].join(" ")
+                    }
                     readonly property string standing: visible && panel.enabled && !covered && !win.unseen() ? alertStrip.alert.id : ""
                     property string armedId: ""
+                    property real stoodMs: 0
                     property int undrawn: 0   // frames to wait for: the first may have been under way before the change
                     enabled: armedId !== ""
                     opacity: enabled ? 1 : win.dim
-                    onStandingChanged: {
+                    onStandingChanged: again()
+                    onPlaceChanged: again()
+                    function again() {
                         armedId = ""
                         stand.stop()
                         undrawn = standing === "" ? 0 : 2
@@ -829,14 +844,18 @@ Window {
                             alertSeen.undrawn -= 1
                             if (alertSeen.undrawn > 0)
                                 win.update()
-                            else
-                                stand.restart()
+                            else {
+                                alertSeen.stoodMs = 0
+                                stand.start()
+                            }
                         }
                     }
                     FrameAnimation {
                         id: stand
                         onTriggered: {
-                            if (elapsedTime * 1000 >= alertSeen.standMs) {
+                            // One frame counts for 50 ms at most: a click made while the window was frozen comes after it.
+                            alertSeen.stoodMs += Math.min(frameTime * 1000, 50)
+                            if (alertSeen.stoodMs >= alertSeen.standMs) {
                                 stop()
                                 alertSeen.armedId = alertSeen.standing
                             }

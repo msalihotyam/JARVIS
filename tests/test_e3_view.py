@@ -14,9 +14,9 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from tests import test_wintray2 as T                                         # first: it sets the Qt platform
-from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, QRectF, Qt, QUrl
+from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, QRectF, Qt, QThread, QUrl
 from PySide6.QtGui import QImage, QKeyEvent
-from PySide6.QtQml import QQmlComponent
+from PySide6.QtQml import QQmlComponent, QQmlProperty
 from PySide6.QtTest import QTest
 
 from jarvis import attn_ledger, attn_plan
@@ -632,14 +632,24 @@ class WindowTests(unittest.TestCase):
         self.win.frameSwapped.emit()
         self.assertTrue(clock.property("running"))
 
+    def test_neg_a_window_that_froze_does_not_arm_the_button(self):
+        """While the window is frozen nobody gets an answer, and the clicks of that time wait: the freeze is no standing."""
+        self.open(Service())
+        button, clock, armed = self.item("alertSeen"), self.clock(), []
+        self.assertTrue(shell2.wait_until(lambda: clock.property("running"), shell2.CHECK_FLOOR_MS))
+        clock.triggered.connect(lambda: armed.append(self.armed()))
+        button.setProperty("standMs", 700)
+        QThread.msleep(900)
+        self.assertTrue(shell2.wait_until(lambda: armed, shell2.CHECK_FLOOR_MS))
+        self.assertFalse(armed[0], "the first frame after the freeze armed it")
+
     def test_neg_the_time_of_one_alert_does_not_count_for_the_next(self):
         service = Service()
         self.open(service)
         button = self.item("alertSeen")
-        clock = self.clock()
-        self.assertTrue(shell2.wait_until(lambda: clock.property("elapsedTime") > 0.5, shell2.CHECK_FLOOR_MS))
-        before, times = clock.property("elapsedTime"), []
-        clock.elapsedTimeChanged.connect(lambda: times.append(clock.property("elapsedTime")))
+        self.assertTrue(shell2.wait_until(lambda: button.property("stoodMs") > 500, shell2.CHECK_FLOOR_MS))
+        before, times = button.property("stoodMs"), []
+        button.stoodMsChanged.connect(lambda: times.append(button.property("stoodMs")))
         self.swap(service, OTHER)
         self.assertTrue(shell2.wait_until(lambda: any(t < before for t in times), shell2.CHECK_FLOOR_MS),
                         "it went on from the first alert")
@@ -677,7 +687,10 @@ class WindowTests(unittest.TestCase):
                          lambda: self.win.setProperty("shellState", "reader")),
                 "drawer": (lambda: self.layer("opener", "open"), lambda: self.layer("opener", "close")),
                 "block menu": (lambda: self.layer("wantX", "open"), lambda: self.layer("wantX", "close")),
-                "attach menu": (lambda: self.press("attachButton"), lambda: self.press("attachButton")),
+                "attach menu": (self.attach, self.attach),
+                **{name: (lambda name=name: QMetaObject.invokeMethod(self.child(name), "open"),
+                          lambda name=name: QMetaObject.invokeMethod(self.child(name), "close"))
+                   for name in ("attachFileDialog", "exportDialog")},
                 # the ring while its picture still moves: drawn, but it takes no input (last: this ends the binding)
                 "panel off": (lambda: self.item("panel").setProperty("enabled", False),
                               lambda: self.item("panel").setProperty("enabled", True))}
@@ -719,7 +732,7 @@ class WindowTests(unittest.TestCase):
             act(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, both.center().toPoint())
             self.assertEqual([], self.seen(service))
         self.assertTrue(self.item("attachMenu").isVisible())
-        self.press("attachButton")  # the menu goes; the alert has to stand there again
+        self.attach()  # the menu goes; the alert has to stand there again
         self.assertFalse(self.item("attachMenu").isVisible())
         self.assertFalse(self.armed())
         self.stand()
@@ -761,10 +774,10 @@ class WindowTests(unittest.TestCase):
         return found[0]
 
     def overlays(self):
-        """name -> (the popup, or None for the attach menu; whether the button counts it as covering)."""
-        return {"drawer": (self.popup("opener"), True), "block menu": (self.popup("wantX"), True),
-                "attach menu": (None, True), "brain menu": (self.popup("brainMenu"), False),
-                "control popup": (self.popup("ctlPopup"), False), "block view": (self.popup("blockView"), False)}
+        """name -> the popup, or None for the attach menu."""
+        return {"drawer": self.popup("opener"), "block menu": self.popup("wantX"), "attach menu": None,
+                "brain menu": self.popup("brainMenu"), "control popup": self.popup("ctlPopup"),
+                "block view": self.popup("blockView")}
 
     def test_neg_no_click_on_an_overlay_reaches_the_button(self):
         """The button is set armed by hand under each overlay, so only the overlay itself keeps the click away."""
@@ -772,11 +785,11 @@ class WindowTests(unittest.TestCase):
         service = Attaching()
         self.asked(service, (0, 0, 640, 400))  # the smallest window: everything lies over everything
         layers, button = self.overlays(), self.item("alertSeen")
-        known = {popup for popup, _covers in layers.values() if popup is not None}
+        known = {popup for popup in layers.values() if popup is not None}
         self.assertEqual(["ringMenu"], [o.objectName() for o in self.win.findChildren(QObject)  # in the ring's window
                                         if o.inherits("QQuickPopup") and o not in known])
-        files = next(o for o in self.win.findChildren(QObject) if o.objectName() == "attachFileDialog")
-        for name, (popup, covers) in layers.items():
+        files = self.child("attachFileDialog")
+        for name, popup in layers.items():
             def act(what):
                 if popup is None:
                     self.item("attachMenu").setProperty("shown", what == "open")
@@ -793,7 +806,7 @@ class WindowTests(unittest.TestCase):
                     popup.setProperty("wantY", target.top())
                 self.stand()
                 act("open")
-                self.assertEqual(not covers, self.armed())
+                self.assertFalse(self.armed())
                 own = self.item("attachMenu") if popup is None else popup.property("contentItem").parentItem()
                 modal = popup is not None and popup.property("modal")
                 over = target if modal else target.intersected(box(own))  # a modal one lies over the whole window
@@ -806,6 +819,113 @@ class WindowTests(unittest.TestCase):
                     self.assertNotIn("alert_seen", [d["name"] for d in service.sent], point)
                     QMetaObject.invokeMethod(files, "close")
                 act("close")
+
+    def child(self, name):
+        """A dialog is no item: found by its object name among all objects of the window."""
+        return next(o for o in self.win.findChildren(QObject) if o.objectName() == name)
+
+    def attach(self):
+        """The attach button, and the pointer leaves it: its tooltip lies in the window too."""
+        self.press("attachButton")
+        QTest.mouseMove(self.win, self.at("alertText"))
+
+    def cleared(self, service):
+        """A new alert that has stood there; nothing has been sent and no pointer rests on anything."""
+        service.sent.clear()
+        service.now = model()
+        QTest.mouseMove(self.win, self.at("alertText"))
+        self.settle()
+
+    def twice(self, point):
+        """A double click as Windows sends it; the window draws what the first click did before the second comes."""
+        left, none = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+        QTest.mouseClick(self.win, left, none, point)
+        for _ in range(3):
+            shell2.frame(self, self.win)
+        QTest.mouseDClick(self.win, left, none, point)
+
+    def test_neg_a_double_click_on_cancel_while_a_picture_waits_does_not_close_the_alert(self):
+        """The first click takes the row of the question away, and the button comes under the pointer."""
+        service = Attaching()
+        self.asked(service)
+        self.stand()
+        cancel, before = box(self.item("shotCancel")), box(self.item("alertSeen"))
+        moved = self.footer_after_cancel()
+        reach = cancel.intersected(before.translated(0, moved))
+        self.assertGreater(min(reach.width(), reach.height()), 2, "the button does not come under the pointer")
+        for point in places(reach)[6:19:4]:
+            with self.subTest(point=point):
+                self.asked(service)
+                self.cleared(service)
+                self.stand()
+                self.twice(point)
+                self.assertEqual("", self.face.shotQuestion)
+                self.assertTrue(box(self.item("alertSeen")).contains(point.toPointF()), "it is not under the pointer")
+                self.assertEqual([], [d for d in service.sent if d["name"] == "alert_seen"])
+                self.stand()  # it has stood there: now the click is for it
+                QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+                self.assertEqual([S.ID], [d["alert_id"] for d in service.sent if d["name"] == "alert_seen"])
+
+    def footer_after_cancel(self):
+        """How far down the button goes when the question is gone."""
+        top = box(self.item("alertSeen")).top()
+        self.press("shotCancel")
+        self.settle()
+        return box(self.item("alertSeen")).top() - top
+
+    def test_neg_a_double_click_that_closes_a_popup_does_not_close_the_alert(self):
+        """The first click closes it, the second one lands on what was under it."""
+        for area in ((0, 0, 640, 400), (0, 0, 1366, 728), (0, 0, 1920, 1040)):
+            for prop in ("opener", "brainMenu", "ctlPopup", "blockView"):
+                with self.subTest(prop, area=area):
+                    service = Attaching()
+                    with mock.patch.object(shell2, "AREAS", [area]):
+                        self.open(service)
+                    self.cleared(service)
+                    self.stand()
+                    popup = self.popup(prop)
+                    self.assertEqual(prop != "brainMenu", popup.property("modal"))  # that one lets a press through
+                    QMetaObject.invokeMethod(popup, "open")
+                    shell2.frame(self, self.win)
+                    target = box(self.item("alertSeen")).center().toPoint()
+                    QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, target)
+                    if popup.property("visible"):  # the button is under the popup itself: its own button closes it
+                        QMetaObject.invokeMethod(popup, "close")
+                    self.assertTrue(shell2.wait_until(lambda popup=popup: not popup.property("visible"),
+                                                      shell2.CHECK_FLOOR_MS))
+                    shell2.frame(self, self.win)
+                    self.mouse(QTest.mouseDClick)
+                    self.assertEqual([], [d for d in service.sent if d["name"] == "alert_seen"])
+                    QTest.mouseMove(self.win, self.at("alertText"))
+                    self.stand()
+                    self.mouse(QTest.mouseClick)
+                    self.assertEqual([S.ID], [d["alert_id"] for d in service.sent if d["name"] == "alert_seen"])
+
+    def test_neg_a_button_that_moved_has_to_stand_again(self):
+        """Whatever moves it in the window: the footer, its own strip, the panel, or the picture of a panel that opens."""
+        def add(item, prop, by):
+            return lambda: item.setProperty(prop, item.property(prop) + by)
+        self.open(Service())
+        strip, button = self.item("alertStrip"), self.item("alertSeen")
+        margin = QQmlProperty(button, "anchors.rightMargin", self.engine)
+        ways = {"footer": add(strip.parentItem(), "y", 6), "strip": add(strip, "height", 9),
+                "button": lambda: self.assertTrue(margin.write(margin.read() + 3)),
+                "panel": lambda: self.win.go("full")}
+        for name in ("x", "y", "width", "height"):  # tx, ty, sx, sy
+            ways[name] = lambda: self.win.setProperty("p", 0.5)
+        for name, move in ways.items():
+            with self.subTest(name):
+                if name in ("x", "y", "width", "height"):
+                    rect = dict(zip(("x", "y", "width", "height"), shell2.geo(self.win)))
+                    self.win.setProperty("p", 0.0)
+                    self.win.setProperty("morph", {"from": "", "to": "full", "native": False, "card": False, "ink": 1,
+                                                   "ring": 0, "a": rect, "b": rect | {name: rect[name] - 80}, "union": rect})
+                before = box(button)
+                self.stand()
+                move()
+                self.assertFalse(self.armed())
+                self.assertNotEqual(before, box(button))
+                self.stand()  # and it comes back
 
     def test_the_tray_icon_is_there_while_the_window_is_open(self):
         _show, icon = shell.stow(T.APP, self.win, tray)

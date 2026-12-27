@@ -447,8 +447,10 @@ class QuestionTest(WireCase):
             face.attachScreenshot()  # the slot itself holds too
             APP.processEvents()
         self.assertEqual((len(self.looks), menu.property("shown"), face.shotQuestion), (1, True, SENTENCE))
+        menu.setProperty("shown", False)
         self.click("shotCancel")
         self.assertTrue(entry.isEnabled())
+        menu.setProperty("shown", True)
         self.answer = None
         with self.grab():
             menu.pick()
