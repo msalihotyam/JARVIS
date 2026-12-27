@@ -748,6 +748,8 @@ INTAKE_ENDS = ("awaiting_approval", "building", "rejected", "approved", "still_w
 _INTAKE_FACTS = {"run": re.compile(r"item-[0-9a-f]{16}(-([2-9]|[1-9][0-9]))?"), "plan_hash": re.compile(r"[0-9a-f]{64}"),
                  "plan_size": re.compile(r"small|medium|large"), "session": re.compile(r"[A-Za-z0-9_-]{1,64}")}
 WORK_WAIT = 60.0
+_REFUSAL = re.compile(r"[a-z][a-z_]{0,39}")  # a closed code of the planner, never free text
+REFUSALS_CAP = 5  # == work_intake.MAX_CODES
 REPORT_CAP = 4096
 REASON_CAP = 200
 LOST_CAP = 99
@@ -791,7 +793,8 @@ def read_work_report(path):
 
 
 def read_intake_report(path):
-    """The intake child's {"end", ...facts}, checked at byte level like read_work_report; else None."""
+    """The intake child's {"end", ...facts}, checked at byte level like read_work_report; else None.
+    Only an end that is not good may say "refusals", the codes that tell why there is no plan."""
     got = _report_json(path)
     if type(got) is not dict or type(got.get("end")) is not str or got["end"] not in INTAKE_ENDS:
         return None
@@ -799,7 +802,13 @@ def read_intake_report(path):
     if got["end"] in INTAKE_KEYS:
         if facts != INTAKE_KEYS[got["end"]]:
             return None
-    elif not facts <= set(_INTAKE_FACTS):
+    elif "refusals" in facts:
+        codes = got["refusals"]
+        if type(codes) is not list or not 0 < len(codes) <= REFUSALS_CAP \
+                or not all(type(c) is str and _REFUSAL.fullmatch(c) for c in codes) or len(set(codes)) != len(codes):
+            return None
+        facts.remove("refusals")
+    if not facts <= set(_INTAKE_FACTS):
         return None
     if any(type(got[k]) is not str or not _INTAKE_FACTS[k].fullmatch(got[k]) for k in facts):
         return None

@@ -47,6 +47,7 @@ ENDS = GOOD_ENDS + (
 BRIEF_CAP = 64 * 1024  # bytes of brief JSON
 APPROVAL_TTL_S = 86_400  # as long as the core's read-back approval; the plan's own expiry can shorten it
 PLAN_MAX_S = 30 * 86_400  # a plan that lives longer is a wrong answer, not a plan
+MAX_CODES = 5  # refusal codes in one report
 MAX_RUNS = 99  # runs one item may have: each one after the first follows a rejected plan
 _END_S = 10.0  # how long a killed program and its last output are waited for
 # A last name Windows gives no new folder. Blank ends are judged on the whole real path.
@@ -151,6 +152,47 @@ class PlanModel:
         return work_plan_model.plan_model(context, runner=runner, command=self._command)
 
 
+def _wrong_end(plan, at):
+    """The refusal of an end time that is past or too far ahead, else None. Whole numbers only: the model may
+    answer an expiry no float holds. Its own number is not repeated."""
+    now = int(at.timestamp())
+    if 0 < plan.expires_at - now <= PLAN_MAX_S:
+        return None
+    return Refusal("bad_expires_at", f"expires_at must be after {now} and at most {now + PLAN_MAX_S}")
+
+
+class _InTime:
+    """The plan model with the end time of its answer judged too, for the planner has no clock. A wrong end goes
+    back as a refusal, so it uses up one of the planner's own asks, and the next one hears all that was wrong.
+    ``judge(answer)`` gives the planner's refusals of an answer; ``refusals`` holds those of a wrong end."""
+
+    def __init__(self, model, clock, judge):
+        self._model, self._clock, self._judge, self.refusals = model, clock, judge, ()
+
+    def __call__(self, context):
+        told, self.refusals = self.refusals, ()
+        if told:
+            context = {**context, "refusals": [{"code": r.code, "detail": r.detail} for r in told]}
+        answer = self._model(context)
+        try:
+            text = answer if type(answer) is str else json.dumps(answer, allow_nan=False)
+            if len(text.encode("utf-8", "replace")) > work_planner.MAX_PLAN_BYTES:
+                return answer  # never parsed; the planner refuses it, as every answer that is no plan
+            plan = Plan.from_json(text)
+        except (ValueError, TypeError, RecursionError):
+            return answer
+        wrong = _wrong_end(plan, self._clock())
+        if wrong is None:
+            return answer
+        self.refusals = (*self._judge(answer), wrong)
+        return wrong
+
+
+def _codes(refusals):
+    """The closed codes alone, each once and in their order: a detail can hold the model's own text."""
+    return list(dict.fromkeys(r.code for r in refusals))[:MAX_CODES]
+
+
 def _pairs(argv):
     """{flag: value} when argv is exactly one known flag set with non-empty values, else None.
     Every path is a full one, and on Windows surely on a local drive: no file is touched before that."""
@@ -211,7 +253,7 @@ def main(argv, *, plan_model=None, clock=_utc_now):
     pairs = _pairs(argv)
     if pairs is None:
         return 2
-    facts = {}  # ids, hash and size only, so the line stays far below the reader's 4096-byte cap
+    facts = {}  # ids, hash, size and a few codes only, so the line stays far below the reader's 4096-byte cap
     try:
         end = _work(pairs, plan_model, clock, facts)
     except Exception:  # noqa: BLE001 - the child never raises; the report says how it ended
@@ -375,13 +417,21 @@ def _intake(core, pairs, plan_model, clock, facts):
         return "no_target"
     brief = replace(brief, target_location=target)  # planner, path rules, ledger and card see one path
     root, known = work_planner.brief_facts(brief, large_forced=False)  # it reads the manual examples itself
-    planned = work_planner.plan_project(brief, root, known, plan_model)
+    asked = _InTime(plan_model, clock, lambda answer: getattr(  # judging an answer again asks no model
+        work_planner.plan_project(brief, root, known, lambda _context: answer), "refusals", ()))
+    planned = work_planner.plan_project(brief, root, known, asked)
     if type(planned) is not work_planner.Planned:
-        return "no_model" if getattr(plan_model, "refused", None) else "plan_failed"
+        if getattr(plan_model, "refused", None):
+            return "no_model"
+        facts["refusals"] = _codes(asked.refusals or planned.refusals)
+        return "plan_failed"
     at = clock()  # after the model calls
-    # What approval will need, before the run exists, so a refused item can be taken in again. Whole
-    # numbers only: the model may answer an expiry no float holds.
-    if not planned.plan.slices or not 0 < planned.plan.expires_at - int(at.timestamp()) <= PLAN_MAX_S:
+    # What approval will need, before the run exists, so a refused item can be taken in again.
+    if not planned.plan.slices:
+        return "plan_failed"
+    wrong = _wrong_end(planned.plan, at)
+    if wrong is not None:  # it ran out since its answer
+        facts["refusals"] = _codes([wrong])
         return "plan_failed"
     try:  # the ledger names a step after its slice, and only once the run is building
         for ordinal, piece in enumerate(planned.plan.slices, start=1):

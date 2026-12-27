@@ -113,12 +113,12 @@ class FirstUseTests(Journey):
 
     def test_a_plan_with_twelve_steps_is_asked_again_and_comes_back_smaller(self):
         report = self.ask(self.pieces(12), self.pieces(5))
-        self.assertEqual([("too_many_children", "12")], self.told())
+        self.assertEqual([("too_many_children", "12 slices, at most 5")], self.told())
         self.assertEqual("awaiting_approval", report["end"])
         self.assertEqual({"end": "already_taken"}, self.ask())
 
     def test_a_plan_that_stays_at_twelve_steps_ends_and_can_be_tried_again(self):
-        self.assertEqual({"end": "plan_failed"}, self.ask(*[self.pieces(12)] * 3))
+        self.assertEqual({"end": "plan_failed", "refusals": ["too_many_children"]}, self.ask(*[self.pieces(12)] * 3))
         self.assertIsNone(self.memory.latest_work_run(RUN))
         self.assertEqual("awaiting_approval", self.ask(self.plan())["end"])
 
@@ -126,7 +126,7 @@ class FirstUseTests(Journey):
         for path in ("../other/a.py", str(self.dir / "other" / "a.py"), "C:/Windows/a.py"):
             with self.subTest(path=path):
                 bad = self.plan(targets=[path], slices=[{**SLICE, "targets": [path]}])
-                self.assertEqual({"end": "plan_failed"}, self.ask(bad, bad, bad))
+                self.assertEqual({"end": "plan_failed", "refusals": ["path_escape"]}, self.ask(bad, bad, bad))
                 self.assertIn(path, " ".join(detail for _code, detail in self.told()))
                 self.assertIsNone(self.memory.latest_work_run(RUN))
         self.assertEqual("awaiting_approval", self.ask(bad, self.plan())["end"])
@@ -134,14 +134,15 @@ class FirstUseTests(Journey):
     def test_text_around_the_json_is_named_to_the_model_and_the_bare_plan_is_taken(self):
         for around in ("Here is the plan:\n%s", "```json\n%s\n```", "%s\nTell me if you want changes."):
             with self.subTest(around=around):
-                self.assertEqual({"end": "plan_failed"}, self.ask(*[around % self.plan()] * 3))
+                self.assertEqual({"end": "plan_failed", "refusals": ["model_error"]},
+                                 self.ask(*[around % self.plan()] * 3))
                 self.assertEqual([("model_error", "non_json_answer")], self.told())
         self.assertEqual("awaiting_approval", self.ask(around % self.plan(), self.plan())["end"])
 
     def test_an_empty_answer_is_named_to_the_model_and_ends_after_three_asks(self):
         for empty in ("", "  \n", "null", "[]"):
             with self.subTest(empty=empty):
-                self.assertEqual({"end": "plan_failed"}, self.ask(empty, empty, empty))
+                self.assertEqual({"end": "plan_failed", "refusals": ["model_error"]}, self.ask(empty, empty, empty))
                 self.assertEqual(3, len(self.contexts))
                 self.assertEqual([("model_error", "non_json_answer")], self.told())
                 self.assertIsNone(self.memory.latest_work_run(RUN))
@@ -165,7 +166,7 @@ class FirstUseTests(Journey):
         for name in ("tarif-göster", "ışık", "tarif ekle", "tarif_ekle", "-tarif", "t" * 41):
             with self.subTest(name=name):
                 bad = self.plan(slices=[{**SLICE, "slice_id": name}])
-                self.assertEqual({"end": "plan_failed"}, self.ask(bad, bad, bad))
+                self.assertEqual({"end": "plan_failed", "refusals": ["bad_slice_id"]}, self.ask(bad, bad, bad))
                 (code, detail), = self.told()
                 self.assertEqual("bad_slice_id", code)
                 self.assertIn("slice 1", detail)

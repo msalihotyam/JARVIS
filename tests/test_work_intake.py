@@ -12,17 +12,19 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import app_home, work_intake
+from jarvis import app_home, job_sources, work_intake, work_planner
 from jarvis.core import AgentCore
 from jarvis.face.proposals import item_id
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
 from jarvis.work_ledger import RunState, WorkLedgerError
+from jarvis.work_plan import Refusal
 from jarvis.work_provider import Refused, slice_steps
 from tests.adversarial import HOSTILE_PATH_PARTS, each
 from tests.test_work_clarify_dialog import REST
@@ -128,7 +130,8 @@ class IntakeRefusalTests(IntakeBase):
     def test_expired_plan_is_refused(self):
         for expires_at in (int(NOW.timestamp()), int(NOW.timestamp()) - 1):
             with self.subTest(expires_at=expires_at):
-                self.assertEqual({"end": "plan_failed"}, self.intake(self.plan(expires_at=expires_at)))
+                self.assertEqual({"end": "plan_failed", "refusals": ["bad_expires_at"]},
+                                 self.intake(*[self.plan(expires_at=expires_at)] * 3))
                 self.assertIsNone(self.memory.latest_work_run(RUN))
         # nothing was taken, so the same item can come in again with a fresh plan
         report = self.intake(self.plan(expires_at=int(NOW.timestamp()) + 60))
@@ -415,7 +418,7 @@ class IntakeRefusalTests(IntakeBase):
         self.assertIsNone(self.memory.latest_work_run(RUN))
 
     def test_refused_plan_leaves_no_run(self):
-        self.assertEqual({"end": "plan_failed"}, self.intake(*["not a plan"] * 3))
+        self.assertEqual({"end": "plan_failed", "refusals": ["schema"]}, self.intake(*["not a plan"] * 3))
         self.assertIsNone(self.memory.latest_work_run(RUN))
 
     def test_unknown_run_is_refused(self):
@@ -682,32 +685,134 @@ class IntakeTargetTests(IntakeBase):
         self.assertTakenAs(real, self.dir / "link")
 
 
+class IntakeRefusalWordsTests(IntakeBase):
+    """PLANWORDS1: a refused plan says why, to the model on its next ask and in the report."""
+
+    PAST, FAR = START - 1, START + 30 * 86_400 + 1
+    TOLD = {"code": "bad_expires_at",
+            "detail": f"expires_at must be after {START} and at most {START + 30 * 86_400}"}
+
+    def told(self, *replies):
+        """(report, the refusals each ask after the first was told of)."""
+        planner = FakePlanner(*replies)
+        report = self.run_main(self.argv("intake"), planner)
+        self.assertEqual([], planner.calls[0]["refusals"])
+        return report, [call["refusals"] for call in planner.calls[1:]]
+
+    def test_neg_no_free_text_of_the_model_reaches_the_report(self):
+        secret = "../model-says-hello"
+        bad = self.plan(targets=[secret], slices=[{**SLICE, "targets": [secret], "slice_id": "model says hello"}])
+        extra = json.dumps({**json.loads(self.plan()), "model-says-hello": 1})
+        for reply, codes in ((bad, ["path_escape", "bad_slice_id"]), (extra, ["schema"]),
+                             ("model-says-hello", ["schema"])):
+            with self.subTest(codes=codes):
+                self.assertEqual({"end": "plan_failed", "refusals": codes}, self.intake(reply, reply, reply))
+                raw = self.report_path.read_bytes()
+                self.assertNotIn(b"hello", raw)
+                self.assertLess(len(raw), job_sources.REPORT_CAP)
+
+    def test_neg_the_number_of_asks_does_not_grow(self):
+        past, far, other = self.plan(expires_at=self.PAST), self.plan(expires_at=self.FAR), "not a plan"
+        for replies in ((past, past, past), (other, past, far), (past, other, past), (far, far, other)):
+            with self.subTest(replies=[r[:9] for r in replies]):
+                planner = FakePlanner(*replies, self.plan())  # a fourth ask would be answered well
+                self.assertEqual("plan_failed", self.run_main(self.argv("intake"), planner)["end"])
+                self.assertEqual(work_planner.MAX_REASKS + 1, len(planner.calls))
+                self.assertIsNone(self.memory.latest_work_run(RUN))
+
+    def test_neg_at_most_five_codes_each_once_and_in_order(self):
+        given = [Refusal(code, "free text") for code in "b a b c a f e d g".split()]
+        self.assertEqual(["b", "a", "c", "f", "e"], work_intake._codes(given))
+        self.assertEqual(job_sources.REFUSALS_CAP, work_intake.MAX_CODES)
+
+    def test_neg_an_answer_over_the_cap_is_not_parsed_for_its_end_time(self):
+        big = self.plan(goal="x" * work_planner.MAX_PLAN_BYTES, expires_at=self.PAST)
+        self.assertEqual({"end": "plan_failed", "refusals": ["oversized"]}, self.intake(big, big, big))
+
+    def test_neg_a_plan_that_ran_out_after_its_answer_is_refused(self):
+        real = work_planner.plan_project
+
+        def slow(*args, **kwargs):
+            planned = real(*args, **kwargs)
+            self.now = NOW + timedelta(seconds=60)
+            return planned
+
+        with mock.patch.object(work_planner, "plan_project", slow):
+            report = self.intake(self.plan(expires_at=START + 60))
+        self.assertEqual({"end": "plan_failed", "refusals": ["bad_expires_at"]}, report)
+        self.assertEqual(1, self.asked)
+        self.assertIsNone(self.memory.latest_work_run(RUN))
+
+    def test_neg_a_plan_without_slices_stores_no_run_when_the_planner_lets_it_through(self):
+        real = work_planner.plan_project
+
+        def lax(*args, **kwargs):
+            planned = real(*args, **kwargs)
+            return replace(planned, plan=replace(planned.plan, slices=()))
+
+        with mock.patch.object(work_planner, "plan_project", lax):
+            self.assertEqual({"end": "plan_failed"}, self.intake())
+        self.assertIsNone(self.memory.latest_work_run(RUN))
+
+    def test_the_report_carries_the_refusal_codes(self):
+        bad = self.plan(slices=[{**SLICE, "slice_id": "s_1"}], child_count=6, expires_at=self.PAST)
+        report = self.intake(bad, bad, bad)
+        self.assertEqual({"end": "plan_failed", "refusals": ["too_many_children", "bad_slice_id", "bad_expires_at"]},
+                         report)
+        self.assertEqual(report, job_sources.read_intake_report(self.report_path))
+        self.assertNotIn("refusals", self.intake(bad, self.plan()))  # a plan in the end: nothing to explain
+
+    def test_a_past_end_time_is_asked_again(self):
+        for expires_at in (self.PAST, START, self.FAR, 10 ** 400):
+            with self.subTest(digits=len(str(expires_at)), past=expires_at <= START):
+                report, told = self.told(self.plan(expires_at=expires_at), "not a plan", "not a plan")
+                self.assertEqual([self.TOLD], told[0])
+                self.assertEqual(["schema"], [r["code"] for r in told[1]])  # what was wrong last, no more
+                self.assertEqual(["schema"], report["refusals"])
+        report, told = self.told(json.loads(self.plan(expires_at=self.PAST)), self.plan())  # an object, not a text
+        self.assertEqual(("awaiting_approval", [[self.TOLD]]), (report["end"], told))
+
+    def test_a_wrong_end_time_is_told_with_all_else_that_was_wrong(self):
+        bad = self.plan(slices=[{**SLICE, "slice_id": "s_1"}], expires_at=self.PAST)
+        _report, told = self.told(bad, self.plan())
+        self.assertEqual(["bad_slice_id", "bad_expires_at"], [r["code"] for r in told[0]])
+        self.assertEqual(self.TOLD, told[0][1])
+
+    def test_a_model_that_answers_a_refusal_or_no_json_is_left_to_the_planner(self):
+        for reply in (Refusal("timeout", "words"), {"goal": float("nan")}, None):
+            with self.subTest(reply=reply):
+                report = self.run_main(self.argv("intake"), lambda context: reply)
+                self.assertEqual("plan_failed", report["end"])
+                self.assertEqual(1, len(report["refusals"]))
+                self.assertIn(report["refusals"][0], ("model_error", "schema"))
+
+
 class IntakePlanTests(IntakeBase):
     """Everything approval needs is checked before the run is stored."""
 
-    def assertNotTaken(self, reply, asks=1):
-        self.assertEqual({"end": "plan_failed"}, self.intake(*[reply] * asks))
-        self.assertEqual(asks, self.asked)
+    def assertNotTaken(self, reply, *codes):
+        self.assertEqual({"end": "plan_failed", "refusals": [*codes]}, self.intake(*[reply] * 3))
+        self.assertEqual(3, self.asked)
         self.assertIsNone(self.memory.latest_work_run(RUN))
 
     def test_expiry_too_far_away_is_refused(self):
         for expires_at in (START + 30 * 86_400 + 1, 10 ** 17, 10 ** 400):
             with self.subTest(digits=len(str(expires_at))):
-                self.assertNotTaken(self.plan(expires_at=expires_at))
+                self.assertNotTaken(self.plan(expires_at=expires_at), "bad_expires_at")
         taken = self.intake(self.plan(expires_at=START + 30 * 86_400))
         self.assertEqual("building", self.approve(taken["plan_hash"])["end"])
 
     def test_slice_the_ledger_cannot_name_is_refused(self):
         for bad in ("s_1", "a.b", "-x", "slice 1", "a" * 41):
             with self.subTest(bad):
-                self.assertNotTaken(self.plan(slices=[SLICE, {**SLICE, "slice_id": bad}], child_count=2), asks=3)
+                self.assertNotTaken(self.plan(slices=[SLICE, {**SLICE, "slice_id": bad}], child_count=2), "bad_slice_id")
         taken = self.intake(self.plan(slices=[{**SLICE, "slice_id": "S-1"}]))  # the ledger lowers it
         self.assertEqual("building", self.approve(taken["plan_hash"])["end"])
 
     def test_plan_without_slices_is_refused(self):
         # only a brief of manual examples lets such a plan through the planner's own coverage check
         self.write_brief(acceptance_examples=[{"text": "looks right", "manual": True}])
-        self.assertNotTaken(self.plan(slices=[], child_count=0), asks=3)
+        self.assertNotTaken(self.plan(slices=[], child_count=0), "no_slices")
         self.assertEqual("awaiting_approval", self.intake()["end"])
 
     def test_stop_between_the_ledger_writes_is_carried_on(self):
@@ -934,7 +1039,8 @@ class IntakePlanModelTests(IntakeBase):
 
     def test_one_lookup_serves_every_plan_attempt(self):
         runner = FakeRunner(self.plan(slices=[], child_count=0))  # a plan that the planner refuses and asks again
-        self.assertEqual({"end": "plan_failed"}, self.run_main(self.argv("intake"), self.model(runner)))
+        self.assertEqual({"end": "plan_failed", "refusals": ["uncovered_example", "no_slices"]},
+                         self.run_main(self.argv("intake"), self.model(runner)))
         self.assertEqual((3, 1), (len(runner.starts), self.looked))
 
     def test_neg_the_program_is_not_looked_up_for_any_other_run(self):

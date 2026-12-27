@@ -710,6 +710,23 @@ class IntakeReportTest(unittest.TestCase):
         self.assertIsNone(self.read({"end": "rejected", "run": self.RUN}))
         self.assertIsNone(self.read({"end": "rejected", "plan_hash": self.HASH}))
 
+    def test_the_refusal_codes_of_a_failed_plan_are_read(self):
+        for value in ({"end": "plan_failed", "refusals": ["schema"]},
+                      {"end": "plan_failed", "run": self.RUN, "refusals": ["a", "b_c", "d", "e", "f" * 40]}):
+            with self.subTest(value=value):
+                self.assertEqual(self.read(value), value)
+
+    def test_neg_refusals_of_another_form_are_refused(self):
+        for bad in ([], list("abcdef"), ["schema", "schema"], ["Schema"], ["two words"], ["schema\n"], ["f" * 41],
+                    [""], [1], [None], [["schema"]], [{}], "schema", {"schema": 1}, None, 1, True):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.read({"end": "plan_failed", "refusals": bad}))
+        self.assertIsNone(self.read({"end": "plan_failed", "refusals": ["schema"], "why": "schema"}))
+        self.assertIsNone(self.read({"end": "plan_failed", "refusals": ["schema"], "run": "x"}))
+        for good in (self.waiting(refusals=["schema"]), self.building(refusals=["schema"])):
+            with self.subTest(good=good["end"]):
+                self.assertIsNone(self.read(good))
+
     def test_a_missing_or_broken_file_is_none(self):
         self.assertIsNone(src.read_intake_report(pathlib.Path("no-such-dir") / "none.json"))
         for path in (None, 3, "", "a\0b"):

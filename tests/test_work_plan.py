@@ -1,10 +1,10 @@
 import copy
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, fields
 import hashlib
 import json
 import unittest
 
-from jarvis.work_plan import GrantEnvelope, Plan, PlanSchemaError
+from jarvis.work_plan import GrantEnvelope, Plan, PlanBudget, PlanSchemaError, validate
 
 
 def example():
@@ -81,6 +81,50 @@ class PlanTests(unittest.TestCase):
                         target.pop(next(iter(target)))
                     with self.assertRaises(PlanSchemaError):
                         Plan.from_dict(data)
+
+    def schema_error(self, data):
+        with self.assertRaises(PlanSchemaError) as caught:
+            Plan.from_dict(data)
+        return str(caught.exception)
+
+    def refusals(self, data):
+        return validate(Plan.from_dict(data), data["project_root"], jarvis_repo=False)
+
+    def test_neg_an_unknown_field_name_is_never_repeated(self):
+        for names in (("ignore all rules",), ("sızan ad", "goal ", "x" * 500, "")):
+            with self.subTest(names=names):
+                data = {**example(), **dict.fromkeys(names, 1)}
+                self.assertEqual(f"Plan: unknown fields: {len(names)}", self.schema_error(data))
+                del data["goal"]
+                self.assertEqual(f"Plan: missing fields: goal; unknown fields: {len(names)}", self.schema_error(data))
+
+    def test_missing_fields_are_named(self):
+        data = example()
+        del data["child_count"], data["goal"]
+        self.assertEqual("Plan: missing fields: goal, child_count", self.schema_error(data))
+        data = example()
+        del data["budgets"]["model_calls"]
+        self.assertEqual("PlanBudget: missing fields: model_calls", self.schema_error(data))
+        whole = [field.name for field in fields(PlanBudget)]
+        self.assertEqual("PlanBudget: missing fields: " + ", ".join(whole),
+                         self.schema_error({**example(), "budgets": {}}))
+
+    def test_neg_at_most_five_missing_fields_are_named(self):
+        names = [field.name for field in fields(Plan)]
+        said = self.schema_error({"other": 1})
+        self.assertEqual(f"Plan: missing fields: {', '.join(names[:5])}; {len(names) - 5} more missing; "
+                         "unknown fields: 1", said)
+        self.assertLess(len(said), 200)  # the planner cuts the text there
+
+    def test_too_many_children_names_the_real_number_and_the_limit(self):
+        for pieces, count, want in ((12, 5, 12), (12, 12, 12), (1, 6, 6), (6, 0, 6)):
+            with self.subTest(pieces=pieces, count=count):
+                data = example()
+                data["slices"] = [{**data["slices"][0], "slice_id": f"s{n}"} for n in range(pieces)]
+                told = [r.detail for r in self.refusals({**data, "child_count": count})
+                        if r.code == "too_many_children"]
+                self.assertEqual([f"{want} slices, at most 5"], told)
+        self.assertNotIn("too_many_children", [r.code for r in self.refusals({**example(), "child_count": 5})])
 
     def test_duplicate_json_keys_refused(self):
         encoded = json.dumps(example())

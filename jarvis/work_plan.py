@@ -19,6 +19,10 @@ import unicodedata
 from urllib.parse import unquote
 
 
+MAX_CHILDREN = 5  # slices of one plan
+MAX_NAMED = 5  # missing fields named in one schema error
+
+
 class PlanSchemaError(ValueError):
     """Input does not match the closed plan schema."""
 
@@ -47,9 +51,16 @@ def _strings(value):
 def _object(cls, value, converters=None):
     if type(value) is not dict:
         raise PlanSchemaError(f"{cls.__name__}: expected object")
-    expected = {field.name for field in fields(cls)}
-    if set(value) != expected:
-        raise PlanSchemaError(f"{cls.__name__}: missing or unknown fields")
+    names = [field.name for field in fields(cls)]
+    missing = [name for name in names if name not in value]
+    unknown = len(value) - (len(names) - len(missing))
+    if missing or unknown:  # an unknown name is the model's own text, so it is counted and never repeated
+        said = [f"missing fields: {', '.join(missing[:MAX_NAMED])}"] if missing else []
+        if len(missing) > MAX_NAMED:
+            said.append(f"{len(missing) - MAX_NAMED} more missing")
+        if unknown:
+            said.append(f"unknown fields: {unknown}")
+        raise PlanSchemaError(f"{cls.__name__}: {'; '.join(said)}")
     result = dict(value)
     for key, convert in (converters or {}).items():
         result[key] = convert(result[key])
@@ -746,8 +757,9 @@ def validate(plan, project_root, *, jarvis_repo, repo_prefix=None):
         for check_id in item.check_ids:
             if check_id not in check_ids:
                 refusals.append(Refusal("unknown_check", check_id))
-    if max(plan.child_count, len(plan.slices)) > 5:
-        refusals.append(Refusal("too_many_children", str(plan.child_count)))
+    count = max(plan.child_count, len(plan.slices))
+    if count > MAX_CHILDREN:
+        refusals.append(Refusal("too_many_children", f"{count} slices, at most {MAX_CHILDREN}"))
     return refusals
 
 
