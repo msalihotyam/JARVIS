@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest import mock
 
 from jarvis import work_plan
 from jarvis.work_plan import GrantEnvelope, Plan, PlanBudget, PlanSchemaError, validate
@@ -180,12 +181,50 @@ class PlanTests(unittest.TestCase):
         self.assertEqual({"a.py": "file"}, work_plan.scope(plan, "projects/demo", jarvis_repo=False, size="medium"))
 
     def test_the_planner_prompt_states_the_limits_validate_holds(self):
+        # No caller names a size yet, so the one limit every caller holds is the prompt's number.
         from jarvis.work_plan_model import PLAN_PROMPT
-        self.assertIn("- slices: 1 to 15 objects, in build order,", PLAN_PROMPT)
-        self.assertIn("- child_count: number of slices: at most 5 in a small project, at most\n"
-                      "  15 in a medium one and 15 in a large one.\n", PLAN_PROMPT)
-        self.assertNotIn("at most 5.", PLAN_PROMPT)
+        self.assertEqual(5, work_plan.MAX_CHILDREN)
+        self.assertIn("- slices: 1 to 5 objects, in build order,", PLAN_PROMPT)
+        self.assertIn("- child_count: number of slices, at most 5.\n", PLAN_PROMPT)
+        self.assertNotIn("15", PLAN_PROMPT.split("- slices:")[1].split("- targets:")[0])
+        self.assertNotIn("medium one and", PLAN_PROMPT.split("- child_count:")[1])
+        self.assertEqual([("too_many_children", "6 slices, at most 5")], self.sized(6))  # as the callers call it
+        self.assertEqual([], self.sized(5))
         self.assertEqual({"small": 5, "medium": 15, "large": 15}, work_plan.MAX_CHILDREN_BY_SIZE)
+
+    def test_neg_the_planner_refuses_the_sixth_slice_the_prompt_forbids(self):
+        from jarvis import work_planner
+        data = example()
+        data["slices"] = [{**data["slices"][0], "slice_id": f"s{n}"} for n in range(6)]
+        facts = {"target_folders": ["projects/demo"], "existing_repo": True, "outgoing_actions": False,
+                 "money_actions": False, "manual_checks": False, "jarvis_repo": False}
+        for pieces in (6, 15):
+            with self.subTest(pieces=pieces), mock.patch.object(work_planner, "uncovered", return_value=[]):
+                data["slices"] = [{**data["slices"][0], "slice_id": f"s{n}"} for n in range(pieces)]
+                told = work_planner._check(json.dumps({**data, "child_count": pieces}), None, "projects/demo",
+                                           facts, [None])
+                self.assertEqual([work_plan.Refusal("too_many_children", f"{pieces} slices, at most 5")], told)
+        with mock.patch.object(work_planner, "uncovered", return_value=[]):
+            data["slices"] = data["slices"][:5]
+            kept = work_planner._check(json.dumps({**data, "child_count": 5}), None, "projects/demo", facts, [None])
+        self.assertEqual(5, len(kept.plan.slices))  # the prompt's own number goes through
+
+    def test_neg_no_caller_names_a_size_while_the_prompt_states_one_limit(self):
+        # The day a caller passes size, this fails: the prompt must then state that caller's limits too.
+        import ast
+        calls = []
+        for path in sorted(Path(work_plan.__file__).parent.glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            if "work_plan" not in text or path.name == "work_plan.py":
+                continue
+            for node in ast.walk(ast.parse(text)):
+                name = getattr(getattr(node, "func", None), "id", getattr(getattr(node, "func", None), "attr", ""))
+                if type(node) is ast.Call and name in ("validate", "validate_work_plan", "scope") and any(
+                        word.arg == "jarvis_repo" for word in node.keywords):
+                    calls.append((path.name, any(word.arg in ("size", None) for word in node.keywords)))
+        self.assertEqual([], [name for name, sized in calls if sized])
+        self.assertLessEqual({"core.py", "work_live_ports.py", "work_planner.py", "work_proc.py"},
+                             {name for name, _ in calls})
 
     def test_duplicate_json_keys_refused(self):
         encoded = json.dumps(example())
