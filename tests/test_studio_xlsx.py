@@ -3483,6 +3483,126 @@ class ExactTests(unittest.TestCase):  # PK4XLSX1: numbers and dates as the file 
         self.assertEqual(studio_xlsx.read_cells(plain), {"S1": {(1, 1): ("text", "open")}})
         self.assertIsInstance(studio_xlsx.derive_report(plain, [self.TAIL]), studio_xlsx.Derived)
 
+    def refused(self, raw, derived="not_editable:lost", read="cells_unread"):
+        self.assertEqual(studio_xlsx.read_cells(raw), Refused(read))
+        self.assertEqual(studio_xlsx.derive_report(raw, [self.TAIL]), Refused(derived))
+
+    def test_neg_inline_text_beside_a_formula_is_refused(self):  # PK4XLSX1FIX F8
+        if self.absent():
+            return
+        for mark, formula in (("inlineStr", "<f>1+1</f>"), ("str", "<f>1+1</f>"), ("inlineStr", "<f/>"),
+                              ("inlineStr", '<f t="shared" ref="A1:A2" si="0">1+1</f>')):
+            for text in ("<is><t>secret</t></is>", "<is><r><t>secret</t></r></is>"):
+                with self.subTest(mark=mark, formula=formula, text=text):
+                    self.refused(self.cell_file('<c r="A1" t="%s">%s%s</c>' % (mark, formula, text)), "not_editable:content")
+
+    def test_neg_no_text_of_a_cell_is_left_out(self):  # PK4XLSX1FIX F9: the runs of a rich text, a second value
+        if self.absent():
+            return
+        for inner in ("<is><r><t>secret</t></r></is>", "<is><t>open</t><r><t>secret</t></r></is>",
+                      '<is><t>open</t><rPh sb="0" eb="1"><t>secret</t></rPh></is>',
+                      "<is><t>open</t></is><is><t>secret</t></is>", "<is><t>open</t><x:t>secret</x:t></is>"):
+            with self.subTest(inner=inner):
+                self.assertEqual(studio_xlsx.read_cells(self.cell_file('<c r="A1" t="inlineStr">%s</c>' % inner)),
+                                 Refused("cells_unread"))
+        for inner in ("<is>secret<t>open</t></is>", "<is><t>open</t>secret</is>"):
+            with self.subTest(inner=inner):
+                self.assertEqual(studio_xlsx.read_cells(self.cell_file('<c r="A1" t="inlineStr">%s</c>' % inner)),
+                                 Refused("cells_unread"))
+        for cells in ('secret<c r="A1"/>', '<c r="A1"/>secret'):
+            with self.subTest(cells=cells):
+                self.assertEqual(studio_xlsx.read_cells(self.cell_file(cells)), Refused("cells_unread"))
+        self.assertEqual(studio_xlsx.read_cells(self.cell_file('\n <c r="A1">\n <v>1</v>\n </c>\n ')),
+                         {"S1": {(1, 1): ("number", 1.0)}})  # the line breaks of a file written to be read
+        for inner in ("<v>1</v><v>2</v>", "<v>1</v><x:v>2</x:v>", "<v>1</v>secret", "secret<v>1</v>", "secret",
+                      "<v>1</v><foo>secret</foo>", '<v>1</v><foo val="secret"/>'):
+            with self.subTest(inner=inner):
+                self.assertEqual(studio_xlsx.read_cells(self.cell_file('<c r="A1">%s</c>' % inner)), Refused("cells_unread"))
+
+    def test_neg_a_number_no_float_holds_is_refused(self):  # PK4XLSX1FIX F2
+        if self.absent():
+            return
+        for text in ("1e-400", "\u0661e-400", "-0.0001E-400", "0." + "0" * 400 + "1", "1e400", "-1E+400"):
+            with self.subTest(text=text[:20]):
+                self.refused(self.cell_file('<c r="A1"><v>%s</v></c>' % text))
+        for text, value in (("0e-400", 0.0), ("0.000", 0.0), ("5e-324", 5e-324), ("1e308", 1e308)):
+            with self.subTest(text=text):
+                self.assertEqual(studio_xlsx.read_cells(self.cell_file('<c r="A1"><v>%s</v></c>' % text)),
+                                 {"S1": {(1, 1): ("number", value)}})
+
+    def test_neg_a_range_that_runs_backwards_is_refused(self):  # PK4XLSX1FIX F5
+        """Its count was below zero and gave the cells back that the next range then took."""
+        if self.absent():
+            return
+        merge = '<mergeCells count="2"><mergeCell ref="%s"/><mergeCell ref="A5:J9"/></mergeCells>'
+        link = '<hyperlinks><hyperlink ref="%s" location="S1!A1"/><hyperlink ref="A5:J9" location="S1!A1"/></hyperlinks>'
+        for form in (merge, link):
+            for ref in ("D1:A1", "A4:A1", "D1:A4", "A4:D1"):
+                with self.subTest(form=form[:12], ref=ref):
+                    self.assertEqual(studio_xlsx.read_cells(self.cell_file("", after=form % ref)), Refused("cells_unread"))
+        with mock.patch.object(studio_xlsx, "MAX_TOTAL_CELLS", 40):
+            for ref, code in (("D1:A100", "cells_unread"), ("A1:D1", "too_large:cells")):
+                self.assertEqual(studio_xlsx.read_cells(self.cell_file("", after=merge % ref)), Refused(code))
+
+    def test_neg_empty_cells_are_counted(self):  # PK4XLSX1FIX F7
+        if self.absent():
+            return
+        for cells in ('<c r="A1"/><c r="B1"/><c r="C1" s="1"/>', '<c r="A1"><v>1</v></c><c r="B1"><v/></c><c r="C1"/>'):
+            with self.subTest(cells=cells):
+                with mock.patch.object(studio_xlsx, "MAX_TOTAL_CELLS", 2):
+                    self.assertEqual(studio_xlsx.read_cells(self.cell_file(cells)), Refused("too_large:cells"))
+                with mock.patch.object(studio_xlsx, "MAX_TOTAL_CELLS", 3):
+                    self.assertIsInstance(studio_xlsx.read_cells(self.cell_file(cells)), dict)
+
+    def test_neg_two_sheets_on_one_part_are_refused(self):  # PK4XLSX1FIX F7
+        if self.absent():
+            return
+        for second in ("worksheets/sheet1.xml", "/xl/worksheets/sheet1.xml", "../xl/worksheets/sheet1.xml"):
+            with self.subTest(second=second):
+                raw = editable_bytes(book=workbook_part("<calcPr/>", ("S1", "S2")), rels=rels_part(
+                    ("worksheet", "worksheets/sheet1.xml"), ("worksheet", second)))
+                self.assertIsInstance(studio_xlsx.read_cells(raw), Refused)
+                self.assertIsInstance(studio_xlsx.derive_report(raw, [self.TAIL]), Refused)
+
+    def test_a_shared_string_is_decoded_once(self):  # PK4XLSX1FIX F6
+        if self.absent():
+            return
+        cells = "".join('<c r="%s1" t="s"><v>0</v></c>' % column for column in "ABC")
+        found = studio_xlsx.read_cells(self.cell_file(cells, strings=("_x0041_" + "b" * 50,)))["S1"]
+        self.assertEqual(found[1, 1], ("text", "A" + "b" * 50))
+        self.assertIs(found[1, 1][1], found[1, 2][1])
+        self.assertIs(found[1, 1][1], found[1, 3][1])
+
+    def test_neg_the_characters_of_all_texts_have_a_cap(self):  # PK4XLSX1FIX F6
+        if self.absent():
+            return
+        shared = '<c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>0</v></c>'  # one text, however often it is shown
+        inline = '<c r="A1" t="inlineStr"><is><t>abc</t></is></c><c r="B1" t="str"><v>defg</v></c>'
+        for name, raw in (("shared", self.cell_file(shared, strings=("abcdefg",))),
+                          ("own", self.cell_file(inline, strings=("",)))):
+            with self.subTest(name=name):
+                with mock.patch.object(studio_xlsx, "MAX_TOTAL_CHARS", 6):
+                    self.assertEqual(studio_xlsx.read_cells(raw), Refused("too_large:chars"))
+                with mock.patch.object(studio_xlsx, "MAX_TOTAL_CHARS", 7):
+                    self.assertIsInstance(studio_xlsx.read_cells(raw), dict)
+
+    def test_neg_a_built_in_date_format_is_not_its_code(self):  # PK4XLSX1FIX F11
+        """Excel shows the built-in formats 14 and 22 in the order of the locale, a custom one as it is spelled."""
+        if self.absent():
+            return
+        for code, builtin in (("mm-dd-yy", 14), ("m/d/yy h:mm", 22)):
+            with self.subTest(code=code):
+                def fill(wb, ws):
+                    ws["A1"] = "=1+1"
+                    ws["A1"].number_format = code
+                raw = self.made(fill)
+                cell = ("formula", "1+1", code, builtin)
+                self.assertEqual(studio_xlsx.read_cells(raw), {"S1": {(1, 1): cell}})
+                self.assertEqual(studio_xlsx.read_cells(self.cell_file('<c r="A1" s="1"><f>1+1</f></c>', code=code)),
+                                 {"S1": {(1, 1): cell[:3]}})
+                made = studio_xlsx.derive_xlsx(raw, [self.TAIL])
+                self.assertEqual(studio_xlsx.read_cells(made)["S1"][1, 1], cell)
+
 
 if __name__ == "__main__":
     unittest.main()

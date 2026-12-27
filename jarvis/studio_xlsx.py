@@ -1499,9 +1499,9 @@ def _sheet_counts(body, cover, uses):
         elif name[1] in ("formula", "formula1", "formula2"):  # of a rule or a validation
             _formula_text(buf)
         elif len(path) == 3 and path[1] == data:
-            if cell["inline"] and cell["t"] != "inlineStr" \
+            if cell["inline"] and (cell["t"] != "inlineStr" or cell["formula"]) \
                     or cell["v"] and cell["t"] == "inlineStr" and not cell["formula"]:
-                raise _No("not_editable:content")  # a text and a value in one cell: openpyxl drops one of them
+                raise _No("not_editable:content")  # a text beside a value or formula: openpyxl drops one of them
             if cell["full"]:
                 cells.append(cell["formula"] or (
                     cell["t"], cell["inline" if cell["t"] == "inlineStr" else "v"]))
@@ -1551,8 +1551,12 @@ _WHOLE = re.compile(r"([+-]?[0-9]+)(?:\.0*)?")
 
 
 def _number(text):
-    """The number a cell's text says: a float, or an int for a whole number in digits that no float holds."""
+    """The number a cell's text says: a float, or an int for a whole number in digits that no float holds. ValueError
+    for a number too large or too small for a float: it would read as inf or as 0, like others, and for one in
+    the digits of another script."""
     number = float(text)
+    if not text.isascii() or not math.isfinite(number) or not number and re.search("[1-9]", text.lower().partition("e")[0]):
+        raise ValueError
     whole = _WHOLE.fullmatch(text.strip()) if MAX_INT <= abs(number) < math.inf else None
     return int(whole[1]) if whole and int(whole[1]) != number else number
 
@@ -1822,10 +1826,10 @@ def _areas(text):
 
 
 def _range(text):
-    """(first row, first column, last row, last column) of a range of cells."""
+    """(first row, first column, last row, last column) of a range of cells, ValueError when it runs backwards."""
     first, colon, end = text.partition(":")
     first, end = _coordinate(first), _coordinate(end if colon else first)
-    if first is None or end is None:
+    if first is None or end is None or end[0] < first[0] or end[1] < first[1]:
         raise ValueError
     return first + end
 
@@ -1842,11 +1846,11 @@ def _line(attrs):
 
 
 def _spend(room, kind, count):
-    """Takes count cells off the room of a kind, None for no limit."""
+    """Takes count cells or characters off the room of a kind, None for no limit."""
     if room is not None:
         room[kind] -= count
         if room[kind] < 0:
-            raise _No("too_large:cells")
+            raise _No("too_large:chars" if kind == "chars" else "too_large:cells")
 
 
 def _sheet_facts(body, strings, rels=None, dxfs=None, room=None):
@@ -1856,14 +1860,17 @@ def _sheet_facts(body, strings, rels=None, dxfs=None, room=None):
     and {cell: [(target, place)] of its links}; rels: _relations of the part. A link whose range starts
     in a merged range but not at its first cell raises ValueError: openpyxl drops it. "lines" is
     {("row" or "col", number): _line}, "fitted" how many rows have a height without the mark that it was set by
-    hand. room: {"values": , "ranges": } the cells with a value and the cells of merged ranges and links that may
-    still come, counted down here, _No when there are more."""
+    hand. strings: the shared strings, decoded. room: {"cells": , "ranges": , "chars": } the cells, the cells of
+    merged ranges and links and the characters of texts that may still come, counted down here, _No when there
+    are more."""
     buf, cell, rule, data = [], {}, {}, (_MAIN_NS, "sheetData")
     cells, rows, columns, merged, rules, validations, widths, links, lines = {}, {}, {}, {}, {}, [], {}, {}, {}
     starts, at, own = set(), [0, 0, 0], [{}]  # of the links; the row, the cell's column, the last column of a col
     fitted = [0]
 
     def visit(path, name, attrs):
+        if path[1:2] == [data] and "".join(buf[:-1]).strip(" \t\r\n"):  # its last item: the attributes of this one
+            raise ValueError  # a text beside the cells or their values: it would be left out
         del buf[:]
         own[0] = attrs
         if len(path) == 2 and path[1] == data:
@@ -1878,13 +1885,19 @@ def _sheet_facts(body, strings, rels=None, dxfs=None, room=None):
             row, column = _coordinate(attrs["r"]) if "r" in attrs else (at[0], at[1] + 1)
             if row != at[0] or (row, column) in cells:
                 raise ValueError
+            _spend(room, "cells", 1)
             at[1] = column
             cell.clear()
             cell.update(t=attrs.get("t", "n"), s=int(attrs.get("s", "0")))
         elif len(path) == 4 and path[1] == data:
+            if name not in (_F, _V, (_MAIN_NS, "is")) or name[1] in cell:
+                raise ValueError  # it would be left out, or a second value would hide the first one
             cell[name[1]] = ""
             if name == _F:
                 cell["f"] = attrs
+        elif len(path) > 4 and path[1] == data:
+            if (*path[4:], name) != ((_MAIN_NS, "is"), (_MAIN_NS, "t")):
+                raise ValueError  # the runs of a rich text: what they say would be left out
         elif name[1] == "col":
             first, last = int(attrs["min"]), min(int(attrs["max"]), _GRID_COLUMNS)
             if first <= at[2]:
@@ -1923,6 +1936,10 @@ def _sheet_facts(body, strings, rels=None, dxfs=None, room=None):
 
     def close(path, name):
         text = "".join(buf)
+        if data in (name, *path[1:2]):
+            del buf[:]
+            if len(path) < 5 and name not in (_F, _V) and text.strip(" \t\r\n"):
+                raise ValueError  # as in visit
         if len(path) >= 4 and path[1] == data:
             if name == _F:
                 cell["f"] = cell["f"], text
@@ -1930,10 +1947,10 @@ def _sheet_facts(body, strings, rels=None, dxfs=None, room=None):
                 cell["v"] = _shown(text, own[0])
             elif len(path) == 5:
                 cell["is"] += _shown(text, own[0])
-            del buf[:]
         elif len(path) == 3 and path[1] == data:
             fact = _fact(cell, strings)
-            _spend(room, "values", fact is not None)
+            if fact is not None and fact[0] == "text" and cell["t"] != "s":  # a shared one is counted in _facts
+                _spend(room, "chars", len(fact[1]))
             cells[at[0], at[1]] = fact, cell["s"]
         elif name[1] == "formula":
             rule["of"][-1].append(text)
@@ -1949,8 +1966,9 @@ def _sheet_facts(body, strings, rels=None, dxfs=None, room=None):
 
 def _fact(cell, strings):
     """(kind, value) of one cell, or None; the stored result of a formula is not compared. A cell with an inline
-    text beside a value raises ValueError: only one of the two could be named."""
-    if cell.get("is") and cell["t"] != "inlineStr" or cell.get("v") and cell["t"] == "inlineStr" and "f" not in cell:
+    text beside a value or a formula raises ValueError: only one of the two could be named."""
+    if cell.get("is") and (cell["t"] != "inlineStr" or "f" in cell) \
+            or cell.get("v") and cell["t"] == "inlineStr" and "f" not in cell:
         raise ValueError
     if "f" in cell:
         attrs, text = cell["f"]
@@ -1964,7 +1982,7 @@ def _fact(cell, strings):
     if text is None or not text and kind not in ("str", "inlineStr"):
         return None
     if kind in ("s", "str", "inlineStr"):
-        return "text", _decoded(strings[int(text)] if kind == "s" else text)
+        return "text", strings[int(text)] if kind == "s" else _decoded(text)
     return kind, repr(_number(text)) if kind == "n" else text  # repr: the same double, and -0 is not 0
 
 
@@ -2004,15 +2022,21 @@ def _settings(body):
 
 def _facts(manifest, known, room=None):
     """({sheet name: _sheet_facts}, _formats, [the _looks of every part that has some, _settings,
-    _properties], _names) of a workbook; room: see _sheet_facts, for all sheets together."""
+    _properties], _names) of a workbook; room: see _sheet_facts, for all sheets together. A part that is
+    the target of two sheets raises ValueError."""
     rels = _relations(manifest["xl/_rels/workbook.xml.rels"])
     strings = _strings(manifest["xl/sharedStrings.xml"], _shown) if "xl/sharedStrings.xml" in manifest else []
-    sheets, dxfs = {}, {}
+    strings = list(map(_decoded, strings))  # once here, not for each cell that shows it
+    _spend(room, "chars", sum(map(len, strings)))
+    sheets, dxfs, parts = {}, {}, set()
     formats = _formats(manifest.get("xl/styles.xml"), known, dxfs)
     listed, _, names = _book_counts(manifest["xl/workbook.xml"])
     for name, rel in listed:
         target = rels[rel]["Target"]
         part = target[1:] if target.startswith("/") else posixpath.normpath("xl/" + target)
+        if part in parts:
+            raise ValueError
+        parts.add(part)
         own = "%s/_rels/%s.rels" % posixpath.split(part)
         sheets[name] = _sheet_facts(manifest[part], strings, _relations(manifest.get(own)), dxfs, room)
     looks = [_looks(body, dxfs) for part, body in manifest.items() if part.casefold().endswith((".xml", ".rels"))]
@@ -2177,8 +2201,10 @@ def read_cells(data):
     reads the parts of the file itself, not through the library that writes them, and says what is stored:
     "text", "number", "date", "bool" as in Landing, "error" with its text and "formula" with its text (of an
     array or a data table: with its range), never a formula's stored result. A formula in a number format other
-    than General has the code of that format as a third item. More than MAX_TOTAL_CELLS cells with a value, or as
-    many in merged ranges and links, are Refused("too_large:cells"). A cell that shares the formula of
+    than General has the code of that format as a third item, and the number of the built-in one that follows the
+    locale (14 and 22) as a fourth. More than MAX_TOTAL_CELLS cells, empty ones too, or as many in merged ranges
+    and links, are Refused("too_large:cells"), more than MAX_TOTAL_CHARS characters of text (a shared string
+    counts once) Refused("too_large:chars"). A cell that shares the formula of
     another gives its own text; only that text is asked of the library. Never raises."""
     try:
         manifest = validate_zip(data)
@@ -2187,7 +2213,8 @@ def read_cells(data):
         refused = studio_deps.require("xlsx")  # _facts takes the default colours from it
         if refused is not None:
             return refused
-        sheets, formats, *_ = _facts(manifest, {}, {"values": MAX_TOTAL_CELLS, "ranges": MAX_TOTAL_CELLS})
+        sheets, formats, *_ = _facts(manifest, {}, {
+            "cells": MAX_TOTAL_CELLS, "ranges": MAX_TOTAL_CELLS, "chars": MAX_TOTAL_CHARS})
         dates = [_shows_date(entry[0][0]) for entry in formats]
         book = None
         if any(value == _SHARED for facts in sheets.values() for value, _ in facts["cells"].values()):
@@ -2210,12 +2237,13 @@ def read_cells(data):
                 elif kind in ("text", "e"):
                     cells[address] = "text" if kind == "text" else "error", value[1]
                 else:
-                    code = formats[style][0][0]
+                    code, builtin = formats[style][0]
                     if value == _SHARED:
                         value = book[name]._cells[address].value[1:]
                     elif kind == "formula":
                         value = value[1]
-                    cells[address] = ("formula", value) + ((code,) if code.casefold() != "general" else ())
+                    cells[address] = ("formula", value) + (
+                        () if code.casefold() == "general" else (code,) if builtin is None else (code, builtin))
         return found
     except _No as no:
         return Refused(no.args[0] if no.args[0].startswith("too_large:") else "cells_unread")

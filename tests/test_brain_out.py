@@ -428,6 +428,23 @@ class PptxTests(Case):
             with self.subTest(value=value):
                 self.assertFalse(bo._guarded(self.cells(json.dumps(value))[0]))
 
+    def test_neg_the_fraction_of_a_second_is_screened(self):  # PK4XLSX1FIX F1
+        """A pattern of the list counts in the whole time stamp; only one that hits any 10 or 11 digits does not."""
+        head = "2026-01-20 10:30:15"
+        for pattern, value in (("123456", head + ".123456"), ("123456", head.replace(" ", "T") + ".123456"),
+                               (r"15\.123", head + ".123456"), (r"\.1234", head + ".123456"),
+                               (r"(?<!\d)\d{6}(?!\d)", head + ".123456"), ("2026-01-20 10:30:15.1", head + ".1")):
+            deny = (1, [re.compile(pattern)], [])
+            with self.subTest(pattern=pattern, value=value), \
+                    mock.patch.object(dora_screen, "load_deny", return_value=deny):
+                self.assertTrue(bo._guarded(self.cells(json.dumps(value))[0]))
+                self.assertTrue(bo._guarded(json.dumps([{"op": "set_cell", "sheet": "S", "cell": "A1", "value": value}])))
+        general = (1, [re.compile(r"(?:\d[ .:-]?){9}\d")], [])
+        with mock.patch.object(dora_screen, "load_deny", return_value=general):
+            self.assertTrue(bo._guarded(self.cells('"5321234567"')[0]))
+        with mock.patch.object(dora_screen, "load_deny", return_value=(1, [re.compile("654321")], [])):
+            self.assertFalse(bo._guarded(self.cells(json.dumps(head + ".123456"))[0]))
+
     def test_neg_every_digit_of_a_changed_copy_is_read(self):  # PK4XLSX1
         """An edit writes all 17 digits of a number: they are read too, not only the 16 of a new workbook."""
         deny = (1, [re.compile("30000000000000004")], [])
@@ -1169,6 +1186,26 @@ class RealEditTests(unittest.TestCase):
         self.assertIs(type(self.made), bytes)
         self.assertEqual(bo._check_edit(self.source, self.text, self.made, self.landed), "verified")
         return studio_xlsx.read_cells(self.made)["S"]
+
+    def test_neg_a_number_a_float_would_round_is_refused(self):  # PK4XLSX1FIX F4
+        if self.absent():
+            return
+        source, step = self.book(lambda ws: ws.append(["x"])), json.dumps([self.put("B1", 0)])
+        self.assertIn('"value": 0}', step)
+        for literal in ("9007199254740993.0", "-9007199254740993.0", "9007199254740993e0", "9.007199254740993E15",
+                        "900719925474099.30e1", "0.1000000000000000055", "1e-400", "1e400", "1e-" + "9" * 5000):
+            with self.subTest(literal=literal[:24]):
+                self.assertEqual(bo._derive(source, step.replace("0}", literal + "}")), (bo.Refusal("bad_input"), None))
+        rows = json.dumps([self.add([0])]).replace("[[0]]", "[[9007199254740993.0]]")
+        self.assertIn("9007199254740993.0", rows)
+        self.assertEqual(bo._derive(source, rows), (bo.Refusal("bad_input"), None))
+        for literal in ("9007199254740992.0", "0.30000000000000004", "65536.01", "100.00", "1E+2", "1.0e-05", "-0.0", "0e-400"):
+            with self.subTest(literal=literal):
+                text = step.replace("0}", literal + "}")
+                made, landed = bo._derive(source, text)
+                self.assertIs(type(made), bytes)
+                self.assertEqual(bo._check_edit(source, text, made, landed), "verified")
+                self.assertEqual(studio_xlsx.read_cells(made)["S"][1, 2], ("number", float(literal)))
 
     def test_append_after_an_empty_text_is_verified(self):
         if self.absent():
