@@ -64,6 +64,7 @@ SCORE = (b"A PASS\nB PASS\nC PASS\n"
          b" review_sessions=1\n"
          b"accepted_per_quota 2/7\npost_accept_failures 0\nOVERALL PASS\n")
 OLD_SCORE = b"A PASS\nB PASS\nC PASS\naccepted_per_quota 2/7\npost_accept_failures 0\nOVERALL PASS\n"  # no evidence line
+DRILL = {"kind": "live", "root": "Z:/nowhere", "slice_id": "DRILLA1", "lost": 0, "doubled": 0, "rows": {}}
 LEFT_OUT_END = ("; row= is the time stored in the n6 row; ran=n6: the database holds a limited run of the slice,"
                 " ran=conveyor: it holds none but a KPI row of the conveyor, ran=unknown: neither")
 
@@ -80,6 +81,7 @@ def _fixture(root: Path, ids: tuple[str, ...] = IDS, baseline: bool = True) -> N
     n6 = root / "build" / "n6"
     n6.mkdir(parents=True)
     (n6 / "m6_score.txt").write_bytes(SCORE)
+    (n6 / "fallback_drill.json").write_bytes(json.dumps(DRILL).encode("ascii"))
     for sid, source, passed in (("CASEA1", "n6", True), ("CASEA1", "conveyor", True),
                                 ("CASEB1", "n6", False), ("CASEB1", "conveyor", True),
                                 ("CASEC1", "n6", True), ("OTHER1", "n6", True)):
@@ -125,8 +127,10 @@ COVER = re.compile(r"; entries \d+, sha256 over the full sorted list \(x before 
 
 def _before_n6packdeny1(text: str) -> str:
     """The packet with its two lines on other slices as they read before N6PACKDENY1; nothing is withheld in it.
-    The one line of N6P3SCOPE1 and the lines of N6PACKSHOW1 are taken out first."""
-    for form, times in ((r"^SECURITY ROWS: n6 rows read .*\n", 1), (r"^RUN SCORE: .*\n", 1),
+    The one line of N6P3SCOPE1 and the lines of N6PACKSHOW1 and N6PACKSHOW2 are taken out first."""
+    for form, times in ((r"^\n## Every job that N6 ran itself\nOWN JOBS: .*\nOWN JOB: .*\nNO N6 ROW: .*\n", 1),
+                        (r"^\n## Live fallback drill .*\nDRILL RECORD: .*\nDRILL: .*\n", 1),
+                        (r"^SECURITY ROWS: n6 rows read .*\n", 1), (r"^RUN SCORE: .*\n", 1),
                         (r"^RUN SCORE `[ABC]`: .*\n", 3),
                         (r"^\n## Token numbers: .*\nCOMPARED: 0 slices with a number in both rows, 0 differ\n", 1)):
         text, count = re.subn(form, "", text, flags=re.M)
@@ -1085,10 +1089,11 @@ class InputsFolderTest(unittest.TestCase):
         index = json.loads(saved.pop("inputs.json"))
         self.assertEqual(saved, {name: self._source(name).read_bytes() for name in (
             "acceptance_set.json", "SHA256SUMS", "kpi.db", "scenarios.json", "m6_score.txt", "baseline.json",
-            "baseline.json.sha256")})
+            "baseline.json.sha256", "fallback_drill.json")})
         self.assertEqual(index, {name: _sha(data) for name, data in saved.items()})
         text = pack.build(self.folder / "acceptance_set.json", self.folder / "kpi.db", self.folder / "baseline.json",
-                          self.folder, self.folder / "scenarios.json", self.folder / "m6_score.txt")
+                          self.folder, self.folder / "scenarios.json", self.folder / "m6_score.txt",
+                          self.folder / "fallback_drill.json")
         self.assertEqual(text.encode("utf-8"), _packet(self.root).read_bytes())
 
     def test_absent_baseline_is_a_line_that_says_so(self) -> None:
@@ -1097,7 +1102,7 @@ class InputsFolderTest(unittest.TestCase):
         self.assertEqual(_main(self.root)[0], 0)
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()), sorted((
             "acceptance_set.json", "SHA256SUMS", "kpi.db", "scenarios.json", "m6_score.txt", "baseline.json.absent",
-            "inputs.json")))
+            "fallback_drill.json", "inputs.json")))
 
     def test_neg_existing_folder_is_never_overwritten(self) -> None:
         self.folder.mkdir(parents=True)
@@ -1112,20 +1117,21 @@ class InputsFolderTest(unittest.TestCase):
         self.assertFalse(self.folder.exists())
 
     def test_neg_oversize_input_is_refused(self) -> None:
-        for name in ("acceptance_set.json", "SHA256SUMS", "kpi.db", "scenarios.json", "m6_score.txt", "baseline.json"):
+        for name in ("acceptance_set.json", "SHA256SUMS", "kpi.db", "scenarios.json", "m6_score.txt", "baseline.json",
+                     "fallback_drill.json"):
             with self.subTest(name=name), mock.patch.dict(pack.INPUT_CAPS, {name: 10}):
                 self._refused(f"{name} is larger than 10 bytes")
                 self.assertFalse(self.folder.exists())
 
     def _freeze(self, stage: Path, **other: Path) -> None:
         paths = {"acceptance_set": "acceptance_set.json", "kpi_db": "kpi.db", "baseline": "baseline.json",
-                 "scenarios": "scenarios.json", "m6_score": "m6_score.txt"}
+                 "scenarios": "scenarios.json", "m6_score": "m6_score.txt", "drill": "fallback_drill.json"}
         pack._freeze(root=self.root, stage=stage, **{key: self._source(name) for key, name in paths.items()} | other)
 
     def test_oversized_copy_refused(self) -> None:
         """Refused before the copy is made: the cap on the later read back would let the disk fill first."""
         for name in ("acceptance_set.json", "SHA256SUMS", "kpi.db", "scenarios.json", "m6_score.txt", "baseline.json",
-                     "baseline.json.sha256"):
+                     "baseline.json.sha256", "fallback_drill.json"):
             size = self._source(name).stat().st_size
             for cap in (size - 1, size):
                 with self.subTest(name=name, over=size - cap), tempfile.TemporaryDirectory() as folder, \
@@ -1176,7 +1182,8 @@ class InputsFolderTest(unittest.TestCase):
         data = self.root / "data"
         data.mkdir()
         for flag, name in (("--set", "acceptance_set.json"), ("--baseline", "baseline.json"),
-                           ("--scenarios", "scenarios.json"), ("--m6-score", "m6_score.txt"), ("--kpi", "kpi.db")):
+                           ("--scenarios", "scenarios.json"), ("--m6-score", "m6_score.txt"), ("--kpi", "kpi.db"),
+                           ("--drill", "fallback_drill.json")):
             with self.subTest(flag=flag):
                 there = data / name
                 there.write_bytes(next(p for p in self.root.rglob(name) if p.parent != data).read_bytes())
@@ -1186,6 +1193,9 @@ class InputsFolderTest(unittest.TestCase):
         with self.subTest("an absent score"):
             (data / "m6_score.txt").unlink()
             self._refused("operator", "--m6-score", str(data / "m6_score.txt"))
+        with self.subTest("an absent drill record"):
+            (data / "fallback_drill.json").unlink()
+            self._refused("operator", "--drill", str(data / "fallback_drill.json"))
         self.assertFalse(self.folder.exists())
 
     def test_scenarios_flag_names_the_file_that_is_read(self) -> None:
@@ -1251,6 +1261,16 @@ class InputsFolderTest(unittest.TestCase):
         with self.assertRaises(OSError):
             pack.build(self._source("acceptance_set.json"), self._source("kpi.db"), self._source("baseline.json"),
                        self.root)
+
+    def test_neg_a_drill_record_that_cannot_be_read_is_not_called_missing(self) -> None:
+        record = self._source("fallback_drill.json")
+        record.unlink()
+        record.mkdir()
+        self._refused("fallback_drill.json")
+        self.assertFalse(self.folder.exists())
+        with self.assertRaises(OSError):
+            pack.build(self._source("acceptance_set.json"), self._source("kpi.db"), self._source("baseline.json"),
+                       self.root, drill=record)
 
     def test_neg_build_refuses_an_oversize_score(self) -> None:
         os.truncate(self._source("m6_score.txt"), 4097)
@@ -1386,6 +1406,163 @@ class ShownEvidenceTest(unittest.TestCase):
         self.assertEqual(self._tokens()[1:], [
             "TOKENS DIFFER `N6LESS1` end_row=`7` conveyor_kpi_row=withheld cause: cause not known",
             f"TOKENS DIFFER `N6MORE1` end_row=withheld conveyor_kpi_row=`1000` cause: {self.CAUSE}"])
+
+
+class OwnJobsTest(unittest.TestCase):
+    """N6PACKSHOW2: every slice with a limited run stands in the packet with its result, and so does the live drill."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        _fixture(self.root)
+        self.db = self.root / "build" / "n6" / "kpi.db"
+        self.drill = self.db.with_name("fallback_drill.json")
+        self.packets = 0
+
+    def _build(self, *extra: str) -> tuple[int, str]:
+        self.packets += 1  # a packet is never overwritten
+        self.out = _packet(self.root).with_name(f"packet{self.packets}.md")
+        return _main(self.root, "--out", str(self.out), *extra)
+
+    def _lines(self, start: str) -> list[str]:
+        code, said = self._build()
+        self.assertEqual(code, 0, said[:80])
+        return [x for x in self.out.read_text(encoding="utf-8").split("\n") if x.startswith(start)]
+
+    def _run(self, sid: str, at: datetime = AT, verdict: str = "PASS", run: str = "r1") -> None:
+        record_limited(self.db, LimitedEvent(sid, run, at, at, verdict, "0123abcd"))
+
+    def _row(self, sid: str, source: str = "n6", passed: bool = True, defects: int = 0, incidents: int = 0,
+             interventions: int = 1) -> None:
+        record(self.db, KpiRow(sid, source, passed, defects, interventions, 1000, 60.0, incidents, AT, origin="live"))
+
+    def test_the_count_line_tells_every_number(self) -> None:
+        early, late = pack.E8_START - timedelta(seconds=1), pack.E8_START
+        scenario = json.loads(M6_SET.read_bytes())["scenarios"][0]["id"]
+        for sid, at, row in ((scenario, early, (True, 0, 0)), ("OWN1", late, (True, 0, 0)), ("OWN2", late, (True, 2, 0)),
+                             ("OWN3", early, (False, 0, 1)), ("OWN4", early, (False, 1, 0)), ("OWN5", late, None)):
+            self._run(sid, at)
+            if row:
+                self._row(sid, passed=row[0], defects=row[1], incidents=row[2])
+        self._run("OWN3", late, run="r2")  # one slice, two runs: counted once, and it did start in the time
+        self.assertEqual(self._lines("OWN JOBS: "), [
+            "OWN JOBS: slices with a limited run 7: in the set 1, of M6 1, outside 5; 4 of all started since"
+            f" {pack.E8_START.isoformat()}; with an n6 row 6, of these passed 3, not passed 3, passed with a later"
+            " defect 1, with a security incident 1; without an n6 row 1: for such a slice this packet holds no n6"
+            " result, it is named below and does not close the gate"])
+
+    def test_every_own_job_outside_the_set_has_its_line(self) -> None:
+        self._run("OWNB1", AT + timedelta(hours=3), "BLOCKED")
+        self._row("OWNB1", passed=False, defects=1, incidents=2, interventions=3)
+        self._row("OWNB1", "conveyor", passed=False)
+        self._run("OWNA1")
+        self._row("OWNA1")
+        self._row("OWNA1", "conveyor")
+        self._run("OWNC1")
+        self._run("OWNC1", AT + timedelta(days=1), run="r2")
+        self._row("OWNC1")
+        self.assertEqual(self._lines("OWN JOB `"), [
+            "OWN JOB `OWNA1`: limited run start=2026-01-01T00:00:00Z verdict=`PASS`; n6 row: passed=yes"
+            " post_accept_defects=0 salih_interventions=1 security_incidents=0 origin=live; conveyor row: passed=yes",
+            "OWN JOB `OWNB1`: limited run start=2026-01-01T03:00:00Z verdict=`BLOCKED`; n6 row: passed=no"
+            " post_accept_defects=1 salih_interventions=3 security_incidents=2 origin=live; conveyor row: passed=no",
+            "OWN JOB `OWNC1`: limited run start=2026-01-01T00:00:00Z verdict=`PASS`; start=2026-01-02T00:00:00Z"
+            " verdict=`PASS`; n6 row: passed=yes post_accept_defects=0 salih_interventions=1 security_incidents=0"
+            " origin=live; conveyor row: passed=none"])
+
+    def test_a_job_without_a_row_is_named(self) -> None:
+        self._run("CASEA1")  # of the set, with a row: in neither list
+        self._run("LOST1")
+        self._run("ROOT1FIX2")
+        for sid in ("ROOT1", "ROOT1-PS", "ROOT1FIX", "ROOT1RL", "ROOT1RB2", "ROOT12", "XROOT1", "ROOT1A"):
+            self._row(sid)
+        self._row("ROOT1", "conveyor", passed=False)
+        self._run("HALF1")
+        self._row("HALF1", "conveyor")
+        row = ("n6 row: passed=yes post_accept_defects=0 salih_interventions=1 security_incidents=0 origin=live,"
+               " conveyor row: passed=")
+        start = ": limited run start=2026-01-01T00:00:00Z verdict=`PASS`; no n6 row, "
+        kin = "; ".join(f"`{sid}` {row}".replace("conveyor row: passed=", "no conveyor row")
+                        for sid in ("ROOT1-PS", "ROOT1FIX", "ROOT1RB2", "ROOT1RL"))
+        self.assertEqual(self._lines("NO N6 ROW `"), [
+            f"NO N6 ROW `HALF1`{start}conveyor row: passed=yes; same root: none",
+            f"NO N6 ROW `LOST1`{start}no conveyor row; same root: none",
+            f"NO N6 ROW `ROOT1FIX2`{start}no conveyor row; same root: `ROOT1` {row}no; {kin}"])
+        self.assertEqual(len(self._lines("OWN JOB `")), 3)
+
+    def test_a_flagged_number_or_id_is_withheld_and_still_counted(self) -> None:
+        self._run("OWN1")
+        self._row("OWN1", interventions=5551234567)
+        self._run("OWNZORG1")
+        deny, shipped = self.root / "deny.json", json.loads(dora_screen.DENY_PATH.read_bytes())
+        deny.write_text(json.dumps(shipped | {"words": ["zorg"]}), encoding="utf-8")
+        with mock.patch.object(dora_screen, "DENY_PATH", deny):
+            first, second = self._lines("OWN JOB ")
+            self.assertIn("slices with a limited run 3: in the set 1, of M6 0, outside 2;", self._lines("OWN JOBS: ")[0])
+        self.assertIn(" salih_interventions=withheld ", first)
+        self.assertRegex(second, "^OWN JOB withheld sha256 ")
+
+    def _drill_said(self, data: bytes | None) -> list[str]:
+        self.drill.unlink(missing_ok=True)
+        if data is not None:
+            self.drill.write_bytes(data)
+        return self._lines("DRILL")
+
+    def test_the_drill_record_is_shown(self) -> None:
+        raw = json.dumps(DRILL).encode("ascii")
+        self.assertEqual(self._drill_said(raw), [
+            f"DRILL RECORD: fallback_drill.json sha256 (x before every 3 digits) {pack._hash_cell(raw)}",
+            "DRILL: kind=live slice=`DRILLA1` lost=0 doubled=0"])
+        self.assertNotIn("nowhere", self.out.read_text(encoding="utf-8"))  # the root in the record is a path
+        there = self.root / "other" / "fallback_drill.json"
+        there.parent.mkdir()
+        there.write_bytes(json.dumps(DRILL | {"slice_id": "DRILLB1"}).encode("ascii"))
+        self.assertEqual(self._build("--drill", str(there))[0], 0)
+        self.assertIn("slice=`DRILLB1`", self.out.read_text(encoding="utf-8"))
+
+    def _facts(self) -> tuple[list[str], bool]:
+        return pack._drill(self.drill, self.root, pack.load_deny())
+
+    def test_neg_a_drill_record_that_is_not_live_is_unknown(self) -> None:
+        good = json.dumps(DRILL)
+        for name, data in (("no file", None), ("empty", b""), ("a dry run", good.replace("live", "rehearsal").encode()),
+                           ("no kind", good.replace('"kind"', '"sort"').encode()), ("a list", f"[{good}]".encode()),
+                           ("cut", good[:-1].encode()), ("not UTF-8", good.encode("utf-16")),
+                           ("a key twice", good.replace('"kind"', '"kind": "dry", "kind"').encode()),
+                           ("NaN", good.replace('"rows": {}', '"rows": NaN').encode()),
+                           ("deep", b"[" * 200_000)):
+            with self.subTest(name):
+                self.assertEqual(self._drill_said(data)[1:], ["DRILL: kind=unknown slice=unknown lost=unknown doubled=unknown"])
+                self.assertFalse(self._facts()[1])
+        self.assertTrue(self._drill_said(None)[0].endswith(f" {pack.MISSING}"))
+
+    def test_neg_a_live_record_with_a_loss_or_an_odd_value_does_not_pass(self) -> None:
+        for change, shown in (({"lost": 1}, "slice=`DRILLA1` lost=1 doubled=0"),
+                              ({"doubled": 2}, "slice=`DRILLA1` lost=0 doubled=2"),
+                              ({"lost": False}, "slice=`DRILLA1` lost=unknown doubled=0"),
+                              ({"doubled": 0.0}, "slice=`DRILLA1` lost=0 doubled=unknown"),
+                              ({"lost": None}, "slice=`DRILLA1` lost=unknown doubled=0"),
+                              ({"lost": -1}, "slice=`DRILLA1` lost=unknown doubled=0"),
+                              ({"lost": 1 << 63}, "slice=`DRILLA1` lost=unknown doubled=0"),
+                              ({"lost": 5551234567}, "slice=`DRILLA1` lost=withheld doubled=0"),
+                              ({"slice_id": " "}, "slice=unknown lost=0 doubled=0"),
+                              ({"slice_id": 7}, "slice=unknown lost=0 doubled=0"),
+                              ({"slice_id": "A`B"}, "slice=unknown lost=0 doubled=0"),
+                              ({"slice_id": "A\nDRILL: kind=live"}, "slice=unknown lost=0 doubled=0")):
+            with self.subTest(change):
+                self.assertEqual(self._drill_said(json.dumps(DRILL | change).encode())[1:], [f"DRILL: kind=live {shown}"])
+                self.assertFalse(self._facts()[1])
+        self._drill_said(json.dumps(DRILL).encode())
+        self.assertTrue(self._facts()[1])
+
+    def test_neg_a_drill_record_over_the_cap_is_refused(self) -> None:
+        size = self.drill.stat().st_size
+        with mock.patch.dict(pack.INPUT_CAPS, {pack.DRILL_NAME: size}):
+            self.assertTrue(self._facts()[1])
+        with mock.patch.dict(pack.INPUT_CAPS, {pack.DRILL_NAME: size - 1}):
+            with self.assertRaisesRegex(pack.PackError, "fallback_drill.json is larger than"):
+                self._facts()
 
 
 class DenyWordInAnIdTest(unittest.TestCase):

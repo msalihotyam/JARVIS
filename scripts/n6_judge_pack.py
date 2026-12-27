@@ -43,6 +43,12 @@ one form its writer makes counts as N6's own whatever time Python reads in it, s
 N6PACKSHOW1: the packet shows what its short words stand on. RUN SCORE repeats, under each scenario, the lines of
 m6_score.txt on it; SECURITY ROWS counts every n6 row that was read; the token section names the slices whose end row
 and conveyor KPI row differ; each id of FALSE PASS LEFT OUT carries the time and the runner its rows give.
+
+N6PACKSHOW2: "Every job that N6 ran itself" names each slice with a limited run: a line for every one outside the set
+and one more for every one without an n6 row. The gate counts the same rows again. The live drill's record
+(build/n6/fallback_drill.json) is one more input: the packet shows its kind, slice, lost, doubled and hash, or unknown.
+The drill line that a person fills in after reading them reads, letter for letter:
+- ROLLBACK DRILL passed (yes/no, by whom): yes, live, approved by Salih, run by the orchestrator
 """
 
 from __future__ import annotations
@@ -87,9 +93,11 @@ OUT_NAME = "n6_judge_packet.md"  # not N6JUDGEPACK1.md: that is the lane report
 INPUTS_SUFFIX = ".inputs"
 INPUTS_INDEX = "inputs.json"
 KPI_NAME, BASE_NAME, M6_NAME, SCORE_NAME = "kpi.db", "baseline.json", "scenarios.json", "m6_score.txt"
+DRILL_NAME = "fallback_drill.json"  # scripts/n6_fallback_drill.py --live writes it
 # The only file names the inputs folder may hold, each with its size cap in bytes; the gate reads by
 # the same list. shortcut: caps are far above today's sizes, raise one when a real file reaches it.
 INPUT_CAPS = {e8.SET_NAME: 1 << 20, e8.SUMS_NAME: 4096, KPI_NAME: 32 << 20, M6_NAME: 1 << 20, SCORE_NAME: 4096,
+              DRILL_NAME: 8 << 20,
               BASE_NAME: 1 << 20, BASE_NAME + ".sha256": 4096, BASE_NAME + ".absent": 4096}
 FORBIDDEN = (("dev", "n6", "acceptance"), ("build", "conveyor"))
 # E8 measure -> N6BASE1 baseline key (scripts/n6_baseline.py, commit 80dd0013).
@@ -438,6 +446,7 @@ class Facts:
     e8_code: int
     limited: tuple[LimitedEvent, ...]
     times: tuple[tuple[str, str, str], ...]  # limited_times()
+    drill_passed: bool  # the drill's record says live, a slice, and exactly 0 lost and 0 doubled
 
 
 def false_pass(row: KpiRow) -> bool:
@@ -483,14 +492,139 @@ def _left_out(by: dict[tuple[str, str], KpiRow], inside: set[str], n6_ran: set[s
             " the slice, ran=conveyor: it holds none but a KPI row of the conveyor, ran=unknown: neither")
 
 
-def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path,
-          scenarios: Path | None = None, m6_score: Path | None = None) -> str:
+OWN_TITLE = "## Every job that N6 ran itself"
+# An id without the suffixes a later lane of the same work gets: X, X-PS, XFIX2, XRL and XRB have one root.
+_ROOT_ID = re.compile(r"(.+?)(?:-PS|FIX[0-9]*|RL[0-9]*|RB[0-9]*)*", re.DOTALL)
+
+
+def _root_id(slice_id: str) -> str:
+    found = _ROOT_ID.fullmatch(slice_id)
+    return found[1] if found else slice_id
+
+
+def own_numbers(counts: dict[str, int]) -> str:
+    """The first line of the section from its counts; the gate makes it again from its own."""
+    return (f"OWN JOBS: slices with a limited run {counts['all']}: in the set {counts['set']}, of M6 {counts['m6']},"
+            f" outside {counts['outside']}; {counts['since']} of all started since {E8_START.isoformat()};"
+            f" with an n6 row {counts['row']}, of these passed {counts['passed']}, not passed {counts['failed']},"
+            f" passed with a later defect {counts['later']}, with a security incident {counts['security']};"
+            f" without an n6 row {counts['none']}: for such a slice this packet holds no n6 result, it is named below"
+            " and does not close the gate")
+
+
+def _own_counts(slice_ids: Iterable[str], m6_ids: Iterable[str], limited: Iterable[LimitedEvent],
+                by: dict[tuple[str, str], KpiRow]) -> dict[str, int]:
+    since = {event.slice_id for event in limited if event.started_at - EPOCH >= E8_START - EPOCH}
+    ids = {event.slice_id for event in limited}
+    in_set = ids & set(slice_ids)
+    m6 = ids & set(m6_ids) - in_set
+    rows = [by[(sid, "n6")] for sid in ids if (sid, "n6") in by]
+    passed = sum(row.passed for row in rows)
+    return {"all": len(ids), "set": len(in_set), "m6": len(m6), "outside": len(ids - in_set - m6), "since": len(since),
+            "row": len(rows), "passed": passed, "failed": len(rows) - passed,
+            "later": sum(false_pass(row) for row in rows),
+            "security": sum(row.security_incidents > 0 for row in rows), "none": len(ids) - len(rows)}
+
+
+def own_job(slice_id: str, deny: Deny) -> str:
+    """How the line of a slice outside the set begins."""
+    return f"OWN JOB {_shown(slice_id, deny)}: "
+
+
+def own_no_row(slice_id: str, deny: Deny) -> str:
+    """How the line of a slice without an n6 row begins."""
+    return f"NO N6 ROW {_shown(slice_id, deny)}: "
+
+
+def _cells(cells: Iterable[str], deny: Deny) -> str:
+    """name=value cells; the value of one that the screen flags (a digit run like a phone number) is withheld."""
+    return " ".join(cell if screen(cell, deny)[0] else cell.split("=")[0] + "=withheld" for cell in cells)
+
+
+def _own_row(row: KpiRow | None, deny: Deny) -> str:
+    if row is None:
+        return "no n6 row"
+    return "n6 row: " + _cells((f"passed={'yes' if row.passed else 'no'}",
+                                f"post_accept_defects={row.post_accept_defects}",
+                                f"salih_interventions={row.salih_interventions}",
+                                f"security_incidents={row.security_incidents}", f"origin={row.origin}"), deny)
+
+
+def _review(row: KpiRow | None, none: str = "conveyor row: passed=none") -> str:
+    """The word of the review side."""
+    return none if row is None else f"conveyor row: passed={'yes' if row.passed else 'no'}"
+
+
+def _own_jobs(slice_ids: tuple[str, ...], m6_ids: list[str], runs: dict[str, list[LimitedEvent]],
+              by: dict[tuple[str, str], KpiRow], deny: Deny) -> list[str]:
+    """Every slice with a limited run: the counts, a line for each outside the set, a line for each without a row."""
+    said = {sid: "limited run " + "; ".join(
+        _cells(["start=" + event.started_at.isoformat(timespec='seconds').replace("+00:00", "Z")], deny)
+        + f" verdict={_shown(event.verdict, deny)}" for event in events) for sid, events in runs.items()}
+    lines = ["", OWN_TITLE,
+             own_numbers(_own_counts(slice_ids, m6_ids, [event for events in runs.values() for event in events], by)),
+             "OWN JOB: one line per slice outside the set, sorted by id; the slices of the set are the cases above."]
+    lines += [own_job(sid, deny) + f"{said[sid]}; {_own_row(by.get((sid, 'n6')), deny)};"
+              f" {_review(by.get((sid, 'conveyor')))}" for sid in sorted(runs) if sid not in slice_ids]
+    lines.append("NO N6 ROW: one line per slice without an n6 row, in the set or not, with the rows of the slices"
+                 " whose id has the same root (-PS, FIX, RL and RB with or without a number are suffixes).")
+    others = sorted({sid for sid, _ in by})
+    for sid in sorted(runs):
+        if (sid, "n6") in by:
+            continue
+        kin = [f"{_shown(other, deny)} {_own_row(by.get((other, 'n6')), deny)},"
+               f" {_review(by.get((other, 'conveyor')), 'no conveyor row')}"
+               for other in others if other != sid and _root_id(other) == _root_id(sid)]
+        lines.append(own_no_row(sid, deny) + f"{said[sid]}; no n6 row,"
+                     f" {_review(by.get((sid, 'conveyor')), 'no conveyor row')}; same root: {'; '.join(kin) or 'none'}")
+    return lines
+
+
+def _once(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """A JSON object that names a key twice says two things: refused."""
+    if len(found := dict(pairs)) != len(pairs):
+        raise ValueError("a key twice")
+    return found
+
+
+def _drill(path: Path, root: Path, deny: Deny) -> tuple[list[str], bool]:
+    """What the record of the live drill says, and whether it says that nothing was lost or doubled. Its root is an
+    absolute path and is not shown; scripts/n6_phase_exit.py compares it."""
+    cap = INPUT_CAPS[DRILL_NAME]
+    raw, doc = None, cast(object, None)
+    try:
+        with _not_operator(path, root).open("rb") as handle:
+            raw = handle.read(cap + 1)
+    except FileNotFoundError:
+        pass
+    if raw is not None and len(raw) > cap:
+        raise PackError(f"refused: {DRILL_NAME} is larger than {cap} bytes")
+    try:
+        doc = json.loads((raw or b"").decode("utf-8"), parse_constant=_no_constant, object_pairs_hook=_once)
+    except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
+        pass
+    record = cast(dict[str, object], doc) if type(doc) is dict else {}
+    if record.get("kind") != "live":
+        record = {}
+    sid, counts = record.get("slice_id"), [record.get(name) for name in ("lost", "doubled")]
+    named = type(sid) is str and bool(sid.strip()) and "`" not in sid and not _unsafe(sid)
+    shown = [f"{name}={value}" if type(value) is int and 0 <= value < _INT64 else f"{name}=unknown"
+             for name, value in zip(("lost", "doubled"), counts)]
+    lines = ["", "## Live fallback drill (what its record says; no verdict of this packet)",
+             f"DRILL RECORD: {DRILL_NAME} sha256 (x before every 3 digits) {MISSING if raw is None else _hash_cell(raw)}",
+             f"DRILL: kind={'live' if record else 'unknown'} slice={_shown(sid, deny) if named else 'unknown'}"
+             f" {_cells(shown, deny)}"]
+    return lines, named and all(type(value) is int and value == 0 for value in counts)
+
+
+def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path, scenarios: Path | None = None,
+          m6_score: Path | None = None, drill: Path | None = None) -> str:
     """The packet text; raises PackError (nothing written) on any refused input."""
-    return build_with_facts(acceptance_set, kpi_db, baseline, root, scenarios, m6_score)[0]
+    return build_with_facts(acceptance_set, kpi_db, baseline, root, scenarios, m6_score, drill)[0]
 
 
-def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path,
-                     scenarios: Path | None = None, m6_score: Path | None = None) -> tuple[str, Facts]:
+def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path, scenarios: Path | None = None,
+                     m6_score: Path | None = None, drill: Path | None = None) -> tuple[str, Facts]:
     """build()'s text and the rows behind it, from one read."""
     set_path = _not_operator(acceptance_set, root)
     _not_operator(set_path.parent / e8.SUMS_NAME, root)  # load_set reads it too
@@ -519,6 +653,7 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
         raise PackError("refused: the E8 report no longer has the two lines that list other slices")
     by = {(r.slice_id, r.source): r for r in rows}
     score, ran = _score_cells(m6_score or root / "build" / "n6" / SCORE_NAME, root)
+    drill_lines, drill_passed = _drill(drill or root / "build" / "n6" / DRILL_NAME, root, deny)
     runs: dict[str, list[LimitedEvent]] = {}
     for event in limited:
         runs.setdefault(event.slice_id, []).append(event)
@@ -550,6 +685,7 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
             if n6_row is not None and (event.verdict == "PASS") != n6_row.passed:
                 notes.append(f"{_v(slice_id)}: limited run {_shown(event.run_id, deny)} verdict"
                              f" {_shown(event.verdict, deny)} but the n6 KPI row says passed={'yes' if n6_row.passed else 'no'}")
+    lines += _own_jobs(slice_ids, [s["id"] for s in m6], runs, by, deny)
     # An absent and an empty n6_slice_end table both read () from n6_kpi.slice_ends: "veri yok".
     lines += ["", "## Per-slice end rows (n6_slice_end)"] + ([_end(e, deny) for e in ends] or ["veri yok"])
     lines += _tokens(ends, by, deny)
@@ -558,6 +694,7 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
               f"E8 EXIT CODE: {code} (0 ADVANCE, 1 DO-NOT-ADVANCE, as that report computes it)", ""]
     lines += [f"    {line}" for line in e8_lines]
     lines += _table(slice_ids, by, groups, notes, deny)
+    lines += drill_lines
     reasons = [line[len("REASON: "):] for line in e8_lines if line.startswith("REASON: ")]
     disagreements = ([f"E8 reason: {_v(r)}" for r in reasons] + notes + [DEFINITION_NOTE])
     lines += ["", "## Open disagreements (for the judges; none is resolved by code)"]
@@ -573,7 +710,7 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
     ok, label = screen(text)
     if not ok:
         raise PackError(f"refused: the packet failed the deny/secret screen ({label})")
-    return text, Facts(tuple(slice_ids), by, code, limited, times)
+    return text, Facts(tuple(slice_ids), by, code, limited, times, drill_passed)
 
 
 def _table(slice_ids: tuple[str, ...], by: dict[tuple[str, str], KpiRow],
@@ -644,8 +781,8 @@ def _capped(path: Path, name: str) -> bytes:
     return data
 
 
-def _freeze(acceptance_set: Path, kpi_db: Path, baseline: Path, scenarios: Path, m6_score: Path, root: Path,
-            stage: Path) -> dict[str, bytes]:
+def _freeze(acceptance_set: Path, kpi_db: Path, baseline: Path, scenarios: Path, m6_score: Path, drill: Path,
+            root: Path, stage: Path) -> dict[str, bytes]:
     """Copy the inputs into ``stage`` under their own names and return those bytes by name. A missing
     input is left out: build() refuses it by name."""
     # here as well as in the loop: an absent baseline never reaches the loop
@@ -659,10 +796,12 @@ def _freeze(acceptance_set: Path, kpi_db: Path, baseline: Path, scenarios: Path,
         real = _not_operator(source, root)
         if real.is_file():
             (stage / real.name).write_bytes(_capped(real, real.name))
-    try:  # --m6-score may have any name: its own could hide another input or be lost behind a link
-        (stage / SCORE_NAME).write_bytes(_capped(_not_operator(m6_score, root), SCORE_NAME))
-    except FileNotFoundError:
-        pass
+    # --m6-score and --drill may have any name: their own could hide another input or be lost behind a link
+    for source, name in ((m6_score, SCORE_NAME), (drill, DRILL_NAME)):
+        try:
+            (stage / name).write_bytes(_capped(_not_operator(source, root), name))
+        except FileNotFoundError:
+            pass
     _not_operator(kpi_db, root)
     try:
         with proven(kpi_db) as copy:
@@ -708,6 +847,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--scenarios", type=Path)
     parser.add_argument("--m6-score", type=Path)
+    parser.add_argument("--drill", type=Path)
     args = parser.parse_args(argv)
     root = cast(Path, args.root).resolve()
     acceptance_set = cast(Path | None, args.acceptance_set) or root / "dev" / "n6" / "acceptance" / e8.SET_NAME
@@ -716,13 +856,14 @@ def main(argv: list[str] | None = None) -> int:
     out = cast(Path | None, args.out) or root / "build" / "reports" / OUT_NAME
     scenarios = cast(Path | None, args.scenarios) or root / "dev" / "n6" / "acceptance" / "m6" / M6_NAME
     m6_score = cast(Path | None, args.m6_score) or root / "build" / "n6" / SCORE_NAME
+    drill = cast(Path | None, args.drill) or root / "build" / "n6" / DRILL_NAME
     try:
         _guard(out, root)  # refuse a bad target before reading anything
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp).resolve()
-            files = _freeze(acceptance_set, kpi, baseline, scenarios, m6_score, root, stage)
+            files = _freeze(acceptance_set, kpi, baseline, scenarios, m6_score, drill, root, stage)
             text = build(stage / acceptance_set.name, stage / kpi.name, stage / baseline.name, root,
-                         stage / scenarios.name, stage / SCORE_NAME)
+                         stage / scenarios.name, stage / SCORE_NAME, stage / DRILL_NAME)
         digest = save(text, files, out, root)
     except (PackError, ValueError, OSError, RecursionError) as error:  # KpiError is a ValueError
         _say(f"REFUSED: {error}")

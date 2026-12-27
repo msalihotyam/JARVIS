@@ -10,6 +10,7 @@ import inspect
 import json
 import os
 import random
+import re
 import sqlite3
 import stat
 import sys
@@ -48,9 +49,10 @@ RULE_IDS = tuple("""
 """.split())
 FILES = {"packet": "packet.md", "verdict1": "v1.json", "verdict2": "v2.json", "signature": "sig.json"}
 DRILL = "- ROLLBACK DRILL passed (yes/no, by whom): "
-ANSWER = "yes, live, by Salih"
+ANSWER = "yes, live, approved by Salih, run by the orchestrator"
 INDEX = "inputs.json"
 SCORE = "m6_score.txt"
+LIVE = "fallback_drill.json"
 START = datetime(2026, 12, 23, 6, 30, tzinfo=timezone.utc)  # 09:30 in Salih's zone
 SECOND = timedelta(seconds=1)
 Rows = dict[tuple[str, str], KpiRow]
@@ -95,7 +97,8 @@ def ran(ended: datetime, sid: str = "N6OUTSIDE1", run: str = "run1") -> LimitedE
 
 def made(change: Callable[[Rows], object] = lambda rows: None, ids: tuple[str, ...] = builder.IDS,
          baseline: bool = True, score: bytes | None = builder.SCORE,
-         runs: Sequence[LimitedEvent] = (), stored: Sequence[str] = ()) -> tuple[str, dict[str, bytes]]:
+         runs: Sequence[LimitedEvent] = (), stored: Sequence[str] = (),
+         drill: bytes | None = json.dumps(builder.DRILL).encode("ascii")) -> tuple[str, dict[str, bytes]]:
     """The packet and its inputs folder as the real command writes them, from these KPI rows and this score.
     ``stored``: SQL on the KPI database before the command reads it, for cells that no writer of ours makes."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -106,6 +109,9 @@ def made(change: Callable[[Rows], object] = lambda rows: None, ids: tuple[str, .
         db.with_name(SCORE).unlink()
         if score is not None:
             db.with_name(SCORE).write_bytes(score)
+        db.with_name(LIVE).unlink()
+        if drill is not None:
+            db.with_name(LIVE).write_bytes(drill)
         rows = good_rows(ids)
         change(rows)
         for row in rows.values():
@@ -311,10 +317,23 @@ class PacketTest(Record):
                        "yes, live, by Salih - rehearsal only", "yes, live, by Salih not live", "yes, live, by nobody",
                        "yes, live, by rehearsal", "yes, live, by N6", "yes, live, by Salih.", "yes, live, by Salih ",
                        "yes, live, by Salih and N6", "yes, live, by salih", "yes, live, by S\u0430lih",
-                       "yes, live, by Salih\r"):
+                       "yes, live, by Salih\r", "yes, live, approved by Salih", ANSWER.replace("Salih", "N6"),
+                       ANSWER.replace("the orchestrator", "Salih"), ANSWER.replace("the orchestrator", "N6"),
+                       ANSWER.replace("yes", "no"), ANSWER.replace("live", "rehearsal"), ANSWER.upper(),
+                       ANSWER + ".", ANSWER + " ", ANSWER + "\r", ANSWER + ", not live", " " + ANSWER,
+                       ANSWER.replace("Salih", "S\u0430lih")):
             with self.subTest(answer=answer):
                 self.fill(self.filled.replace(DRILL + ANSWER, DRILL + answer))
                 self.off("packet_text")
+
+    def test_neg_the_old_drill_words_are_refused(self) -> None:
+        """They named the wrong hand: Salih approved the drill, the orchestrator ran it."""
+        self.assertEqual(gate.DRILL_LINE.strip("\n"), "- ROLLBACK DRILL passed (yes/no, by whom): "
+                                                      "yes, live, approved by Salih, run by the orchestrator")
+        self.assertIn(gate.DRILL_LINE.strip("\n"), " ".join((pack.__doc__ or "").split()))
+        self.assertIs(self.ask().on, True)
+        self.fill(self.filled.replace(DRILL + ANSWER, DRILL + "yes, live, by Salih"))
+        self.off("packet_text")
 
     def test_neg_built_text_without_exactly_one_drill_line(self) -> None:
         for text in ("", self.blank + f"\n{DRILL}____\n"):
@@ -622,6 +641,109 @@ class RowsTest(Record):
         clean, bad = (made(outside(security_incidents=n))[0].split("\n") for n in (0, 1))
         self.assertEqual([a.split(":")[0] for a, b in zip(clean, bad, strict=True) if a != b],
                          ["KPI ROWS", "SECURITY ROWS"])
+
+
+class OwnJobsTest(Record):
+    """The jobs that N6 ran itself: OWN1 passed, OWN2 did not, OWN3 has no row; all three outside the set."""
+    RUNS = tuple(ran(START, sid) for sid in ("OWN1", "OWN2", "OWN3"))
+
+    @staticmethod
+    def rows(rows: Rows) -> None:
+        for sid, passed in (("OWN1", True), ("OWN2", False)):
+            rows[(sid, "n6")] = replace(rows[(builder.IDS[0], "n6")], slice_id=sid, passed=passed)
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.blank, cls.files = made(cls.rows, runs=cls.RUNS)
+        cls.filled = answered(cls.blank)
+
+    def refused(self, blank: str, reason: str) -> None:
+        """Twice: the text changed by hand is not the text of the tool, and when the tool itself writes that text the
+        gate's own count refuses it."""
+        self.assertNotEqual(blank, self.blank)
+        with self.subTest("by hand"):
+            self.load(blank, self.files)
+            self.off("packet_text")
+        with self.subTest("by the tool"):
+            _, facts = gate._rebuild(self.files)
+            with mock.patch.object(gate, "_rebuild", lambda files: (blank, facts)):
+                self.off(reason)
+
+    def line(self, start: str) -> str:
+        found = [line for line in self.blank.split("\n") if line.startswith(start)]
+        self.assertEqual(len(found), 1, start)
+        return found[0] + "\n"
+
+    def test_a_job_without_a_row_does_not_close_the_gate(self) -> None:
+        self.assertIn("; without an n6 row 1: ", self.line("OWN JOBS: "))
+        self.line("NO N6 ROW `OWN3`: ")
+        self.assertEqual((self.ask().on, self.ask().reason), (True, "signed"))
+
+    def test_neg_a_packet_without_the_own_jobs_section_is_refused(self) -> None:
+        start = self.blank.index(pack.OWN_TITLE)
+        end = self.blank.index("\n## ", start) + 1
+        self.refused(self.blank[:start] + self.blank[end:], "own_jobs_numbers")
+        self.refused(self.blank.replace(pack.OWN_TITLE + "\n", ""), "own_jobs_numbers")
+        self.refused(self.blank.replace(self.line("OWN JOBS: "), ""), "own_jobs_numbers")
+        self.refused(self.blank.replace(pack.OWN_TITLE, pack.OWN_TITLE + "\n" + pack.OWN_TITLE), "own_jobs_numbers")
+
+    def test_neg_a_left_out_own_job_closes_the_gate(self) -> None:
+        for start in ("OWN JOB `OWN1`: ", "OWN JOB `OWN2`: ", "OWN JOB `OWN3`: ", "NO N6 ROW `OWN3`: "):
+            line = self.line(start)
+            for text in ("", line + line):
+                with self.subTest(start=start, times=text.count("\n")):
+                    self.refused(self.blank.replace(line, text), "own_jobs_left_out")
+
+    def test_neg_a_changed_count_closes_the_gate(self) -> None:
+        line = self.line("OWN JOBS: ")
+        numbers = list(re.finditer(r"(?<= )\d+(?=[,;:])", line))
+        self.assertEqual([int(m[0]) for m in numbers], [3, 0, 0, 3, 2, 1, 1, 0, 0, 1])
+        for m in numbers:
+            with self.subTest(at=m.start()):
+                self.refused(self.blank.replace(line, line[:m.start()] + str(int(m[0]) + 1) + line[m.end():]),
+                             "own_jobs_numbers")
+        with self.subTest("started since"):
+            self.refused(self.blank.replace(line, line.replace("; 0 of all started", "; 3 of all started")),
+                         "own_jobs_numbers")
+        with self.subTest("a second line of numbers"):
+            self.refused(self.blank.replace(line, line + line), "own_jobs_numbers")
+
+    def test_neg_a_false_pass_of_an_own_job_outside_the_set_closes_the_gate(self) -> None:
+        def later(rows: Rows) -> None:
+            self.rows(rows)
+            edit("OWN1", post_accept_defects=1)(rows)
+        blank, files = made(later, runs=self.RUNS)
+        self.assertIn(", passed with a later defect 1,", blank)
+        self.load(blank, files)
+        self.off("false_pass")
+
+    def test_every_count_is_counted_again(self) -> None:
+        """One slice in the set, one of M6, one begun at the start, an incident: gate and tool count alike."""
+        runs = (*self.RUNS, ran(START, builder.IDS[0]), ran(START, "A"), ran(START + timedelta(hours=1), "OWN4"),
+                ran(START, "OWN1", "run2"))
+        blank, files = made(self.rows, runs=runs)
+        self.assertIn("OWN JOBS: slices with a limited run 6: in the set 1, of M6 1, outside 4; 1 of all started since ",
+                      blank)
+        self.load(blank, files)
+        self.assertEqual((self.ask().on, self.ask().reason), (True, "signed"))
+
+    def test_neg_no_live_drill_record_closes_the_gate(self) -> None:
+        live = json.dumps(builder.DRILL).encode("ascii")
+        for name, drill, said in (
+                ("missing", None, "DRILL: kind=unknown "), ("empty", b"", "DRILL: kind=unknown "),
+                ("rehearsal", live.replace(b'"live"', b'"rehearsal"'), "DRILL: kind=unknown "),
+                ("no JSON", b"live", "DRILL: kind=unknown "),
+                ("one lost", live.replace(b'"lost": 0', b'"lost": 1'), "DRILL: kind=live "),
+                ("one doubled", live.replace(b'"doubled": 0', b'"doubled": 1'), "DRILL: kind=live ")):
+            with self.subTest(name):
+                self.assertNotEqual(drill, live)
+                blank, files = made(drill=drill)
+                self.assertIn("\n" + said, blank)
+                self.load(blank, files)
+                self.off("drill_record")
+        self.load(*made(drill=live))
+        self.assertIs(self.ask().on, True)
 
 
 class ProvenInputTest(Record):

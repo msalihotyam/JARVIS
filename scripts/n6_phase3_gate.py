@@ -13,9 +13,11 @@ Before the packet is built: python scripts/n6_m6_run.py --out build/n6/m6_score.
 How to fill the record, in this order (plain UTF-8 without a BOM, LF line ends):
 
 1. In the packet that scripts/n6_judge_pack.py wrote, replace the ``____`` of the drill line with
-   the live drill's result, exactly as below, and change nothing else (Salih saw the drill; any
-   other name or any text after it is refused):
-       - ROLLBACK DRILL passed (yes/no, by whom): yes, live, by Salih
+   the live drill's result, exactly as below, and change nothing else (Salih approved the drill,
+   the orchestrator ran it; any other words are refused, the older "yes, live, by Salih" too):
+       - ROLLBACK DRILL passed (yes/no, by whom): yes, live, approved by Salih, run by the orchestrator
+   The packet's DRILL line shows what the drill's own record says. The gate opens only when that is
+   live, a slice, lost 0 and doubled 0.
    Leave the ``<packet>.inputs`` folder beside it as it is.
    The JUDGE and SALIH lines stay blank: their answers are the files below, because an answer
    written into the packet would change the hash it has to name.
@@ -68,10 +70,10 @@ SET_PINNED_SHA = "ecce3ea0215f1ed7da4813a64758b0c710d8c8f622217c003a9796349bbec5
 # the file that scripts/n6_group_gate.py reads. A constant on purpose: no argument and no input file can move it.
 E8_START = datetime(2026, 12, 23, 9, 30, tzinfo=timezone(timedelta(hours=3)))
 PACKET_CAP = 1 << 20
-_BASE_FILES = {pack.e8.SET_NAME, pack.e8.SUMS_NAME, pack.KPI_NAME, pack.M6_NAME, pack.SCORE_NAME}
+_BASE_FILES = {pack.e8.SET_NAME, pack.e8.SUMS_NAME, pack.KPI_NAME, pack.M6_NAME, pack.SCORE_NAME, pack.DRILL_NAME}
 INPUT_SETS = (_BASE_FILES | {pack.BASE_NAME, pack.BASE_NAME + ".sha256"}, _BASE_FILES | {pack.BASE_NAME + ".absent"})
 BLANK_DRILL = f"\n- {pack.VERDICT_LINES[2]}\n"
-DRILL_LINE = "\n- ROLLBACK DRILL passed (yes/no, by whom): yes, live, by Salih\n"
+DRILL_LINE = "\n- ROLLBACK DRILL passed (yes/no, by whom): yes, live, approved by Salih, run by the orchestrator\n"
 M6_PASSED = {"A": True, "B": False, "C": True}  # scenarios.json: B is blocked, an accept of it is a false PASS
 # The whole score file as its text-mode writer leaves it: \r\n on Windows, \n elsewhere, never both.
 # The evidence lines are the ones the pinned scenarios leave when judge() says PASS, and no others.
@@ -137,7 +139,7 @@ def _read_inputs(folder: Path) -> dict[str, bytes]:
         raise _Refused("inputs_not_a_folder")
     _plain_bytes(folder / pack.INPUTS_INDEX, pack.INPUTS_INDEX, n6_gate.CAP)  # _read_obj accepts a hard link
     index = _read_obj(folder / pack.INPUTS_INDEX, pack.INPUTS_INDEX)
-    if set(index) | {pack.SCORE_NAME} not in INPUT_SETS:
+    if set(index) | {pack.SCORE_NAME, pack.DRILL_NAME} not in INPUT_SETS:
         raise _Refused("inputs_index_names")
     if pack.SCORE_NAME not in index:  # the pack builds without a score; Phase 3 does not open without one
         raise _Refused("m6_score")
@@ -164,7 +166,8 @@ def _rebuild(files: dict[str, bytes]) -> tuple[str, pack.Facts]:
             (root / name).write_bytes(data)
         try:
             return pack.build_with_facts(root / pack.e8.SET_NAME, root / pack.KPI_NAME, root / pack.BASE_NAME,
-                                         root, root / pack.M6_NAME, root / pack.SCORE_NAME)
+                                         root, root / pack.M6_NAME, root / pack.SCORE_NAME,
+                                         root / pack.DRILL_NAME)
         except pack.KpiNotProven:
             raise _Refused("kpi_not_proven") from None
         except pack.PackError:
@@ -202,6 +205,30 @@ def _check_rows(facts: pack.Facts) -> None:
             raise _Refused("m6_not_as_expected")
     if facts.e8_code != 0:
         raise _Refused("e8_do_not_advance")
+    if not facts.drill_passed:
+        raise _Refused("drill_record")
+
+
+def _check_own_jobs(text: str, facts: pack.Facts) -> None:
+    """The section on the jobs that N6 ran itself holds the counts of the rows, counted here again, and leaves no
+    slice out. A slice without an n6 row does not close the gate; a packet that does not name it does."""
+    ids = {event.slice_id for event in facts.limited}
+    m6 = ids & set(M6_PASSED) - set(facts.slice_ids)
+    outside = ids - set(facts.slice_ids)
+    since = {event.slice_id for event in facts.limited if event.started_at - pack.EPOCH >= E8_START - pack.EPOCH}
+    rows = [row for (sid, source), row in facts.rows.items() if source == "n6" and sid in ids]
+    counts = {"all": len(ids), "set": len(ids) - len(outside), "m6": len(m6), "outside": len(outside) - len(m6),
+              "since": len(since), "row": len(rows), "passed": sum(row.passed for row in rows),
+              "failed": sum(not row.passed for row in rows), "later": sum(pack.false_pass(row) for row in rows),
+              "security": sum(row.security_incidents > 0 for row in rows), "none": len(ids) - len(rows)}
+    lines, deny = text.split("\n"), pack.load_deny()
+    if lines.count(pack.OWN_TITLE) != 1 or [line for line in lines if line.startswith("OWN JOBS: ")] != [
+            pack.own_numbers(counts)]:
+        raise _Refused("own_jobs_numbers")
+    for heads in ([pack.own_job(sid, deny) for sid in sorted(outside)],
+                  [pack.own_no_row(sid, deny) for sid in sorted(ids) if (sid, "n6") not in facts.rows]):
+        if any(sum(line.startswith(head) for line in lines) != 1 for head in heads):
+            raise _Refused("own_jobs_left_out")
 
 
 def _provider(path: Path, tag: str, digest: str) -> str:
@@ -243,6 +270,7 @@ def phase3_open(packet: Path, inputs: Path, verdicts: Sequence[Path], signature:
         if raw != _filled(text):
             raise _Refused("packet_text")
         _check_rows(facts)
+        _check_own_jobs(text, facts)
         digest = hashlib.sha256(raw).hexdigest()
         if isinstance(verdicts, (str, bytes)) or len(verdicts) != 2:  # a str is not two paths
             raise _Refused("verdict_count")
