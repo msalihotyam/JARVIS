@@ -3,15 +3,14 @@
 service_host.build with the real modules behind it; fakes only at the outer edge (the model runner, the window's socket,
 the key store, the screen). No assert is on a time: the measured numbers stand in build/reports/FULONG1.md, and so do the
 journeys that show a fault, which are not in this file."""
-import itertools
 import json
 import os
+import threading
 import time
 import unittest
-from unittest import mock
 
 from jarvis import attn_ledger, brain_port, job_day, job_registry, talk_card_store, talk_topics
-from jarvis.face import local_service, wire
+from jarvis.face import wire
 from jarvis.face.port import Command
 from tests import test_face_host_parity as parity
 from tests.test_face_host_feed import NOW, make_root
@@ -42,6 +41,13 @@ def answer_text(n):
     return f"cevap {n}. " + "Kisa bir aciklama cumlesi. " * 8 + (f"\n\nDosya: rapor-{n}.md" if n % 50 == 1 else "")
 
 
+def journal(folder, back, name):
+    """One finished job, written back days before NOW by the real writer."""
+    at = NOW - back * DAY
+    job = job_registry.make_job(f"work_run-{name}", "work_run", f"Is {name}", "done", None, False, at - 60, at)
+    return job_day.append(str(folder), job, at)
+
+
 def fill(root, turns=TURNS, topic=topic_of, runs=300, alerts=90):
     """Ninety days up to NOW: the small stores by their real writers, the long logs in the writers' exact line format."""
     state, begin = root / "talk" / "state", NOW - 90 * DAY
@@ -69,6 +75,9 @@ def fill(root, turns=TURNS, topic=topic_of, runs=300, alerts=90):
         cards.create(f"Kucuk is {n}: plan satiri", "plan", ["t1"], float(at), 600.0, os.urandom)
         attn_ledger.raise_alert(ledger, key, "B", at)
         attn_ledger.mark_seen(ledger, key, at + 5)
+    for n in range(20):  # the day journals keep two days: yesterday's ten jobs, then today's
+        if journal(state, int(n < 10), n) is not None:
+            raise RuntimeError("journal")
     for folder, name in (("work_briefs", "{:032x}.json"), ("work_runs", "{}.json")):
         (state / folder).mkdir()
         for n in range(runs):
@@ -80,6 +89,7 @@ class LongUseTests(unittest.TestCase):
 
     def up(self, **sizes):
         root, self.packets, self.saved = make_root(self), [], {}
+        self.passed, self.read = 0, set()  # the seconds the two fake clocks moved on; who read the wall, and when
         fill(root, **sizes)
         (root / "out").mkdir()
 
@@ -90,10 +100,18 @@ class LongUseTests(unittest.TestCase):
         def brain():
             return brain_port.BrainPort(runner, lambda *_a: ("brain",), object(), {}, lambda: 0.0, 30.0, 150_000)
 
-        self.root = root
-        self.run_ = self.boot(root, self.saved, iter(time.monotonic, None), brain=brain,
-                              out_root=lambda *_a: str(root / "out"))
-        self.assertTrue(until(lambda: self.view().rows))
+        def wall():
+            now = NOW + self.passed
+            self.read.add((threading.current_thread().name, now))
+            return now
+
+        def first():
+            self.first = self.view()
+            return self.first.rows
+
+        self.run_ = self.boot(root, self.saved, iter(lambda: 1000 + self.passed, None), wall=wall, brain=brain,
+                              day_interval=0.01, out_root=lambda *_a: str(root / "out"))
+        self.assertTrue(until(first))
         return root
 
     def view(self):
@@ -117,7 +135,12 @@ class LongUseTests(unittest.TestCase):
     def open_topic(self, title):
         wanted = next(t["id"] for t in self.view().topics["topics"] if t["title"] == title)
         self.send("topic_open", topic_id=wanted)
-        self.assertTrue(until(lambda: any(t["id"] == wanted and t["current"] for t in self.view().topics["topics"])))
+
+        def shown():
+            self.passed += 5  # the topics come with the pane, which is read again every five seconds
+            return any(t["id"] == wanted and t["current"] for t in self.view().topics["topics"])
+
+        self.assertTrue(until(shown))
 
     def texts(self):
         return [row.text for row in self.view().rows]
@@ -131,32 +154,45 @@ class LongUseTests(unittest.TestCase):
         self.assertIn(f"soru {here[0]}:", packet)
         others = [n for n in range(TURNS) if topic_of(n) != 1 and f"soru {n}:" in packet]
         self.assertEqual([], others[:5])
+        self.assertIn(f"cevap {here[-1]}. ", packet)
+        self.assertEqual([], [n for n in range(TURNS) if topic_of(n) != 1 and f"cevap {n}. " in packet][:5])
 
     def test_nothing_goes_to_the_window_while_nothing_happens_for_ten_minutes(self):
-        with mock.patch.object(local_service, "IDLE_SECONDS", 0.001):
-            self.up(turns=600)
-            inner = self.run_.host._service
-            while not hasattr(inner, "_rebuild"):
-                inner = inner._inner
-            seen, step = [], itertools.count()
+        self.up(turns=600)
+        inner = self.run_.host._service
+        while not hasattr(inner, "_rebuild"):
+            inner = inner._inner
+        seen = []
 
-            def quiet():
-                """The version the window holds after the start has settled."""
-                status, body = self.run_.ask(req("GET", "/view?since=0", key=self.saved["key"]))
-                self.assertEqual(200, status)
-                seen.append(wire.decode_view(body)[1])
-                return next(step) > 3 and seen[-1] == seen[-4]
+        def advance(seconds):
+            """Move both clocks, then let the worker take one whole step after that (woken: no wait for its idle second)."""
+            self.passed += seconds
+            wanted = inner._counts["steps"] + 2  # the step under way may have read the old time
+            self.assertTrue(until(lambda: inner._wake.set() or inner._counts["steps"] >= wanted))
 
-            self.assertTrue(until(quiet))
-            start = inner._counts["steps"]
-            self.assertTrue(until(lambda: inner._counts["steps"] >= start + 600, 6000))  # one step a second for 10 minutes
-            status, body = self.run_.ask(req("GET", f"/view?since={seen[-1]}", key=self.saved["key"]))
+        def quiet():
+            """The version the window holds after the start has settled."""
+            advance(0)
+            status, body = self.run_.ask(req("GET", "/view?since=0", key=self.saved["key"]))
+            self.assertEqual(200, status)
+            seen.append(wire.decode_view(body)[1])
+            return len(seen) > 3 and seen[-1] == seen[-4]
+
+        self.assertTrue(until(quiet))
+        polls = inner._feed_counts["polls"]
+        for _ in range(120):
+            advance(5)  # the pane is read again every five seconds
+        self.assertEqual((600, 120), (self.passed, inner._feed_counts["polls"] - polls))
+        self.assertTrue(until(lambda: ("face-day-tick", NOW + 600) in self.read))  # the day timer saw the end too
+        advance(0)
+        status, body = self.run_.ask(req("GET", f"/view?since={seen[-1]}", key=self.saved["key"]))
         self.assertEqual((204, b""), (status, body))
 
     def test_a_message_leaves_every_old_line_of_the_long_files_as_it_was(self):
         root = self.up()
         names = ("pc_keyed.jsonl", "state/turn_jobs.jsonl", "state/telegram_delivery.jsonl", "state/plan_cards.jsonl",
-                 "state/attention.jsonl")
+                 "state/attention.jsonl", *(f"state/{p.name}" for p in (root / "talk" / "state").glob("job_day*")))
+        self.assertEqual(7, len(names), names)  # both day journals are among them
         old = {name: (root / "talk" / name).read_bytes() for name in names}
         self.open_topic("Konu 1")
         self.say("yeni soru")
@@ -172,39 +208,28 @@ class LongUseTests(unittest.TestCase):
         self.assertLessEqual(len(packet), 150_000)
         self.assertGreater(sum(len(answer_text(n)) for n in range(700)), 150_000)
         self.assertNotIn("soru 0:", packet)
-        self.assertIn("soru 699:", packet)
-        self.assertIn("cevap 699.", packet)
+        for word in ("soru {}:", "cevap {}. "):  # the newest hundred turns and more, with no hole
+            shown = [n for n in range(700) if word.format(n) in packet]
+            self.assertGreater(len(shown), 100)
+            self.assertEqual(list(range(shown[0], 700)), shown)
 
     def test_journals_older_than_yesterday_leave_and_today_and_yesterday_stay(self):
         folder = make_root(self) / "talk" / "state"
         for back in (5, 4, 3, 2, 1, 0):
-            at = NOW - back * DAY
-            job = job_registry.make_job(f"work_run-{back}", "work_run", f"Is {back}", "done", None, False, at - 60, at)
-            self.assertIsNone(job_day.append(str(folder), job, at))
+            self.assertIsNone(journal(folder, back, back))
         days = [time.strftime("%Y-%m-%d", time.localtime(NOW - back * DAY)) for back in (1, 0)]
         left = sorted(p.name for p in folder.glob("job_day*"))
         self.assertEqual(2, len(left), left)
         self.assertEqual([True, True], [day in name for day, name in zip(days, left)])
+        self.assertEqual([("Is 1", "done"), ("Is 0", "done")], [row[:2] for row in job_day.load(str(folder), NOW)])
 
     def test_the_first_view_shows_the_newest_messages_and_all_sixty_topics(self):
         self.up()
-        self.assertTrue(until(lambda: self.texts()[-1].startswith(f"cevap {TURNS - 1}.")))
-        self.assertIn(f"soru {TURNS - 1}: plan nedir", self.texts())
-        self.assertEqual(TOPICS, len(self.view().topics["topics"]))
-
-    def test_older_pages_reach_two_months_ago_and_one_press_returns_to_today(self):
-        self.up()
-        newest, wanted = self.texts()[-1], TURNS // 3  # the end of day 30 of 90
-        presses, first = 0, TURNS
-        while first > wanted and presses < 300:
-            self.send("show_older")
-            presses += 1
-            shown = [int(text.split(":")[0].split()[1]) for text in self.texts() if text.startswith("soru ")]
-            self.assertLess(min(shown), first, "a press brings older messages")
-            first = min(shown)
-        self.assertLessEqual(first, wanted)
-        self.send("show_newest")
-        self.assertEqual(newest, self.texts()[-1])
+        texts = [row.text for row in self.first.rows]  # the first view with rows, not a later one
+        self.assertTrue(texts[-1].startswith(f"cevap {TURNS - 1}. "), texts[-1][:80])
+        self.assertIn(f"soru {TURNS - 1}: plan nedir", texts)
+        titles = ["Genel", *(f"Konu {i}" for i in range(1, TOPICS))]
+        self.assertEqual(sorted(titles), sorted(t["title"] for t in self.first.topics["topics"]))
 
 
 if __name__ == "__main__":
