@@ -12,7 +12,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from tests import test_wintray2 as T                                         # first: it sets the Qt platform
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 
@@ -37,6 +37,10 @@ def odd(alert):
     got = model(None)
     object.__setattr__(got, "alert", alert)
     return got
+
+
+NEVER = 2 ** 31 - 1  # ms
+KEYS = (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
 
 
 class Service:
@@ -311,6 +315,7 @@ class WindowTests(unittest.TestCase):
         self.win, self.face = shell.build(self.engine, service, lambda: 0.0, self.store, shell2.AREAS, 1.0, sample=True)
         self.face.setConnection(mode, address)
         self.win.setProperty("reducedMotion", True)
+        self.item("alertSeen").setProperty("standMs", NEVER)  # no real time arms the button: stand() does
         self.win.show()
         QTest.qWaitForWindowExposed(self.win)
         self.settle()
@@ -322,6 +327,16 @@ class WindowTests(unittest.TestCase):
     def settle(self):
         self.face.refresh()
         shell2.frame(self, self.win)
+
+    def armed(self):
+        return self.item("alertSeen").property("enabled")
+
+    def stand(self):
+        """The alert that is drawn now has stood there for the whole time: the clock of the button, moved by hand."""
+        button = self.item("alertSeen")
+        button.setProperty("standMs", 0)
+        self.assertTrue(shell2.wait_until(self.armed, shell2.CHECK_FLOOR_MS), "the button was never armed")
+        button.setProperty("standMs", NEVER)
 
     def press(self, name):
         QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at(name))
@@ -347,6 +362,7 @@ class WindowTests(unittest.TestCase):
     def test_the_button_says_seen_and_the_strip_goes(self):
         service = Service()
         self.open(service)
+        self.stand()
         self.press("alertSeen")
         self.assertEqual([{"name": "alert_seen", "alert_id": S.ID}], service.sent)
         self.settle()
@@ -364,6 +380,7 @@ class WindowTests(unittest.TestCase):
         self.open(service)
         self.win.requestActivate()
         self.item("alertSeen").forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        self.stand()
         self.assertTrue(self.item("alertSeen").property("activeFocus"))
 
     def swap(self, service, *alerts):
@@ -372,63 +389,249 @@ class WindowTests(unittest.TestCase):
             service.now = model(alert)
             self.settle()
 
+    def undrawn(self, service, *alerts):
+        """The same without a frame: the screen still shows what stood there before."""
+        for alert in alerts:
+            service.now = model(alert)
+            self.face.refresh()
+
     def seen(self, service):
         self.assertEqual({"alert_seen"}, {"alert_seen"} | {d["name"] for d in service.sent})
         return [d["alert_id"] for d in service.sent]
 
-    def test_neg_a_click_whose_alert_changed_after_the_press_sends_nothing(self):
-        space = Qt.Key.Key_Space
-        ways = {"mouse": (lambda: self.mouse(QTest.mousePress), lambda: self.mouse(QTest.mouseRelease)),
-                "space": (lambda: self.key(space, True), lambda: self.key(space, False))}
-        for name, (press, release) in ways.items():
-            for between in ((OTHER,), (None, OTHER)):  # replaced at once, or gone first and then another one
-                with self.subTest(name, between=len(between)):
+    def queue(self):
+        """Closing the first alert brings the next one at once."""
+        service = Service()
+        service.after = model(OTHER)
+        self.focused(service)
+        return service
+
+    def tap(self, key):
+        self.key(key, True)
+        self.key(key, False)
+
+    def tap_mouse(self):
+        self.mouse(QTest.mousePress)
+        self.mouse(QTest.mouseRelease)
+
+    def inputs(self):
+        """name -> (down, up) of every way to use the button."""
+        ways = {key.name: (lambda key=key: self.key(key, True), lambda key=key: self.key(key, False)) for key in KEYS}
+        return ways | {"mouse": (lambda: self.mouse(QTest.mousePress), lambda: self.mouse(QTest.mouseRelease))}
+
+    def test_neg_an_alert_that_has_not_stood_there_takes_no_input(self):
+        """F5: the refresh brings the next alert, the input comes before the next frame, or after it but too soon."""
+        for change in (self.undrawn, self.swap):
+            for name, (down, up) in self.inputs().items():
+                with self.subTest(name, change=change.__name__):
                     service = Service()
                     self.focused(service)
-                    press()
-                    self.swap(service, *between)
-                    release()
+                    change(service, OTHER)
+                    self.assertFalse(self.armed())
+                    down()
+                    up()
                     self.assertEqual([], self.seen(service))
                     self.assertIsNone(self.face.last_refusal, "dropped in the window, not first tried and refused")
-                    self.assertEqual(OTHER["text"], self.item("alertText").property("text"))
-                    self.press("alertSeen")  # the next press is for the alert that stands there now
+                    self.stand()
+                    self.assertEqual([], self.seen(service))
+                    down()
+                    up()
                     self.assertEqual([OTHER["id"]], self.seen(service))
 
-    def test_neg_a_key_that_is_held_closes_only_the_alert_it_was_pressed_on(self):
-        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
-            with self.subTest(key.name):
-                service = Service()
-                self.focused(service)
-                self.key(key, True)
-                for _ in range(3):  # Windows repeats a held key as pairs of press and release
-                    self.key(key, True, again=True)
-                    self.key(key, False, again=True)
-                    self.swap(service, OTHER)
-                self.key(key, False)
-                self.assertNotIn(OTHER["id"], self.seen(service))
-                self.assertIn(self.seen(service), ([S.ID], []))
+    def test_neg_a_double_click_or_double_key_closes_only_the_first_alert(self):
+        """F9: nobody has read the second one. It needs its own time on the screen, then the same input closes it."""
+        for name, (down, up) in self.inputs().items():
+            with self.subTest(name):
+                service = self.queue()
+                for _ in range(3):
+                    down()
+                    up()
+                    self.face.refresh()  # the window hears at once that the first one is closed
+                self.assertEqual([S.ID], self.seen(service))
+                self.assertEqual(OTHER["text"], self.item("alertText").property("text"))
+                shell2.frame(self, self.win)
+                down()
+                up()
+                self.assertEqual([S.ID], self.seen(service))
+                self.stand()
+                down()
+                up()
+                self.assertEqual([S.ID, OTHER["id"]], self.seen(service))
 
-    def test_neg_a_second_input_while_the_mouse_is_down_does_not_use_up_its_press(self):
-        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+    def test_neg_the_double_click_of_windows_closes_only_the_first_alert(self):
+        service = self.queue()
+        self.tap_mouse()
+        self.face.refresh()
+        self.mouse(QTest.mouseDClick)  # press, release, double click, release as Windows sends them
+        self.assertEqual([S.ID], self.seen(service))
+
+    def test_neg_a_press_ends_when_the_alert_changes(self):
+        """F7: also when the same alert is back at the release, and when the new one has stood there long enough."""
+        for name, (down, up) in self.inputs().items():
+            if name in ("Key_Return", "Key_Enter"):
+                continue  # these act at the press: nothing is open between press and release
+            for between in ((OTHER,), (None, OTHER), (OTHER, FIRST), (None, FIRST)):
+                for change, late in ((self.undrawn, False), (self.swap, False), (self.swap, True)):
+                    ids = [a and a["id"] for a in between]
+                    with self.subTest(name, between=ids, change=change.__name__, late=late):
+                        service = Service()
+                        self.focused(service)
+                        down()
+                        change(service, *between)
+                        if late:
+                            self.stand()
+                        up()
+                        self.assertEqual([], self.seen(service))
+                        self.assertIsNone(self.face.last_refusal, "dropped in the window, not first tried and refused")
+                        if not late:
+                            self.stand()
+                        down()  # the next press is for the alert that stands there now
+                        up()
+                        self.assertEqual([between[-1]["id"]], self.seen(service))
+
+    def test_neg_a_key_that_is_held_closes_only_the_alert_it_was_pressed_on(self):
+        for key in KEYS:
+            for early in (False, True):  # early: the next alert comes before the key repeats for the first time
+                with self.subTest(key.name, early=early):
+                    service = Service()
+                    self.focused(service)
+                    self.key(key, True)
+                    for turn in range(3):  # Windows repeats a held key as pairs of release and press
+                        if turn or not early:
+                            self.key(key, False, again=True)
+                            self.key(key, True, again=True)
+                        self.swap(service, OTHER)
+                        self.stand()
+                    self.key(key, False)
+                    dropped = early and key == Qt.Key.Key_Space  # it acts when it comes up
+                    self.assertEqual([] if dropped else [S.ID], self.seen(service))
+
+    def test_neg_a_second_input_during_the_first_never_reaches_the_next_alert(self):
+        """F6, F8: mouse down on the first alert, dragged out or not, the next one comes, a key, the mouse comes up."""
+        for key in KEYS:
+            for out in (False, True):
+                for late in (False, True):
+                    with self.subTest(key.name, out=out, late=late):
+                        service = Service()
+                        self.focused(service)
+                        self.mouse(QTest.mousePress)
+                        if out:
+                            QTest.mouseMove(self.win, self.at("alertText"))
+                        self.swap(service, OTHER)
+                        self.key(key, True)
+                        if out:
+                            QTest.mouseMove(self.win, self.at("alertSeen"))
+                        if late:
+                            self.stand()
+                        self.mouse(QTest.mouseRelease)
+                        self.assertEqual([], self.seen(service))
+                        self.key(key, False)
+                        self.assertEqual([], self.seen(service))
+
+    def test_neg_a_second_input_that_closes_the_first_alert_ends_the_press(self):
+        for key in KEYS:
             with self.subTest(key.name):
-                service = Service()
-                service.after = model(OTHER)  # closing the first one brings the next one at once
-                self.focused(service)
+                service = self.queue()
                 self.mouse(QTest.mousePress)
-                self.key(key, True)
-                self.key(key, False)
-                self.swap(service, OTHER)
+                self.tap(key)
+                self.assertEqual([S.ID], self.seen(service))
+                self.face.refresh()
+                self.stand()
                 self.mouse(QTest.mouseRelease)
-                self.assertNotIn(OTHER["id"], self.seen(service))
+                self.assertEqual([S.ID], self.seen(service))
 
     def test_every_key_of_the_button_closes_the_alert_that_stands_there(self):
-        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+        for key in KEYS:
             with self.subTest(key.name):
                 service = Service()
                 self.focused(service)
-                self.key(key, True)
-                self.key(key, False)
+                self.tap(key)
                 self.assertEqual([S.ID], self.seen(service))
+
+    def test_the_time_is_700_ms_and_until_then_the_button_is_dimmed_in_its_place(self):
+        self.assertEqual(700, self.item("alertSeen").property("standMs"))
+        self.open(Service())
+        button, place = self.item("alertSeen"), self.at("alertSeen")
+        text = self.item("alertText").width()
+        self.assertEqual((False, True, self.win.property("dim")),
+                         (self.armed(), button.isVisible(), button.property("opacity")))
+        self.stand()
+        self.assertEqual((1, place, text),
+                         (button.property("opacity"), self.at("alertSeen"), self.item("alertText").width()))
+
+    def clock(self):
+        return next(c for c in self.item("alertSeen").children() if c.property("elapsedTime") is not None)
+
+    def test_neg_the_time_starts_at_the_frame_that_drew_the_alert(self):
+        service = Service()
+        self.open(service)
+        clock = self.clock()
+        self.assertTrue(shell2.wait_until(lambda: clock.property("running"), shell2.CHECK_FLOOR_MS))
+        self.undrawn(service, OTHER)
+        self.assertFalse(clock.property("running"), "the clock of the first alert goes on")
+        self.win.frameSwapped.emit()  # this frame was under way when the alert changed
+        self.assertFalse(clock.property("running"), "it counts from a frame that shows the first alert")
+        self.win.frameSwapped.emit()
+        self.assertTrue(clock.property("running"))
+
+    def test_neg_the_time_of_one_alert_does_not_count_for_the_next(self):
+        service = Service()
+        self.open(service)
+        button = self.item("alertSeen")
+        clock = self.clock()
+        self.assertTrue(shell2.wait_until(lambda: clock.property("elapsedTime") > 0.5, shell2.CHECK_FLOOR_MS))
+        before, times = clock.property("elapsedTime"), []
+        clock.elapsedTimeChanged.connect(lambda: times.append(clock.property("elapsedTime")))
+        self.swap(service, OTHER)
+        self.assertTrue(shell2.wait_until(lambda: any(t < before for t in times), shell2.CHECK_FLOOR_MS),
+                        "it went on from the first alert")
+        button.setProperty("standMs", 100)  # and it counts milliseconds: nobody moves the clock here
+        self.assertTrue(shell2.wait_until(self.armed, shell2.CHECK_FLOOR_MS))
+
+    def layer(self, prop, act):
+        """Open or close the popup that has this property: the drawer (opener) or the menu of a table (wantX)."""
+        found = [o for o in self.win.findChildren(QObject) if o.metaObject().indexOfProperty(prop) >= 0]
+        self.assertEqual(1, len(found))
+        self.assertTrue(QMetaObject.invokeMethod(found[0], act))
+        self.assertEqual(act == "open", found[0].property("visible"))
+        return found[0]
+
+    def test_neg_a_double_click_that_closes_the_menu_over_an_alert_does_not_close_the_alert(self):
+        service = Service(model(None))
+        self.open(service)
+        menu = self.layer("wantX", "open")  # at the top left, away from the button: a click there closes it
+        self.swap(service, FIRST)
+        self.item("alertSeen").setProperty("standMs", 0)
+        for _ in range(6):
+            shell2.frame(self, self.win)
+        self.assertFalse(self.armed())
+        self.item("alertSeen").setProperty("standMs", NEVER)
+        self.mouse(QTest.mouseDClick)
+        self.assertFalse(menu.property("visible"))
+        self.assertEqual([], self.seen(service))
+        self.stand()  # now it is on the screen, and the button works
+        self.mouse(QTest.mouseClick)
+        self.assertEqual([S.ID], self.seen(service))
+
+    def test_neg_an_alert_nobody_could_see_was_not_on_the_screen(self):
+        ways = {"hidden": (lambda: self.win.hide(), lambda: self.win.show()),
+                "ring": (lambda: self.win.setProperty("shellState", "ring"),
+                         lambda: self.win.setProperty("shellState", "reader")),
+                "drawer": (lambda: self.layer("opener", "open"), lambda: self.layer("opener", "close")),
+                "block menu": (lambda: self.layer("wantX", "open"), lambda: self.layer("wantX", "close")),
+                # the ring while its picture still moves: drawn, but it takes no input (last: this ends the binding)
+                "panel off": (lambda: self.item("panel").setProperty("enabled", False),
+                              lambda: self.item("panel").setProperty("enabled", True))}
+        for name, (away, back) in ways.items():
+            with self.subTest(name):
+                service = Service()
+                self.focused(service)
+                away()
+                self.assertFalse(self.armed())
+                back()
+                self.assertFalse(self.armed())
+                self.stand()
+                self.assertEqual([], self.seen(service))
 
     def test_the_tray_icon_is_there_while_the_window_is_open(self):
         _show, icon = shell.stow(T.APP, self.win, tray)

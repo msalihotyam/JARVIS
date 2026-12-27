@@ -802,11 +802,45 @@ Window {
                     anchors.rightMargin: win.t.space_6
                     anchors.verticalCenter: parent.verticalCenter
                     text: "Gördüm"
-                    property string pressedId: ""   // the alert that stood here at the press (click() presses too)
-                    onPressed: pressedId = alertStrip.alert.id
+                    // One rule for every input: armed only while ONE alert has stood on the screen for standMs, and
+                    // what is sent is the armed alert. Off = a press that has begun is dropped (Qt lets go of it).
+                    property int standMs: 700
+                    readonly property bool covered: drawer.visible || blockMenu.visible   // these can lie over the strip
+                    readonly property string standing: visible && panel.enabled && !covered && !win.unseen() ? alertStrip.alert.id : ""
+                    property string armedId: ""
+                    property int undrawn: 0   // frames to wait for: the first may have been under way before the change
+                    enabled: armedId !== ""
+                    opacity: enabled ? 1 : win.dim
+                    onStandingChanged: {
+                        armedId = ""
+                        stand.stop()
+                        undrawn = standing === "" ? 0 : 2
+                        if (undrawn > 0)
+                            win.update()
+                    }
                     onClicked: {
-                        if (pressedId === alertStrip.alert.id)   // else another one came in between: nobody has read it
-                            face.alertSeen(pressedId)
+                        if (armedId !== "")
+                            face.alertSeen(armedId)
+                    }
+                    Connections {
+                        target: win
+                        enabled: alertSeen.undrawn > 0
+                        function onFrameSwapped() {
+                            alertSeen.undrawn -= 1
+                            if (alertSeen.undrawn > 0)
+                                win.update()
+                            else
+                                stand.restart()
+                        }
+                    }
+                    FrameAnimation {
+                        id: stand
+                        onTriggered: {
+                            if (elapsedTime * 1000 >= alertSeen.standMs) {
+                                stop()
+                                alertSeen.armedId = alertSeen.standing
+                            }
+                        }
                     }
                     Keys.onSpacePressed: (event) => event.accepted = event.isAutoRepeat   // a held key is one press
                 }
