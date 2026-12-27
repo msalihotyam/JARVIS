@@ -17,7 +17,7 @@ from types import SimpleNamespace as NS
 
 from unittest import mock
 
-from jarvis import (brain_choice, brain_menu, brain_port, brain_standby, card_flow, clarify, contract_dialog, day_summary, job_day, job_sources, phone_card_source, run_registry, start_dialog,
+from jarvis import (brain_choice, brain_menu, brain_port, brain_standby, card_command, card_flow, clarify, contract_dialog, day_summary, job_day, job_sources, phone_card_source, run_registry, start_dialog,
                     talk_card, talk_card_source, talk_card_store, talk_redact, talk_tg_wire, talk_tts, tts_engine,
                     work_intake, work_queue)
 from jarvis.core import AgentCore
@@ -30,9 +30,12 @@ from jarvis.face import devices
 from jarvis.face.keystore import DeviceKey
 from jarvis.work_plan import Refusal
 from tests import test_jarvis_ctl as ctl
+from tests import test_shell_card
 from tests.adversarial import each, narrow_stdout
 from tests.test_brain_menu import ROWS, catalog_file
-from tests.test_face_net_server import FakeConn, TAIL, req
+from tests.test_cmd_run import FakeChild
+from tests.test_dora_screen import GH, SYNTH, write_list
+from tests.test_face_net_server import FakeConn, Harness, TAIL, req
 from tests.test_job_sources import deny_list
 from tests.test_work_clarify_dialog import REST
 from tests.test_work_plan import example
@@ -2652,7 +2655,7 @@ class WorkStartsEndsTest(StartCase):
 class StartHostTest(unittest.TestCase):
     """The whole way on service_host.build, tapped at the Predator's own window (port.LOCAL_DEVICE)."""
 
-    def boot(self, root=None, intake=None, default_cards=False, broken_store=False, own=None, work=None, names=("Tarif defteri",)):
+    def boot(self, root=None, intake=None, default_cards=False, broken_store=False, own=None, work=None, names=("Tarif defteri",), **more):
         """own: a dict that keeps the key and the server of this PC's own window (AC2WIRE2); nothing binds then."""
         if root is None:
             tmp = tempfile.TemporaryDirectory()
@@ -2678,7 +2681,7 @@ class StartHostTest(unittest.TestCase):
         self.intake, self.work = intake or IntakeLaunch(), work or WorkLaunch()
         parts = {"store": lambda: store, "brain": Brain, "clock": clock, "wall": lambda: START_NOW,
                  "server_options": {"auth_delay": 0}, "dictation": _no_home_dictation, "tts": _no_tts,
-                 **start_parts(self.intake, self.work)}
+                 **start_parts(self.intake, self.work), **more}
         if default_cards:
             del parts["cards"]  # AC2WIRE1RL: the production default, over this temporary root
         if own is not None:
@@ -3429,6 +3432,277 @@ class StartHostTest(unittest.TestCase):
         self.assertEqual(self.texts()[-1], local_service._START_TEXTS["not_available"])
 
 
+class CommandHostTest(test_shell_card.Base):
+    """CARDSHELL1 on service_host.build with the broker the service makes itself: the brain tool's client asks over the
+    service's box and the card is tapped at the Predator's window (local) or over the gate (remote). Only the start is fake."""
+
+    boot, view, press = StartHostTest.boot, StartHostTest.view, StartHostTest.press
+
+    def setUp(self):
+        super().setUp()
+        self.spawn = test_shell_card.EnvSpawn()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for target, name, value in ((service_host.cmd_run, "_spawn_owned", lambda *a, **kw: self.spawn(*a, **kw)),
+                                    (service_host.dora_screen, "DENY_PATH", write_list(Path(tmp.name), SYNTH))):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def start(self, **more):
+        self.boot(**more, starts=lambda *args: service_host._work_starts(*args, spawn=self.intake, sense=room, every=0.01,
+                                                                 command_every=0.01))
+        self.box = self.root / "talk" / "state" / "command_box"
+        self.assertTrue(until(self.box.is_dir))
+        # the first round answers what it finds as "restarted": ask only after it
+        self.assertTrue(until(lambda: self.starts()._commands._ready))
+
+    def starts(self):
+        return self.host._starts
+
+    def ask(self, command="Write-Output ok"):
+        """The tool process's side on a thread; its answer lands in self.answer."""
+        self.answer, stop = [], threading.Event()
+        client = card_command.make_client(str(self.box), clock=lambda: 999.0 if stop.is_set() else 0.0,
+                                          sleep=lambda _s: stop.wait(0.01))
+        asker = threading.Thread(target=lambda: self.answer.append(client(command, "powershell", self.wd)))
+        asker.start()
+        self.addCleanup(asker.join, 10.0)
+        self.addCleanup(stop.set)
+
+    def card(self):
+        self.assertTrue(until(lambda: self.view().open_cards), self.texts())
+        card_id, = self.view().open_cards
+        return card_id
+
+    def texts(self):
+        return [row.text for row in self.view().rows]
+
+    def test_no_card_no_run(self):
+        self.start()
+        self.ask()
+        card_id = self.card()
+        self.assertTrue(any("Write-Output ok" in text and self.wd in text for text in self.texts()), self.texts())
+        self.assertEqual((self.spawn.calls, self.answer), ([], []))
+        self.assertNotIsInstance(self.press("card_tap", card_id=card_id, choice="reject"), port.Refusal)
+        self.assertTrue(until(lambda: self.answer))
+        self.assertEqual((self.answer, self.spawn.calls), ([card_command.Refused("rejected")], []))
+        self.assertTrue(until(lambda: not self.starts()._tapping))
+        self.assertEqual(self.intake.calls, [])  # a command is no plan: its rejection starts no ledger process
+
+    def test_approved_command_runs_once(self):
+        self.start()
+        self.ask()
+        card_id = self.card()
+        self.assertNotIsInstance(self.press("card_tap", card_id=card_id, choice="approve"), port.Refusal)
+        self.assertTrue(until(lambda: self.answer and any("Komut çalıştı ve bitti." in t for t in self.texts())))
+        self.assertEqual(self.answer, [card_command.Answer("exit code 0\n[stdout]\nok\n[stderr]\n")])
+        self.press("card_tap", card_id=card_id, choice="approve")  # a second tap, after the end
+        self.assertTrue(until(lambda: not self.starts()._tapping))
+        self.assertEqual(len(self.spawn.calls), 1)
+        self.assertEqual(os.listdir(self.box), [])
+
+    def test_a_remote_window_and_the_phone_key_cannot_approve(self):
+        self.start()
+        self.ask()
+        card_id = self.card()
+        h = Harness(self, service=self.host._service)
+        for name in ("nitro", "phone"):
+            _device, key = h.pair(name)
+            status, body = h.ask(req("POST", "/command", wire.encode_command(
+                port.Command("card_tap", card_id=card_id, choice="approve")), key=key))
+            self.assertEqual((status, wire.decode_command_response(body)[0].reason), (200, "local_only"), name)
+        self.assertEqual((self.spawn.calls, self.answer, set(self.view().open_cards)), ([], [], {card_id}))
+        # and the window on the PC still can: the refused try spent nothing
+        self.press("card_tap", card_id=card_id, choice="approve")
+        self.assertTrue(until(lambda: self.answer))
+        self.assertEqual(len(self.spawn.calls), 1)
+
+    def held(self):
+        """A child that runs until released; .running is set, with its thread, once somebody waits for it."""
+        test = self
+
+        class Held(FakeChild):
+            running, release, idents = threading.Event(), threading.Event(), []
+
+            def wait(self, timeout=None):
+                self.idents.append(threading.get_ident())
+                self.running.set()
+                self.release.wait(30.0)
+                return super().wait(timeout)
+
+            def kill_tree(self):
+                self.release.set()
+                return super().kill_tree()
+        child = Held(b"ok", b"", 0)
+        test.addCleanup(child.release.set)
+        self.spawn = test_shell_card.EnvSpawn(child)
+        return child
+
+    def test_run_is_off_the_service_thread(self):
+        child = self.held()
+        self.start()
+        self.ask()
+        self.press("card_tap", card_id=self.card(), choice="approve")  # returns although the command never ends by itself
+        self.assertTrue(child.running.wait(10.0))
+        self.assertNotIn(threading.get_ident(), child.idents)
+        self.assertNotIsInstance(self.press("send_text", text="merhaba"), port.Refusal)  # the service still works
+        self.assertTrue(until(lambda: any("merhaba" in text for text in self.texts())))
+        self.assertEqual(self.answer, [])
+        child.release.set()
+        self.assertTrue(until(lambda: self.answer))
+        self.assertIs(type(self.answer[0]), card_command.Answer)
+
+    def test_taps_at_once_from_both_windows_run_it_once(self):
+        self.start()
+        self.ask()
+        card_id, gate = self.card(), threading.Barrier(6)
+        h = Harness(self, service=self.host._service)
+        _device, key = h.pair()
+        raw = req("POST", "/command", wire.encode_command(port.Command("card_tap", card_id=card_id, choice="approve")), key=key)
+
+        def tap(remote):
+            gate.wait(10.0)
+            h.ask(raw) if remote else self.press("card_tap", card_id=card_id, choice="approve")
+        threads = [threading.Thread(target=tap, args=(n == 0,)) for n in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20.0)
+        self.assertTrue(until(lambda: self.answer))
+        self.assertEqual(len(self.spawn.calls), 1)
+        self.assertIs(type(self.answer[0]), card_command.Answer)
+
+    def test_a_secret_in_the_output_is_withheld(self):
+        self.spawn = test_shell_card.EnvSpawn(FakeChild(GH.encode(), b"", 0))
+        self.start()
+        self.ask()
+        self.press("card_tap", card_id=self.card(), choice="approve")
+        self.assertTrue(until(lambda: self.answer))
+        self.assertEqual(self.answer, [card_command.Answer(
+            "exit code 0\n[output withheld (40 bytes read): it was cut, is not plain text or did not pass the privacy screen]")])
+
+    def closed(self, card_id, reason):
+        """The card is closed in the Predator's window and in a remote one, and a late tap runs nothing."""
+        self.assertTrue(until(lambda: self.answer and not self.view().open_cards), self.texts())
+        self.assertEqual(self.answer, [card_command.Refused(reason)])
+        h = Harness(self, service=self.host._service)
+        _device, key = h.pair("nitro")
+        _status, body = h.ask(req("GET", "/view?since=0", key=key))
+        for view in (self.view(), wire.decode_view(body)[2]):
+            self.assertEqual([row.buttons for row in view.rows if row.card_id == card_id and row.buttons], [])
+            self.assertEqual(tuple(view.open_cards), ())
+        self.press("card_tap", card_id=card_id, choice="approve")
+        self.assertTrue(until(lambda: not self.starts()._tapping))
+        self.assertEqual((self.spawn.calls, self.intake.calls), ([], []))
+
+    def test_neg_the_card_of_a_dead_asker_is_closed(self):
+        alive = [True]
+        patcher = mock.patch.object(card_command, "alive", lambda _pid, _born: alive[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.start()
+        self.ask()
+        card_id = self.card()
+        alive[0] = False
+        self.closed(card_id, "withdrawn")
+
+    def test_neg_the_card_of_an_ask_that_ran_out_is_closed(self):
+        self.start()
+        self.ask()
+        card_id = self.card()
+        job = self.starts()._commands._job
+        job.until = float("-inf")  # its 240 s are over
+        self.closed(card_id, "expired")
+
+    def test_an_ask_left_over_at_a_start_shows_no_card(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(os.path.realpath(tmp.name))
+        box = root / "talk" / "state" / "command_box"
+        box.mkdir(parents=True)
+        for number, mark in ((1, True), (2, False)):
+            ref = f"cmd-{number:032x}"
+            (box / f"{ref}.ask.json").write_text(json.dumps({
+                "v": 1, "id": ref, "command": "Write-Output ok", "shell": "powershell", "folder": self.wd,
+                "pid": os.getpid(), "born": card_command.born_of(os.getpid())}), encoding="utf-8")
+            if mark:
+                (box / f"{ref}.run").write_bytes(b"")
+        self.start(root=root)
+        said = [json.loads((box / f"cmd-{n:032x}.out.json").read_text(encoding="utf-8")) for n in (1, 2)]
+        self.assertEqual(["unknown_outcome" in str(said[0]), "restarted" in str(said[1])], [True, True], said)
+        self.assertEqual((tuple(self.view().open_cards), self.spawn.calls), ((), []))
+
+    def test_stopping_the_service_ends_the_command(self):
+        child = self.held()
+        self.start()
+        self.ask()
+        self.press("card_tap", card_id=self.card(), choice="approve")
+        self.assertTrue(child.running.wait(10.0))
+        self.host.stop(5.0)
+        self.assertTrue(child.release.is_set())  # only kill_tree sets it here
+        self.assertTrue(until(lambda: self.answer))
+        self.assertEqual(self.answer, [card_command.Refused("unknown_outcome")])
+
+    def test_the_service_root_and_the_own_store_are_no_working_folder(self):
+        self.start()
+        own = Path.home() / ".jarvis"
+        broker = service_host._command_broker(self.root, self.root / "talk" / "state", lambda: START_NOW, lambda: 0.0)
+        self.assertEqual(broker._roots, [str(self.root), str(own)])
+        self.wd = str(self.root / "talk")
+        self.ask()
+        self.assertTrue(until(lambda: self.answer))
+        self.assertEqual((self.answer, set(self.view().open_cards)), ([card_command.Refused("cwd_forbidden")], set()))
+
+
+class CommandRowTest(StartCase):
+    """The rows of a command card never may leave the PC, in any state."""
+
+    def rows_of(self, commands):
+        starts = self.make(commands=commands)
+        for state in ("PENDING", "APPROVED", "REJECTED", "EXPIRED", "FAILED"):
+            starts._show({"kind": "approval_card", "who": "jarvis", "card_id": "c1", "state": state,
+                          "text": f"command cmd-{1:032x}\n{'0' * 64}\n\nhello"})
+        return [(row["state"], row["secret"]) for row in self.rows]
+
+    def test_every_state_of_a_command_row_is_secret(self):
+        commands = NS(seen=mock.Mock(), poll=lambda *_a: None, close=lambda: None)
+        want = [(s, True) for s in ("PENDING", "APPROVED", "REJECTED", "EXPIRED", "FAILED")]
+        self.assertEqual(self.rows_of(commands), want)
+        self.assertEqual([call.args for call in commands.seen.call_args_list],
+                         [(f"cmd-{1:032x}", "c1", state) for state, _secret in want])
+
+    def test_the_card_ends_as_the_run_did(self):
+        for done in (True, False):
+            with self.subTest(done=done):
+                commands = NS(seen=mock.Mock(), poll=lambda *_a: None, close=lambda: None,
+                              approve=lambda *_a, done=done: card_command.Outcome(done, "x"))
+                self.assertIs(self.make(commands=commands)._command("r", "d"), done)
+
+    def test_only_the_row_of_the_card_that_ended_is_closed(self):
+        commands = NS(seen=mock.Mock(), poll=lambda *_a: None, close=lambda: None)
+        starts = self.make(commands=commands)
+        starts._command_ended("c1")  # no command card was shown yet
+        for ended, want in (("c2", ["PENDING"]), ("c1", ["PENDING", "EXPIRED"])):
+            with self.subTest(ended):
+                self.rows.clear()
+                starts._show({"kind": "approval_card", "who": "jarvis", "card_id": "c1", "state": "PENDING",
+                              "text": f"command cmd-{1:032x}\n{'0' * 64}\n\nhello"})
+                starts._command_ended(ended)
+                self.assertEqual([row["state"] for row in self.rows], want)
+
+    def test_a_rejected_command_card_ends_its_tap_cleanly(self):
+        starts = self.make(commands=NS(seen=mock.Mock(), poll=lambda *_a: None, close=lambda: None))
+        starts._tapping.add("c1")
+        with mock.patch.object(starts, "_flow", NS(tap=lambda _tap: NS(verdict="rejected", reason=""))), \
+                mock.patch.object(starts, "_reject") as reject:
+            starts._tap("c1", "reject", 1)  # raises when it looks for a plan
+        self.assertEqual((reject.call_args_list, starts._tapping), ([], set()))
+
+    def test_without_the_command_part_such_a_row_is_secret_too(self):
+        self.assertEqual({secret for _state, secret in self.rows_of(None)}, {True})
+
+
 class StaticTest(unittest.TestCase):
     def test_imports_and_forbidden_text(self):
         source = Path(service_host.__file__).read_text(encoding="utf-8")
@@ -3441,8 +3715,8 @@ class StaticTest(unittest.TestCase):
         self.assertEqual(set(used), {"__future__", "argparse", "secrets", "signal", "sys", "threading", "time", "weakref",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face",
                                      "datetime"})  # E3SERVICE1: the aware now of board.read
-        self.assertEqual(used["jarvis"], {"app_version", "brain_choice", "brain_menu", "brain_runtime", "brain_standby", "card_flow", "clarify", "contract_dialog", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources",
-                                          "n6_sensors", "run_registry", "talk_card", "talk_card_source", "talk_card_store",
+        self.assertEqual(used["jarvis"], {"app_version", "brain_choice", "brain_menu", "brain_runtime", "brain_standby", "card_command", "card_flow", "clarify", "cmd_run", "contract_dialog", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources",
+                                          "n6_sensors", "run_registry", "shell_card", "talk_card", "talk_card_source", "talk_card_store",
                                           "talk_attach_index", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine",
                                           "voice_decode", "work_queue", "work_supervisor", "work_usage",
                                           # E3SERVICE1: the attention ladder and its facts

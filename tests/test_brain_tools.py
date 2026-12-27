@@ -98,12 +98,13 @@ class ProtocolTests(unittest.TestCase):
     def test_tools_list_exactly_five_fixed(self):
         replies, _, _ = run([{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
         tools = replies[0]["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["read_file", "list_dir", "search", "propose", "view_attachment", "read_document", "web_search", "write_output"])
+        self.assertEqual([t["name"] for t in tools], ["read_file", "list_dir", "search", "propose", "view_attachment", "read_document", "web_search",
+                                                      "ask_command", "write_output"])
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertIs(t["inputSchema"]["additionalProperties"], False)
         bt.tool_list().append({"name": "exec"})  # a caller mutating its copy changes nothing
-        self.assertEqual(len(bt.tool_list()), 8)
+        self.assertEqual(len(bt.tool_list()), 9)
 
     def test_before_initialize_refused(self):
         replies, _, fake = run([call("read_file", path="a"), {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}],
@@ -168,7 +169,7 @@ class ProtocolTests(unittest.TestCase):
         replies, session, _ = run([call("read_file", 1, path="a"), call("search", 2, query="q"),
                                    call("list_dir", 3, path=5)], fake)
         self.assertEqual(session.stats(), {"calls": {"read_file": 1, "list_dir": 1, "search": 1, "propose": 0,
-                                                     "view_attachment": 0, "read_document": 0, "web_search": 0,
+                                                     "view_attachment": 0, "read_document": 0, "web_search": 0, "ask_command": 0,
                                                      "write_output": 0},
                                            "refusals": 2, "errors": 1})
 
@@ -1072,6 +1073,68 @@ class WebSearchTests(unittest.TestCase):  # WEB1
         text = SOURCE.read_text(encoding="utf-8")
         for name in ("intent", "brain_web"):
             self.assertNotIn(name, text)
+
+
+class CommandToolTests(unittest.TestCase):  # CARDSHELL1
+    ARGS = {"command": "Write-Output ok", "shell": "powershell", "folder": "C:\\work"}
+
+    def ask(self, args=None, **override):
+        replies, _, _ = run([call("ask_command", **(self.ARGS if args is None else args))], **override)
+        return replies[0]
+
+    def refused(self, reply, text):
+        self.assertEqual((text_of(reply), reply["result"]["isError"]), ([text], True))
+
+    def test_no_commander_is_off(self):
+        self.refused(self.ask(), "refused: command_off")
+
+    def test_a_refusal_keeps_its_code(self):
+        self.refused(self.ask(commander=lambda *a: types.SimpleNamespace(code="rejected")), "refused: rejected")
+
+    def test_a_raising_or_odd_commander_gives_no_detail(self):
+        def broken(*args):
+            raise RuntimeError("C:\\secret")
+
+        self.refused(self.ask(commander=broken), "refused: tool_failed")
+        for odd in (None, "text", types.SimpleNamespace(text=b"x"), types.SimpleNamespace(code=1)):
+            with self.subTest(odd=odd):
+                self.refused(self.ask(commander=lambda *a, odd=odd: odd), "refused: bad_result")
+
+    def test_bad_arguments_reach_no_commander(self):
+        seen = []
+        long = {**self.ARGS, "command": "x" * (bt.MAX_COMMAND_CHARS + 1)}
+        for args in (long, {**self.ARGS, "shell": "p" * 17}, {**self.ARGS, "folder": None}, {"command": "x"},
+                     {**self.ARGS, "why": "x"}, {**self.ARGS, "folder": "C:\\" + "x" * bt.MAX_PATH_CHARS}):
+            with self.subTest(args=str(args)[:80]):
+                reply = self.ask(args, commander=lambda *a: seen.append(a))
+                self.assertTrue("error" in reply or reply["result"]["isError"])
+        self.assertEqual(seen, [])
+
+    def test_bait_stops_the_ask_and_the_answer(self):
+        seen = []
+        honey = types.SimpleNamespace(hit=lambda value: "BAIT" in value)
+
+        def commander(*args):
+            seen.append(args)
+            return types.SimpleNamespace(text="see BAIT here")
+
+        self.refused(self.ask({**self.ARGS, "command": "echo BAIT"}, commander=commander, honey=honey),
+                     "refused: security_stop")
+        self.assertEqual(seen, [])
+        self.refused(self.ask(commander=commander, honey=honey), "refused: security_stop")
+        self.assertEqual(len(seen), 1)
+
+    def test_output_is_labelled_as_information(self):
+        seen = []
+
+        def commander(*args):
+            seen.append(args)
+            return types.SimpleNamespace(text="exit code 0")
+
+        reply = self.ask(commander=commander)
+        self.assertEqual(text_of(reply), [bt.COMMAND_LABEL + "exit code 0"])
+        self.assertFalse(reply["result"]["isError"])
+        self.assertEqual(seen, [("Write-Output ok", "powershell", "C:\\work")])
 
 
 class ListDirHintTests(unittest.TestCase):

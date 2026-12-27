@@ -1,0 +1,5 @@
+{"version": 1, "classes": {
+"tests.test_card_command.AskerTest": 1.5,
+"tests.test_card_command.LeftTest": 1.5,
+"tests.test_card_command.OutputTest": 5.0
+}}

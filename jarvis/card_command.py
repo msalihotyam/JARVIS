@@ -1,0 +1,488 @@
+"""The brain's one-command request: a file box between its tool process and the service, and the card that decides.
+
+make_client() is the tool process's side: it leaves one ask in the box folder and waits for the answer file. Broker is
+the service's side: it turns one ask at a time into a card and runs the command once, only after that card was approved
+on the PC. A card for every command; there is no way to run one without it. Both sides get every path and every working
+piece (guard, runner, process start, screen, clocks, randomness) from the caller. This module starts nothing itself.
+
+What was approved is what runs: the card shows the whole command, the grant is bound to the digest of command, shell,
+folder and environment, and an ask that changed or went away after the card was shown does not run. A grant is written
+to the ledger before the command starts and is good for one start. Output reaches the brain only when it is whole and
+plain text and the screen passes every reading of it.
+
+What a dead process leaves: a start mark lies in the box from before the start until the answer is out, so an ask found
+at the next service start says "restarted" only when nothing was started. An ask names the process that made it, and
+its card ends when that process is gone.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import unicodedata
+from dataclasses import dataclass
+
+from jarvis import card_grant, card_grant_store
+
+KIND = "command"  # the card kind; the tap check does not know it, so it takes PC taps only
+APPROVE_S = 240.0  # from the card to the last moment a tap still counts
+RUN_S = 120
+CLIENT_WAIT_S = APPROVE_S + RUN_S + 30.0  # below the brain's turn limit (600 s)
+POLL_S = 0.25
+GRANT_S = 60.0
+OUT_CAP = 12 * 1024  # bytes per stream: both fit into one tool answer
+MAX_ASK = 64 * 1024
+MAX_ANSWER = 256 * 1024
+# Why nothing came back, as the brain sees it. Closed: anything else is "not_run" or "bad_answer".
+CODES = frozenset((
+    "bad_command", "bad_shell", "bad_workdir", "bad_roots", "needs_admin", "cwd_link", "cwd_forbidden", "unparseable",
+    "forbidden", "no_system_dir", "failed", "bad_request", "not_showable", "too_long", "busy", "rejected", "expired",
+    "withdrawn", "changed", "restarted", "not_run", "unknown_outcome"))
+
+_REF = r"cmd-[0-9a-f]{32}"
+_ASK_NAME = re.compile(rf"({_REF})\.ask\.json")
+_LITTER = re.compile(rf"{_REF}\.(?:ask\.part|out\.part|out\.json)")
+_ROW = re.compile(rf"{KIND} ({_REF})\n")
+_MARK_NAME = re.compile(rf"({_REF})\.run")  # the start mark
+_ASK_KEYS = frozenset(("v", "id", "command", "shell", "folder", "pid", "born"))
+_ANSWER_KEYS = frozenset(("v", "id", "status", "text"))
+# What the card shows exactly as it runs: no tab, control, invisible, right-to-left or combining character.
+_PLAIN = re.compile("[ -~\u00a1-\u00ac\u00ae-\u017f]*")
+# Labels Windows prints a secret behind that the screen does not know, as _fold() writes them.
+_LABELS = ("keycontent", "anahtaricerigi", "parola")
+# Blanks that are letters or symbols to Unicode, and the two signs that stand for something that is not text.
+_UNSEEN = "\u115f\u1160\u2800\u3164\uffa0\ufffc\ufffd"
+
+
+@dataclass(frozen=True)
+class Refused:
+    code: str
+
+
+@dataclass(frozen=True)
+class Answer:
+    text: str
+
+
+@dataclass(frozen=True)
+class Outcome:
+    done: bool  # the command ran and ended
+    line: str  # what the owner is told
+
+
+def _encode(record):
+    return json.dumps(record, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _parse(data, keys, ref):
+    """The record in data when it is exactly what _encode writes for ref, else None."""
+    try:
+        record = json.loads(data)
+        if type(record) is not dict or record.keys() != keys or type(record["v"]) is not int or record["v"] != 1:
+            return None
+        if any(type(value) is not str for key, value in record.items() if key != "v") or record["id"] != ref:
+            return None
+        return record if _encode(record) == data else None  # no repeated key, no second spelling
+    except (ValueError, RecursionError):
+        return None
+
+
+def _read(path, cap):
+    """The file's bytes, None when it is not there; b"" when it is too big."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(cap + 1)
+    except FileNotFoundError:
+        return None
+    return b"" if len(data) > cap else data
+
+
+def _drop(path):
+    """True when the file is gone."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False  # litter: the service clears the box when it starts
+    return True
+
+
+def _publish(box, stem, data):
+    """True once <stem>.json is there whole; never over a file that is there."""
+    part = os.path.join(box, stem + ".part")
+    try:
+        with open(part, "xb") as fh:
+            fh.write(data)
+        os.link(part, os.path.join(box, stem + ".json"))
+    except OSError:
+        return False
+    finally:
+        _drop(part)
+    return True
+
+
+def born_of(pid):
+    """When the running process pid was created, as digits; "" when it is gone or that cannot be told."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes, k32.OpenProcess.restype = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_uint64)] * 4
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = k32.OpenProcess(0x1000 | 0x00100000, False, pid)  # QUERY_LIMITED_INFORMATION, SYNCHRONIZE
+        if not handle:
+            return ""
+        try:
+            times = [ctypes.c_uint64() for _ in range(4)]
+            if k32.WaitForSingleObject(handle, 0) != 0x102:  # WAIT_TIMEOUT: it still runs
+                return ""
+            return str(times[0].value) if k32.GetProcessTimes(handle, *map(ctypes.byref, times)) else ""
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 - it cannot be told
+        return ""
+
+
+def alive(pid, born):
+    """True only when the process an ask names (both as the ask writes them) certainly still runs."""
+    return re.fullmatch("[0-9]{1,10}", pid) is not None and born != "" and born_of(int(pid)) == born
+
+
+def make_client(box, *, clock=time.monotonic, sleep=time.sleep, random_bytes=os.urandom):
+    """ask(command, shell, folder) -> Answer | Refused over the box folder. It waits for the card; never raises."""
+    def ask(command, shell, folder):
+        try:
+            return _ask(box, command, shell, folder, clock, sleep, random_bytes)
+        except Exception:  # noqa: BLE001 - fail closed: the ask is withdrawn, so nothing starts after this
+            return Refused("failed")
+    return ask
+
+
+def _arrived(path):
+    try:
+        return _read(path, MAX_ANSWER)
+    except PermissionError:
+        return None  # held by someone for a moment: look again
+
+
+def _ask(box, command, shell, folder, clock, sleep, random_bytes):
+    ref = "cmd-" + random_bytes(16).hex()
+    data = _encode({"v": 1, "id": ref, "command": command, "shell": shell, "folder": folder,
+                    "pid": str(os.getpid()), "born": born_of(os.getpid())})
+    if len(data) > MAX_ASK:
+        return Refused("too_long")
+    if not os.path.isdir(box):
+        return Refused("command_off")  # no service made it: nobody would answer
+    if not _publish(box, ref + ".ask", data):
+        return Refused("failed")
+    out = os.path.join(box, ref + ".out.json")
+    until = clock() + CLIENT_WAIT_S
+    try:
+        while (got := _arrived(out)) is None:
+            if clock() >= until:
+                return Refused("no_answer")
+            sleep(POLL_S)
+    finally:
+        _drop(os.path.join(box, ref + ".ask.json"))  # withdrawn: an approval after this runs nothing
+        _drop(out)
+    record = _parse(got, _ANSWER_KEYS, ref)
+    if record is None:
+        return Refused("bad_answer")
+    if record["status"] == "done":
+        return Answer(record["text"])
+    return Refused(record["status"] if record["status"] in CODES else "bad_answer")
+
+
+def ref_of(text):
+    """The ask a card row's text belongs to, None for every other row."""
+    found = _ROW.match(text) if type(text) is str else None
+    return found[1] if found else None
+
+
+def card_text(card):
+    """The card's words. The command comes last and whole, so it cannot pass a line of its own off as ours."""
+    text = card["text"]
+    return (f"JARVIS bu komutu bilgisayarda bir kez çalıştırmak istiyor.\nKabuk: {card['shell']}\n"
+            f"Klasör: {card['folder']}\nKomut ({len(text)} karakter):\n{text}")
+
+
+def _seen(text):
+    """text as a reader sees it: compatibility forms folded, characters that show nothing or only join taken out."""
+    def bare(said):
+        return "".join(c for c in said if c not in _UNSEEN and unicodedata.category(c) not in ("Cf", "Mn", "Mc", "Me"))
+    return bare(unicodedata.normalize("NFKC", bare(text)))
+
+
+def _fold(text):
+    """text without case, accents, the dots of the Turkish i, or any blank: what _LABELS is compared with."""
+    plain = _seen(unicodedata.normalize("NFKD", text)).casefold().replace("\u0131", "i")
+    return "".join(plain.split())
+
+
+def _forms(text):
+    """Every form the screen has to pass: as it is, as it is seen, and with its broken lines put together."""
+    seen = _seen(text)
+    return text, seen, "".join(line.strip() for line in seen.splitlines())
+
+
+class _Job:
+    """One ask from its card to its answer. state: asked -> running -> ended, or asked -> ended."""
+
+    def __init__(self, ref, data, card, until, asker):
+        self.ref, self.data, self.card, self.until, self.asker = ref, data, card, until, asker
+        self.state, self.card_id = "asked", None
+
+
+class _Child:
+    """A started process whose kill_tree the runner and close() may both call."""
+
+    def __init__(self, child):
+        self._child, self._lock = child, threading.Lock()
+        self.stdout, self.stderr, self.wait = child.stdout, child.stderr, child.wait
+
+    def kill_tree(self):
+        with self._lock:
+            return self._child.kill_tree()
+
+
+class Broker:
+    """The service's side. poll() on its own thread, seen() for every card row, approve() as the card's action."""
+
+    def __init__(self, box, ledger, roots, *, card, run, spawn, screen, alive, wall, clock, random_bytes):
+        self._box, self._ledger, self._roots = box, ledger, roots
+        self._card, self._run, self._spawn, self._screen = card, run, spawn, screen
+        self._alive = alive
+        self._wall, self._clock, self._random_bytes = wall, clock, random_bytes
+        self._lock = threading.Lock()  # guards what follows; no callback but the process start runs under it
+        self._job = self._child = None
+        self._done = set()  # answered asks: one whose file could not be removed is not asked again
+        self._ready = self._closed = False
+
+    def poll(self, create, ended=None):
+        """One round: answer what waits, put at most one ask on a card through create(kind, text, ref, hash).
+
+        ended(card_id) is called for a card whose ask ended without a tap: the caller closes it on the screen."""
+        try:
+            self._poll(create, ended)
+        except Exception:  # noqa: BLE001 - nothing ran; the next round looks again
+            pass
+
+    def _poll(self, create, ended):
+        with self._lock:
+            job = self._job
+        if job is not None and job.state == "asked":
+            status = "expired" if self._clock() >= job.until else "" if self._asks(job.asker) else "withdrawn"
+            if status and self._finish(job, "asked", status) and ended is not None and job.card_id is not None:
+                ended(job.card_id)
+        if not self._ready:
+            os.makedirs(self._box, exist_ok=True)
+        names = sorted(os.listdir(self._box))
+        if not self._ready:  # whatever lies here belongs to an earlier run of the service
+            self._left(names)
+            self._ready = True
+            return
+        for found in filter(None, map(_ASK_NAME.fullmatch, names)):
+            try:
+                self._take(found[1], create)
+            except Exception:  # noqa: BLE001 - this ask cannot be read or shown; the others still can
+                continue
+
+    def _left(self, names):
+        """Answer the asks of an earlier run. One with a start mark may have run; one without it did not start."""
+        for name in filter(_LITTER.fullmatch, names):
+            _drop(os.path.join(self._box, name))
+        asked = {found[1] for found in map(_ASK_NAME.fullmatch, names) if found}
+        started = {found[1] for found in map(_MARK_NAME.fullmatch, names) if found}
+        for ref in sorted(asked):
+            self._answer(ref, "unknown_outcome" if ref in started else "restarted")
+        for ref in started - asked:
+            _drop(self._mark(ref))
+
+    def _asks(self, asker):
+        """True only when the process that asked certainly still waits."""
+        try:
+            return self._alive(*asker) is True
+        except Exception:  # noqa: BLE001 - it cannot be told: the ask counts as withdrawn
+            return False
+
+    def _mark(self, ref):
+        return os.path.join(self._box, ref + ".run")
+
+    def _claim(self, ref):
+        """Write the start mark in one step, before the start. The status that forbids the start, "" when it is ours."""
+        try:
+            with open(self._mark(ref), "xb"):
+                return ""
+        except FileExistsError:
+            return "unknown_outcome"  # someone started it before
+        except OSError:
+            return "not_run"
+
+    def _take(self, ref, create):
+        with self._lock:
+            job = self._job
+            if self._closed or ref in self._done or (job is not None and job.ref == ref):
+                return
+        data = self._ask_of(ref)
+        if data is None:
+            return  # withdrawn
+        ask = _parse(data, _ASK_KEYS, ref)
+        if ask is None:
+            return self._answer(ref, "bad_request")
+        if not self._asks((ask["pid"], ask["born"])):
+            return self._answer(ref, "withdrawn")
+        if job is not None:
+            return self._answer(ref, "busy")
+        if not _PLAIN.fullmatch(ask["command"]):
+            return self._answer(ref, "not_showable")
+        card = self._card(ask["command"], ask["shell"], ask["folder"], self._roots)
+        if type(card) is not dict:
+            code = getattr(card, "refused_reason", None)
+            return self._answer(ref, code if type(code) is str and code in CODES else "not_run")
+        if not _PLAIN.fullmatch(card["folder"]):
+            return self._answer(ref, "not_showable")
+        job = _Job(ref, data, card, self._clock() + APPROVE_S, (ask["pid"], ask["born"]))
+        with self._lock:
+            self._job = job  # before the card: its tap can come at once
+        got = create(KIND, card_text(card), ref, card["digest"])
+        if got.verdict != "created":
+            self._finish(job, "asked", "too_long" if got.reason == "text too long to show" else "not_run")
+
+    def seen(self, ref, card_id, state):
+        """A card row of ref went out: the first gives the card's id, a last one without approval ends the ask."""
+        with self._lock:
+            job = self._job
+            if job is None or job.ref != ref:
+                return
+            if state == "PENDING":
+                job.card_id = card_id
+                return
+        if state != "APPROVED":  # that row comes after the run, which has answered already
+            self._finish(job, "asked", {"REJECTED": "rejected", "EXPIRED": "expired"}.get(state, "not_run"))
+
+    def approve(self, ref, digest):
+        """The approved card's action: run its command once, on the caller's thread. Never raises."""
+        with self._lock:
+            job = self._job
+            if (self._closed or job is None or job.ref != ref or job.card["digest"] != digest or job.state != "asked"
+                    or job.card_id is None or self._clock() >= job.until):
+                return Outcome(False, "Komut çalıştırılmadı: bu onayın süresi geçmiş ya da istek artık yok.")
+            job.state = "running"  # from here no second tap, expiry or rejection can take it
+        status, text = "not_run", ""
+        try:
+            data = self._ask_of(ref)
+            if data != job.data:
+                status = "withdrawn" if data is None else "changed"
+            elif not self._asks(job.asker):
+                status = "withdrawn"
+            elif (grant := self._grant(job)) is not None:
+                status = self._claim(ref)
+                if not status:
+                    status = "unknown_outcome"  # until the runner says otherwise
+                    status, text = self._start(job, grant)
+        except Exception:  # noqa: BLE001 - status says how far it came
+            pass
+        self._finish(job, "running", status, text)
+        if status == "done":
+            return Outcome(True, "Komut çalıştı ve bitti.")
+        if status == "unknown_outcome":
+            return Outcome(False, "Komut başladı ama sonucu bilinmiyor; yeniden çalıştırılmadı.")
+        return Outcome(False, f"Komut çalıştırılmadı: {status}.")
+
+    def _grant(self, job):
+        """The Issued grant for job's card once it is on disk, else None."""
+        book = card_grant_store.load(self._ledger)
+        now = self._wall()
+        made = card_grant.issue(job.card_id, job.card["digest"], card_grant.APPROVED, now + GRANT_S, now,
+                                self._random_bytes(32), book=book)
+        if type(made) is not card_grant.Issued or self._commit(made.record) is not True:
+            return None
+        return made
+
+    def _commit(self, record):
+        return card_grant_store.commit(self._ledger, record)
+
+    def _start(self, job, made):
+        """(status, text) of the one run."""
+        card = job.card
+        out = self._run(card["text"], card["shell"], card["folder"], self._roots, made.grant.grant_id, made.book,
+                        self._wall, commit=self._commit, timeout_s=RUN_S, out_cap=OUT_CAP, spawn=self._own)
+        if out.status in ("refused", "card_required"):
+            return ("changed" if out.reason == "action_changed" else "not_run"), ""
+        with self._lock:
+            closed, self._child = self._closed, None
+        if out.status != "done" or closed:  # close() ends the process, which then looks like a normal end
+            return "unknown_outcome", ""
+        self._commit(out.records[1])  # the grant is spent either way; without this line its outcome reads unknown
+        return "done", self._release(out.result)
+
+    def _own(self, *args, **kw):
+        with self._lock:
+            if self._closed:
+                raise OSError("closing")
+            self._child = _Child(self._spawn(*args, **kw))
+            return self._child
+
+    def _release(self, result):
+        """The output as the brain may read it: whole, plain text and passed by the screen, or withheld."""
+        try:
+            text = self._whole(result)
+        except Exception:  # noqa: BLE001 - a screen that fails lets nothing through
+            text = None
+        if text is not None:
+            return text
+        size = sum(len(said.encode("utf-8", "replace")) for said in (result.stdout, result.stderr))
+        return (f"exit code {result.exit_code}\n[output withheld ({size} bytes read): it was cut, is not plain text or "
+                "did not pass the privacy screen]")
+
+    def _whole(self, result):
+        """The output's text when nothing of it is hidden, broken or refused, else None."""
+        said = (result.stdout, result.stderr)
+        if result.truncated or not {"utf-8", "oem"}.issuperset(result.decoded_as):
+            return None
+        if any(unicodedata.category(c) in ("Cc", "Cn", "Co", "Cs") and c not in "\t\r\n" for part in said for c in part):
+            return None
+        # A letter of the console's code page can hide a key: the runner's other reading must pass too.
+        marked = [other or part for other, part in zip(result.marked, said)]
+        shown = "exit code {}\n[stdout]\n{}\n[stderr]\n{}".format(result.exit_code, *said)
+        for text in (shown, "\n".join(said), "\n".join(marked)):  # without the headings: a key may cross the streams
+            if any(label in _fold(text) for label in _LABELS) or not all(map(self._passes, _forms(text))):
+                return None
+        return shown
+
+    def _passes(self, text):
+        passed, reason = self._screen(text)
+        return passed is True and type(reason) is str and not reason
+
+    def _ask_of(self, ref):
+        return _read(os.path.join(self._box, ref + ".ask.json"), MAX_ASK)
+
+    def _finish(self, job, state, status, text=""):
+        """End job with this answer if it is still in state; True when this call ended it."""
+        with self._lock:
+            if job.state != state:
+                return False
+            job.state, self._job = "ended", None
+        self._answer(job.ref, status, text)
+        return True
+
+    def _answer(self, ref, status, text=""):
+        with self._lock:
+            self._done.add(ref)
+        _publish(self._box, ref + ".out", _encode({"v": 1, "id": ref, "status": status, "text": text}))
+        if _drop(os.path.join(self._box, ref + ".ask.json")):
+            _drop(self._mark(ref))  # last: an ask that stays keeps its mark
+
+    def close(self):
+        """Nothing starts after this; a running command is ended with its whole process tree."""
+        with self._lock:
+            self._closed, child = True, self._child
+        if child is not None:
+            child.kill_tree()

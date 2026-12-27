@@ -29,7 +29,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from jarvis import app_home, brain_honey, brain_out, brain_record, brain_tools, brain_view, talk_box_store
+from jarvis import app_home, brain_honey, brain_out, brain_record, brain_tools, brain_view, card_command, talk_box_store
 
 FLAGS = ("--root", "--home", "--record")
 PAIR = ("--turn", "--att-root")  # BRAINVIEWSRV1: the turn manifest and the attachment root, both or neither
@@ -98,12 +98,13 @@ def _main(argv, stdin, stdout, err, serve) -> int:
     from jarvis import brain_web  # WEB1: lazy; the searcher builds its adapter only on a screened query
 
     searcher = brain_web.make_searcher()
+    commander = card_command.make_client(str(home / "talk" / "state" / "command_box"))
     run = brain_tools.serve if serve is None else serve
     hook = brain_record.Writer(str(record))  # failures counted, never raised
     try:
         hook.start()  # the header: a zero-call session still leaves a whole record
         session = run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
-                      brain_tools.real_tools(str(root), store, viewer, writer, honey, searcher), hook)
+                      brain_tools.real_tools(str(root), store, viewer, writer, honey, searcher, commander), hook)
         calls = sum(session.stats()["calls"].values())
     except BaseException:  # interrupt or failure: the call count is unproven, so no end line (read() -> no_end)
         hook.close(seal=False)

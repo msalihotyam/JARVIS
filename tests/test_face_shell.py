@@ -161,7 +161,8 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
                                    "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine", "voice_decode",
                                    "card_flow", "n6_sensors", "work_queue", "work_supervisor", "work_usage",  # AC2WIRE1
                                    "clarify", "contract_dialog",  # AC7WIRE1: the dialog of a row without a brief
-                                   "talk_card", "talk_card_source", "talk_card_store"},  # AC2WIRE1RL
+                                   "talk_card", "talk_card_source", "talk_card_store",  # AC2WIRE1RL
+                                   "card_command", "cmd_run", "shell_card"},  # CARDSHELL1
                         "jarvis.face": {"devices", "dictation", "file_blobs", "keystore", "local_pair", "local_service",
                                         "net_server", "service_config", "board"}}  # E3SERVICE1: board, the quota
 

@@ -25,7 +25,7 @@ GOLDEN = [
     "--permission-mode", "dontAsk",
     "--allowedTools", "mcp__jarvis_brain__read_file,mcp__jarvis_brain__list_dir,mcp__jarvis_brain__search,"
                       "mcp__jarvis_brain__propose,mcp__jarvis_brain__view_attachment,mcp__jarvis_brain__read_document,"
-                      "mcp__jarvis_brain__web_search,mcp__jarvis_brain__write_output",
+                      "mcp__jarvis_brain__web_search,mcp__jarvis_brain__ask_command,mcp__jarvis_brain__write_output",
     "--disable-slash-commands", "--no-chrome", "--no-session-persistence",
     "--max-turns", "8", "--max-budget-usd", "1.0000", "--model", "opus",
     # persona row (N5PERSONA1ARGV): the CLI reads the versioned file itself; only its constant path is in argv

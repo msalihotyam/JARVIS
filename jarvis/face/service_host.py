@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from jarvis import (app_version, attn_events, attn_focus, attn_ledger, attn_plan, attn_run, attn_service, attn_tiers, brain_choice, brain_menu, brain_runtime, brain_standby, card_flow, clarify, contract_dialog, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, talk_attach_index, talk_boundary,
+from jarvis import (app_version, attn_events, attn_focus, attn_ledger, attn_plan, attn_run, attn_service, attn_tiers, brain_choice, brain_menu, brain_runtime, brain_standby, card_command, card_flow, clarify, cmd_run, contract_dialog, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, shell_card, talk_attach_index, talk_boundary,
                     talk_card, talk_card_source, talk_card_store, talk_tg_in, talk_tg_out, talk_tg_wire, talk_topics, talk_tts, tts_engine, ui_input, voice_decode, work_queue, work_supervisor, work_usage)
 from jarvis.face import board, devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
@@ -181,6 +181,7 @@ INTAKE_WAIT_S = 1800.0  # an intake child still running after this is closed
 MAX_INTAKES = 3
 CARD_TTL_S = 86400.0
 PUMP_S = 5.0
+COMMAND_POLL_S = 1.0  # how often the brain's command box is read
 _SIZE = {"small": "küçük", "medium": "orta", "large": "büyük"}
 _HOLD = {"usage_unknown": "kota okuması yok ya da eski", "usage_error": "kota okuması yok ya da eski", "reserve": "kota sınıra yakın",
          "slots_full": "üç iş zaten sürüyor", "live_unknown": "süren iş sayısı bilinmiyor", "closed": "servis kapanıyor"}
@@ -268,7 +269,7 @@ class WorkStarts:
     Everything waits in memory only: after a restart nothing starts by itself. No public call raises."""
 
     def __init__(self, runs, folder, db, boot, usage, *, wall, clock, cards, redact, spawn=local_service.start_owned,
-                 sense=n6_sensors.sense, every=PUMP_S):
+                 sense=n6_sensors.sense, every=PUMP_S, commands=None, command_every=COMMAND_POLL_S):
         self._folder, self._db, self._boot, self._usage = Path(folder), str(db), boot, usage  # usage: (status_path, ledger_path)
         self._wall, self._clock, self._redact, self._sense, self._every = wall, clock, redact, sense, every
         self._spawn_child = spawn
@@ -283,9 +284,13 @@ class WorkStarts:
         self._texts = {}  # run -> the text of its plan card, for a fresh card of the same plan
         self._ok_since, self._held = None, False  # only _memory uses them, under the queue's lock
         self._ui = None  # (say, show_card, changed, row_text) of the service
+        self._commands, self._command_every = commands, command_every  # CARDSHELL1: None = no command card at all
+        self._command_row = None  # the open command card as it was shown
         store, card_api, check_tap = cards
         self._flow = card_flow.CardFlow(store=store, card_api=card_api, check_tap=check_tap, write_row=self._show,
-                                        actions={"plan": self._approve}, clock=wall, random_bytes=_random_bytes, ttl=CARD_TTL_S)
+                                        actions={"plan": self._approve} if commands is None else
+                                        {"plan": self._approve, card_command.KIND: self._command}, clock=wall,
+                                        random_bytes=_random_bytes, ttl=CARD_TTL_S)
         self._queue = one_queue(runs, self._gate, self._memory, self._titles)  # neither callback touches the queue
         self.can_start = type(self._queue) is work_queue.WorkQueue
 
@@ -293,6 +298,8 @@ class WorkStarts:
         self._ui = (say, show_card, changed, row_text)
         if self._spawn(self._pumps) is not None:
             self.can_start = False  # without the pump a queued run would wait for ever
+        if self._commands is not None:
+            self._spawn(self._commands_loop)
 
     # -- called by the service; none of these waits for a child ------------------------------------------------
 
@@ -411,6 +418,8 @@ class WorkStarts:
             procs, threads = list(self._procs), list(self._threads)
         for proc in procs:
             _quiet(proc.close)
+        if self._commands is not None:
+            _quiet(self._commands.close)
         for thread in threads:
             if thread is not threading.current_thread():
                 thread.join(5.0)
@@ -603,7 +612,7 @@ class WorkStarts:
             got = self._flow.tap({"card_id": card_id, "choice": choice, "source": "pc", "sequence": seq})
             if got.verdict == "refused":
                 self._tell(0, f"Kart işlenemedi: {_why(got.reason)}.")
-            elif got.verdict == "rejected":
+            elif got.verdict == "rejected" and card_id in self._asked:  # a command card has no plan to reject in the ledger
                 self._reject(*self._asked[card_id][:2])
         finally:
             with self._lock:
@@ -613,16 +622,24 @@ class WorkStarts:
 
     def _show(self, row):
         """CardFlow's write_row: True only when the service shows the row. The phone needs "secret" (and "reply_to", which the
-        service adds) to answer a card; a text the redactor flags, or one it cannot read, is secret."""
+        service adds) to answer a card; a text the redactor flags, or one it cannot read, is secret. So is every command row:
+        it stays on the PC, its later states too."""
         try:
             secret = self._redact(row["text"]).flagged is not False
         except Exception:  # noqa: BLE001
             secret = True
         pending = row["state"] == "PENDING"
         head = row["text"].split("\n", 2)  # "plan <run>", the plan hash, then the text (card_flow writes it so)
+        command = card_command.ref_of(row["text"])
+        if command is not None:
+            secret = True
+            if self._commands is not None:
+                self._commands.seen(command, row["card_id"], row["state"])  # before it is shown, like _open
         with self._lock:
-            if pending:
+            if pending and command is None:
                 self._asked[row["card_id"]] = (head[0].partition(" ")[2], head[1], self._wall() + CARD_TTL_S)
+            elif pending:
+                self._command_row = row
             (self._open.add if pending else self._open.discard)(row["card_id"])  # before it is shown: a tap may follow at once
         shown = self._tell(1, {**row, "secret": secret}) is True
         if pending and not shown:
@@ -728,6 +745,24 @@ class WorkStarts:
             self._keep(run)
         self._tell(0, f"“{self._titles.get(run, run)}” {what}: {_why(why)}.")
 
+    def _command(self, ref, digest):
+        """The command card's action, on the tap's thread: True only when the command ran and ended."""
+        got = self._commands.approve(ref, digest)
+        self._tell(0, got.line)
+        return got.done
+
+    def _command_ended(self, card_id):
+        """The closing row of a command card nobody tapped: its ask ran out, or the process that asked is gone."""
+        with self._lock:
+            row, self._command_row = self._command_row, None
+        if row is not None and row["card_id"] == card_id:
+            self._show({**row, "state": "EXPIRED", "replaces": card_id})
+
+    def _commands_loop(self):
+        while not self._halt.is_set():
+            self._commands.poll(self._flow.create, self._command_ended)
+            self._halt.wait(self._command_every)
+
     # -- the queue ---------------------------------------------------------------------------------------------
 
     def _pumps(self):
@@ -777,12 +812,22 @@ def _quiet(call):
         return
 
 
+def _command_broker(root, folder, wall, clock):
+    """CARDSHELL1: the brain's command asks over this service root. The service root and the user's own store are no
+    working folder for a command; both are only compared, never opened."""
+    return card_command.Broker(
+        str(folder / "command_box"), str(folder / "command_grants.jsonl"), [str(root), str(Path.home() / ".jarvis")],
+        card=shell_card.card, run=shell_card.run_card, spawn=cmd_run._spawn_owned, screen=dora_screen.screen,
+        alive=card_command.alive, wall=wall, clock=clock, random_bytes=_random_bytes)
+
+
 def _work_starts(runs, root, folder, boot, wall, clock, cards, **more):
     """The start object over this service root, or None without the card pieces: then Başlat stays not_available.
     cards(path) gives (store, card api, tap check), by default _card_pieces."""
     try:
         redact = talk_tg_wire.speech_redactor()
         usage = _usage_paths(root)
+        more.setdefault("commands", _command_broker(root, folder, wall, clock))
         made = WorkStarts(runs, folder, root.joinpath(*job_sources.WORK_DB), boot, usage, wall=wall, clock=clock,
                           cards=cards(folder / "plan_cards.jsonl"), redact=redact, **more)
         return made if made.can_start else None
