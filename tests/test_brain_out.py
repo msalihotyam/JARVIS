@@ -4,18 +4,22 @@ import ast
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from jarvis import brain_out as bo
-from jarvis import dora_screen, studio_xlsx, xlsx_verify
-from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
+from jarvis import brain_port, brain_tools, dora_screen, studio_deps, studio_pptx, studio_xlsx, xlsx_verify
+from tests import test_brain_out_chip as tboc
+from tests import test_brain_tools as tbt
+from tests.adversarial import HOSTILE_JSON, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 from tests.test_studio_xlsx import editable_bytes
 
 L = studio_xlsx.Landing
@@ -239,11 +243,301 @@ class NeverOverwriteTests(Case):
         self.assertEqual(self.files(), ["x (2).md", "x.md"])
 
 
+DECK = {"title": "Üç aylık özet", "subtitle": "Şube", "slides": [
+    {"type": "bullets", "title": "Gündem", "bullets": [{"text": "Satış", "level": 0}, {"text": "İade", "level": 1}]},
+    {"type": "table", "title": "Sayılar", "rows": [["ay", "adet"], ["Ocak", "5"]], "header": True}]}
+
+
+class PptxTests(Case):
+    """PPTXWIRE1: a slide description becomes a .pptx in the turn's own folder. The real producer runs when the
+    library is there; without it the tests take the in-body branch, so none is skipped."""
+
+    def tool(self, text, name="sunum.pptx", honey=None):
+        """The real tool over the real folder: (isError, said, record rows)."""
+        seen, out = [], io.BytesIO()
+        tools = brain_tools.Tools(None, None, None, None, None, writer=self.folder(), honey=honey)
+        call = tbt.wcall({"name": name, "kind": name[name.rindex("."):], "text": text})
+        brain_tools.serve(io.BytesIO(tbt.line(tbt.INIT) + tbt.line(call)), out, tools, lambda *a: seen.append(a[:4]))
+        result = json.loads(out.getvalue().split(b"\n")[1])["result"]
+        return result["isError"], result["content"][0]["text"], seen
+
+    def fake(self, data=b"PK-made"):
+        made = mock.Mock(return_value=data)
+        patcher = mock.patch.dict(bo._PRODUCERS, {".pptx": made})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return made
+
+    def test_neg_bad_slide_json_writes_no_file(self):
+        def slides(value):
+            return json.dumps({"title": "t", "slides": value})
+
+        bullets = {"type": "bullets", "title": "a", "bullets": []}
+        for text, code in (
+                ("", "bad_json"), ("{", "bad_json"), ('{"title":"a","title":"b","slides":[]}', "bad_json"),
+                ('{"title":NaN,"slides":[]}', "bad_json"), ("[" * 100000, "bad_json"),
+                ("[]", "bad_input"), ("null", "bad_input"), ("5", "bad_input"), ('"x"', "bad_input"),
+                ("{}", "bad_input"), ('{"title":"t"}', "bad_input"), (slides({}), "bad_input"),
+                (slides([5]), "bad_input"), (slides([{"type": "image", "title": "a", "url": "http://x/a.png"}]), "bad_input"),
+                (slides([dict(bullets, link="http://x")]), "bad_input"),
+                (slides([dict(bullets, bullets=[{"text": "a", "level": True}])]), "bad_input"),
+                (json.dumps(dict(DECK, macro="Sub A()")), "bad_input"),
+                (slides([bullets] * (studio_pptx.MAX_SLIDES + 1)), "bad_input")):
+            with self.subTest(text=text[:60]):
+                got = self.folder().write("a.pptx", ".pptx", text)
+                self.assertIsInstance(got, bo.Refusal)
+                self.assertEqual(got.code.split(":")[0], code)
+                self.assertFalse(self.root.exists())
+
+    def test_neg_hostile_json_never_raises_or_writes(self):
+        def check(text):
+            self.assertIsInstance(self.folder().write("a.pptx", ".pptx", text), bo.Refusal)
+            self.assertFalse(self.root.exists())
+        each(self, HOSTILE_JSON, check)
+
+    def test_neg_missing_library_is_said(self):
+        with mock.patch.object(studio_deps, "_present", return_value=False):
+            got = self.tool(json.dumps(DECK))
+        self.assertEqual(got, (True, brain_tools.STUDIO_REFUSAL, [("write_output", "refused", "studio_unavailable", "")]))
+        self.assertFalse(self.root.exists())
+
+    STOPPED = (True, "refused: security_stop", [("write_output", "refused", "security_stop", "")])
+
+    def producers(self):
+        """One stand-in producer for every studio kind."""
+        made = mock.Mock(return_value=b"PK-made")
+        patcher = mock.patch.dict(bo._PRODUCERS, dict.fromkeys(bo._STUDIO_KINDS, made))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return made
+
+    def stopped(self, kind, texts, honey=None):
+        made = self.producers()
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(self.tool(text, "a" + kind, honey), self.STOPPED)
+                self.assertEqual((made.call_count, self.root.exists()), (0, False))
+
+    BAIT = ('{"title":"\\u0042AIT-1"}', '{"a":[{"\\u0042AIT-1":1}]}', '{"title":"BAIT-1"}',
+            '{"a":"\\u0042AIT-1","a":"x"}', '["x\\"\\u0042AIT-1"]', '"\\u0042AIT-1"')
+
+    def honey(self):
+        return SimpleNamespace(hit=lambda value: "BAIT-1" in value)
+
+    def test_neg_escaped_honey_token_in_a_docx_writes_no_file(self):  # PPTXWIRE1FIX F1
+        self.stopped(".docx", self.BAIT, self.honey())
+
+    def test_neg_escaped_honey_token_in_an_xlsx_writes_no_file(self):  # PPTXWIRE1FIX F1
+        self.stopped(".xlsx", self.BAIT, self.honey())
+
+    def test_neg_escaped_honey_token_in_a_pptx_writes_no_file(self):  # PPTXWIRE1FIX F1
+        self.stopped(".pptx", self.BAIT, self.honey())
+
+    def test_neg_honey_token_with_a_quote_in_it_is_read_as_the_producer_gets_it(self):
+        self.stopped(".pptx", ['["\\u0042\\"\\\\1"]'], SimpleNamespace(hit=lambda value: 'B"\\1' in value))
+
+    def test_neg_a_denied_word_in_a_studio_text_writes_no_file(self):  # PPTXWIRE1FIX F1, the Dora screen
+        deny = (1, [], [("zeynepkurgu", False, False)])
+        with mock.patch.object(dora_screen, "load_deny", return_value=deny):
+            for kind in bo._STUDIO_KINDS:
+                self.stopped(kind, ('{"title":"Zeynep Kurgu"}', '{"title":"\\u005aeynep Kurgu"}',
+                                    '[{"\\u005aeynep Kurgu":1}]', '{"\\u005aeynepkurgu":1,"\\u005aeynepkurgu":2}',
+                                    "Zeynep Kurgu, no json"))
+            made = self.producers()
+            self.assertEqual(self.tool('{"title":"Ayse"}', "a.docx")[:2], (False, "written: a.docx"))
+            self.assertEqual(made.call_count, 1)
+
+    def test_neg_a_denied_word_split_over_two_strings_writes_no_file(self):
+        deny = (1, [], [("zeynepkurgu", False, False)])
+        with mock.patch.object(dora_screen, "load_deny", return_value=deny):
+            self.stopped(".xlsx", ('[["Zeynep","Kurgu"]]', '[["\\u005aeynep","Kurgu"]]'))
+
+    ACQ = ((1, [], [("acq", True, True)]), (1, [re.compile(r"\bACQ\b", re.I)], []),
+           (1, [re.compile(r"(?<!\d)ACQ(?!\d)", re.I)], []))  # as a word, as a pattern, as one that looks at digits
+
+    def test_a_digit_is_no_letter_of_a_denied_word_or_pattern(self):  # PPTXWIRE1FIX2 F1
+        for deny in self.ACQ:
+            with mock.patch.object(dora_screen, "load_deny", return_value=deny):
+                for kind in bo._STUDIO_KINDS:
+                    for text in ('{"title":"AC2"}', '{"title":"\\u0041C2"}', '[["AC",2]]', '{"title":"Rapor"}'):
+                        with self.subTest(deny=deny, kind=kind, text=text):
+                            made = self.producers()
+                            self.assertNotEqual(self.tool(text, "a" + kind), self.STOPPED)
+                            self.assertEqual(made.call_count, 1)
+
+    def test_neg_a_denied_word_that_ends_in_q_writes_no_file(self):  # PPTXWIRE1FIX2 F1
+        for deny in self.ACQ:
+            with mock.patch.object(dora_screen, "load_deny", return_value=deny):
+                for kind in bo._STUDIO_KINDS:
+                    self.stopped(kind, ('{"title":"ACQ"}', '{"title":"\\u0041CQ"}', '[["AC2","ACQ",2]]', "ACQ, no json"))
+
+    def test_neg_a_denied_text_over_two_strings_beside_digits_writes_no_file(self):  # PPTXWIRE1FIX2 F1
+        self.stopped(".xlsx", ('[["ali.veli7","@firma.com"]]', '[[12,"ali.veli at firma","dot com",34]]'))
+        with mock.patch.object(dora_screen, "load_deny", return_value=(1, [], [("zeynepkurgu", False, False)])):
+            self.stopped(".xlsx", ('[["Zeynep","Kurgu",12]]', '[["Z3ynep","Kurgu"]]'))
+
+    def test_neg_an_empty_deny_list_writes_no_file(self):
+        with mock.patch.object(dora_screen, "load_deny", return_value=(1, [], [])):
+            self.stopped(".pptx", ('{"title":"Rapor"}',))
+            self.stopped(".xlsx", ('{"sheets":[{"name":"S","rows":[[1.5]]}]}', "[[1.5]]", "[]"))  # no string
+
+    def split(self, *pieces):
+        """The pieces as the runs of a paragraph and of a list item: studio_docx joins them to one text."""
+        runs = '{"runs":[%s]' % ",".join('{"text":"%s","marks":["bold"]}' % piece for piece in pieces)
+        return ('{"title":"t","blocks":[%s,"type":"paragraph"}]}' % runs,
+                '{"title":"t","blocks":[{"type":"list","items":[%s,"level":1}]}]}' % runs)
+
+    def test_neg_a_honey_token_split_over_two_runs_writes_no_file(self):  # PPTXWIRE1FIX F1
+        self.stopped(".docx", self.split("BAI", "T-1") + self.split("\\u0042A", "I", "T-1"), self.honey())
+
+    def test_neg_a_protected_text_split_over_two_runs_writes_no_file(self):  # PPTXWIRE1FIX F1, the Dora screen
+        self.stopped(".docx", self.split("ali.veli@", "firma.com") + self.split("0532 123 ", "45 67"))
+        deny = (1, [], [("zeynepkurgu", False, False)])
+        with mock.patch.object(dora_screen, "load_deny", return_value=deny):
+            self.stopped(".docx", self.split("Zey", "nep Kurgu") + self.split("\\u005aey", "nep ", "Kurgu"))
+
+    def test_ordinary_runs_pass_the_checks(self):
+        for text in self.split("Rapor ", "2026-01-05", " tarihli, ", "12", " adet"):
+            made = self.producers()
+            self.assertEqual(self.tool(text, "a.docx", self.honey())[:2], (False, "written: a.docx"))
+            self.assertEqual(made.call_count, 1)
+            (self.root / "a.docx").unlink()
+
+    def test_neg_a_phone_number_in_a_studio_text_writes_no_file(self):
+        self.stopped(".xlsx", ('[["05321234567"]]', '[["0\\u003532 123 45 67"]]', "[[5321234567]]", "[[5.321234567e9]]",
+                               "[[905321234567]]"))
+
+    def test_neg_a_named_secret_with_an_escaped_name_writes_no_file(self):
+        escaped = '{"api_\\u006bey":"%s"}' % ("aB3" * 12)
+        self.assertEqual(dora_screen.screen(escaped), (True, ""))  # only the decoded text shows the name
+        self.stopped(".docx", ('{"api_key":"%s"}' % ("aB3" * 12), escaped))
+
+    CARD = (1, [re.compile(r"(?<![\d-])\d{16}(?!\d)")], [])  # not after a sign, so the sign must be cut
+
+    def cells(self, *literals):
+        return ['{"sheets":[{"name":"S","rows":[["x",%s]]}]}' % literal for literal in literals]
+
+    def test_neg_a_long_number_cell_writes_no_file(self):  # PPTXWIRE1FIX3 F2
+        texts = self.cells("4111111111111111", "-4111111111111111", "4111111111111111.0", "4111111111111111.25",
+                           "4.111111111111111e15", "41111111111111110E-1", "0.4111111111111111",
+                           "0.4111111111111110",  # 16 digits only as written
+                           "0.41111111111111114")  # rounded to 16 digits in the file
+        texts += ['{"a":4111111111111111,"a":1}', "4111111111111111", '{"runs":[4111111111111111]}']
+        with mock.patch.object(dora_screen, "load_deny", return_value=self.CARD):
+            for kind in bo._STUDIO_KINDS:
+                self.stopped(kind, texts)
+
+    def test_a_number_is_read_alone_not_with_its_neighbour(self):  # PPTXWIRE1FIX3 F2
+        with mock.patch.object(dora_screen, "load_deny", return_value=self.CARD):
+            self.producers()
+            for text in self.cells("411111111111111", "41111111111111112", "4111,111111111111", "1e300", "0", "-0.0"):
+                with self.subTest(text=text):
+                    self.assertFalse(self.tool(text, "a.xlsx")[0])
+
+    def test_neg_a_number_with_a_fraction_or_exponent_writes_no_file(self):  # PPTXWIRE1FIX3 F2, the real list
+        self.stopped(".xlsx", self.cells("53212345.67", "-5321234567.5", "0.5321234567", "5321234567000e-3",
+                                         "5.321234567e9", "1000000000000", "0.1234567890123",
+                                         "532451775.90000004", "444383799.29999995"))  # the file has 532451775.9
+
+    def test_neg_a_number_beyond_a_float_keeps_the_code_of_the_producer(self):  # PPTXWIRE1FIX3 F2
+        for literal in ("1" + "0" * 400, "-1e400", "4111111111111111" + "0" * 400):
+            with self.subTest(literal=literal[:20]):
+                self.assertEqual(self.tool(self.cells(literal)[0], "a.xlsx")[:2], (True, "refused: bad_input"))
+        self.assertFalse(self.root.exists())
+
+    def test_neg_a_long_number_in_the_steps_of_an_edit_writes_no_file(self):  # PPTXWIRE1FIX3 F2
+        steps = '[{"op":"set","sheet":"S","cell":"A1","value":4111111111111111}]'
+        with mock.patch.object(dora_screen, "load_deny", return_value=self.CARD), \
+                mock.patch.object(studio_xlsx, "derive_report") as derive:
+            self.assertEqual(self.folder().write("a.xlsx", ".xlsx", steps, b"PK"), bo.Refusal("security_stop"))
+        self.assertEqual((derive.call_count, self.root.exists()), (0, False))
+
+    def test_neg_a_denied_word_in_the_steps_of_an_edit_writes_no_file(self):
+        deny = (1, [], [("zeynepkurgu", False, False)])
+        steps = '[{"op":"add_sheet","name":"\\u005aeynep Kurgu"}]'
+        with mock.patch.object(dora_screen, "load_deny", return_value=deny), \
+                mock.patch.object(studio_xlsx, "derive_report") as derive:
+            self.assertEqual(self.folder().write("a.xlsx", ".xlsx", steps, b"PK"), bo.Refusal("security_stop"))
+        self.assertEqual((derive.call_count, self.root.exists()), (0, False))
+
+    def test_neg_an_unreadable_deny_list_writes_no_studio_file(self):
+        with mock.patch.object(dora_screen, "load_deny", side_effect=OSError("x")):
+            self.stopped(".pptx", ["{}"])
+
+    def test_ordinary_numbers_and_dates_pass_the_screen(self):
+        self.producers()
+        rows = [["Tarih", "Tutar", "Adet"]] + [["2026-01-%02d" % d, 1000.5 * d, d] for d in range(1, 29)]
+        long = [["x", 1234567.89, 0.1234, 1500000000, -12.5, 8443.53, 79.49, 9080.31, 444123, 444123.0, 1.5e9]]
+        for kind, value in ((".xlsx", {"sheets": [{"name": "Satis", "rows": rows + long}]}), (".pptx", DECK),
+                            (".docx", {"title": "Rapor", "blocks": [{"type": "table", "rows": [
+                                [str(c) for c in row] for row in rows]}]})):
+            for indent in (None, 2):
+                with self.subTest(kind=kind, indent=indent):
+                    self.assertFalse(self.tool(json.dumps(value, indent=indent), "a" + kind)[0])
+
+    def test_neg_a_reason_with_a_part_is_said_as_its_code(self):  # PPTXWIRE1FIX F4
+        text = json.dumps({"title": "t", "slides": [5]})
+        self.assertRegex(studio_pptx.render_pptx(json.loads(text)).reason, "^bad_input:.")
+        self.assertEqual(self.tool(text), (True, "refused: bad_input", [("write_output", "refused", "bad_input", "")]))
+        self.assertFalse(self.root.exists())
+
+    def test_neg_existing_pptx_is_never_overwritten(self):
+        self.root.mkdir()
+        (self.root / "sunum.pptx").write_bytes(b"MINE")
+        self.fake()
+        folder = self.folder()
+        self.assertEqual(folder.write("sunum.pptx", ".pptx", "{}"), "sunum (2).pptx")
+        self.assertEqual(folder.write("sunum.pptx", ".pptx", "{}"), "sunum (3).pptx")
+        self.assertEqual((self.root / "sunum.pptx").read_bytes(), b"MINE")
+        self.assertEqual(self.files(), ["sunum (2).pptx", "sunum (3).pptx", "sunum.pptx"])
+
+    def test_neg_produced_bytes_over_the_cap_write_nothing(self):
+        self.fake(b"x" * 11)
+        self.assertEqual(self.folder(max_bytes=10).write("a.pptx", ".pptx", "{}"), bo.Refusal("too_large"))
+        self.assertFalse(self.root.exists())
+
+    def test_neg_a_source_is_only_for_a_workbook(self):
+        made = self.fake()
+        self.assertEqual(self.folder().write("a.pptx", ".pptx", "[]", b"PK"), bo.Refusal("bad_source"))
+        self.assertEqual((made.call_count, self.root.exists()), (0, False))
+
+    def test_the_real_producer_is_the_one_used(self):
+        with mock.patch.object(studio_pptx, "render_pptx", return_value=b"PK-real") as render:
+            self.assertEqual(self.folder().write("a.pptx", ".pptx", json.dumps(DECK)), "a.pptx")
+        render.assert_called_once_with(DECK)
+        self.assertEqual((self.root / "a.pptx").read_bytes(), b"PK-real")
+
+    def test_pptx_is_written_and_has_a_chip(self):
+        if studio_deps.require("pptx") is not None:
+            self.fake()
+        error, said, seen = self.tool(json.dumps(DECK))
+        self.assertEqual((error, said), (False, "written: sunum.pptx"))
+        self.assertEqual(seen, [("write_output", "ok", "", "sunum.pptx")])
+        self.assertEqual(self.files(), ["sunum.pptx"])
+        data = (self.root / "sunum.pptx").read_bytes()
+        self.assertEqual(data[:2], b"PK")
+        if studio_deps.require("pptx") is None:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                parts = {n: z.read(n) for n in z.namelist()}
+            self.assertFalse([n for n in parts if "vbaproject" in n.lower() or "/media/" in n.lower()])
+            self.assertNotIn(b'TargetMode="External"', b"".join(parts.values()))
+            self.assertIn("Gündem".encode(), b"".join(parts.values()))
+        landed = brain_port._outputs([row[3] for row in seen])
+
+        class DeckBrain(tboc.OutBrain):
+            OUT = landed
+        host, remote, local = tboc.ServiceHostChipTest.round_trip(self, DeckBrain)  # the real service, no socket
+        for row in (remote, local):
+            self.assertEqual([(c.name, c.kind, c.size, c.origin, c.state) for c in row.chips],
+                             [("sunum.pptx", "file", None, "", "")])
+        self.assertEqual(host._names(local.entry_id), ("sunum.pptx",))
+
+
 class CapTests(Case):
     def test_default_caps(self):
         self.assertEqual((bo.MAX_TEXT_BYTES, bo.MAX_WRITES, bo.MAX_TOTAL_BYTES, bo.MAX_NAME),
                          (2 * 1024 * 1024, 10, 20 * 1024 * 1024, 100))
-        self.assertEqual(bo.KINDS, (".csv", ".md", ".html", ".svg", ".docx", ".xlsx"))
+        self.assertEqual(bo.KINDS, (".csv", ".md", ".html", ".svg", ".docx", ".xlsx", ".pptx"))
         self.assertTrue(bo.DEFAULT_ROOT.endswith("\\Documents\\JARVIS\\ciktilar"))
         self.assertEqual(bo.DEFAULT_ROOT, os.path.expanduser("~") + "\\Documents\\JARVIS\\ciktilar")
 
@@ -264,6 +558,22 @@ class CapTests(Case):
             self.assertEqual(out.write("w.md", ".md", "x"), "w.md" if i == 0 else "w (%d).md" % (i + 1))
         self.assertEqual(out.write("z.md", ".md", "x"), bo.Refusal("turn_cap"))
         self.assertEqual(len(self.files()), 10)
+
+    def test_a_spent_cap_never_calls_the_producer(self):  # PPTXWIRE1FIX F2
+        for caps, code in (({"max_writes": 1}, "turn_cap"), ({"max_total": 1}, "session_cap")):
+            for kind in bo._STUDIO_KINDS:
+                with self.subTest(code=code, kind=kind):
+                    made = mock.Mock(return_value=b"PK")
+                    out = self.folder(**caps)
+                    self.assertIsInstance(out.write("w.md", ".md", "x"), str)
+                    with mock.patch.dict(bo._PRODUCERS, {kind: made}):
+                        self.assertEqual(out.write("a" + kind, kind, "{}"), bo.Refusal(code))
+                    self.assertEqual(made.call_count, 0)
+        out = self.folder(max_writes=1)
+        out.write("w.md", ".md", "x")
+        with mock.patch.object(studio_xlsx, "derive_report") as derive:
+            self.assertEqual(out.write("a.xlsx", ".xlsx", "[]", b"PK"), bo.Refusal("turn_cap"))
+        self.assertEqual(derive.call_count, 0)
 
     def test_the_session_total_is_capped(self):
         out = self.folder(max_total=10)
@@ -465,7 +775,7 @@ class ReadBackTests(Case):
 
     def test_the_real_producer_and_reader(self):
         """In-body branch, never a skip: without openpyxl the producer refuses and nothing is written."""
-        rows = [["ad", "sayı", None], ["Ömer <&> \"q\"", 5, 2.5], [True, -1e-7, 0.1], ["", None, "a\nb"], ["007", " x ", 10**12]]
+        rows = [["ad", "sayı", None], ["Ömer <&> \"q\"", 5, 2.5], [True, -1e-7, 0.1], ["", None, "a\nb"], ["007", " x ", 10**9]]
         folder = self.folder()
         got = folder.write("g.xlsx", ".xlsx", json.dumps({"sheets": [
             {"name": "Gider", "header": True, "rows": rows}, {"name": "Boş", "rows": []}]}))
@@ -1075,7 +1385,7 @@ class StaticTests(unittest.TestCase):
                 seen.add((node.module or "").split(".")[0])
         self.assertEqual(seen & banned, set())
 
-    def test_only_stdlib_and_the_two_producers_imported_lazily(self):
+    def test_only_stdlib_and_the_three_producers_imported_lazily(self):
         tree = ast.parse(SOURCE)
         top = {a.name for n in tree.body if isinstance(n, ast.Import) for a in n.names}
         top |= {n.module for n in tree.body if isinstance(n, ast.ImportFrom)}
@@ -1083,7 +1393,8 @@ class StaticTests(unittest.TestCase):
         nested = [(f.name, getattr(n, "module", None), sorted(a.name for a in n.names))
                   for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
                   for n in ast.walk(f) if isinstance(n, (ast.Import, ast.ImportFrom))]
-        self.assertEqual(nested, [("_produce", "jarvis", ["studio_docx", "studio_xlsx"]),
+        self.assertEqual(nested, [("_produce", "jarvis", ["studio_docx", "studio_pptx", "studio_xlsx"]),
+                                  ("_guarded", "jarvis", ["dora_screen"]),  # PPTXWIRE1FIX F1
                                   ("_check", "jarvis", ["studio_xlsx", "xlsx_verify"]),  # XLSXCHECK1
                                   ("_derive", "jarvis", ["studio_xlsx"]),  # XLSXFROM1, and all below
                                   ("_check_edit", "jarvis", ["studio_xlsx", "xlsx_verify"]),

@@ -487,6 +487,10 @@ class OutputGetTests(unittest.TestCase):
         self.assertIsInstance(self.ask(good, entry_id=Liar("reply:" + "b" * 32)), port.Refusal)
         self.assertIsInstance(self.ask(good, entry_id=alias("reply:x", REPLY)), port.Refusal)
 
+    def test_a_presentation_chip_is_asked_for_like_any_output(self):  # PPTXWIRE1
+        self.assertIs(type(self.ask(reply_view(reply_row(output_chip("sunum.pptx"))))), port.Command)
+        self.assertIs(port.is_workbook("sunum.pptx"), False)
+
     def test_salih_row_refused(self):
         self.refused(reply_view(reply_row(output_chip(), who="salih")))
 

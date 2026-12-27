@@ -686,7 +686,7 @@ class WriteOutputTests(unittest.TestCase):
         self.assertEqual({p["type"] for p in tool["inputSchema"]["properties"].values()}, {"string"})
         self.assertIn("output folder", tool["description"])
         self.assertIn("never overwrites", tool["description"])
-        for word in (".docx", ".xlsx", "strict JSON"):  # STUDIOWIRE1
+        for word in (".docx", ".xlsx", ".pptx", "strict JSON", "slides", "bullets"):  # STUDIOWIRE1, PPTXWIRE1
             self.assertIn(word, tool["description"])
 
     def test_no_writer_is_no_output_root(self):
@@ -737,6 +737,16 @@ class WriteOutputTests(unittest.TestCase):
         reply, seen, _ = self.hooked(writer)
         self.assertTrue(reply["result"]["isError"])
         self.assertEqual(seen, [("write_output", "refused", "check_mismatch", "", D(**self.ARGS))])
+
+    def test_only_a_missing_library_is_told_as_a_sentence(self):  # PPTXWIRE1
+        self.assertEqual(bt.STUDIO_REFUSAL,
+                         "Bu dosyayı hazırlayan kitaplık bu bilgisayarda kurulu değil, dosya yazılmadı.")
+        for code, said in (("studio_unavailable", bt.STUDIO_REFUSAL), ("too_large", "refused: too_large"),
+                           ("bad_json", "refused: bad_json"), ("STUDIO_UNAVAILABLE", "refused: STUDIO_UNAVAILABLE")):
+            with self.subTest(code=code):
+                reply, seen, _ = self.hooked(Writer(bt.Refused(code)))
+                self.assertEqual((reply["result"]["isError"], text_of(reply)), (True, [said]))
+                self.assertEqual(seen, [("write_output", "refused", code, "", D(**self.ARGS))])
 
     def test_refusal_error_and_bad_results(self):
         class Refusal(NamedTuple):
@@ -995,7 +1005,7 @@ class WriteFromTests(unittest.TestCase):
         self.assertEqual(self.write(**{"from": "a" * bt.MAX_ID_CHARS})[3].asked, [("a" * bt.MAX_ID_CHARS, "turn-1")])
 
     def test_from_on_docx_refused(self):
-        for kind in (".docx", ".md", ".csv"):
+        for kind in (".docx", ".md", ".csv", ".pptx"):
             with self.subTest(kind=kind):
                 got = self.write(kind=kind, name="a" + kind)
                 self.refused(got, "from_only_xlsx")

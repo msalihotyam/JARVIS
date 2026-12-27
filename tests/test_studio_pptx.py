@@ -828,11 +828,11 @@ class SourceTests(unittest.TestCase):
             for name in names:
                 self.assertNotIn(name.split(".")[0], banned)
 
-    def test_no_app_module_imports_the_producer(self):
+    def test_only_the_output_folder_module_names_the_producer(self):  # PPTXWIRE1
         package = pathlib.Path(studio_pptx.__file__).parent
         users = [p.name for p in package.rglob("*.py")
                  if p.name != "studio_pptx.py" and "studio_pptx" in p.read_text(encoding="utf-8")]
-        self.assertEqual(users, [])
+        self.assertEqual(users, ["brain_out.py"])
 
 
 if __name__ == "__main__":

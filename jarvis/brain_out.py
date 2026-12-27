@@ -2,11 +2,14 @@
 
 ``OutputFolder(root).write(name, kind, text)`` -> the final file name (str), or ``Refusal(code)``.
 One root, created on the first write. Kinds: .csv .md .html .svg, UTF-8 text written as sent;
-.docx .xlsx (STUDIOWIRE1), where text is strict JSON in the input shape of
-studio_docx.render_docx / studio_xlsx.render_xlsx and only that producer makes the bytes.
+.docx .xlsx (STUDIOWIRE1) .pptx (PPTXWIRE1), where text is strict JSON in the input shape of
+studio_docx.render_docx / studio_xlsx.render_xlsx / studio_pptx.render_pptx and only that producer
+makes the bytes.
 The text size cap holds before the parse, the same cap holds again for the produced bytes,
-and the write and total caps are shared by all kinds. A producer refusal comes back as its
-own reason ("studio_unavailable" when the studio extra is missing), with nothing written.
+and the write and total caps are shared by all kinds; a spent one runs no producer. A studio text
+the outbound text gate (dora_screen) stops is Refusal("security_stop") before the producer runs. A
+producer refusal comes back as its own reason ("studio_unavailable" when the studio extra is missing),
+with nothing written.
 An .xlsx is read back before it is named (XLSXCHECK1): the produced bytes are loaded and compared with
 the book that was asked. Another book -> Refusal("check_mismatch"), nothing written. After the write
 ``OutputFolder.state`` is "verified" (it matched, and the file holds exactly the checked bytes) or
@@ -49,8 +52,8 @@ import uuid
 from dataclasses import dataclass
 
 DEFAULT_ROOT = os.path.expanduser("~") + "\\Documents\\JARVIS\\ciktilar"  # BRAINOUTCHIP1 wires it
-KINDS = (".csv", ".md", ".html", ".svg", ".docx", ".xlsx")
-_STUDIO_KINDS = (".docx", ".xlsx")  # bytes come from a studio producer, imported only on that write
+KINDS = (".csv", ".md", ".html", ".svg", ".docx", ".xlsx", ".pptx")
+_STUDIO_KINDS = (".docx", ".xlsx", ".pptx")  # bytes come from a studio producer, imported only on that write
 _PRODUCERS = {}  # test seam: kind -> render function used in place of the studio producer
 MAX_NAME = 100
 MAX_TEXT_BYTES = 2 * 1024 * 1024
@@ -67,6 +70,7 @@ _DATE = re.compile(  # a whole cell: 2026-01-20, with a time or not, or 20.01.20
     r"(?:19|20)[0-9]{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
     r"(?:[T ](?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]{1,6})?)?)?"
     r"|(?:0?[1-9]|[12][0-9]|3[01])([./-])(?:0?[1-9]|1[0-2])\1(?:19|20)[0-9]{2}")
+_NEVER = re.compile(r"(?!)")  # hits nothing: a pattern list for the gate, which refuses an empty one
 _FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)  # O_BINARY: CRLF kept as sent
 
 
@@ -125,14 +129,18 @@ class OutputFolder:
             return Refusal("too_large")
         if source is not None and (kind != ".xlsx" or type(source) is not bytes):
             return Refusal("bad_source")
+        if self._writes >= self._max_writes:  # the caps come first: a spent one runs no producer
+            return Refusal("turn_cap")
         if kind in _STUDIO_KINDS:
+            if self._total >= self._max_total:
+                return Refusal("session_cap")
+            if _guarded(text):
+                return Refusal("security_stop")
             data, landed = (_produce(kind, text), None) if source is None else _derive(source, text)
             if isinstance(data, Refusal):
                 return data
             if len(data) > self._max_bytes:
                 return Refusal("too_large")
-        if self._writes >= self._max_writes:
-            return Refusal("turn_cap")
         if self._total + len(data) > self._max_total:
             return Refusal("session_cap")
         if type(self._root) is not str or not self._root:
@@ -198,8 +206,9 @@ def _produce(kind, text):
         value = json.loads(text, parse_constant=_no_constant, object_pairs_hook=_no_duplicates)
     except (ValueError, RecursionError):  # JSONDecodeError and _BadJson are ValueErrors
         return Refusal("bad_json")
-    from jarvis import studio_docx, studio_xlsx  # lazy: only the .docx/.xlsx write path loads them
-    render = _PRODUCERS.get(kind) or {".docx": studio_docx.render_docx, ".xlsx": studio_xlsx.render_xlsx}[kind]
+    from jarvis import studio_docx, studio_pptx, studio_xlsx  # lazy: only a studio kind's write path loads them
+    render = _PRODUCERS.get(kind) or {".docx": studio_docx.render_docx, ".xlsx": studio_xlsx.render_xlsx,
+                                      ".pptx": studio_pptx.render_pptx}[kind]
     out = render(value)
     if type(out) is bytes:
         return out
@@ -207,6 +216,54 @@ def _produce(kind, text):
     if reason == studio_docx.studio_deps.STUDIO_MISSING:
         return Refusal("studio_unavailable")
     return Refusal(reason if type(reason) is str else "render_failed")
+
+
+def _guarded(text):
+    """True when the outbound text gate (dora_screen) stops a studio text. It reads every string (keys too, each
+    one of a repeated key) alone, as the producer gets it, the text of "runs" joined, as studio_docx does, and the
+    whole text raw and decoded. Every number is read alone too, without its sign: as written and by its value (an
+    exponent written out, rounded as studio_xlsx does). So an amount with the digits of a phone, card or identity
+    number is stopped. A number beyond a float is left to the producer, which refuses it.
+    The gate joins digits over any gap without a letter, so a row of amounts would read as a phone number: on a
+    whole text a pattern counts only when it hits with every digit masked too, which no number shape does. So a
+    pattern that needs a digit and matches only across two values or the JSON syntax between them is not seen. The
+    words read the text as it is. A gate that cannot judge stops it."""
+    try:
+        from jarvis import dora_screen  # lazy, as in _produce
+        deny = dora_screen.load_deny()  # once for all strings
+        whole, found = [text], {""}  # "": a deny list with nothing in it stops every text
+
+        def number(literal):
+            exact = repr(float(literal))
+            if exact.endswith("inf"):
+                return
+            # studio_xlsx writes "%.16g": read it when it drops digits, not when it adds noise (8443.530000000001)
+            for form in (literal, min(exact, "%.16g" % float(literal), key=len)):
+                found.add(re.sub(r"\.0+$", "", form.lstrip("-")))  # 444123.0 has six digits, not seven
+
+        try:
+            whole.append(json.dumps(json.loads(text), ensure_ascii=False))
+            todo = [json.loads(text, object_pairs_hook=list, parse_int=number, parse_float=number)]
+        except (ValueError, RecursionError):
+            todo = []  # no JSON: no producer takes it
+        while todo:
+            value = todo.pop()
+            if type(value) in (list, tuple):
+                todo.extend(value)
+                if type(value) is tuple and value[0] == "runs" and type(value[1]) is list:
+                    pairs = [pair for run in value[1] if type(run) is list for pair in run if type(pair) is tuple]
+                    found.add("".join(piece for key, piece in pairs if key == "text" and type(piece) is str))
+            elif type(value) is str:
+                found.add(value)
+        for form in whole:
+            masked = re.sub(r"\d", "q", form)
+            shapes = dora_screen.shape_hits(masked, deny[1]) and [
+                shape for shape in deny[1] if dora_screen.shape_hits(masked, [shape])]
+            if dora_screen.screen(form, (deny[0], shapes or [_NEVER], deny[2]))[0] is not True:
+                return True
+        return any(dora_screen.screen(value, deny)[0] is not True for value in found)
+    except Exception:  # fail closed
+        return True
 
 
 def _check(text, data):
