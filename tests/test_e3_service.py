@@ -249,15 +249,68 @@ class LiveTest(HostCase):
         with mock.patch.object(parity_mod, "ROWS", (row,)):
             self.assertEqual([], parity_mod.parity(run))
 
-    def test_neg_the_nitro_cannot_say_seen_yet(self):
+    def far_press(self, run, key=ID):
+        """"Gördüm" from the Nitro: the refusal, or None when it was taken."""
+        body = wire.encode_command(port.Command("alert_seen", alert_id=key))
+        status, answer = run.ask(req("POST", "/command", body, run.key))
+        self.assertEqual(200, status)
+        return wire.decode_command_response(answer)[0]
+
+    def test_neg_the_nitro_cannot_say_seen_for_an_alert_that_is_not_shown(self):
+        run = self.up("live")
+        self.assertEqual(port.Refusal("unknown_alert"), self.far_press(run))  # none is open yet
+        self.urgent(run, step="toast")
+        self.assertTrue(until(lambda: run.remote_view().alert is not None))
+        self.assertEqual(port.Refusal("unknown_alert"), self.far_press(run, "data_loss_risk:disk2"))
+        self.assertEqual("open", attn_ledger.load(run.ledger)[ID].state)
+        self.assertEqual("needs_you", run.local_view().ring)
+
+    def test_neg_a_revoked_nitro_leaves_the_ring(self):
         run = self.up("live")
         self.urgent(run, step="toast")
         self.assertTrue(until(lambda: run.remote_view().alert is not None))
+        run.host._registry.revoke(run.device)
         body = wire.encode_command(port.Command("alert_seen", alert_id=ID))
-        _status, answer = run.ask(req("POST", "/command", body, run.key))
-        self.assertIn(b"local_only", answer)
+        self.assertEqual((401, b""), run.ask(req("POST", "/command", body, run.key)))
         self.assertEqual("open", attn_ledger.load(run.ledger)[ID].state)
         self.assertEqual("needs_you", run.local_view().ring)
+
+    def test_seen_from_the_second_pc_ends_the_ring(self):
+        run = self.up("live")
+        self.urgent(run, step="toast")
+        self.assertTrue(until(lambda: run.remote_view().alert is not None))
+        self.assertIsNone(self.far_press(run))
+        self.assertTrue(self.gone(run))  # on both PCs
+        self.assertEqual("seen", attn_ledger.load(run.ledger)[ID].state)
+        self.assertEqual(port.Refusal("unknown_alert"), self.far_press(run))  # a second press finds nothing open
+
+    def test_race_the_nitro_and_this_pc_say_seen_at_once(self):
+        run = self.up("live")
+        self.urgent(run, step="toast")
+        self.assertTrue(until(lambda: run.local_view().alert is not None))
+        gate, got, marks, real = threading.Barrier(2, timeout=20), {}, [], attn_ledger.mark_seen
+
+        def mark(path, key, at):
+            marks.append(real(path, key, at))
+            return marks[-1]
+
+        def far():
+            gate.wait()
+            got["far"] = self.far_press(run) is None
+
+        def here():
+            gate.wait()
+            got["here"] = type(run.service.send({"name": "alert_seen", "alert_id": ID}, port.LOCAL_DEVICE)) is port.Command
+
+        with mock.patch.object(attn_ledger, "mark_seen", mark):
+            threads = [threading.Thread(target=one) for one in (far, here)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+        self.assertEqual([False, True], sorted(got.values()))
+        self.assertEqual(1, marks.count(True))
+        self.assertTrue(self.gone(run))
 
     def test_neg_seen_for_another_or_no_alert_is_refused(self):
         run = self.up("live")

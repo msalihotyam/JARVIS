@@ -137,6 +137,67 @@ def net_server_local_name():
     return "local window"  # local_pair.LOCAL_NAME; the server never imports local_pair
 
 
+class AlertSeenTests(unittest.TestCase):
+    """E3SEEN2: "Gördüm" from the paired second PC. The service gets it only for the alert that is shown now."""
+    ALERT = {"id": "job_blocked:a-1", "tier": "A", "text": "Acil: veri kaybı riski var.", "step": "telegram"}
+    THIS_PC_ONLY = frozenset({"attach_screenshot", "pair_code", "phone_approve_on", "phone_approve_off", "brain_choice",
+                              "remaining_start", "card_tap", "attach_file", "send_to_phone", "resize", "recap"})
+
+    def setUp(self):
+        view = port.present([], {"ring": "idle"}, None, "yazili", "small", "ok", alert=self.ALERT)
+        self.h = Harness(self, local=True, service=DeviceFake((view,)))
+        self.device, self.key = self.h.pair("Nitro")
+
+    def press(self, key, beside=(), **fields):
+        """One press as raw JSON: fields go into the command's own fields, beside next to them."""
+        body = {**json.loads(wire.encode_command(port.Command("alert_seen", alert_id=self.ALERT["id"]))), **dict(beside)}
+        body["fields"] = {**body["fields"], **fields}
+        return self.h.ask(req("POST", "/command", json.dumps(body).encode("utf-8"), key=key))
+
+    def assertNothingReached(self):
+        self.assertEqual(([], [], []), (self.h.service.commands, self.h.service.refused, self.h.service.devices))
+
+    def test_neg_a_revoked_device_cannot_mark_an_alert_seen(self):
+        self.h.registry.revoke(self.device)
+        for key in (self.key, "0" * len(self.key), None):  # revoked, never paired, no key at all
+            self.assertEqual((401, b""), self.press(key))
+        self.assertNothingReached()
+
+    def test_neg_an_unknown_alert_id_is_refused(self):
+        for bad in ("job_blocked:a-2", "job_blocked:a-1 ", "JOB_BLOCKED:A-1", "job_blocked:a", "x", ""):
+            with self.subTest(bad):
+                status, body = self.press(self.key, alert_id=bad)
+                self.assertEqual((200, port.Refusal("unknown_alert")), (status, wire.decode_command_response(body)[0]))
+        self.h.service.views = [VIEW]  # no alert is open any more
+        self.h.service.view()
+        self.assertEqual(port.Refusal("unknown_alert"), wire.decode_command_response(self.press(self.key)[1])[0])
+        self.assertNothingReached()
+
+    def test_neg_an_extra_argument_is_refused(self):
+        self.assertEqual(200, self.press(self.key)[0])  # the same raw press with nothing added is a good one
+        del self.h.service.commands[:], self.h.service.devices[:]
+        for more in ({"text": "hi"}, {"job_id": "a-1"}, {"device": self.device}, {"origin": "local"}):
+            with self.subTest(more):
+                self.assertEqual((wire.STATUS_MALFORMED, b""), self.press(self.key, **more))
+                self.assertEqual((wire.STATUS_MALFORMED, b""), self.press(self.key, beside=more))
+        for value in (None, ["job_blocked:a-1"], 1, True, {"id": "job_blocked:a-1"}):
+            with self.subTest(value):
+                self.assertEqual((wire.STATUS_MALFORMED, b""), self.press(self.key, alert_id=value))
+        self.assertNothingReached()
+
+    def test_neg_no_other_command_joined_the_remote_set(self):
+        self.assertEqual(self.THIS_PC_ONLY, frozenset(port.COMMANDS) - net_server.REMOTE_COMMANDS)
+        self.assertEqual(frozenset(), net_server.REMOTE_COMMANDS - frozenset(port.COMMANDS))
+
+    def test_the_second_pc_gets_the_answer_of_the_local_window(self):
+        far = self.press(self.key)
+        self.assertEqual((200, None), (far[0], wire.decode_command_response(far[1])[0]))
+        body = wire.encode_command(port.Command("alert_seen", alert_id=self.ALERT["id"]))
+        self.assertEqual(far, self.h.ask(req("POST", "/command", body, key=self.h.local[1]), net_server.LOOPBACK))
+        self.assertEqual([port.Command("alert_seen", alert_id=self.ALERT["id"])] * 2, self.h.service.commands)
+        self.assertEqual([self.device, self.h.local[0]], self.h.service.devices)
+
+
 class RouteTests(unittest.TestCase):
     def test_the_four_routes_answer(self):
         h = Harness(self)
@@ -693,7 +754,8 @@ class PeerMapTests(unittest.TestCase):
         self.assertEqual(net_server.REMOTE_COMMANDS, frozenset({
             "send_text", "stop_job", "set_mode", "talk_start", "talk_stop", "talk_cancel", "transcript_clear",
             "attach_blob", "detach", "attachment_to_phone", "speak_request", "speak_stop", "conveyor_control",
-            "show_older", "show_newest", "remaining_add", "remaining_remove", "output_get", "topic_open"}))
+            "show_older", "show_newest", "remaining_add", "remaining_remove", "output_get", "topic_open",
+            "alert_seen"}))
 
     def test_hostile_peer_strings_stay_bounded(self):
         h = Harness(self, max_peers=4)

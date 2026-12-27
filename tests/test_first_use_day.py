@@ -249,13 +249,13 @@ class DayCase(unittest.TestCase):
         self.assertFalse(any("kapak mavi" in asked for asked in self.brain.asked))
 
     def nitro_may_not(self, key, card, started):
-        """Every local-only hand of a remote window is refused, and nothing starts."""
+        """Every local-only hand of a remote window is refused, "Gördüm" without an open alert too, and nothing starts."""
         item = self.view().remaining_ids[0]
         for name, fields in (("card_tap", {"card_id": card, "choice": "approve"}), ("remaining_start", {"item_id": item}),
                              ("pair_code", {}), ("alert_seen", {"alert_id": ALERT})):
             with self.subTest(name):
                 _status, body = self.far(key, name, **fields)
-                self.assertEqual("local_only", json.loads(body).get("refused"))
+                self.assertEqual("unknown_alert" if name == "alert_seen" else "local_only", json.loads(body).get("refused"))
         self.assertEqual(started, len(self.work.calls))
         self.assertIn(card, self.view().open_cards)
 
@@ -400,7 +400,7 @@ class DayTests(DayCase):
         self.job_and_other_topic()
         key = self.pair()
         self.nitro_talks(key)
-        self.assertEqual("local_only", json.loads(self.far(key, "alert_seen", alert_id=ALERT)[1]).get("refused"))
+        self.assertEqual("unknown_alert", json.loads(self.far(key, "alert_seen", alert_id=ALERT)[1]).get("refused"))
         self.alert_closed()
         self.evening("günaydın", "aylık gider nasıl", "nereye gidelim")
         self.next_morning({"Genel", "Tatil"}, "Tatil")

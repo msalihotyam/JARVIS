@@ -1048,12 +1048,12 @@ class LadderTests(S.HostCase):
         self.assertEqual(200, status)
         self.assertEqual("seen", self.state(run))
 
-    def test_neg_the_nitro_sees_the_alert_and_may_not_close_it(self):
+    def test_neg_the_nitro_sees_the_alert_and_may_not_close_another(self):
         run = self.host()
         self.assertEqual(S.ID, run.remote_view().alert["id"])
         _status, body = run.ask(S.req("POST", "/command", wire.encode_command(
-            port.Command("alert_seen", alert_id=S.ID)), run.key))
-        self.assertIn(b"local_only", body)
+            port.Command("alert_seen", alert_id="data_loss_risk:disk2")), run.key))
+        self.assertIn(b"unknown_alert", body)
         self.assertNotEqual("seen", self.state(run))
 
 
