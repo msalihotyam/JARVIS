@@ -97,7 +97,6 @@ def finish_run(
     notify: Callable[[str, str, str | None, int | None], object],
     answer: Answer | None = None,
     halt: Callable[[float], object] | None = None,
-    home: str = "",
 ) -> Finished | Refusal:
     """Take one run as far towards its end as it may go; never raises.
 
@@ -115,9 +114,7 @@ def finish_run(
     asked while an earlier delivery is open; that call only looks the delivery up.
     ``deliver`` returns a Refusal, or the DeliverRefused of work_deliver as it is, only
     when nothing was delivered; ``delivered`` looks up an earlier delivery and starts
-    none. Both get the run id, the commit and the resolved folder. ``home`` names the
-    folder of the deliveries and is kept with the claim; ``delivered`` may answer
-    ``ABSENT``, which counts only for a claim of the same ``home``. ``notify`` gets the
+    none. Both get the run id, the commit and the resolved folder. ``notify`` gets the
     point, the key, the step and the number the
     notice must take in the ledger (None: the next free one); it raises when that number
     is taken, drops a repeated key and returns True only when it stored the notice.
@@ -129,7 +126,7 @@ def finish_run(
     When a notice was lost before a Refusal, it is a LostRefusal with the count.
     """
     return _ended(_Call(core, run_id, brief, repo, scratch, boot_id, clock, approval,
-                        deliver, delivered, notify, answer, halt, home))
+                        deliver, delivered, notify, answer, halt))
 
 
 def _ended(call: _Call) -> Finished | Refusal:
@@ -155,7 +152,9 @@ class _Call:
     notify: Callable[[str, str, str | None, int | None], object]
     answer: Answer | None
     halt: Callable[[float], object] | None = None
-    home: str = ""  # names the folder of the deliveries; a claim keeps it
+    # Names the folder of the deliveries and is kept with the claim. ``delivered`` may answer
+    # ABSENT, which counts only for a claim of the same ``home``; finish_run gives none.
+    home: str = ""
     root: str = ""  # the resolved repo; everything after the identity check uses only this
     version: int = 0  # the seq of the last event of the run that this call has read or written
     lost: int = 0  # the notices that failed

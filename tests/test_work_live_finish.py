@@ -1144,6 +1144,103 @@ class LockTests(LiveCase):
         look.assert_not_called()
         self.assertEqual(["claimed"], self.marks())
 
+    def locks(self):
+        """Note every lock file that is opened."""
+        return mock.patch.object(
+            work_live_finish.n6_lease, "_locked", wraps=work_live_finish.n6_lease._locked)
+
+    def test_neg_an_open_claim_writes_no_lock_file_into_a_wrong_folder(self):
+        self.live(to=RunState.INTEGRATING)
+        DeliveryTests.die_before_delivery(self)
+        other, first = self.scratch / "other", self.scratch / "first"
+        other.mkdir()
+        for name, folder in (("another folder", other), ("in the project", self.repo),
+                             ("the project", self.repo.parent)):
+            with self.subTest(name), self.locks() as locked:
+                self.refused("delivery_unknown", self.go(deliveries=folder), RunState.INTEGRATING)
+                locked.assert_not_called()
+        with self.subTest("replaced"), self.locks() as locked:
+            self.out.rename(first)
+            self.out.mkdir()
+            self.refused("delivery_unknown", self.go(), RunState.INTEGRATING)
+            locked.assert_not_called()
+        self.assertEqual(["claimed"], self.marks())
+
+    def test_neg_a_project_folder_is_refused_before_the_lock_even_when_the_claim_names_it(self):
+        self.live(to=RunState.INTEGRATING)
+        DeliveryTests.die_before_delivery(self)
+        refused = work_deliver.DeliverRefused("inside_repo", "in the project")
+        with mock.patch.object(work_deliver, "_outside", side_effect=[None, refused, refused]), \
+                self.locks() as locked:  # the first question is about the scratch
+            self.refused("delivery_unknown", self.go(), RunState.INTEGRATING)
+        locked.assert_not_called()
+
+    def test_neg_a_passing_error_before_the_lock_gives_no_claim_back(self):
+        self.live(to=RunState.INTEGRATING)
+        DeliveryTests.die_before_delivery(self)
+        # The scratch is fine, the first look at the place fails, the next one finds it empty.
+        with mock.patch.object(work_deliver, "_outside", side_effect=[None, PermissionError, None]):
+            self.refused("delivery_unknown", self.go(), RunState.INTEGRATING)
+        self.assertEqual(["claimed"], self.marks())
+
+    def test_deliveries_folder_that_moved_with_the_delivery_in_it_is_still_done(self):
+        self.live(to=RunState.INTEGRATING)
+        DeliveryTests.die_after_delivery(self)
+        moved = self.scratch / "moved"
+        self.out.rename(moved)
+        with self.locks() as locked:
+            self.assertIs(Finished, type(self.go(deliveries=moved)))
+        locked.assert_not_called()
+        self.assertIs(RunState.DONE, self.state())
+        self.assertEqual([self.dest.name], [each.name for each in moved.iterdir()])
+
+    def test_neg_a_place_that_the_other_caller_has_just_filled_is_busy(self):
+        check = work_live_finish._Live._check_again
+
+        def filled(live, *args):
+            self.dest.mkdir()
+            return check(live, *args)
+
+        for name in ("before the checks", "during the checks"):
+            with self.subTest(name):
+                self.setUp()
+                self.live(to=RunState.INTEGRATING)
+                if name == "before the checks":
+                    self.dest.mkdir()
+                with work_live_finish.n6_lease._locked(self.out / f".teslim-{RUN}"), \
+                        mock.patch.object(work_live_finish._Live, "_check_again", filled):
+                    self.assertEqual("busy", getattr(self.go(), "code", "done"))
+                self.assertEqual([], self.marks())
+
+    def test_neg_another_refusal_keeps_its_reason_while_the_lock_is_held(self):
+        self.live(to=RunState.INTEGRATING)
+        failed = work_live_finish.Refusal("check_failed", "example 1 did not pass again")
+        with work_live_finish.n6_lease._locked(self.out / f".teslim-{RUN}"), \
+                mock.patch.object(work_live_finish._Live, "_check_again", return_value=failed):
+            got = self.go()
+        self.assertEqual("not_delivered", getattr(got, "code", "done"))
+        self.assertEqual(failed.detail, got.detail)
+        self.assertEqual([], self.marks())
+
+    def test_taken_place_is_refused_when_nobody_holds_the_lock(self):
+        self.live(to=RunState.INTEGRATING)
+        self.dest.mkdir()
+        lock = self.out / f".teslim-{RUN}.lock"
+        with self.subTest("no lock file"), self.locks() as locked:
+            self.assertEqual("not_delivered", getattr(self.go(), "code", "done"))
+            locked.assert_not_called()  # nothing is written beside a folder of somebody else
+        with self.subTest("the lock file of a dead process"):
+            lock.touch()
+            self.assertEqual("not_delivered", getattr(self.go(), "code", "done"))
+            self.assertEqual([self.dest], list(self.out.iterdir()))
+        with self.subTest("a lock file that is just being deleted"):
+            lock.touch()
+            with mock.patch.object(work_live_finish.n6_lease, "_locked", side_effect=PermissionError):
+                got = self.go()
+            self.assertEqual("not_delivered", getattr(got, "code", "done"))
+            self.assertIn("destination_exists", got.detail)
+        self.assertEqual([], self.marks())
+
     def test_deliveries_folder_that_is_replaced_before_the_claim_is_refused(self):
         self.live(to=RunState.INTEGRATING)
         real, first = work_deliver.prepare, self.scratch / "first"

@@ -226,6 +226,25 @@ class _Live:
                 with suppress(OSError):
                     os.unlink(f"{name}.lock")
 
+    def _held(self) -> bool:
+        """Whether another call holds the lock now; creates no lock file, for a holder has made it."""
+        try:
+            if not os.path.lexists(Path(self.deliveries) / f".teslim-{self.run_id}.lock"):
+                return False
+            with self._alone() as alone:
+                return not alone
+        except OSError:  # the holder is just deleting it
+            return False
+
+    def _elsewhere(self, claims: list[dict], root: str) -> bool:
+        """Whether this is not the folder of the open claim, or lies in the project."""
+        claim = next(each for each in claims if each.get("delivery") == "claimed")
+        try:
+            work_deliver._outside(Path(root), self._place(root))
+        except (work_deliver.DeliverRefused, OSError):
+            return True
+        return claim.get("home") != self.home
+
     def _prepare(self, commit: str, root: str) -> Refusal | None:
         """All that is slow or can fail, before anything is claimed; no trace at the place."""
         place = self._place(root)
@@ -295,7 +314,13 @@ class _Live:
         return self.halt is not None and self.halt(seconds) is not None
 
     def _delivered(self, run_id: str, commit: str, root: str) -> Delivered | str | None:
-        """What this run delivered before its receipt was lost, or ABSENT; starts no delivery."""
+        """What this run delivered before its receipt was lost, or ABSENT; starts no delivery.
+
+        Accepted: when the program died between the rename and the receipt and a person moved the
+        finished folder away before the next call, the same result of the same commit is written once
+        more to the empty place. Only the page and the result folder are proved: a file that somebody
+        took out of the export after the rename still ends in DONE.
+        """
         place = self._place(root)
         done = work_deliver.Delivered(place, place / work_deliver.PAGE, commit)
         try:
@@ -322,15 +347,24 @@ class _LiveCall(_Call):
 
     def _deliver(self, run: WorkRun, commit: str) -> Finished | Refusal:
         live = self.live
-        claimed, returned = _claims(_latest_first(self.core.memory.work_events(self.run_id)))
+        payloads = _latest_first(self.core.memory.work_events(self.run_id))
+        claimed, returned = _claims(payloads)
         try:
             if claimed == returned:  # an open claim is only looked up, under the lock
                 refused = live._prepare(commit, self.root)
                 if refused is not None:
+                    if refused.code == _TAKEN.code and live._held():  # it is that caller's delivery
+                        return _BUSY
                     return Refusal("not_delivered", refused.detail)
+            elif live._elsewhere(payloads, self.root):
+                # A lock file here would keep nobody out, so none is written. Without the lock the
+                # claim is never given back, so this call names no folder, and no new claim is made:
+                # any later event makes it refuse.
+                self.home = ""
+                return _Call._deliver(self, run, commit)
             with live._alone() as alone:
                 if not alone:
-                    return Refusal("busy", "another caller is delivering this result")
+                    return _BUSY
                 # The ledger is read again in there: this says which state the run went to.
                 return self._moved(run) or _Call._deliver(self, run, commit)
         finally:
@@ -360,6 +394,7 @@ def _names(page: Path, run_id: str, commit: str) -> bool:
 
 
 _TAKEN = Refusal("destination_exists", "destination_exists: this run did not write that folder")
+_BUSY = Refusal("busy", "another caller is delivering this result")
 _STOPPED = Refusal("stopped", "the caller stopped the finish step before the delivery")
 
 

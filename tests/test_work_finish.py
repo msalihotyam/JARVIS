@@ -6,6 +6,7 @@ faked except in RealResultTests; the approval check there and here is Core's own
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
+import inspect
 import json
 import os
 from pathlib import Path
@@ -163,6 +164,10 @@ class FinishCase(unittest.TestCase):
                  "clock": lambda: self.now, "approval": self.approval, "deliver": self.deliver,
                  "delivered": lambda run_id, commit, root: self.sent.get((run_id, commit)),
                  "notify": self.notify}
+        if changes.get("home"):  # only the live finish names its folder, and it builds the call itself
+            return work_finish._ended(
+                work_finish._Call(self.core, run_id, **{**given, "answer": None, **changes}))
+        changes.pop("home", None)
         return finish_run(self.core, run_id, **{**given, **changes})
 
     def answer(self, **changes):
@@ -900,6 +905,11 @@ class DeliveryTests(FinishCase):
         self.outcome = OSError("gone")
         self.assert_refused("delivery_unknown", self.finish(**given), RunState.INTEGRATING)
         self.outcome = None
+
+    def test_public_form_takes_no_folder_of_the_deliveries(self):
+        self.assertEqual(
+            ["core", "run_id", "brief", "repo", "scratch", "boot_id", "clock", "approval", "deliver",
+             "delivered", "notify", "answer", "halt"], list(inspect.signature(finish_run).parameters))
 
     def test_absent_delivery_gives_the_claim_back_and_the_next_call_delivers(self):
         for restarted in (False, True):
