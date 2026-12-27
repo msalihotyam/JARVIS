@@ -8048,10 +8048,10 @@ class Conveyor:
             "breaker": "open" if self.breaker else "closed",
             "band": self.band + [API_ONLY_PAUSE] * self.api_only_pause(),  # APIPAUSE1: no new status key
             # ATTN1: over ATTENTION_CAP the list keeps loud first, newest first; items itself (backstop) is whole
-            # N6CLEANFACTS1: the waiting count stays too, a long list is when it matters
+            # N6CLEANFACTS1: the waiting count goes before all of them, a long list is when it matters
             "attention": [{"id": i, "reason": why, "since": iso(since)} for i, why, since in (
                 items if len(items) <= ATTENTION_CAP else
-                sorted(items, key=lambda x: (x[0] in self.quiet and x[0] != WAITING_ID,
+                sorted(items, key=lambda x: (x[0] != WAITING_ID, x[0] in self.quiet,
                                              -x[2] if isinstance(x[2], (int, float)) else 0))
                 [:ATTENTION_CAP])],
             "attention_more": max(0, len(items) - ATTENTION_CAP),
@@ -11802,12 +11802,18 @@ class Conveyor:
     def waiting_worktrees(self, lanes):
         """N6CLEANFACTS1: one attention item, how many finished worktrees wait after a refusal and since
         when the oldest does (the day its sessions were removed); None when none waits. Its time is the
-        start of the local day, so an ack hides it until the next one."""
+        start of the local day, so an ack hides it until the next one. A lane whose folder is gone and
+        whose branch stayed is refused at the same step, but no worktree waits there."""
         n, oldest = 0, None
         for ln in lanes.values():
             c = ln.get("cleanup")
             if not isinstance(c, dict) or c.get("step") != "worktree" or not c.get("retry_ts"):
                 continue
+            try:
+                if self.folder_gone(ln):
+                    continue
+            except (OSError, TypeError, ValueError):  # a value that is no path: no answer is not "gone"
+                pass
             n += 1
             try:
                 at = time.mktime(time.strptime(c.get("at", ""), "%Y-%m-%dT%H:%M:%S"))
@@ -11968,6 +11974,25 @@ class Conveyor:
             return None
         return {2: True, 0: False}.get(rc)
 
+    def folder_gone(self, ln):
+        """No worktree folder is left to remove (or the lane never had one). A dangling link is still
+        there, and so is a folder that gives no answer; both only once remove_worktree wrote down the
+        branch, before that its own answer ends the cleanup."""
+        wt = self.worktree_of({"cwd": ln.get("worktree")})
+        if wt is None:
+            return True
+        if os.path.exists(wt):
+            return False
+        if not ln["cleanup"].get("branch"):
+            return True
+        try:
+            os.lstat(wt)
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):  # ValueError: a path no system call takes
+            pass  # no answer is not "gone"
+        return False
+
     def remove_or_cede(self, name, ln, facts, proof):
         """R21: remove_worktree's answer, by the conveyor or on N6's decision (`facts`: cleanup_facts).
         N6 decides whether, remove_worktree's own guards stay and still say how. Not removed is always a
@@ -11975,16 +12000,7 @@ class Conveyor:
         A worktree that is gone is no question for N6, which only judges a folder: what is left is the
         branch remove_worktree wrote down when it started, and its guards decide on that alone."""
         c, wt, why = ln["cleanup"], self.worktree_of({"cwd": ln.get("worktree")}), []
-        gone = wt is None or not os.path.exists(wt)
-        if gone and wt is not None and c.get("branch"):
-            try:
-                os.lstat(wt)
-                gone = False  # a dangling link is still there
-            except FileNotFoundError:
-                pass
-            except (OSError, ValueError):  # ValueError: a path no system call takes
-                gone = False  # no answer is not "gone"
-        if gone:
+        if self.folder_gone(ln):
             return self.remove_worktree(name, ln, proof)  # no folder to remove, nobody to ask
 
         def act(*_):

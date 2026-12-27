@@ -18713,6 +18713,11 @@ class TestAttentionSettle(Base):
         return {"cleanup": {"step": step, "reason": reason, "ts": self.t, "retry_ts": self.t + 3600,
                             "in_main": False}}
 
+    def waiting_lane(self):
+        wt = self.root / ".claude" / "worktrees" / "W"
+        wt.mkdir(parents=True)
+        return {**self.cleanup_lane("dirty", step="worktree"), "worktree": str(wt)}
+
     def test_neg_loud_item_never_expires_by_time(self):
         t0 = self.t
         lanes = {"A": {"finished_ts": t0, "status": "FAIL"},
@@ -18752,7 +18757,7 @@ class TestAttentionSettle(Base):
         self.c.pager_flag("dry", t0)
         lanes = {"Q": {"finished_ts": t0, "status": "PASS", "findings": "F1"},
                  "R": {"finished_ts": t0, "status": "PASS", "auto_refused": conveyor.CHAIN_KEY1},
-                 "W": {**self.cleanup_lane("dirty", step="worktree"),
+                 "W": {**self.waiting_lane(),
                        "preserved": {"reason": "kept", "ts": t0}}}
         self.t = t0 + conveyor.QUIET_EXPIRE_S - 1
         self.assertEqual(self.ids(lanes), ["Q", "R", "cleanup:W", "preserved:W", conveyor.WAITING_ID, conveyor.DRY_ID])
@@ -18763,7 +18768,7 @@ class TestAttentionSettle(Base):
         n = conveyor.DISCARD_GROUP_NAMES + 5
         lanes = {f"L{i:02}": self.cleanup_lane(self.DISCARD) for i in range(n)}
         lanes["U"] = self.cleanup_lane(self.DISCARD.replace("discard", "uncommitted changes; discard"))
-        lanes["W"] = self.cleanup_lane("dirty", step="worktree")
+        lanes["W"] = self.waiting_lane()
         got = self.c.attention(lanes)
         self.assertEqual([i for i, _, _ in got], ["cleanup:U", "cleanup:W", conveyor.WAITING_ID, conveyor.DISCARD_GROUP_ID])
         why = got[-1][1]

@@ -1137,7 +1137,8 @@ class WireCleanTests(Wire, tc.Base):
         self.assertIsNone(self.c.waiting_worktrees(none))
 
         def since(*rows):
-            _id, text, day = self.c.waiting_worktrees({**none, **{f"w{i}": {"cleanup": r} for i, r in enumerate(rows)}})
+            _id, text, day = self.c.waiting_worktrees({**none, **{
+                f"w{i}": {"cleanup": r, "worktree": str(self.wt)} for i, r in enumerate(rows)}})
             self.assertEqual(conveyor.iso(day), conveyor.iso(self.t)[:10] + "T00:00:00")
             self.assertIn(f"refusal: {len(rows)}, oldest since ", text)
             return text.rpartition("since ")[2]
@@ -1147,8 +1148,73 @@ class WireCleanTests(Wire, tc.Base):
             with self.subTest(ts=ts):
                 self.assertEqual(since({**row, "at": None, "ts": ts}), "an unknown date")
 
+    def refused(self, worktree, **c):
+        return {"cleanup": {"step": "worktree", "retry_ts": self.t + 9, "at": conveyor.iso(self.t), **c},
+                "worktree": worktree}
+
+    def counted(self, *lanes):
+        """The number in the waiting line, 0 when there is no line."""
+        item = self.c.waiting_worktrees({f"w{i}": ln for i, ln in enumerate(lanes)})
+        return int(item[1].partition("refusal: ")[2].partition(",")[0]) if item else 0
+
+    def not_waiting(self, on):
+        """remove_worktree took the folder and then stopped at the branch: that is no waiting worktree."""
+        self.fails_on_the_branch(on)
+        cleanup = self.lanes()["A"]["cleanup"]
+        self.assertEqual((cleanup["step"], bool(cleanup["retry_ts"])), ("worktree", True))
+        self.assertEqual(self.waiting(), [])
+        self.assertIn("cleanup:A", [i["id"] for i in self.status()["attention"]])  # its own item stays
+        self.later()
+        self.assertEqual(self.g("branch", "--list", "lane-a"), "")
+
+    def test_neg_a_removed_folder_whose_branch_gives_no_tip_is_not_waiting(self):
+        self.not_waiting(["git", "rev-parse", "--verify", "--quiet", "refs/heads/lane-a"])
+
+    def test_neg_a_removed_folder_whose_branch_is_no_plain_ref_is_not_waiting(self):
+        self.not_waiting(["git", "symbolic-ref"])
+
+    def test_neg_a_removed_folder_whose_branch_was_not_deleted_is_not_waiting(self):
+        self.sign(*WIRED)
+        self.not_waiting(["git", "update-ref"])
+
+    def test_only_the_folders_that_are_there_are_counted(self):
+        old = conveyor.iso(self.t - 5 * 86400)
+        gone = self.refused(str(self.wt.parent / "gone"), branch="lane-b", at=old)
+        self.assertEqual(self.counted(gone, self.refused(str(self.wt)), self.refused(None), self.refused("")), 1)
+        self.assertNotIn(old[:10], self.c.waiting_worktrees({"g": gone, "w": self.refused(str(self.wt))})[1])
+        self.assertEqual(self.counted(gone, self.refused(str(self.root))), 0)  # no lane worktree at all
+
+    @unittest.skipUnless(sys.platform == "win32", "a junction is a Windows link")
+    def test_a_dangling_link_counts_as_a_waiting_folder(self):
+        self.dangle()
+        self.assertEqual(self.counted(self.refused(str(self.wt), branch="lane-a")), 1)
+
+    def test_a_folder_that_is_not_surely_gone_is_counted(self):
+        ln = self.refused(str(self.wt.parent / "gone"), branch="lane-a")
+        for error, n in ((PermissionError, 1), (NotADirectoryError, 1), (OSError, 1), (ValueError, 1),
+                         (FileNotFoundError, 0)):
+            with self.subTest(error=error.__name__), mock.patch.object(conveyor.os, "lstat", side_effect=error("x")):
+                self.assertEqual(self.counted(ln), n)
+
+    def test_neg_a_worktree_value_that_is_no_path_ends_no_pass(self):
+        for bad in (7, True, ["x"], {"a": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.counted(self.refused(bad)), 1)  # no answer is not "gone"
+
+    def test_neg_newer_loud_items_never_push_the_waiting_line_out(self):
+        lanes = {"A": self.refused(str(self.wt))}
+        for quiet in (0, 5):  # the quiet ones still go first
+            loud = [(f"l{i}", "x", self.t + i) for i in range(conveyor.ATTENTION_CAP + 20)]
+            items = [*((f"q{i}", "x", self.t + 999) for i in range(quiet)), *loud, self.c.waiting_worktrees(lanes)]
+            self.c.quiet = {f"q{i}" for i in range(quiet)} | {conveyor.WAITING_ID}
+            with self.subTest(quiet=quiet), mock.patch.object(self.c, "attention", return_value=items):
+                self.c.pass_once()
+                got = [i["id"] for i in self.status()["attention"]]
+                newest = [i[0] for i in loud[::-1]][:conveyor.ATTENTION_CAP - 1]
+                self.assertEqual(got, [conveyor.WAITING_ID, *newest])
+
     def test_a_long_attention_list_keeps_the_waiting_line(self):
-        lanes = {"A": {"cleanup": {"step": "worktree", "retry_ts": self.t, "at": conveyor.iso(self.t)}}}
+        lanes = {"A": self.refused(str(self.wt))}
         quiet = [(f"q{i}", "x", self.t) for i in range(conveyor.ATTENTION_CAP + 1)]
         self.c.quiet = {i[0] for i in quiet} | {conveyor.WAITING_ID}
         with mock.patch.object(self.c, "attention", return_value=[*quiet, self.c.waiting_worktrees(lanes)]):
@@ -1199,7 +1265,7 @@ class WireCleanTests(Wire, tc.Base):
 
         def cmd(args, **kw):
             plain = ["git", *args[len(conveyor.GIT_PIN):]] if args[:len(conveyor.GIT_PIN)] == conveyor.GIT_PIN else args
-            if left and plain[:len(on)] == on:
+            if left and plain[:len(on)] == on and not self.wt.exists():  # the branch step comes after the folder
                 left.pop()
                 return 128, "injected"
             return real(args, **kw)
@@ -1208,7 +1274,10 @@ class WireCleanTests(Wire, tc.Base):
 
     def branch_only(self):
         """The first attempt removes the folder and then fails on the branch: what the lane keeps."""
-        left = self.fail_once(["git", "symbolic-ref"])
+        self.fails_on_the_branch(["git", "symbolic-ref"])
+
+    def fails_on_the_branch(self, on):
+        left = self.fail_once(on)
         self.run_cleanup()
         if left:  # N6 lets a lane that ended just now wait
             self.later()
