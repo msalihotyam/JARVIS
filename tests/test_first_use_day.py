@@ -22,7 +22,7 @@ from tests.test_face_service_host import (START_NOW, IntakeLaunch, WorkLaunch, k
 from tests.test_first_use_tgmed import CHAT, Reply
 from tests.test_ac8_acceptance import REAL_CLIENT, Wire
 from tests.test_job_sources import deny_list
-from tests.test_studio_xlsx import editable_bytes
+from tests.test_studio_xlsx import editable_bytes, sheet_part
 from tests.test_talk_tg_in import text as phone_text
 from tests.test_talk_tg_wire import Reader, no_socket
 
@@ -31,6 +31,7 @@ EVENING, MORNING = START_NOW + 37_800, START_NOW + 86_400  # 21:30 the same day;
 BOOK = "butce.xlsx"
 BOOK_BYTES = editable_bytes()
 COPY = "butce-duzenli.xlsx"
+COPY_BYTES = editable_bytes(sheet=sheet_part('<row r="1"><c r="A1"><v>2</v></c></row>'))  # not the file he gave
 CHART = json.dumps({"type": "bar", "title": "Gider", "labels": ["Ocak", "Şubat"],
                     "series": [{"name": "TL", "values": [120, 90]}]}, ensure_ascii=False)
 TABLE = "Aylık gider:\n\n| Ay | TL |\n|---|---|\n| Ocak | 120 |\n| Şubat | 90 |\n\n```chart\n" + CHART + "\n```\n\nŞubat daha az."
@@ -67,7 +68,7 @@ class DayBrain:
         if "gider" in words:
             answer = TABLE
         elif "düzenle" in words:
-            (self.out / COPY).write_bytes(BOOK_BYTES)
+            (self.out / COPY).write_bytes(COPY_BYTES)
             outputs, answer = (COPY,), "Kopyayı düzenledim."
         return brain_port.Reply(answer, False, brain_port.Counters(0, 0.0, 0, 0), outputs=outputs)
 
@@ -142,12 +143,23 @@ class DayCase(unittest.TestCase):
     def topic(self, title):
         return next(t for t in self.view().topics["topics"] if t["title"] == title)
 
+    def turn_topic(self, words):
+        """The topic the service keeps for the turn he wrote with these words."""
+        entry = [r.entry_id for r in self.view().rows if r.text == words][-1]
+        return self.run.host._service._inner._focus.topic_of(entry)
+
+    def corrections(self):
+        """The corrections that are stored for a run, read back from its file."""
+        return [json.loads(line)["text"] for path in self.root.rglob("inbox-*.jsonl")
+                for line in path.read_text(encoding="utf-8").splitlines()]
+
     # -- the journeys; each test starts its own service, the last test walks them all in one
 
     def morning(self):
         self.wait(lambda: self.view().topics["topics"])
         self.assertEqual([("Genel", True)], [(t["title"], t["current"]) for t in self.view().topics["topics"]])
         self.say("günaydın", "cevap günaydın")
+        self.assertEqual("Genel", self.turn_topic("günaydın"))
         self.assertEqual(1, sum("günaydın" in asked for asked in self.brain.asked))
 
     def table_and_chart(self):
@@ -168,7 +180,9 @@ class DayCase(unittest.TestCase):
         self.say("bunu düzenle, kopyasını ver", "Kopyayı düzenledim.")
         rows = {r.text: [c.name for c in r.chips] for r in self.view().rows}
         self.assertEqual(([BOOK], [COPY]), (rows["bunu düzenle, kopyasını ver"], rows["Kopyayı düzenledim."]))
-        self.wait(lambda: any(BOOK_BYTES in sent for sent in self.phone.documents), "the copy is not on the phone")
+        name = f'filename="{COPY}"'.encode()
+        self.wait(lambda: any(name in sent and COPY_BYTES in sent for sent in self.phone.documents),
+                  "the copy is not on the phone")
 
     def new_topic(self, title):
         self.here("send_text", text="yeni konu")
@@ -196,12 +210,14 @@ class DayCase(unittest.TestCase):
         card = self.card_waits()
         self.new_topic("Tatil")
         self.say("nereye gidelim", "cevap nereye gidelim")
+        self.assertEqual("Tatil", self.turn_topic("nereye gidelim"))
         self.assertEqual((frozenset({card}), []), (frozenset(self.view().open_cards), self.running()))
         self.here("card_tap", card_id=card, choice="approve")
         self.wait(lambda: self.running() == [WORK])
         self.assertEqual("Tatil", self.topic_now())
         self.here("send_text", text="düzelt: kapak mavi olsun")
         self.wait(lambda: "Düzeltme işin kutusuna yazıldı; iş bir sonraki görevinde okur." in self.texts())
+        self.assertEqual(["kapak mavi olsun"], self.corrections())
         self.assertFalse(any("kapak mavi" in asked for asked in self.brain.asked))
 
     def nitro_may_not(self, key, card, started):
@@ -274,7 +290,7 @@ class DayTests(DayCase):
         self.say("günaydın", "cevap günaydın")
         status, body = self.run.ask(req("GET", "/view?since=0", key="A" * 43), TAIL)
         self.assertEqual(401, status)
-        self.assertNotIn("günaydın", str(body))
+        self.assertEqual(b"", body)
 
     def test_no_job_starts_while_the_plan_card_waits(self):
         self.start_service()
