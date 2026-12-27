@@ -4,8 +4,9 @@
 raises, and ``reason`` names the first check that failed. The packet is never parsed: it is built again
 from the inputs folder and compared byte for byte, and the decision is taken from the rows behind it.
 The packet carries a hash over all of those rows, so no value read here is outside what is signed.
-An answer "on" is kept in this process and given again only while every byte it was made from is the same:
-each question reads and hashes all of those files again, and any doubt or difference means a new judgement.
+An answer "on" is kept in this process under the hashes of the very bytes the judge read, and given again only
+while every file still has those bytes: each question reads and hashes all of them again, and any doubt or
+difference means a new judgement.
 M6 needs its three KPI rows and also the score of the scenario runner (attempts, receipt, root cause
 and blocked by review are checked there), every line passing: the three words, the three EVIDENCE lines
 of what the runs did, the two KPIs and OVERALL. A score file from before the EVIDENCE lines is refused.
@@ -46,6 +47,7 @@ than Salih and the orchestrator can write to the folder that holds them.
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
 import stat
@@ -55,6 +57,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import FunctionType
+from typing import cast
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -130,7 +134,40 @@ def _plain_bytes(path: Path, tag: str, cap: int) -> bytes:
     return raw
 
 
-def _read_inputs(folder: Path) -> dict[str, bytes]:
+def _read_record(path: Path, tag: str, seen: dict[str, str]) -> dict[str, object]:
+    """n6_gate's reading of one small JSON file, over the bytes whose sha256 goes into ``seen``."""
+    try:
+        raw = _plain_bytes(path, tag, n6_gate.CAP)
+    except _Refused:
+        return _read_obj(path, tag)  # its own reason; a hard link passes here, not in ``seen``, so it is not kept
+    # The same function, whose open() gives the bytes read above: a second read could give other ones.
+    read = FunctionType(_read_obj.__code__, {**vars(n6_gate), "open": lambda *_: io.BytesIO(raw)})
+    rec = read(path, tag)
+    seen[tag] = hashlib.sha256(raw).hexdigest()
+    return rec
+
+
+@dataclass(frozen=True)
+class _Text:
+    """The one thing load_deny asks of a path, over bytes that are already read."""
+    raw: bytes
+
+    def read_text(self, encoding: str) -> str:
+        return self.raw.decode(encoding)
+
+
+def _read_deny(seen: dict[str, str]) -> dora_screen.Deny:
+    """The deny list, over the bytes whose sha256 goes into ``seen``."""
+    with open(dora_screen.DENY_PATH, "rb") as f:
+        raw = f.read(SOURCE_CAP + 1)
+    if len(raw) > SOURCE_CAP:
+        raise _Refused("deny_list_oversize")
+    deny = dora_screen.load_deny(cast(Path, _Text(raw)))
+    seen["deny_list"] = hashlib.sha256(raw).hexdigest()
+    return deny
+
+
+def _read_inputs(folder: Path, seen: dict[str, str]) -> dict[str, bytes]:
     """Every input file as inputs.json names it, and nothing else in the folder."""
     try:
         st = n6_gate._lstat(folder)
@@ -141,7 +178,7 @@ def _read_inputs(folder: Path) -> dict[str, bytes]:
     if not stat.S_ISDIR(st.st_mode):
         raise _Refused("inputs_not_a_folder")
     _plain_bytes(folder / pack.INPUTS_INDEX, pack.INPUTS_INDEX, n6_gate.CAP)  # _read_obj accepts a hard link
-    index = _read_obj(folder / pack.INPUTS_INDEX, pack.INPUTS_INDEX)
+    index = _read_record(folder / pack.INPUTS_INDEX, pack.INPUTS_INDEX, seen)
     if set(index) | {pack.SCORE_NAME, pack.DRILL_NAME} not in INPUT_SETS:
         raise _Refused("inputs_index_names")
     if pack.SCORE_NAME not in index:  # the pack builds without a score; Phase 3 does not open without one
@@ -151,7 +188,8 @@ def _read_inputs(folder: Path) -> dict[str, bytes]:
     files = {}
     for name, sha in index.items():
         files[name] = _plain_bytes(folder / name, name, pack.INPUT_CAPS[name])
-        if hashlib.sha256(files[name]).hexdigest() != sha:
+        seen[name] = hashlib.sha256(files[name]).hexdigest()
+        if seen[name] != sha:
             raise _Refused(f"{name}_hash")
     if hashlib.sha256(files[pack.e8.SET_NAME]).hexdigest() != SET_PINNED_SHA:
         raise _Refused("set_not_pinned")
@@ -161,17 +199,23 @@ def _read_inputs(folder: Path) -> dict[str, bytes]:
     return files
 
 
-def _rebuild(files: dict[str, bytes]) -> tuple[str, pack.Facts]:
+def _rebuild(files: dict[str, bytes], deny: dora_screen.Deny | None = None) -> tuple[str, pack.Facts]:
     """The packet and its rows, built from the checked bytes and not from the folder again. The folder is a temp one,
-    so the checkout that the drill record must name goes in apart from it."""
+    so the checkout that the drill record must name goes in apart from it. The judge always gives its deny list."""
+    if deny is None:
+        deny = _read_deny({})
+    # The pack opens the deny list itself, twice, and takes none from its caller. The same function runs here over
+    # names of its own, where both reads give the list that was hashed; the pack module itself is not changed.
+    build = FunctionType(pack.build_with_facts.__code__, {
+        **vars(pack), "load_deny": lambda: deny, "screen": lambda text, given=deny: dora_screen.screen(text, given),
+    }, argdefs=pack.build_with_facts.__defaults__)
     with tempfile.TemporaryDirectory(prefix="n6-phase3-") as tmp:
         root = Path(tmp).resolve()
         for name, data in files.items():
             (root / name).write_bytes(data)
         try:
-            return pack.build_with_facts(root / pack.e8.SET_NAME, root / pack.KPI_NAME, root / pack.BASE_NAME,
-                                         root, root / pack.M6_NAME, root / pack.SCORE_NAME,
-                                         root / pack.DRILL_NAME, checkout=ROOT)
+            return build(root / pack.e8.SET_NAME, root / pack.KPI_NAME, root / pack.BASE_NAME, root,
+                         root / pack.M6_NAME, root / pack.SCORE_NAME, root / pack.DRILL_NAME, checkout=ROOT)
         except pack.KpiNotProven:
             raise _Refused("kpi_not_proven") from None
         except pack.PackError:
@@ -213,7 +257,7 @@ def _check_rows(facts: pack.Facts) -> None:
         raise _Refused("drill_record")
 
 
-def _check_own_jobs(text: str, facts: pack.Facts) -> None:
+def _check_own_jobs(text: str, facts: pack.Facts, deny: dora_screen.Deny) -> None:
     """The section on the jobs that N6 ran itself holds the counts of the rows, counted here again, and leaves no
     slice out. A slice without an n6 row does not close the gate; a packet that does not name it does."""
     ids = {event.slice_id for event in facts.limited}
@@ -225,7 +269,7 @@ def _check_own_jobs(text: str, facts: pack.Facts) -> None:
               "since": len(since), "row": len(rows), "passed": sum(row.passed for row in rows),
               "failed": sum(not row.passed for row in rows), "later": sum(pack.false_pass(row) for row in rows),
               "security": sum(row.security_incidents > 0 for row in rows), "none": len(ids) - len(rows)}
-    lines, deny = text.split("\n"), pack.load_deny()
+    lines = text.split("\n")
     if lines.count(pack.OWN_TITLE) != 1 or [line for line in lines if line.startswith("OWN JOBS: ")] != [
             pack.own_numbers(counts)]:
         raise _Refused("own_jobs_numbers")
@@ -235,9 +279,8 @@ def _check_own_jobs(text: str, facts: pack.Facts) -> None:
             raise _Refused("own_jobs_left_out")
 
 
-def _provider(path: Path, tag: str, digest: str) -> str:
+def _provider(rec: dict[str, object], tag: str, digest: str) -> str:
     """The provider of one valid pass verdict on this packet."""
-    rec = _read_obj(path, tag)
     if set(rec) != VERDICT_KEYS:
         raise _Refused(f"{tag}_keys")
     if rec["packet_sha256"] != digest:
@@ -253,8 +296,7 @@ def _provider(path: Path, tag: str, digest: str) -> str:
     return PROVIDERS[judge]
 
 
-def _check_signature(path: Path, digest: str) -> None:
-    rec = _read_obj(path, "signature")
+def _check_signature(rec: dict[str, object], digest: str) -> None:
     if set(rec) != SIGNATURE_KEYS:
         raise _Refused("signature_keys")
     if rec["packet_sha256"] != digest:
@@ -280,12 +322,13 @@ try:
 except _Refused:
     _LOADED = None  # nothing is kept then
 
-_State = tuple[object, ...]
+_State = tuple[tuple[str, ...], dict[str, str]]  # the paths of a question, the sha256 of each file behind them
 _kept: tuple[_State, Phase3] | None = None  # the last answer, only when it was "on"; in memory only
 
 
 def _state(packet: Path, inputs: Path, verdicts: Sequence[Path], signature: Path) -> _State | None:
-    """The paths of the question and the sha256 of every byte its answer is made from, all read again now.
+    """The paths of the question and the sha256 of every file its answer is made from, all read again now, under
+    the names that the judge gives them in ``seen``.
     None when that cannot be said for sure: such a question is judged, and its answer is not kept."""
     try:
         if not isinstance(verdicts, (list, tuple)):  # "ab" would be the two paths a and b here
@@ -293,15 +336,15 @@ def _state(packet: Path, inputs: Path, verdicts: Sequence[Path], signature: Path
         folder, (first, second) = Path(inputs), verdicts
         if _is_link(n6_gate._lstat(folder)):
             return None
-        sources = _sources()
-        if sources != _LOADED:
+        if _sources() != _LOADED:
             return None
         caps = {**pack.INPUT_CAPS, pack.INPUTS_INDEX: n6_gate.CAP}
-        records = [Path(p) for p in (first, second, signature)]
-        return (str(ROOT), str(packet), str(folder), *map(str, records), _sha(Path(packet), PACKET_CAP),
-                *((name, _sha(folder / name, caps[name])) for name in sorted(os.listdir(folder))),
-                *(_sha(path, n6_gate.CAP) for path in records),
-                _sha(dora_screen.DENY_PATH, SOURCE_CAP))  # the packet and _check_own_jobs are screened with it
+        records = {"verdict1": Path(first), "verdict2": Path(second), "signature": Path(signature)}
+        return (str(ROOT), str(packet), str(folder), *map(str, records.values())), {
+            "packet": _sha(Path(packet), PACKET_CAP),
+            **{name: _sha(folder / name, caps[name]) for name in os.listdir(folder)},
+            **{tag: _sha(path, n6_gate.CAP) for tag, path in records.items()},
+            "deny_list": _sha(dora_screen.DENY_PATH, SOURCE_CAP)}  # the packet and its own jobs are screened with it
     except Exception:  # noqa: BLE001 - the judge names the reason
         return None
 
@@ -313,29 +356,35 @@ def phase3_open(packet: Path, inputs: Path, verdicts: Sequence[Path], signature:
     if kept is not None and kept[0] == state:
         return kept[1]
     _kept = None
-    answer = _judge(packet, inputs, verdicts, signature)
-    # the same bytes before and after the judge read them, or the answer may belong to other bytes
-    if answer.on and state is not None and _state(packet, inputs, verdicts, signature) == state:
+    seen: dict[str, str] = {}
+    answer = _judge(packet, inputs, verdicts, signature, seen)
+    # Equal hashes before and after do not say what was read in between (a file can change and change back), so the
+    # bytes the judge read count; the last look keeps nothing for files that have changed since.
+    if answer.on and state is not None and seen == state[1] and _state(packet, inputs, verdicts, signature) == state:
         _kept = state, answer
     return answer
 
 
-def _judge(packet: Path, inputs: Path, verdicts: Sequence[Path], signature: Path) -> Phase3:
-    """On only for a packet its inputs rebuild, rows that meet the exit rules, two outside passes and Salih."""
+def _judge(packet: Path, inputs: Path, verdicts: Sequence[Path], signature: Path, seen: dict[str, str]) -> Phase3:
+    """On only for a packet its inputs rebuild, rows that meet the exit rules, two outside passes and Salih.
+    Puts the sha256 of the bytes it takes from each file into ``seen``."""
     try:
-        text, facts = _rebuild(_read_inputs(Path(inputs)))
+        files = _read_inputs(Path(inputs), seen)
+        deny = _read_deny(seen)
+        text, facts = _rebuild(files, deny)
         raw = _plain_bytes(Path(packet), "packet", PACKET_CAP)  # read once: the bytes checked are the bytes hashed
         if raw != _filled(text):
             raise _Refused("packet_text")
         _check_rows(facts)
-        _check_own_jobs(text, facts)
-        digest = hashlib.sha256(raw).hexdigest()
+        _check_own_jobs(text, facts, deny)
+        digest = seen["packet"] = hashlib.sha256(raw).hexdigest()
         if isinstance(verdicts, (str, bytes)) or len(verdicts) != 2:  # a str is not two paths
             raise _Refused("verdict_count")
-        first, second = (_provider(Path(p), f"verdict{i}", digest) for i, p in enumerate(verdicts, 1))
+        first, second = (_provider(_read_record(Path(p), f"verdict{i}", seen), f"verdict{i}", digest)
+                         for i, p in enumerate(verdicts, 1))
         if first == second:
             raise _Refused("same_provider")
-        _check_signature(Path(signature), digest)
+        _check_signature(_read_record(Path(signature), "signature", seen), digest)
     except _Refused as exc:
         return Phase3(False, str(exc))
     except Exception as exc:  # noqa: BLE001 - fail closed, never raise

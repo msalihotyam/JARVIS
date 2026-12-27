@@ -59,17 +59,18 @@ START = datetime(2026, 12, 23, 6, 30, tzinfo=timezone.utc)  # 09:30 in Salih's z
 SECOND = timedelta(seconds=1)
 Rows = dict[tuple[str, str], KpiRow]
 _REAL_REBUILD = gate._rebuild
-_SEEN: dict[tuple[tuple[str, bytes], ...], object] = {}
+_SEEN: dict[tuple[object, ...], object] = {}
 # The checkout every packet here is built in, and the root that the record of the live drill names.
 CHECKOUT = Path(tempfile.gettempdir()).resolve() / f"n6gate-{uuid.uuid4().hex}"
 DRILL_RECORD = json.dumps(builder.DRILL | {"root": str(CHECKOUT)}).encode("ascii")
 
 
-def _rebuild_once(files: dict[str, bytes]) -> object:
-    """The real rebuild, run once per distinct folder: most tests ask about the same one."""
-    key = tuple(sorted(files.items()))
+def _rebuild_once(files: dict[str, bytes], deny: builder.dora_screen.Deny) -> object:
+    """The real rebuild, run once per distinct folder and deny list: most tests ask about the same ones."""
+    version, shapes, words = deny
+    key = (*sorted(files.items()), version, tuple(shape.pattern for shape in shapes), tuple(words))
     if key not in _SEEN:
-        _SEEN[key] = _REAL_REBUILD(files)
+        _SEEN[key] = _REAL_REBUILD(files, deny)
     return _SEEN[key]
 
 
@@ -620,7 +621,7 @@ class RowsTest(Record):
                 self.off("kpi_not_proven")
 
     def test_neg_empty_set(self) -> None:
-        _, facts = _rebuild_once({n: d for n, d in self.files.items() if n != INDEX})
+        _, facts = _rebuild_once({n: d for n, d in self.files.items() if n != INDEX}, builder.dora_screen.load_deny())
         gate._check_rows(facts)
         with self.assertRaisesRegex(n6_gate._Refused, "^set_empty$"):
             gate._check_rows(replace(facts, slice_ids=()))
@@ -675,8 +676,8 @@ class OwnJobsTest(Record):
             self.load(blank, self.files)
             self.off("packet_text")
         with self.subTest("by the tool"):
-            _, facts = gate._rebuild(self.files)
-            with mock.patch.object(gate, "_rebuild", lambda files: (blank, facts)):
+            _, facts = gate._rebuild(self.files, builder.dora_screen.load_deny())
+            with mock.patch.object(gate, "_rebuild", lambda files, deny: (blank, facts)):
                 self.off(reason)
 
     def line(self, start: str) -> str:
@@ -1276,13 +1277,94 @@ class KeptAnswerTest(Record):
     def test_neg_a_file_that_changes_during_the_judgement_is_not_kept(self) -> None:
         real = gate._check_signature
 
-        def withdrawn(path: Path, digest: str) -> None:
-            real(path, digest)
+        def withdrawn(rec: dict[str, object], digest: str) -> None:
+            real(rec, digest)
             self.path("signature").unlink()
         with mock.patch.object(gate, "_check_signature", withdrawn):
             self.assertTrue(self.ask().on)
         self.assertIsNone(gate._kept)
         self.off("signature_missing")
+
+    def there_and_back(self, file: Path, refused: bytes) -> None:
+        """The file holds ``refused``, and its valid bytes only while the judge reads: that "on" is not kept."""
+        valid, real = file.read_bytes(), gate._judge
+
+        def judge(*args: object) -> gate.Phase3:
+            file.write_bytes(valid)
+            try:
+                return real(*args)
+            finally:
+                file.write_bytes(refused)
+        file.write_bytes(refused)
+        with mock.patch.object(gate, "_judge", judge):
+            self.assertTrue(self.ask().on)
+        self.assertIsNone(gate._kept)
+        self.assertFalse(self.ask().on)
+        file.write_bytes(valid)
+
+    def test_neg_bytes_that_were_there_only_while_the_judge_read_are_not_kept(self) -> None:
+        for name, changed in (("verdict1", {"verdict": "fail"}), ("verdict2", {"m9_false_pass": 1}),
+                              ("signature", {"verdict": "fail"}), ("signature", {"signed_by": "other"})):
+            with self.subTest(name=name, **changed):
+                self.there_and_back(self.path(name), json.dumps({**self.records[name], **changed}).encode("utf-8"))
+        for file in self.every_file():
+            with self.subTest(file=file.name):
+                old = file.read_bytes()
+                self.there_and_back(file, bytes([old[0] ^ 1]) + old[1:])
+
+    def withheld(self) -> bytes:
+        """A deny list that refuses the record, which names ZORGWORD1; the list on disk does not withhold it."""
+        self.load(*made(outside(slice_id="ZORGWORD1")))
+        self.assertIn("ZORGWORD1", self.path("packet").read_text(encoding="utf-8"))
+        return json.dumps({"version": 1, "shapes": [], "words": ["zorgword"]}).encode("ascii")
+
+    def test_neg_a_deny_list_that_was_there_only_while_the_judge_read_is_not_kept(self) -> None:
+        self.there_and_back(self.deny, self.withheld())
+
+    def test_neg_the_packet_is_built_with_the_deny_list_that_was_hashed(self) -> None:
+        refused, plain, real = self.withheld(), self.deny.read_bytes(), gate._read_deny
+        self.deny.write_bytes(refused)
+
+        def read(seen: dict[str, str]) -> object:
+            deny = real(seen)
+            self.deny.write_bytes(plain)  # a later read of the file would find the list that lets the packet pass
+            return deny
+        with mock.patch.object(gate, "_read_deny", read), mock.patch.object(gate, "_rebuild", _REAL_REBUILD):
+            self.off("packet_text")
+
+    def test_neg_a_record_with_a_second_name_while_the_judge_read_is_not_kept(self) -> None:
+        real, aside = gate._judge, self.dir / "aside"
+        for name in ("verdict1", "verdict2", "signature"):
+            def judge(*args: object, name: str = name) -> gate.Phase3:
+                os.link(self.path(name), aside)
+                try:
+                    return real(*args)
+                finally:
+                    aside.unlink()
+            with self.subTest(name=name), mock.patch.object(gate, "_judge", judge):
+                self.assertTrue(self.ask().on)
+                self.assertIsNone(gate._kept)
+
+    def test_neg_no_copy_of_a_record_or_of_the_deny_list_is_judged(self) -> None:
+        # A copy in a temp folder could be changed between its write and its read: here every such copy gets the
+        # valid bytes, while the file itself holds refused ones.
+        real = Path.write_bytes
+        files = [(self.path(tag), json.dumps({**self.records[tag], "verdict": "fail"}).encode("utf-8"))
+                 for tag in ("verdict1", "verdict2", "signature")]
+        for file, refused in [*files, (self.deny, self.withheld())]:
+            with self.subTest(file=file.name):
+                valid = file.read_bytes()
+                file.write_bytes(refused)
+                with mock.patch.object(Path, "write_bytes",
+                                       lambda path, raw: real(path, valid if raw == refused else raw)):
+                    self.assertFalse(self.ask().on)
+                self.assertIsNone(gate._kept)
+                file.write_bytes(valid)
+        self.assertTrue(self.ask().on)
+
+    def test_neg_an_oversize_deny_list_is_refused(self) -> None:
+        os.truncate(self.deny, gate.SOURCE_CAP + 1)
+        self.off("deny_list_oversize")
 
     def test_neg_only_one_answer_is_kept(self) -> None:
         self.keep()
