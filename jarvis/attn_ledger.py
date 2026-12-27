@@ -5,7 +5,8 @@ holds; nobody saw it).
 Append-only: nothing here edits or removes a line that was written in full. Every write takes the lock file, rereads
 and replays the whole ledger with the new record on the end, and only then appends and fsyncs. So of two callers with
 the same event or the same step, one gets True. One bad line refuses the whole file: a ledger that cannot be read in
-full must never look like "nothing left to see".
+full must never look like "nothing left to see". Only what follows the last line end is no line: that write never
+finished and its caller never got a True. A read leaves it out, the next write cuts it off and logs it.
 
 A step is claimed BEFORE it is sent. Release it only when the output says that nothing went out; when the output
 raises, nobody knows, so the claim stays and the step is not repeated. A release names the time of the claim it gives
@@ -26,11 +27,14 @@ recorded, nothing is sent) is the only one there is. Each function takes the pat
 import contextlib
 import errno
 import json
+import logging
 import os
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
 
 MODE = "shadow"
 TIERS = ("A", "B", "C", "D")  # C11: urgent, important, info, suggestion
@@ -280,17 +284,17 @@ def _commit(path, record, clock=None):
             raise _Stop("bad_time")
         name = _path(path)
         with _locked(name) as lock:
-            alerts, size, latest = _read(name, lock)
+            alerts, end, latest, size = _read(name, lock)
             if clock is not None:  # under the lock: no other record can come in between
                 rec["at"] = max(min(rec["at"], clock.now), latest)
                 if clock.back and not clock.at:  # its first record; what is later than that one came during the pass
                     rec["at"] = min(rec["at"], clock.now)
             _apply(alerts, rec)  # the compare: a second caller stops here
             data = _line(rec)
-            if size + len(data) > MAX_BYTES:
+            if end + len(data) > MAX_BYTES:
                 raise _Stop("store_full")
-            _append(name, data, size)
-            _note(lock, size + len(data))
+            _append(name, data, end, size)
+            _note(lock, end + len(data))
             if clock is not None:
                 clock.at = rec["at"]
         return True
@@ -571,7 +575,7 @@ def _line(rec):
 
 
 def _read(path, lock):
-    """(alerts, size in bytes, latest time since the clock was last set back) of the whole ledger, under the lock."""
+    """(alerts, end of the last line, latest time since the clock was last set back, size in bytes), under the lock."""
     try:
         fd = _open(path, os.O_RDONLY)
     except FileNotFoundError:
@@ -581,16 +585,17 @@ def _read(path, lock):
             raw = fh.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise _Stop("too_large")
+    whole = raw[:raw.rfind(b"\n") + 1]
     size = _noted(lock)
     if re.fullmatch(rb"[0-9]{0,12}", size):  # none, or a first note that was cut short: no proof
         size = b"0"
     elif not re.fullmatch(rb"[0-9]{12}\n", size):
         raise _Stop("corrupt_lock")
-    if len(raw) < int(size):
+    if len(whole) < int(size):  # a noted size was a finished write, never a tail
         raise _Stop("lost_lines")
     try:
-        records = [json.loads(line) for line in raw.decode("ascii").split("\n")[:-1]]
-        if b"".join(map(_line, records)) != raw:  # a half line, a key given twice, any other spelling
+        records = [json.loads(line) for line in whole.decode("ascii").split("\n")[:-1]]
+        if b"".join(map(_line, records)) != whole:  # a key given twice, any other spelling
             raise _Stop("corrupt_file")
     except (ValueError, RecursionError):
         raise _Stop("corrupt_file") from None
@@ -610,31 +615,34 @@ def _read(path, lock):
                 fresh.append(alerts[rec["key"]].chain)
         except _Stop:
             raise _Stop("corrupt_file") from None
-    if len(raw) > int(size):  # the last _note failed
+    if len(whole) > int(size):  # the last _note failed
         with contextlib.suppress(Exception):
             fd = _open(path, os.O_WRONLY | os.O_APPEND)
             try:
                 os.fsync(fd)  # the size may only prove what is on the disk
             finally:
                 _close(fd)
-            _note(lock, len(raw))
-    return alerts, len(raw), latest
+            _note(lock, len(whole))
+    return alerts, len(whole), latest, len(raw)
 
 
-def _append(path, data, size):
-    """Returns once data is fsynced; the caller holds the lock and has read size bytes."""
+def _append(path, data, end, size):
+    """Returns once data is fsynced at end; the caller holds the lock and has read size bytes."""
     # a ledger that went since it was read is not made anew: this record alone would hide the lost ones
     fd = _open(path, os.O_WRONLY | os.O_APPEND | (0 if size else os.O_CREAT))
     try:
         if os.fstat(fd).st_size != size:
             raise _Stop("changed_file")
         try:
+            if end < size:
+                os.ftruncate(fd, end)
+                _log.warning("alert ledger: yarım kalan kayıt atıldı")
             whole = os.write(fd, data) == len(data)
         except OSError:
             whole = False
         try:
-            if not whole:  # a full disk: take the half line away, or the ledger stays unreadable
-                os.ftruncate(fd, size)
+            if not whole:  # a full disk: take the half line away
+                os.ftruncate(fd, end)
             os.fsync(fd)
         except Exception:
             raise _Stop("unknown") from None

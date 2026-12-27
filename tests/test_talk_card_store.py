@@ -169,7 +169,7 @@ class TamperTest(_Base):
         store = self.open()
         card = self.make(store)
         good = self.data()
-        bad = [b"garbage\n", b"{}\n", b"[]\n", good[:-1], b"\xff\n", good.replace(b"\n", b"\r\n"), b"\n",
+        bad = [b"garbage\n", b"{}\n", b"[]\n", b"\xff\n", good.replace(b"\n", b"\r\n"), b"\n",
                good + b"\n", b"\t" + good, good + b"\x00\n", b'{"x":NaN}\n', b'{"x":-Infinity}\n',
                good[:-2] + b',"event":"created"}\n', deep_json().encode("ascii") + b"\n"]
         bad += [v.encode("utf-8", "surrogatepass") + b"\n" for v in HOSTILE_JSON]
@@ -619,6 +619,207 @@ class RaceTest(_Base):
         before = self.data()
         self.assertEqual(cs._CardFile(self.path).save(b"x\n", 0), cs.Refused("file_changed"))
         self.assertEqual(self.data(), before)
+
+
+CUT = b'{"event":"tap","card_id":"SECRET'
+
+
+class TornTailTest(_Base):
+    """A write that a power cut stopped half way: left out, and it opens nothing."""
+
+    def closed(self, store, card, seq=9):
+        out = store.resolve(tap(card.card_id, seq=seq))
+        self.assertEqual(out.verdict, talk_card.REFUSED)
+        self.assertFalse(out.approved)
+
+    def torn(self, tail=CUT, cards=1):
+        store = self.open()
+        made = [self.make(store, start=1 + 40 * n) for n in range(cards)]
+        self.write(self.data() + tail)
+        return made
+
+    def test_neg_a_torn_tail_never_reopens_a_used_card(self):
+        store = self.open()
+        card = self.make(store)
+        before = len(self.data())
+        self.assertTrue(store.resolve(tap(card.card_id)).approved)
+        whole = self.data()
+        for cut in range(before + 1, len(whole)):  # the answer itself is what the power cut stopped
+            with self.subTest(cut=cut):
+                self.write(whole[:cut])
+                again = self.open()
+                self.assertNotIn(talk_card.PENDING, [c.status for c in again.cards.values()])
+                self.closed(again, card)
+                self.closed(store, card)  # a store that was open all the time
+                self.assertEqual(self.data(), whole[:cut])  # a refused tap writes nothing
+
+    def test_neg_an_approved_card_before_a_torn_tail_is_closed(self):
+        store = self.open()
+        card = self.make(store)
+        self.assertTrue(store.resolve(tap(card.card_id)).approved)
+        self.write(self.data() + CUT)
+        self.closed(self.open(), card)
+        self.make(self.open(), start=60)  # and after the tail went too
+        self.closed(self.open(), card)
+        self.assertNotIn(CUT, self.data())
+
+    def test_neg_a_damaged_whole_line_is_still_refused(self):
+        self.make(self.open())
+        good = self.data()
+        for bad in (CUT + b"\n", good[: len(good) // 2] + b"\n", b"\x00" * 8 + b"\n"):
+            for data in (bad, good + bad, good + bad + CUT, bad + good, good + bad + good):
+                with self.subTest(data=data[-60:]):
+                    self.write(data)
+                    self.assert_refused("corrupt_file")
+                    self.assertEqual(self.data(), data)
+
+    def test_neg_two_writers_after_a_cut_lose_no_line(self):
+        for _ in range(5):
+            self.write(b"")
+            old = self.torn(cards=2)
+            stores = [self.open(), self.open()]
+            gate, results = threading.Barrier(2), []
+
+            def run(store, start, gate=gate, results=results):
+                gate.wait(timeout=30)
+                results.append(store.create(TEXT, ACTION, CITED, 1000.0, 60.0, rng(start)))
+
+            threads = [threading.Thread(target=run, args=(s, 100 + 40 * n)) for n, s in enumerate(stores)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+            self.assertEqual([out.verdict for out in results], [talk_card.CREATED] * 2)
+            made = [out.card for out in results]
+            cards = self.open().cards
+            self.assertEqual({c.card_id for c in made + old}, set(cards))
+            self.assertNotIn(CUT, self.data())
+            for card in old:
+                self.closed(self.open(), card)
+
+    def test_a_new_card_works_after_a_cut(self):
+        old = self.torn(cards=2)
+        store = self.open()
+        with self.assertLogs(cs._log, "WARNING") as told:
+            new = self.make(store, start=100)
+            self.assertTrue(store.resolve(tap(new.card_id)).approved)  # says nothing a second time
+        self.assertEqual(len(told.output), 1)
+        self.assertIn("yarım kalan kayıt atıldı", told.output[0])
+        self.assertNotIn("SECRET", told.output[0])
+        for line in self.data().splitlines():
+            json.loads(line)
+        again = self.open()
+        self.assertEqual(again.cards[new.card_id].status, talk_card.APPROVED)
+        for card in old:
+            self.assertEqual(again.cards[card.card_id].status, talk_card.REJECTED)
+            self.closed(again, card)
+
+    def test_what_a_tail_may_be(self):
+        for tail in (b"\x00" * 300, b" ", b"{", b"\xff\xfe", b"\r", CUT * 40):
+            with self.subTest(tail=tail[:8]):
+                self.write(b"")
+                old, = self.torn(tail)
+                before = self.data()
+                self.assertEqual(self.open().cards[old.card_id].status, talk_card.REJECTED)
+                self.assertEqual(self.data(), before)  # opening writes nothing
+                new = self.make(self.open(), start=100)
+                self.assertEqual({c.card_id: c.status for c in self.open().cards.values()},
+                                 {old.card_id: talk_card.REJECTED, new.card_id: talk_card.PENDING})
+
+    def test_only_a_tail_is_an_empty_log(self):
+        self.write(CUT)
+        self.assertEqual(self.open().cards, {})
+        card = self.make(self.open())
+        self.assertEqual(self.open().cards, {card.card_id: card})
+
+    def test_neg_a_stop_at_any_step_reopens_nothing(self):
+        for tail in (b"{", CUT * 60):  # shorter and longer than what takes its place
+            for step in range(1, 12):
+                with self.subTest(tail=len(tail), step=step):
+                    self.write(b"")
+                    old = self.torn(tail, cards=2)
+                    if not self.stopped(step):
+                        break
+                    now = self.open()
+                    self.assertNotIn(talk_card.PENDING,
+                                     [now.cards[c.card_id].status for c in old])
+                    for card in old:
+                        self.closed(now, card)
+                    self.make(self.open(), start=300)
+                    for card in old:
+                        self.closed(self.open(), card)
+            self.assertGreater(step, 6)
+
+    def test_neg_a_stop_at_a_line_end_reopens_nothing(self):
+        for tail in (b"{", CUT * 60):
+            for lines in (1, 2, 3):  # two closings and the new card: what landed looks whole
+                with self.subTest(tail=len(tail), lines=lines):
+                    self.write(b"")
+                    old = self.torn(tail, cards=2)
+                    self.assertTrue(self.stopped(3, lines))  # 1 and 2: the room for it, and its sync
+                    self.assertEqual(self.data().count(b"\n"), 2 + lines)
+                    now = self.open()
+                    self.assertNotIn(talk_card.PENDING, [card.status for card in now.cards.values()])
+                    for card in old:
+                        self.closed(now, card)
+
+    def stopped(self, step, lines=0):
+        """create() dies at the given write, sync or cut of the file; False: it got through.
+
+        A write lands two thirds, or that many whole lines."""
+        left, real = [step], cs._replace_tail
+
+        def due():
+            left[0] -= 1
+            return left[0] == 0
+
+        class Disk:
+            def __init__(self, fh):
+                self.fh = fh
+
+            def write(self, data):
+                if due():
+                    whole = b"".join(data.splitlines(True)[:lines])
+                    self.fh.write(whole or data[: len(data) * 2 // 3])
+                    raise OSError("power")
+                return self.fh.write(data)
+
+            def truncate(self, size):
+                if due():
+                    raise OSError("power")
+                return self.fh.truncate(size)
+
+            def __getattr__(self, name):
+                return getattr(self.fh, name)
+
+        def sync(fd, real_sync=os.fsync):
+            if due():
+                raise OSError("power")
+            real_sync(fd)
+
+        with mock.patch.object(cs, "_replace_tail", lambda fh, *a: real(Disk(fh), *a)), \
+                mock.patch.object(cs.os, "fsync", sync):
+            out = self.open().create(TEXT, ACTION, CITED, 1000.0, 60.0, rng(200))
+        if left[0] > 0:
+            self.assertEqual(out.verdict, talk_card.CREATED)
+            return False
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "write_failed"))
+        return True
+
+    def test_the_cap_counts_the_byte_that_a_tail_needs(self):
+        self.torn()
+        before = self.data()
+        with mock.patch.object(cs, "MAX_BYTES", 10 ** 6):
+            self.make(self.open(), start=100)
+            size = len(self.data())
+        self.write(before)
+        with mock.patch.object(cs, "MAX_BYTES", size):
+            out = self.open().create(TEXT, ACTION, CITED, 1000.0, 60.0, rng(100))
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "store_full"))
+        self.assertEqual(self.data(), before)
+        with mock.patch.object(cs, "MAX_BYTES", size + 1):
+            self.make(self.open(), start=100)
+        self.assertEqual(len(self.data()), size)
 
 
 if __name__ == "__main__":

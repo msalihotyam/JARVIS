@@ -215,8 +215,8 @@ class FileTests(_Base):
     def test_neg_broken_file_is_not_read_as_all_seen(self):
         good = lines(rec())
         bad = {
-            "half line": good + lines(rec("seen"))[:-9], "no newline": good[:-1], "blank line": good + b"\n",
-            "crlf": good.replace(b"\n", b"\r\n"), "spaces": json.dumps(rec()).encode() + b"\n", "zeros": good + b"\0" * 40,
+            "half line with its end": good + lines(rec("seen"))[:-9] + b"\n", "blank line": good + b"\n",
+            "crlf": good.replace(b"\n", b"\r\n"), "spaces": json.dumps(rec()).encode() + b"\n", "zeros": good + b"\0" * 40 + b"\n",
             "not ascii": good + b'"\xff"\n', "bom": b"\xef\xbb\xbf" + good, "list": good + b"[]\n",
             "deep": deep_json().encode() + b"\n",
             "twice raised": good * 2, "seen before raised": lines(rec("seen")) + good,
@@ -531,6 +531,91 @@ class FileTests(_Base):
                 self.no(mark_seen(self.path, "job:1", T0), "internal_error")
         self.assertEqual((len(opened), closed), (2, opened))
         self.ok(mark_seen(self.path, "job:1", T0))
+
+
+class TornTailTests(_Base):
+    """What follows the last line end is a write that never finished."""
+
+    def setUp(self):
+        super().setUp()
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        self.good = self.path.read_bytes()
+
+    def test_an_alert_is_taken_after_a_cut(self):
+        whole = lines(rec("raised", key="job:SECRET"))
+        for tail in (*(whole[:n] for n in range(1, len(whole))), b"\0" * 300, b"\xff"):
+            with self.subTest(tail):
+                self.path.write_bytes(self.good + tail)
+                self.lock.unlink()
+                self.assertEqual(list(load(self.path)), ["job:1"])
+                self.assertEqual(self.path.read_bytes(), self.good + tail)  # a reader writes nothing
+                with self.assertLogs(attn_ledger._log, "WARNING") as told:
+                    self.ok(raise_alert(self.path, "job:2", "A", T0))
+                    self.ok(mark_seen(self.path, "job:2", T0))
+                self.assertEqual(self.path.read_bytes(),
+                                 self.good + lines(rec(key="job:2"), rec("seen", key="job:2")))
+                self.assertEqual(len(told.output), 1)  # said once, without the content
+                self.assertIn("yarım kalan kayıt atıldı", told.output[0])
+                self.assertNotIn("SECRET", told.output[0])
+
+    def test_only_a_tail_is_an_empty_ledger(self):
+        self.lock.unlink()
+        self.path.write_bytes(self.good[:-1])
+        self.assertEqual(load(self.path), {})
+        self.ok(raise_alert(self.path, "job:1", "A", T0))
+        self.assertEqual(self.path.read_bytes(), self.good)
+
+    def test_neg_a_damaged_whole_line_is_still_refused(self):
+        for bad in (self.good[:20] + b"\n", b"\0" * 9 + b"\n", b"\n"):
+            for data in (self.good + bad, self.good + bad + b"half", bad + self.good):
+                with self.subTest(data[-40:]):
+                    self.path.write_bytes(data)
+                    self.all_refuse("corrupt_file")
+
+    def test_neg_a_noted_line_is_never_a_tail(self):
+        self.path.write_bytes(self.good[:-1])  # its write had finished: the lock file holds its size
+        self.all_refuse("lost_lines")
+        self.path.write_bytes(self.good[:-1] + b" " * 40)
+        self.all_refuse("lost_lines")
+
+    def test_neg_two_writers_after_a_cut_lose_no_line(self):
+        self.path.write_bytes(self.good + b'{"event":"ra')
+        gate, got = threading.Barrier(8), []
+
+        def run(key):
+            gate.wait(timeout=60)
+            got.append(raise_alert(self.path, key, "A", T0))
+
+        with mock.patch.object(attn_ledger, "_WAIT_S", 120):
+            threads = [threading.Thread(target=run, args=(f"job:{n}",)) for n in range(2, 10)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(got, [True] * 8)
+        self.assertEqual(set(load(self.path)), {f"job:{n}" for n in range(1, 10)})
+        self.assertEqual(self.path.read_bytes().count(b"\n"), 9)
+
+    def test_neg_a_failed_write_after_a_cut_leaves_whole_lines(self):
+        real = os.write
+        for name, fail in (("write", lambda fd, data: real(fd, data[:20])), ("write", OSError("disk")),
+                           ("ftruncate", OSError("disk")), ("fsync", OSError("disk"))):
+            with self.subTest(name):
+                self.path.write_bytes(self.good + b"half")
+                self.lock.write_bytes(b"%012d\n" % len(self.good))
+                with mock.patch.object(os, name, side_effect=fail):
+                    self.assertIsInstance(raise_alert(self.path, "job:2", "A", T0), Refused)
+                self.assertIn("job:1", load(self.path))
+                self.ok(raise_alert(self.path, "job:3", "A", T0))
+                self.assertEqual({"job:1", "job:3"} - set(load(self.path)), set())
+
+    def test_the_cap_does_not_count_the_tail(self):
+        new = lines(rec(key="job:2"))
+        self.path.write_bytes(self.good + new[:-1])
+        with mock.patch.object(attn_ledger, "MAX_BYTES", len(self.good + new) - 1):
+            self.no(raise_alert(self.path, "job:2", "A", T0), "store_full")
+        with mock.patch.object(attn_ledger, "MAX_BYTES", len(self.good + new)):
+            self.ok(raise_alert(self.path, "job:2", "A", T0))
 
 
 class AlertTests(_Base):
@@ -1012,7 +1097,8 @@ class OnceTests(_Base):
         with mock.patch.object(os, "write", side_effect=lambda fd, data: real(fd, data[:20])), \
                 mock.patch.object(os, "ftruncate", side_effect=OSError("disk")):
             self.no(self.claim(), "unknown")
-        self.no(load(self.path), "corrupt_file")
+        self.assertEqual(self.alert().steps, {})  # the half line is no claim: its caller got no True
+        self.ok(self.claim())
 
     def test_released_step_can_be_claimed_again(self):
         self.ok(self.claim())

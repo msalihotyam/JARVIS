@@ -9,6 +9,13 @@ path that ends in a space or a dot or is a Windows device name; at most MAX_BYTE
 whole printable-ASCII lines, no duplicate key, no NaN) and rebuilds the cards with
 talk_card.rebuild(); anything else fails closed: a Refused and no cards.
 
+What follows the last line end is a write that never finished (a power cut). A
+read leaves it out, but it could have been the answer to any card before it, so
+every card still open there is closed: only a card made later can be answered.
+The next write puts those closings (ordinary "tap" records, a reject at the time
+the card was made) and its own record in the place of that tail, and logs it. An
+approved card needs no closing: its tap record is on file, no tap is taken again.
+
 Every change goes through one funnel (CardStore._apply): reread and rebuild the
 file, apply the card operation to that fresh state, check the file is still the
 size just read, append, fsync, and only then swap the cards in memory. So a
@@ -20,6 +27,7 @@ from the caller.
 """
 
 import json
+import logging
 import os
 import re
 import stat
@@ -28,6 +36,7 @@ from dataclasses import dataclass
 
 from jarvis import talk_card
 
+_log = logging.getLogger(__name__)
 MAX_BYTES = 1024 * 1024
 _LINES = re.compile(rb"(?:[\x20-\x7e]+\n)*")
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -90,17 +99,18 @@ class CardStore:
                 if isinstance(got, Refused):
                     self._cards = {}
                     return _refused(got.reason)
-                cards, size = got
+                cards, size, end, closings = got
                 out = op(cards)
                 if out.record is None:
                     self._cards = cards
                     return out
-                data = json.dumps(out.record, ensure_ascii=True, separators=(",", ":"),
-                                  allow_nan=False).encode("ascii") + b"\n"
+                data = b"".join(json.dumps(record, ensure_ascii=True, separators=(",", ":"),
+                                           allow_nan=False).encode("ascii") + b"\n"
+                                for record in (*closings, out.record))
                 # shortcut: no rotation, new records are refused at MAX_BYTES; rotate when cards outgrow it
-                if size + len(data) > MAX_BYTES:
+                if end + len(data) + (end < size) > MAX_BYTES:  # save() needs one byte more in the place of a tail
                     return _refused("store_full")
-                failed = self._file.save(data, size)
+                failed = self._file.save(data, size, end)
                 if failed is not None:
                     self._cards = cards
                     return _refused(failed.reason)
@@ -111,20 +121,20 @@ class CardStore:
 
 
 class _CardFile:
-    """The card file's only reader and writer (plain file, size cap, append only)."""
+    """The card file's only reader and writer (plain file, size cap, append only but for a tail)."""
 
     def __init__(self, path):
         self._path = path
 
     def load(self):
-        """(records, size) from the file ([], 0 when absent), or a Refused."""
+        """(records, size, end of the last line) from the file ([], 0, 0 when absent), or a Refused."""
         parents = _parents(self._path)
         if parents is None:
             return Refused("not_plain_file")
         try:
             seen = os.lstat(self._path)
         except FileNotFoundError:
-            return [], 0
+            return [], 0, 0
         except (OSError, ValueError):
             return Refused("unreadable")
         if not _plain(seen):
@@ -142,11 +152,13 @@ class _CardFile:
             return Refused("unreadable")
         if len(raw) > MAX_BYTES:
             return Refused("too_large")
-        records = _records(raw)
-        return Refused("corrupt_file") if records is None else (records, len(raw))
+        end = raw.rfind(b"\n") + 1
+        records = _records(raw[:end])
+        return Refused("corrupt_file") if records is None else (records, len(raw), end)
 
-    def save(self, data, expected_size):
-        """Append data if the file is still expected_size bytes long: None, or a Refused."""
+    def save(self, data, expected_size, end=None):
+        """Append data, in the place of what follows end, if the file is still expected_size bytes: None, or a Refused."""
+        torn = end is not None and end < expected_size
         parents = _parents(self._path)
         if parents is None:
             return Refused("not_plain_file")
@@ -158,7 +170,7 @@ class _CardFile:
             return Refused("write_failed")
         if seen is not None and not _plain(seen):
             return Refused("not_plain_file")
-        flags = os.O_WRONLY | os.O_APPEND | _FLAGS
+        flags = (os.O_RDWR if torn else os.O_WRONLY | os.O_APPEND) | _FLAGS
         if seen is None:
             flags |= os.O_CREAT | os.O_EXCL  # never follows a link planted since the lstat
         try:
@@ -168,18 +180,40 @@ class _CardFile:
         except OSError:
             return Refused("write_failed")
         try:
-            with open(fd, "ab") as fh:
+            with open(fd, "r+b" if torn else "ab") as fh:
                 if not _in_place(self._path, fh.fileno(), parents):
                     return Refused("file_changed")  # a file just created there stays, empty
                 now = os.fstat(fh.fileno())
                 if (seen is not None and not _same(seen, now)) or now.st_size != expected_size:
                     return Refused("file_changed")
+                if torn:
+                    _replace_tail(fh, data, expected_size, end)
+                    return None
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
         except OSError:
             return Refused("write_failed")
         return None
+
+
+def _replace_tail(fh, data, size, end):
+    """Put data in the place of the tail from end to size; raises OSError.
+
+    A file that lost its tail but not yet got every closing would show cards as open again. So the tail is first made
+    longer than data, and goes only once data is on the disk: wherever this stops, a tail is left and closes them again.
+    """
+    fh.seek(size)
+    fh.write(b" " * (end + len(data) + 1 - size))  # nothing when the tail is longer already
+    fh.flush()
+    os.fsync(fh.fileno())
+    fh.seek(end)
+    fh.write(data)
+    fh.flush()
+    os.fsync(fh.fileno())
+    fh.truncate(end + len(data))
+    os.fsync(fh.fileno())
+    _log.warning("card store: yarım kalan kayıt atıldı")
 
 
 def _refused(reason):
@@ -253,7 +287,7 @@ def _no_constant(name):
 
 
 def _records(raw):
-    """The records of whole printable-ASCII lines, or None (partial line, control byte, bad JSON)."""
+    """The records of whole printable-ASCII lines, or None (control byte, empty line, bad JSON)."""
     if _LINES.fullmatch(raw) is None:
         return None
     try:
@@ -264,11 +298,18 @@ def _records(raw):
 
 
 def _rebuilt(card_file):
-    """(cards, size) rebuilt from the file, or a Refused."""
+    """(cards, size, end of the last line, records that close the cards a tail leaves open), or a Refused."""
     got = card_file.load()
     if isinstance(got, Refused):
         return got
     out = talk_card.rebuild(got[0])
     if out.verdict != talk_card.REBUILT:
         return Refused("corrupt_log")
-    return out.cards, got[1]
+    cards, (_, size, end), closings = out.cards, got, []
+    if end < size:
+        for card in out.cards.values():
+            if card.status == talk_card.PENDING:
+                closed = talk_card.resolve(cards, talk_card.Tap(card.card_id, "reject", "pc", 0, card.created_at))
+                cards = closed.cards
+                closings.append(closed.record)
+    return cards, size, end, closings

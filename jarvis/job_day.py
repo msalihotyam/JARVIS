@@ -5,9 +5,13 @@ today and yesterday are kept. The job list in memory holds the newest ended
 jobs only, so the day summary needs its own record. Storage only: nothing here
 starts, sends or schedules anything. No public function raises: every failure
 is a typed Refused(reason).
+
+What follows the last line end is a write that never finished (a power cut): a
+read leaves it out, and the next append to that file cuts it off and logs it.
 """
 
 import json
+import logging
 import os
 import re
 import threading
@@ -17,6 +21,7 @@ from jarvis import day_summary, dora_screen
 from jarvis import job_registry as jr
 
 Refused = jr.Refused
+_log = logging.getLogger(__name__)
 _DAY_S = 86_400
 _FILE = re.compile(r"job_day-(\d{4}-\d{2}-\d{2})\.jsonl", re.ASCII)
 _KEYS = {"id", "kind", "title", "state", "started", "ended"}
@@ -71,10 +76,12 @@ def _write(path, line):
             size = os.fstat(fd).st_size
             if size + len(line) > jr.FILE_CAP:
                 return Refused("too large")  # never grow past the cap load() accepts
-            if size:
-                os.lseek(fd, size - 1, os.SEEK_SET)
-                if os.read(fd, 1) != b"\n":
-                    return Refused("unreadable")  # a torn tail is not repaired: load() names it too
+            os.lseek(fd, 0, os.SEEK_SET)  # _lock moves the position
+            with open(fd, "rb", closefd=False) as fh:
+                end = fh.read().rfind(b"\n") + 1
+            if end < size:
+                os.ftruncate(fd, end)
+                _log.warning("day journal: yarım kalan kayıt atıldı")
             stored = False
             try:
                 if os.write(fd, line) == len(line):
@@ -82,7 +89,7 @@ def _write(path, line):
                     stored = True
             finally:
                 if not stored:
-                    os.ftruncate(fd, size)  # a half line would close the whole day
+                    os.ftruncate(fd, end)  # no half line stays behind
             return None if stored else Refused("io")
         finally:
             jr._unlock(fd)
@@ -176,10 +183,7 @@ def _read(path):
         os.close(fd)
     if len(raw) > jr.FILE_CAP:
         return Refused("too large")
-    *lines, tail = raw.split(b"\n")  # size 0 (nothing recorded yet) gives no lines and no tail
-    if tail:
-        return Refused("unreadable")
-    return lines
+    return raw.split(b"\n")[:-1]  # the last piece is empty, or a write that never finished
 
 
 def _row(line):

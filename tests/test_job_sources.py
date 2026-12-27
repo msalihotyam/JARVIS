@@ -1990,7 +1990,7 @@ class DayJournalTest(unittest.TestCase):
 
     def test_neg_a_torn_next_day_file_keeps_its_own_reason(self):
         """Only "io" shuts a day for the rest of a pass; a torn file answers at once and says "unreadable"."""
-        pathlib.Path(job_day._path(self.dir, self.file_days()[1])).write_text('{"id"', encoding="utf-8")
+        pathlib.Path(job_day._path(self.dir, self.file_days()[1])).write_text('{"id"\n', encoding="utf-8")
         self.now = wall(17, 23, 59)
         job_id = self.job_run("r1", True, self.sources)
         self.assertEqual(list(self.sources._late), [job_id])

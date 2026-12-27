@@ -4,6 +4,7 @@ import dataclasses
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -268,14 +269,83 @@ class GuardTests(Base):
                 self.refused(job_day.load(self.dir, NOON), "unreadable")
 
     def test_neg_torn_tail(self):
-        self.put(job())
+        self.put(job(), job("b", "done", "SECRET iş"))
         data = (self.dir / TODAY).read_bytes()
-        for torn in (data[:-1], data + data[:20]):
-            with self.subTest(len(torn)):
-                self.raw(torn)
-                self.refused(job_day.load(self.dir, NOON), "unreadable")
-                self.refused(job_day.append(self.dir, job("b"), NOON), "unreadable")
-                self.assertEqual((self.dir / TODAY).read_bytes(), torn)
+        first, second = data.splitlines(keepends=True)
+        for cut in (*range(1, len(second)), "zeros"):
+            tail = b"\0" * 300 if cut == "zeros" else second[:cut]
+            with self.subTest(cut):
+                self.raw(first + tail)
+                self.assertEqual([r[:2] for r in job_day.load(self.dir, NOON)], [("kahve listesi", "running")])
+                self.assertEqual((self.dir / TODAY).read_bytes(), first + tail)  # a reader writes nothing
+                with self.assertLogs(job_day._log, "WARNING") as told:
+                    self.put(job("b", "done", "SECRET iş"), job("b", "done", "SECRET iş"))
+                self.assertEqual((self.dir / TODAY).read_bytes(), first + second * 2)
+                self.assertEqual(len(told.output), 1)  # said once, without the content
+                self.assertIn("yarım kalan kayıt atıldı", told.output[0])
+                self.assertNotIn("SECRET", told.output[0])
+
+    def test_the_day_is_told_after_a_cut(self):
+        self.put(job("y", "done", "dün"), wall=NOON - DAY)
+        self.put(job("t", "done", "bugün"))
+        for name in (YESTERDAY, TODAY):
+            with open(self.dir / name, "ab") as f:
+                f.write(b'{"id":"half","ki')
+        self.assertEqual({r[0] for r in job_day.load(self.dir, NOON)}, {"dün", "bugün"})
+        self.assertNotEqual(day_summary.summarize_at(job_day.load(self.dir, NOON), NOON), day_summary.REFUSED)
+        self.put(job("n", "done", "yeni"))
+        self.assertEqual({r[0] for r in job_day.load(self.dir, NOON)}, {"dün", "bugün", "yeni"})
+
+    def test_neg_a_damaged_whole_line_is_still_refused(self):
+        self.put(job())
+        good = (self.dir / TODAY).read_bytes()
+        for bad in (good[:20] + b"\n", good[20:], b"\0" * 9 + b"\n", b"\n"):
+            for data in (bad, good + bad, good + bad + b"half", bad + good):
+                with self.subTest(data[-40:]):
+                    self.raw(data)
+                    self.refused(job_day.load(self.dir, NOON), "unreadable")
+
+    def test_neg_two_writers_after_a_cut_lose_no_line(self):
+        for _ in range(5):
+            self.put(job("old"))
+            with open(self.dir / TODAY, "ab") as f:
+                f.write(b'{"id":"half","ki')
+            gate, results = threading.Barrier(2), []
+
+            def run(name, gate=gate, results=results):
+                gate.wait(timeout=30)
+                results.append(job_day.append(self.dir, job(name, "done", name), NOON))
+
+            threads = [threading.Thread(target=run, args=(name,)) for name in ("one", "two")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+            self.assertEqual(results, [None, None])
+            ids = [json.loads(line)["id"] for line in (self.dir / TODAY).read_bytes().splitlines()]
+            self.assertEqual((ids[0], sorted(ids[1:])), ("old", ["one", "two"]))
+            (self.dir / TODAY).unlink()
+
+    def test_neg_the_tail_goes_only_under_the_file_lock(self):
+        self.put(job())
+        with open(self.dir / TODAY, "ab") as f:
+            f.write(b"half")
+        before = (self.dir / TODAY).read_bytes()
+        with mock.patch.object(jr, "_lock", side_effect=PermissionError("held")):
+            self.refused(job_day.append(self.dir, job("b"), NOON), "io")
+        self.assertEqual((self.dir / TODAY).read_bytes(), before)
+
+    def test_neg_a_failed_write_after_a_cut_leaves_whole_lines(self):
+        self.put(job())
+        good = (self.dir / TODAY).read_bytes()
+        for name in ("write", "fsync", "ftruncate"):
+            with self.subTest(name):
+                self.raw(good + b"half")
+                with mock.patch.object(job_day.os, name, side_effect=OSError("disk")):
+                    self.refused(job_day.append(self.dir, job("b"), NOON), "io")
+                self.assertEqual(len(job_day.load(self.dir, NOON)), 1)
+                self.put(job("b"))
+                self.assertEqual(len(job_day.load(self.dir, NOON)), 2)
 
     def test_neg_empty_file_gives_no_rows_and_the_next_append_finishes_it(self):
         self.put(job("y", "done", "dün"), wall=NOON - DAY)
@@ -369,8 +439,8 @@ class GuardTests(Base):
 
     def test_neg_nothing_dropped_when_the_line_was_not_stored(self):
         self.put(job("old"), wall=NOON - 2 * DAY)
-        self.raw(b"torn")
-        self.refused(job_day.append(self.dir, job(), NOON), "unreadable")
+        with mock.patch.object(job_day.os, "write", side_effect=OSError("disk")):
+            self.refused(job_day.append(self.dir, job(), NOON), "io")
         self.assertTrue((self.dir / OLD).exists())
 
     def test_neg_both_sides_take_the_file_lock(self):
