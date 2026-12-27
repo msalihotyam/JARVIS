@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from jarvis import cmd_run, owned_process
+from jarvis import cmd_run, owned_process, talk_redact
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 
 PS_TAIL = ["-NoProfile", "-NonInteractive", "-Command"]
@@ -619,6 +619,20 @@ class SpawnEnvReachesPopenTest(Base):
         self.assertNotIn("CMDRUN2SFIXF7_PARENT_ONLY", seen[0]["env"])
 
 
+class OpenPipe:
+    """A pipe that gives its bytes and then stays open until it is released."""
+
+    def __init__(self, data):
+        self.chunks, self.waiting, self.release = [data], threading.Event(), threading.Event()
+
+    def read(self, _n):
+        if self.chunks:
+            return self.chunks.pop()
+        self.waiting.set()  # every byte is in the sink by now
+        self.release.wait(30)
+        return b""
+
+
 class DecodeTest(Base):
     """CMDOEM1: each stream is strict UTF-8, else the OEM page, else UTF-8 with replacement; fakes only."""
 
@@ -626,11 +640,119 @@ class DecodeTest(Base):
 
     def run_page(self, out=b"", err=b"", page=857, code=0, **kw):
         source = {"side_effect": page} if isinstance(page, Exception) else {"return_value": page}
-        wait_error = kw.pop("wait_error", None)
         with mock.patch.object(cmd_run, "_oem_code_page", **source):
-            result, spawn = self.run_fake(child=FakeChild(out=out, err=err, code=code, wait_error=wait_error), **kw)
+            result, spawn = self.run_fake(child=FakeChild(out=out, err=err, code=code), **kw)
         self.assertEqual(len(spawn.calls), 1)
         return result
+
+    def run_open(self, out, err, page=437, wait_error=None, kill_releases=True, **kw):
+        """Run with streams given as bytes (ended before the wait returns) or as an OpenPipe (still open then)."""
+        child, ended, drain = FakeChild(wait_error=wait_error), threading.Semaphore(0), cmd_run._drain
+        pipes = [stream for stream in (out, err) if isinstance(stream, OpenPipe)]
+        for pipe in pipes:
+            self.addCleanup(pipe.release.set)
+        child.stdout, child.stderr = (s if isinstance(s, OpenPipe) else io.BytesIO(s) for s in (out, err))
+        fake_wait, fake_kill = child.wait, child.kill_tree
+
+        def spy_drain(*args):
+            drain(*args)
+            ended.release()
+
+        def wait(timeout):  # no clock: the order is fixed by the readers themselves
+            for pipe in pipes:
+                self.assertTrue(pipe.waiting.wait(30))
+            for _ in range(2 - len(pipes)):
+                self.assertTrue(ended.acquire(timeout=30))
+            return fake_wait(timeout)
+
+        def kill_tree():
+            fake_kill()
+            for pipe in pipes if kill_releases else ():
+                pipe.release.set()
+        child.wait, child.kill_tree = wait, kill_tree
+        with mock.patch.object(cmd_run, "_oem_code_page", return_value=page), \
+                mock.patch.object(cmd_run, "_drain", spy_drain):
+            result, _ = self.run_fake(child=child, **kw)
+        self.assertEqual(child.kills, 1)
+        return result
+
+    def test_neg_a_secret_word_in_a_mixed_stream_is_still_hidden(self):
+        value = "ornek-deger-7"
+        line = f"Şifre={value}\r\n".encode()
+        for page in (437, 850, 857):
+            for data in (line + b"\x9f", b"\x9f" + line, line + "ğ".encode("cp857") + b"\r\n" + line, b"\xff" + line):
+                with self.subTest(page=page, data=data.hex()):
+                    result = self.run_page(data, data, page=page)
+                    self.assertEqual(result.decoded_as, ("replaced", "replaced"))
+                    self.assertEqual(result.stdout, data.decode("utf-8", "replace"))
+                    self.assertIn(value, result.stdout)
+                    for text in (result.stdout, result.stderr):
+                        self.assertNotIn(value, talk_redact.redact(text).text)
+
+    def test_neg_access_denied_beside_a_broken_byte_is_seen(self):
+        phrase = "Erişim engellendi.\r\n".encode()
+        for page in (437, 850, 857):
+            for data in (b"\x9f\r\n" + phrase, phrase + b"\x9f"):
+                with self.subTest(page=page, data=data.hex()):
+                    result = self.run_page(err=data, page=page, code=1)
+                    self.assertEqual((result.refused_reason, result.decoded_as[1]), ("needs_admin", "replaced"))
+
+    def test_neg_a_double_byte_page_does_not_hide_access_denied(self):
+        for page in (932, 936, 949):  # there the broken byte and the "A" after it make one letter
+            with self.subTest(page=page):
+                result = self.run_page(err=b"\x81Access is denied.", page=page, code=1)
+                self.assertEqual((result.refused_reason, result.decoded_as[1]), ("needs_admin", "oem"))
+                self.assertNotIn("Access", result.stderr)
+        self.assertIsNone(self.run_page(err=b"\x81Access is denied.", page=932, code=0).refused_reason)
+
+    def test_neg_a_cut_tail_nothing_can_complete_is_not_dropped(self):
+        for tail in (b"\xed\xa0", b"\xed\xbf", b"\xe0\x80", b"\xf0\x80", b"\xf4\x90", b"\xc0", b"\xf5"):
+            with self.subTest(tail=tail.hex()):
+                result = self.run_page(b"ok " + tail + b"\x80", page=437, out_cap=3 + len(tail))
+                self.assertEqual((result.stdout, result.decoded_as[0]), ("ok " + tail.decode("cp437"), "oem"))
+                data = "ş ".encode() + tail
+                result = self.run_page(data + b"\x80", page=437, out_cap=len(data))
+                self.assertEqual((result.stdout, result.decoded_as[0]), (data.decode("utf-8", "replace"), "replaced"))
+        for tail in (b"\xed", b"\xed\x9f", b"\xe0\xa0", b"\xf4\x8f"):  # one more byte can still make a letter
+            with self.subTest(tail=tail.hex()):
+                result = self.run_page(b"ok " + tail + b"\x80", page=437, out_cap=3 + len(tail))
+                self.assertEqual((result.stdout, result.decoded_as[0]), ("ok ", "utf-8"))
+
+    def test_neg_a_cut_binary_stream_keeps_its_broken_tail(self):
+        for data in (b"A\x00\xe3", codecs.BOM_UTF16_LE + b"A", codecs.BOM_UTF16_BE + b"\xe3"):
+            with self.subTest(data=data.hex()):
+                result = self.run_page(data + b"\x81\x82", page=437, out_cap=len(data))
+                self.assertEqual((result.stdout, result.decoded_as[0]), (data.decode("utf-8", "replace"), "replaced"))
+                self.assertTrue(result.truncated)
+
+    def test_neg_a_stream_that_ended_before_the_timeout_keeps_its_last_byte(self):
+        late, ended, shown = subprocess.TimeoutExpired("x", 1), b"ok \xe3", b"ok \xe3".decode("cp437")
+        self.assertEqual(self.run_open(ended, OpenPipe(ended), wait_error=late),
+                         cmd_run.Result(None, shown, "ok ", False, True, None, ("oem", "utf-8")))
+        self.assertEqual(self.run_open(OpenPipe(ended), ended, wait_error=late),
+                         cmd_run.Result(None, "ok ", shown, False, True, None, ("utf-8", "oem")))
+        self.assertEqual(self.run_open(ended, ended, wait_error=late),
+                         cmd_run.Result(None, shown, shown, False, True, None, ("oem", "oem")))
+
+    def test_neg_a_reader_still_alive_cuts_only_its_own_stream(self):
+        data, shown = b"ok \xe3", b"ok \xe3".decode("cp437")
+        ticks = iter([0.0, 10_000.0, 0.0])  # the stdout reader gets no time to join
+        self.assertEqual(self.run_open(OpenPipe(data), data, kill_releases=False, clock=lambda: next(ticks)),
+                         cmd_run.Result(0, "ok ", shown, True, False, None, ("utf-8", "oem")))
+        ticks = iter([0.0, 0.0, 10_000.0])
+        self.assertEqual(self.run_open(data, OpenPipe(data), kill_releases=False, clock=lambda: next(ticks)),
+                         cmd_run.Result(0, shown, "ok ", True, False, None, ("oem", "utf-8")))
+
+    def test_neg_a_pipe_that_breaks_cuts_only_its_own_stream(self):
+        data, shown = b"ok \xe3", b"ok \xe3".decode("cp437")
+
+        for name, expected in (
+                ("stdout", cmd_run.Result(0, "ok ", shown, True, False, None, ("utf-8", "oem"))),
+                ("stderr", cmd_run.Result(0, shown, "ok ", True, False, None, ("oem", "utf-8")))):
+            child = FakeChild(out=data, err=data)
+            setattr(child, name, mock.Mock(read=mock.Mock(side_effect=[data, OSError("pipe")])))
+            with self.subTest(broken=name), mock.patch.object(cmd_run, "_oem_code_page", return_value=437):
+                self.assertEqual(self.run_fake(child=child)[0], expected)
 
     def test_neg_bytes_no_page_can_read_keep_the_replacement_marks(self):
         data = b"a\xd5b\xe7c"  # both bytes are undefined in cp857 and broken as UTF-8
@@ -653,7 +775,7 @@ class DecodeTest(Base):
                     self.assertEqual(result, cmd_run.Result(0, "ab", "", True, False, None))
 
     def test_neg_a_letter_broken_by_the_timeout_does_not_switch_the_page(self):
-        result = self.run_page("ığ".encode()[:3], "ş€".encode()[:4], page=437,
+        result = self.run_open(OpenPipe("ığ".encode()[:3]), OpenPipe("ş€".encode()[:4]),
                                wait_error=subprocess.TimeoutExpired("x", 1))
         self.assertEqual(result, cmd_run.Result(None, "ı", "ş", False, True, None))
 
@@ -716,9 +838,9 @@ class DecodeTest(Base):
             with self.subTest(ways=ways):
                 result = self.run_page(out, err)
                 self.assertEqual((result.stdout, result.stderr, result.decoded_as), ("ğ", "ğ", ways))
-        # One stream is one decision: a UTF-8 line does not stay UTF-8 beside an OEM line.
+        # One stream is one decision: beside a UTF-8 letter an OEM line is marked, not read in the page.
         both = self.run_page(utf + b"\n" + oem)
-        self.assertEqual((both.stdout, both.decoded_as[0]), ((utf + b"\n" + oem).decode("cp857"), "oem"))
+        self.assertEqual((both.stdout, both.decoded_as[0]), ("ğ\n\ufffd", "replaced"))
 
     def test_the_real_page_source_gives_a_number(self):
         if os.name != "nt":

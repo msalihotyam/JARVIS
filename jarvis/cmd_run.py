@@ -27,7 +27,8 @@ does not decide forbidden/card, it only keeps the run inside its limits:
     reason with its output kept;
   - each output stream is decoded on its own and as a whole: strict UTF-8, else
     the OEM code page of this computer (``dir``, ``net`` and ``ipconfig`` write
-    in it), else UTF-8 with replacement marks; ``decoded_as`` says which.
+    in it) if no letter in the stream is valid UTF-8 beyond ASCII, else UTF-8
+    with replacement marks; ``decoded_as`` says which.
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ import subprocess  # nosec B404 - shell=False, absolute System32 exe, inside a k
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PureWindowsPath
 from typing import Any
 
@@ -155,16 +156,27 @@ def _limits(timeout_s: Any, max_timeout_s: Any, out_cap: Any) -> tuple[float, in
     return min(max(timeout_s, 1), ceiling), min(max(out_cap, 0), MAX_OUT_CAP)
 
 
-def _drain(stream: Any, cap: int, sink: bytearray, over: list[bool]) -> None:
+@dataclass
+class _Sink:
+    """What one reader took from its pipe, and how the taking ended."""
+
+    data: bytearray = field(default_factory=bytearray)
+    cut: bool = False  # output is missing: over the cap, a broken pipe, or a reader that never finished
+    ended: bool = False  # the reader saw the end of the stream
+    killed: bool = False  # the timeout kill came while the stream was still open
+
+
+def _drain(stream: Any, cap: int, sink: _Sink) -> None:
     # Keep reading past the cap so the child never blocks on a full pipe.
     try:
         while chunk := stream.read(_CHUNK):
-            room = cap - len(sink)
+            room = cap - len(sink.data)
             if len(chunk) > room:
-                over[0] = True
-            sink += chunk[:max(room, 0)]
+                sink.cut = True
+            sink.data += chunk[:max(room, 0)]
+        sink.ended = True
     except Exception:  # noqa: BLE001 - a broken pipe ends the read; the output is then incomplete
-        over[0] = True
+        sink.cut = True
 
 
 def _oem_code_page() -> int:
@@ -174,12 +186,19 @@ def _oem_code_page() -> int:
 def _decode(data: bytes, cut: bool) -> tuple[str, str]:
     """The text of one whole stream and the way it was read; never raises.
 
-    ``cut``: the stream may end inside a letter, so an incomplete UTF-8 tail (at most 3 bytes) is dropped.
+    ``cut``: the stream may end inside a letter, so a tail (at most 3 bytes) that more bytes could still
+    complete is dropped. Any other broken byte is marked or read in the OEM page, never dropped.
     """
-    with contextlib.suppress(UnicodeDecodeError):
-        return codecs.getincrementaldecoder("utf-8")().decode(data, final=not cut), "utf-8"
     # An OEM page gives a letter to nearly every byte: binary or UTF-16 output would pass as text.
-    if b"\x00" not in data and not data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+    binary = b"\x00" in data or data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    # The incremental decoder also waits after ED A0..BF, half a surrogate that no byte can complete.
+    surrogate = data[-2:-1] == b"\xed" and data[-1] >= 0xA0
+    with contextlib.suppress(UnicodeDecodeError):
+        final = not cut or binary or surrogate
+        return codecs.getincrementaldecoder("utf-8")().decode(data, final=final), "utf-8"
+    # One valid UTF-8 letter beyond ASCII makes it a UTF-8 stream with a broken byte: the OEM page would
+    # misread every such letter, and a word the redactor or _DENIED looks for would no longer match.
+    if not binary and data.decode("utf-8", "ignore").isascii():
         with contextlib.suppress(Exception):  # unreadable in the page, page unknown to Python, or no Windows API
             return data.decode(f"cp{_oem_code_page()}"), "oem"
     return data.decode("utf-8", "replace"), "replaced"
@@ -306,9 +325,9 @@ def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_t
     argv = _argv(shell_kind, command_text)  # may refuse bad_command; nothing is spawned then
     deadline = clock() + timeout + _GRACE_S
     child = spawn(argv, workdir) if env is None else spawn(argv, workdir, env=env)
-    out, err, out_over, err_over = bytearray(), bytearray(), [False], [False]
-    readers = [threading.Thread(target=_drain, args=(stream, cap, sink, over), daemon=True)
-               for stream, sink, over in ((child.stdout, out, out_over), (child.stderr, err, err_over))]
+    out, err = _Sink(), _Sink()
+    readers = [threading.Thread(target=_drain, args=(stream, cap, sink), daemon=True)
+               for stream, sink in ((child.stdout, out), (child.stderr, err))]
     exit_code, timed_out = None, False
     try:
         for reader in readers:
@@ -316,18 +335,22 @@ def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_t
         exit_code = child.wait(timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
+        for sink in (out, err):  # before the kill, which ends every stream still open
+            sink.killed = not sink.ended
     finally:
         child.kill_tree()  # always: a grandchild still holding a pipe goes with the tree
-    for reader, over in zip(readers, (out_over, err_over), strict=True):
+    for reader, sink in zip(readers, (out, err), strict=True):
         if reader.ident is not None:
             reader.join(max(0.0, deadline - clock()))
         if reader.is_alive():
-            over[0] = True
-    # A timeout kill can also end the output inside a letter.
-    stdout, out_way = _decode(bytes(out), out_over[0] or timed_out)
-    stderr, err_way = _decode(bytes(err), err_over[0] or timed_out)
-    denied = not timed_out and exit_code != 0 and (exit_code in _ADMIN_EXITS or bool(_DENIED.search(stderr)))
-    return Result(exit_code, stdout, stderr, out_over[0] or err_over[0], timed_out,
+            sink.cut = True
+    # A timeout kill can also end the output inside a letter, but only of a stream that was still open.
+    stdout, out_way = _decode(bytes(out.data), out.cut or out.killed)
+    stderr, err_way = _decode(bytes(err.data), err.cut or err.killed)
+    # A double-byte OEM page can take the first letter of the phrase into a broken byte: look in the UTF-8 reading too.
+    said = stderr + "\n" + bytes(err.data).decode("utf-8", "replace")
+    denied = not timed_out and exit_code != 0 and (exit_code in _ADMIN_EXITS or bool(_DENIED.search(said)))
+    return Result(exit_code, stdout, stderr, out.cut or err.cut, timed_out,
                   "needs_admin" if denied else None, (out_way, err_way))
 
 

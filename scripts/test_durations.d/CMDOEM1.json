@@ -1,6 +1,6 @@
 {
  "version": 1,
  "classes": {
-  "tests.test_cmd_run.DecodeTest": 1.0
+  "tests.test_cmd_run.DecodeTest": 0.5
  }
 }
