@@ -724,11 +724,24 @@ class OutputTest(Case):
                                      ("done", HELD.format(0, len("".join(parts)))))
 
     def test_the_readings_are_each_stream_and_both_orders_whole_and_joined(self):
-        whole = ["a \n b", "c\r\nd", "a \n b\nc\r\nd", "c\r\nd\na \n b"]
+        whole = ["a \n b", "c\r\nd", "a \n b\nc\r\nd", "c\r\nd\na \n b", "a \n bc\r\nd", "c\r\nda \n b"]
         joined = ["ab", "cd", "abcd", "cdab"]
         self.assertEqual(set(card_command._readings(("a \n b", "c\r\nd"), ("a \n b", "c\r\nd"))), {*whole, *joined})
         got = card_command._readings(("aş", "b"), ("a\ufffd", "b"))  # and what the console's other reading makes of them
         self.assertLessEqual({"aş", "aş\nb", "b\naş", "a\ufffd", "a\ufffd\nb", "b\na\ufffd", "a", "a\nb", "b\na", "ab", "ba"}, set(got))
+        got = card_command._readings(("ş\n1", "b\n2"), ("\ufffd\n1", "b\n2"))  # no line end of ours where they meet
+        self.assertLessEqual({"ş\n1b\n2", "b\n2ş\n1", "\ufffd\n1b\n2", "b\n2\ufffd\n1", "\n1b\n2", "b\n2\n1"}, set(got))
+
+    def test_neg_a_label_split_over_both_streams_is_withheld(self):
+        for head, tail in (("PI", "N\r\n4826"), ("Pa", "ssword\nhunter2"), ("Pass", "word\thunter2"), ("ok\r\nPI", "N  4826\r\n")):
+            for parts in ((head, tail), (tail, head)):
+                with self.subTest(parts=parts):
+                    self.assertEqual(self.ran(FakeChild(*(part.encode() for part in parts))),
+                                     ("done", HELD.format(0, len(head + tail))))
+        with mock.patch.object(cmd_run, "_oem_code_page", return_value=857):  # the letter goes, the line end stays
+            for parts in ((b"PI\x87", b"N\n4826"), (b"N\n4826", b"PI\x87")):
+                with self.subTest(parts=parts):
+                    self.assertIn("\n[output withheld (", self.ran(FakeChild(*parts))[1])
 
     def test_neg_every_screen_runs_over_every_reading(self):
         with mock.patch.object(cmd_run, "_oem_code_page", return_value=857):
@@ -827,6 +840,25 @@ class OutputTest(Case):
             " (admin): ", "\": \"", "' => '", "  | ", ">", "\n--------\n", "  User\n--------  ----\n")))
         self.assertEqual(self.ran(FakeChild(b"Password", b"\n: x1")), ("done", HELD.format(0, 13)))  # over both streams
         self.assertEqual(self.ran(FakeChild(b"x1", b"Password:")), ("done", HELD.format(0, 11)))  # and the other way round
+
+    def test_neg_every_character_that_is_no_letter_and_no_digit_separates(self):
+        known = ("\t\r\n" + "".join(map(chr, range(33, 127))) + "".join(map(chr, range(0x2500, 0x2580))) + "€₺£§°±×÷·•…–—‘’“”«»")
+        signs = [sign for sign in known if not sign.isalnum()]
+        self.assertEqual(len(signs), 3 + 32 + 128 + 19)
+        for sign in signs:
+            for text in (f"PIN{sign}4826", f"PIN {sign} 4826", f"Password{sign * 3}hunter2", f"Parola {sign}x"):
+                with self.subTest(text=ascii(text)):
+                    self.assertTrue(card_command._labelled(text))
+
+    def test_neg_a_table_or_a_list_of_signs_does_not_hide_a_label(self):
+        self.withheld("│ Password │ hunter2 │", "│ PIN      │ 4826    │", "║ Password ║ hunter2 ║", "PIN • 4826", "PIN · 4826",
+                      "Password – hunter2", "Password — “hunter2”", "Password ... hunter2", "• Password\r\n• hunter2", "PIN │\t• 4826",
+                      "┌──────────┬─────────┐\n│ Password │ User    │\n├──────────┼─────────┤\n│ hunter2  │ admin   │\n└──────────┴─────────┘")
+
+    def test_one_plain_blank_is_no_separator(self):
+        for text in ("Password hunter2", "the password is set", "PIN code changed", "│ the password was changed │", "• Password"):
+            with self.subTest(text):
+                self.assertEqual(self.ran(FakeChild(text.encode()))[1], f"exit code 0\n[stdout]\n{text}\n[stderr]\n")
 
     def test_ordinary_output_passes(self):
         for text in (
@@ -1061,8 +1093,9 @@ class AskerTest(Case):
 
     def test_neg_only_a_number_of_32_bits_names_a_process(self):
         with mock.patch.object(card_command, "born_of", return_value="7") as asked:
-            for pid in ("0", "0000000000", "4294967296", "9999999999", "4294967295\n", "+1", "1_0", " 1"):
-                with self.subTest(pid):
+            for pid in ("0", "0000000000", "4294967296", "9999999999", "4294967295\n", "+1", "1_0", " 1",
+                        None, 2**100, 1, True, 1.0, b"1", ["1"]):  # and what is no text at all
+                with self.subTest(pid=pid):
                     self.assertFalse(card_command.alive(pid, "7"))
             asked.assert_not_called()
             for pid in ("1", "4294967295"):

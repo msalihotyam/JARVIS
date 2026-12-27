@@ -52,8 +52,9 @@ _ANSWER_KEYS = frozenset(("v", "id", "status", "text"))
 _PLAIN = re.compile("[ -~\u00a1-\u00ac\u00ae-\u017f]*")
 # Labels Windows prints a secret behind that the screen does not know, as _plain() writes them, without blanks.
 _LABELS = ("keycontent", "anahtaricerigi", "parola")
-# A secret behind its label, in text as _plain() writes it: a label word with its ending, then a sign, two blanks, a tab
-# or a line end, then anything. "ifre" is sifre also where the code page has no s-cedilla. A false hit costs one output.
+# A secret behind its label, in text as _plain() writes it: a label word with its ending, then any run of characters that
+# are no letter and no digit, but not one plain blank alone, then a value; behind the common signs the value may be signs
+# too. "ifre" is sifre also where the code page has no s-cedilla. A false hit costs one output.
 _GAP = r"[\W_]{0,8}"
 _SECRET = re.compile(
     r"(?:(?:pass(?:wd|GAP(?:word|phrase))|pwd|parola|ifre|secret|token|(?:api|access)GAPkey|keyGAP(?:content|material)"
@@ -61,6 +62,7 @@ _SECRET = re.compile(
     r"|pin(?:GAP(?:code|kod|no|num)\w{0,40}|\s?['\u2019\d_]\w{0,40}|s|i(?:m|niz)?)?)"  # not every word that holds "pin"
     r"(?:\s?\([^()\r\n]{0,40}\))?"
     r"(?:[^\w:=\r\n]{0,80}[:=>|]\s*\S|[\"'`\])>*#]{0,8}(?:\s\s+|[\t\r\n])\S"
+    r"|(?! [^\W_])[\W_]++\w"
     r"|[^\n]{0,200}\n\s*-{3})".replace("GAP", _GAP))  # the head of a table
 # Every character the output may hold: ASCII, the Turkish letters, box drawing and a few signs. Closed on purpose: any
 # other one can hide a key, look like another letter or show nothing, so it withholds the whole output.
@@ -166,7 +168,7 @@ def born_of(pid):
 
 def alive(pid, born):
     """True only when the process an ask names (both as the ask writes them) certainly still runs."""
-    if re.fullmatch("[0-9]{1,10}", pid) is None or not 1 <= int(pid) <= 0xFFFFFFFF:
+    if type(pid) is not str or re.fullmatch("[0-9]{1,10}", pid) is None or not 1 <= int(pid) <= 0xFFFFFFFF:
         return False  # Windows would cut a longer number down to that of another process
     return born != "" and born_of(int(pid)) == born
 
@@ -247,13 +249,14 @@ def _labelled(text):
 def _readings(said, marked):
     """Every way the two streams can be read; each screen has to pass each of them.
 
-    Each stream alone and both in either order (a key may cross them, and either may have come first), with the lines as
-    they are and put together. The same for the runner's other reading of the bytes, where a letter of the console's code
-    page can hide a key: with its marks, and without every character that is not known.
+    Each stream alone and both in either order (a key may cross them, and either may have come first), on lines of their
+    own and with nothing between them, with the lines as they are and put together. The same for the runner's other
+    reading of the bytes, where a letter of the console's code page can hide a key: with its marks, and without every
+    character that is not known.
     """
     found = []
     for out, err in (said, marked, [_OTHER.sub("", part) for part in marked]):
-        for text in (out, err, f"{out}\n{err}", f"{err}\n{out}"):
+        for text in (out, err, f"{out}\n{err}", f"{err}\n{out}", out + err, err + out):
             found += text, "".join(line.strip() for line in text.splitlines())
     return list(dict.fromkeys(found))
 
