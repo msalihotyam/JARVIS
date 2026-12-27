@@ -1,0 +1,345 @@
+"""FUCRASH1: the PC loses power while the built service works; what Salih meets at the next start.
+
+Every journey is service_host.build with the real modules over one folder. cut() copies that folder while the
+service still runs, so nothing of a clean stop gets into the copy: that is what a power cut leaves on the disk.
+The next start is built over the copy. Fakes only at the edge: brain, Telegram transport, voice, clock, processes.
+"""
+from __future__ import annotations
+
+import itertools
+import os
+import shutil
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest import mock
+
+from jarvis import brain_port, day_summary, job_sources, run_registry, talk_tg_wire, talk_topics, telegram_client
+from jarvis.face import keystore, port, service_config, service_host
+from tests.test_ac8_acceptance import Wire
+from tests.test_face_host_feed import make_root
+from tests.test_face_local_service import until
+from tests.test_face_service_host import (Brain, IntakeLaunch, WorkLaunch, _no_home_dictation, _no_tts, known_usage,
+                                          put_brief, start_parts)
+from tests.test_first_use_tgmed import CHAT
+from tests.test_job_sources import deny_list
+from tests.test_talk_tg_in import text as phone_text
+from tests.test_talk_tg_wire import Reader
+
+NOW = 1_800_000_000
+HOUR = 3600
+REAL_CLIENT = telegram_client.TelegramClient
+
+
+class Echo(Brain):
+    """Answers "cevap <text>"; a text with "bekle" in it is held until the case ends."""
+
+    def __init__(self, gate):
+        self.gate, self.asked = gate, []
+
+    def ask(self, text, *_a, **_k):
+        self.asked.append(str(text))
+        if "bekle" in str(text):
+            self.gate.wait(30)
+        return brain_port.Reply("cevap " + str(text), False, brain_port.Counters(0, 0.0, 0, 0))
+
+
+class CrashCase(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(os.path.realpath(make_root(self)))
+        deny_list(self, self.root)
+        self.saved, self.wall, self.phone = {}, [NOW], Wire()
+        self.gate, self.lock, self.ticks = threading.Event(), threading.Lock(), itertools.count(100_000)
+        known_usage(self)
+        self.enterContext(mock.patch.object(job_sources.make, "__defaults__",
+                                            (lambda: self.wall[0], *job_sources.make.__defaults__[1:])))
+        self.enterContext(mock.patch.object(
+            talk_tg_wire.telegram_client, "TelegramClient",
+            lambda *args, **more: REAL_CLIENT(*args, **{**more, "transport": self.phone})))
+        self.addCleanup(self.gate.set)
+
+    @property
+    def state(self):
+        return self.root / "talk" / "state"
+
+    def clock(self):
+        with self.lock:
+            return next(self.ticks) / 100
+
+    def start(self, telegram=False, live=False, want=None, **more):
+        """One start of the program over self.root; want is the refusal a start may give."""
+        talk_topics._STORES.clear()  # a new process holds no store yet
+        self.brain, self.intake, self.work, self.said = Echo(self.gate), IntakeLaunch(), WorkLaunch(), []
+        saved = self.saved
+        store = NS(load=lambda *_a: keystore.DeviceKey(saved["key"]) if "key" in saved else port.Refusal("missing"),
+                   load_address=lambda *_a: saved.get("addr", port.Refusal("missing")),
+                   save=lambda key: saved.update(key=key), save_address=lambda ip, p: saved.update(addr=(ip, p)))
+
+        def serve(_svc, _registry, _bind, _port, _interfaces, _sink, local_device=None, **_options):
+            saved["device"] = local_device
+            ready = threading.Event()
+            ready.set()
+            return NS(listening=ready, stop=lambda *_a: "stopped")  # in-process: nothing binds
+
+        brain = self.brain
+        parts = {"store": lambda: store, "brain": lambda: brain, "clock": self.clock, "wall": lambda: self.wall[0],
+                 "secret_reader": Reader(), "serve": serve, "out_root": lambda *_a: None, "phone_interval": 0.01,
+                 "dictation": _no_home_dictation, "tts": _no_tts, **start_parts(self.intake, self.work), **more}
+        del parts["cards"]  # the card file of the product, under this root
+        config = service_config.ServiceConfig(port=47123, brain_live=live, telegram_live=telegram,
+                                              telegram_chat=CHAT if telegram else None)
+        self.host = host = service_host.build(self.root, config, parts)
+        self.addCleanup(host.stop, 5.0)
+        got = host.start(self.said.append)
+        self.assertEqual(want, got and (got.step, got.reason), self.said)
+        return host
+
+    def cut(self):
+        """The power goes: the disk as it is now is all the next start gets."""
+        old, new = self.root, Path(os.path.realpath(self.enterContext(tempfile.TemporaryDirectory()))) / "jarvis"
+
+        def copy(src, dst):
+            try:
+                shutil.copy2(src, dst)
+            except PermissionError:  # the byte an open lock holds; the file is there after a cut, the lock is not
+                Path(dst).write_bytes(b"")
+        shutil.copytree(old, new, copy_function=copy)
+        host, self.root, self.phone, updates = self.host, new, Wire(), self.phone.updates
+        self.phone.updates = list(updates)
+        self.gate.set()
+        self.assertEqual("stopped", host.stop(5.0))
+        self.gate.clear()
+        deny_list(self, self.root)
+
+    # -- what Salih does and sees
+
+    def view(self):
+        return self.host._service.view(port.LOCAL_DEVICE)
+
+    def texts(self):
+        return [row.text for row in self.view().rows]
+
+    def press(self, name, **fields):
+        return self.host._service.send({"name": name, **fields}, port.LOCAL_DEVICE)
+
+    def say(self, words):
+        self.assertNotIsInstance(self.press("send_text", text=words), port.Refusal)
+
+    def talk(self, *words):
+        for word in words:
+            self.say(word)
+            self.sees("cevap " + word)
+
+    def sees(self, words):
+        self.assertTrue(until(lambda: words in self.texts()), str(self.texts())[-300:])
+
+    def rows(self, *want):
+        """The screen fills a moment after the start."""
+        until(lambda: self.texts() == list(want))
+        self.assertEqual(list(want), self.texts())
+
+    def card(self):
+        """Başlat on the first Kalanlar row, up to its open plan card."""
+        self.assertTrue(until(lambda: getattr(self.view(), "remaining_ids", ())))
+        item = self.view().remaining_ids[0]
+        put_brief(self.root, item)
+        got = self.press("remaining_start", item_id=item)
+        self.assertNotIsInstance(got, port.Refusal, got)
+        self.assertTrue(until(lambda: self.view().open_cards), self.texts())
+        return next(iter(self.view().open_cards))
+
+    def works(self):
+        """The rest is not blocked: a new message is answered."""
+        self.talk("yeni soru")
+
+    def tear(self, name, drop=None, tail=b""):
+        """The last write into name reached the disk only in part."""
+        path = self.state / name if "/" not in name else self.root / name
+        raw = path.read_bytes()
+        self.assertTrue(raw.endswith(b"\n"), name)
+        path.write_bytes(raw + tail if drop is None else raw[:-drop])
+        return raw
+
+
+HALF = "Bu tur yarım kaldı. Yeniden gönderebilirsin."
+
+
+class NothingTwiceTests(CrashCase):
+    """What must not happen after the cut."""
+
+    def test_neg_a_question_cut_before_its_answer_is_shown_as_half_and_not_asked_again(self):
+        self.start()
+        self.talk("bir")
+        self.say("bekle iki")
+        self.assertTrue(until(lambda: "bekle iki" in self.brain.asked))
+        self.cut()
+        self.start()
+        self.rows("bir", "cevap bir", "bekle iki", HALF)
+        self.works()
+        self.assertEqual(["yeni soru"], self.brain.asked)
+
+    def test_neg_an_answered_phone_message_is_not_answered_a_second_time(self):
+        self.phone.updates.append(phone_text(1, "selam", chat=CHAT))
+        self.start(telegram=True, live=True)
+        self.assertTrue(until(lambda: "cevap selam" in str(self.phone.lines)))
+        self.cut()
+        self.phone.updates.append(phone_text(2, "ikinci", chat=CHAT))
+        self.start(telegram=True, live=True)
+        self.assertTrue(until(lambda: "cevap ikinci" in str(self.phone.lines)), str(self.phone.lines)[-300:])
+        self.assertNotIn("cevap selam", str(self.phone.lines))
+        self.assertEqual(["ikinci"], self.brain.asked)
+
+    def test_neg_a_phone_message_cut_before_its_answer_is_answered_once(self):
+        self.phone.updates.append(phone_text(1, "bekle", chat=CHAT))
+        self.start(telegram=True, live=True)
+        self.assertTrue(until(lambda: "bekle" in self.brain.asked))
+        self.cut()
+        self.gate.set()
+        self.phone.updates.append(phone_text(2, "ikinci", chat=CHAT))
+        self.start(telegram=True, live=True)
+        self.assertTrue(until(lambda: "cevap ikinci" in str(self.phone.lines)), str(self.phone.lines)[-300:])
+        self.assertEqual(1, str(self.phone.lines).count("cevap bekle"))
+        self.assertEqual(1, self.brain.asked.count("bekle"))
+
+    def test_neg_the_evening_summary_is_not_sent_twice_with_the_clock_an_hour_behind(self):
+        evening = next(NOW + h * HOUR for h in range(24) if day_summary.local_minute(NOW + h * HOUR) >= 21 * 60 + 30)
+        self.wall[0] = evening
+        self.phone.updates.append(phone_text(1, "selam", chat=CHAT))
+        self.start(telegram=True, live=True)
+        self.assertTrue(until(lambda: "Bugün" in str(self.phone.lines)), str(self.phone.lines)[-300:])
+        self.cut()
+        for number, now in ((2, evening - HOUR), (3, evening)):
+            self.wall[0] = now
+            self.phone.updates.append(phone_text(number, f"soru {number}", chat=CHAT))
+            if number == 2:
+                self.start(telegram=True, live=True)
+            self.assertTrue(until(lambda n=number: f"cevap soru {n}" in str(self.phone.lines)))
+        self.assertNotIn("Bugün", str(self.phone.lines))
+
+    def test_neg_a_plan_card_open_at_the_cut_is_not_taken_as_approved(self):
+        self.start()
+        card = self.card()
+        self.cut()
+        self.start()
+        self.assertIsInstance(self.press("card_tap", card_id=card, choice="approve"), port.Refusal)
+        self.works()
+        self.assertEqual([], self.work.calls)
+        self.assertTrue(self.card())  # Başlat brings a card to decide on again
+
+    def test_neg_a_job_running_at_the_cut_is_shown_as_unknown_and_not_run_again(self):
+        for back in (0, HOUR):
+            with self.subTest(clock_behind=back):
+                self.running_job_cut(back)
+
+    def running_job_cut(self, back):
+        self.wall[0] = NOW
+        if back:  # the second round gets a folder of its own
+            self.host.stop(5.0)
+            self.root = Path(os.path.realpath(make_root(self)))
+            deny_list(self, self.root)
+        self.start()
+        self.press("card_tap", card_id=self.card(), choice="approve")
+        self.assertTrue(until(lambda: self.work.calls))
+        argv = [str(a) for a in self.work.calls[0]]
+        run = argv[argv.index("--run") + 1]
+        self.cut()
+        self.wall[0] = NOW - back
+        sweep = Sweep(run)
+        db = self.root / "data" / "jarvis.db"  # a file of this temp root: the start only looks if it is there
+        db.parent.mkdir(exist_ok=True)
+        db.write_bytes(b"x")
+        self.start(work=start_parts(self.intake, sweep)["work"])
+        self.assertTrue(until(lambda: "bilinmiyor" in self.day()), self.day())
+        self.assertNotIn("bitti", self.day())
+        self.works()
+        self.assertEqual([True], ["recover" in argv for argv in sweep.calls])  # the sweep, and no second run
+
+    def day(self):
+        return str(self.host.day_text(self.wall[0]))
+
+
+class BrokenFileTests(CrashCase):
+    """A file left half written does not stop the start nor the next message."""
+
+    def busy(self):
+        self.start()
+        self.talk("bir")
+        self.press("card_tap", card_id=self.card(), choice="approve")
+        self.assertTrue(until(lambda: self.work.calls))
+        self.cut()
+
+    def test_the_last_message_line_half_written_leaves_the_earlier_messages_on_the_screen(self):
+        self.start()
+        self.talk("bir", "iki")
+        self.cut()
+        self.tear("talk/pc_keyed.jsonl", drop=7)
+        self.start()
+        self.rows("bir", "cevap bir", "iki", HALF)
+        self.works()
+        self.assertEqual(["yeni soru"], self.brain.asked)
+        self.cut()  # and the line written after the broken one is still read
+        self.start()
+        self.sees("cevap yeni soru")
+
+    def test_a_half_written_turn_journal_does_not_block_the_start(self):
+        self.busy()
+        self.tear("turn_jobs.jsonl", drop=8)
+        self.start()
+        self.sees("cevap bir")
+        self.works()
+        self.assertEqual([], self.work.calls)
+
+    def test_a_topics_file_that_cannot_be_read_is_told_and_does_not_block_the_rest(self):
+        self.start()
+        self.talk("bir")
+        self.cut()
+        (self.state / "topics.json").write_bytes(b'{"vers')
+        self.start()
+        self.assertIn("konular: unavailable", self.said)
+        self.works()
+
+    def test_leftover_temporary_and_lock_files_change_nothing(self):
+        self.start()
+        self.talk("bir")
+        device = self.saved["device"]
+        self.cut()
+        for name in ("topics.json.part", "day_tick.txt.tmp", "devices.json.tmp", "devices.lock", "remaining.json.0.tmp",
+                     "telegram_intake.txt.0.tmp", "plan_cards.jsonl.lock"):
+            path = self.state / name
+            if not path.exists():
+                path.write_bytes(b'{"half')
+        self.start()
+        self.rows("bir", "cevap bir")
+        self.assertEqual(device, self.saved["device"])  # this PC is still the paired one
+        self.works()
+
+    def test_a_half_written_running_record_is_replaced_by_the_next_start(self):
+        folder = self.root / "build" / "run"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "service_host.json").write_bytes(b'{"schema": 1, "ki')
+        self.assertIsInstance(run_registry.read_all(self.root), run_registry.Refused)
+        self.assertIsInstance(run_registry.register(self.root, "service_host"), run_registry.Ok)
+        got = run_registry.read_all(self.root)
+        self.assertEqual([os.getpid()], [record.pid for record in got.records])
+
+
+class Sweep(WorkLaunch):
+    """The start sweep of the work child: it reports the run that was open at the cut as swept."""
+
+    def __init__(self, run):
+        super().__init__()
+        self.run = run
+
+    def __call__(self, argv, *more, **fields):
+        got = super().__call__(argv, *more, **fields)
+        argv = [str(a) for a in argv]
+        if "recover" in argv:
+            Path(argv[argv.index("--report") + 1]).write_text(
+                '{"end": "done", "runs": ["%s"]}' % self.run, encoding="utf-8")
+        return got
+
+
+if __name__ == "__main__":
+    unittest.main()
