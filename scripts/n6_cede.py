@@ -106,7 +106,8 @@ class Turn(NamedTuple):
 
 
 def ceded(group: object, desk: Desk) -> Ceded:
-    """On only for a signed group in a signed Phase 3. Reads everything again on every call; never raises."""
+    """On only for a signed group in a signed Phase 3; never raises. Every call reads the files again. Phase 3 is
+    judged again when one byte of them changed; else its gate may give the answer it kept for the same bytes."""
     try:
         if type(group) is not str or group not in GROUPS:
             return Ceded(False, "unknown_group")

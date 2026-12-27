@@ -180,6 +180,7 @@ class Record(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name).resolve()
+        gate._kept = None  # no answer of another test
         self.inputs = self.dir / "packet.md.inputs"
         self.inputs.mkdir()
         self.load(self.blank, self.files)
@@ -1134,6 +1135,195 @@ class BoundaryTest(Record):
         for key in ("packet", "inputs", "signature"):
             each(self, HOSTILE_PATH_PARTS, lambda part, key=key: self.assertFalse(
                 gate.phase3_open(**{**fine, key: f"{self.dir}/{part}"}).on))
+
+
+class KeptAnswerTest(Record):
+    """The "on" answer that the process keeps for the same bytes. ``builds`` counts the packets it builds."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.deny = self.dir / "deny.json"  # a copy: these tests change it
+        self.deny.write_bytes(builder.dora_screen.DENY_PATH.read_bytes())
+        self.code = [self.dir / "gate_copy.py", self.dir / "pack_copy.py"]
+        for file, module in zip(self.code, (gate, pack), strict=True):
+            file.write_bytes(Path(module.__file__).read_bytes())
+        rebuild = mock.Mock(side_effect=gate._rebuild)
+        for target, name, value in ((gate, "_rebuild", rebuild), (builder.dora_screen, "DENY_PATH", self.deny),
+                                    (gate, "__file__", str(self.code[0])), (pack, "__file__", str(self.code[1]))):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.rebuild = rebuild
+
+    def builds(self, ask: Callable[[], object] | None = None) -> int:
+        """How often this question builds the packet."""
+        before = self.rebuild.call_count
+        (ask or self.ask)()
+        return self.rebuild.call_count - before
+
+    def keep(self) -> None:
+        """An "on" answer is kept: the same question does not build."""
+        self.assertTrue(self.ask().on)
+        self.assertEqual(self.builds(), 0)
+
+    def every_file(self) -> list[Path]:
+        return [*map(self.path, FILES), *sorted(self.inputs.iterdir())]
+
+    def test_neg_one_changed_byte_in_any_input_is_judged_anew(self) -> None:
+        self.assertEqual(len(self.every_file()), 4 + len(self.files))
+        for file in self.every_file():
+            with self.subTest(file=file.name):
+                old, st = file.read_bytes(), file.stat()
+                self.keep()
+                file.write_bytes(bytes([old[0] ^ 1]) + old[1:])
+                os.utime(file, ns=(st.st_atime_ns, st.st_mtime_ns))  # the size and the time say nothing
+                with mock.patch.object(gate, "_judge", wraps=gate._judge) as judge:
+                    self.assertFalse(self.ask().on)
+                self.assertEqual(judge.call_count, 1)
+                file.write_bytes(old)
+
+    def test_neg_changed_code_or_deny_list_is_judged_anew_and_not_kept(self) -> None:
+        for file in (*self.code, self.deny):
+            with self.subTest(file=file.name):
+                old = file.read_bytes()
+                self.keep()
+                file.write_bytes(old + b"\n")
+                self.assertEqual(self.builds(), 1)
+                # other code than the loaded code keeps nothing; another deny list is one more input
+                self.assertEqual(self.builds(), int(file != self.deny))
+                file.write_bytes(old)
+
+    def test_neg_an_extra_file_in_the_inputs_folder_is_judged_anew(self) -> None:
+        for name in ("other.txt", "baseline.json.absent", "sub"):
+            with self.subTest(name=name):
+                self.keep()
+                extra = self.inputs / name
+                extra.mkdir() if name == "sub" else extra.write_bytes(b"")
+                self.off("inputs_file_list")
+                extra.rmdir() if name == "sub" else extra.unlink()
+
+    def test_neg_a_missing_file_is_judged_anew(self) -> None:
+        for file in self.every_file():
+            with self.subTest(file=file.name):
+                old = file.read_bytes()
+                self.keep()
+                file.unlink()
+                self.assertFalse(self.ask().on)
+                file.write_bytes(old)
+
+    def test_neg_a_removed_signature_closes_at_the_next_question(self) -> None:
+        self.keep()
+        self.path("signature").unlink()
+        self.off("signature_missing")
+
+    def test_neg_a_link_in_place_of_a_file_is_not_answered_from_memory(self) -> None:
+        aside = self.dir / "aside"
+        for file in self.every_file():
+            with self.subTest(file=file.name):
+                self.keep()
+                os.link(file, aside)  # the same bytes under a second name
+                with mock.patch.object(gate, "_judge", wraps=gate._judge) as judge:
+                    self.ask()
+                    self.ask()
+                self.assertEqual(judge.call_count, 2)
+                aside.unlink()
+        self.keep()
+        self.inputs.rename(aside)  # the same folder behind a link
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(aside), str(self.inputs))
+            self.addCleanup(os.rmdir, self.inputs)
+        else:
+            self.inputs.symlink_to(aside)
+        self.off("inputs_link")
+
+    def test_neg_unreadable_or_oversize_is_judged_anew(self) -> None:
+        real = os.lstat
+        for file in self.every_file():
+            def denied(path: Path, name: str = file.name) -> os.stat_result:
+                if Path(path).name == name:
+                    raise PermissionError(13, "denied")
+                return real(path)
+            with self.subTest(file=file.name):
+                self.keep()
+                with mock.patch.object(n6_gate, "_lstat", denied):
+                    self.assertFalse(self.ask().on)
+        question = (self.path("packet"), self.inputs, [self.path("verdict1"), self.path("verdict2")],
+                    self.path("signature"))
+        self.assertIsNotNone(gate._state(*question))
+        caps = {"packet.md": gate.PACKET_CAP, self.deny.name: gate.SOURCE_CAP, **pack.INPUT_CAPS}
+        for file in (*self.every_file(), self.deny):
+            with self.subTest(oversize=file.name):  # refused by its size
+                old = file.read_bytes()
+                os.truncate(file, caps.get(file.name, n6_gate.CAP) + 1)
+                self.assertIsNone(gate._state(*question))
+                file.write_bytes(old)
+        for file in self.code:
+            with self.subTest(file=file.name):
+                self.keep()
+                with mock.patch.object(gate, "SOURCE_CAP", file.stat().st_size - 1):
+                    self.assertEqual(self.builds(), 1)
+
+    def test_neg_a_refusal_is_never_kept(self) -> None:
+        self.keep()
+        self.put("verdict2", verdict="fail")
+        for _ in range(2):
+            self.assertEqual(self.builds(lambda: self.off("verdict2_not_pass")), 1)
+        self.assertIsNone(gate._kept)
+        self.put("verdict2")  # the bytes of the earlier "on": it is no longer the last answer
+        self.assertEqual(self.builds(), 1)
+
+    def test_neg_a_file_that_changes_during_the_judgement_is_not_kept(self) -> None:
+        real = gate._check_signature
+
+        def withdrawn(path: Path, digest: str) -> None:
+            real(path, digest)
+            self.path("signature").unlink()
+        with mock.patch.object(gate, "_check_signature", withdrawn):
+            self.assertTrue(self.ask().on)
+        self.assertIsNone(gate._kept)
+        self.off("signature_missing")
+
+    def test_neg_only_one_answer_is_kept(self) -> None:
+        self.keep()
+        first = gate._kept
+        self.put("verdict2", judge="chatgpt")
+        self.keep()
+        self.assertNotEqual(gate._kept, first)
+        self.put("verdict2")
+        self.assertEqual(self.builds(), 1)
+
+    def test_neg_other_paths_or_forms_of_the_question_are_judged(self) -> None:
+        names = [self.path("packet"), self.inputs, ["a", "b"], self.path("signature")]
+        for name, copy_of in (("a", "verdict1"), ("b", "verdict2"), ("c", "signature")):
+            (self.dir / name).write_bytes(self.path(copy_of).read_bytes())
+        with contextlib.chdir(self.dir):
+            self.assertTrue(gate.phase3_open(*names).on)
+            self.assertEqual(self.builds(lambda: gate.phase3_open(*names)), 0)
+            result = gate.phase3_open(names[0], names[1], "ab", names[3])  # type: ignore[arg-type]
+            self.assertEqual((result.on, result.reason), (False, "verdict_count"))
+            self.assertTrue(gate.phase3_open(*names).on)
+            self.assertEqual(self.builds(lambda: gate.phase3_open(*names[:3], self.dir / "c")), 1)
+
+    def test_neg_a_gate_that_cannot_read_its_own_source_keeps_nothing(self) -> None:
+        spec = importlib.util.spec_from_file_location("n6_phase3_gate_blind", ROOT / "scripts" / "n6_phase3_gate.py")
+        blind = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: blind}), \
+                mock.patch.object(n6_gate, "_lstat", side_effect=PermissionError(13, "denied")):
+            spec.loader.exec_module(blind)
+        self.assertIsNone(blind._LOADED)
+        with mock.patch.object(gate, "_LOADED", blind._LOADED):
+            self.assertEqual([self.builds(), self.builds()], [1, 1])
+
+    def test_the_same_files_are_not_built_twice(self) -> None:
+        self.assertEqual([self.builds() for _ in range(4)], [1, 0, 0, 0])
+
+    def test_the_kept_answer_equals_the_fresh_one(self) -> None:
+        fresh = self.ask()
+        self.assertEqual(self.builds(lambda: self.assertEqual(self.ask(), fresh)), 0)
+        gate._kept = None
+        self.assertEqual(self.ask(), fresh)
+        self.assertEqual(fresh, gate.Phase3(True, "signed", hashlib.sha256(self.filled.encode("utf-8")).hexdigest()))
 
 
 if __name__ == "__main__":
