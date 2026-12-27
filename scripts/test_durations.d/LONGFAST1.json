@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_local_service.IdleRuleTests": 0.1,
+    "tests.test_face_local_service.LongTopicPacketTests": 12.5,
+    "tests.test_face_local_service.PageStepTests": 0.2,
+    "tests.test_face_local_service.TopicSnapshotTests": 0.1,
+    "tests.test_long_talk.LongUseTests": 53.4,
+    "tests.test_talk_packet.LongTopicTests": 0.6
+  }
+}

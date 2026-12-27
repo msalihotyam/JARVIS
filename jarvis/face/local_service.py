@@ -42,7 +42,7 @@ from jarvis.job_registry import TITLE_CAP, Job, build_view, make_job
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
 from jarvis.talk_core import start
 from jarvis.talk_focus import Action, Decision, Intent, Proposal
-from jarvis.talk_packet import Packet, build_packet
+from jarvis.talk_packet import Packet, build_packet, turn_size
 
 if os.name == "nt":
     import msvcrt
@@ -437,9 +437,13 @@ def _refeed_turns(lines, entry, screen, same=None):
     """Answered earlier turns, oldest first, as packet turns; each text passes the Dora screen on its own.
 
     TOPICWIRE1: with same, only turns whose question key it answers True for (a retried turn: its target's key).
+    LONGFAST1: walked from the newest; once the kept texts alone are over the packet's budget no older one can stand
+    in it, so the walk ends. The text that went over stays in: the builder drops it, and the packet is as before.
     """
-    turns = []
-    for line in sorted(lines.values(), key=lambda x: (x.time, x.key)):
+    turns, size = [], 0
+    for line in sorted(lines.values(), key=lambda x: (x.time, x.key), reverse=True):
+        if size > REFEED_BUDGET_CHARS:
+            break
         if not line.key.startswith("in:pc:") or line.key == entry:
             continue  # reply lines, notes and this turn's own question
         ask = lines.get("in:pc:" + line.text) if line.kind == "retry" else line
@@ -448,10 +452,11 @@ def _refeed_turns(lines, entry, screen, same=None):
             continue  # refused, failed, gated or unanswered: never fed
         if same is not None and same(ask.key) is not True:
             continue  # another topic's turn, or one whose topic is not known
-        for role, said in (("user", ask.text), ("jarvis", reply.text)):
+        for role, said in (("jarvis", reply.text), ("user", ask.text)):
             if type(said) is str and said.strip() and said != DORA_NOTE and screen(said) is True:
                 turns.append({"focus": REFEED_FOCUS, "role": role, "text": said})  # a Dora hit drops this text only
-    return turns
+                size += turn_size(role, said)
+    return turns[::-1]
 
 
 def _attach_ids(source, entry, screen=None):
@@ -623,6 +628,7 @@ class LocalService:
         self._fix_n, self._fixes = 0, queue.Queue(CORRECTIONS_DEPTH)  # (job id, correction id, text)
         self._unread = True  # until the core has read the log once (its now is set then, a failed read leaves it 0)
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
+        self._built = None  # LONGFAST1: what self._view was built from (_sources); None: build at the next publish
         self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok",
                              topic_switch=self._focus is not None, jobs=self._job_pane(),
                              speech_available=self._speaker is not None)
@@ -1623,11 +1629,16 @@ class LocalService:
             pass
 
     def _turn_topics(self):
-        """TOPICWIRE1: turn key -> topic title or None, never raising; None when the store keeps no turns."""
+        """TOPICWIRE1: turn key -> topic title or None, never raising; None when the store keeps no turns.
+        LONGFAST1: one pass over the log asks one snapshot of the store, where the store gives one."""
         try:
             read = self._focus.topic_of
         except Exception:  # noqa: BLE001 - no store, or a FocusState: every turn is one conversation, as before
             return None
+        try:
+            read = getattr(self._focus, "turn_topics", lambda: read)()
+        except Exception:  # noqa: BLE001 - fail closed: every topic is unknown
+            read = None
 
         def topic_of(key):
             try:
@@ -1921,22 +1932,46 @@ class LocalService:
 
         This in-window service is the service: its link is "ok" while it runs, "unknown" once stopped.
         """
-        vm = self._phone_view(self._present(self._all_entries()))
+        sources = self._sources()  # taken before the build: a change during it is seen at the next publish
+        built = self._present(self._all_entries(), sources[-1])
+        bound = self._bound(built)
+        vm = self._phone_view(built)
         if type(vm) is ViewModel:
-            self._view = vm
+            self._view, self._built = vm, (*sources, bound)
         return vm
 
-    def _present(self, entries):
+    def _sources(self):
+        """LONGFAST1, under _vlock: what a view is built from and can change, but for its rows' chips (_bound).
+        Rows and codes that change in place are copied, so an old value is never compared with itself."""
+        return (self._model, dict(self._fail_codes), [dict(r) for r in self._voice_rows],
+                [dict(r) for r in self._card_lines.values()], [dict(r) for r in self._cards],
+                self._phone_on(), self._inputs())
+
+    def _bound(self, vm):
+        """LONGFAST1: the attachment records behind the shown rows' chips, the upload state included.
+        None: no index, no view, or an index that raises."""
+        try:
+            return [(row.entry_id, self._attach.for_entry(row.entry_id)) for row in vm.rows
+                    if row.entry_id.startswith("in:pc:")]
+        except Exception:
+            return None
+
+    def _inputs(self):
+        """Under _vlock: what present() gets beside the entries, read once per build."""
         alert = self._shown_alert()
         ring = "needs_you" if alert is not None else "thinking" if self._busy else "idle"
         waiting = min(QUEUE_DEPTH, self._waiting()) if self._busy else 0
         link = "unknown" if self._stop.is_set() else "ok"
         pane = self._pane or {}
-        return present(entries, {"ring": ring}, None, self._mode, self._window, link=link, alert=alert,
-                       board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"), proposals=pane.get("proposals"),
-                       topic_switch=self._focus is not None, recap=False, jobs=self._job_pane(),
-                       speech_available=self._speaker is not None, waiting=waiting,
-                       job_detail=self._detail)  # FACESPEAKBIND1A: shared, not private
+        return {"state": {"ring": ring}, "mode": self._mode, "window": self._window, "link": link, "alert": alert,
+                "board": pane.get("board"), "remaining": pane.get("remaining"), "topics": pane.get("topics"),
+                "proposals": pane.get("proposals"), "topic_switch": self._focus is not None, "recap": False,
+                "jobs": self._job_pane(), "speech_available": self._speaker is not None, "waiting": waiting,
+                "job_detail": self._detail}  # FACESPEAKBIND1A: shared, not private
+
+    def _present(self, entries, inputs=None):
+        inputs = dict(self._inputs() if inputs is None else inputs)
+        return present(entries, inputs.pop("state"), None, inputs.pop("mode"), inputs.pop("window"), **inputs)
 
     def _page(self, command, device):
         """FACECILA4C: move this device's window one step older or back to the newest; never another device's.
@@ -1956,10 +1991,16 @@ class LocalService:
             held = self._ends.get(device)
             cur = _anchor_end(held, entries) if held is not None else None
             cur = n if cur is None else cur
-            end = min(cur, max(min(n, WINDOW_ROWS[self._window]), cur - PAGE_ROWS))  # F4: never toward newer rows
+            rows = WINDOW_ROWS[self._window]
+            step = max(1, min(PAGE_ROWS, rows))  # LONGFAST1: no row between two pages
+            end = min(cur, max(min(n, rows), cur - step))  # F4: never toward newer rows
             if 1 <= end < n:  # FACECILA4D F4: end 0 has no last shown entry (entries[-1] would be the newest)
-                while end > 1 and entries[end - 1]["id"].startswith(("voice:", "card:")):
-                    end -= 1  # never held on a voice row: only the last _VOICE_ROWS exist, a lost anchor jumps
+                # never held on a voice row: only the last _VOICE_ROWS exist, a lost anchor jumps
+                loose = [e["id"].startswith(("voice:", "card:")) for e in entries[:cur]]
+                if step == rows and False in loose[end - 1:cur - 1]:  # LONGFAST1: pages do not overlap, so stop short
+                    end += loose[end - 1:].index(False)
+                while end > 1 and loose[end - 1]:
+                    end -= 1
                 self._ends[device] = entries[end - 1]["id"]
         return command
 
@@ -2029,7 +2070,9 @@ class LocalService:
                 self._unread = False
                 for row in (*self._voice_rows, *self._card_lines.values()):
                     row["after"] = self._newest()
-            vm = self._rebuild()
+            # LONGFAST1: nothing changed: the kept view is shown again (the host's phone loop wakes on it), none is built
+            same = self._built == (*self._sources(), self._bound(self._view))
+            vm = self._view if same else self._rebuild()
         self._draw(vm)
 
     def _draw(self, vm):

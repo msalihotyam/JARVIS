@@ -378,7 +378,7 @@ class ShowOlderServiceTests(Case):
     def test_f4_show_older_never_raises_the_end(self):
         svc = self.rig(turns(250, "reply"))
         self.assertIs(type(svc.send({"name": "resize", "size": "small"})), port.Command)
-        for _ in range(8):
+        for _ in range(500 // min(STEP, port.WINDOW_ROWS["small"]) + 2):  # LONGFAST1: a small window steps by its rows
             svc.send({"name": "show_older"}, LOCAL)
         start = ids(svc.view(LOCAL))
         self.assertEqual(port.WINDOW_ROWS["small"], len(start))  # the record start at the small size
@@ -896,9 +896,9 @@ class NewerServiceTests(Case):
                 v0 = svc.view(LOCAL)
                 self.assertEqual((0, 0, w), (v0.folded, v0.newer, len(v0.rows)))
                 self.assertNotIn(b'"newer"', wire.encode_view("b1", 1, v0))  # the newest bytes carry no newer
-                end = n
-                for _ in range(n // STEP + 2):
-                    end = max(w, end - STEP)
+                end, step = n, min(STEP, w)  # LONGFAST1: a step is what the window shows
+                for _ in range(n // step + 2):
+                    end = max(w, end - step)
                     self.assertIs(type(svc.send({"name": "show_older"}, LOCAL)), port.Command)
                     v = svc.view(LOCAL)
                     self.assertEqual((max(0, end - w), n - end, n), (v.folded, v.newer, v.folded + len(v.rows) + v.newer))
@@ -913,6 +913,14 @@ class NewerServiceTests(Case):
         sizes = [s for s in ("ring", "small", "large")
                  if type(svc.send({"name": "resize", "size": s})) is port.Command]
         self.assertTrue({"small", "large"} <= set(sizes))
+        if "ring" in sizes:  # LONGFAST1: no row is shown there, a step is one entry, and end 0 is still no anchor
+            sizes.remove("ring")
+            self.assertIs(type(svc.send({"name": "resize", "size": "ring"})), port.Command)
+            held = [e["id"] for e in ls._entries(svc._model, svc._notes)]
+            for click in range(1, 23):
+                self.assertIs(type(svc.send({"name": "show_older"}, LOCAL)), port.Command)
+                self.assertEqual(held[max(1, 20 - click) - 1], svc._ends[LOCAL])
+            self.assertIs(type(svc.send({"name": "show_newest"}, LOCAL)), port.Command)
         for size in sizes:
             with self.subTest(size=size):
                 self.assertIs(type(svc.send({"name": "resize", "size": size})), port.Command)
@@ -924,7 +932,7 @@ class NewerServiceTests(Case):
                     self.assertEqual((before, 0, 0), (ids(v), v.folded, v.newer))
         big = self.rig(turns(250, "reply"))
         self.assertIs(type(big.send({"name": "resize", "size": "small"})), port.Command)
-        for _ in range(8):
+        for _ in range(500 // min(STEP, port.WINDOW_ROWS["small"]) + 2):
             big.send({"name": "show_older"}, LOCAL)
         start = big.view(LOCAL)
         self.assertEqual(0, start.folded)
@@ -1158,7 +1166,7 @@ class RealPagingTests(Case):
                     else:  # every row fits the window: the click is an explicit no-op
                         self.assertEqual((0, newest), (face.newer, ids(face._vm)))
                     clicks = 1
-                    while face.newer < max(0, total - w) and clicks < total // STEP + 3:  # to the record start
+                    while face.newer < max(0, total - w) and clicks < total // min(STEP, w) + 3:  # to the record start
                         self.assertIsNone(face.showOlder())
                         face.refresh()
                         clicks += 1

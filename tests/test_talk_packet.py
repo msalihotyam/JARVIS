@@ -4,6 +4,7 @@ import sys
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
+from unittest import mock
 
 from jarvis import talk_packet as tp
 from jarvis.talk_packet import DELIMITER, Packet, Refusal, build_packet
@@ -107,6 +108,46 @@ class AcceptanceTests(unittest.TestCase):
         b = build_packet(dict(reversed(list(request().items()))))
         self.assertEqual(a.text.encode("utf-8"), b.text.encode("utf-8"))
         self.assertEqual(build_packet(request(budget=1)), build_packet(request(budget=1)))
+
+
+class LongTopicTests(unittest.TestCase):
+    """LONGFAST1: the oldest turns that do not fit are counted off, not drawn away one by one."""
+
+    TURNS = [{"focus": "f1", "role": ("user", "jarvis")[i % 2], "text": f"t{i}\r\n" + "x\x07" * (i % 9)} for i in range(40)]
+
+    def old(self, budget, turns, snippets):
+        """The trimming as it was: one render per dropped part."""
+        turns, snippets = [(t["role"], tp._clean(t["text"])) for t in turns], list(snippets)
+        while True:
+            text = tp._render("STYLE", "SUMMARY", snippets, turns, "hello jarvis", [])
+            if len(text) <= budget:
+                return text
+            if turns:
+                turns = turns[1:]
+            elif snippets:
+                snippets = snippets[:-1]
+            else:
+                return "over_budget"
+
+    def test_the_trimming_drops_the_same_parts_as_before(self):
+        whole = len(self.old(100_000, self.TURNS, ["snip-a", "snip-b"]))
+        got = set()
+        for budget in range(1, whole + 2):
+            result = build_packet(request(turns=self.TURNS, budget=budget, attachments=[], max_turns=1000))
+            text = result.text if isinstance(result, Packet) else result.reason
+            self.assertTrue(text == self.old(budget, self.TURNS, ["snip-a", "snip-b"]), budget)
+            got.add(text)
+        self.assertGreater(len(got), len(self.TURNS))  # every step of the trimming was met
+
+    def test_a_long_topic_is_drawn_a_few_times(self):
+        with mock.patch.object(tp, "_render", wraps=tp._render) as render:
+            packet(turns=self.TURNS * 50, budget=2000, max_turns=100_000)
+        self.assertLess(render.call_count, 4)
+
+    def test_turn_size_is_what_a_turn_adds_to_the_packet(self):
+        for turns in (self.TURNS[:1], self.TURNS[:7]):
+            more = len(packet(turns=turns + [self.TURNS[8]])) - len(packet(turns=turns))
+            self.assertEqual(tp.turn_size(self.TURNS[8]["role"], self.TURNS[8]["text"]), more)
 
 
 class NegativeTests(unittest.TestCase):

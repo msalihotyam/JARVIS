@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import dora_screen, talk_topics
+from jarvis import dora_screen, talk_packet, talk_topics
 from jarvis.brain_port import BrainPort, Counters, Failure, Reply
 from jarvis.face import pane_feed, pane_values, port, wire
 from jarvis import conv_request
@@ -2850,6 +2850,323 @@ class BrainChoiceTest(Case):
         saved = []
         got = self.ask_with(brain_choice=lambda *a: saved.append(a) or a)
         self.assertEqual((self.PICK, [("opus", "max")]), (got, saved))
+
+
+def old_refeed_turns(lines, entry, screen, same=None):
+    """LONGFAST1: _refeed_turns as it was before (oldest first, every text screened), kept as the reference."""
+    turns = []
+    for line in sorted(lines.values(), key=lambda x: (x.time, x.key)):
+        if not line.key.startswith("in:pc:") or line.key == entry:
+            continue
+        ask = lines.get("in:pc:" + line.text) if line.kind == "retry" else line
+        reply = lines.get("reply:" + line.key[6:])
+        if ask is None or ask.kind != "text" or reply is None or reply.kind != "reply" or reply.text == ls.DORA_NOTE:
+            continue
+        if same is not None and same(ask.key) is not True:
+            continue
+        for role, said in (("user", ask.text), ("jarvis", reply.text)):
+            if type(said) is str and said.strip() and said != ls.DORA_NOTE and screen(said) is True:
+                turns.append({"focus": ls.REFEED_FOCUS, "role": role, "text": said})
+    return turns
+
+
+def old_trim(turns, utterance, budget):
+    """LONGFAST1: the packet's old way: drawn whole, the oldest turn dropped, drawn again until it fits."""
+    turns = [(t["role"], talk_packet._clean(t["text"])) for t in turns]
+    while True:
+        drawn = talk_packet._render("", "", [], turns, talk_packet._clean(utterance), [])
+        if len(drawn) <= budget:
+            return drawn
+        if not turns:
+            return "refused"
+        turns = turns[1:]
+
+
+DORA_WORD = dora_screen.load_deny()[2][0][0]
+
+
+def log_of(rows):
+    return {key: LogLine(key=key, kind=kind, text=text, time=n) for n, (key, kind, text) in enumerate(rows, 1)}
+
+
+def talk_of(pairs):
+    """[(question, answer)] as log rows: in:pc:1, reply:1, in:pc:2, ..."""
+    return [row for n, (ask, said) in enumerate(pairs, 1)
+            for row in ((f"in:pc:{n}", "text", ask), (f"reply:{n}", "reply", said))]
+
+
+class LongTopicPacketTests(unittest.TestCase):
+    """LONGFAST1 F1: a long topic is read from its newest turn back and the brain still gets the same packet."""
+
+    BUDGET = 900
+    NOW = "simdi ne yapalim"
+
+    def setUp(self):
+        self.screen = ls._PortBrain(BrainPort(lambda *a: (0, b"", "s", False), lambda *_: ("brain",), object(), {},
+                                              Tick().now, 30.0, 1000)).screen
+
+    def cases(self):
+        short = talk_of([(f"soru {i}", f"cevap {i}") for i in range(3)])
+        long = talk_of([(f"soru {i} " + "x" * (i % 37), f"cevap {i}\n" + "y" * (i % 53)) for i in range(50)])
+        dora = talk_of([(f"soru {i}" + (f" {DORA_WORD}" if i % 5 == 0 else ""),
+                         f"cevap {i}" + (f" {DORA_WORD}" if i % 7 == 0 else "")) for i in range(60)])
+        retries = []
+        for i in range(1, 41):
+            retries += [(f"in:pc:{i}", "text", f"soru {i}"), (f"reply:{i}", "failed" if i % 3 == 0 else "reply", "c" * i)]
+            if i % 3 == 0:
+                retries += [(f"in:pc:{100 + i}", "retry", str(i)), (f"reply:{100 + i}", "reply", f"yeniden {i}")]
+        odd = talk_of([("a\r\nb\x07" + "\t" * i, " \n" if i % 4 == 0 else "satir\r\n" * (i % 6 + 1)) for i in range(50)])
+        odd += [("in:pc:900", "retry", "yok"), ("reply:900", "reply", "x"), ("in:pc:901", "refused", "r"),
+                ("in:pc:902", "text", ls.DORA_NOTE), ("reply:902", "reply", ls.DORA_NOTE), ("note:903", "note", "n"),
+                ("in:pc:904", "text", "cevapsiz")]
+        yield "none", [], None
+        yield "short", short, None
+        yield "long", long, None
+        yield "dora", dora, None
+        yield "retry", retries, None
+        yield "topics", long, lambda key: int(key[6:]) % 3 == 0
+        yield "topic unknown", long, lambda key: None
+        yield "tiny", talk_of([("a", "b")] * 60), None
+        yield "odd", odd, None
+        yield "one huge newest", long + [("in:pc:990", "text", "z" * 5000), ("reply:990", "reply", "son")], None
+        yield "one huge oldest", talk_of([("z" * 5000, "ilk")] + [("s", "c")] * 4), None
+
+    def both(self, rows, same, budget):
+        lines = log_of(rows + [("in:pc:999", "text", self.NOW)])
+        with mock.patch.object(ls, "REFEED_BUDGET_CHARS", budget):
+            try:
+                new = ls._refeed(lines, "in:pc:999", self.NOW, self.screen, same=same)
+            except ls._BrainFailed as exc:
+                self.assertEqual(exc.code, "bad_packet")
+                new = "refused"
+        old = old_refeed_turns(lines, "in:pc:999", self.screen, same)
+        return new, old_trim(old, self.NOW, budget) if old else self.NOW, len(old)
+
+    def test_neg_the_packet_is_the_same_as_before_in_every_case(self):
+        cut = 0
+        for name, rows, same in self.cases():
+            for budget in (*range(self.BUDGET, self.BUDGET + 45), 60, 5200, 150_000):
+                new, old, fed = self.both(rows, same, budget)
+                self.assertTrue(new == old, f"{name} at {budget}: {len(new)} and {len(old)} characters")
+                cut += fed > 0 and new.count("\nuser:\n") + new.count("\njarvis:\n") < fed
+        self.assertGreater(cut, 100)  # the comparison did meet the cap, not only packets that hold everything
+
+    def test_neg_a_screened_text_is_never_fed(self):
+        for where in ("ask", "said"):
+            for at in (0, 11):
+                pairs = [[f"soru {i}", f"cevap {i}"] for i in range(12)]
+                pairs[at][where == "said"] += " " + DORA_WORD
+                packet = ls._refeed(log_of(talk_of(pairs) + [("in:pc:999", "text", self.NOW)]), "in:pc:999", self.NOW,
+                                    self.screen)
+                with self.subTest(where=where, at=at):
+                    self.assertNotIn(DORA_WORD, packet)
+                    self.assertIn(f"cevap {at}" if where == "ask" else f"soru {at}", packet)  # its other half stays
+        rows = [("in:pc:1", "text", f"bir {DORA_WORD}"), ("reply:1", "failed", "x"), ("in:pc:2", "retry", "1"),
+                ("reply:2", "reply", "iki"), ("in:pc:999", "text", self.NOW)]
+        packet = ls._refeed(log_of(rows), "in:pc:999", self.NOW, self.screen)
+        self.assertNotIn(DORA_WORD, packet)
+        self.assertIn("iki", packet)
+
+    def test_a_full_packet_ends_the_walk(self):
+        lines = log_of(talk_of([(f"soru {i}", f"cevap {i}") for i in range(2000)]))
+        seen = []
+        with mock.patch.object(ls, "REFEED_BUDGET_CHARS", self.BUDGET):
+            turns = ls._refeed_turns(lines, None, lambda said: seen.append(said) or True)
+        self.assertLess(len(seen), 200)
+        self.assertEqual(turns[-1]["text"], "cevap 1999")
+        self.assertEqual(turns, old_refeed_turns(lines, None, lambda said: True)[-len(turns):])
+
+
+class IdleRuleTests(Case):
+    """LONGFAST1: a publish builds the view only when something it shows changed; no change waits for another one."""
+
+    MODEL = {"turns": [{"id": "1", "kind": "text", "state": "reply", "text": "soru 1", "reply": "cevap 1"},
+                       {"id": "2", "kind": "text", "state": "failed", "text": "soru 2",
+                        "reply": None}]}
+    ALERT = {"id": "a1", "tier": "A", "text": "Kapi acik", "step": "toast"}
+
+    def setUp(self):
+        self.enterContext(mock.patch.object(ls, "IDLE_SECONDS", 3600.0))  # the worker parks: only this test publishes
+        self.model = self.MODEL
+        self.phone, self.alert, self.sent = [True], [None], {}
+        self.jobs, self.starts = VoiceJobs(("j1", "Rapor", "running", True)), StartFake()
+
+    def parked(self, **kw):
+        index = SimpleNamespace(for_entry=lambda entry: self.sent.get(entry, ()), pending=lambda device: ())
+        svc = self.service(phone=lambda aid: None, phone_ready=lambda: self.phone[0], jobs=self.jobs, starts=self.starts,
+                           attention=SimpleNamespace(shown=lambda: self.alert[0], seen=lambda _id: True, command=lambda: None),
+                           **{"attachments": index, **kw})
+        self.assertTrue(until(lambda: svc.counters()["steps"] >= 1))
+        self.tick(svc)
+        return svc
+
+    def tick(self, svc, build=None):
+        """One publish of an equal model (the core makes a new one each second); how often the view was built."""
+        with mock.patch.object(ls, "present", side_effect=build or ls.present) as made:
+            svc._publish(json.loads(json.dumps(self.model)))
+        return made.call_count
+
+    def test_neg_a_change_is_never_missed_by_the_idle_rule(self):
+        svc = self.parked()
+        svc._voice_rows = [{"id": "voice:1", "kind": "text", "after": "in:pc:1", "who": "system", "text": "Ses"}]
+        svc._card_lines = {"card-1": {"id": "voice:2", "kind": "text", "after": "in:pc:1", "who": "system", "text": "Is"}}
+        self.tick(svc)
+
+        def turns(*more):
+            self.model = {"turns": [*self.MODEL["turns"], *more]}
+
+        def put(name, value):
+            return lambda: setattr(svc, name, value)
+
+        order = lambda: [row.entry_id for row in svc.view().rows]  # noqa: E731
+        changes = (
+            ("model", lambda: turns({"id": "3", "kind": "text", "state": "reply", "text": "soru 3", "reply": "c"}), order),
+            ("fail code", lambda: svc._fail_codes.update({"in:pc:2": "timeout"}), lambda: self.texts(svc)),
+            ("busy", put("_busy", True), lambda: svc.view().ring),
+            ("waiting", lambda: svc._queued.update({"in:pc:8", "in:pc:9"}), lambda: svc.view().waiting),
+            ("alert", lambda: self.alert.__setitem__(0, self.ALERT), lambda: svc.view().alert),
+            ("alert step", lambda: self.alert.__setitem__(0, {**self.ALERT, "step": "ring"}), lambda: svc.view().alert),
+            ("alert closed", lambda: self.alert.__setitem__(0, None), lambda: svc.view().alert),
+            ("phone", lambda: self.phone.__setitem__(0, False), lambda: svc.view().phone_ready),
+            ("phone again", lambda: self.phone.__setitem__(0, True), lambda: svc.view().phone_ready),
+            ("sent file", lambda: self.sent.update({"in:pc:1": (Sent("in:pc:1"),)}),
+             lambda: [len(row.chips) for row in svc.view().rows]),
+            ("voice row moved in place", lambda: svc._voice_rows[0].update(after="in:pc:3"), order),
+            ("card line moved in place", lambda: svc._card_lines["card-1"].update(after="in:pc:3"), order),
+            ("card", put("_cards", [{**start_card(1), "id": "card:card-1", "after": "voice:2", "reply_to": "voice:2"}]), order),
+            ("card state in place", lambda: svc._cards[0].update(state="DENIED"),
+             lambda: [(row.text, row.label, row.buttons) for row in svc.view().rows]),
+            ("job", lambda: self.jobs.rows.__setitem__(0, ("j1", "Rapor", "stop_failed", True)), lambda: svc.view().jobs),
+            ("waiting job", lambda: setattr(self.starts, "rows", ((START_ID, "Sirada", 5),)), lambda: svc.view().jobs),
+            ("mode", put("_mode", "sesli" if svc.view().mode == "yazili" else "yazili"), lambda: svc.view().mode),
+            ("window", put("_window", "large"), lambda: svc.view().window),
+            ("detail", put("_detail", (detail_row(),)), lambda: svc.view().job_detail),
+            ("pane", put("_pane", START_PANE), lambda: panes(svc.view())),
+            ("link", svc._stop.set, lambda: svc.view().link),
+        )
+        for name, change, probe in changes:
+            with self.subTest(name):
+                self.assertEqual(self.tick(svc), 0)
+                before = probe()
+                change()
+                self.assertEqual(self.tick(svc), 1)
+                self.assertNotEqual(probe(), before)
+
+    def test_a_change_during_a_build_is_seen_at_the_next_publish(self):
+        svc, real = self.parked(), ls.present
+
+        def slow(*args, **kw):
+            made = real(*args, **kw)
+            self.phone[0] = False  # after the build has read it
+            return made
+
+        self.model = {"turns": self.MODEL["turns"][:1]}
+        self.assertEqual(self.tick(svc, slow), 1)
+        self.assertEqual(self.tick(svc), 1)
+        self.assertIs(svc.view().phone_ready, False)
+        self.assertEqual(self.tick(svc), 0)
+
+    def test_a_refused_build_is_tried_again(self):
+        svc = self.parked()
+        self.model = {"turns": self.MODEL["turns"][:1]}
+        self.assertEqual(self.tick(svc, lambda *a, **k: Refusal("bad_view")), 1)
+        self.assertEqual(self.tick(svc), 1)
+        self.assertEqual(self.texts(svc)[:1], ["soru 1"])
+        self.assertEqual(self.tick(svc), 0)
+
+    def test_an_index_that_raises_or_is_absent_keeps_the_chat(self):
+        broken = SimpleNamespace(for_entry=mock.Mock(side_effect=RuntimeError("x")), pending=lambda device: ())
+        for index in (broken, None):
+            svc = self.parked(attachments=index)
+            self.model = {"turns": self.MODEL["turns"][:1]}
+            self.tick(svc)
+            self.assertIn("soru 1", [row.text for row in svc._view.rows])
+            self.assertEqual(self.tick(svc), 0)
+            self.model = self.MODEL
+
+    def test_the_index_is_asked_for_the_users_rows_only(self):
+        index = SimpleNamespace(for_entry=mock.Mock(return_value=()), pending=lambda device: ())
+        svc = self.parked(attachments=index)
+        self.assertEqual(self.tick(svc), 0)
+        self.assertEqual({call.args[0] for call in index.for_entry.call_args_list}, {"in:pc:1", "in:pc:2"})
+
+    def test_a_window_is_drawn_at_every_publish(self):
+        drawn = []
+        svc = self.parked(view=SimpleNamespace(show=drawn.append))
+        del drawn[:]
+        self.assertEqual([self.tick(svc), self.tick(svc)], [0, 0])
+        self.assertEqual(len(drawn), 2)  # a window that missed a draw gets the next one
+
+
+class TopicSnapshotTests(Case):
+    """LONGFAST1: a pass over the log asks one snapshot; a store without one, or one that raises, is still safe."""
+
+    def reader(self, store):
+        svc = self.service()
+        svc._focus = store
+        return svc._turn_topics()
+
+    def test_a_pass_asks_one_snapshot(self):
+        store = SimpleNamespace(topic_of=mock.Mock(return_value="bir"), turn_topics=mock.Mock(return_value=lambda key: "iki"))
+        read = self.reader(store)
+        store.topic_of.reset_mock()
+        store.turn_topics.reset_mock()
+        read_all = [read(f"in:pc:{i}") for i in range(5)]
+        self.assertEqual(read_all, ["iki"] * 5)
+        store.topic_of.assert_not_called()
+        store.turn_topics.assert_not_called()
+
+    def test_a_store_without_a_snapshot_works_and_a_raising_one_knows_no_topic(self):
+        only = SimpleNamespace(topic_of=lambda key: "bir")
+        self.assertEqual(self.reader(only)("in:pc:1"), "bir")
+        bad = SimpleNamespace(topic_of=lambda key: "bir", turn_topics=mock.Mock(side_effect=OSError("x")))
+        self.assertIsNone(self.reader(bad)("in:pc:1"))
+
+
+class PageStepTests(Case):
+    """LONGFAST1 F2: a step is what the window shows, so every row stands on some page."""
+
+    def walk(self, size, rows, voice=()):
+        self.enterContext(mock.patch.object(ls, "IDLE_SECONDS", 3600.0))
+        svc = self.service()
+        self.assertTrue(until(lambda: svc.counters()["steps"] >= 1))
+        svc._voice_rows = [{"id": f"voice:{i}", "kind": "text", "after": after, "who": "system", "text": f"ses {i}"}
+                           for i, after in enumerate(voice)]
+        svc._window = size
+        svc._publish({"turns": [{"id": f"t{i}", "kind": "text", "state": "reply", "text": f"soru {i}", "reply": f"cevap {i}"}
+                                for i in range(rows)]})
+        every = {e["id"] for e in svc._all_entries()}
+        shown = max(1, ls.WINDOW_ROWS[size])
+        seen, last = set(), None
+        while last != (last := svc._ends.get(LOCAL_DEVICE)) or not seen:
+            seen |= {row.entry_id for row in svc.view(LOCAL_DEVICE).rows[-shown:]}
+            svc._page(Command("show_older"), LOCAL_DEVICE)
+        return svc, every, seen
+
+    def test_every_row_is_on_a_page_with_voice_rows_at_a_border(self):
+        for voice in ((), *([f"in:pc:t{at}"] * 6 for at in (228, 233, 234, 235, 236, 249))):
+            with self.subTest(voice=voice[:1]):
+                svc, every, seen = self.walk("small", 250, voice)
+                self.assertEqual([e["id"] for e in svc._all_entries()].index("voice:0") if voice else 0,
+                                 int(voice[0][7:]) * 2 + 1 if voice else 0)  # they stand inside the record
+                self.assertEqual(sorted(every - seen), [])
+                self.assertLess(len(svc.view(LOCAL_DEVICE).rows), len(every))
+                svc._page(Command("show_newest"), LOCAL_DEVICE)  # one press back to today
+                self.assertEqual(svc.view(LOCAL_DEVICE).newer, 0)
+
+    def test_voice_rows_up_to_the_page_end_do_not_stop_the_way_back(self):
+        svc, every, seen = self.walk("small", 15, ["in:pc:t14"] * 6)  # nothing but voice rows to stop short at
+        self.assertEqual(sorted(every - seen), [])
+        self.assertEqual(svc._ends[LOCAL_DEVICE], "in:pc:t14")
+
+    def test_a_large_window_steps_by_page_rows_and_ends_before_voice_rows(self):
+        for voice, end in (((), "reply:t199"), (["in:pc:t201"] * 6, "in:pc:t201")):
+            with self.subTest(end=end):
+                svc, every, seen = self.walk("large", 250, voice)
+                self.assertEqual(sorted(every - seen), [])
+                svc._page(Command("show_newest"), LOCAL_DEVICE)
+                svc._page(Command("show_older"), LOCAL_DEVICE)
+                self.assertEqual(svc._ends[LOCAL_DEVICE], end)  # its pages overlap: PAGE_ROWS back, then as before
 
 
 if __name__ == "__main__":

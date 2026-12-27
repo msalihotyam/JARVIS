@@ -265,6 +265,46 @@ class UnknownTurnTests(_Case):
         store.open("a")
         self.assertEqual((store.same_topic("in:pc:1"), store.topic_of("in:pc:1")), (False, "Genel"))
 
+    def test_turn_topics_answers_like_topic_of_from_one_read(self):  # LONGFAST1
+        store = self.healthy()
+        store.bind("in:pc:1")
+        store.open("a")
+        store.bind("in:pc:2")
+        store = self.fresh()
+        keys = ("in:pc:1", "in:pc:2", "in:pc:3", "", None, 5, ["x"], "x" * 5000)
+        want = [store.topic_of(key) for key in keys]
+        self.assertEqual(want, ["Genel", "a", None, None, None, None, None, None])
+        with mock.patch.object(store, "_now", wraps=store._now) as reads:
+            read = store.turn_topics()
+            store.bind("in:pc:3")  # after the read: this pass does not see it
+            before = reads.call_count
+            self.assertEqual([read(key) for key in keys], want)
+            self.assertEqual(reads.call_count, before)
+        self.assertEqual(store.turn_topics()("in:pc:3"), "a")
+
+    def test_turn_topics_of_an_unreadable_file_knows_no_turn(self):  # LONGFAST1
+        store = self.healthy()
+        store.bind("in:pc:1")
+        with mock.patch.object(store, "_now", return_value=tt.Refused("unreadable")) as reads:
+            read = store.turn_topics()
+            self.assertEqual([read("in:pc:1"), read("in:pc:2")], [None, None])
+            self.assertEqual(reads.call_count, 1)
+
+    def test_the_snapshot_after_room_was_made_knows_the_newest_turns(self):  # LONGFAST1 over LONGCAPS1
+        store = self.healthy()
+        store.open("a")
+        names = ["in:pc:%d" % i for i in range(9)]
+        with mock.patch.object(tt, "MAX_BOUND", 8):
+            for name in names[:8]:
+                store.bind(name)
+            store.open("b")
+            before = store.turn_topics()
+            self.assertEqual(store.bind(names[8]), "b")  # full: the oldest quarter goes
+            self.assertEqual([before(n) for n in names], ["a"] * 8 + [None])  # one read, taken before
+            for each_store in (store, self.fresh()):
+                read = each_store.turn_topics()
+                self.assertEqual([read(n) for n in names], [None] * 2 + ["a"] * 6 + ["b"])
+
     def test_the_newest_bindings_stay_when_it_is_full(self):
         store = self.healthy()
         store.open("a")

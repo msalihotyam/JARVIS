@@ -179,12 +179,19 @@ class _TopicStore:
             return replace(state, bound=bound), len(state.bound) - len(bound)
         return self._change(step)
 
-    def topic_of(self, entry):
+    def topic_of(self, entry, state=None):
         """The title of the topic the turn key was bound to; None for a turn never bound, a bad key, or a
-        file that cannot be read now."""
-        state = self._now() if _entry_ok(entry) else None
+        file that cannot be read now. state: the read turn_topics() did."""
+        if not _entry_ok(entry):
+            return None
+        state = self._now() if state is None else state
         at = state.bound.get(entry) if type(state) is _State else None
         return None if at is None else state.topics[at]
+
+    def turn_topics(self):
+        """LONGFAST1: topic_of over one read of the file: every key asked of the answer sees the same state."""
+        state = self._now()
+        return lambda entry: self.topic_of(entry, state)
 
     def same_topic(self, entry):
         """True when the turn key was bound to the current topic; an unknown turn, a bad key, or a file

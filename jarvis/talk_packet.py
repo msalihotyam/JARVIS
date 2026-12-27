@@ -135,13 +135,22 @@ def _turn(raw):
     return _text(raw, "focus", required=True), role, _text(raw, "text", required=True)
 
 
+def _part(role, text):
+    return f"{role}:\n{_block(text)}"
+
+
+def turn_size(role: str, text: str) -> int:
+    """LONGFAST1: the characters one turn adds to a packet (its cleaned text, frame and line end)."""
+    return len(_part(role, _clean(text))) + 1
+
+
 def _render(style, summary, snippets, turns, utterance, attachments):
     parts = [
         HEADER,
         "[style reference]", style,
         "[topic summary]", summary,
         "[memory snippets]", *(_block(s) for s in snippets),
-        "[recent turns]", *(f"{role}:\n{_block(text)}" for role, text in turns),
+        "[recent turns]", *(_part(role, text) for role, text in turns),
         "[new utterance]", _block(utterance),
         "[attachments]", _block("\n".join(attachments)),
     ]
@@ -183,7 +192,11 @@ def _build(request):
         if len(text) <= budget:
             return Packet(text)
         if in_focus:
-            in_focus = in_focus[1:]  # oldest turn first
+            over, drop = len(text) - budget, 0  # LONGFAST1: counted, not rendered once per turn
+            while over > 0 and drop < len(in_focus):
+                over -= len(_part(*in_focus[drop])) + 1
+                drop += 1
+            in_focus = in_focus[drop:]  # oldest turn first
         elif snippets:
             snippets = snippets[:-1]  # least relevant snippet next
         else:
