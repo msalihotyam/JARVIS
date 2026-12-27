@@ -69,6 +69,14 @@ class RefusalTests(Base):
             with self.subTest(approved=str(approved)[:8]):
                 self.assert_nothing(write_brief(self.home, ITEM, BRIEF, approved), "other_hash")
 
+    def test_changed_brief_is_refused(self):
+        # Rebuilding fills the missing key, so only the rebuilt brief has the approved hash.
+        loose = replace(BRIEF, acceptance_examples=({"text": "ekrana bak", "manual": True},))
+        whole = replace(BRIEF, acceptance_examples=(clarify.AcceptanceExample("ekrana bak", manual=True),))
+        approved = clarify.brief_hash(whole)
+        self.assertNotEqual(approved, clarify.brief_hash(loose))
+        self.assert_nothing(write_brief(self.home, ITEM, loose, approved), "other_hash")
+
     def test_neg_a_bad_item_id_is_refused(self):
         class Text(str):
             pass

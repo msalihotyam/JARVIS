@@ -102,8 +102,13 @@ def prepare(repo: str | Path, commit: str, dest: str | Path, *, brief: ProjectBr
 
 
 def publish(prepared: Prepared) -> Delivered | DeliverRefused:
-    """Give the prepared folder its name, with one rename; a refusal means nothing was delivered."""
+    """Give the prepared folder its name, with one rename; a refusal means nothing was delivered.
+
+    An equal delivery that is at the place already is the answer, and nothing is moved.
+    """
     if os.path.lexists(prepared.done.folder):
+        if _is_there(prepared):
+            return prepared.done
         return DeliverRefused("destination_exists", "the folder is there already")
     try:
         return _rename(prepared)
@@ -170,8 +175,26 @@ def _rename(prepared: Prepared) -> Delivered:
     try:
         os.rename(prepared.work, prepared.done.folder)  # on Windows this never replaces a target
     except OSError as exc:
+        if _is_there(prepared):  # an equal call was faster, or a mapped drive failed after the rename
+            return prepared.done
         raise DeliverRefused("delivery_failed", f"{type(exc).__name__}: {exc}") from exc
     return prepared.done
+
+
+def _is_there(prepared: Prepared) -> bool:
+    """Whether the place holds an equal delivery: this commit and the same page."""
+    done = prepared.done
+    try:
+        if not _exists_unlinked(done.folder) or not _is_delivery(done):
+            return False
+        try:
+            page = (prepared.work / PAGE).read_bytes()
+        except FileNotFoundError:  # the rename took it to the place
+            return True
+        with open(done.page, "rb") as file:
+            return file.read(len(page) + 1) == page
+    except (DeliverRefused, OSError):  # a link or an unreadable place proves nothing
+        return False
 
 
 def _clear(work: Path, made: tuple[Path, ...]) -> None:

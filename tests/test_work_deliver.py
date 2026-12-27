@@ -606,6 +606,69 @@ class WorkDeliverTests(unittest.TestCase):
         self.assertEqual(before, snapshot(ready.work))
         self.assertEqual(ready.done, work_deliver.publish(ready))
 
+    def test_second_equal_delivery_is_already_delivered(self):
+        first, second = self.prepare(), self.prepare()
+        self.assertEqual(first.done, work_deliver.publish(first))
+        before = snapshot(self.dest)
+        with mock.patch.object(work_deliver.os, "rename") as rename:
+            self.assertEqual(first.done, work_deliver.publish(second))
+        rename.assert_not_called()
+        work_deliver.discard(second)
+        self.assertEqual(before, snapshot(self.dest))
+
+    def test_neg_another_delivery_at_the_place_is_not_already_delivered(self):
+        def page(text):
+            return lambda: (self.dest / PAGE).write_text(text, encoding="utf-8")
+
+        def longer():
+            with open(self.dest / PAGE, "ab") as file:
+                file.write(b"more\n")
+        whole = work_deliver._HEADER + self.first + "\n"
+        ready = self.prepare()
+        for name, spoil in (("another page", page(whole + "another run\n")), ("a longer page", longer),
+                            ("no result", lambda: shutil.rmtree(self.dest / RESULT)),
+                            ("another commit", page(whole.replace(self.first, self.second)))):
+            with self.subTest(name=name):
+                self.assertIsInstance(self.deliver(), Delivered)
+                spoil()
+                self.assertEqual("destination_exists", work_deliver.publish(ready).code)
+                shutil.rmtree(self.dest)
+
+    def test_neg_link_to_an_equal_delivery_is_not_already_delivered(self):
+        ready = self.prepare()
+        there = self.deliver(dest=self.out / "there")
+        _winapi.CreateJunction(str(there.folder), str(self.dest))
+        self.addCleanup(os.rmdir, self.dest)
+        self.assertEqual("destination_exists", work_deliver.publish(ready).code)
+
+    def test_neg_unreadable_prepared_page_is_not_already_delivered(self):
+        ready = self.prepare()
+        self.assertIsInstance(self.deliver(), Delivered)
+        os.remove(ready.work / PAGE)
+        os.mkdir(ready.work / PAGE)
+        self.assertEqual("destination_exists", work_deliver.publish(ready).code)
+
+    def test_rename_that_took_effect_and_failed_is_delivered(self):
+        real = os.rename
+
+        def late(*args):
+            real(*args)
+            raise OSError("the drive is gone")
+        ready = self.prepare()
+        with mock.patch.object(work_deliver.os, "rename", late):
+            self.assertEqual(ready.done, work_deliver.publish(ready))
+
+    def test_equal_delivery_that_wins_the_rename_is_already_delivered(self):
+        real = work_deliver.export_commit
+
+        def slow(*args):
+            real(*args)
+            with mock.patch.object(work_deliver, "export_commit", real):
+                self.assertIsInstance(self.deliver(), Delivered)
+        with mock.patch.object(work_deliver, "export_commit", slow):
+            self.assertEqual(self.dest, self.deliver().folder)
+        self.assertEqual(["teslim"], os.listdir(self.out))
+
     def test_neg_stopped_preparation_leaves_nothing(self):
         before = snapshot(self.home)
         with mock.patch.object(work_deliver, "export_commit", side_effect=KeyboardInterrupt), \

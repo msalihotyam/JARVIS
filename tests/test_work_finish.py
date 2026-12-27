@@ -1025,6 +1025,38 @@ class DeliveryTests(FinishCase):
         self.assertIs(RunState.DONE, self.finish().state)
         self.assertEqual(1, len(self.deliveries))
 
+    def test_refusal_after_rename_keeps_the_claim(self):
+        for refusal in (DeliverRefused("delivery_failed", "OSError: the drive is gone"), Refusal("full", "x")):
+            with self.subTest(refusal=type(refusal).__name__):
+                self.setUp()
+                self.ready()
+
+                def late(run_id, commit, root):
+                    self.deliver(run_id, commit, root)  # the rename took effect
+                    return refusal
+                got = self.finish(deliver=late)
+                self.assertEqual("delivery_unknown", got.code)
+                self.assertIs(RunState.INTEGRATING, self.state())
+                self.assertEqual(["claimed"], [each["delivery"] for each in self.payloads() if "delivery" in each])
+                again = mock.Mock()
+                self.assertIs(RunState.DONE, self.finish(deliver=again).state)
+                again.assert_not_called()  # so there is no second copy
+
+    def test_refusal_with_a_lookup_that_stops_keeps_the_claim(self):
+        self.ready()
+        self.outcome = Refusal("full", "no space")
+        got = self.finish(delivered=mock.Mock(side_effect=OSError("gone")))
+        self.assert_refused("delivery_unknown", got, RunState.INTEGRATING)
+        self.assertEqual(["claimed"], [each["delivery"] for each in self.payloads() if "delivery" in each])
+
+    def test_refusal_with_a_receipt_of_another_commit_gives_the_claim_back(self):
+        self.ready()
+        self.outcome = Refusal("full", "no space")
+        for other in (Delivered("0" * 40, "x"), work_finish.ABSENT, None):
+            with self.subTest(other=other):
+                got = self.finish(delivered=mock.Mock(return_value=other))
+                self.assert_refused("not_delivered", got, RunState.INTEGRATING)
+
     def test_answer_of_the_accept_card_is_the_answer_taken_here(self):
         self.assertIs(accept_card.Answer, Answer)
 

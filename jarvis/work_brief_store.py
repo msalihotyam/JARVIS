@@ -64,6 +64,8 @@ def _checked(brief: object, approved_hash: object) -> bytes | Refused:
         return Refused("empty_slot")
     if type(approved_hash) is not str or approved_hash != clarify.brief_hash(own):
         return Refused("other_hash")
+    if approved_hash != clarify.brief_hash(brief):  # the rebuilding filled something in
+        return Refused("other_hash")
     if len(raw) > work_intake.BRIEF_CAP:
         return Refused("too_big")
     return raw
