@@ -17,12 +17,15 @@ clock chooses the conveyor. After that choice:
   ones) and never gives it to N6, also when the receipt is gone;
 - an act raises after the claim -> the receipt stays and the other side does not act;
 - an act answers ``Acted`` with ``happened`` exactly False -> the receipt is released and what this
-  call remembered is forgotten, so the key is chosen afresh at the next call. Any other answer keeps both.
+  call remembered is forgotten, so the key is chosen afresh at the next call. Any other answer keeps both;
+- N6 proposes nothing for a reason in ``NO_IDS`` and its receipt is gone again -> ``decide`` passes the key
+  back: the conveyor takes the receipt and the ``ci/`` claim itself and acts once (``_pass_back``).
 At most once, not exactly once: a process that dies between the claim and the act leaves the receipt.
 
 Who frees what such a crash left: no one by itself, and no length of time does. Work goes on with a new key:
 - R17R18: ``ci/`` holds one claim per candidate sha; a new candidate sha is free. For the same sha the
-  orchestrator makes sure that no fix lane exists, then deletes its receipt and its ``ci/`` claim;
+  orchestrator makes sure that no fix lane exists, then deletes its receipt and its ``ci/`` claim. A key
+  that was passed back to the conveyor leaves the same two;
 - R31: the claim is per lane and main sha; it no longer counts when main moves. ``reopen`` drops one whose
   lane certainly did not start; after a restart the conveyor asks ``open_claims`` which are left;
 - R26: ``reader/`` holds one receipt per report, by its bytes; a rewritten report is free;
@@ -62,6 +65,8 @@ NOT_WIRED = {
 }
 KEY_CAP = 500
 MEMORY_CAP = 1000
+# the only reasons of n6_cifix that pass a red run back to the conveyor, whose own fix needs no test ids
+NO_IDS = frozenset({"no_failing_ids", "bad_failing_ids"})
 RECEIPT_MAX = 8192  # bytes: more than a receipt with the longest key can have
 NO_RECORD = "takeover_record_missing"  # nobody signed anything for the group
 # (group, key) the conveyor was given in this process -> the mark of the turn that may forget it, oldest first
@@ -91,11 +96,18 @@ class Ceded:
         return self.on
 
 
+class Back(NamedTuple):
+    """N6 looked at a red run whose log was read and proposed nothing."""
+    reason: object  # the decision's own reason; only one in NO_IDS passes the key back
+    sha: object
+
+
 class Acted(NamedTuple):
     """What an act says of itself. happened: True, False (certainly not) or None (not known)."""
     happened: bool | None
     detail: str
     result: object = None
+    back: Back | None = None
 
 
 class Turn(NamedTuple):
@@ -103,6 +115,7 @@ class Turn(NamedTuple):
     reason: str
     answer: object = None  # what the act returned
     reported: bool = True  # False: the event function raised
+    released: bool = False  # the act said it did not happen, and its receipt is certainly gone
 
 
 def ceded(group: object, desk: Desk) -> Ceded:
@@ -297,12 +310,14 @@ def one_of(group: object, n6_act: Callable[[], object], conveyor_act: Callable[[
         if who == "n6" and isinstance(exc, Exception):
             return turn
         raise
+    released = False
     if type(answer) is Acted:
         reason = f"{reason}; {answer.detail}"
         if answer.happened is False:
-            reason += _release(claim)
+            kept = _release(claim)
+            reason, released = reason + kept, not kept
             _forget(group, key, mark)
-    turn = Turn(who, reason, answer)
+    turn = Turn(who, reason, answer, released=released)
     return turn if quiet else _told(desk, group, key, turn)
 
 
@@ -467,9 +482,10 @@ def desk_at(root: Path, clock: Callable[[], float], event: Callable[..., object]
 
 
 def _wire_ci(desk: Desk, *, lane: str, sha: object, test_ids: Sequence[str],
-             queue_fix: Callable[[], object]) -> Acted:
+             queue_fix: Callable[[], object], log_read: bool = False) -> Acted:
     """``queue_fix`` starts the conveyor's own fix lane and answers whether one was queued.
-    A decision that proposes nothing (no test ids, say) is named in the detail: nobody acts for it."""
+    A decision that proposes nothing is named in the detail. ``back`` carries its reason too when the failed
+    log was really read (``log_read``): no ids from a log nobody could read say nothing about the run."""
     if not callable(queue_fix):  # before the lambda below hides it from _ci
         return Acted(False, "refused: queue_fix_not_callable")
     red = CiVerdict(sha, "red", "the INT's own CI run", (), tuple(test_ids))  # type: ignore[arg-type]
@@ -479,7 +495,10 @@ def _wire_ci(desk: Desk, *, lane: str, sha: object, test_ids: Sequence[str],
                  seen=Claims(desk.receipts / "ci"))
     if decision.outcome == "propose":
         return answer
-    return answer._replace(detail=f"{answer.detail}: {decision.reason}")
+    answer = answer._replace(detail=f"{answer.detail}: {decision.reason}")
+    if log_read is True and answer.result == n6_act_ci.Act("nothing", "not_proposed"):  # before any claim
+        return answer._replace(back=Back(decision.reason, sha))
+    return answer
 
 
 def _wire_clean(desk: Desk, *, lane: str, facts: Mapping[str, Any] | None, timeout_s: float, root: Path,
@@ -579,4 +598,41 @@ WIRED: dict[str, Callable[..., Acted]] = {"R17R18": _wire_ci, "R21": _wire_clean
 def decide(group: str, desk: Desk, key: object, conveyor_act: Callable[[], object],
            facts: Callable[[], Mapping[str, Any]]) -> Turn:
     """``one_of`` for a conveyor call site. ``facts`` (git, a power query) is asked only when N6 acts."""
-    return one_of(group, lambda: WIRED[group](desk, **facts()), conveyor_act, key, desk)
+    turn = one_of(group, lambda: WIRED[group](desk, **facts()), conveyor_act, key, desk)
+    return _pass_back(turn, group, desk, key, conveyor_act)
+
+
+def _pass_back(turn: Turn, group: str, desk: Desk, key: object, conveyor_act: Callable[[], object]) -> Turn:
+    """The conveyor's one act for a key N6 certainly did nothing about; every other turn stays as it is.
+
+    Reserved first, like any act: the receipt of the key, then N6's own claim on the sha, so neither a second
+    caller nor a later key of the same sha starts another fix. Both stay whatever the act does."""
+    if turn.who != "n6" or not turn.released or type(turn.answer) is not Acted:
+        return turn
+    back = turn.answer.back
+    if type(back) is not Back or type(back.reason) is not str or back.reason not in NO_IDS:
+        return turn
+    reason, ts = f"passed_back_by_n6: {back.reason}", None
+    with contextlib.suppress(Exception):  # the time is only noted, it decides nothing here
+        ts = datetime.isoformat(desk.now())
+    with _DECIDING:
+        claim = _claim(group, key, "conveyor", reason, ts, desk)
+        problem = claim.problem
+        if not problem and (group, key) in _CONVEYOR_ACTED:
+            problem = "conveyor_acted_before"
+        if not problem:
+            try:
+                if not Claims(desk.receipts / "ci").claim(back.sha):  # type: ignore[arg-type]
+                    problem = "ci_already_claimed"
+            except Exception as exc:  # noqa: BLE001 - no claim, no act
+                problem = f"ci_claim_{type(exc).__name__}"
+        if not problem:
+            _remember(group, key)
+    if problem:
+        return _told(desk, group, key, Turn("nobody", f"{reason}; {problem}{_release(claim)}"))
+    try:
+        answer = conveyor_act()
+    except BaseException as exc:
+        _told(desk, group, key, Turn("conveyor", f"{reason}; act raised {type(exc).__name__}"))
+        raise
+    return _told(desk, group, key, Turn("conveyor", reason, answer))

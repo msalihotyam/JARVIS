@@ -10433,6 +10433,7 @@ class Conveyor:
             return ci[key]
         ci[key], ci["failed_of"] = [], of
         ci.pop("failed_all", None)
+        ci.pop("log_read", None)
         try:
             sfx = f"-{m.group(1)}-{of[1] if type(of[1]) is int else 'x'}" if seen else ""
             f = self.base / "ci" / f"{name}-{key[-2:]}{sfx}.txt"
@@ -10454,6 +10455,8 @@ class Conveyor:
             ids = (b if b.endswith("." + a) else f"{b}.{a}" for a, b in CI_TEST_RE.findall("\n".join(lines)))
             ids = list(dict.fromkeys(ids))
             ci[key] = ids[:CI_LOG_IDS]
+            if any_lane:
+                ci["log_read"] = True  # N6ACTIDS1: no ids then means that the log names none
             if len(out) <= CI_LOG_MAX and ci_log_whole(lines, ci[key], ids):
                 ci["failed_all"] = True  # TRAINRERUN1: this attempt's ids are all of its failures
         except Exception as e:
@@ -10645,7 +10648,8 @@ class Conveyor:
         def facts():
             own = ci.get("conclusion") == "failure"  # a stacked or cancelled run has no failed log of its own
             ids = self.ci_failed_log(name, ci, ci.get("url"), any_lane=True) if own else []
-            return {"lane": name, "sha": ci["sha"], "test_ids": ids, "queue_fix": queue}
+            return {"lane": name, "sha": ci["sha"], "test_ids": ids, "queue_fix": queue,
+                    "log_read": own and ci.get("log_read") is True}
 
         ci = ln.get("ci")
         if not isinstance(ci, dict) or ci.get("state") != "failed" or not ci.get("sha"):

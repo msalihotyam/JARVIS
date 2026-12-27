@@ -1156,6 +1156,260 @@ class BuilderTests(Base):
                 self.assertEqual((got.happened, got.detail), (False, "power_switch is off"))
 
 
+class PassBackTests(Base):
+    """A red run without usable test ids goes back to the conveyor, once, and only when N6 certainly did nothing."""
+
+    NOTHING = "nothing: not_proposed: "
+
+    def setUp(self):
+        super().setUp()
+        self.claims = self.receipts / "ci"
+        self.claims.mkdir()
+
+    def red(self, key="k1", desk=None, conveyor=None, before=lambda: None, **changes):
+        """One pass over a red lane; ``before`` runs inside N6's own act."""
+        def facts():
+            before()
+            return {"lane": "INT94", "sha": SHA, "test_ids": [], "log_read": True,
+                    "queue_fix": lambda: self.ran.append("fix") or True, **changes}
+        return n6_cede.decide(CI, desk or self.desk(), key, conveyor or self.conveyor, facts)
+
+    def answer(self, acted, key="k1", **changes):
+        """The same for an N6 that answers ``acted``."""
+        with mock.patch.dict(n6_cede.WIRED, {CI: lambda _desk, **_facts: acted}):
+            return self.red(key, **changes)
+
+    def told(self):
+        return [(e["who"], e["reason"]) for e in self.events]
+
+    def kept(self):
+        return len(list(self.receipts.glob("*.json"))), len(list(self.claims.iterdir()))
+
+    def after_n6(self, step):
+        """A desk whose event function runs ``step`` once: after N6's receipt went, before the conveyor's claim."""
+        steps = [step]
+
+        def event(kind, **fields):
+            self.events.append({"kind": kind, **fields})
+            if steps:
+                steps.pop()()
+        return self.desk(event=event)
+
+    def assert_left_to_n6(self, turn, ran=()):
+        self.assertEqual((turn.who, self.ran), ("n6", list(ran)))
+        self.assertNotIn("passed_back", str(self.told()))
+
+    def test_both_reasons_without_ids_pass_back_and_the_log_says_why(self):
+        self.assertEqual(n6_cede.NO_IDS, {"no_failing_ids", "bad_failing_ids"})
+        for n, (ids, why) in enumerate((([], "no_failing_ids"), (["not an id"], "bad_failing_ids"))):
+            with self.subTest(why=why):
+                self.events.clear()
+                self.ran.clear()
+                turn = self.red(f"k{n}", test_ids=ids, sha=str(n + 1) * 40)
+                self.assertEqual((turn.who, turn.answer, self.ran), ("conveyor", "conveyor did it", ["conveyor"]))
+                self.assertEqual(self.told(), [("n6", f"signed; {self.NOTHING}{why}"),
+                                               ("conveyor", f"passed_back_by_n6: {why}")])
+        self.assertEqual(self.kept(), (2, 2))  # the receipt and the claim on the sha stay
+
+    def test_neg_a_real_refusal_is_not_passed_back(self):
+        many = [f"tests.test_alpha.AlphaTests.test_{n}" for n in range(500)]
+        for n, (changes, why) in enumerate((({"test_ids": many}, "too_many_ids"), ({"sha": "x"}, "bad_sha"),
+                                            ({"lane": "L1"}, "bad_int"),
+                                            ({"queue_fix": None}, "queue_fix_not_callable"))):
+            with self.subTest(why=why):
+                turn = self.red(f"k{n}", **changes)
+                self.assertIn(why, turn.reason)
+                self.assert_left_to_n6(turn)
+        self.assertEqual(self.kept(), (0, 0))
+
+    def test_neg_an_unknown_reason_is_not_passed_back(self):
+        class Text(str):
+            pass
+        odd = ("no_failing_ids_2", "NO_FAILING_IDS", "", "not_proposed", "internal_error", None, 0, True,
+               ["no_failing_ids"], Text("no_failing_ids"))
+        for n, reason in enumerate(odd):
+            with self.subTest(reason=repr(reason)):
+                self.assert_left_to_n6(self.answer(Acted(False, "x", back=n6_cede.Back(reason, SHA)), f"k{n}"))
+        for n, back in enumerate((None, ("no_failing_ids", SHA), "no_failing_ids")):
+            with self.subTest(back=repr(back)):
+                self.assert_left_to_n6(self.answer(Acted(False, "no_failing_ids", back=back), f"b{n}"))
+        self.assertEqual(self.kept(), (0, 0))
+
+    def test_neg_an_answer_of_another_form_is_not_passed_back(self):
+        back = n6_cede.Back("no_failing_ids", SHA)
+        for n, answer in enumerate((None, False, SimpleNamespace(happened=False, detail="x", back=back))):
+            with self.subTest(answer=type(answer).__name__):
+                self.assert_left_to_n6(self.answer(answer, f"k{n}"))
+        # and on its own check, for a turn that says its receipt is gone
+        turn = n6_cede.Turn("n6", "x", SimpleNamespace(happened=False, detail="x", back=back), released=True)
+        kept = self.kept()
+        self.assertIs(n6_cede._pass_back(turn, CI, self.desk(), "k9", self.conveyor), turn)
+        self.assertEqual((self.ran, self.kept()), ([], kept))
+
+    def test_neg_a_log_that_was_not_read_is_not_passed_back(self):
+        for n, read in enumerate((False, None, 1, "yes")):
+            with self.subTest(read=read):
+                self.assert_left_to_n6(self.red(f"k{n}", log_read=read))
+        facts = {"lane": "INT94", "sha": SHA, "test_ids": [], "queue_fix": lambda: True}
+        self.assertIsNone(n6_cede.WIRED[CI](self.desk(), **facts).back)  # a caller that does not say
+
+    def test_neg_a_reason_without_ids_after_a_claim_is_not_passed_back(self):
+        """Only the act's own "not proposed" says that no claim was tried."""
+        real = ADAPTERS[CI]
+        for n, result in enumerate((n6_cede.n6_act_ci.Act("nothing", "already_claimed"),
+                                    n6_cede.n6_act_ci.Act("refused", "not_proposed"), None)):
+            def adapter(*a, _result=result, **k):
+                return real(*a, **k)._replace(result=_result)
+            with self.subTest(result=str(result)), mock.patch.object(n6_cede, "_ci", adapter):
+                self.assert_left_to_n6(self.red(f"k{n}"))
+
+    def test_neg_a_queued_n6_fix_starts_no_second_fix(self):
+        ids = ["tests.test_alpha.AlphaTests.test_one"]
+        self.assert_left_to_n6(self.red(test_ids=ids), ["fix"])
+        self.assertEqual(self.red(test_ids=ids).who, "nobody")
+        self.assertEqual(self.red("k2", test_ids=[]).who, "nobody")  # the log reads otherwise later, same sha
+        self.assertEqual((self.ran, self.told()[-1]),
+                         (["fix"], ("nobody", "passed_back_by_n6: no_failing_ids; ci_already_claimed")))
+        back = n6_cede.Back("no_failing_ids", SHA)
+        for n, happened in enumerate((True, None, 0, "no")):  # done, or not known
+            with self.subTest(happened=happened):
+                self.assertEqual(self.answer(Acted(happened, "x", back=back), f"h{n}").who, "n6")
+        self.assertEqual(self.ran, ["fix"])
+
+    def test_neg_the_same_key_twice_starts_one_fix(self):
+        self.assertEqual(self.red().who, "conveyor")
+        for _ in range(2):
+            self.assertEqual(self.red().who, "nobody")
+            n6_cede._CONVEYOR_ACTED.clear()  # and in the next process
+        self.assertEqual(self.ran, ["conveyor"])
+
+    def test_neg_a_new_key_of_the_same_sha_starts_no_second_fix(self):
+        self.assertEqual(self.red("k1").who, "conveyor")
+        turn = self.red("k2")
+        self.assertEqual((turn.who, turn.reason), ("nobody", "passed_back_by_n6: no_failing_ids; ci_already_claimed"))
+        self.assertEqual((self.ran, self.kept()), (["conveyor"], (1, 1)))
+
+    def test_neg_a_restart_between_answer_and_act_starts_at_most_one_fix(self):
+        def die():
+            raise SystemExit
+        with self.assertRaises(SystemExit):
+            self.red(desk=self.after_n6(die))
+        self.assertEqual((self.ran, self.kept()), ([], (0, 0)))
+        n6_cede._CONVEYOR_ACTED.clear()
+        self.assertEqual(self.red().who, "conveyor")
+        n6_cede._CONVEYOR_ACTED.clear()
+        self.assertEqual(self.red().who, "nobody")
+        self.assertEqual(self.ran, ["conveyor"])
+
+    def test_neg_an_act_that_raises_or_dies_is_never_repeated(self):
+        for n, error in enumerate((SystemExit, OSError)):
+            def act(_error=error):
+                self.ran.append("began")
+                raise _error
+            with self.subTest(error=error.__name__):
+                self.ran.clear()
+                with self.assertRaises(error):
+                    self.red(f"k{n}", sha=str(n + 1) * 40, conveyor=act)
+                self.assertEqual(self.told()[-1],
+                                 ("conveyor", f"passed_back_by_n6: no_failing_ids; act raised {error.__name__}"))
+                n6_cede._CONVEYOR_ACTED.clear()
+                self.assertEqual(self.red(f"k{n}", sha=str(n + 1) * 40).who, "nobody")
+                self.assertEqual((self.ran, self.kept()), (["began"], (n + 1, n + 1)))
+
+    def test_neg_a_second_caller_between_answer_and_act_leaves_one_actor(self):
+        inner = []
+        turn = self.red(desk=self.after_n6(lambda: inner.append(self.red())))
+        self.assertEqual((inner[0].who, turn.who), ("conveyor", "nobody"))
+        self.assertIn("already_claimed", turn.reason)
+        self.assertEqual((self.ran, self.kept()), (["conveyor"], (1, 1)))
+
+    def test_neg_two_callers_at_once_leave_one_actor(self):
+        gate, turns = threading.Barrier(2, timeout=60), []
+
+        def event(kind, **fields):
+            self.events.append({"kind": kind, **fields})
+        threads = [threading.Thread(target=lambda: (gate.wait(), turns.append(self.red(desk=self.desk(event=event)))))
+                   for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertEqual((len(turns), self.ran), (2, ["conveyor"]))
+        self.assertEqual(sum(t.who == "conveyor" for t in turns), 1)
+
+    def test_neg_a_key_the_conveyor_acted_on_meanwhile_is_left(self):
+        """Its receipt may be gone; what this process remembers still counts."""
+        turn = self.red(desk=self.after_n6(lambda: n6_cede._CONVEYOR_ACTED.update({(CI, "k1"): object()})))
+        self.assertEqual((turn.who, turn.reason), ("nobody", "passed_back_by_n6: no_failing_ids; conveyor_acted_before"))
+        self.assertEqual((self.ran, self.kept()), ([], (0, 0)))
+
+    def test_the_conveyors_act_is_remembered_when_its_receipts_are_lost(self):
+        self.assertEqual(self.red().who, "conveyor")
+        for left in (*self.receipts.glob("*.json"), *self.claims.iterdir()):
+            left.unlink()
+        self.assertEqual(self.red().who, "nobody")
+        self.assertEqual(self.ran, ["conveyor"])
+
+    def test_neg_a_receipt_that_stands_passes_nothing_back(self):
+        def gone():
+            for left in self.receipts.glob("*.json"):
+                left.unlink()
+
+        def other():
+            for left in self.receipts.glob("*.json"):
+                left.unlink()
+                left.write_text("{}", encoding="utf-8")
+        for n, (step, stands) in enumerate(((gone, 0), (other, 1))):  # not known, and still there
+            with self.subTest(step=step.__name__):
+                turn = self.red(f"k{n}", before=step)
+                self.assertIs(turn.released, False)
+                self.assertIn("no_failing_ids", turn.reason)
+                self.assert_left_to_n6(turn)
+                self.assertEqual(self.kept(), (stands, 0))
+        self.assertEqual(self.red("k1").who, "nobody")  # the file of another still holds the key
+
+    def test_neg_no_receipt_no_act(self):
+        """The conveyor's own claim comes first; a disk that refuses it stops the act."""
+        opened = []
+
+        def fails():
+            opened.append(self.no_open())
+            opened[0].start()
+        turn = self.red(desk=self.after_n6(fails))
+        opened[0].stop()
+        self.assertEqual((turn.who, self.ran), ("nobody", []))
+        self.assertIn("PermissionError", turn.reason)
+        self.assertEqual(self.kept(), (0, 0))
+
+    def test_neg_no_claim_on_the_sha_no_act(self):
+        self.claims.rmdir()
+        turn = self.red()
+        self.assertEqual((turn.who, self.ran), ("nobody", []))
+        self.assertRegex(turn.reason, r"^passed_back_by_n6: no_failing_ids; ci_claim_\w+$")
+        self.assertEqual(list(self.receipts.glob("*.json")), [])
+        self.claims.mkdir()
+        self.assertEqual(self.red().who, "conveyor")  # nothing happened, so the key is free again
+
+    def test_a_clock_that_fails_leaves_only_the_time_empty(self):
+        times = [NOW]
+
+        def now():
+            if not times:
+                raise OSError("clock")
+            return times.pop()
+        self.assertEqual(self.red(desk=self.desk(now=now)).who, "conveyor")
+        (path,) = self.receipts.glob("*.json")
+        self.assertIsNone(json.loads(path.read_text(encoding="utf-8"))["ts"])
+
+    def test_neg_the_conveyors_own_turn_is_not_repeated(self):
+        """The takeover is off, and the conveyor's act happens to answer like N6."""
+        def act():
+            self.ran.append("conveyor")
+            return Acted(False, "x", back=n6_cede.Back("no_failing_ids", SHA))
+        self.assertEqual(self.red(desk=self.desk(phase3=lambda: OFF), conveyor=act).who, "conveyor")
+        self.assertEqual(self.ran, ["conveyor"])
+
+
 class BoundaryTests(unittest.TestCase):
     def test_every_group_is_named_once(self):
         self.assertEqual(sorted([*ADAPTERS, *NOT_WIRED]), sorted(GROUPS))

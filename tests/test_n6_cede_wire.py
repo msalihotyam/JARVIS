@@ -305,6 +305,40 @@ class WireTests(Wire, tc.Base):
         self.assertEqual((fixes, chains), (0, {}))
         self.assertIn("N6 has this group and queued no fix", ln["auto_fix"])
 
+    def test_a_red_lane_without_test_ids_gets_the_conveyors_own_fix(self):
+        """A lint or setup failure: the log was read and names no test. The same red twice is one fix."""
+        self.sign("R17R18")
+        fixes, ln, chains = self.red_ci(failed_a1=[], log_read=True)
+        self.assertEqual((fixes, chains, ln["auto_fix"]), (1, {"INT1": "queued"}, "auto-fix queued"))
+        told = [(e["group"], e["who"], e["reason"]) for e in self.ev("n6_cede")]
+        self.assertEqual(told[:2], [("R17R18", "n6", "signed; nothing: not_proposed: no_failing_ids"),
+                                    ("R17R18", "conveyor", "passed_back_by_n6: no_failing_ids")])
+        self.assertEqual([who for _, who, _ in told[2:]], ["nobody"])
+
+    def test_neg_only_the_marker_of_a_read_log_passes_back(self):
+        self.sign("R17R18")
+        for n, read in enumerate((False, 1, "yes", None)):
+            with self.subTest(read=read):
+                self.assertEqual(self.red_ci(failed_a1=[], log_read=read, sha=str(n) * 40)[0], 0)
+
+    def test_neg_a_run_without_a_log_of_its_own_ignores_an_old_marker(self):
+        """A stacked or cancelled run: the marker belongs to the lane's own failed run, like the ids."""
+        self.sign("R17R18")
+        for n, end in enumerate(("cancelled", None)):
+            with self.subTest(end=end):
+                self.assertEqual(self.red_ci(failed_a1=[], log_read=True, conclusion=end, sha=str(n) * 40)[0], 0)
+
+    def test_the_marker_is_set_only_for_a_log_that_was_read_now(self):
+        fresh = {k: v for k, v in RED.items() if not k.startswith("failed_")}
+        for name, any_lane, log, read in (("INT1", True, (0, "ruff failed\n"), True),
+                                          ("INT2", True, (1, "HTTP 502"), None), ("INT3", True, (0, " "), None),
+                                          ("INT-TRAIN1", False, (0, "ruff failed\n"), None)):
+            with self.subTest(name=name, log=log), mock.patch.object(self.c, "cmd", return_value=log) as asked:
+                ci = {**fresh, "log_read": True}  # left from an earlier attempt
+                self.assertEqual(self.c.ci_failed_log(name, ci, RED_URL, any_lane=any_lane), [])
+                asked.assert_called_once()
+                self.assertEqual(ci.get("log_read"), read)
+
     def test_neg_a_ci_field_that_is_no_mapping_goes_the_old_way(self):
         self.sign(*WIRED)
         for ci in ("failed", ["failed"], 5):
@@ -919,6 +953,15 @@ class WirePushTests(Wire, tc.AutopilotBase):
         self.assertEqual(self.ev("auto_fix"), [])
         self.assertNotIn("INT1-AFX", self.fake.bg_names())
         self.assertIn("N6 has this group and queued no fix", self.lanes()["INT1"]["auto_fix"])
+
+    def test_a_real_red_ci_without_test_ids_gets_the_conveyors_fix_once(self):
+        """The gap N6GATEDRY5 found, end to end: a lint failure, three passes, one fix lane."""
+        self.sign("R17R18")
+        self.assertEqual(len(self.real_red_ci(log=(0, "ruff failed: E501 line too long\n"))), 1)
+        self.assertEqual(self.turns(), [("R17R18", "n6"), ("R17R18", "conveyor")])
+        (ev,) = self.ev("auto_fix")
+        self.assertEqual((ev["lane"], ev["fix"]), ("INT1", "INT1-AFX"))
+        self.assertEqual(self.fake.bg_names().count("INT1-AFX"), 1)
 
 
 class WireCleanTests(Wire, tc.Base):
