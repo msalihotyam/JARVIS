@@ -934,7 +934,8 @@ class SidebarNavTests(SidebarNavCase):
         # time, yesterday its day (was its time).
         self.assertEqual(("00:00", "yesterday", "yesterday"), (times["Bugün ilk"], times["Dün son"], times["Dün ilk"]))
         older = cases[3][1]
-        self.assertEqual(f"{older.day} {older.strftime('%b')}", times["Daha eski"])
+        year = "" if older.year == now.year else f" {older.year}"                # wording.py: another year is written
+        self.assertEqual(f"{older.day} {older.strftime('%b')}{year}", times["Daha eski"])
         # Empty groups are not shown.
         store.archive_conversation(next(r.id for r in store.list_conversations(project_id=None) if r.title == "Daha eski"))
         bridge._refresh_conversations()
