@@ -6,10 +6,11 @@ processes. The window and Nitro talk to the service over the real wire format, i
 import dataclasses
 import itertools
 import json
+import re
 import unittest
 from unittest import mock
 
-from jarvis import attn_ledger, brain_port, job_sources, talk_tg_wire
+from jarvis import attn_ledger, brain_port, job_sources, talk_tg_wire, work_inbox
 from jarvis.face import md_blocks, port, service_host, wire
 from jarvis.face.port import Command
 from tests import test_face_host_parity as parity
@@ -53,6 +54,16 @@ class DayWire(Wire):
             self.documents.append(bytes(request.data))
             return Reply(json.dumps({"ok": True, "result": {"message_id": 1}}).encode())
         return super().__call__(request, timeout)
+
+    def uploads(self):
+        """Every file sent to the phone, in order: (name, the file's exact bytes)."""
+        found = []
+        for body in list(self.documents):
+            mark = b"\r\n" + body.partition(b"\r\n")[0]
+            _start, _chat, part, _end = (b"\r\n" + body).split(mark)
+            head, _, data = part.partition(b"\r\n\r\n")
+            found.append((re.search(rb'filename="([^"]*)"', head)[1].decode(), data))
+        return found
 
 
 class DayBrain:
@@ -149,9 +160,19 @@ class DayCase(unittest.TestCase):
         return self.run.host._service._inner._focus.topic_of(entry)
 
     def corrections(self):
-        """The corrections that are stored for a run, read back from its file."""
-        return [json.loads(line)["text"] for path in self.root.rglob("inbox-*.jsonl")
-                for line in path.read_text(encoding="utf-8").splitlines()]
+        """What the one started run finds in its own inbox, read where and under the id its process was given."""
+        (argv,) = self.work.calls
+        given = dict(zip(argv, argv[1:]))
+        self.assertEqual(1, len(list(self.root.rglob("inbox-*.jsonl"))), "a correction went to another run too")
+        return [c.text for c in work_inbox.read(given["--inbox"], given["--run"])]
+
+    def table_on_phone(self):
+        """The table as one phone message, each month with its own amount."""
+        self.wait(lambda: any("[grafik: PC'de]" in line for line in self.phone.lines), "the table is not on the phone")
+        on_phone = next(line for line in self.phone.lines if "[grafik: PC'de]" in line)
+        for month, amount in (("Ocak", "120"), ("Şubat", "90")):
+            self.assertRegex(on_phone, rf"(?m)^[^\w\n]*{month}[^\w\n]+{amount}[^\w\n]*$")
+        self.assertNotIn("```", on_phone)
 
     # -- the journeys; each test starts its own service, the last test walks them all in one
 
@@ -167,10 +188,7 @@ class DayCase(unittest.TestCase):
         shown = [r for r in self.view().rows if r.text == TABLE][-1]
         kinds = [block.kind for block in md_blocks.parse(shown.text).blocks]
         self.assertEqual(["paragraph", "table", "chart", "paragraph"], kinds)
-        self.wait(lambda: any("[grafik: PC'de]" in line for line in self.phone.lines), "the table is not on the phone")
-        on_phone = next(line for line in self.phone.lines if "[grafik: PC'de]" in line)
-        self.assertIn("Şubat", on_phone)
-        self.assertNotIn("```", on_phone)
+        self.table_on_phone()
 
     def edited_copy(self):
         blob = self.run.host._service.put_file(BOOK, BOOK_BYTES)[0]
@@ -180,9 +198,18 @@ class DayCase(unittest.TestCase):
         self.say("bunu düzenle, kopyasını ver", "Kopyayı düzenledim.")
         rows = {r.text: [c.name for c in r.chips] for r in self.view().rows}
         self.assertEqual(([BOOK], [COPY]), (rows["bunu düzenle, kopyasını ver"], rows["Kopyayı düzenledim."]))
-        name = f'filename="{COPY}"'.encode()
-        self.wait(lambda: any(name in sent and COPY_BYTES in sent for sent in self.phone.documents),
-                  "the copy is not on the phone")
+        self.wait(lambda: self.phone.documents, "the copy is not on the phone")
+        self.say("eline sağlık", "cevap eline sağlık")
+        self.wait(lambda: "cevap eline sağlık" in self.phone.lines)  # the phone has gone on; nothing more came with the copy
+        self.assertEqual([(COPY, COPY_BYTES)], self.phone.uploads())
+
+    def his_file_is_there(self):
+        """The chip of his own file still leads to the bytes he gave: he sends it to his phone and it arrives whole."""
+        (chip,) = [c for r in self.view().rows for c in r.chips if c.name == BOOK]
+        before = len(self.phone.documents)
+        self.here("attachment_to_phone", attachment_id=chip.attachment_id)
+        self.wait(lambda: len(self.phone.documents) > before, "his file does not come")
+        self.assertEqual([(BOOK, BOOK_BYTES)], self.phone.uploads()[before:])
 
     def new_topic(self, title):
         self.here("send_text", text="yeni konu")
@@ -207,10 +234,11 @@ class DayCase(unittest.TestCase):
         return [job["title"] for job in self.view().jobs["running"] if job["kind"] == "work_run"]
 
     def job_and_other_topic(self):
+        """After morning(): that turn stays in Genel while he goes on in Tatil."""
         card = self.card_waits()
         self.new_topic("Tatil")
         self.say("nereye gidelim", "cevap nereye gidelim")
-        self.assertEqual("Tatil", self.turn_topic("nereye gidelim"))
+        self.assertEqual(("Genel", "Tatil"), (self.turn_topic("günaydın"), self.turn_topic("nereye gidelim")))
         self.assertEqual((frozenset({card}), []), (frozenset(self.view().open_cards), self.running()))
         self.here("card_tap", card_id=card, choice="approve")
         self.wait(lambda: self.running() == [WORK])
@@ -266,7 +294,8 @@ class DayCase(unittest.TestCase):
         self.assertEqual(1, len(self.summaries()))
         for title in done:
             self.assertIn("• " + title + " — ", self.summaries()[0])
-        self.wait(lambda: any(done[0] + " — bitti" in line for line in self.phone.lines), "no summary on the phone")
+        self.wait(lambda: any(all(f"• {title} — bitti" in line for title in done) for line in self.phone.lines),
+                  "no summary with every title on the phone")
 
     def next_morning(self, titles, current):
         self.stop_service()
@@ -312,8 +341,7 @@ class DayTests(DayCase):
     def test_the_phone_gets_the_same_table_when_it_asks(self):
         self.start_service()
         self.phone.updates.append(phone_text(next(self.uids), "aylık gider nasıl", chat=CHAT))
-        self.wait(lambda: any("[grafik: PC'de]" in line and "Şubat" in line for line in self.phone.lines),
-                  "the phone's question got no table")
+        self.table_on_phone()
         self.wait(lambda: TABLE in self.texts(), "the phone's answer is not in the window")
 
     def test_the_edited_excel_copy_is_a_chip_on_the_answer_and_a_file_on_the_phone(self):
@@ -322,6 +350,7 @@ class DayTests(DayCase):
 
     def test_he_talks_in_another_topic_while_the_card_waits_then_corrects_the_running_job(self):
         self.start_service()
+        self.morning()
         self.job_and_other_topic()
 
     def test_the_nitro_window_sees_the_day_and_its_message_is_answered(self):
@@ -360,7 +389,7 @@ class DayTests(DayCase):
         self.new_topic("Tatil")
         self.next_morning({"Genel", "Tatil"}, "Tatil")
         self.wait(lambda: "Kopyayı düzenledim." in self.texts(), "yesterday's talk is gone")
-        self.assertIn([BOOK], [[c.name for c in r.chips] for r in self.view().rows])
+        self.his_file_is_there()
 
     def test_the_whole_day_in_one_service(self):
         ladder_live(self)
@@ -376,6 +405,7 @@ class DayTests(DayCase):
         self.evening("günaydın", "aylık gider nasıl", "nereye gidelim")
         self.next_morning({"Genel", "Tatil"}, "Tatil")
         self.wait(lambda: "cevap nereye gidelim" in self.texts(), "yesterday's talk is gone")
+        self.his_file_is_there()
 
 
 if __name__ == "__main__":
