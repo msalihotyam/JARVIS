@@ -4,6 +4,8 @@
 raises, and ``reason`` names the first check that failed. The packet is never parsed: it is built again
 from the inputs folder and compared byte for byte, and the decision is taken from the rows behind it.
 The packet carries a hash over all of those rows, so no value read here is outside what is signed.
+An answer "on" is kept in this process and given again only while every byte it was made from is the same:
+each question reads and hashes all of those files again, and any doubt or difference means a new judgement.
 M6 needs its three KPI rows and also the score of the scenario runner (attempts, receipt, root cause
 and blocked by review are checked there), every line passing: the three words, the three EVIDENCE lines
 of what the runs did, the two KPIs and OVERALL. A score file from before the EVIDENCE lines is refused.
@@ -58,7 +60,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import n6_judge_pack as pack  # noqa: E402
-from jarvis import n6_gate  # noqa: E402
+from jarvis import dora_screen, n6_gate  # noqa: E402
 from jarvis.n6_gate import _read_obj, _Refused, _utc  # noqa: E402
 
 # The acceptance set (dev/n6/acceptance): its own SHA256SUMS can be rewritten with it, this line cannot.
@@ -70,6 +72,7 @@ SET_PINNED_SHA = "ecce3ea0215f1ed7da4813a64758b0c710d8c8f622217c003a9796349bbec5
 # the file that scripts/n6_group_gate.py reads. A constant on purpose: no argument and no input file can move it.
 E8_START = datetime(2026, 12, 23, 9, 30, tzinfo=timezone(timedelta(hours=3)))
 PACKET_CAP = 1 << 20
+SOURCE_CAP = 1 << 20  # each source file and the deny list
 _BASE_FILES = {pack.e8.SET_NAME, pack.e8.SUMS_NAME, pack.KPI_NAME, pack.M6_NAME, pack.SCORE_NAME, pack.DRILL_NAME}
 INPUT_SETS = (_BASE_FILES | {pack.BASE_NAME, pack.BASE_NAME + ".sha256"}, _BASE_FILES | {pack.BASE_NAME + ".absent"})
 BLANK_DRILL = f"\n- {pack.VERDICT_LINES[2]}\n"
@@ -263,7 +266,61 @@ def _check_signature(path: Path, digest: str) -> None:
     _utc(rec["signed_at"], "signature_signed_at")
 
 
+def _sha(path: Path, cap: int) -> str:
+    return hashlib.sha256(_plain_bytes(path, "kept", cap)).hexdigest()
+
+
+def _sources() -> tuple[str, ...]:
+    """The code that judges, as it is on disk now."""
+    return tuple(_sha(Path(str(file)), SOURCE_CAP) for file in (__file__, pack.__file__))
+
+
+try:
+    _LOADED: tuple[str, ...] | None = _sources()  # the code of this process
+except _Refused:
+    _LOADED = None  # nothing is kept then
+
+_State = tuple[object, ...]
+_kept: tuple[_State, Phase3] | None = None  # the last answer, only when it was "on"; in memory only
+
+
+def _state(packet: Path, inputs: Path, verdicts: Sequence[Path], signature: Path) -> _State | None:
+    """The paths of the question and the sha256 of every byte its answer is made from, all read again now.
+    None when that cannot be said for sure: such a question is judged, and its answer is not kept."""
+    try:
+        if not isinstance(verdicts, (list, tuple)):  # "ab" would be the two paths a and b here
+            return None
+        folder, (first, second) = Path(inputs), verdicts
+        if _is_link(n6_gate._lstat(folder)):
+            return None
+        sources = _sources()
+        if sources != _LOADED:
+            return None
+        caps = {**pack.INPUT_CAPS, pack.INPUTS_INDEX: n6_gate.CAP}
+        records = [Path(p) for p in (first, second, signature)]
+        return (str(ROOT), str(packet), str(folder), *map(str, records), _sha(Path(packet), PACKET_CAP),
+                *((name, _sha(folder / name, caps[name])) for name in sorted(os.listdir(folder))),
+                *(_sha(path, n6_gate.CAP) for path in records),
+                _sha(dora_screen.DENY_PATH, SOURCE_CAP))  # the packet and _check_own_jobs are screened with it
+    except Exception:  # noqa: BLE001 - the judge names the reason
+        return None
+
+
 def phase3_open(packet: Path, inputs: Path, verdicts: Sequence[Path], signature: Path) -> Phase3:
+    """The kept answer when every byte it was made from is still the same, else a new judgement."""
+    global _kept
+    state, kept = _state(packet, inputs, verdicts, signature), _kept
+    if kept is not None and kept[0] == state:
+        return kept[1]
+    _kept = None
+    answer = _judge(packet, inputs, verdicts, signature)
+    # the same bytes before and after the judge read them, or the answer may belong to other bytes
+    if answer.on and state is not None and _state(packet, inputs, verdicts, signature) == state:
+        _kept = state, answer
+    return answer
+
+
+def _judge(packet: Path, inputs: Path, verdicts: Sequence[Path], signature: Path) -> Phase3:
     """On only for a packet its inputs rebuild, rows that meet the exit rules, two outside passes and Salih."""
     try:
         text, facts = _rebuild(_read_inputs(Path(inputs)))
