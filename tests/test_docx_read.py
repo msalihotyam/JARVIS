@@ -7,6 +7,7 @@ reader uses only what both element types share.
 import ast
 import json
 import pathlib
+import sys
 import types
 import unittest
 import xml.etree.ElementTree as ET
@@ -154,6 +155,40 @@ class RefusalTests(Base):
             inner = ET.SubElement(inner, f"{{{W}}}sdt")
         doc = types.SimpleNamespace(element=types.SimpleNamespace(body=body), styles=document("").styles)
         self.assertEqual(list_docx(doc), Refused(READ_FAILED))
+
+    def test_nesting_refused_one_step_over_the_cap(self):
+        def nested(depth):
+            return document("<w:sdt>" * depth + para("K") + "</w:sdt>" * depth)
+
+        with mock.patch.object(docx_read, "MAX_NESTING", 20):  # the body is the first of them
+            self.assertEqual(list_docx(nested(19)).text, LEGEND + "\n[1] paragraph: K")
+            self.assertEqual(list_docx(nested(20)), Refused(READ_FAILED))
+
+    def test_deep_nesting_ends_in_bounded_time(self):
+        """Counted in Python calls, not in seconds: a child costs the same however deep it stands."""
+        def calls(opening, closing, depth, children):
+            parent = xml("p", opening * depth + "<w:bookmarkEnd/>" * children + closing * depth)
+            walk = docx_read._Walk()
+            walk.decide(parent)
+            count = 0
+
+            def count_calls(_frame, event, _arg):
+                nonlocal count
+                count += event == "call"  # a generator that is resumed is one too
+
+            outer = sys.getprofile()
+            sys.setprofile(count_calls)
+            try:
+                found = sum(1 for _ in walk.children(parent, loose=True))
+            finally:
+                sys.setprofile(outer)
+            self.assertEqual(found, children)
+            return count
+
+        for opening, closing in (("<w:sdt>", "</w:sdt>"),
+                                 ("<mc:AlternateContent><mc:Choice>", "</mc:Choice></mc:AlternateContent>")):
+            each = [calls(opening, closing, depth, 600) - calls(opening, closing, depth, 100) for depth in (1, 100)]
+            self.assertLessEqual(each[1], each[0] + 50, opening)
 
 
 class NamedTests(Base):
@@ -506,6 +541,7 @@ class NamedTests(Base):
             (base("<w:ruby/>"), "K"),
             (f"<w:smartTag>{run('x')}</w:smartTag>", "K"),
             (forms("<x:new/>", ""), "K"),
+            ("<w:drawing><pic:pic/></w:drawing>", "K"),  # the ruby names it only as other content
             (base(run("L")), "L"),
             (f"<w:smartTag>{base(run('L'))}</w:smartTag>", "L"),
             (forms(base(run("L")), ""), "L"),
@@ -610,6 +646,73 @@ class NamedTests(Base):
         cells = [cell(para("a")), "<w:new/>", "<w:bookmarkEnd/>", cell(para("b"))]
         self.assertEqual(self.lines(table(cells)), [
             "! skipped: other content 1", "[1] table, 1 rows", '  row 1: ["a", "[other content skipped]", "b"]'])
+
+    def test_skipped_picture_is_counted(self):
+        """A drawing that stands outside a run is named by its kind, as one in a run is."""
+        row = f"<w:tr>{cell(para('a'))}</w:tr>"
+        for drawing, what in (("<w:drawing><pic:pic/></w:drawing>", "picture"),
+                              ("<w:pict><v:shape><v:imagedata/></v:shape></w:pict>", "picture"),
+                              ("<w:drawing><c:chart/></w:drawing>", "chart"),
+                              ("<w:drawing/>", "drawing")):
+            mark = f"[{what} skipped]"
+            for inner, listed in (
+                (drawing, [mark]),
+                (f"<w:sdt><w:sdtContent>{drawing}</w:sdtContent></w:sdt>", [mark]),
+                (f"<w:p>{drawing}</w:p>", [f"[1] paragraph: {mark}"]),
+                (f"<w:tbl>{row}{drawing}</w:tbl>", ["[1] table, 1 rows", '  row 1: ["a"]', "  " + mark]),
+                (table([cell(para("a")), drawing]), ["[1] table, 1 rows", f'  row 1: ["a", "{mark}"]']),
+                (table([cell(para("a") + drawing)]), ["[1] table, 1 rows", f'  row 1: ["a\\n{mark}"]']),
+            ):
+                with self.subTest(inner=inner):
+                    self.assertEqual(self.lines(inner), [f"! skipped: {what} 1", *listed])
+                    twice = self.read(inner.replace(drawing, drawing * 2))
+                    self.assertEqual(twice.notes, ((what, 2),))
+
+    def test_form_with_a_picture_outside_a_run_is_chosen(self):
+        """The form is asked as the reader reads it there: a drawing is content, not a mark of other content."""
+        drawing = "<w:drawing><pic:pic/></w:drawing>"
+        for place in ("{}", "<w:tbl>{}</w:tbl>", "<w:tbl><w:tr>{}</w:tr></w:tbl>", "<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>"):
+            for choice, fallback in ((drawing, "<w:altChunk/>"), ("<w:altChunk/>", drawing), (run("x"), drawing)):
+                self.assertEqual(self.read(place.format(forms(choice, fallback))).notes, (("picture", 1),), place)
+
+    def test_text_outside_the_elements_that_hold_text_is_marked(self):
+        a, mark = para("a"), "[other content skipped]"
+        row = f"<w:tr>{cell(a)}</w:tr>"
+        for inner, listed in (
+            ("TXT" + a, [mark, "[1] paragraph: a"]),
+            (a + "TXT", ["[1] paragraph: a", mark]),
+            (a + "<!--c-->TXT", ["[1] paragraph: a", mark]),
+            (f"<w:sdt>TXT{a}</w:sdt>", [mark, "[1] paragraph: a"]),
+            (f"<w:sdt>{a}</w:sdt>TXT", ["[1] paragraph: a", mark]),
+            (forms("TXT" + a, ""), [mark, "[1] paragraph: a"]),
+            (f"<w:p>TXT{run('a')}</w:p>", [f"[1] paragraph: {mark}a"]),
+            (f"<w:p>{run('a')}TXT{run('b')}</w:p>", [f"[1] paragraph: a{mark}b"]),
+            ("<w:p><w:r>TXT<w:t>a</w:t></w:r></w:p>", [f"[1] paragraph: {mark}a"]),
+            (f"<w:tbl>TXT{row}</w:tbl>", ["[1] table, 1 rows", "  " + mark, '  row 1: ["a"]']),
+            (f"<w:tbl><w:tr>{cell(a)}TXT</w:tr></w:tbl>", ["[1] table, 1 rows", f'  row 1: ["a", "{mark}"]']),
+            (table([cell(a + "TXT")]), ["[1] table, 1 rows", f'  row 1: ["a\\n{mark}"]']),
+        ):
+            with self.subTest(inner=inner):
+                self.assertEqual(self.lines(inner), ["! skipped: other content 1", *listed])
+                self.assertEqual(self.read(inner.replace("TXT", " \n\t")).notes, ())
+
+    def test_form_with_loose_text_only_is_no_empty_form(self):
+        for place in ("{}", "<w:tbl>{}</w:tbl>", "<w:tbl><w:tr>{}</w:tr></w:tbl>"):
+            walk = docx_read._Walk()
+            root = xml("body", place.format(forms("TXT", "")))
+            walk.decide(root)
+            self.assertEqual([walk.shown[form] for form in root.iter() if form.tag.endswith("}Choice")], [1], place)
+
+    def test_text_attribute_of_the_library_is_not_loose_text(self):
+        """python-docx gives .text of a paragraph, a run and a link another meaning: all the text in it."""
+        class Shown(ET.Element):
+            text = property(lambda self: "all the text in it")
+
+        doc = document("")
+        builder = ET.TreeBuilder(element_factory=Shown)
+        doc.element.body.append(ET.fromstring(
+            f"<w:p {SPACES}><w:hyperlink><w:r><w:br/></w:r></w:hyperlink></w:p>", ET.XMLParser(target=builder)))
+        self.assertEqual(list_docx(doc).notes, ())
 
     def test_tracked_cell_change_not_counted_as_merge(self):
         span = '<w:gridSpan w:val="2"/><w:vMerge/>'

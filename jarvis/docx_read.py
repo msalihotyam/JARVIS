@@ -23,7 +23,8 @@ bracket without a backslash is always written here too (LEGEND, the first line, 
 holds for the decoded JSON string), so document text cannot pass for a mark either.
 What is not listed as text is named: in its place in square brackets and with its count at the top. Between two
 rows of a table that is an indented line of its own, between two cells an entry of its own. Of text with a reading
-above it (w:ruby) the text is listed and the reading, when there is one, is what is named.
+above it (w:ruby) the text is listed and the reading, when there is one, is what is named. A drawing that
+stands outside a run, and text outside the elements that hold text, are named too.
 A document that takes more than MAX_VISITS looks at its elements is refused, never listed in part.
 """
 
@@ -34,6 +35,7 @@ from dataclasses import dataclass
 MAX_CHARS = 500_000  # characters of the whole answer, the lines at the top included
 MAX_STYLE_NAME = 256  # characters of a style name that are looked at
 MAX_VISITS = 400_000  # elements looked at in one call; one looked at again, for another question, counts again
+MAX_NESTING = 1000  # content controls, links and forms open inside each other at one place
 MAX_STYLE_STEPS = 20  # styles followed from one style to the one it is based on; also ends a circle
 
 BAD_DOCUMENT = "bad_input:document"
@@ -62,6 +64,7 @@ def _w(names):
 _VAL = _W + "val"
 _ID = _W + "id"
 _WRAPPERS = _w("sdt sdtContent customXml smartTag hyperlink fldSimple bdo dir")
+_PICTURES = _w("drawing pict")
 _TRACKED = _w("ins del moveFrom moveTo rPrChange pPrChange sectPrChange tblPrChange tblPrExChange tblGridChange "
               "trPrChange tcPrChange numberingChange cellIns cellDel cellMerge "
               "customXmlInsRangeStart customXmlDelRangeStart customXmlMoveFromRangeStart customXmlMoveToRangeStart"
@@ -222,23 +225,41 @@ class _Walk:
 
         An AlternateContent is replaced by its form, or, with `met`, not opened: met gets what is shown for it.
         With `loose`, text directly in the parent or in what is replaced is given as a _Loose.
+        One stack and no recursion, so a child costs the same at every depth.
         """
-        if loose and (parent.text or "").strip():
+        if loose and _raw_text(parent).strip():
             yield _Loose
-        for child in self.over(parent):
-            tag = child.tag
-            if loose and (child.tail or "").strip():
-                yield _Loose
-            if type(tag) is not str:  # an XML comment or processing instruction
+        opened = [(iter(self.over(parent)), False)]
+        while opened:
+            children, text_after = opened[-1]
+            child = next(children, None)
+            if child is None:
+                opened.pop()
+                if text_after:
+                    yield _Loose
                 continue
-            if tag in _WRAPPERS:
-                yield from self.children(child, met, loose)
+            text_after = loose and bool((child.tail or "").strip())
+            tag = child.tag
+            inner = None
+            if type(tag) is not str:  # an XML comment or processing instruction
+                pass
+            elif tag in _WRAPPERS:
+                inner = child
             elif tag != _ALTERNATE or self.chosen[child] is None:  # the caller names one of unknown forms as other content
                 yield child
             elif met is None:
-                yield from self.children(self.chosen[child], None, loose)
+                inner = self.chosen[child]
             else:
                 met(self.shown[child])
+            if inner is None:
+                if text_after:
+                    yield _Loose
+                continue
+            if len(opened) >= MAX_NESTING:
+                raise RecursionError
+            if loose and _raw_text(inner).strip():
+                yield _Loose
+            opened.append((iter(self.over(inner)), text_after))
 
     def everything(self, parent, closed=frozenset(), met=None):
         """Every element below parent in no special order; an AlternateContent as in children.
@@ -283,6 +304,14 @@ class _Walk:
             return -1
         level = self.value(numbering, _W + "ilvl")
         return _OPEN if level is None else _DIGITS.get(level, 0)
+
+
+def _raw_text(element):
+    """The text directly in the element, before its first child; python-docx has other uses for .text of some."""
+    own = None
+    for kind in type(element).__mro__:
+        own = kind.__dict__.get("text", own)
+    return (own.__get__(element) if hasattr(own, "__get__") else element.text) or ""
 
 
 def _nearer(own, base):
@@ -381,16 +410,18 @@ class _Reader:
                 elif type(part.tag) is str:  # passed over there, so a form with nothing else steps back for a picture
                     self.skip("other content")
         else:
-            for child in self.walk.children(form, self.met, loose=place == "ruby"):
+            for child in self.walk.children(form, self.met, loose=True):
                 if child.tag == {"block": _W + "p", "ruby": _BASE}.get(place):
                     self.inline(child)
                 elif child.tag == {"block": _W + "tbl", "table": _W + "tr", "row": _W + "tc"}.get(place):
                     self.listed(child.tag)
+                elif child.tag in _PICTURES and place != "ruby":
+                    self.drawing(child)
                 elif child.tag not in _SILENT and (place, child.tag) != ("ruby", _W + "rubyPr"):
                     self.skip("other content")
 
     def body(self, body):
-        for child in self.walk.children(body):
+        for child in self.walk.children(body, loose=True):
             if child.tag == _W + "p":
                 self.blocks += 1
                 self.paragraph(child)
@@ -398,7 +429,7 @@ class _Reader:
                 self.blocks += 1
                 self.table(child)
             elif child.tag not in _SILENT:
-                self.add(self.skip("other content"))
+                self.add(self.outside(child))
 
     def paragraph(self, element):
         text = self.inline(element)
@@ -422,7 +453,7 @@ class _Reader:
         return "paragraph" if level is None or level == -1 else f"list item {max(level, 0) + 1}"
 
     def inline(self, parent):
-        return "".join(self.piece(child) for child in self.walk.children(parent, self.met if self.asked else None))
+        return "".join(self.piece(child) for child in self.walk.children(parent, self.met if self.asked else None, loose=True))
 
     def piece(self, child):
         tag = child.tag
@@ -442,7 +473,7 @@ class _Reader:
             return f"[{_MARKED[tag]}: {inner}]" if inner else ""
         if tag in _SILENT:
             return ""
-        if tag in (_W + "drawing", _W + "pict"):
+        if tag in _PICTURES:
             return self.drawing(child)
         if tag == _RUBY:
             return self.met(self.walk.ask(child, "inline")) if self.asked else self.ruby(child)
@@ -469,21 +500,25 @@ class _Reader:
         found.sort(key=("picture", "chart", "text box").index)
         return "".join(self.skip(what) for what in found or ["drawing"])
 
+    def outside(self, element):
+        """The mark for what stands where only paragraphs, tables, rows or cells belong."""
+        return self.drawing(element) if element.tag in _PICTURES else self.skip("other content")
+
     def table(self, element):
-        parts = [child for child in self.walk.children(element) if child.tag not in _SILENT]
+        parts = [child for child in self.walk.children(element, loose=True) if child.tag not in _SILENT]
         self.add(f"[{self.blocks}] table, {sum(part.tag == _W + 'tr' for part in parts)} rows")
         number = 0
         for row in parts:
             if row.tag != _W + "tr":
-                self.add("  " + self.skip("other content"))
+                self.add("  " + self.outside(row))
                 continue
             number += 1
             cells = []
-            for child in self.walk.children(row):
+            for child in self.walk.children(row, loose=True):
                 if child.tag == _W + "tc":
                     cells.append(self.cell(child))
                 elif child.tag not in _SILENT:
-                    cells.append(self.skip("other content"))
+                    cells.append(self.outside(child))
             props = self.walk.prop(row, _W + "trPr")
             words = {_MARKED[prop.tag] for prop in self.walk.children(() if props is None else props) if prop.tag in _MARKED}
             mark = "".join(f" ({word})" for word in sorted(words, reverse=True))
@@ -491,13 +526,13 @@ class _Reader:
 
     def cell(self, element):
         parts = []
-        for child in self.walk.children(element):
+        for child in self.walk.children(element, loose=True):
             if child.tag == _W + "p":
                 parts.append(self.inline(child))
             elif child.tag == _W + "tbl":
                 parts.append(self.skip("table inside a cell"))
             elif child.tag not in _SILENT:
-                parts.append(self.skip("other content"))
+                parts.append(self.outside(child))
         return _BREAKS.sub("\n", "\n".join(parts))
 
 

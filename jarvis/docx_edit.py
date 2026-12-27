@@ -275,7 +275,9 @@ _REORDER = re.compile("[\u202d\u202e]")  # show the text after them in another o
 _SYMBOL, _NOTE, _LABEL = "\ufffd", "\uffff", "\ufffe"
 _NUMBER = re.compile(r"(?<![0-9])([0-9]{1,5})(?![0-9])")  # may be the number of a note; Word counts to 32767
 _LIST_NUMBER = re.compile(  # the start of a text that may be the number, letter or bullet of a list
-    r"\(?[0-9]{1,5}(?![0-9])(?:\.[0-9]{1,5}(?![0-9]))*[.)]?\s*"
+    r"\(?(?![0-9]{4,5}\s)"  # a year or an amount, as in "2024 budget": no list writes such a number without a sign
+    r"(?![0-9]+\.[0-9]+\s*(?:[Kkm]?g|KG)(?![\w-]))"  # a weight, as in "2.1000 kg"
+    r"[0-9]{1,5}(?![0-9])(?:\.[0-9]{1,5}(?![0-9]))*[.)]?\s*"
     r"|\(?(?:[A-Za-z]|[ivxlcdmIVXLCDM]+)[.)]\s*"
     r"|[^\w\s.,;:!?%)\]}'\"\u2019\u201d\u2026\xbb]\s+"  # no sign that ends a word or a sentence
 )

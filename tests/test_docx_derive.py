@@ -192,6 +192,52 @@ class RefusalTests(unittest.TestCase):
             with self.subTest(what):
                 self.refused("not_editable:lost", given, [replace()], Thins)
 
+    def test_rels_outside_rels_folder_is_checked(self):
+        class Drops(FakeDocument):
+            def save(self, stream):
+                self.files = {name: blob for name, blob in self.files.items() if "ghost" not in name}
+                super().save(stream)
+
+        for name in ("word/ghost.rels", "word/other/ghost.xml.rels", "ghost.RELS", "word/x_rels/ghost.xml.rels"):
+            for rows in ([], [rel("image", "media/image1.png")]):
+                with self.subTest(name, rows=len(rows)):
+                    given = source(par("old"), extra=[member(name, rels(*rows))])
+                    self.assertEqual(office_zip.check(given, "a.docx"), "docx")
+                    self.refused("not_editable:lost", given, [replace()], Drops)
+                    with library():  # kept: nothing is lost
+                        self.assertEqual(derive_docx(given, [replace()]).state, CHECKED)
+
+    def test_changed_link_target_is_refused(self):
+        before = rel("image", "media/image1.png")
+        changes = {
+            "target": rel("image", "styles.xml"),
+            "same name in another folder": rel("image", "image1.png"),
+            "type": rel("styles", "media/image1.png"),
+        }
+        ghost = "word/_rels/ghost.xml.rels"  # the library loads no part for it, so only this check sees a change
+        for what, after in changes.items():
+            class Turns(FakeDocument):
+                row = after
+
+                def save(self, stream):
+                    self.files[ghost] = rels(self.row)
+                    super().save(stream)
+
+            with self.subTest(what):
+                data = source(par("old"), extra=[member(ghost, rels(before)), member("word/image1.png")])
+                self.assertEqual(office_zip.check(data, "a.docx"), "docx")
+                self.refused("not_editable:lost", data, [replace()], Turns)
+
+    def test_same_inside_target_written_in_another_way_is_kept(self):
+        class Respells(FakeDocument):
+            def save(self, stream):
+                self.files["word/_rels/document.xml.rels"] = rels(
+                    rel("styles", "/word/styles.xml"), rel("image", "../word/./media/image1.png", ident="rId2"))
+                super().save(stream)
+
+        with library(Respells):
+            self.assertEqual(derive_docx(GOOD, STEPS).state, CHECKED)
+
     def test_repeated_id_refused_before_the_library_opens_the_file(self):
         image = rel("image", "media/image1.png")
         repeats = {
@@ -217,6 +263,16 @@ class RefusalTests(unittest.TestCase):
             def save(self, stream):
                 row = rel("image", "media/image1.png", ident="rId2")
                 self.files["word/_rels/document.xml.rels"] = rels(rel("styles", "styles.xml"), row, row)
+                super().save(stream)
+
+        self.refused("result:duplicate", document=Doubles)
+
+    def test_repeated_id_with_another_target_in_the_result_refused(self):
+        class Doubles(FakeDocument):
+            def save(self, stream):
+                self.files["word/_rels/document.xml.rels"] = rels(
+                    rel("styles", "styles.xml"), rel("image", "media/image1.png", ident="rId2"),
+                    rel("image", "styles.xml", ident="rId2"))
                 super().save(stream)
 
         self.refused("result:duplicate", document=Doubles)

@@ -1307,6 +1307,28 @@ class LineTests(Case):
         self.edited(para("Item", props=listed) + para("100000. Item"), delete("100000. Item"))  # no list counts so far
         self.edited(para("Item") + para("1000. Item"), delete("1000. Item"))
 
+    def test_year_at_line_start_is_not_a_label(self):
+        listed = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+        for text in ("1000. Item", "(1000) Item", "999 Item"):  # these may still be the label of a list
+            self.refused("target_not_unique", para("Item", props=listed) + para(text), delete(text))
+        for text in ("2024 Item", "12345 Item", "2024\u00a0Item"):
+            for step in (delete(text), replace(text, "x"), add(text, "x")):
+                self.edited(para("Item", props=listed) + para(text), step)
+            self.refused("target_not_unique", para(text) + para(text), delete(text))
+
+    def test_decimal_weight_is_not_a_label(self):
+        listed = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+        for number, rest in (("2.1000 ", "Item"), ("2.1 ", "kgs"), ("2.1 ", "g-force"), ("2.1. ", "kg"), ("2.1.3 ", "kg"),
+                             ("2 ", "kg"), ("2.1 ", "G protein")):
+            with self.subTest(number + rest):
+                body = para(rest, props=listed) + para(number + rest)
+                self.refused("target_not_unique", body, delete(number + rest))
+        for number in ("2.1000 ", "2.5 ", "2.5"):
+            for rest in ("kg", "KG", "mg of salt", "g of salt"):
+                for step in (delete(number + rest), replace(number + rest, "x"), add(number + rest, "x")):
+                    with self.subTest(number + rest):
+                        self.edited(para(rest, props=listed) + para(number + rest), step)
+
     def test_note_number_of_four_digits_counts(self):
         for name in ("footnote", "endnote"):
             note = f'<w:r><w:{name}Reference w:id="2"/></w:r>'

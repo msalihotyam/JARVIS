@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_docx_edit.LineTests": 0.59,
+    "tests.test_docx_derive.RefusalTests": 0.14,
+    "tests.test_docx_read.RefusalTests": 0.22,
+    "tests.test_docx_read.NamedTests": 0.15
+  }
+}

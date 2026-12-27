@@ -9,12 +9,13 @@ no reason carries document text. The library is imported only after the gate has
 Reasons: those of office_zip.check for data; duplicate (one list of links gives two links the same Id, and the library
 would keep one of them without a word); library_missing; load_failed; those of docx_edit.apply_steps; result:<one of
 the reasons for data> for the bytes just written; not_editable:lost (the library left out a part or a link of the
-file); those of docx_verify.compare_docs (not checked); check_failed (the result is not the original with the steps);
+file, or a link now leads elsewhere or is of another type); those of docx_verify.compare_docs (not checked); check_failed (the result is not the original with the steps);
 edit_failed (anything unexpected).
 """
 from __future__ import annotations
 
 import io
+import posixpath
 import zipfile
 from dataclasses import dataclass, field
 
@@ -48,7 +49,7 @@ def _derive(data: object, steps: object) -> Derived | Refused:
     if isinstance(gate, office_zip.Refused):
         return Refused(gate.reason)
     parts, links = _contents(data)
-    if len(set(links)) != len(links):
+    if len({link[:2] for link in links}) != len(links):
         return Refused("duplicate")
     try:
         import docx
@@ -68,7 +69,7 @@ def _derive(data: object, steps: object) -> Derived | Refused:
     if isinstance(gate, office_zip.Refused):
         return Refused(f"result:{gate.reason}")
     out_parts, out_links = _contents(out)
-    if len(set(out_links)) != len(out_links):
+    if len({link[:2] for link in out_links}) != len(out_links):
         return Refused("result:duplicate")
     # The library never loads a part no link leads to, nor the links of a part that is not there: compare_docs sees neither
     if parts - out_parts or set(links) - set(out_links):
@@ -81,18 +82,25 @@ def _derive(data: object, steps: object) -> Derived | Refused:
     return Derived(out, CHECKED)
 
 
-def _contents(raw: bytes) -> tuple[set[str], list[tuple[str, str]]]:
-    """The names of the parts in a file the gate let through, and each link as (its list, its Id).
+def _contents(raw: bytes) -> tuple[set[str], list[tuple[str, str, str, str]]]:
+    """The names of the parts in a file the gate let through, and each link as (its list, its Id, type, target).
 
-    A list of links is no part here: a writer makes them anew and leaves out an empty one.
+    A target is given as the part it leads to, however it is written; the gate lets no link lead out of the file.
+    A list of links in a _rels folder is no part here: a writer makes them anew and leaves out an empty one. One that
+    stands elsewhere is a part as well, for no reader takes it for a list of links.
     """
     parts: set[str] = set()
-    links: list[tuple[str, str]] = []
+    links: list[tuple[str, str, str, str]] = []
     with zipfile.ZipFile(io.BytesIO(raw)) as box:
         for name in box.namelist():
-            if name.casefold().endswith(".rels"):
+            listed = name.casefold().endswith(".rels")
+            folder = posixpath.dirname(name)
+            if listed:
+                base = "/" + posixpath.dirname(folder)
                 left = [office_zip.MAX_ELEMENTS, office_zip.MAX_RELATIONSHIPS]
-                links += [(name, row["Id"]) for _, row in office_zip._rows(box.read(name), "Relationships", left)]
-            else:
+                for _, row in office_zip._rows(box.read(name), "Relationships", left):
+                    target = posixpath.normpath(posixpath.join(base, row["Target"]))
+                    links.append((name, row["Id"], row["Type"], target))
+            if not listed or posixpath.basename(folder).casefold() != "_rels":
                 parts.add(name)
     return parts, links
