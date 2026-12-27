@@ -342,6 +342,7 @@ class RemoteService:
                     self._unpair(key)
                     continue
             except Exception:  # ServiceUnavailable, or anything unexpected: a failure with backoff, never a dead poll
+                # a 503 (the registry is held by a writer) lands here too: only a 401 costs the key
                 with self._lock:
                     self._failed = True
                 self._sleep(self._jitter(min(BACKOFF_MAX, 2 ** min(failures, 5))))

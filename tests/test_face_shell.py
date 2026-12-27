@@ -68,7 +68,8 @@ PURE_IMPORTS = {"math", "fractions", "decimal", "typing", "dataclasses", "enum",
                 "urllib.parse"}  # string parser only; urllib / urllib.request / http / socket stay refused
 # FACEDEV1 device registry: exactly what devices.py imports (one state file, hashes, codes); no network.
 DEVICES_IMPORTS = {"__future__", "argparse", "base64", "contextlib", "dataclasses", "hashlib", "hmac", "json", "os",
-                   "pathlib", "re", "secrets", "sys", "tempfile", "threading", "time", "unicodedata"}
+                   "pathlib", "re", "secrets", "sys", "tempfile", "threading", "time", "unicodedata",
+                   "msvcrt", "fcntl"}  # DEVREGFIX2: the OS lock on devices.writer.lock, nothing else (test below)
 # FACEBIND1 local service: exactly what local_service.py imports (one log file, one lock file, one thread); no network.
 LOCAL_SERVICE_IMPORTS = {"jarvis.face.voice_cmd", "jarvis.router_tr", "__future__", "json", "os", "queue", "secrets", "threading", "time", "pathlib", "msvcrt", "fcntl",
                          "jarvis.talk_packet",  # N5REFEED1
@@ -748,6 +749,16 @@ class StaticTests(unittest.TestCase):
                 with self.subTest(file=path.name, module=module):
                     self.assertTrue(_import_ok(path.name, module, names), (module, sorted(names)))
             self.assertNotIn("jarvis.db", path.read_text(encoding="utf-8"))
+
+    def test_the_os_lock_modules_are_allowed_to_the_two_lock_files_only(self) -> None:
+        for path in FACE.glob("*.py"):
+            for module in ("msvcrt", "fcntl"):
+                with self.subTest(file=path.name, module=module):
+                    self.assertEqual(_import_ok(path.name, module, {module}),
+                                     path.name in {"devices.py", "local_service.py"})
+        source = (FACE / "devices.py").read_text(encoding="utf-8")  # a byte lock, never console or handle calls
+        self.assertEqual(set(re.findall(r"\bmsvcrt\.(\w+)", source)), {"locking", "LK_NBLCK", "LK_UNLCK"})
+        self.assertEqual(set(re.findall(r"\bfcntl\.(\w+)", source)), {"flock", "LOCK_EX", "LOCK_NB", "LOCK_UN"})
 
     def test_the_import_guard_rejects_io_and_the_old_window(self) -> None:
         banned = ["socket", "subprocess", "urllib", "urllib.request", "http.client", "sqlite3", "winreg", "shutil",

@@ -63,11 +63,11 @@ class RegistryFileTests(_Root):
         self.assertEqual(rec["key_hash"], devices._digest(p.key))
         self.assertEqual((rec["created"], rec["last_seen"], rec["revoked"]), (T0, T0, False))
         self.assertEqual(rec["id"], p.device.id)
-        self.assertEqual([f.name for f in self.file.parent.iterdir()], ["devices.json"])  # no temp left
+        self.assertEqual(sorted(f.name for f in self.file.parent.iterdir()), ["devices.json", "devices.writer.lock"])  # no temp left
         with mock.patch.object(devices.os, "replace", side_effect=OSError("disk")):
             with self.assertRaises(OSError):
                 self.paired("second")
-        self.assertEqual([f.name for f in self.file.parent.iterdir()], ["devices.json"])
+        self.assertEqual(sorted(f.name for f in self.file.parent.iterdir()), ["devices.json", "devices.writer.lock"])
         self.assertEqual(len(self.reg.list()), 1)
 
     def test_shape_matrix_refuses_to_load(self) -> None:
@@ -90,11 +90,12 @@ class RegistryFileTests(_Root):
                "", "{", b"\xff\xfe", "nul\x00"] + list(HOSTILE_JSON) + ["[" * 5000 + "]" * 5000]
         many = [{**good, "id": f"{i:016x}", "key_hash": f"{i:064x}"} for i in range(5)]
         bad.append(json.dumps({"version": 1, "devices": many}))  # five live devices
-        each(self, bad, lambda raw: (self.write_raw(raw), self.assert_refuses_to_load()))
         self.write_raw(json.dumps({"version": 1, "devices": [good]}))
         self.assertEqual(len(self.reg.list()), 1)
         self.assertEqual(self.reg.check(PROBE_KEY, T0), PROBE_ID)  # the probes hit a readable file
         self.assertEqual(self.reg.revoke(PROBE_ID).id, PROBE_ID)
+        # last: a revoke that failed keeps refusing PROBE_ID in this Registry (DEVREGFIX1)
+        each(self, bad, lambda raw: (self.write_raw(raw), self.assert_refuses_to_load()))
 
     def test_a_50_mb_file_or_a_directory_refuses_to_load(self) -> None:
         self.write_raw(json.dumps({"version": 1, "devices": []}))
@@ -258,18 +259,20 @@ class CheckTests(_Root):
             self.assertEqual(writes, [])
             self.assertEqual({d.id: d.last_seen for d in other.list()}[p.device.id], racer)
 
-    def test_writers_take_the_lock_and_a_stale_lock_is_broken(self) -> None:
+    def test_writers_take_the_lock_and_a_leftover_lock_file_blocks_nobody(self) -> None:
         p = self.paired()
-        lock = self.file.with_name("devices.lock")
-        lock.write_bytes(b"")
-        with mock.patch.object(devices, "LOCK_WAIT", 0.05):
-            with self.assertRaises(TimeoutError):
+        lock = self.file.with_name("devices.writer.lock")
+        other = Registry(self.file.parent)
+        other.path = self.file
+        with mock.patch.object(devices, "LOCK_WAIT", 0.05), other._locked():
+            with self.assertRaises(devices.RegistryBusy) as caught:
                 self.reg.revoke(p.device.id)
+        self.assertIsInstance(caught.exception, TimeoutError)
         self.assertFalse(self.reg.list()[0].revoked)
-        old = lock.stat().st_mtime - devices.LOCK_STALE - 5
-        os.utime(lock, (old, old))
-        self.assertTrue(self.reg.revoke(p.device.id).revoked)
-        self.assertFalse(lock.exists())
+        self.assertTrue(lock.exists())
+        with mock.patch.object(devices, "LOCK_WAIT", 0):  # one try is enough
+            self.assertTrue(self.reg.revoke(p.device.id).revoked)
+        self.assertTrue(lock.exists())
 
     def test_a_fifth_device_is_refused_until_one_is_revoked(self) -> None:
         first = [self.paired(f"d{i}") for i in range(4)]

@@ -24,6 +24,8 @@ from jarvis.memory import SQLiteMemoryStore
 from jarvis.n6_usage import Reading
 from jarvis.registry import ToolRegistry
 from jarvis.work_ledger import RunState
+from jarvis.face import devices
+from jarvis.face.keystore import DeviceKey
 from tests import test_jarvis_ctl as ctl
 from tests.adversarial import each, narrow_stdout
 from tests.test_brain_menu import ROWS, catalog_file
@@ -701,6 +703,75 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("pong", texts)
         self.assertEqual(call("GET", "/view?since=0", "A" * 52)[0], 401)
         self.assertEqual(host.stop(5.0), "stopped")
+
+    def paired_root(self):
+        """A root whose real registry holds this window's device; its next start is due for a last_seen note."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            free = probe.getsockname()[1]
+        kept, ticks = {}, [1000.0]
+
+        def clock():
+            ticks[0] += 0.01
+            return ticks[0]
+        store = NS(load=lambda: DeviceKey(kept["key"]) if "key" in kept else port.Refusal("missing"),
+                   load_address=lambda: kept.get("address", port.Refusal("missing")),
+                   save=lambda key: kept.update(key=key), save_address=lambda ip, no: kept.update(address=(ip, no)))
+        wall = [1_700_000_000]
+        parts = {"store": lambda: store, "brain": Brain, "clock": clock, "wall": lambda: wall[0],
+                 "server_options": {"auth_delay": 0}, "dictation": _no_home_dictation, "tts": _no_tts}
+        root = Path(tmp.name)
+
+        def build():
+            return service_host.build(root, service_config.ServiceConfig(port=free), parts)
+        host = build()
+        self.assertIsNone(host.start())
+        self.assertEqual(host.stop(5.0), "stopped")
+        wall[0] += devices.SEEN_EVERY
+        return root, build, free, kept
+
+    def status(self, free, key):
+        conn = http.client.HTTPConnection("127.0.0.1", free, timeout=5)
+        try:
+            conn.request("GET", "/view?since=0", headers={"Authorization": "Bearer " + key})
+            return conn.getresponse().status
+        finally:
+            conn.close()
+
+    def break_lock(self, root):
+        (lock,) = root.rglob("devices.writer.lock")
+        lock.unlink()
+        lock.mkdir()  # os.open refuses a folder on every system
+
+    def test_a_start_with_an_unusable_registry_lock_goes_on_with_the_same_device(self):
+        """DEVREGFIX2RLFIX F1: only the last_seen note needs the lock here, and it is worth no exit 2."""
+        root, build, free, kept = self.paired_root()
+        (path,) = root.rglob("devices.json")
+        before, key = path.read_bytes(), kept["key"]
+        self.break_lock(root)
+        with mock.patch.object(devices, "LOCK_WAIT", 0):
+            host = build()
+            self.addCleanup(host.stop, 5.0)
+            self.assertIsNone(host.start())
+            self.assertEqual((self.status(free, key), self.status(free, "A" * 52)), (200, 401))
+            self.assertEqual(host.stop(5.0), "stopped")
+        self.assertEqual((path.read_bytes(), kept["key"]), (before, key))
+
+    def test_neg_a_broken_registry_still_refuses_the_start(self):
+        for lock_too in (False, True):
+            with self.subTest(lock_too=lock_too):
+                root, build, _free, _kept = self.paired_root()
+                (path,) = root.rglob("devices.json")
+                path.write_bytes(b"{broken")
+                if lock_too:
+                    self.break_lock(root)
+                with mock.patch.object(devices, "LOCK_WAIT", 0):
+                    host = build()
+                    self.addCleanup(host.stop, 5.0)
+                    self.assertEqual(host.start(), service_host.StartFailure("registry", "unreadable"))
+                self.assertEqual(path.read_bytes(), b"{broken")
 
 
 class TailnetSocket:

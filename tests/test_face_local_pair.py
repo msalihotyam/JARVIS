@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import ast
 import logging
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from jarvis.face import local_pair
-from jarvis.face.devices import MAX_DEVICES, Device, Paired, Refusal
+from jarvis.face import devices, local_pair
+from jarvis.face.devices import MAX_DEVICES, Device, Paired, Refusal, RegistryBusy
 from jarvis.face.keystore import DeviceKey
 from jarvis.face.keystore import Refusal as StoreRefusal
 from jarvis.face.local_pair import LOCAL_IP, LOCAL_NAME, LocalDevice, ensure
@@ -67,6 +69,12 @@ class FakeRegistry(Faults):
             return Refusal("unknown_key") if mode == "refuse" else "ffffffffffffffff"
         found = [i for i, r in self.rows.items() if r[1] == key]
         return Refusal("unknown_key") if not found else Refusal("revoked") if self.rows[found[0]][2] else found[0]
+
+    def lock_refusal(self):
+        mode = self.hit("lock_refusal")
+        if mode == "raise":
+            self.boom()
+        return None if not mode else Refusal("registry_unreadable") if mode == "refuse" else "garbage"
 
     def issue_code(self, now):
         mode = self.hit("issue_code", now)
@@ -170,7 +178,7 @@ SCENARIOS = {
     "stale_key": stale_key,
     "impostor": impostor,
 }
-REG_METHODS = ("list", "check", "issue_code", "pair", "revoke")
+REG_METHODS = ("list", "check", "lock_refusal", "issue_code", "pair", "revoke")
 STORE_METHODS = ("load", "load_address", "save", "save_address")
 
 
@@ -333,6 +341,162 @@ class NegativeTests(Invariants, unittest.TestCase):
             self.assertEqual(ensure(reg, store, port, NOW), Refusal("bad_port"))
             self.assertEqual((reg.calls, store.calls), ({}, {}))
         each(self, values, check)
+
+
+class BusyTests(unittest.TestCase):
+    """DEVREGFIX2: a held registry is "try again": nothing is revoked, paired or called failed because of it."""
+
+    BUSY = Refusal("registry_busy")
+
+    def busy(self, reg, *methods):
+        """ensure()'s registry whose `methods` find the lock held; yields the mocks by name."""
+        found = {}
+        for name in methods:
+            how = {"return_value": self.BUSY} if name == "check" else {"side_effect": RegistryBusy("registry busy")}
+            patch = mock.patch.object(reg, name, **how)
+            found[name] = patch.start()
+            self.addCleanup(patch.stop)
+        return found
+
+    def test_a_check_that_was_not_answered_touches_nothing(self):
+        reg, store, dev_id = paired_setup()
+        reg.add(LOCAL_NAME)  # one more that a finished ensure() would revoke
+        before, key = reg.live(), store.key
+        calls = self.busy(reg, "check", "revoke", "issue_code", "pair")
+        self.assertEqual(ensure(reg, store, PORT, NOW), self.BUSY)
+        calls["check"].assert_called_once()
+        for name in ("revoke", "issue_code", "pair"):
+            calls[name].assert_not_called()
+        self.assertEqual((reg.live(), store.key), (before, key))
+        self.assertIn(dev_id, before)
+
+    def test_a_revoke_that_found_the_lock_held_is_not_revoke_failed(self):
+        kept = paired_setup()
+        kept[0].add(LOCAL_NAME)
+        for name, (reg, store) in {"keep": kept[:2], "pair again": stale_key()}.items():
+            with self.subTest(name):
+                before, key = reg.live(), store.key
+                calls = self.busy(reg, "revoke", "issue_code", "pair")
+                self.assertEqual(ensure(reg, store, PORT, NOW), self.BUSY)
+                calls["revoke"].assert_called_once()
+                calls["issue_code"].assert_not_called()
+                calls["pair"].assert_not_called()
+                self.assertEqual((reg.live(), store.key), (before, key))
+
+    def test_a_pair_that_found_the_lock_held_is_not_pair_failed(self):
+        reg, store = fresh()
+        calls = self.busy(reg, "pair", "revoke")
+        self.assertEqual(ensure(reg, store, PORT, NOW), self.BUSY)
+        calls["pair"].assert_called_once()
+        calls["revoke"].assert_not_called()  # nothing was written, so nothing to clean up
+        self.assertIsNone(store.key)
+
+    def test_a_living_holder_costs_the_window_nothing_and_it_keeps_its_device(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(devices, "LOCK_WAIT", 0):
+            reg, other, store = devices.Registry(root), devices.Registry(root), FakeStore()
+            first = ensure(reg, store, PORT, NOW)
+            self.assertIs(type(first), LocalDevice)
+            before, key, due = reg.path.read_bytes(), store.key, NOW + devices.SEEN_EVERY
+            with other._locked():
+                for _ in range(3):
+                    self.assertEqual(ensure(reg, store, PORT, due), self.BUSY)
+                self.assertEqual((reg.path.read_bytes(), store.key), (before, key))
+            self.assertEqual(ensure(reg, store, PORT, due), first)
+            self.assertEqual([(d.id, d.revoked) for d in reg.list()], [(first.device_id, False)])
+            self.assertEqual(store.key, key)
+
+    def test_neg_unusable_lock_keeps_the_device_and_revokes_nothing(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(devices, "LOCK_WAIT", 0):
+            reg, store = devices.Registry(root), FakeStore()
+            first = ensure(reg, store, PORT, NOW)
+            self.assertIs(type(first), LocalDevice)
+            before, key, due = reg.path.read_bytes(), store.key, NOW + devices.SEEN_EVERY
+            lock = reg.path.with_name("devices.writer.lock")
+            lock.unlink()
+            lock.mkdir()  # os.open refuses a folder on every system
+            with mock.patch.object(reg, "revoke", wraps=reg.revoke) as revoke, \
+                    mock.patch.object(reg, "pair", wraps=reg.pair) as pair:
+                self.assertEqual(ensure(reg, store, PORT, due), first)
+            revoke.assert_not_called()  # an asked revoke would refuse the device here even when it is not written
+            pair.assert_not_called()
+            self.assertEqual((reg.path.read_bytes(), store.key), (before, key))
+            lock.rmdir()
+            self.assertEqual(ensure(reg, store, PORT, due), first)  # repaired: the same device goes on
+
+    def test_neg_unusable_lock_revokes_nothing_when_a_device_would_have_to_go(self):
+        """DEVREGFIX2RLFIX F2: asked before the first revoke, which would refuse the device in memory at once."""
+        unusable = Refusal("registry_unreadable")
+        for name in ("changed port", "one device too many"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as root, \
+                    mock.patch.object(devices, "LOCK_WAIT", 0):
+                reg, store = devices.Registry(root), FakeStore()
+                first = ensure(reg, store, PORT, NOW)
+                self.assertIs(type(first), LocalDevice)
+                if name == "changed port":
+                    port = PORT + 1
+                else:
+                    port = PORT
+                    self.assertIs(type(reg.pair(reg.issue_code(NOW), LOCAL_NAME, NOW)), Paired)
+                before, key = reg.path.read_bytes(), store.key
+                lock = reg.path.with_name("devices.writer.lock")
+                lock.unlink()
+                lock.mkdir()
+                with mock.patch.object(reg, "revoke", wraps=reg.revoke) as revoke, \
+                        mock.patch.object(reg, "pair", wraps=reg.pair) as pair:
+                    self.assertEqual(ensure(reg, store, port, NOW), unusable)
+                revoke.assert_not_called()
+                pair.assert_not_called()
+                self.assertEqual((reg.path.read_bytes(), store.key), (before, key))
+                self.assertEqual(reg.check(key, NOW), first.device_id)  # nothing was revoked in memory either
+                lock.rmdir()
+                again = ensure(reg, store, port, NOW)
+                self.assertIs(type(again), LocalDevice)
+                self.assertEqual([d.id for d in reg.list() if not d.revoked], [again.device_id])
+
+    def test_neg_a_held_lock_with_a_changed_port_is_try_again_and_revokes_nothing(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(devices, "LOCK_WAIT", 0):
+            reg, other, store = devices.Registry(root), devices.Registry(root), FakeStore()
+            first = ensure(reg, store, PORT, NOW)
+            before, key = reg.path.read_bytes(), store.key
+            with other._locked():
+                self.assertEqual(ensure(reg, store, PORT + 1, NOW), self.BUSY)
+            self.assertEqual((reg.path.read_bytes(), store.key), (before, key))
+            self.assertEqual(reg.check(key, NOW), first.device_id)
+
+    def test_neg_a_full_registry_is_named_also_when_the_lock_is_held_or_unusable(self):
+        """Nothing would be revoked here, so the lock is not asked: the owner must hear that a device has to go."""
+        for held in (True, False):
+            with self.subTest(held=held), tempfile.TemporaryDirectory() as root, \
+                    mock.patch.object(devices, "LOCK_WAIT", 0):
+                reg, other = devices.Registry(root), devices.Registry(root)
+                for _ in range(devices.MAX_DEVICES):
+                    self.assertIs(type(reg.pair(reg.issue_code(NOW), "phone", NOW)), Paired)
+                before = reg.path.read_bytes()
+                if held:
+                    with other._locked():
+                        got = ensure(reg, FakeStore(), PORT, NOW)
+                else:
+                    lock = reg.path.with_name("devices.writer.lock")
+                    lock.unlink()
+                    lock.mkdir()
+                    got = ensure(reg, FakeStore(), PORT, NOW)
+                self.assertEqual((got, reg.path.read_bytes()), (Refusal("device_cap"), before))
+
+    def test_neg_an_unclear_lock_answer_revokes_nothing(self):
+        for mode in MODES:
+            with self.subTest(mode):
+                reg, store = SCENARIOS["stale_port"](("lock_refusal", None, mode))
+                before = reg.live()
+                self.assertEqual(ensure(reg, store, PORT, NOW), Refusal("registry_unreadable"))
+                self.assertEqual((reg.live(), reg.calls.get("revoke")), (before, None))
+
+    def test_a_pair_that_could_not_use_the_lock_says_so_and_cleans_up_nothing(self):
+        reg, store = fresh()
+        unusable = Refusal("registry_unreadable")
+        with mock.patch.object(reg, "pair", return_value=unusable), mock.patch.object(reg, "revoke") as revoke:
+            self.assertEqual(ensure(reg, store, PORT, NOW), unusable)
+        revoke.assert_not_called()
+        self.assertIsNone(store.key)
 
 
 class StaticTests(unittest.TestCase):

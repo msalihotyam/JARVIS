@@ -663,6 +663,73 @@ class PairCodeLoopbackTests(_Base):
             self.assertNotIn(secret, text)
 
 
+class BusyRegistryTests(unittest.TestCase):
+    """DEVREGFIX2: the real server and client over loopback while another writer holds the registry."""
+
+    def until(self, ready):
+        for _ in range(3000):  # a bound, not a measure: every pass waits for a state, none asserts a duration
+            if ready():
+                return
+            time.sleep(0.01)
+        self.fail("the state never came")
+
+    def test_a_held_registry_costs_no_key_and_no_lockout_and_the_client_goes_on_after_it(self):
+        import http.client
+        import tempfile
+
+        from jarvis.face import devices, net_server
+        from tests.test_face_net_server import NOW, VIEW, DeviceFake
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        busy = threading.Semaphore(0)
+
+        class Watched(devices.Registry):
+            def check(self, key, now):
+                found = super().check(key, now)
+                if found == devices.Refusal("registry_busy"):
+                    busy.release()
+                return found
+        registry, now = Watched(temp.name), [NOW]
+        paired = registry.pair(registry.issue_code(NOW), "phone", NOW)
+        key = paired.key
+        server = net_server.serve(DeviceFake((VIEW,)), registry, net_server.LOOPBACK, 0, (), None, max_connections=4,
+                                  auth_delay=0, read_timeout=3, view_wait=0.01, clock=lambda: now[0],
+                                  log=lambda line: None)
+        self.addCleanup(server.stop)
+        self.assertTrue(server.listening.wait(30))
+        service = net_client.RemoteService("127.0.0.1", server.port, key, jitter=lambda delay: 0)
+        self.addCleanup(service.close)
+
+        def seen():
+            try:
+                return type(service.view()) is face_port.ViewModel
+            except Unavailable:
+                return False
+
+        def status(bearer):
+            conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=30)
+            try:
+                conn.request("GET", "/view?since=0", headers={"Authorization": "Bearer " + bearer})
+                return conn.getresponse().status
+            finally:
+                conn.close()
+        self.until(seen)
+        other = devices.Registry(temp.name)
+        with mock.patch.object(devices, "LOCK_WAIT", 0.02):
+            with other._locked():
+                now[0] = NOW + devices.SEEN_EVERY
+                for _ in range(net_server.MAX_FAILURES + 1):  # the client itself asks again and again
+                    self.assertTrue(busy.acquire(timeout=60))
+                self.until(lambda: not seen())  # shown as unreachable for now, never as unpaired
+                self.assertEqual(status(key), 503)
+                self.assertEqual((service._key, server.counts["unauthorized"]), (key, 0))
+                self.assertEqual(status(key[:-1] + ("A" if key[-1] != "A" else "Q")), 401)
+                self.assertEqual(server.counts["unauthorized"], 1)
+            self.until(seen)
+        self.assertEqual((service._key, server.counts["unauthorized"]), (key, 1))
+        self.assertEqual([d.id for d in registry.list() if not d.revoked], [paired.device.id])
+
+
 class StaticTests(unittest.TestCase):
     def test_only_the_allowed_imports_and_no_subprocess(self):
         source = Path(net_client.__file__).read_text(encoding="utf-8")

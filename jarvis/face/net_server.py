@@ -46,7 +46,8 @@ _CLEAN = (0, float("-inf"))  # no failures, never locked
 _TCHAR = frozenset("abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~")
 _REASONS = {200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
             405: "Method Not Allowed", 409: "Conflict", 414: "URI Too Long", 429: "Too Many Requests",
-            500: "Internal Server Error"}
+            500: "Internal Server Error", 503: "Service Unavailable"}
+_STATUS_RETRY = 503  # another writer holds the registry: the key may be good, ask again
 _OUT_HEADERS = "Content-Type: audio/wav\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
 _KIND_HEADERS = {"speech": _OUT_HEADERS, "output": _OUT_HEADERS.replace("audio/wav", BLOB_TYPE)}
 
@@ -477,7 +478,7 @@ class Server:
         raise _Bad(wire.STATUS_UNAUTHORIZED)
 
     def _auth(self, headers, peer):
-        """The device id behind a valid bearer key, or a 401 after the fixed delay."""
+        """The device id behind a valid bearer key, a 401 after the fixed delay, or a 503 while the registry is held."""
         if self._is_locked(peer):
             self._fail(peer)  # a locked address is refused even with the right key; the registry is not asked
         key, found = _bearer(headers), None
@@ -486,6 +487,8 @@ class Server:
                 found = self._registry.check(key, self._clock())
             except Exception:
                 found = None
+        if type(found) is devices.Refusal and found.reason == "registry_busy":
+            raise _Bad(_STATUS_RETRY)  # not judged: no failed login, and earlier failures stay counted
         if type(found) is devices.Refusal and found.reason == "revoked":
             self._prune()  # VIEWDEV1C: a revoke from another process; its device's own request forgets it
         if type(found) is not str or (self._local is not None and found == self._local and peer != LOOPBACK):
@@ -502,6 +505,8 @@ class Server:
         try:
             code, name = wire.decode_pair_request(body)
             paired = self._registry.pair(code, name, self._clock())
+        except devices.RegistryBusy:
+            raise _Bad(_STATUS_RETRY) from None  # the code was not compared and is still good
         except Exception:
             paired = None
         if not isinstance(paired, devices.Paired):

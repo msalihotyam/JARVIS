@@ -470,6 +470,66 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(sum(not d.revoked for d in h.registry.list()), devices.MAX_DEVICES)
 
 
+class BusyRegistryTests(unittest.TestCase):
+    """DEVREGFIX2: a registry a living writer holds is a 503, never a failed login."""
+
+    def setUp(self):
+        patch = mock.patch.object(devices, "LOCK_WAIT", 0)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.now = [NOW]
+        self.h = Harness(self, clock=lambda: self.now[0])
+        self.key = self.h.pair()[1]
+        self.wrong = self.key[:-1] + ("A" if self.key[-1] != "A" else "Q")
+        self.other = devices.Registry(self.h.registry.path.parent)
+        self.other.path = self.h.registry.path
+        self.now[0] = NOW + devices.SEEN_EVERY  # last_seen is due: a check needs the lock
+
+    def view(self, key):
+        return self.h.ask(req("GET", "/view?since=0", key=key))
+
+    def counted(self):
+        return self.h.server.counts["unauthorized"], len(self.h.sleeps)
+
+    def test_busy_answers_lock_nobody_out_and_a_wrong_key_is_still_counted(self):
+        with self.other._locked():
+            for _ in range(net_server.MAX_FAILURES + 1):
+                self.assertEqual(self.view(self.key), (503, b""))
+            self.assertEqual(self.h.ask(req("POST", "/command", cmd("send_text", text="hi"), key=self.key)), (503, b""))
+            self.assertEqual(self.counted(), (0, 0))
+            self.assertEqual(self.view(self.wrong), (401, b""))
+            self.assertEqual(self.counted(), (1, 1))
+        self.assertEqual(self.h.service.commands, [])
+        self.assertEqual(self.view(self.key)[0], 200)
+
+    def test_a_busy_answer_does_not_forget_earlier_failures(self):
+        with self.other._locked():
+            for _ in range(net_server.MAX_FAILURES - 1):
+                self.assertEqual(self.view(self.wrong)[0], 401)
+            self.assertEqual(self.view(self.key)[0], 503)
+            self.assertEqual(self.view(self.wrong)[0], 401)
+            self.assertEqual(self.view(self.key)[0], 401)  # locked: a held registry is no way around it
+        self.assertEqual(self.view(self.key)[0], 401)
+
+    def test_an_unreadable_registry_is_still_a_counted_401(self):
+        self.h.registry.path.write_bytes(b"{")
+        with self.other._locked():
+            self.assertEqual(self.view(self.key), (401, b""))
+        self.assertEqual(self.view(self.key), (401, b""))
+        self.assertEqual(self.counted(), (2, 2))
+
+    def test_pairing_while_the_registry_is_held_keeps_the_code_and_pairs_later(self):
+        code = self.h.registry.issue_code(self.now[0])
+        ask = req("POST", "/pair", wire.encode_pair_request(code, "tab"))
+        with self.other._locked():
+            for _ in range(devices.MAX_ATTEMPTS + 1):
+                self.assertEqual(self.h.ask(ask), (503, b""))
+        self.assertEqual((self.counted(), len(self.h.registry.list())), ((0, 0), 1))
+        self.assertEqual(self.h.ask(ask)[0], 200)
+        self.assertEqual(len(self.h.registry.list()), 2)
+        assert_code_never_logged(self, self.h.lines, code)
+
+
 class RacingRegistry(devices.Registry):
     """Runs racer once inside check: requests that land between the lock check and the success."""
     racer = None
