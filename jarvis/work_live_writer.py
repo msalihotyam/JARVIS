@@ -43,13 +43,21 @@ class _Kept:
         self._runner = runner
         self._handles: list[Any] = []
         self._folder = ""  # The run folder of the inner worker: the one that holds its settings file.
+        self._unanswered = False  # True: the runner was asked for a program and never said whether one runs.
         self.unreadable = False
+        self.given_up = False  # True: this start failed, and what had begun was told to end.
         self.muted = False  # True: the text is of no use any more, only the clean-up of its reader is.
 
     def start(self, argv: list[str], cwd: str, env: dict[str, str], stdin: str,
               verify_cwd: Callable[[], None]) -> Any:
         self._folder = os.path.dirname(argv[argv.index("--settings") + 1])
-        self._handles.append(self._runner.start(argv, cwd, env, stdin, verify_cwd))
+        self._unanswered = True
+        try:
+            self._handles.append(self._runner.start(argv, cwd, env, stdin, verify_cwd))
+        except Exception:  # A plain error is its answer: no program. An interrupt is none.
+            self._unanswered = False
+            raise
+        self._unanswered = False
         return self._handles[-1]
 
     def poll(self, handle: Any) -> int | None:
@@ -72,7 +80,7 @@ class _Kept:
     def ended(self) -> bool:
         """True only when every program started here is read back with an exit code; nothing is killed."""
         try:
-            return all(self._runner.poll(handle) is not None for handle in self._handles)
+            return not self._unanswered and all(self._runner.poll(handle) is not None for handle in self._handles)
         except Exception:  # An unreadable program is not a proven end.
             return False
 
@@ -87,10 +95,10 @@ class _Kept:
         return self.ended()
 
     def abandon(self) -> bool:
-        """Clear away a start that never became a run; True when a program had begun."""
+        """Clear away a start that never became a run; True when a program had, or may have, begun."""
         if self._handles and self.end():  # A program that still runs keeps its folder.
             shutil.rmtree(self._folder, ignore_errors=True)
-        return bool(self._handles)
+        return bool(self._handles) or self._unanswered
 
 
 @dataclass
@@ -162,6 +170,7 @@ class LiveClaudeWriter(Worker):
         effort: str | None = None,
         parent: AgentProfile | None = None,
         time_left: Callable[[], float] | None = None,
+        session: Callable[[Callable[[], bool]], None] | None = None,
     ) -> None:
         if type(profile) is not AgentProfile or type(profile.budget_sessions) is not int:
             raise WorkerRefused("profile_invalid")
@@ -184,7 +193,7 @@ class LiveClaudeWriter(Worker):
             raise WorkerRefused("renew_invalid")
         if not all(callable(call) for call in (stop_requested, renew_lease, clock, sleep)):
             raise WorkerRefused("callback_invalid")
-        if time_left is not None and not callable(time_left):
+        if any(call is not None and not callable(call) for call in (time_left, session)):
             raise WorkerRefused("callback_invalid")
         self._profile = profile
         self._manager = manager
@@ -196,6 +205,7 @@ class LiveClaudeWriter(Worker):
         }
         self._time_limit_s = float(time_limit_s)
         self._time_left = time_left  # Wall time that is left for the whole run, in seconds.
+        self._session = session  # Told ``busy`` before each launch; it may refuse the session.
         self._poll_s = float(poll_s)
         self._renew_s = float(renew_s)
         self._stop_requested = stop_requested
@@ -206,6 +216,7 @@ class LiveClaudeWriter(Worker):
         self._verified = threading.local()
         self._runs: dict[str, _Live] = {}
         self._starting: list[str] = []  # The folders of starts that hold a slot and have no run.
+        self._launching: list[_Kept] = []  # The programs of those starts; a failed one stays when it had begun.
         self._count = 0
         self._made: dict[str, str] = {}  # Folder of a stage -> the commit this writer made there last.
         # Guards all of the above, and stop() against the start of a commit. Reentrant: a signal handler may stop in the same thread.
@@ -221,6 +232,13 @@ class LiveClaudeWriter(Worker):
         if not re.fullmatch(r"[A-Za-z]:", stage.path.drive):
             raise WorkerRefused("stage_not_drive_path")
         self._verified.stage = stage, os.path.normcase(stage_directory(stage.path))
+
+    def busy(self) -> bool:
+        """Is a session live: one that starts, one without a result, or a program without a proven end?"""
+        with self._lock:
+            return any((run.outcome is None and not run.kept.given_up) or not run.kept.ended()
+                       for run in self._runs.values()) \
+                or any(not kept.given_up or not kept.ended() for kept in self._launching)
 
     def start(self, task: str) -> str:
         # The slot is taken under one lock, before the launch: two starts at once never share the last one.
@@ -243,19 +261,28 @@ class LiveClaudeWriter(Worker):
             run_id = f"live-writer-{self._count}"
         kept = _Kept(self._runner)
         try:
+            with self._lock:
+                self._launching.append(kept)
+            if self._session is not None:
+                self._session(self.busy)
             run = self._launch(stage, folder, task, kept)
             with self._lock:  # The slot becomes the run.
                 self._runs[run_id] = run
+                self._launching.remove(kept)
                 self._starting.remove(folder)
             return run_id
         except BaseException:  # Nobody gets the id, so nobody else could end the program of an interrupted start.
+            kept.given_up = True  # First: a second interrupt below must not leave a run that never ends.
             began = kept.abandon()
             with self._lock:
                 self._runs.pop(run_id, None)
+                if kept in self._launching:
+                    self._launching.remove(kept)
                 if folder in self._starting:
                     self._starting.remove(folder)
                 if began:  # It was a session and may have edited the stage: its slot is not given back.
                     self._starting.append(folder)
+                    self._launching.append(kept)
             raise
 
     def _launch(self, stage: Stage, folder: str, task: str, kept: _Kept) -> _Live:

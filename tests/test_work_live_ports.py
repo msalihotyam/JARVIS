@@ -9,6 +9,7 @@ import stat
 import tempfile
 import threading
 import unittest
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -112,6 +113,7 @@ class _Case(unittest.TestCase):
         """What the system does at the end of a process: the open handles of this test are closed."""
         for path, held in list(work_live_ports._SLOTS.items()):
             if path.startswith(os.path.normcase(self.root)):
+                work_live_ports._SESSIONS.pop(path, None)  # a program of a crashed process holds no lock
                 work_live_ports._free_slot(Path(path), held[1])
 
     def sleep(self, seconds):
@@ -319,8 +321,8 @@ class RestartTests(_Case):
     def test_record_that_cannot_be_read_refused(self):
         self.write(state="other")
         self.assertRefused("project_record_unreadable", self.ask())
-        for text in ("", "{", "[]", '{"run_id": 1}', '"x"'):
-            with self.subTest(text=text):
+        for text in ("", "{", "[]", '{"run_id": 1}', '"x"', "[" * 3000):
+            with self.subTest(text=text[:20]):
                 self.record.write_text(text)
                 self.assertRefused("project_record_unreadable", self.ask())
         self.record.unlink()
@@ -1163,6 +1165,172 @@ class SlotTests(_Case):
         with patch.object(self.store, "work_runs_open", side_effect=OSError("locked")):
             self.assertIs(held.release(), False)
         self.assertEqual(self.holder(), RUN)
+
+    RESTING = (RunState.PAUSED, RunState.NEEDS_INPUT, RunState.BLOCKED_BUDGET)
+
+    def writing(self, held):
+        """A writer session of the first run that does not end by itself: the worker and its run."""
+        self.states()
+        self.writes.polls = None
+        ports, mine = self.ports(held), step()
+        stage = ports["manager"].create(ports["target"], RUN, f"slice-{len(self.writes.started)}")
+        ports["verify_cwd"](stage)
+        worker = ports["worker"]("claude")
+        return worker, worker.start(ports["task"](mine, stage, ()))
+
+    def assertKept(self, held, second):
+        self.assertRefused("other_slice_running", second("run2", step(run_id="run2")))
+        self.assertIs(held.release(), False)
+        self.assertEqual(self.holder(), RUN)
+
+    def assertGivenOn(self, second):
+        self.assertIsInstance(second("run2", step(run_id="run2")), dict)
+        self.assertEqual(self.holder(), "run2")
+
+    def test_neg_a_live_writer_session_keeps_the_place_of_a_resting_run(self):
+        second = self.second()
+        for state in self.RESTING:
+            for end in ("stop", "collect"):
+                with self.subTest(state=state, end=end):
+                    held = self.live()
+                    worker, run = self.writing(held)
+                    before = len(self.writes.started)
+                    self.states(run1=state)  # saved before the driver has collected; the step row is still pending
+                    self.assertKept(held, second)
+                    self.assertEqual(len(self.writes.started), before)
+                    if end == "stop":
+                        worker.stop(run)
+                    else:
+                        self.writes.codes[before] = 0  # it ended, but its work is not taken over yet
+                        self.assertKept(held, second)
+                        with suppress(WorkerRefused):
+                            worker.collect(run)
+                    self.assertGivenOn(second)
+                    self.end_process()
+
+    def test_neg_a_live_session_keeps_the_place_of_a_run_that_is_over(self):
+        held, second = self.live(), self.second()
+        worker, run = self.writing(held)
+        del self.store.steps[RUN]
+        self.assertKept(held, second)
+        worker.stop(run)
+        self.assertIs(held.release(), True)
+        self.assertIsNone(self.holder())
+
+    def test_neg_a_stopped_writer_whose_program_runs_on_keeps_the_place(self):
+        held, second = self.live(), self.second()
+        worker, run = self.writing(held)
+        self.writes.deaf_kills = 99
+        with self.assertRaises(WorkerRefused):
+            worker.stop(run)
+        self.states(run1=RunState.PAUSED)
+        self.assertKept(held, second)
+        self.writes.poll_error = OSError("x")  # and no answer is no proof of an end
+        self.assertKept(held, second)
+        self.writes.poll_error, self.writes.deaf_kills = None, 0
+        worker.stop(run)
+        self.assertGivenOn(second)
+
+    def test_neg_a_used_up_budget_keeps_the_place_of_a_live_session(self):
+        held = self.live()
+        worker, run = self.writing(held)
+        exhausted = self.ports(held)["budget_exhausted"]
+        self.used = Usage(sessions=4)
+        self.assertIs(exhausted(), True)
+        self.assertEqual(self.holder(), RUN)
+        worker.stop(run)
+        self.assertIs(exhausted(), True)
+        self.assertIsNone(self.holder())
+
+    def test_neg_a_run_that_lost_the_place_starts_no_writer(self):
+        held = self.live()
+        ports, mine = self.ports(held), step()
+        stage = ports["manager"].create(ports["target"], RUN, mine.key)
+        ports["verify_cwd"](stage)
+        self.states(run1=RunState.PAUSED)
+        self.assertGivenOn(self.second())
+        with self.assertRaises(WorkerRefused) as caught:
+            ports["worker"]("claude").start(ports["task"](mine, stage, ()))
+        self.assertEqual((caught.exception.code, self.writes.started), ("other_slice_running", []))
+        self.assertEqual(work_live_ports._SESSIONS.get(os.path.normcase(self.slot), []), [])
+
+    def reviewer(self, held):
+        """The reviewer of the first run, tied to the place as ``review`` ties it."""
+        self.ports(held)
+        (self.root / "copy").mkdir(exist_ok=True)
+        got = work_live_ports._Reviewer(
+            held._fixed.reviewer, lambda live: work_live_ports._mark(self.slot, RUN, live))
+        got.aim(SimpleNamespace(path=self.root / "copy"))
+        return got
+
+    def test_neg_a_live_review_session_keeps_the_place(self):
+        second = self.second()
+        self.reviews.next_code = None
+        for end in ("exit", "stop", "slow stop"):
+            with self.subTest(end):
+                self.states()
+                held = self.live()
+                reviewer = self.reviewer(held)
+                run = reviewer.start("review")
+                self.states(run1=RunState.PAUSED)
+                self.assertKept(held, second)
+                if end == "exit":
+                    self.reviews.codes[len(self.reviews.starts) - 1] = 0
+                else:
+                    self.reviews.dying = 99 if end == "slow stop" else 0
+                    reviewer.stop(run)
+                if end == "slow stop":  # it says "stopped" while the program still runs
+                    self.assertKept(held, second)
+                    self.reviews.dying = 0
+                self.assertGivenOn(second)
+                self.end_process()
+
+    def test_a_review_asks_while_it_runs(self):
+        second, got = self.second(), []
+
+        def spawn(cwd):
+            self.states(run1=RunState.PAUSED)
+            got.append(second("run2", step(run_id="run2")))
+        self.reviews.before_spawn = spawn
+        self.assertEqual(self.reviewed().outcome, "accepted")
+        self.assertEqual(got, [Refused("other_slice_running")])
+        self.assertGivenOn(second)
+
+    def test_a_refused_review_start_leaves_no_session(self):
+        held = self.live()
+        reviewer = self.reviewer(held)
+        for error, kept in ((OSError("x"), False), (KeyboardInterrupt(), True)):
+            with self.subTest(kept=kept), patch.object(self.reviews, "start", side_effect=error):
+                with self.assertRaises(BaseException):
+                    reviewer.start("review")
+                self.states(run1=RunState.PAUSED)
+                self.assertIs(held.release(), not kept)
+                self.states()
+                self.ports(held)
+
+    def test_a_review_after_a_release_takes_the_place_again(self):
+        held = self.live()
+        for taken in (False, True):
+            with self.subTest(taken=taken):
+                self.states()
+                ports = self.ports(held)
+                names = {field.name: None for field in dataclasses.fields(Stage)}
+                stage = Stage(**names | {"path": self.root / "copy"})
+                stage.path.mkdir(exist_ok=True)
+                judge(held.review_of(step()), stage)
+                self.store.add()
+                self.states(run1=RunState.PAUSED)
+                self.assertIs(held.release(), True)
+                before = len(self.reviews.starts)
+                if taken:
+                    self.assertGivenOn(self.second())
+                got = ports["review"](stage, DIFF)
+                if taken:
+                    self.assertEqual((got.outcome, got.reason), ("review_failed", "other_slice_running"))
+                    self.assertEqual(len(self.reviews.starts), before)
+                else:
+                    self.assertEqual((got.outcome, len(self.reviews.starts)), ("accepted", before + 1))
+                    self.assertEqual(self.holder(), RUN)
 
 
 class PowerCut(BaseException):

@@ -18,8 +18,9 @@ published whole, so a power cut leaves none or a finished one.
 
 ``projects/slot.lock`` is the one running place of a work root: the first ports of a run take an OS lock on it
 and keep it until the process ends, the budget is used up or ``release`` gives it back. Another run of the same
-process gets it once the ledger says that the holder is over or rests. So two drivers never both start, and a
-crashed one frees the place. Each session asks for the place again.
+process gets it once the ledger says that the holder is over or rests, and no session of the holder is live: a
+run can be saved as paused while its program still works. So two drivers never both start, and a crashed one
+frees the place. Each session asks for the place again.
 
 The budget is read from the ledger each time: the time since the WorkRun was made, the sessions of writer and
 reviewer together (each is one model call too) and the revisions of the running slice. So a restart gives
@@ -75,10 +76,11 @@ _MAX_LINKS = 40
 _MAX_RECORD = 8192
 
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-_RESTING = (RunState.PAUSED, RunState.NEEDS_INPUT, RunState.BLOCKED_BUDGET)  # Open, but no session runs.
+_RESTING = (RunState.PAUSED, RunState.NEEDS_INPUT, RunState.BLOCKED_BUDGET)  # Open, but no new session starts.
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _SLOTS: dict[str, tuple[int, str]] = {}  # What this process holds: lock file -> open handle and run.
-_SLOTS_LOCK = threading.Lock()
+_SESSIONS: dict[str, list[Callable[[], bool]]] = {}  # Lock file -> questions: is a session of the holder live?
+_SLOTS_LOCK = threading.Lock()  # Guards both.
 
 
 @dataclass(frozen=True)
@@ -220,7 +222,7 @@ def _read_record(path: Path) -> dict[str, str] | None:
         raise _Stop("project_record_unreadable")
     try:
         value: Any = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # The second one: a text that is nested too deep.
         raise _Stop("project_record_unreadable") from None
     if type(value) is not dict or not all(type(item) is str for item in cast(dict[str, Any], value).values()):
         raise _Stop("project_record_unreadable")
@@ -256,11 +258,38 @@ def _take_back(claim: Path, path: Path, folder: str) -> None:
             claim.unlink()
 
 
+def _live(key: str) -> bool:
+    """Is a session of the holder live? The caller has the lock; without a proven end the answer is yes."""
+    left: list[Callable[[], bool]] = []
+    for asked in _SESSIONS.get(key, []):
+        try:
+            over = asked() is False
+        except Exception:
+            over = False
+        if not over:
+            left.append(asked)
+    _SESSIONS[key] = left
+    return bool(left)
+
+
+def _mark(path: Path, run_id: str, live: Callable[[], bool]) -> None:
+    """Tie a session that starts now to the place, until ``live`` says False; refused when the run lost the place."""
+    key = os.path.normcase(path)
+    with _SLOTS_LOCK:
+        held = _SLOTS.get(key)
+        if held is None or held[1] != run_id:
+            raise WorkerRefused("other_slice_running")
+        asked = _SESSIONS.setdefault(key, [])
+        if live not in asked:
+            asked.append(live)
+
+
 def _take_slot(path: Path, run_id: str, open_runs: Callable[[], set[str]]) -> bool:
     """Take the one running place in one step; False when this run already has it.
 
     The lock is on an open handle that stays until the process ends, so the system frees it after a crash.
-    Inside this process another run gets it only when the run that holds it is not in ``open_runs``.
+    Inside this process another run gets it only when the run that holds it is not in ``open_runs``
+    and has no live session: the ledger learns of a session only when it is over.
     """
     key = os.path.normcase(path)
     with _SLOTS_LOCK:
@@ -268,8 +297,9 @@ def _take_slot(path: Path, run_id: str, open_runs: Callable[[], set[str]]) -> bo
         if held is not None:
             if held[1] == run_id:
                 return False
-            if held[1] in open_runs():
+            if held[1] in open_runs() or _live(key):
                 raise _Stop("other_slice_running")
+            _SESSIONS.pop(key, None)
             _SLOTS[key] = (held[0], run_id)
             return True
         try:
@@ -285,14 +315,18 @@ def _take_slot(path: Path, run_id: str, open_runs: Callable[[], set[str]]) -> bo
         return True
 
 
-def _free_slot(path: Path, run_id: str) -> None:
-    """Closing the handle frees the lock; only the run that holds the place may do it."""
+def _free_slot(path: Path, run_id: str) -> bool:
+    """Closing the handle frees the lock; only the run that holds the place may do it. False: a session is live."""
     key = os.path.normcase(path)
     with _SLOTS_LOCK:
         held = _SLOTS.get(key)
         if held is not None and held[1] == run_id:
+            if _live(key):
+                return False
+            _SESSIONS.pop(key, None)
             del _SLOTS[key]
             os.close(held[0])
+        return True
 
 
 def _project(parent: str, name: str, records: Path, run_id: str) -> Path:
@@ -403,9 +437,11 @@ class _Reviewer(Worker):
 
     provider = REVIEWER
 
-    def __init__(self, make: Callable[[AgentProfile, Path], CodexReviewWorker]) -> None:
+    def __init__(self, make: Callable[[AgentProfile, Path], CodexReviewWorker],
+                 session: Callable[[Callable[[], bool]], None] | None = None) -> None:
         self.profile = AgentProfile("live-reviewer", frozenset(REVIEW_TOOLS), frozenset({"/"}), False, MAX_TURNS, 1)
         self._make = make
+        self._session = session  # Told before each start how to ask whether that session is live; may refuse it.
         self._inner: CodexReviewWorker | None = None
 
     def aim(self, stage: Stage) -> None:
@@ -418,7 +454,26 @@ class _Reviewer(Worker):
         return self._inner
 
     def start(self, task: str) -> str:
-        return self._now().start(task)
+        inner = self._now()
+        ids: list[str] = []
+        refused = False
+
+        def live() -> bool:
+            if not ids:  # It starts now, or the start was interrupted and nobody can ask for its program.
+                return not refused
+            state = inner.status(ids[0])
+            if state == "stopped":  # Said also of a program that did not end; collect() refuses that one.
+                inner.collect(ids[0])
+            return state == "running"
+
+        if self._session is not None:
+            self._session(live)
+        try:
+            ids.append(inner.start(task))
+        except Exception:
+            refused = True
+            raise
+        return ids[0]
 
     def status(self, run_id: str) -> str:
         return self._now().status(run_id)
@@ -499,7 +554,7 @@ class LivePorts:
 
         def budget_exhausted() -> bool:
             if self._exhausted(own):
-                _free_slot(fixed.slot, own.run_id)  # no session runs while the driver asks this
+                _free_slot(fixed.slot, own.run_id)  # kept while a session is live
                 return True
             try:
                 self._alone(own)  # the place may have gone to another run meanwhile
@@ -544,15 +599,14 @@ class LivePorts:
             return self._reviews.get(step.key) if isinstance(step, WorkStep) and type(step.key) is str else None
 
     def release(self) -> bool:
-        """Give the running place back when the run rests or is over; False when it may still work."""
+        """Give the running place back when the run rests or is over; False when it or a session may still work."""
         run_id = self._fixed.run_id
         try:
             if run_id in self._open_runs(resting=False) or self._working({run_id}):
                 return False
         except _Stop:
             return False
-        _free_slot(self._fixed.slot, run_id)
-        return True
+        return _free_slot(self._fixed.slot, run_id)
 
     def _slice(self, run_id: object, step: object) -> PlanSlice:
         fixed = self._fixed
@@ -686,9 +740,16 @@ class LivePorts:
         with self._lock:
             held = self._reviews.get(step.key)
             if held is None:
-                worker = _Reviewer(fixed.reviewer)
+                def session(live: Callable[[], bool]) -> None:
+                    _mark(fixed.slot, step.run_id, live)
+
+                worker = _Reviewer(fixed.reviewer, session)
 
                 def prepare(stage: Stage) -> tuple[int, int]:
+                    try:
+                        self._alone(step)  # the place may have gone to another run since the slice began
+                    except _Stop as stop:
+                        raise ReviewRefused(str(stop)) from None
                     counted = self._rows("review", False, step.key), self._sessions(1)
                     try:
                         worker.aim(stage)
@@ -792,6 +853,11 @@ def live_ports(
         gone = -1.0 if run is None else (now() - run.created_at).total_seconds()
         return wall_s - gone if gone >= 0 else 0.0
 
+    slot = records / "slot.lock"
+
+    def session(live: Callable[[], bool]) -> None:
+        _mark(slot, run_id, live)
+
     try:
         writer: LiveClaudeWriter | _RefusedWriter = LiveClaudeWriter(
             # One writer serves every slice, so it gets the paths of all; the scope gate holds each slice.
@@ -800,7 +866,7 @@ def live_ports(
             manager=manager, runner=writer_runner, command=writer_command, max_budget_usd=max_budget_usd,
             jarvis_repo=repo, home=own_home, environ=writer_environ, time_limit_s=time_limit_s,
             stop_requested=stop_requested, renew_lease=renew_lease, clock=clock, sleep=sleep, renew_s=renew_s,
-            time_left=time_left)
+            time_left=time_left, session=session)
     except WorkerRefused as error:
         writer = _RefusedWriter(error.code)
     except Exception:
@@ -814,7 +880,7 @@ def live_ports(
         run_id=run_id, plan=plan, brief=brief, store=store, usage=usage, manager=manager, target=target,
         fixtures=manifest, writer=writer, reviewer=reviewer, now=now, sleep=sleep,
         sessions=sessions, calls=plan.budgets.model_calls,
-        revisions=min(MAX_REVISIONS, plan.budgets.revisions_per_slice), wall_s=wall_s, slot=records / "slot.lock"))
+        revisions=min(MAX_REVISIONS, plan.budgets.revisions_per_slice), wall_s=wall_s, slot=slot))
 
 
 def _plan(plan: Plan, folder: str) -> None:

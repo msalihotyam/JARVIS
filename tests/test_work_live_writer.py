@@ -613,6 +613,124 @@ class LiveWriterGuardTests(_Case):
                 writer.verify_cwd(self.stage)
                 self.refused("budget_sessions_exhausted", writer.start, "edit")
 
+    def test_a_start_interrupted_after_the_run_is_known_leaves_no_run(self):
+        class Slots(list):
+            after, cut = False, True
+
+            def remove(self, item):
+                cut, self.cut = self.cut, False
+                if not cut or self.after:
+                    super().remove(item)
+                if cut:
+                    raise KeyboardInterrupt
+
+        for name in ("_starting", "_launching"):
+            for after in (False, True):
+                with self.subTest(name, after=after):
+                    self.runner = FakeRunner(polls=None)
+                    writer = self.writer()
+                    writer.verify_cwd(self.stage)
+                    slots = Slots()
+                    slots.after = after
+                    setattr(writer, name, slots)
+                    with self.assertRaises(KeyboardInterrupt):
+                        writer.start("edit")
+                    self.assertFalse(slots.cut)
+                    self.assertEqual((writer._runs, self.runner.kills, writer.busy()), ({}, [1], False))
+                    self.assertEnded()
+                    # One slot is used, not two and not none.
+                    self.assertEqual((len(writer._starting), len(writer._launching)), (1, 1))
+                    writer.verify_cwd(self.stage)
+                    self.refused("stage_busy", writer.start, "edit")
+                    writer.verify_cwd(self.manager.create(self.repo, "run1", f"other{name}-{int(after)}"))
+                    writer.stop(writer.start("edit"))
+                    writer.verify_cwd(self.stage)
+                    self.refused("budget_sessions_exhausted", writer.start, "edit")
+
+    def test_busy_from_the_launch_to_the_proven_end(self):
+        asked, during = [], []
+        writer = self.writer(session=asked.append)
+        self.runner.polls = None
+        self.assertFalse(writer.busy())
+        writer.verify_cwd(self.stage)
+        real = self.runner.start
+        with patch.object(self.runner, "start", side_effect=lambda *a: during.append(asked[0]()) or real(*a)):
+            run = writer.start("edit")
+        self.assertEqual((during, writer.busy()), ([True], True))
+        self.runner.codes[1] = 0  # ended, but not collected: its work is not committed yet
+        self.assertTrue(writer.busy())
+        writer.collect(run)
+        self.assertFalse(writer.busy())
+
+    def test_neg_an_interrupted_start_is_busy_while_its_program_runs(self):
+        self.runner.polls, self.runner.deaf_kills = None, 99
+        writer = self.writer()
+        writer.verify_cwd(self.stage)
+        with patch.object(work_live_writer, "_Live", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            writer.start("edit")
+        self.assertTrue(writer.busy())
+        self.runner.codes[1] = 1
+        self.assertFalse(writer.busy())
+
+    def test_neg_a_start_interrupted_before_the_handle_came_stays_busy(self):
+        self.runner.polls = None
+        writer = self.writer()
+        writer.verify_cwd(self.stage)
+        real = self.runner.start
+
+        def cut(*args):
+            real(*args)  # The program runs, and nobody holds its handle.
+            raise KeyboardInterrupt
+        with patch.object(self.runner, "start", cut), self.assertRaises(KeyboardInterrupt):
+            writer.start("edit")
+        self.assertTrue(writer.busy())
+        writer.verify_cwd(self.stage)
+        self.refused("stage_busy", writer.start, "edit")
+
+    def test_a_runner_that_refuses_leaves_nothing_busy(self):
+        writer = self.writer()
+        writer.verify_cwd(self.stage)
+        with patch.object(self.runner, "start", side_effect=OSError("x")), self.assertRaises(Exception):
+            writer.start("edit")
+        self.assertFalse(writer.busy())
+        writer.verify_cwd(self.stage)
+        writer.collect(writer.start("edit"))
+
+    def test_a_second_interrupt_leaves_the_writer_busy_only_until_the_program_ended(self):
+        class Cut(list):
+            def remove(self, item):
+                raise KeyboardInterrupt
+
+        for name in ("not registered", "registered"):
+            with self.subTest(name):
+                self.runner = FakeRunner(polls=None)
+                writer = self.writer()
+                writer.verify_cwd(self.stage)
+                if name == "registered":
+                    writer._launching = Cut()
+                    first = patch.object(self.runner, "text", self.runner.text)
+                else:
+                    first = patch.object(work_live_writer, "_Live", side_effect=KeyboardInterrupt)
+                with first, patch.object(self.runner, "kill", side_effect=KeyboardInterrupt), \
+                        self.assertRaises(KeyboardInterrupt):
+                    writer.start("edit")
+                self.assertEqual(len(writer._runs), int(name == "registered"))
+                self.assertTrue(writer.busy())
+                self.runner.codes[1] = 1
+                self.assertFalse(writer.busy())
+
+    def test_neg_a_refused_session_starts_nothing_and_gives_the_slot_back(self):
+        answers = [WorkerRefused("other_slice_running")] * 3 + [None]
+        writer = self.writer(session=Mock(side_effect=answers))
+        for _ in range(3):  # more often than there are slots
+            writer.verify_cwd(self.stage)
+            self.refused("other_slice_running", writer.start, "edit")
+            self.assertEqual((writer.busy(), self.runner.started), (False, []))
+        writer.verify_cwd(self.stage)
+        writer.collect(writer.start("edit"))
+        self.refused("callback_invalid", self.writer, session=1)
+
     def test_neg_a_program_that_still_runs_keeps_its_folder(self):
         self.runner.polls, self.runner.deaf_kills = None, 99
         with patch.object(work_live_writer, "_Live", side_effect=KeyboardInterrupt), \
