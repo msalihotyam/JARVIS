@@ -13528,6 +13528,37 @@ class TestChain(AutopilotBase):
                 self.assertEqual(why, "CDX-SRC report does not prove Codex ran")
                 self.assertNotIn("chain_slices", ap)
 
+    def test_neg_a_cdx_pass_with_a_codex_stop_line_writes_no_int(self):
+        """CODEXQUOTA1FIX5 F1: the quota-stop marker contradicts the run marker, in any spelling and with any value."""
+        stop = "CODEX STOP: usage_limit"
+        for line in (stop, f"{stop} until Dec 27th, 2026 1:33 AM", "CODEX STOP: none", "CODEX STOP:", "CODEX STOP",
+                     "CODEX STOP: auth_error", "codex stop: usage_limit", "CODEX STOP usage_limit", "CODEX STOP : usage_limit",
+                     "CODEX  STOP: usage_limit", "CODEX\tSTOP: usage_limit", "CODEX_STOP=usage_limit", "CODEX-STOP: usage_limit",
+                     "CODEX STOPPED: usage_limit", "CODEX STOP\uff1a usage_limit", f"  {stop}", f"- {stop}", f"> {stop}",
+                     f"`{stop}`", "**CODEX STOP:** usage_limit", f"## {stop}", f"| {stop} |", f"1. {stop}", f"- [ ] {stop}",
+                     f"- [x] {stop}", f"a. {stop}", f"<b>{stop}</b>", f"CODEX{' ' * 99}STOP: usage_limit",
+                     f"\u200b{stop}", f"\ufeff{stop}", "CODEX\u200b STOP: usage_limit", "CODEX\xa0STOP: usage_limit",
+                     "\uff23\uff2f\uff24\uff25\uff38 STOP: usage_limit", "C\u0301ODEX STOP: usage_limit", f"{stop}\n{stop}"):
+            for text in (f"{self.CDXPICK}{line}\n", f"{self.REVPICK}{line}\nCODEX RUN: rc=0 calls=1\n"):  # either order
+                with self.subTest(line=line, after=text.startswith(self.CDXPICK)):
+                    why, ap = self.review(text)
+                    self.assertEqual(why, "CDX-SRC report does not prove Codex ran")
+                    self.assertNotIn("chain_slices", ap)
+
+    def test_a_mention_of_the_stop_marker_inside_a_line_is_prose(self):
+        for line in ("NOTE: the CODEX STOP line is read by cdx_limit_only", "CHECK: no CODEX STOP line in this report",
+                     "The CODEX STOP: usage_limit line is absent"):
+            with self.subTest(line=line):
+                why, ap = self.review(f"{self.CDXPICK}{line}\n")
+                self.assertIsNone(why)
+                self.assertEqual(ap["chain_slices"][-1]["id"], "INT-SRC")
+
+    def test_the_stop_marker_check_normalises_a_bounded_part_of_a_long_line(self):
+        """NFKD of one long line grows faster than its length (U+FDFA, 1 MiB: over a minute), so no long text may reach it."""
+        with mock.patch.object(conveyor.unicodedata, "normalize", wraps=conveyor.unicodedata.normalize) as normalize:
+            self.assertTrue(conveyor.chain_codex_ran(f"{self.CDXPICK}{chr(0xFDFA) * 5000}\n"))
+        self.assertLessEqual(max(len(c.args[1]) for c in normalize.call_args_list), 16)
+
     def test_a_cdx_pass_with_the_marker_writes_the_int_and_a_clrev_needs_no_marker(self):
         for calls in (1, 2):
             with self.subTest(calls=calls):

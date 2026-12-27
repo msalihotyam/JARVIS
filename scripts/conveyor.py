@@ -2325,7 +2325,14 @@ def chain_polish_auto(text, files=()):
 
 def chain_codex_ran(text):
     """CONVCHAIN1FIXD: a CDX report has one exact marker, no other CODEX RUN: line and neither refusal phrase.
+    CODEXQUOTA1FIX5: nor a CODEX STOP line, whatever its value: of a line only the letters count, so no bullet, quote,
+    number, case, separator or missing colon hides one, nor one letter before it ("- [x]", "a."). After a word it is prose.
+    Only a line's first 16 letters are normalised: NFKD of a 1 MiB line can take a minute. Look-alike letters are not caught.
     ponytail: self-attested, report text cannot prove a process ran."""
+    for line in text.splitlines():
+        head = unicodedata.normalize("NFKD", re.sub(r"[\W\d_]+", "", line)[:16])
+        if re.match("[A-Z]?CODEXSTOP", re.sub(r"[\W\d_]+", "", head).upper()):
+            return False
     marks = chain_labelled(text, "CODEX RUN:")
     low = text.lower()
     return len(marks) == 1 and bool(CHAIN_CODEX_RE.fullmatch(marks[0])) and "did not run" not in low and "usage limit" not in low
