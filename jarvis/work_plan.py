@@ -497,10 +497,41 @@ _SELF_FILES = ("jarvis/memory.py", "jarvis/contracts.py", "jarvis/memory_filter.
                "jarvis/work_live_writer.py",
                "jarvis/work_preview.py", "jarvis/work_proc.py",
                "jarvis/work_provider.py", "jarvis/work_queue.py",
-               "jarvis/work_usage.py", "jarvis/face/card_view.py")
+               "jarvis/work_usage.py", "jarvis/face/card_view.py",
+               # AC7PROTECT4: the two that landed
+               "jarvis/start_dialog.py", "jarvis/accept_store.py",
+               # AC7PROTECT4: starts, stops, corrects or carries a job or a promotion. The
+               # writer of conveyor requests is refused through its importers (the service
+               # host): a module the brain reaches may not write its name (test_conv_*).
+               # So is the window's own service (host and shell; test_face_port).
+               "jarvis/cap_card.py", "jarvis/engine_proc.py", "jarvis/cuse_job.py",
+               "jarvis/cuse_verify.py", "jarvis/conv_jobs.py",
+               "jarvis/conv_job_source.py", "jarvis/voice_job.py",
+               "jarvis/correction_target.py", "jarvis/run_registry.py",
+               "jarvis/ui_input.py", "jarvis/brain_serve.py", "jarvis/promote_card.py",
+               "jarvis/promote_flow.py", "jarvis/promote_store.py",
+               "jarvis/phone_card_source.py", "jarvis/notify_sink.py",
+               "jarvis/open_output.py", "jarvis/output_file.py", "jarvis/result3.py",
+               # AC7PROTECT4: the service, its windows and the way in for a second device
+               "jarvis/face/service_host.py", "jarvis/face/service_config.py",
+               "jarvis/face/view.py",
+               "jarvis/face/port.py", "jarvis/face/wire.py", "jarvis/face/net_server.py",
+               "jarvis/face/net_client.py", "jarvis/face/devices.py",
+               "jarvis/face/local_pair.py", "jarvis/face/keystore.py",
+               "jarvis/face/pair_form.py", "jarvis/face/pair_show.py",
+               "jarvis/face/connect.py", "jarvis/face/launch.py", "jarvis/face/watch.py",
+               "jarvis/face/autostart.py", "jarvis/face/shell.py", "jarvis/face/tray.py",
+               "jarvis/face/outbox.py", "jarvis/face/voice_cmd.py",
+               "jarvis/face/dictation.py", "jarvis/face/composer.py",
+               "jarvis/face/jobs_view.py", "jarvis/face/proposals.py",
+               "jarvis/face/notice_view.py", "jarvis/face/conv_receipts.py",
+               "jarvis/face/pane_feed.py", "jarvis/face/pane_values.py",
+               "jarvis/face/board.py", "jarvis/face/board_src.py",
+               "jarvis/face/board_view.py", "jarvis/ui/__main__.py", "jarvis/ui/app.py",
+               "jarvis/ui/tray.py")
 #: AC7PROTECT3: authority modules that are not on main yet: refused by name, but
-#: their absence does not void the closure. Once landed a name moves up.
-_SELF_COMING = ("jarvis/start_dialog.py", "jarvis/accept_store.py")
+#: their absence does not void the closure. Once landed a name moves up (none waits now).
+_SELF_COMING: tuple[str, ...] = ()
 #: PM31 I12 self-dev profile: closed JARVIS-repo hard-deny set, refused
 #: whatever the approval. Lowercase; "/" ends a subtree; every entry matches
 #: at any folder depth (a root above the checkout, a nested JARVIS/ prefix).
@@ -567,7 +598,11 @@ def _named(lowered):
     # A same-named package dir, .pyd/.pyc or __pycache__ entry shadows the .py;
     # every tail is checked so a root above the checkout still matches.
     return ("__pycache__" in parts or _self_denied(parts)
-            or any(p.startswith("agents") for p in parts)
+            # AC7PROTECT4: "n6_*" decides about lanes, integrations and the takeover,
+            # "talk_*" carries spoken work and approvals (all but the log). Rules, not
+            # names: several tests forbid the app to write such a module name.
+            or any(p.startswith(("agents", "n6_")) for p in parts)
+            or any(p.startswith("talk_") and p.split(".")[0] != "talk_log" for p in parts)
             or any(t == f[:-3] or t.startswith((f[:-3] + "/", f[:-3] + "."))
                    for t in _tails(parts) for f in _SELF_FILES + _SELF_COMING)
             or any(w in p for p in parts for w in _SELF_WORDS))

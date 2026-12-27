@@ -205,10 +205,27 @@ class PlanTests(unittest.TestCase):
 #: delivers work until somebody says otherwise.
 CHAIN_NAME = re.compile(
     r"(work|write|accept|card|cmd|dora|attn)_\w+|\w+_dialog"
-    r"|run_spec|shell_card|job_sources|talk_redact|app_store|app_switch")
+    r"|run_spec|shell_card|job_sources|talk_redact|app_store|app_switch"
+    # AC7PROTECT4: jobs, cards, promotions, lane decisions, the talk service, the way in
+    r"|(cap|conv|cuse|job|n6|notify|phone|promote|scheduler|stage|turn|voice)_\w+"
+    r"|\w+_(card|jobs?)(_\w+)?|engine_proc|run_registry|correction_target|schedules"
+    r"|typed_ops|open_output|output_file|result3|ui_input|brain_serve"
+    r"|talk_(box|core|deliver|inbound|loop|outbound|phone|route|tg|turn)\w*"
+    r"|(service|local|net|pair)_\w+|devices|keystore|connect|port|wire")
 #: "jarvis/<path>.py" -> why a self-development plan may touch it. Empty on purpose: today
 #: every module with such a name is refused; an entry here opens one, so it needs a reason.
 CHAIN_EXCEPTIONS = {}
+#: AC7PROTECT4: the window folder holds commands, approvals and connections under names no
+#: pattern can foresee, so there EVERY module is refused unless this says why it is harmless.
+FACE = "jarvis/face/"
+FACE_EXCEPTIONS = {
+    "jarvis/face/capture.py": "one screenshot on Salih's click; the intake decides about it",
+    "jarvis/face/holo_view.py": "draws the ring",
+    "jarvis/face/shot_samples.py": "sample values for screenshots",
+    "jarvis/face/svg_check.py": "checks a drawing",
+    "jarvis/face/svg_paint.py": "paints a drawing",
+    "jarvis/face/tg_render.py": "draws a table as a picture",
+}
 #: Hard-coded, not derived from the module: a name that leaves the list turns this red.
 LIVE_CHAIN = tuple(f"jarvis/{name}.py" for name in """
     attn_events attn_focus attn_ledger attn_plan attn_run attn_service attn_tg attn_tiers
@@ -218,6 +235,24 @@ LIVE_CHAIN = tuple(f"jarvis/{name}.py" for name in """
     work_preview work_proc work_provider work_queue work_usage face/card_view start_dialog
     accept_store
     """.split())
+#: AC7PROTECT4: what the measurement found open. Hard-coded for the same reason.
+MEASURED = tuple(f"jarvis/{name}.py" for name in """
+    cap_card engine_proc cuse_job cuse_verify conv_jobs conv_job_source voice_job
+    correction_target run_registry ui_input brain_serve promote_card promote_flow
+    promote_store phone_card_source notify_sink open_output output_file result3
+    talk_box_store talk_core talk_turn talk_loop talk_route talk_inbound talk_outbound
+    talk_delivery n6_act_ci n6_act_clean n6_act_reader n6_act_seq n6_cifix n6_cleanup
+    n6_intseq n6_kpi n6_reader n6_reader2 n6_root n6_sensors n6_shadow n6_stop n6_takeover
+    face/service_host face/local_service face/service_config face/view face/port face/wire
+    face/net_server face/net_client face/devices face/local_pair face/keystore
+    face/pair_form face/pair_show face/connect face/launch face/watch face/autostart
+    face/shell face/tray face/outbox face/voice_cmd face/dictation face/composer
+    face/jobs_view face/proposals face/notice_view face/conv_receipts face/pane_feed
+    face/pane_values face/board face/board_src face/board_view ui/__main__ ui/app ui/tray
+    """.split())
+
+#: Refused only because a listed module imports them: a test forbids work_plan.py the name.
+CLOSURE_ONLY = ("jarvis/conv_request.py", "jarvis/face/local_service.py")
 
 
 def plan_codes(target):
@@ -229,13 +264,15 @@ def plan_codes(target):
 
 
 def uncovered(root, exceptions):
-    """The chain-named modules under root/jarvis that a plan may touch and nobody excused."""
+    """The chain-named and window modules under root/jarvis that a plan may touch and
+    nobody excused."""
     found = []
     for path in sorted((root / "jarvis").rglob("*.py*")):
         name = path.relative_to(root).as_posix()
         if ("__pycache__" not in path.parts
-                and any(CHAIN_NAME.fullmatch(part.split(".")[0])
-                        for part in name.lower().split("/")[1:])
+                and (name.lower().startswith(FACE)
+                     or any(CHAIN_NAME.fullmatch(part.split(".")[0])
+                            for part in name.lower().split("/")[1:]))
                 and not work_plan._self_target(name.lower())
                 and not exceptions.get(name, "").strip()):
             found.append(name)
@@ -273,8 +310,98 @@ class LiveChainTests(unittest.TestCase):
     def test_every_chain_module_of_the_checkout_is_covered_or_excused(self):
         # an unknown closure refuses everything and would make this pass for no reason
         self.assertIsNotNone(work_plan._closure(work_plan._ROOT))
-        self.assertEqual([], uncovered(work_plan._ROOT, CHAIN_EXCEPTIONS),
+        self.assertEqual([], uncovered(work_plan._ROOT,
+                                       {**FACE_EXCEPTIONS, **CHAIN_EXCEPTIONS}),
                          "add it to work_plan._SELF_FILES or excuse it with a reason")
+
+
+class SurfaceChainTests(unittest.TestCase):
+    """AC7PROTECT4: the service, the way in for a second device and the job modules."""
+
+    def assert_refused(self, name):
+        folder, stem = name.rsplit("/", 1)
+        for target in (f"{name}.py", f"JARVIS/{folder}/{stem.title()}.py",
+                       f"{name}.py".replace("/", "\\"), f"{name}/__init__.py", f"{name}.pyd"):
+            with self.subTest(target=target):
+                self.assertIn("self_target", plan_codes(target))
+
+    def test_neg_a_plan_that_names_the_service_host_is_refused(self):
+        self.assert_refused("jarvis/face/service_host")
+
+    def test_neg_a_plan_that_names_the_pairing_code_is_refused(self):
+        for name in ("local_pair", "pair_show", "pair_form", "devices", "keystore"):
+            self.assert_refused(f"jarvis/face/{name}")
+
+    def test_neg_each_measured_file_is_refused(self):
+        self.assertEqual(77, len(set(MEASURED)))
+        for target in MEASURED:
+            with self.subTest(target=target):
+                self.assertEqual({"self_target"}, plan_codes(target))
+                # by its own name, not only because another module imports it today
+                self.assertEqual(target not in CLOSURE_ONLY, work_plan._named(target))
+
+    def test_neg_a_module_whose_name_is_forbidden_is_refused_through_its_importers(self):
+        # test_conv_request and test_face_port forbid work_plan.py to write these names, so
+        # the cover is the import closure; the walk finds the file if that is ever lost
+        self.assertIsNotNone(work_plan._closure(work_plan._ROOT))
+        for name in CLOSURE_ONLY:
+            self.assert_refused(name.removesuffix(".py"))
+            self.assertTrue(name.startswith(FACE)
+                            or CHAIN_NAME.fullmatch(name.split("/")[-1].split(".")[0]))
+
+    def test_the_landed_and_measured_files_are_in_the_file_list(self):
+        # not among the names still waited for: a checkout without one refuses everything
+        # "n6_*" and "talk_*" are rules: test_n6_root, test_talk_loop and others forbid
+        # work_plan.py to write such a name
+        by_rule = [name for name in MEASURED if name.startswith(("jarvis/n6_", "jarvis/talk_"))]
+        self.assertEqual(23, len(by_rule))
+        for name in ("jarvis/start_dialog.py", "jarvis/accept_store.py",
+                     *(name for name in MEASURED if name not in (*by_rule, *CLOSURE_ONLY))):
+            self.assertIn(name, work_plan._SELF_FILES)
+
+    def test_neg_a_takeover_module_is_refused_before_it_is_listed(self):
+        self.assert_refused("jarvis/n6_brandnew")
+        self.assertTrue(work_plan._named("jarvis/n6_brandnew.py"))
+        # only the start of a name counts: a folder that merely holds the letters stays open
+        self.assertFalse(work_plan._named("jarvis/run6_notes.py"))
+        self.assertTrue(work_plan._named("jarvis/agents_brandnew.py"))
+
+    def test_neg_a_talk_module_is_refused_before_it_is_listed(self):
+        self.assert_refused("jarvis/talk_brandnew")
+        self.assertTrue(work_plan._named("jarvis/talk_brandnew.py"))
+        self.assertTrue(work_plan._named("jarvis/talk_logger.py"))  # not the log itself
+        for name in ("jarvis/talk_log.py", "jarvis/smalltalk_notes.py"):
+            self.assertFalse(work_plan._named(name))
+
+    def test_neg_a_new_window_or_job_module_without_cover_is_found(self):
+        new = ["jarvis/brandnew_card.py", "jarvis/conv_brandnew.py",
+               "jarvis/cuse_brandnew.py", "jarvis/face/brandnew.py",
+               "jarvis/face/brandpack/inner.py", "jarvis/job_brandnew.py",
+               "jarvis/net_brandnew.py", "jarvis/promote_brandnew.py",
+               "jarvis/voice_brandnew_job.py"]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in [*new, "jarvis/face/devices.py", "jarvis/n6_brandnew.py",
+                         "jarvis/talk_brandnew.py", "jarvis/brandnew.py"]:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).touch()
+            self.assertEqual(new, uncovered(root, {}))
+            self.assertEqual(new[1:], uncovered(root, {new[0]: "draws only"}))
+
+    def test_every_measured_file_is_seen_by_the_walk(self):
+        # a file that leaves the list AND the closure must be found by name again
+        listed_only = {"jarvis/ui/__main__.py", "jarvis/ui/app.py", "jarvis/ui/tray.py"}
+        unseen = {name for name in MEASURED if not name.startswith(FACE)
+                  and not any(CHAIN_NAME.fullmatch(part.split(".")[0])
+                              for part in name.split("/")[1:])}
+        self.assertEqual(listed_only, unseen)
+
+    def test_every_window_excuse_names_a_file_and_a_reason(self):
+        for name, reason in FACE_EXCEPTIONS.items():
+            with self.subTest(name=name):
+                self.assertTrue(name.startswith(FACE) and reason.strip())
+                self.assertTrue((work_plan._ROOT / name).is_file())
+                self.assertNotIn(name, MEASURED)
 
 
 if __name__ == "__main__":
