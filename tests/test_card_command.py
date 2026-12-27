@@ -429,7 +429,7 @@ class RunTest(Case):
         lost = FakeChild(b"half", b"", 0, wait_error=OSError("lost"))
         self.assertEqual(self.ran(lost), ("unknown_outcome", ""))
         self.assertEqual((self.outcome.done, len(self.spawn.calls)), (False, 1))
-        self.assertEqual(self.outcome.line, "Komut başladı ama sonucu bilinmiyor; yeniden çalıştırılmadı.")
+        self.assertEqual(self.outcome.line, "Komut başlamış olabilir; sonucu bilinmiyor, yeniden çalıştırılmadı.")
         self.assertEqual(self.ran(spawn=test_shell_card.EnvSpawn(error=OSError("no"))), ("unknown_outcome", ""))
 
     def test_nothing_starts_after_close(self):
@@ -473,6 +473,7 @@ class RunTest(Case):
             return shell_card.run_card(*args, **kw)
         self.assertEqual(self.ran(run=run), ("unknown_outcome", ""))
         self.assertEqual(self.spawn.calls, [])
+        self.assertEqual(self.outcome.line, "Komut başlamış olabilir; sonucu bilinmiyor, yeniden çalıştırılmadı.")
 
     def test_close_ends_the_running_command(self):
         case, at_close = self, []
@@ -579,6 +580,13 @@ class ClientTest(Case):
         room = card_command.MAX_ANSWER - len(card_command._encode({"v": 1, "id": ref(), "status": "done", "text": ""}))
         self.assertEqual(self.ask(reply=self.reply(text="x" * (room + 1))), Refused("no_answer"))
         self.assertEqual(self.ask(reply=self.reply(text="x" * room)), Answer("x" * room))
+        self.assertEqual(os.listdir(self.box), [])
+
+    def test_neg_an_answer_with_half_a_letter_is_no_answer(self):
+        for text in ("\ud800", "a\udfffb", "\udc80", "\ude00\ud83d"):
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(self.ask(reply=self.reply(text=text)), Refused("no_answer"))
+        self.assertEqual(self.ask(reply=self.reply(text="\U0001f600 ş")), Answer("\U0001f600 ş"))  # a whole pair is one letter
         self.assertEqual(os.listdir(self.box), [])
 
     def test_a_too_long_ask_is_not_left(self):
@@ -707,6 +715,40 @@ class OutputTest(Case):
         self.assertEqual(got, ("done", HELD.format(0, 42)))
         self.assertEqual(split, ("done", HELD.format(0, len("".join(label).encode()))))
 
+    def test_neg_a_key_that_starts_in_stderr_is_withheld(self):
+        for cut in (3, 14, len(GH) - 3):
+            for end in ("", "\n", "  \r\n"):
+                with self.subTest(cut=cut, end=end):
+                    parts = GH[cut:] + end, GH[:cut] + end
+                    self.assertEqual(self.ran(FakeChild(*(part.encode() for part in parts))),
+                                     ("done", HELD.format(0, len("".join(parts)))))
+
+    def test_the_readings_are_each_stream_and_both_orders_whole_and_joined(self):
+        whole = ["a \n b", "c\r\nd", "a \n b\nc\r\nd", "c\r\nd\na \n b"]
+        joined = ["ab", "cd", "abcd", "cdab"]
+        self.assertEqual(set(card_command._readings(("a \n b", "c\r\nd"), ("a \n b", "c\r\nd"))), {*whole, *joined})
+        got = card_command._readings(("aş", "b"), ("a\ufffd", "b"))  # and what the console's other reading makes of them
+        self.assertLessEqual({"aş", "aş\nb", "b\naş", "a\ufffd", "a\ufffd\nb", "b\na\ufffd", "a", "a\nb", "b\na", "ab", "ba"}, set(got))
+
+    def test_neg_every_screen_runs_over_every_reading(self):
+        with mock.patch.object(cmd_run, "_oem_code_page", return_value=857):
+            for child in (lambda: FakeChild(b"a \n b", b"c\r\nd"), lambda: FakeChild(b"a\x9f\nb", b"c\x87")):
+                made, dora, labels, secrets = [], [], [], []
+                readings, plain, secret = card_command._readings, card_command._plain, card_command._SECRET
+                with mock.patch.object(card_command, "_readings", lambda *a: made.extend(readings(*a)) or list(made)), \
+                        mock.patch.object(card_command, "_plain", lambda text: labels.append(text) or plain(text)), \
+                        mock.patch.object(card_command, "_SECRET", NS(search=lambda t: secrets.append(t) or secret.search(t))):
+                    status, text = self.ran(child(), screen=lambda said: (dora.append(said) or True, ""))
+                self.assertIn("[stdout]", text)
+                self.assertGreaterEqual(len(made), 8)
+                self.assertEqual(set(made) - set(dora), set())
+                self.assertEqual(labels, made)
+                self.assertEqual(secrets, [plain(text) for text in made])
+                for bad in made:  # and one refusal in any reading is enough
+                    with self.subTest(bad=bad):
+                        got = self.ran(child(), screen=lambda said, bad=bad: (said != bad, "secret" if said == bad else ""))
+                        self.assertIn("\n[output withheld (", got[1])
+
     def test_what_is_released_was_screened_as_it_is(self):
         said = []
         got = self.ran(FakeChild(b"hello"), screen=lambda text: (said.append(text) or True, ""))
@@ -716,9 +758,28 @@ class OutputTest(Case):
         for odd in "\ue000\u0378\U000f0000":
             self.held(f"a{odd}b".encode())
 
+    def test_every_character_of_the_closed_list_passes(self):
+        for text in ("\t\r\n" + "".join(map(chr, range(32, 127))), "çğıöşüÇĞİÖŞÜâîûÂÎÛ", "".join(map(chr, range(0x2500, 0x2580))),
+                     "€₺£§°±×÷·•…–—‘’“”«»"):
+            with self.subTest(text[:9]):
+                self.assertEqual(self.ran(FakeChild(text.encode())), ("done", f"exit code 0\n[stdout]\n{text}\n[stderr]\n"))
+
+    def test_neg_a_value_of_spacing_accents_is_withheld(self):
+        for sign in "\u00b4\u00a8\u00af\u00b8\u02d8\u02d9\u02da\u02db\u02dd\u2017\u203e\u037a\u1fbd":
+            self.held(f"PIN: {sign * 4}".encode())
+            self.held(f"ok {sign}".encode())  # with no label too: it is the character that is not known
+
+    def test_neg_any_character_outside_the_closed_list_is_withheld(self):
+        for odd in ("\u0430\u0440\u03bf\u0455\u0501\u13a0"  # letters of other alphabets that look like ours
+                    "\u00e9\u00f1\u00df\u00aa\u00b5\u017f\u0131\u0307\u212a\u01c3"
+                    "\u00a0\u2003\u2028\u2029\u3000\u00ad\u200e\u202e\u2069\ufeff\u180e\U000e0041"  # blanks and signs that are not seen
+                    "\uff30\uff1a\u2236\ua789\u24d0\u00b9\ufe55\U0001d41a"
+                    "\u24ff\u2580\u2588\u2192\u2713\ue000\ufffc\ufffd\U0001f600\U0010ffff").replace("\u0131", ""):
+            with self.subTest(odd=ascii(odd)):
+                self.held(f"a{odd}b".encode())
+
     def test_neg_each_form_has_to_pass(self):
-        for text, sign in (("a\u200bb", "\u200b"), ("a\u200bb", "\nab"), ("\uff47\uff48x", "ghx"), ("a\nb", "ab"),
-                           ("a\u0903b", "ab"), ("a\ufffcb", "ab"), ("a\u2800b", "ab")):
+        for text, sign in (("a\nb", "a\nb"), ("a\nb", "ab"), ("a\r\n\t b", "ab"), ("a \rb", "ab"), ("aşb", "aşb")):
             def screen(said, sign=sign):
                 return sign not in said, "secret" if sign in said else ""
             self.held(text.encode(), screen=screen)
@@ -994,9 +1055,18 @@ class AskerTest(Case):
         self.assertRegex(born, r"\A[0-9]+\Z")
         self.assertTrue(card_command.alive(pid, born))
         for odd in ((pid, str(int(born) + 1)), (pid, ""), ("", born), ("-1", born), (pid + "x", born), ("9" * 11, born),
-                    ("\u0661", born), ("0", ""), ("4294967295", "")):
+                    ("\u0661", born), ("0", ""), ("4294967295", ""), (str(int(pid) + 2**32), born), (str(int(pid) + 2**33), born)):
             with self.subTest(odd=odd):
                 self.assertFalse(card_command.alive(*odd))
+
+    def test_neg_only_a_number_of_32_bits_names_a_process(self):
+        with mock.patch.object(card_command, "born_of", return_value="7") as asked:
+            for pid in ("0", "0000000000", "4294967296", "9999999999", "4294967295\n", "+1", "1_0", " 1"):
+                with self.subTest(pid):
+                    self.assertFalse(card_command.alive(pid, "7"))
+            asked.assert_not_called()
+            for pid in ("1", "4294967295"):
+                self.assertTrue(card_command.alive(pid, "7"))
 
     def test_a_process_that_ended_is_gone(self):
         child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE, cwd=self.wd)

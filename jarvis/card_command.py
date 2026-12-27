@@ -7,8 +7,8 @@ piece (guard, runner, process start, screen, clocks, randomness) from the caller
 
 What was approved is what runs: the card shows the whole command, the grant is bound to the digest of command, shell,
 folder and environment, and an ask that changed or went away after the card was shown does not run. A grant is written
-to the ledger before the command starts and is good for one start. Output reaches the brain only when it is whole and
-plain text and the screen passes every reading of it.
+to the ledger before the command starts and is good for one start. Output reaches the brain only when it is whole, holds
+only characters of a closed list and every screen passes every reading of it.
 
 What a dead process leaves: a start mark lies in the box from before the start until the answer is out, so an ask found
 at the next service start says "restarted" only when nothing was started. An answer found then stays for as long as its
@@ -21,7 +21,6 @@ import os
 import re
 import threading
 import time
-import unicodedata
 from dataclasses import dataclass
 
 from jarvis import card_grant, card_grant_store
@@ -61,10 +60,14 @@ _SECRET = re.compile(
     r"|anahtar|kimlikGAPbilgi|connectionGAPstring)['\u2019\w]{0,40}(?:[-.\[]\w{1,40}\]?){0,4}"
     r"|pin(?:GAP(?:code|kod|no|num)\w{0,40}|\s?['\u2019\d_]\w{0,40}|s|i(?:m|niz)?)?)"  # not every word that holds "pin"
     r"(?:\s?\([^()\r\n]{0,40}\))?"
-    r"(?:[^\w:=\r\n]{0,80}[:=>|]\s*\S|[\"'`\])>*#]{0,8}(?:\s\s+|[\t\r\n\u2028\u2029])\S"
+    r"(?:[^\w:=\r\n]{0,80}[:=>|]\s*\S|[\"'`\])>*#]{0,8}(?:\s\s+|[\t\r\n])\S"
     r"|[^\n]{0,200}\n\s*-{3})".replace("GAP", _GAP))  # the head of a table
-# Blanks that are letters or symbols to Unicode, and the two signs that stand for something that is not text.
-_UNSEEN = "\u115f\u1160\u2800\u3164\uffa0\ufffc\ufffd"
+# Every character the output may hold: ASCII, the Turkish letters, box drawing and a few signs. Closed on purpose: any
+# other one can hide a key, look like another letter or show nothing, so it withholds the whole output.
+_KNOWN = "\t\r\n -~çğıöşüÇĞİÖŞÜâîûÂÎÛ\u2500-\u257f€₺£§°±×÷·•…–—‘’“”«»"
+_TEXT = re.compile(f"[{_KNOWN}]*")
+_OTHER = re.compile(f"[^{_KNOWN}]")
+_ASCII = str.maketrans("İıçğöşüâîûÇĞÖŞÜÂÎÛ", "iicgosuaiucgosuaiu")
 
 
 @dataclass(frozen=True)
@@ -163,7 +166,9 @@ def born_of(pid):
 
 def alive(pid, born):
     """True only when the process an ask names (both as the ask writes them) certainly still runs."""
-    return re.fullmatch("[0-9]{1,10}", pid) is not None and born != "" and born_of(int(pid)) == born
+    if re.fullmatch("[0-9]{1,10}", pid) is None or not 1 <= int(pid) <= 0xFFFFFFFF:
+        return False  # Windows would cut a longer number down to that of another process
+    return born != "" and born_of(int(pid)) == born
 
 
 def make_client(box, *, clock=time.monotonic, sleep=time.sleep, random_bytes=os.urandom):
@@ -201,6 +206,8 @@ def _ask(box, command, shell, folder, clock, sleep, random_bytes):
                 return Refused("no_answer")
             sleep(POLL_S)
         record = _parse(got, _ANSWER_KEYS, ref)
+        if record is not None:
+            record["text"].encode("utf-8")  # half a letter is no text: this raises
     except Exception:  # noqa: BLE001 - the ask was out: its command may have run
         return Refused("no_answer")
     finally:
@@ -226,29 +233,29 @@ def card_text(card):
             f"Klasör: {card['folder']}\nKomut ({len(text)} karakter):\n{text}")
 
 
-def _seen(text):
-    """text as a reader sees it: compatibility forms folded, characters that show nothing or only join taken out."""
-    def bare(said):
-        return "".join(c for c in said if c not in _UNSEEN and unicodedata.category(c) not in ("Cf", "Mn", "Mc", "Me"))
-    return bare(unicodedata.normalize("NFKC", bare(text)))
-
-
 def _plain(text):
-    """text without case, accents or the dots of the Turkish i."""
-    return _seen(unicodedata.normalize("NFKD", text)).casefold().replace("\u0131", "i")
+    """text without case, the accents of the Turkish letters or the dots of the Turkish i."""
+    return text.translate(_ASCII).casefold()
 
 
 def _labelled(text):
-    """True when a secret stands behind its label, also one whose label is broken over two lines."""
+    """True when a secret stands behind its label in this one reading."""
     plain = _plain(text)
-    return any(label in "".join(plain.split()) for label in _LABELS) or any(
-        map(_SECRET.search, (plain, "".join(line.strip() for line in plain.splitlines()))))
+    return any(label in "".join(plain.split()) for label in _LABELS) or _SECRET.search(plain) is not None
 
 
-def _forms(text):
-    """Every form the screen has to pass: as it is, as it is seen, and with its broken lines put together."""
-    seen = _seen(text)
-    return text, seen, "".join(line.strip() for line in seen.splitlines())
+def _readings(said, marked):
+    """Every way the two streams can be read; each screen has to pass each of them.
+
+    Each stream alone and both in either order (a key may cross them, and either may have come first), with the lines as
+    they are and put together. The same for the runner's other reading of the bytes, where a letter of the console's code
+    page can hide a key: with its marks, and without every character that is not known.
+    """
+    found = []
+    for out, err in (said, marked, [_OTHER.sub("", part) for part in marked]):
+        for text in (out, err, f"{out}\n{err}", f"{err}\n{out}"):
+            found += text, "".join(line.strip() for line in text.splitlines())
+    return list(dict.fromkeys(found))
 
 
 class _Job:
@@ -417,7 +424,7 @@ class Broker:
         if status == "done":
             return Outcome(True, "Komut çalıştı ve bitti.")
         if status == "unknown_outcome":
-            return Outcome(False, "Komut başladı ama sonucu bilinmiyor; yeniden çalıştırılmadı.")
+            return Outcome(False, "Komut başlamış olabilir; sonucu bilinmiyor, yeniden çalıştırılmadı.")
         return Outcome(False, f"Komut çalıştırılmadı: {status}.")
 
     def _grant(self, job):
@@ -478,17 +485,15 @@ class Broker:
         said = (result.stdout, result.stderr)
         if result.truncated or not {"utf-8", "oem"}.issuperset(result.decoded_as):
             return None
-        if any(unicodedata.category(c) in ("Cc", "Cn", "Co", "Cs") and c not in "\t\r\n" for part in said for c in part):
+        if not all(map(_TEXT.fullmatch, said)):
             return None
-        # A letter of the console's code page can hide a key: the runner's other reading must pass too.
         marked = [other or part for other, part in zip(result.marked, said)]
         shown = "exit code {}\n[stdout]\n{}\n[stderr]\n{}".format(result.exit_code, *said)
-        crossed = "\n".join(said), "\n".join(marked)  # without the headings: a key may cross the streams
-        turned = "\n".join(said[::-1]), "\n".join(marked[::-1])  # either stream may have come first
-        if any(map(_labelled, crossed + turned)):
+        if not self._passes(shown):
             return None
-        if not all(self._passes(form) for text in (shown, *crossed) for form in _forms(text)):
-            return None
+        for text in _readings(said, marked):  # without the headings
+            if _labelled(text) or not self._passes(text):
+                return None
         return shown
 
     def _passes(self, text):
