@@ -136,13 +136,18 @@ class Limits:
 class FenceResult:
     """``exit_code`` is None when the fence ended the tree and the check did not end by
     itself: that is never a passed check. ``cleaned`` is False when the folder of the
-    call or its mark could not be removed; the next call in the same work root tries again."""
+    call or its mark could not be removed; the next call in the same work root tries again.
+
+    ``start_note`` is the one line with which the start code of Python may open stderr when
+    it cannot resolve the path of the call's own python.exe; ``start_note + stderr`` is what
+    was written. A program can write that line itself, so it says nothing about the check."""
 
     argv: tuple[str, ...]
     exit_code: int | None
     duration_s: float
     stdout: str
     stderr: str
+    start_note: str
     truncated: bool
     timed_out: bool
     cleaned: bool
@@ -879,6 +884,12 @@ def _drain(stream: Any, cap: int, sink: bytearray, over: list[bool]) -> None:
         over[0] = True
 
 
+def _start_lines(python: str) -> tuple[bytes, bytes]:
+    """The line about ``python`` that ``FenceResult.start_note`` takes, by its two ends."""
+    line = f"Failed to find real location of {python}".encode("utf-8", "surrogatepass")
+    return line + b"\n", line + b"\r\n"
+
+
 def _close(handles: list[Any], index: int) -> None:
     _k32.CloseHandle(handles[index])
     handles[index] = None
@@ -918,6 +929,9 @@ def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], f
     import msvcrt
 
     sinks, over = (bytearray(), bytearray()), [False]
+    notes = _start_lines(command[0])
+    # Room for the note as well: it uses up nothing of what the program may say.
+    caps = limits.output_cap, limits.output_cap + max(map(len, notes))
     readers: list[tuple[threading.Thread, Any]] = []
     exit_code, timed_out, made = None, False, None
     job = _make_job()
@@ -930,12 +944,12 @@ def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], f
             for index in range(3):
                 _close(child, index)
             _close(ours, 0)  # the child reads an empty standard input
-            for index, sink in enumerate(sinks, start=1):
+            for index, (sink, cap) in enumerate(zip(sinks, caps, strict=True), start=1):
                 stream = open(msvcrt.open_osfhandle(ours[index].value, os.O_RDONLY), "rb",
                               buffering=0)
                 ours[index] = None
                 reader = threading.Thread(target=_drain, daemon=True,
-                                          args=(stream, limits.output_cap, sink, over))
+                                          args=(stream, cap, sink, over))
                 readers.append((reader, stream))
                 reader.start()
         started = clock()
@@ -962,9 +976,14 @@ def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], f
                     over[0] = True  # closing now would hang on the lock of the stream
                 else:
                     stream.close()
-    stdout, stderr = (sink.decode("utf-8", "replace") for sink in sinks)
-    return (FenceResult(command, exit_code, duration, stdout, stderr, over[0], timed_out, False),
-            problem)
+    out, err = map(bytes, sinks)
+    note = next((line for line in notes if err.startswith(line)), b"")
+    err = err[len(note):]
+    truncated = over[0] or len(err) > limits.output_cap
+    stdout, stderr, start_note = (
+        part.decode("utf-8", "replace") for part in (out, err[:limits.output_cap], note))
+    return (FenceResult(command, exit_code, duration, stdout, stderr, start_note, truncated,
+                        timed_out, False), problem)
 
 
 def _run_in(folder: Path, call: str, argv: tuple[str, ...], program: Path, runtime: Path,

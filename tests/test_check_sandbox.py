@@ -8,6 +8,7 @@ come from a broken test, the same thing is done once outside the fence as contro
 import _winapi
 import contextlib
 import ctypes
+import io
 import json
 import msvcrt
 import os
@@ -32,6 +33,8 @@ _BASE = Path(sys.base_prefix)
 _PACKAGES = ("collections", "ctypes", "encodings", "importlib", "json", "pathlib", "re",
              "string", "sysconfig", "unittest")
 _LIBRARIES = ("_ctypes.pyd", "_socket.pyd", "select.pyd")
+#: What the start code of Python says before the path of a python.exe it cannot resolve.
+_WARNING = "Failed to find real location of "
 #: Real seconds after which a test gives up; no test asserts how long a thing took.
 _PATIENCE = 120.0
 
@@ -100,6 +103,8 @@ def say(name, value):  # whole or not at all
 
 class _Case(unittest.TestCase):
     def setUp(self):
+        self.runs = []
+        self.enterContext(mock.patch.object(fence, "run", self.recorded(fence.run)))
         top = self.enterContext(tempfile.TemporaryDirectory(prefix="fence-", delete=False))
         self.top = Path(top)
         # The outside holds junction targets, so only the module's own remover runs here.
@@ -110,6 +115,25 @@ class _Case(unittest.TestCase):
             folder.mkdir()
         self.secret = self.outside / "secret.txt"
         self.secret.write_text("secret", encoding="ascii")
+
+    def recorded(self, run):
+        def recording(*args, **kwargs):
+            try:
+                result = run(*args, **kwargs)
+            except fence.FenceBroken as exc:
+                self.record("run", exc.result.exit_code, exc.result.stderr, exc.result.start_note)
+                raise
+            self.record("run", result.exit_code, result.stderr, result.start_note)
+            return result
+        return recording
+
+    def record(self, kind, exit_code, stderr, start_note=""):
+        self.runs.append(f"{kind} {len(self.runs) + 1}: {exit_code=} {stderr=} {start_note=}")
+
+    def _formatMessage(self, msg, standardMsg):
+        """Every assertion that fails tells all runs of its test, uncut. They come first, on
+        the line of the error itself: the log excerpt of a red GitHub run leaves out the rest."""
+        return "; ".join([*self.runs, super()._formatMessage(msg, standardMsg)])
 
     def assertTrueAfter(self, action, *args):
         self.assertTrue(action(*args))
@@ -131,13 +155,20 @@ class _Case(unittest.TestCase):
         self.assertEqual(self.left(), [])
         return json.loads(result.stdout)
 
+    def beside(self, kind, *args, **options):
+        """A Python outside the fence that a failing assertion tells like a run."""
+        done = subprocess.run([sys.executable, *args], capture_output=True, timeout=_PATIENCE,
+                              **options)
+        self.record(kind, done.returncode, done.stderr)
+        return done
+
     def control(self, body, *args):
         """The same program outside the fence, in its own folder."""
         folder = self.top / "control"
         folder.mkdir()
         (folder / "main.py").write_text(_HEAD + body, encoding="utf-8")
-        done = subprocess.run([sys.executable, "main.py", *map(str, args)], cwd=folder,
-                              capture_output=True, text=True, timeout=_PATIENCE, check=True)
+        done = self.beside("control", "main.py", *map(str, args), cwd=folder, text=True)
+        self.assertEqual(done.returncode, 0)
         return json.loads(done.stdout)
 
     def left(self):
@@ -358,8 +389,7 @@ class FilesTest(_Case):
             os.set_handle_inheritable(handle, True)
             result = self.go(_INHERITED, handle)
             # Control: a child that inherits everything does read it.
-            done = subprocess.run([sys.executable, self.program / "main.py", str(handle)],
-                                  capture_output=True, close_fds=False, timeout=_PATIENCE)
+            done = self.beside("control", self.program / "main.py", str(handle), close_fds=False)
         self.assertEqual(done.stdout, b"secret")
         self.assertNotIn("secret", result.stdout)
         # Windows ends a fenced process that uses a handle it does not have.
@@ -438,7 +468,7 @@ u.GetClipboardData.restype = ctypes.c_void_p
 end = time.monotonic() + 60
 while not u.OpenClipboard(None):  # another program may hold it for a moment
     if time.monotonic() > end:
-        sys.exit("the clipboard stays busy")
+        sys.exit(f"the clipboard stays busy, error {ctypes.get_last_error()}")
     time.sleep(0.05)
 u.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
 own = u.RegisterClipboardFormatW(sys.argv[1])
@@ -1009,6 +1039,95 @@ class ResultTest(_Case):
                 self.assertEqual((len(result.stdout), len(result.stderr)),
                                  tuple(min(size, 100) for size in sizes))
 
+    def started(self, text, **changes):
+        """A run whose stderr is ``text`` alone, with OWN for the warning about its own
+        python.exe; and that warning. What the real start code says is dropped, if anything."""
+        drain = fence._drain
+
+        def drained(stream, *args):
+            drain(io.BytesIO(stream.readall().partition(b"<start>")[2]), *args)
+
+        with mock.patch.object(fence, "_drain", drained):
+            result = self.go(f"os.write(2, ('<start>' + {text!r}.replace('OWN', {_WARNING!r}"
+                             " + sys.executable)).encode())", **changes)
+        self.assertEqual(result.exit_code, 0)
+        return result, _WARNING + result.argv[0]
+
+    def test_the_start_warning_about_the_own_python_is_a_note(self):
+        for note, rest in (("OWN\n", ""), ("OWN\r\n", ""), ("OWN\n", "Traceback\n"),
+                           ("OWN\n", "OWN\n"), ("OWN\r\n", "OWN\r\n"), ("OWN\n", "\n"),
+                           ("OWN\n", _WARNING + "C:\\other\\python.exe\n"), ("", "")):
+            with self.subTest(note=note, rest=rest):
+                result, own = self.started(note + rest)
+                self.assertEqual((result.start_note, result.stderr, result.truncated),
+                                 (note.replace("OWN", own), rest.replace("OWN", own), False))
+
+    def test_neg_any_other_start_of_stderr_stays_there(self):
+        for text in (_WARNING + "C:\\other\\python.exe\n", _WARNING + "\n",
+                     _WARNING + "python.exe\n",
+                     "x\nOWN\n", "\nOWN\n", " OWN\n", "OWN", "OWN\r", "OWN more\n", "OWN \n",
+                     "OWNx\nOWN\n", "OWN\r\r\n", "\ufeffOWN\n", "Traceback\n"):
+            with self.subTest(text):
+                result, own = self.started(text)
+                self.assertEqual((result.start_note, result.stderr, result.truncated),
+                                 ("", text.replace("OWN", own), False))
+
+    def test_neg_the_start_note_uses_up_nothing_of_the_cap(self):
+        for note in ("OWN\n", "OWN\r\n", ""):
+            for size, cut in ((100, False), (101, True), (102, True), (5000, True)):
+                with self.subTest(note=note, size=size):
+                    result, own = self.started(note + "x" * size, output_cap=100)
+                    self.assertEqual((result.start_note, result.stderr, result.truncated),
+                                     (note.replace("OWN", own), "x" * 100, cut))
+        result, own = self.started("OWN\nOWN\n", output_cap=100)
+        self.assertEqual((result.start_note, result.stderr, result.truncated),
+                         (own + "\n", own[:100], True))
+
+    def test_neg_a_failing_assertion_tells_every_run_uncut(self):
+        first, own = self.started("OWN\n" + "a" * 3000 + "\nend")
+        broken = fence.FenceResult((), 7, 0.0, "", "b" * 3000, "note", False, False, False)
+        with mock.patch.object(fence, "_run_in", return_value=(broken, "still there")), \
+                self.assertRaises(fence.FenceBroken):
+            self.go("")
+        self.control("sys.stderr.write('c' * 3000); print(1)")
+        wanted = (f"run 1: exit_code=0 stderr={first.stderr!r} start_note={own + chr(10)!r}; "
+                  f"run 2: exit_code=7 stderr={'b' * 3000!r} start_note='note'; "
+                  f"control 3: exit_code=0 stderr={'c' * 3000!r} start_note=''; ")
+        for check, args in ((self.assertEqual, (1, 2)), (self.assertEqual, ("a\nb", "a\nc")),
+                            (self.assertEqual, ((1,), (2,))), (self.assertEqual, ({}, {1: 2})),
+                            (self.assertEqual, ([1], [2], "why")), (self.assertTrue, (False,)),
+                            (self.assertFalse, (True,)), (self.assertIn, (1, ())),
+                            (self.assertNotIn, (1, (1,))), (self.assertIsNone, (1,)),
+                            (self.assertRaises, (ValueError, int))):
+            with self.subTest(check.__name__, args=args):
+                try:
+                    check(*args)
+                except AssertionError as exc:
+                    said = str(exc)
+                self.assertTrue(said.startswith(wanted))
+
+    def test_neg_a_failing_assertion_tells_a_program_beside_the_fence_too(self):
+        said = b"b" * 3000
+
+        def begun(*args, stderr=None, **kwargs):
+            if stderr:
+                stderr.write(said)
+            return mock.Mock(poll=lambda: 3)
+
+        ended = subprocess.CompletedProcess((), 3, b"", said)
+        for case, name in (
+                (FilesTest, "test_neg_an_open_file_of_the_parent_is_not_handed_on"),
+                (EndTest, "test_neg_a_crash_before_the_program_runs_leaves_nothing"),
+                (EndTest, "test_neg_the_rest_of_a_crashed_call_is_cleaned_and_nothing_else")):
+            with self.subTest(name), mock.patch.object(subprocess, "run", return_value=ended), \
+                    mock.patch.object(subprocess, "Popen", begun), \
+                    mock.patch(f"{__name__}._wait_inside", side_effect=AssertionError("none")):
+                outcome = unittest.TestResult()
+                case(name).run(outcome)
+                self.assertEqual((len(outcome.failures), outcome.errors), (1, []))
+                self.assertIn(f"exit_code=3 stderr={said!r} start_note=''; ",
+                              outcome.failures[0][1])
+
     def test_neg_an_output_that_is_not_read_to_its_end_counts_as_cut(self):
         let_go = threading.Event()
         self.addCleanup(let_go.set)
@@ -1071,7 +1190,7 @@ class Good(unittest.TestCase):
 
     def test_child_without_site(self):  # known: without the hook no temp folder
         done = subprocess.run([sys.executable, "-S", "-c", _TEMP], capture_output=True, text=True)
-        self.assertEqual(done.returncode, 1)
+        self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("PermissionError", done.stderr)
 """
 
@@ -1407,16 +1526,24 @@ class EndTest(_Case):
                                               encoding="utf-8")
         code = ("import sys; from jarvis import check_sandbox as fence; "
                 "fence.run(['python', 'main.py'], *sys.argv[1:3], fence.Limits(sys.argv[3]))")
-        parent = subprocess.Popen([sys.executable, "-c", code, str(self.program), str(_small),
-                                   str(self.root)], cwd=_REPO)
+        said, missing = self.top / "said", None
+        with open(said, "wb") as stderr:
+            parent = subprocess.Popen([sys.executable, "-c", code, str(self.program), str(_small),
+                                       str(self.root)], cwd=_REPO, stderr=stderr)
         try:
             _wait_inside(self.root)
             running = self.left()
             fence._clean_leftovers(self.root)  # a call that still runs is left alone
-            self.assertEqual(self.left(), running)
+            kept = self.left()
+        except AssertionError as exc:
+            missing = exc
         finally:
+            ended = parent.poll()  # None: it ran until now, as it should
             parent.kill()
             parent.wait(_PATIENCE)
+        self.record("parent", ended, said.read_bytes())
+        self.assertIsNone(missing)
+        self.assertEqual(kept, running)
         folder, mark = self.left()
         self.assertEqual(mark, folder + ".mark")
         thing, own = self.foreign()
@@ -1434,8 +1561,8 @@ class EndTest(_Case):
                 "def crash(*args):\n    real(*args)\n    os._exit(9)\n"
                 "fence._start_suspended = crash\n"
                 "fence.run(['python'], *sys.argv[1:3], fence.Limits(sys.argv[3]))")
-        ended = subprocess.run([sys.executable, "-c", code, str(self.program), str(_small),
-                                str(self.root)], cwd=_REPO, timeout=_PATIENCE)
+        ended = self.beside("parent", "-c", code, str(self.program), str(_small), str(self.root),
+                            cwd=_REPO)
         self.assertEqual(ended.returncode, 9)
         self.assertEqual(len(self.left()), 2)
         self.assertEqual(self.go("").exit_code, 0)
