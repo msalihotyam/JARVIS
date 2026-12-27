@@ -1090,6 +1090,31 @@ class BuilderTests(Base):
                 got = self.clean(**changes)
                 self.assertEqual((got.happened, got.detail[:6], self.ran), (False, "kept: ", []), got)
 
+    def picked(self, picks, commits, main_shas=("d" * 40,)):
+        return self.clean(commits=commits, main_shas=list(main_shas), evidence={
+            "report": True, "receipt": "c" * 64, "merged": True, "picks": picks})
+
+    def test_clean_takes_a_lane_whose_commits_are_picked(self):
+        self.assertIs(self.picked({"b" * 40: "e" * 40, SHA: "d" * 40}, ["b" * 40, SHA], ("d" * 40, "e" * 40)).happened,
+                      True)
+        self.assertEqual(self.ran, ["L1"])
+
+    def test_neg_clean_keeps_an_unpicked_commit_the_plan_let_through(self):
+        """The act step is told only what the picks prove, so it still refuses when the plan is wrong."""
+        yes = {"L1": n6_cede.n6_cleanup.Plan("remove", "x")}
+        with mock.patch.object(n6_cede.n6_cleanup, "plan", return_value=yes):
+            got = self.picked({SHA: "d" * 40}, ["b" * 40, SHA])
+        self.assertEqual((got.happened, self.ran), (False, []), got)
+        self.assertIn("not on main", got.detail)
+
+    def test_neg_clean_keeps_a_lane_with_a_commit_that_is_not_picked(self):
+        on = "d" * 40
+        for picks, commits in (({SHA: on}, ["b" * 40, SHA]), ({SHA: on, "b" * 40: "e" * 40}, ["b" * 40, SHA]),
+                               ({"b" * 40: on}, ["b" * 40]), ({SHA: on}, []), ({SHA: on}, None), ({}, [SHA])):
+            with self.subTest(picks=len(picks), commits=commits and len(commits)):
+                got = self.picked(picks, commits)
+                self.assertEqual((got.happened, got.detail[:6], self.ran), (False, "kept: ", []), got)
+
     def seq(self, start=None, rows=("INT-1",)):
         full = [{"id": name, "picks": ["1" * 40], "files": ["a.py"], "key": "auto", "protected": False,
                  "patch_ids": ["2" * 40], "age_s": 30, "base": MAIN} for name in rows]

@@ -18755,9 +18755,9 @@ class TestAttentionSettle(Base):
                  "W": {**self.cleanup_lane("dirty", step="worktree"),
                        "preserved": {"reason": "kept", "ts": t0}}}
         self.t = t0 + conveyor.QUIET_EXPIRE_S - 1
-        self.assertEqual(self.ids(lanes), ["Q", "R", "cleanup:W", "preserved:W", conveyor.DRY_ID])
+        self.assertEqual(self.ids(lanes), ["Q", "R", "cleanup:W", "preserved:W", conveyor.WAITING_ID, conveyor.DRY_ID])
         self.t = t0 + conveyor.QUIET_EXPIRE_S + 1
-        self.assertEqual(self.ids(lanes), [conveyor.DRY_ID])  # a global quiet item still waits for an ack
+        self.assertEqual(self.ids(lanes), [conveyor.WAITING_ID, conveyor.DRY_ID])  # a global quiet item still waits for an ack
 
     def test_cleanup_items_grouped(self):
         n = conveyor.DISCARD_GROUP_NAMES + 5
@@ -18765,7 +18765,7 @@ class TestAttentionSettle(Base):
         lanes["U"] = self.cleanup_lane(self.DISCARD.replace("discard", "uncommitted changes; discard"))
         lanes["W"] = self.cleanup_lane("dirty", step="worktree")
         got = self.c.attention(lanes)
-        self.assertEqual([i for i, _, _ in got], ["cleanup:U", "cleanup:W", conveyor.DISCARD_GROUP_ID])
+        self.assertEqual([i for i, _, _ in got], ["cleanup:U", "cleanup:W", conveyor.WAITING_ID, conveyor.DISCARD_GROUP_ID])
         why = got[-1][1]
         self.assertTrue(why.startswith(f"{n} worktrees need claude rm --discard-unpushed: L00, L01, "))
         self.assertTrue(why.endswith("L19 (+5 more)"))
@@ -18776,7 +18776,7 @@ class TestAttentionSettle(Base):
             f = ack / conveyor.ack_name(f"cleanup:L{i:02}")
             f.touch()
             os.utime(f, (self.t + 1, self.t + 1))
-        self.assertEqual(self.ids(lanes), ["cleanup:U", "cleanup:W", f"cleanup:L{n - 1:02}"])
+        self.assertEqual(self.ids(lanes), ["cleanup:U", "cleanup:W", conveyor.WAITING_ID, f"cleanup:L{n - 1:02}"])
 
     def test_neg_expired_discard_member_not_kept_alive_by_fresh_one(self):  # ATTN1FIX F5
         t0 = self.t

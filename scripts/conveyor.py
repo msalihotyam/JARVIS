@@ -954,6 +954,7 @@ QUIET_EXPIRE_S = 24 * 3600  # ATTN1: a quiet per-lane item leaves the list unack
 ATTENTION_CAP = 100  # ATTN1: status.json "attention" length; the rest is "attention_more"
 DISCARD_GROUP_ID = "cleanup:discard-unpushed"
 DISCARD_GROUP_NAMES = 20
+WAITING_ID = "worktrees-waiting"  # N6CLEANFACTS1: how many folders wait after a refusal; a new item each day
 EVENTS_SCAN_MAX_BYTES = 64 * 1024 * 1024  # ATTN1: landed_series reads at most this tail of events.jsonl
 CHAIN_KEY1 = "chain INT: orchestrator key 1"
 CHAIN_MARK = "written by the pre-approved chain"  # line 2 of chain_templates/INT.md
@@ -7887,6 +7888,10 @@ class Conveyor:
                 items.append((f"preserved:{n}", f"lane worktree kept (not removed): {pv['reason']}",
                               pv["ts"]))
                 self.quiet.add(f"preserved:{n}")
+        waiting = self.waiting_worktrees(lanes)
+        if waiting:
+            items.append(waiting)
+            self.quiet.add(WAITING_ID)
         # ATTN1FIX: an expired member drops before grouping, so a fresher one cannot keep it on the list
         discard = [i for i in discard if not self.acked(i[0], i[2]) and not (
             isinstance(i[2], (int, float)) and i[2] < self.now() - QUIET_EXPIRE_S)]
@@ -8043,9 +8048,11 @@ class Conveyor:
             "breaker": "open" if self.breaker else "closed",
             "band": self.band + [API_ONLY_PAUSE] * self.api_only_pause(),  # APIPAUSE1: no new status key
             # ATTN1: over ATTENTION_CAP the list keeps loud first, newest first; items itself (backstop) is whole
+            # N6CLEANFACTS1: the waiting count stays too, a long list is when it matters
             "attention": [{"id": i, "reason": why, "since": iso(since)} for i, why, since in (
                 items if len(items) <= ATTENTION_CAP else
-                sorted(items, key=lambda x: (x[0] in self.quiet, -x[2] if isinstance(x[2], (int, float)) else 0))
+                sorted(items, key=lambda x: (x[0] in self.quiet and x[0] != WAITING_ID,
+                                             -x[2] if isinstance(x[2], (int, float)) else 0))
                 [:ATTENTION_CAP])],
             "attention_more": max(0, len(items) - ATTENTION_CAP),
         }
@@ -11792,11 +11799,33 @@ class Conveyor:
                 ln["cleanup"]["refused"] = text
         self.event("cleanup_refused", lane=name, step=step, reason=reason)
 
+    def waiting_worktrees(self, lanes):
+        """N6CLEANFACTS1: one attention item, how many finished worktrees wait after a refusal and since
+        when the oldest does (the day its sessions were removed); None when none waits. Its time is the
+        start of the local day, so an ack hides it until the next one."""
+        n, oldest = 0, None
+        for ln in lanes.values():
+            c = ln.get("cleanup")
+            if not isinstance(c, dict) or c.get("step") != "worktree" or not c.get("retry_ts"):
+                continue
+            n += 1
+            try:
+                at = time.mktime(time.strptime(c.get("at", ""), "%Y-%m-%dT%H:%M:%S"))
+            except (OSError, TypeError, ValueError, OverflowError):
+                at = c.get("ts")
+            if type(at) in (int, float) and 0 <= at <= self.now() and (oldest is None or at < oldest):
+                oldest = at
+        if not n:
+            return None
+        day = time.mktime(time.strptime(iso(self.now())[:10], "%Y-%m-%d"))
+        since = "an unknown date" if oldest is None else iso(oldest)[:10]
+        return (WAITING_ID, f"finished worktrees waiting after a cleanup refusal: {n}, oldest since {since}", day)
+
     def cleanup_facts(self, ln):
         """N6P4INBOX2: the R21 judge's inputs, read before remove_worktree deletes the branch;
-        None when unreadable. Merged here is only ancestry of local main; a cherry-picked lane is
-        proved merged by remove_worktree's own proof, which cleanup_snapshot records
-        (N6P4INBOX2FIX2 F1: no second proof against another ref)."""
+        None when unreadable. Merged here is only ancestry of local main: cleanup_snapshot records the
+        proof remove_worktree itself made (N6P4INBOX2FIX2 F1: no second proof against another ref), and
+        merged_facts adds the same proof for N6 when it has to decide."""
         try:
             wt = self.worktree_of({"cwd": ln.get("worktree")})
             if wt is None:
@@ -11835,6 +11864,27 @@ class Conveyor:
             return facts
         except Exception:  # noqa: BLE001 - a shadow record never stops a cleanup
             return None
+
+    def merged_facts(self, facts):
+        """N6CLEANFACTS1: cleanup_facts' answer as N6 judges it. A tip that is no ancestor of main gets the
+        proof remove_worktree makes (off_main, else merged_equivalent, same arguments): merged, main_shas,
+        picks and the commits list say what it found. Without a complete yes the facts stay as they are.
+        A copy: cleanup_snapshot still records the facts as they were read."""
+        if not facts or facts.get("ancestry") != 1:
+            return facts  # an ancestor needs no proof, and git's error is no answer
+        branch, head, pairs, said = facts["branch"], facts["head"], [], set()
+        try:
+            if self.off_main(branch, head, pairs=pairs, said=said):
+                same, pairs = self.merged_equivalent(branch, head, said)
+                if not same:
+                    return facts
+        except Exception:  # noqa: BLE001 - a timeout is no proof
+            return facts
+        if None in pairs:
+            return facts  # on main, but git did not say which commit holds which
+        picks = {p["commit"]: p["main"] for p in pairs}
+        return {**facts, "main_shas": list(dict.fromkeys(picks.values())) or [head], "commits": list(picks) or None,
+                "evidence": {**facts["evidence"], "merged": True, "picks": picks}}
 
     def cleanup_snapshot(self, name, facts, proof):
         """N6P4INBOX2: one bounded cleanup_snapshot event carrying the conveyor's own worktree
@@ -11951,7 +12001,8 @@ class Conveyor:
 
         key = (name, (facts or {}).get("head"), c.get("ts") or "first", ln.get("finished_ts"))
         who, answer = self.cede("R21", key, act, lambda: {
-            "lane": name, "facts": facts, "timeout_s": CLEANUP_S, "root": self.root, "probe": probe, "remove": act})
+            "lane": name, "facts": self.merged_facts(facts), "timeout_s": CLEANUP_S, "root": self.root,
+            "probe": probe, "remove": act})
         if why and (who == "conveyor" or why[0] or getattr(answer, "happened", None) is True):
             return why[0]
         return f"N6 did not remove the worktree: {getattr(answer, 'detail', None) or who}"[:200]

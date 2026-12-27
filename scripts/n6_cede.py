@@ -503,7 +503,8 @@ def _wire_ci(desk: Desk, *, lane: str, sha: object, test_ids: Sequence[str],
 
 def _wire_clean(desk: Desk, *, lane: str, facts: Mapping[str, Any] | None, timeout_s: float, root: Path,
                 probe: Callable[[str, str], object], remove: Callable[[str, str], object]) -> Acted:
-    """``facts`` is Conveyor.cleanup_facts' answer: None when it could not be read."""
+    """``facts`` is Conveyor.merged_facts' answer: None when it could not be read. ``commits`` is there when
+    the conveyor proved the lane's commits one by one; ``picks`` says which main commit holds each."""
     if facts is None:
         return Acted(False, "no cleanup facts")
     worktrees = root / ".claude" / "worktrees"
@@ -511,13 +512,17 @@ def _wire_clean(desk: Desk, *, lane: str, facts: Mapping[str, Any] | None, timeo
     named = worktrees / lane if root / facts["worktree"] == worktrees / lane else root / facts["worktree"]
     entry: dict[str, Any] = {
         "lane": lane, "verdict": "remove", "worktree": str(named),
-        "branch": facts["branch"], "head": facts["head"], "commits": None, "on_main": list(facts["main_shas"])}
+        "branch": facts["branch"], "head": facts["head"], "commits": facts.get("commits"),
+        "on_main": list(facts["main_shas"])}
     row = {**entry, "status": facts["status"], "finished_ts": facts["finished_ts"]}
     planned = n6_cleanup.plan([row], frozenset(facts["main_shas"]), {lane: facts["evidence"]}, clock=desk.now,
                               timeout=timedelta(seconds=timeout_s), root=str(root))
     verdict = planned.get(lane)
     if verdict is None or verdict.verdict != "remove":
         return Acted(False, f"kept: {verdict.reason if verdict else 'no plan'}")
+    # the act step asks for each source commit itself: only one whose pick is on main counts
+    picks = facts["evidence"]["picks"]
+    entry["on_main"] += [c for c in entry["commits"] or () if picks.get(c) in facts["main_shas"]]
     return _clean(desk, plan=[entry], probe=probe, remove=remove, worktrees=str(worktrees))
 
 

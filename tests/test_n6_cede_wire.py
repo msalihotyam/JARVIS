@@ -997,6 +997,165 @@ class WireCleanTests(Wire, tc.Base):
         self.assertEqual(self.clean_up(), 1)
         self.same_as_base("clean")
 
+    def work(self, *files):
+        """One commit on lane-a per file; main then goes on by itself, so the tip is no ancestor of it."""
+        shas = []
+        for f in files:
+            (self.wt / f).write_text(f"{f} of the lane\n")
+            self.g("add", f, cwd=self.wt)
+            self.g("commit", "-q", "-m", f"add {f}", cwd=self.wt)
+            shas.append(self.g("rev-parse", "HEAD", cwd=self.wt))
+        self.on_main("other.txt", "other work\n", "other work")
+        return shas
+
+    def on_main(self, name, text, message):
+        (self.root / name).write_text(text)
+        self.g("add", name)
+        self.g("commit", "-q", "-m", message)
+
+    def merged(self):
+        """cleanup_facts of lane A as they are read, and as N6 gets them."""
+        read = self.c.cleanup_facts({"cleanup": {"branch": "lane-a"}, "worktree": str(self.wt)})
+        return read, self.c.merged_facts(read)
+
+    def stays(self):
+        """The conveyor's own gate marks the lane; with that mark and gate gone N6 is asked, and it refuses too."""
+        self.sign(*WIRED)
+        self.assertEqual(self.clean_up(), 0)
+        self.assertIn("preserved", self.lanes()["A"])
+        lanes = self.lanes()
+        del lanes["A"]["preserved"]  # as the orchestrator does by hand
+        (self.base / "lanes.json").write_text(json.dumps(lanes))
+        with mock.patch.object(self.c, "unintegrated", return_value=None), \
+                mock.patch.object(self.c, "remove_worktree", wraps=self.c.remove_worktree) as removed:
+            for _ in range(2):
+                self.t += conveyor.CLEANUP_RETRY_S + 1
+                self.c.pass_once()
+        self.assertEqual(removed.call_count, 0)
+        self.assertIn("no evidence: merged", self.lanes()["A"]["cleanup"]["reason"])
+        self.assertTrue(self.wt.is_dir())
+        self.assertIn("lane-a", self.g("branch", "--list", "lane-a"))
+        self.assertEqual(self.ev("error"), [])
+
+    def test_a_picked_lane_is_removed_once_by_n6(self):
+        shas = self.work("g.txt", "h.txt")
+        self.g("cherry-pick", *shas)
+        read, got = self.merged()
+        picks = dict(zip(shas, self.g("rev-list", "--reverse", "-2", "main").split()))
+        self.assertEqual((read["ancestry"], read["evidence"]["merged"], read["main_shas"]), (1, False, []))
+        self.assertEqual((got["evidence"]["merged"], got["evidence"]["picks"], got["commits"], got["main_shas"]),
+                         (True, picks, shas, list(picks.values())))
+        self.sign(*WIRED)
+        self.assertEqual(self.clean_up(), 1)
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(self.g("branch", "--list", "lane-a"), "")
+        self.assertEqual([t for t in self.turns() if t[0] == "R21"][-1], ("R21", "n6"))
+        self.assertEqual((len(self.ev("worktree_removed")), self.ev("error")), (1, []))
+
+    def test_a_lane_whose_lines_main_edited_since_is_removed_by_n6(self):
+        """off_main says no, merged_equivalent proves it on origin/main: the second half of the same proof."""
+        self.g("cherry-pick", *self.work("g.txt"))
+        self.on_main("g.txt", "g.txt of the lane\nand a later line\n", "later")
+        self.assertIsNotNone(self.c.off_main("lane-a"))
+        self.g("update-ref", "refs/remotes/origin/main", "main")
+        self.sign(*WIRED)
+        self.assertEqual(self.clean_up(), 1)
+        self.assertFalse(self.wt.exists())
+
+    def test_neg_one_commit_off_main_keeps_the_folder(self):
+        self.g("cherry-pick", self.work("g.txt", "h.txt")[0])
+        self.stays()
+
+    def test_neg_a_changed_patch_keeps_the_folder(self):
+        self.g("cherry-pick", "-n", *self.work("g.txt"))
+        self.on_main("g.txt", "g.txt of somebody else\n", "add g.txt")
+        self.g("update-ref", "refs/remotes/origin/main", "main")
+        self.stays()
+
+    def test_neg_an_equal_message_with_other_content_is_no_proof(self):
+        self.work("g.txt")
+        self.on_main("k.txt", "g.txt of the lane\n", "add g.txt")
+        self.g("update-ref", "refs/remotes/origin/main", "main")
+        self.stays()
+
+    def test_neg_a_git_error_keeps_the_folder(self):
+        self.g("cherry-pick", *self.work("g.txt"))
+        self.git_fail, self.git_fail_on = (128, "injected"), ["git", "cherry"]
+        self.stays()
+
+    def test_neg_a_proof_that_is_no_full_yes_leaves_the_facts(self):
+        """Each way the proof can end without a complete answer: the facts N6 gets are those that were read."""
+        self.g("cherry-pick", *self.work("g.txt"))
+        read, got = self.merged()
+        self.assertIs(got["evidence"]["merged"], True)
+        self.assertIs(read["evidence"]["merged"], False)  # a copy: the snapshot keeps what was read
+
+        def unpaired(_branch, _tip, pairs, said):
+            pairs[:] = [None]
+        for off in (unpaired, OSError("x"), conveyor.subprocess.TimeoutExpired("git", 1)):
+            with self.subTest(off=repr(off)[:60]), mock.patch.object(self.c, "off_main", side_effect=off):
+                self.assertIs(self.c.merged_facts(read), read)
+        with mock.patch.object(self.c, "off_main", return_value=None) as asked:
+            for facts in (None, {}, *({**read, "ancestry": rc} for rc in (0, 128, "TimeoutExpired", None))):
+                with self.subTest(ancestry=(facts or {}).get("ancestry", facts)):
+                    self.assertIs(self.c.merged_facts(facts), facts)
+        self.assertEqual(asked.call_count, 0)
+
+    def test_no_record_asks_for_no_second_proof(self):
+        self.g("cherry-pick", *self.work("g.txt"))
+        with mock.patch.object(self.c, "merged_facts", side_effect=self.fail):
+            self.assertEqual(self.clean_up(), 1)
+        self.assertFalse(self.wt.exists())
+        self.assertEqual((self.turns(), self.ev("error")), ([], []))
+
+    def waiting(self):
+        return [i["reason"] for i in self.status()["attention"] if i["id"] == conveyor.WAITING_ID]
+
+    def test_the_waiting_folders_are_one_line_with_a_number(self):
+        (self.wt / "note.txt").write_text("work\n")
+        self.sign(*WIRED)
+        self.run_cleanup()
+        first = conveyor.iso(self.t)[:10]
+        line = "finished worktrees waiting after a cleanup refusal: 1, oldest since " + first
+        self.assertEqual(self.waiting(), [line])
+        self.assertIn(conveyor.WAITING_ID, self.c.quiet)
+        ack = self.base / "ack" / conveyor.ack_name(conveyor.WAITING_ID)
+        ack.parent.mkdir(exist_ok=True)
+        ack.write_text("")
+        os.utime(ack, (self.t, self.t))
+        self.c.pass_once()
+        self.assertEqual(self.waiting(), [])  # seen today
+        self.t += 24 * 3600
+        self.c.pass_once()
+        self.assertEqual(self.waiting(), [line])  # once more the next day, still counted from the first
+
+    def test_waiting_worktrees_counts_only_refused_folders(self):
+        at, old = conveyor.iso(self.t - 5 * 86400), self.t - 9 * 86400
+        row = {"step": "worktree", "retry_ts": self.t + 9, "at": at}
+        none = {"a": {}, "b": {"cleanup": None}, "c": {"cleanup": "worktree"}, "d": {"cleanup": {**row, "step": "rm"}},
+                "e": {"cleanup": {**row, "retry_ts": None}}}
+        self.assertIsNone(self.c.waiting_worktrees(none))
+
+        def since(*rows):
+            _id, text, day = self.c.waiting_worktrees({**none, **{f"w{i}": {"cleanup": r} for i, r in enumerate(rows)}})
+            self.assertEqual(conveyor.iso(day), conveyor.iso(self.t)[:10] + "T00:00:00")
+            self.assertIn(f"refusal: {len(rows)}, oldest since ", text)
+            return text.rpartition("since ")[2]
+        self.assertEqual(since(row, {**row, "at": conveyor.iso(self.t)}), at[:10])
+        self.assertEqual(since(row, {**row, "at": "soon", "ts": old}), conveyor.iso(old)[:10])
+        for ts in (None, "x", True, float("nan"), float("inf"), -1, self.t + 86400):
+            with self.subTest(ts=ts):
+                self.assertEqual(since({**row, "at": None, "ts": ts}), "an unknown date")
+
+    def test_a_long_attention_list_keeps_the_waiting_line(self):
+        lanes = {"A": {"cleanup": {"step": "worktree", "retry_ts": self.t, "at": conveyor.iso(self.t)}}}
+        quiet = [(f"q{i}", "x", self.t) for i in range(conveyor.ATTENTION_CAP + 1)]
+        self.c.quiet = {i[0] for i in quiet} | {conveyor.WAITING_ID}
+        with mock.patch.object(self.c, "attention", return_value=[*quiet, self.c.waiting_worktrees(lanes)]):
+            self.c.pass_once()
+        self.assertEqual(self.status()["attention"][0]["id"], conveyor.WAITING_ID)
+        self.assertEqual(len(self.status()["attention"]), conveyor.ATTENTION_CAP)
+
     def test_neg_r21_no_record_conveyor_cleans(self):
         with mock.patch.dict(n6_cede.WIRED, {"R21": self.fail}):
             self.assertEqual(self.clean_up(), 1)
