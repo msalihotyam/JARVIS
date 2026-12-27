@@ -47,10 +47,10 @@ class BoundTests(unittest.TestCase):
                 return name
         self.fail("no free drive letter")
 
-    def answer_of(self, code):
+    def answer_of(self, code, **changed):
         """What read() makes of a real child that runs this code in place of the PDF reader."""
         def spawn(argv, cwd, **limits):
-            return cmd_run.spawn_owned([sys.executable, "-B", "-c", code], cwd, **limits)
+            return cmd_run.spawn_owned([sys.executable, "-B", "-c", code], cwd, **{**limits, **changed})
         with mock.patch.object(attached_pdf, "cmd_run", mock.Mock(spawn_owned=spawn)):
             return attached_pdf.read(str(self.path), self.sha)
 
@@ -97,9 +97,16 @@ class BoundTests(unittest.TestCase):
             self.assertFalse(attached_pdf._limited(mock.Mock(job=0)))
         kernel.QueryInformationJobObject.assert_not_called()
 
+    def test_answer_of_a_child_without_its_limit_is_refused(self):
+        code = "print('[null, 1, [\"x\"], [], []]')"
+        self.assertEqual(self.answer_of(code), pdf_read.PdfText(1, ("x",), (), ()))
+        for memory in (None, attached_pdf.MEMORY // 2):
+            with self.subTest(memory=memory):
+                self.assertEqual(self.answer_of(code, memory=memory), UNREADABLE)
+
     def test_odd_memory_starts_nothing(self):
         with mock.patch.object(cmd_run, "_spawn_owned") as inner:
-            for odd in (0, -1, True, 1.5, "1", b"1", [], float("nan")):
+            for odd in (0, -1, True, 1.5, "1", b"1", [], float("nan"), 1 << 63):
                 with self.subTest(odd=odd):
                     self.assertEqual(cmd_run.spawn_owned(["x"], "C:\\x", memory=odd), "bad_memory")
         inner.assert_not_called()

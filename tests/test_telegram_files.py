@@ -136,16 +136,19 @@ class TelegramFileTests(unittest.TestCase):
 
     def test_neg_known_ending_after_a_space_still_counts(self):
         for name in ("x. exe", "x.  EXE", "x.\u00a0exe", "x. pptm", "x. js.", "x. png", "x. mp3:y. scr", "Dr. Ali.exe",
-                     "Dr. Ali: x. lnk", "Dr. Ali.final"):
+                     "Dr. Ali: x. lnk", "Dr. Ali.final", "x. msc", "Rapor v2. chm", "a. settingcontent-ms", "x. exe_",
+                     "x. _EXE", "x. msc_", "Dr. Ali: x. MSC", "x. hlp", "x. appref-ms"):
             with self.subTest(name=ascii(name)):
                 self.assertEqual(self.plan(PDF, file_name=name), tf.Refusal.MIME_NAME_MISMATCH)
 
     def test_dr_ali_is_not_an_ending(self):
-        for name in ("Dr. Ali", "rev. final", "Rapor rev. final", "Rapor 1. b\u00f6l\u00fcm", "Dr. Ali raporu", "Not: Dr. Ali"):
+        for name in ("Dr. Ali", "rev. final", "Rapor rev. final", "Rapor 1. b\u00f6l\u00fcm", "Dr. Ali raporu", "Not: Dr. Ali",
+                     "Dr. Ali_son_rapor", "Kitap. defter vb", "Rapor. 20 ms", "Dr. Ali MSc", "Dr. Ali_rapor_pdf"):
             with self.subTest(name=ascii(name)):
                 plan = self.plan(PDF, file_name=name)
                 self.assertIsInstance(plan, tf.DownloadPlan)
                 self.assertEqual((plan.kind, plan.extension), ("pdf", ".pdf"))
+                self.assertEqual(plan.name_hint, None if ":" in name else name)
 
     def test_neg_ending_at_a_colon_still_counts(self):
         for name in ("x.exe:y.pdf", "x.pptm:ads", "x.pdf:y.exe", "Rapor v1.2: son.exe", "x.pdf:y. exe", "C:x. pptm",

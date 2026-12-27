@@ -68,15 +68,23 @@ def _type_or_none(name: str, types: dict[str, str]) -> str:
         return ""
 
 
-# ".bin" or ".xml" as the real end of the name; a further ending behind it ("a.xml.png") makes it a part of the name.
-_MACRO_END = re.compile(r"\.(?:bin|xml)(?![\w. ()-]*\.\w+\Z)")
+_MAX_PART_NAME = 1024  # a longer name is no part of an Office file
+# ".bin" or ".xml" is the real end of the name unless the rest behind it is ordinary text with a further ending
+# ("a.xml.png"). Only the first one is judged, as its rest holds the others: one pass, however long the name is.
+_MACRO_END = re.compile(r"\.(?:bin|xml)")
+_FURTHER_END = re.compile(r"[\w. ()+,&'=@!~\[\]{}-]*\.(?!bin|xml)\w+")
+
+
+def _ends_as_macro(name: str) -> bool:
+    first = _MACRO_END.search(name)
+    return first is not None and not _FURTHER_END.fullmatch(name, first.end())
 
 
 def _macro_name(name: str, types: dict[str, str]) -> bool:
     """A known macro part name, unless it is a declared picture in a media folder."""
     if not any(mark in name for mark in _MACRO_NAMES):
         return False
-    return ("/media/" not in name or bool(_MACRO_END.search(name))
+    return ("/media/" not in name or _ends_as_macro(name)
             or not _type_or_none(name, types).startswith("image/"))
 
 
@@ -98,14 +106,18 @@ def _declared_kinds(archive: zipfile.ZipFile) -> list[str]:
         data = part.read(office_zip.MAX_MANIFEST + 1)
 
     types: dict[str, str] = {}
+    written = list(names)  # case folding can make a name longer
     for tag, row in office_zip._rows(data, "Types", [office_zip.MAX_ELEMENTS, office_zip.MAX_RELATIONSHIPS],
                                      prefixed=True):
-        key = ("." + row["Extension"] if tag == "Default" else row["PartName"]).casefold()
+        written.append("." + row["Extension"] if tag == "Default" else row["PartName"])
+        key = written[-1].casefold()
         if key in types or not row["ContentType"].strip():
             raise ValueError("types")
         types[key] = row["ContentType"].casefold()
     if any(mark in kind for kind in types.values() for mark in office_zip._MARKS["macro"]):
         raise ValueError("macro")
+    if any(len(name.removeprefix("/")) > _MAX_PART_NAME for name in written):
+        raise ValueError("name")
     if any(_macro_name(name.removeprefix("/"), types) for name in (*folded, *types)):
         raise ValueError("macro")
     return [kind for kind, part in _OFFICE_PARTS.items()

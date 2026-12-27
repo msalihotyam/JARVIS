@@ -359,6 +359,61 @@ class AttachmentIntakeTests(unittest.TestCase):
                     content = office("docx", name, types=types)
                     self.assertEqual(intake_attachment(self.root, "a.docx", content).kind, "docx")
 
+    def test_media_name_with_ordinary_punctuation_is_accepted(self):
+        for name in ("vbaProject.xml+copy.png", "vbaProject.xml[1].png", "vbaProject.bin, 2.png", "vbaData.xml~1.png",
+                     "macrosheet.xml @ofis {v2}!.png", "vbaProject.bin_a=b's.png"):
+            name = "word/media/" + name
+            for types in (manifest([MAIN["docx"]], [("png", "image/png")]),
+                          manifest([MAIN["docx"], (name, "image/png")])):
+                with self.subTest(name=name, types=types[-90:]):
+                    content = office("docx", name, types=types)
+                    self.assertEqual(intake_attachment(self.root, "a.docx", content).kind, "docx")
+
+    def test_neg_punctuation_does_not_hide_the_real_ending(self):
+        for name in ("vbaProject.xml+copy", "vbaProject.xml[1]", "vbaProject.png+a.bin", "vbaProject.xml.png.xml",
+                     "vbaProject.xml[1].xmlx", "vbaProject.bin#a.png", "vbaProject.bin?a.png", "vbaProject.bin;a.png",
+                     "vbaProject.bin+a.png/b", "vbaProject.bin+a.png."):
+            with self.subTest(name=name):
+                name = "word/media/" + name
+                types = manifest([MAIN["docx"], (name, "image/png")])
+                self.assert_refused("invalid_content", "a.docx", office("docx", name, types=types))
+
+    def test_neg_long_part_name_refused(self):
+        """Such a name (a small file, as it repeats) held the process for a time that grew with the square of its length."""
+        start, end = "word/media/vbaProject", ".png"
+        for name in (start + ".xml" * 25_000 + end, start + ".xml" + "a" * 100_000 + end, "word/media/" + "a" * 100_000 + end):
+            with self.subTest(name=name[:30], place="manifest"):
+                types = manifest([MAIN["docx"], (name, "image/png")])
+                self.assert_refused("invalid_content", "a.docx", office("docx", types=types))
+        with self.subTest(place="member"):
+            name = start + ".xml" * 15_000 + end
+            self.assert_refused("invalid_content", "a.docx", office("docx", name, types=manifest(
+                [MAIN["docx"]], [("png", "image/png")])))
+
+    def test_part_name_of_the_largest_length_is_still_read(self):
+        name = ("word/media/vbaProject" + ".xml" * 300)[:1020] + ".png"
+        for name, kind in ((name, "docx"), (name[:-4] + "a.png", None)):
+            types = manifest([MAIN["docx"]], [("png", "image/png")])
+            with self.subTest(length=len(name)):
+                content = office("docx", name, types=types)
+                if kind:
+                    self.assertEqual((len(name), intake_attachment(self.root, "a.docx", content).kind), (1024, kind))
+                    (self.root / f"{sha256(content).hexdigest()}.docx").unlink()
+                else:
+                    self.assert_refused("invalid_content", "a.docx", content)
+
+    def test_part_name_length_is_counted_as_written(self):
+        """Neither the "/" of a manifest row nor the longer case folded form of a letter counts."""
+        longest = "word/media/" + "a" * 1009 + ".png"
+        folds = "word/media/" + "\u0130" * 600 + ".png"
+        self.assertEqual((len(longest), len(folds.casefold()) > 1024), (1024, True))
+        for name in (longest, folds):
+            for types in (manifest([MAIN["docx"]], [("png", "image/png")]),
+                          manifest([MAIN["docx"], (name, "image/png")])):
+                with self.subTest(name=ascii(name[:14]), types=len(types)):
+                    content = office("docx", name, types=types)
+                    self.assertEqual(intake_attachment(self.root, "a.docx", content).kind, "docx")
+
     def test_untyped_stray_part_accepted(self):
         types = manifest([MAIN["docx"]], [("rels", RELS)])
         content = office("docx", "ppt/presentation.xml", types=types)

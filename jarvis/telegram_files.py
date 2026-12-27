@@ -44,6 +44,9 @@ _RISKY_ENDINGS = frozenset(  # runs, or opens something that runs: never prose, 
     "exe com scr pif bat cmd ps1 psm1 vbs vbe js jse wsf wsh hta msi msp msix appx lnk url reg dll cpl jar py pyw sh"
     " apk iso img vhd vhdx docm dotm xlsm xltm xlam xlsb pptm potm ppsm ppam html htm svg zip rar 7z cab".split()
 )
+_RISKY_ALONE = frozenset(  # these run too, but may be a word of a title ("Dr. Ali MSc"): only as the whole ending
+    "msc chm settingcontent-ms appref-ms hlp inf scf sct ws wsc xll jnlp rdp".split()
+)
 _RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"{device}{digit}" for device in ("COM", "LPT") for digit in range(10)}
@@ -168,8 +171,9 @@ def _endings(value: object) -> list[str]:
 
 
 def _prose(ending: str) -> bool:
-    return ending.startswith(" ") and not any(
-        word in _EXTENSION_KIND or word in _RISKY_ENDINGS for word in re.findall(r"\w+", ending))
+    words = [word.strip("_") for word in re.findall(r"\w+", ending)]
+    return ending.startswith(" ") and ending.strip(" _") not in _RISKY_ALONE and not any(
+        word in _EXTENSION_KIND or word in _RISKY_ENDINGS for word in words)
 
 
 def _shown(text: str) -> str:
