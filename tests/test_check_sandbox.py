@@ -440,8 +440,10 @@ while not u.OpenClipboard(None):  # another program may hold it for a moment
     if time.monotonic() > end:
         sys.exit("the clipboard stays busy")
     time.sleep(0.05)
+u.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+own = u.RegisterClipboardFormatW(sys.argv[1])
 ctypes.set_last_error(0)
-got = [bool(u.GetClipboardData(0x0211)), ctypes.get_last_error()]
+got = [own >= 0xC000, bool(u.GetClipboardData(own)), ctypes.get_last_error()]
 u.CloseClipboard()
 print(json.dumps(got))
 """
@@ -496,14 +498,15 @@ class OtherProgramsTest(_Case):
         self.assertTrue(arrived())
 
     def test_neg_the_clipboard_gives_nothing(self):
-        # The child asks for a private format number that nobody fills, so neither run
-        # reads, empties or changes the clipboard of the user. Only the error differs:
-        # 5 "access denied" comes before the look for the content, 1168 "not found" after.
-        self.assertEqual(self.answer(_CLIPBOARD), [False, 5])
-        self.assertEqual(self.control(_CLIPBOARD), [False, 1168])
+        # The child asks for a format with a new name, so no program can have filled it and
+        # neither run reads, empties or changes the clipboard of the user. Only the error
+        # differs: 5 "access denied" comes before the look for the content, 1168 after.
+        name = "fence test " + os.urandom(8).hex()
+        self.assertEqual(self.answer(_CLIPBOARD, name), [True, False, 5])
+        self.assertEqual(self.control(_CLIPBOARD, name), [True, False, 1168])
         for limits in (0, 0xFF & ~0x2):  # the read limit alone is what refuses
             with mock.patch.object(fence, "_JOB_UI_ALL", limits):
-                self.assertEqual(self.answer(_CLIPBOARD), [False, 1168], limits)
+                self.assertEqual(self.answer(_CLIPBOARD, name), [True, False, 1168], limits)
 
 
 def _gives(value):
@@ -521,6 +524,7 @@ _FAILURES = (
     ("_adv", "ConvertStringSecurityDescriptorToSecurityDescriptorW", 0, "build rights"),
     ("_adv", "ConvertSecurityDescriptorToStringSecurityDescriptorW", 0, "read rights"),
     ("_adv", "GetSecurityInfo", 5, "read the rights of an object"),
+    ("_k32", "GetFinalPathNameByHandleW", 0, "read the path of an open file"),
     ("_u32", "CreateDesktopW", None, "make the desktop"),
     ("_u32", "GetUserObjectInformationW", 0, "read the name of a desktop"),
     ("_k32", "DuplicateHandle", 0, "hand the desktop on"),
@@ -777,6 +781,122 @@ class CopyTest(_Case):
         # The runtime may hold them: some installers share files that way.
         self.assertTrue((self.copied(hard_links=True) / "twin").exists())
 
+    def linked(self, name, target, **kwargs):
+        """The program folder by its real path, with a symbolic link in it."""
+        try:
+            os.symlink(target, self.program / name, **kwargs)
+        except OSError as exc:
+            self.skipTest(f"this account may not make symbolic links: {exc}")
+        self.program = Path(os.path.realpath(self.program))
+
+    def test_a_link_of_the_runtime_to_a_file_of_its_tree_becomes_that_file(self):
+        (self.program / "sub").mkdir()
+        (self.program / "python.exe").write_bytes(b"x" * 1000)
+        self.linked("python3.exe", self.program / "python.exe")
+        self.linked("near.exe", "python.exe")
+        self.linked("sub/up.exe", "..\\python.exe")
+        exact = 4 * 1000 + 5 * fence._ENTRY_COST
+        target = self.copied(cap=exact, hard_links=True)
+        for name in ("python.exe", "python3.exe", "near.exe", "sub/up.exe"):
+            with self.subTest(name):
+                self.assertFalse((target / name).is_symlink())
+                self.assertEqual((target / name).read_bytes(), b"x" * 1000)
+        self.refused("copy_too_big", self.copied, cap=exact - 1, hard_links=True)
+        self.refused("copy_link", self.copied)  # the program stays strict
+
+    def test_neg_another_link_of_the_runtime_is_refused(self):
+        (self.program / "plain").write_bytes(b"x")
+        (self.program / "folder").mkdir()
+        self.linked("good", "plain")
+        self.copied(hard_links=True)
+        beside = self.top / "program-2"  # the same start of the name is not inside
+        beside.mkdir()
+        (beside / "plain").write_bytes(b"x")
+        for name, target, folder in (("outside", self.secret, False),
+                                     ("up", "..\\outside\\secret.txt", False),
+                                     ("beside", beside / "plain", False),
+                                     ("folder link", "folder", True),
+                                     ("file link to a folder", "folder", False),
+                                     ("chain", "good", False), ("nothing", "missing", False),
+                                     ("itself", "itself", False), ("stream", "plain:x", False)):
+            with self.subTest(name):
+                self.linked(name, target, target_is_directory=folder)
+                try:
+                    self.assertEqual(self.refused("copy_link", self.copied, hard_links=True), name)
+                finally:
+                    (os.rmdir if folder else os.unlink)(self.program / name)
+        self.assertEqual(self.secret.read_text(encoding="ascii"), "secret")
+
+    def test_neg_a_link_to_a_share_or_device_is_refused_without_an_open(self):
+        for text in ("\\\\server\\share\\x", "\\\\?\\UNC\\server\\share\\x",
+                     "\\\\.\\pipe\\x", "\\\\?\\Volume{0}\\x", ValueError("no link"),
+                     PermissionError("read")):
+            with self.subTest(text), \
+                    mock.patch.object(fence.os, "readlink", side_effect=[text]), \
+                    mock.patch.object(fence._k32, "CreateFileW") as opened:
+                self.assertEqual(self.refused("copy_link", fence._linked_file, self.program, "x"),
+                                 "x")
+                opened.assert_not_called()
+
+    def test_neg_a_link_to_what_is_no_plain_file_is_refused_and_closed(self):
+        (self.program / "plain").write_bytes(b"x")
+        self.linked("link", "plain")
+        opened = []
+
+        def recorded(*args):
+            opened.append(open(*args))
+            return opened[-1]
+
+        pipe = os.stat_result([0o010600, *[0] * 9], {"st_file_attributes": 0, "st_reparse_tag": 0})
+        with mock.patch.object(fence, "open", recorded, create=True):
+            fence._linked_file(self.program, "link").close()
+            with mock.patch.object(fence.os, "fstat", _gives(pipe)), \
+                    self.assertRaises(fence.FenceRefused) as caught:
+                fence._linked_file(self.program, "link")
+            self.assertEqual(caught.exception.code, "copy_link")
+            self.assertEqual([reader.closed for reader in opened], [True, True])
+
+    def test_neg_a_final_path_that_is_not_whole_is_refused(self):
+        def told(path, size):
+            def answer(_handle, text, _length, _flags):
+                text.value = path
+                return size
+            with mock.patch.object(fence._k32, "GetFinalPathNameByHandleW", answer):
+                return fence._final_path(None)
+
+        self.assertEqual(told("\\\\?\\C:\\x", 8), Path("C:\\x"))
+        for path, size in (("\\\\?\\C:\\x", 0), ("\\\\?\\C:\\x", 1 << 15),
+                           ("\\\\?\\UNC\\server\\x", 16)):
+            with self.subTest(path=path, size=size):
+                self.refused("sandbox_missing", told, path, size)
+
+    def test_neg_a_file_is_copied_in_pieces(self):
+        content = os.urandom(300_000)
+        (self.program / "big").write_bytes(content)
+        sizes = []
+
+        class Asked:
+            def __init__(self, reader):
+                self.reader = reader
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.reader.close()
+
+            def read(self, size=-1):
+                sizes.append(size)
+                return self.reader.read(size)
+
+        def opened(path, mode):
+            return Asked(open(path, mode)) if mode == "rb" else open(path, mode)
+
+        with mock.patch.object(fence, "open", opened, create=True):
+            target = self.copied()
+        self.assertEqual((target / "big").read_bytes(), content)
+        self.assertTrue(all(0 < size <= 1 << 16 for size in sizes), sizes)
+
     def test_neg_the_size_is_capped(self):
         (self.program / "big").write_bytes(b"x" * 10_000)
         exact = 10_000 + fence._ENTRY_COST
@@ -832,9 +952,29 @@ class CopyTest(_Case):
                                      ("", "Scripts", False), ("", "NEWS.txt", False),
                                      ("Lib", "json", True), ("Lib", "Site-Packages", False),
                                      ("Lib", "test", False), ("Lib", "sitecustomize.py", False),
-                                     ("Lib", "usercustomize.py", False)):
+                                     ("Lib", "usercustomize.py", False),
+                                     ("", "lib", True), ("", "LIB", True),
+                                     ("", "dlls", True), ("", "DLLS", True),
+                                     ("Lib", "idlelib", False), ("Lib", "tkinter", False),
+                                     ("Lib", "turtledemo", False), ("Lib", "ensurepip", False),
+                                     ("Lib", "EnsurePip", False),
+                                     ("Lib", "__pycache__", False)):
             with self.subTest(folder=folder, name=name):
                 self.assertIs(keep(folder, name), wanted)
+
+    def test_a_runtime_with_folder_names_in_lower_case_is_copied(self):
+        runtime = self.top / "lower"
+        shutil.copytree(_tiny, runtime)
+        for name in ("Lib", "DLLs"):
+            if (runtime / name).exists():
+                (runtime / name).rename(runtime / name.lower())
+        (runtime / "dlls").mkdir(exist_ok=True)
+        (runtime / "dlls" / "one.pyd").write_bytes(b"x")
+        target = self.top / "copied"
+        target.mkdir()
+        fence._copy_runtime(runtime, target, 1 << 28)
+        self.assertTrue((target / "Lib" / "os.py").is_file())
+        self.assertTrue((target / "DLLs" / "one.pyd").is_file())
 
     def test_a_deep_folder_is_copied_and_removed(self):
         deep = self.program
@@ -880,6 +1020,13 @@ class ResultTest(_Case):
         with mock.patch.object(fence, "_drain", lambda *_: let_go.wait(_PATIENCE)), \
                 mock.patch.object(fence.threading, "Thread", Impatient):
             self.assertTrue(self.go("").truncated)
+
+    def test_neg_a_read_that_fails_counts_as_cut(self):
+        for parts, cut in (([b"abc", OSError("lost")], True), ([b"abc", b""], False)):
+            with self.subTest(cut=cut):
+                stream, sink, over = mock.Mock(**{"read.side_effect": parts}), bytearray(), [False]
+                fence._drain(stream, 10, sink, over)
+                self.assertEqual((bytes(sink), over), (b"abc", [cut]))
 
     def test_the_exit_code_comes_back(self):
         result = self.go("sys.exit(7)")
@@ -1036,6 +1183,154 @@ class EndTest(_Case):
         with mock.patch.object(fence, "_job_processes", side_effect=[2, 1, 0]) as asked:
             fence._end_tree(fence._make_job(), None)
         self.assertEqual(asked.call_count, 3)
+
+    def test_neg_an_end_that_is_not_seen_is_told(self):
+        with mock.patch.object(fence, "_job_processes", return_value=1) as asked, \
+                mock.patch.object(fence.time, "sleep", _gives(None)):
+            said = fence._end_tree(fence._make_job(), None)
+        self.assertEqual(said, "the job still holds a process after the wait for its end")
+        self.assertEqual(asked.call_count, 1500)
+        with mock.patch.object(fence, "_job_processes", return_value=0):
+            self.assertEqual(fence._end_tree(fence._make_job(), None), "")
+
+    def broken(self, last):
+        """A run whose program ends well; then the job answers with ``last()``."""
+        count, nap, drain, streams = fence._job_processes, time.sleep, fence._drain, []
+
+        def answer(job):
+            while count(job):
+                nap(0.01)
+            return last()
+
+        def drained(stream, *args):
+            streams.append(stream)
+            drain(stream, *args)
+
+        with mock.patch.object(fence, "_job_processes", answer), \
+                mock.patch.object(fence, "_drain", drained), \
+                mock.patch.object(fence.time, "sleep", lambda s: None if s == 0.02 else nap(s)), \
+                self.assertRaises(fence.FenceBroken) as caught:
+            self.go("print('done', flush=True); sys.exit(7)")
+        result = caught.exception.result
+        self.assertNotIsInstance(caught.exception, fence.FenceRefused)  # that says: did not run
+        self.assertEqual((result.stdout.split(), result.exit_code, result.timed_out,
+                          result.cleaned), (["done"], 7, False, True))
+        self.assertEqual([stream.closed for stream in streams], [True, True])
+        self.assertEqual(self.left(), [])
+        return caught.exception.detail
+
+    def test_neg_a_run_whose_end_is_not_seen_keeps_its_result(self):
+        self.assertIn("still holds a process", self.broken(_gives(1)))
+
+    def test_neg_a_run_whose_end_cannot_be_read_keeps_its_result(self):
+        refusal = fence.FenceRefused("sandbox_missing", "read the job")
+        self.assertEqual(self.broken(mock.Mock(side_effect=refusal)), "read the job")
+
+    def test_neg_a_refusal_before_the_start_stays_the_answer(self):
+        with mock.patch.object(fence, "_verify_process", side_effect=fence.FenceRefused(
+                "sandbox_missing", "a part")), \
+                mock.patch.object(fence, "_job_processes", side_effect=fence.FenceRefused(
+                    "sandbox_missing", "read the job")):
+            self.assertEqual(self.refused("sandbox_missing", self.go, ""), "a part")
+        self.assertEqual(self.left(), [])
+
+    def cut_short(self, error, thread=threading.Thread, end=fence._end_tree):
+        """A call that ends with ``error``: its message, and whether each stream is closed."""
+        streams = []
+
+        def made(**kwargs):
+            streams.append(kwargs["args"][0])
+            return thread(**kwargs)
+
+        with mock.patch.object(fence.threading, "Thread", made), \
+                mock.patch.object(fence, "_end_tree", end), self.assertRaises(error) as caught:
+            self.go("")
+        self.assertEqual(self.left(), [])
+        return str(caught.exception), [stream.closed for stream in streams]
+
+    def test_neg_a_reader_that_never_starts_stops_no_clean_up(self):
+        class Refused(threading.Thread):
+            def start(self):
+                raise RuntimeError("no more threads")
+
+        self.assertEqual(self.cut_short(RuntimeError, Refused), ("no more threads", [True]))
+
+    def test_neg_the_readers_are_closed_whatever_the_end_says(self):
+        end = fence._end_tree
+
+        def broken(*args):
+            end(*args)
+            raise ArithmeticError("the end")
+
+        self.assertEqual(self.cut_short(ArithmeticError, end=broken),
+                         ("the end", [True, True]))
+
+    def test_neg_an_end_just_past_the_limit_counts_as_past_it(self):
+        wait, late = fence._k32.WaitForSingleObject, []
+
+        def waited(handle, milliseconds):
+            state = wait(handle, milliseconds)
+            if state == 0 and milliseconds == 50:  # the program ended within this wait
+                late.append(1)
+            return state
+
+        for passed, expected in ((_PATIENCE, (True, None, True)),
+                                 (_PATIENCE - 1, (False, 0, True))):
+            late.clear()
+            with self.subTest(passed=passed), \
+                    mock.patch.object(fence._k32, "WaitForSingleObject", waited):
+                result = self.go("", clock=lambda passed=passed: passed if late else 0.0)
+                self.assertEqual((result.timed_out, result.exit_code, result.cleaned), expected)
+                self.assertEqual(result.duration_s, passed)
+
+    def short(self, path):
+        """The same folder by its short names, as the TEMP of some accounts is given."""
+        name = ctypes.create_unicode_buffer(600)
+        ctypes.WinDLL("kernel32").GetShortPathNameW(str(path), name, 600)
+        real = Path(os.path.realpath(path))
+        if name.value.casefold() in ("", str(real).casefold()):
+            self.skipTest("this drive has no short names")
+        return Path(name.value), real
+
+    def test_neg_a_new_folder_is_known_by_its_final_path(self):
+        short, real = self.short(self.root)
+        user = fence._user_sid()
+        made = fence._make_folder(short / "made", f"D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)")
+        self.assertEqual(str(made), str(real / "made"))
+
+    def test_neg_the_program_starts_by_the_final_path(self):
+        short, real = self.short(self.root)
+        (self.program / "main.py").write_text(
+            "import json, os, sys\n"
+            "print(json.dumps([sys.executable, os.getcwd(), os.environ['TEMP']]))",
+            encoding="ascii")
+        # Even if the check of the work root let the short form through.
+        with mock.patch.object(fence, "_work_root", lambda value, _sources: Path(value)):
+            result = fence.run(["python", "main.py"], self.program, _small,
+                               fence.Limits(short, timeout_s=_PATIENCE))
+        self.assertEqual((result.exit_code, result.stderr), (0, ""), result)
+        for path in (result.argv[0], *json.loads(result.stdout)):
+            self.assertTrue(path.startswith(f"{real}\\jarvis-fence-"), path)
+        self.assertEqual(self.left(), [])
+
+    def test_neg_a_mark_that_stays_is_told_and_removed_by_the_next_call(self):
+        with mock.patch.object(fence._k32, "SetFileInformationByHandle", _gives(0)):
+            result = self.go("")
+        self.assertEqual((result.exit_code, result.cleaned), (0, False))
+        self.assertEqual(len(self.left()), 1)
+        self.assertRegex(self.left()[0], r"^jarvis-fence-[0-9a-f]{32}\.mark$")
+        self.assertEqual(self.answer("print(1)"), 1)
+
+    def test_neg_rights_that_cannot_be_taken_back_are_told(self):
+        tree = self.top / "tree"
+        tree.mkdir()
+        (tree / "fixed").touch()
+        (tree / "fixed").chmod(0o444)
+        with mock.patch.object(fence, "_take_back", side_effect=fence.FenceRefused(
+                "sandbox_missing", "build rights")) as asked, \
+                mock.patch.object(fence.time, "sleep", _gives(None)):
+            self.assertFalse(fence._remove_tree(tree))
+        self.assertEqual(asked.call_count, 40)
 
     def test_neg_what_the_program_locks_is_removed_too(self):
         tree = self.top / "tree"
