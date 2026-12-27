@@ -41,6 +41,7 @@ class _Kept:
         self._runner = runner
         self._handles: list[Any] = []
         self.unreadable = False
+        self.muted = False  # True: the text is of no use any more, only the clean-up of its reader is.
 
     def start(self, argv: list[str], cwd: str, env: dict[str, str], stdin: str,
               verify_cwd: Callable[[], None]) -> Any:
@@ -49,7 +50,9 @@ class _Kept:
         return handle
 
     def poll(self, handle: Any) -> int | None:
-        return self._runner.poll(handle)
+        """The exit code; an end that is no plain int (False and 0.0 equal 0 too) is a failure."""
+        code = self._runner.poll(handle)
+        return code if code is None or type(code) is int else -1
 
     def kill(self, handle: Any) -> None:
         self._runner.kill(handle)
@@ -57,10 +60,11 @@ class _Kept:
     def output(self, handle: Any) -> str:
         """An error becomes a mark and no text: the inner worker drops its run folder only after this."""
         try:
-            return self._runner.output(handle)
+            text = self._runner.output(handle)
         except Exception:
             self.unreadable = True
             return ""
+        return "" if self.muted else text
 
     def ended(self) -> bool:
         """True only when every program started here is read back with an exit code; nothing is killed."""
@@ -93,6 +97,7 @@ class _Live:
     deadline: float
     renewed: float
     outcome: WorkerResult | str | None = None  # A str is the code of a refusal.
+    collecting: bool = False  # One collect() at a time works on the run; a second one is told so.
     committing: bool = False  # Never taken back: from here on the edits may be in the stage's history.
 
 
@@ -187,7 +192,10 @@ class LiveClaudeWriter(Worker):
         self._sleep = sleep
         self._verified: tuple[Stage, str] | None = None
         self._runs: dict[str, _Live] = {}
-        # Between stop() and the start of a commit. Reentrant: a signal handler may stop in the same thread.
+        self._starting: list[str] = []  # The folders of starts that hold a slot and have no run yet.
+        self._count = 0
+        self._made: dict[str, str] = {}  # Folder of a stage -> the commit this writer made there last.
+        # Guards all of the above, and stop() against the start of a commit. Reentrant: a signal handler may stop in the same thread.
         self._lock = threading.RLock()
 
     def verify_cwd(self, stage: Stage) -> None:
@@ -202,16 +210,34 @@ class LiveClaudeWriter(Worker):
         self._verified = stage, os.path.normcase(stage_directory(stage.path))
 
     def start(self, task: str) -> str:
-        verified, self._verified = self._verified, None
-        if verified is None:
-            raise WorkerRefused("stage_not_verified")
-        stage, folder = verified
-        # Counted here: each start has a new inner worker, whose own count begins at zero.
-        if len(self._runs) >= self._profile.budget_sessions:
-            raise WorkerRefused("budget_sessions_exhausted")
-        # The commit takes the whole stage, so it would take the half-done edits of a second program too.
-        if any(run.folder == folder and (run.outcome is None or not run.kept.ended()) for run in self._runs.values()):
-            raise WorkerRefused("stage_busy")
+        # The slot is taken under one lock, before the launch: two starts at once never share the last one.
+        with self._lock:
+            verified, self._verified = self._verified, None
+            if verified is None:
+                raise WorkerRefused("stage_not_verified")
+            stage, folder = verified
+            # Counted here: each start has a new inner worker, whose own count begins at zero.
+            if len(self._runs) + len(self._starting) >= self._profile.budget_sessions:
+                raise WorkerRefused("budget_sessions_exhausted")
+            # The commit takes the whole stage, so it would take the half-done edits of a second program too.
+            if folder in self._starting or any(
+                    run.folder == folder and (run.outcome is None or not run.kept.ended())
+                    for run in self._runs.values()):
+                raise WorkerRefused("stage_busy")
+            self._starting.append(folder)
+            self._count += 1
+            run_id = f"live-writer-{self._count}"
+        run = None
+        try:
+            run = self._launch(stage, folder, task)
+        finally:  # The slot becomes the run, or is free again when nothing was started.
+            with self._lock:
+                self._starting.remove(folder)
+                if run is not None:
+                    self._runs[run_id] = run
+        return run_id
+
+    def _launch(self, stage: Stage, folder: str, task: str) -> _Live:
         word = self._blocked()
         if word is not None:
             raise WorkerRefused(word)
@@ -225,9 +251,7 @@ class LiveClaudeWriter(Worker):
             raise
         except Exception as exc:
             raise WorkerRefused("program_start_failed") from exc
-        run_id = f"live-writer-{len(self._runs) + 1}"
-        self._runs[run_id] = _Live(worker, inner_id, kept, stage, folder, now, now + self._time_limit_s, now)
-        return run_id
+        return _Live(worker, inner_id, kept, stage, folder, now, now + self._time_limit_s, now)
 
     def status(self, run_id: str) -> str:
         return self._state(self._run(run_id))
@@ -246,9 +270,16 @@ class LiveClaudeWriter(Worker):
         self._end(run)
 
     def collect(self, run_id: str) -> WorkerResult:
-        """Wait for the end of the program and commit its edits; a second call repeats the first answer."""
+        """Wait for the end of the program and commit its edits; a second call repeats the first answer.
+
+        A call while another one is still at it is refused as ``running`` and changes nothing."""
         run = self._run(run_id)
-        if run.outcome is None:
+        with self._lock:
+            mine = run.outcome is None
+            if mine and run.collecting:
+                raise WorkerRefused("running")
+            run.collecting = run.collecting or mine
+        if mine:
             try:
                 outcome = self._finish(run)
             except WorkerRefused as exc:
@@ -318,7 +349,13 @@ class LiveClaudeWriter(Worker):
             run.worker.stop(run.inner_id)
         if not run.kept.end():
             raise WorkerRefused("program_still_running")
-        with contextlib.suppress(Exception):  # Its output does not matter any more.
+        self._drop(run)
+
+    @staticmethod
+    def _drop(run: _Live) -> None:
+        """Have the inner worker remove its run folder. It parses first, so it gets no text that could raise."""
+        run.kept.muted = True
+        with contextlib.suppress(Exception):
             run.worker.collect(run.inner_id)
 
     def _wait(self, run: _Live) -> str | None:
@@ -355,6 +392,7 @@ class LiveClaudeWriter(Worker):
         try:
             result = run.worker.collect(run.inner_id)
         except Exception as exc:
+            self._drop(run)
             raise WorkerRefused("output_unreadable") from exc
         if run.kept.unreadable:
             raise WorkerRefused("output_unreadable")
@@ -369,10 +407,29 @@ class LiveClaudeWriter(Worker):
             run.committing = True
             if run.outcome is not None:
                 raise WorkerRefused("stopped")
-        done = commit_stage(self._manager, run.stage, run.worker, run.inner_id)
+        done = commit_stage(self._manager, replace(run.stage, base=self._onto(run)), run.worker, run.inner_id)
         if not isinstance(done, Committed):
             raise WorkerRefused(f"commit_refused_{done.reason}")
+        if done.changed:
+            self._made[run.folder] = done.commit
         return replace(result, evidence=(*result.evidence, *self._evidence(run.stage, done)))
+
+    def _onto(self, run: _Live) -> str:
+        """The commit to build on: the base, or for a revision the commit this writer made here before.
+
+        The latter only while it is the judged commit of the slice, pinned by the scope check in the run's own
+        repo, out of the worker's reach. With the base instead, a stage that has moved on is refused."""
+        made = self._made.get(run.folder)
+        if made is None:
+            return run.stage.base
+        root = self._manager.root
+        _, run_name, slice_name = run.stage.branch.split("/")
+        try:
+            judged = stage_git.run(root.parent / (root.name + "-repos") / run_name, "rev-parse", "--verify",
+                                   "--end-of-options", f"refs/jarvis/judged/{run_name}/{slice_name}^{{commit}}")
+        except (RuntimeError, OSError, ValueError):
+            return run.stage.base
+        return made if judged.decode("ascii", "replace").strip() == made else run.stage.base
 
     @staticmethod
     def _evidence(stage: Stage, done: Committed) -> tuple[str, ...]:

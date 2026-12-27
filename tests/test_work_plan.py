@@ -214,8 +214,9 @@ LIVE_CHAIN = tuple(f"jarvis/{name}.py" for name in """
     attn_events attn_focus attn_ledger attn_plan attn_run attn_service attn_tg attn_tiers
     card_flow card_grant card_grant_store card_job cmd_guard cmd_run dora_shot dora_window
     job_sources run_spec shell_card work_brief_store work_card work_ci_watch work_fuse
-    work_inbox work_intake work_live_finish work_live_review work_live_writer work_preview
-    work_proc work_provider work_queue work_usage face/card_view start_dialog accept_store
+    work_inbox work_intake work_live_finish work_live_ports work_live_review work_live_writer
+    work_preview work_proc work_provider work_queue work_usage face/card_view start_dialog
+    accept_store
     """.split())
 
 

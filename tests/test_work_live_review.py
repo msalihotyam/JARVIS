@@ -1,5 +1,6 @@
 """AC2LIVEREVPORT1: the review port holds checks, regression and counters for review_slice."""
 
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -7,6 +8,7 @@ from unittest import mock
 from jarvis.work_checks import CheckResult
 from jarvis.work_live_review import LiveReview
 from jarvis.work_regress import RegressionVerdict
+from jarvis.work_review import ReviewRefused
 from jarvis.write_stage import Stage
 from tests import test_work_ports
 from tests.test_work_review import DIFF, GREEN, PASSED, FakeReviewer, _review
@@ -157,6 +159,161 @@ class RefusalTests(unittest.TestCase):
         judge(port)
         self.assertBlocked(port.review(STAGE, DIFF), "review_failed", "reviewer_error", sessions=1)
         self.assertEqual(port.sessions_used, 1)
+
+
+    def test_port_that_cannot_be_called_is_refused(self):
+        port = live(FakeReviewer(_review("PASS")))
+        for wrap in (port.wrap_checks, port.wrap_regress):
+            for bad in (None, 5, "run", (GREEN,)):
+                with self.assertRaises(ReviewRefused) as caught:
+                    wrap(bad)
+                self.assertEqual(caught.exception.code, "port_invalid")
+
+    def test_verdict_on_the_older_results_after_a_failed_check_run_is_not_held(self):
+        port = live(FakeReviewer(_review("PASS")))
+        got, _ = judge(port)
+        with self.assertRaises(OSError):
+            port.wrap_checks(mock.Mock(side_effect=OSError))(STAGE)
+        port.wrap_regress(lambda r: PASSED)(got)
+        self.assertBlocked(port.review(STAGE, DIFF), "checks_failed", "no_checks")
+
+    def test_after_a_review_one_new_half_is_not_enough(self):
+        for half in ("checks", "regress"):
+            port = live(FakeReviewer(_review("PASS")))
+            judge(port)
+            self.assertEqual(port.review(STAGE, DIFF).outcome, "accepted")
+            if half == "checks":
+                port.wrap_checks(lambda s: (GREEN,))(STAGE)
+            else:
+                port.wrap_regress(lambda r: PASSED)((GREEN,))
+            self.assertBlocked(port.review(STAGE, DIFF), "checks_failed", "no_checks", sessions=1)
+
+
+class OverlapTests(unittest.TestCase):
+    """Runs that overlap: the inner one is started from within the port of the outer one, so no clock decides."""
+
+    assertBlocked = RefusalTests.assertBlocked
+
+    def setUp(self):
+        self.worker = FakeReviewer(_review("PASS"))
+        self.port = live(self.worker)
+
+    def test_older_check_run_that_ends_last_leaves_nothing(self):
+        def slow(stage):
+            judge(self.port, stage=OTHER)
+            return (GREEN,)
+
+        got = self.port.wrap_checks(slow)(STAGE)
+        self.port.wrap_regress(lambda r: PASSED)(got)
+        for stage in (OTHER, STAGE):
+            self.assertBlocked(self.port.review(stage, DIFF), "checks_failed", "no_checks")
+        self.assertEqual(self.worker.tasks, [])
+
+    def test_older_check_run_that_ends_first_leaves_nothing(self):
+        inside, over, got = threading.Event(), threading.Event(), []
+
+        def older(stage):
+            inside.set()
+            self.assertTrue(over.wait(60))
+            return (GREEN,)
+
+        thread = threading.Thread(target=lambda: got.append(self.port.wrap_checks(older)(STAGE)))
+
+        def newer(stage):
+            over.set()
+            thread.join(60)
+            return (GREEN,)
+
+        thread.start()
+        self.assertTrue(inside.wait(60))
+        results = self.port.wrap_checks(newer)(OTHER)
+        self.assertEqual(got, [(GREEN,)])
+        self.port.wrap_regress(lambda r: PASSED)(results)
+        self.assertBlocked(self.port.review(OTHER, DIFF), "checks_failed", "no_checks")
+
+    def test_check_run_during_a_regression_leaves_no_verdict(self):
+        def slow(results):
+            self.port.wrap_checks(lambda s: (GREEN,))(OTHER)
+            return PASSED
+
+        self.port.wrap_checks(lambda s: (GREEN,))(STAGE)
+        self.port.wrap_regress(slow)((GREEN,))
+        self.assertBlocked(self.port.review(OTHER, DIFF), "checks_failed", "no_checks")
+
+    def test_two_parallel_reviews_start_one_session_at_cap_one(self):
+        self.port = live(self.worker, session_cap=1)
+        judge(self.port)
+        second, start, waiting = [], self.worker.start, threading.Event()
+
+        class Gate:  # shows that the second review stands at the lock, without a sleep
+            def __init__(self):
+                self.lock = threading.Lock()
+
+            def __enter__(self):
+                if not self.lock.acquire(blocking=False):
+                    waiting.set()
+                    self.lock.acquire()
+
+            def __exit__(self, *_):
+                self.lock.release()
+
+        self.port._reviewing = Gate()
+
+        def slow(task):
+            if not threads[0].is_alive() and not second:
+                judge(self.port)
+                threads[0].start()
+                self.assertTrue(waiting.wait(60))
+            return start(task)
+
+        threads = [threading.Thread(target=lambda: second.append(self.port.review(STAGE, DIFF)))]
+        self.worker.start = slow
+        first = self.port.review(STAGE, DIFF)
+        threads[0].join(60)
+        self.assertEqual(first.outcome, "accepted")
+        self.assertBlocked(second[0], "blocked:budget", "session_budget", sessions=1)
+        self.assertEqual(len(self.worker.tasks), 1)
+
+
+class PrepareTests(unittest.TestCase):
+    """What is done for each review right before it, under its lock."""
+
+    def ask(self, prepare, stage=STAGE):
+        worker = FakeReviewer(_review("PASS"))
+        port = live(worker, prepare=prepare)
+        judge(port)
+        return port, port.review(stage, DIFF), len(worker.tasks)
+
+    def test_runs_once_with_the_stage_and_under_the_lock(self):
+        seen = []
+
+        def prepare(stage):
+            seen.append((stage, port._reviewing.locked()))
+            return 0, 2
+
+        port = live(FakeReviewer(_review("PASS")), prepare=prepare)
+        self.assertEqual(port.review(STAGE, DIFF).outcome, "checks_failed")
+        judge(port)
+        self.assertEqual(port.review(OTHER, DIFF).outcome, "checks_failed")
+        self.assertEqual(seen, [])
+        judge(port)
+        decision = port.review(STAGE, DIFF)
+        self.assertEqual((decision.outcome, decision.sessions_used), ("accepted", 3))
+        self.assertEqual(seen, [(STAGE, True)])
+
+    def test_its_counters_are_the_ones_of_the_review(self):
+        for counters, outcome in (((0, 10 ** 6), "blocked:budget"), ((6, 0), "slice_failed_after_cap"),
+                                  (None, "review_failed"), ((0,), "review_failed"), (("x", 0), "review_failed"),
+                                  ((0, None), "review_failed")):
+            with self.subTest(counters=counters):
+                _, decision, sessions = self.ask(lambda stage, given=counters: given)
+                self.assertEqual((decision.outcome, sessions), (outcome, 0))
+
+    def test_refusal_and_error_block_before_a_session(self):
+        for error, reason in ((ReviewRefused("not_aimed"), "not_aimed"), (OSError("x"), "reviewer_error")):
+            with self.subTest(reason=reason):
+                _, decision, sessions = self.ask(mock.Mock(side_effect=error))
+                self.assertEqual((decision.outcome, decision.reason, sessions), ("review_failed", reason, 0))
 
 
 class PassTests(unittest.TestCase):

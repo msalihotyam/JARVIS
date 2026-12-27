@@ -493,7 +493,8 @@ _SELF_FILES = ("jarvis/memory.py", "jarvis/contracts.py", "jarvis/memory_filter.
                "jarvis/work_brief_store.py", "jarvis/work_card.py",
                "jarvis/work_ci_watch.py", "jarvis/work_fuse.py", "jarvis/work_inbox.py",
                "jarvis/work_intake.py", "jarvis/work_live_finish.py",
-               "jarvis/work_live_review.py", "jarvis/work_live_writer.py",
+               "jarvis/work_live_ports.py", "jarvis/work_live_review.py",
+               "jarvis/work_live_writer.py",
                "jarvis/work_preview.py", "jarvis/work_proc.py",
                "jarvis/work_provider.py", "jarvis/work_queue.py",
                "jarvis/work_usage.py", "jarvis/face/card_view.py")

@@ -327,6 +327,66 @@ class LiveWriterCommitTests(_Case):
         self.refused("commit_refused_tip_moved", writer.collect, writer.start("revise"))
         self.assertEqual(self.tip(), tip)
 
+    def judge(self):
+        """What the driver's scope check does with the tip: import it and pin it as the judged commit."""
+        repo = self.manager.root.parent / (self.manager.root.name + "-repos") / "run1"
+        stage_git.import_commit(self.stage.path, repo, self.tip(), self.stage.base)
+        self.manager._git(repo, "update-ref", "refs/jarvis/judged/run1/slice1", self.tip())
+        return repo
+
+    def test_revision_commits_on_top_of_the_judged_commit(self):
+        writer, run = self.begin()
+        writer.collect(run)
+        first, repo = self.tip(), self.judge()
+        self.runner.edit = lambda: (self.stage.path / "a.txt").write_bytes(b"three\n")
+        writer.verify_cwd(self.stage)
+        result = writer.collect(writer.start("revise"))
+        self.assertIn(f"commit={self.tip()}", result.evidence)
+        self.judge()
+        self.assertEqual(self.manager._git(repo, "rev-list", f"{self.stage.base}..{self.tip()}").decode().split(),
+                         [self.tip(), first])
+        self.assertEqual(self.manager._git(repo, "show", f"{self.tip()}:a.txt"), b"three\n")
+
+    def test_revision_on_a_tip_of_someone_else_is_refused(self):
+        for judged in (False, True):  # The foreign commit alone, and judged as well: neither is this writer's.
+            with self.subTest(judged=judged):
+                self.stage = self.manager.create(self.repo, "run2", f"slice{judged:d}")
+                self.runner = FakeRunner(edit=self.edit)
+                writer, run = self.begin()
+                writer.collect(run)
+                repo = self.manager.root.parent / (self.manager.root.name + "-repos") / "run2"
+                ref = f"refs/jarvis/judged/run2/slice{judged:d}"
+                stage_git.import_commit(self.stage.path, repo, self.tip(), self.stage.base)
+                self.manager._git(repo, "update-ref", ref, self.tip())
+                git = self.manager._git
+                other = git(self.stage.path, "commit-tree", f"{self.tip()}^{{tree}}", "-p", self.tip(),
+                            "-m", "other").decode().strip()
+                git(self.stage.path, "update-ref", f"refs/heads/{self.stage.branch}", other)
+                if judged:
+                    stage_git.import_commit(self.stage.path, repo, other, self.stage.base)
+                    git(repo, "update-ref", ref, other)
+                self.runner.edit = lambda: (self.stage.path / "a.txt").write_bytes(b"three\n")
+                writer.verify_cwd(self.stage)
+                self.refused("commit_refused_tip_moved", writer.collect, writer.start("revise"))
+                self.assertEqual(self.tip(), other)
+
+    def refused_revision(self, *judged):
+        """A revision while the judged ref of the slice is not on the commit this writer made."""
+        writer, run = self.begin()
+        writer.collect(run)
+        first, repo = self.tip(), self.judge()
+        self.manager._git(repo, "update-ref", *judged)
+        self.runner.edit = lambda: (self.stage.path / "a.txt").write_bytes(b"three\n")
+        writer.verify_cwd(self.stage)
+        self.refused("commit_refused_tip_moved", writer.collect, writer.start("revise"))
+        self.assertEqual(self.tip(), first)
+
+    def test_revision_while_another_commit_is_judged_is_refused(self):
+        self.refused_revision("refs/jarvis/judged/run1/slice1", self.stage.base)
+
+    def test_revision_without_a_judged_commit_is_refused(self):
+        self.refused_revision("-d", "refs/jarvis/judged/run1/slice1")
+
     def test_unedited_stage_is_reported_unchanged(self):
         self.runner.edit = None
         writer, run = self.begin()
@@ -391,6 +451,76 @@ class LiveWriterGuardTests(_Case):
         writer.stop(run)
         self.refused("stopped", writer.collect, run)
         self.assertEnded()
+
+    def test_output_that_breaks_the_parser_leaves_no_folder(self):
+        hostile = '{"a": ' + "[" * 200_000
+        for stopped, code in ((False, "output_unreadable"), (True, "stopped")):
+            with self.subTest(stopped=stopped):
+                self.runner = FakeRunner(polls=None if stopped else 0)
+                self.runner.text = hostile
+                writer, run = self.begin()
+                if stopped:
+                    writer.stop(run)
+                self.refused(code, writer.collect, run)
+                self.assertEnded()
+
+    def test_exit_code_that_is_no_int_is_a_failure(self):
+        for code in (False, 0.0, "0"):
+            with self.subTest(repr(code)):
+                self.runner = FakeRunner(edit=self.edit)
+                self.runner.exit_code = code
+                writer, run = self.begin()
+                self.assertEqual(writer.collect(run).status, "failed")
+                self.assertEnded()
+
+    def test_second_collect_while_the_first_commits_is_told_running(self):
+        writer, run = self.begin()
+        real, inside, go = work_live_writer.commit_stage, threading.Event(), threading.Event()
+
+        def commit(*args):
+            inside.set()
+            self.assertTrue(go.wait(60))
+            return real(*args)
+        results = []
+        with patch.object(work_live_writer, "commit_stage", commit):
+            first = threading.Thread(target=lambda: results.append(writer.collect(run)))
+            first.start()
+            try:
+                self.assertTrue(inside.wait(60))
+                self.refused("running", writer.collect, run)
+                self.refused("running", writer.collect, run)
+            finally:
+                go.set()
+                first.join(60)
+        self.assertEqual([r.status for r in results], ["completed"])
+        self.assertIs(writer.collect(run), results[0])
+        self.assertEqual(len(self.commits), 1)
+
+    def test_start_slot_is_taken_before_the_launch(self):
+        other = self.manager.create(self.repo, "run1", "slice2")
+        for budget, stage, code in ((1, other, "budget_sessions_exhausted"), (2, self.stage, "stage_busy")):
+            with self.subTest(code):
+                self.runner = FakeRunner(polls=None)
+                writer = self.writer(replace(PROFILE, budget_sessions=budget))
+                real, seen = self.runner.start, []
+
+                def start(*args, writer=writer, stage=stage, code=code, real=real, seen=seen):
+                    writer.verify_cwd(stage)  # A second start while this launch is under way.
+                    self.refused(code, writer.start, "second")
+                    seen.append(code)
+                    return real(*args)
+                writer.verify_cwd(self.stage)
+                with patch.object(self.runner, "start", start):
+                    writer.stop(writer.start("first"))
+                self.assertEqual((seen, len(self.runner.started)), ([code], 1))
+
+    def test_failed_start_gives_its_slot_back(self):
+        writer = self.writer(replace(PROFILE, budget_sessions=1))
+        writer.verify_cwd(self.stage)
+        with patch.object(self.runner, "start", side_effect=OSError("x")):
+            self.refused("program_start_failed", writer.start, "edit")
+        writer.verify_cwd(self.stage)
+        self.assertEqual(writer.collect(writer.start("edit")).status, "completed")
 
     def test_bad_clock_ends_program(self):
         for bad in (999.0, math.nan, math.inf, None, True, 10 ** 400, "2000", OSError("x")):

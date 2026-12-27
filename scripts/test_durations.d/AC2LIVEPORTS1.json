@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_work_live_ports.ClaimTests": 4.0,
+    "tests.test_work_live_ports.FolderTests": 1.9,
+    "tests.test_work_live_ports.InputTests": 0.1,
+    "tests.test_work_live_ports.LedgerTests": 10.0,
+    "tests.test_work_live_ports.PathTests": 0.6,
+    "tests.test_work_live_ports.PlanTests": 4.0,
+    "tests.test_work_live_ports.RestartTests": 13.9,
+    "tests.test_work_live_ports.StepTests": 14.8,
+    "tests.test_work_live_ports.ValueTests": 13.1,
+    "tests.test_work_live_ports.WorkerTests": 19.3,
+    "tests.test_work_live_review.OverlapTests": 0.1,
+    "tests.test_work_live_review.PrepareTests": 0.1
+  }
+}

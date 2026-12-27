@@ -1,0 +1,872 @@
+"""AC2LIVEPORTS1: the live port values, with small fake programs and folders of its own in TEMP."""
+
+import dataclasses
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from jarvis import new_project, stage_git, work_live_ports, work_provider
+from jarvis.memory import SQLiteMemoryStore
+from jarvis.work_controls import Usage
+from jarvis.work_ledger import RunState, StepState, WorkRun, WorkStep, step_key
+from jarvis.work_live_ports import LivePorts, Refused, live_ports
+from jarvis.work_live_writer import LiveClaudeWriter
+from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice
+from jarvis.work_regress import TestResult, compare_results
+from jarvis.workers.base import WorkerResult
+from jarvis.workers.claude import WorkerRefused
+from jarvis.write_stage import Stage, StageError
+from tests import test_work_live_writer, test_workers_codex_review
+from tests.test_work_live_review import judge
+
+NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+RUN = "run1"
+LOCK = "a" * 64
+DIFF = "diff --git a/a.py b/a.py\n+x = 1\n"
+# The 14 names that no caller fills yet, by the map, and run_check, here with the limits of the plan.
+NAMES = {"manager", "target", "worker", "route", "verify_cwd", "link_rescan", "task", "checks", "run_check",
+         "base_result", "locked_fixture_hash", "fixture_hash", "review", "budget_exhausted", "needs_input"}
+
+
+def step(ordinal=1, slug=None, run_id=RUN, state=StepState.PENDING):
+    slug = slug or f"s{ordinal}"
+    return WorkStep(run_id, step_key(run_id, ordinal, slug), ordinal, slug, state, NOW)
+
+
+def plan(**changes):
+    budgets = changes.pop("budgets", {})
+    base = Plan(
+        goal="a small tool", project_root="C:/x",
+        slices=(PlanSlice("S1", "first part", ("a.py",), ("unit",)), PlanSlice("S2", "second part", ("b.py",), ("unit",))),
+        targets=("a.py", "b.py"), connector_classes=(), operation_classes=(),
+        checks=(PlanCheck("unit", ("python", "-m", "unittest"), 60, 1000, ()),),
+        budgets=PlanBudget(**{"worker_sessions": 4, "revisions_per_slice": 2, "failed_slices": 1,
+                              "wall_clock_seconds": 100, "model_calls": 9, **budgets}),
+        child_count=2, expires_at=1, new_dependencies=())
+    return replace(base, **changes)
+
+
+class Store:
+    """The reads that the ports make."""
+
+    def __init__(self):
+        self.steps = {RUN: []}
+        self.error = None
+        self.events = []
+        self.run = SimpleNamespace(created_at=NOW)
+
+    def latest_work_run(self, run_id):
+        return self.run
+
+    def work_events(self, run_id):
+        return self.events
+
+    def add(self, gate="regression", passed=True, key=None):
+        """The row that the driver writes after a gate."""
+        self.events.append(SimpleNamespace(
+            step_key=key or step().key, payload_json=json.dumps({"gate": gate, "passed": passed})))
+
+    def work_runs_open(self):
+        if self.error:
+            raise self.error
+        return [SimpleNamespace(run_id=run_id) for run_id in self.steps]
+
+    def work_steps(self, run_id):
+        return self.steps.get(run_id, [])
+
+
+class _Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ["TEMP"])
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+        for name in ("projects", "work", "jarvis", "home", "scratch"):
+            (self.root / name).mkdir()
+        patcher = patch.object(tempfile, "tempdir", str(self.root / "scratch"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.folder = self.root / "projects" / "tool"
+        self.record = self.root / "work" / "projects" / "run-run1.json"
+        self.store = Store()
+        self.used = Usage(sessions=0)
+        self.now = 1000.0
+        self.writes = test_work_live_writer.FakeRunner()
+        self.reviews = test_workers_codex_review.FakeRunner()
+        self.reviews.next_code = 0
+        self.reviews.next_out = test_workers_codex_review.message(test_workers_codex_review.REVIEW)
+        self.renewals = []
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def renew(self):
+        self.renewals.append(self.now)
+        return True
+
+    def ask(self, **changes):
+        given = {
+            "run_id": RUN, "plan": plan(), "brief": "make a small tool", "project_parent": self.root / "projects",
+            "project_name": "tool", "stage_root": self.root / "stages", "work_root": self.root / "work",
+            "jarvis_repo": self.root / "jarvis", "home": self.root / "home", "store": self.store,
+            "usage": lambda run_id: self.used, "fixtures": {}, "writer_runner": self.writes,
+            "writer_command": str(self.root / "claude-not-run.exe"), "writer_environ": {"PATH": ""},
+            "max_budget_usd": 1.0, "time_limit_s": 60.0, "reviewer_runner": self.reviews,
+            "reviewer_exe": str(self.root / "codex-not-run.exe"), "reviewer_environ": {"PATH": ""},
+            "stop_requested": lambda: False, "renew_lease": self.renew, "clock": lambda: self.now,
+            "now": lambda: NOW + timedelta(seconds=self.now - 1000), "sleep": self.sleep, **changes}
+        asked, parent, name = given["plan"], given["project_parent"], given["project_name"]
+        if type(asked) is Plan and asked.project_root == "C:/x" and isinstance(parent, (str, Path)) \
+                and isinstance(name, str):  # a test that is not about the root gets the right one
+            given["plan"] = replace(asked, project_root=os.path.join(parent, name))
+        return live_ports(**given)
+
+    def live(self, **changes):
+        got = self.ask(**changes)
+        self.assertIsInstance(got, LivePorts, got)
+        return got
+
+    def ports(self, live=None, of=None, **changes):
+        got = (live or self.live(**changes))(RUN, of or step())
+        self.assertIsInstance(got, dict, got)
+        return got
+
+    def assertRefused(self, reason, got):
+        self.assertEqual(got, Refused(reason))
+
+    def assertNothingMade(self, reason, **changes):
+        """Refused with this word, and before any folder or record."""
+        self.assertRefused(reason, self.ask(**changes))
+        self.assertFalse(self.folder.exists())
+        self.assertFalse(self.record.exists())
+
+    def reviewed(self, live=None, rows=None, **changes):
+        held = live or self.live(**changes)
+        ports = self.ports(held)
+        stage = Stage(**{field.name: None for field in dataclasses.fields(Stage)} | {"path": self.root / "copy"})
+        stage.path.mkdir(exist_ok=True)
+        judge(held.review_of(step()), stage)
+        if rows is None:
+            self.store.add()
+        return ports["review"](stage, DIFF)
+
+
+class FolderTests(_Case):
+    def test_stage_root_in_home_refused(self):
+        self.assertNothingMade("stage_root_in_home", stage_root=self.root / "home" / "stages")
+        self.assertNothingMade("stage_root_in_home", stage_root=str(self.root / "HOME").upper())
+        self.assertNothingMade("stage_root_in_home", stage_root=self.root)  # the home lies in it
+
+    def test_stage_root_in_jarvis_repo_refused(self):
+        self.assertNothingMade("stage_root_in_jarvis_repo", stage_root=self.root / "jarvis" / "stages")
+
+    def test_linked_stage_root_is_judged_by_its_real_place(self):
+        for name in ("jarvis", "home"):
+            test_workers_codex_review.link(self.root / name, self.root / f"to-{name}")
+        self.assertNothingMade("stage_root_in_jarvis_repo", stage_root=self.root / "to-jarvis" / "stages")
+        self.assertNothingMade("stage_root_in_home", stage_root=self.root / "to-home")
+
+    def test_other_folders_in_jarvis_repo_refused(self):
+        inside = self.root / "jarvis" / "in"
+        inside.mkdir()
+        self.assertNothingMade("work_root_in_jarvis_repo", work_root=inside)
+        self.assertNothingMade("project_folder_in_jarvis_repo", project_parent=inside)
+
+    def test_folders_that_overlap_are_refused(self):
+        self.assertNothingMade("folders_overlap", stage_root=self.root / "work" / "stages")
+        self.assertNothingMade("folders_overlap", stage_root=self.folder)
+        self.assertNothingMade("folders_overlap", project_parent=self.root / "work", project_name="projects")
+
+    def test_folder_that_is_no_full_local_path_is_refused(self):
+        for argument, word in (("stage_root", "stage_root_invalid"), ("work_root", "work_root_invalid"),
+                               ("project_parent", "project_parent_invalid"), ("home", "home_invalid"),
+                               ("jarvis_repo", "jarvis_repo_invalid")):
+            for value in (None, 7, b"C:/x", "", "relative", "\\\\localhost\\x\\y", "\0"):
+                with self.subTest(argument=argument, value=value):
+                    self.assertNothingMade(word, **{argument: value})
+
+    def test_path_that_cannot_be_resolved_is_refused(self):
+        with patch.object(work_live_ports.os.path, "realpath", side_effect=OSError):
+            self.assertRefused("jarvis_repo_invalid", self.ask())
+
+    def test_folder_that_is_not_there_is_refused(self):
+        for argument in ("work_root", "project_parent", "home", "jarvis_repo"):
+            with self.subTest(argument=argument):
+                self.assertNothingMade(argument + "_invalid", **{argument: self.root / "gone"})
+
+    def test_project_folder_of_someone_else_refused(self):
+        self.folder.mkdir()
+        (self.folder / "work.txt").write_text("mine")
+        self.assertRefused("project_folder_taken", self.ask())
+        self.assertEqual(os.listdir(self.folder), ["work.txt"])
+        self.assertFalse(self.record.exists())
+
+    def test_project_folder_that_is_a_link_refused(self):
+        (self.root / "other").mkdir()
+        test_workers_codex_review.link(self.root / "other", self.folder)
+        self.assertRefused("plan_root_mismatch", self.ask())
+        self.assertRefused("project_folder", self.ask(plan=plan(project_root=str(self.root / "other"))))
+        self.assertEqual(os.listdir(self.root / "other"), [])
+
+    def test_linked_folder_in_the_work_root_refused(self):
+        (self.root / "other").mkdir()
+        test_workers_codex_review.link(self.root / "other", self.root / "work" / "projects")
+        self.assertRefused("work_root_linked", self.ask())
+        self.assertFalse(self.folder.exists())
+
+    def test_bad_project_name_leaves_no_record(self):
+        for name, word in ((None, "project_name"), ("a!b", "project_name"), ("a/b", "project_name"),
+                           ("..", "project_name"), ("x\0", "project_name")):
+            with self.subTest(name=name):
+                self.assertNothingMade(word, project_name=name)
+        self.live()  # the run may still ask for a good name
+
+    def test_folder_that_could_not_be_made_leaves_no_record(self):
+        with patch.object(new_project, "create", return_value=new_project.Refused("not_created")):
+            self.assertNothingMade("project_not_created")
+
+
+class RestartTests(_Case):
+    def test_restart_reuses_own_project_folder(self):
+        first = self.live()
+        self.assertEqual(first.target, self.folder)
+        (self.folder / "a.py").write_text("x = 1\n")
+        with patch.object(new_project, "create", side_effect=AssertionError("made twice")):
+            self.assertEqual(self.live().target, self.folder)
+        self.assertEqual((self.folder / "a.py").read_text(), "x = 1\n")
+
+    def test_folder_with_another_history_is_not_taken_again(self):
+        self.live()
+        for baseline in ("b" * 40, "", "--all"):
+            with self.subTest(baseline=baseline):
+                self.write(state="made", baseline=baseline)
+                self.assertRefused("project_folder_taken", self.ask())
+
+    def test_folder_that_went_away_is_not_made_again(self):
+        self.live()
+        self.folder.rename(self.root / "moved")
+        self.assertRefused("project_folder_taken", self.ask())
+        self.assertFalse(self.folder.exists())
+
+    def write(self, **changes):
+        self.record.parent.mkdir(exist_ok=True)
+        self.record.write_text(json.dumps({
+            "run_id": RUN, "folder": str(self.folder), "state": "intent", "baseline": "", **changes}))
+
+    def test_crash_before_the_folder_is_made_up_for(self):
+        self.write()
+        self.assertEqual(self.live().target, self.folder)
+        self.assertEqual(json.loads(self.record.read_text())["state"], "made")
+
+    def test_crash_after_the_folder_adopts_only_an_untouched_one(self):
+        self.live()
+        self.write()
+        self.assertEqual(self.live().target, self.folder)
+        self.write()
+        (self.folder / "work.txt").write_text("not of this run")
+        self.assertRefused("project_folder_taken", self.ask())
+        self.assertEqual(json.loads(self.record.read_text())["state"], "intent")
+
+    def test_folder_with_a_second_commit_is_not_adopted(self):
+        self.live()
+        self.write()
+        head = stage_git.run(str(self.folder), "rev-parse", "HEAD").decode().strip()
+        with patch.object(work_live_ports, "_commits", return_value=[head, "c" * 40]):
+            self.assertRefused("project_folder_taken", self.ask())
+
+    def test_folder_with_its_head_elsewhere_is_not_adopted(self):
+        self.live()
+        self.write()
+        (self.folder / ".git" / "HEAD").write_text("ref: refs/heads/other\n", encoding="ascii")
+        self.assertRefused("project_folder_taken", self.ask())
+
+    def test_folder_that_cannot_be_listed_is_not_adopted(self):
+        self.live()
+        self.write()
+        with patch.object(work_live_ports.os, "listdir", side_effect=OSError):
+            self.assertRefused("project_folder_taken", self.ask())
+
+    def test_first_commit_with_files_is_not_adopted(self):
+        self.live()
+        self.write()
+        with patch.object(stage_git, "tree_of", return_value="c" * 40):
+            self.assertRefused("project_folder_taken", self.ask())
+
+    def test_record_of_another_folder_or_run_refused(self):
+        for changes in ({"run_id": "run2"}, {"folder": str(self.folder) + "2"}):
+            with self.subTest(changes=changes):
+                self.write(**changes)
+                self.assertRefused("project_record_of_another", self.ask())
+        self.assertFalse(self.folder.exists())
+
+    def test_record_that_cannot_be_read_refused(self):
+        self.write(state="other")
+        self.assertRefused("project_record_unreadable", self.ask())
+        for text in ("", "{", "[]", '{"run_id": 1}', '"x"'):
+            with self.subTest(text=text):
+                self.record.write_text(text)
+                self.assertRefused("project_record_unreadable", self.ask())
+        self.record.unlink()
+        self.record.mkdir()  # open() fails, and not because it is not there
+        self.assertRefused("project_record_unreadable", self.ask())
+        self.assertFalse(self.folder.exists())
+
+    def test_failed_record_write_leaves_the_old_record_and_no_rest(self):
+        self.write()
+        before = self.record.read_text()
+        with patch.object(os, "replace", side_effect=OSError("full")):
+            self.assertRefused("ports_failed", self.ask())
+        self.assertEqual(self.record.read_text(), before)
+        self.assertEqual([name for name in os.listdir(self.record.parent) if not name.startswith("folder-")],
+                         [self.record.name])
+
+
+class InputTests(_Case):
+    def test_bad_run_id_refused(self):
+        for run_id in (None, 7, "", "../x", "a/b", "a\\b", "a:b", "x\n", "x" * 300):
+            with self.subTest(run_id=run_id):
+                self.assertNothingMade("run_id_invalid", run_id=run_id)
+
+    def test_bad_plan_brief_environment_and_clock_refused(self):
+        def broken():
+            raise RuntimeError("clock")
+
+        for now in (None, broken, lambda: None, lambda: 7.0, lambda: datetime(2026, 1, 1)):
+            with self.subTest(now=now):
+                self.assertNothingMade("clock_invalid", now=now)
+        for word, changes in (("plan_invalid", {"plan": None}), ("plan_invalid", {"plan": {"goal": "x"}}),
+                              ("brief_invalid", {"brief": None}), ("brief_invalid", {"brief": " \n"}),
+                              ("reviewer_environ_invalid", {"reviewer_environ": None}),
+                              ("clock_invalid", {"clock": None}), ("clock_invalid", {"clock": broken})):
+            with self.subTest(word=word, changes=str(changes)):
+                self.assertNothingMade(word, **changes)
+
+    def test_bad_fixture_list_refused(self):
+        for fixtures in (None, [], {"../a": LOCK}, {"C:/a": LOCK}, {"a\\b": LOCK}, {"/a": LOCK}, {"a//b": LOCK},
+                         {"a\0": LOCK}, {7: LOCK}, {"a.py": "short"}, {"a.py": None}):
+            with self.subTest(fixtures=fixtures):
+                self.assertNothingMade("fixtures_invalid", fixtures=fixtures)
+
+    def test_stage_manager_that_refuses_its_root(self):
+        with patch.object(work_live_ports, "StageManager", side_effect=StageError("stage_root_invalid")):
+            self.assertNothingMade("stage_manager")
+
+
+class StepTests(_Case):
+    def setUp(self):
+        super().setUp()
+        self.held = self.live()
+
+    def test_every_required_port_is_filled(self):
+        ports = self.ports(self.held)
+        self.assertEqual(set(ports), NAMES)
+        for name, right in work_provider._PORT_TYPES.items():
+            if name in ports:
+                self.assertTrue(right(ports[name]), name)
+        for name in work_provider._CALLABLE_PORTS:
+            if name in ports:
+                self.assertTrue(callable(ports[name]), name)
+        self.assertEqual(ports["checks"], [("python", "-m", "unittest")])
+        self.assertEqual(ports["base_result"], TestResult(0, frozenset()))
+        self.assertEqual((ports["target"], ports["route"](step())), (self.folder, "claude"))
+
+    def test_unknown_step_refused(self):
+        forged = step()
+        object.__setattr__(forged, "run_id", "run2")  # WorkStep itself refuses this key with this run
+        for run_id, one in (("run2", step()), (RUN, step(run_id="run2")), (RUN, None), (RUN, step(3)),
+                            (RUN, step(1, "other")), (RUN, step(2, "s1")),
+                            (RUN, forged)):
+            with self.subTest(run_id=run_id, step=one):
+                self.assertRefused("step_unknown", self.held(run_id, one))
+
+    def with_plan(self, **changes):
+        return self.live(plan=plan(**changes))(RUN, step())
+
+    def test_unknown_check_id_refused(self):
+        self.assertRefused("plan_unknown_check", self.ask(plan=plan(
+            slices=(PlanSlice("S1", "first part", ("a.py",), ("unit", "lint")),))))
+
+    def test_slice_without_a_check_refused(self):
+        self.assertRefused("no_checks", self.with_plan(slices=(
+            PlanSlice("S1", "first part", ("a.py",), ()), PlanSlice("S2", "next part", ("b.py",), ("unit",)))))
+
+    def test_check_with_a_fixture_that_is_not_locked_refused(self):
+        self.assertRefused("fixture_unknown", self.with_plan(checks=(
+            PlanCheck("unit", ("python", "-m", "unittest"), 60, 1000, (LOCK,)),)))
+
+    def test_more_than_one_running_slice_refused(self):
+        for run_id in (RUN, "run2"):
+            for state in (StepState.RUNNING, StepState.ACCEPTING):
+                with self.subTest(run_id=run_id, state=state):
+                    self.store.steps = {RUN: [], run_id: [step(2, run_id=run_id, state=state)]}
+                    self.assertRefused("other_slice_running", self.held(RUN, step()))
+        self.store.steps = {RUN: [step(state=StepState.RUNNING), step(2)]}
+        self.ports(self.held)  # the slice itself runs, the next one waits
+
+    def test_ledger_that_cannot_be_read_refused(self):
+        self.store.error = OSError("locked")
+        self.assertRefused("steps_unknown", self.held(RUN, step()))
+
+    def test_real_ledger_with_a_second_running_slice_refused(self):
+        store = SQLiteMemoryStore(self.root / "ledger.db")
+        if hasattr(store, "close"):
+            self.addCleanup(store.close)
+        held = self.live(store=store)
+        store.append_work_run(WorkRun(RUN, RunState.BUILDING, NOW, NOW))
+        store.append_work_step(step(state=StepState.RUNNING))
+        self.ports(held)
+        store.append_work_step(step(2, state=StepState.RUNNING))
+        self.assertRefused("other_slice_running", held(RUN, step()))
+
+    def test_error_in_the_ports_is_a_word(self):
+        with patch.object(LivePorts, "_review_port", side_effect=RuntimeError("x")):
+            self.assertRefused("ports_failed", self.held(RUN, step()))
+
+
+class ValueTests(_Case):
+    def test_changed_locked_fixture_refused(self):
+        text = b"assert True\n"
+        ports = self.ports(fixtures={"tests/a.py": hashlib.sha256(text).hexdigest()})
+        copy = self.root / "copy"
+        (copy / "tests").mkdir(parents=True)
+
+        def verdict():
+            result = TestResult(1, frozenset())
+            return compare_results(result, result, locked_fixture_hash=ports["locked_fixture_hash"],
+                                   stage_fixture_hash=ports["fixture_hash"](copy)).reasons
+
+        self.assertIn("locked_fixtures_changed", verdict())  # not there
+        (copy / "tests" / "a.py").write_bytes(text)
+        self.assertNotIn("locked_fixtures_changed", verdict())
+        (copy / "tests" / "a.py").write_bytes(b"assert 1\n")
+        self.assertIn("locked_fixtures_changed", verdict())
+
+    def test_locked_fixture_behind_a_link_is_a_changed_one(self):
+        ports = self.ports(fixtures={"tests/a.py": hashlib.sha256(b"x").hexdigest()})
+        (self.root / "real").mkdir()
+        (self.root / "real" / "a.py").write_bytes(b"x")
+        (self.root / "copy").mkdir()
+        test_workers_codex_review.link(self.root / "real", self.root / "copy" / "tests")
+        self.assertNotEqual(ports["fixture_hash"](self.root / "copy"), ports["locked_fixture_hash"])
+
+    def test_unknown_budget_is_exhausted(self):
+        def odd(sessions):  # what the constructor of Usage itself would refuse
+            used = Usage()
+            object.__setattr__(used, "sessions", sessions)
+            return used
+
+        exhausted = self.ports()["budget_exhausted"]
+        self.assertIs(exhausted(), False)
+        for used in (None, 0, {"sessions": 0}, SimpleNamespace(sessions=0), odd(None), odd(True), odd(0.5),
+                     odd(-1)):
+            with self.subTest(used=used):
+                self.used = used
+                self.assertIs(exhausted(), True)
+
+        def broken(run_id):
+            raise OSError("no ledger")
+
+        self.assertIs(self.ports(usage=broken)["budget_exhausted"](), True)
+
+    def test_session_cap_is_the_smaller_one(self):
+        for allowed, last in ((4, 3), (50, 9)):
+            exhausted = self.ports(plan=plan(budgets={"worker_sessions": allowed}))["budget_exhausted"]
+            self.used = Usage(sessions=last)
+            self.assertIs(exhausted(), False)
+            self.used = Usage(sessions=last + 1)
+            self.assertIs(exhausted(), True)
+
+    def test_wall_clock_cap_is_the_smaller_one(self):
+        for allowed, cap in ((100, 100), (99999, 7200)):
+            self.now = 1000.0
+            exhausted = self.ports(plan=plan(budgets={"wall_clock_seconds": allowed}))["budget_exhausted"]
+            for now, answer in ((1000 + cap - 1, False), (1000 + cap, True), (999.0, True), (float("nan"), True),
+                                (float("inf"), True)):
+                self.now = now
+                self.assertIs(exhausted(), answer, (allowed, now))
+
+    def test_only_a_call_that_a_gate_stopped_needs_a_person(self):
+        def ended(status):
+            return WorkerResult(status, "", (), ())
+
+        needs = self.ports()["needs_input"]
+        for result, answer in ((ended("blocked_by_gate"), True), (ended("failed"), False), (None, False)):
+            self.assertIs(needs(result), answer)
+
+    def test_link_in_the_stage_is_named(self):
+        rescan = self.ports()["link_rescan"]
+        stage = self.root / "copy"
+        stage.mkdir()
+        self.assertEqual(rescan(SimpleNamespace(path=stage)), [])
+        with patch.object(work_live_ports, "stage_links", side_effect=WorkerRefused("stage_link")):
+            self.assertEqual(rescan(SimpleNamespace(path=stage)), ["stage_link"])
+        self.assertEqual(rescan(None), ["stage_scan_failed"])
+
+    def test_task_holds_only_this_slice_and_the_findings_with_a_cap(self):
+        task = self.ports()["task"]
+        text = task(step(), None, ())
+        for part in ("a small tool", "first part", "- a.py", "unittest", "make a small tool"):
+            self.assertIn(part, text)
+        self.assertNotIn("b.py", text)
+        self.assertNotIn("Findings", text)
+        self.assertEqual(task(step(), None, None), text)
+        self.assertEqual(task(step(), None, [7, None]), text)
+        text = task(step(), None, [{"gate": "review", "detail": "z" * 5000}] * 50)
+        self.assertEqual((text.count("- review: "), text.count("z")), (40, 40 * 2000))
+
+
+class PathTests(_Case):
+    PATHS = {"project_parent": "project_parent_invalid", "stage_root": "stage_root_invalid",
+             "work_root": "work_root_invalid", "jarvis_repo": "jarvis_repo_invalid", "home": "home_invalid"}
+
+    def test_path_that_is_not_plain_is_refused_before_it_is_opened(self):
+        drive = self.root.drive
+        odd = ("//host/share/x", "\\\\host\\share\\x", "\\/host/share/x", "\\\\?\\C:\\x",
+               "\\\\?\\UNC\\host\\share", "\\\\.\\C:\\x", "\\??\\C:\\x", drive + "x", "x", "/x", "",
+               drive + "/x.", drive + "/x /y", drive + "/x:s", drive + "/nul", drive + "/COM1.txt/x", "x\0", None, 7)
+        real = os.path.realpath
+
+        def guarded(path, **kwargs):
+            self.assertTrue(str(path).startswith(str(self.root)), path)
+            return real(path, **kwargs)
+
+        for argument, word in self.PATHS.items():
+            for path in odd:
+                with self.subTest(argument=argument, path=path), \
+                        patch.object(work_live_ports.os.path, "realpath", side_effect=guarded):
+                    self.assertNothingMade(word, **{argument: path})
+
+    def test_network_drive_is_refused(self):
+        with patch.object(work_live_ports.app_home, "_drive_type", return_value=4):
+            self.assertNothingMade("jarvis_repo_invalid")
+
+    def test_link_to_a_share_is_refused_before_it_is_followed(self):
+        (self.root / "other").mkdir()
+        test_workers_codex_review.link(self.root / "other", self.root / "way")
+        for goal in ("\\\\host\\share", "\\\\?\\UNC\\host\\share", "\\\\?\\Volume{1}\\", "//host/share"):
+            for argument, word in self.PATHS.items():
+                with self.subTest(goal=goal, argument=argument), \
+                        patch.object(work_live_ports.os, "readlink", return_value=goal):
+                    self.assertNothingMade(word, **{argument: self.root / "way" / "in"})
+
+    def test_link_to_a_local_folder_is_compared_by_its_goal(self):
+        test_workers_codex_review.link(self.root / "jarvis", self.root / "way")
+        self.assertNothingMade("project_folder_in_jarvis_repo", project_parent=self.root / "way",
+                               plan=plan(project_root=str(self.root / "jarvis" / "tool")))
+        self.assertNothingMade("stage_root_in_jarvis_repo", stage_root=self.root / "way" / "stages")
+
+    def test_name_that_is_not_one_plain_word_is_refused(self):
+        for name in ("C:x", "a\\b", "a/b", "..", ".", "a.", "a ", " a", "", "con", "NUL.txt", "a:s", "a\n", 7, None):
+            with self.subTest(name=name):
+                self.assertNothingMade("project_name", project_name=name)
+
+    def test_folders_of_the_repositories_beside_the_stages_are_apart_too(self):
+        beside = self.root / "stages-repos"
+        beside.mkdir()
+        (beside / "in").mkdir()
+        for folder in (beside, beside / "in"):
+            for argument, word in (("work_root", "folders_overlap"), ("project_parent", "folders_overlap"),
+                                   ("home", "stage_root_in_home"), ("jarvis_repo", "stage_root_in_jarvis_repo")):
+                with self.subTest(folder=folder.name, argument=argument):
+                    self.assertNothingMade(word, **{argument: folder})
+
+    def test_linked_folder_of_the_repositories_refused(self):
+        test_workers_codex_review.link(self.root / "jarvis", self.root / "stages-repos")
+        self.assertNothingMade("stage_root_linked")
+
+    def test_home_inside_a_folder_of_the_run_refused(self):
+        for argument, word in (("work_root", "work_root_in_home"), ("stage_root", "stage_root_in_home")):
+            with self.subTest(argument=argument):
+                self.assertNothingMade(word, **{argument: self.root / "home", "home": self.root / "home"})
+        self.folder.mkdir()
+        (self.folder / "me").mkdir()
+        self.assertRefused("project_folder_in_home", self.ask(home=self.folder / "me"))
+
+    def test_whole_drive_as_the_stage_root_refused(self):
+        self.assertNothingMade("stage_root_invalid", stage_root=self.root.anchor)
+
+
+class PlanTests(_Case):
+    UNIT = PlanCheck("unit", ("python", "-m", "unittest"), 60, 1000, ())
+
+    def test_plan_is_refused_by_the_rules_of_the_plan(self):
+        def paths(*targets):
+            return (PlanSlice("S1", "first part", targets, ("unit",)),)
+
+        for word, changes in (
+                ("plan_root_mismatch", {"project_root": str(self.root / "projects" / "tool2")}),
+                ("plan_root_mismatch", {"project_root": str(self.root / "jarvis")}),
+                ("plan_unknown_check", {"checks": (self.UNIT, self.UNIT)}),
+                ("plan_check_not_allowlisted", {"checks": (replace(self.UNIT, argv=("cmd", "/c", "dir")),)}),
+                ("plan_protected_path", {"slices": paths(".git/config")}),
+                ("plan_path_escape", {"slices": paths("../a.py")}),
+                ("check_unused", {"checks": (self.UNIT, replace(self.UNIT, check_id="other"))})):
+            with self.subTest(word=word, changes=str(changes)):
+                self.assertNothingMade(word, plan=plan(**changes))
+
+    def test_limit_that_is_no_positive_whole_number_refused(self):
+        for odd in (0, -1, None, True, 1.5, float("nan"), "60"):
+            for part, field in (("budgets", "wall_clock_seconds"), ("budgets", "worker_sessions"),
+                                ("checks", "timeout_seconds"), ("checks", "output_cap_bytes")):
+                with self.subTest(odd=odd, field=field):
+                    given = plan(project_root=str(self.folder), checks=(replace(self.UNIT),), budgets={})
+                    # The plan's own types refuse most of these; a value set past them is refused too.
+                    object.__setattr__(given.budgets if part == "budgets" else given.checks[0], field, odd)
+                    self.assertNothingMade("plan_invalid", plan=given)
+
+    def test_huge_wall_clock_is_the_cap(self):
+        exhausted = self.ports(plan=plan(budgets={"wall_clock_seconds": 10 ** 400}))["budget_exhausted"]
+        self.assertIs(exhausted(), False)
+        self.now = 1000.0 + 7200
+        self.assertIs(exhausted(), True)
+
+    def limits(self, *checks):
+        slices = (PlanSlice("S1", "first part", ("a.py",), tuple(check.check_id for check in checks)),)
+        run_check = self.ports(plan=plan(checks=checks, slices=slices))["run_check"]
+        with patch.object(work_live_ports.work_checks, "run_check") as ran:
+            self.assertIs(run_check(list(checks[0].argv), stage=self.root, jarvis_repo=False), ran.return_value)
+        self.assertEqual(ran.call_args.args, (["python", "-m", "unittest"],))
+        given = ran.call_args.kwargs
+        self.assertEqual((given["stage"], given["jarvis_repo"]), (self.root, False))
+        return given["timeout_s"], given["output_cap"]
+
+    def test_check_runs_with_the_limits_of_the_plan_and_never_more_than_the_defaults(self):
+        for seconds, cap, held in ((60, 1000, (60.0, 1000)), (901, 1 << 21, (900.0, 1 << 20)),
+                                   (10 ** 400, 10 ** 400, (900.0, 1 << 20))):
+            with self.subTest(cap=str(cap)[:20]):
+                self.assertEqual(self.limits(replace(self.UNIT, timeout_seconds=seconds, output_cap_bytes=cap)), held)
+
+    def test_two_checks_with_one_command_get_the_smaller_limits(self):
+        self.assertEqual(self.limits(self.UNIT, PlanCheck("more", self.UNIT.argv, 90, 500, ())), (60.0, 500))
+
+    def test_command_that_is_not_of_the_slice_is_not_run(self):
+        run_check = self.ports()["run_check"]
+        with patch.object(work_live_ports.work_checks, "run_check") as ran:
+            for argv in (("python", "-m", "unittest", "-v"), (), ("cmd",)):
+                with self.assertRaises(work_live_ports.work_checks.CheckRefused):
+                    run_check(argv, stage=self.root)
+        ran.assert_not_called()
+
+
+class LedgerTests(_Case):
+    """What was used is read from what is persisted, so a restart gives nothing back."""
+
+    def test_time_goes_on_after_a_restart(self):
+        self.live()
+        self.now += 99
+        self.assertIs(self.ports()["budget_exhausted"](), False)
+        self.now += 1
+        self.assertIs(self.ports()["budget_exhausted"](), True)
+
+    def test_reviews_before_a_restart_count(self):
+        for _ in range(3):
+            self.store.add()
+        self.store.add(passed=False)  # no review came after it
+        self.store.add(gate="checks")
+        self.assertIs(self.ports()["budget_exhausted"](), False)
+        self.assertEqual(self.reviewed().sessions_used, 4)
+        self.assertIs(self.ports()["budget_exhausted"](), True)
+        decision = self.reviewed()
+        self.assertEqual((decision.outcome, decision.reason), ("blocked:budget", "session_budget"))
+        self.assertEqual(len(self.reviews.starts), 1)
+
+    def test_revisions_before_a_restart_count(self):
+        for _ in range(6):
+            self.store.add(gate="review", passed=False, key=step(2).key)
+        self.assertEqual(self.reviewed().outcome, "accepted")  # those of the other slice do not count
+        for _ in range(6):
+            self.store.add(gate="review", passed=False)
+        self.assertEqual(self.reviewed().outcome, "slice_failed_after_cap")
+        self.assertEqual(len(self.reviews.starts), 1)
+
+    def test_what_cannot_be_read_counts_as_used_up(self):
+        good = self.store.run
+        for change in ({"run": None}, {"run": SimpleNamespace(created_at=None)},
+                       {"run": SimpleNamespace(created_at=NOW.replace(tzinfo=None))},
+                       {"run": SimpleNamespace(created_at=NOW + timedelta(seconds=1))}, {"events": None},
+                       {"events": [SimpleNamespace(step_key="x", payload_json="{")]},
+                       {"events": [SimpleNamespace(step_key="x", payload_json="[]")]}):
+            with self.subTest(change=str(change)):
+                self.store.run, self.store.events = good, []
+                vars(self.store).update(change)
+                self.assertIs(self.ports()["budget_exhausted"](), True)
+                self.assertNotEqual(self.reviewed(rows="as they are").outcome, "accepted")
+        self.assertEqual(self.reviews.starts, [])
+
+    def test_review_without_its_regression_row_starts_nothing(self):
+        self.assertEqual(self.reviewed(rows="none").outcome, "blocked:budget")
+        self.assertEqual(self.reviews.starts, [])
+
+    def test_review_after_the_time_is_blocked(self):
+        held = self.live()
+        self.now += 100
+        self.assertEqual(self.reviewed(held).outcome, "blocked:budget")
+
+
+class ClaimTests(_Case):
+    def test_folder_of_another_run_is_not_shared(self):
+        self.live()
+        self.assertRefused("project_folder_taken", self.ask(run_id="run2"))
+        self.assertFalse((self.record.parent / "run-run2.json").exists())
+        shutil.move(self.folder, self.root / "moved")  # also not when the folder is away
+        self.assertRefused("project_folder_taken", self.ask(run_id="run2"))
+
+    def test_run_that_another_process_claims_in_between_is_refused(self):
+        real = work_live_ports._create
+
+        def raced(path, record):
+            if path == self.record:
+                path.write_text("of the other one")
+            real(path, record)
+
+        with patch.object(work_live_ports, "_create", side_effect=raced):
+            self.assertRefused("project_record_taken", self.ask())
+        self.assertEqual(self.record.read_text(), "of the other one")
+        self.assertFalse(self.folder.exists())
+
+    def test_record_that_is_too_long_refused(self):
+        self.record.parent.mkdir()
+        self.record.write_text(json.dumps({"run_id": RUN, "folder": str(self.folder), "state": "intent",
+                                           "baseline": "x" * 8192}))
+        self.assertRefused("project_record_unreadable", self.ask())
+
+    def test_junk_after_the_part_of_the_record_that_is_read_refused(self):
+        self.record.parent.mkdir()
+        record = json.dumps({"run_id": RUN, "folder": str(self.folder), "state": "intent", "baseline": ""})
+        self.record.write_text(record.ljust(8193) + "junk")  # the first 8193 bytes alone are valid JSON
+        self.assertRefused("project_record_unreadable", self.ask())
+        self.assertFalse(self.folder.exists())
+
+    def test_folder_that_is_no_path_has_no_locked_fixtures(self):
+        ports = self.ports(fixtures={"a.py": LOCK})
+        self.assertNotEqual(ports["fixture_hash"](None), ports["locked_fixture_hash"])
+
+    def test_two_steps_keep_their_reviews_apart(self):
+        held = self.live()
+        self.ports(held)
+        self.ports(held, step(2))
+        self.assertIsNot(held.review_of(step()), held.review_of(step(2)))
+        self.assertIsNone(held.review_of(step(run_id="run2")))
+
+
+class WorkerTests(_Case):
+    def test_one_writer_per_route_for_the_whole_run(self):
+        made = []
+
+        class Counted(LiveClaudeWriter):
+            def __init__(self, *args, **kwargs):
+                made.append(self)
+                super().__init__(*args, **kwargs)
+
+        with patch.object(work_live_ports, "LiveClaudeWriter", Counted):
+            held = self.live()
+            ports = [self.ports(held, one) for one in (step(), step(), step(2))]
+            writers = [port["worker"]("claude") for port in ports for _ in range(2)]
+        self.assertEqual(len(made), 1)
+        self.assertTrue(all(writer is made[0] for writer in writers))
+        self.assertTrue(all(port["verify_cwd"] == made[0].verify_cwd for port in ports))
+
+    def test_unknown_route_gets_no_program(self):
+        for route in ("codex", None, "CLAUDE"):
+            with self.assertRaises(WorkerRefused) as caught:
+                self.ports()["worker"](route).start("x")
+            self.assertEqual(caught.exception.code, "route_unknown")
+
+    def test_writer_that_cannot_be_made_ends_the_slice_with_its_word(self):
+        for changes, word in (({"writer_command": None}, "no_program"), ({"renew_s": 601.0}, "renew_invalid"),
+                              ({"writer_environ": 7}, None)):
+            with self.subTest(changes=changes):
+                ports = self.ports(**changes)
+                writer = ports["worker"](ports["route"](step()))
+                stage = SimpleNamespace(path=self.root)
+                for call in (lambda: ports["verify_cwd"](stage), lambda: writer.verify_cwd(stage),
+                             lambda: writer.start("x"), lambda: writer.status("x"), lambda: writer.collect("x")):
+                    with self.assertRaises(WorkerRefused) as caught:
+                        call()
+                    if word:
+                        self.assertEqual(caught.exception.code, word)
+                self.assertIsNone(writer.stop("x"))
+        self.assertEqual(self.writes.started, [])
+
+    def test_unexpected_error_of_the_writer_is_a_word(self):
+        with patch.object(work_live_ports, "LiveClaudeWriter", side_effect=RuntimeError("x")):
+            writer = self.ports()["worker"]("claude")
+        with self.assertRaises(WorkerRefused) as caught:
+            writer.start("x")
+        self.assertEqual(caught.exception.code, "writer_failed")
+
+    def test_writer_gets_the_caps_the_lease_and_the_real_folders(self):
+        with patch.object(work_live_ports, "LiveClaudeWriter") as made:
+            self.live(plan=plan(budgets={"worker_sessions": 50}), renew_s=120.0)
+        (profile,), given = made.call_args
+        self.assertEqual((profile.budget_sessions, profile.paths, profile.network),
+                         (10, frozenset({"a.py", "b.py"}), False))
+        self.assertEqual((given["renew_s"], given["renew_lease"], given["max_budget_usd"], given["time_limit_s"]),
+                         (120.0, self.renew, 1.0, 60.0))
+        self.assertEqual((given["jarvis_repo"], given["home"]), (str(self.root / "jarvis"), str(self.root / "home")))
+
+    def test_small_job_from_the_writer_to_the_review(self):
+        held = self.live()
+        ports = self.ports(held)
+        stage = ports["manager"].create(ports["target"], RUN, step().key)
+        self.writes.edit = lambda: (Path(stage.path) / "a.py").write_text("x = 1\n")
+        ports["verify_cwd"](stage)
+        writer = ports["worker"]("claude")
+        run = writer.start(ports["task"](step(), stage, ()))
+        self.assertEqual(writer.status(run), "exited")
+        self.assertEqual(writer.collect(run).status, "completed")
+        self.assertTrue(self.renewals)
+        judge(held.review_of(step()), stage)
+        self.store.add()  # the regression row
+        self.used = Usage(sessions=1)
+        decision = ports["review"](stage, DIFF)
+        self.assertEqual((decision.outcome, decision.sessions_used), ("accepted", 2))
+        # The next slice of the run goes on with the count of this one: 4 are allowed, one more writer runs.
+        exhausted = self.ports(held, step(2))["budget_exhausted"]
+        self.used = Usage(sessions=2)
+        self.assertIs(exhausted(), False)
+        self.used = Usage(sessions=3)
+        self.assertIs(exhausted(), True)
+
+    def test_reviewer_that_cannot_be_made_is_a_failed_review(self):
+        decision = self.reviewed(reviewer_exe=Path("codex"))
+        self.assertEqual((decision.outcome, decision.reason), ("review_failed", "command_not_absolute"))
+        with patch.object(work_live_ports, "CodexReviewWorker", side_effect=RuntimeError("x")):
+            decision = self.reviewed()
+        self.assertEqual((decision.outcome, decision.reason), ("review_failed", "reviewer_error"))
+        self.assertEqual(self.reviews.starts, [])
+
+    def test_review_without_the_wrapped_checks_is_not_accepted(self):
+        ports = self.ports()
+        (self.root / "copy").mkdir()
+        decision = ports["review"](SimpleNamespace(path=self.root / "copy"), DIFF)
+        self.assertEqual(decision.outcome, "checks_failed")
+        self.assertEqual(self.reviews.starts, [])
+
+    def test_step_keeps_its_review_over_two_asks(self):
+        held = self.live()
+        self.assertIsNone(held.review_of(step()))
+        self.assertIsNone(held.review_of(None))
+        self.ports(held)
+        first = held.review_of(step())
+        self.ports(held)
+        self.assertIs(held.review_of(step()), first)
+
+    def test_reviewer_without_a_stage_starts_nothing(self):
+        reviewer = work_live_ports._Reviewer(lambda profile, stage: self.fail("made"))
+        for call in (lambda: reviewer.start("x"), lambda: reviewer.status("x"), lambda: reviewer.stop("x"),
+                     lambda: reviewer.collect("x")):
+            with self.assertRaises(WorkerRefused) as caught:
+                call()
+            self.assertEqual(caught.exception.code, "reviewer_without_stage")
+
+
+if __name__ == "__main__":
+    unittest.main()
