@@ -13,12 +13,13 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import card_flow, phone_card_source, talk_card, talk_card_source, talk_card_store, talk_redact
-from jarvis import talk_tg_in, talk_tg_wire, telegram_client, telegram_out, tg_status
+from jarvis import card_flow, job_sources, phone_card_source, talk_card, talk_card_source, talk_card_store, talk_redact
+from jarvis import talk_tg_in, talk_tg_wire, telegram_client, telegram_out
 from jarvis.face import local_service, port, service_config, service_host
 from tests.test_face_service_host import (START_NOW, Brain, IntakeLaunch, WorkLaunch, _no_home_dictation, _no_tts,
                                           start_parts, until)
 from tests.test_first_use_tgmed import CHAT, Engine, Phone
+from tests.test_job_sources import deny_list
 from tests.test_talk_tg_card_in import press
 from tests.test_talk_tg_in import text
 from tests.test_talk_tg_wire import Reader, no_socket
@@ -27,7 +28,15 @@ FOREIGN = 999
 NOW = NS(now=lambda: 1700000005)
 VOICE = "yarın saat üçte ara"
 TITLE = "Tarif defterini üç adımda kur"
+PLAN = "Plan hazır: " + TITLE + "\n1. Tarifleri topla\n2. Sayfaları düzenle\n3. Defteri kaydet"
 EVENING = START_NOW + 37_800  # 21:30 local
+# Written out by hand, never taken from the service. The day holds the two seeded jobs first, then what the
+# journey itself did (all at START_NOW, so by title): the voice file, the two questions and the two "pong" sends.
+STATUS = ("Şu an çalışan iş yok.\nSon işler (5):\n- yanıt: 2 bitti\n- telefondan gelen dosya: 1 bitti\n"
+          "- telefona gönderim: 2 bitti")
+SUMMARY = ("Bugün 7 iş: 6 bitti, 1 olmadı\n• Tarif listesini gönder — bitti\n• Fatura özetini gönder — olmadı\n"
+           "• Telefon sesi — bitti\n• merhaba jarvis — bitti\n• sendMessage — bitti\n• sendMessage — bitti\n"
+           "• sesli not: yarın saat üçte ara — bitti")
 REAL_CLIENT = telegram_client.TelegramClient
 
 
@@ -95,7 +104,7 @@ class Ac8AcceptanceTest(unittest.TestCase):
     def decide(self, entry):
         got = self.flow.tap({"card_id": entry["card_id"], "choice": entry["choice"], "source": entry["origin"].replace(
             "phone", "telegram"), "sequence": next(self.taps)})
-        self.verdicts.append(got.verdict)
+        self.verdicts.append((got.verdict, got.reason))
         return got.verdict, TITLE, False
 
     def card_on_phone(self):
@@ -106,13 +115,13 @@ class Ac8AcceptanceTest(unittest.TestCase):
             card = phone_card_source.card_for_reply(self.rows, key, talk_redact.redact)
             return [] if card is None else [vars(card)]
         before = len(self.phone.bodies("sendMessage"))
-        talk_tg_wire.step([{"key": "reply:plan", "kind": "reply", "text": "Plan hazır.", "time": 1}],
+        talk_tg_wire.step([{"key": "reply:plan", "kind": "reply", "text": PLAN, "time": 1}],
                           local_service.KeyedFile(self.state / "card_delivery.jsonl"), self.client, NOW,
                           {"enabled": True, "chat_id": CHAT}, redact=talk_redact.redact, cards=cards,
                           phone_approve_on=True)
         sent = self.phone.bodies("sendMessage")[before:]
-        self.assertEqual([body["chat_id"] for body in sent], [CHAT])
-        self.assertIn("Plan hazır.", sent[0]["text"])
+        # the product sends no card title with the buttons, so the reply's own text must name the plan, whole
+        self.assertEqual([(body["chat_id"], body["text"]) for body in sent], [(CHAT, PLAN)])
         yes, no = sent[0]["reply_markup"]["inline_keyboard"][0]
         self.assertEqual((yes["text"], no["text"]), ("Onayla", "Reddet"))
         return yes["callback_data"]
@@ -129,7 +138,7 @@ class Ac8AcceptanceTest(unittest.TestCase):
         self.start_cards()
         self.phone.updates.append(self.tapped(1, data))
         self.assertEqual(self.inbox.take(10), [])
-        self.assertEqual((self.started, self.verdicts), ([], [card_flow.REFUSED]))  # the flow saw it and refused
+        self.assertEqual((self.started, self.verdicts), ([], [(card_flow.REFUSED, "unknown card")]))
         self.assertEqual(self.confirmations(), [])
 
     def test_neg_double_press_acts_once(self):
@@ -139,7 +148,7 @@ class Ac8AcceptanceTest(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.inbox.take(10), [])
         self.assertEqual(self.started, ["job-1"])
-        self.assertEqual(self.verdicts, [card_flow.APPROVED, card_flow.REFUSED])
+        self.assertEqual(self.verdicts, [(card_flow.APPROVED, ""), (card_flow.REFUSED, "already resolved")])
         self.assertEqual(self.confirmations(), ["Onaylandı (telefondan): " + TITLE])
 
     def test_neg_foreign_chat_ignored(self):
@@ -154,6 +163,15 @@ class Ac8AcceptanceTest(unittest.TestCase):
         self.assertEqual(self.started, ["job-1"])
 
     # -- the service
+
+    def seed_day(self):
+        """Jobs an earlier process ended: one the day before and two today; the day journal is all that is left."""
+        deny_list(self, self.root)
+        for back, title, ok in ((86_400, "Dünkü iş", True), (7200, "Tarif listesini gönder", True),
+                                (3600, "Fatura özetini gönder", False)):
+            old = job_sources.make(self.state, clock=lambda back=back: START_NOW - back)
+            self.assertIsInstance(old, job_sources.Sources)
+            self.assertIsNone(old.end(old.begin("send_to_phone", title, stoppable=True), ok))
 
     def start_service(self):
         lock, ticks = threading.Lock(), [1000.0]
@@ -177,6 +195,9 @@ class Ac8AcceptanceTest(unittest.TestCase):
              "secret_reader": Reader(), "serve": serve, "out_root": lambda *_a: None, "phone_interval": 0.01,
              "dictation": _no_home_dictation, "voice": lambda *_a: self.engine, "tts": _no_tts,
              **start_parts(IntakeLaunch(), WorkLaunch())})
+        # the job records read time.time: on a real date near or after START_NOW they would change the seeded day
+        self.enterContext(mock.patch.object(job_sources.make, "__defaults__",
+                                           (lambda: self.wall[0], *job_sources.make.__defaults__[1:])))
         self.assertIsNone(host.start(lambda _line: None))
         self.addCleanup(host.stop, 5.0)
         return host
@@ -192,13 +213,16 @@ class Ac8AcceptanceTest(unittest.TestCase):
         return sum(words in packet for packet in self.brain.asked)
 
     def wait_lines(self, *lines):
-        """The phone got exactly these messages, in this order; each is named by how it starts."""
+        """The phone got exactly these messages, in this order, each one whole."""
         until(lambda: len(self.phone.lines) >= len(lines))
-        got = list(self.phone.lines)
-        self.assertEqual([line[:len(want)][:80] for line, want in zip(got, lines)], [want[:80] for want in lines])
-        self.assertEqual(len(got), len(lines))
+        self.assertEqual(self.phone.lines, list(lines))
+
+    def wait_ended(self, host):
+        """Every job so far has ended: a send's job ends only after the phone already has the message."""
+        until(lambda: all(job.ended is not None for job in host._jobs.jobs()))
 
     def test_text_voice_status_plan_card_and_evening_summary(self):
+        self.seed_day()
         host = self.start_service()
         self.phone.updates.append(text(1, "merhaba jarvis", chat=CHAT))
         self.wait_lines("pong")
@@ -212,15 +236,15 @@ class Ac8AcceptanceTest(unittest.TestCase):
         self.wait_lines("pong", "pong")
         self.assertEqual((self.phone.fetched, self.asked(VOICE)), (["f2"], 1))
 
+        self.wait_ended(host)
         asked = len(self.brain.asked)
         self.phone.updates.append(text(3, "durum", chat=CHAT))
-        self.wait_lines("pong", "pong", tg_status.IDLE)
+        self.wait_lines("pong", "pong", STATUS)
         self.assertEqual(len(self.brain.asked), asked)  # a status answer costs no model call
 
+        self.wait_ended(host)
         self.wall[0] = EVENING
-        summary = host.day_text(EVENING)
-        self.wait_lines("pong", "pong", tg_status.IDLE, summary)
-        self.assertTrue(summary.strip())
+        self.wait_lines("pong", "pong", STATUS, SUMMARY)
         self.assertEqual(host.stop(5.0), "stopped")
         self.assertEqual({body["chat_id"] for body in self.phone.bodies("sendMessage")}, {CHAT})
 
