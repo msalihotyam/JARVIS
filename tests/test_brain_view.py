@@ -8,15 +8,21 @@ import io
 import json
 import os
 import struct
+import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import brain_record, brain_view
+from jarvis import attached_text, brain_record, brain_view, dora_screen
 from jarvis import brain_tools as bt
 from tests.adversarial import HOSTILE_JSON, HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
+from tests import test_docx_read, test_pptx_read
+from tests import test_office_zip as office_parts
 from tests.test_brain_tools import INIT, Fake, call, line
+from tests.test_pdf_read import pdf, show
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -416,7 +422,8 @@ class XlsxTests(unittest.TestCase):
         self.assertEqual(spy.under(self.box.root), [])
 
     def test_other_kinds_make_no_valid_manifest(self):
-        for kind in ("xlsm", "xls", "XLSX", "xlsx ", "pdf", "csv", "", None, 5, ["xlsx"], {"xlsx": 1}):
+        for kind in ("xlsm", "xls", "XLSX", "xlsx ", "csv", "docm", "pptm", "dotx", "doc", "ppt", "PDF", "pdf ", ".docx",
+                     "", None, 5, ["xlsx"], {"xlsx": 1}):
             with self.subTest(kind=kind):
                 self.box.entries[0]["kind"] = kind
                 self.box.write()
@@ -430,6 +437,207 @@ class XlsxTests(unittest.TestCase):
         self.assertEqual(brain_view.Viewer().read_xlsx("x", "turn-1"), brain_view.Refused("no_attachment"))
         self.path.unlink()
         self.assertEqual(self.reason(), "unreadable")
+
+
+def office(kind, *lines):
+    """A small .docx or .pptx that passes the gate and shows these lines."""
+    if kind == "docx":
+        body = f"<w:document {test_docx_read.SPACES}><w:body>{''.join(map(test_docx_read.para, lines))}</w:body></w:document>"
+        return office_parts.pack(*office_parts.parts(body=body.encode()))
+    main = office_parts.types(main=office_parts.PPTX, part="/ppt/presentation.xml")
+    root = office_parts.rels(office_parts.rel("officeDocument", "ppt/presentation.xml"))
+    return office_parts.pack(
+        office_parts.member("[Content_Types].xml", main), office_parts.member("_rels/.rels", root),
+        office_parts.member("ppt/presentation.xml"),
+        *(office_parts.member(f"ppt/slides/slide{n}.xml", f"<s>{text}</s>".encode()) for n, text in enumerate(lines, 1)))
+
+
+def load_docx(stream):
+    """Stand-in for docx.Document: only what the reader looks at."""
+    with zipfile.ZipFile(stream) as box:
+        body = box.read("word/document.xml").decode().split("<w:body>")[1].split("</w:body>")[0]
+    return test_docx_read.document(body)
+
+
+def load_pptx(stream):
+    """Stand-in for pptx.Presentation: one slide with a title for each slide part."""
+    with zipfile.ZipFile(stream) as box:
+        texts = [box.read(name).decode()[3:-4] for name in box.namelist() if name.startswith("ppt/slides/")]
+    return test_pptx_read.deck(*(test_pptx_read.Slide(test_pptx_read.title(text)) for text in texts))
+
+
+LIBRARIES = {"docx": SimpleNamespace(Document=load_docx), "pptx": SimpleNamespace(Presentation=load_pptx)}
+
+
+class Honey:
+    def __init__(self, *tokens):
+        self.tokens, self.asked = tokens, []
+
+    def hit(self, text):
+        self.asked.append(text)
+        return any(t in text for t in self.tokens)
+
+
+class DocumentTests(unittest.TestCase):
+    """OFFICESRC1: read_text gives the text of this turn's attached Word, PDF or PowerPoint file only."""
+
+    def setUp(self):
+        self.box = Box(self)
+        patcher = mock.patch.dict(sys.modules, LIBRARIES)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def put(self, kind, *lines, data=None, att_id="d", rel_path=None):
+        data = data or (pdf(*(show(t.encode()) for t in lines)) if kind == "pdf" else office(kind, *lines))
+        path = self.box.add(att_id, data, kind=kind, rel_path=rel_path)
+        self.box.write()
+        return path
+
+    def get(self, att_id="d", turn="turn-1", honey=None):
+        return self.box.viewer().read_text(att_id, turn, honey)
+
+    def reason(self, *args, **kwargs):
+        out = self.get(*args, **kwargs)
+        self.assertIsInstance(out, brain_view.Refused, str(out)[:80])
+        return out.reason
+
+    def test_file_of_an_older_message_refused(self):
+        for kind in brain_view.DOC_KINDS:
+            with self.subTest(kind=kind):
+                self.box.entries = []
+                self.put(kind, "Old text", att_id="old")
+                self.box.entries = []
+                self.box.add("new", b"other", kind=kind)
+                self.box.write(turn="turn-2")
+                spy = SpyOpen(self)
+                self.assertEqual(self.reason("old"), "turn_changed")
+                self.assertEqual(self.reason("old", "turn-2"), "unknown_id")  # still on the disk
+                self.assertEqual(spy.under(self.box.root), [])
+
+    def test_changed_file_refused(self):
+        for kind in brain_view.DOC_KINDS:
+            with self.subTest(kind=kind):
+                self.box.entries = []
+                path = self.put(kind, "Text")
+                data = path.read_bytes()
+                path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))  # same length
+                self.assertEqual(self.reason(), "sha_mismatch")
+
+    def test_size_mismatch_refused(self):
+        self.put("docx", "Text")
+        self.box.entries[0]["bytes"] += 1
+        self.box.write()
+        self.assertEqual(self.reason(), "size_mismatch")
+
+    def test_gate_refusal_gives_no_text(self):
+        secret = "gate line that nobody may see"
+        for kind, data, reason in (("docx", office("docx", secret) + b"tail", "not_office:zip"),
+                                   ("pptx", b"front" + office("pptx", secret), "not_office:zip"),
+                                   ("docx", office("pptx", secret), None), ("pptx", office("docx", secret), None),
+                                   ("pdf", office("docx", secret), None), ("docx", pdf(show(secret.encode())), None)):
+            with self.subTest(kind=kind, reason=reason):
+                self.box.entries = []
+                self.put(kind, data=data)
+                got = self.reason()
+                self.assertNotIn("gate line", got)
+                self.assertNotEqual(got, "unreadable")
+                if reason:
+                    self.assertEqual(got, reason)
+
+    def test_dora_text_in_a_file_refused(self):
+        word = dora_screen.load_deny()[2][0][0]
+        for kind in brain_view.DOC_KINDS:
+            with self.subTest(kind=kind):
+                self.box.entries = []
+                self.put(kind, "First", "About " + word)
+                self.assertTrue(self.reason().startswith("screen:"))
+
+    def test_bait_in_a_file_caught(self):
+        for kind in brain_view.DOC_KINDS:
+            with self.subTest(kind=kind):
+                self.box.entries = []
+                self.put(kind, "Hello", "bait77")
+                self.assertEqual(self.reason(honey=Honey("bait77")), "security_stop")
+                self.assertIsInstance(self.get(honey=Honey("other")), brain_view.Document)
+
+    def test_bait_after_the_cut_and_failing_matcher_caught(self):
+        self.put("docx", "start", "x" * 200, "bait77")
+        with mock.patch.object(brain_view, "MAX_TEXT", 50):
+            self.assertNotIn("bait77", self.get().text)
+            self.assertEqual(self.reason(honey=Honey("bait77")), "security_stop")
+        for broken in (object(), mock.Mock(hit=mock.Mock(side_effect=ValueError)), mock.Mock(hit=lambda _t: None)):
+            self.assertEqual(self.reason(honey=broken), "security_stop")
+
+    def test_text_over_the_cap_cut_and_said_so(self):
+        self.put("docx", "y" * (brain_view.MAX_TEXT + 500))
+        whole = attached_text.read(self.box.root.joinpath("d.docx").read_bytes(), "docx", "", "").text
+        got = self.get()
+        self.assertEqual(got.notice, f"Metin uzun: {len(whole)} karakterin yalnız ilk {brain_view.MAX_TEXT} karakteri burada.")
+        self.assertEqual(got.text, got.notice + "\n\n" + whole[:brain_view.MAX_TEXT])
+        self.assertLess(len(got.text), bt.CONTENT_CAP)
+
+    def test_text_of_all_three_kinds_returned(self):
+        for kind in brain_view.DOC_KINDS:
+            with self.subTest(kind=kind):
+                self.box.entries = []
+                self.put(kind, "First line", "Second line")
+                got = self.get()
+                self.assertIsInstance(got, brain_view.Document, str(got)[:80])
+                self.assertLess(got.text.index("First line"), got.text.index("Second line"))
+                self.assertEqual(got.notice, "")
+
+    def test_missing_library_refused(self):
+        for kind in ("docx", "pptx"):
+            with self.subTest(kind=kind), mock.patch.dict(sys.modules, {kind: None}):
+                self.box.entries = []
+                self.put(kind, "Text")
+                self.assertEqual(self.reason(), "library_missing")
+
+    def test_unread_parts_of_a_pdf_are_said_to_the_user_and_the_model(self):
+        note = b"/Contents 5 0 R/Annots[<</Subtype/Text/Contents(Salih)>>]"
+        self.put("pdf", data=pdf(show(b"Shown"), b"", swap=(b"/Contents 5 0 R", note)))
+        got = self.get()
+        self.assertEqual(got.notice, "Bu PDF'te yorum ya da form alanı var, onları okumadım. "
+                                     "Bu PDF'in 2 sayfasının 1 tanesinde okunur metin yok (sayfa 2).")
+        self.assertTrue(got.text.startswith(got.notice + "\n\n[sayfa 1]\nShown"))
+
+    def test_other_kinds_and_readers_stay_apart(self):
+        self.box.add("p", png())
+        self.box.add("x", b"PK", kind="xlsx")
+        for kind in brain_view.DOC_KINDS:
+            self.put(kind, data=png(), att_id=kind)
+        spy, viewer = SpyOpen(self), self.box.viewer()
+        for att_id in ("p", "x"):
+            self.assertEqual(self.reason(att_id), "unsupported")
+        for kind in brain_view.DOC_KINDS:
+            self.assertEqual(viewer.view(kind, "turn-1"), brain_view.Refused("unsupported"))
+            self.assertEqual(viewer.read_xlsx(kind, "turn-1"), brain_view.Refused("unsupported"))
+        self.assertEqual(spy.under(self.box.root), [])
+
+    def test_file_reached_through_a_link_refused(self):
+        self.put("docx", "Text")
+        link = self.box.tmp / "j"
+        try:
+            import _winapi
+            _winapi.CreateJunction(str(self.box.root), str(link))
+        except (ImportError, AttributeError):
+            os.symlink(self.box.root, link, target_is_directory=True)
+        spy = SpyOpen(self)
+        viewer = brain_view.Viewer(str(self.box.manifest), str(link))  # a link above the attachment root
+        self.assertEqual(viewer.read_text("d", "turn-1", None), brain_view.Refused("unsafe_path"))
+        self.assertEqual(spy.under(self.box.root), [])
+
+    def test_read_text_never_raises(self):
+        path = self.put("docx", "Text")
+        viewer = self.box.viewer()
+        values = list(HOSTILE_TEXT) + list(HOSTILE_PATH_PARTS) + [None, 3, b"x", ["x"], {"x": 1}]
+        each(self, values, lambda v: self.assertIsInstance(viewer.read_text(v, "turn-1", None), brain_view.Refused))
+        each(self, values, lambda v: self.assertEqual(viewer.read_text("d", v, None), brain_view.Refused("turn_changed")))
+        self.assertEqual(brain_view.Viewer().read_text("d", "turn-1", None), brain_view.Refused("no_attachment"))
+        with mock.patch.object(attached_text, "read", side_effect=RuntimeError):
+            self.assertEqual(self.reason(), "unreadable")
+        path.unlink()
+        self.assertEqual(self.reason(), "unsafe_path")
 
 
 class StaticTests(unittest.TestCase):
@@ -455,7 +663,8 @@ class StaticTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 mods |= {node.module} | {node.module + "." + a.name for a in node.names}
         self.assertEqual(mods, {"base64", "hashlib", "json", "os", "re", "stat", "dataclasses",
-                                "dataclasses.dataclass", "jarvis", "jarvis.image_header"})
+                                "dataclasses.dataclass", "jarvis", "jarvis.image_header",
+                                "jarvis.attached_text"})
         for word in ("brain" + "_fs", "brain" + "_tools", "environ", "getenv", "subprocess", "socket", "def heartbeat"):
             self.assertNotIn(word, self.SOURCE)
 

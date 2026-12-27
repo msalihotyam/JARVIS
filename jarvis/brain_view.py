@@ -13,6 +13,11 @@ XLSXSRC1: the manifest may also name this turn's .xlsx files. view() refuses
 them as "unsupported"; read_xlsx() gives the bytes of one after the same id,
 path, cap and sha256 checks, plus the manifest's byte count. The bytes are not
 opened as a workbook here, and no text of them leaves this module.
+
+OFFICESRC1: the manifest may also name this turn's .docx, .pdf and .pptx files. view() and
+read_xlsx() refuse them; read_text() gives the text of one after the same checks, on a file that
+is reached without any link from the drive down. The text starts with a notice for each thing
+that is missing from it (cut at MAX_TEXT, unread parts), so the model reads the notice first.
 """
 
 import base64
@@ -23,14 +28,16 @@ import re
 import stat
 from dataclasses import dataclass
 
-from jarvis import image_header
+from jarvis import attached_text, image_header
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_SIDE = 8000
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_ATTACHMENTS = 64
+MAX_TEXT = 24_000  # characters of a document; with the notice below the tool answer's own cap
 KINDS = ("png", "jpeg", "webp")  # what view() shows
 FILE_KINDS = ("xlsx",)  # what read_xlsx() reads, never an image
+DOC_KINDS = ("docx", "pdf", "pptx")  # what read_text() reads, never an image
 ENTRY_KEYS = {"id", "sha256", "bytes", "kind", "rel_path"}
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -44,6 +51,12 @@ _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 @dataclass(frozen=True)
 class Refused:
     reason: str
+
+
+@dataclass(frozen=True)
+class Document:
+    text: str  # what the model gets: the notice, if any, then the text of the file
+    notice: str  # what is missing from the text, "" when nothing is
 
 
 def _no_dupes(pairs):
@@ -74,7 +87,7 @@ def _entry(item):
     if (type(item["id"]) is not str or not _ID.fullmatch(item["id"])
             or type(item["sha256"]) is not str or not _SHA.fullmatch(item["sha256"])
             or type(size) is not int or not 0 < size <= MAX_BYTES
-            or item["kind"] not in KINDS + FILE_KINDS or _parts(item["rel_path"]) is None):
+            or item["kind"] not in KINDS + FILE_KINDS + DOC_KINDS or _parts(item["rel_path"]) is None):
         return None
     return item
 
@@ -101,12 +114,19 @@ def parse_manifest(data):
         return None
 
 
+def _hit(honey, text):
+    try:
+        return honey.hit(text) is not False
+    except Exception:  # a failing matcher counts as a hit
+        return True
+
+
 def _linked(st):
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE)
 
 
 class Viewer:
-    """The injected viewer: turn(), view(id, turn) and read_xlsx(id, turn); every answer a value or a Refused."""
+    """The injected viewer: turn(), view, read_xlsx and read_text; every answer a value or a Refused."""
 
     def __init__(self, manifest_path=None, att_root=None):
         ok = all(type(p) is str and "\x00" not in p and os.path.isabs(p) for p in (manifest_path, att_root))
@@ -146,6 +166,32 @@ class Viewer:
         except Exception:  # as in view
             return Refused("unreadable")
 
+    def read_text(self, attachment_id, turn, honey):
+        """-> a Document of this turn's attached .docx, .pdf or .pptx or Refused; honey as in the brain's
+        tools: a matcher with hit(text), or None for no bait check. A hit or a failing matcher is refused."""
+        try:
+            found = self._checked(attachment_id, turn, DOC_KINDS)
+            if isinstance(found, Refused):
+                return found
+            entry, data = found
+            if len(data) != entry["bytes"]:
+                return Refused("size_mismatch")
+            got = attached_text.read(data, entry["kind"], self._path(entry), entry["sha256"])
+            if isinstance(got, attached_text.Refused):
+                return Refused(got.reason)
+            if honey is not None and _hit(honey, got.text):  # the whole text, before the cut
+                return Refused("security_stop")
+            notes = list(got.notes)
+            if len(got.text) > MAX_TEXT:
+                notes.append(f"Metin uzun: {len(got.text)} karakterin yalnız ilk {MAX_TEXT} karakteri burada.")
+            notice = " ".join(notes)
+            return Document((notice + "\n\n" if notice else "") + got.text[:MAX_TEXT], notice)
+        except Exception:  # as in view
+            return Refused("unreadable")
+
+    def _path(self, entry):
+        return os.path.join(self._root, *_parts(entry["rel_path"]))
+
     def _checked(self, attachment_id, turn, kinds):
         """(entry, its bytes) of an attachment of this turn and of one of the kinds, or Refused."""
         manifest = self._read_manifest()
@@ -156,10 +202,12 @@ class Viewer:
         entry = manifest[1].get(attachment_id) if type(attachment_id) is str else None
         if entry is None:
             if kinds is KINDS and not any(e["kind"] in KINDS for e in manifest[1].values()):
-                return Refused("no_attachment")  # only workbooks: the turn has no image at all
+                return Refused("no_attachment")  # only files: the turn has no image at all
             return Refused("unknown_id")
         if entry["kind"] not in kinds:  # before the file is opened
             return Refused("unsupported")
+        if entry["kind"] in DOC_KINDS and not attached_text.plain_file(self._path(entry)):
+            return Refused("unsafe_path")
         data = self._read(_parts(entry["rel_path"]))
         if isinstance(data, Refused):
             return data

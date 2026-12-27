@@ -4,8 +4,9 @@ The manifest sits at ``<service root>/talk/state/brain_turns/current.json`` and 
 under ``<service root>/data/talk_attachments``; both paths must be refused to the brain by its file
 exclusions (checked like the tool call records), else brain_session.Refused("att_not_excluded").
 The attachment source is injected: any object with ``for_entry(entry_id)`` answering records with
-attachment_id, sha256, bytes, kind and rel_path. Only png, jpg (as "jpeg"), webp and
-xlsx enter (XLSXSRC1: an xlsx is listed, never viewable as an image); every entry must pass
+attachment_id, sha256, bytes, kind and rel_path. Only png, jpg (as "jpeg"), webp,
+xlsx, docx, pdf and pptx enter (XLSXSRC1, OFFICESRC1: a file is listed, never viewable as an
+image); every entry must pass
 brain_view.parse_manifest. The only writes: the turns folder, one temp file in it and its replace
 onto current.json. Nothing here raises; a failed write is one log line.
 """
@@ -21,7 +22,8 @@ from jarvis import brain_fs, brain_session, brain_view
 TURN_REL = "talk/state/brain_turns/current.json"
 ATT_REL = "data/talk_attachments"
 KIND_MAP = {"png": "png", "jpg": "jpeg", "webp": "webp"}  # the viewable kinds
-FILE_KIND_MAP = {"xlsx": "xlsx"}  # listed for brain_view.Viewer.read_xlsx only
+FILE_KIND_MAP = {"xlsx": "xlsx",  # listed for brain_view.Viewer.read_xlsx only
+                 "docx": "docx", "pdf": "pdf", "pptx": "pptx"}  # listed for brain_view.Viewer.read_text only
 EMPTY = {"version": 1, "turn": "", "attachments": []}
 
 _log = logging.getLogger(__name__)

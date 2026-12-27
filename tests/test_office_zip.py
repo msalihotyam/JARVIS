@@ -49,6 +49,7 @@ def pack(*members: dict, **end) -> bytes:
     """A ZIP whose every record can be told to lie."""
     out, central = b"", b""
     for m in members:
+        out += m.get("before", b"")  # bytes that no member claims
         nb, body = m["name"].encode("utf-8"), m["data"]
         method, flags = m.get("method", 8), m.get("flags", 0)
         if method == 8:
@@ -65,6 +66,7 @@ def pack(*members: dict, **end) -> bytes:
         central += struct.pack("<4s6H3L5H2L", m.get("sig", b"PK\x01\x02"), 20, 20, flags, method, 0, 0, crc,
                                len(packed), usize, len(nb), len(extra), len(note), m.get("disk", 0), 0, 0,
                                at) + nb + extra + note
+    out += end.get("after", b"")
     count = end.get("count", len(members))
     pad = end.get("pad", b"")
     return (out + central + pad + struct.pack(
@@ -346,6 +348,20 @@ class ArchiveTests(Gate):
 
     def test_data_cannot_run_into_the_directory(self):
         self.bad(docx(member("word/x.xml", flags=8, method=0, local=(0, 0, 0))))
+
+    def test_bytes_that_no_member_claims(self):
+        spare = member("word/x.xml", b"<a>hidden</a>")
+        hidden = pack(spare)[:-22]
+        for extra in (b"\0", b"MZ", hidden):
+            first, *rest = parts(spare)
+            forms = {"before the first": pack({**first, "before": extra}, *rest),
+                     "between two": pack(first, *rest[:-1], {**spare, "before": extra}),
+                     "before the directory": pack(first, *rest, after=extra)}
+            for where, raw in forms.items():
+                with self.subTest(where=where, extra=extra[:4]):
+                    self.bad(raw)
+                    self.assertEqual(office_zip.check_for_reading(raw, "a.docx"), Refused("not_office:zip"))
+        self.bad(pack(count=0, after=b"spare"))
 
     def test_member_data(self):
         for lie in ({"crc": 1}, {"usize": 3}, {"usize": 5}, {"tail": b"x"}, {"usize": 5, "method": 0}):

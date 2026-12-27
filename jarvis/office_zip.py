@@ -330,7 +330,7 @@ def _extra(raw: bytes, at: int, stop: int) -> None:
 
 
 def _starts(raw: bytes, members: list[_Member]) -> dict[str, int]:
-    """Where each member's data begins; headers must agree, bytes not be shared."""
+    """Where each member's data begins; headers must agree, bytes not be shared or unclaimed."""
     starts: dict[str, int] = {}
     spans: list[tuple[int, int]] = []
     extras: list[tuple[int, int]] = []
@@ -357,8 +357,9 @@ def _starts(raw: bytes, members: list[_Member]) -> dict[str, int]:
         spans.append((m.at, stop))
     spans.sort()
     directory = _END.unpack_from(raw, len(raw) - _END.size)[6]
-    for (_, stop), (after, _) in zip(spans, spans[1:] + [(directory, directory)]):
-        if stop > after:
+    # The members fill the file from its first byte to the directory: none shares a byte, none is left over.
+    for (_, stop), (after, _) in zip([(0, 0), *spans], [*spans, (directory, directory)]):
+        if stop != after:
             raise _No("not_office:zip")
     for at, stop in extras:  # only now: no two share bytes, so the walk is bounded by the file
         _extra(raw, at, stop)

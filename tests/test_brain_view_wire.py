@@ -2,16 +2,20 @@
 Fake subprocess.Popen, fake attachment source and temp folders only; no process, CLI or network."""
 
 import json
+import os
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from jarvis import brain_runtime as br
-from jarvis import brain_port, brain_serve, brain_turn_manifest, brain_view, talk_attach_index
+from jarvis import brain_port, brain_serve, brain_turn_manifest, brain_view, dora_screen, talk_attach_index
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS
 from tests.test_brain_runtime import PACKET, Base
 from tests.test_brain_serve import INIT, Case, frame
+from tests.test_brain_view import png
+from tests.test_pdf_read import pdf, show
 
 
 def rec(aid, kind, sha="a"):
@@ -60,8 +64,45 @@ class WireTest(Base):
         self.wired(Source({"e1": [rec("id%d" % i, k) for i, k in enumerate(kinds)]})).ask(PACKET, "e1")
         doc = self.seen[0]
         self.assertEqual([(a["id"], a["kind"]) for a in doc["attachments"]],
-                         [("id1", "xlsx"), ("id7", "jpeg"), ("id8", "png"), ("id9", "webp")])
+                         [("id0", "pdf"), ("id1", "xlsx"), ("id2", "docx"), ("id7", "jpeg"), ("id8", "png"), ("id9", "webp")])
         self.assertIsNotNone(brain_view.parse_manifest(json.dumps(doc).encode("utf-8")))
+
+    def test_file_from_a_dora_chat_is_never_listed(self):  # OFFICESRC1
+        source = Source({"e1": [rec("d%d" % i, k) for i, k in enumerate(brain_view.DOC_KINDS)]})
+        port = self.wired(source)
+        out = port.ask(PACKET + "\n" + dora_screen.load_deny()[2][0][0], "e1")
+        self.assertEqual((type(out), out.code), (brain_port.Failure, "dora"))
+        self.assertEqual((source.asked, self.seen, self.calls), ([], [], []))  # no manifest was made for it
+        self.assertFalse(self.manifest.exists() and self.left()["attachments"])
+        port.ask(PACKET, "e2")  # the next message does not list the files of that one
+        self.assertEqual([d["attachments"] for d in self.seen], [[]])
+
+    def test_document_of_each_setup_is_read_in_its_own_message_only(self):  # OFFICESRC1
+        index = talk_attach_index.AttachIndex(str(self.att), str(self.home / "index.jsonl"), lambda: 1.0)
+        # the window on the main computer, the window on the second one, a photo from the phone
+        setups = (("local", "in:pc:1", "a.pdf", pdf(show(b"Main"))), ("remote", "in:pc:2", "b.pdf", pdf(show(b"Second"))),
+                  ("telegram", "in:pc:tg.3", "c.png", png()))
+        ids = {}
+        for origin, entry, name, data in setups:
+            ids[origin] = index.add(data, name, origin, "dev-" + origin).attachment_id
+            self.assertEqual(len(index.bind("dev-" + origin, entry)), 1)
+        got = {}
+
+        def service():  # a worker thread of the service, whose folder is not the repository
+            for origin, entry, _name, _data in setups:
+                self.assertTrue(brain_turn_manifest.prepare(str(self.home), entry, index))
+                viewer = brain_view.Viewer(*brain_turn_manifest.paths(str(self.home)))
+                got[origin] = {key: viewer.read_text(aid, entry, None) for key, aid in ids.items()}
+        os.environ["PATH"] = str(self.home)  # Base empties the environment; PySide6 needs this name, the real one has it
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.home)
+        worker = threading.Thread(target=service)
+        worker.start()
+        worker.join()
+        for origin, text in (("local", "Main"), ("remote", "Second")):
+            self.assertIn(text, got[origin].pop(origin).text)
+        self.assertEqual(got["telegram"].pop("telegram"), brain_view.Refused("unsupported"))
+        self.assertEqual([r.reason for each in got.values() for r in each.values()], ["unknown_id"] * 6)
 
     def test_second_turn_never_holds_the_first_turns_ids(self):  # N3
         port = self.wired(Source({"e1": [rec("first", "png")], "e2": [rec("second", "webp", "b")]}))

@@ -106,7 +106,7 @@ class BehaviourTests(unittest.TestCase):
                  ["xlsx"], "xlsx"]
         recs = [SimpleNamespace(attachment_id="id%d" % i, sha256="c" * 64, bytes=1, kind=kind, rel_path="a.xlsx")
                 for i, kind in enumerate(kinds)]
-        self.assertEqual([(a["id"], a["kind"]) for a in self.listed(recs)], [("id15", "xlsx")])
+        self.assertEqual([(a["id"], a["kind"]) for a in self.listed(recs)], [("id0", "pdf"), ("id1", "docx"), ("id15", "xlsx")])
 
     def test_xlsx_over_the_cap_is_not_listed_and_costs_no_other(self):
         (self.home / "data" / "talk_attachments").mkdir(parents=True)
@@ -128,6 +128,23 @@ class BehaviourTests(unittest.TestCase):
         self.assertEqual(viewer.read_xlsx("att_1", viewer.turn()), data)
         self.assertTrue(tm.clear(str(self.home)))  # the turn is over
         self.assertEqual(viewer.read_xlsx("att_1", "e1"), brain_view.Refused("no_attachment"))
+
+    def test_attached_documents_are_listed_for_read_text_only(self):  # OFFICESRC1
+        root = self.home / "data" / "talk_attachments"
+        root.mkdir(parents=True)
+        recs = []
+        for kind in brain_view.DOC_KINDS:
+            (root / ("f." + kind)).write_bytes(b"bytes")
+            recs.append(SimpleNamespace(attachment_id=kind, sha256=hashlib.sha256(b"bytes").hexdigest(), bytes=5,
+                                        kind=kind, rel_path="f." + kind))
+        self.assertEqual([(a["id"], a["kind"]) for a in self.listed(recs)], [(k, k) for k in ("docx", "pdf", "pptx")])
+        viewer = brain_view.Viewer(*tm.paths(str(self.home)))
+        for kind in brain_view.DOC_KINDS:
+            self.assertEqual(viewer.view(kind, "e1"), brain_view.Refused("unsupported"))
+            self.assertNotIn(viewer.read_text(kind, "e1", None).reason, ("unsupported", "no_attachment", "unsafe_path"))
+        self.assertTrue(tm.clear(str(self.home)))  # the turn is over
+        for kind in brain_view.DOC_KINDS:
+            self.assertEqual(viewer.read_text(kind, "e1", None), brain_view.Refused("no_attachment"))
 
     def test_xlsx_only_turn_lists_the_file_and_no_image(self):
         (self.home / "data" / "talk_attachments").mkdir(parents=True)
