@@ -50,20 +50,28 @@ _ASK_KEYS = frozenset(("v", "id", "command", "shell", "folder", "pid", "born"))
 _ANSWER_KEYS = frozenset(("v", "id", "status", "text"))
 # What the card shows exactly as it runs: no tab, control, invisible, right-to-left or combining character.
 _PLAIN = re.compile("[ -~\u00a1-\u00ac\u00ae-\u017f]*")
-# Labels Windows prints a secret behind that the screen does not know, as _plain() writes them, without blanks.
+# Labels Windows prints a secret behind that the screen does not know, as _plain() writes them, without blanks and case.
 _LABELS = ("keycontent", "anahtaricerigi", "parola")
-# A secret behind its label, in text as _plain() writes it: a label word with its ending, then any run of characters that
-# are no letter and no digit, but not one plain blank alone, then a value; behind the common signs the value may be signs
-# too. "ifre" is sifre also where the code page has no s-cedilla. A false hit costs one output.
+# A label word with its ending, in text as _plain() writes it. "ifre" is sifre also where the code page has no s-cedilla.
+# "pin" is in many words (spin, mapping), so it has to start a word or a capital (UserPIN, SIMPin); the long labels count
+# inside a word too (PGPASSWORD).
 _GAP = r"[\W_]{0,8}"
+_LABEL = (r"(?:(?i:(?:pass(?:wd|GAP(?:word|phrase))|pwd|parola|ifre|secret|token|(?:api|access)GAPkey|keyGAP(?:content|material)"
+          r"|anahtar|kimlikGAPbilgi|connectionGAPstring)['\u2019\w]{0,40}(?:[-.\[]\w{1,40}\]?){0,4})"
+          r"|(?:(?<![^\W\d_])|(?<=[a-z])(?=P)|(?=Pin))"
+          r"(?i:pin(?:GAP(?:code|kod|no|num)\w{0,40}|\s?['\u2019\d_]\w{0,40}|s|i(?:m|niz)?)?))").replace("GAP", _GAP)
+# A secret behind its label: any run of characters that are no letter and no digit, but not one plain blank alone, then a
+# value; behind the common signs the value may be signs too. A false hit costs one output.
 _SECRET = re.compile(
-    r"(?:(?:pass(?:wd|GAP(?:word|phrase))|pwd|parola|ifre|secret|token|(?:api|access)GAPkey|keyGAP(?:content|material)"
-    r"|anahtar|kimlikGAPbilgi|connectionGAPstring)['\u2019\w]{0,40}(?:[-.\[]\w{1,40}\]?){0,4}"
-    r"|pin(?:GAP(?:code|kod|no|num)\w{0,40}|\s?['\u2019\d_]\w{0,40}|s|i(?:m|niz)?)?)"  # not every word that holds "pin"
-    r"(?:\s?\([^()\r\n]{0,40}\))?"
+    _LABEL + r"(?:\s?\([^()\r\n]{0,40}\))?"
     r"(?:[^\w:=\r\n]{0,80}[:=>|]\s*\S|[\"'`\])>*#]{0,8}(?:\s\s+|[\t\r\n])\S"
-    r"|(?! [^\W_])[\W_]++\w"
-    r"|[^\n]{0,200}\n\s*-{3})".replace("GAP", _GAP))  # the head of a table
+    r"|(?! [^\W_])[\W_]++\w)")
+# A label in the head of a table: there "pin" may have any ending (PINValue), only pinned and ping are no label.
+_HEAD = re.compile(_LABEL + r"(?i:(?!ned|g(?!\w)))")
+# The ending of a file's name is no value (spin.exe, token.py); what comes behind it may be one.
+_FILE = re.compile(
+    r"(?<=\w)\.(?i:exe|dll|sys|msi|lnk|py|pyc|pyi|js|ts|cs|cpp|java|go|rs|php|rb|sh|ps1|psm1|bat|cmd|vbs|txt|log|md|csv|json|xml|ya?ml"
+    r"|toml|ini|cfg|conf|html?|css|sql|db|pdf|docx?|xlsx?|pptx?|png|jpe?g|svg|zip)(?!\w)")
 # Every character the output may hold: ASCII, the Turkish letters, box drawing and a few signs. Closed on purpose: any
 # other one can hide a key, look like another letter or show nothing, so it withholds the whole output.
 _KNOWN = "\t\r\n -~çğıöşüÇĞİÖŞÜâîûÂÎÛ\u2500-\u257f€₺£§°±×÷·•…–—‘’“”«»"
@@ -236,14 +244,32 @@ def card_text(card):
 
 
 def _plain(text):
-    """text without case, the accents of the Turkish letters or the dots of the Turkish i."""
-    return text.translate(_ASCII).casefold()
+    """text without the accents of the Turkish letters or the dots of the Turkish i; its case stays."""
+    return text.translate(_ASCII)
+
+
+def _headed(plain):
+    """True when a label stands in the head of a table: the line above one that starts with --- or holds only dash groups
+    of any length. Above such dash groups a wrapped head may have three lines."""
+    head, blank = [], False
+    for line in map(str.strip, plain.split("\n")):
+        if not line:
+            blank = True
+            continue
+        groups = not line.replace("-", "").strip()
+        if (groups or line.startswith("---")) and any(map(_HEAD.search, head if groups else head[-1:])):
+            return True
+        head, blank = ([] if blank else head[-2:]) + [line], False
+    return False
 
 
 def _labelled(text):
-    """True when a secret stands behind its label in this one reading."""
+    """True when a secret stands behind its label, or a label in the head of a table, in this one reading."""
     plain = _plain(text)
-    return any(label in "".join(plain.split()) for label in _LABELS) or _SECRET.search(plain) is not None
+    if any(label in "".join(plain.casefold().split()) for label in _LABELS):
+        return True
+    plain = _FILE.sub("", plain)
+    return _SECRET.search(plain) is not None or _headed(plain)
 
 
 def _readings(said, marked):

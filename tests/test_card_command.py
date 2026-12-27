@@ -855,6 +855,48 @@ class OutputTest(Case):
                       "Password – hunter2", "Password — “hunter2”", "Password ... hunter2", "• Password\r\n• hunter2", "PIN │\t• 4826",
                       "┌──────────┬─────────┐\n│ Password │ User    │\n├──────────┼─────────┤\n│ hunter2  │ admin   │\n└──────────┴─────────┘")
 
+    def test_neg_a_label_in_the_head_of_any_table_is_withheld(self):
+        self.withheld(*(text.replace("\n", end) for end in ("\r\n", "\n") for text in (
+            "\nId Password User\n-- -------- ----\n 1 hunter2  bob \n\n",  # a row as PowerShell prints it, ConvertFrom-Csv too
+            "\nN Password User\n- -------- ----\n1 hunter2  bob \n\n", "\nNo Password User\n-- -------- ----\n1  hunter2  bob \n\n",
+            "\nId Name Password\n-- ---- --------\n1  bob  hunter2 \n\n", "\nPassword N\n-------- -\nhunter2  1\n\n",
+            "\nId Pin User\n-- --- ----\n1  481 bob \n\n", "\nA T UserPIN B\n- - ------- -\n1 2 4826    3\n\n",
+            "\nId AccessToken User\n-- ----------- ----\n1  hunter2     bob \n\n", "\nN \u015eifre Ad\n- ----- --\n1 abcde al\n\n",
+            "\nId PinValue User\n-- -------- ----\n1  4826     bob \n\n", "Id Password User\n\n  --   --------   ----  \n1 hunter2 bob",
+            "Id Password " + "Column " * 60 + "\n-- -------- " + "------ " * 60 + "\n1  hunter2",  # a wide one
+            "Id Password User\n-- -------- ----", "Id Password User\n---+--------+----\n1 hunter2 bob",
+            "\nPINValue User\n-------- ----\n4826     bob \n\n",
+            "\nId SIMPin User\n-- ------ ----\n1  4826   bob \n\n", "\nPinleri Ad\n------- --\n4826    al \n\n",
+            "\nId Password User\n    (son)       \n-- -------- ----\n 1 hunter2  bob \n\n")))  # a head that wraps
+        head, row = b"\r\nId Password User\r\n-- -------- ----\r\n", b" 1 hunter2  bob \r\n\r\n"
+        for parts in ((row, head), (head, row)):  # the head and its line in one stream, the row in the other
+            with self.subTest(parts=parts):
+                self.assertEqual(self.ran(FakeChild(*parts)), ("done", HELD.format(0, len(head + row))))
+
+    def passes(self, *texts):
+        for text in texts:
+            with self.subTest(text):
+                self.assertEqual(self.ran(FakeChild(text.encode()))[1], f"exit code 0\n[stdout]\n{text}\n[stderr]\n")
+
+    def test_a_table_without_a_label_and_a_list_pass(self):
+        self.passes("\r\nId Name User\r\n-- ---- ----\r\n 1 hunter2  bob\r\n", "the password was changed\n- by bob\n- today",
+                    "Id Name\n-- ----\n1  the password was changed", "Id Mapping User\n-- ------- ----\n1  a       bob",
+                    "N Pinned User\n- ------ ----\n1 True   bob", "Host Ping\n---- ----\npc1  12",
+                    "the password was changed\r\n\r\nId Name\r\n-- ----\r\n1  bob")
+
+    def test_a_word_that_only_holds_pin_and_a_file_name_pass(self):
+        self.passes("C:\\work\\spin.exe", "token.py", "pinned", "C:\\work\\spin.exe\r\nC:\\work\\token.py\r\n", "SPIN.EXE",
+                    "mapping: x", "spin-lock", "giri\u015f yap\u0131n. Sonra", "Pinned: 3", "client_secret.json", "Tokens.JSON", "Spin  4")
+
+    def test_neg_a_label_at_the_start_of_a_word_or_a_capital_is_withheld(self):
+        self.withheld("UserPIN \u2022 4826", "userPin: 4826", "user_pin=4826", "(PIN) 4826", "SIM2PIN: 4826", "kartP\u0130N: 4826", "SIMPin   : 4826",
+                      "PGPASSWORD=hunter2", "dbpassword: hunter2", "authtoken=x1")  # a long label counts inside a word too
+
+    def test_neg_a_file_ending_does_not_hide_a_value(self):
+        self.withheld("password.txt: hunter2", "C:\\a\\password.txt:1:hunter2", "password.txt\nhunter2", "password.txt\r\n\r\n\r\nhunter2",
+                      "token.py=x1", "password.hunter2", "password.txt.x1", "password.txt  hunter2", "PIN.4826", "Password: a.txt",
+                      "password .txt", "password.python3", "Password\nhunter2.txt")
+
     def test_one_plain_blank_is_no_separator(self):
         for text in ("Password hunter2", "the password is set", "PIN code changed", "│ the password was changed │", "• Password"):
             with self.subTest(text):
