@@ -1,5 +1,6 @@
 """TURNJOBLINK1: turn -> job root links on disk and the per-turn recovery state (temp dirs only)."""
 
+import json
 import os
 import pathlib
 import subprocess
@@ -10,7 +11,9 @@ import unittest
 from unittest import mock
 
 from jarvis import job_registry as jr
+from jarvis import job_sources
 from jarvis import turn_jobs as tj
+from jarvis.face.local_service import KeyedFile
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -95,6 +98,29 @@ class AppendTest(Base):
             os.ftruncate(fd, 0)
         with mock.patch.object(tj.os, "fsync", side_effect=cut):
             self.assertEqual(self.links.append(PC_TURN, "root1"), tj.Refused("io"))
+
+    def test_neg_the_file_itself_is_locked_while_a_line_is_written(self):
+        real, tried = os.fsync, []  # an older build knows only this lock
+
+        def fsync(fd):
+            with self.file.open("r+b") as other, jr._lock_deadline(0):
+                try:
+                    jr._lock(other.fileno())
+                    tried.append("free")
+                except PermissionError:
+                    tried.append("held")
+            real(fd)
+
+        with mock.patch.object(tj.os, "fsync", fsync):
+            self.assertIsNone(self.links.append(PC_TURN, "root1"))
+        self.assertEqual(tried, ["held"])
+
+    def test_neg_a_line_written_in_part_is_a_short_write(self):
+        real = os.write
+        with mock.patch.object(tj.os, "write", lambda fd, data: real(fd, data[:-5])):
+            self.assertEqual(self.links.append(PC_TURN, "root1"), tj.Refused("short write"))
+        self.assertIsNone(self.links.append(TG_TURN, "root2"))  # the torn tail is closed, the next link is whole
+        self.assertEqual(self.links.load(), ({TG_TURN: "root2"}, 1))
 
 
 class ReadTest(Base):
@@ -193,6 +219,263 @@ class RaceTest(Base):
         links, corrupt = self.links.load()
         self.assertEqual((len(links), corrupt), (400, 0))
         self.assertEqual(links["in:pc:p1-39"], "root-p1-39")
+
+
+NOW = 1_800_000_000.0  # the injected clock, in seconds; the talk record keeps milliseconds
+OLD, YOUNG = int((NOW - 31 * 86400) * 1000), int((NOW - 29 * 86400) * 1000)
+
+
+def row(turn, root="job-1"):
+    return json.dumps({"turn": turn, "root": root}, separators=(",", ":")).encode() + b"\n"
+
+
+def reply(turn, time=OLD, key="reply:", kind="reply", **more):
+    ident = turn[len("in:pc:"):]
+    return json.dumps({"key": key + ident, "kind": kind, "text": "tamam", "time": time, **more}).encode() + b"\n"
+
+
+class LongUse(unittest.TestCase):
+    """<talk>/pc_keyed.jsonl and <talk>/state/turn_jobs.jsonl as the service lays them out, with a small cap."""
+
+    CAP = 600
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name) / "talk" / "state"
+        self.dir.mkdir(parents=True)
+        self.file, self.new = self.dir / tj.LINKS_FILE, self.dir / tj.NEW_FILE
+        self.record = self.dir.parent / tj.RECORD_FILE
+        self.links = tj.FileTurnLinks(self.dir, clock=lambda: NOW)
+        cap = mock.patch.object(jr, "FILE_CAP", self.CAP)
+        cap.start()
+        self.addCleanup(cap.stop)
+
+    def fill(self, first=b"", ended=True):
+        """first, then linked turns up to the cap, each with a reply older than KEEP_S; returns the file's bytes."""
+        data, said = first, b""
+        for i in range(self.CAP):
+            line = row(f"in:pc:old-{i}")
+            if len(data) + len(line) > self.CAP:
+                break
+            data, said = data + line, said + reply(f"in:pc:old-{i}")
+        self.file.write_bytes(data)
+        self.record.write_bytes(said if ended else b"")
+        return data
+
+    def say(self, *lines):
+        with self.record.open("ab") as handle:
+            handle.write(b"".join(lines))
+
+    def stays(self, first):
+        """A message at the cap goes in, and of the old rows exactly first is still there."""
+        self.assertIsNone(self.links.append("in:pc:now", "job-now"))
+        self.assertEqual(self.file.read_bytes(), first + row("in:pc:now", "job-now"))
+        self.assertFalse(self.new.exists())
+
+    def refused(self, data):
+        self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("too large"))
+        self.assertEqual(self.file.read_bytes(), data)
+        self.assertFalse(self.new.exists())
+
+
+class RenewNegativeTest(LongUse):
+    def test_neg_an_open_turn_is_never_dropped(self):
+        first = row("in:pc:open") + row("in:pc:asked") + row("in:pc:young") + row("in:pc:twice") + row("in:pc:again")
+        self.fill(first)
+        self.say(reply("in:pc:asked", key="in:pc:", kind="text"),  # his message alone is no end
+                 reply("in:pc:young", YOUNG),
+                 reply("in:pc:twice", OLD), reply("in:pc:twice", YOUNG),  # the newest end counts, in either order
+                 reply("in:pc:again", YOUNG), reply("in:pc:again", OLD))
+        self.stays(first)
+
+    def test_neg_a_turn_that_ended_exactly_at_the_limit_stays(self):
+        first = row("in:pc:edge")
+        self.fill(first)
+        self.say(reply("in:pc:edge", int((NOW - tj.KEEP_S) * 1000)))
+        self.stays(first)
+
+    def test_neg_only_open_turns_at_the_cap_is_refused_and_nothing_is_written(self):
+        data = self.fill(ended=False)
+        with mock.patch.object(tj.os, "replace") as replace:
+            self.refused(data)
+        replace.assert_not_called()
+
+    def test_neg_an_unreadable_clock_or_record_drops_nothing(self):
+        data = self.fill()
+        self.links._clock = lambda: float("nan")
+        self.refused(data)
+        self.links._clock = lambda: NOW
+        with mock.patch.object(tj, "RECORD_CAP", self.record.stat().st_size - 1):
+            self.refused(data)
+        other = self.dir / "other"
+        os.link(self.record, other)  # a hard link: not the service's own plain file
+        self.refused(data)
+        os.unlink(other)
+        self.record.unlink()
+        self.refused(data)
+
+    def test_neg_a_damaged_record_row_ends_no_turn(self):
+        names = ["in:pc:extra", "in:pc:float", "in:pc:kind", "in:pc:torn", "in:pc:dupe", "in:pc:deep"]
+        first = b"".join(map(row, names))
+        self.CAP = jr.FILE_CAP = 2000
+        self.fill(first)
+        self.say(reply("in:pc:extra", more=1), reply("in:pc:float", float(OLD)), reply("in:pc:kind", kind="note"),
+                 reply("in:pc:torn")[:-3] + b"\n",
+                 b'{"key":"reply:x","key":"reply:dupe","kind":"reply","text":"a","time":1}\n',
+                 b"[" * 100_000 + b"\n", b"\xff\n", b"null\n", b"\n")
+        self.stays(first)
+
+    def test_neg_a_damaged_file_is_still_refused(self):
+        torn = b'{"turn":"in:pc:old-0","root":\n'  # names an ended turn: all its rows stay with it
+        first = torn + b"\xff\n" + row("in:pc:bad", "job/../1")
+        self.fill(first)
+        self.say(reply("in:pc:bad"))
+        states = [tj.turn_state(self.dir, t) for t in ("in:pc:old-0", "in:pc:bad")]
+        self.assertEqual(states, [tj.NOT_STOPPED, tj.UNKNOWN])  # the last row of a turn wins
+        self.stays(first + row("in:pc:old-0"))
+        self.assertEqual(self.links.load()[1], 3)
+        self.assertEqual([tj.turn_state(self.dir, t) for t in ("in:pc:old-0", "in:pc:bad")], states)
+        past = self.fill() + b"x" * jr.FILE_CAP
+        self.file.write_bytes(past)
+        self.refused(past)
+        self.assertEqual(self.links.load(), tj.Refused("too large"))
+
+    def test_neg_a_torn_tail_stays_and_its_turn_stays(self):
+        self.fill()
+        tail = b'{"turn":"in:pc:old-2"'
+        self.file.write_bytes(self.file.read_bytes()[:-20] + tail)
+        self.assertIsNone(self.links.append("in:pc:now", "job-now"))
+        lines = self.file.read_bytes().split(b"\n")
+        self.assertEqual(lines[0] + b"\n", row("in:pc:old-2"))
+        self.assertTrue(lines[1].endswith(tail + b"\xff"))
+        self.assertEqual((lines[2] + b"\n", lines[3:]), (row("in:pc:now", "job-now"), [b""]))
+
+    def test_neg_a_cut_while_the_file_is_made_new_loses_nothing(self):
+        """The process ends (or the disk refuses) at each step; the file is the old or the new one, then the next call."""
+        class Cut(BaseException):
+            pass
+        real = tj.os.replace
+
+        def after(*args):
+            real(*args)
+            raise Cut
+        first = row("in:pc:open")
+        for error in (Cut, OSError):
+            for step, hit in (("fsync", mock.Mock(side_effect=error)), ("unlink", mock.Mock(side_effect=error)),
+                              ("replace", mock.Mock(side_effect=error)), ("replace", after)):
+                with self.subTest(step=step, error=error.__name__, after=hit is after):
+                    data = self.fill(first)
+                    with mock.patch.object(tj.os, step, hit):
+                        if error is Cut or hit is after:
+                            self.assertRaises(Cut, self.links.append, "in:pc:cut", "job-cut")
+                        else:
+                            self.assertEqual(self.links.append("in:pc:cut", "job-cut"), tj.Refused("io"))
+                    self.assertEqual(self.file.read_bytes(), first if hit is after else data)
+                    self.stays(first)
+
+    def test_neg_a_half_written_new_file_never_takes_the_place(self):
+        data = self.fill()
+        self.new.write_bytes(b"left by a cut")
+        real = tj.os.fsync
+
+        def short(fd):
+            os.ftruncate(fd, 0)
+            real(fd)
+        first = row("in:pc:open")
+        data = self.fill(first)
+        with mock.patch.object(tj.os, "fsync", short):
+            self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("io"))
+        self.assertEqual(self.file.read_bytes(), data)
+        self.stays(first)
+
+    def test_neg_a_lock_file_that_is_not_plain_is_refused(self):
+        other = self.dir / "other"
+        other.write_bytes(b"")
+        os.link(other, self.dir / tj.LOCK_FILE)
+        self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("not a plain file"))
+        self.assertFalse(self.file.exists())
+
+    def test_neg_no_file_to_make_new(self):
+        self.assertFalse(self.links._renew())
+        self.assertFalse(self.new.exists())
+
+    def test_neg_the_lock_file_is_held_while_the_file_is_made_new(self):
+        self.fill()
+        real, tried = os.replace, []
+
+        def replace(src, dst):
+            with (self.dir / tj.LOCK_FILE).open("r+b") as other, jr._lock_deadline(0):  # another writer, no wait
+                try:
+                    jr._lock(other.fileno())
+                    tried.append("free")
+                except PermissionError:
+                    tried.append("held")
+            real(src, dst)
+
+        with mock.patch.object(tj.os, "replace", replace):
+            self.stays(b"")
+        self.assertEqual(tried, ["held"])
+
+    def test_neg_two_writers_at_the_cap_lose_no_row(self):
+        """Threads here and two processes, each write at the cap: every open row and every new row is there once."""
+        self.CAP = jr.FILE_CAP = 6000
+        first = b"".join(row(f"in:pc:open-{i}") for i in range(5))
+        self.fill(first)
+        code = ("import sys; from jarvis import job_registry as jr, turn_jobs as tj\n"
+                "jr.FILE_CAP = 6000\n"
+                "l = tj.FileTurnLinks(sys.argv[1], clock=lambda: %r)\n"
+                "sys.exit(any(l.append(f'in:pc:{sys.argv[2]}-{i}', 'job-1') for i in range(20)))" % NOW)
+        results = []
+        threads = [threading.Thread(target=lambda n=n: results.extend(
+            self.links.append(f"in:pc:t{n}-{i}", "job-1") for i in range(20))) for n in range(2)]
+        procs = [subprocess.Popen([sys.executable, "-c", code, str(self.dir), f"p{n}"], cwd=ROOT) for n in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual([p.wait(60) for p in procs], [0, 0])
+        self.assertEqual(results, [None] * 40)
+        got = self.file.read_bytes()
+        self.assertTrue(got.startswith(first))
+        self.assertEqual(sorted(got[len(first):].splitlines(True)),
+                         sorted(row(f"in:pc:{who}-{i}") for who in ("p0", "p1", "t0", "t1") for i in range(20)))
+
+
+class RenewTest(LongUse):
+    def test_the_file_is_made_new_only_at_the_cap(self):
+        self.fill()
+        self.file.write_bytes(row("in:pc:old-0"))
+        self.stays(row("in:pc:old-0"))
+
+    def test_a_reader_holding_the_file_only_delays_it(self):
+        self.fill()
+        busy = mock.Mock(side_effect=[PermissionError(13, "busy"), None])
+        with mock.patch("jarvis.talk_remaining.time.sleep") as sleep, mock.patch.object(tj.os, "replace", busy):
+            self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("too large"))  # a replace in name only
+        self.assertEqual((busy.call_count, sleep.call_count), (2, 1))
+
+    def test_a_message_after_the_cap_is_answered(self):
+        """Real size, the real talk record writer and the brain wrapper: PC and phone messages after 4 MiB."""
+        mock.patch.stopall()
+        self.assertEqual(jr.FILE_CAP, 4 * 1024 * 1024)
+        turns = [f"in:pc:{i % 7:016x}-{i:09d}" for i in range(4 * 1024 * 1024 // len(row(PC_TURN, "0" * 32)))]
+        self.file.write_bytes(b"".join(row(t, "0" * 32) for t in turns))
+        self.record.write_bytes(b"".join(reply(t, 1_600_000_000_000 + i) for i, t in enumerate(turns[2:])))
+        record = KeyedFile(self.record)
+        line = {"key": "reply:" + turns[1][6:], "kind": "reply", "text": "g\u00fcnayd\u0131n \ud800",
+                "time": 1_600_000_000_000}
+        self.assertEqual(record.append(line["key"], line), "ok")
+        before = self.record.read_bytes()
+
+        class Port:
+            def ask(self, text, entry=""):
+                return "answer to " + text
+        brain = job_sources.BrainTurns(Port(), job_sources.make(self.dir))
+        self.assertEqual([brain.ask("a", entry=PC_TURN), brain.ask("b", entry=TG_TURN)], ["answer to a", "answer to b"])
+        links, corrupt = tj.FileTurnLinks(self.dir).load()
+        self.assertEqual((sorted(links), corrupt), (sorted([turns[0], PC_TURN, TG_TURN]), 0))
+        self.assertEqual(self.record.read_bytes(), before)  # the talk itself is only read
 
 
 class StaticTest(unittest.TestCase):

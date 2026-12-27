@@ -103,14 +103,14 @@ class RefusalTests(_Case):
                 self.refused(store.open("a" + ch + "b"), "title_control_character")
         self.assertEqual(store.topics, ("Genel",))
 
-    def test_topic_cap_refused(self):
+    def test_the_cap_of_topics_has_its_own_word(self):
         store = self.healthy()
         with mock.patch.object(tt, "MAX_TOPICS", 3):
             store.open("a")
             store.open("b")
             before = self.raw()
-            self.refused(store.open("c"), "too_many_topics")
-            self.refused(store.apply(chat("c"), ()), "too_many_topics")
+            self.refused(store.open("c"), "topics_full")
+            self.refused(store.apply(chat("c"), ()), "topics_full")
             self.assertEqual((store.topics, store.focus.topic, self.raw()), (("Genel", "a", "b"), "b", before))
             self.assertEqual(store.open("a").topic, "a")  # an existing one still opens
 
@@ -265,19 +265,43 @@ class UnknownTurnTests(_Case):
         store.open("a")
         self.assertEqual((store.same_topic("in:pc:1"), store.topic_of("in:pc:1")), (False, "Genel"))
 
-    def test_full_store_refuses_and_keeps_every_binding(self):
+    def test_the_newest_bindings_stay_when_it_is_full(self):
         store = self.healthy()
         store.open("a")
-        with mock.patch.object(tt, "MAX_BOUND", 3):
-            for i in range(3):
-                self.assertEqual(store.bind("in:pc:%d" % i), "a")
-            before = self.raw()
-            self.refused(store.bind("in:pc:3"), "full")
-            self.assertEqual(self.raw(), before)
+        names = ["in:pc:%d" % i for i in range(12)]
+        with mock.patch.object(tt, "MAX_BOUND", 8):
+            for name in names[:8]:
+                self.assertEqual(store.bind(name), "a")
             store.open("b")
-            self.assertEqual(store.bind("in:pc:0"), "a")  # the oldest one: known, so it neither moves nor is refused
-            for store in (store, self.fresh()):
-                self.assertEqual([store.topic_of("in:pc:%d" % i) for i in range(4)], ["a", "a", "a", None])
+            before = self.raw()
+            self.assertEqual(store.bind("in:pc:0"), "a")  # the oldest one: known, so it neither moves nor makes room
+            self.assertEqual(self.raw(), before)
+            self.assertEqual(store.bind("in:pc:8"), "b")
+            for each_store in (store, self.fresh()):  # the oldest quarter went, the order lives through a reload
+                self.assertEqual([each_store.topic_of(n) for n in names[:9]], [None] * 2 + ["a"] * 6 + ["b"])
+                self.assertFalse(each_store.same_topic("in:pc:0"))
+            store = self.fresh()
+            for name in names[9:]:
+                self.assertEqual(store.bind(name), "b")
+            self.assertEqual([store.topic_of(n) for n in names], [None] * 4 + ["a"] * 4 + ["b"] * 4)
+
+    def test_neg_a_full_store_that_cannot_be_saved_keeps_every_binding(self):
+        store = self.healthy()
+        store.open("a")
+        with mock.patch.object(tt, "MAX_BOUND", 4):
+            for i in range(4):
+                store.bind("in:pc:%d" % i)
+            before = self.raw()
+            with mock.patch.object(tt.os, "replace", side_effect=OSError(28, "full disk")):
+                self.assertIsInstance(store.bind("in:pc:4"), tt.Refused)
+            self.assertEqual(self.raw(), before)
+            self.assertEqual([self.fresh().topic_of("in:pc:%d" % i) for i in range(5)], ["a"] * 4 + [None])
+
+    def test_the_smallest_full_store_still_binds(self):
+        store = self.healthy()
+        with mock.patch.object(tt, "MAX_BOUND", 1):
+            self.assertEqual([store.bind("in:pc:0"), store.bind("in:pc:1")], ["Genel", "Genel"])
+            self.assertEqual([self.fresh().topic_of("in:pc:%d" % i) for i in range(2)], [None, "Genel"])
 
     def test_prune_makes_room_and_a_pruned_turn_binds_again(self):
         store = self.healthy()

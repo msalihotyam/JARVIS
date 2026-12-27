@@ -5,7 +5,9 @@ brain call, under the JOBREG1 stop-mark file rules: plain file (no reparse
 point, no hardlink, no swap), cross-process lock, fsync, a line of at most 128
 bytes with its newline, the 4 MiB file cap, strict ASCII JSON. The reader maps
 turn -> root (the last line of a turn wins); turn_state() tells recovery
-whether a turn's job root was stopped. A turn id is the record key K44
+whether a turn's job root was stopped. Before a line would pass the file cap the
+file is written new without the rows of turns that ended more than KEEP_S ago; an
+open or unknown turn keeps its rows (LONGCAPS1). A turn id is the record key K44
 "in:pc:<id>": a window turn "<boot hex>-<n>", a phone turn "tg.<uid>".
 No network, nothing sent. No public function raises: a failure is Refused.
 """
@@ -14,12 +16,19 @@ import json
 import os
 import re
 import threading
+import time
 
 from jarvis import job_registry as jr
 from jarvis import talk_boundary as tb
 from jarvis import talk_recover
+from jarvis.talk_remaining import _retry_busy
 
 LINKS_FILE = "turn_jobs.jsonl"
+LOCK_FILE = LINKS_FILE + ".lock"  # held by every writer: Windows replaces no open file, so its own lock cannot cover that
+NEW_FILE = LINKS_FILE + ".new"
+RECORD_FILE = "pc_keyed.jsonl"  # the talk record beside <talk_state>, only read here
+RECORD_CAP = 256 * 1024 * 1024  # a larger record is not read: then no turn counts as ended
+KEEP_S = 30 * 24 * 3600
 STOPPED = "stopped"
 NOT_STOPPED = "not_stopped"
 UNKNOWN = "unknown"
@@ -54,11 +63,11 @@ def _link(line):
 class FileTurnLinks:
     """<talk_state>/turn_jobs.jsonl; constructing it does no I/O."""
 
-    def __init__(self, talk_state):
-        self._dir = talk_state
+    def __init__(self, talk_state, clock=time.time):
+        self._dir, self._clock = talk_state, clock
 
-    def _path(self):
-        return os.path.join(os.fspath(self._dir), LINKS_FILE)
+    def _path(self, *name):
+        return os.path.join(os.fspath(self._dir), *(name or (LINKS_FILE,)))
 
     def append(self, turn, root):
         """None once the link is durable, or Refused."""
@@ -70,32 +79,103 @@ class FileTurnLinks:
         if len(line) > jr.LINE_CAP:
             return Refused("line too long")
         try:
-            with _APPEND_LOCK:  # threads of this process; jr._lock covers other processes
-                fd = jr._open_plain(self._path(), os.O_RDWR | os.O_APPEND | os.O_CREAT)
-                if isinstance(fd, Refused):
-                    return fd
+            with _APPEND_LOCK:  # threads of this process; the lock file covers other processes
+                held = jr._open_plain(self._path(LOCK_FILE), os.O_RDWR | os.O_CREAT)
+                if isinstance(held, Refused):
+                    return held
                 try:
-                    jr._lock(fd)
+                    jr._lock(held)
                     try:
-                        size = os.fstat(fd).st_size
-                        if size > 0:
-                            os.lseek(fd, size - 1, os.SEEK_SET)
-                            if os.read(fd, 1) != b"\n":
-                                line = b"\xff\n" + line  # close a torn tail; it stays corrupt, never a live link
-                        if size + len(line) > jr.FILE_CAP:
-                            return Refused("too large")
-                        if os.write(fd, line) != len(line):
-                            return Refused("short write")
-                        os.fsync(fd)
-                        if os.fstat(fd).st_size != size + len(line):
-                            return Refused("io")  # truncated by a writer that ignores the lock
+                        out = self._write(line)
+                        if out == Refused("too large") and self._renew():
+                            out = self._write(line)
+                        return out
                     finally:
-                        jr._unlock(fd)
+                        jr._unlock(held)
                 finally:
-                    os.close(fd)
+                    os.close(held)
         except Exception:
             return Refused("io")
+
+    def _write(self, line):
+        """None once line is durable at the end of the file, or Refused; the caller holds the lock file."""
+        fd = jr._open_plain(self._path(), os.O_RDWR | os.O_APPEND | os.O_CREAT)
+        if isinstance(fd, Refused):
+            return fd
+        try:
+            jr._lock(fd)
+            try:
+                size = os.fstat(fd).st_size
+                if size > 0:
+                    os.lseek(fd, size - 1, os.SEEK_SET)
+                    if os.read(fd, 1) != b"\n":
+                        line = b"\xff\n" + line  # close a torn tail; it stays corrupt, never a live link
+                if size + len(line) > jr.FILE_CAP:
+                    return Refused("too large")
+                if os.write(fd, line) != len(line):
+                    return Refused("short write")
+                os.fsync(fd)
+                if os.fstat(fd).st_size != size + len(line):
+                    return Refused("io")  # truncated by a writer that ignores the lock
+            finally:
+                jr._unlock(fd)
+        finally:
+            os.close(fd)
         return None
+
+    def _renew(self):
+        """True once the file is in place without the rows of long ended turns; False when no row may go.
+
+        Every other row stays byte for byte and in order: a corrupt one, and each row of a turn a corrupt
+        one names. The old file is whole until os.replace; a cut before that leaves only NEW_FILE, which the next call removes."""
+        fd = jr._open_plain(self._path(), os.O_RDONLY)
+        if fd is None or isinstance(fd, Refused):
+            return False
+        with os.fdopen(fd, "rb") as handle:
+            raw = handle.read(jr.FILE_CAP + 1)
+        if len(raw) > jr.FILE_CAP:
+            return False
+        *lines, tail = raw.split(b"\n")
+        rows = [(line, _link(line)) for line in lines]
+        torn = [line for line, got in rows if got is None] + [tail]
+        ended = self._ended() - {t.decode("ascii") for line in torn for t in _NAMED.findall(line)}
+        kept = [line for line, got in rows if got is None or got[0] not in ended]
+        if len(kept) == len(lines):
+            return False
+        data, new = b"\n".join(kept + [tail]), self._path(NEW_FILE)
+        try:
+            os.unlink(new)  # what a cut left behind
+        except FileNotFoundError:
+            pass
+        with open(new, "xb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            if os.fstat(handle.fileno()).st_size != len(data):
+                raise OSError("short write")
+        _retry_busy(lambda: os.replace(new, self._path()))
+        return True
+
+    def _ended(self):
+        """The turns whose reply line in the talk record is older than KEEP_S; empty when it cannot be read."""
+        fd = jr._open_plain(self._path(os.pardir, RECORD_FILE), os.O_RDONLY)
+        if fd is None or isinstance(fd, Refused):
+            return set()
+        ends = {}
+        with os.fdopen(fd, "rb") as handle:
+            if os.fstat(fd).st_size > RECORD_CAP:
+                return set()
+            for raw in handle:  # splits on b"\n" only
+                try:
+                    held = tb._line(json.loads(raw.decode("ascii"), object_pairs_hook=jr._no_dupes,
+                                               parse_constant=jr._no_constant))
+                except (ValueError, RecursionError):
+                    continue
+                if held is not None and held.key.startswith("reply:"):
+                    turn = "in:pc:" + held.key[len("reply:"):]
+                    ends[turn] = max(held.time, ends.get(turn, held.time))
+        before = (self._clock() - KEEP_S) * 1000
+        return {turn for turn, at in ends.items() if at < before}
 
     def load(self):
         """({turn: root}, corrupt line count), or Refused."""

@@ -14,7 +14,7 @@ import unicodedata
 
 from jarvis import talk_label
 
-MAX_TOPICS = 64
+MAX_TOPICS = 64  # what face/pane_values.py shows at most, and what an older build still loads: raise all three together
 TITLE_MAX = 400
 _MARKS = " .!?"  # the marks dictation puts at the end of a name
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")

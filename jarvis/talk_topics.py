@@ -39,9 +39,7 @@ from jarvis.talk_tg_media_queue import _lock_writer, _unlock_writer
 GENEL = "Genel"
 MAX_TOPICS = talk_topics_src.MAX_TOPICS
 TITLE_MAX = talk_topics_src.TITLE_MAX
-# shortcut: a store this full refuses new turns until prune drops those the log no longer holds; raise it
-# (with MAX_BYTES) when the log itself keeps more than 16384 bound turns
-MAX_BOUND = 16384
+MAX_BOUND = 16384  # about 8 months of talk; bind then drops the oldest quarter (LONGCAPS1)
 MAX_BYTES = 4 * 1024 * 1024  # above a file full to every cap (about 2.4 MB), so a full store loads again
 LOCK_TRIES, LOCK_STEP_S = 100, 0.02
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -149,16 +147,17 @@ class _TopicStore:
         """Bind the turn key "in:pc:<id>" to the current topic: the title it belongs to, or a Refused.
 
         The first binding wins, so a turn sent again after a topic switch stays where it was. A full store
-        answers "full" and the turn stays unknown: prune makes room."""
+        drops its oldest quarter in the same change: those turns then have no known topic."""
         if not _entry_ok(entry):
             return Refused("bad_entry")
 
         def step(state):
             if entry in state.bound:
                 return state, state.topics[state.bound[entry]]
-            if len(state.bound) >= MAX_BOUND:
-                return Refused("full")
-            return replace(state, bound={**state.bound, entry: state.current}), state.topics[state.current]
+            bound = state.bound
+            if len(bound) >= MAX_BOUND:  # a dict keeps its order, on disk too: oldest first
+                bound = dict(list(bound.items())[max(1, MAX_BOUND // 4):])
+            return replace(state, bound={**bound, entry: state.current}), state.topics[state.current]
         return self._change(step)
 
     def prune(self, gone):
@@ -241,7 +240,7 @@ def _opened(state, title, project):
         key = next((k for t, k in zip(topics, keys) if bare and talk_topics_src.said_key(t) == bare), key)
     if key not in keys:
         if len(topics) >= MAX_TOPICS:
-            return Refused("too_many_topics")
+            return Refused("topics_full")
         topics, keys = topics + (title,), keys + [key]
     return replace(state, topics=topics, current=keys.index(key), project=project)
 
