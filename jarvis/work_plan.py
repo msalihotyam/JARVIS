@@ -481,7 +481,25 @@ _SELF_FILES = ("jarvis/memory.py", "jarvis/contracts.py", "jarvis/memory_filter.
                "jarvis/work_contract.py", "jarvis/work_plan_model.py",
                "jarvis/contract_dialog.py", "jarvis/work_finish.py",
                "jarvis/accept_card.py", "jarvis/work_deliver.py",
-               "jarvis/new_project.py")
+               "jarvis/new_project.py",
+               # AC7PROTECT3: the live chain that starts, limits, runs, cards or sends work
+               "jarvis/attn_events.py", "jarvis/attn_focus.py", "jarvis/attn_ledger.py",
+               "jarvis/attn_plan.py", "jarvis/attn_run.py", "jarvis/attn_service.py",
+               "jarvis/attn_tg.py", "jarvis/attn_tiers.py", "jarvis/card_flow.py",
+               "jarvis/card_grant.py", "jarvis/card_grant_store.py",
+               "jarvis/card_job.py", "jarvis/cmd_guard.py", "jarvis/cmd_run.py",
+               "jarvis/dora_shot.py", "jarvis/dora_window.py", "jarvis/job_sources.py",
+               "jarvis/run_spec.py", "jarvis/shell_card.py",
+               "jarvis/work_brief_store.py", "jarvis/work_card.py",
+               "jarvis/work_ci_watch.py", "jarvis/work_fuse.py", "jarvis/work_inbox.py",
+               "jarvis/work_intake.py", "jarvis/work_live_finish.py",
+               "jarvis/work_live_review.py", "jarvis/work_live_writer.py",
+               "jarvis/work_preview.py", "jarvis/work_proc.py",
+               "jarvis/work_provider.py", "jarvis/work_queue.py",
+               "jarvis/work_usage.py", "jarvis/face/card_view.py")
+#: AC7PROTECT3: authority modules that are not on main yet: refused by name, but
+#: their absence does not void the closure. Once landed a name moves up.
+_SELF_COMING = ("jarvis/start_dialog.py", "jarvis/accept_store.py")
 #: PM31 I12 self-dev profile: closed JARVIS-repo hard-deny set, refused
 #: whatever the approval. Lowercase; "/" ends a subtree; every entry matches
 #: at any folder depth (a root above the checkout, a nested JARVIS/ prefix).
@@ -550,7 +568,7 @@ def _named(lowered):
     return ("__pycache__" in parts or _self_denied(parts)
             or any(p.startswith("agents") for p in parts)
             or any(t == f[:-3] or t.startswith((f[:-3] + "/", f[:-3] + "."))
-                   for t in _tails(parts) for f in _SELF_FILES)
+                   for t in _tails(parts) for f in _SELF_FILES + _SELF_COMING)
             or any(w in p for p in parts for w in _SELF_WORDS))
 
 

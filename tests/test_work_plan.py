@@ -2,8 +2,12 @@ import copy
 from dataclasses import FrozenInstanceError, fields
 import hashlib
 import json
+from pathlib import Path
+import re
+import tempfile
 import unittest
 
+from jarvis import work_plan
 from jarvis.work_plan import GrantEnvelope, Plan, PlanBudget, PlanSchemaError, validate
 
 
@@ -195,6 +199,81 @@ class PlanTests(unittest.TestCase):
         plan = Plan.from_dict(data)
         self.assertEqual(("../outside",), plan.grant_envelope().plan.targets)
         self.assertEqual(6, plan.child_count)
+
+
+#: AC7PROTECT3: a module with such a name starts, approves, limits, checks, commits or
+#: delivers work until somebody says otherwise.
+CHAIN_NAME = re.compile(
+    r"(work|write|accept|card|cmd|dora|attn)_\w+|\w+_dialog"
+    r"|run_spec|shell_card|job_sources|talk_redact|app_store|app_switch")
+#: "jarvis/<path>.py" -> why a self-development plan may touch it. Empty on purpose: today
+#: every module with such a name is refused; an entry here opens one, so it needs a reason.
+CHAIN_EXCEPTIONS = {}
+#: Hard-coded, not derived from the module: a name that leaves the list turns this red.
+LIVE_CHAIN = tuple(f"jarvis/{name}.py" for name in """
+    attn_events attn_focus attn_ledger attn_plan attn_run attn_service attn_tg attn_tiers
+    card_flow card_grant card_grant_store card_job cmd_guard cmd_run dora_shot dora_window
+    job_sources run_spec shell_card work_brief_store work_card work_ci_watch work_fuse
+    work_inbox work_intake work_live_finish work_live_review work_live_writer work_preview
+    work_proc work_provider work_queue work_usage face/card_view start_dialog accept_store
+    """.split())
+
+
+def plan_codes(target):
+    data = example()
+    data["targets"] = [target]
+    data["slices"][0]["targets"] = [target]
+    return {r.code for r in validate(Plan.from_dict(data), "projects/demo",
+                                     jarvis_repo=True, repo_prefix=None)}
+
+
+def uncovered(root, exceptions):
+    """The chain-named modules under root/jarvis that a plan may touch and nobody excused."""
+    found = []
+    for path in sorted((root / "jarvis").rglob("*.py*")):
+        name = path.relative_to(root).as_posix()
+        if ("__pycache__" not in path.parts
+                and any(CHAIN_NAME.fullmatch(part.split(".")[0])
+                        for part in name.lower().split("/")[1:])
+                and not work_plan._self_target(name.lower())
+                and not exceptions.get(name, "").strip()):
+            found.append(name)
+    return found
+
+
+class LiveChainTests(unittest.TestCase):
+    def test_neg_a_plan_that_names_start_dialog_is_refused(self):
+        for target in ("jarvis/start_dialog.py", "JARVIS/jarvis/Start_Dialog.py",
+                       "jarvis\\start_dialog.py", "jarvis/start_dialog/__init__.py",
+                       "jarvis/start_dialog.pyd"):
+            with self.subTest(target=target):
+                self.assertIn("self_target", plan_codes(target))
+
+    def test_neg_each_file_of_the_live_chain_is_refused(self):
+        for target in LIVE_CHAIN:
+            with self.subTest(target=target):
+                self.assertEqual({"self_target"}, plan_codes(target))
+                # by its own name, not only because another module imports it today
+                self.assertTrue(work_plan._named(target))
+
+    def test_neg_a_new_work_module_without_cover_is_found(self):
+        new = ["jarvis/accept_brandnew.py", "jarvis/brandnew_dialog.py",
+               "jarvis/face/card_brandnew.py", "jarvis/work_brandnew.py",
+               "jarvis/work_brandpack/inner.py"]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in [*new, "jarvis/work_proc.py", "jarvis/brandnew.py"]:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).touch()
+            self.assertEqual(new, uncovered(root, {}))
+            self.assertEqual(new[1:], uncovered(root, {new[0]: "draws only"}))
+            self.assertEqual(new, uncovered(root, {new[0]: " "}))  # no reason, no excuse
+
+    def test_every_chain_module_of_the_checkout_is_covered_or_excused(self):
+        # an unknown closure refuses everything and would make this pass for no reason
+        self.assertIsNotNone(work_plan._closure(work_plan._ROOT))
+        self.assertEqual([], uncovered(work_plan._ROOT, CHAIN_EXCEPTIONS),
+                         "add it to work_plan._SELF_FILES or excuse it with a reason")
 
 
 if __name__ == "__main__":
