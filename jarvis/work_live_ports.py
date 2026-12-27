@@ -17,7 +17,9 @@ before the folder, so a restart knows its own folder and never takes one of some
 published whole, so a power cut leaves none or a finished one.
 
 ``projects/slot.lock`` is the one running place of a work root: the first ports of a run take an OS lock on it
-and keep it until the process ends. So two drivers never both start, and a crashed one frees the place.
+and keep it until the process ends, the budget is used up or ``release`` gives it back. Another run of the same
+process gets it once the ledger says that the holder is over or rests. So two drivers never both start, and a
+crashed one frees the place. Each session asks for the place again.
 
 The budget is read from the ledger each time: the time since the WorkRun was made, the sessions of writer and
 reviewer together (each is one model call too) and the revisions of the running slice. So a restart gives
@@ -50,7 +52,7 @@ from jarvis.memory import SQLiteMemoryStore
 from jarvis.n6_lease import _os_lock  # pyright: ignore[reportPrivateUsage]
 from jarvis.trusted_exec import TrustedExecutableError
 from jarvis.work_controls import Usage
-from jarvis.work_ledger import MAX_REVISIONS, REVISION_FROM, StepState, WorkStep, step_key
+from jarvis.work_ledger import MAX_REVISIONS, REVISION_FROM, RunState, StepState, WorkStep, step_key
 from jarvis.work_live_review import LiveReview
 from jarvis.work_live_writer import LiveClaudeWriter
 from jarvis.work_plan import Plan, PlanSlice
@@ -73,6 +75,7 @@ _MAX_LINKS = 40
 _MAX_RECORD = 8192
 
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_RESTING = (RunState.PAUSED, RunState.NEEDS_INPUT, RunState.BLOCKED_BUDGET)  # Open, but no session runs.
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _SLOTS: dict[str, tuple[int, str]] = {}  # What this process holds: lock file -> open handle and run.
 _SLOTS_LOCK = threading.Lock()
@@ -187,12 +190,27 @@ def _write_record(path: Path, record: Mapping[str, str]) -> None:
         raise
 
 
-def _read_record(path: Path) -> dict[str, str] | None:
-    """The record, or None when there is none. Anything else that is wrong refuses."""
+def _there(path: str) -> bool:
+    """Only "not found" means absent; a path that cannot be asked about refuses."""
     try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            raise _Stop("project_record_unreadable")
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        raise _Stop("project_folder") from None
+    return True
+
+
+def _read_record(path: Path) -> dict[str, str] | None:
+    """The record, or None when there is none. Anything else that is wrong refuses.
+
+    Opened once: what is read is a regular file, and the name itself is that file and no link to it."""
+    try:
         with open(path, "rb") as file:
+            opened, named = os.fstat(file.fileno()), os.lstat(path)
+            if not (stat.S_ISREG(opened.st_mode) and stat.S_ISREG(named.st_mode)
+                    and os.path.samestat(opened, named)):
+                raise _Stop("project_record_unreadable")
             raw = file.read(_MAX_RECORD + 1)
     except FileNotFoundError:
         return None
@@ -234,7 +252,7 @@ def _take_back(claim: Path, path: Path, folder: str) -> None:
     with suppress(_Stop, OSError):
         winner = _read_record(path)
         if winner is not None and winner.get("folder", folder) != folder \
-                and not (os.path.lexists(folder) and os.listdir(folder)):
+                and not (_there(folder) and os.listdir(folder)):
             claim.unlink()
 
 
@@ -242,7 +260,7 @@ def _take_slot(path: Path, run_id: str, open_runs: Callable[[], set[str]]) -> bo
     """Take the one running place in one step; False when this run already has it.
 
     The lock is on an open handle that stays until the process ends, so the system frees it after a crash.
-    Inside this process another run gets it only when the run that holds it is over.
+    Inside this process another run gets it only when the run that holds it is not in ``open_runs``.
     """
     key = os.path.normcase(path)
     with _SLOTS_LOCK:
@@ -267,11 +285,13 @@ def _take_slot(path: Path, run_id: str, open_runs: Callable[[], set[str]]) -> bo
         return True
 
 
-def _free_slot(path: Path) -> None:
-    """Closing the handle frees the lock."""
+def _free_slot(path: Path, run_id: str) -> None:
+    """Closing the handle frees the lock; only the run that holds the place may do it."""
+    key = os.path.normcase(path)
     with _SLOTS_LOCK:
-        held = _SLOTS.pop(os.path.normcase(path), None)
-        if held is not None:
+        held = _SLOTS.get(key)
+        if held is not None and held[1] == run_id:
+            del _SLOTS[key]
             os.close(held[0])
 
 
@@ -284,7 +304,7 @@ def _project(parent: str, name: str, records: Path, run_id: str) -> Path:
     claim = records / f"folder-{hashlib.sha256(os.path.normcase(folder).encode()).hexdigest()}.json"
     mine = {"run_id": run_id, "folder": folder}
     record = _read_record(path)
-    there = os.path.lexists(folder)
+    there = _there(folder)
     if record is None:
         if there:
             raise _Stop("project_folder_taken")
@@ -314,7 +334,7 @@ def _project(parent: str, name: str, records: Path, run_id: str) -> Path:
     if not there:
         made = new_project.create(Path(parent), name)
         if isinstance(made, new_project.Refused):
-            if not os.path.lexists(folder):  # nothing was made, so the run may still ask for another name
+            if not _there(folder):  # nothing was made, so the run may still ask for another name
                 path.unlink()
                 claim.unlink()
             raise _Stop("project_" + made.reason)
@@ -478,7 +498,14 @@ class LivePorts:
         fixed = self._fixed
 
         def budget_exhausted() -> bool:
-            return self._exhausted(own)
+            if self._exhausted(own):
+                _free_slot(fixed.slot, own.run_id)  # no session runs while the driver asks this
+                return True
+            try:
+                self._alone(own)  # the place may have gone to another run meanwhile
+            except _Stop:
+                return True
+            return False
 
         def worker(route: object) -> LiveClaudeWriter | _RefusedWriter:
             return fixed.writer if route == ROUTE else _RefusedWriter("route_unknown")
@@ -515,6 +542,17 @@ class LivePorts:
         """The review of a step that has its ports; its two wraps belong around the check ports."""
         with self._lock:
             return self._reviews.get(step.key) if isinstance(step, WorkStep) and type(step.key) is str else None
+
+    def release(self) -> bool:
+        """Give the running place back when the run rests or is over; False when it may still work."""
+        run_id = self._fixed.run_id
+        try:
+            if run_id in self._open_runs(resting=False) or self._working({run_id}):
+                return False
+        except _Stop:
+            return False
+        _free_slot(self._fixed.slot, run_id)
+        return True
 
     def _slice(self, run_id: object, step: object) -> PlanSlice:
         fixed = self._fixed
@@ -559,29 +597,33 @@ class LivePorts:
     def _alone(self, step: WorkStep) -> None:
         """At most one running slice: first the running place, then the ledger over all open runs."""
         slot = self._fixed.slot
-        took = _take_slot(slot, step.run_id, self._open_runs)
+        took = _take_slot(slot, step.run_id, lambda: self._open_runs(resting=False))
         try:
             self._no_other(step)
         except BaseException:
             if took:
-                _free_slot(slot)
+                _free_slot(slot, step.run_id)
             raise
 
-    def _open_runs(self) -> set[str]:
+    def _open_runs(self, *, resting: bool = True) -> set[str]:
+        """The runs that are not over; without the ``resting`` ones when they do not count."""
         try:
-            return {run.run_id for run in self._fixed.store.work_runs_open()}
+            return {run.run_id for run in self._fixed.store.work_runs_open()
+                    if resting or getattr(run, "state", None) not in _RESTING}
         except Exception:
             raise _Stop("steps_unknown") from None
 
     def _no_other(self, step: WorkStep) -> None:
-        runs = {step.run_id, *self._open_runs()}
+        if self._working({step.run_id, *self._open_runs()}) - {(step.run_id, step.key)}:
+            raise _Stop("other_slice_running")
+
+    def _working(self, runs: Iterable[str]) -> set[tuple[str, str]]:
+        """The steps of ``runs`` that the ledger calls running or accepting."""
         try:
-            others = [other for run in runs for other in self._fixed.store.work_steps(run)
-                      if (other.run_id, other.key) != (step.run_id, step.key)]
+            return {(step.run_id, step.key) for run in runs for step in self._fixed.store.work_steps(run)
+                    if step.state in (StepState.RUNNING, StepState.ACCEPTING)}
         except Exception:
             raise _Stop("steps_unknown") from None
-        if any(other.state in (StepState.RUNNING, StepState.ACCEPTING) for other in others):
-            raise _Stop("other_slice_running")
 
     def _rows(self, gate: str, passed: bool, key: str | None = None) -> int:
         """Rows of one gate in the ledger; raises when one cannot be read."""

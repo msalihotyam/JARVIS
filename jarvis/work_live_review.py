@@ -124,7 +124,9 @@ class LiveReview:
                     self._turn()
                     self._checks = self._regression = None
                 elif (self._checks is not None and type(results) in (list, tuple)
-                        and tuple(results) == self._checks[1]):
+                        and len(results) == len(self._checks[1])
+                        and all(one is held for one, held in zip(results, self._checks[1]))):
+                    # the same objects: equal results of another run lend no verdict
                     self._regression = verdict
             return verdict
 

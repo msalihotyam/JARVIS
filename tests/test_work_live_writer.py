@@ -9,7 +9,7 @@ import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from jarvis import stage_git, work_live_writer
 from jarvis.stage_commit import Refused, commit_stage
@@ -527,6 +527,118 @@ class LiveWriterGuardTests(_Case):
         self.assertIs(writer.collect(run), results[0])
         self.assertEqual(len(self.commits), 1)
 
+    def test_neg_a_second_collect_never_overwrites_the_first_outcome(self):
+        def refuse(*args):
+            return Refused("tip_moved", "x")
+        for name, commit, status in (("done", work_live_writer.commit_stage, "completed"), ("refused", refuse, None)):
+            with self.subTest(name):
+                self.runner = FakeRunner(edit=self.edit)
+                writer, run = self.begin()
+                inside, go, results = threading.Event(), threading.Event(), []
+
+                def gated(*args, commit=commit, inside=inside, go=go):
+                    inside.set()
+                    self.assertTrue(go.wait(60))
+                    return commit(*args)
+
+                def first(writer=writer, run=run, results=results):
+                    try:
+                        results.append(writer.collect(run))
+                    except WorkerRefused as exc:
+                        results.append(exc.code)
+                with patch.object(work_live_writer, "commit_stage", gated):
+                    thread = threading.Thread(target=first)
+                    thread.start()
+                    try:
+                        self.assertTrue(inside.wait(60))
+                        self.refused("running", writer.collect, run)
+                        self.refused("commit_started", writer.stop, run)
+                        self.assertIsNone(writer._runs[run].outcome)  # Neither of the two left a word.
+                    finally:
+                        go.set()
+                        thread.join(60)
+                self.assertEqual(len(results), 1)
+                if status is None:
+                    self.assertEqual(results[0], "commit_refused_tip_moved")
+                    self.refused(results[0], writer.collect, run)
+                else:
+                    self.assertEqual(results[0].status, status)
+                    self.assertIs(writer.collect(run), results[0])
+                    self.assertEqual(len(self.commits), 1)
+
+    def test_the_run_folder_goes_on_every_way_out(self):
+        hostile = '{"a": ' + "[" * 200_000
+        for name, polls, text, code in (
+                ("done", 0, payload(), None), ("failed", 0, payload(is_error=True), None),
+                ("time limit", None, payload(), None), ("stopped", None, payload(), "stopped"),
+                ("output raises", 0, OSError("x"), "output_unreadable"),
+                ("parser raises", 0, hostile, "output_unreadable"),
+                ("stopped and parser raises", None, hostile, "stopped")):
+            with self.subTest(name):
+                self.runner = FakeRunner(polls=polls)
+                self.runner.text = text
+                writer, run = self.begin(time_limit_s=1)
+                self.assertNotEqual(os.listdir(self.scratch), [])
+                if code == "stopped":
+                    writer.stop(run)
+                if code is None:
+                    writer.collect(run)
+                else:
+                    self.refused(code, writer.collect, run)
+                self.assertEqual(os.listdir(self.scratch), [])
+                self.assertNotIn(None, self.runner.codes.values())
+
+    def test_an_interrupted_start_leaves_no_program_and_no_folder(self):
+        real = work_live_writer._Kept.start
+
+        def begun(kept, *args):
+            real(kept, *args)
+            raise KeyboardInterrupt
+        for name, target, attribute, value in (
+                ("program begun", work_live_writer._Kept, "start", begun),
+                ("not registered", work_live_writer, "_Live", Mock(side_effect=KeyboardInterrupt))):
+            with self.subTest(name):
+                self.runner = FakeRunner(polls=None)
+                writer = self.writer()
+                writer.verify_cwd(self.stage)
+                with patch.object(target, attribute, value), self.assertRaises(KeyboardInterrupt):
+                    writer.start("edit")
+                self.assertEqual(self.runner.kills, [1])
+                self.assertEnded()
+                # It was a session and may have edited the stage: neither its slot nor its stage is free again.
+                writer.verify_cwd(self.stage)
+                self.refused("stage_busy", writer.start, "edit")
+                writer.verify_cwd(self.manager.create(self.repo, "run1", "other-" + name.split()[0]))
+                writer.stop(writer.start("edit"))
+                writer.verify_cwd(self.stage)
+                self.refused("budget_sessions_exhausted", writer.start, "edit")
+
+    def test_neg_a_program_that_still_runs_keeps_its_folder(self):
+        self.runner.polls, self.runner.deaf_kills = None, 99
+        with patch.object(work_live_writer, "_Live", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.begin()
+        self.assertEqual((self.runner.kills, len(os.listdir(self.scratch))), ([1], 1))
+
+    def test_an_interrupted_stop_is_cleared_by_the_next_call(self):
+        self.runner.polls = None
+        writer, run = self.begin()
+        with patch.object(self.runner, "kill", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            writer.stop(run)
+        self.assertNotEqual(os.listdir(self.scratch), [])
+        self.refused("stopped", writer.collect, run)
+        self.assertEnded()
+
+    def test_kill_is_tried_when_the_program_cannot_be_asked(self):
+        self.runner.polls = None
+        writer, run = self.begin()
+        self.runner.poll_error = OSError("x")
+        self.refused("program_still_running", writer.stop, run)
+        self.assertEqual(self.runner.codes, {1: 1})
+        self.runner.poll_error = None
+        self.refused("stopped", writer.collect, run)
+        self.assertEnded()
+
     def test_start_slot_is_taken_before_the_launch(self):
         other = self.manager.create(self.repo, "run1", "slice2")
         for budget, stage, code in ((1, other, "budget_sessions_exhausted"), (2, self.stage, "stage_busy")):
@@ -793,7 +905,7 @@ class LiveWriterTimeTests(_Case):
             raise OSError("x")
         for name, left in (("none", lambda: 0.0), ("below", lambda: 59.9), ("nan", lambda: float("nan")),
                            ("bool", lambda: True), ("text", lambda: "900"), ("nothing", lambda: None),
-                           ("broken", broken)):
+                           ("broken", broken), ("too large", lambda: 10 ** 400)):
             with self.subTest(name):
                 self.refused("no_time_left", self.begin, time_limit_s=1, time_left=left)
                 self.assertEqual(self.runner.started, [])

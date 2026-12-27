@@ -2,6 +2,7 @@
 
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -239,6 +240,39 @@ class OverlapTests(unittest.TestCase):
         self.port.wrap_checks(lambda s: (GREEN,))(STAGE)
         self.port.wrap_regress(slow)((GREEN,))
         self.assertBlocked(self.port.review(OTHER, DIFF), "checks_failed", "no_checks")
+
+    def test_neg_overlapping_checks_never_lend_a_verdict(self):
+        """Equal results are no proof: the verdict on one run says nothing about the other."""
+        def green():
+            return (replace(GREEN),)
+
+        def by_thread(port, value):
+            got = []
+            thread = threading.Thread(target=lambda: got.append(port(value)))
+            thread.start()
+            thread.join(60)
+            return got[0]
+
+        for call in (lambda port, value: port(value), by_thread):
+            self.port = live(self.worker)
+            first = call(self.port.wrap_checks(lambda s: green()), STAGE)
+            second = self.port.wrap_checks(lambda s: green())(OTHER)
+            self.assertEqual(first, second)
+            call(self.port.wrap_regress(lambda r: PASSED), first)
+            for stage in (OTHER, STAGE):
+                self.assertBlocked(self.port.review(stage, DIFF), "checks_failed", "no_checks")
+        self.assertEqual(self.worker.tasks, [])
+        self.port.wrap_regress(lambda r: PASSED)(self.port.wrap_checks(lambda s: list(green()))(STAGE))
+        self.assertEqual(self.port.review(STAGE, DIFF).outcome, "accepted")
+
+    def test_neg_a_verdict_on_a_part_of_the_results_is_not_held(self):
+        one, two = replace(GREEN), replace(GREEN)
+        for judged in ((one,), (one, two, two), ()):
+            self.port = live(self.worker)
+            self.port.wrap_checks(lambda s: (one, two))(STAGE)
+            self.port.wrap_regress(lambda r: PASSED)(judged)
+            self.assertBlocked(self.port.review(STAGE, DIFF), "checks_failed", "no_checks")
+        self.assertEqual(self.worker.tasks, [])
 
     def test_two_parallel_reviews_start_one_session_at_cap_one(self):
         self.port = live(self.worker, session_cap=1)

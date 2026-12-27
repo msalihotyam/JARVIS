@@ -17,6 +17,7 @@ import contextlib
 import math
 import os
 import re
+import shutil
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -41,14 +42,15 @@ class _Kept:
     def __init__(self, runner: ProcessRunner) -> None:
         self._runner = runner
         self._handles: list[Any] = []
+        self._folder = ""  # The run folder of the inner worker: the one that holds its settings file.
         self.unreadable = False
         self.muted = False  # True: the text is of no use any more, only the clean-up of its reader is.
 
     def start(self, argv: list[str], cwd: str, env: dict[str, str], stdin: str,
               verify_cwd: Callable[[], None]) -> Any:
-        handle = self._runner.start(argv, cwd, env, stdin, verify_cwd)
-        self._handles.append(handle)
-        return handle
+        self._folder = os.path.dirname(argv[argv.index("--settings") + 1])
+        self._handles.append(self._runner.start(argv, cwd, env, stdin, verify_cwd))
+        return self._handles[-1]
 
     def poll(self, handle: Any) -> int | None:
         """The exit code; an end that is no plain int (False and 0.0 equal 0 too) is a failure."""
@@ -75,16 +77,20 @@ class _Kept:
             return False
 
     def end(self) -> bool:
-        """Kill what still runs; True only when every program started here then has an exit code."""
+        """Kill what is not known to have ended; True only when every program started here then has an exit code."""
         for handle in self._handles:
-            try:
-                if self._runner.poll(handle) is None:
-                    self._runner.kill(handle)
-                if self._runner.poll(handle) is None:
-                    return False
-            except Exception:  # An unreadable program is not a proven end.
-                return False
-        return True
+            with contextlib.suppress(Exception):
+                if self._runner.poll(handle) is not None:
+                    continue
+            with contextlib.suppress(Exception):  # Also when it could not be asked: it may well still run.
+                self._runner.kill(handle)
+        return self.ended()
+
+    def abandon(self) -> bool:
+        """Clear away a start that never became a run; True when a program had begun."""
+        if self._handles and self.end():  # A program that still runs keeps its folder.
+            shutil.rmtree(self._folder, ignore_errors=True)
+        return bool(self._handles)
 
 
 @dataclass
@@ -99,6 +105,7 @@ class _Live:
     renewed: float
     outcome: WorkerResult | str | None = None  # A str is the code of a refusal.
     collecting: bool = False  # One collect() at a time works on the run; a second one is told so.
+    cleared: bool = False  # The program has ended and its run folder is gone.
     committing: bool = False  # Never taken back: from here on the edits may be in the stage's history.
 
 
@@ -198,7 +205,7 @@ class LiveClaudeWriter(Worker):
         # One slot per thread: ``start`` names no stage, and the driver checks and starts a stage on one thread.
         self._verified = threading.local()
         self._runs: dict[str, _Live] = {}
-        self._starting: list[str] = []  # The folders of starts that hold a slot and have no run yet.
+        self._starting: list[str] = []  # The folders of starts that hold a slot and have no run.
         self._count = 0
         self._made: dict[str, str] = {}  # Folder of a stage -> the commit this writer made there last.
         # Guards all of the above, and stop() against the start of a commit. Reentrant: a signal handler may stop in the same thread.
@@ -234,23 +241,29 @@ class LiveClaudeWriter(Worker):
             self._starting.append(folder)
             self._count += 1
             run_id = f"live-writer-{self._count}"
-        run = None
+        kept = _Kept(self._runner)
         try:
-            run = self._launch(stage, folder, task)
-        finally:  # The slot becomes the run, or is free again when nothing was started.
-            with self._lock:
+            run = self._launch(stage, folder, task, kept)
+            with self._lock:  # The slot becomes the run.
+                self._runs[run_id] = run
                 self._starting.remove(folder)
-                if run is not None:
-                    self._runs[run_id] = run
-        return run_id
+            return run_id
+        except BaseException:  # Nobody gets the id, so nobody else could end the program of an interrupted start.
+            began = kept.abandon()
+            with self._lock:
+                self._runs.pop(run_id, None)
+                if folder in self._starting:
+                    self._starting.remove(folder)
+                if began:  # It was a session and may have edited the stage: its slot is not given back.
+                    self._starting.append(folder)
+            raise
 
-    def _launch(self, stage: Stage, folder: str, task: str) -> _Live:
+    def _launch(self, stage: Stage, folder: str, task: str, kept: _Kept) -> _Live:
         word = self._blocked()
         if word is not None:
             raise WorkerRefused(word)
         limit = self._limit()
         now = self._now(None)
-        kept = _Kept(self._runner)
         try:
             worker = ClaudeWriterWorker(self._profile, stage.path, runner=kept,
                                         denied_roots=self._denied_roots, **self._options)
@@ -266,12 +279,13 @@ class LiveClaudeWriter(Worker):
         if self._time_left is None:
             return self._time_limit_s
         try:
-            left: object = self._time_left()
-        except Exception:
-            left = None
-        if type(left) not in (int, float) or not left >= MIN_SESSION_S:  # NaN is refused too.
+            raw: object = self._time_left()
+            left = float(raw) if type(raw) in (int, float) else math.nan  # type: ignore[arg-type]
+        except Exception:  # An int can be too large for a float.
+            left = math.nan
+        if not left >= MIN_SESSION_S:  # NaN is refused too.
             raise WorkerRefused("no_time_left")
-        return min(self._time_limit_s, float(left))
+        return min(self._time_limit_s, left)
 
     def status(self, run_id: str) -> str:
         return self._state(self._run(run_id))
@@ -279,7 +293,8 @@ class LiveClaudeWriter(Worker):
     def stop(self, run_id: str) -> None:
         """End the program; a run that has no result yet is never committed after this.
 
-        Once the commit has begun it is too late: refused as ``commit_started``, and ``collect`` has the result.
+        While the commit is made it is too late: refused as ``commit_started``, and ``collect`` has the result.
+        A run that has its result keeps it.
         """
         run = self._run(run_id)
         with self._lock:
@@ -316,6 +331,9 @@ class LiveClaudeWriter(Worker):
                 if run.outcome is None:
                     run.outcome = outcome
         if isinstance(run.outcome, str):
+            if not run.cleared:  # The stop() that set this word was interrupted, or the program did not end then.
+                with contextlib.suppress(WorkerRefused):
+                    self._end(run)
             raise WorkerRefused(run.outcome)
         return run.outcome
 
@@ -377,6 +395,7 @@ class LiveClaudeWriter(Worker):
         run.kept.muted = True
         with contextlib.suppress(Exception):
             run.worker.collect(run.inner_id)
+            run.cleared = True
 
     def _wait(self, run: _Live) -> str | None:
         """None when the program ended by itself, else why it has to end now."""
@@ -414,6 +433,7 @@ class LiveClaudeWriter(Worker):
         except Exception as exc:
             self._drop(run)
             raise WorkerRefused("output_unreadable") from exc
+        run.cleared = True
         if run.kept.unreadable:
             raise WorkerRefused("output_unreadable")
         if result.status != "completed":

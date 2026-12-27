@@ -110,9 +110,9 @@ class _Case(unittest.TestCase):
 
     def end_process(self):
         """What the system does at the end of a process: the open handles of this test are closed."""
-        for path in list(work_live_ports._SLOTS):
+        for path, held in list(work_live_ports._SLOTS.items()):
             if path.startswith(os.path.normcase(self.root)):
-                work_live_ports._free_slot(Path(path))
+                work_live_ports._free_slot(Path(path), held[1])
 
     def sleep(self, seconds):
         self.now += seconds
@@ -1078,6 +1078,92 @@ class SlotTests(_Case):
         self.slot.mkdir()
         self.assertRefused("slot_unusable", held(RUN, step()))
 
+    def holder(self):
+        held = work_live_ports._SLOTS.get(os.path.normcase(self.slot))
+        return held and held[1]
+
+    def states(self, **states):
+        """The open runs with their state; what is not named builds."""
+        self.store.work_runs_open = lambda: [
+            SimpleNamespace(run_id=run_id, state=states.get(run_id, RunState.BUILDING)) for run_id in self.store.steps]
+
+    def test_neg_a_slot_is_freed_only_by_its_run(self):
+        first = self.live()
+        ports = self.ports(first)
+        work_live_ports._free_slot(self.slot, "run2")
+        self.assertEqual(self.holder(), RUN)
+        del self.store.steps[RUN]  # the first run is over, so the second one gets the place
+        self.assertIsInstance(self.second()("run2", step(run_id="run2")), dict)
+        self.used = Usage(sessions=4)
+        self.assertIs(ports["budget_exhausted"](), True)  # late calls of the first run
+        self.assertIs(first.release(), True)
+        self.assertEqual(self.holder(), "run2")
+        with self.assertRaises(OSError):
+            self.of_another_process()
+
+    def test_a_used_up_budget_frees_the_place(self):
+        exhausted = self.ports()["budget_exhausted"]
+        self.assertIs(exhausted(), False)
+        self.assertEqual(self.holder(), RUN)
+        self.used = Usage(sessions=4)
+        self.assertIs(exhausted(), True)
+        self.assertIsNone(self.holder())
+        os.close(self.of_another_process())
+
+    def test_neg_a_session_after_the_place_is_gone_is_not_allowed(self):
+        exhausted = self.ports()["budget_exhausted"]
+        self.used = Usage(sessions=4)
+        self.assertIs(exhausted(), True)
+        self.used = Usage(sessions=0)
+        other = self.of_another_process()
+        self.assertIs(exhausted(), True)
+        os.close(other)
+        self.assertIs(exhausted(), False)
+        self.assertEqual(self.holder(), RUN)
+
+    def test_place_of_a_resting_run_goes_to_the_next_run(self):
+        second = self.second()
+        for state in (RunState.PAUSED, RunState.NEEDS_INPUT, RunState.BLOCKED_BUDGET):
+            with self.subTest(state=state):
+                self.states()
+                self.ports(self.live())
+                self.assertRefused("other_slice_running", second("run2", step(run_id="run2")))
+                self.states(run1=state)
+                self.assertIsInstance(second("run2", step(run_id="run2")), dict)
+                self.assertEqual(self.holder(), "run2")
+                self.end_process()
+
+    def test_neg_a_running_step_of_a_resting_run_still_counts(self):
+        self.ports()
+        self.store.steps[RUN] = [step(state=StepState.RUNNING)]
+        self.states(run1=RunState.PAUSED)
+        self.assertRefused("other_slice_running", self.second()("run2", step(run_id="run2")))
+
+    def test_release_gives_back_the_place_of_a_resting_run(self):
+        held = self.live()
+        for state in (RunState.PAUSED, RunState.NEEDS_INPUT, RunState.BLOCKED_BUDGET):
+            with self.subTest(state=state):
+                self.states()
+                self.ports(held)
+                self.states(run1=state)
+                self.assertIs(held.release(), True)
+                self.assertIsNone(self.holder())
+                os.close(self.of_another_process())
+
+    def test_neg_release_keeps_the_place_of_a_run_that_may_work(self):
+        held = self.live()
+        self.states()
+        self.ports(held)
+        self.assertIs(held.release(), False)  # the run builds
+        self.states(run1=RunState.PAUSED)
+        for state in (StepState.RUNNING, StepState.ACCEPTING):
+            self.store.steps[RUN] = [step(state=state)]
+            self.assertIs(held.release(), False)
+        self.store.steps[RUN] = []
+        with patch.object(self.store, "work_runs_open", side_effect=OSError("locked")):
+            self.assertIs(held.release(), False)
+        self.assertEqual(self.holder(), RUN)
+
 
 class PowerCut(BaseException):
     """The process is gone here; nothing after it runs."""
@@ -1133,6 +1219,117 @@ class RecordTests(_Case):
             with self.subTest(mode=mode), patch.object(os, "lstat", side_effect=special):
                 self.assertRefused("project_record_unreadable", self.ask())
         self.live()
+
+    def test_neg_a_linked_record_is_refused(self):
+        self.live()
+        lstat, fstat = os.lstat, os.fstat
+        for path in (self.record, *self.claims()):
+            self.assertIsNotNone(work_live_ports._read_record(path))
+            beside = path.with_name("beside.json")
+            shutil.copyfile(path, beside)
+
+            def link(asked, *args, **kwargs):
+                return os.stat_result((stat.S_IFLNK | 0o600, *lstat(asked, *args, **kwargs)[1:10]))
+
+            for name, changed in (
+                    ("the name is a link", patch.object(os, "lstat", side_effect=link)),
+                    ("another file was put there", patch.object(os, "lstat", side_effect=lambda _path: lstat(beside))),
+                    ("what is open is no file", patch.object(os, "fstat", side_effect=lambda handle: os.stat_result(
+                        (stat.S_IFIFO | 0o600, *fstat(handle)[1:10]))))):
+                with self.subTest(name, path=path.name), changed, self.assertRaises(work_live_ports._Stop) as caught:
+                    work_live_ports._read_record(path)
+                self.assertEqual(caught.exception.args, ("project_record_unreadable",))
+            path.unlink()
+            try:
+                os.symlink(beside, path)
+            except OSError:  # Windows may keep links for administrators; the cases above need none
+                shutil.copyfile(beside, path)
+            else:
+                self.assertRefused("project_record_unreadable", self.ask())
+                path.unlink()
+                shutil.copyfile(beside, path)
+        self.live()
+
+    def test_neg_a_killed_write_leaves_no_half_record(self):
+        self.record.parent.mkdir()
+        publish = "rename" if os.name == "nt" else "link"
+        old, new = {"run_id": "old"}, {"run_id": RUN, "folder": "x" * 200}
+
+        def half(record, file, **_kwargs):
+            file.write(json.dumps(record)[:20])
+            file.flush()
+            raise PowerCut
+
+        def after(real):
+            def cut(*args):
+                real(*args)
+                raise PowerCut
+            return cut
+
+        for write, last, before in ((work_live_ports._create, publish, None),
+                                    (work_live_ports._write_record, "replace", old)):
+            for name, cut, found in (
+                    ("half written", patch.object(json, "dump", side_effect=half), before),
+                    ("not on the disk", patch.object(os, "fsync", side_effect=PowerCut), before),
+                    ("not published", patch.object(os, last, side_effect=PowerCut), before),
+                    ("just published", patch.object(os, last, side_effect=after(getattr(os, last))), new)):
+                with self.subTest(name, write=write.__name__):
+                    self.record.unlink(missing_ok=True)
+                    if before is not None:
+                        work_live_ports._create(self.record, before)
+                    with patch.object(os, "unlink"), cut, self.assertRaises(PowerCut):  # nothing tidies up
+                        write(self.record, new)
+                    self.assertEqual(work_live_ports._read_record(self.record), found)
+
+    def unasked(self, path):
+        """Nobody may ask about this path, as with a folder whose rights are gone."""
+        real = os.lstat
+
+        def lstat(asked, *args, **kwargs):
+            if os.path.normcase(asked) == os.path.normcase(path):
+                raise PermissionError(13, "denied")
+            return real(asked, *args, **kwargs)
+
+        return patch.object(os, "lstat", side_effect=lstat)
+
+    def test_neg_a_path_that_cannot_be_asked_about_is_not_absent(self):
+        self.assertIs(work_live_ports._there(str(self.root)), True)
+        self.assertIs(work_live_ports._there(str(self.folder)), False)
+        for error in (PermissionError(13, "denied"), NotADirectoryError(20, "x"), ValueError("null")):
+            with self.subTest(error=error), patch.object(os, "lstat", side_effect=error), \
+                    self.assertRaises(work_live_ports._Stop) as caught:
+                work_live_ports._there(str(self.folder))
+            self.assertEqual(caught.exception.args, ("project_folder",))
+
+    def test_neg_nothing_is_made_for_a_folder_that_cannot_be_asked_about(self):
+        with self.unasked(self.folder), patch.object(new_project, "create") as create:
+            self.assertRefused("project_folder", self.ask())
+        create.assert_not_called()
+        self.assertEqual((self.record.exists(), self.claims()), (False, []))
+
+    def test_neg_a_refused_folder_that_cannot_be_asked_about_keeps_its_records(self):
+        def refused(parent, name):
+            hidden.start()
+            return new_project.Refused("git_failed")
+
+        hidden = self.unasked(self.folder)
+        with patch.object(new_project, "create", side_effect=refused):
+            try:
+                self.assertRefused("project_folder", self.ask())
+            finally:
+                hidden.stop()
+        self.assertEqual((self.record.exists(), len(self.claims())), (True, 1))
+
+    def test_neg_claim_of_a_folder_that_cannot_be_asked_about_is_kept(self):
+        self.live()
+        claim = self.claims()[0]
+        self.record.write_text(self.winner(self.root / "projects" / "other"))
+        shutil.rmtree(self.folder, onerror=lambda call, path, _info: (os.chmod(path, stat.S_IWRITE), call(path)))
+        with self.unasked(self.folder):
+            work_live_ports._take_back(claim, self.record, str(self.folder))
+        self.assertTrue(claim.exists())
+        work_live_ports._take_back(claim, self.record, str(self.folder))
+        self.assertFalse(claim.exists())
 
     def raced(self, winner, fill=False):
         """The run record appears, by another process, just before this call would make its own."""

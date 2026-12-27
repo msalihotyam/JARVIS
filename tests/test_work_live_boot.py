@@ -100,6 +100,65 @@ class BootPortTests(unittest.TestCase):
         record(good)
         self.assertEqual(1, len(self.notes()))
 
+    def test_neg_a_key_without_a_saved_row_is_no_cut_step(self):
+        ghost = WorkStep("r1", step_key("r1", 2, "ghost"), 2, "ghost", StepState.PENDING, T0)
+        self.event(ghost, StepState.RUNNING)
+        self.assertEqual([], self.refs())
+        self.assertRefused("not_a_cut_step_of_this_run", self.ports()["boot_record"],
+                           Item("slice", ghost.key, Action.ATTENTION, n6_boot.UNKNOWN_OUTCOME))
+
+    def test_neg_a_saved_running_row_is_no_wait(self):
+        self.event(self.mine, StepState.RUNNING)
+        self.memory.append_work_step(advance_step(self.mine, StepState.RUNNING, at=T0))
+        self.assertEqual([self.mine.key], self.refs())
+
+    def test_neg_an_old_item_says_nothing_about_a_later_session(self):
+        self.event(self.mine, StepState.RUNNING)
+        ports = self.ports()
+        (item,) = ports["boot_scan"]().items
+        self.event(self.mine, StepState.RUNNING, 2)
+        self.assertRefused("not_a_cut_step_of_this_run", ports["boot_record"], item)
+        self.assertRefused("not_a_cut_step_of_this_run", self.ports()["boot_record"], item)
+        self.assertEqual([self.mine.key], self.refs())
+        self.assertTrue(self.boot())  # A new scan records the later one.
+        self.assertEqual(1, len(self.notes()))
+
+    def test_neg_what_is_no_item_is_refused(self):
+        self.event(self.mine, StepState.RUNNING)
+        plain = Item("slice", self.mine.key, Action.ATTENTION, n6_boot.UNKNOWN_OUTCOME)
+        fake = type("Fake", (), {"kind": "slice", "ref": self.mine.key})()
+        for item in (None, {}, [], True, fake, replace(plain, ref=[]), replace(plain, ref={}),
+                     replace(plain, ref=None), replace(plain, kind=[])):
+            with self.subTest(item=item):
+                self.assertRefused("not_a_cut_step_of_this_run", self.ports()["boot_record"], item)
+        self.ports()["boot_record"](plain)
+        self.assertEqual(1, len(self.notes()))
+
+    def test_neg_a_run_id_is_checked_as_the_ledger_does(self):
+        for run_id in (True, 1, 10 ** 400, None, [], b"r1", "", "a b", "x" * 65):
+            with self.subTest(run_id=str(run_id)[:9]), self.assertRaises(BootRefused) as caught:
+                self.ports(run_id)
+            self.assertEqual("run_id_invalid", caught.exception.code)
+
+    def test_neg_a_clock_without_a_zone_is_refused(self):
+        self.event(self.mine, StepState.RUNNING)
+        (item,) = self.ports()["boot_scan"]().items
+        for now in (None, True, 5.0, T0.isoformat(), T0.replace(tzinfo=None)):
+            ports = boot_ports(self.memory, "r1", boot_id="new", lease_path=self.lease, clock=lambda now=now: now)
+            with self.subTest(now=now):
+                self.assertRefused("clock_invalid", lambda _item, ports=ports: ports["boot_scan"](), None)
+                self.assertRefused("clock_invalid", ports["boot_record"], item)
+
+    def test_a_stored_note_with_an_odd_cut_seq_hides_no_cut(self):
+        self.event(self.mine, StepState.RUNNING)
+        cut = self.log()[-1][0]
+        for odd in ([], {}, None, str(cut), float(cut), True):
+            self.memory.append_work_event(WorkEvent(
+                "r1", self.log()[-1][0] + 1, EventKind.INTERRUPTED, T0, step_key=self.mine.key,
+                payload_json=event_payload_json({"cut_seq": odd})))
+            with self.subTest(odd=odd):
+                self.assertEqual([self.mine.key], self.refs())
+
     def test_a_first_start_has_nothing_to_report(self):
         before = self.log()
         report = self.ports()["boot_scan"]()
@@ -160,6 +219,13 @@ class SmallJobBudgetTests(unittest.TestCase):
                 self.assertIs(Refusal, type(got))
                 self.assertEqual("too_large", got.code)
                 self.assertTrue(got.detail.startswith(f"{size}: "), got.detail)
+
+    def test_neg_what_is_no_plan_gets_no_budget(self):
+        for plan in (None, {}, vars(self.plan) if hasattr(self.plan, "__dict__") else {}, "plan", 1):
+            with self.subTest(plan=type(plan).__name__):
+                got = small_job_budget(plan, FACTS)
+                self.assertIs(Refusal, type(got))
+                self.assertEqual("plan_invalid", got.code)
 
     def test_neg_the_budget_is_never_above_the_small_envelope_or_the_plan(self):
         small = budget_for("small", model_calls=50)
