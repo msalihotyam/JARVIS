@@ -6,6 +6,7 @@ the caller must verify the content after download. The file id is opaque.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -39,6 +40,10 @@ _EXTENSION_KIND = {
     "jpeg": "jpg",
     "oga": "ogg",
 }
+_RISKY_ENDINGS = frozenset(  # runs, or opens something that runs: never prose, not even behind a space
+    "exe com scr pif bat cmd ps1 psm1 vbs vbe js jse wsf wsh hta msi msp msix appx lnk url reg dll cpl jar py pyw sh"
+    " apk iso img vhd vhdx docm dotm xlsm xltm xlam xlsb pptm potm ppsm ppam html htm svg zip rar 7z cab".split()
+)
 _RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"{device}{digit}" for device in ("COM", "LPT") for digit in range(10)}
@@ -146,7 +151,9 @@ def _endings(value: object) -> list[str]:
     The last path part counts, on both sides of a drive or stream colon, without
     the unprintable characters and trailing dots or spaces that Windows ignores.
     In a name with a colon ("Rapor v1.2: son.pdf") an ending of digits only, or
-    one with a space before the last colon, is prose and does not count.
+    one with a space before the last colon, is prose and does not count. In any
+    name ("Dr. Ali", "rev. final") words behind a dot and a space are prose too,
+    unless one of them is an ending we know or one that can run.
     """
     if type(value) is not str:
         return []
@@ -156,8 +163,13 @@ def _endings(value: object) -> list[str]:
     name = unicodedata.normalize("NFKC", value[max(0, end - MAX_NAME_CHARS):end])
     pieces = [_shown(piece).rstrip(". ") for piece in name.replace("\\", "/").rpartition("/")[2].split(":")]
     found = [(at, piece.rpartition(".")[2].lower()) for at, piece in enumerate(pieces, 1) if "." in piece]
-    return [ending for at, ending in found if len(pieces) == 1
-            or not ending.isdigit() and (at == len(pieces) or " " not in ending)]
+    return [ending for at, ending in found if not _prose(ending) and (
+            len(pieces) == 1 or not ending.isdigit() and (at == len(pieces) or " " not in ending))]
+
+
+def _prose(ending: str) -> bool:
+    return ending.startswith(" ") and not any(
+        word in _EXTENSION_KIND or word in _RISKY_ENDINGS for word in re.findall(r"\w+", ending))
 
 
 def _shown(text: str) -> str:

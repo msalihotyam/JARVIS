@@ -68,11 +68,15 @@ def _type_or_none(name: str, types: dict[str, str]) -> str:
         return ""
 
 
+# ".bin" or ".xml" as the real end of the name; a further ending behind it ("a.xml.png") makes it a part of the name.
+_MACRO_END = re.compile(r"\.(?:bin|xml)(?![\w. ()-]*\.\w+\Z)")
+
+
 def _macro_name(name: str, types: dict[str, str]) -> bool:
     """A known macro part name, unless it is a declared picture in a media folder."""
     if not any(mark in name for mark in _MACRO_NAMES):
         return False
-    return ("/media/" not in name or ".bin" in name or ".xml" in name
+    return ("/media/" not in name or bool(_MACRO_END.search(name))
             or not _type_or_none(name, types).startswith("image/"))
 
 

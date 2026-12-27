@@ -342,6 +342,23 @@ class AttachmentIntakeTests(unittest.TestCase):
                     content = office("docx", name, types=types)
                     self.assertEqual(intake_attachment(self.root, "a.docx", content).kind, "docx")
 
+    def test_neg_macro_part_behind_a_picture_type_refused(self):
+        for name in ("vbaProject.bin", "vbaData.xml", "vbaProject.png.bin", "vbaProject.xml.bin", "vbaProject.bin/[0].piece",
+                     "vbaProject.bin/x.png", "vbaProject.bin:x.png", "vbaProject.bin%00.png", "vbaProject.bin.", "vbaProject.xml_"):
+            with self.subTest(name=name):
+                name = "word/media/" + name
+                types = manifest([MAIN["docx"], (name, "image/png")])
+                self.assert_refused("invalid_content", "a.docx", office("docx", name, types=types))
+
+    def test_media_name_with_xml_inside_is_accepted(self):
+        for name in ("vbaProject.xml.png", "vbaProject.bin.png", "vbaProject.binary.png", "macrosheet.xml (2).png"):
+            name = "word/media/" + name
+            for types in (manifest([MAIN["docx"]], [("png", "image/png")]),
+                          manifest([MAIN["docx"], (name, "image/png")])):
+                with self.subTest(name=name, types=types[-90:]):
+                    content = office("docx", name, types=types)
+                    self.assertEqual(intake_attachment(self.root, "a.docx", content).kind, "docx")
+
     def test_untyped_stray_part_accepted(self):
         types = manifest([MAIN["docx"]], [("rels", RELS)])
         content = office("docx", "ppt/presentation.xml", types=types)

@@ -134,6 +134,19 @@ class TelegramFileTests(unittest.TestCase):
                 self.assertIsInstance(plan, tf.DownloadPlan)
                 self.assertEqual((plan.kind, plan.name_hint), ("pdf", None))
 
+    def test_neg_known_ending_after_a_space_still_counts(self):
+        for name in ("x. exe", "x.  EXE", "x.\u00a0exe", "x. pptm", "x. js.", "x. png", "x. mp3:y. scr", "Dr. Ali.exe",
+                     "Dr. Ali: x. lnk", "Dr. Ali.final"):
+            with self.subTest(name=ascii(name)):
+                self.assertEqual(self.plan(PDF, file_name=name), tf.Refusal.MIME_NAME_MISMATCH)
+
+    def test_dr_ali_is_not_an_ending(self):
+        for name in ("Dr. Ali", "rev. final", "Rapor rev. final", "Rapor 1. b\u00f6l\u00fcm", "Dr. Ali raporu", "Not: Dr. Ali"):
+            with self.subTest(name=ascii(name)):
+                plan = self.plan(PDF, file_name=name)
+                self.assertIsInstance(plan, tf.DownloadPlan)
+                self.assertEqual((plan.kind, plan.extension), ("pdf", ".pdf"))
+
     def test_neg_ending_at_a_colon_still_counts(self):
         for name in ("x.exe:y.pdf", "x.pptm:ads", "x.pdf:y.exe", "Rapor v1.2: son.exe", "x.pdf:y. exe", "C:x. pptm",
                      "x.exe :y.pdf", "x.ps1:1.2", "x.mp3:y.pdf", "report.2"):

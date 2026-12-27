@@ -7,12 +7,34 @@ Nothing here writes, and no function raises: a Refused carries the reason of the
 """
 
 import io
+import re
 from dataclasses import dataclass
 
 from jarvis import attached_pdf, docx_read, dora_screen, office_zip, pptx_read
 
 LEFT_OUT = "Bu PDF'te yorum ya da form alanı var, onları okumadım."
 plain_file = attached_pdf.plain_file
+_NAMES = {  # what the Word and PowerPoint readers call a thing they leave out -> what the user is told
+    "comments": "yorum",
+    "headers and footers": "üst/alt bilgi",
+    "picture": "resim",
+    "chart": "grafik",
+    "diagram": "şema",
+    "text box": "metin kutusu",
+    "drawing": "çizim",
+    "footnote": "dipnot",
+    "endnote": "sonnot",
+    "embedded object": "gömülü nesne",
+    "hidden object": "gizli nesne",
+    "object": "nesne",
+    "formula": "formül",
+    "table inside a cell": "hücre içinde tablo",
+    "text in an unexpected place": "yeri belirsiz metin",
+    "date, footer or slide number": "tarih/alt bilgi/sayfa numarası",
+}
+_MARKS = ("tracked changes", "merged cell marks")  # notes about text that is there
+# A line of pptx_read about a thing it left out; what follows the kind is the file's own name for it or a count.
+_SKIPPED = re.compile(r"^[0-9]+\.[0-9]+ (?:notes )?skipped: (?!unclear )([a-z, ]+)(?: \(([0-9]+)\)$| \"|$)", re.M)
 
 
 @dataclass(frozen=True)
@@ -23,7 +45,7 @@ class Refused:
 @dataclass(frozen=True)
 class Text:
     text: str
-    notes: tuple[str, ...]  # one sentence for each thing of the file that is not in text
+    notes: tuple[str, ...]  # one sentence for each kind of loss: what of the file is not in text
 
 
 def read(data, kind, path, sha256):
@@ -50,7 +72,21 @@ def _office(data, kind):
     except ImportError:
         return Refused("library_missing")
     got = (docx_read.list_docx if kind == "docx" else pptx_read.list_slides)(load(io.BytesIO(data)))
-    return Text(got.text, ()) if hasattr(got, "text") else Refused(got.reason)
+    if not hasattr(got, "text"):
+        return Refused(got.reason)
+    if kind == "docx":
+        return Text(got.text, _left_out("Bu Word dosyasında", [n for n in got.notes if n[0] not in _MARKS]))
+    return Text(got.text, _left_out("Bu sunumda", [(m[1], int(m[2] or 1)) for m in _SKIPPED.finditer(got.text)]))
+
+
+def _left_out(where, parts):
+    """One sentence with the count of each kind, in our own words only: nothing here passes the Dora screen."""
+    counts = {}
+    for what, count in parts:
+        name = _NAMES.get("object" if what.startswith("object ") else what, "diğer içerik")
+        counts[name] = counts.get(name, 0) + count
+    said = ", ".join(f"{count} {name}" for name, count in counts.items())
+    return (f"{where} okumadıklarım: {said}.",) if said else ()
 
 
 def _pdf(path, sha256):

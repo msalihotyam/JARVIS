@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from jarvis import attached_pdf, attached_text, pdf_read
+from tests import test_docx_read, test_pptx_read
 from tests.test_brain_view import LIBRARIES, office
 from tests.test_pdf_read import pdf, show
 
@@ -69,6 +70,51 @@ class ChildTests(unittest.TestCase):
                     str(self.dir / "NUL"), text + "\0", "", None, 3, b"x"):
             with self.subTest(odd=repr(odd)[-40:]):
                 self.assertFalse(attached_pdf.plain_file(odd))
+
+    def notes(self, kind, document):
+        """The notes for a file whose library shows this document."""
+        module, name = ("docx", "Document") if kind == "docx" else ("pptx", "Presentation")
+        library = SimpleNamespace(**{name: lambda stream: document})
+        with mock.patch.dict("sys.modules", {module: library}):
+            return attached_text.read(office(kind, "Hello"), kind, "", "").notes
+
+    def test_left_out_parts_are_named(self):
+        say = test_docx_read.run("a")
+        inner = (f"<w:p>{say}{test_docx_read.PICTURE}{test_docx_read.PICTURE}"
+                 '<w:r><w:commentReference w:id="0"/></w:r></w:p>')
+        self.assertEqual(self.notes("docx", test_docx_read.document(inner)),
+                         ("Bu Word dosyasında okumadıklarım: 1 yorum, 2 resim.",))
+        slide, title = test_pptx_read.Slide, test_pptx_read.title("Hello")
+        picture = test_pptx_read.picture('skipped: chart (7)')  # the file's own words are in no note
+        frame = test_pptx_read.frame("urn:nobody-knows", name="Gizli")
+        self.assertEqual(self.notes("pptx", test_pptx_read.deck(slide(title + picture + picture), slide(title + frame))),
+                         ("Bu sunumda okumadıklarım: 2 resim, 1 nesne.",))
+
+    def test_nothing_left_out_gives_no_note(self):
+        whole = f"<w:p>{test_docx_read.run('a')}</w:p>"
+        self.assertEqual(self.notes("docx", test_docx_read.document(whole)), ())
+        self.assertEqual(self.notes("pptx", test_pptx_read.deck(test_pptx_read.Slide(test_pptx_read.title("1.2 skipped: x")))), ())
+
+    def test_only_what_is_missing_from_the_text_counts(self):
+        listed = SimpleNamespace(text="a", notes=(("tracked changes", 3), ("merged cell marks", 2), ("new kind", 1), ("odd", 2)))
+        with mock.patch.object(attached_text.docx_read, "list_docx", return_value=listed):
+            self.assertEqual(self.notes("docx", None), ("Bu Word dosyasında okumadıklarım: 3 diğer içerik.",))
+        lines = ('1.1 title: 1.2 skipped: picture', '1.2 skipped: unclear hMerge value "x"',
+                 '1.2 skipped: unclear hidden value "x"', '1.3 skipped: text in an unexpected place (2)',
+                 '1.4 skipped: date, footer or slide number (3)', '1.5 notes skipped: picture "x"', '1.6 skipped: brand new')
+        listed = SimpleNamespace(text="\n".join(lines))
+        with mock.patch.object(attached_text.pptx_read, "list_slides", return_value=listed):
+            self.assertEqual(self.notes("pptx", None), (
+                "Bu sunumda okumadıklarım: 2 yeri belirsiz metin, 3 tarih/alt bilgi/sayfa numarası, 1 resim, 1 diğer içerik.",))
+
+    def test_reason_of_a_refusing_reader_is_kept(self):
+        for kind, reader, reason in (("docx", attached_text.docx_read, attached_text.docx_read.BAD_DOCUMENT),
+                                     ("pptx", attached_text.pptx_read, attached_text.pptx_read.BAD_PRESENTATION)):
+            name = "list_docx" if kind == "docx" else "list_slides"
+            library = SimpleNamespace(**{"Document" if kind == "docx" else "Presentation": lambda stream: None})
+            with self.subTest(kind=kind), mock.patch.dict("sys.modules", {kind: library}), \
+                    mock.patch.object(reader, name, return_value=reader.Refused(reason)):
+                self.assertEqual(attached_text.read(office(kind, "Hello"), kind, "", ""), attached_text.Refused(reason))
 
     def test_failing_screen_real_library_or_library_missing(self):
         with mock.patch.dict("sys.modules", LIBRARIES), mock.patch.object(attached_text.dora_screen, "screen", side_effect=OSError):

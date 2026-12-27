@@ -258,8 +258,11 @@ def _resume(handle: int) -> bool:
     return ntdll.NtResumeProcess(wintypes.HANDLE(handle)) == 0
 
 
-def _spawn_owned(argv: list[str] | str, cwd: str, env: dict[str, str] | None = None) -> _OwnedChild:
+def _spawn_owned(argv: list[str] | str, cwd: str, env: dict[str, str] | None = None,
+                 memory: int | None = None) -> _OwnedChild:
     """Start ``argv`` suspended, put it in a kill-on-close job, verify, resume (``env`` None inherits).
+
+    ``memory`` caps the bytes of each process of the job, from before the first one runs.
 
     ``owned_process.launch_owned`` cannot set cwd or pipes, so its ordering is
     mirrored with its own primitives, as ``work_checks`` and ``brain_runtime`` do.
@@ -274,6 +277,9 @@ def _spawn_owned(argv: list[str] | str, cwd: str, env: dict[str, str] | None = N
         raise _Refused("ownership_failed")
     limits = owned_process._JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
     limits.BasicLimitInformation.LimitFlags = owned_process._JOB_KILL_ON_CLOSE
+    if memory is not None:
+        limits.BasicLimitInformation.LimitFlags |= 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        limits.ProcessMemoryLimit = memory
     if not k32.SetInformationJobObject(wintypes.HANDLE(job), owned_process._JOB_EXTENDED_LIMIT,
                                        ctypes.byref(limits), ctypes.sizeof(limits)):
         k32.CloseHandle(wintypes.HANDLE(job))
@@ -304,15 +310,17 @@ def _spawn_owned(argv: list[str] | str, cwd: str, env: dict[str, str] | None = N
     return _OwnedChild(popen, int(job))
 
 
-def spawn_owned(argv: list[str], cwd: str) -> Any:
+def spawn_owned(argv: list[str], cwd: str, *, memory: int | None = None) -> Any:
     """Typed-argv entry to the job-object spawn: the owned child, or a refusal code str when nothing ran.
 
     Any other exception means the outcome is unknown; the caller must not retry it (K95).
     """
     if type(argv) is not list or not argv or not all(type(a) is str for a in argv):
         return "bad_argv"  # a str would take the raw cmd-line path; only a list reaches here
+    if memory is not None and (type(memory) is not int or not 0 < memory < 1 << 63):
+        return "bad_memory"  # ctypes would cut an odd number to another cap
     try:
-        return _spawn_owned(argv, cwd)
+        return _spawn_owned(argv, cwd) if memory is None else _spawn_owned(argv, cwd, memory=memory)
     except _Refused as exc:
         return exc.code
 
