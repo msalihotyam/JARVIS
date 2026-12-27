@@ -2,16 +2,19 @@
 approved plan becomes a building run with its slice tasks.
 
 Meant to run as its own job-object process, like work_proc: the service never imports it, so it
-never opens the ledger and a crash here stays outside it. Four modes:
+never opens the ledger and a crash here stays outside it. Five modes:
 
   intake   brief -> plan (the plan model) -> run in awaiting_approval. Never approves.
   show     only reads: the run of this item that already waits for its card, to show it again.
   approve  the plan hash the operator saw -> building -> one task per slice, exactly once. The
            launcher passes this only for the operator's own approval of the shown plan.
   reject   the plan hash the operator saw -> cancelled. The next intake makes a new run and plan.
+  check    only reads: did the operator's yes to this run and plan hash reach the ledger? For a caller
+           that lost the answer of "approve".
 
-Only the exit code and one small JSON report line go back. The only end a caller may enqueue is
-"building"; every other end, or no report at all, means "do not start this run".
+Only the exit code and one small JSON report line go back. The only ends a caller may enqueue are
+"building" and, after a lost answer, "approved"; every other end, or no report at all, means "do not
+start this run".
 """
 from __future__ import annotations
 
@@ -19,11 +22,12 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import stat
 import subprocess
 import sys
 import threading
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,13 +35,15 @@ from jarvis import app_home, clarify, work_planner
 from jarvis.core import AgentCore
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
-from jarvis.work_ledger import RunSize, RunState, WorkLedgerError, step_key
+from jarvis.work_ledger import RunSize, RunState, StepState, WorkLedgerError, step_key
 from jarvis.work_plan import Plan, Refusal, classify
+from jarvis.work_provider import slice_steps
 
-GOOD_ENDS = ("awaiting_approval", "building", "rejected")
+GOOD_ENDS = ("awaiting_approval", "building", "rejected", "approved", "still_waiting")
 ENDS = GOOD_ENDS + (
     "bad_args", "no_model", "no_db", "already_taken", "bad_brief", "no_target", "plan_failed",
-    "ledger_refused", "unknown_run", "approval_refused", "tasks_incomplete", "failed")
+    "ledger_refused", "unknown_run", "approval_refused", "tasks_incomplete", "not_known",
+    "failed")
 BRIEF_CAP = 64 * 1024  # bytes of brief JSON
 APPROVAL_TTL_S = 86_400  # as long as the core's read-back approval; the plan's own expiry can shorten it
 PLAN_MAX_S = 30 * 86_400  # a plan that lives longer is a wrong answer, not a plan
@@ -58,7 +64,8 @@ _COMMON = ("--mode", "--db", "--boot", "--report")
 _FLAGS = {"intake": frozenset(_COMMON + ("--item", "--brief")),
           "show": frozenset(_COMMON + ("--item", "--brief")),
           "approve": frozenset(_COMMON + ("--run", "--plan-hash")),
-          "reject": frozenset(_COMMON + ("--run", "--plan-hash"))}
+          "reject": frozenset(_COMMON + ("--run", "--plan-hash")),
+          "check": frozenset(_COMMON + ("--run", "--plan-hash"))}
 
 
 def _utc_now():
@@ -222,6 +229,11 @@ def _work(pairs, plan_model, clock, facts):
     db = Path(pairs["--db"])
     if not db.is_file() or not db.stat().st_size:
         return "no_db"  # never create a ledger, nor start one in an empty file
+    if mode == "check":  # before the store is opened for writing
+        said = read_approval(db, pairs["--run"], pairs["--plan-hash"], clock=clock).said
+        if said != "not_known":
+            facts.update(run=pairs["--run"], plan_hash=pairs["--plan-hash"])
+        return said
     core = AgentCore(ToolRegistry(), SQLiteMemoryStore(db))
     if mode == "intake":
         return _intake(core, pairs, plan_model, clock, facts)
@@ -432,6 +444,67 @@ def _reject(core, pairs, clock, facts):
         return "approval_refused"
     facts.update(run=run_id, plan_hash=pairs["--plan-hash"])
     return "rejected"
+
+
+class _ReadOnlyStore(SQLiteMemoryStore):
+    """The store's own readers over a connection that cannot write; it makes no file, folder or table."""
+
+    def __init__(self, database_path):  # not the parent's: that one creates and migrates
+        self.database_path = Path(database_path)
+
+    def _connect(self):
+        uri = self.database_path.resolve().as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5.0)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only = ON")
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+
+@dataclass(frozen=True)
+class ApprovalRead:
+    """What the ledger says of one yes: "approved" (it stands, and the run is whole and not begun),
+    "still_waiting", "rejected", or "not_known" for everything else."""
+    said: str
+
+
+def read_approval(db, run_id, plan_hash, *, clock=_utc_now):
+    """Did the operator's yes to exactly this run and plan hash reach the ledger? Only reads, never raises.
+    The core's own gate judges the approval; a card is bound to its run and plan hash, which are asked here."""
+    try:
+        return ApprovalRead(_approval_said(db, run_id, plan_hash, clock))
+    except Exception:  # noqa: BLE001 - a failed read is no yes
+        return ApprovalRead("not_known")
+
+
+def _approval_said(db, run_id, plan_hash, clock):
+    if type(run_id) is not str or type(plan_hash) is not str \
+            or not _VALUES["--run"].fullmatch(run_id) or not _VALUES["--plan-hash"].fullmatch(plan_hash):
+        return "not_known"
+    core = AgentCore(ToolRegistry(), _ReadOnlyStore(db))
+    run, payloads = core.memory.latest_work_run(run_id), _payloads(core, run_id)
+    plans = [p for p in payloads if "plan" in p]
+    if run is None or not plans or any(p["plan_hash"] != plan_hash for p in plans):
+        return "not_known"
+    if _waits(run):
+        return "still_waiting"
+    if run.state is RunState.CANCELLED and any(p.get("rejected") is True for p in payloads):
+        return "rejected"
+    yes = [p["approval"] for p in payloads if "approval" in p][-1:]
+    if run.state is not RunState.BUILDING or not yes or yes[0]["approver"] != "operator" \
+            or core.project_approval_refusal(run_id, at=max(clock(), run.updated_at)) is not None:
+        return "not_known"
+    # Every slice of the plan has its one step and task, and none has begun: a run with half of them would
+    # build a part and end "done", and one that has begun was started already.
+    steps = core.memory.work_steps(run_id)
+    if [step.ordinal for step in steps] != list(range(1, len(Plan.from_dict(plans[-1]["plan"]).slices) + 1)) \
+            or any(step.state is not StepState.PENDING for step in steps) \
+            or type(slice_steps()(core, run_id)) is not tuple:
+        return "not_known"
+    return "approved"
 
 
 if __name__ == "__main__":

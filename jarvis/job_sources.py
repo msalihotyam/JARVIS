@@ -741,10 +741,10 @@ INTAKE_MODULE = "jarvis.work_intake"  # AC2WIRE1: the plan and approve children;
 INTAKE_CODE = (f"import runpy,sys;sys.path.insert(0,{_TRUSTED_ROOT!r});"
                f"runpy.run_module({INTAKE_MODULE!r},run_name='__main__',alter_sys=True)")
 INTAKE_KEYS = {"awaiting_approval": {"run", "plan_hash", "plan_size"}, "building": {"run", "session", "plan_hash"},
-               "rejected": {"run", "plan_hash"}}
-INTAKE_ENDS = ("awaiting_approval", "building", "rejected", "bad_args", "no_model", "no_db", "already_taken", "bad_brief",
+               "rejected": {"run", "plan_hash"}, "approved": {"run", "plan_hash"}, "still_waiting": {"run", "plan_hash"}}
+INTAKE_ENDS = ("awaiting_approval", "building", "rejected", "approved", "still_waiting", "bad_args", "no_model", "no_db", "already_taken", "bad_brief",
                "no_target", "plan_failed", "ledger_refused", "unknown_run", "approval_refused",
-               "tasks_incomplete", "failed")  # == work_intake.ENDS
+               "tasks_incomplete", "not_known", "failed")  # == work_intake.ENDS
 _INTAKE_FACTS = {"run": re.compile(r"item-[0-9a-f]{16}(-([2-9]|[1-9][0-9]))?"), "plan_hash": re.compile(r"[0-9a-f]{64}"),
                  "plan_size": re.compile(r"small|medium|large"), "session": re.compile(r"[A-Za-z0-9_-]{1,64}")}
 WORK_WAIT = 60.0

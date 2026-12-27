@@ -189,8 +189,9 @@ _WHY = {word: text for text, words in {  # every reason word a start or its plan
     "hedef proje yok": ("no_target",), "plan çıkarılamadı": ("plan_failed",), "plan zamanında bitmedi": ("timeout",),
     "sonuç okunamadı": ("no_report",), "plan kartı gösterilemedi": ("not_shown",), "iş kaydı açılamadı": ("no_db",),
     "iş kaydına yazılamadı": ("ledger_refused",), "onay iş kaydına işlenemedi": ("approval_refused",),
-    "planın adımları eksik kaydedildi": ("tasks_incomplete",), "plan hâlâ onay bekliyor": ("awaiting_approval",),
-    "iş zaten onaylanmış": ("building",), "plan reddedilmiş": ("rejected",),
+    "planın adımları eksik kaydedildi": ("tasks_incomplete",), "plan hâlâ onay bekliyor": ("awaiting_approval", "still_waiting"),
+    "iş zaten onaylanmış": ("building", "approved"), "plan reddedilmiş": ("rejected",),
+    "onayın alınıp alınmadığı bilinmiyor": ("not_known",),
     # the queue and the runner
     "iş bulunamadı": ("unknown_run", "bad run id"), "işlem başlatılamadı": ("spawn_failed", "start_failed", "start_error", "failed"),
     "sıra dolu": ("queue_full",), "iş zaten sırada": ("waiting",), "iş zaten başlamış": ("started",), "iş zaten sürüyor": ("busy",),
@@ -208,6 +209,9 @@ _WHY = {word: text for text, words in {  # every reason word a start or its plan
 }.items() for word in words}
 
 
+_LOST = ("timeout", "no_report", "tasks_incomplete", "failed")  # an approve child may end so after it wrote the yes
+
+
 def _why(word):
     return _WHY.get(word, "beklenmeyen bir hata oldu")
 
@@ -220,7 +224,8 @@ def one_queue(runs, gate, memory, titles=None):
         with _QUEUED_LOCK:
             if runs in _QUEUED:
                 return job_sources.Refused("second_queue")
-            queue = work_queue.WorkQueue(runs.start if titles is None else lambda run: runs.start(run, titles.get(run)), runs.live_count, gate, memory)
+            begin = runs.start  # read here: a runner without it is refused now, not at its first run
+            queue = work_queue.WorkQueue(begin if titles is None else lambda run: begin(run, titles.get(run)), runs.live_count, gate, memory)
             _QUEUED.add(runs)
             return queue
     except Exception:  # noqa: BLE001 - not a runner
@@ -249,6 +254,8 @@ class WorkStarts:
         self._procs, self._threads, self._titles, self._since, self._shown = [], [], {}, {}, ()
         self._asked = {}  # card id -> (run, plan hash, wall time its card ends): what a rejection is recorded for
         self._kept = {}  # row id -> its approved run that did not start: the next "Başlat" queues that run, with no new plan or card
+        self._unsure = {}  # row id -> (run, plan hash) whose yes may stand in the ledger though no answer said so: asked again
+        self._texts = {}  # run -> the text of its plan card, for a fresh card of the same plan
         self._ok_since, self._held = None, False  # only _memory uses them, under the queue's lock
         self._ui = None  # (say, show_card, changed) of the service
         store, card_api, check_tap = cards
@@ -259,19 +266,21 @@ class WorkStarts:
 
     def bind(self, say, show_card, changed):
         self._ui = (say, show_card, changed)
-        self._spawn(self._pumps)
+        if self._spawn(self._pumps) is not None:
+            self.can_start = False  # without the pump a queued run would wait for ever
 
     # -- called by the service; none of these waits for a child ------------------------------------------------
 
     def start(self, item_id, title):
-        """None when an intake began for this Kalanlar row, or its approved run goes to the queue again; else Refused."""
+        """None when an intake began for this Kalanlar row, or its approved run goes to the queue again, or the
+        ledger is asked whether its yes was taken; else Refused."""
         if not self.can_start:
             return job_sources.Refused("not_available")
         if not _is_item(item_id) or type(title) is not str:
             return job_sources.Refused("bad_item")
         brief = self._folder / "work_briefs" / f"{item_id}.json"
         try:
-            if item_id not in self._kept and not brief.is_file():
+            if item_id not in self._kept and item_id not in self._unsure and not brief.is_file():
                 return job_sources.Refused("no_brief")
         except (OSError, ValueError):
             return job_sources.Refused("no_brief")
@@ -284,9 +293,19 @@ class WorkStarts:
                 return job_sources.Refused("full")
             self._busy.add(item_id)
             self._titles[f"item-{item_id}"] = " ".join(title.split())[:80] or "İş"
-            kept = self._kept.pop(item_id, None)
-        self._spawn(*((self._intake, item_id, str(brief)) if kept is None else (self._again, item_id, kept)))
-        return None
+            kept, unsure = self._kept.pop(item_id, None), self._unsure.get(item_id)
+        if kept is not None:
+            no = self._spawn(self._again, item_id, kept)
+        elif unsure is not None:
+            no = self._spawn(self._check, item_id, str(brief), *unsure)
+        else:
+            no = self._spawn(self._intake, item_id, str(brief))
+        if no is not None:  # no thread runs: the row is as it was before the press
+            with self._lock:
+                self._busy.discard(item_id)
+                if kept is not None:
+                    self._kept[item_id] = kept
+        return no
 
     def tap(self, card_id, choice):
         """None when the tap of an open card is being handled, else Refused. The service takes taps from this PC only."""
@@ -302,8 +321,11 @@ class WorkStarts:
             self._tapping.add(card_id)
             self._seq += 1
             seq = self._seq
-        self._spawn(self._tap, card_id, choice, seq)
-        return None
+        no = self._spawn(self._tap, card_id, choice, seq)
+        if no is not None:  # the card stays open
+            with self._lock:
+                self._tapping.discard(card_id)
+        return no
 
     def cancel(self, run_id):
         """Take this one waiting run out of the queue and say so: None, or Refused when it waits no more. Its approval is kept."""
@@ -337,12 +359,17 @@ class WorkStarts:
     # -- worker threads ----------------------------------------------------------------------------------------
 
     def _spawn(self, target, *args):
+        """None when the thread runs, else Refused; the caller then takes its marks back."""
         thread = threading.Thread(target=target, args=args, name="work-starts", daemon=True)
         with self._lock:
             if self._closed:
-                return
+                return job_sources.Refused("closed")
+            try:
+                thread.start()  # under the lock: close() never sees a thread that has not started
+            except Exception:  # noqa: BLE001 - no room for a thread
+                return job_sources.Refused("not_available")
             self._threads = [t for t in self._threads if t.is_alive()] + [thread]
-            thread.start()  # under the lock: close() never sees a thread that has not started
+        return None
 
     def _tell(self, part, *args):
         """One call into the service; nothing is said once closed."""
@@ -396,14 +423,17 @@ class WorkStarts:
                 why = "no_report"
                 if got["run"] == run or got["run"].startswith(run + "-"):  # a run of this row, never another's
                     title = self._titles[got["run"]] = self._titles[run]
-                    made = self._flow.create("plan", f"{title}\nİş boyu: {_SIZE[got['plan_size']]}", got["run"], got["plan_hash"])
-                    if made.verdict == "created":
+                    self._texts[got["run"]] = f"{title}\nİş boyu: {_SIZE[got['plan_size']]}"
+                    if self._card(got["run"], got["plan_hash"]):
                         return
                     why = "not_shown"
             self._tell(0, f"“{self._titles[run]}” başlatılamadı: {_why(why)}.")
         finally:
             with self._lock:
                 self._busy.discard(item_id)
+
+    def _card(self, run, plan_hash):
+        return self._flow.create("plan", self._texts[run], run, plan_hash).verdict == "created"
 
     def _tap(self, card_id, choice, seq):
         try:
@@ -451,17 +481,63 @@ class WorkStarts:
         if type(got) is not dict or got["end"] != "rejected" or got["run"] != run or got["plan_hash"] != plan_hash:
             why = got if type(got) is str else "no_report" if got["end"] == "rejected" else got["end"]
             self._tell(0, f"“{self._titles.get(run, run)}” reddi kaydedilemedi: {_why(why)}.")
+            return
+        with self._lock:
+            self._unsure.pop(run[5:21], None)  # the No stands: the next "Başlat" makes a new plan
 
     def _approve(self, run, plan_hash):
-        """The plan card's action: True only when the ledger says this run is building this plan; then it is queued."""
+        """The plan card's action: True only when the ledger says this run is building this plan; then it is queued. When the
+        child's answer is lost, the ledger itself is asked, once."""
         got = self._child("approve", "--run", run, "--plan-hash", plan_hash)
-        title = self._titles.get(run, run)
         if type(got) is not dict or got["end"] != "building" or got["run"] != run or got["plan_hash"] != plan_hash:
-            why = got if type(got) is str else got["end"]
-            self._tell(0, f"“{title}” onayı işlenemedi: {_why(why)}.")
+            why = got if type(got) is str else "no_report" if got["end"] == "building" else got["end"]
+            if why in _LOST or run[5:21] in self._unsure:
+                return self._ask(run, plan_hash, why) == "approved"
+            self._tell(0, f"“{self._titles.get(run, run)}” onayı işlenemedi: {_why(why)}.")
             return False
+        with self._lock:
+            self._unsure.pop(run[5:21], None)
         self._submit(run)
         return True
+
+    def _ask(self, run, plan_hash, why=None):
+        """Ask the ledger, with a child that only reads, whether the yes to this run and plan stands, and act on it: the run
+        is queued, or its card is shown afresh, or nothing starts and the next "Başlat" asks again. What the ledger said.
+        why: how the yes just given failed, when one was."""
+        with self._lock:
+            self._unsure[run[5:21]] = (run, plan_hash)
+        got = self._child("check", "--run", run, "--plan-hash", plan_hash)
+        said = got["end"] if type(got) is dict and got.get("run") == run and got.get("plan_hash") == plan_hash else "not_known"
+        title = self._titles.get(run, run)
+        refused = why is not None and (said == "rejected" or said == "still_waiting" and why not in _LOST)  # no lost answer
+        if said in ("approved", "rejected") or refused:
+            with self._lock:
+                self._unsure.pop(run[5:21], None)  # before it is queued: this yes is used once
+        if said == "approved":
+            self._submit(run)
+        elif refused:
+            self._tell(0, f"“{title}” onayı işlenemedi: {_why(why)}.")
+        elif said == "still_waiting":
+            if self._card(run, plan_hash):  # an answered card is closed for good, so the same plan gets a fresh one
+                self._tell(0, f"“{title}” için yanıtın kaydedilmedi; plan kartı yeniden açıldı.")
+            else:
+                self._tell(0, f"“{title}” için yanıtın kaydedilmedi: {_why('not_shown')}. “Başlat” kartı yeniden açar.")
+        elif said != "rejected":
+            self._tell(0, f"“{title}” başlatılmadı: {_why('not_known')}. “Başlat” iş kaydına yeniden sorar.")
+        return said
+
+    def _check(self, item_id, brief, run, plan_hash):
+        """The "Başlat" of a row whose yes may stand in the ledger."""
+        said = None
+        try:
+            self._titles[run] = self._titles[f"item-{item_id}"]
+            said = self._ask(run, plan_hash)
+        finally:
+            if said != "rejected":
+                with self._lock:
+                    self._busy.discard(item_id)
+        if said == "rejected":  # the row is free for a new plan; _intake drops the busy mark
+            self._intake(item_id, brief)
 
     def _again(self, item_id, run):
         """Queue the approved run of this row again: the ledger and the card are not asked a second time."""

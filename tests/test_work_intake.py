@@ -1,6 +1,7 @@
 """AC2INTAKE1: one remaining-work item -> a run awaiting its plan card -> a building run with tasks."""
 
 import ast
+import contextlib
 import ctypes
 import json
 import os
@@ -78,7 +79,8 @@ class IntakeBase(unittest.TestCase):
         self.assertEqual(1, len(lines))
         report = json.loads(lines[0])
         self.assertIn(report["end"], work_intake.ENDS)
-        self.assertEqual(0 if report["end"] in ("awaiting_approval", "building", "rejected") else 1, code)
+        self.assertEqual(0 if report["end"] in ("awaiting_approval", "building", "rejected", "approved", "still_waiting")
+                         else 1, code)
         return report
 
     def intake(self, *replies, **changes):
@@ -1152,6 +1154,132 @@ class IntakeCardAgainTests(IntakeBase):
             with self.subTest(tail=tail):
                 self.assertEqual({"end": "bad_args"}, self.approve("0" * 64, run=RUN + tail))
         self.assertEqual({"end": "unknown_run"}, self.approve("0" * 64, run=RUN + "-99"))
+
+    # -- a yes whose answer was lost: the ledger is asked, and only read ------------------------------------------
+
+    def read(self, plan_hash, run=RUN, db=None):
+        got = work_intake.read_approval(self.db if db is None else db, run, plan_hash, clock=lambda: self.now)
+        self.assertIs(work_intake.ApprovalRead, type(got))
+        return got.said
+
+    def check(self, plan_hash, **changes):
+        return self.run_main(self.argv("check", plan_hash=plan_hash, **changes))
+
+    def rows(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            return list(db.iterdump())
+
+    def test_neg_a_yes_for_another_plan_hash_is_no_yes(self):
+        plan_hash = self.intake()["plan_hash"]
+        other = ("0" if plan_hash[0] != "0" else "1") + plan_hash[1:]
+        self.assertEqual(("still_waiting", "not_known"), (self.read(plan_hash), self.read(other)))
+        self.approve(plan_hash)
+        self.assertEqual(("approved", "not_known"), (self.read(plan_hash), self.read(other)))
+        self.assertEqual({"end": "approved", "run": RUN, "plan_hash": plan_hash}, self.check(plan_hash))
+        self.assertEqual({"end": "not_known"}, self.check(other))
+        self.assertEqual("not_known", self.read(plan_hash, run=RUN + "-2"))  # nor for another run
+
+    def test_neg_the_read_never_writes(self):
+        plan_hash = self.intake()["plan_hash"]
+        for said in ("still_waiting", "approved"):
+            with self.subTest(said):
+                before = self.rows()
+                self.assertEqual((said, "not_known"), (self.read(plan_hash), self.read("0" * 64)))
+                self.assertEqual(said, self.check(plan_hash)["end"])
+                self.assertEqual(before, self.rows())
+            self.approve(plan_hash)
+        with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"), \
+                contextlib.closing(work_intake._ReadOnlyStore(self.db)._connect()) as db:
+            db.execute("DELETE FROM work_run")
+        with mock.patch.object(SQLiteMemoryStore, "_connect", side_effect=AssertionError("opened for writing")):
+            self.assertEqual("approved", self.read(plan_hash))
+
+    def test_neg_a_store_that_is_not_there_is_not_made(self):
+        for db in (self.dir / "none.db", self.dir / "no folder" / "x.db"):
+            self.assertEqual("not_known", self.read("0" * 64, db=db))
+        self.assertEqual([], list(self.dir.glob("no*")))
+        (self.dir / "text.db").write_text("no database", encoding="utf-8")
+        for db in (self.dir / "text.db", self.dir, None, 7, b"x", "\0"):
+            self.assertEqual("not_known", work_intake.read_approval(db, RUN, "0" * 64).said)
+
+    def test_neg_odd_values_and_a_failing_read_are_not_known(self):
+        plan_hash = self.intake()["plan_hash"]
+        self.approve(plan_hash)
+
+        class Text(str):
+            pass
+        for run, asked in ((None, plan_hash), (RUN, None), (RUN.upper(), plan_hash), (RUN + "\n", plan_hash), (RUN, plan_hash.upper()),
+                           (RUN, plan_hash + " "), (Text(RUN), plan_hash), (RUN, Text(plan_hash)), ([RUN], plan_hash), (7, 7), ("", "")):
+            with self.subTest(run=run, asked=asked):
+                self.assertEqual("not_known", self.read(asked, run=run))
+        for name in ("latest_work_run", "work_events", "work_steps"):
+            for error in (sqlite3.OperationalError("database is locked"), OSError("x"), KeyError("plan")):
+                with self.subTest(name, error=error), mock.patch.object(SQLiteMemoryStore, name, side_effect=error):
+                    self.assertEqual("not_known", self.read(plan_hash))
+        self.assertEqual("approved", self.read(plan_hash))
+
+    def test_neg_a_yes_that_no_longer_stands_is_not_known(self):
+        plan_hash = self.intake()["plan_hash"]
+        self.approve(plan_hash)
+        now, self.now = self.now, self.now + timedelta(days=400)  # the plan and its approval have expired
+        self.assertEqual("not_known", self.read(plan_hash))
+        self.now = now
+        self.assertEqual("approved", self.read(plan_hash))
+        self.restart()  # another boot took the run over
+        self.assertEqual("not_known", self.read(plan_hash))
+
+    def test_neg_a_yes_of_somebody_else_is_not_known(self):
+        plan_hash = self.intake()["plan_hash"]
+        self.approve(plan_hash)
+        real = work_intake._payloads
+
+        def other(core, run_id):
+            return [{**p, "approval": {**p["approval"], "approver": "policy"}} if "approval" in p else p for p in real(core, run_id)]
+        with mock.patch.object(work_intake, "_payloads", other):
+            self.assertEqual("not_known", self.read(plan_hash))
+
+    def test_neg_a_yes_with_half_of_its_steps_is_not_known(self):
+        plan_hash = self.intake(self.plan(targets=["a.py", "b.py"], slices=[
+            SLICE, {**SLICE, "slice_id": "s2", "targets": ["b.py"]}]))["plan_hash"]
+        real, saved = SQLiteMemoryStore.save_task, []
+
+        def save_task(store, *args, **kwargs):
+            if saved:
+                raise OSError("disk full")
+            saved.append(1)
+            return real(store, *args, **kwargs)
+        with mock.patch.object(SQLiteMemoryStore, "save_task", save_task):
+            self.assertEqual("tasks_incomplete", self.approve(plan_hash)["end"])
+        self.assertIs(RunState.BUILDING, self.state())
+        self.assertEqual("not_known", self.read(plan_hash))
+
+    def test_a_yes_told_as_incomplete_stands_when_all_its_steps_do(self):
+        plan_hash = self.intake()["plan_hash"]
+        create = AgentCore.create_project_slice_tasks
+
+        def broken(core, *args, **kwargs):
+            create(core, *args, **kwargs)
+            raise OSError("x")
+        with mock.patch.object(AgentCore, "create_project_slice_tasks", broken):
+            self.assertEqual("tasks_incomplete", self.approve(plan_hash)["end"])
+        self.assertEqual("approved", self.read(plan_hash))
+
+    def test_neg_a_run_that_has_begun_is_not_known(self):
+        plan_hash = self.intake()["plan_hash"]
+        self.approve(plan_hash)
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            self.assertEqual(1, db.execute("UPDATE work_step SET state = 'running' WHERE ordinal = 1").rowcount)
+        self.assertEqual("not_known", self.read(plan_hash))
+
+    def test_a_no_is_read_as_a_no(self):
+        plan_hash = self.intake()["plan_hash"]
+        self.reject(plan_hash)
+        self.assertEqual({"end": "rejected", "run": RUN, "plan_hash": plan_hash}, self.check(plan_hash))
+
+    def test_a_large_plan_that_waits_after_a_restart_still_waits(self):
+        plan_hash = self.intake(self.plan(**CLASSES))["plan_hash"]
+        self.restart()
+        self.assertEqual("still_waiting", self.read(plan_hash))
 
 
 if __name__ == "__main__":

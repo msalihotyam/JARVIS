@@ -1704,6 +1704,8 @@ class IntakeLaunch:
         self.calls.append(args)
         if args["--mode"] in ("intake", "show"):
             facts = {"end": "awaiting_approval", "run": "item-" + args["--item"], "plan_hash": HASH, "plan_size": "small"}
+        elif args["--mode"] == "check":
+            facts = {"end": "approved", "run": args["--run"], "plan_hash": args["--plan-hash"]}
         elif args["--mode"] == "reject":
             facts = {"end": "rejected", "run": args["--run"], "plan_hash": args["--plan-hash"]}
         else:
@@ -1857,6 +1859,61 @@ class WorkStartsTest(StartCase):
         def check(value):
             self.refused(service_host.one_queue(value, lambda: None, lambda: None), "bad_runner")
         each(self, (None, 3, "x", [], {}, NS(start=print)), check)
+
+    def test_neg_a_runner_without_a_start_is_refused_when_the_queue_is_built(self):
+        class NoStartAtAll:
+            def live_count(self):
+                return 0
+        for titles in ((), ({},)):  # the host gives the titles too
+            with self.subTest(titles=titles):
+                self.refused(service_host.one_queue(NoStartAtAll(), lambda: None, lambda: None, *titles), "bad_runner")
+
+    # -- F3: a worker thread that cannot be started leaves everything as it was ------------------------------------
+
+    def failing_thread(self):
+        return mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread"))
+
+    def test_neg_a_start_without_a_thread_keeps_the_approved_run(self):
+        known_usage(self)
+        starts = self.make()
+        self.runs.answer = job_sources.Refused("spawn_failed")
+        self.approved(starts)
+        self.assertTrue(until(lambda: starts._kept.get(ITEM) and not starts._busy), self.said)
+        run, tries = starts._kept[ITEM], len(self.runs.started)
+        self.runs.answer = "work_run-2"
+        with self.failing_thread():
+            for _ in range(2):
+                self.refused(starts.start(ITEM, "Tarif defteri"), "not_available")
+        self.assertEqual((starts._kept, starts._busy, len(self.runs.started)), ({ITEM: run}, set(), tries))
+        self.assertIsNone(starts.start(ITEM, "Tarif defteri"))
+        self.assertTrue(until(lambda: len(self.runs.started) == tries + 1), self.said)
+        self.assertEqual(starts._kept, {})
+        self.assertIs(starts.close(), True)
+
+    def test_neg_a_start_without_a_thread_leaves_the_row_free(self):
+        starts = self.make()
+        with self.failing_thread():
+            self.refused(starts.start(ITEM, "Tarif defteri"), "not_available")
+        self.assertEqual((starts._busy, starts._threads and [t for t in starts._threads if t.ident is None]), (set(), []))
+        self.card(starts)
+        self.assertIs(starts.close(), True)
+
+    def test_neg_a_tap_without_a_thread_leaves_the_card_open(self):
+        known_usage(self)
+        starts = self.make()
+        card = self.card(starts)
+        with self.failing_thread():
+            self.refused(starts.tap(card, "approve"), "not_available")
+        self.assertEqual((self.runs.started, starts._tapping), ([], set()))
+        self.assertIsNone(starts.tap(card, "approve"))
+        self.assertTrue(until(lambda: self.runs.started), self.said)
+
+    def test_neg_a_host_without_a_pump_thread_starts_nothing_and_closes(self):
+        with self.failing_thread():
+            starts = self.make()
+        self.assertIs(starts.can_start, False)
+        self.refused(starts.start(ITEM, "Tarif defteri"), "not_available")
+        self.assertIs(starts.close(), True)
 
     def test_bad_item_and_title_are_refused(self):
         starts = self.make()
@@ -2026,14 +2083,16 @@ class WorkStartsEndsTest(StartCase):
         self.assertEqual((len(self.intake.calls), self.runs.started), (1, []))
 
     def test_an_approve_report_of_another_plan_queues_nothing(self):
-        for change in ({"run": "item-" + "0" * 16}, {"plan_hash": "6" * 64}, {"end": "approval_refused"}, None):
+        unknown = "“Tarif defteri” başlatılmadı: onayın alınıp alınmadığı bilinmiyor. “Başlat” iş kaydına yeniden sorar."
+        for change, words in (({"run": "item-" + "0" * 16}, unknown), ({"plan_hash": "6" * 64}, unknown), (None, unknown),
+                              ({"end": "approval_refused"}, "onayı işlenemedi")):
             with self.subTest(change=change):
                 self.said.clear()
-                starts = self.make(intake=IntakeLaunch(
+                starts = self.make(intake=IntakeLaunch(  # the ledger's own answer is as wrong as the approve child's
                     lambda mode, facts, c=change: facts if mode == "intake" else c and {**facts, **c}))
                 self.assertIsNone(starts.tap(self.card(starts), "approve"))
                 self.assertTrue(until(lambda: self.said))
-                self.assertIn("onayı işlenemedi", self.said[0])
+                self.assertIn(words, self.said[0])
                 self.assertEqual((self.runs.started, starts.waiting()), ([], ()))
                 starts.close()
 
@@ -2463,9 +2522,9 @@ class StartHostTest(unittest.TestCase):
         self.assertNotIsInstance(self.press("card_tap", card_id=card, choice="approve"), port.Refusal)
         self.assertTrue(until(lambda: memory.latest_work_run(run).state is RunState.BUILDING), [r.text for r in self.view().rows])
 
-    def real_intake(self, argv):
+    def real_intake(self, argv, later=timedelta(0)):
         """The real intake code in this process, with a planner that calls no model."""
-        work_intake.main(argv[4:], plan_model=FakePlanner(self.plan), clock=lambda: datetime.fromtimestamp(START_NOW, timezone.utc))
+        work_intake.main(argv[4:], plan_model=FakePlanner(self.plan), clock=lambda: datetime.fromtimestamp(START_NOW, timezone.utc) + later)
         return OwnedChild()
 
     def test_the_phone_card_source_reads_the_shown_plan_card(self):
@@ -2573,6 +2632,7 @@ class StartHostTest(unittest.TestCase):
         def change(mode, facts):
             return {"end": "already_taken"} if mode in ("intake", "show") and "approve" in self.modes() else facts  # the ledger of a building run
         item_id = self.failed_start(intake=IntakeLaunch(change), own={})
+        self.host._work._poll = 0.01  # the end of a run's child is seen at once
         key, gate, got = self.own["key"], threading.Barrier(8), []
 
         def start(over_http):
@@ -2591,6 +2651,198 @@ class StartHostTest(unittest.TestCase):
         self.assertEqual((len(self.work.calls), self.host._work.live_count(), self.host._starts.waiting()), (1, 1, ()))
         self.assertEqual(self.modes().count("approve"), 1)
         self.assertEqual(self.view().open_cards, frozenset())
+        # F7: the retry used the kept run up. After that job ended, "Başlat" asks the ledger, it does not queue the run again
+        self.assertEqual(self.host._starts._kept, {})
+        self.work.children[-1].close()
+        self.assertTrue(until(lambda: self.host._work.live_count() == 0))
+        asked = len(self.modes())
+        self.assertNotIsInstance(self.press("remaining_start", item_id=item_id), port.Refusal)
+        self.assertTrue(until(lambda: not self.host._starts._busy))
+        self.host._starts._pump()
+        self.assertEqual(self.modes()[asked:], ["intake", "show"])
+        self.assertTrue(any("bu iş daha önce alınmış" in t for t in self.texts()), self.texts())
+        self.assertEqual((len(self.work.calls), self.host._starts.waiting()), (1, ()))
+
+    # -- AC2USE1FIX F1: a yes whose answer is lost; the ledger (the real one here) is asked, once ------------------------
+
+    UNKNOWN = "“Tarif defteri” başlatılmadı: onayın alınıp alınmadığı bilinmiyor. “Başlat” iş kaydına yeniden sorar."
+    AGAIN = "“Tarif defteri” için yanıtın kaydedilmedi; plan kartı yeniden açıldı."
+    TAKEN = "bu iş daha önce alınmış"
+
+    def losing(self, own=None, **ways):
+        """Boot over a real ledger; ways: per mode, how its next children end. "after": done, then no report; "before": died
+        before it did anything; "live": done, but it never ends and reports nothing; "incomplete": done, told as incomplete;
+        "run" and "plan_hash": done, but the report names another one; "expired": done, eight days later (the plan is over)."""
+        known_usage(self)
+        self.argvs = []
+
+        def launch(argv):
+            args = dict(zip(argv[4::2], argv[5::2]))
+            self.argvs.append(argv)
+            way = ways[args["--mode"]].pop(0) if ways.get(args["--mode"]) else "answer"
+            child = OwnedChild(live=way == "live")
+            if way != "before":
+                self.real_intake(argv, later=timedelta(days=8 if way == "expired" else 0))
+            if way not in ("answer", "expired"):
+                Path(args["--report"]).unlink(missing_ok=True)
+            if way == "incomplete":
+                Path(args["--report"]).write_text(json.dumps({"end": "tasks_incomplete"}), encoding="utf-8")
+            if way in ("run", "plan_hash"):
+                told = {"end": "approved", "run": args["--run"], "plan_hash": args["--plan-hash"]}
+                told[way] = told[way][:-1] + ("0" if told[way][-1] != "0" else "1")
+                Path(args["--report"]).write_text(json.dumps(told), encoding="utf-8")
+            return child
+        patch = mock.patch.object(service_host, "INTAKE_WAIT_S", 0.05)  # of the ticking test clock
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.boot(intake=launch, own=own)
+        self.host._work._poll = 0.01  # the end of a run's child is seen at once
+        self.memory, _core, self.run_id = self.real_ledger()
+
+    def asked(self, *modes):
+        """How often a child of one of these modes was started."""
+        return sum(argv[argv.index("--mode") + 1] in modes for argv in self.argvs)
+
+    def yes(self):
+        """Başlat, then "yap" -> the tapped card."""
+        card = self.open_card()
+        self.assertNotIsInstance(self.press("card_tap", card_id=card, choice="approve"), port.Refusal)
+        return card
+
+    def said_it(self, words):
+        self.assertTrue(until(lambda: any(words in t for t in self.texts())), self.texts())
+        self.assertTrue(until(lambda: not self.host._starts._busy and not self.host._starts._tapping))
+
+    def once(self):
+        """The run was started exactly once, and nothing waits to start it again."""
+        self.assertTrue(until(lambda: self.work.calls), self.texts())
+        self.assertTrue(until(lambda: not self.host._starts._busy and not self.host._starts._tapping))
+        self.host._starts._pump()
+        self.assertEqual((len(self.work.calls), self.host._starts.waiting(), self.host._starts._unsure, self.host._starts._kept),
+                         (1, (), {}, {}))
+        self.assertIn(self.run_id, self.work.calls[0])
+
+    def plan_hashes(self):
+        return [p["plan_hash"] for e in self.memory.work_events(self.run_id) if "plan" in (p := json.loads(e.payload_json))]
+
+    def test_neg_a_late_answer_never_starts_a_run_twice(self):
+        self.losing(approve=["live"])
+        card = self.yes()
+        self.once()  # the ledger said yes
+        approve = next(argv for argv in self.argvs if "approve" in argv)
+        args = dict(zip(approve[4::2], approve[5::2]))
+        Path(args["--report"]).write_text(json.dumps({"end": "building", "run": args["--run"], "plan_hash": args["--plan-hash"],
+                                                      "session": "s1"}), encoding="utf-8")  # the answer comes now
+        self.host._starts._pump()
+        self.assertIsInstance(self.press("card_tap", card_id=card, choice="approve"), port.Refusal)
+        self.assertEqual(self.host._starts.tap(card, "approve").reason, "unknown card")
+        self.work.children[-1].close()
+        self.assertTrue(until(lambda: self.host._work.live_count() == 0))
+        self.press("remaining_start", item_id=self.item())
+        self.said_it(self.TAKEN)
+        self.once()
+
+    def test_neg_a_yes_that_lands_after_the_fresh_card_starts_one_run(self):
+        self.losing(approve=["before"])
+        first = self.yes()
+        self.said_it(self.AGAIN)
+        self.real_intake(next(argv for argv in self.argvs if "approve" in argv))  # the first yes lands late after all
+        self.assertIs(self.memory.latest_work_run(self.run_id).state, RunState.BUILDING)
+        self.assertEqual(self.work.calls, [])  # nobody read it: nothing starts by itself
+        (fresh,) = self.view().open_cards
+        self.assertNotEqual(fresh, first)
+        self.assertNotIsInstance(self.press("card_tap", card_id=fresh, choice="approve"), port.Refusal)
+        self.once()
+
+    def test_neg_a_refused_yes_after_a_lost_one_says_why_and_shows_no_further_card(self):
+        self.losing(approve=["before", "expired"], check=["answer", "expired"])
+        self.yes()
+        self.said_it(self.AGAIN)
+        (fresh,) = self.view().open_cards
+        self.assertNotIsInstance(self.press("card_tap", card_id=fresh, choice="approve"), port.Refusal)
+        self.said_it("“Tarif defteri” onayı işlenemedi: onay iş kaydına işlenemedi.")
+        self.assertEqual(sum(self.AGAIN in t for t in self.texts()), 1)
+        self.assertEqual((self.work.calls, self.host._starts.waiting(), self.view().open_cards, self.host._starts._unsure),
+                         ([], (), frozenset(), {}))
+
+    def test_neg_a_yes_over_a_no_that_landed_late_says_so_and_starts_nothing(self):
+        self.losing(approve=["before"])
+        self.yes()
+        self.said_it(self.AGAIN)
+        approve = next(argv for argv in self.argvs if "approve" in argv)
+        self.real_intake(["reject" if part == "approve" else part for part in approve])
+        self.assertIs(self.memory.latest_work_run(self.run_id).state, RunState.CANCELLED)
+        (fresh,) = self.view().open_cards
+        self.assertNotIsInstance(self.press("card_tap", card_id=fresh, choice="approve"), port.Refusal)
+        self.said_it("“Tarif defteri” onayı işlenemedi: ")
+        self.assertEqual((self.work.calls, self.host._starts.waiting(), self.view().open_cards, self.host._starts._unsure),
+                         ([], (), frozenset(), {}))
+        self.assertNotIsInstance(self.press("remaining_start", item_id=self.item()), port.Refusal)
+        self.assertTrue(until(lambda: self.view().open_cards), self.texts())  # a new plan, a new card
+
+    def test_neg_a_failed_read_starts_nothing_and_says_so(self):
+        for lost, read in (("after", "before"), ("live", "after"), ("incomplete", "live"), ("after", "run"), ("after", "plan_hash")):
+            with self.subTest(lost=lost, read=read):
+                self.losing(approve=[lost], check=[read, read])
+                self.yes()
+                self.said_it(self.UNKNOWN)
+                for asked in (1, 2):
+                    self.assertEqual((self.work.calls, self.host._starts.waiting(), self.view().open_cards), ([], (), frozenset()))
+                    self.assertEqual((self.asked("check"), self.asked("intake", "show"), self.asked("approve")), (asked, 1, 1))
+                    self.assertNotIsInstance(self.press("remaining_start", item_id=self.item()), port.Refusal)
+                    self.assertTrue(until(lambda: not self.host._starts._busy))
+                self.once()  # the third read answered: the yes was there
+                self.assertFalse([t for t in self.texts() if self.TAKEN in t])
+                self.host.stop(5.0)
+
+    def test_a_lost_answer_after_the_write_starts_the_run(self):
+        for lost in ("after", "live", "incomplete"):
+            with self.subTest(lost=lost):
+                self.losing(approve=[lost])
+                self.yes()
+                self.once()
+                self.assertEqual((self.asked("check"), self.asked("approve"), self.view().open_cards), (1, 1, frozenset()))
+                self.host.stop(5.0)
+
+    def test_a_lost_answer_before_the_write_keeps_the_card_open(self):
+        for choice in ("approve", "reject"):
+            with self.subTest(choice=choice):
+                self.losing(approve=["before"])
+                first = self.yes()
+                self.said_it(self.AGAIN)
+                self.assertIs(self.memory.latest_work_run(self.run_id).state, RunState.AWAITING_APPROVAL)
+                (fresh,) = self.view().open_cards
+                self.assertEqual(self.host._starts._asked[fresh][:2], (self.run_id, self.plan_hashes()[0]))  # the same plan
+                self.assertEqual((self.work.calls, self.asked("check"), len(self.plan_hashes())), ([], 1, 1))
+                self.assertIsInstance(self.press("card_tap", card_id=first, choice="approve"), port.Refusal)
+                self.assertNotIsInstance(self.press("card_tap", card_id=fresh, choice=choice), port.Refusal)
+                if choice == "approve":
+                    self.once()
+                else:
+                    self.assertTrue(until(lambda: self.memory.latest_work_run(self.run_id).state is RunState.CANCELLED))
+                    self.assertTrue(until(lambda: self.run_id[5:] not in self.host._starts._unsure))
+                    self.assertTrue(until(lambda: not self.host._starts._tapping))
+                    self.assertNotEqual(self.open_card(), fresh)  # a new plan is asked for
+                    self.assertEqual(self.work.calls, [])
+                self.host.stop(5.0)
+
+    def test_neg_both_windows_press_start_after_an_unknown_yes_and_one_run_starts(self):  # CK10
+        self.losing(own={}, approve=["after"], check=["before"])
+        self.yes()
+        self.said_it(self.UNKNOWN)
+        item_id, key, gate, got = self.item(), self.own["key"], threading.Barrier(8), []
+
+        def start(over_http):
+            gate.wait(10)
+            got.append(self.ask(key, net_server.LOOPBACK, "remaining_start", item_id=item_id) if over_http
+                       else self.press("remaining_start", item_id=item_id))
+        threads = [threading.Thread(target=start, args=(n % 2 == 0,)) for n in range(8)]
+        for step in (threading.Thread.start, threading.Thread.join):
+            for thread in threads:
+                step(thread)
+        self.assertEqual(len(got), 8)
+        self.once()
+        self.assertEqual(self.asked("approve"), 1)
 
     def test_stop_cancels_a_queued_job(self):
         self.boot(own={})  # no usage reading: an approved job waits
