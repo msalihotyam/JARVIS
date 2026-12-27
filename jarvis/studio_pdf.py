@@ -43,6 +43,10 @@ BIDI_CLASSES = ("R", "AL", "AN")
 BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 TOO_LONG_TEXT = "belge çok uzun, PDF üretilmedi"
 CEILING_NAMES = {"paragraph": "paragraf", "document": "belge"}
+# Qt takes the application down when the interpreter exits; a layout still running on a worker thread then
+# crashes the process, so the exit waits for the render that is running and no new one starts
+EXIT_WAIT = 30  # seconds
+_EXIT = {}  # "lock": held by the running render; "hooked": the exit handler is in place; "closing"
 
 
 def _texts(title, blocks):
@@ -122,6 +126,27 @@ def _gui_app():
     return app if isinstance(app, QtGui.QGuiApplication) else None
 
 
+def _render_lock():
+    import threading
+
+    return _EXIT.setdefault("lock", threading.Lock())
+
+
+def _on_exit():
+    _EXIT["closing"] = True
+    if _render_lock().acquire(timeout=EXIT_WAIT):
+        _render_lock().release()
+
+
+def _hook_exit():
+    """Once, after PySide6 is imported: exit handlers run last in first out, so this one goes before Qt's."""
+    if "hooked" not in _EXIT:
+        import atexit
+
+        atexit.register(_on_exit)
+        _EXIT["hooked"] = True
+
+
 def _formats(QtGui):
     def make(points, bold):
         fmt = QtGui.QTextCharFormat()
@@ -170,7 +195,8 @@ def _insert_list(cursor, items, ordered, body):
             fmt.setStyle(styles[level - 1])
             fmt.setIndent(level)
             lists[level] = cursor.createList(fmt)
-        _insert_runs(cursor, [(_one_block(piece), *marks) for piece, *marks in runs or [(text, False, False)]], body)
+        pieces = studio_docx.join_breaks(runs or [(text, False, False)])
+        _insert_runs(cursor, [(_one_block(piece), *marks) for piece, *marks in pieces], body)
 
 
 def _document(title, blocks):
@@ -196,7 +222,7 @@ def _document(title, blocks):
         elif block[0] == "paragraph":
             cursor.insertText(block[1], body)  # "\n" becomes a new block
         elif block[0] == "runs":
-            _insert_runs(cursor, block[2], body)
+            _insert_runs(cursor, studio_docx.join_breaks(block[2]), body)
         elif block[0] == "list":
             _insert_list(cursor, block[1], block[2], body)
         else:
@@ -248,7 +274,7 @@ def _paint(document, writer, header, footer, numbered):
     palette = QtGui.QPalette()
     palette.setColor(QtGui.QPalette.ColorRole.Text, QtGui.QColor("black"))  # never the app's theme colour
     context.palette = palette
-    room, gap, inner = margin * 0.8, margin * 0.2, width - 2 * margin
+    room, inner = margin * 0.9, width - 2 * margin  # room for the lines the validator lets through
     top = None if header is None else _strip(writer, header, inner)
     bottom = None if footer is None else _strip(writer, footer, inner - margin)  # the last margin is the number's
     if any(strip is not None and strip.size().height() > room for strip in (top, bottom)):
@@ -268,15 +294,18 @@ def _paint(document, writer, header, footer, numbered):
             if page and not writer.newPage():
                 raise RuntimeError("no new page")
             draw(layout, 0, -page * height, QtCore.QRectF(0, page * height, width, height))
-            strips = [(top, margin, room), (bottom, margin, height - margin + gap)]
+            strips = [(top, margin), (bottom, margin)]
             if numbered:
-                strips.append((_strip(writer, str(page + 1), margin, True), width - 2 * margin, height - margin + gap))
-            for strip, x, y in strips:
+                strips.append((_strip(writer, str(page + 1), margin, True), width - 2 * margin))
+            for strip, x in strips:
                 if strip is None:
                     continue
                 size = strip.size()
-                # a header grows upwards from just above the text, a footer downwards from just below it
-                draw(strip.documentLayout(), x, y - size.height() if strip is top else y, QtCore.QRectF(QtCore.QPointF(0, 0), size))
+                # a header grows upwards from just above the text, a footer downwards from just below it;
+                # the gap to the text shrinks only for a strip that needs the height
+                gap = min(margin * 0.2, margin - size.height())
+                y = margin - gap - size.height() if strip is top else height - margin + gap
+                draw(strip.documentLayout(), x, y, QtCore.QRectF(QtCore.QPointF(0, 0), size))
     finally:
         painter.end()  # finishes the file; a painter left open on a dying device aborts the process
 
@@ -318,12 +347,16 @@ def render_pdf(doc):
     missing = studio_deps.require("pdf_write")
     if missing is not None:
         return missing
-    try:
-        if _gui_app() is None:
-            return Refused("pdf_needs_gui")
-        data = _write(title, blocks)
-    except Exception:  # any Qt or memory error is a typed refusal
-        return Refused("render_failed")
+    with _render_lock():  # every Qt object is gone before it is released
+        try:
+            if _gui_app() is None:
+                return Refused("pdf_needs_gui")
+            _hook_exit()
+            if "closing" in _EXIT:
+                return Refused("pdf_needs_gui")  # the application is going away
+            data = _write(title, blocks)
+        except Exception:  # any Qt or memory error is a typed refusal
+            return Refused("render_failed")
     if len(data) > MAX_BYTES:
         return Refused("too_large")
     if any(token in data for token in FORBIDDEN):

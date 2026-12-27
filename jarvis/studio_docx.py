@@ -40,6 +40,14 @@ MAX_LIST_LEVEL = 3
 MAX_RUNS = 200  # marked pieces in one paragraph or list item
 MAX_PAGE_TEXT = 150  # page header or footer, one line
 MARKS = ("bold", "italic")
+# DECISION TAKEN: a page text is measured here, in points at the PDF producer's 9 pt, so one that cannot fit the
+# margin is refused by name and for both formats; the widths are upper bounds taken from Segoe UI
+PAGE_LINES = 4  # what the PDF margin holds
+PAGE_WIDTHS = {"page_header": 461, "page_footer": 405}  # A4 less the margins; a footer leaves room for the number
+PAGE_TAB = 60
+_SMALL = re.compile("[ -$'-?\\[-ln-vx-~\u00e0-\u00e5\u00e7-\u00f6\u00f8-\u00ff\u011f\u0131\u015f]")
+_PAGE_WORD = re.compile("\t| +|[\u2e80-\ud7ff\uf900-\ufaff\uff00-\uffef\U0001f000-\U0010ffff]"
+                        "|[^\t \u2e80-\ud7ff\uf900-\ufaff\uff00-\uffef\U0001f000-\U0010ffff]+")
 
 AUTHOR = "JARVIS"
 FIXED_TIME = datetime.datetime(2000, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc)
@@ -142,12 +150,41 @@ def _item(item, budget):
     return (level, *_content(item, budget, "items", 1))
 
 
+def _page_char(char):
+    return 5.6 if _SMALL.match(char) else 9.7 if char < "\U0001f000" else 12.6
+
+
+def _page_lines(text, room):
+    """Upper estimate of the lines a page text takes; a word moves down whole, one wider than a line is cut."""
+    lines, used = 1, 0
+    for word in _PAGE_WORD.findall(text):
+        sizes = [_page_char(char) for char in word]
+        if word[0] == " ":
+            used += sum(sizes)  # spaces hang over the edge
+            continue
+        if word == "\t":
+            sizes = [PAGE_TAB - used % PAGE_TAB]
+        if used and used + sum(sizes) > room:
+            lines, used = lines + 1, 0
+            if word == "\t":
+                sizes = [PAGE_TAB]
+        for size in sizes:
+            if used + size > room:
+                lines, used = lines + 1, 0
+            used += size
+    return lines
+
+
 def _page_text(doc, key, budget):
     if key not in doc:
         return None
     raw = budget.text(doc[key], key, 1, MAX_PAGE_TEXT)
     if raw.splitlines() != [raw] or not raw.strip():
         raise _Bad(key)  # more than one line, or blank
+    if "\ufdd0" in raw or "\ufdd1" in raw:
+        raise _Bad(key)  # Qt breaks the line at these two
+    if _page_lines(raw.strip(), PAGE_WIDTHS[key]) > PAGE_LINES:
+        raise _Bad(key)  # higher than the page margin
     return raw.strip()
 
 
@@ -237,13 +274,32 @@ def _numbering_xml(number, ordered):
             f'{levels}</w:abstractNum>')
 
 
-def _add_runs(paragraph, runs):
+def _one_break(text):
+    return text.replace("\r\n", "\n")  # python-docx makes a line break of each of the two
+
+
+def join_breaks(runs):
+    """The runs with every CR LF as one break, also where the CR ends one run and the LF starts the next."""
+    joined, after_cr = [], False
     for text, bold, italic in runs:
+        joined.append((_one_break(text[1:] if after_cr and text[0] == "\n" else text), bold, italic))
+        after_cr = text.endswith("\r")
+    return joined
+
+
+def _bold(run):
+    run.bold = True
+    run.font.cs_bold = True  # Word reads this one for Arabic and Hebrew letters
+
+
+def _add_runs(paragraph, runs):
+    for text, bold, italic in join_breaks(runs):
         run = paragraph.add_run(text)
         if bold:
-            run.bold = True
+            _bold(run)
         if italic:
             run.italic = True
+            run.font.cs_italic = True
 
 
 def _add_list(document, items, ordered):
@@ -292,9 +348,9 @@ def _build(title, blocks):
     document.add_heading(title, 0)
     for block in blocks:
         if block[0] == "heading":
-            document.add_heading(block[1], block[2])
+            document.add_heading(_one_break(block[1]), block[2])
         elif block[0] == "paragraph":
-            document.add_paragraph(block[1])  # run text turns "\n" into line breaks
+            document.add_paragraph(_one_break(block[1]))  # run text turns "\n" into line breaks
         elif block[0] == "runs":
             _add_runs(document.add_paragraph(""), block[2])
         elif block[0] == "list":
@@ -307,10 +363,10 @@ def _build(title, blocks):
             table = document.add_table(rows=len(rows), cols=width)
             for index, (row_obj, row) in enumerate(zip(table.rows, rows)):
                 for cell, text in zip(row_obj.cells, row + [""] * (width - len(row))):
-                    cell.text = text
+                    cell.text = _one_break(text)
                     if header and index == 0:
                         for run in cell.paragraphs[0].runs:
-                            run.bold = True
+                            _bold(run)
     stream = io.BytesIO()
     document.save(stream)
     return stream.getvalue()

@@ -9,6 +9,8 @@ import os
 import pathlib
 import re
 import socket
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -89,6 +91,24 @@ BAD_DOCS = (
     doc(*[para("x" * 20000) for _ in range(26)]),
     doc(table([[""] * 50] * 1000), table([[""]])),
 )
+
+
+QUIT_CHILD = """
+import threading
+from PySide6 import QtCore, QtGui
+from jarvis import studio_pdf
+app = QtGui.QGuiApplication([])
+value = {"title": "T", "blocks": [{"type": "paragraph", "text": "hello"}] * 300}
+started = threading.Event()
+def work():
+    while isinstance(studio_pdf.render_pdf(value), bytes):
+        started.set()
+threading.Thread(target=work, daemon=True).start()
+if started.wait(60):
+    QtCore.QTimer.singleShot(50, app.quit)
+    app.exec()
+    print("quit", flush=True)
+"""
 
 
 def lib_missing():
@@ -203,6 +223,56 @@ class GuiTests(PdfCase):
             return
         self.assertIs(studio_pdf._gui_app(), APP)
         self.assert_pdf(render(SAMPLE))
+
+
+    def test_quit_during_render_does_not_crash(self):
+        """The main thread ends the application while a daemon thread is laying out page after page."""
+        if not self.needs_qt():
+            return
+        child = [sys.executable, "-c", QUIT_CHILD]
+        env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+        # two at once: the unprotected code got through a single exit about once in fifteen
+        running = [subprocess.Popen(child, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                   for _ in range(2)]
+        try:
+            ends = [(one.communicate(timeout=120)[0].strip(), one.returncode) for one in running]
+        finally:
+            for one in running:
+                one.kill()
+        self.assertEqual(ends, [(b"quit", 0)] * 2)
+
+    def test_no_render_starts_once_the_exit_began(self):
+        if not self.needs_qt():
+            return
+        built = mock.patch.object(studio_pdf, "_write", side_effect=AssertionError("built while closing"))
+        with built, mock.patch.dict(studio_pdf._EXIT, {"hooked": True, "closing": True}):
+            self.assertEqual(render(SAMPLE), NEEDS_GUI)
+
+    def test_render_holds_the_lock_and_hooks_the_exit_once(self):
+        if not self.needs_qt():
+            return
+        held = []
+
+        def write(title, blocks):
+            held.append(studio_pdf._EXIT["lock"].locked())
+            return b"%PDF"
+
+        with mock.patch.dict(studio_pdf._EXIT, clear=True), mock.patch.object(studio_pdf, "_write", write), \
+                mock.patch("atexit.register") as register:
+            self.assertEqual([render(SAMPLE), render(SAMPLE)], [b"%PDF"] * 2)
+            self.assertFalse(studio_pdf._EXIT["lock"].locked())
+        self.assertEqual(held, [True, True])
+        register.assert_called_once_with(studio_pdf._on_exit)
+
+    def test_exit_waits_for_the_running_render_but_not_for_ever(self):
+        for free in (True, False):
+            with self.subTest(free=free):
+                lock = mock.Mock(**{"acquire.return_value": free})
+                with mock.patch.dict(studio_pdf._EXIT, {"lock": lock}):
+                    studio_pdf._on_exit()
+                    self.assertIn("closing", studio_pdf._EXIT)
+                lock.acquire.assert_called_once_with(timeout=30)
+                self.assertEqual(lock.release.call_count, int(free))
 
 
 class RenderTests(PdfCase):
@@ -787,6 +857,68 @@ class RichRenderTests(PdfCase):
         first = render(RICH)
         self.assert_pdf(first)
         self.assertEqual(undated(first), undated(render(RICH)))
+
+
+class WholePagesTests(PdfCase):
+    """PK4STUDIO1: line breaks, noncharacters and page texts come out whole."""
+
+    def test_wide_footer_is_refused_by_validate(self):
+        value = {**doc(para()), "page_footer": "a\tb" * 50}
+        self.assertEqual(studio_docx.validate(value), bad("page_footer"))
+        self.assertEqual(render(value), bad("page_footer"))
+
+    def test_high_page_text_stays_on_the_paper(self):
+        if not self.needs_qt():
+            return
+        margin = studio_pdf.MARGIN_CM / 2.54 * studio_pdf.RESOLUTION
+        translate, strip, tops, sizes = QtGui.QPainter.translate, studio_pdf._strip, [], []
+
+        def moved(painter, x, y):
+            tops.append((y, painter.device().height()))
+            translate(painter, x, y)
+
+        def built(*args):
+            made = strip(*args)
+            sizes.append(made.size().height())
+            return made
+
+        highest = 0
+        with mock.patch.object(QtGui.QPainter, "translate", moved), mock.patch.object(studio_pdf, "_strip", built):
+            for points in range(20, 60):
+                del tops[:], sizes[:]
+                with mock.patch.object(studio_pdf, "PAGE_POINTS", points):
+                    data = render({**doc(para()), "page_header": "a", "page_footer": "b"})
+                if isinstance(data, Refused):
+                    break
+                (_, (header, _), (footer, paper)), size = tops, sizes[0]
+                highest = max(highest, size)
+                self.assertGreaterEqual(header, 0)
+                self.assertLessEqual(header + size, margin)
+                self.assertGreaterEqual(footer, paper - margin)
+                self.assertLessEqual(footer + size, paper)
+        self.assertEqual(data, Refused("render_failed"))
+        self.assertGreater(highest, margin * 0.8)  # so high that the usual gap would push it off
+
+    def test_noncharacter_does_not_fail_the_render(self):
+        if not self.needs_qt():
+            return
+        for char in "\ufdd0", "\ufdd1":
+            many = char * 100
+            with self.subTest(char=ascii(char)):
+                self.assert_pdf(render(doc(head(many), para(many), table([[many]]), listing(many), runs((many,)))))
+                self.assertEqual(render({**doc(para()), "page_footer": many}), bad("page_footer"))
+                self.assertEqual(render({**doc(para()), "page_header": many}), bad("page_header"))
+
+    def test_crlf_is_one_break(self):
+        if not self.needs_qt():
+            return
+        for make in (lambda *pieces: runs(*[(piece,) for piece in pieces]),
+                     lambda *pieces: {"type": "list", "items": [{"runs": [{"text": piece} for piece in pieces]}]}):
+            want = undated(render(doc(make("bir\n", "iki"))))
+            for pieces in (("bir\r\n", "iki"), ("bir\r", "\niki")):
+                with self.subTest(pieces=pieces):
+                    self.assertEqual(undated(render(doc(make(*pieces)))), want)
+            self.assertNotEqual(undated(render(doc(make("bir\n\n", "iki")))), want)
 
 
 class StaticTests(unittest.TestCase):

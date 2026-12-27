@@ -292,6 +292,9 @@ class MissingLibraryTests(unittest.TestCase):
 class _Run:
     bold = None
 
+    def __init__(self):
+        self.font = types.SimpleNamespace(cs_bold=None, cs_italic=None)
+
 
 class _Para:
     def __init__(self):
@@ -683,6 +686,25 @@ class RichContractTests(unittest.TestCase):
                 self.check({**doc(), key: value}, bad(key))
             self.accepted({**doc(), key: "x" * 150})
 
+    def test_wide_footer_is_refused_by_validate(self):
+        """A page text of more than four lines of the PDF's margin is refused before any render."""
+        wide = ("a\tb" * 50, "a\t" * 75, "a" + "\t" * 28 + "b", " ".join(["W" * 24] * 6), "\U0001f600" * 150,
+                "    ".join(["W" * 20] * 6), " ".join(["W" * 49] * 3))
+        for text in wide:
+            with self.subTest(text=ascii(text[:9])):
+                self.assertLessEqual(len(text), 150)
+                self.check({**doc(), "page_footer": text}, bad("page_footer"))
+        self.check({**doc(), "page_header": wide[0]}, bad("page_header"))
+        for text in ("W" * 150, "a\tb\tc", "a" + "\t" * 20 + "b", ("kelime " * 21).strip(), "\u4e2d" * 150):
+            self.accepted({**doc(), "page_header": text, "page_footer": text})
+
+    def test_page_text_with_a_character_qt_breaks_at_is_refused(self):
+        for char in "\ufdd0", "\ufdd1":
+            with self.subTest(char=ascii(char)):
+                self.check({**doc(), "page_header": "a" + char}, bad("page_header"))
+                self.check({**doc(), "page_footer": char + "a"}, bad("page_footer"))
+                self.accepted(doc(para("a" + char)))
+
     def test_page_numbers_is_a_bool(self):
         for value in (None, 0, 1, "yes", []):
             self.check({**doc(), "page_numbers": value}, bad("page_numbers"))
@@ -732,7 +754,8 @@ class _RichPara:
             self.add_run(text)
 
     def add_run(self, text):
-        self.runs.append(types.SimpleNamespace(text=text, bold=None, italic=None))
+        font = types.SimpleNamespace(cs_bold=None, cs_italic=None)
+        self.runs.append(types.SimpleNamespace(text=text, bold=None, italic=None, font=font))
         return self.runs[-1]
 
     @property
@@ -820,6 +843,34 @@ class RichRenderTests(unittest.TestCase):
         with present(), rich_library():
             self.assertIsInstance(render(value), bytes)
         return _RichDocument.last
+
+    def test_arabic_bold_is_bold(self):
+        """Word reads b/i for Latin letters only; Arabic and Hebrew need the bCs/iCs twins as well."""
+        text = "\u0645\u0631\u062d\u0628\u0627"
+        body = self.build(doc(runs((text, "bold"), (text, "italic"), (text, "bold", "italic"), (text,)),
+                              listing({"runs": [{"text": text, "marks": ["bold"]}]}),
+                              table([[text], [text]], header=True))).body
+        twins = [(run.font.cs_bold, run.font.cs_italic) for run in body[1].runs]
+        self.assertEqual(twins, [(True, None), (None, True), (True, True), (None, None)])
+        self.assertEqual(body[1].marks(), [(text, True, None), (text, None, True), (text, True, True),
+                                           (text, None, None)])
+        self.assertTrue(body[2].runs[0].font.cs_bold)
+        cells = [row.cells[0].paragraphs[0].runs for row in body[3].rows]
+        self.assertEqual([[(run.bold, run.font.cs_bold) for run in one] for one in cells],
+                         [[(True, True)], [(None, None)]])
+
+    def test_crlf_is_one_break(self):
+        """The Word library makes a break of every CR and of every LF, so none of the pairs may reach it."""
+        for pieces in (("bir\r\n", "iki"), ("bir\r", "\niki")):
+            rows = [{"text": piece} for piece in pieces]
+            body = self.build(doc({"type": "paragraph", "runs": rows}, listing({"runs": rows}))).body
+            with self.subTest(pieces=pieces):
+                self.assertEqual([one.text.replace("\r", "\n") for one in body[1:]], ["bir\niki"] * 2)
+        text = "bir\r\niki"
+        body = self.build(doc(head(text), para(text), listing(text), table([[text]]))).body
+        cell = body[4].rows[0].cells[0].text
+        self.assertEqual([body[1][1], body[2].text, body[3].text, cell], ["bir\niki"] * 4)
+        self.assertEqual(self.build(doc(para("bir\n\niki"))).body[1].text, "bir\n\niki")
 
     def test_marked_runs(self):
         made = self.build(RICH).body[1]

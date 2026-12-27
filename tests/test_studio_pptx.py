@@ -16,6 +16,7 @@ import unittest
 import zipfile
 import zlib
 from unittest import mock
+from xml.etree import ElementTree
 
 from jarvis import image_header, studio_deps, studio_pptx
 from jarvis.studio_deps import STUDIO_MISSING, Refused
@@ -66,10 +67,17 @@ def picture(data, title="s", **extra):
     return {"type": "picture", "title": title, "picture": data, **extra}
 
 
-def png(width=2, height=1):
-    def chunk(name, body):
-        return len(body).to_bytes(4, "big") + name + body + zlib.crc32(name + body).to_bytes(4, "big")
+def chunk(name, body):
+    return len(body).to_bytes(4, "big") + name + body + zlib.crc32(name + body).to_bytes(4, "big")
 
+
+def png_of(kind, *chunks, width=2, height=1):
+    """A png of 2 x 1 pixels with these depth/colour/.../interlace bytes and these chunks after the header."""
+    size = width.to_bytes(4, "big") + height.to_bytes(4, "big")
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunk(*one) for one in ((b"IHDR", size + kind), *chunks))
+
+
+def png(width=2, height=1):
     size = width.to_bytes(4, "big") + height.to_bytes(4, "big")
     pixels = zlib.compress((b"\x00" + b"\x80" * width) * height)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", size + b"\x08\x00\x00\x00\x00")
@@ -330,6 +338,7 @@ class _Para:
 class _Frame:
     def __init__(self):
         self.paragraphs = [_Para()]
+        self._txBody = types.SimpleNamespace(bodyPr=ElementTree.Element("bodyPr"))
 
     @property
     def text(self):
@@ -857,6 +866,108 @@ class RichContractTests(unittest.TestCase):
                 self.check(dict(columns(), **{side: [bul("x", 3)]}), bad("level"))
         self.check(columns(bullets=[]), bad("slide"))
         self.check(dict(bullets(), left=[]), bad("slide"))
+
+
+class WholePictureTests(unittest.TestCase):
+    """PK4STUDIO1: a png or jpeg that is cut off or damaged is refused before it goes into a deck."""
+
+    def check(self, whole, **pictures):
+        with lib_missing():
+            for name, data in pictures.items():
+                with self.subTest(name=name):
+                    self.assertEqual(render(deck(picture(data))), MISSING if whole else bad("picture"))
+
+    def test_damaged_picture_is_refused(self):
+        for data in png(40, 30), jpeg(40, 30):
+            for cut in range(1, len(data)):
+                with lib_missing(), self.subTest(cut=cut):
+                    self.assertEqual(render(deck(picture(data[:-cut]))), bad("picture"))
+        data = bytearray(png(40, 30))
+        data[45] ^= 1  # one bit inside the pixels
+        self.check(False, bit=bytes(data))
+        self.check(True, png=png(40, 30), jpeg=jpeg(40, 30), png_tail=png() + b"tail", jpeg_tail=jpeg() + b"tail")
+
+    GREY, PALETTE = b"\x08\x00\x00\x00\x00", b"\x08\x03\x00\x00\x00"
+    ROW, END = zlib.compress(b"\x00\x01\x02"), (b"IEND", b"")
+
+    def test_png_chunks(self):
+        row, end = self.ROW, self.END
+        plte, text = (b"PLTE", b"\x00" * 9), (b"tEXt", b"a\x00b")
+        self.check(True, split=png_of(self.GREY, (b"IDAT", row[:4]), (b"IDAT", row[4:]), text, end),
+                   palette=png_of(self.PALETTE, plte, (b"IDAT", row), end))
+        self.check(False, no_pixels=png_of(self.GREY, end),
+                   apart=png_of(self.GREY, (b"IDAT", row[:4]), text, (b"IDAT", row[4:]), end),
+                   no_palette=png_of(self.PALETTE, (b"IDAT", row), end),
+                   late_palette=png_of(self.PALETTE, (b"IDAT", row), plte, end),
+                   checksum=png_of(self.GREY, (b"IDAT", row), text, end).replace(b"a\x00b", b"a\x00c"))
+
+    def test_png_pixel_kinds(self):
+        def one(depth, colour, need, interlaced=0, **size):
+            kind, plte = bytes((depth, colour, 0, 0, interlaced)), (b"PLTE", b"\x00" * 9)
+            return [png_of(kind, plte, (b"IDAT", zlib.compress(bytes(n))), self.END, **size) for n in (need, need - 1)]
+
+        kinds = {"bit": one(1, 0, 3, width=9), "rgb": one(8, 2, 7), "rgb16": one(16, 2, 13), "alpha": one(8, 6, 9),
+                 "grey_alpha": one(8, 4, 5), "palette": one(2, 3, 2), "interlaced": one(8, 0, 79, 1, width=8, height=8),
+                 "interlaced_dot": one(8, 0, 2, 1, width=1)}
+        self.check(True, **{name: whole for name, (whole, _) in kinds.items()})
+        self.check(False, **{name: short for name, (_, short) in kinds.items()})
+        self.check(False, depth=one(4, 2, 99)[0], colour=one(8, 5, 99)[0])
+
+    def test_png_pixel_stream(self):
+        big = zlib.compress(bytes(3001 * 3000))  # the pixels come out in many steps
+        self.check(True, big=png_of(self.GREY, (b"IDAT", big), self.END, width=3000, height=3000))
+        self.check(False, broken=png_of(self.GREY, (b"IDAT", b"not zlib"), self.END),
+                   cut=png_of(self.GREY, (b"IDAT", big[:-900]), self.END, width=3000, height=3000))
+
+    def test_jpeg_segments(self):
+        data = jpeg()
+        sof, sos = data.index(b"\xff\xc0"), data.index(b"\xff\xda")
+        scan = data[sos:-2]
+        self.check(True, stuffed=data[:-2] + b"\xff\x00\xff\xd0\x01\xff\xd9", fill=data[:sos] + b"\xff" + data[sos:],
+                   two_scans=data[:-2] + scan + b"\xff\xd9")
+        self.check(False, no_scan=data[:sos] + b"\xff\xd9", empty_scan=data[:-3] + b"\xff\xd9",
+                   scan_first=data[:sof] + scan + data[sof:sos] + b"\xff\xd9",
+                   zero_size=data[:sos] + b"\xff\xe1\x00\x00" + data[sos:],
+                   zero_scan=data[:sos + 2] + b"\x00\x00" + data[sos + 4:],
+                   long_segment=data[:sos] + b"\xff\xe1\xff\x00" + data[sos:],
+                   garbage=data[:sos] + b"x" + data[sos:])
+
+
+class ColumnHeightTests(unittest.TestCase):
+    """PK4STUDIO1: a full column gets smaller text; one that would still leave the slide is refused."""
+
+    def scales(self, *slides):
+        """fontScale of the left and right column of every slide, None where the template's size stays."""
+        made = []
+
+        class Recorded(_Presentation):
+            def add_slide(self, layout):
+                made.append(super().add_slide(layout))
+                return made[-1]
+
+        with present(), fake_library(Recorded):
+            self.assertIsInstance(render(deck(*slides)), bytes)
+        frames = [[one.placeholders[side].text_frame._txBody.bodyPr for side in (1, 2)] for one in made[1:]]
+        return [[None if not len(body) else int(body[0].get("fontScale")) for body in pair] for pair in frames]
+
+    def test_column_bullet_stays_on_the_slide(self):
+        lines = [[bul("\n".join("x" * count))] for count in (5, 12, 20)]
+        self.assertEqual(self.scales(columns(lines[0], lines[1]), columns([bul()] * 12, lines[2])),
+                         [[None, 80000], [70000, 50000]])
+        self.assertEqual(self.scales(columns([bul("kelime " * 40)], [bul("\u4e2d" * 200, 2)])), [[70000, 80000]])
+
+    def test_column_that_leaves_the_slide_is_refused(self):
+        tall = [bul("\n".join("x" * 60))]
+        for slides in ((columns(tall),), (bullets(), columns([], tall))):
+            with present(), fake_library():
+                self.assertEqual(render(deck(*slides)), bad(f"slide {len(slides)} column too tall"))
+
+    def test_columns_count_as_one_page_each(self):
+        with present(), fake_library():
+            self.assertIsInstance(render(deck(*[columns()] * 99, table([["x"]]))), bytes)
+            tall = table([["x"]] * 50)
+            self.assertEqual(render(deck(*[columns()] * 99, tall)), bad("pages"))
+            self.assertIsInstance(render(deck(*[columns()] * 90, tall)), bytes)
 
 
 class RichRenderTests(unittest.TestCase):

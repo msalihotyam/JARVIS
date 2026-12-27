@@ -12,6 +12,7 @@ import datetime
 import io
 import re
 import zipfile
+import zlib
 
 from jarvis import image_header, studio_deps
 from jarvis.studio_deps import Refused
@@ -85,6 +86,19 @@ _PIECES = [re.compile(rule) for rule in (
         "[^\\-~]*[\\-~]|[^\\-~]+", "[^\\-/~]*[\\-/~]|[^\\-/~]+", "[^\\-?!)~]*[\\-?!)~]|[^\\-?!)~]+")),
     "\\w+\\W?|\\W")]
 _LINE_BREAK = re.compile("[\\n\\x85\\u2028\\u2029]")
+# one column of the template's Two Content layout less its insets, and point size and indent per bullet level
+COLUMN_WIDTH = 4038600 - 182880
+COLUMN_HEIGHT = 4525963 - 91440
+COLUMN_LEVELS = ((28, 342900), (24, 742950), (20, 1143000))
+EMU_PER_POINT = EMU_PER_INCH // 72
+# DECISION TAKEN: a full column gets smaller text, down to 40 %; only one too long even then is refused
+COLUMN_SCALES = range(100, 30, -10)  # per cent
+_AUTOFIT = "{http://schemas.openxmlformats.org/drawingml/2006/main}normAutofit"
+# png colour type: samples per pixel, allowed bits per sample
+_PNG_SAMPLES = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_PNG_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+_PNG_PASSES = ((0, 8, 0, 8), (4, 8, 0, 8), (0, 4, 4, 8), (2, 4, 0, 4), (0, 2, 2, 4), (1, 2, 0, 2), (0, 1, 1, 2))
+_SCAN_END = re.compile(b"\xff[^\x00\xd0-\xd7\xff]")  # the first marker after a jpeg scan's data
 
 _KEYS = {
     "bullets": ({"type", "title", "bullets"}, {"speaker_notes"}),
@@ -146,6 +160,78 @@ def _bullets(bullets, field, budget):
     return [_bullet(bullet, budget) for bullet in bullets]
 
 
+def _png_size(width, height, bits, interlaced):
+    """Bytes the pixels take before compression, a filter byte in front of every row."""
+    passes = _PNG_PASSES if interlaced else ((0, 1, 0, 1),)
+    total = 0
+    for left, right, top, down in passes:
+        wide, high = (width - left + right - 1) // right, (height - top + down - 1) // down
+        if wide > 0 and high > 0:
+            total += high * (1 + (wide * bits + 7) // 8)
+    return total
+
+
+def _png_whole(data, width, height):
+    """Every chunk up to the end mark is undamaged and the pixels are all there."""
+    pos, kind, palette, parts, closed = 8, b"", False, [], False
+    while kind != b"IEND":
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + size]
+        crc = data[pos + 8 + size:pos + 12 + size]
+        if len(crc) != 4 or zlib.crc32(kind + body) != int.from_bytes(crc, "big"):
+            return False
+        pos += 12 + size
+        if kind == b"PLTE" and not parts:
+            palette = True
+        if kind == b"IDAT":
+            if closed:
+                return False  # the pixel chunks must follow each other
+            parts.append(body)
+        elif parts:
+            closed = True
+    depth, colour, interlaced = data[24], data[25], data[28]
+    if depth not in _PNG_DEPTHS.get(colour, ()) or colour == 3 and not palette:
+        return False
+    need = _png_size(width, height, depth * _PNG_SAMPLES[colour], interlaced)
+    stream, got = zlib.decompressobj(), 0
+    try:
+        for part in parts:
+            while part and got < need:
+                got += len(stream.decompress(part, 65536))  # counted, never kept
+                part = stream.unconsumed_tail
+                if stream.eof:
+                    return got >= need
+        while got < need:
+            more = len(stream.decompress(b"", 65536))
+            if not more:
+                return False
+            got += more
+    except zlib.error:
+        return False
+    return True
+
+
+def _jpeg_whole(data):
+    """The segments, read_header saw a frame first, go on through a scan with data to the end mark."""
+    pos, scan = 2, False
+    while data[pos:pos + 1] == b"\xff":
+        while data[pos:pos + 1] == b"\xff":
+            pos += 1
+        marker = data[pos] if pos < len(data) else 0
+        if marker == 0xD9:
+            return scan
+        size = int.from_bytes(data[pos + 1:pos + 3], "big")
+        pos += 1 + size
+        if size < 2:
+            return False
+        if marker == 0xDA:
+            end = _SCAN_END.search(data, pos)
+            if end is None or end.start() == pos:
+                return False
+            pos, scan = end.start(), True
+    return False
+
+
 def _picture(data, budget):
     """(bytes, width, height) of a png or jpeg; anything but exact bytes (a path, a link, a file) is refused."""
     if type(data) is not bytes:
@@ -160,6 +246,8 @@ def _picture(data, budget):
         raise _Bad("picture")
     if max(header.width, header.height) > MAX_SIDE:
         raise _Bad("picture_size")
+    if not (_png_whole(data, header.width, header.height) if header.kind == "png" else _jpeg_whole(data)):
+        raise _Bad("picture")  # cut off or damaged: PowerPoint would show a broken picture
     return (data, header.width, header.height)
 
 
@@ -274,11 +362,40 @@ def _pages(prs, rows, header, number):
     return pages
 
 
+def _measured(char):
+    """The character for _lines, its unmeasured width of 4 made the most a letter (or an emoji) really takes."""
+    return char if _width(char) < 4 else "W" if char < "\U0001f000" else "WW"
+
+
+def _column_height(bullets, scale):
+    """Upper estimate of the height the bullets take at scale per cent of the template's text size."""
+    height = 0
+    for text, level in bullets:
+        points, indent = COLUMN_LEVELS[level]
+        size = points * EMU_PER_POINT * scale // 100
+        unit = size * 11 // 20
+        fit = (COLUMN_WIDTH - indent) // unit
+        tab = " " * max(8, EMU_PER_INCH // unit + 1)
+        lines = _LINE_BREAK.split(_MARK.sub("", text).replace("\t", tab))
+        count = sum(_lines("".join(map(_measured, line)), fit, _PIECES[0]) for line in lines)
+        height += count * size * 6 // 5 + size // 5  # line spacing, and the space before a paragraph
+    return height
+
+
+def _column_scale(bullets, number):
+    """The largest text size in per cent at which the column stays on the slide."""
+    for scale in COLUMN_SCALES:
+        if _column_height(bullets, scale) <= COLUMN_HEIGHT:
+            return scale
+    raise _Bad(f"slide {number} column too tall")
+
+
 def _plan(prs, slides):
-    """The table pages of each slide ([] for any other slide), or _Bad when the deck gets too long."""
-    plan = [_pages(prs, *parsed[3], number) if parsed[0] == "table" else []
+    """Per slide the pages of a table, the text sizes of two columns, or []; _Bad when something does not fit."""
+    plan = [_pages(prs, *parsed[3], number) if parsed[0] == "table"
+            else [_column_scale(bullets, number) for bullets in parsed[3]] if parsed[0] == "columns" else []
             for number, parsed in enumerate(slides, 1)]
-    if sum(len(pages) or 1 for pages in plan) > MAX_SLIDES:
+    if sum(len(pages) if parsed[0] == "table" else 1 for parsed, pages in zip(slides, plan)) > MAX_SLIDES:
         raise _Bad("pages")
     return plan
 
@@ -301,6 +418,12 @@ def _fill(frame, bullets):
         paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
         paragraph.text = text
         paragraph.level = level
+
+
+def _shrink(frame, scale):
+    if scale < 100:
+        body = frame._txBody.bodyPr
+        body.append(body.makeelement(_AUTOFIT, {"fontScale": str(scale * 1000)}))
 
 
 def _place(prs, slide, data, width, height):
@@ -340,8 +463,10 @@ def _build(title, subtitle, slides):
             _fill(_add(prs, BULLETS_LAYOUT, slide_title, notes).placeholders[1].text_frame, content)
         elif kind == "columns":
             slide = _add(prs, COLUMNS_LAYOUT, slide_title, notes)
-            for place, bullets in enumerate(content, 1):
-                _fill(slide.placeholders[place].text_frame, bullets)
+            for place, (bullets, scale) in enumerate(zip(content, pages), 1):
+                frame = slide.placeholders[place].text_frame
+                _fill(frame, bullets)
+                _shrink(frame, scale)
         elif kind == "picture":
             _place(prs, _add(prs, PICTURE_LAYOUT, slide_title, notes), *content)
         else:
