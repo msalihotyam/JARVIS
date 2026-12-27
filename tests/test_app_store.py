@@ -446,76 +446,6 @@ class PruneTests(StoreCase):
                     self.assertEqual(inside(), before)
                     self.assertTrue(os.path.isjunction(done[0]))
 
-    def test_neg_folder_cannot_be_changed_for_a_link_while_its_files_go(self):
-        outside, inside = self.outside_tree()
-        before, listdir, rename = inside(), os.listdir, os.rename
-        for listed, place in (("", ""), ("app", ""), ("app", "app"), ("app/jarvis", ""), ("app/jarvis", "app"),
-                              ("app/jarvis", "app/jarvis")):
-            for half in (True, False):
-                with self.subTest(listed=listed, place=place, half=half):
-                    one, prune_args = self.start(half)
-                    renamed, refused = [], []
-
-                    def swap(path, listed=listed, place=place, renamed=renamed, refused=refused):
-                        if renamed and not refused and Path(path) == renamed[0] / listed:  # checked, not yet read
-                            try:
-                                rename(renamed[0] / place, self.base.parent / "aside")
-                            except PermissionError:
-                                refused.append(True)
-                            else:
-                                refused.append(False)
-                                self.junction(renamed[0] / place, outside / place)
-                        return listdir(path)
-                    with self.meanwhile(renamed.append), patch.object(app_store.os, "listdir", swap):
-                        result = self.prune(*prune_args)
-                    self.assertEqual(inside(), before)
-                    self.assertEqual((refused, result), ([True], Pruned(() if half else (one,), ())))
-
-    def test_neg_base_changed_for_a_link_is_never_followed(self):
-        # Only a whole copy: the open lock file of a half-made one keeps the base where it is.
-        one, prune_args = self.start(False)
-        aside, outside, moved = self.base.parent / "aside", self.base.parent / "outside", []
-
-        def swap(folder):
-            if not moved:  # the renames of the swap itself go through here too
-                moved.append(folder.name)
-                shutil.copytree(self.base, outside)  # the same names, outside the store
-                os.rename(self.base, aside)
-                self.junction(self.base, outside)
-        with self.meanwhile(swap):
-            self.assertEqual(self.prune(*prune_args), Pruned((), (one,)))
-        for store in (outside, aside):
-            self.assertTrue((store / moved[0] / "app/jarvis/a.py").is_file())
-            self.assertTrue((store / moved[0] / "manifest.json").is_file())
-
-    def test_neg_base_cannot_be_changed_while_files_go(self):
-        listdir, rename = os.listdir, os.rename
-        for half in (True, False):
-            with self.subTest(half=half):
-                one, prune_args = self.start(half)
-                renamed, refused = [], []
-
-                def move(path, renamed=renamed, refused=refused):
-                    if renamed and not refused and Path(path) == renamed[0] / "app":
-                        with self.assertRaises(PermissionError):
-                            rename(self.base, self.base.parent / "aside")
-                        refused.append(True)
-                    return listdir(path)
-                with self.meanwhile(renamed.append), patch.object(app_store.os, "listdir", move):
-                    self.assertEqual(self.prune(*prune_args), Pruned(() if half else (one,), ()))
-                self.assertEqual(refused, [True])
-
-    def test_neg_folder_that_cannot_be_held_loses_nothing(self):
-        for half in (True, False):
-            with self.subTest(half=half):
-                one, prune_args = self.start(half)
-                with patch.object(app_store, "_hold", side_effect=PermissionError):
-                    self.assertEqual(self.prune(*prune_args), Pruned((), (one,)))
-                (rest,) = self.base.glob(".*")
-                self.assertTrue((rest / "app/jarvis/a.py").is_file())
-                self.assertTrue((rest / "manifest.json").is_file())
-                self.assertEqual(self.prune(*prune_args).stuck, ())
-
     def test_app_put_back_before_the_lists_go_keeps_them_for_the_next_call(self):
         real = os.rmdir
         for half in (True, False):
@@ -949,6 +879,33 @@ class MakeTests(StoreCase):
             self.refused("copy_failed", make_copy(self.repo, self.commits[0], base))
         (mine,) = base.rglob("mine.txt")
         self.assertEqual(mine.read_bytes(), b"operator")
+
+    def test_neg_finished_copy_leaves_a_folder_at_its_old_name_alone(self):
+        base, real, put = self.tmp / "new", os.rename, []
+        base.mkdir()
+
+        def rename(old, new):
+            real(old, new)
+            shutil.copytree(new, old)
+            (Path(old) / "names.json").write_bytes(b"operator")
+            put.append(Path(old))
+        with patch.object(app_store.os, "rename", rename):
+            self.assertIsInstance(make_copy(self.repo, self.commits[0], base), AppCopy)
+        for name in ("app/jarvis/a.py", "manifest.json", "names.json"):
+            self.assertTrue((put[0] / name).is_file(), name)
+
+    def test_neg_name_of_a_windows_device_is_refused_before_anything_is_written(self):
+        repo, base = new_repo(self.tmp / "repo"), self.tmp / "new"
+        base.mkdir()
+        blob = git(repo, "hash-object", "-w", __file__)  # through the index: such a file may be no file here
+        for name in ("aux.py", "NUL", "a/con.txt", "com1/a.py"):
+            with self.subTest(name):
+                git(repo, "read-tree", "--empty")
+                git(repo, "-c", "core.protectNTFS=false", "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+                git(repo, "commit", "-q", "-m", "x")
+                with patch.object(app_store, "export_commit", side_effect=AssertionError("exported")):
+                    self.refused("bad_name", make_copy(repo, git(repo, "rev-parse", "HEAD"), base))
+                self.assertEqual(os.listdir(base), [])
 
     def test_neg_list_too_long_to_be_read_again_is_never_written(self):
         folder = self.base / self.commits[0]

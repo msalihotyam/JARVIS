@@ -125,6 +125,22 @@ class ReadCommitTests(Base):
                 files = {"jarvis/a.py": "0" * 64, name: "0" * 64}
                 self.unknown("copy list", self.stored(body=json.dumps({**good, "files": files}).encode()))
 
+    def test_neg_name_of_a_windows_device_names_no_commit(self):
+        good = {"schema": 1, "commit": A, "order": 1}
+        for name in ("console.py", "nul_test.py", "com10.txt", "com/a.py", "auxiliary/a.py", "a/x.nul", "lpt.txt"):
+            with self.subTest(name):
+                self.commit_is(A, self.stored(body=json.dumps({**good, "files": {name: "0" * 64}}).encode()))
+        for name in ("NUL", "CON.txt", "con", "Aux.py", "prn.tar.gz", "COM1", "lpt9.txt", "com\u00b9", "LPT\u00b3.x", "CONIN$",
+                     "conout$.txt", "nul .txt", "nul/a.py", "a/aux/b.py", "jarvis/nul", "a/com3.py"):
+            with self.subTest(name):
+                files = {"jarvis/a.py": "0" * 64, name: "0" * 64}
+                self.unknown("copy list", self.stored(body=json.dumps({**good, "files": files}).encode()))
+
+    def test_neg_commit_that_is_no_text_is_refused(self):
+        for commit, sha in ((False, 0), (0, 0), (1, True), (None, None), (b"a", b"a"), ([A], [A])):
+            with self.subTest(commit=commit):
+                self.assertIsNone(V.copy_list({"schema": 1, "commit": commit, "order": 1, "files": {}}, sha))
+
     def test_neg_file_name_that_is_no_text_is_refused(self):
         good = {"schema": 1, "commit": A, "order": 1}
         for name in (1, None, True, b"a", ("a",)):
