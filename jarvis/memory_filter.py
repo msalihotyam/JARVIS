@@ -347,8 +347,7 @@ def _has_dialled_country(text: str) -> bool:
 # at most five signs between them are joined and the joined digits are compared with the
 # phone shapes. A label glued to the first group ("Tel0049", "Tel2:05 32") hides nothing.
 # "," and ";" part the values of a list. Dates, clock times, IPv4 and MAC addresses are
-# taken out first; a clock time is two digits, a colon, two digits and nothing looser, but
-# after a full date that stands alone the hour may have one digit (_DATE_ONE_DIGIT_HOUR).
+# taken out first; a clock time is two digits, a colon, two digits and nothing looser.
 # None of this, and nothing else below, is asked about a dialled number: _has_dialled_phone.
 _JOINED_DATE = (
     r"(?<![\d+])(?<!\d[.,/-])(?:"
@@ -378,17 +377,6 @@ _DIALLED_NUMBER = re.compile(
 )
 _DAY_FIVE_LENGTH = 11  # "05.10.2026 - 07.10.2026": after a "05" of its own only the full 0 5xx number counts
 _JOINED_GAP = re.compile(r"[^\w,;+%]{1,5}|_{1,5}|[^\w,;+%]_[^\w,;+%]")
-# "05.10.2026 9:30": a full date and a time whose hour has one digit, standing alone. With any
-# other digit on the same line, before or after, and only signs or spaces between them, it may
-# be part of a phone number and stays: "05 3.2.2026 1:23", "05.10.2026 9:05:32 123 45 67". So it
-# does after a "+" or glued to a letter. A letter, a comma, a semicolon or a line end parts them,
-# but only a letter with a capital form: others may be drawn as a dash (_cut_lone_dates).
-_DATE_ONE_DIGIT_HOUR = re.compile(
-    r"((?:\A|[^\W\d_](?!\d)|[,;\n\r])(?:[^\w,;\n\r+]|_)*)"
-    + _DATE_DAY + r"([./-])" + _DATE_MONTH + r"\2(?:19|20)\d\d"
-    r"(?: {1,3}| ?- ?)\d:[0-5]\d(?::[0-5]\d)?"
-    r"(?!\w|(?:[^\w,;\n\r]|_)*\d)"
-)
 _JOINED_PLUS = re.compile(r"\+\s?$|(?<!\+)\+(?:" + _JOINED_GAP.pattern + r")$")
 # "GMT+1 22.12.2026"; with a space only an offset that is no country code: not "GMT +7 912 ..."
 _UTC_OFFSET = re.compile(r"(?:GMT|UTC)(?:\+(?:\d|1[0-4])|\s?\+\s?(?:[2-689]|1[0-4]))$", re.IGNORECASE)
@@ -432,7 +420,10 @@ def _joined_is_ordinary(groups: list[str], gaps: list[str], dialled: bool) -> bo
             len(groups) == 3 and len(first) == 4 and first[0] == "0" and first[1] != "0" and last[:2] == "20" and len(last) == 4
             and (first != "0850" or gaps == ["/", "/"])  # 0850 is a phone prefix: "0850|123|2026" is no file number
         )
-        or (len(groups) == 3 and second[:2] == "20" and len(second) == 4 and last[0] == "0")  # 0049 2026 000123
+        # 0049 2026 000123, but not after a phone prefix: 0850 2026 012, 90850 2026 012
+        or (
+            len(groups) == 3 and first not in ("0850", "90850") and second[:2] == "20" and len(second) == 4 and last[0] == "0"
+        )
         or (gaps[0] == "." and all(len(value) == 3 for value in values))  # +47.500 - 52.500
     )
 
@@ -485,37 +476,15 @@ def _joined_from(text: str, found: list[re.Match[str]], index: int, sign: str) -
         yield groups, gaps, end
 
 
-def _cut_lone_dates(text: str) -> str:
-    """text with "x" for each lone full date with a one-digit hour (_DATE_ONE_DIGIT_HOUR).
-
-    Nothing is cut next to a number sign that is no plain digit (a circled 5): the pattern
-    would take it for a letter, and it may be the start of a phone number. A letter of a script
-    without capitals parts nothing: the long vowel sign or the macron is a dash to the reader,
-    so "123", that sign and a date are joined digits in every reading of the text. Right before
-    a digit it counts as a "+": it joins what follows a date and keeps a date glued to it in."""
-    if any(char.isnumeric() and not char.isdecimal() and not char.isalpha() for char in text):
-        return text
-    seen = "".join(
-        char if unicodedata.category(char) not in ("Lo", "Lm") else "+" if after.isdecimal() else "_"
-        for char, after in zip(text, (text + " ")[1:], strict=True)
-    )
-    parts, done = [], 0
-    for match in _DATE_ONE_DIGIT_HOUR.finditer(seen):
-        parts += (text[done : match.end(1)], "x")
-        done = match.end()
-    return "".join(parts) + text[done:]
-
-
 def _has_dialled_phone(text: str) -> bool:
     """"+" or 00 and a country code, or 0 5xx, with 8 to 14 digits, over any gaps.
 
     Runs before every other phone rule and looks at the joined digits only. Never ask here
     what else the digits could be (date, time, amount, list, file number): each such
     question has let real numbers through. What is decided first is only where a number
-    begins: not at an exact clock time, a lone full date with a one-digit hour, a decimal
-    "0.5" or a "+" that is no dialling sign.
+    begins: not at an exact clock time, a decimal "0.5" or a "+" that is no dialling sign.
     A "+" glued to a word is one, unless at most 8 digits follow (_AFTER_WORD_PLUS)."""
-    text = _EXACT_CLOCK_TIME.sub("x", _cut_lone_dates(text))
+    text = _EXACT_CLOCK_TIME.sub("x", text)
     found = list(re.finditer(r"\d+", text))
     for index, match in enumerate(found):
         begin = _number_start(text, match)
@@ -538,7 +507,6 @@ def _has_dialled_phone(text: str) -> bool:
 
 
 def _has_joined_phone(text: str) -> bool:
-    text = _cut_lone_dates(text)
     return _joined_phone_in(_JOINED_NOT_PHONE.sub("x", text), False) or _joined_phone_in(
         _JOINED_WITH_DATES.sub("x", text), True
     )
@@ -582,13 +550,8 @@ _BRACKET_AFTER_COUNTRY = re.compile(r"(\+\s?\d{1,3})\s?\)\s?")
 
 
 def _has_phone(text: str) -> bool:
-    # Without its lone dates too: "9:30,0532,123,2123" hides from the patterns behind the time.
-    dateless = _cut_lone_dates(text)
-    forms = tuple(dict.fromkeys(
-        form
-        for whole in (text, dateless)
-        for form in (whole, _BRACKET_AFTER_COUNTRY.sub(r"\1 ", _BRACKET_AFTER_PLUS.sub(r"\1", whole)))
-    ))
+    bare = _BRACKET_AFTER_COUNTRY.sub(r"\1 ", _BRACKET_AFTER_PLUS.sub(r"\1", text))
+    forms = tuple(dict.fromkeys((text, bare)))
     return any(_has_dialled_phone(form) for form in forms) or any(
         any(p.search(form) for p in _PHONE_PATTERNS)
         or _key_has_foreign_phone(form)
@@ -800,8 +763,8 @@ _CHECKS = (
 
 _MINUS = frozenset("\u2212")
 # Drawn as a dash but not in category Pd: minus, hyphen bullet, modifier minus, heavy minus,
-# box lines, the Japanese long vowel sign and the macron
-_DASH_LOOKALIKES = _MINUS | frozenset("\u2043\u02d7\u2796\u2500\u2501\u30fc\u02c9")
+# box lines, the line extension, the Japanese long vowel sign and the macron
+_DASH_LOOKALIKES = _MINUS | frozenset("\u2043\u02d7\u2796\u2500\u2501\u23af\u30fc\u02c9")
 
 
 def _normalise(text: str, dashes: frozenset[str] = _DASH_LOOKALIKES) -> str:
