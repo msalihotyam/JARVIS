@@ -1,0 +1,6 @@
+{"version": 1, "classes": {
+ "tests.test_face_output_chip_qml.OutputPictureQmlTests": 3.0,
+ "tests.test_face_output_chip_qml.OutputPictureViewTests": 1.0,
+ "tests.test_face_service_host.OutputGetBuiltTests": 1.2,
+ "tests.test_face_shell.OutputsTests": 33.0
+}}

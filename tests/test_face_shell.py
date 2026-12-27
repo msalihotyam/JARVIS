@@ -82,7 +82,8 @@ LOCAL_SERVICE_IMPORTS = {"jarvis.face.voice_cmd", "jarvis.router_tr", "__future_
                          "jarvis.owned_process",  # AC2WIRE1: start_owned, the one child start
                          "jarvis.correction_target",  # AC3WIRE1: decides only, from a closed list of phrases
                          "jarvis.brain_local",  # E1LOCALWIRE1: answers the time and the date, reads and starts nothing
-        "jarvis.face.proposals"}
+        "jarvis.face.proposals",
+        "jarvis.output_file"}  # CHATFILEWIRE1: reads the one file of a reply for output_get
 
 
 def _imports(source: str):
@@ -198,7 +199,14 @@ def _strip_export_dialog(text):
 # the local service; QtQuick only for --shots grabWindow). Every other face file stays on SHELL | PURE.
 SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sys"}, "time": {"time"},
                     "pathlib": {"Path"}, "PySide6.QtWidgets": {"QApplication"},  # WINTRAY2: was QtGui QGuiApplication
-                    "PySide6.QtCore": {"QLockFile"},           # FACESHELL2FIX3 F5: the sample instance lock only
+                    # FACESHELL2FIX3 F5: the sample instance lock; CHATFILEWIRE1: the opener's local URL and the two folders
+                    "PySide6.QtCore": {"QLockFile", "QStandardPaths", "QUrl"},
+                    "PySide6.QtGui": {"QDesktopServices"},     # CHATFILEWIRE1: "Aç" opens the checked copy here
+                    "jarvis.output_file": {"jarvis.output_file"},        # CHATFILEWIRE1 (lazy): save, then read back
+                    "jarvis.open_output": {"jarvis.open_output"},        # CHATFILEWIRE1 (lazy): the open checks
+                    "jarvis.job_sources": {"jarvis.job_sources"},        # CHATFILEWIRE1 (lazy): the output folder
+                    "jarvis.face.svg_paint": {"jarvis.face.svg_paint"},  # CHATFILEWIRE1 (lazy): the picture store
+                    "jarvis.face.tg_render": {"jarvis.face.tg_render"},  # CHATFILEWIRE1 (lazy): draws in a child
                     "PySide6.QtQml": {"QQmlApplicationEngine"}, "PySide6.QtQuick": {"QQuickWindow"},
                     "PySide6.QtQuickControls2": {"QQuickStyle"},
                     "jarvis.face": {"geometry", "view"},
@@ -1485,6 +1493,384 @@ class FirstLogTests(unittest.TestCase):
         with mock.patch.object(shell.view, "FaceView", side_effect=Stop) as made, self.assertRaises(Stop):
             shell.build(None, shell.sample_service(), lambda: 0.0, None, first=first)
         self.assertIs(made.call_args.kwargs["first"], first)
+
+
+class HttpService:
+    """A window's service over the real door: /command and /blob through the Harness (no socket)."""
+
+    def __init__(self, run, device, key, peer):
+        self.run, self.device, self.key, self.peer, self.sent = run, device, key, peer, []
+
+    def view(self):
+        return self.run.svc.view(self.device)
+
+    def send(self, command):
+        self.sent.append(command)
+        reason = self.run.post(command["entry_id"], command["index"], command["job"], self.key, self.peer)
+        return shell.view.port.Refusal(reason) if reason else shell.view.port.Command(**command)
+
+    def fetch_output(self, job):
+        status, data = self.run.h.ask(self.run.net.req("GET", "/blob/out/output/%s/0" % job, key=self.key), self.peer)
+        return data if status == 200 else shell.view.port.Refusal("not_available")
+
+
+class OutputsTests(unittest.TestCase):
+    """CHATFILEWIRE1: "Aç", "İndir" and the picture, from the click in the real view to the real service and disk.
+
+    predator: in process. loopback: the Predator's window over the door. nitro: another machine over the same door.
+    The receive folder and the opener are always the test's own."""
+
+    SETUPS = ("predator", "loopback", "nitro")
+    SVG = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">'
+           b'<rect x="0" y="0" width="40" height="20" fill="#ff0000"/></svg>')
+    FILES = {"a.md": b"# bir", "b.csv": b"x,y", "c.svg": SVG}
+
+    def host(self, files=None, **kw):
+        from tests import test_face_service_host as hosts
+        run = hosts.output_host(self, self.FILES if files is None else files, **kw)
+        run.row = run.talk()
+        return run
+
+    def window(self, run, setup, **kw):
+        from tests import test_face_view as faces
+        if setup == "predator":
+            service, mode = run.svc, ("local", "")
+        elif setup == "loopback":
+            service, mode = HttpService(run, *run.h.local, run.net.net_server.LOOPBACK), ("remote", "127.0.0.1")
+        else:
+            service, mode = HttpService(run, run.device, run.key, run.net.TAIL), ("remote", "10.0.0.2")
+        downloads = Path(run.base, "downloads-" + setup)
+        downloads.mkdir()
+        opened, engine = [], mock.Mock()
+        options = {"output_root": run.out, "receive": str(downloads / "JARVIS"),
+                   "opener": lambda path: opened.append(path) or True, "root": Path(run.base, "repo"),
+                   "home": Path(run.base, "user"), **kw}
+        face = shell.view.FaceView(service, faces.Clock())
+        face.setConnection(*mode)
+        face.refresh()
+        outputs = shell.Outputs(**options)
+        return mock.Mock(spec_set=["face", "outputs", "opened", "folder", "service", "engine", "on"], face=face,
+                         outputs=outputs, opened=opened, folder=downloads / "JARVIS", service=service, engine=engine,
+                         on=outputs.attach(face, engine))
+
+    def until(self, ready):
+        for _ in range(6000):       # a hang guard only
+            if ready():
+                return
+            pump(10)
+        self.fail("no answer")
+
+    def said(self, win):
+        self.until(lambda: win.face.outputNotice)
+        return win.face.outputNotice["text"]
+
+    def drawn(self, win, row, index):
+        key = "%s#%d" % (row, index)
+        self.until(lambda: key in win.face.outputPictures)
+        return win.face.outputPictures[key]
+
+    def test_missing_folder_or_opener_switches_nothing_on(self):
+        for bad in ({"receive": None}, {"receive": Path("C:/x")}, {"opener": None}, {"opener": "notepad"}):
+            with self.subTest(bad=bad):
+                face, engine = mock.Mock(), mock.Mock()
+                given = {"output_root": None, "receive": "C:\\x", "opener": lambda _p: True, **bad}
+                self.assertIs(shell.Outputs(**given).attach(face, engine), False)
+                self.assertEqual((face.method_calls, engine.method_calls), ([], []))
+
+    def test_a_pack_without_the_file_modules_switches_nothing_on(self):
+        for name in ("jarvis.output_file", "jarvis.open_output", "jarvis.face.svg_paint", "jarvis.face.tg_render"):
+            face, engine = mock.Mock(), mock.Mock()
+            with self.subTest(name=name), mock.patch.dict(sys.modules, {name: None}):
+                parent, _, leaf = name.rpartition(".")
+                held = sys.modules[parent]
+                kept = held.__dict__.pop(leaf, None)
+                try:
+                    self.assertIs(shell.Outputs(None, "C:\\x", lambda _p: True).attach(face, engine), False)
+                finally:
+                    if kept is not None:
+                        setattr(held, leaf, kept)
+                self.assertEqual((face.method_calls, engine.method_calls), ([], []))
+
+    def test_loopback_window_opens_original(self):
+        run = self.host()
+        for setup in ("predator", "loopback"):
+            with self.subTest(setup=setup):
+                win = self.window(run, setup)
+                self.assertIsNone(win.face.outputOpen(run.row, 0))
+                self.assertEqual(self.said(win), "Açıldı")
+                self.assertEqual(win.opened, [str(Path(run.out, "a.md"))])
+                self.assertFalse(win.folder.exists())  # no copy
+
+    def test_nitro_window_opens_its_own_copy(self):
+        run = self.host()
+        win = self.window(run, "nitro", output_root=None)
+        win.face.outputOpen(run.row, 0)
+        self.assertEqual(self.said(win), "Açıldı")
+        self.assertEqual(win.opened, [str(win.folder / "a.md")])
+        self.assertEqual((win.folder / "a.md").read_bytes(), b"# bir")
+
+    def test_nitro_open_never_reaches_the_service_opener(self):
+        run = self.host()
+        predator, nitro = self.window(run, "predator"), self.window(run, "nitro")
+        nitro.face.outputOpen(run.row, 0)
+        self.assertEqual(self.said(nitro), "Açıldı")
+        self.assertEqual((predator.opened, len(nitro.opened)), ([], 1))
+        self.assertNotEqual(nitro.opened, [str(Path(run.out, "a.md"))])  # not the Predator's file, even when known
+        self.assertEqual([c["name"] for c in nitro.service.sent], ["output_get"])
+        self.assertEqual(set(nitro.service.sent[0]), {"name", "entry_id", "index", "job"})  # no path, no name
+
+    def test_every_step_asks_with_its_own_job_id(self):
+        run = self.host()
+        win = self.window(run, "nitro", output_root=None)
+        for _ in range(5):
+            win.face.outputOpen(run.row, 0)
+            self.assertEqual(self.said(win), "Açıldı")
+        jobs = [c["job"] for c in win.service.sent if c["name"] == "output_get"]
+        self.assertEqual((len(jobs), len(set(jobs))), (5, 5))
+        for job in jobs:
+            self.assertRegex(job, r"\A[0-9a-f]{32}\Z")
+
+    def test_open_without_an_output_folder_fails_in_words(self):
+        run = self.host()
+        win = self.window(run, "predator", output_root=None)
+        win.face.outputOpen(run.row, 0)
+        self.assertEqual((self.said(win), win.opened), ("İşlem yapılamadı", []))
+        self.assertEqual(win.outputs._work("open", run.row, 0, "a.md", win.service, True), ("failed", None))
+
+    def test_an_opener_that_fails_is_said(self):
+        run = self.host()
+        win = self.window(run, "predator", opener=lambda _path: False)
+        win.face.outputOpen(run.row, 0)
+        self.assertEqual(self.said(win), "İşlem yapılamadı")
+
+    def test_save_fills_the_receive_folder_and_overwrites_nothing(self):
+        run = self.host()
+        for setup in self.SETUPS:
+            with self.subTest(setup=setup):
+                win = self.window(run, setup)
+                win.folder.mkdir()
+                (win.folder / "b.csv").write_bytes(b"eski")
+                win.face.outputSave(run.row, 1)
+                self.assertEqual(self.said(win), "İndirilenler içindeki JARVIS klasörüne kaydedildi")
+                self.assertEqual({p.name: p.read_bytes() for p in win.folder.iterdir()},
+                                 {"b.csv": b"eski", "b (2).csv": b"x,y"})
+                self.assertEqual(win.opened, [])
+
+    def test_a_name_that_read_refuses_is_not_called_saved(self):
+        run = self.host()
+        files = shell.Outputs(None, str(Path(run.base, "JARVIS")), lambda _p: True, Path(run.base, "repo"),
+                              Path(run.base, "user"))
+        self.assertTrue(files.attach(mock.Mock(), mock.Mock()))
+        real, asked = files._files, []
+
+        def save(folder, name, data):
+            asked.append(name)
+            path = str(Path(folder, "n (2) (2).md"))
+            Path(path).write_bytes(data)
+            return path
+        files._files = mock.Mock(save=save, read=real.read)
+        self.assertIsNone(files._keep("n (2).md", b"x"))
+        files._files = mock.Mock(save=lambda *_a: real.Refused("failed"), read=real.read)
+        self.assertIsNone(files._keep("n (2).md", b"x"))
+        files._files = mock.Mock(save=save, read=lambda *_a: b"another file")
+        self.assertIsNone(files._keep("n (2).md", b"x"))
+        self.assertEqual(asked, ["n (2).md"] * 2)  # a returned name never goes back to save()
+
+    def test_protected_receive_folder_refused(self):
+        run = self.host()
+        for i, (receive, make) in enumerate(((Path(run.base, "repo", "JARVIS"), True),
+                                             (Path(run.base, "user", ".jarvis", "JARVIS"), True),
+                                             (Path(run.base, "yok", "JARVIS"), False))):
+            with self.subTest(receive=receive.parent.name):
+                if make:
+                    receive.parent.mkdir(parents=True)
+                outputs = shell.Outputs(None, str(receive), lambda _p: True, Path(run.base, "repo"),
+                                        Path(run.base, "user"))
+                self.assertTrue(outputs.attach(mock.Mock(), mock.Mock()))
+                self.assertIsNone(outputs._keep("a.md", b"x"))
+                self.assertFalse(receive.exists())
+        win = self.window(run, "nitro", receive=str(Path(run.base, "repo", "JARVIS")))
+        win.face.outputSave(run.row, 0)
+        self.assertEqual(self.said(win), "İşlem yapılamadı")
+
+    def test_gone_file_shows_text(self):
+        run = self.host()
+        for name in self.FILES:
+            Path(run.out, name).unlink()
+        for setup in self.SETUPS:
+            with self.subTest(setup=setup):
+                win = self.window(run, setup)
+                win.face.outputOpen(run.row, 0)
+                self.assertEqual(self.said(win), "Dosya artık yok")
+                win.face.outputSave(run.row, 1)
+                self.until(lambda win=win: win.face.outputNotice.get("index") == 1)
+                self.assertEqual(self.said(win), "Dosya artık yok")
+                win.face.outputPictureAsk(run.row, 2)
+                self.assertEqual(self.drawn(win, run.row, 2), {"text": "Dosya artık yok"})
+                self.assertEqual(win.opened, [])
+
+    def test_refused_svg_shows_text(self):
+        bad = self.SVG.replace(b"<rect", b"<script>x</script><rect")
+        run = self.host({"c.svg": bad})
+        for setup in self.SETUPS:
+            with self.subTest(setup=setup):
+                win = self.window(run, setup)
+                win.face.outputPictureAsk(run.row, 0)
+                self.assertEqual(self.drawn(win, run.row, 0), {"text": "Resim gösterilemiyor, indirebilirsin"})
+        # what the drawer hands back is checked again before the window may show it
+        win.outputs._render = lambda *_a: b"not a png"
+        self.assertEqual(win.outputs._draw("0" * 32, bad), ("failed", None))
+
+    def picture(self, setup):
+        run = self.host()
+        win = self.window(run, setup)
+        win.face.outputPictureAsk(run.row, 2)
+        source = self.drawn(win, run.row, 2)["source"]
+        self.assertRegex(source, r"\Aimage://ciktilar/[0-9a-f]{32}\Z")
+        (provider, pictures), = [c.args for c in win.engine.addImageProvider.call_args_list]
+        self.assertEqual(provider, "ciktilar")
+        image = pictures.requestImage(source.rpartition("/")[2], None, None)
+        image = image[0] if isinstance(image, tuple) else image
+        self.assertEqual((image.width(), image.height()), (shell.PICTURE_WIDTH, shell.PICTURE_WIDTH // 2))
+        self.assertEqual(image.pixelColor(100, 100).name(), "#ff0000")
+        self.assertFalse(win.folder.exists())   # looking saves nothing
+
+    def test_picture_shown_local(self):
+        self.picture("predator")
+        self.picture("loopback")
+
+    def test_picture_shown_nitro(self):
+        self.picture("nitro")
+
+    def queue(self, run, setup="predator"):
+        """A window whose pool is the test's: work waits in `steps` until step() runs it."""
+        win = self.window(run, setup)
+        steps = []
+        patch = mock.patch.object(win.face, "runAside", lambda work, done: steps.append((work, done)))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def step():
+            work, done = steps.pop(0)
+            done(work())
+        return win, steps, step
+
+    def test_second_click_in_flight_is_dropped(self):
+        run = self.host()
+        win, steps, step = self.queue(run)
+        win.face.outputOpen(run.row, 0)
+        win.face.outputOpen(run.row, 0)
+        win.face.outputSave(run.row, 1)
+        self.assertEqual(len(steps), 1)
+        step()
+        self.assertEqual((len(win.opened), steps, win.folder.exists()), (1, [], False))
+        win.face.outputSave(run.row, 1)     # the answer came: the next click counts again
+        step()
+        self.assertTrue((win.folder / "b.csv").exists())
+
+    def test_one_step_at_a_time_and_a_click_goes_before_pictures(self):
+        run = self.host({"1.svg": self.SVG, "2.svg": self.SVG, "a.md": b"x"})
+        win, steps, step = self.queue(run)
+        order = []
+        win.outputs._work = lambda kind, _row, index, *_a: order.append((kind, index)) or ("failed", None)
+        win.face.outputPictureAsk(run.row, 0)
+        win.face.outputPictureAsk(run.row, 1)
+        win.face.outputSave(run.row, 2)
+        win.face.outputSave(run.row, 1)     # a second click never takes the place of the waiting one
+        for _ in range(3):
+            self.assertEqual(len(steps), 1)     # two asks of one device would drop each other in the outbox
+            step()
+        self.assertEqual((order, steps), ([("picture", 0), ("keep", 2), ("picture", 1)], []))
+
+    def test_a_row_that_left_or_a_broken_step_frees_the_queue(self):
+        run = self.host()
+        win, steps, step = self.queue(run)
+        with mock.patch.object(win.face, "runAside", side_effect=RuntimeError):
+            win.face.outputSave(run.row, 1)
+        self.assertEqual(self.said(win), "İşlem yapılamadı")
+        win.face.outputSave(run.row, 1)
+        steps.pop()[1](None)        # the work raised
+        self.assertEqual((self.said(win), win.outputs._click, win.outputs._busy), ("İşlem yapılamadı", None, False))
+        win.outputs._clicked("keep", "reply:yok", 0)
+        self.assertEqual((steps, win.outputs._click), ([], None))
+        win.face.outputSave(run.row, 1)
+        self.assertEqual(len(steps), 1)
+
+    def test_every_answer_of_the_service_is_a_code_and_never_raises(self):
+        port = shell.view.port
+        ok = port.Command(name="output_get", entry_id="reply:1", index=0, job="0" * 32)
+
+        def fake(sent, got=None):
+            def send(_command):
+                if isinstance(sent, Exception):
+                    raise sent
+                return sent
+            return mock.Mock(spec_set=["send", "fetch"], send=send, fetch=lambda *_a: got)
+        lost = shell.net_client.ServiceUnavailable("x")
+        for service, code in ((fake(lost), "no_link"), (fake(RuntimeError("x")), "failed"), (fake(None), "failed"),
+                              (fake(port.Refusal("too_large")), "too_large"), (fake(port.Refusal("gone")), "gone"),
+                              (fake(port.Refusal("too_big")), "too_large"),
+                              (fake(port.Refusal("unreachable")), "no_link"),
+                              (fake(port.Refusal("unpaired")), "no_link"),
+                              (fake(port.Refusal("unknown_output")), "failed"),
+                              (fake(ok, (404, b"")), "failed"), (fake(ok, (200, "text")), "failed"),
+                              (fake(ok, None), "failed"), (fake(ok, (200, b"x")), b"x"), (object(), "failed")):
+            self.assertEqual(shell.Outputs._fetch(service, "reply:1", 0, "0" * 32), code)
+        for data, code in ((b"x", b"x"), (port.Refusal("unreachable"), "no_link"), (None, "failed"), ("x", "failed")):
+            remote = mock.Mock(spec_set=["send", "fetch_output"], send=lambda _c: ok, fetch_output=lambda _j, d=data: d)
+            self.assertEqual(shell.Outputs._fetch(remote, "reply:1", 0, "0" * 32), code)
+
+    def test_the_real_window_gets_them_and_the_sample_does_not(self):
+        given = []
+        fake = mock.Mock(attach=lambda face, engine: given.append((face, engine)))
+        for sample, count in ((True, 0), (False, 1)):
+            engine = QQmlApplicationEngine()
+            win, face = shell.build(engine, shell.sample_service(), lambda: 0.0, shell.MemoryStore(),
+                                    [(0, 0, 1920, 1040)], 1.0, sample=sample, outputs=fake)
+            self.assertEqual(len(given), count)
+            if given:
+                self.assertEqual(given, [(face, engine)])
+            win.close()
+            engine.deleteLater()
+            pump(20)
+
+    def test_user_outputs_names_the_folder_and_makes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for place, receive, root in ((tmp, str(Path(tmp, "JARVIS")), str(Path(tmp, "out"))), ("", None, None)):
+                with mock.patch("jarvis.job_sources.out_root", return_value=root), mock.patch.object(shell.QStandardPaths, "writableLocation", return_value=place), \
+                        mock.patch.object(shell.QDesktopServices, "openUrl", return_value=True) as opened:
+                    made = shell.user_outputs(Path(tmp, "repo"))
+                    self.assertEqual((made._receive, made._output_root), (receive, root))
+                    opened.assert_not_called()
+                    self.assertIs(made._opener(str(Path(tmp, "a.md"))), True)
+                    self.assertTrue(opened.call_args.args[0].isLocalFile())
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_main_gives_them_to_a_connected_window_only(self):
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def build(*_args, **kwargs):
+            seen.append(kwargs["outputs"])
+            raise Stop
+        store = mock.Mock()
+        store.load.return_value = shell.connect.keystore.Refusal("no key")
+        store.load_address.return_value = None
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(shell, "SAMPLE_LOCK", Path(tmp) / "s.lock"), \
+                mock.patch.object(shell, "SERVICE_OFF_SCREEN", False), \
+                mock.patch.object(shell.connect.keystore, "default", return_value=store), \
+                mock.patch.object(run_registry, "register", return_value=run_registry.Ok("")), \
+                mock.patch.object(shell, "_REAL_APP", type("NoApp", (), {})), \
+                mock.patch.object(shell, "user_outputs", return_value="the user's folders") as made, \
+                mock.patch.object(shell, "build", side_effect=build), contextlib.redirect_stderr(io.StringIO()):
+            for argv in (["--sample"], []):
+                with self.assertRaises(Stop):
+                    shell.main(argv)
+            made.assert_called_once_with()
+        self.assertEqual(seen, [None, "the user's folders"])
 
 
 if __name__ == "__main__":

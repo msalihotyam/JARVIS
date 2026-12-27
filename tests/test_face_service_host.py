@@ -3454,3 +3454,220 @@ class StaticTest(unittest.TestCase):
         each(self, ["subprocess", "os.system", "environ", "getenv", "token", "credential", "jarvis.face.port"],
              lambda word: self.assertNotIn(word, source))
         self.assertIsNotNone(local_service.LocalService)
+
+
+OUTPUT_JOB = "0123456789abcdef" * 2
+
+
+def swap(obj, **new):
+    """The same port record with some fields changed: port records are slots classes, not dataclasses."""
+    return type(obj)(**{**{name: getattr(obj, name) for name in type(obj).__slots__}, **new})
+
+
+def output_host(case, files, names=None, wired=True, folder=None, **more):
+    """CHATFILEWIRE1: the real build() with a brain whose reply wrote names, a real temp folder of files and a net door.
+
+    ask(side, entry_id, index) and blob(side) speak for one window: "local" in process, "remote" over HTTP."""
+    from tests import test_brain_out_chip as chips  # it imports this module
+    from tests import test_face_net_server as net
+    tmp = tempfile.TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    base = os.path.realpath(tmp.name)
+    out = folder or os.path.join(base, "out")
+    os.makedirs(out, exist_ok=True)
+    for name, data in files.items():
+        Path(out, name).write_bytes(data)
+    names = tuple(files) if names is None else names
+    ticks, cond = [1000.0], threading.Condition()
+
+    def clock():
+        ticks[0] += 0.01
+        return ticks[0]
+
+    def serve(*_a, **_k):
+        listening = threading.Event()
+        listening.set()
+        return NS(listening=listening, stop=lambda *_a: "stopped")
+    store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
+               save=lambda *_a: None, save_address=lambda *_a: None)
+    parts = {"store": lambda: store, "brain": type("FileBrain", (chips.OutBrain,), {"OUT": names}), "clock": clock,
+             "wall": lambda: 1_700_000_000, "serve": serve, "server_options": {}, "tts": _no_tts,
+             "service": lambda *a, view, **k: local_service.LocalService(*a, view=chips._Drawn(view, cond), **k),
+             "dictation": _no_home_dictation}
+    if wired:
+        parts["output_folder"] = out
+    parts.update(more)
+    host = service_host.build(Path(base, "home"), service_config.ServiceConfig(), parts)
+    case.assertIsNone(host.start())
+    case.addCleanup(host.stop, 5.0)
+    svc = host._service
+    h = net.Harness(case, local=True, service=svc, outbox=svc._inner.outbox)
+    device, key = h.pair("remote")
+
+    def pong():
+        return [r for r in svc.view(port.LOCAL_DEVICE).rows if r.text == "pong"]
+
+    def talk():
+        case.assertIs(type(svc.send({"name": "send_text", "text": "hi"}, device=port.LOCAL_DEVICE)), port.Command)
+        with cond:  # event-driven; the timeout is only a hang guard
+            case.assertTrue(cond.wait_for(pong, 60))
+        return pong()[0].entry_id
+
+    def post(entry_id, index, job, key=key, peer=net.TAIL):
+        body = json.dumps({"wire": 1, "name": "output_get",
+                           "fields": {"entry_id": entry_id, "index": index, "job": job}}).encode()
+        status, answer = h.ask(net.req("POST", "/command", body, key=key), peer)
+        case.assertEqual(status, 200)
+        refusal, _result = wire.decode_command_response(answer)
+        return None if refusal is None else refusal.reason
+
+    def ask(side, entry_id, index, job=OUTPUT_JOB):
+        if side == "remote":
+            return post(entry_id, index, job)
+        got = svc.send({"name": "output_get", "entry_id": entry_id, "index": index, "job": job},
+                       device=port.LOCAL_DEVICE)
+        return got.reason if type(got) is port.Refusal else None
+
+    def blob(side, job=OUTPUT_JOB):
+        if side == "remote":
+            status, data = h.ask(net.req("GET", "/blob/out/output/%s/0" % job, key=key))
+        else:
+            status, data = svc.fetch("output", job, 0)
+        return data if status == 200 else status
+    return NS(host=host, svc=svc, inner=svc._inner, out=out, base=base, h=h, device=device, key=key, talk=talk,
+              ask=ask, blob=blob, post=post, net=net)
+
+
+class OutputGetBuiltTests(unittest.TestCase):
+    """CHATFILEWIRE1 on the service that service_host.build makes: both windows ask, only the asking one gets."""
+
+    FILES = {"a.md": b"# bir", "b.csv": b"x,y"}
+    SIDES = ("local", "remote")
+
+    def test_no_root_not_available(self):
+        run = output_host(self, self.FILES, wired=False)
+        row = run.talk()
+        self.assertEqual([run.ask(s, row, 0) for s in self.SIDES], ["not_available"] * 2)
+        self.assertEqual([run.blob(s) for s in self.SIDES], [404, 404])
+
+    def test_the_device_views_own_the_chips_and_each_window_gets_its_file(self):
+        run = output_host(self, self.FILES)
+        row = run.talk()
+        self.assertFalse([r for r in run.inner._view.rows if r.chips])  # F2: the bare view would refuse every ask
+        for i, side in enumerate(self.SIDES):
+            with self.subTest(side=side):
+                job, other = "%032x" % i, self.SIDES[1 - i]
+                self.assertIsNone(run.ask(side, row, i, job))
+                self.assertEqual(run.blob(other, job), 404)  # not the other window's
+                self.assertEqual(run.blob(side, job), list(self.FILES.values())[i])
+        self.assertIs(type(run.svc.send({"name": "output_get", "entry_id": row, "index": 0, "job": OUTPUT_JOB},
+                                        device="")), port.Command)
+        self.assertEqual(run.blob("local"), b"# bir")  # "" is the window in process
+
+    def test_a_chip_that_is_not_a_written_file_is_refused(self):
+        run = output_host(self, {**self.FILES, "c.md": b"secret"}, names=("a.md", "b.csv"))
+        row = run.talk()
+        real = run.inner.view
+
+        def view(*a, **k):  # another file chip stands before the written ones
+            got = real(*a, **k)
+            return swap(got, rows=tuple(
+                swap(r, chips=(port.Chip(name="c.md", size=None, kind="file"),) + r.chips)
+                if r.entry_id == row else r for r in got.rows))
+        with mock.patch.object(run.inner, "view", view):
+            self.assertEqual(run.ask("local", row, 0), "unknown_output")
+            self.assertIsNone(run.ask("local", row, 1))
+            self.assertEqual(run.blob("local"), b"# bir")
+        drawn = real(port.LOCAL_DEVICE)  # the brain changes its mind after the window drew the row
+        for names in (("c.md", "b.csv"), (), ("a.md",)):
+            with self.subTest(names=names), mock.patch.object(run.inner, "view", lambda *_a, **_k: drawn), \
+                    mock.patch.object(run.inner._brain, "outputs_for", lambda _e: names):
+                self.assertEqual([run.ask(s, row, 0, "f" * 32) for s in self.SIDES], ["unknown_output"] * 2)
+        self.assertEqual(run.blob("local", "f" * 32), 404)
+
+    def test_bad_device_gone_too_large_and_a_full_outbox_are_codes(self):
+        run = output_host(self, self.FILES)
+        row = run.talk()
+        command = port.Command("output_get", entry_id=row, index=0, job=OUTPUT_JOB)
+        self.assertEqual(run.inner._output_get(command, "no such\ndevice", run.svc.view(port.LOCAL_DEVICE)),
+                         port.Refusal("bad_device"))
+        with mock.patch.object(run.inner.outbox, "put", lambda *_a: NS(reason="device_cap")):
+            self.assertEqual([run.ask(s, row, 0) for s in self.SIDES], ["device_cap"] * 2)
+        with open(os.path.join(run.out, "a.md"), "r+b") as f:
+            f.truncate(2 * 1024 * 1024 + 1)
+        self.assertEqual([run.ask(s, row, 0) for s in self.SIDES], ["too_large"] * 2)
+        os.remove(os.path.join(run.out, "a.md"))
+        self.assertEqual([run.ask(s, row, 0) for s in self.SIDES], ["gone"] * 2)
+        with mock.patch.object(run.inner._brain, "outputs_for", side_effect=RuntimeError("a.md")):
+            got = run.inner._output_get(command, port.LOCAL_DEVICE, run.svc.view(port.LOCAL_DEVICE))
+        self.assertEqual(got, port.Refusal("not_available"))
+        self.assertEqual([run.blob(s) for s in self.SIDES], [404, 404])
+        said = "\n".join(map(str, run.h.lines))
+        each(self, ["a.md", "b.csv", run.out], lambda word: self.assertNotIn(word, said))
+
+    def test_service_restart_leaves_no_dead_button(self):
+        first = output_host(self, self.FILES)
+        row = first.talk()
+        self.assertIsNone(first.ask("local", row, 0))
+        again = output_host(self, {}, names=("a.md", "b.csv"), folder=first.out)  # the files still stand
+        for side, view in (("local", again.svc.view(port.LOCAL_DEVICE)), ("remote", again.svc.view(again.device))):
+            with self.subTest(side=side):
+                self.assertFalse([r for r in view.rows if r.entry_id == row or r.chips])
+                self.assertEqual(again.ask(side, row, 0), "unknown_output")
+        self.assertNotEqual(again.talk(), row)
+        self.assertEqual(again.ask("local", row, 0), "unknown_output")
+
+    def test_speech_goes_on_during_a_fetch(self):
+        run = output_host(self, self.FILES)
+        self.assertIsNone(run.ask("local", run.talk(), 0))
+        outbox = run.inner.outbox
+        self.assertEqual([outbox.acquire("local"), outbox.acquire("local")], [True, True])
+        self.assertEqual([run.blob("local") for _ in range(4)], [b"# bir"] * 4)  # and each read gives its slot back
+        outbox.release("local")
+        outbox.release("local")
+        self.assertEqual([outbox.acquire("local", "output"), outbox.acquire("local", "output")], [True, True])
+        self.assertEqual(run.blob("local"), 429)
+        self.assertEqual(run.svc.fetch("speech", OUTPUT_JOB, 0)[0], 404)  # a missing clip, not a busy door
+
+    def test_two_windows_at_once_each_get_their_own_bytes(self):  # CK10
+        run = output_host(self, self.FILES)
+        row, gate, got = run.talk(), threading.Barrier(2), {}
+
+        def window(side):  # one window asks one file at a time: a new job replaces its last one
+            gate.wait(30)
+            for n in range(20):
+                job = "%032x" % n  # the same job names on both sides
+                got[side, n] = (run.ask(side, row, (n + (side == "remote")) % 2, job), run.blob(side, job))
+        threads = [threading.Thread(target=window, args=(s,)) for s in self.SIDES]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        data = list(self.FILES.values())
+        self.assertEqual(got, {(s, n): (None, data[(n + (s == "remote")) % 2]) for s in self.SIDES for n in range(20)})
+
+    def test_the_dictation_layer_hands_a_fetch_through_and_never_raises(self):
+        run = output_host(self, self.FILES)
+        with mock.patch.object(run.inner, "fetch", return_value=(200, b"x")) as inner:
+            self.assertEqual(run.svc.fetch("output", OUTPUT_JOB, 0), (200, b"x"))
+        inner.assert_called_once_with("output", OUTPUT_JOB, 0)
+        with mock.patch.object(run.inner, "fetch", side_effect=OSError("a.md")):
+            self.assertEqual(run.svc.fetch("output", OUTPUT_JOB, 0), (404, b""))
+
+    def test_a_brain_that_is_off_or_injected_has_no_folder_of_its_own(self):
+        with mock.patch.object(service_host.job_sources, "out_root", side_effect=AssertionError("looked")):
+            run = output_host(self, self.FILES, wired=False)
+        self.assertIsNone(run.inner._out_root)
+        from tests import test_brain_out_chip as chips  # it imports this module
+        for state, want in (("off", None), ("on", run.out)):
+            with self.subTest(state=state), \
+                    mock.patch.object(service_host, "make_brain", lambda *_a, state=state: (chips.OutBrain(), state)), \
+                    mock.patch.object(service_host.job_sources, "out_root", lambda *_a: run.out):
+                self.assertEqual(output_host(self, {}, wired=False, brain=None).inner._out_root, want)
+
+    def test_phone_gets_no_new_command(self):
+        root = Path(service_host.__file__).resolve().parents[1]
+        found = {p.relative_to(root).as_posix() for p in root.rglob("*.py")
+                 if "output_get" in p.read_text(encoding="utf-8")}
+        self.assertEqual(found, {"face/" + n + ".py" for n in
+                                 ("local_service", "net_server", "port", "service_host", "shell")})

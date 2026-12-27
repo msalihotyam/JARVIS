@@ -444,6 +444,9 @@ class FaceView(QObject):
     outputNoticeChanged = Signal()
     outputOpenRequested = Signal(str, int)  # to the shell: the reply row's id and the chip's index, never a name or path
     outputSaveRequested = Signal(str, int)
+    outputPicturesChanged = Signal()  # CHATFILEWIRE1
+    outputPictureRequested = Signal(str, int)  # to the shell, like the two above: a drawing for a row on the screen
+    _asideDone = Signal(object)  # worker -> Qt thread (queued): the finishing call of runAside
     _shoot = Signal()  # queued to _take: one later call on the UI thread
     _shotYes = Signal()  # queued to _send_shot
     _stopOwed = Signal(int, object)  # queued to _stop_job: the service's stop leaves after the press handler
@@ -517,6 +520,8 @@ class FaceView(QObject):
         self._picture = None        # BLOCKPNG1: the one picture job, a dict; None when there is none
         self._pictureMade.connect(self._picture_made, Qt.ConnectionType.QueuedConnection)
         self._output_ready, self._output_notice = False, {}  # CHATFILEUI1: off until the shell can open and save
+        self._pictures, self._pictures_asked = {}, set()  # CHATFILEWIRE1: "row id#place" -> answer; asked, no answer yet
+        self._asideDone.connect(self._aside_answer, Qt.ConnectionType.QueuedConnection)
         self._speech_ok = self._speaking = False  # FACESPEAKBIND1A2: speechAvailable / speaking
         self._speak_job, self._speak_fed = None, 0
         self._await_turn, self._answer_id, self._await_anchor = None, "", None  # FACECILA4D K74: the turn this device last sent, its reply row
@@ -1978,6 +1983,78 @@ class FaceView(QObject):
             return None
         except Exception:
             return self._refuse("internal")
+
+    # CHATFILEWIRE1: the picture of an .svg chip. QML asks once per chip on the screen; the shell answers with the id of
+    # a finished picture or with a code.
+    _PICTURE_KIND = ".svg"
+    _PICTURE_TEXTS = {"gone": "Dosya artık yok", "too_large": "Dosya çok büyük", "no_link": "Bağlantı yok"}
+    _CHIP_PICTURE_FAILED = "Resim gösterilemiyor, indirebilirsin"
+    _PICTURES_MAX = 8  # svg_paint.MAX_PICTURES; also the most asks that wait at once (the rest ask again)
+
+    outputPictures = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._pictures.items()},
+                              notify=outputPicturesChanged)
+
+    @Slot(str, int)
+    def outputPictureAsk(self, entry_id, index):
+        """Asked by a drawn chip, not by the user: a call that asks for nothing new is dropped without a word."""
+        try:
+            chip = self._output_chip(entry_id, index)
+            if isinstance(chip, port.Refusal) or not str(chip["name"]).lower().endswith(self._PICTURE_KIND):
+                return
+            key = f"{entry_id}#{index}"
+            if not self._output_ready or self._link != "ok" or key in self._pictures_asked:
+                return
+            if key in self._pictures and self._pictures[key].get("text") != self._PICTURE_TEXTS["no_link"]:
+                return  # answered; only a lost link is worth another try
+            if len(self._pictures_asked) >= self._PICTURES_MAX:
+                return
+            self._pictures_asked.add(key)
+            self.outputPictureRequested.emit(entry_id, index)
+        except Exception:
+            self._refuse("internal")
+
+    def outputPictureResult(self, entry_id, index, picture, code=None):
+        """The shell's answer, on the UI thread: a picture's id, or None and a code. A code never becomes text."""
+        try:
+            key = f"{entry_id}#{index}"
+            self._pictures_asked.discard(key)
+            chip = self._output_chip(entry_id, index)
+            if isinstance(chip, port.Refusal):  # the row is gone; a chip that found the queue full may ask now
+                self.outputPicturesChanged.emit()
+                return chip
+            if type(picture) is str and len(picture) == 32 and set(picture) <= set("0123456789abcdef"):
+                answer = {"source": "image://ciktilar/" + picture}
+            else:
+                answer = {"text": self._PICTURE_TEXTS.get(code, self._CHIP_PICTURE_FAILED) if type(code) is str
+                          else self._CHIP_PICTURE_FAILED}
+            self._pictures.pop(key, None)
+            self._pictures[key] = answer
+            if len(self._pictures) > self._PICTURES_MAX:
+                del self._pictures[next(iter(self._pictures))]
+            self.outputPicturesChanged.emit()
+            return None
+        except Exception:
+            return self._refuse("internal")
+
+    def runAside(self, work, done):
+        """work() on a pool thread, then done(its result) on the Qt thread; done(None) when work raised."""
+        QThreadPool.globalInstance().start(lambda: self._aside_worker(work, done))
+
+    def _aside_worker(self, work, done):
+        try:
+            result = work()
+        except Exception:
+            result = None
+        try:
+            self._asideDone.emit(lambda: done(result))
+        except Exception:  # the view is already gone
+            return
+
+    def _aside_answer(self, finish):
+        try:
+            finish()
+        except Exception:
+            self._refuse("internal")
 
     # FILEATT1: "Dosya ekle" - the local window's open dialog hands one file:// URL; the shell's reader checks the
     # path, reads at most the blob cap and uploads it as a draft chip. The remote (Nitro) window never reads disk.

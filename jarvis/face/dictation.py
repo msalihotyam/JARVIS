@@ -249,6 +249,13 @@ class DictationService:
                 return port.Refusal("gone")  # LocalService's answer for a broken outbox
         return call
 
+    def fetch(self, kind, job_id, index):
+        """CHATFILEWIRE1: inner's in-process blob fetch, (status, bytes | b""); never raises."""
+        try:
+            return self._inner.fetch(kind, job_id, index)
+        except Exception:
+            return 404, b""  # what a missing blob answers
+
     def send(self, command, device=""):
         if type(command) is not dict or command.get("name") != "transcript_clear":
             return self._inner.send(command, device=device)

@@ -1289,6 +1289,7 @@ def imports(path):
 TG_RENDER_QTGUI = {"QColor", "QFont", "QFontDatabase", "QGuiApplication", "QImage", "QImageWriter", "QPainter", "QPen"}
 QTGUI_ROWS = {("tray.py", "QIcon"), ("capture.py", "QGuiApplication"), ("shot_attach.py", "QImage"),
               ("svg_paint.py", "QImage"),
+              ("shell.py", "QDesktopServices"),    # CHATFILEWIRE1: "Aç" opens the checked file here; this file, this name
               *(("tg_render.py", name) for name in TG_RENDER_QTGUI)}    # TGRENDER1RLFIX: this file, these 8 names
 
 
@@ -1350,6 +1351,31 @@ class GuardTests(unittest.TestCase):
             with self.subTest(file=file_name, line=line), tempfile.TemporaryDirectory() as tmp:
                 face = Path(tmp)
                 (face / "tg_render.py").write_text(source, encoding="utf-8")
+                self.assertEqual(set(), qtgui_rows(face) - QTGUI_ROWS)
+                target = face / file_name
+                target.parent.mkdir(exist_ok=True)
+                with target.open("a", encoding="utf-8") as out:
+                    out.write("\n" + line + "\n")
+                self.assertEqual({(file_name, extra)}, qtgui_rows(face) - QTGUI_ROWS)
+
+    def test_neg_shell_qtgui_row_is_one_file_and_one_name(self):    # CHATFILEWIRE1FIX
+        self.assertTrue(_import_ok("shell.py", "PySide6.QtGui", {"QDesktopServices"}))
+        for names in ({"QDesktopServices", "QPixmap"}, {"QClipboard"}, {"*"}, {"PySide6.QtGui"}):
+            self.assertFalse(_import_ok("shell.py", "PySide6.QtGui", names), names)
+        source = (FACE / "shell.py").read_text(encoding="utf-8")
+        opener = "from PySide6.QtGui import QDesktopServices"
+        # each extra import, put into a scratch folder, is one row the exact set does not have
+        for file_name, line, extra in (("shell.py", "from PySide6.QtGui import QPixmap", "QPixmap"),
+                                       ("shell.py", "from PySide6.QtGui import QDesktopServices, QClipboard", "QClipboard"),
+                                       ("shell.py", "from PySide6.QtGui import *", "*"),
+                                       ("shell.py", "import PySide6.QtGui", "PySide6.QtGui"),
+                                       ("shell.py", "from PySide6 import QtGui", "QtGui"),
+                                       *((name, opener, "QDesktopServices") for name in (
+                                           "view.py", "tray.py", "capture.py", "tg_render.py", "shell2.py", "sub/shell.py"))):
+            with self.subTest(file=file_name, line=line), tempfile.TemporaryDirectory() as tmp:
+                face = Path(tmp)
+                (face / "shell.py").write_text(source, encoding="utf-8")
+                self.assertEqual({("shell.py", "QDesktopServices")}, qtgui_rows(face))
                 self.assertEqual(set(), qtgui_rows(face) - QTGUI_ROWS)
                 target = face / file_name
                 target.parent.mkdir(exist_ok=True)

@@ -8,6 +8,7 @@ is present, or absent with the reason the table gives, never silently empty.
 from __future__ import annotations
 
 import itertools
+import os
 import threading
 import unittest
 from unittest import mock
@@ -32,6 +33,8 @@ JOB = "0123456789abcdef0123456789abcdef"
 AUDIO = {"remote": "a" * 32, "local": "b" * 32}  # the fake transcriber's upload id is the audio body itself
 SPEECH = {"remote": (0, b"RIFF-remote"), "local": (1, b"RIFF-local")}  # outbox index and bytes per side
 FILE = {"remote": "uzak.txt", "local": "yerel.txt"}
+OUTPUT = ("d.md", b"# not")  # CHATFILEWIRE1: a BOOKS file the reply wrote, in the host's own output folder
+OUTPUT_JOB = {"remote": "c" * 32, "local": "d" * 32}
 SLICE = "S1"  # the board's queue row: a conveyor control the view accepts
 
 Row = namedtuple("Row", "name reached present absent act probe")
@@ -129,6 +132,11 @@ def act_csv(run, side):
     until(lambda: sum(r.text == CSV_ANSWER for r in run.local_view().rows) >= want)
 
 
+def act_output(run, side):
+    row = next(r.entry_id for r in run.local_view().rows if r.text == CSV_ANSWER)
+    _command(run, side, Command("output_get", entry_id=row, index=tuple(BOOKS).index(OUTPUT[0]), job=OUTPUT_JOB[side]))
+
+
 def act_local(run, side):
     _command(run, side, Command("send_text", text="saat kaç"))
     want = {"remote": 1, "local": 2}[side]
@@ -175,6 +183,12 @@ def probe_outbox(run, side, _view):
     if side == "remote":
         return run.ask(req("GET", f"/blob/out/speech/{JOB}/{index}", key=run.key)) == (200, data)
     return run.svc.fetch("speech", JOB, index) == (200, data)
+
+
+def probe_output(run, side, _view):
+    if side == "remote":
+        return run.ask(req("GET", f"/blob/out/output/{OUTPUT_JOB[side]}/0", key=run.key)) == (200, OUTPUT[1])
+    return run.service.fetch("output", OUTPUT_JOB[side], 0) == (200, OUTPUT[1])
 
 
 def probe_dictation(_run, side, view):
@@ -284,6 +298,8 @@ ROWS = (
         "the one open plan card is a row of the view", None, act_start, probe_start),
     Row("card_line", "parts['starts'] -> the service's own log line before the card (AC2WIRE2)",
         "each open card has one card-line row of its own above it", None, None, probe_card_line),
+    Row("output_file", "parts['output_folder'] + brain.outputs_for -> output_get -> the asking device's outbox (CHATFILEWIRE1)",
+        "a reply's written file comes back on the asking window's own door", None, act_output, probe_output),
     Row("phone_ready", "PHONESENDSVC1: not on main, nothing sets phone_ready",
         "phone_ready is True", "not wired", None, probe_phone_ready),
     Row("alert", "parts['attention_mode'] -> _Attention -> AttnService (E3SERVICE1); shown live in test_e3_service",
@@ -331,6 +347,10 @@ class ParityCase(unittest.TestCase):
         starts = start_parts(intake, WorkLaunch())
         parts.update(cards=starts["cards"], starts=starts["starts"], **more)  # the runner stays the host's own
         root = make_root(self)
+        out = root / "cikti"
+        out.mkdir(exist_ok=True)
+        (out / OUTPUT[0]).write_bytes(OUTPUT[1])
+        parts.setdefault("output_folder", os.path.realpath(out))
         seed(root / "talk" / "inbox", inbox)  # deferred proposals: read by the host's own pane feed
         host = service_host.build(root, service_config.ServiceConfig(port=47123), parts)
         self.assertIsNone(host.start(say=lines.append))
@@ -383,7 +403,7 @@ class HostParityTests(ParityCase):
         self.assertEqual({"pane_feed", "proposals", "speaker", "jobs", "outbox", "dictation", "conv_receipts",
                           "workbook_state",
                           "attachments", "csv_table", "local_answer", "day_answer", "job_detail", "work_starts",
-                          "card_line", "phone_ready", "topics", "alert"}, set(names))
+                          "card_line", "phone_ready", "topics", "alert", "output_file"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)
@@ -403,6 +423,11 @@ class HostParityTests(ParityCase):
         run = self.start(inbox=INBOX[7:])  # decisions, a question, a .part and junk only: the view carries none
         self.assertEqual(["proposals remote: want present, saw absent", "proposals local: want present, saw absent"],
                          parity(run))
+
+    def test_negative_a_host_without_an_output_folder_turns_the_file_row_red_by_name(self):
+        lines = parity(self.start(output_folder=None))
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(all(line.startswith("output_file ") for line in lines), lines)
 
     def test_negative_a_probe_that_raises_is_a_named_failure_not_a_pass(self):
         run = self.start()

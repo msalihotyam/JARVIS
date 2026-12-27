@@ -13,7 +13,8 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile
+from PySide6.QtCore import QLockFile, QStandardPaths, QUrl
+from PySide6.QtGui import QDesktopServices      # CHATFILEWIRE1: "Aç" hands one checked file to Windows
 from PySide6.QtWidgets import QApplication   # WINTRAY2: the tray menu needs a widgets app
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
@@ -256,7 +257,8 @@ def look_for_dora():
     return dora_shot.look()
 
 
-def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start=None, wall=None, first=None):
+def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start=None, wall=None, first=None,
+          outputs=None):
     """Load FaceWindow with ONE FaceView as the "face" context object; return (window, face)."""
     live = work_areas is None or scale is None
     if live:
@@ -273,6 +275,8 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     face.setExporter(export_file)                       # FACEEXPORT1: refused unless local or loopback
     face.setPictureEncoder(shot_attach._encode)         # BLOCKPNG1: the screenshot's own in-memory encoder
     face.setFileAttacher(attach_file)                   # FILEATT1: off unless local or loopback with an uploader
+    if outputs is not None and not sample:
+        outputs.attach(face, engine)                    # CHATFILEWIRE1: before load, the chips ask for pictures at once
     engine.load(QML)
     roots = engine.rootObjects()
     if not roots:
@@ -380,7 +384,7 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     win.ringMoved.connect(ring_moved)
     face.linkRequested.connect(link)
     face.copyRequested.connect(copy)
-    win._face, win._store = face, store                 # keep Python owners alive with the window
+    win._face, win._store, win._outputs = face, store, outputs   # keep Python owners alive with the window
     win._replace = replace                              # FACECILA13: the screen-change path, drivable from tests
     return win, face
 
@@ -490,6 +494,180 @@ def _fits(name, data):
     if ending in _PICTURES:
         return data.startswith(_PICTURES[ending])
     return not data.startswith(tuple(_PICTURES.values()))
+
+
+PICTURE_WIDTH = 720   # CHATFILEWIRE1: the drawn width in pixels; the chat scales it down to its column
+
+
+class Outputs:
+    """CHATFILEWIRE1: the files JARVIS made, for this window: "Aç", "İndir" and the drawing of an .svg.
+
+    One step runs at a time, on a pool thread; the state below belongs to the UI thread. The service is asked by row id
+    and chip number, never by a name or a path. output_root is the folder JARVIS writes into (None: not on this
+    machine), receive the folder "İndir" fills. Both, and opener(path) -> bool, come from the caller; without a receive
+    folder, an opener or the file modules nothing is switched on."""
+
+    def __init__(self, output_root, receive, opener, root=ROOT, home=None, render=None):
+        self._output_root, self._receive, self._opener = output_root, receive, opener
+        self._root, self._home, self._render = root, home, render
+        self._face = self._pictures = self._files = self._open = self._paint = None
+        self._busy = False
+        self._click = None          # the one click in flight or next in line; another is dropped
+        self._waiting = []          # pictures; face hands over at most svg_paint.MAX_PICTURES
+
+    def attach(self, face, engine):
+        """True when the buttons are on. Called once, on the UI thread, before the QML loads."""
+        if type(self._receive) is not str or not callable(self._opener):
+            return False
+        try:                        # lazy: the client-only face pack ships without these
+            import jarvis.output_file as output_file
+            import jarvis.open_output as open_output
+            import jarvis.face.svg_paint as svg_paint
+            import jarvis.face.tg_render as tg_render
+        except ImportError:
+            return False
+        self._files, self._open, self._paint = output_file, open_output, svg_paint
+        if self._render is None:
+            self._render = tg_render.render_svg
+        self._face, self._pictures = face, svg_paint.Pictures()
+        engine.addImageProvider(svg_paint.PROVIDER, self._pictures)
+        face.outputOpenRequested.connect(lambda entry_id, index: self._clicked("open", entry_id, index))
+        face.outputSaveRequested.connect(lambda entry_id, index: self._clicked("keep", entry_id, index))
+        face.outputPictureRequested.connect(self._picture_asked)
+        face.setOutputReady(True)
+        return True
+
+    def _clicked(self, kind, entry_id, index):
+        if self._click is not None:
+            return
+        self._click = (kind, entry_id, index)
+        self._next()
+
+    def _picture_asked(self, entry_id, index):
+        self._waiting.append(("picture", entry_id, index))
+        self._next()
+
+    def _next(self):
+        """Start the next step: the click first, then the pictures in the order they were asked for."""
+        while not self._busy and (self._click is not None or self._waiting):
+            step = self._click or self._waiting.pop(0)
+            kind, entry_id, index = step
+            chip = self._face._output_chip(entry_id, index)
+            if isinstance(chip, view.port.Refusal):     # the row left the window while the step waited
+                self._report(step, None)
+                continue
+            name, service, here = str(chip["name"]), self._face._service, self._face._export_local()
+            self._busy = True
+            try:
+                self._face.runAside(lambda: self._work(kind, entry_id, index, name, service, here),
+                                    lambda answer: self._done(step, answer))
+            except Exception:
+                self._busy = False
+                self._report(step, None)
+
+    def _done(self, step, answer):
+        self._busy = False
+        try:
+            self._report(step, answer)
+        finally:
+            self._next()
+
+    def _report(self, step, answer):
+        """answer is (code, picture id or None); None when the step broke."""
+        code, picture = answer or ("failed", None)
+        kind, entry_id, index = step
+        if kind == "picture":
+            self._face.outputPictureResult(entry_id, index, picture, code)
+            return
+        self._click = None
+        self._face.outputResult(entry_id, index, code)
+
+    def _work(self, kind, entry_id, index, name, service, here):
+        """On a pool thread. Nothing here tells the service that a file is opened: that stays on this machine."""
+        if kind == "open" and here:
+            if type(self._output_root) is not str:
+                return "failed", None
+            return self._show(self._output_root, name), None
+        # 32 hex that differ per step; not a secret: the outbox shows a job to the device that asked only
+        job = f"{time.time_ns():016x}{time.perf_counter_ns():016x}"
+        data = self._fetch(service, entry_id, index, job)
+        if type(data) is str:
+            return data, None
+        if kind == "picture":
+            return self._draw(job, data)
+        kept = self._keep(name, data)
+        if kept is None:
+            return "failed", None
+        return ("saved" if kind == "keep" else self._show(*kept)), None
+
+    @staticmethod
+    def _fetch(service, entry_id, index, job):
+        """The file's bytes, or a code. RemoteService raises when the link is gone."""
+        try:
+            asked = service.send({"name": "output_get", "entry_id": entry_id, "index": index, "job": job})
+            if not isinstance(asked, view.port.Command):
+                return _output_code(getattr(asked, "reason", None))
+            remote = getattr(service, "fetch_output", None)
+            if callable(remote):
+                data = remote(job)
+                return data if type(data) is bytes else _output_code(getattr(data, "reason", None))
+            status, data = service.fetch("output", job, 0)
+            return data if status == 200 and type(data) is bytes else "failed"
+        except net_client.ServiceUnavailable:
+            return "no_link"
+        except Exception:
+            return "failed"
+
+    def _show(self, folder, name):
+        """Open folder/name with this machine's own program."""
+        refused = self._open.open_output(folder, str(Path(folder) / name), self._opener)
+        if refused is None:
+            return "opened"
+        return "gone" if refused.reason == "missing" else "failed"
+
+    def _keep(self, name, data):
+        """(folder, name) of a new file in the receive folder, or None. Never overwrites; nothing is made before the
+        folder is known to be allowed, and a missing parent (no Downloads here) refuses."""
+        target = _pick(self._receive, self._root, self._home)
+        if type(target) is str:
+            return None
+        try:
+            target.mkdir(exist_ok=True)
+        except OSError:
+            return None
+        folder = str(target.resolve())
+        path = self._files.save(folder, name, data)
+        if type(path) is not str:
+            return None
+        kept = Path(path).name
+        # the returned name counts only once read() takes it back: save() can give a number that read() refuses
+        return (folder, kept) if self._files.read(folder, kept) == data else None
+
+    def _draw(self, job, data):
+        png = self._render(data, PICTURE_WIDTH)         # a closed list, drawn in a child process
+        refused = self._pictures.add(job, self._paint.picture(png))   # a Refused picture is refused there too
+        return ("failed", None) if refused is not None else ("shown", job)
+
+
+def _output_code(reason):
+    """The view's code for a refusal of the service, the outbox or the link."""
+    if reason in ("unreachable", "unpaired"):
+        return "no_link"
+    if reason in ("too_large", "too_big"):
+        return "too_large"
+    return "gone" if reason == "gone" else "failed"
+
+
+def user_outputs(root=ROOT):
+    """Outputs of the signed-in user: <Downloads>\\JARVIS and Windows' own opener. Creates nothing."""
+    downloads = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+    try:
+        import jarvis.job_sources as job_sources        # lazy, like the modules in Outputs.attach
+        made = job_sources.out_root(root, root)
+    except ImportError:
+        made = None
+    return Outputs(None if made is None else str(made), str(Path(downloads) / "JARVIS") if downloads else None,
+                   lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path)), root)
 
 
 def export_file(path, data, root=ROOT, home=None):
@@ -885,7 +1063,7 @@ def main(argv=None) -> int:
             print("--first-log: the file already exists or cannot be created, nothing is recorded", file=sys.stderr)
     win, _face = build(engine, choice.service, time.monotonic,
                        FileStore(ROOT / "talk" / "state" / "ring.json"), sample=choice.mode == "sample", wall=time.time,
-                       first=first)
+                       first=first, outputs=None if choice.mode == "sample" else user_outputs())
     win.setProperty("connectMode", choice.mode)
     win.setProperty("connectAddress", choice.address)
     if _face is not None:                               # build always returns a face; a stubbed build may not

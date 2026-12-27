@@ -1026,6 +1026,7 @@ def default_parts() -> dict:
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
             "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "cards": _card_pieces,
             "screen": dora_screen.screen, "tz": local_service.local_offset,
+            "output_folder": None,  # CHATFILEWIRE1: the file folder of an injected brain; None refuses output_get
             "catalog": None,  # BRAINPICK3A: the provider catalog's path; None refuses brain_choice "not_available"
             "out_root": job_sources.out_root}  # TGDOCWIRE1: (root, home) -> the folder JARVIS writes files to, or None
 
@@ -1195,8 +1196,9 @@ class Host:
             if p["brain"] is None:  # default: built through make_brain, off unless the settings say brain_live
                 brain, state = make_brain(root, self._config, self._attach, pick)
                 say("beyin: " + state)
+                out_root = job_sources.out_root(root, root) if state == "on" else None  # the folder build_port was given
             else:
-                brain = p["brain"]()
+                brain, out_root = p["brain"](), p["output_folder"]
             if brain is not None and jobs is not None:  # JOBSRC1: a refused engine leaves the brain unwrapped
                 brain = job_sources.BrainTurns(local_service.Refeed(brain), jobs)  # N5REFEED1FIX2: job keeps the question
             # RECOVERWIRE1R: once, before the core takes a command; a failure skips recovery, never the start
@@ -1246,7 +1248,7 @@ class Host:
                                                  requests=conv_request.Writer(talk / "state"), wall=p["wall"],
                                                  files=files, feed=feed, feed_clock=p["clock"], focus=topics,
                                                  **{"attachments": self._attach, "runs": self._work, "tz": p["tz"],
-                                                    "day_text": self.day_text,
+                                                    "day_text": self.day_text, "out_root": out_root,
                                                     "brain_choice": None if p["catalog"] is None else pick.save,
                                                     **phone,
                                                     **({} if self._starts is None else {"starts": self._starts}),

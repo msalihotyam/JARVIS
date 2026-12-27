@@ -289,6 +289,7 @@ PINNED_SITES = [  # (file, owner, kind, receiver); only talk_tg_in._advance touc
     ("jarvis/face/local_pair.py", "ensure", ".save", "store"),
     ("jarvis/face/service_host.py", "_make_service", ".save", "pick"),  # writes only talk/state/brain_choice.json
     ("jarvis/face/service_host.py", "save", ".save", "brain_choice"),  # writes only talk/state/brain_choice.json
+    ("jarvis/face/shell.py", "_keep", ".save", "self._files"),  # writes only <Downloads>/JARVIS, never the offset store
     ("jarvis/face/shell.py", "main", ".save", "QQuickWindow.grabWindow(win)"),
     ("jarvis/face/shell.py", "ring_moved", ".save", "store"),
     ("jarvis/face/shot_attach.py", "_encode", ".save", "image"),

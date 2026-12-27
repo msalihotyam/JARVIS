@@ -28,6 +28,7 @@ import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.face.proposals as face_proposals
 import jarvis.face.voice_cmd as voice_cmd
+import jarvis.output_file as output_file
 import jarvis.owned_process as owned_process
 import jarvis.router_tr as router_tr
 import jarvis.talk_topics_src as talk_topics_src
@@ -582,7 +583,7 @@ class LocalService:
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
                  files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None, day_text=None,
-                 starts=None, brain_choice=None, attention=None):
+                 starts=None, brain_choice=None, attention=None, out_root=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -608,6 +609,7 @@ class LocalService:
         self._day_text = day_text  # AC9ASK1: wall -> the host's screened day summary; None: the question stays chat
         self._brain_choice = brain_choice  # BRAINPICK3A: (family, effort) -> tuple saved, or a Refused; None: no catalog
         self._attention = attention  # E3SERVICE1: the host's alert ladder (shown(), seen(id)); None: no alert
+        self._out_root = out_root  # CHATFILEWIRE1: the folder of the brain's files; None refuses "not_available"
         self._no_local = set()  # E1LOCALWIRE1: typed ids that go to the brain whatever they say, until acked
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._ends = {}  # FACECILA4C: device -> absolute entry end index of its paged window; absent = newest
@@ -765,12 +767,13 @@ class LocalService:
 
     def fetch(self, kind, job_id, index):
         """SPEAKBLOB0 local origin, in-process: (status, bytes | b"") with the network route's codes."""
-        if self.outbox.acquire("local") is not True:
-            return face_outbox.STATUS["busy"], b""
+        got = self.outbox.acquire("local", kind)  # CHATFILEWIRE1: a file read never takes a speech slot
+        if got is not True:
+            return face_outbox.status(got), b""
         try:
             data = self.outbox.get("local", kind, job_id, index)
         finally:
-            self.outbox.release("local")
+            self.outbox.release("local", kind)
         return (200, data) if type(data) is bytes else (face_outbox.status(data), b"")
 
     def fetch_speech(self, device, job, index):
@@ -821,7 +824,7 @@ class LocalService:
         shown = self._view
         if type(command) is dict and command.get("name") in _ATTACH_COMMANDS:
             return self._attach_command(command, device)
-        if type(command) is dict and command.get("name") == "speak_request":  # F1: the requester's (maybe paged) rows
+        if type(command) is dict and command.get("name") in ("speak_request", "output_get"):  # F1: the requester's (maybe paged) rows
             who = LOCAL_DEVICE if device == "" or device is None else device
             if is_device(who):
                 mine = self.view(who)
@@ -842,6 +845,8 @@ class LocalService:
             if result.name == "speak_stop":
                 return self._speak_stop(result, device)
             return self._speak_request(result, device, shown)
+        if result.name == "output_get":
+            return self._output_get(result, LOCAL_DEVICE if device == "" or device is None else device, shown)
         if result.name == "send_text":
             return self._send_text(result, LOCAL_DEVICE if device == "" or device is None else device)
         if result.name in ("set_mode", "resize"):
@@ -874,6 +879,26 @@ class LocalService:
         if result.name == "alert_seen":
             return self._alert_seen(result)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
+
+    def _output_get(self, command, device, shown):
+        """CHATFILEWIRE1: the bytes of one file of a shown reply go to the asking device's own outbox, memory only.
+
+        The name comes from this service's own list, never from the command; a Refusal carries a code, no name."""
+        try:
+            if not is_device(device):
+                return self._refuse(Refusal("bad_device"))
+            row = next(r for r in shown.rows if r.entry_id == command.entry_id)  # validate found exactly one
+            names = self._brain.outputs_for(command.entry_id)
+            at = command.index - (len(row.chips) - len(names))  # the files stand after the row's own chips
+            if at < 0 or row.chips[command.index].name != names[at]:
+                return self._refuse(Refusal("unknown_output"))
+            data = output_file.read(self._out_root, names[at])  # no root is "not_available" there
+            if type(data) is not bytes:
+                return self._refuse(Refusal(data.code))
+            put = self.outbox.put(device, "output", command.job, 0, data)
+            return command if put is True else self._refuse(Refusal(put.reason))
+        except Exception:  # noqa: BLE001 - a broken brain list or outbox is a refusal, never a raise
+            return self._refuse(Refusal("not_available"))
 
     def _speak_request(self, command, device, shown):
         """SPEAKPORT1S: speak the shown JARVIS row for this device; the Speaker stops its old job itself."""
