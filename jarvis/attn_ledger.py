@@ -1,5 +1,6 @@
 """E3LEDGER1: the durable record of alerts, one JSON line per event: raised (new or in place of an older alert), route
-planned, step claimed, step released, seen.
+planned, step claimed, step released, step given up (its output is not configured), seen, over (its fact no longer
+holds; nobody saw it).
 
 Append-only: nothing here edits or removes a line that was written in full. Every write takes the lock file, rereads
 and replays the whole ledger with the new record on the end, and only then appends and fsyncs. So of two callers with
@@ -46,7 +47,9 @@ _FIELDS = {
     "planned": {"event", "mode", "key", "at", "steps"},
     "step": {"event", "mode", "key", "at", "step", "n"},
     "released": {"event", "mode", "key", "at", "step", "n", "claimed_at"},
+    "given_up": {"event", "mode", "key", "at", "step"},
     "seen": {"event", "mode", "key", "at"},
+    "over": {"event", "mode", "key", "at"},
 }
 
 
@@ -78,7 +81,7 @@ class Alert:
     tier: str
     raised_at: float
     replaces: str | None = None
-    state: str = "open"  # open, seen or replaced
+    state: str = "open"  # open, seen, over or replaced
     closed_at: float | None = None
     replaced_by: str | None = None
     steps: dict = field(default_factory=dict)  # (step, n) -> when it was claimed; a released step is not here
@@ -86,6 +89,7 @@ class Alert:
     chain: _Chain | None = None  # None: a chain of its own
     route: tuple = ()  # the steps planned for it, as the first pass wrote them down; () = none was written
     planned_at: float | None = None
+    given_up: dict = field(default_factory=dict)  # step -> when it was given up: its output is not configured
 
     def __post_init__(self):
         if self.chain is None:
@@ -180,9 +184,23 @@ def release_step(path, key, step, n, claimed_at, at, clock=None):
                    clock)
 
 
+def give_up_step(path, key, step, at, clock=None):
+    """True once it is on disk that this open alert never gets this step, else Refused ("already_given_up").
+
+    One line, no claim and no release, so it never counts as a step. A build older than this record refuses the ledger.
+    """
+    return _commit(path, {"event": "given_up", "key": key, "at": at, "step": step}, clock)
+
+
 def mark_seen(path, key, at):
     """True once it is on disk that he saw this open alert; no step can be claimed for it after that."""
     return _commit(path, {"event": "seen", "key": key, "at": at})
+
+
+def mark_over(path, key, at, clock=None):
+    """True once it is on disk that the fact of this open alert no longer holds. It is closed like a seen one, but he
+    did not see it: it never counts as seen and has no seen_after. A build older than this record refuses the ledger."""
+    return _commit(path, {"event": "over", "key": key, "at": at}, clock)
 
 
 @contextlib.contextmanager
@@ -215,7 +233,7 @@ def daily(alerts, start, end):
             raise _Stop("bad_time")
         if not _whole(alerts):
             raise _Stop("malformed")
-        out = {name: dict.fromkeys(TIERS, 0) for name in ("raised", "seen", "replaced")}
+        out = {name: dict.fromkeys(TIERS, 0) for name in ("raised", "seen", "over", "replaced")}
         out["steps"] = {tier: dict.fromkeys(STEPS, 0) for tier in TIERS}
         out["seen_after"] = {tier: [] for tier in TIERS}
         for alert in alerts.values():
@@ -316,6 +334,9 @@ def _sound(alert):
     if type(a.route) is not tuple or (a.route or a.planned_at is not None) and not (
             _route_ok(a.route) and _time_ok(a.planned_at)):
         return False
+    if type(a.given_up) is not dict or not (
+            all(map(_step_ok, a.given_up)) and all(map(_time_ok, a.given_up.values()))):
+        return False
     if a.replaces is None:
         if a.chain.first_at != a.raised_at:
             return False
@@ -323,7 +344,7 @@ def _sound(alert):
         return False
     if a.state == "open":
         return a.closed_at is None and a.replaced_by is None
-    if a.state == "seen":
+    if a.state in ("seen", "over"):
         return _time_ok(a.closed_at) and a.replaced_by is None
     return a.state == "replaced" and _time_ok(a.closed_at) and _key_ok(a.replaced_by) and a.replaced_by != a.key
 
@@ -412,15 +433,23 @@ def _apply(alerts, rec):
         alert.chain.note(at)
     elif event == "step":
         alert, step = _open_alert(alerts, key), (rec["step"], rec["n"])
+        if rec["step"] in alert.given_up:
+            raise _Stop("already_given_up")
         if step in alert.steps:
             raise _Stop("already_claimed")
         if (*step, at) in alert.released:
             raise _Stop("already_released")
         alert.steps[step] = at
         alert.chain.note(at)
-    else:
+    elif event == "given_up":
         alert = _open_alert(alerts, key)
-        alert.state, alert.closed_at, alert.chain.seen = "seen", at, True
+        if rec["step"] in alert.given_up:
+            raise _Stop("already_given_up")
+        alert.given_up[rec["step"]] = at
+        alert.chain.note(at)
+    else:  # seen or over: both end the chain
+        alert = _open_alert(alerts, key)
+        alert.state, alert.closed_at, alert.chain.seen = event, at, True
 
 
 def _path(path):

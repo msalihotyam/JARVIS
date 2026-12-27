@@ -1,0 +1,11 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_attn_run.TodayTest": 6.0,
+  "tests.test_day_summary.UnseenTests": 0.1,
+  "tests.test_e3_service.LiveTest": 8.0,
+  "tests.test_e3_service.PartTest": 1.0,
+  "tests.test_e3_service.ShadowTest": 10.0,
+  "tests.test_e3_service.TimerTest": 5.0
+ }
+}

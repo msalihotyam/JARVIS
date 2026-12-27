@@ -153,5 +153,29 @@ class LocalHelperTests(unittest.TestCase):
         self.assertEqual(summarize_at([], NOW.timestamp()), EMPTY)
 
 
+class UnseenTests(unittest.TestCase):
+    """E3SERVICE1: the alerts nobody has seen, under the day text."""
+
+    def test_neg_odd_input_changes_nothing(self):
+        for alerts in ((), [], None, "abc", {"a": 1}, 5, [None, 3, "", b"x"], iter(["a"])):
+            with self.subTest(repr(alerts)):
+                self.assertEqual(day_summary.with_unseen(EMPTY, alerts), EMPTY)
+        for text in (None, 5, REFUSED):
+            with self.subTest(repr(text)):
+                self.assertIs(day_summary.with_unseen(text, []), text)
+        self.assertIsNone(day_summary.with_unseen(None, ["a"]))
+
+    def test_neg_odd_rows_are_skipped_and_the_rest_is_listed(self):
+        self.assertEqual(day_summary.with_unseen(EMPTY, [None, "bir\nsatır", 3, "iki"]),
+                         f"{EMPTY}\n{day_summary.UNSEEN_HEAD}\n• bir satır\n• iki")
+
+    def test_neg_a_long_list_and_a_long_line_are_cut(self):
+        cap = day_summary.MAX_LINES
+        for count, more in ((cap, []), (cap + 3, ["… ve 3 uyarı daha"])):
+            with self.subTest(count):
+                lines = day_summary.with_unseen(EMPTY, ["x" * 500] * count).split("\n")
+                self.assertEqual(lines[2:], ["• " + "x" * day_summary.TITLE_MAX] * cap + more)
+
+
 if __name__ == "__main__":
     unittest.main()

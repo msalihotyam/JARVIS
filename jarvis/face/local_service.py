@@ -36,7 +36,7 @@ from jarvis.brain_port import FAILURES, BrainPort, Failure, Reply
 from jarvis.brain_standby import BrainStandby
 from jarvis.face.port import (CHIP_KINDS, CHIP_STATES, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE,
                               PHONE_STATES, SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel,
-                              common_view, device_view, is_device, is_workbook, present, validate)
+                              common_view, device_view, is_canonical_alert, is_device, is_workbook, present, validate)
 from jarvis.face.port import clean as _clean_text
 from jarvis.job_registry import TITLE_CAP, Job, build_view, make_job
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
@@ -571,7 +571,7 @@ class LocalService:
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
                  files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None, day_text=None,
-                 starts=None, brain_choice=None):
+                 starts=None, brain_choice=None, attention=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -596,6 +596,7 @@ class LocalService:
         self._tz = tz  # E1LOCALWIRE1: wall time -> local offset in minutes; None: no turn is answered locally
         self._day_text = day_text  # AC9ASK1: wall -> the host's screened day summary; None: the question stays chat
         self._brain_choice = brain_choice  # BRAINPICK3A: (family, effort) -> tuple saved, or a Refused; None: no catalog
+        self._attention = attention  # E3SERVICE1: the host's alert ladder (shown(), seen(id)); None: no alert
         self._no_local = set()  # E1LOCALWIRE1: typed ids that go to the brain whatever they say, until acked
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._ends = {}  # FACECILA4C: device -> absolute entry end index of its paged window; absent = newest
@@ -817,6 +818,11 @@ class LocalService:
         result = validate(command, shown)
         if type(result) is Refusal:
             return self._refuse(result)
+        if self._attention is not None:
+            try:
+                self._attention.command()
+            except Exception:  # noqa: BLE001 - only the ladder's "is he here" misses it
+                pass
         if result.name in ("speak_request", "speak_stop"):
             device = LOCAL_DEVICE if device == "" or device is None else device
             if not is_device(device):
@@ -853,6 +859,8 @@ class LocalService:
             return result
         if result.name == "brain_choice":
             return self._choose_brain(result)
+        if result.name == "alert_seen":
+            return self._alert_seen(result)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
 
     def _speak_request(self, command, device, shown):
@@ -1649,6 +1657,35 @@ class LocalService:
         self._count("refusals")
         return refusal
 
+    def _shown_alert(self):
+        """E3SERVICE1: the alert the ladder shows now, or None. Runs under _vlock, so shown() is a memory read only;
+        a broken ladder or an odd alert is no alert, never a view that cannot be built."""
+        if self._attention is None:
+            return None
+        try:
+            alert = self._attention.shown()
+            return dict(alert) if type(alert) is dict and is_canonical_alert(alert) else None
+        except Exception:  # noqa: BLE001 - the window goes on without the alert
+            return None
+
+    def _alert_seen(self, command):
+        """E3SERVICE1: "Gördüm" on the shown alert (validate has compared the id). The alert leaves the view only when
+        the ladder says exactly True, so a close that was not written keeps the ring."""
+        if self._attention is None:
+            return self._refuse(Refusal("not_available"))
+        try:
+            got = self._attention.seen(command.alert_id)
+            if got is not True:
+                return self._refuse(Refusal(got.reason))
+        except Exception:  # noqa: BLE001 - a raising ladder never reaches the window
+            return self._refuse(Refusal("save_failed"))
+        self._redraw()
+        return command
+
+    def redraw(self):
+        """E3SERVICE1: the ladder calls this when the alert it shows has changed."""
+        self._redraw()
+
     def _choose_brain(self, command):
         """BRAINPICK3A: save the brain pick for the next turn; the view does not change, the file is the only effect.
 
@@ -1808,11 +1845,12 @@ class LocalService:
         return vm
 
     def _present(self, entries):
-        ring = "thinking" if self._busy else "idle"
+        alert = self._shown_alert()
+        ring = "needs_you" if alert is not None else "thinking" if self._busy else "idle"
         waiting = min(QUEUE_DEPTH, self._waiting()) if self._busy else 0
         link = "unknown" if self._stop.is_set() else "ok"
         pane = self._pane or {}
-        return present(entries, {"ring": ring}, None, self._mode, self._window, link=link,
+        return present(entries, {"ring": ring}, None, self._mode, self._window, link=link, alert=alert,
                        board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"), proposals=pane.get("proposals"),
                        topic_switch=self._focus is not None, recap=False, jobs=self._job_pane(),
                        speech_available=self._speaker is not None, waiting=waiting,

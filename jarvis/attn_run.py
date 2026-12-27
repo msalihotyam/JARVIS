@@ -12,7 +12,11 @@ The first pass that tells an important alert writes its route down; the alert is
 finished when each step of that route is recorded or given up. It counts on the day
 of its first recorded step only, also when that claim was given back later; a route
 without a recorded step competes for the places of the day of each pass. A step
-that surely did not happen is given up after TRIES.
+that surely did not happen is given up after TRIES, and one whose output is not
+configured at once, so nothing is sent hours later when that output comes back.
+An open important alert is closed as over, which is not seen, when today's facts
+surely say that it no longer holds; a fact that is missing or unreadable closes
+nothing. If the ledger refuses the close, the alert gets no step in that pass.
 A step that was given up holds no place, and a text that is refused for Telegram
 takes none; one that was claimed before keeps its place, so it can still be sent
 when the refusal ends. An open alert that nothing but such steps is left for is
@@ -28,6 +32,10 @@ when attn_focus.read_focus answers another state than ``Result.focus``.
 """
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, cast
@@ -39,10 +47,14 @@ OLD_S = 86400  # an info event older than this is not raised: the first pass wou
 RETRY_S = attn_plan.TELEGRAM_EVERY_S  # a step that surely did not happen is tried again after this
 TRIES = 3  # a step that surely did not happen this often is given up
 _NOT_DORA = ("quota_warning", "quota_limit")  # about the subscription, never about a Dora job
+_RUN_KINDS = ("run_blocked", "run_decision")
+GROUPS_CAP = 1_000_000  # bytes of attention_groups.json; a larger file is not read and not written
 _ROUTE = ("ring", "toast", "telegram")  # what one important alert gets at the PC
-_TAKEN = ("already_raised", "already_claimed", "already_seen", "already_replaced", "already_planned")
+_TAKEN = ("already_raised", "already_claimed", "already_seen", "already_over", "already_replaced",
+          "already_planned", "already_given_up")
 _Pending = list[tuple[str, str, int, int]]  # (alert id, step, n, when it was claimed)
 _PENDING: dict[str, _Pending] = {}  # by ledger: claims to give back that the ledger refused to take back
+_GROUPS_CUT: dict[str, bool] = {}  # by file of groups that was cut to GROUPS_CAP: was that named
 
 REASONS = {
     "bad_time": "time must be integer epoch seconds",
@@ -120,6 +132,12 @@ class _Refuse(Exception):
         self.reason, self.detail = reason, detail
 
 
+def _record(write: Any, path: object, clock: attn_ledger.Clock, key: str, *rest: object, at: object = None) -> object:
+    """The one way a pass writes into the ledger: dated by the Clock of the pass.
+    A raise has the event's own time (at), and the Clock holds it in order."""
+    return write(path, key, *rest, clock.now if at is None else at, clock=clock)
+
+
 class _Claims:
     """The one claim store: of an event when ``step`` is empty, else of one step of an alert."""
 
@@ -132,9 +150,9 @@ class _Claims:
 
     def claim(self, key: str) -> bool:
         if self._step:
-            got = attn_ledger.claim_step(self._path, key, self._step, self._n, self._clock.now, self._clock)
+            got = _record(attn_ledger.claim_step, self._path, self._clock, key, self._step, self._n)
         else:
-            got = attn_ledger.raise_alert(self._path, key, self._tier, self._at, clock=self._clock)
+            got = _record(attn_ledger.raise_alert, self._path, self._clock, key, self._tier, at=self._at)
         if self._ok(got):
             self._at = self._clock.at
             return True
@@ -145,8 +163,7 @@ class _Claims:
     def release(self, key: str) -> bool:
         if not self._step:
             return False
-        if self._ok(attn_ledger.release_step(self._path, key, self._step, self._n, self._at, self._clock.now,
-                                             self._clock)):
+        if self._ok(_record(attn_ledger.release_step, self._path, self._clock, key, self._step, self._n, self._at)):
             return True
         if self._pending is not None and self.reason != "not_claimed":
             self._pending.append((key, self._step, self._n, self._at))
@@ -159,7 +176,7 @@ class _Claims:
 
 def tick(ledger_path: object, now: object, facts: object, focus_calls: object, outputs: object,
          dora: object, mode: object = "shadow") -> Result | Refusal:
-    """Raise what is new, then do every step that is due at ``now``.
+    """Raise what is new, then do every step that is due at ``now``; a callable is asked for it under the lock.
 
     ``dora(alert_id)`` answers False only when the alert is surely not about
     Dora; anything else counts as Dora. A mode that is not in MODES is shadow.
@@ -175,8 +192,6 @@ def tick(ledger_path: object, now: object, facts: object, focus_calls: object, o
 
 def _tick(path: object, now: object, facts: object, focus_calls: object, outputs: object,
           dora: object, mode: str) -> Result:
-    if type(now) is not int or not 0 < now <= attn_plan.MAX_TIME:
-        raise _Refuse("bad_time")
     if type(facts) is not Facts:
         raise _Refuse("bad_facts")
     if type(outputs) is not Outputs:
@@ -184,6 +199,9 @@ def _tick(path: object, now: object, facts: object, focus_calls: object, outputs
     with attn_ledger.pass_lock(path) as held:
         if isinstance(held, attn_ledger.Refused):
             raise _Refuse("busy") if held.reason == "busy" else _Refuse("ledger", held.reason)
+        now = cast(Any, now)() if callable(now) else now
+        if type(now) is not int or not 0 < now <= attn_plan.MAX_TIME:
+            raise _Refuse("bad_time")
         return _pass(path, now, facts, focus_calls, outputs, dora, mode, _PENDING.setdefault(held, []))
 
 
@@ -197,7 +215,8 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
     clock = attn_ledger.Clock(now, began)
     settled = _settle(path, clock, pending, problems, waits)
     known = _load(path)
-    raised = _raise(path, clock, _events(facts, now, known, problems), problems, waits)
+    over = _close(path, clock, facts, known, problems, waits)
+    raised = _raise(path, clock, _events(facts, now, known, problems, waits), problems, waits)
     alerts = _load(path)
     problems += [f"{step}:given_up" for key, step in settled if key in alerts and _given_up(alerts[key], step)]
     del pending[:len(settled)]  # only now: a pass that stopped before this line names them the next time
@@ -205,7 +224,8 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
     focus = seen_as.state
     if focus == attn_plan.UNKNOWN:
         problems.append(f"focus:{seen_as.reason}")
-    words, rows = _rows(alerts, clock, dora, outputs, problems)
+    words, rows = _rows({key: alert for key, alert in alerts.items() if key not in over}, clock, dora, outputs,
+                        problems)
     plan = attn_plan.plan(rows, focus, now, _told_today(alerts, now))
     if isinstance(plan, attn_plan.Refusal):
         raise _Refuse("plan", plan.reason)
@@ -223,7 +243,14 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
             if not routed[alert.key]:
                 continue
         if _given_up(alert, channel):
-            problems.append(f"{channel}:given_up")
+            if not (alert.steps and _absent(channel, outputs)):  # else it was named when it was given up
+                problems.append(f"{channel}:given_up")
+            continue
+        if _absent(channel, outputs):  # not configured: not tried later either
+            code = _give_up(path, clock, alert.key, channel)
+            problems.append(f"{channel}:{code or 'no_output'}")
+            if code:
+                waits.append(now + attn_plan.RECHECK_S)
             continue
         again = max((at for name, _, at in alert.released if name == channel), default=-RETRY_S) + RETRY_S
         if again > now:
@@ -247,6 +274,9 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
             problems.append(f"{channel}:given_up")
         elif state == "not_sent":
             waits.append(now + RETRY_S)
+    for file in [file for file, named in _GROUPS_CUT.items() if not named]:
+        _GROUPS_CUT[file] = True
+        problems.append("groups:too_large")
     return Result(mode, focus, raised, tuple(done), min(waits, default=None), tuple(dict.fromkeys(problems)))
 
 
@@ -262,7 +292,7 @@ def _settle(path: object, clock: attn_ledger.Clock, pending: _Pending, problems:
     """Give back the claims an earlier pass could not; the (alert id, step) of those that are settled."""
     settled: list[tuple[str, str]] = []
     for key, step, n, claimed_at in pending:
-        got = attn_ledger.release_step(path, key, step, n, claimed_at, clock.now, clock)
+        got = _record(attn_ledger.release_step, path, clock, key, step, n, claimed_at)
         reason = "" if got is True else str(getattr(got, "reason", "unknown"))
         if reason and reason != "not_claimed":  # about the file, so the others would be refused too
             problems.append(f"{step}:{reason}")
@@ -274,8 +304,8 @@ def _settle(path: object, clock: attn_ledger.Clock, pending: _Pending, problems:
 
 def _write_route(path: object, clock: attn_ledger.Clock, key: str, steps: tuple[attn_plan.Step, ...],
                  problems: list[str], waits: list[int]) -> bool:
-    got = attn_ledger.plan_route(path, key, tuple(step.channel for step in steps if step.alert_id == key),
-                                 clock.now, clock)
+    got = _record(attn_ledger.plan_route, path, clock, key,
+                  tuple(step.channel for step in steps if step.alert_id == key))
     if got is True:
         return True
     reason = str(getattr(got, "reason", "unknown"))
@@ -285,7 +315,61 @@ def _write_route(path: object, clock: attn_ledger.Clock, key: str, steps: tuple[
     return False
 
 
-def _events(facts: Facts, now: int, known: dict[str, Any], problems: list[str]) -> list[attn_events.Event]:
+def _close(path: object, clock: attn_ledger.Clock, facts: Facts, known: dict[str, Any], problems: list[str],
+           waits: list[int]) -> set[str]:
+    """Close each open important alert whose fact surely no longer holds. It stays in the ledger as over, not as seen.
+
+    The ids come back also when the ledger refused: such an alert is asked for again and gets no step meanwhile.
+    """
+    now = int(clock.now)
+    alerts = [key for key, alert in known.items() if alert.state == "open" and alert.tier == "B"]
+    over = _runs_over(facts, now, alerts) | _quota_over(facts, now, alerts)
+    for key in alerts:
+        if key not in over:
+            continue
+        got = _record(attn_ledger.mark_over, path, clock, key)
+        reason = "" if got is True else str(getattr(got, "reason", "unknown"))
+        if reason and reason not in _TAKEN:
+            problems.append(f"close:{reason}")
+            waits.append(now + attn_plan.RECHECK_S)
+    return over
+
+
+def _runs_over(facts: Facts, now: int, alerts: list[str]) -> set[str]:
+    """The alerts of runs that are in the facts, readable, and in another state now."""
+    alerts = [key for key in alerts if key.partition(":")[0] in _RUN_KINDS]
+    if not alerts:
+        return set()
+    waiting = facts.waiting
+    found = attn_events.run_events(facts.runs, now, cast(Any, () if waiting is None else waiting))
+    if isinstance(found, attn_events.Refusal):
+        return set()
+    doubtful = {row.index for row in found.refused}
+    readable = [(getattr(row, "run_id", None), index not in doubtful) for index, row in enumerate(cast(Any, facts.runs))]
+    holds = {event.id for event in found.events}
+    over = set()
+    for key in alerts:
+        kind, _, rest = key.partition(":")
+        rows = [good for run_id, good in readable if run_id == rest.rpartition(":")[0]]
+        if key in holds or not rows or not all(rows):
+            continue
+        if kind != "run_decision" or waiting is not None:  # else nobody knows if it still waits for acceptance
+            over.add(key)
+    return over
+
+
+def _quota_over(facts: Facts, now: int, alerts: list[str]) -> set[str]:
+    """The quota alerts whose window has ended, or that a fresh reading no longer gives."""
+    mine = [key for key in alerts if key.startswith("quota_limit:")]
+    ended = {key for key in mine if key.partition(":")[2].isdigit() and int(key.partition(":")[2]) <= now}
+    got = attn_events.quota_event(facts.usage_pct, facts.reset_at, facts.stale, now, raised=mine)
+    if isinstance(got, attn_events.Refusal):
+        return ended
+    return ended | {key for key in mine if got is None or got.id != key}
+
+
+def _events(facts: Facts, now: int, known: dict[str, Any], problems: list[str],
+            waits: list[int]) -> list[attn_events.Event]:
     """The events that are not in the ledger yet, important ones first."""
     waiting = facts.waiting
     if waiting is None:  # the other states of the runs still count
@@ -298,6 +382,8 @@ def _events(facts: Facts, now: int, known: dict[str, Any], problems: list[str]) 
             problems.append(f"{part}:{found.reason}")
         else:
             problems += [f"{part}:{row.reason}" for row in found.refused]
+            if any(row.reason == "time_ahead" for row in found.refused):  # stamped while the facts were read
+                waits.append(now + attn_plan.RECHECK_S)
             events += found.events
     quota = attn_events.quota_event(facts.usage_pct, facts.reset_at, facts.stale, now, raised=list(known))
     if isinstance(quota, attn_events.Refusal):
@@ -384,7 +470,23 @@ def _tries(alert: Any, channel: str) -> int:
 
 
 def _given_up(alert: Any, channel: str) -> bool:
-    return _tries(alert, channel) >= TRIES
+    return channel in alert.given_up or _tries(alert, channel) >= TRIES
+
+
+def _absent(channel: str, outputs: Outputs) -> bool:
+    """This output is not configured at all. A chat id or a redactor that is missing is a refusal that may end."""
+    return not callable({"ring": outputs.ring, "toast": outputs.toast, "summary": outputs.summary,
+                         "telegram": outputs.send}.get(channel))
+
+
+def _give_up(path: object, clock: attn_ledger.Clock, key: str, channel: str) -> str:
+    """Write in one line that this step is given up, so it stays so after a restart; "" = done, else the refusal."""
+    try:
+        got = _record(attn_ledger.give_up_step, path, clock, key, channel)
+    except Exception:
+        return "claim_failed"
+    reason = "" if got is True else str(getattr(got, "reason", "unknown"))
+    return "" if reason in _TAKEN else reason  # already closed or given up: nothing to ask again
 
 
 def _route(alert: Any) -> tuple[str, ...]:
@@ -402,7 +504,7 @@ def _route(alert: Any) -> tuple[str, ...]:
 
 
 def _tried(alert: Any) -> set[str]:
-    return {name for name, _ in alert.steps} | {name for name, _, _ in alert.released}
+    return {name for name, _ in alert.steps} | {name for name, _, _ in alert.released} | set(alert.given_up)
 
 
 def _told_at(alert: Any) -> list[float]:
@@ -474,3 +576,48 @@ def _do(step: attn_plan.Step, alert: attn_tg.Alert, store: _Claims, outputs: Out
         return "sent" if happened is True else "unknown", ""
     store.release(alert.id)
     return "not_sent", store.reason
+
+
+def load_groups(path: Any) -> dict[str, list[str]]:
+    """{told job: [the others of its line]}; a file that cannot be read is empty and a bad row is left out, never an error."""
+    try:
+        with open(path, "rb") as file:
+            raw = file.read(GROUPS_CAP + 1)
+        rows = json.loads(raw.decode("utf-8")) if len(raw) <= GROUPS_CAP else None
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return {lead: list(dict.fromkeys(others)) for lead, others in (rows.items() if type(rows) is dict else ())
+            if type(others) is list and all(type(key) is str for key in others)}
+
+
+def _fitting(groups: dict[str, list[str]]) -> dict[str, list[str]]:
+    """What load_groups takes of these groups: the newest that fit, in their order. The dump is plain ASCII."""
+    kept, size = {}, 0
+    for lead in reversed(groups):
+        need = len(json.dumps({lead: groups[lead]}))  # with the braces: as much as ", " needs between two groups
+        if size + need <= GROUPS_CAP:
+            kept[lead], size = groups[lead], size + need
+    return dict(reversed(kept.items()))
+
+
+def save_groups(path: Any, groups: dict[str, list[str]]) -> bool:
+    """Whole or not at all: a crash leaves the old file or the new one. False: not written, the next pass tries again.
+    What the reader would not take is left out, and the next pass names that once."""
+    temp = None
+    try:
+        fitting = _fitting(groups)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+        with os.fdopen(handle, "wb") as file:
+            file.write(json.dumps(fitting).encode("utf-8"))
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+        if len(fitting) < len(groups):
+            _GROUPS_CUT.setdefault(str(path), False)
+        return True
+    except (OSError, ValueError):
+        if temp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(temp)
+        return False

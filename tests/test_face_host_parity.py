@@ -247,6 +247,10 @@ def probe_phone_ready(_run, _side, view):
     return view.phone_ready is True
 
 
+def probe_alert(_run, _side, view):
+    return view.alert is not None
+
+
 ROWS = (
     Row("pane_feed", "local_service.default_feed(root, clock), polled by the host (HOSTFEED1)",
         "board lanes/queue, kalanlar rows and the Konular pane in the view", None, None, probe_pane_feed),
@@ -282,6 +286,8 @@ ROWS = (
         "each open card has one card-line row of its own above it", None, None, probe_card_line),
     Row("phone_ready", "PHONESENDSVC1: not on main, nothing sets phone_ready",
         "phone_ready is True", "not wired", None, probe_phone_ready),
+    Row("alert", "parts['attention_mode'] -> _Attention -> AttnService (E3SERVICE1); shown live in test_e3_service",
+        "view.alert is the open alert", "mode shadow shows nothing", None, probe_alert),
 )
 
 
@@ -377,7 +383,7 @@ class HostParityTests(ParityCase):
         self.assertEqual({"pane_feed", "proposals", "speaker", "jobs", "outbox", "dictation", "conv_receipts",
                           "workbook_state",
                           "attachments", "csv_table", "local_answer", "day_answer", "job_detail", "work_starts",
-                          "card_line", "phone_ready", "topics"}, set(names))
+                          "card_line", "phone_ready", "topics", "alert"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)

@@ -174,7 +174,9 @@ class AttnService:
         if now is None:
             return None, ["clock:bad_time"]
         facts, problems, quota_lost = self._facts()
-        got = attn_run.tick(self._path, now, facts, self._focus, self._outputs, self._dora, self._mode)
+        # asked again under the lock: he may see an alert while the facts are read. A closed loop asks no more (_wait)
+        got = attn_run.tick(self._path, lambda: now if self._closed else self._now(), facts, self._focus,
+                            self._outputs, self._dora, self._mode)
         if isinstance(got, attn_run.Refusal):
             return None, [*problems, f"tick:{got.detail or got.reason}"]
         # the pass itself calls a quota that is not there stale; its source was named already

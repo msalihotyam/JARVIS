@@ -13,7 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 from jarvis import attn_ledger
-from jarvis.attn_ledger import Clock, Refused, claim_step, daily, last_at, load, mark_seen, raise_alert, release_step
+from jarvis.attn_ledger import (Clock, Refused, claim_step, daily, give_up_step, last_at, load, mark_over, mark_seen,
+                                raise_alert, release_step)
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, deep_json, each
 
 T0 = 1_800_000_000
@@ -33,8 +34,8 @@ def rec(event="raised", **change):
     base = {"key": "job:1", "at": T0}
     if event == "raised":
         base.update(tier="A", replaces=None)
-    elif event != "seen":
-        base.update(step="ring", n=1)
+    elif event not in ("seen", "over"):
+        base.update(step="ring", **({} if event == "given_up" else {"n": 1}))
     if event == "released":
         base.update(claimed_at=T0)
     return {"event": event, **base, "mode": "shadow", **change}
@@ -91,13 +92,15 @@ class _Base(unittest.TestCase):
         self.no(raise_alert(self.path, "job:9", "A", T0), reason)
         self.no(claim_step(self.path, "job:1", "ring", 1, T0), reason)
         self.no(release(self.path, "job:1", "ring", 1, T0), reason)
+        self.no(give_up_step(self.path, "job:1", "ring", T0), reason)
         self.no(mark_seen(self.path, "job:1", T0), reason)
+        self.no(mark_over(self.path, "job:1", T0), reason)
         self.assertEqual(self.path.read_bytes() if self.path.is_file() else None, before)
 
 
 class InputTests(_Base):
     def test_neg_no_default_path(self):
-        for fn in (load, raise_alert, claim_step, release_step, mark_seen):
+        for fn in (load, raise_alert, claim_step, release_step, give_up_step, mark_seen, mark_over):
             first = next(iter(inspect.signature(fn).parameters.values()))
             self.assertEqual((first.name, first.default), ("path", inspect.Parameter.empty))
             with self.assertRaises(TypeError):
@@ -125,6 +128,8 @@ class InputTests(_Base):
                [], {}]
         each(self, bad, lambda k: self.no(raise_alert(self.path, k, "A", T0), "bad_key"))
         each(self, bad, lambda k: self.no(mark_seen(self.path, k, T0), "bad_key"))
+        each(self, bad, lambda k: self.no(mark_over(self.path, k, T0), "bad_key"))
+        each(self, bad, lambda k: self.no(give_up_step(self.path, k, "ring", T0), "bad_key"))
         each(self, [b for b in bad if b is not None],
              lambda k: self.no(raise_alert(self.path, "job:1", "A", T0, replaces=k), "bad_key"))
         self.assertEqual(list(self.root.iterdir()), [])
@@ -137,6 +142,7 @@ class InputTests(_Base):
         each(self, bad, lambda at: self.no(daily({}, T0, at), "bad_time"))
         self.no(daily({}, T0, T0), "bad_time")
         each(self, bad, lambda at: self.no(release_step(self.path, "job:1", "ring", 1, at, T0), "bad_time"))
+        each(self, bad, lambda at: self.no(give_up_step(self.path, "job:1", "ring", at), "bad_time"))
 
     def test_neg_bad_tier_step_and_number_are_refused(self):
         self.ok(raise_alert(self.path, "job:1", "A", T0))
@@ -147,6 +153,8 @@ class InputTests(_Base):
                  lambda s, fn=fn: self.no(fn(self.path, "job:1", s, 1, T0), "bad_step"))
             each(self, [*HOSTILE_NUMBERS, 0, -1, 1.0, 10000],
                  lambda n, fn=fn: self.no(fn(self.path, "job:1", "ring", n, T0), "bad_number"))
+        each(self, ["", "Ring", "sms", None, 1, {}, _Str("ring")],
+             lambda s: self.no(give_up_step(self.path, "job:1", s, T0), "bad_step"))
 
     def test_neg_daily_refuses_what_load_did_not_give(self):
         each(self, [None, [], Refused("x"), {"a": 1}, {"a": None}], lambda a: self.no(daily(a, 1, 2), "malformed"))
@@ -167,7 +175,9 @@ class InputTests(_Base):
             {"steps": {"ring": T0}}, {"steps": {("ring", 0): T0}}, {"steps": {("ring", True): T0}},
             {"steps": {("sms", 1): T0}}, {"steps": {("ring", 1, 1): T0}}, {"steps": {("ring", 1): float("nan")}},
             {"chain": None}, {"chain": attn_ledger._Chain(True, T0)}, {"chain": attn_ledger._Chain(T0, None)},
-            {"chain": attn_ledger._Chain(T0 - 5, T0)}, {"chain": attn_ledger._Chain(T0, T0, back=0)}]
+            {"chain": attn_ledger._Chain(T0 - 5, T0)}, {"chain": attn_ledger._Chain(T0, T0, back=0)},
+            {"given_up": None}, {"given_up": {"sms": T0}}, {"given_up": {("ring", 1): T0}}, {"given_up": {"ring": True}},
+            {"given_up": {"ring": None}}]
         for change in no_time:
             with self.subTest(change):
                 alerts = load(self.path)
@@ -197,7 +207,7 @@ class InputTests(_Base):
         self.ok(raise_alert(self.path, "job:1", "A", T0))
         self.ok(claim_step(self.path, "job:1", "voice", 1, T0))
         self.assertEqual({json.loads(x)["mode"] for x in self.path.read_text().splitlines()}, {"shadow"})
-        for fn in (load, raise_alert, claim_step, release_step, mark_seen, daily):
+        for fn in (load, raise_alert, claim_step, release_step, give_up_step, mark_seen, mark_over, daily):
             self.assertNotIn("mode", inspect.signature(fn).parameters)
 
 
@@ -841,9 +851,88 @@ class AlertTests(_Base):
         zero = {"ring": 0, "toast": 0, "telegram": 0, "voice": 0, "summary": 0}
         self.assertEqual(got, {
             "raised": {"A": 1, "B": 0, "C": 1, "D": 1}, "seen": {"A": 1, "B": 0, "C": 0, "D": 0},
+            "over": {"A": 0, "B": 0, "C": 0, "D": 0},
             "replaced": {"A": 0, "B": 0, "C": 1, "D": 0},
             "steps": {"A": {**zero, "ring": 1, "voice": 1}, "B": zero, "C": zero, "D": zero},
             "seen_after": {"A": [20], "B": [], "C": [], "D": []}})
+
+    def test_neg_an_alert_whose_fact_is_over_is_not_counted_as_seen(self):
+        for key in ("a", "b"):
+            self.ok(raise_alert(self.path, key, "B", T0))
+            self.ok(claim_step(self.path, key, "ring", 1, T0))
+        self.ok(mark_over(self.path, "a", T0 + 60))
+        self.ok(mark_seen(self.path, "b", T0 + 90))
+        alerts = load(self.path)
+        self.assertEqual([(alerts[k].state, alerts[k].seen_after, alerts[k].closed_at) for k in ("a", "b")],
+                         [("over", None, T0 + 60), ("seen", 90, T0 + 90)])
+        got = daily(alerts, T0, T0 + DAY)
+        self.assertEqual((got["seen"]["B"], got["over"]["B"], got["seen_after"]["B"]), (1, 1, [90]))
+        later = daily(alerts, T0 + DAY, T0 + 2 * DAY)
+        self.assertEqual(later["over"]["B"], 0)
+
+    def test_neg_an_alert_is_closed_once_as_seen_or_as_over(self):
+        for key, first, second in (("a", mark_over, mark_over), ("b", mark_over, mark_seen), ("c", mark_seen, mark_over)):
+            with self.subTest(first=first.__name__, second=second.__name__):
+                self.ok(raise_alert(self.path, key, "B", T0))
+                self.ok(first(self.path, key, T0 + 1))
+                before = self.path.read_bytes()
+                self.no(second(self.path, key, T0 + 2), "already_" + first.__name__.removeprefix("mark_"))
+                self.no(claim_step(self.path, key, "ring", 1, T0 + 2), "already_" + first.__name__.removeprefix("mark_"))
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_neg_over_lines_that_do_not_fit_are_refused(self):
+        good = lines(rec(), rec("over"))
+        self.path.write_bytes(good)
+        self.assertEqual(load(self.path)["job:1"].state, "over")
+        for name, raw in (("before raised", lines(rec("over"))), ("twice", lines(rec(), rec("over"), rec("over"))),
+                          ("with a step", lines(rec(), rec("over", step="ring"))),
+                          ("after seen", lines(rec(), rec("seen"), rec("over")))):
+            with self.subTest(name):
+                self.path.write_bytes(raw)
+                self.assertIsInstance(load(self.path), Refused)
+                self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_an_older_ledger_without_over_is_read_as_before(self):
+        self.path.write_bytes(lines(rec(), rec("step"), rec("seen", at=T0 + 5)))
+        got = daily(load(self.path), T0, T0 + DAY)
+        self.assertEqual((got["seen"]["A"], got["over"]["A"], got["seen_after"]["A"]), (1, 0, [5]))
+
+    def test_neg_a_step_that_is_given_up_is_one_line_and_no_step_of_the_day(self):
+        self.ok(raise_alert(self.path, "job:1", "B", T0))
+        before = self.path.read_bytes()
+        self.ok(give_up_step(self.path, "job:1", "telegram", T0 + 1))
+        self.assertEqual(self.path.read_bytes(), before + lines(rec("given_up", step="telegram", at=T0 + 1)))
+        got = self.alert()
+        self.assertEqual((got.state, got.given_up, got.steps, got.released), ("open", {"telegram": T0 + 1}, {}, set()))
+        self.assertEqual(set(daily(load(self.path), T0, T0 + DAY)["steps"]["B"].values()), {0})
+
+    def test_neg_a_step_is_given_up_once_and_never_claimed_again(self):
+        self.ok(raise_alert(self.path, "job:1", "B", T0))
+        self.no(give_up_step(self.path, "job:2", "telegram", T0), "unknown_key")
+        self.ok(claim_step(self.path, "job:1", "telegram", 1, T0))
+        self.ok(give_up_step(self.path, "job:1", "telegram", T0 + 1))
+        before = self.path.read_bytes()
+        self.no(give_up_step(self.path, "job:1", "telegram", T0 + 2), "already_given_up")
+        self.no(claim_step(self.path, "job:1", "telegram", 2, T0 + 2), "already_given_up")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.ok(release_step(self.path, "job:1", "telegram", 1, T0, T0 + 3))  # an earlier claim can still be given back
+        self.ok(claim_step(self.path, "job:1", "ring", 1, T0 + 3))
+        self.ok(mark_seen(self.path, "job:1", T0 + 4))
+        self.no(give_up_step(self.path, "job:1", "toast", T0 + 5), "already_seen")
+
+    def test_neg_given_up_lines_that_do_not_fit_are_refused(self):
+        self.path.write_bytes(lines(rec(), rec("given_up")))
+        self.assertEqual(self.alert().given_up, {"ring": T0})
+        for name, raw in (("before raised", lines(rec("given_up"))),
+                          ("twice", lines(rec(), rec("given_up"), rec("given_up"))),
+                          ("with a number", lines(rec(), rec("given_up", n=1))),
+                          ("no step", lines(rec(), rec("given_up", step=None))),
+                          ("step after it", lines(rec(), rec("given_up"), rec("step"))),
+                          ("after over", lines(rec(), rec("over"), rec("given_up")))):
+            with self.subTest(name):
+                self.path.write_bytes(raw)
+                self.assertIsInstance(load(self.path), Refused)
+                self.assertEqual(self.path.read_bytes(), raw)
 
     def test_three_days_of_real_use(self):
         """The silent trial as a file: 40 alerts a day and an urgent one that repeats every 5 minutes, unseen."""

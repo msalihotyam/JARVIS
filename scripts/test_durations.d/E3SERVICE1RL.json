@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_attn_service.LoopTest": 13.0,
+  "tests.test_attn_service.SeenTest": 3.0
+ }
+}

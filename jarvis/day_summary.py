@@ -129,3 +129,18 @@ def summarize_at(rows, wall, offset_minutes=180):
     """summarize() at wall-clock seconds; REFUSED on bad input."""
     now = _aware(wall)
     return REFUSED if now is None else summarize(rows, now, offset_minutes)
+
+
+UNSEEN_HEAD = "Görmediğin uyarılar:"
+
+
+def with_unseen(text, alerts):
+    """E3SERVICE1: the day text, then the alerts nobody has seen: one line each, at most MAX_LINES. Odd input adds nothing."""
+    if type(text) is not str or type(alerts) not in (list, tuple):
+        return text
+    rows = [_title(a) for a in alerts if type(a) is str and a]
+    if not rows:
+        return text
+    more = len(rows) - MAX_LINES
+    return "\n".join([text, UNSEEN_HEAD, *("• " + a for a in rows[:MAX_LINES]),
+                      *([f"… ve {more} uyarı daha"] if more > 0 else [])])

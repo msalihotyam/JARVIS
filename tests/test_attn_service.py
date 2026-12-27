@@ -226,7 +226,7 @@ class LoopTest(LoopWorld):
 
                 def clock(service=service, name=name, calls=calls):
                     calls.append(service._cond._is_owned())  # its own lock could be held by a caller of ours
-                    if len(calls) == 2:  # the first question of the long wait
+                    if len(calls) == 3:  # after the two of a pass: the first question of the long wait
                         getattr(service, name)()
                     return NOW
                 service._clock = clock
@@ -259,6 +259,27 @@ class LoopTest(LoopWorld):
                 with lock:
                     service.close()
                 self.assertNotIn(False, got)
+
+    def test_neg_close_under_the_lock_of_the_clock_while_the_facts_are_read(self):
+        lock, got, reading, closed = threading.Lock(), [], threading.Event(), threading.Event()
+
+        def clock():
+            got.append(lock.acquire(timeout=GUARD_S))
+            if got[-1]:
+                lock.release()
+            return NOW
+
+        class Told(Gate):
+            def notify_all(self):
+                super().notify_all()
+                closed.set()
+        self.answers["quota"] = lambda: reading.set() or closed.wait(GUARD_S) and (10, RESET, False)
+        service = self.begun(clock=clock, waiting=Told())
+        self.assertTrue(reading.wait(GUARD_S))
+        with lock:
+            service.close()
+        self.assertEqual((got, service.problems), ([True], ()))  # asked before the facts only, and the pass went on
+        self.assertIsNotNone(service.last)
 
     def test_it_wakes_at_the_given_time(self):
         self.urgent()
@@ -419,6 +440,25 @@ class SeenTest(LoopWorld):
         changed.assert_not_called()
         self.assertEqual(len(self.passes), 2)
         self.assertTrue(self.gate.asked.empty())
+
+    def test_a_late_acknowledgement_before_the_lock_keeps_seen_after(self):
+        """He sees one alert 20 s after the pass began, while the facts are read: no clock was set back."""
+        for key in (A, "money:x"):
+            self.urgent(key, NOW - 60)
+        service, got = self.service(), []
+
+        def jobs():
+            if not got:
+                self.now += 20
+                got.append(service.seen(A))
+            return []
+        self.answers["jobs"] = jobs
+        service.start()
+        self.assertEqual(self.asked(), GAP_S)
+        self.now += 40
+        self.assertIs(service.seen("money:x"), True)
+        self.assertEqual((got, service.problems), ([True], ()))
+        self.assertEqual({key: row.seen_after for key, row in self.ledger().items()}, {A: 80, "money:x": 120})
 
     def test_unseen_lists_what_was_not_seen(self):
         self.assertEqual(self.service().unseen(NOW), ())

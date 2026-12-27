@@ -2979,13 +2979,18 @@ class StaticTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 used[node.module] = used.get(node.module, set()) | {a.name for a in node.names}
         self.assertEqual(set(used), {"__future__", "argparse", "secrets", "signal", "sys", "threading", "time", "weakref",
-                                     "dataclasses", "pathlib", "jarvis", "jarvis.face"})
+                                     "dataclasses", "pathlib", "jarvis", "jarvis.face",
+                                     "datetime"})  # E3SERVICE1: the aware now of board.read
         self.assertEqual(used["jarvis"], {"app_version", "brain_choice", "brain_menu", "brain_runtime", "brain_standby", "card_flow", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources",
                                           "n6_sensors", "run_registry", "talk_card", "talk_card_source", "talk_card_store",
                                           "talk_attach_index", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine",
-                                          "voice_decode", "work_queue", "work_supervisor", "work_usage"})
+                                          "voice_decode", "work_queue", "work_supervisor", "work_usage",
+                                          # E3SERVICE1: the attention ladder and its facts
+                                          "attn_events", "attn_focus", "attn_ledger", "attn_plan", "attn_run", "attn_service",
+                                          "attn_tiers", "ui_input"})
         self.assertEqual(used["jarvis.face"], {"devices", "dictation", "file_blobs", "keystore", "local_pair",
-                                               "local_service", "net_server", "service_config"})
+                                               "local_service", "net_server", "service_config",
+                                               "board"})  # E3SERVICE1: the quota of the ladder
         each(self, ["subprocess", "os.system", "environ", "getenv", "token", "credential", "jarvis.face.port"],
              lambda word: self.assertNotIn(word, source))
         self.assertIsNotNone(local_service.LocalService)

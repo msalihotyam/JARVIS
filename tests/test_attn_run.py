@@ -1,4 +1,7 @@
 """E3RUN1: the attention engine with the real modules, a TEMP ledger and fake outputs. No clock, no network."""
+import ast
+import inspect
+import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -533,8 +536,8 @@ class PassTest(LiveWorld):
         """The ledger cannot take a claim of these steps now."""
         real = attn_ledger.claim_step
 
-        def claim(path, key, step, *rest):
-            return attn_ledger.Refused("locked") if step in steps else real(path, key, step, *rest)
+        def claim(path, key, step, *rest, **clock):
+            return attn_ledger.Refused("locked") if step in steps else real(path, key, step, *rest, **clock)
         return mock.patch.object(attn_ledger, "claim_step", side_effect=claim)
 
     def test_neg_an_alert_that_can_never_be_sent_gives_its_place_back(self):
@@ -657,6 +660,16 @@ class PassTest(LiveWorld):
         self.answer["summary"] = True
         self.assertEqual(self.took(self.tick(now + 300)), ["summary"])
         self.assertEqual(self.tick(now + 600).steps, ())
+
+    def test_neg_a_line_over_the_cap_that_is_given_up_does_not_bring_the_old_route_back(self):
+        self.written(count=1, chat_id=None)
+        now = self.midnight() + 60
+        with mock.patch.object(attn_run, "_told_today", return_value=4):
+            got = self.tick(now, "away", summary=None)
+        self.assertEqual((got.steps, got.problems[-1:]), ((), ("summary:no_output",)))
+        for later in (now + 60, now + DAY):  # as after a line that was told: no telegram a day late
+            self.assertEqual(self.tick(later, "away").steps, ())
+        self.assertEqual(self.calls.count("telegram"), 0)
 
     def test_neg_route_without_a_step_stays_as_it_was_written(self):
         self.written(count=1, chat_id=None)
@@ -946,7 +959,7 @@ class PassTest(LiveWorld):
                 self.answer["ring"] = lambda _: attn_ledger.mark_seen(self.path, "money:2", NOW + 6)
                 self.answer["telegram"] = Refused(400)
                 real, held = attn_ledger.release_step, attn_ledger.Refused("locked")
-                with mock.patch.object(attn_ledger, "release_step", side_effect=lambda *a: held if locked else real(*a)):
+                with mock.patch.object(attn_ledger, "release_step", side_effect=lambda *a, **k: held if locked else real(*a, **k)):
                     self.tick()
                 self.answer.update(ring=True, telegram=Ok({}))
                 self.assertEqual(self.took(self.tick(NOW + 60)), [])
@@ -1040,6 +1053,275 @@ class QuotaTest(LiveWorld):
                 self.assertEqual(attn_events.quota_event(97, RESET, False, NOW, raised=raised),
                                  attn_events.Refusal("bad_ids"))
         self.assertEqual(attn_events.run_events([], NOW, waiting="r1"), attn_events.Refusal("bad_ids"))
+
+
+class TodayTest(LiveWorld):
+    """E3SERVICE1, the points (a) to (c) of FUATTN1: absent outputs, facts that no longer hold, rows a second ahead."""
+
+    def run_alert(self, state=RunState.NEEDS_INPUT, waiting=()):
+        """The run r1 is told once, a minute before NOW. Returns the key of its alert."""
+        self.tick(NOW - 30, found=facts(runs=[work_run(state)], waiting=waiting))
+        key, = self.ledger()
+        self.assertEqual(self.ledger()[key].state, "open")
+        return key
+
+    def state_after(self, found, now=NOW):
+        got = self.tick(now, found=found)
+        self.assertFalse([p for p in got.problems if p.startswith("close:")])
+        return next(iter(self.ledger().values())).state
+
+    # (a) an output that is not configured
+
+    def test_neg_telegram_that_is_off_is_named_once_and_not_sent_hours_later(self):
+        self.urgent("run_blocked:r1:1", tier="B")
+        first = self.tick(place="away", send=None)
+        self.assertEqual(first.problems, ("telegram:no_output",))
+        second = self.tick(NOW + 60, place="away", send=None)
+        later = self.tick(NOW + 3 * 3600, place="away")
+        self.assertNotIn("telegram:no_output", second.problems + later.problems)
+        self.assertNotIn("telegram", self.calls)
+
+    def test_neg_telegram_that_is_off_does_not_wake_the_loop_each_minute(self):
+        self.urgent("run_blocked:r1:1", tier="B")
+        got = self.tick(place="away", send=None)
+        self.assertFalse(got.wake_at is not None and got.wake_at <= NOW + 60, got.wake_at)
+
+    def test_neg_missing_chat_id_is_not_an_absent_output(self):
+        self.urgent()
+        self.tick(send=self.outputs().send, chat_id=None)
+        self.assertFalse([n for name, n, _ in self.ledger()[A].released if name == "telegram" and n >= attn_run.TRIES])
+        self.assertEqual(self.ledger()[A].given_up, {})
+
+    def test_neg_a_pass_that_ends_around_a_give_up_leaves_nothing_or_all_of_it(self):
+        real, key = attn_ledger._commit, "run_blocked:r1:1"
+        for after in (False, True):
+            with self.subTest(after=after):
+                self.setUp()
+                self.urgent(key, tier="B")
+
+                def dies(path, record, *more, after=after):
+                    if record.get("step") != "telegram":
+                        return real(path, record, *more)
+                    if after:
+                        real(path, record, *more)
+                    raise SystemExit(3)
+                with mock.patch.object(attn_ledger, "_commit", dies), self.assertRaises(SystemExit):
+                    self.tick(place="away", send=None)
+                attn_run._PENDING.clear()  # the process is gone and its memory with it
+                self.assertEqual(self.telegram_lines(), ["given_up"] * after)
+                for later in (60, 120, 3600):
+                    self.tick(NOW + later, place="away", send=None)
+                self.tick(NOW + 7200, place="away")  # Telegram is set up now: what was given up stays so
+                self.assertEqual((self.telegram_lines(), self.calls.count("telegram")), (["given_up"], 0))
+                counts = attn_ledger.daily(self.ledger(), NOW - 1, NOW + 86400)
+                self.assertEqual((counts["steps"]["B"]["telegram"], counts["raised"]["B"]), (0, 1))
+
+    def telegram_lines(self):
+        """The events of the ledger that name the telegram step, in order."""
+        rows = map(json.loads, Path(self.path).read_text(encoding="utf-8").splitlines())
+        return [row["event"] for row in rows if row.get("step") == "telegram"]
+
+    def test_neg_a_give_up_that_is_not_recorded_is_named_and_asked_again(self):
+        self.urgent()
+        for name, value in (("give_up_step", attn_ledger.Refused("locked")), ("give_up_step", OSError("private")),
+                            ("give_up_step", None)):
+            how = {"side_effect": value} if isinstance(value, Exception) else {"return_value": value}
+            with self.subTest(name, value=repr(value)), mock.patch.object(attn_ledger, name, **how):
+                got = self.tick(ring=None, toast=None, send=None)
+                self.assertTrue([p for p in got.problems if p.startswith("telegram:") and p != "telegram:no_output"],
+                                got.problems)
+                self.assertNotIn("private", repr(got))
+                self.assertLessEqual(got.wake_at, NOW + attn_plan.RECHECK_S)
+
+    # (b) an alert whose fact no longer holds
+
+    def test_neg_a_decision_that_was_given_is_not_told_at_ten(self):
+        for state in (RunState.NEEDS_INPUT, RunState.BLOCKED_BUDGET):
+            with self.subTest(state):
+                self.setUp()
+                key = self.run_alert(state)
+                self.calls.clear()
+                self.assertEqual(self.state_after(facts(runs=[work_run(RunState.BUILDING, at=NOW - 5)])), "over")
+                self.assertEqual((self.calls, set(self.ledger())), ([], {key}))
+
+    def test_neg_a_run_closes_nothing_when_nobody_knows(self):
+        other = work_run(RunState.BUILDING, id="r2")
+        broken = work_run(RunState.BUILDING)
+        object.__setattr__(broken, "state", "x")
+        for name, found in (
+                ("still holds", facts(runs=[work_run(RunState.NEEDS_INPUT)])),
+                ("not in the facts", facts(runs=[other])),
+                ("no runs at all", facts()),
+                ("unreadable row", facts(runs=[broken])),
+                ("one of two rows unreadable", facts(runs=[work_run(RunState.BUILDING), broken])),
+                ("waiting unknown", facts(runs=[work_run(RunState.BUILDING)], waiting=None)),
+                ("runs refused", Facts([], "x", (), 10, RESET, False)),
+                ("waiting refused", facts(runs=[work_run(RunState.BUILDING)], waiting="x"))):
+            with self.subTest(name):
+                self.setUp()
+                self.run_alert()
+                self.assertEqual(self.state_after(found), "open")
+
+    def test_a_blocked_run_closes_also_when_waiting_is_unknown(self):
+        self.run_alert(RunState.BLOCKED_BUDGET)
+        self.assertEqual(self.state_after(facts(runs=[work_run(RunState.BUILDING)], waiting=None)), "over")
+
+    def test_a_quota_that_was_reset_is_closed(self):
+        for name, found, now, want in (
+                ("fresh and low", facts(usage=10), NOW + 60, "over"),
+                ("another window", facts(usage=97, reset=when(NOW + 9 * 3600)), NOW + 60, "over"),
+                ("reset passed, stale", facts(usage=97, stale=True), NOW + 3700, "over"),
+                ("reset passed, now told a little later", facts(usage=97, reset=when(NOW + 3630)), NOW + 3610, "over"),
+                ("still at the limit", facts(usage=97), NOW + 60, "open"),
+                ("stale before the reset", facts(usage=10, stale=True), NOW + 60, "open"),
+                ("unreadable number", facts(usage="x"), NOW + 60, "open")):
+            with self.subTest(name):
+                self.setUp()
+                self.tick(found=facts(usage=97))
+                key, = self.ledger()
+                self.tick(now, found=found)
+                self.assertEqual(self.ledger()[key].state, want)
+
+    def test_neg_only_open_b_alerts_are_closed(self):
+        key = f"quota_limit:{NOW - 60}"
+        for tier, want in (("A", "open"), ("C", "open"), ("B", "over")):
+            with self.subTest(tier):
+                self.setUp()
+                self.urgent(key, tier=tier, at=NOW - 600)
+                self.tick()
+                self.assertEqual(self.ledger()[key].state, want)
+
+    def test_neg_an_alert_that_is_seen_is_not_closed_again(self):
+        self.urgent(f"quota_limit:{NOW - 60}", tier="B", at=NOW - 600)
+        self.assertIs(attn_ledger.mark_seen(self.path, f"quota_limit:{NOW - 60}", NOW - 30), True)
+        with mock.patch.object(attn_ledger, "mark_over") as marked:
+            self.tick()
+        marked.assert_not_called()
+
+    def test_neg_an_alert_that_is_not_closed_is_named_and_asked_again(self):
+        self.urgent(f"quota_limit:{NOW - 60}", tier="B", at=NOW - 600)
+        for reason, named in (("locked", True), ("already_seen", False), ("already_over", False)):
+            with self.subTest(reason), mock.patch.object(attn_ledger, "mark_over",
+                                                         return_value=attn_ledger.Refused(reason)):
+                got = self.tick()
+                self.assertEqual(f"close:{reason}" in got.problems, named)
+                if named:
+                    self.assertLessEqual(got.wake_at, NOW + attn_plan.RECHECK_S)
+                self.assertEqual((got.steps, self.calls), ((), []))  # its fact is over: nothing is told in this pass
+        self.tick(NOW + 60)
+        self.assertEqual((self.ledger()[f"quota_limit:{NOW - 60}"].state, self.calls), ("over", []))
+
+    def test_neg_an_alert_whose_fact_is_over_does_not_count_as_seen(self):
+        self.tick(found=facts(usage=97))
+        self.tick(NOW + 3700, found=facts(usage=97, stale=True))
+        self.tick(NOW + 3760, found=facts(usage=97, stale=True))
+        day = attn_ledger.daily(attn_ledger.load(self.path), NOW - 86400, NOW + 86400)
+        self.assertEqual((day["seen"]["B"], day["over"]["B"], day["seen_after"]["B"]), (0, 1, []))
+
+    def test_neg_only_alerts_about_runs_are_closed_by_the_runs(self):
+        self.urgent("data_loss_risk:r1:1", tier="B", at=NOW - 60)
+        self.tick(found=facts(runs=[work_run(RunState.BUILDING)]))
+        self.assertEqual(self.ledger()["data_loss_risk:r1:1"].state, "open")
+
+    def test_neg_an_absent_output_of_an_urgent_alert_is_named_once_while_he_is_told_elsewhere(self):
+        self.urgent()
+        found = [self.tick(NOW + 300 * n, send=None).problems for n in range(4)]
+        self.assertEqual(found, [("telegram:no_output",), (), (), ()])
+
+    def test_neg_an_urgent_alert_that_nobody_can_be_told_of_stays_named(self):
+        self.urgent()
+        self.tick(ring=None, toast=None, send=None)
+        self.assertIn("telegram:given_up", self.tick(NOW + 300, ring=None, toast=None, send=None).problems)
+
+    # (c) a row stamped a second after the pass began
+
+    def test_neg_a_row_a_second_ahead_is_asked_for_again_and_told(self):
+        for name, found in (("job", facts([job(ended=MS + 1000)])),
+                            ("run", facts(runs=[work_run(RunState.NEEDS_INPUT, at=NOW + 1)]))):
+            with self.subTest(name):
+                self.setUp()
+                got = self.tick(found=found)
+                self.assertEqual((self.ledger(), got.wake_at), ({}, NOW + attn_plan.RECHECK_S))
+                self.tick(got.wake_at, found=found)
+                self.assertEqual(len(self.ledger()), 1)
+                self.assertIn("ring", self.calls)
+
+    # every record of a pass is dated by the one Clock of the pass
+
+    def test_neg_no_record_of_a_pass_is_written_without_its_clock(self):
+        tree = ast.parse(Path(attn_run.__file__).read_text(encoding="utf-8"))
+        named = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+                 and isinstance(node.value, ast.Name) and node.value.id == "attn_ledger"]
+        writers = {name for name, found in vars(attn_ledger).items() if inspect.isfunction(found)
+                   and not name.startswith("_") and "at" in inspect.signature(found).parameters}
+        used = {node.attr for node in named} & writers
+        self.assertEqual(used, {"raise_alert", "plan_route", "claim_step", "release_step", "give_up_step", "mark_over"})
+        self.assertFalse([node.attr for node in named if node.attr.startswith("_")])
+        self.assertFalse([node for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                          and (node.module or "").endswith("attn_ledger")])
+        helped = {id(node.args[0]) for node in ast.walk(tree)
+                  if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_record"}
+        for node in named:
+            if node.attr in writers:
+                with self.subTest(node.attr, line=node.lineno):
+                    self.assertIn(id(node), helped)
+                    self.assertIn("clock", inspect.signature(getattr(attn_ledger, node.attr)).parameters)
+
+    def test_neg_an_acknowledgement_during_the_pass_does_not_turn_the_ledger_back(self):
+        kinds = ("raised", "planned", "step", "released", "given_up", "over")
+        real, spare, over = attn_ledger._commit, "data_loss_risk:spare", f"quota_limit:{NOW - 60}"
+        for kind in kinds:
+            with self.subTest(kind):
+                self.setUp()
+                self.answer["ring"] = False
+                self.urgent(over, NOW - 600, "B")
+                self.urgent(at=NOW - 30)
+                self.urgent(spare, NOW - 30)
+                written, clocks = [], []
+
+                def commit(path, record, clock=None):
+                    if record["event"] == kind and kind not in written:
+                        written.append(kind)  # first: mark_seen comes through here too
+                        self.assertIs(attn_ledger.mark_seen(self.path, spare, NOW + 20), True)
+                    if record["event"] != "seen":
+                        written.append(record["event"])
+                        clocks.append(clock)
+                    return real(path, record, clock)
+                with mock.patch.object(attn_ledger, "_commit", commit):
+                    self.tick(found=facts(usage=97), send=None)
+                self.assertEqual(set(written), set(kinds))
+                self.assertEqual((len(set(map(id, clocks))), type(clocks[0])), (1, attn_ledger.Clock))
+                self.assertIs(attn_ledger.mark_seen(self.path, A, NOW + 300), True)
+                rows = self.ledger()
+                self.assertEqual({key for key, alert in rows.items() if alert.chain.back}, set())
+                self.assertEqual((rows[over].state, rows[A].seen_after, rows[spare].seen_after), ("over", 330, 50))
+
+    # what is written of the groups is what the reader takes
+
+    def cut(self, groups, cap):
+        path = Path(self.path).with_name("groups.json")
+        with mock.patch.object(attn_run, "GROUPS_CAP", cap):
+            self.assertIs(attn_run.save_groups(path, groups), True)
+            self.assertLessEqual(path.stat().st_size, cap)
+            return list(attn_run.load_groups(path).items())
+
+    def test_neg_groups_over_the_cap_keep_the_newest_and_are_named_once(self):
+        self.addCleanup(attn_run._GROUPS_CUT.clear)
+        attn_run._GROUPS_CUT.clear()
+        groups = {f"job_done:ş{n}:1": [f"job_done:ö{n}:1"] for n in range(4)}
+        rows, whole = list(groups.items()), len(json.dumps(groups))
+        self.assertEqual(self.cut(groups, whole), rows)
+        self.assertEqual(self.tick().problems, ())
+        with mock.patch.object(attn_run, "GROUPS_CAP", whole - 1), mock.patch.object(attn_run.os, "replace", side_effect=PermissionError):
+            self.assertFalse(attn_run.save_groups(Path(self.path).with_name("groups.json"), groups))
+        self.assertEqual(self.tick().problems, ())  # not written, so nothing was cut
+        self.assertEqual(self.cut(groups, whole - 1), rows[1:])
+        with attn_ledger.pass_lock(self.path):
+            self.assertEqual(self.tick().reason, "busy")  # a pass that did not run names nothing
+        self.assertEqual(self.tick().problems, ("groups:too_large",))
+        self.assertEqual(self.cut(groups, whole // 2), rows[2:])
+        self.assertEqual(self.tick().problems, ())
+        self.assertEqual(self.cut({**groups, "job_done:big:1": ["x" * whole]}, whole), rows)  # one that never fits
 
 
 if __name__ == "__main__":

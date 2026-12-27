@@ -23,11 +23,12 @@ import threading
 import time
 import weakref
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
-from jarvis import (app_version, brain_choice, brain_menu, brain_runtime, brain_standby, card_flow, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, talk_attach_index, talk_boundary,
-                    talk_card, talk_card_source, talk_card_store, talk_tg_in, talk_tg_out, talk_tg_wire, talk_topics, talk_tts, tts_engine, voice_decode, work_queue, work_supervisor, work_usage)
-from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
+from jarvis import (app_version, attn_events, attn_focus, attn_ledger, attn_plan, attn_run, attn_service, attn_tiers, brain_choice, brain_menu, brain_runtime, brain_standby, card_flow, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, talk_attach_index, talk_boundary,
+                    talk_card, talk_card_source, talk_card_store, talk_tg_in, talk_tg_out, talk_tg_wire, talk_topics, talk_tts, tts_engine, ui_input, voice_decode, work_queue, work_supervisor, work_usage)
+from jarvis.face import board, devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
 CODE = Path(__file__).resolve().parents[2]  # the checkout this code was loaded from
@@ -633,11 +634,232 @@ def _card_pieces(path):
     return None if _refused(store) else (store, talk_card, talk_card_source.check_tap)
 
 
+def _ordinary(call):
+    """E3SERVICE1: call, with an exit (SystemExit, CancelledError) turned into an ordinary error: the loop names it and
+    goes on; as it is, it would end the thread of the loop without a word."""
+    def asked(*args):
+        try:
+            return call(*args)
+        except Exception:
+            raise
+        except BaseException as why:  # noqa: BLE001
+            raise RuntimeError(type(why).__name__) from None
+    return asked
+
+
+def _ended_ms(key):
+    """The end of the job in its alert id (attn_events: "<kind>:<job id>:<milliseconds>"); 0 when there is none."""
+    last = key.rpartition(":")[2]
+    return int(last) if last.isascii() and last.isdigit() and len(last) < 20 else 0
+
+
+class _Attention:
+    """E3SERVICE1: the alert ladder of this service: attn_service.AttnService with the real facts and the paths under root.
+
+    close() waits for the running pass, so it is never called under a lock that the clock, a source or redraw takes.
+    In shadow, the only mode, nothing is shown, sent or listed: the ledger alone records what would have happened."""
+
+    def __init__(self, root, parts, jobs, tg, say=None):
+        base, tg, mode = Path(root).resolve(), tg or {}, parts["attention_mode"]
+        self._p, self._jobs, self._draw = parts, jobs, None
+        self._pano, self._ledger = base / "build" / "pano", base / "talk" / "state" / "attention.jsonl"
+        self.live = type(mode) is str and mode != "shadow" and mode in attn_run.MODES
+        self._lock, self._alerts = threading.Lock(), {}  # alert id -> the alert of the view
+        self._asked = self._applied = 0  # order of the reads of _alerts: an older one never replaces a newer one
+        self._titles, self._runs, self._say = {}, None, say  # event id -> title; (runs, waiting) of this pass
+        self._groups_at = base / "talk" / "state" / "attention_groups.json"
+        self._groups, self._before = attn_run.load_groups(self._groups_at), None  # told job -> the others of its line; see _job_rows
+        self._stored = dict(self._groups)
+        self._commanded = parts["clock"]()  # until the first command: the start of the service
+        self._focus = attn_focus.FocusCalls(*map(_ordinary, (*parts["attention_focus"], self._command_age)))
+        self._loop = attn_service.AttnService(
+            self._ledger, _ordinary(self._now),
+            attn_service.Sources(*map(_ordinary, (self._job_rows, self._run_rows, self._waiting, self._quota))), self._focus,
+            attn_run.Outputs(self._ring, self._toast, lambda _notice: True, tg.get("chat_id"), tg.get("redact"),
+                             getattr(tg.get("client"), "call", None)),
+            _ordinary(self._dora), mode=mode if self.live else "shadow")
+
+    def bind(self, redraw):
+        self._draw = redraw if callable(redraw) else None
+
+    def start(self):
+        self._reload()
+        return self._loop.start()
+
+    def changed(self):
+        """The host's timer: an alert that the ladder has closed leaves the view, then the loop looks again."""
+        self._reload()
+        self._loop.changed()
+
+    def close(self):
+        self._loop.close()
+
+    def command(self):
+        """A valid command came from a window: he is at one of the two PCs."""
+        self._commanded = self._p["clock"]()
+
+    def shown(self):
+        """The alert for the view, the most urgent and then the oldest first; memory only (called under the view lock)."""
+        with self._lock:
+            return min(self._alerts.values(), key=lambda alert: alert["tier"], default=None)
+
+    def seen(self, alert_id):
+        got = self._loop.seen(alert_id)
+        if got is True:
+            with self._lock:
+                self._asked = self._applied = self._asked + 1
+                self._alerts.pop(alert_id, None)
+        return got
+
+    def unseen_lines(self, wall):
+        """The words of the open alerts for the evening summary. In shadow none: nobody was shown one to see it."""
+        if not self.live:
+            return ()
+        rows = self._loop.unseen(int(wall))
+        return ("Uyarı listesi okunamadı.",) if _refused(rows) else tuple(self._text(row.alert_id) for row in rows)
+
+    def _now(self):
+        return int(self._p["wall"]())
+
+    def _command_age(self):
+        return int((self._p["clock"]() - self._commanded) * 1000)
+
+    def _text(self, key):
+        if key.startswith("job_"):
+            others = self._groups.get(key)
+            if others is None:
+                return "İş bitti."  # nobody knows any more how many were told with it
+            if others:
+                return f"{1 + len(others)} iş bitti."
+        return attn_tiers.alert_for(key.partition(":")[0], self._dora(key)).text
+
+    def _dora(self, key):
+        """False only for a job whose title the Dora screen passes; everything else counts as Dora."""
+        title = self._titles.get(key)
+        try:
+            return title is None or self._p["screen"](title) != (True, "")
+        except BaseException:  # noqa: BLE001 - a screen that ends or fails passes nothing
+            return True
+
+    def _show(self, key, tier, step):
+        if self._draw is None:
+            return False  # no view: it surely did not happen
+        with self._lock:
+            self._asked = self._applied = self._asked + 1
+            self._alerts[key] = {"id": key, "tier": tier, "text": self._text(key), "step": step}
+        self._draw()
+        return True
+
+    def _ring(self, notice):
+        return self._show(notice.alert_id, notice.tier, "ring")
+
+    def _toast(self, notice):
+        return self._show(notice.alert_id, notice.tier, "toast")
+
+    def _reload(self):
+        """The shown alerts as the ledger has them: open and rung. So a restart keeps the ring and a closed alert goes."""
+        with self._lock:
+            self._asked = mine = self._asked + 1
+        known = attn_ledger.load(self._ledger) if self.live else {}
+        if _refused(known):
+            return  # not readable now: what is shown stays
+        fresh = {}
+        for key, alert in known.items():
+            steps = {step for step, _ in alert.steps}
+            if alert.state == "open" and steps & {"ring", "toast"}:
+                fresh[key] = {"id": key, "tier": alert.tier, "text": self._text(key),
+                              "step": "toast" if "toast" in steps else "ring"}
+        with self._lock:
+            if mine < self._applied:
+                return  # something newer is shown already; the timer reads again
+            self._applied = mine
+            changed, self._alerts = fresh != self._alerts, fresh
+        if changed and self._draw is not None:
+            self._draw()
+
+    def _ask_runs(self):
+        """(runs, waiting ids) of this pass; waiting None: the source says that nobody knows; None: it failed or is odd."""
+        self._runs = None
+        try:
+            got = _ordinary(self._p["attention_runs"])()
+            if got is None:
+                self._runs, say, self._say = ((), None), self._say, None
+                if say is not None:
+                    say("uyarılar: iş koşularının bilgisi yok")  # once per start of the service
+                return
+            runs, waiting = got
+            if type(runs) in (list, tuple) and type(waiting) in (list, tuple, set, frozenset) \
+                    and all(type(run_id) is str for run_id in waiting):
+                self._runs = (tuple(runs), tuple(waiting))
+        except Exception:  # noqa: BLE001 - _run_rows names it
+            pass
+
+    def _job_rows(self):
+        """The jobs of this pass (asked first). Several finished jobs are told as one: only the newest is given, with their
+        number, and only when a ring may happen now; until then they wait here and stay in the day summary."""
+        self._ask_runs()
+        waits = None if self._runs is None else self._runs[1]
+        now = self._now()
+        known = attn_ledger.load(self._ledger)
+        if _refused(known):
+            return ()  # the pass itself names a broken ledger
+        rows, fresh, titles = [], [], {}
+        for job in () if self._jobs is None else self._jobs.jobs():
+            if getattr(job, "kind", None) == "work_run" and job.ended is not None and (waits is None or job.title in waits):
+                continue  # it waits for his decision (or nobody knows): only that sentence goes out
+            events = getattr(attn_events.job_events([job], now), "events", ())
+            for event in events:
+                if job.kind != "work_run":
+                    titles[event.id] = job.title
+            if events and events[0].id not in known and events[0].at > now - attn_run.OLD_S:
+                fresh.append((job.ended, events[0].id, job))
+            else:
+                rows.append(job)
+        self._titles = titles
+        if self._before is None:  # the first pass after a start: a told job without its group (older build, lost file)
+            alone = [(_ended_ms(key), key) for key in known if key.startswith("job_") and key not in self._groups]
+            self._before = {key for ended, key, _ in fresh if alone and (ended, key) < max(alone)}
+        covered = self._before.union(*(others for lead, others in self._groups.items() if lead in known))
+        fresh = sorted((item for item in fresh if item[1] not in covered), key=lambda item: item[:2])
+        groups = {lead: others for lead, others in self._groups.items() if lead in known
+                  and (known[lead].state == "open" or _ended_ms(lead) // 1000 > now - attn_run.OLD_S)}
+        if fresh and attn_plan.sound("A", "toast", attn_focus.read_focus(self._focus).state, now):  # he is here, not at night
+            _, lead, job = fresh[-1]
+            groups[lead] = [key for _, key, _ in fresh[:-1]]
+            rows.append(job)
+        self._groups = groups  # a new dict: other threads read it
+        if groups != self._stored:  # before the pass writes the told job down
+            if attn_run.save_groups(self._groups_at, groups):
+                self._stored = groups
+            elif any(self._stored.get(lead) != others for lead, others in groups.items()):
+                raise OSError("groups")  # told only when its group is on disk: after a restart a late older job would count as told
+        return tuple(rows)
+
+    def _run_rows(self):
+        if self._runs is None:
+            raise RuntimeError("runs")
+        return self._runs[0]
+
+    def _waiting(self):
+        if self._runs is None:
+            raise RuntimeError("runs")
+        return self._runs[1] or ()
+
+    def _quota(self):
+        got = board.read(self._pano / local_service.BOARD_NAME, datetime.fromtimestamp(self._now(), timezone.utc),
+                         pano_dir=self._pano)
+        return got.usage_pct, got.reset_at, got.stale
+
+
 def default_parts() -> dict:
     return {"lock": local_service.InstanceLock.take, "registry": devices.Registry, "store": keystore.default,
             "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
             "brain": None, "telegram": None, "secret_reader": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
+            # E3SERVICE1: only "shadow" is reachable. attention_runs: (WorkRun rows, waiting run ids), or None as long as no
+            # part of this process knows the runs: a finished work_run job is then not told, its row in the window shows it
+            "attention_mode": "shadow", "attention_runs": lambda: None,
+            "attention_focus": (ui_input.last_input_ms, attn_focus.read_locked, attn_focus.read_notification_state),
             "day_interval": DAY_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
             "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "cards": _card_pieces,
@@ -663,6 +885,7 @@ class Host:
         self._tts = self._closer = None  # F16: the Speaker's engine and the one thread that closes it
         self._boot = ""
         self._starts = None
+        self._attention = self._attn_closer = None  # E3SERVICE1: the alert ladder and the one thread that closes it
         self._work = None  # JOBPROC1: the work-run children (job_sources.WorkRuns)
         self._servers = {}
         self._wake, self._halt = _Wake(), threading.Event()
@@ -759,7 +982,18 @@ class Host:
         timer = threading.Thread(target=self._day_loop, name="face-day-tick", daemon=True)
         timer.start()  # kept only once it runs: _stop_all joins it, and an unstarted thread cannot be joined
         self._day_thread = timer
+        self._attn("start", say)
         return None
+
+    def _attn(self, name, say=None):
+        """E3SERVICE1: one call of the ladder; whatever goes wrong there never stops the service."""
+        try:
+            if self._attention is not None:
+                if getattr(self._attention, name)() is False and say is not None:
+                    say("uyarılar başlatılamadı")
+        except Exception:  # noqa: BLE001
+            if say is not None:
+                say("uyarılar başlatılamadı")
 
     def _make_service(self, root, say):
         p, talk = self._p, root / "talk"
@@ -838,6 +1072,11 @@ class Host:
             if feed is None:
                 say("pano: unavailable")
             self._port_brain = local_service._PortBrain(brain)  # BRAINOUTCHIP1: the phone copy asks it for names
+            try:
+                attention = self._attention = _Attention(root, p, jobs, self._tg, say)
+            except Exception:  # noqa: BLE001 - the service works without the ladder
+                attention = self._attention = None
+                say("uyarılar başlatılamadı")
             inner = self._service = p["service"](inbox, log, self._port_brain,
                                                  local_service._Clock(p["clock"], after),
                                                  view=self._wake, lock=self._lock, boot=self._boot, jobs=jobs,
@@ -848,7 +1087,10 @@ class Host:
                                                     "day_text": self.day_text,
                                                     "brain_choice": None if p["catalog"] is None else pick.save,
                                                     **phone,
-                                                    **({} if self._starts is None else {"starts": self._starts})})
+                                                    **({} if self._starts is None else {"starts": self._starts}),
+                                                    **({} if attention is None else {"attention": attention})})
+            if attention is not None:
+                attention.bind(getattr(inner, "redraw", None))
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
             self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word
         except BaseException:
@@ -970,6 +1212,7 @@ class Host:
         """DAYTICK2: the service's own timer. A living phone loop stays the only caller of _day_tick; without
         one (Telegram off, or its thread died) this one calls it. It waits first and ends with halt."""
         while not self._halt.wait(self._p["day_interval"]):
+            self._attn("changed")
             phone = self._thread
             if phone is None or not phone.is_alive():
                 self._day_tick()
@@ -1031,7 +1274,10 @@ class Host:
             passed = False
         if passed is not True:
             text = day_summary.REFUSED
-        return text
+        try:  # E3SERVICE1: after the screen: these are the fixed sentences of attn_tiers, no title is in them
+            return text if self._attention is None else day_summary.with_unseen(text, self._attention.unseen_lines(wall))
+        except Exception:  # noqa: BLE001 - the summary goes out without them
+            return text
 
     @staticmethod
     def _day_write(path, day):
@@ -1059,6 +1305,13 @@ class Host:
                 ok = self._quiet_stop(server, max(0.0, end - time.monotonic())) and ok
         self._halt.set()
         self._wake.event.set()
+        if self._attention is not None and self._attn_closer is None:  # E3SERVICE1: at once, it ends while the rest stops
+            try:
+                closer = threading.Thread(target=self._attn, args=("close",), name="attn-close", daemon=True)
+                closer.start()
+                self._attn_closer = closer  # kept only once started
+            except RuntimeError:
+                pass
         close = getattr((self._tg or {}).get("tg_inbox"), "close", None)
         if callable(close):  # before the core lets go of its lock: a late fetch then writes nothing
             try:
@@ -1095,6 +1348,12 @@ class Host:
             self._thread.join(max(0.0, end - time.monotonic()))
             if self._thread.is_alive():
                 return "still_running"  # the sender may be inside a send: the core keeps the lock until it exits
+        if self._attention is not None:  # E3SERVICE1: the pass may take its time; no lock but the start/stop one is held
+            if self._attn_closer is None:
+                return "still_running"  # no thread to close it with: the next stop tries again
+            self._attn_closer.join(max(0.0, end - time.monotonic()))
+            if self._attn_closer.is_alive():
+                return "still_running"
         if self._day_thread is not None:
             self._day_thread.join(max(0.0, end - time.monotonic()))
             if self._day_thread.is_alive():
@@ -1120,7 +1379,7 @@ class Host:
             if self._service is None and self._lock is not None:
                 self._lock.release()  # never handed to a service: release it here
             self._lock = self._service = self._thread = self._day_thread = self._tg = self._documents = None
-            self._speaker = self._outbox = self._tts = self._closer = None
+            self._speaker = self._outbox = self._tts = self._closer = self._attention = self._attn_closer = None
 
     def stop(self, timeout=5.0):
         """Servers, then the phone-copy loop and the day timer, then the core: "stopped" or "still_running"."""
@@ -1134,6 +1393,7 @@ class Host:
             if got == "stopped":
                 self._running, self._lock, self._service, self._thread, self._tg = False, None, None, None, None
                 self._day_thread = self._speaker = self._outbox = self._tts = self._closer = self._documents = None
+                self._attention = self._attn_closer = None
             return got
 
     def status(self):
