@@ -28,7 +28,12 @@ does not decide forbidden/card, it only keeps the run inside its limits:
   - each output stream is decoded on its own and as a whole: strict UTF-8, else
     the OEM code page of this computer (``dir``, ``net`` and ``ipconfig`` write
     in it) if no letter in the stream is valid UTF-8 beyond ASCII, else UTF-8
-    with replacement marks; ``decoded_as`` says which.
+    with replacement marks; ``decoded_as`` says which. ``marked`` keeps the UTF-8
+    reading with replacement marks of all the bytes where the text differs from
+    it. Nothing here hides a secret. Each reading can miss one the other shows (an
+    OEM letter glued to a key, a password word only the OEM page spells), so a
+    screen runs its redactor on the text and on ``marked``: a hit in ``marked``
+    means the text is not shown, a hit in the text means ``marked`` is not shown.
 """
 
 from __future__ import annotations
@@ -83,6 +88,9 @@ class Result:
     refused_reason: str | None
     #: How stdout and stderr were read: ``utf-8``, ``oem``, or ``replaced`` (UTF-8 with replacement marks).
     decoded_as: tuple[str, str] = ("utf-8", "utf-8")
+    #: For stdout and stderr: the UTF-8 reading with replacement marks of every byte kept, a dropped cut tail
+    #: included; "" when the text is that reading. Redact both before showing either (module docstring).
+    marked: tuple[str, str] = ("", "")
 
 
 class _Refused(Exception):
@@ -202,6 +210,12 @@ def _decode(data: bytes, cut: bool) -> tuple[str, str]:
         with contextlib.suppress(Exception):  # unreadable in the page, page unknown to Python, or no Windows API
             return data.decode(f"cp{_oem_code_page()}"), "oem"
     return data.decode("utf-8", "replace"), "replaced"
+
+
+def _marked(data: bytes, text: str) -> str:
+    """The UTF-8 reading with replacement marks of ``data``, or "" when ``text`` already is that reading."""
+    reading = data.decode("utf-8", "replace")
+    return "" if reading == text else reading
 
 
 class _OwnedChild:
@@ -345,13 +359,15 @@ def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_t
         if reader.is_alive():
             sink.cut = True
     # A timeout kill can also end the output inside a letter, but only of a stream that was still open.
-    stdout, out_way = _decode(bytes(out.data), out.cut or out.killed)
-    stderr, err_way = _decode(bytes(err.data), err.cut or err.killed)
+    out_data, err_data = bytes(out.data), bytes(err.data)  # one copy for both readings: a live reader may still add
+    stdout, out_way = _decode(out_data, out.cut or out.killed)
+    stderr, err_way = _decode(err_data, err.cut or err.killed)
     # A double-byte OEM page can take the first letter of the phrase into a broken byte: look in the UTF-8 reading too.
-    said = stderr + "\n" + bytes(err.data).decode("utf-8", "replace")
+    marked = _marked(out_data, stdout), _marked(err_data, stderr)
+    said = stderr + "\n" + marked[1]
     denied = not timed_out and exit_code != 0 and (exit_code in _ADMIN_EXITS or bool(_DENIED.search(said)))
     return Result(exit_code, stdout, stderr, out.cut or err.cut, timed_out,
-                  "needs_admin" if denied else None, (out_way, err_way))
+                  "needs_admin" if denied else None, (out_way, err_way), marked)
 
 
 def run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any = 120, max_timeout_s: Any = MAX_TIMEOUT_S,

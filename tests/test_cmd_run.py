@@ -727,28 +727,29 @@ class DecodeTest(Base):
 
     def test_neg_a_stream_that_ended_before_the_timeout_keeps_its_last_byte(self):
         late, ended, shown = subprocess.TimeoutExpired("x", 1), b"ok \xe3", b"ok \xe3".decode("cp437")
+        marked = ("ok \ufffd", "ok \ufffd")  # both streams, whichever way each was read
         self.assertEqual(self.run_open(ended, OpenPipe(ended), wait_error=late),
-                         cmd_run.Result(None, shown, "ok ", False, True, None, ("oem", "utf-8")))
+                         cmd_run.Result(None, shown, "ok ", False, True, None, ("oem", "utf-8"), marked))
         self.assertEqual(self.run_open(OpenPipe(ended), ended, wait_error=late),
-                         cmd_run.Result(None, "ok ", shown, False, True, None, ("utf-8", "oem")))
+                         cmd_run.Result(None, "ok ", shown, False, True, None, ("utf-8", "oem"), marked))
         self.assertEqual(self.run_open(ended, ended, wait_error=late),
-                         cmd_run.Result(None, shown, shown, False, True, None, ("oem", "oem")))
+                         cmd_run.Result(None, shown, shown, False, True, None, ("oem", "oem"), marked))
 
     def test_neg_a_reader_still_alive_cuts_only_its_own_stream(self):
-        data, shown = b"ok \xe3", b"ok \xe3".decode("cp437")
+        data, shown, marked = b"ok \xe3", b"ok \xe3".decode("cp437"), ("ok \ufffd", "ok \ufffd")
         ticks = iter([0.0, 10_000.0, 0.0])  # the stdout reader gets no time to join
         self.assertEqual(self.run_open(OpenPipe(data), data, kill_releases=False, clock=lambda: next(ticks)),
-                         cmd_run.Result(0, "ok ", shown, True, False, None, ("utf-8", "oem")))
+                         cmd_run.Result(0, "ok ", shown, True, False, None, ("utf-8", "oem"), marked))
         ticks = iter([0.0, 0.0, 10_000.0])
         self.assertEqual(self.run_open(data, OpenPipe(data), kill_releases=False, clock=lambda: next(ticks)),
-                         cmd_run.Result(0, shown, "ok ", True, False, None, ("oem", "utf-8")))
+                         cmd_run.Result(0, shown, "ok ", True, False, None, ("oem", "utf-8"), marked))
 
     def test_neg_a_pipe_that_breaks_cuts_only_its_own_stream(self):
-        data, shown = b"ok \xe3", b"ok \xe3".decode("cp437")
+        data, shown, marked = b"ok \xe3", b"ok \xe3".decode("cp437"), ("ok \ufffd", "ok \ufffd")
 
         for name, expected in (
-                ("stdout", cmd_run.Result(0, "ok ", shown, True, False, None, ("utf-8", "oem"))),
-                ("stderr", cmd_run.Result(0, shown, "ok ", True, False, None, ("oem", "utf-8")))):
+                ("stdout", cmd_run.Result(0, "ok ", shown, True, False, None, ("utf-8", "oem"), marked)),
+                ("stderr", cmd_run.Result(0, shown, "ok ", True, False, None, ("oem", "utf-8"), marked))):
             child = FakeChild(out=data, err=data)
             setattr(child, name, mock.Mock(read=mock.Mock(side_effect=[data, OSError("pipe")])))
             with self.subTest(broken=name), mock.patch.object(cmd_run, "_oem_code_page", return_value=437):
@@ -772,12 +773,13 @@ class DecodeTest(Base):
             for kept in range(1, len(raw)):
                 with self.subTest(letter=ascii(letter), kept=kept):
                     result = self.run_page(b"ab" + raw, page=437, out_cap=2 + kept)
-                    self.assertEqual(result, cmd_run.Result(0, "ab", "", True, False, None))
+                    self.assertEqual(result, cmd_run.Result(0, "ab", "", True, False, None, marked=("ab\ufffd", "")))
 
     def test_neg_a_letter_broken_by_the_timeout_does_not_switch_the_page(self):
         result = self.run_open(OpenPipe("ığ".encode()[:3]), OpenPipe("ş€".encode()[:4]),
                                wait_error=subprocess.TimeoutExpired("x", 1))
-        self.assertEqual(result, cmd_run.Result(None, "ı", "ş", False, True, None))
+        self.assertEqual(result, cmd_run.Result(None, "ı", "ş", False, True, None,
+                                                marked=("ı\ufffd", "ş\ufffd")))
 
     def test_neg_a_broken_tail_without_a_cut_is_not_dropped(self):
         result = self.run_page(b"ab\xc5", page=437)
@@ -793,10 +795,10 @@ class DecodeTest(Base):
         # stderr is over the cap, stdout is not: only stderr may drop its broken tail.
         result = self.run_page(b"a\xc5", b"ab\xc5\x9f", page=437, out_cap=3)
         self.assertEqual(result, cmd_run.Result(0, b"a\xc5".decode("cp437"), "ab", True, False, None,
-                                                ("oem", "utf-8")))
+                                                ("oem", "utf-8"), ("a\ufffd", "ab\ufffd")))
         result = self.run_page(b"ab\xc5\x9f", b"a\xc5", page=437, out_cap=3)
         self.assertEqual(result, cmd_run.Result(0, "ab", b"a\xc5".decode("cp437"), True, False, None,
-                                                ("utf-8", "oem")))
+                                                ("utf-8", "oem"), ("ab\ufffd", "a\ufffd")))
 
     def test_neg_nul_bytes_and_utf16_are_read_as_before(self):
         for data in (b"a\x00\x9f", "ş".encode("utf-16"), codecs.BOM_UTF16_LE + b"\x5f\x01",
@@ -811,7 +813,8 @@ class DecodeTest(Base):
         data = f"{self.TURKISH}\r\n".encode("cp857")
         self.assertIn("\ufffd", data.decode("utf-8", "replace"))
         result = self.run_page(data)
-        self.assertEqual(result, cmd_run.Result(0, f"{self.TURKISH}\r\n", "", False, False, None, ("oem", "utf-8")))
+        self.assertEqual(result, cmd_run.Result(0, f"{self.TURKISH}\r\n", "", False, False, None, ("oem", "utf-8"),
+                                                (data.decode("utf-8", "replace"), "")))
 
     def test_utf8_output_stays_as_it_is(self):
         for text in ("", "plain", self.TURKISH, "\ufeffbom ş", "€ 😀"):
@@ -825,9 +828,11 @@ class DecodeTest(Base):
     def test_access_denied_in_turkish_is_seen(self):
         for encoding, way in (("cp857", "oem"), ("utf-8", "utf-8")):
             with self.subTest(encoding=encoding):
-                result = self.run_page(err="Erişim engellendi.\r\n".encode(encoding), code=1)
+                data = "Erişim engellendi.\r\n".encode(encoding)
+                marked = ("", data.decode("utf-8", "replace") if way == "oem" else "")
+                result = self.run_page(err=data, code=1)
                 self.assertEqual(result, cmd_run.Result(1, "", "Erişim engellendi.\r\n", False, False, "needs_admin",
-                                                        ("utf-8", way)))
+                                                        ("utf-8", way), marked))
         english = self.run_page(err="ş: Access is denied.".encode("cp857"), code=1)
         self.assertEqual((english.refused_reason, english.decoded_as[1]), ("needs_admin", "oem"))
         self.assertIsNone(self.run_page(err="Erişim engellendi.".encode("cp857"), code=0).refused_reason)
@@ -850,7 +855,96 @@ class DecodeTest(Base):
 
     def test_a_refusal_has_the_default_way(self):
         result, _ = self.run_fake(None)
-        self.assertEqual((result.refused_reason, result.decoded_as), ("bad_command", ("utf-8", "utf-8")))
+        self.assertEqual((result.refused_reason, result.decoded_as, result.marked),
+                         ("bad_command", ("utf-8", "utf-8"), ("", "")))
+
+    def readings(self, secret, data, page, way="oem", **kw):
+        """Both streams from ``data``: the text alone lets ``secret`` out, the marked reading hides it."""
+        result = self.run_page(data, data, page=page, **kw)
+        self.assertEqual(result.decoded_as, (way, way))
+        for text, marked in zip((result.stdout, result.stderr), result.marked, strict=True):
+            self.assertIn(secret, talk_redact.redact(text).text)
+            self.assertNotIn(secret, talk_redact.redact(marked).text)
+            self.assertIn("\ufffd", marked)
+
+    def test_neg_a_letter_of_the_page_before_a_key_is_seen_in_the_marked_reading(self):
+        for key in ("sk-" + "a1B2" * 5, "ghp_" + "a1B2" * 5):
+            for page in (437, 850, 857):
+                for byte in (0x85, 0x91, 0x92, 0x93, 0x95, 0x9F, 0xA0, 0xAB):
+                    lead = bytes([byte])
+                    with self.subTest(key=key[:4], page=page, byte=hex(byte)):
+                        if lead.decode(f"cp{page}") in "æÆƒ":  # not a letter to the redactor: hidden in the text too
+                            result = self.run_page(lead + key.encode(), page=page)
+                            self.assertNotIn(key, talk_redact.redact(result.stdout).text)
+                            self.assertNotIn(key, talk_redact.redact(result.marked[0]).text)
+                        else:
+                            self.readings(key, b"key: " + lead + key.encode() + b"\r\n", page)
+
+    def test_neg_no_single_byte_before_a_key_hides_it_from_both_readings(self):
+        key = "sk-" + "a1B2" * 5
+        for page in (437, 850, 857, 932, 936, 949):
+            for byte in range(0x80, 0x100):
+                with self.subTest(page=page, byte=hex(byte)):
+                    result = self.run_page(bytes([byte]) + key.encode(), page=page)
+                    shown = [talk_redact.redact(text).text for text in (result.stdout, result.marked[0]) if text]
+                    self.assertTrue(any(key not in text for text in shown))
+
+    def test_neg_a_double_byte_page_that_takes_a_letter_of_the_word(self):
+        value = "ornek-deger-7"
+        for word in ("password", "token", "secret"):
+            data = f"\udc81{word}={value}".encode("ascii", "surrogateescape")
+            with self.subTest(word=word):
+                self.readings(value, data, 932)  # the pair is a punctuation mark
+                for page in (936, 949):  # the pair is a CJK letter, which the redactor hides by itself
+                    result = self.run_page(data, page=page)
+                    self.assertNotIn(word, result.stdout)
+                    self.assertNotIn(value, talk_redact.redact(result.stdout).text)
+                    self.assertNotIn(value, talk_redact.redact(result.marked[0]).text)
+
+    def test_neg_a_dropped_cut_tail_stays_in_the_marked_reading(self):
+        for word in ("password1234", "token1234"):
+            for tail in (b"\xc5", b"\xe2\x82", b"\xf0\x9f\x98"):
+                data = word.encode() + tail
+                with self.subTest(word=word, tail=tail.hex()):
+                    self.readings(word, data + b"\x80" * 4, 437, way="utf-8", out_cap=len(data))
+
+    def test_neg_a_stream_open_at_the_timeout_keeps_its_marked_reading(self):
+        key = b"sk-" + b"a1B2" * 5
+        result = self.run_open(OpenPipe(b"\x93" + key), OpenPipe(b"password1234\xc5"),
+                               wait_error=subprocess.TimeoutExpired("x", 1))
+        self.assertEqual(result.marked, ("\ufffd" + key.decode(), "password1234\ufffd"))
+        self.assertEqual((result.stderr, result.decoded_as), ("password1234", ("oem", "utf-8")))
+
+    def test_neg_a_byte_that_arrives_late_does_not_split_the_two_readings(self):
+        sinks, real_sink, real_decode = [], cmd_run._Sink, cmd_run._decode
+
+        def sink():
+            sinks.append(real_sink())
+            return sinks[-1]
+
+        def decode(data, cut):
+            read = real_decode(data, cut)
+            for one in sinks:
+                one.data += b"\x9f"  # a reader that is still alive completes the letter
+            return read
+
+        data, ticks = b"password1234\xc5", iter([0.0, 10_000.0, 10_000.0])  # neither reader gets time to join
+        with mock.patch.object(cmd_run, "_Sink", sink), mock.patch.object(cmd_run, "_decode", decode):
+            result = self.run_open(OpenPipe(data), OpenPipe(data), kill_releases=False, clock=lambda: next(ticks))
+        self.assertEqual((result.stdout, result.stderr), ("password1234",) * 2)
+        self.assertEqual(result.marked, ("password1234\ufffd",) * 2)
+
+    def test_neg_a_word_only_the_page_spells_is_still_seen_in_the_text(self):
+        result = self.run_page("şifre=ornek-deger-7".encode("cp857"))
+        self.assertNotIn("ornek-deger-7", talk_redact.redact(result.stdout).text)
+        self.assertIn("ornek-deger-7", talk_redact.redact(result.marked[0]).text)  # why both are needed
+
+    def test_the_marked_reading_is_empty_when_the_text_is_that_reading(self):
+        for data in (b"", b"plain", self.TURKISH.encode(), "ş ".encode() + b"\x9f", b"a\x00\x9f"):
+            with self.subTest(data=data.hex()):
+                result = self.run_page(data, data)
+                self.assertEqual(result.marked, ("", ""))
+                self.assertEqual(result.stdout, data.decode("utf-8", "replace"))
 
 
 if __name__ == "__main__":
