@@ -281,6 +281,22 @@ class RefusedNumberTests(PhoneFormTestCase):
             "541 863 06 07/1987", "541 440 97 13.01.25", "532_923_28.11.2010", "0850 123 2026.10.05",
         )  # fmt: skip
 
+    def test_neg_a_date_with_a_far_year_excuses_no_number_before_it(self):
+        self.assert_phone(
+            "537.593 26.02.2193", "537.593 26.02.1893", "537.593 26/02/2193", "2029-577298 01.09.1811",
+            "2029/577298, 01.09.1811", "2026/532123 4.5.1867", "\u20ba537-\u20ba593 26.02.2193",
+            "\u20ba537,26-\u20ba593,26 2.12.2193", "53 71 26.02.2193", "532.123\n4.5.1867",
+        )  # fmt: skip
+        for key, allowed in (("537-593-26-02-2193", False), ("53-71-26-02-2193", False), ("5-10-1895-12-30", True)):
+            self.assertEqual(classify_subject_key(key).allowed, allowed, key)
+
+    def test_neg_every_far_year_is_refused_after_a_digit_group(self):
+        years = (*range(1800, 1900), *range(2100, 2200))
+        kept = [year for year in years if not reads_as_phone(f"537.593 26.02.{year}")]
+        self.assertEqual((len(years), kept), (200, []))
+        for year in (1900, 1999, 2000, 2099):
+            self.assertFalse(reads_as_phone(f"537.593 26.02.{year}"), year)
+
     def test_neg_a_number_in_the_signs_of_a_key_is_refused(self):
         for key in ("500-000-22-12-2026", "512-123-22-12-2026", "900212-943-9395", "0850-250-05-10-2026"):
             self.assert_phone(key)
@@ -386,6 +402,15 @@ class AllowedFormTests(PhoneFormTestCase):
 
     def test_years_of_1800_to_2199_are_dates(self):
         self.assert_kept("5.10.1895 12:30", "5.10.1800 12:30", "5.10.2199 12:30", "1850-12-31 2026-01-02")
+
+    def test_a_far_date_is_kept_where_the_digits_begin_in_a_date(self):
+        self.assert_kept(
+            "2.12.1893 532.123", "5.10.2193 10:00-11:00", "2150-10-05 12:30:45", "5/3/2150 45 67",
+            "5.3.1820 - 5.10.1895", "5.10.2026 5.10.1895", "532.123 TL 4.5.1867",
+        )  # fmt: skip
+        # 2101 and 1812 inside a date, 2106 and 2114 inside a time are no years.
+        self.assert_kept("537.593 20210101", "537.593 20181205")
+        self.assert_kept("537.593 20260103-062106", "537.593 20260709-211404")
 
     def test_a_short_number_beside_a_form_is_kept(self):
         self.assert_kept(

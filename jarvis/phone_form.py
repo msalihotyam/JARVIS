@@ -103,6 +103,9 @@ _SHORT_REST = re.compile(
     r"(?<![^\s(\[])(?:" + _PRICE + "|" + _HOUR + r"\." + _MINUTE + "-" + _HOUR + r"\." + _MINUTE
     + r"|[0-9]{1,4}[./,-][0-9]{1,4}|[0-9]{1,6})"
 )
+# A date with such a year excuses only the readings that begin in a date: "5.10.1895 12:30" is kept, but
+# "537.593 26.02.2193" is a phone number with digits after it, as it was before the table knew these years.
+_FAR_YEAR = re.compile(r"(?<![0-9])(?:18|21)[0-9]{2}(?![0-9])")
 _KEY_REST = re.compile(r"(?<![^\s_-])[0-9]{1,6}(?=[\s_-]|\Z)")  # the same in a subject key, all signs folded to one
 # After a form, before the next digit: a space or line break somewhere, or one dash ("14:30-15:45", "₺5-₺6").
 _SPACE_END = re.compile(r"\S*\s[\s\S]*")
@@ -141,13 +144,13 @@ def _run_is_phone(text: str, digits: list[str], places: list[int]) -> bool:
     joined = "".join(digits)
     if _NUMBER.search(joined) is None:
         return False
-    kinds, begins = _explain(text, places)
+    kinds, begins, far = _explain(text, places)
     starts = [found.start() for found in _NUMBER.finditer(joined)]
-    return any(_reading_is_phone(text, joined, places, kinds, begins, start) for start in starts)
+    return any(_reading_is_phone(text, joined, places, kinds, begins, far, start) for start in starts)
 
 
 def _reading_is_phone(
-    text: str, joined: str, places: list[int], kinds: list[str | None], begins: list[int], start: int
+    text: str, joined: str, places: list[int], kinds: list[str | None], begins: list[int], far: list[bool], start: int
 ) -> bool:
     end = start + 10
     if set(kinds[start:end]) == {_ADDRESS}:  # with the 0 of an area code: "90 212.206.90.34" is no address
@@ -166,7 +169,7 @@ def _reading_is_phone(
     ends_in_date = date_begin == max(groups, default=-1) or date_begin in groups and underscored
     if groups in _PHONE_GROUPS and (whole or begins_whole and ends_in_date and places[end] > places[end - 1] + 1):
         return not _is_list_of_no_operator(text, joined, places, begins, start)
-    if None in used:
+    if None in used or any(far[start:end]) and kinds[start] not in (_DATE, _FOLDED):
         return True
     if not whole or not used & {_LISTED, _REST}:
         return False
@@ -204,21 +207,24 @@ def _groups(places: list[int], start: int, end: int) -> frozenset[int]:
     return frozenset(i - start for i in range(start + 1, end) if places[i] != places[i - 1] + 1)
 
 
-def _explain(text: str, places: list[int]) -> tuple[list[str | None], list[int]]:
-    """For each digit the kind of form it belongs to (None: no form) and the first digit of its piece."""
+def _explain(text: str, places: list[int]) -> tuple[list[str | None], list[int], list[bool]]:
+    """For each digit its kind of form (None: no form), the first digit of its piece, and if its date has a far year."""
     kinds: list[str | None] = []
     begins: list[int] = []
+    far: list[bool] = []
     while len(kinds) < len(places):
         first = index = len(kinds)
         kind, end = _end_of_form(text, places, first)
+        is_far = kind in (_DATE, _FOLDED) and _FAR_YEAR.search(text, places[first], end) is not None
         while index < len(places) and places[index] < end:
             begin = index == first or places[index] != places[index - 1] + 1
             if begin and index > first:
                 begin = kind != _DATE and (kind != _LISTED or text[places[index] - 1].isspace())
             begins.append(index if begin else begins[-1])
             kinds.append(kind)
+            far.append(is_far)
             index += 1
-    return kinds, begins
+    return kinds, begins, far
 
 
 def _end_of_form(text: str, places: list[int], first: int) -> tuple[str | None, int]:
