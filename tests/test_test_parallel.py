@@ -505,13 +505,15 @@ class RedUnitLineTests(unittest.TestCase):
             name = next(n for n in names if any(part.startswith(f"tests.{n}") for part in command))
             text = outputs[name].format(name)
 
-            def communicate(timeout=None):
-                if name in hang and timeout is not None:
-                    raise tp.subprocess.TimeoutExpired("python", timeout)
+            code = int(not text.endswith("OK\n"))
+
+            def end(timeout=None):
                 if on_end:
                     on_end(name)
-                return text, ""
-            return mock.Mock(pid=4242, returncode=int(not text.endswith("OK\n")), communicate=communicate)
+                return code
+            # A hung child has not ended when it is asked; it ends when it is waited for, after the kill.
+            return mock.Mock(pid=4242, returncode=code, stdout=io.BytesIO(), stderr=io.BytesIO(text.encode("utf-8")),
+                             poll=(lambda: None) if name in hang else end, wait=end)
 
         env = {k: v for k, v in os.environ.items() if k not in ("CI", "JARVIS_DB_TRIPWIRE")}
         with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(tp, "SHARDED", False),
@@ -527,6 +529,7 @@ class RedUnitLineTests(unittest.TestCase):
               mock.patch.object(tp.subprocess, "run", lambda *a, **k: None),
               mock.patch.object(tp.os, "killpg", lambda *a: None, create=True),
               mock.patch.object(tp.time, "monotonic", lambda: 100.0),
+              mock.patch.object(tp, "unit_timeout", lambda unit: 0.0 if unit.module in hang else 400.0),
               contextlib.redirect_stdout(stream)):
             code = tp.main(["--no-rerun", *names])
         return code, stream.getvalue()
@@ -922,6 +925,173 @@ class TrainPoolTests(unittest.TestCase):
         self.assertEqual(self.line(), [*waiting, plain.entry["id"]])
         self.assertEqual(self.poll(train), 0)
         self.assertEqual(self.line(), [train.entry["id"], *waiting, plain.entry["id"]])
+
+
+class _ChildClock:
+    """TESTLIMIT1: the time of a real child's run, moved only by the child: its line ``clock +N`` on stderr is N
+    seconds. After each such line the runner has looked at its limits before the next line is read, so the load of
+    the machine decides nothing."""
+
+    def __init__(self):
+        self.now, self.looks, self.cut, self.longest = 100.0, 0, False, 0
+        clock = self
+
+        class Reader(tp._Reader):
+            def join(self, timeout=None):
+                if timeout is None:  # only after a cut
+                    clock.cut = True
+                    return super().join()
+                clock.looks += 1
+                return super().join(min(timeout, 0.01))
+
+            def scan(self, chunk):
+                for piece in chunk.splitlines(keepends=True):
+                    if move := re.fullmatch(rb"clock \+(\d+)\r?\n", piece):
+                        clock.now += int(move[1])
+                        looks = clock.looks
+                        while clock.looks < looks + 2 and not clock.cut:
+                            tp.time.sleep(0.001)
+                    super().scan(piece)
+                    clock.longest = max(clock.longest, len(self.line))
+        self.reader = Reader
+
+
+class UnitLimitTests(unittest.TestCase):
+    """TESTLIMIT1: the limit of a unit counts from its last finished test, and a hard cap stands above it."""
+    LIMIT = 100.0
+    CHILD = ("import sys, time, unittest\n"
+             "def clock(seconds):\n"
+             "    sys.stderr.write(f'\\nclock +{seconds}\\n')\n"
+             "    sys.stderr.flush()\n"
+             "class T(unittest.TestCase):\n")
+
+    def run_child(self, *bodies):
+        """run_unit() over a real child whose test_a, test_b, ... have these bodies: (result, stdout, clock)."""
+        clock, out = _ChildClock(), io.StringIO()
+        names = [f"test_{chr(97 + i)}" for i in range(len(bodies))]
+        with tempfile.TemporaryDirectory(prefix="TESTLIMIT1-") as folder:
+            tests = Path(folder, "tests")
+            tests.mkdir()
+            (tests / "__init__.py").write_text("", encoding="utf-8")
+            code = "".join(f"    def {name}(self):\n        {body}\n" for name, body in zip(names, bodies))
+            (tests / "test_limit.py").write_text(self.CHILD + code, encoding="utf-8")
+            unit = tp.Unit("test_limit", [""], [f"tests.test_limit.T.{name}" for name in names], None, False)
+            with (mock.patch.object(tp, "ROOT", Path(folder)), mock.patch.object(tp, "_Reader", clock.reader),
+                  mock.patch.object(tp, "unit_timeout", lambda u: self.LIMIT),
+                  mock.patch.object(tp.time, "monotonic", lambda: clock.now), contextlib.redirect_stdout(out)):
+                result = tp.run_unit(sys.executable, unit, dict(os.environ), None)
+        return result, out.getvalue(), clock
+
+    def assert_cut(self, result, printed, line):
+        """Red, and the TIMEOUT line (a pattern) stands in the printed text and in the unit's output."""
+        self.assertTrue(result.timed_out)
+        self.assertFalse(result.ok)
+        for text in (printed, result.output):
+            self.assertRegex(text, f"(?m)^{line}$")
+
+    def test_neg_a_hung_test_is_cut_after_the_silence_limit(self):
+        result, printed, _ = self.run_child("clock(60)", "clock(99); clock(1); time.sleep(30)")
+        self.assert_cut(result, printed, r"TIMEOUT: tests\.test_limit after 100s; last test line: test_b .*; "
+                                         r"silence limit met: 100s without a finished test, 160s in all")
+
+    def test_neg_a_unit_that_prints_but_finishes_no_test_is_cut(self):
+        noise = ("[(print('working', i, file=sys.stderr), print('test_z (tests.x.T.test_z) ...', file=sys.stderr),"
+                 " clock(40)) for i in range(3)]")
+        result, printed, _ = self.run_child(noise + "; time.sleep(30)")
+        self.assert_cut(result, printed, r"TIMEOUT: tests\.test_limit after 100s; .*; "
+                                         r"silence limit met: 120s without a finished test, 120s in all")
+        self.assertIn("working 2", result.output)
+
+    def test_neg_the_hard_cap_cuts_an_endless_unit(self):
+        result, printed, _ = self.run_child(*["clock(90)"] * 7, "time.sleep(30)")
+        self.assert_cut(result, printed, r"TIMEOUT: tests\.test_limit after 600s; last test line: test_[gh] .*; "
+                                         r"hard cap met: \d+s without a finished test, 630s in all")
+
+    def test_neg_a_failed_test_stays_red(self):
+        result, printed, _ = self.run_child("clock(90)", "clock(90); self.fail('boom')", "clock(90)")
+        self.assertFalse(result.ok)
+        self.assertFalse(result.timed_out)
+        self.assertEqual((result.returncode, result.ran, result.failures), (1, 3, 1), result.output[-300:])
+        self.assertIn("===== FAILED tests.test_limit", printed)
+
+    def test_a_slow_unit_that_goes_on_is_not_cut(self):
+        result, printed, clock = self.run_child(*["clock(90)"] * 5)
+        self.assertEqual(clock.now, 550.0)
+        self.assertTrue(result.ok, result.output[-300:])
+        self.assertFalse(result.timed_out)
+        self.assertEqual((result.ran, result.wall), (5, 450.0))
+        self.assertNotIn("TIMEOUT", printed)
+
+    def test_long_output_without_a_line_end_does_not_block(self):
+        size = 4 << 20
+        result, _, clock = self.run_child(f"sys.stderr.write('e' * {size}); print('o' * {size})")
+        self.assertTrue(result.ok, result.output[-300:])
+        self.assertTrue(result.output.startswith("o" * size + "\ntest_a (tests.test_limit.T.test_a) ... " + "e" * size))
+        self.assertLessEqual(clock.longest, 2 * tp._LINE_EDGE)
+
+    def test_the_timeout_line_names_the_limit_and_the_last_test(self):
+        result, printed, _ = self.run_child("clock(90)", "clock(100); time.sleep(30)")
+        line = ("TIMEOUT: tests.test_limit after 100s; last test line: test_b (tests.test_limit.T.test_b) ...; "
+                "silence limit met: 100s without a finished test, 190s in all")
+        self.assertIn(line, printed.splitlines())
+        self.assertIn(line, result.output.splitlines())
+
+    def test_hard_cap_is_six_limits_at_most_45_minutes_and_never_under_the_limit(self):
+        for limit, cap in ((1.0, 6.0), (120.0, 720.0), (449.0, 2694.0), (600.0, 2700.0), (2700.0, 2700.0), (5000.0, 5000.0)):
+            with self.subTest(limit=limit):
+                self.assertEqual(tp.hard_cap(limit), cap)
+
+    def read(self, *parts):
+        """A reader that has read these byte strings, each one second (from 1.0) and one read() of its own."""
+        clock = iter(range(1, 100))
+        pipe = mock.MagicMock()
+        now = [0]
+
+        def read1(size):
+            now[0] = next(clock)
+            return parts[now[0] - 1] if now[0] <= len(parts) else b""
+        pipe.read1 = read1
+        reader = tp._Reader(pipe, 0)
+        with mock.patch.object(tp.time, "monotonic", lambda: now[0]):
+            reader.run()
+        return reader
+
+    def test_only_a_newly_finished_test_is_progress(self):
+        name = b"test_a (tests.m.T.test_a)"
+        for end in (b"ok", b"FAIL", b"ERROR", b"expected failure", b"unexpected success", b"skipped 'no'"):
+            for parts in ((name + b" ... " + end + b"\r\n",), (name + b" ... noise\n" + end + b"\n",),
+                          (name + b"\nWhat it does. ... " + end + b"\n",), (name + b" .", b".. " + end + b"\n")):
+                with self.subTest(parts):
+                    self.assertEqual(self.read(*parts).progress, len(parts))
+        done = name + b" ... ok\n"
+        for parts in ((name + b" ... ",), (name + b" ... \n",), (b"ok\n",), (b"setUpClass (tests.m.T) ... ERROR\n",),
+                      (name + b" ... it is ok\n",), (name + b" ... ok",)):
+            with self.subTest(parts):
+                self.assertEqual(self.read(*parts).progress, 0)
+        self.assertEqual(self.read(done, done, b"ok\n", done).progress, 1)
+        self.assertEqual(self.read(done, done.replace(b"test_a", b"test_b")).progress, 2)
+
+    def test_a_very_long_line_keeps_its_two_ends_only(self):
+        name, long = b"test_a (tests.m.T.test_a) ... ", b"-" * 50_000
+        self.assertEqual(self.read(long, long, name, b"ok\n").progress, 4)
+        self.assertEqual(self.read(name, long, long, b" ... ok\n").progress, 4)
+        self.assertEqual(len(self.read(name, long, long).line), 2 * tp._LINE_EDGE)
+
+    def test_the_text_is_what_text_mode_gives(self):
+        raw = "ı\r\nb\rc\n".encode("utf-8") + b"\xff\r\n\r"
+        with tempfile.TemporaryDirectory(prefix="TESTLIMIT1-") as folder:
+            path = Path(folder, "out")
+            path.write_bytes(raw)
+            expected = path.read_text(encoding="utf-8", errors="replace")
+        self.assertEqual(self.read(*(raw[i:i + 1] for i in range(len(raw)))).text, expected)
+
+    def test_a_unit_that_has_ended_is_not_cut_by_a_late_look(self):
+        ended = mock.Mock(poll=lambda: 0)
+        reader = tp._Reader(io.BytesIO(), 0.0)  # never started: read to its end
+        with mock.patch.object(tp.time, "monotonic", lambda: 9999.0):
+            self.assertIsNone(tp._limit_met(ended, reader, reader, 0.0, 100.0))
+            ended.poll = lambda: None
+            self.assertEqual(tp._limit_met(ended, reader, reader, 0.0, 100.0)[0], 100.0)
 
 
 if __name__ == "__main__":

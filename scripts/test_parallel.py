@@ -75,6 +75,7 @@ import argparse
 import ast
 import collections
 import concurrent.futures as futures
+import contextlib
 import json
 import os
 import re
@@ -1092,12 +1093,79 @@ SHARDED = False
 
 
 def unit_timeout(unit: Unit) -> float:
-    """TESTINFRA: 4x the unit's recorded seconds, at least 120 s; 600 s when it has no record.
+    """TESTLIMIT1: the longest silence of a unit, counted from its last finished test (hard_cap stands above it).
+    TESTINFRA: 4x the unit's recorded seconds, at least 120 s; 600 s when it has no record.
     INT57B: under CI (the CI variable or --shard) 10x, at least 600 s: loaded windows-latest shards run
     I/O-heavy units far past their recorded seconds; CI's 90 min job timeout stays the outer bound."""
     if os.environ.get("CI") or SHARDED:
         return max(600.0, 10 * (unit.seconds or 0.0))
     return 600.0 if unit.seconds is None else max(120.0, 4 * unit.seconds)
+
+
+def hard_cap(limit: float) -> float:
+    """TESTLIMIT1: the longest whole run of a unit with this silence limit, however much it goes on:
+    6x the limit, at most 45 min, never under the limit itself."""
+    return max(limit, min(45 * 60.0, 6 * limit))
+
+
+#: The end of a finished test's line under ``unittest -v``. After a test's own output, or a docstring, it stands
+#: on a later line than the test's name.
+_FINISHED = re.compile(r"(?:^|\.\.\. )(?:ok|FAIL|ERROR|expected failure|unexpected success|skipped .*)$")
+_LINE_EDGE = 4096
+
+
+class _Reader(threading.Thread):
+    """TESTLIMIT1: reads one pipe of a unit to its end while the unit runs. ``text`` is then all of it, as
+    subprocess's text mode gives it, and ``progress`` the time of the last test it saw finish."""
+
+    def __init__(self, pipe, started: float) -> None:
+        super().__init__(daemon=True)
+        self.pipe, self.progress, self.text = pipe, started, None
+        self.line, self.test, self.finished = b"", "", set()
+
+    def run(self) -> None:
+        data = bytearray()
+        with self.pipe:
+            while chunk := self.pipe.read1(1 << 16):  # what is there: it never waits for a line end
+                data += chunk
+                self.scan(chunk)
+        self.text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+
+    def scan(self, chunk: bytes) -> None:
+        *lines, self.line = (self.line + chunk).split(b"\n")
+        if len(self.line) > 2 * _LINE_EDGE:  # the name stands at the start of a line, the outcome at its end
+            self.line = self.line[:_LINE_EDGE] + self.line[-_LINE_EDGE:]
+        for raw in lines:
+            line = raw.decode("utf-8", "replace").rstrip("\r")
+            seen = _SEEN.search(line)
+            if seen and seen[2].endswith("." + seen[1]):
+                self.test = seen[2]
+            if self.test and self.test not in self.finished and _FINISHED.search(line):
+                self.finished.add(self.test)  # so a line printed again is no progress
+                self.progress = time.monotonic()
+
+
+def _limit_met(proc, out: _Reader, err: _Reader, started: float, limit: float) -> tuple[float, str] | None:
+    """Waits for the unit: None when it ended, else the limit it met in seconds and the words for its TIMEOUT line.
+    Only stderr counts as progress: unittest writes its lines there."""
+    cap = hard_cap(limit)
+    while True:
+        reading = [reader for reader in (out, err) if reader.is_alive()]
+        if not reading and proc.poll() is not None:  # before the clock: a unit that ended is never cut
+            return None
+        progress, now = err.progress, time.monotonic()
+        silent, ran = now - progress, now - started
+        said = f"{silent:.0f}s without a finished test, {ran:.0f}s in all"
+        if silent >= limit:
+            return limit, f"silence limit met: {said}"
+        if ran >= cap:
+            return cap, f"hard cap met: {said}"
+        left = min(limit - silent, cap - ran)
+        if reading:
+            reading[0].join(left)
+        else:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=left)
 
 
 #: XFAIL1FIX: ``python -m unittest`` that also writes [test id, reason] of every skip, expected failure and
@@ -1158,12 +1226,13 @@ def _run_unit(python: str, unit: Unit, env: dict[str, str], durations: int | Non
     started = time.monotonic()
     proc = subprocess.Popen([python, "-c", _CHILD, str(record), *command[3:]], cwd=ROOT, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
-                            creationflags=child_flags())
-    limit, timed_out = unit_timeout(unit), False
-    try:
-        out, err = proc.communicate(timeout=limit)
-    except subprocess.TimeoutExpired:
+                            start_new_session=os.name != "nt", creationflags=child_flags())
+    out, err = _Reader(proc.stdout, started), _Reader(proc.stderr, started)
+    out.start()
+    err.start()
+    met = _limit_met(proc, out, err, started, unit_timeout(unit))
+    timed_out = met is not None
+    if met:
         # The whole tree: a hung UI test's helper processes would otherwise keep the pipes open.
         if os.name == "nt":
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
@@ -1171,12 +1240,13 @@ def _run_unit(python: str, unit: Unit, env: dict[str, str], durations: int | Non
         else:
             os.killpg(proc.pid, 9)
         proc.kill()
-        out, err = proc.communicate()
-        timed_out = True
-    output = out + err
-    if timed_out:
+        out.join()
+        err.join()
+        proc.wait()
+    output = out.text + err.text
+    if met:
         last = next((line.strip() for line in reversed(output.splitlines()) if _SEEN.search(line)), "none")
-        line = f"TIMEOUT: {unit.label} after {limit:.0f}s; last test line: {last}"
+        line = f"TIMEOUT: {unit.label} after {met[0]:.0f}s; last test line: {last}; {met[1]}"
         _say(line)
         output += f"\n{line}\n"
     rows, unread = None, False
@@ -1191,7 +1261,7 @@ def _run_unit(python: str, unit: Unit, env: dict[str, str], durations: int | Non
     result.timed_out, result.unread = timed_out, unread
     result.unrecorded = rows is None and not unread
     # DURSTALE1: a stale record makes unit_timeout too tight; say so (a timeout gives only a lower bound).
-    measured = limit if timed_out else result.wall
+    measured = met[0] if met else result.wall
     if unit.seconds is not None and measured > 2 * unit.seconds:
         _say(f"kayıt eskidi: {unit.label} {unit.seconds:.1f}s -> {measured:.1f}s{'+' if timed_out else ''}")
     if not result.ok:  # PARPRINT1: a run cut before its final block still names its red units

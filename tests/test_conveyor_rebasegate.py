@@ -900,11 +900,12 @@ class TestRebaseRun(TestRebaseAuto):
     def test_real_test_parallel_timeout_line_is_red(self):
         """The line as run_unit itself prints it, before any other unit has ended."""
         from scripts import test_parallel
-        out, proc = io.StringIO(), mock.Mock(pid=1, returncode=1)
-        proc.communicate.side_effect = [subprocess.TimeoutExpired("x", 1), ("", "")]
+        out = io.StringIO()
+        proc = mock.Mock(pid=1, returncode=1, stdout=io.BytesIO(), stderr=io.BytesIO(), poll=lambda: None)
         unit = test_parallel.Unit("test_a", ["T"], ["tests.test_a.T.test_x"], 1.0, False)
         with contextlib.redirect_stdout(out), mock.patch.object(test_parallel.subprocess, "Popen", return_value=proc), \
                 mock.patch.object(test_parallel.subprocess, "run"), \
+                mock.patch.object(test_parallel, "unit_timeout", return_value=0.0), \
                 mock.patch.object(test_parallel.os, "killpg", create=True):
             self.assertFalse(test_parallel.run_unit(sys.executable, unit, {}, None).ok)
         self.assertRegex(out.getvalue(), conveyor.REBASE_RED_RE)

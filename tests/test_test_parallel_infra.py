@@ -84,19 +84,28 @@ FAILED = "test_a (tests.test_x.X.test_a) ... FAIL\nFAIL: test_a (tests.test_x.X.
 
 
 class _Proc:
-    """A fake unittest child: no real subprocess, no real timing."""
+    """A fake unittest child: no real subprocess, no real timing. It ends ``wall`` seconds after its start on
+    its own clock; a hanging one only when it is killed."""
     pid = 4242
 
-    def __init__(self, output, returncode, hang):
-        self.output, self.returncode, self.hang = output, returncode, hang
+    def __init__(self, output, returncode, hang, wall):
+        self.stdout, self.stderr = io.BytesIO(), io.BytesIO(output.encode("utf-8"))
+        self.returncode, self.hang, self.wall, self.now = returncode, hang, wall, 100.0
 
-    def communicate(self, timeout=None):
-        if self.hang and timeout is not None:
+    def poll(self):
+        if self.hang:
+            return None
+        self.now = 100.0 + self.wall
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.hang:
+            self.now += timeout
             raise tp.subprocess.TimeoutExpired("python", timeout)
-        return self.output, ""
+        return self.returncode
 
     def kill(self):
-        pass
+        self.hang = False
 
 
 class StaleRecordTests(unittest.TestCase):
@@ -104,11 +113,11 @@ class StaleRecordTests(unittest.TestCase):
 
     def run_fake(self, record, wall, output=PASSED, returncode=0, hang=False, limit=120.0):
         unit = tp.Unit("test_x", ["X"], ["tests.test_x.X.test_a"], record, False)
-        out = io.StringIO()
-        with mock.patch.object(tp.subprocess, "Popen", lambda *a, **k: _Proc(output, returncode, hang)), \
+        out, proc = io.StringIO(), _Proc(output, returncode, hang, wall)
+        with mock.patch.object(tp.subprocess, "Popen", lambda *a, **k: proc), \
                 mock.patch.object(tp.subprocess, "run", lambda *a, **k: None), \
                 mock.patch.object(tp.os, "killpg", lambda *a: None, create=True), \
-                mock.patch.object(tp.time, "monotonic", mock.Mock(side_effect=[100.0, 100.0 + wall])), \
+                mock.patch.object(tp.time, "monotonic", lambda: proc.now), \
                 mock.patch.object(tp, "unit_timeout", lambda u: limit), contextlib.redirect_stdout(out):
             result = tp.run_unit(sys.executable, unit, {}, None)
         return result, [line for line in out.getvalue().splitlines() if line.startswith("kayıt eskidi")]

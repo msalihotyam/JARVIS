@@ -475,7 +475,7 @@ class ExpectedFailureTests(unittest.TestCase):
             def popen(command, **_):
                 if content is not None:
                     Path(command[3]).write_bytes(content)
-                return mock.Mock(returncode=0, communicate=lambda timeout=None: ("", text))
+                return mock.Mock(returncode=0, stdout=io.BytesIO(), stderr=io.BytesIO(text.encode("utf-8")), poll=lambda: 0)
             with mock.patch.object(tp.subprocess, "Popen", popen), contextlib.redirect_stdout(io.StringIO()) as out:
                 return tp.run_unit("py", unit, {}, None), out.getvalue()
 
