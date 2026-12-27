@@ -1639,6 +1639,79 @@ class OldCiEventTests(Base):
                          "1 old CI events without a required list and 3 old green CI events without checks left out")
         self.assertIsNone(self.ci_run(self.judged(), lost=0, played=6))
 
+    def still_lost(self, cases):
+        """Each input is old and lacks a field, and the one old event beside it is left out alone."""
+        for name, given in cases.items():
+            with self.subTest(name):
+                lines = [event("bad", given, "ci_watch"), self.ci_event("b0"), *self.judged()]
+                self.assertEqual(self.ci_run(lines, lost=1, played=6), "0 old CI events without a required list and "
+                                                                       "1 old green CI events without checks left out")
+
+    def test_neg_old_ci_event_with_a_number_as_finish_is_still_lost(self):
+        """N6DRILLLEFT3: N6 could not judge the event with a list of required checks either."""
+        finishes = {"a number": 7, "zero": 0, "a null": None, "a text": "GREEN", "a list": ["status"], "empty": {},
+                    "a truth value": True}
+        self.still_lost({**{f"{name}, ledger {result}": ci(result, required=False, finish=finish)
+                            for name, finish in finishes.items() for result in ("success", "failure")},
+                         "no finish key": {k: v for k, v in ci(required=False).items() if k != "finish"}})
+
+    def test_neg_old_ci_event_with_an_unknown_status_is_still_lost(self):
+        self.still_lost({f"{status!r}, ledger {result}": ci(result, required=False,
+                                                            finish={**ci(result)["finish"], "status": status})
+                         for status in ("WHATEVER", "CI_PENDING", "DEAD", "green", "", None, 1, ["GREEN"])
+                         for result in ("success", "failure")})
+
+    def test_neg_old_ci_event_with_a_second_fault_is_still_lost(self):
+        def without(name, given):
+            return {key: value for key, value in given.items() if key != name}
+
+        def ledger(*rows):
+            return "".join(json.dumps(row) + "\n" for row in rows)
+
+        good, red = ci()["finish"], ci("failure")["finish"]
+        row = {"event": "ci_result", "lane": "L1", "sha": SHA, "result": "success"}
+        for required in (False, True):  # (a) lacks the list too, (b) only the check runs
+            whole = ci(required=required)
+            faults = {"finish of another event": {**whole, "finish": {**good, "event": "dispatch"}},
+                      "finish of another lane": {**whole, "finish": {**good, "lane": "L2"}},
+                      "lane a number": {**whole, "finish": {**good, "lane": 1}},
+                      "sha short": {**whole, "sha": "ab"}, "sha a number": {**whole, "sha": 1},
+                      "sha of no row": {**whole, "sha": f"{9:040x}"}, "no sha": without("sha", whole),
+                      "no events": without("events", whole), "events empty": {**whole, "events": ""},
+                      "events a null": {**whole, "events": None}, "events a list": {**whole, "events": [row]},
+                      "events no JSON": {**whole, "events": "{\n"},
+                      "two results": {**whole, "events": ledger(row, {**row, "result": "failure"})}}
+            with self.subTest(required=required):
+                self.still_lost(faults)
+        self.still_lost({"red, no CI reason": ci("failure", required=False, finish={**red, "reason": "no STATUS"}),
+                         "red, reason a null": ci("failure", required=False, finish={**red, "reason": None})})
+        self.still_lost({f"required {value!r}": {**ci(), "required": value}
+                         for value in ([], ["unit", "unit"], [""], [1], 5, None, "unit", {"unit": 1})})
+
+    def test_neg_old_red_finish_on_a_green_ledger_is_still_lost(self):
+        """Check runs are a forgiven gap only beside a GREEN finish, whether the event has a required list or not."""
+        red = ci("failure")["finish"]
+        self.still_lost({f"required {there}": ci(required=there, finish=red) for there in (True, False)})
+
+    def test_old_ci_event_whose_values_differ_but_are_good_is_left_out(self):
+        def lane(name, given):
+            """The same input of another lane."""
+            return {**given, "finish": {**given["finish"], "lane": name},
+                    "events": given["events"].replace('"L1"', json.dumps(name))}
+
+        lists = {"one name": ["x"], "three names": ["unit", "lint", "a / b"], "not ASCII": ["\u00fc"]}
+        for name, given in {"another lane": lane("INT-7", ci()), "null reason gone": ci(finish={
+                k: v for k, v in ci()["finish"].items() if k != "reason"}),
+                **{name: {**ci(), "required": names} for name, names in lists.items()}}.items():
+            with self.subTest(name):
+                self.assertIn(" 1 old green", self.ci_run([event("a", given, "ci_watch"), *self.judged()], 0, 6))
+        for name, given in {"green on a red ledger": ci("failure", required=False, finish=ci()["finish"]),
+                            "red, another lane": lane("INT-7", ci("failure", required=False)),
+                            "green, another lane": lane("INT-7", ci(required=False))}.items():
+            with self.subTest(name):
+                lines = [event("a", given, "ci_watch"), *self.judged()]
+                self.assertTrue(self.ci_run(lines, 0, 6).startswith("1 old CI events without a required list"))
+
     def test_neg_event_after_the_first_checks_is_still_lost(self):
         first, *rest = self.judged()
         for name, line in {"no required": self.ci_event("late", required=False),

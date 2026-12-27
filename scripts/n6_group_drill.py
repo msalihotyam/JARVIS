@@ -20,7 +20,10 @@ without the check runs; the first events were written before the writers stored 
 ci_watch input has no "required", or has it, has no "checks" and has a GREEN finish, is therefore left out
 before the play in the same way, and the result's reason says how many there were of each. This holds only for
 old events: one that stands in the inbox after the first ci_watch event with "checks" is never left out, and
-without such an event none is. Every other undecided event is lost here too.
+without such an event none is. An event with another fault beside the missing field is lost: it is left out only
+if N6 decides it once good values stand in for what is missing, the check runs only for a GREEN finish. So a
+finish that is no record or has an unknown status, a bad sha or ledger text that settles nothing keep it lost.
+So is every other undecided event.
 
 The train order (R31) cannot judge an intseq event when a candidate lacks a field that jarvis/n6_intseq.py
 requires; the first events were written before their writer stored them all. An undecided event with at least
@@ -304,39 +307,50 @@ def _filled(given: dict[str, Any], seed: str) -> dict[str, Any]:
     return {**given, "candidates": out}
 
 
+def _filled_ci(given: dict[str, Any]) -> list[dict[str, Any]]:
+    """An old ci_watch input with a good list of required checks if it has none, and for a GREEN finish the same
+    once more with green check runs for that list; what it holds stays as it is. Both, because N6 judges a red
+    ledger only without green check runs and a green ledger only with them."""
+    good = {"required": ["x"], **given}
+    finish, names = good.get("finish"), good["required"]
+    if not isinstance(finish, dict) or finish.get("status") != "GREEN":
+        return [good]
+    runs = [{"name": name, "head_sha": good.get("sha"), "status": "completed", "conclusion": "success"}
+            for name in (names if isinstance(names, list) else [])]
+    return [good, {**good, "checks": json.dumps({"total_count": len(runs), "check_runs": runs})}]
+
+
 def _only_lacks_fields(group: str, event: dict[str, Any]) -> bool:
-    """Whether an undecided event is undecided only because candidates of its intseq input lack a required
-    field: N6's own adapter decides it with those fields filled in. The adapter reads the other values of such
-    a candidate, and the dispatch records, only after the fields, so nothing else shows a second fault."""
-    given = event["inputs"]["intseq"]
-    if all(_REQUIRED <= one.keys() for one in _candidates(given)):  # true for none: nothing to fill
+    """Whether an undecided old event is undecided only because its input lacks a field: N6's own adapter decides
+    it with good values for the missing fields. The adapter reads the other values only after the fields, so
+    nothing else shows a second fault."""
+    port = _NEW_FORM[group][0]
+    given = event["inputs"][port]
+    if port == "ci_watch":
+        filled = _filled_ci(given) if isinstance(given, dict) else []
+    elif all(_REQUIRED <= one.keys() for one in _candidates(given)):  # true for none: nothing to fill
         return False
-    seed = hashlib.sha256(json.dumps(event).encode("ascii")).hexdigest()[:32]
-    return _decided(group, json.dumps({**event, "inputs": {**event["inputs"], "intseq": _filled(given, seed)}}))
+    else:
+        filled = [_filled(given, hashlib.sha256(json.dumps(event).encode("ascii")).hexdigest()[:32])]
+    return any(_decided(group, json.dumps({**event, "inputs": {**event["inputs"], port: one}})) for one in filled)
 
 
 def _left_out(group: str, line: str | None, old: set[str]) -> str | None:
     """Why there is nothing to hand over, None for an event that is played. "status": a whole reader event whose
     status the reader does not judge, the shadow writes no row for it. The others are undecided events of
-    ``old``: "required" and "checks" are what a ci_watch event lacks, "checks" only with a GREEN finish;
-    "fields": an intseq event whose only fault is a candidate that lacks a required field."""
+    ``old`` whose only fault is a missing field: "required" and "checks" are what a ci_watch event lacks,
+    "fields": a candidate of an intseq event lacks a required one."""
     if line is None:
         return None
     event = json.loads(line)
     if group == "R26":
         given = event["inputs"].get("reader")
         return "status" if valid(given) and given["status"] not in STATUS_WORDS else None
-    if event["event_id"] not in old or _decided(group, line):
+    if event["event_id"] not in old or _decided(group, line) or not _only_lacks_fields(group, event):
         return None
     if group == "R31":
-        return "fields" if _only_lacks_fields(group, event) else None
-    given = event["inputs"]["ci_watch"]
-    if not isinstance(given, dict):
-        return None
-    if "required" not in given:
-        return "required"
-    finish = given.get("finish")  # no "checks" here: an old event has none
-    return "checks" if isinstance(finish, dict) and finish.get("status") == "GREEN" else None
+        return "fields"
+    return "checks" if "required" in event["inputs"]["ci_watch"] else "required"
 
 
 def _why_out(why: list[str]) -> str | None:
