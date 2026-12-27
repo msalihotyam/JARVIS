@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_app_store.PruneTests": 10.0, "tests.test_app_version.ReadCommitTests": 1.5, "tests.test_app_release.TidyTests": 7.0, "tests.test_app_release.LockTests": 7.0}}

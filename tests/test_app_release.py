@@ -325,6 +325,23 @@ class TidyTests(ReleaseCase):
         self.assertEqual(self.tidy(), Refused("active_unknown"))
         self.assertEqual(self.tree(), before)
 
+    def test_tidy_refuses_a_shared_switch(self):
+        """Another store made the previous version, and its switch file is this one."""
+        self.newest(4)
+        self.put(4, 2)
+        other = self.tmp / "other"
+        shutil.copytree(self.base, other)
+        shutil.rmtree(other / self.commits[2])
+        self.assertGreater(len(list_copies(other)), app_store.KEEP)
+        before = self.tree()
+        self.assertEqual(tidy(other, self.file, wait=0), Refused("previous_unknown"))
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.tidy(), self.tidied(removed=[1, 0]))  # the store that holds both
+
+    def test_a_held_back_version_without_a_copy_does_not_stop_tidy(self):
+        self.put(3, None, 5)
+        self.assertEqual(self.tidy(), self.tidied(removed=[0]))
+
     def test_neg_a_list_that_fails_under_the_lock_deletes_nothing(self):
         self.put(3)
         answers = [list_copies(self.base), app_store.StoreRefused("unreadable")]
@@ -372,6 +389,22 @@ class LockTests(ReleaseCase):
         self.assertEqual([type(one).__name__ for one in made], ["AppCopy", "StoreRefused"])
         self.assertEqual(write.call_count, 1)
         self.assertEqual((self.state(), self.listed()), ((4, 3, None), [4, 3, 2, 1, 0]))
+
+    def test_standing_clock_ends_the_wait(self):
+        self.put(3, 2)
+        before = self.tree()
+        for name, action in self.actions().items():
+            with self.subTest(name), _locked(self.base / ".app_release") as mine:
+                self.assertTrue(mine)
+                naps = []
+
+                def sleep(seconds):
+                    naps.append(seconds)
+                    if len(naps) > 100:  # so that this test ends too
+                        raise AssertionError("no end")
+                self.assertEqual(action(wait=1, clock=lambda: 0.0, sleep=sleep), Refused("busy"))
+                self.assertTrue(1 <= sum(naps) <= 1.5, naps)
+        self.assertEqual(self.tree(), before)
 
     def test_neg_a_held_lock_refuses_each_action_after_the_wait(self):
         self.put(3, 2)

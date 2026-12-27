@@ -20,6 +20,7 @@ import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import PurePath
+from typing import cast
 
 from jarvis.run_registry import BOM, FILETIME_MAX, PID_MAX, PID_MIN, Ok, Refused
 
@@ -31,6 +32,7 @@ PACKED_CAP = 4 * 1024 * 1024  # bytes read at most of packed-refs
 LIST_CAP = 16 * 1024 * 1024  # bytes read at most of a stored copy's list, as in app_store
 
 _SHA = re.compile(r"(?!0{40})[0-9a-f]{40}")  # the all-zero id means "no commit" in git
+_HASH = re.compile(r"[0-9a-f]{64}")
 _PART = rb"(?![^/\n]*\.lock[/\n])[A-Za-z0-9_+@#=-]+(?:\.[A-Za-z0-9_+@#=-]+)*"  # no "..", no edge dot
 _HEAD_REF = re.compile(rb"ref: (refs/heads/" + _PART + rb"(?:/" + _PART + rb")*)\n")
 _PACKED_LINE = re.compile(rb"([0-9a-f]{40}) (refs/[^\x00-\x20\x7f]+)|\^[0-9a-f]{40}")
@@ -169,22 +171,45 @@ def _read_commit(checkout):
     return found
 
 
+def copy_list(body: object, sha: str) -> tuple[int, dict[str, str]] | None:
+    """The order and the file hashes of a whole app_store list for sha, else None; app_store reads with it too."""
+    if type(body) is not dict:
+        return None
+    fields = cast("dict[str, object]", body)
+    if fields.keys() != {"schema", "commit", "order", "files"}:
+        return None
+    schema, order, files = fields["schema"], fields["order"], fields["files"]
+    if type(schema) is not int or schema != 1 or fields["commit"] != sha:
+        return None
+    if type(order) is not int or order < 1 or type(files) is not dict:
+        return None
+    hashes = cast("dict[str, object]", files)
+    if not all(type(one) is str and _HASH.fullmatch(one) for one in hashes.values()):
+        return None
+    return order, cast("dict[str, str]", hashes)
+
+
 def _stored(real):
     """The commit of a finished app_store copy, <commit>/app; an unfinished one has another folder name."""
     copy, name = os.path.split(real)
     sha = os.path.basename(copy)
     if name != "app" or not _is_sha(sha):
         return Refused("no .git")
-    raw = _read(os.path.join(copy, "manifest.json"), LIST_CAP)
+    path = os.path.join(copy, "manifest.json")
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return Refused("no copy list")
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return Refused("copy list linked")
+    raw = _read(path, LIST_CAP)
     if type(raw) is not bytes:
         return raw or Refused("no copy list")
     try:
         body = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
     except (ValueError, RecursionError):
         return Refused("copy list")
-    if type(body) is not dict or type(body.get("schema")) is not int or body["schema"] != 1:
-        return Refused("copy list")
-    return Commit(sha) if body.get("commit") == sha else Refused("copy list")
+    return Commit(sha) if copy_list(body, sha) else Refused("copy list")
 
 
 def _read_ref(common, name):

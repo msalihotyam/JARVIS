@@ -99,6 +99,39 @@ class ReadCommitTests(Base):
                 self.unknown("copy list", self.stored(body=body))
         self.unknown("no copy list", self.stored())
 
+    def test_broken_manifest_names_no_commit(self):
+        good = {"schema": 1, "commit": A, "order": 1, "files": {"jarvis/a.py": "0" * 64}}
+        self.commit_is(A, self.stored(body=json.dumps(good).encode()))
+        for case, body in {
+            "no order": {key: good[key] for key in ("schema", "commit", "files")},
+            "no files": {key: good[key] for key in ("schema", "commit", "order")},
+            "one more key": {**good, "note": ""}, "order 0": {**good, "order": 0}, "order bool": {**good, "order": True},
+            "order text": {**good, "order": "1"}, "files list": {**good, "files": []}, "files null": {**good, "files": None},
+            "short hash": {**good, "files": {"a": "0" * 63}}, "long hash": {**good, "files": {"a": "0" * 65}},
+            "hash upper": {**good, "files": {"a": "A" * 64}}, "hash number": {**good, "files": {"a": 1}},
+            "one bad hash of two": {**good, "files": {"a": "0" * 64, "b": None}},
+        }.items():
+            with self.subTest(case):
+                self.unknown("copy list", self.stored(body=json.dumps(body).encode()))
+
+    def test_linked_manifest_is_refused(self):
+        code = self.stored(body=json.dumps({"schema": 1, "commit": A, "order": 1, "files": {}}).encode())
+        self.commit_is(A, code)
+        path, real = os.path.join(os.path.dirname(code), "manifest.json"), os.lstat
+
+        def linked(mode, attributes):
+            def lstat(name, *args, **kw):  # a symlink needs a right that tests may lack
+                info = real(name, *args, **kw)
+                if os.fspath(name) != path:
+                    return info
+                return mock.Mock(st_mode=mode or info.st_mode, st_file_attributes=attributes)
+            return lstat
+        for case, form in {"symlink": (0o120777, 0), "reparse point": (0, stat.FILE_ATTRIBUTE_REPARSE_POINT)}.items():
+            with self.subTest(case), mock.patch.object(V.os, "lstat", linked(*form)):
+                self.unknown("copy list linked", code)
+        with mock.patch.object(V.os, "lstat", side_effect=PermissionError):
+            self.assertIs(type(V.read_commit(code)), V.Refused)
+
     def test_neg_only_a_finished_copy_answers_from_its_list(self):
         for sha, name in ((f".half-{A}-00000000", "app"), (f".old-{A}-00000000", "app"), (A.upper(), "app"),
                           ("0" * 40, "app"), (A[:-1], "app"), (A, "src")):

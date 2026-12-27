@@ -239,12 +239,92 @@ class PruneTests(StoreCase):
                 self.assertEqual(sorted(os.listdir(self.base)), sorted(self.commits[1:]))
 
     def half(self, index=0, whole=True):
-        """What a make_copy that was cut off leaves: the files, and the list only when all of them were written."""
+        """What a make_copy that was cut off leaves: the files with their list, or before that with only their names."""
         folder = self.base / f".half-{self.commits[index]}-00000000"
         shutil.copytree(self.base / self.commits[index], folder)
         if not whole:
+            names = sorted(json.loads((folder / "manifest.json").read_bytes())["files"])
+            (folder / "names.json").write_text(json.dumps(names), encoding="utf-8")
             (folder / "manifest.json").unlink()
         return folder
+
+    def kept(self, half, active=3, previous=2):
+        """``prune`` leaves this rest of commit 3 as it is and reports it."""
+        before = {path: path.read_bytes() for path in half.rglob("*") if path.is_file()}
+        self.assertEqual(self.prune(active, previous).stuck, (self.commits[3],))
+        self.assertEqual({path: path.read_bytes() for path in half.rglob("*") if path.is_file()}, before)
+
+    def test_hand_added_file_in_half_copy_is_kept(self):
+        for whole in (True, False):
+            for place in ("app/notes.txt", "app/jarvis/mine.py", "app/new/deep/mine.txt"):
+                with self.subTest(place, whole=whole):
+                    self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"
+                    shutil.copytree(self.template, self.base)
+                    mine = self.half(3, whole) / place
+                    mine.parent.mkdir(parents=True, exist_ok=True)
+                    mine.write_bytes(b"operator")
+                    self.kept(self.base / f".half-{self.commits[3]}-00000000")
+                    mine.unlink()  # without it the same rest goes
+                    self.assertEqual(self.prune(3, 2).stuck, ())
+                    self.assertEqual(list(self.base.glob(".half-*")), [])
+
+    def test_neg_half_copy_whose_files_no_list_names_is_kept(self):
+        half = self.half(3, whole=False)
+        names = half / "names.json"
+        for body in (b"", b"[", b"{}", b"null", b'"crlf.txt"', b"[1, [], null]", b"\xff", b"[" * 200_000):
+            with self.subTest(body[:10]):
+                names.write_bytes(body)
+                self.kept(half)
+        names.unlink()
+        self.kept(half)
+        (half / "manifest.json").write_bytes(b"{")
+        self.kept(half)
+
+    def test_neg_half_copy_with_an_oversized_list_of_names_is_kept(self):
+        half = self.half(3, whole=False)
+        cap = 10 + max(path.stat().st_size for path in self.base.glob("*/manifest.json"))
+        names = half / "names.json"
+        names.write_bytes(names.read_bytes()[:-1] + b" " * cap + b"]")
+        with patch.object(app_store, "_MAX_LIST", cap):
+            self.kept(half)
+        self.assertEqual(self.prune(3, 2).stuck, ())
+
+    def test_neg_half_copy_with_a_folder_in_place_of_its_names_is_kept(self):
+        half = self.half(3)
+        (half / "names.json").mkdir()
+        (half / "names.json/mine.txt").write_bytes(b"operator")
+        shutil.rmtree(half / "app")
+        self.kept(half)
+
+    def test_neg_private_file_is_kept_even_when_a_list_names_it(self):
+        half = self.half(3, whole=False)
+        (half / "app/data").mkdir()
+        (half / "app/data/user.db").write_bytes(b"operator")
+        names = json.loads((half / "names.json").read_bytes())
+        (half / "names.json").write_text(json.dumps([*names, "data/user.db"]), encoding="utf-8")
+        self.kept(half)
+
+    def test_rest_of_a_real_make_copy_goes_wherever_it_was_cut_off(self):
+        real = app_store.export_commit
+
+        def some(repo, one, dest):
+            real(repo, one, dest)
+            next(path for path in dest.rglob("*") if path.is_file()).unlink()
+            raise OSError("cut")
+        for name, cut in (("export_commit", some), ("_sha256", OSError("cut")), ("json.dump", OSError("cut")),
+                          ("os.rename", OSError("cut"))):
+            with self.subTest(name):
+                self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"
+                shutil.copytree(self.template, self.base, ignore=shutil.ignore_patterns(self.commits[3]))
+                with patch.object(app_store.shutil, "rmtree"), patch(f"jarvis.app_store.{name}", side_effect=cut):
+                    self.assertEqual(make_copy(self.repo, self.commits[3], self.base), StoreRefused("copy_failed"))
+                (half,) = self.base.glob(".half-*")
+                self.assertTrue(any(path.is_file() for path in (half / "app").rglob("*")))
+                (half / "app/mine.txt").write_bytes(b"operator")
+                self.kept(half, 2, 1)
+                (half / "app/mine.txt").unlink()
+                self.assertEqual(self.prune(2, 1), Pruned((), ()))
+                self.assertEqual(sorted(os.listdir(self.base)), sorted(self.commits[:3]))
 
     def test_rest_of_a_cut_off_copy_goes_and_is_no_removed_copy(self):
         for index, whole in ((3, True), (0, False)):

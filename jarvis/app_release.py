@@ -144,8 +144,11 @@ def tidy(base: str | Path, file: str | Path, *, wait: float, clock: Callable[[],
                 return Refused(state.reason)
             if isinstance(copies, StoreRefused):
                 return Refused(copies.reason)
-            if state.active not in {copy.commit for copy in copies}:  # this file and this store do not match
+            here = {copy.commit for copy in copies}
+            if state.active not in here:  # this file and this store do not match
                 return Refused("active_unknown")
+            if state.previous is not None and state.previous not in here:  # another store shares this file
+                return Refused("previous_unknown")
             going = [(old, match[1]) for old in sorted(os.listdir(root)) if (match := _OLD.fullmatch(old))]
             check, whole = _checker(root), 0
             for copy in copies:  # newest first
@@ -241,7 +244,7 @@ def _alone(base: str | Path, file: Path, wait: float, clock: Callable[[], float]
         raise _No(copies.reason)
     _outside(root, file)
     seen = os.stat(root)
-    end = _now(clock) + wait
+    end, naps = _now(clock) + wait, math.ceil(wait / _STEP) + 1  # counted too: a clock can stand still
     while True:
         # Before each try, because the lock helper creates a missing folder and follows a link.
         if not root.is_dir():
@@ -255,6 +258,7 @@ def _alone(base: str | Path, file: Path, wait: float, clock: Callable[[], float]
                     raise _No("base_changed")
                 yield root
                 return
-        if _now(clock) >= end:
+        if _now(clock) >= end or naps <= 0:
             raise _No("busy")
+        naps -= 1
         sleep(_STEP)

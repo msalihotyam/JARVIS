@@ -12,7 +12,9 @@ a program wrote there) stays and is reported. It renames to ``.old-`` first, whi
 while a file in the copy is open, and the next ``prune`` finishes a deletion that was cut off.
 It also removes the ``.half-`` folder of a ``make_copy`` that was cut off. While that call is alive
 it holds a lock file beside the folder open, and ``prune`` leaves such a folder alone. Windows
-removes the lock file together with the handle, also when the process is killed.
+removes the lock file together with the handle, also when the process is killed. Such a folder says
+in ``names.json``, later in ``manifest.json``, which files belong to it: with any other file in it, or
+with files and no readable list, it stays whole and is reported.
 
 ``base`` has no default. No public function raises on bad input: it returns ``StoreRefused`` with
 a fixed reason and no path or file name.
@@ -32,17 +34,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from jarvis.app_version import copy_list
 from jarvis.stage_git import _OID, StageGitError, _linked, export_commit, run  # pyright: ignore[reportPrivateUsage]
 
 __all__ = ["KEEP", "AppCopy", "Pruned", "StoreRefused", "check_copy", "list_copies", "make_copy", "prune"]
 
 #: As many versions as the old packaged app kept.
 KEEP = 3
-_SCHEMA = 1
+_SCHEMA = 1  # as copy_list reads it
 _APP = "app"
 _LIST = "manifest.json"
+#: The names of the files to come, only in an unfinished folder that has no ``_LIST`` yet.
+_NAMES = "names.json"
 _MAX_LIST = 16 * 1024 * 1024
-_SHA = re.compile(r"[0-9a-f]{64}")
 _OLD = re.compile(r"\.old-([0-9a-f]{40}|[0-9a-f]{64})-[0-9a-f]{8}")
 _HALF = re.compile(r"\.half-([0-9a-f]{40}|[0-9a-f]{64})-[0-9a-f]{8}")
 #: ERROR_SHARING_VIOLATION: somebody holds the file open.
@@ -101,6 +105,8 @@ def make_copy(repo: str | Path, commit: str, base: str | Path) -> AppCopy | Stor
         with _at_work(half):  # before the folder is there, so prune never sees it without its lock
             half.mkdir()
             try:
+                with open(half / _NAMES, "x", encoding="utf-8", newline="\n") as out:
+                    out.write(json.dumps(sorted(names)))
                 export_commit(repo, commit, half / _APP)
                 files = {name: _sha256(half / _APP / name) for name in _files(half / _APP)}
                 if files.keys() != names:
@@ -108,6 +114,7 @@ def make_copy(repo: str | Path, commit: str, base: str | Path) -> AppCopy | Stor
                 order = 1 + max((copy.order for copy in _copies(root)), default=0)
                 with open(half / _LIST, "x", encoding="utf-8", newline="\n") as out:
                     json.dump({"schema": _SCHEMA, "commit": commit, "order": order, "files": files}, out)
+                os.unlink(half / _NAMES)
                 os.rename(half, root / commit)  # on Windows this never replaces an existing target
             finally:
                 shutil.rmtree(half, ignore_errors=True)  # only this call's own unfinished folder
@@ -228,14 +235,27 @@ def _drop_half(root: Path, name: str, commit: str) -> None:
     folder = root / name
     _plain(folder)
     inside = set(os.listdir(folder))
-    if inside - {_APP, _LIST} or (_LIST in inside and not stat.S_ISREG(os.lstat(folder / _LIST).st_mode)):
+    lists = inside - {_APP}
+    if lists - {_LIST, _NAMES} or not all(stat.S_ISREG(os.lstat(folder / one).st_mode) for one in lists):
         raise _No("extra_file")
-    if _APP in inside and any(_private(file) for file in _files(folder / _APP)):
+    files = _files(folder / _APP) if _APP in inside else set[str]()
+    if any(_private(file) for file in files):
         raise _No("extra_file")
+    if files and files - (_names(folder) if _NAMES in inside else _record(folder, commit).files.keys()):
+        raise _No("extra_file")  # put there by hand
     # Renamed first, which Windows refuses while a file in it is open: it then stays whole.
     gone = root / f".half-{commit}-{secrets.token_hex(4)}"
     os.rename(folder, gone)
     shutil.rmtree(gone)
+
+
+def _names(folder: Path) -> set[object]:
+    """The files that ``make_copy`` was going to write into this unfinished folder."""
+    with open(folder / _NAMES, "rb") as handle:
+        names: object = json.loads(handle.read(_MAX_LIST).decode("utf-8"))  # cut short, it is no JSON
+    if type(names) is not list:
+        raise _No("bad_list")
+    return {name for name in cast("list[object]", names) if type(name) is str}
 
 
 def _delete(root: Path, name: str, commit: str, allowed: frozenset[str]) -> None:
@@ -376,17 +396,7 @@ def _record(folder: Path, commit: str) -> _Record:
         data: object = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError):
         raise _No("bad_list") from None
-    if type(data) is not dict:
+    found = copy_list(data, commit)
+    if found is None:
         raise _No("bad_list")
-    fields = cast("dict[str, object]", data)
-    if fields.keys() != {"schema", "commit", "order", "files"}:
-        raise _No("bad_list")
-    schema, order, files = fields["schema"], fields["order"], fields["files"]
-    if type(schema) is not int or schema != _SCHEMA or fields["commit"] != commit:
-        raise _No("bad_list")
-    if type(order) is not int or order < 1 or type(files) is not dict:
-        raise _No("bad_list")
-    hashes = cast("dict[str, object]", files)
-    if not all(type(sha) is str and _SHA.fullmatch(sha) for sha in hashes.values()):
-        raise _No("bad_list")
-    return _Record(order, cast("dict[str, str]", hashes))
+    return _Record(*found)
