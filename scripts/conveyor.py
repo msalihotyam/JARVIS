@@ -2657,6 +2657,7 @@ class Conveyor:
         self.push_finish_tried = {}  # PUSHSAFE1: approval name -> when push_finish last looked at it
         self.push_left = {}  # approval name -> what is still undone of a push GitHub already has
         self.push_range = {}  # approval name -> paths of a push not ended yet, for its restart page
+        self.push_held = {}  # approval name -> (header, judged bytes, CI url) of the gate's push not ended yet
         self.ff_paths = []  # paths of the last fast-forward looked at; [] when main held the sha
         self.free_gb = None
         self.inbox = self.base / "inbox"
@@ -10896,7 +10897,7 @@ class Conveyor:
             # this push); push_checks adds what it judged by when it passes
             self.push_facts = {"pause": False, "breaker": False}
             try:
-                why, sha, _ = self.push_checks(f.name, lanes, manual=h["manual"] == "manual")
+                why, sha, url = self.push_checks(f.name, lanes, manual=h["manual"] == "manual")
                 if why is None and sha != f.name[5:45]:
                     why = f"resolved candidate {str(sha)[:7]} is not the header sha {f.name[5:12]}"
                 if why is None:
@@ -10910,6 +10911,7 @@ class Conveyor:
                 if why is None:
                     asked = True
                     self.push_range[f.name] = self.push_paths  # push_end's page
+                    self.push_held[f.name] = (h, judged, url)  # push_end's records, with or without the file
                     # ^{commit}: a bare sha would push a branch or tag of that name instead of the commit
                     rc, out = self.cmd(["git", "push", f"--force-with-lease=refs/heads/main:{self.push_facts['main']}",
                                         "origin", f"{sha}^{{commit}}:refs/heads/main"])
@@ -10929,7 +10931,10 @@ class Conveyor:
                 self.push_finish_tried.pop(f.name, None)
                 break
         names = {f.name for f in files}
-        state = {k: v for k, v in state.items() if k in names}  # approval gone: item gone
+        state = {k: v for k, v in state.items() if k in names or k in self.push_held}  # approval gone: item gone
+        for name in self.push_held.keys() - names:  # no file, but GitHub has it or may have it: not unseen
+            state[name] = {"since": self.now(), **state.get(name, {}),
+                           "reason": self.push_left.get(name, "git push was asked for, not finished yet")}
         if state or self.push_file.exists():
             self.write_atomic(self.push_file, json.dumps(state, indent=2))
 
@@ -10949,15 +10954,15 @@ class Conveyor:
         commit that sha holds. push_end moves an approval only after its records, so one that still stands
         is not finished, and the log keeps the order of main. The gate itself never reads the log. The folder
         is listed again: an approval may have come while the checks ran. One that cannot be read just now
-        stands too, for the sha in its name."""
-        for f in sorted(self.approvals.glob("push-*")):
-            why = None if f.name == name else key1_refusal(f)
+        stands too, for the sha in its name, and so does a held push whose file is gone."""
+        for f in sorted({*self.approvals.glob("push-*"), *(self.approvals / n for n in self.push_held)}):
+            why = None if f.name == name or f.name in self.push_held else key1_refusal(f)
             older = f.name[5:45]
             if f.name != name and (why is None or key1_unread(why, f)) and older != sha and self.holds(sha, older):
                 return f"waits for the older {f.name[:60]}: it is not finished"
         return None
 
-    def push_end(self, f, h, judged):
+    def push_end(self, f, h, judged, url=None):
         """The one end of a push GitHub has (push_finish's): local main holds the sha,
         then the "fast_forward" event, then the "push" event, then the approval moves and the page is
         sent. None when all is done, else what is not (the approval stays and no later step ran).
@@ -10965,6 +10970,9 @@ class Conveyor:
         each reader counts a sha once.
         PUSHSAFE1RLFIX F6: only the approval's judged bytes are archived; another content stays for the next
         look, but the page is sent now: no later look may finish this approval.
+        PUSHSAFE1RLFIX2: url is the CI run the gate judged by (its own push, push_held); None: CI is asked. An
+        approval file that is gone by now changes no record: one line says so. Accepted limit: our process
+        ends before the records AND the file is removed: then nothing here knows of the push.
         F2, accepted limit: ci_runs sees the newest 50 runs of the ci branch, so a cut-off push with more
         than 50 later ones there stays unrecorded, and push_left says so."""
         sha = h["sha"]
@@ -10974,7 +10982,7 @@ class Conveyor:
         if why:
             return why
         kinds = self.unrecorded(sha)
-        if kinds:  # before the first row: a pair must not be left half written
+        if kinds and not url:  # before the first row: a pair must not be left half written
             state, url, why = self.ci_runs(h["ci"], sha)
             if state != "success":
                 return why or f"ci {state}"
@@ -10985,16 +10993,21 @@ class Conveyor:
                     break
             else:
                 return f"the {kind} event did not reach the event log"
-        same = key1_read(f)[2] == judged  # else replaced while CI was asked
+        same = key1_read(f)[2] == judged  # else removed or replaced since it was judged
+        gone = not same and not os.path.lexists(f)
         if same and (why := self.to_done(f)):
             return why  # the page is sent when the approval has moved
+        if gone:
+            self.error(f"push {sha[:7]}: recorded, but the approval file was missing: {f.name}")
+        self.push_held.pop(f.name, None)
         if self.loads_any(self.push_range.pop(f.name, [])):
             self.page(f"main {sha[:7]}: konveyör kodu, panelden yeniden başlat")  # else silent
-        return None if same else "the approval is not the one that was checked"
+        return None if same or gone else "the approval is not the one that was checked"
 
     def push_finish(self):
         """PUSHSAFE1: finish a push that GitHub took, the gate's own or one cut off: push_end for each
-        valid key 1 still in build/approvals/ whose sha origin/main holds, the oldest sha first; one that
+        push_held (its file is not needed) and each valid key 1 still in build/approvals/ whose sha
+        origin/main holds, the oldest sha first; one that
         holds a sha that is not finished waits (side-by-side ones do not: by name). No approval, no event.
         Never pushes, never raises; a look at most once per PUSH_RETRY_S unless a new approval or a failed
         push asks for one."""
@@ -11004,12 +11017,13 @@ class Conveyor:
             ap = self.auto_state()
             if ap is None or ap.get("breaker"):
                 return
-            files = {f.name: f for f in sorted(self.approvals.glob("push-*"))}
+            files = {f.name: f for f in sorted({*self.approvals.glob("push-*"),
+                                                *(self.approvals / name for name in self.push_held)})}
             for memory in (self.push_finish_tried, self.push_left, self.push_range):
                 for name in [n for n in memory if n not in files]:
                     del memory[name]
             valid = [f for f in files.values()  # one that cannot be read just now holds the newer ones
-                     if (why := key1_refusal(f)) is None or key1_unread(why, f)]
+                     if f.name in self.push_held or (why := key1_refusal(f)) is None or key1_unread(why, f)]
             if all(self.now() - self.push_finish_tried.get(f.name, 0) < PUSH_RETRY_S for f in valid):
                 return
             for f in valid:  # all of them: one that is not due may be the older one
@@ -11023,6 +11037,8 @@ class Conveyor:
                 return
             shas = {f.name[5:45] for f in valid}
             shas = {x for x in shas if self.holds(om, x)}
+            for name in [n for n in self.push_held if n[5:45] not in shas]:  # it did not land
+                del self.push_held[name]
             under = {x: {y for y in shas if x != y and self.holds(x, y)} for x in shas}
             undone = set()
             for f in sorted((f for f in valid if f.name[5:45] in shas), key=lambda f: len(under[f.name[5:45]])):
@@ -11044,6 +11060,8 @@ class Conveyor:
 
     def push_finish_one(self, f):
         """One approval whose sha is on origin/main: None when all is done, else what is not."""
+        if held := self.push_held.get(f.name):
+            return self.push_end(f, *held)
         why, h, judged = key1_read(f)  # read again: the fetch took time
         return why or self.push_end(f, h, judged)
 

@@ -20649,7 +20649,8 @@ class TestPushEndGit(PushSafeRepo):
         self.c.pass_once()
 
     def cut_off(self, sha, *by):
-        """GitHub takes sha, our process stops there (no end of the push) and CI cannot be read next time."""
+        """GitHub takes sha, our process stops there (no end of the push; a new one has only the file) and CI
+        cannot be read next time."""
         self.runs = [self.run_row(sha)]
         self.approve(sha, *by)
 
@@ -20660,6 +20661,127 @@ class TestPushEndGit(PushSafeRepo):
         self.c.push_finish()
         self.gate_only(sha)
         self.hook, self.runs = None, []
+        self.restart()
+
+    # ---- PUSHSAFE1RLFIX2: the gate's own push is ended from what it judged, not from the file
+
+    def push_hooked(self, act, when="after", slow=False, sha=None):
+        """One pass's push part for self.prot; act() runs right before or after git push, CI is silent from then."""
+        sha = sha or self.prot
+        self.runs = [self.run_row(sha)]
+        self.approve(sha, by="manual", reason="Salih said onay")
+
+        def hook(at, args):
+            if args[:2] == ["git", "push"]:
+                if at == when:
+                    act()
+                    self.runs = []
+                if at == "after" and slow:
+                    raise TimeoutError("slow")
+        self.hook = hook
+        self.gate(sha)
+        self.hook = None
+
+    def gone_lines(self):
+        return [e["message"] for e in self.ev("error") if "the approval file was missing" in e["message"]]
+
+    def assert_ended_without_file(self, sha):
+        self.assertEqual((self.at(), self.rows()), ((sha, sha), [("fast_forward", sha), ("push", sha)]))
+        push, = self.ev("push")
+        self.assertEqual((push["approval"], push["ci_run"]),
+                         (self.key_file.name, "https://github.com/x/y/actions/runs/7"))
+        self.assertEqual((len(self.restart_pages()), len(self.gone_lines()), len(self.sent())), (1, 1, 1))
+        self.assertIn(sha[:7], self.gone_lines()[0])
+        self.assertEqual((self.c.push_held, self.c.push_left, self.c.push_range), ({}, {}, {}))
+
+    def test_an_approval_removed_during_the_push_is_still_recorded(self):
+        """CDX-PUSHSAFE1RLFIX F2: both events, the page and one line that the file was missing."""
+        for when, slow in (("before", False), ("after", False), ("after", True)):
+            with self.subTest(when=when, slow=slow):
+                sha = self.side_of("main", f"x-{when}-{slow}", "scripts/conveyor.py")
+                before = len(self.events())
+                self.pushes.clear()
+                self.calls.clear()
+                with mock.patch.object(self, "events", lambda every=self.events, n=before: every()[n:]):
+                    self.push_hooked(lambda: self.key_file.unlink(), when, slow, sha)
+                    self.assertEqual(self.rows(), [("fast_forward", sha), ("push", sha)])  # in the same pass
+                    for _ in range(2):  # the page goes out with the next pass, and nothing twice
+                        self.later()
+                        self.assert_ended_without_file(sha)
+                    self.assertEqual(self.c.load_state(self.c.push_file, {}), ({}, None))
+
+    def test_a_removed_approval_is_finished_by_a_later_look(self):
+        """The first look cannot end it: a dirty checkout, a fetch that fails, a stop flag."""
+        def dirty():
+            (self.repo / "scripts").mkdir(exist_ok=True)
+            (self.repo / "scripts" / "conveyor.py").write_bytes(b"mine\n")
+            return lambda: (self.repo / "scripts" / "conveyor.py").unlink()
+
+        def no_fetch():
+            real = self.c.cmd
+            self.c.cmd = lambda a, **kw: (1, "down") if a[:2] == ["git", "fetch"] else real(a, **kw)
+            return lambda: setattr(self.c, "cmd", real)
+
+        def pause():
+            (self.c.base / "PAUSE").touch()
+            return lambda: (self.c.base / "PAUSE").unlink()
+        for n, stop in enumerate((dirty, no_fetch, pause)):
+            with self.subTest(stop=stop.__name__):
+                if n:
+                    self.t += conveyor.PUSH_RETRY_S
+                sha = self.side_of("main", f"later-{n}", f"scripts/conveyor{n}.py") if n else self.prot
+                before, undo = len(self.events()), []
+                self.pushes.clear()
+                self.calls.clear()
+                with mock.patch.object(self, "events", lambda every=self.events, n=before: every()[n:]), \
+                        mock.patch.object(self.c, "loads_any", bool):
+                    self.push_hooked(lambda: (self.key_file.unlink(), undo.append(stop())), sha=sha)
+                    self.later()
+                    self.assertEqual((self.at()[1], self.rows(), self.restart_pages()), (sha, [], []))
+                    if stop is not pause:  # not unseen while it waits (PAUSE: the gate does not run)
+                        self.assertIn("already on origin/main, not finished" if stop is dirty else "not finished yet",
+                                      self.c.load_state(self.c.push_file, {})[0][self.key_file.name]["reason"])
+                    undo[0]()
+                    self.later()
+                    self.later()
+                    self.assert_ended_without_file(sha)
+                    self.assertEqual(self.c.load_state(self.c.push_file, {}), ({}, None))
+
+    def test_neg_a_removed_approval_whose_push_did_not_land_leaves_no_record(self):
+        def act():
+            self.key_file.unlink()
+            self.g("--git-dir", str(self.remote), "update-ref", "refs/heads/main", self.other)
+        self.push_hooked(act, "before")
+        self.assertEqual((self.at(), self.rows(), self.gone_lines()), ((self.start, self.other), [], []))
+        self.assertEqual(self.c.push_held, {})
+        self.g("push", "-q", "-f", "origin", f"{self.prot}:refs/heads/main")  # by hand, later: not the gate's
+        for _ in range(2):
+            self.later()
+        self.assertEqual((self.rows(), self.restart_pages(), self.c.push_range), ([], [], {}))
+
+    def test_an_approval_replaced_during_the_push_stays_and_the_judged_one_is_recorded(self):
+        self.push_hooked(lambda: self.key_file.write_bytes(b"other\n"))
+        self.assertEqual((self.at(), self.rows()),
+                         ((self.prot, self.prot), [("fast_forward", self.prot), ("push", self.prot)]))
+        self.assertEqual((self.key_file.read_bytes(), self.gone_lines()), (b"other\n", []))
+        self.assertEqual((self.c.push_held, self.c.push_left[self.key_file.name]),
+                         ({}, "already on origin/main, not finished: the approval is not the one that was checked"))
+        self.later()  # judged by itself now
+        self.assertTrue((self.key_file.parent / "done" / f"{self.key_file.name}.refused").is_file())
+        self.assertEqual((len(self.rows()), len(self.restart_pages()), len(self.sent())), (2, 1, 1))
+
+    def test_the_gates_own_push_asks_ci_no_second_time(self):
+        self.push_hooked(lambda: None)
+        self.assert_finished(self.prot)
+        self.assertEqual((self.ev("push")[0]["ci_run"], self.gone_lines()),
+                         ("https://github.com/x/y/actions/runs/7", []))
+
+    def test_a_newer_push_waits_for_the_older_one_whose_approval_is_gone(self):
+        old = self.good
+        self.c.push_held["push-" + old + "-int1"] = ({"sha": old, "ci": "ci/int1"}, b"x", "u")
+        self.assertIn(f"waits for the older push-{old}", self.c.push_waits("push-new", self.side_of(old, "n2", "c.txt")))
+        self.assertIsNone(self.c.push_waits("push-new", self.other))  # it does not hold the older one
+        self.assertIsNone(self.c.push_waits("push-new", old))
 
     def test_neg_origin_that_moves_during_the_checks_is_not_pushed_over(self):
         """PUSHSAFE1FIX4 F1: the candidate descends from the new origin/main too, so only the lease refuses."""
