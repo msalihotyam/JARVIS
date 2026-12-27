@@ -14,7 +14,8 @@ redact is the TALKREDACT2 content filter, injected (repo guards keep its module
 name and the client's out of this file, as in "Telefona gönder"); a missing one
 is refused, never defaulted open. names(reply key) -> file names is optional
 (BRAINOUTCHIP1): a valid answer adds one last "Dosya: ..." line to a reply's copy, names
-only, never a path or the files' content.
+only, never a path or the files' content. XLSXPHONE1: states(reply key, that same names tuple) -> one state word per
+name is optional; it adds the window's label behind each workbook on that line, and any doubt keeps the names only.
 TGFMT1B: a reply's bold, italic, code and small tables go as real formatting; any doubt sends
 the plain copy, the text exactly as written. A star, underscore or backtick that may be no markup is doubt.
 TGPHOTO1: pictures is optional: draw(source) -> PNG bytes | None and send(picture, chat_id) -> bool. With it a
@@ -52,6 +53,8 @@ _FATAL = (KeyboardInterrupt, SystemExit)
 _CHAT_LIMIT = 2**53
 _MAX_DIGITS = 9  # an attempt number suffix "#<n>" has at most this many digits
 _FIXED = {"refused": tb.REFUSED_TEXT, "failed": tb.FAILED_TEXT}
+# XLSXPHONE1: a workbook's check in the window's own words (a test keeps them equal)
+_STATE_LABELS = {"verified": "doğrulandı", "unverified": "üretildi, doğrulanmadı", "": "bilinmiyor"}
 _WORD_CAP = 40  # FAILSHOW1: a failed reply's word from words(key) is used only up to this length
 # PPTG1: the window's own failure words; the first line of a failed reply's word must be one of them.
 _WORDS = frozenset(("meşgul", "zaman aşımı", "beyin hatası", "Dora kapısı", "boş yanıt", "okunamadı",
@@ -125,7 +128,7 @@ class _Run:
 
     def __init__(self, delivery_log, client, chat_id, budget, now, redact, names=None):
         self.log, self.client, self.chat_id, self.left, self.now = delivery_log, client, chat_id, budget, now
-        self.redact, self.names, self.words = redact, names, None
+        self.redact, self.names, self.words, self.states = redact, names, None, None
         self.budget, self.pictures, self.documents, self.shown = budget, None, None, ()
 
     def _spend(self, need):
@@ -372,6 +375,16 @@ def _defang(names):
     return [n.replace(".", "[.]") for n in names]
 
 
+def _stated(names, states):
+    """The names with the state label behind each workbook, or None when any state is in doubt."""
+    if type(states) is not tuple or len(states) != len(names):
+        return None
+    if not all(type(state) is str and state in _STATE_LABELS for state in states):
+        return None
+    return tuple(f"{n} ({_STATE_LABELS[state]})" if n.lower().endswith(".xlsx") else n
+                 for n, state in zip(names, states))
+
+
 def _units(text):
     return len(text.encode("utf-16-le", "surrogatepass")) // 2  # Telegram counts offsets in UTF-16 units
 
@@ -381,11 +394,15 @@ def _copy(line, run):
 
     PPTG1: only the first line of a failed reply's word is checked against _WORDS, because its one producer
     (LocalService.fail_word_for) puts nothing but its fixed retry line after it."""
-    plain, text, names = _plain_copy(line, run)
+    plain, text, names, tails = _plain_copy(line, run)
     run.shown = names  # the names this copy shows: only these files may follow it
     if line.kind != "reply" or not plain or _held(plain):  # a held or refused copy is never tried again
         return plain
-    return _call(lambda: _formatted(line.key, text, names, plain, run)) or plain
+    for n in range(0, len(tails), 2):  # a state line that keeps the markup out gives way to the names line
+        got = _call(lambda: _formatted(line.key, text, tails[n:], plain, run))
+        if got:
+            return got
+    return plain
 
 
 def _card_lines(text):
@@ -531,8 +548,10 @@ def _only_markup_dropped(text, shown):
     return again == shown
 
 
-def _formatted(key, text, names, plain, run):
-    """The formatted requests, or None on any doubt; the filter has already passed the text as written."""
+def _formatted(key, text, tails, plain, run):
+    """The formatted requests, or None on any doubt; the filter has already passed the text as written.
+
+    tails[0] is the "Dosya:" line that is shown ("" for none); the text must pass the filter beside every one."""
     text = _links(_charts(text, _chart_text)).replace("\r\n", "\n").replace("\r", "\n")  # as the plain copy
     if any((_fence(line) or "`")[0] == "~" for line in _flat(text).split("\n")):
         return None  # the formatter does not know "~~~" fences and would read their code as markup
@@ -541,9 +560,9 @@ def _formatted(key, text, names, plain, run):
         return None
     if _card_lines(shown) != _card_lines(text):  # an approval card's line goes out exactly as the wire checked it
         return None
-    whole = shown + _tail(_defang(names)) if names else shown  # a file name is never read as markup
+    whole = shown + tails[0]  # a file name is never read as markup
     # dropped markup can join a secret the filter did not see ("pass**word**: x"): scan what is shown
-    if not _clean(whole, run.redact) or names and not _clean(shown + _tail(names), run.redact):
+    if not all(_clean(shown + tail, run.redact) for tail in tails):
         return None
     actions = plan_mirror({"id": key, "source": "pc", "who": "jarvis", "kind": "text", "needs_you": False,
                            "text": whole, "delivered": {"pc": True}})
@@ -554,7 +573,7 @@ def _formatted(key, text, names, plain, run):
     bodies = [action["text"].removeprefix(head) for action, head in zip(actions, heads)]
     if "".join(bodies) != whole:  # the split added fence lines: the offsets no longer hold
         return None
-    if names and not bodies[-1].endswith(_tail(_defang(names))):
+    if not bodies[-1].endswith(tails[0]):
         return None
     out, start, placed = [], 0, 0
     for head, body in zip(heads, bodies):
@@ -570,7 +589,8 @@ def _formatted(key, text, names, plain, run):
 
 
 def _plain_copy(line, run):
-    """(requests, text, names on it) with the text as written.
+    """(requests, text, names on it, tails) with the text as written; tails holds the shown and the raw form of
+    the "Dosya:" line, the one with the states first, or "" alone.
 
     BRAINOUTCHIP1: a clean reply gains one last line naming the written files; a held reply, a flagged
     names line or one the outbound guard refuses leaves the reply's own copy unchanged."""
@@ -581,20 +601,32 @@ def _plain_copy(line, run):
             text = word  # PPTG1: an unknown word keeps FAILED_TEXT
     plain = _requests(text, line.key, run.chat_id, run.redact)
     if line.kind != "reply" or type(text) is not str or not callable(run.names) or not plain or _held(plain):
-        return plain, text, ()
+        return plain, text, (), ("",)
     got = _call(lambda: run.names(line.key))
-    if not _names_ok(got):
-        return plain, text, ()
-    tail = _tail(_defang(got))
+    named = _with_line(line.key, text, got, plain, run) if _names_ok(got) else None
+    if named is None:
+        return plain, text, (), ("",)
+    tails = _tail(_defang(got)), _tail(got)
+    # XLSXPHONE1: only a names line that passed may gain the states; a doubt about them keeps it as it is
+    items = _stated(got, _call(lambda: run.states(line.key, got)))
+    longer = _with_line(line.key, text, items, plain, run) if items else None
+    if longer is None:
+        return named, text, got, tails
+    return longer, text, got, (_tail(_defang(items)), _tail(items)) + tails
+
+
+def _with_line(key, text, items, plain, run):
+    """The requests of text with one last line naming items, or None when it is flagged, refused or longer."""
+    tail = _tail(_defang(items))
     # the "[.]" defang can hide a dotted secret (api.key=..., a JWT) from the filter: scan the raw names too
-    if not _clean(text + tail, run.redact) or not _clean(text + _tail(got), run.redact):
-        return plain, text, ()
-    named = _requests(text + tail, line.key, run.chat_id, run.redact)
+    if not _clean(text + tail, run.redact) or not _clean(text + _tail(items), run.redact):
+        return None
+    named = _requests(text + tail, key, run.chat_id, run.redact)
     # the names ride whole on the last message and never change how many messages the reply takes
     if (not named or _held(named) or len(named) != len(plain)
             or not str(named[-1].body.get("text")).endswith(tail)):
-        return plain, text, ()
-    return named, text, got
+        return None
+    return named
 
 
 def _names_ok(names):
@@ -740,22 +772,23 @@ def _open(reply_lines, delivery_log, client, clock, settings, redact, names=None
 
 
 def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None,
-         pictures=None, documents=None):
+         pictures=None, documents=None, states=None):
     """Send the phone copy of each reply without a delivery record, oldest first, within budget.
     words: optional reply key -> short word for a failed reply (FAILSHOW1); None keeps FAILED_TEXT.
     pictures: optional port for charts and large tables (TGPHOTO1); None keeps them text.
-    documents: optional port for the files a reply names (TGDOC1); None sends the names only."""
+    documents: optional port for the files a reply names (TGDOC1); None sends the names only.
+    states: optional reply key, names -> a state word per name (XLSXPHONE1); None shows the names alone."""
     return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact, names, words,
-                    pictures, documents)
+                    pictures, documents, states)
 
 
 def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None, pictures=None,
-          documents=None):
+          documents=None, states=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, cap = got
-    run.words, run.pictures, run.documents = words, pictures, documents
+    run.words, run.pictures, run.documents, run.states = words, pictures, documents, states
     order = sorted((line.time, k) for k, line in replies.items()
                    if "attempt:" + k not in keys and "skipped:" + k not in keys)
     # A notice covers the replies read up to its anchor (log position, not time: a late write can
@@ -791,19 +824,19 @@ def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None
 
 
 def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None,
-           pictures=None, documents=None):
+           pictures=None, documents=None, states=None):
     """The only way to try a reply again: a numbered new attempt, same order and words as step()."""
     return _guarded(_resend, key, reply_lines, delivery_log, client, clock, settings, redact, names, words,
-                    pictures, documents)
+                    pictures, documents, states)
 
 
 def _resend(key, reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None, pictures=None,
-            documents=None):
+            documents=None, states=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, _ = got
-    run.words, run.pictures, run.documents = words, pictures, documents
+    run.words, run.pictures, run.documents, run.states = words, pictures, documents, states
     if type(key) is not str or key not in replies:
         return Refusal("no_such_reply")
     n = max(_numbers(key, keys), default=0) + 1

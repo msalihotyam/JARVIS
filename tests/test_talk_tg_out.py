@@ -11,7 +11,8 @@ from unittest import mock
 from jarvis import talk_boundary as tb
 from jarvis import talk_tg_out as out
 from jarvis import talk_tg_wire as wire
-from jarvis.face import local_service
+from jarvis.face import local_service, view
+from jarvis.face import port as face_port
 from jarvis.talk_redact import FIXED_LINE, redact
 from jarvis.telegram_client import ALLOWED_METHODS, Failed, Ok, Refused
 from tests.adversarial import HOSTILE_TEXT
@@ -1455,6 +1456,114 @@ class LinkMarkTest(unittest.TestCase):
         self.assertIn(f"100. Adım 100: a100 (.py) okundu.\n{out.LINK_MARK}\n101. ", shown)
         for odd in ("[](" * 2600, "[a](b.co)" * 880, "a.co " * 1600, "(" * 3990 + "a.co" + ")" * 3990):
             self.assertNotIn("a.co", out._links(odd))
+
+
+MESSAGE = 4000  # the characters of one Telegram message (jarvis.talk_outbound.CAPS)
+BOOKS = ("a.xlsx", "B.XLSX", "c.xlsx", "d.md")
+STATES = ("verified", "unverified", "", "verified")
+NAMES_LINE = "\nDosya: a[.]xlsx, B[.]XLSX, c[.]xlsx, d[.]md"
+STATE_LINE = ("\nDosya: a[.]xlsx (doğrulandı), B[.]XLSX (üretildi, doğrulanmadı), c[.]xlsx (bilinmiyor), d[.]md")
+
+
+class StateLineTest(unittest.TestCase):
+    """XLSXPHONE1: the check state of a written workbook stands on the "Dosya:" line; any doubt leaves the names."""
+
+    def bodies(self, text="cevap", flt=clean, files=BOOKS, states=lambda _key, _names: STATES, **kw):
+        log, client, _events = ports()
+        out.step([reply(1, text)], log, client, Clock(), S, redact=flt, names=lambda _key: files, states=states, **kw)
+        return [body for _method, body in client.calls]
+
+    def texts(self, *args, **kw):
+        return [body["text"] for body in self.bodies(*args, **kw)]
+
+    def test_bad_state_falls_back_to_names_only(self):
+        word = type("Word", (str,), {})("verified")
+        pair = type("Pair", (tuple,), {})(STATES)
+        for bad in (None, (), list(STATES), "vvvv", 5, {}, pair, STATES[:3], STATES + ("",), (None,) * 4, (1,) * 4,
+                    ([],) * 4, (b"verified",) * 4, STATES[:3] + (word,), STATES[:3] + ("VERIFIED",),
+                    STATES[:3] + ("verified ",), STATES[:3] + ("doğrulandı",), ("failed",) + STATES[1:]):
+            with self.subTest(states=repr(bad)):
+                self.assertEqual(self.texts(states=lambda _key, _names: bad), ["cevap" + NAMES_LINE])
+
+        def boom(_key, _names):
+            raise RuntimeError("states")
+        for port in (None, boom, lambda: STATES, 5):
+            with self.subTest(port=repr(port)):
+                self.assertEqual(self.texts(states=port), ["cevap" + NAMES_LINE])
+
+    def test_longer_line_never_adds_a_message(self):
+        longest = MESSAGE - len(STATE_LINE)
+        self.assertEqual(self.texts("x" * longest), ["x" * longest + STATE_LINE])
+        self.assertEqual(self.texts("x" * (longest + 1)), ["x" * (longest + 1) + NAMES_LINE])
+        full = MESSAGE - len(NAMES_LINE)
+        for size in (longest - 1, longest + 2, full, full + 1, MESSAGE, MESSAGE + 1):
+            with self.subTest(size=size):
+                self.assertEqual(len(self.texts("x" * size)), len(self.texts("x" * size, files=())))
+
+    def test_a_line_that_does_not_arrive_whole_is_dropped(self):
+        real = out.plan_mirror
+        for lost, want in (("doğrulandı", "cevap" + NAMES_LINE), ("Dosya", "cevap")):
+            with self.subTest(lost=lost), mock.patch.object(
+                    out, "plan_mirror", lambda entry: [dict(a, text=a["text"].replace(lost, "")) for a in real(entry)]):
+                self.assertEqual(self.texts(), [want])
+
+    def test_flagged_line_is_dropped(self):
+        for word in ("doğrulandı", "üretildi", "bilinmiyor", "a[.]xlsx (", "a.xlsx ("):
+            with self.subTest(flagged=word):
+                self.assertEqual(self.texts(flt=flags(lambda text: word in text)), ["cevap" + NAMES_LINE])
+        self.assertEqual(self.texts(flt=flags(lambda text: "Dosya" in text)), ["cevap"])
+
+    def test_a_label_never_hides_what_the_names_line_alone_shows(self):
+        for part in ("a.xlsx, B", "a[.]xlsx, B"):  # the labels stand between the two names
+            with self.subTest(part=part):
+                self.assertEqual(self.texts(flt=flags(lambda text: part in text)), ["cevap"])
+
+    def test_formatted_text_passes_the_filter_beside_every_line(self):
+        # "**ki** li" is "ki li" only once the markup is gone, so only the formatted scan can see the pair
+        for tail in (NAMES_LINE, NAMES_LINE.replace("[.]", ".")):
+            with self.subTest(tail=tail):
+                self.assertEqual(self.texts("**ki** li", flt=flags(lambda text: "ki li" + tail in text)),
+                                 ["**ki** li" + STATE_LINE])
+
+    def test_a_state_line_that_spoils_the_markup_gives_way_to_the_names_line(self):
+        body, = self.bodies("**ki** li", flt=flags(lambda text: "ki li" in text and "doğrulandı" in text))
+        self.assertEqual((body["text"], marked(body)), ("ki li" + NAMES_LINE, [("bold", "ki")]))
+
+    def test_state_is_on_the_file_line(self):
+        self.assertEqual(self.texts(), ["cevap" + STATE_LINE])
+        self.assertEqual(self.texts(flt=redact), ["cevap" + STATE_LINE])
+        body, = self.bodies("**Bitti**")
+        self.assertEqual((body["text"], marked(body)), ("Bitti" + STATE_LINE, [("bold", "Bitti")]))
+        parts = self.texts("x" * (MESSAGE + 50))
+        self.assertEqual([STATE_LINE in part for part in parts], [False, True])
+
+    def test_a_reply_without_a_workbook_keeps_its_line(self):
+        self.assertEqual(self.texts(files=("a.md", "b.xlsx.csv"), states=lambda *_a: ("verified", "unverified")),
+                         ["cevap\nDosya: a[.]md, b[.]xlsx[.]csv"])
+
+    def test_the_port_is_asked_with_the_key_and_the_same_names(self):
+        seen = []
+        self.texts(states=lambda key, names: seen.append((key, names)) or STATES)
+        self.assertEqual([key for key, _names in seen], ["reply:r1"])
+        self.assertIs(seen[0][1], BOOKS)
+
+    def test_resend_shows_the_state_too(self):
+        log, client, _events = ports()
+        out.resend("reply:r1", [reply(1)], log, client, Clock(), S, redact=clean, names=lambda _key: BOOKS,
+                   states=lambda _key, _names: STATES)
+        self.assertEqual([body["text"] for _method, body in client.calls], ["cevap" + STATE_LINE])
+
+    def test_the_files_still_follow_by_their_plain_names(self):
+        docs = Docs()
+        self.texts(documents=docs)
+        self.assertEqual([name for name, _chat in docs.sent], list(BOOKS))
+
+    def test_the_words_are_the_window_s(self):
+        self.assertEqual(out._STATE_LABELS, view.STATE_LABELS)
+        self.assertEqual(set(out._STATE_LABELS), set(face_port.CHIP_STATES))
+        for name in BOOKS + ("x.xlsx.md", "xlsx", "a.xls", "a.XlSx"):
+            with self.subTest(name=name):
+                self.assertEqual(out._stated((name,), ("verified",)) != (name,), face_port.is_workbook(name))
 
 
 if __name__ == "__main__":

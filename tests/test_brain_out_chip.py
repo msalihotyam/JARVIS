@@ -398,6 +398,14 @@ class BookBrain(OutBrain):
         return dataclasses.replace(got, output_states=states) if type(got) is brain_port.Reply else got
 
 
+class TurnBrain(OutBrain):
+    """XLSXPHONE1: each turn writes a workbook named after its question, with that question's own state."""
+
+    def ask(self, text, entry=""):
+        got, state = super().ask(text, entry), {"bir": brain_port.VERIFIED, "iki": brain_port.UNVERIFIED}.get(text, brain_port.UNKNOWN)
+        return dataclasses.replace(got, outputs=(text + ".xlsx",), output_states=(state,))
+
+
 class _Drawn:
     """Wraps the host's view push: each drawn view notifies a Condition, so the test waits on events, not time."""
 
@@ -417,7 +425,7 @@ class ServiceHostChipTest(unittest.TestCase):
     DECISION (BRAINOUTCHIP1R-PSFIX): a brain-output chip keeps origin "" - port.CHIP_ORIGINS defines "" as
     "no attachment behind the chip", which is what a written output name is; no attachment id, no phone state."""
 
-    def round_trip(self, brain):
+    def round_trip(self, brain, **more):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         ticks, cond = [1000.0], threading.Condition()
@@ -437,8 +445,9 @@ class ServiceHostChipTest(unittest.TestCase):
                    save=lambda *_a: None, save_address=lambda *_a: None)
         parts = {"store": lambda: store, "brain": brain, "clock": clock, "wall": lambda: 1_700_000_000,
                  "service": service, "serve": serve, "server_options": {},
-                 "dictation": tsh._no_home_dictation, "tts": tsh._no_tts}
-        host = service_host.build(Path(tmp.name), service_config.ServiceConfig(), parts)
+                 "dictation": tsh._no_home_dictation, "tts": tsh._no_tts, **more}
+        config = service_config.ServiceConfig(telegram_enabled="telegram" in more)
+        host = service_host.build(Path(tmp.name), config, parts)
         self.assertIsNone(host.start())
         self.addCleanup(host.stop, 5.0)
         svc = host._service
@@ -486,6 +495,73 @@ class ServiceHostChipTest(unittest.TestCase):
             self.assertEqual([c.state for c in row.chips], ["verified", "unverified", "", ""])
             self.assertEqual([view.chip_dict(c).get("stateLabel") for c in row.chips],
                              ["doğrulandı", "üretildi, doğrulanmadı", "bilinmiyor", None])
+
+
+    def phone(self):
+        """(extra parts, the texts sent, its Condition): the host's real phone step over a client that records."""
+        sent, cond, records = [], threading.Condition(), {}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        def call(_method, body):
+            with cond:
+                sent.append(body.get("text"))
+                cond.notify_all()
+            return ttg.Ok({})
+
+        def append(key, line):
+            with cond:
+                return "exists" if records.setdefault(key, line) is not line else "ok"
+        tg = {"client": NS(call=call, upload=lambda *_a: ttg.Ok({})), "chat_id": 4242, "redact": ttg.redact,
+              "tg_inbox": NS(take=lambda _n: [], ack=lambda _h: True),
+              "delivery_log": NS(append=append, read=lambda *_a: [dict(r) for r in list(records.values())])}
+        return {"telegram": lambda *_a: tg, "phone_interval": 0.01, "out_root": lambda *_a: tmp.name}, sent, cond
+
+    def test_the_phone_line_carries_the_state_the_windows_show(self):
+        """XLSXPHONE1, C12b: one turn on service_host.build; local and remote chips and the phone copy agree."""
+        more, sent, cond = self.phone()
+        _host, remote_row, local_row = self.round_trip(BookBrain, **more)
+        with cond:
+            self.assertTrue(cond.wait_for(lambda: sent, 60))
+        self.assertEqual(sent[0], "pong\nDosya: a[.]xlsx (doğrulandı), b[.]xlsx (üretildi, doğrulanmadı), "
+                                  "c[.]xlsx (bilinmiyor), d[.]md")
+        for row in (remote_row, local_row):
+            self.assertEqual([view.chip_dict(c).get("stateLabel") for c in row.chips],
+                             ["doğrulandı", "üretildi, doğrulanmadı", "bilinmiyor", None])
+
+    def test_a_brain_without_states_leaves_the_phone_line_as_it_was(self):
+        more, sent, cond = self.phone()
+        host, _remote, local = self.round_trip(OutBrain, **more)
+        with cond:
+            self.assertTrue(cond.wait_for(lambda: sent, 60))
+        self.assertEqual(sent[0], "pong\nDosya: a[.]md, b[.]csv")
+        self.assertEqual(host._states(local.entry_id, ("a.md", "b.csv")), ())  # equal, but not that turn's own tuple
+        host._port_brain = None
+        self.assertEqual(host._states(local.entry_id, TWO), ())
+
+    def test_race_two_devices_ask_and_each_line_keeps_its_own_state(self):
+        """CK10: the PC's window and a paired phone ask at once; no line shows the other turn's state."""
+        more, sent, cond = self.phone()
+        host, _remote, _local = self.round_trip(TurnBrain, **more)
+        h, gate = Harness(self, service=host._service), threading.Barrier(2)
+        _dev, key = h.pair("phone")
+
+        def local(text):
+            gate.wait(60)
+            host._service.send({"name": "send_text", "text": text}, device=fport.LOCAL_DEVICE)
+
+        def remote(text):
+            gate.wait(60)
+            h.ask(req("POST", "/command", wire.encode_command(fport.Command("send_text", text=text)), key=key))
+        threads = [threading.Thread(target=local, args=("bir",)), threading.Thread(target=remote, args=("iki",))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        with cond:
+            self.assertTrue(cond.wait_for(lambda: len(sent) >= 3, 60), sent)
+        self.assertEqual(sorted(sent), ["pong\nDosya: bir[.]xlsx (doğrulandı)", "pong\nDosya: hi[.]xlsx (bilinmiyor)",
+                                        "pong\nDosya: iki[.]xlsx (üretildi, doğrulanmadı)"])
 
 
 class PhoneTest(unittest.TestCase):
