@@ -195,14 +195,13 @@ class SetupTests(unittest.TestCase):
         return wire.decode_command_response(body)[0]
 
     def test_neg_a_remote_window_is_refused_before_the_service(self):
-        """Both windows see the alert; until E3SERVICE1 decides otherwise only the local one may send alert_seen."""
-        self.assertNotIn("alert_seen", net_server.REMOTE_COMMANDS)
+        """Both windows see the alert; a remote one (E3SEEN2) may close that alert and no other."""
         h = Harness(self, local=True, service=DeviceFake((shown(ALERT),)))
         _device, key = h.pair()
         for peer in (TAIL, net_server.LOOPBACK):
             status, body = h.ask(req("GET", "/view?since=0", key=key), peer)
             self.assertEqual((200, ALERT), (status, wire.decode_view(body)[2].alert))
-            self.assertEqual(port.Refusal("local_only"), self.seen(h, ALERT["id"], key, peer))
+            self.assertEqual(port.Refusal("unknown_alert"), self.seen(h, OTHER["id"], key, peer))
         self.assertEqual(([], []), (h.service.commands, h.service.refused))
 
     def test_neg_a_press_on_a_replaced_alert_is_refused(self):

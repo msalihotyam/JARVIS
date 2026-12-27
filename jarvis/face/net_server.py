@@ -36,7 +36,8 @@ REMOTE_COMMANDS = frozenset({"send_text", "stop_job", "set_mode", "talk_start", 
                              "attach_blob", "detach", "attachment_to_phone", "speak_request", "speak_stop", "conveyor_control",
                              "show_older", "show_newest", "remaining_add", "remaining_remove",  # FACECILA4C: paging, the requesting device only
                              "output_get",  # CHATFILEGATE1: a reply's file into the requesting device's own outbox
-                             "topic_open"})  # TOPICWIRE1RL: an id of the shown list only, as from the local window
+                             "topic_open",  # TOPICWIRE1RL: an id of the shown list only, as from the local window
+                             "alert_seen"})  # E3SEEN2: "Gördüm" for the alert shown now; it closes that alert, nothing else
 _OWN_COMMANDS = frozenset({"remaining_start", "card_tap"})  # AC2WIRE2: this PC's window only, never in REMOTE_COMMANDS
 ROUTES = frozenset({("POST", "/pair"), ("GET", "/view"), ("POST", "/command"), ("POST", "/blob")})
 JSON_TYPES = frozenset({"application/json", "application/json; charset=utf-8", "application/json;charset=utf-8"})
