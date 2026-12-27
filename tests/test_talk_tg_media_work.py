@@ -574,16 +574,37 @@ class QueueWaitTest(Base):
         return self.q.finished(-1, 9)[0]
 
     def test_wait_in_queue_does_not_use_up_the_time_limit(self):
-        # every clock call is 50 s: 40 polls in the queue are far past the 150 s limit
+        # every clock call is 40 s: 40 polls in the queue are far past the 150 s limit, inside the 30 minutes of waiting
+        def slow():
+            now = itertools.count(0, 40)
+            return lambda: next(now)
         stt = LimitStt([None] * 40 + [130], [PENDING] * 42 + [done("selam")])
-        entry = self.run_voice(stt)
+        entry = self.run_voice(stt, clock=slow())
         self.assertEqual((entry.state, entry.item["text"]), ("done", "sesli not: selam"))
         stt = LimitStt([None] * 40 + [130])  # once work starts, the limit holds
         self.q.close()
         self.q = talk_tg_media_queue.MediaQueue(self.root / "talk" / "state" / "second.jsonl")
-        entry = self.run_voice(stt)
+        entry = self.run_voice(stt, clock=slow())
         self.assertEqual((entry.state, entry.reason), ("failed", "timeout"))
         self.assertGreater(stt.asked, 40)
+
+    def test_a_message_that_never_starts_ends_as_a_timeout_after_thirty_minutes(self):
+        now, seen = itertools.count(0, 10), []
+        stt = LimitStt([None] * 400 + [130])  # without a limit of its own the wait would run past 4000 s
+        entry = self.run_voice(stt, clock=lambda: seen.append(next(now)) or seen[-1])
+        self.assertEqual((entry.state, entry.reason), ("failed", "timeout"))
+        self.assertEqual(seen[-1] - seen[0], 1800)
+        self.assertEqual(stt.limits[0], None)  # it never left the queue
+        self.assertEqual((self.lines, stt.forgot), ([work.VOICE_LINE], ["a" * 32]))
+        self.assertEqual(self.left("talk", "state", "tg_voice"), [])
+
+    def test_a_job_that_starts_late_in_the_wait_keeps_its_whole_run(self):
+        now, seen = itertools.count(0, 10), []
+        stt = LimitStt([None] * 170 + [130])  # taken after about 1700 s
+        entry = self.run_voice(stt, clock=lambda: seen.append(next(now)) or seen[-1])
+        self.assertEqual((entry.state, entry.reason), ("failed", "timeout"))
+        self.assertGreaterEqual(seen[-1], 1700 + 150 + 130)  # past the 30 minutes, to the end of its own limit
+        self.assertLess(seen[-1], 2100)
 
     def test_false_duration_does_not_stretch_the_limit(self):
         for stt in (Stt([PENDING]), LimitStt([130])):
@@ -632,6 +653,16 @@ class QueueWaitTest(Base):
                 self.assertEqual((port.engine_limit(job), inner.engine_limit(job)), (want, want))
         self.assertEqual(voice_decode.DecodingTranscriber(object(), None, self.root).engine_limit(first), 0.0)
 
+    def test_the_first_job_still_waits_until_the_worker_takes_it(self):
+        inner = talk_stt.Transcriber(
+            lambda path: "draft", tstt.identity, lambda: 1, self.root / "talk" / "stt", talk_stt.Limits())
+        self.addCleanup(inner.close)
+        port = voice_decode.DecodingTranscriber(inner, None, self.root / "tmp")
+        with inner._condition:  # the worker needs it to take the job, so nothing has ever run here
+            job = port.submit(tstt.wav(), source="phone")
+            self.assertIs(type(job), str)
+            self.assertEqual((port.engine_limit(job), inner.engine_limit(job)), (None, None))
+
 
 class OtherChatTest(Base):
     def test_same_id_of_another_chat_is_not_taken(self):
@@ -647,6 +678,24 @@ class OtherChatTest(Base):
         self.assertTrue(src.taken(1))
         again = work.MediaSource(self.q, cursor)  # the cursor file holds no chat: after a restart the id decides
         self.assertTrue(again.taken(1, 8))
+
+    def test_an_identity_that_is_no_int_is_not_taken(self):
+        self.q.put(1, doc(1))
+        self.q.move(1, "fetching")
+        self.q.move(1, "done", text="x")
+        cursor = Cursor()
+        src = work.MediaSource(self.q, cursor)
+        src.take(5)
+        self.assertTrue(src.ack("tg.1"))
+        for source in (src, work.MediaSource(self.q, cursor)):  # the second knows id 1 from the cursor file alone
+            self.assertTrue(source.taken(1, 7))
+            for uid in ([], {}, None, "1", 1.0, True, float("nan")):
+                for chat in (7, None):
+                    with self.subTest(uid=uid, chat=chat):
+                        self.assertIs(source.taken(uid, chat), False)
+            for chat in (7.0, True, "7", [], {}, float("nan")):
+                with self.subTest(chat=chat):
+                    self.assertIs(source.taken(1, chat), False)
 
 
 class StalePictureTest(Base):

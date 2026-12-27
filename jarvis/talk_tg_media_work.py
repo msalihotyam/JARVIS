@@ -38,6 +38,7 @@ TG_DEVICE = "telegram"  # the index origin and device of every phone photo
 TG_ENTRY = "in:pc:tg.%d"  # talk_core's log key of the phone turn (K44): "in:pc:" + talk_tg_in's "tg.<update_id>"
 VOICE_MAX = 20 * 1024 * 1024  # K31
 VOICE_SECONDS = 30 * 60
+WAIT_SECONDS = 30 * 60  # the longest a voice message waits for the engine to take it
 PHOTO_MAX = 10 * 1024 * 1024
 FILE_MAX = 20 * 1024 * 1024
 MAX_TEXT = 4000  # the queue's done-text cap
@@ -571,10 +572,11 @@ class Worker:
                 job = self._stt.submit(audio, source="phone")
             if type(job) is not str:
                 return self._fail(entry, _reason(job, "no_engine"), path)
-            # The clock starts when the engine takes the job, not while it waits behind others (the transcriber
-            # bounds both that queue and each run). The sender's claimed duration is not trusted: the transcriber
-            # measures the audio itself, and this limit is never shorter than its own.
+            # The clock starts when the engine takes the job, not while it waits behind others: that wait has its
+            # own limit, give_up. The sender's claimed duration is not trusted: the transcriber measures the audio
+            # itself, and this limit is never shorter than its own.
             limit_of, end = getattr(self._stt, "engine_limit", None), None
+            give_up = self._clock() + WAIT_SECONDS
             while True:
                 res = self._stt.result(job)
                 status = getattr(res, "status", None)
@@ -590,6 +592,8 @@ class Worker:
                     limit = limit_of(job) if callable(limit_of) else 0
                     if limit is not None:
                         end = self._clock() + self._timeout + _engine_seconds(limit)
+                    elif self._clock() >= give_up:
+                        return self._fail(entry, "timeout", path)
                 elif self._clock() >= end:
                     return self._fail(entry, "timeout", path)
                 if cancel.is_set():
@@ -782,7 +786,10 @@ class MediaSource:
     def taken(self, uid, chat_id=None):
         """True once the saved cursor holds uid: no restart offers it again. No lock and no queue call: the queue
         asks under its own lock, while take and ack call the queue under theirs. With chat_id, an id seen here from
-        another chat is not taken; the cursor file holds no chat, so an id known only from it is judged alone."""
+        another chat is not taken; the cursor file holds no chat, so an id known only from it is judged alone.
+        An identity that is no int is never taken."""
+        if type(uid) is not int or (chat_id is not None and type(chat_id) is not int):
+            return False
         after, acked = self._saved
         if chat_id is not None and self._chats.get(uid) not in (None, chat_id):
             return False
