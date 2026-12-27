@@ -1,6 +1,7 @@
 """scripts/key1_check.py: the read-only verifier for the orchestrator's key1 decision."""
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -75,7 +76,8 @@ def make(tmp, history, chain=("CLREV", "CDX", "INT"), status="PASS", findings="n
 
 
 def ci(sha, conclusion="success", status="completed"):
-    runs = [{"headSha": sha, "conclusion": conclusion, "status": status, "workflowName": "tests", "url": "u"}]
+    runs = [{"headSha": sha, "conclusion": conclusion, "status": status, "workflowName": "tests",
+             "event": "push", "url": "u"}]
     return lambda args: (0, json.dumps(runs))
 
 
@@ -403,6 +405,46 @@ class Key1CheckTests(unittest.TestCase):
                 self.assertIsNotNone(k1.conveyor.key1_refusal(p))
         p.write_text(h, encoding="ascii")  # no trailing newline is still a whole line
         self.assertIsNone(k1.conveyor.key1_refusal(p))
+
+    def test_neg_key1_check_write_refuses_a_protected_path(self):  # PUSHSAFE1 / F2
+        fx = self.fx(src_file="scripts/conveyor.py", files=("scripts/conveyor.py",))
+        text, ok, p = self.write(fx, write=True)
+        self.assertFalse(ok, text)
+        self.assertIn("FAIL write refused: the range touches scripts/conveyor.py: needs Salih's manual key 1", text)
+        self.assertNotIn("FAIL", text.split("FAIL write refused")[0])  # nothing else stood in the way
+        self.assertFalse(p.parent.exists())
+        text, ok, p = self.write(fx, manual="Salih said onay")  # the manual key keeps working
+        self.assertTrue(ok, text)
+        self.assertIsNone(k1.conveyor.key1_refusal(p))
+        self.assertIn(" by=manual reason=", p.read_text(encoding="ascii"))
+
+    def test_neg_key1_check_write_refuses_an_unreadable_diff(self):  # PUSHSAFE1 / F2
+        fx = self.fx()
+        real, asked = k1.make_git(fx.root), []
+
+        def git(args, inp=None):
+            if args[:3] == ["diff", "--name-only", "--no-renames"]:  # protected_change's own look
+                asked.append(args)
+                return 128, "fatal: bad object"
+            return real(args, inp)
+
+        out, ok = k1.run("INT-X", fx.root, git, ci(fx.cand), write=True)
+        self.assertEqual((ok, len(asked)), (False, 1), out)
+        self.assertIn("FAIL write refused: protected-path check: git rc=128", out[-1])
+        self.assertFalse((fx.root / "build" / "approvals").exists())
+
+    def test_neg_a_replace_ref_does_not_change_what_key1_reads(self):  # PUSHSAFE1FIX4 / F2
+        fx = self.fx()
+        tree = ["rev-parse", f"{fx.cand}^{{tree}}"]
+        asks = (tree, ["show", f"{fx.cand}:a.txt"], ["diff", "--name-only", fx.base, fx.cand],
+                ["cat-file", "-p", fx.cand])
+        before = [k1.make_git(fx.root)(a) for a in asks]
+        self.assertEqual([rc for rc, _ in before], [0] * len(asks))
+        git(fx.root, "replace", fx.cand, fx.base)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("GIT_NO_REPLACE_OBJECTS", None)
+            self.assertNotEqual(git(fx.root, *tree).strip(), before[0][1].strip())  # plain git is misled
+            self.assertEqual([k1.make_git(fx.root)(a) for a in asks], before)
 
 
 if __name__ == "__main__":

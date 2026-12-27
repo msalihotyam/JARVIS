@@ -623,7 +623,7 @@ def _hands_decide(snap: dict[str, Any]) -> list[str]:
         assert sys.modules.get("key1_check") is kc  # the module Bot.verified imports
         git = _git_fake(snap)
         gh = lambda _a: (0, json.dumps([{"workflowName": "tests", "headSha": snap["sha"], "status": "completed",  # noqa: E731
-                                          "conclusion": "success", "url": "exam"}]))
+                                          "conclusion": "success", "url": "exam", "event": "push"}]))
         with tempfile.TemporaryDirectory() as tmp:
             reports = Path(tmp) / "build" / "reports"
             reports.mkdir(parents=True)

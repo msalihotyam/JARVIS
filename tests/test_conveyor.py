@@ -139,6 +139,11 @@ OWN_ACTIVE = "Power Scheme GUID: 4a7c2e19-5b3d-4f81-9e26-0c8d1f3ab206  (LaptopCo
 DEFAULT_ACTIVE = "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
 
 
+def push_argv(sha, at=ORIGIN):
+    """The gate's push of sha: only while the remote's main is still `at`, the one that was checked."""
+    return ["git", "push", f"--force-with-lease=refs/heads/main:{at}", "origin", f"{sha}^{{commit}}:refs/heads/main"]
+
+
 class FakeGit:
     """Fake git/gh: a verified main one commit ahead of origin/main, CI green on ci/p2b."""
 
@@ -150,7 +155,7 @@ class FakeGit:
         self.memory = {ORIGIN: SCHEMA, MAIN: SCHEMA}
         self.contains = "  origin/ci/p2b\n  origin/feature\n"
         self.runs = [{"headSha": MAIN, "status": "completed", "conclusion": "success",
-                      "workflowName": "tests", "url": "https://github.com/x/y/actions/runs/1"}]
+                      "workflowName": "tests", "event": "push", "url": "https://github.com/x/y/actions/runs/1"}]
         self.raise_on = None
 
     def __call__(self, args, timeout=120):
@@ -178,7 +183,8 @@ class FakeGit:
             return 0, self.contains
         if a[:3] == ("gh", "run", "list"):
             return 0, json.dumps(self.runs)
-        if a[:2] == ("git", "push"):
+        if a[:2] == ("git", "push"):  # like git: the push moves refs/remotes/origin/main
+            self.origin = a[-1].split(":")[0].removesuffix("^{commit}")
             return 0, "ok"
         return 1, "unexpected"
 
@@ -205,9 +211,9 @@ def write_settings(root, deny=conveyor.REQUIRED_DENY):
     p.write_text(json.dumps({"permissions": {"deny": list(deny)}}), encoding="utf-8")
 
 
-def key1(d, sha, ci, by="conveyor", lane="INT1"):
-    """A valid key 1 written the only way one is made (conveyor.write_key1)."""
-    return conveyor.write_key1(Path(d), sha, ci, lane, by, ("approval-for",))
+def key1(d, sha, ci, by="conveyor", lane="INT1", reason=None):
+    """A valid key 1 written the only way one is made (conveyor.write_key1); by=manual/hands needs a reason."""
+    return conveyor.write_key1(Path(d), sha, ci, lane, by, ("approval-for",), reason)
 
 
 def orch_pages(base):
@@ -2559,7 +2565,7 @@ class TestPaceGovernor(TestUsageGuard):
         self.drop("a.md", HDR.format("A"))
         self.c.pass_once()
         self.assertEqual(self.fake.bg_calls(), [])
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{MAIN}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [push_argv(MAIN)])
 
     def test_max_lanes_zero_is_still_clamped_to_one(self):  # PACE0
         self.pace(mode="paced", window_start=conveyor.iso(self.t - 3.5 * 86400), max_lanes=0, min_lanes=0)
@@ -7821,6 +7827,21 @@ class TestPushGate(Base):
                     f.write_bytes(b"\xff\n")
                 self.assert_refused(f.name, why)
 
+    def test_neg_an_approval_over_the_read_cap_is_refused(self):  # PUSHSAFE1RL
+        """CK09: one byte over the cap is refused, a file of exactly the cap still pushes."""
+        f = self.approve()
+        judged = f.read_bytes()
+        f.write_bytes(judged + b"x" * (conveyor.KEY1_READ_MAX - len(judged)))
+        self.assertIsNone(conveyor.key1_refusal(f))
+        self.c.pass_once()
+        self.assertEqual(len(self.git.pushes()), 1)
+        self.tearDown()
+        self.setUp()
+        f = self.approve()
+        judged = f.read_bytes()
+        f.write_bytes(judged + b"x" * (conveyor.KEY1_READ_MAX + 1 - len(judged)))
+        self.assert_refused(f.name, f"approval is over {conveyor.KEY1_READ_MAX} bytes")
+
     def test_header_for_another_candidate_is_blocked(self):  # KEY1PATH1: the sha it would push
         self.approve(f"push-{'e' * 40}-p2b")  # valid header, but ci/p2b resolves to MAIN
         self.c.pass_once()
@@ -8002,10 +8023,11 @@ class TestPushGate(Base):
     def test_happy_path_pushes_exactly_main_and_moves_approval(self):
         f = self.approve()
         self.c.pass_once()
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{MAIN}:refs/heads/main"]])
-        self.assertFalse(any("--force" in a or "-f" == a for c in self.git.calls for a in c))
-        self.assertIn(["gh", "run", "list", "--branch", "ci/p2b", "--limit", "50", "--json",
-                       "headSha,conclusion,status,workflowName,url,attempt"], self.git.calls)
+        self.assertEqual(self.git.pushes(), [push_argv(MAIN)])
+        self.assertEqual({a for c in self.git.calls for a in c if a == "-f" or a.startswith(("--force", "+"))},
+                         {f"--force-with-lease=refs/heads/main:{ORIGIN}"})  # PUSHSAFE1FIX4: the lease only
+        self.assertIn(["gh", "run", "list", "--branch", "ci/p2b", "--workflow", "tests.yml", "--limit", "50", "--json",
+                       "headSha,conclusion,status,workflowName,url,attempt,event"], self.git.calls)
         self.assertFalse(f.exists())
         self.assertTrue((f.parent / "done" / f.name).is_file())
         (ev,) = [e for e in self.events() if e["event"] == "push"]
@@ -8035,14 +8057,23 @@ class TestPushGate(Base):
         self.c.cmd = cmd
         self.c.pass_once()
         self.assertEqual(len(self.git.pushes()), 1)
-        self.assertEqual([f.is_file() for f in (first, second)].count(True), 1)  # one waits
+        self.assertTrue(first.is_file() and second.is_file())  # PUSHSAFE1FIX4: PAUSE holds the end of the push too
         self.assertFalse([e for e in self.events() if e["event"] == "push_blocked"])
+        self.c.cmd = orig
+        self.t += conveyor.PUSH_RETRY_S
+        self.c.pass_once()
         self.assertTrue([e for e in self.events() if e["event"] == "push_deferred_pause"])
+        self.assertFalse([e for e in self.events() if e["event"] == "push"])
+        (self.c.base / "PAUSE").unlink()
+        self.t += conveyor.PUSH_RETRY_S
+        self.c.pass_once()
+        self.assertEqual(([e["sha"] for e in self.events() if e["event"] == "push"], len(self.git.pushes())), ([MAIN], 1))
+        self.assertFalse(first.exists() or second.exists())
 
     def test_ntfy_respects_page_gap(self):
         self.git.diff = "jarvis/core.py\nscripts/conveyor.py\n"
         self.c.pager_flag("last_push", self.t - 60)
-        self.approve()
+        key1(self.root / "build" / "approvals", MAIN, "ci/p2b", by="manual", reason="Salih said onay")  # PUSHSAFE1
         self.c.pass_once()
         self.assertEqual(len(self.git.pushes()), 1)
         self.assertEqual(self.pushes, [])  # held for the gap
@@ -8137,9 +8168,18 @@ class TestPushGate(Base):
         self.assert_blocked(f"push-{MAIN}-p2b", "git fetch")
 
     def test_origin_already_there(self):
-        self.approve()
+        f = self.approve()
         self.git.origin = MAIN
+        self.assertEqual(self.c.push_checks(f.name, {})[0], "already on origin/main")
+        runs, self.git.runs = self.git.runs, []  # PUSHSAFE1: not finished without its CI run
         self.assert_blocked(f"push-{MAIN}-p2b", "already on origin/main")
+        self.git.runs = runs
+        for _ in range(2):  # finished without a push, once
+            self.t += conveyor.PUSH_RETRY_S
+            self.c.pass_once()
+            self.assertEqual(self.git.pushes(), [])
+            self.assertEqual([(e["sha"], e["approval"]) for e in self.events() if e["event"] == "push"], [(MAIN, f.name)])
+            self.assertTrue((f.parent / "done" / f.name).is_file())
 
     def test_not_fast_forward(self):
         self.approve()
@@ -8280,7 +8320,7 @@ class TestAutoApproval(AutopilotBase):
         self.assertEqual(self.approvals(), [f"done/{name}"])
         self.assertTrue((self.root / "build" / "approvals" / "done" / name).read_text(
             encoding="utf-8").startswith(f"KEY1 v1 sha={MAIN} ci=ci/p2b "))
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{MAIN}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [push_argv(MAIN)])
         (ev,) = self.ev("auto_approve")
         self.assertEqual((ev["lane"], ev["approval"], ev["ci_run"]),
                          ("INT9", name, "https://github.com/x/y/actions/runs/1"))
@@ -9296,16 +9336,22 @@ class StackGit(FakeGit):
         if a[:3] == ("git", "diff", "--name-only"):
             self.calls.append(args)
             return 0, self.diff
+        if a[:3] == ("git", "rev-list", "--ancestry-path"):  # x..y: the commits that hold x, x left out
+            self.calls.append(args)
+            x, y = a[3].split("..")
+            return 0, "".join(f"{s}\n" for s in self.line[pos[x] + 1:pos[y] + 1])
         if a[:2] == ("git", "push"):
             self.calls.append(args)
-            self.origin = a[3].split(":")[0]
+            if a[2] != f"--force-with-lease=refs/heads/main:{self.origin}":
+                return 1, "! [rejected] (stale info)"
+            self.origin = a[-1].split(":")[0].removesuffix("^{commit}")
             return 0, "ok"
         return super().__call__(args, timeout)
 
     def ci(self, sha, conclusion="success", **kw):
         """The newest `tests` run for sha: completed with `conclusion`; kw: more fields (attempt)."""
         self.runs.insert(0, {"headSha": sha, "status": "completed", "conclusion": conclusion,
-                             "workflowName": "tests", "url": f"https://github.com/x/y/actions/runs/{self.line.index(sha)}0", **kw})
+                             "workflowName": "tests", "event": "push", "url": f"https://github.com/x/y/actions/runs/{self.line.index(sha)}0", **kw})
 
 
 SHA_C = "c3" + "0" * 38  # a sibling candidate: a child of ORIGIN off the line
@@ -9330,19 +9376,20 @@ class CandGit(StackGit):
                 return (0 if x == y or (x, y) == (ORIGIN, SHA_C) else 1), ""
             args = [*a[:3], x, y]
         answers = {("git", "symbolic-ref"): (0, "refs/heads/main\n"), ("git", "status"): (0, self.dirty),
-                   ("gh", "run", "view"): (0, self.failed_log), ("git", "log", "--reverse"): (0, self.picks_log)}
+                   ("gh", "run", "view"): (0, self.failed_log), ("git", "log", "--reverse"): (0, self.picks_log),
+                   ("git", "diff", "--name-status"): (0, "")}
         for k, v in answers.items():
             if a[:len(k)] == k:
                 self.calls.append(args)
                 return v
         if a[:3] == ("git", "merge", "--ff-only"):
             self.calls.append(args)
-            self.main = a[3]
+            self.main = a[-1]
             return 0, ""
         return super().__call__(args, timeout)
 
     def ci(self, sha, conclusion="success"):
-        self.runs.insert(0, {"headSha": sha, "status": "completed", "conclusion": conclusion, "workflowName": "tests",
+        self.runs.insert(0, {"headSha": sha, "status": "completed", "conclusion": conclusion, "workflowName": "tests", "event": "push",
                              "url": f"https://github.com/x/y/actions/runs/{(self.line + [SHA_C]).index(sha)}0"})
 
 
@@ -9372,9 +9419,9 @@ class TestCandidate(AutopilotBase):
         self.git.ci(SHA_B)
         self.c.pass_once()
         self.assertEqual(self.lanes()["INT1"]["status"], "GREEN")
-        self.assertIn(["git", "merge", "--ff-only", SHA_B], self.git.calls)
+        self.assertIn(["git", "merge", "--ff-only", "--no-overwrite-ignore", SHA_B], self.git.calls)
         self.assertEqual([e["sha"] for e in self.ev("fast_forward")], [SHA_B])
-        self.assertEqual((self.git.main, self.git.pushes()), (SHA_B, [["git", "push", "origin", f"{SHA_B}:refs/heads/main"]]))
+        self.assertEqual((self.git.main, self.git.pushes()), (SHA_B, [push_argv(SHA_B)]))
 
     def test_bom_prefixed_candidate_report_is_read(self):
         self.drop("INT1.md", INT_HDR.format("INT1") + "INTEGRATE\n")
@@ -9402,9 +9449,12 @@ class TestCandidate(AutopilotBase):
         self.git.ci(SHA_A)
         self.git.ci(SHA_C)
         self.c.pass_once()
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{SHA_A}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [push_argv(SHA_A)])
         self.assertEqual(self.git.main, SHA_A)
-        self.assertNotIn(["git", "merge", "--ff-only", SHA_C], self.git.calls)
+        self.t += 60  # PUSHSAFE1FIX4: one push a pass, the sibling is judged in the next
+        self.c.pass_once()
+        self.assertEqual(self.git.pushes(), [push_argv(SHA_A)])
+        self.assertNotIn(["git", "merge", "--ff-only", "--no-overwrite-ignore", SHA_C], self.git.calls)
         self.assertIn(f"is not {SHA_C}", self.ev("push_blocked")[-1]["reason"])
 
     def test_candidate_not_on_top_of_local_main_blocks(self):
@@ -9493,7 +9543,7 @@ class TestCIHandoff(AutopilotBase):
         (ev,) = self.ev("auto_approve")
         self.assertEqual(ev["approval"], f"push-{SHA_A}-int1")
         self.assertEqual(self.approvals(), [f"done/push-{SHA_A}-int1"])
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{SHA_A}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [push_argv(SHA_A)])
         self.assertEqual(self.attn_ex_dry(), [])
 
     def test_failure_or_cancelled_blocks_failure_alone_gets_a_fix_chain(self):
@@ -9557,7 +9607,7 @@ class TestCIHandoff(AutopilotBase):
         self.git.ci(SHA_B)
         self.c.pass_once()
         self.assertEqual(self.lanes()["INT1-R"]["status"], "GREEN")
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{SHA_B}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [push_argv(SHA_B)])
         self.assertEqual(len(self.ev("auto_fix")), 1)
         self.assertEqual(self.status()["breaker"], "closed")
 
@@ -9569,7 +9619,7 @@ class TestCIHandoff(AutopilotBase):
         self.finish("INT1-AFX", "PASS", "FIX COMMIT: none\n")
         self.pending("INT1-R", SHA_A)  # a flake: no fix commit, the same sha on ci/int1-r
         self.git.runs.insert(0, {"headSha": SHA_A, "status": "completed", "conclusion": "failure",
-                                 "workflowName": "tests", "url": "https://github.com/x/y/actions/runs/11"})
+                                 "workflowName": "tests", "event": "push", "url": "https://github.com/x/y/actions/runs/11"})
         self.c.pass_once()
         self.assertEqual(self.lanes()["INT1-R"]["status"], "BLOCKED")
         self.assertEqual(len(self.ev("auto_fix")), 1)
@@ -9604,7 +9654,7 @@ class TestCIHandoff(AutopilotBase):
         self.git.ci(SHA_A)  # the re-run attempt goes green
         self.c.pass_once()
         self.assertEqual(self.lanes()["INT1"]["status"], "GREEN")
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{SHA_A}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [push_argv(SHA_A)])
         self.assertEqual((len(self.reruns()), self.ev("auto_fix")), (1, []))
 
     def test_second_ci_failure_goes_to_auto_fix_without_another_rerun(self):  # CIRERUN
@@ -9743,7 +9793,7 @@ class TestCIHandoff(AutopilotBase):
         self.git.ci(SHA_A)
         self.c.pass_once()
         self.assertEqual(self.lanes()["INT1"]["status"], "GREEN")
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{SHA_A}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [push_argv(SHA_A)])
 
     def test_backlog_shows_ci_pending_and_the_next_int_may_depend_on_it(self):
         self.backlog({"id": "INT1", "files": ["@main-checkout"]},
@@ -9770,7 +9820,7 @@ class TestCIHandoff(AutopilotBase):
         for _ in range(2):
             self.c.pass_once()
             self.t += 60
-        self.assertEqual([c[3] for c in self.git.pushes()], [f"{SHA_A}:refs/heads/main", f"{SHA_B}:refs/heads/main"])
+        self.assertEqual([c[-1] for c in self.git.pushes()], [f"{SHA_A}^{{commit}}:refs/heads/main", f"{SHA_B}^{{commit}}:refs/heads/main"])
         self.assertEqual([self.lanes()[n]["status"] for n in ("INT1", "INT2")], ["GREEN", "GREEN"])
 
     def test_hand_key1_stacked_on_a_pending_sha_is_refused(self):
@@ -9827,7 +9877,7 @@ class TestCIHandoff(AutopilotBase):
         self.git.ci(sha_c)
         self.c.pass_once()
         self.assertEqual(self.lanes()["INT1-R"]["status"], "GREEN")
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{sha_c}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [push_argv(sha_c)])
         self.assertEqual(self.lanes()["INT2"]["status"], "BLOCKED")  # no chain of its own, its item stays
         self.assertEqual([e["lane"] for e in self.ev("auto_fix")], ["INT1"])
 
@@ -9853,7 +9903,7 @@ class TestCIHandoff(AutopilotBase):
             os.utime(ack / n, (self.t, self.t))
         self.t += conveyor.PUSH_RETRY_S
         self.c.pass_once()
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{SHA_B}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [push_argv(SHA_B)])
 
     def test_bad_handoff_reports_are_blocked(self):
         cases = {"not an integration lane": ("G6X", SHA_A, "not an integration lane"),
@@ -11389,6 +11439,85 @@ class TestIntDependent(AutopilotBase):
         with mock.patch.object(self.c, "push_gate", lambda *a, **k: None):
             self.c.pass_once()
         self.assertNotIn("G", self.fake.bg_names())
+
+    def test_any_recorded_push_that_holds_the_sha_is_enough(self):
+        """PUSHSAFE1FIX2 F2: an older sha recorded after the newer push hides nothing."""
+        self.green_without_push()
+        self.git.main = self.git.origin = SHA_B
+        self.c.event("push", sha=SHA_B, ci_run="r", approval="a")
+        self.c.event("push", sha=ORIGIN, ci_run="r", approval="b")
+        with mock.patch.object(self.c, "push_gate", lambda *a, **k: None):
+            for fail in ((1, ""), (128, SHA_B), (0, ""), (0, SHA_B[:39])):  # unknown: it stays queued
+                with self.subTest(fail=fail):
+                    self.git.fail = {("git", "rev-list"): fail}
+                    self.c.pass_once()
+                    self.assertNotIn("G", self.fake.bg_names())
+            self.git.fail = {}
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names().count("G"), 1)
+
+    def test_a_push_row_before_the_tail_is_written_again_and_counted_once(self):
+        """PUSHSAFE1FIX4 F16: the usual tail is enough; two rows for one sha start the dependent once."""
+        self.green_without_push()
+        self.git.main = self.git.origin = SHA_B
+        self.c.event("push", sha=SHA_B, ci_run="r", approval="a")
+        with (self.base / "events.jsonl").open("ab") as fh:
+            fh.write(b'{"event": "x", "sha": "%s"}\n' % (b"y" * 200) * 20)
+        with mock.patch.object(conveyor, "EVENTS_SCAN_MAX_BYTES", 3000), \
+                mock.patch.object(self.c, "push_gate", lambda *a, **k: None):
+            self.assertEqual(self.c.pushed_shas(), set())
+            self.c.pass_once()
+            self.assertNotIn("G", self.fake.bg_names())
+            for _ in range(2):
+                self.c.event("push", sha=SHA_B, ci_run="r", approval="a")
+            self.assertEqual(self.c.pushed_shas(), {SHA_B})
+            self.c.pass_once()
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names().count("G"), 1)
+
+    def test_neg_pushed_shas_takes_whole_lines_only(self):
+        def row(sha):
+            return b'{"event": "push", "sha": "%s"}' % sha.encode()
+        log = self.base / "events.jsonl"
+        big = b'{"x": "' + b"y" * conveyor.EVENTS_LINE_MAX  # its rest looks like a push line of its own
+        for raw, want in ((b"", set()), (row(SHA_A), set()), (row(SHA_A) + b"\n" + row(SHA_B), {SHA_A}),
+                          (big + row(SHA_A) + b"\n" + row(SHA_B) + b"\n", {SHA_B}),
+                          (big[:conveyor.EVENTS_LINE_MAX + 1] + row(SHA_A) + b"\n" + row(SHA_B) + b"\n", {SHA_B}),
+                          (b"\xff\n[]\n\n" + row(SHA_A) + b"\r\n", {SHA_A})):
+            with self.subTest(raw=raw[-80:]):
+                log.write_bytes(raw)
+                self.assertEqual(self.c.pushed_shas(), want)
+        a, b = row(SHA_A) + b"\n", row(SHA_B) + b"\n"
+        log.write_bytes(a + b)
+        for cap, want in ((len(a + b), {SHA_A, SHA_B}), (len(a + b) - 1, {SHA_B}), (len(b), {SHA_B}),
+                          (len(b) - 1, set())):  # the file cap: a line cut in two is left out
+            with self.subTest(cap=cap), mock.patch.object(conveyor, "EVENTS_SCAN_MAX_BYTES", cap):
+                self.assertEqual(self.c.pushed_shas(), want)
+        log.unlink()
+        self.assertRaises(OSError, self.c.pushed_shas)
+
+    def test_a_tail_cut_on_a_line_boundary_keeps_its_first_line(self):
+        """PUSHSAFE1FIX3 F9."""
+        log = self.base / "events.jsonl"
+        log.write_bytes(b"one\ntwo\nsix\n")
+        for cap, want in ((13, [b"one", b"two", b"six"]), (12, [b"one", b"two", b"six"]), (11, [b"two", b"six"]),
+                          (8, [b"two", b"six"]), (7, [b"six"]), (4, [b"six"]), (3, [])):
+            with self.subTest(cap=cap), mock.patch.object(conveyor, "EVENTS_SCAN_MAX_BYTES", cap):
+                self.assertEqual(self.c.events_tail(), want)
+
+    def test_neg_a_bad_push_row_holds_nothing_and_stops_nothing(self):
+        self.green_without_push()
+        self.git.main = self.git.origin = SHA_B
+        with (self.base / "events.jsonl").open("ab") as fh:
+            for sha in ([SHA_B], None, 1, {"a": SHA_B}, SHA_B[:39], SHA_B.upper()):
+                fh.write(json.dumps({"event": "push", "sha": sha}).encode() + b"\n")
+            fh.write(b'["push", "%s"]\n\xff"push"\n' % SHA_B.encode())
+        with mock.patch.object(self.c, "push_gate", lambda *a, **k: None):
+            self.c.pass_once()
+            self.assertNotIn("G", self.fake.bg_names())
+            self.c.event("push", sha=SHA_B, ci_run="r", approval="a")
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names().count("G"), 1)
 
 
 class EnvClaude(FakeClaude):
@@ -13112,7 +13241,7 @@ class TestChain(AutopilotBase):
         approvals.mkdir(parents=True, exist_ok=True)
         key1(approvals, SHA_B, "ci/int-src", by="key1_check", lane="INT-SRC")
         self.c.pass_once()
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{SHA_B}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [push_argv(SHA_B)])
 
     def stale_green(self):  # CONVCHAIN3: main moved under a GREEN chain INT
         self.cand()
@@ -17741,7 +17870,7 @@ class TestApprovalLink(Base):
         f = self.approve()
         self.assertIsNone(conveyor.key1_refusal(f))
         self.c.pass_once()
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{MAIN}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [push_argv(MAIN)])
         self.assertTrue((f.parent / "done" / f.name).is_file())
         self.assertEqual([e for e in self.events() if e["event"] == "push_refused"], [])
 
@@ -17779,7 +17908,7 @@ class TestApprovalLink(Base):
     def test_approvals_dir_as_reparse_point_reads_nothing_one_event_per_pass(self):
         f = self.approve()
         with self.lstat_as(f.parent, self.reparse), \
-                mock.patch.object(conveyor, "key1_validated", side_effect=AssertionError("read")) as kv:
+                mock.patch.object(conveyor, "key1_read", side_effect=AssertionError("read")) as kv:
             self.c.pass_once()
             ev = [e for e in self.events() if e["event"] == "push_refused"]
             self.assertEqual(ev, [dict(ev[0], approval=None, reason="approvals dir is a link")])
@@ -20098,6 +20227,1078 @@ class TestCodexQuotaChain(QuotaFixture, TestReviewAutoFix):
 
 for _name in [n for n in dir(TestReviewAutoFix) if n.startswith("test") and n not in vars(TestCodexQuotaChain)]:
     setattr(TestCodexQuotaChain, _name, None)  # inherited helpers only, their tests run once in their own class
+
+
+class PushSafeRepo(Base):
+    """A real git checkout with a local bare remote (never the real one) for the push tests; no test here."""
+
+    CONF = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false")
+
+    class Stop(BaseException):
+        """The process ended here."""
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo, self.remote = Path(tmp.name) / "work", Path(tmp.name) / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.remote)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True, capture_output=True)
+        self.g("remote", "add", "origin", str(self.remote))
+        self.put("jarvis/memory.py", SCHEMA)
+        self.start = self.put("jarvis/core.py", "1\n")
+        self.g("push", "-q", "origin", "main")
+        self.good, self.prot, self.other = (
+            self.side("good", "jarvis/core.py"), self.side("prot", "scripts/conveyor.py"), self.side("other", "b.txt"))
+        self.g("push", "-q", "origin", "other")  # the remote holds its objects, main does not contain it
+        self.calls, self.runs, self.hook = [], [], None
+        self.git = self.c.cmd = self.cmd
+
+    def g(self, *a):
+        return subprocess.run(["git", *self.CONF, *a], cwd=self.repo, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def put(self, name, text):
+        p = self.repo / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(text.encode())
+        self.g("add", name)
+        self.g("commit", "-q", "-m", name)
+        return self.g("rev-parse", "HEAD")
+
+    def side(self, branch, name):
+        """One commit on its own branch from main; the checkout is back on main afterwards."""
+        self.g("checkout", "-q", "-b", branch, "main")
+        sha = self.put(name, f"{branch}\n")
+        self.g("checkout", "-q", "main")
+        return sha
+
+    def cmd(self, args, timeout=120):
+        """The conveyor's runner: real git in self.repo; gh answers self.runs [(workflow file, row)] with the
+        filter gh applies. hook(when, args) runs before and after each command."""
+        self.calls.append(args)
+        if args[:3] == ["gh", "run", "list"]:
+            want = args[args.index("--workflow") + 1] if "--workflow" in args else None
+            return 0, json.dumps([row for file, row in self.runs if want in (None, file)])
+        if args[0] != "git":
+            return 1, "unexpected"
+        if self.hook:
+            self.hook("before", args)
+        r = subprocess.run(args, cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        if self.hook:
+            self.hook("after", args)
+        return r.returncode, r.stdout + (r.stderr if r.returncode else "")
+
+    def run_row(self, sha, file="tests.yml", drop=(), **kw):
+        row = {"headSha": sha, "status": "completed", "conclusion": "success", "workflowName": "tests",
+               "event": "push", "url": "https://github.com/x/y/actions/runs/7", "attempt": 1, **kw}
+        return file, {k: v for k, v in row.items() if k not in drop}
+
+    def approve(self, sha, by="conveyor", reason=None):
+        self.key_file = key1(self.root / "build" / "approvals", sha, "ci/int1", by=by, reason=reason)
+        return self.key_file
+
+    def gate(self, sha):
+        """The pass's push part with sha as the lane's candidate."""
+        self.c.push_finish()
+        self.gate_only(sha)
+        self.c.push_finish()
+
+    def gate_only(self, sha):
+        self.c.push_gate({"INT1": {"ci": {"sha": sha, "cand": True, "branch": "ci/int1", "state": "success"}}})
+
+    def ev(self, kind):
+        return [e for e in self.events() if e["event"] == kind]
+
+    def sent(self):
+        return [c for c in self.calls if c[:2] == ["git", "push"]]
+
+    def at(self):
+        """(local main, the remote's main)"""
+        return self.g("rev-parse", "main"), self.g("--git-dir", str(self.remote), "rev-parse", "main")
+
+    def assert_nothing_pushed(self, why):
+        self.assertEqual((self.sent(), self.at(), self.ev("push")), ([], (self.start, self.start), []))
+        self.assertTrue(self.key_file.is_file())
+        self.assertIn(why, self.ev("push_blocked")[-1]["reason"])
+
+    def assert_finished(self, sha):
+        self.assertEqual(self.at(), (sha, sha))
+        self.assertEqual([(e["sha"], e["approval"]) for e in self.ev("push")], [(sha, self.key_file.name)])
+        self.assertEqual([e["sha"] for e in self.ev("fast_forward")], [sha])
+        kinds = [e["event"] for e in self.events()]
+        self.assertLess(kinds.index("fast_forward"), kinds.index("push"))  # n6_shadow_run._ffpush reads this order
+        self.assertFalse(self.key_file.exists())
+        self.assertTrue((self.key_file.parent / "done" / self.key_file.name).is_file())
+
+    def restart(self):
+        self.c.release_lock()
+        self.c = Conveyor(self.root, self.fake, now=lambda: self.t,
+                          send=lambda text, **kw: self.pushes.append(text) or "sent",
+                          post=self.fake_post, key=lambda: self.key,
+                          cmd=self.git, disk=self.fake_disk, projects=self.root / "projects",
+                          mem=lambda: self.memory, idle=lambda: self.idle, procs=self.procs,
+                          net=lambda: self.net, popen=self.fake_popen)
+        self.addCleanup(self.c.release_lock)
+        self.assertTrue(self.c.acquire_lock())
+
+
+class TestPushSafeGit(PushSafeRepo):
+    """PUSHSAFE1: the push gate against a real git checkout."""
+
+    # ---- F2: a protected path needs a manual key 1
+
+    def test_neg_protected_path_needs_a_manual_key(self):
+        self.runs = [self.run_row(self.prot)]
+        for by, reason in (("conveyor", None), ("key1_check", None), ("hands", "looked at it")):
+            with self.subTest(by=by):
+                self.approve(self.prot, by, reason)
+                self.gate(self.prot)
+                self.assert_nothing_pushed("the range touches scripts/conveyor.py: needs Salih's manual key 1")
+                self.key_file.unlink()
+                self.t += conveyor.PUSH_RETRY_S
+
+    def test_neg_a_replaced_protected_commit_needs_a_manual_key(self):
+        """PUSHSAFE1FIX3 F1: `git replace` shows the checks a harmless commit; the push sends the real one."""
+        self.g("replace", self.prot, self.good)
+        self.assertNotIn("conveyor.py", self.g("diff", "--name-only", "main", self.prot))
+        self.runs = [self.run_row(self.prot)]
+        self.approve(self.prot)
+        self.real_gate(self.prot)
+        self.assert_nothing_pushed("the range touches scripts/conveyor.py: needs Salih's manual key 1")
+
+    def real_gate(self, sha):
+        """gate() with real_cmd's own environment for git."""
+        def cmd(args, timeout=120):
+            if args[0] != "git":
+                return self.cmd(args, timeout)
+            self.calls.append(args)
+            return conveyor.real_cmd(args, timeout)
+        self.c.cmd = cmd
+        with mock.patch.object(conveyor, "ROOT", self.repo):
+            self.gate(sha)
+
+    def test_neg_a_grafts_file_does_not_make_a_fast_forward(self):
+        """PUSHSAFE1FIX4 F1: with the lease on origin/main's own sha a wrong ancestor yes would push over it."""
+        moved = self.side("moved", "c.txt")
+        self.g("push", "-q", "origin", "moved:main")
+        self.runs = [self.run_row(self.good)]
+        self.approve(self.good)
+        info = self.repo / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "grafts").write_bytes(f"{self.good} {self.start} {moved}\n".encode())
+        self.assertEqual(self.g("merge-base", moved, self.good), moved)  # git believes it
+        self.real_gate(self.good)
+        self.assertEqual((self.sent(), self.at()), ([], (self.start, moved)))
+        self.assertTrue(self.key_file.is_file())
+
+    def test_neg_unreadable_diff_needs_a_manual_key(self):
+        """Only protected_change's own look fails: its reason stops the push."""
+        self.runs = [self.run_row(self.good)]
+        self.approve(self.good)
+        seen = []
+
+        def cmd(args, timeout=120):
+            if args[:3] == ["git", "diff", "--name-only"]:
+                seen.append(args)
+                if len(seen) == 2:
+                    return 128, "fatal: bad object"
+            return self.cmd(args, timeout)
+
+        self.c.cmd = cmd
+        self.gate(self.good)
+        self.assertEqual(len(seen), 2)
+        self.assert_nothing_pushed("protected-path check: git rc=128")
+
+    def test_manual_key_still_pushes_a_protected_path(self):
+        self.runs = [self.run_row(self.prot)]
+        self.approve(self.prot, "manual", "Salih said onay")
+        self.gate(self.prot)
+        self.assertEqual(self.sent(), [push_argv(self.prot, self.start)])
+        self.assert_finished(self.prot)
+
+    # ---- F16: the CI run
+
+    def test_neg_ci_run_of_another_workflow_or_event(self):
+        good = self.run_row(self.good)
+        self.approve(self.good)
+        for name, runs in {
+            "other file, same name": [self.run_row(self.good, file="mine.yml")],
+            "other name": [self.run_row(self.good, workflowName="mine")],
+            "no name": [self.run_row(self.good, drop=("workflowName",))],
+            "dispatch over a good one": [self.run_row(self.good, event="workflow_dispatch"), good],
+            "no event": [self.run_row(self.good, drop=("event",))],
+            "null event": [self.run_row(self.good, event=None)],
+            "event in a list": [self.run_row(self.good, event=["push"])],
+        }.items():
+            with self.subTest(name):
+                self.runs = runs
+                self.gate(self.good)
+                self.assert_nothing_pushed(f"CI tests on ci/int1 is not success for {self.good[:7]}")
+                self.t += conveyor.PUSH_RETRY_S
+        self.runs = [good]  # the counter-proof
+        self.gate(self.good)
+        self.assert_finished(self.good)
+
+    # ---- F3 and F4: push first, then local main; a stop between is repaired
+
+    def test_accepted_push_that_timed_out_is_recorded_once(self):
+        self.runs = [self.run_row(self.good)]
+        self.approve(self.good)
+
+        def hook(when, args):
+            if when == "after" and args[:2] == ["git", "push"]:
+                raise TimeoutError("slow")
+        self.hook = hook
+        self.gate(self.good)
+        self.assertIn("check error: TimeoutError", self.ev("push_blocked")[-1]["reason"])
+        self.assert_finished(self.good)  # PUSHSAFE1FIX4: the same pass looks at origin/main and ends it
+        for _ in range(3):
+            self.t += conveyor.PUSH_RETRY_S
+            self.c.pass_once()
+        self.assertEqual((len(self.ev("push")), len(self.sent())), (1, 1))
+
+    def test_stop_after_the_event_moves_the_approval_only(self):
+        self.runs = [self.run_row(self.good)]
+        self.approve(self.good)
+        with mock.patch.object(self.c, "to_done", side_effect=self.Stop), self.assertRaises(self.Stop):
+            self.gate(self.good)
+        self.assertEqual((len(self.ev("push")), self.key_file.is_file()), (1, True))
+        self.restart()
+        self.t += 60
+        self.c.pass_once()
+        self.assert_finished(self.good)  # still one push event
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_neg_on_main_without_approval_writes_no_event(self):
+        self.runs = [self.run_row(self.good)]
+        self.g("push", "-q", "origin", f"{self.good}:refs/heads/main")
+        self.c.pass_once()
+        self.assertEqual((self.ev("push"), self.at()), ([], (self.start, self.good)))
+        f = self.approve(self.good)
+        lane_made = f.with_name(f"push-{self.good}-int2")
+        f.rename(lane_made)  # its header names another ci branch
+        f.write_text("read, ok\n", encoding="utf-8")  # no header
+        self.t += conveyor.PUSH_RETRY_S
+        self.c.pass_once()
+        self.assertEqual((self.ev("push"), self.at(), self.sent()), ([], (self.start, self.good), []))
+        self.assertEqual(len(self.ev("push_refused")), 2)
+        for x in (f, lane_made):
+            self.assertTrue((x.parent / "done" / f"{x.name}.refused").is_file())
+
+    def test_rejected_push_leaves_local_main(self):
+        self.runs = [self.run_row(self.good)]
+        self.approve(self.good)
+
+        def hook(when, args):  # someone else's push lands between the checks and ours
+            if when == "before" and args[:2] == ["git", "push"]:
+                self.g("--git-dir", str(self.remote), "update-ref", "refs/heads/main", self.other)
+        self.hook = hook
+        self.gate(self.good)
+        self.assertEqual(self.at(), (self.start, self.other))
+        self.assertIn("git push rc=1", self.ev("push_blocked")[-1]["reason"])
+        self.assertEqual((self.ev("push"), self.ev("fast_forward")), ([], []))
+        self.assertFalse([c for c in self.calls if c[:2] == ["git", "merge"]])
+        self.assertTrue(self.key_file.is_file())
+        self.hook = None
+        self.t += conveyor.PUSH_RETRY_S
+        self.gate(self.good)  # the repair does not take it for a landed one
+        self.assertEqual((self.at(), self.ev("push"), len(self.sent())), ((self.start, self.other), [], 1))
+        self.assertIn("not a fast-forward of origin/main", self.ev("push_blocked")[-1]["reason"])
+
+    def test_stop_between_push_and_fast_forward_is_repaired(self):
+        self.runs = [self.run_row(self.good)]
+        self.approve(self.good)
+
+        def hook(when, args):
+            if when == "before" and args[:2] == ["git", "merge"]:
+                raise self.Stop
+        self.hook = hook
+        with self.assertRaises(self.Stop):
+            self.gate(self.good)
+        self.assertEqual((self.at(), self.ev("push")), ((self.start, self.good), []))
+        self.hook = None
+        self.restart()
+        self.t += 60
+        self.c.pass_once()
+        self.assert_finished(self.good)
+        self.assertEqual(len(self.sent()), 1)  # repaired without a second push
+
+    def test_a_branch_or_tag_named_like_the_sha_is_never_pushed(self):
+        """PUSHSAFE1FIX3 F1: `git push origin <sha>:...` would push what the ref of that name holds."""
+        for kind, ref in (("branch", "refs/heads/"), ("tag", "refs/tags/")):
+            with self.subTest(kind=kind):
+                sha = self.side(f"new-{kind}", f"{kind}.txt")
+                wrong = self.g("commit-tree", f"{sha}^{{tree}}", "-p", sha, "-m", "never approved")
+                self.g("update-ref", ref + sha, wrong)
+                self.runs = [self.run_row(sha)]
+                self.approve(sha)
+                self.gate(sha)
+                self.assertEqual((self.at(), self.sent()[-1][-1]), ((sha, sha), f"{sha}^{{commit}}:refs/heads/main"))
+                self.assertFalse(self.key_file.exists())
+
+    def test_local_main_that_cannot_follow_is_repaired_later(self):
+        """The push landed, then the checkout became dirty: no event before local main holds the sha."""
+        self.runs = [self.run_row(self.good)]
+        self.approve(self.good)
+        core = self.repo / "jarvis" / "core.py"
+
+        def hook(when, args):
+            if when == "after" and args[:2] == ["git", "push"]:
+                core.write_bytes(b"edited\n")
+        self.hook = hook
+        self.gate(self.good)
+        self.assertEqual((self.at(), self.ev("push"), self.ev("fast_forward")), ((self.start, self.good), [], []))
+        self.assertTrue(self.key_file.is_file())
+        self.assertIn("not finished: main checkout has local changes", self.c.push_left[self.key_file.name])
+        self.t += conveyor.PUSH_RETRY_S  # still dirty: nothing written
+        self.c.pass_once()
+        self.assertTrue(self.key_file.is_file())
+        self.assertEqual((self.ev("push"), self.ev("fast_forward")), ([], []))
+        self.assertIn("not finished: main checkout has local changes", self.c.push_left[self.key_file.name])
+        core.write_bytes(b"1\n")
+        self.t += conveyor.PUSH_RETRY_S
+        self.c.pass_once()
+        self.assert_finished(self.good)
+        self.assertEqual(len(self.sent()), 1)
+
+
+class TestPushEndGit(PushSafeRepo):
+    """PUSHSAFE1FIX2: one end of a push, the oldest sha first, and git keeps a file in the way."""
+
+    def rows(self):
+        return [(e["event"], e["sha"]) for e in self.events() if e["event"] in ("fast_forward", "push")]
+
+    def restart_pages(self):
+        return [x for x in self.pushes if "panelden yeniden" in x]
+
+    def later(self, dt=conveyor.PUSH_RETRY_S):
+        self.t += dt
+        self.c.pass_once()
+
+    def cut_off(self, sha):
+        """GitHub takes sha, our process stops there (no end of the push) and CI cannot be read next time."""
+        self.runs = [self.run_row(sha)]
+        self.approve(sha)
+
+        def hook(when, args):
+            if when == "after" and args[:2] == ["git", "push"]:
+                raise TimeoutError("slow")
+        self.hook = hook
+        self.c.push_finish()
+        self.gate_only(sha)
+        self.hook, self.runs = None, []
+
+    def test_neg_origin_that_moves_during_the_checks_is_not_pushed_over(self):
+        """PUSHSAFE1FIX4 F1: the candidate descends from the new origin/main too, so only the lease refuses."""
+        moved = self.side("moved", "scripts/conveyor.py")  # what this check never judged
+        new = self.side_of(moved, "new", "c.txt")
+        self.g("push", "-q", "origin", "moved")
+        self.runs = [self.run_row(new)]
+        self.approve(new, by="manual", reason="Salih said onay")
+
+        def hook(when, args):
+            if when == "before" and args[:2] == ["git", "push"]:
+                self.g("--git-dir", str(self.remote), "update-ref", "refs/heads/main", moved)
+        self.hook = hook
+        self.gate(new)
+        self.assertEqual((len(self.sent()), self.at(), self.rows()), (1, (self.start, moved), []))
+        self.assertTrue(self.key_file.is_file())
+        self.hook = None
+
+    def test_neg_an_approval_that_changes_during_the_checks_is_not_pushed(self):
+        """PUSHSAFE1FIX4 F3: gone, or not byte for byte the one that was judged."""
+        self.approve(self.good)
+        judged = self.key_file.read_bytes()
+        first, _, rest = judged.partition(b"\n")
+        for name, now in (("withdrawn", None), ("empty", b""), ("one byte more", judged + b"\n"),
+                          ("later lines", first + b"\nother\n" + rest), ("too long", judged + b"x" * conveyor.KEY1_READ_MAX),
+                          ("another sha", judged.replace(self.good.encode(), self.other.encode()))):
+            with self.subTest(name=name):
+                self.t += conveyor.PUSH_RETRY_S  # no wait after the last block
+                said = len(self.ev("push_blocked"))
+                self.runs = [self.run_row(self.good)]
+                self.key_file.write_bytes(judged)
+                asked = self.c.ci_runs
+
+                def ci_runs(*a, **k):
+                    out = asked(*a, **k)
+                    if now is None:
+                        self.key_file.unlink(missing_ok=True)
+                    else:
+                        self.key_file.write_bytes(now)
+                    return out
+                with mock.patch.object(self.c, "ci_runs", ci_runs):
+                    self.gate(self.good)
+                self.assertEqual((self.sent(), self.at()), ([], (self.start, self.start)))
+                self.assertEqual([e["reason"] for e in self.ev("push_blocked")[said:]],
+                                 ["the approval is not the one that was checked"])
+        self.key_file.write_bytes(judged)  # the counter-proof
+        self.t += conveyor.PUSH_RETRY_S
+        self.gate(self.good)
+        self.assert_finished(self.good)
+
+    def test_a_torn_last_line_does_not_swallow_the_live_pair(self):
+        """PUSHSAFE1FIX4 F7: each row is read back on the live path; the glued one is written once more."""
+        log = self.base / "events.jsonl"
+        for torn in (b'{"event": "x", "sha": "ab', b"\xff\xfe", b'{"event": "push", "sha": "%s"' % self.good.encode()):
+            with self.subTest(torn=torn):
+                sha = self.side(f"torn{len(torn)}", f"torn{len(torn)}.txt")
+                self.runs = [self.run_row(sha)]
+                self.approve(sha)
+
+                def hook(when, args, torn=torn):  # just before the first row of the pair
+                    if when == "after" and args[:2] == ["git", "push"]:
+                        with log.open("ab") as fh:
+                            fh.write(torn)
+                self.hook = hook
+                self.gate(sha)
+                rows = [json.loads(x) for x in log.read_bytes().splitlines() if x.startswith(b'{"ts"')]
+                self.assertEqual([r["event"] for r in rows if r.get("sha") == sha and r["event"] in ("fast_forward", "push")],
+                                 ["fast_forward", "push"])
+                self.assertEqual((self.at(), self.key_file.exists()), ((sha, sha), False))
+                self.assertIn(sha, self.c.pushed_shas())
+
+    def test_untracked_file_after_the_push_keeps_the_event_order(self):
+        """F1: the collision comes up between the look and the merge; removed later, n6 reads the pair."""
+        new = self.side("new", "n/x.txt")
+        self.runs = [self.run_row(new)]
+        self.approve(new)
+
+        def hook(when, args):
+            if when == "after" and args[:2] == ["git", "push"]:
+                (self.repo / "n").mkdir()
+                (self.repo / "n" / "x.txt").write_bytes(b"mine\n")
+        self.hook = hook
+        self.gate(new)
+        self.assertEqual((self.at(), self.rows()), ((self.start, new), []))
+        self.later(60)
+        self.assertIn("n/x.txt", self.c.push_left[self.key_file.name])
+        self.assertEqual(((self.repo / "n" / "x.txt").read_bytes(), self.rows()), (b"mine\n", []))
+        (self.repo / "n" / "x.txt").unlink()
+        self.later()
+        self.assert_finished(new)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_stop_after_the_merge_or_after_its_event_goes_on_there(self):
+        for n, stop in enumerate(("merge", "fast_forward")):
+            with self.subTest(stop=stop):
+                sha = self.side(f"s{n}", f"s{n}.txt")
+                self.runs = [self.run_row(sha)]
+                self.approve(sha)
+                event = self.c.event
+
+                def torn(kind, **kw):
+                    if kind == "fast_forward" and stop == "merge":
+                        raise self.Stop
+                    event(kind, **kw)
+                    if kind == "fast_forward":
+                        raise self.Stop
+                with mock.patch.object(self.c, "event", torn), self.assertRaises(self.Stop):
+                    self.gate(sha)
+                self.assertEqual((self.at(), self.ev("push")[n:]), ((sha, sha), []))
+                self.restart()
+                self.later(60)
+                self.assertEqual(self.rows()[2 * n:], [("fast_forward", sha), ("push", sha)])
+                self.assertFalse(self.key_file.exists())
+
+    def test_newer_push_waits_until_the_older_is_recorded(self):
+        """F2 and F4: a failed CI lookup for the older sha delays the newer push, never the order."""
+        self.cut_off(self.good)
+        old = self.key_file
+        newer = self.side_of("good", "newer", "c.txt")
+        self.approve(newer)
+        self.t += 60
+        self.runs = [self.run_row(newer)]
+        self.gate(newer)
+        self.assertEqual((len(self.sent()), self.at()[1], self.ev("push")), (1, self.good, []))
+        self.assertIn(f"waits for the older {old.name}", self.ev("push_blocked")[-1]["reason"])
+        self.assertTrue(old.is_file() and self.key_file.is_file())
+        self.runs = [self.run_row(newer), self.run_row(self.good)]
+        self.t += conveyor.PUSH_RETRY_S
+        self.gate(newer)
+        self.assertEqual(self.rows(), [(k, x) for x in (self.good, newer) for k in ("fast_forward", "push")])
+        self.assertEqual((self.at(), len(self.sent())), ((newer, newer), 2))
+        self.assertFalse(old.exists() or self.key_file.exists())
+
+    def test_older_approval_that_comes_while_the_checks_run_is_waited_for(self):
+        newer = self.side_of("good", "newer", "c.txt")
+        self.runs = [self.run_row(newer), self.run_row(self.good)]
+        self.approve(newer)
+        new, older, checks = self.key_file, [], self.c.push_checks
+
+        def during(*args, **kw):
+            older.append(self.approve(self.good))
+            return checks(*args, **kw)
+        with mock.patch.object(self.c, "push_checks", during):
+            self.gate(newer)
+        self.assertEqual(len(older), 1)
+        self.assertEqual((self.sent(), self.rows()), ([], []))
+        self.assertIn(f"waits for the older {older[0].name}", self.ev("push_blocked")[-1]["reason"])
+        self.assertTrue(older[0].is_file() and new.is_file())
+
+    def side_of(self, base, branch, name):
+        self.g("checkout", "-q", "-b", branch, base)
+        sha = self.put(name, f"{branch}\n")
+        self.g("checkout", "-q", "main")
+        return sha
+
+    def test_two_shas_on_origin_main_are_recorded_oldest_first(self):
+        """The newer one was pushed by hand; its CI can be read, the older one's cannot at first."""
+        self.cut_off(self.good)
+        newer = self.side_of("good", "newer", "c.txt")
+        self.approve(newer)
+        self.g("push", "-q", "origin", f"{newer}:refs/heads/main")
+        self.runs = [self.run_row(newer)]
+        self.later(60)
+        self.assertEqual([x for x in self.rows() if x[0] == "push"], [])
+        self.assertIn(f"waits for {self.good[:7]}", self.c.push_left[self.key_file.name])
+        self.runs.append(self.run_row(self.good))
+        self.later()
+        self.assertEqual([x for x in self.rows() if x[0] == "push"], [("push", self.good), ("push", newer)])
+
+    def test_an_approval_that_does_not_stand_or_is_no_ancestor_holds_nothing(self):
+        self.runs = [self.run_row(self.good)]
+        approvals = self.root / "build" / "approvals"
+        key1(approvals, self.other, "ci/x")  # a sibling
+        key1(approvals, "e" * 40, "ci/x")  # git does not have it
+        (approvals / f"push-{self.start}-x").write_text("ok\n", encoding="utf-8")  # no header
+        self.approve(self.good)
+        self.gate(self.good)
+        self.assert_finished(self.good)
+
+    def test_the_restart_page_comes_from_the_repair_too(self):
+        """F6: once, after local main holds the conveyor code; none for other files."""
+        for sha, want in ((self.good, 0), (self.side_of("good", "prot2", "scripts/conveyor.py"), 1)):
+            with self.subTest(want=want):
+                self.runs = [self.run_row(sha)]
+                self.approve(sha, "manual", "I looked at it")
+                (self.repo / "jarvis" / "core.py").touch()
+
+                def hook(when, args):
+                    if when == "after" and args[:2] == ["git", "push"]:
+                        (self.repo / "jarvis" / "memory.py").write_bytes(b"edited\n")
+                self.hook = hook
+                self.gate(sha)
+                self.assertEqual((self.at()[1], self.restart_pages()), (sha, []))
+                self.hook = None
+                (self.repo / "jarvis" / "memory.py").write_bytes(SCHEMA.encode())
+                for _ in range(3):
+                    self.later()
+                self.assertEqual((self.at(), len(self.restart_pages())), ((sha, sha), want))
+
+    def test_the_restart_page_after_a_restart_of_the_process(self):
+        """The merge is left to a new process that still runs the old code: it pages."""
+        self.runs = [self.run_row(self.prot)]
+        self.approve(self.prot, "manual", "I looked at it")
+
+        def hook(when, args):
+            if when == "before" and args[:2] == ["git", "merge"]:
+                raise self.Stop
+        self.hook = hook
+        with self.assertRaises(self.Stop):
+            self.gate(self.prot)
+        self.hook = None
+        self.restart()
+        self.later(60)
+        self.assert_finished(self.prot)
+        self.assertEqual(len(self.restart_pages()), 1)
+
+    # ---- PUSHSAFE1FIX4: git itself refuses to write over a kept file
+
+    def test_neg_a_kept_file_in_the_way_is_never_written_over(self):
+        """PUSHSAFE1FIX4 F4-F6: git refuses the merge after the push, the file keeps its bytes, the approval
+        stays with the path named, and the next look after the file is gone finishes the one push."""
+        exclude = self.repo / ".git" / "info" / "exclude"
+        for n, (path, mine, ignored) in enumerate((
+                ("{d}/x.txt", "{d}/x.txt", False), ("{d}/x.txt", "{d}/x.txt", True),  # F4: ignored
+                ("{d}/x.txt", "{d}", False), ("{d}/x.txt", "{d}", True),  # a file where the folder goes
+                ("{d}/x.txt", "{d}/x.txt/deep", False), ("{d}/x.txt", "{d}/x.txt/deep", True),
+                ("{d}", "{d}/a/deep", False), ("{d}", "{d}/a/deep", True))):  # a folder that becomes a file
+            with self.subTest(path=path, mine=mine, ignored=ignored):
+                path, kept = path.format(d=f"d{n}"), self.repo / mine.format(d=f"d{n}")
+                new = self.side(f"kept{n}", path)
+                exclude.write_text(f"d{n}\n" if ignored else "", encoding="utf-8")
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                kept.write_bytes(b"mine\n")
+                before, sent = self.at()[0], len(self.sent())
+                self.runs = [self.run_row(new)]
+                self.approve(new)
+                self.gate(new)
+                self.later()
+                self.assertEqual((self.at(), kept.read_bytes()), ((before, new), b"mine\n"))
+                self.assertTrue(self.key_file.is_file())
+                self.assertIn(f"d{n}", self.c.push_left[self.key_file.name])
+                self.assertNotIn(("push", new), self.rows())
+                kept.unlink()
+                self.later()
+                self.assertEqual((self.at(), self.rows()[-2:]), ((new, new), [("fast_forward", new), ("push", new)]))
+                self.assertEqual((len(self.sent()) - sent, self.key_file.exists()), (1, False))
+
+    def test_paths_the_range_itself_moves_are_not_in_the_way(self):
+        """A rename in letter case only, a file that becomes a folder and a folder that becomes a file."""
+        self.put("Case.txt", "1\n")
+        self.put("f", "1\n")
+        base = self.put("d/in", "1\n")
+        self.g("push", "-q", "origin", "main")
+        self.g("checkout", "-q", "-b", "moves", "main")
+        self.g("mv", "Case.txt", "case.txt")
+        self.g("rm", "-q", "f", "d/in")
+        (self.repo / "f").mkdir()
+        for name in ("f/in", "d"):
+            (self.repo / name).write_bytes(b"2\n")
+        self.g("add", "f/in", "d")
+        self.g("commit", "-q", "-m", "moves")
+        sha = self.g("rev-parse", "HEAD")
+        self.g("checkout", "-q", "main")
+        self.assertEqual(self.at(), (base, base))
+        self.runs = [self.run_row(sha)]
+        self.approve(sha)
+        self.gate(sha)
+        self.assert_finished(sha)
+
+    def test_side_by_side_shas_do_not_wait_for_each_other(self):
+        """PUSHSAFE1FIX3 F2: both are in a merge pushed by hand; CI of the first cannot be read."""
+        self.g("merge", "-q", "--ff-only", self.good)
+        self.g("merge", "-q", "--no-ff", "-m", "both", self.other)
+        both = self.g("rev-parse", "HEAD")
+        self.g("push", "-q", "origin", "main")
+        first, second = sorted((self.good, self.other))
+        keys = {sha: self.approve(sha) for sha in (first, second, both)}
+        self.runs = [self.run_row(second), self.run_row(both)]
+        self.later()
+        self.assertEqual(self.rows(), [("fast_forward", second), ("push", second)])
+        self.assertEqual([k.exists() for k in keys.values()], [True, False, True])
+        self.assertIn(f"waits for {first[:7]}", self.c.push_left[keys[both].name])
+        self.runs += [self.run_row(first)]
+        self.later()
+        self.assertEqual(self.rows()[2:], [("fast_forward", first), ("push", first),
+                                           ("fast_forward", both), ("push", both)])
+        self.assertEqual([k.exists() for k in keys.values()], [False] * 3)
+
+    def test_a_push_row_without_its_fast_forward_row_gets_the_pair(self):
+        """PUSHSAFE1FIX3 F4: left half done by the earlier code; n6 counts a push only after its fast_forward."""
+        for behind, sha in ((True, self.good), (False, self.side_of(self.good, "next", "c.txt"))):
+            with self.subTest(behind=behind):
+                self.cut_off(sha)
+                if not behind:
+                    self.g("merge", "-q", "--ff-only", sha)
+                self.c.event("push", sha=sha, ci_run="r", approval=self.key_file.name)
+                self.runs = [self.run_row(sha)]
+                before = len(self.rows())
+                self.later()
+                self.assertEqual(self.rows()[before:], [("fast_forward", sha), ("push", sha)])
+                self.assertEqual((self.at(), self.key_file.exists()), ((sha, sha), False))
+
+    def test_neg_the_pair_is_not_left_half_written_while_ci_cannot_be_read(self):
+        """PUSHSAFE1FIX3 F4: "push" then "fast_forward" would look whole next time and count nowhere."""
+        self.cut_off(self.good)
+        self.c.event("push", sha=self.good, ci_run="r", approval=self.key_file.name)
+        self.later()  # no CI answer
+        self.assertEqual((self.rows(), self.key_file.is_file()), ([("push", self.good)], True))
+        self.runs = [self.run_row(self.good)]
+        self.later()
+        self.assertEqual(self.rows()[1:], [("fast_forward", self.good), ("push", self.good)])
+        self.assertFalse(self.key_file.exists())
+
+    def test_an_approval_that_does_not_move_is_not_done(self):
+        """PUSHSAFE1FIX3 F11: no page before the move, and one page and one pair of rows after it."""
+        self.runs = [self.run_row(self.prot)]
+        self.approve(self.prot, by="manual", reason="test")
+        replace = os.replace
+
+        def held(a, b):
+            if Path(a).name == self.key_file.name:
+                raise PermissionError("held")
+            return replace(a, b)
+        with mock.patch.object(conveyor.os, "replace", held):
+            self.gate(self.prot)
+            self.assertEqual((self.at(), self.rows()), (
+                (self.prot, self.prot), [("fast_forward", self.prot), ("push", self.prot)]))
+            self.later()
+            self.assertIn("the approval did not move to done: PermissionError",
+                          self.c.push_left[self.key_file.name])
+        self.assertEqual((self.restart_pages(), self.key_file.exists()), ([], True))
+        self.later()
+        self.assert_finished(self.prot)
+        self.assertEqual((len(self.restart_pages()), len(self.sent())), (1, 1))
+
+
+
+class TestPushFinish(Base):
+    """PUSHSAFE1: the guards of push_finish and of the gate's new stops, over FakeGit (MAIN is on origin/main)."""
+
+    def setUp(self):
+        super().setUp()
+        self.git.origin = MAIN
+        self.approvals = self.root / "build" / "approvals"
+        self.log = self.base / "events.jsonl"
+
+    def approve(self, sha=MAIN, ci="ci/p2b"):
+        return key1(self.approvals, sha, ci)
+
+    def ev(self, kind):
+        return [e for e in self.events() if e["event"] == kind]
+
+    def fetches(self):
+        return sum(c[:2] == ["git", "fetch"] for c in self.git.calls)
+
+    def finish(self, dt=conveyor.PUSH_RETRY_S):
+        self.t += dt
+        self.c.push_finish()
+
+    def assert_waits(self, f, calls=None):
+        self.assertTrue(f.is_file())
+        self.assertEqual(self.ev("push"), [])
+        if calls is not None:
+            self.assertEqual(self.git.calls, calls)
+
+    def test_neg_stop_flags_hold_the_repair(self):
+        f = self.approve()
+        pause = self.c.base / "PAUSE"
+        pause.touch()
+        self.finish()
+        self.assert_waits(f, [])
+        pause.unlink()
+        self.c.breaker = {"reason": "x"}
+        self.finish()
+        self.assert_waits(f, [])
+        self.c.breaker = None
+        for state in (None, {"breaker": {"reason": "x"}}):
+            with self.subTest(state=state), mock.patch.object(self.c, "auto_state", return_value=state):
+                self.finish()
+                self.assert_waits(f, [])
+        with mock.patch.object(conveyor, "api_linked", side_effect=lambda p: Path(p) == self.approvals):
+            self.finish()
+        self.assert_waits(f, [])
+        self.finish()  # the counter-proof
+        self.assertEqual((len(self.ev("push")), f.exists()), (1, False))
+
+    def test_neg_invalid_key_is_not_looked_at(self):
+        self.approvals.mkdir(parents=True)
+        f = self.approvals / f"push-{MAIN}-p2b"
+        f.write_text("read, ok\n", encoding="utf-8")
+        self.finish()
+        self.assert_waits(f, [])
+        self.assertTrue(self.c.push_finish_one(f))  # changed under the fetch: read again, refused
+        self.assert_waits(f, [])
+
+    def test_one_look_per_retry_interval(self):
+        self.git.runs = []
+        f = self.approve()
+        self.finish()
+        self.finish(60)
+        self.assertEqual(self.fetches(), 1)
+        self.finish()
+        self.assertEqual(self.fetches(), 2)
+        self.assert_waits(f)
+
+    def test_neg_unknown_origin_main(self):
+        f = self.approve()
+        om = ("git", "rev-parse", "--verify", "refs/remotes/origin/main")
+        for fail in ({("git", "fetch"): (1, MAIN)}, {om: (1, MAIN)}, {om: (0, "origin/main")}):
+            with self.subTest(fail=fail):
+                self.git.fail = fail
+                self.finish()
+                self.assert_waits(f)
+                self.assertFalse([c for c in self.git.calls if c[:2] == ["git", "merge-base"]])
+                self.assertEqual(self.c.push_left, {})
+        self.assertEqual(self.ev("error"), [])
+
+    def test_neg_sha_not_on_origin_main(self):
+        self.git.origin = ORIGIN
+        self.git.fail[("git", "merge-base")] = (1, "")
+        f = self.approve()
+        self.finish()
+        self.assert_waits(f)
+        self.assertEqual(self.c.push_left, {})
+
+    def test_neg_no_event_without_ci_success(self):
+        f = self.approve()
+        self.git.runs = [{**self.git.runs[0], "conclusion": "failure"}]
+        self.c.pass_once()
+        self.assert_waits(f)
+        (b,) = self.ev("push_blocked")
+        self.assertIn("already on origin/main, not finished: CI tests on ci/p2b is not success", b["reason"])
+
+    def test_the_reason_goes_when_the_repair_is_done_or_the_approval_leaves(self):
+        f = self.approve()
+        self.git.runs, runs = [], self.git.runs
+        self.finish()
+        self.assertEqual(list(self.c.push_left), [f.name])
+        self.git.origin, self.git.fail = ORIGIN, {("git", "merge-base"): (1, "")}
+        self.finish()  # looked at again: an old reason is not kept
+        self.assertEqual(self.c.push_left, {})
+        self.git.origin, self.git.fail = MAIN, {}
+        self.finish()
+        f.unlink()
+        self.finish()
+        self.assertEqual((self.c.push_left, self.c.push_finish_tried), ({}, {}))
+        self.git.runs = runs
+
+    def test_one_bad_approval_does_not_stop_the_next(self):
+        a, b = self.approve(), self.approve(ci="ci/p2c")
+        orig = self.c.push_finish_one
+        with mock.patch.object(self.c, "push_finish_one",
+                               side_effect=lambda f: orig(f) if f.name == b.name else 1 / 0):
+            self.finish()
+        self.assertTrue(a.is_file())
+        self.assertEqual([e["approval"] for e in self.ev("push")], [b.name])
+        with mock.patch.object(self.c, "auto_state", side_effect=OSError):
+            self.finish()  # never raises into the pass
+        self.finish()
+        self.assertEqual((a.exists(), len(self.ev("push"))), (False, 1))
+
+    def test_origin_mains_own_sha_is_recorded_last(self):
+        self.git = self.c.cmd = CandGit()
+        self.git.line = [ORIGIN, SHA_B, SHA_A]  # by name SHA_A sorts first
+        self.git.main = self.git.origin = SHA_A
+        for sha, ci in ((SHA_A, "ci/p2b"), (SHA_B, "ci/p2c")):
+            self.git.ci(sha)
+            self.approve(sha, ci)
+        self.finish()
+        self.assertEqual([e["sha"] for e in self.ev("push")], [SHA_B, SHA_A])
+
+    def test_unrecorded_reads_bytes_within_its_caps(self):
+        good = json.dumps({"event": "push", "sha": MAIN}).encode()
+        first = good.replace(b'"push"', b'"fast_forward"') + b"\n"
+        both = ["fast_forward", "push"]
+        self.assertEqual(self.c.unrecorded(MAIN), both)  # no file
+        for raw, want in {
+            good + b"\n": True,
+            good: False,  # no newline: the next append would be glued to it
+            b"\xff\xfe\n" + good + b"\r\n": True,
+            b"": False,
+            good[:-1]: False,
+            b"{" + good + b"\n": False,
+            b"\xff" + good + b"\n": False,
+            b"[" * 30000 + MAIN.encode() + b"\n": False,
+            b'["push", "%s"]\n' % MAIN.encode(): False,
+            b'{"event": "push_blocked", "sha": "%s"}\n' % MAIN.encode(): False,
+            b'{"event": "push", "sha": ["%s"]}\n' % MAIN.encode(): False,
+            b'{"event": "push", "sha": "%s"}\n' % (MAIN.encode() + b"0"): False,
+            good[:-1] + b', "x": "%s"}\n' % (b"y" * conveyor.EVENTS_LINE_MAX): False,
+        }.items():
+            with self.subTest(raw=raw[:60]):
+                self.log.write_bytes(first + raw)
+                self.assertEqual(self.c.unrecorded(MAIN), [] if want else ["push"])
+        self.log.write_bytes(good + b"\n" + first)  # a push row before its fast_forward row does not count
+        self.assertEqual(self.c.unrecorded(MAIN), ["push"])
+        self.log.unlink()
+        self.log.mkdir()
+        self.assertEqual(self.c.unrecorded(MAIN), both)
+
+    def test_a_push_row_before_its_fast_forward_row_is_written_again(self):
+        """PUSHSAFE1FIX4 F8: the repair of a push-only log wrote the fast_forward row, then its push row failed."""
+        f = self.approve()
+        self.c.event("push", sha=MAIN, ci_run="r", approval="old")
+        self.c.event("fast_forward", sha=MAIN)
+        self.finish()
+        self.assertEqual([e["event"] for e in self.events() if e["event"] in ("fast_forward", "push")],
+                         ["push", "fast_forward", "push"])
+        self.assertEqual((f.exists(), self.c.pushed_shas()), (False, {MAIN}))
+
+    def test_a_pair_the_tail_does_not_show_is_written_again_and_counted_once(self):
+        """PUSHSAFE1FIX4 F8-F10: at least one pair, whatever the approval's time; a pair in the tail is enough."""
+        def pair():
+            return [(e["event"], e["sha"]) for e in self.events() if e["event"] in ("fast_forward", "push")]
+        one = [("fast_forward", MAIN), ("push", MAIN)]
+        self.c.event("push", sha=MAIN, ci_run="r", approval="old")  # F8: a row of earlier code, no pair
+        with mock.patch.object(conveyor, "EVENTS_SCAN_MAX_BYTES", 2000):
+            for wanted in (one, one * 2):
+                with self.log.open("ab") as fh:
+                    fh.write(b'{"event": "x"}\n' * 200)
+                self.assertIn("push", self.c.unrecorded(MAIN))
+                f = self.approve()
+                self.finish()
+                self.assertEqual((pair()[1:], f.exists()), (wanted, False))
+            again = self.approve()  # the pair is in the tail now
+            self.finish()
+            self.assertEqual((pair()[1:], again.exists()), (one * 2, False))
+            self.assertEqual(self.c.pushed_shas(), {MAIN})
+
+    def test_a_log_past_the_cap_does_not_hold_the_repair(self):
+        """PUSHSAFE1FIX4 F9: with the real cap over a sparse file."""
+        f = self.approve()
+        self.log.touch()
+        os.truncate(self.log, conveyor.EVENTS_SCAN_MAX_BYTES + 1)
+        with self.log.open("ab") as fh:
+            fh.write(b"\n")
+        self.finish()
+        self.assertEqual((f.exists(), self.c.push_left), (False, {}))
+        self.assertEqual(self.c.unrecorded(MAIN), [])
+
+    def test_an_unreadable_log_gets_the_pair_and_the_approval_waits_for_the_look(self):
+        """PUSHSAFE1FIX4 decision 2: not known is written; the approval moves only when the rows were read."""
+        f = self.approve()
+        self.c.event("fast_forward", sha=MAIN)
+        self.c.event("push", sha=MAIN, ci_run="r", approval="old")
+        with mock.patch.object(self.c, "events_tail", side_effect=OSError):
+            self.finish()
+        self.assertTrue(f.is_file())
+        self.assertIn("the fast_forward event did not reach the event log", self.c.push_left[f.name])
+        self.finish()
+        self.assertEqual((f.exists(), len(self.ev("push")), self.c.pushed_shas()), (False, 1, {MAIN}))
+
+    def test_event_glued_to_a_torn_line_is_written_again_whole(self):
+        """PUSHSAFE1FIX4 F7: in the same look."""
+        f = self.approve()
+        self.log.write_bytes(b'{"event": "push", "sha": "%s", "ci_r' % MAIN.encode())
+        self.finish()
+        self.assertFalse(f.exists())
+        self.assertEqual(self.c.unrecorded(MAIN), [])
+        self.assertEqual(len([x for x in self.log.read_bytes().split(b"\n") if x.startswith(b'{"ts"') and MAIN.encode() in x]), 2)
+
+    def test_neg_unknown_ancestry_is_never_a_no(self):
+        """holds: only "git does not have that commit" is a no; every other trouble raises."""
+        for merge_base, rev_list, want in ((0, None, True), (1, None, False), (128, (0, ""), False),
+                                           (128, (0, SHA_A), RuntimeError), (128, (1, ""), RuntimeError)):
+            with self.subTest(merge_base=merge_base, rev_list=rev_list):
+                self.c.cmd = lambda args, timeout=120: (
+                    (merge_base, "") if args[1] == "merge-base" else rev_list)
+                if want is RuntimeError:
+                    self.assertRaises(RuntimeError, self.c.holds, MAIN, SHA_A)
+                else:
+                    self.assertIs(self.c.holds(MAIN, SHA_A), want)
+        self.assertIs(self.c.holds(MAIN, MAIN), True)
+
+    def test_a_push_waits_for_an_older_approval_as_long_as_it_stands(self):
+        """The gate asks the approvals, never the log: push_end moves one only after its records."""
+        old, new = self.approve(SHA_A), self.approve(MAIN)
+        text = old.read_bytes()
+        with mock.patch.object(self.c, "unrecorded", side_effect=AssertionError("the gate read the log")):
+            for held in (True, False):
+                with self.subTest(held=held), mock.patch.object(self.c, "holds", return_value=held):
+                    self.assertEqual(self.c.push_waits(new.name, MAIN),
+                                     f"waits for the older {old.name}: it is not finished" if held else None)
+            with mock.patch.object(self.c, "holds", return_value=True):
+                old.write_bytes(b"\xff\n")  # no valid key 1: it can never push, so nothing waits for it
+                self.assertIsNone(self.c.push_waits(new.name, MAIN))
+                old.write_bytes(text)
+                self.assertIsNotNone(self.c.push_waits(new.name, MAIN))
+                self.c.to_done(old)  # finished in this pass
+                self.assertIsNone(self.c.push_waits(new.name, MAIN))
+
+    @contextlib.contextmanager
+    def unreadable(self, path, error=PermissionError):
+        """Another process holds path: it is there and cannot be opened."""
+        real = os.open
+
+        def held(p, *a, **kw):
+            if os.path.normcase(str(p)) == os.path.normcase(str(path)):
+                raise error(13, "held")
+            return real(p, *a, **kw)
+        with mock.patch.object(conveyor.os, "open", held):
+            yield
+
+    def test_a_push_waits_for_an_older_approval_that_cannot_be_read_just_now(self):
+        """PUSHSAFE1FIX3 F3."""
+        old, new = self.approve(SHA_A), self.approve(MAIN)
+        with mock.patch.object(self.c, "holds", return_value=True):
+            with self.unreadable(old):
+                self.assertEqual(self.c.push_waits(new.name, MAIN),
+                                 f"waits for the older {old.name}: it is not finished")
+            with self.unreadable(old, FileNotFoundError):  # moved away between the listing and the read
+                self.assertIsNone(self.c.push_waits(new.name, MAIN))
+            old.unlink()
+            old.mkdir()  # a folder is no approval, now or later
+            self.assertIsNone(self.c.push_waits(new.name, MAIN))
+        (self.approvals / "push-x").touch()  # a bad name has no sha to wait for
+        with self.unreadable(self.approvals / "push-x"), mock.patch.object(self.c, "holds") as holds:
+            self.assertIsNone(self.c.push_waits(new.name, MAIN))
+        holds.assert_not_called()
+
+    def test_neg_an_approval_that_cannot_be_read_just_now_is_not_refused(self):
+        self.git.origin = ORIGIN
+        f = self.approve()
+        lanes = {"INT1": {"ci": {"sha": MAIN, "cand": True, "branch": "ci/p2b", "state": "success"}}}
+        with self.unreadable(f):
+            self.c.push_gate(lanes)
+            self.c.push_gate(lanes)  # not due yet: no second row
+        self.assertEqual((f.is_file(), self.git.pushes(), self.ev("push_refused")), (True, [], []))
+        self.assertEqual([e["reason"] for e in self.ev("push_blocked")],
+                         ["approval unreadable or not ascii: PermissionError"])
+        self.t += conveyor.PUSH_RETRY_S
+        with mock.patch.object(self.c, "push_checks", side_effect=RuntimeError("read again")):
+            self.c.push_gate(lanes)
+        self.assertEqual(self.ev("push_blocked")[-1]["reason"], "check error: RuntimeError")  # it was read
+
+    def test_the_repair_of_a_newer_sha_waits_for_an_unreadable_older_one(self):
+        old, new = self.approve(SHA_A), self.approve(MAIN)
+        line = mock.patch.object(self.c, "holds", lambda newer, older: newer in (older, MAIN))
+        line.start()
+        self.addCleanup(line.stop)
+        with self.unreadable(old):
+            self.finish()
+        self.assert_waits(new)
+        step = mock.patch.object(self.c, "fast_forward", return_value=None)  # FakeGit has one main
+        step.start()
+        self.addCleanup(step.stop)
+        green = mock.patch.object(self.c, "ci_runs", return_value=("success", "u", None))
+        green.start()
+        self.addCleanup(green.stop)
+        self.assertEqual({n: why.split(": ", 1)[1] for n, why in self.c.push_left.items()}, {
+            old.name: "approval unreadable or not ascii: PermissionError", new.name: f"waits for {SHA_A[:7]}"})
+        self.finish()
+        self.assertEqual([e["sha"] for e in self.ev("push")], [SHA_A, MAIN])
+        self.assertFalse(old.exists() or new.exists())
+
+    def test_a_push_row_without_a_known_fast_forward_gets_the_pair(self):
+        """PUSHSAFE1FIX4 F8: a push row counts only after a fast_forward row."""
+        for have, want in ((("push",), ["fast_forward", "push"]), (("fast_forward",), ["push"]),
+                           (("fast_forward", "push"), []), ((), ["fast_forward", "push"])):
+            with self.subTest(have=have):
+                self.log.write_bytes(b"")
+                for kind in have:
+                    self.c.event(kind, sha=MAIN)
+                f = self.approve()
+                self.finish()
+                self.assertEqual([e["event"] for e in self.events() if e.get("sha") == MAIN], [*have, *want])
+                self.assertFalse(f.exists())
+        # the tail is cut: it holds a push row later than the approval, and no word on the fast_forward row
+        row = json.dumps({"ts": "2099-01-01T00:00:00", "event": "push", "sha": MAIN}).encode() + b"\n"
+        self.log.write_bytes(b'{"event": "x"}\n' * 400 + row)
+        f = self.approve()
+        with mock.patch.object(conveyor, "EVENTS_SCAN_MAX_BYTES", 2000):
+            self.finish()
+        self.assertEqual([e["event"] for e in self.events() if e.get("sha") == MAIN],
+                         ["push", "fast_forward", "push"])
+        self.assertFalse(f.exists())
+
+    def test_failed_push_ends_the_gate_pass(self):
+        """GitHub may have taken it: the next approval waits until push_finish has looked."""
+        self.git.origin = ORIGIN
+        self.approve(), self.approve(ci="ci/p2c")
+        self.git.fail[("git", "push")] = (1, "rejected")
+        self.c.push_gate({})
+        self.assertEqual((len(self.git.pushes()), len(self.ev("push_blocked"))), (1, 1))
+
+    def test_push_is_recorded_when_the_fast_forward_raises(self):
+        orig = self.git = CandGit()
+        orig.main = ORIGIN
+        orig.ci(SHA_A)
+        orig.ci(SHA_B)
+
+        def cmd(args, timeout=120):  # CandGit answers a merge itself
+            if args[:2] == ["git", "merge"]:
+                raise TimeoutError("slow")
+            return orig(args, timeout)
+
+        self.c.cmd = cmd
+        f, g = self.approve(SHA_A), self.approve(SHA_B, "ci/p2c")
+        lanes = {n: {"ci": {"sha": s, "cand": True, "branch": b, "state": "success"}}
+                 for n, s, b in (("INT1", SHA_A, "ci/p2b"), ("INT2", SHA_B, "ci/p2c"))}
+        self.c.push_gate(lanes)
+        self.c.push_finish()
+        self.assertEqual((self.ev("push"), self.ev("fast_forward")), ([], []))  # main does not hold it yet
+        self.assertEqual(self.git.pushes(), [push_argv(SHA_A)])  # g waits
+        self.assertTrue(f.is_file() and g.is_file())
+        self.c.cmd = orig
+        self.finish(conveyor.PUSH_RETRY_S)
+        self.assertEqual((self.git.main, f.exists(), len(self.ev("push"))), (SHA_A, False, 1))
+        self.assertEqual([(e["event"], e["sha"]) for e in self.events() if e["event"] in ("fast_forward", "push")],
+                         [("fast_forward", SHA_A), ("push", SHA_A)])
 
 
 if __name__ == "__main__":

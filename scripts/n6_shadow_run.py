@@ -1344,7 +1344,8 @@ def _ff_receipt(root: Path, sha: str) -> str | None:
 def ff_inbox(root: Path) -> int:
     """N6P4FF1: read-only R19R20 inbox events from the conveyor's real ledger rows; returns events
     appended. One ``ffpush:<sha>:<ts>`` event per push whose 40-hex sha an earlier fast_forward row
-    in the window moved main to: the conveyor pushed ("pass") and the N6 side is N6's own receipt
+    in the window moved main to (a sha with more push rows counts once, at its first usable row's
+    time): the conveyor pushed ("pass") and the N6 side is N6's own receipt
     for that sha (_ff_receipt), never a ledger value. Only sha and ts are copied; the approval and
     ci_run fields never leave the ledger. A push without that fast_forward or without a valid N6
     receipt writes nothing (N6P4FF1FIX: no N6 decision is invented). Never git/network."""
@@ -1353,6 +1354,7 @@ def ff_inbox(root: Path) -> int:
         return 0
     rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True)
     forwarded: set[str] = set()
+    counted: set[str] = set()  # the conveyor may write a sha's push row again (recorded at least once)
     out: list[tuple[str, bytes]] = []
     for row in rows or []:
         kind, sha, ts = row.get("event"), row.get("sha"), row.get("ts")
@@ -1360,12 +1362,13 @@ def ff_inbox(root: Path) -> int:
             continue
         if kind == "fast_forward":
             forwarded.add(sha)
-        elif sha in forwarded and isinstance(ts, str) and ts and (n6 := _ff_receipt(root, sha)):
+        elif sha in forwarded and sha not in counted and isinstance(ts, str) and ts and (n6 := _ff_receipt(root, sha)):
             eid = f"ffpush:{sha}:{ts}"
             event = {"event_id": eid, "origin": "live",
                      "inputs": {"ffpush": {"sha": sha, "status": n6, "conveyor": "pass"}}}
             line = (json.dumps(event, sort_keys=True) + "\n").encode("ascii")  # ASCII: a lone surrogate is escaped
             if len(line) <= CI_EVENT_MAX_BYTES:  # a hostile ts is skipped, never cut
+                counted.add(sha)
                 out.append((eid, line))
     return _append_locked(root, out)
 

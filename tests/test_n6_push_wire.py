@@ -16,6 +16,7 @@ from unittest import mock
 
 from jarvis import n6_pushfacts as facts
 from jarvis import n6_pushjudge as judge
+from jarvis import n6_shadow
 from jarvis.n6_pushpaths import MAX_RECORDS
 from tests import test_conveyor as tc
 from tests.test_n6_pushjudge import git_bytes
@@ -27,7 +28,7 @@ assert _spec and _spec.loader
 run = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(run)
 
-PUSH = ["git", "push", "origin", f"{MAIN}:refs/heads/main"]
+PUSH = ["git", "push", f"--force-with-lease=refs/heads/main:{ORIGIN}", "origin", f"{MAIN}^{{commit}}:refs/heads/main"]
 PASS, REFUSED = ({"sha": MAIN, "status": x} for x in ("pass", "refused"))
 TRAIN = "INT-TRAIN7"
 URL = "https://github.com/x/y/actions/runs/1"
@@ -440,6 +441,30 @@ class ShadowReadTests(tc.AutopilotBase):
         self.assertEqual(event["inputs"], {"ffpush": {"sha": tc.SHA_B, "status": "pass", "conveyor": "pass"}})
         run.feed(self.root, [event], clock=lambda: datetime(2026, 12, 23, tzinfo=timezone.utc), origin="live")
         self.assertEqual([r["group"] for r in run.shadow_rows(self.root)], ["R19R20"])
+
+    def test_the_shadow_verdict_counts_a_sha_once(self):  # PUSHSAFE1FIX4: a pair may stand in the log twice
+        def verdict(pairs, sha=tc.SHA_B):
+            chain = {"ts": "2026-12-20T19:02:47", "event": "chain", "src": "L", "sha": tc.SHA_A, "step": "INT", "id": "I1"}
+            rows = [{"ts": "2026-12-20T19:03:00", "event": e, "sha": sha} for e in ("fast_forward", "push")] * pairs
+            snap = n6_shadow.Snapshot(
+                {"L": {"finished": True, "status": "PASS"},
+                 "I1": {"finished": True, "status": "GREEN", "ci": {"sha": tc.SHA_B}}},
+                (chain, *rows), {"L": f"STATUS: PASS\nCOMMIT: {tc.SHA_A}\n", "I1": None}, declared={"L": ()})
+            return n6_shadow.conveyor_verdict(snap, "L"), n6_shadow.n6_verdict(snap, "L", lambda _lane: tc.SHA_A)
+
+        one = verdict(1)
+        self.assertEqual([v for v, _ in one], ["pass", "pass"])
+        self.assertEqual([verdict(2), verdict(3)], [one, one])
+        self.assertNotEqual(verdict(0), one)
+        self.assertNotEqual(verdict(2, tc.SHA_A), one)  # two rows of another sha prove nothing
+
+    def test_the_drill_replay_counts_a_sha_once(self):  # PUSHSAFE1FIX4: scripts/orchbot_replay.py lanes_at
+        with mock.patch.object(sys, "path", [str(Path(run.__file__).parent), *sys.path]):
+            replay = importlib.import_module("orchbot_replay")
+        pair = [(n, {"event": e, "sha": tc.SHA_B, "lane": "I1"}) for n, e in enumerate(("fast_forward", "push"))]
+        one = replay.lanes_at(pair, 9)
+        self.assertEqual(one, {"I1": {"ci": {"sha": tc.SHA_B}, "files": []}})
+        self.assertEqual(replay.lanes_at([*pair, *((n + 2, e) for n, e in pair)], 9), one)
 
 
 class PushFactsTests(tc.Base):

@@ -7,7 +7,8 @@
 Prints one PASS / FAIL / WARN line per check and a final VERDICT; exit 0 only when no check
 FAILs. Without --write / --manual it writes NOTHING. --write writes build/approvals/push-<sha40>-<ci>
 (atomically, first line the KEY1 v1 header, conveyor.write_key1) only when EVERY check is PASS
-(a WARN refuses). --manual is for reviewed manual INTs: check 3 (review reports) is not required,
+(a WARN refuses) and the range touches no protected path (conveyor.protected_change, as the push
+gate: such a range needs Salih's manual key 1). --manual is for reviewed manual INTs: check 3 (review reports) is not required,
 checks 1, 2, 4, 5 and 6 still must PASS; the header says by=manual reason=<reason>. It never
 pushes, calls no model and no network beyond the read-only `gh run list` the conveyor's own CI
 gate uses (ci_runs, imported).
@@ -15,6 +16,7 @@ gate uses (ci_runs, imported).
 import argparse
 import fnmatch
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -31,7 +33,8 @@ from conveyor_api import main_checkout  # noqa: E402
 def _run(args, cwd, inp=None):
     kw = {"input": inp} if inp is not None else {"stdin": subprocess.DEVNULL}
     p = subprocess.run([shutil.which(args[0]) or args[0], *args[1:]], cwd=cwd, capture_output=True,
-                       text=True, encoding="utf-8", errors="replace", timeout=120, **kw)
+                       text=True, encoding="utf-8", errors="replace", timeout=120,
+                       env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}, **kw)  # the objects that are pushed
     return p.returncode, (p.stdout or "") + ("" if p.returncode == 0 else p.stderr or "")
 
 
@@ -217,6 +220,10 @@ def run(lane, root, git, gh, operator_tool=False, write=False, manual=None):
     got = {x.split()[1]: x.split()[0] for x in out if len(x.split()) > 1}
     if any(got.get(n) != "PASS" for n in need):
         return out + [f"FAIL write refused: checks {', '.join(n for n in need if got.get(n) != 'PASS')} not PASS"], False
+    if manual is None:  # PUSHSAFE1: the push gate refuses this range without Salih's manual key 1
+        why = conveyor.Conveyor.protected_change(SimpleNamespace(cmd=lambda a: git(a[1:])), field(rep, "CANDIDATE SHA"))
+        if why:
+            return out + [f"FAIL write refused: {why}"], False
     checks =("ci", "ff", "files", "name", "patch-id") + (() if manual is not None else ("reviews",))
     try:
         p = conveyor.write_key1(Path(root) / "build" / "approvals", field(rep, "CANDIDATE SHA"),

@@ -1493,6 +1493,22 @@ class Phase4FfPushTest(unittest.TestCase):
         self.assertEqual(run.ff_inbox(self.root), 0)
         self.assertFalse(self.inbox.exists())
 
+    def test_a_sha_with_two_push_rows_gives_one_event(self) -> None:
+        other = "b" * 40
+        first, again = ff_rows(), ff_rows(ts="2026-12-21T01:26:40")  # the conveyor wrote the pair again
+        self.receipt()
+        self.receipt(other)
+        self.ledger(first)
+        self.assertEqual(run.ff_inbox(self.root), 1)
+        self.ledger(first + again + ff_rows(sha=other) + again[1:])
+        self.assertEqual(run.ff_inbox(self.root), 1)  # only the other sha is new
+        self.inbox.unlink()
+        self.assertEqual(run.ff_inbox(self.root), 2)  # both rows seen in one pass: still one event per sha
+        ids = [json.loads(line)["event_id"] for line in self.inbox.read_text("utf-8").splitlines()]
+        self.assertEqual(ids, [f"ffpush:{s}:2026-12-21T01:16:19" for s in (SHA, other)])  # the first row's time
+        self.assertEqual([(r["port"], r["n6_decision"], r["conveyor_decision"]) for r in self.judged()],
+                         [("ffpush", "pass", "pass")] * 2)
+
     def test_r19r20_row_origin_live(self) -> None:
         self.ledger(ff_rows())
         self.receipt()

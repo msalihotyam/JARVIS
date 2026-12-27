@@ -871,7 +871,7 @@ class WirePushTests(Wire, tc.AutopilotBase):
         self.int_lane()
         self.finish("INT9", "GREEN", tc.GREEN)
         self.assertEqual(self.approvals(), [f"done/push-{tc.MAIN}-p2b"])
-        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{tc.MAIN}:refs/heads/main"]])
+        self.assertEqual(self.git.pushes(), [tc.push_argv(tc.MAIN)])
 
     def real_red_ci(self, log=(0, f"ERROR: test_one ({TID})\n")):
         """R17R18 end to end: INT1 pushes its ci branch, GitHub says failure, the pass reads that itself."""

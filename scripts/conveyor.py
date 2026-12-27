@@ -547,7 +547,7 @@ N6_JUDGE_S = 10  # N6PUSHWIRE1: the push waits at most this long for the N6 rece
 APPROVAL_RE = re.compile(r"push-([0-9a-f]{7,40})(?:-([A-Za-z0-9._-]+))?")
 # KEY1PATH1: key 1 is honoured only when its first line is this header (written by write_key1 alone);
 # reason (1-120 printable ASCII, no "=", no edge space) appears iff by=manual or by=hands (KEY1LIVE1FIX:
-# orchbot's live write_key1; the gate never branches on by, so hands is honoured exactly like manual)
+# orchbot's live write_key1). hands is honoured as key 1, but a protected range needs by=manual (push_checks)
 _KEY1_REASON = r"[\x21-\x3c\x3e-\x7e](?:[\x20-\x3c\x3e-\x7e]{0,118}[\x21-\x3c\x3e-\x7e])?"
 KEY1_HEADER_RE = re.compile(
     r"KEY1 v1 sha=(?P<sha>[0-9a-f]{40}) ci=(?P<ci>ci/[A-Za-z0-9._-]+) lane=(?P<lane>[A-Za-z0-9._-]+) "
@@ -666,33 +666,51 @@ def key1_refusal(path, name=None):
     return key1_validated(path, name)[0]
 
 
+KEY1_UNREAD = "approval unreadable or not ascii: "
+KEY1_READ_MAX = 64 * 1024
+
+
+def key1_unread(why, path):
+    """PUSHSAFE1FIX3: True when key1_validated's reason `why` is a read failure that may pass (a file held
+    open by another process): the approval still stands. Not for one that is gone, bad bytes or a folder."""
+    return bool(why) and why.startswith(KEY1_UNREAD) and why[len(KEY1_UNREAD):] not in (
+        "FileNotFoundError", "UnicodeDecodeError") and not os.path.isdir(path)
+
+
 def key1_validated(path, name=None):
     """-> (refusal, header match) from ONE read: (None, match) for a valid key 1, else (reason, None).
     KEY1PATH1FIX3: readers that classify a key 1 use this match, so validation and side never diverge."""
+    return key1_read(path, name)[:2]
+
+
+def key1_read(path, name=None):
+    """key1_validated's pair and the whole file's bytes as judged (None when it is refused)."""
     m = APPROVAL_RE.fullmatch(name or Path(path).name)
     if not m or len(m.group(1)) != 40 or not m.group(2):
-        return "approval name is not push-<sha40>-<ci>", None
+        return "approval name is not push-<sha40>-<ci>", None, None
     try:  # APPROVALLINK1: a link is never read; the opened handle must be the file lstat saw (swap caught)
         st = os.lstat(path)
         if chain_link(st):
-            return "approval is a link", None
+            return "approval is a link", None, None
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as f:
             if not os.path.samestat(st, os.fstat(f.fileno())):
-                return "approval is a link (swapped between check and read)", None
-            raw = f.read(1024)
-        first, nl, _ = raw.partition(b"\n")
-        first = first.decode("ascii").rstrip("\r")
+                return "approval is a link (swapped between check and read)", None, None
+            raw = f.read(KEY1_READ_MAX + 1)
+        line = raw.partition(b"\n")[0][:1024]
+        first = line.decode("ascii").rstrip("\r")
     except (OSError, UnicodeDecodeError) as e:
-        return f"approval unreadable or not ascii: {type(e).__name__}", None
-    if not nl and len(raw) == 1024:  # the whole first line is validated, never a prefix of it
-        return "first line too long for a KEY1 v1 header", None
+        return f"{KEY1_UNREAD}{type(e).__name__}", None, None
+    if len(line) == 1024:  # the whole first line is validated, never a prefix of it
+        return "first line too long for a KEY1 v1 header", None, None
     h = KEY1_HEADER_RE.fullmatch(first)
     if not h:
-        return "first line is not a KEY1 v1 header (only key1_check --write makes key 1)", None
+        return "first line is not a KEY1 v1 header (only key1_check --write makes key 1)", None, None
     if h["sha"] != m.group(1) or h["ci"] != f"ci/{m.group(2)}":
-        return f"header sha/ci {h['sha'][:7]} {h['ci']} do not match the file name", None
-    return None, h
+        return f"header sha/ci {h['sha'][:7]} {h['ci']} do not match the file name", None, None
+    if len(raw) > KEY1_READ_MAX:
+        return f"approval is over {KEY1_READ_MAX} bytes", None, None
+    return None, h, raw
 
 
 def settings_refusal(root):
@@ -705,6 +723,8 @@ def settings_refusal(root):
     missing = [d for d in REQUIRED_DENY if not isinstance(deny, list) or d not in deny]
     return f"{SETTINGS} deny lacks {missing}" if missing else None
 REQUIRED_WORKFLOWS = ("tests",)  # .github/workflows/tests.yml (runs on ci/** pushes)
+CI_WORKFLOW_FILE = "tests.yml"  # PUSHSAFE1: GitHub itself lists only this file's runs, a name can be copied
+CI_EVENT = "push"  # the event a pushed ci/* branch starts; a run started any other way is no key 2
 SCHEMA_LINE = "SCHEMA_VERSION = 10"  # jarvis/memory.py; rollback targets read schema 10
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 RAW_DIFF_RE = re.compile(r":\d{6} \d{6} [0-9a-f]{40} ([0-9a-f]{40}) [A-Z]\d*")  # git diff --raw; group 1: the new blob
@@ -1373,7 +1393,9 @@ def real_cmd(args, timeout=120):
     if any(a == "worktree" and b == "prune" for a, b in zip(args, args[1:])):  # SEEDGUARD1 A12
         return 1, "refused: git worktree prune"
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    env = child_env(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")  # never wait on a prompt
+    # never wait on a prompt; a `git replace` ref or a grafts file would show a check other history than a push sends
+    env = child_env(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GIT_NO_REPLACE_OBJECTS="1",
+                    GIT_GRAFT_FILE=os.devnull)
     p = subprocess.run([shutil.which(args[0]) or args[0], *args[1:]], cwd=ROOT,
                        capture_output=True, stdin=subprocess.DEVNULL, env=env,
                        timeout=timeout, creationflags=flags)
@@ -2631,6 +2653,10 @@ class Conveyor:
         self.nudge_s = PACE_DEFAULTS["blocked_nudge_min"] * 60  # from pace.json every pass
         self.approvals = self.root / "build" / "approvals"
         self.push_file = self.base / "push.json"
+        self.push_finish_tried = {}  # PUSHSAFE1: approval name -> when push_finish last looked at it
+        self.push_left = {}  # approval name -> what is still undone of a push GitHub already has
+        self.push_range = {}  # approval name -> paths of a push not ended yet, for its restart page
+        self.ff_paths = []  # paths of the last fast-forward looked at; [] when main held the sha
         self.free_gb = None
         self.inbox = self.base / "inbox"
         self.inbox.mkdir(parents=True, exist_ok=True)
@@ -3554,7 +3580,9 @@ class Conveyor:
         if agents is not None:
             self.uv_prune(lanes, agents)  # after the save and dispatch: a lane started now counts
         if self.minute:
+            self.push_finish()  # before the gate: a stopped push is recorded before a newer one
             self.push_gate(lanes)
+            self.push_finish()  # ends the push the gate just made; else no look
         self.lap("push_gate")
         items = self.attention(lanes)
         self.lap("attention")
@@ -7186,9 +7214,9 @@ class Conveyor:
         return ok(sid) or bool(INT_RE.match(sid)) and ok(f"{sid}-R")
 
     def int_pushed(self, dep, lanes):
-        """CONVINTDEP: local main == origin/main, and it and the last push event hold the SHA of the
-        finished integration lane `dep` (or of its re-run). Pushes fast-forward, so the last one covers
-        the earlier ones (a stacked push too). Anything unknown: False, the dependent stays queued."""
+        """CONVINTDEP: local main == origin/main and holds the SHA of the finished integration lane
+        `dep` (or of its re-run), and so does the sha of any recorded push (a stacked push too; which
+        record is last does not matter). Anything unknown: False, the dependent stays queued."""
         name = f"{dep}-R" if self.slice_done(f"{dep}-R", lanes) else dep
         try:
             ln = lanes.get(name) or {}
@@ -7200,22 +7228,41 @@ class Conveyor:
             rc, origin = self.cmd(["git", "rev-parse", "--verify", "refs/remotes/origin/main"])
             if not sha or not main or rc != 0 or origin.strip() != main:
                 return False
-            lines = (self.base / "events.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
-            push = next((r for r in map(self.push_record, reversed(lines)) if r), None)
-            return bool(push) and all(sha == x or self.is_ancestor(sha, x) for x in (main, push["sha"]))
+            if sha != main and not self.is_ancestor(sha, main):
+                return False
+            pushed = self.pushed_shas()
+            if not pushed or sha in pushed:
+                return bool(pushed)
+            # one git call for all records: the commits of main that hold sha
+            rc, out = self.cmd(["git", "rev-list", "--ancestry-path", f"{sha}..{main}"])
+            return rc == 0 and not pushed.isdisjoint(out.split())
         except (OSError, RuntimeError):
             return False
 
+    def events_tail(self):
+        """The whole lines (bytes) in the last EVENTS_SCAN_MAX_BYTES of events.jsonl; a last line without
+        its newline is not whole. Raises OSError."""
+        with open(self.base / "events.jsonl", "rb") as fh:
+            start = max(0, fh.seek(0, os.SEEK_END) - EVENTS_SCAN_MAX_BYTES)
+            fh.seek(max(0, start - 1))  # one byte more: a line that begins at start is whole
+            lines = fh.read(EVENTS_SCAN_MAX_BYTES + 1).split(b"\n")[:-1]
+        return lines[1:] if start else lines
+
+    def pushed_shas(self):
+        """The sha of each "push" row in events_tail, once however many rows it has. Raises OSError."""
+        recs = [r for line in self.events_tail() if (r := self.event_row(line)) and r.get("event") == "push"]
+        return {r["sha"] for r in recs if type(r.get("sha")) is str}
+
     @staticmethod
-    def push_record(line):
-        """The events.jsonl line as a dict if it is a well-formed push event, else None."""
-        if '"push"' not in line:
+    def event_row(line):
+        """A push or fast_forward line of events.jsonl as a dict, None for any other or a bad one."""
+        if len(line) > EVENTS_LINE_MAX or not (b'"push"' in line or b'"fast_forward"' in line):
             return None
         try:
-            rec = json.loads(line)
-        except ValueError:
+            rec = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):  # a torn line records nothing
             return None
-        return rec if isinstance(rec, dict) and rec.get("event") == "push" and rec.get("sha") else None
+        return rec if type(rec) is dict else None
 
     def slice_hold(self, s, lanes, busy, ids, run_files):
         """N6-WIRE2FIX3: pick_slice's per-slice gates, in its order, shared with n6_take: the
@@ -10309,7 +10356,8 @@ class Conveyor:
         try:
             rc, om = self.cmd(["git", "rev-parse", "--verify", "refs/remotes/origin/main"])
             if rc == 0:
-                rc, out = self.cmd(["git", "diff", "--name-only", "--no-renames", f"{om.strip()}..{sha}"])
+                rc, out = self.cmd(["git", "diff", "--name-only", "--no-renames", "--ignore-submodules=none",
+                                    f"{om.strip()}..{sha}"])
             if rc != 0:
                 return f"protected-path check: git rc={rc}; {manual}"
             for p in re.split(r"\r?\n", out):  # PROTALIAS1: not splitlines(), which also cuts at \x85/  in a name
@@ -10796,9 +10844,10 @@ class Conveyor:
 
     def push_gate(self, lanes=None):
         """For each build/approvals/push-<sha>[-<ci>] (key 1, the orchestrator's) whose
-        checks all pass (key 2, push_checks): `git push origin <sha>:refs/heads/main`,
-        never --force, then move the approval to done/. A blocked approval is an
-        attention item and is re-checked at most once per PUSH_RETRY_S."""
+        checks all pass (key 2, push_checks): `git push origin <sha>^{commit}:refs/heads/main`, a
+        fast-forward of the origin/main that was checked and of no other (the lease). One push a
+        pass; push_finish ends it (local main, the records, done/). A blocked approval is an attention
+        item and is re-checked at most once per PUSH_RETRY_S."""
         if self.push_deferred(self.breaker):
             return  # approvals stay; a later pass retries
         lanes = self.load_lanes() if lanes is None else lanes
@@ -10822,46 +10871,183 @@ class Conveyor:
             if self.push_deferred(self.breaker or (ap.get("breaker") if ap is not None else {
                     "reason": "build/conveyor/autopilot.json unreadable (fix it by hand)"})):
                 break  # this and later approvals stay; a later pass retries
-            why = key1_refusal(f)  # KEY1PATH1: headerless / forged / mismatched -> refused, never pushed
+            why, h, judged = key1_read(f)  # KEY1PATH1: headerless / forged / mismatched -> refused, never pushed
+            if key1_unread(why, f):  # not refused: it may be the record of a push that is not finished
+                state[f.name] = {**st, "tried": self.now(), "since": st.get("since", self.now()), "reason": why}
+                self.event("push_blocked", approval=f.name, reason=why)
+                continue
             if why:
                 state.pop(f.name, None)
                 self.event("push_refused", approval=f.name, reason=why)
                 self.to_done(f, ".refused")
                 continue
             st["tried"] = self.now()
-            sha = url = None
+            sha = None
+            asked = False  # True from the moment GitHub is asked to move main
             self.push_paths = []  # filled by push_checks' diff; never a previous approval's range
             # N6: push_deferred just found neither stop flag (no second look: one set since then did not judge
             # this push); push_checks adds what it judged by when it passes
             self.push_facts = {"pause": False, "breaker": False}
             try:
-                why, sha, url = self.push_checks(f.name, lanes)
+                why, sha, _ = self.push_checks(f.name, lanes, manual=h["manual"] == "manual")
                 if why is None and sha != f.name[5:45]:
                     why = f"resolved candidate {str(sha)[:7]} is not the header sha {f.name[5:12]}"
                 if why is None:
-                    why = self.fast_forward(sha)
+                    why = self.push_waits(f.name, sha)
+                if why is None:
+                    why = self.ff_checks(sha)[0]  # a checkout that cannot follow: nothing is pushed
                 if why is None:
                     self.n6_receipt(f, sha)  # an observation: no return value, never raises
-                    rc, out = self.cmd(["git", "push", "origin", f"{sha}:refs/heads/main"])
+                    if key1_read(f)[2] != judged:  # withdrawn or replaced while the checks ran
+                        why = "the approval is not the one that was checked"
+                if why is None:
+                    asked = True
+                    self.push_range[f.name] = self.push_paths  # push_end's page
+                    # ^{commit}: a bare sha would push a branch or tag of that name instead of the commit
+                    rc, out = self.cmd(["git", "push", f"--force-with-lease=refs/heads/main:{self.push_facts['main']}",
+                                        "origin", f"{sha}^{{commit}}:refs/heads/main"])
                     if rc != 0:
                         why = f"git push rc={rc}: {out.strip()[-200:]}"
             except Exception as e:  # a git/gh timeout etc.: blocked, never pushed
                 why = f"check error: {type(e).__name__}"
             if why:
+                why = self.push_left.get(f.name) or why  # on origin/main already: say what is undone
                 st.setdefault("since", self.now())
                 st["reason"] = why
                 state[f.name] = st
                 self.event("push_blocked", approval=f.name, reason=why)
-                continue
-            state.pop(f.name, None)
-            self.event("push", sha=sha, ci_run=url, approval=f.name)
-            if self.loads_any(self.push_paths):
-                self.page(f"main {sha[:7]}: konveyör kodu, panelden yeniden başlat")  # else silent
-            self.to_done(f)
+            else:
+                state.pop(f.name, None)
+            if asked:  # GitHub has it, or may have it (timed out, rc != 0): push_finish looks before a newer push
+                self.push_finish_tried.pop(f.name, None)
+                break
         names = {f.name for f in files}
         state = {k: v for k, v in state.items() if k in names}  # approval gone: item gone
         if state or self.push_file.exists():
             self.write_atomic(self.push_file, json.dumps(state, indent=2))
+
+    def holds(self, newer, older):
+        """True when commit `newer` is or descends from `older`; an `older` git does not have is held by
+        nothing. Any other git trouble raises."""
+        try:
+            return newer == older or self.is_ancestor(older, newer)
+        except RuntimeError:
+            rc, out = self.cmd(["git", "rev-list", "--ignore-missing", "--no-walk", older])
+            if rc == 0 and not out.strip():
+                return False
+            raise
+
+    def push_waits(self, name, sha):
+        """PUSHSAFE1FIX2: None, or why the push of sha is not begun: another approval stands for an older
+        commit that sha holds. push_end moves an approval only after its records, so one that still stands
+        is not finished, and the log keeps the order of main. The gate itself never reads the log. The folder
+        is listed again: an approval may have come while the checks ran. One that cannot be read just now
+        stands too, for the sha in its name."""
+        for f in sorted(self.approvals.glob("push-*")):
+            why = None if f.name == name else key1_refusal(f)
+            older = f.name[5:45]
+            if f.name != name and (why is None or key1_unread(why, f)) and older != sha and self.holds(sha, older):
+                return f"waits for the older {f.name[:60]}: it is not finished"
+        return None
+
+    def push_end(self, f, h):
+        """The one end of a push GitHub has (push_finish's): local main holds the sha,
+        then the "fast_forward" event, then the "push" event, then the approval moves and the page is
+        sent. None when all is done, else what is not (the approval stays and no later step ran).
+        PUSHSAFE1FIX4: recorded at least once: a pair the log's tail does not show is written (again), and
+        each reader counts a sha once."""
+        sha = h["sha"]
+        why = self.fast_forward(sha)
+        if self.ff_paths:  # a push asked for by an earlier process: only this range is known
+            self.push_range.setdefault(f.name, self.ff_paths)
+        if why:
+            return why
+        kinds = self.unrecorded(sha)
+        if kinds:  # before the first row: a pair must not be left half written
+            state, url, why = self.ci_runs(h["ci"], sha)
+            if state != "success":
+                return why or f"ci {state}"
+        for kind in kinds:
+            for _ in range(2):  # a row glued to a torn last line is no row: the second has its own line
+                self.event(kind, sha=sha, **({"ci_run": url, "approval": f.name} if kind == "push" else {}))
+                if kind not in self.unrecorded(sha):
+                    break
+            else:
+                return f"the {kind} event did not reach the event log"
+        why = self.to_done(f)
+        if why:
+            return why  # the page is sent when the approval has moved
+        if self.loads_any(self.push_range.pop(f.name, [])):
+            self.page(f"main {sha[:7]}: konveyör kodu, panelden yeniden başlat")  # else silent
+        return None
+
+    def push_finish(self):
+        """PUSHSAFE1: finish a push that GitHub took, the gate's own or one cut off: push_end for each
+        valid key 1 still in build/approvals/ whose sha origin/main holds, the oldest sha first; one that
+        holds a sha that is not finished waits (side-by-side ones do not: by name). No approval, no event.
+        Never pushes, never raises; a look at most once per PUSH_RETRY_S unless a new approval or a failed
+        push asks for one."""
+        try:
+            if (self.base / "PAUSE").exists() or self.breaker or api_linked(self.approvals):
+                return
+            ap = self.auto_state()
+            if ap is None or ap.get("breaker"):
+                return
+            files = {f.name: f for f in sorted(self.approvals.glob("push-*"))}
+            for memory in (self.push_finish_tried, self.push_left, self.push_range):
+                for name in [n for n in memory if n not in files]:
+                    del memory[name]
+            valid = [f for f in files.values()  # one that cannot be read just now holds the newer ones
+                     if (why := key1_refusal(f)) is None or key1_unread(why, f)]
+            if all(self.now() - self.push_finish_tried.get(f.name, 0) < PUSH_RETRY_S for f in valid):
+                return
+            for f in valid:  # all of them: one that is not due may be the older one
+                self.push_finish_tried[f.name] = self.now()
+                self.push_left.pop(f.name, None)
+            if self.cmd(["git", "fetch", "origin", "main"])[0] != 0:
+                return
+            rc, om = self.cmd(["git", "rev-parse", "--verify", "refs/remotes/origin/main"])
+            om = om.strip()
+            if rc != 0 or not SHA_RE.fullmatch(om):
+                return
+            shas = {f.name[5:45] for f in valid}
+            shas = {x for x in shas if self.holds(om, x)}
+            under = {x: {y for y in shas if x != y and self.holds(x, y)} for x in shas}
+            undone = set()
+            for f in sorted((f for f in valid if f.name[5:45] in shas), key=lambda f: len(under[f.name[5:45]])):
+                sha = f.name[5:45]
+                if older := sorted(undone & under[sha]):
+                    undone.add(sha)
+                    self.push_left[f.name] = f"already on origin/main, not finished: waits for {older[0][:7]}"
+                    continue
+                left = "error"
+                try:
+                    left = self.push_finish_one(f)
+                    if left:
+                        self.push_left[f.name] = f"already on origin/main, not finished: {left}"
+                except Exception as e:  # noqa: BLE001 - a second approval of the same sha is still tried
+                    self.error(f"push finish {f.name}: {type(e).__name__}")
+                (undone.add if left else undone.discard)(sha)
+        except Exception as e:  # noqa: BLE001 - a repair never stops the pass; it is tried again
+            self.error(f"push finish: {type(e).__name__}")
+
+    def push_finish_one(self, f):
+        """One approval whose sha is on origin/main: None when all is done, else what is not."""
+        why, h = key1_validated(f)  # read again: the fetch took time
+        return why or self.push_end(f, h)
+
+    def unrecorded(self, sha):
+        """The rows events_tail lacks for exactly sha, in order: a "push" row counts only after a
+        "fast_forward" row. Both when it cannot be read."""
+        kinds = ["fast_forward", "push"]
+        try:
+            for line in self.events_tail():
+                if (kinds and sha.encode() in line and (e := self.event_row(line)) and e.get("sha") == sha
+                        and e.get("event") == kinds[0]):
+                    kinds.pop(0)
+        except OSError:
+            return ["fast_forward", "push"]
+        return kinds
 
     def n6_receipt(self, key1, sha):
         """N6PUSHWIRE1: build/n6/ffpush/<sha>.json before the push, or one event line that says why there is none."""
@@ -10877,7 +11063,8 @@ class Conveyor:
             return
 
     def to_done(self, f, suffix=""):
-        """Move an approval to build/approvals/done/<name><suffix>, never over an earlier record."""
+        """Move an approval to build/approvals/done/<name><suffix>, never over an earlier record. None, or
+        why it still stands."""
         done = self.approvals / "done"
         dest = done / f"{f.name}{suffix}"
         try:
@@ -10886,34 +11073,47 @@ class Conveyor:
                 ts = time.strftime("%Y%m%d-%H%M%S", time.localtime(self.now()))
                 dest = done / f"{f.name}{suffix}.{ts}"
             os.replace(f, dest)
-        except OSError as e:  # pushed: the next check finds sha == origin/main and blocks; refused: re-refused
+        except OSError as e:  # pushed: push_finish moves it later; refused: re-refused
             self.error(f"push: move {f.name}: {e}")
+            if os.path.lexists(f):
+                return f"the approval did not move to done: {type(e).__name__}"
+        return None
 
-    def fast_forward(self, sha):
-        """CONVINT: None when local main holds `sha` (already, or after `git merge --ff-only` in
-        the main checkout), else the reason. Only a clean checkout on main whose HEAD is an
-        ancestor of sha moves; never a merge commit, never a reset."""
+    def ff_checks(self, sha):
+        """(why local main cannot move to sha, None) or (None, the local main to move; None: it holds sha).
+        Only a clean checkout on main whose HEAD is an ancestor of sha moves. Nothing is changed."""
         rc, main = self.cmd(["git", "rev-parse", "--verify", "refs/heads/main"])
         main = main.strip()
         if rc != 0 or not SHA_RE.fullmatch(main):
-            return "local main unknown"
+            return "local main unknown", None
         if main == sha or self.is_ancestor(sha, main):
-            return None
+            return None, None
         rc, ref = self.cmd(["git", "symbolic-ref", "-q", "HEAD"])
         if rc != 0 or ref.strip() != "refs/heads/main":
-            return "main checkout is not on main: no fast-forward"
+            return "main checkout is not on main: no fast-forward", None
         rc, out = self.cmd(["git", "status", "--porcelain", "--untracked-files=no"])
         if rc != 0 or out.strip():
-            return "main checkout has local changes: no fast-forward"
+            return "main checkout has local changes: no fast-forward", None
         if not self.is_ancestor("HEAD", sha):
-            return f"HEAD is not an ancestor of {sha[:7]}: no fast-forward"
-        rc, out = self.cmd(["git", "merge", "--ff-only", sha])
+            return f"HEAD is not an ancestor of {sha[:7]}: no fast-forward", None
+        return None, main
+
+    def fast_forward(self, sha):
+        """CONVINT: None when local main holds `sha` (already, or after `git merge --ff-only` in the main
+        checkout), else the reason; never a merge commit, never a reset. PUSHSAFE1FIX4: git refuses to
+        write over an untracked or (--no-overwrite-ignore) ignored file and names it; then nothing moves.
+        A submodule folder that becomes a file is not refused (the repo has none). Its event is push_end's."""
+        self.ff_paths = []
+        why, main = self.ff_checks(sha)
+        if why or not main:
+            return why
+        self.ff_paths = self.cmd(["git", "diff", "--name-only", "--no-renames", main, sha])[1].splitlines()
+        rc, out = self.cmd(["git", "merge", "--ff-only", "--no-overwrite-ignore", sha])
         if rc != 0:
-            return f"git merge --ff-only rc={rc}: {out.strip()[-200:]}"
+            return f"git merge --ff-only rc={rc}: {' '.join(out.split())[-400:]}"
         rc, main = self.cmd(["git", "rev-parse", "--verify", "refs/heads/main"])
         if rc != 0 or main.strip() != sha:
             return f"local main is not {sha[:7]} after the fast-forward"
-        self.event("fast_forward", sha=sha)
         return None
 
     def loads_any(self, paths):
@@ -10928,13 +11128,14 @@ class Conveyor:
                 return True
         return False
 
-    def push_checks(self, name, lanes=None):
+    def push_checks(self, name, lanes=None, manual=False):
         """(None, full sha, CI run url) when every check passes, else (reason, sha, None).
         CONV12: a CI-handoff lane's exact 40-hex sha may sit under newer local main commits (the
         next integration lane stacked on it); a sha stacked on a handoff sha that is not on
         origin/main and not CI success is refused (strict push order). CONVINT: a candidate's
-        sha sits on top of local main (push_gate fast-forwards main to it after these checks); a
-        sibling candidate built on an older main is not, and is refused."""
+        sha sits on top of local main (push_gate fast-forwards main to it after the push); a
+        sibling candidate built on an older main is not, and is refused. PUSHSAFE1: a range
+        protected_change names passes only with manual, a key 1 whose header says by=manual."""
         lanes = self.load_lanes() if lanes is None else lanes
         m = APPROVAL_RE.fullmatch(name)
         if not m:
@@ -10975,7 +11176,8 @@ class Conveyor:
         if late:
             n, c = late[0]
             return f"stacked on {n} {c['sha'][:7]} whose CI is {c.get('state') or 'pending'}", sha, None
-        rc, out = self.cmd(["git", "diff", "--name-only", "--no-renames", f"{om}..{sha}"])
+        rc, out = self.cmd(["git", "diff", "--name-only", "--no-renames", "--ignore-submodules=none",
+                            f"{om}..{sha}"])
         if rc != 0:
             return f"git diff rc={rc}", sha, None
         self.push_paths = out.splitlines()  # push_gate pages a restart when these are CONVEYOR_CODE
@@ -11006,6 +11208,9 @@ class Conveyor:
         state, url, why = self.ci_runs(branch, sha)
         if state != "success":
             return why, sha, None
+        why = None if manual else self.protected_change(sha)
+        if why:
+            return why, sha, None
         self.push_facts = {  # ci_branch: the one in the lane's own CI record for this sha, None without one
             **(getattr(self, "push_facts", None) or {}), "sha": sha, "main": om, "ci": branch[3:],
             "train": tid or "", "state": state, "url": url, "ci_scope": "stacked" if late else "alone",
@@ -11014,14 +11219,16 @@ class Conveyor:
         return None, sha, url
 
     def ci_runs(self, branch, sha):
-        """CI of exactly `sha` on `branch` (the push gate's one gh query): ("success", run urls,
-        None) when the newest run of every REQUIRED_WORKFLOWS for that sha completed success;
+        """CI of exactly `sha` on `branch` (the push gate's one gh query, only runs of
+        CI_WORKFLOW_FILE): ("success", run urls, None) when the newest run of every
+        REQUIRED_WORKFLOWS for that sha completed success;
         (conclusion, that run's url, reason) when one completed otherwise; ("pending", None,
-        reason) when one is missing or not completed; (None, None, reason) when gh is unreadable.
+        reason) when one is missing, not completed or not started by CI_EVENT; (None, None,
+        reason) when gh is unreadable.
         self.ci_attempt = the attempt of a run that completed otherwise, else None."""
         self.ci_attempt = None
-        rc, out = self.cmd(["gh", "run", "list", "--branch", branch, "--limit", "50",
-                            "--json", "headSha,conclusion,status,workflowName,url,attempt"])
+        rc, out = self.cmd(["gh", "run", "list", "--branch", branch, "--workflow", CI_WORKFLOW_FILE, "--limit", "50",
+                            "--json", "headSha,conclusion,status,workflowName,url,attempt,event"])
         try:
             runs = json.loads(out) if rc == 0 else None
         except ValueError:
@@ -11035,6 +11242,8 @@ class Conveyor:
             why = f"CI {wf} on {branch} is not success for {sha[:7]}"
             if not mine or mine[0].get("status") != "completed":
                 return "pending", None, why
+            if mine[0].get("event") != CI_EVENT:  # never skipped in favour of an older run
+                return "pending", None, f"{why}: its newest run is not from a {CI_EVENT} event"
             if mine[0].get("conclusion") != "success":
                 self.ci_attempt = mine[0].get("attempt")
                 return str(mine[0].get("conclusion") or "unknown")[:40], str(mine[0].get("url")), why
