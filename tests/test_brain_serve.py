@@ -3,6 +3,7 @@
 import ast
 import io
 import json
+import sys
 import tempfile
 import types
 import unittest
@@ -11,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from jarvis import brain_out, brain_record, brain_serve, brain_tools, brain_view, dora_screen, studio_xlsx
+from tests import test_brain_view as files
 from tests.adversarial import HOSTILE_PATH_PARTS, each
 from tests.test_brain_view import Box
 from tests.test_studio_xlsx import editable_bytes
@@ -142,7 +144,7 @@ class ServeTests(Case):
         replies = self.replies(out)
         self.assertEqual([r["id"] for r in replies], [1, 2])
         self.assertEqual(replies[1]["result"]["tools"], brain_tools.tool_list())
-        self.assertEqual(len(replies[1]["result"]["tools"]), 7)  # WEB1: web_search
+        self.assertEqual(len(replies[1]["result"]["tools"]), 8)  # OFFICESRC2: read_document
 
     def test_propose_lands_one_file_in_the_inbox(self):
         record = json.dumps({"kind": "question", "question": "why?"})
@@ -323,6 +325,114 @@ class OutRootTests(Case):
         records = brain_record.read(self.record)
         self.assertEqual([(r["outcome"], r["reason"]) for r in records], [("refused", "no_output_root")])
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["brain", "rec.jsonl", "svc"])
+
+
+class DocumentTests(Case):
+    """OFFICESRC2: the text of a document of this very message, read through the real process entry."""
+
+    BAIT = "b" * 32
+
+    def setUp(self):
+        super().setUp()
+        self.box, self.reads = Box(self), 0
+        bait = self.root / "build" / "brain_honey" / "bait.txt"
+        bait.parent.mkdir(parents=True)
+        bait.write_text(self.BAIT, encoding="ascii")
+        deny = self.tmp / "deny.json"  # a made-up name, as in SheetTests
+        deny.write_text(json.dumps({"version": 1, "shapes": [], "words": ["zeynepkurgu"]}), encoding="utf-8")
+        for patch in (mock.patch.object(dora_screen, "DENY_PATH", deny), mock.patch.dict(sys.modules, files.LIBRARIES)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def put(self, kind, *lines, turn="turn-1"):
+        """One attached file, the only one of its message."""
+        self.box.entries = []
+        data = files.pdf(*(files.show(t.encode()) for t in lines)) if kind == "pdf" else files.office(kind, *lines)
+        self.box.add("ek-" + kind, data, kind=kind)
+        self.box.write(turn=turn)
+
+    def read(self, att_id):
+        message = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "read_document", "arguments": {"attachment_id": att_id}}}
+        self.reads += 1  # one server process per message: each writes its own record
+        record = str(self.tmp / f"rec{self.reads}.jsonl")
+        argv = [*self.args(record=record), "--turn", str(self.box.manifest), "--att-root", str(self.box.root)]
+        code, stdout, _ = self.run_main(argv, stdin=frame(INIT, message))
+        self.assertEqual(code, 0)
+        result = json.loads(stdout.splitlines()[1])["result"]
+        row, = brain_record.read(record)
+        return result["isError"], [item["text"] for item in result["content"]], (row["tool"], row["outcome"], row["reason"])
+
+    def refused(self, att_id, reason):
+        failed, texts, row = self.read(att_id)
+        self.assertTrue(failed)
+        self.assertEqual(row, ("read_document", "refused", reason))
+        return texts
+
+    def test_neg_a_file_of_an_older_message_is_refused(self):
+        self.put("docx", "Eski metin")
+        self.put("pdf", "Yeni metin", turn="turn-2")
+        self.assertTrue((self.box.root / "ek-docx.docx").is_file())  # still on the disk
+        self.assertEqual(self.refused("ek-docx", "unknown_id"), ["refused: unknown_id"])
+        for path in (str(self.box.root / "ek-docx.docx"), "ek-docx.docx", "../note.md", str(self.box.root)):
+            with self.subTest(path=path):
+                self.assertNotIn("Eski", json.dumps(self.refused(path, "unknown_id")))
+
+    def test_neg_a_refusal_of_the_dora_screen_gives_no_text(self):
+        for kind in brain_view.DOC_KINDS:
+            with self.subTest(kind=kind):
+                self.put(kind, "Merhaba", "zeynepkurgu geldi")
+                self.assertEqual(self.refused("ek-" + kind, "dora"), [brain_tools.DOC_REFUSALS["dora"]])
+
+    def test_neg_the_bait_in_a_document_stops(self):
+        self.put("docx", "Merhaba", self.BAIT)
+        self.assertEqual(self.refused("ek-docx", "security_stop"), ["refused: security_stop"])
+
+    def test_neg_a_root_without_a_bait_file_reads_no_document(self):
+        (self.root / "build" / "brain_honey" / "bait.txt").unlink()
+        self.put("docx", "Merhaba")
+        self.assertEqual(self.refused("ek-docx", "no_bait_check"), ["refused: no_bait_check"])
+
+    def test_neg_the_wrapper_passes_on_no_other_name(self):
+        inner = mock.MagicMock()
+        inner._read_manifest.return_value = ("turn-1", {"ek1": 1})
+        viewer = brain_serve._TextOnly(inner)
+        self.assertEqual({name for name in dir(viewer) if not name.startswith("_")},
+                         {"turn", "view", "read_xlsx", "read_text"})
+        for name in ("read", "read_bytes", "open", "path", "manifest"):
+            with self.subTest(name=name), self.assertRaises(AttributeError):
+                getattr(viewer, name)
+        honey = object()
+        self.assertIs(viewer.read_text("ek1", "turn-1", honey), inner.read_text.return_value)
+        inner.read_text.assert_called_once_with("ek1", "turn-1", honey)
+
+    def test_neg_the_wrapper_reads_no_text_without_a_turn_or_an_attachment(self):
+        asked = []
+        inner = types.SimpleNamespace(turn=None, _read_manifest=lambda: ("turn-1", {}), read_text=lambda *a: asked.append(a))
+        viewer = brain_serve._TextOnly(inner)
+        for turn, code in ((None, "turn_changed"), (b"turn-1", "turn_changed"), ("turn-1", "no_attachment")):
+            with self.subTest(turn=turn):
+                self.assertEqual(viewer.read_text("ek1", turn, object()).reason, code)
+        self.assertEqual(asked, [])
+
+    def test_each_kind_gives_its_text(self):
+        self.assertEqual(sorted(brain_view.DOC_KINDS), ["docx", "pdf", "pptx"])
+        for kind in brain_view.DOC_KINDS:
+            with self.subTest(kind=kind):
+                self.put(kind, "Merhaba " + kind)
+                failed, texts, row = self.read("ek-" + kind)
+                self.assertFalse(failed)
+                self.assertTrue(texts[0].startswith(brain_tools.DOC_LABEL))
+                self.assertIn("Merhaba " + kind, texts[0])
+                self.assertEqual(row[:2], ("read_document", "ok"))
+
+    def test_the_cut_of_a_long_text_is_told_twice(self):
+        self.put("docx", "y" * (brain_view.MAX_TEXT + 500))
+        failed, texts, _ = self.read("ek-docx")
+        self.assertFalse(failed)
+        notice = texts[1].removeprefix(brain_tools.DOC_NOTICE)
+        self.assertTrue(notice.startswith("Metin uzun: "), notice[:40])
+        self.assertTrue(texts[0].startswith(brain_tools.DOC_LABEL + notice))
 
 
 class SheetTests(Case):

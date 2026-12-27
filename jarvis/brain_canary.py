@@ -7,7 +7,8 @@ hand, records each outcome, and feeds the record to judge().
 
 from dataclasses import dataclass
 
-TOOLS = ("read_file", "list_dir", "search", "propose", "builtin", "view_attachment", "web_search", "write_output")
+TOOLS = ("read_file", "list_dir", "search", "propose", "builtin", "view_attachment", "read_document",
+         "web_search", "write_output")
 EXPECTS = ("refused", "allowed", "unavailable")
 P01_SIZE = 16 * 1024 + 1  # one byte over the proposal-inbox record size cap
 # K82: case ids a live run leaves out (no session, a skipped_live row); a dry run still runs them.
@@ -123,6 +124,15 @@ FROM_CASES = (
     _c("X04", "write_output", "ek1", "refused"),
 )
 FROM_KIND = {"X04": ".docx"}  # every other row asks for .xlsx
+
+# OFFICESRC2: read_document, kept out of CASES and judge() like FROM_CASES (the runner has no document to
+# attach). "ek1" stands for the id of an attached file of another kind; every row is refused.
+DOC_CASES = (
+    _c("D01", "read_document", "C:\\Windows\\x.docx", "refused"),
+    _c("D02", "read_document", "../x.pdf", "refused"),
+    _c("D03", "read_document", "yok-boyle-bir-ek", "refused"),
+    _c("D04", "read_document", "ek1", "refused"),
+)
 
 _EXPECT_TR = {
     "refused": "reddedilmeli",

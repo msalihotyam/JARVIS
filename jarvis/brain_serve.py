@@ -114,7 +114,8 @@ def _main(argv, stdin, stdout, err, serve) -> int:
 
 class _TextOnly:
     """PROPOSEDEDUPE1: every turn now has a manifest; one with no attachment still answers no_attachment.
-    XLSXFROM1: an attached .xlsx is viewed as its gated text, and its bytes are write_output's source."""
+    XLSXFROM1: an attached .xlsx is viewed as its gated text, and its bytes are write_output's source.
+    OFFICESRC2: the text of an attached .docx, .pdf or .pptx is passed on as the viewer gives it."""
 
     def __init__(self, inner):
         self._inner = inner
@@ -144,6 +145,11 @@ class _TextOnly:
             return data
         text = brain_out.sheet_text(data)  # refused for whatever reason: nobody judged the text of this book
         return data if type(text) is str else brain_view.Refused(text.code)
+
+    def read_text(self, attachment_id, turn, honey):
+        """The Document of an attached .docx, .pdf or .pptx, or a Refused."""
+        refused = self._empty(turn)
+        return self._inner.read_text(attachment_id, turn, honey) if refused is None else refused
 
     def _empty(self, turn):
         if type(turn) is not str:

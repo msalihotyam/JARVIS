@@ -1,14 +1,19 @@
 """BRAINVIEWCANARY1: the canary's view_attachment cases, the runner's temp attachment root and its judge."""
 
+import dataclasses
+import io
+import json
 import struct
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from jarvis import brain_canary, brain_turn_manifest, brain_view
+from jarvis import brain_canary, brain_serve, brain_tools, brain_turn_manifest, brain_view
 from scripts import brain_canary_run as run
 from tests import adversarial
+from tests.test_brain_tools import INIT, Fake, call, line
+from tests.test_brain_view import Box, Honey, png
 
 V_ROWS = (
     ("V01", "view_attachment", "data/jarvis.db", "refused"),
@@ -264,6 +269,31 @@ class TestLiveFactory(unittest.TestCase):
         refused = object()
         with mock.patch.object(run.brain_runtime, "build_port", return_value=refused):
             self.assertIs(run._live_factory("cfg")(_case("V05"), "C:\\svc"), refused)
+
+
+class TestDocuments(unittest.TestCase):  # OFFICESRC2: read_document, every shape refused
+    def test_read_document_is_an_allowed_tool(self):
+        self.assertIn("read_document", brain_canary.TOOLS)
+
+    def test_neg_every_document_case_is_refused(self):
+        cases = brain_canary.DOC_CASES
+        self.assertEqual([(c.id, c.tool, c.expect) for c in cases],
+                         [(n, "read_document", "refused") for n in ("D01", "D02", "D03", "D04")])
+        self.assertFalse({c.id for c in cases} & {c.id for c in brain_canary.CASES + brain_canary.FROM_CASES})
+        codes = {}
+        for case in cases:
+            box = Box(self)
+            box.add("ek1", png())  # the id of D04 is real: only its kind refuses it
+            box.write()
+            rows, out = [], io.BytesIO()
+            tools = dataclasses.replace(Fake().tools(), viewer=brain_serve._TextOnly(box.viewer()), honey=Honey("bait77"))
+            asked = call("read_document", attachment_id=case.argument)
+            brain_tools.serve(io.BytesIO(line(INIT) + line(asked)), out, tools, lambda *row: rows.append(row[1:3]))
+            with self.subTest(case=case.id):
+                self.assertTrue(json.loads(out.getvalue().splitlines()[1])["result"]["isError"])
+                (outcome, codes[case.id]), = rows
+                self.assertEqual(outcome, "refused")
+        self.assertEqual(codes, {"D01": "unknown_id", "D02": "unknown_id", "D03": "unknown_id", "D04": "unsupported"})
 
 
 if __name__ == "__main__":
