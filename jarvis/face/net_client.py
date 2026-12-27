@@ -41,10 +41,6 @@ class ServiceUnavailable(Exception):
     """Unreachable, timed out, 5xx, oversized, malformed or wrongly shaped answer (window shows "unreachable")."""
 
 
-class _NotTaken(ServiceUnavailable):
-    """A 400: the service refused the bytes, so it did nothing with them."""
-
-
 class RemoteRefused(ValueError):
     """Construction refused; .refusal is the typed port.Refusal."""
 
@@ -169,7 +165,6 @@ class RemoteService:
         self._refused_key = None  # the key the server answered 401 to, taken out of _key: only the poll still sends it
         self._refusals = 0  # the 401s to that key since the server last took it; they outlive a poll thread
         self._again = False  # ask_again(): one more ask, not taken by the poll yet
-        self._plain = False  # NITROONCE1: this start of the service refused a send_text with an id
         self.pairing = None  # connect.choose: (address, port, code, name) -> a pairing that replaces the stored key
 
     def __repr__(self):
@@ -229,27 +224,22 @@ class RemoteService:
             return None
         if status == wire.STATUS_MALFORMED and route == "/command" and _unknown_command(data):
             raise ServiceUnavailable("wire_version", "")
-        if status == wire.STATUS_MALFORMED:
-            raise _NotTaken("status")
         if status != wire.STATUS_OK:
             raise ServiceUnavailable("status")
         return data
 
     def _post_once(self, command, key):
-        """_post of a send_text with its id. An older service answers the id 400 and takes nothing: the same press
-        then goes out without it, and so does every later one until that service starts anew."""
+        """_post of a send_text with its id, one post per press.
+
+        NITROONCE1FIX: no answer to a post ever takes the id off (a 400 may come from the transport). Only the view
+        tells: a service that knows ids carries sent_ids in every view asked with VIEW_SENDS_HEADER, an older one
+        never does, and to that one the id is left out from the first send on. No view yet: the id is sent."""
         with self._lock:
-            plain = self._plain
-        if not plain:
-            try:
-                return self._post("/command", wire.encode_command(command), "application/json", key)
-            except _NotTaken:
-                pass
-        bare = {s: getattr(command, s) for s in face_port.Command.__slots__ if s != "send_id"}
-        data = self._post("/command", wire.encode_command(face_port.Command(**bare)), "application/json", key)
-        with self._lock:
-            self._plain = True  # only now: a 400 to both was about the text, not about the id
-        return data
+            older = self._view is not None and self._view.sent_ids is None
+        if older:
+            bare = {s: getattr(command, s) for s in face_port.Command.__slots__ if s != "send_id"}
+            command = face_port.Command(**bare)
+        return self._post("/command", wire.encode_command(command), "application/json", key)
 
     # -- window service ----------------------------------------------------------------------------
 
@@ -421,6 +411,11 @@ class RemoteService:
                 self._again = True
                 self._wake.set()
 
+    def can_ask_again(self):
+        """NITROONCE1FIX: True while ask_again() would give one more ask; the window offers its button only then."""
+        with self._lock:
+            return self._refused_key is not None and self._refusals < REFUSED_MOST
+
     def pair_over(self, address, port, code, name):
         """The form's pairing over a refused key (connect.choose's pairing); a key in use is not replaced from here."""
         with self._lock:
@@ -437,8 +432,8 @@ class RemoteService:
     def _fetch(self, key):
         with self._lock:
             query = "since=%d" % self._version + ("&boot=" + self._boot if self._boot is not None else "")
-        status, data = self._call("GET", "/view", None, {wire.VIEW_WAITS_HEADER: "1"}, wire.MAX_VIEW_BYTES, VIEW_TIMEOUT,
-                                  key, query)
+        status, data = self._call("GET", "/view", None, {wire.VIEW_WAITS_HEADER: "1", wire.VIEW_SENDS_HEADER: "1"},
+                                  wire.MAX_VIEW_BYTES, VIEW_TIMEOUT, key, query)
         if status == wire.STATUS_NO_CHANGE:
             return False
         if status == wire.STATUS_UNAUTHORIZED:
@@ -451,8 +446,6 @@ class RemoteService:
             raise ServiceUnavailable(*_other_version(data)) from None
         with self._lock:
             if key in (self._key, self._refused_key):  # an answer to an older key changes nothing after a new pairing
-                if boot != self._boot:
-                    self._plain = False  # another start may be another version
                 self._boot, self._version, self._view = boot, version, view
         return True
 

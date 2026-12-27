@@ -411,9 +411,11 @@ class ViewPollTests(_Base):
 
     def test_ask_again_asks_once_more_and_the_total_stays_below_the_lockout(self):
         fake, svc, waits = self.stopped()
+        self.assertIs(svc.can_ask_again(), True)
         svc.ask_again()
         self.assertRefusal(self.looked(svc), "unpaired")
         self.assertEqual(len(fake.seen("/view")), 4)
+        self.assertIs(svc.can_ask_again(), False)  # CLREV F1: no ask is left, so the window offers no button
         for _ in range(5):
             svc.ask_again()
             self.assertRefusal(self.looked(svc), "unpaired")
@@ -690,6 +692,8 @@ class HostileAnswerTests(_Base):
                       {"id": "a:1", "tier": "A", "text": "t" * 201, "step": "ring"},
                       {"id": "a:1", "tier": "A", "text": "t", "step": "voice"},
                       {"id": "a:1", "tier": "A", "text": "t", "step": "ring", "x": 1}),  # E3PORT1: absent or exact
+            "sent_ids": (None, "x", 1, {}, [1], ["A" * 32], ["a" * 31], ["a" * 32] * 2,
+                         ["%032x" % n for n in range(face_port.SENT_IDS + 1)]),  # NITROONCE1FIX: absent or a few ids
         }
         self.assertEqual(set(shapes), set(face_port.ViewModel.__slots__))
         cases = []
@@ -698,7 +702,7 @@ class HostileAnswerTests(_Base):
             if field not in ("transcripts", "board", "remaining", "topics", "topic_switch", "recap",
                              "draft_chips", "phone_ready", "speech", "jobs",
                              "speech_available", "conveyor_requests", "folded", "newer", "proposals", "waiting", "remaining_ids",
-                             "dictation_available", "job_detail", "warm", "alert"):  # the optional keys (FACEPORTGAP3; FACECILA4D K72 newer)
+                             "dictation_available", "job_detail", "warm", "alert", "sent_ids"):  # the optional keys (FACEPORTGAP3; FACECILA4D K72 newer)
                 cases.append({**good, "view": {k: v for k, v in good["view"].items() if k != field}})
         cases += [{**good, "view": {**good["view"], "extra": 1}}, {**good, "extra": 1}, {**good, "view": []},
                   {k: v for k, v in good.items() if k != "boot"}, {k: v for k, v in good.items() if k != "view"}]
@@ -1554,16 +1558,25 @@ class SendIdTests(_Base):  # NITROONCE1: the id goes out, and an older service t
         self.assertEqual(self.ids(fake), ["a" * 32, "a" * 32, None])
         self.assertIs(net_client.RemoteService.takes_send_id, True)
 
-    def test_an_older_service_gets_the_same_press_without_the_id_and_is_not_asked_with_it_again(self):
+    def seen_view(self, fake, svc, boot="b1", sent_ids=None):
+        """The window has read one view: of an older service (no sent_ids) or of one that tells the ids."""
+        view = face_port.ViewModel(**{**{s: getattr(VIEW, s) for s in face_port.ViewModel.__slots__}, "sent_ids": sent_ids})
+        fake.routes["/view"] = (200, {}, wire.encode_view(boot, 1, view))
+        svc._fetch(KEY)
+
+    def test_an_older_service_known_by_its_view_gets_no_id_from_the_first_send_on(self):
         fake = _Fake(self)
         svc = self.service(fake)
+        self.seen_view(fake, svc)
         fake.routes["/command"] = self.old
         for _ in range(2):
             self.assertIs(type(svc.submit(ONCE)), face_port.Command)
-        self.assertEqual(self.ids(fake), ["a" * 32, None, None])
+        self.assertEqual(self.ids(fake), [None, None])
+        heads = {k.lower(): v for k, v in fake.seen("/view")[0]["headers"].items()}
+        self.assertEqual(heads.get("x-face-sends"), "1")  # the field is asked for
 
-    def test_neg_only_a_400_is_sent_again(self):
-        for status in (401, 404, 409, 429, 500, 503):  # it may have been taken, or it was not about the field
+    def test_neg_no_answer_to_a_post_is_sent_again_or_takes_the_id_off(self):
+        for status in (400, 401, 404, 409, 429, 500, 503):  # CDX F2: a 400 may come from the transport
             with self.subTest(status=status):
                 fake = _Fake(self)
                 svc = self.service(fake)
@@ -1583,26 +1596,32 @@ class SendIdTests(_Base):  # NITROONCE1: the id goes out, and an older service t
         self.assertRaises(Unavailable, svc.submit, ONCE)
         self.assertEqual(self.ids(fake), ["a" * 32])
 
-    def test_neg_a_text_that_is_refused_both_ways_does_not_cost_the_id(self):
-        fake = _Fake(self)
-        svc = self.service(fake)
-        fake.routes["/command"] = (400, {}, b"")
-        self.assertRaises(Unavailable, svc.submit, ONCE)
-        fake.routes["/command"] = (200, {}, DONE)
-        svc.submit(ONCE)
-        self.assertEqual(self.ids(fake), ["a" * 32, None, "a" * 32])
+    def test_neg_a_400_after_a_lost_answer_keeps_the_id_for_every_further_press(self):
+        answers_ = [OSError("reset"), (400, {}, b""), (400, {}, b""), (200, {}, DONE)]  # CDX F2: the slow-sender 400
 
-    def test_a_service_that_started_anew_is_asked_with_the_id_again(self):
+        def line(seen):
+            got = answers_.pop(0)
+            if type(got) is OSError:
+                raise got
+            return got
         fake = _Fake(self)
         svc = self.service(fake)
-        fake.routes["/command"] = self.old
-        svc.submit(ONCE)
-        for boot, sent in (("b1", "a" * 32), ("b1", None), ("b2", "a" * 32)):
-            fake.routes["/view"] = (200, {}, wire.encode_view(boot, 1, VIEW))
-            svc._fetch(KEY)
+        self.seen_view(fake, svc, sent_ids=())
+        fake.routes["/command"] = line
+        for _ in range(3):
+            self.assertRaises(Unavailable, svc.submit, ONCE)
+        self.assertIs(type(svc.submit(ONCE)), face_port.Command)
+        self.assertEqual(self.ids(fake), ["a" * 32] * 4)
+
+    def test_only_the_view_of_this_boot_says_whether_the_id_goes_out(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        fake.routes["/command"] = (400, {}, b"")  # CDX F6: a refused post, bare or not, tells nothing about the service
+        for boot, tells, sent in (("b1", None, None), ("b2", (), "a" * 32), ("b3", None, None), ("b4", ("b" * 32,), "a" * 32)):
+            self.seen_view(fake, svc, boot, tells)
             before = len(self.ids(fake))
-            svc.submit(ONCE)
-            self.assertEqual(self.ids(fake)[before], sent)
+            self.assertRaises(Unavailable, svc.submit, ONCE)
+            self.assertEqual(self.ids(fake)[before:], [sent])  # CDX F4: nothing an earlier boot answered stays
 
 
 class LockedCodeTests(_Base):  # NITROONCE1: a locked address is told apart from a wrong code

@@ -434,7 +434,8 @@ class Server:
         if method == "GET":
             if headers.get("content-length", "0") != "0" or rest:
                 raise _Bad(wire.STATUS_MALFORMED)
-            return (*self._view(query, found, _bearer(headers), headers.get("x-face-waits") == "1"), found)
+            return (*self._view(query, found, _bearer(headers), headers.get("x-face-waits") == "1",
+                                headers.get("x-face-sends") == "1"), found)
         body = self._body(conn, deadline, path, headers, rest)
         if path == "/command":
             return wire.STATUS_OK, self._command(body, "local" if local else "remote", found), found
@@ -497,14 +498,16 @@ class Server:
 
     def _auth(self, headers, peer):
         """The device id behind a valid bearer key, a 401 after the fixed delay, or a 503 while the registry is held."""
-        if self._is_locked(peer):
-            self._fail(peer)  # a locked address is refused even with the right key; the registry is not asked
+        locked = self._is_locked(peer)
         key, found = _bearer(headers), None
         if key is not None:
             try:
                 found = self._registry.check(key, self._clock())
             except Exception:
                 found = None
+        if locked:  # refused even with the right key, and the answer says nothing about the key; NITROONCE1FIX: a
+            # removed key is no guess here either, so its polls neither lengthen the lock nor start the next one
+            self._fail(peer, counted=not (type(found) is devices.Refusal and found.reason == "revoked"))
         if type(found) is devices.Refusal and found.reason == "registry_busy":
             raise _Bad(_STATUS_RETRY)  # not judged: no failed login, and earlier failures stay counted
         if type(found) is devices.Refusal and found.reason == "revoked":
@@ -597,7 +600,7 @@ class Server:
             return False
         return type(found) is devices.Refusal and found.reason in ("revoked", "unknown_key")
 
-    def _view(self, query, device, key=None, waits=False):
+    def _view(self, query, device, key=None, waits=False, sends=False):
         try:
             since, boot = wire.parse_view_query(query)
         except wire.WireError:
@@ -620,7 +623,7 @@ class Server:
                     self._forget(device)
                     raise _Bad(wire.STATUS_UNAUTHORIZED)
                 if version > since:
-                    return wire.STATUS_OK, wire.encode_view(self._boot, version, view, waits)
+                    return wire.STATUS_OK, wire.encode_view(self._boot, version, view, waits, sends)
                 if waiter["released"] or self._stop.is_set() or self._monotonic() >= end:
                     return wire.STATUS_NO_CHANGE, b""
                 self._stop.wait(self._poll)

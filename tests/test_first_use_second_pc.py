@@ -371,6 +371,13 @@ class SecondPcTests(SecondPcCase):
         self.assertIs(port.Command, type(again), again)
         self.assertRegex(again.entry_id, r"^in:pc:")
         self.assertEqual((1, 1), self.asked("kayıp"))
+        # NITROONCE1FIX (C12b): the real gate tells each window only its own accepted ids
+        self.wait(lambda: self.seen(nitro).sent_ids == ("c" * 32,), "the Nitro was not told its id")
+        self.assertEqual((), self.here_view().sent_ids)
+        self.here("send_text", text="yerel", send_id="e" * 32)
+        self.assertEqual(("e" * 32,), self.here_view().sent_ids)
+        self.wait_same(nitro)
+        self.assertEqual(("c" * 32,), self.seen(nitro).sent_ids)
         self.assertEqual("send_id_used", nitro.service.send({**press, "text": "başka"}).reason)
 
     def test_the_predators_own_window_asks_once_too_and_shares_no_id_with_the_nitro(self):
@@ -394,10 +401,13 @@ class SecondPcTests(SecondPcCase):
                 return super().open(request, timeout)
 
         self.pair_nitro()
-        nitro = self.window(Old(self))
+        line = Old(self)
+        line.older = ("sent_ids",)  # its view names no accepted ids: that, and no 400, says it is an old one
+        nitro = self.window(line)
         self.wait_view(nitro)
+        self.assertIsNone(self.seen(nitro).sent_ids)
         for text in ("eski", "yine"):
             got = nitro.service.send({"name": "send_text", "text": text, "send_id": text[0].encode().hex() * 16})
             self.assertIs(port.Command, type(got), got)
             self.assertEqual((1, 1), self.asked(text))
-        self.assertEqual(1, nitro.line.refused)  # asked once with the field, then left out
+        self.assertEqual(0, nitro.line.refused)  # the field is left out from the first send on

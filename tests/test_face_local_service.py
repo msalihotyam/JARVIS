@@ -3347,6 +3347,72 @@ class SendOnceTests(Case):
         self.assertNotIn("0123456789abcdef", svc.devices())
         self.assertEqual(svc._claims, {})
 
+    def test_neg_a_removal_keeps_a_claim_that_is_still_being_answered(self):  # NITROONCE1FIX, CDX F3
+        gate = threading.Event()
+        inbox, brain = GateInbox(gate), Brain()
+        svc = self.service(brain, inbox=inbox)
+        self.unblock(gate)
+        device = "0123456789abcdef"
+        gate.set()
+        self.assertIs(type(svc.send(once("eski", B_ID), device=device)), Command)
+        gate.clear()
+        with mock.patch.object(ls, "SEND_WAIT", 30):
+            threads, got = self.press(svc, 1, device=device)
+            self.assertTrue(until(lambda: inbox.puts[1:]))  # the first press is in the act
+            svc.forget(device)  # the device is removed between the two presses
+            self.assertEqual(list(svc._claims[device]), [A_ID])  # the answered one went, the running one stays
+            more, again = self.press(svc, 1, device=device)
+            gate.set()
+            for thread in threads + more:
+                thread.join(30)
+        self.assertEqual((len(got), got), (1, again))
+        self.assertEqual(inbox.puts, ["eski", "soru"])
+        self.assertTrue(until(lambda: "ok:soru" in self.texts(svc)))
+        self.assertEqual(brain.asked, ["eski", "soru"])
+
+    def test_the_view_tells_each_device_only_the_ids_it_was_answered_for(self):  # NITROONCE1FIX, CDX F1
+        svc = self.service()
+        nitro, other = "0123456789abcdef", "fedcba9876543210"
+        self.assertIsNone(svc.view().sent_ids)  # the common view tells none
+        self.assertEqual((svc.view(nitro).sent_ids, svc.view(LOCAL_DEVICE).sent_ids), ((), ()))
+        SENT_IDS = port.SENT_IDS
+        ids = ["%032x" % n for n in range(SENT_IDS + 2)]
+        for one in ids:
+            self.assertIs(type(svc.send(once("x" + one[-2:], one), device=nitro)), Command)
+            self.assertTrue(until(lambda: "ok:x" + one[-2:] in self.texts(svc)))
+        self.assertIs(type(svc.send(once("yerel"))), Command)
+        self.assertTrue(until(lambda: "ok:yerel" in self.texts(svc)))
+        self.assertEqual(svc.view(nitro).sent_ids, tuple(ids[-SENT_IDS:]))  # bounded, the newest last
+        self.assertEqual(svc.view(LOCAL_DEVICE).sent_ids, (A_ID,))
+        self.assertEqual(svc.view(other).sent_ids, ())
+        self.assertIsNone(svc.view().sent_ids)
+        self.assertEqual(svc.send(once("baska", ids[-1]), device=nitro), Refusal("send_id_used"))
+        self.assertEqual(svc.send(text("kimliksiz"), device=other).send_id, "")
+        self.assertEqual((svc.view(nitro).sent_ids, svc.view(other).sent_ids), (tuple(ids[-SENT_IDS:]), ()))
+        self.assertEqual(svc.view("dev-a"), Refusal("bad_device"))
+
+    def test_neg_an_id_that_was_refused_or_is_not_answered_yet_is_not_told(self):  # NITROONCE1FIX, CDX F1
+        gate = threading.Event()
+        inbox = GateInbox(gate)
+        svc = self.service(inbox=inbox)
+        self.unblock(gate)
+        real = svc._send_text
+        svc._send_text = lambda command, device: svc._refuse(Refusal("busy"))
+        self.assertEqual(svc.send(once("soru")), Refusal("busy"))
+        self.assertEqual(svc.view(LOCAL_DEVICE).sent_ids, ())
+        svc._send_text = real
+        with mock.patch.object(ls, "SEND_WAIT", 30):
+            threads, got = self.press(svc, 4, device=LOCAL_DEVICE)
+            self.assertTrue(until(lambda: inbox.puts))
+            for _ in range(50):  # a view read beside the running send (CK10): the id is not there before the answer
+                self.assertEqual(svc.view(LOCAL_DEVICE).sent_ids, ())
+            gate.set()
+            for thread in threads:
+                thread.join(30)
+        self.assertEqual({type(r) for r in got}, {Command})
+        self.assertEqual(svc.view(LOCAL_DEVICE).sent_ids, (A_ID,))
+        self.assertEqual(inbox.puts, ["soru"])
+
     def test_a_send_without_an_id_is_handled_as_before(self):
         brain = Brain()
         svc = self.service(brain)

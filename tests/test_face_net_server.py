@@ -1527,6 +1527,37 @@ class PairLockTests(unittest.TestCase):
         self.wrong(net_server.MAX_FAILURES)
         self.assertEqual(wire.STATUS_BUSY, self.code()[0])
 
+    def test_neg_a_removed_key_does_not_prolong_a_lock(self):  # NITROONCE1FIX, CLREV F2
+        self.wrong(net_server.MAX_FAILURES)
+        self.h.registry.revoke(self.device)
+        self.h.mono[0] += 240
+        for _ in range(net_server.MAX_FAILURES):
+            self.assertEqual((401, b""), self.view(self.key))
+        self.h.mono[0] += 61
+        self.assertEqual(200, self.code()[0])
+
+    def test_neg_a_removed_key_during_a_lock_does_not_start_the_next_one(self):  # NITROONCE1FIX, CLREV F2
+        self.wrong(net_server.MAX_FAILURES)
+        self.h.registry.revoke(self.device)
+        for _ in range(net_server.MAX_FAILURES - 1):
+            self.assertEqual((401, b""), self.view(self.key))
+        self.h.mono[0] += net_server.LOCK_SECONDS + 1
+        self.wrong(1)
+        self.assertEqual(200, self.code()[0])
+
+    def test_neg_a_wrong_key_during_a_lock_is_still_counted_and_answered_like_a_removed_one(self):
+        self.wrong(net_server.MAX_FAILURES)
+        self.h.registry.revoke(self.device)
+        del self.h.sleeps[:]
+        answers = [self.view(self.key), self.view("0" * len(self.key))]
+        self.assertEqual([(401, b"")] * 2, answers)  # nothing tells the caller which of the two it sent
+        self.assertEqual([net_server.AUTH_DELAY] * 2, self.h.sleeps)
+        self.h.mono[0] += 240
+        for _ in range(net_server.MAX_FAILURES):
+            self.assertEqual((401, b""), self.view("0" * len(self.key)))
+        self.h.mono[0] += 61
+        self.assertEqual(wire.STATUS_BUSY, self.code()[0])
+
 
 class SendIdRouteTests(unittest.TestCase):
     """NITROONCE1: the id of a send reaches the service with the device the key names."""
@@ -1539,6 +1570,19 @@ class SendIdRouteTests(unittest.TestCase):
         self.assertEqual(200, h.ask(req("POST", "/command", cmd("send_text", text="hi"), key=key))[0])
         self.assertEqual([("hi", "a" * 32), ("hi", "")], [(c.text, c.send_id) for c in h.service.commands])
         self.assertEqual([device, device], h.service.devices)
+
+    def test_the_accepted_ids_go_only_to_a_window_that_asks_for_them(self):  # NITROONCE1FIX, CDX F1
+        view = port.ViewModel(**{**{s: getattr(VIEW, s) for s in port.ViewModel.__slots__}, "sent_ids": ("a" * 32,)})
+        h = Harness(self, service=DeviceFake((view,)))
+        _device, key = h.pair("Nitro")
+        asks = (("X-Face-Sends: 1\r\n", ("a" * 32,)), ("", None), ("X-Face-Sends: 0\r\n", None),
+                ("X-Face-Waits: 1\r\n", None))
+        for extra, want in asks:
+            with self.subTest(extra):
+                status, body = h.ask(req("GET", "/view?since=0", key=key, extra=extra))
+                self.assertEqual(200, status)
+                self.assertEqual(want, wire.decode_view(body)[2].sent_ids)
+                self.assertEqual(want is not None, "sent_ids" in json.loads(body)["view"])
 
     def test_neg_an_odd_id_or_an_id_elsewhere_is_malformed(self):
         h = Harness(self)

@@ -1429,7 +1429,9 @@ class FaceView(QObject):
             self.composerChanged.emit()
 
     def _commit(self, c):
-        if getattr(c, "text", None) == "":  # NITROONCE1: that draft is over; the same words again are a new one
+        # NITROONCE1: an emptied draft is over, and (NITROONCE1FIX F5) so is one whose words changed: the same words
+        # again are a new draft with a new id
+        if getattr(c, "text", None) in ("", None) or c.text != getattr(self._c, "text", None):
             self._sent = self._lost = None
         if c != self._c:
             self._c = c
@@ -1466,7 +1468,8 @@ class FaceView(QObject):
             if type(d) is dict and d.get("name") == "send_text":
                 newer = getattr(self._vm, "newer", None)  # a paged view does not show the newest rows
                 paged = type(newer) is not int or newer != 0
-                self._lost = None if paged else (d["text"], self._c.text, tuple(self._vm_ids(self._vm)))
+                sent_id = d.get("send_id")  # NITROONCE1FIX: only the service's receipt of this id tells the arrival
+                self._lost = None if paged or not sent_id else (sent_id, self._c.text)
             self._note(answer)
             self._set_link("unreachable")
             return self._refuse("service")
@@ -1557,25 +1560,20 @@ class FaceView(QObject):
         return self._sent[1]
 
     def _arrived(self, vm):
-        """NITROONCE1: a send whose answer was lost shows as a new row of this view: its draft goes, silently.
+        """NITROONCE1: a send whose answer was lost and that the service did accept: its draft goes, silently.
 
-        In doubt the draft stays. A row does not name its device: the same words sent from the other PC in that
-        moment count as well."""
+        NITROONCE1FIX: told by the service, never guessed from a row's words: the draft goes only when the id of
+        that very send stands in this device's sent_ids. A service that tells none (None) clears nothing."""
         if self._lost is None or type(vm.newer) is not int or vm.newer != 0:
             return
-        sent, draft, seen = self._lost
+        sent, draft = self._lost
         c = self._c
         if c.state != composer.TYPING or c.text != draft:
             return
         if self._dict is not None and self._dict.composer_state() is not None:
             return
-        ids = [r.entry_id if type(r) is port.Row and type(r.entry_id) is str else "" for r in vm.rows]
-        known = {i for i in seen if not i.startswith("note:")}  # a reply replaces its note row
-        last = max((n for n, i in enumerate(ids) if i in known), default=-1)
-        if known and last < 0:
-            return  # none of the rows of then is left: old and new cannot be told apart
-        if not any(i.startswith("in:pc:") and type(r.text) is str and r.text.strip() == sent.strip()
-                   for i, r in list(zip(ids, vm.rows))[last + 1:]):
+        accepted = getattr(vm, "sent_ids", None)
+        if type(accepted) is not tuple or sent not in accepted:
             return
         s = self._cut()
         after, out = composer.step(c if s is None else composer.replace(c, text=s.head), composer.event("send"))
@@ -2295,9 +2293,13 @@ class FaceView(QObject):
     # --- properties --------------------------------------------------------------------------------------
 
     def _can_ask_again(self):
-        """NITROONCE1: only a window whose key the Predator refused, over a service that can ask once more."""
+        """NITROONCE1: only a window whose key the Predator refused, over a service that can ask once more.
+
+        NITROONCE1FIX: and only while that service has an ask left; a press that would do nothing is not offered."""
+        left = getattr(self._service, "can_ask_again", None)
         return (type(self._reason) is str and self._reason == "unpaired" and type(self._mode) is str
-                and self._mode == "remote" and callable(getattr(self._service, "ask_again", None)))
+                and self._mode == "remote" and callable(getattr(self._service, "ask_again", None))
+                and (not callable(left) or left() is True))
 
     def _notice_map(self):
         """face.notices with the dictation notice first."""

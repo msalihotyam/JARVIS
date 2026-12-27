@@ -259,7 +259,7 @@ _PANES = (
 _FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available", "dictation_available")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B,
 # FACESPEAKBIND1A, DICTAVAIL1): written only when not the default, so dictation_available only while False;
 # a non-bool flag refuses the whole view (0 == False would hide it)
-_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", "newer", "proposals", "waiting", "remaining_ids", "job_detail", "warm", "alert", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
+_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", "newer", "proposals", "waiting", "remaining_ids", "job_detail", "warm", "alert", "sent_ids", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
 
 FOLDED_MAX = 2**31 - 1
@@ -307,6 +307,8 @@ def _view(data):
                                            and port.is_canonical_remaining_ids(tuple(data["remaining_ids"]))), "view")  # REMAININGADD1Q
     _check("warm" not in data or (data["warm"] is not None and port.is_canonical_warm(data["warm"])), "view")  # E1SHOW1: absent means no source
     _check("alert" not in data or (data["alert"] is not None and port.is_canonical_alert(data["alert"])), "view")  # E3PORT1: absent means no alert
+    sent = data.get("sent_ids", [])  # NITROONCE1FIX: absent means the service tells none; an empty list is "none yet"
+    _check(type(sent) is list and all(type(i) is str for i in sent) and port.is_sent_ids(tuple(sent)), "view")
     panes = _panes(data)
     _check("job_detail" not in data or (type(data["job_detail"]) is list and data["job_detail"] != []
                                         and port.is_canonical_job_detail(tuple(data["job_detail"]), panes.get("jobs"))), "view")  # AC3PORT1
@@ -329,7 +331,8 @@ def _view(data):
                              "draft_chips": drafts, "conveyor_requests": tuple(data.get("conveyor_requests", ())),
                                   "proposals": tuple(data.get("proposals", ())),
                              "remaining_ids": tuple(data.get("remaining_ids", ())),
-                             "job_detail": tuple(data.get("job_detail", ())), **panes})
+                             "job_detail": tuple(data.get("job_detail", ())),
+                             "sent_ids": tuple(sent) if "sent_ids" in data else None, **panes})
 
 
 @_public
@@ -342,10 +345,11 @@ def decode_view(body):
 
 
 VIEW_WAITS_HEADER = "X-Face-Waits"  # TURNLANE1FIX F7: a window that reads "waiting" sends it as "1"
+VIEW_SENDS_HEADER = "X-Face-Sends"  # NITROONCE1FIX: a window that reads "sent_ids" sends it as "1"
 
 
 @_public
-def encode_view(boot, version, view, waits=True):
+def encode_view(boot, version, view, waits=True, sends=True):
     """Canonical view envelope; WireError("too_large") past MAX_VIEW_BYTES (server answers 500)."""
     _check(type(view) is port.ViewModel and type(view.rows) is tuple and type(view.open_cards) is frozenset, "view")
     _check(all(type(r) is port.Row and type(r.chips) is tuple and type(r.failed) is bool for r in view.rows), "view")
@@ -364,6 +368,7 @@ def encode_view(boot, version, view, waits=True):
     _check(_folded(view.folded), "view")  # FACECILA4C: 0 is omitted below, so the newest view's bytes stay as before
     _check(_folded(view.newer), "view")  # FACECILA4D K72: likewise
     _check(port.is_waiting(view.waiting), "view")  # TURNQUEUE1R: 0 is omitted below, likewise
+    _check(port.is_sent_ids(view.sent_ids), "view")  # NITROONCE1FIX: None is omitted below, likewise
     data = _record(view)
     for name, value in port.ViewModel._defaults.items():
         if name in _OPTIONAL and name != "transcripts" and data[name] == value:
@@ -385,10 +390,15 @@ def encode_view(boot, version, view, waits=True):
     data["open_cards"] = sorted(view.open_cards)
     if not waits:
         data.pop("waiting", None)  # TURNLANE1FIX F7: only a window that sends VIEW_WAITS_HEADER reads the field
+    if view.sent_ids is not None:
+        data["sent_ids"] = list(view.sent_ids)  # NITROONCE1FIX: written even when empty: it says the service tells them
+    if not sends:
+        data.pop("sent_ids", None)  # only a window that sends VIEW_SENDS_HEADER reads the field
     out = _dumps({"wire": WIRE, "boot": boot, "version": version, "view": data})
     back = decode_view(out)  # the server never sends what a window refuses
     _check(back[:2] == (boot, version) and all(
-        getattr(back[2], n) == getattr(view, n) for n in port.ViewModel.__slots__ if waits or n != "waiting"), "view")
+        getattr(back[2], n) == getattr(view, n) for n in port.ViewModel.__slots__
+        if (waits or n != "waiting") and (sends or n != "sent_ids")), "view")
     return out
 
 

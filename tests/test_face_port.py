@@ -262,6 +262,14 @@ VALID = [
 
 
 class CommandTests(unittest.TestCase):
+    def test_the_accepted_send_ids_of_a_view_are_few_distinct_and_well_formed(self):  # NITROONCE1FIX, CDX F1
+        full = tuple("%032x" % n for n in range(port.SENT_IDS))
+        for good in (None, (), ("a" * 32,), full):
+            self.assertTrue(port.is_sent_ids(good), good)
+        for bad in ([], ["a" * 32], "a" * 32, full + ("f" * 32,), ("a" * 32, "a" * 32), ("a" * 31,), ("A" * 32,),
+                    (1,), (None,), 0, {}):
+            self.assertFalse(port.is_sent_ids(bad), bad)
+
     def test_closed_set_each_valid_command_is_typed(self):
         self.assertEqual({c["name"] for c in VALID} | {"talk_cancel", "send_to_phone", "pair_code", "transcript_clear",
                                                          "topic_open", "recap", "attach_blob", "detach",

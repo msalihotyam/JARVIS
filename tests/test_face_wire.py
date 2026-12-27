@@ -121,6 +121,26 @@ class ViewTests(WireCase):
         self.assertEqual(set(json.loads(out)), {"wire", "boot", "version", "view"})
         self.assertEqual(VIEW.open_cards, frozenset({"card-1"}))
 
+    def test_the_accepted_send_ids_are_optional_bounded_and_checked(self) -> None:  # NITROONCE1FIX, CDX F1
+        slots = {s: getattr(VIEW, s) for s in port.ViewModel.__slots__}
+        self.assertIsNone(VIEW.sent_ids)
+        self.assertNotIn("sent_ids", json.loads(wire.encode_view("b", 1, VIEW))["view"])
+        for ids in ((), ("a" * 32,), tuple("%032x" % n for n in range(port.SENT_IDS))):
+            with self.subTest(ids=ids):
+                view = port.ViewModel(**{**slots, "sent_ids": ids})
+                out = wire.encode_view("b", 1, view)
+                self.assertEqual(json.loads(out)["view"]["sent_ids"], list(ids))  # written even when empty
+                self.assertEqual(wire.decode_view(out), ("b", 1, view))
+                bare = wire.encode_view("b", 1, view, sends=False)  # a window that did not ask gets the old shape
+                self.assertEqual(bare, wire.encode_view("b", 1, VIEW))
+                self.assertIsNone(wire.decode_view(bare)[2].sent_ids)
+        data = json.loads(wire.encode_view("b", 1, VIEW))
+        many = ["%032x" % n for n in range(port.SENT_IDS + 1)]
+        for bad in (None, "a" * 32, {}, 1, ["a" * 32, "a" * 32], many, ["a" * 31], ["A" * 32], [1], [None], [["a" * 32]]):
+            with self.subTest(bad=bad):
+                data["view"]["sent_ids"] = bad
+                self.assertReason("view", wire.decode_view, json.dumps(data).encode())
+
     def test_view_query(self) -> None:
         self.assertEqual(wire.parse_view_query("since=0"), (0, None))
         self.assertEqual(wire.parse_view_query("since=5&boot=abc"), (5, "abc"))

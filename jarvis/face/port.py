@@ -327,6 +327,7 @@ class ViewModel(_Record):
         "job_detail",
         "warm",
         "alert",
+        "sent_ids",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -345,6 +346,9 @@ class ViewModel(_Record):
         "job_detail": (),  # AC3PORT1: progress rows for ids in jobs, () = none; shared
         "warm": None,  # E1SHOW1: {"on", "minutes"} of the warm brain, None = no source, no chip; shared
         "alert": None,  # E3PORT1: {"id", "tier", "text", "step"} of the one alert to show, None = no alert; shared
+        # NITROONCE1FIX: the send ids this device's send_text was last accepted with, at most SENT_IDS; only a device
+        # view sets it. None = this service tells none (an older one), so a window clears no draft by itself.
+        "sent_ids": None,
     }
 
     def __init__(self, *args, **kwargs):
@@ -458,6 +462,15 @@ def _safe_row(entry):
 def _blob_id(value):
     """Exactly 32 lowercase hex chars; checked per char because this module imports nothing."""
     return type(value) is str and len(value) == 32 and all(ch in _HEX for ch in value)
+
+
+SENT_IDS = 8  # NITROONCE1FIX: the accepted send ids a device view carries, the newest last
+
+
+def is_sent_ids(value) -> bool:
+    """ViewModel.sent_ids: None, or a tuple of at most SENT_IDS different send ids."""
+    return value is None or (type(value) is tuple and len(value) <= SENT_IDS and len(set(value)) == len(value)
+                             and all(_blob_id(i) for i in value))
 
 
 def _transcript(item):

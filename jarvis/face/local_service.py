@@ -36,7 +36,7 @@ import jarvis.voice_job as voice_job
 from jarvis.brain_port import FAILURES, BrainPort, Failure, Reply
 from jarvis.brain_standby import BrainStandby
 from jarvis.face.port import (CHIP_KINDS, CHIP_STATES, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE,
-                              PHONE_STATES, SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel,
+                              PHONE_STATES, SENT_IDS, SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel,
                               common_view, device_view, is_canonical_alert, is_device, is_workbook, present, validate)
 from jarvis.face.port import clean as _clean_text
 from jarvis.job_registry import TITLE_CAP, Job, build_view, make_job
@@ -732,9 +732,11 @@ class LocalService:
         if self._attach is not None:  # ATTINTAKE1R: this device's pending chips only
             layer = {**layer, "draft_chips": tuple(_chip(r) for r in self._attach.pending(device))}
         vm = device_view(shown, layer)
-        if not (folded or newer):
-            return vm
-        return ViewModel(**{**{s: getattr(vm, s) for s in ViewModel.__slots__}, "folded": folded, "newer": newer})
+        with self._claim_lock:  # NITROONCE1FIX: the receipt a window clears its draft by: this device's accepted ids
+            sent = tuple(i for i, c in self._claims.get(device, {}).items()
+                         if c.done.is_set() and c.answer is not None and type(c.answer) is not Refusal)[-SENT_IDS:]
+        return ViewModel(**{**{s: getattr(vm, s) for s in ViewModel.__slots__}, "folded": folded, "newer": newer,
+                            "sent_ids": sent})
 
     def _with_turn_chips(self, vm):
         """ATTINTAKE1R: each PC turn row carries the attachments bound to it (ids; origin "phone" for a Telegram
@@ -776,8 +778,12 @@ class LocalService:
             return False
         with self._vlock:  # FACECILA4CFIX2 F3: _ends is read under _vlock; a re-paired device starts at the newest
             self._ends.pop(device, None)
-        with self._claim_lock:
-            self._claims.pop(device, None)
+        with self._claim_lock:  # NITROONCE1FIX F3: a claim still being answered stays until its action ends, so the
+            held = self._claims.get(device, {})  # same id does not act twice across a removal; _send_once holds this dict
+            for done in [i for i, c in held.items() if c.done.is_set()]:
+                del held[done]
+            if not held:
+                self._claims.pop(device, None)
         with self._speak_lock:  # F7: both pops under the lock, so no request or pump makes the layer again
             self._speech.pop(device, None)
             return self._private.pop(device, None) is not None
