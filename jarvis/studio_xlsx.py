@@ -2091,11 +2091,19 @@ def _shows_date(code):
 class Landing:
     """One place a step wrote to. cell: (row, column), None for a new sheet. kind and value, as read_cells gives
     them: "text" a str, "number" and "date" a float (a date is a number in a date format), "bool" a bool; and
-    "empty" (a cleared cell) and "sheet" (a new one) with None. The user's text, not for a log."""
+    "empty" (a cleared cell) and "sheet" (a new one) with None. A text is the one that was asked for: a file may
+    hold one of only white space shortened, see text_landed. The user's text, not for a log."""
     sheet: str
     cell: tuple[int, int] | None
     kind: str
     value: str | float | bool | None = None
+
+
+def text_landed(text, cell):
+    """Whether a cell of the finished file (as read_cells gives it, None for a cell it does not name) holds the text
+    of a Landing. openpyxl marks a text of only white space to be kept when it writes with lxml and not without, so
+    there are two forms: the text itself, and what _shown leaves of it without the mark."""
+    return (cell or ("text", "")) in (("text", text), ("text", _shown(text, {})))
 
 
 def _landings(wb, landed):
@@ -2112,7 +2120,7 @@ def _landings(wb, landed):
             elif type(value) is bool:
                 found.append(Landing(name, (row, column), "bool", value))
             elif type(value) is str:
-                found.append(Landing(name, (row, column), "text", _decoded(_shown(value, {}))))
+                found.append(Landing(name, (row, column), "text", _decoded(value)))
             else:
                 cell = wb[name]._cells[row, column]
                 shown = cell.number_format  # asked first: a new cell has no _style before it

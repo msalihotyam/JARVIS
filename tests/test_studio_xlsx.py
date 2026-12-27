@@ -3230,7 +3230,9 @@ class LandingTests(unittest.TestCase):  # XLSXFROM1RL: where the steps wrote, an
         cells = studio_xlsx.read_cells(found.data)
         last = {(one.sheet, one.cell): one for one in found.landed}
         for (sheet, cell), one in last.items():
-            if one.kind not in ("sheet", "empty") and one.value != "":
+            if one.kind == "text":
+                self.assertTrue(studio_xlsx.text_landed(one.value, cells[sheet].get(cell)))
+            elif one.kind not in ("sheet", "empty"):
                 self.assertEqual(cells[sheet][cell], (one.kind, one.value))
             else:
                 self.assertIsNone(cells[sheet].get(cell))
@@ -3265,12 +3267,46 @@ class LandingTests(unittest.TestCase):  # XLSXFROM1RL: where the steps wrote, an
         self.assertEqual(self.landed(self.made(), {**STEP, "value": ""}, add),
                          [("S1", (2, 2), "text", ""), ("S1", (3, 1), "text", "t")])
 
-    def test_a_text_of_spaces_alone_lands_as_the_file_holds_it(self):
+    def test_a_text_of_spaces_alone_lands_as_it_was_asked(self):
+        """With the writer of this machine and with each of the two of openpyxl (see kept_or_lost): the etree one
+        shortens such a text, the lxml one keeps it."""
         if self.absent():
             return
-        for text, held in ((" ", ""), ("\n\t", ""), ("\xa0", "\xa0"), (" \xa0 ", "\xa0"), (" x ", " x ")):
-            with self.subTest(text=text):
-                self.assertEqual(self.landed(self.made(), {**STEP, "value": text}), [("S1", (2, 2), "text", held)])
+        from openpyxl.cell import _writer as cells
+        from openpyxl.worksheet import _writer as sheets
+        writers = {"installed": sheets.write_cell, "etree": cells.etree_write_cell, "lxml": cells.lxml_write_cell}
+        for text, short in ((" ", None), ("\n\t", None), ("\xa0", "\xa0"), (" \xa0 ", "\xa0"), (" x ", " x ")):
+            for writer, write in writers.items():
+                with self.subTest(text=text, writer=writer), mock.patch.object(sheets, "write_cell", write):
+                    step = {**STEP, "value": text}
+                    self.assertEqual(self.landed(self.made(), step), [("S1", (2, 2), "text", text)])
+                    if writer != "installed":
+                        held = text if writer == "lxml" else short
+                        self.assertEqual(studio_xlsx.read_cells(studio_xlsx.derive_xlsx(self.made(), [step]))["S1"]
+                                         .get((2, 2)), None if held is None else ("text", held))
+
+    def test_a_landed_text_has_two_forms_in_a_file(self):
+        """Hand-made bytes, so that no writer is asked: the text whole (marked), or shortened (no mark)."""
+        if self.absent():
+            return
+        for text, short in ((" ", None), ("\n\t", None), (" \xa0 ", "\xa0"), ("\xa0", "\xa0"), (" x ", " x ")):
+            for mark, held in ((' xml:space="preserve"', text), ("", short)):
+                with self.subTest(text=text, mark=mark):
+                    row = '<row r="1"><c r="A1" t="inlineStr"><is><t%s>%s</t></is></c></row>' % (mark, text)
+                    cell = studio_xlsx.read_cells(editable_bytes(sheet=sheet_part(row)))["S1"].get((1, 1))
+                    self.assertEqual(cell, None if held is None else ("text", held))
+                    self.assertTrue(studio_xlsx.text_landed(text, cell))
+        self.assertTrue(studio_xlsx.text_landed("", None))
+
+    def test_neg_a_landed_text_has_no_third_form(self):
+        for text, held in ((" ", "  "), ("  ", " "), ("\n\t", "\n"), (" \xa0 ", " \xa0"), (" \xa0 ", None), ("\xa0", None),
+                           ("\xa0", " \xa0"), ("\xa0", " "), (" x ", "x"), (" x ", " x"), ("x", " x "), ("x", None),
+                           ("", " "), (" \u2003 ", None), ("\xa0 \xa0", "\xa0\xa0"), ("x", "X")):
+            with self.subTest(text=text, held=held):
+                self.assertFalse(studio_xlsx.text_landed(text, None if held is None else ("text", held)))
+        for kind in ("error", "formula", "number", "bool"):
+            with self.subTest(kind=kind):
+                self.assertFalse(studio_xlsx.text_landed("1", (kind, "1")))
 
     def test_a_number_in_a_date_format_lands_as_a_date(self):
         if self.absent():

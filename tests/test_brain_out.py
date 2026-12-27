@@ -557,10 +557,46 @@ class EditTests(Case):
                                landed=(L("S", (2, 2), "error", "#N/A"),)), "check_mismatch")
 
     def test_a_text_of_spaces_alone_is_no_mismatch(self):
-        for text, held in ((" ", ""), ("\r\n\t", ""), (" \xa0", "\xa0"), (" x ", " x ")):
-            with self.subTest(text=text):
-                self.verified(self.edit([["ad", 5], ["x", held]], [{**self.STEPS[0], "value": text}],
-                                        landed=(L("S", (2, 2), "text", held),)))
+        """The file may hold it whole or shortened; the landing says the text that was asked."""
+        for text, asked, short in ((" ", " ", ""), ("\r\n\t", "\n\t", ""), (" \xa0", " \xa0", "\xa0"),
+                                   (" x ", " x ", " x ")):
+            for held in (asked, short):
+                with self.subTest(text=text, held=held):
+                    self.verified(self.edit([["ad", 5], ["x", held]], [{**self.STEPS[0], "value": text}],
+                                            landed=(L("S", (2, 2), "text", asked),)))
+
+    def test_neg_another_form_of_a_text_of_spaces_is_a_mismatch(self):
+        for text, held in ((" ", "  "), ("  ", " "), (" \xa0 ", " \xa0"), (" \xa0 ", ""), ("\xa0", ""), (" x ", "x"),
+                           (" x ", ""), ("", " "), (" ", 5), (" ", ("error", " ")), (" ", ("formula", ""))):
+            with self.subTest(text=text, held=held):
+                self.refused(self.edit([["ad", 5], ["x", held]], [{**self.STEPS[0], "value": text}],
+                                       landed=(L("S", (2, 2), "text", text),)), "check_mismatch")
+        for text, said in ((" ", ""), (" \xa0 ", "\xa0")):  # the landing says the short form
+            with self.subTest(text=text, said=said):
+                self.refused(self.edit([["ad", 5], ["x", said]], [{**self.STEPS[0], "value": text}],
+                                       landed=(L("S", (2, 2), "text", said),)), "check_mismatch")
+
+    def test_neg_only_a_place_whose_last_value_is_a_text_has_two_forms(self):
+        for held, short in ((" ", ""), (" \xa0 ", "\xa0")):  # a text of the source, at a place no step wrote to
+            rows = [[held, 5], ["x", 2.5]]
+            with self.subTest(held=held):
+                self.verified(self.edit([[held, 5], ["x", 7]], rows=rows))
+                self.assertEqual(self.edit([[short, 5], ["x", 7]], rows=rows)[0], bo.Refusal("check_mismatch"))
+        steps = [{**self.STEPS[0], "value": value} for value in (" ", 7, " ", None)]
+        landed = (L("S", (2, 2), "text", " "), *self.SEVEN, L("S", (2, 2), "text", " "), L("S", (2, 2), "empty"))
+        for count, good, wrong in ((2, 7, (" ", "")), (4, "", (" ", 7))):
+            self.verified(self.edit([["ad", 5], ["x", good]], steps[:count], landed=landed[:count]))
+            for read in wrong:
+                with self.subTest(count=count, read=read):
+                    self.assertEqual(self.edit([["ad", 5], ["x", read]], steps[:count], landed=landed[:count])[0],
+                                     bo.Refusal("check_mismatch"))
+
+    def test_a_row_under_an_added_text_of_spaces_is_verified(self):
+        steps = [{"op": "append_rows", "sheet": "S", "rows": [[value]]} for value in (" ", "y")]
+        landed = (L("S", (3, 1), "text", " "), L("S", (4, 1), "text", "y"))
+        for held in (" ", ""):
+            with self.subTest(held=held):
+                self.assertEqual(self.edit([*self.ROWS, [held], ["y"]], steps, landed=landed)[1], "verified")
 
     def test_neg_a_wrong_landing_of_an_added_row_is_a_mismatch(self):
         """The file agrees with the landing, both are wrong: a column, a row, a place over what is filled."""
@@ -811,6 +847,21 @@ class RealEditTests(unittest.TestCase):
             return
         found = self.run_steps(lambda ws: ws.append(["x"]), self.put("A2", ""), self.add(["tail"]), self.put("A2", "mid"))
         self.assertEqual(found, {(1, 1): ("text", "x"), (2, 1): ("text", "mid"), (3, 1): ("text", "tail")})
+
+    def test_a_text_of_spaces_is_verified_with_each_writer(self):
+        """openpyxl writes with lxml where that is installed, else with etree; the two hold such a text otherwise."""
+        if self.absent():
+            return
+        from openpyxl.cell import _writer as cells
+        from openpyxl.worksheet import _writer as sheets
+        for name, write in (("installed", sheets.write_cell), ("etree", cells.etree_write_cell), ("lxml", cells.lxml_write_cell)):
+            with self.subTest(writer=name), mock.patch.object(sheets, "write_cell", write):
+                found = self.run_steps(lambda ws: ws.append(["x"]), self.put("B1", " "), self.put("C1", "\n\t"),
+                                       self.put("D1", " \xa0 "), self.add([" "]), self.add(["tail"]))
+                if name != "installed":
+                    whole = {(1, 2): ("text", " "), (1, 3): ("text", "\n\t"), (2, 1): ("text", " ")}
+                    self.assertEqual(found, {(1, 1): ("text", "x"), (3, 1): ("text", "tail"), **(
+                        {(1, 4): ("text", " \xa0 "), **whole} if name == "lxml" else {(1, 4): ("text", "\xa0")})})
 
     def test_append_below_a_merged_range_is_verified(self):
         if self.absent():

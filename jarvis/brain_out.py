@@ -17,9 +17,10 @@ text the strict JSON list of steps of xlsx_edit.apply_steps, and studio_xlsx.der
 copy is a new file like any other; the source is bytes here, so no file of it can be touched. A workbook that
 cannot be changed without a loss (a picture, a drawing, a macro) is Refusal("not_editable"). The producer also
 says where each step wrote (Landing). No step is done a second time here: the copy and the source are read back
-cell by cell, each landed place must hold the value and the kind its step asked for and every other cell what
-the source holds there; anything else is Refusal("check_mismatch"), nothing written. So a wrong landing is
-a mismatch too. "unverified" is left for what the reader cannot read; ``OutputFolder.reason`` then says why:
+cell by cell, each landed place must hold the value and the kind its step asked for (a text of only white space
+in one of the two forms of studio_xlsx.text_landed) and every other cell what the source holds there; anything
+else is Refusal("check_mismatch"), nothing written. So a wrong landing is a mismatch too. "unverified" is
+left for what the reader cannot read; ``OutputFolder.reason`` then says why:
 the code of studio_xlsx.read_cells, "date_system" (dates of an unknown base), "check_failed", or "not_held" (the
 file on the disk holds other bytes than the checked ones), else "" (for a book that was not edited too, unless
 "not_held").
@@ -267,7 +268,7 @@ def _check_edit(source, text, data, landed):
         return UNVERIFIED + ":check_failed"
     (before, base), (after, base_after) = books
     try:
-        want = _expected(before, json.loads(text), landed)
+        want = _expected(before, json.loads(text), landed, after, studio_xlsx.text_landed)
         same = list(want) == list(after) and want == after
     except Exception:  # landings that do not fit the steps
         same = False
@@ -281,12 +282,14 @@ def _check_edit(source, text, data, landed):
     return VERIFIED
 
 
-def _expected(book, steps, landed):
+def _expected(book, steps, landed, after, text_landed):
     """The cells of read_cells with the landed ones put in. Each landing must be the next value its step asks
     for (an appended row: in its column, the rows of a step one below the other, under all that is filled);
-    where a step does not say the place, the landing does. Raises when the two do not fit."""
+    where a step does not say the place, the landing does. A landed text that the copy (after) holds in one of
+    the forms of text_landed (that of studio_xlsx) is put in as held there. Raises when the two do not fit."""
     book = {name: dict(cells) for name, cells in book.items()}
     landed = iter(landed)
+    texts = {}  # place -> text, where the last value of a step is one
 
     def take(name, value, cell=None):
         landing = next(landed)
@@ -297,6 +300,9 @@ def _expected(book, steps, landed):
             raise ValueError
         if {landing.kind, book[name].get(landing.cell, ("",))[0]} == {"date", "number"}:
             raise ValueError  # a step changes a value, never the format that makes a day of it
+        texts.pop((name, landing.cell), None)
+        if kind == "text":
+            texts[name, landing.cell] = stored
         if stored is None or stored == "":  # read_cells names neither
             book[name].pop(landing.cell, None)
         else:
@@ -329,19 +335,25 @@ def _expected(book, steps, landed):
                         raise ValueError
     if next(landed, None) is not None:
         raise ValueError
+    for (name, cell), value in texts.items():
+        held = after[name].get(cell)
+        if not text_landed(value, held):
+            raise ValueError
+        if held is None:
+            book[name].pop(cell, None)
+        else:
+            book[name][cell] = held
     return book
 
 
 def _stored(value):
-    """(kind, value) of a step's value as a workbook stores it: line ends as one kind, no text of
-    spaces alone (a no-break one stays), 16 digits of a number."""
+    """(kind, value) of a step's value as a workbook stores it: line ends as one kind, 16 digits of a number."""
     if value is None:
         return "empty", None
     if type(value) is bool:
         return "bool", value
     if type(value) is str:
-        value = value.replace("\r\n", "\n").replace("\r", "\n")
-        return "text", value if value.strip() else value.strip(" \t\n")
+        return "text", value.replace("\r\n", "\n").replace("\r", "\n")
     return "number", float("%.16g" % value if type(value) is float else value)
 
 
