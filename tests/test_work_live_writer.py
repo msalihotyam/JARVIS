@@ -5,6 +5,7 @@ import math
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -381,7 +382,15 @@ class LiveWriterGuardTests(_Case):
         self.runner.text = OSError("output still open")
         writer, run = self.begin()
         self.refused("output_unreadable", writer.collect, run)
-        self.assertEqual(self.commits, [])
+        self.assertEnded()  # Its run folder is gone too.
+        self.refused("output_unreadable", writer.collect, run)
+
+    def test_unreadable_output_of_a_stopped_program_leaves_no_folder(self):
+        self.runner.polls, self.runner.text = None, OSError("output still open")
+        writer, run = self.begin()
+        writer.stop(run)
+        self.refused("stopped", writer.collect, run)
+        self.assertEnded()
 
     def test_bad_clock_ends_program(self):
         for bad in (999.0, math.nan, math.inf, None, True, 10 ** 400, "2000", OSError("x")):
@@ -445,7 +454,7 @@ class LiveWriterGuardTests(_Case):
         writer = self.writer()
         for _ in range(PROFILE.budget_sessions):
             writer.verify_cwd(self.stage)
-            writer.start("edit")
+            writer.stop(writer.start("edit"))
         writer.verify_cwd(self.stage)
         self.refused("budget_sessions_exhausted", writer.start, "edit")
         self.assertEqual(len(self.runner.started), PROFILE.budget_sessions)
@@ -471,6 +480,125 @@ class LiveWriterGuardTests(_Case):
         for stage in (None, self.stage.path, Stage(self.stage.target, str(self.stage.path), "b", "c")):
             with self.subTest(type(stage).__name__):
                 self.refused("stage_invalid", writer.verify_cwd, stage)
+
+    def test_stage_path_that_is_not_a_plain_drive_path_is_refused(self):
+        path = str(self.stage.path)
+        share = f"localhost\\{path[0]}$\\{path[3:]}"
+        forms = ("\\\\?\\" + path, "\\\\" + share, "\\\\?\\UNC\\" + share,  # The three the review names.
+                 "\\\\.\\" + path, "//?/" + path.replace("\\", "/"), "\\\\?\\GLOBALROOT\\DosDevices\\" + path,
+                 "\\\\.\\UNC\\" + share, "\\??\\" + path, path[2:], "stages", "")
+        for form in forms:
+            for changes in ({"jarvis_repo": self.root}, {"home": self.stage.path}, {}):
+                with self.subTest(form[:16], changes=list(changes)), \
+                        patch.object(work_live_writer, "stage_directory", side_effect=AssertionError("opened")):
+                    writer = self.writer(**changes)
+                    self.refused("stage_not_drive_path", writer.verify_cwd, replace(self.stage, path=Path(form)))
+                    self.refused("stage_not_verified", writer.start, "edit")
+        writer = self.writer()
+        writer.verify_cwd(replace(self.stage, path=Path(path[0].swapcase() + path[1:])))  # Case is not a form.
+        self.assertEqual(self.runner.started, [])
+
+    def test_stage_of_an_extended_manager_never_starts(self):
+        root = Path("\\\\?\\" + str(self.jarvis / "stages"))
+        stage = StageManager(root).create(self.repo, "run3", "s1")
+        self.assertTrue(str(stage.path).startswith("\\\\?\\"))
+        writer = self.writer(manager=StageManager(root))
+        self.refused("stage_not_drive_path", writer.verify_cwd, stage)
+
+    def test_plain_stage_that_holds_the_home_is_refused(self):
+        writer = self.writer(home=self.stage.path)
+        writer.verify_cwd(self.stage)
+        self.refused("stage_contains_home", writer.start, "edit")
+        self.assertEqual(self.runner.started, [])
+
+    def test_stop_during_the_commit_is_refused_and_the_result_stays(self):
+        writer, run = self.begin()
+        real, seen = work_live_writer.commit_stage, []
+
+        def stop():
+            try:
+                writer.stop(run)
+                seen.append(None)
+            except WorkerRefused as exc:
+                seen.append(exc.code)
+
+        def commit(*args):
+            for late in (False, True):  # Before the tip moves and after it.
+                thread = threading.Thread(target=stop)
+                thread.start()
+                thread.join()
+                stop()  # And from the same thread, as a signal handler would.
+                if not late:
+                    done = real(*args)
+            return done
+        with patch.object(work_live_writer, "commit_stage", commit):
+            result = writer.collect(run)
+        self.assertEqual(seen, ["commit_started"] * 4)
+        self.assertEqual(result.status, "completed")
+        self.assertNotEqual(self.tip(), self.stage.base)
+        writer.stop(run)  # With the result there, a stop changes nothing.
+        self.assertIs(writer.collect(run), result)
+
+    def test_stop_right_before_the_commit_wins(self):
+        writer, run = self.begin()
+        real = writer._blocked
+
+        def blocked():
+            word = real()
+            writer.stop(run)
+            return word
+        with patch.object(writer, "_blocked", blocked):
+            self.refused("stopped", writer.collect, run)
+        self.assertEnded()
+
+    def test_interrupted_commit_is_not_called_stopped(self):
+        writer, run = self.begin()
+        real = work_live_writer.commit_stage
+
+        def commit(*args):
+            real(*args)
+            raise KeyboardInterrupt
+        with patch.object(work_live_writer, "commit_stage", commit), self.assertRaises(KeyboardInterrupt):
+            writer.collect(run)
+        self.refused("commit_interrupted", writer.collect, run)
+        self.assertEqual(len(self.commits), 1)
+
+    def test_stage_with_an_open_run_takes_no_second_start(self):
+        self.runner.polls = None
+        writer, first = self.begin()
+        for path in (self.stage.path, Path(str(self.stage.path).swapcase()), Path(str(self.stage.path) + ".")):
+            with self.subTest(path.name):
+                writer.verify_cwd(replace(self.stage, path=path))
+                self.refused("stage_busy", writer.start, "again")
+        self.runner.codes[1] = 0  # It has ended, but nothing has collected its edits.
+        writer.verify_cwd(self.stage)
+        self.refused("stage_busy", writer.start, "again")
+        self.assertEqual(len(self.runner.started), 1)
+        self.assertEqual(writer.collect(first).status, "completed")
+        writer.verify_cwd(self.stage)
+        writer.start("revise")
+        self.assertEqual(len(self.runner.started), 2)
+
+    def test_stage_with_a_program_that_did_not_end_stays_busy(self):
+        self.runner.polls, self.runner.deaf_kills = None, 99
+        writer, run = self.begin()
+        self.refused("program_still_running", writer.stop, run)
+        self.refused("stopped", writer.collect, run)  # An outcome alone does not free the stage.
+        kills = list(self.runner.kills)
+        writer.verify_cwd(self.stage)
+        self.refused("stage_busy", writer.start, "again")
+        self.assertEqual(self.runner.kills, kills)
+        self.runner.poll_error = OSError("x")
+        writer.verify_cwd(self.stage)
+        self.refused("stage_busy", writer.start, "again")
+        self.assertEqual(len(self.runner.started), 1)
+
+    def test_other_stage_is_not_busy(self):
+        self.runner.polls = None
+        writer, _ = self.begin()
+        writer.verify_cwd(self.manager.create(self.repo, "run1", "slice2"))
+        writer.start("edit")
+        self.assertEqual(len(self.runner.started), 2)
 
     def test_bad_options_are_refused(self):
         numbers = (0, -1, True, None, "1", math.nan, math.inf)

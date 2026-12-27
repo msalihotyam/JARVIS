@@ -16,6 +16,8 @@ from __future__ import annotations
 import contextlib
 import math
 import os
+import re
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
@@ -38,6 +40,7 @@ class _Kept:
     def __init__(self, runner: ProcessRunner) -> None:
         self._runner = runner
         self._handles: list[Any] = []
+        self.unreadable = False
 
     def start(self, argv: list[str], cwd: str, env: dict[str, str], stdin: str,
               verify_cwd: Callable[[], None]) -> Any:
@@ -52,7 +55,19 @@ class _Kept:
         self._runner.kill(handle)
 
     def output(self, handle: Any) -> str:
-        return self._runner.output(handle)
+        """An error becomes a mark and no text: the inner worker drops its run folder only after this."""
+        try:
+            return self._runner.output(handle)
+        except Exception:
+            self.unreadable = True
+            return ""
+
+    def ended(self) -> bool:
+        """True only when every program started here is read back with an exit code; nothing is killed."""
+        try:
+            return all(self._runner.poll(handle) is not None for handle in self._handles)
+        except Exception:  # An unreadable program is not a proven end.
+            return False
 
     def end(self) -> bool:
         """Kill what still runs; True only when every program started here then has an exit code."""
@@ -73,10 +88,12 @@ class _Live:
     inner_id: str
     kept: _Kept
     stage: Stage
+    folder: str
     now: float
     deadline: float
     renewed: float
     outcome: WorkerResult | str | None = None  # A str is the code of a refusal.
+    committing: bool = False  # Never taken back: from here on the edits may be in the stage's history.
 
 
 def _seconds(value: object, limit: float) -> bool:
@@ -168,24 +185,33 @@ class LiveClaudeWriter(Worker):
         self._renew_lease = renew_lease
         self._clock = clock
         self._sleep = sleep
-        self._verified: Stage | None = None
+        self._verified: tuple[Stage, str] | None = None
         self._runs: dict[str, _Live] = {}
+        # Between stop() and the start of a commit. Reentrant: a signal handler may stop in the same thread.
+        self._lock = threading.RLock()
 
     def verify_cwd(self, stage: Stage) -> None:
         """Check the stage and keep it for the next ``start``, and only for that one."""
         self._verified = None
         if type(stage) is not Stage or not isinstance(stage.path, Path):
             raise WorkerRefused("stage_invalid")
-        stage_directory(stage.path)
-        self._verified = stage
+        # The home and denied-root checks compare text with plain drive paths, so a second spelling of
+        # the same folder (extended, device, UNC) would pass them. Refused before the path is opened.
+        if not re.fullmatch(r"[A-Za-z]:", stage.path.drive):
+            raise WorkerRefused("stage_not_drive_path")
+        self._verified = stage, os.path.normcase(stage_directory(stage.path))
 
     def start(self, task: str) -> str:
-        stage, self._verified = self._verified, None
-        if stage is None:
+        verified, self._verified = self._verified, None
+        if verified is None:
             raise WorkerRefused("stage_not_verified")
+        stage, folder = verified
         # Counted here: each start has a new inner worker, whose own count begins at zero.
         if len(self._runs) >= self._profile.budget_sessions:
             raise WorkerRefused("budget_sessions_exhausted")
+        # The commit takes the whole stage, so it would take the half-done edits of a second program too.
+        if any(run.folder == folder and (run.outcome is None or not run.kept.ended()) for run in self._runs.values()):
+            raise WorkerRefused("stage_busy")
         word = self._blocked()
         if word is not None:
             raise WorkerRefused(word)
@@ -200,17 +226,23 @@ class LiveClaudeWriter(Worker):
         except Exception as exc:
             raise WorkerRefused("program_start_failed") from exc
         run_id = f"live-writer-{len(self._runs) + 1}"
-        self._runs[run_id] = _Live(worker, inner_id, kept, stage, now, now + self._time_limit_s, now)
+        self._runs[run_id] = _Live(worker, inner_id, kept, stage, folder, now, now + self._time_limit_s, now)
         return run_id
 
     def status(self, run_id: str) -> str:
         return self._state(self._run(run_id))
 
     def stop(self, run_id: str) -> None:
-        """End the program; a run that has no result yet is never committed after this."""
+        """End the program; a run that has no result yet is never committed after this.
+
+        Once the commit has begun it is too late: refused as ``commit_started``, and ``collect`` has the result.
+        """
         run = self._run(run_id)
-        if run.outcome is None:
-            run.outcome = "stopped"
+        with self._lock:
+            if run.outcome is None:
+                if run.committing:
+                    raise WorkerRefused("commit_started")
+                run.outcome = "stopped"
         self._end(run)
 
     def collect(self, run_id: str) -> WorkerResult:
@@ -222,12 +254,16 @@ class LiveClaudeWriter(Worker):
             except WorkerRefused as exc:
                 outcome = exc.code
             except BaseException:  # An interrupt during the wait must not leave the program behind.
+                with self._lock:
+                    if run.outcome is None and run.committing:  # The tip may have moved or not.
+                        run.outcome = "commit_interrupted"
                 with contextlib.suppress(WorkerRefused):
                     self.stop(run_id)
                 raise
             # A stop() that came in meanwhile keeps its word.
-            if run.outcome is None:
-                run.outcome = outcome
+            with self._lock:
+                if run.outcome is None:
+                    run.outcome = outcome
         if isinstance(run.outcome, str):
             raise WorkerRefused(run.outcome)
         return run.outcome
@@ -320,12 +356,19 @@ class LiveClaudeWriter(Worker):
             result = run.worker.collect(run.inner_id)
         except Exception as exc:
             raise WorkerRefused("output_unreadable") from exc
+        if run.kept.unreadable:
+            raise WorkerRefused("output_unreadable")
         if result.status != "completed":
             return result
         # The commit reads the whole stage and can take longer than one renewal interval.
         word = self._blocked()
         if word is not None:
             raise WorkerRefused(word)
+        with self._lock:
+            # Marked before the look, so a stop() from here on is refused and an earlier one is seen.
+            run.committing = True
+            if run.outcome is not None:
+                raise WorkerRefused("stopped")
         done = commit_stage(self._manager, run.stage, run.worker, run.inner_id)
         if not isinstance(done, Committed):
             raise WorkerRefused(f"commit_refused_{done.reason}")
