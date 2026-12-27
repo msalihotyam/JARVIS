@@ -9,7 +9,9 @@ a real Excel or of a real Google Sheets export was tried. Nothing is faked: the 
 import io
 import unittest
 import zipfile
+from unittest import mock
 
+from jarvis import studio_xlsx
 from jarvis.studio_deps import Refused
 from jarvis.studio_xlsx import Derived, derive_report, derive_xlsx, load_xlsx
 from tests.test_first_use_xlsx import OFFICE, READ, STRINGS, STYLES, TYPES, put, sheet, workbook
@@ -149,6 +151,18 @@ class RealFilesTests(RealFilesCase):
         self.gone(self.edited(file_of(page(IGNORED)), both[1:]), "ignoredError")
         self.gone(self.edited(file_of(page(after=PHONETIC)), both[:1]), "phoneticPr")
 
+    def test_every_form_the_schema_gives_the_dropped_elements_is_edited(self):
+        if self.absent():
+            return
+        marks = ('<ignoredErrors>\r\n <ignoredError sqref="A1:B4 C:C 2:3 D4" formula="true" formulaRange="0" evalError="1"/>'
+                 '\t<ignoredError sqref="A2" twoDigitTextYear="1" unlockedFormula="false" emptyCellReference="1" '
+                 'listDataValidation="1" calculatedColumn="1"></ignoredError>\n<ignoredError sqref="A3" xmlns:x16r3='
+                 '"http://schemas.microsoft.com/office/spreadsheetml/2018/08/main" x16r3:misleadingFormat="1"/></ignoredErrors>')
+        for phonetic in ('<phoneticPr fontId="0"/>', '<phoneticPr fontId="12" type="Hiragana" alignment="center">\n</phoneticPr>'):
+            with self.subTest(phonetic=phonetic):
+                self.gone(self.edited(file_of(page(marks, phonetic)), (("Bütçe", "phonetic"), ("Bütçe", "ignored_errors"))),
+                          "phoneticPr", "ignoredError")
+
     def test_a_workbook_without_calcpr_gets_one(self):
         if self.absent():
             return
@@ -181,7 +195,10 @@ class HostileFormsTests(RealFilesCase):
 
     def test_neg_a_drawing_with_content_is_still_refused(self):
         for body in (ROOT % (">" + ANCHOR + "</xdr:wsDr>"), ROOT % ">metin</xdr:wsDr>", "<wsDr/>",
-                     EMPTY.replace("spreadsheetDrawing", "chartDrawing"), ROOT % "><xdr:extLst/></xdr:wsDr>"):
+                     EMPTY.replace("spreadsheetDrawing", "chartDrawing"), ROOT % "><xdr:extLst/></xdr:wsDr>",
+                     ROOT % "><xdr:wsDr/></xdr:wsDr>", ROOT % ' note="metin"/>', ROOT % ' xml:space="preserve"/>',
+                     ROOT % ' r:id="rId1"/>', ROOT % ' name=""/>', ROOT % ">\u00a0</xdr:wsDr>", ROOT % ">\u3000</xdr:wsDr>",
+                     ROOT % ">\n&#x2003;\n</xdr:wsDr>", ROOT % "><!-- a -->\u0085</xdr:wsDr>"):
             with self.subTest(body=body[-40:]):
                 self.refused(RELATION, drawn(body))
 
@@ -228,6 +245,26 @@ class HostileFormsTests(RealFilesCase):
         more = {BIN: DEVMODE, BIN.replace("1.bin", "2.bin"): DEVMODE}
         self.refused(RELATION, printed(links=[PRINTER, (PRINTER[0], PRINTER[1].replace("1.bin", "2.bin"))], more=more))
 
+    def test_neg_the_parts_of_a_sheet_are_counted_before_one_is_read(self):  # CDX-XLSXREAL2 F1
+        names = [["xl/%ss/%s%d.%s" % (kind, kind, i, end) for i in range(1, 41)]
+                 for kind, end in (("printerSetting", "bin"), ("drawing", "xml"))]
+        names[0] = [name.replace("printerSettings/printerSetting", "printerSettings/printerSettings") for name in names[0]]
+        for kind, tail, own in (("printerSettings", SETUP, names[0]), ("drawing", USE, names[1])):
+            with self.subTest(kind=kind), mock.patch.object(studio_xlsx, "_holds_nothing") as reads:
+                self.refused(RELATION, printed(tail, [(kind, "/" + name) for name in own], dict.fromkeys(own, EMPTY)))
+                reads.assert_not_called()
+
+    def test_the_content_types_are_read_as_often_for_many_sheets_as_for_one(self):
+        reads = []
+        for count in (1, 12):
+            own = ["xl/printerSettings/printerSettings%d.bin" % i for i in range(1, count + 1)]
+            data = file_of(*[page(SETUP)] * count, links=[[("printerSettings", "/" + name)] for name in own],
+                           more=dict.fromkeys(own, DEVMODE), types=BIN_TYPE)
+            with mock.patch.object(studio_xlsx, "_content_types", wraps=studio_xlsx._content_types) as read:
+                self.assertEqual(len(studio_xlsx._editable(studio_xlsx.validate_zip(data))[-1]), count)
+            reads.append(read.call_count)
+        self.assertEqual(reads[0], reads[1])
+
     def test_neg_another_part_name_is_refused(self):
         for name in ("xl/printerSettings/p1.bin", "xl/media/image1.bin", "xl/printerSettings/printerSettings1.bin.exe",
                      "xl/printerSettings/printerSettings.bin", "xl/x/printerSettings/printerSettings1.bin"):
@@ -248,7 +285,13 @@ class HostileFormsTests(RealFilesCase):
 
     def test_neg_a_printer_part_of_another_content_type_is_refused(self):
         other = '<Override PartName="/%s" ContentType="application/octet-stream"/>' % BIN
-        for types in ("", other, BIN_TYPE + other, BIN_TYPE.replace("printerSettings", "worksheet")):
+        own = other.replace("application/octet-stream", OFFICE + "printerSettings")
+        plain = BIN_TYPE.replace(OFFICE + "printerSettings", "application/octet-stream")
+        for types in ("", other, BIN_TYPE + other, BIN_TYPE.replace("printerSettings", "worksheet"),
+                      own + other, other + own, own + own, BIN_TYPE + plain, plain + BIN_TYPE, BIN_TYPE + BIN_TYPE,
+                      own + other.replace("printerSettings1", "PRINTERSETTINGS1"), BIN_TYPE + plain.replace('"bin"', '"BIN"'),
+                      BIN_TYPE.replace('"bin"', '"/%s"' % BIN), own.replace("/" + BIN, "bin"),
+                      BIN_TYPE.replace("Extension=", "PartName="), own.replace("PartName=", "Extension=")):
             with self.subTest(types=types[:60]):
                 self.refused(RELATION, printed(types=types))
 
@@ -277,6 +320,31 @@ class HostileFormsTests(RealFilesCase):
             with self.subTest(tail=tail[:60], after=after[:60]):
                 self.refused(CONTENT, file_of(page(tail, after)))
         self.refused(CONTENT, drawn(tail='<drawing r:id="rId1"><ignoredError/></drawing>'))
+
+    def test_neg_a_dropped_element_with_an_unknown_attribute_or_text_is_refused(self):  # CDX-XLSXREAL2 F2
+        one = '<ignoredErrors><ignoredError %s/></ignoredErrors>'
+        for tail in (one % 'sqref="A2" note="metin"', one % 'numberStoredAsText="1"', one % "", one % 'sqref=""',
+                     one % 'sqref="metin"', one % 'sqref="A2" formula="metin"', one % 'sqref="A2" xml:space="preserve"',
+                     one % 'sqref="A2" r:id="rId1"', one % 'sqref="A2" misleadingFormat="1"', one % 'sqref="A2 metin"',
+                     one % 'sqref="A2" formula="1 metin"', IGNORED.replace("<ignoredErrors>", '<ignoredErrors note="metin">'),
+                     IGNORED.replace("<ignoredErrors>", "<ignoredErrors>metin"),
+                     IGNORED.replace("</ignoredErrors>", "metin</ignoredErrors>"),
+                     IGNORED.replace("</ignoredErrors>", "\u00a0</ignoredErrors>"),
+                     IGNORED.replace("/></", ">metin</ignoredError></"),
+                     IGNORED.replace("/></", '/>metin<ignoredError sqref="A4"/></')):
+            with self.subTest(tail=tail):
+                self.refused(CONTENT, file_of(page(tail)))
+        for after in ("<phoneticPr/>", '<phoneticPr type="noConversion"/>', PHONETIC.replace("/>", ' note="metin"/>'),
+                      PHONETIC.replace("noConversion", "metin"), PHONETIC.replace('"1"', '"metin"'),
+                      PHONETIC.replace('"1"', '"1 metin"'),
+                      PHONETIC.replace("/>", ' alignment="metin"/>'), PHONETIC.replace("/>", ">metin</phoneticPr>"),
+                      PHONETIC.replace("/>", ">\u3000</phoneticPr>")):
+            with self.subTest(after=after):
+                self.refused(CONTENT, file_of(page(after=after)))
+        for tail in (USE.replace("/>", ' note="metin"/>'), USE.replace("/>", ' id="rId1"/>'),
+                     USE.replace("/>", ">metin</drawing>"), USE.replace("/>", ">\u00a0</drawing>")):
+            with self.subTest(tail=tail):
+                self.refused(CONTENT, drawn(tail=tail))
 
     def test_neg_a_picture_relation_beside_an_empty_drawing_is_refused(self):
         self.refused(RELATION, drawn(links=[PICTURES, ("image", "../media/image1.png")],

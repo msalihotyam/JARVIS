@@ -222,6 +222,22 @@ _KEPT_SHEET = frozenset((_MAIN_NS, name) for name in (
 # relationship Types with the element that uses the relationship and the only name of the part
 _SPARE = {(_MAIN_NS, "phoneticPr"): "phonetic", (_MAIN_NS, "ignoredErrors"): "ignored_errors"}
 _DRAWING = (_MAIN_NS, "drawing")
+_SPACE = " \t\r\n"  # what XML calls white space; str.strip() alone takes U+00A0 and U+3000 too
+_FLAG = re.compile("0|1|true|false")
+# every attribute the schema gives a dropped element, with its form; the first of each (not of drawing) must be there
+_SPARE_ATTRS = {
+    "phoneticPr": {"fontId": re.compile("[0-9]{1,10}"),
+                   "type": re.compile("halfwidthKatakana|fullwidthKatakana|Hiragana|noConversion"),
+                   "alignment": re.compile("noControl|left|center|distributed")},
+    "ignoredErrors": {},
+    "ignoredError": {"sqref": re.compile("{0}(?: {0})*".format(
+        "(?:[A-Z]{1,3}[0-9]{1,7}(?::[A-Z]{1,3}[0-9]{1,7})?|[A-Z]{1,3}:[A-Z]{1,3}|[0-9]{1,7}:[0-9]{1,7})")),
+                     **dict.fromkeys(("evalError", "twoDigitTextYear", "numberStoredAsText", "formula", "formulaRange",
+                                      "unlockedFormula", "emptyCellReference", "listDataValidation",
+                                      "calculatedColumn",  # and the one mark newer Excel adds in its own namespace
+                                      ("http://schemas.microsoft.com/office/spreadsheetml/2018/08/main",
+                                       "misleadingFormat")), _FLAG)},
+    "drawing": {_REL_ID: re.compile(".*", re.DOTALL)}}  # compared with the relationship
 _SPARE_PARTS = {
     _REL_NS + "/printerSettings": (
         "printer_settings", (_MAIN_NS, "pageSetup"), re.compile(r"xl/printerSettings/printerSettings[0-9]+\.bin")),
@@ -1146,24 +1162,20 @@ def _style_records(body):
     _gate(body, visit)
 
 
-def _holds_nothing(manifest, kind, part):
+def _holds_nothing(manifest, types, kind, part):
     """derive_xlsx: whether a part of a Type in _SPARE_PARTS is what that Type says and holds nothing of the
-    user's: a drawing is its root alone, printer settings (binary, not read) have their content type."""
+    user's: a drawing is its root alone, printer settings (binary, not read) have their content type in types."""
     if kind == _REL_NS + "/drawing":
         buf = []
 
         def visit(path, name, attrs):
             del buf[:]
-            if path or name != _DRAWING_ROOT:
+            if path or name != _DRAWING_ROOT or attrs:
                 raise _No("not_editable:relation")
 
         _gate(manifest[part], visit, buf)
-        return not "".join(buf).strip()
-    records = _content_types(manifest, manifest)
-    said = [attrs.get("ContentType") for record, attrs in records
-            if record == "Override" and attrs.get("PartName", "").casefold() == "/" + part.casefold()]
-    return (said or [attrs.get("ContentType") for record, attrs in records
-                     if record == "Default" and attrs.get("Extension", "").casefold() == "bin"]) == [_PRINTER_TYPE]
+        return not "".join(buf).strip(_SPACE)
+    return (types.get(("Override", "/" + part.casefold())) or types.get(("Default", "bin"))) == [_PRINTER_TYPE]
 
 
 def _editable(manifest):
@@ -1211,6 +1223,10 @@ def _editable(manifest):
         raise _No("not_editable:relation")
     rels = _relations(manifest["xl/_rels/workbook.xml.rels"])
     counts, held, strings, work, dropped, gone = {}, {}, [], 0, [], set()
+    types = {}  # read once for the file: (record, its name in lower case) -> every content type it is given
+    for record, attrs in _content_types(manifest, manifest):
+        key = attrs.get("PartName" if record == "Override" else "Extension", "").casefold()
+        types.setdefault((record, key), []).append(attrs.get("ContentType"))
     for name, rel in sheets:
         target = rels[rel]["Target"]
         part = target[1:] if target.startswith("/") else posixpath.normpath("xl/" + target)
@@ -1220,10 +1236,12 @@ def _editable(manifest):
         if len(tables) + len(spare) + sum(
                 link == (_REL_NS + "/hyperlink", None) for link in found.values()) != len(found):
             raise _No("not_editable:relation")
+        if len({kind for kind, _ in spare.values()}) != len(spare):  # one of a kind, before any part is read
+            raise _No("not_editable:relation")
         for kind, target in spare.values():
             if not _SPARE_PARTS[kind][2].fullmatch(target or ""):  # None: outside the file
                 raise _No("not_editable:relation")
-            if target in gone or not _holds_nothing(manifest, kind, target):
+            if target in gone or not _holds_nothing(manifest, types, kind, target):
                 raise _No("not_editable:relation")
             gone.add(target)
         uses = {}
@@ -1407,9 +1425,23 @@ def _sheet_counts(body, cover, uses):
     counts = {"cells": 0, "errors": 0, "rules": 0, "validations": 0, "tables": 0}
     cell, cells, headers, once, ignored = {}, [], {}, set(), []
 
+    def spare(path, name, text):  # in an element that is dropped only white space may stand between the tags
+        inside = [*path, name][1:2]
+        if inside and (inside[0] in _SPARE or inside[0] == _DRAWING):
+            if "".join(text).strip(_SPACE):
+                raise _No("not_editable:content")
+            return _SPARE_ATTRS.get(name[1])
+        return None
+
     def visit(path, name, attrs):
+        # the last entry of buf is the attributes of this element; the ones before are the text in front of it
+        forms = spare(path, name, buf[:-1] if len(path) > 1 else ())
         del buf[:]
         _plain(name)
+        if forms is not None and (
+                any(key not in forms or not forms[key].fullmatch(value) for key, value in attrs.items())
+                or name != _DRAWING and not attrs.keys() >= set([*forms][:1])):
+            raise _No("not_editable:content")
         if len(path) == 1:
             if name not in _KEPT_SHEET and name not in _SPARE and name != _DRAWING or name in once:
                 raise _No("not_editable:content")  # of two openpyxl keeps one
@@ -1443,6 +1475,7 @@ def _sheet_counts(body, cover, uses):
             counts[key] += name[1] == local
 
     def close(path, name):
+        spare(path, name, buf)
         if len(path) == 4 and path[1] == data:
             text = "".join(buf)
             if name == _F:
