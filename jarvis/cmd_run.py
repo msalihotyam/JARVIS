@@ -24,11 +24,15 @@ does not decide forbidden/card, it only keeps the run inside its limits:
   - never elevates: a command naming runas (``runas``, ``-Verb RunAs``) is not
     started, ``refused_reason="needs_admin"`` (the caller still holds the text
     to show Salih); an access-denied / elevation-required exit gets the same
-    reason with its output kept.
+    reason with its output kept;
+  - each output stream is decoded on its own and as a whole: strict UTF-8, else
+    the OEM code page of this computer (``dir``, ``net`` and ``ipconfig`` write
+    in it), else UTF-8 with replacement marks; ``decoded_as`` says which.
 """
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import ctypes
 import os
@@ -76,6 +80,8 @@ class Result:
     timed_out: bool
     #: ``None`` when the command ran; otherwise a stable code (``needs_admin``, ``bad_command``, ...).
     refused_reason: str | None
+    #: How stdout and stderr were read: ``utf-8``, ``oem``, or ``replaced`` (UTF-8 with replacement marks).
+    decoded_as: tuple[str, str] = ("utf-8", "utf-8")
 
 
 class _Refused(Exception):
@@ -159,6 +165,24 @@ def _drain(stream: Any, cap: int, sink: bytearray, over: list[bool]) -> None:
             sink += chunk[:max(room, 0)]
     except Exception:  # noqa: BLE001 - a broken pipe ends the read; the output is then incomplete
         over[0] = True
+
+
+def _oem_code_page() -> int:
+    return ctypes.WinDLL("kernel32").GetOEMCP()
+
+
+def _decode(data: bytes, cut: bool) -> tuple[str, str]:
+    """The text of one whole stream and the way it was read; never raises.
+
+    ``cut``: the stream may end inside a letter, so an incomplete UTF-8 tail (at most 3 bytes) is dropped.
+    """
+    with contextlib.suppress(UnicodeDecodeError):
+        return codecs.getincrementaldecoder("utf-8")().decode(data, final=not cut), "utf-8"
+    # An OEM page gives a letter to nearly every byte: binary or UTF-16 output would pass as text.
+    if b"\x00" not in data and not data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        with contextlib.suppress(Exception):  # unreadable in the page, page unknown to Python, or no Windows API
+            return data.decode(f"cp{_oem_code_page()}"), "oem"
+    return data.decode("utf-8", "replace"), "replaced"
 
 
 class _OwnedChild:
@@ -282,9 +306,9 @@ def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_t
     argv = _argv(shell_kind, command_text)  # may refuse bad_command; nothing is spawned then
     deadline = clock() + timeout + _GRACE_S
     child = spawn(argv, workdir) if env is None else spawn(argv, workdir, env=env)
-    out, err, over = bytearray(), bytearray(), [False]
+    out, err, out_over, err_over = bytearray(), bytearray(), [False], [False]
     readers = [threading.Thread(target=_drain, args=(stream, cap, sink, over), daemon=True)
-               for stream, sink in ((child.stdout, out), (child.stderr, err))]
+               for stream, sink, over in ((child.stdout, out, out_over), (child.stderr, err, err_over))]
     exit_code, timed_out = None, False
     try:
         for reader in readers:
@@ -294,15 +318,17 @@ def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_t
         timed_out = True
     finally:
         child.kill_tree()  # always: a grandchild still holding a pipe goes with the tree
-    for reader in readers:
+    for reader, over in zip(readers, (out_over, err_over), strict=True):
         if reader.ident is not None:
             reader.join(max(0.0, deadline - clock()))
         if reader.is_alive():
             over[0] = True
-    # shortcut: UTF-8 with replacement; OEM-codepage non-ASCII output shows U+FFFD, set the encoding when wired.
-    stdout, stderr = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+    # A timeout kill can also end the output inside a letter.
+    stdout, out_way = _decode(bytes(out), out_over[0] or timed_out)
+    stderr, err_way = _decode(bytes(err), err_over[0] or timed_out)
     denied = not timed_out and exit_code != 0 and (exit_code in _ADMIN_EXITS or bool(_DENIED.search(stderr)))
-    return Result(exit_code, stdout, stderr, over[0], timed_out, "needs_admin" if denied else None)
+    return Result(exit_code, stdout, stderr, out_over[0] or err_over[0], timed_out,
+                  "needs_admin" if denied else None, (out_way, err_way))
 
 
 def run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any = 120, max_timeout_s: Any = MAX_TIMEOUT_S,

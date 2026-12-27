@@ -1,5 +1,6 @@
 """CMDRUN1: bounded command runner (jarvis/cmd_run.py) - fakes only, plus one real PowerShell run."""
 
+import codecs
 import io
 import os
 import subprocess
@@ -616,6 +617,118 @@ class SpawnEnvReachesPopenTest(Base):
         self.assertEqual(seen[0]["env"], env)  # same keys and values, nothing added
         self.assertIsNot(seen[0]["env"], os.environ)
         self.assertNotIn("CMDRUN2SFIXF7_PARENT_ONLY", seen[0]["env"])
+
+
+class DecodeTest(Base):
+    """CMDOEM1: each stream is strict UTF-8, else the OEM page, else UTF-8 with replacement; fakes only."""
+
+    TURKISH = "ş ğ ı İ Ş Ğ ö ü Ç"
+
+    def run_page(self, out=b"", err=b"", page=857, code=0, **kw):
+        source = {"side_effect": page} if isinstance(page, Exception) else {"return_value": page}
+        wait_error = kw.pop("wait_error", None)
+        with mock.patch.object(cmd_run, "_oem_code_page", **source):
+            result, spawn = self.run_fake(child=FakeChild(out=out, err=err, code=code, wait_error=wait_error), **kw)
+        self.assertEqual(len(spawn.calls), 1)
+        return result
+
+    def test_neg_bytes_no_page_can_read_keep_the_replacement_marks(self):
+        data = b"a\xd5b\xe7c"  # both bytes are undefined in cp857 and broken as UTF-8
+        result = self.run_page(data)
+        self.assertEqual(result, cmd_run.Result(0, "a\ufffdb\ufffdc", "", False, False, None, ("replaced", "utf-8")))
+
+    def test_neg_an_unknown_code_page_number_falls_back(self):
+        for page in (99999, 0, -1, None, 10 ** 5000, "x\x00", OSError("no api"), AttributeError("WinDLL")):
+            with self.subTest(page=repr(type(page))):
+                result = self.run_page(b"dosya \x9f", page=page)
+                self.assertEqual((result.stdout, result.decoded_as), ("dosya \ufffd", ("replaced", "utf-8")))
+                self.assertIsNone(result.refused_reason)
+
+    def test_neg_a_cut_utf8_letter_does_not_switch_the_page(self):
+        for letter in ("ş", "€", "😀"):
+            raw = letter.encode()
+            for kept in range(1, len(raw)):
+                with self.subTest(letter=ascii(letter), kept=kept):
+                    result = self.run_page(b"ab" + raw, page=437, out_cap=2 + kept)
+                    self.assertEqual(result, cmd_run.Result(0, "ab", "", True, False, None))
+
+    def test_neg_a_letter_broken_by_the_timeout_does_not_switch_the_page(self):
+        result = self.run_page("ığ".encode()[:3], "ş€".encode()[:4], page=437,
+                               wait_error=subprocess.TimeoutExpired("x", 1))
+        self.assertEqual(result, cmd_run.Result(None, "ı", "ş", False, True, None))
+
+    def test_neg_a_broken_tail_without_a_cut_is_not_dropped(self):
+        result = self.run_page(b"ab\xc5", page=437)
+        self.assertEqual((result.stdout, result.decoded_as[0]), (b"ab\xc5".decode("cp437"), "oem"))
+        result = self.run_page(b"ab\xe7")
+        self.assertEqual((result.stdout, result.decoded_as[0]), ("ab\ufffd", "replaced"))
+
+    def test_neg_a_broken_byte_before_the_cut_is_not_hidden_by_it(self):
+        result = self.run_page(b"\x9f" + "aş".encode(), out_cap=3)
+        self.assertEqual((result.stdout, result.decoded_as[0]), (b"\x9fa\xc5".decode("cp857"), "oem"))
+
+    def test_neg_a_cut_in_one_stream_does_not_excuse_the_other(self):
+        # stderr is over the cap, stdout is not: only stderr may drop its broken tail.
+        result = self.run_page(b"a\xc5", b"ab\xc5\x9f", page=437, out_cap=3)
+        self.assertEqual(result, cmd_run.Result(0, b"a\xc5".decode("cp437"), "ab", True, False, None,
+                                                ("oem", "utf-8")))
+        result = self.run_page(b"ab\xc5\x9f", b"a\xc5", page=437, out_cap=3)
+        self.assertEqual(result, cmd_run.Result(0, "ab", b"a\xc5".decode("cp437"), True, False, None,
+                                                ("utf-8", "oem")))
+
+    def test_neg_nul_bytes_and_utf16_are_read_as_before(self):
+        for data in (b"a\x00\x9f", "ş".encode("utf-16"), codecs.BOM_UTF16_LE + b"\x5f\x01",
+                     codecs.BOM_UTF16_BE + b"\x01\x5f"):
+            with self.subTest(data=data.hex()):
+                result = self.run_page(data, page=437)
+                self.assertEqual((result.stdout, result.decoded_as[0]), (data.decode("utf-8", "replace"), "replaced"))
+        plain = "ok".encode("utf-16-le")  # valid UTF-8 with NULs in it
+        self.assertEqual(self.run_page(plain).stdout, "o\x00k\x00")
+
+    def test_turkish_letters_in_the_oem_page_are_read(self):
+        data = f"{self.TURKISH}\r\n".encode("cp857")
+        self.assertIn("\ufffd", data.decode("utf-8", "replace"))
+        result = self.run_page(data)
+        self.assertEqual(result, cmd_run.Result(0, f"{self.TURKISH}\r\n", "", False, False, None, ("oem", "utf-8")))
+
+    def test_utf8_output_stays_as_it_is(self):
+        for text in ("", "plain", self.TURKISH, "\ufeffbom ş", "€ 😀"):
+            with self.subTest(text=ascii(text)), \
+                    mock.patch.object(cmd_run, "_oem_code_page", side_effect=AssertionError("not needed")) as page:
+                result, _ = self.run_fake(child=FakeChild(out=text.encode(), err=text.encode()))
+                self.assertEqual(result, cmd_run.Result(0, text, text, False, False, None))
+                self.assertEqual(result.decoded_as, ("utf-8", "utf-8"))
+                page.assert_not_called()
+
+    def test_access_denied_in_turkish_is_seen(self):
+        for encoding, way in (("cp857", "oem"), ("utf-8", "utf-8")):
+            with self.subTest(encoding=encoding):
+                result = self.run_page(err="Erişim engellendi.\r\n".encode(encoding), code=1)
+                self.assertEqual(result, cmd_run.Result(1, "", "Erişim engellendi.\r\n", False, False, "needs_admin",
+                                                        ("utf-8", way)))
+        english = self.run_page(err="ş: Access is denied.".encode("cp857"), code=1)
+        self.assertEqual((english.refused_reason, english.decoded_as[1]), ("needs_admin", "oem"))
+        self.assertIsNone(self.run_page(err="Erişim engellendi.".encode("cp857"), code=0).refused_reason)
+
+    def test_each_stream_is_decided_on_its_own(self):
+        utf, oem = "ğ".encode(), "ğ".encode("cp857")
+        for out, err, ways in ((utf, oem, ("utf-8", "oem")), (oem, utf, ("oem", "utf-8"))):
+            with self.subTest(ways=ways):
+                result = self.run_page(out, err)
+                self.assertEqual((result.stdout, result.stderr, result.decoded_as), ("ğ", "ğ", ways))
+        # One stream is one decision: a UTF-8 line does not stay UTF-8 beside an OEM line.
+        both = self.run_page(utf + b"\n" + oem)
+        self.assertEqual((both.stdout, both.decoded_as[0]), ((utf + b"\n" + oem).decode("cp857"), "oem"))
+
+    def test_the_real_page_source_gives_a_number(self):
+        if os.name != "nt":
+            return  # GetOEMCP exists only on Windows; elsewhere the fallback test covers it
+        self.assertIs(type(cmd_run._oem_code_page()), int)
+        self.assertGreater(cmd_run._oem_code_page(), 0)
+
+    def test_a_refusal_has_the_default_way(self):
+        result, _ = self.run_fake(None)
+        self.assertEqual((result.refused_reason, result.decoded_as), ("bad_command", ("utf-8", "utf-8")))
 
 
 if __name__ == "__main__":
