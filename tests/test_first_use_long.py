@@ -162,7 +162,15 @@ class LongUseTests(unittest.TestCase):
         inner = self.run_.host._service
         while not hasattr(inner, "_rebuild"):
             inner = inner._inner
-        seen = []
+        seen, ticks, tick = [], [], self.run_.host._day_tick
+
+        def day_tick():
+            """The product's own tick; noted when it has returned, with the time at which it began."""
+            began = self.passed
+            tick()
+            ticks.append(began)
+
+        self.run_.host._day_tick = day_tick
 
         def advance(seconds):
             """Move both clocks, then let the worker take one whole step after that (woken: no wait for its idle second)."""
@@ -183,7 +191,8 @@ class LongUseTests(unittest.TestCase):
         for _ in range(120):
             advance(5)  # the pane is read again every five seconds
         self.assertEqual((600, 120), (self.passed, inner._feed_counts["polls"] - polls))
-        self.assertTrue(until(lambda: ("face-day-tick", NOW + 600) in self.read))  # the day timer saw the end too
+        self.assertTrue(until(lambda: 600 in ticks))  # a day tick begun at the end is over: what it sends is in the log
+        self.assertIn(("face-day-tick", NOW + 600), self.read)  # and it was the day timer that saw the end
         advance(0)
         status, body = self.run_.ask(req("GET", f"/view?since={seen[-1]}", key=self.saved["key"]))
         self.assertEqual((204, b""), (status, body))
@@ -221,7 +230,9 @@ class LongUseTests(unittest.TestCase):
         left = sorted(p.name for p in folder.glob("job_day*"))
         self.assertEqual(2, len(left), left)
         self.assertEqual([True, True], [day in name for day, name in zip(days, left)])
-        self.assertEqual([("Is 1", "done"), ("Is 0", "done")], [row[:2] for row in job_day.load(str(folder), NOW)])
+        # a load reads its day and the day before: from yesterday only the older file is there, from tomorrow only today's
+        for at, name in ((NOW - DAY, "Is 1"), (NOW + DAY, "Is 0")):
+            self.assertEqual([(name, "done")], [row[:2] for row in job_day.load(str(folder), at)])
 
     def test_the_first_view_shows_the_newest_messages_and_all_sixty_topics(self):
         self.up()
