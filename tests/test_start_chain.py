@@ -430,13 +430,21 @@ class StartChainTest(ChainCase):
 
     def test_neg_unrelated_chat_in_an_open_dialog_approves_nothing(self):
         self.to_last_question()
-        self.say(OTHER)  # taken as an answer to the question, never as a yes
+        turns, doubt = len(self.kids.turns), host.service_host.DOUBT_ASK
+        self.say(OTHER)  # V2DIALOGTEXT1 F4: it may be another subject, so he is asked and it is not taken yet
+        self.shown(doubt)
+        self.assertEqual((len(self.kids.turns), self.host._starts._talk.stage), (turns, "questions"))
+        self.say("evet")  # his answer after all: taken as an answer to the question, never as a yes
         self.assertTrue(until(lambda: self.kids.turns[-1] == OTHER))
         self.stage("questions")
         self.assertEqual((self.briefs(), self.kids.intakes), ([], []))
         self.say(PART2)
         self.stage("readback")
+        turns = len(self.kids.turns)
         self.say(OTHER)
+        self.shown(doubt, 2)
+        self.assertEqual((len(self.kids.turns), self.host._starts._talk.stage), (turns, "readback"))
+        self.say("evet")  # the yes says "that was my answer": it approves no read-back
         self.assertTrue(until(lambda: self.kids.turns.count(OTHER) == 2), self.texts())
         self.stage("readback")  # a new read-back of the same words: it needs its own yes
         self.assertEqual((self.briefs(), self.kids.intakes, self.view().open_cards), ([], [], frozenset()))
