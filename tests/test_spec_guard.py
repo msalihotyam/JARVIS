@@ -456,6 +456,38 @@ class ReaderFailureTests(Base):
         self.refused(sg.check(decl("tokens"), self.FACE, root), "reader_failed: " + sg.FACE_PORT_TEST)
 
 
+class ChildEnvTests(unittest.TestCase):
+    """READERKEY2: the environment `git ls-files` gets; made-up values, no real one is read."""
+
+    SECRETS = tuple(form(f"JARVIS_{mid}{end}") for end in ("KEY", "TOKEN", "SECRET", "PASSWORD")
+                    for mid in ("", "X_") for form in (str.upper, str.lower, str.title))
+    KEPT = ("PATH", "JARVIS_HOME", "jarvis_mode", "JARVIS_KEY_FILE", "JARVIS_TOKENS_MAX", "JARVISKEY",
+            "MY_JARVIS_KEY", "OTHER_TOKEN")
+
+    def child_env(self, environ: dict[str, str]) -> dict[str, str]:
+        with mock.patch.object(sg.os, "environ", environ), \
+                mock.patch.object(sg.subprocess, "Popen", side_effect=OSError) as popen:
+            self.assertIsNone(sg._tracked(REPO))
+        popen.assert_called_once()
+        return popen.call_args.kwargs["env"]
+
+    def test_neg_the_child_of_tracked_carries_no_jarvis_secret(self):
+        got = self.child_env(dict.fromkeys((*self.SECRETS, *self.KEPT, "GIT_DIR"), "v"))
+        self.assertEqual(sorted(got), sorted(self.KEPT))
+
+    def test_the_rule_is_the_one_of_the_conveyor(self):
+        name = "conveyor_for_spec_guard_test"
+        spec = importlib.util.spec_from_file_location(name, REPO / "scripts" / "conveyor.py")
+        conveyor = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {name: conveyor}), mock.patch.object(sys, "path", list(sys.path)):
+            spec.loader.exec_module(conveyor)
+        self.assertEqual(sg.SECRET_ENDS, conveyor.SECRET_ENDS)
+        environ = dict.fromkeys((*self.SECRETS, *self.KEPT), "v")
+        with mock.patch.object(conveyor.os, "environ", environ):
+            want = conveyor.child_env()
+        self.assertEqual(self.child_env(environ), want)
+
+
 class FailClosedEdgeTests(Base):
     """SPECGUARDPOL1: four edge cases that used to pass silently now refuse."""
 

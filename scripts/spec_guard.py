@@ -33,6 +33,8 @@ MAX_LS = 64 * 1024 * 1024
 LS_TIMEOUT = 60.0  # seconds for `git ls-files` to finish; past it the process is killed and the check refuses
 # K62: a "(new)" owned entry is a file with one of these extensions; anything else is refused (one place)
 NEW_EXTENSIONS = (".py", ".qml", ".json", ".md", ".txt", ".ps1", ".toml", ".csv", ".svg", ".png")
+# READERKEY2: no child gets a JARVIS_* name with such an end; a copy of conveyor.SECRET_ENDS (conveyor imports this file)
+SECRET_ENDS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 MAX_PATH = 200
 MAX_OWNED = 200
 MAX_NAMES = 64
@@ -361,7 +363,8 @@ def _read(root: Path, rel: str) -> str | None:
 
 def _tracked(root: Path) -> set[str] | None:
     """Casefolded paths `git ls-files` lists under root (main's index, not the working tree); None on any failure."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")
+           and not (k.upper().startswith("JARVIS_") and k.upper().endswith(SECRET_ENDS))}
     argv = ["git", "-c", "core.fsmonitor=false", "-C", str(root), "ls-files", "-z"]
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,  # nosec B603 B607

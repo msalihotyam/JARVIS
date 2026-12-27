@@ -985,9 +985,10 @@ the optional report reader below. One instance at a time
   pages nobody directly: the 30 min escalation above is its only page.
   The reader is never the authority: it cannot approve integration, push,
   patch apply or any git action, and never changes the `STATUS:` handling,
-  dependencies or slots above. Key: `JARVIS_READER_API_KEY` (user env var; on
-  Windows read from `HKCU\Environment` at call time, so no conveyor restart is
-  needed): `setx JARVIS_READER_API_KEY <key>`. Never name it
+  dependencies or slots above. Key: in the Windows credential store, generic
+  credential, name `JARVIS-conveyor-reader` (read at call time, so no conveyor
+  restart is needed). The user variable `JARVIS_READER_API_KEY` is only the old
+  way and is removed after the move. Never put the key into
   `ANTHROPIC_API_KEY` (that would switch Claude Code lanes to API billing); it
   is never logged or written anywhere. No key: the reader is off (one
   `reader_disabled` event per day). Every call is recorded in
