@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_first_use_ppt.KeptFormsTest": 0.3,
+    "tests.test_pptx_edit.LayoutRuleTests": 0.3,
+    "tests.test_pptx_verify.FolderTargetTests": 0.1,
+    "tests.test_pptx_verify.KeptFormatTests": 0.3,
+    "tests.test_pptx_verify.LayoutRuleTests": 0.3,
+    "tests.test_pptx_verify.UnknownParagraphTests": 0.2
+  }
+}

@@ -21,9 +21,11 @@ stands directly on the slide, a title or cell of one paragraph, a paragraph of r
 number or date field, a link, an equation, a merged cell or one that it covers is refused; so is a title or
 content placeholder that is a link itself, but a link on the frame of a table is not looked at. The new text
 takes the format of the first run it replaces, or of the paragraph end when there is no run; the bullet level
-stays.
-A new slide uses the first "title and content" layout of the deck, all slide masters searched; its bullets are
-of the first level. It may be the first slide: a deck without a slide list is accepted.
+stays. A format with a bookmark or an extension list is kept, never written again: a text of more than one line,
+which needs a run for each, is refused there.
+A new slide uses the first "title and content" layout of the deck, all slide masters searched, or, where there is
+none, the first with one title and one body; its bullets are of the first level. pptx_verify follows the same rule.
+It may be the first slide: a deck without a slide list is accepted.
 Adding, deleting or moving is refused in a deck with sections or custom shows, whose lists name the slides, and
 when the file holds a part under /ppt/slides/, in capitals or not, that is not in the slide list, or when a
 listed slide does not stand as /ppt/slides/slideN.xml. A slide that would stay in the file, because a kept part
@@ -48,6 +50,7 @@ MAX_ELEMENTS = 30_000  # XML elements of one edited slide, before and after
 MAX_DEPTH = 200  # nesting of XML elements in one edited slide
 MAX_LAYOUTS = 10_000  # layouts looked at in one call
 MAX_PLACEHOLDERS = 1_000  # placeholders of the layout of a new slide; the library makes a shape for each
+MAX_COPIED = 100  # placeholders of such a layout that is not of type "obj"; as pptx_verify.MAX_PLACES
 
 BAD_DOCUMENT = "bad_input:document"
 BAD_STEPS = "bad_input:steps"
@@ -96,6 +99,7 @@ _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _RID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 _TITLES = ("title", "ctrTitle")
 _BODIES = ("obj", "body")  # "obj" is what a placeholder without a type is
+_OTHERS = ("subTitle", "hdr", "chart", "tbl", "clipArt", "dgm", "media", "pic")  # may stand beside the two
 _PARTS = {  # what an editable paragraph may be made of
     _A + "p": (_A + "pPr", _A + "r", _A + "br", _A + "endParaRPr"),
     _A + "r": (_A + "rPr", _A + "t"),
@@ -241,6 +245,9 @@ class _Slide:
         run = paragraph.find(_A + "r")
         style = end if run is None else run.find(_A + "rPr")
         pieces = text.split("\n")
+        if len(pieces) > 1 and style is not None and (
+                style.get("bmk") is not None or style.find(_A + "extLst") is not None):
+            raise _Stop(TARGET_NOT_PLAIN)
         self.count += 2 * len(pieces) * (2 + _weight(style, paragraph))  # a run and a break for each
         if self.count > MAX_ELEMENTS:
             raise _Stop(SLIDE_TOO_LARGE)
@@ -291,6 +298,21 @@ def _only(parent, tag):
 def _placeholder(shape):
     mark = shape.find(f"{_P}nvSpPr/{_P}nvPr/{_P}ph")
     return None if mark is None else mark.get("type", "obj")
+
+
+def _fits(layout):
+    """Whether a slide can be added with this layout, which is not of type "obj": one title, one body."""
+    kinds = []
+    for shape in layout.findall(f"{_P}cSld/{_P}spTree/*"):
+        mark = next((mark for own in shape if (mark := own.find(f"{_P}nvPr/{_P}ph")) is not None), None)
+        kind = None if mark is None else mark.get("type", "obj")
+        if kind in (None, "dt", "ftr", "sldNum"):  # the library copies no placeholder of these three
+            continue
+        if shape.tag != _P + "sp" or kind not in _TITLES + _BODIES + _OTHERS \
+                or not re.fullmatch("0|[1-9][0-9]{0,9}", mark.get("idx", "0")):
+            return False
+        kinds.append(kind)
+    return len(kinds) <= MAX_COPIED and [sum(kind in some for kind in kinds) for some in (_TITLES, _BODIES)] == [1, 1]
 
 
 def _linked(shape):
@@ -411,8 +433,15 @@ class _Editor:
     def _layout(self):
         if self.layout is None:
             layouts = (layout for master in self.presentation.slide_masters for layout in master.slide_layouts)
-            looked_at = (layout for _, layout in zip(range(MAX_LAYOUTS), layouts))
-            self.layout = next((layout for layout in looked_at if layout.element.get("type") == "obj"), None)
+            spare, number = None, 0
+            for number, layout in zip(range(1, MAX_LAYOUTS + 1), layouts):
+                if layout.element.get("type") == "obj":
+                    self.layout = layout
+                    break
+                if spare is None and _fits(layout.element):
+                    spare = layout
+            else:
+                self.layout = spare if number < MAX_LAYOUTS else None  # one of type "obj" may stand further on
         if self.layout is None:
             raise _Stop(LAYOUT_MISSING)
         if sum(1 for _ in self.layout.element.iter(_P + "ph")) > MAX_PLACEHOLDERS:

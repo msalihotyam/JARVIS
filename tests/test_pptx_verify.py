@@ -431,6 +431,7 @@ class AddedSlideTests(Case):
 
     def test_layout_that_masters_share_is_read_once(self) -> None:
         deck = Deck().swap("ppt/slideLayouts/slideLayout1.xml", 'type="obj"', 'type="blank"')
+        deck.swap("ppt/slideLayouts/slideLayout1.xml", "</p:spTree>", shape('type="body" idx="2"') + "</p:spTree>")
         more = ""
         for n in range(2, 6):
             deck.plain[f"ppt/slideMasters/slideMaster{n}.xml"] = tree("sldMaster", after=LAYOUTS)
@@ -477,11 +478,12 @@ class AddedSlideTests(Case):
 
     def test_layout_that_does_not_foretell_the_slide_is_refused(self) -> None:
         name = "ppt/slideLayouts/slideLayout1.xml"
-        for old, new in (('type="obj"', 'type="title"'), (shape('type="title"', para("T")), ""),
+        for old, new in ((shape('type="title"', para("T")), ""),
                          ("</p:spTree>", shape('type="body" idx="2"') + "</p:spTree>"),
                          ("</p:spTree>", '<p:pic><p:nvPicPr><p:nvPr><p:ph type="pic" idx="3"/></p:nvPr></p:nvPicPr></p:pic></p:spTree>')):
             with self.subTest(new=new):
-                self.says(pptx_verify.NO_LAYOUT, RAW, ADD, original=Deck().swap(name, old, new))
+                for kind in ("obj", "title"):  # of the usual type or not
+                    self.says(pptx_verify.NO_LAYOUT, RAW, ADD, original=Deck().swap(name, old, new).swap(name, 'type="obj"', f'type="{kind}"'))
         self.says(pptx_verify.NO_LAYOUT, RAW, ADD, original=Deck().swap("ppt/slideMasters/slideMaster1.xml", LAYOUTS, ""))
 
     def test_place_that_the_layout_lacks_fails(self) -> None:
@@ -1021,7 +1023,17 @@ class NotCheckedTests(Case):
             self.replaced("Be", run("ta", f"<a:rPr {attr}/>"))
             self.replaced(f"<a:pPr {attr}/>", "Beta")
             self.replaced("Beta", f"<a:endParaRPr {attr}/>")
-        self.replaced("<a:pPr><a:buBlip><a:blip r:embed='rId2'/></a:buBlip></a:pPr>", "Beta")
+        dot = "<a:buBlip><a:blip r:embed='rId2'/></a:buBlip>"  # kept only where the edit leaves it: KeptFormatTests
+        self.replaced(f"<a:pPr><a:defRPr>{dot}</a:defRPr></a:pPr>", "Beta")
+        self.replaced(f"<a:pPr><a:buFont typeface='A'>{dot}</a:buFont></a:pPr>", "Beta")
+        self.replaced(run("Beta", f"<a:rPr>{dot}</a:rPr>"))
+        for look in ("<a:rPr bmk='b'/>", "<a:rPr><a:extLst/></a:rPr>"):
+            odd = para("Be", f"<a:br>{look}</a:br>", "ta")
+            for step, name, old, text in ((TITLE, S1, para(run("Plan", BOLD)), "New"), (CELL, S2, para("c"), "x"),
+                                          ({**BULLET, "bullet": "Be\nta"}, S1, para("Beta"), "Gamma")):
+                with self.subTest(step["op"], look=look):
+                    self.says(pptx_verify.NO_TARGET, Deck().swap(name, old, para(text)), step,
+                              original=Deck().swap(name, old, odd))
 
     def test_fill_overlay_in_the_replaced_text_is_refused(self) -> None:
         fill = '<a:fillOverlay blend="over"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:fillOverlay>'
@@ -1358,3 +1370,163 @@ class EditorStepTests(Case):
             text = box.read("[Content_Types].xml").decode()
         for row in ('<Default Extension="words" ContentType="x/y"/>', '<Override PartName="/words.xml" ContentType="x/y"/>'):
             self.says(MISMATCH, rewrite(RAW, "[Content_Types].xml", text.replace("</Types>", row + "</Types>")))
+
+
+def layout(more: str, *shapes: str) -> str:
+    return tree("sldLayout", *shapes, more=more)
+
+
+def chosen(number: int, *layouts: str) -> tuple[Deck, Deck]:
+    """A deck with these layouts, and the same with a slide of ADD that has the one of this number."""
+    pair = Deck(), Deck().new(1, *FRESH, links=LAYOUT.replace("slideLayout1.xml", f"slideLayout{number}.xml"))
+    for deck in pair:
+        ids = "".join(f'<p:sldLayoutId id="{2147483648 + n}" r:id="rId{n}"/>' for n, _ in enumerate(layouts, 1))
+        deck.swap("ppt/slideMasters/slideMaster1.xml", LAYOUTS, f"<p:sldLayoutIdLst>{ids}</p:sldLayoutIdLst>")
+        deck.plain["ppt/slideMasters/_rels/slideMaster1.xml.rels"] = rels(
+            *((f"rId{n}", "slideLayout", f"../slideLayouts/slideLayout{n}.xml") for n, _ in enumerate(layouts, 1)))
+        deck.plain |= {f"ppt/slideLayouts/slideLayout{n}.xml": one for n, one in enumerate(layouts, 1)}
+    return pair
+
+
+HEAD, TEXT = shape('type="title"', para("T")), shape('idx="1"', para("B"))
+GOOD = layout('type="tx"', HEAD, TEXT)
+
+
+class LayoutRuleTests(Case):
+    """No layout of type "obj": the first with one title and one body counts, and no other."""
+
+    def picks(self, want: str, number: int, *layouts: str) -> None:
+        original, result = chosen(number, *layouts)
+        self.says(want, result, ADD, original=original)
+
+    def test_neg_a_layout_with_two_bodies_is_not_taken(self) -> None:
+        for more in (shape('idx="2"'), shape('type="body" idx="2"')):
+            two = layout('type="twoObj"', HEAD, TEXT, more)
+            self.picks(pptx_verify.NO_LAYOUT, 1, two)
+            self.picks(MISMATCH, 1, two, GOOD)
+            self.picks(MATCH, 2, two, GOOD)
+
+    def test_neg_the_comparer_refuses_another_layout_than_the_rule_gives(self) -> None:
+        self.picks(MATCH, 1, GOOD, GOOD)
+        self.picks(MISMATCH, 2, GOOD, GOOD)
+
+    def test_neg_a_layout_of_the_usual_type_goes_first_wherever_it_stands(self) -> None:
+        usual = layout('type="obj"', HEAD, TEXT)
+        self.picks(MISMATCH, 1, GOOD, usual)
+        self.picks(MATCH, 2, GOOD, usual)
+        self.picks(pptx_verify.NO_LAYOUT, 1, GOOD, layout('type="obj"', HEAD))
+
+    def test_layouts_that_do_not_fit_are_passed_over(self) -> None:
+        many = [shape(f'type="pic" idx="{n}"') for n in range(2, pptx_verify.MAX_PLACES + 1)]
+        for odd in (layout("", TEXT), layout("", HEAD), layout("", HEAD, HEAD, TEXT), layout("", HEAD, TEXT, *many),
+                    layout("", HEAD, shape('idx="+1"')), layout("", HEAD, TEXT, shape('type="x" idx="2"')),
+                    layout("", HEAD, TEXT, '<p:pic><p:nvPicPr><p:nvPr><p:ph type="pic" idx="3"/></p:nvPr></p:nvPicPr></p:pic>'),
+                    tree("sldMaster", HEAD, TEXT)):
+            with self.subTest(odd[-300:-200]):
+                self.picks(MATCH, 2, odd, GOOD)
+                self.picks(pptx_verify.NO_LAYOUT, 1, odd)
+
+    def test_date_footer_and_number_do_not_count(self) -> None:
+        self.picks(MATCH, 1, layout("", HEAD, TEXT, *(shape(f'type="{kind}" idx="1{n}"')
+                                                      for n, kind in enumerate(("dt", "ftr", "sldNum")))))
+
+
+def sum_of(words: str) -> str:
+    return f'<a14:m xmlns:a14="urn:a14" xmlns:m="urn:m"><m:r><m:t>{words}</m:t></m:r></a14:m>'
+
+
+class UnknownParagraphTests(Case):
+    """An equation in one paragraph of the text, and the edit of another."""
+
+    def beside(self, want: str, odd: str, said: str, after: str | None = None) -> None:
+        """Slide 1 has the odd paragraph and, further on, one that says just this and is edited."""
+        first = Deck().swap(S1, para("Alpha"), odd).swap(S1, para("Beta"), para(said))
+        last = Deck().swap(S1, para("Alpha"), odd if after is None else after).swap(S1, para("Beta"), para("Gamma"))
+        with self.subTest(said=said, odd=odd[:80]):
+            self.says(want, last, {**BULLET, "bullet": said}, original=first)
+
+    def test_neg_an_unknown_paragraph_that_changed_is_refused(self) -> None:
+        odd = para("Sum ", sum_of("x+1"))
+        for after in (para("Sum ", sum_of("x+2")), para("Sum "), para("Sum x+1"), para("Som ", sum_of("x+1")), ""):
+            self.beside(MISMATCH, odd, "Beta", after)
+
+    def test_neg_a_bullet_that_the_unknown_paragraph_may_say_is_refused(self) -> None:
+        for said in ("Sum x+1", "sum X 1", "Sum", "Sum 1", "Sum x"):
+            self.beside(pptx_verify.NO_TARGET, para("Sum ", sum_of("x+1")), said)
+        self.beside(pptx_verify.NO_TARGET, para(sum_of("x"), " is ", sum_of("y")), "x is y")
+        self.beside(pptx_verify.NO_TARGET, para("Sum ", sum_of("&#x1D465;")), "Sum x")  # an italic x
+        self.beside(pptx_verify.NO_TARGET, para(sum_of("x")), "...")
+        self.beside(pptx_verify.NO_TARGET, para("Sum ", '<a14:m xmlns:a14="urn:a14">x<a14:b/>y</a14:m>'), "Sum xy")
+
+    def test_a_bullet_beside_an_equation_is_edited(self) -> None:
+        for said in ("Beta", "x", "x+1", "Sum 1x", "Sum xy", "Total x+1"):
+            self.beside(MATCH, para("Sum ", sum_of("x+1")), said)
+        self.beside(MATCH, para("Sum ", sum_of("x"), "<!--y-->", "<?y y?>"), "Sum xy")
+
+
+EXT = '<a:extLst><a:ext uri="{x}"><x:id xmlns:x="urn:x" val="7"/></a:ext></a:extLst>'
+DOT = '<a:pPr lvl="1"><a:buBlip><a:blip r:embed="rId2"/></a:buBlip></a:pPr>'
+
+
+class KeptFormatTests(Case):
+    """What the edit leaves where it is: no loss, and proved to be what it was."""
+
+    def kept(self, want: str, before: tuple[str, str], after: tuple[str, str] | None = None, new: str = "New") -> None:
+        """Title, bullet and cell with these formats of the paragraph and of its first run."""
+        first, last = before, before if after is None else after
+        lines = [run(one, last[1]) for one in new.split("\n")]
+        said = para(last[0], "<a:br/>".join(lines)) if last[0] else para("<a:br/>".join(lines))
+        for step, name, old, text in ((TITLE, S1, para(run("Plan", BOLD)), "Plan"), (BULLET, S1, para("Beta"), "Beta"),
+                                      (CELL, S2, para("c"), "c")):
+            parts = [one for one in (first[0], run(text[:1], first[1]), run(text[1:]) if text[1:] else "") if one]
+            with self.subTest(step["op"], before=before, after=after):
+                self.says(want, Deck().swap(name, old, said), {**step, "text": new},
+                          original=Deck().swap(name, old, para(*parts)))
+
+    def test_neg_a_changed_picture_bullet_is_refused(self) -> None:
+        for after in (DOT.replace("rId2", "rId1"), '<a:pPr lvl="1"/>', DOT.replace("</a:buBlip>", "<a:x/></a:buBlip>"),
+                      DOT.replace(' lvl="1"', "")):
+            self.kept(MISMATCH, (DOT, ""), (after, ""))
+        self.kept(MISMATCH, ('<a:pPr lvl="1"/>', ""), (DOT, ""))
+
+    def test_neg_a_changed_extension_list_or_bookmark_is_refused(self) -> None:
+        for look in (f'<a:rPr b="1">{EXT}</a:rPr>', '<a:rPr b="1" bmk="7"/>'):
+            for after in (look.replace("7", "8"), BOLD, look.replace(' b="1"', "")):
+                self.kept(MISMATCH, ("", look), ("", after))
+            self.kept(MISMATCH, ("", BOLD), ("", look))
+        self.kept(MISMATCH, (f"<a:pPr>{EXT}</a:pPr>", ""), (f"<a:pPr>{EXT.replace('7', '8')}</a:pPr>", ""))
+
+    def test_neg_a_link_in_what_is_kept_is_refused(self) -> None:
+        for tag in ("hlinkClick", "hlinkMouseOver"):
+            deep = f'<a:extLst><a:ext uri="x"><a:{tag} r:id="rId2"/></a:ext></a:extLst>'
+            for look in ((f"<a:pPr>{deep}</a:pPr>", ""), ("", f"<a:rPr>{deep}</a:rPr>"),
+                         (f'<a:pPr><a:buBlip><a:{tag} r:id="rId2"/></a:buBlip></a:pPr>', "")):
+                self.kept(pptx_verify.NO_TARGET, look)
+
+    def test_neg_words_in_what_is_kept_are_refused(self) -> None:
+        deep = '<a:extLst><a:ext uri="x"><a:t>more</a:t></a:ext></a:extLst>'
+        self.kept(pptx_verify.NO_TARGET, (f"<a:pPr>{deep}</a:pPr>", ""))
+        self.kept(pptx_verify.NO_TARGET, ("", f"<a:rPr>{deep}</a:rPr>"))
+
+    def test_neg_a_kept_format_is_not_written_again(self) -> None:
+        self.kept(pptx_verify.NO_TARGET, ("", '<a:rPr bmk="7"/>'), new="a\nb")
+        self.kept(pptx_verify.NO_TARGET, ("", f"<a:rPr>{EXT}</a:rPr>"), new="a\nb")
+
+    def test_a_paragraph_with_a_picture_bullet_is_edited(self) -> None:
+        self.kept(MATCH, (DOT, ""))
+        self.kept(MATCH, (DOT.replace("</a:pPr>", EXT + "</a:pPr>"), ""))
+
+    def test_a_run_with_an_extension_list_is_edited(self) -> None:
+        for look in (f'<a:rPr b="1">{EXT}</a:rPr>', '<a:rPr b="1" bmk="7"/>', f'<a:rPr bmk="">{EXT}</a:rPr>'):
+            self.kept(MATCH, ("", look))
+
+
+class FolderTargetTests(Case):
+    def test_neg_a_target_with_a_slash_at_the_end_is_refused(self) -> None:
+        for name, target in (("_rels/.rels", "ppt/presentation.xml"),
+                             ("ppt/slides/_rels/slide2.xml.rels", "../slideLayouts/slideLayout1.xml")):
+            for end in ("/", "/.", "/x/..", "/#a"):
+                odd = Deck().swap(name, target, target + end)
+                with self.subTest(name=name, end=end):
+                    self.says(pptx_verify.NO_RESULT, odd)
+                    self.says(pptx_verify.NO_ORIGINAL, RAW, original=odd)

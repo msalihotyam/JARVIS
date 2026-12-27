@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 from xml.etree import ElementTree as ET  # nosec B405
 
-from jarvis import pptx_edit
+from jarvis import pptx_edit, pptx_verify
 from jarvis.pptx_edit import Edited, Refused, apply_steps
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -840,6 +840,91 @@ class TextTests(Case):
         deck = Deck(table([cell(para("a"))]) + group(table([cell(para("b"))])) + table([cell(para("c"))], [cell(para("d"))]))
         self.edited(deck, set_cell(1, 3, 2, 1, "x"))
         self.assertEqual(texts(deck), ["a", "b", "c", "x"])
+
+    def test_neg_a_kept_format_is_not_written_for_a_second_line(self):
+        for look in ("<a:rPr bmk='b'/>", "<a:rPr><a:extLst><a:ext uri='u'/></a:extLst></a:rPr>"):
+            for odd in (para(run("a", look)), para(end=look.replace("a:rPr", "a:endParaRPr"))):
+                with self.subTest(odd):
+                    deck = Deck(title(odd) + table([cell(odd)]))
+                    self.refused("target_not_plain", deck, set_title(1, "x\ny"))
+                    self.refused("target_not_plain", deck, set_cell(1, 1, 1, 1, "x\ny"))
+                    self.assertEqual(texts(self.edited(deck, set_title(1, "x")))[0], "x")
+
+    def test_a_kept_format_stays_as_it_was(self):
+        mark = "<a:pPr><a:buBlip><a:blip r:embed='rId2'/></a:buBlip><a:extLst><a:ext uri='p'/></a:extLst></a:pPr>"
+        look = "<a:rPr bmk='b'><a:extLst><a:ext uri='u'/></a:extLst></a:rPr>"
+        for words, new in ((run("a", look), "x"), (run("a"), "x\ny")):
+            deck = self.edited(Deck(title() + body(para(words, props=mark))), set_bullet(1, "a", new))
+            found = ET.tostring(deck.tree(1), encoding="unicode")
+            wanted = ET.tostring(Deck(title() + body(para(words, props=mark))).tree(1), encoding="unicode")
+            for tag in ("buBlip", "extLst"):
+                self.assertEqual(found.count(f":{tag}>"), wanted.count(f":{tag}>"))
+            self.assertEqual(found.count('bmk="b"'), wanted.count('bmk="b"'))
+
+
+class LayoutRuleTests(Case):
+    """The layout of a new slide when none is of type "obj"; tests.test_pptx_verify holds the comparer to the same."""
+
+    TWO = (holder('<p:ph type="title"/>'), holder('<p:ph type="body" idx="1"/>'))
+
+    def deck(self, *layouts, kinds=()):
+        """A deck whose layouts hold these shapes; "tx" is the type of a layout that is not named in kinds."""
+        deck = Deck(title(para("a")), layouts=())
+        for number, shapes in enumerate(layouts):
+            element = parse(slide_xml("".join(shapes), root="sldLayout"))
+            element.set("type", kinds[number] if number < len(kinds) else "tx")
+            deck.slide_layouts.append(SimpleNamespace(element=element))
+        return deck
+
+    def taken(self, deck):
+        self.edited(deck, add(0, "x", "b"))
+        return deck.slide_layouts.index(deck.used[0])
+
+    def missing(self, deck):
+        before = state(deck)
+        self.assertEqual(apply_steps(deck, [add(0, "x")]), Refused("layout_missing"))
+        self.assertEqual(state(deck), before)
+
+    def test_neg_a_layout_with_two_bodies_is_not_taken(self):
+        second = holder('<p:ph type="body" idx="2"/>')
+        self.missing(self.deck((*self.TWO, second)))
+        self.assertEqual(self.taken(self.deck((*self.TWO, second), self.TWO)), 1)
+
+    def test_neg_a_layout_that_does_not_fit_is_not_taken(self):
+        head, text = self.TWO
+        for shapes in ((), (head,), (text,), (head, *self.TWO), (*self.TWO, holder('<p:ph type="ctrTitle" idx="3"/>')),
+                       (*self.TWO, holder('<p:ph idx="3"/>')), (*self.TWO, holder('<p:ph type="new" idx="3"/>')),
+                       (head, text.replace("p:sp>", "p:pic>").replace("nvSpPr", "nvPicPr")),
+                       (head, text.replace('"1"', '"-1"')), (head, text.replace('"1"', '"01"')),
+                       (head, text.replace('"1"', '"12345678901"')), (head, text.replace('"1"', '""'))):
+            with self.subTest("".join(shapes)[-120:]):
+                self.missing(self.deck(shapes))
+                self.assertEqual(self.taken(self.deck(shapes, self.TWO)), 1)
+
+    def test_neg_a_layout_with_too_many_placeholders_is_not_taken(self):
+        self.assertEqual(pptx_edit.MAX_COPIED, pptx_verify.MAX_PLACES)
+        more = [holder(f'<p:ph type="pic" idx="{number}"/>') for number in range(2, pptx_edit.MAX_COPIED + 1)]
+        self.assertEqual(self.taken(self.deck((*self.TWO, *more[:-1]))), 0)
+        self.missing(self.deck((*self.TWO, *more)))
+
+    def test_neg_no_layout_is_taken_when_not_all_were_looked_at(self):
+        with mock.patch.object(pptx_edit, "MAX_LAYOUTS", 2):
+            self.missing(self.deck(self.TWO, self.TWO))
+            self.missing(self.deck(self.TWO, (), self.TWO))
+            self.assertEqual(self.taken(self.deck(self.TWO)), 0)
+            self.assertEqual(self.taken(self.deck(self.TWO, self.TWO, kinds=("tx", "obj"))), 1)
+
+    def test_the_first_that_fits_is_taken_unless_one_is_of_the_usual_type(self):
+        self.assertEqual(self.taken(self.deck((), self.TWO, self.TWO)), 1)
+        self.assertEqual(self.taken(self.deck(self.TWO, (), self.TWO, kinds=("tx", "obj", "obj"))), 1)
+
+    def test_what_may_stand_beside_the_two(self):
+        rest = [holder(f'<p:ph type="{kind}" idx="{number}"/>') for number, kind in enumerate(
+            ("dt", "ftr", "sldNum", "subTitle", "hdr", "chart", "tbl", "clipArt", "dgm", "media", "pic"), 10)]
+        off = [holder(f'<p:ph type="{kind}" idx="x"/>') for kind in ("dt", "ftr", "sldNum")] * 40
+        opening = (holder('<p:ph type="ctrTitle"/>'), holder('<p:ph idx="1"/>'))
+        for shapes in ((*self.TWO, *rest), (*self.TWO, *off), (*self.TWO, holder("")), opening):
+            self.assertEqual(self.taken(self.deck(shapes)), 0)
 
 
 class OrderTests(Case):

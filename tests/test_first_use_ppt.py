@@ -551,6 +551,57 @@ class LayoutsTest(Case):
         deck.slide("title", place(' type="ctrTitle"', line("Plan")))
         self.assertEqual([["Plan"], ["Yeni", "a"]], shown(self.derived(deck.raw(), add(1, "Yeni", "a"))))
 
+    def test_a_deck_without_an_obj_layout_gets_a_slide(self):
+        raw = google().raw()  # built by hand in the form of such an export
+        out = self.derived(raw, add(1, "Yeni", "a", "b"), set_bullet(2, "b", "c"))
+        self.assertEqual([["Plan", "One", "Two"], ["Yeni", "a", "c"], ["Table", "a", "b", "c", "d"]], shown(out))
+        new = [name for name in members(out) if name.startswith("ppt/slides/_rels/") and name not in members(raw)]
+        self.assertEqual(1, len(new))
+        self.assertIn("slideLayout2.xml", members(out)[new[0]].decode())
+
+
+class KeptFormsTest(Case):
+    """Forms that the editor does not know but leaves as they are."""
+
+    MATH = ('<a:p><a:r><a:rPr lang="tr-TR"/><a:t>Alan </a:t></a:r><a14:m xmlns:a14="http://schemas.microsoft.com/office/'
+            'drawing/2010/main"><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>'
+            'x+y</m:t></m:r></m:oMath></a14:m></a:p>')
+
+    def deck(self, *paras):
+        deck = powerpoint()
+        deck.slide("obj", place(TITLE, line("Yeni sayfa")), place(BODY, *paras, number=3))
+        return deck.raw()
+
+    def edited(self, raw, old, new):
+        """Edits the bullet of the last slide; only its words may be another."""
+        out = self.derived(raw, set_bullet(4, old, new))
+        name = "ppt/slides/slide4.xml"
+        before = members(Library(raw).save())
+        self.assertEqual({name}, {part for part, data in members(out).items() if data != before[part]})
+        return shown(out)[3], members(out)[name].decode()
+
+    def test_a_bullet_beside_an_equation_is_edited(self):
+        raw = self.deck(line("Gelir"), self.MATH)
+        words, xml = self.edited(raw, "Gelir", "Ciro")
+        self.assertEqual(["Yeni sayfa", "Ciro"], words[:2])
+        self.assertIn(">x+y</", xml)
+        for guess in ("Alan x+y", "Alan ", "Alan"):
+            self.assertIsInstance(derive(raw, [set_bullet(4, guess, "x")]), str)
+
+    def test_a_paragraph_with_a_picture_bullet_is_edited(self):
+        dot = '<a:pPr marL="342900"><a:buBlip><a:blip><a:extLst><a:ext uri="{1}"/></a:extLst></a:blip></a:buBlip></a:pPr>'
+        words, xml = self.edited(self.deck(line("Gelir", before=dot), line("Gider")), "Gelir", "Ciro")
+        self.assertEqual(["Yeni sayfa", "Ciro", "Gider"], words)
+        self.assertEqual(1, xml.count("<a:buBlip>"))
+
+    def test_a_run_with_an_extension_list_is_edited(self):
+        for look in ('<a:rPr lang="tr-TR"><a:extLst><a:ext uri="{2}"/></a:extLst></a:rPr>', '<a:rPr lang="tr-TR" bmk="_Toc1"/>'):
+            raw = self.deck(line("Gelir", look=look))
+            words, xml = self.edited(raw, "Gelir", "Ciro")
+            self.assertEqual(["Yeni sayfa", "Ciro"], words)
+            self.assertEqual(1, xml.count('uri="{2}"') + xml.count('bmk="_Toc1"'))
+            self.assertEqual("target_not_plain", derive(raw, [set_bullet(4, "Gelir", "a\nb")]))
+
 
 class SeveralEditsTest(Case):
     def test_seven_edits_in_one_request_count_the_slides_as_they_are_by_then(self):
